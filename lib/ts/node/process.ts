@@ -10,6 +10,13 @@
 // snapshot of the environment taken on first use; writes of `TZ` also set the process time
 // zone, as Bun's do (JSEnvironmentVariableMap.cpp). x2 has no separate JS heap:
 // `memoryUsage()` reports the resident set size for the heap figures.
+//
+// The version members report Bun 1.4.4 and the Node 26.3.0 it claims to be, except `title`,
+// which defaults to "x2". The credential calls (`setuid`, `setgroups`, …) resolve names
+// through Python's `pwd` and `grp`; `execve` and `reallyExit` end the process through
+// `posix` without emitting `exit`. `report`, `finalization` and `allowedNodeEnvironmentFlags`
+// are built on first use; a capture callback (`setUncaughtExceptionCaptureCallback`) takes
+// uncaught exceptions ahead of the `uncaughtException` event, as in Node.
 
 import * as builtins from "py:builtins";
 import * as operator from "py:_operator";
@@ -21,9 +28,18 @@ import * as loop from "internal:loop";
 import { mockClock, mockedHrtime, mockedHrtimeBigint, mockedPerformanceNow } from "internal:mock-clock";
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
-import { codedError, invalidArgType, uvException } from "internal:errors";
+import { codedError, invalidArgType, invalidArgValue, uvException } from "internal:errors";
 import * as natives from "internal:modules";
-import { validateInteger } from "internal:validators";
+import {
+	kValidateObjectAllowObjects,
+	validateArray,
+	validateFunction,
+	validateInt32,
+	validateInteger,
+	validateObject,
+	validateString,
+	validateUint32,
+} from "internal:validators";
 import { dlopen } from "internal:napi";
 import type { stdin } from "internal:stdin";
 
@@ -208,9 +224,11 @@ hrtime.bigint = function bigint(): bigint {
 
 let resourceModule: Dynamic;
 
-function rusage(): Dynamic {
+/** `getrusage` of the process, or of the calling thread when `thread` and the platform has `RUSAGE_THREAD`. */
+function rusage(thread = false): Dynamic {
 	if (resourceModule === undefined) resourceModule = builtins.__import__("resource");
-	return resourceModule.getrusage(resourceModule.RUSAGE_SELF);
+	const self = resourceModule.RUSAGE_SELF;
+	return resourceModule.getrusage(thread ? builtins.getattr(resourceModule, "RUSAGE_THREAD", self) : self);
 }
 
 /** The resident set size in bytes: `/proc/self/statm` on Linux, else the peak RSS. */
@@ -268,8 +286,242 @@ let configCache: Dynamic;
 let featuresCache: Dynamic;
 /** `process.versions`, built on first use. */
 let versionsCache: Dynamic;
+let releaseCache: Dynamic;
+let reportCache: Dynamic;
+let finalizationCache: Dynamic;
+let environmentFlagsCache: Set<string> | undefined;
 let exitCode: Dynamic;
 let exiting = false;
+/** `process.title`. */
+let title = "x2";
+/** Whether the IPC channel `setupChannel` opened is still connected. */
+let ipcConnected = false;
+/** The `setUncaughtExceptionCaptureCallback` callback, which takes uncaught exceptions ahead of the event. */
+let captureCallback: Listener | null = null;
+/** Whether `execve` has emitted its `ExperimentalWarning`. */
+let execveWarned = false;
+
+/** The Node version Bun 1.4.4 reports, without the `v`. */
+const NODE_VERSION = "26.3.0";
+/** `Bun.version` and `Bun.revision` (internal:bun/bun), repeated because that module loads most of Bun's API. */
+const BUN_VERSION = "1.4.4";
+const BUN_REVISION = "38afee6c84fcf48c0edb2466aa4b27d287a59c30";
+
+let pwdModule: Dynamic;
+let grpModule: Dynamic;
+
+/**
+ * The user (`kind` "User", through `pwd`) or group (`kind` "Group", through `grp`) id `id`
+ * names: a uint32, or a name, which must exist (`ERR_UNKNOWN_CREDENTIAL`).
+ */
+function credentialId(id: unknown, name: string, kind: "User" | "Group"): number {
+	if (typeof id === "number") {
+		validateUint32(id, name);
+		return id;
+	}
+	if (typeof id !== "string") throw invalidArgType(name, "of type number or string", id);
+	try {
+		if (kind === "User") return (pwdModule ??= builtins.__import__("pwd")).getpwnam(id).pw_uid;
+		return (grpModule ??= builtins.__import__("grp")).getgrnam(id).gr_gid;
+	} catch {
+		throw codedError("ERR_UNKNOWN_CREDENTIAL", `${kind} identifier does not exist: ${id}`);
+	}
+}
+
+/**
+ * Bun's error for a credential call that raised the Python `OSError` `e`: a `SystemError`
+ * named `${syscall}() failed: ${code}: ${strerror}` with the positive errno. Anything else is
+ * returned unchanged.
+ */
+function credentialError(e: Dynamic, syscall: string): unknown {
+	if (!(e instanceof builtins.OSError)) return e;
+	const name = builtins.__import__("errno").errorcode[e.errno];
+	const code = typeof name === "string" ? name : "UNKNOWN";
+	const err: Dynamic = new Error(`${syscall}() failed: ${code}: ${posix.strerror(e.errno)}`);
+	Object.defineProperty(err, "name", { value: "SystemError", writable: true, configurable: true });
+	err.syscall = syscall;
+	err.errno = e.errno;
+	err.code = code;
+	return err;
+}
+
+/**
+ * `posix[syscall](id)` for `setuid`, `setgid`, `seteuid` and `setegid`, with `id` resolved as
+ * `credentialId` does; a numeric `id` must be a non-negative int32, as in Bun.
+ */
+function setCredential(syscall: string, id: unknown, kind: "User" | "Group"): void {
+	if (typeof id === "number") validateInt32(id, "id", 0);
+	const value = credentialId(id, "id", kind);
+	try {
+		posix[syscall](value);
+	} catch (e) {
+		throw credentialError(e, syscall);
+	}
+}
+
+/** Flushes Python's stdout and stderr before the process image goes away; a closed or broken stream is skipped. */
+function flushStdio(): void {
+	for (const stream of [sys.stdout, sys.stderr]) {
+		try {
+			stream?.flush();
+		} catch {
+			// Nothing more can be written to it.
+		}
+	}
+}
+
+/** The first line of the text file `path`, trimmed, or `undefined` when it cannot be read. */
+function readFirstLine(path: string): string | undefined {
+	try {
+		const file = builtins.open(path, "r");
+		try {
+			return String(file.readline()).trim();
+		} finally {
+			file.close();
+		}
+	} catch {
+		return undefined;
+	}
+}
+
+/** The cgroup memory limit in bytes (libuv's `uv_get_constrained_memory`): 0 when there is none, and off Linux. */
+function cgroupMemoryLimit(): number {
+	if (!sys.platform.startsWith("linux")) return 0;
+	const bytes = Number(readFirstLine("/sys/fs/cgroup/memory.max") ?? readFirstLine("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
+	// cgroup v2 says `max` for no limit; v1 reports a page-rounded INT64_MAX.
+	return Number.isFinite(bytes) && bytes > 0 && bytes < 2 ** 62 ? bytes : 0;
+}
+
+/** `process.report.getReport(err)`: the diagnostic report, with the keys Bun's has. */
+function diagnosticReport(err?: Dynamic): Dynamic {
+	const os = natives.builtin("node:os");
+	const usage = rusage();
+	const uname = posix.uname();
+	const now = new Date();
+	const cpus = os.cpus();
+	const networkInterfaces: Dynamic[] = [];
+	const interfaces = os.networkInterfaces();
+	for (const name in interfaces) {
+		for (const address of interfaces[name]) networkInterfaces.push({ name, ...address });
+	}
+	const source: Dynamic = err ?? codedError("ERR_SYNTHETIC", "JavaScript Callstack");
+	const stack: string[] = [];
+	for (const line of String(source.stack ?? "").split("\n")) {
+		if (line.trimStart().startsWith("at ")) stack.push(line.trim());
+	}
+	const rss = residentSetSize();
+	const cpu = {
+		userCpuSeconds: usage.ru_utime,
+		kernelCpuSeconds: usage.ru_stime,
+		fsActivity: { reads: usage.ru_inblock, writes: usage.ru_oublock },
+	};
+	return {
+		header: {
+			reportVersion: 3,
+			event: "JavaScript API",
+			trigger: "GetReport",
+			filename: null,
+			dumpEventTime: String(now.getTime()),
+			dumpEventTimeStamp: now.toISOString(),
+			processId: process.pid,
+			threadId: 0,
+			cwd: process.cwd(),
+			commandLine: process.argv,
+			nodejsVersion: NODE_VERSION,
+			wordSize: 64,
+			arch: process.arch,
+			platform: process.platform,
+			componentVersions: process.versions,
+			release: process.release,
+			osName: uname.sysname,
+			osRelease: uname.release,
+			osVersion: uname.version,
+			osMachine: uname.machine,
+			host: uname.nodename,
+			cpus,
+			networkInterfaces,
+		},
+		javascriptStack: {
+			message: `${source.name ?? "Error"}${source.code === undefined ? "" : ` [${source.code}]`}: ${source.message}`,
+			stack,
+			errorProperties: source.code === undefined ? {} : { code: source.code },
+		},
+		javascriptHeap: { totalMemory: rss, usedMemory: rss, availableMemory: process.availableMemory() },
+		nativeStack: [],
+		resourceUsage: {
+			...cpu,
+			rss,
+			maxRss: process.resourceUsage().maxRSS * 1024,
+			pageFaults: { IORequired: usage.ru_majflt, IONotRequired: usage.ru_minflt },
+		},
+		uvthreadResourceUsage: cpu,
+		libuv: [],
+		workers: [],
+		environmentVariables: { ...process.env },
+		userLimits: {},
+		sharedObjects: [],
+		cpus,
+		networkInterfaces,
+	};
+}
+
+/**
+ * `process.finalization` (Node's lib/internal/process/finalization.js): `register(obj, fn)`
+ * calls `fn(obj, "exit")` on `exit`, and `registerBeforeExit(obj, fn)` calls
+ * `fn(obj, "beforeExit")` on `beforeExit`, while `obj` is still alive; `unregister(obj)`
+ * forgets it. Entries hold `obj` weakly and leave once it is collected.
+ */
+function createFinalization(): Dynamic {
+	type Entry = { ref: WeakRef<object>; fn: Listener };
+	const entries: { [event: string]: Entry[] } = { exit: [], beforeExit: [] };
+	const run = (event: string) => {
+		for (const entry of entries[event]) {
+			const obj = entry.ref.deref();
+			if (obj !== undefined) entry.fn(obj, event);
+		}
+		uninstall(event);
+	};
+	const listeners: { [event: string]: Listener } = { exit: () => run("exit"), beforeExit: () => run("beforeExit") };
+	function uninstall(event: string): void {
+		entries[event] = [];
+		process.removeListener(event, listeners[event]);
+	}
+	const registry = new FinalizationRegistry((entry: Entry) => {
+		for (const event in entries) {
+			const index = entries[event].indexOf(entry);
+			if (index === -1) continue;
+			entries[event].splice(index, 1);
+			if (entries[event].length === 0) uninstall(event);
+		}
+	});
+	function add(event: string, obj: object, fn: Listener): void {
+		validateObject(obj, "obj", kValidateObjectAllowObjects);
+		validateFunction(fn, "fn");
+		if (entries[event].length === 0) process.on(event, listeners[event]);
+		const entry = { ref: new WeakRef(obj), fn };
+		registry.register(obj, entry, obj);
+		entries[event].push(entry);
+	}
+	return {
+		register(obj: object, fn: Listener): void {
+			add("exit", obj, fn);
+		},
+		registerBeforeExit(obj: object, fn: Listener): void {
+			add("beforeExit", obj, fn);
+		},
+		unregister(obj: object): void {
+			validateObject(obj, "obj", kValidateObjectAllowObjects);
+			registry.unregister(obj);
+			for (const event in entries) {
+				entries[event] = entries[event].filter((entry) => {
+					const held = entry.ref.deref();
+					return held !== undefined && held !== obj;
+				});
+				if (entries[event].length === 0) uninstall(event);
+			}
+		},
+	};
+}
 
 /** The host's `onExit` hook: emits `exit` for a program that ran to its end. */
 function onExit(code: number): number {
@@ -284,7 +536,12 @@ function onExit(code: number): number {
 	return exitStatus(exitCode);
 }
 
+/** The host's uncaught-exception hook: the capture callback, else the `uncaughtException` listeners. */
 function onUncaughtException(err: unknown): void {
+	if (captureCallback !== null) {
+		captureCallback(err);
+		return;
+	}
 	if (process.listenerCount("uncaughtException") === 0) throw err;
 	process.emit("uncaughtException", err, "uncaughtException");
 }
@@ -348,9 +605,33 @@ class Process extends EventEmitter {
 	nextTick: (callback: Listener, ...args: Dynamic[]) => void;
 	hrtime: Dynamic;
 	declare mainModule: Dynamic;
+	/** The Node version Bun reports (`v26.3.0`). */
+	version: string;
+	/** Bun's source revision (`Bun.revision`). */
+	revision: string;
+	/** Always true: the runtime presents itself as Bun. */
+	isBun: boolean;
+	/** Always false: this is not a browser. */
+	browser: boolean;
+	/** Sends a message over the IPC channel; `undefined` without one (`setupChannel`). */
+	send: Dynamic;
+	/** Closes the IPC channel; `undefined` without one (`setupChannel`). */
+	disconnect: Dynamic;
+	/** The IPC channel's handle; `undefined` without one (`setupChannel`). */
+	channel: Dynamic;
+	/** Node's list of loaded internal modules: always empty. */
+	moduleLoadList: string[];
 
 	constructor() {
 		super();
+		this.version = `v${NODE_VERSION}`;
+		this.revision = BUN_REVISION;
+		this.isBun = true;
+		this.browser = false;
+		this.send = undefined;
+		this.disconnect = undefined;
+		this.channel = undefined;
+		this.moduleLoadList = [];
 		this.platform = platformName();
 		this.arch = archName();
 		this.pid = posix.getpid();
@@ -426,9 +707,104 @@ class Process extends EventEmitter {
 	get versions(): Dynamic {
 		if (versionsCache === undefined) {
 			const [icuVersion, unicodeVersion]: string[] = icu.versions();
-			versionsCache = { icu: icuVersion, unicode: unicodeVersion };
+			versionsCache = { node: NODE_VERSION, bun: BUN_VERSION, icu: icuVersion, unicode: unicodeVersion };
 		}
 		return versionsCache;
+	}
+
+	/** The release metadata Bun reports: its own download for this platform, Node's headers. */
+	get release(): Dynamic {
+		if (releaseCache === undefined) {
+			const os = this.platform === "win32" ? "windows" : this.platform;
+			const arch = this.arch === "arm64" ? "aarch64" : this.arch;
+			releaseCache = {
+				name: "node",
+				sourceUrl: `https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-${os}-${arch}.zip`,
+				headersUrl: `https://nodejs.org/download/release/v${NODE_VERSION}/node-v${NODE_VERSION}-headers.tar.gz`,
+			};
+		}
+		return releaseCache;
+	}
+
+	/** The process title: "x2" until assigned (Bun says "bun"). */
+	get title(): string {
+		return title;
+	}
+
+	set title(value: string) {
+		title = String(value);
+	}
+
+	/** The inspector's port: Node's default, 9229 (x2 has no inspector). */
+	get debugPort(): number {
+		return 9229;
+	}
+
+	/** Whether the IPC channel is connected: false without one. */
+	get connected(): boolean {
+		return ipcConnected;
+	}
+
+	/** The Node CLI flags NODE_OPTIONS may carry, as Bun lists them; built on first use. */
+	get allowedNodeEnvironmentFlags(): Set<string> {
+		environmentFlagsCache ??= new Set([
+			"--conditions",
+			"--diagnostic-dir",
+			"--disable-warning",
+			"--dns-result-order",
+			"--enable-source-maps",
+			"--import",
+			"--inspect",
+			"--inspect-brk",
+			"--inspect-port",
+			"--max-http-header-size",
+			"--no-addons",
+			"--no-deprecation",
+			"--no-warnings",
+			"--pending-deprecation",
+			"--perf-basic-prof",
+			"--perf-basic-prof-only-functions",
+			"--perf-prof",
+			"--perf-prof-unwinding-info",
+			"--preserve-symlinks",
+			"--preserve-symlinks-main",
+			"--redirect-warnings",
+			"--require",
+			"-r",
+			"--stack-trace-limit",
+			"--throw-deprecation",
+			"--title",
+			"--trace-deprecation",
+			"--trace-warnings",
+			"--use-bundled-ca",
+			"--use-openssl-ca",
+			"--use-system-ca",
+			"--zero-fill-buffers",
+		]);
+		return environmentFlagsCache;
+	}
+
+	/** Node's diagnostic report API with Bun's keys; `writeReport()` writes nothing and returns "". */
+	get report(): Dynamic {
+		reportCache ??= {
+			compact: false,
+			directory: "",
+			filename: "",
+			getReport: diagnosticReport,
+			reportOnFatalError: false,
+			reportOnSignal: false,
+			reportOnUncaughtException: false,
+			excludeEnv: false,
+			writeReport(_file?: string): string {
+				return "";
+			},
+		};
+		return reportCache;
+	}
+
+	/** Exit-time callbacks for objects that are still alive (`createFinalization`); built on first use. */
+	get finalization(): Dynamic {
+		return finalizationCache ??= createFinalization();
 	}
 
 	get ppid(): number {
@@ -567,6 +943,270 @@ class Process extends EventEmitter {
 		return posix.getegid();
 	}
 
+	/** The supplementary group ids, plus the effective group id when they lack it (as Node lists them). */
+	getgroups(): number[] {
+		const groups: number[] = [];
+		for (const group of posix.getgroups()) groups.push(group);
+		const egid: number = posix.getegid();
+		if (!groups.includes(egid)) groups.push(egid);
+		return groups;
+	}
+
+	/** Sets the supplementary group ids; entries are ids or group names. */
+	setgroups(groups: (number | string)[]): void {
+		validateArray(groups, "groups");
+		const ids: number[] = [];
+		for (let i = 0; i < groups.length; i++) ids.push(credentialId(groups[i], `groups[${i}]`, "Group"));
+		try {
+			posix.setgroups(builtins.list(ids));
+		} catch (e) {
+			throw credentialError(e, "setgroups");
+		}
+	}
+
+	/** Sets the group access list to `user`'s groups (from the group database) plus `extraGroup`. */
+	initgroups(user: number | string, extraGroup: number | string): void {
+		if (typeof user !== "number" && typeof user !== "string") throw invalidArgType("user", ["number", "string"], user);
+		if (typeof extraGroup !== "number" && typeof extraGroup !== "string") {
+			throw invalidArgType("extraGroup", ["number", "string"], extraGroup);
+		}
+		let name = user;
+		if (typeof user === "number") {
+			validateUint32(user, "user");
+			try {
+				name = (pwdModule ??= builtins.__import__("pwd")).getpwuid(user).pw_name;
+			} catch {
+				throw codedError("ERR_UNKNOWN_CREDENTIAL", `User identifier does not exist: ${user}`);
+			}
+		} else {
+			credentialId(user, "user", "User");
+		}
+		const gid = credentialId(extraGroup, "extraGroup", "Group");
+		try {
+			posix.initgroups(name, gid);
+		} catch (e) {
+			throw credentialError(e, "initgroups");
+		}
+	}
+
+	/** Sets the user id; `id` is a number or a user name. */
+	setuid(id: number | string): void {
+		setCredential("setuid", id, "User");
+	}
+
+	/** Sets the group id; `id` is a number or a group name. */
+	setgid(id: number | string): void {
+		setCredential("setgid", id, "Group");
+	}
+
+	/** Sets the effective user id; `id` is a number or a user name. */
+	seteuid(id: number | string): void {
+		setCredential("seteuid", id, "User");
+	}
+
+	/** Sets the effective group id; `id` is a number or a group name. */
+	setegid(id: number | string): void {
+		setCredential("setegid", id, "Group");
+	}
+
+	/**
+	 * Replaces the process image with `execPath`, given `args` as its argv (`argv[0]` included)
+	 * and `env` (default `process.env`), without emitting `exit`. Experimental in Node: the first
+	 * call emits an `ExperimentalWarning`.
+	 */
+	execve(execPath: string, args?: string[], env?: Dynamic): never {
+		if (!execveWarned) {
+			execveWarned = true;
+			this.emitWarning("process.execve is an experimental feature and might change at any time", "ExperimentalWarning");
+		}
+		validateString(execPath, "execPath");
+		const argv = args ?? [];
+		validateArray(argv, "args");
+		for (let i = 0; i < argv.length; i++) {
+			const arg = argv[i];
+			if (typeof arg !== "string" || arg.includes("\u0000")) {
+				throw invalidArgValue(`args[${i}]`, arg, "must be a string without null bytes");
+			}
+		}
+		const source = env ?? this.env;
+		validateObject(source, "env");
+		const environment = builtins.dict();
+		for (const key in source) {
+			const value = source[key];
+			if (typeof value !== "string" || key.includes("\u0000") || value.includes("\u0000")) {
+				throw invalidArgValue("env", source, "must be an object with string keys and values without null bytes");
+			}
+			operator.setitem(environment, key, value);
+		}
+		flushStdio();
+		try {
+			// Python refuses an empty argv, which execve(2) itself allows; the program name stands in.
+			return posix.execve(execPath, builtins.list(argv.length > 0 ? argv : [execPath]), environment);
+		} catch (e) {
+			return uvException(e, "execve", execPath);
+		}
+	}
+
+	/** Ends the process at once with `code` (truncated to 8 bits by the OS), running no `exit` listener. */
+	reallyExit(code?: Dynamic): never {
+		flushStdio();
+		return posix._exit(exitStatus(code));
+	}
+
+	/** The memory the process may still use in bytes: what is left under a cgroup limit, else the free physical memory. */
+	availableMemory(): number {
+		const limit = cgroupMemoryLimit();
+		if (limit > 0) {
+			const used = Number(readFirstLine("/sys/fs/cgroup/memory.current") ?? readFirstLine("/sys/fs/cgroup/memory/memory.usage_in_bytes"));
+			if (Number.isFinite(used)) return Math.max(limit - used, 0);
+		}
+		const pages = operator.contains(posix.sysconf_names, "SC_AVPHYS_PAGES") ? "SC_AVPHYS_PAGES" : "SC_PHYS_PAGES";
+		return posix.sysconf(pages) * posix.sysconf("SC_PAGE_SIZE");
+	}
+
+	/** The cgroup memory limit in bytes; 0 when there is none, and on macOS, as in Node. */
+	constrainedMemory(): number {
+		return cgroupMemoryLimit();
+	}
+
+	/** Node's `getrusage` summary: CPU times in microseconds, `maxRSS` in kilobytes, the rest as counts. */
+	resourceUsage(): Dynamic {
+		const usage = rusage();
+		return {
+			userCPUTime: Math.round(usage.ru_utime * 1e6),
+			systemCPUTime: Math.round(usage.ru_stime * 1e6),
+			// libuv reports kilobytes; macOS counts bytes.
+			maxRSS: sys.platform === "darwin" ? Math.trunc(usage.ru_maxrss / 1024) : usage.ru_maxrss,
+			sharedMemorySize: usage.ru_ixrss,
+			unsharedDataSize: usage.ru_idrss,
+			unsharedStackSize: usage.ru_isrss,
+			minorPageFault: usage.ru_minflt,
+			majorPageFault: usage.ru_majflt,
+			swappedOut: usage.ru_nswap,
+			fsRead: usage.ru_inblock,
+			fsWrite: usage.ru_oublock,
+			ipcSent: usage.ru_msgsnd,
+			ipcReceived: usage.ru_msgrcv,
+			signalsCount: usage.ru_nsignals,
+			voluntaryContextSwitches: usage.ru_nvcsw,
+			involuntaryContextSwitches: usage.ru_nivcsw,
+		};
+	}
+
+	/**
+	 * The calling thread's user and system CPU time in microseconds, since `previous` when given;
+	 * the whole process's where the platform has no per-thread usage (macOS).
+	 */
+	threadCpuUsage(previous?: { user: number; system: number }): { user: number; system: number } {
+		if (previous !== undefined) validateObject(previous, "prevValue");
+		const usage = rusage(true);
+		const user = Math.round(usage.ru_utime * 1e6);
+		const system = Math.round(usage.ru_stime * 1e6);
+		if (previous === undefined) return { user, system };
+		return { user: user - previous.user, system: system - previous.system };
+	}
+
+	/** The kinds of the resources keeping the event loop alive: x2 reports none. */
+	getActiveResourcesInfo(): string[] {
+		return [];
+	}
+
+	/**
+	 * The builtin module `id` names (`fs`, `node:fs`, `bun:sqlite`), as `require` returns it,
+	 * or `undefined` when `id` is not a builtin.
+	 */
+	getBuiltinModule(id: string): Dynamic {
+		validateString(id, "moduleName");
+		if (!natives.isBuiltin(id)) return undefined;
+		const found: string | [Dynamic] | null = natives.resolveRequire(id, "", true);
+		// A builtin name Bun keeps for an npm package x2 lacks resolves to the package instead.
+		if (typeof found !== "string" || found.startsWith("/")) return undefined;
+		return natives.builtin(found);
+	}
+
+	/** Node's deprecated internal bindings: an empty object for every name. */
+	binding(_name: string): Dynamic {
+		return {};
+	}
+
+	/**
+	 * Throws an `ERR_ASSERTION` error (`message`, default "assertion error") when `value` is
+	 * falsy. `message` is a rest parameter so that `length` is 1, as Bun's.
+	 */
+	assert(value: unknown, ...message: string[]): void {
+		if (!value) throw codedError("ERR_ASSERTION", message[0] ?? "assertion error");
+	}
+
+	/** Whether `setUncaughtExceptionCaptureCallback` installed a callback. */
+	hasUncaughtExceptionCaptureCallback(): boolean {
+		return captureCallback !== null;
+	}
+
+	/**
+	 * Makes `fn` receive uncaught exceptions instead of the `uncaughtException` event; `null`
+	 * removes it. Setting a second callback throws, as in Node.
+	 */
+	setUncaughtExceptionCaptureCallback(fn: Listener | null): void {
+		if (fn === null) {
+			captureCallback = null;
+			return;
+		}
+		if (typeof fn !== "function") throw invalidArgType("fn", ["function", "null"], fn);
+		if (captureCallback !== null) {
+			throw codedError(
+				"ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET",
+				"`process.setupUncaughtExceptionCapture()` was called while a capture callback was already active",
+			);
+		}
+		captureCallback = fn;
+		loop.setUncaughtHandler(onUncaughtException);
+	}
+
+	/** Source maps are not applied to stack traces: a no-op. */
+	setSourceMapsEnabled(_enabled: boolean): void {}
+
+	/** Calls `maybeRefable.ref()` when it has one. */
+	ref(maybeRefable: Dynamic): void {
+		if (typeof maybeRefable?.ref === "function") maybeRefable.ref();
+	}
+
+	/** Calls `maybeRefable.unref()` when it has one. */
+	unref(maybeRefable: Dynamic): void {
+		if (typeof maybeRefable?.unref === "function") maybeRefable.unref();
+	}
+
+	/**
+	 * Loads the dotenv file `path` (default `.env`; a string, as Bun requires) into
+	 * `process.env`, parsed as `util.parseEnv` does; keys already set keep their values.
+	 */
+	loadEnvFile(path?: string): void {
+		const file = path === undefined ? ".env" : path;
+		validateString(file, "path");
+		let content: string;
+		try {
+			const handle = builtins.open(file, "rb");
+			try {
+				content = handle.read().decode("utf-8", "replace");
+			} finally {
+				handle.close();
+			}
+		} catch (e) {
+			return uvException(e, "open", file);
+		}
+		const parsed = natives.builtin("node:util").parseEnv(content);
+		const env = this.env;
+		for (const key in parsed) {
+			if (!Object.hasOwn(env, key)) env[key] = parsed[key];
+		}
+	}
+
+	/** `process.stdin`, resumed. */
+	openStdin(): typeof stdin {
+		const input = this.stdin;
+		input.resume();
+		return input;
+	}
+
 	kill(pid: number, signal: number | string = "SIGTERM"): boolean {
 		const number = typeof signal === "number" ? signal : builtins.__import__("signal")[signal];
 		posix.kill(pid, number);
@@ -625,9 +1265,9 @@ const process = new Process();
 /**
  * The IPC channel of a child started with one (`Bun.spawn({ ipc })`, `child_process.fork`):
  * `NODE_CHANNEL_FD` names the socket and `NODE_CHANNEL_SERIALIZATION_MODE` its format; both
- * leave the environment. `process.send`, `connected`, `disconnect` and `channel` appear, and
- * `message`/`disconnect` events arrive; the channel keeps the program alive while it has a
- * `message` or `disconnect` listener.
+ * leave the environment. `process.send`, `disconnect` and `channel` are set, `connected`
+ * turns true, and `message`/`disconnect` events arrive; the channel keeps the program alive
+ * while it has a `message` or `disconnect` listener.
  */
 function setupChannel(): void {
 	const channelKey = builtins.bytes("NODE_CHANNEL_FD", "ascii");
@@ -643,14 +1283,13 @@ function setupChannel(): void {
 	}
 	if (!(fd >= 0)) return;
 	const { channelFromFd, channelClosed, sendArguments, validateMessage } = natives.builtin("internal:bun/ipc");
-	const target = process as Dynamic;
-	target.connected = true;
+	ipcConnected = true;
 	const channel = channelFromFd(fd, mode, {
 		message: (message: unknown, internal: boolean) => {
 			if (!internal) process.emit("message", message, undefined);
 		},
 		close: () => {
-			target.connected = false;
+			ipcConnected = false;
 			loop.nextTick(() => process.emit("disconnect"));
 		},
 	});
@@ -665,7 +1304,7 @@ function setupChannel(): void {
 	process.on("removeListener", (type: unknown) => {
 		if (type === "message" || type === "disconnect") syncRef();
 	});
-	target.send = function send(...args: Dynamic[]): boolean {
+	process.send = function send(...args: Dynamic[]): boolean {
 		const [message, internal, callback]: [unknown, boolean, Dynamic] = sendArguments(args);
 		if (!channel.connected) {
 			const error = channelClosed("Channel closed");
@@ -676,7 +1315,7 @@ function setupChannel(): void {
 		validateMessage(message);
 		return channel.send(message, internal, callback);
 	};
-	target.disconnect = function disconnect(): void {
+	process.disconnect = function disconnect(): void {
 		if (!channel.connected) {
 			const error = codedError("ERR_IPC_DISCONNECTED", "IPC channel is already disconnected", Error);
 			loop.nextTick(() => process.emit("error", error));
@@ -684,7 +1323,7 @@ function setupChannel(): void {
 		}
 		channel.disconnect();
 	};
-	target.channel = {
+	process.channel = {
 		fd,
 		ref: () => channel.ref(),
 		unref: () => channel.unref(),
