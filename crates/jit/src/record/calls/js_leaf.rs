@@ -108,6 +108,9 @@ pub(super) fn record(
         } else if leaf == JsLeaf::DeepEquals {
             let [a, b, strict] = operands(rec, args)?;
             helpers::call(rec, natives::JS_DEEP_EQUALS, &[a, b, strict])?
+        } else if leaf == JsLeaf::StringReplace {
+            let [pattern, replacement] = operands(rec, args)?;
+            helpers::call(rec, natives::JS_REGEXP_REPLACE, &[this, pattern, replacement])?
         } else if leaf == JsLeaf::ArrayPop {
             helpers::call(rec, natives::JS_ARRAY_POP, &[this])?
         } else if on_receiver {

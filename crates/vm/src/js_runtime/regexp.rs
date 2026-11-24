@@ -791,7 +791,9 @@ thread_local! {
     /// The `RegExp` type (address and version) and `Object.prototype` keys version under
     /// which [`builtin_protocol`] last found no `Symbol.match`, `matchAll`, `replace`,
     /// `search` or `split` on the `RegExp` prototype chain.
-    static PROTOCOL_FREE: Cell<(usize, u32, u32)> = const { Cell::new((0, 0, 0)) };
+    /// The accompanying bit says ordinary method lookup also selected the intrinsic
+    /// `exec`; a trace must never derive either proof from a getter's result.
+    static PROTOCOL_FREE: Cell<((usize, u32, u32), bool)> = const { Cell::new(((0, 0, 0), false)) };
 }
 
 /// Whether the `String.prototype` regex methods may run `value` through the builtin
@@ -802,7 +804,7 @@ thread_local! {
 /// `Object.prototype`'s keys change.
 ///
 /// # Errors
-/// A getter on the chain may raise while the answer is first computed.
+/// Property lookup failures while the answer is first computed.
 pub(super) fn builtin_protocol(rt: &mut Rt, value: Value) -> PyResult<bool> {
     if !is_plain(rt, value) || objects::attrs::existing_dict(rt, value).is_some() {
         return Ok(false);
@@ -816,7 +818,7 @@ pub(super) fn builtin_protocol(rt: &mut Rt, value: Value) -> PyResult<bool> {
     if state.1 == 0 || keys == 0 || super::class_prototype::reparented(rt, ty) {
         return Ok(false);
     }
-    if PROTOCOL_FREE.get() == state {
+    if PROTOCOL_FREE.get().0 == state {
         return Ok(true);
     }
     use super::symbols::Matcher;
@@ -824,16 +826,27 @@ pub(super) fn builtin_protocol(rt: &mut Rt, value: Value) -> PyResult<bool> {
         let key = super::symbols::matcher(rt, which);
         // An `Object.prototype` entry must be absent, not undefined: its keys version does
         // not see a later store of a function there.
-        if objects::dict::lookup(rt, object_proto, key)?.is_some() || !get_prop(rt, value, key)?.is_undefined() {
+        // Probe raw namespaces: Get (even one returning undefined) could run an
+        // accessor for this or an unrelated protocol and cannot establish absence.
+        for base in objects::mro::mro_types(ty) {
+            if objects::dict::lookup(rt, super::type_namespace(base), key)?.is_some() {
+                return Ok(false);
+            }
+        }
+        if objects::dict::lookup(rt, object_proto, key)?.is_some()
+            || (super::class_prototype::has_view(ty) && !super::class_prototype::instance_lookup_misses(rt, ty, key))
+        {
             return Ok(false);
         }
     }
-    PROTOCOL_FREE.set(state);
+    let exec = name(rt, "exec")?;
+    let intrinsic_exec = objects::attrs::unbound_method(rt, value, exec)?.is_some_and(|f| is_intrinsic_exec(f, value));
+    PROTOCOL_FREE.set((state, intrinsic_exec));
     Ok(true)
 }
 
 /// A read-only, callback-free regex step. Never warm the protocol cache here:
-/// establishing it can invoke getters, while a trace's inlined frames are virtual.
+/// establishing it takes the ordinary property lookup path.
 pub(super) fn trace_readable(rt: &Rt, re: Value, protocol: bool) -> bool {
     if !last_index_field(rt, re).is_some_and(Value::is_int) || rt.heap().alloc_observed() {
         return false;
@@ -842,7 +855,10 @@ pub(super) fn trace_readable(rt: &Rt, re: Value, protocol: bool) -> bool {
     if !native::get::<Compiled>(&program).is_some_and(|p| !p.flags.global && !p.flags.sticky) {
         return false;
     }
-    if !protocol { return true; }
+    !protocol || cached_protocol(rt, re)
+}
+
+fn cached_protocol(rt: &Rt, re: Value) -> bool {
     let ty = rt.type_of(re);
     let Some(proto) = Gc::<objects::dict::Dict>::exact(super::state_rt(rt, &super::JS_OBJECT_PROTO_KEY)) else {
         return false;
@@ -850,7 +866,16 @@ pub(super) fn trace_readable(rt: &Rt, re: Value, protocol: bool) -> bool {
     let keys = proto.keys_version.get();
     objects::attrs::existing_dict(rt, re).is_none() && !super::class_prototype::reparented(rt, ty)
         && ty.version.get() != 0 && keys != 0 && keys != objects::dict::KEYS_UNCACHEABLE
-        && PROTOCOL_FREE.get() == (ty.as_ptr().addr(), ty.version.get(), keys)
+        && PROTOCOL_FREE.get().0 == (ty.as_ptr().addr(), ty.version.get(), keys)
+}
+
+/// The trace never warms a cache or looks up a property: every decline precedes even
+/// the global reset of `lastIndex`. A plain integer field cannot run coercion code.
+pub(super) fn trace_replaceable(rt: &Rt, re: Value) -> bool {
+    if !last_index_field(rt, re).is_some_and(Value::is_int) || rt.heap().alloc_observed() {
+        return false;
+    }
+    PROTOCOL_FREE.get().1 && cached_protocol(rt, re)
 }
 
 /// `[[GetOwnProperty]]` of a plain `RegExp`'s `lastIndex` while it lives in its field.
@@ -1565,7 +1590,7 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
         roots.set(2, replacement);
         with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
             let functional = is_callable(rt, replacement);
-            let template = if functional { Vec::new() } else {
+            if !functional {
                 let value = js_to_string(rt, replacement)?;
                 roots.set(2, value);
                 let text = Gc::<Str>::exact(value).expect("ToString returns a string");
@@ -1596,6 +1621,9 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                     let mut next = 0;
                     set_last_index(rt, re, 0)?;
                     program.for_each_span(units, flags.sticky, |at, to| {
+                        // A run already equal to the replacement needs no copy.
+                        // The next changed span will include it in its prefix.
+                        if &bytes[at..to] == literal { return; }
                         if out.capacity() == 0 { out.reserve(bytes.len() - (to - at) + literal.len()); }
                         out.extend_from_slice(&bytes[next..at]);
                         out.extend_from_slice(literal);
@@ -1605,8 +1633,7 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                     out.extend_from_slice(&bytes[next..]);
                     return string::from_latin1(rt, &out);
                 }
-                utf16_units(text)
-            };
+            }
             let results = if flags.global {
                 all_matches(rt, re, units)?
             } else {
@@ -1618,6 +1645,11 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
             {
                 return Ok(result);
             }
+            // Coercion occurred before matching, but a miss needn't copy the
+            // replacement into UTF-16 just to return the original subject.
+            let template = if functional { Vec::new() } else {
+                utf16_units(Gc::<Str>::exact(roots[2]).expect("rooted replacement string"))
+            };
             let callback = functional.then(|| super::callback::Callback::new(replacement, Value::UNDEFINED));
             let mut out = Vec::with_capacity(units.len());
             let mut next = 0;

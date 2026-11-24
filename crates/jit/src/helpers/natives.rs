@@ -13,6 +13,9 @@ super::js_helpers!(natives;
     JS_DEEP_EQUALS => ("js_deep_equals", deep_equals, &[TH, VL, VL, VL], IrType::VAL, Effects::LOAD),
     /// Fixed-arity math, string, and read-only array/object operations.
     JS_LEAF => ("js_leaf", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
+    /// Intrinsic RegExp replacement may write `lastIndex`; a declined call changes nothing.
+    JS_REGEXP_REPLACE => ("js_regexp_replace", regexp_replace, &[TH, VL, VL, VL], IrType::VAL,
+        ALLOC_RAISE.with(Effects::STORE)),
     /// Floor, ceiling, truncation and fround on checked number arguments.
     JS_NUMERIC_LEAF => ("js_numeric_leaf", numeric, &[ArgKind::I64, ArgKind::F64], IrType::VAL, Effects::PURE),
     /// A double Math.min/Math.max reduction step, preserving NaN and signed zero.
@@ -109,6 +112,11 @@ unsafe extern "C" fn deep_equals(th: *mut Thread, a: Value, b: Value, strict: Va
     // SAFETY: the running trace owns the thread and holds the operands live.
     vm::js_runtime::try_deep_equals(unsafe { runtime(th) }, a, b, strict)
         .map_or(Value::UNBOUND, Value::from_bool).to_bits()
+}
+
+unsafe extern "C" fn regexp_replace(th: *mut Thread, subject: Value, pattern: Value, replacement: Value) -> u64 {
+    // SAFETY: the trace owns the running thread and roots all operands.
+    to_abi(JsLeaf::StringReplace.run(unsafe { runtime(th) }, subject, pattern, replacement))
 }
 
 /// The trace holds the native arguments live and publishes its state for allocating entries.

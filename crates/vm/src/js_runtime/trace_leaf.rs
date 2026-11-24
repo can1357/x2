@@ -63,6 +63,7 @@ pub enum JsLeaf {
     StringCharAt,
     StringAt,
     StringMatch,
+    StringReplace,
     RegExpTest,
     StringLocaleCompare,
     StringTrim,
@@ -134,6 +135,7 @@ impl JsLeaf {
                 "codePointAt" => StringCodePointAt,
                 "indexOf" => StringIndexOf,
                 "match" => StringMatch,
+                "replace" => StringReplace,
                 "localeCompare" => StringLocaleCompare,
                 "trim" => StringTrim,
                 "includes" => StringIncludes,
@@ -199,7 +201,7 @@ impl JsLeaf {
         matches!(self, ArrayPush | ArrayPop | ArrayJoin | ArraySlice | ArrayIndexOf
             | StringCharCodeAt | StringCodePointAt | StringIndexOf | StringSlice
             | StringSplit | StringUpper | StringLower | StringPadStart | StringPadEnd | ObjectHasOwnProperty
-            | StringCharAt | StringAt | StringMatch | StringLocaleCompare | StringTrim
+            | StringCharAt | StringAt | StringMatch | StringReplace | StringLocaleCompare | StringTrim
             | StringIncludes | StringLastIndexOf | ArrayIncludes)
     }
 
@@ -231,7 +233,7 @@ impl JsLeaf {
             ArrayPop | StringUpper | StringLower | StringTrim | MapKeys | MapValues | MapEntries | MapSize
             | SetKeys | SetEntries | SetSize | IteratorNext => Some(0),
             Imul | ArraySlice | ArrayIndexOf | StringIndexOf | StringLastIndexOf | StringIncludes | StringSlice | ObjectHasOwn
-            | StringSplit | StringPadStart | StringPadEnd | ArrayIncludes | ReflectGet | MapSet => Some(2),
+            | StringSplit | StringReplace | StringPadStart | StringPadEnd | ArrayIncludes | ReflectGet | MapSet => Some(2),
             _ => Some(1),
         }
     }
@@ -254,6 +256,7 @@ impl JsLeaf {
             }),
             StringSplit => receiver.is_str() && (a0.is_str() || a0.is_undefined()) && plain(a1),
             StringMatch => receiver.is_str() && super::regexp::trace_readable(rt, a0, true),
+            StringReplace => receiver.is_str() && a1.is_str() && super::regexp::trace_replaceable(rt, a0),
             RegExpTest => a0.is_str() && super::regexp::trace_readable(rt, receiver, false),
             StringLocaleCompare => receiver.is_str() && a0.is_str() && super::intl::default_collator_ready(rt),
             StringUpper | StringLower | StringTrim => receiver.is_str(),
@@ -344,6 +347,7 @@ impl JsLeaf {
             StringIncludes => protos::string_includes(rt, Value::NONE, &method),
             StringLastIndexOf => protos::string_last_index_of(rt, Value::NONE, &method),
             StringMatch => super::regexp::regexp_match(rt, a0, receiver),
+            StringReplace => super::regexp::regexp_replace(rt, a0, receiver, a1, false),
             RegExpTest => super::regexp::regexp_test(rt, receiver, &[a0]),
             StringLocaleCompare => super::intl::locale_compare(rt, receiver, a0, Value::UNDEFINED, Value::UNDEFINED),
             ObjectKeys => globals::object_keys(rt, Value::NONE, &args),

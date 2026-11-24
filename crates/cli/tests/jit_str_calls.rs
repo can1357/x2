@@ -67,6 +67,14 @@ fn javascript_char_at_and_split_join_match_node() {
     );
 }
 
+#[test]
+fn javascript_regexp_replace_traces_with_last_index_and_protocol_guards() {
+    let program = data!("jit_regexp_replace.js");
+    same_everywhere(program, "regexp replace ok\n");
+    let (listing, log) = run(&["--jit=on", "--baseline=off", "--jit-hotloop=3", "--jit-dump=ir,trace"], program);
+    assert!(listing.contains("call:js_regexp_replace"), "missing RegExp replace leaf:\n{listing}\n{log}");
+}
+
 /// `sep.join(s.split(old))` becomes one `str_split_join` and `len(s.encode(...))` one
 /// `str_utf8_len`: no native method call (split, join or encode) and no generic step.
 #[test]
