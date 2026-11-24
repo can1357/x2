@@ -1898,15 +1898,33 @@ fn js_new(
         let ctor_ref = value_ref(rec, insn.b)?;
         guard_identity(rec, ctor_ref, ctor)?;
         let class_ref = guard_constructor_class(rec, class)?;
+        // Only `throw new E(…)` can lose its construction to an elided throw.
+        let thrown = super::decode(rec.code(), insn.next)
+            .is_some_and(|next| next.op == Op::RAISE && next.a == insn.a);
+        // SAFETY: the recording's thread is stopped between two instructions; no other
+        // borrow of its runtime is live here.
+        let rt_mut = unsafe { &mut vm::VmThread::from_thread(rec.st().th).rt };
+        let droppable = thrown
+            && js_runtime::trace_error_droppable(rt_mut, class).map_err(|_| Abort("exception"))?;
         let message = if insn.c == 2 {
-            let value = value_ref(rec, insn.b + 1)?;
+            // A dropped construction keeps no helper to refuse a message that became an
+            // object: the message's kind is guarded instead.
+            let value = if droppable {
+                rec.get(insn.b + 1)?
+            } else {
+                value_ref(rec, insn.b + 1)?
+            };
             rec.boxed(value)?
         } else {
             kval(rec, Value::UNDEFINED)?
         };
         let inline = rec.inline_stack_locations(insn.pc)?;
+        let mark = rec.ir().nins();
         let error = helpers::call(rec, helpers::constructors::JS_NEW_ERROR, &[class_ref, message, inline])?;
         rec.guard_accepted(error)?;
+        if droppable {
+            rec.constructed_exception(insn, mark, error);
+        }
         rec.set(insn.a, error);
         return Ok(true);
     }

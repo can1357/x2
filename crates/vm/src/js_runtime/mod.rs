@@ -38,8 +38,8 @@ mod fs_native;
 mod function_props;
 mod globals;
 pub use globals::{
-    builtin_string_conversion, exact_error_constructor, trace_error_constructor, trace_error_message,
-    trace_new_error,
+    builtin_string_conversion, exact_error_constructor, trace_error_constructor, trace_error_droppable,
+    trace_error_message, trace_new_error,
 };
 mod host;
 mod host_asyncio;
@@ -1303,6 +1303,9 @@ fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return Ok(value);
     }
     if let Some(ty) = Gc::<Type>::downcast(ctor) {
+        if let Some(error) = globals::new_plain_error(rt, ty, rest)? {
+            return Ok(error);
+        }
         if let Some(JsNewPlan::Class(_, init)) = js_class_new_plan(rt, ty) {
             return crate::scratch::rooted(vm_of(rt), 2, |vm, roots| {
                 let rt = &mut vm.rt;

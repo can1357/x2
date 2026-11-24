@@ -1543,7 +1543,9 @@ but the values and property descriptors of each Error are independently mutable.
 numeric stack limit applies at construction, including to inlined frames; formatting still
 happens on the first read. An allocation observer, callback-taking coercion, or non-plain
 stack limit declines the helper before observable work. Throwing the result uses the ordinary
-caught-raise path, including its traceback and implicit chaining.
+caught-raise path, including its traceback and implicit chaining, unless the throw is elided
+(below). Outside a trace `new` of such a class with at most a primitive message builds the
+same instance through the same constructor (`js_runtime::globals::new_plain_error`).
 
 **Elided exceptions** (`X2_JIT_NOELIDE` turns them off). A raise caught by a loop-frame
 handler needs no exception object, traceback, chaining or handled-exception swap when nothing
@@ -1586,9 +1588,49 @@ therefore resumes at the raising instruction with the state before it: the inter
 the exception there itself, unwinds and runs the handler. Every instruction recorded in the
 window is checked again (`Elided::unobserving`: the list above, plus `BR_TRUE`/`BR_FALSE` on
 other registers and forward `JMP`s to a later `except` clause); anything else, a recorded step
-(`CALLG`) or an inlined call aborts the recording (`elided exception observed`). Tracing and
+(`CALLG`) or an inlined call aborts the recording (`elided exception observed`), and so does a
+raise inside the window, which would chain to the exception. The recorder notes the handler of
+such a recording (`Recorder::observed`, by its address, for every later recording): a raise
+caught there is recorded natively from then on, so the anchor is recorded again without the
+elision instead of being given up until it is blacklisted. Tracing and
 monitoring stop traces from being entered (the engine inhibits them), and the handler runs no
 call that could switch them on.
+
+**Elided JavaScript throws** (`Recorder::js_elidable`). `throw new E(message)` in the loop
+frame or through inlined frames, of a registered Error class the trace constructs
+(`js_new_error`) from a primitive message, is elided with its construction when the `catch`
+clause that takes it cannot observe the error. The construction is dropped only when it runs
+no code (`js_runtime::trace_error_droppable`: no finalizer, `Error.stackTraceLimit` a plain
+number, both fixed by the class version the construction guards); the message's kind is then
+guarded, since no helper is left to decline an object, and the window starts with the
+allocation-observer check the helper makes.
+
+A `catch` clause differs from an `except` clause: it always calls `JsUnwrapExc` on the
+exception and usually binds the result, a local. The scan follows the one path the thrown
+error takes from the handler's target to its `EXC_LEAVE`, knowing the error itself (the
+interpreter has built it when the `RAISE` is recorded). On that path:
+- `MOVE` and the `JsUnwrapExc` call (the identity for an exact Error instance) may copy it;
+- `instanceof` against a class in a register the path loaded as a constant or a global may
+  test it: the two classes fix the outcome (`js_runtime::instance_of_type`), and the
+  `JS_BR_TRUTHY` (or `JS_UNARY` `!`) on that outcome is followed;
+- constant, global and cell loads, `CLEAR`, forward `JMP`s and `JS_BINOP`, `JS_BINOP_K` and
+  `JS_UNARY` on registers holding neither the error nor the saved handled exception may run;
+- at `EXC_LEAVE` no register live from there on may still hold the error. A parameter is a
+  local, which is always live: the TypeScript compiler empties it (`CLEAR`) on every way out
+  of its clause, where the binding goes out of scope.
+
+Any other instruction, and a branch on anything but such an outcome, leaves the throw
+unelided: a clause that reads a property of the error, stores it, calls with it, rethrows it,
+captures the parameter in a closure, or writes a captured variable.
+
+The window is recorded as an `except` clause's is, with every snapshot the dropped
+construction's `CALL`. No IR value stands for the error: while the handler is recorded the
+interpreter runs it underneath, so a register holds the error when its value is that object
+(`Recorder::js_unobserving` rejects any other read of such a register, and of the saved one).
+`instanceof` of it records the class-side guards only (the right operand's identity and
+version, the `Symbol.hasInstance` tables), the error's exact class being what the dropped
+construction guarded. At `EXC_LEAVE` the frame's registers are checked against the live set
+again.
 
 **Bound clauses that read only `args`** (`Recorder::args_elidable`). A raise through inlined
 frames of an instance the instruction right before constructed natively (as above), caught by a

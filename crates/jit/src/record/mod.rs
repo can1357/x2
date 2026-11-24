@@ -66,17 +66,21 @@ use abi::{
     CALLER_BASE_SLOT, CallerBase, Ctl, FRAME_HEADER_SLOTS, FUNC_SLOT, FrameInfo, FrameKind,
     FrameRet, INFO_SLOT, Ins, Kind, Op, Operands, RET_SLOT, Role, St, Thread, Value, Wide,
 };
-use compiler::opflags::{JS_UNARY_TOSTRING, RAISE_EXC, RAISE_JS, YIELD_DELEGATED};
-use compiler::{CodeFlags, ExceptionEntry, LiveSets};
+use compiler::opflags::{
+    JS_BR_CMP_CONST, JS_BR_IF_TRUE, JS_OP_INSTANCEOF, JS_UNARY_BOOL, JS_UNARY_NOT,
+    JS_UNARY_TOSTRING, RAISE_EXC, RAISE_JS, YIELD_DELEGATED,
+};
+use compiler::{CodeFlags, ExceptionEntry, Intrinsic, LiveSets};
 use gc::Roots;
 use objects::Gc;
 use objects::string::Str;
 use vm::VmThread;
 use vm::code::Code;
 use vm::cpu_profile::Charge;
-use vm::function::Function;
+use vm::function::{Function, frame_function};
 use vm::generator::{AnyGen, GenKind, GenState, INFO_FEED_RESUMER};
 use vm::jit_api::{AnchorKind, JSTITCH, JitEngine, RecordSink, is_anchor};
+use vm::js_runtime;
 use vm::quicken::core_word;
 use vm::state::{JIT_DUMP_IR, JIT_DUMP_TRACE};
 
@@ -896,6 +900,10 @@ pub struct Recorder {
     /// Instruction addresses whose native trace body refused at run time
     /// (`calls::may_trace_native`), shared by every recording of the engine.
     refused_natives: Rc<RefCell<HashSet<usize>>>,
+    /// Handler addresses where a recording gave an elided raise up because the handler
+    /// observed the exception ([`Self::observed`]): a raise caught there is recorded natively
+    /// from then on. Shared by every recording of the engine.
+    observing_handlers: Rc<RefCell<HashSet<usize>>>,
 }
 
 impl core::fmt::Debug for Recorder {
@@ -1099,6 +1107,7 @@ impl Recorder {
             dependencies: Vec::new(),
             deps_stale: false,
             refused_natives: Rc::default(),
+            observing_handlers: Rc::default(),
         };
         // Snapshot 0: the header with nothing changed, covering the first instruction (the
         // loop optimisation copies the iteration from snapshot 1 on).
@@ -3802,7 +3811,7 @@ impl Recorder {
             // An elided raise's handler runs only register work (jit.md §11): a step through
             // the interpreter or a call could observe the exception.
             if self.elided.is_some() && (self.generic || !self.frames.is_empty()) {
-                return Err(Abort("elided exception observed"));
+                return Err(self.observed());
             }
             Ok(())
         });
@@ -4055,6 +4064,11 @@ impl Recorder {
         if self.code.handler_at(insn.pc).is_none() || self.fused.is_some() {
             return Err(Abort("exception"));
         }
+        if self.elided.is_some() {
+            // A raise in the handler chains to the exception being handled, which the trace
+            // never built.
+            return Err(self.observed());
+        }
         self.ir.rollback(self.insn_start);
         self.slots.clone_from(&self.insn_slots);
         self.pc = insn.pc;
@@ -4070,15 +4084,8 @@ impl Recorder {
             self.eliding = false;
             if raised?.is_some() {
                 // The raise is proved (its guards are recorded); nothing builds the exception.
-                self.elided = Some(Elided {
-                    snap: self.snapshot_with(insn.pc, self.insn_slots.clone())?,
-                    exc_dst: entry.exc_dst as usize,
-                    saved,
-                    bound: None,
-                });
-                self.set(entry.exc_dst as usize, IrRef::NONE);
-                self.caught = Some(entry.target);
-                return Ok(());
+                let snap = self.snapshot_with(insn.pc, self.insn_slots.clone())?;
+                return self.open_elided(self.code, &entry, snap, saved, None);
             }
         }
         if let Some(exception) = access::raise_natively(self, &insn)? {
@@ -4100,9 +4107,10 @@ impl Recorder {
     /// Whether an exception the loop-frame handler `entry` of `code` takes is unobservable up
     /// to its `EXC_LEAVE` (jit.md §11 "Elided exceptions"): the handler's matching path binds
     /// no name and does only register work; the register `EXC_ENTER` saves the previous
-    /// handled exception in, when it is. `None` under `X2_JIT_NOELIDE`.
+    /// handled exception in, when it is. `None` under `X2_JIT_NOELIDE` and for a handler an
+    /// earlier recording found observing ([`Self::observed`]).
     fn elidable(&self, code: Gc<Code>, entry: &ExceptionEntry) -> Option<usize> {
-        if self.knobs.noelide {
+        if self.knobs.noelide || self.observes(code, entry) {
             return None;
         }
         let exc = entry.exc_dst as usize;
@@ -4137,9 +4145,9 @@ impl Recorder {
     /// then deletes `name` and leaves (jit.md §11 "Elided exceptions"): the register
     /// `EXC_ENTER` saves the previous handled exception in, and the clause's [`Bound`]. The
     /// traceback, context and frames the raise would build are then unobservable. `None`
-    /// under `X2_JIT_NOELIDE`.
+    /// under `X2_JIT_NOELIDE` and for a handler an earlier recording found observing.
     fn args_elidable(&self, code: Gc<Code>, entry: &ExceptionEntry) -> Option<(usize, Bound)> {
-        if self.knobs.noelide {
+        if self.knobs.noelide || self.observes(code, entry) {
             return None;
         }
         let exc = entry.exc_dst as usize;
@@ -4208,6 +4216,299 @@ impl Recorder {
         None
     }
 
+    /// [`Self::elidable`] for a JavaScript `catch` clause, which always unwraps the exception
+    /// and usually binds it: whether the clause `entry` of `code` (run by `function`) leaves
+    /// the exception `thrown` unobserved from its target to its `EXC_LEAVE`, on the one path
+    /// `thrown` takes through it (jit.md §11 "Elided exceptions"); the register `EXC_ENTER`
+    /// saves the previous handled exception in, when it does.
+    ///
+    /// `thrown` must be an instance of an exact Error class, which `JsUnwrapExc` gives back
+    /// as it is. The path may move it between registers, test it with `instanceof` against
+    /// a class (the two classes fix the outcome, and the branch on it is followed) and do
+    /// register work that reads neither it nor the saved register. No register live after
+    /// the `EXC_LEAVE` (by `live`, the live sets of `code`) may still hold it. A branch on
+    /// anything else is not followed: the clause is then not elided.
+    fn js_elidable(
+        &self,
+        code: Gc<Code>,
+        live: &LiveSets,
+        function: Value,
+        entry: &ExceptionEntry,
+        thrown: Value,
+    ) -> Option<usize> {
+        let rt = access::runtime(self);
+        if self.knobs.noelide
+            || self.observes(code, entry)
+            || !js_runtime::exact_error_constructor(rt, rt.type_of(thrown).value(rt))
+        {
+            return None;
+        }
+        // SAFETY: the active recording's live runtime.
+        let unwrap = unsafe { VmThread::from_rt_ref(rt) }.intrinsic(Intrinsic::JsUnwrapExc);
+        let exc = entry.exc_dst as usize;
+        let mut held = vec![(exc, Held::Thrown)];
+        let mut saved = None;
+        let mut offset = entry.target;
+        for _ in 0..JS_CLAUSE_SCAN {
+            let insn = decode(code, offset)?;
+            offset = insn.next;
+            let at = |slot: usize| Held::at(&held, slot);
+            let reads = |slot: usize| saved == Some(slot) || at(slot) == Some(Held::Thrown);
+            let written = match insn.op {
+                Op::EXC_ENTER if insn.d as usize == exc && saved.is_none() => {
+                    saved = Some(insn.a);
+                    continue;
+                }
+                Op::EXC_LEAVE => {
+                    let row = live.index_of(insn.next)?;
+                    let escapes = held
+                        .iter()
+                        .any(|&(reg, what)| what == Held::Thrown && live.contains(row, reg as u32));
+                    return (saved == Some(insn.a) && !escapes).then_some(insn.a);
+                }
+                Op::NOP => continue,
+                Op::JMP if insn.target() > insn.pc => {
+                    offset = insn.target();
+                    continue;
+                }
+                Op::JS_BR_TRUTHY if insn.target() > insn.pc => {
+                    let Some(Held::Value(test)) = at(insn.a).filter(|_| saved != Some(insn.a))
+                    else {
+                        return None;
+                    };
+                    if !test.is_bool() {
+                        return None;
+                    }
+                    if test.as_bool() == (insn.b as u32 == JS_BR_IF_TRUE) {
+                        offset = insn.target();
+                    }
+                    continue;
+                }
+                Op::CLEAR => {
+                    let cleared = insn.a..insn.a + insn.d as usize;
+                    if saved.is_some_and(|saved| cleared.contains(&saved)) {
+                        return None;
+                    }
+                    held.retain(|(reg, _)| !cleared.contains(reg));
+                    continue;
+                }
+                Op::LOAD_CONST => code.consts().get(insn.d as usize).copied().map(Held::Value),
+                Op::LOAD_GLOBAL => {
+                    let site = code.global_sites().get(insn.d as usize)?;
+                    // SAFETY: `function` is the exact function in the header of the frame
+                    // running `code`.
+                    let function = unsafe { frame_function(function) };
+                    let found = crate::helpers::global_lookup_now(
+                        function.globals(),
+                        function.builtins(),
+                        site.name,
+                    );
+                    (!found.is_unbound()).then_some(Held::Value(found))
+                }
+                Op::LOAD_SMALLINT | Op::LOAD_NONE | Op::LOAD_BOOL | Op::LOAD_CELL => None,
+                Op::MOVE if saved != Some(insn.d as usize) => at(insn.d as usize),
+                Op::CALL
+                    if insn.c == 1
+                        && at(insn.b) == Some(Held::Thrown)
+                        && insn.b.checked_sub(2).and_then(at) == Some(Held::Value(unwrap)) =>
+                {
+                    Some(Held::Thrown)
+                }
+                Op::JS_BINOP
+                    if js::binop_op(&insn) == JS_OP_INSTANCEOF
+                        && at(insn.b) == Some(Held::Thrown) =>
+                {
+                    let Some(Held::Value(ctor)) = at(insn.c) else {
+                        return None;
+                    };
+                    let class = Gc::<objects::Type>::downcast(ctor)?;
+                    if js_runtime::has_instance_override(rt, ctor) {
+                        return None;
+                    }
+                    let outcome = js_runtime::instance_of_type(rt, thrown, class)?;
+                    Some(Held::Value(Value::from_bool(outcome)))
+                }
+                Op::JS_BINOP if !reads(insn.b) && !reads(insn.c) => None,
+                Op::JS_BINOP_K if !reads(insn.b) => None,
+                Op::JS_UNARY if !reads(insn.b) => match (at(insn.b), insn.c as u32) {
+                    (Some(Held::Value(test)), flags @ (JS_UNARY_NOT | JS_UNARY_BOOL))
+                        if test.is_bool() =>
+                    {
+                        let outcome = test.as_bool() ^ (flags == JS_UNARY_NOT);
+                        Some(Held::Value(Value::from_bool(outcome)))
+                    }
+                    _ => None,
+                },
+                _ => return None,
+            };
+            if saved == Some(insn.a) {
+                return None;
+            }
+            held.retain(|&(reg, _)| reg != insn.a);
+            held.extend(written.map(|what| (insn.a, what)));
+        }
+        None
+    }
+
+    /// How the loop-frame handler `entry` of `code` lets a raise of `exception` be elided
+    /// ([`Self::elidable`]; [`Self::js_elidable`] with `live`, the code's live sets, for
+    /// JavaScript code): the register its `EXC_ENTER` saves in, and for a `catch` clause the
+    /// exception its registers are compared with.
+    fn elision(
+        &self,
+        code: Gc<Code>,
+        live: &LiveSets,
+        entry: &ExceptionEntry,
+        exception: Value,
+    ) -> Option<(usize, Option<Value>)> {
+        if !code.has_flags(CodeFlags::JS) {
+            return self.elidable(code, entry).map(|saved| (saved, None));
+        }
+        // SAFETY: the loop frame is live and its header holds its function.
+        let function = unsafe { vm::frame::header(self.frame_base, FUNC_SLOT) };
+        self.js_elidable(code, live, function, entry, exception)
+            .map(|saved| (saved, Some(exception)))
+    }
+
+    /// Opens the window of an elided raise the loop-frame handler `entry` of `code` takes:
+    /// until the handler's `EXC_LEAVE` (register `saved`) every exit takes `snap`, the state
+    /// before the raise, and the handler's exception register reads as a placeholder.
+    ///
+    /// A JavaScript `catch` clause (`thrown`, [`Self::js_elidable`]) got its exception from a
+    /// `new` the raise dropped, which declines under an allocation observer: the window
+    /// starts with the same check.
+    fn open_elided(
+        &mut self,
+        code: Gc<Code>,
+        entry: &ExceptionEntry,
+        snap: SnapParts,
+        saved: usize,
+        thrown: Option<Value>,
+    ) -> RecResult<()> {
+        let exc_dst = entry.exc_dst as usize;
+        self.set(exc_dst, IrRef::NONE);
+        self.elided = Some(Elided {
+            snap,
+            exc_dst,
+            saved,
+            bound: None,
+            handler: code.at(entry.target).addr(),
+            thrown,
+        });
+        self.caught = Some(entry.target);
+        if thrown.is_some() {
+            self.needsnap = true;
+            crate::helpers::guard_unobserved_allocs(self)?;
+        }
+        Ok(())
+    }
+
+    /// Whether an earlier recording gave up an elided raise into the handler `entry` of
+    /// `code` because the handler observed the exception ([`Self::observed`]).
+    fn observes(&self, code: Gc<Code>, entry: &ExceptionEntry) -> bool {
+        self.observing_handlers
+            .borrow()
+            .contains(&code.at(entry.target).addr())
+    }
+
+    /// The abort of a recording whose elided raise turns out to be observed. The handler is
+    /// noted first: the next recording raises there natively instead of giving up again.
+    fn observed(&self) -> Abort {
+        if let Some(elided) = &self.elided {
+            self.observing_handlers.borrow_mut().insert(elided.handler);
+        }
+        Abort("elided exception observed")
+    }
+
+    /// The exception of the elided JavaScript `throw` whose `catch` clause is being recorded
+    /// ([`Self::js_elidable`]). No IR value stands for it: a register holds it when the
+    /// interpreter's register holds this value.
+    pub(super) fn elided_exception(&self) -> Option<Value> {
+        self.elided.as_ref().and_then(|elided| elided.thrown)
+    }
+
+    /// Whether the `CALL` `insn` is a `catch` clause's `JsUnwrapExc` of `thrown`.
+    fn unwraps(&self, insn: &Insn, thrown: Value) -> bool {
+        // SAFETY: the active recording's live runtime.
+        let unwrap = unsafe { VmThread::from_rt_ref(access::runtime(self)) }
+            .intrinsic(Intrinsic::JsUnwrapExc);
+        insn.c == 1
+            && self.value(insn.b) == thrown
+            && insn
+                .b
+                .checked_sub(2)
+                .is_some_and(|callee| self.value(callee) == unwrap)
+    }
+
+    /// [`Elided::unobserving`] for the JavaScript `catch` clause of `elided`, whose exception
+    /// is `thrown`: whether `insn`, about to run, leaves it and the saved handled exception
+    /// unobserved. Registers are judged by what they hold now, so copies need no tracking:
+    /// `MOVE`, the clause's `JsUnwrapExc` call and the left operand of an `instanceof`
+    /// against another register may read the exception; constant, global and cell loads,
+    /// `CLEAR`, forward `JMP`s and the JavaScript operators and branches may run on other
+    /// registers. Nothing may read or write the saved register.
+    fn js_unobserving(&self, elided: &Elided, thrown: Value, insn: &Insn) -> bool {
+        let reads = |slot: usize| slot == elided.saved || self.value(slot) == thrown;
+        let admitted = match insn.op {
+            Op::EXC_ENTER => return insn.d as usize == elided.exc_dst,
+            Op::EXC_LEAVE => return insn.a == elided.saved,
+            Op::NOP => return true,
+            Op::JMP => return insn.target() > insn.pc,
+            Op::JS_BR_TRUTHY => return !reads(insn.a),
+            Op::JS_BR_CMP => {
+                return !reads(insn.a)
+                    && (insn.c as u32 & JS_BR_CMP_CONST != 0 || !reads(insn.b));
+            }
+            Op::CLEAR => return !(insn.a..insn.a + insn.d as usize).contains(&elided.saved),
+            Op::LOAD_CONST
+            | Op::LOAD_SMALLINT
+            | Op::LOAD_NONE
+            | Op::LOAD_BOOL
+            | Op::LOAD_GLOBAL
+            | Op::LOAD_CELL => true,
+            Op::MOVE => insn.d as usize != elided.saved,
+            Op::CALL => self.unwraps(insn, thrown),
+            Op::JS_BINOP
+                if js::binop_op(insn) == JS_OP_INSTANCEOF && self.value(insn.b) == thrown =>
+            {
+                !reads(insn.c)
+            }
+            Op::JS_BINOP => !reads(insn.b) && !reads(insn.c),
+            Op::JS_BINOP_K | Op::JS_UNARY => !reads(insn.b),
+            _ => false,
+        };
+        admitted && insn.a != elided.saved
+    }
+
+    /// `EXC_LEAVE` of an elided raise's handler: the window ends here, unless what follows
+    /// can still reach the exception. That is the `RERAISE` of a `finally` or a cleanup for
+    /// a Python handler, and for a JavaScript clause any register live from here on that
+    /// still holds the exception.
+    fn leave_elided(&mut self, insn: &Insn) -> RecResult<()> {
+        let Some(elided) = &self.elided else {
+            return Ok(());
+        };
+        let leaves = match (elided.thrown, &elided.bound) {
+            (Some(thrown), _) => self.live.index_of(insn.next).is_some_and(|row| {
+                (0..self.code.framesize()).all(|slot| {
+                    self.value(slot) != thrown || !self.live.contains(row, slot as u32)
+                })
+            }),
+            (None, Some(bound)) => leaves_bound_handler(self.code, insn.next, bound.local),
+            (None, None) => leaves_handler(self.code, insn.next),
+        };
+        if !leaves {
+            return Err(self.observed());
+        }
+        if let Some(elided) = self.elided.take()
+            && elided.bound.is_some()
+        {
+            // The kept object is dead past the clause (its name is deleted next).
+            self.set(elided.exc_dst, IrRef::NONE);
+        }
+        Ok(())
+    }
+
     /// Whether the raise being recorded is elided (`access::raised_by` then builds nothing).
     pub(super) const fn eliding(&self) -> bool {
         self.eliding
@@ -4259,12 +4560,14 @@ impl Recorder {
 
     /// Records `insn` before it runs.
     fn record(&mut self, insn: &Insn) -> RecResult<()> {
-        if self
-            .elided
-            .as_ref()
-            .is_some_and(|elided| !elided.unobserving(insn))
-        {
-            return Err(Abort("elided exception observed"));
+        if let Some(elided) = &self.elided {
+            let unobserved = match elided.thrown {
+                Some(thrown) => self.js_unobserving(elided, thrown, insn),
+                None => elided.unobserving(insn),
+            };
+            if !unobserved {
+                return Err(self.observed());
+            }
         }
         if self.profiled
             && let Some(charge) = vm::cpu_profile::frame_change(insn.form)
@@ -4280,6 +4583,16 @@ impl Recorder {
             .flatten();
         match insn.op {
             Op::NOP => Ok(()),
+            // The only call a `catch` clause of an elided throw makes (`js_unobserving`): its
+            // `JsUnwrapExc` of the exception, an exact Error instance, which it gives back.
+            Op::CALL if self.elided_exception().is_some() => {
+                let callee_slot = insn.b.checked_sub(2).ok_or(Abort("malformed call window"))?;
+                let callee = self.value(callee_slot);
+                let callee_ref = access::value_ref(self, callee_slot)?;
+                calls::guard_identity(self, callee_ref, callee)?;
+                self.set(insn.a, IrRef::NONE);
+                Ok(())
+            }
             Op::MOVE
             | Op::CLEAR
             | Op::LOAD_CONST
@@ -4401,26 +4714,7 @@ impl Recorder {
                 control::exc_match_elided(self, insn)
             }
             Op::EXC_LEAVE if self.elided.as_ref().is_some_and(|e| e.saved == insn.a) => {
-                // A `finally` (or a clause's cleanup) re-raises the exception after it.
-                let local = self
-                    .elided
-                    .as_ref()
-                    .and_then(|elided| elided.bound.as_ref())
-                    .map(|bound| bound.local);
-                let leaves = match local {
-                    Some(local) => leaves_bound_handler(self.code, insn.next, local),
-                    None => leaves_handler(self.code, insn.next),
-                };
-                if !leaves {
-                    return Err(Abort("elided exception observed"));
-                }
-                if let Some(elided) = self.elided.take()
-                    && elided.bound.is_some()
-                {
-                    // The kept object is dead past the clause (its name is deleted next).
-                    self.set(elided.exc_dst, IrRef::NONE);
-                }
-                Ok(())
+                self.leave_elided(insn)
             }
             Op::EXC_MATCH => control::exc_match(self, insn),
             Op::EXC_ENTER => control::exc_enter(self, insn),
@@ -5043,7 +5337,7 @@ impl Recorder {
     /// cause) in inlined frames whose call in the loop frame a handler covers, no inlined
     /// frame having one.
     ///
-    /// When the handler cannot observe the exception ([`Self::elidable`]) and the raise needs
+    /// When the handler cannot observe the exception ([`Self::elision`]) and the raise needs
     /// no object (a class whose call only allocates, or an instance the instruction before
     /// constructed that way, whose construction is dropped), the raise is elided (jit.md §11):
     /// the inlined frames are left with nothing built, and until `EXC_LEAVE` every exit is
@@ -5085,7 +5379,9 @@ impl Recorder {
         let Some(entry) = outer_code.handler_at(outer_pc).filter(|_| caught) else {
             return Err(Abort("no enclosing loop-frame handler"));
         };
-        if let Some(saved) = self.elidable(outer_code, &entry) {
+        if let Some((saved, thrown)) =
+            self.elision(outer_code, &outer.caller_live, &entry, exception)
+        {
             let snap = if let Some(new) = self.raised_new(insn) {
                 // The construction goes with the raise: an exit replays both.
                 self.ir.rollback(new.mark);
@@ -5099,16 +5395,7 @@ impl Recorder {
             };
             if let Some(snap) = snap {
                 self.leave_inlined()?;
-                let exc_dst = entry.exc_dst as usize;
-                self.set(exc_dst, IrRef::NONE);
-                self.elided = Some(Elided {
-                    snap,
-                    exc_dst,
-                    saved,
-                    bound: None,
-                });
-                self.caught = Some(entry.target);
-                return Ok(());
+                return self.open_elided(outer_code, &entry, snap, saved, thrown);
             }
         }
         if let Some((saved, bound)) = self.args_elidable(outer_code, &entry)
@@ -5127,6 +5414,8 @@ impl Recorder {
                 exc_dst,
                 saved,
                 bound: Some(bound),
+                handler: outer_code.at(entry.target).addr(),
+                thrown: None,
             });
             self.caught = Some(entry.target);
             return Ok(());
@@ -5197,7 +5486,7 @@ impl Recorder {
     /// exception instance or of a class [`Self::raised_class`] accepts.
     ///
     /// Elided (jit.md §11) when the handler cannot observe the exception
-    /// ([`Self::elidable`]) and the raise needs no object: a class whose call only allocates,
+    /// ([`Self::elision`]) and the raise needs no object: a class whose call only allocates,
     /// or an instance the instruction before constructed that way into a register dead at the
     /// handler, whose construction is dropped; until `EXC_LEAVE` every exit is the state
     /// before the raise (or the construction). Otherwise the exception (its exact type
@@ -5213,8 +5502,7 @@ impl Recorder {
         if !Self::native_raise(insn, instance, class.is_some()) {
             return generic::callg(self, insn);
         }
-        let exc_dst = entry.exc_dst as usize;
-        if let Some(saved) = self.elidable(self.code, &entry) {
+        if let Some((saved, thrown)) = self.elision(self.code, &self.live, &entry, exception) {
             let reg = u32::try_from(insn.a).map_err(|_| Abort("slot out of range"))?;
             let dead = self
                 .live
@@ -5240,22 +5528,14 @@ impl Recorder {
                 None
             };
             if let Some(snap) = snap {
-                self.set(exc_dst, IrRef::NONE);
-                self.elided = Some(Elided {
-                    snap,
-                    exc_dst,
-                    saved,
-                    bound: None,
-                });
-                self.caught = Some(entry.target);
-                return Ok(());
+                return self.open_elided(self.code, &entry, snap, saved, thrown);
             }
         }
         let raised = self.raised_value(insn, class)?;
         // SAFETY: the loop frame is live and its header holds its function.
         let function = unsafe { vm::frame::header(self.frame_base, FUNC_SLOT) };
         let handled = self.raise_caught(raised, function, insn.pc)?;
-        self.set(exc_dst, handled);
+        self.set(entry.exc_dst as usize, handled);
         self.caught = Some(entry.target);
         Ok(())
     }
@@ -5336,13 +5616,14 @@ impl Recorder {
     }
 
     /// The exception the instruction right before `insn`, a `RAISE A` without cause in the
-    /// same frame, constructed into R[A] ([`Self::constructed_exception`]), with nothing
-    /// recorded since.
+    /// same frame (JavaScript's `throw` included: it raises an exception instance as it is),
+    /// constructed into R[A] ([`Self::constructed_exception`]), with nothing recorded since.
     fn raised_new(&self, insn: &Insn) -> Option<NewException> {
+        let flags = insn.c as u32;
         self.new_exception
             .as_ref()
             .filter(|new| {
-                insn.c as u32 == RAISE_EXC
+                (flags == RAISE_EXC || flags == (RAISE_EXC | RAISE_JS))
                     && new.slot == self.baseslot + insn.a
                     && new.next == insn.pc
                     && new.count + 1 == self.count
@@ -5947,6 +6228,27 @@ struct Group {
     pc: u32,
 }
 
+/// Instructions [`Recorder::js_elidable`] follows through a `catch` clause before giving up.
+const JS_CLAUSE_SCAN: usize = 64;
+
+/// What [`Recorder::js_elidable`] knows a register of the clause to hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Held {
+    /// The elided exception.
+    Thrown,
+    /// This value: a constant, a global as it resolves now, or an `instanceof` outcome.
+    Value(Value),
+}
+
+impl Held {
+    /// What `held` records for register `slot`.
+    fn at(held: &[(usize, Self)], slot: usize) -> Option<Self> {
+        held.iter()
+            .find(|&&(reg, _)| reg == slot)
+            .map(|&(_, what)| what)
+    }
+}
+
 /// An elided raise ([`Recorder::elided`]): the snapshot of the state before it and its
 /// handler's registers.
 #[derive(Clone, Debug)]
@@ -5962,6 +6264,13 @@ struct Elided {
     /// the exception object is kept (without traceback, context or unwinding), and `exc_dst`
     /// holds it.
     bound: Option<Bound>,
+    /// The handler's address in the execution copy (what `Recorder::observing_handlers`
+    /// notes).
+    handler: usize,
+    /// For a JavaScript `catch` clause ([`Recorder::js_elidable`]): the exception the
+    /// interpreter raised under the recording, which the clause's registers are compared
+    /// with.
+    thrown: Option<Value>,
 }
 
 /// The handler of an elided raise whose exception is kept for its `args`
@@ -6241,6 +6550,9 @@ pub struct TraceRecorder {
     /// Instruction addresses whose native trace body refused at run time, for every
     /// recording ([`Recorder`]'s `refused_natives`).
     refused_natives: Rc<RefCell<HashSet<usize>>>,
+    /// Handlers that observed an exception a recording had elided, for every recording
+    /// ([`Recorder`]'s `observing_handlers`).
+    observing_handlers: Rc<RefCell<HashSet<usize>>>,
 }
 
 impl core::fmt::Debug for TraceRecorder {
@@ -6265,6 +6577,7 @@ impl TraceRecorder {
             aborts: RefCell::new(Vec::new()),
             live_roots: RefCell::new(None),
             refused_natives: Rc::default(),
+            observing_handlers: Rc::default(),
         }
     }
 
@@ -6481,6 +6794,7 @@ impl TraceCompiler for TraceRecorder {
         let describe = self.dump & JIT_DUMP_TRACE != 0;
         let mut recorder = Recorder::new(id, vm, start, self.knobs, describe)?;
         recorder.refused_natives = Rc::clone(&self.refused_natives);
+        recorder.observing_handlers = Rc::clone(&self.observing_handlers);
         *self.live_roots.borrow_mut() = Some(Rc::clone(&recorder.roots));
         *self.active.borrow_mut() = Some(Box::new(recorder));
         vm.jit_recording_changed();

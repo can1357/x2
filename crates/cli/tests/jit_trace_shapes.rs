@@ -12,7 +12,9 @@
 //! JS `sort` and `toSorted` by `a - b` or `b - a` and `reduce` by `a + b` give the general
 //! path's results (outputs from node), from the comparator's first use on.
 //! The `jit_shape_js_error*.js` programs (outputs from node) construct built-in JS errors in
-//! the trace, without hot exits or start chains at the `new`.
+//! the trace, without hot exits or start chains at the `new`. The `jit_shape_js_throw*.js`
+//! programs (outputs from node) throw errors their `catch` clause cannot observe, which the
+//! trace neither builds nor raises, and errors it observes after all.
 
 use std::process::Command;
 
@@ -498,6 +500,65 @@ fn builtin_errors_have_the_same_fields_under_every_tier() {
         "35 224291674\nError|\"7\"|Error: 7|true|true|Error: 7\n\
          Error|\"outer\"|Error: outer|true|true|Error: outer 5\n\
          message 0 3999 2 3\n",
+    );
+}
+
+/// The helpers a trace calls to build, raise and catch an exception.
+const RAISING: [&str; 5] = [
+    "call:js_new_error",
+    "call:raise_caught",
+    "call:raise_through",
+    "call:exc_swap",
+    "call:exc_set",
+];
+
+/// `throw new RangeError(i)` caught by a clause that only tests the error's class or ignores
+/// it, in the loop's frame and through inlined calls: nothing of the exception is left in
+/// any trace (jit.md §11 "Elided exceptions").
+#[test]
+fn a_throw_its_catch_clause_cannot_observe_is_elided() {
+    let program = data!("jit_shape_js_throw_elided.js");
+    same_everywhere(program, "15000 30000 90000 20000/10000\n");
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-dump=ir"], program);
+    let left: Vec<&str> = RAISING
+        .into_iter()
+        .filter(|helper| listing.contains(helper))
+        .collect();
+    assert!(left.is_empty(), "the traces still call {left:?}:\n{listing}");
+}
+
+/// The same throws when the error is observed after all, or stops being unobservable while
+/// the loop runs (the clause's class replaced, `Symbol.hasInstance` defined, the message
+/// turned into an object, arithmetic leaving the int range inside the clause): node's output
+/// under every tier, with the `catch` parameter's scoping unchanged.
+#[test]
+fn observed_throws_are_raised_for_real() {
+    same_everywhere(
+        data!("jit_shape_js_throw_observed.js"),
+        "20000/10000 20000/10000 70368744187664 30000/10000 30000\n\
+         30000:29999:true:RangeError: 29999\n\
+         30000:29999 15000/15000 10000/20000/30000\n\
+         undefined,c0c1c2,r,0,2,outer,f,t,ab,a\n\
+         30000\n",
+    );
+}
+
+/// A clause that takes a step through the interpreter, which only the recording finds: the
+/// elision is given up once, and the next recording of the loop raises there natively
+/// instead of being given up again.
+#[test]
+fn a_clause_found_observing_is_recorded_without_the_elision() {
+    let program = data!("jit_shape_js_throw_stepped.js");
+    same_everywhere(program, "60000\n");
+    let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    let given_up = log
+        .lines()
+        .filter(|line| line.starts_with("[jit] abort") && line.contains("elided exception observed"))
+        .count();
+    assert_eq!(given_up, 1, "{log}");
+    assert!(
+        log.contains("[jit] install trace 1: loop at pc "),
+        "the loop was not recorded again:\n{log}"
     );
 }
 

@@ -1845,6 +1845,10 @@ fn instanceof(rec: &mut Recorder, insn: &Insn, lhs: Operand, rhs: Operand) -> Re
         return generic::callg(rec, insn);
     }
     let (value, ctor) = (lhs.value(rec), rhs.value(rec));
+    // An elided throw's exception (jit.md §11) is no IR value: the construction the throw
+    // dropped guarded its exact class, which answers for it. Anything that needs the object
+    // itself takes the generic step, which gives the elision up.
+    let elided = rec.elided_exception() == Some(value);
     if let Some(class) = Gc::<Type>::downcast(ctor) {
         let rt = access::runtime(rec);
         // A class with a `Symbol.hasInstance` method answers by calling it.
@@ -1856,7 +1860,8 @@ fn instanceof(rec: &mut Recorder, insn: &Insn, lhs: Operand, rhs: Operand) -> Re
         let actual_version = (ordinary.is_some() && value.is_heap()).then(|| rt.type_of(value).version.get());
         let observed = if let Some(result) = ordinary {
             result
-        } else if let Some(target) = js_runtime::cached_instance_target(rt, class)
+        } else if !elided
+            && let Some(target) = js_runtime::cached_instance_target(rt, class)
             && let Some(result) = instance_chain(rec, lhs, target)?
         {
             result
@@ -1879,17 +1884,19 @@ fn instanceof(rec: &mut Recorder, insn: &Insn, lhs: Operand, rhs: Operand) -> Re
         // Defining `Symbol.hasInstance` on the class (or a base) later changes its version.
         let version = class.version.get();
         crate::deps::guard_version(rec, ctor, expected, Field::TypeVersion, version, version)?;
-        let object = lhs.load(rec)?;
-        if let Some(version) = actual_version {
-            access::guard_type_version(rec, object, version)?;
-        } else if value.kind() == Kind::Special {
-            let expected = rec.kval(value)?;
-            guard_identity(rec, object, expected)?;
+        if !elided {
+            let object = lhs.load(rec)?;
+            if let Some(version) = actual_version {
+                access::guard_type_version(rec, object, version)?;
+            } else if value.kind() == Kind::Special {
+                let expected = rec.kval(value)?;
+                guard_identity(rec, object, expected)?;
+            }
         }
         rec.set(insn.a, IrBuf::kbool(observed));
         return Ok(());
     }
-    if js_runtime::instance_of_function_fast(access::runtime(rec), value, ctor).is_some() {
+    if !elided && js_runtime::instance_of_function_fast(access::runtime(rec), value, ctor).is_some() {
         let lhs = lhs.load(rec)?;
         let rhs = rhs.load(rec)?;
         let value = helpers::call(rec, members::JS_FUNCTION_INSTANCEOF, &[lhs, rhs])?;

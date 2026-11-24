@@ -328,7 +328,13 @@ pub(crate) enum BlockKind<'a> {
         key: u32,
     },
     /// An exception handler: leaving restores the previously handled exception.
-    Handler(Reg),
+    Handler {
+        /// The register holding the previously handled exception.
+        saved: Reg,
+        /// A `catch` clause's uncaptured identifier parameter, emptied on every way out of
+        /// the clause ([`Cx::leave_handler`]).
+        param: Option<Reg>,
+    },
     /// A scope with `using` declarations: leaving disposes its resources.
     Dispose {
         /// The scope's disposal stack (`Intrinsic::JsAddDisposable`'s list).

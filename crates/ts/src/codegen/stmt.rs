@@ -767,9 +767,7 @@ impl<'a> Cx<'a> {
             let inner = self.u().blocks.split_off(index);
             match block.kind {
                 BlockKind::Finally { body, key } => self.scoped(BlockKey::Finally(key), body),
-                BlockKind::Handler(saved) => {
-                    self.e().ad(Op::EXC_LEAVE, saved, ());
-                }
+                BlockKind::Handler { saved, param } => self.leave_handler(saved, param),
                 BlockKind::Dispose { stack, is_async } => self.dispose(stack, None, is_async),
                 BlockKind::Iterator { iterator, is_async } => {
                     self.close_iterator(iterator, None, is_async);
@@ -828,7 +826,7 @@ impl<'a> Cx<'a> {
             matches!(
                 block.kind,
                 BlockKind::Finally { .. }
-                    | BlockKind::Handler(_)
+                    | BlockKind::Handler { .. }
                     | BlockKind::Dispose { .. }
                     | BlockKind::Iterator { .. }
             )
@@ -1537,7 +1535,7 @@ impl<'a> Cx<'a> {
         let cleanup_exception = self.alloc();
         let cleanup = self.label();
         self.e().ad(Op::EXC_ENTER, saved, exception);
-        self.push_block(BlockKind::Handler(saved));
+        self.push_block(BlockKind::Handler { saved, param: None });
         let region = self.e().push_handler(cleanup, cleanup_exception);
         self.scoped(BlockKey::Finally(span.start), finalizer);
         self.e().pop_handler(region);
@@ -1552,6 +1550,18 @@ impl<'a> Cx<'a> {
         self.e().set_location(location);
         self.free_reg(exception);
         self.bind(end);
+    }
+
+    /// Leaves an exception handler: `EXC_LEAVE` restores the previously handled exception
+    /// from `saved`. A `catch` clause first empties its parameter's register `param`: the
+    /// binding is out of scope from here on, so the caught value neither stays reachable
+    /// through a dead register nor has to exist for a trace that elided the throw (jit.md
+    /// §11 "Elided exceptions").
+    fn leave_handler(&mut self, saved: Reg, param: Option<Reg>) {
+        if let Some(param) = param {
+            self.e().ad(Op::CLEAR, param, Count(1));
+        }
+        self.e().ad(Op::EXC_LEAVE, saved, ());
     }
 
     fn try_catch(&mut self, block: &'a [Stmt<'a>], handler: Option<&'a CatchClause<'a>>, span: Span) {
@@ -1571,8 +1581,17 @@ impl<'a> Cx<'a> {
         let saved = self.alloc();
         let cleanup_exception = self.alloc();
         let cleanup = self.label();
+        let param = match &handler.param {
+            Some(Pattern::Ident(_, span)) => self.t.refs.get(span.start).and_then(|binding| {
+                match self.storage(binding) {
+                    Storage::Slot(slot) => Some(slot),
+                    _ => None,
+                }
+            }),
+            _ => None,
+        };
         self.e().ad(Op::EXC_ENTER, saved, exception);
-        self.push_block(BlockKind::Handler(saved));
+        self.push_block(BlockKind::Handler { saved, param });
         let region = self.e().push_handler(cleanup, cleanup_exception);
         self.set_loc(handler.span);
         self.enter_block(BlockKey::Catch(handler.span.start), &handler.body);
@@ -1593,10 +1612,10 @@ impl<'a> Cx<'a> {
         self.e().pop_handler(region);
         self.pop_block();
         self.e().set_location(Location::NONE);
-        self.e().ad(Op::EXC_LEAVE, saved, ());
+        self.leave_handler(saved, param);
         self.e().jump_hidden(after);
         self.bind(cleanup);
-        self.e().ad(Op::EXC_LEAVE, saved, ());
+        self.leave_handler(saved, param);
         self.e().ad(Op::RERAISE, cleanup_exception, Flags(0));
         self.regs().release_to(saved);
         self.e().set_location(location);

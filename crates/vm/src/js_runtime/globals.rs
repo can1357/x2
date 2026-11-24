@@ -2499,11 +2499,12 @@ pub fn trace_error_constructor(rt: &Rt, ctor: Value) -> Option<Gc<Type>> {
     let init = class.slot(objects::Slot::Init)?;
     let error = type_rt(rt, &JS_ERROR_TYPE)?;
     let base = rt.ty(BuiltinType::BaseException);
+    let args = Gc::<Str>::downcast(rt.name(objects::Name::Args))?;
     // The fast constructor initializes the args field itself. A redefined initializer or
     // args descriptor must still run; the recorder guards the versions of these slots.
     (objects::descr::native_def(init).is_some_and(|def| def.name == "__init__")
         && Gc::<objects::descr::NativeFunction>::downcast(init).and_then(|f| f.owner()) == Some(error)
-        && mro::lookup_name(rt, class, objects::Name::Args) == mro::lookup_name(rt, base, objects::Name::Args))
+        && mro::lookup_cached(rt, class, args) == mro::lookup_cached(rt, base, args))
         .then_some(class)
 }
 
@@ -2515,6 +2516,18 @@ fn plain_stack_limit(rt: &mut Rt) -> PyResult<Option<usize>> {
     };
     let key = Gc::<Str>::exact(name(rt, "stackTraceLimit")?).expect("interned name");
     Ok(dict::get_str(type_namespace(error), key).and_then(number_of).map(|n| n.max(0.0) as usize))
+}
+
+/// Whether a trace may leave out the `new` of `class` (accepted by
+/// [`trace_error_constructor`]) when nothing reads the instance, as the recorder's elided
+/// throws do (jit.md §11): building it would run no code, because the class has no
+/// finalizer and `Error.stackTraceLimit` is the plain number [`trace_new_error`] reads.
+/// Any store to either class changes the version the recorder guards.
+///
+/// # Errors
+/// `MemoryError` when the property name cannot be interned.
+pub fn trace_error_droppable(rt: &mut Rt, class: Gc<Type>) -> PyResult<bool> {
+    Ok(!class.has_flags(TypeFlags::HAS_FINALIZER) && plain_stack_limit(rt)?.is_some())
 }
 
 /// A message whose JS string conversion cannot call user code.
@@ -2572,6 +2585,23 @@ pub unsafe fn trace_new_error(rt: &mut Rt, class: Gc<Type>, message: Value, inli
         }
         Ok(instance)
     })
+}
+
+/// `new class(message?)` outside a trace, for an exact Error class and a message whose
+/// conversion runs no code: the instance [`trace_new_error`] builds from the prepared key
+/// layout. `None` leaves the construction to the class's `__new__` and `__init__`: another
+/// class, an options argument, an object message, an allocation observer, or a stack limit
+/// that is not a plain number.
+pub(super) fn new_plain_error(rt: &mut Rt, class: Gc<Type>, args: &[Value]) -> PyResult<Option<Value>> {
+    let message = arg(args, 0);
+    if args.len() > 1 || !class.has_flags(TypeFlags::BASE_EXC_SUBCLASS) || !trace_error_message(message) {
+        return Ok(None);
+    }
+    let Some(class) = trace_error_constructor(rt, class.value(rt)) else { return Ok(None) };
+    let inline = rt.shared().consts.empty_tuple;
+    // SAFETY: `trace_error_constructor` accepted the class just now, and nothing ran since.
+    let error = unsafe { trace_new_error(rt, class, message, inline) }?;
+    Ok((!error.is_missing()).then_some(error))
 }
 
 /// The `message` of an error, or `str(exc)` for Python exceptions.
