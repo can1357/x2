@@ -611,6 +611,38 @@ pub const ALLOC_BIGINT: CallId = CallId(131);
 pub const JS_BIGINT_UNARY: CallId = CallId(132);
 /// `a op b` (`op` is a JS comparison selector) of a BigInt and another BigInt, Number or boolean. Pure.
 pub const JS_BIGINT_COMPARE: CallId = CallId(133);
+/// Python's `str` ordering (`string::compare`, code-point order) of two exact strs: -1, 0 or
+/// 1 as an `i64`, for the recorder to compare with 0. Pure.
+pub const STR_COMPARE: CallId = CallId(134);
+/// `JavaScript` `a op b` (`op` one of `JS_OP_LT`, `JS_OP_LE`, `JS_OP_GT`, `JS_OP_GE`) of two
+/// exact strs through the runtime's own `IsLessThan` (`js_compare_lt`, UTF-16 code-unit
+/// order): `True` or `False`. Pure.
+pub const JS_STR_COMPARE: CallId = CallId(135);
+/// `convert(a) == convert(b)` ([`STR_FOLD_BOTH`]) or `convert(a) == b` of two exact strs for
+/// the [`STR_FOLD_UPPER`]/[`STR_FOLD_CASEFOLD`] conversion (`lower` without either), Python's
+/// or, with [`STR_FOLD_JS`], `JavaScript`'s: `True`, `False`, `UNBOUND` (not two exact strs)
+/// or `ERR`. Latin-1 operands compare unit by unit; others build the converted strs.
+pub const STR_EQ_FOLD: CallId = CallId(136);
+/// `text[start:stop] == other` of two exact strs without building the slice, the bounds
+/// clamped by [`STR_SLICE_PY`] (ints or `None`), [`STR_SLICE_JS`] or [`STR_SUBSTRING_JS`]
+/// (ints or `undefined`, a text of at most two-byte units): `True`, `False`, or `UNBOUND`
+/// for other operands. Pure.
+pub const STR_EQ_SLICE: CallId = CallId(137);
+
+/// [`STR_EQ_FOLD`]'s flag for `upper`.
+pub const STR_FOLD_UPPER: i64 = 1;
+/// [`STR_EQ_FOLD`]'s flag for `casefold`.
+pub const STR_FOLD_CASEFOLD: i64 = 2;
+/// [`STR_EQ_FOLD`]'s flag converting the second operand too.
+pub const STR_FOLD_BOTH: i64 = 4;
+/// [`STR_EQ_FOLD`]'s flag for the `JavaScript` conversions.
+pub const STR_FOLD_JS: i64 = 8;
+/// [`STR_EQ_SLICE`] with Python's slice bounds.
+pub const STR_SLICE_PY: i64 = 0;
+/// [`STR_EQ_SLICE`] with `String.prototype.slice`'s bounds.
+pub const STR_SLICE_JS: i64 = 1;
+/// [`STR_EQ_SLICE`] with `String.prototype.substring`'s bounds.
+pub const STR_SUBSTRING_JS: i64 = 2;
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -758,6 +790,121 @@ extern "C" fn js_bigint_compare(a: Value, b: Value, op: u32) -> u64 {
     vm::js_runtime::js_bigint_compare(op, a, b)
         .map_or(Value::UNBOUND, Value::from_bool)
         .to_bits()
+}
+
+/// [`STR_COMPARE`]. Reads only the immutable strs the recorder guarded exact.
+extern "C" fn str_compare(a: Value, b: Value) -> i64 {
+    match (Gc::<Str>::downcast(a), Gc::<Str>::downcast(b)) {
+        (Some(x), Some(y)) => string::compare(x, y) as i64,
+        _ => 0,
+    }
+}
+
+/// [`JS_STR_COMPARE`]: `>` and `<=` swap the operands of `IsLessThan` as the interpreter's
+/// `js_binop_slow` does; `<=` and `>=` negate it.
+///
+/// # Safety
+/// `th` is the running thread; `a` and `b` are exact strs (no conversion runs user code).
+unsafe extern "C" fn js_str_compare(th: *mut Thread, a: Value, b: Value, op: i64) -> u64 {
+    use compiler::opflags::{JS_OP_GT, JS_OP_LE, JS_OP_LT};
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let op = u32::try_from(op).unwrap_or(u32::MAX);
+    let (x, y, negated) = match op {
+        JS_OP_LT => (a, b, false),
+        JS_OP_GT => (b, a, false),
+        JS_OP_LE => (b, a, true),
+        _ => (a, b, true),
+    };
+    match vm::js_runtime::js_compare_lt(rt, x, y) {
+        Ok(Some(less)) => Value::from_bool(less != negated),
+        _ => Value::UNBOUND,
+    }
+    .to_bits()
+}
+
+/// [`STR_EQ_FOLD`].
+///
+/// # Safety
+/// `th` is the running thread with the trace's state published; the values are live.
+unsafe extern "C" fn str_eq_fold(th: *mut Thread, a: Value, b: Value, mode: i64) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    let (Some(x), Some(y)) = (Gc::<Str>::exact(a), Gc::<Str>::exact(b)) else {
+        return Value::UNBOUND.to_bits();
+    };
+    let map = if mode & STR_FOLD_UPPER != 0 {
+        string::CaseMap::Upper
+    } else if mode & STR_FOLD_CASEFOLD != 0 {
+        string::CaseMap::Fold
+    } else {
+        string::CaseMap::Lower
+    };
+    let both = mode & STR_FOLD_BOTH != 0;
+    if mode & STR_FOLD_JS == 0 {
+        return to_abi(string::case_eq(rt, x, y, map, both).map(Value::from_bool));
+    }
+    if let Some(equal) = string::latin1_case_eq(x, y, map, both) {
+        return Value::from_bool(equal).to_bits();
+    }
+    let leaf = if map == string::CaseMap::Upper {
+        vm::js_runtime::JsLeaf::StringUpper
+    } else {
+        vm::js_runtime::JsLeaf::StringLower
+    };
+    let undefined = Value::UNDEFINED;
+    let converted = match leaf.run(rt, a, undefined, undefined) {
+        Ok(value) => value,
+        Err(error) => return to_abi(Err(error)),
+    };
+    let other = if both {
+        objects::runtime::try_rooted(rt, 1, |rt, roots| {
+            roots.set(0, converted);
+            leaf.run(rt, b, undefined, undefined)
+        })
+    } else {
+        Ok(b)
+    };
+    to_abi(other.map(|other| {
+        Value::from_bool(match (Gc::<Str>::exact(converted), Gc::<Str>::exact(other)) {
+            (Some(x), Some(y)) => string::eq(x, y),
+            _ => false,
+        })
+    }))
+}
+
+/// [`STR_EQ_SLICE`]. Reads only the immutable strs.
+extern "C" fn str_eq_slice(text: Value, start: Value, stop: Value, other: Value, mode: i64) -> u64 {
+    let (Some(text), Some(other)) = (Gc::<Str>::exact(text), Gc::<Str>::exact(other)) else {
+        return Value::UNBOUND.to_bits();
+    };
+    let len = string::len(text);
+    let (lo, hi) = if mode == STR_SLICE_PY {
+        if !list::unit_part(start) || !list::unit_part(stop) {
+            return Value::UNBOUND.to_bits();
+        }
+        let (lo, count) = list::unit_bounds(start, stop, len);
+        (lo, lo + count)
+    } else {
+        // Without astral code points, UTF-16 indices are code-point indices.
+        let part = |value: Value| value.is_int() || value.is_undefined();
+        if string::unit_width(text) > 2 || !part(start) || !part(stop) {
+            return Value::UNBOUND.to_bits();
+        }
+        let signed = i64::try_from(len).unwrap_or(i64::MAX);
+        let index = |value: Value, default: i64| {
+            if value.is_undefined() {
+                return default;
+            }
+            let n = value.as_int();
+            let n = if n < 0 && mode == STR_SLICE_JS { n.saturating_add(signed) } else { n };
+            n.clamp(0, signed)
+        };
+        let (a, b) = (index(start, 0), index(stop, signed));
+        let (lo, hi) = if mode == STR_SLICE_JS { (a, b.max(a)) } else { (a.min(b), a.max(b)) };
+        (lo as usize, hi as usize)
+    };
+    Value::from_bool(string::slice_eq(text, lo, hi, other)).to_bits()
 }
 
 /// The common Python and VM helpers in ABI order.
@@ -1713,6 +1860,34 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             IrType::VAL,
             Effects::PURE,
         ),
+            "str_compare",
+            str_compare as *const () as usize,
+            &[VL, VL],
+            IrType::I64,
+            Effects::PURE,
+        ),
+        entry(
+            "js_str_compare",
+            js_str_compare as *const () as usize,
+            &[TH, VL, VL, ArgKind::I64],
+            IrType::VAL,
+            Effects::PURE,
+        ),
+        entry(
+            "str_eq_fold",
+            str_eq_fold as *const () as usize,
+            &[TH, VL, VL, ArgKind::I64],
+            IrType::VAL,
+            ALLOC_RAISE,
+        ),
+        entry(
+            "str_eq_slice",
+            str_eq_slice as *const () as usize,
+            &[VL, VL, VL, VL, ArgKind::I64],
+            IrType::VAL,
+            Effects::PURE,
+        ),
+        entry(
     ]
 }
 
@@ -4523,6 +4698,10 @@ mod tests {
             (ALLOC_BIGINT, "alloc_bigint"),
             (JS_BIGINT_UNARY, "js_bigint_unary"),
             (JS_BIGINT_COMPARE, "js_bigint_compare"),
+            (STR_COMPARE, "str_compare"),
+            (JS_STR_COMPARE, "js_str_compare"),
+            (STR_EQ_FOLD, "str_eq_fold"),
+            (STR_EQ_SLICE, "str_eq_slice"),
         ];
         assert_eq!(names.len(), CORE_COUNT, "every common helper has an id");
         for (id, name) in names {

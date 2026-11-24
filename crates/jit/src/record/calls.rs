@@ -105,6 +105,9 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if super::split_count::consume(rec, insn, callee_slot, callee)? {
         return Ok(());
     }
+    if super::slice_use::consume_len(rec, insn, callee_slot, callee)? {
+        return Ok(());
+    }
     // The consumer of a generator expression the previous instruction left unmade: its body
     // inlined (`consume.rs`), or the generator made after all.
     if let Some(kind) = ConsumerKind::of(runtime(rec), insn, callee, rec.value(insn.b))
@@ -348,6 +351,7 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // The typed read guards the window's shape: `NO_SELF` (a constant after
     // `LOAD_METHOD_MODULE`) or a receiver of its kind.
     rec.get(insn.b)?;
+    super::slice_use::js_substring(rec, insn, callee_slot, callee)?;
     if Gc::<Function>::exact(callee).is_some() {
         let no_self = receiver.is_no_self();
         let window = insn.b + usize::from(no_self);
@@ -541,6 +545,7 @@ const NATIVE_METHODS: &[(BuiltinType, &str, usize, &[ArgRule])] = &[
     (BuiltinType::Str, "rstrip", 0, &[Plain]),
     (BuiltinType::Str, "lower", 0, &[]),
     (BuiltinType::Str, "upper", 0, &[]),
+    (BuiltinType::Str, "casefold", 0, &[]),
     (BuiltinType::Str, "replace", 2, &[Plain, Plain, Plain]),
     (BuiltinType::Str, "find", 1, &[Plain, Plain, Plain]),
     (BuiltinType::Str, "rfind", 1, &[Plain, Plain, Plain]),
@@ -637,6 +642,7 @@ fn native_method(
     }
     if insn.c == 0 && rec.ty(receiver) == IrType::STR {
         super::split_count::producer(rec, insn, callee, receiver)?;
+        super::case_eq::producer(rec, insn, callee, receiver);
     }
     if super::join::count(rec, insn, callee, receiver)? {
         return Ok(());

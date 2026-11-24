@@ -1220,6 +1220,16 @@ unbox guard would be IR emitted since the producer): the ref its register holds 
 predates the producer (a `val` is fine: `str_build` checks each part's kind), or the register
 read again at the producer's start when the trace never touched it.
 
+**Decoded producer groups.** A producer whose consumer is a fixed number of instructions
+ahead registers a candidate only after decoding that straight-line shape and proving every
+register written on the way a dying temporary; the consumer, at the expected pc, instruction
+count and `CALLG` count, rolls the group back and records one replacement whose exits resume
+at the producer (a trace that stops earlier keeps the real producers): `len(s.split())`,
+`sep.join(s.split(old))`, `len(s.encode())`, `x.lower() == y.lower()` (`case_eq`) and
+`s[a:b] == t` / `len(s[a:b])` (`slice_use`), with the JS equivalents (jit-ir.md, "Phase 13
+lowerings"). A fused equality guards its observed outcome itself, so the comparison's own
+outcome guard, which would exit with the dropped temporaries unwritten, is left empty.
+
 **JS prototype walks** (`record/js.rs` `chain_property`). A JS property read or method lookup
 with a constant key walks the receiver's prototype chain at recording, at most eight
 objects, each exact JS dict storage: a metadata-free receiver behind its own dict guards, a

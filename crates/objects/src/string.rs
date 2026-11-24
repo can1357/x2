@@ -19,6 +19,7 @@ use crate::{format as formatting, list, number, seqiter, slice as slicing};
 mod accumulate;
 mod case;
 mod codecs;
+mod fold_eq;
 mod methods;
 mod search;
 mod split;
@@ -27,6 +28,7 @@ mod utf16;
 pub(crate) use codecs::name_capi;
 pub use codecs::{encode, encode_builtin};
 pub use case::final_sigma;
+pub use fold_eq::{CaseMap, case_eq, latin1_case_eq, slice_eq};
 pub use search::count_range;
 pub use split::{join_parts, split_word_count};
 

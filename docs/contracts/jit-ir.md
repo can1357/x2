@@ -1451,6 +1451,10 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 131 `ALLOC_BIGINT` | `alloc_bigint` | `(th, class: ptr)` | val | ALLOC | Unsunk `NEWBIGINT` slow path: a fresh inline zero (never a shared small BigInt: the trace writes its payload), or `MISSING` (exception cleared). |
 | 132 `JS_BIGINT_UNARY` | `js_bigint_unary` | `(th, a, op: i32)` | val | ALLOC RAISE | Negation, inversion or update of a guarded JS BigInt. |
 | 133 `JS_BIGINT_COMPARE` | `js_bigint_compare` | `(a, b, op: i32)` | val | pure | Exact comparison of a JS BigInt with a BigInt, Number or boolean. |
+| 134 `STR_COMPARE` | `str_compare` | `(a, b)` | i64 | pure | Python's `str` order (`string::compare`, code points) of two guarded exact strs as -1, 0 or 1, guarded against 0 by the ordering |
+| 135 `JS_STR_COMPARE` | `js_str_compare` | `(th, a, b, op: i64)` | val | pure | JS `<`, `<=`, `>`, `>=` (`op` a `JS_OP_*`) of two guarded strings through `js_compare_lt` (UTF-16 code units, operands swapped and negated as `js_binop_slow` does): `True` or `False` |
+| 136 `STR_EQ_FOLD` | `str_eq_fold` | `(th, a, b, mode: i64)` | val | ALLOC RAISE | `convert(a) == convert(b)` (mode `STR_FOLD_BOTH`) or `convert(a) == b` for `lower`, `upper` or `casefold`, Python's or (`STR_FOLD_JS`) JS's conversions: Latin-1 operands compare unit by unit without allocating (`string::latin1_case_eq`); others build the converted strs. `True`, `False`, `UNBOUND` (not exact strs) or `ERR` |
+| 137 `STR_EQ_SLICE` | `str_eq_slice` | `(text, start, stop, other, mode: i64)` | val | pure | `text[start:stop] == other` without the slice (`string::slice_eq`): Python bounds (ints or `None`, `list::unit_bounds`), or JS `slice`/`substring` bounds (ints or `undefined`) of a text without astral code points; `UNBOUND` for other operands |
 | 124 `SEQ_INDEX` | `seq_index` | `(container, item, start, stop)` | val | LOAD | First matching index for an exact list/tuple or its bound `index` method; `MISSING` on absence or if comparing items or converting bounds needs Python. No user code runs before a miss. |
 
 **Allocation helpers and the collector.** Rows 11, 25 and 26 are the backend's lowering of an
@@ -1583,6 +1587,29 @@ replace both calls with `STR_SPLIT_COUNT`; partial traces retain real intermedia
 immediately preceding exact `str.upper` can also be dropped for ASCII: it preserves word
 boundaries. Guards resume at the original producer, so a non-ASCII input still performs
 Unicode uppercasing before splitting.
+
+`<`, `<=`, `>`, `>=` of two exact strs (`CMP_*`, `CMP_K`, `BR_CMP_*`, JS relational) record
+without a step: against a constant one-character Latin-1 str or a char-table str, an operand
+observed as one inline Latin-1 unit is guarded so and the units compare as `i64`s; otherwise
+`STR_COMPARE` (Python's code-point order) or `JS_STR_COMPARE` (the runtime's UTF-16 order),
+never one language's order for the other. Mixed types and str subclasses keep their path.
+
+`x.lower() == y.lower()`, `x.upper() == y`, `x.casefold() != "k"` (exact strs, no
+arguments, the second conversion's `LOAD_METHOD` directly after the first call, or the
+equality directly after it) and JS `a.toLowerCase() === b.toLowerCase()` and its `==`,
+`!==`, `!=`, `toUpperCase` and one-sided forms (`record/case_eq.rs`): with the producer and
+consumer proof of `len(s.split())`, the comparison replaces the group with one
+`STR_EQ_FOLD` and a guard of its observed outcome (the comparison's own guard then has
+nothing left); its exits resume at the first conversion. The JS form re-guards the dropped
+`JS_LOAD_METHOD`'s `String.prototype` lookup. A result kept in a local is not fused.
+
+`s[a:b] == t` and `!=` (`BUILD_SLICE` of int or `None` bounds then `GET_ITEM`, or
+`GET_ITEM_K` of a constant step-less slice, on an exact str; `t` a register or str constant)
+become `STR_EQ_SLICE`, and `len(s[a:b])` becomes the clamped bounds' difference on
+`str.length` (`access::unit_bound`, no call). JS `s.slice(a, b)` and `s.substring(a, b)`
+(int or absent bounds; `substring` is a `CALLG` step whose callee the replacement guards)
+followed by `===`/`!==`/`==`/`!=` or `.length` fuse the same way, the latter behind the
+width guard of `.length` (no astral code points).
 
 Before an observer-sensitive elision, the trace guards a volatile byte load of the shared
 heap's allocation-observer flag against zero. The heap outlives the trace. Neither a

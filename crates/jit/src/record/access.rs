@@ -2300,6 +2300,9 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return Ok(());
     }
     if let Some(slice) = Gc::<objects::slice::Slice>::downcast(key) {
+        if constant {
+            super::slice_use::python_constant_slice(rec, insn, slice)?;
+        }
         // Exact short unit slices copy inline; the helper handles the remaining shapes.
         let receiver = value_ref(rec, insn.b)?;
         let key_ref = key_operand(rec, insn, key, constant)?;
@@ -4743,7 +4746,7 @@ fn item_slice(rec: &mut Recorder, sequence: IrRef, key: IrRef) -> RecResult<IrRe
 }
 
 /// Enforces the recorded exact kind of an operand that may only have been loaded as a `val`.
-fn slice_typed(rec: &mut Recorder, r: IrRef, ty: IrType) -> RecResult<IrRef> {
+pub(super) fn slice_typed(rec: &mut Recorder, r: IrRef, ty: IrType) -> RecResult<IrRef> {
     if rec.ir().ty(r).base() == ty {
         return Ok(r);
     }
@@ -4752,7 +4755,7 @@ fn slice_typed(rec: &mut Recorder, r: IrRef, ty: IrType) -> RecResult<IrRef> {
 }
 
 /// A normalized, clamped unit-slice bound, specialized on the observed sign and range.
-fn unit_bound(
+pub(super) fn unit_bound(
     rec: &mut Recorder,
     (part, observed): (IrRef, Value),
     len: IrRef,
@@ -4997,6 +5000,7 @@ pub(super) fn build_slice(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if !plain || !(2..=3).contains(&count) {
         return generic::callg(rec, insn);
     }
+    super::slice_use::python_slice(rec, insn)?;
     let mut refs = [IrRef::NONE; 3];
     for (index, slot) in parts.enumerate() {
         refs[index] = value_ref(rec, slot)?;

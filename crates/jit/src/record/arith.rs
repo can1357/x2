@@ -376,6 +376,11 @@ pub(super) fn identity(rec: &mut Recorder, x: IrRef, y: IrRef, negated: bool) ->
 /// operands in Python source order; changing the operator to its reflection would
 /// change special-method dispatch and its possible non-bool result.
 fn compare(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if let Some(scratch) = super::case_eq::fused_compare(rec, insn)? {
+        rec.scratch = scratch;
+        rec.pending = Pending::Arith;
+        return Ok(());
+    }
     let flags = compare_flags(insn)?;
     let op = flags.op();
     let constant = if insn.op == Op::CMP_K {
@@ -430,6 +435,10 @@ fn compare(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 y: if op == CmpOp::Eq { equal } else { unequal },
                 mode: Mode::Identity,
             }
+        } else if !equality && vx.is_str() && vy.is_str() {
+            let x = compare_load(rec, left, true)?;
+            let y = compare_load(rec, right, true)?;
+            super::str_order::compare(rec, (x, vx), (y, vy), None)?
         } else if equality
             && objects::bytes::exact_type(access::runtime(rec), vx).is_some()
             && objects::bytes::exact_type(access::runtime(rec), vy).is_some()

@@ -266,6 +266,11 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             None => generic::callg(rec, insn),
         },
         Op::JS_BR_CMP => {
+            if let Some(scratch) = super::case_eq::fused_compare(rec, insn)? {
+                rec.scratch = scratch;
+                rec.pending = Pending::Js;
+                return Ok(());
+            }
             let f = flags(insn.c);
             let op = branch_cmp_op(f);
             let x = Operand::reg(insn.a);
@@ -372,7 +377,7 @@ fn branch_snapshot(rec: &mut Recorder, insn: &Insn, taken: bool) -> RecResult<()
 // ── binary operators ────────────────────────────────────────────────────────────────
 
 /// The binary selector, excluding the constant-side bit on `JS_BINOP_K`.
-const fn binop_op(insn: &Insn) -> u32 {
+pub(super) const fn binop_op(insn: &Insn) -> u32 {
     if matches!(insn.op, Op::JS_BINOP_K) {
         insn.x & !JS_BINOP_K_LEFT
     } else {
@@ -381,12 +386,17 @@ const fn binop_op(insn: &Insn) -> u32 {
 }
 
 /// The branch comparison selector, excluding the constant operand flags and sense.
-const fn branch_cmp_op(flags: u32) -> u32 {
+pub(super) const fn branch_cmp_op(flags: u32) -> u32 {
     JS_OP_SEQ + ((flags & JS_BR_CMP_MAX) >> 1)
 }
 
 /// `JS_BINOP` / `JS_BINOP_K`: `R[A] = R[B] op Y`, the operator in X.
 fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if let Some(scratch) = super::case_eq::fused_compare(rec, insn)? {
+        rec.scratch = scratch;
+        rec.pending = Pending::Js;
+        return Ok(());
+    }
     let op = binop_op(insn);
     let x = Operand::reg(insn.b);
     let y = if insn.op == Op::JS_BINOP_K {
@@ -756,6 +766,10 @@ fn compare(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<Opt
     }
     if let Some(scratch) = bigint::compare(rec, op, x, y)? {
         return Ok(Some(scratch));
+    }
+    if matches!(op, JS_OP_LT | JS_OP_LE | JS_OP_GT | JS_OP_GE) && exact_str(vx) && exact_str(vy) {
+        let (rx, ry) = (x.load(rec)?, y.load(rec)?);
+        return super::str_order::compare(rec, (rx, vx), (ry, vy), Some(op)).map(Some);
     }
     if !matches!(op, JS_OP_SEQ | JS_OP_SNE | JS_OP_AEQ | JS_OP_ANE) {
         return Ok(None);
@@ -1767,6 +1781,7 @@ fn typed_receiver(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<I
 /// `JS_GET_PROP`: `R[A] = R[B].name`.
 fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if super::split_count::js_consume(rec, insn)? { return Ok(()); }
+    if super::slice_use::consume_length(rec, insn)? { return Ok(()); }
     let object = rec.value(insn.b);
     let Some((name, text)) = attr_name(rec, insn) else {
         return generic::callg(rec, insn);
@@ -1905,6 +1920,32 @@ fn guard_no_own_function_state(
     let missing = rec.kval(Value::MISSING)?;
     rec.guard(IrOp::EQ, actual, missing)?;
     Ok(true)
+}
+
+/// The own `String.prototype` property `name` a method load on a string finds first, read
+/// without guards (`None` when that dict needs a slower lookup).
+pub(super) fn str_proto_method(rec: &Recorder, name: Value) -> Option<Value> {
+    let rt = access::runtime(rec);
+    let map = js_runtime::exact_js_dict(rt, js_runtime::string_proto(vm(rec)))?;
+    dict::lookup_fast(rt, map, name)?
+}
+
+/// What `JS_LOAD_METHOD` guards for the method `name` of the exact str in `slot`, emitted
+/// again for a fused group that dropped that load: the receiver's kind, the
+/// `String.prototype` chain and the callee's identity. The typed receiver and the method
+/// found; `None` when the chain takes more than guards.
+pub(super) fn guard_str_method(
+    rec: &mut Recorder,
+    slot: usize,
+    name: Value,
+) -> RecResult<Option<(IrRef, Value)>> {
+    let receiver = rec.get(slot)?;
+    let proto = js_runtime::string_proto(vm(rec));
+    let Some(Some((observed, callee))) = chain_property(rec, proto, None, Operand::name(name), true)? else {
+        return Ok(None);
+    };
+    guard_method_callee(rec, callee, observed)?;
+    Ok(Some((receiver, observed)))
 }
 
 /// `JS_LOAD_METHOD`: `R[A] = R[B].name`, `R[A+2] = receiver | NO_SELF`.

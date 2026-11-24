@@ -100,6 +100,8 @@ pub(super) fn record(
             let can_count = leaf == JsLeaf::StringSplit && args.len() <= 1;
             let [a0, a1] = operands(rec, args)?;
             if can_count { crate::record::split_count::js_producer(rec, insn, this, a0); }
+            crate::record::case_eq::js_producer(rec, insn, leaf, this);
+            crate::record::slice_use::js_producer(rec, insn, leaf, this, [a0, a1]);
             helpers::call(rec, natives::JS_LEAF, &[selector, this, a0, a1])?
         };
         if rec.ty(result) == IrType::VAL {

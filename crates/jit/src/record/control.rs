@@ -429,6 +429,11 @@ fn bound(rec: &mut Recorder, slot: usize) -> RecResult<IrRef> {
 
 /// `BR_CMP_VV`/`BR_CMP_VK`: prepares the operands of the comparison.
 fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if let Some(scratch) = super::case_eq::fused_compare(rec, insn)? {
+        rec.scratch = scratch;
+        rec.pending = Pending::Control;
+        return Ok(());
+    }
     let Some(flags) = CmpFlags::from_u8(insn.c as u8) else {
         return Err(Abort("bad comparison flags"));
     };
@@ -556,6 +561,12 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 y: if op == CmpOp::Eq { equal } else { unequal },
                 mode: Mode::Identity,
             }
+        }
+        CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge if vx.is_str() && vy.is_str() => {
+            let x = rec.get(insn.a)?;
+            let y = second(rec, true)?;
+            let (x, y) = flags.operands((x, vx), (y, vy));
+            super::str_order::compare(rec, x, y, None)?
         }
         _ => return generic::callg(rec, insn),
     };

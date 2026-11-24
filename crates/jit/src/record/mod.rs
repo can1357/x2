@@ -32,6 +32,7 @@
 mod access;
 mod arith;
 mod calls;
+mod case_eq;
 mod consume;
 mod control;
 mod coro;
@@ -48,7 +49,9 @@ mod join;
 mod js;
 mod map_sum;
 mod set_probe;
+mod slice_use;
 mod split_count;
+mod str_order;
 mod unstable;
 
 use core::any::Any;
@@ -762,6 +765,11 @@ pub struct Recorder {
     stored: bool,
     /// A guarded string producer whose only consumer may be builtin `len`.
     split_count: Option<split_count::Candidate>,
+    /// A guarded `str.lower`/`upper`/`casefold` (or JS `toLowerCase`/`toUpperCase`) whose
+    /// only consumer may be an equality ([`case_eq`]).
+    case_eq: Option<case_eq::Candidate>,
+    /// A str slice whose only consumer may be an equality or a length ([`slice_use`]).
+    slice_use: Option<slice_use::Candidate>,
     /// A straight-line repeated-list slice store with a snapshot before the literal.
     fill_slice: Option<fill::Plan>,
     /// The group the instruction being recorded joined ([`Self::fuse_previous`]): its own
@@ -997,6 +1005,8 @@ impl Recorder {
             stored: false,
             inner_group: None,
             split_count: None,
+            case_eq: None,
+            slice_use: None,
             fill_slice: None,
             fused: None,
             caught: None,
@@ -3932,6 +3942,8 @@ impl Recorder {
     /// interpreter did), whose boundary guards are recorded at the handler.
     fn raised(&mut self, insn: Insn) -> RecResult<()> {
         self.split_count = None; // Unwinding breaks the straight-line producer/consumer group.
+        self.case_eq = None;
+        self.slice_use = None;
         if self.code.handler_at(insn.pc).is_none() || self.fused.is_some() {
             return Err(Abort("exception"));
         }
