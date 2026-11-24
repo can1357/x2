@@ -160,28 +160,32 @@ impl Listing {
             });
         }
         let mut sources = Sources::default();
+        let exit_notes = |notes: &mut Vec<Note>,
+                          sources: &mut Sources,
+                          offset: usize,
+                          exit: usize,
+                          pc: u32| {
+            // The innermost frame's code; a resume inside generator bodies has none here.
+            let resume = snapshots.get(exit).and_then(|snapshot| {
+                if !snapshot.generators.is_empty() {
+                    return None;
+                }
+                snapshot.frames.last().map_or(Some(code), |frame| frame.function.code())
+            });
+            match resume {
+                Some(resume) => sources.annotate(notes, offset, resume, pc),
+                None => sources.forget(),
+            }
+            notes.push(Note {
+                offset,
+                kind: NoteKind::Bytecode,
+                text: format!("exit {exit}: pc {pc}"),
+            });
+        };
         let mut snaps = ir.snaps().iter().enumerate().peekable();
         for (&r, &offset) in refs.iter().zip(&offsets) {
-            while let Some(&(exit, snap)) = snaps.peek()
-                && snap.ins <= r
-            {
-                // The innermost frame's code; a resume inside generator bodies has none here.
-                let resume = snapshots.get(exit).and_then(|snapshot| {
-                    if !snapshot.generators.is_empty() {
-                        return None;
-                    }
-                    snapshot.frames.last().map_or(Some(code), |frame| frame.function.code())
-                });
-                match resume {
-                    Some(resume) => sources.annotate(&mut notes, offset, resume, snap.pc),
-                    None => sources.forget(),
-                }
-                notes.push(Note {
-                    offset,
-                    kind: NoteKind::Bytecode,
-                    text: format!("exit {exit}: pc {}", snap.pc),
-                });
-                snaps.next();
+            while let Some((exit, snap)) = snaps.next_if(|(_, snap)| snap.ins <= r) {
+                exit_notes(&mut notes, &mut sources, offset, exit, snap.pc);
             }
             let mut text = String::new();
             dump::dump_ins(&mut text, ir, r);
@@ -190,6 +194,11 @@ impl Listing {
                 kind: NoteKind::Ir,
                 text: ir_text(text.trim_end()),
             });
+        }
+        // A snapshot after the last instruction holds the state at the trace's end, where the
+        // tail exits or loops; its notes precede the tail's, which keeps the tail's code.
+        for (exit, snap) in snaps {
+            exit_notes(&mut notes, &mut sources, at(marks.tail), exit, snap.pc);
         }
         notes.push(region(at(marks.tail), "tail and exit handler call"));
         notes.push(region(at(layout.stubs), "exit stubs"));
