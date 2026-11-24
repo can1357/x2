@@ -302,6 +302,8 @@ pub(crate) enum Body<'a> {
 /// What leaving a structured statement with `break`, `continue` or `return` involves.
 #[derive(Clone, Debug)]
 pub(crate) enum BlockKind<'a> {
+    /// Uncaptured lexicals belonging to a block that an abrupt jump can leave.
+    Lexical(scope::BlockKey),
     /// A loop.
     Loop {
         /// Where `continue` goes.
@@ -372,6 +374,8 @@ pub(crate) struct Unit<'a> {
     pub regs: Registers,
     /// The structured-statement stack.
     pub blocks: Vec<Block<'a>>,
+    /// Fixed lexical slots introduced below the current JS exception landing pad.
+    pub unwind_slots: Option<Vec<u32>>,
     /// The short-circuit labels of the enclosing optional chains, innermost last.
     pub chains: Vec<Label>,
     /// A derived constructor's class and parameters: its fields and parameter properties
@@ -1322,6 +1326,7 @@ impl<'a> Cx<'a> {
             emit,
             regs: Registers::new(nlocals),
             blocks: Vec::new(),
+            unwind_slots: None,
             chains: Vec::new(),
             ctor_class,
             ctor_initial: None,

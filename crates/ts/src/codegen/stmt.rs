@@ -139,7 +139,7 @@ impl<'a> Cx<'a> {
         let end = self.label();
         self.push_block(BlockKind::Dispose { stack, is_async });
         let region = self.e().push_handler(exceptional, exception);
-        body(self);
+        let unwound = self.unwound_by(body);
         self.e().pop_handler(region);
         self.pop_block();
         let location = self.set_loc(span);
@@ -148,6 +148,7 @@ impl<'a> Cx<'a> {
             self.e().jump_hidden(end);
         }
         self.bind(exceptional);
+        self.clear_lexicals(unwound.into_iter());
         self.cleanup_handler(exception, span, |cx| {
             cx.dispose(stack, Some(exception), is_async);
         });
@@ -299,10 +300,70 @@ impl<'a> Cx<'a> {
         self.hoist_functions(stmts);
     }
 
+    /// Only the *binding* dies here. A function local, namespace property or captured
+    /// cell is not a reusable lexical register (direct eval captures its environment).
+    fn lexical_slots(&self, key: BlockKey) -> impl Iterator<Item = u32> + use<'a> {
+        let t = self.t;
+        let func = self.func();
+        t.blocks.get(&key).into_iter().flatten().filter_map(move |&id| {
+            let b = &t.bindings[id];
+            (b.owner == func && b.capture.is_none() && !b.global && b.ns_mirror.is_none()
+                && b.mirrors.is_empty()
+                && matches!(b.kind, scope::BindKind::Let | scope::BindKind::Const | scope::BindKind::Class | scope::BindKind::Function))
+                .then_some(b.slot)
+        })
+    }
+
+    /// Coalesce consecutive expired registers; CLEAR writes UNBOUND and invalidates
+    /// the emitter's boundness proof, just like the initial ENTER.
+    fn clear_lexicals(&mut self, slots: impl Iterator<Item = u32>) {
+        let mut slots = slots.peekable();
+        let loc = self.e().set_location(Location::NONE);
+        while let Some(first) = slots.next() {
+            let mut count = 1;
+            while slots.next_if_eq(&(first + count)).is_some() { count += 1; }
+            self.e().ad(Op::CLEAR, Reg::new(first), Count(count));
+        }
+        self.e().set_location(loc);
+    }
+
+    /// A normal fallthrough and a structured jump both end these bindings.
+    fn lexical_scope(&mut self, key: BlockKey, body: impl FnOnce(&mut Self)) {
+        if self.lexical_slots(key).next().is_none() {
+            body(self);
+            return;
+        }
+        let slots = self.lexical_slots(key);
+        if let Some(unwind) = &mut self.u().unwind_slots {
+            unwind.extend(slots);
+        }
+        self.push_block(BlockKind::Lexical(key));
+        body(self);
+        self.pop_block();
+        if self.is_reachable() {
+            self.clear_lexicals(self.lexical_slots(key));
+        }
+    }
+
+    /// Any instruction in `body` can transfer directly to its handler, bypassing
+    /// lexical fallthroughs. Clear exactly scopes introduced in that region on
+    /// the exceptional edge. Enclosing scopes remain live during the handler.
+    fn unwound_by(&mut self, body: impl FnOnce(&mut Self)) -> Vec<u32> {
+        let outer = self.u().unwind_slots.replace(Vec::new());
+        body(self);
+        let mut slots = std::mem::replace(&mut self.u().unwind_slots, outer).expect("protected region");
+        slots.sort_unstable();
+        slots.dedup();
+        if let Some(outer) = &mut self.u().unwind_slots { outer.extend_from_slice(&slots); }
+        slots
+    }
+
     /// `stmts` in block scope `key`.
     pub(crate) fn scoped(&mut self, key: BlockKey, stmts: &'a [Stmt<'a>]) {
-        self.enter_block(key, stmts);
-        self.stmts(stmts);
+        self.lexical_scope(key, |cx| {
+            cx.enter_block(key, stmts);
+            cx.stmts(stmts);
+        });
     }
 
     /// Creates the functions declared directly in `stmts` (hoisted to the scope's start).
@@ -763,6 +824,10 @@ impl<'a> Cx<'a> {
             ) {
                 continue;
             }
+            if let BlockKind::Lexical(key) = block.kind {
+                self.clear_lexicals(self.lexical_slots(key));
+                continue;
+            }
             let suspended = self.e().suspend_handlers(block.handlers);
             let inner = self.u().blocks.split_off(index);
             match block.kind {
@@ -772,7 +837,7 @@ impl<'a> Cx<'a> {
                 BlockKind::Iterator { iterator, is_async } => {
                     self.close_iterator(iterator, None, is_async);
                 }
-                BlockKind::Loop { .. } | BlockKind::Breakable { .. } => {}
+                BlockKind::Loop { .. } | BlockKind::Breakable { .. } | BlockKind::Lexical(_) => unreachable!(),
             }
             let blocks = &mut self.u().blocks;
             blocks.truncate(index);
@@ -868,7 +933,9 @@ impl<'a> Cx<'a> {
                 Val { reg, temp: true }
             }
         };
-        self.leave_blocks(0);
+        // With no intervening cleanup the frame itself is leaving. The return
+        // operand may be a lexical slot; never clear it before RETURN reads it.
+        if cleanups { self.leave_blocks(0); }
         if self.is_reachable() {
             self.set_loc(span);
             self.e().ad(Op::RETURN, value.reg, ());
@@ -942,7 +1009,9 @@ impl<'a> Cx<'a> {
                 update,
                 body,
                 span,
-            } => self.for_loop(init.as_ref(), *test, *update, body, *span, labels),
+            } => self.lexical_scope(BlockKey::For(span.start), |cx| {
+                cx.for_loop(init.as_ref(), *test, *update, body, *span, labels);
+            }),
             Stmt::ForIn {
                 left, right, body, span,
             } => self.for_each(left, right, body, *span, true, labels),
@@ -1201,7 +1270,7 @@ impl<'a> Cx<'a> {
         self.e().jump_hidden(next);
         self.bind(body_label);
         self.e().mark_bound(item);
-        self.iteration(close.as_ref(), next, end, labels, |cx| {
+        let unwound = self.iteration(close.as_ref(), next, end, labels, |cx| cx.lexical_scope(BlockKey::ForEach(span.start), |cx| {
             cx.enter_loop_head(BlockKey::ForEach(span.start), direct);
             if let Some([first, second]) = pair {
                 cx.assign_left(left, item);
@@ -1212,13 +1281,13 @@ impl<'a> Cx<'a> {
             } else {
                 cx.for_each_body(left, item, direct.is_some(), body);
             }
-        });
+        }));
         self.bind(next);
         self.set_loc(right.span());
         self.e()
             .abcx(Op::ITER_NEXT, item, iterator, site, body_label);
         if let Some(close) = close {
-            self.iterator_exits(close, end, right.span());
+            self.iterator_exits(close, end, right.span(), unwound);
         }
         self.bind(end);
         self.regs().release_to(mark);
@@ -1246,7 +1315,7 @@ impl<'a> Cx<'a> {
         end: Label,
         labels: Vec<&'a str>,
         body: impl FnOnce(&mut Self),
-    ) {
+    ) -> Vec<u32> {
         let Some(close) = close else {
             self.push_block(BlockKind::Loop {
                 cont,
@@ -1255,7 +1324,7 @@ impl<'a> Cx<'a> {
             });
             body(self);
             self.pop_block();
-            return;
+            return Vec::new();
         };
         // Beneath the loop block: `continue` to this loop leaves the iterator open, every
         // other jump out closes it with the handlers active outside the protected body.
@@ -1269,10 +1338,11 @@ impl<'a> Cx<'a> {
             brk: close.brk,
             labels,
         });
-        body(self);
+        let unwound = self.unwound_by(body);
         self.pop_block();
         self.e().pop_handler(region);
         self.pop_block();
+        unwound
     }
 
     /// The closing paths of a `for…of`/`for await…of` loop, after its iteration step
@@ -1289,11 +1359,12 @@ impl<'a> Cx<'a> {
     /// Jumps out further and `return` close inline through [`BlockKind::Iterator`]. A close
     /// on a normal exit runs outside the protected body, so its error propagates instead of
     /// closing again.
-    fn iterator_exits(&mut self, close: IteratorClose, end: Label, span: Span) {
+    fn iterator_exits(&mut self, close: IteratorClose, end: Label, span: Span, unwound: Vec<u32>) {
         if self.is_reachable() {
             self.e().jump_hidden(end);
         }
         self.bind(close.exceptional);
+        self.clear_lexicals(unwound.into_iter());
         self.cleanup_handler(close.exception, span, |cx| {
             cx.close_iterator(close.iterator, Some(close.exception), close.is_async);
         });
@@ -1349,10 +1420,10 @@ impl<'a> Cx<'a> {
             self.unpack_async_item(delegate, exhausted);
             None
         };
-        self.iteration(Some(&close), top, end, labels, |cx| {
+        let unwound = self.iteration(Some(&close), top, end, labels, |cx| cx.lexical_scope(BlockKey::ForEach(span.start), |cx| {
             cx.enter_loop_head(BlockKey::ForEach(span.start), None);
             cx.for_each_body(left, delegate, false, body);
-        });
+        }));
         self.e().set_location(Location::NONE);
         self.jump(top);
         if let Some((unpack, item)) = projected {
@@ -1362,7 +1433,7 @@ impl<'a> Cx<'a> {
             self.jump(item);
         }
         self.free_reg(delegate);
-        self.iterator_exits(close, end, right.span());
+        self.iterator_exits(close, end, right.span(), unwound);
         self.bind(exhausted);
         self.bind(end);
         self.regs().release_to(mark);
@@ -1414,6 +1485,11 @@ impl<'a> Cx<'a> {
     ) {
         let value = self.alloc();
         self.expr_to(discriminant, value);
+        self.lexical_scope(BlockKey::Switch(span.start), |cx| cx.switch_cases(value, cases, span, labels));
+        self.free_reg(value);
+    }
+
+    fn switch_cases(&mut self, value: Reg, cases: &'a [SwitchCase<'a>], span: Span, labels: Vec<&'a str>) {
         self.enter_block(BlockKey::Switch(span.start), &[]);
         for case in cases {
             self.hoist_functions(&case.body);
@@ -1453,7 +1529,6 @@ impl<'a> Cx<'a> {
         }
         self.pop_block();
         self.bind(end);
-        self.free_reg(value);
     }
 
     fn switch_literals(&mut self, value: Reg, run: &mut Vec<(Constant, Label, Span)>) {
@@ -1524,13 +1599,14 @@ impl<'a> Cx<'a> {
             key: span.start,
         });
         let region = self.e().push_handler(exceptional, exception);
-        self.try_catch(block, handler, span);
+        let unwound = self.unwound_by(|cx| cx.try_catch(block, handler, span));
         self.e().pop_handler(region);
         self.pop_block();
         self.scoped(BlockKey::Finally(span.start), finalizer);
         let location = self.e().set_location(Location::NONE);
         self.e().jump_hidden(end);
         self.bind(exceptional);
+        self.clear_lexicals(unwound.into_iter());
         let saved = self.alloc();
         let cleanup_exception = self.alloc();
         let cleanup = self.label();
@@ -1573,11 +1649,12 @@ impl<'a> Cx<'a> {
         let exceptional = self.label();
         let after = self.label();
         let region = self.e().push_handler(exceptional, exception);
-        self.scoped(BlockKey::Try(span.start), block);
+        let unwound = self.unwound_by(|cx| cx.scoped(BlockKey::Try(span.start), block));
         self.e().pop_handler(region);
         let location = self.e().set_location(Location::NONE);
         self.e().jump_hidden(after);
         self.bind(exceptional);
+        self.clear_lexicals(unwound.into_iter());
         let saved = self.alloc();
         let cleanup_exception = self.alloc();
         let cleanup = self.label();
@@ -1594,27 +1671,26 @@ impl<'a> Cx<'a> {
         self.push_block(BlockKind::Handler { saved, param });
         let region = self.e().push_handler(cleanup, cleanup_exception);
         self.set_loc(handler.span);
-        self.enter_block(BlockKey::Catch(handler.span.start), &handler.body);
-        // Always unwrapped, even without a binding: `JsUnwrapExc` re-raises what JS must
-        // not catch (`GeneratorExit` closing a frame, `KeyboardInterrupt`, `SystemExit`, an
-        // async generator's return signal).
-        let value = self.alloc();
-        self.call_with(
-            Callee::Intrinsic(Intrinsic::JsUnwrapExc),
-            &[exception],
-            value,
-        );
-        if let Some(param) = &handler.param {
-            self.bind_pattern(param, value, true);
-        }
-        self.free_reg(value);
-        self.stmts(&handler.body);
+        let key = BlockKey::Catch(handler.span.start);
+        let unwound = self.unwound_by(|cx| cx.lexical_scope(key, |cx| {
+            cx.enter_block(key, &handler.body);
+            // Unwrap even without a binding: JS must not catch GeneratorExit,
+            // KeyboardInterrupt, SystemExit or an async generator's return signal.
+            let value = cx.alloc();
+            cx.call_with(Callee::Intrinsic(Intrinsic::JsUnwrapExc), &[exception], value);
+            if let Some(param) = &handler.param {
+                cx.bind_pattern(param, value, true);
+            }
+            cx.free_reg(value);
+            cx.stmts(&handler.body);
+        }));
         self.e().pop_handler(region);
         self.pop_block();
         self.e().set_location(Location::NONE);
         self.leave_handler(saved, param);
         self.e().jump_hidden(after);
         self.bind(cleanup);
+        self.clear_lexicals(unwound.into_iter());
         self.leave_handler(saved, param);
         self.e().ad(Op::RERAISE, cleanup_exception, Flags(0));
         self.regs().release_to(saved);

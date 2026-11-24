@@ -98,6 +98,46 @@ fn run_ok(flags: &[&str], script: &Path) -> (String, String) {
 }
 
 #[test]
+fn js_lexical_lifetimes_keep_only_active_bindings() {
+    let s = Scratch::new("js_scope_lifetime");
+    s.write("scope_probe.py", "import sys\ndef has(name):\n    return name in sys._getframe(1).f_locals\n");
+    let script = s.write("main.js", r#"
+import {has} from "py:scope_probe";
+function fail() { throw 7; }
+function scopes() {
+    const keep = {v: 1};
+    if (keep.v !== 1) throw "bad initial value";
+    let captured;
+    for (let i = 0; i < 8; i++) {
+        if (has("row")) throw "stale iteration";
+        const row = {i};
+        if (!has("row")) throw "missing in-scope binding";
+        if (i === 3) { const value = row; captured = () => value.i; }
+        if (i < 2) continue;
+        if (i === 5) break;
+    }
+    if (has("i") || has("row") || captured() !== 3) throw "loop exit";
+    try {
+        { const temporary = {}; if (has("temporary")) fail(); }
+    } catch (error) {
+        if (has("temporary") || !has("error") || error !== 7) throw "catch entry";
+    }
+    if (has("error") || !has("keep")) throw "catch exit";
+    let sum = 0;
+    for (let j = 0; j < 3; j++) {
+        try { const gone = {}; continue; }
+        finally { if (has("gone") || !has("j")) throw "finally scope"; sum += j; }
+    }
+    return sum;
+}
+console.log(scopes());
+"#);
+    for flags in [&["--jit=off", "--baseline=off"][..], &["--baseline=always"], &["--jit=on", "--jit-hotloop=2"]] {
+        assert_eq!(run_ok(flags, &script).0, "3\n");
+    }
+}
+
+#[test]
 fn js_class_inline_overflow_preserves_keys_and_shadowing() {
     let s = Scratch::new("js_class_inline_overflow");
     let script = s.write(

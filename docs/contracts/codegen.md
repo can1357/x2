@@ -178,7 +178,12 @@ class call with a Python `__init__`, when the `CONT_INIT` frame returns), so its
 (typically a returned callee's local left in a reused window) is dead. Everything else stays a
 root, for these reasons:
 
-- **fixed slots `[0, nlocals)`**: always (frame introspection, cells, `.locals`);
+- **fixed slots `[0, nlocals)`**: always (frame introspection, cells, `.locals`).
+  The JS frontend emits `CLEAR` when an uncaptured block-local lexical binding ends,
+  including on jumps and exception edges into a surrounding cleanup or catch. Re-entering
+  the block starts a fresh binding; the previous iteration’s value is not a root while
+  its replacement is constructed. In-scope locals remain available to Python frame
+  introspection even after their last JS use. Captured cells and Python locals are unchanged;
 - **live-in(pc)**: every value some path from here reads before writing, the exception edges
   (handler reads, minus `exc_dst`, which the unwinder writes) and delegation exits included:
   this covers `with`/`for` iterator slots, handler value slots and loop-carried values;
