@@ -411,7 +411,7 @@ fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             Ok(())
         }
         JS_OP_ADD..=JS_OP_POW if number(vx) && number(vy) => {
-            let r = arithmetic(rec, op, x, y)?;
+            let r = arithmetic(rec, insn, op, x, y)?;
             rec.set(insn.a, r);
             Ok(())
         }
@@ -436,7 +436,7 @@ fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 
 /// `x op y` for `+ - * / % **` on numbers. Floats, including wide JS integers, keep their
 /// representation in mixed arithmetic; this also preserves binary64 rounding and signed zero.
-fn arithmetic(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<IrRef> {
+fn arithmetic(rec: &mut Recorder, insn: &Insn, op: u32, x: Operand, y: Operand) -> RecResult<IrRef> {
     let (vx, vy) = (x.value(rec), y.value(rec));
     let (rx, ry) = (x.load(rec)?, y.load(rec)?);
     if vx.is_int() && vy.is_int() && rec.ty(rx) == IrType::INT && rec.ty(ry) == IrType::INT {
@@ -448,6 +448,9 @@ fn arithmetic(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<
         }
     }
     let fx = arith::to_flt(rec, rx)?;
+    if op == JS_OP_MOD {
+        return float_remainder(rec, insn, fx, ry, vx, vy);
+    }
     let fy = arith::to_flt(rec, ry)?;
     match op {
         JS_OP_ADD => rec.emit(IrOp::ADD, IrType::FLT, fx.0, fy.0),
@@ -455,34 +458,50 @@ fn arithmetic(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<
         JS_OP_MUL => rec.emit(IrOp::MUL, IrType::FLT, fx.0, fy.0),
         // IEEE division: `x / 0` is an infinity or `NaN`, no guard.
         JS_OP_DIV => rec.emit(IrOp::DIV, IrType::FLT, fx.0, fy.0),
-        JS_OP_MOD => {
-            let number = |v: Value| if v.is_int() { v.as_int() as f64 } else { v.as_f64() };
-            let (a, b) = (number(vx), number(vy));
-            if a.abs() < b.abs() {
-                // Includes signed zero and finite % infinity; an unordered comparison exits.
-                let ax = rec.emit(IrOp::ABS, IrType::FLT, fx.0, 0)?;
-                let ay = rec.emit(IrOp::ABS, IrType::FLT, fy.0, 0)?;
-                rec.guard(IrOp::LT, ax, ay)?;
-                Ok(fx)
-            } else if y.constant.is_some() && b.abs() >= 1.0 && b.is_finite()
-                && b.to_bits() & ((1_u64 << 52) - 1) == 0 && a != 0.0 && !a.is_nan()
-            {
-                // Scaling by this power of two cannot overflow. Subnormal rounding
-                // can only affect quotients whose truncation is zero anyway.
-                let zero = rec.kflt(0.0)?;
-                rec.guard(if a < 0.0 { IrOp::LT } else { IrOp::GT }, fx, zero)?;
-                let ax = rec.emit(IrOp::ABS, IrType::FLT, fx.0, 0)?;
-                let divisor = rec.kflt(b.abs())?;
-                let q = rec.emit(IrOp::DIV, IrType::FLT, ax.0, divisor.0)?;
-                let q = rec.emit(IrOp::FPMATH, IrType::FLT, q.0, crate::ir::ops::FPM_TRUNC)?;
-                let product = rec.emit(IrOp::MUL, IrType::FLT, q.0, divisor.0)?;
-                let r = rec.emit(IrOp::SUB, IrType::FLT, ax.0, product.0)?;
-                if a < 0.0 { rec.emit(IrOp::NEG, IrType::FLT, r.0, 0) } else { Ok(r) }
-            } else {
-                helpers::call(rec, helpers::JS_FMOD, &[fx, fy])
-            }
-        }
         _ => helpers::call(rec, helpers::JS_POW, &[fx, fy]),
+    }
+}
+
+/// Floating JS `%`: for a loaded immediate divisor use the same guarded power-of-two
+/// specialization as integer division. A hot failed guard disables speculation at this site.
+fn float_remainder(
+    rec: &mut Recorder,
+    insn: &Insn,
+    x: IrRef,
+    y: IrRef,
+    vx: Value,
+    vy: Value,
+) -> RecResult<IrRef> {
+    let number = |v: Value| if v.is_int() { v.as_int() as f64 } else { v.as_f64() };
+    let (a, b) = (number(vx), number(vy));
+    if a.abs() < b.abs() {
+        // Includes signed zero and finite % infinity; an unordered comparison exits.
+        let y = arith::to_flt(rec, y)?;
+        let ax = rec.emit(IrOp::ABS, IrType::FLT, x.0, 0)?;
+        let ay = rec.emit(IrOp::ABS, IrType::FLT, y.0, 0)?;
+        rec.guard(IrOp::LT, ax, ay)?;
+        return Ok(x);
+    }
+    let magnitude = b.abs();
+    if magnitude >= 1.0 && magnitude.is_finite() && magnitude.to_bits() & ((1_u64 << 52) - 1) == 0
+        && a.is_finite() && a != 0.0
+        && super::divisor::speculate(rec, insn, y, vy)?.is_const()
+    {
+        let zero = rec.kflt(0.0)?;
+        rec.guard(if a < 0.0 { IrOp::LT } else { IrOp::GT }, x, zero)?;
+        let ax = if a < 0.0 { rec.emit(IrOp::NEG, IrType::FLT, x.0, 0)? } else { x };
+        // Scaling by this reciprocal power of two is exact unless it underflows;
+        // that can only affect quotients whose truncation is zero anyway.
+        let reciprocal = rec.kflt(1.0 / magnitude)?;
+        let q = rec.emit(IrOp::MUL, IrType::FLT, ax.0, reciprocal.0)?;
+        let q = rec.emit(IrOp::FPMATH, IrType::FLT, q.0, crate::ir::ops::FPM_TRUNC)?;
+        let divisor = rec.kflt(magnitude)?;
+        let product = rec.emit(IrOp::MUL, IrType::FLT, q.0, divisor.0)?;
+        let r = rec.emit(IrOp::SUB, IrType::FLT, ax.0, product.0)?;
+        if a < 0.0 { rec.emit(IrOp::NEG, IrType::FLT, r.0, 0) } else { Ok(r) }
+    } else {
+        let y = arith::to_flt(rec, y)?;
+        helpers::call(rec, helpers::JS_FMOD, &[x, y])
     }
 }
 

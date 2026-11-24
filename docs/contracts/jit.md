@@ -1639,6 +1639,11 @@ sites; a stale address only costs that site the speculation), no later recording
 instruction speculates, and a root loop trace is retired once for retraining (§10.5), so its
 loop body divides instead of leaving through the guard and a side trace at every pass.
 
+Floating JS Number `%` also uses this guard for a loaded immediate power-of-two divisor.
+Its reduction scales the dividend's magnitude by the exact reciprocal, truncates, and
+subtracts the rescaled quotient. Restoring the dividend's sign preserves `-0` on exact
+negative multiples; other divisors retain the normal remainder path.
+
 **Inlined consumers** (`record/consume.rs`, ADR 0093). `all(…)`, `any(…)`, `sum(…)`, `min(…)` and
 `max(…)` of a generator expression in the loop frame (`GET_ITER` of an exact list, tuple, str, dict or range, the
 `CALL` of the expression's function, the builtin's `CALL`) record no generator object: the

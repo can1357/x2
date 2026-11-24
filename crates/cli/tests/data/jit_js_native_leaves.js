@@ -46,6 +46,21 @@ check(Math.sqrt(-1) !== Math.sqrt(-1) && Math.max(0, NaN) !== Math.max(0, NaN), 
 check(1 / Math.sqrt(-0) === -Infinity && 1 / Math.trunc(-0.5) === -Infinity, "signed zero");
 check(Math.imul(4294967295, 2) === -2 && Math.clz32() === 32, "modulo ToInt32");
 
+// The divisor lives in a local, not a literal operand. Reusing the compiled loop with a
+// different divisor must not reuse the old constant, or lose the sign of an exact remainder.
+function remainderMatches(x, divisor, expected) {
+    let good = 0;
+    for (let i = 0; i < 100; i++) {
+        if (Object.is(x % divisor, expected)) good++;
+    }
+    return good === 100;
+}
+check(remainderMatches(1025.5, 8, 1.5), "fractional remainder by loaded power of two");
+check(remainderMatches(1025.5, 3, 2.5), "divisor changed after tracing");
+check(remainderMatches(-(2 ** 60), 8, -0), "negative exact remainder");
+check(remainderMatches(Infinity, 8, NaN), "infinite dividend");
+check(remainderMatches(-5e-324, 8, -5e-324), "subnormal dividend");
+
 function sqrtSite(n, value) {
     let total = 0;
     for (let i = 0; i < n; i++) total += Math.sqrt(value);
