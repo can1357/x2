@@ -63,6 +63,7 @@ pub(super) fn record(
         Substr => substring::lower,
         StringRepeat => repeat,
         ArrayAt | TypedArrayAt | IsArray => array,
+        TypedArrayFill => typed_fill,
         JsHasOwn | JsHasOwnProperty | JsObjectKeys | JsOwnKeys | JsOwnSymbols | JsOwnDescriptor => property,
         IsFinite | IsNan => float_predicate,
         _ => return Ok(None),
@@ -71,13 +72,13 @@ pub(super) fn record(
         NativeEntry::Unbound { def, owner } => {
             let Some(slot) = args.next() else { return Ok(None) };
             let actual = runtime(rec).type_of(rec.value(slot));
-            if actual != owner && !(kind == TypedArrayAt && objects::descr::receiver_fits(actual, owner)) {
+            if actual != owner && !(matches!(kind, TypedArrayAt | TypedArrayFill) && objects::descr::receiver_fits(actual, owner)) {
                 return Ok(None);
             }
             (def, Input::Slot(slot), Some(actual))
         }
         NativeEntry::Bound { def, bound } => {
-            let first = if matches!(kind, PyStartsWith | PyEndsWith | PyFind | IntIsInteger | FloatIsInteger | BitLength | TypedArrayAt) {
+            let first = if matches!(kind, PyStartsWith | PyEndsWith | PyFind | IntIsInteger | FloatIsInteger | BitLength | TypedArrayAt | TypedArrayFill) {
                 Input::Bound(bound)
             } else if let Some(slot) = args.next() {
                 Input::Slot(slot)
@@ -139,6 +140,33 @@ fn float_predicate(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Rang
     };
     rec.guard(compare_guard(op, true, holds), left, right)?;
     Ok(Some(IrBuf::kbool(holds)))
+}
+
+fn typed_fill(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {
+    use crate::helpers::{self, members::JS_TYPED_FILL};
+    let seen = first.value(rec);
+    let Some(array) = vm::js_runtime::buffers::typed_array(&seen) else { return Ok(None) };
+    if array.kind().is_bigint() || array.is_readonly() || args.is_empty()
+        || !args.clone().take(3).all(|slot| rec.value(slot).is_int())
+    {
+        return Ok(None);
+    }
+    let this = first.get(rec)?;
+    let mut inputs = [this; 3];
+    for (i, input) in inputs.iter_mut().enumerate() {
+        let slot = args.start + i;
+        *input = if slot < args.end {
+            let r = rec.get(slot)?;
+            if rec.ty(r) != IrType::INT { return Ok(None) }
+            access::widen(rec, r)?
+        } else {
+            rec.ki64(if i == 1 { 0 } else { i64::MAX })?
+        };
+    }
+    let [value, start, end] = inputs;
+    let result = helpers::call(rec, JS_TYPED_FILL, &[this, value, start, end])?;
+    rec.guard_accepted(result)?;
+    Ok(Some(this))
 }
 
 fn array(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {

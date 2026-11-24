@@ -32,6 +32,8 @@ super::js_helpers!(members;
     /// Numeric indexed write of a writable TypedArray of any class with a non-coercive
     /// primitive operand.
     JS_TYPED_SET => ("js_typed_set", typed_set, &[VL, VL, VL], IrType::NIL, Effects::STORE),
+    /// Fills an integer-bounded range of a live, writable Number typed array.
+    JS_TYPED_FILL => ("js_typed_fill", typed_fill, &[VL, ArgKind::I64, ArgKind::I64, ArgKind::I64], IrType::VAL, Effects::STORE),
     /// The `for … in` key iterator of a source whose enumeration starts without user code
     /// (`js_runtime::for_in_iterator`), or `MISSING` before any effect.
     JS_FOR_IN => ("js_for_in", for_in, &[TH, VL], IrType::VAL, ALLOC_RAISE.with(Effects::LOAD)),
@@ -58,6 +60,10 @@ unsafe extern "C" fn for_in_key(th: *mut Thread, state: Value) -> u64 {
 unsafe extern "C" fn for_in_end(th: *mut Thread, state: Value) -> i64 {
     // SAFETY: caller contract.
     i64::from(js_runtime::finish_for_in(unsafe { objects::Rt::from_thread_ref(th) }, state))
+}
+
+extern "C" fn typed_fill(this: Value, value: i64, start: i64, end: i64) -> u64 {
+    js_runtime::buffers::fill_int_range(this, value, start, end).to_bits()
 }
 
 extern "C" fn switch_key(value: Value, table: Value) -> u64 {

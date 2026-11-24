@@ -4720,6 +4720,75 @@ fn js_typed_array_member_traces_preserve_bounds_and_conversion() {
 }
 
 #[test]
+fn js_typed_array_length_construction_and_fill_trace() {
+    let s = Scratch::new("js_typed_new_fill");
+    let script = s.write("new_fill.js", format!("{CHECK}{}", r#"
+function make(C, n, value, from, to, count) {
+    let last, previous, sum = 0;
+    for (let i = 0; i < count; i++) {
+        const a = new C(n);
+        sum += a[0];
+        previous = last;
+        last = a.fill(value, from, to);
+        sum += a[0];
+    }
+    return [last, previous, sum];
+}
+const [a, b, sum] = make(Uint8Array, 4, 257, -20, -1, 300);
+check(sum === 300 && a !== b && a.buffer !== b.buffer, "fresh zeroes and identity");
+check(a.buffer === a.buffer && Object.getPrototypeOf(a) === Uint8Array.prototype &&
+      a[2] === 1 && a[3] === 0, "prototype, stable buffer, relative end");
+new Uint8Array(a.buffer)[0] = 15;
+check(a[0] === 15 && b[0] === 1, "mutable aliased storage");
+check(make(Float64Array, "2.9", -3, 0, 10, 3)[2] === -9, "new kind, fractional string");
+check(make(Uint8ClampedArray, true, 300, 0, 1, 3)[2] === 765, "bool length, clamping");
+for (const n of [0, -0.9, null, undefined, NaN]) {
+    check(make(Uint16Array, n, 3, -2, 9, 1)[0].byteLength === 0, "empty length");
+}
+for (const n of [-1, Infinity, 2 ** 53]) {
+    let failed = false;
+    try { make(Uint8Array, n, 0, 0, 1, 1); } catch (e) { failed = e instanceof RangeError; }
+    check(failed, "invalid length");
+}
+let lengthReads = 0;
+const source = {get length() { lengthReads++; return 2; }, 0: 7};
+check(make(Uint8Array, source, 9, 5, -9, 1)[2] === 14 && lengthReads === 1,
+      "array-like fallback, reversed range");
+class Sub extends Uint8Array { fill() { return this; } }
+check(make(Sub, 2, 9, 0, 1, 1)[2] === 0, "subclass override");
+let conversions = 0;
+const input = {valueOf() { conversions++; return 11; }};
+check(make(Uint8Array, 2, input, 0, 1, 1)[2] === 11 && conversions === 1, "coercion once");
+
+function fillView(view) {
+    for (let i = 0; i < 100; i++) view.fill(3, 0, 1);
+}
+const backing = new ArrayBuffer(4, {maxByteLength: 8});
+const view = new Uint8Array(backing, 1, 2);
+fillView(view);
+check(new Uint8Array(backing)[1] === 3, "view offset");
+backing.resize(1);
+let shrunk = false;
+try { fillView(view); } catch (e) { shrunk = e instanceof TypeError; }
+check(shrunk, "out-of-bounds view");
+backing.resize(4);
+backing.transfer();
+let detached = false;
+try { fillView(view); } catch (e) { detached = e instanceof TypeError; }
+check(detached, "detached view");
+console.log("new fill ok");
+"#));
+    let (reference, _) = run_ok(&["--baseline=off", "--jit=off"], &script);
+    assert_eq!(reference, "new fill ok\n");
+    let (listing, _) = run_ok(
+        &["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir", "--gc-verify"], &script,
+    );
+    assert!(listing.lines().any(|line| line == "new fill ok"));
+    assert!(listing.split("[jit] ir\n").any(|ir| ir.contains("call:js_new_typed_array")
+        && ir.contains("call:js_typed_fill") && !ir.contains("CALLG")), "missing typed-array loop:\n{listing}");
+}
+
+#[test]
 fn typescript_wasm_python_triad() {
     let s = Scratch::new("triad");
     s.write("triad.wasm", triad_module());

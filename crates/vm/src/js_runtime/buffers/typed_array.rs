@@ -22,7 +22,7 @@ use super::element::{self, ElemKind, relative_index, to_index, to_integer_or_inf
 use super::{
     BUFFER_RESIZABLE, CellLease, JS_TYPED_ARRAY_ITERATOR_TYPE, JS_TYPED_ARRAY_KINDS,
     JS_TYPED_ARRAY_TYPE, JsTypedArray, ViewCore, ViewPlan, array_buffer, kind_class,
-    exact_kind_of_class, kind_of_class, owned_array_buffer, typed_array,
+    exact_kind_of_class, kind_of_class, try_owned_buffer, typed_array,
 };
 use crate::js_runtime::callback::Callback;
 use crate::js_runtime::{control, iterators::NativeKind};
@@ -152,7 +152,7 @@ static METHODS: &[MethodDef] = &[
     method("copyWithin", copy_within),
     method("entries", entries),
     method("every", every),
-    method("fill", fill),
+    method("fill", fill).as_intrinsic(objects::Intrinsic::TypedArrayFill),
     method("filter", filter),
     method("find", find),
     method("findIndex", find_index),
@@ -381,7 +381,10 @@ fn typed_array_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value>
 
 /// Allocates a typed array of `class` for a resolved plan.
 fn alloc_array(rt: &mut Rt, class: Gc<Type>, kind: ElemKind, plan: ViewPlan) -> PyResult<Value> {
-    native::alloc(rt, class, JsTypedArray::with_core(ViewCore::new(kind as u8, kind.shift(), plan)))
+    let array = JsTypedArray::with_core(ViewCore::new(kind as u8, kind.shift(), plan));
+    // SAFETY: `core.buffer` and `expandos` are inline Values. The Rust backing cell has no
+    // traced edges; the buffer object, not the cell, keeps any external owner alive.
+    unsafe { native::alloc_direct(rt, class, array) }
 }
 
 /// A plan over a fresh zeroed buffer of `length` elements.
@@ -389,8 +392,37 @@ fn fresh_plan(rt: &mut Rt, kind: ElemKind, length: usize) -> PyResult<ViewPlan> 
     let Some(bytes) = length.checked_mul(kind.width()) else {
         return Err(range_error(rt, format_args!("Invalid typed array length: {length}")));
     };
-    let (buffer, cell) = owned_array_buffer(rt, bytes, None)?;
-    Ok(ViewPlan { buffer, cell, byte_offset: 0, length: Some(length), readonly: false })
+    try_fresh_plan(rt, bytes, length)?.ok_or_else(|| range_error(rt, "Array buffer allocation failed"))
+}
+
+/// Both tiers create a real buffer immediately; its identity, byte accounting, storage and
+/// all later aliased accesses are independent of which tier constructed the view.
+fn try_fresh_plan(rt: &mut Rt, bytes: usize, length: usize) -> PyResult<Option<ViewPlan>> {
+    Ok(try_owned_buffer(rt, false, bytes, None)?.map(|(buffer, cell)| ViewPlan {
+        buffer, cell, byte_offset: 0, length: Some(length), readonly: false,
+    }))
+}
+
+/// Primitive length arguments whose `ToIndex` never calls guest code or throws a type error.
+pub fn trace_length_input(value: Value) -> bool {
+    value.is_int() || value.is_float() || value.is_str() || value.is_bool() || value.is_none() || value.is_undefined()
+}
+
+/// The trace leaf for `new Kind(length)`. Confirm the live registered class (not a subclass,
+/// proxy, or rebound global) before coercion. Invalid lengths and refused storage replay the
+/// original call to raise its error with the right stack.
+///
+/// # Errors
+/// GC allocation failure.
+pub fn trace_new_length(rt: &mut Rt, kind: ElemKind, ctor: Value, first: Value) -> PyResult<Value> {
+    let Some(class) = type_rt(rt, &JS_TYPED_ARRAY_KINDS[kind as usize]) else { return Ok(Value::MISSING) };
+    if ctor != class.value(rt) || class.base.get() != type_rt(rt, &JS_TYPED_ARRAY_TYPE) || !trace_length_input(first) {
+        return Ok(Value::MISSING);
+    }
+    let Some(length) = element::checked_index(rt, first)? else { return Ok(Value::MISSING) };
+    let Some(bytes) = length.checked_mul(kind.width()) else { return Ok(Value::MISSING) };
+    let Some(plan) = try_fresh_plan(rt, bytes, length)? else { return Ok(Value::MISSING) };
+    alloc_array(rt, class, kind, plan)
 }
 
 /// A fresh typed array of exactly the builtin class of `kind`.
@@ -752,6 +784,21 @@ fn fill_bits(data: *mut u8, kind: ElemKind, start: usize, end: usize, bits: u64)
         // SAFETY: as above.
         unsafe { write(data, kind, index, bits) };
     }
+}
+
+/// Callback-free `fill` on a live writable Number view. Bounds are immediate JS integers
+/// (or an omitted end, clamped to the length). Decline before the first write on any miss.
+pub fn fill_int_range(this: Value, value: i64, start: i64, end: i64) -> Value {
+    let Some(array) = typed_array(&this) else { return Value::MISSING };
+    let kind = array.kind();
+    if kind.is_bigint() || array.is_readonly() {
+        return Value::MISSING;
+    }
+    let Some((data, len)) = array.span() else { return Value::MISSING };
+    let start = element::clamp_relative(start as f64, len);
+    let end = element::clamp_relative(end as f64, len);
+    fill_bits(data, kind, start, end, element::from_int(kind, value));
+    this
 }
 
 fn fill(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {

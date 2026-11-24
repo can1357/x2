@@ -389,17 +389,19 @@ pub fn to_integer_or_infinity(rt: &mut Rt, value: Value) -> PyResult<f64> {
 /// # Errors
 /// `RangeError`; errors of a guest `valueOf`.
 pub fn to_index(rt: &mut Rt, value: Value, what: &str) -> PyResult<usize> {
-    if value.is_undefined() {
-        return Ok(0);
-    }
+    checked_index(rt, value)?.ok_or_else(|| range_error(rt, format_args!("Invalid {what}")))
+}
+
+/// `ToIndex`, declining a range error without constructing an exception.
+pub(super) fn checked_index(rt: &mut Rt, value: Value) -> PyResult<Option<usize>> {
     if value.is_int() {
-        return usize::try_from(value.as_int()).map_err(|_| range_error(rt, format_args!("Invalid {what}")));
+        return Ok(usize::try_from(value.as_int()).ok());
+    }
+    if value.is_undefined() {
+        return Ok(Some(0));
     }
     let integer = to_integer_or_infinity(rt, value)?;
-    if !(0.0..=9_007_199_254_740_991.0).contains(&integer) {
-        return Err(range_error(rt, format_args!("Invalid {what}")));
-    }
-    Ok(integer as usize)
+    Ok((0.0..=9_007_199_254_740_991.0).contains(&integer).then_some(integer as usize))
 }
 
 /// A relative index (`slice`, `fill`, `subarray`, …) clamped into `0..=len`; `default` when

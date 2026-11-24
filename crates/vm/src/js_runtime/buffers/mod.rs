@@ -74,6 +74,7 @@ pub(crate) use shared::SharedStore;
 
 use super::{registered, type_rt};
 pub(crate) use typed_array::builtin_prototype;
+pub use typed_array::{fill_int_range, trace_length_input, trace_new_length};
 pub(crate) use typed_array::install_symbols as install_typed_array_symbols;
 use crate::registry::TypeKey;
 
@@ -549,17 +550,15 @@ fn new_array_buffer(rt: &mut Rt, class: Gc<Type>, cell: Rc<BackingCell>, max: us
     if flags & BUFFER_FOREIGN != 0 && !cell.is_detached() {
         cell.state.set(BackingState::NonPrivate);
     }
-    native::alloc(
-        rt,
-        class,
-        JsArrayBuffer {
-            cell: CellRc::new(cell),
-            max_byte_length: Cell::new(max),
-            flags: Cell::new(flags),
-            owner: Cell::new(owner),
-            expandos: Cell::new(Value::UNDEFINED),
-        },
-    )
+    let buffer = JsArrayBuffer {
+        cell: CellRc::new(cell),
+        max_byte_length: Cell::new(max),
+        flags: Cell::new(flags),
+        owner: Cell::new(owner),
+        expandos: Cell::new(Value::UNDEFINED),
+    };
+    // SAFETY: the only traced edges are `owner` and `expandos`, both inline Values.
+    unsafe { native::alloc_direct(rt, class, buffer) }
 }
 
 /// A fresh zeroed owned `ArrayBuffer` of `len` bytes (resizable up to `max` when given).
@@ -570,27 +569,28 @@ fn owned_array_buffer(rt: &mut Rt, len: usize, max: Option<usize>) -> PyResult<(
 /// A fresh zeroed owned `ArrayBuffer`, or `SharedArrayBuffer` when `shared`, of `len` bytes
 /// (resizable or growable up to `max` when given).
 fn owned_buffer(rt: &mut Rt, shared: bool, len: usize, max: Option<usize>) -> PyResult<(Value, Rc<BackingCell>)> {
+    try_owned_buffer(rt, shared, len, max)?
+        .ok_or_else(|| super::range_error(rt, "Array buffer allocation failed"))
+}
+
+/// As `owned_buffer`, declining without an exception if the byte allocation fails. A trace
+/// can then replay construction at its original call site (including inlined frames).
+fn try_owned_buffer(rt: &mut Rt, shared: bool, len: usize, max: Option<usize>) -> PyResult<Option<(Value, Rc<BackingCell>)>> {
     let capacity = max.unwrap_or(len);
-    let cell = new_cell(rt, shared, len, max)?;
+    let Some(cell) = new_cell(shared, len, max) else { return Ok(None) };
     let class = registered(rt, if shared { &JS_SHARED_ARRAY_BUFFER_TYPE } else { &JS_ARRAY_BUFFER_TYPE })?;
     let flags = (if max.is_some() { BUFFER_RESIZABLE } else { 0 }) | if shared { BUFFER_SHARED } else { 0 };
     let value = new_array_buffer(rt, class, Rc::clone(&cell), capacity, flags, Value::UNDEFINED)?;
-    Ok((value, cell))
+    Ok(Some((value, cell)))
 }
 
 /// The zeroed storage of a fresh buffer of `len` bytes (resizable or growable up to `max`):
 /// owned, or a new [`SharedStore`] when `shared`.
-fn new_cell(rt: &mut Rt, shared: bool, len: usize, max: Option<usize>) -> PyResult<Rc<BackingCell>> {
+fn new_cell(shared: bool, len: usize, max: Option<usize>) -> Option<Rc<BackingCell>> {
     if shared {
-        let Some(store) = SharedStore::new(len, max) else {
-            return Err(super::range_error(rt, "Array buffer allocation failed"));
-        };
-        return Ok(BackingCell::shared(Arc::new(store)));
+        return Some(BackingCell::shared(Arc::new(SharedStore::new(len, max)?)));
     }
-    let Some(storage) = alloc_zeroed(max.unwrap_or(len)) else {
-        return Err(super::range_error(rt, "Array buffer allocation failed"));
-    };
-    Ok(BackingCell::owning(storage, len))
+    Some(BackingCell::owning(alloc_zeroed(max.unwrap_or(len))?, len))
 }
 
 /// The store of the `SharedArrayBuffer` `value`.
@@ -1320,7 +1320,7 @@ fn kind_of_class(rt: &Rt, class: Gc<Type>) -> Option<(ElemKind, bool)> {
 /// The kind `class` constructs when it is exactly a builtin typed array constructor. Every
 /// such constructor derives directly from `%TypedArray%`, so one base load rejects all other
 /// classes (every `new C(…)` probes here first) before the per-kind compares.
-fn exact_kind_of_class(rt: &Rt, class: Gc<Type>) -> Option<ElemKind> {
+pub fn exact_kind_of_class(rt: &Rt, class: Gc<Type>) -> Option<ElemKind> {
     if class.base.get() != type_rt(rt, &JS_TYPED_ARRAY_TYPE) {
         return None;
     }

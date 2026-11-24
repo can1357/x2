@@ -159,7 +159,8 @@ fn buffer_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     }
     let (length, max) = constructor_args(rt, args)?;
     let capacity = max.unwrap_or(length);
-    let cell = new_cell(rt, buffer.is_shared(), length, max)?;
+    let cell = new_cell(buffer.is_shared(), length, max)
+        .ok_or_else(|| range_error(rt, "Array buffer allocation failed"))?;
     buffer.cell.replace(cell);
     buffer.max_byte_length.set(capacity);
     buffer.flags.set(family_flags(buffer.is_shared(), max.is_some()));

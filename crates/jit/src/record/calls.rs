@@ -1922,8 +1922,33 @@ fn js_new(
     intrinsic: Value,
 ) -> RecResult<bool> {
     use vm::js_runtime::{self, JsNewPlan};
+    if insn.c == 0 {
+        return Ok(false);
+    }
     let ctor = rec.value(insn.b);
     let rt = runtime(rec);
+    if let Some(class) = Gc::<Type>::downcast(ctor)
+        && let Some(kind) = js_runtime::buffers::exact_kind_of_class(rt, class)
+        && (insn.c == 1 || js_runtime::buffers::trace_length_input(rec.value(insn.b + 1)))
+    {
+        let intrinsic_ref = value_ref(rec, callee_slot)?;
+        guard_identity(rec, intrinsic_ref, intrinsic)?;
+        // The helper checks the actual constructor against the registered kind before any
+        // effect. Extra arguments to the primitive-length overload have already run.
+        let ctor_ref = value_ref(rec, insn.b)?;
+        let ctor_ref = rec.boxed(ctor_ref)?;
+        let length = if insn.c == 1 {
+            kval(rec, Value::UNDEFINED)?
+        } else {
+            let first = value_ref(rec, insn.b + 1)?;
+            rec.boxed(first)?
+        };
+        let kind = ki64(rec, kind as i64)?;
+        let array = helpers::call(rec, helpers::constructors::JS_NEW_TYPED_ARRAY, &[kind, ctor_ref, length])?;
+        rec.guard_accepted(array)?;
+        rec.set(insn.a, array);
+        return Ok(true);
+    }
     if insn.c <= 2 && let Some(class) = js_runtime::trace_error_constructor(rt, ctor)
         && (insn.c == 1 || js_runtime::trace_error_message(rec.value(insn.b + 1)))
     {

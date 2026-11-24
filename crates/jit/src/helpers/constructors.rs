@@ -9,6 +9,8 @@ super::js_helpers!(constructors;
     JS_NEW_RECEIVER => ("js_new_receiver", new_receiver, &[TH, VL], IrType::VAL, Effects::ALLOC),
     /// Constructs an exact JS Error with an explicit virtual-frame stack prefix.
     JS_NEW_ERROR => ("js_new_error", new_error, &[TH, ArgKind::Ptr, VL, VL], IrType::VAL, Effects::ALLOC),
+    /// Exact registered typed array, fresh zeroed backing, callback-free primitive length.
+    JS_NEW_TYPED_ARRAY => ("js_new_typed_array", new_typed_array, &[TH, ArgKind::I64, VL, VL], IrType::VAL, Effects::ALLOC),
     /// An object constructor result replaces the allocated receiver; any primitive does not.
     JS_NEW_RESULT => ("js_new_result", new_result, &[VL, VL], IrType::VAL, Effects::PURE),
 );
@@ -25,6 +27,17 @@ unsafe extern "C" fn new_receiver(th: *mut Thread, ctor: Value) -> u64 {
     let result = vm::js_runtime::new_proto_dict(vm, proto);
     // SAFETY: the borrow of the VM above has ended.
     allocated(unsafe { runtime(th) }, result)
+}
+
+/// # Safety
+/// `th` is the live trace thread; `ctor` and `length` are live across the allocation.
+unsafe extern "C" fn new_typed_array(th: *mut Thread, kind: i64, ctor: Value, length: Value) -> u64 {
+    use vm::js_runtime::buffers::{ElemKind, trace_new_length};
+    let kind = ElemKind::from_tag(kind as u8).expect("recorded typed-array kind");
+    // SAFETY: this allocating helper publishes its caller.
+    let rt = unsafe { runtime(th) };
+    let result = trace_new_length(rt, kind, ctor, length);
+    allocated(rt, result)
 }
 
 extern "C" fn new_result(receiver: Value, result: Value) -> u64 {

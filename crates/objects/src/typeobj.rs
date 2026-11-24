@@ -739,6 +739,8 @@ pub enum Intrinsic {
     ArrayAt,
     /// `%TypedArray%.prototype.at` on an in-bounds fixed-length numeric view.
     TypedArrayAt,
+    /// `%TypedArray%.prototype.fill` with integral Number value and bounds.
+    TypedArrayFill,
     /// JavaScript `Array.isArray` for inputs whose tag decides the brand.
     IsArray,
     /// `Object.keys`: enumerable own strings.
