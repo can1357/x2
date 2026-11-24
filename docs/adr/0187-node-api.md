@@ -41,11 +41,10 @@ x2's JS values live on a precise, tracing, non-moving collector, its JS runtime 
    env's teardown runs the finalizers of what is still alive, newest first, and its instance
    data's, with JS no longer callable.
 6. **Real libuv.** Each JS thread with an addon has a libuv loop: `uv_default_loop()` on the
-   main thread, as `napi_get_uv_event_loop` returns in Node, a loop of its own elsewhere. The
-   host drives it (`napi_api::LoopDriver`): the backend descriptor joins the host's poll, the
-   next libuv timer bounds its wait, live handles keep the program running, and it runs once
-   per turn. An inactive libuv loop contributes no deadline: its zero backend timeout means
-   `uv_run` would return, not that the host should poll again. Async work is `uv_queue_work` (libuv's pool, `UV_THREADPOOL_SIZE`), thread-safe
+   main thread, as `napi_get_uv_event_loop` returns in Node, a loop of its own elsewhere. It is
+   the host's own loop since ADR 0202 (all of that thread's I/O runs on it): the host runs it
+   once per turn, its next timer bounds the host's wait, and its live handles keep the program
+   running. Async work is `uv_queue_work` (libuv's pool, `UV_THREADPOOL_SIZE`), thread-safe
    functions are `uv_async_t`s, as in Node's `node_api.cc`. The executable exports all of
    libuv 1.53's functions, so addons get Node's behavior where Bun 1.4.4 has crashing stubs
    for all but 58 of them (`uv_stub.test.ts` expects those crashes; x2 matches Node there).

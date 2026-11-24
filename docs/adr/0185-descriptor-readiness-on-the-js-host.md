@@ -21,12 +21,14 @@ cannot express non-blocking writes with backpressure.
      queue's eventfd; the child is always reaped (`wait4`, with its `rusage`) on the loop thread.
    - A watch is referenced unless unreferenced; referenced watches keep the loop alive.
 2. The host loop runs the reactor's ready callbacks after the due timers and before the
-   immediates (Node's poll phase), each followed by a microtask checkpoint, and waits on the
-   reactor's queue descriptor beside the ADR 0183 completion socket. A settlement from another
-   thread signals the queue (`EVFILT_USER` / eventfd), as it signals the completion socket.
-3. Under an asyncio loop the queue descriptor is that loop's reader while watches exist; it
-   does not by itself keep the asyncio loop alive (referenced watches do, through the host's
-   idleness).
+   immediates (Node's poll phase), each followed by a microtask checkpoint.
+3. Under an asyncio loop the loop's backend descriptor is that loop's reader; it does not by
+   itself keep the asyncio loop alive (referenced watches do, through the host's idleness).
+
+Descriptors are watched on the thread's libuv loop since ADR 0202: each watch is an
+unreferenced `uv_poll_t` and the wake-ups are that loop's async handle. Decision 1's poller
+stays (libuv has no exit watch for a child it did not spawn) and its queue descriptor is
+watched through one more `uv_poll_t`.
 4. The natives are `internal:spawn` (spawning, pipes, sockets, terminals, watches) and are
    written for `Bun.spawn`, `Bun.Terminal`, `FileSink` and the IPC channel; `spawnSync` uses a
    private poller with no JS callbacks, so nothing of the program runs while it waits.

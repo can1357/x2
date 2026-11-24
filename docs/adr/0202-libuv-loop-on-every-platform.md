@@ -1,0 +1,88 @@
+# ADR 0202: One libuv loop per JS thread
+
+## Context
+
+The JS host had its own event loop: a reactor (`js_runtime/reactor.rs`) with a private kqueue on
+macOS and an epoll instance on Linux, `park`/`unpark` for wake-ups from other threads, a socket
+pair for filesystem completions, and `poll`/`kevent` waits (`host::wait_for_work`). Node-API
+brought a second loop of its own (`napi::work`'s `LoopDriver`), which the host drove beside the
+reactor; on Linux a third, process-wide loop served filesystem work; on macOS that work went to
+GCD. Addons resolved the real libuv, so a JS thread could have two loops, and only one of them
+was the thread's.
+
+That split was also a spin. libuv polls only while its loop is alive (`uv_run`'s
+`while (uv__loop_alive(loop))`), and the host ran the Node-API loop with `UV_RUN_NOWAIT` while
+watching its backend descriptor in the reactor. A loop whose only handles were unreferenced (an
+unreferenced thread-safe function, or `uv_queue_work`'s internal async handle) is not "alive":
+`uv_run` returns without polling, its events stay in the kqueue, and the descriptor stays
+readable for good. The reactor saw readiness forever and woke on it forever: an idle x2 burned
+CPU in `kevent`, and an unreferenced thread-safe function never ran its callback. Measured on
+macOS: a program with one pending timer and one unreferenced thread-safe function used 891 ms of
+CPU in 1000 ms of wall time, and never delivered the callback.
+
+## Decision
+
+1. Each JS thread's host does its I/O on **one libuv loop** (`js_runtime/event_loop.rs`). The
+   thread that runs the program takes libuv's default loop (`event_loop::init_main`, called by
+   the entry point), so an addon's `uv_default_loop()` is that loop, as in Node; any other
+   thread's host makes a loop of its own and closes it when the host drops.
+2. **The host keeps its phases; libuv owns readiness.** A host turn runs the loop once without
+   blocking (`Loop::run`) — pending callbacks, ready descriptors, finished work, async sends,
+   due libuv timers, closing handles — so callbacks that run JS (Node-API's) run with the GIL
+   held. Callers of the loop's own primitives keep their order: due JS timers, then `run_io`
+   (one loop turn, a checkpoint for what it queued, then the reactor's ready callbacks), then
+   the immediates.
+3. **Waiting.** A host with nothing to do blocks with the GIL released until its own next
+   deadline or the loop's (`Loop::deadline`: `uv_backend_timeout`, which is 0 while callbacks
+   wait to run or registrations have not reached the kernel yet), reading no event, so the next
+   turn finds everything. On macOS and Linux that wait is `poll` on the loop's backend
+   descriptor. Windows has no descriptor (the loop is an I/O completion port, `uv_backend_fd` is
+   -1), so `wait` takes one completion packet from the loop's own port with
+   `GetQueuedCompletionStatus` and puts it straight back with `PostQueuedCompletionStatus`,
+   leaving the loop exactly as it found it.
+4. **The keep-poll rule.** `Loop::run` and `Loop::deadline` reference the loop's wake handle
+   while they run and unreference it after, and `Loop::alive` reports only what the loop's own
+   users reference. Without this an unreferenced-only loop never polls (above); with it, one
+   turn always drains what the previous wait saw.
+5. **Every wake-up goes through the loop.** One unreferenced `uv_async_t` per host (the
+   [`Waker`]) replaces `park`/`unpark_all`, the completion socket, and the reactor's
+   `EVFILT_USER`/eventfd wake. Settlements posted by other threads, remote tasks, filesystem
+   watcher events and a worker's `terminate` all wake that handle. A signal calls
+   `event_loop::wake_for_signal` (an async-signal-safe `uv_async_send` on the default loop) in
+   addition to the main thread's wait word.
+6. **Descriptor watches are `uv_poll_t`.** One handle per watched descriptor
+   (`reactor::watch_fd`), unreferenced (the reactor counts references itself, so
+   `Reactor::is_referenced` keeps deciding whether the program runs), started with
+   `UV_DISCONNECT` so hang-ups are reported as before, and level-triggered as `uv_poll` is. Poll
+   callbacks only note the report in a shared sink; `reactor::dispatch` runs the JS callbacks
+   after the turn, each a macrotask followed by a checkpoint.
+7. **Child exits keep the reactor's poller.** libuv has no exit watch for a child it did not
+   spawn, so `Reactor` keeps the private `Poller` (kqueue `EVFILT_PROC`/`NOTE_EXIT`, Linux
+   pidfd, helper-thread fallback) and watches its queue descriptor with one more `uv_poll_t`;
+   `dispatch` reads it without blocking when that descriptor is reported.
+8. **Filesystem requests use the host's loop** (`fs_native/pool.rs`): `uv_queue_work` on the
+   requesting thread's loop, results published from libuv's completion callback and drained at
+   the next checkpoint. macOS loses its GCD dispatch and Linux its process-wide loop; the
+   Windows system-pool submission, completion socket and `WSAPoll` wait go away with them. The
+   in-flight counter stays for the exit path that bypasses libuv's pool join when a syscall is
+   still blocked.
+9. **Node-API uses the host's loop** (`napi_api::uv_loop`): `napi_get_uv_event_loop`, async
+   work, and thread-safe functions are the same loop the host turns, so `LoopDriver`,
+   `napi::work::close_loop` and the second loop are gone.
+
+## Consequences
+
+- An idle program no longer spins, and an unreferenced thread-safe function runs its callback
+  while a JS timer keeps the host alive.
+- One loop per thread means one place to wait, and `uv_default_loop()` from an addon is the
+  loop the host runs.
+- Host liveness is: the host's own counters, the reactor's referenced watches, and
+  `uv_loop_alive` for what Node-API and filesystem work reference. The host's own handles
+  (poll handles, the wake handle) are unreferenced, so they never keep a program running.
+- libuv's pool is shared by filesystem work and Node-API async work, sized by
+  `UV_THREADPOOL_SIZE` as in Node, and a request blocked in a syscall holds one of its threads.
+- Windows gains the loop (filesystem work, Node-API, host waits). Descriptor watches and
+  `spawnSync`'s private poller stay macOS/Linux: `uv_poll` on Windows takes sockets only, and
+  `reactor`, `spawn_native` and `node/net` are unix-only. A live loop under a Windows asyncio
+  loop is polled (1 ms) instead of awaited, because there is no descriptor for the loop to
+  register as a reader.

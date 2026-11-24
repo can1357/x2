@@ -59,9 +59,11 @@ impl EventEmitter {
 - **Classes.** The struct's fields are its GC trace (`Value`, `Gc<T>`, scalars, `Cell` of a
   scalar, `Option`s and arrays of those); a destructor or another field type needs a
   hand-written `NativeObject` and `ClassInfo`. Methods take `&self`: guest code re-enters
-  them. Guest values that change live in a guest collection the payload points to, because
-  a method cannot run the instance's write barrier. The Python class and the JavaScript class
-  of one type are distinct classes over the same payload type.
+  them. A guest value a method replaces is a `Slot` field, stored with `slot.set(rt, this,
+  value)`: the method also takes `this: This` (after `&self`), the instance whose barrier the
+  store runs; `set_immediate` stores `null`/`undefined`/booleans/small numbers without one.
+  Growing state lives in a guest collection the payload points to. The Python class and the
+  JavaScript class of one type are distinct classes over the same payload type.
 - **Subclassing is opt-in.** A class is sealed (payload inside the instance, built by
   `__new__`, no subclasses) unless its struct says `#[native(subclass)]`. A subclassable
   class is a static type with `object`'s layout plus one hidden field pointing to the object
@@ -70,9 +72,23 @@ impl EventEmitter {
   gets the arguments of `super().__init__(...)` or `super(...)`. A payload is attached once:
   a second `__init__` raises `TypeError`, and so does a method on an instance whose subclass
   never ran it. `Self` results are instances of the class itself, never of a subclass.
-  Cost: one more allocation per instance and one more load per method call. ES5
-  inheritance (`F.call(obj)`) and receivers that are not instances need an open class
-  (ADR 0200).
+  Cost: one more allocation per instance and one more load per method call. Its instances
+  also have a `__dict__`, so guests add own properties and shadow methods
+  (`parser.free = ...`).
+- **Open classes** (`#[native(js, open, module = "...", fields = [...], extends = Base |
+  base = path)]` on an impl block over a unit struct; ADR 0200, `binding::open`): a
+  JavaScript heap class without a payload, built as a TS class body is (`type()` +
+  `mark_class`), so `class X extends Readable` keeps inline values. Methods take
+  `this: This` first and run on any receiver (an ES5 object, a mixin's function); a function
+  without `this` is a static (`#[native(class)]` puts a `this`-taking one on the
+  constructor). `#[constructor]` takes `this` and is the class's `__init__`, also run by ES5
+  `F.call(obj, ...)`; an object it returns replaces that call's result. Methods are
+  enumerable unless `#[native(hidden)]`, accessors are not unless `#[native(enumerable)]`;
+  `#[native(alias = "on")]` adds a key for the same function, `js = "[Symbol.iterator]"`
+  keys by a well-known symbol, and `#[native(setup)] fn setup(rt, class, prototype)` adds
+  data properties before the members are defined. `fields` names the own properties the
+  initializer creates (inline storage). Node's `EventEmitter`, streams, `net` and `http`
+  classes (`js_runtime::node`) are open classes over sealed state records.
 
 ## `_x2`: x2-native introspection (ADR 0031)
 
