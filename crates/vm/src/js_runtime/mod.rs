@@ -72,7 +72,6 @@ mod protos;
 mod reactor;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod net_native;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod spawn_native;
 mod color;
 mod js_error;
@@ -1565,7 +1564,6 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     if spec == "internal:napi-natives" {
         return napi_api::natives(vm_of(rt));
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if spec == "internal:spawn" {
         return spawn_native::spawn_module(vm_of(rt));
     }

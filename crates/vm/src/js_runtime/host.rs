@@ -217,6 +217,8 @@ pub(crate) struct JsHost {
     fs_completions: RefCell<Option<super::fs_native::CompletionSource>>,
     /// Descriptor readiness and child exits (ADR 0185).
     reactor: RefCell<Option<super::reactor::Reactor>>,
+    /// Running children and their pipes (ADR 0202).
+    spawn: RefCell<Option<super::spawn_native::Processes>>,
     /// Native tasks other threads post to this host (`remote`), once something asked for
     /// the queue.
     remote: RefCell<Option<super::remote::RemoteSource>>,
@@ -274,6 +276,7 @@ impl JsHost {
             external_work: Cell::new(0),
             fs_completions: RefCell::new(None),
             reactor: RefCell::new(None),
+            spawn: RefCell::new(None),
             remote: RefCell::new(None),
             polling: Cell::new(false),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -326,6 +329,9 @@ unsafe impl NativeObject for JsHost {
         }
         if let Some(reactor) = self.reactor.borrow().as_ref() {
             reactor.trace(tracer);
+        }
+        if let Some(spawn) = self.spawn.borrow().as_ref() {
+            spawn.trace(tracer);
         }
         for queue in [&self.ticks, &self.microtasks, &self.immediates] {
             for job in queue.borrow().iter() {
@@ -683,6 +689,11 @@ pub(super) fn reactor(host: &Value) -> &RefCell<Option<super::reactor::Reactor>>
     &host_ref(host).reactor
 }
 
+/// The running children and pipes owned by this host (ADR 0202).
+pub(super) fn spawn(host: &Value) -> &RefCell<Option<super::spawn_native::Processes>> {
+    &host_ref(host).spawn
+}
+
 /// Whether the reactor has reports waiting for the next dispatch.
 fn reactor_ready(hv: &Value) -> bool {
     host_ref(hv).reactor.borrow().as_ref().is_some_and(super::reactor::Reactor::has_ready)
@@ -710,6 +721,7 @@ pub(super) fn run_io(vm: &mut VmThread, hv: Value) -> PyResult<()> {
         checkpoint(vm)?;
     }
     super::reactor::dispatch(vm, hv).map(drop)?;
+    super::spawn_native::dispatch(vm, hv)?;
     Ok(())
 }
 
