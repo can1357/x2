@@ -42,7 +42,7 @@ static KEEP_ALIVE_TIMEOUT: Key = Key::name("_keepAliveTimeout");
 static MAX_REQUESTS_PER_SOCKET: Key = Key::name("_maxRequestsPerSocket");
 static ON_PENDING_DATA: Key = Key::name("_onPendingData");
 static ERRORED: Key = Key::symbol("errored");
-static HIGH_WATER_MARK_KEY: Key = Key::symbol("kHighWaterMark");
+pub(super) static HIGH_WATER_MARK_KEY: Key = Key::symbol("kHighWaterMark");
 static REJECT_NON_STANDARD: Key = Key::symbol("kRejectNonStandardBodyWrites");
 static HIGH_WATER_MARK: Key = Key::name("highWaterMark");
 static REJECT_OPTION: Key = Key::name("rejectNonStandardBodyWrites");
@@ -817,6 +817,9 @@ fn process_header(rt: &mut Rt, this: Value, state: &mut HeadState, key: Value, v
     if validate {
         check_header_name(rt, key, Value::UNDEFINED)?;
     }
+    // Node turns a `Content-Disposition` value into `Buffer.from(value, 'latin1')` when a
+    // length is set (RFC 6266 §4.3), which the head then holds decoded as UTF-8.
+    let utf8 = eq_ignore_case(key, "content-disposition") && truthy(rt, this, &CONTENT_LENGTH)?;
     let mut value = value;
     if let Some(values) = super::array(rt, value) {
         let count = objects::list::len(values);
@@ -824,14 +827,14 @@ fn process_header(rt: &mut Rt, this: Value, state: &mut HeadState, key: Value, v
         if (count < 2 || !cookie) && !unique_header(rt, this, key)? {
             for index in 0..count {
                 let one = super::item(rt, value, index)?;
-                store_one(rt, this, state, key, one, validate)?;
+                store_one(rt, this, state, key, one, validate, utf8)?;
             }
             return Ok(());
         }
         let separator = new_str(rt, "; ")?;
         value = invoke(rt, value, &JOIN, &[separator])?;
     }
-    store_one(rt, this, state, key, value, validate)
+    store_one(rt, this, state, key, value, validate, utf8)
 }
 
 /// Whether `this[kUniqueHeaders]` holds `key`'s lowercase form.
@@ -845,14 +848,23 @@ fn unique_header(rt: &mut Rt, this: Value, key: Value) -> PyResult<bool> {
 }
 
 /// Node's `storeHeader` and `matchHeader`.
-fn store_one(rt: &mut Rt, this: Value, state: &mut HeadState, key: Value, value: Value, validate: bool) -> PyResult<()> {
+fn store_one(rt: &mut Rt, this: Value, state: &mut HeadState, key: Value, value: Value, validate: bool, utf8: bool) -> PyResult<()> {
     if validate {
         check_header_value(rt, key, value)?;
     }
     let name = super::text_of(rt, key)?;
     push_latin1(&mut state.header, name);
     state.header.extend_from_slice(b": ");
-    push_value(rt, &mut state.header, value)?;
+    let text = super::text_of(rt, value)?;
+    let decoded = string::narrow_units(&text)
+        .filter(|_| utf8)
+        .and_then(|bytes| core::str::from_utf8(bytes).ok())
+        .filter(|decoded| decoded.chars().all(|c| u32::from(c) <= 0xFF));
+    match decoded {
+        // Every character fits the Latin-1 head.
+        Some(decoded) => state.header.extend(decoded.chars().map(|c| u32::from(c) as u8)),
+        None => push_latin1(&mut state.header, text),
+    }
     state.header.extend_from_slice(b"\r\n");
     let length = string::len(name);
     if !(4..=17).contains(&length) {
@@ -1160,9 +1172,16 @@ pub(super) fn write_chunk(rt: &mut Rt, this: Value, chunk: Value, encoding: Valu
             let hwm = prop(rt, this, &HIGH_WATER_MARK_KEY)?;
             return Ok(chunked < number_of(rt, hwm)?);
         }
-        if chunk.is_str() && joins_header(encoding) && !truthy(rt, this, &HEADER_SENT)? {
+        let header = prop(rt, this, &HEADER)?;
+        let ascii_head = Gc::<Str>::exact(header).is_some_and(string::is_ascii);
+        if chunk.is_str()
+            && joins_header(encoding)
+            && (ascii_head || super::super::str_is(encoding, "latin1"))
+            && !truthy(rt, this, &HEADER_SENT)?
+        {
             // The head, size line, data and CRLF in one string write, as Node's four `_send`s
-            // would combine on a corked socket.
+            // would combine on a corked socket (the head goes out as latin1 there, so a
+            // non-ASCII head only joins latin1 data).
             let line = new_str(rt, &format!("{:x}\r\n", size as u64))?;
             let framed = super::concat(rt, line, chunk)?;
             let crlf_text = new_str(rt, "\r\n")?;

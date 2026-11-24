@@ -122,10 +122,12 @@ impl ClientRequest {
         put(rt, this.value(), &PATH_KEY, path)
     }
 
-    /// `req._finish()`.
+    /// `req._finish()`: everything is handed to the socket; the `'http'` entry starts.
     #[native(js = "_finish")]
     fn finish(this: This, rt: &mut Rt) -> PyResult<()> {
-        emit(rt, this.value(), &PREFINISH, &[]).map(drop)
+        let this = this.value();
+        emit(rt, this, &PREFINISH, &[])?;
+        super::start_perf(rt, this, &super::CLIENT_STATISTICS, "clientPerfContext", &[this])
     }
 
     /// `req._implicitHeader()`: `<METHOD> <path> HTTP/1.1`.
@@ -1017,6 +1019,7 @@ pub(super) fn on_incoming(rt: &mut Rt, parser: Value, res: Value, keep_alive: bo
     if truthy(rt, req, &SHOULD_KEEP_ALIVE)? && !keep_alive && !truthy(rt, req, &UPGRADE_OR_CONNECT)? {
         put(rt, req, &SHOULD_KEEP_ALIVE, Value::FALSE)?;
     }
+    super::stop_perf(rt, req, &super::CLIENT_STATISTICS, "responsePerfDetail", &[res])?;
     put(rt, req, &RES, res)?;
     put(rt, res, &REQ, req)?;
     let on_end = RESPONSE_ON_END.get(rt)?;

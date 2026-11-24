@@ -194,10 +194,37 @@ export function writeInformation(res: Dynamic, statusCode: number, headers: Dyna
 	return res._writeRaw(head, "ascii", cb);
 }
 
-const linkValueRegExp = /^(?:<[^>\r\n]*>)(?:\s*;\s*[^;"\s]+(?:=(")?[^;"\s]*\1)?)*$/;
+const space = /\s/;
+
+/** Whether `value` has Node's link format, `/^(?:<[^>\r\n]*>)(?:\s*;\s*[^;"\s]+(?:=(")?[^;"\s]*\1)?)*$/`,
+ * checked in one pass (the expression backtracks exponentially on a bad tail). */
+function isLinkValue(value: string): boolean {
+	const end = value.length;
+	const close = value.indexOf(">");
+	if (value[0] !== "<" || close < 0 || /[\r\n]/.test(value.slice(1, close))) return false;
+	const plain = (at: number): boolean => at < end && value[at] !== ";" && value[at] !== '"' && !space.test(value[at]);
+	let at = close + 1;
+	while (at < end) {
+		while (at < end && space.test(value[at])) at++;
+		if (value[at] !== ";") return false;
+		at++;
+		while (at < end && space.test(value[at])) at++;
+		const start = at;
+		while (plain(at)) at++;
+		if (at === start) return false;
+		if (value[at] === '"') {
+			if (at - start < 2 || value[at - 1] !== "=") return false;
+			at++;
+			while (plain(at)) at++;
+			if (value[at] !== '"') return false;
+			at++;
+		}
+	}
+	return true;
+}
 
 function validateLinkHeaderFormat(value: string, name: string): void {
-	if (typeof value === "undefined" || !linkValueRegExp.test(value)) {
+	if (typeof value === "undefined" || !isLinkValue(String(value))) {
 		throw invalidArgValue(name, value, 'must be an array or string of format "</styles.css>; rel=preload; as=style"');
 	}
 }
@@ -340,4 +367,35 @@ class UpgradeStream extends Duplex {
 /** A new `UpgradeStream` over `socket` for `req`. */
 export function upgradeStream(socket: Dynamic, req: Dynamic): Duplex {
 	return new UpgradeStream(socket, req);
+}
+
+/** The `startPerf` context of a client request's `'http'` entry (Node's `ClientRequest.prototype._finish`). */
+export function clientPerfContext(req: Dynamic): Dynamic {
+	return {
+		type: "http",
+		name: "HttpClient",
+		detail: {
+			req: {
+				method: req.method,
+				url: `${req.protocol}//${req.host}${req.path}`,
+				headers: typeof req.getHeaders === "function" ? req.getHeaders() : {},
+			},
+		},
+	};
+}
+
+/** The `stopPerf` context of a client request's `'http'` entry: its response. */
+export function responsePerfDetail(res: Dynamic): Dynamic {
+	return { detail: { res: { statusCode: res.statusCode, statusMessage: res.statusMessage, headers: res.headers } } };
+}
+
+/** The `startPerf` context of a server response's `'http'` entry (Node's `ServerResponse`). */
+export function serverPerfContext(req: Dynamic): Dynamic {
+	return { type: "http", name: "HttpRequest", detail: { req: { method: req.method, url: req.url, headers: req.headers } } };
+}
+
+/** The `stopPerf` context of a server response's `'http'` entry. */
+export function serverResponsePerfDetail(res: Dynamic): Dynamic {
+	const headers = typeof res.getHeaders === "function" ? res.getHeaders() : {};
+	return { detail: { res: { statusCode: res.statusCode, statusMessage: res.statusMessage, headers } } };
 }

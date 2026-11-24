@@ -427,12 +427,13 @@ export function startPerf(target: Dynamic, key: symbol, context: Dynamic): void 
 	target[key] = { ...context, startTime: loopNow() };
 }
 
-/** Node's internal `stopPerf`: an entry for observers from the context `startPerf` stamped. */
-export function stopPerf(target: Dynamic, key: symbol): void {
+/** Node's internal `stopPerf`: an entry for observers from the context `startPerf` stamped,
+ * its detail joined by the one `end` adds. */
+export function stopPerf(target: Dynamic, key: symbol, end: Dynamic = {}): void {
 	const context = target[key];
 	if (!context) return;
 	const { startTime } = context;
-	enqueue(new PerformanceNodeEntry(kConstruct, context.name, context.type, startTime, loopNow() - startTime, { ...context.detail }));
+	enqueue(new PerformanceNodeEntry(kConstruct, context.name, context.type, startTime, loopNow() - startTime, { ...context.detail, ...end.detail }));
 }
 
 /** Wraps `fn` so every call adds a `function` entry for observers (and its duration in ns to `histogram`). */
