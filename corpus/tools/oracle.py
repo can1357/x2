@@ -116,16 +116,29 @@ class Outcome:
 
 
 def run_program(cmd: list[str], env: dict[str, str], timeout: float) -> Outcome:
-    """Run ``cmd`` from the repository root with empty stdin and capture everything."""
+    """Run ``cmd`` from the repository root with empty stdin and capture everything.
+
+    ``cmd`` runs in a process group of its own, SIGKILLed once it exits or times out, so what
+    it leaves behind (a server, a pool worker, a child spinning forever) dies with it rather
+    than living on orphaned. Processes that start a group or session of their own escape.
+    """
     start = time.perf_counter()
-    try:
-        done = subprocess.run(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                              capture_output=True, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired as expired:
-        return Outcome(expired.stdout or b"", expired.stderr or b"", -1,
-                       time.perf_counter() - start, timed_out=True)
-    return Outcome(done.stdout, done.stderr, done.returncode,
-                   time.perf_counter() - start, timed_out=False)
+    with subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, process_group=0) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            timed_out = False
+        except subprocess.TimeoutExpired as expired:
+            # The output so far; reading on could block on a survivor outside the group.
+            stdout, stderr, timed_out = expired.stdout or b"", expired.stderr or b"", True
+        finally:
+            # The group outlives its leader while any member runs; an empty group is gone.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    return Outcome(stdout, stderr, -1 if timed_out else proc.returncode,
+                   time.perf_counter() - start, timed_out=timed_out)
 
 
 TRACEBACK = "Traceback (most recent call last):"

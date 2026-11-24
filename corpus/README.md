@@ -153,7 +153,8 @@ the interpreter alone; `baseline` is `--jit=off --baseline=on`; `jit` is `--jit=
 `flags`), `--features=a,b`, `--strict` (ignore `# xfail:`; gates use it, `--impl=oracle` implies
 it), `--min-tests=N`, `--require-tiers` (each tier named must have tests), `--jobs=N` (default: CPU
 count), `--timeout=S` (default 30 per test, 300 with `--gc-stress`, `--gc-verify` or
-`--deopt-stress`).
+`--deopt-stress`). Each test runs in a process group of its own, SIGKILLed when the test exits or
+times out, so the processes it leaves behind die with it.
 
 With `--cache-stats`, x2 prints its inline-cache report to stderr at exit, one line per site kind:
 `cache-stats kind=<attr|global|call|item|iter> specialised=N failed=N hits=N misses=N
