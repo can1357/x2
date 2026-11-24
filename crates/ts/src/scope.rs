@@ -14,8 +14,8 @@
 //! - `this` is a binding of the nearest non-arrow function: slot 0 of methods, constructors
 //!   and static initializers, and of plain functions that reference it (through nested arrows
 //!   too). Functions and object-literal methods compile with `CodeFlags::JS_THIS`, class
-//!   methods with `METHOD | JS_THIS`, the rest with `METHOD`. Arrows reach it as a captured
-//!   cell.
+//!   methods and accessors with `METHOD | JS_THIS`, constructors and static initializers
+//!   with `METHOD`. Arrows reach it as a captured cell.
 //! - A `for (let …)` loop whose head bindings are captured is listed in
 //!   [`ScopeTable::per_iter`] so the code generator gives each iteration a fresh cell.
 //! - `const enum` members with constant initializers are folded into

@@ -123,7 +123,7 @@ pub fn call_python(
         return unsafe { make_generator(vm, function, None, args.as_ptr(), args.len(), kwnames) };
     }
     let base = frame::push_entry(vm, function, args)?;
-    // A native's call is positional: a class method's receiver comes first (`positional_arity`).
+    // A native's call is positional: a class member's receiver comes first (`positional_arity`).
     let arity = function.positional_arity();
     if !(kwnames.is_none() && arity != NO_FAST_ARITY && usize::from(arity) == args.len()) {
         // SAFETY: `base` is the frame `push_entry` just made innermost; its arguments are its
@@ -1051,16 +1051,17 @@ fn takes_with_receiver(function: Gc<Function>, nargs: usize) -> bool {
 }
 
 /// True for `JavaScript` code that binds `undefined` as `this` whenever a call supplies no
-/// receiver: `JS_THIS` without `METHOD` (a class method takes Python's first argument).
+/// receiver: `JS_THIS` without `METHOD` (a class member takes Python's first argument).
 #[inline]
 const fn takes_undefined_this(code: &Code) -> bool {
     code.has_flags(CodeFlags::JS_THIS) && !code.has_flags(CodeFlags::METHOD)
 }
 
 /// The receiver of a plain call of `function` from the running frame (no method receiver, no
-/// bound `method`): `undefined` when `JavaScript` code calls a class method (`METHOD |
-/// JS_THIS`) taken off its object (`const f = obj.m; f(x)`), whose `this` that is; `None`
-/// otherwise, so Python code (`Base.m(self, x)`) passes the receiver first.
+/// bound `method`): `undefined` when `JavaScript` code calls a class method or accessor
+/// (`METHOD | JS_THIS`) taken off its object (`const f = obj.m; f(x)`, a descriptor's `get`),
+/// whose `this` that is; `None` otherwise, so Python code (`Base.m(self, x)`) passes the
+/// receiver first.
 fn plain_receiver(vm: &VmThread, function: Gc<Function>) -> Option<Value> {
     if !function.code().has_flags(CodeFlags::METHOD | CodeFlags::JS_THIS) {
         return None;
@@ -1505,7 +1506,7 @@ unsafe fn bind(
     let base = code.param_base();
     let count = code.param_count();
     // `JavaScript` `this` (slot 0 of `JS_THIS` code): the receiver of a method call, else
-    // `undefined` for a plain call. A class method's callers chose ([`plain_receiver`]).
+    // `undefined` for a plain call. A class member's callers chose ([`plain_receiver`]).
     let receiver = if takes_undefined_this(&code) {
         Some(receiver.unwrap_or(Value::UNDEFINED))
     } else {

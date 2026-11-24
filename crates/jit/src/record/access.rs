@@ -1274,8 +1274,10 @@ fn accessor(rec: &mut Recorder, insn: &Insn, load: bool) -> RecResult<()> {
     if !planned {
         return Err(Abort("call into Python: accessor"));
     }
+    // The instance leads the arguments: a class accessor (`METHOD | JS_THIS`) has no fast
+    // arity, only a receiver arity.
     let function = Gc::<vm::function::Function>::exact(site.cached).filter(|function| {
-        usize::from(function.fast_arity()) == arity && !function.code().is_resumable()
+        usize::from(function.receiver_arity()) == arity && !function.code().is_resumable()
     });
     if function.is_none() {
         return Err(Abort("call into Python: accessor"));

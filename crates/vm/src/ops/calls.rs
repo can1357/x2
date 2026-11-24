@@ -782,7 +782,7 @@ fn plan_call(
     };
     if let Some(function) = Gc::<Function>::exact(callee) {
         let code = function.code();
-        // A class method's plain call takes its `this` from its caller (`call::call_slow`).
+        // A class member's plain call takes its `this` from its caller (`call::call_slow`).
         if window == Window::Plain
             && code.is_resumable()
             && call::takes_positionally(&code, nargs)

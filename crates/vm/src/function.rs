@@ -236,7 +236,7 @@ impl Function {
     }
 
     /// The exact positional signature of a call from Python code or a native, even before a
-    /// continuation has linked the function: a class method's (`METHOD | JS_THIS`) counts the
+    /// continuation has linked the function: a class member's (`METHOD | JS_THIS`) counts the
     /// receiver Python passes first, a `JS_THIS` function has none.
     #[inline]
     pub const fn positional_arity(&self) -> u16 {
@@ -319,7 +319,7 @@ impl Function {
         let receiver = receiver_arity(&code);
         let this = code.has_flags(CodeFlags::JS_THIS);
         let arity = if this { NO_FAST_ARITY } else { receiver };
-        // A class method takes the receiver first from Python code and natives.
+        // A class member takes the receiver first from Python code and natives.
         let positional = if this && !code.has_flags(CodeFlags::METHOD) { NO_FAST_ARITY } else { receiver };
         self.positional_arity.set(positional);
         if code.is_prepared() {
@@ -367,7 +367,7 @@ fn prepare_cold(vm: &mut VmThread, function: Gc<Function>) -> PyResult<()> {
 /// [`Function::link_code`] takes it as the fast and positional arities too, except for
 /// `JavaScript` code whose slot 0 is `this` (`CodeFlags::JS_THIS`): a plain call of that
 /// code goes through the binder, which supplies `undefined` as `this` (`call::bind`). A
-/// class method (`METHOD` too) keeps the positional arity: Python code passes its receiver
+/// class member (`METHOD` too) keeps the positional arity: Python code passes its receiver
 /// first.
 fn receiver_arity(code: &Code) -> u16 {
     let simple = !code.is_resumable()

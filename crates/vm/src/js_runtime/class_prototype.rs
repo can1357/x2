@@ -788,14 +788,11 @@ fn proto_accessor(rt: &mut Rt, getter: Value, setter: Value) -> PyResult<Value> 
 }
 
 /// Whether Python's attribute protocol, which passes the instance as a member's first
-/// argument, gives `value` its `this`: JS method code (`METHOD` without `JS_THIS`) or a
-/// native taking `this` first.
+/// argument, gives `value` its `this`: JS class member code (`METHOD`, with or without
+/// `JS_THIS`) or a native taking `this` first.
 fn receives_positional_this(value: Value) -> bool {
     match Gc::<Function>::exact(value) {
-        Some(function) => {
-            let code = function.code();
-            code.has_flags(CodeFlags::METHOD) && !code.has_flags(CodeFlags::JS_THIS)
-        }
+        Some(function) => function.code().has_flags(CodeFlags::METHOD),
         None => super::native_takes_this(value) || matches!(descr::native_entry(value), Some(descr::NativeEntry::Unbound { .. })),
     }
 }

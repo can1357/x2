@@ -141,7 +141,7 @@ bit_flags! {
         /// A function defined directly in a class body. `JavaScript` method code takes its
         /// `this` (slot 0) from the first argument of a call without a receiver (the instance
         /// Python's `property` or `C.m(self, …)` passes); [`Self::JS_THIS`] narrows that for
-        /// class methods.
+        /// class methods and accessors.
         METHOD = 0x0800_0000,
         /// `JavaScript` module code of a CommonJS module (set with [`Self::JS`] only): its
         /// prologue binds Node's module wrapper names in its globals.
@@ -151,8 +151,9 @@ bit_flags! {
         JS = 0x1000_0000,
         /// `JavaScript` code with its own `this` binding in slot 0 (not an arrow function): the
         /// receiver of a method call, else `undefined`. With [`Self::METHOD`] (a class
-        /// method), only a plain call from `JavaScript` code binds `undefined`
-        /// (`const f = obj.m; f(x)`); Python code and natives pass the receiver first.
+        /// method or accessor), only a plain call from `JavaScript` code binds `undefined`
+        /// (`const f = obj.m; f(x)`, a getter taken from its property descriptor); Python
+        /// code and natives pass the receiver first.
         JS_THIS = 0x2000_0000,
         /// An ordinary synchronous `JavaScript` function declaration or expression usable with `new`.
         JS_CONSTRUCTABLE = 0x4000_0000,

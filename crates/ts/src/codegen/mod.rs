@@ -999,11 +999,13 @@ impl<'a> Cx<'a> {
         if scope.this_binding.is_some() {
             // `JS_THIS`: a JS call without a receiver binds `undefined` as `this`
             // (`const f = obj.m; f(x)`). `METHOD`: Python code and natives pass the receiver
-            // first, as Python's attribute protocol does; accessors (Python's `property`),
-            // constructors and static initializers get it no other way.
+            // first, as Python's attribute protocol and `property` do; constructors and
+            // static initializers get it no other way.
             flags |= match scope.kind {
                 FuncKind::Function | FuncKind::ObjectMethod => CodeFlags::JS_THIS,
-                FuncKind::Method | FuncKind::StaticMethod => CodeFlags::METHOD | CodeFlags::JS_THIS,
+                FuncKind::Method | FuncKind::Getter | FuncKind::Setter | FuncKind::StaticMethod => {
+                    CodeFlags::METHOD | CodeFlags::JS_THIS
+                }
                 _ => CodeFlags::METHOD,
             };
         }
