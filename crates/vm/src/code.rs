@@ -912,6 +912,8 @@ unsafe fn release_block(block: &Cell<*mut Value>, words: &Cell<u32>) -> usize {
 impl Code {
     /// Byte offset of the frame size (a `u32`), for machine code.
     pub const FRAMESIZE_OFFSET: usize = core::mem::offset_of!(Self, framesize);
+    /// Code flags inspected by the JS method-window stub on an exact function.
+    pub const FLAGS_OFFSET: usize = core::mem::offset_of!(Self, flags);
 
     /// The `types.CodeType` fields a stand-in ([`new_stand_in`]) or a twin ([`new_twin`])
     /// reports, in constructor order (`co_argcount` … `co_cellvars`, 18 items; a twin's tuple
@@ -1951,6 +1953,11 @@ impl Code {
         // SAFETY: a non-null table has `jit_loops_mask + 1` cells (`set_jit_loops`), and the
         // index is masked by it.
         unsafe { (*table.add(self.jit_slot_index(pc))).get() }
+    }
+
+    /// Address of the live entry-slot pointer, while this code object is rooted.
+    pub fn jit_entry_address(&self) -> *const *const EntrySlot {
+        self.jit_entry.as_ptr()
     }
 
     /// Sets the fast-entry slot of the function-entry anchor (null clears it).

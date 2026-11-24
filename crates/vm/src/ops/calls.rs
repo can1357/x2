@@ -2288,6 +2288,31 @@ unsafe extern "C" fn list_append(th: *mut Thread, list: Gc<List>, item: Value) -
     unit_to_abi(list::append(rt, list, item))
 }
 
+/// A baseline CALL_METHOD_NATIVE whose live opcode, method identity, window convention
+/// and receiver version have already matched. Call the same cached entry as the fast
+/// handler instead of reclassifying the method descriptor. No cache borrow survives a
+/// user callback. `window` includes a real receiver, but not a NO_SELF marker.
+///
+/// # Safety
+/// Published, rooted call frame; `site` and `window[..count]` belong to the guarded call.
+pub unsafe extern "C" fn native_method_site(
+    th: *mut Thread, site: *const CallCache, window: *const Value, count: usize,
+) -> u64 {
+    let (entry, abi, bound, callee) = unsafe {
+        ((*site).construct, (*site).perm[0], (*site).init, (*site).cached)
+    };
+    let args = unsafe { slice::from_raw_parts(window, count) };
+    if let Some(entry) = entry {
+        let (receiver, args) = if bound.is_no_self() { (args[0], &args[1..]) } else { (bound, args) };
+        // SAFETY: an installed native method plan pairs this entry with its ABI; a
+        // typed-window plan stores no construct entry. The instruction was published.
+        return to_abi(unsafe { direct_method(Rt::from_thread(th), entry, abi, receiver, args) });
+    }
+    unsafe { native_method_cached(th, callee, window, count) }
+}
+
+
+
 /// Calls the body of a cached method descriptor or builtin function.
 ///
 /// A descriptor gets `args[0]` and the rest of `args`, a builtin function `args` (a

@@ -115,6 +115,10 @@ const STRESS_ODDS: u64 = 8;
 pub struct Shared {
     /// Activations running; first, so a slot's `running` pointer is the block's address.
     pub running: Cell<u32>,
+    /// Canonical, strongly interned typeof result for uniform primitive tag cases.
+    typeof_words: [Cell<u64>; 16],
+    /// Actual trace entries from compiled code (`--jit-dump=trace`).
+    trace_entries: Cell<u64>,
     /// Set while a flush waits for the running activations.
     pub flush_pending: Cell<bool>,
     /// `--baseline-stress`.
@@ -159,6 +163,8 @@ pub struct Record {
     pub map: *const u32,
     /// The storage `map` points into.
     map_storage: Box<[u32]>,
+    /// Baseline JS slot state; allocated only for JS code and retained across recompiles.
+    js_sites: Box<[js::Site]>,
     /// The code object.
     code: Gc<Code>,
     /// The function-entry anchor's slot.
@@ -186,6 +192,9 @@ pub struct Record {
     /// entry trip from an interpreted caller anchors the function's entry only when the
     /// templates also pay for that caller's transitions.
     entry_verdict: Cell<(usize, usize)>,
+    /// A loop may install this floor before its first function-entry counter trip.
+    /// Consume the shorter baseline warmup only on that trip, not on installation.
+    entry_warmup_pending: Cell<bool>,
 }
 
 /// Byte offsets of the [`Record`] fields the machine code reads.
@@ -237,6 +246,10 @@ pub struct Runtime {
     pub run_canonical: *const u8,
     /// Calls [`sample`].
     pub sample: *const u8,
+    /// Own-property and dense-element leaf stubs, shared by every compiled site.
+    pub js_slots: [*const u8; 5],
+    /// Plain and method-window JS positional frame pushes.
+    pub js_calls: [*const u8; 2],
 }
 
 /// A function's code before it is placed: words, the map (offsets in bytes) and the branches
@@ -285,6 +298,10 @@ pub enum Far {
     RunCanonical,
     /// [`Runtime::sample`].
     Sample,
+    /// One of the four native slot probes.
+    JsSlot(js::Slot),
+    /// A plain call (false) or method call (true); returns only on a miss.
+    JsCall(bool),
 }
 
 impl Runtime {
@@ -303,6 +320,8 @@ impl Runtime {
             Far::RunHeader => self.run_header,
             Far::RunCanonical => self.run_canonical,
             Far::Sample => self.sample,
+            Far::JsSlot(slot) => self.js_slots[slot as usize],
+            Far::JsCall(method) => self.js_calls[method as usize],
         }
     }
 
@@ -321,6 +340,13 @@ impl Runtime {
             (Far::RunHeader, "runtime run_header"),
             (Far::RunCanonical, "runtime run_canonical"),
             (Far::Sample, "runtime sample"),
+            (Far::JsSlot(js::Slot::GetProp), "runtime js_get_prop"),
+            (Far::JsSlot(js::Slot::SetProp), "runtime js_set_prop"),
+            (Far::JsSlot(js::Slot::GetElem), "runtime js_get_elem"),
+            (Far::JsSlot(js::Slot::SetElem), "runtime js_set_elem"),
+            (Far::JsSlot(js::Slot::LoadMethod), "runtime js_load_method"),
+            (Far::JsCall(false), "runtime js_call"),
+            (Far::JsCall(true), "runtime js_call_method"),
         ]
         .into_iter()
         .map(|(far, name)| (self.target(far).addr() as u64, name))
@@ -359,11 +385,15 @@ pub struct RuntimeOffsets {
     pub run_canonical: usize,
     /// [`Runtime::sample`].
     pub sample: usize,
+    /// Offsets of the JS slot probes.
+    pub js_slots: [usize; 5],
+    /// Offsets of the positional frame push stubs.
+    pub js_calls: [usize; 2],
 }
 
 impl RuntimeOffsets {
     /// The stubs of the block placed at `base`.
-    pub const fn at(self, base: *const u8) -> Runtime {
+    pub fn at(self, base: *const u8) -> Runtime {
         Runtime {
             direct: base.wrapping_add(self.direct),
             trampoline: base.wrapping_add(self.trampoline),
@@ -379,6 +409,8 @@ impl RuntimeOffsets {
             run_header: base.wrapping_add(self.run_header),
             run_canonical: base.wrapping_add(self.run_canonical),
             sample: base.wrapping_add(self.sample),
+            js_slots: self.js_slots.map(|offset| base.wrapping_add(offset)),
+            js_calls: self.js_calls.map(|offset| base.wrapping_add(offset)),
         }
     }
 }
@@ -397,8 +429,12 @@ pub struct Input<'a> {
     /// The opcode byte of each execution-copy word, with the saved byte in place of an
     /// anchor byte ([`exec_bytes`]).
     pub exec: &'a [u8],
+    /// Pinned JS named-access records, one per AttrCache; null outside JS code.
+    js_sites: *const js::Site,
     /// Whether the build has hot counters ([`vm::hot::COUNTERS`]).
     pub counters: bool,
+    /// Function-entry traces can replace an entry while this code remains installed.
+    pub entry_traces: bool,
     /// `--deopt-stress`: call sites take the generic step, whose quickened forms the
     /// stress mode poisons at random.
     pub deopt: bool,
@@ -417,9 +453,6 @@ pub struct Input<'a> {
     pub generator: usize,
     /// The addresses of the `str_ascii_iterator` and `str_iterator` types.
     pub str_iterators: (usize, usize),
-    /// The address of the JS `BigInt` type, 0 before the JS runtime registered it: the one
-    /// `Kind::Obj` primitive whose truth and `===` depend on its payload.
-    pub js_bigint: usize,
     /// `--baseline-stress`: generic steps go through [`step`], which flips the stress coin.
     pub stress: bool,
     /// The address of the code's inline-cache miss counter (a `Cell<u32>`, [`Record`]).
@@ -487,6 +520,8 @@ struct State {
 /// Who asks for a compilation, for the compile-or-interpret rule.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Caller {
+    /// A genuinely hot function with a trace tier above it.
+    Floor,
     /// A loop trip of a running frame (OSR) at this header word: only the loops around it
     /// count.
     Loop(u32),
@@ -511,6 +546,15 @@ pub struct Tier {
     state: RefCell<State>,
     /// `--baseline-maxmcode`.
     maxmcode: usize,
+    /// A fitting function could not be placed. Recycle at a subsequent hot trip, never
+    /// while the assembler owns a reservation or a record is borrowed.
+    full: Cell<bool>,
+    /// Materialized trace exits resumed from the PC map, for dump statistics.
+    resumes: Cell<u64>,
+    /// The tracing tier is enabled alongside this floor.
+    entry_traces: bool,
+    /// Entry countdown restored on capacity eviction (not on an explicit engine flush).
+    pub(super) entry_threshold: u16,
     /// `--deopt-stress` ([`Input::deopt`]).
     deopt: bool,
     /// `--baseline=always`: every code object is compiled, whatever its generic share.
@@ -529,8 +573,6 @@ pub struct Tier {
     generator: usize,
     /// [`Input::str_iterators`].
     str_iterators: (usize, usize),
-    /// [`Input::js_bigint`], noted by [`Self::note_js_types`].
-    js_bigint: Cell<usize>,
     /// `--jit-dump=trace`: a line per compiled code object, step counts at the flush.
     dump: bool,
     /// The `--jit-dump` bits of listings (`asm`, `bc`) for [`crate::listing::publish`].
@@ -555,6 +597,8 @@ impl Tier {
             parked: Cell::new(0),
             shared: Box::new(Shared {
                 running: Cell::new(0),
+                typeof_words: core::array::from_fn(|_| Cell::new(0)),
+                trace_entries: Cell::new(0),
                 flush_pending: Cell::new(false),
                 stress: config.baseline_stress,
                 quick: vm::jit_api::quick_run_table(),
@@ -564,6 +608,10 @@ impl Tier {
             }),
             state: RefCell::new(State::default()),
             maxmcode: config.baseline_maxmcode,
+            full: Cell::new(false),
+            resumes: Cell::new(0),
+            entry_traces: config.jit,
+            entry_threshold: vm::hot::rearm(config, false),
             deopt: config.quicken == vm::state::Quicken::DeoptStress,
             always: config.baseline == vm::state::Baseline::Always,
             list_iterator: vm.rt.ty(BuiltinType::ListIterator).as_ptr().addr(),
@@ -579,7 +627,6 @@ impl Tier {
                 vm.rt.ty(BuiltinType::StrAsciiIterator).as_ptr().addr(),
                 vm.rt.ty(BuiltinType::StrIterator).as_ptr().addr(),
             ),
-            js_bigint: Cell::new(0),
             dump: config.jit_dump & vm::state::JIT_DUMP_TRACE != 0,
             listings: config.jit_dump & (vm::state::JIT_DUMP_ASM | vm::state::JIT_DUMP_BC),
             step_counts: (0..512).map(|_| Cell::new(0)).collect(),
@@ -588,14 +635,8 @@ impl Tier {
         })
     }
 
-    /// Notes the JS runtime's types once `vm` registered them ([`Input::js_bigint`]); the
-    /// engine calls it at each counter trip, before any compilation.
-    pub fn note_js_types(&self, vm: &VmThread) {
-        if self.js_bigint.get() == 0
-            && let Some(ty) = vm.registered_type(&vm::js_runtime::JS_BIGINT_TYPE)
-        {
-            self.js_bigint.set(ty.as_ptr().addr());
-        }
+    pub(super) fn take_full(&self) -> bool {
+        self.full.replace(false)
     }
 
     /// Whether `code` has machine code.
@@ -604,6 +645,11 @@ impl Tier {
             .borrow()
             .records
             .contains_key(&code.as_ptr().addr())
+    }
+
+    pub(super) fn take_entry_warmup(&self, code: Gc<Code>) -> bool {
+        self.state.borrow().records.get(&code.as_ptr().addr())
+            .is_some_and(|record| record.entry_warmup_pending.replace(false))
     }
 
     /// Compiles `code`, whose entry counter tripped in the frame at `base`, and returns its
@@ -679,6 +725,7 @@ impl Tier {
         self.retry.set(false);
         self.verdict.set(false);
         if self.shared.flush_pending.get() {
+            self.retry.set(true);
             return None;
         }
         {
@@ -759,14 +806,17 @@ impl Tier {
         canon: &'a [Ins],
         exec: &'a [u8],
         misses: usize,
+        js_sites: *const js::Site,
     ) -> Input<'a> {
         Input {
             code,
             canon,
             kbase: code.kbase().addr(),
             words: code.at(0).addr(),
+            js_sites,
             exec,
             counters: vm::hot::COUNTERS,
+            entry_traces: self.entry_traces,
             deopt: self.deopt
                 && !code.jit_policy().contains(vm::code::JitPolicy::NO_DEOPT_STRESS),
             list_iterator: self.list_iterator,
@@ -776,7 +826,6 @@ impl Tier {
             range: self.range,
             generator: self.generator,
             str_iterators: self.str_iterators,
-            js_bigint: self.js_bigint.get(),
             stress: self.shared.stress,
             misses,
             step_counts: self.dump.then(|| self.step_counts.as_ptr().addr()),
@@ -797,11 +846,15 @@ impl Tier {
         let runtime = self.runtime()?;
         let misses = Box::new(Cell::new(0));
         let exec = exec_bytes(engine, code);
-        let input = self.input(code, code.canon(), &exec, (&raw const *misses).addr());
+        let js_sites: Box<[js::Site]> = if code.has_flags(compiler::CodeFlags::JS) {
+            code.attr_sites().iter().map(js::Site::new).collect()
+        } else { Box::default() };
+        let slots = if js_sites.is_empty() { core::ptr::null() } else { js_sites.as_ptr() };
+        let input = self.input(code, code.canon(), &exec, (&raw const *misses).addr(), slots);
         let assembled = isa::assemble(&input)?;
         let header = match caller {
             Caller::Loop(header) => Some(header as usize),
-            Caller::Interpreted | Caller::Native | Caller::Compiled => None,
+            Caller::Interpreted | Caller::Native | Caller::Compiled | Caller::Floor => None,
         };
         let Verdict { cost, saving } = verdict(&input, &assembled, header);
         let entry_verdict = match header {
@@ -812,7 +865,7 @@ impl Tier {
             None => (cost, saving),
         };
         let (debit, credit) = match caller {
-            Caller::Loop(_) | Caller::Native => (0, 0),
+            Caller::Loop(_) | Caller::Native | Caller::Floor => (0, 0),
             Caller::Interpreted => (TRANSITION_COST, 0),
             Caller::Compiled => (0, TRANSITION_COST),
         };
@@ -822,7 +875,7 @@ impl Tier {
         // the trace entry from a back edge per call (json_encode's `quote`: +4.7% cycles on
         // w54-linux at equal instructions).
         let traced = matches!(caller, Caller::Interpreted | Caller::Native) && !traced_loops(code).is_empty();
-        let interpreted = !self.always && (traced || cost + debit >= saving + credit);
+        let interpreted = caller != Caller::Floor && !self.always && (traced || cost + debit >= saving + credit);
         self.verdict.set(interpreted);
         // Refused only for its caller's tier: a compiled caller's entry trip compiles it.
         self.retry
@@ -880,6 +933,7 @@ impl Tier {
             nbytes: size_of_val(code.canon()) as u64,
             map: map_storage.as_ptr(),
             map_storage,
+            js_sites,
             code,
             slot,
             osr: RefCell::new(Vec::new()),
@@ -889,6 +943,7 @@ impl Tier {
             reentry: RefCell::new(reentry_points(code.canon(), &assembled.generic)),
             generic: RefCell::new(assembled.generic.into_boxed_slice()),
             entry_verdict: Cell::new(entry_verdict),
+            entry_warmup_pending: Cell::new(caller == Caller::Floor),
         });
         code.set_baseline((&raw const *record).cast());
         let slot = &raw const *record.slot;
@@ -931,7 +986,19 @@ impl Tier {
         let start = {
             let mut state = self.state.borrow_mut();
             let area = state.area.as_mut()?;
-            let mut reservation = area.reserve_for(len).ok()?;
+            let mut reservation = match area.reserve_for(len) {
+                Ok(reservation) => reservation,
+                Err(crate::mcode::McodeError::Full) => {
+                    // Never discard a whole working set for one body taking more than
+                    // half the budget. Other fitting bodies can trigger a recycle later.
+                    if len <= self.maxmcode / 2 {
+                        self.full.set(true);
+                        self.retry.set(true);
+                    }
+                    return None;
+                }
+                Err(_) => return None,
+            };
             let start = reservation.hi().addr().checked_sub(len)?;
             let buffer = reservation.buffer();
             let at = buffer.len().checked_sub(len)?;
@@ -1013,6 +1080,38 @@ impl Tier {
         word
     }
 
+    /// Resume an interpreter-materialized frame at a trace exit. Look up the record
+    /// *now*: recompilation may have replaced its bytecode map while a trace ran.
+    /// # Safety
+    /// The interpreter published the complete frame at `(*th).pc` and `(*th).base`.
+    pub(super) unsafe fn resume(&self, th: *mut Thread) -> Option<u64> {
+        let vm = unsafe { VmThread::from_thread_ref(th) };
+        if !vm.baseline_allowed || self.shared.flush_pending.get() || self.shared.stress {
+            return None;
+        }
+        let (pc, base) = unsafe { ((*th).pc, (*th).base) };
+        let kbase = unsafe { kbase_of(base) };
+        let code = unsafe { vm::code::running_code_at(kbase) };
+        let raw = code.baseline().cast::<Record>();
+        let record = unsafe { raw.as_ref() }?;
+        // A side recording, entry, stitch or installed loop anchor has priority.
+        // In particular don't mask decline_once at a trace's own failing anchor.
+        if vm::jit_api::is_anchor(unsafe { pc.read() }.op_byte()) { return None; }
+        let offset = code.offset_of(pc)? as usize;
+        let at = *record.map_storage.get(offset)?;
+        if at == 0 || base.wrapping_add(record.slot.extent.get() as usize) > vm.rt.th.stack_end {
+            return None;
+        }
+        if self.dump { self.resumes.set(self.resumes.get() + 1); }
+        let target = record.start.wrapping_add(at as usize);
+        let enter = record.slot.enter;
+        // The trampoline increments the area's running count before entering mcode;
+        // don't hold a borrow of the record through reentry or capacity eviction.
+        let word = unsafe { enter(th, base, target, kbase) };
+        self.release_pending();
+        Some(word)
+    }
+
     /// Compiles `code`, which has a record, again from its current quickened state (its
     /// inline caches kept missing): the record, its slots and `kbase[-9]` stay where they
     /// are and point at the new machine code; running frames move to it at their next
@@ -1020,7 +1119,7 @@ impl Tier {
     /// answers the saved bytes of anchored instructions.
     pub fn recompile(&self, engine: &dyn JitEngine, code: Gc<Code>) -> bool {
         let key = code.as_ptr().addr();
-        let (misses, exec) = {
+        let (misses, exec, slots) = {
             let state = self.state.borrow();
             let Some(record) = state.records.get(&key) else {
                 return false;
@@ -1046,12 +1145,13 @@ impl Tier {
             }
             record.recompiles.set(record.recompiles.get() + 1);
             record.compiled_from.borrow_mut().clone_from(&now);
-            ((&raw const *record.misses).addr(), now)
+            let slots = if record.js_sites.is_empty() { core::ptr::null() } else { record.js_sites.as_ptr() };
+            ((&raw const *record.misses).addr(), now, slots)
         };
         let Some(runtime) = self.runtime() else {
             return false;
         };
-        let input = self.input(code, code.canon(), &exec, misses);
+        let input = self.input(code, code.canon(), &exec, misses, slots);
         let Some(assembled) = isa::assemble(&input) else {
             return false;
         };
@@ -1103,6 +1203,17 @@ impl Tier {
             return None;
         }
         let entry = self.compile_for(engine, code, Caller::Loop(offset))?;
+        self.body_slot(code, offset, entry)
+    }
+
+    /// Compile a hot floor without replacing a trace entry. Word one is reached only
+    /// after ENTER performed its normal stack checks, clears and counter trip.
+    pub(super) fn floor_slot(&self, engine: &dyn JitEngine, code: Gc<Code>) -> Option<*const EntrySlot> {
+        let entry = self.compile_for(engine, code, Caller::Floor)?;
+        self.body_slot(code, 1, entry)
+    }
+
+    fn body_slot(&self, code: Gc<Code>, offset: u32, entry: *const EntrySlot) -> Option<*const EntrySlot> {
         let state = self.state.borrow();
         let record = state.records.get(&code.as_ptr().addr())?;
         let pc = code.at(offset);
@@ -1142,6 +1253,7 @@ impl Tier {
     /// the area is emptied when no activation runs (else when the last one leaves). The
     /// engine unpatches the anchors first.
     pub fn flush(&self) {
+        self.full.set(false);
         if self.dump {
             self.dump_steps();
         }
@@ -1186,10 +1298,16 @@ impl Tier {
             self.shared.entries.get(),
             self.shared.exits.get()
         );
-        let mut entered: Vec<(u64, u64, String)> = self
-            .state
-            .borrow()
-            .records
+        let state = self.state.borrow();
+        eprintln!("[baseline] trace transfers: {} entries, {} PC-map resumes", self.shared.trace_entries.get(), self.resumes.get());
+        let instructions: usize = state.records.values()
+            .map(|record| record.map_storage.iter().filter(|&&offset| offset != 0).count())
+            .sum();
+        eprintln!(
+            "[baseline] area: {} functions, {instructions} bytecode instructions, {} installed bytes (including superseded code)",
+            state.records.len(), state.area.as_ref().map_or(0, McodeArea::used)
+        );
+        let mut entered: Vec<(u64, u64, String)> = state.records
             .values()
             .map(|record| {
                 let calls = record.slot.entries.get();
@@ -1598,8 +1716,14 @@ pub unsafe extern "C" fn enter_trace(
                 None => NOT_ENTERED,
             },
         };
+        if word != NOT_ENTERED && (*_shared).count_transitions {
+            (*_shared).trace_entries.set((*_shared).trace_entries.get() + 1);
+        }
         match word {
             NOT_ENTERED => STEP_NEXT,
+            vm::jit_api::EXIT_CONTINUE if (*th).pc == header && (*th).base == base => {
+                if VmThread::from_thread_ref(th).baseline_allowed { STEP_NEXT } else { STEP_INTERPRET }
+            }
             vm::jit_api::EXIT_CONTINUE => STEP_TRANSFER,
             vm::jit_api::RESTART => {
                 (*th).pc = header;
@@ -1935,6 +2059,22 @@ pub unsafe extern "C" fn build_tuple(th: *mut Thread, items: *const Value, count
         )
     };
     objects::to_abi(objects::tuple::from_slice(rt, items))
+}
+
+/// MAKE_CELL's noncollecting path. A failed grant leaves the source register untouched.
+/// # Safety
+/// `th` is live and `value` is rooted in the current frame or is UNBOUND.
+pub unsafe extern "C" fn try_cell(th: *mut Thread, value: Value) -> u64 {
+    // SAFETY: live thread; the grant cannot collect, re-enter, or raise.
+    let rt = unsafe { objects::Rt::from_thread(th) };
+    let ty = rt.ty(objects::BuiltinType::Cell);
+    let Some(header) = rt.heap_mut().try_alloc_granted(
+        abi::ObjKind::Cell, ty.as_ptr().cast(), size_of::<vm::cell::ClosureCell>(),
+    ) else { return MISS };
+    // SAFETY: a successful grant is a fresh, zeroed cell of exactly this size and type.
+    let cell = unsafe { Gc::<vm::cell::ClosureCell>::from_header(header) };
+    vm::cell::set(rt, cell, value);
+    cell.value(rt).to_bits()
 }
 
 /// `MAKE_FUNCTION` for its template, as the handler's `make_function` (`ops::calls`).

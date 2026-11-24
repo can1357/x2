@@ -3666,6 +3666,37 @@ setKey(items, 1, 7);
 setKey(items, 4, 9);
 check(getKey(items, 1) === 7 && getKey(items, 3) === undefined
     && getKey(items, 4) === 9, "element update and growth");
+const changing: any = { x: 1, m(_x: any) { return this.x; } };
+for (let i = 0; i < 40; i++) {
+    setX(changing, i);
+    check(callMethod(changing) === i, "method gets live receiver");
+}
+changing.m = (first: number, second = 7) => first + second;
+check(callMethod(changing) === 10, "replacement drops receiver and fills default");
+Object.defineProperty(changing, "x", { get() { return 91; }, configurable: true });
+check(getX(changing) === 91, "descriptor invalidates own slot");
+function optional(o: any) { return o.optionalField; }
+const absent = {other: 1};
+for (let i = 0; i < 40; i++) {
+    check(optional(absent) === undefined && getKey(absent, "optionalField") === undefined, "own miss");
+}
+let inheritedReads = 0;
+Object.defineProperty(Object.prototype, "optionalField", {
+    get() { inheritedReads++; return 21; }, configurable: true
+});
+try {
+    check(optional(absent) === 21 && getKey(absent, "optionalField") === 21 && inheritedReads === 2,
+        "new prototype accessor must invalidate absence");
+} finally { delete (Object.prototype as any).optionalField; }
+function invoke(f: any) { return f(6, 10, 14); }
+function plain(this: any, v: number) { return this === undefined ? v : 0; }
+check(invoke(plain) === 6, "plain call inserts undefined this, drops extra arguments");
+Object.defineProperty(Array.prototype, "1", { value: 82, configurable: true, writable: true });
+try {
+    const sparse = [5, 6];
+    delete sparse[1];
+    check(getKey(sparse, 1) === 82, "hole sees prototype");
+} finally { delete (Array.prototype as any)[1]; }
 let thrown = false;
 try { getX(null); } catch (err) { thrown = true; }
 check(thrown, "miss raises at the original instruction");

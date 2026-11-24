@@ -48,6 +48,57 @@ print(a, b, c, d, e, sep='\n')
 }
 
 #[test]
+fn hot_functions_keep_their_floor_when_entry_traces_install() {
+    let source = r#"
+def leaf(x): return x + 3 if isinstance(x, int) else len(x)
+def caller(x): return leaf(x) + leaf(x)
+def scan(values): return sum(map(caller, values))
+a = list(range(128))
+b = [x if x % 5 else 'data' for x in a]
+print(sum(scan(a) for _ in range(60)), sum(scan(b) for _ in range(60)))
+"#;
+    let out = Command::new(env!("CARGO_BIN_EXE_x2")).args([
+        "--jit=on", "--baseline=on", "--baseline-hotfunc=4", "--hot-func=16",
+        "--jit-hotloop=4", "--jit-dump=trace", "-S", "-c", source,
+    ]).env("PYTHONHASHSEED", "0").output().unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    assert_eq!(out.stdout, b"1021440 829560\n");
+    assert!(log.contains("[baseline] compile leaf:") && log.contains("Entry at leaf"), "{log}");
+    let counts = log.lines().filter_map(|line| line.strip_prefix("[baseline] trace transfers: "))
+        .flat_map(|row| row.split_whitespace().filter_map(|word| word.parse::<u64>().ok()))
+        .collect::<Vec<_>>();
+    assert!(counts.chunks_exact(2).any(|row| row[0] != 0 && row[1] != 0),
+        "expected both compiled-to-trace entries and materialized trace-to-baseline exits: {log}");
+}
+
+#[test]
+fn full_baseline_area_readmits_later_hot_callbacks() {
+    let script = r#"
+def nested(fn): return fn()
+def churn():
+    for i in range(100):
+        scope = {}
+        exec(f'def f(x):\n    marker = {i}\n' + '    x = x * 2 - 1\n' * 48 + '    return x\n', scope)
+        assert scope['f'](1) == 1
+    return 12
+nested(lambda: 0)
+assert nested(churn) == 12
+def late(x): return x + 1
+print(sum(map(late, range(10000))))
+"#;
+    let output = Command::new(env!("CARGO_BIN_EXE_x2"))
+        .args(["--jit=off", "--baseline=always", "--baseline-maxmcode=1",
+               "--jit-dump=trace", "-S", "-c", script])
+        .output().expect("run baseline capacity test");
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{log}");
+    assert_eq!(output.stdout, b"50005000\n");
+    assert!(log.contains("flush baseline (machine-code area full)"), "{log}");
+    assert!(log.contains("[baseline] entered late:"), "late code was not entered after eviction:\n{log}");
+}
+
+#[test]
 fn misses_run_the_original_protocol_once() {
     let (out, log) = run(r#"
 seen = []

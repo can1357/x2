@@ -446,7 +446,9 @@ unsafe extern "rust-preserve-none" fn anchor<const MODE: u8>(
                 )
             }
         }
-        match anchor_step(th, start, base, MODE) {
+        let action = anchor_step(th, start, base, MODE);
+        let action = if matches!(action, Anchor::Resume) { trace_exit_floor(th).unwrap_or(action) } else { action };
+        match action {
             Anchor::Run(saved) => {
                 let ins = with_byte(ins, saved);
                 become ((*dispatch.add(usize::from(saved))).0)(pc, base, kbase, dispatch, th, ins)
@@ -481,6 +483,25 @@ unsafe extern "rust-preserve-none" fn anchor<const MODE: u8>(
     }
 }
 
+/// Offer a restored non-anchor PC to its compiled baseline body. A recording or an
+/// instrumented dispatch mode must execute the original instruction instead.
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+unsafe fn trace_exit_floor(th: *mut Thread) -> Option<Anchor> {
+    let vm = unsafe { VmThread::from_thread_ref(th) };
+    if !vm.baseline_allowed || vm.match_key() != KEY_PLAIN || !vm.config().jit
+        || matches!(vm.config().baseline, crate::state::Baseline::Off)
+        || vm.rt.th.pending_poll() & Thread::POLL_CPU_PROFILE != 0
+        || jit_api::is_anchor(unsafe { vm.rt.th.pc.read() }.op_byte()) {
+        return None;
+    }
+    let base = vm.rt.th.base;
+    let code = unsafe { crate::code::running_code_at(kbase_of(base)) };
+    if code.baseline().is_null() { return None; }
+    let word = unsafe { jit_api::engine(th)?.resume_baseline(th)? };
+    Some(entered(word))
+}
+
 /// Continues the threaded driver after a trace entered from an anchor: `word` (carried in the
 /// `pc` argument) is the trace's exit word.
 ///
@@ -503,7 +524,9 @@ pub unsafe extern "rust-preserve-none" fn jit_resume(
     // SAFETY: caller contract: after `EXIT_CONTINUE`/`EXIT_RAISE` the published boundary is
     // an instruction start of the published frame's code.
     unsafe {
-        match entered(word.addr() as u64) {
+        let action = entered(word.addr() as u64);
+        let action = if matches!(action, Anchor::Resume) { trace_exit_floor(th).unwrap_or(action) } else { action };
+        match action {
             Anchor::Resume => {
                 let (pc, base) = ((*th).pc, (*th).base);
                 let ins = pc.read();
@@ -600,7 +623,9 @@ unsafe fn anchor_body(st: &mut St, o: impl Operands) -> Ctl {
     };
     // SAFETY: handler-body contract.
     unsafe {
-        match anchor_enter(st.th, o.start(), st.base, st.kbase, mode) {
+        let action = anchor_enter(st.th, o.start(), st.base, st.kbase, mode);
+        let action = if matches!(action, Anchor::Resume) { trace_exit_floor(st.th).unwrap_or(action) } else { action };
+        match action {
             Anchor::Run(saved) => {
                 st.ins = with_byte(st.ins, saved);
                 generic_by_byte(st, saved)
@@ -1638,6 +1663,13 @@ unsafe fn resume_activation(th: *mut Thread, vm: *mut VmThread) -> u64 {
             if let Some(word) = crate::frame::native_return(&mut *th, ret, info, value) {
                 return word;
             }
+        }
+        if let Some(action) = trace_exit_floor(th) {
+            return match action {
+                Anchor::Exit(word) => word,
+                Anchor::Raise => resume_raised(th, vm),
+                _ => run_activation(th, vm, (*th).pc, (*th).base),
+            };
         }
         run_activation(th, vm, pc, base)
     }

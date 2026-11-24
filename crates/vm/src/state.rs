@@ -209,7 +209,7 @@ pub struct VmConfig {
     /// default on the command line ([`crate::program::TIERS_BY_DEFAULT`]).
     pub baseline: Baseline,
     /// `--baseline-hotfunc=N`: entries of a code object before the tier compiles it.
-    pub baseline_hotfunc: u16,
+    pub baseline_hotfunc: Option<u16>,
     /// `--baseline-stress`: compiled code leaves for the interpreter at random boundaries.
     pub baseline_stress: bool,
     /// `--baseline-maxmcode=N` (MiB on the command line): the tier's machine-code limit.
@@ -256,7 +256,7 @@ impl Default for VmConfig {
             jit_hotloop: DEFAULT_JIT_HOTLOOP,
             jit_maxmcode: DEFAULT_JIT_MAXMCODE,
             baseline: Baseline::Off,
-            baseline_hotfunc: DEFAULT_BASELINE_HOTFUNC,
+            baseline_hotfunc: None,
             baseline_stress: false,
             baseline_maxmcode: DEFAULT_BASELINE_MAXMCODE,
             hash_seed: None,

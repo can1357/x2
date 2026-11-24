@@ -49,6 +49,7 @@ pub use crate::dispatch::STEP_EXIT;
 pub use crate::dispatch::{RUN_STOP, jit_resume, x2_jit_step};
 /// Guarded JavaScript site actions used by the interpreter and baseline tier.
 pub mod js_cache {
+    pub use crate::ops::js_cache::{dense_array_hint, string_slot_hint};
     pub use crate::ops::js_cache::{
         get_elem_hit, get_prop_hit, getter_hit, load_method_hit, set_elem_hit, set_prop_hit,
     };
@@ -57,7 +58,7 @@ pub use crate::ops::js::{fast_binop as js_fast_binop, fast_unary as js_fast_unar
 pub use crate::ops::{
     AUX_LIST_APPEND, AUX_NO_SELF, CLASS_PY_INIT, NATIVE_FUNCTION, NATIVE_ISINSTANCE,
     NATIVE_JS_CONTROL, NATIVE_LEN, NATIVE_ORD, isinstance_cached, native_cached,
-    native_method_cached,
+    native_method_site,
 };
 
 pub use crate::ops::{AUX_ASYNC_NEXT, marked_async_next};
@@ -252,6 +253,14 @@ pub trait JitEngine {
     fn stack_margin(&self) -> usize {
         0
     }
+
+    /// Runs the baseline body at an already-materialized instruction boundary after
+    /// leaving a trace. No ENTER/argument setup is performed. `None` declines without
+    /// touching the frame.
+    ///
+    /// # Safety
+    /// `th` owns the complete published frame at its `pc` and `base`.
+    unsafe fn resume_baseline(&self, _th: *mut Thread) -> Option<u64> { None }
 
     /// Drops the traces whose weakly held constants died in the collection that `liveness`
     /// describes, before anything is freed; must not allocate or run Python.

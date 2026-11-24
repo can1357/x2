@@ -440,7 +440,12 @@ pub fn function_text(rt: &mut Rt, func: Value) -> PyResult<Value> {
 /// # Errors
 /// Only allocation failures.
 pub fn js_typeof(rt: &mut Rt, val: Value) -> PyResult<Value> {
-    let text = if val.is_undefined() {
+    name(rt, typeof_spelling(rt, val))
+}
+
+/// The nonallocating portion of `typeof`; also used by the baseline tier.
+pub fn typeof_spelling(rt: &Rt, val: Value) -> &'static str {
+    if val.is_undefined() {
         "undefined"
     } else if val.is_none() {
         "object"
@@ -460,8 +465,7 @@ pub fn js_typeof(rt: &mut Rt, val: Value) -> PyResult<Value> {
         "function"
     } else {
         "object"
-    };
-    name(rt, text)
+    }
 }
 
 /// `ToBoolean`.

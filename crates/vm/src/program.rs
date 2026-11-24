@@ -1206,7 +1206,7 @@ fn x2_option(
             } else if let Some(threshold) = long.strip_prefix("hot-func=") {
                 config.hot_func = parse_threshold(threshold).ok_or_else(invalid)?;
             } else if let Some(threshold) = long.strip_prefix("baseline-hotfunc=") {
-                config.baseline_hotfunc = parse_threshold(threshold).ok_or_else(invalid)?;
+                config.baseline_hotfunc = Some(parse_threshold(threshold).ok_or_else(invalid)?);
             } else if let Some(mib) = long.strip_prefix("baseline-maxmcode=") {
                 let mib = mib
                     .parse::<usize>()

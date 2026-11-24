@@ -164,6 +164,207 @@ struct Asm {
 type Finished = (Vec<u8>, Vec<usize>, Vec<(usize, Far)>, usize);
 
 impl Asm {
+    /// Projected string slots reload from the receiver; only unique keys versions may
+    /// dereference a cached slot pointer. X1..X4 remain live on a miss.
+    fn js_dict_slot(&mut self, store: bool, shared_load: bool, probe: Label) {
+        let (versioned, access) = (self.label(), self.label());
+        self.put(a::shift_imm(Shift::Lsr, X, X6, X2, 47));
+        self.imm(X16, DICT_HI);
+        self.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, probe);
+        self.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
+        if shared_load {
+            let private = self.label();
+            self.js_shared_load(private, None);
+            self.bind(private);
+        }
+        self.mem(IntMem::Ldrh, X6, X5, DICT_SHAPE);
+        self.put(a::logical_imm(Logic::And, W, X6, X6, u64::from(STRING_SHAPE_MASK)));
+        self.cbz(false, W, X6, versioned);
+        self.mem(IntMem::LdrW, X7, X1, JS_SLOT_SHAPE);
+        self.put(a::cmp(W, X6, X7, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, probe);
+        self.mem(IntMem::LdrW, X7, X1, JS_SLOT_INDEX);
+        self.add_const(X6, X5, DICT_VALUES);
+        self.put(a::add_shifted(AddSub::Add, X, X6, X6, X7, Shift::Lsl, 3));
+        self.b(Target::Label(access));
+        self.bind(versioned);
+        self.mem(IntMem::LdrW, X6, X1, JS_SLOT_VERSION);
+        self.cbz(false, W, X6, probe);
+        self.mem(IntMem::LdrW, X7, X5, DICT_KEYS_VERSION);
+        self.put(a::cmp(W, X6, X7, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, probe);
+        self.ldr(X6, X1, JS_SLOT_PTR);
+        self.bind(access);
+        if store {
+            self.guard_element_store(X5, X3, probe);
+            // A lazy import (generic Obj tag) must invalidate the receiver's guard.
+            self.put(a::shift_imm(Shift::Lsr, X, X7, X3, 47));
+            self.imm(X16, HEAP_HI);
+            self.put(a::cmp(X, X7, X16, Shift::Lsl, 0));
+            self.b_cond(Cond::Eq, probe);
+            self.str(X3, X6, 0);
+        } else {
+            self.ldr(X0, X6, 0);
+        }
+    }
+
+    /// Read-only consumer of the interpreter's first PIC way. Return on a hit. An entry
+    /// hint is not a shape: even on a PLAIN_TABLE the order can differ across receivers.
+    fn js_shared_load(&mut self, miss: Label, hit: Option<Label>) {
+        let (plain, embedded, compact) = (self.label(), self.label(), self.label());
+        self.ldr(X8, X1, JS_SLOT_IC);
+        self.mem(IntMem::Ldrh, X6, X8, ATTR_COUNTER);
+        self.imm(X16, u64::from(vm::quicken::SPECIALISED));
+        self.put(a::cmp(W, X6, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, miss);
+        self.mem(IntMem::LdrW, X7, X8, ATTR_GUARD);
+        self.cbz(false, W, X7, miss);
+        self.mem(IntMem::Ldrh, X6, X5, DICT_SHAPE);
+        self.mem(IntMem::LdrW, X9, X8, ATTR_INDEX);
+        self.imm(X16, u64::from(JS_PLAIN_TABLE));
+        self.put(a::cmp(W, X7, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Eq, plain);
+        self.put(a::logical_imm(Logic::And, W, X6, X6, u64::from(STRING_SHAPE_MASK)));
+        self.put(a::cmp(W, X6, X7, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, miss);
+        self.add_const(X10, X5, DICT_VALUES);
+        self.put(a::ldst(IntMem::LdrX, X0, Addr::Index(X10, X9, IndexExt::Lsl, true)));
+        if let Some(hit) = hit { self.b(Target::Label(hit)); } else { self.put(a::branch_reg(BranchReg::Ret, Gpr::LR)); }
+        self.bind(plain);
+        self.put(a::cmp(W, X6, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, miss);
+        self.mem(IntMem::Ldrb, X7, X5, DICT_MODE);
+        self.add_const(X10, X5, TABLE_BASE);
+        self.tbz(false, X7, objects::dict::MODE_DETACHED.trailing_zeros(), embedded);
+        self.ldr(X10, X10, 0);
+        self.cbz(false, X, X10, miss);
+        self.bind(embedded);
+        self.ldr(X11, X10, TABLE_ENTRIES_LEN);
+        self.put(a::cmp(X, X9, X11, Shift::Lsl, 0));
+        self.b_cond(Cond::Hs, miss);
+        self.ldr(X10, X10, TABLE_ENTRIES);
+        self.put(a::add_shifted(AddSub::Add, X, X10, X10, X9, Shift::Lsl, 4));
+        self.tbz(false, X7, objects::dict::MODE_GENERAL.trailing_zeros(), compact);
+        self.put(a::add_shifted(AddSub::Add, X, X10, X10, X9, Shift::Lsl, 3));
+        self.add_const(X10, X10, 8);
+        self.bind(compact);
+        self.ldr(X11, X10, 0);
+        self.ldr(X12, X8, ATTR_NAME);
+        self.put(a::cmp(X, X11, X12, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, miss);
+        self.ldr(X0, X10, 8);
+        if let Some(hit) = hit { self.b(Target::Label(hit)); } else { self.put(a::branch_reg(BranchReg::Ret, Gpr::LR)); }
+    }
+
+    /// Only an exact compiled function has a method-window convention fixed by these
+    /// flags. Other callables take the runtime path, without staging a receiver first.
+    fn js_method_window(&mut self, miss: Label) {
+        self.put(a::shift_imm(Shift::Lsr, X, X6, X0, 47));
+        self.imm(X16, FUNC_HI);
+        self.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, miss);
+        self.put(a::logical_imm(Logic::And, X, X6, X0, Value::PAYLOAD_MASK));
+        self.ldr(X6, X6, FUNC_CODE);
+        self.mem(IntMem::LdrW, X6, X6, vm::code::Code::FLAGS_OFFSET as i64);
+        self.imm(X16, u64::from((compiler::CodeFlags::METHOD | compiler::CodeFlags::JS_THIS).bits()));
+        self.put(a::logical_reg(Logic::And, W, X6, X6, X16, Shift::Lsl, 0));
+        self.put(a::cmp_imm(W, X6, 0, false));
+        self.imm(X7, NO_SELF);
+        self.put(a::cond_select(CondSel::Csel, X, X7, X7, X2, Cond::Eq));
+        self.str(X7, X3, 0);
+    }
+
+    /// A first-bucket identity hit needs no layout stability across receivers. Refuse
+    /// indirect tables, descriptors, lazy-import dictionaries and collisions, exactly as
+    /// the authoritative dictionary lookup would before exposing an own data value.
+    fn js_hash_read(&mut self, prop: bool, miss: Label) {
+        self.put(a::shift_imm(Shift::Lsr, X, X6, X2, 47));
+        self.imm(X16, DICT_HI);
+        self.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, miss);
+        self.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
+        self.mem(IntMem::Ldrb, X7, X5, DICT_MODE);
+        // Only the embedded string-key table. A general table can also compare non-string
+        // keys; leave its lookups in the helper rather than specializing a second stride.
+        let flags = objects::dict::MODE_GENERAL | objects::dict::MODE_INLINE
+            | objects::dict::MODE_DETACHED | objects::dict::MODE_METADATA;
+        self.imm(X16, u64::from(flags));
+        self.put(a::logical_reg(Logic::And, W, X7, X7, X16, Shift::Lsl, 0));
+        self.cbz(true, W, X7, miss);
+        self.mem(IntMem::LdrW, X7, X5, DICT_KEYS_VERSION);
+        self.put(a::cmn_imm(W, X7, 1, false));
+        self.b_cond(Cond::Eq, miss);
+        if prop {
+            self.ldr(X8, X1, JS_SLOT_IC);
+            self.ldr(X8, X8, ATTR_NAME);
+        } else {
+            self.put(a::shift_imm(Shift::Lsr, X, X6, X3, 47));
+            self.imm(X16, STR_HI);
+            self.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+            self.b_cond(Cond::Ne, miss);
+            self.mov(X8, X3);
+        }
+        self.put(a::logical_imm(Logic::And, X, X6, X8, Value::PAYLOAD_MASK));
+        self.ldr(X6, X6, STR_HASH);
+        self.put(a::cmn_imm(X, X6, 1, false));
+        self.b_cond(Cond::Eq, miss);
+        self.ldr(X7, X5, DICT_SLOTS);
+        self.put(a::add_imm(AddSub::Sub, X, X7, X7, 1, false));
+        self.put(a::cmp_imm(X, X7, (DICT_BYTE_SLOTS - 1) as u32, false));
+        self.b_cond(Cond::Hi, miss);
+        self.put(a::logical_reg(Logic::And, X, X6, X6, X7, Shift::Lsl, 0));
+        self.ldr(X7, X5, DICT_INDICES);
+        self.put(a::ldst(IntMem::Ldrb, X6, Addr::Index(X7, X6, IndexExt::Lsl, false)));
+        self.put(a::cmp_imm(W, X6, DICT_BYTE_SENTINEL, false));
+        self.b_cond(Cond::Hs, miss);
+        self.ldr(X7, X5, DICT_ENTRIES);
+        self.put(a::add_shifted(AddSub::Add, X, X7, X7, X6, Shift::Lsl, 4));
+        self.ldr(X6, X7, 0);
+        self.put(a::cmp(X, X6, X8, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, miss);
+        self.ldr(X0, X7, 8);
+    }
+
+    /// An in-bounds immediate index of a dense, ordinary exact Array. Neither a negative
+    /// property name nor an inherited hole is a Python sequence index.
+    fn js_array_slot(&mut self, store: bool, probe: Label) {
+        for (value, tag) in [(X2, LIST_HI), (X3, INT_HI)] {
+            self.put(a::shift_imm(Shift::Lsr, X, X7, value, 47));
+            self.imm(X16, tag);
+            self.put(a::cmp(X, X7, X16, Shift::Lsl, 0));
+            self.b_cond(Cond::Ne, probe);
+        }
+        self.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
+        self.mem(IntMem::LdrW, X7, X5, HDR_AUX);
+        self.cbz(true, W, X7, probe);
+        self.put(a::logical_imm(Logic::And, X, X6, X3, Value::PAYLOAD_MASK));
+        self.ldr(X7, X5, LIST_LEN);
+        self.put(a::cmp(X, X6, X7, Shift::Lsl, 0));
+        self.b_cond(Cond::Hs, probe);
+        self.ldr(X7, X5, LIST_ITEMS);
+        let at = Addr::Index(X7, X6, IndexExt::Lsl, true);
+        if store {
+            self.mem(IntMem::Ldrb, X8, X5, LIST_SORTING);
+            self.cbz(true, W, X8, probe);
+            self.guard_element_store(X5, X4, probe);
+            self.put(a::ldst(IntMem::StrX, X4, at));
+        } else {
+            self.put(a::ldst(IntMem::LdrX, X0, at));
+        }
+    }
+
+    /// Branch to the interpreter's precise writer only when this store needs its barrier.
+    fn guard_element_store(&mut self, owner: Gpr, value: Gpr, slow: Label) {
+        let store = self.label();
+        self.mem(IntMem::Ldrb, X9, owner, HDR_GC);
+        self.tbz(false, X9, 0, store);
+        self.imm(X16, Value::HEAP_MIN);
+        self.put(a::cmp(X, value, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Hs, slow);
+        self.bind(store);
+    }
+
     const fn new() -> Self {
         Self {
             hot: Vec::new(),
@@ -540,8 +741,15 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.ldr(KBASE, X16, FUNC_KBASE);
     asm.mem(IntMem::Ldrb, X16, TH, ALLOWED);
     asm.cbz(false, W, X16, exit_continue);
+    // A generator YIELD/ITER_NEXT or SEND can resume *another* frame directly
+    // at its loop header. This is a trace back edge too, not a plain map lookup.
+    let (mapped, run_trace) = (asm.label(), asm.label());
+    asm.mem(IntMem::Ldrb, X17, X0, 0);
+    asm.put(a::cmp_imm(W, X17, u32::from(vm::jit_api::JLOOP), false));
+    asm.b_cond(Cond::Eq, run_trace);
     asm.ldr(X16, KBASE, K_BASELINE);
     asm.cbz(false, X, X16, traced);
+    asm.bind(mapped);
     asm.ldr(X17, X16, record_offsets::WORDS as i64);
     asm.ldr(X9, X16, record_offsets::NBYTES as i64);
     asm.put(a::add_shifted(AddSub::Sub, X, X17, X0, X17, Shift::Lsl, 0));
@@ -565,6 +773,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.mem(IntMem::Ldrb, X17, X0, 0);
     asm.put(a::cmp_imm(W, X17, u32::from(vm::jit_api::JENTER), false));
     asm.b_cond(Cond::Ne, exit_continue);
+    asm.bind(run_trace);
     asm.str(X0, Gpr::FP, F_PC);
     asm.mov(X2, X0);
     asm.mov(X0, SHARED);
@@ -586,6 +795,10 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.b(Target::Label(exit_continue));
     asm.bind(traced_not);
     asm.ldr(X0, Gpr::FP, F_PC);
+    // A declined/no-progress trace leaves the frame intact. Execute its header
+    // once in the current floor, without retrying the very same trace.
+    asm.ldr(X16, KBASE, K_BASELINE);
+    asm.cbz(true, X, X16, mapped);
     asm.b(Target::Label(exit_continue));
 
     // A generic run (`bl` from a function's code): x20 = the first word's `pc` past its core
@@ -731,6 +944,99 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.imm(X16, (sample_fn as usize) as u64);
     asm.put(a::branch_reg(BranchReg::Br, X16));
 
+    // The return address leads to the caller's cold miss. Success tail-transfers into
+    // the callee with an ordinary, fully initialized guest frame, not a native frame.
+    // X2 = caller continuation, X3 = canonical narrow call word; preserve both on miss.
+    let js_calls = [false, true].map(|method| {
+        let (entry, adjust, miss, finish) = (asm.label(), asm.label(), asm.label(), asm.label());
+        asm.bind(entry);
+        asm.put(a::shift_imm(Shift::Lsr, W, X9, X3, 24));
+        asm.put(a::add_shifted(AddSub::Add, X, X9, BASE, X9, Shift::Lsl, 3));
+        asm.ldr(X0, X9, -16);
+        asm.put(a::shift_imm(Shift::Lsr, X, X5, X0, 47));
+        asm.imm(X16, FUNC_HI);
+        asm.put(a::cmp(X, X5, X16, Shift::Lsl, 0));
+        asm.b_cond(Cond::Ne, miss);
+        asm.put(a::logical_imm(Logic::And, X, X5, X0, Value::PAYLOAD_MASK));
+        asm.put(a::shift_imm(Shift::Lsr, W, X6, X3, 16));
+        asm.put(a::logical_imm(Logic::And, W, X6, X6, 255));
+        if method {
+            let (receiver, compare) = (asm.label(), asm.label());
+            asm.ldr(X10, X9, 0);
+            asm.imm(X16, NO_SELF);
+            asm.put(a::cmp(X, X10, X16, Shift::Lsl, 0));
+            asm.b_cond(Cond::Ne, receiver);
+            asm.add_const(X9, X9, 8);
+            asm.mem(IntMem::Ldrh, X7, X5, FUNC_ARITY);
+            asm.b(Target::Label(compare));
+            asm.bind(receiver);
+            asm.add_const(X6, X6, 1);
+            asm.mem(IntMem::Ldrh, X7, X5, FUNC_RECEIVER_ARITY);
+            asm.bind(compare);
+        } else { asm.mem(IntMem::Ldrh, X7, X5, FUNC_ARITY); }
+        asm.put(a::cmp(W, X7, X6, Shift::Lsl, 0));
+        asm.b_cond(Cond::Ne, adjust);
+        asm.mem(IntMem::LdrW, X7, TH, TH_DEPTH);
+        asm.mem(IntMem::LdrW, X10, TH, TH_LIMIT);
+        asm.put(a::cmp(W, X7, X10, Shift::Lsl, 0));
+        asm.b_cond(Cond::Hs, miss);
+        asm.add_const(X7, X7, 1);
+        asm.mem(IntMem::StrW, X7, TH, TH_DEPTH);
+        asm.put(a::shift_imm(Shift::Lsr, W, X7, X3, 8));
+        asm.put(a::logical_imm(Logic::And, W, X7, X7, 255));
+        asm.put(a::logical_reg(Logic::Orr, X, X7, X7, X6, Shift::Lsl, 32));
+        asm.put(a::ldst_pair(PairOp::StpX, BASE, X2, PairAddr::Offset(X9, CALLER_BASE)));
+        asm.put(a::ldst_pair(PairOp::StpX, X0, X7, PairAddr::Offset(X9, FUNC)));
+        asm.mov(BASE, X9);
+        asm.b(Target::Label(finish));
+        asm.bind(adjust);
+        asm.str(Gpr::LR, Gpr::FP, F_LR);
+        asm.mov(X0, TH);
+        asm.mov(X1, BASE);
+        let helper = if method { js::push_call::<true> as *const () } else { js::push_call::<false> as *const () };
+        asm.imm(X16, helper.addr() as u64);
+        asm.put(a::branch_reg(BranchReg::Blr, X16));
+        asm.ldr(Gpr::LR, Gpr::FP, F_LR);
+        asm.cbz(false, X, X0, miss);
+        asm.mov(BASE, X0);
+        asm.ldr(X5, BASE, FUNC);
+        asm.put(a::logical_imm(Logic::And, X, X5, X5, Value::PAYLOAD_MASK));
+        asm.bind(finish);
+        asm.ldr(X0, X5, FUNC_ENTRY);
+        asm.ldr(KBASE, X5, FUNC_KBASE);
+        asm.mem(IntMem::Ldrb, X16, TH, ALLOWED);
+        asm.cbz(false, W, X16, exit_continue);
+        asm.ldr(X16, KBASE, K_BASELINE);
+        asm.cbz(false, X, X16, transfer);
+        asm.ldr(X16, X16, record_offsets::ENTRY as i64);
+        asm.put(a::branch_reg(BranchReg::Br, X16));
+        asm.bind(miss);
+        asm.put(a::branch_reg(BranchReg::Ret, Gpr::LR));
+        entry
+    });
+    // Each site passes the Rust leaf's ABI. A native hit returns straight to the site;
+    // a miss tail-calls the existing runtime probe with its arguments unchanged.
+    let js_slots = js::Slot::ALL.map(|slot| {
+        let (entry, probe, result, miss) = (asm.label(), asm.label(), asm.label(), asm.label());
+        asm.bind(entry);
+        let store = matches!(slot, js::Slot::SetProp | js::Slot::SetElem);
+        let property = !matches!(slot, js::Slot::GetElem | js::Slot::SetElem);
+        if property { asm.js_dict_slot(store, slot == js::Slot::GetProp, probe); } else { asm.js_array_slot(store, probe); }
+        asm.bind(result);
+        if store { asm.imm(X0, NONE); }
+        if slot == js::Slot::LoadMethod { asm.js_method_window(miss); }
+        asm.put(a::branch_reg(BranchReg::Ret, Gpr::LR));
+        asm.bind(probe);
+        if !store {
+            asm.js_hash_read(property, miss);
+            asm.b(Target::Label(result));
+        }
+        asm.bind(miss);
+        asm.mov(X0, TH);
+        asm.imm(X16, slot.helper().addr() as u64);
+        asm.put(a::branch_reg(BranchReg::Br, X16));
+        entry
+    });
     let labels = asm.labels.clone();
     let (bytes, positions, far, _) = asm.finish()?;
     if !far.is_empty() || labels.iter().any(Option::is_none) {
@@ -754,6 +1060,8 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
             run_header: at(run_header),
             run_canonical: at(run_canonical),
             sample: at(sample_stub),
+            js_slots: js_slots.map(at),
+            js_calls: js_calls.map(at),
         },
     ))
 }
@@ -1060,7 +1368,8 @@ impl Compiler<'_, '_> {
             Op::ENTER => self.enter(pc, len),
             Op::RESUME => self.store_bits(ins.a(), NONE),
             Op::NOP => true,
-            Op::LOAD_CELL => self.load_cell(pc, len, ins),
+            Op::LOAD_CELL | Op::STORE_CELL | Op::CELL_REF => self.cell_op(pc, len, ins, op),
+            Op::MAKE_CELL => self.make_cell(pc, len, ins),
             _ => {
                 if let Some((cmp, operands)) = value_cmp(op, ins, self.input.canon, pc) {
                     self.value_compare(pc, len, ins.a(), cmp, operands)
@@ -1220,7 +1529,7 @@ impl Compiler<'_, '_> {
         self.asm.add_const(HPC, KBASE, self.delta(pc) + 4);
         self.asm.add_const(X17, KBASE, self.delta(stop));
         let loops = self.input.code.loops();
-        let header = pc == 0
+        let header = pc <= 1
             || self.returns[pc]
             || loops.contains(&(pc as u32))
             || (pc > 0 && loops.contains(&(pc as u32 - 1)));
@@ -1600,9 +1909,7 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(cond, taken);
     }
 
-    /// `JS_BR_TRUTHY` decides without a call but for a `BigInt`: JS objects (even empty
-    /// arrays and dicts) are truthy, strings are tested for emptiness, and floats for zero
-    /// or NaN.
+    /// Native JS truthiness. Only a boxed BigInt may need to inspect arbitrary digits.
     fn js_branch_truth(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
         let displacement = self.input.canon[pc + 1].x_displacement();
         let Some(target) = self.target(pc, len, displacement) else {
@@ -1646,33 +1953,23 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Eq, string);
         self.asm.imm(X16, HEAP_HI);
         self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
-        // Without a registered `BigInt` type no `Kind::Obj` value is falsy.
-        let bigint = self.input.js_bigint;
-        let object = (bigint != 0).then(|| self.asm.label());
-        if let Some(object) = object {
-            self.asm.b_cond(Cond::Hi, truthy);
-            self.asm.b_cond(Cond::Eq, object);
-        } else {
-            self.asm.b_cond(Cond::Hs, truthy);
-        }
+        let object = self.asm.label();
+        self.asm.b_cond(Cond::Hi, truthy);
+        self.asm.b_cond(Cond::Eq, object);
         for value in [FALSE, NONE, UNDEFINED] {
             self.asm.imm(X16, value);
             self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Eq, falsy);
         }
         self.asm.b(Target::Label(truthy));
-        if let Some(object) = object {
-            self.asm.bind(object);
-            self.asm
-                .put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
-            self.asm.ldr(X4, X3, HDR_TY);
-            self.asm.imm(X16, bigint as u64);
-            self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
-            self.asm.b_cond(Cond::Ne, truthy);
-            self.call_leaf(js::truthy as *const ());
-            self.asm.cbz(false, X, X0, falsy);
-            self.asm.b(Target::Label(truthy));
-        }
+        self.asm.bind(object);
+        self.asm.put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
+        self.asm.mem(IntMem::Ldrb, X4, X3, HDR_KIND);
+        self.asm.put(a::cmp_imm(W, X4, ObjKind::BigInt as u32, false));
+        self.asm.b_cond(Cond::Ne, truthy);
+        self.call_leaf(js::truthy as *const ());
+        self.asm.cbz(false, X, X0, falsy);
+        self.asm.b(Target::Label(truthy));
         self.asm.bind(string);
         self.asm
             .put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
@@ -1762,27 +2059,19 @@ impl Compiler<'_, '_> {
             self.asm.b_cond(Cond::Eq, equal);
             self.asm.put(a::cmp(X, X2, X3, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Ne, unequal);
-            self.asm.imm(X16, STR_HI);
-            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
-            self.asm.b_cond(Cond::Eq, leaf);
+            // The tags match. String identity, unequal lengths and available unequal
+            // hashes decide in mcode; wider payloads fall back to the shared comparison.
+            self.string_equality(equal, unequal, leaf);
             self.asm.imm(X16, BIGINT_HI);
             self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Eq, leaf);
-            // Two `Kind::Obj` values: a JS `BigInt` compares its payload.
-            let bigint = self.input.js_bigint;
-            if bigint == 0 {
-                self.asm.b(Target::Label(unequal));
-            } else {
-                self.asm.imm(X16, HEAP_HI);
-                self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
-                self.asm.b_cond(Cond::Ne, unequal);
-                self.asm
-                    .put(a::logical_imm(Logic::And, X, X4, X0, Value::PAYLOAD_MASK));
-                self.asm.ldr(X4, X4, HDR_TY);
-                self.asm.imm(X16, bigint as u64);
-                self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
-                self.asm.b_cond(Cond::Ne, unequal);
-            }
+            self.asm.imm(X16, HEAP_HI);
+            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Ne, unequal);
+            self.asm.put(a::logical_imm(Logic::And, X, X4, X0, Value::PAYLOAD_MASK));
+            self.asm.mem(IntMem::Ldrb, X4, X4, HDR_KIND);
+            self.asm.put(a::cmp_imm(W, X4, ObjKind::BigInt as u32, false));
+            self.asm.b_cond(Cond::Ne, unequal);
             self.asm.bind(leaf);
             self.call_leaf(js::strict_eq as *const ());
             self.asm.cbz(true, X, X0, equal);
@@ -1925,7 +2214,43 @@ impl Compiler<'_, '_> {
                 this.js_truth(truthy, falsy);
             });
         } else {
-            let Some(leaf) = js::unary(op) else {
+            if op == compiler::opflags::JS_UNARY_TYPEOF {
+                let (cold, done) = (self.asm.label(), self.asm.label());
+                self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X0, 47));
+                self.asm.put(a::logical_imm(Logic::And, W, X3, X3, 15));
+                self.asm.imm(X16, Value::TAGGED_MIN);
+                self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+                self.asm.put(a::cond_select(CondSel::Csel, X, X3, Gpr::ZR, X3, Cond::Lo));
+                self.asm.add_const(X4, SHARED, core::mem::offset_of!(Shared, typeof_words) as i64);
+                self.asm.put(a::ldst(IntMem::LdrX, X3, Addr::Index(X4, X3, IndexExt::Lsl, true)));
+                self.asm.cbz(false, X, X3, cold);
+                self.asm.bind(done);
+                self.asm.str(X3, BASE, ins.a() as i64 * 8);
+                let slow = self.slow(pc, len);
+                let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+                self.asm.bind(cold);
+                self.asm.mov(X1, TH);
+                self.asm.mov(X2, SHARED);
+                self.call_leaf(js::typeof_value as *const ());
+                self.asm.imm(X16, super::MISS);
+                self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+                self.asm.b_cond(Cond::Eq, slow);
+                self.asm.mov(X3, X0);
+                self.asm.b(Target::Label(done));
+                self.asm.section = section;
+                return true;
+            }
+            let leaf = if op == compiler::opflags::JS_UNARY_TOSTRING {
+                let slow = self.slow(pc, len);
+                self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
+                self.asm.imm(X16, STR_HI);
+                self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+                self.asm.b_cond(Cond::Ne, slow);
+                self.asm.str(X0, BASE, ins.a() as i64 * 8);
+                return true;
+            } else if let Some(leaf) = js::unary(op) {
+                leaf
+            } else {
                 return false;
             };
             let slow = self.slow(pc, len);
@@ -1967,14 +2292,66 @@ impl Compiler<'_, '_> {
             return false;
         }
         let slow = self.slow(pc, len);
-        self.asm.mov(X0, TH);
         self.asm.imm(X1, plan.site as u64);
-        self.call_leaf(plan.helper);
+        let mut section = None;
+        if let Some(hint) = InlineJs::of(self.input, pc, ins, op) {
+            let (miss, hit) = (self.asm.label(), self.asm.label());
+            match hint {
+                InlineJs::Dense => self.asm.js_array_slot(op == Op::JS_SET_ELEM, miss),
+                InlineJs::Shape(shape, index) => {
+                    self.asm.put(a::shift_imm(Shift::Lsr, X, X6, X2, 47));
+                    self.asm.imm(X16, DICT_HI);
+                    self.asm.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+                    self.asm.b_cond(Cond::Ne, miss);
+                    self.asm.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
+                    self.asm.mem(IntMem::Ldrh, X6, X5, DICT_SHAPE);
+                    self.asm.put(a::logical_imm(Logic::And, W, X6, X6, u64::from(STRING_SHAPE_MASK)));
+                    self.asm.imm(X16, u64::from(shape));
+                    self.asm.put(a::cmp(W, X6, X16, Shift::Lsl, 0));
+                    self.asm.b_cond(Cond::Ne, miss);
+                    let at = DICT_VALUES + i64::from(index) * 8;
+                    if op == Op::JS_SET_PROP {
+                        self.asm.guard_element_store(X5, X3, miss);
+                        self.asm.put(a::shift_imm(Shift::Lsr, X, X6, X3, 47));
+                        self.asm.imm(X16, HEAP_HI);
+                        self.asm.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+                        self.asm.b_cond(Cond::Eq, miss);
+                        self.asm.str(X3, X5, at);
+                    } else {
+                        self.asm.ldr(X0, X5, at);
+                        if op == Op::JS_LOAD_METHOD { self.asm.js_method_window(miss); }
+                    }
+                }
+                InlineJs::Table => {
+                    self.asm.put(a::shift_imm(Shift::Lsr, X, X6, X2, 47));
+                    self.asm.imm(X16, DICT_HI);
+                    self.asm.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+                    self.asm.b_cond(Cond::Ne, miss);
+                    self.asm.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
+                    self.asm.js_shared_load(miss, Some(hit));
+                }
+            }
+            self.asm.bind(hit);
+            if let Some(dest) = plan.dest { self.asm.str(X0, BASE, dest as i64 * 8); }
+            self.asm.b(Target::Label(self.pcs[pc + len]));
+            section = Some(core::mem::replace(&mut self.asm.section, Section::Cold));
+            self.asm.bind(miss);
+        }
+        self.asm.mov(X0, TH);
+        if let Some(slot) = js::Slot::of(op) {
+            self.asm.branch(a::bl(0), Target::Far(Far::JsSlot(slot)));
+        } else {
+            self.call_leaf(plan.helper);
+        }
         self.asm.imm(X16, super::MISS);
         self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Eq, slow);
         if let Some(dest) = plan.dest {
             self.asm.str(X0, BASE, dest as i64 * 8);
+        }
+        if let Some(section) = section {
+            self.asm.b(Target::Label(self.pcs[pc + len]));
+            self.asm.section = section;
         }
         true
     }
@@ -2392,6 +2769,26 @@ impl Compiler<'_, '_> {
         if locals * 8 > MAX_SLOT_BYTES || (framesize + abi::FRAME_HEADER_SLOTS) * 8 >= 1 << 24 {
             return false;
         }
+        if self.input.entry_traces {
+            let (body, hook) = (self.asm.label(), self.asm.label());
+            self.asm.imm(X16, code.jit_entry_address().addr() as u64);
+            self.asm.ldr(X12, X16, 0);
+            self.asm.cbz(false, X, X12, body);
+            self.asm.mem(IntMem::Ldrb, X12, X12, core::mem::offset_of!(vm::jit_api::EntrySlot, trace) as i64);
+            self.asm.cbz(true, W, X12, hook);
+            self.asm.bind(body);
+            let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+            self.asm.bind(hook);
+            self.asm.mov(X0, SHARED);
+            self.asm.mov(X1, TH);
+            self.asm.add_const(X2, KBASE, self.delta(pc));
+            self.asm.mov(X3, BASE);
+            self.asm.mov(X4, Gpr::ZR);
+            self.asm.branch(a::bl(0), Target::Far(Far::EnterTrace));
+            self.asm.cbz(true, X, X0, self.to_leave);
+            self.asm.b(Target::Label(body));
+            self.asm.section = section;
+        }
         let slow = self.slow(pc, len);
         if self.input.counters {
             self.asm.mem(IntMem::Ldrh, X9, KBASE, K_ENTRY_COUNTER);
@@ -2643,7 +3040,7 @@ impl Compiler<'_, '_> {
         }
         self.off_version(version, slow);
         self.asm.ldr(X7, BASE, ins.a() as i64 * 8);
-        self.guard_element_store(X2, X7, slow);
+        self.asm.guard_element_store(X2, X7, slow);
         // `used > index`: overwrite a set slot; `used == index < limit`: append the next
         // slot (`Instance::store_appended` without a gap: the value, then `used` + 1).
         let (overwrite, done) = (self.asm.label(), self.asm.label());
@@ -2670,18 +3067,12 @@ impl Compiler<'_, '_> {
         true
     }
 
-    /// `LOAD_CELL`: `R[A]` = the contents of cell `D`, a frame slot's cell or an entry of the
-    /// running function's closure (`ops::data::resolve_cell`); an empty cell takes the
-    /// generic step, which raises.
-    fn load_cell(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
-        let dest = ins.a();
-        let Some(desc) = self.input.code.cells().get(ins.d()).copied() else {
-            return false;
-        };
-        if dest * 8 > MAX_SLOT_BYTES {
-            return false;
-        }
-        let slow = self.slow(pc, len);
+    /// Access a materialized closure cell. REF copies the cell itself; LOAD checks for
+    /// an empty cell; STORE needs no slow barrier when the owner or value proves it.
+    fn cell_op(&mut self, pc: usize, len: usize, ins: Ins, op: Op) -> bool {
+        let (descriptor, slot) = if op == Op::STORE_CELL { (ins.a(), ins.d()) } else { (ins.d(), ins.a()) };
+        let Some(desc) = self.input.code.cells().get(descriptor).copied() else { return false };
+        if slot * 8 > MAX_SLOT_BYTES { return false; }
         match desc.source {
             CellSource::Slot(slot) => {
                 if !self.load(X0, Operand::R(slot as usize)) {
@@ -2699,13 +3090,45 @@ impl Compiler<'_, '_> {
                 self.asm.ldr(X0, X0, TUPLE_ITEMS + i64::from(entry) * 8);
             }
         }
-        self.asm
-            .put(a::logical_imm(Logic::And, X, X0, X0, Value::PAYLOAD_MASK));
-        self.asm.ldr(X1, X0, CELL_CONTENTS);
-        self.asm.imm(X16, UNBOUND);
-        self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+        if op == Op::CELL_REF {
+            self.asm.str(X0, BASE, slot as i64 * 8);
+            return true;
+        }
+        self.asm.put(a::logical_imm(Logic::And, X, X0, X0, Value::PAYLOAD_MASK));
+        let slow = self.slow(pc, len);
+        if op == Op::STORE_CELL {
+            self.asm.ldr(X1, BASE, slot as i64 * 8);
+            self.asm.guard_element_store(X0, X1, slow);
+            self.asm.str(X1, X0, CELL_CONTENTS);
+        } else {
+            self.asm.ldr(X1, X0, CELL_CONTENTS);
+            self.asm.imm(X16, UNBOUND);
+            self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, slow);
+            self.asm.str(X1, BASE, slot as i64 * 8);
+        }
+        true
+    }
+
+    /// Allocate only from the current GC grant, or retry the original MAKE_CELL with the
+    /// original slot intact. A new lazy binding remains unboxed until it escapes.
+    fn make_cell(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        use compiler::opflags::{MAKE_CELL_LAZY_EMPTY, MAKE_CELL_LAZY_NEXT};
+        let slot = ins.a();
+        if slot * 8 > MAX_SLOT_BYTES { return false; }
+        match ins.d() as u32 {
+            MAKE_CELL_LAZY_EMPTY => return self.store_bits(slot, UNBOUND),
+            MAKE_CELL_LAZY_NEXT => return false,
+            _ => {}
+        };
+        if ins.d() == 0 { self.asm.imm(X1, UNBOUND); } else { self.asm.ldr(X1, BASE, slot as i64 * 8); }
+        self.asm.mov(X0, TH);
+        self.call_leaf(super::try_cell as *const ());
+        let slow = self.slow(pc, len);
+        self.asm.imm(X16, super::MISS);
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Eq, slow);
-        self.asm.str(X1, BASE, dest as i64 * 8);
+        self.asm.str(X0, BASE, slot as i64 * 8);
         true
     }
 
@@ -3106,16 +3529,7 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Eq, slow);
     }
 
-    /// Branch to the interpreter's precise writer only when this store needs its barrier.
-    fn guard_element_store(&mut self, owner: Gpr, value: Gpr, slow: Label) {
-        let store = self.asm.label();
-        self.asm.mem(IntMem::Ldrb, X9, owner, HDR_GC);
-        self.asm.tbz(false, X9, 0, store);
-        self.asm.imm(X16, Value::HEAP_MIN);
-        self.asm.put(a::cmp(X, value, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Hs, slow);
-        self.asm.bind(store);
-    }
+
 
     /// `SET_ITEM` (and `SET_ITEM_LIST_INT`): `R[B][R[C]] = R[A]` into an exact, unsorted
     /// list at an in-range immediate index, when the write is a leaf.
@@ -3141,7 +3555,7 @@ impl Compiler<'_, '_> {
         self.asm.mem(IntMem::Ldrb, X9, X5, LIST_SORTING);
         self.asm.cbz(true, W, X9, slow);
         self.asm.ldr(X10, BASE, ins.a() as i64 * 8);
-        self.guard_element_store(X5, X10, slow);
+        self.asm.guard_element_store(X5, X10, slow);
         self.asm.put(a::ldst(
             IntMem::StrX,
             X10,
@@ -3223,7 +3637,7 @@ impl Compiler<'_, '_> {
         self.asm.put(a::cmp(X, X4, X5, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Hs, grow);
         self.asm.ldr(X6, X3, LIST_ITEMS);
-        self.guard_element_store(X3, X7, slow);
+        self.asm.guard_element_store(X3, X7, slow);
         self.asm.put(a::ldst(
             IntMem::StrX,
             X7,
@@ -4410,7 +4824,7 @@ impl Compiler<'_, '_> {
             PairAddr::Offset(TH, TH_PC),
         ));
         self.asm.mov(X0, TH);
-        self.asm.mov(X1, X11);
+        self.asm.imm(X1, site);
         // A `NoSelf` window's arguments start after the empty receiver slot.
         if no_self {
             self.asm.add_const(X2, BASE, (window as i64 + 1) * 8);
@@ -4419,8 +4833,8 @@ impl Compiler<'_, '_> {
             self.asm.add_const(X2, BASE, window as i64 * 8);
             self.asm.imm(X3, (count + 1) as u64);
         }
-        let native: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize) -> u64 =
-            vm::jit_api::native_method_cached;
+        let native: unsafe extern "C" fn(*mut Thread, *const CallCache, *const Value, usize) -> u64 =
+            vm::jit_api::native_method_site;
         self.asm.imm(X16, (native as usize) as u64);
         self.asm.put(a::branch_reg(BranchReg::Blr, X16));
         let raise = self.asm.label();
@@ -4755,7 +5169,40 @@ impl Compiler<'_, '_> {
         if method && !self.input.code.call_kwnames(site).is_none() {
             return false;
         }
-        let slow = self.slow(pc, len);
+        let js = self.input.code.has_flags(compiler::CodeFlags::JS);
+        let slow = if js && self.input.exec_op(pc).is_some_and(|op| op == op.canonical()) {
+            self.ic_slow(pc, len)
+        } else { self.slow(pc, len) };
+        if js {
+            // At an exact-arity call site emit only the observed window. Version/arity
+            // and CALL_METHOD's live receiver convention are checked before any writes.
+            // Other functions and argument layouts can still use the shared frame stub.
+            let mut cold = None;
+            if matches!(self.input.exec_op(pc), Some(Op::CALL_PY_EXACT | Op::CALL_METHOD_PY_EXACT))
+                && let Some(cache) = self.input.code.call_sites().get(site)
+                && cache.cached.is_func() && cache.aux <= vm::jit_api::AUX_NO_SELF
+            {
+                let miss = self.asm.label();
+                let no_self = method && cache.aux == vm::jit_api::AUX_NO_SELF;
+                if method {
+                    self.asm.ldr(X1, BASE, window as i64 * 8);
+                    self.asm.imm(X16, NO_SELF);
+                    self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+                    self.asm.b_cond(if no_self { Cond::Ne } else { Cond::Eq }, miss);
+                }
+                let with_this = method && !no_self;
+                self.push_frame(pc, len, ins, window + usize::from(no_self), count + usize::from(with_this),
+                    if with_this { FUNC_RECEIVER_ARITY } else { FUNC_ARITY }, miss, miss);
+                cold = Some(core::mem::replace(&mut self.asm.section, Section::Cold));
+                self.asm.bind(miss);
+            }
+            self.asm.add_const(X2, KBASE, self.delta(pc + len));
+            self.asm.imm(X3, u64::from(ins.bits()));
+            self.asm.branch(a::bl(0), Target::Far(Far::JsCall(method)));
+            self.asm.b(Target::Label(slow));
+            if let Some(section) = cold { self.asm.section = section; }
+            return true;
+        }
         let bound = self.asm.label();
         if method {
             let no_self = self.asm.label();

@@ -173,12 +173,17 @@ impl Interned {
     }
 }
 
+/// Looks up a previously interned static spelling without allocating or raising.
+#[inline]
+pub fn static_value(rt: &Rt, spelling: &'static str) -> Option<Value> {
+    let (length, value) = rt.shared().interned.statics.get(&(spelling.as_ptr() as usize))?;
+    (*length == spelling.len()).then_some(*value)
+}
+
 /// Intern a static UTF-8 spelling, returning the canonical exact string.
 pub fn intern_static(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
     let address = spelling.as_ptr() as usize;
-    if let Some(&(length, value)) = rt.shared().interned.statics.get(&address)
-        && length == spelling.len()
-    {
+    if let Some(value) = static_value(rt, spelling) {
         return Ok(value);
     }
     let value = intern_str(rt, spelling)?;

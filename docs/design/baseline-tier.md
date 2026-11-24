@@ -349,7 +349,14 @@ the slot with `direct` = the baseline direct stub, `enter` = `x2_baseline_enter`
 `frames = 0`, `extent = framesize + 4`, `untimed = u32::MAX`. Interpreted callers enter through
 the anchor (`claim` does the room and depth checks and `ENTER`'s work). Compiled callers jump
 directly (§8.1). The function that tripped continues in the interpreter until its next loop trip
-or call. `--baseline=always` compiles every materialised code object at its first `ENTER`.
+or call. `--baseline=always` compiles every materialised code object at its first `ENTER` by default.
+An explicit `--baseline-hotfunc=N` delays those trips until the `N`th entry without enabling
+the compile-or-interpret cost gate. This separates hot-set size from the admission verdict.
+A full machine-code area is retired on the next baseline trip, using the same
+unpatch-before-release protocol as an explicit flush. Parked and running activations
+keep the old code alive. Evicted function entries rearm, so cold startup code cannot
+permanently strand a hotter working set beyond the configured cap. A single oversized
+body (over half the area) does not evict the rest merely for failing to fit.
 
 ### 9.2 OSR at loop headers
 
@@ -362,14 +369,21 @@ conversion. In the other direction, any boundary can leave (`exit_continue`).
 
 ### 9.3 Traces inside baseline code
 
-The loop-header templates and the prologue start with a patchable 4-byte `nop` (arm64) or 5-byte
-`nop` (x86-64). When the engine installs a trace at an anchor of compiled code (a `JLOOP` at a
-header, or a function-entry trace), it puts the trace's slot in the bytecode anchor (interpreted
-frames enter the trace) and calls `tier.link_trace(code, offset, slot)`. That patches the hook into
-a branch to a cold stub, which calls `jit_api::fast_enter` (else `JitEngine::enter`) and handles
-the outcome: `NOT_ENTERED` continues in baseline code, `EXIT_CONTINUE` takes the transfer (the trace
-exit lands in baseline code again), and any other word goes to `exit_word`. Unlinking restores the
-`nop`.
+With both tiers on, the first hot function entry or hot loop installs the method's
+baseline floor. A body-entry anchor at word 1 leaves `ENTER` free to tick the trace
+threshold, and an existing trace at word 1 keeps priority. Compiled callers enter the
+baseline prologue, which checks the code object's **live entry-trace slot** before
+clearing the frame. Back edges check the header byte for `JLOOP`. A declined trace
+continues in the baseline template; a completed trace transfers using its restored PC
+and base, including when it exited into an inlined callee or its caller.
+
+A trace entered from the interpreter can also resume baseline code at a non-anchor
+instruction. After materialization the driver looks up the *current* baseline record and
+PC map, not a native return address saved before a possible recompile or flush. No
+`ENTER` work is repeated. An existing anchor, instrumentation, a pending CPU sample,
+stress, missing map entry or insufficient stack room preserves interpreter dispatch.
+`--jit-dump=trace` reports actual entries into traces from baseline code and resumes of a
+baseline PC map from trace exits.
 
 ### 9.4 Policy
 
@@ -695,11 +709,26 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     strings (the shared one-character string, as `string::char_at`); `SET_ITEM` on exact unwatched,
     unsorted lists.
   - `ITER_NEXT_LIST`/`_RANGE`.
-  - `JS_GET_PROP`: guarded JS cache hits first. At a permanently canonical site, `dict::lookup_fast`
-    can also read a present own data property of an exact dict, unless the key is an
-    accessor or the value is a lazy import. Sites still warming or specializing keep
-    training normally. Other receivers, missing
-    keys and arbitrary equality fall back. This probe assumes no storage shape or offset.
+  - JS named and indexed accesses share five machine-code probes per area. Exact dicts
+    keep separate guarded state pinned to the compiled record: a string-shape
+    ID and inline index, or a unique keys version and value-slot address. The latter
+    never crosses receivers. Shapeless embedded string tables also accept a first-bucket
+    identity hit; descriptor or lazy-import storage never takes this path. An own-method
+    hit reloads the current function and its receiver flags, not a bound-method value.
+    Array slots need an exact dense array with no type-local flags and an in-bounds,
+    nonnegative immediate index. Writes that may need a barrier, sorting bookkeeping,
+    descriptor checks or lazy-import invalidation use the runtime probe. Its miss executes
+    the original instruction at its own PC. A warmed present string-shape or certified
+    plain-table get, known function method window or dense-array element is emitted inline;
+    other layouts use the smaller shared stub. Primitive `typeof` results use an area-wide
+    tag table of already-interned strings; non-uniform object tags never train the table.
+  - JS positional calls share exact-arity frame-push stubs; warmed exact windows can
+    transfer directly from the call site. A prepared simple JS
+    callee accepts the correct `this` slot and missing/excess positional arguments;
+    the transfer enters its baseline record directly. Rest/arguments objects, generators
+    and non-functions retain the generic binder. Cell references/stores share the
+    descriptor's slot/closure layout, and `MAKE_CELL` can consume a zeroed GC grant;
+    on a grant miss no slot has been changed.
   - Attribute caches: `LOAD_ATTR_DICT`/`_CLASS`/`_POLY`, `LOAD_METHOD_FUNC`/`_POLY` (with
     the `NoDict` shadow check), `STORE_ATTR_DICT` overwrites, `LOAD_GLOBAL_CACHED`.
   - `CALL`/`CALL_METHOD` and their `PY_EXACT` forms for exact-arity Python functions,
@@ -708,7 +737,8 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     machine code continues in the interpreter at its word 0.
   - `CALL_METHOD_NATIVE` with a receiver window (not `list.append`): the site's live
     guards (callee identity, window word, receiver type version), then
-    `native_method_cached` called directly with the instruction published; `ERR` leaves
+    the site's paired native entry/ABI called with the instruction published (the
+    descriptor fallback remains for plans without a direct entry); `ERR` leaves
     with `EXIT_RAISE`, a call that switched the tier off continues in the interpreter.
   - `RETURN` into a `CONT` frame of an `__init__` returning `None` (`CONT_INIT`: the kept
     instance goes to the call's destination) or of a binary operator's special method

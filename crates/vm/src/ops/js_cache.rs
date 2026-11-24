@@ -1180,3 +1180,18 @@ mod tests {
         });
     }
 }
+
+/// An immutable string layout and inline offset for a warmed named-access template.
+/// The generated guard must check an exact Dict and its live string shape before use.
+pub fn string_slot_hint(site: &AttrCache) -> Option<(u16, u32)> {
+    match *active_attr_cache(site)?.plans().first()? {
+        Plan::Dict { guard: DictGuard::Shape(shape) | DictGuard::StringSlots(shape), index, proto_type: 0 } => Some((shape, index)),
+        _ => None,
+    }
+}
+
+/// A hot item template should try the exact dense-list path, never assume its bounds or
+/// absence of holes. The hint is an optimization; it is not a runtime guard.
+pub fn dense_array_hint(site: &ItemCache) -> bool {
+    active(site.state, site.js).is_some_and(|cache| unsafe { matches!((*cache).plans().first(), Some(Plan::ArrayIndex)) })
+}

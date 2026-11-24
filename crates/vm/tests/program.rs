@@ -607,7 +607,7 @@ fn baseline_options_set_the_thread_configuration() {
     );
     assert_eq!(run.config.baseline, vm::state::Baseline::Always);
     assert!(run.config.baseline_stress);
-    assert_eq!(run.config.baseline_hotfunc, 7);
+    assert_eq!(run.config.baseline_hotfunc, Some(7));
     assert_eq!(run.config.baseline_maxmcode, 2 << 20);
     assert_eq!(
         invocation(

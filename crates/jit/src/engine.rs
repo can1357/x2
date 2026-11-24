@@ -1173,6 +1173,7 @@ impl Engine {
         code: Gc<Code>,
         base: *mut Value,
     ) -> bool {
+        self.reclaim_baseline(tier);
         let pc = code.at(0).addr();
         if self.flush_pending.get() {
             return false;
@@ -1215,10 +1216,27 @@ impl Engine {
         true
     }
 
+    /// A body-entry anchor keeps the baseline floor and the entry trace independent:
+    /// the interpreter executes ENTER (so it can record), and an entry trace still owns
+    /// word zero. A trace at word one, e.g. a loop, also takes precedence.
+    fn install_floor(&self, tier: &crate::baseline::Tier, code: Gc<Code>) -> bool {
+        if self.flush_pending.get() || code.canon().len() < 2 { return false; }
+        self.reclaim_baseline(tier);
+        let fresh = !tier.is_compiled(code);
+        if !fresh && self.state.borrow().anchors.contains_key(&code.at(1).addr()) { return false; }
+        let Some(slot) = tier.floor_slot(self, code) else { return false };
+        if !self.state.borrow().anchors.contains_key(&code.at(1).addr()) {
+            self.baseline_anchor(code, 1, slot);
+        }
+        if fresh { self.baseline_reentry(tier, code); }
+        fresh
+    }
+
     /// A loop trip of the header at word `offset` of `code` that started no recording: the
     /// running frame and later arrivals move to baseline code at the header (design §9.2)
     /// through a `JLOOP` anchor with the tier's OSR slot.
     fn baseline_osr(&self, tier: &crate::baseline::Tier, code: Gc<Code>, offset: u32) {
+        self.reclaim_baseline(tier);
         let pc = code.at(offset).addr();
         if self.flush_pending.get() {
             return;
@@ -1239,7 +1257,7 @@ impl Engine {
     /// does not trace it (`--jit=off`, or a blacklisted header): the tier anchored or refused
     /// the loop, and further trips would only cost every thousandth back edge a service call.
     fn park_baseline_loop(&self, code: Gc<Code>, offset: u32) {
-        if self.compiler.get().is_none() || self.is_blacklisted(code.at(offset)) {
+        if self.compiler.get().is_none() || self.gave_up_root(code, code.at(offset)) {
             // SAFETY: the counter lives in the code's K block, which lives as long as it.
             unsafe { *code.loop_counter(offset) = u16::MAX };
         }
@@ -1297,8 +1315,17 @@ impl Engine {
         }
     }
 
-    /// Unpatches the baseline tier's anchors and flushes its code.
-    fn release_baseline(&self) {
+    fn reclaim_baseline(&self, tier: &crate::baseline::Tier) {
+        tier.release_pending();
+        if tier.take_full() {
+            self.dump_trace(format_args!("flush baseline (machine-code area full)"));
+            self.release_baseline(true);
+        }
+    }
+
+    /// Unpatch all baseline anchors before retiring the area. Running and parked
+    /// activations retain the old records and code until their last return.
+    fn release_baseline(&self, capacity: bool) {
         let Some(tier) = &self.baseline else {
             return;
         };
@@ -1319,6 +1346,11 @@ impl Engine {
             let at = anchor.code.at(anchor.offset);
             self.forget_anchor(at.addr());
             unpatch_anchor(anchor.code, anchor.offset, anchor.saved);
+            if capacity && anchor.offset == 0 {
+                // The old compiled caller may have parked this entry at u16::MAX.
+                // SAFETY: the collected anchor retains the code and its counter.
+                unsafe { *anchor.code.entry_counter() = tier.entry_threshold };
+            }
             if anchor.offset != 0
                 && let Some((_, table)) = self.loop_slots.borrow().get(&anchor.code.as_ptr().addr())
             {
@@ -1389,6 +1421,14 @@ impl Engine {
     /// Whether the anchor at `pc` will never start a trace again.
     pub fn is_blacklisted(&self, pc: *const Ins) -> bool {
         self.state.borrow().blacklist.contains(&pc.addr())
+    }
+
+    /// A barren code object cannot start another recording until a trace flush. Its hot
+    /// sites must not park in the interpreter merely because that particular PC has not
+    /// separately accumulated a blacklist entry.
+    fn gave_up_root(&self, code: Gc<Code>, pc: *const Ins) -> bool {
+        let state = self.state.borrow();
+        state.blacklist.contains(&pc.addr()) || state.barren.contains(&code.as_ptr().addr())
     }
 
     /// Bytes of machine code committed.
@@ -1869,7 +1909,7 @@ impl Engine {
                 let count = if count == u16::MAX
                     && self.baseline.is_some()
                     && self.compiler.get().is_some()
-                    && self.is_blacklisted(code.at(anchor))
+                    && self.gave_up_root(code, code.at(anchor))
                 {
                     1
                 } else {
@@ -1884,7 +1924,7 @@ impl Engine {
                 let count = if count == u16::MAX
                     && self.baseline.is_some()
                     && self.compiler.get().is_some()
-                    && self.is_blacklisted(code.at(0))
+                    && self.gave_up_root(code, code.at(0))
                 {
                     1
                 } else {
@@ -4620,9 +4660,6 @@ impl JitEngine for Engine {
         base: *mut Value,
     ) {
         self.count(|stats| &mut stats.loop_trips);
-        if let Some(tier) = &self.baseline {
-            tier.note_js_types(vm);
-        }
         // The interpreter passes a loop header of `code`'s execution copy.
         let anchor = ((header.addr() - code.at(0).addr()) / size_of::<Ins>()) as u32;
         if !code.has_flags(compiler::CodeFlags::OPTIMIZED)
@@ -4646,6 +4683,12 @@ impl JitEngine for Engine {
                 self.baseline_osr(tier, code, anchor);
             }
             return;
+        }
+        if let Some(tier) = &self.baseline
+            && self.compiler.get().is_some() && !self.options.stress
+            && self.recording.get().is_none() && !tier.is_compiled(code)
+        {
+            self.install_floor(tier, code);
         }
         let deferred = self.defer_to_enclosing(vm, code, anchor, latch, base);
         let (nest, prompt, apart) = {
@@ -4681,7 +4724,7 @@ impl JitEngine for Engine {
         if let Some(tier) = &self.baseline
             && self.recording.get().is_none()
             && (self.compiler.get().is_none()
-                || self.is_blacklisted(header)
+                || self.gave_up_root(code, header)
                 || tier.is_compiled(code))
         {
             self.baseline_osr(tier, code, anchor);
@@ -4690,23 +4733,41 @@ impl JitEngine for Engine {
 
     fn entry_trip(&self, vm: &mut VmThread, code: Gc<Code>, base: *mut Value) {
         self.count(|stats| &mut stats.entry_trips);
-        if let Some(tier) = &self.baseline {
-            tier.note_js_types(vm);
-        }
         // (A generator or coroutine trips at its first resume, `ENTER` at word 0 in its `GEN`
         // frame; its entry trace ends at a `YIELD`, the recorder's stitch.)
         let traces = ENTRY_TRACES
             && !self.options.knobs.noentry
             && code.has_flags(compiler::CodeFlags::OPTIMIZED)
             && !code.jit_policy().contains(JitPolicy::NO_TRACE);
+        if traces && self.compiler.get().is_some() && !self.options.stress
+            && self.recording.get().is_none() && let Some(tier) = &self.baseline
+            && !self.gave_up_root(code, code.at(0))
+        {
+            // Eager mode historically offers the first entry to the tracer. Installing
+            // a floor there must not delay that offer by hot_func (usually 1000).
+            self.install_floor(tier, code);
+            let first = vm::hot::rearm(vm.config(), false);
+            let remaining = vm.config().hot_func.saturating_sub(first);
+            if tier.take_entry_warmup(code)
+                && vm.config().baseline == vm::state::Baseline::On && remaining != 0
+            {
+                // SAFETY: each compiled code owns a unique entry counter in its K block.
+                unsafe { *code.entry_counter() = vm::hot::scaled(vm, remaining) };
+                return;
+            }
+        }
         // With the JIT on, a function's entry records a trace first; the baseline tier takes
         // the functions entry traces do not apply to and those the JIT gave up (a
         // blacklisted entry, see `park`), as with the JIT off.
-        if let Some(tier) = &self.baseline
-            && (!traces || self.compiler.get().is_none() || self.is_blacklisted(code.at(0)))
-            && self.baseline_trip(tier, code, base)
-        {
-            return;
+        if let Some(tier) = &self.baseline {
+            let gave_up = self.gave_up_root(code, code.at(0));
+            if (!traces || self.compiler.get().is_none() || gave_up)
+                && (self.baseline_trip(tier, code, base) || gave_up)
+            {
+                // Preserve the tier's refusal countdown. Asking the tracer to park a
+                // barren code again would wrongly rearm its entry immediately.
+                return;
+            }
         }
         if !traces {
             // No entry traces (yet, or ever for module and class bodies): park the counter so
@@ -4894,6 +4955,11 @@ impl JitEngine for Engine {
         self.running() > self.parked.get()
     }
 
+    unsafe fn resume_baseline(&self, th: *mut Thread) -> Option<u64> {
+        if self.options.stress { return None; }
+        unsafe { self.baseline.as_ref()?.resume(th) }
+    }
+
     fn running_traces(&self) -> u32 {
         self.running()
     }
@@ -4993,7 +5059,7 @@ impl JitEngine for Engine {
     fn flush(&self, _vm: &mut VmThread) {
         self.dump_summary();
         self.release_all();
-        self.release_baseline();
+        self.release_baseline(false);
         self.count(|stats| &mut stats.flushes);
         self.dump_trace(format_args!("flush"));
     }

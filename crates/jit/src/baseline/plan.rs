@@ -107,6 +107,23 @@ pub(super) const HDR_KIND: i64 = GcHeader::KIND_OFFSET as i64;
 pub(super) const INLINE_VALUES: i64 = GcHeader::SIZE as i64;
 pub(super) const TYPE_VERSION: i64 = offset_of!(Type, version) as i64;
 pub(super) const DICT_KEYS_VERSION: i64 = offset_of!(Dict, keys_version) as i64;
+pub(super) const DICT_SHAPE: i64 = Dict::SHAPE_OFFSET as i64;
+pub(super) const DICT_VALUES: i64 = Dict::INLINE_VALUES_OFFSET as i64;
+pub(super) const STRING_SHAPE_MASK: u32 = !objects::dict::DictShape::SYMBOL_SUFFIX as u32;
+pub(super) const JS_SLOT_IC: i64 = offset_of!(js::Site, interpreter) as i64;
+pub(super) const ATTR_NAME: i64 = offset_of!(vm::code::AttrCache, name) as i64;
+pub(super) const ATTR_COUNTER: i64 = (offset_of!(vm::code::AttrCache, state) + offset_of!(vm::code::SiteState, counter)) as i64;
+pub(super) const ATTR_GUARD: i64 = offset_of!(vm::code::AttrCache, aux_version) as i64;
+pub(super) const ATTR_INDEX: i64 = offset_of!(vm::code::AttrCache, index) as i64;
+/// A certified materialized string/symbol table; never an inline slot shape (caches.md).
+pub(super) const JS_PLAIN_TABLE: u32 = objects::dict::DictShape::SYMBOL_SUFFIX as u32;
+pub(super) const TABLE_BASE: i64 = Dict::LITERAL_OWNER_OFFSET as i64;
+pub(super) const TABLE_ENTRIES_LEN: i64 = Dict::ENTRIES_LEN_OFFSET as i64 - TABLE_BASE;
+pub(super) const TABLE_ENTRIES: i64 = Dict::ENTRIES_OFFSET as i64 - TABLE_BASE;
+pub(super) const JS_SLOT_SHAPE: i64 = offset_of!(js::Site, shape) as i64;
+pub(super) const JS_SLOT_INDEX: i64 = offset_of!(js::Site, index) as i64;
+pub(super) const JS_SLOT_VERSION: i64 = offset_of!(js::Site, version) as i64;
+pub(super) const JS_SLOT_PTR: i64 = offset_of!(js::Site, ptr) as i64;
 pub(super) const DICT_SLOTS: i64 = Dict::SLOTS_OFFSET as i64;
 pub(super) const DICT_INDICES: i64 = Dict::INDICES_OFFSET as i64;
 pub(super) const DICT_ENTRIES: i64 = Dict::ENTRIES_OFFSET as i64;
@@ -424,6 +441,31 @@ impl JsArith {
     }
 }
 
+/// Only the sampled fast way is emitted at a warmed site. Other ways and untrained
+/// sites use the cache stub; no guest-visible action is performed by a failed guard.
+#[derive(Clone, Copy)]
+pub(super) enum InlineJs { Shape(u16, u32), Dense, Table }
+
+impl InlineJs {
+    pub(super) fn of(input: &Input<'_>, pc: usize, ins: Ins, op: Op) -> Option<Self> {
+        use vm::jit_api::js_cache::{dense_array_hint, string_slot_hint};
+        match op {
+            Op::JS_GET_PROP | Op::JS_SET_PROP | Op::JS_LOAD_METHOD => {
+                let site = input.code.attr_sites().get(ins.c())?;
+                if op == Op::JS_GET_PROP && site.aux_version == JS_PLAIN_TABLE
+                    && site.state.counter == vm::quicken::SPECIALISED { return Some(Self::Table); }
+                let (shape, index) = string_slot_hint(site)?;
+                Some(Self::Shape(shape, index))
+            }
+            Op::JS_GET_ELEM | Op::JS_SET_ELEM => {
+                let site = input.code.item_sites().get(input.canon[pc+1].bits() as usize)?;
+                dense_array_hint(site).then_some(Self::Dense)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The leaf and live cache record for a property or item instruction.
 pub(super) struct AccessPlan {
     pub(super) helper: *const (),
@@ -452,7 +494,10 @@ impl AccessPlan {
             let index = input.canon[pc + 1].bits() as usize;
             core::ptr::from_ref(input.code.item_sites().get(index)?).addr()
         } else {
-            core::ptr::from_ref(input.code.attr_sites().get(ins.c())?).addr()
+            if input.js_sites.is_null() || ins.c() >= input.code.attr_sites().len() {
+                return None;
+            }
+            input.js_sites.wrapping_add(ins.c()).addr()
         };
         let (helper, arg, value, dest) = match op {
             Op::GET_ITEM_K => (super::dict_slot_get as *const (), None, None, Some(ins.a())),

@@ -90,15 +90,18 @@ pub const fn rearm(config: &VmConfig, loop_counter: bool) -> u16 {
             config.hot_loop
         }
     } else {
+        let baseline = match config.baseline_hotfunc {
+            Some(threshold) => threshold,
+            None if matches!(config.baseline, Baseline::Always) => 1,
+            None => crate::state::DEFAULT_BASELINE_HOTFUNC,
+        };
         match config.baseline {
             Baseline::Off => config.hot_func,
-            // With the tracing JIT on, entries trip at its threshold: the entry trace comes
-            // first and the tier takes the entries the JIT gives up (`Engine::entry_trip`).
-            Baseline::On if !config.jit && config.baseline_hotfunc < config.hot_func => {
-                config.baseline_hotfunc
-            }
+            // First trip installs the floor. ENTER remains available to the tracing tier,
+            // which starts after the remainder of its own warmup interval.
+            Baseline::On if baseline < config.hot_func => baseline,
             Baseline::On => config.hot_func,
-            Baseline::Always => 1,
+            Baseline::Always => baseline,
         }
     }
 }
