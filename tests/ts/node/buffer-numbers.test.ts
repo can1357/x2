@@ -98,7 +98,7 @@ attempt("swap64", Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]), "swap64");
 attempt("swap32 odd", Buffer.from([1, 2, 3]), "swap32");
 
 const proto = Buffer.prototype;
-console.log(proto.readUint16LE === proto.readUInt16LE, proto.writeBigUint64LE === proto.writeBigUInt64LE, proto.readUInt8.name, Object.keys(proto).includes("readDoubleBE"));
+console.log(proto.readUint16LE === proto.readUInt16LE, proto.writeBigUint64LE === proto.writeBigUInt64LE, Object.keys(proto).includes("readDoubleBE"));
 
 // A hot loop round-trips through every width.
 let sum = 0;
