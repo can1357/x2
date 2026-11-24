@@ -33,6 +33,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::library;
 
@@ -110,8 +111,6 @@ const fn alias(key: &'static str, path: &'static str) -> Alias {
 }
 
 /// Node's modules for both of Bun's targets (`COMMON_ALIAS_KVS`), with and without `node:`.
-/// `stream/iter` and `zlib/iter` exist only behind `--experimental-stream-iter`, which x2
-/// does not have, so they are left out as Bun leaves them out without the flag.
 const COMMON_ALIASES: &[Alias] = &[
     alias("node:assert", "node:assert"),
     alias("node:assert/strict", "node:assert/strict"),
@@ -295,12 +294,27 @@ const BUN_ALIASES: &[Alias] = &[
 /// ([`super::bun_test_native::bun_test_aliases`]).
 const BUN_TEST_ALIASES: &[Alias] = &[alias("@jest/globals", "bun:test"), alias("vitest", "bun:test")];
 
+// Unlike the always-on aliases, Bun omits these from module.builtinModules and isBuiltin.
+static STREAM_ITER: AtomicBool = AtomicBool::new(false);
+const ITER_ALIASES: &[Alias] = &[
+    alias("stream/iter", "node:stream/iter"),
+    alias("node:stream/iter", "node:stream/iter"),
+    alias("zlib/iter", "node:zlib/iter"),
+    alias("node:zlib/iter", "node:zlib/iter"),
+];
+
+/// Enable Bun's experimental stream modules in all realms, including workers.
+pub(crate) fn enable_stream_iter() {
+    STREAM_ITER.store(true, Ordering::Relaxed);
+}
+
 /// The builtin module `specifier` names for Bun's runtime, if any (`Alias::get` for the Bun
 /// target).
 pub(crate) fn builtin(specifier: &str) -> Option<&'static str> {
     let find = |table: &[Alias]| table.iter().find(|entry| entry.key == specifier).map(|entry| entry.path);
     find(COMMON_ALIASES)
         .or_else(|| find(BUN_ALIASES))
+        .or_else(|| STREAM_ITER.load(Ordering::Relaxed).then(|| find(ITER_ALIASES)).flatten())
         .or_else(|| super::bun_test_native::bun_test_aliases().then(|| find(BUN_TEST_ALIASES)).flatten())
 }
 

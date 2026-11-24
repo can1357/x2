@@ -1,6 +1,8 @@
-// Bun FileHandle's stream:iter endpoints exchange batches of byte views. Only explicitly
+// FileHandle's stream/iter endpoints exchange batches of byte views. Only explicitly
 // synchronous operations call the synchronous descriptor adapters.
 import { Buffer } from "node:buffer";
+import { pull, pullSync } from "internal:streams/iter/pull";
+import { parsePullArgs } from "internal:streams/iter/utils";
 import { codedError, invalidArgType, outOfRange } from "internal:errors";
 import { validateAbortSignal, validateArray, validateBoolean, validateInteger, validateObject } from "internal:validators";
 
@@ -33,47 +35,11 @@ function bytes(chunk: Dynamic): Uint8Array {
 	if (chunk instanceof ArrayBuffer || chunk instanceof SharedArrayBuffer) return new Uint8Array(chunk);
 	throw invalidArgType("chunk", ["string", "ArrayBuffer", "ArrayBufferView"], chunk);
 }
-function scalar(value: Dynamic): boolean {
-	return typeof value === "string" || ArrayBuffer.isView(value) || value instanceof ArrayBuffer || value instanceof SharedArrayBuffer;
-}
-function* batch(value: Dynamic): Generator<Uint8Array[]> {
-	if (value === null) return;
-	if (scalar(value)) { yield [bytes(value)]; return; }
-	if (!value?.[Symbol.iterator]) throw invalidArgType("result", ["ArrayBufferView", "Iterable"], value);
-	if (Array.isArray(value) && value.every(scalar)) { if (value.length) yield value.map(bytes); return; }
-	for (const item of value) yield* batch(item);
-}
-async function* asyncBatch(value: Dynamic): AsyncGenerator<Uint8Array[]> {
-	value = await value;
-	if (value?.[Symbol.asyncIterator]) {
-		for await (const item of value) yield* asyncBatch(item);
-	} else yield* batch(value);
-}
-function* syncStage(source: Iterable<Dynamic>, transform: Dynamic): Generator<Uint8Array[]> {
-	function* input() { yield* source; yield null; }
-	if (typeof transform === "function") {
-		for (const chunk of input()) yield* batch(transform(chunk));
-	} else {
-		for (const result of transform.transform(input())) yield* batch(result);
-	}
-}
-async function* asyncStage(source: AsyncIterable<Dynamic>, transform: Dynamic, signal?: AbortSignal): AsyncGenerator<Uint8Array[]> {
-	async function* input() { yield* source; yield null; }
-	if (typeof transform === "function") {
-		for await (const chunk of input()) yield* asyncBatch(transform(chunk, {signal}));
-	} else {
-		for await (const result of transform.transform(input(), {signal})) yield* asyncBatch(result);
-	}
-}
 export function pullSource(handle: Endpoint, args: Dynamic[], sync: boolean): Dynamic {
-	const last = args[args.length - 1];
-	const options = last && typeof last === "object" && !last.transform ? args.pop() : {};
+	const {transforms, options = {}} = parsePullArgs(args);
 	const {autoClose, start, limit, chunkSize} = settings(options);
 	const signal = options.signal;
 	if (signal !== undefined) validateAbortSignal(signal, "options.signal");
-	for (const transform of args) {
-		if (typeof transform !== "function" && typeof transform?.transform !== "function") throw invalidArgType("transform", "Function", transform);
-	}
 	// A pre-aborted source rejects its first next() without locking the handle.
 	const locked = !signal?.aborted;
 	if (locked) handle.lock();
@@ -96,9 +62,7 @@ export function pullSource(handle: Endpoint, args: Dynamic[], sync: boolean): Dy
 				}
 			} finally { if (locked) handle.unlock(); if (autoClose) handle.closeSync(); }
 		}
-		let result = source();
-		for (const transform of args) result = syncStage(result, transform);
-		return result;
+		return transforms.length ? pullSync(source(), ...transforms) : source();
 	}
 	async function* source(): AsyncGenerator<Uint8Array[]> {
 		try {
@@ -112,9 +76,7 @@ export function pullSource(handle: Endpoint, args: Dynamic[], sync: boolean): Dy
 			}
 		} finally { if (locked) handle.unlock(); if (autoClose) await handle.close(); }
 	}
-	let result = source();
-	for (const transform of args) result = asyncStage(result, transform, signal);
-	return result;
+	return transforms.length ? pull(source(), ...transforms, options) : source();
 }
 
 /** Synchronous probes never compete with a pending asynchronous write. end() drains admitted
