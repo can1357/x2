@@ -52,6 +52,7 @@ const EXPORTS: &[(&str, &str, &str)] = &[
     ("URL", "node:url", "URL"),
     ("URLSearchParams", "node:url", "URLSearchParams"),
     ("WebAssembly", "internal:webassembly", "default"),
+    ("WebSocket", "internal:websocket", "WebSocket"),
     ("Worker", "internal:web-worker", "Worker"),
     ("WritableStream", "internal:web", "WritableStream"),
     ("WritableStreamDefaultController", "internal:web", "WritableStreamDefaultController"),

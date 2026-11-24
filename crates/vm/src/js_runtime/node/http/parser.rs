@@ -304,6 +304,11 @@ impl HttpParser {
         self.pending.set_immediate(Value::NONE);
     }
 
+    /// Whether a message has begun and not completed.
+    pub(super) fn in_message(&self) -> bool {
+        self.in_message.get()
+    }
+
     /// Whether the parser still runs the `execute` that saw `epoch`.
     fn live(&self, epoch: u32) -> bool {
         self.epoch.get() == epoch && self.state() != State::Dead

@@ -650,7 +650,7 @@ fn close_idle(rt: &mut Rt, server: Value) -> PyResult<()> {
     let Some(record) = objects::native::get::<ConnectionsList>(&list) else {
         return Ok(());
     };
-    let idle = record.snapshot(rt, |parser| parser.message_start.get() == 0.0)?;
+    let idle = record.snapshot(rt, |parser| !parser.in_message())?;
     for index in 0..len(rt, idle)? {
         let parser = super::item(rt, idle, index)?;
         let socket = parser::record(rt, &parser).map_or(Value::NONE, |p| p.socket.get());
@@ -685,18 +685,18 @@ impl ConnectionsList {
         self.snapshot(rt, |_| true)
     }
 
-    /// The parsers between messages.
+    /// The parsers between messages (a new connection's too).
     fn idle(&self, rt: &mut Rt) -> PyResult<Value> {
-        self.snapshot(rt, |parser| parser.message_start.get() == 0.0)
+        self.snapshot(rt, |parser| !parser.in_message())
     }
 
     /// The parsers in a message.
     fn active(&self, rt: &mut Rt) -> PyResult<Value> {
-        self.snapshot(rt, |parser| parser.message_start.get() != 0.0)
+        self.snapshot(rt, parser::HttpParser::in_message)
     }
 
     /// The parsers past `headersTimeout` before their head completed, or past
-    /// `requestTimeout`.
+    /// `requestTimeout`, which leave the active list.
     fn expired(&self, rt: &mut Rt, headers_timeout: f64, request_timeout: f64) -> PyResult<Value> {
         let now = now_ms();
         self.snapshot(rt, |parser| {
@@ -705,8 +705,13 @@ impl ConnectionsList {
                 return false;
             }
             let elapsed = now - start;
-            (headers_timeout > 0.0 && !parser.headers_completed.get() && elapsed > headers_timeout)
-                || (request_timeout > 0.0 && elapsed > request_timeout)
+            let expired = (headers_timeout > 0.0 && !parser.headers_completed.get() && elapsed > headers_timeout)
+                || (request_timeout > 0.0 && elapsed > request_timeout);
+            if expired {
+                // Out of the active list: a connection times out once.
+                parser.message_start.set(0.0);
+            }
+            expired
         })
     }
 }
