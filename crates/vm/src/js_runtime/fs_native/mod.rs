@@ -6,7 +6,7 @@ mod linux;
 pub(super) mod handle;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod ops;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) use ops::Descriptor;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod watch;
@@ -30,11 +30,9 @@ static METHODS: &[MethodDef] = &[
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     MethodDef::method("realpathSync", NativeFn::Positional { min: 1, max: 1, f: realpath_sync }),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    MethodDef::method("ownFile", NativeFn::Positional { min: 1, max: 1, f: handle::own }),
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     MethodDef::method("fileFd", NativeFn::Positional { min: 1, max: 1, f: handle::fd }),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    MethodDef::method("releaseFile", NativeFn::Positional { min: 1, max: 1, f: handle::release }),
+    MethodDef::method("closeFileSync", NativeFn::Positional { min: 1, max: 1, f: handle::close_sync }),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     MethodDef::method("startWatch", NativeFn::Positional { min: 4, max: 4, f: watch::start }),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -68,13 +66,13 @@ fn realpath_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn submit(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let request = ops::parse(rt, args)?;
-    enqueue(rt, Job::File(request), None)
+    let (request, lease) = ops::parse(rt, args)?;
+    enqueue(rt, Job::File(request, lease), None)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 enum Job {
-    File(ops::Request),
+    File(ops::Request, Option<std::sync::Arc<ops::Descriptor>>),
     Watch(watch::Start),
     Stop(watch::Handle),
 }
@@ -347,7 +345,7 @@ mod completion {
     pub(super) fn execute_work(work: Work) -> FinishedWork {
         let Work { id, request, sender } = work;
         let result = match request {
-            Job::File(request) => request.execute().map(ResultValue::File),
+            Job::File(request, _lease) => request.execute().map(ResultValue::File),
             Job::Watch(start) => start.open(id, Arc::downgrade(&sender)).map(ResultValue::Watch),
             Job::Stop(handle) => {
                 drop(handle);

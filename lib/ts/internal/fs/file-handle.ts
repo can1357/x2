@@ -2,7 +2,7 @@
 // close stops new borrowers immediately, but cannot let the OS recycle an in-flight fd.
 import { EventEmitter } from "node:events";
 import { Interface } from "node:readline";
-import { fileFd, ownFile, releaseFile, submit } from "internal:fs";
+import { closeFileSync, fileFd, submit } from "internal:fs";
 import { registerFileHandleTransfer } from "internal:clone";
 import { codedError, invalidArgValue, uvException } from "internal:errors";
 import { validateBoolean, validateObject } from "internal:validators";
@@ -12,21 +12,22 @@ import { pullSource, makeWriter } from "internal:fs/handle-iter";
 // biome-ignore lint/suspicious/noExplicitAny: JS overloads and native Node streams
 type Dynamic = any;
 interface FileMethods {
-	readFile: (fd: number, options?: Dynamic) => Promise<Dynamic>;
-	writeFile: (fd: number, data: Dynamic, options?: Dynamic, flag?: "w" | "a") => Promise<void>;
-	stat: (fd: number, options?: Dynamic) => Promise<Dynamic>;
+	readFile: (fd: FileOwner, options?: Dynamic) => Promise<Dynamic>;
+	writeFile: (fd: FileOwner, data: Dynamic, options?: Dynamic, flag?: "w" | "a") => Promise<void>;
+	stat: (fd: FileOwner, options?: Dynamic) => Promise<Dynamic>;
 	readSync: (fd: number, bytes: Dynamic, offset: number, length: number, position: number | null) => number;
 	writeSync: (fd: number, bytes: Dynamic, offset: number, length: number, position: number | null) => number;
-	closeSync: (fd: number) => void;
 	createReadStream: (path: Dynamic, options: Dynamic) => Dynamic;
 	createWriteStream: (path: Dynamic, options: Dynamic) => Dynamic;
 }
 const fileToken = Symbol("FileHandle");
+/** Opaque native descriptor owner; a job submitted with this token holds its own lease. */
+export interface FileOwner { readonly [fileToken]: true; }
 let fileMethods: FileMethods;
-export let bindFileMethods: (methods: FileMethods) => (fd: number) => FileHandle;
+export let bindFileMethods: (methods: FileMethods) => (owner: FileOwner) => FileHandle;
 
 /** Shared write loop for a stream chunk: a successful short write isn't a finished chunk. */
-export async function writeFully(fd: number, bytes: Uint8Array, position: number, signal?: AbortSignal): Promise<void> {
+export async function writeFully(fd: number | FileOwner, bytes: Uint8Array, position: number, signal?: AbortSignal): Promise<void> {
 	let offset = 0;
 	while (offset < bytes.byteLength) {
 		signal?.throwIfAborted();
@@ -36,7 +37,7 @@ export async function writeFully(fd: number, bytes: Uint8Array, position: number
 	}
 }
 
-export async function writeVectorFully(fd: number, buffers: Uint8Array[], position: number, signal?: AbortSignal): Promise<void> {
+export async function writeVectorFully(fd: number | FileOwner, buffers: Uint8Array[], position: number, signal?: AbortSignal): Promise<void> {
 	signal?.throwIfAborted();
 	const {bytesWritten} = await io.writev(fd, buffers, position);
 	let skip = bytesWritten;
@@ -50,7 +51,7 @@ export async function writeVectorFully(fd: number, buffers: Uint8Array[], positi
 	}
 }
 
-function writeHandle(fd: number, buffer: Dynamic, offset?: Dynamic, length?: Dynamic, position?: Dynamic): Promise<number> {
+function writeHandle(fd: FileOwner, buffer: Dynamic, offset?: Dynamic, length?: Dynamic, position?: Dynamic): Promise<number> {
 	if (typeof buffer === "string" && (buffer.length & 1) && typeof length === "string" && length.toLowerCase() === "hex") {
 		throw invalidArgValue("encoding", length, `is invalid for data of length ${buffer.length}`);
 	}
@@ -58,21 +59,21 @@ function writeHandle(fd: number, buffer: Dynamic, offset?: Dynamic, length?: Dyn
 }
 
 /** Private brand-checked borrowing interface used by fs streams without exposing the fd lifetime to JS callers. */
-export let borrowFile: <T>(file: FileHandle, op: string, fn: (fd: number, ...args: Dynamic[]) => Promise<T>, ...args: Dynamic[]) => Promise<T>;
+export let borrowFile: <T>(file: FileHandle, op: string, fn: (fd: FileOwner, ...args: Dynamic[]) => Promise<T>, ...args: Dynamic[]) => Promise<T>;
 
 // A stream owns a reservation between system calls, including before its first read.
 export let reserveStream: (file: FileHandle) => number;
 export let releaseStream: (file: FileHandle) => void;
 
 export class FileHandle extends EventEmitter {
-	readonly #owner: Dynamic;
+	readonly #owner: FileOwner;
 	#streams = 0;
 	#pending = 0;
 	#drain?: () => void;
 	#closing?: Promise<void>;
 	#locked = false;
 
-	constructor(token: symbol, owner: Dynamic) {
+	constructor(token: symbol, owner: FileOwner) {
 		super();
 		if (token !== fileToken) throw codedError("ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor", TypeError);
 		this.#owner = owner;
@@ -82,17 +83,20 @@ export class FileHandle extends EventEmitter {
 		const branded = (value: Dynamic): value is FileHandle => value !== null && typeof value === "object" && #owner in value;
 		bindFileMethods = (methods) => {
 			fileMethods = methods;
-			const restore = (owner: Dynamic) => new FileHandle(fileToken, owner);
+			const restore = (owner: FileOwner) => new FileHandle(fileToken, owner);
 			registerFileHandleTransfer((file: Dynamic, validate: boolean) => {
 				if (!branded(file)) return undefined;
 				if (validate && (file.#closing || file.#pending || file.#streams || file.#locked)) return false;
 				return file.#owner;
 			}, restore);
-			return (fd) => restore(ownFile(fd));
+			return restore;
 		};
-		borrowFile = (file, op, fn, ...args) => {
-			if (!branded(file)) return Promise.reject(codedError("ERR_INTERNAL_ASSERTION", "handle must be an instance of FileHandle"));
-			return file.#use(op, fn, ...args);
+		borrowFile = async (file, op, fn, ...args) => {
+			if (!branded(file)) throw codedError("ERR_INTERNAL_ASSERTION", "handle must be an instance of FileHandle");
+			file.#check(op);
+			file.#pending++;
+			try { return await fn(file.#owner, ...args); }
+			finally { if (--file.#pending === 0) file.#drain?.(); }
 		};
 		reserveStream = (file) => {
 			const fd = file.#check("open");
@@ -111,12 +115,6 @@ export class FileHandle extends EventEmitter {
 			throw error;
 		}
 		return fd;
-	}
-	async #use<T>(name: string, fn: (fd: number, ...args: Dynamic[]) => Promise<T>, ...args: Dynamic[]): Promise<T> {
-		const fd = this.#check(name);
-		this.#pending++;
-		try { return await fn(fd, ...args); }
-		finally { if (--this.#pending === 0) this.#drain?.(); }
 	}
 	async #closeFd(): Promise<void> {
 		if (this.#pending) {
@@ -137,7 +135,9 @@ export class FileHandle extends EventEmitter {
 	#closeSync(): void {
 		if (this.#closing || fileFd(this.#owner) < 0) return;
 		if (this.#pending) { void this.close(); return; }
-		try { fileMethods.closeSync(releaseFile(this.#owner)); } finally { this.emit("close"); }
+		try { closeFileSync(this.#owner); }
+		catch (error) { uvException(error, "close"); }
+		finally { this.emit("close"); }
 	}
 	[Symbol.asyncDispose](): Promise<void> { return this.close(); }
 

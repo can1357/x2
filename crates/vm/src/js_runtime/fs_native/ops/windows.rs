@@ -166,7 +166,7 @@ unsafe extern "C" {
 pub(super) fn execute(request: Request) -> io::Result<Output> {
     let unit = |()| Output::Unit;
     match request {
-        Request::Open { path, flags, mode } => open(&wide(&path), flags, mode).map(|fd| Output::Fd(Descriptor(fd))),
+        Request::Open { path, flags, mode, handle } => open(&wide(&path), flags, mode).map(|fd| Output::Fd { fd: Descriptor(fd), handle }),
         Request::DescriptorOp(op) => op.execute(),
         Request::Close(fd) => crt(
             // SAFETY: closing a CRT descriptor number has no memory-safety preconditions.

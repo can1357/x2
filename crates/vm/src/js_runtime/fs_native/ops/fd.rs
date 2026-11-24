@@ -26,9 +26,8 @@ enum Kind {
     Times(f64, f64),
 }
 
-pub(super) fn parse(rt: &mut Rt, op: &str, args: &[Value]) -> PyResult<Operation> {
+pub(super) fn parse(rt: &mut Rt, op: &str, fd: c_int, args: &[Value]) -> PyResult<Operation> {
     let at = |i| arg(args, i);
-    let fd = int32_arg(rt, at(1), "fd")?;
     let int = |rt: &mut Rt, i| {
         let value = at(i);
         integer(value).or_else(|| {

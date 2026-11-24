@@ -275,7 +275,7 @@ Node-API works.
 | Namespace | Bun runtime paths | omp items | omp refs | Tests | x2 today |
 |---|---|---|---|---|---|
 | `node:fs` | 674 | 117 | 7,399 | 26 / 340 | partial (ADR 0183: async completion) |
-| `node:fs/promises` | 213 | 47 | 6,921 | 26 / 34 | 213/213 runtime paths on Darwin; worker transfer and upstream test gaps remain (ADR 0183) |
+| `node:fs/promises` | 213 | 47 | 6,921 | 26 / 34 | 213/213 runtime paths on Darwin; `cargo x bun-compat node:fs/promises` runs the 46 pinned filesystem cases (ADR 0183) |
 | `node:stream` + `promises` + `web` + `consumers` | 721 + 5 + 171 + 13 | 30 | 372 | 3 / 234 | — |
 | `node:zlib` | 657 | 20 | 82 | 9 / 62 | partial |
 | `node:readline` + `readline/promises` | 118 + 48 | 17 | 118 | 7 / 22 | — |

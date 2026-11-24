@@ -23,12 +23,12 @@ import { dirname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { AbortError, codedError, invalidArgType, methodNotImplemented, uvException } from "internal:errors";
-import { realpathSync as canonicalPath, submit } from "internal:fs";
+import { fileFd, realpathSync as canonicalPath, submit } from "internal:fs";
 import { lengthOf, modeOf, ownerId, timestampOf } from "internal:fs/metadata";
 import { createTraversal, Dir } from "internal:fs/traversal";
 import { watchPath } from "internal:fs/watch";
 import * as fdOps from "internal:fs/fd";
-import { bindFileMethods, FileHandle } from "internal:fs/file-handle";
+import { bindFileMethods, FileHandle, type FileOwner } from "internal:fs/file-handle";
 import { streamClasses } from "internal:fs/file-stream";
 import { nextTick } from "internal:loop";
 import { inspect } from "internal:util/inspect";
@@ -38,6 +38,7 @@ import { validateAbortSignal, validateBoolean, validateFunction, validateInt32, 
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
 type Dynamic = any;
 type PathLike = string | Uint8Array | URL;
+type Descriptor = number | FileOwner;
 
 const S_IFMT = 0o170000;
 const S_IFREG = 0o100000;
@@ -822,25 +823,25 @@ async function withFile<T>(path: string, flags: number, mode: number, use: (fd: 
 	return result;
 }
 
-/** Reads `fd` to its end as Python `bytes`. */
-function readFd(fd: number): Promise<Dynamic> {
-	return submit("readAll", fd).catch((e: unknown) => uvException(e, "read"));
+/** Keep a handle's native owner in the submitted request, not just its reusable fd number. */
+function isDescriptor(file: PathLike | Descriptor): file is Descriptor {
+	return typeof file === "number" || (file != null && typeof file === "object" && fileFd(file) !== undefined);
 }
 
 function checkAborted(signal?: AbortSignal): void {
 	if (signal?.aborted) throw new AbortError(undefined, { cause: signal.reason });
 }
 
-function readFileAsync(file: PathLike | number, options?: Dynamic): Promise<Dynamic> {
+function readFileAsync(file: PathLike | Descriptor, options?: Dynamic): Promise<Dynamic> {
 	const { encoding, flag, signal } = readFileOptions(options);
 	validateAbortSignal(signal, "options.signal");
 	checkAborted(signal);
-	const read = (fd: number) => {
+	const read = (fd: Descriptor) => {
 		checkAborted(signal);
-		return readFd(fd);
+		return submit("readAll", fd).catch((e: unknown) => uvException(e, "read"));
 	};
 	if (typeof file === "number") validateFd(file);
-	const pending = typeof file === "number" ? read(file) : withFile(toPath(file), flagsOf(flag, "r"), 0o666, read);
+	const pending = isDescriptor(file) ? read(file) : withFile(toPath(file), flagsOf(flag, "r"), 0o666, read);
 	return pending.then((bytes: Dynamic) => {
 		checkAborted(signal);
 		return decode(bytes, encoding);
@@ -853,7 +854,7 @@ function writeFileAsync(file: PathLike | number, data: Dynamic, options?: Dynami
 }
 
 /** Promise writes consume iterable chunks on demand, keeping the descriptor until the last syscall settles. */
-function writeFileDataAsync(file: PathLike | number, data: Dynamic, options?: Dynamic, fallback: "w" | "a" = "w"): Promise<void> {
+function writeFileDataAsync(file: PathLike | Descriptor, data: Dynamic, options?: Dynamic, fallback: "w" | "a" = "w"): Promise<void> {
 	const { encoding, flag, mode, signal, flush } = optionsOf(options, { encoding: "utf8", flag: fallback, mode: 0o666, flush: false });
 	validateAbortSignal(signal, "options.signal");
 	checkAborted(signal);
@@ -862,7 +863,7 @@ function writeFileDataAsync(file: PathLike | number, data: Dynamic, options?: Dy
 	const iterable = typeof data !== "string" && !ArrayBuffer.isView(data)
 		&& (typeof data?.[Symbol.asyncIterator] === "function" || typeof data?.[Symbol.iterator] === "function");
 	const bytes = iterable ? undefined : bytesOf(data, encoding);
-	const write = async (fd: number): Promise<void> => {
+	const write = async (fd: Descriptor): Promise<void> => {
 		const send = (chunk: Uint8Array) => submit("writeAll", fd, chunk).catch((e: unknown) => uvException(e, "write"));
 		checkAborted(signal);
 		if (bytes !== undefined) {
@@ -876,9 +877,10 @@ function writeFileDataAsync(file: PathLike | number, data: Dynamic, options?: Dy
 		checkAborted(signal);
 		if (flush) await submit("fsync", fd).catch((e: unknown) => uvException(e, "fsync"));
 	};
-	if (typeof file !== "number") return withFile(toPath(file), flagsOf(flag, fallback), modeOf(mode ?? 0o666) & 0o7777, write);
-	validateFd(file);
-	flushStdio(file);
+	if (!isDescriptor(file)) return withFile(toPath(file), flagsOf(flag, fallback), modeOf(mode ?? 0o666) & 0o7777, write);
+	const fd = typeof file === "number" ? file : fileFd(file);
+	validateFd(fd);
+	flushStdio(fd);
 	return write(file);
 }
 
@@ -939,8 +941,8 @@ function lstatAsync(path: PathLike, options?: Dynamic): Promise<Stats | BigIntSt
 	return statFile(toPath(path), false, options);
 }
 
-function fstatAsync(fd: number, options?: Dynamic): Promise<Stats | BigIntStats> {
-	validateFd(fd);
+function fstatAsync(fd: Descriptor, options?: Dynamic): Promise<Stats | BigIntStats> {
+	validateFd(typeof fd === "number" ? fd : fileFd(fd));
 	const bigint = statBigInt(options);
 	return submit("stat", fd, true).then(
 		(st: Dynamic) => bigint ? new BigIntStats(st) : new Stats(st),
@@ -1085,9 +1087,19 @@ function accessAsync(path: PathLike, mode = F_OK): Promise<void> {
 	return submit("access", file, mode).catch((e: unknown) => uvException(e, "access", file));
 }
 
-function openAsync(path: PathLike, flags?: Dynamic, mode: number | string = 0o666): Promise<number> {
+interface OpenResult {
+	open: number;
+	openHandle: FileOwner;
+}
+
+/** Materialize a raw descriptor for fs.open, or an owning cell for fs.promises.open. */
+function openDescriptor<K extends keyof OpenResult>(operation: K, path: PathLike, flags: Dynamic, mode: number | string): Promise<OpenResult[K]> {
 	const file = toPath(path);
-	return submit("open", file, flagsOf(flags, "r"), modeOf(mode ?? 0o666) & 0o7777).catch((e: unknown) => uvException(e, "open", file));
+	return submit(operation, file, flagsOf(flags, "r"), modeOf(mode ?? 0o666) & 0o7777).catch((e: unknown) => uvException(e, "open", file));
+}
+
+function openAsync(path: PathLike, flags?: Dynamic, mode: number | string = 0o666): Promise<number> {
+	return openDescriptor("open", path, flags, mode);
 }
 
 function closeAsync(fd: number): Promise<void> {
@@ -1181,11 +1193,11 @@ Object.defineProperty(read, Symbol.for("nodejs.util.promisify.custom"), {value: 
 
 const makeFileHandle = bindFileMethods({
 	readFile: readFileAsync, writeFile: writeFileDataAsync, stat: fstatAsync,
-	readSync, writeSync, closeSync, createReadStream, createWriteStream,
+	readSync, writeSync, createReadStream, createWriteStream,
 });
 
 async function openHandle(path: PathLike, flags?: Dynamic, mode: string | number = 0o666): Promise<FileHandle> {
-	return makeFileHandle(await openAsync(path, flags, mode));
+	return makeFileHandle(await openDescriptor("openHandle", path, flags, mode));
 }
 
 function readFilePromise(file: FileHandle | PathLike | number, options?: Dynamic): Promise<Dynamic> {

@@ -7,8 +7,10 @@
 //! subclass) that the TypeScript side hands to `uvException`.
 //!
 //! Descriptor ownership follows Node: `open`'s new descriptor is a [`Descriptor`] until it is
-//! materialized, so a dropped (cancelled or failed) result closes it; `close` takes its
-//! descriptor; `readAll`, `writeAll` and `stat` only borrow theirs. Every descriptor an
+//! materialized, so a dropped (cancelled or failed) result closes it. A FileHandle open keeps
+//! that ownership in an opaque cell; its submissions carry an `Arc` lease until their last
+//! syscall, even if the VM is destroyed first. Raw fd submissions borrow the caller's number
+//! without creating a lease. `close` takes its descriptor in either form. Every descriptor an
 //! operation opens for itself (`rmtree`'s directories, `copyFile`'s files) is owned and closed
 //! on every path.
 //!
@@ -27,6 +29,7 @@
 
 use std::ffi::CString;
 use std::io;
+use std::sync::Arc;
 
 use abi::Value;
 use libc::c_int;
@@ -46,7 +49,7 @@ pub(super) enum Request {
     /// A path-based link, metadata or truncation operation.
     PathOp(paths::PathOp),
     /// `open(path, flags, mode)`: a new descriptor.
-    Open { path: CString, flags: c_int, mode: c_int },
+    Open { path: CString, flags: c_int, mode: c_int, handle: bool },
     /// A borrowed descriptor operation; owned input outlives the submitting VM turn.
     DescriptorOp(fd::Operation),
     /// `close(fd)`: closes (and so takes) the descriptor.
@@ -92,7 +95,7 @@ pub(super) enum Output {
     /// One read: a Uint8Array that takes ownership of the worker's allocation.
     Chunk(Vec<u8>),
     /// `open`'s descriptor, closed if the output is dropped before [`materialize`].
-    Fd(Descriptor),
+    Fd { fd: Descriptor, handle: bool },
     /// `copyBytes`'s transferred byte count.
     Count(usize),
     /// `readAll`'s bytes.
@@ -155,27 +158,32 @@ pub(super) struct Stat {
 /// # Errors
 /// A JS `TypeError` for an unknown operation or an argument of the wrong type; `ValueError`
 /// for a path with an embedded NUL; encoding errors.
-pub(super) fn parse(rt: &mut Rt, args: &[Value]) -> PyResult<Request> {
+pub(super) fn parse(rt: &mut Rt, args: &[Value]) -> PyResult<(Request, Option<Arc<Descriptor>>)> {
     let Some(op) = Gc::<Str>::downcast(arg(args, 0)) else {
         return Err(type_error(rt, "internal:fs operation must be a string"));
     };
     let op = rust_text(op);
-    let at = |index| arg(args, index);
-    Ok(match op.as_str() {
-        "open" => Request::Open {
+    let target = arg(args, 1);
+    let owner = objects::native::get::<super::handle::Owner>(&target);
+    let lease = if op == "close" { None } else { owner.map(|owner| owner.lease(rt)).transpose()? };
+    let target = lease.as_ref().map_or(target, |fd| crate::js_runtime::int_value(i64::from(fd.0)));
+    let at = |i| if i == 1 { target } else { arg(args, i) };
+    let request = match op.as_str() {
+        "open" | "openHandle" => Request::Open {
+            handle: op == "openHandle",
             path: path_arg(rt, at(1))?,
             flags: int32_arg(rt, at(2), "flags")?,
             mode: int32_arg(rt, at(3), "mode")?,
         },
         "fdRead" | "fdWrite" | "fdWritev" | "fsync" | "fdatasync" | "ftruncate" | "fchmod" | "fchown" | "futimes" => {
-            Request::DescriptorOp(fd::parse(rt, &op, args)?)
+            let fd = int32_arg(rt, target, "fd")?;
+            Request::DescriptorOp(fd::parse(rt, &op, fd, args)?)
         }
         "close" => {
-            let item = at(1);
-            let fd = if let Some(owner) = objects::native::get::<super::handle::Owner>(&item) {
-                owner.take().ok_or_else(|| type_error(rt, "FileHandle is detached"))?
+            let fd = if let Some(owner) = owner {
+                owner.close(rt)?
             } else {
-                Descriptor(int32_arg(rt, item, "fd")?)
+                Descriptor(int32_arg(rt, target, "fd")?)
             };
             Request::Close(fd)
         }
@@ -229,7 +237,8 @@ pub(super) fn parse(rt: &mut Rt, args: &[Value]) -> PyResult<Request> {
             mode: int32_arg(rt, at(2), "mode")?,
         },
         _ => return Err(type_error(rt, format_args!("unknown internal:fs operation '{op}'"))),
-    })
+    };
+    Ok((request, lease))
 }
 
 /// The JS/Python value of a finished operation: `undefined`, the descriptor number, Python
@@ -243,7 +252,8 @@ pub(super) fn materialize(rt: &mut Rt, out: Output) -> PyResult<Value> {
     match out {
         Output::Unit => Ok(Value::UNDEFINED),
         Output::Chunk(bytes) => crate::js_runtime::buffers::uint8_from_vec(rt, bytes),
-        Output::Fd(fd) => Ok(Value::int(i64::from(fd.into_raw())).expect("a descriptor is a small int")),
+        Output::Fd { fd, handle: false } => Ok(Value::int(i64::from(fd.into_raw())).expect("a descriptor is a small int")),
+        Output::Fd { fd, handle: true } => super::handle::Owner::new_value(rt, Arc::new(fd)),
         Output::Count(count) => int::from_i128(rt, count as i128),
         Output::Bytes(data) => bytes::from_bytes(rt, &data),
         Output::Stat(st) => stat_object(rt, &st),
@@ -325,7 +335,7 @@ fn integer(value: Value) -> Option<i64> {
     int::to_i64(value)
 }
 
-pub(super) fn int32_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<c_int> {
+fn int32_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<c_int> {
     match integer(value).and_then(|number| c_int::try_from(number).ok()) {
         Some(number) => Ok(number),
         None => Err(type_error(rt, format_args!("internal:fs: {what} must be an int32"))),
@@ -545,8 +555,8 @@ mod unix {
     pub(super) fn execute(request: Request) -> io::Result<Output> {
         let unit = |()| Output::Unit;
         match request {
-            Request::Open { path, flags, mode } => {
-                open_at(libc::AT_FDCWD, &path, flags, mode).map(|fd| Output::Fd(Descriptor(fd.into_raw_fd())))
+            Request::Open { path, flags, mode, handle } => {
+                open_at(libc::AT_FDCWD, &path, flags, mode).map(|fd| Output::Fd { fd: Descriptor(fd.into_raw_fd()), handle })
             }
             Request::Close(fd) => close_raw(fd.into_raw()).map(unit),
             Request::DescriptorOp(op) => op.execute(),

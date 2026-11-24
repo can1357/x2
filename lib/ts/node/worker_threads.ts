@@ -203,9 +203,15 @@ class Relay {
 		this.read = ends[0];
 		this.write = ends[1];
 		this.stream = stream;
-		io.setNonblocking(this.read, true);
-		this.token = io.watch(this.read, READABLE, () => this.drain());
-		io.setRef(this.token, false);
+		try {
+			io.setNonblocking(this.read, true);
+			this.token = io.watch(this.read, READABLE, () => this.drain());
+			io.setRef(this.token, false);
+		} catch (error) {
+			if (this.token !== undefined) io.unwatch(this.token);
+			io.close(this.write); io.close(this.read);
+			throw error;
+		}
 	}
 
 	/** Copies what the worker wrote so far. */
@@ -316,18 +322,28 @@ export class Worker extends EventEmitter {
 		this.resourceLimits = { ...(options.resourceLimits ?? {}) };
 		const m = pack(init, options.transferList);
 		const [id, threadId, handle] = natives.open(path, argv, m.bytes, m.shared, m.transfer, m.handles, m.files);
-		detached(m.ports);
-		this.#id = id;
-		this.threadId = threadId;
-		this.#endpoint = new Endpoint(handle, (entry) => this.#receive(entry));
-		this.#endpoint.started = true;
-		this.#endpoint.referenced = true;
-		this.#endpoint.listen();
-		this.#stdout = new Relay("stdout");
-		this.#stderr = new Relay("stderr");
-		const out = this.#stdout.write;
-		const err = this.#stderr.write;
-		start_new_thread(() => runWorker(id, out, err), builtins.tuple([]));
+		try {
+			detached(m.ports);
+			this.#id = id;
+			this.threadId = threadId;
+			this.#endpoint = new Endpoint(handle, (entry) => this.#receive(entry));
+			this.#endpoint.started = true;
+			this.#endpoint.referenced = true;
+			this.#endpoint.listen();
+			this.#stdout = new Relay("stdout");
+			this.#stderr = new Relay("stderr");
+			const out = this.#stdout.write;
+			const err = this.#stderr.write;
+			start_new_thread(() => runWorker(id, out, err), builtins.tuple([]));
+		} catch (error) {
+			// No worker thread can finish this channel. Release its INIT packet (and any
+			// descriptors it owns) along with the parent's not-yet-handed-off relay pipes.
+			natives.close(handle);
+			natives.finish(id, null);
+			if (this.#stdout) { io.close(this.#stdout.write); this.#stdout.close(); }
+			if (this.#stderr) { io.close(this.#stderr.write); this.#stderr.close(); }
+			throw error;
+		}
 	}
 
 	#receive(entry: Entry): void {

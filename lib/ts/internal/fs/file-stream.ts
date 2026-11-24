@@ -6,7 +6,7 @@ import { Buffer } from "node:buffer";
 import { codedError, invalidArgType } from "internal:errors";
 import { nextTick } from "internal:loop";
 import { validateBoolean, validateFunction, validateInteger, validateInt32, validateObject } from "internal:validators";
-import { FileHandle, borrowFile, reserveStream, releaseStream, writeFully, writeVectorFully } from "internal:fs/file-handle";
+import { FileHandle, type FileOwner, borrowFile, reserveStream, releaseStream, writeFully, writeVectorFully } from "internal:fs/file-handle";
 import * as io from "internal:fs/fd";
 
 // biome-ignore lint/suspicious/noExplicitAny: public stream options and callback filesystem overrides
@@ -74,7 +74,7 @@ class StreamFile {
 		} catch (e) { done(e); return; }
 		done(); stream.emit("open", stream.fd); stream.emit("ready");
 	}
-	async #use<T>(op: string, fn: (fd: number, ...args: Dynamic[]) => Promise<T>, ...args: Dynamic[]): Promise<T> {
+	async #use<T>(op: string, fn: (fd: number | FileOwner, ...args: Dynamic[]) => Promise<T>, ...args: Dynamic[]): Promise<T> {
 		const pending = this.#handle ? borrowFile(this.#handle, op, fn, ...args) : fn(this.#stream.fd, ...args);
 		this.#pending = pending;
 		try { return await pending; } finally { this.#pending = undefined; }

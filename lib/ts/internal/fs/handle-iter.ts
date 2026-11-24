@@ -38,31 +38,58 @@ function bytes(chunk: Dynamic): Uint8Array {
 export function pullSource(handle: Endpoint, args: Dynamic[], sync: boolean): Dynamic {
 	const {transforms, options = {}} = parsePullArgs(args);
 	const {autoClose, start, limit, chunkSize} = settings(options);
-	const signal = options.signal;
+	const signal = sync ? undefined : options.signal;
 	if (signal !== undefined) validateAbortSignal(signal, "options.signal");
-	// A pre-aborted source rejects its first next() without locking the handle.
-	const locked = !signal?.aborted;
-	if (locked) handle.lock();
+	handle.lock();
+	// The pipeline doesn't enter its source on pre-abort. Don't leave the handle locked
+	// or lose autoClose (a generator's finally doesn't run on return before first next).
+	if (signal?.aborted) {
+		handle.unlock();
+		let stopped = false;
+		async function stop() {
+			if (!stopped) { stopped = true; if (autoClose) await handle.close(); }
+			return {done: true, value: undefined};
+		}
+		return {
+			[Symbol.asyncIterator]() { return this; },
+			async next() {
+				if (stopped) return {done: true, value: undefined};
+				await stop();
+				throw signal.reason ?? new DOMException("The operation was aborted", "AbortError");
+			},
+			return: stop,
+		};
+	}
 	let pos = start, remaining = limit;
 	function advanced(n: number): void {
 		if (pos >= 0) pos += n;
 		if (remaining >= 0) remaining -= n;
 	}
 	if (sync) {
-		function* source(): Generator<Uint8Array[]> {
-			try {
-				while (remaining !== 0) {
-					signal?.throwIfAborted();
+		let done = false;
+		function stop() {
+			if (!done) { done = true; handle.unlock(); if (autoClose) handle.closeSync(); }
+			return {done: true, value: undefined};
+		}
+		const source = {
+			[Symbol.iterator]() { return this; },
+			next() {
+				if (done || remaining === 0) return stop();
+				try {
 					const n = remaining < 0 ? chunkSize : Math.min(chunkSize, remaining);
 					const buf = Buffer.allocUnsafe(n);
 					const count = handle.readSync(buf, pos);
-					if (!count) return;
+					if (!count) return stop();
 					advanced(count);
-					yield [count === n ? buf : buf.subarray(0, count)];
+					return {done: false, value: [count === n ? buf : buf.subarray(0, count)]};
+				} catch (error) {
+					stop();
+					throw error;
 				}
-			} finally { if (locked) handle.unlock(); if (autoClose) handle.closeSync(); }
-		}
-		return transforms.length ? pullSync(source(), ...transforms) : source();
+			},
+			return: stop,
+		};
+		return transforms.length ? pullSync(source, ...transforms) : source;
 	}
 	async function* source(): AsyncGenerator<Uint8Array[]> {
 		try {
@@ -74,7 +101,7 @@ export function pullSource(handle: Endpoint, args: Dynamic[], sync: boolean): Dy
 				advanced(chunk.byteLength);
 				yield [Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)];
 			}
-		} finally { if (locked) handle.unlock(); if (autoClose) await handle.close(); }
+		} finally { handle.unlock(); if (autoClose) await handle.close(); }
 	}
 	return transforms.length ? pull(source(), ...transforms, options) : source();
 }
@@ -99,7 +126,7 @@ export function makeWriter(handle: Endpoint, options: Dynamic): Dynamic {
 	}
 	async function write(data: Dynamic, vector: boolean, opts: Dynamic): Promise<void> {
 		if (error) throw error;
-		if (closed) throw codedError("ERR_INVALID_STATE", "Invalid state: The writer is closed");
+		if (closed) throw codedError("ERR_INVALID_STATE", "Invalid state: The writer is closed", TypeError);
 		const signal = signalOf(opts);
 		const buffers = chunks(data, vector);
 		let size = 0; for (const buf of buffers) size += buf.byteLength;

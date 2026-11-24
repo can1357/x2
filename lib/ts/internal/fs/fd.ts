@@ -1,16 +1,22 @@
 // Bun's numeric-descriptor promise APIs. A worker owns all syscall buffers; read completions
 // scatter their initialized bytes back into the caller's views, never a stale VM pointer.
 import { Buffer } from "node:buffer";
-import { submit } from "internal:fs";
+import { fileFd, submit } from "internal:fs";
+import type { FileOwner } from "internal:fs/file-handle";
 import { invalidArgType, outOfRange, uvException } from "internal:errors";
 import { validateArray, validateInt32, validateInteger, validateObject } from "internal:validators";
 import { lengthOf, modeOf, ownerId, timestampOf } from "internal:fs/metadata";
 
 // biome-ignore lint/suspicious/noExplicitAny: JS fs overloads and Python OSError boundary
 type Dynamic = any;
+type Descriptor = number | FileOwner;
 
-function run(op: string, syscall: string, fd: number, ...args: Dynamic[]): Promise<Dynamic> {
-	validateInt32(fd, "fd", 0);
+function validateFd(fd: Descriptor): void {
+	validateInt32(typeof fd === "number" ? fd : (fileFd(fd) ?? fd), "fd", 0);
+}
+
+function run(op: string, syscall: string, fd: Descriptor, ...args: Dynamic[]): Promise<Dynamic> {
+	validateFd(fd);
 	return submit(op, fd, ...args).catch((error: unknown) => uvException(error, syscall));
 }
 
@@ -36,12 +42,12 @@ function range(size: number, offset: number, length: number): void {
 }
 
 /** Used by streams which can take ownership of the read rather than supply a view. */
-export function chunk(fd: number, length: number, position: number | bigint): Promise<Uint8Array> {
+export function chunk(fd: Descriptor, length: number, position: number | bigint): Promise<Uint8Array> {
 	return run("fdRead", "read", fd, length, position);
 }
 
-function readInto(fd: number, buffer: Dynamic, offset = 0, length?: number, position?: Dynamic): Promise<number> {
-	validateInt32(fd, "fd", 0);
+function readInto(fd: Descriptor, buffer: Dynamic, offset = 0, length?: number, position?: Dynamic): Promise<number> {
+	validateFd(fd);
 	const target = view(buffer);
 	offset ??= 0;
 	length ??= target.byteLength - offset;
@@ -51,12 +57,12 @@ function readInto(fd: number, buffer: Dynamic, offset = 0, length?: number, posi
 	return chunk(fd, length, pos).then((bytes) => { target.set(bytes, offset); return bytes.byteLength; });
 }
 
-export async function read(fd: number, buffer: Dynamic, offset?: number, length?: number, position?: Dynamic): Promise<number> {
+export async function read(fd: Descriptor, buffer: Dynamic, offset?: number, length?: number, position?: Dynamic): Promise<number> {
 	return readInto(fd, buffer, offset, length, position);
 }
 
 /** Node's read overloads, used by FileHandle and by the public multiple-result callback. */
-export function readResult(fd: number, buffer?: Dynamic, offset?: Dynamic, length?: number, position?: Dynamic): Promise<Dynamic> {
+export function readResult(fd: Descriptor, buffer?: Dynamic, offset?: Dynamic, length?: number, position?: Dynamic): Promise<Dynamic> {
 	if (!ArrayBuffer.isView(buffer)) {
 		if (buffer != null) validateObject(buffer, "options");
 		const opts = buffer;
@@ -68,8 +74,8 @@ export function readResult(fd: number, buffer?: Dynamic, offset?: Dynamic, lengt
 	return readInto(fd, buffer, offset, length, position).then((bytesRead) => ({buffer, bytesRead}));
 }
 
-export async function write(fd: number, buffer: Dynamic, offset?: Dynamic, length?: Dynamic, position?: Dynamic): Promise<number> {
-	validateInt32(fd, "fd", 0);
+export async function write(fd: Descriptor, buffer: Dynamic, offset?: Dynamic, length?: Dynamic, position?: Dynamic): Promise<number> {
+	validateFd(fd);
 	let bytes: Uint8Array;
 	if (typeof buffer === "string") {
 		bytes = Buffer.from(buffer, typeof length === "string" ? length : "utf8");
@@ -97,8 +103,8 @@ function vectorLength(buffers: Dynamic[]): number {
 	return size;
 }
 
-export async function readv(fd: number, buffers: Dynamic[], position?: Dynamic): Promise<{bytesRead: number; buffers: Dynamic[]}> {
-	validateInt32(fd, "fd", 0);
+export async function readv(fd: Descriptor, buffers: Dynamic[], position?: Dynamic): Promise<{bytesRead: number; buffers: Dynamic[]}> {
+	validateFd(fd);
 	const length = vectorLength(buffers);
 	const pos = at(position);
 	if (length === 0) return {bytesRead: 0, buffers};
@@ -115,17 +121,17 @@ export async function readv(fd: number, buffers: Dynamic[], position?: Dynamic):
 	return {bytesRead: bytes.byteLength, buffers};
 }
 
-export async function writev(fd: number, buffers: Dynamic[], position?: Dynamic): Promise<{bytesWritten: number; buffers: Dynamic[]}> {
-	validateInt32(fd, "fd", 0);
+export async function writev(fd: Descriptor, buffers: Dynamic[], position?: Dynamic): Promise<{bytesWritten: number; buffers: Dynamic[]}> {
+	validateFd(fd);
 	const length = vectorLength(buffers);
 	const pos = at(position);
 	const bytesWritten = length ? await run("fdWritev", "writev", fd, buffers, pos, length) : 0;
 	return {bytesWritten, buffers};
 }
 
-export async function fsync(fd: number): Promise<void> { return run("fsync", "fsync", fd); }
-export async function fdatasync(fd: number): Promise<void> { return run("fdatasync", "fdatasync", fd); }
-export async function ftruncate(fd: number, length = 0): Promise<void> { return run("ftruncate", "ftruncate", fd, lengthOf(length)); }
-export async function fchmod(fd: number, mode: string | number): Promise<void> { return run("fchmod", "fchmod", fd, modeOf(mode)); }
-export async function fchown(fd: number, uid: number, gid: number): Promise<void> { return run("fchown", "fchown", fd, ownerId(uid, "uid"), ownerId(gid, "gid")); }
-export async function futimes(fd: number, atime: Dynamic, mtime: Dynamic): Promise<void> { return run("futimes", "futimes", fd, timestampOf(atime, "atime"), timestampOf(mtime, "mtime")); }
+export async function fsync(fd: Descriptor): Promise<void> { return run("fsync", "fsync", fd); }
+export async function fdatasync(fd: Descriptor): Promise<void> { return run("fdatasync", "fdatasync", fd); }
+export async function ftruncate(fd: Descriptor, length = 0): Promise<void> { return run("ftruncate", "ftruncate", fd, lengthOf(length)); }
+export async function fchmod(fd: Descriptor, mode: string | number): Promise<void> { return run("fchmod", "fchmod", fd, modeOf(mode)); }
+export async function fchown(fd: Descriptor, uid: number, gid: number): Promise<void> { return run("fchown", "fchown", fd, ownerId(uid, "uid"), ownerId(gid, "gid")); }
+export async function futimes(fd: Descriptor, atime: Dynamic, mtime: Dynamic): Promise<void> { return run("futimes", "futimes", fd, timestampOf(atime, "atime"), timestampOf(mtime, "mtime")); }

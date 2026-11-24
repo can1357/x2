@@ -33,7 +33,7 @@ and `Atomics` that hold across threads (they assumed one agent per process).
    The receiver allocates fresh shells before connecting their fields to preserve cycles and
    aliases. Other values and transfer lists use `internal:serialize` bytes alongside the stores
    of the `SharedArrayBuffer`s they reach, the storage of transferred `ArrayBuffer`s, and any
-   transferred MessagePort endpoints. Both forms use the same queue and signal the same pipe;
+   transferred MessagePort endpoints and FileHandle descriptors. Both forms use the same queue and signal the same pipe;
    the receiver's reactor watches the read end. Each message arrives as a macrotask with a
    microtask checkpoint after it. The parent's watch is referenced until the worker's exit
    message (queued by the parent's thread once the subinterpreter is destroyed, after every
@@ -46,6 +46,8 @@ and `Atomics` that hold across threads (they assumed one agent per process).
    transferred endpoint, not an id from the wire. `structuredClone` uses the same move.
    Both listener delivery and `receiveMessageOnPort` take one entry at a time, so a transfer
    during a listener preserves the unread tail. Starting a paused watch re-arms its pipe.
+   A transferred file handle moves the open file description, including its offset. The packet
+   owns it until the receiver constructs a new handle; discarding the packet closes it.
 3. **Errors and exits go to the parent.** `internal:loop` gets a fatal hook: in TS-hosted mode,
    an error nothing handled (uncaught, an unhandled rejection, a throwing main) goes to the hook
    instead of `Uncaught …` on stderr, and the program still stops with exit code 1. The worker's

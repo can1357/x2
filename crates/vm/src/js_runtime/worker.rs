@@ -7,7 +7,7 @@
 //!
 //! Parent and worker talk through a [`Channel`]: per direction, a queue of interpreter-neutral
 //! [`Message`]s (direct snapshots of ordinary data, or `internal:serialize` bytes with the
-//! stores of shared buffers and the storage and endpoints of transferred buffers and ports) and a
+//! stores of shared buffers, moved buffer storage, port endpoints and owned file descriptors) and a
 //! non-blocking pipe whose read end the receiving JS host watches with its reactor (ADR 0185):
 //! a sender queues the message, then writes one byte, which wakes the receiver's loop wherever
 //! it waits. A referenced watch keeps the receiving loop alive (the parent's until the worker's
@@ -75,7 +75,7 @@ struct Packed {
     shared: Vec<Arc<SharedStore>>,
     moved: Vec<MovedBuffer>,
     ports: Vec<Port>,
-    files: Vec<Descriptor>,
+    files: Vec<Arc<Descriptor>>,
 }
 
 #[derive(Default)]
@@ -369,9 +369,13 @@ fn packed(rt: &mut Rt, args: &[Value], source: Value) -> PyResult<Packed> {
     let nfiles = files.map_or(0, list::len);
     objects::runtime::try_rooted(rt, nfiles, |rt, owners| {
         if let Some(files) = files {
-            check_distinct(rt, files)?;
+            let mut seen = HashSet::new();
             for i in 0..nfiles {
-                let owner = file_owner(rt, slot(files, i), true)?;
+                let file = list::item_at(files, i).ok_or_else(|| data_clone_error(rt, "Invalid FileHandle transfer list."))?;
+                let owner = file_owner(rt, file, true)?;
+                if nfiles > 1 && !seen.insert(owner.to_bits()) {
+                    return Err(data_clone_error(rt, "Transfer list contains a duplicate FileHandle."));
+                }
                 if native::get::<FileOwner>(&owner).is_none() {
                     return Err(data_clone_error(rt, "FileHandle is not transferable while in use."));
                 }
@@ -388,17 +392,18 @@ fn packed(rt: &mut Rt, args: &[Value], source: Value) -> PyResult<Packed> {
         }
         // All getters have run. Validate the entire batch before the first detached owner.
         for i in 0..nfiles {
-            if native::get::<FileOwner>(&owners[i]).expect("validated FileHandle").fd() < 0 {
-                return Err(data_clone_error(rt, "FileHandle is closed or detached."));
+            if !native::get::<FileOwner>(&owners[i]).expect("validated FileHandle").movable() {
+                return Err(data_clone_error(rt, "FileHandle is busy, closed or detached."));
             }
         }
-        unwatch_ports(rt, ports)?;
         msg.moved.reserve_exact(list::len(transfer));
+        msg.ports.reserve_exact(list::len(ports));
+        msg.files.reserve_exact(nfiles);
+        unwatch_ports(rt, ports)?;
         for i in 0..list::len(transfer) {
             msg.moved.push(buffers::move_array_buffer(rt, slot(transfer, i))?);
         }
         msg.ports.extend((0..list::len(ports)).map(|i| take_port(ports, i)));
-        msg.files.reserve_exact(nfiles);
         for i in 0..nfiles {
             msg.files.push(native::get::<FileOwner>(&owners[i]).expect("validated FileHandle").take().expect("live descriptor"));
         }
@@ -608,7 +613,7 @@ fn receive(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             let list = files.value(rt);
             list::append(rt, entry, list)?;
             for fd in msg.files {
-                let owner = FileOwner::new_value(rt, Some(fd))?;
+                let owner = FileOwner::new_value(rt, fd)?;
                 let file = restore_file(rt, owner)?;
                 list::append(rt, files, file)?;
             }
