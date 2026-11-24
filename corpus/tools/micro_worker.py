@@ -109,7 +109,7 @@ class WorkerError(Exception):
 
 
 class Worker:
-    """A persistent worker for one implementation and reference interpreter."""
+    """A session for one implementation; isolated samples never touch its shared process."""
 
     def __init__(self, impl: bench.Impl, program: Program, metric: str, *, js: str,
                  jitless: bool = False) -> None:
@@ -119,29 +119,7 @@ class Worker:
         self.js = js
         self.jitless = jitless
         self.resources = ExitStack()
-
-    def __enter__(self) -> "Worker":
-        try:
-            self.stdout = self.resources.enter_context(tempfile.TemporaryFile())
-            self.stderr = self.resources.enter_context(tempfile.TemporaryFile())
-            parent, child = socket.socketpair()
-            with child:
-                self.control = self.resources.enter_context(parent)
-                fd = child.fileno()
-                interpreter, extra_env = self.interpreter()
-                cmd = [*interpreter, str(fd), self.metric]
-                env = {**oracle.child_env(), **extra_env}
-                self.proc = subprocess.Popen(cmd, cwd=oracle.ROOT, env=env,
-                                             stdin=subprocess.DEVNULL, stdout=self.stdout, stderr=self.stderr,
-                                             pass_fds=(fd,), start_new_session=True)
-                self.resources.callback(self._stop)
-        except OSError as exc:
-            self.resources.close()
-            raise WorkerError("worker error", f"cannot start worker: {exc}") from exc
-        except BaseException:
-            self.resources.close()
-            raise
-        return self
+        self.shared: _Process | None = None
 
     def interpreter(self) -> tuple[list[str], dict[str, str]]:
         """The worker script under its interpreter, and the environment entries it adds: the ``js``
@@ -157,6 +135,54 @@ class Worker:
         if not self.jitless:
             return [executable, str(JS_CHILD)], {}
         return [executable, *runtime.jitless_args, str(JS_CHILD)], runtime.jitless_env
+
+    def __enter__(self) -> "Worker":
+        self.command, self.env = self.interpreter()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.resources.close()
+
+    def sample(self, program: Program, source: bytes, timeout: float) -> Sample:
+        """Start a new interpreter for each isolated check or timed run, outside the clocks."""
+        if program.fresh_worker:
+            with _Process(self.command, self.env, self.metric) as fresh:
+                return fresh.sample(program, source, timeout)
+        if self.shared is None:
+            self.shared = self.resources.enter_context(_Process(self.command, self.env, self.metric))
+        return self.shared.sample(program, source, timeout)
+
+
+class _Process:
+    """One live benchmark interpreter and its control and output descriptors."""
+
+    def __init__(self, command: list[str], env: dict[str, str], metric: str) -> None:
+        self.command = command
+        self.env = env
+        self.metric = metric
+        self.resources = ExitStack()
+
+    def __enter__(self) -> "_Process":
+        try:
+            self.stdout = self.resources.enter_context(tempfile.TemporaryFile())
+            self.stderr = self.resources.enter_context(tempfile.TemporaryFile())
+            parent, child = socket.socketpair()
+            with child:
+                self.control = self.resources.enter_context(parent)
+                fd = child.fileno()
+                cmd = [*self.command, str(fd), self.metric]
+                env = {**oracle.child_env(), **self.env}
+                self.proc = subprocess.Popen(cmd, cwd=oracle.ROOT, env=env,
+                                             stdin=subprocess.DEVNULL, stdout=self.stdout, stderr=self.stderr,
+                                             pass_fds=(fd,), start_new_session=True)
+                self.resources.callback(self._stop)
+        except OSError as exc:
+            self.resources.close()
+            raise WorkerError("worker error", f"cannot start worker: {exc}") from exc
+        except BaseException:
+            self.resources.close()
+            raise
+        return self
 
     def _stop(self) -> None:
         # A timed-out program can have children of its own holding open FDs or burning CPU.

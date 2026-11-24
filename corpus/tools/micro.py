@@ -38,8 +38,9 @@ those totals. The geometric mean compares execution alone. Both phases use elaps
 by ``--metric``. Neither clock includes interpreter startup or worker IPC.
 
 Every sample must succeed and print exactly the checking oracle's stdout. Workers persist across
-programs, so imports may already be warm. PLB's HTTP server runs in a forked child each time
-because its daemon thread keeps listening after execution returns.
+programs, so imports may already be warm. PLB's HTTP server is the exception: every runtime
+gets a fresh process for each check and sample. Prior samples cannot warm its modules or JIT,
+and Python server threads do not survive the sample.
 
 On a terminal the table fits its bars to the available width and follows the active program
 on short screens. The final table includes every program. Piped output prints results as
@@ -580,7 +581,8 @@ def measure_row(board: Board, row: Row, workers: dict[tuple[int, str], Worker | 
                 try:
                     got = worker.sample(program, source, timeout)
                 except (WorkerError, OSError):
-                    del workers[key]
+                    if not program.fresh_worker:
+                        del workers[key]
                     raise
             except (WorkerError, OSError) as error:
                 short = error.short if isinstance(error, WorkerError) else "worker"

@@ -107,12 +107,7 @@ def serve():
             source_size = int.from_bytes(read_exact(requests, 8), "big")
             source = read_exact(requests, source_size)
 
-            pid = os.fork() if metadata.get("fresh_worker", False) else None
-            if pid:
-                _, status = os.waitpid(pid, 0)
-                if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
-                    raise RuntimeError(f"benchmark worker failed with status {status}")
-                continue
+            isolated = metadata["fresh_worker"]
             try:
                 path = metadata["path"]
                 argv = [path, *metadata["args"]]
@@ -146,13 +141,11 @@ def serve():
                 replies.write(parse_ns.to_bytes(8, "big") + eval_ns.to_bytes(8, "big"))
                 replies.flush()
             except BaseException:
-                if pid == 0:
+                if isolated:
                     import traceback
                     traceback.print_exc(file=stdio[2])
                     os._exit(1)
                 raise
-            if pid == 0:
-                os._exit(0)
 
 
 if __name__ == "__main__":

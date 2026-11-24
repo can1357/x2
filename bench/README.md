@@ -101,10 +101,13 @@ How it measures:
    `compile(source, …, "exec")` and `exec(code, …)` separately (JavaScript: x2's `TsFileLoader`
    compiling the file, node's `vm.compileFunction`; node's run lasts until its event loop
    drains). **Frontend** measures parsing and bytecode compilation. x2 also decodes the source
-   bytes inside that interval and compiles nested functions eagerly. Node decodes before timing
-   and V8 can defer nested-function compilation until first call. **Eval** runs the compiled code in
+   bytes inside that interval; Node decodes before timing. Both can defer compilation of
+   eligible inner JavaScript functions until first call. **Eval** runs the compiled code in
    a fresh `__main__` namespace. The interpreter and imported modules stay warm across programs.
-   PLB's HTTP server runs in a forked child each time to stop the previous listener.
+   PLB's HTTP server is isolated: every check and sample starts a fresh process for each
+   implementation, including Node/Bun in both JIT modes. This excludes prior imports and JIT
+   warmup equally and stops any leftover server threads. Startup is outside both clocks;
+   this row measures cold HTTP execution, not warmed server throughput.
 3. Each program row shows its best **eval** time. The single **frontend** row sums each program's
    best parse+compile time per runtime. It updates as programs finish; `×` on that row compares
    the CPython total to the x2 total over the same programs. `N failed` instead of a total means
