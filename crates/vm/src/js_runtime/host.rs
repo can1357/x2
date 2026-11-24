@@ -2359,12 +2359,13 @@ fn create_readable_event_ops(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
     })
 }
 
-/// An own data listener shadows the prototype; only a miss needs the table's prototype.
+/// Probes the first bucket for an own string listener, then the full table if undecided.
+/// An own miss is final only for a null prototype; other tables can inherit a listener.
 fn event_property(rt: &mut Rt, events: Value, key: Value) -> PyResult<Value> {
     if key.is_str()
         && let Some(storage) = super::exact_property_dict(rt, events)
     {
-        match dict::lookup_fast(rt, storage, key) {
+        match dict::probe_first_str(rt, storage, key).or_else(|| dict::lookup_fast(rt, storage, key)) {
             Some(Some(handler)) => return Ok(handler),
             found if super::properties::prototype(rt, storage).is_some_and(Value::is_none) => {
                 return match found {
