@@ -496,6 +496,17 @@ static SPECIES_GET: MethodDef =
     MethodDef::method("get [Symbol.species]", NativeFn::Positional { min: 1, max: 1, f: species_get })
         .with_js_receiver();
 
+/// Only our own `get [Symbol.species]() { return this; }` is a side-effect-free
+/// species Get. Don't call an arbitrary getter just to decide whether to call
+/// the library algorithm, which would observe the property again.
+pub(super) fn intrinsic_species_getter(rt: &mut Rt, class: Gc<Type>) -> PyResult<bool> {
+    if !has_view(class) || class.ty() != rt.ty(BuiltinType::Type) { return Ok(false); }
+    let key = symbols::species(rt);
+    let prop = static_own(rt, class, key)?;
+    Ok(prop.is_some_and(|p| p.accessor() && descr::native_def(p.getter())
+        .is_some_and(|def| core::ptr::eq(def, &SPECIES_GET))))
+}
+
 /// `get [Symbol.species]() { return this; }`.
 fn species_get(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(args[0])

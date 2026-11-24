@@ -140,12 +140,35 @@ fn length_of_array_like(rt: &mut Rt, value: Value) -> PyResult<f64> {
 /// 2^53 − 1, the largest length of an array-like.
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
+/// Cache the `Array.prototype.constructor` layout and the version of its builtin
+/// constructor. No cached object references. An ordinary overwrite need not
+/// change the prototype keys, so always reload the constructor slot on a hit.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ArraySpeciesGuard {
+    keys: u32,
+    slot: u32,
+    class_version: u32,
+}
+
+fn cached_array_species(rt: &Rt, items: Gc<List>) -> bool {
+    if !items.value(rt).is_list() || list::js_properties(items).is_some() { return false; }
+    // SAFETY: JS builtins run on this VM thread; this read cannot re-enter it.
+    let vm = unsafe { VmThread::from_rt_ref(rt) };
+    let guard = vm.interpreter().js_array_species.get();
+    if guard.keys == 0 || vm.tracing_active() { return false; }
+    let Some(proto) = Gc::<Dict>::exact(vm.state(&JS_ARRAY_PROTO_KEY)) else { return false };
+    if proto.keys_version.get() != guard.keys { return false; }
+    // SAFETY: the live unique keys version identifies the exact prototype and slot.
+    let ctor = unsafe { dict::value_at(proto, guard.slot) };
+    Gc::<Type>::downcast(ctor).is_some_and(|ty| ty.version.get() == guard.class_version)
+}
+
 /// Whether `ArraySpeciesCreate(items, n)` is `ArrayCreate(n)`: `items` has no own
-/// `constructor`, the inherited one is `Array` (or, absent from `Array.prototype`, an
-/// `Object` without `@@species`), and `Array[Symbol.species]` is `Array` or absent. Only
-/// data properties are read; any accessor answers false, so the generic algorithm (which
-/// performs the observable reads) takes over.
+/// `constructor`, and the inherited one is absent or is `Array` with its intrinsic
+/// species getter. No guest getter runs during this proof: otherwise the generic
+/// algorithm owns the observable reads, including a custom species on `Object`.
 fn default_species(rt: &mut Rt, items: Gc<List>) -> PyResult<bool> {
+    if cached_array_species(rt, items) { return Ok(true); }
     // An instance of a class extending `Array`, or an array whose prototype was replaced,
     // finds its constructor on that prototype's chain.
     if array_props::array_prototype(rt, items)? != super::state_rt(rt, &JS_ARRAY_PROTO_KEY) {
@@ -156,26 +179,37 @@ fn default_species(rt: &mut Rt, items: Gc<List>) -> PyResult<bool> {
         return Ok(false);
     }
     let mut constructor = Value::UNDEFINED;
+    let mut own = None;
     for proto in [&JS_ARRAY_PROTO_KEY, &JS_OBJECT_PROTO_KEY] {
         let Some(storage) = Gc::<Dict>::downcast(super::state_rt(rt, proto)) else { return Ok(false) };
         match super::properties::own(rt, storage, key)? {
             Some(property) if property.accessor() => return Ok(false),
             Some(property) => {
                 constructor = property.value();
+                if core::ptr::eq(proto, &JS_ARRAY_PROTO_KEY) { own = Some(storage); }
                 break;
             }
             None => {}
         }
     }
-    if constructor.is_undefined() || super::globals::is_object_ctor(rt, constructor) {
+    if constructor.is_undefined() {
         return Ok(true);
     }
     if !super::globals::is_array_ctor(rt, constructor) {
         return Ok(false);
     }
-    let species = super::symbols::species(rt);
-    let created = get_prop(rt, constructor, species)?;
-    Ok(created.is_undefined() || created.is_none() || created == constructor)
+    let class = Gc::<Type>::downcast(constructor).expect("Array is a class");
+    if !super::class_prototype::intrinsic_species_getter(rt, class)? || vm_of(rt).tracing_active() {
+        return Ok(false);
+    }
+    if let Some(proto) = own
+        && let Some(slot) = dict::find_fast(rt, proto, key).flatten().and_then(|i| u32::try_from(i).ok())
+        && let keys @ 1.. = dict::keys_version(rt, proto)
+        && let class_version @ 1.. = class.version.get()
+    {
+        vm_of(rt).interpreter().js_array_species.set(ArraySpeciesGuard { keys, slot, class_version });
+    }
+    Ok(true)
 }
 
 /// [`default_species`] for the receiver `args[0]` of a method that creates its result with

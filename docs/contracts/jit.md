@@ -1659,6 +1659,13 @@ interpreter activation. Only coroutine instructions in the trace's own frame abo
 live sets, BASE, slot-map base and previous instruction. `th.depth` must equal the loop
 frame's plus the inline depth.
 
+The native array algorithms that create a result cache only the ordinary array
+species proof: an exact array without own property storage, the current
+`Array.prototype.constructor` slot (keys version plus live value), and the builtin
+constructor version under which its own species getter was intrinsic. A user accessor
+is never probed by calling it to decide which algorithm to use; the generic algorithm
+gets to observe it once.
+
 **Callback-taking builtins.** A large traversal with a direct JS callback can enter a
 private, self-hosted loop instead of calling a new VM driver for every element. Its native
 builtin still owns validation, iterator/species selection, and setup/writeback. Array

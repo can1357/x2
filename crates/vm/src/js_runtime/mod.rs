@@ -187,6 +187,7 @@ pub use control::{
     control_quick, default_array_iteration, finish_for_in, for_in_end, for_in_iterator,
     for_in_key_available, native_binding, next_for_in_key, plain_for_in_source, switch_lookup,
 };
+pub(crate) use protos::ArraySpeciesGuard;
 pub use protos::{
     has_affix as js_has_affix, ARRAY_ITER_INDEX, ARRAY_ITER_KIND, ARRAY_ITER_SOURCE, ARRAY_ITER_VALUES, array_iterator_type, repeat_text,
 };

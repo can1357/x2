@@ -22,6 +22,29 @@ t("generic entries", () => [...Array.prototype.entries.call({ length: 2, 0: "a",
 t("spreadable", () => [1].concat({ length: 2, 0: "a", 1: "b", [Symbol.isConcatSpreadable]: true }));
 t("not spreadable", () => { const a = [1, 2]; a[Symbol.isConcatSpreadable] = false; return [0].concat(a).length; });
 t("species", () => { const a = [1, 2]; a.constructor = { [Symbol.species]: function (n) { this.n = n; } }; return a.map((x) => x); });
+t("warm species replacement", () => {
+    const a = [1, 2], pick = () => a.filter(x => x === 2);
+    for (let i = 0; i < 40; ++i) pick();
+    let reads = 0;
+    const old = Object.getOwnPropertyDescriptor(Array, Symbol.species);
+    function Result(n) { this.initial = n; }
+    try {
+        Object.defineProperty(Array, Symbol.species, { configurable: true, get() { ++reads; return Result; } });
+        const custom = pick();
+        return [reads, custom instanceof Result, custom.initial, custom[0]];
+    } finally { Object.defineProperty(Array, Symbol.species, old); }
+});
+t("warm prototype constructor overwrite", () => {
+    const a = [3], pick = () => a.map(x => x + 1);
+    for (let i = 0; i < 40; ++i) pick();
+    const old = Array.prototype.constructor;
+    function Result(n) { this.initial = n; }
+    try {
+        Array.prototype.constructor = { [Symbol.species]: Result };
+        const custom = pick();
+        return [custom instanceof Result, custom.initial, custom[0]];
+    } finally { Array.prototype.constructor = old; }
+});
 t("groupBy", () => Object.groupBy([1, 2, 3], (x) => (x % 2 ? "odd" : "even")));
 t("groupBy proto", () => Object.getPrototypeOf(Object.groupBy([], (x) => x)));
 t("fromAsync type", () => typeof Array.fromAsync);
