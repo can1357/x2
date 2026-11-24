@@ -50,7 +50,7 @@ import * as loop from "internal:loop";
 import * as io from "internal:spawn";
 import * as natives from "internal:worker";
 import { codedError, invalidArgType } from "internal:errors";
-import { registerMessagePortTransfer } from "internal:clone";
+import { isFileHandle, registerMessagePortTransfer } from "internal:clone";
 import { deserialize, serialize } from "internal:serialize";
 import { EventTarget, MessageEvent, defineEventHandlers, eventTargetListeners, uncaughtErrorEvent } from "internal:event-target";
 import { EventEmitter } from "node:events";
@@ -77,8 +77,8 @@ const enqueueClose = queueMicrotask;
 const READABLE = 1;
 
 /** An already-cloned message or a wire entry: kind, bytes, shared/moved buffers, exit code, moved ports. */
-type Entry = [typeof MESSAGE, unknown] | [number, Uint8Array, Dynamic[], Dynamic[], number, Dynamic[]];
-type Packed = { bytes: Uint8Array; shared: Dynamic[]; transfer: ArrayBuffer[]; ports: MessagePort[]; handles: Dynamic[] };
+type Entry = [typeof MESSAGE, unknown] | [number, Uint8Array, Dynamic[], Dynamic[], number, Dynamic[], Dynamic[]?];
+type Packed = { bytes: Uint8Array; shared: Dynamic[]; transfer: ArrayBuffer[]; ports: MessagePort[]; handles: Dynamic[]; files?: Dynamic[] };
 
 let endpointOf: (value: unknown) => Endpoint | undefined;
 
@@ -93,6 +93,7 @@ function pack(value: unknown, transferList: Dynamic, source?: MessagePort): Pack
 	const transfer: ArrayBuffer[] = [];
 	const ports: MessagePort[] = [];
 	const handles: Dynamic[] = [];
+	let files: Dynamic[] | undefined;
 	if (transferList != null) {
 		if (typeof transferList !== "object" && typeof transferList !== "function") throw invalidArgType("transferList", "object", transferList);
 		const list = typeof transferList[Symbol.iterator] === "function" ? transferList : transferList.transfer;
@@ -107,13 +108,14 @@ function pack(value: unknown, transferList: Dynamic, source?: MessagePort): Pack
 					ports.push(item);
 					handles.push(endpoint.handle);
 				} else if (item instanceof ArrayBuffer) transfer.push(item);
+				else if (isFileHandle(item)) (files ??= []).push(item);
 				else throw new DOMException("Found invalid value in transferList.", "DataCloneError");
 			}
 		}
 	}
 	const shared: Dynamic[] = [];
-	const bytes = serialize(value, { shared, transfer, ports });
-	return { bytes, shared, transfer, ports, handles };
+	const bytes = serialize(value, { shared, transfer, ports, files });
+	return { bytes, shared, transfer, ports, handles, files };
 }
 
 /** The value an entry carries. */
@@ -121,7 +123,7 @@ function unpack(entry: Entry): unknown {
 	if (entry.length === 2) return entry[1];
 	const ports: MessagePort[] = [];
 	for (const handle of entry[5]) ports.push(new MessagePort(portToken, handle));
-	return deserialize(entry[1], { shared: entry[2], transfer: entry[3], ports });
+	return deserialize(entry[1], { shared: entry[2], transfer: entry[3], ports, files: entry[6] });
 }
 
 /** Listener and ref state belong to the wrapper; queued messages never leave the native
@@ -166,7 +168,7 @@ class Endpoint {
 	post(value: unknown, transferList: unknown, source?: MessagePort): void {
 		if (transferList == null && natives.tryPostData(this.handle, value)) return;
 		const m = pack(value, transferList, source);
-		natives.post(this.handle, m.bytes, m.shared, m.transfer, m.handles);
+		natives.post(this.handle, m.bytes, m.shared, m.transfer, m.handles, m.files);
 		detached(m.ports);
 	}
 
@@ -313,7 +315,7 @@ export class Worker extends EventEmitter {
 		const init = { workerData: options.workerData, env, environmentData };
 		this.resourceLimits = { ...(options.resourceLimits ?? {}) };
 		const m = pack(init, options.transferList);
-		const [id, threadId, handle] = natives.open(path, argv, m.bytes, m.shared, m.transfer, m.handles);
+		const [id, threadId, handle] = natives.open(path, argv, m.bytes, m.shared, m.transfer, m.handles, m.files);
 		detached(m.ports);
 		this.#id = id;
 		this.threadId = threadId;

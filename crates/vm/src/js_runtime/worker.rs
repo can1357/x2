@@ -40,7 +40,8 @@ use objects::string::Str;
 use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, intern, typeops};
 
 use super::buffers::{self, MovedBuffer, SharedStore};
-use super::structured_clone::data_clone_error;
+use super::fs_native::{Descriptor, handle::Owner as FileOwner};
+use super::structured_clone::{data_clone_error, file_owner, restore_file};
 use super::{JS_ERROR_TYPE, add_natives, arg, host, int_value, library, reactor, rust_text, throw, type_error, type_rt, vm_of};
 use crate::VmThread;
 use crate::registry::{StateKey, TypeKey};
@@ -74,6 +75,7 @@ struct Packed {
     shared: Vec<Arc<SharedStore>>,
     moved: Vec<MovedBuffer>,
     ports: Vec<Port>,
+    files: Vec<Descriptor>,
 }
 
 #[derive(Default)]
@@ -362,21 +364,46 @@ fn packed(rt: &mut Rt, args: &[Value], source: Value) -> PyResult<Packed> {
     }
     let transfer = list_arg(rt, arg(args, 2), "transfer")?;
     let ports = list_arg(rt, arg(args, 3), "ports")?;
-    validate_ports(rt, ports, source)?;
-    check_distinct(rt, transfer)?;
-    for i in 0..list::len(transfer) {
-        let value = slot(transfer, i);
-        if let Some(reason) = buffers::transfer_refusal(rt, &value) {
-            return Err(data_clone_error(rt, reason));
+    let files = arg(args, 4);
+    let files = if files.is_undefined() { None } else { Some(list_arg(rt, files, "files")?) };
+    let nfiles = files.map_or(0, list::len);
+    objects::runtime::try_rooted(rt, nfiles, |rt, owners| {
+        if let Some(files) = files {
+            check_distinct(rt, files)?;
+            for i in 0..nfiles {
+                let owner = file_owner(rt, slot(files, i), true)?;
+                if native::get::<FileOwner>(&owner).is_none() {
+                    return Err(data_clone_error(rt, "FileHandle is not transferable while in use."));
+                }
+                owners.set(i, owner);
+            }
         }
-    }
-    msg.moved.reserve_exact(list::len(transfer));
-    for i in 0..list::len(transfer) {
-        msg.moved.push(buffers::move_array_buffer(rt, slot(transfer, i))?);
-    }
-    unwatch_ports(rt, ports)?;
-    msg.ports.extend((0..list::len(ports)).map(|i| take_port(ports, i)));
-    Ok(msg)
+        validate_ports(rt, ports, source)?;
+        check_distinct(rt, transfer)?;
+        for i in 0..list::len(transfer) {
+            let value = slot(transfer, i);
+            if let Some(reason) = buffers::transfer_refusal(rt, &value) {
+                return Err(data_clone_error(rt, reason));
+            }
+        }
+        // All getters have run. Validate the entire batch before the first detached owner.
+        for i in 0..nfiles {
+            if native::get::<FileOwner>(&owners[i]).expect("validated FileHandle").fd() < 0 {
+                return Err(data_clone_error(rt, "FileHandle is closed or detached."));
+            }
+        }
+        unwatch_ports(rt, ports)?;
+        msg.moved.reserve_exact(list::len(transfer));
+        for i in 0..list::len(transfer) {
+            msg.moved.push(buffers::move_array_buffer(rt, slot(transfer, i))?);
+        }
+        msg.ports.extend((0..list::len(ports)).map(|i| take_port(ports, i)));
+        msg.files.reserve_exact(nfiles);
+        for i in 0..nfiles {
+            msg.files.push(native::get::<FileOwner>(&owners[i]).expect("validated FileHandle").take().expect("live descriptor"));
+        }
+        Ok(msg)
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -546,7 +573,7 @@ fn receive(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         Some(Message::Packed(kind, msg)) => (kind, msg, 0),
     };
     abi::rooted(rt, 1, |rt, roots| {
-        let entry = list::with_capacity(rt, 6)?;
+        let entry = list::with_capacity(rt, if msg.files.is_empty() { 6 } else { 7 })?;
         roots.set(0, entry.value(rt));
         list::append(rt, entry, int_value(kind))?;
         let bytes = buffers::uint8_from_vec(rt, msg.bytes)?;
@@ -572,6 +599,19 @@ fn receive(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         for port in msg.ports {
             let fresh = Handle::new_value(rt, Some(port))?;
             list::append(rt, ports, fresh)?;
+        }
+        if !msg.files.is_empty() {
+            // A worker need not have imported fs itself. Install its FileHandle methods in
+            // this interpreter before handing it any descriptors; on failure the packet drops.
+            library::load(vm_of(rt), "node:fs")?;
+            let files = list::with_capacity(rt, msg.files.len())?;
+            let list = files.value(rt);
+            list::append(rt, entry, list)?;
+            for fd in msg.files {
+                let owner = FileOwner::new_value(rt, Some(fd))?;
+                let file = restore_file(rt, owner)?;
+                list::append(rt, files, file)?;
+            }
         }
         Ok(roots[0])
     })
