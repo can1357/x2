@@ -1436,7 +1436,7 @@ pub(super) fn instance_lookup(rt: &mut Rt, obj: Value, key: Value, read: bool) -
 /// Everything read here is pinned by `class.version`: namespaces, proto key and static
 /// tables, and the reparented bit change only with `type_modified` of the class, which
 /// reaches its subclasses. The caller guards `Object.prototype` itself.
-pub(crate) fn instance_lookup_misses(rt: &Rt, class: Gc<Type>, value: Value) -> bool {
+pub(crate) fn instance_lookup_misses(rt: &mut Rt, class: Gc<Type>, value: Value) -> bool {
     if !is_key(rt, value) || private_key(value) || is_python_name(value) || is_constructor_key(value) {
         return false;
     }
@@ -1455,7 +1455,7 @@ pub(crate) fn instance_lookup_misses(rt: &Rt, class: Gc<Type>, value: Value) -> 
             return false;
         }
         if let Some(table) = keys
-            && !matches!(dict::find_fast(rt, table, value), Some(None))
+            && !matches!(native_lookup(rt, table, value), Some(None))
         {
             return false;
         }
