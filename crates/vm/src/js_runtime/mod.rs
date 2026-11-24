@@ -59,6 +59,7 @@ pub mod napi_api;
 pub mod napi_hooks;
 mod native_props;
 mod new_target;
+mod openssl;
 mod pyglue;
 mod ops_helpers;
 mod private;
@@ -1528,6 +1529,9 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:brotli" {
         return brotli::module(vm_of(rt));
+    }
+    if spec == "internal:openssl" {
+        return openssl::module(vm_of(rt));
     }
     if spec == "internal:jsonl" {
         return json::jsonl_module(vm_of(rt));

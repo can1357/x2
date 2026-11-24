@@ -119,9 +119,9 @@ struct Toolchain {
 
 /// Compiler and linker flags a resolved dependency contributes.
 #[derive(Default, Clone)]
-struct Flags {
-    cflags: Vec<String>,
-    ldflags: Vec<String>,
+pub(crate) struct Flags {
+    pub(crate) cflags: Vec<String>,
+    pub(crate) ldflags: Vec<String>,
 }
 
 /// Compiles every module whose dependencies resolve and publishes them beside the binaries.
@@ -376,6 +376,14 @@ fn find_openssl(toolchain: &Toolchain, work: &Path) -> Option<Flags> {
         .ok()
         .map(|()| flags)
     })
+}
+
+/// Resolves OpenSSL for linking libcrypto into the vm crate (`internal:openssl`), reusing
+/// [`find_openssl`]'s probe. `None` when the target cannot be compiled for here, or no
+/// OpenSSL 1.1.1+ is found.
+pub(crate) fn openssl_flags(work: &Path) -> Option<Flags> {
+    let toolchain = toolchain()?;
+    find_openssl(&toolchain, work)
 }
 
 /// The translation units of the bundled libmpdec (CPython's `LIBMPDEC_OBJS`).

@@ -10,6 +10,7 @@
 //! `cfg(x2_brotli)`; without one `internal:brotli` raises on use, as `_zstd` is left out
 //! without libzstd.
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -94,6 +95,7 @@ fn main() {
         build_cext::build(&root);
     }
     link_brotli();
+    link_openssl();
 }
 
 /// Links libbrotli when a usable copy exists, setting `cfg(x2_brotli)`.
@@ -112,6 +114,31 @@ fn link_brotli() {
         println!("cargo:rustc-link-lib={kind}={library}");
     }
     println!("cargo:rustc-cfg=x2_brotli");
+}
+
+/// Links libcrypto when a usable OpenSSL exists, setting `cfg(x2_openssl)` for
+/// `internal:openssl` (Web Crypto's AES and RSA). The probe is [`build_cext::find_openssl`]'s;
+/// only `libcrypto` is linked into the binary, while the C `_ssl` module links both libraries.
+fn link_openssl() {
+    println!("cargo:rustc-check-cfg=cfg(x2_openssl)");
+    println!("cargo:rerun-if-env-changed=X2_OPENSSL_DIR");
+    println!("cargo:rerun-if-env-changed=OPENSSL_DIR");
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
+        return;
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"));
+    let work = out.join("openssl");
+    fs::create_dir_all(&work).expect("create $OUT_DIR/openssl");
+    let Some(flags) = build_cext::openssl_flags(&work) else {
+        return;
+    };
+    for flag in &flags.ldflags {
+        if let Some(directory) = flag.strip_prefix("-L") {
+            println!("cargo:rustc-link-search=native={directory}");
+        }
+    }
+    println!("cargo:rustc-link-lib=crypto");
+    println!("cargo:rustc-cfg=x2_openssl");
 }
 
 /// The directory holding usable libbrotli libraries and how to link them (`static` or `dylib`).
