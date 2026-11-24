@@ -249,6 +249,19 @@ pub fn list(rt: &mut Rt, target: Value) -> PyResult<Value> {
     result
 }
 
+/// Whether a registered reference has a callback that `quiet` does not recognize: one that
+/// runs code a collection's caller may observe.
+pub fn has_callbacks_except(rt: &Rt, mut quiet: impl FnMut(Value) -> bool) -> bool {
+    let weak = &rt.shared.get().weak;
+    weak.with_callback != 0
+        && weak
+            .referents
+            .values()
+            .flat_map(|entry| &entry.others)
+            .filter_map(|reference| reference.callback())
+            .any(|callback| !quiet(callback))
+}
+
 /// The weak table's counters.
 pub fn stats(rt: &Rt) -> WeakStats {
     WeakStats {

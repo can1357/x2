@@ -1,6 +1,9 @@
 //! Native `ABCMeta` bookkeeping, weak registries and cache invalidation.
 
+use core::ptr;
+
 use abi::Value;
+use objects::descr::NativeFunction;
 use objects::dict::Dict;
 use objects::typeops::{self, StaticTypeSpec};
 use objects::{
@@ -41,6 +44,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         &[],
     )?;
     vm.register_type(&ABC_DATA_TYPE, ty);
+    vm.set_quiet_weak_callback_check(is_remove_dead);
     set_token(&mut vm.rt, Value::int(0).expect("zero"))?;
     let module = crate::module::new(vm, "_abc")?;
     let doc = string::from_str(
@@ -255,6 +259,13 @@ fn remove_dead(rt: &mut Rt, set: Value, reference: Value) -> PyResult<Value> {
 
 static REMOVE_DEAD: MethodDef =
     MethodDef::method("_remove_dead_abc_ref", NativeFn::OneArg(remove_dead));
+
+/// Whether `callback` is [`REMOVE_DEAD`], which only discards a dead reference from an ABC's
+/// weak set ([`vm::VmThread::set_quiet_weak_callback_check`]).
+fn is_remove_dead(callback: Value) -> bool {
+    Gc::<NativeFunction>::downcast(callback)
+        .is_some_and(|function| ptr::eq(function.def(), &REMOVE_DEAD))
+}
 
 fn weak_add(rt: &mut Rt, state: Value, index: usize, class: Value) -> PyResult<()> {
     let values = field(rt, state, index);

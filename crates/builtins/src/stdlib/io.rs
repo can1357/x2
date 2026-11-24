@@ -189,7 +189,7 @@ pub(crate) fn register_stdio_flush(vm: &mut VmThread) {
         // Registered first so this snapshot runs after user atexit callbacks.
         vm.at_exit(protect_shutdown_streams);
         vm.set_flush_hook(Some(flush_standard_streams));
-        vm.set_rooted_stdio_check(is_rooted_standard_stream);
+        vm.set_rooted_stdio_check(is_protected_stream);
         vm.set_state(&STDIO_FLUSH_REGISTERED, Value::TRUE);
     }
 }
@@ -440,20 +440,14 @@ fn capture_shutdown_streams(vm: &mut VmThread) -> PyResult<()> {
 pub(super) fn is_shutdown_stream(rt: &mut Rt, this: Value) -> bool {
     // SAFETY: native I/O entry points receive their current VmThread runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    if !vm.is_finalizing() {
-        return false;
-    }
-    let Some(state) = Gc::<tuple::Tuple>::downcast(vm.state(&SHUTDOWN_STREAMS)) else {
-        return false;
-    };
-    Gc::<objects::list::List>::downcast(tuple::item(state, 1))
-        .is_some_and(|streams| contains_stream(streams, this))
+    vm.is_finalizing() && is_protected_stream(vm, this)
 }
 
-fn is_rooted_standard_stream(vm: &VmThread, stream: Value) -> bool {
-    if !is_standard_stream(stream) {
-        return false;
-    }
+/// Whether the exit hooks protected `stream` (a `sys` stream, a canonical one, or a layer
+/// under one) for the last stage of shutdown: rooted until then, so an exit collection
+/// cannot finalize it, and its finalizer does nothing while shutdown runs. A worker's
+/// relay streams are protected like canonical ones.
+fn is_protected_stream(vm: &VmThread, stream: Value) -> bool {
     let Some(state) = Gc::<tuple::Tuple>::downcast(vm.state(&SHUTDOWN_STREAMS)) else {
         return false;
     };

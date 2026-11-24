@@ -473,8 +473,12 @@ pub struct Interpreter {
     gc_frame: *mut Value,
     /// Flushes `sys.stdout`/`sys.stderr` at CPython's flush points ([`Self::set_flush_hook`]).
     flush_hook: Option<ExitHook>,
-    /// Recognizes rooted canonical streams, whose finalizers do not need collection at exit.
+    /// Recognizes the streams the I/O layer protects for shutdown, whose finalizers do not
+    /// need collection at exit.
     rooted_stdio: Option<fn(&VmThread, Value) -> bool>,
+    /// Recognizes weak-reference callbacks that only prune runtime containers, which do not
+    /// need collection at exit ([`VmThread::set_quiet_weak_callback_check`]).
+    quiet_weak_callback: Option<fn(Value) -> bool>,
     /// Next `Function.version`; 0 once exhausted.
     next_function_version: u32,
     /// Registered types by [`TypeKey`] slot; `NONE` where this thread registered nothing.
@@ -648,6 +652,7 @@ impl Interpreter {
             gc_frame: null_mut(),
             flush_hook: None,
             rooted_stdio: None,
+            quiet_weak_callback: None,
             next_function_version: 1,
             types: Vec::new(),
             states: Vec::new(),
@@ -2464,9 +2469,16 @@ impl VmThread {
         self.shared.get_mut().flush_hook = hook;
     }
 
-    /// Registers the I/O layer's non-allocating test for canonical streams rooted at exit.
+    /// Registers the I/O layer's non-allocating test for the streams it protects for shutdown.
     pub const fn set_rooted_stdio_check(&mut self, check: fn(&Self, Value) -> bool) {
         self.shared.get_mut().rooted_stdio = Some(check);
+    }
+
+    /// Registers a module's test for its weak-reference callbacks that only prune its own
+    /// containers (`_abc`'s caches): no code observes them once the interpreter exits, so they
+    /// do not make [`Self::finalize_at_exit`] collect.
+    pub const fn set_quiet_weak_callback_check(&mut self, check: fn(Value) -> bool) {
+        self.shared.get_mut().quiet_weak_callback = Some(check);
     }
 
     /// Flushes the standard streams: the flush hook (if installed; an exception it leaves is
@@ -2492,10 +2504,19 @@ impl VmThread {
         {
             return true;
         }
-        let weak = objects::weakref::stats(&self.rt);
-        if weak.references != 0 || weak.queued != 0 {
-            return true;
-        }
+        // A reference without a callback, or with a quiet one, dies unobserved: no other code
+        // runs after the collection unless a finalizer is due.
+        let quiet = self.shared.get().quiet_weak_callback;
+        objects::weakref::stats(&self.rt).queued != 0
+            || objects::weakref::has_callbacks_except(&self.rt, |callback| {
+                quiet.is_some_and(|check| check(callback))
+            })
+            || self.has_exit_finalizers()
+    }
+
+    /// Whether finalization is queued or registered for an object other than a stream the
+    /// I/O layer protects for shutdown, which the exit stages flush and finalize last anyway.
+    fn has_exit_finalizers(&self) -> bool {
         let rooted_stdio = self.shared.get().rooted_stdio;
         self.rt.heap().has_finalizers_except(|object| {
             rooted_stdio.is_some_and(|check| check(self, Value::heap(Kind::Obj, object.as_ptr())))
@@ -2536,12 +2557,18 @@ impl VmThread {
                 }
             }
         }
-        let order = self.exit_order();
-        let staged = !order.roots.is_empty();
-        self.rt
-            .heap_mut()
-            .queue_exit_finalizers(&order.first, &order.roots, &order.fence);
-        let _ = self.service_collector_queues();
+        let shared = self.shared.get();
+        let staged = Gc::<module::Module>::downcast(shared.sys_module).is_some()
+            || Gc::<Dict>::downcast(shared.builtins).is_some();
+        // Stage one has nothing to order when only protected streams are registered: `sys`
+        // reaches them, so it would keep them for the last stage.
+        if self.has_exit_finalizers() {
+            let order = self.exit_order();
+            self.rt
+                .heap_mut()
+                .queue_exit_finalizers(&order.first, &order.roots, &order.fence);
+            let _ = self.service_collector_queues();
+        }
         if staged {
             self.flush_std_streams();
             self.drop_sys_streams();
