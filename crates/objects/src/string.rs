@@ -30,7 +30,7 @@ pub use codecs::{builtin_utf8, encode, encode_builtin};
 pub use case::change_case;
 pub use fold_eq::{CaseMap, case_eq, latin1_case_eq, slice_eq};
 pub use search::count_range;
-pub use split::{join_parts, split_word_count};
+pub use split::{join_parts, split_units, split_word_count};
 
 pub use utf16::{affix as utf16_affix, find as utf16_find, from_units as from_utf16_units, substring as utf16_substring};
 use utf16::Utf16Index;
@@ -1108,8 +1108,9 @@ pub fn substring(rt: &mut Rt, text: Gc<Str>, start: usize, end: usize) -> PyResu
 
 /// [`substring`] of a width-1 string whose code units are `units`, for `start <= end <=
 /// units.len()`: empty and one-character results are the shared singletons, the full range
-/// is [`exact`], and anything else is one allocation and one copy.
-#[inline]
+/// is [`exact`], and anything else is one allocation and one copy. Always inlined: its
+/// callers cut many short pieces in a loop, where a call per piece costs as much as the copy.
+#[inline(always)]
 fn narrow_substring(
     rt: &mut Rt,
     text: Gc<Str>,
@@ -1809,23 +1810,34 @@ fn concat_utf16_sequence(rt: &mut Rt, parts: impl Iterator<Item = Gc<Str>>) -> P
     from_code_points(rt, &points)
 }
 
+/// The strs of `parts` with `separator` between each two, in joined order.
+fn joined_sequence(separator: Gc<Str>, parts: &[Value]) -> impl Iterator<Item = Gc<Str>> {
+    parts.iter().enumerate().flat_map(move |(index, &part)| {
+        let separator = (index != 0).then_some(separator);
+        separator.into_iter().chain(Gc::<Str>::downcast(part))
+    })
+}
+
+/// Whether joining the strs `parts` with `separator` forms a surrogate pair across a
+/// boundary.
+fn join_pairs_surrogates(separator: Gc<Str>, parts: &[Value]) -> bool {
+    sequence_joins_surrogates(joined_sequence(separator, parts))
+}
+
 /// JavaScript's `parts.join(separator)` of strs: [`join_parts`], except that surrogate pairs
 /// split across a part and a separator (or two parts) combine as in [`concat_utf16`].
 ///
 /// # Errors
 /// As [`join_parts`].
 pub fn join_utf16(rt: &mut Rt, separator: Gc<Str>, parts: &[Value]) -> PyResult<Value> {
-    let sequence = || {
-        parts.iter().enumerate().flat_map(move |(index, &part)| {
-            let separator = (index != 0).then_some(separator);
-            separator.into_iter().chain(Gc::<Str>::downcast(part))
-        })
-    };
-    if parts.iter().all(|&part| Gc::<Str>::downcast(part).is_some()) && sequence_joins_surrogates(sequence()) {
-        // The parts and separator stay reachable from the caller's roots.
-        return concat_utf16_sequence(rt, sequence());
-    }
-    join_parts(rt, separator, parts)
+    split::join_strs::<true, false>(rt, separator, parts)
+        .unwrap_or_else(|index| Err(split::join_item_error(rt, index, parts[index])))
+}
+
+/// [`join_utf16`] of exact strs, or `None` with nothing done when a part is not one (its
+/// `ToString` is the caller's): the check is the sizing pass, not one more pass.
+pub fn try_join_utf16(rt: &mut Rt, separator: Gc<Str>, parts: &[Value]) -> Option<PyResult<Value>> {
+    split::join_strs::<true, true>(rt, separator, parts).ok()
 }
 
 /// JavaScript's `left + right`: [`concat`], except that a lone high surrogate ending `left`

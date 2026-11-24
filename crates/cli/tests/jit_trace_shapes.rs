@@ -634,3 +634,46 @@ fn a_comparator_is_classified_before_its_first_call() {
     let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
     assert!(!log.contains("callback kernel"), "a kernel was selected:\n{log}");
 }
+
+/// `String.prototype.split` with a literal separator cuts at UTF-16 units and honours its
+/// limit, and `Array.prototype.join` pairs lone surrogates across its parts, whatever width
+/// the strings are stored in: Latin-1 and UCS-2 operands take the code-point kernels Python's
+/// `str.split` and `str.join` use, astral ones, an empty or absent separator, holes and
+/// non-string elements the UTF-16 paths.
+#[test]
+fn js_split_and_join_keep_utf16_units_on_the_code_point_kernels() {
+    same_everywhere(
+        data!("jit_shape_split_join_units.js"),
+        include_str!("data/jit_shape_split_join_units.out"),
+    );
+}
+
+/// A JavaScript loop joining an array it holds unchanged takes the join plan Python's
+/// `str.join` has: one `list_items_match` against the recorded items, the result a sunk
+/// `NEWSTR`, and the case conversions and split lengths of that fixed content folded, so no
+/// string builtin is called in the loop.
+#[test]
+fn a_javascript_join_of_an_unchanged_array_leaves_the_loop() {
+    let program = data!("jit_shape_join_plan.js");
+    same_everywhere(program, "7680000\n");
+    let listing = ir_listing(program);
+    assert!(listing.contains("call:list_items_match"), "no join plan:\n{listing}");
+    assert!(
+        !listing.contains("call:js_leaf") && !listing.contains("call:js_split_length"),
+        "a string builtin is still called:\n{listing}"
+    );
+}
+
+/// The join plan gives way to the real calls whenever its witness or a guard fails: an item
+/// replaced (even by an equal string that is another object), the length set, pushes, pops,
+/// holes, non-string items and items or separators whose `toString` changes the array, a
+/// varying, absent or non-string separator, surrogates pairing across parts, case mappings
+/// that change length, an escaping result, and own or patched `join`, `split` and case
+/// methods.
+#[test]
+fn the_javascript_join_plan_follows_every_change_of_the_array() {
+    same_everywhere(
+        data!("jit_shape_join_plan_edges.js"),
+        include_str!("data/jit_shape_join_plan_edges.out"),
+    );
+}

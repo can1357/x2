@@ -118,6 +118,10 @@ pub(super) fn record(
             helpers::call(rec, natives::JS_ARRAY_POP, &[this])?
         } else if on_receiver {
             on_table(rec, insn, leaf, (recv_slot, receiver), this, selector, args)?
+        } else if let (JsLeaf::ArrayJoin, Some(slot)) = (leaf, recv_slot)
+            && let Some(result) = join::js_record(rec, slot, args.clone())?
+        {
+            result
         } else {
             let can_count = leaf == JsLeaf::StringSplit && args.len() <= 1;
             let [a0, a1] = operands(rec, args)?;
@@ -125,7 +129,11 @@ pub(super) fn record(
             if can_count { crate::record::split_join::js_producer(rec, insn, this, a0)?; }
             crate::record::case_eq::js_producer(rec, insn, leaf, this);
             crate::record::slice_use::js_producer(rec, insn, leaf, this, [a0, a1]);
-            helpers::call(rec, natives::JS_LEAF, &[selector, this, a0, a1])?
+            // A candidate registered above rolls back whatever is recorded from here on.
+            match join::js_case(rec, leaf, this)? {
+                Some(result) => result,
+                None => helpers::call(rec, natives::JS_LEAF, &[selector, this, a0, a1])?,
+            }
         };
         if rec.ty(result) == IrType::VAL {
             let unbound = rec.kval(Value::UNBOUND)?;

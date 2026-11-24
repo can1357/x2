@@ -1278,6 +1278,13 @@ at the producer (a trace that stops earlier keeps the real producers): `len(s.sp
 lowerings"). A fused equality guards its observed outcome itself, so the comparison's own
 outcome guard, which would exit with the dropped temporaries unwritten, is left empty.
 
+**Join plan.** A root loop that joins a list (Python `sep.join(xs)`, JS `xs.join(sep)`) its
+frame holds unchanged across iterations records one identity compare of the items against
+those recorded (`LIST_ITEMS_MATCH`) and a `NEWSTR` of the result joined at recording, not
+the join; content-only uses of that result (`count`, split lengths, JS case conversions)
+fold to constants or further `NEWSTR`s. Any change of an item, the length or the separator
+exits at the join call (jit-ir.md, "Join plan").
+
 **JS prototype walks** (`record/js.rs` `chain_property`). A JS property read or method lookup
 with a constant key walks the receiver's prototype chain at recording, at most eight
 objects, each exact JS dict storage: a metadata-free receiver behind its own dict guards, a

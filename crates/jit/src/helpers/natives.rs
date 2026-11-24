@@ -281,13 +281,19 @@ unsafe extern "C" fn substring(th: *mut Thread, source: Value, start: usize, end
 }
 
 extern "C" fn split_length(receiver: Value, separator: Value) -> i64 {
+    Gc::<objects::string::Str>::exact(receiver)
+        .and_then(|text| split_count(text, separator))
+        .map_or(-1, |count| count as i64)
+}
+
+/// The length of JavaScript's `text.split(separator)` (no limit) for an absent or literal
+/// string separator and, when that is nonempty, a Latin-1 `text`; `None` for other operands.
+pub(crate) fn split_count(text: Gc<objects::string::Str>, separator: Value) -> Option<usize> {
     use objects::string::{self, Str};
-    let Some(text) = Gc::<Str>::exact(receiver) else { return -1 };
-    if separator.is_undefined() { return 1; }
-    let Some(pattern) = Gc::<Str>::exact(separator) else { return -1 };
-    if string::len(pattern) == 0 { return string::utf16_len(text) as i64; }
-    if string::unit_width(text) != 1 { return -1; }
-    string::literal_count(text, pattern) as i64 + 1
+    if separator.is_undefined() { return Some(1); }
+    let pattern = Gc::<Str>::exact(separator)?;
+    if string::len(pattern) == 0 { return Some(string::utf16_len(text)); }
+    (string::unit_width(text) == 1).then(|| string::literal_count(text, pattern) + 1)
 }
 
 unsafe extern "C" fn plan_length(th: *mut Thread, plan: Value, p0: Value, p1: Value, p2: Value, p3: Value) -> i64 {

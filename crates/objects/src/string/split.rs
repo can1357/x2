@@ -2,7 +2,7 @@ use core::convert::Infallible;
 
 use abi::Value;
 
-use super::search::{Direction, Units, count_range, find_range, leftmost, occurrences, units};
+use super::search::{DenseHits, Direction, Units, count_range, find_range, leftmost, occurrences, units};
 use super::{Str, code_points, len, receiver, substring};
 use crate::runtime::try_rooted;
 use crate::{ErrArg, Exc, Gc, PyResult, Raised, Rt, Slot, list, number, tuple};
@@ -282,26 +282,94 @@ fn split_method(
 /// `text.split(sep, maxsplit)` from the left, `remaining` being the split limit: one
 /// search pass counts the cuts, a second fills the exactly presized list.
 fn split_cuts(rt: &mut Rt, text: Gc<Str>, sep: Gc<Str>, remaining: usize) -> PyResult<Value> {
-    let cuts = if remaining == usize::MAX {
-        count_range(text, sep, 0, len(text))
-    } else {
-        let mut cuts = 0;
-        let Ok(()) = leftmost::<Infallible>(text, sep, remaining, |_| {
-            cuts += 1;
-            Ok(())
-        });
-        cuts
-    };
-    let list = list::with_capacity(rt, cuts + 1)?;
+    let cuts = count_cuts(text, sep, remaining);
+    cut_list(rt, text, sep, cuts, true)
+}
+
+/// JavaScript's `text.split(sep, limit)` for a nonempty literal `sep` and a nonzero `limit`,
+/// cutting at code points: the pieces between the leftmost non-overlapping occurrences of
+/// `sep`, at most `limit` of them (the rest of `text` is dropped, unlike Python's
+/// `maxsplit`). A caller with UTF-16 semantics passes strings whose code points are their
+/// UTF-16 units (width at most 2).
+///
+/// # Errors
+/// Allocation failures.
+pub fn split_units(rt: &mut Rt, text: Gc<Str>, sep: Gc<Str>, limit: usize) -> PyResult<Value> {
+    debug_assert!(len(sep) != 0 && limit != 0);
+    let cuts = count_cuts(text, sep, limit);
+    cut_list(rt, text, sep, cuts, cuts < limit)
+}
+
+/// The number of non-overlapping occurrences of the nonempty `sep` in `text`, counted up
+/// to `most`.
+fn count_cuts(text: Gc<Str>, sep: Gc<Str>, most: usize) -> usize {
+    if most == usize::MAX {
+        return count_range(text, sep, 0, len(text));
+    }
+    let mut cuts = 0;
+    let Ok(()) = leftmost::<Infallible>(text, sep, most, |_| {
+        cuts += 1;
+        Ok(())
+    });
+    cuts
+}
+
+/// A new, exactly presized list of the pieces of `text` before each of the first `cuts`
+/// occurrences of the nonempty `sep` (as [`count_cuts`] counted them), then the remainder
+/// of `text` when `rest`.
+fn cut_list(rt: &mut Rt, text: Gc<Str>, sep: Gc<Str>, cuts: usize, rest: bool) -> PyResult<Value> {
+    let list = list::with_capacity(rt, cuts + usize::from(rest))?;
     let mut start = 0;
-    leftmost(text, sep, cuts, |found| {
-        let item = substring(rt, text, start, found)?;
-        start = found + len(sep);
-        list::append(rt, list, item)
-    })?;
-    let item = substring(rt, text, start, len(text))?;
-    list::append(rt, list, item)?;
+    if let (Some(units), Some(&[unit])) = (text.narrow(), sep.narrow()) {
+        start = cut_units(rt, list, text, units, unit, cuts)?;
+    } else {
+        leftmost(text, sep, cuts, |found| {
+            let item = substring(rt, text, start, found)?;
+            start = found + len(sep);
+            list::append(rt, list, item)
+        })?;
+    }
+    if rest {
+        let item = substring(rt, text, start, len(text))?;
+        list::append(rt, list, item)?;
+    }
     Ok(list.value(rt))
+}
+
+/// The commonest split, a one-unit separator in a width-1 `text` (its `units`): appends to
+/// `list` the piece before each of the first `cuts` occurrences of `unit` and returns where
+/// the remainder starts. The search and the pieces share one loop, with no call per piece;
+/// the count already taken picks the search by how close the cuts are.
+fn cut_units(
+    rt: &mut Rt,
+    list: Gc<list::List>,
+    text: Gc<Str>,
+    units: &[u8],
+    unit: u8,
+    cuts: usize,
+) -> PyResult<usize> {
+    /// One loop per search, each with the piece construction inlined.
+    #[inline(always)]
+    fn each(
+        rt: &mut Rt,
+        list: Gc<list::List>,
+        text: Gc<Str>,
+        units: &[u8],
+        found: impl Iterator<Item = usize>,
+    ) -> PyResult<usize> {
+        let mut start = 0;
+        for found in found {
+            let item = super::narrow_substring(rt, text, units, start, found)?;
+            start = found + 1;
+            list::append(rt, list, item)?;
+        }
+        Ok(start)
+    }
+    if units.len() / (cuts + 1) < DenseHits::MEAN_GAP {
+        each(rt, list, text, units, DenseHits::new(units, unit).take(cuts))
+    } else {
+        each(rt, list, text, units, memchr::memchr_iter(unit, units).take(cuts))
+    }
 }
 
 /// Split from the left, preserving the whitespace/maxsplit special cases.
@@ -595,31 +663,67 @@ pub(super) fn probe_join(_rt: &mut Rt, _this: Value, args: &[Value], names: Valu
 /// pass validates their string storage and sizes the result; the second copies it.
 /// An empty result is canonical; a sole exact string is returned unchanged.
 pub fn join_parts(rt: &mut Rt, separator: Gc<Str>, parts: &[Value]) -> PyResult<Value> {
-    if let &[part] = parts {
+    join_strs::<false, false>(rt, separator, parts)
+        .unwrap_or_else(|index| Err(join_item_error(rt, index, parts[index])))
+}
+
+/// [`join_parts`] of strs (with `EXACT`, exact strs only), or `Err` with the index of the
+/// first part that is not one, with nothing done.
+///
+/// With `UTF16` ([`super::join_utf16`]) a lone high surrogate ending one joined string and
+/// a lone low surrogate starting the next become one astral code point. Only a string wider
+/// than Latin-1 can hold a surrogate, which the sizing pass already knows, so Latin-1 joins
+/// never look for one.
+pub(super) fn join_strs<const UTF16: bool, const EXACT: bool>(
+    rt: &mut Rt,
+    separator: Gc<Str>,
+    parts: &[Value],
+) -> Result<PyResult<Value>, usize> {
+    let part = |value: Value| {
+        if EXACT {
+            Gc::<Str>::exact(value)
+        } else {
+            Gc::<Str>::downcast(value)
+        }
+    };
+    if let &[only] = parts {
         // One item: that string itself (an exact copy of a subclass instance).
-        let Some(text) = Gc::<Str>::downcast(part) else {
-            return Err(join_item_error(rt, 0, part));
-        };
-        return super::exact(rt, text);
+        return part(only).map(|text| super::exact(rt, text)).ok_or(0);
     }
     if parts.is_empty() {
-        return Ok(rt.shared.get_mut().consts.empty_str);
+        return Ok(Ok(rt.shared.get_mut().consts.empty_str));
     }
     if len(separator) == 0
         && let Some(joined) = join_units(rt, parts)
     {
-        return joined;
+        return Ok(joined);
     }
     let separators = len(separator).checked_mul(parts.len() - 1);
     let mut length = 0_usize;
     let mut maximum = super::maximum_for(separator);
     for (index, &value) in parts.iter().enumerate() {
-        let Some(text) = Gc::<Str>::downcast(value) else {
-            return Err(join_item_error(rt, index, value));
-        };
+        let text = part(value).ok_or(index)?;
         // Lengths of live strings are at most `isize::MAX` each, so the sum of two fits.
         length = length.saturating_add(len(text));
         maximum = maximum.max(super::maximum_for(text));
+    }
+    Ok(join_sized::<UTF16>(rt, separator, parts, separators, length, maximum))
+}
+
+/// The join of the strs `parts`, whose lengths sum to `length` and whose widest code point
+/// (the separator's included) is at most `maximum`; `separators` is the total length of the
+/// separators, `None` on overflow.
+fn join_sized<const UTF16: bool>(
+    rt: &mut Rt,
+    separator: Gc<Str>,
+    parts: &[Value],
+    separators: Option<usize>,
+    length: usize,
+    maximum: u32,
+) -> PyResult<Value> {
+    if UTF16 && maximum > 0xFF && super::join_pairs_surrogates(separator, parts) {
+        // The parts and separator stay reachable from the caller's roots.
+        return super::concat_utf16_sequence(rt, super::joined_sequence(separator, parts));
     }
     let Some(length) = separators
         .and_then(|separators| length.checked_add(separators))
@@ -685,7 +789,7 @@ fn join_units(rt: &mut Rt, parts: &[Value]) -> Option<PyResult<Value>> {
 
 /// `TypeError: sequence item N: expected str instance, X found`.
 #[cold]
-fn join_item_error(rt: &mut Rt, index: usize, value: Value) -> Raised {
+pub(super) fn join_item_error(rt: &mut Rt, index: usize, value: Value) -> Raised {
     rt.raise(
         Exc::TypeError,
         format_args!(

@@ -235,11 +235,22 @@ pub(super) fn js_consume(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     rec.fused = Some(plan.group);
     rec.fresh = None;
     rec.needsnap = true;
+    // Both operands' contents fixed by the trace: the count is a constant.
+    let text = super::join::known_text(rec, plan.text);
+    let pattern = super::join::known_text(rec, separator);
+    let fixed = text.zip(pattern)
+        .and_then(|(text, pattern)| helpers::natives::split_count(text, pattern.value(runtime(rec))))
+        .and_then(|count| i64::try_from(count).ok())
+        .and_then(Value::int);
     helpers::guard_unobserved_allocs(rec)?;
-    let count = helpers::call(rec, helpers::natives::JS_SPLIT_LENGTH, &[plan.text, separator])?;
-    let zero = rec.ki64(0)?;
-    rec.guard(IrOp::GE, count, zero)?;
-    let count = rec.emit(IrOp::CONV, IrType::INT.guarded(), count.0, conv_mode(IrType::I64, IrType::INT))?;
+    let count = if let Some(fixed) = fixed {
+        rec.constant(fixed)?
+    } else {
+        let count = helpers::call(rec, helpers::natives::JS_SPLIT_LENGTH, &[plan.text, separator])?;
+        let zero = rec.ki64(0)?;
+        rec.guard(IrOp::GE, count, zero)?;
+        rec.emit(IrOp::CONV, IrType::INT.guarded(), count.0, conv_mode(IrType::I64, IrType::INT))?
+    };
     rec.pc = insn.pc;
     rec.needsnap = true;
     rec.set(insn.a, count);

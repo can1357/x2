@@ -95,6 +95,7 @@ pub(super) fn find_bytes(haystack: &[u8], pattern: &[u8]) -> Option<usize> {
 /// Width-1 strings search with `memchr` (one unit) or `memmem`; equal wider widths with
 /// raw-unit search. A needle holding a code point the text's storage cannot hold never
 /// matches; a narrower needle in a wider text is compared unit by unit.
+#[inline]
 pub(super) fn occurrences<E>(
     text: Gc<Str>,
     needle: Gc<Str>,
@@ -160,9 +161,74 @@ pub(super) fn occurrences<E>(
     }
 }
 
+/// The offsets of `unit` in Latin-1 `haystack`, ascending, found a word at a time with no
+/// call per hit: for hits up to a few dozen units apart (the words of a line, the fields of
+/// a record), where `memchr`'s iterator spends more on restarting after each hit than on
+/// searching. Hits farther apart are `memchr`'s to find, 16 or more units per step.
+pub(super) struct DenseHits<'a> {
+    haystack: &'a [u8],
+    /// `unit` in every byte lane.
+    lanes: u64,
+    unit: u8,
+    /// The offset of the word `pending` came from, and of the first unit not yet examined.
+    base: usize,
+    next: usize,
+    /// The high bit of each lane of that word that holds `unit` and is not yet returned.
+    pending: u64,
+}
+
+impl<'a> DenseHits<'a> {
+    /// The mean distance between hits below which this scan is used instead of `memchr`'s
+    /// iterator: measured faster at 5, 24 and 40 units per piece of a split, equal at 80.
+    pub(super) const MEAN_GAP: usize = 64;
+
+    #[inline]
+    pub(super) fn new(haystack: &'a [u8], unit: u8) -> Self {
+        Self {
+            haystack,
+            lanes: u64::from_ne_bytes([unit; 8]),
+            unit,
+            base: 0,
+            next: 0,
+            pending: 0,
+        }
+    }
+}
+
+impl Iterator for DenseHits<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        const LOW: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+        while self.pending == 0 {
+            let rest = self.haystack.get(self.next..)?;
+            let word = match rest.first_chunk::<8>() {
+                Some(word) => *word,
+                None if rest.is_empty() => return None,
+                None => {
+                    // The last partial word, padded with a unit that never matches.
+                    let mut padded = [!self.unit; 8];
+                    padded[..rest.len()].copy_from_slice(rest);
+                    padded
+                }
+            };
+            // A lane is zero where the word holds `unit`; this marks exactly the zero lanes.
+            let lanes = u64::from_le_bytes(word) ^ self.lanes;
+            self.pending = !(((lanes & LOW) + LOW) | lanes | LOW);
+            self.base = self.next;
+            self.next += 8;
+        }
+        let found = self.base + (self.pending.trailing_zeros() / 8) as usize;
+        self.pending &= self.pending - 1;
+        Some(found)
+    }
+}
+
 /// [`occurrences`] over Latin-1 units, offsets reported from `base`: `memchr` for a
 /// one-unit needle, a short scan below 64 units (where a prepared
 /// finder or a rolling hash costs more than it saves), `memmem` otherwise.
+#[inline]
 fn narrow_occurrences<E>(
     haystack: &[u8],
     needle: &[u8],
@@ -674,6 +740,7 @@ pub(super) fn replace(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) 
 
 /// Calls `visit` with the offset of each of the first `count` non-overlapping occurrences
 /// of the nonempty `needle` in `text`, leftmost first, stopping at its first error.
+#[inline]
 pub(super) fn leftmost<E>(
     text: Gc<Str>,
     needle: Gc<Str>,
@@ -710,7 +777,25 @@ fn kept_maximum(text: Gc<Str>, old: Gc<Str>, count: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{short_find, short_rfind};
+    use super::{DenseHits, short_find, short_rfind};
+
+    #[test]
+    fn dense_hits_match_a_scan_at_every_density_and_length() {
+        // Dense and sparse hits, high-bit and 0x00/0x01-adjacent units (the lanes a
+        // borrow could smear), at every length across word boundaries and partial words.
+        for period in [1, 2, 3, 7, 8, 9, 16, 17, 25, 40, 1000] {
+            for unit in [b' ', 0x00, 0x01, 0x7f, 0x80, 0xff] {
+                let mut hay = Vec::new();
+                for length in 0..90 {
+                    let expected: Vec<usize> =
+                        hay.iter().enumerate().filter(|&(_, &b)| b == unit).map(|(at, _)| at).collect();
+                    assert_eq!(DenseHits::new(&hay, unit).collect::<Vec<_>>(), expected, "{period} {unit} {length}");
+                    let filler = if length % 5 == 0 { unit ^ 0x01 } else { unit ^ 0x80 };
+                    hay.push(if length % period == period / 2 { unit } else { filler });
+                }
+            }
+        }
+    }
 
     #[test]
     fn short_find_checks_packed_candidates_and_partial_words() {

@@ -558,8 +558,8 @@ pub(super) fn array_join(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
     if list::len(items) == len && !list::has_holes(items) {
         // SAFETY: the fast path only reads exact strings and allocates, never invoking JS.
         let parts = unsafe { list::items_slice(&items) };
-        if parts.iter().all(|&part| Gc::<Str>::exact(part).is_some()) {
-            return string::join_utf16(rt, separator, parts);
+        if let Some(joined) = string::try_join_utf16(rt, separator, parts) {
+            return joined;
         }
     }
     // Keep coerced strings alive across later indexed getters and ToString hooks.
@@ -1659,6 +1659,10 @@ pub(super) fn string_split(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
     let separator = js_to_string(rt, separator)?;
     if limit == 0 { return list::from_slice(rt, &[]); }
     let needle = Gc::<Str>::exact(separator).expect("ToString returns a string");
+    if string::len(needle) != 0 && string::unit_width(this) <= 2 && string::unit_width(needle) <= 2 {
+        // Neither holds an astral code point, so code points are the UTF-16 units.
+        return string::split_units(rt, this, needle, limit);
+    }
     let size = string::utf16_len(this);
     let width = string::utf16_len(needle);
     if width == 0 {

@@ -1,0 +1,22 @@
+stable -51520901
+equal content, other object -51520787
+item replaced 1780124015
+length set -1289209249
+push and pop -1342111961
+hole 1210344495
+non-string items 1775936730
+item mutates the array 2071868716
+separator variable 1289856148
+no separator 2124896126
+empty strings -852901836
+surrogates pair across parts -1937503655
+case mappings beyond ASCII -1584756510
+unchanged case -134132800
+the result escapes 130476
+own join -14798017
+patched Array.prototype.join -1465332594
+patched String.prototype methods -1339571104
+separator of the split varies 1951161404
+callee stable -51520901
+callee replaced -51520901
+callee resized -1050669640

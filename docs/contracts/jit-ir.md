@@ -1671,6 +1671,29 @@ UTF-16 units, and the recorder re-guards the dropped `JS_LOAD_METHOD`'s proof th
 `Array.prototype.join` is the builtin (a patched `join` exits). An empty Python separator
 exits so the interpreter raises.
 
+**Join plan** (`record/join.rs`). `sep.join(items)` (exact `str.join`, exact-str separator,
+an exact list or tuple of more than `JOIN_MAX` items) and JS `items.join(sep)` (the
+`ArrayJoin` leaf; an exact array without holes of two or more items; `sep` a str or absent
+for `","`) record no join when every item is an exact str, there are at most 1024 of them
+and the result has at most 16384 code points. The callee and the separator's identity are
+guarded, then the items: a tuple by identity; a list by `LIST_ITEMS_MATCH` against a
+trace-rooted tuple of the recorded items, which fails on any replaced item (an equal str
+that is another object included), a changed length, or a JS hole (it reads as `undefined`).
+A list qualifies only as a slot the loop frame holds across iterations (an `SLOAD`) in a
+root loop trace; side, entry and stitched traces and inlined frames keep the call. The
+result is the canonical empty str, or `NEWSTR` of the template joined at recording (JS:
+`join_utf16`, so surrogates pair across parts as at run time) behind
+`guard_unobserved_allocs`; unused it is sunk, at an exit or an escape `STR_COPY` makes a
+fresh str. Every exit resumes at the join call.
+
+A str whose content a trace fixes (a constant, or a `NEWSTR`) folds its content-only uses
+at recording: `s.count(x)` of two such strs, `len(s.split())`, JS `s.split(x).length` with
+`x` such a str (the count `JS_SPLIT_LENGTH` would return, else the call stays), and JS
+`s.toUpperCase()`/`s.toLowerCase()` of at most 16384 code points: `s` itself when the
+mapping changes nothing, as the method returns it, else `NEWSTR` of the converted str
+behind `guard_unobserved_allocs`. The guards of the dropped call's method lookup and
+callee stay.
+
 For an indexed inline Latin-1 character or a present element of a dense JS array,
 the unsigned `ABC length, index` checks the upper bound and rejects a negative index
 (including the JS index parser's non-index sentinel) before addressing. A JS
