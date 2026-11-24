@@ -86,6 +86,7 @@ impl Str {
     /// Only inline strings hold their *subsequent* code units here as well.
     pub const DATA_OFFSET: usize = size_of::<Self>();
 
+    #[inline]
     fn width(&self) -> usize {
         (self.state.get() & 7).max(1) as usize
     }
@@ -94,10 +95,12 @@ impl Str {
     pub const PREFIX_FLAG: u32 = 64;
 
     /// Whether code units can be indexed directly starting at [`Self::DATA_OFFSET`].
+    #[inline]
     pub const fn has_inline_units(&self) -> bool {
         self.state.get() & Self::PREFIX_FLAG == 0
     }
 
+    #[inline]
     const fn tail(&self) -> *const u8 {
         // SAFETY: every allocation includes a tail after the fixed prefix.
         unsafe { ptr::from_ref(self).cast::<u8>().add(size_of::<Self>()) }
@@ -362,6 +365,7 @@ pub fn single_code_point(text: Gc<Str>) -> Option<u32> {
 }
 
 /// Return the number of code points.
+#[inline]
 pub fn len(text: Gc<Str>) -> usize {
     text.length.get()
 }

@@ -46,6 +46,7 @@ impl Prefix {
         size_of::<Backing>() + capacity * width + cached
     }
 
+    #[inline]
     pub(super) const fn units(&self) -> *const u8 {
         // SAFETY: the live prefix traces the backing. Every backing allocation has room
         // for its aligned header followed by all initialized units of this prefix.
@@ -54,6 +55,7 @@ impl Prefix {
 }
 
 impl Str {
+    #[inline]
     pub(super) fn prefix(&self) -> &Prefix {
         debug_assert!(!self.has_inline_units());
         // SAFETY: only `append` sets PREFIX_FLAG, on an initialized, aligned Prefix tail.
