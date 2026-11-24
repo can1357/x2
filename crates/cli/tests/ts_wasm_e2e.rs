@@ -400,6 +400,28 @@ fn typescript_file_cache_reuses_and_invalidates_the_compiled_source() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn node_fs_native_realpath_resolves_links_before_parent_components() {
+    let scratch = Scratch::new("native_realpath");
+    std::fs::create_dir_all(scratch.dir.join("target/sub")).unwrap();
+    std::os::unix::fs::symlink("target/sub", scratch.dir.join("link")).unwrap();
+    let script = scratch.write(
+        "realpath.mjs",
+        r#"
+import { realpath, realpathSync, promises } from "node:fs";
+const lookup = "link/..", target = realpathSync("target");
+console.log(realpathSync(lookup) !== target, realpathSync.native(lookup) === target);
+const bytes = await new Promise((resolve, reject) =>
+    realpath.native(lookup, { encoding: "buffer" }, (err, path) => err ? reject(err) : resolve(path)));
+console.log(Buffer.isBuffer(bytes), bytes.toString() === target, await promises.realpath(lookup) === target);
+try { realpathSync.native("missing/.."); } catch (e) { console.log(e.code, e.syscall, e.path); }
+"#,
+    );
+    let (stdout, _) = run_ok(&[], &script);
+    assert_eq!(stdout, "true true\ntrue true true\nENOENT realpath missing/..\n");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn node_fs_callbacks_and_promises_do_not_block_the_submitter() {
     use std::process::Stdio;
     use std::time::{Duration, Instant};

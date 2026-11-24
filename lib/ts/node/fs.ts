@@ -20,7 +20,7 @@ import * as posix from "py:posix";
 import * as sys from "py:sys";
 import { Buffer } from "node:buffer";
 import { codedError, invalidArgType, uvException } from "internal:errors";
-import { submit } from "internal:fs";
+import { realpathSync as canonicalPath, submit } from "internal:fs";
 import { nextTick } from "internal:loop";
 import { inspect } from "internal:util/inspect";
 import { validateFunction, validateInt32 } from "internal:validators";
@@ -525,7 +525,7 @@ export function fstatSync(fd: number): Stats {
 
 const TEMP_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
-function tempEncoding(options: Dynamic): string {
+function pathEncoding(options: Dynamic): string {
 	const encoding = (typeof options === "string" ? options : options?.encoding) ?? "utf8";
 	if (encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
 		throw codedError("ERR_INVALID_ARG_VALUE", `encoding '${encoding}' is an invalid encoding`, TypeError);
@@ -553,7 +553,7 @@ function encodedPath(path: string, encoding: string): string | Buffer {
 /** Atomically creates a private directory at `prefix` followed by six random characters. */
 export function mkdtempSync(prefix: PathLike, options?: Dynamic): string | Buffer {
 	const path = toPath(prefix, "prefix");
-	const encoding = tempEncoding(options);
+	const encoding = pathEncoding(options);
 	for (;;) {
 		const dir = tempName(path);
 		try { posix.mkdir(dir, 0o700); }
@@ -677,16 +677,24 @@ export function copyFileSync(src: PathLike, dest: PathLike, mode = 0): void {
 	}
 }
 
-export function realpathSync(path: PathLike): string {
+function resolvePathSync(path: PathLike, options: Dynamic, native: boolean): string | Buffer {
 	const file = toPath(path);
-	const absolute = os.path.abspath(file);
+	const encoding = pathEncoding(options);
 	try {
-		posix.stat(absolute);
+		// The regular API folds ".." before following links; .native passes the original path to the OS.
+		return encodedPath(canonicalPath(native ? file : os.path.abspath(file)), encoding);
 	} catch (e) {
-		uvException(e, "lstat", absolute);
+		return uvException(e, native ? "realpath" : "lstat", file || undefined);
 	}
-	return os.path.realpath(absolute);
 }
+
+export function realpathSync(path: PathLike, options?: Dynamic): string | Buffer {
+	return resolvePathSync(path, options, false);
+}
+
+realpathSync.native = function realpathNativeSync(path: PathLike, options?: Dynamic): string | Buffer {
+	return resolvePathSync(path, options, true);
+};
 
 export function readlinkSync(path: PathLike): string {
 	const file = toPath(path);
@@ -817,7 +825,7 @@ function fstatAsync(fd: number): Promise<Stats> {
 
 async function mkdtempAsync(prefix: PathLike, options?: Dynamic): Promise<string | Buffer> {
 	const path = toPath(prefix, "prefix");
-	const encoding = tempEncoding(options);
+	const encoding = pathEncoding(options);
 	for (;;) {
 		const dir = tempName(path);
 		try { await submit("mkdir", dir, 0o700); }
@@ -893,9 +901,17 @@ function copyFileAsync(src: PathLike, dest: PathLike, mode = 0): Promise<void> {
 	return submit("copyFile", from, to, exclusive).catch((e: unknown) => uvException(e, "copyfile", from, to));
 }
 
-function realpathAsync(path: PathLike): Promise<string> {
-	const absolute = os.path.abspath(toPath(path));
-	return submit("realpath", absolute).catch((e: unknown) => uvException(e, "lstat", absolute));
+function realpathAsync(path: PathLike, options: Dynamic, native: boolean): Promise<string | Buffer> {
+	const file = toPath(path);
+	const encoding = pathEncoding(options);
+	return submit("realpath", native ? file : os.path.abspath(file)).then(
+		(result: string) => encodedPath(result, encoding),
+		(e: unknown) => uvException(e, native ? "realpath" : "lstat", file || undefined),
+	);
+}
+
+function realpathNativeAsync(path: PathLike, options?: Dynamic): Promise<string | Buffer> {
+	return realpathAsync(path, options, true);
 }
 
 function accessAsync(path: PathLike, mode = F_OK): Promise<void> {
@@ -954,7 +970,9 @@ export const rmdir = callbackForm(rmdirAsync);
 export const rm = callbackForm(rmAsync);
 export const rename = callbackForm(renameAsync);
 export const copyFile = callbackForm(copyFileAsync);
-export const realpath = callbackForm(realpathAsync);
+export const realpath = Object.assign(callbackForm((path, options) => realpathAsync(path, options, false)), {
+	native: callbackForm(realpathNativeAsync),
+});
 export const access = callbackForm(accessAsync);
 export const open = callbackForm(openAsync);
 export const close = callbackForm(closeAsync);
@@ -989,7 +1007,7 @@ export const promises = {
 	rm: promiseForm(rmAsync),
 	rename: promiseForm(renameAsync),
 	copyFile: promiseForm(copyFileAsync),
-	realpath: promiseForm(realpathAsync),
+	realpath: promiseForm(realpathNativeAsync),
 	access: promiseForm(accessAsync),
 	constants,
 };

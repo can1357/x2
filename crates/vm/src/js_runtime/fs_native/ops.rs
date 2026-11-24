@@ -16,7 +16,7 @@
 //! `posixpath`: descriptors are opened close-on-exec, `EINTR` is retried (PEP 475) and
 //! ignored by `close`; `rmtree` is `shutil.rmtree`'s descriptor-based walk, `copyFile` is
 //! `shutil.copyfile` (`fcopyfile` on Darwin, `copy_file_range`/`sendfile` on Linux, then a
-//! read/write loop), `realpath` is `posixpath.realpath(os.path.abspath(path))` after a `stat`.
+//! read/write loop). `realpath` canonicalizes the supplied path on the filesystem.
 //! Paths cross as bytes in Python's file system encoding: UTF-8 with `surrogateescape` on
 //! POSIX and `surrogatepass` on Windows (WTF-8), both ways, as `posix`/`nt` do.
 //!
@@ -311,7 +311,7 @@ fn bool_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<bool> {
 const FS_ERRORS: &str = if cfg!(windows) { "surrogatepass" } else { "surrogateescape" };
 
 /// A path argument (a string, encoded with [`FS_ERRORS`], or Python bytes) as a C string.
-fn path_arg(rt: &mut Rt, value: Value) -> PyResult<CString> {
+pub(super) fn path_arg(rt: &mut Rt, value: Value) -> PyResult<CString> {
     let (data, text) = if let Some(text) = Gc::<Str>::downcast(value) {
         let errors = intern::intern_static(rt, FS_ERRORS)?;
         (string::encode(rt, text, Value::MISSING, errors)?, true)
@@ -482,7 +482,6 @@ fn read_buffer(
 
 #[cfg(unix)]
 mod unix {
-    use std::collections::HashMap;
     use std::ffi::{CStr, CString, OsStr};
     use std::io;
     use std::mem::MaybeUninit;
@@ -540,7 +539,8 @@ mod unix {
                 check(unsafe { libc::rename(from.as_ptr(), to.as_ptr()) }).map(unit)
             }
             Request::CopyFile { from, to, exclusive } => copy_file(&from, &to, exclusive).map(unit),
-            Request::Realpath(path) => realpath(&path).map(Output::Path),
+            Request::Realpath(path) => std::fs::canonicalize(OsStr::from_bytes(path.as_bytes()))
+                .map(|p| Output::Path(p.into_os_string().into_vec())),
             Request::Access { path, mode } => {
                 // SAFETY: `path` is a valid NUL-terminated string.
                 check(unsafe { libc::access(path.as_ptr(), mode) }).map(unit)
@@ -1023,139 +1023,6 @@ mod unix {
     /// `shutil.copyfileobj`: `COPY_BUFSIZE` reads, each written in full.
     fn copy_loop(source: RawFd, target: RawFd) -> io::Result<()> {
         super::copy_buffer(usize::MAX, COPY_BUFSIZE, |ptr, len| read_into(source, ptr, len), |data| write_all(target, data)).map(|_| ())
-    }
-
-    /// `posixpath.realpath(os.path.abspath(path))` once `os.stat` of the absolute path succeeds
-    /// (the synchronous `realpathSync`); the `stat` error otherwise.
-    fn realpath(path: &CStr) -> io::Result<Vec<u8>> {
-        let absolute = abspath(path.to_bytes())?;
-        let c = CString::new(absolute.as_slice()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-        stat_at(libc::AT_FDCWD, &c, 0)?;
-        Ok(resolve(&absolute))
-    }
-
-    /// `os.path.abspath`: joined to `os.getcwd()` when relative, then `normpath`.
-    fn abspath(path: &[u8]) -> io::Result<Vec<u8>> {
-        if path.starts_with(b"/") {
-            return Ok(normpath(path));
-        }
-        let mut joined = std::env::current_dir()?.into_os_string().into_vec();
-        // `posixpath.join(cwd, path)`.
-        if !joined.is_empty() && !joined.ends_with(b"/") {
-            joined.push(b'/');
-        }
-        joined.extend_from_slice(path);
-        Ok(normpath(&joined))
-    }
-
-    /// `posixpath.normpath`: `.` and empty components dropped, `..` folded lexically, exactly two
-    /// leading slashes kept.
-    fn normpath(path: &[u8]) -> Vec<u8> {
-        if path.is_empty() {
-            return b".".to_vec();
-        }
-        // `posixpath.splitroot`.
-        let (initial, rest): (&[u8], &[u8]) = if !path.starts_with(b"/") {
-            (b"", path)
-        } else if !path[1..].starts_with(b"/") || path[2..].starts_with(b"/") {
-            (b"/", &path[1..])
-        } else {
-            (b"//", &path[2..])
-        };
-        let mut components: Vec<&[u8]> = Vec::new();
-        for component in rest.split(|&byte| byte == b'/') {
-            if component.is_empty() || component == b"." {
-                continue;
-            }
-            if component != b".."
-                || (initial.is_empty() && components.is_empty())
-                || components.last() == Some(&&b".."[..])
-            {
-                components.push(component);
-            } else if !components.is_empty() {
-                components.pop();
-            }
-        }
-        let mut out = initial.to_vec();
-        out.extend_from_slice(&components.join(&b'/'));
-        if out.is_empty() { b".".to_vec() } else { out }
-    }
-
-    /// A `posixpath.realpath` stack part: a component, or the marker that the symlink at the path
-    /// it carries is fully resolved.
-    enum Part<'a> {
-        Name(&'a [u8]),
-        Owned(Vec<u8>),
-        Resolved(Vec<u8>),
-    }
-
-    /// `posixpath.realpath(filename)` (`strict=False`) of an absolute `filename`: components
-    /// resolved left to right with `lstat`/`readlink`, symlink loops and failures leaving the
-    /// path as written from there on.
-    fn resolve(filename: &[u8]) -> Vec<u8> {
-        let trimmed = {
-            let end = filename.iter().rposition(|&byte| byte != b'/').map_or(0, |index| index + 1);
-            &filename[..end]
-        };
-        let mut rest: Vec<Part<'_>> = trimmed.split(|&byte| byte == b'/').rev().map(Part::Name).collect();
-        let mut part_count = rest.len();
-        let mut path = b"/".to_vec();
-        // Symlink path -> its fully resolved target (`None` while being resolved).
-        let mut seen: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
-        while part_count > 0 {
-            let name = match rest.pop().expect("part_count counts the stacked parts") {
-                Part::Resolved(link) => {
-                    seen.insert(link, Some(path.clone()));
-                    continue;
-                }
-                Part::Name(name) => name.to_vec(),
-                Part::Owned(name) => name,
-            };
-            part_count -= 1;
-            if name.is_empty() || name == b"." {
-                continue;
-            }
-            if name == b".." {
-                let cut = path.iter().rposition(|&byte| byte == b'/').unwrap_or(0);
-                path.truncate(cut.max(1));
-                continue;
-            }
-            let mut newpath = path.clone();
-            if newpath != b"/" {
-                newpath.push(b'/');
-            }
-            newpath.extend_from_slice(&name);
-            let Ok(c) = CString::new(newpath.as_slice()) else {
-                path = newpath;
-                continue;
-            };
-            match stat_at(libc::AT_FDCWD, &c, libc::AT_SYMLINK_NOFOLLOW) {
-                Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFLNK => {}
-                _ => {
-                    path = newpath;
-                    continue;
-                }
-            }
-            if let Some(resolved) = seen.get(&newpath) {
-                // A cached target, or an unresolved one: a symlink loop.
-                path = resolved.clone().unwrap_or(newpath);
-                continue;
-            }
-            let Ok(target) = std::fs::read_link(OsStr::from_bytes(&newpath)) else {
-                path = newpath;
-                continue;
-            };
-            let target = target.into_os_string().into_vec();
-            if target.starts_with(b"/") {
-                path = b"/".to_vec();
-            }
-            seen.insert(newpath.clone(), None);
-            rest.push(Part::Resolved(newpath));
-            let parts: Vec<Vec<u8>> = target.split(|&byte| byte == b'/').map(<[u8]>::to_vec).collect();
-            part_count += parts.len();
-            rest.extend(parts.into_iter().rev().map(Part::Owned));
-        }
-        path
     }
 
     /// The text of a path for a message (`str(path)`; undecodable bytes as U+FFFD).

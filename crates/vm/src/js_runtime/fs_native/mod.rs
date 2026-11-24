@@ -19,10 +19,11 @@ use super::add_natives;
 use super::vm_of;
 
 static MODULE: StateKey = StateKey::new("js.library.fs");
-static METHODS: &[MethodDef] = &[MethodDef::method(
-    "submit",
-    NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: submit },
-)];
+static METHODS: &[MethodDef] = &[
+    MethodDef::method("submit", NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: submit }),
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    MethodDef::method("realpathSync", NativeFn::Positional { min: 1, max: 1, f: realpath_sync }),
+];
 
 /// Returns the private filesystem submission module.
 pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
@@ -38,6 +39,13 @@ pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
         vm.set_state(&MODULE, value);
         Ok(value)
     })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn realpath_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let path = ops::path_arg(rt, args[0])?;
+    let out = ops::Request::Realpath(path).execute().map_err(|e| ops::failure(rt, e))?;
+    ops::materialize(rt, out)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]

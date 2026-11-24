@@ -8,7 +8,7 @@
 //! extensions), `readdir` is `listdir`'s `FindFirstFileW` walk, `unlink` removes directory
 //! links with `RemoveDirectoryW`, `rmtree` is `shutil`'s non-descriptor walk, `copyFile` is
 //! `shutil.copyfile`'s read/write loop, `realpath` is `GetFinalPathNameByHandleW` of the
-//! absolute path. Where Node and Python differ, Node wins as on POSIX: `rename` replaces an
+//! opened path. Where Node and Python differ, Node wins as on POSIX: `rename` replaces an
 //! existing target, `access` reports `EPERM` for writing a read-only file, `ctime` is the
 //! change time and `birthtime` the creation time, `blksize` is 4096 and `blocks` the
 //! allocation size in 512-byte units.
@@ -154,7 +154,6 @@ unsafe extern "system" {
     fn DeleteFileW(name: *const u16) -> Bool;
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> Bool;
     fn GetFileAttributesW(name: *const u16) -> u32;
-    fn GetFullPathNameW(name: *const u16, length: u32, buffer: *mut u16, file_part: *mut *mut u16) -> u32;
     fn GetFinalPathNameByHandleW(file: Handle, buffer: *mut u16, length: u32, flags: u32) -> u32;
 }
 
@@ -866,43 +865,22 @@ fn repr(path: &[u16]) -> String {
     out
 }
 
-/// `os.path.abspath` (`GetFullPathNameW`), NUL-terminated.
-fn full_path(path: &[u16]) -> io::Result<Vec<u16>> {
-    let mut full = fill_wide(|buffer, length| {
-        // SAFETY: `path` is NUL-terminated; `buffer` holds `length` units.
-        unsafe { GetFullPathNameW(path.as_ptr(), length, buffer, core::ptr::null_mut()) }
-    })?;
-    full.push(0);
-    Ok(full)
-}
-
-/// The synchronous `realpathSync`: `os.stat` of the absolute path (its error otherwise), then
-/// `ntpath.realpath`: the final path of the opened entry without the `\\?\` prefix (`\\?\UNC\`
-/// becomes `\\`), or the absolute path when the entry cannot be opened.
+/// Open the supplied path as-is and return its normalized DOS name, without the verbatim prefix.
 fn realpath(path: &[u16]) -> io::Result<Vec<u16>> {
-    let absolute = full_path(path)?;
-    stat_path(&absolute, true)?;
-    let Ok(handle) = open_handle(&absolute, 0, FILE_FLAG_BACKUP_SEMANTICS) else {
-        return Ok(text(&absolute).to_vec());
-    };
-    let Ok(resolved) = fill_wide(|buffer, length| {
-        // SAFETY: `handle` is open; `buffer` holds `length` units; 0 asks for the normalized
-        // DOS name.
+    let handle = open_handle(path, 0, FILE_FLAG_BACKUP_SEMANTICS)?;
+    let mut resolved = fill_wide(|buffer, length| {
+        // SAFETY: `handle` is open and `buffer` holds `length` units.
         unsafe { GetFinalPathNameByHandleW(handle.as_raw_handle(), buffer, length, 0) }
-    }) else {
-        return Ok(text(&absolute).to_vec());
-    };
-    let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
-    let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
-    Ok(if let Some(rest) = resolved.strip_prefix(unc.as_slice()) {
-        let mut out: Vec<u16> = r"\\".encode_utf16().collect();
-        out.extend_from_slice(rest);
-        out
-    } else if let Some(rest) = resolved.strip_prefix(prefix.as_slice()) {
-        rest.to_vec()
-    } else {
-        resolved
-    })
+    })?;
+    // `\\?\UNC\server\share` becomes `\\server\share`; `\\?\C:\...` becomes `C:\...`.
+    const VERBATIM: &[u16] = &[92, 92, 63, 92];
+    const VERBATIM_UNC: &[u16] = &[92, 92, 63, 92, 85, 78, 67, 92];
+    if resolved.starts_with(VERBATIM_UNC) {
+        resolved.drain(2..VERBATIM_UNC.len());
+    } else if resolved.starts_with(VERBATIM) {
+        resolved.drain(..VERBATIM.len());
+    }
+    Ok(resolved)
 }
 
 /// `access` as libuv does it (and `nt.access`): the entry's attributes must be readable, and
