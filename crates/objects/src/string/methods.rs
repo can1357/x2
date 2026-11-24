@@ -657,58 +657,86 @@ fn expandtabs(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyRes
     result.finish(rt)
 }
 
-fn translate(rt: &mut Rt, this: Value, table: Value) -> PyResult<Value> {
-    let source = receiver(this);
-    // Empty until the first code point that maps to something else, which copies the
-    // unchanged prefix (Go's `strings.Map`); the table is still asked once per code point.
-    let mut result = Builder::new();
-    let mut started = false;
-    for (index, cp) in code_points(source).enumerate() {
-        let key = int::from_i64(rt, i64::from(cp))?;
-        let value = match container::getitem(rt, table, key) {
-            Err(_) if rt.catch(Exc::LookupError) => {
-                if started {
-                    result.push(rt, cp)?;
-                }
-                continue;
-            }
-            other => other?,
-        };
-        let text = Gc::<Str>::downcast(value);
-        let point = if value.is_none() || text.is_some() {
-            None
-        } else if value.is_int_or_bool()
-            || value.is_bigint()
-            || rt.has_type_flags(value, TypeFlags::INT_SUBCLASS)
-        {
-            let value = int::to_exact(rt, value)?;
-            let Some(value) = int::to_i64(value).filter(|&cp| (0..=0x10_FFFF).contains(&cp)) else {
-                return Err(rt.raise(
-                    Exc::ValueError,
-                    "character mapping must be in range(0x110000)",
-                ));
-            };
-            Some(value as u32)
-        } else {
+/// What `str.translate`'s table maps one code point to.
+enum Mapping {
+    /// A `LookupError`: the code point stays.
+    Keep,
+    /// `None`: the code point is deleted.
+    Delete,
+    Point(u32),
+    Text(Gc<Str>),
+}
+
+/// The table's mapping of `cp` (CPython `charmaptranslate_lookup`), validated.
+fn translate_lookup(rt: &mut Rt, table: Value, cp: u32) -> PyResult<Mapping> {
+    let key = int::from_i64(rt, i64::from(cp))?;
+    let value = match container::getitem(rt, table, key) {
+        Err(_) if rt.catch(Exc::LookupError) => return Ok(Mapping::Keep),
+        other => other?,
+    };
+    if value.is_none() {
+        return Ok(Mapping::Delete);
+    }
+    if let Some(text) = Gc::<Str>::downcast(value) {
+        return Ok(Mapping::Text(text));
+    }
+    if value.is_int_or_bool()
+        || value.is_bigint()
+        || rt.has_type_flags(value, TypeFlags::INT_SUBCLASS)
+    {
+        let value = int::to_exact(rt, value)?;
+        let Some(value) = int::to_i64(value).filter(|&cp| (0..=0x10_FFFF).contains(&cp)) else {
             return Err(rt.raise(
-                Exc::TypeError,
-                "character mapping must return integer, None or str",
+                Exc::ValueError,
+                "character mapping must be in range(0x110000)",
             ));
         };
-        if !started {
-            let same = point == Some(cp)
-                || text.is_some_and(|text| len(text) == 1 && text.point(0) == cp);
-            if same {
-                continue;
-            }
-            result.reserve(rt, len(source))?;
+        return Ok(Mapping::Point(value as u32));
+    }
+    Err(rt.raise(
+        Exc::TypeError,
+        "character mapping must return integer, None or str",
+    ))
+}
+
+fn translate(rt: &mut Rt, this: Value, table: Value) -> PyResult<Value> {
+    let source = receiver(this);
+    let count = len(source);
+    // Empty until the first code point that maps to something else, which copies the
+    // unchanged prefix (Go's `strings.Map`).
+    let mut result = Builder::new();
+    let mut started = false;
+    let mut index = 0;
+    while index < count {
+        let cp = source.point(index);
+        let mapping = translate_lookup(rt, table, cp)?;
+        let same = match mapping {
+            Mapping::Keep => true,
+            Mapping::Point(point) => point == cp,
+            Mapping::Text(text) => len(text) == 1 && text.point(0) == cp,
+            Mapping::Delete => false,
+        };
+        if !started && !same {
+            result.reserve(rt, count)?;
             result.extend(rt, code_points(source).take(index))?;
             started = true;
         }
-        if let Some(text) = text {
-            result.extend(rt, code_points(text))?;
-        } else if let Some(point) = point {
-            result.push(rt, point)?;
+        index += 1;
+        match mapping {
+            Mapping::Keep if started => result.push(rt, cp)?,
+            Mapping::Point(point) if started => result.push(rt, point)?,
+            Mapping::Text(text) if started => result.extend(rt, code_points(text))?,
+            Mapping::Delete => {
+                // As CPython: a deletion asks the table about the code points after it
+                // until one is not deleted, which the next step asks again.
+                while index < count {
+                    match translate_lookup(rt, table, source.point(index))? {
+                        Mapping::Delete => index += 1,
+                        _ => break,
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if started {
