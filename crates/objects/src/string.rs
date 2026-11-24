@@ -419,9 +419,10 @@ pub(crate) fn allocation(
     length: usize,
     maximum: u32,
 ) -> PyResult<Gc<Str>> {
-    let (width, size) = storage_size(rt, length, maximum)?;
+    let width = width_for(maximum);
+    let size = storage_size(rt, length, width)?;
     let text = rt.alloc::<Str>(ty, size)?;
-    init_fields(text, length, width, maximum);
+    init_fields(text, length, width, maximum < 128);
     Ok(text)
 }
 
@@ -431,12 +432,18 @@ pub(crate) fn allocation(
 /// formatters), where the width and often the length are known.
 #[inline(always)]
 pub(crate) fn unfilled_allocation(rt: &mut Rt, length: usize, maximum: u32) -> PyResult<Gc<Str>> {
-    let (width, size) = storage_size(rt, length, maximum)?;
+    unfilled_with_width(rt, length, width_for(maximum), maximum < 128)
+}
+
+/// As `unfilled_allocation`, when the code-unit width and ASCII flag are already known.
+#[inline(always)]
+fn unfilled_with_width(rt: &mut Rt, length: usize, width: usize, ascii: bool) -> PyResult<Gc<Str>> {
+    let size = storage_size(rt, length, width)?;
     let ty = rt.ty(BuiltinType::Str);
     // SAFETY: the collector reads only `length` and `state`, written below before anything
     // can allocate; the payload is written by the caller before the string is published.
     let text = unsafe { rt.alloc_uninit::<Str>(ty, size)? };
-    init_fields(text, length, width, maximum);
+    init_fields(text, length, width, ascii);
     clear_utf16_index(text);
     // SAFETY: the terminator unit lies within the allocation sized above, aligned for its
     // width (the payload is 8-aligned).
@@ -451,17 +458,19 @@ pub(crate) fn unfilled_allocation(rt: &mut Rt, length: usize, maximum: u32) -> P
     Ok(text)
 }
 
-/// The code-unit width and the allocation size of a string of `length` code points below
-/// `maximum`; `MemoryError` when it cannot exist.
-fn storage_size(rt: &mut Rt, length: usize, maximum: u32) -> PyResult<(usize, usize)> {
-    let width = if maximum <= 255 {
+const fn width_for(maximum: u32) -> usize {
+    if maximum <= 255 {
         1
     } else if maximum <= 65535 {
         2
     } else {
         4
-    };
-    let size = length
+    }
+}
+
+/// Allocation size for `length` code units of `width` bytes, or `MemoryError` if too large.
+fn storage_size(rt: &mut Rt, length: usize, width: usize) -> PyResult<usize> {
+    length
         .checked_add(1)
         .and_then(|n| n.checked_mul(width))
         .and_then(|n| match width {
@@ -470,15 +479,14 @@ fn storage_size(rt: &mut Rt, length: usize, maximum: u32) -> PyResult<(usize, us
         })
         .and_then(|n| n.checked_add(size_of::<Str>()))
         .filter(|&size| isize::try_from(size).is_ok())
-        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-    Ok((width, size))
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))
 }
 
 /// Writes the fields of a fresh string in place, without reading the possibly uncleared
 /// old bytes.
-fn init_fields(text: Gc<Str>, length: usize, width: usize, maximum: u32) {
+fn init_fields(text: Gc<Str>, length: usize, width: usize, ascii: bool) {
     let fields = text.as_ptr();
-    let state = width as u32 | if maximum < 128 { ASCII } else { 0 };
+    let state = width as u32 | if ascii { ASCII } else { 0 };
     // SAFETY: `text` is a fresh, unpublished allocation of at least `size_of::<Str>()` bytes.
     unsafe {
         (&raw mut (*fields).hash).write(Cell::new(-1));
@@ -1651,69 +1659,99 @@ fn combine_surrogates(high: u32, low: u32) -> u32 {
 /// JavaScript repetition preserves UTF-16 units, combining adjacent surrogate halves.
 /// The caller enforces its UTF-16 length limit before allocation.
 pub fn repeat_utf16(rt: &mut Rt, text: Gc<Str>, count: usize) -> PyResult<Value> {
-    repeat(rt, text, count, RepeatUnits::Utf16)
+    if count > 1 && text.width() != 1 && len(text) > 1 {
+        let points = decoded_points(text).count();
+        let joins = joins_surrogates(text, text);
+        if joins || points != len(text) {
+            return repeat_decoded(rt, text, count, points, joins);
+        }
+    }
+    repeat(rt, text, count)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RepeatUnits {
-    CodePoints,
-    Utf16,
+/// The result has `count` periods, plus one extra point when UTF-16 boundaries join.
+#[inline]
+fn repeated_length(rt: &mut Rt, period: usize, count: usize, edge: usize) -> PyResult<usize> {
+    period
+        .checked_mul(count)
+        .and_then(|n| n.checked_add(edge))
+        .filter(|&n| isize::try_from(n).is_ok())
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "repeated string is too long"))
 }
 
-fn repeat(rt: &mut Rt, text: Gc<Str>, count: usize, units: RepeatUnits) -> PyResult<Value> {
-    if count == 0 || len(text) == 0 {
+/// Repeat stored code points verbatim, preserving the source representation (including a
+/// C-allocated string whose width is larger than its contents need).
+fn repeat(rt: &mut Rt, text: Gc<Str>, count: usize) -> PyResult<Value> {
+    let points = len(text);
+    if count == 0 || points == 0 {
         return Ok(rt.shared.get().consts.empty_str);
     }
     if count == 1 {
         return exact(rt, text);
     }
-    let wide_utf16 = units == RepeatUnits::Utf16 && text.width() != 1 && len(text) > 1;
-    let points = if wide_utf16 { decoded_points(text).count() } else { len(text) };
-    let joins = wide_utf16 && joins_surrogates(text, text);
+
+    let length = repeated_length(rt, points, count, 0)?;
+    let width = text.width();
+    let result = unfilled_with_width(rt, length, width, is_ascii(text))?;
+    let period = points * width;
+    let total = length * width;
+    // SAFETY: the fresh inline result has exactly the source width and `total` writable
+    // bytes. The source may be a prefix; payload() points to its readable `period` bytes.
+    unsafe {
+        let source = text.payload();
+        let output = result.tail().cast_mut();
+        if period == 1 {
+            ptr::write_bytes(output, source.read(), total);
+        } else {
+            copy_bytes(source, output, period);
+            repeat_prefix(output, period, total);
+        }
+    }
+    Ok(result.value(rt))
+}
+
+/// At least one surrogate pair must be decoded. This always requires four-byte units.
+fn repeat_decoded(
+    rt: &mut Rt,
+    text: Gc<Str>,
+    count: usize,
+    points: usize,
+    joins: bool,
+) -> PyResult<Value> {
     // For L-mid-H with joining halves, the result is L (mid-HL) ... mid H:
     // one leading low, a periodic interior, and a final unpaired high.
     let edge = usize::from(joins);
     let period = points - edge;
-    let length = period
-        .checked_mul(count)
-        .and_then(|n| n.checked_add(edge))
-        .filter(|&n| isize::try_from(n).is_ok())
-        .ok_or_else(|| rt.raise(Exc::OverflowError, "repeated string is too long"))?;
-    let merged = joins || points != len(text);
-    let maximum = if merged { 0x10_FFFF } else { maximum_for(text) };
-    let result = unfilled_allocation(rt, length, maximum)?;
-    if !merged {
-        copy_into(result, 0, text);
-    } else {
-        for (index, cp) in decoded_points(text).take(period).enumerate() {
-            write_point(result, index, cp);
-        }
-        if joins {
-            let high = text.point(len(text) - 1);
-            write_point(result, period, combine_surrogates(high, text.point(0)));
-            write_point(result, length - 1, high);
-        }
+    let length = repeated_length(rt, period, count, edge)?;
+    let result = unfilled_with_width(rt, length, 4, false)?;
+    for (index, cp) in decoded_points(text).take(period).enumerate() {
+        write_point(result, index, cp);
     }
-
-    let width = result.width();
-    let total = (length - 2 * edge) * width;
-    let mut filled = period * width;
-    // SAFETY: the fresh result has an initialized period starting at `edge`. Every
-    // subsequent copy is from that initialized prefix to a disjoint range in the
-    // same payload, stopping before the final high surrogate when boundaries join.
+    if joins {
+        let high = text.point(len(text) - 1);
+        write_point(result, period, combine_surrogates(high, text.point(0)));
+        write_point(result, length - 1, high);
+    }
+    // SAFETY: a full period starting at `edge` is initialized; exclude the final
+    // unpaired high as well when boundaries join. The result is freshly allocated inline.
     unsafe {
-        let output = result.payload().cast_mut().add(edge * width);
-        if filled == 1 {
-            ptr::write_bytes(output.add(1), output.read(), total - 1);
-        } else {
-            while filled < total {
-                let size = filled.min(total - filled);
-                ptr::copy_nonoverlapping(output, output.add(filled), size);
-                filled += size;
-            }
-        }
+        let output = result.tail().cast_mut().add(edge * 4);
+        repeat_prefix(output, period * 4, (length - 2 * edge) * 4);
     }
     Ok(result.value(rt))
+}
+
+/// # Safety
+/// `output` is writable for `total` bytes, with its first `filled` bytes initialized
+/// and `0 < filled <= total`. Double this prefix until the result is full.
+#[inline]
+unsafe fn repeat_prefix(output: *mut u8, mut filled: usize, total: usize) {
+    while filled < total {
+        let size = filled.min(total - filled);
+        // SAFETY: only the initialized prefix is read; the destination is disjoint.
+        unsafe { copy_bytes(output, output.add(filled), size) };
+        filled += size;
+    }
 }
 
 /// The JavaScript string of the strs `parts` concatenated: their code points in order with

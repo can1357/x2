@@ -72,7 +72,8 @@ pub(super) fn append(
     length: usize,
     maximum: u32,
 ) -> PyResult<Value> {
-    let (width, _) = storage_size(rt, length, maximum)?;
+    let width = super::width_for(maximum);
+    storage_size(rt, length, width)?;
     let previous = if !left.has_inline_units() && left.width() == width {
         let backing = left.prefix().backing;
         // SAFETY: `left` traces the buffer; both fields were initialized at creation.
@@ -91,7 +92,7 @@ pub(super) fn append(
     // SAFETY: initialize both header fields and the traceable tail before allocating again.
     // The inputs remain native roots across allocation (GC rule G1).
     let result = unsafe { rt.alloc_uninit::<Str>(ty, size)? };
-    init_fields(result, length, width, maximum);
+    init_fields(result, length, width, maximum < 128);
     let tail = result.tail().cast_mut().cast::<Prefix>();
     // SAFETY: aligned, freshly allocated tail, exclusively initialized before publication.
     unsafe {

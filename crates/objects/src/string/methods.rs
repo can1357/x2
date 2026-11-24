@@ -454,7 +454,7 @@ fn repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     // Called directly (`'a'.__mul__(x)`), the method reports `__index__`'s error, as
     // CPython's `sq_repeat` wrapper does; the `*` operator checks first (`number::repeat_slot`).
     let count = number::index_isize(rt, count, Some(Exc::OverflowError))?;
-    super::repeat(rt, receiver(this), count.max(0) as usize, super::RepeatUnits::CodePoints)
+    super::repeat(rt, receiver(this), count.max(0) as usize)
 }
 
 macro_rules! comparison {

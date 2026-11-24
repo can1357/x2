@@ -131,6 +131,36 @@ fn keyed_source_hash_matches_cpython() {
 }
 
 #[test]
+fn repeat_preserves_capi_width_and_decodes_pairs_only_for_utf16() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    // A C extension can request four-byte storage for text containing only BMP units.
+    let points = [0xDC00_u32, 0xD800, 0xDC00, 0xD800];
+    let source = string::new_zeroed(rt, points.len(), 0x10_FFFF).expect("over-wide str");
+    // SAFETY: the fresh four-byte payload holds exactly these four code points.
+    unsafe {
+        string::fresh_data_ptr(source)
+            .cast::<u32>()
+            .copy_from_nonoverlapping(points.as_ptr(), points.len());
+    }
+
+    let value = source.value(rt);
+    let python = objects::number::sequence_repeat(rt, value, 3).expect("Python repeat");
+    let python = Gc::<Str>::exact(python).expect("exact str");
+    assert_eq!(string::unit_width(python), 4);
+    assert_eq!(string::code_points(python).collect::<Vec<_>>(), points.repeat(3));
+
+    // UTF-16 joins the pair within each copy as well as across both boundaries.
+    let js = string::repeat_utf16(rt, source, 3).expect("JS repeat");
+    let js = Gc::<Str>::exact(js).expect("exact str");
+    assert_eq!(
+        string::code_points(js).collect::<Vec<_>>(),
+        [0xDC00, 0x1_0000, 0x1_0000, 0x1_0000, 0x1_0000, 0x1_0000, 0xD800]
+    );
+    runtime.verify_heap();
+}
+
+#[test]
 fn substring_reuses_full_ranges_and_copies_once_with_canonical_width() {
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;
