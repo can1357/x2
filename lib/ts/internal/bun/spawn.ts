@@ -3,12 +3,12 @@
 // bun-v1.4.4).
 //
 // Options are read in Bun's order with Bun's messages. The child starts through
-// `internal:spawn`'s `posix_spawn`/`fork` (the executable is looked up first, as libuv's
-// execvp does, so a missing one throws `Executable not found in $PATH`). Its exit and its
-// pipes wake the event loop through the host reactor (ADR 0185): the exit is reaped on the
-// loop thread, stdout and stderr are read into buffers or `ReadableStream`s, stdin is a
-// `FileSink` (or fed from a Blob, buffer or `ReadableStream`). `spawnSync` waits in
-// `internal:spawn`'s `runSync`, which runs no JS at all: no timer, I/O or IPC callback of the
+// `internal:spawn`'s `uv_spawn` (the executable is looked up first, as libuv's execvp does, so
+// a missing one throws `Executable not found in $PATH`). Its exit and its pipes are libuv
+// handles (ADR 0202): the exit arrives through `uv_exit_cb`, stdout and stderr are read through
+// `uv_read_start` into buffers or `ReadableStream`s, and stdin is a `FileSink` (or fed from a
+// Blob, buffer or `ReadableStream`). `spawnSync` waits in `internal:spawn`'s `runSync`, which
+// runs the child on a private libuv loop and no JS at all: no timer, I/O or IPC callback of the
 // program can fire before it returns.
 
 import * as io from "internal:spawn";
@@ -35,8 +35,6 @@ import { which } from "internal:bun/which";
 type Dynamic = any;
 type Callback = (...args: Dynamic[]) => unknown;
 
-const READABLE = 1;
-const EAGAIN: number = errno.EAGAIN;
 const CHUNK = 65536;
 /** `spawn`'s mark on the errno of a failure to enter the cgroup. */
 const CGROUP_FAILURE = 0x10000;
@@ -573,139 +571,147 @@ function openCgroup(target: { path: string } | { fd: number }): number {
 
 interface Started {
 	pid: number;
-	/** The parent's end of each piped stdio (-1 when not piped). */
+	/** The libuv process handle, for `watchExit`/`processRef`. */
+	process: number;
+	/** The parent's pipe handle id of each piped stdio (0 when not piped). */
 	parent: number[];
-	/** The parent's end of each extra descriptor (null when none). */
+	/** The parent's descriptor of each extra pipe (null when none). */
 	extra: (number | null)[];
-	ipcFd: number;
+	/** The parent's IPC pipe handle id (-1 when none). */
+	ipc: number;
 }
 
-/** Opens the child's ends, starts it, and closes what the parent does not keep. */
-function start(spec: Spawn): Started {
-	const childFds: number[] = [];
-	const parent: number[] = [-1, -1, -1];
-	const extra: (number | null)[] = [];
-	const closeAfter: number[] = [];
-	let ipcFd = -1;
-	const fail = (code: number, syscall: string, path?: string): never => {
-		for (const fd of closeAfter) io.close(fd);
-		for (const fd of parent) if (fd >= 0) io.close(fd);
-		for (const fd of extra) if (fd !== null) io.close(fd);
-		if (spec.terminalInline) spec.terminal?.close();
-		throw systemError(code, syscall, path);
-	};
-	const pipe = (): [number, number] => {
-		const ends = io.pipe();
-		if (typeof ends === "number") fail(-ends, "pipe");
-		return ends;
-	};
-	const socketpair = (): [number, number] => {
-		const ends = io.socketpair();
-		if (typeof ends === "number") fail(-ends, "socketpair");
-		return ends;
-	};
+/** The child's stdio plan: a descriptor number per slot (or -1 for a closed one), `"pipe"`, or
+ * `"ipc"`; libuv creates the pipe ends. */
+interface SlotPlan {
+	slots: (number | string)[];
+	/** The slot index of the IPC channel (-1 when none). */
+	ipcSlot: number;
+}
+
+/**
+ * Describes every child descriptor. `"inherit"` and `"fd"` pass the child its own descriptor;
+ * `"ignore"`/`"path"` open one into `opened` (the caller closes those after the child starts);
+ * pipes — the stdio ones and the IPC channel — are left to libuv.
+ */
+function buildSlots(spec: Spawn, opened: number[]): SlotPlan {
 	const open = (path: string, flags: number): number => {
 		const fd: number = io.open(path, flags, 0o664);
-		if (fd < 0) fail(-fd, "open", path);
-		closeAfter.push(fd);
+		if (fd < 0) {
+			for (const held of opened) io.close(held);
+			if (spec.terminalInline) spec.terminal?.close();
+			throw systemError(-fd, "open", path);
+		}
+		opened.push(fd);
 		return fd;
 	};
+	const slots: (number | string)[] = [];
+	const extras = spec.extra.slice();
+	if (spec.ipc !== null && !extras.some(entry => entry.kind === "ipc")) extras.push({ kind: "ipc" });
+	let ipcSlot = -1;
 	for (let i = 0; i < 3; i++) {
 		const entry = spec.stdio[i];
 		switch (entry.kind) {
 			case "inherit":
-				childFds.push(-1);
+				slots.push(i);
 				break;
 			case "ignore":
-				childFds.push(open("/dev/null", i === 0 ? O_RDONLY : O_WRONLY));
+				slots.push(open("/dev/null", i === 0 ? O_RDONLY : O_WRONLY));
 				break;
 			case "fd":
-				childFds.push(entry.fd);
+				slots.push(entry.fd);
 				break;
 			case "path":
-				childFds.push(open(entry.path, i === 0 ? O_RDONLY : O_WRONLY | O_CREAT | O_TRUNC));
+				slots.push(open(entry.path, i === 0 ? O_RDONLY : O_WRONLY | O_CREAT | O_TRUNC));
 				break;
-			default: {
-				const [readEnd, writeEnd] = pipe();
-				const [childEnd, parentEnd] = i === 0 ? [readEnd, writeEnd] : [writeEnd, readEnd];
-				childFds.push(childEnd);
-				closeAfter.push(childEnd);
-				parent[i] = parentEnd;
-			}
+			default:
+				slots.push("pipe");
 		}
 	}
-	const extras = spec.extra.slice();
-	if (spec.ipc !== null && !extras.some(entry => entry.kind === "ipc")) extras.push({ kind: "ipc" });
 	for (let j = 0; j < extras.length; j++) {
 		const entry = extras[j];
 		const target = 3 + j;
 		switch (entry.kind) {
 			case "inherit":
-				childFds.push(target);
-				extra.push(null);
+				slots.push(target);
 				break;
 			case "fd":
-				childFds.push(entry.fd);
-				extra.push(null);
+				slots.push(entry.fd);
 				break;
 			case "path":
-				childFds.push(open(entry.path, O_WRONLY | O_CREAT | O_TRUNC));
-				extra.push(null);
+				slots.push(open(entry.path, O_WRONLY | O_CREAT | O_TRUNC));
 				break;
 			case "ignore":
-				childFds.push(-1);
-				extra.push(null);
+				slots.push(-1);
 				break;
-			default: {
-				const [mine, theirs] = socketpair();
-				childFds.push(theirs);
-				closeAfter.push(theirs);
-				if (entry.kind === "ipc") {
-					if (spec.ipc !== null && ipcFd < 0) {
-						ipcFd = mine;
-						spec.env.push(`NODE_CHANNEL_FD=${target}`, `NODE_CHANNEL_SERIALIZATION_MODE=${spec.serialization}`);
-						extra.push(null);
-					} else extra.push(mine);
-				} else extra.push(mine);
-			}
+			case "ipc":
+				if (spec.ipc !== null && ipcSlot < 0) {
+					ipcSlot = target;
+					slots.push("ipc");
+					spec.env.push(`NODE_CHANNEL_FD=${target}`, `NODE_CHANNEL_SERIALIZATION_MODE=${spec.serialization}`);
+				} else slots.push("pipe");
+				break;
+			default:
+				slots.push("pipe");
 		}
 	}
+	return { slots, ipcSlot };
+}
+
+/** Opens the child's ends, starts it through libuv, and returns the handles the parent keeps. */
+function start(spec: Spawn): Started {
+	const opened: number[] = [];
+	const { slots, ipcSlot } = buildSlots(spec, opened);
 	let cgroupFd = -1;
 	if (spec.cgroup !== undefined) {
 		try {
 			cgroupFd = openCgroup(spec.cgroup);
 		} catch (error) {
-			for (const fd of closeAfter) io.close(fd);
-			for (const fd of parent) if (fd >= 0) io.close(fd);
-			for (const fd of extra) if (fd !== null) io.close(fd);
-			if (ipcFd >= 0) io.close(ipcFd);
+			for (const fd of opened) io.close(fd);
 			if (spec.terminalInline) spec.terminal?.close();
 			throw error;
 		}
-		closeAfter.push(cgroupFd);
+		opened.push(cgroupFd);
 	}
 	flushPythonStdio();
-	const slave = spec.terminalInline && spec.terminal !== null ? spec.terminal[kSlaveFd] : -1;
-	const pid: number = io.spawn(spec.file, spec.argv, spec.env, spec.cwd ?? null, childFds, spec.detached, spec.uid ?? null, spec.gid ?? null, slave, cgroupFd);
-	for (const fd of closeAfter) io.close(fd);
-	closeAfter.length = 0;
-	if (pid < 0 && spec.cgroup !== undefined && (-pid & CGROUP_FAILURE) !== 0) {
-		for (const fd of parent) if (fd >= 0) io.close(fd);
-		for (const fd of extra) if (fd !== null) io.close(fd);
-		if (ipcFd >= 0) io.close(ipcFd);
+	const detached = spec.detached || spec.terminal !== null;
+	const result: number | number[] = io.spawn(
+		spec.file,
+		spec.argv,
+		spec.env,
+		spec.cwd ?? null,
+		slots,
+		detached,
+		spec.uid ?? null,
+		spec.gid ?? null,
+		cgroupFd,
+	);
+	for (const fd of opened) io.close(fd);
+	opened.length = 0;
+	if (typeof result === "number") {
+		const pid = result;
 		if (spec.terminalInline) spec.terminal?.close();
-		throw cgroupError(-pid & ~CGROUP_FAILURE, "clone3", spec.cgroup);
-	}
-	if (pid < 0) {
+		if (pid < 0 && spec.cgroup !== undefined && (-pid & CGROUP_FAILURE) !== 0) {
+			throw cgroupError(-pid & ~CGROUP_FAILURE, "clone3", spec.cgroup);
+		}
 		const code = -pid;
-		if (ipcFd >= 0) io.close(ipcFd);
 		const display = spec.argv[0];
 		if (code === errno.EACCES || code === errno.ENOENT || code === errno.EPERM || code === errno.EISDIR || code === errno.ENOTDIR || code === errno.EMFILE || code === errno.ENFILE) {
-			fail(code, "posix_spawn", display);
+			throw systemError(code, "posix_spawn", display);
 		}
-		fail(code, "posix_spawn");
+		throw systemError(code, "posix_spawn");
 	}
-	return { pid, parent, extra, ipcFd };
+	const handles = result;
+	const parent = [-1, -1, -1];
+	for (let i = 0; i < 3; i++) parent[i] = handles[2 + i] ?? 0;
+	const extra: (number | null)[] = [];
+	for (let j = 0; j < slots.length - 3; j++) {
+		const slot = 3 + j;
+		const handle = handles[2 + slot] ?? 0;
+		extra.push(handle > 0 && slot !== ipcSlot ? io.pipeFd(handle) : null);
+	}
+	const ipc = ipcSlot >= 0 ? handles[2 + ipcSlot] ?? 0 : -1;
+	return { pid: handles[0], process: handles[1], parent, extra, ipc };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -714,8 +720,8 @@ function start(spec: Spawn): Started {
 
 /** Reads a child's stdout or stderr: into a buffer until `stream()` is asked for, then into it. */
 class PipeReader {
-	#fd: number;
-	#token = 0;
+	#handle: number;
+	#reading = false;
 	#chunks: Uint8Array[] = [];
 	#size = 0;
 	#done = false;
@@ -725,58 +731,54 @@ class PipeReader {
 	#limit: number;
 	#onOverflow: () => void;
 
-	constructor(fd: number, limit: number, lazy: boolean, onOverflow: () => void) {
-		this.#fd = fd;
+	constructor(handle: number, limit: number, lazy: boolean, onOverflow: () => void) {
+		this.#handle = handle;
 		this.#limit = limit;
 		this.#onOverflow = onOverflow;
-		io.setNonblocking(fd, true);
 		if (!lazy) this.#watch();
 	}
 
 	#watch(): void {
-		if (this.#token !== 0 || this.#done) return;
-		this.#token = io.watch(this.#fd, READABLE, () => this.read());
-		if (!this.#refed) io.setRef(this.#token, false);
+		if (this.#reading || this.#done) return;
+		this.#reading = true;
+		io.pipeRead(this.#handle, (chunk: Uint8Array | number | null) => this.#onChunk(chunk));
+		if (!this.#refed) io.pipeRef(this.#handle, false);
 	}
 
-	/** Reads what is ready now. */
-	read(): void {
-		while (!this.#done) {
-			const chunk = io.read(this.#fd, CHUNK);
-			if (typeof chunk === "number") {
-				if (-chunk === EAGAIN) return;
-				this.#error = systemError(-chunk, "read");
-				this.#finish();
-				return;
-			}
-			if (chunk === null) {
-				this.#finish();
-				return;
-			}
-			this.#size += chunk.length;
-			if (this.#controller !== null) this.#controller.enqueue(chunk);
-			else this.#chunks.push(chunk);
-			if (this.#limit > 0 && this.#size > this.#limit) {
-				this.#limit = 0;
-				this.#onOverflow();
-			}
+	/** One read report: bytes, end of file (`null`) or a negative errno. */
+	#onChunk(chunk: Uint8Array | number | null): void {
+		if (this.#done) return;
+		if (typeof chunk === "number") {
+			this.#error = systemError(-chunk, "read");
+			this.#finish();
+			return;
+		}
+		if (chunk === null) {
+			this.#finish();
+			return;
+		}
+		this.#size += chunk.length;
+		if (this.#controller !== null) this.#controller.enqueue(chunk);
+		else this.#chunks.push(chunk);
+		if (this.#limit > 0 && this.#size > this.#limit) {
+			this.#limit = 0;
+			this.#onOverflow();
 		}
 	}
 
 	/** Stops waiting for end of file (a killed child's grandchild may hold the pipe). */
 	close(): void {
-		this.read();
 		this.#finish();
 	}
 
 	ref(): void {
 		this.#refed = true;
-		if (this.#token !== 0) io.setRef(this.#token, true);
+		if (this.#reading) io.pipeRef(this.#handle, true);
 	}
 
 	unref(): void {
 		this.#refed = false;
-		if (this.#token !== 0) io.setRef(this.#token, false);
+		if (this.#reading) io.pipeRef(this.#handle, false);
 	}
 
 	/** The output as a `ReadableStream`: what was buffered, then the rest as it arrives. */
@@ -805,11 +807,11 @@ class PipeReader {
 	#finish(): void {
 		if (this.#done) return;
 		this.#done = true;
-		if (this.#token !== 0) {
-			io.unwatch(this.#token);
-			this.#token = 0;
+		if (this.#reading) {
+			io.pipeReadStop(this.#handle);
+			this.#reading = false;
 		}
-		io.close(this.#fd);
+		io.pipeClose(this.#handle);
 		const controller = this.#controller;
 		this.#controller = null;
 		if (controller !== null) {
@@ -938,11 +940,11 @@ export class Subprocess {
 		this.#ownsTerminal = spec.terminalInline;
 		if (spec.terminalInline) spec.terminal?.[kMarkInlineSpawned]();
 		const stdin = spec.stdio[0];
-		const stdinFd = started.parent[0];
+		const stdinHandle = started.parent[0];
 		if (stdin.kind === "fd") this.#stdin = { kind: "fd", fd: stdin.fd };
-		else if (stdinFd < 0) this.#stdin = { kind: "none" };
+		else if (stdinHandle <= 0) this.#stdin = { kind: "none" };
 		else {
-			const sink = FileSink.create(stdinFd, () => {
+			const sink = FileSink.createHandle(stdinHandle, () => {
 				if ("closed" in this.#stdin) this.#stdin.closed = true;
 			});
 			if (stdin.kind === "bytes") {
@@ -957,8 +959,8 @@ export class Subprocess {
 		}
 		this.#stdout = this.#output(spec, started, 1);
 		this.#stderr = this.#output(spec, started, 2);
-		if (started.ipcFd >= 0) {
-			this.#ipc = new IpcChannel(started.ipcFd, spec.serialization, {
+		if (started.ipc >= 0) {
+			this.#ipc = new IpcChannel(started.ipc, spec.serialization, {
 				message: (message: unknown, internal: boolean) => {
 					if (!internal) this.#ipcCallback?.call(this, message, this, undefined);
 				},
@@ -969,7 +971,7 @@ export class Subprocess {
 				},
 			});
 		}
-		this.#exitToken = io.watchExit(this.#pid, (info: ExitInfo) => this.#exited(info));
+		this.#exitToken = io.watchExit(started.process, (info: ExitInfo) => this.#exited(info));
 		if (spec.timeout !== undefined) {
 			this.#timer = setTimeout(() => {
 				this.#timer = null;
@@ -992,9 +994,9 @@ export class Subprocess {
 	#output(spec: Spawn, started: Started, i: 1 | 2): OutputState {
 		const entry = spec.stdio[i];
 		if (entry.kind === "fd") return { kind: "fd", fd: entry.fd };
-		const fd = started.parent[i];
-		if (fd < 0) return { kind: "none" };
-		const reader = new PipeReader(fd, spec.maxBuffer ?? 0, spec.lazy, () => {
+		const handle = started.parent[i];
+		if (handle <= 0) return { kind: "none" };
+		const reader = new PipeReader(handle, spec.maxBuffer ?? 0, spec.lazy, () => {
 			this.#boundedWait = true;
 			this.#tryKill(this.#killSignal);
 		});
@@ -1085,14 +1087,14 @@ export class Subprocess {
 	}
 
 	ref(): void {
-		if (this.#exitToken !== 0) io.setRef(this.#exitToken, true);
+		if (this.#exitToken !== 0) io.processRef(this.#exitToken, true);
 		if (!this.#stdinObserved && "sink" in this.#stdin) this.#stdin.sink.ref();
 		if (this.#stdoutValue === kInternal && this.#stdout.kind === "pipe") this.#stdout.reader.ref();
 		if (this.#stderrValue === kInternal && this.#stderr.kind === "pipe") this.#stderr.reader.ref();
 	}
 
 	unref(): void {
-		if (this.#exitToken !== 0) io.setRef(this.#exitToken, false);
+		if (this.#exitToken !== 0) io.processRef(this.#exitToken, false);
 		if (!this.#stdinObserved && "sink" in this.#stdin) this.#stdin.sink.unref();
 		if (this.#stdoutValue === kInternal && this.#stdout.kind === "pipe") this.#stdout.reader.unref();
 		if (this.#stderrValue === kInternal && this.#stderr.kind === "pipe") this.#stderr.reader.unref();
@@ -1176,7 +1178,6 @@ export class Subprocess {
 		for (const output of [this.#stdout, this.#stderr]) {
 			if (output.kind !== "pipe") continue;
 			if (this.#boundedWait) output.reader.close();
-			else output.reader.read();
 		}
 		const exited = this.#exitedPromise;
 		if (exited !== null) {
@@ -1248,21 +1249,46 @@ export function spawn(cmd?: unknown, options: unknown = undefined): Subprocess {
 export function spawnSync(cmd?: unknown, options: unknown = undefined): Dynamic {
 	const spec = readOptions(true, cmd, options);
 	if (spec.stdio[0].kind === "pipe") spec.stdio[0] = { kind: "ignore" };
-	const started = start(spec);
+	const opened: number[] = [];
+	const { slots } = buildSlots(spec, opened);
+	let cgroupFd = -1;
+	if (spec.cgroup !== undefined) {
+		try {
+			cgroupFd = openCgroup(spec.cgroup);
+		} catch (error) {
+			for (const fd of opened) io.close(fd);
+			throw error;
+		}
+		opened.push(cgroupFd);
+	}
 	const stdin = spec.stdio[0];
-	const [status, stdout, stderr, timedOut, overflow] = io.runSync(
-		started.pid,
-		started.parent[0],
+	flushPythonStdio();
+	const outcome: number | number[] = io.runSync(
+		spec.file,
+		spec.argv,
+		spec.env,
+		spec.cwd ?? null,
+		slots,
 		stdin.kind === "bytes" ? stdin.bytes : undefined,
-		started.parent[1],
-		started.parent[2],
 		spec.timeout ?? -1,
 		spec.maxBuffer ?? -1,
 		spec.killSignal,
-	) as [ExitInfo, Uint8Array | undefined, Uint8Array | undefined, boolean, number];
-	// As in Bun, the parent's ends of extra pipes stay open while the child runs and are
-	// neither read nor returned.
-	for (const fd of started.extra) if (fd !== null) io.close(fd);
+		spec.uid ?? null,
+		spec.gid ?? null,
+		cgroupFd,
+	);
+	for (const fd of opened) io.close(fd);
+	opened.length = 0;
+	if (typeof outcome === "number") {
+		const code = -outcome;
+		if (spec.cgroup !== undefined && (code & CGROUP_FAILURE) !== 0) throw cgroupError(code & ~CGROUP_FAILURE, "clone3", spec.cgroup);
+		const display = spec.argv[0];
+		if (code === errno.EACCES || code === errno.ENOENT || code === errno.EPERM || code === errno.EISDIR || code === errno.ENOTDIR || code === errno.EMFILE || code === errno.ENFILE) {
+			throw systemError(code, "posix_spawn", display);
+		}
+		throw systemError(code, "posix_spawn");
+	}
+	const [status, stdout, stderr, timedOut, overflow, pid] = outcome as [ExitInfo, Uint8Array | undefined, Uint8Array | undefined, boolean, number, number];
 	if (status[2] !== 0) throw systemError(status[2], "waitpid");
 	const exitCode = status[0];
 	const result: Dynamic = {};
@@ -1274,7 +1300,7 @@ export function spawnSync(cmd?: unknown, options: unknown = undefined): Dynamic 
 	result.resourceUsage = new ResourceUsage(kInternal, status.slice(3) as number[]);
 	if (spec.timeout !== undefined) result.exitedDueToTimeout = timedOut;
 	if (spec.maxBuffer !== undefined) result.exitedDueToMaxBuffer = overflow !== 0;
-	result.pid = started.pid;
+	result.pid = pid;
 	return result;
 }
 

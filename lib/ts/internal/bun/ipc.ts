@@ -9,10 +9,10 @@
 //   2 a message, 3 an internal message, 4 a message whose Buffers are restored on receipt
 //   (`[message, buffers]` envelope, `internal/serialization_buffers`). The sender opens with
 //   the version packet.
-// The socket is read and written through the host reactor (ADR 0185) under one watch, whose
-// writable interest is on only while a backlog waits; a send the socket cannot take now
-// stays queued (`send` returns false) and goes out when it drains. When the peer goes away
-// the sends still queued fail with `EPIPE`, as Node's do.
+// The channel is a libuv pipe (ADR 0202) read through `uv_read_start` and written through
+// `uv_try_write`, with the rest queued in a `uv_write` while the pipe is full; a send the pipe
+// cannot take now stays queued (`send` returns false) and goes out when it drains. When the
+// peer goes away the sends still queued fail with `EPIPE`, as Node's do.
 
 import * as io from "internal:spawn";
 import * as errno from "py:errno";
@@ -28,10 +28,6 @@ type Dynamic = any;
 
 export type Mode = "json" | "advanced";
 
-const READABLE = 1;
-const WRITABLE = 2;
-const HANGUP = 4;
-const ERROR = 8;
 const EAGAIN: number = errno.EAGAIN;
 const EPIPE: number = errno.EPIPE;
 const VERSION = 2;
@@ -128,24 +124,23 @@ function encode(mode: Mode, message: unknown, internal: boolean): Uint8Array {
 }
 
 export class IpcChannel {
-	#fd: number;
+	#handle: number;
 	#mode: Mode;
 	#hooks: ChannelHooks;
-	#token = 0;
-	#events = READABLE;
 	#input: Uint8Array = new Uint8Array(0);
 	#output: Outgoing[] = [];
 	#offset = 0;
 	#connected = true;
 	#closing = false;
 	#refed = true;
+	/** A queued pipe write is in flight waiting for the pipe. */
+	#writing = false;
 
-	constructor(fd: number, mode: Mode, hooks: ChannelHooks) {
-		this.#fd = fd;
+	constructor(handle: number, mode: Mode, hooks: ChannelHooks) {
+		this.#handle = handle;
 		this.#mode = mode;
 		this.#hooks = hooks;
-		io.setNonblocking(fd, true);
-		this.#token = io.watch(fd, READABLE, (bits: number) => this.#onReady(bits));
+		io.pipeRead(handle, (chunk: Uint8Array | number | null) => this.#onChunk(chunk));
 		if (mode === "advanced") this.#queue({ bytes: header(T_VERSION, VERSION), callback: null });
 	}
 
@@ -167,17 +162,17 @@ export class IpcChannel {
 	disconnect(): void {
 		if (!this.#connected || this.#closing) return;
 		this.#closing = true;
-		if (this.#output.length === 0) this.#close();
+		if (this.#output.length === 0 && !this.#writing) this.#close();
 	}
 
 	ref(): void {
 		this.#refed = true;
-		if (this.#token !== 0) io.setRef(this.#token, true);
+		if (this.#connected) io.pipeRef(this.#handle, true);
 	}
 
 	unref(): void {
 		this.#refed = false;
-		if (this.#token !== 0) io.setRef(this.#token, false);
+		if (this.#connected) io.pipeRef(this.#handle, false);
 	}
 
 	hasRef(): boolean {
@@ -188,22 +183,24 @@ export class IpcChannel {
 		this.#output.push(item);
 		if (this.#output.length > 1) return false;
 		this.#flush();
-		return this.#output.length === 0;
+		return this.#output.length === 0 && !this.#writing;
 	}
 
 	#flush(): void {
-		while (this.#output.length > 0 && this.#connected) {
+		while (this.#output.length > 0 && this.#connected && !this.#writing) {
 			const item = this.#output[0];
-			const written: number = io.write(this.#fd, item.bytes, this.#offset);
+			const written: number = io.pipeWrite(this.#handle, item.bytes, this.#offset);
 			if (written < 0) {
 				if (-written === EAGAIN) {
-					this.#setEvents(READABLE | WRITABLE);
+					this.#writing = true;
+					io.pipeWriteAsync(this.#handle, item.bytes.subarray(this.#offset), 0, (n: number) => this.#onWrote(n));
 					return;
 				}
 				this.#fail(systemError(-written, "write"));
 				return;
 			}
 			this.#offset += written;
+			if (written === 0) return;
 			if (this.#offset < item.bytes.length) continue;
 			this.#output.shift();
 			this.#offset = 0;
@@ -211,40 +208,44 @@ export class IpcChannel {
 			if (callback !== null) nextTick(callback, null);
 		}
 		if (!this.#connected) return;
-		this.#setEvents(READABLE);
-		if (this.#closing) this.#close();
+		if (this.#closing && !this.#writing) this.#close();
 	}
 
-	/** Changes the watch's interest: `WRITABLE` joins `READABLE` while a backlog waits. */
-	#setEvents(events: number): void {
-		if (events === this.#events) return;
-		this.#events = events;
-		io.setEvents(this.#token, events);
-	}
-
-	#onReady(bits: number): void {
-		if (bits & (READABLE | HANGUP | ERROR)) this.#onReadable();
-		if (this.#connected && this.#output.length > 0 && bits & (WRITABLE | HANGUP | ERROR)) this.#flush();
-	}
-
-	#onReadable(): void {
-		for (;;) {
-			const chunk = io.read(this.#fd, 65536);
-			if (typeof chunk === "number") {
-				if (-chunk === EAGAIN) break;
-				this.#peerClosed();
-				return;
-			}
-			if (chunk === null) {
-				this.#decode();
-				this.#peerClosed();
-				return;
-			}
-			const joined = new Uint8Array(this.#input.length + chunk.length);
-			joined.set(this.#input, 0);
-			joined.set(chunk, this.#input.length);
-			this.#input = joined;
+	/** A queued write finished: carry on and, if asked, close the drained channel. */
+	#onWrote(written: number): void {
+		this.#writing = false;
+		if (!this.#connected) return;
+		if (written < 0) {
+			this.#fail(systemError(-written, "write"));
+			return;
 		}
+		this.#offset += written;
+		const item = this.#output[0];
+		if (item !== undefined && this.#offset >= item.bytes.length) {
+			this.#output.shift();
+			this.#offset = 0;
+			const callback = item.callback;
+			if (callback !== null) nextTick(callback, null);
+		}
+		this.#flush();
+	}
+
+	/** One read report: bytes, end of file (`null`) or a negative errno. */
+	#onChunk(chunk: Uint8Array | number | null): void {
+		if (!this.#connected) return;
+		if (typeof chunk === "number") {
+			this.#peerClosed();
+			return;
+		}
+		if (chunk === null) {
+			this.#decode();
+			this.#peerClosed();
+			return;
+		}
+		const joined = new Uint8Array(this.#input.length + chunk.length);
+		joined.set(this.#input, 0);
+		joined.set(chunk, this.#input.length);
+		this.#input = joined;
 		this.#decode();
 	}
 
@@ -303,6 +304,7 @@ export class IpcChannel {
 	}
 
 	#fail(error: Error): void {
+		this.#writing = false;
 		const pending = this.#output;
 		this.#output = [];
 		for (const item of pending) {
@@ -314,11 +316,15 @@ export class IpcChannel {
 	#close(): void {
 		if (!this.#connected) return;
 		this.#connected = false;
-		io.unwatch(this.#token);
-		this.#token = 0;
-		io.close(this.#fd);
+		io.pipeReadStop(this.#handle);
+		io.pipeClose(this.#handle);
 		this.#hooks.close();
 	}
+}
+
+/** The channel over an inherited descriptor (`NODE_CHANNEL_FD`): wraps it in a libuv pipe. */
+export function channelFromFd(fd: number, mode: Mode, hooks: ChannelHooks): IpcChannel {
+	return new IpcChannel(io.pipeOpen(fd, true), mode, hooks);
 }
 
 /** `ERR_IPC_CHANNEL_CLOSED` with `message`. */
@@ -362,4 +368,4 @@ export function validateMessage(message: unknown): void {
 	}
 }
 
-export default { IpcChannel, channelClosed, sendArguments, validateMessage };
+export default { IpcChannel, channelFromFd, channelClosed, sendArguments, validateMessage };

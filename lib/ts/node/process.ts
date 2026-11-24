@@ -642,10 +642,10 @@ function setupChannel(): void {
 		posix.unsetenv(name);
 	}
 	if (!(fd >= 0)) return;
-	const { IpcChannel, channelClosed, sendArguments, validateMessage } = natives.builtin("internal:bun/ipc");
+	const { channelFromFd, channelClosed, sendArguments, validateMessage } = natives.builtin("internal:bun/ipc");
 	const target = process as Dynamic;
 	target.connected = true;
-	const channel = new IpcChannel(fd, mode, {
+	const channel = channelFromFd(fd, mode, {
 		message: (message: unknown, internal: boolean) => {
 			if (!internal) process.emit("message", message, undefined);
 		},
