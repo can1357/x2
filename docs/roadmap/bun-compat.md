@@ -445,6 +445,8 @@ Web tests: `js/web/{fetch 73, websocket 33, request 4, abort 3, url 3, urlpatter
   RSA-PSS, ECDSA, Ed25519/Ed448), DH/ECDH/X25519, scrypt/pbkdf2/hkdf/argon2, `X509Certificate`,
   `generateKeyPair*`, prime generation.
 - **Web Crypto:** `crypto.subtle` and the `crypto`/`Crypto`/`CryptoKey` globals (570 refs).
+  `crypto.subtle` (internal:crypto/subtle) has SHA digests and HMAC keys so far; the AES, RSA,
+  EC, Ed25519 and KDF algorithms reject with `NotSupportedError`.
 - **Implementation:** shares primitives with x2's `ssl`/`hashlib` implementations.
 - **Tests:** `js/web/crypto` 2, `js/bun/crypto` 3.
 

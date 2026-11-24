@@ -1,6 +1,6 @@
 // internal:webcrypto — the Web Crypto `Crypto` object (`globalThis.crypto`,
-// `require('node:crypto').webcrypto`) with `getRandomValues` and `randomUUID`.
-// `crypto.subtle` is not provided.
+// `require('node:crypto').webcrypto`) with `getRandomValues`, `randomUUID` and `subtle`
+// (internal:crypto/subtle: SHA digests and HMAC keys only).
 //
 // Ported from Node.js lib/internal/crypto/webcrypto.js.
 //
@@ -27,6 +27,7 @@
 
 import { codedError, invalidThis } from "internal:errors";
 import * as random from "internal:crypto/random";
+import { subtle, type SubtleCrypto } from "internal:crypto/subtle";
 
 const kConstruct = Symbol("kConstruct");
 
@@ -50,6 +51,11 @@ export class Crypto {
 	randomUUID(): string {
 		if (!(this instanceof Crypto)) throw invalidThis("Crypto");
 		return random.randomUUID();
+	}
+
+	get subtle(): SubtleCrypto {
+		if (!(this instanceof Crypto)) throw invalidThis("Crypto");
+		return subtle;
 	}
 
 	get [Symbol.toStringTag](): string {

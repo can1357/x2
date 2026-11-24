@@ -10,8 +10,7 @@
 // - proxies and weak collections come from the native `internal:types` checks.
 // A check for a kind the runtime does not provide (a global that is absent) is
 // `false`, since no such value can exist. `isExternal` (V8 embedder values) and
-// `isKeyObject`/`isCryptoKey` (no crypto key objects) are always `false` for the
-// same reason.
+// `isKeyObject` (no `KeyObject`s) are always `false` for the same reason.
 
 import * as builtins from "py:builtins";
 import { isModuleNamespaceObject, isProxy, isWeakMap, isWeakSet } from "internal:types";
@@ -207,8 +206,9 @@ export function isKeyObject(_value: unknown): boolean {
 	return false;
 }
 
-export function isCryptoKey(_value: unknown): boolean {
-	return false;
+export function isCryptoKey(value: unknown): boolean {
+	// The global loads `internal:crypto/subtle` on first use, not with `node:util`.
+	return value instanceof globalThis.CryptoKey;
 }
 
 export default {

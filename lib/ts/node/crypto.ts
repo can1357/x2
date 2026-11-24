@@ -1,6 +1,7 @@
 // node:crypto — hashing, HMAC, key derivation (PBKDF2, scrypt, HKDF), randomness and
 // the Web Crypto `crypto` object, over Python's `_hashlib` and `posix.urandom`.
-// Ciphers, keys, signatures, Diffie-Hellman and `subtle` are not provided.
+// Ciphers, keys, signatures and Diffie-Hellman are not provided; `subtle` has SHA digests
+// and HMAC keys only.
 //
 // Ported from Node.js lib/crypto.js, lib/internal/crypto/pbkdf2.js, scrypt.js and
 // hkdf.js; the parameter checks Node delegates to OpenSSL (scrypt memory limits,
@@ -35,6 +36,7 @@ import { nextTick } from "internal:loop";
 import { callKw } from "internal:pyutil";
 import { validateFunction, validateInt32, validateInteger, validateString, validateUint32 } from "internal:validators";
 import { crypto as webcrypto } from "internal:webcrypto";
+import { subtle } from "internal:crypto/subtle";
 import { Hash, Hmac, createHash, createHmac, digestSize, getHashes, hash, hmacDigest, newPythonHash } from "internal:crypto/hash";
 import { randomBytes, randomFill, randomFillSync, randomInt, randomUUID } from "internal:crypto/random";
 import {
@@ -396,6 +398,7 @@ export {
 	randomFillSync,
 	randomInt,
 	randomUUID,
+	subtle,
 	webcrypto,
 };
 
@@ -421,5 +424,6 @@ export default {
 	timingSafeEqual,
 	getFips,
 	constants,
+	subtle,
 	webcrypto,
 };
