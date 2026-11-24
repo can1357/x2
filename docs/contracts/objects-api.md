@@ -1654,6 +1654,10 @@ dictionary.
 An ordinary JS property read can use a live inline field without a bytecode cache, including
 reads from native code. This requires generic `__getattribute__`, an unchanged prototype chain
 (no reparenting), and no class member of that name. A materialised instance uses normal lookup.
+The interpreter remembers the last such slot for repeated reads. A hit requires the same name
+identity, collection epoch, and receiver type version, and reads the current instance's live
+slot, not a saved value. String wrappers do not populate the cache: a virtual index can be
+present on one instance and absent on another.
 
 **Writes** (`attrs::generic_setattr`, no data descriptor): the name's index `i` in the
 shared keys (appending it when absent and fewer than `K` keys exist):

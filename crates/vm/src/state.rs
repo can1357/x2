@@ -501,6 +501,8 @@ pub struct Interpreter {
     /// Module- and class-scope name lookups (`LOAD_NAME`/`STORE_NAME`), direct-mapped by
     /// name; see [`NameSlot`].
     pub(crate) name_cache: [Cell<NameSlot>; NAME_SLOTS],
+    /// Last ordinary JS inline field read without a bytecode-site cache; guarded by type version.
+    pub(crate) js_field: Cell<NameSlot>,
     /// `--cache-stats` counters.
     cache_stats: Option<Box<CacheStats>>,
     /// The collector's view of this state.
@@ -570,11 +572,9 @@ const _: () = assert!(offset_of!(Interpreter, rt) == 0);
 /// Entries of the interpreter’s name cache.
 pub(crate) const NAME_SLOTS: usize = 256;
 
-/// One resolution of a namespace name: the `str` whose bits are `name` is entry `index`
-/// (`u32::MAX`: absent) of the dict whose keys version is `version`, recorded when the heap
-/// had run `epoch` collections. A keys version is unique within a runtime and names a dict
-/// with fixed key positions; no collection since means no object died, so `name` is still
-/// the object the entry was recorded for.
+/// A name's storage index guarded by a dict keys version (namespace lookup) or type version
+/// (JS instance field lookup). The collection epoch protects the unrooted name bits against
+/// address reuse. Namespace lookups also record absent names and admission candidates.
 #[derive(Clone, Copy)]
 pub(crate) struct NameSlot {
     pub(crate) name: u64,
@@ -622,6 +622,7 @@ impl Interpreter {
             fail_materialise: false,
             jit: None,
             name_cache: [const { Cell::new(NameSlot::EMPTY) }; NAME_SLOTS],
+            js_field: Cell::new(NameSlot::EMPTY),
             cache_stats: config.cache_stats.then(Box::default),
             config,
             builtins: Value::NONE,

@@ -70,6 +70,32 @@ console.log(Reflect.defineProperty(box, "extra", { value: 3 }), Object.isExtensi
 "#, "true 99 99 1 5\nfalse false true\nfalse false\n");
 }
 
+/// Native `emit` reads `_events` on each receiver, even after a sibling of the same
+/// class replaces its inline field with a getter or the field moves to the prototype.
+#[test]
+fn native_listener_table_lookup() {
+    check("native_listener_table", r#"
+const emit = require("events").EventEmitter.prototype.emit;
+let seen = "", reads = 0;
+const table = id => ({ ping() { seen += id; } });
+class A { pad = table("!"); _events = table("a"); }
+class B { _events = table("c"); pad = table("!"); }
+const a = new A(), sibling = new A();
+const fire = receiver => emit.call(receiver, "ping");
+fire(a);
+a._events = table("b");
+fire(a);
+fire(new B());
+Object.defineProperty(sibling, "_events", { get() { ++reads; return table("g"); } });
+fire(a);
+fire(sibling);
+delete a._events;
+A.prototype._events = table("p");
+fire(a);
+console.log(seen, reads);
+"#, "abcbgp 1\n");
+}
+
 /// Different insertion orders and a later own method must not reuse another receiver's slot.
 #[test]
 fn materialized_instance_namespaces() {

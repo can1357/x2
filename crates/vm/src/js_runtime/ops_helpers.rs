@@ -26,7 +26,7 @@ use super::{
     call_this, globals, int_value, is_callable, name, new_str, number_value, promise, properties,
     rust_text, state_rt, str_is, symbols, type_error, type_rt, utf16_units,
 };
-use crate::state::VmThread;
+use crate::state::{NameSlot, VmThread};
 
 /// The longest prototype chain walked before giving up (guards against cycles).
 pub(super) const MAX_CHAIN: usize = 10_000;
@@ -1405,23 +1405,46 @@ pub fn get_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
 
 /// An unshadowed inline field below the JS exotic-object hooks. Defining an own
 /// descriptor materializes the instance dict and retires its inline values.
-fn inline_class_field(rt: &Rt, obj: Value, name: Gc<Str>) -> Option<Value> {
+fn inline_class_field(rt: &mut Rt, obj: Value, name: Gc<Str>) -> Option<Value> {
     let ty = Gc::<instance::Instance>::downcast(obj)?.ty();
     if !super::class_prototype::is_js_class(ty) {
         return None;
     }
     string::hash(rt, name);
-    let index = attrs::key_index(ty, name)?;
-    let value = instance::inline_value(obj, index as u32)?;
-    (attribute::uses_generic_getattribute(rt, ty)
-        && !super::class_prototype::reparented(rt, ty)
-        && mro::lookup_cached(rt, ty, name).is_none())
-        .then_some(value)
+    let index = attrs::key_index(ty, name)? as u32;
+    let value = instance::inline_value(obj, index)?;
+    if !attribute::uses_generic_getattribute(rt, ty)
+        || super::class_prototype::reparented(rt, ty)
+        || mro::lookup_cached(rt, ty, name).is_some()
+    {
+        return None;
+    }
+    let version = ty.version.get();
+    // A String wrapper's virtual indices depend on its contents, not just its class.
+    if version != 0 && !super::is_js_instance(rt, obj, &globals::JS_STRING_CTOR) {
+        let slot = NameSlot { name: name.value(rt).to_bits(), epoch: rt.heap().collection_count(), version, index };
+        super::vm_of(rt).interpreter().js_field.set(slot);
+    }
+    Some(value)
 }
 
 /// Ordinary `[[Get]]` of a non-symbol key, below the typed-array hook (which falls back
 /// here, so this must never call back into it).
 pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
+    if obj.is_obj() && key.is_str() {
+        let slot = super::vm_of(rt).interpreter().js_field.get();
+        if slot.name == key.to_bits()
+            && slot.version == rt.type_of(obj).version.get()
+            && slot.epoch == rt.heap().collection_count()
+            && let Some(value) = instance::inline_value(obj, slot.index)
+        {
+            return Ok(unbind_js_method(rt, obj, value));
+        }
+    }
+    get_ordinary_prop_uncached(rt, obj, key)
+}
+
+fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     let key = if key.is_str() { key } else { js_to_string(rt, key)? };
     let text = Gc::<Str>::exact(key);
     if Gc::<Dict>::downcast(obj).is_some() {
