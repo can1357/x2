@@ -236,6 +236,13 @@ pub fn allocate_code(len: usize) -> io::Result<NonNull<u8>> {
     }
 }
 
+/// Selects execute (not write) access to all `MAP_JIT` pages on the calling thread.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn enable_jit_execution() {
+    // SAFETY: changes only the calling thread's JIT permission.
+    unsafe { libc::pthread_jit_write_protect_np(1) };
+}
+
 /// Makes written code executable. The caller retains the allocation on failure.
 ///
 /// # Safety
@@ -246,7 +253,7 @@ pub unsafe fn seal_code(base: NonNull<u8>, mapped_len: usize, code_len: usize) -
     // SAFETY: caller owns and synchronizes the entire mapping through publication.
     unsafe {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        libc::pthread_jit_write_protect_np(1);
+        enable_jit_execution();
         #[cfg(windows)]
         protect(base, mapped_len, Access::ReadExecute)?;
         flush_instruction_cache(base, code_len)?;

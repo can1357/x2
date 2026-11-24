@@ -974,6 +974,10 @@ impl VmThread {
     /// signal wake-up word start afresh. The old GIL is leaked: a thread that vanished may have
     /// held its mutex.
     pub fn after_fork_child(&mut self) {
+        // Darwin copied the MAP_JIT pages, but execute access is a thread setting.
+        // Restore it before any callback or suspended native frame runs inherited code.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        pal::memory::enable_jit_execution();
         let current = self.state;
         assert!(!current.is_null(), "fork() from a thread running Python");
         ThreadReaders::after_fork_child();

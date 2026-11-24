@@ -428,7 +428,9 @@ over its part of the reservation by `mach_vm_remap` with `VM_FLAGS_FIXED |
 VM_FLAGS_OVERWRITE`, which replaces the reserved pages in one step; the copy keeps the
 per-thread write protection (a failed remap stops growth). A trace that does not fit the
 usable free space grows the area and is assembled again; `reserve_for(len)` grows first (the
-baseline tier knows its length).
+baseline tier knows its length). The fork child explicitly selects execute access on its
+surviving thread before running callbacks or returning to inherited machine code. The pages
+are inherited, but their `MAP_JIT` write/execute restriction is a per-thread setting.
 
 Failures (map, protect, full) are errors that abort the trace; a full area (that cannot
 grow) flushes every trace and retries once.

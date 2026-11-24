@@ -442,6 +442,30 @@ mod tests {
         assert_eq!((call(entry), call(second)), (7, 42));
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn fork_child_can_execute_inherited_code_before_compiling_anything() {
+        let mut interpreter = vm::Interpreter::new(vm::VmConfig::default()).expect("interpreter");
+        let mut area = McodeArea::new(1 << 16).expect("map");
+        let entry = install(&mut area, RET42);
+        // SAFETY: only this test's thread uses the interpreter and the inherited area.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            // Exercise the bad starting permission deterministically. No reservation is
+            // open and the area's metadata still says that the code is executable.
+            // SAFETY: the child is single-threaded, and this is not JIT code.
+            unsafe { libc::pthread_jit_write_protect_np(0) };
+            interpreter.main_context_mut().after_fork_child();
+            // SAFETY: exit just the child, without running the parent's destructors.
+            unsafe { libc::_exit(i32::from(call(entry) != 42)) };
+        }
+        let mut status = 0;
+        // SAFETY: pid is our child and status is writable.
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+        assert_eq!(status, 0, "unexpected wait status: {status}");
+    }
+
     #[test]
     fn abort_and_drop_leave_the_area_unchanged() {
         let mut area = McodeArea::new(1 << 16).expect("map");
