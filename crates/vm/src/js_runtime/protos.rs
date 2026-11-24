@@ -950,19 +950,32 @@ fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return callback_arrays::collect(rt, args, len, true);
     }
     let callback = iteration_callback(rt, args)?;
-    let out = list::with_capacity(rt, 0)?;
     abi::rooted(rt, 2, |rt, roots| {
-        roots.set(1, out.value(rt));
+        let mut output = None;
         for index in 0..len {
             if let Some(value) = indexed_item(rt, items, index)? {
                 // The callback can remove `value` from the input and trigger a GC.
                 roots.set(0, value);
                 if js_truthy(visit(rt, &callback, value, index, args[0])?) {
+                    let out = match output {
+                        Some(out) => out,
+                        None => {
+                            // Default species: no guest can see the result yet. Put the usual
+                            // first append's four slots inline, bounded by the remaining input.
+                            let out = list::with_capacity(rt, (len - index).min(4))?;
+                            roots.set(1, out.value(rt));
+                            output = Some(out);
+                            out
+                        }
+                    };
                     list::append(rt, out, roots[0])?;
                 }
             }
         }
-        Ok(out.value(rt))
+        match output {
+            Some(out) => Ok(out.value(rt)),
+            None => list::from_slice(rt, &[]),
+        }
     })
 }
 

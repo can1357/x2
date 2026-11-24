@@ -120,6 +120,14 @@ check([2 ** 46, 2 ** 46, 2 ** 46].reduce((a, b) => a + b), 211106232532992, "red
 check([1, 2].map(function (x) { return x * this.m; }, { m: 3 }).join(), "3,6", "map thisArg");
 check([1, , 3].map(x => x * 2).length, 3, "map keeps holes");
 check([1, 2, 3, 4].filter((x, i) => i % 2 === 0).join(), "1,3", "filter");
+const removeDuringFilter = [{ n: 1 }, , { n: 3 }];
+const accepted = removeDuringFilter.filter((value, i, array) => {
+    delete array[i];
+    if (i === 0) array[1] = { n: 2 };
+    collect();
+    return value.n !== 2;
+});
+check(accepted.map(x => x.n).join(), "1,3", "filter retains accepted values across mutation and collection");
 let visited = 0;
 [1, 2, 3].forEach((x, i, a) => { visited += x * i + a.length; });
 check(visited, 17, "forEach");
