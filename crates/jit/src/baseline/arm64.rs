@@ -2305,6 +2305,20 @@ impl Compiler<'_, '_> {
     /// Cache hits preserve the interpreter's shape/prototype and barriers. Any miss runs
     /// the original (not-yet-executed) operation in the cold path.
     fn cached_access(&mut self, pc: usize, len: usize, ins: Ins, op: Op) -> bool {
+        if let Some((version, hit)) = super::plan::js_instance_hit(self.input, ins, op) {
+            if op == Op::JS_SET_PROP && let Hit::Inline(index) = hit {
+                return self.store_inline_attr(pc, len, ins, version, index);
+            }
+            let method = op == Op::JS_LOAD_METHOD;
+            if (ins.a() + 2 * usize::from(method)) * 8 > MAX_SLOT_BYTES { return false; }
+            let slow = self.ic_slow(pc, len);
+            let done = self.asm.label();
+            if !self.attr_chain(ins.b(), &[(version, hit)], slow, done) { return false; }
+            self.asm.bind(done);
+            self.asm.str(X6, BASE, ins.a() as i64 * 8);
+            if method { self.asm.str(X0, BASE, (ins.a() as i64 + 2) * 8); }
+            return true;
+        }
         let Some(plan) = AccessPlan::of(self.input, pc, ins, op) else {
             return false;
         };
@@ -3104,7 +3118,10 @@ impl Compiler<'_, '_> {
         let Some(record) = self.input.code.attr_sites().get(ins.c()) else {
             return false;
         };
-        let (version, index) = (record.type_version, record.index);
+        self.store_inline_attr(pc, len, ins, record.type_version, record.index)
+    }
+
+    fn store_inline_attr(&mut self, pc: usize, len: usize, ins: Ins, version: u32, index: u32) -> bool {
         if !versioned(version) || index > 4095 || ins.a() * 8 > MAX_SLOT_BYTES {
             return false;
         }

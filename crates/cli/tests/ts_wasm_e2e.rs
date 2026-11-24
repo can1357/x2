@@ -3878,6 +3878,34 @@ for (let i = 0; i < 8; i++) {
 }
 
 #[test]
+fn js_baseline_instance_slots_observe_method_shadow_and_replacement() {
+    let s = Scratch::new("js_baseline_instance_slots");
+    let script = s.write("slots.js", r#"
+class Box {
+    constructor(x) { this.x = x; }
+    get() { return this.x; }
+}
+function update(b, x) { b.x = x; return b.get() + b.x; }
+const b = new Box(0);
+for (let i = 0; i < 100; ++i) {
+    if (update(b, i) !== 2*i) throw Error("bad field");
+}
+b.get = function () { return 40; };
+if (update(b, 2) !== 42) throw Error("own method shadow");
+delete b.get;
+Box.prototype.get = function () { return 9; };
+if (update(b, 3) !== 12) throw Error("replaced method");
+const other = new Box(0);
+if (update(other, 7) !== 16) throw Error("different receiver");
+console.log("instance slots ok");
+"#);
+    let (out, log) = run_ok(&["--jit=off", "--baseline=always", "--baseline-hotfunc=16",
+                               "--jit-dump=trace", "--gc-verify"], &script);
+    assert_eq!(out, "instance slots ok\n", "{log}");
+    assert!(log.contains("[baseline] compile update:"), "{log}");
+}
+
+#[test]
 fn js_baseline_slots_and_literal_safepoints() {
     let s = Scratch::new("js_baseline_slots");
     let script = s.write("slots.ts", &format!("{CHECK}{}", r#"

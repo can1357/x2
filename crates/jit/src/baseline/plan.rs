@@ -469,6 +469,31 @@ impl InlineJs {
     }
 }
 
+/// A JS property that can use the instance version/inline-slot templates.
+pub(super) fn js_instance_hit(input: &Input<'_>, ins: Ins, op: Op) -> Option<(u32, Hit)> {
+    use objects::attrs::{LoadPlan, ShadowCheck};
+    if input.deopt || !matches!(op, Op::JS_GET_PROP | Op::JS_SET_PROP | Op::JS_LOAD_METHOD) {
+        return None;
+    }
+    let site = input.code.attr_sites().get(ins.c())?;
+    match vm::jit_api::js_cache::instance_hint(site)? {
+        LoadPlan::InlineValue { type_version, index }
+            if versioned(type_version) && op != Op::JS_LOAD_METHOD && index <= 4095 =>
+            Some((type_version, Hit::Inline(index))),
+        LoadPlan::Method { type_version, function, shadow }
+            if versioned(type_version) && op == Op::JS_LOAD_METHOD => {
+                let hit = match shadow {
+                    ShadowCheck::None => Hit::Constant(function.to_bits()),
+                    ShadowCheck::NoDict { field } if field == u32::from(objects::instance::INLINE_DICT_FIELD) || field <= 4000 =>
+                        Hit::Unshadowed(function.to_bits(), field),
+                    _ => return None,
+                };
+                Some((type_version, hit))
+            }
+        _ => None,
+    }
+}
+
 /// The leaf and live cache record for a property or item instruction.
 pub(super) struct AccessPlan {
     pub(super) helper: *const (),

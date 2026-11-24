@@ -686,6 +686,11 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   look up the saved byte); a run that starts at an anchored return address after a
   recompilation runs the canonical word, as at loop headers. deltablue's tier switches went
   from 2.16 M to 0.44 M (x2-w21).
+- **JS instance properties.** A monomorphic `JS_GET_PROP`/`JS_SET_PROP` inline-field plan
+  uses the same version, bounds, unset-slot and write-barrier checks as a Python instance
+  access. A `JS_LOAD_METHOD` class-method plan checks the version and instance shadow
+  before staging the function and receiver. Other JS PIC actions keep their JS lookup
+  paths; a cold miss reexecutes the original opcode without having changed a slot.
 - **Execution bytes through anchors.** The compiler reads each instruction's quickened form
   from a snapshot of the execution copy in which an anchor byte is replaced by the saved byte
   the engine keeps (`exec_bytes`); before, a recompilation compiled anchored loop headers

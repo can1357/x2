@@ -1612,6 +1612,18 @@ mod tests {
     }
 }
 
+/// A monomorphic JS site backed by the same versioned instance storage as a
+/// Python attribute. The caller must check the live version, inline bounds or
+/// method shadow, and the write barrier. No interpreter cache pointer is baked.
+pub fn instance_hint(site: &AttrCache) -> Option<LoadPlan> {
+    match *active_attr_cache(site)?.plans() {
+        [Plan::Inline { version, index, .. }] => Some(LoadPlan::InlineValue { type_version: version, index }),
+        [Plan::Method { version, function, shadow, .. }] if function.is_func() =>
+            Some(LoadPlan::Method { type_version: version, function, shadow }),
+        _ => None,
+    }
+}
+
 /// An immutable string layout and inline offset for a warmed named-access template.
 /// The generated guard must check an exact Dict and its live string shape before use.
 pub fn string_slot_hint(site: &AttrCache) -> Option<(u16, u32)> {
