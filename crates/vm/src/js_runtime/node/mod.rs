@@ -15,7 +15,6 @@
 
 pub(crate) mod events;
 pub(crate) mod http;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod net;
 pub(crate) mod stream;
 
@@ -40,13 +39,11 @@ use crate::state::VmThread;
 pub(super) fn module(vm: &mut VmThread, name: &str) -> Option<PyResult<Value>> {
     static EVENTS: StateKey = StateKey::new("js.node.events.module");
     static STREAM: StateKey = StateKey::new("js.node.stream.module");
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     static NET: StateKey = StateKey::new("js.node.net.module");
     static HTTP: StateKey = StateKey::new("js.node.http.module");
     let (key, export): (&'static StateKey, fn(&mut VmThread, Value) -> PyResult<()>) = match name {
         "events" => (&EVENTS, events::export),
         "stream" => (&STREAM, stream::export),
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
         "net" => (&NET, net::export),
         "http" => (&HTTP, http::export),
         _ => return None,

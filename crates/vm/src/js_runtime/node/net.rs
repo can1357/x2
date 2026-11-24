@@ -1,24 +1,23 @@
 //! `net.Socket`, `net.Server` and the `node:net` functions, ported from Node v26's
 //! `lib/net.js` (ADR 0200).
 //!
-//! Sockets are non-blocking descriptors on the host reactor (ADR 0185), not libuv handles.
-//! A [`Handle`] record stands for Node's `TCP`/`Pipe` handle in `socket._handle` and
-//! `server._handle`: it owns the descriptor, its reactor watch and the per-stream state libuv
-//! keeps (reading, the write in flight, byte counts, the connect request).
+//! Sockets are libuv handles (ADR 0202), not descriptors on the host reactor: a [`Handle`]
+//! record stands for Node's `TCP`/`Pipe` handle in `socket._handle` and `server._handle` and
+//! owns the `uv_tcp_t`/`uv_pipe_t` of `net_native` plus the per-stream state libuv keeps
+//! (reading, the write in flight, byte counts, the connect request).
 //!
-//! - Reading: a readiness report reads until the socket would block, a short read or
-//!   `push()` backpressure, which stops the read interest until `_read` (libuv's `uv__read`).
-//!   Reads share 64 KiB slabs, as Node's allocator does.
-//! - Writing: `_writeGeneric` sends at once; what the kernel does not take waits for
-//!   writability, and the write callback follows the last byte (libuv's write queue).
+//! - Reading: `uv_read_start` reads into a shared 64 KiB slab (or the `onread` buffer) and
+//!   each batch is pushed to the stream, a `push()` that applies backpressure stopping the
+//!   read until `_read` (libuv's `uv__read`).
+//! - Writing: `_writeGeneric` queues all its bytes with `uv_write`; the write callback follows
+//!   the last byte (libuv's write queue).
 //! - Connecting: `dns.lookup`, then each address in turn (`internalConnectMultiple`, happy
-//!   eyeballs), with libuv's error timing: a refusal reported by `connect()` itself still
-//!   arrives from the event loop.
+//!   eyeballs) with `uv_tcp_connect`/`uv_pipe_connect`.
 //! - Timeouts are unreferenced host timers.
 //!
-//! A watch keeps the loop alive only while it waits for something and is referenced, as an
-//! active libuv handle does. Not here: `BlockList`, `SocketAddress`, IPC and cluster handle
-//! passing, `onread` buffers, and `reusePort` outside Linux (`ENOTSUP`, as libuv).
+//! A handle keeps the loop alive while it is referenced and active, as any libuv handle does.
+//! Not here: `BlockList`, `SocketAddress`, IPC and cluster handle passing, and `reusePort`
+//! outside the platforms libuv balances on.
 
 use core::cell::Cell;
 use core::ffi::c_int;
@@ -30,10 +29,8 @@ use objects::{Gc, MethodDef, Name, NativeFn, PyResult, Rt, Type, call, descr, mr
 
 use super::{Key, add_number, call_method, export_of, get, is_nullish, new_object, next_tick, node_error, number, set, str_is, throw, validate};
 use crate::binding::{Slot, This, native};
-use crate::js_runtime::net_native::{self, ConnectFailure};
+use crate::js_runtime::net_native;
 use crate::js_runtime::ops_helpers::{js_to_number, js_to_string, js_truthy, js_typeof, to_text};
-use crate::js_runtime::reactor::{self, ERROR, HANGUP, READABLE, WRITABLE};
-use crate::js_runtime::spawn_native::{close_entry, nonblocking_entry, shutdown_entry};
 use crate::js_runtime::{
     JS_ERROR_TYPE, JS_RANGE_ERROR_TYPE, JS_TYPE_ERROR_TYPE, buffers, call_this, construct, int_value, is_callable, new_str,
     registered, rust_text, spread_object, state_rt, symbols, vm_of,
@@ -189,7 +186,6 @@ static MULTI_AWAIT_DRAIN: Key = Key::name("multiAwaitDrain");
 static AWAIT_DRAIN_WRITERS: Key = Key::name("awaitDrainWriters");
 static CLEAR: Key = Key::name("clear");
 static CORKED: Key = Key::name("corked");
-static PENDING_CB: Key = Key::name("pendingcb");
 static WRITING: Key = Key::name("writing");
 static ENDING: Key = Key::name("ending");
 static CONSTRUCTED: Key = Key::name("constructed");
@@ -686,16 +682,13 @@ struct Handle {
     owner: Slot,
     /// A Unix-domain socket (Node's `Pipe`).
     pipe: bool,
-    /// The descriptor; `-1` before a connect makes one and once closed.
-    fd: Cell<c_int>,
-    /// The reactor watch (0: none).
-    token: Cell<u64>,
-    /// The events the watch asks for.
-    events: Cell<i32>,
+    /// The address of the libuv stream (`uv_tcp_t`/`uv_pipe_t`), 0 once closed: a payload
+    /// field holds scalars, so the pointer's provenance is exposed ([`Handle::socket`]).
+    uv: Cell<usize>,
+    /// The registry id of this handle in its interpreter (0 before registration).
+    id: Cell<u64>,
     /// Whether the handle keeps the loop alive while it waits (`ref`/`unref`).
     refed: Cell<bool>,
-    /// Whether the watch is referenced in the reactor now.
-    active: Cell<bool>,
     /// A listening socket: readiness means connections to accept.
     listening: Cell<bool>,
     /// A connection under way.
@@ -704,11 +697,13 @@ struct Handle {
     reading: Cell<bool>,
     /// The peer ended its side.
     eof: Cell<bool>,
-    /// The write in flight: its bytes (a string of single-byte units or a buffer), its
-    /// callback, and how many bytes went out.
-    pending: Slot,
-    pending_cb: Slot,
-    sent: Cell<usize>,
+    /// The write in flight: its byte count and the callback to run when libuv took it.
+    queued: Cell<usize>,
+    write_cb: Slot,
+    /// The `_final` callback waiting for the shutdown to complete.
+    shutdown_cb: Slot,
+    /// Close with a TCP reset (`resetAndDestroy`).
+    reset_on_close: Cell<bool>,
     bytes_read: Cell<f64>,
     bytes_written: Cell<f64>,
     /// The connect request in flight ([`Request`]).
@@ -719,10 +714,11 @@ struct Handle {
 
 #[native(js)]
 impl Handle {
-    /// The descriptor (`-1` once closed).
+    /// The descriptor (`uv_fileno`; `-1` once closed).
     #[getter]
     fn fd(&self) -> Value {
-        int_value(i64::from(self.fd.get()))
+        let uv = self.socket();
+        int_value(if uv.is_null() { -1 } else { i64::from(net_native::fileno(uv)) })
     }
 
     /// Bytes read so far.
@@ -739,13 +735,8 @@ impl Handle {
 
     /// Bytes of the write in flight still waiting for the kernel.
     #[getter]
-    fn write_queue_size(&self, rt: &mut Rt) -> PyResult<f64> {
-        let pending = self.pending.get();
-        if is_nullish(pending) {
-            return Ok(0.0);
-        }
-        let total = byte_size(rt, pending)?;
-        Ok(total.saturating_sub(self.sent.get()) as f64)
+    fn write_queue_size(&self) -> f64 {
+        self.queued.get() as f64
     }
 
     /// Whether reading is on.
@@ -754,10 +745,9 @@ impl Handle {
         self.reading.get()
     }
 
-    /// Closes the descriptor; `callback` runs from the event loop afterwards.
-    fn close(&self, this: This, rt: &mut Rt, callback: Value) -> PyResult<()> {
-        cancel_connect(rt, this.value(), self)?;
-        close_fd(rt, self)?;
+    /// Closes the stream; `callback` runs from the event loop afterwards.
+    fn close(&self, _this: This, rt: &mut Rt, callback: Value) -> PyResult<()> {
+        close_stream(rt, self)?;
         if is_callable(rt, callback) {
             immediate(rt, &CALL_LATER, &[callback])?;
         }
@@ -766,15 +756,17 @@ impl Handle {
 
     /// Keeps the loop alive while the handle waits.
     #[native(js = "ref")]
-    fn add_ref(&self, this: This, rt: &mut Rt) -> PyResult<()> {
+    fn add_ref(&self) -> PyResult<()> {
         self.refed.set(true);
-        sync_watch(rt, this.value(), self)
+        sync_ref(self);
+        Ok(())
     }
 
     /// Lets the loop end while the handle waits.
-    fn unref(&self, this: This, rt: &mut Rt) -> PyResult<()> {
+    fn unref(&self) -> PyResult<()> {
         self.refed.set(false);
-        sync_watch(rt, this.value(), self)
+        sync_ref(self);
+        Ok(())
     }
 
     /// Whether the handle keeps the loop alive.
@@ -783,16 +775,14 @@ impl Handle {
     }
 
     /// Starts reading.
-    fn read_start(&self, this: This, rt: &mut Rt) -> PyResult<Value> {
-        self.reading.set(true);
-        sync_watch(rt, this.value(), self)?;
+    fn read_start(&self, rt: &mut Rt) -> PyResult<Value> {
+        start_reading(rt, self)?;
         Ok(int_value(0))
     }
 
     /// Stops reading.
-    fn read_stop(&self, this: This, rt: &mut Rt) -> PyResult<Value> {
-        self.reading.set(false);
-        sync_watch(rt, this.value(), self)?;
+    fn read_stop(&self) -> PyResult<Value> {
+        stop_reading(self);
         Ok(int_value(0))
     }
 
@@ -821,33 +811,34 @@ impl Handle {
 
     /// Turns Nagle's algorithm off or on: 0 or a negative errno.
     fn set_no_delay(&self, enable: bool) -> Value {
-        int_value(i64::from(net_native::set_no_delay(self.fd.get(), enable)))
+        let uv = self.socket();
+        int_value(if uv.is_null() { -i64::from(libc::EBADF) } else { i64::from(net_native::set_no_delay(uv, enable)) })
     }
 
     /// Turns keep-alive on or off: 0 or a negative errno.
     fn set_keep_alive(&self, enable: bool, seconds: i32) -> Value {
-        int_value(i64::from(net_native::set_keep_alive(self.fd.get(), enable, seconds)))
+        let uv = self.socket();
+        int_value(if uv.is_null() { -i64::from(libc::EBADF) } else { i64::from(net_native::set_keep_alive(uv, enable, u32::try_from(seconds).unwrap_or(0))) })
     }
 }
 
 impl Handle {
-    /// A handle of `owner`, open on `fd` (`-1`: none yet).
-    fn new(owner: Value, pipe: bool, fd: c_int) -> Self {
+    /// A handle of `owner` over the libuv stream `uv`.
+    fn new(owner: Value, pipe: bool, uv: *mut net_native::Socket) -> Self {
         Self {
             owner: Slot::new(owner),
             pipe,
-            fd: Cell::new(fd),
-            token: Cell::new(0),
-            events: Cell::new(0),
+            uv: Cell::new(uv.expose_provenance()),
+            id: Cell::new(0),
             refed: Cell::new(true),
-            active: Cell::new(false),
             listening: Cell::new(false),
             connecting: Cell::new(false),
             reading: Cell::new(false),
             eof: Cell::new(false),
-            pending: Slot::new(Value::NONE),
-            pending_cb: Slot::new(Value::NONE),
-            sent: Cell::new(0),
+            queued: Cell::new(0),
+            write_cb: Slot::new(Value::NONE),
+            shutdown_cb: Slot::new(Value::NONE),
+            reset_on_close: Cell::new(false),
             bytes_read: Cell::new(0.0),
             bytes_written: Cell::new(0.0),
             request: Slot::new(Value::NONE),
@@ -855,31 +846,77 @@ impl Handle {
         }
     }
 
-    /// Whether a write waits for the kernel.
-    fn has_pending(&self) -> bool {
-        !is_nullish(self.pending.get())
-    }
-
-    /// The events the handle waits for now.
-    fn interest(&self) -> i32 {
-        if self.listening.get() {
-            return READABLE;
-        }
-        let mut events = 0;
-        if self.connecting.get() || self.has_pending() {
-            events |= WRITABLE;
-        }
-        if self.reading.get() && !self.connecting.get() {
-            events |= READABLE;
-        }
-        events
+    /// The libuv stream, or null once closed.
+    fn socket(&self) -> *mut net_native::Socket {
+        core::ptr::with_exposed_provenance_mut(self.uv.get())
     }
 }
 
-/// A new handle record of `owner`.
-fn new_handle(rt: &mut Rt, owner: Value, pipe: bool, fd: c_int) -> PyResult<Value> {
+/// The ids of registered handles, unique for the process.
+static NEXT_HANDLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// `socket._handle`'s registry: the id of every live handle to its record, rooted by the
+/// interpreter so a queued libuv event can reach its handle during a dispatch.
+static NET_HANDLES: StateKey = StateKey::new("js.node.net.handles");
+
+/// The handle registry, made on first use.
+fn registry(rt: &mut Rt) -> PyResult<Value> {
+    let existing = state(rt, &NET_HANDLES);
+    if !existing.is_unbound() {
+        return Ok(existing);
+    }
+    let value = new_object(rt)?;
+    set_state(rt, &NET_HANDLES, value);
+    Ok(value)
+}
+
+/// Records `handle_value` under its id.
+fn register_handle(rt: &mut Rt, handle_value: Value, id: u64) -> PyResult<()> {
+    let reg = registry(rt)?;
+    set(rt, reg, int_value(id as i64), handle_value)
+}
+
+/// Drops the record of `id` (`0`: none).
+fn unregister_handle(rt: &mut Rt, id: u64) -> PyResult<()> {
+    if id == 0 {
+        return Ok(());
+    }
+    let reg = registry(rt)?;
+    set(rt, reg, int_value(id as i64), Value::NONE)
+}
+
+/// The record of `id`, or `undefined`.
+fn registered_handle(rt: &mut Rt, id: u64) -> PyResult<Value> {
+    let reg = registry(rt)?;
+    get(rt, reg, int_value(id as i64))
+}
+
+/// A fresh libuv stream handle of `pipe`'s kind, registered under a new id.
+fn new_handle(rt: &mut Rt, owner: Value, pipe: bool) -> PyResult<Value> {
+    let event_loop = crate::js_runtime::host::io_loop(vm_of(rt))?;
+    let created = if pipe { net_native::pipe(event_loop) } else { net_native::tcp(event_loop) };
+    let sock = match created {
+        Ok(sock) => sock,
+        Err(errno) => {
+            let exception = errno_exception(rt, -errno, "socket")?;
+            return Err(throw(rt, exception));
+        }
+    };
+    adopt_handle(rt, owner, sock, pipe)
+}
+
+/// Wraps an existing libuv stream `sock` in a JS handle, registered under a new id.
+fn adopt_handle(rt: &mut Rt, owner: Value, sock: *mut net_native::Socket, pipe: bool) -> PyResult<Value> {
     Handle::JS.install(vm_of(rt))?;
-    crate::binding::class_instance(rt, &Handle::JS, Handle::new(owner, pipe, fd))
+    let handle_value = crate::binding::class_instance(rt, &Handle::JS, Handle::new(owner, pipe, sock))?;
+    let id = NEXT_HANDLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if let Some(handle) = handle_of(rt, &handle_value) {
+        handle.id.set(id);
+    }
+    register_handle(rt, handle_value, id)?;
+    // A running asyncio loop must watch this thread's libuv loop now that a handle is live.
+    crate::js_runtime::host::attach_running(vm_of(rt))?;
+    Ok(handle_value)
 }
 
 /// The handle record `value` holds, if it is one.
@@ -894,7 +931,11 @@ fn socket_handle(rt: &mut Rt, socket: Value) -> PyResult<Value> {
 
 /// Fills `out` with `{ address, family, port }` of one end of `handle`'s socket.
 fn fill_endpoint(rt: &mut Rt, handle: &Handle, out: Value, peer: bool) -> PyResult<Value> {
-    match net_native::endpoint(handle.fd.get(), peer) {
+    let sock = handle.socket();
+    if sock.is_null() {
+        return Ok(int_value(-i64::from(libc::EBADF)));
+    }
+    match net_native::endpoint(sock, peer) {
         Ok((address, port, family)) => {
             let address = text(rt, &address)?;
             assign(rt, out, &ADDRESS, address)?;
@@ -909,97 +950,182 @@ fn fill_endpoint(rt: &mut Rt, handle: &Handle, out: Value, peer: bool) -> PyResu
     }
 }
 
-/// Brings the reactor watch of `handle` (the record in `hv`) in line with what it waits for.
-fn sync_watch(rt: &mut Rt, hv: Value, handle: &Handle) -> PyResult<()> {
-    let fd = handle.fd.get();
-    if fd < 0 {
-        return Ok(());
+/// References or unreferences the stream, so it does or does not keep the loop alive.
+fn sync_ref(handle: &Handle) {
+    let sock = handle.socket();
+    if !sock.is_null() {
+        net_native::set_ref(sock, handle.refed.get());
     }
-    let events = handle.interest();
-    if handle.token.get() == 0 {
-        if events == 0 {
-            return Ok(());
-        }
-        let callback = bound(rt, &ON_READY, hv)?;
-        let token = reactor::watch_fd(vm_of(rt), fd, events, callback)?;
-        handle.token.set(token);
-        handle.events.set(events);
-        handle.active.set(true);
-    } else if events != handle.events.get() {
-        handle.events.set(events);
-        reactor::set_events(vm_of(rt), handle.token.get(), events)?;
-    }
-    // A connect or write in flight is an active libuv request: it holds the loop even
-    // while the handle is unreferenced.
-    let active = events != 0 && (handle.refed.get() || handle.connecting.get() || handle.has_pending());
-    if active != handle.active.get() {
-        handle.active.set(active);
-        reactor::set_ref(vm_of(rt), handle.token.get(), active)?;
-    }
-    Ok(())
 }
 
-/// Closes the descriptor of `handle` and drops its watch; whether it was open.
-fn close_fd(rt: &mut Rt, handle: &Handle) -> PyResult<bool> {
-    let fd = handle.fd.replace(-1);
-    let token = handle.token.replace(0);
-    if token != 0 {
-        reactor::unwatch(vm_of(rt), token)?;
-    }
-    handle.events.set(0);
+/// Closes the stream of `handle` and drops its registry id; whether it was open. A connect in
+/// flight is cancelled by libuv, which reports `ECANCELED` at the next turn.
+fn close_stream(rt: &mut Rt, handle: &Handle) -> PyResult<bool> {
+    let id = handle.id.replace(0);
+    let sock = core::ptr::with_exposed_provenance_mut::<net_native::Socket>(handle.uv.replace(0));
     handle.reading.set(false);
     handle.connecting.set(false);
     handle.listening.set(false);
     handle.request.set_immediate(Value::NONE);
-    if fd < 0 {
-        return Ok(false);
-    }
-    close_entry(fd);
+    handle.queued.set(0);
+    handle.write_cb.set_immediate(Value::NONE);
+    handle.shutdown_cb.set_immediate(Value::NONE);
+    unregister_handle(rt, id)?;
     let bound = handle.bound_path.get();
     handle.bound_path.set_immediate(Value::NONE);
     if let Some(path) = Gc::<Str>::exact(bound).map(rust_text).filter(|path| !path.starts_with('\0')) {
         let _ = std::fs::remove_file(path);
     }
+    if sock.is_null() {
+        return Ok(false);
+    }
+    net_native::close(sock, handle.reset_on_close.get());
     Ok(true)
 }
 
 /// Takes the callback of the write in flight, leaving none.
 fn take_pending(handle: &Handle) -> Value {
-    let callback = handle.pending_cb.get();
-    handle.pending.set_immediate(Value::NONE);
-    handle.pending_cb.set_immediate(Value::NONE);
-    handle.sent.set(0);
+    let callback = handle.write_cb.get();
+    handle.write_cb.set_immediate(Value::NONE);
+    handle.queued.set(0);
     callback
 }
 
-/// The reactor callback of a handle: `bits` are the events ready.
-static ON_READY: MethodDef = closure("onready", on_ready);
+/// Runs the events libuv's callbacks queued this turn (macrotasks, then a checkpoint).
+///
+/// # Errors
+/// Uncatchable exceptions of the stream callbacks.
+pub(crate) fn dispatch(vm: &mut VmThread, hv: Value) -> PyResult<()> {
+    for report in net_native::take_reports() {
+        deliver_report(vm, hv, report)?;
+    }
+    crate::js_runtime::host::checkpoint(vm)
+}
 
-// No sig: it runs the stream's callbacks.
-fn on_ready(rt: &mut Rt, hv: Value, args: &[Value]) -> PyResult<Value> {
-    let Some(handle) = handle_of(rt, &hv) else { return Ok(Value::UNDEFINED) };
-    if handle.fd.get() < 0 {
-        return Ok(Value::UNDEFINED);
+/// Runs one queued event for the handle it names (a closed handle's events are dropped).
+fn deliver_report(vm: &mut VmThread, hv: Value, report: net_native::Report) -> PyResult<()> {
+    let rt = &mut vm.rt;
+    let handle_value = registered_handle(rt, report.id)?;
+    let Some(handle) = handle_of(rt, &handle_value) else { return Ok(()) };
+    match report.event {
+        net_native::Event::Read(bytes) => on_read(rt, handle_value, handle, bytes),
+        net_native::Event::Eof => on_read_stopped(rt, handle, 0),
+        net_native::Event::ReadError(errno) => on_read_stopped(rt, handle, -i64::from(errno)),
+        net_native::Event::Written { written, status } => on_written(rt, handle, written, status),
+        net_native::Event::Connected(status) => after_connect_status(rt, handle_value, handle, status),
+        net_native::Event::Accepted { client, status } => on_accepted(rt, handle_value, handle, client, status),
+        net_native::Event::ShutDown(status) => on_shut_down(rt, handle, status),
     }
-    let bits = args.first().filter(|bits| bits.is_int()).map_or(0, |bits| bits.as_int() as i32);
-    if handle.listening.get() {
-        accept_connections(rt, hv, handle)?;
-        return Ok(Value::UNDEFINED);
+}
+
+/// Delivers bytes libuv read to the stream (Node's `onStreamRead`).
+fn on_read(rt: &mut Rt, hv: Value, handle: &Handle, bytes: Vec<u8>) -> PyResult<()> {
+    if bytes.is_empty() {
+        return Ok(());
     }
-    if handle.connecting.get() {
-        if bits & (WRITABLE | ERROR | HANGUP) != 0 {
-            let status = net_native::socket_error(handle.fd.get());
-            after_connect_status(rt, hv, handle, status)?;
+    let socket = handle.owner.get();
+    if js_truthy(field(rt, socket, &K_BUFFER)?) {
+        return read_into_user_buffer(rt, handle, socket, &bytes);
+    }
+    let mut rest = &bytes[..];
+    while !rest.is_empty() {
+        if handle.socket().is_null() || !handle.reading.get() {
+            return Ok(());
         }
-        return Ok(Value::UNDEFINED);
+        let (pool, offset) = slab(rt)?;
+        let room = POOL_SIZE - offset;
+        let count = rest.len().min(room);
+        buffers::with_target(rt, pool, |target| target[offset..offset + count].copy_from_slice(&rest[..count]))?;
+        set_state(rt, &POOL_OFFSET, int_value(i64::try_from((offset + count + 7) & !7).unwrap_or(0)));
+        handle.bytes_read.set(handle.bytes_read.get() + count as f64);
+        unref_timer(rt, socket)?;
+        let buffer = state(rt, &BUFFER);
+        let chunk = construct(rt, buffer, &[pool, int_value(offset as i64), int_value(count as i64)])?;
+        if !deliver(rt, socket, hv, handle, chunk)? {
+            return Ok(());
+        }
+        rest = &rest[count..];
     }
-    if handle.reading.get() && bits & (READABLE | HANGUP | ERROR) != 0 {
-        read_ready(rt, hv, handle)?;
+    Ok(())
+}
+
+/// A read that ended: `got` is 0 at the end of the stream, else a negative errno.
+fn on_read_stopped(rt: &mut Rt, handle: &Handle, got: i64) -> PyResult<()> {
+    let socket = handle.owner.get();
+    if got == 0 {
+        handle.reading.set(false);
+        handle.eof.set(true);
+        unref_timer(rt, socket)?;
+        let readable_state = field(rt, socket, &READABLE_STATE)?;
+        let ended = field(rt, readable_state, &END_EMITTED)?;
+        if !js_truthy(ended) {
+            invoke(rt, socket, &PUSH, &[Value::NONE])?;
+            invoke(rt, socket, &READ, &[int_value(0)])?;
+        }
+        return Ok(());
     }
-    if handle.fd.get() >= 0 && handle.has_pending() && bits & (WRITABLE | ERROR | HANGUP) != 0 {
-        flush(rt, hv, handle)?;
+    let errno = c_int::try_from(-got).unwrap_or(libc::EIO);
+    if matches!(errno, libc::EAGAIN | libc::EINTR) || errno == libc::EWOULDBLOCK {
+        return Ok(());
     }
-    Ok(Value::UNDEFINED)
+    unref_timer(rt, socket)?;
+    let error = errno_exception(rt, errno, "read")?;
+    invoke(rt, socket, &DESTROY, &[error]).map(drop)
+}
+
+/// A write finished: count the bytes and run its callback (Node's `onWriteComplete`).
+fn on_written(rt: &mut Rt, handle: &Handle, written: usize, status: c_int) -> PyResult<()> {
+    let socket = handle.owner.get();
+    handle.bytes_written.set(handle.bytes_written.get() + written as f64);
+    let callback = take_pending(handle);
+    if !is_callable(rt, callback) {
+        return Ok(());
+    }
+    if status < 0 {
+        let errno = c_int::try_from(-status).unwrap_or(libc::EIO);
+        let error = if js_truthy(field(rt, socket, &DESTROYED)?) { Value::NONE } else { errno_exception(rt, errno, "write")? };
+        return call_this(rt, callback, Value::UNDEFINED, &[error]).map(drop);
+    }
+    if !js_truthy(field(rt, socket, &DESTROYED)?) {
+        unref_timer(rt, socket)?;
+    }
+    call_this(rt, callback, Value::UNDEFINED, &[Value::NONE]).map(drop)
+}
+
+/// A listener accepted a connection: wrap the client and run the server's `onconnection`.
+fn on_accepted(rt: &mut Rt, hv: Value, handle: &Handle, client: *mut net_native::Socket, status: c_int) -> PyResult<()> {
+    let server = handle.owner.get();
+    if status < 0 {
+        let errno = c_int::try_from(-status).unwrap_or(libc::EIO);
+        let error = errno_exception(rt, errno, "accept")?;
+        return emit(rt, server, &EV_ERROR, &[error]).map(drop);
+    }
+    if client.is_null() {
+        return Ok(());
+    }
+    let client = adopt_handle(rt, Value::NONE, client, handle.pipe)?;
+    let key = ONCONNECTION.get(rt)?;
+    let method = get(rt, hv, key)?;
+    if Handle::JS.method("onconnection").is_some_and(|def| super::is_native(method, def)) {
+        on_connection(rt, server, client)
+    } else {
+        call_this(rt, method, hv, &[int_value(0), client]).map(drop)
+    }
+}
+
+/// A shutdown finished: run the `_final` callback it held.
+fn on_shut_down(rt: &mut Rt, handle: &Handle, status: c_int) -> PyResult<()> {
+    let callback = handle.shutdown_cb.get();
+    handle.shutdown_cb.set_immediate(Value::NONE);
+    if !is_callable(rt, callback) {
+        return Ok(());
+    }
+    if status < 0 && status != -libc::ENOTCONN && status != -libc::ECANCELED {
+        let errno = c_int::try_from(-status).unwrap_or(libc::EIO);
+        let error = errno_exception(rt, errno, "shutdown")?;
+        return call_this(rt, callback, Value::UNDEFINED, &[error]).map(drop);
+    }
+    call_this(rt, callback, Value::UNDEFINED, &[]).map(drop)
 }
 
 /// Calls its first argument with the rest (a deferred callback).
@@ -1070,110 +1196,43 @@ fn start_user_reads(rt: &mut Rt, socket: Value) -> PyResult<()> {
     }
     let hv = socket_handle(rt, socket)?;
     match handle_of(rt, &hv) {
-        Some(handle) if !handle.reading.get() => start_reading(rt, hv, handle),
+        Some(handle) if !handle.reading.get() => start_reading(rt, handle),
         _ => Ok(()),
     }
 }
 
-/// Reads what the socket of `handle` has, handing it to the stream.
-fn read_ready(rt: &mut Rt, hv: Value, handle: &Handle) -> PyResult<()> {
-    let socket = handle.owner.get();
-    if js_truthy(field(rt, socket, &K_BUFFER)?) {
-        return read_into_user_buffer(rt, hv, handle, socket);
-    }
-    for _ in 0..READ_ROUNDS {
-        let (pool, offset) = slab(rt)?;
-        let room = POOL_SIZE - offset;
-        let fd = handle.fd.get();
-        let got = buffers::with_target(rt, pool, |bytes| net_native::read_some(fd, &mut bytes[offset..offset + room]))?;
-        if got > 0 {
-            let count = usize::try_from(got).unwrap_or(0);
-            set_state(rt, &POOL_OFFSET, int_value(i64::try_from((offset + count + 7) & !7).unwrap_or(0)));
-            handle.bytes_read.set(handle.bytes_read.get() + count as f64);
-            unref_timer(rt, socket)?;
-            let buffer = state(rt, &BUFFER);
-            let chunk = construct(rt, buffer, &[pool, int_value(offset as i64), int_value(got)])?;
-            if !deliver(rt, socket, hv, handle, chunk)? || handle.fd.get() < 0 || !handle.reading.get() || count < room {
-                return Ok(());
-            }
-        } else {
-            return read_stopped(rt, hv, handle, socket, got);
-        }
-    }
-    Ok(())
-}
-
-/// The reads of an `onread` socket: into its buffer, then `callback(nread, buffer)`; a
-/// `false` answer stops reading (Node's `onStreamRead` with `kBuffer`).
-fn read_into_user_buffer(rt: &mut Rt, hv: Value, handle: &Handle, socket: Value) -> PyResult<()> {
-    for _ in 0..READ_ROUNDS {
-        let buffer = field(rt, socket, &K_BUFFER)?;
-        let fd = handle.fd.get();
-        let (got, room) = if is_uint8_array(buffer) {
-            // libuv refuses an empty buffer.
-            buffers::with_target(rt, buffer, |bytes| {
-                if bytes.is_empty() { (-i64::from(libc::ENOBUFS), 0) } else { (net_native::read_some(fd, bytes), bytes.len()) }
-            })?
-        } else {
-            // A factory that never made a buffer leaves `true`: the bytes go to the slab
-            // and the callback gets `true`, as Node's own allocation does.
-            let (pool, offset) = slab(rt)?;
-            let room = POOL_SIZE - offset;
-            (buffers::with_target(rt, pool, |bytes| net_native::read_some(fd, &mut bytes[offset..offset + room]))?, room)
-        };
-        if got <= 0 {
-            return read_stopped(rt, hv, handle, socket, got);
-        }
-        let count = usize::try_from(got).unwrap_or(0);
-        handle.bytes_read.set(handle.bytes_read.get() + count as f64);
-        unref_timer(rt, socket)?;
-        if js_truthy(field(rt, socket, &DESTROYED)?) {
-            return Ok(());
-        }
-        let callback = field(rt, socket, &K_BUFFER_CB)?;
-        let more = call_this(rt, callback, socket, &[int_value(got), buffer])? != Value::FALSE;
-        let generate = field(rt, socket, &K_BUFFER_GEN)?;
-        if !is_nullish(generate) {
-            let next = call_this(rt, generate, Value::UNDEFINED, &[])?;
-            if is_uint8_array(next) {
-                assign(rt, socket, &K_BUFFER, next)?;
-            }
-        }
-        if !more {
-            if !js_truthy(field(rt, socket, &DESTROYED)?) {
-                stop_reading(rt, hv, handle)?;
-            }
-            return Ok(());
-        }
-        if handle.fd.get() < 0 || !handle.reading.get() || count < room {
-            return Ok(());
-        }
-    }
-    Ok(())
-}
-
-/// A read that came back empty: `got` is 0 at the end of the stream, else a negative errno.
-fn read_stopped(rt: &mut Rt, hv: Value, handle: &Handle, socket: Value, got: i64) -> PyResult<()> {
-    if got == 0 {
-        handle.reading.set(false);
-        handle.eof.set(true);
-        sync_watch(rt, hv, handle)?;
-        unref_timer(rt, socket)?;
-        let readable_state = field(rt, socket, &READABLE_STATE)?;
-        let ended = field(rt, readable_state, &END_EMITTED)?;
-        if !js_truthy(ended) {
-            invoke(rt, socket, &PUSH, &[Value::NONE])?;
-            invoke(rt, socket, &READ, &[int_value(0)])?;
-        }
-        return Ok(());
-    }
-    let errno = c_int::try_from(-got).unwrap_or(libc::EIO);
-    if matches!(errno, libc::EAGAIN | libc::EINTR) || errno == libc::EWOULDBLOCK {
-        return Ok(());
-    }
+/// The reads of an `onread` socket: `callback(nread, buffer)`; a `false` answer stops reading
+/// (Node's `onStreamRead` with `kBuffer`).
+fn read_into_user_buffer(rt: &mut Rt, handle: &Handle, socket: Value, bytes: &[u8]) -> PyResult<()> {
+    let buffer = field(rt, socket, &K_BUFFER)?;
+    let count = bytes.len();
+    handle.bytes_read.set(handle.bytes_read.get() + count as f64);
     unref_timer(rt, socket)?;
-    let error = errno_exception(rt, errno, "read")?;
-    invoke(rt, socket, &DESTROY, &[error]).map(drop)
+    if js_truthy(field(rt, socket, &DESTROYED)?) {
+        return Ok(());
+    }
+    let callback = field(rt, socket, &K_BUFFER_CB)?;
+    // A factory that never made a buffer leaves `true`: the bytes went to the slab and the
+    // callback gets `true`, as Node's own allocation does.
+    let argument = if is_uint8_array(buffer) { buffer } else { Value::TRUE };
+    let more = call_this(rt, callback, socket, &[int_value(count as i64), argument])? != Value::FALSE;
+    let generate = field(rt, socket, &K_BUFFER_GEN)?;
+    if !is_nullish(generate) {
+        let next = call_this(rt, generate, Value::UNDEFINED, &[])?;
+        if is_uint8_array(next) {
+            assign(rt, socket, &K_BUFFER, next)?;
+            if !handle.socket().is_null() && handle.reading.get() {
+                net_native::read_stop(handle.socket());
+                start_reading(rt, handle)?;
+            }
+        }
+    }
+    if !more {
+        if !js_truthy(field(rt, socket, &DESTROYED)?) {
+            stop_reading(handle);
+        }
+    }
+    Ok(())
 }
 
 /// Hands `chunk` to the stream: `push(chunk)`, or the `'data'` emit `push` would make on a
@@ -1191,7 +1250,7 @@ fn deliver(rt: &mut Rt, socket: Value, hv: Value, handle: &Handle, chunk: Value)
             assign(rt, readable_state, &AWAIT_DRAIN_WRITERS, Value::NONE)?;
         }
         emit(rt, socket, &EV_DATA, &[chunk])?;
-        if handle.fd.get() < 0 || !handle.reading.get() {
+        if handle.socket().is_null() || !handle.reading.get() {
             return Ok(false);
         }
         let flowing = field(rt, readable_state, &FLOWING)?;
@@ -1199,7 +1258,7 @@ fn deliver(rt: &mut Rt, socket: Value, hv: Value, handle: &Handle, chunk: Value)
         let length = number_of(field(rt, readable_state, &LENGTH)?);
         let high_water_mark = number_of(field(rt, readable_state, &HIGH_WATER_MARK)?);
         if flowing == Value::FALSE || paused == Value::TRUE || (length >= high_water_mark && length > 0.0) {
-            stop_reading(rt, hv, handle)?;
+            stop_reading(handle);
             return Ok(false);
         }
         assign(rt, readable_state, &READING, Value::TRUE)?;
@@ -1207,9 +1266,10 @@ fn deliver(rt: &mut Rt, socket: Value, hv: Value, handle: &Handle, chunk: Value)
     }
     let more = call_this(rt, push, socket, &[chunk])?;
     if !js_truthy(more) {
-        stop_reading(rt, hv, handle)?;
+        stop_reading(handle);
         return Ok(false);
     }
+    let _ = hv;
     Ok(true)
 }
 
@@ -1233,15 +1293,29 @@ fn emits_directly(rt: &mut Rt, socket: Value, readable_state: Value) -> PyResult
 }
 
 /// `handle.reading = false; handle.readStop()`.
-fn stop_reading(rt: &mut Rt, hv: Value, handle: &Handle) -> PyResult<()> {
+fn stop_reading(handle: &Handle) {
     handle.reading.set(false);
-    sync_watch(rt, hv, handle)
+    let sock = handle.socket();
+    if !sock.is_null() {
+        net_native::read_stop(sock);
+    }
 }
 
-/// `handle.reading = true; handle.readStart()` (Node's `tryReadStart`).
-fn start_reading(rt: &mut Rt, hv: Value, handle: &Handle) -> PyResult<()> {
+/// `handle.reading = true; handle.readStart()` (Node's `tryReadStart`), reading into the
+/// `onread` buffer when the socket has one.
+fn start_reading(rt: &mut Rt, handle: &Handle) -> PyResult<()> {
     handle.reading.set(true);
-    sync_watch(rt, hv, handle)
+    let sock = handle.socket();
+    if sock.is_null() {
+        return Ok(());
+    }
+    let buffer = field(rt, handle.owner.get(), &K_BUFFER)?;
+    let (dest, length) = match buffers::typed_array(&buffer) {
+        Some(array) if array.kind() == buffers::ElemKind::U8 => array.byte_span().unwrap_or((core::ptr::null_mut(), 0)),
+        _ => (core::ptr::null_mut(), 0),
+    };
+    net_native::read_start(sock, handle.id.get(), dest, length);
+    Ok(())
 }
 
 /// Node's `_unrefTimer`: restarts the idle timers of `socket` and its parents.
@@ -1299,19 +1373,6 @@ fn byte_size(rt: &mut Rt, data: Value) -> PyResult<usize> {
     buffers::with_source(rt, data, |_, bytes| Ok(bytes.len()))
 }
 
-/// Sends the bytes of the direct payload `data` from `offset` on: what `send` returned and
-/// how many bytes there were to send.
-fn send_from(rt: &mut Rt, fd: c_int, data: Value, offset: usize) -> PyResult<(i64, usize)> {
-    if let Some(text) = Gc::<Str>::exact(data) {
-        let rest = string::narrow_units(&text).and_then(|units| units.get(offset..)).unwrap_or(&[]);
-        return Ok((net_native::send_bytes(fd, rest), rest.len()));
-    }
-    buffers::with_source(rt, data, |_, bytes| {
-        let rest = bytes.get(offset..).unwrap_or(&[]);
-        Ok((net_native::send_bytes(fd, rest), rest.len()))
-    })
-}
-
 /// Appends the bytes of a direct payload to `out`.
 fn append_bytes(rt: &mut Rt, data: Value, out: &mut Vec<u8>) -> PyResult<()> {
     if let Some(text) = Gc::<Str>::exact(data) {
@@ -1345,78 +1406,43 @@ fn gather(rt: &mut Rt, data: Value) -> PyResult<Payload> {
     Ok(Payload::Owned(bytes))
 }
 
-/// Whether an errno only means "not now".
-fn would_block(errno: i64) -> bool {
-    errno == i64::from(libc::EAGAIN) || errno == i64::from(libc::EWOULDBLOCK) || errno == i64::from(libc::EINTR)
-}
-
-/// Writes `payload` on `handle`: at once when the kernel takes it all (`callback()` then
-/// runs before this returns, as for libuv's synchronous writes), else the rest waits for
-/// writability.
+/// Queues all of `payload` for writing on `handle` (`uv_write`); `callback` runs when libuv
+/// has taken every byte, or with the error when it fails.
 fn dispatch_write(rt: &mut Rt, hv: Value, handle: &Handle, payload: Payload, callback: Value) -> PyResult<()> {
-    let fd = handle.fd.get();
-    let (written, total, owned) = match payload {
+    let total = match &payload {
+        Payload::Direct(data) => byte_size(rt, *data)?,
+        Payload::Owned(bytes) => bytes.len(),
+    };
+    if total == 0 {
+        return call_this(rt, callback, Value::UNDEFINED, &[]).map(drop);
+    }
+    let mut owned = match payload {
+        Payload::Owned(bytes) => bytes,
         Payload::Direct(data) => {
-            let (written, total) = send_from(rt, fd, data, 0)?;
-            (written, total, Err(data))
+            let mut bytes = Vec::with_capacity(total);
+            append_bytes(rt, data, &mut bytes)?;
+            bytes
         }
-        Payload::Owned(bytes) => (net_native::send_bytes(fd, &bytes), bytes.len(), Ok(bytes)),
     };
-    if written < 0 && !would_block(-written) {
-        let errno = c_int::try_from(-written).unwrap_or(libc::EIO);
+    let status = {
+        let sock = handle.socket();
+        if sock.is_null() {
+            -libc::EBADF
+        } else {
+            net_native::write(sock, &owned)
+        }
+    };
+    if status < 0 {
+        owned.clear();
+        let errno = c_int::try_from(-status).unwrap_or(libc::EIO);
         let error = errno_exception(rt, errno, "write")?;
-        call_this(rt, callback, Value::UNDEFINED, &[error])?;
-        return Ok(());
+        return call_this(rt, callback, Value::UNDEFINED, &[error]).map(drop);
     }
-    handle.bytes_written.set(handle.bytes_written.get() + total as f64);
-    let sent = usize::try_from(written.max(0)).unwrap_or(0);
-    if sent >= total {
-        call_this(rt, callback, Value::UNDEFINED, &[])?;
-        return Ok(());
-    }
-    let pending = match owned {
-        Ok(bytes) => buffers::uint8_from_vec(rt, bytes)?,
-        Err(data) => data,
-    };
+    drop(owned);
+    handle.queued.set(total);
     let owner = This::new(hv);
-    handle.pending.set(rt, owner, pending);
-    handle.pending_cb.set(rt, owner, callback);
-    handle.sent.set(sent);
-    sync_watch(rt, hv, handle)
-}
-
-/// Sends more of the write in flight once the socket is writable; its callback follows the
-/// last byte (Node's `onWriteComplete`).
-fn flush(rt: &mut Rt, hv: Value, handle: &Handle) -> PyResult<()> {
-    let socket = handle.owner.get();
-    let data = handle.pending.get();
-    loop {
-        let (written, remaining) = send_from(rt, handle.fd.get(), data, handle.sent.get())?;
-        if remaining == 0 {
-            break;
-        }
-        if written < 0 {
-            if would_block(-written) {
-                return Ok(());
-            }
-            let callback = take_pending(handle);
-            sync_watch(rt, hv, handle)?;
-            let errno = c_int::try_from(-written).unwrap_or(libc::EIO);
-            let error = if js_truthy(field(rt, socket, &DESTROYED)?) { Value::NONE } else { errno_exception(rt, errno, "write")? };
-            call_this(rt, callback, Value::UNDEFINED, &[error])?;
-            return Ok(());
-        }
-        if written == 0 {
-            return Ok(());
-        }
-        handle.sent.set(handle.sent.get() + usize::try_from(written).unwrap_or(0));
-    }
-    let callback = take_pending(handle);
-    sync_watch(rt, hv, handle)?;
-    if !js_truthy(field(rt, socket, &DESTROYED)?) {
-        unref_timer(rt, socket)?;
-    }
-    call_this(rt, callback, Value::UNDEFINED, &[Value::NONE]).map(drop)
+    handle.write_cb.set(rt, owner, callback);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1466,15 +1492,23 @@ impl Socket {
             return once(rt, this, &EV_CONNECT, later);
         }
         let hv = socket_handle(rt, this)?;
-        let fd = handle_of(rt, &hv).map_or(-1, |handle| handle.fd.get());
-        if fd < 0 {
+        let Some(handle) = handle_of(rt, &hv) else {
+            return call_this(rt, callback, Value::UNDEFINED, &[]).map(drop);
+        };
+        let sock = handle.socket();
+        if sock.is_null() {
             return call_this(rt, callback, Value::UNDEFINED, &[]).map(drop);
         }
-        let done = shutdown_entry(fd);
-        if done == 0 || done == -libc::ENOTCONN {
+        handle.shutdown_cb.set(rt, This::new(hv), callback);
+        let status = net_native::shutdown(sock);
+        if status == 0 {
+            return Ok(());
+        }
+        handle.shutdown_cb.set_immediate(Value::NONE);
+        if status == -libc::ENOTCONN {
             return call_this(rt, callback, Value::UNDEFINED, &[]).map(drop);
         }
-        let error = errno_exception(rt, -done, "shutdown")?;
+        let error = errno_exception(rt, -status, "shutdown")?;
         call_this(rt, callback, Value::UNDEFINED, &[error]).map(drop)
     }
 
@@ -1578,8 +1612,8 @@ impl Socket {
         };
         if !crate::js_runtime::ops_helpers::js_strict_eq(tos, field(rt, socket, &K_SET_TOS)?) {
             assign(rt, socket, &K_SET_TOS, tos)?;
-            let fd = handle.fd.get();
-            let status = if fd < 0 { -libc::EBADF } else { net_native::set_type_of_service(fd, crate::js_runtime::ops_helpers::js_to_int32(rt, tos)?) };
+            let sock = handle.socket();
+            let status = if sock.is_null() { -libc::EBADF } else { net_native::set_type_of_service(sock, crate::js_runtime::ops_helpers::js_to_int32(rt, tos)?) };
             if status < 0 {
                 let error = errno_exception(rt, -status, "setTypeOfService")?;
                 return Err(throw(rt, error));
@@ -1596,8 +1630,8 @@ impl Socket {
             let kept = field(rt, socket, &K_SET_TOS)?;
             return Ok(if kept.is_undefined() { int_value(0) } else { kept });
         };
-        let fd = handle.fd.get();
-        let status = if fd < 0 { -libc::EBADF } else { net_native::type_of_service(fd) };
+        let sock = handle.socket();
+        let status = if sock.is_null() { -libc::EBADF } else { net_native::type_of_service(sock) };
         if status < 0 {
             let error = errno_exception(rt, -status, "getTypeOfService")?;
             return Err(throw(rt, error));
@@ -1659,7 +1693,7 @@ impl Socket {
         match handle_of(rt, &hv) {
             Some(handle) if !connecting => {
                 if !handle.reading.get() && !handle.eof.get() {
-                    start_reading(rt, hv, handle)?;
+                    start_reading(rt, handle)?;
                 }
                 Ok(())
             }
@@ -1916,7 +1950,7 @@ impl Socket {
             if let Some(handle) = handle_of(rt, &hv).filter(|handle| handle.reading.get()) {
                 handle.reading.set(false);
                 if !js_truthy(field(rt, socket, &DESTROYED)?) {
-                    stop_reading(rt, hv, handle)?;
+                    stop_reading(handle);
                 }
             }
         }
@@ -1947,7 +1981,7 @@ impl Socket {
         let hv = socket_handle(rt, socket)?;
         let Some(handle) = handle_of(rt, &hv) else { return Ok(false) };
         if js_truthy(field(rt, socket, &CONNECTING)?)
-            || handle.fd.get() < 0
+            || handle.socket().is_null()
             || handle.eof.get()
             || field(rt, socket, &READ_METHOD)? != state(rt, &SOCKET_READ)
             || field(rt, socket, &RESUME)? != state(rt, &SOCKET_RESUME)
@@ -1957,7 +1991,7 @@ impl Socket {
         if !handle.reading.get() {
             let readable_state = field(rt, socket, &READABLE_STATE)?;
             assign(rt, readable_state, &READING, Value::TRUE)?;
-            start_reading(rt, hv, handle)?;
+            start_reading(rt, handle)?;
         }
         Ok(true)
     }
@@ -2052,7 +2086,7 @@ fn init_socket(rt: &mut Rt, this: Value, options: Value) -> PyResult<()> {
         && field(rt, copy, &READABLE_KEY)? != Value::FALSE
     {
         if js_truthy(field(rt, copy, &PAUSE_ON_CREATE)?) {
-            stop_reading(rt, hv, handle)?;
+            stop_reading(handle);
             assign(rt, this, &READABLE_FLOWING, Value::FALSE)?;
         } else if !js_truthy(field(rt, copy, &MANUAL_START)?) {
             invoke(rt, this, &READ, &[int_value(0)])?;
@@ -2086,7 +2120,8 @@ fn init_socket_handle(rt: &mut Rt, socket: Value) -> PyResult<()> {
     Ok(())
 }
 
-/// libuv's `uv_guess_handle`: what kind of handle the descriptor `fd` needs.
+/// libuv's `uv_guess_handle`: what kind of stream the descriptor `fd` needs.
+#[cfg(unix)]
 fn guess_handle_type(fd: c_int) -> &'static str {
     // SAFETY: an all-zero `stat` is valid; fstat fills it.
     let mut info: libc::stat = unsafe { core::mem::zeroed() };
@@ -2096,8 +2131,14 @@ fn guess_handle_type(fd: c_int) -> &'static str {
     }
     match info.st_mode & libc::S_IFMT {
         libc::S_IFSOCK => match net_native::socket_type(fd) {
-            libc::SOCK_STREAM if net_native::endpoint(fd, false).is_ok_and(|(_, _, family)| family == 0) => "PIPE",
-            libc::SOCK_STREAM => "TCP",
+            libc::SOCK_STREAM => {
+                // SAFETY: an all-zero storage is valid for either address family.
+                let mut storage: libc::sockaddr_storage = unsafe { core::mem::zeroed() };
+                let mut length = core::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                // SAFETY: a live address buffer and its stated length.
+                let done = unsafe { libc::getsockname(fd, (&raw mut storage).cast::<libc::sockaddr>(), &raw mut length) };
+                if done >= 0 && c_int::from(storage.ss_family) == libc::AF_UNIX { "PIPE" } else { "TCP" }
+            }
             libc::SOCK_DGRAM => "UDP",
             _ => "UNKNOWN",
         },
@@ -2107,6 +2148,13 @@ fn guess_handle_type(fd: c_int) -> &'static str {
         libc::S_IFCHR if unsafe { libc::isatty(fd) } == 1 => "TTY",
         _ => "UNKNOWN",
     }
+}
+
+/// On Windows a descriptor a `net.Socket` wraps is a socket handle (`SOCKET`); TCP is the only
+/// stream kind `uv_tcp_open` adopts portably.
+#[cfg(windows)]
+fn guess_handle_type(_fd: c_int) -> &'static str {
+    "TCP"
 }
 
 /// A handle for the descriptor `fd` a socket wraps (`new net.Socket({ fd })`): a pipe for a
@@ -2120,8 +2168,15 @@ fn open_fd(rt: &mut Rt, owner: Value, fd: Value) -> PyResult<Value> {
     if kind != "PIPE" && kind != "TCP" {
         return Err(throw_coded(rt, "ERR_INVALID_FD_TYPE", &format!("Unsupported fd type: {kind}"), Some(&JS_TYPE_ERROR_TYPE)));
     }
-    nonblocking_entry(fd, true);
-    new_handle(rt, owner, kind == "PIPE", fd)
+    let event_loop = crate::js_runtime::host::io_loop(vm_of(rt))?;
+    let sock = match net_native::adopt_fd(event_loop, fd, kind == "PIPE") {
+        Ok(sock) => sock,
+        Err(errno) => {
+            let exception = errno_exception(rt, -errno, "socket")?;
+            return Err(throw(rt, exception));
+        }
+    };
+    adopt_handle(rt, owner, sock, kind == "PIPE")
 }
 
 /// Node's `addClientAbortSignalOption`: an aborted signal stops further connection attempts.
@@ -2162,7 +2217,8 @@ fn set_socket_ref(rt: &mut Rt, socket: Value, referenced: bool) -> PyResult<()> 
         return once(rt, socket, &EV_CONNECT, method);
     };
     handle.refed.set(referenced);
-    sync_watch(rt, hv, handle)
+    sync_ref(handle);
+    Ok(())
 }
 
 /// Node's `bytesWritten`: dispatched bytes plus those still buffered by the stream.
@@ -2233,7 +2289,7 @@ fn write_generic(rt: &mut Rt, socket: Value, writev: bool, data: Value, encoding
     }
     invoke(rt, socket, &UNREF_TIMER, &[])?;
     let payload = if writev { gather(rt, data)? } else { payload(rt, data, encoding)? };
-    let Some(handle) = handle_of(rt, &hv).filter(|handle| handle.fd.get() >= 0) else {
+    let Some(handle) = handle_of(rt, &hv).filter(|handle| !handle.socket().is_null()) else {
         let error = errno_exception(rt, libc::EBADF, "write")?;
         call_this(rt, callback, Value::UNDEFINED, &[error])?;
         return Ok(Value::UNDEFINED);
@@ -2246,73 +2302,10 @@ fn write_generic(rt: &mut Rt, socket: Value, writev: bool, data: Value, encoding
 /// the kernel and its callback follows on the next tick, as the stream's own sync write
 /// would. `None` when the stream's `write` must run.
 fn write_now(rt: &mut Rt, socket: Value, chunk: Value, encoding: Value, callback: Value) -> PyResult<Option<Value>> {
-    let hv = socket_handle(rt, socket)?;
-    let Some(handle) = handle_of(rt, &hv) else { return Ok(None) };
-    if handle.fd.get() < 0 || handle.connecting.get() || handle.has_pending() {
-        return Ok(None);
-    }
-    if js_truthy(field(rt, socket, &CONNECTING)?) || js_truthy(field(rt, socket, &DESTROYED)?) || field(rt, socket, &WRITE_METHOD)? != state(rt, &SOCKET_WRITE_ONE) {
-        return Ok(None);
-    }
-    let writable_state = field(rt, socket, &WRITABLE_STATE)?;
-    if !is_object(rt, writable_state)? {
-        return Ok(None);
-    }
-    for (key, zero) in [(&CORKED, true), (&LENGTH, true), (&PENDING_CB, true)] {
-        let value = field(rt, writable_state, key)?;
-        if zero && !super::number_is(value, 0) {
-            return Ok(None);
-        }
-    }
-    for key in [&WRITING, &ENDING, &ENDED, &ERRORED, &OBJECT_MODE] {
-        if js_truthy(field(rt, writable_state, key)?) {
-            return Ok(None);
-        }
-    }
-    if !js_truthy(field(rt, writable_state, &CONSTRUCTED)?) {
-        return Ok(None);
-    }
-    let (encoding, callback) = if is_callable(rt, encoding) { (Value::UNDEFINED, encoding) } else { (encoding, callback) };
-    let high_water_mark = number_of(field(rt, writable_state, &HIGH_WATER_MARK)?);
-    let total = if let Some(text) = Gc::<Str>::exact(chunk) {
-        let encoding = if is_nullish(encoding) { field(rt, writable_state, &DEFAULT_ENCODING)? } else { encoding };
-        let Some(units) = string::narrow_units(&text) else { return Ok(None) };
-        let fits = if is_one_of(encoding, &["utf8", "utf-8"]) {
-            string::is_ascii(text)
-        } else {
-            is_one_of(encoding, &["latin1", "binary"])
-        };
-        if !fits {
-            return Ok(None);
-        }
-        units.len()
-    } else if buffers::typed_array(&chunk).is_some_and(|array| array.kind() == buffers::ElemKind::U8) {
-        byte_size(rt, chunk)?
-    } else {
-        return Ok(None);
-    };
-    if total as f64 >= high_water_mark {
-        return Ok(None);
-    }
-    let callable = is_callable(rt, callback);
-    let (written, _) = if total == 0 { (0, 0) } else { send_from(rt, handle.fd.get(), chunk, 0)? };
-    if written < 0 || (written == 0 && total > 0) {
-        return Ok(None);
-    }
-    unref_timer(rt, socket)?;
-    let written = usize::try_from(written).unwrap_or(0);
-    handle.bytes_written.set(handle.bytes_written.get() + written as f64);
-    if written == total {
-        if callable {
-            next_tick(rt, callback, &[Value::NONE])?;
-        }
-        return Ok(Some(Value::TRUE));
-    }
-    let mut rest = Vec::new();
-    append_bytes(rt, chunk, &mut rest)?;
-    let rest = buffers::uint8_from_vec(rt, rest.split_off(written))?;
-    let write = state(rt, &DUPLEX_WRITE);
-    call_this(rt, write, socket, &[rest, callback]).map(Some)
+    // Every write goes through libuv (`uv_write`), whose completion is asynchronous, so the
+    // synchronous fast path is gone; the stream's own `write` queues it.
+    let _ = (rt, socket, chunk, encoding, callback);
+    Ok(None)
 }
 
 /// Node's `Socket.prototype._destroy`.
@@ -2332,13 +2325,10 @@ fn destroy_socket(rt: &mut Rt, socket: Value, exception: Value, callback: Value)
         let pending = take_pending(handle);
         if js_truthy(field(rt, socket, &RESET_AND_CLOSING)?) {
             assign(rt, socket, &RESET_AND_CLOSING, Value::FALSE)?;
-            if handle.fd.get() >= 0 {
-                net_native::set_reset_on_close(handle.fd.get());
-            }
+            handle.reset_on_close.set(true);
         }
         let keep = js_truthy(field(rt, socket, &CLOSE_AFTER_ERROR)?);
-        cancel_connect(rt, hv, handle)?;
-        close_fd(rt, handle)?;
+        close_stream(rt, handle)?;
         immediate(rt, &EMIT_SOCKET_CLOSE, &[socket, had_error, pending, Value::from_bool(keep)])?;
         if !keep {
             assign(rt, socket, &K_HANDLE, Value::NONE)?;
@@ -2627,7 +2617,7 @@ fn connect_socket(rt: &mut Rt, socket: Value, args: &[Value]) -> PyResult<()> {
     }
     let pipe = js_truthy(path);
     if !js_truthy(socket_handle(rt, socket)?) {
-        let hv = new_handle(rt, socket, pipe, -1)?;
+        let hv = new_handle(rt, socket, pipe)?;
         assign(rt, socket, &K_HANDLE, hv)?;
         init_socket_handle(rt, socket)?;
     }
@@ -2957,15 +2947,6 @@ fn looked_up_all(rt: &mut Rt, captured: Value, args: &[Value]) -> PyResult<Value
     Ok(Value::UNDEFINED)
 }
 
-/// Where a connect goes: the socket family and the kernel address.
-fn destination(handle: &Handle, address: &str, port: Value) -> Result<(c_int, libc::sockaddr_storage, libc::socklen_t), c_int> {
-    if handle.pipe {
-        return net_native::path_sockaddr(address).map(|(sockaddr, length)| (libc::AF_UNIX, sockaddr, length)).ok_or(libc::EINVAL);
-    }
-    let port = u16::try_from(if port.is_int() { port.as_int() } else { number_of(port) as i64 }).unwrap_or(0);
-    net_native::ip_sockaddr(address, port).ok_or(libc::EINVAL)
-}
-
 /// The local address to bind a connecting socket to (`localAddress`, `localPort`), with the
 /// unspecified address of the family for a port alone.
 fn local_binding(rt: &mut Rt, local_address: Value, local_port: Value, address_type: u8) -> PyResult<Option<(Value, Value)>> {
@@ -2989,26 +2970,28 @@ enum Started {
     Blocked,
 }
 
-/// Starts connecting the handle `hv` for `request`: binds (before `'connectionAttempt'`,
-/// as libuv binds before connecting), emits `'connectionAttempt'`, then connects.
+/// Starts connecting the handle `hv` for `request`: binds the local address first (as libuv
+/// does), emits `'connectionAttempt'`, then starts the connect.
 fn start_connect(rt: &mut Rt, socket: Value, hv: Value, request: Value, local: Option<(Value, Value)>) -> PyResult<Started> {
     let Some(handle) = handle_of(rt, &hv) else { return Ok(Started::Failed(libc::EBADF)) };
     let Some(req) = objects::native::get::<Request>(&request) else { return Ok(Started::Failed(libc::EINVAL)) };
     let (address, port, address_type) = (req.address, req.port, req.address_type);
     let shown = to_text(rt, address)?;
-    if handle.fd.get() >= 0 {
-        return Ok(Started::Failed(if handle.connecting.get() { libc::EALREADY } else { libc::EISCONN }));
+    let sock = handle.socket();
+    if sock.is_null() {
+        return Ok(Started::Failed(libc::EBADF));
     }
-    let target = destination(handle, &shown, port);
-    let mut fd = -1;
-    if let Some((local_address, local_port)) = local {
-        let family = target.map_or(libc::AF_INET, |(family, _, _)| family);
+    if handle.connecting.get() {
+        return Ok(Started::Failed(libc::EALREADY));
+    }
+    if let Some((local_address, local_port)) = local
+        && !handle.pipe
+    {
         let local_text = to_text(rt, local_address)?;
         let local_port = u16::try_from(js_to_number(rt, local_port)? as i64).unwrap_or(0);
-        let Some((_, sockaddr, length)) = net_native::ip_sockaddr(&local_text, local_port) else { return Ok(Started::BindFailed(libc::EINVAL)) };
-        match net_native::bound_socket(family, Some((&sockaddr, length))) {
-            Ok(bound) => fd = bound,
-            Err(errno) => return Ok(Started::BindFailed(errno)),
+        let status = net_native::bind_tcp(sock, &local_text, local_port, false, false);
+        if status < 0 {
+            return Ok(Started::BindFailed(-status));
         }
     }
     let multiple = objects::native::get::<Attempts>(&req.context).is_some();
@@ -3020,63 +3003,23 @@ fn start_connect(rt: &mut Rt, socket: Value, hv: Value, request: Value, local: O
         emit(rt, socket, &EV_ATTEMPT, &[address, port, int_value(i64::from(address_type))])?;
         if multiple { Ok(false) } else { screened(rt) }
     })();
-    if !matches!(attempt, Ok(false)) && fd >= 0 {
-        close_entry(fd);
-    }
     if attempt? {
         return Ok(Started::Blocked);
     }
-    let (family, sockaddr, length) = match target {
-        Ok(target) => target,
-        Err(errno) => {
-            if fd >= 0 {
-                close_entry(fd);
-            }
-            return Ok(Started::Failed(errno));
-        }
-    };
-    if fd < 0 {
-        match net_native::bound_socket(family, None) {
-            Ok(fresh) => fd = fresh,
-            Err(errno) => return Ok(Started::Failed(errno)),
-        }
-    }
-    match net_native::connect_fd(fd, &sockaddr, length) {
-        Ok(()) => {
-            handle.fd.set(fd);
-            handle.eof.set(false);
-            handle.connecting.set(true);
-            handle.request.set(rt, This::new(hv), request);
-            sync_watch(rt, hv, handle)?;
-            Ok(Started::Pending)
-        }
-        Err(ConnectFailure::Later(errno)) => defer_connect_error(rt, hv, handle, request, errno),
-        Err(ConnectFailure::Now(errno)) if handle.pipe => defer_connect_error(rt, hv, handle, request, errno),
-        Err(ConnectFailure::Now(errno)) => Ok(Started::Failed(errno)),
-    }
-}
-
-/// Reports a connect failure from the event loop, as libuv does for a refusal `connect()`
-/// returned at once and for every pipe connect.
-fn defer_connect_error(rt: &mut Rt, hv: Value, handle: &Handle, request: Value, errno: c_int) -> PyResult<Started> {
+    handle.eof.set(false);
     handle.connecting.set(true);
     handle.request.set(rt, This::new(hv), request);
-    immediate(rt, &DEFERRED_CONNECT, &[hv, request, int_value(i64::from(errno))])?;
-    Ok(Started::Pending)
-}
-
-/// The deferred outcome of a connect, unless the request was given up meanwhile.
-static DEFERRED_CONNECT: MethodDef = closure("afterConnect", deferred_connect);
-
-fn deferred_connect(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let [hv, request, errno] = [0, 1, 2].map(|index| args.get(index).copied().unwrap_or(Value::UNDEFINED));
-    let Some(handle) = handle_of(rt, &hv) else { return Ok(Value::UNDEFINED) };
-    if handle.request.get() != request {
-        return Ok(Value::UNDEFINED);
+    let id = handle.id.get();
+    let status = if handle.pipe {
+        net_native::connect_pipe(sock, &shown, id)
+    } else {
+        let port = u16::try_from(if port.is_int() { port.as_int() } else { number_of(port) as i64 }).unwrap_or(0);
+        net_native::connect_tcp(sock, &shown, port, id)
+    };
+    if status < 0 {
+        return Ok(Started::Failed(-status));
     }
-    let errno = c_int::try_from(errno.as_int()).unwrap_or(libc::EIO);
-    after_connect_status(rt, hv, handle, errno)?;
-    Ok(Value::UNDEFINED)
+    Ok(Started::Pending)
 }
 
 /// A connect request record.
@@ -3134,9 +3077,9 @@ fn internal_connect_multiple(rt: &mut Rt, context: Value, canceled: bool) -> PyR
     if current > 0 {
         let old = socket_handle(rt, socket)?;
         if let Some(handle) = handle_of(rt, &old) {
-            close_fd(rt, handle)?;
+            close_stream(rt, handle)?;
         }
-        let fresh = new_handle(rt, socket, false, -1)?;
+        let fresh = new_handle(rt, socket, false)?;
         assign(rt, socket, &K_HANDLE, fresh)?;
         init_socket_handle(rt, socket)?;
     }
@@ -3222,7 +3165,7 @@ fn attempt_timed_out(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         }
         let error = connection_error(rt, request, libc::ETIMEDOUT)?;
         push_error(rt, attempts.errors, error)?;
-        close_fd(rt, handle)?;
+        close_stream(rt, handle)?;
     }
     if js_truthy(field(rt, socket, &CONNECTING)?) {
         internal_connect_multiple(rt, context, false)?;
@@ -3256,38 +3199,18 @@ fn after_connect_status(rt: &mut Rt, hv: Value, handle: &Handle, status: c_int) 
     connect_settled(rt, hv, handle, request, status)
 }
 
-/// Completes the connect of `request` with `UV_ECANCELED` from the event loop when closing
-/// `handle` drops it, as `uv_close` does before the close callback.
-fn cancel_connect(rt: &mut Rt, hv: Value, handle: &Handle) -> PyResult<()> {
-    let request = handle.request.get();
-    if !handle.connecting.get() || is_nullish(request) {
-        return Ok(());
-    }
-    immediate(rt, &CANCELED_CONNECT, &[hv, request])
-}
-
-/// The connect of a closed handle completes with `UV_ECANCELED`.
-static CANCELED_CONNECT: MethodDef = closure("afterConnect", canceled_connect);
-
-fn canceled_connect(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let [hv, request] = [0, 1].map(|index| args.get(index).copied().unwrap_or(Value::UNDEFINED));
-    let Some(handle) = handle_of(rt, &hv) else { return Ok(Value::UNDEFINED) };
-    connect_settled(rt, hv, handle, request, libc::ECANCELED)?;
-    Ok(Value::UNDEFINED)
-}
-
-/// `request` of `handle` settled with `status`.
+/// `request` of `handle` settled with `status` (0 or a negative errno, as libuv reports it).
 fn connect_settled(rt: &mut Rt, hv: Value, handle: &Handle, request: Value, status: c_int) -> PyResult<()> {
     handle.connecting.set(false);
     if status != 0 {
-        close_fd(rt, handle)?;
+        close_stream(rt, handle)?;
     }
-    let Some(req) = objects::native::get::<Request>(&request) else { return sync_watch(rt, hv, handle) };
+    let Some(req) = objects::native::get::<Request>(&request) else { return Ok(()) };
     let (context, current) = (req.context, req.current);
     if let Some(attempts) = objects::native::get::<Attempts>(&context) {
         clear_timer(rt, attempts.timer.get())?;
         if status == 0 && current + 1 != attempts.current.get() {
-            close_fd(rt, handle)?;
+            close_stream(rt, handle)?;
             return Ok(());
         }
         if status == 0 && net_observed(rt)? {
@@ -3295,12 +3218,12 @@ fn connect_settled(rt: &mut Rt, hv: Value, handle: &Handle, request: Value, stat
         }
         if status != 0 {
             let socket = attempts.socket;
-            let error = connection_error(rt, request, status)?;
+            let error = connection_error(rt, request, -status)?;
             push_error(rt, attempts.errors, error)?;
             let (address, port, address_type) = (req.address, req.port, req.address_type);
             emit(rt, socket, &EV_ATTEMPT_FAILED, &[address, port, int_value(i64::from(address_type)), error])?;
             if js_truthy(field(rt, socket, &CONNECTING)?) {
-                internal_connect_multiple(rt, context, status == libc::ECANCELED)?;
+                internal_connect_multiple(rt, context, status == -libc::ECANCELED)?;
             }
             return Ok(());
         }
@@ -3312,51 +3235,46 @@ fn connect_settled(rt: &mut Rt, hv: Value, handle: &Handle, request: Value, stat
 fn after_connect(rt: &mut Rt, hv: Value, handle: &Handle, request: Value, status: c_int) -> PyResult<()> {
     let socket = handle.owner.get();
     if js_truthy(field(rt, socket, &DESTROYED)?) {
-        return sync_watch(rt, hv, handle);
+        return Ok(());
     }
     assign(rt, socket, &CONNECTING, Value::FALSE)?;
     assign(rt, socket, &SOCKNAME, Value::NONE)?;
     if status != 0 {
-        sync_watch(rt, hv, handle)?;
-        let error = connection_error(rt, request, status)?;
+        let error = connection_error(rt, request, -status)?;
         if let Some(req) = objects::native::get::<Request>(&request) {
             let (address, port, address_type) = (req.address, req.port, req.address_type);
             emit(rt, socket, &EV_ATTEMPT_FAILED, &[address, port, int_value(i64::from(address_type)), error])?;
         }
         return invoke(rt, socket, &DESTROY, &[error]).map(drop);
     }
-    let connected = (|| {
-        invoke(rt, socket, &UNREF_TIMER, &[])?;
-        let fd = handle.fd.get();
-        if !handle.pipe && js_truthy(field(rt, socket, &K_NO_DELAY)?) {
-            invoke(rt, hv, &SET_NO_DELAY, &[Value::TRUE])?;
+    invoke(rt, socket, &UNREF_TIMER, &[])?;
+    if !handle.pipe && js_truthy(field(rt, socket, &K_NO_DELAY)?) {
+        invoke(rt, hv, &SET_NO_DELAY, &[Value::TRUE])?;
+    }
+    if !handle.pipe && js_truthy(field(rt, socket, &K_KEEP_ALIVE)?) {
+        let delay = field(rt, socket, &K_KEEP_ALIVE_DELAY)?;
+        invoke(rt, hv, &SET_KEEP_ALIVE, &[Value::TRUE, delay])?;
+    }
+    let tos = field(rt, socket, &K_SET_TOS)?;
+    if !handle.pipe && !tos.is_undefined() {
+        let tos = crate::js_runtime::ops_helpers::js_to_int32(rt, tos)?;
+        let sock = handle.socket();
+        let status = if sock.is_null() { -libc::EBADF } else { net_native::set_type_of_service(sock, tos) };
+        if status < 0 && status != -libc::EBADF {
+            let error = errno_exception(rt, -status, "setTypeOfService")?;
+            emit(rt, socket, &EV_ERROR, &[error])?;
         }
-        if !handle.pipe && js_truthy(field(rt, socket, &K_KEEP_ALIVE)?) {
-            let delay = field(rt, socket, &K_KEEP_ALIVE_DELAY)?;
-            invoke(rt, hv, &SET_KEEP_ALIVE, &[Value::TRUE, delay])?;
-        }
-        let tos = field(rt, socket, &K_SET_TOS)?;
-        if !handle.pipe && !tos.is_undefined() {
-            let tos = crate::js_runtime::ops_helpers::js_to_int32(rt, tos)?;
-            let status = net_native::set_type_of_service(fd, tos);
-            if status < 0 && status != -libc::EBADF {
-                let error = errno_exception(rt, -status, "setTypeOfService")?;
-                emit(rt, socket, &EV_ERROR, &[error])?;
-            }
-        }
-        emit(rt, socket, &EV_CONNECT, &[])?;
-        emit(rt, socket, &EV_READY, &[])?;
-        if !js_truthy(invoke(rt, socket, &IS_PAUSED, &[])?) {
-            invoke(rt, socket, &READ, &[int_value(0)])?;
-        }
-        if js_truthy(field(rt, socket, &K_PERF_CONNECT)?) && net_observed(rt)? {
-            let key = K_PERF_CONNECT.get(rt)?;
-            super::call_export(rt, "node:perf_hooks", "stopPerf", &[socket, key])?;
-        }
-        Ok(())
-    })();
-    sync_watch(rt, hv, handle)?;
-    connected
+    }
+    emit(rt, socket, &EV_CONNECT, &[])?;
+    emit(rt, socket, &EV_READY, &[])?;
+    if !js_truthy(invoke(rt, socket, &IS_PAUSED, &[])?) {
+        invoke(rt, socket, &READ, &[int_value(0)])?;
+    }
+    if js_truthy(field(rt, socket, &K_PERF_CONNECT)?) && net_observed(rt)? {
+        let key = K_PERF_CONNECT.get(rt)?;
+        super::call_export(rt, "node:perf_hooks", "stopPerf", &[socket, key])?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -3445,7 +3363,7 @@ impl Server {
         if js_truthy(hv) {
             match handle_of(rt, &hv) {
                 Some(handle) => {
-                    close_fd(rt, handle)?;
+                    close_stream(rt, handle)?;
                 }
                 None => {
                     invoke(rt, hv, &CLOSE, &[])?;
@@ -3571,7 +3489,8 @@ fn set_server_ref(rt: &mut Rt, server: Value, referenced: bool) -> PyResult<()> 
     match handle_of(rt, &hv) {
         Some(handle) => {
             handle.refed.set(referenced);
-            sync_watch(rt, hv, handle)
+            sync_ref(handle);
+            Ok(())
         }
         None if js_truthy(hv) => invoke(rt, hv, if referenced { &REF } else { &UNREF }, &[]).map(drop),
         None => Ok(()),
@@ -3696,7 +3615,7 @@ fn listen(rt: &mut Rt, server: Value, args: &[Value]) -> PyResult<()> {
         }
         if let Err(errno) = chmod_pipe(&name, readable_all, writable_all) {
             if let Some(handle) = handle_of(rt, &hv) {
-                close_fd(rt, handle)?;
+                close_stream(rt, handle)?;
             }
             assign(rt, server, &HANDLE_PRIVATE, Value::NONE)?;
             let error = errno_exception(rt, errno, "uv_pipe_chmod")?;
@@ -3714,6 +3633,7 @@ fn listen(rt: &mut Rt, server: Value, args: &[Value]) -> PyResult<()> {
 
 /// libuv's `uv_pipe_chmod`: opens the socket file at `path` to everyone for reading and/or
 /// writing; the errno on failure.
+#[cfg(unix)]
 fn chmod_pipe(path: &str, readable: bool, writable: bool) -> Result<(), c_int> {
     let mut mode: libc::mode_t = 0;
     if readable {
@@ -3736,7 +3656,15 @@ fn chmod_pipe(path: &str, readable: bool, writable: bool) -> Result<(), c_int> {
     Ok(())
 }
 
+/// libuv's `uv_pipe_chmod` on Windows: a named pipe's permissions are not a file mode, so
+/// libuv reports `UV_ENOTSUP`, as here.
+#[cfg(windows)]
+fn chmod_pipe(_path: &str, _readable: bool, _writable: bool) -> Result<(), c_int> {
+    Err(libc::ENOTSUP)
+}
+
 /// The errno of the last failed system call.
+#[cfg(unix)]
 fn net_errno() -> c_int {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
 }
@@ -3817,30 +3745,61 @@ type Listened = Result<Value, c_int>;
 /// Node's `createServerHandle`: a listening handle for `address:port`, the pipe `address`
 /// (`port` and `address_type` -1), or the descriptor `fd`.
 fn create_server_handle(rt: &mut Rt, owner: Value, address: Value, port: Value, address_type: i64, fd: Value, flags: i32, backlog: c_int) -> PyResult<Listened> {
+    let event_loop = crate::js_runtime::host::io_loop(vm_of(rt))?;
     if is_number(fd) && number_of(fd) >= 0.0 {
-        let Ok(fd) = c_int::try_from(number_of(fd) as i64) else { return Ok(Err(libc::EINVAL)) };
+        if let Some(bound) = net_native::take_bound(number_of(fd) as u64) {
+            let net_native::Bound { sock, pipe, path } = bound;
+            let hv = adopt_handle(rt, owner, sock, pipe)?;
+            if let Some(handle) = handle_of(rt, &hv) {
+                handle.listening.set(true);
+                if let Some(path) = path {
+                    let path = text(rt, &path)?;
+                    handle.bound_path.set(rt, This::new(hv), path);
+                }
+            }
+            return Ok(Ok(hv));
+        }
+        let Ok(count) = c_int::try_from(number_of(fd) as i64) else { return Ok(Err(libc::EINVAL)) };
         // Node's `createHandle` takes TCP and pipe descriptors only.
-        let pipe = match guess_handle_type(fd) {
+        let pipe = match guess_handle_type(count) {
             "PIPE" => true,
             "TCP" => false,
             _ => return Ok(Err(libc::EINVAL)),
         };
-        nonblocking_entry(fd, true);
-        // SAFETY: plain syscall on a descriptor the caller owns.
-        if unsafe { libc::listen(fd, backlog) } < 0 {
-            return Ok(Err(net_errno()));
+        let sock = match net_native::adopt_fd(event_loop, count, pipe) {
+            Ok(sock) => sock,
+            Err(errno) => return Ok(Err(-errno)),
+        };
+        let listening = net_native::listen(sock, backlog);
+        if listening < 0 {
+            net_native::close(sock, false);
+            return Ok(Err(-listening));
         }
-        return new_handle(rt, owner, pipe, fd).map(Ok);
+        let hv = adopt_handle(rt, owner, sock, pipe)?;
+        if let Some(handle) = handle_of(rt, &hv) {
+            handle.listening.set(true);
+        }
+        return Ok(Ok(hv));
     }
     if super::number_is(port, -1) && address_type == -1 {
         let path = to_text(rt, address)?;
-        let Some((sockaddr, length)) = net_native::path_sockaddr(&path) else { return Ok(Err(libc::EINVAL)) };
-        let fd = net_native::bind_listen(libc::AF_UNIX, &sockaddr, length, backlog, false, false);
-        if fd < 0 {
-            return Ok(Err(-fd));
+        let sock = match net_native::pipe(event_loop) {
+            Ok(sock) => sock,
+            Err(errno) => return Ok(Err(-errno)),
+        };
+        let bound = net_native::bind_pipe(sock, &path);
+        if bound < 0 {
+            net_native::close(sock, false);
+            return Ok(Err(-bound));
         }
-        let hv = new_handle(rt, owner, true, fd)?;
+        let listening = net_native::listen(sock, backlog);
+        if listening < 0 {
+            net_native::close(sock, false);
+            return Ok(Err(-listening));
+        }
+        let hv = adopt_handle(rt, owner, sock, true)?;
         if let Some(handle) = handle_of(rt, &hv) {
+            handle.listening.set(true);
             handle.bound_path.set(rt, This::new(hv), address);
         }
         return Ok(Ok(hv));
@@ -3850,23 +3809,45 @@ fn create_server_handle(rt: &mut Rt, owner: Value, address: Value, port: Value, 
     let reuse_port = flags & 2 != 0;
     if !js_truthy(address) {
         for unspecified in ["::", "0.0.0.0"] {
-            let (family, sockaddr, length) = net_native::ip_sockaddr(unspecified, port).expect("a literal address");
-            let fd = net_native::bind_listen(family, &sockaddr, length, backlog, ipv6_only, reuse_port);
-            if fd >= 0 {
-                return new_handle(rt, owner, false, fd).map(Ok);
+            let sock = match net_native::tcp(event_loop) {
+                Ok(sock) => sock,
+                Err(errno) => return Ok(Err(-errno)),
+            };
+            let bound = net_native::bind_tcp(sock, unspecified, port, ipv6_only, reuse_port);
+            let listening = if bound >= 0 { net_native::listen(sock, backlog) } else { bound };
+            if bound >= 0 && listening >= 0 {
+                let hv = adopt_handle(rt, owner, sock, false)?;
+                if let Some(handle) = handle_of(rt, &hv) {
+                    handle.listening.set(true);
+                }
+                return Ok(Ok(hv));
             }
+            net_native::close(sock, false);
             if unspecified == "0.0.0.0" {
-                return Ok(Err(-fd));
+                return Ok(Err(if bound < 0 { -bound } else { -listening }));
             }
         }
     }
     let shown = to_text(rt, address)?;
-    let Some((family, sockaddr, length)) = net_native::ip_sockaddr(&shown, port) else { return Ok(Err(libc::EINVAL)) };
-    let fd = net_native::bind_listen(family, &sockaddr, length, backlog, ipv6_only, reuse_port);
-    if fd < 0 {
-        return Ok(Err(-fd));
+    let sock = match net_native::tcp(event_loop) {
+        Ok(sock) => sock,
+        Err(errno) => return Ok(Err(-errno)),
+    };
+    let bound = net_native::bind_tcp(sock, &shown, port, ipv6_only, reuse_port);
+    if bound < 0 {
+        net_native::close(sock, false);
+        return Ok(Err(-bound));
     }
-    new_handle(rt, owner, false, fd).map(Ok)
+    let listening = net_native::listen(sock, backlog);
+    if listening < 0 {
+        net_native::close(sock, false);
+        return Ok(Err(-listening));
+    }
+    let hv = adopt_handle(rt, owner, sock, false)?;
+    if let Some(handle) = handle_of(rt, &hv) {
+        handle.listening.set(true);
+    }
+    Ok(Ok(hv))
 }
 
 /// Node's `setupListenHandle` (`server._listen2`).
@@ -3882,16 +3863,17 @@ fn setup_listen_handle(rt: &mut Rt, server: Value, address: Value, port: Value, 
     let existing = field(rt, server, &HANDLE_PRIVATE)?;
     let hv = if js_truthy(existing) {
         if let Some(handle) = handle_of(rt, &existing)
-            && handle.fd.get() >= 0
+            && !handle.listening.get()
         {
-            // SAFETY: plain syscall on the handle's descriptor.
-            if unsafe { libc::listen(handle.fd.get(), backlog) } < 0 {
-                let errno = net_errno();
-                close_fd(rt, handle)?;
+            let sock = handle.socket();
+            let started = if sock.is_null() { -libc::EBADF } else { net_native::listen(sock, backlog) };
+            if started < 0 {
+                close_stream(rt, handle)?;
                 assign(rt, server, &HANDLE_PRIVATE, Value::NONE)?;
-                let error = uv_exception_with_host_port(rt, errno, "listen", address, port)?;
+                let error = uv_exception_with_host_port(rt, -started, "listen", address, port)?;
                 return tick(rt, &EMIT_ERROR_NT, &[server, error]);
             }
+            handle.listening.set(true);
         }
         existing
     } else {
@@ -3928,7 +3910,6 @@ fn setup_listen_handle(rt: &mut Rt, server: Value, address: Value, port: Value, 
     if let Some(handle) = handle_of(rt, &hv) {
         handle.owner.set(rt, This::new(hv), server);
         handle.listening.set(true);
-        sync_watch(rt, hv, handle)?;
     }
     let key = format!("{address_type}:{}:{}", to_text(rt, address)?, to_text(rt, port)?);
     let key = text(rt, &key)?;
@@ -3959,40 +3940,15 @@ fn emit_listening_nt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
-/// Accepts the pending connections of a listening handle (libuv's `uv__server_io`).
-fn accept_connections(rt: &mut Rt, hv: Value, handle: &Handle) -> PyResult<()> {
-    let server = handle.owner.get();
-    while handle.fd.get() >= 0 && handle.listening.get() {
-        let fd = net_native::accept(handle.fd.get());
-        if fd < 0 {
-            let errno = -fd;
-            if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
-                return Ok(());
-            }
-            if errno == libc::ECONNABORTED || errno == libc::EINTR {
-                continue;
-            }
-            let error = errno_exception(rt, errno, "accept")?;
-            emit(rt, server, &EV_ERROR, &[error])?;
-            return Ok(());
-        }
-        let client = new_handle(rt, Value::NONE, handle.pipe, fd)?;
-        let key = ONCONNECTION.get(rt)?;
-        let method = get(rt, hv, key)?;
-        if Handle::JS.method("onconnection").is_some_and(|def| super::is_native(method, def)) {
-            on_connection(rt, server, client)?;
-        } else {
-            call_this(rt, method, hv, &[int_value(0), client])?;
-        }
-    }
-    Ok(())
-}
-
 /// Node's `onconnection`: a `Socket` for the accepted handle `hv`, or `'drop'` past
 /// `maxConnections`.
 fn on_connection(rt: &mut Rt, server: Value, hv: Value) -> PyResult<()> {
     let Some(handle) = handle_of(rt, &hv) else { return Ok(()) };
-    let (pipe, fd) = (handle.pipe, handle.fd.get());
+    let pipe = handle.pipe;
+    let fd = handle.socket();
+    if fd.is_null() {
+        return Ok(());
+    }
     let max = field(rt, server, &MAX_CONNECTIONS)?;
     if !is_nullish(max) {
         let connections = field(rt, server, &CONNECTIONS)?;
@@ -4012,7 +3968,7 @@ fn on_connection(rt: &mut Rt, server: Value, hv: Value) -> PyResult<()> {
                 }
                 emit(rt, server, &EV_DROP, &[data])?;
             }
-            close_fd(rt, handle)?;
+            close_stream(rt, handle)?;
             return Ok(());
         }
     }
@@ -4020,7 +3976,7 @@ fn on_connection(rt: &mut Rt, server: Value, hv: Value) -> PyResult<()> {
         if let Ok((address, _, family)) = net_native::endpoint(fd, true) {
             let address = text(rt, &address)?;
             if family != 0 && blocked(rt, server, address, family)? {
-                close_fd(rt, handle)?;
+                close_stream(rt, handle)?;
                 return Ok(());
             }
         }
