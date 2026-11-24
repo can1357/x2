@@ -1276,7 +1276,7 @@ pub(super) static STRING_METHODS: &[MethodDef] = &js_receivers([
     method("codePointAt", string_code_point_at),
     method("slice", string_slice).with_js_length(2),
     method("substring", string_substring).with_js_length(2),
-    method("substr", string_substr).with_js_length(2),
+    method("substr", string_substr).with_js_length(2).as_intrinsic(objects::Intrinsic::Substr),
     method("indexOf", string_index_of),
     method("lastIndexOf", string_last_index_of),
     method("includes", string_includes),

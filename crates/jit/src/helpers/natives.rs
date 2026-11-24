@@ -44,6 +44,8 @@ super::js_helpers!(natives;
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_LIST)),
     /// ToNumber of a checked primitive, or an exception (an overflowing Python bigint).
     JS_PRIMITIVE_NUMBER => ("js_primitive_number", primitive_number, &[TH, VL], IrType::VAL, ALLOC_RAISE),
+    /// Copy a normalized code-point range (also a UTF-16 range for a BMP source).
+    JS_SUBSTR => ("js_substr", substring, &[TH, VL, ArgKind::I64, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
     /// Literal JS split count on a narrow subject, or -1 to replay the ordinary call.
     JS_SPLIT_LENGTH => ("js_split_length", split_length, &[VL, VL], IrType::I64, Effects::PURE),
     /// UTF-16 length of a template plan, refusing allocation observers.
@@ -141,6 +143,13 @@ unsafe extern "C" fn packed(th: *mut Thread, leaf: JsLeaf, receiver: Value, args
     let rt = unsafe { runtime(th) };
     let args = Gc::<Tuple>::exact(args).expect("JS leaf argument pack");
     to_abi(leaf.run_variadic(rt, receiver, tuple::as_slice(&args)))
+}
+
+unsafe extern "C" fn substring(th: *mut Thread, source: Value, start: usize, end: usize) -> u64 {
+    // SAFETY: the trace publishes its state and passes a live exact str and in-range bounds.
+    let rt = unsafe { runtime(th) };
+    let text = Gc::<objects::string::Str>::exact(source).expect("guarded substr source");
+    to_abi(objects::string::substring(rt, text, start, end))
 }
 
 extern "C" fn split_length(receiver: Value, separator: Value) -> i64 {
