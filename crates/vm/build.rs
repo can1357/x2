@@ -1,7 +1,7 @@
 //! Locate the pinned CPython stdlib, compile its importlib bootstrap and record its digest
 //! (`bootstrap_digest.rs`), the self-hosted TypeScript library (`build_tslib.rs`), the
 //! vendored C stdlib modules (`build_cext.rs`), and link the system libbrotli for
-//! `internal:brotli` (ADR 0189).
+//! `internal:brotli` and libcrypto for `internal:openssl` (ADR 0189).
 //!
 //! libbrotli's directory comes from `X2_BROTLI_LIB_DIR`, else `pkg-config --variable=libdir
 //! libbrotlienc` when building for the host, else the Homebrew prefixes on macOS, where the

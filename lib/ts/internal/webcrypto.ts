@@ -1,6 +1,6 @@
 // internal:webcrypto — the Web Crypto `Crypto` object (`globalThis.crypto`,
 // `require('node:crypto').webcrypto`) with `getRandomValues`, `randomUUID` and `subtle`
-// (internal:crypto/subtle: SHA digests and HMAC keys only).
+// (internal:crypto/subtle: SHA digests, HMAC keys, AES and RSA).
 //
 // Ported from Node.js lib/internal/crypto/webcrypto.js.
 //
