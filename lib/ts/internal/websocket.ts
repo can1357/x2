@@ -432,6 +432,7 @@ export class WebSocket extends EventTarget {
 
 	/** The next `count` received bytes, consumed. */
 	#take(count: number): Buffer {
+		if (count === 0) return Buffer.alloc(0);
 		this.#buffered -= count;
 		const first = this.#chunks[0];
 		if (first.length > count) {

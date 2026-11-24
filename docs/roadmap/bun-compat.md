@@ -395,6 +395,11 @@ The fetch globals are finished class-complete in this phase:
 - `AbortController`/`AbortSignal` (8,780)
 - `WebSocket` (435), `EventSource`, `URL`/`URLSearchParams`/`URLPattern`
 
+The `WebSocket` client (internal:websocket, over node:net/node:tls) has Bun's options object
+(`protocols`, `headers`, `proxy` through `CONNECT`, `tls`), `nodebuffer` binary messages,
+`ping`/`pong`/`terminate` and `ping`/`pong` events; it offers no extensions (no
+permessage-deflate). `EventSource` and `URLPattern` are missing.
+
 Web tests: `js/web/{fetch 73, websocket 33, request 4, abort 3, url 3, urlpattern 1}`.
 
 ## P8 — Processes, isolation, introspection
