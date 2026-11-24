@@ -20,6 +20,15 @@ check(search("alphabet", "pha", 0) === 120, "dynamic substring");
 check(search("alphabet", "", 50) === 480, "empty needle clamps past the end");
 check(search("x😀tail", "\\ude00t", -10) === -60, "literal backslash not a surrogate");
 check(search("x😀tail", "\ude00t", -10) === 120, "match may start inside a surrogate pair");
+function searchFromStart(s, needle) {
+    let result = 0;
+    for (let i = 0; i < 60; ++i) result += s.indexOf(needle);
+    return result;
+}
+check(searchFromStart("Ω", "long") === -60, "no candidate even without inspecting the needle");
+check(searchFromStart("xyΩ", "Ω") === 120, "long-needle guard exits when a match fits");
+check(searchFromStart("😀x", "\ude00x") === 60, "astral source exits BMP guard");
+check(searchFromStart("", "") === 0, "empty strings have one candidate boundary");
 let invoked = 0;
 check('abcd'.substr({valueOf() { invoked++; return -2; }}) === 'cd' && invoked === 1, 'substr coercion');
 try { 'abc'.startsWith(/a/); throw new Error('accepted RegExp'); } catch (e) { check(e instanceof TypeError, 'RegExp'); }

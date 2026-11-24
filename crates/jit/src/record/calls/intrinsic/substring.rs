@@ -8,8 +8,7 @@ use objects::{Gc, Intrinsic};
 
 use super::{Input, RecResult, Recorder};
 use crate::helpers::{self, natives};
-use crate::ir::ops::conv_mode;
-use crate::ir::{Field, IrOp, IrRef, IrType};
+use crate::ir::{IrOp, IrRef, IrType};
 use crate::record::access::widen;
 
 pub(super) fn lower(
@@ -32,15 +31,8 @@ pub(super) fn lower(
     }
 
     let source = first.get(rec)?;
-    let state = rec.emit(IrOp::FLOAD, IrType::U32, source.0, Field::StrState as u16)?;
-    let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;
-    // The low three bits encode width 0 (empty), 1, 2, or 4. Prefix storage is OK:
-    // the kernel resolves the source payload, not the trace.
-    let four = rec.ki64(4)?;
-    let astral = rec.emit(IrOp::BAND, IrType::I64, state.0, four.0)?;
+    let len = super::text::bmp_len(rec, source)?;
     let zero = rec.ki64(0)?;
-    rec.guard(IrOp::EQ, astral, zero)?;
-    let len = rec.emit(IrOp::FLOAD, IrType::I64, source.0, Field::StrLength as u16)?;
     let lo = if let Some(slot) = start {
         let index = rec.get(slot)?;
         let index = widen(rec, index)?;

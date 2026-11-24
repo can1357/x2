@@ -203,15 +203,27 @@ pub fn affix(text: Gc<Str>, pattern: Gc<Str>, pos: usize, suffix: bool) -> bool 
 /// First occurrence starting at or after `pos`, or last occurrence starting at or
 /// before it. One-/two-byte texts already have UTF-16 offsets. A four-byte string
 /// must match even half an astral character, without allocating a transcoded copy.
+#[inline]
 pub fn find<const BACK: bool>(
     text: Gc<Str>, pattern: Gc<Str>, pos: usize,
 ) -> Option<usize> {
-    if !BACK && let (Some(hay), Some(needle)) = (text.narrow(), pattern.narrow()) {
-        // Byte offsets already are UTF-16 offsets. Don't compute both UTF-16
-        // lengths and then redispatch by width in the code-point searcher.
-        let start = pos.min(hay.len());
-        return super::search::find_bytes(&hay[start..], needle).map(|n| start + n);
+    if !BACK && text.width() <= 2 {
+        let len = super::len(text);
+        let start = pos.min(len);
+        // The text's code points are UTF-16 units. Even for an astral needle,
+        // its code point count is a lower bound: no need to look up either payload.
+        if super::len(pattern) > len - start {
+            return None;
+        }
+        if let (Some(hay), Some(needle)) = (text.narrow(), pattern.narrow()) {
+            return super::search::find_bytes(&hay[start..], needle).map(|n| start + n);
+        }
     }
+    find_units::<BACK>(text, pattern, pos)
+}
+
+// Keep the transcoding cursor loop out of the inline narrow dispatch.
+fn find_units<const BACK: bool>(text: Gc<Str>, pattern: Gc<Str>, pos: usize) -> Option<usize> {
     let len = super::utf16_len(text);
     let n = super::utf16_len(pattern);
     let last = len.checked_sub(n)?;

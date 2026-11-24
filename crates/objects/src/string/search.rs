@@ -2,6 +2,10 @@ use core::convert::Infallible;
 
 use abi::Value;
 use memchr::memmem;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+use memchr::arch::aarch64::neon::packedpair::Finder as PairFinder;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+use memchr::arch::x86_64::sse2::packedpair::Finder as PairFinder;
 
 use crate::layout::equal_bytes;
 use crate::{Exc, Gc, PyResult, Rt, Slot, int, number, tuple};
@@ -79,7 +83,7 @@ pub(super) fn find_bytes(haystack: &[u8], pattern: &[u8]) -> Option<usize> {
         [] => Some(0),
         [unit] => memchr::memchr(*unit, haystack),
         _ if pattern.len() > haystack.len() => None,
-        _ if haystack.len() < 64 => short_find(haystack, pattern, 0),
+        _ if haystack.len() < 64 => short_find(haystack, pattern),
         _ => memmem::find(haystack, pattern),
     }
 }
@@ -180,11 +184,12 @@ fn narrow_occurrences<E>(
         (Direction::Reverse, &[unit]) => each!(memchr::memrchr_iter(unit, haystack)),
         (Direction::Forward, _) if haystack.len() < 64 => {
             let mut at = 0;
-            while let Some(found) = short_find(haystack, needle, at) {
-                if !visit(base + found)? {
+            while let Some(skip) = short_find(&haystack[at..], needle) {
+                at += skip;
+                if !visit(base + at)? {
                     break;
                 }
-                at = found + needle.len();
+                at += needle.len();
             }
         }
         (Direction::Reverse, _) if haystack.len() < 64 => {
@@ -202,24 +207,34 @@ fn narrow_occurrences<E>(
     Ok(())
 }
 
-/// The first offset at or after `from` where the nonempty `needle` occurs in `haystack`:
-/// filter eight candidate starts by the first and last bytes at once. This avoids
+/// The first offset where the nonempty `needle` occurs in `hay`:
+/// filter a block of candidate starts by the first and last bytes at once. This avoids
 /// the setup cost of a prepared searcher without a branch per byte on misses.
-fn short_find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+fn short_find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let (&first, &last) = (needle.first()?, needle.last()?);
-    let hay = haystack.get(from..)?;
     let count = hay.len().checked_sub(needle.len())? + 1;
     let matches = |at: usize| {
         // SAFETY: at is in 0..count: a full needle fits.
         unsafe { equal_bytes(hay.as_ptr().add(at), needle.as_ptr(), needle.len()) }
     };
     if count == 1 {
-        return matches(0).then_some(from);
+        return matches(0).then_some(0);
+    }
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2"),
+    ))]
+    if count >= 16
+        && let Ok(end) = u8::try_from(needle.len() - 1)
+        && let Some(pair) = memchr::arch::all::packedpair::Pair::with_indices(needle, 0, end)
+        && let Some(finder) = PairFinder::with_pair(needle, pair)
+    {
+        // Two splats, no needle ranking or searcher selection. Sixteen complete
+        // candidates guarantee both vector loads fit, including the last-byte load.
+        return finder.find(hay, needle);
     }
     if hay.len() < 8 {
-        return hay[..count].iter().enumerate().find_map(|(i, &b)| {
-            (b == first && matches(i)).then_some(from + i)
-        });
+        return (0..count).find(|&i| hay[i] == first && matches(i));
     }
     let heads = u64::from_le_bytes([first; 8]);
     let tails = u64::from_le_bytes([last; 8]);
@@ -237,7 +252,7 @@ fn short_find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         while bits != 0 {
             let i = start + (bits.trailing_zeros() / 8) as usize;
             if i >= count { return None; }
-            if matches(i) { return Some(from + i); }
+            if matches(i) { return Some(i); }
             bits &= bits - 1;
         }
         if start + 8 >= count { return None; }
@@ -706,22 +721,38 @@ mod tests {
             for needle in hay.windows(width) {
                 for from in 0..=hay.len() {
                     let expected = hay[from..].windows(width).position(|w| w == needle);
-                    assert_eq!(short_find(hay, needle, from), expected.map(|at| from + at));
+                    assert_eq!(short_find(&hay[from..], needle), expected);
                 }
             }
         }
     }
 
     #[test]
+    fn packed_pairs_keep_the_first_full_match_in_overlapping_vector_tails() {
+        let mut hay = [b'a'; 63];
+        let needle = b"aba";
+        // All the 'aaa' candidates pass the two-byte filter. A real match may
+        // straddle any block boundary, and may be the last candidate in a tail.
+        for start in 0..=hay.len() - needle.len() {
+            hay[start + 1] = b'b';
+            for end in needle.len()..=hay.len() {
+                let expected = (start + needle.len() <= end).then_some(start);
+                assert_eq!(short_find(&hay[..end], needle), expected);
+            }
+            hay[start + 1] = b'a';
+        }
+    }
+
+    #[test]
     fn short_scans_find_every_occurrence_from_both_ends() {
         let haystack = b"abcabcab";
-        assert_eq!(short_find(haystack, b"ab", 0), Some(0));
-        assert_eq!(short_find(haystack, b"ab", 1), Some(3));
-        assert_eq!(short_find(haystack, b"ab", 4), Some(6));
-        assert_eq!(short_find(haystack, b"ab", 7), None);
-        assert_eq!(short_find(haystack, b"cab", 0), Some(2));
-        assert_eq!(short_find(haystack, b"abcabcabc", 0), None);
-        assert_eq!(short_find(haystack, b"", 0), None);
+        assert_eq!(short_find(haystack, b"ab"), Some(0));
+        assert_eq!(short_find(&haystack[1..], b"ab"), Some(2));
+        assert_eq!(short_find(&haystack[4..], b"ab"), Some(2));
+        assert_eq!(short_find(&haystack[7..], b"ab"), None);
+        assert_eq!(short_find(haystack, b"cab"), Some(2));
+        assert_eq!(short_find(haystack, b"abcabcabc"), None);
+        assert_eq!(short_find(haystack, b""), None);
         assert_eq!(short_rfind(haystack, b"ab", 8), Some(6));
         assert_eq!(short_rfind(haystack, b"ab", 7), Some(3));
         assert_eq!(short_rfind(haystack, b"ab", 1), None);

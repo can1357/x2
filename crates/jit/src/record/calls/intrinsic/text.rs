@@ -31,6 +31,18 @@ fn guard_inline(rec: &mut Recorder, s: IrRef) -> RecResult<()> {
     rec.guard(IrOp::EQ, state, zero)
 }
 
+/// The code-point count is also the UTF-16 length, including for append-buffer
+/// prefixes: no payload is addressed by this proof.
+pub(super) fn bmp_len(rec: &mut Recorder, s: IrRef) -> RecResult<IrRef> {
+    let state = rec.emit(IrOp::FLOAD, IrType::U32, s.0, Field::StrState as u16)?;
+    let state = raw(rec, state, IrType::U32)?;
+    let four = rec.ki64(4)?;
+    let astral = rec.emit(IrOp::BAND, IrType::I64, state.0, four.0)?;
+    let zero = rec.ki64(0)?;
+    rec.guard(IrOp::EQ, astral, zero)?;
+    rec.emit(IrOp::FLOAD, IrType::I64, s.0, Field::StrLength as u16)
+}
+
 #[derive(Clone, Copy)]
 struct Bound {
     ir: IrRef,
@@ -94,6 +106,18 @@ pub(super) fn lower(
             let text = first.get(rec)?;
             let text = access::slice_typed(rec, text, IrType::STR)?;
             let needle = access::slice_typed(rec, needle, IrType::STR)?;
+            if args.is_empty()
+                && let Some(src) = Gc::<Str>::exact(first.value(rec))
+                && let Some(pat) = Gc::<Str>::exact(pattern)
+                && string::unit_width(src) <= 2 && string::len(pat) > string::len(src)
+            {
+                // Every needle has at least one UTF-16 unit per stored code point.
+                // Its width and representation need no guards, nor does its identity.
+                let available = bmp_len(rec, text)?;
+                let needed = rec.emit(IrOp::FLOAD, IrType::I64, needle.0, Field::StrLength as u16)?;
+                rec.guard(IrOp::GT, needed, available)?;
+                return rec.kint(-1).map(Some);
+            }
             let pos = if let Some(slot) = args.next() {
                 let arg = rec.get(slot)?;
                 access::widen(rec, arg)?
