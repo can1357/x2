@@ -581,11 +581,11 @@ private; offsets are derived from the `#[repr(C)]` definitions cited and re-chec
 | 13 | `func.code` | 32 | ptr | `Function.code` |
 | 14 | `func.version` | 40 | u32 | `Function.version` |
 | 15 | `func.fast_arity` | 44 | u16 | `Function.fast_arity` |
-| 16 | `func.globals` | 48 | val | `Function.globals` |
-| 17 | `func.builtins` | 56 | val | |
-| 18 | `func.defaults` | 64 | val | |
-| 19 | `func.kwdefaults` | 72 | val | |
-| 20 | `func.closure` | 80 | val | |
+| 16 | `func.globals` | 56 | val | `Function.globals` (after `positional_arity` and `receiver_arity`, not IR fields) |
+| 17 | `func.builtins` | 64 | val | |
+| 18 | `func.defaults` | 72 | val | |
+| 19 | `func.kwdefaults` | 80 | val | |
+| 20 | `func.closure` | 88 | val | |
 | 21 | `cell.contents` | 16 | val | `ClosureCell.contents` (crates/vm/src/cell.rs:19-22) |
 | 22 | `rangeit.current` | 16 | val | `RangeIter.current` (crates/objects/src/range.rs:54-59) |
 | 23 | `rangeit.step` | 24 | val | `RangeIter.step` |

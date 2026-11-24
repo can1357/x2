@@ -123,7 +123,9 @@ pub fn call_python(
         return unsafe { make_generator(vm, function, None, args.as_ptr(), args.len(), kwnames) };
     }
     let base = frame::push_entry(vm, function, args)?;
-    if !(kwnames.is_none() && takes_exactly(function, args.len())) {
+    // A native's call is positional: a class method's receiver comes first (`positional_arity`).
+    let arity = function.positional_arity();
+    if !(kwnames.is_none() && arity != NO_FAST_ARITY && usize::from(arity) == args.len()) {
         // SAFETY: `base` is the frame `push_entry` just made innermost; its arguments are its
         // first slots and binding stays within its frame size.
         let bound = unsafe {
@@ -691,9 +693,10 @@ pub unsafe fn call_method_from_frame(
 /// `CALL_METHOD` of a `JavaScript` function whose slot 0 is `this` (`CodeFlags::JS_THIS`)
 /// with a real receiver in `R[B]`: the receiver becomes `this`.
 ///
-/// `JS_THIS` code has no exact arity ([`function::NO_FAST_ARITY`]), because a plain `CALL`
+/// `JS_THIS` code has no fast arity ([`function::NO_FAST_ARITY`]), because a plain `CALL`
 /// must bind `undefined` as `this`; folding the receiver into the arguments as
-/// [`call_from_frame`] does would make the binder treat it as the first argument. The
+/// [`call_from_frame`] does would make the binder treat it as the first argument. Its
+/// receiver arity ([`Function::receiver_arity`]) admits the window as it stands. The
 /// receiver rule that feeds this path (`JS_LOAD_METHOD`): `JS_THIS` and `METHOD` functions
 /// and native prototype methods get the object as receiver; every other `JavaScript`
 /// function stored on an object (arrow functions, functions not using `this`) gets
@@ -711,13 +714,7 @@ unsafe fn js_this_method_from_frame(
     kwnames: Value,
     function: Gc<Function>,
 ) -> Ctl {
-    let code = function.code();
-    if kwnames.is_none()
-        && !function.entry().is_null()
-        && !code.is_resumable()
-        && code.param_base() == 0
-        && takes_positionally(&code, count + 1)
-    {
+    if kwnames.is_none() && takes_with_receiver(function, count + 1) {
         // The receiver and the arguments already sit in the parameter order.
         // SAFETY: linked exact function taking exactly the window's values (caller contract).
         return unsafe {
@@ -1045,6 +1042,36 @@ fn takes_exactly(function: Gc<Function>, nargs: usize) -> bool {
     fast != NO_FAST_ARITY && usize::from(fast) == nargs
 }
 
+/// True when `function` takes exactly `nargs` positional values, the receiver first, on the
+/// exact-arity path ([`Function::receiver_arity`]): nothing to bind.
+#[inline(always)]
+fn takes_with_receiver(function: Gc<Function>, nargs: usize) -> bool {
+    let arity = function.receiver_arity();
+    arity != NO_FAST_ARITY && usize::from(arity) == nargs
+}
+
+/// True for `JavaScript` code that binds `undefined` as `this` whenever a call supplies no
+/// receiver: `JS_THIS` without `METHOD` (a class method takes Python's first argument).
+#[inline]
+const fn takes_undefined_this(code: &Code) -> bool {
+    code.has_flags(CodeFlags::JS_THIS) && !code.has_flags(CodeFlags::METHOD)
+}
+
+/// The receiver of a plain call of `function` from the running frame (no method receiver, no
+/// bound `method`): `undefined` when `JavaScript` code calls a class method (`METHOD |
+/// JS_THIS`) taken off its object (`const f = obj.m; f(x)`), whose `this` that is; `None`
+/// otherwise, so Python code (`Base.m(self, x)`) passes the receiver first.
+fn plain_receiver(vm: &VmThread, function: Gc<Function>) -> Option<Value> {
+    if !function.code().has_flags(CodeFlags::METHOD | CodeFlags::JS_THIS) {
+        return None;
+    }
+    // SAFETY: the published caller (including the sentinel) has a header.
+    let caller = unsafe { frame::header(vm.rt.th.base, FUNC_SLOT) };
+    Gc::<Function>::exact(caller)
+        .is_some_and(|caller| caller.code().has_flags(CodeFlags::JS))
+        .then_some(Value::UNDEFINED)
+}
+
 /// The callee of a window, resolved for a Python-level call: an exact Python function, or
 /// one inside an exact `method` object together with its receiver.
 fn python_callee(rt: &Rt, callee: Value) -> Option<(Gc<Function>, Option<Value>)> {
@@ -1090,6 +1117,7 @@ pub unsafe extern "C" fn call_slow(
             call::call_from_frame(&mut vm.rt, callee, args, kwnames)
         });
     };
+    let receiver = receiver.or_else(|| plain_receiver(vm, function));
     // SAFETY: caller contract; the arguments are the window's own values.
     to_abi(unsafe { enter_python(vm, function, receiver, window, window, nargs, kwnames) })
 }
@@ -1117,7 +1145,7 @@ unsafe fn enter_python(
     }
     if let Some(receiver) = receiver
         && kwnames.is_none()
-        && takes_exactly(function, nargs + 1)
+        && takes_with_receiver(function, nargs + 1)
     {
         if !fits(vm, window, nargs + 1) {
             return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
@@ -1214,6 +1242,7 @@ unsafe fn call_ex(
             // SAFETY: the values are rooted scratch slots, copied by the binder before it
             // writes the window (caller contract for the window).
             Some((function, receiver)) => unsafe {
+                let receiver = receiver.or_else(|| plain_receiver(vm, function));
                 enter_python(
                     vm,
                     function,
@@ -1375,7 +1404,7 @@ unsafe fn bind_generator(
     let object = generator::alloc(&mut vm.rt, kind, function)?;
     let given = nargs + usize::from(receiver.is_some());
     // `JS_THIS` code called without a receiver needs the binder to supply `undefined`.
-    let needs_this = receiver.is_none() && code.has_flags(CodeFlags::JS_THIS);
+    let needs_this = receiver.is_none() && takes_undefined_this(&code);
     if kwnames.is_none() && !needs_this && takes_positionally(&code, given) {
         // Exactly the plain positional parameters (a generator expression's iterator, a
         // simple generator function): nothing to bind, nothing allocates, so the
@@ -1476,8 +1505,8 @@ unsafe fn bind(
     let base = code.param_base();
     let count = code.param_count();
     // `JavaScript` `this` (slot 0 of `JS_THIS` code): the receiver of a method call, else
-    // `undefined` for a plain call.
-    let receiver = if code.has_flags(CodeFlags::JS_THIS) {
+    // `undefined` for a plain call. A class method's callers chose ([`plain_receiver`]).
+    let receiver = if takes_undefined_this(&code) {
         Some(receiver.unwrap_or(Value::UNDEFINED))
     } else {
         receiver

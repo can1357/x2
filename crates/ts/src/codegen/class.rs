@@ -8,9 +8,11 @@
 //! [<static initializer>(class)]               static fields and static blocks, in order
 //! ```
 //!
-//! The class body unit (namespace in slot 0) stores the methods (`OPTIMIZED | JS | METHOD`,
-//! `this` in slot 0), accessor pairs as `property(getter, setter)`, static methods wrapped
-//! in `classmethod` (when they use `this`, which is then the class) or `staticmethod`, and
+//! The class body unit (namespace in slot 0) stores the methods (`OPTIMIZED | JS | METHOD |
+//! JS_THIS`, `this` in slot 0: a method call's receiver or the first argument a Python
+//! caller passes, `undefined` for a plain JS call of a method taken off its object),
+//! accessor pairs as `property(getter, setter)` (`METHOD`), static methods wrapped in
+//! `classmethod` (when they use `this`, which is then the class) or `staticmethod`, and
 //! `__init__`: the constructor, or a synthesized one. A constructor runs the instance field
 //! initializers and parameter properties at entry (base class) or right after `super(…)`
 //! returns (derived class). An explicit object result replaces the original receiver.

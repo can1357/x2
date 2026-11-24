@@ -11,7 +11,7 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
-use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, call, descr, instance, typeops};
+use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, descr, instance, typeops};
 
 use super::array_props;
 use super::callback::{Callback, JsOrder};
@@ -1718,7 +1718,7 @@ fn replace_string(rt: &mut Rt, args: &[Value], all: bool) -> PyResult<Value> {
         out.extend_from_slice(&units[start..found]);
         if functional {
             let subject = this.value(rt);
-            let result = call::call(rt, replacement, &[matched, index_value(found), subject], Value::NONE)?;
+            let result = call_this(rt, replacement, Value::UNDEFINED, &[matched, index_value(found), subject])?;
             out.extend(units_of(rt, result)?);
         } else {
             expand_template(&mut out, &template, &units, found, needle.len());

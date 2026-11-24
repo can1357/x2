@@ -782,9 +782,11 @@ fn plan_call(
     };
     if let Some(function) = Gc::<Function>::exact(callee) {
         let code = function.code();
+        // A class method's plain call takes its `this` from its caller (`call::call_slow`).
         if window == Window::Plain
             && code.is_resumable()
             && call::takes_positionally(&code, nargs)
+            && !code.has_flags(CodeFlags::METHOD | CodeFlags::JS_THIS)
             && function.version() != 0
         {
             return Some(Plan::new(
@@ -794,14 +796,19 @@ fn plan_call(
                 callee,
             ));
         }
-        let aux = python_aux(function, nargs)? | window as u32;
+        let arity = if window == Window::SelfArg {
+            function.receiver_arity()
+        } else {
+            function.fast_arity()
+        };
+        let aux = python_aux(function, arity, nargs)? | window as u32;
         return Some(Plan::new(python_form, function.version(), aux, callee));
     }
     if window != Window::SelfArg
         && let Some((function, flag, class_version)) = python_target(rt, callee)
     {
         // The receiver (`__self__` or the instance) becomes the first argument.
-        let aux = python_aux(function, nargs + 1)? | flag | window as u32;
+        let aux = python_aux(function, function.receiver_arity(), nargs + 1)? | flag | window as u32;
         return Some(Plan {
             class_version,
             ..Plan::new(python_form, function.version(), aux, function.value(rt))
@@ -1010,10 +1017,9 @@ fn python_target(rt: &Rt, callee: Value) -> Option<(Gc<Function>, u32, u32)> {
 
 /// The defaults part of a Python plan's `aux` for `function` receiving `given` positional
 /// values, or `None` when the exact path cannot bind them: the function must take plain
-/// positional parameters only (its fast arity), and every parameter past `given` must have
-/// a default.
-fn python_aux(function: Gc<Function>, given: usize) -> Option<u32> {
-    let arity = function.fast_arity();
+/// positional parameters only (`arity`: its fast arity, or its receiver arity when the
+/// first value is a receiver), and every parameter past `given` must have a default.
+fn python_aux(function: Gc<Function>, arity: u16, given: usize) -> Option<u32> {
     if arity == NO_FAST_ARITY || function.version() == 0 {
         return None;
     }
@@ -1146,7 +1152,8 @@ enum Receiver {
 ///
 /// # Safety
 /// Handler-body contract; X fetched; `func` is an exact Python function with plain
-/// positional parameters (fast arity `given + fill`) whose guards hold, so its defaults are a
+/// positional parameters (fast arity `given + fill`, or receiver arity when the first of the
+/// `given` values is a receiver) whose guards hold, so its defaults are a
 /// tuple of at least `fill` items unless it is `JavaScript` code; the window starts at
 /// `window` in the caller and nothing
 /// live sits at or above `window - 4`.
@@ -1310,7 +1317,10 @@ pub unsafe fn CALL_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
         }
         if aux & PY_GENERATOR != 0 && version != quicken::POISON {
             let code = function.code();
-            if code.is_resumable() && call::takes_positionally(&code, nargs) {
+            if code.is_resumable()
+                && call::takes_positionally(&code, nargs)
+                && !code.has_flags(CodeFlags::METHOD | CodeFlags::JS_THIS)
+            {
                 quicken::plans::taken(Op::CALL_PY_EXACT, "generator");
                 let args = st.base.wrapping_add(o.b());
                 let value = slow!(
@@ -1375,7 +1385,8 @@ pub unsafe fn CALL_METHOD_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
         let window = o.b() + usize::from(no_self);
         let nargs = o.c() + usize::from(!no_self);
         if let Some(function) = Gc::<Function>::exact(callee) {
-            let arity = function.fast_arity();
+            // A receiver in the window is the first parameter (`this` of `JS_THIS` code).
+            let arity = if no_self { function.fast_arity() } else { function.receiver_arity() };
             if arity != NO_FAST_ARITY && usize::from(arity) == nargs && version != quicken::POISON {
                 quicken::plans::taken(Op::CALL_METHOD_PY_EXACT, "exact");
                 // SAFETY: an exact function taking exactly the window's values (F6, F7).

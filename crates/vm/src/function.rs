@@ -4,7 +4,8 @@
 //! The first three words are what calls and returns read on every Python call: `kbase` (F4
 //! loads it from the caller's function on `RETURN`), `entry` (the first word of the code's
 //! execution copy, `ENTER`) and the code. `fast_arity` is the positional count the
-//! exact-arity call path accepts (F7), or [`NO_FAST_ARITY`]. `version` changes whenever
+//! exact-arity call path accepts (F7), or [`NO_FAST_ARITY`]; `receiver_arity` the count it
+//! accepts when the call supplies a receiver first. `version` changes whenever
 //! something a call-site cache may depend on changes (`__code__`, `__defaults__`,
 //! `__kwdefaults__`); 0 means "never cache".
 //!
@@ -120,6 +121,7 @@ pub struct Function {
     version: Cell<u32>,
     fast_arity: Cell<u16>,
     positional_arity: Cell<u16>,
+    receiver_arity: Cell<u16>,
     globals: ValueCell,
     builtins: ValueCell,
     defaults: ValueCell,
@@ -161,12 +163,22 @@ impl Function {
     pub const ENTRY_OFFSET: usize = core::mem::offset_of!(Self, entry);
     /// Byte offset of the `u16` fast arity ([`NO_FAST_ARITY`]: none), for machine code.
     pub const FAST_ARITY_OFFSET: usize = core::mem::offset_of!(Self, fast_arity);
+    /// Byte offset of the `u16` receiver arity ([`NO_FAST_ARITY`]: none), for machine code.
+    pub const RECEIVER_ARITY_OFFSET: usize = core::mem::offset_of!(Self, receiver_arity);
     /// Byte offset of the code pointer (`Option<Gc<Code>>`, a plain pointer), for machine code.
     pub const CODE_OFFSET: usize = core::mem::offset_of!(Self, code);
     /// Byte offset of the globals value, for machine code.
     pub const GLOBALS_OFFSET: usize = core::mem::offset_of!(Self, globals);
     /// Byte offset of the builtins value, for machine code.
     pub const BUILTINS_OFFSET: usize = core::mem::offset_of!(Self, builtins);
+    /// Byte offset of the `u32` version, for the JIT's field table.
+    pub const VERSION_OFFSET: usize = core::mem::offset_of!(Self, version);
+    /// Byte offset of the defaults value, for the JIT's field table.
+    pub const DEFAULTS_OFFSET: usize = core::mem::offset_of!(Self, defaults);
+    /// Byte offset of the keyword defaults value, for the JIT's field table.
+    pub const KWDEFAULTS_OFFSET: usize = core::mem::offset_of!(Self, kwdefaults);
+    /// Byte offset of the closure value, for the JIT's field table.
+    pub const CLOSURE_OFFSET: usize = core::mem::offset_of!(Self, closure);
 
     /// `KBASE` of frames running this function.
     #[inline(always)]
@@ -205,13 +217,27 @@ impl Function {
         self.version.get()
     }
 
-    /// The positional count accepted by a linked function, or [`NO_FAST_ARITY`].
+    /// The positional count a linked function accepts on the exact-arity path from a plain
+    /// bytecode call, or [`NO_FAST_ARITY`] (always for `CodeFlags::JS_THIS` code, whose
+    /// plain call binds `this` through the binder).
     #[inline(always)]
     pub const fn fast_arity(&self) -> u16 {
         self.fast_arity.get()
     }
 
-    /// The exact positional signature, even before a continuation has linked the function.
+    /// The count, receiver included, a linked function accepts on the exact-arity path from a
+    /// call that supplies a receiver first (a method window, a bound `method`, a type's
+    /// `__call__`), or [`NO_FAST_ARITY`]. It equals [`Self::fast_arity`] except for
+    /// `JavaScript` code whose slot 0 is `this` (`CodeFlags::JS_THIS`): the receiver is its
+    /// `this`, while a plain call binds `undefined` there.
+    #[inline(always)]
+    pub const fn receiver_arity(&self) -> u16 {
+        self.receiver_arity.get()
+    }
+
+    /// The exact positional signature of a call from Python code or a native, even before a
+    /// continuation has linked the function: a class method's (`METHOD | JS_THIS`) counts the
+    /// receiver Python passes first, a `JS_THIS` function has none.
     #[inline]
     pub const fn positional_arity(&self) -> u16 {
         self.positional_arity.get()
@@ -290,16 +316,22 @@ impl Function {
 
     /// Points the call fields at `code` (no allocation, no barrier needed for raw words).
     fn link_code(&self, code: Gc<Code>) {
-        let arity = fast_arity(&code);
-        self.positional_arity.set(arity);
+        let receiver = receiver_arity(&code);
+        let this = code.has_flags(CodeFlags::JS_THIS);
+        let arity = if this { NO_FAST_ARITY } else { receiver };
+        // A class method takes the receiver first from Python code and natives.
+        let positional = if this && !code.has_flags(CodeFlags::METHOD) { NO_FAST_ARITY } else { receiver };
+        self.positional_arity.set(positional);
         if code.is_prepared() {
             self.kbase.set(code.kbase());
             self.entry.set(code.words());
             self.fast_arity.set(arity);
+            self.receiver_arity.set(receiver);
         } else {
             self.kbase.set(core::ptr::null());
             self.entry.set(core::ptr::null());
             self.fast_arity.set(NO_FAST_ARITY);
+            self.receiver_arity.set(NO_FAST_ARITY);
         }
         self.code.set(Some(code));
     }
@@ -329,15 +361,16 @@ fn prepare_cold(vm: &mut VmThread, function: Gc<Function>) -> PyResult<()> {
     })
 }
 
-/// The exact-arity count for `code` (F7): plain positional parameters only, no generator.
+/// The exact-arity count for `code` (F7) of a call that supplies a receiver first: plain
+/// positional parameters only, no generator.
 ///
-/// `JavaScript` functions whose slot 0 is `this` (`CodeFlags::JS_THIS`) have none: a plain
-/// call must go through the binder, which supplies `undefined` as `this`
-/// (`call::bind_js_params`). Other `JavaScript` code (arrow functions, class methods) keeps
-/// the exact-arity path.
-fn fast_arity(code: &Code) -> u16 {
+/// [`Function::link_code`] takes it as the fast and positional arities too, except for
+/// `JavaScript` code whose slot 0 is `this` (`CodeFlags::JS_THIS`): a plain call of that
+/// code goes through the binder, which supplies `undefined` as `this` (`call::bind`). A
+/// class method (`METHOD` too) keeps the positional arity: Python code passes its receiver
+/// first.
+fn receiver_arity(code: &Code) -> u16 {
     let simple = !code.is_resumable()
-        && !code.has_flags(CodeFlags::JS_THIS)
         && !code.has_flags(CodeFlags::JS_ARGUMENTS)
         && code.kwonly() == 0
         && code.param_base() == 0

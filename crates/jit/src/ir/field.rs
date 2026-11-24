@@ -141,15 +141,15 @@ fields! {
     /// `Function.fast_arity`.
     15 FuncFastArity "func.fast_arity" 44 U16 true,
     /// `Function.globals`.
-    16 FuncGlobals "func.globals" 48 Val true,
+    16 FuncGlobals "func.globals" 56 Val true,
     /// `Function.builtins`.
-    17 FuncBuiltins "func.builtins" 56 Val true,
+    17 FuncBuiltins "func.builtins" 64 Val true,
     /// `Function.defaults`.
-    18 FuncDefaults "func.defaults" 64 Val true,
+    18 FuncDefaults "func.defaults" 72 Val true,
     /// `Function.kwdefaults`.
-    19 FuncKwdefaults "func.kwdefaults" 72 Val true,
+    19 FuncKwdefaults "func.kwdefaults" 80 Val true,
     /// `Function.closure`.
-    20 FuncClosure "func.closure" 80 Val true,
+    20 FuncClosure "func.closure" 88 Val true,
     /// `ClosureCell.contents`.
     21 CellContents "cell.contents" 16 Val false,
     /// `RangeIter.current`.
@@ -306,6 +306,19 @@ const _: () = {
         + vm::js_runtime::PROTO_FIELD as usize * size_of::<abi::Value>());
     assert!(Field::FrozenKeyFilter.offset() as usize == objects::dict::FrozenDict::KEY_FILTER_OFFSET);
     assert!(Field::DictUsed.offset() as usize == objects::dict::Dict::USED_OFFSET);
+    {
+        use vm::function::Function;
+        assert!(Field::FuncKbase.offset() as usize == Function::KBASE_OFFSET);
+        assert!(Field::FuncEntry.offset() as usize == Function::ENTRY_OFFSET);
+        assert!(Field::FuncCode.offset() as usize == Function::CODE_OFFSET);
+        assert!(Field::FuncVersion.offset() as usize == Function::VERSION_OFFSET);
+        assert!(Field::FuncFastArity.offset() as usize == Function::FAST_ARITY_OFFSET);
+        assert!(Field::FuncGlobals.offset() as usize == Function::GLOBALS_OFFSET);
+        assert!(Field::FuncBuiltins.offset() as usize == Function::BUILTINS_OFFSET);
+        assert!(Field::FuncDefaults.offset() as usize == Function::DEFAULTS_OFFSET);
+        assert!(Field::FuncKwdefaults.offset() as usize == Function::KWDEFAULTS_OFFSET);
+        assert!(Field::FuncClosure.offset() as usize == Function::CLOSURE_OFFSET);
+    }
     assert!(Field::TypeFlags.offset() as usize == core::mem::offset_of!(objects::Type, flags));
     assert!(Field::ListSorting.offset() as usize == objects::list::List::SORTING_OFFSET);
     assert!(Field::SliceStart.offset() as usize == objects::slice::Slice::START_OFFSET);

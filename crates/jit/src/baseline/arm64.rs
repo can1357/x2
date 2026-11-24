@@ -4731,7 +4731,8 @@ impl Compiler<'_, '_> {
     /// exactly the window's values: the frame push of `enter_exact`, then the callee's
     /// entry. A method window with `NoSelf` builds the frame one slot higher (F6). A bound
     /// `method` of such a function gets its receiver prepended: shifted into a plain window,
-    /// written into the free `NoSelf` slot of a method window. Other callees and
+    /// written into the free `NoSelf` slot of a method window. A call with a receiver
+    /// matches the function's receiver arity, any other its fast arity. Other callees and
     /// recursion-limit hits take the generic step.
     fn call(&mut self, pc: usize, len: usize, ins: Ins, method: bool) -> bool {
         let (window, count) = (ins.b(), ins.c());
@@ -4751,17 +4752,17 @@ impl Compiler<'_, '_> {
             self.asm.imm(X16, NO_SELF);
             self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Eq, no_self);
-            self.push_frame(pc, len, ins, window, count + 1, slow, slow);
+            self.push_frame(pc, len, ins, window, count + 1, FUNC_RECEIVER_ARITY, slow, slow);
             // A `NoSelf` window and a bound method are out of line: a method call's
             // receiver is in its window when `LOAD_METHOD` found a function.
             let section = core::mem::replace(&mut self.asm.section, Section::Cold);
             self.asm.bind(no_self);
-            self.push_frame(pc, len, ins, window + 1, count, slow, bound);
+            self.push_frame(pc, len, ins, window + 1, count, FUNC_ARITY, slow, bound);
             self.asm.bind(bound);
             self.push_bound(pc, len, ins, count, slow, false);
             self.asm.section = section;
         } else {
-            self.push_frame(pc, len, ins, window, count, slow, bound);
+            self.push_frame(pc, len, ins, window, count, FUNC_ARITY, slow, bound);
             let section = core::mem::replace(&mut self.asm.section, Section::Cold);
             self.asm.bind(bound);
             self.push_bound(pc, len, ins, count, slow, true);
@@ -4772,8 +4773,9 @@ impl Compiler<'_, '_> {
 
     /// The frame push of a call whose callee is in `R[B-2]` and whose `nargs` arguments start
     /// at `R[window]`, then the callee's entry; `bound` when the callee is no exact Python
-    /// function (`x0` = the callee, `x1` = its tag), `slow` unless it has that fast arity and
-    /// the recursion limit allows it.
+    /// function (`x0` = the callee, `x1` = its tag), `slow` unless its `arity` field
+    /// ([`FUNC_ARITY`], or [`FUNC_RECEIVER_ARITY`] when the window starts with a receiver) is
+    /// `nargs` and the recursion limit allows it.
     fn push_frame(
         &mut self,
         pc: usize,
@@ -4781,6 +4783,7 @@ impl Compiler<'_, '_> {
         ins: Ins,
         window: usize,
         nargs: usize,
+        arity: i64,
         slow: Label,
         bound: Label,
     ) {
@@ -4789,7 +4792,7 @@ impl Compiler<'_, '_> {
         self.asm.imm(X16, FUNC_HI);
         self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Ne, bound);
-        self.enter_frame(pc, len, ins, window, nargs, slow, None);
+        self.enter_frame(pc, len, ins, window, nargs, arity, slow, None);
     }
 
     /// The bound-`method` callee of [`Self::push_frame`] (`x0`, tag in `x1`): its function
@@ -4820,12 +4823,13 @@ impl Compiler<'_, '_> {
         self.asm.imm(X16, FUNC_HI);
         self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Ne, slow);
-        self.enter_frame(pc, len, ins, ins.b(), given + 1, slow, Some(shift));
+        self.enter_frame(pc, len, ins, ins.b(), given + 1, FUNC_RECEIVER_ARITY, slow, Some(shift));
     }
 
-    /// The common frame push (`x0` = the exact function): the arity guard, the stack room a
-    /// receiver shift writes into, the depth; then the receiver in `x9` (`receiver`: shifted
-    /// in or into the slot), the header and the callee's entry.
+    /// The common frame push (`x0` = the exact function): the guard of its `arity` field
+    /// (see [`Self::push_frame`]), the stack room a receiver shift writes into, the depth;
+    /// then the receiver in `x9` (`receiver`: shifted in or into the slot), the header and
+    /// the callee's entry.
     fn enter_frame(
         &mut self,
         pc: usize,
@@ -4833,12 +4837,13 @@ impl Compiler<'_, '_> {
         ins: Ins,
         window: usize,
         nargs: usize,
+        arity: i64,
         slow: Label,
         receiver: Option<bool>,
     ) {
         self.asm
             .put(a::logical_imm(Logic::And, X, X2, X0, Value::PAYLOAD_MASK));
-        self.asm.mem(IntMem::Ldrh, X3, X2, FUNC_ARITY);
+        self.asm.mem(IntMem::Ldrh, X3, X2, arity);
         self.asm.put(a::cmp_imm(W, X3, nargs as u32, false));
         self.asm.b_cond(Cond::Ne, slow);
         if receiver == Some(true) {

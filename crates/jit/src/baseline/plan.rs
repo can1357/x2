@@ -84,6 +84,7 @@ pub(super) const SHARED_EXITS: i64 = offset_of!(Shared, exits) as i64;
 pub(super) const FUNC_KBASE: i64 = Function::KBASE_OFFSET as i64;
 pub(super) const FUNC_ENTRY: i64 = Function::ENTRY_OFFSET as i64;
 pub(super) const FUNC_ARITY: i64 = Function::FAST_ARITY_OFFSET as i64;
+pub(super) const FUNC_RECEIVER_ARITY: i64 = Function::RECEIVER_ARITY_OFFSET as i64;
 pub(super) const FUNC_CODE: i64 = Function::CODE_OFFSET as i64;
 pub(super) const CODE_FRAMESIZE: i64 = vm::code::Code::FRAMESIZE_OFFSET as i64;
 pub(super) const FUNC_GLOBALS: i64 = Function::GLOBALS_OFFSET as i64;

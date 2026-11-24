@@ -4517,7 +4517,8 @@ impl Compiler<'_, '_> {
     }
 
     /// `CALL`/`CALL_METHOD` (and their `PY_EXACT` forms) of an exact Python function taking
-    /// exactly the window's values, or a bound `method` of one, as the arm64 backend's.
+    /// exactly the window's values (its receiver arity when they start with a receiver), or
+    /// a bound `method` of one, as the arm64 backend's.
     fn call(&mut self, pc: usize, len: usize, ins: Ins, method: bool) -> bool {
         let (window, count) = (ins.b(), ins.c());
         let fits = (window + count + 2) * 8 <= MAX_SLOT_BYTES && count + 2 <= 4095;
@@ -4535,17 +4536,17 @@ impl Compiler<'_, '_> {
             self.asm.imm(R11, NO_SELF);
             self.asm.cmpm(R11, BASE, window as i64 * 8);
             self.asm.jcc(Cond::E, no_self);
-            self.push_frame(pc, len, ins, window, count + 1, slow, slow);
+            self.push_frame(pc, len, ins, window, count + 1, FUNC_RECEIVER_ARITY, slow, slow);
             // A `NoSelf` window and a bound method are out of line: a method call's
             // receiver is in its window when `LOAD_METHOD` found a function.
             let section = core::mem::replace(&mut self.asm.section, Section::Cold);
             self.asm.bind(no_self);
-            self.push_frame(pc, len, ins, window + 1, count, slow, bound);
+            self.push_frame(pc, len, ins, window + 1, count, FUNC_ARITY, slow, bound);
             self.asm.bind(bound);
             self.push_bound(pc, len, ins, count, slow, false);
             self.asm.section = section;
         } else {
-            self.push_frame(pc, len, ins, window, count, slow, bound);
+            self.push_frame(pc, len, ins, window, count, FUNC_ARITY, slow, bound);
             let section = core::mem::replace(&mut self.asm.section, Section::Cold);
             self.asm.bind(bound);
             self.push_bound(pc, len, ins, count, slow, true);
@@ -4556,7 +4557,8 @@ impl Compiler<'_, '_> {
 
     /// The frame push of a call whose callee is in `R[B-2]` and whose `nargs` arguments start
     /// at `R[window]`; `bound` when the callee is no exact Python function (`rax` = the
-    /// callee, `rcx` = its tag).
+    /// callee, `rcx` = its tag), `slow` unless its `arity` field ([`FUNC_ARITY`], or
+    /// [`FUNC_RECEIVER_ARITY`] when the window starts with a receiver) is `nargs`.
     fn push_frame(
         &mut self,
         pc: usize,
@@ -4564,6 +4566,7 @@ impl Compiler<'_, '_> {
         ins: Ins,
         window: usize,
         nargs: usize,
+        arity: i64,
         slow: Label,
         bound: Label,
     ) {
@@ -4571,7 +4574,7 @@ impl Compiler<'_, '_> {
         self.asm.tag(RCX, RAX);
         self.asm.cmpi(RCX, FUNC_HI);
         self.asm.jcc(Cond::Ne, bound);
-        self.enter_frame(pc, len, ins, window, nargs, slow, None);
+        self.enter_frame(pc, len, ins, window, nargs, arity, slow, None);
     }
 
     /// The bound-`method` callee of [`Self::push_frame`] (`rax`, tag in `rcx`): its function
@@ -4598,12 +4601,13 @@ impl Compiler<'_, '_> {
         self.asm.tag(RCX, RAX);
         self.asm.cmpi(RCX, FUNC_HI);
         self.asm.jcc(Cond::Ne, slow);
-        self.enter_frame(pc, len, ins, ins.b(), given + 1, slow, Some(shift));
+        self.enter_frame(pc, len, ins, ins.b(), given + 1, FUNC_RECEIVER_ARITY, slow, Some(shift));
     }
 
-    /// The common frame push (`rax` = the exact function): the arity guard, the stack room a
-    /// receiver shift writes into, the depth; then the receiver in `r10` (`receiver`: shifted
-    /// in or into the slot), the header and the callee's entry.
+    /// The common frame push (`rax` = the exact function): the guard of its `arity` field
+    /// (see [`Self::push_frame`]), the stack room a receiver shift writes into, the depth;
+    /// then the receiver in `r10` (`receiver`: shifted in or into the slot), the header and
+    /// the callee's entry.
     fn enter_frame(
         &mut self,
         pc: usize,
@@ -4611,11 +4615,12 @@ impl Compiler<'_, '_> {
         ins: Ins,
         window: usize,
         nargs: usize,
+        arity: i64,
         slow: Label,
         receiver: Option<bool>,
     ) {
         self.asm.payload(RDX, RAX);
-        self.asm.ldh(RSI, RDX, FUNC_ARITY);
+        self.asm.ldh(RSI, RDX, arity);
         self.asm.cmpi32(RSI, nargs as u32);
         self.asm.jcc(Cond::Ne, slow);
         if receiver == Some(true) {

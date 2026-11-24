@@ -110,7 +110,7 @@ console.log("threadCpuUsage since", since.user >= 0, since.system >= 0);
 show("threadCpuUsage number", () => proc.threadCpuUsage(1));
 
 // Builtin modules.
-const builtin = (id: string) => process.getBuiltinModule(id);
+const builtin = process.getBuiltinModule;
 console.log(
 	"getBuiltinModule",
 	builtin("fs") === require("fs"),

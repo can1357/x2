@@ -939,7 +939,11 @@ CPython name table by spelling (ADR 0181).
 
 ### 11.2 `function` (`function::Function`, tag `Kind::Func`, one `__dict__` field)
 
-Hot fields `kbase()`, `entry()`, `code()`; `version()`, `fast_arity()` (`NO_FAST_ARITY`);
+Hot fields `kbase()`, `entry()`, `code()`; `version()`, `fast_arity()` (`NO_FAST_ARITY`), and
+`receiver_arity()`, the count a call whose receiver leads the window accepts (unlike
+`fast_arity()`, set for `JavaScript` code whose slot 0 is `this`: `CodeFlags::JS_THIS`);
+`positional_arity()` (unlinked, a native's or Python caller's positional count: a class
+method's (`METHOD | JS_THIS`) includes the receiver);
 `globals() builtins() defaults() kwdefaults() closure()`, `field(FunctionField)`. Mutation:
 `function::set_field(vm, f, FunctionField, v)` (new version for `Defaults`, `KwDefaults`,
 `Closure`), `function::set_code(vm, f, code)`. Creation: `function::new(vm, code, globals,
