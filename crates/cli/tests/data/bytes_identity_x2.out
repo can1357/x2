@@ -1,0 +1,63 @@
+strip() True False False
+strip(None) True False False
+strip(b'xy') True False False
+strip(mv'xy') True False False
+lstrip() True False False
+lstrip(b'c') True False False
+rstrip() True False False
+rstrip(ba'a') True False False
+strip() of b'' True False False
+replace(b'z', b'q') True False False
+replace(b'a', b'q', 0) True False False
+replace(b'a', b'q', count=0) True False False
+replace(b'b', b'b') True False False
+replace(mv'b', ba'b') True False False
+replace(b'', b'') True False False
+replace(b'zz', b'') of b'' True False False
+removeprefix(b'z') True False False
+removeprefix(b'') True False False
+removesuffix(mv'z') True False False
+removesuffix(b'') True False False
+ljust(-1) True False False
+ljust(3) True False False
+rjust(2, b'*') True False False
+center(3, ba'*') True False False
+zfill(3) True False False
+zfill(0) True False False
+expandtabs() True False False
+expandtabs(0) True False False
+translate(None) True False False
+translate(IDENT) True False False
+translate(ROT) without a, b, c True False False
+translate(None, b'q') True False False
+translate(ROT, mv'q') without a, b, c True False False
+lower() True False False
+lower() of high bytes True False False
+upper() True False False
+swapcase() True False False
+title() True False False
+capitalize() True False False
+capitalize() of b'' True False False
+[:] True False False
+[0:3] True False False
+[-100:100] True False False
+[::1] True False False
+[slice(None)] True False False
++ b'' True False False
++ ba'' True False False
++ mv'' True False False
+* 1 True False False
+bytes() True False False
+split()[0] True False False
+split(b'|')[0] True False False
+bytes + b'' True
+b'' + bytes True
+b'' + B False
+B'' + bytes True
+B + b'' False
+b'' + ba False
+ba + b'' False
+ba'' + bytes False
+x[0:3] + b'' is x True False False
+x[1:1] + s is s True False True
+x[1:1] + B is B False False False

@@ -13,8 +13,8 @@ use crate::{
 };
 
 use super::{
-    ArgumentBuffer, ByteArray, View, alloc_bytes, array_new, bind, buffer, build, byte_vec, c_int,
-    from_bytes, push_hex, receiver, reserve, result_like, ssize,
+    ArgumentBuffer, ByteArray, View, alloc_bytes, array_new, bind, buffer, build, build_uninit,
+    byte_vec, c_int, from_bytes, push_hex, receiver, reserve, result_like, ssize,
 };
 
 #[derive(Clone, Copy)]
@@ -308,23 +308,42 @@ enum Case {
     Capitalize,
     Swap,
 }
+/// `b` at index `i` as `mode` maps it, `previous` telling whether the byte before is a letter.
+const fn case_byte(mode: Case, b: u8, i: usize, previous: bool) -> u8 {
+    match mode {
+        Case::Upper => b.to_ascii_uppercase(),
+        Case::Lower => b.to_ascii_lowercase(),
+        Case::Title if !previous => b.to_ascii_uppercase(),
+        Case::Capitalize if i == 0 => b.to_ascii_uppercase(),
+        Case::Title | Case::Capitalize => b.to_ascii_lowercase(),
+        Case::Swap if b.is_ascii_uppercase() => b.to_ascii_lowercase(),
+        Case::Swap => b.to_ascii_uppercase(),
+    }
+}
 fn case(rt: &mut Rt, this: Value, mode: Case) -> PyResult<Value> {
     let view = receiver(this);
-    build(rt, this, view.len(), |out| {
-        let mut previous = false;
-        for (i, (&b, slot)) in view.data().iter().zip(out).enumerate() {
-            *slot = match mode {
-                Case::Upper => b.to_ascii_uppercase(),
-                Case::Lower => b.to_ascii_lowercase(),
-                Case::Title if !previous => b.to_ascii_uppercase(),
-                Case::Capitalize if i == 0 => b.to_ascii_uppercase(),
-                Case::Title | Case::Capitalize => b.to_ascii_lowercase(),
-                Case::Swap if b.is_ascii_uppercase() => b.to_ascii_lowercase(),
-                Case::Swap => b.to_ascii_uppercase(),
-            };
-            previous = b.is_ascii_alphabetic();
-        }
-    })
+    let data = view.data();
+    let mut previous = false;
+    let first = data.iter().enumerate().position(|(i, &b)| {
+        let changed = case_byte(mode, b, i, previous) != b;
+        previous = b.is_ascii_alphabetic();
+        changed
+    });
+    let Some(first) = first else {
+        return result_like(rt, this, data);
+    };
+    // SAFETY: the unchanged prefix and the mapped rest write all `data.len()` bytes.
+    unsafe {
+        build_uninit(rt, this, data.len(), |out| {
+            let (head, tail) = out.split_at_mut(first);
+            head.write_copy_of_slice(&data[..first]);
+            let mut previous = first > 0 && data[first - 1].is_ascii_alphabetic();
+            for ((i, &b), slot) in data.iter().enumerate().skip(first).zip(tail) {
+                slot.write(case_byte(mode, b, i, previous));
+                previous = b.is_ascii_alphabetic();
+            }
+        })
+    }
 }
 macro_rules! case_methods { ($($f:ident => $c:ident),*) => { $(pub(super) fn $f(rt: &mut Rt, this: Value) -> PyResult<Value> { case(rt, this, Case::$c) })* }; }
 case_methods!(upper => Upper, lower => Lower, title => Title, capitalize => Capitalize, swapcase => Swap);
@@ -750,7 +769,10 @@ pub(super) fn replace(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> Py
     let new = buffer(rt, a[1])?;
     let view = receiver(this);
     let data = view.data();
-    let changes = if old.len() == 0 {
+    let changes = if old.data() == new.data() {
+        // Replacing anything by itself changes nothing.
+        0
+    } else if old.len() == 0 {
         limit.min(data.len() + 1)
     } else {
         let mut pos = 0;
@@ -764,6 +786,9 @@ pub(super) fn replace(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> Py
         }
         count
     };
+    if changes == 0 {
+        return result_like(rt, this, data);
+    }
     let len = new
         .len()
         .checked_mul(changes)
@@ -838,6 +863,9 @@ fn justify(rt: &mut Rt, this: Value, args: &[Value], align: Align) -> PyResult<V
     };
     let view = receiver(this);
     let pad = width.saturating_sub(view.len());
+    if pad == 0 {
+        return result_like(rt, this, view.data());
+    }
     let left = match align {
         Align::Left => 0,
         Align::Right => pad,
@@ -863,6 +891,9 @@ pub(super) fn zfill(rt: &mut Rt, this: Value, width: Value) -> PyResult<Value> {
     let view = receiver(this);
     let data = view.data();
     let pad = width.saturating_sub(data.len());
+    if pad == 0 {
+        return result_like(rt, this, data);
+    }
     let sign = usize::from(data.first().is_some_and(|b| matches!(b, b'+' | b'-')));
     build(rt, this, data.len() + pad, |out| {
         out[..sign].copy_from_slice(&data[..sign]);
@@ -879,39 +910,59 @@ pub(super) fn expandtabs(rt: &mut Rt, this: Value, args: &[Value], kw: Value) ->
     }
     .max(0) as usize;
     let view = receiver(this);
-    let mut out = Vec::new();
-    let mut column = 0_usize;
     let data = view.data();
-    const SPECIAL: xutf::UnitSet = xutf::UnitSet::new(b"\t\r\n");
-    let mut pos = 0;
-    while pos < data.len() {
-        let run = SPECIAL
-            .find::<xutf::Utf8>(&data[pos..])
-            .unwrap_or(data.len() - pos);
-        out.extend_from_slice(&data[pos..pos + run]);
-        column += run;
-        pos += run;
-        if pos == data.len() {
-            break;
-        }
-        let b = data[pos];
-        pos += 1;
-        if b == b'\t' {
-            let pad = if size == 0 { 0 } else { size - column % size };
-            let n = out
-                .len()
-                .checked_add(pad)
-                .ok_or_else(|| rt.raise(Exc::OverflowError, "result too long"))?;
-            out.try_reserve(pad)
-                .map_err(|_| rt.raise(Exc::MemoryError, ""))?;
-            out.resize(n, b' ');
-            column += pad;
-        } else {
-            out.push(b);
-            column = 0;
-        }
+    let mut len = 0_usize;
+    let mut tabs = false;
+    let counted = expand_tabs(data, size, |run, spaces| {
+        tabs |= spaces.is_some();
+        len = len.checked_add(run.len())?.checked_add(spaces.unwrap_or(0))?;
+        isize::try_from(len).is_ok().then_some(())
+    });
+    if counted.is_none() {
+        return Err(rt.raise(Exc::OverflowError, "result too long"));
     }
-    result_like(rt, this, &out)
+    if !tabs {
+        return result_like(rt, this, data);
+    }
+    // SAFETY: the same walk writes exactly the `len` bytes it counted above.
+    unsafe {
+        build_uninit(rt, this, len, |out| {
+            let mut at = 0;
+            expand_tabs(data, size, |run, spaces| {
+                out[at..at + run.len()].write_copy_of_slice(run);
+                at += run.len();
+                for slot in &mut out[at..at + spaces.unwrap_or(0)] {
+                    slot.write(b' ');
+                }
+                at += spaces.unwrap_or(0);
+                Some(())
+            });
+        })
+    }
+}
+/// Walks `expandtabs(size)` of `data` until `emit` returns `None`: each run before a tab (line
+/// ends included) with `Some` of the spaces replacing that tab, then the rest with `None`.
+fn expand_tabs(
+    data: &[u8],
+    size: usize,
+    mut emit: impl FnMut(&[u8], Option<usize>) -> Option<()>,
+) -> Option<()> {
+    const TAB: xutf::UnitSet = xutf::UnitSet::new(b"\t");
+    const LINE_END: xutf::UnitSet = xutf::UnitSet::new(b"\r\n");
+    let mut column = 0;
+    let mut rest = data;
+    while let Some(tab) = TAB.find::<xutf::Utf8>(rest) {
+        let run = &rest[..tab];
+        column = match LINE_END.rfind::<xutf::Utf8>(run) {
+            Some(end) => run.len() - end - 1,
+            None => column + run.len(),
+        };
+        let spaces = if size == 0 { 0 } else { size - column % size };
+        column += spaces;
+        emit(run, Some(spaces))?;
+        rest = &rest[tab + 1..];
+    }
+    emit(rest, None)
 }
 
 pub(super) fn maketrans(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResult<Value> {
@@ -985,13 +1036,19 @@ pub(super) fn translate(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> 
             deleted[usize::from(b)] = true;
         }
     }
+    let input = view.data();
+    let changed = |&b: &u8| deleted[usize::from(b)] || map[usize::from(b)] != b;
+    let Some(first) = input.iter().position(changed) else {
+        return result_like(rt, this, input);
+    };
     if delete.is_some() && Gc::<ByteArray>::downcast(this).is_some() {
         let out = rt.alloc::<ByteArray>(rt.ty(BuiltinType::ByteArray), size_of::<ByteArray>())?;
-        let input = view.data();
         reserve(rt, out, input.len())?;
         let data = out.data.get();
-        let mut len = 0;
-        for &b in input {
+        // SAFETY: the unchanged prefix fits the fresh storage, which nothing else refers to.
+        unsafe { core::ptr::copy_nonoverlapping(input.as_ptr(), data, first) };
+        let mut len = first;
+        for &b in &input[first..] {
             let i = usize::from(b);
             if !deleted[i] {
                 // SAFETY: each input byte writes at most one byte into fresh storage.
@@ -1007,26 +1064,29 @@ pub(super) fn translate(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> 
         core::hint::black_box(this);
         return Ok(out.value(rt));
     }
+    let rest = &input[first..];
     let len = if delete.is_some() {
-        view.data()
-            .iter()
-            .filter(|&&b| !deleted[usize::from(b)])
-            .count()
+        first + rest.iter().filter(|&&b| !deleted[usize::from(b)]).count()
     } else {
-        view.len()
+        input.len()
     };
-    build(rt, this, len, |out| {
-        if delete.is_some() {
-            let kept = view.data().iter().filter(|&&b| !deleted[usize::from(b)]);
-            for (slot, &b) in out.iter_mut().zip(kept) {
-                *slot = map[usize::from(b)];
+    // SAFETY: the unchanged prefix and the translated rest write all `len` bytes.
+    unsafe {
+        build_uninit(rt, this, len, |out| {
+            let (head, tail) = out.split_at_mut(first);
+            head.write_copy_of_slice(&input[..first]);
+            if delete.is_some() {
+                let kept = rest.iter().filter(|&&b| !deleted[usize::from(b)]);
+                for (slot, &b) in tail.iter_mut().zip(kept) {
+                    slot.write(map[usize::from(b)]);
+                }
+            } else {
+                for (slot, &b) in tail.iter_mut().zip(rest) {
+                    slot.write(map[usize::from(b)]);
+                }
             }
-        } else {
-            for (slot, &b) in out.iter_mut().zip(view.data()) {
-                *slot = map[usize::from(b)];
-            }
-        }
-    })
+        })
+    }
 }
 enum HexInput {
     Text(Gc<Str>),

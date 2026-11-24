@@ -764,9 +764,14 @@ unsafe fn build_uninit(
     Ok(result)
 }
 
+/// `data` as an object of the receiver's family: a fresh `bytearray` for a bytearray, else
+/// exact `bytes`. When `data` is the whole payload of an exact `bytes` receiver, that is the
+/// receiver itself (CPython's `return_self`), so no-op transformations allocate nothing.
 fn result_like(rt: &mut Rt, this: Value, data: &[u8]) -> PyResult<Value> {
     let result = if Gc::<ByteArray>::downcast(this).is_some() {
         array_new(rt, rt.ty(BuiltinType::ByteArray), data)
+    } else if ptr::eq(data, receiver(this).data()) && rt.is_exact(this, BuiltinType::Bytes) {
+        Ok(this)
     } else {
         from_bytes(rt, data)
     };
@@ -1055,12 +1060,23 @@ fn concat(rt: &mut Rt, this: Value, other: Value) -> PyResult<Value> {
             format_args!("can't concat {} to {family}", rt.type_name(other)),
         ));
     };
-    let result = concat_data(rt, this, receiver(this), rhs.data());
+    let result = concat_data(rt, this, receiver(this), other, rhs.data());
     black_box(other);
     result
 }
 
-fn concat_data(rt: &mut Rt, this: Value, lhs: View, rhs: &[u8]) -> PyResult<Value> {
+/// `this + other` (`lhs` and `rhs` their payloads) as the left operand's family. As in
+/// CPython's `bytes_concat`, a `bytes` sum with an empty side is the other operand itself
+/// when that one is an exact `bytes`; otherwise a fresh copy.
+fn concat_data(rt: &mut Rt, this: Value, lhs: View, other: Value, rhs: &[u8]) -> PyResult<Value> {
+    if let View::Bytes(_) = lhs {
+        if rhs.is_empty() && rt.is_exact(this, BuiltinType::Bytes) {
+            return Ok(this);
+        }
+        if lhs.len() == 0 && rt.is_exact(other, BuiltinType::Bytes) {
+            return Ok(other);
+        }
+    }
     let n = lhs
         .len()
         .checked_add(rhs.len())
@@ -1081,7 +1097,7 @@ fn concat_data(rt: &mut Rt, this: Value, lhs: View, rhs: &[u8]) -> PyResult<Valu
 pub fn concat_exact(rt: &mut Rt, a: Value, b: Value) -> Option<PyResult<Value>> {
     let lhs = View::exact(rt, a)?;
     let rhs = View::exact(rt, b)?;
-    let result = concat_data(rt, a, lhs, rhs.data());
+    let result = concat_data(rt, a, lhs, b, rhs.data());
     black_box(b);
     Some(result)
 }
@@ -1091,7 +1107,7 @@ pub fn inplace_concat_exact(rt: &mut Rt, a: Value, b: Value) -> Option<PyResult<
     let lhs = View::exact(rt, a)?;
     let rhs = View::exact(rt, b)?;
     let result = match lhs {
-        View::Bytes(_) => concat_data(rt, a, lhs, rhs.data()),
+        View::Bytes(_) => concat_data(rt, a, lhs, b, rhs.data()),
         View::Array(array) if a != b => mutate::append_data(rt, array, rhs.data()).map(|()| a),
         View::Array(_) => return None,
     };

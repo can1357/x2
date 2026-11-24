@@ -34,7 +34,8 @@ pub fn get_slice(
     }
 }
 
-/// Copies a slice and an exact `bytes` suffix straight into their final allocation.
+/// Copies a slice and an exact `bytes` suffix straight into their final allocation, or
+/// returns the operand the unfused slice and sum would (`b[:] + b""`, `b[i:i] + s`).
 pub fn slice_add_exact(
     rt: &mut Rt,
     this: Value,
@@ -52,6 +53,13 @@ pub fn slice_add_exact(
     let result = (|| {
         let (start, stop, step) = slice::unpack_parts(rt, start, stop, step)?;
         let (start, _, step, count) = slice::normalize(start, stop, step, lhs.len());
+        // The operands themselves where the unfused slice and sum return them.
+        if step == 1 && count == lhs.len() && rhs.len() == 0 {
+            return Ok(this);
+        }
+        if count == 0 && rhs.len() != 0 {
+            return Ok(suffix);
+        }
         let len = count
             .checked_add(rhs.len())
             .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
