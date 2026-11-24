@@ -366,6 +366,12 @@ pub(crate) fn global_property(rt: &mut Rt, map: Gc<Dict>, key: Value) -> PyResul
         .transpose()
 }
 
+/// Whether `value` is the JS globals dict, the builtins of every TS/JS frame. It has no
+/// `__import__`: the C API's `PyImport_Import` uses the interpreter's builtins under a JS frame.
+pub fn is_builtins_dict(vm: &VmThread, value: Value) -> bool {
+    value == vm.state(&JS_BUILTINS_KEY)
+}
+
 /// The JS globals dict, installing the runtime first if needed.
 ///
 /// # Errors

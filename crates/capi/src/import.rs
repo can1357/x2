@@ -3,7 +3,8 @@
 //!
 //! Imports go through x2's import system (`vm::import`): `PyImport_ImportModuleLevelObject`
 //! is the native `__import__`, `PyImport_Import` calls the `__import__` of the running frame's
-//! builtins. `sys.modules` is the interpreter's module table (`VmThread::modules`). x2 has no
+//! builtins (the interpreter's under a TS/JS frame, whose builtins are the JS globals).
+//! `sys.modules` is the interpreter's module table (`VmThread::modules`). x2 has no
 //! frozen modules and no init table: `PyImport_ImportFrozenModule*` returns 0 and
 //! `PyImport_AppendInittab`/`PyImport_ExtendInittab` are fatal after start-up, as in CPython.
 
@@ -374,23 +375,31 @@ unsafe fn import_value(vm: &mut VmThread, name: Value) -> PyResult<Value> {
         return Err(vm.rt.raised());
     }
     let builtins_key = vm.rt.name(Name::Builtins);
-    let (globals, builtins) = if globals_op.is_null() {
-        let globals = dict::new(&mut vm.rt)?;
-        let builtins_dict = vm.builtins();
-        let builtins_name = string::from_str(&mut vm.rt, "builtins")?;
-        let builtins_module = match get_module(vm, builtins_name)? {
-            Some(module) => module,
-            None => builtins_dict,
-        };
-        if let Some(table) = Gc::<Dict>::downcast(globals) {
-            dict::setitem(&mut vm.rt, table, builtins_key, builtins_module)?;
-        }
-        (globals, builtins_dict)
+    let frame = if globals_op.is_null() {
+        None
     } else {
         // SAFETY: a valid dict object.
         let globals = unsafe { mirror::value(&mut vm.rt, globals_op) }?;
         let builtins = container::getitem(&mut vm.rt, globals, builtins_key)?;
-        (globals, builtins)
+        // A TS/JS frame's builtins are the JS globals: it imports with Python's import
+        // system, as its `py:` imports do.
+        (!vm::js_runtime::is_builtins_dict(vm, builtins)).then_some((globals, builtins))
+    };
+    let (globals, builtins) = match frame {
+        Some(frame) => frame,
+        None => {
+            let globals = dict::new(&mut vm.rt)?;
+            let builtins_dict = vm.builtins();
+            let builtins_name = string::from_str(&mut vm.rt, "builtins")?;
+            let builtins_module = match get_module(vm, builtins_name)? {
+                Some(module) => module,
+                None => builtins_dict,
+            };
+            if let Some(table) = Gc::<Dict>::downcast(globals) {
+                dict::setitem(&mut vm.rt, table, builtins_key, builtins_module)?;
+            }
+            (globals, builtins_dict)
+        }
     };
     let import_key = intern::intern_static(&mut vm.rt, "__import__")?;
     let import = if Gc::<Dict>::downcast(builtins).is_some() {
