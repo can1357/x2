@@ -28,11 +28,14 @@ pub(super) fn record(
     if !rec.code().has_flags(CodeFlags::JS) {
         return Ok(false);
     }
-    let Some(leaf) = JsLeaf::of(callee) else {
-        return Ok(false);
-    };
-    let entry = descr::native_entry(callee).expect("JS leaf is native");
-    let recv_slot = if leaf.takes_positional_this() || matches!(entry, NativeEntry::Unbound { .. }) {
+    let Some(entry) = descr::native_entry(callee) else { return Ok(false) };
+    let positional_next = matches!(entry, NativeEntry::Bound { def, bound }
+        if bound.is_none() && def.js_receiver && def.name == "next" && !args.is_empty()
+            && vm::js_runtime::collection_next_def(runtime(rec), rec.value(args.start), def));
+    let leaf = if positional_next { JsLeaf::IteratorNext }
+        else if let Some(leaf) = JsLeaf::of(callee) { leaf }
+        else { return Ok(false) };
+    let recv_slot = if positional_next || leaf.takes_positional_this() || matches!(entry, NativeEntry::Unbound { .. }) {
         let Some(slot) = args.next() else { return Ok(false) };
         Some(slot)
     } else {

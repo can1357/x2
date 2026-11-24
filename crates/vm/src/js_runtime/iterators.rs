@@ -28,6 +28,7 @@
 //! `Promise.prototype.then`.
 
 mod native_proto;
+pub use native_proto::{collection_next_def, collection_next_slot};
 pub(super) use native_proto::{NativeKind, native_kind, next_name};
 
 /// Whether this value uses one of the mutable intrinsic iterator prototypes,

@@ -2315,7 +2315,18 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return Ok(());
     }
     let key = Operand::name(name);
-    let result = if object.is_dict()
+    let result = if string::narrow_units(&text) == Some(b"next".as_slice())
+        && let Some((map, index, next)) = js_runtime::collection_next_slot(access::runtime(rec), object, name)
+        && let version @ 1.. = dict::keys_version(access::runtime_mut(rec), map)
+    {
+        // guard_pristine_native above excluded own next and [[Prototype]]
+        // overrides. The keys guard rules out deletion/getters, not replacement
+        // of this value: guard_method_callee below checks the loaded function.
+        let receiver = rec.get(insn.b)?;
+        access::guard_type_is(rec, receiver, access::runtime(rec).type_of(object))?;
+        let live = access::versioned_entry(rec, map, version, index)?;
+        Some(Some((next, live)))
+    } else if object.is_dict()
         && let Some(observed) = js_runtime::own_data(access::runtime(rec), object, name)
         && Gc::<Function>::exact(observed).is_some()
         // Other properties on this receiver may be accessors. Only this name's

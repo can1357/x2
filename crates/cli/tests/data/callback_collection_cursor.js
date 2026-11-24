@@ -11,6 +11,22 @@ const tags = ["Array", "Map", "Set", "String", "RegExp String"];
 const protos = iterators.map(it => Object.getPrototypeOf(it));
 check(new Set(protos).size === 5, "distinct intrinsic iterator prototypes");
 check(Object.getPrototypeOf(new Uint8Array([1]).values()) === protos[0], "shared typed/ordinary array iterator prototype");
+function hotFirst(collection) {
+    let sum = 0;
+    for (let n = 0; n < 180; n++) sum += collection.keys().next().value;
+    return sum;
+}
+const freshMap = new Map([[3, 0]]);
+const freshSet = new Set([5]);
+check(hotFirst(freshMap) === 540 && hotFirst(freshSet) === 900, "branded next");
+const original = protos[1].next;
+protos[1].next = function () { return { value: 11, done: false }; };
+check(hotFirst(freshMap) === 1980, "traced next must reload an overwritten data slot");
+protos[1].next = protos[2].next;
+let wrongBrand = false;
+try { hotFirst(freshMap); } catch (e) { wrongBrand = e instanceof TypeError; }
+check(wrongBrand, "Set iterator next cannot advance a Map iterator");
+protos[1].next = original;
 for (let i = 0; i < iterators.length; ++i) {
     const it = iterators[i], proto = protos[i];
     check(Object.getPrototypeOf(proto) === Iterator.prototype, "iterator parent");

@@ -260,11 +260,7 @@ fn builtin_array_values(rt: &Rt) -> bool {
 /// The current slot and expected value of the public `next` data property of a fresh
 /// Array iterator. An ordinary overwrite preserves both the key and its index.
 pub fn array_iterator_next_plan(rt: &Rt) -> Option<(Gc<Dict>, u32, Value)> {
-    let proto = super::exact_js_dict(rt, NativeKind::Array.prototype(rt))?;
-    let name = iterators::next_name(rt);
-    if super::properties::is_accessor(rt, proto, name) { return None }
-    let (index, _, next) = dict::str_entry_slot(rt, proto, Gc::<Str>::exact(name)?)?;
-    (next == NativeKind::Array.original_next(rt)).then_some((proto, index, next))
+    NativeKind::Array.next_slot(rt)
 }
 
 /// Follow the actual links, not the installation-time parents: reparenting a

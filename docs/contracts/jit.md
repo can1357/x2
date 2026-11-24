@@ -1585,6 +1585,10 @@ mutable ECMAScript prototype objects. Typed and ordinary array iterators share
 `%ArrayIteratorPrototype%`. When acquiring a public iterator record, a fast native
 step is valid only for the original `next`; guards check the live data-property
 value, not just a table layout. An existing record keeps the method already read.
+For a direct `map.keys().next()` or corresponding Set call, the named-property cache and
+trace guard the iterator's exact class, no own-property or prototype override, and the
+prototype's keys. An ordinary overwrite preserves the slot: its live function must
+match the branded `next` of that receiver before the trace may step the collection.
 The internal cursor used by Map/Set `forEach` is **not** such a record and never
 consults the public prototype's `next`.
 

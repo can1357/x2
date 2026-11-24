@@ -77,6 +77,13 @@ impl NativeKind {
     }
     pub(in crate::js_runtime) fn prototype(self, rt: &Rt) -> Value { js::state_rt(rt, &FAMILIES[self as usize].prototype) }
     pub(in crate::js_runtime) fn original_next(self, rt: &Rt) -> Value { js::state_rt(rt, &FAMILIES[self as usize].original) }
+    pub(in crate::js_runtime) fn next_slot(self, rt: &Rt) -> Option<(Gc<Dict>, u32, Value)> {
+        let proto = js::exact_js_dict(rt, self.prototype(rt))?;
+        let key = next_name(rt);
+        if properties::is_accessor(rt, proto, key) { return None; }
+        let (index, _, next) = dict::str_entry_slot(rt, proto, Gc::<objects::string::Str>::exact(key)?)?;
+        (next == self.original_next(rt)).then_some((proto, index, next))
+    }
     pub(in crate::js_runtime) fn pristine_next(self, rt: &Rt) -> bool {
         let Some(map) = Gc::<Dict>::downcast(self.prototype(rt)) else { return false };
         let key = next_name(rt);
@@ -101,6 +108,24 @@ pub(in crate::js_runtime) fn native_kind(rt: &Rt, object: Value) -> Option<Nativ
         4 if js::regexp::is_match_iterator(rt, object) => Some(NativeKind::RegExp),
         _ => None,
     }
+}
+
+fn collection_kind(rt: &Rt, obj: Value) -> Option<NativeKind> {
+    native_kind(rt, obj).filter(|k| matches!(k, NativeKind::Map | NativeKind::Set))
+}
+
+/// Training-time proof for a direct `it.next` lookup. Callers must guard the
+/// exact receiver class, absence of own storage (also excludes reparenting),
+/// the prototype's keys version and, if specializing the call, its live value.
+pub fn collection_next_slot(rt: &Rt, obj: Value, name: Value) -> Option<(Gc<Dict>, u32, Value)> {
+    if name != next_name(rt) || js::native_expando_storage(rt, obj).is_some() { return None; }
+    collection_kind(rt, obj)?.next_slot(rt)
+}
+
+/// Match the immutable definition *and its required receiver brand*. Borrowing
+/// Map Iterator.prototype.next for a Set iterator must still throw.
+pub fn collection_next_def(rt: &Rt, obj: Value, def: &MethodDef) -> bool {
+    collection_kind(rt, obj).is_some_and(|kind| core::ptr::eq(def, &FAMILIES[kind as usize].next))
 }
 
 pub(in crate::js_runtime) fn prototype_for(rt: &Rt, kind: NativeKind, obj: Value) -> Value {

@@ -151,6 +151,9 @@ pub(super) enum Plan {
     Dict { guard: DictGuard, index: u32, proto_type: usize },
     // `prior` is the exact Array/String prototype whose missing key makes the Object hit win.
     Prototype { start: ProtoStart, prior: Option<Prototype>, owner: Prototype },
+    // Both class and prototype are realm roots. The version pins only the
+    // prototype slot; its current value is read at every hit.
+    IteratorNext { class: usize, proto: Value, keys: u32, index: u32 },
     ArrayLength,
     StringLength,
     ArrayIndex,
@@ -168,6 +171,7 @@ impl Plan {
             (
                 Self::Prototype { start: a, .. }, Self::Prototype { start: b, .. },
             ) => a == b,
+            (Self::IteratorNext { class: a, .. }, Self::IteratorNext { class: b, .. }) => a == b,
             _ => self == other,
         }
     }
@@ -243,6 +247,9 @@ impl JsCache {
                     tracer.value(prior.owner);
                 }
             }
+            if let Plan::IteratorNext { proto, .. } = *plan {
+                tracer.value(proto);
+            }
             if let Plan::AddDict { template, .. } = *plan {
                 tracer.value(template);
             }
@@ -305,7 +312,7 @@ pub(super) unsafe fn install(
             cache.len = 0;
         } else {
             cache.insert(plan);
-            if matches!(plan, Plan::Prototype { .. } | Plan::AddDict { .. } | Plan::NativeSymbolMiss { .. }) {
+            if matches!(plan, Plan::Prototype { .. } | Plan::AddDict { .. } | Plan::NativeSymbolMiss { .. } | Plan::IteratorNext { .. }) {
                 rt.barrier(owner);
             }
         }
@@ -558,7 +565,14 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
     }
     // A branded iterator's inherited members come from a mutable JS prototype,
     // not the immutable type which implements its step.
-    if js_runtime::has_native_iterator_prototype(rt, object) { return None; }
+    if js_runtime::has_native_iterator_prototype(rt, object) {
+        if !matches!(op, Op::JS_GET_PROP | Op::JS_LOAD_METHOD) { return None; }
+        let (proto, index, _) = js_runtime::collection_next_slot(rt, object, name)?;
+        let keys = dict::keys_version(rt, proto);
+        return (keys != 0).then(|| Plan::IteratorNext {
+            class: rt.type_of(object).as_ptr().addr(), proto: proto.value(rt), keys, index,
+        });
+    }
     if js_runtime::uses_instance_descriptors(rt, object) { return None; }
     if let Some(map) = Gc::<Dict>::downcast(object) {
         if object.is_dict() && dict::learn_plain_table(rt, map)
@@ -836,6 +850,13 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<Value> 
             // SAFETY: this guard pins the live entry for the site's immutable name.
             Some(unsafe { guard.value_at(dict_plan(object, guard, proto_type)?, index) })
         }
+        Plan::IteratorNext { class, proto, keys, index }
+            if rt.type_of(object).as_ptr().addr() == class && js_runtime::native_expando_storage(rt, object).is_none() => {
+                let map = Gc::<Dict>::downcast(proto)?;
+                // SAFETY: unchanged keys pin this own data entry; an overwrite
+                // changes the returned method, even without changing the keys.
+                (map.keys_version.get() == keys).then(|| unsafe { dict::value_at(map, index) })
+            }
         Plan::Inline { version, index, .. } if rt.type_of(object).version.get() == version => {
             // SAFETY: type version pins the Instance storage family and shared-key index.
             unsafe { instance::inline_value_unchecked(object, index) }
