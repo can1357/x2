@@ -223,15 +223,23 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         if callee == private && insn.c == 3 && rec.value(insn.b).is_int() {
             let op = rec.value(insn.b).as_int();
-            if vm::js_runtime::private_read(op, rec.value(insn.b + 1), rec.value(insn.b + 2)).is_some() {
+            let receiver = rec.value(insn.b + 1);
+            let token = rec.value(insn.b + 2);
+            if vm::js_runtime::private_read(op, receiver, token).is_some() {
                 let function = value_ref(rec, callee_slot)?;
                 guard_identity(rec, function, callee)?;
                 let selector = rec.get(insn.b)?;
                 let expected = rec.kint(op)?;
                 rec.guard(IrOp::EQ, selector, expected)?;
-                let op = rec.ki64(op)?;
                 let object = value_ref(rec, insn.b + 1)?;
                 let brand = value_ref(rec, insn.b + 2)?;
+                if op == compiler::opflags::JsPrivateOp::Get as i64
+                    && let Some(result) = inline_private_slot(rec, receiver, object, token, brand)?
+                {
+                    rec.set(insn.a, result);
+                    return Ok(());
+                }
+                let op = rec.ki64(op)?;
                 let found = helpers::call(rec, helpers::members::JS_PRIVATE_READ, &[op, object, brand])?;
                 let missing = rec.kval(Value::MISSING)?;
                 rec.guard(IrOp::NE, found, missing)?;
@@ -1074,6 +1082,32 @@ fn bind_defaults(
     }
     guard_function(rec, function)?;
     fill_defaults(rec, function, window, given, fill)
+}
+
+/// A function- or int-valued private data field of the brand's sole current
+/// receiver. Keep the table, not its weak key or field value, in trace roots.
+fn inline_private_slot(
+    rec: &mut Recorder, receiver: Value, object: IrRef, token: Value, brand: IrRef,
+) -> RecResult<Option<IrRef>> {
+    use crate::ir::ops::{XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH};
+    let Some((table, offset, raw)) = vm::js_runtime::private_slot(receiver, token) else { return Ok(None) };
+    let ty = if raw.is_func() { IrType::FUNC } else if raw.is_int() { IrType::INT } else { return Ok(None) };
+    guard_identity(rec, brand, token)?;
+    let table = rec.kobj(table)?;
+    let ptr = rec.emit(IrOp::FREF, IrType::PTR, table.0, Field::HdrType as u16)?;
+    let load = |rec: &mut Recorder, byte| -> RecResult<IrRef> {
+        let byte = rec.ki64(byte)?;
+        let at = rec.emit(IrOp::ADD, IrType::PTR, ptr.0, byte.0)?;
+        rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_WIDTH | XLOAD_VALUE | XLOAD_VOLATILE)
+    };
+    // GC may clear both words, and writes may replace a captured callback.
+    let key = load(rec, offset)?;
+    let vacant = rec.kval(Value::UNBOUND)?;
+    rec.guard(IrOp::NE, key, vacant)?;
+    let object = rec.boxed(object)?;
+    rec.guard(IrOp::EQ, key, object)?;
+    let raw = load(rec, offset + 8)?;
+    rec.emit(IrOp::UNBOX, ty.guarded(), raw.0, 0).map(Some)
 }
 
 /// Pins the function and guards its current code and defaults.

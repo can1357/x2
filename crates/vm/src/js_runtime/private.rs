@@ -66,6 +66,13 @@ pub(super) static PRIVATE: MethodDef = MethodDef::method(
     NativeFn::Positional { min: 2, max: 4, f: dispatch },
 );
 
+/// A private brand with one receiver can read its inline ephemeron slot directly.
+pub fn trace_slot(obj: Value, token: Value) -> Option<(Value, i64, Value)> {
+    let brand = native::get::<Brand>(&token)?;
+    let (offset, raw) = weak_collections::single_slot(brand.entries, obj)?;
+    Some((brand.entries, offset, raw))
+}
+
 /// Checked trace leaf for a private data/method read or brand check. An absent
 /// field, accessor or non-object receiver declines before raising or calling JS.
 pub fn trace_read(op: i64, obj: Value, token: Value) -> Option<Value> {

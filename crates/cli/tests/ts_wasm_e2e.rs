@@ -3109,6 +3109,38 @@ console.log("constructors ok");
 "#;
 
 #[test]
+fn js_private_slot_reads_follow_the_current_receiver_and_value() {
+    let s = Scratch::new("js_private_slot");
+    let p = s.write("brand.js", r#"
+class Source {
+    #value;
+    constructor(value) { this.#value = value; }
+    get() { return this.#value; }
+    set(value) { this.#value = value; }
+}
+function scan(source) {
+    let n=0;
+    for(let i=0;i<120;i++) n += source.get();
+    return n;
+}
+const a = new Source(2);
+if(scan(a)!==240) throw Error('first');
+const b = new Source(3);
+if(scan(b)!==360) throw Error('second');
+a.set(7);
+if(scan(a)!==840) throw Error('replaced');
+a.set(() => 41);
+if(a.get()()!==41) throw Error('changed tag');
+let raised=false;
+try { Source.prototype.get.call({}); } catch(e) { raised=e instanceof TypeError; }
+if(!raised) throw Error('private read accepted wrong brand');
+console.log('ok');
+"#);
+    let (out, _) = run_ok(&["--jit=on","--jit-hotloop=4","--gc-verify"], &p);
+    assert_eq!(out, "ok\n");
+}
+
+#[test]
 fn js_member_references_call_the_resolved_target_not_its_call_property() {
     let s = Scratch::new("js_reference_call");
     let script = s.write("reference.js", r#"

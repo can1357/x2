@@ -179,7 +179,7 @@ pub(crate) use ops_helpers::is_primitive;
 pub use trace_leaf::{IteratorPick, JsLeaf, plain as js_leaf_primitive};
 pub use deep_equals::try_deep_equals;
 pub use iterators::{collection_next_def, collection_next_slot, has_native_iterator_prototype};
-pub use private::trace_read as private_read;
+pub use private::{trace_read as private_read, trace_slot as private_slot};
 pub use web::{btoa_string, try_atob_string};
 pub(crate) use control::{ArrayBindingGuard, next_binding_pair, spread_into};
 pub use control::{

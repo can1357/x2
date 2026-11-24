@@ -13,7 +13,7 @@
 //! the runtime's own weak side tables the same storage.
 
 use core::hash::{BuildHasherDefault, Hasher};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use abi::Value;
@@ -67,9 +67,33 @@ impl Hasher for AddressHasher {
 type Entries = HashMap<u64, Value, BuildHasherDefault<AddressHasher>>;
 
 /// The storage of one weak table.
-#[derive(Default)]
 struct WeakTable {
+    // One authoritative weak entry, not a second copy of a hash-table value.
+    // Lexical brands frequently serve just one receiver; its slot needs no
+    // per-read hashing or secondary allocation. UNBOUND is never a weak key.
+    single: Cell<[Value; 2]>,
     entries: RefCell<Entries>,
+}
+
+impl Default for WeakTable {
+    fn default() -> Self {
+        Self { single: Cell::new([Value::UNBOUND, Value::UNBOUND]), entries: RefCell::default() }
+    }
+}
+
+impl WeakTable {
+    #[inline]
+    fn get(&self, key: Value) -> Option<Value> {
+        let [single, value] = self.single.get();
+        if !single.is_unbound() && single == key { Some(value) }
+        else { self.entries.borrow().get(&key.to_bits()).copied() }
+    }
+
+    fn visit(&self, mut visit: impl FnMut(Value, Value)) {
+        let [key, value] = self.single.get();
+        if !key.is_unbound() { visit(key, value); }
+        for (&key, &value) in self.entries.borrow().iter() { visit(Value::from_bits(key), value); }
+    }
 }
 
 // SAFETY: keys and values are weak-key entries settled by `trace_live_entries` and
@@ -80,14 +104,16 @@ unsafe impl NativeObject for WeakTable {
     const WEAK_KEYS: bool = true;
 
     fn trace_live_entries(&self, liveness: &Liveness<'_>, tracer: &mut Tracer) {
-        for (&key, &value) in self.entries.borrow().iter() {
-            if liveness.is_live(Value::from_bits(key)) && !liveness.is_live(value) {
-                tracer.value(value);
-            }
-        }
+        self.visit(|key, value| {
+            if liveness.is_live(key) && !liveness.is_live(value) { tracer.value(value); }
+        });
     }
 
     fn sweep_dead_entries(&self, liveness: &Liveness<'_>) {
+        let key = self.single.get()[0];
+        if !key.is_unbound() && !liveness.is_live(key) {
+            self.single.set([Value::UNBOUND, Value::UNBOUND]);
+        }
         self.entries
             .borrow_mut()
             .retain(|&key, _| liveness.is_live(Value::from_bits(key)));
@@ -102,9 +128,7 @@ unsafe impl NativeObject for WeakTable {
 /// deliberately absent from ordinary strong tracing.
 pub(crate) fn visit_profile_entries(owner: Value, mut visit: impl FnMut(Value, Value)) {
     if let Some(table) = native::get::<WeakTable>(&owner) {
-        for (&key, &value) in table.entries.borrow().iter() {
-            visit(Value::from_bits(key), value);
-        }
+        table.visit(&mut visit);
     }
 }
 
@@ -122,16 +146,25 @@ pub(crate) fn new_map(rt: &mut Rt) -> PyResult<Value> {
     native::alloc(rt, ty, WeakTable::default())
 }
 
+/// The inline `[key, value]` pair's offset in this nonmoving native object.
+pub(super) fn single_slot(map: Value, key: Value) -> Option<(i64, Value)> {
+    let table = native::get::<WeakTable>(&map)?;
+    let [seen, value] = table.single.get();
+    (seen == key && !key.is_unbound() && table.entries.borrow().is_empty())
+        .then(|| ((table.single.as_ptr().addr() - map.addr()) as i64, value))
+}
+
 /// Number of live identities in a runtime-owned weak table. Used to bound the
 /// number of specializations at one callback call site.
 pub(super) fn trusted_len(map: Value) -> usize {
-    native::get::<WeakTable>(&map).expect("runtime weak table").entries.borrow().len()
+    let table = native::get::<WeakTable>(&map).expect("runtime weak table");
+    table.entries.borrow().len() + usize::from(!table.single.get()[0].is_unbound())
 }
 
 /// Identity lookup in a runtime-owned weak side table, such as the table
 /// created by `js_private` for a lexical brand. No allocation, coercion or GC.
 pub(super) fn trusted_get(map: Value, key: Value) -> Option<Value> {
-    native::get::<WeakTable>(&map)?.entries.borrow().get(&key.to_bits()).copied()
+    native::get::<WeakTable>(&map)?.get(key)
 }
 
 /// The value `map` holds for the object `key`, if any. Never runs guest code.
@@ -139,8 +172,7 @@ pub(super) fn trusted_get(map: Value, key: Value) -> Option<Value> {
 /// # Errors
 /// `TypeError` when `map` is not a weak map from [`new_map`].
 pub(crate) fn get(rt: &mut Rt, map: Value, key: Value) -> PyResult<Option<Value>> {
-    let entries = table(rt, &map)?.entries.borrow();
-    Ok(entries.get(&key.to_bits()).copied())
+    Ok(table(rt, &map)?.get(key))
 }
 
 /// Sets the value `map` holds for the heap object `key`. Never runs guest code.
@@ -151,15 +183,25 @@ pub(crate) fn put(rt: &mut Rt, map: Value, key: Value, value: Value) -> PyResult
     if !key.is_heap() {
         return Err(type_error(rt, "weak map keys must be objects"));
     }
-    table(rt, &map)?.entries.borrow_mut().insert(key.to_bits(), value);
+    let table = table(rt, &map)?;
+    let single = table.single.get()[0];
+    if single == key || (single.is_unbound() && table.entries.borrow().is_empty()) {
+        table.single.set([key, value]);
+    } else {
+        table.entries.borrow_mut().insert(key.to_bits(), value);
+    }
     stored(rt, map);
     Ok(())
 }
 
 /// Removes the entry of `key` from `map`; whether there was one.
 fn remove(rt: &mut Rt, map: Value, key: Value) -> PyResult<bool> {
-    let removed = table(rt, &map)?.entries.borrow_mut().remove(&key.to_bits()).is_some();
-    Ok(removed)
+    let table = table(rt, &map)?;
+    if !key.is_unbound() && table.single.get()[0] == key {
+        table.single.set([Value::UNBOUND, Value::UNBOUND]);
+        return Ok(true);
+    }
+    Ok(table.entries.borrow_mut().remove(&key.to_bits()).is_some())
 }
 
 /// The barrier and memory accounting after a store into the table `map`.

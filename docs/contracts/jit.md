@@ -1730,6 +1730,13 @@ ordinary guest frame in that same window, skipping the receiver for a function t
 the same window offset and guards the live target's code. Packed spread inputs, proxies,
 complex binders and instrumented calls retain the language's `call_this` path.
 
+A lexical private brand uses the weak identity table's inline key/value pair for
+its first receiver. It is an ephemeron entry, not a strong cache: the table marks its
+value only while the key lives, and sweep clears both words when the key dies. A trace
+can read an int or a function from a lone inline data field by guarding the brand and
+the live nonvacant key, then checking the current value's tag. It does not pin the
+receiver or the captured field value. Accessors and methods keep their descriptor path.
+
 **Call shapes** (`calls.rs`). How each call becomes a frame or a call:
 
 | Callee | Window, values | IR |
