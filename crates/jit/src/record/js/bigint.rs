@@ -14,8 +14,11 @@
 //! leaves the trace at the instruction.
 //!
 //! Operands or results beyond a word at record time go through the helpers on the boxed,
-//! type-guarded values (`js_bigint_binary`, `js_bigint_unary`, the pure `js_bigint_compare`),
-//! which raise the `RangeError`s themselves.
+//! type-guarded values (`js_bigint_binary`, which takes the integer kernel's operator and
+//! checks nothing but that operator's `RangeError`s; `js_bigint_unary`; the pure
+//! `js_bigint_compare`). A comparison with a constant zero and a truth test read the sign
+//! straight from the object in any inline form ([`signum`]), so a value that changes form
+//! takes no exit.
 //! `>>>`, unary `+` and a `BigInt` mixed with another type throw `TypeError`s: the runtime
 //! decides those (`CALLG`).
 
@@ -161,11 +164,66 @@ pub(super) fn binary(
         rec.set(dst, r);
         return Ok(true);
     }
+    let kernel = js_runtime::js_bigint_binop(op).ok_or(Abort("BigInt operator without a kernel"))?;
     let (a, b) = (value(rec, x)?, value(rec, y)?);
-    let op = helpers::ir_ok(rec.ir().k32(IrType::I32, op))?;
+    let op = access::binop_index(rec, kernel)?;
     let result = helpers::call(rec, helpers::JS_BIGINT_BINARY, &[a, b, op])?;
     rec.set(dst, result);
     Ok(true)
+}
+
+/// The sign of the `BigInt` `r` (type guarded) as an `i64` -1, 0 or 1, read from the
+/// object in either inline form; an arbitrary-precision payload (beyond
+/// `objects::int::MEDIUM_LIMBS` limbs) exits.
+///
+/// With header `aux` 0 the payload is an `i128` (low word, then high): its sign is the high
+/// word's, else whether any bit is set. Otherwise `aux` is the limb count with the sign in
+/// bit 31, and the value is never zero. The two are combined without a branch, by a mask
+/// that is all ones when `aux` is nonzero.
+fn signum(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, r.0, Field::HdrAux as u16)?;
+    let wide = access::k32(rec, objects::int::WIDE)?;
+    rec.guard(IrOp::NE, aux, wide)?;
+    let aux = super::conv(rec, aux, IrType::U32, IrType::I64)?;
+    let low = rec.emit(IrOp::FLOAD, IrType::I64, r.0, Field::IntLow as u16)?;
+    let high = rec.emit(IrOp::FLOAD, IrType::I64, r.0, Field::IntHigh as u16)?;
+    let any = rec.emit(IrOp::BOR, IrType::I64, low.0, high.0)?;
+    let nonzero = is_nonzero(rec, any)?;
+    let high_sign = sign_of(rec, high)?;
+    let inline = rec.emit(IrOp::BOR, IrType::I64, high_sign.0, nonzero.0)?;
+    let k32 = rec.ki64(32)?;
+    let sign_bit = rec.emit(IrOp::BSHL, IrType::I64, aux.0, k32.0)?;
+    let one = rec.ki64(1)?;
+    let limbs_sign = sign_of(rec, sign_bit)?;
+    let limbs = rec.emit(IrOp::BOR, IrType::I64, limbs_sign.0, one.0)?;
+    let is_limbs = is_nonzero(rec, aux)?;
+    let zero = rec.ki64(0)?;
+    let mask = rec.emit(IrOp::SUB, IrType::I64, zero.0, is_limbs.0)?;
+    let from_limbs = rec.emit(IrOp::BAND, IrType::I64, limbs.0, mask.0)?;
+    let keep = rec.emit(IrOp::BNOT, IrType::I64, mask.0, 0)?;
+    let from_inline = rec.emit(IrOp::BAND, IrType::I64, inline.0, keep.0)?;
+    rec.emit(IrOp::BOR, IrType::I64, from_limbs.0, from_inline.0)
+}
+
+/// 1 when the `i64` `w` is nonzero, else 0: the top bit of `w | -w`.
+fn is_nonzero(rec: &mut Recorder, w: IrRef) -> RecResult<IrRef> {
+    let zero = rec.ki64(0)?;
+    let negated = rec.emit(IrOp::SUB, IrType::I64, zero.0, w.0)?;
+    let either = rec.emit(IrOp::BOR, IrType::I64, w.0, negated.0)?;
+    let count = rec.ki64(63)?;
+    rec.emit(IrOp::BSHR, IrType::I64, either.0, count.0)
+}
+
+/// Whether `operand` is the constant zero for a numeric comparison with a `BigInt` (`op`):
+/// `0n`, or the Number `0` for every operator but the strict (in)equalities, which a
+/// `BigInt` never satisfies against a Number.
+fn constant_zero(rec: &Recorder, op: u32, operand: Operand) -> bool {
+    let Some(value) = operand.constant else { return false };
+    if classify(rec, value) == Some(Big::Word(0)) {
+        return true;
+    }
+    !matches!(op, JS_OP_SEQ | JS_OP_SNE)
+        && ((value.is_int() && value.as_int() == 0) || (value.is_float() && value.as_f64() == 0.0))
 }
 
 /// The exact result of `a op b` when it is a word (and raises nothing).
@@ -350,6 +408,15 @@ pub(super) fn compare(
 ) -> RecResult<Option<Scratch>> {
     let (vx, vy) = (x.value(rec), y.value(rec));
     let (bx, by) = (classify(rec, vx), classify(rec, vy));
+    // Against a constant zero only the sign matters, in whatever form the BigInt is now.
+    if bx.is_some() && constant_zero(rec, op, y) {
+        let r = object(rec, x)?;
+        return Ok(Some(Scratch { x: signum(rec, r)?, y: rec.ki64(0)?, mode: Mode::Numeric { flt: false } }));
+    }
+    if by.is_some() && constant_zero(rec, op, x) {
+        let r = object(rec, y)?;
+        return Ok(Some(Scratch { x: rec.ki64(0)?, y: signum(rec, r)?, mode: Mode::Numeric { flt: false } }));
+    }
     if let (Some(Big::Word(a)), Some(Big::Word(b))) = (bx, by) {
         return Ok(Some(Scratch {
             x: word(rec, x, a)?,
@@ -394,13 +461,10 @@ pub(super) fn truth(rec: &mut Recorder, slot: usize) -> RecResult<Option<Scratch
             mode: Mode::Test,
         }));
     }
-    let a = value(rec, operand)?;
-    let zero = rec.kint(0)?;
-    let op = helpers::ir_ok(rec.ir().k32(IrType::I32, JS_OP_AEQ))?;
-    let is_zero = helpers::call(rec, helpers::JS_BIGINT_COMPARE, &[a, zero, op])?;
+    let r = object(rec, operand)?;
     Ok(Some(Scratch {
-        x: is_zero,
-        y: rec.kval(Value::TRUE)?,
+        x: signum(rec, r)?,
+        y: rec.ki64(0)?,
         mode: Mode::Test,
     }))
 }

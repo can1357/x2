@@ -110,7 +110,7 @@ use objects::{
 };
 
 pub(crate) use arguments::original_arguments;
-pub use bigint::js_bigint_binary;
+pub use bigint::{js_bigint_binary, js_bigint_binop};
 pub(crate) use collections::MapMethod;
 pub(crate) use host::on_thread_exit;
 pub use ops_helpers::{

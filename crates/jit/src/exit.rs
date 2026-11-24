@@ -793,7 +793,7 @@ unsafe fn materialise(
             SunkKind::List(count) => list::from_slice(rt, &vec![Value::NONE; usize::from(count)]),
             SunkKind::BigInt(class) => match Gc::<Type>::downcast(class) {
                 // Zero inline: the replayed payload stores write the value.
-                Some(ty) => objects::int::Output::Js(ty).word(rt, 0),
+                Some(ty) => objects::int::new_zero_inline(rt, ty),
                 None => Err(rt.raise(Exc::SystemError, "x2: sunk integer of a non-type")),
             },
             SunkKind::Object { class, .. } => match Gc::<Type>::downcast(class) {

@@ -295,6 +295,16 @@ fn javascript_bigint_words_stay_in_traces() {
     }
 }
 
+/// Comparisons of BigInts with zero and their truth agree with node in every representation,
+/// as do two's-complement bitwise operators and shifts on multi-limb values.
+#[test]
+fn javascript_bigint_signs_and_bits() {
+    same_everywhere(
+        data!("jit_shape_bigint_signs.js"),
+        "1500 1750 1250 1500 250 2750 250 2750 0 1500 1500 2750 250 1500\n-52b445fe70870d4e7baa85d6d41c72eb\n",
+    );
+}
+
 /// Integer powers and true division on non-immediate ints use the exact numeric kernels.
 #[test]
 fn python_wide_integer_division_and_power_stay_in_traces() {

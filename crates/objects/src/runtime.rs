@@ -156,6 +156,9 @@ pub struct Singletons {
     pub latin1_chars: [Value; 256],
     /// One-byte `bytes` objects (set by `bytes::init`).
     pub single_bytes: [Value; 256],
+    /// The shared JS BigInts from [`crate::int::SMALL_JS_BIGINT_MIN`] up, each created on
+    /// first use.
+    pub small_js_bigints: [Value; crate::int::SMALL_JS_BIGINTS],
     /// A preallocated `MemoryError` instance, so materialising one never allocates (set by
     /// `exceptions::init`).
     pub memory_error: Value,
@@ -171,6 +174,7 @@ impl Singletons {
         empty_tuple: Value::UNBOUND,
         latin1_chars: [Value::UNBOUND; 256],
         single_bytes: [Value::UNBOUND; 256],
+        small_js_bigints: [Value::UNBOUND; crate::int::SMALL_JS_BIGINTS],
         memory_error: Value::UNBOUND,
         print_file_keyword: Value::UNBOUND,
     };
@@ -186,6 +190,7 @@ impl Singletons {
         ]);
         roots.values(&self.latin1_chars);
         roots.values(&self.single_bytes);
+        roots.values(&self.small_js_bigints);
     }
 }
 

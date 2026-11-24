@@ -33,12 +33,13 @@ static JS_BIGINT_PROTO_KEY: StateKey = StateKey::new("js.BigInt.prototype");
 /// the original (distinctly typed) GC object rooted throughout the operation.
 #[inline]
 pub(super) fn integer(value: Value) -> Option<Value> {
-    int::js_object(value).map(|object| kernel_operand(object, value))
+    int::js_object(value).map(|_| kernel_operand(value))
 }
 
+/// [`integer`] of a value known to be a JS BigInt.
 #[inline]
-fn kernel_operand(object: Gc<int::BigInt>, value: Value) -> Value {
-    object.inline().and_then(|n| i64::try_from(n).ok()).and_then(Value::int).unwrap_or(value)
+fn kernel_operand(value: Value) -> Value {
+    int::operand_small(value).and_then(|n| i64::try_from(n).ok()).and_then(Value::int).unwrap_or(value)
 }
 
 fn output(rt: &mut Rt) -> PyResult<int::Output> {
@@ -325,19 +326,11 @@ fn compare_operand(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
     Ok((!n.is_nan()).then_some(Value::from_f64(n)))
 }
 
-/// Executes a binary arithmetic or bitwise `JS_OP_*` on guarded BigInt operands
-/// without coercing either operand.
-pub fn js_bigint_binary(rt: &mut Rt, op: u32, a: Value, b: Value) -> PyResult<Value> {
-    try_binary(rt, op, a, b).unwrap_or_else(|| Err(type_error(rt, mixed_operands(op))))
-}
-
 /// Uses the exact operands' storage and type, without another registry lookup or coercion.
 pub(super) fn try_binary(rt: &mut Rt, op: u32, a: Value, b: Value) -> Option<PyResult<Value>> {
     let left = int::js_object(a)?;
-    let right = int::js_object(b)?;
-    Some(arithmetic_typed(
-        rt, left.ty(), op, kernel_operand(left, a), kernel_operand(right, b),
-    ))
+    int::js_object(b)?;
+    Some(arithmetic_typed(rt, left.ty(), op, kernel_operand(a), kernel_operand(b)))
 }
 
 pub(super) fn arithmetic(
@@ -354,20 +347,47 @@ pub(super) fn arithmetic(
 }
 
 fn arithmetic_typed(rt: &mut Rt, ty: Gc<Type>, op: u32, a: Value, b: Value) -> PyResult<Value> {
+    match js_bigint_binop(op) {
+        Some(op) => kernel(rt, ty, op, a, b),
+        None if op == JS_OP_USHR => Err(type_error(rt, NO_UNSIGNED_SHIFT)),
+        None => unreachable!("non-arithmetic operation"),
+    }
+}
+
+/// The integer operator of the arithmetic, bitwise or shift `JS_OP_*` `op` on BigInts (`/`
+/// is the kernel's truncating `FloorDiv`); `None` for `>>>` and other operators.
+pub fn js_bigint_binop(op: u32) -> Option<BinOp> {
+    Some(match op {
+        JS_OP_ADD => BinOp::Add,
+        JS_OP_SUB => BinOp::Sub,
+        JS_OP_MUL => BinOp::Mul,
+        JS_OP_DIV => BinOp::FloorDiv,
+        JS_OP_MOD => BinOp::Mod,
+        JS_OP_POW => BinOp::Pow,
+        JS_OP_BITAND => BinOp::And,
+        JS_OP_BITOR => BinOp::Or,
+        JS_OP_BITXOR => BinOp::Xor,
+        JS_OP_SHL => BinOp::LShift,
+        JS_OP_SHR => BinOp::RShift,
+        _ => return None,
+    })
+}
+
+/// `a op b` of two values a trace has guarded to be JS BigInts (its `js_bigint_binary`
+/// helper; `op` from [`js_bigint_binop`]): no operand checks beyond the operator's own
+/// (`RangeError`s for a zero divisor, a negative exponent and results past the size limit).
+#[inline]
+pub fn js_bigint_binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
+    let ty = rt.type_of(a);
+    kernel(rt, ty, op, kernel_operand(a), kernel_operand(b))
+}
+
+/// `a op b` of BigInt kernel operands ([`integer`]) with results of type `ty`.
+#[inline]
+fn kernel(rt: &mut Rt, ty: Gc<Type>, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
     match op {
-        JS_OP_ADD => numeric::truncating_integer_op(rt, ty, BinOp::Add, a, b),
-        JS_OP_SUB => numeric::truncating_integer_op(rt, ty, BinOp::Sub, a, b),
-        JS_OP_MUL => numeric::truncating_integer_op(rt, ty, BinOp::Mul, a, b),
-        JS_OP_BITAND => numeric::truncating_integer_op(rt, ty, BinOp::And, a, b),
-        JS_OP_BITOR => numeric::truncating_integer_op(rt, ty, BinOp::Or, a, b),
-        JS_OP_BITXOR => numeric::truncating_integer_op(rt, ty, BinOp::Xor, a, b),
-        JS_OP_DIV | JS_OP_MOD => {
-            if is_zero(b) {
-                return Err(range_error(rt, "0 is an invalid divisor value."));
-            }
-            numeric::truncating_integer_op(rt, ty, if op == JS_OP_DIV { BinOp::FloorDiv } else { BinOp::Mod }, a, b)
-        }
-        JS_OP_POW => {
+        BinOp::FloorDiv | BinOp::Mod if is_zero(b) => Err(range_error(rt, "0 is an invalid divisor value.")),
+        BinOp::Pow => {
             if int::is_negative(b) {
                 return Err(range_error(rt, "Negative exponent is not allowed"));
             }
@@ -379,13 +399,10 @@ fn arithmetic_typed(rt: &mut Rt, ty: Gc<Type>, op: u32, a: Value, b: Value) -> P
             {
                 return Err(range_error(rt, "Maximum BigInt size exceeded"));
             }
-            numeric::truncating_integer_op(rt, ty, BinOp::Pow, a, b)
+            numeric::truncating_integer_op(rt, ty, op, a, b)
         }
-        JS_OP_SHL | JS_OP_SHR => shift(rt, ty, a, b, (op == JS_OP_SHL) != int::is_negative(b)),
-        JS_OP_USHR => {
-            return Err(type_error(rt, NO_UNSIGNED_SHIFT));
-        }
-        _ => unreachable!("non-arithmetic operation"),
+        BinOp::LShift | BinOp::RShift => shift(rt, ty, a, b, (op == BinOp::LShift) != int::is_negative(b)),
+        _ => numeric::truncating_integer_op(rt, ty, op, a, b),
     }
 }
 

@@ -58,6 +58,101 @@ pub fn sub_from(b: &[u64], out: &mut [u64], len: usize) -> usize {
     b.len()
 }
 
+/// A bitwise operator on two's-complement integers ([`bitwise`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bitwise {
+    And,
+    Or,
+    Xor,
+}
+
+impl Bitwise {
+    #[inline]
+    const fn apply(self, x: u64, y: u64) -> u64 {
+        match self {
+            Self::And => x & y,
+            Self::Or => x | y,
+            Self::Xor => x ^ y,
+        }
+    }
+
+    /// Whether `x op y` is negative when `x` and `y` have these signs.
+    #[inline]
+    pub const fn negative(self, x: bool, y: bool) -> bool {
+        match self {
+            Self::And => x && y,
+            Self::Or => x || y,
+            Self::Xor => x != y,
+        }
+    }
+}
+
+/// Limb `index` of the two's complement of `-magnitude` (`carry`: the carry out of the limbs
+/// below, initially set), or of `magnitude` itself when not `negative`; past the magnitude's
+/// end, the sign word.
+#[inline]
+fn twos_limb(negative: bool, magnitude: &[u64], index: usize, carry: &mut bool) -> u64 {
+    let limb = magnitude.get(index).copied().unwrap_or(0);
+    if !negative {
+        return limb;
+    }
+    let (value, overflow) = (!limb).overflowing_add(u64::from(*carry));
+    *carry = overflow;
+    value
+}
+
+/// `±a op ±b` on the two's complements of normalized magnitudes (nonzero when negative)
+/// into `out`, which holds `max(a.len(), b.len()) + 1` limbs: the magnitude of the result,
+/// whose sign is [`Bitwise::negative`] of the operands'. Returns its limb count, high zero
+/// limbs allowed.
+pub fn bitwise(op: Bitwise, (negative_a, a): (bool, &[u64]), (negative_b, b): (bool, &[u64]), out: &mut [u64]) -> usize {
+    let len = a.len().max(b.len());
+    let (mut carry_a, mut carry_b) = (true, true);
+    for (index, digit) in out[..len].iter_mut().enumerate() {
+        let x = twos_limb(negative_a, a, index, &mut carry_a);
+        let y = twos_limb(negative_b, b, index, &mut carry_b);
+        *digit = op.apply(x, y);
+    }
+    if !op.negative(negative_a, negative_b) {
+        return len;
+    }
+    // A negative result's magnitude is the two's complement of its limbs: one limb wider
+    // when they are all zero (`-2**(64 * len)`).
+    let mut carry = true;
+    for digit in &mut out[..len] {
+        (*digit, carry) = (!*digit).overflowing_add(u64::from(carry));
+    }
+    out[len] = u64::from(carry);
+    len + 1
+}
+
+/// `a << count` into the `a.len() + count / 64 + 1` limbs of `out`; returns that length.
+pub fn shift_left(a: &[u64], count: usize, out: &mut [u64]) -> usize {
+    let (words, bits) = (count / 64, (count % 64) as u32);
+    out[..words].fill(0);
+    let mut carry = 0;
+    for (digit, &limb) in out[words..].iter_mut().zip(a) {
+        *digit = (limb << bits) | carry;
+        carry = limb.unbounded_shr(64 - bits);
+    }
+    out[words + a.len()] = carry;
+    words + a.len() + 1
+}
+
+/// `a >> count` (`count` below `64 * a.len()`), rounded toward zero, into the
+/// `a.len() - count / 64` limbs of `out`; returns that length and whether a set bit was
+/// shifted out.
+pub fn shift_right(a: &[u64], count: usize, out: &mut [u64]) -> (usize, bool) {
+    let (words, bits) = (count / 64, (count % 64) as u32);
+    let len = a.len() - words;
+    let lost = a[..words].iter().any(|&limb| limb != 0) || a[words] & ((1 << bits) - 1) != 0;
+    for (index, digit) in out[..len].iter_mut().enumerate() {
+        let next = a.get(words + index + 1).copied().unwrap_or(0);
+        *digit = (a[words + index] >> bits) | next.unbounded_shl(64 - bits);
+    }
+    (len, lost)
+}
+
 /// Writes `a * word` without reading the destination.
 #[inline]
 pub fn mul_word(a: &[u64], word: u64, dest: &mut [u64]) -> usize {

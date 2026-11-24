@@ -733,12 +733,13 @@ unsafe extern "C" fn js_to_string(th: *mut Thread, v: Value) -> u64 {
 /// [`JS_BIGINT_BINARY`].
 ///
 /// # Safety
-/// `th` is the running thread with the trace's state published; `a` and `b` are
-/// live JS BigInts, and `op` is an arithmetic or bitwise `JS_OP_*` selector.
+/// `th` is the running thread with the trace's state published; `a` and `b` are live JS
+/// BigInts (type guarded), and `op` is the index in `BinOp::ALL` of
+/// `js_runtime::js_bigint_binop`'s operator.
 unsafe extern "C" fn js_bigint_binary(th: *mut Thread, a: Value, b: Value, op: u32) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    to_abi(vm::js_runtime::js_bigint_binary(rt, op, a, b))
+    to_abi(vm::js_runtime::js_bigint_binary(rt, BinOp::ALL[op as usize], a, b))
 }
 
 /// [`JS_BIGINT_UNARY`].
@@ -3670,7 +3671,7 @@ unsafe extern "C" fn alloc_bigint(th: *mut Thread, class: *mut GcHeader) -> u64 
     };
     // SAFETY: caller contract: the address of a live type object.
     let class = unsafe { Gc::<Type>::from_header(class) };
-    let result = objects::int::Output::Js(class).word(rt, 0);
+    let result = objects::int::new_zero_inline(rt, class);
     allocated(rt, result)
 }
 

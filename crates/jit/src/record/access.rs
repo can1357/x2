@@ -5314,13 +5314,9 @@ pub(super) fn int_unary(rec: &mut Recorder, insn: &Insn, x: IrRef) -> RecResult<
         ),
         _ => return Err(Abort("not a unary operator")),
     };
-    let index = objects::BinOp::ALL
-        .iter()
-        .position(|&candidate| candidate == op)
-        .ok_or(Abort("operator without a helper index"))?;
     let left = boxed_int(rec, left)?;
     let right = boxed_int(rec, right)?;
-    let op = helper_index(rec, index)?;
+    let op = binop_index(rec, op)?;
     let value = helpers::call(rec, helpers::NUM_ARITH, &[left, right, op])?;
     let unbound = kval(rec, Value::UNBOUND)?;
     rec.guard(IrOp::NE, value, unbound)?;
@@ -5404,6 +5400,16 @@ fn boxed_int(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
 fn helper_index(rec: &mut Recorder, index: usize) -> RecResult<IrRef> {
     let bits = u32::try_from(index).map_err(|_| Abort("operator index out of range"))?;
     ir_ok(rec.ir().k32(IrType::I32, bits))
+}
+
+/// The `I32` constant of `op`'s index in `BinOp::ALL`, the operator argument of `num_arith`
+/// and `js_bigint_binary`.
+pub(super) fn binop_index(rec: &mut Recorder, op: objects::BinOp) -> RecResult<IrRef> {
+    let index = objects::BinOp::ALL
+        .iter()
+        .position(|&candidate| candidate == op)
+        .ok_or(Abort("operator without a helper index"))?;
+    helper_index(rec, index)
 }
 
 /// `raised_by`'s operation: `a[b]`.

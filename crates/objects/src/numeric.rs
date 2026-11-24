@@ -9,6 +9,7 @@ use num_integer::Integer as _;
 
 use crate::compare::RichOp;
 use crate::error::{Exc, PyResult, Raised};
+use crate::int::magnitude::Bitwise;
 use crate::number::{BinOp, UnaryOp};
 use crate::runtime::Rt;
 use crate::warnings;
@@ -196,14 +197,17 @@ fn medium_binary<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp,
             _ => {}
         }
         let negative = neg != (scalar < 0);
-        let ty = match out { int::Output::Python => rt.ty(crate::BuiltinType::Int), int::Output::Js(ty) => ty };
-        let result = int::from_fill::<TRUNCATE>(rt, ty, negative, words.len() + 1, |dest| {
+        let result = int::from_fill::<TRUNCATE>(rt, out.ty(rt), negative, words.len() + 1, |dest| {
             int::magnitude::mul_word(words, scalar.unsigned_abs(), dest)
         });
         black_box(other);
         return Some(result);
     }
     let (op, square) = match op {
+        BinOp::And => return medium_bitwise::<TRUNCATE>(rt, out, Bitwise::And, left, right),
+        BinOp::Or => return medium_bitwise::<TRUNCATE>(rt, out, Bitwise::Or, left, right),
+        BinOp::Xor => return medium_bitwise::<TRUNCATE>(rt, out, Bitwise::Xor, left, right),
+        BinOp::LShift | BinOp::RShift => return medium_shift::<TRUNCATE>(rt, out, op == BinOp::LShift, left, right),
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod => (op, false),
         BinOp::Pow if right == Value::int(2)? => (BinOp::Mul, true),
         _ => return None,
@@ -255,8 +259,7 @@ fn medium_binary<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp,
     };
     // Avoid an output-format branch in the fill loop and allocator. The type was chosen
     // by the const-specialized caller, not inspected on either operand.
-    let ty = match out { int::Output::Python => rt.ty(crate::BuiltinType::Int), int::Output::Js(ty) => ty };
-    let result = int::from_fill::<TRUNCATE>(rt, ty, negative, capacity, |out| match op {
+    let result = int::from_fill::<TRUNCATE>(rt, out.ty(rt), negative, capacity, |out| match op {
         BinOp::Add => add(a, b, out),
         BinOp::Sub => sub(a, b, out),
         // For small magnitudes the square's separate diagonal/carry pass costs more
@@ -287,6 +290,60 @@ fn medium_binary<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp,
     });
     // `a` and `b` may borrow the operands' payloads, which only these values keep alive.
     black_box((left, right));
+    Some(result)
+}
+
+/// `&`, `|` or `^` of exact ints whose digits are inline, on their two's complements (as
+/// Python and JS define them for negative operands); `None` for wide operands.
+fn medium_bitwise<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: Bitwise, left: Value, right: Value) -> Option<PyResult<Value>> {
+    let (mut low_a, mut low_b) = ([0; 2], [0; 2]);
+    let (neg_a, a) = int::limbs(&left, &mut low_a)?;
+    let (neg_b, b) = int::limbs(&right, &mut low_b)?;
+    let capacity = a.len().max(b.len()) + 1;
+    let negative = op.negative(neg_a, neg_b);
+    let result = int::from_fill::<TRUNCATE>(rt, out.ty(rt), negative, capacity, |dest| {
+        int::magnitude::bitwise(op, (neg_a, a), (neg_b, b), dest)
+    });
+    // `a` and `b` may borrow the operands' payloads, which only these values keep alive.
+    black_box((left, right));
+    Some(result)
+}
+
+/// `left << count` (`left_shift`) or the flooring `left >> count` of an exact int whose
+/// digits are inline, by an immediate nonnegative `count`; `None` for any other count, a wide
+/// operand, or a result wider than the inline scratch (the general path decides those).
+fn medium_shift<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, left_shift: bool, left: Value, count: Value) -> Option<PyResult<Value>> {
+    let count = usize::try_from(count.is_int_or_bool().then(|| count.as_int())?).ok()?;
+    let mut low = [0; 2];
+    let (negative, a) = int::limbs(&left, &mut low)?;
+    let Some(&top) = a.last() else {
+        return Some(out.word(rt, 0));
+    };
+    let result = if left_shift {
+        let capacity = a.len().checked_add(count / 64 + 1).filter(|&n| n <= 2 * int::MEDIUM_LIMBS)?;
+        int::from_fill::<TRUNCATE>(rt, out.ty(rt), negative, capacity, |dest| int::magnitude::shift_left(a, count, dest))
+    } else {
+        if count >= 64 * (a.len() - 1) + top.bit_width() as usize {
+            return Some(out.word(rt, -i128::from(negative)));
+        }
+        // Flooring a negative quotient adds one to its magnitude when a set bit was lost.
+        int::from_fill::<TRUNCATE>(rt, out.ty(rt), negative, a.len() - count / 64 + 1, |dest| {
+            let (len, lost) = int::magnitude::shift_right(a, count, dest);
+            if !(negative && lost) {
+                return len;
+            }
+            for digit in &mut dest[..=len] {
+                let carry;
+                (*digit, carry) = digit.overflowing_add(1);
+                if !carry {
+                    break;
+                }
+            }
+            len + 1
+        })
+    };
+    // `a` may borrow the operand's payload, which only `left` keeps alive.
+    black_box(left);
     Some(result)
 }
 

@@ -34,8 +34,9 @@ pub(crate) fn numeric_space(cp: u32) -> bool {
     }
 }
 
-/// Header `aux` for the arbitrary-precision representation.
-const WIDE: u32 = 1;
+/// Header `aux` for the arbitrary-precision representation (traces exit on it where they
+/// read the inline forms).
+pub const WIDE: u32 = 1;
 /// Sign bit of an inline magnitude's `aux`; the other bits hold its limb count.
 const NEGATIVE: u32 = 1 << 31;
 
@@ -171,6 +172,39 @@ pub fn from_big(rt: &mut Rt, value: Integer) -> PyResult<Value> {
     allocate_wide(rt, ty, value)
 }
 
+/// A fresh `ty` integer holding 0 inline, never a shared small value: for callers that write
+/// its payload words afterwards (trace allocations and their materialization on exit).
+///
+/// # Errors
+/// Allocation failures.
+pub fn new_zero_inline(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
+    allocate_inline(rt, ty, 0)
+}
+
+/// The smallest JS BigInt with a shared object ([`js_inline`]).
+pub const SMALL_JS_BIGINT_MIN: i128 = -128;
+/// How many consecutive JS BigInts from [`SMALL_JS_BIGINT_MIN`] have a shared object.
+pub const SMALL_JS_BIGINTS: usize = 384;
+
+/// The JS BigInt `value` of type `ty`: for a small value the one object this runtime shares
+/// (created on first use; BigInts are immutable and compared by value, so sharing is
+/// invisible to JS), else a fresh inline object.
+fn js_inline(rt: &mut Rt, ty: Gc<Type>, value: i128) -> PyResult<Value> {
+    let index = value.checked_sub(SMALL_JS_BIGINT_MIN).and_then(|offset| usize::try_from(offset).ok());
+    let Some(index) = index.filter(|&index| index < SMALL_JS_BIGINTS) else {
+        return allocate_inline(rt, ty, value);
+    };
+    let cached = rt.shared.get().consts.small_js_bigints[index];
+    if !cached.is_unbound() && rt.type_of(cached) == ty {
+        return Ok(cached);
+    }
+    let object = allocate_inline(rt, ty, value)?;
+    if cached.is_unbound() {
+        rt.shared.get_mut().consts.small_js_bigints[index] = object;
+    }
+    Ok(object)
+}
+
 /// Result representation for the shared exact integer kernels. Python canonicalizes small
 /// values to immediates; JavaScript keeps the distinct primitive type at every precision.
 #[derive(Clone, Copy)]
@@ -182,12 +216,21 @@ pub enum Output {
 }
 
 impl Output {
+    /// The type of the results: `int`, or the JS BigInt type.
+    #[inline]
+    pub(crate) fn ty(self, rt: &Rt) -> Gc<Type> {
+        match self {
+            Self::Python => rt.ty(BuiltinType::Int),
+            Self::Js(ty) => ty,
+        }
+    }
+
     /// Packs a signed machine integer directly in the chosen representation.
     #[inline]
     pub fn word(self, rt: &mut Rt, n: i128) -> PyResult<Value> {
         match self {
             Self::Python => from_i128(rt, n),
-            Self::Js(ty) => allocate_inline(rt, ty, n),
+            Self::Js(ty) => js_inline(rt, ty, n),
         }
     }
 
@@ -196,7 +239,7 @@ impl Output {
         match self {
             Self::Python => from_big(rt, n),
             Self::Js(ty) => match i128::try_from(&n) {
-                Ok(small) => allocate_inline(rt, ty, small),
+                Ok(small) => js_inline(rt, ty, small),
                 Err(_) => allocate_wide(rt, ty, n),
             },
         }
@@ -533,7 +576,7 @@ fn from_limbs<const JS: bool>(rt: &mut Rt, ty: Gc<Type>, negative: bool, digits:
             | u128::from(digits.get(1).copied().unwrap_or(0)) << 64;
         if let Ok(value) = i128::try_from(magnitude) {
             let n = if negative { -value } else { value };
-            return if JS { allocate_inline(rt, ty, n) } else { from_i128(rt, n) };
+            return if JS { js_inline(rt, ty, n) } else { from_i128(rt, n) };
         }
         if negative && magnitude == 1 << 127 {
             return allocate_inline(rt, ty, i128::MIN);
