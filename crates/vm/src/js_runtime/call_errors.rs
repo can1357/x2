@@ -65,16 +65,6 @@ pub(crate) fn js_call_of_non_callable(vm: &VmThread, callee: Value) -> bool {
             .is_some_and(|frame| frame.function.code().has_flags(compiler::CodeFlags::JS))
 }
 
-/// Whether the innermost JS frame's current instruction is part of a call the compiler
-/// lowered to `.call`/`.apply` (`o[k](…)`, `f(...args)`): its source is a call whose callee
-/// text does not itself end in `.call`/`.apply`.
-pub(crate) fn lowered_call(vm: &VmThread) -> bool {
-    vm.python_frames()
-        .next()
-        .is_some_and(|frame| frame.function.code().has_flags(compiler::CodeFlags::JS))
-        && call_texts(vm).is_some_and(|(callee, _)| !callee.ends_with(".call") && !callee.ends_with(".apply"))
-}
-
 /// JSC's description of a value in the `(In …)` part: `undefined`, `null`, numbers and
 /// booleans as text, strings quoted, objects as `an instance of <constructor name>`.
 fn describe(rt: &mut Rt, value: Value) -> PyResult<String> {

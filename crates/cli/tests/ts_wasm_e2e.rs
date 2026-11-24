@@ -3069,6 +3069,41 @@ console.log("constructors ok");
 "#;
 
 #[test]
+fn js_member_references_call_the_resolved_target_not_its_call_property() {
+    let s = Scratch::new("js_reference_call");
+    let script = s.write("reference.js", r#"
+class C {
+    #field;
+    constructor(v, f) { this.v = v; this.#field = f; }
+    #method(x) { return this.v + x; }
+    run(x) { return this.#method(x) + this.#field(x); }
+}
+function read(x, extra = 3) { return this.v + x + extra; }
+const arrow = x => x + 1;
+const fail = () => { throw Error('read call/apply instead of invoking the reference'); };
+Object.defineProperties(read, {call:{get:fail},apply:{get:fail}});
+Object.defineProperty(arrow, 'call', {get:fail});
+const a = new C(2, read), b = new C(10, arrow);
+const o = { v: 7, f: read };
+let sum = 0;
+for (let i = 0; i < 500; ++i) {
+    sum += a.run(i) + b.run(i) + o['f'](i);
+}
+if (o['f'](...[2]) !== 12 || o['f']?.(1, 4, 99) !== 12) throw Error('spread / optional');
+let got = null;
+const proxy = new Proxy(read, { apply(_target, receiver, args) { got = receiver; return args[0]; } });
+o.f = proxy;
+if (o['f'](42) !== 42 || got !== o) throw Error('proxy receiver');
+console.log(sum);
+"#);
+    // (2i+7) + (2i+11) + (i+10) = 5i+28.
+    for flags in [&["--jit=off", "--baseline=off"][..], &["--jit=on", "--jit-hotloop=5"][..]] {
+        let (out, _) = run_ok(flags, &script);
+        assert_eq!(out, "637750\n");
+    }
+}
+
+#[test]
 fn js_indexed_character_equality_compares_units_and_preserves_exit_operands() {
     let scratch = Scratch::new("indexed_char_eq");
     let script = scratch.write("compare.js", r#"

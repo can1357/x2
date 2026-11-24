@@ -464,6 +464,9 @@ pub enum Intrinsic {
     JsSetGlobal,
     /// Makes a fresh JS RegExp from a constant (source, flags) literal recipe.
     JsRegExpLiteral,
+    /// Calls a resolved JS member reference with its original receiver, without an
+    /// observable lookup of `Function.prototype.call` or `apply`.
+    JsReferenceCall,
 }
 
 impl Constant {

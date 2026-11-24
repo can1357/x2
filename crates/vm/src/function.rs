@@ -235,6 +235,16 @@ impl Function {
         self.receiver_arity.get()
     }
 
+    /// Parameter window for a linked, simple JS `o[k](...)` / `o.#m(...)`.
+    /// Skip the staged target, and also skip the receiver if the function ignores
+    /// it. Rest, arguments objects and resumables take the JS binder.
+    pub fn reference_window(&self) -> Option<(usize, usize)> {
+        let params = self.receiver_arity();
+        if params == NO_FAST_ARITY || !self.code().has_flags(CodeFlags::JS) { return None; }
+        let receiver = self.code().has_flags(CodeFlags::JS_THIS) || self.code().has_flags(CodeFlags::METHOD);
+        Some((if receiver { 1 } else { 2 }, usize::from(params)))
+    }
+
     /// The exact positional signature of a call from Python code or a native, even before a
     /// continuation has linked the function: a class member's (`METHOD | JS_THIS`) counts the
     /// receiver Python passes first, a `JS_THIS` function has none.

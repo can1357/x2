@@ -79,6 +79,31 @@ pub unsafe fn CALL(st: &mut St, o: impl Operands) -> Ctl {
         let index = st.fetch().bits() as usize;
         (call_site(st, index), running_code(st), st.r(o.b() - 2))
     };
+    if o.c() >= 2 && owner.has_flags(CodeFlags::JS)
+        && callee == unsafe { VmThread::from_thread_ref(st.th) }.intrinsic(compiler::Intrinsic::JsReferenceCall)
+    {
+        // R[B] is the resolved target, B+1 its receiver, then the arguments.
+        // Enter a JS function directly in those slots: no bound method or nested
+        // native driver. Its usual ENTER/RETURN and trace anchors stay visible.
+        let target = unsafe { st.r(o.b()) };
+        if let Some(function) = Gc::<Function>::exact(target)
+            && let Some((shift, params)) = function.reference_window()
+            && !unsafe { VmThread::from_thread_ref(st.th) }.tracing_active()
+            && st.base.wrapping_add(o.b() + shift + params) <= unsafe { (*st.th).stack_end }
+        {
+            let given = o.c() - shift;
+            // SAFETY: the new window starts inside the verified call window; room
+            // for any missing parameters is checked above. Push before writing, so
+            // even a depth failure leaves the caller's argument slots untouched.
+            let ctl = unsafe { frame::enter_py(st, o, o.a(), o.b() + shift, params, target) };
+            if ctl == Ctl::Next {
+                for i in given..params { unsafe { st.base.add(i).write(Value::UNDEFINED) }; }
+            }
+            return ctl;
+        }
+        // Keep this intrinsic recognizable even at a site with varying call targets.
+        return unsafe { call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE) };
+    }
     if owner.has_flags(CodeFlags::JS)
         && o.c() != 0
         // SAFETY: the thread is live; only read the installed runtime intrinsic.

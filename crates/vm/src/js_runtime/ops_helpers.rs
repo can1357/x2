@@ -1917,27 +1917,6 @@ pub fn set_index(rt: &mut Rt, items: Gc<List>, index: usize, val: Value) -> PyRe
 /// # Errors
 /// `TypeError` on `undefined`/`null`; propagates lookup errors.
 pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<(Value, Value)> {
-    let loaded = load_method(vm, obj, name);
-    // `o[k](...)` and `o.m(...a)` compile to `o[k].call(o, ...)` and `o.m.apply(o, a)`: a
-    // callee that is not a function is reported as the call it stands for.
-    let failed = match &loaded {
-        Ok((method, _)) => !is_callable(&vm.rt, *method) && !is_callable(&vm.rt, obj),
-        Err(_) => obj.is_undefined() || obj.is_none(),
-    };
-    if failed
-        && Gc::<Str>::exact(name).is_some_and(|text| str_is(text, "call") || str_is(text, "apply"))
-        && super::call_errors::lowered_call(vm)
-    {
-        if loaded.is_err() {
-            vm.rt.clear_exception();
-        }
-        return Err(super::call_errors::not_a_function(vm, obj));
-    }
-    loaded
-}
-
-/// [`js_load_method_slow`] before the lowered-call check.
-fn load_method(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<(Value, Value)> {
     let rt = &mut vm.rt;
     let with_receiver = |found: Option<Value>| match found {
         Some(method) if binds_receiver(method) => (method, obj),

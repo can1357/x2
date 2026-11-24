@@ -1565,7 +1565,7 @@ impl Writer {
 }
 
 /// Every [`Intrinsic`], in tag order.
-pub const INTRINSICS: [Intrinsic; 32] = [
+pub const INTRINSICS: [Intrinsic; 33] = [
     Intrinsic::StopAsyncIteration,
     Intrinsic::PrintExpr,
     Intrinsic::TypeVar,
@@ -1598,6 +1598,7 @@ pub const INTRINSICS: [Intrinsic; 32] = [
     Intrinsic::JsPrivate,
     Intrinsic::JsSetGlobal,
     Intrinsic::JsRegExpLiteral,
+    Intrinsic::JsReferenceCall,
 ];
 
 const _: () = {

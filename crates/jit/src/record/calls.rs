@@ -201,15 +201,26 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if insn.c != 0 && rec.code().has_flags(CodeFlags::JS) {
         let rt = runtime(rec);
         // SAFETY: this is the active recording's live runtime.
-        let (new, result, unwrap, private) = unsafe {
+        let (new, result, unwrap, private, reference) = unsafe {
             let vm = vm::VmThread::from_rt_ref(rt);
             (
                 vm.intrinsic(compiler::Intrinsic::JsNew),
                 vm.intrinsic(compiler::Intrinsic::JsConstructorResult),
                 vm.intrinsic(compiler::Intrinsic::JsUnwrapExc),
                 vm.intrinsic(compiler::Intrinsic::JsPrivate),
+                vm.intrinsic(compiler::Intrinsic::JsReferenceCall),
             )
         };
+        if callee == reference && insn.c >= 2
+            && let Some(function) = Gc::<Function>::exact(rec.value(insn.b))
+            && let Some((shift, _)) = function.reference_window()
+        {
+            let intrinsic = value_ref(rec, callee_slot)?;
+            guard_identity(rec, intrinsic, callee)?;
+            let target = rec.get(insn.b)?;
+            return inline_js(rec, function, target, insn.b + shift,
+                             JsInputs::Window(insn.c - shift), shift == 1);
+        }
         if callee == private && insn.c == 3 && rec.value(insn.b).is_int() {
             let op = rec.value(insn.b).as_int();
             if vm::js_runtime::private_read(op, rec.value(insn.b + 1), rec.value(insn.b + 2)).is_some() {

@@ -1634,6 +1634,14 @@ two live cells distinct when the recording observed a store through one and a lo
 the other. This lets a loop hoist the unaffected capture without requiring either closure
 to have the same identity on its next call.
 
+A compiled JS call to a resolved member (computed or private, including computed `super`)
+stages the target, its receiver, and then its arguments for the internal `JsReferenceCall`.
+It does not read `target.call` or `target.apply`. A linked simple JS target enters the
+ordinary guest frame in that same window, skipping the receiver for a function that ignores
+`this`, filling missing parameters with `undefined` and dropping extras. The recorder uses
+the same window offset and guards the live target's code. Packed spread inputs, proxies,
+complex binders and instrumented calls retain the language's `call_this` path.
+
 **Call shapes** (`calls.rs`). How each call becomes a frame or a call:
 
 | Callee | Window, values | IR |

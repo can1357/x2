@@ -1625,7 +1625,7 @@ impl<'a> Cx<'a> {
 
     /// Build the dense prefix in one register window. Elisions advance the length
     /// without creating a property; spreads use the JS iterator, not Python's list slots.
-    fn build_list(&mut self, mut items: impl ExactSizeIterator<Item = Item<'a>> + Clone, dst: Reg) {
+    fn build_list(&mut self, mut items: impl Iterator<Item = Item<'a>> + Clone, dst: Reg) {
         let leading = items
             .clone()
             .take_while(|item| !matches!(item, Item::Spread(_) | Item::Hole))
@@ -1633,7 +1633,7 @@ impl<'a> Cx<'a> {
         // Do not publish a partially built literal into a user binding while a later
         // element, spread iterator or getter can still observe that binding.
         let result = dst;
-        let dst = if leading < items.len() && !self.regs().is_temp(dst) { self.alloc() } else { dst };
+        let dst = if !self.regs().is_temp(dst) && items.size_hint().1 != Some(leading) { self.alloc() } else { dst };
         if leading == 0 {
             self.e().abc(Op::BUILD_LIST, dst, dst, Count(0));
         } else {
@@ -2181,7 +2181,7 @@ impl<'a> Cx<'a> {
 
     /// A call of the member `(object, prop, span)` with `object` as `this`, for a computed
     /// or private key, a spread argument or a parenthesized optional chain (`chained`):
-    /// `o[k](…)` is `o[k].call(o, …)` and `o.m(...a)` is `o.m.apply(o, [...a])`.
+    /// the reference supplies `this` independently of any properties of its function.
     fn call_reference(
         &mut self,
         (object, prop, span): (&'a Expr<'a>, &'a MemberProp<'a>, Span),
@@ -2217,40 +2217,35 @@ impl<'a> Cx<'a> {
         if optional {
             self.optional_check(function);
         }
-        self.finish_this_call(window, function, items, dst);
+        self.finish_this_call(window, receiver, items, dst);
     }
 
     /// Finishes a call of `R[function]` with `this` the value staged after it, the window's
-    /// first two arguments: `function.call(this, …)`, or `function.apply(this, [...])` when
-    /// an item is spread.
+    /// first two arguments. A spread packs those same two values before its argument
+    /// list. Neither form reads the function's public `call` or `apply`.
     pub(crate) fn finish_this_call(
         &mut self,
         mut window: CallWindow,
-        function: Reg,
+        receiver: Reg,
         items: &[Item<'a>],
         dst: Reg,
     ) {
-        let spread = items.iter().any(|item| matches!(item, Item::Spread(_)));
-        let callee_slot = window.callee();
-        let method = if spread { "apply" } else { "call" };
-        let site = self.e().attr_site(method);
-        self.e().abc(Op::JS_LOAD_METHOD, callee_slot, function, site);
-        window.set_method();
-        let count = if spread {
-            let list = self.regs().call_arg(&mut window);
-            self.build_list(items.iter().copied(), list);
-            2
-        } else {
-            for item in items {
-                let slot = self.regs().call_arg(&mut window);
-                self.item_to(*item, slot);
-            }
-            1 + items.len() as u32
-        };
+        let function = window.base();
+        self.load_const(window.callee(), Constant::Intrinsic(Intrinsic::JsReferenceCall));
         let site = self.e().call_site(None);
-        let base = window.base();
-        self.e()
-            .abcx(Op::CALL_METHOD, dst, base, Count(count), site);
+        if items.iter().any(|item| matches!(item, Item::Spread(_))) {
+            let list = self.regs().call_arg(&mut window);
+            self.build_list([Item::Reg(function), Item::Reg(receiver)].into_iter().chain(items.iter().copied()), list);
+            self.e().ad(Op::MOVE, function, list);
+            self.e().ad(Op::LOAD_NONE, receiver, ());
+            self.e().abcx(Op::CALL_EX, dst, function, function, site);
+        } else {
+            for &item in items {
+                let slot = self.regs().call_arg(&mut window);
+                self.item_to(item, slot);
+            }
+            self.e().abcx(Op::CALL, dst, function, Count(window.args()), site);
+        }
         self.regs().close_call(window);
     }
 

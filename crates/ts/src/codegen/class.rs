@@ -842,7 +842,7 @@ impl<'a> Cx<'a> {
                 MemberProp::Private(_) => unreachable!("scope analysis rejects `super.#x`"),
             }
             self.super_receiver(receiver, None);
-            self.finish_this_call(window, function, items, dst);
+            self.finish_this_call(window, receiver, items, dst);
         }
         self.e().set_location(location);
     }

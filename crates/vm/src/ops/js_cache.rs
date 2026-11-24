@@ -554,13 +554,6 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
     let native = js_runtime::native_expando_receiver(rt, object);
     if native && !js_runtime::native_expando_cacheable_key(rt, object, name) { return None; }
     if native && let Some(map) = js_runtime::native_expando_storage(rt, object) {
-        if op == Op::JS_LOAD_METHOD
-            && Gc::<Str>::exact(name).is_some_and(|s| matches!(string::narrow_units(&s), Some(b"call" | b"apply")))
-        {
-            // The lowered-call diagnostic depends on the calling bytecode when
-            // an own value is not callable; it can change without re-versioning.
-            return None;
-        }
         return native_entry(rt, object, name, Some(map), true, op != Op::JS_SET_PROP);
     }
     // A branded iterator's inherited members come from a mutable JS prototype,

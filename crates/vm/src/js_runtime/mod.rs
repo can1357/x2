@@ -367,6 +367,7 @@ pub(crate) fn install_language(vm: &mut VmThread) -> PyResult<()> {
         (Intrinsic::JsPrivate, &private::PRIVATE),
         (Intrinsic::JsSetGlobal, &JS_SET_GLOBAL),
         (Intrinsic::JsRegExpLiteral, &regexp::LITERAL),
+        (Intrinsic::JsReferenceCall, &JS_REFERENCE_CALL),
     ] {
         let value = descr::new_native_function(&mut vm.rt, def, Value::NONE)?;
         vm.set_intrinsic(id, value);
@@ -945,6 +946,19 @@ fn thrown_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
 // ---------------------------------------------------------------------------------------
 
 static JS_READONLY: MethodDef = MethodDef::method("_js_readonly", NativeFn::NoArgs(js_readonly));
+static JS_REFERENCE_CALL: MethodDef = MethodDef::method(
+    "js_reference_call",
+    NativeFn::Positional { min: 2, max: NativeFn::VARARGS, f: js_reference_call },
+);
+
+fn js_reference_call(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let target = args[0];
+    if !is_callable(rt, target) {
+        return Err(call_errors::not_a_function(vm_of(rt), target));
+    }
+    call_this(rt, target, args[1], &args[2..])
+}
+
 static JS_NEW: MethodDef = MethodDef::method(
     "_js_new",
     NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: js_new },
