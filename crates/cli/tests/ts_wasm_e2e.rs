@@ -1436,6 +1436,15 @@ console.log(JSON.stringify(out));
 fn javascript_number_formatting_rounds_the_exact_value() {
     let s = Scratch::new("number_formatting");
     let script = s.write("numbers.js", r#"const out = [];
+// A requested precision uses ties toward larger magnitude, including decimal
+// scales below zero; shortest notation and signed zero have different rules.
+for (const [actual, want] of [
+    [(125).toPrecision(2), "1.3e+2"], [(-125).toExponential(1), "-1.3e+2"],
+    [(2 ** -20).toFixed(19), "0.0000009536743164063"],
+    [(-0).toFixed(100), "0." + "0".repeat(100)],
+    [(Number.MIN_VALUE).toPrecision(2), "4.9e-324"],
+    [(12300).toExponential(), "1.23e+4"], [(0.0000123).toExponential(), "1.23e-5"],
+]) if (actual !== want) throw Error(actual + " vs " + want);
 for (const x of [666500333.3333335, 0.5, 2.5, -2.5, 1.005, 1.45, 8.345, -0.0001, 1e21, 123.456, 0.000001234, 5e-324, 1.7976931348623157e308, -0, 25, 999.9999]) {
     out.push(x.toFixed(2), x.toExponential(3), x.toPrecision(4));
 }

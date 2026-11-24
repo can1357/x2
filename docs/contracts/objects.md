@@ -95,4 +95,11 @@ layout IDs alone never prove symbol identity.
 
 Strings: intern identifiers, attribute/global names and `sys.intern` only (weak table). Hash is SipHash-1-3 with a per-process key, computed lazily, cached. Dict lookups with an interned key try pointer equality first.
 
+JavaScript `toFixed`, `toPrecision`, and `toExponential` with specified precision
+choose the greater magnitude on an exact decimal tie. The fixed-point word path
+rounds the binary significand exactly. The general decimal formatter corrects
+nearest-even ties without changing non-ties; an omitted precision uses shortest
+round-trip digits instead. No intermediate JS strings or managed digit buffers
+are needed.
+
 Numbers: Python floor division and modulo, exact int/float comparison, `hash(1) == hash(1.0) == hash(True)`, shortest-round-trip `repr` (report 01 §3). Do not copy LuaJIT's number formatting or parsing.

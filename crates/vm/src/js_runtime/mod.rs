@@ -27,6 +27,7 @@ mod collections;
 pub(crate) mod commonjs;
 mod control;
 mod date;
+mod decimal;
 mod deep_equals;
 mod dirs;
 mod dynamic_source;
