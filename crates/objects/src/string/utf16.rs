@@ -152,6 +152,36 @@ impl Cursor {
     }
 }
 
+/// Slice by UTF-16 offsets, including either half of a surrogate pair. A four-byte
+/// partial range decodes only the requested units, never the rest of the subject.
+pub fn substring(rt: &mut crate::Rt, text: Gc<Str>, start: usize, end: usize) -> crate::PyResult<abi::Value> {
+    let size = super::utf16_len(text);
+    assert!(start <= end && end <= size);
+    if text.width() <= 2 {
+        return super::substring(rt, text, start, end);
+    }
+    if start == 0 && end == size { return super::exact(rt, text); }
+    let lo = Cursor::at(text, start);
+    let units = || {
+        let mut cursor = lo;
+        (start..end).map(move |_| cursor.step::<false>().expect("slice in bounds"))
+    };
+    from_units(rt, units)
+}
+
+/// Decode a repeatable sequence with no intermediate code-point buffer. Lone
+/// surrogate units are valid, including at either cut of a substring.
+pub fn from_units<I: Iterator<Item = u16>>(
+    rt: &mut crate::Rt, units: impl Fn() -> I,
+) -> crate::PyResult<abi::Value> {
+    let points = || char::decode_utf16(units()).map(|result| match result {
+        Ok(ch) => u32::from(ch),
+        Err(lone) => u32::from(lone.unpaired_surrogate()),
+    });
+    let (count, maximum) = points().fold((0, 0), |(n, m), cp| (n + 1, m.max(cp)));
+    super::from_sized_code_points(rt, count, maximum, points())
+}
+
 /// `startsWith` at `pos`, or `endsWith` at `pos` (the exclusive end).
 /// Positions beyond the end are clamped as in ECMAScript.
 #[inline]

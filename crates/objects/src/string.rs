@@ -32,7 +32,7 @@ pub use fold_eq::{CaseMap, case_eq, latin1_case_eq, slice_eq};
 pub use search::count_range;
 pub use split::{join_parts, split_word_count};
 
-pub use utf16::{affix as utf16_affix, find as utf16_find};
+pub use utf16::{affix as utf16_affix, find as utf16_find, from_units as from_utf16_units, substring as utf16_substring};
 use utf16::Utf16Index;
 
 const ASCII: u32 = 8;

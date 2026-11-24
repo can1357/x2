@@ -599,22 +599,7 @@ pub(crate) fn utf16_units(text: Gc<Str>) -> Vec<u16> {
 
 /// A string from UTF-16 code units: valid pairs combine, lone surrogates stay code points.
 pub(crate) fn from_utf16(rt: &mut Rt, units: &[u16]) -> PyResult<Value> {
-    let mut points = Vec::with_capacity(units.len());
-    let mut index = 0;
-    while index < units.len() {
-        let unit = u32::from(units[index]);
-        if (0xD800..0xDC00).contains(&unit)
-            && let Some(&low) = units.get(index + 1)
-            && (0xDC00..0xE000).contains(&u32::from(low))
-        {
-            points.push(0x1_0000 + ((unit - 0xD800) << 10) + (u32::from(low) - 0xDC00));
-            index += 2;
-            continue;
-        }
-        points.push(unit);
-        index += 1;
-    }
-    string::from_code_points(rt, &points)
+    string::from_utf16_units(rt, || units.iter().copied())
 }
 
 /// A JS number result: an immediate int when `f` is integral, not `-0` and in range,

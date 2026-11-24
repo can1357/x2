@@ -1235,48 +1235,54 @@ pub fn regexp_search(rt: &mut Rt, pattern: Value, subject: Value) -> PyResult<Va
     })
 }
 
+/// Find the next separator that makes progress. In Unicode mode an empty match
+/// at `start` skips one code point, not just one UTF-16 unit.
+fn split_match(program: &Program, units: Input<'_>, start: usize) -> Option<Found> {
+    let mut pos = start;
+    while pos < units.len() {
+        let found = Found { slots: matcher::exec(program, units, pos, false)? };
+        if found.start() >= units.len() { break; }
+        if found.end() != start { return Some(found); }
+        pos = units.advance_one(found.start(), units.len());
+    }
+    None
+}
+
 /// `subject.split(re)`: the pieces between the matches, with the captures in between.
 ///
 /// # Errors
 /// Allocation failures.
-pub fn regexp_split(rt: &mut Rt, re: Value, subject: Value) -> PyResult<Value> {
+pub fn regexp_split(rt: &mut Rt, re: Value, subject: Value, limit: usize) -> PyResult<Value> {
     let (program, flags) = compiled(rt, re)?;
     with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
-        let out = list::with_capacity(rt, 0)?;
+        if limit == 0 { return list::from_slice(rt, &[]); }
+        let size = units.len();
+        if size == 0 && matcher::exec(&program, units, 0, true).is_some() {
+            return list::from_slice(rt, &[]);
+        }
+        let Some(mut found) = split_match(&program, units, 0) else {
+            // Nothing separates the input. Only the array is fresh; the entire
+            // immutable string is already the required element.
+            return list::from_slice(rt, &[subject]);
+        };
+        let out = list::with_capacity(rt, limit.min(program.captures + 2))?;
         rooted(rt, 1, |rt, roots| {
             roots.set(0, out.value(rt));
-            let size = units.len();
-            if size == 0 {
-                if matcher::exec(&program, units, 0, true).is_none() {
-                    list::append(rt, out, subject)?;
-                }
-                return Ok(roots[0]);
-            }
-            // The specification tries a sticky match at each `q`; a search from `q` finds the
-            // first `q` where one succeeds, with the same match.
-            let (mut p, mut q) = (0, 0);
-            while q < size {
-                let Some(slots) = matcher::exec(&program, units, q, false) else { break };
-                q = slots[0];
-                if q >= size {
-                    break;
-                }
-                let end = slots[1].min(size);
-                if end == p {
-                    q = units.advance_one(q, size);
-                    continue;
-                }
-                let piece = input_string(rt, units, p, q)?;
+            let mut start = 0;
+            loop {
+                let piece = input_string(rt, units, start, found.start())?;
                 list::append(rt, out, piece)?;
-                let found = Found { slots };
+                if list::len(out) == limit { return Ok(roots[0]); }
                 for group in 1..=program.captures {
                     let value = substring(rt, units, found.group(group))?;
                     list::append(rt, out, value)?;
+                    if list::len(out) == limit { return Ok(roots[0]); }
                 }
-                p = end;
-                q = p;
+                start = found.end().min(size);
+                let Some(next) = split_match(&program, units, start) else { break };
+                found = next;
             }
-            let rest = input_string(rt, units, p, size)?;
+            let rest = input_string(rt, units, start, size)?;
             list::append(rt, out, rest)?;
             Ok(roots[0])
         })
@@ -1451,9 +1457,10 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                 if let (Some(bytes), Some(literal)) = (units.as_bytes(), string::narrow_units(&text))
                     && !literal.contains(&b'$')
                 {
-                    let mut out = Vec::with_capacity(bytes.len() + literal.len());
+                    let mut out = Vec::new();
                     let mut next = 0;
                     let mut append = |found: &Found| {
+                        if out.capacity() == 0 { out.reserve(bytes.len() - (found.end() - found.start()) + literal.len()); }
                         out.extend_from_slice(&bytes[next..found.start()]);
                         out.extend_from_slice(literal);
                         next = found.end();
@@ -1481,6 +1488,7 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
             } else {
                 builtin_exec(rt, re, &program, flags, units)?.into_iter().collect()
             };
+            if results.is_empty() { return Ok(subject); }
             if flags.global && functional
                 && super::selfhosted::direct_callback(rt, replacement, Value::UNDEFINED, results.len())
             {

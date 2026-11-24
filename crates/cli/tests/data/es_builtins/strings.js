@@ -11,6 +11,15 @@ t("matchAll", () => "x".matchAll({ [Symbol.matchAll](s) { return "ma" + s; } }))
 t("replace", () => "abc".replace({ [Symbol.replace](s, r) { return s + r; } }, "Z"));
 t("replaceAll", () => "abc".replaceAll({ [Symbol.replace](s, r) { return r + s; } }, "Z"));
 t("split", () => "abc".split({ [Symbol.split](s, l) { return [s, l]; } }, 3));
+t("split limit order", () => {
+  const log = [];
+  const parts = "a".split({ toString() { log.push("separator"); return "a"; } }, { valueOf() { log.push("limit"); return 0; } });
+  return [parts, log];
+});
+t("split captures and units", () => [
+  "a-1-b".split(/(-)(\d)?/, 3), "x😀y".split("\ude00"), "x😀y".split("\ud83d"),
+  "😀".split(/(?:)/u), "Ω".split(/-/), "".split(/(?:)/),
+]);
 t("search", () => "abc".search({ [Symbol.search]() { return 42; } }));
 t("startsWith regexp-like", () => "a".startsWith({ [Symbol.match]: true, toString() { return "a"; } }));
 t("startsWith not regexp", () => "a".startsWith(Object.assign(/a/, { [Symbol.match]: false })));

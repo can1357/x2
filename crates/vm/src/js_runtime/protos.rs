@@ -1499,18 +1499,12 @@ pub(super) fn string_code_point_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyR
     Ok(point.map_or(Value::UNDEFINED, |point| int_value(i64::from(point))))
 }
 
-fn slice_units(rt: &mut Rt, text: Gc<Str>, start: usize, end: usize) -> PyResult<Value> {
-    if string::unit_width(text) <= 2 { return string::substring(rt, text, start, end); }
-    if start == 0 && end == string::utf16_len(text) { return Ok(text.value(rt)); }
-    from_utf16(rt, &utf16_units(text)[start..end])
-}
-
 pub(super) fn string_slice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = this_str(rt, args)?;
     let len = string::utf16_len(text);
     let start = relative(rt, arg(args, 1), len, 0)?;
     let end = relative(rt, arg(args, 2), len, len)?;
-    slice_units(rt, text, start, end.max(start))
+    string::utf16_substring(rt, text, start, end.max(start))
 }
 
 fn string_substring(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1518,7 +1512,7 @@ fn string_substring(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let len = string::utf16_len(text);
     let a = clamped(rt, arg(args, 1), len, 0)?;
     let b = clamped(rt, arg(args, 2), len, len)?;
-    slice_units(rt, text, a.min(b), a.max(b))
+    string::utf16_substring(rt, text, a.min(b), a.max(b))
 }
 
 fn string_substr(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1526,7 +1520,7 @@ fn string_substr(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let len = string::utf16_len(text);
     let start = relative(rt, arg(args, 1), len, 0)?;
     let count = clamped(rt, arg(args, 2), len - start, len - start)?;
-    slice_units(rt, text, start, start + count)
+    string::utf16_substring(rt, text, start, start + count)
 }
 
 pub(super) fn string_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1601,71 +1595,40 @@ pub(super) fn string_split(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
     };
     if is_regexp(rt, separator) {
         let this = this.value(rt);
-        let parts = regexp_split(rt, separator, this)?;
-        if let Some(parts) = Gc::<List>::exact(parts) && list::len(parts) > limit {
-            list::truncate(parts, limit);
-        }
-        return Ok(parts);
-    }
-    let out = list::with_capacity(rt, 0)?;
-    if limit == 0 {
-        return Ok(out.value(rt));
+        return regexp_split(rt, separator, this, limit);
     }
     if separator.is_undefined() {
-        let whole = this.value(rt);
-        list::append(rt, out, whole)?;
-        return Ok(out.value(rt));
+        return if limit == 0 { list::from_slice(rt, &[]) } else { list::from_slice(rt, &[this.value(rt)]) };
     }
     let separator = js_to_string(rt, separator)?;
+    if limit == 0 { return list::from_slice(rt, &[]); }
     let needle = Gc::<Str>::exact(separator).expect("ToString returns a string");
-    if let (Some(units), Some(bytes)) = (string::narrow_units(&this), string::narrow_units(&needle)) {
-        if bytes.is_empty() {
-            for unit in units.iter().take(limit) {
-                let piece = string::from_latin1(rt, core::slice::from_ref(unit))?;
-                list::append(rt, out, piece)?;
-            }
-        } else {
-            let mut start = 0;
-            while let Some(found) = string::find_str_from(this, needle, start) {
-                let piece = string::from_latin1(rt, &units[start..found])?;
-                list::append(rt, out, piece)?;
-                if list::len(out) == limit { return Ok(out.value(rt)); }
-                start = found + bytes.len();
-            }
-            let piece = string::from_latin1(rt, &units[start..])?;
-            list::append(rt, out, piece)?;
+    let size = string::utf16_len(this);
+    let width = string::utf16_len(needle);
+    if width == 0 {
+        let count = size.min(limit);
+        let out = list::with_capacity(rt, count)?;
+        for at in 0..count {
+            let unit = string::utf16_char_at(rt, this, at)?.expect("in-range UTF-16 unit");
+            list::append(rt, out, unit)?;
         }
         return Ok(out.value(rt));
     }
-    let units = utf16_units(this);
-    let needle = utf16_units(needle);
-    if needle.is_empty() {
-        for unit in units.iter().take(limit) {
-            let piece = from_utf16(rt, core::slice::from_ref(unit))?;
-            list::append(rt, out, piece)?;
-        }
-        return Ok(out.value(rt));
-    }
-    // Match slice's representation for strings stored as individual UTF-16 units.
-    let stored_as_units = string::unit_width(this) <= 2;
-    let part = |rt: &mut Rt, start, end| {
-        if stored_as_units {
-            string::substring(rt, this, start, end)
-        } else {
-            from_utf16(rt, &units[start..end])
-        }
+    let Some(mut found) = string::utf16_find::<false>(this, needle, 0) else {
+        return list::from_slice(rt, &[this.value(rt)]);
     };
+    let out = list::with_capacity(rt, 2.min(limit))?;
     let mut start = 0;
-    while let Some(found) = find_units(&units, &needle, start) {
-        let piece = part(rt, start, found)?;
+    loop {
+        let piece = string::utf16_substring(rt, this, start, found)?;
         list::append(rt, out, piece)?;
-        if list::len(out) >= limit {
-            return Ok(out.value(rt));
-        }
-        start = found + needle.len();
+        if list::len(out) >= limit { return Ok(out.value(rt)); }
+        start = found + width;
+        let Some(next) = string::utf16_find::<false>(this, needle, start) else { break };
+        found = next;
     }
-    let piece = part(rt, start, units.len())?;
-    list::append(rt, out, piece)?;
+    let rest = string::utf16_substring(rt, this, start, size)?;
+    list::append(rt, out, rest)?;
     Ok(out.value(rt))
 }
 
