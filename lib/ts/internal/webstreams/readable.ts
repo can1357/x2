@@ -15,6 +15,12 @@ import {
 	type Deferred,
 	Queue,
 	SizedQueue,
+	asyncIteratorBase,
+	createStreamObject,
+	defineStreamProperty,
+	streamAsyncIterator,
+	streamSymbol,
+	streamSymbolFor,
 	concatBytes,
 	copyBytes,
 	decodeUtf8,
@@ -50,7 +56,7 @@ import {
 import { extractHighWaterMark, extractSizeAlgorithm, type SizeAlgorithm } from "internal:webstreams/strategies";
 
 /** Passed as the first constructor argument by the runtime's own factories. */
-const CREATE = Symbol("create");
+const CREATE = streamSymbol("create");
 
 // ---------------------------------------------------------------------------------------
 // Internal records.
@@ -322,7 +328,7 @@ export class ReadableStream {
 	}
 
 	/** Replaced below by `values` itself; declared here so the class has it before the alias is installed. */
-	[Symbol.asyncIterator](options: Dynamic = undefined): AsyncIterableIterator<unknown> {
+	[streamAsyncIterator](options: Dynamic = undefined): AsyncIterableIterator<unknown> {
 		return this.values(options);
 	}
 
@@ -2165,12 +2171,6 @@ export function readableStreamPipeTo(
 // Async iteration and ReadableStream.from.
 // ---------------------------------------------------------------------------------------
 
-function findAsyncIteratorPrototype(): object {
-	let proto = Object.getPrototypeOf((async function* () {})());
-	while (proto !== null && !Object.hasOwn(proto, Symbol.asyncIterator)) proto = Object.getPrototypeOf(proto);
-	return proto ?? Object.prototype;
-}
-
 type IteratorState = {
 	reader: DefaultReaderInternal;
 	preventCancel: boolean;
@@ -2179,7 +2179,7 @@ type IteratorState = {
 };
 
 /** The iterator's state, a non-enumerable own property of each iterator object. */
-const kIteratorState = Symbol("ReadableStreamAsyncIterator.state");
+const kIteratorState = streamSymbol("ReadableStreamAsyncIterator.state");
 
 function iteratorStateOf(value: unknown, method: string): IteratorState {
 	const state: IteratorState | undefined = isObject(value) ? (value as Dynamic)[kIteratorState] : undefined;
@@ -2221,8 +2221,9 @@ function iteratorReturnSteps(state: IteratorState, value: unknown): Promise<Iter
 	return Promise.resolve({ value, done: true });
 }
 
-const asyncIteratorPrototype = Object.create(findAsyncIteratorPrototype(), {
+const asyncIteratorPrototype = createStreamObject(asyncIteratorBase, {
 	next: {
+		__proto__: null,
 		value: function next(): Promise<IteratorResult<unknown>> {
 			let state: IteratorState;
 			try {
@@ -2245,6 +2246,7 @@ const asyncIteratorPrototype = Object.create(findAsyncIteratorPrototype(), {
 		configurable: true,
 	},
 	return: {
+		__proto__: null,
 		value: function (value: unknown): Promise<IteratorResult<unknown>> {
 			let state: IteratorState;
 			try {
@@ -2475,13 +2477,13 @@ export function isReadableStreamDisturbed(stream: ReadableStreamInternal): boole
 // ---------------------------------------------------------------------------------------
 
 /** `Symbol.for` keys `node:stream` uses to recognize web streams' state. */
-const kIsReadable = Symbol.for("nodejs.stream.readable");
-const kIsErrored = Symbol.for("nodejs.stream.errored");
-const kIsDisturbed = Symbol.for("nodejs.stream.disturbed");
+const kIsReadable = streamSymbolFor("nodejs.stream.readable");
+const kIsErrored = streamSymbolFor("nodejs.stream.errored");
+const kIsDisturbed = streamSymbolFor("nodejs.stream.disturbed");
 
 webidl(ReadableStream, "ReadableStream", ["locked", "cancel", "getReader", "pipeThrough", "pipeTo", "tee", "values", "blob", "bytes", "json", "text"]);
-Object.defineProperty(ReadableStream, "from", { enumerable: true });
-Object.defineProperty(ReadableStream.prototype, Symbol.asyncIterator, {
+defineStreamProperty(ReadableStream, "from", { enumerable: true });
+defineStreamProperty(ReadableStream.prototype, streamAsyncIterator, {
 	value: ReadableStream.prototype.values,
 	writable: true,
 	enumerable: false,
@@ -2505,7 +2507,7 @@ Object.defineProperty(ReadableStream.prototype, Symbol.asyncIterator, {
 	const keys = [kIsReadable, kIsErrored, kIsDisturbed];
 	for (let i = 0; i < keys.length; i++) {
 		setName(stateGetters[i], "get ");
-		Object.defineProperty(ReadableStream.prototype, keys[i], { get: stateGetters[i], enumerable: false, configurable: true });
+		defineStreamProperty(ReadableStream.prototype, keys[i], { get: stateGetters[i], enumerable: false, configurable: true });
 	}
 }
 webidl(ReadableStreamDefaultReader, "ReadableStreamDefaultReader", ["closed", "cancel", "read", "readMany", "releaseLock"]);

@@ -378,8 +378,11 @@ impl Rt {
     /// Fills the interned-name table; runs as soon as `str` works.
     fn intern_names(&mut self) -> PyResult<()> {
         for &name in Name::ALL {
-            self.shared.get_mut().names[name as usize] =
-                intern::intern_static(self, name.as_str())?;
+            let value = intern::intern_static(self, name.as_str())?;
+            if let Some(&slot) = crate::Slot::ALL.get(name as usize) {
+                Gc::<string::Str>::exact(value).expect("interned name").mark_slot(slot);
+            }
+            self.shared.get_mut().names[name as usize] = value;
         }
         Ok(())
     }

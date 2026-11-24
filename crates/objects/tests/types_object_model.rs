@@ -247,6 +247,9 @@ fn builtin_types_are_ready_with_slots_and_flags() {
     let rt = &mut *runtime;
     let object = rt.ty(BuiltinType::Object);
     let ty = rt.ty(BuiltinType::Type);
+    for &slot in Slot::ALL {
+        assert_eq!(objects::slots::slot_named(rt.name(slot.name())), Some(slot));
+    }
     assert!(object.slot(Slot::GetAttribute).is_some());
     assert_ne!(object.slot(Slot::GetAttribute), ty.slot(Slot::GetAttribute));
     assert!(!object.has_flags(TypeFlags::CUSTOM_GETATTRIBUTE));

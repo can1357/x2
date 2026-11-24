@@ -279,88 +279,26 @@ pub fn new_native_function(rt: &mut Rt, def: &'static MethodDef, self_: Value) -
 
 /// The dunders CPython implements as slot wrappers (`wrapper_descriptor`); every other
 /// method is a `method_descriptor`.
-const WRAPPER_NAMES: &[&str] = &[
-    "__getattribute__",
-    "__getattr__",
-    "__setattr__",
-    "__delattr__",
-    "__repr__",
-    "__hash__",
-    "__call__",
-    "__str__",
-    "__lt__",
-    "__le__",
-    "__eq__",
-    "__ne__",
-    "__gt__",
-    "__ge__",
-    "__iter__",
-    "__next__",
-    "__get__",
-    "__set__",
-    "__delete__",
-    "__init__",
-    "__del__",
-    "__await__",
-    "__aiter__",
-    "__anext__",
-    "__add__",
-    "__radd__",
-    "__sub__",
-    "__rsub__",
-    "__mul__",
-    "__rmul__",
-    "__mod__",
-    "__rmod__",
-    "__divmod__",
-    "__rdivmod__",
-    "__pow__",
-    "__rpow__",
-    "__neg__",
-    "__pos__",
-    "__abs__",
-    "__bool__",
-    "__invert__",
-    "__lshift__",
-    "__rlshift__",
-    "__rshift__",
-    "__rrshift__",
-    "__and__",
-    "__rand__",
-    "__xor__",
-    "__rxor__",
-    "__or__",
-    "__ror__",
-    "__int__",
-    "__float__",
-    "__iadd__",
-    "__isub__",
-    "__imul__",
-    "__imod__",
-    "__ipow__",
-    "__ilshift__",
-    "__irshift__",
-    "__iand__",
-    "__ixor__",
-    "__ior__",
-    "__floordiv__",
-    "__rfloordiv__",
-    "__truediv__",
-    "__rtruediv__",
-    "__ifloordiv__",
-    "__itruediv__",
-    "__index__",
-    "__matmul__",
-    "__rmatmul__",
-    "__imatmul__",
-    "__len__",
-    "__getitem__",
-    "__setitem__",
-    "__delitem__",
-    "__contains__",
-    "__buffer__",
-    "__release_buffer__",
-];
+fn wrapper_name(name: &str) -> bool {
+    matches!(name,
+        "__getattribute__" | "__getattr__" | "__setattr__" | "__delattr__" | "__repr__"
+        | "__hash__" | "__call__" | "__str__" | "__lt__" | "__le__"
+        | "__eq__" | "__ne__" | "__gt__" | "__ge__" | "__iter__"
+        | "__next__" | "__get__" | "__set__" | "__delete__" | "__init__"
+        | "__del__" | "__await__" | "__aiter__" | "__anext__" | "__add__"
+        | "__radd__" | "__sub__" | "__rsub__" | "__mul__" | "__rmul__"
+        | "__mod__" | "__rmod__" | "__divmod__" | "__rdivmod__" | "__pow__"
+        | "__rpow__" | "__neg__" | "__pos__" | "__abs__" | "__bool__"
+        | "__invert__" | "__lshift__" | "__rlshift__" | "__rshift__" | "__rrshift__"
+        | "__and__" | "__rand__" | "__xor__" | "__rxor__" | "__or__"
+        | "__ror__" | "__int__" | "__float__" | "__iadd__" | "__isub__"
+        | "__imul__" | "__imod__" | "__ipow__" | "__ilshift__" | "__irshift__"
+        | "__iand__" | "__ixor__" | "__ior__" | "__floordiv__" | "__rfloordiv__"
+        | "__truediv__" | "__rtruediv__" | "__ifloordiv__" | "__itruediv__" | "__index__"
+        | "__matmul__" | "__rmatmul__" | "__imatmul__" | "__len__" | "__getitem__"
+        | "__setitem__" | "__delitem__" | "__contains__" | "__buffer__" | "__release_buffer__"
+    )
+}
 
 /// The trailing field of a `staticmethod` or `classmethod` instance that holds its callable.
 ///
@@ -390,7 +328,7 @@ pub fn wrapped_callable(rt: &Rt, value: Value) -> Option<Value> {
 pub fn from_method_def(rt: &mut Rt, owner: Gc<Type>, def: &'static MethodDef) -> PyResult<Value> {
     match def.kind {
         MethodKind::Method(_) => {
-            let kind = if WRAPPER_NAMES.contains(&def.name) && !def.method_descriptor {
+            let kind = if !def.method_descriptor && wrapper_name(def.name) {
                 BuiltinType::WrapperDescriptor
             } else {
                 BuiltinType::MethodDescriptor

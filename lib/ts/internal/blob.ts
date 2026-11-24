@@ -12,6 +12,7 @@
 
 import { registerHostCloner } from "internal:clone";
 import { codedError } from "internal:errors";
+import * as natives from "internal:modules";
 import { canonicalMimeType, isCanonicalMimeType, isKnownMimeType } from "internal:mime-types";
 import {
 	type Dynamic,
@@ -25,13 +26,7 @@ import {
 	utf8,
 	viewBytes,
 } from "internal:webstreams/util";
-import {
-	type DefaultControllerInternal,
-	type ReadableStreamInternal,
-	createReadableStream,
-	defaultControllerClose,
-	defaultControllerEnqueue,
-} from "internal:webstreams/readable";
+import type * as Readable from "internal:webstreams/readable";
 
 // ---------------------------------------------------------------------------------------
 // Stores.
@@ -49,7 +44,7 @@ export interface BlobStore {
 	readSync(offset: number, length: number): Uint8Array | null;
 	/** The bytes `[offset, offset + length)`. */
 	read(offset: number, length: number): Promise<Uint8Array>;
-	stream?(offset: number, length: number): ReadableStreamInternal;
+	stream?(offset: number, length: number): Readable.ReadableStreamInternal;
 	/** BunFile operations; absent on a bytes store. */
 	exists?(): Promise<boolean>;
 	stat?(): Dynamic;
@@ -285,11 +280,17 @@ export function renamedBlob(blob: BlobInternal, name: string | undefined): Blob 
 	return new Blob(CREATE, copy);
 }
 
+let streamSupport: typeof Readable | undefined;
+
 /** A stream over the blob's contents: one `Uint8Array` chunk (a default stream, as in Bun). */
-export function blobStream(blob: BlobInternal): ReadableStreamInternal {
+export function blobStream(blob: BlobInternal): Readable.ReadableStreamInternal {
 	const part = blob.parts.length === 1 ? blob.parts[0] : undefined;
 	if (part?.store.stream !== undefined) return part.store.stream(part.offset, part.length);
-	let stream!: ReadableStreamInternal;
+	// `node:buffer` re-exports Blob even in programs that never create a stream.
+	// Resolve the stream implementation only when a store needs the default stream.
+	const { createReadableStream, defaultControllerClose, defaultControllerEnqueue } =
+		streamSupport ??= natives.builtin("internal:webstreams/readable");
+	let stream!: Readable.ReadableStreamInternal;
 	let started = false;
 	stream = createReadableStream(
 		() => undefined,
@@ -297,7 +298,7 @@ export function blobStream(blob: BlobInternal): ReadableStreamInternal {
 			if (started) return Promise.resolve(undefined);
 			started = true;
 			return blobBytes(blob).then((bytes) => {
-				const controller = stream.controller as DefaultControllerInternal;
+				const controller = stream.controller as Readable.DefaultControllerInternal;
 				if (bytes.length > 0) defaultControllerEnqueue(controller, bytes.slice());
 				defaultControllerClose(controller);
 			});

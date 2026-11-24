@@ -42,6 +42,19 @@ pub enum Change {
     Hierarchy,
 }
 
+#[inline]
+fn namespace_slot(key: Gc<Str>) -> Option<Slot> {
+    if crate::string::is_interned(key) {
+        return key.interned_slot();
+    }
+    // type(name, bases, mapping) can supply fresh dunder strings.
+    let bytes = key.narrow()?;
+    if !bytes.starts_with(b"__") {
+        return None;
+    }
+    Slot::from_dunder(core::str::from_utf8(bytes).ok()?)
+}
+
 /// Recomputes every slot of `ty` from its MRO and the flags derived from them.
 pub fn refresh(rt: &Rt, ty: Gc<Type>) {
     let mut table = [Value::MISSING; Slot::COUNT];
@@ -54,10 +67,7 @@ pub fn refresh(rt: &Rt, ty: Gc<Type>) {
             let mut cursor = 0;
             while let Some((key, value)) = dict::next_item(namespace, &mut cursor) {
                 if let Some(key) = Gc::<Str>::exact(key)
-                    && let Some(bytes) = key.narrow()
-                    && bytes.starts_with(b"__")
-                    && let Ok(text) = core::str::from_utf8(bytes)
-                    && let Some(slot) = Slot::from_dunder(text)
+                    && let Some(slot) = namespace_slot(key)
                     && table[slot as usize].is_missing()
                 {
                     table[slot as usize] = value;
@@ -152,11 +162,8 @@ pub fn derive_flags(rt: &Rt, ty: Gc<Type>) {
 }
 
 /// The slot whose dunder is the interned string `name`, if any.
-pub fn slot_named(rt: &Rt, name: Value) -> Option<Slot> {
-    Slot::ALL
-        .iter()
-        .copied()
-        .find(|&slot| rt.name(slot.name()) == name)
+pub fn slot_named(name: Value) -> Option<Slot> {
+    Gc::<Str>::exact(name)?.interned_slot()
 }
 
 /// Records that `ty` changed: assigns fresh versions to `ty` and all its subclasses,

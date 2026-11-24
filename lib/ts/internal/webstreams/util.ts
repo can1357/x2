@@ -36,6 +36,27 @@ export function deferred<T>(): Deferred<T> {
 	return record;
 }
 
+// Blob loads this module during realm bootstrap. Stream constructors may be installed
+// later, after guest code has replaced globals, static methods or descriptor fields.
+const defineOwn = Object.defineProperty;
+const getOwn = Object.getOwnPropertyDescriptor;
+const setPrototype = Object.setPrototypeOf;
+export const streamSymbol = Symbol;
+export const streamSymbolFor = Symbol.for;
+export const streamAsyncIterator = Symbol.asyncIterator;
+const streamTag = Symbol.toStringTag;
+export const createStreamObject = Object.create;
+export const asyncIteratorBase = (() => {
+	let proto = Object.getPrototypeOf((async function* () {})());
+	while (proto !== null && !Object.hasOwn(proto, streamAsyncIterator)) proto = Object.getPrototypeOf(proto);
+	return proto ?? Object.prototype;
+})();
+
+/** Install an internal descriptor without consulting guest properties on Object.prototype. */
+export function defineStreamProperty(target: object, key: PropertyKey, descriptor: PropertyDescriptor): void {
+	defineOwn(target, key, setPrototype(descriptor, null));
+}
+
 const noop = (): void => {};
 
 /** Marks `promise` as handled, so its rejection is not reported as unhandled. */
@@ -100,14 +121,15 @@ export function wrongReceiver(owner: string, method: string): TypeError {
  */
 export function webidl(target: Dynamic, tag: string | null, members: readonly string[], configurable = true): void {
 	const proto = target.prototype;
-	for (const key of members) {
-		const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+	for (let i = 0; i < members.length; i++) {
+		const key = members[i];
+		const descriptor = getOwn(proto, key);
 		if (descriptor === undefined) throw new Error(`webidl: ${tag}.${key} is not defined`);
 		descriptor.enumerable = true;
 		descriptor.configurable = configurable;
-		Object.defineProperty(proto, key, descriptor);
+		defineStreamProperty(proto, key, descriptor);
 	}
-	if (tag !== null) Object.defineProperty(proto, Symbol.toStringTag, { value: tag, writable: false, enumerable: false, configurable: true });
+	if (tag !== null) defineStreamProperty(proto, streamTag, { value: tag, writable: false, enumerable: false, configurable: true });
 }
 
 /**
@@ -127,12 +149,12 @@ export function redefineInOrder(proto: Dynamic, keys: readonly PropertyKey[], up
 
 /** Renames a function (a getter's `get name`, an aliased method). */
 export function setName(fn: Dynamic, name: string): void {
-	Object.defineProperty(fn, "name", { value: name, writable: false, enumerable: false, configurable: true });
+	defineStreamProperty(fn, "name", { value: name, writable: false, enumerable: false, configurable: true });
 }
 
 /** Sets a function's `length`, for WebIDL operations whose optional arguments TS cannot express. */
 export function setLength(fn: Dynamic, length: number): void {
-	Object.defineProperty(fn, "length", { value: length, writable: false, enumerable: false, configurable: true });
+	defineStreamProperty(fn, "length", { value: length, writable: false, enumerable: false, configurable: true });
 }
 
 // ---------------------------------------------------------------------------------------
@@ -319,10 +341,10 @@ export function defineInspect(target: Dynamic, describe: (self: Dynamic) => Reco
 	][0];
 	setName(inspectMethod, "anonymous");
 	setLength(inspectMethod, 2);
-	Object.defineProperty(proto, kInspect, { value: inspectMethod, writable: true, enumerable: false, configurable: true });
-	const tag = Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag);
+	defineStreamProperty(proto, kInspect, { value: inspectMethod, writable: true, enumerable: false, configurable: true });
+	const tag = getOwn(proto, streamTag);
 	if (tag !== undefined) {
-		delete proto[Symbol.toStringTag];
-		Object.defineProperty(proto, Symbol.toStringTag, tag);
+		delete proto[streamTag];
+		defineStreamProperty(proto, streamTag, tag);
 	}
 }

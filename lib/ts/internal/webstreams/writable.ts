@@ -9,6 +9,7 @@ import {
 	SizedQueue,
 	deferred,
 	defineInspect,
+	streamSymbol,
 	illegalConstructor,
 	invalidState,
 	invalidThis,
@@ -21,10 +22,10 @@ import {
 } from "internal:webstreams/util";
 import { extractHighWaterMark, extractSizeAlgorithm, type SizeAlgorithm } from "internal:webstreams/strategies";
 
-const CREATE = Symbol("create");
+const CREATE = streamSymbol("create");
 
 /** The close sentinel queued behind the chunks (`close()`'s "close" record). */
-const CLOSE_SENTINEL = Symbol("close");
+const CLOSE_SENTINEL = streamSymbol("close");
 
 type PendingAbort = {
 	promise: Deferred<undefined>;

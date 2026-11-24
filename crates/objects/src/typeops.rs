@@ -208,9 +208,10 @@ fn ready_static(
     // A native core type's namespace `__doc__` is CPython's (without the signature header).
     let doc = native_type_doc(ty).map_or(doc, |native| native.doc);
     ty.bases.set(rt, ty, bases);
-    let namespace_value = dict::new(rt)?;
-    ty.dict.set(rt, ty, namespace_value);
-    let ns = namespace(ty);
+    // Native type namespaces are known up front. Reserve their exact-string table
+    // before installing descriptors so a large type need not rebuild at each threshold.
+    let ns = dict::with_capacity(rt, methods.len() + 1)?;
+    ty.dict.set(rt, ty, ns.value(rt));
     for def in methods {
         let key = intern::intern_static(rt, def.name)?;
         let value = descr::from_method_def(rt, ty, def)?;
@@ -813,7 +814,7 @@ pub fn type_setattr(rt: &mut Rt, ty: Gc<Type>, name: Value, value: Option<Value>
         }
         dict::delitem(rt, ns, interned)?;
     }
-    let change = slots::slot_named(rt, interned).map_or(Change::Attribute, Change::Slot);
+    let change = slots::slot_named(interned).map_or(Change::Attribute, Change::Slot);
     if matches!(change, Change::Slot(_)) {
         // An assigned dunder installs a Python-level slot, as CPython's `update_slot`.
         ty.c_number_absent.set(0);

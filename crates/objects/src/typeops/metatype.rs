@@ -649,19 +649,10 @@ pub fn text_signature<'a>(name: &str, doc: &'a str) -> Option<&'a str> {
     if !rest.starts_with('(') {
         return None;
     }
-    const END: &str = ")\n--\n\n";
-    let mut offset = 0;
-    while offset < rest.len() {
-        let tail = &rest[offset..];
-        if tail.starts_with(END) {
-            return Some(&rest[..=offset]);
-        }
-        if tail.starts_with("\n\n") {
-            return None;
-        }
-        offset += tail.chars().next().map_or(1, char::len_utf8);
-    }
-    None
+    // The signature must end before the first paragraph break. The delimiter
+    // ends in that same break, so don't test both prefixes at every code point.
+    let header = rest.split_once("\n\n")?.0;
+    header.strip_suffix("\n--").filter(|signature| signature.ends_with(')'))
 }
 
 /// An internal docstring without its `name(signature)\n--\n\n` header, which only

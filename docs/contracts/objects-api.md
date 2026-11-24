@@ -417,8 +417,10 @@ ANext InstanceCheck SubclassCheck`. `slot.dunder()` gives the spelling and
 A slot holds **what an MRO lookup of the dunder finds**: the class attribute itself (function,
 method descriptor, staticmethod, `None`, any object), or `MISSING`. WP5 refreshes the table
 whenever a type or one of its bases changes. A full refresh walks the MRO once and collects
-present dunders from exact-string namespaces in MRO order; general dictionaries use the
-regular string-key probe. A per-slot update still looks up that slot's name, and both paths
+present dunders from exact-string namespaces in MRO order. The canonical interned dunders
+carry their slot number in the high byte of `str.state` (one-based, zero for other strings);
+fresh non-interned keys are matched by spelling, and general dictionaries use the regular
+string-key probe. A per-slot update still looks up that slot's name, and both paths
 apply the solid-base rule for an inherited builtin `__new__`. Shared code calls slots through
 `call::call_method_value`, which binds like attribute access (§8).
 

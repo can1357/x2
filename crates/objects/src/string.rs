@@ -48,6 +48,10 @@ const JSON_PLAIN: u32 = 256;
 // because a string containing no cased characters satisfies both conditions.
 const LOWER_UNCHANGED: u32 = 512;
 const UPPER_UNCHANGED: u32 = 1024;
+// The high byte is slot index + 1 on the canonical interned special-method names.
+// Zero on every other string (including a non-interned copy of a dunder).
+const SLOT_SHIFT: u32 = 24;
+const _: () = assert!(crate::Slot::COUNT <= u8::MAX as usize);
 
 /// The immutable `str` family, followed by inline units or an append-buffer prefix.
 #[repr(C)]
@@ -125,6 +129,18 @@ impl Str {
                 _ => *self.payload().cast::<u32>().add(index),
             }
         }
+    }
+
+    pub(crate) fn mark_slot(&self, slot: crate::Slot) {
+        debug_assert_ne!(self.state.get() & INTERNED, 0);
+        self.state.set(self.state.get() | ((slot as u32 + 1) << SLOT_SHIFT));
+    }
+
+    /// Slot identity is assigned only to the permanently rooted `Rt::name` strings.
+    #[inline]
+    pub(crate) fn interned_slot(&self) -> Option<crate::Slot> {
+        let id = (self.state.get() >> SLOT_SHIFT).wrapping_sub(1);
+        crate::Slot::ALL.get(id as usize).copied()
     }
 
     /// Borrows the payload when it consists of one-byte code units.
