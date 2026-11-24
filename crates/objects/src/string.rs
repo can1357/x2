@@ -1106,7 +1106,27 @@ fn narrow_with(
     maximum: u32,
     fill: impl FnOnce(&mut [MaybeUninit<u8>]),
 ) -> PyResult<Value> {
-    debug_assert!(maximum <= 255);
+    // SAFETY: the internal case-conversion kernels initialize every unit and know the
+    // character range of their output.
+    unsafe {
+        from_latin1_fill(rt, length, |output| {
+            fill(output);
+            maximum < 128
+        })
+    }
+}
+
+/// Build an exact Latin-1 string in one allocation, determining its ASCII flag while
+/// writing. Empty and one-character strings reuse their shared singletons.
+///
+/// # Safety
+/// `fill` must initialize every unit and return whether all the bytes it wrote are ASCII.
+#[inline]
+pub unsafe fn from_latin1_fill(
+    rt: &mut Rt,
+    length: usize,
+    fill: impl FnOnce(&mut [MaybeUninit<u8>]) -> bool,
+) -> PyResult<Value> {
     if length <= 1 {
         let mut unit = [MaybeUninit::new(0)];
         fill(&mut unit[..length]);
@@ -1117,17 +1137,20 @@ fn narrow_with(
         let cp = u32::from(unsafe { unit[0].assume_init() });
         return from_known(rt, &[cp], cp);
     }
-    let text = unfilled_allocation(rt, length, maximum)?;
+    let text = unfilled_allocation(rt, length, 255)?;
     // SAFETY: the fresh, unpublished width-1 payload holds `length` units before its
     // terminator, and this is its only view.
     let units = unsafe {
         slice::from_raw_parts_mut(text.payload().cast_mut().cast::<MaybeUninit<u8>>(), length)
     };
-    fill(units);
+    let ascii = fill(units);
+    if ascii {
+        text.state.set(1 | ASCII);
+    }
     debug_assert_eq!(
         // SAFETY: `fill` wrote every unit.
         unsafe { slice::from_raw_parts(text.payload(), length) }.is_ascii(),
-        maximum < 128
+        ascii
     );
     Ok(text.value(rt))
 }

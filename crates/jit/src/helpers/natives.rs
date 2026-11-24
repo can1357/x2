@@ -23,6 +23,10 @@ super::js_helpers!(natives;
     /// Map.get/has, Set.has and the size getters on a receiver table the trace guarded,
     /// probing the private SameValueZero table without callbacks.
     JS_TABLE_READ => ("js_table_read", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, Effects::LOAD),
+    /// Forgiving base64 decoding to an exact Latin-1 string, without ToString.
+    JS_ATOB => ("js_atob", atob, &[TH, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
+    /// Standard padded base64 of exact Latin-1 string storage, without ToString.
+    JS_BTOA => ("js_btoa", btoa, &[TH, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
     /// Map.set and Set.add on a guarded receiver table.
     JS_TABLE_STORE => ("js_table_store", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_DICT)),
@@ -63,6 +67,21 @@ unsafe extern "C" fn fixed(
     // SAFETY: the running trace owns `th`; it emitted a valid `JsLeaf`.
     let rt = unsafe { runtime(th) };
     to_abi(leaf.run(rt, receiver, a0, a1))
+}
+
+/// # Safety
+/// The calling trace has published its state and guarded a one-byte exact string.
+unsafe extern "C" fn atob(th: *mut Thread, text: Gc<objects::string::Str>) -> u64 {
+    // SAFETY: the running trace owns the thread; try_atob_string roots its input.
+    let result = vm::js_runtime::try_atob_string(unsafe { runtime(th) }, text);
+    to_abi(result.map(|decoded| decoded.unwrap_or(Value::UNBOUND)))
+}
+
+/// # Safety
+/// As [`atob`].
+unsafe extern "C" fn btoa(th: *mut Thread, text: Gc<objects::string::Str>) -> u64 {
+    // SAFETY: the running trace owns the thread; btoa_string roots its input.
+    to_abi(vm::js_runtime::btoa_string(unsafe { runtime(th) }, text))
 }
 
 /// A collection leaf on its receiver's table.

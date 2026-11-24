@@ -45,7 +45,7 @@ mod shared;
 mod tests;
 mod typed_array;
 
-pub(super) use codecs::{base64_encode, forgiving_base64_decode};
+pub(super) use codecs::{base64_text, forgiving_base64_text};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) use codecs::utf8_of;
 

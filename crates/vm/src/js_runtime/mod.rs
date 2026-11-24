@@ -132,6 +132,7 @@ pub(crate) use class_prototype::{getter_function, mark_class, ordinary_getter, s
 pub(crate) use ops_helpers::is_primitive;
 
 pub use trace_leaf::{JsLeaf, plain as js_leaf_primitive};
+pub use web::{btoa_string, try_atob_string};
 pub use control::{
     array_iterator_close_keys, binds_directly, control_quick, default_array_iteration,
     for_in_iterator, plain_for_in_source,

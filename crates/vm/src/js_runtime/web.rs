@@ -14,7 +14,7 @@
 //! Like every WebIDL interface, the class cannot be called without `new`: `__new__` refuses
 //! the exact class, which [`construct`] allocates for `new`.
 
-use abi::Value;
+use abi::{Value, rooted};
 use objects::dict::{self, Dict};
 use objects::string::{self, Str};
 use objects::typeobj::Type;
@@ -23,11 +23,11 @@ use objects::{
     tuple, typeops,
 };
 
-use super::buffers::{base64_encode, forgiving_base64_decode};
+use super::buffers::{base64_text, forgiving_base64_text};
 use super::properties::Attributes;
 use super::{
     JS_ERROR_TYPE, arg, int_value, js_to_string, name, new_str, properties, put, registered,
-    str_is, symbols, type_error, type_namespace, type_rt, utf16_units, vm_of,
+    str_is, symbols, type_error, type_namespace, type_rt, vm_of,
 };
 use crate::registry::TypeKey;
 
@@ -84,7 +84,7 @@ static GLOBAL_FUNCTIONS: &[MethodDef] = &[
             max: NativeFn::VARARGS,
             f: btoa,
         },
-    ),
+    ).as_intrinsic(objects::Intrinsic::Btoa),
     MethodDef::method(
         "atob",
         NativeFn::Positional {
@@ -92,7 +92,7 @@ static GLOBAL_FUNCTIONS: &[MethodDef] = &[
             max: NativeFn::VARARGS,
             f: atob,
         },
-    ),
+    ).as_intrinsic(objects::Intrinsic::Atob),
 ];
 
 static DOM_EXCEPTION_METHODS: &[MethodDef] = &[
@@ -278,11 +278,15 @@ fn attribute_getter(key: Gc<Str>) -> Option<fn(&mut Rt, Value) -> PyResult<Value
 /// Allocation failures; `SystemError` when the runtime is not installed.
 pub(super) fn new_dom_exception(rt: &mut Rt, message: &str, error_name: &str) -> PyResult<Value> {
     let ty = registered(rt, &JS_DOM_EXCEPTION_TYPE)?;
-    let obj = allocate(rt, ty)?;
-    let message = new_str(rt, message)?;
-    let error_name = new_str(rt, error_name)?;
-    set_fields(rt, obj, message, error_name)?;
-    Ok(obj)
+    rooted(rt, 2, |rt, roots| {
+        let obj = allocate(rt, ty)?;
+        roots.set(0, obj);
+        let message = new_str(rt, message)?;
+        roots.set(1, message);
+        let error_name = new_str(rt, error_name)?;
+        set_fields(rt, obj, message, error_name)?;
+        Ok(obj)
+    })
 }
 
 /// Raises an `InvalidCharacterError` `DOMException`.
@@ -300,28 +304,49 @@ fn invalid_character(rt: &mut Rt, message: &str) -> objects::Raised {
 /// `btoa(data)`: the base64 of a string whose code units are all Latin-1.
 fn btoa(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = js_to_string(rt, arg(args, 0))?;
-    let text = Gc::<Str>::exact(text).expect("ToString returns a str");
-    let mut bytes = Vec::with_capacity(string::len(text));
-    for unit in utf16_units(text) {
-        let Ok(byte) = u8::try_from(unit) else {
-            return Err(invalid_character(rt, "Invalid character"));
-        };
-        bytes.push(byte);
-    }
-    new_str(rt, &base64_encode(&bytes, false))
+    btoa_string(rt, Gc::<Str>::exact(text).expect("ToString returns a str"))
+}
+
+/// `btoa` after ToString. A one-byte string is already the exact byte sequence required;
+/// rooting keeps its immutable payload (including append-buffer prefixes) live across
+/// allocation of the output.
+///
+/// # Errors
+/// Allocation failure, or `InvalidCharacterError` for a code unit above U+00FF.
+pub fn btoa_string(rt: &mut Rt, text: Gc<Str>) -> PyResult<Value> {
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, text.value(rt));
+        if let Some(bytes) = string::narrow_units(&text) {
+            return base64_text(rt, bytes);
+        }
+        // A wider backing (e.g. from the C API) need not contain a wide character.
+        // Astral code points also fail: both of their UTF-16 units exceed U+00FF.
+        let bytes: Result<Vec<_>, _> = string::code_points(text).map(u8::try_from).collect();
+        let bytes = bytes.map_err(|_| invalid_character(rt, "Invalid character"))?;
+        base64_text(rt, &bytes)
+    })
 }
 
 /// `atob(data)`: the Latin-1 string of the forgiving-base64 decoding of `data`.
 fn atob(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = js_to_string(rt, arg(args, 0))?;
     let text = Gc::<Str>::exact(text).expect("ToString returns a str");
-    match forgiving_base64_decode(text) {
-        Some(bytes) => string::from_latin1(rt, &bytes),
-        None => Err(invalid_character(
-            rt,
-            "The string to be decoded is not correctly encoded.",
-        )),
-    }
+    try_atob_string(rt, text)?.ok_or_else(|| invalid_character(
+        rt, "The string to be decoded is not correctly encoded.",
+    ))
+}
+
+/// `atob` after ToString, decoding validated digits directly into a Latin-1 string.
+/// Invalid input returns `None` without allocating: the interpreter constructs the
+/// `InvalidCharacterError` and a trace can exit before any observable effect.
+///
+/// # Errors
+/// Allocation failure.
+pub fn try_atob_string(rt: &mut Rt, text: Gc<Str>) -> PyResult<Option<Value>> {
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, text.value(rt));
+        forgiving_base64_text(rt, text)
+    })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -372,9 +397,13 @@ fn set_fields(rt: &mut Rt, this: Value, message: Value, error_name: Value) -> Py
     }
     instance::set_field(rt, this, NAME, error_name);
     instance::set_field(rt, this, MESSAGE, message);
-    let args = tuple::from_slice(rt, &[message])?;
-    let key = name(rt, "args")?;
-    attrs::generic_setattr(rt, this, key, Some(args))
+    rooted(rt, 2, |rt, roots| {
+        let args = tuple::from_slice(rt, &[message])?;
+        roots.set(0, args);
+        let key = name(rt, "args")?;
+        roots.set(1, key);
+        attrs::generic_setattr(rt, this, key, Some(args))
+    })
 }
 
 /// The field `index` of the `DOMException` `this`; a `TypeError` for any other receiver.

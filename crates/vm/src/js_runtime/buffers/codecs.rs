@@ -435,8 +435,29 @@ pub(in crate::js_runtime) fn base64_encode(bytes: &[u8], url: bool) -> String {
 
 /// Base64 of `bytes` in the standard or URL-safe alphabet, with or without `=` padding.
 fn encode_base64_alphabet(bytes: &[u8], url: bool, pad: bool) -> String {
-    let alphabet = if url { BASE64_URL } else { BASE64 };
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    encode_base64_to(bytes, url, pad, |byte| out.push(char::from(byte)));
+    out
+}
+
+/// Padded standard base64 straight into the result string, without a host string or copy.
+pub(in crate::js_runtime) fn base64_text(rt: &mut Rt, bytes: &[u8]) -> PyResult<Value> {
+    let len = bytes.len().div_ceil(3) * 4;
+    // SAFETY: every group emits four ASCII alphabet or padding bytes, including a partial
+    // final group. The input slice keeps its rooted, non-moving backing for the whole call.
+    unsafe {
+        string::from_latin1_fill(rt, len, |units| {
+            let mut slots = units.iter_mut();
+            encode_base64_to(bytes, false, true, |byte| {
+                slots.next().expect("base64 output size").write(byte);
+            });
+            true
+        })
+    }
+}
+
+fn encode_base64_to(bytes: &[u8], url: bool, pad: bool, mut emit: impl FnMut(u8)) {
+    let alphabet = if url { BASE64_URL } else { BASE64 };
     for chunk in bytes.chunks(3) {
         let group = (u32::from(chunk[0]) << 16)
             | (u32::from(chunk.get(1).copied().unwrap_or(0)) << 8)
@@ -444,13 +465,12 @@ fn encode_base64_alphabet(bytes: &[u8], url: bool, pad: bool) -> String {
         let digits = chunk.len() + 1;
         for position in 0..4 {
             if position < digits {
-                out.push(char::from(alphabet[((group >> (18 - 6 * position)) & 63) as usize]));
+                emit(alphabet[((group >> (18 - 6 * position)) & 63) as usize]);
             } else if pad {
-                out.push('=');
+                emit(b'=');
             }
         }
     }
-    out
 }
 
 /// The 6-bit value of a base64 digit of either alphabet.
@@ -468,26 +488,24 @@ fn sextet(point: u32, url_too: bool) -> Option<u32> {
     })
 }
 
-/// Appends the bytes of base64 digits; leftover bits of a partial group are dropped.
+/// Packs successive 6-bit digits into bytes, dropping leftover bits of a partial group.
+#[derive(Default)]
 struct Sextets {
-    out: Vec<u8>,
     accumulator: u32,
     bits: u32,
 }
 
 impl Sextets {
-    fn new(capacity: usize) -> Self {
-        Self { out: Vec::with_capacity(capacity), accumulator: 0, bits: 0 }
-    }
-
-    fn push(&mut self, value: u32) {
+    fn push(&mut self, value: u32) -> Option<u8> {
         self.accumulator = (self.accumulator << 6) | value;
         self.bits += 6;
         if self.bits >= 8 {
             self.bits -= 8;
-            self.out.push((self.accumulator >> self.bits) as u8);
+            let byte = (self.accumulator >> self.bits) as u8;
             self.accumulator &= (1 << self.bits) - 1;
+            return Some(byte);
         }
+        None
     }
 }
 
@@ -504,16 +522,17 @@ fn encode_base64(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// Node's lenient decoder: both alphabets, other characters skipped, `=` ends the data.
 fn decode_base64(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = text_arg(rt, args, 0)?;
-    let mut sextets = Sextets::new(string::len(text) / 4 * 3 + 3);
+    let mut out = Vec::with_capacity(string::len(text) / 4 * 3 + 3);
+    let mut sextets = Sextets::default();
     for point in string::code_points(text) {
         if point == u32::from(b'=') {
             break;
         }
-        if let Some(value) = sextet(point, true) {
-            sextets.push(value);
+        if let Some(byte) = sextet(point, true).and_then(|value| sextets.push(value)) {
+            out.push(byte);
         }
     }
-    uint8_from_vec(rt, sextets.out)
+    uint8_from_vec(rt, out)
 }
 
 /// WHATWG forgiving-base64 decode (`atob`): `null` when the input is invalid.
@@ -528,22 +547,68 @@ fn decode_base64_strict(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
 /// WHATWG forgiving-base64 decode: ASCII whitespace is skipped, up to two `=` may end a
 /// length divisible by 4, and leftover bits of a partial group are dropped; `None` when
 /// the input is invalid.
-pub(in crate::js_runtime) fn forgiving_base64_decode(text: Gc<Str>) -> Option<Vec<u8>> {
-    let mut digits: Vec<u32> = string::code_points(text)
-        .filter(|&point| !matches!(point, 0x09 | 0x0A | 0x0C | 0x0D | 0x20))
-        .collect();
-    if digits.len() % 4 == 0 {
-        let padding = digits.iter().rev().take(2).take_while(|&&point| point == u32::from(b'=')).count();
-        digits.truncate(digits.len() - padding);
+fn forgiving_base64_decode(text: Gc<Str>) -> Option<Vec<u8>> {
+    let length = forgiving_length(string::code_points(text))?;
+    let mut out = Vec::with_capacity(length);
+    decode_validated(string::code_points(text), |byte| out.push(byte));
+    Some(out)
+}
+
+/// Decode directly into exact-sized Latin-1 VM storage. Validate before allocating:
+/// an invalid input has no result allocation, even under allocation observation.
+pub(in crate::js_runtime) fn forgiving_base64_text(rt: &mut Rt, text: Gc<Str>) -> PyResult<Option<Value>> {
+    if let Some(input) = string::narrow_units(&text) {
+        decode_text(rt, || input.iter().copied().map(u32::from))
+    } else {
+        decode_text(rt, || string::code_points(text))
     }
-    if digits.len() % 4 == 1 {
+}
+
+fn decode_text<I: Iterator<Item = u32>>(rt: &mut Rt, points: impl Fn() -> I) -> PyResult<Option<Value>> {
+    let Some(length) = forgiving_length(points()) else { return Ok(None) };
+    // SAFETY: each run of four digits produces three bytes, and a final run of two or
+    // three produces one or two. `forgiving_length` counted exactly these same digits.
+    unsafe {
+        string::from_latin1_fill(rt, length, |units| {
+            let mut slots = units.iter_mut();
+            let mut high = 0;
+            decode_validated(points(), |byte| {
+                slots.next().expect("validated base64 length").write(byte);
+                high |= byte;
+            });
+            high < 128
+        })
+    }.map(Some)
+}
+
+/// Without whitespace, unpadded lengths 0, 2 and 3 (mod 4) are valid. Padding, if present,
+/// must exactly finish the last four-digit group.
+fn forgiving_length(input: impl Iterator<Item = u32>) -> Option<usize> {
+    let mut digits = 0;
+    let mut padding = 0;
+    for point in input {
+        match point {
+            0x09 | 0x0A | 0x0C | 0x0D | 0x20 => {}
+            0x3D if padding < 2 => padding += 1,
+            _ if padding == 0 && sextet(point, false).is_some() => digits += 1,
+            _ => return None,
+        }
+    }
+    let tail = digits % 4;
+    if tail == 1 || (padding != 0 && tail + padding != 4) {
         return None;
     }
-    let mut sextets = Sextets::new(digits.len() / 4 * 3 + 3);
-    for point in digits {
-        sextets.push(sextet(point, false)?);
+    Some(digits / 4 * 3 + tail.saturating_sub(1))
+}
+
+/// The caller already validated the alphabet and padding, so non-digits can be skipped.
+fn decode_validated(input: impl Iterator<Item = u32>, mut emit: impl FnMut(u8)) {
+    let mut sextets = Sextets::default();
+    for point in input {
+        if let Some(byte) = sextet(point, false).and_then(|value| sextets.push(value)) {
+            emit(byte);
+        }
     }
-    Some(sextets.out)
 }
 
 fn encode_hex(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
