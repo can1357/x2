@@ -6,8 +6,8 @@ Fetches the published results (https://programming-language-benchmarks.vercel.ap
 problems ``micro_plb`` pins, at the same first timing input, and measures x2's speedup over
 CPython twice:
 
-* harness: ``micro.py``'s warm-worker eval time against the pinned oracle. Startup and imports
-  are excluded, and multiprocessing programs count only the parent's CPU (marked ``†``).
+* harness: ``micro.py``'s warm-worker elapsed eval time against the pinned oracle. This includes
+  waits for child processes but excludes interpreter startup.
 * end to end: best wall time of fresh processes against a local CPython of the published minor
   version. Like PLB's own timing, this includes startup, imports, child processes and teardown.
 
@@ -233,7 +233,7 @@ def main() -> int:
     oracle_impl, x2 = bench.make_impls(f"oracle,{args.impl}", args.x2)
 
     try:
-        board = micro.measure_table([oracle_impl, x2], programs, runs, "cpu", args.timeout)
+        board = micro.measure_table([oracle_impl, x2], programs, runs, "wall", args.timeout)
         harness = {row.program.name: board.ratio(row, 1) for row in board.rows}
         failures = list(board.problems)
         print(f"\nend to end: best wall time of {runs} fresh processes, CPython {version.rsplit('.', 1)[0]} "
@@ -263,11 +263,10 @@ def main() -> int:
             notes.append(f"{problem}: PLB lists no CPython time, so nothing can be estimated")
         several = len(mine) > 1
         rough = scaled(pairs, harness)
-        forked = {pairs[program.name].code for program in mine if program.fork_workers and program.name in pairs}
         e2e = scaled(pairs, whole)
         rivals = {name: fastest(entries, engines) for name, engines in RIVALS.items()}
         rows.append([problem, cell([(entry.ms, entry.code) for entry in pairs.values() if entry.ms], several),
-                     cell(rough, several) + (" †" if rough and min(rough)[1] in forked else ""),
+                     cell(rough, several),
                      cell(e2e, several),
                      *(f"{ms(entry.ms or 0)} {entry.engine} {entry.code}" if entry else "–" for entry in rivals.values()),
                      verdict(min(e2e)[0] if e2e else None, rivals)])
@@ -275,8 +274,6 @@ def main() -> int:
     print("\n".join(render(header, rows)))
     print(f"\ntimes in ms at PLB's first input; PLB runs CPython {version}, this machine is "
           f"{platform.system()} {platform.machine()}. × = rival's PLB time ÷ x2's end-to-end estimate.")
-    if any(program.fork_workers for program in programs):
-        print("† harness ratio counts only the parent process's CPU; multiprocessing work is missing")
     for note in notes:
         print(f"note: {note}")
     for failure in failures:

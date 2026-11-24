@@ -58,7 +58,7 @@ cargo x micro --fast                   # one timed run per implementation instea
 cargo x micro --lang=js                # the JavaScript snippets, against node
 cargo x micro call closure --lang=py,js  # both languages, grouped: call.py, closure.py, call.js, closure.js
 cargo x micro call.js prog.ts          # a name with a suffix or a path picks its own language
-cargo x micro --plb --metric=wall --runs=1  # upstream Python suite
+cargo x micro --plb --runs=1  # upstream Python suite
 cargo x micro --plb --lang=js nbody    # upstream JavaScript suite (or problem), against node
 cargo x micro --plb nbody/2 json-serde      # selected upstream variant and problem
 ```
@@ -86,7 +86,7 @@ at a pinned revision, using the first timing input for each problem. A problem n
 its variants; `problem/variant` selects one. PLB's TypeScript programs target deno, so `--plb`
 has no `ts`. Sources and fixtures are prepared on demand under
 `target/corpus-cache/plb/` and reused offline. Multiprocessing programs use `fork` as in the
-published Linux run; use `--metric=wall` so the timing reflects child-process work.
+published Linux run. PLB defaults to wall time so those rows include waits for child processes.
 
 How it measures:
 
@@ -110,7 +110,8 @@ How it measures:
    eval speedup: a 2× speedup and a 0.5× slowdown cancel. It excludes failed or zero-time evals
    and the frontend row. Neither phase includes startup, source transfer or collecting results.
 
-Both phases use process CPU time (user + system) by default, or elapsed time with `--metric=wall`.
+Both phases use the same clock throughout a table: elapsed time for PLB, process CPU time
+(user + system) for local snippets. `--metric=wall` or `--metric=cpu` overrides the default.
 Clock readings still have finite resolution; very short snippets can need a larger loop to give a
 useful eval ratio. Status reports still cite `cargo x bench` lines from the history file.
 
@@ -129,8 +130,7 @@ table above (warm eval time against the oracle), and end to end, the best wall t
 fresh processes against a local CPython of PLB's minor version (`uv python install 3.13` when it is
 missing). Like PLB, the end-to-end time counts startup, imports, child processes and teardown.
 Each estimate is PLB's CPython time for the same program ÷ that speedup, best variant per problem;
-the verdict's `×` is the rival's published time ÷ the end-to-end estimate. `†` marks harness
-estimates from multiprocessing programs, whose harness time counts only the parent. The harness
+the verdict's `×` is the rival's published time ÷ the end-to-end estimate. The harness
 forks their workers. End to end, those programs need `fork` (fasta/5-m and knucleotide fail under
 3.15's forkserver default, in CPython 3.15 too): CPython 3.13 forks by default on Linux, x2 runs
 with `X2_MP_START_METHOD=fork` as its PLB entry would (ADR 0169), and on macOS, whose default

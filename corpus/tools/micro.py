@@ -31,8 +31,9 @@ in memory: no file read, no code cache, and under node a text V8's compilation c
 so every sample parses afresh, inner functions lazily as V8 does) and execution separately;
 node's execution lasts until its event loop drains. Each program row shows its best execution
 time. The ``frontend`` row sums the best compilation times across programs; its multiplier compares
-those totals. The geometric mean compares execution alone. Both phases default to process CPU time;
-``--metric wall`` uses elapsed time. Neither clock includes interpreter startup or worker IPC.
+those totals. The geometric mean compares execution alone. Both phases use elapsed time for
+``--plb`` (including waits for child processes), otherwise process CPU time, unless overridden
+by ``--metric``. Neither clock includes interpreter startup or worker IPC.
 
 Every sample must succeed and print exactly the checking oracle's stdout. Workers persist across
 programs, so imports may already be warm. PLB's HTTP server runs in a forked child each time
@@ -689,8 +690,8 @@ def main() -> int:
     rounds.add_argument("--runs", type=int, default=7, help="timed runs per implementation (best is kept)")
     rounds.add_argument("--fast", action="store_true",
                         help="one timed run after the check, as --runs=1: quicker, less precise")
-    parser.add_argument("--metric", choices=("cpu", "wall"), default="cpu",
-                        help="cpu: worker process CPU time (default); wall: elapsed time")
+    parser.add_argument("--metric", choices=("cpu", "wall"),
+                        help="wall: elapsed time (default for --plb); cpu: worker process CPU time (default otherwise)")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds allowed per run")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -700,7 +701,8 @@ def main() -> int:
     if not impls[0].is_oracle or impls[-1].is_oracle:
         oracle.die("--impls needs the oracle and at least one x2 implementation: multipliers compare them")
     try:
-        board = measure_table(impls, programs, 1 if args.fast else args.runs, args.metric, args.timeout)
+        metric = args.metric or ("wall" if args.plb else "cpu")
+        board = measure_table(impls, programs, 1 if args.fast else args.runs, metric, args.timeout)
     except KeyboardInterrupt:
         return 130
     for problem in board.problems:
