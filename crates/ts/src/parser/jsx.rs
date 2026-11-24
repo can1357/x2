@@ -460,15 +460,9 @@ impl<'a> Parser<'a> {
         let mut tag = if &*first == "this" {
             Expr::This(start)
         } else {
-            // A value read of the name, like any identifier: as an `Ident` token it keeps
-            // an `import A = N.B` alias it names from being elided.
-            let index = self.pos - 1;
-            let expr = ident_expr(first, start);
-            if self.is_typescript() {
-                self.tokens[index].kind = TokenKind::Ident(first);
-                self.value_refs.push(index);
-            }
-            expr
+            // JSX component names are value reads, including for TS import elision.
+            self.note_value_ref(self.pos - 1);
+            ident_expr(first, start)
         };
         while self.eat(&TokenKind::Dot) {
             let member_span = self.span();

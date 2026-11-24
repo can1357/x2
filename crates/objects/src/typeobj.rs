@@ -283,7 +283,7 @@ pub struct Type {
     /// class none of whose instances was allocated yet. Read it through
     /// [`Type::inline_capacity`] or `instance::capacity`.
     pub(crate) inline_capacity: Cell<u16>,
-    /// Computed instance fields declared directly by this JS class. Each may need a
+    /// Nonliteral computed instance fields declared directly by this JS class. Each may need a
     /// symbol key and value; inherited declarations contribute at allocation time.
     pub js_computed_fields: Cell<u8>,
     /// Nonzero type version at which JS prototype lookup verified the entire Python MRO

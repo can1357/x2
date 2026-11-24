@@ -26,6 +26,7 @@
 
 use std::cell::RefCell;
 use std::mem;
+use std::num::NonZeroU32;
 
 use abi::{Access, CmpFlags, Ins, Op, Operands, Role, SiteKind, Span as Window};
 
@@ -55,7 +56,7 @@ pub struct Region(usize);
 /// Exception regions taken off the active stack while a cleanup is emitted.
 #[must_use = "suspended regions must be resumed"]
 #[derive(Debug)]
-pub struct Suspended(Vec<u32>);
+pub struct Suspended(Vec<NonZeroU32>);
 
 /// Identity and frame shape of a finished unit, besides what the emitter collected.
 #[derive(Clone, Debug)]
@@ -108,7 +109,8 @@ struct Inst {
     x: u32,
     jump: JumpField,
     location: Location,
-    handler: Option<u32>,
+    // One-based so absence needs no extra word in every instruction.
+    handler: Option<NonZeroU32>,
     /// A statement's line marker ([`Emitter::line_nop`]), dropped at layout when redundant.
     line_marker: bool,
     /// The `return None` that falls off the end of a body ([`Emitter::implicit_return`]).
@@ -426,7 +428,7 @@ pub struct Emitter {
     insts: Vec<Inst>,
     labels: Vec<LabelState>,
     handlers: Vec<Handler>,
-    active: Vec<u32>,
+    active: Vec<NonZeroU32>,
     location: Location,
     last_target: u32,
     has_line_markers: bool,
@@ -975,9 +977,9 @@ impl Emitter {
             merge(&mut state.incoming, &edge);
         }
         self.extent = self.extent.max(exc.index() + 1);
-        let id = u32::try_from(self.handlers.len()).expect("fewer than 2**32 handlers");
         self.handlers.push(Handler { target, exc });
-        self.active.push(id);
+        let id = u32::try_from(self.handlers.len()).expect("fewer than 2**32 handlers");
+        self.active.push(NonZeroU32::new(id).expect("just pushed a handler"));
         Region(self.active.len())
     }
 
@@ -1374,7 +1376,7 @@ impl Emitter {
         }
         if !self.handlers.is_empty() {
             for id in self.insts.iter().filter_map(|inst| inst.handler) {
-                let target = self.handlers[id as usize].target;
+                let target = self.handlers[id.get() as usize - 1].target;
                 if let Some(entry) = self.labels[target.index()].at.and_then(|at| handlers.get_mut(at as usize)) {
                     *entry = true;
                 }
@@ -1416,7 +1418,7 @@ impl Emitter {
         }
         if !self.handlers.is_empty() {
             for handler in self.insts.iter().filter_map(|inst| inst.handler) {
-                let target = self.handlers[handler as usize].target;
+                let target = self.handlers[handler.get() as usize - 1].target;
                 if let Some(at) = self.labels[target.index()].at {
                     entered[at as usize] = true;
                 }
@@ -1715,13 +1717,12 @@ impl Emitter {
         let mut entries: Vec<ExceptionEntry> = Vec::new();
         let mut positions: Vec<PositionEntry> = Vec::with_capacity(self.insts.len());
         for (i, inst) in self.insts.iter().enumerate() {
-            let wide = if prelayout { layout.wide[i] } else { inst.needs_wide() };
             let start = u32::try_from(words.len()).expect("code object fits in 2**31 words");
             layout.pcs.push(start);
-            let [a, b, mut c] = inst.fields;
             let op = inst.op;
-            // A very large loop body can put the unpack block out of short-JMP reach.
-            // Keep the ordinary boxed-result path in that case: it can take a WIDE jump.
+            let wide = if prelayout { layout.wide[i] } else { inst.needs_wide() };
+            let [a, b, mut c] = inst.fields;
+            // A projected await followed by a WIDE jump takes the ordinary boxed path.
             if op == Op::YIELD && c == opflags::YIELD_JS_AWAIT_NEXT_ITEM
                 && if prelayout { layout.wide[i + 1] } else { self.insts[i + 1].needs_wide() }
             {
@@ -1756,7 +1757,7 @@ impl Emitter {
             let Some(handler) = inst.handler else {
                 continue;
             };
-            let handler = self.handlers[handler as usize];
+            let handler = self.handlers[handler.get() as usize - 1];
             let entry = ExceptionEntry {
                 start,
                 end: u32::try_from(words.len()).expect("code object fits in 2**31 words"),

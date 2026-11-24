@@ -1,31 +1,86 @@
 //! The per-unit constant pool and names table, both deduplicated by exact value.
 
+use std::borrow::Borrow;
+use std::hash::Hash;
+
 use frontend::hash::{IndexTable, hash_of};
 
 use crate::code::{CodeUnit, ConstIdx, Constant, NameIdx};
+
+/// Tiny functions need only a handful of names and constants. Probe those few
+/// indices directly, then promote to the ordinary hash index on the first miss
+/// that no longer fits. Code constants appended by `add_code` are not indexed.
+#[derive(Debug, Default)]
+struct PoolIndex {
+    small: [u32; 6],
+    used: usize,
+    table: IndexTable,
+}
+
+impl PoolIndex {
+    fn intern<T, Q>(&mut self, items: &[T], key: &Q) -> u32
+    where
+        T: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let stored = |i: u32| -> &Q { items[i as usize].borrow() };
+        if self.used <= self.small.len() {
+            for &i in &self.small[..self.used] {
+                if stored(i) == key {
+                    return i;
+                }
+            }
+            let next = u32::try_from(items.len()).expect("pool index fits u32");
+            if self.used < self.small.len() {
+                self.small[self.used] = next;
+                self.used += 1;
+                return next;
+            }
+            for &i in &self.small {
+                self.table.insert(hash_of(stored(i)), i);
+            }
+            self.used += 1;
+            self.table.insert(hash_of(key), next);
+            return next;
+        }
+        let hash = hash_of(key);
+        if let Some(i) = self.table.find(hash, |i| stored(i) == key) {
+            return i;
+        }
+        let next = u32::try_from(items.len()).expect("pool index fits u32");
+        self.table.insert(hash, next);
+        next
+    }
+
+    fn clear(&mut self, len: usize) {
+        if self.used > self.small.len() {
+            if len > 1024 {
+                self.table = IndexTable::default();
+            } else {
+                self.table.clear();
+            }
+        }
+        self.used = 0;
+    }
+}
 
 /// Constants of one code unit plus its nested code units.
 #[derive(Debug, Default)]
 pub struct ConstPool {
     items: Vec<Constant>,
     /// Positions in `items` of the constants [`ConstPool::add`] shares.
-    index: IndexTable,
+    index: PoolIndex,
     children: Vec<CodeUnit>,
 }
 
 impl ConstPool {
     /// The index of `constant`, adding it on first use. Equality is by kind and exact value.
     pub fn add(&mut self, constant: Constant) -> ConstIdx {
-        let hash = hash_of(&constant);
-        if let Some(at) = self
-            .index
-            .find(hash, |at| self.items[at as usize] == constant)
-        {
-            return ConstIdx::new(at);
+        let at = self.index.intern(&self.items, &constant);
+        if at as usize == self.items.len() {
+            self.items.push(constant);
         }
-        let index = self.push(constant);
-        self.index.insert(hash, index.index() as u32);
-        index
+        ConstIdx::new(at)
     }
 
     /// Adds a nested code unit; code units are never shared.
@@ -54,7 +109,7 @@ impl ConstPool {
 
     /// Hands the items and children to the finished unit, retaining only the hash index.
     pub fn take_parts(&mut self) -> (Vec<Constant>, Vec<CodeUnit>) {
-        recycle_index(&mut self.index, self.items.len());
+        self.index.clear(self.items.len());
         (
             std::mem::take(&mut self.items),
             std::mem::take(&mut self.children),
@@ -67,7 +122,7 @@ impl ConstPool {
 pub struct NamePool {
     names: Vec<Box<str>>,
     /// Positions in `names`.
-    index: IndexTable,
+    index: PoolIndex,
 }
 
 impl NamePool {
@@ -78,16 +133,10 @@ impl NamePool {
 
     /// The index of `name`, adding it on first use.
     pub fn intern(&mut self, name: &str) -> NameIdx {
-        let hash = hash_of(name);
-        if let Some(at) = self
-            .index
-            .find(hash, |at| *self.names[at as usize] == *name)
-        {
-            return NameIdx::new(at);
+        let at = self.index.intern(&self.names, name);
+        if at as usize == self.names.len() {
+            self.names.push(name.into());
         }
-        let at = u32::try_from(self.names.len()).expect("fewer than 2**32 names");
-        self.names.push(name.into());
-        self.index.insert(hash, at);
         NameIdx::new(at)
     }
 
@@ -98,16 +147,8 @@ impl NamePool {
 
     /// Hands the names to the finished unit, retaining only the hash index.
     pub fn take_names(&mut self) -> Vec<Box<str>> {
-        recycle_index(&mut self.index, self.names.len());
+        self.index.clear(self.names.len());
         std::mem::take(&mut self.names)
-    }
-}
-
-fn recycle_index(index: &mut IndexTable, len: usize) {
-    if len > 1024 {
-        *index = IndexTable::default();
-    } else {
-        index.clear();
     }
 }
 
@@ -167,6 +208,22 @@ mod tests {
         let lone = pool.add(Constant::Str(text.clone()));
         assert_eq!(pool.add(Constant::Str(text)), lone);
         assert_ne!(pool.add(Constant::str(PyStr::new("\u{fffd}"))), lone);
+    }
+
+    #[test]
+    fn short_and_long_names_survive_promotion_and_reuse() {
+        let mut names = NamePool::default();
+        let spellings = ["", "a", "a\0", "界", "p", "q", "ééééééééééé", "éééééééééééé"];
+        for _ in 0..2 {
+            for (index, name) in spellings.iter().enumerate() {
+                assert_eq!(names.intern(name).index(), index);
+            }
+            for (index, name) in spellings.iter().enumerate().rev() {
+                assert_eq!(names.intern(name).index(), index);
+            }
+            let owned = names.take_names();
+            assert!(owned.iter().zip(spellings).all(|(actual, expected)| &**actual == expected));
+        }
     }
 
     #[test]

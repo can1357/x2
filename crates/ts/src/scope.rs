@@ -328,6 +328,8 @@ pub struct ClassInfo {
     pub ctor: FuncId,
     /// The static initializer, when the class has static fields or blocks.
     pub static_init: Option<FuncId>,
+    /// Instance fields whose computed names are absent from `__static_attributes__`.
+    pub computed_fields: u8,
     /// The inner name binding, which holds the class once it is created.
     pub binding: BindingId,
     /// The private names the class declares (without `#`), each with the hidden binding
@@ -1163,6 +1165,16 @@ impl<'p> Analyzer<'p> {
     // ── module and functions ────────────────────────────────────────────────────
 
     fn module(&mut self, program: &Program<'p>) {
+        // The resolved references table is populated once and queried throughout
+        // lowering. Use a bounded source-size hint rather than repeatedly rehashing
+        // it; large comments, literals and synthetic JSX spans must remain cheap.
+        if let (Some(first), Some(last)) = (program.body.first(), program.body.last()) {
+            let bytes = last.span().end.saturating_sub(first.span().start) as usize;
+            self.t.refs.reserve((bytes / 24).min(1024));
+            let declarations = (bytes / 80).min(256);
+            self.t.bindings.reserve(declarations);
+            self.shadows.reserve(declarations);
+        }
         let module = self.new_func(FuncKind::Module, false, false);
         let export = if self.script {
             ExportTarget::None
@@ -1217,7 +1229,10 @@ impl<'p> Analyzer<'p> {
 
     fn params(&mut self, func: FuncId, params: &'p [Param<'p>]) {
         let mut patterns = Vec::new();
+        let mut has_initializers = false;
+        self.t.funcs[func].params.reserve(params.len() - usize::from(params.last().is_some_and(|p| p.is_rest)));
         for (index, param) in params.iter().enumerate() {
+            has_initializers |= param.default.is_some();
             let binding = if let Pattern::Ident(name, span) = &param.pat {
                 let binding = self.declare(name, BindKind::Param, false);
                 self.t.refs.insert(span.start, binding);
@@ -1233,6 +1248,9 @@ impl<'p> Analyzer<'p> {
             } else {
                 scope.params.push(binding);
             }
+        }
+        if patterns.is_empty() && !has_initializers {
+            return;
         }
         for pat in &patterns {
             visit_pattern_names(pat, &mut |name| {
@@ -1334,7 +1352,7 @@ impl<'p> Analyzer<'p> {
                 self.expr(key);
             }
         }
-        let ctor = self.constructor(members, derived, &private_fns);
+        let (ctor, computed_fields) = self.constructor(members, derived, &private_fns);
         for member in members.iter() {
             if let ClassMember::Method {
                 kind,
@@ -1423,6 +1441,7 @@ impl<'p> Analyzer<'p> {
                 body,
                 ctor,
                 static_init,
+                computed_fields,
                 binding: inner,
                 privates,
                 private_fns,
@@ -1525,7 +1544,7 @@ impl<'p> Analyzer<'p> {
         members: &'p [ClassMember<'p>],
         derived: bool,
         private_fns: &FastMap<u32, BindingId>,
-    ) -> FuncId {
+    ) -> (FuncId, u8) {
         let explicit = members.iter().find_map(|member| match member {
             ClassMember::Constructor { params, body, span } => Some((params, body, span)),
             _ => None,
@@ -1551,6 +1570,7 @@ impl<'p> Analyzer<'p> {
             }
         }
         let outer_fields = self.field_initializers.replace(func);
+        let mut computed_fields = 0u8;
         for member in members.iter() {
             if let ClassMember::Field {
                 key,
@@ -1568,7 +1588,9 @@ impl<'p> Analyzer<'p> {
                     PropKey::Num(value) => Some(attribute_name(&number_key(*value))),
                     PropKey::Computed(key) => {
                         self.expr(key);
-                        literal_attribute_name(key)
+                        let name = literal_attribute_name(key);
+                        if name.is_none() { computed_fields = computed_fields.saturating_add(1); }
+                        name
                     }
                 };
                 if let Some(name) = name {
@@ -1611,7 +1633,7 @@ impl<'p> Analyzer<'p> {
             None => {}
         }
         self.leave_func(saved);
-        func
+        (func, computed_fields)
     }
 
     /// Notes a `super(…)` call: one in an arrow of a derived constructor runs the instance

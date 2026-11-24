@@ -64,12 +64,17 @@ pub(crate) fn parse_source<'a>(
         Some(options) => {
             let lexed = crate::lexer::lex_jsx(source, dialect == Dialect::TypeScript, arena)?;
             let mut parser = Parser::new(lexed.tokens, arena, mode, dialect);
-            parser.jsx = Some(jsx::JsxState::new(
-                arena,
-                options.with_pragmas(&lexed.pragmas),
-                lexed.jsx_failures,
-                u32::try_from(source.len()).unwrap_or(u32::MAX),
-            ));
+            parser.jsx_enabled = true;
+            // Most .js files contain no JSX. They still obey JSX grammar at `<`,
+            // but need neither lowered imports nor copies of the factory names.
+            if lexed.has_element || !lexed.jsx_failures.is_empty() {
+                parser.jsx = Some(jsx::JsxState::new(
+                    arena,
+                    options.with_pragmas(&lexed.pragmas),
+                    lexed.jsx_failures,
+                    u32::try_from(source.len()).unwrap_or(u32::MAX),
+                ));
+            }
             parser
         }
     };
@@ -169,7 +174,9 @@ struct Parser<'a> {
     /// Whether a top-level statement started with `export`, even one erased as type-only
     /// ([`Program::has_export`]).
     has_export: bool,
-    /// How JSX lowers, in a JSX file.
+    /// JSX grammar is enabled even if the lexer encountered no element.
+    jsx_enabled: bool,
+    /// JSX elements to lower, or failed element starts to diagnose.
     jsx: Option<jsx::JsxState<'a>>,
     output_attributes: Option<Vec<Span>>,
 }
@@ -199,6 +206,7 @@ impl<'a> Parser<'a> {
             import_aliases: Vec::new(),
             has_export: false,
             output_attributes: None,
+            jsx_enabled: false,
             jsx: None,
         }
     }
@@ -657,6 +665,18 @@ mod tests {
         fails("a > > b;");
         let stmts = body(&arena, "let x: Array<Array<number>> = [];");
         assert!(matches!(var_init(&stmts[0]), Expr::Array(..)));
+    }
+
+    #[test]
+    fn primary_shortcuts_keep_cover_grammar_and_line_boundaries() {
+        let arena = ParseArena::new();
+        let stmts = body(&arena, "const f = async x => x; let a = f(x, x.y, x[y], x?.z); x\n++y;");
+        assert!(matches!(var_init(&stmts[0]), Expr::Arrow { is_async: true, .. }));
+        assert!(matches!(var_init(&stmts[1]), Expr::Call { args, .. } if args.len() == 4));
+        assert!(matches!(stmts[2], Stmt::Expr(Expr::Ident("x", _), _)));
+        assert!(matches!(stmts[3], Stmt::Expr(Expr::Update { prefix: true, .. }, _)));
+        fails("f({ a = 1 }, x);");
+        fails("function f() { return async function( ; }");
     }
 
     #[test]

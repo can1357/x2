@@ -54,6 +54,8 @@ pub fn lex<'a>(source: &'a str, arena: &'a Bump) -> Result<BumpVec<'a, Token<'a>
 pub struct Lexed<'a> {
     /// The tokens, ending with exactly one [`TokenKind::Eof`].
     pub tokens: BumpVec<'a, Token<'a>>,
+    /// Whether the final token stream includes a successfully lexed JSX element.
+    pub has_element: bool,
     /// For each `<` (by byte offset) where an expression could start that did not lex as
     /// a JSX element, why not.
     pub jsx_failures: HashMap<u32, CompileError>,
@@ -150,6 +152,7 @@ pub fn lex_jsx<'a>(source: &'a str, typescript: bool, arena: &'a Bump) -> Result
     match lexer.run() {
         Ok(()) => Ok(Lexed {
             tokens: lexer.tokens,
+            has_element: lexer.jsx_element_end.is_some(),
             jsx_failures: lexer.jsx_failures,
             pragmas: lexer.pragmas,
         }),
@@ -539,8 +542,7 @@ impl<'a> Lexer<'a> {
             // Normal tokens share a single dispatch and cursor load. Most token
             // boundaries have no trivia; do not enter the comment/Unicode scanner
             // or decode an ASCII character a second time.
-            let start = self.mark();
-            let kind = match byte {
+            match byte {
                 b' ' | b'\t' => {
                     let bytes = self.src.as_bytes();
                     let mut end = self.pos + 1;
@@ -566,36 +568,23 @@ impl<'a> Lexer<'a> {
                     self.skip_trivia()?;
                     continue;
                 }
-                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => self.ascii_identifier(start)?,
-                b'0'..=b'9' => self.scan_number(start)?,
-                b'\'' | b'"' => self.scan_string(char::from(byte), start)?,
-                b'(' | b')' | b'[' | b']' | b';' | b',' | b'.' | b'=' | b'+' | b'*'
-                | b'>' | b':' | b'?' | b'!' | b'~' | b'%' | b'&' | b'|' | b'^' | b'@'
-                    if byte != b'.' || !self.byte_at(1).is_ascii_digit() =>
-                {
-                    self.scan_punctuator(byte, start)?
-                }
-                _ => {
-                    let c = self.peek().expect("a byte at the cursor");
-                    if !byte.is_ascii() && (c.is_whitespace() || c == '\u{feff}') {
-                        self.skip_trivia()?;
-                    } else {
-                        self.scan_next(c, start)?;
-                    }
+                0x80..=0xff if self.peek().is_some_and(|c| c.is_whitespace() || c == '\u{feff}') => {
+                    self.skip_trivia()?;
                     continue;
                 }
-            };
-            self.push(kind, start);
+                _ => {}
+            }
+            self.scan_next(byte, self.mark())?;
         }
     }
 
-    /// Lexes the token starting with `c` at `start`, or the whole JSX element starting
-    /// there.
-    fn scan_next(&mut self, c: char, start: Mark) -> Result<(), CompileError> {
-        if c == '<' && self.jsx && self.regex_allowed() && !self.rest().starts_with("<!--") {
+    /// Lexes the token at `start`, or the whole JSX element starting there.
+    #[inline]
+    fn scan_next(&mut self, byte: u8, start: Mark) -> Result<(), CompileError> {
+        if byte == b'<' && self.jsx && self.regex_allowed() && !self.rest().starts_with("<!--") {
             return self.scan_jsx_or_less_than(start);
         }
-        let kind = self.scan_token(c, start)?;
+        let kind = self.scan_token(byte, start)?;
         self.push(kind, start);
         Ok(())
     }
@@ -786,40 +775,44 @@ impl<'a> Lexer<'a> {
 
     // ── Tokens ──────────────────────────────────────────────────────────────
 
-    fn scan_token(&mut self, c: char, start: Mark) -> Result<TokenKind<'a>, CompileError> {
-        match c {
-            '0'..='9' => self.scan_number(start),
-            '.' if self.byte_at(1).is_ascii_digit() => self.scan_number(start),
-            '"' | '\'' => self.scan_string(c, start),
-            '`' => self.scan_template(start, true),
-            '}' if self.brace_scopes.last() == Some(&BraceScope::Template(0)) => {
+    #[inline]
+    fn scan_token(&mut self, byte: u8, start: Mark) -> Result<TokenKind<'a>, CompileError> {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => self.ascii_identifier(start),
+            b'0'..=b'9' => self.scan_number(start),
+            b'.' if self.byte_at(1).is_ascii_digit() => self.scan_number(start),
+            b'"' | b'\'' => self.scan_string(char::from(byte), start),
+            b'`' => self.scan_template(start, true),
+            b'}' if self.brace_scopes.last() == Some(&BraceScope::Template(0)) => {
                 self.brace_scopes.pop();
                 self.scan_template(start, false)
             }
-            '#' => {
-                self.bump();
+            b'#' => {
+                self.bump_ascii(1);
                 if !self.peek().is_some_and(|c| is_id_start(c) || c == '\\') {
                     return Err(self.error("invalid character `#`", start));
                 }
                 let (name, _) = self.scan_identifier_name(start)?;
                 Ok(TokenKind::PrivateIdent(name))
             }
-            '\\' => self.scan_identifier(start),
-            c if is_id_start(c) => self.scan_identifier(start),
-            '/' if self.regex_allowed() => self.scan_regex(start),
-            '<' if self.rest().starts_with("<!--") => {
+            b'\\' => self.scan_identifier(start),
+            b'/' if self.regex_allowed() => self.scan_regex(start),
+            b'<' if self.rest().starts_with("<!--") => {
                 Err(self.error("HTML-like comments are not allowed", start))
             }
-            '-' if self.rest().starts_with("-->")
-                && (self.newline_before || self.tokens.is_empty()) =>
-            {
+            b'-' if (self.newline_before || self.tokens.is_empty()) && self.rest().starts_with("-->") => {
                 Err(self.error("HTML-like comments are not allowed", start))
             }
-            _ if c.is_ascii() => self.scan_punctuator(c as u8, start),
-            _ => {
-                self.bump();
-                Err(self.error(format!("unexpected character `{c}`"), start))
+            0x80..=0xff => {
+                let c = self.peek().expect("UTF-8 character at the cursor");
+                if is_id_start(c) {
+                    self.scan_identifier(start)
+                } else {
+                    self.bump();
+                    Err(self.error(format!("unexpected character `{c}`"), start))
+                }
             }
+            _ => self.scan_punctuator(byte, start),
         }
     }
 
@@ -1590,10 +1583,10 @@ impl<'a> Lexer<'a> {
         loop {
             self.skip_trivia()?;
             let start = self.mark();
-            let Some(c) = self.peek() else {
+            let Some(&byte) = self.src.as_bytes().get(self.pos) else {
                 return Err(self.error(UNEXPECTED_END, start));
             };
-            match self.scan_token(c, start)? {
+            match self.scan_token(byte, start)? {
                 TokenKind::Lt => depth += 1,
                 TokenKind::Shl => depth += 2,
                 TokenKind::Gt => {
@@ -1706,14 +1699,14 @@ impl<'a> Lexer<'a> {
         loop {
             self.skip_trivia()?;
             let start = self.mark();
-            match self.peek() {
+            match self.src.as_bytes().get(self.pos).copied() {
                 None => return Err(self.error(UNEXPECTED_END, start)),
-                Some('}') if self.brace_scopes.last() == Some(&BraceScope::JsxContainer(0)) => {
+                Some(b'}') if self.brace_scopes.last() == Some(&BraceScope::JsxContainer(0)) => {
                     self.brace_scopes.pop();
                     self.push_char(TokenKind::RBrace);
                     return Ok(());
                 }
-                Some(c) => self.scan_next(c, start)?,
+                Some(byte) => self.scan_next(byte, start)?,
             }
         }
     }

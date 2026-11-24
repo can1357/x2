@@ -154,7 +154,7 @@ impl<'a> Cx<'a> {
             matches!(member, ClassMember::Method { is_static: true, key, .. } if !matches!(key, PropKey::Private(_)))
         });
         let statics = has_statics.then(|| {
-            let statics = self.alloc();
+            let statics = self.regs().reserve(if info.computed_fields == 0 { 1 } else { 2 });
             self.e().abc(Op::BUILD_DICT, statics, statics, Count(0));
             statics
         });
@@ -257,29 +257,21 @@ impl<'a> Cx<'a> {
         let name = self.e().name("__init__");
         self.e().ad(Op::STORE_NAME, init, name);
         self.free_reg(init);
-        let computed = class.members.iter().filter(|member| matches!(
-            member,
-            ClassMember::Field { key: PropKey::Computed(_), is_static: false, .. }
-        )).count();
         // A body returns its statics, its computed-field count, or both. The common
         // cases need no wrapper and no JS-visible property holds VM metadata.
-        if computed != 0 {
-            let count = self.alloc();
-            self.load_int(count, computed as i64);
-            if let Some(statics) = statics {
-                let pair = self.regs().reserve(2);
-                self.e().ad(Op::MOVE, pair, statics);
-                self.e().ad(Op::MOVE, pair.offset(1), count);
-                self.e().abc(Op::BUILD_TUPLE, count, pair, Count(2));
-                self.regs().release_to(pair);
+        let computed = i64::from(info.computed_fields);
+        if let Some(statics) = statics {
+            if computed != 0 {
+                self.load_int(statics.offset(1), computed);
+                self.e().abc(Op::BUILD_TUPLE, statics, statics, Count(2));
             }
+            self.e().ad(Op::RETURN, statics, ());
+            self.regs().release_to(statics);
+        } else if computed != 0 {
+            let count = self.alloc();
+            self.load_int(count, computed);
             self.e().ad(Op::RETURN, count, ());
             self.free_reg(count);
-        } else if let Some(statics) = statics {
-            self.e().ad(Op::RETURN, statics, ());
-        }
-        if let Some(statics) = statics {
-            self.free_reg(statics);
         }
     }
 

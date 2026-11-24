@@ -703,7 +703,7 @@ impl<'a> Parser<'a> {
                 if let Some(error) = self.jsx_failure_here() {
                     return Err(error);
                 }
-                if self.jsx.is_some() {
+                if self.jsx_enabled {
                     return Err(self.unexpected());
                 }
                 // `<T>expr`: a type assertion, erased.

@@ -194,26 +194,79 @@ pub fn mutates_locals(expr: &Expr) -> bool {
 
 /// The value of a `BigInt` literal as an exact int (`0x`, `0o`, `0b` prefixes kept).
 fn bigint_constant(text: &str) -> Constant {
-    let lower = text.to_ascii_lowercase();
-    let (radix, digits) = match lower.get(..2) {
-        Some("0x") => (16, &lower[2..]),
-        Some("0o") => (8, &lower[2..]),
-        Some("0b") => (2, &lower[2..]),
-        _ => (10, &lower[..]),
+    let (radix, digits) = match text.get(..2) {
+        Some("0x" | "0X") => (16u32, &text[2..]),
+        Some("0o" | "0O") => (8, &text[2..]),
+        Some("0b" | "0B") => (2, &text[2..]),
+        _ => (10, text),
     };
-    let mut limbs: Vec<u32> = Vec::new();
-    for digit in digits.chars().filter_map(|c| c.to_digit(radix)) {
-        let mut carry = u64::from(digit);
-        for limb in &mut limbs {
-            let value = u64::from(*limb) * u64::from(radix) + carry;
-            *limb = value as u32;
-            carry = value >> 32;
-        }
-        if carry != 0 {
-            limbs.push(carry as u32);
-        }
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Constant::BigInt(Int::Small(0));
     }
-    Constant::BigInt(Int::from_limbs(&limbs))
+    if let Ok(value) = i64::from_str_radix(digits, radix) {
+        return Constant::BigInt(Int::Small(value));
+    }
+    // The lexer has already checked the digits and stripped any separators.
+    // Power-of-two bases pack directly into limbs from the low end; decimal
+    // needs only one long multiply-add for each group of nine digits.
+    let limbs = if radix.is_power_of_two() {
+        let width = radix.trailing_zeros();
+        let capacity = (digits.len() / 32) * width as usize + (digits.len() % 32 * width as usize).div_ceil(32);
+        let mut limbs = Vec::with_capacity(capacity);
+        let mut word = 0u64;
+        let mut bits = 0;
+        for byte in digits.bytes().rev() {
+            let digit = char::from(byte).to_digit(radix).expect("validated bigint digit");
+            word |= u64::from(digit) << bits;
+            bits += width;
+            if bits >= 32 {
+                limbs.push(word as u32);
+                word >>= 32;
+                bits -= 32;
+            }
+        }
+        if word != 0 {
+            limbs.push(word as u32);
+        }
+        limbs
+    } else {
+        let mut limbs = Vec::new();
+        for chunk in digits.as_bytes().chunks(9) {
+            let scale = 10u64.pow(chunk.len() as u32);
+            let mut carry = chunk.iter().fold(0u64, |n, &b| n * 10 + u64::from(b - b'0'));
+            for limb in &mut limbs {
+                let value = u64::from(*limb) * scale + carry;
+                *limb = value as u32;
+                carry = value >> 32;
+            }
+            if carry != 0 {
+                limbs.push(carry as u32);
+            }
+        }
+        limbs
+    };
+    Constant::BigInt(Int::Big { negative: false, magnitude: limbs.into_boxed_slice() })
+}
+
+#[cfg(test)]
+mod bigint_tests {
+    use super::{Constant, Int, bigint_constant};
+
+    #[test]
+    fn radices_agree_across_limb_and_signed_boundaries() {
+        let wide = Constant::BigInt(Int::Big { negative: false, magnitude: Box::new([1, 0, 1]) });
+        for text in ["18446744073709551617", "0X10000000000000001", "0o2000000000000000000001"] {
+            assert_eq!(bigint_constant(text), wide, "{text}");
+        }
+        assert_eq!(bigint_constant(&format!("0b1{}1", "0".repeat(63))), wide);
+        assert_eq!(bigint_constant("0x7FFFFFFFFFFFFFFF"), Constant::BigInt(Int::Small(i64::MAX)));
+        assert_eq!(bigint_constant("0X0000"), Constant::BigInt(Int::Small(0)));
+        assert_eq!(bigint_constant("9223372036854775808"), Constant::BigInt(Int::Big {
+            negative: false,
+            magnitude: Box::new([0, 1 << 31]),
+        }));
+    }
 }
 
 impl<'a> Cx<'a> {
@@ -309,22 +362,17 @@ impl<'a> Cx<'a> {
         reason = "one arm per syntax form keeps each construct's lowering in one place"
     )]
     pub(crate) fn expr_to(&mut self, expr: &'a Expr<'a>, dst: Reg) {
-        if let Some(constant) = self.constant_of(expr) {
-            match constant {
-                Constant::None => {
-                    self.e().ad(Op::LOAD_NONE, dst, ());
-                }
-                Constant::Bool(value) => {
-                    self.e().ad(Op::LOAD_BOOL, dst, Flags(u32::from(value)));
-                }
-                Constant::Int(Int::Small(value)) if i32::try_from(value).is_ok() => {
-                    self.load_int(dst, value);
-                }
-                constant => self.load_const(dst, constant),
-            }
-            return;
-        }
         match expr {
+            Expr::Null(_) => {
+                self.e().ad(Op::LOAD_NONE, dst, ());
+            }
+            Expr::Undefined(_) => self.load_undefined(dst),
+            Expr::Bool(value, _) => {
+                self.e().ad(Op::LOAD_BOOL, dst, Flags(u32::from(*value)));
+            }
+            Expr::Int(value, _) => self.load_int(dst, *value),
+            Expr::Float(value, _) => self.load_const(dst, Constant::float(*value)),
+            Expr::Str(value, _) => self.load_const(dst, Constant::Str(value.to_py_string())),
             Expr::BigInt(text, _) => self.load_const(dst, bigint_constant(text)),
             Expr::Regex { pattern, flags, .. } => {
                 let args = self.regs().reserve(2);
@@ -333,7 +381,13 @@ impl<'a> Cx<'a> {
                 self.call_with(Callee::Global("RegExp"), &[args, args.offset(1)], dst);
                 self.regs().release_to(args);
             }
-            Expr::Ident(name, span) => self.ident_to(name, *span, dst),
+            Expr::Ident(name, span) => {
+                if !self.t.module_constants.is_empty() && let Some(value) = self.constant_of(expr) {
+                    self.load_folded(dst, value);
+                } else {
+                    self.ident_to(name, *span, dst);
+                }
+            }
             Expr::This(_) => match self.t.this_of(self.func()) {
                 Some(binding) => self.load_binding_to(binding, dst),
                 None if self.commonjs => self.load_global(dst, "this"),
@@ -344,15 +398,11 @@ impl<'a> Cx<'a> {
                 self.load_undefined(dst);
             }
             Expr::Array(elems, _) => {
-                let items: Vec<Item<'a>> = elems
-                    .iter()
-                    .map(|elem| match elem {
-                        ArrayElem::Expr(expr) => Item::Expr(expr),
-                        ArrayElem::Spread(expr) => Item::Spread(expr),
-                        ArrayElem::Hole => Item::Hole,
-                    })
-                    .collect();
-                self.build_list(&items, dst);
+                self.build_list(elems.iter().map(|elem| match elem {
+                    ArrayElem::Expr(expr) => Item::Expr(expr),
+                    ArrayElem::Spread(expr) => Item::Spread(expr),
+                    ArrayElem::Hole => Item::Hole,
+                }), dst);
             }
             Expr::Object(props, _) => self.object_to(props, dst),
             Expr::Template {
@@ -364,7 +414,13 @@ impl<'a> Cx<'a> {
                 None => self.template_to(quasis, exprs, dst),
                 Some(tag) => self.tagged_template_to(tag, quasis, exprs, dst, *span),
             },
-            Expr::Unary { op, arg, span } => self.unary_to(*op, arg, dst, *span),
+            Expr::Unary { op, arg, span } => {
+                if *op == UnaryOp::Minus && let Some(value) = crate::scope::primitive_constant(expr) {
+                    self.load_folded(dst, value);
+                } else {
+                    self.unary_to(*op, arg, dst, *span);
+                }
+            }
             Expr::Update {
                 op, prefix, arg, ..
             } => self.update(*op, *prefix, arg, Some(dst)),
@@ -397,7 +453,13 @@ impl<'a> Cx<'a> {
                 prop,
                 optional,
                 span,
-            } => self.member_to(object, prop, *optional, dst, *span),
+            } => {
+                if !self.t.const_enums.is_empty() && let Some(value) = self.constant_of(expr) {
+                    self.load_folded(dst, value);
+                } else {
+                    self.member_to(object, prop, *optional, dst, *span);
+                }
+            }
             Expr::Call {
                 callee,
                 args,
@@ -478,12 +540,20 @@ impl<'a> Cx<'a> {
                 self.free(object);
                 self.free(name);
             }
-            Expr::Null(_)
-            | Expr::Undefined(_)
-            | Expr::Bool(..)
-            | Expr::Int(..)
-            | Expr::Float(..)
-            | Expr::Str(..) => unreachable!("literals are constants"),
+        }
+    }
+
+    /// Selects the same immediate forms for folded values as for source literals.
+    fn load_folded(&mut self, dst: Reg, value: Constant) {
+        match value {
+            Constant::None => {
+                self.e().ad(Op::LOAD_NONE, dst, ());
+            }
+            Constant::Bool(value) => {
+                self.e().ad(Op::LOAD_BOOL, dst, Flags(u32::from(value)));
+            }
+            Constant::Int(Int::Small(value)) if i32::try_from(value).is_ok() => self.load_int(dst, value),
+            value => self.load_const(dst, value),
         }
     }
 
@@ -1572,9 +1642,9 @@ impl<'a> Cx<'a> {
 
     /// Build the dense prefix in one register window. Elisions advance the length
     /// without creating a property; spreads use the JS iterator, not Python's list slots.
-    pub(crate) fn build_list(&mut self, items: &[Item<'a>], dst: Reg) {
+    fn build_list(&mut self, mut items: impl ExactSizeIterator<Item = Item<'a>> + Clone, dst: Reg) {
         let leading = items
-            .iter()
+            .clone()
             .take_while(|item| !matches!(item, Item::Spread(_) | Item::Hole))
             .count();
         // Do not publish a partially built literal into a user binding while a later
@@ -1585,14 +1655,14 @@ impl<'a> Cx<'a> {
             self.e().abc(Op::BUILD_LIST, dst, dst, Count(0));
         } else {
             let block = self.regs().reserve(leading as u32);
-            for (index, item) in items[..leading].iter().enumerate() {
-                self.item_to(*item, block.offset(index as u32));
+            for (index, item) in items.by_ref().take(leading).enumerate() {
+                self.item_to(item, block.offset(index as u32));
             }
             self.e()
                 .abc(Op::BUILD_LIST, dst, block, Count(leading as u32));
             self.regs().release_to(block);
         }
-        let mut remaining = items[leading..].iter().copied().peekable();
+        let mut remaining = items.peekable();
         while let Some(item) = remaining.next() {
             match item {
                 Item::Hole => {
@@ -1905,7 +1975,8 @@ impl<'a> Cx<'a> {
     }
 
     pub(crate) fn items_of(lead: &[Item<'a>], args: &'a [CallArg<'a>]) -> Vec<Item<'a>> {
-        let mut items: Vec<Item<'a>> = lead.to_vec();
+        let mut items = Vec::with_capacity(lead.len() + args.len());
+        items.extend_from_slice(lead);
         items.extend(args.iter().map(|arg| match arg {
             CallArg::Expr(expr) => Item::Expr(expr),
             CallArg::Spread(expr) => Item::Spread(expr),
@@ -1920,7 +1991,7 @@ impl<'a> Cx<'a> {
         let site = self.e().call_site(None);
         if spread {
             let list = self.regs().call_arg(&mut window);
-            self.build_list(items, list);
+            self.build_list(items.iter().copied(), list);
             let keywords = self.regs().call_arg(&mut window);
             self.e().ad(Op::LOAD_NONE, keywords, ());
             let base = window.base();
@@ -1934,6 +2005,24 @@ impl<'a> Cx<'a> {
             self.e()
                 .abcx(Op::CALL, dst, base, Count(items.len() as u32), site);
         }
+        self.regs().close_call(window);
+    }
+
+    /// The common call path stages the AST arguments themselves. A spread pack
+    /// needs the synthetic leading items and arguments together as one list.
+    fn finish_args(&mut self, mut window: CallWindow, lead: &[Item<'a>], args: &'a [CallArg<'a>],
+                   spread: bool, dst: Reg) {
+        if spread {
+            self.finish_plain_call(window, &Self::items_of(lead, args), dst);
+            return;
+        }
+        let site = self.e().call_site(None);
+        for &item in lead {
+            let slot = self.regs().call_arg(&mut window);
+            self.item_to(item, slot);
+        }
+        self.stage_args(&mut window, args);
+        self.e().abcx(Op::CALL, dst, window.base(), Count((lead.len() + args.len()) as u32), site);
         self.regs().close_call(window);
     }
 
@@ -1952,13 +2041,14 @@ impl<'a> Cx<'a> {
         lead: Option<Reg>,
     ) {
         let spread = args.iter().any(|arg| matches!(arg, CallArg::Spread(_)));
-        let lead_items: Vec<Item<'a>> = lead.into_iter().map(Item::Reg).collect();
+        let lead_item = lead.map(Item::Reg);
+        let lead_items = lead_item.as_slice();
         match callee {
             Expr::Super(span) => self.super_call(args, dst, *span),
             Expr::Member {
                 object, prop, span, ..
             } if matches!(**object, Expr::Super(_)) => {
-                self.super_method_call(prop, &Self::items_of(&lead_items, args), dst, *span);
+                self.super_method_call(prop, &Self::items_of(lead_items, args), dst, *span);
             }
             Expr::Member {
                 object,
@@ -1966,7 +2056,7 @@ impl<'a> Cx<'a> {
                 optional: member_optional,
                 ..
             } if !spread => {
-                self.method_call(object, name, *member_optional, optional, &lead_items, args, dst);
+                self.method_call(object, name, *member_optional, optional, lead_items, args, dst);
             }
             Expr::Member {
                 object,
@@ -1974,7 +2064,7 @@ impl<'a> Cx<'a> {
                 optional: member_optional,
                 span,
             } => {
-                let items = Self::items_of(&lead_items, args);
+                let items = Self::items_of(lead_items, args);
                 let member = (&**object, prop, *span);
                 self.call_reference(member, *member_optional, false, optional, &items, dst);
             }
@@ -1992,7 +2082,7 @@ impl<'a> Cx<'a> {
                 else {
                     unreachable!("guarded above")
                 };
-                let items = Self::items_of(&lead_items, args);
+                let items = Self::items_of(lead_items, args);
                 let member = (&**object, prop, *span);
                 self.call_reference(member, *member_optional, true, optional, &items, dst);
             }
@@ -2006,7 +2096,7 @@ impl<'a> Cx<'a> {
                 if optional {
                     self.optional_check(callee_slot);
                 }
-                self.finish_plain_call(window, &Self::items_of(&lead_items, args), dst);
+                self.finish_args(window, lead_items, args, spread, dst);
             }
         }
     }
@@ -2057,7 +2147,7 @@ impl<'a> Cx<'a> {
         window.set_method();
         let count = if spread {
             let list = self.regs().call_arg(&mut window);
-            self.build_list(items, list);
+            self.build_list(items.iter().copied(), list);
             2
         } else {
             for item in items {
@@ -2184,8 +2274,8 @@ impl<'a> Cx<'a> {
         let window = self.regs().open_call();
         let slot = window.callee();
         self.load_const(slot, Constant::Intrinsic(Intrinsic::JsNew));
-        let items = Self::items_of(&[Item::Expr(callee)], args);
-        self.finish_plain_call(window, &items, dst);
+        let spread = args.iter().any(|arg| matches!(arg, CallArg::Spread(_)));
+        self.finish_args(window, &[Item::Expr(callee)], args, spread, dst);
     }
 
     // ── functions ──────────────────────────────────────────────────────────────

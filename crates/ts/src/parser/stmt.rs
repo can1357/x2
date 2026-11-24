@@ -233,8 +233,8 @@ impl<'a> Parser<'a> {
             let Some(Pattern::Ident(name, _)) = decls.first().map(|decl| &decl.pat) else {
                 return true;
             };
-            refs.iter()
-                .any(|&index| self.tokens[index].kind.is_ident_named(name))
+            refs.iter().any(|&index| matches!(self.tokens[index].kind,
+                TokenKind::Ident(read) | TokenKind::JsxName(read) if read == *name))
         });
     }
 

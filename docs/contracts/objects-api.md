@@ -1645,10 +1645,11 @@ deciding it except inline allocation in compiled code, which follows a recorded 
 shared keys list starts empty and grows up to `K` names as instances assign attributes.
 `object.__new__` allocates with capacity `K`.
 
-JavaScript classes use the same named-field count with a 64-slot cap. A class with no known
-fields reserves 20 slots for dynamic keys instead. Computed keys, including symbol pairs,
-can use unoccupied slots; an instance that runs out of slots materialises its dictionary
-without changing the order of its own keys.
+JavaScript classes reserve two additional slots per declared instance field whose computed
+name is not statically known (a symbol needs both key and value), within a 64-slot total
+across the hierarchy. With no statically named fields the reservation is at least 20 slots.
+Computed keys still take their actual insertion order; exhausting the slots materialises the
+dictionary.
 
 **Writes** (`attrs::generic_setattr`, no data descriptor): the name's index `i` in the
 shared keys (appending it when absent and fewer than `K` keys exist):
