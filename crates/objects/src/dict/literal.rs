@@ -1,5 +1,6 @@
 //! Static object literals: one immutable key/index table, one value word per property.
 
+use core::cell::Cell;
 use core::mem;
 use core::ptr;
 use std::collections::HashMap;
@@ -23,11 +24,22 @@ pub use abi::MAX_INLINE_DICT_VALUES as MAX_INLINE_VALUES;
 const DYNAMIC_CAPACITY: usize = 8;
 const MAX_TRANSITIONS: usize = 512;
 
+/// Per-interpreter hints for computed property names across compact objects with the
+/// same ordered keys. `index == u16::MAX` is a proven miss on that shape.
+#[derive(Clone, Copy, Default)]
+struct ShapeSlot {
+    name: usize,
+    epoch: u64,
+    shape: u16,
+    index: u16,
+}
+
 #[derive(Default)]
 pub(crate) struct ShapeIds {
     ids: HashMap<Box<[u32]>, u16>,
     words: usize,
     scratch: Vec<u32>,
+    slots: [Cell<ShapeSlot>; 32],
     /// Each destination template roots its exact interned add-key, so the address in the
     /// map key cannot be recycled. Unlike spelling IDs, these GC roots are bounded tightly.
     transitions: HashMap<(u16, usize), Gc<FrozenDict>>,
@@ -82,6 +94,24 @@ impl ShapeIds {
         self.ids.insert(mem::take(key).into_boxed_slice(), id);
         id
     }
+}
+
+/// Entry of an exact string on a nonzero compact shape. The shape fixes positions
+/// and misses, not values. The epoch guards the unrooted query address against reuse.
+#[inline]
+pub(super) fn shape_index(rt: &Rt, dict: Gc<Dict>, shape: u16, key: Gc<Str>) -> Option<usize> {
+    let name = key.as_ptr().addr();
+    let epoch = rt.heap().collection_count();
+    let slots = &rt.shared.get().literal_shapes.slots;
+    let slot = &slots[((name >> 4) ^ usize::from(shape)) & (slots.len() - 1)];
+    let cached = slot.get();
+    if cached.name == name && cached.shape == shape && cached.epoch == epoch {
+        return (cached.index != u16::MAX).then_some(usize::from(cached.index));
+    }
+    string::hash(rt, key);
+    let index = super::str_entry(dict, key);
+    slot.set(ShapeSlot { name, epoch, shape, index: index.map_or(u16::MAX, |i| i as u16) });
+    index
 }
 
 /// Builds an exact frozen template from already rooted, ordered, distinct string keys.

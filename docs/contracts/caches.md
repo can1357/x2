@@ -175,6 +175,12 @@ subscript's `ItemCache.aux`, 0 unknown, 1 dead, 2 live): one `list::get_slice`/`
 call, no slice object, errors raised at the subscript. Nothing installs a form whose handler has not landed
 (a slice only installs its own forms; there is no registry).
 
+**Computed dictionary keys (`dict::find_fast`).** Compact objects with the same nonzero
+shape have the same ordered string names. The runtime caches an exact string's entry index
+or its absence across those objects, not its value or the prototype's answer. Collection
+invalidates the unrooted name identity; changing the keys changes or clears the shape.
+Dictionaries with general keys retain their normal hash and equality protocol.
+
 **JS method loads (`JS_LOAD_METHOD_CACHED`, `ops::js_cache`).** A receiver whose JS lookup is
 Python's (`js_runtime::uses_python_methods`: a plain heap object or tuple outside the dict,
 proxy, promise, typed array/buffer, `BigInt`, generator, callable and class-prototype

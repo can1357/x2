@@ -358,7 +358,11 @@ fn incremental_js_shapes_reuse_transitions_and_literal_offsets() {
     let x_version = keys_version(rt, b);
     assert!(!super::apply_transition(rt, b, first, Value::NONE));
 
+    assert_eq!(lookup(rt, a, y).unwrap(), None);
     super::set_js_property(rt, a, y, i(3)).unwrap();
+    assert_eq!(lookup(rt, a, y).unwrap(), Some(i(3)));
+    assert_eq!(lookup(rt, b, y).unwrap(), None);
+    assert_eq!(lookup(rt, fixed, y).unwrap(), Some(i(11)));
     let second = super::lookup_js_transition(rt, b, y).unwrap();
     rt.collect();
     let young = string::from_str(rt, "young transition value").unwrap();

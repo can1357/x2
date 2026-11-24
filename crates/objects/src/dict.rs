@@ -1780,6 +1780,10 @@ pub fn lookup_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>>
 /// needs Python.
 #[inline]
 pub fn find_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
+    let shape = dict.shape.get();
+    if shape != 0 && let Some(text) = Gc::<Str>::exact(key) {
+        return Some(literal::shape_index(rt, dict, shape, text));
+    }
     let hash = fast_key_hash(rt, key)?;
     let slots = dict.slots();
     if slots == 0 {
