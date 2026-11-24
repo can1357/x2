@@ -95,7 +95,9 @@ the value stack, and then let the recorder inline them like any frame.
   context not entered, `f` an exact non-resumable function taking exactly the `*args` (at
   most 8), no keywords: `f` runs as a `CONT_CONTEXT` frame (`vm::frame`, id 12) keeping the
   previous context in its saved word; `return_cont` and the unwinder exit the context
-  (`vm::frame::ContextHooks`, installed by `_contextvars`).
+  (`vm::frame::ContextHooks`, installed by `_contextvars`). On the native fallback the
+  previous context is a scratch GC root for the duration of the callback: replacing the
+  thread's current context can otherwise leave it reachable only from a Rust local.
 - **Recorder (slice 3).** `record/calls.rs::context_run`: the same `CALL_EX`, every guard
   first, then the `CONTEXT_ENTER` helper (row 107, guarded `NE MISSING`), then `f`'s frame
   inlined above the caller's top (`AboveResult::Context`, `InlineFrame::context`, one saved

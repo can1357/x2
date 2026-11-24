@@ -752,15 +752,19 @@ fn context_run(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResu
             format_args!("cannot enter context: {} is already entered", *text),
         ));
     }
-    let previous = context_state(rt);
-    store(rt, this, ENTERED, Value::TRUE);
-    // SAFETY: native entry points receive the executing thread's linked runtime.
-    unsafe { VmThread::from_rt(rt) }.set_state(&CURRENT_CONTEXT, this);
-    let result = call::call(rt, args[0], &args[1..], names);
-    // SAFETY: native entry points receive the executing thread's linked runtime.
-    unsafe { VmThread::from_rt(rt) }.set_state(&CURRENT_CONTEXT, previous);
-    store(rt, this, ENTERED, Value::FALSE);
-    result
+    // Replacing the thread's context may drop its last GC root. Unlike a CONT_CONTEXT
+    // frame, this native call has no saved word for it while the callback runs.
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, context_state(rt));
+        store(rt, this, ENTERED, Value::TRUE);
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        unsafe { VmThread::from_rt(rt) }.set_state(&CURRENT_CONTEXT, this);
+        let result = call::call(rt, args[0], &args[1..], names);
+        // SAFETY: as above.
+        unsafe { VmThread::from_rt(rt) }.set_state(&CURRENT_CONTEXT, roots[0]);
+        store(rt, this, ENTERED, Value::FALSE);
+        result
+    })
 }
 
 /// The context `callee` enters when it is `Context.run` bound to a `Context` that is not

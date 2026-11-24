@@ -1,4 +1,5 @@
-//! Exits of traces that sink an `async for` step's awaitable (docs/contracts/jit.md §10.4):
+//! GC and tracing regressions for async execution. For exits of traces that sink an
+//! `async for` step's awaitable (docs/contracts/jit.md §10.4),
 //! each exit makes the awaitable once and the interpreter steps it, so none is dropped
 //! unstepped and nothing is printed about a coroutine method never awaited.
 
@@ -56,6 +57,17 @@ fn run(flags: &[&str], script: &std::path::Path) -> (String, String) {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(output.status.success(), "x2 {flags:?} failed: {stderr}");
     (String::from_utf8_lossy(&output.stdout).into_owned(), stderr)
+}
+
+#[test]
+fn collection_preserves_context_across_native_calls_and_task_steps() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/asyncio_context_gc.py");
+    for jit in ["--jit=off", "--jit=on"] {
+        let (stdout, stderr) = run(&[jit, "--baseline=off"], &path);
+        assert_eq!(stdout, "contexts restored\n");
+        assert_eq!(stderr, "");
+    }
 }
 
 #[test]
