@@ -26,6 +26,7 @@ import { hash } from "internal:bun/hash";
 import { YAML } from "internal:bun/yaml";
 import { plugin } from "internal:bun/plugin";
 import { semver } from "internal:bun/semver";
+import { SHA256 } from "internal:bun/sha256";
 import { $ } from "internal:bun/shell";
 import { spawn, spawnSync, startupEnv } from "internal:bun/spawn";
 import { Terminal } from "internal:bun/terminal";
@@ -158,7 +159,7 @@ function getMain(): unknown {
 	return resolvedMain;
 }
 
-export { $, deepEquals, file, Glob, hash, plugin, randomUUIDv7, resolveSync, semver, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
+export { $, deepEquals, file, Glob, hash, plugin, randomUUIDv7, resolveSync, semver, SHA256, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
 export const main: unknown = getMain();
 
 const Bun: Dynamic = {};
@@ -195,6 +196,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["resolveSync", value(true, true, resolveSync)],
 	["revision", value(false, true, revision)],
 	["semver", value(false, true, semver)],
+	["SHA256", value(true, true, SHA256)],
 	["sleep", value(true, true, sleep)],
 	["sleepSync", value(true, true, sleepSync)],
 	["spawn", value(true, true, spawn)],
