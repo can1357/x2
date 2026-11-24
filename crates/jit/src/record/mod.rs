@@ -687,6 +687,10 @@ pub struct Recorder {
     latch: u32,
     /// The slot map: one ref per slot relative to the loop BASE (`IrRef(0)`: none yet).
     slots: Vec<IrRef>,
+    /// Per root temporary, the latest `SLOAD` assigned back to the slot it read. A
+    /// collection may have cleared the old contents in between; the assignment must
+    /// survive snapshots and `CALLG` write-back. A later load has fresh memory provenance.
+    reassigned_loads: Vec<IrRef>,
     /// Base of the current frame in the slot map (0 for the loop frame).
     baseslot: usize,
     /// The inlined frames, outermost first: each keeps its caller's state.
@@ -998,6 +1002,7 @@ impl Recorder {
             header: first,
             latch,
             slots: Vec::new(),
+            reassigned_loads: Vec::new(),
             baseslot: 0,
             frames: Vec::new(),
             side,
@@ -1965,6 +1970,16 @@ impl Recorder {
 
     /// Slot `slot` of the current frame now holds `r`.
     pub fn set(&mut self, slot: usize, r: IrRef) {
+        if self.frames.is_empty()
+            && let Some(temp) = slot.checked_sub(self.code.nlocals())
+            && let Some(load) = self.own_load(slot, r)
+        {
+            if self.reassigned_loads.len() <= temp {
+                self.reassigned_loads.resize(temp + 1, IrRef::NONE_OPERAND);
+            }
+            // A recording rollback need not undo this: retaining a write-back is safe.
+            self.reassigned_loads[temp] = self.reassigned_loads[temp].max(load);
+        }
         self.put(self.baseslot + slot, r);
     }
 
@@ -3005,14 +3020,27 @@ impl Recorder {
         u16::try_from(top).map_err(|_| Abort("slot out of range"))
     }
 
-    /// True when the ref `r` is the unmodified value of slot `slot`: an `SLOAD` of that slot,
-    /// or an `UNBOX` of one.
-    fn unmodified(&self, slot: usize, r: IrRef) -> bool {
-        let mut ins = self.ir.ins(r);
-        if !r.is_const() && ins.op() == IrOp::UNBOX {
-            ins = self.ir.ins(ins.ref1());
+    /// The `SLOAD` of `slot` that produced `r` (possibly through `UNBOX`).
+    fn own_load(&self, slot: usize, mut r: IrRef) -> Option<IrRef> {
+        if r.is_const() {
+            return None;
         }
-        !r.is_const() && ins.op() == IrOp::SLOAD && usize::from(ins.op1) == slot
+        let mut ins = self.ir.ins(r);
+        if ins.op() == IrOp::UNBOX {
+            r = ins.ref1();
+            ins = self.ir.ins(r);
+        }
+        (ins.op() == IrOp::SLOAD && usize::from(ins.op1) == slot).then_some(r)
+    }
+
+    /// A same-slot load can be left in memory, unless guest code redefined a temporary
+    /// with it. The collector preserves fixed locals, but clears a dead temporary (e.g.
+    /// the old result register while a native call is running).
+    fn unmodified(&self, slot: usize, r: IrRef) -> bool {
+        let Some(load) = self.own_load(slot, r) else { return false };
+        slot.checked_sub(self.start.code.nlocals())
+            .and_then(|temp| self.reassigned_loads.get(temp))
+            .is_none_or(|&last| load > last)
     }
 
     /// Takes a snapshot of the slot map at word offset `pc` of the current frame with

@@ -668,7 +668,10 @@ bits 48-63  aux    FRAME: the callee frame's ret_dst; otherwise 0
 - Value entries list the live slots (the live set, codegen.md §1.3.2, of the snapshot pc for the
   innermost frame; for each caller the live set at its resume pc minus `ret_dst`), ascending by
   slot within a frame. `NORESTORE`: the slot already holds this value (unmodified `SLOAD` of
-  that slot, or `READONLY`). `SINK`: the ref is a sunk allocation (`NEWTUPLE/NEWLIST/NEWOBJ`
+  that slot, or `READONLY`). Assigning a temporary its own earlier `SLOAD` (possibly unboxed)
+  is a write: the collector may have cleared the old slot while it was dead (§6.2). Live
+  snapshots, including `CALLG` write-back, must then restore it.
+  `SINK`: the ref is a sunk allocation (`NEWTUPLE/NEWLIST/NEWOBJ`
   with `r == RID_SINK`): the exit allocates it and replays its sunk stores; entries with the same
   sunk ref share one object.
 - **Frame marker** (one per inlined frame, outermost first, placed before that frame's value

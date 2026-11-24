@@ -74,6 +74,18 @@ fn loop_traces(program: &str, function: &str) -> Vec<String> {
     blocks
 }
 
+/// The first spread returns its target to the same temporary. A collection inside the
+/// spread can clear the old result slot; the second `Math.round` steps the interpreter
+/// and must write back the live target before the second spread reloads it.
+#[test]
+fn redefined_spread_result_survives_collection() {
+    let (stdout, _) = run(
+        &["--jit=on", "--jit-hotloop=3", "--gc-stress"],
+        data!("jit_spread_result.js"),
+    );
+    assert_eq!(stdout, "4000\n");
+}
+
 #[test]
 fn javascript_destructuring_and_iteration_match_node_in_every_tier() {
     same_everywhere(data!("jit_destructure.js"), include_str!("data/jit_destructure_js.out"));
