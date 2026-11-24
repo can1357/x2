@@ -913,6 +913,7 @@ fn adopt_handle(rt: &mut Rt, owner: Value, sock: *mut net_native::Socket, pipe: 
     if let Some(handle) = handle_of(rt, &handle_value) {
         handle.id.set(id);
     }
+    net_native::set_id(sock, id);
     register_handle(rt, handle_value, id)?;
     // A running asyncio loop must watch this thread's libuv loop now that a handle is live.
     crate::js_runtime::host::attach_running(vm_of(rt))?;
@@ -1314,7 +1315,7 @@ fn start_reading(rt: &mut Rt, handle: &Handle) -> PyResult<()> {
         Some(array) if array.kind() == buffers::ElemKind::U8 => array.byte_span().unwrap_or((core::ptr::null_mut(), 0)),
         _ => (core::ptr::null_mut(), 0),
     };
-    net_native::read_start(sock, handle.id.get(), dest, length);
+    net_native::read_start(sock, dest, length);
     Ok(())
 }
 
@@ -3009,12 +3010,11 @@ fn start_connect(rt: &mut Rt, socket: Value, hv: Value, request: Value, local: O
     handle.eof.set(false);
     handle.connecting.set(true);
     handle.request.set(rt, This::new(hv), request);
-    let id = handle.id.get();
     let status = if handle.pipe {
-        net_native::connect_pipe(sock, &shown, id)
+        net_native::connect_pipe(sock, &shown)
     } else {
         let port = u16::try_from(if port.is_int() { port.as_int() } else { number_of(port) as i64 }).unwrap_or(0);
-        net_native::connect_tcp(sock, &shown, port, id)
+        net_native::connect_tcp(sock, &shown, port)
     };
     if status < 0 {
         return Ok(Started::Failed(-status));

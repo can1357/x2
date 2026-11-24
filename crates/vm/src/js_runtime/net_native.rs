@@ -267,9 +267,7 @@ pub(super) fn listen(sock: *mut Socket, backlog: c_int) -> c_int {
 
 /// Starts connecting the TCP `sock` to `ip:port`; its settlement arrives as
 /// [`Event::Connected`]. 0 or an errno.
-pub(super) fn connect_tcp(sock: *mut Socket, ip: &str, port: u16, id: u64) -> c_int {
-    // SAFETY: a live record.
-    unsafe { (*sock).id.set(id) };
+pub(super) fn connect_tcp(sock: *mut Socket, ip: &str, port: u16) -> c_int {
     let Some(text) = CString::new(ip).ok() else { return libc::EINVAL };
     // SAFETY: an all-zero storage is a valid address buffer.
     let mut storage: uv::sockaddr_storage = unsafe { mem::zeroed() };
@@ -302,9 +300,7 @@ pub(super) fn connect_tcp(sock: *mut Socket, ip: &str, port: u16, id: u64) -> c_
 
 /// Starts connecting the pipe `sock` to `path`; its settlement arrives as
 /// [`Event::Connected`]. 0 or an errno.
-pub(super) fn connect_pipe(sock: *mut Socket, path: &str, id: u64) -> c_int {
-    // SAFETY: a live record.
-    unsafe { (*sock).id.set(id) };
+pub(super) fn connect_pipe(sock: *mut Socket, path: &str) -> c_int {
     let Some(text) = CString::new(path).ok() else { return libc::EINVAL };
     let req = new_record::<uv::uv_connect_t>();
     // SAFETY: an exclusively owned request; the callback takes the box back.
@@ -315,12 +311,17 @@ pub(super) fn connect_pipe(sock: *mut Socket, path: &str, id: u64) -> c_int {
     0
 }
 
-/// Starts reading on `sock` (`uv_read_start`); `id` names the JS handle to report to. `dest`
-/// (with its byte length) is the `onread` buffer to read into, or null for a pooled slab.
-pub(super) fn read_start(sock: *mut Socket, id: u64, dest: *mut u8, dest_len: usize) -> c_int {
+/// Names the JS handle (its registry id) that `sock`'s events are reported to.
+pub(super) fn set_id(sock: *mut Socket, id: u64) {
+    // SAFETY: a live record.
+    unsafe { (*sock).id.set(id) };
+}
+
+/// Starts reading on `sock` (`uv_read_start`). `dest` (with its byte length) is the `onread`
+/// buffer to read into, or null for a pooled slab.
+pub(super) fn read_start(sock: *mut Socket, dest: *mut u8, dest_len: usize) -> c_int {
     // SAFETY: a live record.
     unsafe {
-        (*sock).id.set(id);
         (*sock).dest.set(dest);
         (*sock).dest_len.set(dest_len);
     }
