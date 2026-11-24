@@ -74,6 +74,58 @@ fn expect(scratch: &Scratch, script: &str, stdout: &str) {
     assert_eq!(out, expected, "{script} stdout\nstderr:\n{err}");
 }
 
+/// A real Bun 1.4.4 registry manifest for the public `kitty-vt-wasm` package. Its
+/// latest is 0.2.0; an importer declaring `^0.1` gets 0.1.1 instead.
+#[test]
+fn offline_package_cache() {
+    let scratch = Scratch::new("offline_package_cache");
+    let cache = scratch.dir.join("cache");
+    std::fs::create_dir(&cache).unwrap();
+    std::fs::write(cache.join("8306bca1d6d10d8f.npm"), include_bytes!("data/bun-cache/kitty-vt-wasm.npm")).unwrap();
+    let package = r#"{"exports":{".":{"bun":"./src/main.ts"},"./feature":"./src/feature.ts"}}"#;
+    for version in ["0.1.0", "0.1.1", "0.2.0"] {
+        let folder = format!("cache/kitty-vt-wasm@{version}@@@1");
+        scratch.write(&format!("{folder}/package.json"), package);
+        scratch.write(&format!("{folder}/src/main.ts"), "");
+        scratch.write(&format!("{folder}/src/feature.ts"), "");
+    }
+    scratch.write("app/node_modules/kitty-vt-wasm/package.json", package);
+    scratch.write("app/node_modules/kitty-vt-wasm/src/main.ts", "");
+    scratch.write("app/node_modules/kitty-vt-wasm/src/feature.ts", "");
+    scratch.write("extension/package.json", r#"{"dependencies":{"kitty-vt-wasm":"^0.1"}}"#);
+    scratch.write("unconstrained/index.ts", "");
+    scratch.write("locked/package.json", r#"{"name":"locked","dependencies":{"kitty-vt-wasm":"^0.1"}}"#);
+    scratch.write("locked/bun.lock", r#"{"lockfileVersion":1,"workspaces":{"":{"name":"locked","dependencies":{"kitty-vt-wasm":"^0.1"}}},"packages":{"kitty-vt-wasm":["kitty-vt-wasm@0.1.0","",{},""]}}"#);
+    scratch.write("app/bunfig.toml", "[install]\nminimumReleaseAge = 0\n");
+    let script = scratch.write("app/test.js", r#"
+const root = process.cwd().slice(0, -4);
+for (const [dir, specifier] of [
+    ["unconstrained","kitty-vt-wasm"], ["extension","kitty-vt-wasm/feature"],
+    ["extension","kitty-vt-wasm@0.1.0"], ["locked","kitty-vt-wasm"], ["app","kitty-vt-wasm/feature"],
+]) console.log(Bun.resolveSync(specifier, `${root}/${dir}`).slice(root.length + 1));
+try { Bun.resolveSync("kitty-vt-wasm/src/main.ts", `${root}/extension`); }
+catch { console.log("not exported"); }"#);
+    let output = Command::new(support::x2())
+        .arg(script)
+        .current_dir(scratch.dir.join("app"))
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("HOME", scratch.dir.join("home"))
+        .env("XDG_CONFIG_HOME", scratch.dir.join("config"))
+        .env("BUN_INSTALL_CACHE_DIR", &cache)
+        .env_remove("NODE_PATH")
+        .env_remove("BUN_CONFIG_REGISTRY")
+        .env_remove("npm_config_registry")
+        .output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), concat!(
+        "cache/kitty-vt-wasm@0.2.0@@@1/src/main.ts\n",
+        "cache/kitty-vt-wasm@0.1.1@@@1/src/feature.ts\n",
+        "cache/kitty-vt-wasm@0.1.0@@@1/src/main.ts\n",
+        "cache/kitty-vt-wasm@0.1.0@@@1/src/main.ts\n",
+        "app/node_modules/kitty-vt-wasm/src/feature.ts\nnot exported\n",
+    ));
+}
+
 /// A captured name of a destructured parameter gets its cell before the parameter is
 /// destructured into it (`typescript.js`'s `createSystemWatchFunctions({ sysLog: sysLog2 })`
 /// crashed storing into a missing cell).

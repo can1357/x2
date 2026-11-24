@@ -20,7 +20,9 @@
 //!   the package's own name (self-reference through `exports`), then every `node_modules`
 //!   folder from the directory up. A package with `exports` resolves only through them,
 //!   under the conditions `bun`, `node`, `import` or `require`, and `default`; one without
-//!   is probed as a path.
+//!   is probed as a path. After local lookup, `NODE_PATH` is searched. Without enclosing
+//!   `node_modules`, the read-only Bun package cache can supply an installed release selected
+//!   by the registry manifest, package dependency range, and configured minimum release age.
 //! - **Main fields.** `module`, `main`, `jsnext:main` in that order, but where `module` (or
 //!   `jsnext:main`) and `main` (or an implicit `index`) both resolve, the runtime takes `main`
 //!   (Bun's `auto_main` without `prefer_module_field`).
@@ -33,6 +35,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::library;
+
+mod cache;
 
 /// What a request is for: it picks the extension order and the `import`/`require` condition.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -438,23 +442,38 @@ fn resolve_bare(specifier: &str, dir: &str, kind: Kind) -> Result<String, Failur
     {
         return resolve_exports(&package_dir, &subpath, exports, kind).ok_or_else(missing);
     }
-    let mut current = Some(dir);
-    while let Some(here) = current {
-        current = parent_dir(here);
-        if basename(here) == "node_modules" {
-            continue;
-        }
-        let package_dir = join(here, &format!("node_modules/{name}"));
-        if let Some(package) = package_json(&package_dir)
-            && let Some(exports) = &package.exports
+    let module_path = format!("node_modules/{name}");
+    for here in std::iter::successors((!cache::force()).then_some(dir), |here| parent_dir(here)) {
+        if basename(here) != "node_modules"
+            && let Some(found) = resolve_installed(&join(here, &module_path), &subpath, kind)
         {
-            return resolve_exports(&package_dir, &subpath, exports, kind).ok_or_else(missing);
-        }
-        if let Some(found) = load_as_file_or_directory(&join(here, &format!("node_modules/{specifier}")), kind) {
-            return Ok(found);
+            return found.ok_or_else(missing);
         }
     }
-    Err(missing())
+    if let Some(paths) = std::env::var_os("NODE_PATH") {
+        for root in std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()) {
+            if let Some(found) = load_as_file_or_directory(root.join(specifier).to_str().ok_or_else(missing)?, kind) {
+                return Ok(found);
+            }
+        }
+    }
+    cache::package_dir(name, dir)
+        .and_then(|path| resolve_installed(path.to_str()?, &subpath, kind)?)
+        .ok_or_else(missing)
+}
+
+/// `Some(None)` means `exports` explicitly prevents any fallback to an outer package.
+fn resolve_installed(package_dir: &str, subpath: &str, kind: Kind) -> Option<Option<String>> {
+    if let Some(package) = package_json(package_dir)
+        && let Some(exports) = &package.exports
+    {
+        return Some(resolve_exports(package_dir, subpath, exports, kind));
+    }
+    let found = match subpath.strip_prefix("./") {
+        Some(path) => load_as_file_or_directory(&format!("{package_dir}/{path}"), kind),
+        None => load_as_file_or_directory(package_dir, kind),
+    };
+    found.map(Some)
 }
 
 /// `#name` through the `imports` of the nearest `package.json` above `dir`.
@@ -804,6 +823,8 @@ pub(crate) struct Package {
     exports: Option<Json>,
     /// `imports`.
     imports: Option<Json>,
+    /// Dependency declarations used by Bun's package-cache resolver.
+    dependencies: HashMap<String, String>,
     /// The string main fields present, by key.
     main_fields: Vec<(String, String)>,
 }
@@ -832,6 +853,18 @@ pub(crate) fn package_json(dir: &str) -> Option<Arc<Package>> {
                 name: text("name"),
                 exports: json.get("exports").cloned(),
                 imports: json.get("imports").cloned(),
+                dependencies: ["peerDependencies", "devDependencies", "dependencies", "optionalDependencies"]
+                    .into_iter()
+                    .filter_map(|field| match json.get(field) {
+                        Some(Json::Object(entries)) => Some(entries),
+                        _ => None,
+                    })
+                    .flatten()
+                    .filter_map(|(name, range)| match range {
+                        Json::String(version) => Some((name.clone(), version.clone())),
+                        _ => None,
+                    })
+                    .collect(),
                 main_fields: MAIN_FIELDS
                     .iter()
                     .filter_map(|&key| text(key).map(|value| (key.to_owned(), value)))
