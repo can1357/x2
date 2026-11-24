@@ -72,6 +72,23 @@ fn load_in(vm: &mut VmThread, specifier: &str, registry: &'static StateKey, over
         return Ok(value);
     }
 
+    instantiate(vm, specifier, index, key, Some(cache), overrides).map(|(module, _)| module)
+}
+
+/// Separate private code for **all** functions of a kernel with helper loops
+/// (sort's run detector, gallops and merges). Cloning only its exported entry
+/// would still share the callback-taking inner loop PCs with other callers.
+pub(super) fn fresh_intrinsic(vm: &mut VmThread, specifier: &'static str) -> PyResult<(Value, Gc<crate::code::Code>)> {
+    let index = LIBRARY.binary_search_by_key(&specifier, |&(name, _)| name)
+        .expect("embedded callback kernel");
+    let key = new_str(&mut vm.rt, specifier)?;
+    instantiate(vm, specifier, index, key, None, false)
+}
+
+fn instantiate(
+    vm: &mut VmThread, specifier: &str, index: usize, key: Value,
+    cache: Option<Gc<Dict>>, overrides: bool,
+) -> PyResult<(Value, Gc<crate::code::Code>)> {
     let override_path = overrides.then(|| OVERRIDE.as_deref()).flatten().and_then(|root| {
         let (package, suffix) = specifier.split_once(':')?;
         let path = root.join(package).join(format!("{suffix}.ts"));
@@ -103,12 +120,16 @@ fn load_in(vm: &mut VmThread, specifier: &str, registry: &'static StateKey, over
     let filename = code.filename();
     dict::setitem(&mut vm.rt, namespace, file, filename)?;
     let value = object.value(&vm.rt);
-    dict::setitem(&mut vm.rt, cache, key, value)?;
-    let result = import::exec_ts_code(vm, namespace, code)
-        .and_then(|result| finish_module_evaluation(vm, result));
-    if let Err(raised) = result {
-        let _ = dict::remove_fast(&mut vm.rt, cache, key);
-        return Err(raised);
-    }
-    Ok(value)
+    abi::rooted(vm, 2, |vm, roots| {
+        roots.set(0, value);
+        roots.set(1, code.value(&vm.rt));
+        if let Some(cache) = cache { dict::setitem(&mut vm.rt, cache, key, value)?; }
+        let result = import::exec_ts_code(vm, namespace, code)
+            .and_then(|result| finish_module_evaluation(vm, result));
+        if let Err(raised) = result {
+            if let Some(cache) = cache { let _ = dict::remove_fast(&mut vm.rt, cache, key); }
+            return Err(raised);
+        }
+        Ok((value, code))
+    })
 }

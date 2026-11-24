@@ -216,6 +216,35 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn map_kernels_distinguish_caller_pc_and_callback_code_but_use_live_captures() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/callback_kernel_sites.js");
+    for (trace, flags) in [
+        (false, &["--jit=off", "--baseline=off"][..]),
+        (true, &["--jit=on", "--baseline=off", "--jit-hotloop=4", "--jit-dump=trace"][..]),
+    ] {
+        let output = Command::new(support::x2()).args(flags).arg(script).output().expect("run x2");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{flags:?}: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "callback sites ok");
+        if !trace { continue; }
+
+        let mut shift = std::collections::BTreeSet::new();
+        let mut scale = std::collections::BTreeSet::new();
+        for line in stderr.lines() {
+            let Some(event) = line.strip_prefix("[jit] callback kernel map at ") else { continue; };
+            let (site, callback) = event.rsplit_once(": ").expect("site and callback");
+            let (caller, pc) = site.rsplit_once(" pc ").expect("caller and PC");
+            if !caller.contains("project") { continue; }
+            let pc = pc.parse::<u32>().expect("bytecode PC");
+            if callback.contains("shift") { shift.insert(pc); }
+            if callback.contains("scale") { scale.insert(pc); }
+        }
+        assert!(shift.len() == 2 && scale.len() == 1 && scale.is_subset(&shift),
+            "expected shift kernels at two map PCs and a scale kernel at their shared site: {stderr}");
+    }
+}
+
+#[test]
 fn array_sort_and_callbacks_match_node() {
     let dir = std::env::temp_dir().join(format!("x2_js_array_callbacks_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -122,6 +122,12 @@ pub(crate) fn new_map(rt: &mut Rt) -> PyResult<Value> {
     native::alloc(rt, ty, WeakTable::default())
 }
 
+/// Number of live identities in a runtime-owned weak table. Used to bound the
+/// number of specializations at one callback call site.
+pub(super) fn trusted_len(map: Value) -> usize {
+    native::get::<WeakTable>(&map).expect("runtime weak table").entries.borrow().len()
+}
+
 /// Identity lookup in a runtime-owned weak side table, such as the table
 /// created by `js_private` for a lexical brand. No allocation, coercion or GC.
 pub(super) fn trusted_get(map: Value, key: Value) -> Option<Value> {

@@ -781,10 +781,10 @@ fn grow_sort_buffer(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn sort_with_callback(rt: &mut Rt, values: Gc<List>, comparator: Value) -> PyResult<()> {
-    use super::selfhosted::{CallbackKernel, direct_callback, kernel_native};
+    use super::selfhosted::{CallbackKernel, kernel_native};
     use crate::registry::StateKey;
 
-    static SORT: CallbackKernel = CallbackKernel::new("internal:callback-sort", "sortValues");
+    static SORT: CallbackKernel = CallbackKernel::with_helpers("internal:callback-sort", "sortValues");
     static GROW_KEY: StateKey = StateKey::new("js.callback_sort.grow");
     static GROW: MethodDef = MethodDef::method(
         "growSortBuffer",
@@ -794,10 +794,10 @@ fn sort_with_callback(rt: &mut Rt, values: Gc<List>, comparator: Value) -> PyRes
     if callback.sort_numbers(rt, values)? {
         return Ok(());
     }
-    if direct_callback(rt, comparator, Value::UNDEFINED, list::len(values)) {
+    if let Some(kernel) = SORT.select(rt, comparator, Value::UNDEFINED, list::len(values))? {
         let grow = kernel_native(rt, &GROW_KEY, &GROW)?;
         let args = [values.value(rt), comparator, grow];
-        SORT.call(rt, &args)?;
+        kernel.call(rt, &args)?;
         Ok(())
     } else {
         list::timsort_by(rt, values, None, JsOrder::Compare(&callback))
@@ -926,8 +926,8 @@ fn array_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "map");
     default_species_or!(rt, items, args, "map");
     let len = list::len(items);
-    if callback_arrays::eligible(rt, args, len) {
-        return callback_arrays::collect(rt, args, len, false);
+    if let Some(result) = callback_arrays::collect(rt, args, len, false)? {
+        return Ok(result);
     }
     let callback = iteration_callback(rt, args)?;
     let out = list::with_capacity(rt, len)?;
@@ -948,8 +948,8 @@ fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "filter");
     default_species_or!(rt, items, args, "filter");
     let len = list::len(items);
-    if callback_arrays::eligible(rt, args, len) {
-        return callback_arrays::collect(rt, args, len, true);
+    if let Some(result) = callback_arrays::collect(rt, args, len, true)? {
+        return Ok(result);
     }
     let callback = iteration_callback(rt, args)?;
     abi::rooted(rt, 2, |rt, roots| {
@@ -1006,9 +1006,9 @@ fn reduce_over(
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, acc);
         if args[0].is_list() && !callback.has_binary_fast_path()
-            && super::selfhosted::direct_callback(rt, args[1], Value::UNDEFINED, indices.len())
+            && let Some(result) = callback_arrays::reduce(rt, args, &indices, reverse, roots[0])?
         {
-            return callback_arrays::reduce(rt, args, indices, reverse, roots[0]);
+            return Ok(result);
         }
         while let Some(index) = next(&mut indices) {
             if let Some(value) = indexed_item(rt, items, index)? {
@@ -1033,8 +1033,8 @@ fn array_reduce_right(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 fn array_for_each(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "forEach");
     let len = list::len(items);
-    if callback_arrays::eligible(rt, args, len) {
-        return callback_arrays::foreach(rt, args, len);
+    if let Some(result) = callback_arrays::foreach(rt, args, len)? {
+        return Ok(result);
     }
     let callback = iteration_callback(rt, args)?;
     for index in 0..len {
@@ -1057,8 +1057,8 @@ fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value], export: &'sta
         return super::selfhosted::call(rt, export, args).map(Found::Generic);
     };
     let len = list::len(items);
-    if callback_arrays::eligible(rt, args, len) {
-        return callback_arrays::find(rt, args, len, REVERSE, matches!(export, "findIndex" | "findLastIndex")).map(Found::Generic);
+    if let Some(result) = callback_arrays::find(rt, args, len, REVERSE, matches!(export, "findIndex" | "findLastIndex"))? {
+        return Ok(Found::Generic(result));
     }
     let callback = iteration_callback(rt, args)?;
     abi::rooted(rt, 1, |rt, roots| {
@@ -1115,8 +1115,8 @@ fn array_every(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn array_test<const MATCH: bool>(rt: &mut Rt, args: &[Value], export: &'static str) -> PyResult<Value> {
     let items = this_array!(rt, args, export);
     let len = list::len(items);
-    if callback_arrays::eligible(rt, args, len) {
-        return callback_arrays::test(rt, args, len, MATCH);
+    if let Some(result) = callback_arrays::test(rt, args, len, MATCH)? {
+        return Ok(result);
     }
     let callback = iteration_callback(rt, args)?;
     for index in 0..len {
@@ -1779,16 +1779,14 @@ fn replace_literal(rt: &mut Rt, this: Gc<Str>, needle: Gc<Str>, replacement: Val
         super::selfhosted::direct_callback(rt, replacement, Value::UNDEFINED, possible)
     };
     if batch && let Some(bytes) = string::narrow_units(&this) && string::narrow_units(&needle).is_some() {
-        return replace_literal_callbacks(rt, this, needle, replacement,
-            |from| string::find_str_from(this, needle, from),
-            |rt, start, end| string::from_latin1(rt, &bytes[start..end]));
+        return replace_literal_callbacks(rt, this, needle, replacement, bytes,
+            |from| string::find_str_from(this, needle, from), string::from_latin1);
     }
     let units = utf16_units(this);
     let pattern = utf16_units(needle);
     if batch {
-        return replace_literal_callbacks(rt, this, needle, replacement,
-            |from| find_units(&units, &pattern, from),
-            |rt, start, end| from_utf16(rt, &units[start..end]));
+        return replace_literal_callbacks(rt, this, needle, replacement, &units,
+            |from| find_units(&units, &pattern, from), from_utf16);
     }
     let matched = needle.value(rt);
     let needle = pattern;
@@ -1815,49 +1813,51 @@ fn replace_literal(rt: &mut Rt, this: Gc<Str>, needle: Gc<Str>, replacement: Val
     from_utf16(rt, &out)
 }
 
-/// The private dense list alternates unmatched text and match offsets, followed by the
-/// tail. Bytecode replaces only the offsets, so no append, species or prototype lookup
-/// participates in assembling the answer.
-fn replace_literal_callbacks(
-    rt: &mut Rt, text: Gc<Str>, needle: Gc<Str>, callback: Value,
-    find: impl Fn(usize) -> Option<usize>, slice: impl Fn(&mut Rt, usize, usize) -> PyResult<Value>,
+/// Collect only offsets for admission. On decline consume them natively, without
+/// allocating the bytecode argument list or a guest string for every unmatched gap.
+fn replace_literal_callbacks<U: Copy + Into<u16>>(
+    rt: &mut Rt, text: Gc<Str>, needle: Gc<Str>, callback: Value, units: &[U],
+    find: impl Fn(usize) -> Option<usize>, slice: impl Fn(&mut Rt, &[U]) -> PyResult<Value>,
 ) -> PyResult<Value> {
     static KERNEL: super::selfhosted::CallbackKernel =
         super::selfhosted::CallbackKernel::new("internal:callback-replace", "replaceLiteral");
-    let length = string::utf16_len(text);
     let width = string::utf16_len(needle);
-    let Some(mut found) = find(0) else { return Ok(text.value(rt)) };
-    let parts = list::with_capacity(rt, 3)?;
+    let mut offsets = Vec::new();
+    let mut search = 0;
+    while search <= units.len() && let Some(at) = find(search) {
+        offsets.push(at);
+        search = at + width.max(1);
+    }
+    if offsets.is_empty() { return Ok(text.value(rt)); }
+    let matched = needle.value(rt);
+    let subject = text.value(rt);
+    let mut start = 0;
+    let Some(kernel) = KERNEL.select(rt, callback, Value::UNDEFINED, offsets.len())? else {
+        let mut out = Vec::with_capacity(units.len());
+        for at in offsets {
+            out.extend(units[start..at].iter().copied().map(Into::<u16>::into));
+            let result = call_this(rt, callback, Value::UNDEFINED, &[matched, index_value(at), subject])?;
+            out.extend(units_of(rt, result)?);
+            start = at + width;
+        }
+        out.extend(units[start..].iter().copied().map(Into::<u16>::into));
+        return from_utf16(rt, &out);
+    };
+    // Private dense list: alternate gaps and offsets, followed by the tail.
+    // The kernel replaces offsets in place, coercing each callback result before the next.
+    let count = offsets.len() * 2 + 1;
+    let parts = list::with_capacity(rt, count)?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, parts.value(rt));
-        let mut start = 0;
-        loop {
-            let gap = slice(rt, start, found)?;
+        for at in offsets {
+            let gap = slice(rt, &units[start..at])?;
             list::append(rt, parts, gap)?;
-            list::append(rt, parts, index_value(found))?;
-            start = found + width;
-            let search = start + usize::from(width == 0);
-            if search > length { break; }
-            let Some(at) = find(search) else { break };
-            found = at;
+            list::append(rt, parts, index_value(at))?;
+            start = at + width;
         }
-        let tail = slice(rt, start, length)?;
+        let tail = slice(rt, &units[start..])?;
         list::append(rt, parts, tail)?;
-        let subject = text.value(rt);
-        let matched = needle.value(rt);
-        let count = list::len(parts);
-        if super::selfhosted::direct_callback(rt, callback, Value::UNDEFINED, count / 2) {
-            KERNEL.call(rt, &[callback, roots[0], matched, subject])?;
-        } else {
-            // Large input but few matches: consume the known offsets once, natively.
-            for i in (1..count).step_by(2) {
-                let at = list::item_at(parts, i).expect("private match offset");
-                let result = call_this(rt, callback, Value::UNDEFINED, &[matched, at, subject])?;
-                let replacement = js_to_string(rt, result)?;
-                // SAFETY: i is in bounds and parts stays private throughout the call.
-                unsafe { list::set_item_unchecked(rt, parts, i, replacement) };
-            }
-        }
+        kernel.call(rt, &[callback, roots[0], matched, subject])?;
         super::regexp::join_replacement(rt, parts, count)
     })
 }

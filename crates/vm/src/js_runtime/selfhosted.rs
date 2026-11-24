@@ -4,10 +4,14 @@
 
 use abi::Value;
 use compiler::CodeFlags;
+use objects::dict::{self, Dict};
+use objects::list::{self, List};
 use objects::{Gc, MethodDef, PyResult, Rt, attribute, call, descr};
-use crate::function::Function;
+use crate::code::{Code, CodeReplace, JitPolicy};
+use crate::function::{self, Function, FunctionField};
+use crate::jit_api;
 
-use super::{library, name, state_rt, vm_of};
+use super::{int_value, library, name, state_rt, vm_of, weak_collections};
 use crate::registry::StateKey;
 
 pub(super) mod arrays;
@@ -21,27 +25,164 @@ static MODULE: StateKey = StateKey::new("js.internal.es_builtins");
 pub(super) struct CallbackKernel {
     module: &'static str,
     export: &'static str,
-    function: StateKey,
+    template: StateKey,
+    sites: StateKey,
+    helpers: bool,
 }
 
 impl CallbackKernel {
     pub(super) const fn new(module: &'static str, export: &'static str) -> Self {
-        Self { module, export, function: StateKey::new(export) }
+        Self { module, export, template: StateKey::new(export), sites: StateKey::new(export), helpers: false }
     }
 
-    pub(super) fn call(&'static self, rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
-        let mut function = state_rt(rt, &self.function);
-        if function.is_unbound() {
-            return abi::rooted(rt, args.len(), |rt, roots| {
-                roots.copy_from_slice(0, args);
-                let module = library::intrinsic(vm_of(rt), self.module)?;
+    pub(super) const fn with_helpers(module: &'static str, export: &'static str) -> Self {
+        Self { helpers: true, ..Self::new(module, export) }
+    }
+
+    /// Select before any callback is invoked. A native decline is an ordinary
+    /// routing decision, never a request to retry partially executed guest code.
+    pub(super) fn select(&'static self, rt: &mut Rt, callback: Value, this_arg: Value, work: usize) -> PyResult<Option<SelectedKernel>> {
+        if !direct_callback(rt, callback, this_arg, work) { return Ok(None); }
+        let fn_code = Gc::<Function>::exact(callback).expect("eligible callback").code();
+        let key = fn_code.value(rt);
+        let Some(frame) = vm_of(rt).python_frames().next() else { return Ok(None); };
+        let caller = frame.function.code();
+        let Some(pc) = caller.offset_of(frame.pc) else { return Ok(None); };
+        if caller.jit_policy().contains(JitPolicy::NATIVE_BUILTIN) { return Ok(None); }
+        let caller_key = caller.value(rt);
+        let pc_key = int_value(i64::from(pc));
+
+        // Neither caller nor callback is kept alive by this cache. A site
+        // admits at most two distinct live callback codes; the third takes the
+        // native path without growing another trace tree. Closures with the same
+        // code share the clone, but pass their actual captures on each call.
+        let mut outer = state_rt(rt, &self.sites);
+        if outer.is_unbound() {
+            outer = weak_collections::new_map(rt)?;
+            vm_of(rt).set_state(&self.sites, outer);
+        }
+        let sites = if let Some(sites) = weak_collections::trusted_get(outer, caller_key) {
+            Gc::<Dict>::exact(sites).expect("kernel call-site table")
+        } else {
+            let sites = dict::with_capacity(rt, 1)?;
+            weak_collections::put(rt, outer, caller_key, sites.value(rt))?;
+            sites
+        };
+        let arms = if let Some(arms) = dict::lookup_fast(rt, sites, pc_key).flatten() { arms } else {
+            let arms = weak_collections::new_map(rt)?;
+            dict::setitem(rt, sites, pc_key, arms)?;
+            arms
+        };
+        let state = match weak_collections::trusted_get(arms, key) {
+            Some(value) if value == Value::FALSE => return Ok(None),
+            Some(value) if value.is_list() => Gc::<List>::exact(value).expect("kernel trial state"),
+            seen => {
+                if seen.is_none() {
+                    if weak_collections::trusted_len(arms) >= 2 { return Ok(None); }
+                    if work < 32 * usize::from(vm_of(rt).config().jit_hotloop.max(1)) {
+                        // For a medium traversal, demonstrate reuse before paying
+                        // for a private code object and its machine-code tree.
+                        weak_collections::put(rt, arms, key, Value::TRUE)?;
+                        return Ok(None);
+                    }
+                }
+                let (function, scope) = self.specialize(rt)?;
+                let state = list::from_slice(rt, &[function, scope.value(rt), int_value(TRIAL_CALLS), int_value(0), int_value(0)])?;
+                weak_collections::put(rt, arms, key, state)?;
+                if vm_of(rt).config().jit_dump & crate::state::JIT_DUMP_TRACE != 0 {
+                    let name = |code: Gc<Code>| Gc::<objects::string::Str>::downcast(code.qualname()).map_or_else(|| "?".into(), |s| s.to_string());
+                    eprintln!("[jit] callback kernel {} at {} pc {pc}: {}", self.export, name(caller), name(fn_code));
+                }
+                Gc::<List>::exact(state).expect("private trial state")
+            }
+        };
+        let field = |index| list::item_at(state, index).expect("kernel trial field");
+        let mut remaining = field(2).as_int();
+        let mut window = field(3).as_int();
+        if remaining == 0 {
+            let scope = Gc::<Code>::downcast(field(1)).expect("kernel code");
+            let (live, entries) = coverage(vm_of(rt), scope, fn_code, self.helpers);
+            let previous = field(4).as_int() as u64;
+            // A single interpreter-to-trace reentry for every few steps is not
+            // a sustained native loop. Account for the O(n log n) comparisons
+            // of a sorting kernel, rather than treating every merge as a deopt.
+            if !live || entries.saturating_sub(previous) > (window as u64 / 4).max(2) {
+                if vm_of(rt).config().jit_dump & crate::state::JIT_DUMP_TRACE != 0 {
+                    eprintln!("[jit] callback kernel {} pc {pc} to native: covered={live}, reentries={}, work={window}", self.export, entries.saturating_sub(previous));
+                }
+                weak_collections::put(rt, arms, key, Value::FALSE)?;
+                return Ok(None);
+            }
+            set_trial(rt, state, 4, capped(entries));
+            remaining = REVIEW_CALLS;
+            window = 0;
+        }
+        let steps = if self.helpers { work.saturating_mul(work.ilog2() as usize + 1) } else { work };
+        set_trial(rt, state, 2, remaining - 1);
+        set_trial(rt, state, 3, capped((window as u64).saturating_add(steps as u64)));
+        Ok(Some(SelectedKernel(field(0))))
+    }
+
+    fn specialize(&'static self, rt: &mut Rt) -> PyResult<(Value, Gc<Code>)> {
+        if self.helpers {
+            let (module, scope) = library::fresh_intrinsic(vm_of(rt), self.module)?;
+            return abi::rooted(rt, 2, |rt, roots| {
+                roots.set(0, module);
+                roots.set(1, scope.value(rt));
                 let key = name(rt, self.export)?;
-                function = attribute::getattr(rt, module, key)?;
-                vm_of(rt).set_state(&self.function, function);
-                call::call(rt, function, roots, Value::NONE)
+                Ok((attribute::getattr(rt, roots[0], key)?, scope))
             });
         }
-        call::call(rt, function, args, Value::NONE)
+        // Leaf kernels call only parameters or intrinsics. Share their immutable
+        // environment/metadata, but never quickened words, hot counters or anchors.
+        let mut template = state_rt(rt, &self.template);
+        if template.is_unbound() {
+            let module = library::intrinsic(vm_of(rt), self.module)?;
+            let key = name(rt, self.export)?;
+            template = attribute::getattr(rt, module, key)?;
+            vm_of(rt).set_state(&self.template, template);
+        }
+        let template = Gc::<Function>::exact(template).expect("private bytecode export");
+        let vm = vm_of(rt);
+        let code = crate::code::replace(vm, template.code(), &CodeReplace::default())?;
+        code.add_jit_policy(JitPolicy::NATIVE_BUILTIN);
+        let cloned = function::new(vm, code, template.globals(), template.builtins())?;
+        if !template.closure().is_none() { function::set_field(vm, cloned, FunctionField::Closure, template.closure()); }
+        Ok((cloned.value(&vm.rt), code))
+    }
+}
+
+const TRIAL_CALLS: i64 = 2;
+const REVIEW_CALLS: i64 = 16;
+
+fn capped(n: u64) -> i64 { n.min((1 << 46) - 1) as i64 }
+
+fn set_trial(rt: &Rt, state: Gc<List>, index: usize, n: i64) {
+    // SAFETY: every state is our own private five-slot dense list.
+    unsafe { list::set_item_unchecked(rt, state, index, int_value(n)) };
+}
+
+fn coverage(vm: &crate::VmThread, code: Gc<Code>, callback: Gc<Code>, children: bool) -> (bool, u64) {
+    let stats = jit_api::callback_loop_coverage(vm, code, callback);
+    let mut live = stats.productive;
+    let mut count = stats.entries;
+    if children {
+        for &constant in code.consts() {
+            if let Some(child) = Gc::<Code>::downcast(constant) {
+                let (nested, entries) = coverage(vm, child, callback, true);
+                live |= nested;
+                count = count.saturating_add(entries);
+            }
+        }
+    }
+    (live, count)
+}
+
+pub(super) struct SelectedKernel(Value);
+
+impl SelectedKernel {
+    pub(super) fn call(self, rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
+        call::call(rt, self.0, args, Value::NONE)
     }
 }
 
@@ -51,14 +192,24 @@ impl CallbackKernel {
 pub(super) fn direct_callback(rt: &Rt, callback: Value, this_arg: Value, count: usize) -> bool {
     // SAFETY: js_runtime builtins always receive the active VM runtime.
     let vm = unsafe { crate::VmThread::from_rt_ref(rt) };
-    if !this_arg.is_undefined() || !vm.config().jit || count < usize::from(vm.config().jit_hotloop.max(1))
+    // A helper loop first interprets its prefix and records/compiles a native
+    // pass. A traversal barely over the hot threshold cannot amortize that.
+    let minimum = 4 * usize::from(vm.config().jit_hotloop.max(1));
+    if !this_arg.is_undefined() || !vm.config().jit || count < minimum
         || vm.tracing_active() || rt.heap().alloc_observed()
     {
         return false;
     }
     let Some(function) = Gc::<Function>::exact(callback) else { return false };
     let code = function.code();
+    // A large or looping body wants its own entry/loop traces. Nesting the
+    // builtin driver around such calls replaces a cheap native traversal with
+    // interpreted loop bookkeeping, but cannot inline the work.
     code.has_flags(CodeFlags::JS | CodeFlags::OPTIMIZED) && !code.is_resumable()
+        && !code.jit_policy().contains(JitPolicy::NO_INLINE)
+        && code.flags() & (CodeFlags::JS_ARGUMENTS | CodeFlags::VARARGS | CodeFlags::VARKEYWORDS).bits() == 0
+        && code.kwonly() == 0
+        && code.frame_bound_for_callback()
         && (!code.has_flags(CodeFlags::METHOD) || code.has_flags(CodeFlags::JS_THIS))
 }
 

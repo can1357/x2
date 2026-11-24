@@ -1497,7 +1497,7 @@ pub(super) fn join_replacement(rt: &mut Rt, parts: Gc<list::List>, count: usize)
 /// finished. Building the arguments uses capture ranges, not getters on result objects.
 fn replace_match_callbacks(
     rt: &mut Rt, program: &Program, units: Input<'_>, results: &[Found], subject: Value, callback: Value,
-) -> PyResult<Value> {
+) -> PyResult<Option<Value>> {
     static DIRECT: super::selfhosted::CallbackKernel =
         super::selfhosted::CallbackKernel::new("internal:callback-replace", "replaceMatches");
     static WIDE: super::selfhosted::CallbackKernel =
@@ -1508,6 +1508,8 @@ fn replace_match_callbacks(
     // unmapped arguments object has an own intrinsic iterator even if the callback
     // replaces Array.prototype[Symbol.iterator]; spreading a guest array would not.
     let wide = arity > 6;
+    let body = if wide { &WIDE } else { &DIRECT };
+    let Some(kernel) = body.select(rt, callback, Value::UNDEFINED, results.len())? else { return Ok(None); };
     let stride = if wide { 2 } else { arity + 1 };
     let capacity = results.len().checked_mul(stride).and_then(|n| n.checked_add(1))
         .ok_or_else(|| rt.raise(objects::Exc::MemoryError, objects::ErrArg::Empty))?;
@@ -1538,11 +1540,11 @@ fn replace_match_callbacks(
         let tail = input_string(rt, units, next, units.len())?;
         list::append(rt, parts, tail)?;
         if wide {
-            WIDE.call(rt, &[callback, roots[0]])?;
+            kernel.call(rt, &[callback, roots[0]])?;
         } else {
-            DIRECT.call(rt, &[callback, roots[0], int_value(arity as i64)])?;
+            kernel.call(rt, &[callback, roots[0], int_value(arity as i64)])?;
         }
-        join_replacement(rt, parts, results.len() * 2 + 1)
+        join_replacement(rt, parts, results.len() * 2 + 1).map(Some)
     }).map_err(|_| rt.raise(objects::Exc::MemoryError, objects::ErrArg::Empty))?
 }
 
@@ -1601,9 +1603,9 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
             };
             if results.is_empty() { return Ok(subject); }
             if flags.global && functional
-                && super::selfhosted::direct_callback(rt, replacement, Value::UNDEFINED, results.len())
+                && let Some(result) = replace_match_callbacks(rt, &program, units, &results, subject, replacement)?
             {
-                return replace_match_callbacks(rt, &program, units, &results, subject, replacement);
+                return Ok(result);
             }
             let callback = functional.then(|| super::callback::Callback::new(replacement, Value::UNDEFINED));
             let mut out = Vec::with_capacity(units.len());

@@ -26,7 +26,7 @@ pub use table::Cursor;
 use table::{Key, Table};
 
 use super::ops_helpers::{get_elem, lookup_array_index};
-use super::selfhosted::{CallbackKernel, direct_callback, kernel_native};
+use super::selfhosted::{CallbackKernel, kernel_native};
 use super::{
     JS_MAP_TYPE, JS_SET_TYPE, int_value, is_callable, is_js_instance, name, new_str,
     registered, type_error, type_rt,
@@ -391,14 +391,14 @@ fn for_each(
         return Err(type_error(rt, not_callable));
     }
     let target = storage(rt, this)?;
-    if direct_callback(rt, callback, this_arg, table::of(&target).len()) {
-        static KERNEL: CallbackKernel =
-            CallbackKernel::new("internal:callback-collections", "collectionForEach");
+    static KERNEL: CallbackKernel =
+        CallbackKernel::new("internal:callback-collections", "collectionForEach");
+    if let Some(kernel) = KERNEL.select(rt, callback, this_arg, table::of(&target).len())? {
         let step = kernel_native(rt, &FOR_EACH_STEP_KEY, &FOR_EACH_STEP)?;
         let cursor = alloc_iterator(rt, target, is_map(rt, this), Pick::Entries)?;
         return abi::rooted(rt, 1, |rt, roots| {
             roots.set(0, cursor);
-            KERNEL.call(rt, &[this, callback, cursor, step])
+            kernel.call(rt, &[this, callback, cursor, step])
         });
     }
     let callback = super::callback::Callback::new(callback, this_arg);

@@ -1592,6 +1592,21 @@ is coerced before the next invocation. Private kernels are loaded separately fro
 user-importable library modules, never consult a user-overridden callback `.call`,
 and do not contribute frames to `Error.stackTraceLimit`.
 
+Callback loop PCs are private to a `(builtin, caller Code, caller PC, callback Code)`
+specialization. Kernel bodies receive the live callback value, never a cached closure.
+Sort also specializes its helper functions: its comparison loops live in the run
+detector, gallops and merges, not just in `sortValues`. Caller and callback tables use
+weak identity keys. A site with more than two live callback codes sends additional
+callbacks through the native driver; one-off medium traversals and large/looping
+callbacks likewise avoid compiling unamortized driver code.
+
+After two trial invocations the runtime looks for a live closed kernel loop containing
+an inlined frame for the callback; a bridge or an unrelated loop does not count.
+Existing slow/fast trace-entry counters detect repeated returns to the dispatcher.
+An unproductive specialization yields future invocations to the native path; productive
+ones are sampled again every sixteen invocations. Selection never replays an element,
+times guest code, or performs shadow invocations.
+
 **Call shapes** (`calls.rs`). How each call becomes a frame or a call:
 
 | Callee | Window, values | IR |

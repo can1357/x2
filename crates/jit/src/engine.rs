@@ -67,8 +67,8 @@ use vm::code::{Code, JitPolicy};
 use vm::frame::kbase_of;
 use vm::function::Function;
 use vm::jit_api::{
-    AnchorKind, CodeCounters, EXIT_CONTINUE, EXIT_RAISE, EntrySlot, JitEngine, NOT_ENTERED, PatchError, RESTART,
-    RecordSink, patch_anchor, unpatch_anchor,
+    AnchorKind, CallbackLoopCoverage, CodeCounters, EXIT_CONTINUE, EXIT_RAISE, EntrySlot,
+    JitEngine, NOT_ENTERED, PatchError, RESTART, RecordSink, patch_anchor, unpatch_anchor,
 };
 use vm::state::{JIT_DUMP_ASM, JIT_DUMP_BC, JIT_DUMP_TRACE};
 use vm::{VmConfig, VmThread};
@@ -5201,6 +5201,41 @@ impl JitEngine for Engine {
     fn set_recording_allowed(&self, allowed: bool) {
         // `--jit-stress` records start-up code too: its coverage is the point.
         self.recording_allowed.set(allowed || self.options.stress);
+    }
+
+    fn callback_loop_coverage(&self, kernel: Gc<Code>, callback: Gc<Code>) -> CallbackLoopCoverage {
+        let mut coverage = CallbackLoopCoverage::default();
+        if self.flush_pending.get() {
+            return coverage;
+        }
+        let state = self.state.borrow();
+        for &header in kernel.loops() {
+            // Retirement removes the anchor, not necessarily the trace. A baseline
+            // or armed stitch anchor has no corresponding entry in `traces`.
+            let Some(trace) = state.anchors.get(&kernel.at(header).addr())
+                .and_then(|anchor| state.traces.get(&anchor.trace))
+            else {
+                continue;
+            };
+            if trace.code != kernel || trace.kind != AnchorKind::Loop || trace.parent.is_some()
+                || trace.generation.retired.get() || !self.deps.valid(trace.id)
+                || trace.tail.get().is_some() || trace.max_frames.get() == 0
+            {
+                continue;
+            }
+            // A trace without LOOP has a tail at its last snapshot. Require positive
+            // evidence from a frame in this root itself, not a linked side or entry.
+            // A trivial inline with no exit in its body may leave only a rooted
+            // function/code guard. Roots don't identify a guard vs. an incidental
+            // constant; in that case conservatively let the caller go native.
+            if trace.snapshots.iter().any(|exit| {
+                exit.frames.iter().any(|frame| frame.function.code() == Some(callback))
+            }) {
+                coverage.productive = true;
+                coverage.entries = coverage.entries.saturating_add(trace.all_entries());
+            }
+        }
+        coverage
     }
 
     fn code_counters(&self, code: Gc<Code>) -> CodeCounters {

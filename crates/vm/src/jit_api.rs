@@ -304,6 +304,11 @@ pub trait JitEngine {
         CodeCounters::default()
     }
 
+    /// Active closed native loops rooted in `kernel` that inlined `callback`.
+    fn callback_loop_coverage(&self, _kernel: Gc<Code>, _callback: Gc<Code>) -> CallbackLoopCoverage {
+        CallbackLoopCoverage::default()
+    }
+
     /// The engine as `Any`, for its own crate to reach its concrete type.
     fn as_any(&self) -> &dyn Any;
 }
@@ -324,6 +329,27 @@ pub fn code_counters(vm: &VmThread, code: Gc<Code>) -> CodeCounters {
     vm.jit_engine_ptr().map_or_else(CodeCounters::default, |engine| {
         // SAFETY: a registered engine is a live box owned by `vm`'s interpreter.
         unsafe { engine.as_ref() }.code_counters(code)
+    })
+}
+
+/// A point-in-time observation of the installed root loops that inlined a callback.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CallbackLoopCoverage {
+    /// At least one such loop is active, even if it has not been entered yet.
+    pub productive: bool,
+    /// Total slow and fast native entries of those loops, not iterations. Can fall
+    /// when a trace retires or the engine flushes.
+    pub entries: u64,
+}
+
+/// [`JitEngine::callback_loop_coverage`] of `vm`'s engine; no coverage without one.
+pub fn callback_loop_coverage(vm: &VmThread, kernel: Gc<Code>, callback: Gc<Code>) -> CallbackLoopCoverage {
+    if vm.jit_local.inhibited.get() {
+        return CallbackLoopCoverage::default();
+    }
+    vm.jit_engine_ptr().map_or_else(CallbackLoopCoverage::default, |engine| {
+        // SAFETY: a registered engine is a live box owned by `vm`'s interpreter.
+        unsafe { engine.as_ref() }.callback_loop_coverage(kernel, callback)
     })
 }
 

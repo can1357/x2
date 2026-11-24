@@ -1097,6 +1097,28 @@ impl Code {
         self.canon_words.get() as usize
     }
 
+    /// Admission budget for a bytecode loop specialized to this callback. No
+    /// deferred body is compiled just to decide which driver should run it.
+    pub(crate) fn frame_bound_for_callback(&self) -> bool {
+        if self.framesize() > 32 { return false; }
+        if self.is_prepared() {
+            return self.canon_len() <= 64 && self.loops().is_empty() && self.exceptions().is_empty();
+        }
+        if let Some(unit) = self.pending_unit() {
+            return unit.code.len() <= 64 && unit.loops.is_empty() && unit.exceptions.is_empty();
+        }
+        if self.pending_lazy_js().is_some() {
+            // Source only: do not compile the callback for this decision. If the
+            // native traversal invokes it, the next visit can consult real bytecode.
+            return false;
+        }
+        // SAFETY: the remaining pending representation owns a Blob, as in free_count.
+        // This lookup cannot allocate or run code while borrowing it.
+        let blob = unsafe { self.pending.get().cast::<Blob>().as_ref() }.expect("pending blob");
+        let unit = blob.unit(self.blob_unit.get()).expect("indexed code unit");
+        unit.code().len() <= 64 && unit.loops().len() == 0 && unit.exceptions().len() == 0
+    }
+
     /// `co_argcount`: positional parameters, positional-only included.
     #[inline]
     pub const fn argcount(&self) -> usize {
