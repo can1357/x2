@@ -28,7 +28,7 @@ use objects::native::{self, NativeObject};
 use objects::string::{self, Str};
 use objects::{ErrArg, Exc, Gc, PyResult, Rt, int, numeric, object_of};
 
-use super::super::{bigint, number_value};
+use super::super::{bigint, number_value, ops_helpers, symbols};
 
 /// An index slot holding no entry.
 const EMPTY: u32 = u32::MAX;
@@ -397,6 +397,47 @@ impl Table {
     #[inline]
     pub(super) fn has(&self, key: Key) -> bool {
         self.find(key).is_some()
+    }
+
+    /// Compare insertion-ordered entries without materializing JS iterators. Probe by
+    /// SameValueZero first; distinct object keys can still match structurally. `child`
+    /// must not mutate either table or run guest code while entries are borrowed.
+    pub(super) fn deep_equal(
+        &self, other: &Self, map: bool, mut child: impl FnMut(Value, Value) -> Option<bool>,
+    ) -> Option<bool> {
+        if self.len() != other.len() {
+            return Some(false);
+        }
+        for entry in self.entries.borrow().iter().filter(|entry| entry.is_live()) {
+            let key = Key { value: entry.key, hash: entry.hash };
+            let hit = other.get(key);
+            if !map && hit.is_some() {
+                continue;
+            }
+            let value = if ops_helpers::is_primitive(entry.key) || symbols::is_symbol_value(entry.key) {
+                // Primitive keys are unique under SameValueZero. No other entry can match.
+                let Some(value) = hit else { return Some(false) };
+                value
+            } else if let Some(value) = hit && !value.is_undefined() {
+                value
+            } else {
+                // Bun also searches in insertion order when Map.get returns undefined.
+                // An earlier structurally equal key can have a different value.
+                let mut found = None;
+                for candidate in other.entries.borrow().iter().filter(|entry| entry.is_live()) {
+                    if child(entry.key, candidate.key)? {
+                        found = Some(candidate.value.get());
+                        break;
+                    }
+                }
+                let Some(value) = found else { return Some(false) };
+                value
+            };
+            if map && !child(entry.value.get(), value)? {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     /// Sets `key` to `value`, keeping the position (and original key) of an existing entry.

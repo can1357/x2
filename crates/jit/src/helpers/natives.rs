@@ -9,6 +9,8 @@ use vm::js_runtime::{JsLeaf, js_to_number};
 use super::{ALLOC_RAISE, ANYTHING, ArgKind, Effects, IrType, TH, VL, runtime, tool_active};
 
 super::js_helpers!(natives;
+    /// Callback-free deep equality on live data; UNBOUND replays an observable comparison.
+    JS_DEEP_EQUALS => ("js_deep_equals", deep_equals, &[TH, VL, VL, VL], IrType::VAL, Effects::LOAD),
     /// Fixed-arity math, string, and read-only array/object operations.
     JS_LEAF => ("js_leaf", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
     /// Floor, ceiling, truncation and fround on checked number arguments.
@@ -87,6 +89,12 @@ unsafe extern "C" fn receiver_call(
     let args = [a0, a1, a2];
     let count = usize::try_from(count).unwrap_or(0).min(args.len());
     to_abi(objects::call::call_with_self(rt, callee, this, &args[..count], Value::NONE))
+}
+
+unsafe extern "C" fn deep_equals(th: *mut Thread, a: Value, b: Value, strict: Value) -> u64 {
+    // SAFETY: the running trace owns the thread and holds the operands live.
+    vm::js_runtime::try_deep_equals(unsafe { runtime(th) }, a, b, strict)
+        .map_or(Value::UNBOUND, Value::from_bool).to_bits()
 }
 
 /// The trace holds the native arguments live and publishes its state for allocating entries.

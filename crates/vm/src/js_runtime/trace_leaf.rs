@@ -37,6 +37,7 @@ pub enum JsLeaf {
     ObjectKeys,
     ObjectHasOwn,
     ObjectHasOwnProperty,
+    DeepEquals,
     MapGet,
     MapSet,
     MapHas,
@@ -87,6 +88,8 @@ impl JsLeaf {
                 "fround" => Fround,
                 _ => return None,
             }
+        } else if in_table(super::runtime_native::RUNTIME_FUNCTIONS) && def.name == "deepEquals" {
+            DeepEquals
         } else if in_table(globals::OBJECT_STATICS) {
             match def.name {
                 "keys" => ObjectKeys,
@@ -200,6 +203,7 @@ impl JsLeaf {
         use JsLeaf::*;
         match self {
             Min | Max | ArrayPush => None,
+            DeepEquals => Some(3),
             ArrayPop | StringUpper | StringLower | MapKeys | MapValues | MapEntries | MapSize
             | SetKeys | SetEntries | SetSize | IteratorNext => Some(0),
             Imul | ArraySlice | ArrayIndexOf | StringIndexOf | StringSlice | ObjectHasOwn
@@ -243,6 +247,8 @@ impl JsLeaf {
                 collections::trace_key_supported(a0)
                     && collections::trace_storage(rt, receiver, self.map()).is_some()
             }
+            // The recorder checks arity and the third (strict) argument for DeepEquals.
+            DeepEquals => true,
             Min | Max => false,
         }
     }

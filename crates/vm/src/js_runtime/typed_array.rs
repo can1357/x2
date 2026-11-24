@@ -259,7 +259,7 @@ fn is_buffer_accessor(text: Gc<Str>) -> bool {
 
 /// Whether `value` is a typed array, `ArrayBuffer`/`SharedArrayBuffer` or `DataView` of any
 /// class: one whose named and symbol-keyed own properties live in [`expando_storage`].
-fn is_buffer_family(value: Value) -> bool {
+pub(super) fn is_buffer_family(value: Value) -> bool {
     payload(&value).is_some() || array_buffer(&value).is_some() || data_view(&value).is_some()
 }
 

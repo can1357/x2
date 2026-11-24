@@ -448,7 +448,8 @@ fn file_text(namespace: Value) -> String {
 /// import, `name` = `default`) stores to read the export through: the dict holding the
 /// export under its own name when it resolves to one that is initialized (a module's
 /// globals, so each read is an ordinary property read the inline caches and the JIT keep
-/// fast, and still live), else the namespace itself (renamed, still unlinked or, in an
+/// fast, and still live), or the original holder of a same-name explicit attribute
+/// re-export. Otherwise keep the namespace (renamed, still unlinked or, in an
 /// import cycle, uninitialized exports, whose reads throw `ReferenceError`), or what a
 /// Python module's binding reads through ([`python_binding`]).
 ///
@@ -462,14 +463,20 @@ pub(super) fn binding(vm: &mut VmThread, module: Value, export: Value) -> PyResu
     if !is_namespace(module) {
         return python_binding(rt, module, export);
     }
-    if let Resolution::Local(env, key) = resolve_export(rt, module, export, &mut Vec::new())?
-        && same_str(key, export)
-        && Gc::<Dict>::exact(env.value(rt)).is_some()
-        && dict::lookup(rt, env, key)?.is_some()
-    {
-        return Ok(env.value(rt));
+    let mut path = Vec::new();
+    match resolve_export(rt, module, export, &mut path)? {
+        Resolution::Local(env, key) if same_str(key, export) && Gc::<Dict>::exact(env.value(rt)).is_some()
+            && dict::lookup(rt, env, key)?.is_some() => Ok(env.value(rt)),
+        // `read(Attribute)` is exactly holder[key]. Bind the holder, not today's value:
+        // replacement, accessors and missing attributes still use ordinary JS lookup.
+        // Do not bypass `export *`, whose visibility can depend on Python's live __all__.
+        Resolution::Attribute(holder, key) if same_str(key, export) && path.iter().all(|(ns, name)| {
+            let data = namespace_data(ns).expect("visited module namespace");
+            let exports = Gc::<Dict>::exact(data.exports.get()).expect("export table");
+            dict::lookup_fast(rt, exports, *name).is_some_and(|entry| entry.is_some())
+        }) => Ok(holder),
+        _ => Ok(module),
     }
-    Ok(module)
 }
 
 /// What an import of `export` from the Python module `module` reads through: the module

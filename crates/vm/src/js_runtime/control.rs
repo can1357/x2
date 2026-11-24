@@ -864,10 +864,11 @@ fn enumerate(rt: &mut Rt, source: Value) -> PyResult<Value> {
 }
 
 /// Whether `object`'s own keys come from its internal methods rather than a dict: proxies,
-/// class views, compiled functions, arrays with property descriptors or named properties
+/// buffer-family objects, class views, compiled functions, arrays with descriptors or named properties
 /// (their dict is `array_props`' sidecar) and instances of classes extending `Array`.
 fn generic_layer(rt: &Rt, object: Value) -> bool {
     super::proxy::is_proxy(rt, object)
+        || super::typed_array::is_buffer_family(object)
         || super::class_prototype::uses_class_prototype_protocol(rt, object)
         || super::function_props::js_function(object).is_some()
         || super::js_array(rt, object).is_some_and(|items| {

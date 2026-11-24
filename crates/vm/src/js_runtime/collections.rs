@@ -601,6 +601,22 @@ pub(super) fn trace_storage(rt: &Rt, this: Value, map: bool) -> Option<Value> {
     native::get::<Table>(&storage).is_some().then_some(storage)
 }
 
+/// Compare two collections of the same exact builtin class through their internal slots.
+pub(super) fn deep_equal(
+    rt: &Rt, a: Value, b: Value, child: impl FnMut(Value, Value) -> Option<bool>,
+) -> Option<bool> {
+    let ty = rt.type_of(a);
+    if ty != rt.type_of(b) {
+        return None;
+    }
+    let map = Some(ty) == type_rt(rt, &JS_MAP_TYPE);
+    if !map && Some(ty) != type_rt(rt, &JS_SET_TYPE) {
+        return None;
+    }
+    let (left, right) = (exact_storage(rt, a)?, exact_storage(rt, b)?);
+    table::of(&left).deep_equal(table::of(&right), map, child)
+}
+
 /// The observed result of a Map/Set identity probe and the offsets needed to run it in IR.
 pub struct CollectionProbe {
     /// Offsets of the mask, slot pointer and entry pointer in the storage object.

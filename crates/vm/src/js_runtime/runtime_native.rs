@@ -189,8 +189,10 @@ fn set_jit_deferral(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 value_entry!(set_jit_deferral_entry, set_jit_deferral, a);
 static SET_JIT_DEFERRAL_SIG: NativeSig = value_sig(set_jit_deferral_entry as *const (), V1);
 
-static RUNTIME_FUNCTIONS: &[MethodDef] = &[
+pub(super) static RUNTIME_FUNCTIONS: &[MethodDef] = &[
     super::color::METHOD,
+    super::deep_equals::METHOD,
+    positional("deepEqualsWithStack", 4, super::deep_equals::with_stack),
     super::wyhash::METHOD,
     positional("gc", 1, gc),
     positional("heapSize", 0, heap_size_native).with_sig(&HEAP_SIZE_SIG),

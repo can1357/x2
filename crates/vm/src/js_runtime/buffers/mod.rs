@@ -128,6 +128,16 @@ pub(crate) fn codec_natives(rt: &mut Rt) -> PyResult<Value> {
 // Backing storage.
 // ---------------------------------------------------------------------------------------
 
+/// Only live VM-owned storage can be borrowed for a synchronous bulk read. Shared,
+/// external, and not-yet-initialized cells have no such guarantee.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackingState {
+    Private,
+    NonPrivate,
+    Detached,
+}
+
 /// The live bytes of an `ArrayBuffer`, shared (`Rc`) by the buffer, all its views and the
 /// leases of its Python exports, and by the owner of external storage (a `wasm.Memory`'s
 /// current buffer).
@@ -139,7 +149,7 @@ pub(crate) fn codec_natives(rt: &mut Rt) -> PyResult<Value> {
 pub struct BackingCell {
     data: Cell<*mut u8>,
     byte_len: Cell<usize>,
-    detached: Cell<bool>,
+    state: Cell<BackingState>,
     /// Python acquisitions of these bytes (memoryviews, C `Py_buffer`s); detaching or moving
     /// the storage is refused while any is held.
     exports: ExportCounter,
@@ -214,7 +224,7 @@ impl BackingCell {
         Rc::new(Self {
             data: Cell::new(storage.cast::<u8>()),
             byte_len: Cell::new(byte_len),
-            detached: Cell::new(false),
+            state: Cell::new(BackingState::Private),
             exports: ExportCounter::new(),
             owned: Cell::new(storage),
             pin: None,
@@ -227,7 +237,7 @@ impl BackingCell {
         Rc::new(Self {
             data: Cell::new(store.data()),
             byte_len: Cell::new(store.len()),
-            detached: Cell::new(false),
+            state: Cell::new(BackingState::NonPrivate),
             exports: ExportCounter::new(),
             owned: Cell::new(no_allocation()),
             pin: None,
@@ -257,7 +267,7 @@ impl BackingCell {
         Rc::new(Self {
             data: Cell::new(NonNull::dangling().as_ptr()),
             byte_len: Cell::new(0),
-            detached: Cell::new(false),
+            state: Cell::new(BackingState::NonPrivate),
             exports: ExportCounter::new(),
             owned: Cell::new(no_allocation()),
             pin: None,
@@ -277,7 +287,7 @@ impl BackingCell {
         Self {
             data: Cell::new(if data.is_null() { NonNull::dangling().as_ptr() } else { data }),
             byte_len: Cell::new(byte_len),
-            detached: Cell::new(false),
+            state: Cell::new(BackingState::NonPrivate),
             exports: ExportCounter::new(),
             owned: Cell::new(no_allocation()),
             pin,
@@ -297,7 +307,12 @@ impl BackingCell {
 
     /// Whether the cell was detached.
     pub fn is_detached(&self) -> bool {
-        self.detached.get()
+        self.state.get() == BackingState::Detached
+    }
+
+    /// Can this interpreter borrow the live bytes until the next guest call?
+    fn can_compare(&self) -> bool {
+        self.state.get() == BackingState::Private && self.exports.active() == 0
     }
 
     /// Changes the visible length of a live cell (growth of external storage).
@@ -306,7 +321,7 @@ impl BackingCell {
     /// For an external cell, [`Self::external`]'s contract holds for the new length; for an
     /// owned one, `byte_len` does not exceed the owned capacity. The cell is not detached.
     pub unsafe fn set_byte_len(&self, byte_len: usize) {
-        debug_assert!(!self.detached.get());
+        debug_assert!(!self.is_detached());
         debug_assert!(self.owned.get().is_null() || byte_len <= self.owned.get().len());
         self.byte_len.set(byte_len);
     }
@@ -316,7 +331,7 @@ impl BackingCell {
     pub fn detach(&self) {
         self.byte_len.set(0);
         self.data.set(NonNull::dangling().as_ptr());
-        self.detached.set(true);
+        self.state.set(BackingState::Detached);
         if self.exports.active() == 0 {
             free(self.owned.replace(no_allocation()));
         }
@@ -348,7 +363,7 @@ impl BackingCell {
 
     /// The visible span when live.
     fn live_span(&self) -> Option<(*mut u8, usize)> {
-        (!self.detached.get()).then(|| (self.data.get(), self.byte_len.get()))
+        (!self.is_detached()).then(|| (self.data.get(), self.byte_len.get()))
     }
 }
 
@@ -488,6 +503,14 @@ impl JsArrayBuffer {
         self.flags.get() & BUFFER_SHARED != 0
     }
 
+    /// Backing safe for a synchronous native comparison (including an already detached
+    /// buffer). Shared, externally owned and currently exported bytes may change without
+    /// this interpreter running any guest code; do not borrow those for a bulk read.
+    pub(super) fn private_comparison_cell(&self) -> Option<&BackingCell> {
+        let cell = self.cell.get();
+        (!self.has(BUFFER_SHARED | BUFFER_FOREIGN) && (cell.is_detached() || cell.can_compare())).then_some(cell)
+    }
+
     /// The expando dict of an exact builtin buffer, if any property was stored.
     pub(crate) fn expandos(&self) -> Option<Gc<Dict>> {
         Gc::<Dict>::exact(self.expandos.get())
@@ -521,6 +544,11 @@ pub fn builtin_array_buffer<'a>(rt: &Rt, value: &'a Value) -> Option<&'a JsArray
 
 /// Allocates an `ArrayBuffer` of class `class` over `cell`.
 fn new_array_buffer(rt: &mut Rt, class: Gc<Type>, cell: Rc<BackingCell>, max: usize, flags: u8, owner: Value) -> PyResult<Value> {
+    // A host may wrap even an originally VM-owned cell. All its aliases (including
+    // previously constructed views) must agree that its bytes are no longer private.
+    if flags & BUFFER_FOREIGN != 0 && !cell.is_detached() {
+        cell.state.set(BackingState::NonPrivate);
+    }
     native::alloc(
         rt,
         class,
@@ -797,12 +825,21 @@ impl ViewCore {
     #[inline(always)]
     fn bounds(&self, shift: u32) -> Option<(*mut u8, usize)> {
         let cell = self.cell.get();
-        if cell.detached.get() {
+        if cell.is_detached() {
             return None;
         }
-        let offset = self.byte_offset.get();
-        let count = if self.is_tracking() {
+        let tracking = self.is_tracking();
+        if tracking {
             cell.sync_shared();
+        }
+        self.live_bounds(cell, shift, tracking)
+    }
+
+    /// Bounds from the view's bound cell, already known live and up to date.
+    #[inline(always)]
+    fn live_bounds(&self, cell: &BackingCell, shift: u32, tracking: bool) -> Option<(*mut u8, usize)> {
+        let offset = self.byte_offset.get();
+        let count = if tracking {
             cell.byte_len.get().checked_sub(offset)? >> shift
         } else {
             if self.byte_end.get() > cell.byte_len.get() {
@@ -979,6 +1016,19 @@ impl JsTypedArray {
     pub fn byte_span(&self) -> Option<(*mut u8, usize)> {
         let shift = self.kind().shift();
         self.core.bounds(shift).map(|(data, count)| (data, count << shift))
+    }
+
+    /// Private, unexported bytes of the current live view, valid only until guest code
+    /// runs. Read the cell bound to this view, not its buffer object's (possibly rebound)
+    /// cell. Pending views and pre-initialization buffer cells are never private.
+    #[inline]
+    pub(super) fn private_comparison_span(&self) -> Option<(*mut u8, usize)> {
+        let cell = self.core.cell.get();
+        if !cell.can_compare() {
+            return None;
+        }
+        let shift = self.kind().shift();
+        self.core.live_bounds(cell, shift, self.core.is_tracking()).map(|(data, count)| (data, count << shift))
     }
 
     /// `ta[index]` for a canonical integer index: the element, or `undefined` out of bounds.

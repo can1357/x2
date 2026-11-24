@@ -27,6 +27,7 @@ mod collections;
 pub(crate) mod commonjs;
 mod control;
 mod date;
+mod deep_equals;
 mod dirs;
 mod dynamic_source;
 #[cfg(not(target_os = "emscripten"))]
@@ -135,6 +136,7 @@ pub(crate) use class_prototype::{getter_function, mark_class, ordinary_getter, s
 pub(crate) use ops_helpers::is_primitive;
 
 pub use trace_leaf::{JsLeaf, plain as js_leaf_primitive};
+pub use deep_equals::try_deep_equals;
 pub use web::{btoa_string, try_atob_string};
 pub use control::{
     array_iterator_close_keys, binds_directly, control_quick, default_array_iteration,

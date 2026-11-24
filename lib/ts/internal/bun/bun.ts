@@ -21,7 +21,7 @@ import { invalidArguments, outOfRange } from "internal:bun/errors";
 import { bunInspect, bunInspectTable } from "internal:bun/inspect";
 import { CryptoHasher } from "internal:bun/crypto-hasher";
 import { stringWidth, stripANSI } from "internal:bun/display";
-import { deepEquals } from "internal:bun/equals";
+import { deepEquals } from "internal:runtime";
 import { file, stderr, stdin, stdout, write } from "internal:bun/files";
 import { Glob } from "internal:bun/glob";
 import { hash } from "internal:bun/hash";

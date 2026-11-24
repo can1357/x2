@@ -88,6 +88,11 @@ fn bun_color_formats_and_palette() {
 }
 
 #[test]
+fn deep_equals_graphs_views_and_accessors() {
+    check("deep_equals");
+}
+
+#[test]
 fn terminal_display_columns_and_ansi() {
     check("display");
 }

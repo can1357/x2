@@ -63,7 +63,7 @@ unsafe impl NativeObject for Stream {
 }
 
 /// The flags of a `RegExp`.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Flags {
     indices: bool,
     global: bool,
@@ -403,6 +403,17 @@ pub fn regexp_type(rt: &mut Rt) -> PyResult<Gc<Type>> {
 /// Whether `value` is a JS `RegExp`.
 pub fn is_regexp(rt: &Rt, value: Value) -> bool {
     is_js_instance(rt, value, &JS_REGEXP_TYPE)
+}
+
+/// Bun compares the stored pattern, not the escaped `source` property, and ignores `lastIndex`.
+pub(super) fn deep_equal(rt: &Rt, a: Value, b: Value) -> Option<bool> {
+    if !is_regexp(rt, a) || !is_regexp(rt, b) {
+        return None;
+    }
+    let left = instance::field(rt, a, PROGRAM);
+    let right = instance::field(rt, b, PROGRAM);
+    Some(native::get::<Compiled>(&left)?.flags == native::get::<Compiled>(&right)?.flags
+        && properties::same_value(instance::field(rt, a, SOURCE), instance::field(rt, b, SOURCE)))
 }
 
 /// A `RegExp`'s program and flags.

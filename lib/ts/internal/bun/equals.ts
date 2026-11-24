@@ -13,6 +13,7 @@
 
 import * as builtins from "py:builtins";
 import * as operator from "py:_operator";
+import { deepEqualsWithStack } from "internal:runtime";
 import { isProxy } from "internal:types";
 import { isForeignPython } from "internal:util/inspect";
 import * as types from "node:util/types";
@@ -177,10 +178,21 @@ function sameEntries(left: Dynamic, right: Dynamic): boolean {
     return true;
 }
 
+// Strict views with extra properties reach this path. Shadowing a metadata property
+// does not change the byte range or run its getter when Bun compares the contents.
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+function viewGetter(key: string) {
+    return Object.getOwnPropertyDescriptor(typedArrayPrototype, key)!.get!;
+}
+const viewLength = viewGetter("length");
+const viewByteLength = viewGetter("byteLength");
+const viewByteOffset = viewGetter("byteOffset");
+const viewBuffer = viewGetter("buffer");
+
 /** The byte contents of an ArrayBuffer view or buffer. */
 function bytes(value: Dynamic): Uint8Array {
     return ArrayBuffer.isView(value)
-        ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+        ? new Uint8Array(viewBuffer.call(value), viewByteOffset.call(value), viewByteLength.call(value))
         : new Uint8Array(value);
 }
 
@@ -249,13 +261,14 @@ function specialObjectsDequal(strict: boolean, stack: Stack, c1: Dynamic, c2: Dy
     if (types.isTypedArray(c1)) {
         const kind = typedArrayKind(c1);
         if (!types.isTypedArray(c2) || kind !== typedArrayKind(c2)) return false;
+        const length = viewLength.call(c1);
         const compareOwnProperties =
-            strict && (hasExtraOwnProperties(c1, c1.length) || hasExtraOwnProperties(c2, c2.length));
-        if (c1.byteLength !== c2.byteLength) return false;
+            strict && (hasExtraOwnProperties(c1, length) || hasExtraOwnProperties(c2, viewLength.call(c2)));
+        if (viewByteLength.call(c1) !== viewByteLength.call(c2)) return false;
         let contentsEqual: boolean;
         if (!strict && (kind === "Float16Array" || kind === "Float32Array" || kind === "Float64Array")) {
             contentsEqual = true;
-            for (let i = 0; i < c1.length; i++) {
+            for (let i = 0; i < length; i++) {
                 if (c1[i] !== c2[i]) {
                     contentsEqual = false;
                     break;
@@ -376,6 +389,10 @@ function deepEqualsAt(strict: boolean, v1: Slot, v2: Slot, stack: Stack, addToSt
 
     const { pairs } = stack;
     const length = pairs.length;
+    if (!stack.matchers && length !== 0) {
+        const equal = deepEqualsWithStack(v1, v2, strict, pairs);
+        if (equal !== undefined) return equal;
+    }
     for (let i = 0; i < length; i++) {
         const [first, second] = pairs[i];
         if (first === v1) return second === v2;
@@ -506,12 +523,9 @@ export function equals(a: unknown, b: unknown, strict: boolean): boolean {
     return deepEqualsAt(strict, a, b, { pairs: [], matchers: true }, true);
 }
 
-/** Structural value comparison without interpreting bun:test asymmetric matchers. */
-export function deepEquals(a: unknown, b: unknown, strict: unknown = false): boolean {
-    if (arguments.length < 2) throw new TypeError("Expected 2 values to compare");
-    if (Object.is(a, b)) return true;
-    if (!isObjectLike(a) || !isObjectLike(b)) return false;
-    return deepEqualsAt(strict === true, a, b, { pairs: [], matchers: false }, true);
+/** Semantic path of native `Bun.deepEquals` for comparisons that need the JS object model. */
+export function deepEqualsSlow(a: unknown, b: unknown, strict: boolean): boolean {
+    return deepEqualsAt(strict, a, b, { pairs: [], matchers: false }, true);
 }
 
 /**

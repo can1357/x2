@@ -320,6 +320,14 @@ complete.
 test runner. The offline package cache uses a different, older Wyhash algorithm; the two
 are not interchangeable.
 
+`Bun.deepEquals` and the named `deepEquals` export are the same native function. A named
+import binds to the native module so it sees replacements without resolving the re-export
+on every call. The comparator walks
+plain data, cycles, Map/Set entries and private binary views directly; comparisons that
+need JS property access or Python equality use the shared semantic comparator. `bun:test`
+still interprets asymmetric matchers. Run `target/release/x2 bench/bun_deep_equals.js`
+to time equal and late-unequal pairs without including object construction.
+
 Milestones e and f depend on P7's socket reactor; g is a bundler implementation and the single
 largest work item in this roadmap. Of e, `Bun.serve` runs over `node:http` on that reactor:
 `fetch`/`error` handlers, streamed request and response bodies, `idleTimeout`, Unix sockets and

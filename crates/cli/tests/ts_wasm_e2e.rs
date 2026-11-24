@@ -2603,6 +2603,24 @@ print("interop ok")
 "#;
 
 #[test]
+fn named_attribute_reexports_follow_replacement_and_star_visibility() {
+    let s = Scratch::new("js_attribute_reexport");
+    s.write("state.py", "value = 3\n__all__ = ['value']\ndef update():\n    global value\n    value = 7\n    __all__.clear()\n");
+    s.write("named.mjs", "export { value, value as alias } from './state.py';\n");
+    s.write("star.mjs", "export * from './state.py';\n");
+    let main = s.write("main.mjs", r#"
+import { value, alias } from "./named.mjs";
+import { value as visible } from "./star.mjs";
+import { update } from "./state.py";
+function read() { return [value, alias, visible].join(","); }
+console.log(read());
+update();
+console.log(read());
+"#);
+    assert_eq!(run_ok(&[], &main).0, "3,3,3\n7,7,\n");
+}
+
+#[test]
 fn js_private_module_bindings_and_live_imports_across_tiers() {
     let s = Scratch::new("js_bindings");
     s.write(

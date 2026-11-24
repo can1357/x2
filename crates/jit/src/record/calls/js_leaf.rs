@@ -55,7 +55,9 @@ pub(super) fn record(
         args.end = args.end.min(args.start + limit);
     }
     let value = |index| args.clone().nth(index).map_or(Value::UNDEFINED, |s| rec.value(s));
-    let accepts = if matches!(leaf, JsLeaf::Min | JsLeaf::Max) {
+    let accepts = if leaf == JsLeaf::DeepEquals {
+        args.len() >= 2 && vm::js_runtime::try_deep_equals(runtime(rec), value(0), value(1), value(2)).is_some()
+    } else if matches!(leaf, JsLeaf::Min | JsLeaf::Max) {
         args.clone().all(|slot| js_leaf_primitive(rec.value(slot)))
     } else {
         leaf.accepts(runtime(rec), receiver, value(0), value(1))
@@ -92,6 +94,9 @@ pub(super) fn record(
         let selector = rec.ki64(leaf as i64)?;
         let result = if limit.is_none() {
             variadic(rec, leaf, selector, this, recv_slot, args)?
+        } else if leaf == JsLeaf::DeepEquals {
+            let [a, b, strict] = operands(rec, args)?;
+            helpers::call(rec, natives::JS_DEEP_EQUALS, &[a, b, strict])?
         } else if leaf == JsLeaf::ArrayPop {
             helpers::call(rec, natives::JS_ARRAY_POP, &[this])?
         } else if on_receiver {
