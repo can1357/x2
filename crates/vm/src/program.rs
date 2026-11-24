@@ -1908,7 +1908,10 @@ fn run_target(vm: &mut VmThread, target: &Target, inspect: bool) -> u8 {
                 }
                 #[cfg(not(target_os = "emscripten"))]
                 {
-                    import::compile_ts_main(vm, Path::new(filename), filename, source.clone())
+                    // `-e` supplies its own bytes. An on-disk file with the synthetic name
+                    // must neither override the snippet nor acquire an index for it.
+                    let unit = import::compile_ts_text(vm, source, filename)?;
+                    crate::code::load_owned(vm, unit)
                 }
             })
         }),
@@ -2882,12 +2885,16 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
         Ok(false) => {}
         Err(_) => return fail(vm, inspect),
     }
-    let read = match script_os_path() {
-        Some(original) => fs::read(original),
-        None => fs::read(path),
+    let original = script_os_path();
+    let file = original.as_deref().unwrap_or_else(|| Path::new(path));
+    let ts = is_ts_or_js_file(Path::new(path));
+    let read = if ts {
+        source::TsInput::read(file)
+    } else {
+        fs::read(file).map(source::TsInput::unstamped)
     };
-    let raw = match read {
-        Ok(raw) => raw,
+    let input = match read {
+        Ok(input) => input,
         Err(error) => {
             let errno = error.raw_os_error().unwrap_or(0);
             let reason = error.to_string();
@@ -2896,10 +2903,10 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
             return 2;
         }
     };
-    if is_pyc_file(path, &raw) {
-        return finish(vm, inspect, |vm| run_compiled_main(vm, path, raw));
+    if is_pyc_file(path, &input.bytes) {
+        return finish(vm, inspect, |vm| run_compiled_main(vm, path, input.bytes));
     }
-    if is_ts_or_js_file(Path::new(path)) {
+    if ts {
         // Bun runs its entry point under its real path (`/var/…` is `/private/var/…` on
         // macOS): the code's file name, so stack frames, `import.meta`, `__filename`, the
         // module registry and `process.argv[1]` (`sys.argv[0]`) agree.
@@ -2907,9 +2914,10 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
         let path = real.as_deref().unwrap_or(path);
         return finish(vm, inspect, |vm| {
             set_script_argv(vm, path)?;
-            run_ts_main(vm, path, raw)
+            run_ts_main(vm, path, input)
         });
     }
+    let raw = input.bytes;
     let raw = if flags(vm).skip_first_line {
         // CPython pushes the first newline back, so line numbers stay the same.
         raw.iter()
@@ -2966,18 +2974,9 @@ fn is_ts_or_js_file(path: &Path) -> bool {
 /// Runs a `TypeScript`/`JavaScript` main: `__main__` gets the script's file attributes and
 /// the JS globals as its builtins; a rejected program raises `SyntaxError`. A
 /// `node:worker_threads` worker runs its file through here too (`js_runtime::worker`).
-pub(crate) fn run_ts_main(vm: &mut VmThread, path: &str, raw: Vec<u8>) -> PyResult<()> {
-    let source = String::from_utf8(raw).map_err(|error| {
-        vm.rt.raise(
-            Exc::SyntaxError,
-            format_args!(
-                "Non-UTF-8 code starting at byte {} in file {path}",
-                error.utf8_error().valid_up_to()
-            ),
-        )
-    })?;
+pub(crate) fn run_ts_main(vm: &mut VmThread, path: &str, input: source::TsInput) -> PyResult<()> {
     run_ts_main_code(vm, path, |vm| {
-        import::compile_ts_main(vm, Path::new(path), path, source)
+        import::compile_ts_main(vm, Path::new(path), path, input)
     })
 }
 

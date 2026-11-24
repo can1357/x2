@@ -29,16 +29,15 @@
 //!
 //! Every file result is canonical (symlinks resolved), which is what makes a workspace
 //! package linked into `node_modules` one module. `package.json` files are parsed once per
-//! process and probes answer from directory listings ([`super::dirs`]), as Bun caches its
-//! directory information; a specifier that does not resolve is tried once more after the
-//! listings and the missing `package.json` files are forgotten, so files created since are
-//! found.
+//! process. Missing manifests, directory listings and metadata are shared only within a
+//! resolution, including its tsconfig and install-cache candidates. Later requests see
+//! created or removed candidates without flushing unrelated caches or retrying a search.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::dirs::{canonical, is_dir, is_file};
+use super::dirs::{Probes, canonical};
 use super::library;
 
 mod cache;
@@ -386,34 +385,20 @@ pub(crate) fn resolve(specifier: &str, dir: impl FnOnce() -> String, kind: Kind)
     }
     if let Some(rest) = specifier.strip_prefix("file://") {
         let path = normalize(&file_url_path(rest).ok_or(Failure::InvalidUrl("Cannot resolve invalid file URL"))?);
-        let found = || load_as_file_or_directory(&path, kind).map(Resolved::File).ok_or(Failure::ModuleNotFound);
-        return found().or_else(|failure| if forget() { found() } else { Err(failure) });
+        return load_as_file_or_directory(&mut Probes::default(), &path, kind).map(Resolved::File).ok_or(Failure::ModuleNotFound);
     }
-    let dir = dir();
-    resolve_from(specifier, &dir, kind).or_else(|failure| if forget() { resolve_from(specifier, &dir, kind) } else { Err(failure) })
-}
-
-/// Drops what resolution remembers of the file system that a file created since could
-/// contradict: the directory listings and the directories without a `package.json`.
-/// `false` when nothing was remembered, so a retry would only repeat the same probes.
-fn forget() -> bool {
-    let negative = lock(&PACKAGES).as_mut().is_some_and(|packages| {
-        let before = packages.len();
-        packages.retain(|_, package| package.is_some());
-        packages.len() != before
-    });
-    super::dirs::forget() | negative
+    resolve_from(&mut Probes::default(), specifier, &dir(), kind)
 }
 
 /// [`resolve`] of a specifier resolved against the absolute directory `dir`.
-fn resolve_from(specifier: &str, dir: &str, kind: Kind) -> Result<Resolved, Failure> {
+fn resolve_from(pass: &mut Probes, specifier: &str, dir: &str, kind: Kind) -> Result<Resolved, Failure> {
     if specifier.starts_with('/') {
-        if let Some(found) = super::tsconfig::resolve_in(dir, specifier, tsconfig_kind(kind)) {
+        if let Some(found) = super::tsconfig::resolve_in(pass, dir, specifier, tsconfig_kind(kind)) {
             return Ok(Resolved::File(found));
         }
         let path = normalize(specifier);
-        return load_as_file_or_directory(&path, kind)
-            .or_else(|| load_python(&path))
+        return load_as_file_or_directory(pass, &path, kind)
+            .or_else(|| load_python(pass, &path))
             .map(Resolved::File)
             .ok_or(Failure::ModuleNotFound);
     }
@@ -422,18 +407,18 @@ fn resolve_from(specifier: &str, dir: &str, kind: Kind) -> Result<Resolved, Fail
         if specifier.ends_with('/') || specifier == "." || specifier == ".." {
             joined.push('/');
         }
-        return load_as_file_or_directory(&joined, kind)
-            .or_else(|| load_python(&joined))
+        return load_as_file_or_directory(pass, &joined, kind)
+            .or_else(|| load_python(pass, &joined))
             .map(Resolved::File)
             .ok_or(Failure::ModuleNotFound);
     }
     if specifier.starts_with('#') {
-        return resolve_package_import(specifier, dir, kind);
+        return resolve_package_import(pass, specifier, dir, kind);
     }
-    if let Some(found) = super::tsconfig::resolve_in(dir, specifier, tsconfig_kind(kind)) {
+    if let Some(found) = super::tsconfig::resolve_in(pass, dir, specifier, tsconfig_kind(kind)) {
         return Ok(Resolved::File(found));
     }
-    resolve_bare(specifier, dir, kind).map(Resolved::File)
+    resolve_bare(pass, specifier, dir, kind).map(Resolved::File)
 }
 
 const fn tsconfig_kind(kind: Kind) -> super::tsconfig::Kind {
@@ -469,76 +454,81 @@ pub(crate) fn split_package(specifier: &str) -> Option<(&str, String)> {
 }
 
 /// A bare specifier: self-reference, then the `node_modules` folders from `dir` up.
-fn resolve_bare(specifier: &str, dir: &str, kind: Kind) -> Result<String, Failure> {
+fn resolve_bare(pass: &mut Probes, specifier: &str, dir: &str, kind: Kind) -> Result<String, Failure> {
     let Some((name, subpath)) = split_package(specifier) else {
         return Err(Failure::PackageNotFound(specifier.to_owned()));
     };
     let missing = || Failure::PackageNotFound(name.to_owned());
-    if let Some((package_dir, package)) = nearest_package(dir)
+    if let Some((package_dir, package)) = nearest_package(pass, dir)
         && package.name.as_deref() == Some(name)
         && let Some(exports) = &package.exports
     {
-        return resolve_exports(&package_dir, &subpath, exports, kind).ok_or_else(missing);
+        return resolve_exports(pass, &package_dir, &subpath, exports, kind).ok_or_else(missing);
     }
-    let module_path = format!("node_modules/{name}");
+    // Skip the entire family of extension, directory and manifest probes when there is
+    // no node_modules at this ancestor. A package itself can still be a file, not a dir.
     for here in std::iter::successors((!cache::force()).then_some(dir), |here| parent_dir(here)) {
-        if basename(here) != "node_modules"
-            && let Some(found) = resolve_installed(&join(here, &module_path), &subpath, kind)
+        if basename(here) == "node_modules" {
+            continue;
+        }
+        let modules = join(here, "node_modules");
+        if pass.is_dir(&modules)
+            && let Some(found) = resolve_installed(pass, &join(&modules, name), &subpath, kind)
         {
             return found.ok_or_else(missing);
         }
     }
     if let Some(paths) = std::env::var_os("NODE_PATH") {
         for root in std::env::split_paths(&paths).filter(|p| !p.as_os_str().is_empty()) {
-            if let Some(found) = load_as_file_or_directory(root.join(specifier).to_str().ok_or_else(missing)?, kind) {
+            if let Some(found) = load_as_file_or_directory(pass, root.join(specifier).to_str().ok_or_else(missing)?, kind) {
                 return Ok(found);
             }
         }
     }
-    cache::package_dir(name, dir)
-        .and_then(|path| resolve_installed(path.to_str()?, &subpath, kind)?)
+    cache::package_dir(pass, name, dir)
+        .and_then(|path| resolve_installed(pass, path.to_str()?, &subpath, kind)?)
         .ok_or_else(missing)
 }
 
 /// `Some(None)` means `exports` explicitly prevents any fallback to an outer package.
-fn resolve_installed(package_dir: &str, subpath: &str, kind: Kind) -> Option<Option<String>> {
-    if let Some(package) = package_json(package_dir)
+fn resolve_installed(pass: &mut Probes, package_dir: &str, subpath: &str, kind: Kind) -> Option<Option<String>> {
+    if let Some(package) = package_json(pass, package_dir)
         && let Some(exports) = &package.exports
     {
-        return Some(resolve_exports(package_dir, subpath, exports, kind));
+        return Some(resolve_exports(pass, package_dir, subpath, exports, kind));
     }
     let found = match subpath.strip_prefix("./") {
-        Some(path) => load_as_file_or_directory(&format!("{package_dir}/{path}"), kind),
-        None => load_as_file_or_directory(package_dir, kind),
+        Some(path) => load_as_file_or_directory(pass, &format!("{package_dir}/{path}"), kind),
+        None => load_as_file_or_directory(pass, package_dir, kind),
     };
     found.map(Some)
 }
 
 /// `#name` through the `imports` of the nearest `package.json` above `dir`.
-fn resolve_package_import(specifier: &str, dir: &str, kind: Kind) -> Result<Resolved, Failure> {
+fn resolve_package_import(pass: &mut Probes, specifier: &str, dir: &str, kind: Kind) -> Result<Resolved, Failure> {
     let missing = || Failure::PackageNotFound(specifier.to_owned());
     if specifier == "#" || specifier.starts_with("#/") {
         return Err(missing());
     }
-    let (package_dir, package) = nearest_package(dir).ok_or_else(missing)?;
+    let (package_dir, package) = nearest_package(pass, dir).ok_or_else(missing)?;
     let imports = package.imports.as_ref().ok_or_else(missing)?;
     if !matches!(imports, Json::Object(_)) {
         return Err(missing());
     }
     match resolve_map(&package_dir, specifier, imports, true, kind) {
-        Target::Path(path, exactness) => finish_target(&path, exactness, kind).map(Resolved::File).ok_or_else(missing),
+        Target::Path(path, exactness) => finish_target(pass, &path, exactness, kind).map(Resolved::File).ok_or_else(missing),
         Target::Package(bare) => {
             if let Some(name) = builtin(&bare) {
                 return Ok(Resolved::Builtin(name));
             }
-            resolve_bare(&bare, &package_dir, kind).map(Resolved::File)
+            resolve_bare(pass, &bare, &package_dir, kind).map(Resolved::File)
         }
         Target::Undefined | Target::Null | Target::Invalid => Err(missing()),
     }
 }
 
 /// The file `exports` of the package at `package_dir` maps `subpath` (`.` or `./x`) to.
-fn resolve_exports(package_dir: &str, subpath: &str, exports: &Json, kind: Kind) -> Option<String> {
+fn resolve_exports(pass: &mut Probes, package_dir: &str, subpath: &str, exports: &Json, kind: Kind) -> Option<String> {
     let keyed = matches!(exports, Json::Object(entries) if entries.iter().any(|(key, _)| key.starts_with('.')));
     let target = if subpath == "." {
         let main = if keyed { exports.get(".")? } else { exports };
@@ -552,7 +542,7 @@ fn resolve_exports(package_dir: &str, subpath: &str, exports: &Json, kind: Kind)
         return None;
     };
     match target {
-        Target::Path(path, exactness) => finish_target(&path, exactness, kind),
+        Target::Path(path, exactness) => finish_target(pass, &path, exactness, kind),
         Target::Package(_) | Target::Undefined | Target::Null | Target::Invalid => None,
     }
 }
@@ -681,18 +671,18 @@ fn resolve_target(package_dir: &str, target: &Json, subpath: &str, pattern: bool
 /// The file an `exports`/`imports` target path names: the exact file; for a wildcard or
 /// folder match also the extension probes and `.js` → `.ts` rewrites (and, for a folder
 /// match, a directory).
-fn finish_target(path: &str, exactness: Exactness, kind: Kind) -> Option<String> {
+fn finish_target(pass: &mut Probes, path: &str, exactness: Exactness, kind: Kind) -> Option<String> {
     let path = percent_decode(path)?;
     if path.ends_with('/') {
-        return (exactness == Exactness::Inexact).then(|| load_as_directory(&path, kind)).flatten();
+        return (exactness == Exactness::Inexact).then(|| load_as_directory(pass, &path, kind)).flatten();
     }
-    if is_file(&path) {
+    if pass.is_file(&path) {
         return Some(canonical(&path));
     }
     match exactness {
-        Exactness::Exact => load_rewritten(&path),
-        Exactness::Pattern => load_as_file(&path, kind.extensions()),
-        Exactness::Inexact => load_as_file_or_directory(&path, kind),
+        Exactness::Exact => load_rewritten(pass, &path),
+        Exactness::Pattern => load_as_file(pass, &path, kind.extensions()),
+        Exactness::Inexact => load_as_file_or_directory(pass, &path, kind),
     }
 }
 
@@ -763,34 +753,28 @@ fn file_url_path(rest: &str) -> Option<String> {
 // ---------------------------------------------------------------------------------------------
 
 /// A path probed as a file, then (or only, with a trailing `/`) as a directory.
-pub(crate) fn load_as_file_or_directory(path: &str, kind: Kind) -> Option<String> {
+fn load_as_file_or_directory(pass: &mut Probes, path: &str, kind: Kind) -> Option<String> {
     if !path.ends_with('/')
-        && let Some(found) = load_as_file(path, kind.extensions())
+        && let Some(found) = load_as_file(pass, path, kind.extensions())
     {
         return Some(found);
     }
     let dir = path.trim_end_matches('/');
     let dir = if dir.is_empty() { "/" } else { dir };
-    is_dir(dir).then(|| load_as_directory(dir, kind)).flatten()
+    pass.is_dir(dir).then(|| load_as_directory(pass, dir, kind)).flatten()
 }
 
 /// `path` as is, with each of `extensions`, then TypeScript's rewrites of its extension.
-fn load_as_file(path: &str, extensions: &[&str]) -> Option<String> {
-    if is_file(path) {
+fn load_as_file(pass: &mut Probes, path: &str, extensions: &[&str]) -> Option<String> {
+    if pass.is_file(path) {
         return Some(canonical(path));
     }
-    for extension in extensions {
-        let candidate = format!("{path}{extension}");
-        if is_file(&candidate) {
-            return Some(canonical(&candidate));
-        }
-    }
-    load_rewritten(path)
+    pass.extensions(path, "", extensions).map(|found| canonical(&found)).or_else(|| load_rewritten(pass, path))
 }
 
 /// TypeScript's `./foo.js` → `./foo.ts` (esbuild's `rewrittenFileExtensions`, plus Bun's
 /// `.js` → `.mts`); `.mjs`/`.cjs` are not rewritten inside `node_modules`.
-fn load_rewritten(path: &str) -> Option<String> {
+fn load_rewritten(pass: &mut Probes, path: &str) -> Option<String> {
     let base = basename(path);
     let dot = base.rfind('.')?;
     let extension = &base[dot..];
@@ -802,51 +786,51 @@ fn load_rewritten(path: &str) -> Option<String> {
         _ => &[],
     };
     let stem = &path[..path.len() - extension.len()];
-    rewrites.iter().map(|rewrite| format!("{stem}{rewrite}")).find(|candidate| is_file(candidate)).map(|found| canonical(&found))
+    pass.extensions(stem, "", rewrites).map(|found| canonical(&found))
 }
 
 /// x2's Python modules by path: `<path>.py`, then the package `<path>/__init__.py`.
-fn load_python(path: &str) -> Option<String> {
+fn load_python(pass: &mut Probes, path: &str) -> Option<String> {
     let path = path.trim_end_matches('/');
-    [format!("{path}.py"), format!("{path}/__init__.py")].into_iter().find(|candidate| is_file(candidate)).map(|found| canonical(&found))
+    [format!("{path}.py"), format!("{path}/__init__.py")].into_iter().find(|candidate| pass.is_file(candidate)).map(|found| canonical(&found))
 }
 
 /// A directory: its `package.json` main fields, then its `index` file.
-fn load_as_directory(dir: &str, kind: Kind) -> Option<String> {
+fn load_as_directory(pass: &mut Probes, dir: &str, kind: Kind) -> Option<String> {
     let dir = dir.trim_end_matches('/');
     let dir = if dir.is_empty() { "/" } else { dir };
-    if let Some(package) = package_json(dir) {
+    if let Some(package) = package_json(pass, dir) {
         for key in MAIN_FIELDS {
             let Some(field) = package.main_fields.iter().find(|(name, _)| name == key).map(|(_, value)| value) else {
                 continue;
             };
             let extensions = if key == "main" { MAIN_FIELD_EXTENSIONS } else { kind.extensions() };
-            let Some(found) = load_main_field(dir, field, extensions) else { continue };
+            let Some(found) = load_main_field(pass, dir, field, extensions) else { continue };
             if key == "main" {
                 return Some(found);
             }
             // Bun's `auto_main` for the runtime: `main` (or an implicit `index`) wins over
             // `module` and `jsnext:main` whenever it resolves.
             let main = match package.main_fields.iter().find(|(name, _)| name == "main") {
-                Some((_, main)) if !main.is_empty() => load_main_field(dir, main, MAIN_FIELD_EXTENSIONS),
+                Some((_, main)) if !main.is_empty() => load_main_field(pass, dir, main, MAIN_FIELD_EXTENSIONS),
                 Some(_) => None,
-                None => load_index(dir, MAIN_FIELD_EXTENSIONS),
+                None => load_index(pass, dir, MAIN_FIELD_EXTENSIONS),
             };
             return Some(main.unwrap_or(found));
         }
     }
-    load_index(dir, kind.extensions())
+    load_index(pass, dir, kind.extensions())
 }
 
 /// `index` with each extension in `dir`.
-fn load_index(dir: &str, extensions: &[&str]) -> Option<String> {
-    extensions.iter().map(|extension| format!("{dir}/index{extension}")).find(|candidate| is_file(candidate)).map(|found| canonical(&found))
+fn load_index(pass: &mut Probes, dir: &str, extensions: &[&str]) -> Option<String> {
+    pass.extensions(dir.trim_end_matches('/'), "/index", extensions).map(|found| canonical(&found))
 }
 
 /// The file a main field's value names, relative to the package directory.
-fn load_main_field(dir: &str, field: &str, extensions: &[&str]) -> Option<String> {
+fn load_main_field(pass: &mut Probes, dir: &str, field: &str, extensions: &[&str]) -> Option<String> {
     let path = normalize(&format!("{dir}/{field}"));
-    load_as_file(&path, extensions).or_else(|| is_dir(&path).then(|| load_index(&path, extensions)).flatten())
+    load_as_file(pass, &path, extensions).or_else(|| pass.is_dir(&path).then(|| load_index(pass, &path, extensions)).flatten())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -867,21 +851,19 @@ pub(crate) struct Package {
     main_fields: Vec<(String, String)>,
 }
 
-/// Parsed `package.json` files by directory (`None`: none, or not valid JSON).
-static PACKAGES: Mutex<Option<HashMap<String, Option<Arc<Package>>>>> = Mutex::new(None);
+/// Successfully parsed `package.json` files by directory.
+static PACKAGES: Mutex<Option<HashMap<String, Arc<Package>>>> = Mutex::new(None);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The `package.json` of the directory `dir`, parsed once per process.
-pub(crate) fn package_json(dir: &str) -> Option<Arc<Package>> {
-    if let Some(cached) = lock(&PACKAGES).get_or_insert_with(HashMap::new).get(dir) {
-        return cached.clone();
+fn package_json(pass: &mut Probes, dir: &str) -> Option<Arc<Package>> {
+    if let Some(cached) = lock(&PACKAGES).as_ref().and_then(|packages| packages.get(dir)) {
+        return Some(cached.clone());
     }
-    let parsed = std::fs::read_to_string(format!("{dir}/package.json"))
-        .ok()
-        .and_then(|text| Json::parse(&text))
+    let parsed = Json::parse(std::str::from_utf8(pass.manifest(dir)?).ok()?)
         .map(|json| {
             let text = |key: &str| match json.get(key) {
                 Some(Json::String(value)) => Some(value.clone()),
@@ -909,15 +891,17 @@ pub(crate) fn package_json(dir: &str) -> Option<Arc<Package>> {
                     .collect(),
             })
         });
-    lock(&PACKAGES).get_or_insert_with(HashMap::new).insert(dir.to_owned(), parsed.clone());
+    if let Some(package) = &parsed {
+        lock(&PACKAGES).get_or_insert_with(HashMap::new).insert(dir.to_owned(), package.clone());
+    }
     parsed
 }
 
 /// The nearest directory at or above `dir` with a `package.json`, and that file.
-pub(crate) fn nearest_package(dir: &str) -> Option<(String, Arc<Package>)> {
+fn nearest_package(pass: &mut Probes, dir: &str) -> Option<(String, Arc<Package>)> {
     let mut current = Some(dir);
     while let Some(here) = current {
-        if let Some(package) = package_json(here) {
+        if let Some(package) = package_json(pass, here) {
             return Some((here.to_owned(), package));
         }
         current = parent_dir(here);

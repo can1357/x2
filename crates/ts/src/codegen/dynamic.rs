@@ -80,7 +80,7 @@ pub(crate) fn compile_eval_unit(
         t: table,
         source,
         filename,
-        lower_callable_source: false,
+        lowered_source_prefix: None,
         commonjs: false,
         esm: false,
         base_strict: strict,

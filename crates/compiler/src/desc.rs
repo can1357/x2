@@ -356,6 +356,7 @@ impl Compiler<'_> {
                 | Constant::DictShape(_)
                 | Constant::ClassPattern(_)
                 | Constant::Template(_)
+                | Constant::Filename
                 | Constant::Intrinsic(_) => None,
             },
             ExprDesc::Slot(_) | ExprDesc::Temp(_) | ExprDesc::Reloc(_) | ExprDesc::Join { .. } => {

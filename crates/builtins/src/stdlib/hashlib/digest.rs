@@ -4,7 +4,7 @@ use super::extra::{Ripemd160, Sha512t, Sm3};
 use crate::stdlib::hash::blake2::{Blake2, Parameters};
 use crate::stdlib::hash::md5::Md5;
 use crate::stdlib::hash::sha1::Sha1;
-use crate::stdlib::hash::sha2::Sha2;
+use vm::sha2::Sha2;
 use crate::stdlib::hash::sha3::Sha3;
 
 /// A digest algorithm by its Python name.

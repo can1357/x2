@@ -2471,7 +2471,7 @@ fn prepare_unit(
                 }
                 shell.value(&vm.rt)
             } else {
-                unit_constant(vm, names, &roots[2..index + 2], constant)?
+                unit_constant(vm, code.filename(), names, &roots[2..index + 2], constant)?
             };
             roots.set(index + 2, value);
         }
@@ -2534,6 +2534,7 @@ fn unit_literal_string(rt: &mut Rt, text: &frontend::ast::PyStr) -> PyResult<Val
 
 fn unit_constant(
     vm: &mut VmThread,
+    filename: Value,
     names: Gc<Tuple>,
     consts: &[Value],
     constant: &Constant,
@@ -2543,6 +2544,7 @@ fn unit_constant(
         Constant::None => Ok(Value::NONE),
         Constant::Ellipsis => Ok(Value::ELLIPSIS),
         Constant::Undefined => Ok(Value::UNDEFINED),
+        Constant::Filename => Ok(filename),
         Constant::Bool(value) => Ok(Value::from_bool(*value)),
         Constant::Int(n) | Constant::BigInt(n) => {
             let output = integer_output(vm, matches!(constant, Constant::BigInt(_)))?;
@@ -2583,11 +2585,20 @@ fn unit_constant(
 
 /// Loads the root unit and defers the tables of its child code objects.
 pub fn load_blob(vm: &mut VmThread, blob: Blob) -> PyResult<Gc<Code>> {
+    load_named_blob(vm, blob, None)
+}
+
+/// Loads a blob, binding the filename of a relocatable JS module to its actual path.
+pub(crate) fn load_named_blob(vm: &mut VmThread, blob: Blob, filename: Option<&str>) -> PyResult<Gc<Code>> {
     let blob = Arc::new(blob);
     rooted(vm, 2, |vm, slots| {
         let strings = tuple::new_private_table(&mut vm.rt, blob.string_count())?;
         slots.set(0, strings.value(&vm.rt));
-        let code = new_pending(vm, &blob, &blob.root(), strings)?;
+        let filename = match filename {
+            Some(name) => string::from_str(&mut vm.rt, name)?,
+            None => Value::UNBOUND,
+        };
+        let code = new_pending(vm, &blob, &blob.root(), strings, filename)?;
         slots.set(1, code.value(&vm.rt));
         prepare(vm, code)?;
         Ok(code)
@@ -2600,13 +2611,15 @@ fn new_pending(
     blob: &Arc<Blob>,
     unit: &UnitView<'_>,
     strings: Gc<Tuple>,
+    filename: Value,
 ) -> PyResult<Gc<Code>> {
     rooted(vm, 3, |vm, roots| {
-        for (index, id) in [unit.name(), unit.qualname(), unit.filename()]
-            .into_iter()
-            .enumerate()
-        {
+        roots.set(2, filename);
+        for (index, id) in [unit.name(), unit.qualname()].into_iter().enumerate() {
             roots.set(index, blob_string(&mut vm.rt, blob, strings, id)?);
+        }
+        if filename == Value::UNBOUND {
+            roots.set(2, blob_string(&mut vm.rt, blob, strings, unit.filename())?);
         }
         let rt = &mut vm.rt;
         let ty = rt.ty(BuiltinType::Code);
@@ -2711,7 +2724,7 @@ pub fn prepare(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
             if let ConstView::Intrinsic(intrinsic) = constant {
                 intrinsics.push((index, intrinsic));
             }
-            let value = constant_value(vm, &blob, &unit, strings, names, &roots[3..], constant)?;
+            let value = constant_value(vm, &blob, &unit, code.filename(), strings, names, &roots[3..], constant)?;
             roots.set(index + 3, value);
         }
         if code.is_prepared() {
@@ -3533,6 +3546,7 @@ fn constant_value(
     vm: &mut VmThread,
     blob: &Arc<Blob>,
     unit: &UnitView<'_>,
+    filename: Value,
     strings: Gc<Tuple>,
     names: Gc<Tuple>,
     consts: &[Value],
@@ -3543,6 +3557,7 @@ fn constant_value(
         ConstView::None => Ok(Value::NONE),
         ConstView::Ellipsis => Ok(Value::ELLIPSIS),
         ConstView::Undefined => Ok(Value::UNDEFINED),
+        ConstView::Filename => Ok(filename),
         ConstView::Bool(truth) => Ok(Value::from_bool(truth)),
         ConstView::Word { bigint, value } => {
             integer_output(vm, bigint)?.word(&mut vm.rt, i128::from(value))
@@ -3576,7 +3591,8 @@ fn constant_value(
                     .rt
                     .raise(Exc::SystemError, "code constant without its unit"));
             };
-            let child = new_pending(vm, blob, &child, strings)?;
+            let filename = if child.filename() == unit.filename() { filename } else { Value::UNBOUND };
+            let child = new_pending(vm, blob, &child, strings, filename)?;
             Ok(child.value(&vm.rt))
         }
         ConstView::Function(spec) => function_spec_value(rt, spec),

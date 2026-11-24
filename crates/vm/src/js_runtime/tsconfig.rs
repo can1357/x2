@@ -50,7 +50,7 @@ use objects::list;
 use objects::Gc;
 use objects::{NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet};
 
-use super::dirs::{is_dir, is_file};
+use super::dirs::Probes;
 use crate::state::VmThread;
 use crate::traceback;
 
@@ -141,7 +141,7 @@ fn module_jsx() -> &'static ModuleJsx {
             ["tsconfig.json", "jsconfig.json"]
                 .iter()
                 .map(|name| join(&cwd, name))
-                .find(|path| is_file(path))
+                .find(|path| Path::new(path).is_file())
                 .and_then(|file| cache.load(&file))
         };
         let mut options = ts::JsxOptions::default();
@@ -233,7 +233,7 @@ extern "C" fn set_diagnostics_typed(enabled: bool) {
 /// config, if it is a specifier a config can map and a mapping or `baseUrl` lookup finds it
 /// (the shared resolver's tsconfig step, [`super::resolve`]). Visits `dir` either way (see
 /// the module docs).
-pub(super) fn resolve_in(dir: &str, spec: &str, kind: Kind) -> Option<String> {
+pub(super) fn resolve_in(fs: &mut Probes, dir: &str, spec: &str, kind: Kind) -> Option<String> {
     let config = enclosing(dir);
     if is_relative(spec) || spec.is_empty() || is_builtin(spec) {
         return None;
@@ -243,12 +243,12 @@ pub(super) fn resolve_in(dir: &str, spec: &str, kind: Kind) -> Option<String> {
         if config.paths.is_empty() {
             return None;
         }
-        config.match_paths(spec, kind)
+        config.match_paths(fs, spec, kind)
     } else {
-        let mapped = if config.paths.is_empty() { None } else { config.match_paths(spec, kind) };
+        let mapped = if config.paths.is_empty() { None } else { config.match_paths(fs, spec, kind) };
         mapped.or_else(|| {
             (!config.base_url.is_empty())
-                .then(|| load_as_file_or_directory(&join(&config.base_url, spec), kind))
+                .then(|| load_as_file_or_directory(fs, &join(&config.base_url, spec), kind))
                 .flatten()
         })
     }?;
@@ -322,7 +322,7 @@ impl Cache {
             }
         }
         for dir in pending.into_iter().rev() {
-            let own = ["tsconfig.json", "jsconfig.json"].iter().map(|name| join(&dir, name)).find(|path| is_file(path));
+            let own = ["tsconfig.json", "jsconfig.json"].iter().map(|name| join(&dir, name)).find(|path| Path::new(path).is_file());
             if let Some(file) = own {
                 inherited = self.load(&file).map(Arc::new);
             }
@@ -685,7 +685,7 @@ fn json_quote(text: &str) -> String {
 
 impl TsConfig {
     /// `match_tsconfig_paths`: the file the `paths` substitutions find for `path`.
-    fn match_paths(&self, path: &str, kind: Kind) -> Option<String> {
+    fn match_paths(&self, fs: &mut Probes, path: &str, kind: Kind) -> Option<String> {
         let base = if self.base_url.is_empty() { &self.base_url_for_paths } else { &self.base_url };
         for (key, substitutions) in &self.paths {
             if key != path {
@@ -697,7 +697,7 @@ impl TsConfig {
                 }
                 let candidate =
                     if substitution.starts_with('/') { normalize(substitution) } else { join(base, substitution) };
-                if let Some(found) = load_as_file_or_directory(&candidate, kind) {
+                if let Some(found) = load_as_file_or_directory(fs, &candidate, kind) {
                     return Some(found);
                 }
             }
@@ -730,7 +730,7 @@ impl TsConfig {
             } else {
                 join(base, substituted.trim_start_matches(['/', '\\']))
             };
-            if let Some(found) = load_as_file_or_directory(&candidate, kind) {
+            if let Some(found) = load_as_file_or_directory(fs, &candidate, kind) {
                 return Some(found);
             }
         }
@@ -748,27 +748,27 @@ fn is_declaration_file(path: &str) -> bool {
 }
 
 /// `load_as_file_or_directory`: `path` as a file, else as a package or index directory.
-fn load_as_file_or_directory(path: &str, kind: Kind) -> Option<String> {
-    if let Some(found) = load_as_file(path, kind.extensions()) {
+fn load_as_file_or_directory(fs: &mut Probes, path: &str, kind: Kind) -> Option<String> {
+    if let Some(found) = load_as_file(fs, path, kind.extensions()) {
         return Some(found);
     }
-    if !is_dir(path) {
+    if !fs.is_dir(path) {
         return None;
     }
-    let fields = main_fields(path);
+    let fields = main_fields(fs, path);
     for key in MAIN_FIELDS {
         let Some(value) = fields.iter().find(|(field, _)| *field == key).map(|(_, value)| value) else {
             continue;
         };
         let order: &[&str] = if key == "main" { &MAIN_FIELD_EXTENSION_ORDER } else { kind.extensions() };
-        let Some(found) = load_from_main_field(path, value, order) else { continue };
+        let Some(found) = load_from_main_field(fs, path, value, order) else { continue };
         if key == "module" || key == "jsnext:main" {
             // Bun's runtime does not prefer the module field: when "main" (or, without
             // one, an index file) also loads, that is the result.
             let main = fields.iter().find(|(field, _)| *field == "main").map(|(_, value)| value);
             let auto = match main {
-                Some(main) => load_from_main_field(path, main, &MAIN_FIELD_EXTENSION_ORDER),
-                None => load_as_index(path, &MAIN_FIELD_EXTENSION_ORDER),
+                Some(main) => load_from_main_field(fs, path, main, &MAIN_FIELD_EXTENSION_ORDER),
+                None => load_as_index(fs, path, &MAIN_FIELD_EXTENSION_ORDER),
             };
             if auto.is_some() {
                 return auto;
@@ -776,23 +776,17 @@ fn load_as_file_or_directory(path: &str, kind: Kind) -> Option<String> {
         }
         return Some(found);
     }
-    load_as_index(path, kind.extensions())
+    load_as_index(fs, path, kind.extensions())
 }
 
 /// `load_as_file`: `path` itself, with each extension, then TypeScript's rewrites of a
 /// JavaScript extension.
-fn load_as_file(path: &str, extensions: &[&str]) -> Option<String> {
-    if !is_dir(dirname(path)) {
-        return None;
-    }
-    if is_file(path) {
+fn load_as_file(fs: &mut Probes, path: &str, extensions: &[&str]) -> Option<String> {
+    if fs.is_file(path) {
         return Some(path.to_owned());
     }
-    for extension in extensions {
-        let candidate = format!("{path}{extension}");
-        if is_file(&candidate) {
-            return Some(candidate);
-        }
+    if let Some(found) = fs.extensions(path, "", extensions) {
+        return Some(found);
     }
     let base = basename(path);
     let dot = base.rfind('.')?;
@@ -805,26 +799,24 @@ fn load_as_file(path: &str, extensions: &[&str]) -> Option<String> {
         _ => &[],
     };
     let stem = &path[..path.len() - extension.len()];
-    rewrites.iter().map(|rewrite| format!("{stem}{rewrite}")).find(|candidate| is_file(candidate))
+    fs.extensions(stem, "", rewrites)
 }
 
 /// `load_as_index`: `dir/index` with each extension.
-fn load_as_index(dir: &str, extensions: &[&str]) -> Option<String> {
-    extensions.iter().map(|extension| format!("{dir}/index{extension}")).find(|candidate| is_file(candidate))
+fn load_as_index(fs: &mut Probes, dir: &str, extensions: &[&str]) -> Option<String> {
+    fs.extensions(dir.trim_end_matches('/'), "/index", extensions)
 }
 
 /// `load_from_main_field`: the package field's path as a file, else as an index directory.
-fn load_from_main_field(dir: &str, field: &str, extensions: &[&str]) -> Option<String> {
+fn load_from_main_field(fs: &mut Probes, dir: &str, field: &str, extensions: &[&str]) -> Option<String> {
     let path = join(dir, field);
-    load_as_file(&path, extensions).or_else(|| if is_dir(&path) { load_as_index(&path, extensions) } else { None })
+    load_as_file(fs, &path, extensions).or_else(|| if fs.is_dir(&path) { load_as_index(fs, &path, extensions) } else { None })
 }
 
 /// The non-empty string main fields of `dir/package.json`.
-fn main_fields(dir: &str) -> Vec<(&'static str, String)> {
-    let Ok(bytes) = fs::read(join(dir, "package.json")) else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&bytes);
+fn main_fields(fs: &mut Probes, dir: &str) -> Vec<(&'static str, String)> {
+    let Some(bytes) = fs.manifest(dir) else { return Vec::new() };
+    let text = String::from_utf8_lossy(bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let Some(root) = parse_jsonc(text, false, &mut Vec::new()) else {
         return Vec::new();

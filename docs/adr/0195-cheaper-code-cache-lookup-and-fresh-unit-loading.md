@@ -37,6 +37,42 @@ verifier took 7.8%, encode + decode 7.7%.
   verifier, as `build.rs` does). Debug builds keep verifying every TS/JS unit in
   `ts::compile_module`, as Python's `driver::compile` does.
 
+### JS/TS files: content objects and a path index
+
+A second checkout or node_modules copy should not have to compile the same source again.
+The JS/TS store has two independently atomically replaced files:
+
+- `o<SHA-256(recipe || source bytes)>` is a path-independent bytecode blob, its 32-byte
+  ID and its blob checksum. The fixed-size recipe is itself SHA-256 over the bytecode
+  magic, TS compiler fingerprint, length-prefixed filename extension (dialect, JSX and
+  forced CommonJS depend on it), and JSX options for loaders that accept JSX. On a
+  content hit the blob checksum, ID and strict decoder must all agree. On a true miss
+  the compiler verifies the unit before the store writes it.
+- `p<hash of absolute path>` is a 128-byte index record: the recipe, device, inode,
+  size, mtime and ctime (seconds and nanoseconds), content ID and index checksum. An
+  index hit does **not** read or hash imported source. A stat mismatch reads the file
+  once, hashes its bytes, and tries the object before compiling. `x2 FILE` can use
+  the bytes and fd stamp from its already-required `.pyc` carrier check. Publication
+  requires a regular file's stat to match across the read, and the recorded ctime
+  second to have passed before the read (no metadata-only shortcut for a source still
+  writable within its filesystem's timestamp tick). Synthetic `-e` input never gets
+  a path index. Old path-specific TS `.pyc` entries are ignored; Python is unchanged.
+
+The root is `<per-user code cache>/<format magic>/ts`, or exclusively
+`<sys.pycache_prefix>/.x2-ts/<format magic>` when configured. Without either root,
+`<source dir>/__pycache__/.x2-ts/<format magic>` permits local reuse.
+`-B`/`sys.dont_write_bytecode` forbids new objects and indices, not reads.
+`X2_CODE_CACHE=0` bypasses both. Losing an index or an object is harmless; a missing,
+stale or damaged entry is an ordinary miss. The hit/miss counters count **modules**, not
+lookup stages; writes count newly stored blobs, not new indices for an existing blob.
+
+This sharing does not substitute matching strings in the constant pool. JS codegen emits
+a `Filename` constant for the compiler-supplied static/dynamic import referrer (including
+the CJS prologue). The store omits unit filenames, and the loader supplies the caller's
+actual filename to the root and deferred children at materialization. Thus relative imports,
+stack traces, and introspection see this checkout, while a user literal equal to the old
+path is still the original literal. Normal marshal and embedded blobs keep their filenames.
+
 ## Evidence
 
 Measured on the JS micro programs before this change (warm loop, per compile): stale entry

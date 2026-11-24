@@ -1324,7 +1324,17 @@ options; a lookup reads an entry's header and trailer key before its blob; entri
 in the per-user cache, written regardless; `X2_CODE_CACHE=0` disables
 it; `source::code_cache_stats(vm) -> CodeCacheStats { hits, misses, writes }`.
 
-Blob format 9 (`compiler::cache`): `b"X2CO"`, the 64-bit magic,
+For a TS/JS file, `source::compile_ts_module` first tries an absolute-path index guarded
+by compiler recipe and regular-file identity (`dev`, `ino`, size, nanosecond `mtime` and
+`ctime`). An index hit costs no source hashing. On a miss only, the raw source bytes and
+recipe select a SHA-256 content object shared by different checkouts of the same program.
+The recipe includes the bytecode and TS codegen fingerprints, loader extension and JSX
+options. The object is verified before writing and checksummed before loading; the loader
+binds its root and children's filename and the compiler-generated import referrers to the
+requested filename. Neither ordinary string literals nor relative import specifiers are
+rewritten. Store layout, path-stamp publication and write controls: ADR 0195.
+
+Blob format 11 (`compiler::cache`): `b"X2CO"`, the 64-bit magic,
 a string table (count; one kind byte per string: `0` ASCII, `1` UTF-8, `2` generalised UTF-8
 with a lone surrogate, bit `0x80` interned by the runtime: names and identifier-like
 constants; `u32` end offsets; the bytes), then the root unit: string indices of `co_name`,

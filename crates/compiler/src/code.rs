@@ -352,6 +352,9 @@ pub enum Constant {
     },
     /// A `str`, possibly with lone surrogates.
     Str(PyString),
+    /// The owning unit's filename at load time (JS module import referrers). Never aliases
+    /// an equal user-written literal when a cached module moves to another directory.
+    Filename,
     /// A `bytes` value.
     Bytes(Box<[u8]>),
     /// A tuple of earlier constants.

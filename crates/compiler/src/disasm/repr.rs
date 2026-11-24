@@ -69,6 +69,7 @@ impl fmt::Display for ConstantRepr<'_> {
             }
             Constant::Template(items) => self.sequence(f, items, "template(", ")"),
             Constant::Intrinsic(intrinsic) => write!(f, "intrinsic {intrinsic:?}"),
+            Constant::Filename => f.write_str("co_filename"),
         }
     }
 }

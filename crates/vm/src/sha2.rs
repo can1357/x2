@@ -72,7 +72,7 @@ impl<T: Copy, const N: usize> Engine<T, N> {
 
 impl Sha2 {
     /// Creates SHA-224, SHA-256, SHA-384, or SHA-512; other sizes panic.
-    pub(crate) fn new(bits: u16) -> Self {
+    pub fn new(bits: u16) -> Self {
         let state = match bits {
             224 => State::Small(Engine::new([
                 0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7,
@@ -111,7 +111,7 @@ impl Sha2 {
     }
 
     /// Absorbs additional message bytes without retaining complete blocks.
-    pub(crate) fn update(&mut self, input: &[u8]) {
+    pub fn update(&mut self, input: &[u8]) {
         match &mut self.state {
             State::Small(engine) => engine.update(input, compress32),
             State::Big(engine) => engine.update(input, compress64),
@@ -121,7 +121,7 @@ impl Sha2 {
     /// Writes the complete digest without changing the streaming state.
     ///
     /// Panics unless `output` has the selected digest length.
-    pub(crate) fn finish(&self, output: &mut [u8]) {
+    pub fn finish(&self, output: &mut [u8]) {
         assert_eq!(output.len(), self.output_len);
         match &self.state {
             State::Small(engine) => {

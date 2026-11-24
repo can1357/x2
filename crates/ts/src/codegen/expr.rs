@@ -525,8 +525,7 @@ impl<'a> Cx<'a> {
                 let count = if options.is_some() { 3 } else { 2 };
                 let args = self.regs().reserve(count);
                 self.expr_to(arg, args);
-                let filename = self.filename;
-                self.load_str(args.offset(1), filename);
+                self.load_const(args.offset(1), Constant::Filename);
                 if let Some(options) = options {
                     self.expr_to(options, args.offset(2));
                 }

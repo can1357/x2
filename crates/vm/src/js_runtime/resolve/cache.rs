@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use semver::Version;
 
-use super::{Json, package_json};
+use super::{Json, Probes, package_json};
 use config::{Config, Mode};
 
 mod config;
@@ -20,7 +20,7 @@ static PROJECTS: LazyLock<Mutex<HashMap<PathBuf, Option<Arc<Config>>>>> = LazyLo
 
 pub(super) fn force() -> bool { CONFIG.as_ref().is_some_and(|config| config.mode == Mode::Force) }
 
-pub(super) fn package_dir(specifier: &str, importer: &str) -> Option<PathBuf> {
+pub(super) fn package_dir(pass: &mut Probes, specifier: &str, importer: &str) -> Option<PathBuf> {
     let config = CONFIG.as_ref()?;
     if config.mode == Mode::Disabled { return None; }
     let (name, explicit) = split_version(specifier);
@@ -29,8 +29,8 @@ pub(super) fn package_dir(specifier: &str, importer: &str) -> Option<PathBuf> {
     let mut declared = None;
     let mut lock = None;
     for dir in Path::new(importer).ancestors() {
-        if config.mode == Mode::Auto && dir.join("node_modules").is_dir() { return None; }
-        if let Some(pkg) = package_json(dir.to_str()?) {
+        if config.mode == Mode::Auto && pass.is_dir(dir.join("node_modules").to_str()?) { return None; }
+        if let Some(pkg) = package_json(pass, dir.to_str()?) {
             project.get_or_insert(dir);
             if explicit.is_none() && declared.is_none() && let Some(req) = pkg.dependencies.get(name) {
                 declared = Some((dir, req.to_owned()));

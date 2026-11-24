@@ -100,6 +100,7 @@ pub mod record;
 pub mod registry;
 pub mod remote;
 mod scratch;
+pub mod sha2;
 pub mod slow;
 pub mod source;
 mod stack;

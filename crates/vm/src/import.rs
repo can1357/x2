@@ -3161,9 +3161,9 @@ pub(crate) fn compile_ts_main(
     vm: &mut VmThread,
     path: &Path,
     filename: &str,
-    source: String,
+    source: crate::source::TsInput,
 ) -> PyResult<Gc<crate::code::Code>> {
-    compile_ts_input(vm, path, filename, Some(source.into_bytes()))
+    compile_ts_input(vm, path, filename, Some(source))
 }
 
 /// The code of the `TypeScript`/`JavaScript` file at `path` through the code cache; `source`
@@ -3172,7 +3172,7 @@ fn compile_ts_input(
     vm: &mut VmThread,
     path: &Path,
     filename: &str,
-    source: Option<Vec<u8>>,
+    source: Option<crate::source::TsInput>,
 ) -> PyResult<Gc<crate::code::Code>> {
     // JSX compiles as the working directory's tsconfig and `NODE_ENV` say, so they key the
     // cache entry of a file that may contain JSX.
@@ -3189,7 +3189,7 @@ fn compile_ts_input(
 
 /// Compiles the `TypeScript`/`JavaScript` module `source`, read from `filename`, with the JSX
 /// options in effect; a rejected program raises `SyntaxError`.
-fn compile_ts_text(
+pub(crate) fn compile_ts_text(
     vm: &mut VmThread,
     source: &str,
     filename: &str,

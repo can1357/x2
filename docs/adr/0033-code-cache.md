@@ -1,6 +1,8 @@
 # 0033 — An on-disk cache of x2 bytecode
 
 > **Superseded in part by [ADR 0079](0079-marshal-code-objects-and-cache-tag.md):** the cache tag and the code-object format follow ADR 0079.
+> The Python store below remains importlib-compatible. File-compiled JS/TS uses the
+> [relocatable content store in ADR 0195](0195-cheaper-code-cache-lookup-and-fresh-unit-loading.md#jsts-files-content-objects-and-a-path-index), not a path-specific `.pyc`.
 
 ## Context
 

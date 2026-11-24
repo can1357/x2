@@ -52,7 +52,7 @@ use crate::code::{
 /// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
 /// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
 /// for a deliberate format change.
-pub const FORMAT_VERSION: u32 = 10;
+pub const FORMAT_VERSION: u32 = 11;
 
 /// The first bytes of every blob.
 const TAG: [u8; 4] = *b"X2CO";
@@ -144,9 +144,19 @@ static MAGIC: LazyLock<u64> = LazyLock::new(|| {
 
 /// Serialises `unit` (and its children) into a blob [`decode`] and [`Blob::new`] accept.
 pub fn encode(unit: &CodeUnit) -> Vec<u8> {
+    encode_with_filenames(unit, true)
+}
+
+/// Encodes a file-compiled JS/TS module without its path. Its loader supplies the filename
+/// for every unit; `Constant::Filename` uses that same name, not a string-table substitution.
+pub fn encode_js_module(unit: &CodeUnit) -> Vec<u8> {
+    encode_with_filenames(unit, false)
+}
+
+fn encode_with_filenames(unit: &CodeUnit, keep_filenames: bool) -> Vec<u8> {
     let mut strings = StringTable::default();
     let mut units = Writer(Vec::with_capacity(64 + unit.code.len() * 8));
-    units.unit(unit, &mut strings);
+    units.unit(unit, &mut strings, keep_filenames);
     let text_len: usize = strings.entries.iter().map(|entry| entry.0.len()).sum();
     let capacity = 16 + strings.entries.len() * 5 + text_len + units.0.len();
     let mut out = Writer(Vec::with_capacity(capacity));
@@ -635,6 +645,8 @@ pub enum ConstView<'a> {
     },
     /// A str: its index in the string table.
     Str(u32),
+    /// The owning code object's filename.
+    Filename,
     /// A bytes object.
     Bytes(&'a [u8]),
     /// A tuple of earlier constants.
@@ -912,6 +924,7 @@ impl<'a> UnitView<'a> {
                 ConstView::None => Constant::None,
                 ConstView::Ellipsis => Constant::Ellipsis,
                 ConstView::Undefined => Constant::Undefined,
+                ConstView::Filename => Constant::Filename,
                 ConstView::Bool(value) => Constant::Bool(value),
                 ConstView::Word { bigint, value } => {
                     if bigint { Constant::BigInt(Int::Small(value)) } else { Constant::Int(Int::Small(value)) }
@@ -1358,10 +1371,10 @@ impl Writer {
         }
     }
 
-    fn unit<'u>(&mut self, unit: &'u CodeUnit, strings: &mut StringTable<'u>) {
+    fn unit<'u>(&mut self, unit: &'u CodeUnit, strings: &mut StringTable<'u>, keep_filenames: bool) {
         self.u32(strings.add(unit.name.as_bytes(), true));
         self.u32(strings.add(unit.qualname.as_bytes(), false));
-        self.u32(strings.add(unit.filename.as_bytes(), false));
+        self.u32(strings.add(if keep_filenames { unit.filename.as_bytes() } else { b"" }, false));
         for value in [
             unit.first_line,
             unit.flags.bits(),
@@ -1461,7 +1474,7 @@ impl Writer {
             self.constant(constant, strings);
         }
         for child in &unit.children {
-            self.unit(child, strings);
+            self.unit(child, strings, keep_filenames);
         }
     }
 
@@ -1542,6 +1555,7 @@ impl Writer {
                 self.u8(*intrinsic as u8);
             }
             Constant::Undefined => self.u8(18),
+            Constant::Filename => self.u8(22),
             Constant::DictShape(names) => {
                 self.u8(19);
                 self.indices(names.iter().map(|name| name.raw()));
@@ -1851,6 +1865,7 @@ impl<'a> Reader<'a> {
                 )
             }
             18 => ConstView::Undefined,
+            22 => ConstView::Filename,
             19 => ConstView::DictShape(self.earlier(index)?),
             _ => return Err(invalid("bad constant tag")),
         })

@@ -20,7 +20,8 @@ pub fn transform(source: &str, dialect: Dialect, jsx: Option<&JsxOptions>) -> Re
     let mut attributes = Vec::new();
     let program = parser::parse_source(source, &arena, Mode::Module, dialect, jsx, Some(&mut attributes))?;
     let table = scope::analyze(&program, Mode::Module)?;
-    let mut printer = Printer::new(source, &table, source.len());
+    let mut prefix = String::new();
+    let mut printer = Printer::new(source, &table, source.len(), &mut prefix);
     printer.attributes = attributes;
     printer.stmts(program.body);
     Ok(printer.out)
@@ -30,8 +31,8 @@ struct Printer<'a> {
     out: String,
     source: &'a str,
     table: &'a scope::ScopeTable<'a>,
-    // Only allocated for files needing generated names (JSX, enums, namespaces, TS constructors).
-    prefix: String,
+    // Generated names must avoid the whole module, so every callable can use the same prefix.
+    prefix: &'a mut String,
     objects: HashSet<scope::BindingId>,
     exported_objects: HashSet<scope::BindingId>,
     super_init: Option<u32>,
@@ -39,8 +40,10 @@ struct Printer<'a> {
 }
 
 /// Emits executable JS for the implicit `Function.prototype.toString()` source of a TS/JSX unit.
-pub(crate) fn callable_source(source: &str, size: usize, table: &scope::ScopeTable, func: scope::FuncId, body: Body<'_>) -> String {
-    let mut p = Printer::new(source, table, size);
+pub(crate) fn callable_source(
+    source: &str, size: usize, table: &scope::ScopeTable, func: scope::FuncId, body: Body<'_>, prefix: &mut String,
+) -> String {
+    let mut p = Printer::new(source, table, size, prefix);
     let scope = &table.funcs[func];
     match body {
         Body::Function { head, params, body } => match head {
@@ -56,10 +59,10 @@ pub(crate) fn callable_source(source: &str, size: usize, table: &scope::ScopeTab
 }
 
 impl<'a> Printer<'a> {
-    fn new(source: &'a str, table: &'a scope::ScopeTable<'a>, size: usize) -> Self {
+    fn new(source: &'a str, table: &'a scope::ScopeTable<'a>, size: usize, prefix: &'a mut String) -> Self {
         Self {
             out: String::with_capacity(size), source, table, attributes: Vec::new(),
-            prefix: String::new(), objects: HashSet::new(), exported_objects: HashSet::new(), super_init: None,
+            prefix, objects: HashSet::new(), exported_objects: HashSet::new(), super_init: None,
         }
     }
 
@@ -81,11 +84,11 @@ impl Printer<'_> {
     fn generated(&mut self, suffix: &str) {
         if self.prefix.is_empty() {
             self.prefix.push_str("$x2$");
-            while self.source.contains(&self.prefix) || self.table.bindings.iter().any(|b| b.name.starts_with(&self.prefix)) {
+            while self.source.contains(self.prefix.as_str()) || self.table.bindings.iter().any(|b| b.name.starts_with(self.prefix.as_str())) {
                 self.prefix.push('$');
             }
         }
-        self.out.push_str(&self.prefix);
+        self.out.push_str(self.prefix);
         self.put(suffix);
     }
 

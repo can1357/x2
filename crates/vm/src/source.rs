@@ -38,6 +38,9 @@ use objects::{
 use crate::code::{self, Code};
 use crate::{StateKey, VmThread, import};
 
+mod ts_cache;
+pub(crate) use ts_cache::{TsInput, compile_ts_module};
+
 /// Decodes source using the interpreter's codec registry and the entry point's policy.
 pub fn decode(
     vm: &mut VmThread,
@@ -1224,7 +1227,7 @@ pub fn compile_module(
     module: Option<&str>,
     options: &Options,
 ) -> PyResult<Gc<Code>> {
-    compile_cached(vm, path, filename, *options, None, None, |vm, raw| {
+    compile_cached(vm, path, filename, *options, |vm, raw| {
         // Compile-time warnings name the module, as `source_to_code(…, module=fullname)` does.
         let module = match module {
             Some(name) => string::from_str(&mut vm.rt, name)?,
@@ -1234,28 +1237,7 @@ pub fn compile_module(
     })
 }
 
-/// Caches a JS or TS unit separately from Python, invalidating it when TS lowering changes
-/// or `variant` (what else shapes the output, such as the JSX options) differs.
-///
-/// `source` is the file's contents when the caller already read them (a main script);
-/// otherwise the file is read only on a cache miss. `compile` turns the contents into a unit.
-pub(crate) fn compile_ts_module(
-    vm: &mut VmThread,
-    path: &Path,
-    filename: &str,
-    variant: &[u8],
-    source: Option<Vec<u8>>,
-    compile: impl FnOnce(&mut VmThread, Vec<u8>) -> PyResult<CodeUnit>,
-) -> PyResult<Gc<Code>> {
-    const CODEGEN: [u8; 8] = *include_bytes!(concat!(env!("OUT_DIR"), "/ts-codegen.hash"));
-    let mut fingerprint = Vec::with_capacity(CODEGEN.len() + 4 + variant.len());
-    fingerprint.extend_from_slice(&CODEGEN);
-    fingerprint.extend_from_slice(&u32::try_from(variant.len()).unwrap_or(u32::MAX).to_le_bytes());
-    fingerprint.extend_from_slice(variant);
-    compile_cached(vm, path, filename, Options::default(), Some(&fingerprint), source, compile)
-}
-
-/// The code of the module source file at `path` through the code cache ([`compile_module`]).
+/// The code of the Python module source file at `path` through the code cache ([`compile_module`]).
 ///
 /// The source's `stat` keys the entry, and the file is opened only on a miss: a hit costs the
 /// `stat` and the entry's open, not a second open (the dearest of these calls where every
@@ -1268,8 +1250,6 @@ fn compile_cached(
     path: &Path,
     filename: &str,
     options: Options,
-    ts_codegen: Option<&[u8]>,
-    source: Option<Vec<u8>>,
     compile: impl FnOnce(&mut VmThread, Vec<u8>) -> PyResult<CodeUnit>,
 ) -> PyResult<Gc<Code>> {
     let metadata = if *CACHE_ENABLED { fs::metadata(path).ok() } else { None };
@@ -1277,7 +1257,7 @@ fn compile_cached(
     // `get_code` allows.
     let entry = metadata
         .as_ref()
-        .and_then(|metadata| CacheEntry::new(vm, path, metadata, filename, options, ts_codegen));
+        .and_then(|metadata| CacheEntry::new(vm, path, metadata, filename, options));
     let verbose = crate::program::flags(vm).verbose > 0;
     if let Some(entry) = &entry {
         if let Some((blob, location, trusted)) = entry.read() {
@@ -1295,12 +1275,9 @@ fn compile_cached(
         }
         bump(vm, &CACHE_MISSES);
     }
-    let raw = match source {
-        Some(raw) => raw,
-        None => File::open(path)
-            .and_then(|file| read_open(&file, metadata.as_ref().map(fs::Metadata::len)))
-            .map_err(|error| import::os_error(&mut vm.rt, error, path))?,
-    };
+    let raw = File::open(path)
+        .and_then(|file| read_open(&file, metadata.as_ref().map(fs::Metadata::len)))
+        .map_err(|error| import::os_error(&mut vm.rt, error, path))?;
     let unit = compile(vm, raw)?;
     if verbose {
         eprintln!("# code object from {}", path.display());
@@ -1436,8 +1413,8 @@ struct CacheEntry {
     source_mtime: u32,
     /// The source's size, truncated to 32 bits.
     source_size: u32,
-    /// For Python only, the file name an importlib-written unit must carry.
-    importlib_filename: Option<Box<str>>,
+    /// The file name an importlib-written unit must carry.
+    importlib_filename: Box<str>,
     /// Where an entry may live, in lookup and write order.
     locations: Vec<PathBuf>,
     /// A standard-library module's entry in the user cache: written whatever
@@ -1514,7 +1491,6 @@ impl CacheEntry {
         metadata: &fs::Metadata,
         filename: &str,
         options: Options,
-        ts_codegen: Option<&[u8]>,
     ) -> Option<Self> {
         let canonical = canonical_source_path(path)?;
         let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
@@ -1528,18 +1504,13 @@ impl CacheEntry {
         key.extend_from_slice(&metadata.len().to_le_bytes());
         key.extend_from_slice(&modified.as_nanos().to_le_bytes());
         key.extend_from_slice(&options_bits.to_le_bytes());
-        if let Some(fingerprint) = ts_codegen {
-            key.extend_from_slice(fingerprint);
-        }
         for text in [canonical.as_os_str().as_encoded_bytes(), filename.as_bytes()] {
             key.extend_from_slice(&u32::try_from(text.len()).ok()?.to_le_bytes());
             key.extend_from_slice(text);
         }
         // `importlib.util.cache_from_source(path)`: the source's own stem, the tag, `.opt-N`
         // under `-O`, `.pyc`.
-        let name = if ts_codegen.is_some() {
-            format!("{}.{CACHE_TAG}.pyc", path.file_name()?.to_string_lossy())
-        } else if options.optimize == 0 {
+        let name = if options.optimize == 0 {
             let stem = path.file_stem()?.to_string_lossy();
             format!("{stem}.{CACHE_TAG}.pyc")
         } else {
@@ -1575,7 +1546,7 @@ impl CacheEntry {
             // The `.pyc` header keeps the low 32 bits, as importlib's `_pack_uint32`.
             source_mtime: u32::try_from(modified.as_secs() & 0xffff_ffff).ok()?,
             source_size: u32::try_from(metadata.len() & 0xffff_ffff).ok()?,
-            importlib_filename: ts_codegen.is_none().then(|| filename.into()),
+            importlib_filename: filename.into(),
             locations,
             always_written,
         })
@@ -1640,7 +1611,7 @@ impl CacheEntry {
                     return None;
                 }
                 Some(<[u8; CHECKSUM]>::try_from(sum).ok()?)
-            } else if trailer == 0 && *head == header && self.importlib_filename.is_some() {
+            } else if trailer == 0 && *head == header {
                 None
             } else {
                 // Another bytecode format's or source state's entry is stale.
@@ -1652,10 +1623,8 @@ impl CacheEntry {
             // decoded unit is short-lived: its small allocations come from scratch chunks).
             let usable = match ours {
                 Some(sum) => sum == compiler::cache::checksum(&bytes).to_le_bytes(),
-                None => self.importlib_filename.as_deref().is_some_and(|filename| {
-                    gc::scratch(|| compiler::cache::decode(&bytes))
-                        .is_ok_and(|unit| &*unit.filename == filename)
-                }),
+                None => gc::scratch(|| compiler::cache::decode(&bytes))
+                    .is_ok_and(|unit| unit.filename == self.importlib_filename),
             };
             if !usable {
                 return None;

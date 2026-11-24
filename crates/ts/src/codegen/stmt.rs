@@ -25,17 +25,17 @@ use crate::ast::ImportSpecifier;
 use crate::scope::{self, BlockKey, EnumValue};
 
 /// One module request ([`Cx::module_requests`]): an `import` or `export … from` statement.
-pub(crate) struct ModuleRequest<'a> {
-    /// The statement's `span.start`.
-    pub start: u32,
+pub(super) struct ModuleRequest<'a> {
+    /// The originating declaration, including synthesized JSX imports.
+    stmt: &'a Stmt<'a>,
     /// The module specifier.
-    pub source: &'a str,
+    source: &'a str,
     /// The `type` import attribute.
-    pub with_type: Option<&'a str>,
+    with_type: Option<&'a str>,
     /// The names this module imports from it (`default` for a default import).
-    pub import_checks: Vec<&'a str>,
+    import_checks: Vec<&'a str>,
     /// The names this module re-exports from it with `export { … } from`.
-    pub reexport_checks: Vec<&'a str>,
+    reexport_checks: Vec<&'a str>,
 }
 
 /// The left side of a `for…in`/`for…of`.
@@ -353,7 +353,7 @@ impl<'a> Cx<'a> {
     /// The module's requests in source order ([`ModuleRequest`]): each `import` declaration
     /// that runs (in `TypeScript`, one whose specifiers are all unused is elided, as `tsc`
     /// and Bun elide it) and each `export … from`.
-    pub(crate) fn module_requests(&self, stmts: &'a [Stmt<'a>]) -> Vec<ModuleRequest<'a>> {
+    pub(super) fn module_requests(&self, stmts: &'a [Stmt<'a>]) -> Vec<ModuleRequest<'a>> {
         let t = self.t;
         let typescript = crate::Dialect::of_filename(self.filename) == crate::Dialect::TypeScript;
         let mut requests = Vec::new();
@@ -377,7 +377,7 @@ impl<'a> Cx<'a> {
                         }
                     }
                     requests.push(ModuleRequest {
-                        start: decl.span.start,
+                        stmt,
                         source: &*decl.source,
                         with_type: decl.with_type.as_deref(),
                         import_checks: checks,
@@ -386,16 +386,16 @@ impl<'a> Cx<'a> {
                 }
                 Stmt::Export(
                     ExportDecl::Named { decl: None, specifiers, source: Some(source), with_type },
-                    span,
+                    _,
                 ) => requests.push(ModuleRequest {
-                    start: span.start,
+                    stmt,
                     source: &**source,
                     with_type: with_type.as_deref(),
                     import_checks: Vec::new(),
                     reexport_checks: specifiers.iter().map(|specifier| &*specifier.local).collect(),
                 }),
-                Stmt::Export(ExportDecl::All { source, with_type, .. }, span) => requests.push(ModuleRequest {
-                    start: span.start,
+                Stmt::Export(ExportDecl::All { source, with_type, .. }, _) => requests.push(ModuleRequest {
+                    stmt,
                     source: &**source,
                     with_type: with_type.as_deref(),
                     import_checks: Vec::new(),
@@ -422,10 +422,8 @@ impl<'a> Cx<'a> {
     ///   names the link step checks exist;
     /// - `flags`: bit 0 when the module's code names an undeclared `require` or runs a direct
     ///   `eval` ([`scope::ScopeTable::names_require`]), which Bun gives an ES module.
-    pub(crate) fn module_prologue(&mut self, stmts: &'a [Stmt<'a>]) {
+    pub(super) fn module_prologue(&mut self, stmts: &'a [Stmt<'a>], requests: &[ModuleRequest<'a>]) {
         let t = self.t;
-        let requests = self.module_requests(stmts);
-        let request_of = |start: u32| requests.iter().position(|request| request.start == start);
         let module_binding = |name: &str| {
             t.funcs[scope::MODULE]
                 .body_bindings
@@ -435,9 +433,8 @@ impl<'a> Cx<'a> {
         };
         // Local names imported, with their request and imported name (`None`: namespace).
         let mut imported: Vec<(&'a str, usize, Option<&'a str>)> = Vec::new();
-        for stmt in stmts {
-            let Stmt::Import(decl) = stmt else { continue };
-            let Some(request) = request_of(decl.span.start) else { continue };
+        for (request, entry) in requests.iter().enumerate() {
+            let Stmt::Import(decl) = entry.stmt else { continue };
             for specifier in decl.specifiers {
                 match specifier {
                     ImportSpecifier::Default(local) => imported.push((*local, request, Some("default"))),
@@ -449,8 +446,11 @@ impl<'a> Cx<'a> {
         let mut local: Vec<&'a str> = Vec::new();
         let mut indirect: Vec<(&'a str, usize, Option<&'a str>)> = Vec::new();
         let mut stars: Vec<usize> = Vec::new();
+        // Exactly the `export … from` declarations below have requests, in statement order.
+        let mut reexport_requests = requests.iter().enumerate()
+            .filter_map(|(index, entry)| matches!(entry.stmt, Stmt::Export(..)).then_some(index));
         for stmt in stmts {
-            let Stmt::Export(decl, span) = stmt else { continue };
+            let Stmt::Export(decl, _) = stmt else { continue };
             match decl {
                 ExportDecl::Named { decl: Some(decl), .. } => {
                     let mut names = Vec::new();
@@ -473,13 +473,13 @@ impl<'a> Cx<'a> {
                     }
                 }
                 ExportDecl::Named { decl: None, specifiers, source: Some(_), .. } => {
-                    let Some(request) = request_of(span.start) else { continue };
+                    let request = reexport_requests.next().expect("export from has a request");
                     for specifier in specifiers.iter() {
                         indirect.push((&*specifier.exported, request, Some(&*specifier.local)));
                     }
                 }
                 ExportDecl::All { alias, .. } => {
-                    let Some(request) = request_of(span.start) else { continue };
+                    let request = reexport_requests.next().expect("export from has a request");
                     match alias {
                         Some(alias) => indirect.push((&**alias, request, None)),
                         None => stars.push(request),
@@ -549,11 +549,10 @@ impl<'a> Cx<'a> {
     /// index)`, which checks the names this module imports from it and records it for the
     /// re-exports and `export *` that go through it). A local import binding holds the
     /// imported namespace; its reads look the name up there, so they are live.
-    pub(crate) fn module_imports(&mut self, stmts: &'a [Stmt<'a>]) {
+    pub(super) fn module_imports(&mut self, requests: Vec<ModuleRequest<'a>>) {
         let t = self.t;
-        let requests = self.module_requests(stmts);
-        for (index, request) in requests.iter().enumerate() {
-            let stmt = stmts.iter().find(|stmt| stmt.span().start == request.start).expect("request statement");
+        for (index, request) in requests.into_iter().enumerate() {
+            let stmt = request.stmt;
             self.set_loc(stmt.span());
             let module = self.alloc();
             self.import_module_with(request.source, request.with_type, module);

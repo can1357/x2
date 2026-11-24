@@ -583,6 +583,26 @@ export const early = tooLate;
 }
 
 #[test]
+fn lowered_callables_share_collision_free_names_within_one_module() {
+    let functions = "export function first() { return <a/>; }\nexport function second() { return <b/>; }";
+    // Only the decoded binding name, not the raw source, collides with the JSX helper.
+    for (binding, helper) in [(r"const \u0024x2\u0024jsxDEV = 1;", "$x2$$jsxDEV"), ("", "$x2$jsxDEV")] {
+        let code = compile_verified("components.tsx", &format!("{binding}\n{functions}"));
+        for name in ["first", "second"] {
+            let child = code.children.iter().find(|child| &*child.name == name).unwrap();
+            let Some(compiler::Constant::Tuple(metadata)) = child.consts.last() else {
+                panic!("missing metadata for {name}");
+            };
+            let compiler::Constant::Str(source) = &child.consts[metadata[1].index()] else {
+                panic!("missing source for {name}");
+            };
+            let source = source.as_py_str().as_str().unwrap();
+            assert!(source.contains(helper), "{name}: {source}");
+        }
+    }
+}
+
+#[test]
 fn es_modules_compile() {
     let source = r#"
         import fs, { readFileSync as readSync, type Stats } from "node:fs";

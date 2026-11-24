@@ -274,6 +274,7 @@ earlier ones):
 | `KwNames(names)` | an exact tuple of the interned names `names[…]` |
 | `Template(strs)` | an exact tuple of the strs `K[strs…]` |
 | `Intrinsic(k)` | the runtime object of §1.9 |
+| `Filename` | the owning code object's `co_filename` at load time (JS import referrer, kept distinct from user string literals so cached modules can be relocated; ADR 0195) |
 
 ### 1.5 Opcode semantics
 

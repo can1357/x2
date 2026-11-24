@@ -1,7 +1,7 @@
 //! Bun's module semantics through the `x2` binary: `import.meta`, module namespace objects
 //! and live bindings, CommonJS/ES module interop, resolution (`node_modules`, `package.json`
-//! `exports`/`imports` conditions, workspaces), import attributes and loaders. Each expected
-//! output is what Bun 1.4.4 prints for the same files (paths are written relative to the
+//! `exports`/`imports` conditions, workspaces), import attributes and loaders. Compatibility
+//! cases use Bun 1.4.4's output for the same files (paths are written relative to the
 //! scratch directory, `<dir>`).
 
 mod support;
@@ -509,6 +509,33 @@ nope-pkg | ResolveMessage: ERR_MODULE_NOT_FOUND | ResolveMessage: MODULE_NOT_FOU
 true ./packages/ws-a/index.ts
 fs node:fs
 "##);
+}
+
+/// Filesystem probes belong to a resolution, not to the module registry. In particular,
+/// a successful lower-priority match must not hide a newly viable higher-priority one.
+#[test]
+#[cfg(unix)]
+fn resolution_probes_are_request_local() {
+    let scratch = Scratch::new("resolution_requests");
+    scratch.write("tsconfig.json", r#"{"compilerOptions":{"paths":{"lib-pick":["./lib/pick"]}}}"#);
+    scratch.write("lib/pick.js", "");
+    scratch.symlink("target.ts", "lib/pick.tsx");
+    scratch.write("node_modules/local/index.js", "");
+    scratch.write("node_modules/local/other.js", "");
+    scratch.write("node_modules/local/package.json", "{");
+    scratch.write("main.mjs", r#"
+import { writeFileSync, unlinkSync } from "node:fs";
+const show = (spec) => console.log(Bun.resolveSync(spec, import.meta.dir).slice(import.meta.dir.length + 1));
+show("./lib/pick");
+writeFileSync("target.ts", "");
+show("lib-pick");
+unlinkSync("target.ts");
+show("./lib/pick");
+show("local");
+writeFileSync("node_modules/local/package.json", '{"main":"other.js"}');
+show("local");
+"#);
+    expect(&scratch, "main.mjs", "lib/pick.js\ntarget.ts\nlib/pick.js\nnode_modules/local/index.js\nnode_modules/local/other.js\n");
 }
 
 /// Import attributes and loaders: JSON, JSONC, TOML, text and file modules, `bunfig.toml` `[loader]` mappings, `import()` with `{ with: { type } }`, and `require` of data files.

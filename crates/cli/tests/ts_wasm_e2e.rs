@@ -528,44 +528,86 @@ try {
     );
 }
 
+fn run_cached_ts(source: &Path, cache: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_x2"))
+        .arg("-v")
+        .arg(source)
+        .current_dir(source.parent().expect("source directory"))
+        .env("X2_CODE_CACHE", "1")
+        .env("XDG_CACHE_HOME", cache)
+        .env_remove("PYTHONDONTWRITEBYTECODE")
+        .env_remove("PYTHONPYCACHEPREFIX")
+        .output()
+        .expect("run cached TS entry")
+}
+
+/// The object which fulfilled a cache hit for `source`; not a cache creation message.
+fn ts_cache_hit(output: &Output, source: &Path) -> Option<PathBuf> {
+    let suffix = format!(" matches {}", source.canonicalize().expect("source").display());
+    String::from_utf8_lossy(&output.stderr).lines()
+        .find_map(|line| Some(PathBuf::from(line.strip_prefix("# ")?.strip_suffix(&suffix)?)))
+}
+
 #[test]
 fn typescript_file_cache_reuses_and_invalidates_the_compiled_source() {
     let scratch = Scratch::new("ts_file_cache");
+    let cache = scratch.dir.join("cache");
     let source = scratch.write("entry.ts", "console.log('first');");
-    let invoke = || {
-        Command::new(env!("CARGO_BIN_EXE_x2"))
-            .arg("-v")
-            .arg(&source)
-            .current_dir(&scratch.dir)
-            .env("X2_CODE_CACHE", "1")
-            .env_remove("PYTHONDONTWRITEBYTECODE")
-            .env_remove("PYTHONPYCACHEPREFIX")
-            .output()
-            .expect("run cached TS entry")
-    };
-
+    let invoke = || run_cached_ts(&source, &cache);
     let first = invoke();
     assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
     assert_eq!(first.stdout, b"first\n");
+    assert!(ts_cache_hit(&first, &source).is_none());
 
     let second = invoke();
-    let trace = String::from_utf8_lossy(&second.stderr);
-    assert!(second.status.success(), "{trace}");
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
     assert_eq!(second.stdout, b"first\n");
-    assert!(
-        trace.lines().any(|line| line.starts_with("# code object from '")
-            && line.ends_with("/__pycache__/entry.ts.x2-315.pyc'")),
-        "{trace}"
-    );
+    let object = ts_cache_hit(&second, &source).expect("cached entry");
+    std::fs::write(&object, b"truncated object").expect("corrupt cache");
+    let repaired = invoke();
+    assert_eq!(repaired.stdout, b"first\n");
+    assert!(ts_cache_hit(&repaired, &source).is_none());
 
-    scratch.write("entry.ts", "console.log('changed source');");
+    let mtime = source.metadata().unwrap().modified().unwrap();
+    scratch.write("entry.ts", "console.log('other');"); // identical byte length
+    std::fs::File::options().write(true).open(&source).unwrap().set_modified(mtime).unwrap();
     let changed = invoke();
-    assert!(
-        changed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&changed.stderr)
-    );
-    assert_eq!(changed.stdout, b"changed source\n");
+    assert!(changed.status.success(), "{}", String::from_utf8_lossy(&changed.stderr));
+    assert_eq!(changed.stdout, b"other\n");
+    assert!(ts_cache_hit(&changed, &source).is_none());
+}
+
+#[test]
+fn typescript_file_cache_relocates_nested_imports_but_not_user_literals() {
+    let scratch = Scratch::new("ts_content_cache");
+    let cache = scratch.dir.join("cache");
+    for dir in ["a", "b"] {
+        std::fs::create_dir(scratch.dir.join(dir)).unwrap();
+        scratch.write(&format!("{dir}/static.ts"), format!("export default 'static-{dir}';"));
+        scratch.write(&format!("{dir}/dynamic.ts"), format!("export default 'dynamic-{dir}';"));
+    }
+    let original = scratch.dir.canonicalize().unwrap().join("a/main.ts");
+    let text = format!(r#"import marker from "./static.ts";
+async function child() {{
+    const other = await import("./dynamic.ts");
+    console.log(marker, other.default, import.meta.path, {:?});
+}}
+await child();"#, original.to_str().unwrap());
+    let a = scratch.write("a/main.ts", &text);
+    let b = scratch.write("b/copy.ts", &text);
+    let warm = run_cached_ts(&a, &cache);
+    assert!(warm.status.success(), "{}", String::from_utf8_lossy(&warm.stderr));
+    let relocated = run_cached_ts(&b, &cache);
+    assert!(relocated.status.success(), "{}", String::from_utf8_lossy(&relocated.stderr));
+    assert!(ts_cache_hit(&relocated, &b).is_some(), "{}", String::from_utf8_lossy(&relocated.stderr));
+    assert_eq!(String::from_utf8(relocated.stdout).unwrap(),
+        format!("static-b dynamic-b {} {}\n", b.canonicalize().unwrap().display(), original.display()));
+
+    // Forced CommonJS rejects the identical ESM input; loader semantics key the object.
+    let cjs = scratch.write("b/copy.cts", text);
+    let rejected = run_cached_ts(&cjs, &cache);
+    assert!(!rejected.status.success());
+    assert!(ts_cache_hit(&rejected, &cjs).is_none());
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

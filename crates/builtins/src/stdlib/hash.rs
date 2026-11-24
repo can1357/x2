@@ -14,14 +14,13 @@ use objects::{
     Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, bytes, int, intern, number,
     string, tuple,
 };
-use vm::{TypeKey, VmThread};
+use vm::{TypeKey, VmThread, sha2};
 
 use super::release::{self, NativeMutex};
 
 pub(crate) mod blake2;
 pub(crate) mod md5;
 pub(crate) mod sha1;
-pub(crate) mod sha2;
 pub(crate) mod sha3;
 
 /// Message length above which hashing runs with the GIL released (CPython's

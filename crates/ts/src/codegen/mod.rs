@@ -94,7 +94,7 @@ fn compile_with(
         t: table,
         source,
         filename,
-        lower_callable_source: program.lower_callable_source,
+        lowered_source_prefix: program.lower_callable_source.then(String::new),
         commonjs,
         esm,
         base_strict: esm,
@@ -133,7 +133,7 @@ pub(crate) fn compile_analyzed_lazy(
         t: table,
         source,
         filename,
-        lower_callable_source: program.lower_callable_source,
+        lowered_source_prefix: program.lower_callable_source.then(String::new),
         commonjs,
         esm: !commonjs,
         base_strict: !commonjs,
@@ -180,7 +180,7 @@ pub(crate) fn compile_lazy_unit<'a>(
         t: table,
         source: slice,
         filename: &lazy.filename,
-        lower_callable_source: false,
+        lowered_source_prefix: None,
         commonjs: lazy.commonjs,
         esm: false,
         base_strict: lazy.strict,
@@ -390,7 +390,9 @@ pub(crate) struct Cx<'a> {
     pub t: &'a ScopeTable<'a>,
     /// The source text the program was parsed from (function source for `toString`).
     pub source: &'a str,
-    pub lower_callable_source: bool,
+    /// `None` for verbatim callable source; for lowered source, the shared generated-name
+    /// prefix (empty until the first callable needs a generated name).
+    lowered_source_prefix: Option<String>,
     /// `co_filename`.
     pub filename: &'a str,
     /// Whether the module is a CommonJS module ([`compile_analyzed`]).
@@ -1061,7 +1063,7 @@ impl<'a> Cx<'a> {
         body: Body<'a>,
         span: Span,
     ) -> Option<CodeUnit> {
-        if self.lazy.is_none() || self.lower_callable_source {
+        if self.lazy.is_none() || self.lowered_source_prefix.is_some() {
             return None;
         }
         if span.end <= span.start
@@ -1359,7 +1361,7 @@ impl<'a> Cx<'a> {
     /// `span`: a function's or arrow's own text as parsed, a constructor's class text;
     /// `None` for module, class body, static initializer and namespace code and for
     /// synthetic units without source (an empty `span`, like eval code's).
-    fn js_source(&self, func: FuncId, body: Body<'a>, span: Span) -> Option<String> {
+    fn js_source(&mut self, func: FuncId, body: Body<'a>, span: Span) -> Option<String> {
         let span = match body {
             Body::Function { .. } | Body::Arrow { .. } => span,
             Body::Ctor { class, .. } => class.span,
@@ -1368,8 +1370,8 @@ impl<'a> Cx<'a> {
             }
         };
         let raw = self.source.get(span.start as usize..span.end as usize).filter(|text| !text.is_empty())?;
-        Some(if self.lower_callable_source {
-            crate::emit_js::callable_source(self.source, raw.len(), self.t, func, body)
+        Some(if let Some(prefix) = &mut self.lowered_source_prefix {
+            crate::emit_js::callable_source(self.source, raw.len(), self.t, func, body, prefix)
         } else {
             raw.to_owned()
         })
@@ -1410,17 +1412,18 @@ impl<'a> Cx<'a> {
         match body {
             Body::Module(stmts) => {
                 self.function_entry(func, &[]);
+                let requests = self.module_requests(stmts);
                 if self.commonjs && self.t.needs_commonjs_wrapper {
                     let bound = self.alloc();
                     self.import_module("internal:commonjs", bound);
                     self.free_reg(bound);
                 } else if self.esm {
-                    self.module_prologue(stmts);
+                    self.module_prologue(stmts, &requests);
                 }
                 // Function declarations exist before any import runs, so a module in an
                 // import cycle can call them (they are initialized at instantiation).
                 self.hoist_functions(stmts);
-                self.module_imports(stmts);
+                self.module_imports(requests);
                 self.stmts(stmts);
             }
             Body::Function { params, body, .. } => {
@@ -1528,8 +1531,7 @@ impl<'a> Cx<'a> {
         let target = if awaits { self.alloc() } else { dst };
         let args = self.regs().reserve(4);
         self.load_str(args, specifier);
-        let filename = self.filename;
-        self.load_str(args.offset(1), filename);
+        self.load_const(args.offset(1), Constant::Filename);
         let regs = [args, args.offset(1), args.offset(2), args.offset(3)];
         let mut count = 2;
         if awaits || with_type.is_some() {

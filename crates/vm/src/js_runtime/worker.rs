@@ -734,10 +734,10 @@ pub fn run_worker(vm: &mut VmThread, id: u64) -> PyResult<()> {
         // `terminate` wakes the worker's loop wherever it waits.
         channel.poll.lock().unwrap_or_else(PoisonError::into_inner).1 = Some(host::waker(vm)?);
         library::load(vm, "node:worker_threads")?;
-        let raw = std::fs::read(&path).map_err(|error| {
+        let input = crate::source::TsInput::read(std::path::Path::new(&path)).map_err(|error| {
             throw(&mut vm.rt, &JS_ERROR_TYPE, Exc::OSError, format_args!("Cannot find module '{path}': {error}"))
         })?;
-        crate::program::run_ts_main(vm, &path, raw)
+        crate::program::run_ts_main(vm, &path, input)
     })();
     let code = match outcome {
         Ok(()) => 0,
