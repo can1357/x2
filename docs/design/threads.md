@@ -261,6 +261,9 @@ counters re-arm after each trip, so recursion-only interpreted or baseline code 
 over at its next trip (every `hot_func` entries of a code object; `u16::MAX` with `--no-hot`).
 Builds with `x2_no_hot` and machine-code recursion inside one entry trace hand over only at
 loops, `SEND` and trace exits: a longer hand-off latency, never a correctness problem.
+While `--cpu-prof` samples, `ENTER`, the returns, `YIELD` and `ITER_NEXT_GEN` also take a pending
+`POLL_CPU_PROFILE` (that bit only) through the main thread's dispatch table and in baseline code
+compiled meanwhile (`cpu_profile::frame_change`); without the sampler they cost nothing.
 
 ## 5. Release points
 

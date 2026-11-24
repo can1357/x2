@@ -566,7 +566,7 @@ def vm_profile(path: Path) -> VmProfile:
 def report_vm(vm: VmProfile, top: int) -> None:
     """Print the program's hottest functions by ``--cpu-prof`` self time with their hottest lines."""
     print(f"  program  (--cpu-prof: self, total of {vm.total / 1e6:.3f} s in {vm.samples} samples of the VM's"
-          " stack at safepoints, JIT code at its polls; function, lines by samples)")
+          " stack at safepoints, trace code at its loops' polls; function, lines by samples)")
     for name, time in vm.own.most_common(min(top, 8)):
         lines = " · ".join(f":{line} {percent(count, vm.samples).strip()}"
                            for line, count in vm.lines[name].most_common(SITES))

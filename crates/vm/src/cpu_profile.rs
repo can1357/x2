@@ -2,6 +2,14 @@
 //! the running VM reads the frame stack, at published safepoints (including restored JIT
 //! exits); the timer never takes the GIL or looks at frames. Long native operations are
 //! opaque, and loops are typically observed at their back edge rather than an arbitrary PC.
+//!
+//! While a capture runs, frame changes are safepoints for this bit too: the main thread's
+//! dispatch table wraps the [`frame_change`] instructions and the entry anchor (D6,
+//! `dispatch::profiled_entry`), and baseline code compiled meanwhile tests the bit at the
+//! same instructions ([`active`]). Between two of them only one frame runs, so a sample
+//! charges that frame ([`Charge`]) and a function without loops gets its own time. Trace
+//! code still leaves only at its loops' polls; a callee inlined into it counts there. The
+//! `match` driver has no table: it samples at back edges and activations.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
@@ -10,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use abi::{Ins, Thread, Value};
+use abi::{Ins, Op, Thread, Value};
 use objects::Gc;
 use objects::json::write_quoted;
 use objects::string::{self, Str};
@@ -20,8 +28,39 @@ use crate::state::VmThread;
 
 const INTERVAL: Duration = Duration::from_millis(1);
 
+/// Whether a capture runs, from [`start`] to [`finish`] (or a fork).
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether a capture runs: the baseline tier then compiles the frame-change tests (module
+/// docs), so code compiled meanwhile charges its frames' own time.
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// The frame a sample charges with the time since the previous safepoint, which ran in it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Charge {
+    /// The innermost frame: a back edge, a return or yield, a switch to another frame.
+    Running,
+    /// Its caller: the innermost frame was just entered and has run nothing (`ENTER`, a
+    /// nested activation). The innermost frame itself when it has none.
+    Caller,
+}
+
+/// Whom a pending sample charges at `op` when `op` changes frames (module docs): `ENTER` its
+/// caller; a return, `YIELD` or a generator resume by `ITER_NEXT_GEN` the frame running it.
+/// `None` for the rest: `SEND` polls anyway, other calls reach the callee's `ENTER`.
+pub const fn frame_change(op: Op) -> Option<Charge> {
+    match op {
+        Op::ENTER => Some(Charge::Caller),
+        Op::RETURN | Op::RETURN_NONE | Op::YIELD | Op::ITER_NEXT_GEN => Some(Charge::Running),
+        _ => None,
+    }
+}
+
 /// Starts one capture on the main VM thread. Call before running user code while holding
-/// the GIL. Neither compilation tier nor dispatch mode is changed.
+/// the GIL. Neither compilation tier nor dispatch mode is changed; the thread's dispatch
+/// table gains the frame-change hooks (module docs) until [`finish`].
 ///
 /// # Errors
 /// The thread is not the main thread, profiling already started, or the OS timer helper
@@ -44,6 +83,8 @@ pub fn start(vm: &mut VmThread) -> io::Result<()> {
     // unwind before returning. No other thread may unregister the block during setup.
     let timer = unsafe { Timer::start(poll)? };
     *slot = Some(Box::new(Sampler::new(timer)));
+    ACTIVE.store(true, Ordering::Relaxed);
+    vm.refresh_dispatch();
     // Short programs can finish before a timer tick. Record their first actual frame.
     vm.rt.th.request_poll(Thread::POLL_CPU_PROFILE);
     Ok(())
@@ -57,6 +98,8 @@ pub fn finish(vm: &mut VmThread) -> Option<CpuProfile> {
     sampler.profile.end = sampler.clock.micros().max(sampler.profile.samples.last().map_or(0, |s| s.at));
     let Sampler { timer, profile, .. } = *sampler;
     drop(timer);
+    ACTIVE.store(false, Ordering::Relaxed);
+    vm.refresh_dispatch();
     vm.rt.th.clear_poll(Thread::POLL_CPU_PROFILE);
     Some(profile)
 }
@@ -64,20 +107,37 @@ pub fn finish(vm: &mut VmThread) -> Option<CpuProfile> {
 pub(crate) fn discard_after_fork(vm: &mut VmThread) {
     // SAFETY: only the forking thread survives; the timer's Drop detects the child PID.
     drop(unsafe { (*vm.thread_state()).cpu_sampler.take() });
+    ACTIVE.store(false, Ordering::Relaxed);
+    vm.refresh_dispatch();
     vm.rt.th.clear_poll(Thread::POLL_CPU_PROFILE);
+}
+
+/// Takes the sample the timer asked for at a frame change of compiled code or a dispatch
+/// hook: clears the request and records the frames from `pc` in the frame at `base`
+/// outwards, charging `charge`'s.
+///
+/// # Safety
+/// `th` is the running thread, holding the GIL; the frame at `base`, its `pc` (an
+/// instruction start of its code) and its callers are complete.
+pub unsafe fn sample_requested(th: *mut Thread, base: *mut Value, pc: *const Ins, charge: Charge) {
+    // SAFETY: caller contract.
+    unsafe {
+        (*th).clear_poll(Thread::POLL_CPU_PROFILE);
+        sample(&mut *VmThread::from_thread_ptr(th), base, pc, charge);
+    }
 }
 
 /// `base` and `pc` describe the currently published instruction boundary under the GIL.
 ///
 /// # Safety
 /// If non-null, the frame, its PC and the chain of callers must be live and consistent.
-pub(crate) unsafe fn sample(vm: &mut VmThread, base: *mut Value, pc: *const Ins) {
+pub(crate) unsafe fn sample(vm: &mut VmThread, base: *mut Value, pc: *const Ins, charge: Charge) {
     // SAFETY: the VM owns the GIL; the sampler slot is disjoint from the VM context.
     let Some(sampler) = (unsafe { &mut (*vm.thread_state()).cpu_sampler }) else { return };
     let at = sampler.clock.micros();
     // SAFETY: caller contract; no collection or user code runs in the frame walk.
     let frames = unsafe { Frames::from_active(base, pc) };
-    sampler.capture(at, frames);
+    sampler.capture(at, frames, charge);
     if sampler.profile.samples.is_empty() {
         vm.rt.th.request_poll(Thread::POLL_CPU_PROFILE);
     }
@@ -273,10 +333,13 @@ impl Sampler {
         id
     }
 
-    fn capture(&mut self, at: u64, frames: Frames) {
+    fn capture(&mut self, at: u64, frames: Frames, charge: Charge) {
         self.stack.clear();
         let mut leaf_line = 0;
-        for frame in frames {
+        let mut frames = frames.peekable();
+        let entered = if charge == Charge::Caller { frames.next() } else { None };
+        let entered = entered.filter(|_| frames.peek().is_none());
+        for frame in entered.into_iter().chain(frames) {
             let code = frame.function.code();
             if self.stack.is_empty() {
                 leaf_line = code.location(frame.offset).line;

@@ -75,6 +75,7 @@ use abi::Entry;
 use abi::{Ctl, Ins, Op, St, Thread, Value, Wide, for_each_op};
 
 use crate::code;
+use crate::cpu_profile::{self, Charge};
 use crate::frame::kbase_of;
 use crate::hot;
 #[cfg(not(target_family = "wasm"))]
@@ -244,6 +245,47 @@ unsafe extern "rust-preserve-none" fn stressed(
     // SAFETY: a quickened form and its canonical opcode share operands and X words, so the
     // canonical handler runs the same instruction; it continues through `dispatch`.
     unsafe { become (THREADED[usize::from(byte)].0)(pc, base, kbase, dispatch, th, ins) }
+}
+
+/// The entry of `byte` in the thread's table while its CPU sampler runs (D6): a frame change
+/// ([`cpu_profile::frame_change`], and the entry anchor, which stands for `ENTER`) takes the
+/// requested sample first; `None` leaves the byte's entry alone.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn profiled_entry(byte: u8) -> Option<Entry> {
+    let charge = if byte == JENTER {
+        Charge::Caller
+    } else {
+        cpu_profile::frame_change(Op::from_u8(byte)?)?
+    };
+    Some(match charge {
+        Charge::Caller => Entry(profiled::<true>),
+        Charge::Running => Entry(profiled::<false>),
+    })
+}
+
+/// A [`profiled_entry`]: takes the sample the timer asked for before the instruction runs,
+/// charging the caller of the frame being entered (`ENTERED`) or the frame that is leaving
+/// or switching away, then runs the instruction through the table the hooks cover.
+#[cfg(not(target_family = "wasm"))]
+unsafe extern "rust-preserve-none" fn profiled<const ENTERED: bool>(
+    pc: *const Ins,
+    base: *mut Value,
+    kbase: *const Value,
+    dispatch: *const Entry,
+    th: *mut Thread,
+    ins: Ins,
+) -> u64 {
+    // SAFETY: drivers pass the running thread, and `pc` is past the first word of an
+    // instruction that has not started: its frame (built by the call for `ENTER`) and the
+    // callers are complete.
+    unsafe {
+        if (*th).pending_poll() & Thread::POLL_CPU_PROFILE != 0 {
+            let charge = if ENTERED { Charge::Caller } else { Charge::Running };
+            cpu_profile::sample_requested(th, base, pc.sub(1), charge);
+        }
+        let entry = (*VmThread::from_thread_ptr(th)).unprofiled[usize::from(ins.op_byte())];
+        become (entry.0)(pc, base, kbase, dispatch, th, ins)
+    }
 }
 
 /// [`anchor`] mode: enter the trace (the `THREADED` and `COUNTING` tables, the `match`
@@ -1545,13 +1587,12 @@ for_each_op!(drivers);
 pub unsafe fn execute(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
     // SAFETY: the handler receives a linked thread from its VM driver.
     let vm = unsafe { VmThread::from_thread_ptr(th) };
-    // Straight-line programs need not reach a back edge before returning. Honor a request
-    // at their first real frame rather than synthesizing a stack when the profiler stops.
+    // An activation is a frame change: native code (or startup, for the outermost frame) ran
+    // up to here, so a pending request charges the caller of the frame it enters.
     // SAFETY: this is the complete frame at the instruction boundary in the caller contract.
     unsafe {
         if (*th).pending_poll() & Thread::POLL_CPU_PROFILE != 0 {
-            (*th).clear_poll(Thread::POLL_CPU_PROFILE);
-            crate::cpu_profile::sample(&mut *vm, base, pc);
+            cpu_profile::sample_requested(th, base, pc, Charge::Caller);
         }
     }
     // A JIT recording belongs to the activation that started it: native code calling back

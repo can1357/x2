@@ -19,14 +19,15 @@ use abi::{
 use objects::descr::BoundMethod;
 use objects::string::Str;
 use vm::code::CallCache;
+use vm::cpu_profile::Charge;
 
 use super::plan::*;
 use super::{
     Assembled, Far, ITER_EXHAUSTED, ITER_ITEM, ITER_MISS, ITER_ROW, Input, RECOMPILE_MISSES,
-    RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, Shared, allocate_instance, anchored_byte,
-    build_list, build_tuple, dict_item, dict_leaf, dict_remove, dict_store, enter_trace, exc_match,
-    get_iter, instruction_len, iter_native, js, list_append, make_function, membership, recompile,
-    record_offsets, return_pcs, service, step,
+    RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, SampleFn, Shared, allocate_instance,
+    anchored_byte, build_list, build_tuple, dict_item, dict_leaf, dict_remove, dict_store,
+    enter_trace, exc_match, get_iter, instruction_len, iter_native, js, list_append, make_function,
+    membership, recompile, record_offsets, return_pcs, sample, service, step,
 };
 use isa::arm64::{
     self as a, AddSub, Addr, BitfieldAlias, BranchReg, CcmpOperand, Cond, CondSel, EmitError,
@@ -418,6 +419,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         service_stub,
         trace_stub,
         recompile_stub,
+        sample_stub,
         traced,
         traced_not,
         run,
@@ -723,6 +725,12 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.imm(X16, (trace_fn as usize) as u64);
     asm.put(a::branch_reg(BranchReg::Br, X16));
 
+    // The CPU sampler's frame-change half, likewise.
+    asm.bind(sample_stub);
+    let sample_fn: SampleFn = sample;
+    asm.imm(X16, (sample_fn as usize) as u64);
+    asm.put(a::branch_reg(BranchReg::Br, X16));
+
     let labels = asm.labels.clone();
     let (bytes, positions, far, _) = asm.finish()?;
     if !far.is_empty() || labels.iter().any(Option::is_none) {
@@ -745,6 +753,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
             run: at(run),
             run_header: at(run_header),
             run_canonical: at(run_canonical),
+            sample: at(sample_stub),
         },
     ))
 }
@@ -974,6 +983,11 @@ impl Compiler<'_, '_> {
             .exec_op(pc)
             .filter(|quick| quick.canonical() == canonical)
             .unwrap_or(canonical);
+        if self.input.profiled
+            && let Some(charge) = vm::cpu_profile::frame_change(op)
+        {
+            self.sample_point(pc, charge);
+        }
         let done = match op {
             Op::MOVE => self.move_slot(ins.a(), ins.d(), BASE),
             Op::LOAD_CONST => self.move_slot(ins.a(), ins.d(), KBASE),
@@ -1066,6 +1080,28 @@ impl Compiler<'_, '_> {
             self.generic.push((pc, op));
             self.generic_run(pc, len, op);
         }
+    }
+
+    /// A frame change of code compiled while the CPU sampler runs: the timer's pending request
+    /// (`Thread::POLL_CPU_PROFILE`) takes its sample before the instruction ([`sample`]),
+    /// charging `charge`'s frame. Nothing is live in scratch registers at an instruction's start.
+    fn sample_point(&mut self, pc: usize, charge: Charge) {
+        let take = self.asm.label();
+        let back = self.asm.label();
+        self.asm.mem(IntMem::LdrW, X12, TH, TH_POLL);
+        self.asm
+            .tbz(true, X12, Thread::POLL_CPU_PROFILE.trailing_zeros(), take);
+        self.asm.bind(back);
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(take);
+        self.asm.mov(X0, SHARED);
+        self.asm.mov(X1, TH);
+        self.asm.add_const(X2, KBASE, self.delta(pc));
+        self.asm.mov(X3, BASE);
+        self.asm.imm(X4, u64::from(charge == Charge::Caller));
+        self.asm.branch(a::bl(0), Target::Far(Far::Sample));
+        self.asm.b(Target::Label(back));
+        self.asm.section = section;
     }
 
     /// The generic instruction at `pc` (quickened opcode `op`) and the rest of its run in one

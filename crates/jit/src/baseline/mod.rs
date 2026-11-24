@@ -36,6 +36,7 @@ use gc::Roots;
 use objects::{BuiltinType, Gc, Rt, dict, to_abi};
 use vm::VmThread;
 use vm::code::Code;
+use vm::cpu_profile::Charge;
 use vm::dunder::iter_rows;
 use vm::frame::kbase_of;
 use vm::jit_api::{EnterFn, EntrySlot, JitEngine, NOT_ENTERED, STEP_EXIT, x2_jit_step};
@@ -234,6 +235,8 @@ pub struct Runtime {
     /// [`Self::run_header`] for a word whose opcode has no quickened forms: under an anchor
     /// byte the canonical word runs, without asking the anchor's saved byte.
     pub run_canonical: *const u8,
+    /// Calls [`sample`].
+    pub sample: *const u8,
 }
 
 /// A function's code before it is placed: words, the map (offsets in bytes) and the branches
@@ -280,6 +283,8 @@ pub enum Far {
     RunHeader,
     /// [`Runtime::run_canonical`].
     RunCanonical,
+    /// [`Runtime::sample`].
+    Sample,
 }
 
 impl Runtime {
@@ -297,6 +302,7 @@ impl Runtime {
             Far::Run => self.run,
             Far::RunHeader => self.run_header,
             Far::RunCanonical => self.run_canonical,
+            Far::Sample => self.sample,
         }
     }
 
@@ -314,6 +320,7 @@ impl Runtime {
             (Far::Run, "runtime run"),
             (Far::RunHeader, "runtime run_header"),
             (Far::RunCanonical, "runtime run_canonical"),
+            (Far::Sample, "runtime sample"),
         ]
         .into_iter()
         .map(|(far, name)| (self.target(far).addr() as u64, name))
@@ -350,6 +357,8 @@ pub struct RuntimeOffsets {
     pub run_header: usize,
     /// [`Runtime::run_canonical`].
     pub run_canonical: usize,
+    /// [`Runtime::sample`].
+    pub sample: usize,
 }
 
 impl RuntimeOffsets {
@@ -369,6 +378,7 @@ impl RuntimeOffsets {
             run: base.wrapping_add(self.run),
             run_header: base.wrapping_add(self.run_header),
             run_canonical: base.wrapping_add(self.run_canonical),
+            sample: base.wrapping_add(self.sample),
         }
     }
 }
@@ -417,6 +427,9 @@ pub struct Input<'a> {
     /// `--jit-dump=trace`: the address of the step counters (`[Cell<u64>; 512]`: generic
     /// steps by opcode byte, then template misses by opcode byte).
     pub step_counts: Option<usize>,
+    /// Whether the CPU sampler ran at compile time ([`vm::cpu_profile::active`]): the frame
+    /// changes (`ENTER`, the returns, `YIELD`, `ITER_NEXT_GEN`) take its requested sample.
+    pub profiled: bool,
 }
 
 impl Input<'_> {
@@ -761,6 +774,7 @@ impl Tier {
             stress: self.shared.stress,
             misses,
             step_counts: self.dump.then(|| self.step_counts.as_ptr().addr()),
+            profiled: vm::cpu_profile::active(),
         }
     }
 
@@ -1596,6 +1610,28 @@ pub unsafe extern "C" fn enter_trace(
         }
     }
 }
+
+/// The CPU sampler's request found pending at a frame change of baseline code (`--cpu-prof`):
+/// takes the sample at `pc` in the frame at `base`, charging that frame's caller when it was
+/// just `entered` (`ENTER`, nothing ran in it yet), else the frame itself. Nothing is
+/// published; baseline code goes on after the call.
+///
+/// # Safety
+/// As [`step`]; the instruction at `pc` has not started.
+pub unsafe extern "C" fn sample(
+    _shared: *const Shared,
+    th: *mut Thread,
+    pc: *const Ins,
+    base: *mut Value,
+    entered: u64,
+) {
+    let charge = if entered != 0 { Charge::Caller } else { Charge::Running };
+    // SAFETY: caller contract.
+    unsafe { vm::cpu_profile::sample_requested(th, base, pc, charge) };
+}
+
+/// The signature of [`sample`], which the runtime stub of [`Far::Sample`] jumps to.
+pub type SampleFn = unsafe extern "C" fn(*const Shared, *mut Thread, *const Ins, *mut Value, u64);
 
 /// The generic step: runs the instruction at `pc` of the frame at `base` in the interpreter.
 ///

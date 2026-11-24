@@ -25,14 +25,15 @@ use abi::{
 use objects::descr::BoundMethod;
 use objects::string::Str;
 use vm::code::CallCache;
+use vm::cpu_profile::Charge;
 
 use super::plan::*;
 use super::{
     Assembled, Far, ITER_EXHAUSTED, ITER_ITEM, ITER_MISS, ITER_ROW, Input, RECOMPILE_MISSES,
-    RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, Shared, allocate_instance, anchored_byte,
-    build_list, build_tuple, dict_item, dict_leaf, dict_remove, dict_store, enter_trace, exc_match,
-    get_iter, instruction_len, iter_native, js, list_append, make_function, membership, recompile,
-    record_offsets, return_pcs, service, step,
+    RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, SampleFn, Shared, allocate_instance,
+    anchored_byte, build_list, build_tuple, dict_item, dict_leaf, dict_remove, dict_store,
+    enter_trace, exc_match, get_iter, instruction_len, iter_native, js, list_append, make_function,
+    membership, recompile, record_offsets, return_pcs, sample, service, step,
 };
 use isa::x64::{Alu, Cond, Emitter, Ext, Gpr, Mem, Scale, Shift, SseOp, Width, Xmm, forms};
 use objects::{SigArg, SigEffects, SigRet};
@@ -357,6 +358,12 @@ impl Asm {
         self.e(|e| e.alu_mi(Alu::Cmp, W, mem, value as i32));
     }
 
+    /// `test dword [base + offset], mask`.
+    fn testm32(&mut self, base: Gpr, offset: i64, mask: u32) {
+        let mem = self.m(base, offset);
+        self.e(|e| e.test_mi(W, mem, mask as i32));
+    }
+
     /// `cmp reg, [base + offset]`.
     fn cmpm(&mut self, reg: Gpr, base: Gpr, offset: i64) {
         let mem = self.m(base, offset);
@@ -559,6 +566,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         service_stub,
         trace_stub,
         recompile_stub,
+        sample_stub,
         traced,
         traced_not,
         run,
@@ -800,6 +808,10 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         asm.imm(R11, (helper as usize) as u64);
         asm.e(|e| e.jmp_r(R11));
     }
+    asm.bind(sample_stub);
+    let sample_fn: SampleFn = sample;
+    asm.imm(R11, (sample_fn as usize) as u64);
+    asm.e(|e| e.jmp_r(R11));
 
     let labels = asm.labels.clone();
     let Finished {
@@ -828,6 +840,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
             run: at(run),
             run_header: at(run_header),
             run_canonical: at(run_canonical),
+            sample: at(sample_stub),
         },
     ))
 }
@@ -980,6 +993,11 @@ impl Compiler<'_, '_> {
             .exec_op(pc)
             .filter(|quick| quick.canonical() == canonical)
             .unwrap_or(canonical);
+        if self.input.profiled
+            && let Some(charge) = vm::cpu_profile::frame_change(op)
+        {
+            self.sample_point(pc, charge);
+        }
         let done = match op {
             Op::MOVE => self.move_slot(ins.a(), ins.d(), BASE),
             Op::LOAD_CONST => self.move_slot(ins.a(), ins.d(), KBASE),
@@ -1072,6 +1090,24 @@ impl Compiler<'_, '_> {
             self.generic.push((pc, op));
             self.generic_run(pc, len, op);
         }
+    }
+
+    /// A frame change of code compiled while the CPU sampler runs: the timer's pending request
+    /// (`Thread::POLL_CPU_PROFILE`) takes its sample before the instruction ([`sample`]),
+    /// charging `charge`'s frame. Nothing is live in scratch registers at an instruction's start.
+    fn sample_point(&mut self, pc: usize, charge: Charge) {
+        let take = self.asm.label();
+        let back = self.asm.label();
+        self.asm.testm32(TH, TH_POLL, Thread::POLL_CPU_PROFILE);
+        self.asm.jcc(Cond::Ne, take);
+        self.asm.bind(back);
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(take);
+        self.helper_args(pc, None);
+        self.asm.imm(R8, u64::from(charge == Charge::Caller));
+        self.asm.call_far(Far::Sample);
+        self.asm.jmp(back);
+        self.asm.section = section;
     }
 
     /// The generic instruction at `pc` (quickened opcode `op`) and the rest of its run in one

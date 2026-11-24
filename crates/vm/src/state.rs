@@ -48,8 +48,9 @@ use objects::{
 
 use crate::call::call_python;
 use crate::code::{self, Code};
+use crate::cpu_profile::Charge;
 #[cfg(not(target_family = "wasm"))]
-use crate::dispatch::{COUNTING, RECORDING, STEPPING, STRESS, THREADED, TRACING};
+use crate::dispatch::{COUNTING, RECORDING, STEPPING, STRESS, THREADED, TRACING, profiled_entry};
 use crate::dispatch::{COUNT, DEOPT, PLAIN, RECORD, match_key};
 use crate::frame;
 use crate::gil::{self, Gil, Wait, WaitWord};
@@ -526,6 +527,10 @@ pub struct VmThread {
     /// (D6, LuaJIT's `lj_dispatch_update`).
     #[cfg(not(target_family = "wasm"))]
     table: [Entry; 256],
+    /// The table `table` copies, whose entries the CPU sampler's frame-change hooks forward to
+    /// ([`crate::dispatch::profiled_entry`]).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) unprofiled: &'static [Entry; 256],
     /// The `run_match` instantiation the `match` driver should run
     /// ([`crate::dispatch::match_key`]), kept up to date by [`Self::refresh_dispatch`].
     match_key: u8,
@@ -828,6 +833,8 @@ impl VmThread {
             rt: unsafe { Rt::new(th, rt, 0) },
             #[cfg(not(target_family = "wasm"))]
             table: THREADED,
+            #[cfg(not(target_family = "wasm"))]
+            unprofiled: &THREADED,
             match_key: match_key(false, PLAIN),
             local: VmLocal::new(deopt_seed),
             baseline_allowed: true,
@@ -1535,7 +1542,8 @@ impl VmThread {
     /// Installs the dispatch state the thread's modes ask for (D6), in place: the tracing
     /// table while a tracing function is active (`sys.settrace` & co.), else the recording
     /// table while a loop is recorded (`--record`), else the configured table (step-reenter,
-    /// `--cache-stats`, `--deopt-stress`, or the plain threaded table); and the matching
+    /// `--cache-stats`, `--deopt-stress`, or the plain threaded table), with the CPU sampler's
+    /// frame-change hooks over it while the thread's sampler runs; and the matching
     /// `run_match` key. Running threaded handlers pick the new table at their next dispatch;
     /// a running `match` driver leaves at its next out-of-line step and re-enters with the
     /// new key.
@@ -1556,19 +1564,29 @@ impl VmThread {
         self.baseline_allowed = !tracing && !recording;
         #[cfg(not(target_family = "wasm"))]
         {
-            self.table = if tracing {
-                TRACING
+            let table = if tracing {
+                &TRACING
             } else if recording {
-                RECORDING
+                &RECORDING
             } else if step_reenter {
-                STEPPING
+                &STEPPING
             } else if cache_stats {
-                COUNTING
+                &COUNTING
             } else if quicken == Quicken::DeoptStress {
-                STRESS
+                &STRESS
             } else {
-                THREADED
+                &THREADED
             };
+            self.table = *table;
+            self.unprofiled = table;
+            // SAFETY: the running thread's registered block; the GIL guards its sampler slot.
+            if !self.state.is_null() && unsafe { (*self.state).cpu_sampler.is_some() } {
+                for byte in 0..=u8::MAX {
+                    if let Some(entry) = profiled_entry(byte) {
+                        self.table[usize::from(byte)] = entry;
+                    }
+                }
+            }
         }
         let step = step_reenter || tracing;
         let mode = if recording {
@@ -2634,7 +2652,7 @@ impl VmThread {
         if bits & Thread::POLL_CPU_PROFILE != 0 {
             let (base, pc) = (self.rt.th.base, self.rt.th.pc);
             // SAFETY: the running VM published its frames before entering this safepoint.
-            unsafe { crate::cpu_profile::sample(self, base, pc) };
+            unsafe { crate::cpu_profile::sample(self, base, pc, Charge::Running) };
         }
         if bits & Thread::POLL_GC != 0 {
             self.shared.get_mut().change_shared_poll(0, Thread::POLL_GC);

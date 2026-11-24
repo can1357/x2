@@ -5,6 +5,54 @@ mod support;
 
 use std::process::Command;
 
+/// A loop-free callee gets its own time: frame changes are safepoints for the sampler in the
+/// interpreter and in baseline code (traces inline it, so they are left out).
+#[test]
+fn cpu_profile_charges_loop_free_callees_their_own_time() {
+    let check = r#"
+import json, subprocess, sys, tempfile
+from pathlib import Path
+
+program = 'def heavy(x):\n' + ''.join(f'    x = (x * {k} + 7) % 1000003\n' for k in range(3, 40)) + '''    return x
+
+def light(x):
+    return x + 1
+
+def main():
+    total = 0
+    for i in range(200000):
+        total += heavy(i)
+        total += light(i)
+    return total
+
+main()
+'''
+for tier in (['--jit=off', '--baseline=off'], ['--jit=off', '--baseline=always']):
+    with tempfile.TemporaryDirectory() as tmp:
+        result = subprocess.run([sys.executable, '-S', *tier, '--cpu-prof', '-c', program],
+                                cwd=tmp, capture_output=True)
+        assert result.returncode == 0, (tier, result.stderr)
+        profile, = Path(tmp).glob('CPU.*.cpuprofile')
+        hits = {}
+        for node in json.loads(profile.read_bytes())['nodes']:
+            name = node['callFrame']['functionName']
+            hits[name] = hits.get(name, 0) + node['hitCount']
+        # Most instructions run in `heavy`; without a safepoint in it, its time went to the
+        # back edge of `main`.
+        assert hits.get('heavy', 0) > 2 * (hits.get('main', 0) + hits.get('light', 0)), (tier, hits)
+"#;
+    let output = Command::new(support::x2())
+        .env_remove("BUN_OPTIONS")
+        .args(["-I", "-S", "-c", check])
+        .output()
+        .expect("run profile consumer");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn profile_files_describe_the_guest_and_preserve_its_exit_status() {
     let check = r#"
