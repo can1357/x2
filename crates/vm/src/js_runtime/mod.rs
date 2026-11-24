@@ -370,6 +370,7 @@ pub(crate) fn install_language(vm: &mut VmThread) -> PyResult<()> {
         (Intrinsic::JsSetGlobal, &JS_SET_GLOBAL),
         (Intrinsic::JsRegExpLiteral, &regexp::LITERAL),
         (Intrinsic::JsReferenceCall, &JS_REFERENCE_CALL),
+        (Intrinsic::JsReferenceApply, &JS_REFERENCE_APPLY),
     ] {
         let value = descr::new_native_function(&mut vm.rt, def, Value::NONE)?;
         vm.set_intrinsic(id, value);
@@ -959,6 +960,20 @@ fn js_reference_call(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return Err(call_errors::not_a_function(vm_of(rt), target));
     }
     call_this(rt, target, args[1], &args[2..])
+}
+
+static JS_REFERENCE_APPLY: MethodDef = MethodDef::method(
+    "js_reference_apply",
+    NativeFn::Positional { min: 3, max: 3, f: js_reference_apply },
+);
+
+fn js_reference_apply(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let [target, receiver, list] = *args else { unreachable!("native arity") };
+    if !is_callable(rt, target) {
+        return Err(call_errors::not_a_function(vm_of(rt), target));
+    }
+    let list = Gc::<List>::exact(list).ok_or_else(|| type_error(rt, "expected expanded argument list"))?;
+    protos::with_list_arguments(rt, list, |rt, args| call_this(rt, target, receiver, args))
 }
 
 static JS_NEW: MethodDef = MethodDef::method(

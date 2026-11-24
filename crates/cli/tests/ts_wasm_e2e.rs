@@ -3173,6 +3173,11 @@ console.log(sum);
         let (out, _) = run_ok(flags, &script);
         assert_eq!(out, "637750\n");
     }
+    let spread = s.write("spread.js", "function max(data) { return Math.max(...data); }");
+    let (out, err) = run_ok(&["--dump=bc"], &spread);
+    let listing = format!("{out}{err}");
+    assert!(listing.contains("JsReferenceApply"), "{listing}");
+    assert!(!listing.contains("CALL_EX"), "spread pack copied into a tuple: {listing}");
 }
 
 #[test]

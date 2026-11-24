@@ -467,6 +467,8 @@ pub enum Intrinsic {
     /// Calls a resolved JS member reference with its original receiver, without an
     /// observable lookup of `Function.prototype.call` or `apply`.
     JsReferenceCall,
+    /// Calls a resolved JS member with its receiver and an already expanded argument list.
+    JsReferenceApply,
 }
 
 impl Constant {

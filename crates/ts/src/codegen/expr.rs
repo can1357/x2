@@ -1625,7 +1625,7 @@ impl<'a> Cx<'a> {
 
     /// Build the dense prefix in one register window. Elisions advance the length
     /// without creating a property; spreads use the JS iterator, not Python's list slots.
-    fn build_list(&mut self, mut items: impl Iterator<Item = Item<'a>> + Clone, dst: Reg) {
+    fn build_list(&mut self, mut items: impl ExactSizeIterator<Item = Item<'a>> + Clone, dst: Reg) {
         let leading = items
             .clone()
             .take_while(|item| !matches!(item, Item::Spread(_) | Item::Hole))
@@ -1633,7 +1633,7 @@ impl<'a> Cx<'a> {
         // Do not publish a partially built literal into a user binding while a later
         // element, spread iterator or getter can still observe that binding.
         let result = dst;
-        let dst = if !self.regs().is_temp(dst) && items.size_hint().1 != Some(leading) { self.alloc() } else { dst };
+        let dst = if leading < items.len() && !self.regs().is_temp(dst) { self.alloc() } else { dst };
         if leading == 0 {
             self.e().abc(Op::BUILD_LIST, dst, dst, Count(0));
         } else {
@@ -2217,35 +2217,27 @@ impl<'a> Cx<'a> {
         if optional {
             self.optional_check(function);
         }
-        self.finish_this_call(window, receiver, items, dst);
+        self.finish_this_call(window, items, dst);
     }
 
-    /// Finishes a call of `R[function]` with `this` the value staged after it, the window's
-    /// first two arguments. A spread packs those same two values before its argument
-    /// list. Neither form reads the function's public `call` or `apply`.
-    pub(crate) fn finish_this_call(
-        &mut self,
-        mut window: CallWindow,
-        receiver: Reg,
-        items: &[Item<'a>],
-        dst: Reg,
-    ) {
-        let function = window.base();
-        self.load_const(window.callee(), Constant::Intrinsic(Intrinsic::JsReferenceCall));
-        let site = self.e().call_site(None);
-        if items.iter().any(|item| matches!(item, Item::Spread(_))) {
-            let list = self.regs().call_arg(&mut window);
-            self.build_list([Item::Reg(function), Item::Reg(receiver)].into_iter().chain(items.iter().copied()), list);
-            self.e().ad(Op::MOVE, function, list);
-            self.e().ad(Op::LOAD_NONE, receiver, ());
-            self.e().abcx(Op::CALL_EX, dst, function, function, site);
+    /// The first two slots contain the resolved function and receiver. With a
+    /// spread, pass its expanded list as a third argument, not a CALL_EX pack.
+    /// Neither form reads the function's public `call` or `apply`.
+    pub(crate) fn finish_this_call(&mut self, mut window: CallWindow, items: &[Item<'a>], dst: Reg) {
+        let intrinsic = if items.iter().any(|item| matches!(item, Item::Spread(_))) {
+            let arguments = self.regs().call_arg(&mut window);
+            self.build_list(items.iter().copied(), arguments);
+            Intrinsic::JsReferenceApply
         } else {
             for &item in items {
                 let slot = self.regs().call_arg(&mut window);
                 self.item_to(item, slot);
             }
-            self.e().abcx(Op::CALL, dst, function, Count(window.args()), site);
-        }
+            Intrinsic::JsReferenceCall
+        };
+        self.load_const(window.callee(), Constant::Intrinsic(intrinsic));
+        let site = self.e().call_site(None);
+        self.e().abcx(Op::CALL, dst, window.base(), Count(window.args()), site);
         self.regs().close_call(window);
     }
 

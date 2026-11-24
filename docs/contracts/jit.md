@@ -1749,8 +1749,10 @@ stages the target, its receiver, and then its arguments for the internal `JsRefe
 It does not read `target.call` or `target.apply`. A linked simple JS target enters the
 ordinary guest frame in that same window, skipping the receiver for a function that ignores
 `this`, filling missing parameters with `undefined` and dropping extras. The recorder uses
-the same window offset and guards the live target's code. Packed spread inputs, proxies,
-complex binders and instrumented calls retain the language's `call_this` path.
+the same window offset and guards the live target's code. A spread stages the expanded
+argument list (without target or receiver) in the third slot for `JsReferenceApply`, which
+routes through `with_list_arguments` and `call_this` without building a positional tuple.
+Proxies, complex binders and instrumented calls retain the language's `call_this` path.
 
 A lexical private brand uses the weak identity table's inline key/value pair for
 its first receiver. It is an ephemeron entry, not a strong cache: the table marks its
