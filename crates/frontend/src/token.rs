@@ -100,6 +100,21 @@ impl LineIndex {
         }
     }
 
+    /// Both ends of an AST span, in UTF-8 byte columns. Most expressions start
+    /// and end on the same line: only search for the end line if necessary.
+    pub fn byte_positions(&self, span: Span) -> (Position, Position) {
+        let start = self.byte_position(span.lo);
+        let line_start = span.lo - start.col;
+        let end = if span.hi >= line_start
+            && self.starts.get(start.line as usize).is_none_or(|&next| span.hi < next)
+        {
+            Position { line: start.line, col: span.hi - line_start }
+        } else {
+            self.byte_position(span.hi)
+        };
+        (start, end)
+    }
+
     /// Position with the column in code points, the `tokenize` module's convention.
     pub fn char_position(&self, src: &str, offset: u32) -> Position {
         let line = self.line(offset);
@@ -523,6 +538,12 @@ mod tests {
             Position { line: 3, col: 0 }
         );
         assert_eq!(index.byte_position(0), Position { line: 1, col: 0 });
+        for hi in [one, one + 1, index.line_start(2), src.len() as u32] {
+            assert_eq!(
+                index.byte_positions(Span::new(one, hi)),
+                (index.byte_position(one), index.byte_position(hi))
+            );
+        }
     }
 
     #[test]

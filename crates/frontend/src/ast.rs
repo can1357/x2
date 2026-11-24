@@ -573,10 +573,7 @@ impl Ast {
 
     /// `(lineno, col_offset)` / `(end_lineno, end_col_offset)` of a span, columns in UTF-8 bytes like `ast`.
     pub fn positions(&self, span: Span) -> (Position, Position) {
-        (
-            self.lines.byte_position(span.lo),
-            self.lines.byte_position(span.hi),
-        )
+        self.lines.byte_positions(span)
     }
 
     /// Number of expression nodes; expression ids index `0..expr_count()`.
