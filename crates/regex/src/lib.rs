@@ -265,7 +265,7 @@ impl CompiledRegex {
                 return dfa.first_match_end(bytes, from, end).is_some();
             }
         }
-        self.exec_classified(input, from, end, opts, false)
+        self.exec_classified(input, from, end, opts, false, Vec::new())
             .is_some()
     }
 
@@ -294,7 +294,29 @@ impl CompiledRegex {
         }
         let end = end.min(input.len());
         let start = interp::search_start(input, start, end, opts.anchored, self.hir.dialect)?;
-        self.exec_classified(classify(input, end), start, end, opts, true)
+        self.exec_classified(classify(input, end), start, end, opts, true, Vec::new())
+    }
+
+    /// Visit non-overlapping whole matches in a byte subject, starting at zero. An empty
+    /// match advances one byte; an anchored (sticky) search stops at the first miss.
+    /// Capture registers remain private, so native execution can reuse them across matches.
+    pub fn for_each_latin1_span(&self, bytes: &[u8], sticky: bool, mut visit: impl FnMut(usize, usize)) {
+        let end = bytes.len();
+        let input = Input::Latin1(bytes);
+        let opts = MatchOptions { anchored: sticky, ..MatchOptions::default() };
+        let filter = self.analysis.prefilter.as_ref().filter(|_| !sticky);
+        if let Some(exact) = filter.filter(|pf| pf.is_exact()) {
+            exact.for_each_exact(bytes, visit);
+            return;
+        }
+        let mut captures = Vec::new();
+        let mut pos = 0;
+        while pos <= end {
+            let Some(m) = self.exec_classified(input, pos, end, opts, true, captures) else { break };
+            visit(m.start, m.end);
+            pos = m.end + usize::from(m.start == m.end);
+            captures = m.captures;
+        }
     }
 
     /// Performs a search with a hard interpreter instruction budget. Without a budget,
@@ -388,7 +410,7 @@ impl CompiledRegex {
             ..opts
         };
         #[cfg(not(target_family = "wasm"))]
-        if let Some((status, matched, resume)) = self.jit_slice(input, from, end, slice) {
+        if let Some((status, matched, resume)) = self.jit_slice(input, from, end, slice, Vec::new()) {
             match status {
                 JitStatus::Matched => return ExecStop::Matched(matched.expect("JIT capture zero")),
                 JitStatus::NoMatch => return ExecStop::NoMatch,
@@ -423,7 +445,7 @@ impl CompiledRegex {
         else {
             return Some((JitStatus::NoMatch, None, start));
         };
-        self.jit_slice(classify(input, end), start, end, opts)
+        self.jit_slice(classify(input, end), start, end, opts, Vec::new())
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -433,6 +455,7 @@ impl CompiledRegex {
         start: usize,
         end: usize,
         opts: MatchOptions,
+        captures: Vec<usize>,
     ) -> Option<(JitStatus, Option<MatchResult>, usize)> {
         let width = match input {
             Input::Latin1(_) => CharWidth::One,
@@ -448,7 +471,7 @@ impl CompiledRegex {
         if budget <= 0 {
             return Some((JitStatus::Bail, None, start));
         }
-        Some(self.run_jit(jit, input.as_ptr(), start, end, opts, budget))
+        Some(self.run_jit(jit, input.as_ptr(), start, end, opts, budget, captures))
     }
 
     fn exec_classified(
@@ -458,6 +481,7 @@ impl CompiledRegex {
         end: usize,
         opts: MatchOptions,
         prefilter: bool,
+        captures: Vec<usize>,
     ) -> Option<MatchResult> {
         if start > end
             || (self.analysis.anchored_start && start != 0)
@@ -465,6 +489,8 @@ impl CompiledRegex {
         {
             return None;
         }
+        #[cfg(target_family = "wasm")]
+        drop(captures); // The portable interpreter owns its register file.
         let mut from = start;
         if prefilter && !opts.anchored && !opts.fullmatch && !opts.must_advance {
             match input {
@@ -494,7 +520,7 @@ impl CompiledRegex {
         #[cfg(not(target_family = "wasm"))]
         let mut opts = opts;
         #[cfg(not(target_family = "wasm"))]
-        if let Some((status, matched, resume)) = self.jit_slice(input, from, end, opts) {
+        if let Some((status, matched, resume)) = self.jit_slice(input, from, end, opts, captures) {
             match status {
                 JitStatus::Matched | JitStatus::NoMatch => return matched,
                 JitStatus::Bail => {
@@ -527,8 +553,10 @@ impl CompiledRegex {
         end: usize,
         opts: MatchOptions,
         budget: i64,
+        mut captures: Vec<usize>,
     ) -> (JitStatus, Option<MatchResult>, usize) {
-        let mut captures = vec![UNSET; 2 * (self.hir.captures + 1)];
+        captures.clear();
+        captures.resize(2 * self.captures_len(), UNSET);
         let mut flags = 0u32;
         if opts.anchored {
             flags |= JitContext::FLAG_ANCHORED;
@@ -563,22 +591,12 @@ impl CompiledRegex {
             let status = unsafe { jit.execute(&mut ctx) };
             (status, ctx.resume_pos, ctx.lastindex)
         });
-
-        let matched = if status == JitStatus::Matched {
-            let last = if self.hir.track_lastindex && lastindex != 0 {
-                Some(lastindex as usize)
-            } else {
-                None
-            };
-            Some(MatchResult {
-                start: captures[0],
-                end: captures[1],
-                captures,
-                lastindex: last,
-            })
-        } else {
-            None
-        };
+        let matched = (status == JitStatus::Matched).then(|| MatchResult {
+            start: captures[0],
+            end: captures[1],
+            captures,
+            lastindex: (self.hir.track_lastindex && lastindex != 0).then_some(lastindex as usize),
+        });
         (status, matched, resume_pos)
     }
 }
@@ -1302,7 +1320,7 @@ impl<'t> Scan<'t> {
         let end = self.input.len();
         loop {
             let from = self.at.take()?;
-            let m = engine.exec_classified(self.input, from, end, MatchOptions::default(), true)?;
+            let m = engine.exec_classified(self.input, from, end, MatchOptions::default(), true, Vec::new())?;
             if m.start == m.end {
                 self.at = (m.end != end).then(|| self.input.advance_one(m.end, end));
                 if self.last_end == Some(m.end) {

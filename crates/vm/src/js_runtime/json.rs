@@ -745,7 +745,7 @@ impl Parser<'_> {
                         None => {
                             let list = list::with_capacity(rt, SMALL * 2)?;
                             roots.set(SMALL, list.value(rt));
-                            for &v in &roots[..SMALL] { list::append(rt, list, v)?; }
+                            list::extend_from_slice(rt, list, &roots[..SMALL])?;
                             spilled = Some(list);
                             list
                         }

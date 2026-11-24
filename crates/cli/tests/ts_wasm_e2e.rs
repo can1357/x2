@@ -4388,6 +4388,14 @@ function hotPush(list: any[], n: number): number {
     return list[n - 1];
 }
 check(hotPush([], 128) === 127, "native array receiver");
+function growWithLengths(list: any[], n: number): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += list.push(i);
+    return sum;
+}
+const grown = [];
+check(growWithLengths(grown, 1100) === 605550 && grown.length === 1100 &&
+      grown.every((v, i) => v === i), "push returns its committed length across backing growth");
 const nativePush = Array.prototype.push;
 Array.prototype.push = function (x) { this[this.length] = x + 1; return this.length; };
 check(hotPush([], 128) === 128, "overridden array method receives this");

@@ -372,6 +372,60 @@ impl Prefilter {
         }
     }
 
+    /// Visit non-overlapping matches of a proven whole-match filter. Keep the
+    /// scanner across matches instead of restarting SIMD setup and its scalar lead.
+    pub(crate) fn for_each_exact(&self, bytes: &[u8], mut visit: impl FnMut(usize, usize)) {
+        debug_assert!(self.is_exact());
+        match self {
+            Self::SingleByte { byte, .. } => {
+                for at in memchr::memchr_iter(*byte, bytes) { visit(at, at + 1); }
+            }
+            Self::Bytes23 { bytes: set, count: 2, .. } => {
+                for at in memchr::memchr2_iter(set[0], set[1], bytes) { visit(at, at + 1); }
+            }
+            Self::Bytes23 { bytes: set, .. } => {
+                for at in memchr::memchr3_iter(set[0], set[1], set[2], bytes) { visit(at, at + 1); }
+            }
+            Self::Literal { bytes: needle, offset, .. } => {
+                debug_assert_eq!(*offset, 0);
+                for at in memchr::memmem::find_iter(bytes, needle) { visit(at, at + needle.len()); }
+            }
+            Self::Teddy { sieve, mask, first, last, width, .. } => {
+                let mut next = 0;
+                // Each span starts at its first candidate and includes the entire
+                // last candidate. Adjacent spans may overlap in their suffix bytes,
+                // but their candidate starts belong to different SIMD blocks.
+                let mut confirm = |span: core::ops::Range<usize>, next: &mut usize| {
+                    let start = span.start.max(*next);
+                    let mut active = 0;
+                    let Some(window) = bytes.get(start..span.end) else { return };
+                    for (i, &byte) in window.iter().enumerate() {
+                        active = ((active << 1) | *first) & mask[usize::from(byte)];
+                        if active & *last != 0 {
+                            *next = start + i + 1;
+                            visit(*next - *width, *next);
+                            active = 0;
+                        }
+                    }
+                };
+                let mut block = 0;
+                if let Some(sieve) = sieve {
+                    while let Some(span) = sieve.next_span(bytes, &mut block, *width) {
+                        confirm(span, &mut next);
+                    }
+                }
+                confirm(block..bytes.len(), &mut next);
+            }
+            Self::ByteSet { .. } => {
+                let mut next = 0;
+                while let Some((at, _)) = self.find(bytes, next, bytes.len()) {
+                    next = at + 1;
+                    visit(at, next);
+                }
+            }
+        }
+    }
+
     /// Whether this prefilter is an exact whole-match solver (only valid on 1-byte inputs).
     #[inline]
     pub const fn is_exact(&self) -> bool {

@@ -1337,9 +1337,17 @@ fn set_state(rt: &Rt, this: Value, value: i64) {
 
 /// Replaces the inline request. These field stores cannot run user code or collect.
 fn set_front(rt: &Rt, this: Value, kind: Value, value: Value, target: Value) {
-    instance::set_field(rt, this, FRONT_VALUE, value);
-    instance::set_field(rt, this, FRONT_PROMISE, target);
-    instance::set_field(rt, this, FRONT_KIND, kind);
+    let fields = rt.fields(this).expect("async generator wrapper");
+    write_front(rt, fields, kind, value, target);
+}
+
+// Reuse the checked field base across queue and state updates. Fields::set
+// barriers only new heap edges (never the request kind or the cleared slots).
+#[inline]
+fn write_front(rt: &Rt, fields: objects::layout::Fields, kind: Value, value: Value, target: Value) {
+    fields.set(rt, FRONT_VALUE as usize, value);
+    fields.set(rt, FRONT_PROMISE as usize, target);
+    fields.set(rt, FRONT_KIND as usize, kind);
 }
 
 /// Appends a request to the queue: inline when it is empty, else behind the others.
@@ -1800,11 +1808,17 @@ fn idle_generator(rt: &Rt, this: Value) -> Option<(AnyGen, i64)> {
 }
 
 fn idle_raw_generator(rt: &Rt, this: Value) -> Option<(AnyGen, i64)> {
-    if !instance::field(rt, this, FRONT_KIND).is_unbound() {
+    idle_raw_fields(rt.fields(this)?)
+}
+
+fn idle_raw_fields(fields: objects::layout::Fields) -> Option<(AnyGen, i64)> {
+    if fields.len() < AG_FIELDS as usize || !fields.get(FRONT_KIND as usize).is_unbound() {
         return None;
     }
-    let current = state(rt, this);
-    let object = AnyGen::downcast(instance::field(rt, this, AG))?;
+    let current = fields.get(STATE as usize);
+    if !current.is_int() { return None; }
+    let current = current.as_int();
+    let object = AnyGen::downcast(fields.get(AG as usize))?;
     let idle = match current {
         START => object.state() == GenState::Created,
         YIELDED => object.state() == GenState::Suspended,
@@ -2007,7 +2021,8 @@ pub(crate) fn handoff_yield(
             if !exact_async_generator(rt, value) {
                 return None;
             }
-            let (producer, state) = idle_raw_generator(rt, value)?;
+            let fields = rt.fields(value)?;
+            let (producer, state) = idle_raw_fields(fields)?;
             if producer.nslots() + FRAME_HEADER_SLOTS > room {
                 return None;
             }
@@ -2016,8 +2031,8 @@ pub(crate) fn handoff_yield(
             let project = flag != YIELD_JS_AWAIT_NEXT && can_project_request(vm);
             let kind = NEXT | DIRECT | if project { PROJECT_ITEM } else { 0 };
             let sent = if state == START { Value::NONE } else { Value::UNDEFINED };
-            set_front(rt, value, Value::int(kind).expect("small request kind"), Value::UNDEFINED, driver);
-            set_state(rt, value, EXEC);
+            write_front(rt, fields, Value::int(kind).expect("small request kind"), Value::UNDEFINED, driver);
+            fields.set(rt, STATE as usize, Value::int(EXEC).expect("small state"));
             host::handoff_stack_target(vm, value);
             Some(JobResumption { driver: value, object: producer, sent, skip_unpack: false })
         }
@@ -2025,8 +2040,9 @@ pub(crate) fn handoff_yield(
             // Only wrappers drive raw async generators here. Another pending request
             // must be drained before the consumer runs, so leave it to settle_resumed.
             let projected = Value::int(NEXT | DIRECT | PROJECT_ITEM).expect("small request kind");
-            if instance::field(rt, driver, FRONT_KIND) != projected
-                || !instance::field(rt, driver, BACK).is_unbound()
+            let fields = rt.fields(driver)?;
+            if fields.len() < AG_FIELDS as usize || fields.get(FRONT_KIND as usize) != projected
+                || !fields.get(BACK as usize).is_unbound()
             {
                 return None;
             }
@@ -2040,13 +2056,13 @@ pub(crate) fn handoff_yield(
             if !ready {
                 return None;
             }
-            let consumer = instance::field(rt, driver, FRONT_PROMISE);
+            let consumer = fields.get(FRONT_PROMISE as usize);
             let object = suspended_driver(rt, consumer)?;
             if object.nslots() + FRAME_HEADER_SLOTS > room || !object.can_project_async_item() {
                 return None;
             }
-            set_front(rt, driver, Value::UNBOUND, Value::UNBOUND, Value::UNBOUND);
-            set_state(rt, driver, YIELDED);
+            write_front(rt, fields, Value::UNBOUND, Value::UNBOUND, Value::UNBOUND);
+            fields.set(rt, STATE as usize, Value::int(YIELDED).expect("small state"));
             host::handoff_stack_target(vm, consumer);
             Some(JobResumption { driver: consumer, object, sent: value, skip_unpack: true })
         }

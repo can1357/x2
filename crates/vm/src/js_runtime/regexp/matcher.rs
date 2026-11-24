@@ -110,6 +110,23 @@ pub(super) fn compile(pattern: Pattern, mode: Mode, unicode: bool, sets: bool) -
 }
 
 impl Program {
+    /// Global match/replace with a literal replacement only consumes group zero.
+    pub(super) fn for_each_span(&self, input: Input<'_>, sticky: bool, mut visit: impl FnMut(usize, usize)) {
+        if let Engine::Regular(compiled) = &self.engine
+            && let Input::Latin1(bytes) = input
+        {
+            compiled.for_each_latin1_span(bytes, sticky, visit);
+            return;
+        }
+        let mut pos = 0;
+        while pos <= input.len() {
+            let Some(slots) = exec(self, input, pos, sticky) else { break };
+            let (at, to) = (slots[0], slots[1]);
+            visit(at, to);
+            pos = if at == to { input.advance_one(to, input.len()) } else { to };
+        }
+    }
+
     pub(super) fn stream(&self, anchored: bool) -> Option<RegexStream> {
         match &self.engine {
             Engine::Regular(compiled) => compiled.stream(anchored),

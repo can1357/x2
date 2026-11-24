@@ -398,6 +398,12 @@ other operand's tag fixes an exact builtin, or its versioned type inherits `obje
 (and `object.__ne__` for `!=`). A guard miss resumes at the comparison, so an override can
 return any object, raise, or run reflected comparison. Unversioned classes use rich dispatch.
 
+**Dense JS push.** A traced single-element push with room checks its backing capacity
+against the JS maximum length before storing. Together with `length < capacity`, this
+proves the returned length is an immediate; no post-store overflow exit can replay the
+push. Small dense JS backing buffers grow within arena size classes while the requested
+length still fits. Python list capacity and buffers with JS metadata keep their own policy.
+
 **Modular sums.** If FOLD has not lowered the constant `MOD` (§10) and its immediate-int
 dividend sums a residue of the same positive modulus with another term, the backends try a
 conditional subtraction. An unsigned range check accepts the candidate only in
@@ -2229,7 +2235,8 @@ rows, tried from `(op, l, r)` to `(op, any, any)`. It does the following:
 - Python-valid algebra:
   - ints: `x+0`, `x*1`, `x*0`, `x*-1 → NEG`, `x*2 → x+x`, `x-x`, `x//1`, `x//-1 → NEG`, `x%±1`, `x-k → x+(-k)`;
   - `//` and `%` by a positive power of two become a shift and a mask. Other positive constants
-    use a precomputed reciprocal and `UMULH`. For a negative dividend, the quotient of its
+    use a precomputed reciprocal and `UMULH`. A dominating nonnegative guard removes the
+    sign adjustments. For a negative dividend, the quotient of its
     bitwise complement is complemented to round down. `//` and `%` share the quotient through
     CSE; the remainder is `x - q*d`.
   - floats: `x*1.0`, `x*2.0 → x+x`, `x-0.0`, `x+-0.0`, `x/2^k → x*2^-k`, `x-k → x+(-k)`; never `x+0.0` or `x-x`;

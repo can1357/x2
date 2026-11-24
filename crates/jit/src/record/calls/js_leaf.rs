@@ -424,13 +424,20 @@ fn inline_receiver(
     };
     match leaf {
         JsLeaf::ArrayPush if args.len() == 1 && Gc::<List>::exact(receiver)
-            .is_some_and(|items| list::len(items) < list::capacity(items)) => {
+            .is_some_and(|items| list::len(items) < list::capacity(items)
+                && list::capacity(items) <= u32::MAX as usize) => {
             let items = rec.get(slot)?;
             access::guard_dense_list(rec, items)?;
+            // One loop-invariant guard: length < capacity (append) proves that
+            // the new JS length fits both uint32 and an immediate. Never guard
+            // the result after the observable append.
+            let cap = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListCap as u16)?;
+            let max = rec.ki64(i64::from(u32::MAX))?;
+            rec.guard(IrOp::ULE, cap, max)?;
             let item = value_ref(rec, args.start)?;
             access::append(rec, receiver, items, item)?;
             let len = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListLen as u16)?;
-            access::narrow(rec, len).map(Some)
+            rec.emit(IrOp::CONV, IrType::INT, len.0, conv_mode(IrType::I64, IrType::INT)).map(Some)
         }
         JsLeaf::ArrayPop if Gc::<List>::exact(receiver).is_some_and(|items| list::len(items) > 0) => {
             let items = rec.get(slot)?;

@@ -297,6 +297,22 @@ k K014 i64 KI64 31
 }
 
 #[test]
+fn reciprocal_omits_sign_correction_only_for_nonnegative_dividends() {
+    for lower in [-1, 0, 1] {
+        let mut buf = IrBuf::new(1, 0, 0, 0);
+        buf.snapshot(1, 16, 0, 0, &[]).expect("room");
+        let x = buf.emit(IrOp::SLOAD, IrType::INT.guarded(), 0, SLOAD_TYPECHECK).expect("room");
+        let k = buf.kint(lower).expect("room");
+        buf.emit(IrOp::GE, IrType::NIL.guarded(), x.0, k.0).expect("room");
+        let d = buf.kint(7).expect("room");
+        let rem = buf.emit(IrOp::MOD, IrType::INT.guarded(), x.0, d.0).expect("room");
+        buf.snapshot(9999, 16, 0, 0, &[SnapEntry::new(LOADED_SLOTS, rem, 0)]).expect("room");
+        let (folded, _) = replay_mapped(&buf, OptFlags::ALL);
+        assert_eq!(folded.inst_refs().any(|r| folded.op(r) == IrOp::BSAR), lower < 0);
+    }
+}
+
+#[test]
 fn reciprocal_divisors_share_the_floor_quotient() {
     for (t, min, max) in [
         (IrType::INT, Value::INT_MIN, Value::INT_MAX),

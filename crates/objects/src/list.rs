@@ -585,6 +585,12 @@ fn reserve(rt: &mut Rt, list: Gc<List>, required: usize) -> PyResult<()> {
     } else {
         cap
     };
+    reserve_dense(rt, list, cap, backing_cap)
+}
+
+/// Move the initialized dense prefix, keeping any Python-visible logical capacity
+/// distinct from the size of its backing allocation.
+fn reserve_dense(rt: &mut Rt, list: Gc<List>, cap: usize, backing_cap: usize) -> PyResult<()> {
     let buffer = match NonNull::new(list.items.get()) {
         Some(_) if list.uses_inline() => {
             let buffer = rt.heap_buffer::<Value>(backing_cap)?;
@@ -611,14 +617,31 @@ fn reserve(rt: &mut Rt, list: Gc<List>, required: usize) -> PyResult<()> {
 #[inline]
 pub fn reserve_js_push(rt: &mut Rt, list: Gc<List>, count: usize) -> PyResult<()> {
     let capacity = list.cap.get();
-    if count > capacity - len(list) {
-        let required = len(list).checked_add(count)
-            .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
-        let target = capacity.saturating_add(capacity / 2);
-        let max = isize::MAX as usize / size_of::<Value>();
-        reserve(rt, list, required.max(if target <= max { target } else { 0 }))?;
+    if count <= capacity - len(list) {
+        return Ok(());
     }
-    Ok(())
+    let max = (isize::MAX as usize - GcHeader::SIZE) / size_of::<Value>();
+    let required = len(list).checked_add(count)
+        .filter(|&n| n <= max)
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    let preferred = capacity.saturating_add(capacity / 2);
+    let target = required.max(if preferred <= max { preferred } else { 0 });
+    if has_holes(list) || list.properties_slot().is_some()
+        || list.items.get().is_null() && list.inline.get() != 0
+    {
+        return reserve(rt, list, target);
+    }
+    // Size the backing in bytes, including its header. Small dense arrays can use
+    // every slot of a power-of-two GC buffer. Do not cross into large mappings
+    // just for spare capacity while the required length still fits an arena slot.
+    let bytes = GcHeader::SIZE + required * size_of::<Value>();
+    let cap = if let Some(class) = gc::SizeClass::for_size(bytes) {
+        let size = if count == 1 || count <= capacity { bytes.next_power_of_two() } else { class.bytes() };
+        (size - GcHeader::SIZE) / size_of::<Value>()
+    } else {
+        target
+    };
+    reserve_dense(rt, list, cap, cap)
 }
 
 /// Appends one value, growing storage geometrically.

@@ -1252,19 +1252,27 @@ fn emit_divmod(cx: &mut Fold<'_>, d: i64) -> Result<IrRef, IrError> {
 
     let s = d.ilog2();
     let magic = (1_u128 << (64 + s)).div_ceil(d as u128) as u64;
-    let sign_shift = cx.buf.ki64(63)?;
     let shift = cx.buf.ki64(i64::from(s))?;
     let magic = cx.buf.ki64(magic.cast_signed())?;
     let int = cx.t() == shifted;
     let mut x = cx.a();
+    // JS's integer remainder guards the dividend's sign to preserve negative zero.
+    // That proof (or any equivalent dominating integer guard) also makes the
+    // signed quotient corrections unnecessary.
+    let nonnegative = has_signed_bound(cx, x, cx.t(), IrOp::GE, 0);
     if int {
         x = cx.emit_pure(CONV, wide, x, conv_mode(shifted, wide))?;
     }
-    let sign = cx.emit_pure(BSAR, wide, x, sign_shift.0)?;
-    let n = cx.emit_pure(BXOR, wide, x, sign.0)?;
+    let sign = if nonnegative {
+        None
+    } else {
+        let shift = cx.buf.ki64(63)?;
+        Some(cx.emit_pure(BSAR, wide, x, shift.0)?)
+    };
+    let n = if let Some(sign) = sign { cx.emit_pure(BXOR, wide, x, sign.0)? } else { x };
     let hi = cx.emit_pure(UMULH, wide, n, magic.0)?;
     let abs_q = cx.emit_pure(BSHR, wide, hi, shift.0)?;
-    let mut result = cx.emit_pure(BXOR, wide, abs_q, sign.0)?;
+    let mut result = if let Some(sign) = sign { cx.emit_pure(BXOR, wide, abs_q, sign.0)? } else { abs_q };
     if cx.op() == IrOp::MOD {
         // The product may be below i64::MIN; wrapping both operations yields the
         // representable remainder in [0, d).
@@ -1883,7 +1891,11 @@ fn implied_signed_guard(cx: &mut Fold<'_>) -> Fx {
     let Some(raw) = cx.raw(k) else {
         return Fx::Next;
     };
-    let upper = matches!(cx.op(), IrOp::LT | IrOp::LE);
+    if has_signed_bound(cx, x, t, cx.op(), raw) { Fx::Drop } else { Fx::Next }
+}
+
+fn has_signed_bound(cx: &Fold<'_>, x: IrRef, t: IrType, wanted_op: IrOp, raw: u64) -> bool {
+    let upper = matches!(wanted_op, IrOp::LT | IrOp::LE);
     let (strict, inclusive) = if upper {
         (IrOp::LT, IrOp::LE)
     } else {
@@ -1898,7 +1910,7 @@ fn implied_signed_guard(cx: &mut Fold<'_>) -> Fx {
         });
         (if upper { -k } else { k }) + i128::from(op == strict)
     };
-    let wanted = cutoff(raw, cx.op());
+    let wanted = cutoff(raw, wanted_op);
     let floor = x.max(cx.buf.chain(IrOp::LOOP)).0;
     for op in [strict, inclusive] {
         let mut r = cx.buf.chain(op).0;
@@ -1910,12 +1922,12 @@ fn implied_signed_guard(cx: &mut Fold<'_>) -> Fx {
                 && let Some(raw) = cx.raw(old.ref2())
                 && cutoff(raw, op) >= wanted
             {
-                return Fx::Drop;
+                return true;
             }
             r = old.prev;
         }
     }
-    Fx::Next
+    false
 }
 
 /// `x == x` / `x != x` for a non-float or a non-NaN float has a fixed outcome; otherwise the

@@ -1213,14 +1213,16 @@ pub fn regexp_match(rt: &mut Rt, pattern: Value, subject: Value) -> PyResult<Val
                     None => Ok(Value::NONE),
                 };
             }
-            let found = all_matches(rt, re, units)?;
-            if found.is_empty() {
+            set_last_index(rt, re, 0)?;
+            let mut spans = Vec::new();
+            program.for_each_span(units, flags.sticky, |at, to| spans.push((at, to)));
+            if spans.is_empty() {
                 return Ok(Value::NONE);
             }
-            let out = list::with_capacity(rt, found.len())?;
+            let out = list::with_capacity(rt, spans.len())?;
             roots.set(1, out.value(rt));
-            for found in &found {
-                let text = input_string(rt, units, found.start(), found.end())?;
+            for (at, to) in spans {
+                let text = input_string(rt, units, at, to)?;
                 list::append(rt, out, text)?;
             }
             Ok(roots[1])
@@ -1592,20 +1594,13 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                     }
                     let mut out = Vec::new();
                     let mut next = 0;
-                    let mut append = |found: &Found| {
-                        if out.capacity() == 0 { out.reserve(bytes.len() - (found.end() - found.start()) + literal.len()); }
-                        out.extend_from_slice(&bytes[next..found.start()]);
-                        out.extend_from_slice(literal);
-                        next = found.end();
-                    };
                     set_last_index(rt, re, 0)?;
-                    let mut pos = 0;
-                    while pos <= bytes.len() {
-                        let Some(slots) = matcher::exec(&program, units, pos, flags.sticky) else { break };
-                        let found = Found { slots };
-                        append(&found);
-                        pos = if found.start() == found.end() { found.end() + 1 } else { found.end() };
-                    }
+                    program.for_each_span(units, flags.sticky, |at, to| {
+                        if out.capacity() == 0 { out.reserve(bytes.len() - (to - at) + literal.len()); }
+                        out.extend_from_slice(&bytes[next..at]);
+                        out.extend_from_slice(literal);
+                        next = to;
+                    });
                     if out.is_empty() && next == 0 { return Ok(subject); }
                     out.extend_from_slice(&bytes[next..]);
                     return string::from_latin1(rt, &out);

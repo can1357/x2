@@ -395,6 +395,11 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
   `RegExp.prototype.stream()` (independent of `lastIndex`); Rust exposes `Regex::stream()`
   and `BytesRegex::stream()`. In JS Unicode mode a surrogate pair can span pushes.
 
+  Global JS `match` and literal replacements need only group zero. On Latin-1 input
+  an exact fixed-width filter visits non-overlapping spans directly; otherwise native
+  matching reuses its private capture registers between hits. Sticky misses stop the
+  scan; an empty match advances one character, including both units of a Unicode pair.
+
   The design combines [Irregexp's tier-up policy](https://v8.dev/blog/regexp-tier-up)
   and [Yarr's specialized matcher and bounded candidate checks](https://github.com/WebKit/WebKit/blob/main/Source/JavaScriptCore/yarr/YarrJIT.h)
   with pi's `regex/dfa.ts` and `regex/jit.ts`: cache hot byte transitions, emit native

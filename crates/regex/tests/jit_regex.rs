@@ -82,6 +82,34 @@ fn bytes_regex_and_alternations() {
 }
 
 #[test]
+fn bulk_byte_spans_match_interpreter_at_block_edges() {
+    // Overlaps in the same SIMD block, across adjacent blocks, and in the scalar
+    // tail. The capture-bearing and empty alternatives exercise native/fallback
+    // progression rather than an exact filter.
+    let haystack = b"aaaaaaaaaaaaaaabbbaaaaaaaaabbaaaaaaaaaaaabbabacaba\xffbbb";
+    for pattern in ["a", "[ab]", "[abc]", "[a-f]", "aaa", "aba|baa", "a[ab]a|ba[ab]",
+                    "(a+)|(bb)", "a*?", "^a+b", "z"] {
+        let re = compile_with_dialect(pattern, Dialect::JavaScript);
+        for end in [0, 1, 15, 16, 17, 31, 32, 33, haystack.len()] {
+            for sticky in [false, true] {
+                let bytes = &haystack[..end];
+                let mut actual = Vec::new();
+                re.for_each_latin1_span(bytes, sticky, |a, b| actual.push((a, b)));
+                let mut expected = Vec::new();
+                let mut pos = 0;
+                let opts = MatchOptions { anchored: sticky, ..MatchOptions::default() };
+                while pos <= end {
+                    let Some(m) = re.exec_interp(Input::Latin1(bytes), pos, end, opts) else { break };
+                    expected.push((m.start, m.end));
+                    pos = m.end + usize::from(m.start == m.end);
+                }
+                assert_eq!(actual, expected, "{pattern} end={end} sticky={sticky}");
+            }
+        }
+    }
+}
+
+#[test]
 fn quantifiers_greedy_lazy_possessive_and_atomic() {
     let greedy = Regex::new(r"<.*>").unwrap();
     assert_eq!(greedy.find("<a><b>").unwrap().as_str(), "<a><b>");
