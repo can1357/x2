@@ -385,14 +385,29 @@ fn iter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
 }
 fn next(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    // Call the slot directly: next(it) must preserve StopIteration.value.
-    let Some(method) = rt.type_of(args[0]).slot(Slot::Next) else {
-        return Err(rt.raise(
-            Exc::TypeError,
-            format!("'{}' object is not an iterator", rt.type_name(args[0])),
-        ));
+    let iterator = args[0];
+    let ty = rt.type_of(iterator);
+    // Exact native iterators expose the body used by their __next__ wrapper. Only
+    // clean exhaustion creates a fresh StopIteration; keep a nested iterator's error.
+    let result = if let Some(step) = ty.iternext.get() {
+        match step(rt, iterator) {
+            Ok(Some(value)) => return Ok(value),
+            Ok(None) => {
+                return args.get(1).copied()
+                    .ok_or_else(|| rt.raise(Exc::StopIteration, objects::ErrArg::Empty));
+            }
+            Err(raised) => Err(raised),
+        }
+    } else {
+        let Some(method) = ty.slot(Slot::Next) else {
+            return Err(rt.raise(
+                Exc::TypeError,
+                format!("'{}' object is not an iterator", rt.type_name(iterator)),
+            ));
+        };
+        call::call_method_value(rt, method, iterator, &[], Value::NONE)
     };
-    match call::call_method_value(rt, method, args[0], &[], Value::NONE) {
+    match result {
         Err(_) if args.len() == 2 && rt.catch(Exc::StopIteration) => Ok(args[1]),
         result => result,
     }

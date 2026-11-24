@@ -1161,7 +1161,8 @@ pub fn exact_write_plan(
     if !exact_sink(rt, this) {
         return None;
     }
-    let plan = objects::format::AsciiPlan::new(rt, items, values)?;
+    let mut workspace = objects::format::AsciiPlan::empty();
+    let plan = workspace.layout(rt, items, values)?;
     write_ascii_pair(rt, this, plan.byte_len(), b"\n", |out| {
         // SAFETY: write_ascii_pair provides plan.byte_len() independent writable bytes
         // and the original plan and values remain live during this call.

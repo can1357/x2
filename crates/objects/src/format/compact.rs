@@ -699,20 +699,28 @@ pub struct AsciiPlan {
 }
 
 impl AsciiPlan {
-    /// Makes an ASCII layout from exact strings and compact immediate integer fields.
-    /// A non-ASCII piece or one that needs the general formatter declines.
-    pub fn new(rt: &Rt, items: &[Value], values: &[Value]) -> Option<Self> {
-        let mut plan = Self {
+    /// Stack workspace for a layout. Build in the caller's slot rather than returning
+    /// the piece table and scratch arena by value.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
             pieces: [const { MaybeUninit::uninit() }; PLAN_PIECES],
             arena: [0; PLAN_TEXT],
             count: 0,
             length: 0,
-        };
+        }
+    }
+
+    /// Makes an ASCII layout from exact strings and compact immediate integer fields.
+    /// A non-ASCII piece or one that needs the general formatter declines.
+    pub fn layout(&mut self, rt: &Rt, items: &[Value], values: &[Value]) -> Option<&Self> {
+        self.count = 0;
+        self.length = 0;
         let mut used = 0;
         let mut items = items.iter().copied();
         let mut values = values.iter().copied();
         while let Some(item) = items.next() {
-            let slot = plan.pieces.get_mut(plan.count)?;
+            let slot = self.pieces.get_mut(self.count)?;
             let piece = if let Some(text) = Gc::<Str>::exact(item) {
                 Piece::Text(text)
             } else if item.is_none() {
@@ -724,7 +732,7 @@ impl AsciiPlan {
                 }
                 let word = ((item.as_int() as u64) << 32) | (low.as_int() as u64 & 0xffff_ffff);
                 let value = values.next()?;
-                let free = &mut plan.arena[used..];
+                let free = &mut self.arena[used..];
                 if word == PLAIN_INT && value.is_int() && !digits_limited(rt) {
                     let n = value.as_int();
                     let mut work = [0; 20];
@@ -772,11 +780,11 @@ impl AsciiPlan {
                 }
                 _ => return None,
             };
-            plan.length = plan.length.checked_add(length)?;
+            self.length = self.length.checked_add(length)?;
             slot.write(piece);
-            plan.count += 1;
+            self.count += 1;
         }
-        (plan.length <= Value::INT_MAX as usize).then_some(plan)
+        (self.length <= Value::INT_MAX as usize).then_some(self)
     }
 
     /// Byte length of the ASCII pieces.
@@ -790,7 +798,7 @@ impl AsciiPlan {
     /// The output points to at least `byte_len()` writable bytes that do not alias
     /// the plan, and the original plan and field values are still live.
     pub unsafe fn write(&self, mut out: *mut u8) {
-        // SAFETY: precisely the first `count` pieces were initialized by `new`.
+        // SAFETY: precisely the first `count` pieces were initialized by `layout`.
         let pieces =
             unsafe { slice::from_raw_parts(self.pieces.as_ptr().cast::<Piece>(), self.count) };
         for &piece in pieces {
