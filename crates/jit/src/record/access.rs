@@ -546,6 +546,30 @@ fn load_plan(rt: &Rt, object: Value, plan: PlanWords) -> Option<Load> {
     }
 }
 
+/// The inline value `index` of the instance `receiver` (`object`), its type version `version`
+/// guarded as an attribute load's plan guards it.
+pub(super) fn inline_load(
+    rec: &mut Recorder,
+    object: IrRef,
+    receiver: Value,
+    version: u32,
+    index: u32,
+) -> RecResult<IrRef> {
+    emit_load(rec, object, receiver, version, Load::Inline(index))
+}
+
+/// The attribute `name` of `receiver` (`object`) found in its instance dict, its type version
+/// `version` guarded as an attribute load's plan guards it.
+pub(super) fn namespace_load(
+    rec: &mut Recorder,
+    object: IrRef,
+    receiver: Value,
+    version: u32,
+    name: Value,
+) -> RecResult<IrRef> {
+    emit_load(rec, object, receiver, version, Load::Namespace(name))
+}
+
 /// Emits the guards and the load of `plan` on the receiver `object` (a heap ref, `receiver` at
 /// record time) whose type version is `version`; the loaded value's ref.
 fn emit_load(

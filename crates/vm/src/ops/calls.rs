@@ -197,8 +197,18 @@ pub unsafe fn CALL_METHOD(st: &mut St, o: impl Operands) -> Ctl {
     {
         return unsafe { generator::resume_js_next(st, o, object) };
     }
+    // `EventEmitter.prototype.emit`: its listener runs as a frame of this driver.
+    let started = if window == Window::SelfArg && crate::emit::is_emit(callee) {
+        generic!(st, o);
+        // SAFETY: the X word is fetched and the window holds a receiver.
+        unsafe { crate::emit::start(st, o, None) }
+    } else {
+        None
+    };
     // SAFETY: the method window was prepared by LOAD_METHOD.
-    let result = if let Some(result) = unsafe { join_generator(st, o, callee) } {
+    let result = if let Some(result) = started {
+        result
+    } else if let Some(result) = unsafe { join_generator(st, o, callee) } {
         result
     } else {
         // SAFETY: the method window was prepared by LOAD_METHOD.
@@ -265,6 +275,11 @@ const AUX_MAP_MASK: u32 = 7 << MAP_METHOD_SHIFT;
 /// The site's canonical successor is the ordinary jump over a verified private await.
 const AUX_PROJECTED_NEXT: u32 = 1 << 17;
 
+/// `CALL_METHOD_NATIVE` `aux` flag beside the window: the callee is
+/// `EventEmitter.prototype.emit`, whose listener runs as a frame of this driver
+/// ([`crate::emit`]); the site's spare `perm` bytes keep the receivers' `_events` slot.
+const AUX_EMIT: u32 = 1 << 18;
+
 /// The canonical positional call of the exact `JsNew` intrinsic. Samples the real constructor,
 /// not the intrinsic; only its identity and version (and a class's metatype) validate that plan.
 #[cold]
@@ -279,6 +294,10 @@ unsafe fn js_new_call(
     let (vm, ctor) = unsafe { (VmThread::from_thread_ref(st.th), st.r(o.b())) };
     if !vm.tracing_active() {
         let plan = js_runtime::js_new_plan(&vm.rt, ctor);
+        // A class whose initializer is a native taking `this` (an open class's).
+        let native = Gc::<Type>::downcast(ctor)
+            .filter(|class| plan.is_none() && class.version.get() != 0)
+            .and_then(|class| Some((class, js_runtime::js_native_new_plan(&vm.rt, class)?)));
         // SAFETY: this is the live call site; publication only changes metadata.
         let due = unsafe {
             (*site).state.counter < quicken::SPECIALISED && quicken::due(&raw mut (*site).state)
@@ -294,6 +313,13 @@ unsafe fn js_new_call(
                     Plan::new(Op::CALL_NATIVE, func.version(), NATIVE_JS_NEW_FUNCTION, ctor)
                 }
             });
+            let cache = cache.or_else(|| {
+                native.map(|(class, init)| Plan {
+                    class_version: class.version.get(),
+                    init,
+                    ..Plan::new(Op::CALL_NATIVE, class.ty().version.get(), NATIVE_JS_NEW_NATIVE, ctor)
+                })
+            });
             // SAFETY: the verified owner and site are live. Do not use `vm` after this
             // mutable access to its runtime until a fresh borrow is taken.
             unsafe { install_plan(st.th, owner, o.start(), site, Op::CALL, cache) };
@@ -306,9 +332,49 @@ unsafe fn js_new_call(
             // SAFETY: the constructor, positional binding and prototype are current.
             return unsafe { call::js_new_from_frame(st, o, plan, arity, proto) };
         }
+        if let Some((class, init)) = native {
+            // SAFETY: the class and its initializer were just resolved.
+            return unsafe { js_new_native_call(st, o, class, init) };
+        }
     }
     // SAFETY: retain the ordinary native call and its tracing/profiling events.
     unsafe { call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE) }
+}
+
+/// `new C(...)` of a class whose initializer is the native `init` taking `this`: the default
+/// allocation, then `init` on the new object (`js_runtime::js_new_native`), the result to A.
+///
+/// # Safety
+/// As `CALL`, generic variant, X fetched; B holds the constructor `class`, the `C - 1`
+/// arguments follow it, and `init` is its current initializer.
+unsafe fn js_new_native_call(st: &mut St, o: impl Operands, class: Gc<Type>, init: Value) -> Ctl {
+    let args = st.base.wrapping_add(o.b() + 1);
+    let nargs = o.c() - 1;
+    let class = Value::heap(abi::Kind::Obj, class.as_ptr());
+    let value = slow!(st, o, js_new_native(st.th, class, init, args, nargs));
+    // SAFETY: A is a register; a failed construction never overwrites it.
+    unsafe { st.w(o.a(), value) };
+    Ctl::Next
+}
+
+/// [`js_new_native_call`]'s construction.
+///
+/// # Safety
+/// `th` is published by `slow!`; `args` points at `nargs` rooted values of the call window,
+/// which also roots `class` and, through it, `init`.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn js_new_native(
+    th: *mut Thread,
+    class: Value,
+    init: Value,
+    args: *const Value,
+    nargs: usize,
+) -> u64 {
+    // SAFETY: caller contract.
+    let (rt, args) = unsafe { (Rt::from_thread(th), slice::from_raw_parts(args, nargs)) };
+    let class = Gc::<Type>::downcast(class).expect("a class plan");
+    to_abi(js_runtime::js_new_native(rt, class, init, args))
 }
 
 /// The live prototype for receiver allocation, or a pure decline.
@@ -371,6 +437,10 @@ const NATIVE_GENERATOR_NEXT: u32 = 8;
 
 const NATIVE_JS_NEW_CLASS: u32 = 9;
 const NATIVE_JS_NEW_FUNCTION: u32 = 10;
+/// `new C(...)` of a class allocated by default whose initializer is a native taking `this`
+/// (`js_runtime::js_native_new_plan`): the class and metatype versions guard the cached
+/// initializer, which the hit calls directly on the new object.
+const NATIVE_JS_NEW_NATIVE: u32 = 12;
 /// A call of the JavaScript control helper ([`Intrinsic::JsControl`]): a `NATIVE_FUNCTION`
 /// plan whose hit answers `js_runtime::control_quick`'s operations (a destructured dense
 /// array, the array-iteration check) without the native call.
@@ -668,6 +738,7 @@ fn variant(plan: &Plan) -> &'static str {
             NATIVE_GENERATOR_NEXT => "generator_next",
             NATIVE_JS_NEW_CLASS => "js_new_class",
             NATIVE_JS_NEW_FUNCTION => "js_new_function",
+            NATIVE_JS_NEW_NATIVE => "js_new_native",
             NATIVE_JS_CONTROL => "js_control",
             _ => "?",
         },
@@ -680,6 +751,8 @@ fn variant(plan: &Plan) -> &'static str {
                 "async_next"
             } else if plan.aux & AUX_MAP_MASK != 0 {
                 "map_leaf"
+            } else if plan.aux & AUX_EMIT != 0 {
+                "emit"
             } else if plan.aux == AUX_NO_SELF {
                 "no_self"
             } else {
@@ -762,7 +835,12 @@ fn plan_call(
                     if long_lived_receiver(bound) && def.js_receiver =>
                 {
                     return (version != 0).then(|| {
-                        native_method_plan(version, window as u32, callee, def, bound, nargs)
+                        let mut plan = native_method_plan(version, window as u32, callee, def, bound, nargs);
+                        if nargs >= 2 && crate::emit::is_emit(callee) {
+                            plan.aux |= AUX_EMIT;
+                            crate::emit::site_init(&mut plan.perm);
+                        }
+                        plan
                     });
                 }
                 _ => return None,
@@ -1473,7 +1551,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     };
     // SAFETY: the code owns the record.
     let cache = unsafe { *site };
-    if matches!(cache.aux, NATIVE_JS_NEW_CLASS | NATIVE_JS_NEW_FUNCTION) {
+    if matches!(cache.aux, NATIVE_JS_NEW_CLASS | NATIVE_JS_NEW_FUNCTION | NATIVE_JS_NEW_NATIVE) {
         generic!(st, o);
         // SAFETY: the X word was fetched and this call site is live.
         return unsafe { js_new_cached(st, o, site, callee, cache) };
@@ -1703,6 +1781,21 @@ unsafe fn js_new_cached(
         && ctor == cache.cached
         && cache.version != quicken::POISON
     {
+        if cache.aux == NATIVE_JS_NEW_NATIVE {
+            let class = Gc::<Type>::downcast(ctor).filter(|class| {
+                class.version.get() == cache.class_version && class.ty().version.get() == cache.version
+            });
+            if let Some(class) = class {
+                if vm.tracing_active() {
+                    // SAFETY: retain the ordinary native call and its tracing events.
+                    return unsafe { call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE) };
+                }
+                quicken::plans::taken(Op::CALL_NATIVE, "js_new_native");
+                // SAFETY: identity and versions pin the class's allocation and initializer.
+                return unsafe { js_new_native_call(st, o, class, cache.init) };
+            }
+            return call_miss!(st, o, site, miss_call);
+        }
         let plan = if cache.aux == NATIVE_JS_NEW_CLASS {
             Gc::<Type>::downcast(ctor)
                 .filter(|class| {
@@ -1913,6 +2006,15 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             rt.type_of(receiver).version.get() == cache.version
         };
         if fits {
+            if aux & AUX_EMIT != 0 {
+                generic!(st, o);
+                // SAFETY: the X word is fetched; the receiver passed the site's type-version
+                // guard, which its `_events` slot relies on.
+                if let Some(ctl) = unsafe { crate::emit::start(st, o, Some(site)) } {
+                    quicken::plans::taken(Op::CALL_METHOD_NATIVE, "emit");
+                    return ctl;
+                }
+            }
             let map = match aux & AUX_MAP_MASK {
                 AUX_MAP_GET => Some(MapMethod::Get),
                 AUX_MAP_SET => Some(MapMethod::Set),

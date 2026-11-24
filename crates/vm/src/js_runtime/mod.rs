@@ -1020,12 +1020,7 @@ impl JsNewPlan {
 /// Exact `type` rules out custom metaclass attribute/call behavior. The raw `__new__`
 /// also has to be the builtin itself, not a descriptor that happens to wrap it.
 fn js_class_new_plan(rt: &Rt, class: Gc<Type>) -> Option<JsNewPlan> {
-    if class.ty() != rt.ty(BuiltinType::Type)
-        || class.layout().kind != Some(abi::ObjKind::Instance)
-        || mro::lookup_name(rt, class, Name::New) != rt.ty(BuiltinType::Object).slot(Slot::New)
-        || mro::lookup_name(rt, class.ty(), Name::New)
-            .is_some_and(|new| objects::slots::is_data_descriptor(rt, new))
-    {
+    if !default_allocation(rt, class) {
         return None;
     }
     let typeops::ClassCallPlan::PythonInit { init, .. } = typeops::class_call_plan(rt, class) else {
@@ -1033,6 +1028,43 @@ fn js_class_new_plan(rt: &Rt, class: Gc<Type>) -> Option<JsNewPlan> {
     };
     let init = Gc::<Function>::exact(init)?;
     init.code().has_flags(CodeFlags::JS).then_some(JsNewPlan::Class(class, init))
+}
+
+/// Whether `new class(...)` allocates with the builtin `object.__new__` under the exact
+/// `type` metaclass, so only the class's initializer remains to run.
+fn default_allocation(rt: &Rt, class: Gc<Type>) -> bool {
+    class.ty() == rt.ty(BuiltinType::Type)
+        && class.layout().kind == Some(abi::ObjKind::Instance)
+        && mro::lookup_name(rt, class, Name::New) == rt.ty(BuiltinType::Object).slot(Slot::New)
+        && !mro::lookup_name(rt, class.ty(), Name::New)
+            .is_some_and(|new| objects::slots::is_data_descriptor(rt, new))
+}
+
+/// The native initializer of a class whose `new` allocates by default and then runs a native
+/// taking `this` first (an open class's constructor, ADR 0200), as [`js_initializer`]
+/// resolves it. No Python runs during this probe.
+pub fn js_native_new_plan(rt: &Rt, class: Gc<Type>) -> Option<Value> {
+    if !default_allocation(rt, class) {
+        return None;
+    }
+    let init = js_initializer(class)?;
+    Gc::<Function>::exact(init).is_none().then_some(init)
+}
+
+/// `new class(...args)` of a [`js_native_new_plan`] class: the default allocation, then the
+/// native `init` with the new object as `this`; an object it returns replaces the new one.
+///
+/// # Errors
+/// What the allocation or the initializer raises.
+pub(crate) fn js_new_native(rt: &mut Rt, class: Gc<Type>, init: Value, args: &[Value]) -> PyResult<Value> {
+    crate::scratch::rooted(vm_of(rt), 2, |vm, roots| {
+        let rt = &mut vm.rt;
+        roots.set(0, init);
+        let obj = typeops::allocate_instance(rt, class, args, Value::NONE)?;
+        roots.set(1, obj);
+        let result = call::call_with_self(rt, init, obj, args, Value::NONE)?;
+        Ok(js_new_result(obj, result))
+    })
 }
 
 /// A constructor eligible to enter a frame directly, with its bound positional arity.
@@ -1165,6 +1197,9 @@ fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                 let result = call::call_with_self(rt, init, obj, rest, Value::NONE)?;
                 Ok(js_new_result(obj, result))
             });
+        }
+        if let Some(init) = js_native_new_plan(rt, ty) {
+            return js_new_native(rt, ty, init, rest);
         }
         if !typeops::uses_default_type_call(rt, ty) || typeops::instantiation_disallowed(rt, ty) {
             return call::call(rt, ctor, rest, Value::NONE);

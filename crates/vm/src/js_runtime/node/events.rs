@@ -22,7 +22,7 @@ use objects::{Gc, PyResult, Rt};
 use super::{Field, Key, add_number, call_method, delete, get, is_nullish, length, new_null_object, number_is, set, str_is, validate};
 use crate::binding::{Slot, This, native};
 use crate::js_runtime::ops_helpers::{instance_of, js_truthy};
-use crate::js_runtime::{JS_ERROR_TYPE, call_this, exact_property_dict, intl, is_callable, proxy, registered, state_rt, vm_of};
+use crate::js_runtime::{JS_ERROR_TYPE, call_this, exact_property_dict, is_callable, proxy, registered, state_rt, vm_of};
 use crate::registry::StateKey;
 use crate::state::VmThread;
 
@@ -548,7 +548,7 @@ fn add_listener(rt: &mut Rt, target: Value, event: Value, listener: Value, prepe
         if length > max && !js_truthy(get(rt, existing, warned)?) {
             set(rt, existing, warned, Value::TRUE)?;
             let (length, max) = (super::number(length), super::number(max));
-            intl::call_export(rt, "internal:events", "warnMaxListeners", &[target, event, length, max])?;
+            crate::js_runtime::node::call_export(rt, "internal:events", "warnMaxListeners", &[target, event, length, max])?;
         }
     }
     Ok(())
@@ -771,7 +771,7 @@ fn unhandled_error(rt: &mut Rt, error: Value) -> objects::Raised {
         if instance_of(rt, error, class)? {
             return Ok(error);
         }
-        intl::call_export(rt, "internal:events", "unhandledError", &[error])
+        crate::js_runtime::node::call_export(rt, "internal:events", "unhandledError", &[error])
     })();
     match made {
         Ok(thrown) => super::throw(rt, thrown),
@@ -781,7 +781,7 @@ fn unhandled_error(rt: &mut Rt, error: Value) -> objects::Raised {
 
 /// Node's `addCatch`: a listener returned `result`; with `kCapture` on, a rejection of it is
 /// routed back to the emitter.
-fn add_catch(rt: &mut Rt, this: Value, result: Value, event: Value, args: &[Value]) -> PyResult<()> {
+pub(crate) fn add_catch(rt: &mut Rt, this: Value, result: Value, event: Value, args: &[Value]) -> PyResult<()> {
     let key = CAPTURE.get(rt)?;
     if !js_truthy(get(rt, this, key)?) {
         return Ok(());
@@ -791,7 +791,7 @@ fn add_catch(rt: &mut Rt, this: Value, result: Value, event: Value, args: &[Valu
         all.set(1, result);
         all.set(2, event);
         all.copy_from_slice(3, args);
-        intl::call_export(rt, "internal:events", "addCatch", all).map(drop)
+        crate::js_runtime::node::call_export(rt, "internal:events", "addCatch", all).map(drop)
     })
 }
 
@@ -851,4 +851,51 @@ fn once_wrap(rt: &mut Rt, target: Value, event: Value, listener: Value) -> PyRes
         fired: Cell::new(false),
     };
     crate::binding::class_alloc(rt, class, state)
+}
+
+/// The definition of `EventEmitter.prototype.emit`, which JS call sites run at the bytecode
+/// level (ADR 0200; [`crate::emit`]).
+pub(crate) fn emit_def() -> &'static objects::MethodDef {
+    static DEF: std::sync::OnceLock<&'static objects::MethodDef> = std::sync::OnceLock::new();
+    DEF.get_or_init(|| {
+        EventEmitter::JS
+            .prototype
+            .iter()
+            .find_map(|member| match member.kind {
+                crate::binding::MemberKind::Method { def, .. } if member.key == "emit" => Some(def),
+                _ => None,
+            })
+            .expect("EventEmitter.prototype.emit")
+    })
+}
+
+/// The interned `_events` key.
+///
+/// # Errors
+/// Allocation failures the first time.
+pub(crate) fn events_key(rt: &mut Rt) -> PyResult<Value> {
+    EVENTS.key(rt)
+}
+
+/// The handler of the string `event` in the `_events` object `events` when `events` is a
+/// plain null-prototype table holding it; `None` for anything a lookup could observe.
+pub(crate) fn plain_handler(rt: &Rt, events: Value, event: Value) -> Option<Value> {
+    let table = plain_table(rt, events, event)?;
+    dict::probe_first_str(rt, table, event).or_else(|| dict::lookup_fast(rt, table, event))?
+}
+
+/// Puts the listener array `handler` on the emitting stack while an `emit` walks it.
+///
+/// # Errors
+/// Allocation failures.
+pub(crate) fn emitting_push(rt: &mut Rt, handler: Value) -> PyResult<()> {
+    let stack = emitting(rt)?;
+    list::append(rt, stack, handler)
+}
+
+/// Takes the innermost listener array off the emitting stack.
+pub(crate) fn emitting_pop(rt: &Rt) {
+    if let Some(stack) = Gc::<List>::exact(state_rt(rt, &EMITTING)) {
+        list::truncate(stack, list::len(stack).saturating_sub(1));
+    }
 }

@@ -59,8 +59,8 @@ use objects::{Exc, Fields, Name, Rt, exceptions};
 use crate::code::running_code;
 use crate::dunder;
 use crate::frame::{
-    self, CONT_CONTEXT, CONT_FILTER, CONT_GETATTR, CONT_ID_MASK, CONT_MAP, CONT_METHOD_ATTR,
-    CONT_NEXT, INFO_NATIVE_RESUMER, header, kbase_of,
+    self, CONT_CONTEXT, CONT_EMIT, CONT_EMIT_LISTENERS, CONT_FILTER, CONT_GETATTR, CONT_MAP,
+    CONT_METHOD_ATTR, CONT_NEXT, INFO_NATIVE_RESUMER, header, kbase_of,
 };
 use crate::generator::{self, AnyGen, GenKind};
 use crate::operand::Operands;
@@ -331,7 +331,7 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
             // A CONT frame's continuation never runs on the exception path; a `for` loop's
             // `__next__` ending with `StopIteration` ends the loop.
             FrameKind::Cont => {
-                let id = info.flags() & CONT_ID_MASK;
+                let id = frame::cont_id(info.flags());
                 if id == CONT_CONTEXT
                     && let Some(hooks) = vm.context_hooks()
                 {
@@ -340,6 +340,11 @@ unsafe fn unwind_frames(st: &mut St, mut record: Record) -> Ctl {
                     // SAFETY: a `CONT_CONTEXT` frame's saved word lies just below its header.
                     let previous = unsafe { st.base.sub(FRAME_HEADER_SLOTS + 1).read() };
                     (hooks.exit)(vm, previous);
+                }
+                if id == CONT_EMIT && info.flags() & CONT_EMIT_LISTENERS != 0 {
+                    // The listener array the frame walked leaves the emitting stack, as the
+                    // native `emit` pops it whatever its listeners raise.
+                    crate::emit::unwound(vm);
                 }
                 if (id == CONT_GETATTR || id == CONT_METHOD_ATTR)
                     && vm.rt.pending_matches(Exc::AttributeError)

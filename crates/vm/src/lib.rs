@@ -75,6 +75,7 @@ pub mod coro;
 pub mod cpu_profile;
 mod dispatch;
 pub mod dunder;
+pub mod emit;
 pub mod exc;
 pub mod exec;
 pub mod frame;

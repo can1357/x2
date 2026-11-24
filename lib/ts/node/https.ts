@@ -1,24 +1,68 @@
-// node:https — HTTP/1.1 on a TLS socket; the HTTP parser and Agent scheduler are shared with node:http.
-import { Agent as HttpAgent, ClientRequest, _httpServer } from "node:http";
+// node:https — HTTP/1.1 over TLS: node:http's parser, server and agent on node:tls sockets.
+//
+// Ported from Node.js lib/https.js. x2 differences: no proxies from the environment, no
+// TLS session cache in the agent.
+//
+// Copyright Joyent, Inc. and other Node contributors.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the
+// "Software"), to deal in the Software without restriction, including
+// without limitation the rights to use, copy, modify, merge, publish,
+// distribute, sublicense, and/or sell copies of the Software, and to permit
+// persons to whom the Software is furnished to do so, subject to the
+// following conditions:
+//
+// The above copyright notice and this permission notice shall be included
+// in all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+// OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+// NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+// DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+// USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+import { _connectionListener, httpServerPreClose, setupConnectionsTracking, storeHTTPOptions } from "internal:node/http";
+import { Agent as HttpAgent, ClientRequest, Server as HttpServer } from "node:http";
 import * as tls from "node:tls";
+import { URL, urlToHttpOptions } from "node:url";
 
 // biome-ignore lint/suspicious/noExplicitAny: the public request and TLS option bags are dynamic.
 type Dynamic = any;
 
-export class Server extends _httpServer(tls.Server, "secureConnection") {
-	constructor(options?: Dynamic, listener?: Dynamic) {
+export class Server extends tls.Server {
+	constructor(options?: Dynamic, requestListener?: Dynamic) {
 		if (typeof options === "function") {
-			listener = options;
-			options = undefined;
+			requestListener = options;
+			options = {};
+		} else if (options == null) {
+			options = {};
 		}
-		if (options == null || (typeof options === "object" && !options.ALPNProtocols && !options.ALPNCallback)) {
-			options = { ...options, ALPNProtocols: ["http/1.1"] };
-		}
-		super(options, listener);
-		this.on("tlsClientError", (err: Error, socket: tls.TLSSocket) => {
-			if (!this.emit("clientError", err, socket)) socket.destroy(err);
+		const alpn = !options.ALPNProtocols && !options.ALPNCallback ? { ALPNProtocols: ["http/1.1"] } : undefined;
+		super({ noDelay: true, ...alpn, ...options }, _connectionListener);
+		storeHTTPOptions.call(this, options);
+		const self = this as Dynamic;
+		self.httpAllowHalfOpen = false;
+		if (requestListener) this.addListener("request", requestListener);
+		this.addListener("tlsClientError", function (this: Dynamic, err: Error, conn: Dynamic) {
+			if (!this.emit("clientError", err, conn)) conn.destroy(err);
 		});
+		self.timeout = 0;
+		self.maxHeadersCount = null;
+		this.on("listening", setupConnectionsTracking);
 	}
+
+	close(...args: Dynamic[]): this {
+		httpServerPreClose(this);
+		Reflect.apply(tls.Server.prototype.close, this, args);
+		return this;
+	}
+}
+
+for (const name of ["closeAllConnections", "closeIdleConnections", "setTimeout"]) {
+	(Server.prototype as Dynamic)[name] = (HttpServer.prototype as Dynamic)[name];
 }
 
 export function createServer(options?: Dynamic, listener?: Dynamic): Server {
@@ -28,23 +72,27 @@ export function createServer(options?: Dynamic, listener?: Dynamic): Server {
 // Match the order of the TLS fields in Node's https.Agent.getName(). In particular, a socket
 // accepted without verification must never satisfy a request which requires verification.
 const poolFields = ["ca", "cert", "clientCertEngine", "ciphers", "key", "pfx", "rejectUnauthorized", "servername", "minVersion", "maxVersion", "secureProtocol", "crl", "honorCipherOrder", "ecdhCurve", "dhparam", "secureOptions", "sessionIdContext", "sigalgs", "privateKeyIdentifier", "privateKeyEngine"];
-const policyIds = new WeakMap<object, number>();
+const kPolicyId = Symbol("https.policyId");
 let nextPolicyId = 0;
-function policyId(value: object): number {
-	let id = policyIds.get(value);
+function policyId(value: Dynamic): number {
+	let id = value[kPolicyId];
 	if (id === undefined) {
 		id = ++nextPolicyId;
-		policyIds.set(value, id);
+		value[kPolicyId] = id;
 	}
 	return id;
 }
 
 export class Agent extends HttpAgent {
-	defaultPort = 443;
-	protocol = "https:";
+	constructor(options?: Dynamic) {
+		super(options);
+		const self = this as Dynamic;
+		self.defaultPort = self.options.defaultPort || 443;
+		self.protocol = "https:";
+	}
 
 	createConnection(...args: Dynamic[]): tls.TLSSocket {
-		return tls.connect(...args);
+		return Reflect.apply(tls.connect, undefined, args);
 	}
 
 	getName(options: Dynamic = {}): string {
@@ -62,10 +110,20 @@ export class Agent extends HttpAgent {
 	}
 }
 
-export let globalAgent = new Agent({ keepAlive: true, scheduling: "lifo", timeout: 5000 });
+export let globalAgent: Dynamic = new Agent({ keepAlive: true, scheduling: "lifo", timeout: 5000 });
 
-export function request(input: Dynamic, options?: Dynamic, callback?: Dynamic): ClientRequest {
-	return new ClientRequest(input, options, callback, globalAgent);
+/** Node's `https.request(url[, options][, cb])`: an http request on `globalAgent`. */
+export function request(...args: Dynamic[]): ClientRequest {
+	let options: Dynamic = {};
+	if (typeof args[0] === "string") {
+		options = urlToHttpOptions(new URL(args.shift()));
+	} else if (args[0] instanceof URL) {
+		options = urlToHttpOptions(args.shift());
+	}
+	if (args[0] && typeof args[0] !== "function") Object.assign(options, args.shift());
+	options._defaultAgent = globalAgent;
+	args.unshift(options);
+	return Reflect.construct(ClientRequest, args);
 }
 
 export function get(input: Dynamic, options?: Dynamic, callback?: Dynamic): ClientRequest {
@@ -74,11 +132,13 @@ export function get(input: Dynamic, options?: Dynamic, callback?: Dynamic): Clie
 	return req;
 }
 
-const exported = { Agent, Server, createServer, request, get, globalAgent };
+const exported: Dynamic = { Agent, Server, createServer, request, get };
 Object.defineProperty(exported, "globalAgent", {
 	configurable: true,
 	enumerable: true,
 	get: () => globalAgent,
-	set: (value: Agent) => { globalAgent = value; },
+	set: (value: Dynamic) => {
+		globalAgent = value;
+	},
 });
 export default exported;

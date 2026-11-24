@@ -6,7 +6,7 @@ use objects::tuple::{self, Tuple};
 use objects::Gc;
 use vm::js_runtime::{JsLeaf, js_to_number};
 
-use super::{ALLOC_RAISE, ArgKind, Effects, IrType, TH, VL, runtime};
+use super::{ALLOC_RAISE, ANYTHING, ArgKind, Effects, IrType, TH, VL, runtime, tool_active};
 
 super::js_helpers!(natives;
     /// Fixed-arity math, string, and read-only array/object operations.
@@ -59,7 +59,35 @@ super::js_helpers!(natives;
     JS_PLAN_LENGTH => ("js_plan_length", plan_length, &[TH, VL, VL, VL, VL, VL], IrType::I64, Effects::LOAD),
     /// Materialize a repeated string with the runtime's UTF-16 length check.
     JS_REPEAT => ("js_repeat", repeat, &[TH, ArgKind::Ptr, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
+    /// A native taking `this` first (an open class's method or initializer, ADR 0200) called
+    /// with a receiver and up to three arguments; `MISSING` before any effect while a tool
+    /// must see the call. May run any code.
+    JS_RECEIVER_CALL => ("js_receiver_call", receiver_call, &[TH, VL, VL, ArgKind::I64, VL, VL, VL],
+        IrType::VAL, ANYTHING),
 );
+
+/// [`JS_RECEIVER_CALL`].
+///
+/// # Safety
+/// The calling trace has published its state; the values are live.
+unsafe extern "C" fn receiver_call(
+    th: *mut Thread,
+    callee: Value,
+    this: Value,
+    count: i64,
+    a0: Value,
+    a1: Value,
+    a2: Value,
+) -> u64 {
+    // SAFETY: the running trace owns the thread.
+    let rt = unsafe { runtime(th) };
+    if tool_active(rt) {
+        return Value::MISSING.to_bits();
+    }
+    let args = [a0, a1, a2];
+    let count = usize::try_from(count).unwrap_or(0).min(args.len());
+    to_abi(objects::call::call_with_self(rt, callee, this, &args[..count], Value::NONE))
+}
 
 /// The trace holds the native arguments live and publishes its state for allocating entries.
 unsafe extern "C" fn fixed(

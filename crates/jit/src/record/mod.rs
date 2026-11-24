@@ -486,6 +486,16 @@ pub enum AboveResult {
         /// Which step.
         kind: IterCallKind,
     },
+    /// The listener of `EventEmitter.prototype.emit` (`vm::emit`): a `CONT_EMIT` frame with
+    /// these `FrameInfo` flags, the receiver and the arguments read from the caller's call
+    /// window; its `RETURN` guards a nullish result (else the interpreter's continuation
+    /// runs `addCatch`) and writes `true` to `dst`.
+    Emit {
+        /// The call's A.
+        dst: usize,
+        /// The frame's `FrameInfo` flags.
+        flags: u16,
+    },
 }
 
 /// How an inlined frame's parameters are bound.
@@ -592,6 +602,9 @@ struct InlineFrame {
     /// The function of a `map`/`filter` step: a `CONT_MAP`/`CONT_FILTER` frame called by the
     /// caller's `ITER_NEXT` (narrow: its X word at `ret_pc - 1`).
     iter_call: Option<IterCallKind>,
+    /// The listener of an `emit` call (`CONT_EMIT`): its `FrameInfo` flags. The caller's call
+    /// window holds the receiver and the arguments its continuation reads.
+    emit: Option<u16>,
     /// For an inlined generator body: resumed by JS `g.next()` (`vm::generator::resume_js_next`,
     /// chosen by the callee: `Generator.prototype.next` of a JS generator), whose `YIELD` and
     /// `RETURN` give `{ value, done }`, rather than by a stepping call
@@ -619,6 +632,8 @@ impl InlineFrame {
                 IterCallKind::Map => vm::frame::CONT_MAP | FRAME_CONT,
                 IterCallKind::Filter => vm::frame::CONT_FILTER | FRAME_CONT,
             }
+        } else if let Some(flags) = self.emit {
+            flags | FRAME_CONT
         } else {
             0
         }
@@ -642,7 +657,7 @@ impl InlineFrame {
     /// True for a frame whose return or unwinding the interpreter continues as a plain call's
     /// (no `Context.run` exit, no `map`/`filter` step): one a call link's tail may write.
     const fn plain_return(&self) -> bool {
-        !self.context && self.iter_call.is_none()
+        !self.context && self.iter_call.is_none() && self.emit.is_none()
     }
 }
 
@@ -1161,9 +1176,13 @@ impl Recorder {
             } else {
                 None
             };
-            let other = frame.flags & FRAME_CONT != 0 && !context && iter_call.is_none();
+            let emit = (frame.flags & FRAME_CONT != 0
+                && vm::frame::cont_id(frame.flags & !FRAME_CONT) == vm::frame::CONT_EMIT
+                && frame.flags & vm::frame::CONT_EMIT_LISTENERS == 0)
+                .then_some(frame.flags & !FRAME_CONT);
+            let other = frame.flags & FRAME_CONT != 0 && !context && iter_call.is_none() && emit.is_none();
             let operator = (other && !init && !js_new && !discard).then_some(frame.flags & !FRAME_CONT);
-            let known = init || js_new || discard || operator.is_some() || iter_call.is_some();
+            let known = init || js_new || discard || operator.is_some() || iter_call.is_some() || emit.is_some();
             if frame.flags != 0 && !known {
                 return Err(Abort("side trace in a continuation frame"));
             }
@@ -1230,6 +1249,7 @@ impl Recorder {
                 context: false,
                 task: false,
                 iter_call,
+                emit,
                 js_next: false,
             });
             self.code = code;
@@ -1406,6 +1426,7 @@ impl Recorder {
                 context: false,
                 task: false,
                 iter_call: None,
+                emit: None,
                 // As the parent recorded it: a method call resumes a JS generator only
                 // through `g.next()` (a stepping call takes Python generators).
                 js_next: consumer.op == Op::CALL_METHOD && code.has_flags(CodeFlags::JS),
@@ -2164,6 +2185,7 @@ impl Recorder {
             context: false,
             task: false,
             iter_call: None,
+            emit: None,
             js_next,
         });
         self.code = code;
@@ -2676,8 +2698,13 @@ impl Recorder {
             Binding::Above(_, AboveResult::IterCall { kind, .. }) => Some(kind),
             _ => None,
         };
+        let emit = match binding {
+            Binding::Above(_, AboveResult::Emit { flags, .. }) => Some(flags),
+            _ => None,
+        };
         let plain = context.is_none()
             && iter_call.is_none()
+            && emit.is_none()
             && self.frames.iter().all(InlineFrame::plain_return);
         if !plain && (refused || active > 0 || has_loops) {
             // A link's tail writes plain frame markers, not a `CONT_CONTEXT`, `CONT_MAP` or
@@ -2708,7 +2735,8 @@ impl Recorder {
                 AboveResult::Write(slot)
                 | AboveResult::Operator { dst: slot, .. }
                 | AboveResult::Context { dst: slot, .. }
-                | AboveResult::IterCall { dst: slot, .. },
+                | AboveResult::IterCall { dst: slot, .. }
+                | AboveResult::Emit { dst: slot, .. },
             ) => slot,
         };
         let operator = match binding {
@@ -2770,6 +2798,7 @@ impl Recorder {
             context: context.is_some(),
             task: false,
             iter_call,
+            emit,
             js_next: false,
         });
         self.code = code;
@@ -3093,7 +3122,10 @@ impl Recorder {
                 // or after the loop: the registers live at the `ITER_NEXT` (narrow, two
                 // words), its A included (not written when the loop ends or the item is
                 // rejected).
-                Some(callee) if callee.iter_call.is_some() => (
+                // An `emit` listener's caller: its call window, which the continuation reads,
+                // is live at the call (narrow, two words) and its A is written by the
+                // continuation.
+                Some(callee) if callee.iter_call.is_some() || callee.emit.is_some() => (
                     &callee.caller_live,
                     callee.caller_baseslot,
                     callee.ret_pc.saturating_sub(2),
@@ -4844,6 +4876,23 @@ impl Recorder {
             let missing = self.kval(Value::NOT_IMPLEMENTED)?;
             self.guard(IrOp::NE, boxed, missing)?;
         }
+        // An `emit` listener's call answers `true`; a non-nullish result goes on in the
+        // interpreter (the exit re-runs the `RETURN` in the rebuilt `CONT_EMIT` frame, whose
+        // continuation hands it to `addCatch`).
+        let value = if self.frames.last().is_some_and(|frame| frame.emit.is_some()) {
+            if insn.op == Op::RETURN {
+                let result = self.value(insn.a);
+                if !(result.is_undefined() || result.is_none()) {
+                    return Err(Abort("listener returned a value"));
+                }
+                let boxed = self.boxed(value)?;
+                let expected = self.kval(result)?;
+                self.guard(IrOp::EQ, boxed, expected)?;
+            }
+            self.constant(Value::TRUE)?
+        } else {
+            value
+        };
         if self.frames.last().is_some_and(|frame| frame.context) {
             // `Context.run`'s exit: the previous context is the frame's saved word.
             // (A slot-map index: the word lies below the frame's base, where the frame's own

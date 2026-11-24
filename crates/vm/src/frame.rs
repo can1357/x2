@@ -563,9 +563,31 @@ pub unsafe fn enter_py_above(
     unsafe { push_above(st, o, function, args, &[], kind, flags, ret_dst) }
 }
 
-/// Mask of the continuation id in a `CONT` frame's `FrameInfo` flags; the bits above it are
-/// the continuation's own data (see [`crate::dunder`]).
+/// Mask of a short continuation id (0–14) in a `CONT` frame's `FrameInfo` flags; the bits
+/// above it are the continuation's own data (see [`crate::dunder`]).
+///
+/// The short id 15 ([`CONT_EXTENDED`]) continues in bits 4–7: those continuations' ids are
+/// the low byte ([`CONT_EXTENDED_MASK`]) and their data starts at bit 8. [`cont_id`] reads
+/// either.
 pub const CONT_ID_MASK: u16 = 0xf;
+
+/// The short id that announces an extended continuation id (bits 0–7).
+pub const CONT_EXTENDED: u16 = 0xf;
+
+/// Mask of an extended continuation id (short id [`CONT_EXTENDED`]).
+pub const CONT_EXTENDED_MASK: u16 = 0xff;
+
+/// The continuation id of a `CONT` frame with `FrameInfo` flags `flags`: a short id, or an
+/// extended one ([`CONT_EXTENDED`]).
+#[inline(always)]
+pub const fn cont_id(flags: u16) -> u16 {
+    let id = flags & CONT_ID_MASK;
+    if id == CONT_EXTENDED {
+        flags & CONT_EXTENDED_MASK
+    } else {
+        id
+    }
+}
 
 /// `FrameInfo` continuation id of a `CONT` frame running an operator's Python special method.
 ///
@@ -627,7 +649,20 @@ pub const CONT_MAP: u16 = 13;
 pub const CONT_FILTER: u16 = 14;
 
 /// A JS constructor body; a returned object replaces the receiver kept below the header.
-pub const CONT_JS_NEW: u16 = 15;
+/// The first extended id ([`CONT_EXTENDED`]).
+pub const CONT_JS_NEW: u16 = CONT_EXTENDED;
+
+/// Continuation id: a listener of `EventEmitter.prototype.emit` called from a JS call site
+/// (ADR 0200; [`crate::emit`]). Flags bit 8 ([`CONT_EMIT_LISTENERS`]): the listeners are an
+/// array the frame walks, kept with the listener's index in its two saved words; bit 9
+/// ([`CONT_EMIT_WIDE`]): the call has a `WIDE` prefix. The post-step answers `true`.
+pub const CONT_EMIT: u16 = CONT_EXTENDED | 1 << 4;
+
+/// `CONT_EMIT` flag: the frame walks an array of listeners (two saved words).
+pub const CONT_EMIT_LISTENERS: u16 = 1 << 8;
+
+/// `CONT_EMIT` flag: the call instruction has a `WIDE` prefix.
+pub const CONT_EMIT_WIDE: u16 = 1 << 9;
 
 /// `contextvars`' entry points for `Context.run` frames ([`CONT_CONTEXT`]), installed by
 /// `_contextvars` ([`VmThread::set_context_hooks`]).
@@ -649,10 +684,12 @@ pub const MAX_SAVED_SLOTS: usize = 2;
 ///
 /// They are the operands of `CONT_OPERATOR` and `CONT_COMPARE_BRANCH`, the object and the
 /// name of `CONT_GETATTR` and `CONT_METHOD_ATTR`, the bound exit of `CONT_WITH_ENTER`, the
-/// receiver of `CONT_TRUTH` and `CONT_ITER`, and a spare word and receiver for `CONT_JS_NEW`.
+/// receiver of `CONT_TRUTH` and `CONT_ITER`, a spare word and receiver for `CONT_JS_NEW`, and
+/// the listener array and index of a `CONT_EMIT` walking listeners.
 pub const fn cont_saved_slots(flags: u16) -> usize {
-    match flags & CONT_ID_MASK {
+    match cont_id(flags) {
         CONT_OPERATOR | CONT_COMPARE_BRANCH | CONT_GETATTR | CONT_METHOD_ATTR | CONT_JS_NEW => 2,
+        CONT_EMIT if flags & CONT_EMIT_LISTENERS != 0 => 2,
         CONT_WITH_ENTER | CONT_TRUTH | CONT_ITER | CONT_CONTEXT | CONT_FILTER => 1,
         _ => 0,
     }
@@ -1037,7 +1074,7 @@ unsafe fn return_cont(st: &mut St, ret: FrameRet, value: Value) -> Ctl {
             FrameInfo::from_value(header(st.base, INFO_SLOT)),
         )
     };
-    let id = info.flags() & CONT_ID_MASK;
+    let id = cont_id(info.flags());
     let mut saved = [Value::NONE; MAX_SAVED_SLOTS];
     let count = cont_saved_slots(info.flags());
     // SAFETY: a `CONT` frame keeps `count` saved words just below its header; a `CONT_INIT`
@@ -1093,6 +1130,8 @@ unsafe fn return_cont(st: &mut St, ret: FrameRet, value: Value) -> Ctl {
             st.pc = ret.pc();
             Ctl::Next
         }
+        // SAFETY: the frame is popped and the caller published, as `resume` requires.
+        CONT_EMIT => unsafe { crate::emit::resume(st, ret, info, saved, value) },
         // SAFETY: the frame is popped and the caller published, as `resume` requires.
         _ => unsafe { dunder::resume(st, ret, info, saved, value) },
     }

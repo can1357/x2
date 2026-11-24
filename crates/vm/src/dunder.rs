@@ -39,7 +39,7 @@
 //! `ITER_NEXT` (the X word), and the comparison flags of `BR_CMP_*` (C). A `WIDE` prefix is
 //! recorded in the flags, so the prefix word is found without decoding backwards.
 //!
-//! **Flags.** Bits 0–3: the continuation id. Truth continuations (`CONT_TRUTH`,
+//! **Flags.** Bits 0–3: the continuation id (15 extends it to bits 0–7: `frame::cont_id`). Truth continuations (`CONT_TRUTH`,
 //! `CONT_CONTAINS`, `CONT_COMPARE_BRANCH`): bits 12–13 what the instruction does with the truth
 //! (write a bool, jump if true, jump if false, jump by the `BR_CMP` flags), bit 14 negate the
 //! written bool, bit 15 the instruction is `WIDE`. `CONT_TRUTH` bit 4: the method is `__len__`.
@@ -619,7 +619,7 @@ unsafe fn iter_call_item(st: &mut St, ret: FrameRet, dst: usize, item: Value) ->
 /// collector, which decodes the innermost frame's published PC as an instruction (its
 /// call-window check), never decodes a displacement.
 pub const fn caller_pc(ret: FrameRet, flags: u16) -> *const abi::Ins {
-    let jump_word = match flags & CONT_ID_MASK {
+    let jump_word = match frame::cont_id(flags) {
         CONT_NEXT | CONT_MAP | CONT_FILTER => true,
         CONT_CONTAINS | CONT_COMPARE_BRANCH => flags & USE_MASK == USE_COMPARE,
         _ => false,
@@ -837,7 +837,7 @@ pub unsafe fn resume(
     let dst = info.ret_dst();
     let [a, b] = saved;
     st.pc = ret.pc();
-    let id = flags & CONT_ID_MASK;
+    let id = frame::cont_id(flags);
     if let CONT_TRUTH | CONT_CONTAINS | CONT_COMPARE_BRANCH = id {
         // SAFETY: caller contract: the caller is published; the reference ends before any
         // other borrow of the thread.

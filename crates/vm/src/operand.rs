@@ -73,6 +73,17 @@ impl Narrow {
             start: st.pc.wrapping_sub(1),
         }
     }
+
+    /// The operands of the unprefixed instruction whose core word is at `start`, for a
+    /// continuation that finishes the instruction after its frame returned.
+    ///
+    /// # Safety
+    /// `start` points at a verified instruction's core word.
+    #[inline(always)]
+    pub const unsafe fn at(start: *const Ins) -> Self {
+        // SAFETY: caller contract.
+        Self { ins: unsafe { *start }, start }
+    }
 }
 
 impl Operands for Narrow {

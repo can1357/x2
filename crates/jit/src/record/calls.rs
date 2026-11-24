@@ -46,6 +46,7 @@ use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, conv_mode};
 use crate::ir::{CallId, Field, IrOp, IrRef, IrType};
 
+mod emit;
 mod intrinsic;
 mod js_leaf;
 mod typed;
@@ -358,6 +359,12 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // `LOAD_METHOD_MODULE`) or a receiver of its kind.
     rec.get(insn.b)?;
     super::slice_use::js_substring(rec, insn, callee_slot, callee)?;
+    // `EventEmitter.prototype.emit`, whose listener the interpreter runs as a frame.
+    if insn.c >= 1 && !receiver.is_no_self() && vm::emit::is_emit(callee)
+        && emit::record(rec, insn, callee_slot, callee, receiver)?
+    {
+        return Ok(());
+    }
     if Gc::<Function>::exact(callee).is_some() {
         let no_self = receiver.is_no_self();
         let window = insn.b + usize::from(no_self);
@@ -369,6 +376,9 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return Ok(());
     }
     if js_leaf::record(rec, insn, callee_slot, callee, window)? {
+        return Ok(());
+    }
+    if receiver_native(rec, insn, callee_slot, callee, receiver)? {
         return Ok(());
     }
     if receiver.is_no_self() {
@@ -1746,7 +1756,7 @@ fn js_new(
         return Ok(true);
     }
     let Some((plan, arity)) = js_runtime::js_new_plan(rt, ctor) else {
-        return Ok(false);
+        return js_new_native(rec, insn, callee_slot, intrinsic, ctor);
     };
     if matches!(plan, JsNewPlan::Function(_))
         && js_runtime::js_new_function_proto(rt, ctor).is_none()
@@ -1787,6 +1797,82 @@ fn js_new(
         rec.set(window + index, undefined);
     }
     rec.push_js_new_frame(function, function_ref, window, arity, receiver)?;
+    Ok(true)
+}
+
+/// `CALL_METHOD` of a native taking `this` first (an open class's prototype method, ADR
+/// 0200) on a receiver, with up to three arguments, in the loop frame: the callee's identity
+/// and definition guarded, then one call of the native ([`helpers::natives::JS_RECEIVER_CALL`])
+/// with `this` first, as `call_this` passes it. `false`, with nothing emitted, otherwise.
+fn receiver_native(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+    receiver: Value,
+) -> RecResult<bool> {
+    let Some(NativeEntry::Bound { def, bound }) = descr::native_entry(callee) else {
+        return Ok(false);
+    };
+    // Code the native runs may inspect the stack, where inlined frames exist only in the
+    // snapshot.
+    if !def.js_receiver || !bound.is_none() || receiver.is_no_self() || insn.c > 3 || rec.depth() != 0 {
+        return Ok(false);
+    }
+    guard_target(rec, callee_slot, callee, def)?;
+    let this = value_ref(rec, insn.b)?;
+    let args = window_refs(rec, insn.b + 1..insn.b + 1 + insn.c)?;
+    let callee = rec.constant(callee)?;
+    let result = receiver_call(rec, callee, this, &args)?;
+    rec.set(insn.a, result);
+    Ok(true)
+}
+
+/// The call of the native `callee` taking `this` first with `args` (at most three), its
+/// result guarded present (a tool watching calls leaves the trace before the call).
+fn receiver_call(rec: &mut Recorder, callee: IrRef, this: IrRef, args: &[IrRef]) -> RecResult<IrRef> {
+    let missing = kval(rec, Value::MISSING)?;
+    let mut window = [missing; 3];
+    window[..args.len()].copy_from_slice(args);
+    let [a0, a1, a2] = window;
+    let count = ki64(rec, i64::try_from(args.len()).unwrap_or(0))?;
+    let result = helpers::call(rec, helpers::natives::JS_RECEIVER_CALL, &[callee, this, count, a0, a1, a2])?;
+    rec.guard(IrOp::NE, result, missing)?;
+    Ok(result)
+}
+
+/// `new C(...)` of a class whose initializer is a native taking `this`
+/// (`vm::js_runtime::js_native_new_plan`: an open class, ADR 0200), with up to three arguments,
+/// in the loop frame: the intrinsic's and the class's identity and versions guarded, the
+/// instance allocated as for a class plan, then the initializer called on it
+/// ([`receiver_call`]); an object it returns replaces the instance. `false` otherwise.
+fn js_new_native(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    intrinsic: Value,
+    ctor: Value,
+) -> RecResult<bool> {
+    let Some(class) = Gc::<Type>::downcast(ctor) else {
+        return Ok(false);
+    };
+    let Some(init) = vm::js_runtime::js_native_new_plan(runtime(rec), class) else {
+        return Ok(false);
+    };
+    if insn.c > 4 || rec.depth() != 0 {
+        return Ok(false);
+    }
+    let intrinsic_ref = value_ref(rec, callee_slot)?;
+    guard_identity(rec, intrinsic_ref, intrinsic)?;
+    let ctor_ref = value_ref(rec, insn.b)?;
+    guard_identity(rec, ctor_ref, ctor)?;
+    let args = window_refs(rec, insn.b + 1..insn.b + insn.c)?;
+    let class_ref = guard_constructor_class(rec, class)?;
+    let receiver = allocate_class_instance(rec, class, class_ref)?;
+    let init = rec.constant(init)?;
+    let result = receiver_call(rec, init, receiver, &args)?;
+    let result = js_new_result(rec, receiver, result)?;
+    rec.set(insn.a, result);
     Ok(true)
 }
 

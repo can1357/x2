@@ -497,7 +497,8 @@ fn socketpair(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
 value_entry!(socketpair_entry, socketpair,);
 static SOCKETPAIR_SIG: NativeSig = value_sig(socketpair_entry as *const (), &[]);
 
-extern "C" fn close_entry(fd: i32) -> i32 {
+/// Closes `fd`: 0 or `-errno`.
+pub(super) extern "C" fn close_entry(fd: i32) -> i32 {
     // SAFETY: the caller owns `fd`.
     if unsafe { libc::close(fd) } < 0 { -errno() } else { 0 }
 }
@@ -516,7 +517,8 @@ static CLOSE_SIG: NativeSig = NativeSig {
     effects: SigEffects::WRITES,
 };
 
-extern "C" fn shutdown_entry(fd: i32) -> i32 {
+/// Ends the sending side of the socket `fd`: 0 or `-errno`.
+pub(super) extern "C" fn shutdown_entry(fd: i32) -> i32 {
     // SAFETY: plain syscall on a caller-owned socket.
     if unsafe { libc::shutdown(fd, libc::SHUT_WR) } < 0 { -errno() } else { 0 }
 }
@@ -555,7 +557,8 @@ static DUP_SIG: NativeSig = NativeSig {
     effects: SigEffects::WRITES,
 };
 
-extern "C" fn nonblocking_entry(fd: i32, on: bool) -> i32 {
+/// Makes `fd` non-blocking (`on`) or blocking: 0 or `-errno`.
+pub(super) extern "C" fn nonblocking_entry(fd: i32, on: bool) -> i32 {
     // SAFETY: flag changes on a caller-owned descriptor.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);

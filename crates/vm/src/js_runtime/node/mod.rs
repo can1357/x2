@@ -14,6 +14,10 @@
 //! and add the helpers built from promises and async generators.
 
 pub(crate) mod events;
+pub(crate) mod http;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod net;
+pub(crate) mod stream;
 
 use core::cell::Cell;
 
@@ -35,8 +39,16 @@ use crate::state::VmThread;
 /// Allocation failures and errors raised while the classes are built.
 pub(super) fn module(vm: &mut VmThread, name: &str) -> Option<PyResult<Value>> {
     static EVENTS: StateKey = StateKey::new("js.node.events.module");
+    static STREAM: StateKey = StateKey::new("js.node.stream.module");
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    static NET: StateKey = StateKey::new("js.node.net.module");
+    static HTTP: StateKey = StateKey::new("js.node.http.module");
     let (key, export): (&'static StateKey, fn(&mut VmThread, Value) -> PyResult<()>) = match name {
         "events" => (&EVENTS, events::export),
+        "stream" => (&STREAM, stream::export),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        "net" => (&NET, net::export),
+        "http" => (&HTTP, http::export),
         _ => return None,
     };
     let cached = vm.state(key);
@@ -59,8 +71,26 @@ pub(super) fn module(vm: &mut VmThread, name: &str) -> Option<PyResult<Value>> {
 /// Loading the module; `AttributeError` when it has no such export.
 pub(crate) fn export_of(vm: &mut VmThread, specifier: &'static str, name: &'static str) -> PyResult<Value> {
     let module = super::library::load(vm, specifier)?;
+    let exported = super::modules::exported(&mut vm.rt, module)?;
     let key = super::name(&mut vm.rt, name)?;
-    objects::attribute::getattr(&mut vm.rt, module, key)
+    let value = get_prop(&mut vm.rt, exported, key)?;
+    if value.is_undefined() {
+        return Err(vm.rt.raise(
+            objects::Exc::AttributeError,
+            format_args!("module '{specifier}' has no export '{name}'"),
+        ));
+    }
+    Ok(value)
+}
+
+/// Calls the function export `name` of the module `specifier` (loaded if need be) with
+/// `this` undefined: the cold paths natives leave in TS (`internal:events`, `node:timers`).
+///
+/// # Errors
+/// Loading the module; a missing export; what the function throws.
+pub(crate) fn call_export(rt: &mut Rt, specifier: &'static str, name: &'static str, args: &[Value]) -> PyResult<Value> {
+    let function = export_of(vm_of(rt), specifier, name)?;
+    call_this(rt, function, Value::UNDEFINED, args)
 }
 
 /// Sets `module[name] = value` on a module dict being built.
@@ -404,16 +434,7 @@ pub(crate) fn next_tick(rt: &mut Rt, callback: Value, args: &[Value]) -> PyResul
 /// # Errors
 /// Loading the module; what the factory throws.
 pub(crate) fn node_error(rt: &mut Rt, name: &'static str, args: &[Value]) -> PyResult<Value> {
-    super::intl::call_export(rt, "internal:errors", name, args)
-}
-
-/// Throws `internal:errors`' `name(...args)`.
-#[cold]
-pub(crate) fn throw_node_error(rt: &mut Rt, name: &'static str, args: &[Value]) -> Raised {
-    match node_error(rt, name, args) {
-        Ok(error) => throw(rt, error),
-        Err(raised) => raised,
-    }
+    call_export(rt, "internal:errors", name, args)
 }
 
 /// Validates `value` with `internal:validators`' `name(value, ...args)` (cold paths only:
@@ -423,7 +444,7 @@ pub(crate) fn throw_node_error(rt: &mut Rt, name: &'static str, args: &[Value]) 
 /// The validator's error.
 #[cold]
 pub(crate) fn validate(rt: &mut Rt, name: &'static str, args: &[Value]) -> PyResult<()> {
-    super::intl::call_export(rt, "internal:validators", name, args).map(drop)
+    call_export(rt, "internal:validators", name, args).map(drop)
 }
 
 /// A plain object (`{}`) with `Object.prototype`.
