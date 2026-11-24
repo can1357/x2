@@ -47,6 +47,8 @@ static NATIVE_FUNCTIONS: &[MethodDef] = &[
     // No `NativeSig`: reads the file system and raises a `ResolveMessage` built by running
     // JavaScript (`internal:resolve-message`).
     MethodDef::method("resolve", NativeFn::Positional { min: 2, max: 3, f: loader::native_resolve }),
+    MethodDef::method("resolveRequire", NativeFn::Positional { min: 3, max: 3, f: loader::native_resolve_require }),
+    MethodDef::method("enablePlugins", NativeFn::Positional { min: 0, max: 3, f: super::plugins::enable }),
     // No `NativeSig`: as `resolve`.
     MethodDef::method("resolveSync", NativeFn::Positional { min: 0, max: 2, f: loader::native_resolve_sync }),
     // No `NativeSig`: throws a `ResolveMessage` built by running JavaScript.
@@ -124,8 +126,9 @@ pub(super) fn bind(vm: &mut VmThread, filename: Value) -> PyResult<Value> {
 }
 
 /// The natives of `internal:modules`: `run(filename)`, `builtin(name)`, the shared
-/// resolver's `resolve(request, fromDir, isRequire)` (the canonical file or module name, or
-/// `null`), `resolveSync(specifier, from)` and `notFound(request, referrer, requireStack)`
+/// resolver's `resolveRequire(request, referrer, load)` (the canonical ID, `null`, or a loaded
+/// plugin's exports), `enablePlugins(resolveHook, loadHook, id?)` (installs runtime plugin
+/// callbacks), `resolveSync(specifier, from)` and `notFound(request, referrer, requireStack)`
 /// ([`loader`]), `loader(filename)` and `loadData(filename, loader)` (a file's Bun loader and
 /// a data file's value), `builtinModules()` and `isBuiltin(name)` (Bun's builtin names), and
 /// `setTsconfigDiagnostics(enabled)` (off for `bun test`, which never prints tsconfig
@@ -219,7 +222,14 @@ pub(crate) fn import_into(vm: &mut VmThread, namespace: Gc<Dict>, filename: &str
     let load = cjs_export(vm, "importCommonJS")?;
     let file = super::new_str(&mut vm.rt, filename)?;
     let exports = call_this(&mut vm.rt, load, Value::UNDEFINED, &[file])?;
-    abi::rooted(&mut vm.rt, 1, |rt, roots| {
+    export_commonjs(&mut vm.rt, namespace, filename, exports, None)
+}
+
+/// Installs a snapshot of `module.exports` on the importing namespace, including its default.
+pub(super) fn export_commonjs(
+    rt: &mut Rt, namespace: Gc<Dict>, filename: &str, exports: Value, existing: Option<Value>,
+) -> PyResult<()> {
+    abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, exports);
         let mut keys = Vec::new();
         let default_key = name(rt, "default")?;
@@ -242,7 +252,11 @@ pub(crate) fn import_into(vm: &mut VmThread, namespace: Gc<Dict>, filename: &str
         }
         dict::setitem(rt, namespace, default_key, default)?;
         keys.push(default_key);
-        modules::synthetic(rt, namespace, filename, &keys)?;
+        if let Some(record) = existing {
+            modules::finish_synthetic(rt, record, &keys)?;
+        } else {
+            modules::synthetic(rt, namespace, filename, &keys)?;
+        }
         Ok(())
     })
 }

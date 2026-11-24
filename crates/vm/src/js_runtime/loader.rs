@@ -51,9 +51,10 @@ pub(crate) enum ErrorKind {
 /// # Errors
 /// A `ResolveMessage` for a specifier that does not resolve; what loading raises.
 pub(crate) fn import(vm: &mut VmThread, specifier: &str, from: &str, with_type: Option<&str>) -> PyResult<Value> {
-    let dir = referrer_dir(from);
-    let resolved = match resolve::resolve(specifier, &dir, Kind::Import) {
-        Ok(resolved) => resolved,
+    let resolved = match route(vm, specifier, from, Request::Import)? {
+        Ok(Target::Standard(resolved)) => resolved,
+        Ok(Target::Loaded(value)) => return Ok(value),
+        Ok(Target::Id(_)) => unreachable!("not a resolution-only request"),
         Err(failure @ Failure::PackageNotFound(_)) if is_python_name(specifier) => {
             return import_python_fallback(vm, specifier, from, &failure);
         }
@@ -77,6 +78,73 @@ pub(crate) fn import(vm: &mut VmThread, specifier: &str, from: &str, with_type: 
         }
         Resolved::File(path) => load_file(vm, &path, with_type),
     }
+}
+
+/// The three consumers of the runtime module resolver. A resolution-only call must not
+/// run onLoad, even when the target has never been loaded.
+#[derive(Clone, Copy)]
+enum Request {
+    Import,
+    Require,
+    ResolveRequire,
+}
+
+enum Target {
+    Standard(Resolved),
+    Loaded(Value),
+    Id(String),
+}
+
+fn route(
+    vm: &mut VmThread,
+    specifier: &str,
+    from: &str,
+    request: Request,
+) -> PyResult<Result<Target, Failure>> {
+    let dir = referrer_dir(from);
+    let kind = if matches!(request, Request::Import) { Kind::Import } else { Kind::Require };
+    if !super::plugins::enabled(vm) || specifier.starts_with("internal:") || from.starts_with("internal:") {
+        return Ok(resolve::resolve(specifier, &dir, kind).map(Target::Standard));
+    }
+
+    let resolution_only = matches!(request, Request::ResolveRequire);
+    let require = matches!(request, Request::Require);
+    let redirected = super::plugins::resolve(vm, specifier, from)?;
+    let mut path = specifier;
+    if let Some((namespace, target)) = &redirected {
+        if resolution_only {
+            return Ok(Ok(Target::Id(super::plugins::id(namespace, target))));
+        }
+        if let Some(value) = super::plugins::load(vm, namespace, target, require)? {
+            return Ok(Ok(Target::Loaded(value)));
+        }
+        if namespace != "file" {
+            return Ok(Err(Failure::ModuleNotFound));
+        }
+        path = target;
+    }
+
+    // The query identifies this module instance, not a different file on disk. File hooks
+    // receive the full ID, including cache-busting tags used by source transformers.
+    let (base, suffix) = if path.starts_with('/') || path.starts_with("file://") || resolve::is_relative(path) {
+        path.find('?').map_or((path, ""), |n| path.split_at(n))
+    } else {
+        (path, "")
+    };
+    let resolved = resolve::resolve(base, &dir, kind);
+    if let Ok(Resolved::File(filename)) = &resolved {
+        let path_with_suffix;
+        let id = if suffix.is_empty() { filename.as_str() } else {
+            path_with_suffix = format!("{filename}{suffix}");
+            &path_with_suffix
+        };
+        if !resolution_only && redirected.as_ref().is_none_or(|(_, target)| target != id)
+            && let Some(value) = super::plugins::load(vm, "file", id, require)?
+        {
+            return Ok(Ok(Target::Loaded(value)));
+        }
+    }
+    Ok(resolved.map(Target::Standard))
 }
 
 /// Whether `specifier` is a dotted Python module name (`asyncio`, `os.path`).
@@ -471,15 +539,14 @@ fn build_resolve_error(
 // `internal:modules` natives for `internal:cjs` and the `bun` namespace
 // ---------------------------------------------------------------------------------------------
 
-/// `resolve(request, fromDir, isRequire)`: the canonical file or builtin name `request`
-/// resolves to from the directory `fromDir`, or `null`; `node:` names that are no builtin
-/// and invalid URLs throw their `ResolveMessage`.
+/// The filesystem resolver used by bun:test (including import versus require package
+/// conditions). Mocks ask for a resolved identity; they must never execute a plugin.
 pub(super) fn native_resolve(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let (Some(request), Some(dir)) = (Gc::<Str>::exact(super::arg(args, 0)), Gc::<Str>::exact(super::arg(args, 1))) else {
+    let (Some(request), Some(dir)) = (Gc::<Str>::exact(args[0]), Gc::<Str>::exact(args[1])) else {
         return Err(super::type_error(rt, "resolve() needs a request and a directory"));
     };
-    let request = rust_text(request);
-    let dir = resolve::absolute(&rust_text(dir));
+    let request = super::borrowed_rust_text(&request);
+    let dir = resolve::absolute(&super::borrowed_rust_text(&dir));
     let kind = if super::arg(args, 2) == Value::TRUE { Kind::Require } else { Kind::Import };
     match resolve::resolve(&request, &dir, kind) {
         Ok(Resolved::File(path)) => new_str(rt, &path),
@@ -491,6 +558,28 @@ pub(super) fn native_resolve(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
             let error_kind = if kind == Kind::Require { ErrorKind::Require } else { ErrorKind::Import };
             Err(resolve_error(vm_of(rt), &request, &dir, error_kind, &failure))
         }
+    }
+}
+
+/// `resolveRequire(request, referrer, load)`: the canonical ID or `null` when not found.
+/// For a `require` a plugin can instead return `[exports]`, even for an `undefined` export.
+pub(super) fn native_resolve_require(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (Some(request), Some(from)) = (Gc::<Str>::exact(args[0]), Gc::<Str>::exact(args[1])) else {
+        return Err(super::type_error(rt, "resolve() needs a request and a referrer"));
+    };
+    let request = super::borrowed_rust_text(&request);
+    let from = super::borrowed_rust_text(&from);
+    let load = args[2] == Value::TRUE;
+    let mode = if load { Request::Require } else { Request::ResolveRequire };
+    match route(vm_of(rt), &request, &from, mode)? {
+        Ok(Target::Loaded(value)) => list::from_slice(rt, &[value]),
+        Ok(Target::Id(id) | Target::Standard(Resolved::File(id))) => new_str(rt, &id),
+        Ok(Target::Standard(Resolved::Python(dotted))) => new_str(rt, &format!("py:{dotted}")),
+        Ok(Target::Standard(_)) if !load => Ok(args[0]),
+        Ok(Target::Standard(Resolved::Builtin(builtin))) => new_str(rt, builtin),
+        Ok(Target::Standard(Resolved::Internal(id))) => new_str(rt, &id),
+        Err(Failure::ModuleNotFound | Failure::PackageNotFound(_)) => Ok(Value::NONE),
+        Err(failure) => Err(resolve_error(vm_of(rt), &request, &from, ErrorKind::Require, &failure)),
     }
 }
 

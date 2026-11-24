@@ -345,10 +345,23 @@ pub fn compile_module(
     filename: &str,
     jsx: &JsxOptions,
 ) -> Result<compiler::CodeUnit, CompileError> {
+    compile_module_with_dialect(source, filename, Dialect::of_filename(filename), parses_jsx(filename).then_some(jsx))
+}
+
+/// Compiles an in-memory module under its actual module ID, with the syntax selected by its
+/// loader rather than inferred from that ID (which need not be a filesystem path).
+///
+/// # Errors
+/// A rejected program.
+pub fn compile_module_with_dialect(
+    source: &str,
+    filename: &str,
+    dialect: Dialect,
+    jsx: Option<&JsxOptions>,
+) -> Result<compiler::CodeUnit, CompileError> {
     let mode = Mode::Module;
-    let jsx = parses_jsx(filename).then_some(jsx);
     let arena = ParseScratch::new();
-    let program = parser::parse_with_jsx(source, &arena, mode, Dialect::of_filename(filename), jsx)?;
+    let program = parser::parse_with_jsx(source, &arena, mode, dialect, jsx)?;
     let table = scope::analyze(&program, mode)?;
     let commonjs = is_commonjs(&program, &table, filename)?;
     verified(codegen::compile_analyzed(&program, &table, source, filename, commonjs)?)

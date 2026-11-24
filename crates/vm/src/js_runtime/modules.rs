@@ -210,6 +210,22 @@ fn new_record(rt: &mut Rt, env: Value, file: Value) -> PyResult<Value> {
     })
 }
 
+/// Finish a previously published plugin namespace. Keep the namespace's internal record
+/// outside its public bindings: even an object export called `__jsmodule__` is legal.
+pub(super) fn finish_synthetic(rt: &mut Rt, record: Value, keys: &[Value]) -> PyResult<()> {
+    add_synthetic_keys(rt, namespace_data(&record).expect("synthetic namespace"), keys)
+}
+
+fn add_synthetic_keys(rt: &mut Rt, data: &NamespaceData, keys: &[Value]) -> PyResult<()> {
+    let exports = Gc::<Dict>::exact(data.exports.get()).expect("export table");
+    for &key in keys {
+        dict::setitem(rt, exports, key, key)?;
+    }
+    // A cycle could already have enumerated the partial record.
+    data.names.set(Value::NONE);
+    Ok(())
+}
+
 /// The record of the module whose globals are `globals`, if it has one.
 fn record_of_globals(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<Option<Value>> {
     let key = name(rt, RECORD_KEY)?;
@@ -349,7 +365,7 @@ pub(super) fn prologue(vm: &mut VmThread, meta: Value) -> PyResult<Value> {
         set(rt, record, &data.linked, linked.value(rt));
         let file = data.file.get();
         let file_text = Gc::<Str>::exact(file).map(rust_text).unwrap_or_default();
-        if file_text.starts_with('/') {
+        if file_text.starts_with('/') || super::plugins::is_virtual(vm_of(rt), file) {
             let dirname = new_str(rt, super::resolve::dirname(&file_text))?;
             for (key, value) in [("__filename", file), ("__dirname", dirname)] {
                 let key = name(rt, key)?;
@@ -484,10 +500,7 @@ pub(crate) fn synthetic(rt: &mut Rt, env: Gc<Dict>, file: &str, keys: &[Value]) 
     rooted(rt, 1, |rt, roots| {
         roots.set(0, record);
         let data = namespace_data(&record).expect("a record");
-        let exports = Gc::<Dict>::exact(data.exports.get()).expect("export table");
-        for &key in keys {
-            dict::setitem(rt, exports, key, key)?;
-        }
+        add_synthetic_keys(rt, data, keys)?;
         let record_key = name(rt, RECORD_KEY)?;
         dict::setitem(rt, env, record_key, record)?;
         Ok(roots[0])
@@ -820,7 +833,7 @@ fn module_require(rt: &mut Rt, namespace: Value) -> PyResult<Value> {
     }
     let vm = vm_of(rt);
     let cjs = super::library::load(vm, "internal:cjs")?;
-    let create = export_of(&mut vm.rt, cjs, "createRequire")?;
+    let create = export_of(&mut vm.rt, cjs, "requireFromModule")?;
     let file = data.file.get();
     let require = call_this(&mut vm.rt, create, Value::UNDEFINED, &[file])?;
     set(&vm.rt, namespace, &data.require, require);

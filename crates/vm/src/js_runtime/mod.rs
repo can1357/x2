@@ -50,6 +50,7 @@ pub(crate) mod lazy_globals;
 mod library;
 mod math_number;
 mod loader;
+mod plugins;
 mod mock_module;
 pub(crate) mod modules;
 pub mod napi_api;

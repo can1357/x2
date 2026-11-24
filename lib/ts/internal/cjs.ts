@@ -6,7 +6,8 @@
 // A CommonJS file's code binds its wrapper names itself: its prologue calls `wrapperArgs`
 // (crates/vm/src/js_runtime/commonjs.rs). Everything else reaches the VM through the
 // `internal:modules` natives. Requests resolve through the VM's shared resolver
-// (`resolve(request, fromDir, true)`, crates/vm/src/js_runtime/resolve.rs: builtins and Bun's
+// (`resolveRequire(request, referrer, load)`, crates/vm/src/js_runtime/loader.rs: runtime plugin
+// hooks, then crates/vm/src/js_runtime/resolve.rs for builtins and Bun's
 // npm aliases, `py:` names, `tsconfig.json` `paths`/`baseUrl`, files, `node_modules` and
 // package `exports`/`imports` under the `require` conditions). A file loads as its Bun
 // loader (`loader(filename)`) says: `run(filename)` runs a CommonJS file, whose prologue
@@ -70,12 +71,10 @@ function nodeModulePaths(from: string): string[] {
 	return paths;
 }
 
-/** What the shared resolver makes of a `require` of `request` from `parent`: a canonical
- * file, a builtin or library module name (`node:util` for `sys`), or `py:<name>`. A request
- * that does not resolve throws Bun's `ResolveMessage`. */
-function resolveRequest(request: string, parent: Module | null | undefined): string {
-	const parentDir = parent?.filename ? os.path.dirname(parent.filename) : os.path.abspath(".");
-	const found: string | null = natives.resolve(request, parentDir, true);
+/** Resolve from the importing module; a loading request can also return `[exports]` when
+ * supplied by a runtime plugin. `require.resolve` never runs a loader. */
+function resolveRequest(request: string, parent: Module | null | undefined, load: boolean): string | [Dynamic] {
+	const found: string | [Dynamic] | null = natives.resolveRequire(request, parent?.filename ?? "", load);
 	if (found === null) throw notFound(request, parent);
 	return found;
 }
@@ -209,7 +208,8 @@ export class Module {
 	static _load(request: string, parent?: Module | null): Dynamic {
 		const mocked = moduleMocks?.load(request, parent?.filename ?? undefined);
 		if (mocked !== undefined) return mocked;
-		const found = resolveRequest(request, parent);
+		const found = resolveRequest(request, parent, true);
+		if (typeof found !== "string") return found[0];
 		if (found.startsWith("/")) return loadFile(found, parent);
 		// `require("bun")` is the `Bun` global, as `import … from "bun"` is.
 		if (found === "bun") return (globalThis as Dynamic).Bun;
@@ -221,8 +221,8 @@ export class Module {
 	static _resolveFilename(request: string, parent?: Module | null): string {
 		const mocked = moduleMocks?.resolve(request, parent?.filename ?? undefined);
 		if (mocked !== undefined) return mocked;
-		const found = resolveRequest(request, parent);
-		return found.startsWith("/") || found.startsWith("py:") ? found : request;
+		const found = resolveRequest(request, parent, false);
+		return typeof found === "string" ? found : found[0];
 	}
 
 	static _nodeModulePaths(from: string): string[] {
@@ -240,16 +240,38 @@ export class Module {
 				TypeError,
 			);
 		}
-		const module = new Module(path, null);
-		module.filename = path;
-		module.paths = nodeModulePaths(path.endsWith("/") ? path : os.path.dirname(path));
-		return makeRequire(module);
+		return requireFromModule(path);
 	}
 }
 
 (Module as Dynamic).Module = Module;
 
 export const createRequire = Module.createRequire;
+
+/** Internal entry for import.meta.require: the VM has already validated the module ID,
+ * which can name a plugin namespace rather than a path. */
+export function requireFromModule(path: string): Dynamic {
+	const module = new Module(path, null);
+	module.filename = path;
+	module.paths = nodeModulePaths(path.endsWith("/") ? path : os.path.dirname(path));
+	return makeRequire(module);
+}
+
+/** Run plugin-generated CommonJS with the ordinary wrapper bindings. The native plugin
+ * registry owns this module's cache, including its partially initialized exports. */
+export function runPluginCommonJS(id: string, run: (module: Module) => void): void {
+	const module = new Module(id, null);
+	module.filename = id;
+	module.paths = nodeModulePaths(module.path);
+	const previous = pending;
+	pending = module;
+	try {
+		run(module);
+		module.loaded = true;
+	} finally {
+		pending = previous;
+	}
+}
 
 /**
  * The wrapper bindings of the CommonJS file `filename` whose code is starting:

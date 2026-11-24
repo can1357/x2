@@ -897,7 +897,7 @@ fn python_async_iterator(rt: &Rt, value: Value) -> bool {
 /// `awaited.then(on_fulfilled, on_rejected)` through the original `Promise.prototype.then`,
 /// the handlers being native functions bound to `bound`; a missing `on_rejected` passes a
 /// rejection through.
-fn then_native(
+pub(super) fn then_native(
     vm: &mut VmThread,
     awaited: Value,
     on_fulfilled: &'static MethodDef,
