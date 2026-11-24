@@ -1094,8 +1094,8 @@ fn meta_resolution(rt: &mut Rt, namespace: Value, args: &[Value], url: bool) -> 
         None => file_text(namespace),
     };
     let referrer = referrer.strip_prefix("file://").map_or_else(|| referrer.clone(), str::to_owned);
-    let dir = super::resolve::dirname(&super::resolve::absolute(&referrer)).to_owned();
-    let resolved = super::resolve::resolve(&specifier, &dir, super::resolve::Kind::Import);
+    let dir = || super::resolve::dirname(&super::resolve::absolute(&referrer)).to_owned();
+    let resolved = super::resolve::resolve(&specifier, dir, super::resolve::Kind::Import);
     let text = match resolved {
         Ok(super::resolve::Resolved::File(path)) if url => file_url(&path),
         Ok(super::resolve::Resolved::File(path)) => path,
@@ -1105,7 +1105,7 @@ fn meta_resolution(rt: &mut Rt, namespace: Value, args: &[Value], url: bool) -> 
         Err(super::resolve::Failure::ModuleNotFound)
             if url && (super::resolve::is_relative(&specifier) || specifier.starts_with('/')) =>
         {
-            file_url(&super::resolve::normalize(&format!("{dir}/{specifier}")))
+            file_url(&super::resolve::normalize(&format!("{}/{specifier}", dir())))
         }
         Err(failure) => {
             return Err(super::loader::resolve_error(

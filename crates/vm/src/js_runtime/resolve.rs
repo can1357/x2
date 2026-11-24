@@ -341,11 +341,14 @@ fn is_package_override(name: &str) -> bool {
     !name.starts_with("node:") && !name.starts_with("bun") && !name.starts_with("internal")
 }
 
-/// Resolves `specifier` from the directory `dir` (absolute) for a request of `kind`.
+/// Resolves `specifier` for a request of `kind` from the absolute directory `dir` returns.
+/// `dir` runs only for specifiers resolved against a directory (paths, relative, `#` and
+/// bare ones): builtin, `internal:`, `py:` and URL specifiers skip it, so they never pay for
+/// a working-directory lookup (`getcwd`, an open, `fcntl` and close on macOS).
 ///
 /// # Errors
 /// The [`Failure`] that makes the specifier unresolvable.
-pub(crate) fn resolve(specifier: &str, dir: &str, kind: Kind) -> Result<Resolved, Failure> {
+pub(crate) fn resolve(specifier: &str, dir: impl FnOnce() -> String, kind: Kind) -> Result<Resolved, Failure> {
     if let Some(name) = specifier.strip_prefix("py:") {
         return Ok(Resolved::Python(name.to_owned()));
     }
@@ -369,6 +372,8 @@ pub(crate) fn resolve(specifier: &str, dir: &str, kind: Kind) -> Result<Resolved
             .map(Resolved::File)
             .ok_or(Failure::ModuleNotFound);
     }
+    let dir = dir();
+    let dir = dir.as_str();
     if specifier.starts_with('/') {
         if let Some(found) = super::tsconfig::resolve_in(dir, specifier, tsconfig_kind(kind)) {
             return Ok(Resolved::File(found));

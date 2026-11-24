@@ -101,10 +101,9 @@ fn route(
     from: &str,
     request: Request,
 ) -> PyResult<Result<Target, Failure>> {
-    let dir = referrer_dir(from);
     let kind = if matches!(request, Request::Import) { Kind::Import } else { Kind::Require };
     if !super::plugins::enabled(vm) || specifier.starts_with("internal:") || from.starts_with("internal:") {
-        return Ok(resolve::resolve(specifier, &dir, kind).map(Target::Standard));
+        return Ok(resolve::resolve(specifier, || referrer_dir(from), kind).map(Target::Standard));
     }
 
     let resolution_only = matches!(request, Request::ResolveRequire);
@@ -131,7 +130,7 @@ fn route(
     } else {
         (path, "")
     };
-    let resolved = resolve::resolve(base, &dir, kind);
+    let resolved = resolve::resolve(base, || referrer_dir(from), kind);
     if let Ok(Resolved::File(filename)) = &resolved {
         let path_with_suffix;
         let id = if suffix.is_empty() { filename.as_str() } else {
@@ -548,7 +547,7 @@ pub(super) fn native_resolve(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
     let request = super::borrowed_rust_text(&request);
     let dir = resolve::absolute(&super::borrowed_rust_text(&dir));
     let kind = if super::arg(args, 2) == Value::TRUE { Kind::Require } else { Kind::Import };
-    match resolve::resolve(&request, &dir, kind) {
+    match resolve::resolve(&request, || dir.clone(), kind) {
         Ok(Resolved::File(path)) => new_str(rt, &path),
         Ok(Resolved::Builtin(builtin)) => new_str(rt, builtin),
         Ok(Resolved::Internal(internal)) => new_str(rt, &internal),
@@ -603,7 +602,7 @@ pub(crate) fn native_resolve_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyRe
     let from = from.strip_prefix("file://").map_or_else(|| from.clone(), str::to_owned);
     let absolute = resolve::absolute(&from);
     let dir = if Path::new(&absolute).is_dir() { absolute } else { resolve::dirname(&absolute).to_owned() };
-    match resolve::resolve(&specifier, &dir, Kind::Import) {
+    match resolve::resolve(&specifier, || dir, Kind::Import) {
         Ok(Resolved::File(path)) => new_str(rt, &path),
         Ok(Resolved::Builtin(builtin)) => new_str(rt, builtin),
         Ok(Resolved::Internal(internal)) => new_str(rt, &internal),
