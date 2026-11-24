@@ -6,6 +6,14 @@ show("keys", () => Object.keys(util.default ?? util).sort());
 show("fmt", () => util.format("%s=%d %i %f %j %o %%", "a", 4.5, 4.5, "1.5", { x: 1 }, [1]));
 show("inspect", () => util.inspect({ a: [1, 2, { b: new Map([[1, 2]]) }], s: "x" }));
 show("deq", () => [util.isDeepStrictEqual({ a: [1] }, { a: [1] }), util.isDeepStrictEqual([1], ["1"])]);
+const bytes = (...values: number[]) => new Uint8Array(values).buffer;
+show("deq-runtime", () => [
+	util.isDeepStrictEqual(bytes(1, 2), bytes(1, 2)), util.isDeepStrictEqual(bytes(1, 2), bytes(1, 3)),
+	util.isDeepStrictEqual(new SharedArrayBuffer(1), new ArrayBuffer(1)), util.isDeepStrictEqual(new Number(1), new Number(1)),
+	util.isDeepStrictEqual(new Number(1), new Number(2)), util.isDeepStrictEqual(new String("a"), {}),
+	util.isDeepStrictEqual(new WeakMap(), new WeakMap()), util.isDeepStrictEqual(Promise.resolve(1), Promise.resolve(1)),
+	util.isDeepStrictEqual(new WeakRef({}), new WeakRef({})), util.isDeepStrictEqual([1][Symbol.iterator](), [2][Symbol.iterator]()),
+]);
 show("sen", () => [util.getSystemErrorName(-2), util.getSystemErrorMessage(-13), util.getSystemErrorName(-99999), util.getSystemErrorMap().size, util.getSystemErrorMap().get(-3008)]);
 show("sen-err", () => util.getSystemErrorName(2));
 show("sen-err2", () => util.getSystemErrorName("x" as any));

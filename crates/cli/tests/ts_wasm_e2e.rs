@@ -423,6 +423,37 @@ test("diff", () => {
 }
 
 #[test]
+fn node_deep_equality_takes_the_python_truth_of_equality() {
+    let s = Scratch::new("ts_assert_python");
+    // `Vec == Vec` answers an elementwise mask, as numpy arrays do: true or false for one
+    // element, `ValueError` for more.
+    s.write(
+        "helper.py",
+        "class Mask:\n    __slots__ = ('same',)\n    def __init__(self, same):\n        self.same = same\n\
+         \x20   def __bool__(self):\n        if len(self.same) > 1:\n            raise ValueError('ambiguous')\n\
+         \x20       return all(self.same)\n\n\
+         class Vec:\n    __slots__ = ('items',)\n    def __init__(self, *items):\n        self.items = items\n\
+         \x20   def __eq__(self, other):\n        return Mask([a == b for a, b in zip(self.items, other.items)])\n",
+    );
+    let main = s.write(
+        "main.ts",
+        r#"
+import assert from "node:assert";
+import { isDeepStrictEqual } from "node:util";
+import { Vec } from "./helper.py";
+
+console.log(isDeepStrictEqual(Vec(1), Vec(1)), isDeepStrictEqual(Vec(1), Vec(2)), isDeepStrictEqual({ v: Vec(1) }, { v: Vec(2) }));
+try {
+    assert.deepStrictEqual(Vec(1, 2), Vec(3, 4));
+} catch (error) {
+    console.log(String(error));
+}
+"#,
+    );
+    assert_eq!(run_ok(&[], &main).0, "true false false\nValueError: ambiguous\n");
+}
+
+#[test]
 fn typescript_file_cache_reuses_and_invalidates_the_compiled_source() {
     let scratch = Scratch::new("ts_file_cache");
     let source = scratch.write("entry.ts", "console.log('first');");

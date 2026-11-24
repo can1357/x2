@@ -27,12 +27,25 @@
 // `Object.prototype.toString` tags; here the runtime types are tested directly
 // (Array/Map/Set/RegExp/Error, `Date` and typed arrays once the runtime has them).
 // Prototype identity uses `Object.getPrototypeOf`, which is the class for class
-// instances. Python objects without a JS object model (modules, tuples, bytes, …)
-// compare with Python `==`, and in strict modes must also share their exact type.
+// instances. Python values with no JS object model (`isForeignPython`: modules, tuples,
+// bytes, ndarrays, …) are equal when Python's `bool(a == b)` says so (a numpy array of
+// several elements raises `ValueError`), and in strict modes must also share their exact type.
 // Identity memos are arrays because plain objects are not hashable keys.
 
 import * as builtins from "py:builtins";
 import * as operator from "py:_operator";
+import { isWeakMap, isWeakSet } from "internal:types";
+import { isForeignPython } from "internal:util/inspect";
+import {
+	isAnyArrayBuffer,
+	isBigIntObject,
+	isBooleanObject,
+	isBoxedPrimitive,
+	isNumberObject,
+	isPromise,
+	isStringObject,
+	isSymbolObject,
+} from "node:util/types";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -47,8 +60,6 @@ const kNoIterator = 0;
 const kIsArray = 1;
 const kIsSet = 2;
 const kIsMap = 3;
-
-const ModuleType: Dynamic = builtins.type(builtins);
 
 interface Memos {
 	set: Dynamic[] | undefined;
@@ -75,13 +86,6 @@ function isDate(value: unknown): boolean {
 function isArrayBufferView(value: unknown): boolean {
 	const AB = (globalThis as Dynamic).ArrayBuffer;
 	return typeof AB === "function" && typeof AB.isView === "function" && AB.isView(value);
-}
-
-/** Python objects that have no JS object model: modules and instances without `__dict__`. */
-function isForeignPython(value: Dynamic): boolean {
-	if (Array.isArray(value) || isPlainObject(value) || value instanceof Map || value instanceof Set || value instanceof RegExp) return false;
-	if (isError(value) || isDate(value) || isArrayBufferView(value)) return false;
-	return builtins.isinstance(value, ModuleType) || !builtins.hasattr(value, "__dict__");
 }
 
 /** Own enumerable string keys; TS private fields (`#x`) and dunder attributes of class instances are not properties. */
@@ -122,7 +126,7 @@ function objectComparisonStart(val1: Dynamic, val2: Dynamic, mode: number, memos
 
 	if (isForeignPython(val1) || isForeignPython(val2)) {
 		if (mode !== kLoose && builtins.type(val1) !== builtins.type(val2)) return false;
-		return Boolean(operator.eq(val1, val2));
+		return builtins.bool(operator.eq(val1, val2));
 	}
 
 	if (Array.isArray(val1)) {
@@ -139,18 +143,7 @@ function objectComparisonStart(val1: Dynamic, val2: Dynamic, mode: number, memos
 	}
 	if (isArrayBufferView(val1)) {
 		if (!isArrayBufferView(val2) || typedArrayTag(val1) !== typedArrayTag(val2)) return false;
-		if (mode === kPartial && val1.length !== val2.length) {
-			if (val1.length < val2.length) return false;
-			let i = 0;
-			for (let j = 0; j < val2.length; j++) {
-				while (!Object.is(val1[i], val2[j])) {
-					i++;
-					if (i > val1.length - val2.length + j) return false;
-				}
-				i++;
-			}
-			return true;
-		}
+		if (mode === kPartial && val1.length !== val2.length) return isPartialSequence(val1, val2);
 		return areSimilarTypedArrays(val1, val2, mode === kLoose);
 	}
 	if (isDate(val1)) {
@@ -160,7 +153,19 @@ function objectComparisonStart(val1: Dynamic, val2: Dynamic, mode: number, memos
 		if (time1 !== time2 && (time1 === time1 || time2 === time2)) return false;
 	} else if (val1 instanceof RegExp) {
 		if (!(val2 instanceof RegExp) || val1.source !== val2.source || val1.flags !== val2.flags) return false;
-	} else if (Array.isArray(val2) || val2 instanceof Set || val2 instanceof Map || isDate(val2) || val2 instanceof RegExp || isArrayBufferView(val2)) {
+	} else if (isAnyArrayBuffer(val1)) {
+		if (!isAnyArrayBuffer(val2) || val1[Symbol.toStringTag] !== val2[Symbol.toStringTag]) return false;
+		const bytes1 = new Uint8Array(val1);
+		const bytes2 = new Uint8Array(val2);
+		if (mode !== kPartial || val1.byteLength === val2.byteLength) {
+			if (!areSimilarTypedArrays(bytes1, bytes2, false)) return false;
+		} else if (!isPartialSequence(bytes1, bytes2)) {
+			return false;
+		}
+	} else if (
+		Array.isArray(val2) || val2 instanceof Set || val2 instanceof Map || isDate(val2) || val2 instanceof RegExp ||
+		isArrayBufferView(val2) || isAnyArrayBuffer(val2)
+	) {
 		return false;
 	} else if (isError(val1)) {
 		if (!isError(val2)) return false;
@@ -170,10 +175,36 @@ function objectComparisonStart(val1: Dynamic, val2: Dynamic, mode: number, memos
 		}
 		const hasOwnVal2Cause = Object.hasOwn(val2, "cause");
 		if (hasOwnVal2Cause !== Object.hasOwn(val1, "cause") && (mode !== kPartial || hasOwnVal2Cause)) return false;
-	} else if (isError(val2)) {
+	} else if (isBoxedPrimitive(val1)) {
+		if (!isEqualBoxedPrimitive(val1, val2)) return false;
+	} else if (isBoxedPrimitive(val2) || isError(val2) || isWeakMap(val1) || isWeakSet(val1) || isPromise(val1)) {
+		// Weak collections and promises have no comparable contents: only the identical one is equal.
 		return false;
 	}
 	return keyCheck(val1, val2, mode, memos, kNoIterator);
+}
+
+/** Whether the elements of `b` occur in `a` in order (partial mode's typed arrays and buffers). */
+function isPartialSequence(a: Dynamic, b: Dynamic): boolean {
+	if (a.length < b.length) return false;
+	let i = 0;
+	for (let j = 0; j < b.length; j++) {
+		while (!Object.is(a[i], b[j])) {
+			i++;
+			if (i > a.length - b.length + j) return false;
+		}
+		i++;
+	}
+	return true;
+}
+
+/** Boxed primitives of the same kind holding the same value. */
+function isEqualBoxedPrimitive(val1: Dynamic, val2: Dynamic): boolean {
+	if (isNumberObject(val1)) return isNumberObject(val2) && Object.is(Number.prototype.valueOf.call(val1), Number.prototype.valueOf.call(val2));
+	if (isStringObject(val1)) return isStringObject(val2) && String.prototype.valueOf.call(val1) === String.prototype.valueOf.call(val2);
+	if (isBooleanObject(val1)) return isBooleanObject(val2) && Boolean.prototype.valueOf.call(val1) === Boolean.prototype.valueOf.call(val2);
+	if (isBigIntObject(val1)) return isBigIntObject(val2) && BigInt.prototype.valueOf.call(val1) === BigInt.prototype.valueOf.call(val2);
+	return isSymbolObject(val2) && Symbol.prototype.valueOf.call(val1) === Symbol.prototype.valueOf.call(val2);
 }
 
 function keyCheck(val1: Dynamic, val2: Dynamic, mode: number, memos: Memos | undefined, iterationType: number, arrayKeys2?: string[]): boolean {
