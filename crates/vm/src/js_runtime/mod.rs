@@ -76,6 +76,8 @@ mod spawn_native;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod color;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod wyhash;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod worker;
 mod trace_leaf;
 mod resolve;

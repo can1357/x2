@@ -310,6 +310,10 @@ through `Bun.semver` and the named `bun` export. Configuration readers also have
 `YAML` and `TOML`. TOML date/time values use Python's date/time types, not JS Temporal.
 These exports do not mark the `bun` namespace complete.
 
+`Bun.hash` and `Bun.hash.wyhash` share a seeded native Wyhash implementation with the
+test runner. The offline package cache uses a different, older Wyhash algorithm; the two
+are not interchangeable.
+
 Milestones e and f depend on P7's socket reactor; g is a bundler implementation and the single
 largest work item in this roadmap.
 

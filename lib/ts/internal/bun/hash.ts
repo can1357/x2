@@ -1,71 +1,9 @@
 // Bun’s non-cryptographic content hashes. All multibyte words are little-endian.
 import * as binascii from "py:binascii";
+import { wyhash as nativeWyhash } from "internal:runtime";
 import { blobBytesSync, blobInternal } from "internal:blob";
 
 const MASK = 0xffffffffffffffffn;
-const SECRET = [0xa0761d6478bd642fn, 0xe7037ed1a0b428dbn, 0x8ebc6af09c88c6e3n, 0x589965cc75374cc3n];
-
-function mum(a: bigint, b: bigint): [bigint, bigint] {
-    const x = a * b;
-    return [x & MASK, x >> 64n];
-}
-
-function mix(a: bigint, b: bigint): bigint {
-    const [lo, hi] = mum(a, b);
-    return lo ^ hi;
-}
-
-function read(bytes: Uint8Array, offset: number, width: number): bigint {
-    let value = 0n;
-    for (let i = width - 1; i >= 0; i--) value = (value << 8n) | BigInt(bytes[offset + i]);
-    return value;
-}
-
-/** Bun's final4 wyhash for runtime hashes and the test runner's file seed. */
-export function wyhashBytes(bytes: Uint8Array, seed = 0n): bigint {
-    const s0 = seed ^ mix(seed ^ SECRET[0], SECRET[1]);
-    const state = [s0, s0, s0];
-    let a: bigint;
-    let b: bigint;
-    const length = bytes.length;
-    if (length <= 16) {
-        if (length >= 4) {
-            const end = length - 4;
-            const quarter = (length >> 3) << 2;
-            a = (read(bytes, 0, 4) << 32n) | read(bytes, quarter, 4);
-            b = (read(bytes, end, 4) << 32n) | read(bytes, end - quarter, 4);
-        } else if (length > 0) {
-            a = (BigInt(bytes[0]) << 16n) | (BigInt(bytes[length >> 1]) << 8n) | BigInt(bytes[length - 1]);
-            b = 0n;
-        } else {
-            a = 0n;
-            b = 0n;
-        }
-    } else {
-        let i = 0;
-        if (length >= 48) {
-            while (i < length - 48) {
-                state[0] = mix(read(bytes, i, 8) ^ SECRET[1], read(bytes, i + 8, 8) ^ state[0]);
-                state[1] = mix(read(bytes, i + 16, 8) ^ SECRET[2], read(bytes, i + 24, 8) ^ state[1]);
-                state[2] = mix(read(bytes, i + 32, 8) ^ SECRET[3], read(bytes, i + 40, 8) ^ state[2]);
-                i += 48;
-            }
-            state[0] ^= state[1] ^ state[2];
-        }
-        // `final1(input, i)`: 16-byte rounds over the rest, then the last 16 bytes.
-        let j = i;
-        while (j + 16 < length) {
-            state[0] = mix(read(bytes, j, 8) ^ SECRET[1], read(bytes, j + 8, 8) ^ state[0]);
-            j += 16;
-        }
-        a = read(bytes, length - 16, 8);
-        b = read(bytes, length - 8, 8);
-    }
-    a ^= SECRET[1];
-    b ^= state[0];
-    [a, b] = mum(a, b);
-    return mix(a ^ SECRET[0] ^ BigInt(length), b ^ SECRET[1]);
-}
 
 function bytesOf(input: unknown): Uint8Array {
     if (input == null) throw new TypeError("data must be a string, ArrayBuffer, ArrayBufferView or Blob");
@@ -88,7 +26,7 @@ function seed64(value: unknown): bigint {
 }
 
 function wyhash(input: unknown, seed: unknown = 0): bigint {
-    return wyhashBytes(bytesOf(input), seed64(seed));
+    return nativeWyhash(typeof input === "string" ? input : bytesOf(input), seed64(seed));
 }
 
 const P1 = 0x9e3779b185ebca87n, P2 = 0xc2b2ae3d27d4eb4fn, P3 = 0x165667b19e3779f9n;

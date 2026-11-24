@@ -197,7 +197,7 @@ fn scalars(text: Gc<Str>) -> impl Iterator<Item = (char, usize)> {
 }
 
 /// The UTF-8 encoding of a JS string.
-fn utf8_of(rt: &mut Rt, text: Gc<Str>) -> PyResult<Vec<u8>> {
+pub(in crate::js_runtime) fn utf8_of(rt: &mut Rt, text: Gc<Str>) -> PyResult<Vec<u8>> {
     let mut out = Vec::new();
     match string::utf8_into(text, &mut out) {
         Some(Ok(())) => Ok(out),

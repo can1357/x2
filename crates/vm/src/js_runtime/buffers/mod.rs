@@ -46,6 +46,8 @@ mod tests;
 mod typed_array;
 
 pub(super) use codecs::{base64_encode, forgiving_base64_decode};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) use codecs::utf8_of;
 
 
 use core::alloc::Layout;

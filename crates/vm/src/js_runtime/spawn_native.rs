@@ -1415,6 +1415,7 @@ static SET_JIT_DEFERRAL_SIG: NativeSig = value_sig(set_jit_deferral_entry as *co
 
 static RUNTIME_FUNCTIONS: &[MethodDef] = &[
     super::color::METHOD,
+    super::wyhash::METHOD,
     positional("gc", 1, gc),
     positional("heapSize", 0, heap_size_native).with_sig(&HEAP_SIZE_SIG),
     positional("sleepSync", 1, sleep_sync).with_sig(&SLEEP_SYNC_SIG),
