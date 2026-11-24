@@ -151,9 +151,27 @@ and memory rule that reads `int` operands stays sound without change.
      an entry as `SlotValue { big: true, bits: raw }`.
    - **`CALLG` snapshots never hold an `i64`** (verifier): box first with `box_wide`, since the
      step writes the frame back as `Value`s.
-3. **`val` for ints beyond 64 bits**: the existing helper `num_binary(th, op, a, b) -> val`
+3. **`val` fallback for ints beyond 64 bits**: the helper `num_arith(th, a, b, op) -> val`
    (`ALLOC RAISE`) on boxed operands. `UNBOX int` (guarded) narrows back when an immediate is
    needed. `UNBOX` of a constant big int folds to a failing guard, never to garbage.
+
+**Inline heap integers.** A guarded `bigint` with `hdr.aux == 0` contains a signed i128
+in `int.low` and `int.high`. Exact integer comparisons can read the words without changing
+the source slot or its identity. Signed-word compares guard that each high word is the sign
+of its low word. General inline compares use the signed high words, breaking ties with an
+unsigned low-word comparison.
+
+The recorder also computes checked two-word sums/differences, bitwise results and products
+of signed or unsigned machine words. A logical right shift of a nonnegative machine word
+guards the high word and the count. Each result is either a guarded immediate or a fresh
+`NEWBIGINT bigint` with raw stores (forwardable to subsequent consumers, sinkable at exits).
+The guards keep every immediate-range integer in its canonical representation. A positive
+unsigned product beyond i128::MAX has the same low/high payload bytes as the unsigned 128-bit
+product but `hdr.aux = 2`, the two-limb positive magnitude form. No other magnitude or
+external representation may be manufactured by the trace. A mask of `2**64-1` may use the
+low word of either representation (`aux & !2 == 0`); it cannot read a negative magnitude
+or an owned external integer this way. Exits restore the exact producer, including the high
+word and representation, even when only the low word matters to the trace.
 
 Exact integer powers and true division of wide integers also use `num_arith`. In particular,
 true division rounds the exact ratio, not the quotient of two independently rounded operands.
@@ -287,7 +305,7 @@ set), **M** guard bit mandatory.
 | 88 | `NEWDICT` | ref | lit | A M | dict | exact dict from op2 ordered constant-string key/value pairs in the op1 argument chain; sinkable |
 | 89 | `NEWMETHOD` | ref | ref | A M | obj | exact Python method binding function constant op1 to receiver op2; exits can materialise the wrapper and restore its receiver |
 | 90 | `NEWCOMPACTDICT` | ref | lit | A M | dict | Exact dict with op2 inline values and a frozen key template in op1. Allocation and stores may sink; exits rebuild a fresh dict with the original keys and latest values. |
-| 91 | `NEWBIGINT` | ref | — | A M | obj | Zero-valued inline integer of type op1 (`KOBJ`); `int.low` and `int.high` stores set its value. May sink with its stores. |
+| 91 | `NEWBIGINT` | ref | — | A M | obj, bigint | Zero-valued inline integer of type op1 (`KOBJ`): JS primitive (`obj`) or exact Python heap int (`bigint`). `int.low`, `int.high` and, for unsigned Python products, `hdr.aux` stores set its value (§2.1). May sink with its stores. |
 | 93 | `PROF` | lit | — | S | nil | with `POLL_CPU_PROFILE` pending (`--cpu-prof`), samples the frames of site op1 (`IrBuf::sample_sites`: the inlined frames, then the loop frame's word) and goes on in the trace. Recorded only while the sampler runs, at a frame change (`cpu_profile::frame_change`: an inlined `ENTER` charges its caller; a return, `YIELD` and `ITER_NEXT_GEN` the running frame). The backends test the bit and call `trace::sample`, saving the call-clobbered registers live there; a loop with one keeps its invariants out of them, as for `OBAR`/`ABAR`. |
 | 94 | `CLZ` | ref | lit | N | i64 | count leading zero bits in the low op2 bits of an `i64` (op2 = 32 or 64); all zero yields op2 |
 | 95 | `CTZ` | ref | lit | N | i64 | count trailing zero bits over the same width, including the same result for zero |

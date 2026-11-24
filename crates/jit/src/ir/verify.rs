@@ -922,8 +922,8 @@ impl Checker<'_> {
             }
             IrOp::NEWBIGINT => {
                 ensure(
-                    t == IrType::OBJ && self.buf.op(ins.ref1()) == IrOp::KOBJ,
-                    || "NEWBIGINT is obj of a KOBJ type".to_owned(),
+                    matches!(t, IrType::OBJ | IrType::BIGINT) && self.buf.op(ins.ref1()) == IrOp::KOBJ,
+                    || "NEWBIGINT needs a heap integer type and a KOBJ class".to_owned(),
                 )?;
                 self.check_alloc_snapshot(r)
             }

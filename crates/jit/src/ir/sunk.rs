@@ -156,7 +156,7 @@ pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
         }
         (IrOp::NEWOBJ, SunkTarget::Inline(_) | SunkTarget::Field(_)) => true,
         (IrOp::NEWBIGINT, SunkTarget::Field(field)) => {
-            matches!(field, Field::IntLow | Field::IntHigh)
+            matches!(field, Field::IntLow | Field::IntHigh | Field::HdrAux)
         }
         (IrOp::NEWITER, SunkTarget::Field(field)) => {
             if alloc.op2 == crate::ir::ops::NEWITER_RANGE {

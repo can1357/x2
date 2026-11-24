@@ -272,10 +272,10 @@ fields! {
     77 BackingData "backing.data" 0 Ptr false,
     /// The visible byte length of a `BackingCell` (0 once detached).
     78 BackingByteLen "backing.byte_len" 8 U64 false,
-    /// The low word of a heap integer's inline `i128` payload (header `aux` 0). Written only
+    /// The low word of a heap integer's inline `i128` or two-limb magnitude. Written only
     /// right after its `NEWBIGINT`.
     79 IntLow "int.low" 16 U64 false,
-    /// The high word of a heap integer's inline `i128` payload (header `aux` 0). Written only
+    /// The high word of a heap integer's inline `i128` or two-limb magnitude. Written only
     /// right after its `NEWBIGINT`.
     80 IntHigh "int.high" 24 U64 false,
     /// Frozen key template of a compact dict. Shape transitions replace the owner.

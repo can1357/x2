@@ -35,7 +35,7 @@ use vm::dunder::Operator;
 
 use crate::helpers;
 use crate::ir::ops::{FPM_SQRT, conv_mode};
-use crate::ir::{IrOp, IrRef, IrType};
+use crate::ir::{Field, IrOp, IrRef, IrType};
 use crate::record::calls::{self, OperandRef};
 use crate::record::{Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, generic};
 
@@ -269,6 +269,307 @@ fn operand(rec: &mut Recorder, constant: Option<Value>, slot: usize) -> RecResul
     }
 }
 
+type IntOperand = (Option<Value>, usize);
+
+/// Preserve the load/unbox pair that forms an accumulator's i64 PHI. Other boxed
+/// operands need neither a helper call nor a change to the original slot's identity.
+fn signed_operand(rec: &mut Recorder, arg: IntOperand, dst: usize, wide: bool) -> RecResult<IrRef> {
+    let (constant, slot) = arg;
+    if !wide || constant.is_some() || rec.holds_wide(slot) || !rec.value(slot).is_bigint() {
+        return operand(rec, constant, slot);
+    }
+    if dst == slot {
+        let boxed = rec.get_val(slot)?;
+        return access::as_wide(rec, boxed);
+    }
+    let n = inline_value(rec.value(slot)).ok_or(Abort("non-inline signed operand"))?;
+    let [low, high] = words(rec, arg, n)?;
+    let expected = sign(rec, low)?;
+    rec.guard(IrOp::EQ, high, expected)?;
+    Ok(low)
+}
+
+fn observed(rec: &Recorder, (constant, slot): IntOperand) -> Value {
+    constant.unwrap_or_else(|| rec.value(slot))
+}
+
+/// Only the dedicated Python tags prove there is no subclass dispatch.
+fn inline_value(v: Value) -> Option<i128> {
+    if v.is_int() {
+        Some(i128::from(v.as_int()))
+    } else {
+        Gc::<objects::int::BigInt>::exact(v)?.inline()
+    }
+}
+
+fn raw(rec: &mut Recorder, op: IrOp, a: IrRef, b: IrRef) -> RecResult<IrRef> {
+    rec.emit(op, IrType::I64, a.0, b.0)
+}
+
+fn sign(rec: &mut Recorder, w: IrRef) -> RecResult<IrRef> {
+    let n = rec.ki64(63)?;
+    raw(rec, IrOp::BSAR, w, n)
+}
+
+fn field(rec: &mut Recorder, object: IrRef, field: Field, ty: IrType) -> RecResult<IrRef> {
+    rec.emit(IrOp::FLOAD, ty, object.0, field as u16)
+}
+
+/// Both words of an exact i128. Read the original object without replacing its slot:
+/// aliases, identity comparisons and deoptimisation still see the same object.
+fn words(rec: &mut Recorder, arg: IntOperand, n: i128) -> RecResult<[IrRef; 2]> {
+    if arg.0.is_some() {
+        return Ok([rec.ki64(n as i64)?, rec.ki64((n >> 64) as i64)?]);
+    }
+    if rec.holds_wide(arg.1) || rec.value(arg.1).is_int() {
+        let low = operand(rec, None, arg.1)?;
+        let low = access::widen(rec, low)?;
+        return Ok([low, sign(rec, low)?]);
+    }
+    let object = rec.get(arg.1)?;
+    access::inline_int_words(rec, object)
+}
+
+/// Signed i64 compares in trees need just the payload compare once each upper word
+/// has been proved its sign. For larger i128s, compare signed high words first and
+/// unsigned low words only on a tie. `Scratch` uses a signed comparison in both cases.
+pub(super) fn inline_compare(
+    rec: &mut Recorder,
+    (a, b): (IntOperand, IntOperand),
+) -> RecResult<Option<Scratch>> {
+    let (va, vb) = (observed(rec, a), observed(rec, b));
+    if !(va.is_bigint() || vb.is_bigint()
+        || (a.0.is_none() && rec.holds_wide(a.1))
+        || (b.0.is_none() && rec.holds_wide(b.1)))
+    {
+        return Ok(None);
+    }
+    let (Some(na), Some(nb)) = (inline_value(va), inline_value(vb)) else {
+        return Ok(None);
+    };
+    let [al, ah] = words(rec, a, na)?;
+    let [bl, bh] = words(rec, b, nb)?;
+    let (x, y) = if i64::try_from(na).is_ok() && i64::try_from(nb).is_ok() {
+        let sa = sign(rec, al)?;
+        let sb = sign(rec, bl)?;
+        rec.guard(IrOp::EQ, ah, sa)?;
+        rec.guard(IrOp::EQ, bh, sb)?;
+        (al, bl)
+    } else if na >> 64 == nb >> 64 {
+        rec.guard(IrOp::EQ, ah, bh)?;
+        let bias = rec.ki64(i64::MIN)?;
+        (raw(rec, IrOp::BXOR, al, bias)?, raw(rec, IrOp::BXOR, bl, bias)?)
+    } else {
+        rec.guard(IrOp::NE, ah, bh)?;
+        (ah, bh)
+    };
+    Ok(Some(Scratch { x, y, mode: Mode::Numeric { flt: false } }))
+}
+
+/// The low 64 bits under a `& ((1 << 64) - 1)`. `aux == 2` is a positive
+/// two-limb magnitude: its low limb has the same interpretation as an inline i128's
+/// low word. The guard excludes negative magnitudes and the external representation.
+fn masked_low(rec: &mut Recorder, a: IntOperand) -> RecResult<IrRef> {
+    let v = observed(rec, a);
+    if (a.0.is_some() || v.is_int() || rec.holds_wide(a.1))
+        && let Some(n) = inline_value(v)
+    {
+        return Ok(words(rec, a, n)?[0]);
+    }
+    let object = compare_load(rec, a, true)?;
+    let aux = field(rec, object, Field::HdrAux, IrType::U32)?;
+    let except_two = access::k32(rec, !2)?;
+    let other = rec.emit(IrOp::BAND, IrType::U32, aux.0, except_two.0)?;
+    let zero = access::k32(rec, 0)?;
+    rec.guard(IrOp::EQ, other, zero)?;
+    field(rec, object, Field::IntLow, IrType::I64)
+}
+
+/// The carry out of `a+b` (or borrow out of `a-b`), from the three word signs.
+fn carry(rec: &mut Recorder, a: IrRef, b: IrRef, result: IrRef, sub: bool) -> RecResult<IrRef> {
+    // Carry = ((a & b) | ((a | b) & ~sum)) >> 63.
+    // Borrow is the carry from (~a) + b (whose sum is ~difference).
+    let a = if sub { rec.emit(IrOp::BNOT, IrType::I64, a.0, 0)? } else { a };
+    let inverse = if sub { result } else { rec.emit(IrOp::BNOT, IrType::I64, result.0, 0)? };
+    let both = raw(rec, IrOp::BAND, a, b)?;
+    let either = raw(rec, IrOp::BOR, a, b)?;
+    let propagated = raw(rec, IrOp::BAND, either, inverse)?;
+    let carries = raw(rec, IrOp::BOR, both, propagated)?;
+    let count = rec.ki64(63)?;
+    raw(rec, IrOp::BSHR, carries, count)
+}
+
+/// Keep exact integer arithmetic in native words. Each instruction still has a full
+/// Python result at side exits: NEWBIGINT and its initial stores can sink as a group.
+fn inline_binary(
+    rec: &mut Recorder,
+    op: BinOp,
+    a: IntOperand,
+    b: IntOperand,
+) -> RecResult<Option<Scratch>> {
+    let (va, vb) = (observed(rec, a), observed(rec, b));
+    if !(va.is_bigint() || vb.is_bigint()) {
+        return Ok(None);
+    }
+    let (na, nb) = (inline_value(va), inline_value(vb));
+    let mask = Some(i128::from(u64::MAX));
+    let mask_args = if op != BinOp::And {
+        None
+    } else if nb == mask {
+        Some((a, b, va))
+    } else if na == mask {
+        Some((b, a, vb))
+    } else {
+        None
+    };
+    let mut magnitude = None;
+    let [low, high] = if let Some((x, m, v)) = mask_args {
+        if !(v.is_int() || Gc::<objects::int::BigInt>::exact(v)
+            .is_some_and(|obj| matches!(obj.header().aux(), 0 | 2)))
+        {
+            return Ok(None);
+        }
+        let [ml, mh] = words(rec, m, i128::from(u64::MAX))?;
+        let (ones, z) = (rec.ki64(-1)?, rec.ki64(0)?);
+        rec.guard(IrOp::EQ, mh, z)?;
+        rec.guard(IrOp::EQ, ml, ones)?;
+        [masked_low(rec, x)?, z]
+    } else {
+        let (Some(na), Some(nb)) = (na, nb) else { return Ok(None) };
+        let from_new = |rec: &mut Recorder, (c, s): IntOperand| {
+            c.is_none() && rec.peek(s).is_some_and(|r| rec.ir().op(r) == IrOp::NEWBIGINT)
+        };
+        // Keep the existing compact, signed i64 loop-carried arithmetic when sufficient.
+        if let (Ok(x), Ok(y)) = (i64::try_from(na), i64::try_from(nb))
+            && !from_new(rec, a) && !from_new(rec, b)
+        {
+            let stays_signed = match op {
+                BinOp::Add => x.checked_add(y).is_some(),
+                BinOp::Sub => x.checked_sub(y).is_some(),
+                BinOp::Mul => x.checked_mul(y).is_some(),
+                _ => true,
+            };
+            if stays_signed {
+                return Ok(None);
+            }
+        }
+        let word = |n: i128| (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&n);
+        match op {
+            BinOp::Add | BinOp::Sub => {
+                let sub = op == BinOp::Sub;
+                let head = if sub { (na >> 64) - (nb >> 64) } else { (na >> 64) + (nb >> 64) };
+                if i64::try_from(head).is_err()
+                    || (if sub { na.checked_sub(nb) } else { na.checked_add(nb) }).is_none()
+                {
+                    return Ok(None);
+                }
+                let [al, ah] = words(rec, a, na)?;
+                let [bl, bh] = words(rec, b, nb)?;
+                let low = raw(rec, if sub { IrOp::SUB } else { IrOp::ADD }, al, bl)?;
+                let carry = carry(rec, al, bl, low, sub)?;
+                let checked = if sub { IrOp::SUBOV } else { IrOp::ADDOV };
+                let high = rec.emit(checked, IrType::I64.guarded(), ah.0, bh.0)?;
+                [low, rec.emit(checked, IrType::I64.guarded(), high.0, carry.0)?]
+            }
+            BinOp::Mul if word(na) && word(nb) => {
+                let [al, ah] = words(rec, a, na)?;
+                let [bl, bh] = words(rec, b, nb)?;
+                // Each operand is either an unsigned word (high zero) or a signed
+                // word (high == low >> 63). No sign guard on a signed random key.
+                let unsigned = |rec: &mut Recorder, n, arg| n >= 0
+                    && (n > i128::from(i64::MAX) || from_new(rec, arg));
+                let (au, bu) = (unsigned(rec, na, a), unsigned(rec, nb, b));
+                let z = rec.ki64(0)?;
+                let ax = if au { z } else { sign(rec, al)? };
+                let bx = if bu { z } else { sign(rec, bl)? };
+                rec.guard(IrOp::EQ, ah, ax)?;
+                rec.guard(IrOp::EQ, bh, bx)?;
+                let low = raw(rec, IrOp::MUL, al, bl)?;
+                let mut high = raw(rec, IrOp::UMULH, al, bl)?;
+                if !au {
+                    let fix = raw(rec, IrOp::BAND, ax, bl)?;
+                    high = raw(rec, IrOp::SUB, high, fix)?;
+                }
+                if !bu {
+                    let fix = raw(rec, IrOp::BAND, bx, al)?;
+                    high = raw(rec, IrOp::SUB, high, fix)?;
+                }
+                if au && bu {
+                    // Beyond i128::MAX, the exact positive product has the very same
+                    // two payload words but aux=2 rather than zero.
+                    let s = sign(rec, high)?;
+                    let two = rec.ki64(2)?;
+                    let aux = raw(rec, IrOp::BAND, s, two)?;
+                    magnitude = Some(rec.emit(IrOp::CONV, IrType::U32, aux.0,
+                        conv_mode(IrType::I64, IrType::U32))?);
+                }
+                [low, high]
+            }
+            BinOp::And | BinOp::Or | BinOp::Xor => {
+                let ir = match op { BinOp::And => IrOp::BAND, BinOp::Or => IrOp::BOR, _ => IrOp::BXOR };
+                let [al, ah] = words(rec, a, na)?;
+                let [bl, bh] = words(rec, b, nb)?;
+                [raw(rec, ir, al, bl)?, raw(rec, ir, ah, bh)?]
+            }
+            BinOp::RShift if u64::try_from(na).is_ok() && (0..64).contains(&nb) => {
+                let [al, ah] = words(rec, a, na)?;
+                let [bl, bh] = words(rec, b, nb)?;
+                let z = rec.ki64(0)?;
+                rec.guard(IrOp::EQ, ah, z)?;
+                rec.guard(IrOp::EQ, bh, z)?;
+                let width = rec.ki64(64)?;
+                rec.guard(IrOp::ULT, bl, width)?;
+                [raw(rec, IrOp::BSHR, al, bl)?, z]
+            }
+            _ => return Ok(None),
+        }
+    };
+    Ok(Some(Scratch { x: low, y: high, mode: Mode::IntWords { magnitude } }))
+}
+
+/// Publish the canonical immediate or a fresh (sinkable) integer shell. A low word
+/// alone proves non-immediacy when it is outside the signed 47-bit range, even when
+/// the upper word varies: a discarded product need not inspect its upper half here.
+fn finish_words(
+    rec: &mut Recorder, dst: usize, low: IrRef, high: IrRef, magnitude: Option<IrRef>, result: Value,
+) -> RecResult<()> {
+    let value = if result.is_int() {
+        let extended = sign(rec, low)?;
+        rec.guard(IrOp::EQ, high, extended)?;
+        if let Some(aux) = magnitude {
+            let zero = access::k32(rec, 0)?;
+            rec.guard(IrOp::EQ, aux, zero)?;
+        }
+        access::narrow(rec, low)?
+    } else {
+        if inline_value(result).is_some_and(|n| Value::int(n as i64).is_none()) {
+            let bias = rec.ki64(-Value::INT_MIN)?;
+            let range = rec.ki64(Value::INT_MAX - Value::INT_MIN + 1)?;
+            let biased = raw(rec, IrOp::ADD, low, bias)?;
+            rec.guard(IrOp::UGE, biased, range)?;
+        } else {
+            // Includes a positive full-width u128 product. If its high word equals
+            // the sign of the low word, the low word must itself be non-immediate.
+            let ext = sign(rec, low)?;
+            rec.guard(IrOp::NE, high, ext)?;
+        }
+        let rt = access::runtime(rec);
+        let class = rec.kobj(rt.ty(BuiltinType::Int).value(rt))?;
+        let object = rec.emit(IrOp::NEWBIGINT, IrType::BIGINT.guarded(), class.0, 0)?;
+        for (id, r) in [(Field::IntLow, low), (Field::IntHigh, high)] {
+            let at = rec.emit(IrOp::FREF, IrType::PTR, object.0, id as u16)?;
+            rec.emit(IrOp::FSTORE, IrType::NIL, at.0, r.0)?;
+        }
+        if let Some(aux) = magnitude {
+            let at = rec.emit(IrOp::FREF, IrType::PTR, object.0, Field::HdrAux as u16)?;
+            rec.emit(IrOp::FSTORE, IrType::NIL, at.0, aux.0)?;
+        }
+        object
+    };
+    rec.set(dst, value);
+    Ok(())
+}
+
 /// A Python arithmetic operand paired with a float. A wide int can be rounded once,
 /// directly from its signed payload, exactly as `int::to_f64` does. This conversion is
 /// *not* valid for rich comparisons or for division of two ints.
@@ -451,19 +752,8 @@ fn compare(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 mode: Mode::Identity,
             }
         } else {
-            let wide = |(k, slot): (Option<Value>, usize)| match k {
-                Some(k) => k.is_bigint() && access::wide_loadable(k),
-                None => rec.holds_wide(slot),
-            };
-            let (wx, wy) = (wide(left), wide(right));
-            if (wx || wy) && (wx || vx.is_int()) && (wy || vy.is_int()) {
-                let x = operand(rec, left.0, left.1)?;
-                let y = operand(rec, right.0, right.1)?;
-                Scratch {
-                    x: access::widen(rec, x)?,
-                    y: access::widen(rec, y)?,
-                    mode: Mode::Numeric { flt: false },
-                }
+            if let Some(scratch) = inline_compare(rec, (left, right))? {
+                scratch
             } else if big_numbers(rec, vx, vy) {
                 let x = compare_load(rec, left, false)?;
                 let y = compare_load(rec, right, false)?;
@@ -580,6 +870,11 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             };
             let vx = cx.unwrap_or_else(|| rec.value(sx));
             let vy = cy.unwrap_or_else(|| rec.value(sy));
+            if let Some(words) = inline_binary(rec, binary, (cx, sx), (cy, sy))? {
+                rec.scratch = words;
+                rec.pending = Pending::Arith;
+                return Ok(());
+            }
             let exact_str = |v: Value| Gc::<Str>::exact(v).is_some();
             if binary == BinOp::Add && exact_str(vx) && exact_str(vy) {
                 // Both typed `str` (guarded; the right one inside `str_concat_at`), then the
@@ -676,26 +971,15 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             let wide_operands = !matches!(binary, BinOp::TrueDiv | BinOp::MatMul | BinOp::Pow)
                 && (access::wide_loadable(vx) || (cx.is_none() && rec.holds_wide(sx)))
                 && (access::wide_loadable(vy) || (cy.is_none() && rec.holds_wide(sy)));
-            if wide_operands {
-                if cx.is_none() && !rec.holds_wide(sx) && vx.is_bigint() {
-                    access::load_wide(rec, sx)?;
-                }
-                if cy.is_none() && !rec.holds_wide(sy) && vy.is_bigint() {
-                    access::load_wide(rec, sy)?;
-                }
-            }
-            // A big-int constant within 64 bits is a `KI64` (`operand`) beside another int.
-            let wide_constant =
-                |c: Option<Value>| wide_operands && c.is_some_and(|v: Value| v.is_bigint());
             let ints = !vx.is_float() && !vy.is_float();
             let rt = access::runtime(rec);
             // An operand held as a wide int (`i64`) is a number of the int kind whatever its
             // size: it reaches `binary` typed.
             let wide_x = (cx.is_none() && rec.holds_wide(sx))
-                || wide_constant(cx)
+                || (wide_operands && vx.is_bigint())
                 || (vy.is_float() && vx.is_bigint() && access::wide_loadable(vx));
             let wide_y = (cy.is_none() && rec.holds_wide(sy))
-                || wide_constant(cy)
+                || (wide_operands && vy.is_bigint())
                 || (vx.is_float() && vy.is_bigint() && access::wide_loadable(vy));
             let big = |v: Value| !v.is_int() && rt.is_exact(v, BuiltinType::Int);
             let integral = |v: Value| v.is_int() || v.is_bool() || big(v);
@@ -742,12 +1026,12 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             let x = if vy.is_float() && wide_x {
                 float_peer(rec, cx, sx)?
             } else {
-                operand(rec, cx, sx)?
+                signed_operand(rec, (cx, sx), insn.a, wide_operands)?
             };
             let mut y = if vx.is_float() && wide_y {
                 float_peer(rec, cy, sy)?
             } else {
-                operand(rec, cy, sy)?
+                signed_operand(rec, (cy, sy), insn.a, wide_operands)?
             };
             if cy.is_none() && ints && matches!(binary, BinOp::FloorDiv | BinOp::Mod) {
                 y = super::divisor::speculate(rec, insn, y, vy)?;
@@ -815,6 +1099,7 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         Op::POS | Op::NEG | Op::INVERT if mode == Mode::BigInt => big_unary(rec, insn, x, result),
         Op::POS | Op::NEG | Op::INVERT => unary(rec, insn, x, result),
+        _ if let Mode::IntWords { magnitude } = mode => finish_words(rec, insn.a, x, y, magnitude, result),
         _ if mode == Mode::BigInt => big_binary(rec, insn, x, y, result),
         _ => {
             let base = match mode {

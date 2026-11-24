@@ -2916,6 +2916,12 @@ unsafe extern "C" fn num_arith(th: *mut Thread, a: Value, b: Value, op: u32) -> 
     let Some(&op) = BinOp::ALL.get(op as usize).filter(|_| exact) else {
         return Value::UNBOUND.to_bits();
     };
+    if (a.is_bigint() || b.is_bigint())
+        && let (Some(x), Some(y)) = (objects::int::small(a), objects::int::small(b))
+        && let Some(result) = objects::numeric::small_binary(rt, op, x, y)
+    {
+        return to_abi(result);
+    }
     to_abi(objects::numeric::binary(rt, op, a, b))
 }
 
@@ -3340,7 +3346,12 @@ extern "C" fn num_compare(a: Value, b: Value, op: u32) -> u64 {
     let Some(&op) = RICH_OPS.get(op as usize).filter(|_| exact) else {
         return Value::UNBOUND.to_bits();
     };
-    Value::from_bool(objects::numeric::compare(a, b, op)).to_bits()
+    let holds = if let Some(order) = objects::int::exact_order(a, b) {
+        op.holds(order)
+    } else {
+        objects::numeric::compare(a, b, op)
+    };
+    Value::from_bool(holds).to_bits()
 }
 
 /// [`SLICE_REV_BY`].

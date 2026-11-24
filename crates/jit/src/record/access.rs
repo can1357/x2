@@ -5741,17 +5741,6 @@ pub(super) fn box_wide(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
 // ---------------------------------------------------------------------------------------
 // Wide loads (WideInt).
 
-/// Slot `slot` of the current frame, an exact int within 64 bits at record time, as a wide
-/// int (`i64`, jit-ir.md §2.1), which the slot map keeps from now on: a wide ref as it is, an
-/// `int` ref widened, a `val` through the pure `unbox_wide` helper guarded against its
-/// `i64::MIN` refusal (at run time an immediate or a big int within 64 bits passes; anything
-/// else exits before the instruction). So a loop-carried int that is, or becomes, a big int
-/// runs on an `i64` `PHI` and boxes only at exits.
-pub(super) fn load_wide(rec: &mut Recorder, slot: usize) -> RecResult<IrRef> {
-    let r = rec.get_val(slot)?;
-    let wide = as_wide(rec, r)?;
-    rec.set(slot, wide);
-    Ok(wide)
 }
 
 /// The exact signed 64-bit integer in `r`, without changing the original slot.
@@ -5767,7 +5756,7 @@ pub(super) fn as_wide(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
     Ok(unboxed)
 }
 
-/// Whether `value` (an operand's value at record time) is an exact int that [`load_wide`]
+/// Whether `value` (an operand's value at record time) is an exact int that [`as_wide`]
 /// takes: an immediate int (not a bool) or an exact big int within 64 bits, other than -2**63.
 pub(super) fn wide_loadable(value: Value) -> bool {
     (value.is_int() || value.is_bigint())

@@ -179,6 +179,9 @@ pub(crate) enum Mode {
     /// A binary operator on ints beyond the immediate range: the boxed operands go to the
     /// big-int lowering (`access::int_binary`).
     BigInt,
+    /// Exact low and high result words. `magnitude` is an optional u32 header word:
+    /// zero for signed i128, two for a positive product above i128::MAX.
+    IntWords { magnitude: Option<IrRef> },
     /// `**` with a `float` base of these bits when the recording met it (`arith::flt_pow`
     /// decides by it whether the inline half-integer power applies).
     Power(u64),

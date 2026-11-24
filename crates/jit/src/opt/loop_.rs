@@ -828,7 +828,7 @@ fn range_bounded(buf: &IrBuf, bounds: &[RangeBound], state: &Unroll, r: IrRef) -
 
 /// The loop-carried wide int (`i64`, jit-ir.md §2.1) that the recorded `SLOAD val` `sload`
 /// stands for in the body: the slot's value at the loop snapshot when that is an `i64` and the
-/// pre-roll reads the load only through `unbox_wide` (the recorder's `load_wide`), whose copy
+/// pre-roll reads the load only through `unbox_wide` (the accumulator operand), whose copy
 /// then is that value too. `None` otherwise (`forward_sload` decides; an `i64` is never
 /// boxed with `BOX`).
 fn wide_forward(buf: &IrBuf, sload: IrRef, invar: IrRef, loopmap: &[SnapEntry]) -> Option<IrRef> {

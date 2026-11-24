@@ -290,7 +290,7 @@ const WIDE_CONSTS: &str = "k K004 int KINT 1
 k K006 i64 KI64 -9223372036854775808
 ";
 
-/// `while i < n: s += i; i += 1` with `s` read as a wide int (the recorder's `load_wide`: `SLOAD
+/// `while i < n: s += i; i += 1` with `s` read as a wide accumulator operand (`SLOAD
 /// val`, `unbox_wide`, its refusal guard) and accumulated in `i64`: r0 `n`, r1 `s`, r2 `i`.
 fn wide_plain() -> String {
     trace(
