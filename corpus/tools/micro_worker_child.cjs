@@ -1,13 +1,16 @@
 "use strict";
-// Node side of micro_worker, the reference for JavaScript and TypeScript programs: the same
-// protocol as micro_worker_child.py. No benchmark data travels over stdin or stdout.
+// JavaScript side of micro_worker, the reference for JavaScript and TypeScript programs under node
+// or bun: the same protocol as micro_worker_child.py. No benchmark data travels over stdin or
+// stdout.
 //
 // Each request runs the source as `node FILE` would: a CommonJS module, its body a fresh function
-// of the module wrapper's parameters (TypeScript with its types stripped first). A run ends when
-// the event loop drains, so timers, I/O and promises the program starts count toward it.
+// of the module wrapper's parameters (TypeScript with its types stripped first: node's
+// stripTypeScriptTypes, or under bun the transpiler `bun FILE` uses). A run ends when the event
+// loop drains, so timers, I/O and promises the program starts count toward it.
 //
-// V8 keeps every compiled source in a per-isolate compilation cache, so compiling the same text
-// again costs a lookup, not a parse. Each request therefore appends a comment naming the request,
+// V8 keeps every compiled source in a per-isolate compilation cache (JavaScriptCore a per-VM code
+// cache), so compiling the same text again costs a lookup, not a parse. Each request therefore
+// appends a comment naming the request after stripping types (Bun's transpiler drops comments),
 // and every timed compilation parses and compiles the program as the first one did.
 
 const fs = require("node:fs");
@@ -18,6 +21,8 @@ const { createRequire, stripTypeScriptTypes } = require("node:module");
 const [descriptor, metric] = process.argv.slice(2);
 const fd = Number(descriptor);
 const WRAPPER = ["exports", "require", "module", "__filename", "__dirname"];
+const transpiler = typeof Bun === "undefined" ? null : new Bun.Transpiler({ loader: "ts" });
+const stripTypes = transpiler === null ? stripTypeScriptTypes : (text) => transpiler.transformSync(text);
 const clock = metric === "cpu"
   ? () => { const { user, system } = process.cpuUsage(); return BigInt(user + system) * 1000n; }
   : () => process.hrtime.bigint();
@@ -34,7 +39,7 @@ function read(size) {
   return buffer.subarray(0, filled);
 }
 
-const node = process.argv[0];
+const runtime = process.argv[0];
 const baselineEnv = { ...process.env };
 const baselineCwd = process.cwd();
 const baselineArgv = process.argv.slice();
@@ -61,10 +66,12 @@ function serve() {
   process.chdir(baselineCwd);
   process.argv = baselineArgv.slice();
   process.chdir(cwd);
-  process.argv = [node, file, ...args];
-  const unique = `${source.toString("utf8")}\n// micro_worker request ${++requests}\n`;
+  process.argv = [runtime, file, ...args];
+  const text = source.toString("utf8");
+  const marker = `\n// micro_worker request ${++requests}\n`;
   const start = clock();
-  const body = vm.compileFunction(/\.[cm]?ts$/i.test(file) ? stripTypeScriptTypes(unique) : unique, WRAPPER, { filename: file });
+  const script = (/\.[cm]?ts$/i.test(file) ? stripTypes(text) : text) + marker;
+  const body = vm.compileFunction(script, WRAPPER, { filename: file });
   const compiled = clock();
   running = [start, compiled];
   const module = { exports: {} };

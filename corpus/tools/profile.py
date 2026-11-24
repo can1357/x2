@@ -66,7 +66,7 @@ import bench
 import micro
 import micro_plb
 import oracle
-from micro_worker import NODE, REFERENCE, Program
+from micro_worker import RUNTIMES, Program, reference
 
 WHAT = ("samply", "asm", "bc", "ir", "trace", "cpu")
 DUMPS = ("asm", "bc", "ir", "trace")
@@ -166,12 +166,12 @@ class Run:
         the reference interpreter with its profiler flags."""
         if not self.impl.is_oracle:
             return list(self.impl.cmd)
-        reference = REFERENCE[self.program.lang]
-        if reference == "node":
-            if NODE is None:
+        name = reference(self.program.lang, "node")
+        if name == "node":
+            if (node := RUNTIMES[name].executable) is None:
                 oracle.die("node is not on PATH")
-            return [NODE, *REFERENCE_FLAGS[reference]]
-        return [*self.impl.cmd, *REFERENCE_FLAGS[reference]]
+            return [node, *REFERENCE_FLAGS[name]]
+        return [*self.impl.cmd, *REFERENCE_FLAGS[name]]
 
 
 def execute(label: str, cmd: list[str], run: Run, stdout: Path, stderr: Path | None, timeout: float) -> None:
@@ -644,7 +644,7 @@ def report_code(profile: Profile, top: int) -> None:
 def report(run: Run, what: set[str], top: int) -> None:
     """Print ``run``'s summary: problems, CPU split, hottest frames, the program's hottest functions,
     JIT events, artifacts."""
-    label = run.impl.label if not run.impl.is_oracle else REFERENCE[run.program.lang]
+    label = run.impl.label if not run.impl.is_oracle else reference(run.program.lang, "node")
     print(f"\n== {run.program.name} [{run.impl.name}: {label}]")
     for problem in run.problems:
         print("  error    " + problem.replace("\n", "\n           "))

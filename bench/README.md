@@ -60,14 +60,17 @@ cargo x micro call closure --lang=py,js  # both languages, grouped: call.py, clo
 cargo x micro call.js prog.ts          # a name with a suffix or a path picks its own language
 cargo x micro --plb --runs=1  # upstream Python suite
 cargo x micro --plb --lang=js nbody    # upstream JavaScript suite (or problem), against node
+cargo x micro call closure --lang=js --js=bun  # JavaScript against bun instead of node
 cargo x micro --plb nbody/2 json-serde      # selected upstream variant and problem
 ```
 
 `--lang` (comma list of `py`, `js`, `ts`; default `py`) picks the languages. Python is checked and
 timed against the pinned CPython, JavaScript and TypeScript against `node` from `PATH`, which runs
 each program as `node FILE` would: a CommonJS module (`require`, `process.argv`), TypeScript with
-its types stripped. x2 runs every language as `x2 FILE` does. With several languages each one
-gets its own `frontend` and `geomean` rows, since their references differ.
+its types stripped. `--js=bun` uses `bun` from `PATH` instead: the same CommonJS wrapper,
+TypeScript through Bun's transpiler, and `BUN_JSC_useJIT=0` (JavaScriptCore's interpreter alone)
+where node gets `--jitless`. x2 runs every language as `x2 FILE` does. With several languages
+each one gets its own `frontend` and `geomean` rows, since their references differ.
 
 `fork_exit` (the cost of `fork(2)`) and `big_list_slice_store` (page faults on fresh buffers) are
 OS- and memory-bound, so the default run skips them (`NOT_DEFAULT` in `corpus/tools/micro.py`);

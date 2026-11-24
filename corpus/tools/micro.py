@@ -1,7 +1,7 @@
-"""Live table of micro-benchmarks: x2 against the pinned CPython and node, filled in as results arrive.
+"""Live table of micro-benchmarks: x2 against the pinned CPython and node (or bun), filled in as results arrive.
 
-Usage: micro.py [NAME|PATH ...] [--lang py,js,ts] [--plb] [--impls oracle,static,turbo] [--x2 PATH]
-                [--runs N | --fast] [--metric cpu|wall] [--timeout S]
+Usage: micro.py [NAME|PATH ...] [--lang py,js,ts] [--js node|bun] [--plb] [--impls oracle,static,turbo]
+                [--x2 PATH] [--runs N | --fast] [--metric cpu|wall] [--timeout S]
 
 ``--lang`` (default ``py``) picks the languages: ``py`` (``.py``), ``js`` (``.js``) and ``ts``
 (``.ts``). NAME is a snippet in ``bench/micro/`` (``call`` for ``bench/micro/call.py``, and
@@ -17,6 +17,8 @@ The oracle column runs Python under the pinned CPython and JavaScript and TypeSc
 stripped. Interpreter-only x2 implementations compare against ``node --jitless``; implementations
 with either compilation tier enabled compare against normal node. Mixed-tier tables measure both
 Node modes once per round for each JS/TS program and display the timings as jitless/JIT.
+``--js=bun`` puts ``bun`` from PATH in node's place (TypeScript through Bun's transpiler), its
+JIT turned off with ``BUN_JSC_useJIT=0`` where node would get ``--jitless``.
 Python always uses one CPython reference. The default compares x2 static (both compilation
 tiers off) and x2 turbo (both on). x2 runs
 every language as ``x2 FILE`` does. With several languages, rows are grouped
@@ -61,7 +63,7 @@ from pathlib import Path
 
 import bench
 import oracle
-from micro_worker import LANGS, NODE, REFERENCE, Program, Sample, Worker, WorkerError
+from micro_worker import LANGS, RUNTIMES, Program, Sample, Worker, WorkerError, reference
 
 MICRO = bench.BENCH / "micro"
 # Snippets bound by the OS or memory system rather than the interpreter, so their ratio says
@@ -127,8 +129,8 @@ class Row:
 class Board:
     """What the table shows. The runner updates it and the display draws it, both under ``lock``.
 
-    Oracle columns precede the x2 columns. The first serves Python and the primary Node mode;
-    a second, when needed, serves only jitless Node.
+    Oracle columns precede the x2 columns. The first serves Python and the primary mode of the
+    ``js`` runtime; a second, when needed, serves only its jitless mode.
     """
 
     impls: list[bench.Impl]
@@ -137,6 +139,7 @@ class Board:
     runs: int
     metric: str
     x2: Path
+    js: str
     style: Style
     bar_half: int = MAX_HALF
     padding: str = " "
@@ -151,12 +154,13 @@ class Board:
     def __post_init__(self) -> None:
         self.built = datetime.fromtimestamp(self.x2.stat().st_mtime)
         self.langs = list(dict.fromkeys(row.program.lang for row in self.rows))
-        self.references = list(dict.fromkeys(REFERENCE[lang] for lang in self.langs))
+        self.references = list(dict.fromkeys(reference(lang, self.js) for lang in self.langs))
         versions = []
-        for reference in self.references:
-            version = reference_version(reference)
-            if reference == "node" and True in self.oracle_modes:
-                version += " and node --jitless" if self.first_x2 == 2 else " --jitless"
+        for name in self.references:
+            version = reference_version(name)
+            if name in RUNTIMES and True in self.oracle_modes:
+                jitless = RUNTIMES[name].jitless
+                version += f" and {name} {jitless}" if self.first_x2 == 2 else f" {jitless}"
             versions.append(version)
         self.versus = " and ".join(versions)
 
@@ -166,12 +170,12 @@ class Board:
         return len(self.oracle_modes)
 
     def applies(self, lang: str, column: int) -> bool:
-        """The additional Node column does not apply to Python rows."""
-        return not (self.first_x2 == 2 and column == 1 and REFERENCE[lang] != "node")
+        """The additional jitless JavaScript column does not apply to Python rows."""
+        return not (self.first_x2 == 2 and column == 1 and lang == "py")
 
     def reference_column(self, lang: str, column: int) -> int:
         """Select the oracle that matches the row's language and the x2 column's tier."""
-        return int(self.first_x2 == 2 and REFERENCE[lang] == "node"
+        return int(self.first_x2 == 2 and lang != "py"
                    and self.impls[column].interpreter_only)
 
     def fail(self, row: Row, column: int, short: str, problem: str) -> None:
@@ -470,14 +474,16 @@ def clip(line: str, columns: int) -> str:
     return "".join(kept)
 
 
-def reference_version(reference: str) -> str:
-    """``CPython 3.15.2`` or ``node v26.2.0``; dies when node is needed but not on PATH."""
-    if reference == "cpython":
+def reference_version(name: str) -> str:
+    """``CPython 3.15.2``, ``node v26.2.0`` or ``bun 1.4.4``; dies when the JavaScript runtime is
+    needed but not on PATH."""
+    if name == "cpython":
         return f"CPython {oracle.pin()}"
-    if NODE is None:
-        oracle.die("JavaScript and TypeScript programs are checked and timed against node, which is not on PATH")
-    found = subprocess.run([NODE, "--version"], capture_output=True, text=True, check=False)
-    return f"node {found.stdout.strip()}"
+    executable = RUNTIMES[name].executable
+    if executable is None:
+        oracle.die(f"JavaScript and TypeScript programs are checked and timed against {name}, which is not on PATH")
+    found = subprocess.run([executable, "--version"], capture_output=True, text=True, check=False)
+    return f"{name} {found.stdout.strip()}"
 
 
 
@@ -560,15 +566,14 @@ def measure_row(board: Board, row: Row, workers: dict[tuple[int, str], Worker | 
             cell = row.cells[column]
             if cell.error or not board.applies(program.lang, column):
                 continue
-            node_jitless = (column < board.first_x2 and board.oracle_modes[column]
-                            and REFERENCE[program.lang] == "node")
-            who = REFERENCE[program.lang] if impl.is_oracle else impl.label
-            if node_jitless:
-                who += " --jitless"
+            checker = reference(program.lang, board.js)
+            who = checker if impl.is_oracle else impl.label
+            if column < board.first_x2 and board.oracle_modes[column] and program.lang != "py":
+                who += f" {RUNTIMES[checker].jitless}"
             with board.lock:
                 row.active = column
             try:
-                key = (column, REFERENCE[program.lang] if impl.is_oracle else "x2")
+                key = (column, checker if impl.is_oracle else "x2")
                 worker = workers[key]
                 if isinstance(worker, WorkerError):
                     raise worker
@@ -609,14 +614,13 @@ def run(board: Board, display: Display, timeout: float) -> None:
             for column, impl in enumerate(board.impls):
                 if not board.applies(row.program.lang, column):
                     continue
-                reference = REFERENCE[row.program.lang] if impl.is_oracle else "x2"
-                key = (column, reference)
+                key = (column, reference(row.program.lang, board.js) if impl.is_oracle else "x2")
                 if key in workers:
                     continue
                 try:
-                    worker = Worker(impl, row.program, board.metric,
-                                    node_jitless=impl.is_oracle and board.oracle_modes[column]
-                                    and reference == "node")
+                    worker = Worker(impl, row.program, board.metric, js=board.js,
+                                    jitless=impl.is_oracle and board.oracle_modes[column]
+                                    and row.program.lang != "py")
                     workers[key] = stack.enter_context(worker)
                 except (WorkerError, OSError) as error:
                     workers[key] = (error if isinstance(error, WorkerError)
@@ -628,18 +632,20 @@ def run(board: Board, display: Display, timeout: float) -> None:
 
 
 def measure_table(impls: list[bench.Impl], programs: list[Program], runs: int, metric: str,
-                  timeout: float) -> Board:
-    """Measure ``programs`` under ``impls`` (oracle first) while drawing the table; returns the
-    finished board. ``plb_standing.py`` reuses it for its harness ratios."""
+                  timeout: float, js: str = "node") -> Board:
+    """Measure ``programs`` under ``impls`` (oracle first) while drawing the table, JavaScript and
+    TypeScript against the ``js`` runtime; returns the finished board. ``plb_standing.py`` reuses
+    it for its harness ratios."""
     x2 = Path(next(impl.cmd[0] for impl in impls if not impl.is_oracle))
     tty = sys.stdout.isatty()
     terminal = shutil.get_terminal_size()
     oracle_modes = (False,)
-    if any(REFERENCE[program.lang] == "node" for program in programs):
+    if any(program.lang != "py" for program in programs):
         oracle_modes = tuple(sorted({impl.interpreter_only for impl in impls if not impl.is_oracle}))
     columns = [*[impls[0]] * len(oracle_modes), *(impl for impl in impls if not impl.is_oracle)]
     rows = [Row(program, [Cell() for _ in columns]) for program in programs]
-    board = Board(columns, oracle_modes, rows, max(1, runs), metric, x2, Style(tty and "NO_COLOR" not in os.environ))
+    board = Board(columns, oracle_modes, rows, max(1, runs), metric, x2, js,
+                  Style(tty and "NO_COLOR" not in os.environ))
     if tty:
         board.fit(terminal.columns - 1)
     live = tty and board.width() < terminal.columns and len(board.lines(0, terminal.lines - 1)) < terminal.lines
@@ -654,7 +660,7 @@ def add_program_arguments(parser: argparse.ArgumentParser) -> None:
                         help="snippet names, kernel names or paths; with --plb, upstream problems or variants")
     parser.add_argument("--lang", default="py",
                         help=f"comma list of languages to run, from {', '.join(LANGS)} (default py); "
-                             "js and ts are compared with node")
+                             "js and ts are compared with a JavaScript runtime, node by default")
     parser.add_argument("--plb", action="store_true",
                         help="run the pinned Programming Language Benchmarks suites instead of local snippets")
 
@@ -681,8 +687,10 @@ def selected_programs(parser: argparse.ArgumentParser, args: argparse.Namespace)
 def main() -> int:
     """Command-line entry point."""
     oracle.ensure()
-    parser = argparse.ArgumentParser(description="Live table of x2 against CPython and node on micro-benchmarks.")
+    parser = argparse.ArgumentParser(description="Live table of x2 against CPython and node or bun on micro-benchmarks.")
     add_program_arguments(parser)
+    parser.add_argument("--js", choices=tuple(RUNTIMES), default="node",
+                        help="runtime that checks and times js and ts programs (default node)")
     parser.add_argument("--impls", default="oracle,static,turbo",
                         help=f"comma list of {', '.join(bench.IMPLS)}; oracle and one x2 at least")
     parser.add_argument("--x2", default="target/release/x2")
@@ -702,7 +710,7 @@ def main() -> int:
         oracle.die("--impls needs the oracle and at least one x2 implementation: multipliers compare them")
     try:
         metric = args.metric or ("wall" if args.plb else "cpu")
-        board = measure_table(impls, programs, 1 if args.fast else args.runs, metric, args.timeout)
+        board = measure_table(impls, programs, 1 if args.fast else args.runs, metric, args.timeout, args.js)
     except KeyboardInterrupt:
         return 130
     for problem in board.problems:

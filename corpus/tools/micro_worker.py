@@ -18,15 +18,11 @@ import bench
 import oracle
 
 CHILD = Path(__file__).resolve().with_name("micro_worker_child.py")
-NODE_CHILD = CHILD.with_name("micro_worker_child.cjs")
+JS_CHILD = CHILD.with_name("micro_worker_child.cjs")
 TIMINGS = struct.Struct("!QQ")  # parse+compile ns, exec ns; only successful runs reply
 # Languages by the suffixes x2 compiles as each (`vm::program::is_ts_or_js_file`), the first one
 # naming snippet files; a program with any other suffix is Python.
 LANGS = {"py": (".py",), "js": (".js", ".mjs", ".cjs"), "ts": (".ts", ".mts", ".cts")}
-# The interpreter that checks and times each language in the oracle column.
-REFERENCE = {"py": "cpython", "js": "node", "ts": "node"}
-NODE = shutil.which("node")
-NODE_NO_JIT = "--jitless"
 # The upstream multiprocessing programs rely on children inheriting the parent's state (fork).
 # On Linux CPython 3.13 forks by default; x2 keeps 3.15's forkserver default, and its PLB entry
 # selects fork with this variable (ADR 0169). macOS's default spawn breaks the programs, so there
@@ -34,6 +30,37 @@ NODE_NO_JIT = "--jitless"
 X2_FORK = {"X2_MP_START_METHOD": "fork"}
 FORK = ("import multiprocessing,runpy,sys;multiprocessing.set_start_method('fork');"
         "sys.argv={argv!r};runpy.run_path(sys.argv[0],run_name='__main__')")
+
+
+@dataclass(frozen=True)
+class Runtime:
+    """A JavaScript runtime that checks and times JavaScript and TypeScript programs in the oracle
+    column (``micro.py --js``), and how it runs with its JIT off: the reference for
+    interpreter-only x2 implementations."""
+
+    name: str
+    jitless: str  # the JIT-off mode as tables and errors title it, after the runtime's name
+    jitless_args: tuple[str, ...] = ()
+    jitless_env: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def executable(self) -> str | None:
+        """The runtime on PATH, if any."""
+        return shutil.which(self.name)
+
+
+# JavaScript runtimes by ``--js`` name. Bun hands ``BUN_JSC_*`` variables to JavaScriptCore as
+# options; ``useJIT=0`` leaves only its LLInt interpreter, with the RegExp JIT off as well.
+RUNTIMES = {
+    "node": Runtime("node", "--jitless", jitless_args=("--jitless",)),
+    "bun": Runtime("bun", "with BUN_JSC_useJIT=0", jitless_env={"BUN_JSC_useJIT": "0"}),
+}
+
+
+def reference(lang: str, js: str) -> str:
+    """The interpreter that checks and times ``lang`` in the oracle column: ``cpython`` for Python,
+    the ``RUNTIMES`` entry named ``js`` for JavaScript and TypeScript."""
+    return "cpython" if lang == "py" else js
 
 
 @dataclass(frozen=True)
@@ -84,12 +111,13 @@ class WorkerError(Exception):
 class Worker:
     """A persistent worker for one implementation and reference interpreter."""
 
-    def __init__(self, impl: bench.Impl, program: Program, metric: str,
-                 node_jitless: bool = False) -> None:
+    def __init__(self, impl: bench.Impl, program: Program, metric: str, *, js: str,
+                 jitless: bool = False) -> None:
         self.impl = impl
         self.program = program
         self.metric = metric
-        self.node_jitless = node_jitless
+        self.js = js
+        self.jitless = jitless
         self.resources = ExitStack()
 
     def __enter__(self) -> "Worker":
@@ -100,8 +128,9 @@ class Worker:
             with child:
                 self.control = self.resources.enter_context(parent)
                 fd = child.fileno()
-                cmd = [*self.interpreter(), str(fd), self.metric]
-                env = oracle.child_env()
+                interpreter, extra_env = self.interpreter()
+                cmd = [*interpreter, str(fd), self.metric]
+                env = {**oracle.child_env(), **extra_env}
                 self.proc = subprocess.Popen(cmd, cwd=oracle.ROOT, env=env,
                                              stdin=subprocess.DEVNULL, stdout=self.stdout, stderr=self.stderr,
                                              pass_fds=(fd,), start_new_session=True)
@@ -114,15 +143,20 @@ class Worker:
             raise
         return self
 
-    def interpreter(self) -> list[str]:
-        """The worker script under its interpreter: node runs the oracle column of JavaScript and
-        TypeScript programs, the Python worker runs everything else. node gets ``--jitless`` when
-        serving as the reference for interpreter-only x2 implementations."""
-        if self.impl.is_oracle and REFERENCE[self.program.lang] == "node":
-            if NODE is None:
-                raise WorkerError("no node", "node is not on PATH")
-            return [NODE, *([NODE_NO_JIT] if self.node_jitless else []), str(NODE_CHILD)]
-        return [*self.impl.cmd, str(CHILD)]
+    def interpreter(self) -> tuple[list[str], dict[str, str]]:
+        """The worker script under its interpreter, and the environment entries it adds: the ``js``
+        runtime runs the oracle column of JavaScript and TypeScript programs, with its JIT off when
+        ``jitless`` (the reference for interpreter-only x2 implementations); the Python worker
+        runs everything else."""
+        if not (self.impl.is_oracle and self.program.lang != "py"):
+            return [*self.impl.cmd, str(CHILD)], {}
+        runtime = RUNTIMES[self.js]
+        executable = runtime.executable
+        if executable is None:
+            raise WorkerError(f"no {runtime.name}", f"{runtime.name} is not on PATH")
+        if not self.jitless:
+            return [executable, str(JS_CHILD)], {}
+        return [executable, *runtime.jitless_args, str(JS_CHILD)], runtime.jitless_env
 
     def _stop(self) -> None:
         # A timed-out program can have children of its own holding open FDs or burning CPU.
