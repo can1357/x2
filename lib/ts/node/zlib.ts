@@ -1,7 +1,9 @@
-// node:zlib — deflate/inflate, raw, gzip/gunzip and unzip (auto-detect) one-shot and
-// callback APIs, `crc32`, `constants` and `codes`, over Python's native `zlib`
-// (`compressobj`/`decompressobj`). Zstandard additionally exposes incremental
-// Transform streams over the native `_zstd` codec.
+// node:zlib — deflate/inflate, raw, gzip/gunzip and unzip (auto-detect) and Brotli as
+// Transform streams (`Gzip`, `createGunzip`, …), one-shot and callback APIs, `crc32`,
+// `constants` and `codes`, over Python's native `zlib` (`compressobj`/`decompressobj`)
+// and libbrotli (`internal:brotli`). Zstandard streams run over the native `_zstd` codec.
+// Not here: `Zlib#params` (Python's zlib cannot change a compressor's level) and the `info`
+// option.
 //
 // Ported from Node.js lib/zlib.js; the engine behaviours Node implements in C++
 // (src/node_zlib.cc: unzip header detection, concatenated gzip members, error
@@ -31,8 +33,9 @@
 import * as operator from "py:_operator";
 import * as builtins from "py:builtins";
 import * as zlibpy from "py:zlib";
+import * as brotli from "internal:brotli";
 import { Buffer } from "node:buffer";
-import { Transform } from "node:stream";
+import { Transform, finished } from "node:stream";
 import { codedError, invalidArgType, outOfRange } from "internal:errors";
 import { nextTick } from "internal:loop";
 import { callKw } from "internal:pyutil";
@@ -233,7 +236,9 @@ export const constants = {
 const {
 	Z_NO_FLUSH,
 	Z_BLOCK,
+	Z_FULL_FLUSH,
 	Z_FINISH,
+	Z_DEFAULT_CHUNK,
 	Z_MIN_CHUNK,
 	Z_MIN_WINDOWBITS,
 	Z_MAX_WINDOWBITS,
@@ -255,6 +260,12 @@ const {
 	DEFLATERAW,
 	INFLATERAW,
 	UNZIP,
+	BROTLI_DECODE,
+	BROTLI_ENCODE,
+	BROTLI_OPERATION_PROCESS,
+	BROTLI_OPERATION_FLUSH,
+	BROTLI_OPERATION_FINISH,
+	BROTLI_OPERATION_EMIT_METADATA,
 } = constants;
 
 /** Return-code names and their reverse mapping, like Node's frozen `zlib.codes`. */
@@ -290,15 +301,71 @@ function checkRangesOrGetDefault(number: unknown, name: string, lower: number, u
 	return number as number;
 }
 
-interface ZlibParams {
+/** The options every zlib and Brotli stream reads (Node's ZlibBase). */
+interface StreamOptions {
+	chunkSize: number;
+	flush: number;
+	finishFlush: number;
+	maxOutputLength: number;
+}
+
+interface ZlibParams extends StreamOptions {
 	mode: number;
 	windowBits: number;
 	level: number;
 	memLevel: number;
 	strategy: number;
 	dictionary: Uint8Array | undefined;
-	finishFlush: number;
-	maxOutputLength: number;
+}
+
+interface BrotliParams extends StreamOptions {
+	mode: number;
+	/** `BROTLI_PARAM_*` (encoder) or `BROTLI_DECODER_PARAM_*` (decoder) settings, in key order. */
+	settings: [number, number][];
+}
+
+/**
+ * Node's ZlibBase options, validated in its order: `chunkSize`, then `flush` and
+ * `finishFlush` within `[lowest, highest]`, then `maxOutputLength`.
+ */
+function streamOptions(opts: Dynamic, [lowest, highest]: [number, number], flush: number, finishFlush: number): StreamOptions {
+	let chunkSize = Z_DEFAULT_CHUNK;
+	let maxOutputLength = kMaxLength;
+	if (opts) {
+		if (validateFiniteNumber(opts.chunkSize, "options.chunkSize")) {
+			chunkSize = opts.chunkSize;
+			if (chunkSize < Z_MIN_CHUNK) throw outOfRange("options.chunkSize", `>= ${Z_MIN_CHUNK}`, chunkSize);
+		}
+		flush = checkRangesOrGetDefault(opts.flush, "options.flush", lowest, highest, flush);
+		finishFlush = checkRangesOrGetDefault(opts.finishFlush, "options.finishFlush", lowest, highest, finishFlush);
+		maxOutputLength = checkRangesOrGetDefault(opts.maxOutputLength, "options.maxOutputLength", 1, kMaxLength, kMaxLength);
+	}
+	return { chunkSize, flush: Math.trunc(flush), finishFlush: Math.trunc(finishFlush), maxOutputLength };
+}
+
+/** The highest `BROTLI_PARAM_*` key. */
+const kMaxBrotliParam = constants.BROTLI_PARAM_NDIRECT;
+
+/** Validates Brotli options like Node's `Brotli` constructor, then the ZlibBase options. */
+function brotliParams(opts: Dynamic, mode: number): BrotliParams {
+	const settings: [number, number][] = [];
+	const params = opts?.params;
+	if (params) {
+		const seen = new Set<number>();
+		for (const origKey in params) {
+			if (!Object.hasOwn(params, origKey)) continue;
+			const key = +origKey;
+			if (Number.isNaN(key) || key < 0 || key > kMaxBrotliParam || seen.has(key)) {
+				throw codedError("ERR_BROTLI_INVALID_PARAM", `${origKey} is not a valid Brotli parameter`, RangeError);
+			}
+			const value = params[origKey];
+			if (typeof value !== "number" && typeof value !== "boolean") throw invalidArgType("options.params[key]", "number", value);
+			seen.add(key);
+			settings.push([key, Number(value) >>> 0]);
+		}
+	}
+	const bounds: [number, number] = [BROTLI_OPERATION_PROCESS, BROTLI_OPERATION_EMIT_METADATA];
+	return { mode, settings, ...streamOptions(opts, bounds, BROTLI_OPERATION_PROCESS, BROTLI_OPERATION_FINISH) };
 }
 
 interface ZstdParams {
@@ -327,16 +394,20 @@ function zstdParams(opts: Dynamic, mode: number): ZstdParams {
 	return { mode, maxOutputLength, chunkSize, zstdOptions };
 }
 
-/** Validates options in the same order as Node's Zlib and ZlibBase constructors. */
-function zlibParams(opts: Dynamic, mode: number): ZlibParams | ZstdParams {
+/** Validates options in the same order as Node's Zlib, Brotli and ZlibBase constructors. */
+function zlibParams(opts: Dynamic, mode: number): ZlibParams | ZstdParams | BrotliParams {
 	if (mode === constants.ZSTD_COMPRESS || mode === constants.ZSTD_DECOMPRESS) return zstdParams(opts, mode);
+	if (mode === BROTLI_ENCODE || mode === BROTLI_DECODE) return brotliParams(opts, mode);
+	return deflateParams(opts, mode);
+}
+
+/** The zlib modes' options (Node's `Zlib` constructor), then the ZlibBase ones. */
+function deflateParams(opts: Dynamic, mode: number): ZlibParams {
 	let windowBits = Z_DEFAULT_WINDOWBITS;
 	let level = Z_DEFAULT_COMPRESSION;
 	let memLevel = Z_DEFAULT_MEMLEVEL;
 	let strategy = Z_DEFAULT_STRATEGY;
 	let dictionary: Uint8Array | undefined;
-	let finishFlush = Z_FINISH;
-	let maxOutputLength = kMaxLength;
 	if (opts) {
 		if (mode === DEFLATERAW && opts.windowBits === 8) opts.windowBits = 9;
 		// For decompression, windowBits 0 means "use the window size from the stream header".
@@ -355,14 +426,6 @@ function zlibParams(opts: Dynamic, mode: number): ZlibParams | ZstdParams {
 			if (ArrayBuffer.isView(dict) || dict instanceof ArrayBuffer) dictionary = bytesOf(dict);
 			else throw invalidArgType("options.dictionary", ["Buffer", "TypedArray", "DataView", "ArrayBuffer"], dict);
 		}
-
-		const chunkSize = opts.chunkSize;
-		if (validateFiniteNumber(chunkSize, "options.chunkSize") && chunkSize < Z_MIN_CHUNK) {
-			throw outOfRange("options.chunkSize", `>= ${Z_MIN_CHUNK}`, chunkSize);
-		}
-		checkRangesOrGetDefault(opts.flush, "options.flush", Z_NO_FLUSH, Z_BLOCK, Z_NO_FLUSH);
-		finishFlush = checkRangesOrGetDefault(opts.finishFlush, "options.finishFlush", Z_NO_FLUSH, Z_BLOCK, Z_FINISH);
-		maxOutputLength = checkRangesOrGetDefault(opts.maxOutputLength, "options.maxOutputLength", 1, kMaxLength, kMaxLength);
 	}
 	// The native binding reads these as int32s.
 	return {
@@ -372,8 +435,7 @@ function zlibParams(opts: Dynamic, mode: number): ZlibParams | ZstdParams {
 		memLevel: Math.trunc(memLevel),
 		strategy: Math.trunc(strategy),
 		dictionary,
-		finishFlush: Math.trunc(finishFlush),
-		maxOutputLength,
+		...streamOptions(opts, [Z_NO_FLUSH, Z_BLOCK], Z_NO_FLUSH, Z_FINISH),
 	};
 }
 
@@ -519,7 +581,316 @@ export class ZstdDecompress extends ZstdTransform {
 export function createZstdCompress(options?: unknown): ZstdCompress { return new ZstdCompress(options); }
 export function createZstdDecompress(options?: unknown): ZstdDecompress { return new ZstdDecompress(options); }
 
-function zlibRun(params: ZlibParams | ZstdParams, input: Uint8Array): Buffer | Error {
+// ── Streams (Node's ZlibBase, Zlib and Brotli) ───────────────────────────────────────────
+
+/** An incremental codec behind a stream: `write` processes `input` under the flush kind `flush`. */
+interface Engine {
+	/** Emits the output of `input`; throws the stream's error (an `Error` with `errno` and `code`). */
+	write(input: Uint8Array, flush: number, emit: (bytes: Uint8Array) => void): void;
+	/** Starts the stream over, as `zlib.reset()`. */
+	reset(): void;
+}
+
+/**
+ * The seven zlib modes over Python's `compressobj`/`decompressobj`, as node_zlib.cc runs
+ * them: more gzip input after a member's end (across writes too) starts the next member
+ * unless it is a zero byte (padding), other formats ignore what follows their end, unzip
+ * reads gzip after the 1f 8b magic, and the finishing flush of a truncated stream is
+ * "unexpected end of file".
+ */
+class ZlibEngine implements Engine {
+	readonly #compressing: boolean;
+	#engine: Dynamic;
+	#ended = false;
+	/** The stream's first two bytes, which tell unzip's gzip from zlib. */
+	#head: number[] = [];
+
+	constructor(readonly params: ZlibParams) {
+		const { mode } = params;
+		this.#compressing = mode === DEFLATE || mode === GZIP || mode === DEFLATERAW;
+		this.#engine = this.#create();
+	}
+
+	#create(): Dynamic {
+		const { mode, windowBits, dictionary } = this.params;
+		if (this.#compressing) {
+			const wbits = mode === GZIP ? windowBits + 16 : mode === DEFLATERAW ? -windowBits : windowBits;
+			// Node hands the dictionary to zlib only for the zlib and raw formats.
+			const zdict = mode === GZIP ? undefined : dictionary;
+			const { level, memLevel, strategy } = this.params;
+			return callKw(zlibpy.compressobj, [level, zlibpy.DEFLATED, wbits, memLevel, strategy], { zdict });
+		}
+		const wbits = mode === GUNZIP ? windowBits + 16 : mode === UNZIP ? windowBits + 32 : mode === INFLATERAW ? -windowBits : windowBits;
+		return callKw(zlibpy.decompressobj, [wbits], { zdict: mode === GUNZIP ? undefined : dictionary });
+	}
+
+	reset(): void {
+		this.#engine = this.#create();
+		this.#ended = false;
+		this.#head = [];
+	}
+
+	write(input: Uint8Array, flush: number, emit: (bytes: Uint8Array) => void): void {
+		try {
+			if (this.#compressing) {
+				emit(new Uint8Array(this.#engine.compress(input)));
+				if (flush !== Z_NO_FLUSH) emit(new Uint8Array(this.#engine.flush(flush)));
+				return;
+			}
+			this.#inflate(input, flush, emit);
+		} catch (e) {
+			if (e instanceof zlibpy.error) throw fromPythonError(e);
+			throw e;
+		}
+	}
+
+	#inflate(input: Uint8Array, flush: number, emit: (bytes: Uint8Array) => void): void {
+		for (let i = 0; this.#head.length < 2 && i < input.length; i++) this.#head.push(input[i]);
+		const { mode } = this.params;
+		const gzip = mode === GUNZIP || (mode === UNZIP && this.#head[0] === 0x1f && this.#head[1] === 0x8b);
+		let data = input;
+		for (;;) {
+			if (this.#ended) {
+				if (!gzip || data.length === 0 || data[0] === 0) break;
+				this.#engine = this.#create();
+				this.#ended = false;
+			}
+			emit(new Uint8Array(this.#engine.decompress(data)));
+			if (!this.#engine.eof) break;
+			this.#ended = true;
+			data = new Uint8Array(this.#engine.unused_data);
+		}
+		if (flush === Z_FINISH && !this.#ended) throw engineError("unexpected end of file", Z_BUF_ERROR);
+	}
+}
+
+/** `internal:brotli` decoder status: input exhausted before the end, and failed. */
+const BROTLI_NEEDS_MORE_INPUT = 0;
+const BROTLI_FAILED = 3;
+
+/**
+ * libbrotli: the flush kind is the encoder operation; a decoder failure is Node's
+ * "Decompression failed" with `code` `ERR_` + libbrotli's error name, and the finishing
+ * flush of a truncated stream is "unexpected end of file".
+ */
+class BrotliEngine implements Engine {
+	#handle: Dynamic;
+
+	constructor(readonly params: BrotliParams) {
+		this.#handle = this.#create();
+	}
+
+	#create(): Dynamic {
+		const encoding = this.params.mode === BROTLI_ENCODE;
+		const handle = encoding ? brotli.createEncoder() : brotli.createDecoder();
+		for (const [key, value] of this.params.settings) {
+			const accepted = encoding ? brotli.setEncoderParameter(handle, key, value) : brotli.setDecoderParameter(handle, key, value);
+			if (!accepted) throw codedError("ERR_ZLIB_INITIALIZATION_FAILED", "Initialization failed");
+		}
+		return handle;
+	}
+
+	reset(): void {
+		this.#handle = this.#create();
+	}
+
+	write(input: Uint8Array, flush: number, emit: (bytes: Uint8Array) => void): void {
+		if (this.params.mode === BROTLI_ENCODE) {
+			emit(brotli.encode(this.#handle, input, flush));
+			return;
+		}
+		emit(brotli.decode(this.#handle, input));
+		const status = brotli.decoderStatus(this.#handle);
+		if (status === BROTLI_FAILED) {
+			const name = String(brotli.decoderError(this.#handle));
+			const err: Dynamic = new Error("Decompression failed");
+			err.errno = (constants as Record<string, number>)[`BROTLI_DECODER${name}`] ?? 0;
+			err.code = `ERR_${name}`;
+			throw err;
+		}
+		if (flush === BROTLI_OPERATION_FINISH && status === BROTLI_NEEDS_MORE_INPUT) {
+			throw engineError("unexpected end of file", Z_BUF_ERROR);
+		}
+	}
+}
+
+/** Marks the zero-length chunks `flush()` writes with their flush kind. */
+const kFlushFlag = Symbol("kFlushFlag");
+/** One zero-length chunk per flush kind (Node's kFlushBuffers). */
+const kFlushBuffers: Buffer[] = [];
+for (let kind = Z_NO_FLUSH; kind <= Z_BLOCK; kind++) {
+	const chunk: Dynamic = Buffer.alloc(0);
+	chunk[kFlushFlag] = kind;
+	kFlushBuffers[kind] = chunk;
+}
+
+/** Rank of each flush kind (by value), from Z_NO_FLUSH up through Z_BLOCK, Z_PARTIAL_FLUSH, Z_SYNC_FLUSH, Z_FULL_FLUSH, Z_FINISH. */
+const FLUSHINESS = [0, 2, 3, 4, 5, 1];
+
+/**
+ * Node's ZlibBase: each written chunk goes through the engine under the default flush kind
+ * (the last one also under `finishFlush`), its output pushed in `chunkSize` pieces; an
+ * engine error destroys the stream with it.
+ */
+class ZlibBase extends Transform {
+	bytesWritten = 0;
+	_handle: Engine | null;
+	_chunkSize: number;
+	_defaultFlushFlag: number;
+	_finishFlushFlag: number;
+	_defaultFullFlushFlag: number;
+	_maxOutputLength: number;
+
+	constructor(opts: Dynamic, handle: Engine, options: StreamOptions, fullFlush: number) {
+		if (opts?.encoding || opts?.objectMode || opts?.writableObjectMode) {
+			opts = { ...opts, encoding: null, objectMode: false, writableObjectMode: false };
+		}
+		super({ autoDestroy: true, ...opts });
+		this._handle = handle;
+		this._chunkSize = options.chunkSize;
+		this._defaultFlushFlag = options.flush;
+		this._finishFlushFlag = options.finishFlush;
+		this._defaultFullFlushFlag = fullFlush;
+		this._maxOutputLength = options.maxOutputLength;
+	}
+
+	_transform(chunk: Dynamic, _encoding: string, callback: (error?: unknown) => void): void {
+		let flushFlag = this._defaultFlushFlag;
+		// A zero-length chunk from `flush()` carries its flush kind.
+		if (typeof chunk[kFlushFlag] === "number") flushFlag = chunk[kFlushFlag];
+		// The last chunk also applies `finishFlush`, unless its own kind flushes more.
+		if (this.writableEnded && this.writableLength === chunk.byteLength && FLUSHINESS[this._finishFlushFlag] > FLUSHINESS[flushFlag]) {
+			flushFlag = this._finishFlushFlag;
+		}
+		const handle = this._handle;
+		if (handle === null) {
+			nextTick(callback);
+			return;
+		}
+		try {
+			handle.write(chunk, flushFlag, bytes => {
+				for (let offset = 0; offset < bytes.length; offset += this._chunkSize) {
+					this.push(Buffer.from(bytes.buffer, bytes.byteOffset + offset, Math.min(this._chunkSize, bytes.length - offset)));
+				}
+			});
+		} catch (error) {
+			callback(error);
+			return;
+		}
+		this.bytesWritten += chunk.byteLength;
+		callback();
+	}
+
+	_flush(callback: (error?: unknown) => void): void {
+		this._transform(Buffer.alloc(0), "", callback);
+	}
+
+	_final(callback: (error?: unknown) => void): void {
+		callback();
+	}
+
+	/** Flushes pending output with `kind` (by default a full flush), then calls back. */
+	flush(kind?: Dynamic, callback?: Dynamic): void {
+		if (typeof kind === "function" || (kind === undefined && !callback)) {
+			callback = kind;
+			kind = this._defaultFullFlushFlag;
+		}
+		if (this.writableFinished) {
+			if (callback) nextTick(callback);
+		} else if (this.writableEnded) {
+			if (callback) this.once("end", callback);
+		} else {
+			this.write(kFlushBuffers[kind], "", callback);
+		}
+	}
+
+	/** Destroys the stream; `callback` runs once it has finished. */
+	close(callback?: Dynamic): void {
+		if (callback) finished(this, callback);
+		this.destroy();
+	}
+
+	_destroy(err: Dynamic, callback: (error?: unknown) => void): void {
+		this._handle = null;
+		callback(err);
+	}
+
+	/** Starts the stream over, discarding the engine's state. */
+	reset(): void {
+		if (this._handle === null) throw new Error("zlib binding closed");
+		this._handle.reset();
+	}
+}
+
+/** Node's `Zlib`: a ZlibBase over one of the seven zlib modes. */
+class Zlib extends ZlibBase {
+	_level: number;
+	_strategy: number;
+
+	constructor(opts: Dynamic, mode: number) {
+		const params = deflateParams(opts, mode);
+		super(opts, new ZlibEngine(params), params, Z_FULL_FLUSH);
+		this._level = params.level;
+		this._strategy = params.strategy;
+	}
+}
+
+/** Node's `Brotli`: a ZlibBase over a libbrotli encoder or decoder. */
+class Brotli extends ZlibBase {
+	constructor(opts: Dynamic, mode: number) {
+		const params = brotliParams(opts, mode);
+		super(opts, new BrotliEngine(params), params, BROTLI_OPERATION_FLUSH);
+	}
+}
+
+/** zlib-format compression stream. */
+export class Deflate extends Zlib {
+	constructor(opts?: unknown) { super(opts, DEFLATE); }
+}
+/** zlib-format decompression stream. */
+export class Inflate extends Zlib {
+	constructor(opts?: unknown) { super(opts, INFLATE); }
+}
+/** gzip compression stream. */
+export class Gzip extends Zlib {
+	constructor(opts?: unknown) { super(opts, GZIP); }
+}
+/** gzip decompression stream, including concatenated members. */
+export class Gunzip extends Zlib {
+	constructor(opts?: unknown) { super(opts, GUNZIP); }
+}
+/** Raw deflate compression stream. */
+export class DeflateRaw extends Zlib {
+	constructor(opts?: unknown) { super(opts, DEFLATERAW); }
+}
+/** Raw deflate decompression stream. */
+export class InflateRaw extends Zlib {
+	constructor(opts?: unknown) { super(opts, INFLATERAW); }
+}
+/** Decompression stream for gzip or zlib input, told apart by the header. */
+export class Unzip extends Zlib {
+	constructor(opts?: unknown) { super(opts, UNZIP); }
+}
+/** Brotli compression stream. */
+export class BrotliCompress extends Brotli {
+	constructor(opts?: unknown) { super(opts, BROTLI_ENCODE); }
+}
+/** Brotli decompression stream. */
+export class BrotliDecompress extends Brotli {
+	constructor(opts?: unknown) { super(opts, BROTLI_DECODE); }
+}
+
+export function createDeflate(options?: unknown): Deflate { return new Deflate(options); }
+export function createInflate(options?: unknown): Inflate { return new Inflate(options); }
+export function createGzip(options?: unknown): Gzip { return new Gzip(options); }
+export function createGunzip(options?: unknown): Gunzip { return new Gunzip(options); }
+export function createDeflateRaw(options?: unknown): DeflateRaw { return new DeflateRaw(options); }
+export function createInflateRaw(options?: unknown): InflateRaw { return new InflateRaw(options); }
+export function createUnzip(options?: unknown): Unzip { return new Unzip(options); }
+export function createBrotliCompress(options?: unknown): BrotliCompress { return new BrotliCompress(options); }
+export function createBrotliDecompress(options?: unknown): BrotliDecompress { return new BrotliDecompress(options); }
+
+function zlibRun(params: ZlibParams | ZstdParams | BrotliParams, input: Uint8Array): Buffer | Error {
 	const { mode } = params;
 	if ("zstdOptions" in params) {
 		const chunks: Buffer[] = [];
@@ -527,7 +898,24 @@ function zlibRun(params: ZlibParams | ZstdParams, input: Uint8Array): Buffer | E
 		catch (error) { return error instanceof Error ? error : new Error(String(error)); }
 		return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 	}
+	if ("settings" in params) return brotliRun(params, input);
 	return mode === DEFLATE || mode === DEFLATERAW || mode === GZIP ? compress(params, input) : decompress(params, input);
+}
+
+/** One Brotli pass over `input` under `finishFlush`, as Node's `processChunkSync`. */
+function brotliRun(params: BrotliParams, input: Uint8Array): Buffer | Error {
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		new BrotliEngine(params).write(input, params.finishFlush, bytes => {
+			total += bytes.length;
+			chunks.push(bytes);
+		});
+	} catch (error) {
+		return error instanceof Error ? error : new Error(String(error));
+	}
+	if (total > params.maxOutputLength) return bufferTooLarge(params.maxOutputLength);
+	return Buffer.concat(chunks, total);
 }
 
 function zlibBufferSync(mode: number, buffer: unknown, opts: unknown): Buffer {
@@ -564,6 +952,11 @@ export function zstdCompressSync(buffer: unknown, opts?: unknown): Buffer { retu
 export function zstdDecompressSync(buffer: unknown, opts?: unknown): Buffer { return zlibBufferSync(constants.ZSTD_DECOMPRESS, buffer, opts); }
 export function zstdCompress(buffer: unknown, opts: unknown, callback?: unknown): void { zlibBuffer(constants.ZSTD_COMPRESS, buffer, opts, callback); }
 export function zstdDecompress(buffer: unknown, opts: unknown, callback?: unknown): void { zlibBuffer(constants.ZSTD_DECOMPRESS, buffer, opts, callback); }
+
+export function brotliCompressSync(buffer: unknown, opts?: unknown): Buffer { return zlibBufferSync(BROTLI_ENCODE, buffer, opts); }
+export function brotliDecompressSync(buffer: unknown, opts?: unknown): Buffer { return zlibBufferSync(BROTLI_DECODE, buffer, opts); }
+export function brotliCompress(buffer: unknown, opts: unknown, callback?: unknown): void { zlibBuffer(BROTLI_ENCODE, buffer, opts, callback); }
+export function brotliDecompress(buffer: unknown, opts: unknown, callback?: unknown): void { zlibBuffer(BROTLI_DECODE, buffer, opts, callback); }
 
 export function deflateSync(buffer: unknown, opts?: unknown): Buffer {
 	return zlibBufferSync(DEFLATE, buffer, opts);
@@ -619,6 +1012,10 @@ export function crc32(data: unknown, value: unknown = 0): number {
 }
 
 const zlib = {
+	Deflate, Inflate, Gzip, Gunzip, DeflateRaw, InflateRaw, Unzip, BrotliCompress, BrotliDecompress,
+	createDeflate, createInflate, createGzip, createGunzip, createDeflateRaw, createInflateRaw, createUnzip,
+	createBrotliCompress, createBrotliDecompress,
+	brotliCompress, brotliCompressSync, brotliDecompress, brotliDecompressSync,
 	ZstdCompress, ZstdDecompress, createZstdCompress, createZstdDecompress,
 	zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync,
 	crc32,
