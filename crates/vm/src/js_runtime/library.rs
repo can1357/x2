@@ -37,6 +37,13 @@ pub(super) fn buffer_codecs(vm: &mut VmThread) -> PyResult<Value> {
     Ok(value)
 }
 
+/// The cached built-in module `specifier` once something loaded it; never loads it.
+pub(super) fn loaded(vm: &mut VmThread, specifier: &str) -> PyResult<Option<Value>> {
+    let Some(cache) = Gc::<Dict>::exact(vm.state(&LOADED)) else { return Ok(None) };
+    let key = new_str(&mut vm.rt, specifier)?;
+    dict::lookup(&mut vm.rt, cache, key)
+}
+
 /// Loads a built-in module into the JS cache; never registers it with the Python importer.
 pub(super) fn load(vm: &mut VmThread, specifier: &str) -> PyResult<Value> {
     let index = LIBRARY

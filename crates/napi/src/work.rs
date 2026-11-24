@@ -97,21 +97,54 @@ static DRIVER: LoopDriver = LoopDriver {
         // SAFETY: the thread's live loop.
         unsafe { uv::uv_backend_fd(loop_) as RawFd }
     }),
-    timeout: || {
-        let loop_ = current_loop()?;
-        // SAFETY: as above.
-        let millis = unsafe {
-            uv::uv_update_time(loop_);
-            uv::uv_backend_timeout(loop_)
-        };
-        u64::try_from(millis).ok().map(Duration::from_millis)
-    },
+    // SAFETY: current_loop returns the calling thread's initialized loop.
+    timeout: || unsafe { backend_timeout(current_loop()?) },
     alive: || current_loop().is_some_and(|loop_| {
         // SAFETY: as above.
         unsafe { uv::uv_loop_alive(loop_) != 0 }
     }),
     run: run_loop,
 };
+
+/// libuv returns zero both for runnable work and for a loop that `uv_run` would
+/// immediately leave. Only the former is a deadline for the embedding JS host.
+///
+/// # Safety
+/// `loop_` is initialized and owned by the calling thread.
+unsafe fn backend_timeout(loop_: *mut uv::uv_loop_t) -> Option<Duration> {
+    // SAFETY: caller owns the live loop throughout the queries.
+    let millis = unsafe {
+        if uv::uv_loop_alive(loop_) == 0 {
+            return None;
+        }
+        uv::uv_update_time(loop_);
+        uv::uv_backend_timeout(loop_)
+    };
+    u64::try_from(millis).ok().map(Duration::from_millis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, backend_timeout, uv};
+
+    #[test]
+    fn inactive_loop_has_no_host_deadline_but_closing_handles_do() {
+        let mut timer = Box::<uv::uv_timer_t>::new_uninit();
+        // SAFETY: this test owns the loop and keeps the initialized timer's storage
+        // alive through its close callback phase. No other thread accesses the loop.
+        unsafe {
+            let loop_ = uv::uv_loop_new();
+            assert!(!loop_.is_null());
+            assert_eq!(backend_timeout(loop_), None);
+            assert_eq!(uv::uv_timer_init(loop_, timer.as_mut_ptr()), 0);
+            uv::uv_close(timer.as_mut_ptr().cast(), None);
+            assert_eq!(backend_timeout(loop_), Some(Duration::ZERO));
+            uv::uv_run(loop_, uv::uv_run_mode_UV_RUN_NOWAIT);
+            assert_eq!(backend_timeout(loop_), None);
+            uv::uv_loop_delete(loop_);
+        }
+    }
+}
 
 /// One non-blocking turn of the thread's loop, in a handle scope.
 fn run_loop(vm: &mut VmThread) -> PyResult<()> {
