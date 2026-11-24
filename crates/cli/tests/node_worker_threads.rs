@@ -3,7 +3,8 @@
 //! what Node 26 printed for it (the `.out` file next to it, recorded with `node <probe>.js`):
 //! messages and transfers between a parent and its workers, `SharedArrayBuffer` memory shared
 //! with them under `Atomics` (including `wait`/`notify` across threads), and errors, exit codes
-//! and `terminate()` inside workers.
+//! and `terminate()` inside workers. `web_worker.js` exercises Bun's web `Worker` global, so
+//! its expectation (`web_worker.bun.out`) was recorded with `bun web_worker.js`.
 
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
@@ -20,8 +21,13 @@ const TIERS: [&[&str]; 3] = [
 
 /// Runs `<probe>.js` in every tier and compares its stdout with `<probe>.out`.
 fn check(probe: &str) {
+    check_against(probe, &format!("{probe}.out"));
+}
+
+/// Runs `<probe>.js` in every tier and compares its stdout with the recorded `expected` file.
+fn check_against(probe: &str, expected: &str) {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/node_worker_threads");
-    let expected = std::fs::read_to_string(data.join(format!("{probe}.out"))).expect("read the recorded output");
+    let expected = std::fs::read_to_string(data.join(expected)).expect("read the recorded output");
     for flags in TIERS {
         let output = Command::new(support::x2())
             .args(flags)
@@ -59,4 +65,9 @@ fn shared_array_buffers_and_atomics_across_workers() {
 #[test]
 fn errors_exit_codes_and_terminate_in_workers() {
     check("errors_exit");
+}
+
+#[test]
+fn web_worker_global_and_worker_scope_events() {
+    check_against("web_worker", "web_worker.bun.out");
 }

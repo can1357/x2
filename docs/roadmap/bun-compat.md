@@ -414,8 +414,11 @@ Web tests: `js/web/{fetch 73, websocket 33, request 4, abort 3, url 3, urlpatter
   environment data exist, with `SharedArrayBuffer` memory and `Atomics.wait`/`notify` shared
   across workers and worker output relayed through the parent. `MessageChannel` endpoints
   transfer in worker messages or `structuredClone`, preserving pending messages;
-  `receiveMessageOnPort` polls one message without running the event loop. Still missing:
-  `BroadcastChannel`, `eval` workers, the worker stdio streams and the web `Worker` global.
+  `receiveMessageOnPort` polls one message without running the event loop. The web `Worker`
+  global wraps a worker in an EventTarget (`open`/`message`/`error`/`close` events), and a
+  worker's scope has Bun's `self`, `postMessage` and `onmessage`. Still missing:
+  `BroadcastChannel`, `eval` workers, the worker stdio streams, `Worker`'s `preload` option and
+  the scope's `unhandledrejection` event.
   Web tests: `js/web/{workers 15, broadcastchannel 4}`.
 - **`node:async_hooks`**: `AsyncLocalStorage` and `AsyncResource` capture a per-thread context.
   Promise reactions and `await` capture it at subscription, timers and I/O watches at creation.

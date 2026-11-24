@@ -104,6 +104,97 @@ export class CustomEvent<T = unknown> extends Event {
     }
 }
 
+/** A message from a `Worker`, a worker's global scope or a port; `ports` is frozen. */
+export class MessageEvent<T = unknown> extends Event {
+    readonly data: T | null;
+    readonly origin: string;
+    readonly lastEventId: string;
+    readonly source: unknown;
+    readonly ports: readonly unknown[];
+
+    constructor(
+        type: string,
+        options: EventOptions & { data?: T; origin?: string; lastEventId?: string; source?: unknown; ports?: Iterable<unknown> } = {},
+    ) {
+        super(type, options);
+        this.data = options?.data ?? null;
+        this.origin = String(options?.origin ?? "");
+        this.lastEventId = String(options?.lastEventId ?? "");
+        this.source = options?.source ?? null;
+        this.ports = Object.freeze([...(options?.ports ?? [])]);
+    }
+}
+
+/** An uncaught error, as a `Worker` and a worker's global scope report it. */
+export class ErrorEvent extends Event {
+    readonly message: string;
+    readonly filename: string;
+    readonly lineno: number;
+    readonly colno: number;
+    readonly error: unknown;
+
+    constructor(
+        type: string,
+        options: EventOptions & { message?: string; filename?: string; lineno?: number; colno?: number; error?: unknown } = {},
+    ) {
+        super(type, options);
+        this.message = String(options?.message ?? "");
+        this.filename = String(options?.filename ?? "");
+        this.lineno = Number(options?.lineno) >>> 0;
+        this.colno = Number(options?.colno) >>> 0;
+        this.error = options?.error ?? null;
+    }
+}
+
+/** The `error` event reporting the uncaught `reason`, with its text as the message (a
+ * generic one when `String` throws on it). */
+export function uncaughtErrorEvent(reason: unknown, options: EventOptions = {}): ErrorEvent {
+    let message: string;
+    try {
+        message = String(reason);
+    } catch {
+        message = "Uncaught error";
+    }
+    return new ErrorEvent("error", { ...options, error: reason, message });
+}
+
+/** The end of a connection or a `Worker`: `code` is a `Worker`'s exit code. */
+export class CloseEvent extends Event {
+    readonly wasClean: boolean;
+    readonly code: number;
+    readonly reason: string;
+
+    constructor(type: string, options: EventOptions & { wasClean?: boolean; code?: number; reason?: string } = {}) {
+        super(type, options);
+        this.wasClean = Boolean(options?.wasClean);
+        this.code = Number(options?.code) & 0xffff;
+        this.reason = String(options?.reason ?? "");
+    }
+}
+
+/** Defines `on<type>` handler attributes on `object`, a prototype of EventTargets or a scope
+ * standing in for `targetOf(scope)`: assigning a function makes it that type's handler
+ * listener, assigning anything else removes it. */
+export function defineEventHandlers(
+    object: object,
+    types: readonly string[],
+    targetOf: (self: Dynamic) => EventTarget = self => self,
+): void {
+    for (const type of types) {
+        const key = Symbol(`on${type}`);
+        Object.defineProperty(object, `on${type}`, {
+            configurable: true,
+            get(this: Dynamic) { return (targetOf(this) as Dynamic)[key] ?? null; },
+            set(this: Dynamic, handler: unknown) {
+                const target: Dynamic = targetOf(this);
+                target.removeEventListener(type, target[key] ?? null);
+                target[key] = typeof handler === "function" ? handler : null;
+                target.addEventListener(type, target[key]);
+            },
+        });
+    }
+}
+
 /** Node's per-target listener limit and whether its leak warning was given (`events`'s
  * `setMaxListeners`/`getMaxListeners` read and write them). */
 const kMaxEventTargetListeners: symbol = EventEmitter.kMaxEventTargetListeners;
@@ -238,7 +329,6 @@ type AbortState = {
     aborted: boolean;
     reason: unknown;
     algorithms: Set<() => void>;
-    onabort: ((event: Event) => void) | null;
 };
 
 const abortStateKey = Symbol("AbortSignal.state");
@@ -270,22 +360,16 @@ function abort(signal: AbortSignal, reason: unknown): void {
 /** A cancellation signal containing a stable reason and one abort event. */
 export class AbortSignal extends EventTarget {
     readonly [abortStateKey]: AbortState;
+    declare onabort: ((event: Event) => void) | null;
 
     constructor(token: symbol) {
         super();
         if (token !== signalToken) throw new TypeError("Illegal constructor");
-        this[abortStateKey] = { aborted: false, reason: undefined, algorithms: new Set(), onabort: null };
+        this[abortStateKey] = { aborted: false, reason: undefined, algorithms: new Set() };
     }
 
     get aborted(): boolean { return abortState(this).aborted; }
     get reason(): unknown { return abortState(this).reason; }
-    get onabort(): ((event: Event) => void) | null { return abortState(this).onabort; }
-    set onabort(listener: ((event: Event) => void) | null) {
-        const state = abortState(this);
-        this.removeEventListener("abort", state.onabort);
-        state.onabort = typeof listener === "function" ? listener : null;
-        this.addEventListener("abort", state.onabort);
-    }
 
     /** Throws the reason when cancellation has been requested. */
     throwIfAborted(): void { if (this.aborted) throw this.reason; }
@@ -327,6 +411,8 @@ export class AbortSignal extends EventTarget {
         return signal;
     }
 }
+
+defineEventHandlers(AbortSignal.prototype, ["abort"]);
 
 /** Owns an AbortSignal and can request its cancellation. */
 export class AbortController {

@@ -28,6 +28,14 @@
 // before the `exit` event. A pipe holds 64 KiB: a worker writing more blocks until its parent
 // reads, which it cannot while it blocks in `Atomics.wait`.
 //
+// A worker's global scope is Bun's: `self` is `globalThis`, `postMessage` posts to the parent,
+// and `addEventListener`/`removeEventListener`/`dispatchEvent` and the `onmessage`,
+// `onmessageerror`, `onerror` handlers belong to an EventTarget standing in for the scope.
+// Its `message` listeners receive what the parent posts as `MessageEvent`s (alongside
+// `parentPort`'s) and keep the worker alive as `parentPort` ones do; its `error` listeners see
+// the worker's fatal error as an `ErrorEvent` before the parent does (cancelling it does not
+// stop the report). No `unhandledrejection` event is dispatched.
+//
 // `MessageChannel` makes two native endpoints. Transferring one moves its still-native queue,
 // including messages not yet read; `receiveMessageOnPort` polls a single entry synchronously.
 //
@@ -44,6 +52,7 @@ import * as natives from "internal:worker";
 import { codedError, invalidArgType } from "internal:errors";
 import { registerMessagePortTransfer } from "internal:clone";
 import { deserialize, serialize } from "internal:serialize";
+import { EventTarget, MessageEvent, defineEventHandlers, eventTargetListeners, uncaughtErrorEvent } from "internal:event-target";
 import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 
@@ -515,6 +524,55 @@ export const resourceLimits: Dynamic = {};
 export let workerData: unknown = null;
 export let parentPort: MessagePort | null = null;
 
+/** A worker's global scope (see the module notes): relays `port`'s messages while it has
+ * `message` listeners. */
+class WorkerScope extends EventTarget {
+	#port: MessagePort;
+	#relaying = false;
+	#relay = (data: unknown): void => {
+		this.dispatchEvent(new MessageEvent("message", { data }));
+		// A `once` listener may have been the last one.
+		this.#sync();
+	};
+
+	constructor(port: MessagePort) {
+		super();
+		this.#port = port;
+		port.on("messageerror", (error: unknown) => this.dispatchEvent(new MessageEvent("messageerror", { data: error })));
+	}
+
+	addEventListener(type: string, callback: Dynamic, options?: Dynamic): void {
+		super.addEventListener(type, callback, options);
+		this.#sync();
+	}
+
+	removeEventListener(type: string, callback: Dynamic, options?: Dynamic): void {
+		super.removeEventListener(type, callback, options);
+		this.#sync();
+	}
+
+	#sync(): void {
+		const listening = eventTargetListeners(this, "message").length > 0;
+		if (listening === this.#relaying) return;
+		this.#relaying = listening;
+		if (listening) this.#port.on("message", this.#relay);
+		else this.#port.off("message", this.#relay);
+	}
+}
+
+/** Makes `globalThis` the worker scope that posts to and hears from `port`. */
+function installScope(port: MessagePort): WorkerScope {
+	const scope = new WorkerScope(port);
+	const global: Dynamic = globalThis;
+	global.self = globalThis;
+	global.postMessage = (message: unknown, transfer?: unknown) => port.postMessage(message, transfer);
+	global.addEventListener = scope.addEventListener.bind(scope);
+	global.removeEventListener = scope.removeEventListener.bind(scope);
+	global.dispatchEvent = scope.dispatchEvent.bind(scope);
+	defineEventHandlers(globalThis, ["message", "messageerror", "error"], () => scope);
+	return scope;
+}
+
 /** Sets up this interpreter's side of worker channel `id`: its options, `parentPort`, the
  * error report to the parent, and the `online` message. */
 function startWorker(): void {
@@ -526,6 +584,7 @@ function startWorker(): void {
 	if (init.env !== undefined) process.env = init.env;
 	environmentData = init.environmentData;
 	parentPort = new MessagePort(portToken, handle);
+	const scope = installScope(parentPort);
 	// Install the unreferenced startup watch so terminate() can wake a parked worker even
 	// if it subsequently closes or transfers parentPort.
 	endpointOf(parentPort)!.listen();
@@ -533,6 +592,7 @@ function startWorker(): void {
 	// custom fields), which the structured clone of an error drops; an error that cannot be
 	// cloned goes as an `Error` with its text.
 	loop.setFatalHandler((reason: unknown) => {
+		scope.dispatchEvent(uncaughtErrorEvent(reason));
 		const extra: Dynamic = {};
 		if (reason !== null && typeof reason === "object") {
 			try {

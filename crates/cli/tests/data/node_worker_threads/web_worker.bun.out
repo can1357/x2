@@ -1,0 +1,31 @@
+function function function function
+MessageEvent message {"a":1} "" 7 null 0 true true
+MessageEvent defaults null "" "" null 0
+ErrorEvent error m f.js 2 3 5 true true
+ErrorEvent defaults "" "" 0 0 null
+CloseEvent close 1000 bye true true
+CloseEvent defaults 0 "" false
+worker number function function function true null
+echo transferred 0
+echo open Event
+echo message MessageEvent message ["scope","object",true,"function","function",null]
+echo message MessageEvent message {"echo":{"n":1,"list":[1,"two"]},"cls":"MessageEvent","type":"message","ports":0}
+echo message MessageEvent message {"echo":"second","cls":"MessageEvent","type":"message","ports":0}
+echo message MessageEvent message "3,4,5"
+echo close CloseEvent 0 "Worker terminated normally" true
+listener open Event
+listener message ["a","b"]
+listener close CloseEvent 0 "Worker terminated normally" true
+quiet open Event
+quiet message quiet {"k":[1,2]}
+quiet close CloseEvent 0 "Worker terminated normally" true
+throw open Event
+throw message ["scope error","ErrorEvent",true]
+throw error ErrorEvent error string true
+throw close CloseEvent 1 "Worker exited abnormally" false
+exit open Event
+exit close CloseEvent 7 "Worker exited abnormally" false
+park open Event
+park message parked
+park terminate returns undefined
+park close CloseEvent 0 "Worker terminated normally" true
