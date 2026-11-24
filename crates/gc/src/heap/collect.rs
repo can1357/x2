@@ -44,7 +44,10 @@ const STRESS_MINORS_PER_MAJOR: u32 = 8;
 const MIN_SLICE: usize = 1024;
 
 /// A marking slice traces this many objects per object allocated since the previous one.
-const SLICE_RATE: usize = 4;
+pub(super) const SLICE_RATE: usize = 4;
+
+/// Soft target for ordinary marking (weak processing and finalization are atomic).
+const MARK_TARGET: Duration = Duration::from_millis(4);
 
 /// Mark-stack capacity, in references, a major collection keeps when it ends (8 KiB).
 const MARK_STACK_KEPT: usize = 1024;
@@ -420,7 +423,7 @@ impl Heap {
         }
         self.start_major();
         record_roots(self.tracer.pending());
-        self.finish_major(false);
+        self.finish_major(None);
         self.leave(started);
     }
 
@@ -562,7 +565,7 @@ impl Heap {
     fn collect_minor_or_finish(&mut self) {
         let started = self.enter();
         if self.marking {
-            self.finish_major(false);
+            self.finish_major(None);
         } else {
             self.minor(None);
         }
@@ -584,8 +587,9 @@ impl Heap {
             };
             self.stats.mark_slices += 1;
             if self.mark_slice(budget) {
-                self.finish_major(!self.config.stress);
-            } else {
+                self.finish_major((!self.config.stress).then_some(pending));
+            }
+            if self.marking {
                 self.bytes_at_slice = self.stats.bytes_allocated;
                 self.objects_at_slice = self.stats.objects_allocated;
                 self.reclaimed = (0, 0);
@@ -603,7 +607,7 @@ impl Heap {
                     self.stats.mark_slices += 1;
                     let budget = self.slice_budget(pending);
                     if self.mark_slice(budget) {
-                        self.finish_major(true);
+                        self.finish_major(Some(pending));
                     }
                 }
             }
@@ -643,7 +647,7 @@ impl Heap {
 
     fn finish_cycle_inner(&mut self) {
         let started = self.enter();
-        self.finish_major(false);
+        self.finish_major(None);
         self.leave(started);
     }
 
@@ -948,7 +952,7 @@ impl Heap {
             // Compare this minor to its allocation interval, not time since an older
             // minor across a major cycle. Idle intervals do not encourage growth.
             let costly = previous != 0 && interval > 0 && elapsed.as_nanos() * 16 >= interval as u128;
-            self.nursery.after_minor(&census, costly);
+            self.nursery.after_minor(&census, costly, elapsed);
             if self.nursery.bytes < before {
                 self.arenas.trim_cache(self.nursery.bytes / ARENA_SIZE);
             }
@@ -980,6 +984,8 @@ impl Heap {
     fn start_major(&mut self) {
         debug_assert!(!self.marking, "a major cycle is already in progress");
         self.marking = true;
+        self.remark_deferred = false;
+        self.set_slice_interval();
         let mut tracer = mem::take(&mut self.tracer);
         self.push_major_roots(&mut tracer);
         self.tracer = tracer;
@@ -988,20 +994,42 @@ impl Heap {
         self.external_at_slice = self.external_since_collection;
     }
 
+    /// Move the *trigger*, rather than capping marking after allocation already incurred
+    /// the work. Small allocations then buy smaller slices at the same overall rate; a
+    /// genuinely large allocation still pays its share before it can grow the heap.
+    fn set_slice_interval(&mut self) {
+        let nursery = self.nursery.bytes as u128;
+        let live = self.stats.live_objects.max(1) as u128;
+        self.slice_bytes = (nursery * self.slice_work as u128 / live)
+            .min(nursery.div_ceil(4))
+            .max(1) as u64;
+    }
+
     /// One marking slice of at most `budget` objects; true once the mark stack is empty.
     fn mark_slice(&mut self, budget: usize) -> bool {
         let started = Instant::now();
         let mut tracer = mem::take(&mut self.tracer);
         let done = self.mark(&mut tracer, Mark::Major, budget);
         self.tracer = tracer;
-        self.stats.major_time += started.elapsed();
+        let elapsed = started.elapsed();
+        self.stats.major_time += elapsed;
+        if !done && !self.config.stress {
+            // A nonterminal walk completed exactly `budget` fresh objects. Its elapsed
+            // time also includes duplicate gray edges and the objects' trace callbacks.
+            let work = (budget as u128 * MARK_TARGET.as_nanos() / elapsed.as_nanos().max(1))
+                .clamp(MIN_SLICE as u128, (2 * self.slice_work).min(65_536) as u128);
+            self.slice_work = work as usize;
+            self.set_slice_interval();
+        }
         done
     }
 
     /// The final, stop-the-world phase of a major cycle: rescans the roots, the marked
     /// remembered owners and the marked objects allocated during the cycle, finishes
-    /// marking, and sweeps the whole heap. Only a normal automatic finish samples old deaths.
-    fn finish_major(&mut self, sample: bool) {
+    /// marking, and sweeps the whole heap. A normal automatic step carries its pending
+    /// allocation, may defer a long remark walk once, and samples old deaths on completion.
+    fn finish_major(&mut self, pending: Option<usize>) {
+        let sample = pending.is_some();
         let started = Instant::now();
         let heap_size = self.live_object_count();
         self.verify_point("before a major collection's final phase");
@@ -1023,7 +1051,22 @@ impl Heap {
         for object in marked_young {
             self.trace_children(object, &mut tracer);
         }
-        self.mark(&mut tracer, Mark::Major, usize::MAX);
+        let budget = if !self.remark_deferred && pending.is_some_and(|n| n < self.nursery.bytes) {
+            self.slice_work
+        } else {
+            usize::MAX
+        };
+        if !self.mark(&mut tracer, Mark::Major, budget) {
+            // All marked dirty-card edges are now marked or on this stack. Later partial
+            // writes will dirty cards again; whole owners remain remembered throughout.
+            // Do not clear any weak entry, discover finalizers, or reclaim until a fresh
+            // remark completes. Limit this to one retry so root churn cannot starve sweep.
+            self.remark_deferred = true;
+            self.tracer = tracer;
+            *self.remembered.get_mut() = remembered;
+            self.stats.major_time += started.elapsed();
+            return;
+        }
         self.settle_ephemerons(&mut tracer, Mark::Major, Scope::Full);
         if self.save_garbage
             && let Some(found) = self.cyclic_census
@@ -1155,8 +1198,10 @@ impl Heap {
     fn push_major_roots(&mut self, tracer: &mut Tracer) {
         self.report_roots(tracer, CollectionKind::Major);
         self.scan_native_stack(tracer);
-        for object in self.arenas.frozen().chain(self.large.frozen()) {
-            tracer.object(object.as_ptr());
+        if self.frozen_objects != 0 {
+            for object in self.arenas.frozen().chain(self.large.frozen()) {
+                tracer.object(object.as_ptr());
+            }
         }
         for object in self.finalizers.queued() {
             tracer.object(object.as_ptr());
@@ -2743,6 +2788,22 @@ mod tests {
     }
 
     #[test]
+    fn large_live_heap_triggers_earlier_without_deferring_mark_work() {
+        let mut fixture = Fixture::small();
+        let heap = &mut fixture.heap;
+        heap.marking = true;
+        heap.stats.live_objects = 2_000_000;
+        heap.slice_work = 8_192;
+        heap.set_slice_interval();
+        heap.refresh_limits();
+        assert!(heap.slice_bytes < heap.nursery.bytes.div_ceil(4) as u64);
+        assert!(heap.collection_due(heap.slice_bytes as usize + 1));
+        assert!(heap.slice_budget(heap.slice_bytes as usize + 1) >= heap.slice_work);
+        assert!(heap.slice_budget(heap.nursery.bytes) >= heap.stats.live_objects);
+        heap.marking = false;
+    }
+
+    #[test]
     fn external_memory_noted_during_marking_paces_the_slices() {
         let mut fixture = Fixture::small();
         let heap = &mut fixture.heap;
@@ -2794,6 +2855,28 @@ mod tests {
         collect(&mut fixture);
         assert_reclaimed(&fixture, child);
         assert_eq!(first_of(&fixture, young), int(42));
+    }
+
+    #[test]
+    fn deferred_remark_retains_gray_and_rechecks_later_stores_before_sweeping() {
+        let mut fixture = Fixture::small();
+        let owner = root_pair(&mut fixture, int(1));
+        collect_young(&mut fixture);
+        mark_to_completion(&mut fixture);
+        let mut chain = Value::NONE;
+        for _ in 0..16 {
+            chain = value(fixture.pair(chain, Value::NONE));
+        }
+        fixture.roots().extra.push(chain);
+        fixture.heap.slice_work = 1;
+        fixture.heap.finish_major(Some(0));
+        assert!(fixture.heap.marking && fixture.heap.remark_deferred);
+        assert_eq!(fixture.heap.verify(), Ok(()));
+        let late = store_new_pair(&mut fixture, owner, Store::Barriered);
+        collect_young(&mut fixture);
+        assert!(!fixture.heap.marking);
+        assert_eq!(first_of(&fixture, late), int(42));
+        assert_eq!(fixture.heap.verify(), Ok(()));
     }
 
     #[test]

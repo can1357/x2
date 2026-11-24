@@ -46,7 +46,7 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
     - `major_growth_percent` defaults to 50, so above the floor the old-space trigger stays at 1.5× its last measured live size.
     - `major_floor` is 32 MiB or the starting nursery, whichever is larger. It avoids repeatedly tracing a small, growing old generation and does not move when the nursery adapts.
     - A second start condition paces old large leaf objects (byte strings, strs, big ints) and external memory by the marking work a major costs rather than by their own volume ("Collection triggers", Nov 18).
-  - **During a major cycle,** no minors run. Every quarter of the active nursery budget in allocation runs one marking slice instead.
+  - **During a major cycle,** no minors run. Byte and object allocation limits trigger marking slices instead; normal small allocations buy about 4 ms of marking per slice (see below).
 - **Expected effect** (measurement owed by Main, I cannot run benchmarks):
   - Short-lived objects die in minors without tracing the old heap.
   - Old-heap growth drops from 2× to 1.5× live.
@@ -116,7 +116,7 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
 - **Colours.** White = unmarked; gray = pushed on the mark stack, not yet marked; black = marked and traced (marking an object and tracing it happen together, atomically with respect to the mutator). The side mark bitmap is the authority.
 - **Cycle start.**
   - **Automatic cycle:** first completes a minor, leaving the remembered set empty. Then it pushes the precise roots, the conservative native stack and registers, the frozen objects and the finalizer queue.
-- **Slices.** At the allocation slow path, every `budget / 4` allocated, where `budget` is the active nursery size at the start of the cycle. A slice marks and traces up to `max(1024, 4 × objects allocated since the previous slice, live_objects × bytes / budget)` objects, where `bytes` counts the bytes allocated since the previous slice plus the allocation that triggered this one. The byte term keeps marking in step with allocation measured in bytes: a cycle finishes within about one budget of allocation, and a single allocation of a budget or more finishes it at once. Without it, a program that allocates mostly large buffers (a growing list: few objects per byte) marked at 1,024 objects per slice; minors are suspended during a cycle, so every buffer replaced meanwhile stayed until the cycle ended, and the marked ones until the next (peak RSS 87 MB vs CPython's 51 MB on a 1.4M-element append loop). Stress mode uses slices of 16.
+- **Slices.** Each normal slice earns `max(1024, 4 × objects allocated, live_objects × bytes / nursery_budget)` fresh marks from allocation since the preceding slice, including pending and external bytes. To spread this work out without letting allocation outpace marking, the collector moves the *next trigger*: after a nonterminal slice it estimates how many fresh marks fit in 4 ms from actual work and wall time, including duplicate edges and tracing. It triggers again when either the byte or object rate would earn that much work, and never waits longer than a quarter nursery. This is a soft target: a single large allocation pays its share at once, so programs growing large buffers do not build marking debt while minors are suspended. Stress mode uses slices of 16.
 - **Invariant kept by the barrier.** A new edge from a black object to a white object not on the mark stack is covered by a remembered owner or by a dirty card. Young objects become `OLD | WATCH` when marked. Target age alone does not make a pointer store safe to skip during incremental marking.
   - **Weak reads need no read barrier.** A referent read from a weak reference and stored anywhere is caught: in a root or a young object (both rescanned at remark), or in an old object (remembered).
 - **Remark (stop-the-world, once the mark stack is empty).** Rescans:
@@ -125,7 +125,12 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
   - the children of every *marked* remembered owner, and the dirty cards of *marked* partially dirty owners;
   - every marked object allocated during the cycle.
 
-  It then drains the mark stack. No allocation or Python code runs during remark.
+  Each remark runs without allocation or Python code. If a normal allocation-triggered
+  remark discovers more than one slice of fresh objects, it may return the remaining
+  gray stack to incremental marking once. Remembered owners stay remembered, and new
+  partial writes dirty cards again. A fresh remark must complete before any weak
+  processing or sweeping; it cannot defer a second time. Bulk allocations, stress
+  steps and explicit collections finish synchronously.
 - **End of cycle, still stop-the-world, in order:**
   1. weak sweep (part (d));
   2. finalizer discovery and resurrection (part (d));
@@ -344,7 +349,7 @@ An automatic collection step runs on the allocation slow path when a trigger is 
 
 - **Nursery:** the allocation would take the heap bytes allocated, plus the external bytes noted, since the last collection past the active nursery budget. Due: a minor collection.
 - **Object threshold:** `allocation_threshold()` objects have already been allocated since the last collection. Due: a minor collection.
-- **During a major cycle:** every quarter of the active nursery budget in allocation. Due: a marking slice; the slice that empties the mark stack also runs the final phase.
+- **During a major cycle:** when the next marking slice's byte or object allowance runs out (see [Incremental major marking](#c-incremental-major-marking)). Emptying the mark stack initiates remark (which may defer once).
 - **Major cycle start:** after a minor, when old bytes plus external bytes exceed `max(32 MiB, starting nursery, size after the last major × (100 + major_growth_percent) / 100)`. `set_major_growth_percent` changes the growth factor at run time.
 - **Major cycle start, leaf memory:** after a minor, when the old large objects of kinds `Str`, `Bytes` and `BigInt` (no references in their content: *leaf* objects) plus external bytes exceed what the last major left of them plus `max(4 × starting nursery, the bytes the last major marked besides them, (major_growth_percent / 2)% of them)`. This independent trigger can start a major below the general floor and does not move with nursery adaptation. Leaf memory costs a major no marking, so a major is due once it can free at least as many leaf bytes as it marks; growing live leaf or external memory still gets majors 1.25× apart. A minor that starts a major before an allocation of the active nursery budget or more finishes the cycle at once (that allocation's slice would finish it anyway), so the garbage it finds is freed before the allocation adds to the peak. A/B on one tree (Nov 18, `--jit=off --baseline=off`): the 20 kernels' instructions within ±0.1% (interpreter and JIT) and their collection counts identical; IoPerf's pickle loop 182 → 114 MB peak (CPython 78), micro peaks serial 216 → 168, fileio 100 → 55, bytes_slice 143 → 83, textio 202 → 182, zipf 104 → 74, mmapf 65 → 41, compress 83 → 65 MB; micro instructions +0.7–7.3% where the extra majors run (bytes_build +7.3%, zipf +6.8%, serial +5.5%, bytes_slice +2.2%, fileio +2.2%, textio +1.8%), −0.9..−1.8% on bytes_search and bytesio.
 
@@ -354,7 +359,9 @@ budget was already allocated and the pending allocation is smaller than the budg
 The budget doubles after two consecutive samples freeing at least an eighth of young bytes
 if either an eighth was promoted or the minor took at least one sixteenth of the time
 since the preceding collection finished. This accounts for root/sweep overhead even
-when most objects die young. Near-total survival alone does not grow it. Sixteen
+when most objects die young. A sampled pause longer than 12 ms instead halves the
+budget (never below its minimum); a sample over 6 ms disallows growth, even on old
+deaths at the next major, until a shorter sample. Near-total survival alone does not grow it. Sixteen
 consecutive inexpensive samples with less than an eighth surviving (including finalizer
 rescue) halve the budget. An automatic
 major also doubles the budget when automatic minors promoted at least one current nursery

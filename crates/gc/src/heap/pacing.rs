@@ -1,5 +1,7 @@
 //! Automatic nursery sizing from the bytes minor and major sweeps see.
 
+use core::time::Duration;
+
 use crate::arena::Census;
 
 pub(super) const DEFAULT_BUDGET: usize = 2 << 20;
@@ -7,12 +9,15 @@ pub(super) const DEFAULT_BUDGET: usize = 2 << 20;
 const SMALL_HEAP_MAX: usize = 16 << 20;
 pub(super) const DEFAULT_MAX_BUDGET: usize = 64 << 20;
 pub(super) const MAJOR_FLOOR: usize = 32 << 20;
+const MINOR_TARGET: Duration = Duration::from_millis(12);
 
 pub(super) struct Nursery {
     pub(super) bytes: usize,
     minimum: usize,
     maximum: usize,
     ceiling: usize,
+    /// Largest budget consistent with the latest byte-paced minor's measured pause.
+    pause_ceiling: usize,
     promoted_since_major: usize,
     /// Positive for consecutive high-survival samples, negative for low ones.
     streak: i8,
@@ -25,6 +30,7 @@ impl Nursery {
             minimum,
             maximum: maximum.max(minimum),
             ceiling: maximum.min(SMALL_HEAP_MAX).max(minimum),
+            pause_ceiling: maximum.max(minimum),
             promoted_since_major: 0,
             streak: 0,
         }
@@ -46,7 +52,22 @@ impl Nursery {
         self.promoted_since_major = self.promoted_since_major.saturating_add(promoted);
     }
 
-    pub(super) fn after_minor(&mut self, census: &Census, costly: bool) {
+    pub(super) fn after_minor(&mut self, census: &Census, costly: bool, pause: Duration) {
+        // A costly *fraction* of execution time argues for fewer scans, but not if it
+        // would make an individual pause too long. Hysteresis avoids shrinking on a
+        // near-target sample or doubling just because a pause was slightly under target.
+        self.pause_ceiling = if pause > MINOR_TARGET {
+            (self.bytes / 2).max(self.minimum)
+        } else if pause > MINOR_TARGET / 2 {
+            self.bytes
+        } else {
+            self.maximum
+        };
+        if self.bytes > self.pause_ceiling {
+            self.bytes = self.pause_ceiling;
+            self.streak = 0;
+            return;
+        }
         let (promoted, freed) = (census.promoted_bytes, census.freed_bytes);
         let surviving = promoted + census.retained_bytes;
         let young = surviving + freed;
@@ -96,7 +117,7 @@ impl Nursery {
     }
 
     fn grow(&mut self) {
-        self.bytes = self.bytes.saturating_mul(2).min(self.ceiling);
+        self.bytes = self.bytes.saturating_mul(2).min(self.ceiling).min(self.pause_ceiling);
         self.streak = 0;
     }
 }
@@ -131,7 +152,7 @@ mod tests {
             retained_bytes: rescued,
             freed_bytes: freed,
             ..Census::default()
-        }, false);
+        }, false, super::Duration::ZERO);
     }
 
     #[test]
@@ -190,14 +211,33 @@ mod tests {
         let mut nursery = adaptive();
         let mut sample = Census { promoted_bytes: 100, ..Census::default() };
         for _ in 0..3 {
-            nursery.after_minor(&sample, true);
+            nursery.after_minor(&sample, true, super::Duration::ZERO);
         }
         assert_eq!(nursery.bytes, DEFAULT_BUDGET);
         sample.promoted_bytes = 0;
         sample.freed_bytes = 100;
-        nursery.after_minor(&sample, true);
-        nursery.after_minor(&sample, true);
+        nursery.after_minor(&sample, true, super::Duration::ZERO);
+        nursery.after_minor(&sample, true, super::Duration::ZERO);
         assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
+    }
+
+    #[test]
+    fn a_long_pause_overrides_churn_until_a_short_sample_allows_growth() {
+        let mut nursery = adaptive();
+        nursery.grow();
+        nursery.grow();
+        let census = Census { promoted_bytes: 25, freed_bytes: 75, ..Census::default() };
+        nursery.after_minor(&census, true, super::MINOR_TARGET * 2);
+        assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
+        nursery.note_promotions(nursery.bytes);
+        nursery.after_major(Some(nursery.bytes));
+        assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET, "major cannot undo the pause limit");
+        nursery.after_minor(&census, true, super::MINOR_TARGET);
+        nursery.after_minor(&census, true, super::MINOR_TARGET);
+        assert_eq!(nursery.bytes, 2 * DEFAULT_BUDGET);
+        sample(&mut nursery, 25, 0, 75);
+        sample(&mut nursery, 25, 0, 75);
+        assert_eq!(nursery.bytes, 4 * DEFAULT_BUDGET);
     }
 
     #[test]

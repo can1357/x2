@@ -300,6 +300,12 @@ pub struct Heap {
     objects_at_collection: u64,
     /// `stats.bytes_allocated` when the last marking slice (or the cycle start) finished.
     bytes_at_slice: u64,
+    /// Desired fresh marks per normal slice, estimated from timed, nonterminal slices.
+    slice_work: usize,
+    /// Allocation interval that buys `slice_work` marks at the current cycle's byte rate.
+    slice_bytes: u64,
+    /// One automatic remark may return its remaining gray work to the incremental marker.
+    remark_deferred: bool,
     /// `stats.objects_allocated` when the last marking slice (or the cycle start) finished.
     objects_at_slice: u64,
     /// Charges already retired in this collection or marking-slice interval (bytes, objects).
@@ -382,6 +388,9 @@ impl Heap {
             bytes_at_collection: 0,
             objects_at_collection: 0,
             bytes_at_slice: 0,
+            slice_work: 8192,
+            slice_bytes: config.budget_bytes.div_ceil(4) as u64,
+            remark_deferred: false,
             objects_at_slice: 0,
             reclaimed: (0, 0),
             external_since_collection: 0,
@@ -592,10 +601,12 @@ impl Heap {
             self.bytes_limit = 0;
             self.objects_limit = 0;
         } else if self.marking {
-            self.bytes_limit = (self.bytes_at_slice + budget.div_ceil(4))
+            self.bytes_limit = (self.bytes_at_slice + self.slice_bytes)
                 .saturating_add(self.reclaimed.0)
                 .saturating_sub(self.external_since_slice());
-            self.objects_limit = u64::MAX;
+            self.objects_limit = self.objects_at_slice
+                .saturating_add((self.slice_work / collect::SLICE_RATE) as u64)
+                .saturating_add(self.reclaimed.1);
         } else {
             self.bytes_limit = (self.bytes_at_collection + budget)
                 .saturating_add(self.reclaimed.0)
