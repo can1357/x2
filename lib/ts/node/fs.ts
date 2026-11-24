@@ -28,7 +28,7 @@ import { lengthOf, modeOf, ownerId, timestampOf } from "internal:fs/metadata";
 import { createTraversal, Dir } from "internal:fs/traversal";
 import { watchPath } from "internal:fs/watch";
 import * as fdOps from "internal:fs/fd";
-import { FileHandle } from "internal:fs/file-handle";
+import { bindFileMethods, FileHandle } from "internal:fs/file-handle";
 import { streamClasses } from "internal:fs/file-stream";
 import { nextTick } from "internal:loop";
 import { inspect } from "internal:util/inspect";
@@ -1179,10 +1179,13 @@ export function read(fd: number, ...args: Dynamic[]): void {
 }
 Object.defineProperty(read, Symbol.for("nodejs.util.promisify.custom"), {value: promiseForm(fdOps.readResult), configurable: true});
 
-const fileMethods = {readFile: readFileAsync, writeFile: writeFileDataAsync, stat: fstatAsync, readSync, writeSync, closeSync, createReadStream, createWriteStream};
+const makeFileHandle = bindFileMethods({
+	readFile: readFileAsync, writeFile: writeFileDataAsync, stat: fstatAsync,
+	readSync, writeSync, closeSync, createReadStream, createWriteStream,
+});
 
 async function openHandle(path: PathLike, flags?: Dynamic, mode: string | number = 0o666): Promise<FileHandle> {
-	return new FileHandle(await openAsync(path, flags, mode), fileMethods);
+	return makeFileHandle(await openAsync(path, flags, mode));
 }
 
 function readFilePromise(file: FileHandle | PathLike | number, options?: Dynamic): Promise<Dynamic> {

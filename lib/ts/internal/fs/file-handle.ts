@@ -2,8 +2,9 @@
 // close stops new borrowers immediately, but cannot let the OS recycle an in-flight fd.
 import { EventEmitter } from "node:events";
 import { Interface } from "node:readline";
-import { submit } from "internal:fs";
-import { codedError, uvException } from "internal:errors";
+import { fileFd, ownFile, releaseFile, submit } from "internal:fs";
+import { registerFileHandleTransfer } from "internal:clone";
+import { codedError, invalidArgValue, uvException } from "internal:errors";
 import { validateBoolean, validateObject } from "internal:validators";
 import * as io from "internal:fs/fd";
 import { pullSource, makeWriter } from "internal:fs/handle-iter";
@@ -20,7 +21,9 @@ interface FileMethods {
 	createReadStream: (path: Dynamic, options: Dynamic) => Dynamic;
 	createWriteStream: (path: Dynamic, options: Dynamic) => Dynamic;
 }
-const abandoned = new FinalizationRegistry<number>((fd) => { void submit("close", fd).catch(() => undefined); });
+const fileToken = Symbol("FileHandle");
+let fileMethods: FileMethods;
+export let bindFileMethods: (methods: FileMethods) => (fd: number) => FileHandle;
 
 /** Shared write loop for a stream chunk: a successful short write isn't a finished chunk. */
 export async function writeFully(fd: number, bytes: Uint8Array, position: number, signal?: AbortSignal): Promise<void> {
@@ -47,34 +50,67 @@ export async function writeVectorFully(fd: number, buffers: Uint8Array[], positi
 	}
 }
 
+function writeHandle(fd: number, buffer: Dynamic, offset?: Dynamic, length?: Dynamic, position?: Dynamic): Promise<number> {
+	if (typeof buffer === "string" && (buffer.length & 1) && typeof length === "string" && length.toLowerCase() === "hex") {
+		throw invalidArgValue("encoding", length, `is invalid for data of length ${buffer.length}`);
+	}
+	return io.write(fd, buffer, offset, length, position);
+}
+
 /** Private brand-checked borrowing interface used by fs streams without exposing the fd lifetime to JS callers. */
 export let borrowFile: <T>(file: FileHandle, op: string, fn: (fd: number, ...args: Dynamic[]) => Promise<T>, ...args: Dynamic[]) => Promise<T>;
 
+// A stream owns a reservation between system calls, including before its first read.
+export let reserveStream: (file: FileHandle) => number;
+export let releaseStream: (file: FileHandle) => void;
+
 export class FileHandle extends EventEmitter {
-	#fd: number;
-	#ops: FileMethods;
+	readonly #owner: Dynamic;
+	#streams = 0;
 	#pending = 0;
 	#drain?: () => void;
 	#closing?: Promise<void>;
 	#locked = false;
 
-	constructor(fd: number, methods: FileMethods) {
-		super(); this.#fd = fd; this.#ops = methods;
-		abandoned.register(this, fd, this);
+	constructor(token: symbol, owner: Dynamic) {
+		super();
+		if (token !== fileToken) throw codedError("ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor", TypeError);
+		this.#owner = owner;
 	}
-	get fd(): number { return this.#fd; }
+	get fd(): number { return fileFd(this.#owner); }
 	static {
-		borrowFile = (file, op, fn, ...args) => file.#use(op, fn, ...args);
+		const branded = (value: Dynamic): value is FileHandle => value !== null && typeof value === "object" && #owner in value;
+		bindFileMethods = (methods) => {
+			fileMethods = methods;
+			const restore = (owner: Dynamic) => new FileHandle(fileToken, owner);
+			registerFileHandleTransfer((file: Dynamic, validate: boolean) => {
+				if (!branded(file)) return undefined;
+				if (validate && (file.#closing || file.#pending || file.#streams || file.#locked)) return false;
+				return file.#owner;
+			}, restore);
+			return (fd) => restore(ownFile(fd));
+		};
+		borrowFile = (file, op, fn, ...args) => {
+			if (!branded(file)) return Promise.reject(codedError("ERR_INTERNAL_ASSERTION", "handle must be an instance of FileHandle"));
+			return file.#use(op, fn, ...args);
+		};
+		reserveStream = (file) => {
+			const fd = file.#check("open");
+			file.#streams++;
+			return fd;
+		};
+		releaseStream = (file) => { file.#streams--; };
 	}
 	// Bun exposes the method but does not assign async-hooks IDs to file handles.
 	getAsyncId(): never { throw new Error("BUN TODO FileHandle.getAsyncId"); }
 	#check(syscall: string): number {
-		if (this.#fd < 0 || this.#closing) {
+		const fd = fileFd(this.#owner);
+		if (fd < 0 || this.#closing) {
 			const error: Dynamic = codedError("EBADF", "Bad file descriptor");
 			error.syscall = syscall;
 			throw error;
 		}
-		return this.#fd;
+		return fd;
 	}
 	async #use<T>(name: string, fn: (fd: number, ...args: Dynamic[]) => Promise<T>, ...args: Dynamic[]): Promise<T> {
 		const fd = this.#check(name);
@@ -89,62 +125,56 @@ export class FileHandle extends EventEmitter {
 			await promise;
 		}
 		this.#drain = undefined;
-		const fd = this.#fd;
-		this.#fd = -1;
-		await submit("close", fd).catch((e: unknown) => uvException(e, "close"));
+		await submit("close", this.#owner).catch((e: unknown) => uvException(e, "close"));
 	}
 	close(): Promise<void> {
 		if (this.#closing) return this.#closing;
-		if (this.#fd < 0) return Promise.resolve();
-		abandoned.unregister(this);
+		if (fileFd(this.#owner) < 0) return Promise.resolve();
 		this.#closing = this.#closeFd();
 		this.emit("close");
 		return this.#closing;
 	}
 	#closeSync(): void {
-		if (this.#closing || this.#fd < 0) return;
+		if (this.#closing || fileFd(this.#owner) < 0) return;
 		if (this.#pending) { void this.close(); return; }
-		abandoned.unregister(this);
-		const fd = this.#fd;
-		this.#fd = -1;
-		try { this.#ops.closeSync(fd); } finally { this.emit("close"); }
+		try { fileMethods.closeSync(releaseFile(this.#owner)); } finally { this.emit("close"); }
 	}
 	[Symbol.asyncDispose](): Promise<void> { return this.close(); }
 
 	read(buffer?: Dynamic, offset?: Dynamic, length?: number, position?: Dynamic): Promise<Dynamic> {
-		return this.#use("read", io.readResult, buffer, offset, length, position);
+		return borrowFile(this, "read", io.readResult, buffer, offset, length, position);
 	}
 	async write(buffer: Dynamic, offset?: Dynamic, length?: Dynamic, position?: Dynamic): Promise<Dynamic> {
 		if (ArrayBuffer.isView(buffer) && offset !== null && typeof offset === "object") {
 			const opts = offset; offset = opts.offset; length = opts.length; position = opts.position;
 		}
-		const bytesWritten = await this.#use("write", io.write, buffer, offset, length, position);
+		const bytesWritten = await borrowFile(this, "write", writeHandle, buffer, offset, length, position);
 		return {buffer, bytesWritten};
 	}
-	readv(buffers: Dynamic[], position?: Dynamic): Promise<Dynamic> { return this.#use("readv", io.readv, buffers, position); }
-	writev(buffers: Dynamic[], position?: Dynamic): Promise<Dynamic> { return this.#use("writev", io.writev, buffers, position); }
-	readFile(options?: Dynamic): Promise<Dynamic> { return this.#use("readFile", this.#ops.readFile, options); }
-	writeFile(data: Dynamic, options?: Dynamic): Promise<void> { return this.#use("writeFile", this.#ops.writeFile, data, options); }
-	appendFile(data: Dynamic, options?: Dynamic): Promise<void> { return this.#use("writeFile", this.#ops.writeFile, data, options, "a"); }
-	stat(options?: Dynamic): Promise<Dynamic> { return this.#use("fstat", this.#ops.stat, options); }
-	sync(): Promise<void> { return this.#use("fsync", io.fsync); }
-	datasync(): Promise<void> { return this.#use("fdatasync", io.fdatasync); }
-	truncate(length = 0): Promise<void> { return this.#use("ftruncate", io.ftruncate, length); }
-	chmod(mode: string | number): Promise<void> { return this.#use("fchmod", io.fchmod, mode); }
-	chown(uid: number, gid: number): Promise<void> { return this.#use("fchown", io.fchown, uid, gid); }
-	utimes(atime: Dynamic, mtime: Dynamic): Promise<void> { return this.#use("futimes", io.futimes, atime, mtime); }
+	readv(buffers: Dynamic[], position?: Dynamic): Promise<Dynamic> { return borrowFile(this, "readv", io.readv, buffers, position); }
+	writev(buffers: Dynamic[], position?: Dynamic): Promise<Dynamic> { return borrowFile(this, "writev", io.writev, buffers, position); }
+	readFile(options?: Dynamic): Promise<Dynamic> { return borrowFile(this, "readFile", fileMethods.readFile, options); }
+	writeFile(data: Dynamic, options?: Dynamic): Promise<void> { return borrowFile(this, "writeFile", fileMethods.writeFile, data, options); }
+	appendFile(data: Dynamic, options?: Dynamic): Promise<void> { return borrowFile(this, "writeFile", fileMethods.writeFile, data, options, "a"); }
+	stat(options?: Dynamic): Promise<Dynamic> { return borrowFile(this, "fstat", fileMethods.stat, options); }
+	sync(): Promise<void> { return borrowFile(this, "fsync", io.fsync); }
+	datasync(): Promise<void> { return borrowFile(this, "fdatasync", io.fdatasync); }
+	truncate(length = 0): Promise<void> { return borrowFile(this, "ftruncate", io.ftruncate, length); }
+	chmod(mode: string | number): Promise<void> { return borrowFile(this, "fchmod", io.fchmod, mode); }
+	chown(uid: number, gid: number): Promise<void> { return borrowFile(this, "fchown", io.fchown, uid, gid); }
+	utimes(atime: Dynamic, mtime: Dynamic): Promise<void> { return borrowFile(this, "futimes", io.futimes, atime, mtime); }
 
 	createReadStream(options: Dynamic = {}): Dynamic {
 		this.#check("createReadStream");
-		return this.#ops.createReadStream(undefined, {...options, fd: this});
+		return fileMethods.createReadStream(undefined, {...options, fd: this});
 	}
 	createWriteStream(options: Dynamic = {}): Dynamic {
 		this.#check("createWriteStream");
-		return this.#ops.createWriteStream(undefined, {...options, fd: this});
+		return fileMethods.createWriteStream(undefined, {...options, fd: this});
 	}
 	readLines(options?: Dynamic): Interface { return new Interface({input: this.createReadStream(options), crlfDelay: Infinity}); }
 	#lock(): void {
-		const state = this.#fd < 0 ? "closed" : this.#closing ? "closing" : this.#locked ? "locked" : null;
+		const state = fileFd(this.#owner) < 0 ? "closed" : this.#closing ? "closing" : this.#locked ? "locked" : null;
 		if (state) throw codedError("ERR_INVALID_STATE", `Invalid state: The FileHandle is ${state}`);
 		this.#locked = true;
 	}
@@ -182,11 +212,11 @@ export class FileHandle extends EventEmitter {
 	#iterHooks() {
 		return {
 			lock: () => this.#lock(), unlock: () => { this.#locked = false; },
-			chunk: (n: number, pos: number) => this.#use("read", io.chunk, n, pos),
-			readSync: (buf: Uint8Array, pos: number) => this.#ops.readSync(this.#check("read"), buf, 0, buf.byteLength, pos < 0 ? null : pos),
-			write: (buf: Uint8Array, pos: number, signal?: AbortSignal) => this.#use("write", writeFully, buf, pos, signal),
-			writev: (bufs: Uint8Array[], pos: number, signal?: AbortSignal) => this.#use("writev", writeVectorFully, bufs, pos, signal),
-			writeSync: (buf: Uint8Array, offset: number, pos: number) => this.#ops.writeSync(this.#check("write"), buf, offset, buf.byteLength - offset, pos < 0 ? null : pos),
+			chunk: (n: number, pos: number) => borrowFile(this, "read", io.chunk, n, pos),
+			readSync: (buf: Uint8Array, pos: number) => fileMethods.readSync(this.#check("read"), buf, 0, buf.byteLength, pos < 0 ? null : pos),
+			write: (buf: Uint8Array, pos: number, signal?: AbortSignal) => borrowFile(this, "write", writeFully, buf, pos, signal),
+			writev: (bufs: Uint8Array[], pos: number, signal?: AbortSignal) => borrowFile(this, "writev", writeVectorFully, bufs, pos, signal),
+			writeSync: (buf: Uint8Array, offset: number, pos: number) => fileMethods.writeSync(this.#check("write"), buf, offset, buf.byteLength - offset, pos < 0 ? null : pos),
 			close: () => this.close(), closeSync: () => this.#closeSync(),
 		};
 	}

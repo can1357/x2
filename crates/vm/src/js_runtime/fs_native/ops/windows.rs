@@ -170,7 +170,7 @@ pub(super) fn execute(request: Request) -> io::Result<Output> {
         Request::DescriptorOp(op) => op.execute(),
         Request::Close(fd) => crt(
             // SAFETY: closing a CRT descriptor number has no memory-safety preconditions.
-            unsafe { libc::close(fd) },
+            unsafe { libc::close(fd.into_raw()) },
         )
         .map(|_| Output::Unit),
         Request::Read { fd, offset, limit, once } => {

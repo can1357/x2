@@ -33,11 +33,12 @@
 //! order they start (a view after its buffer). A view's subtag is 0 for a `DataView`, else its
 //! element kind plus one; a byte length of `u64::MAX` tracks a resizable buffer's length.
 //!
-//! `transfers` (worker messages) is `{ shared, transfer, ports }`, arrays carried beside the
+//! `transfers` (worker messages) is `{ shared, transfer, ports, files }`, arrays carried beside the
 //! bytes: the serializer appends each `SharedArrayBuffer` it meets to `shared` and writes its
 //! index (the receiver gets a buffer over the same store), writes a buffer listed in
 //! `transfer` as its index there (the receiver gets the moved storage) and a `MessagePort` as
-//! its index in `ports`, which must list it. The bytes alone cannot rebuild any of these.
+//! its index in `ports`, which must list it. FileHandles similarly carry an index in `files`
+//! using a private worker tag. The bytes alone cannot rebuild any of these resources.
 //!
 //! Serializable: primitives other than symbols, plain objects (ordinary objects and instances
 //! of JS classes: own enumerable string-keyed properties, read with `[[Get]]`), arrays (holes
@@ -112,6 +113,8 @@ const BIGINT_OBJECT: u8 = 48;
 const DOM_EXCEPTION: u8 = 51;
 const RESIZABLE_ARRAY_BUFFER: u8 = 54;
 const ERROR_INSTANCE: u8 = 55;
+/// Private packet tag, not emitted by the public, resource-less serializer.
+const FILE_HANDLE_REFERENCE: u8 = 0xf0;
 
 const TERMINATOR: u32 = 0xffff_ffff;
 const STRING_POOL: u32 = 0xffff_fffe;
@@ -163,6 +166,7 @@ struct Carried {
     shared: Option<Gc<List>>,
     transfer: Option<Gc<List>>,
     ports: Option<Gc<List>>,
+    files: Option<Gc<List>>,
 }
 
 impl Carried {
@@ -176,7 +180,10 @@ impl Carried {
             let value = get_prop(rt, transfers, key)?;
             Ok(js_array(rt, value))
         };
-        Ok(Some(Self { shared: member(rt, "shared")?, transfer: member(rt, "transfer")?, ports: member(rt, "ports")? }))
+        Ok(Some(Self {
+            shared: member(rt, "shared")?, transfer: member(rt, "transfer")?,
+            ports: member(rt, "ports")?, files: member(rt, "files")?,
+        }))
     }
 }
 
@@ -469,12 +476,15 @@ impl Writer {
         } else if let Some(parts) = buffers::view_parts(&value) {
             self.view(rt, value, parts)?;
         } else if structured_clone::is_class_instance(rt, value) {
-            if !structured_clone::is_message_port(rt, value)? {
+            let (tag, items) = if structured_clone::is_message_port(rt, value)? {
+                (MESSAGE_PORT_REFERENCE, self.carried.and_then(|carried| carried.ports))
+            } else if !structured_clone::file_owner(rt, value, false)?.is_undefined() {
+                (FILE_HANDLE_REFERENCE, self.carried.and_then(|carried| carried.files))
+            } else {
                 return Ok(false);
-            }
-            let index = self.carried.and_then(|carried| carried.ports).and_then(|ports| position(ports, value));
-            let Some(index) = index else { return Err(clone_error(rt)) };
-            self.u8(MESSAGE_PORT_REFERENCE);
+            };
+            let Some(index) = items.and_then(|items| position(items, value)) else { return Err(clone_error(rt)) };
+            self.u8(tag);
             self.u32(index);
         } else {
             return Err(clone_error(rt));
@@ -1078,17 +1088,19 @@ impl<'a> Reader<'a> {
                 self.pool(rt, made)?
             }
             OBJECT_REFERENCE => self.object()?,
-            MESSAGE_PORT_REFERENCE => {
+            MESSAGE_PORT_REFERENCE | FILE_HANDLE_REFERENCE => {
                 let index = self.u32()? as usize;
-                let ports = self.carried.and_then(|carried| carried.ports).ok_or(Fail::Malformed)?;
-                if !list::has_own_index(ports, index) {
-                    return Err(Fail::Malformed);
-                }
-                let port = list::item_at(ports, index).ok_or(Fail::Malformed)?;
-                if !structured_clone::is_message_port(rt, port)? {
-                    return Err(Fail::Malformed);
-                }
-                port
+                let carried = self.carried.ok_or(Fail::Malformed)?;
+                let items = (if tag == MESSAGE_PORT_REFERENCE { carried.ports } else { carried.files }).ok_or(Fail::Malformed)?;
+                if !list::has_own_index(items, index) { return Err(Fail::Malformed); }
+                let item = list::item_at(items, index).ok_or(Fail::Malformed)?;
+                let valid = if tag == MESSAGE_PORT_REFERENCE {
+                    structured_clone::is_message_port(rt, item)?
+                } else {
+                    !structured_clone::file_owner(rt, item, false)?.is_undefined()
+                };
+                if !valid { return Err(Fail::Malformed); }
+                item
             }
             ARRAY_BUFFER | RESIZABLE_ARRAY_BUFFER | SHARED_ARRAY_BUFFER | ARRAY_BUFFER_TRANSFER => self.buffer(rt, tag)?,
             ARRAY_BUFFER_VIEW => self.view(rt)?,

@@ -3,7 +3,11 @@
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(super) mod handle;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod ops;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(super) use ops::Descriptor;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod watch;
 #[cfg(windows)]
@@ -26,6 +30,12 @@ static METHODS: &[MethodDef] = &[
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     MethodDef::method("realpathSync", NativeFn::Positional { min: 1, max: 1, f: realpath_sync }),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    MethodDef::method("ownFile", NativeFn::Positional { min: 1, max: 1, f: handle::own }),
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    MethodDef::method("fileFd", NativeFn::Positional { min: 1, max: 1, f: handle::fd }),
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    MethodDef::method("releaseFile", NativeFn::Positional { min: 1, max: 1, f: handle::release }),
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     MethodDef::method("startWatch", NativeFn::Positional { min: 4, max: 4, f: watch::start }),
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     MethodDef::method("stopWatch", NativeFn::Positional { min: 1, max: 1, f: watch::stop }),
@@ -37,6 +47,8 @@ pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
     if !cached.is_unbound() {
         return Ok(cached);
     }
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    handle::install(vm)?;
     abi::rooted(vm, 1, |vm, roots| {
         let value = dict::new(&mut vm.rt)?;
         roots.set(0, value);

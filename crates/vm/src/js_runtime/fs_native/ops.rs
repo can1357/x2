@@ -50,7 +50,7 @@ pub(super) enum Request {
     /// A borrowed descriptor operation; owned input outlives the submitting VM turn.
     DescriptorOp(fd::Operation),
     /// `close(fd)`: closes (and so takes) the descriptor.
-    Close(c_int),
+    Close(Descriptor),
     /// Full descriptor, bounded range, or one stream pull. A zero offset uses the current position.
     Read { fd: c_int, offset: i64, limit: usize, once: bool },
     /// `copyBytes(source, target, limit)`: bounded transfer between borrowed descriptors.
@@ -108,11 +108,11 @@ pub(super) enum Output {
 }
 
 /// An owned descriptor number (POSIX, or a CRT descriptor on Windows), closed on drop.
-pub(super) struct Descriptor(c_int);
+pub(in crate::js_runtime) struct Descriptor(pub(super) c_int);
 
 impl Descriptor {
     /// Gives up ownership: the number is the caller's to close.
-    fn into_raw(self) -> c_int {
+    pub(super) fn into_raw(self) -> c_int {
         let fd = self.0;
         core::mem::forget(self);
         fd
@@ -170,7 +170,15 @@ pub(super) fn parse(rt: &mut Rt, args: &[Value]) -> PyResult<Request> {
         "fdRead" | "fdWrite" | "fdWritev" | "fsync" | "fdatasync" | "ftruncate" | "fchmod" | "fchown" | "futimes" => {
             Request::DescriptorOp(fd::parse(rt, &op, args)?)
         }
-        "close" => Request::Close(int32_arg(rt, at(1), "fd")?),
+        "close" => {
+            let item = at(1);
+            let fd = if let Some(owner) = objects::native::get::<super::handle::Owner>(&item) {
+                owner.take().ok_or_else(|| type_error(rt, "FileHandle is detached"))?
+            } else {
+                Descriptor(int32_arg(rt, item, "fd")?)
+            };
+            Request::Close(fd)
+        }
         "readAll" => Request::Read { fd: int32_arg(rt, at(1), "fd")?, offset: 0, limit: usize::MAX, once: false },
         "readRange" | "readSome" => {
             let nonnegative = |value| integer(value).filter(|n| *n >= 0);
@@ -317,7 +325,7 @@ fn integer(value: Value) -> Option<i64> {
     int::to_i64(value)
 }
 
-fn int32_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<c_int> {
+pub(super) fn int32_arg(rt: &mut Rt, value: Value, what: &str) -> PyResult<c_int> {
     match integer(value).and_then(|number| c_int::try_from(number).ok()) {
         Some(number) => Ok(number),
         None => Err(type_error(rt, format_args!("internal:fs: {what} must be an int32"))),
@@ -540,7 +548,7 @@ mod unix {
             Request::Open { path, flags, mode } => {
                 open_at(libc::AT_FDCWD, &path, flags, mode).map(|fd| Output::Fd(Descriptor(fd.into_raw_fd())))
             }
-            Request::Close(fd) => close_raw(fd).map(unit),
+            Request::Close(fd) => close_raw(fd.into_raw()).map(unit),
             Request::DescriptorOp(op) => op.execute(),
             Request::Read { fd, offset, limit, once } => {
                 let size = stat_fd(fd)?.st_size;
