@@ -70,6 +70,11 @@ fn string_methods() {
 }
 
 #[test]
+fn string_results_equal_to_their_input() {
+    check("string_noop");
+}
+
+#[test]
 fn well_known_symbols() {
     check("symbols");
 }

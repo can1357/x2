@@ -1382,6 +1382,7 @@ pub(super) fn string_code_point_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyR
 
 fn slice_units(rt: &mut Rt, text: Gc<Str>, start: usize, end: usize) -> PyResult<Value> {
     if string::unit_width(text) <= 2 { return string::substring(rt, text, start, end); }
+    if start == 0 && end == string::utf16_len(text) { return Ok(text.value(rt)); }
     from_utf16(rt, &utf16_units(text)[start..end])
 }
 
@@ -1568,20 +1569,13 @@ fn trim(rt: &mut Rt, args: &[Value], start: bool, end: bool) -> PyResult<Value> 
         if trimmed.len() == bytes.len() { return Ok(text.value(rt)); }
         return string::from_latin1(rt, trimmed);
     }
-    let units = utf16_units(text);
-    let mut lo = 0;
-    let mut hi = units.len();
-    if start {
-        while lo < hi && unit_is_space(units[lo]) {
-            lo += 1;
-        }
-    }
-    if end {
-        while hi > lo && unit_is_space(units[hi - 1]) {
-            hi -= 1;
-        }
-    }
-    from_utf16(rt, &units[lo..hi])
+    // Every JS whitespace is a BMP code point, so trimming whole code points trims the same
+    // UTF-16 units; `substring` returns `text` itself when nothing is trimmed.
+    let space = |&cp: &u32| char::from_u32(cp).is_some_and(is_js_space);
+    let len = string::len(text);
+    let lo = if start { string::code_points(text).take_while(space).count() } else { 0 };
+    let hi = if end { len - string::code_points(text).skip(lo).rev().take_while(space).count() } else { len };
+    string::substring(rt, text, lo, hi)
 }
 
 fn string_trim(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1596,25 +1590,45 @@ fn string_trim_end(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     trim(rt, args, false, true)
 }
 
-/// Maps every code point through a case conversion (lone surrogates pass through).
+/// `toUpperCase` / `toLowerCase`: the full locale-insensitive Unicode mapping (special
+/// casing and Final_Sigma included; lone surrogates pass through). Scans to the first code
+/// point that changes and returns the string itself when none does, else builds the result
+/// once from there.
 fn change_case(rt: &mut Rt, args: &[Value], upper: bool) -> PyResult<Value> {
     let this = this_str(rt, args)?;
     if string::is_ascii(this) {
         let bytes = string::narrow_units(&this).expect("ASCII is narrow");
+        let changes = |byte: &u8| if upper { byte.is_ascii_lowercase() } else { byte.is_ascii_uppercase() };
+        let Some(first) = bytes.iter().position(changes) else { return Ok(this.value(rt)); };
         return string::from_ascii_fn(rt, bytes.len(), |out| {
             out.copy_from_slice(bytes);
-            if upper { out.make_ascii_uppercase(); } else { out.make_ascii_lowercase(); }
+            let rest = &mut out[first..];
+            if upper { rest.make_ascii_uppercase(); } else { rest.make_ascii_lowercase(); }
         });
     }
-    let mut points = Vec::with_capacity(string::len(this));
-    for cp in string::code_points(this) {
-        match char::from_u32(cp) {
-            Some(c) if upper => points.extend(c.to_uppercase().map(u32::from)),
-            Some(c) => points.extend(c.to_lowercase().map(u32::from)),
-            None => points.push(cp),
+    let mut built: Option<Vec<u32>> = None;
+    for (index, cp) in string::code_points(this).enumerate() {
+        let mapping = if upper { unicode::upper(cp) } else { unicode::lower(cp) };
+        let mapped: &[u32] = if !upper && cp == 0x3A3 && string::final_sigma(this, index) {
+            &[0x3C2]
+        } else {
+            mapping.as_slice()
+        };
+        match &mut built {
+            Some(points) => points.extend_from_slice(mapped),
+            None if *mapped == [cp] => {}
+            None => {
+                let mut points = Vec::with_capacity(string::len(this) + mapped.len());
+                points.extend(string::code_points(this).take(index));
+                points.extend_from_slice(mapped);
+                built = Some(points);
+            }
         }
     }
-    string::from_code_points(rt, &points)
+    match built {
+        Some(points) => string::from_code_points(rt, &points),
+        None => Ok(this.value(rt)),
+    }
 }
 
 pub(super) fn string_upper(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -1687,11 +1701,11 @@ fn replace_string(rt: &mut Rt, args: &[Value], all: bool) -> PyResult<Value> {
     let units = utf16_units(this);
     let matched = needle.value(rt);
     let needle = utf16_units(needle);
+    let Some(mut found) = find_units(&units, &needle, 0) else { return Ok(this.value(rt)); };
     let template = template.map(utf16_units).unwrap_or_default();
     let mut out: Vec<u16> = Vec::with_capacity(units.len());
     let mut start = 0;
-    let mut search = 0;
-    while let Some(found) = find_units(&units, &needle, search) {
+    loop {
         out.extend_from_slice(&units[start..found]);
         if functional {
             let subject = this.value(rt);
@@ -1701,10 +1715,12 @@ fn replace_string(rt: &mut Rt, args: &[Value], all: bool) -> PyResult<Value> {
             expand_template(&mut out, &template, &units, found, needle.len());
         }
         start = found + needle.len();
-        search = if needle.is_empty() { found + 1 } else { start };
+        let search = if needle.is_empty() { found + 1 } else { start };
         if !all || search > units.len() {
             break;
         }
+        let Some(next) = find_units(&units, &needle, search) else { break; };
+        found = next;
     }
     out.extend_from_slice(&units[start.min(units.len())..]);
     from_utf16(rt, &out)
@@ -2739,5 +2755,118 @@ fn generator_result(rt: &mut Rt, result: PyResult<crate::generator::Sent>) -> Py
             rt.clear_exception();
             super::iterator_result(rt, value, true)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use abi::Value;
+    use objects::{PyResult, Rt, string};
+
+    type Native = fn(&mut Rt, Value, &[Value]) -> PyResult<Value>;
+
+    /// Runs `body` on a runtime with the ECMAScript built-ins installed.
+    fn with_js(body: impl FnOnce(&mut Rt)) {
+        let mut interpreter = crate::Interpreter::new(crate::VmConfig {
+            native_stack_bytes: 1 << 20,
+            ..crate::VmConfig::default()
+        })
+        .unwrap();
+        let vm = interpreter.main_context_mut();
+        crate::js_runtime::install_language(vm).unwrap();
+        body(&mut vm.rt);
+    }
+
+    fn points(text: &str) -> Vec<u32> {
+        text.chars().map(u32::from).collect()
+    }
+
+    /// Whether `method`, called on the string of `receiver` with string arguments `args`,
+    /// returns that very string value.
+    fn returns_receiver(rt: &mut Rt, method: Native, receiver: &[u32], args: &[&str]) -> bool {
+        abi::rooted(rt, 1 + args.len(), |rt, roots| {
+            let text = string::from_code_points(rt, receiver).unwrap();
+            roots.set(0, text);
+            for (slot, arg) in args.iter().enumerate() {
+                let value = string::from_str(rt, arg).unwrap();
+                roots.set(slot + 1, value);
+            }
+            let call: Vec<Value> = (0..=args.len()).map(|slot| roots[slot]).collect();
+            method(rt, Value::NONE, &call).unwrap() == roots[0]
+        })
+    }
+
+    #[test]
+    fn case_mapping_returns_an_unchanged_receiver() {
+        with_js(|rt| {
+            let upper: [Native; 2] = [super::string_upper, super::string_locale_upper];
+            let lower: [Native; 2] = [super::string_lower, super::string_locale_lower];
+            for text in ["", "ABC 123", "\u{c9}\u{c0}\u{d7}", "\u{3a9}\u{39c}\u{388}", "\u{10400}\u{1f600}", "SS"] {
+                for method in upper {
+                    assert!(returns_receiver(rt, method, &points(text), &[]), "{text:?}");
+                }
+            }
+            for text in ["", "abc 123", "\u{e9}\u{df}\u{ff}", "\u{3c9}\u{3b1}\u{3c2}", "\u{10428}\u{1f600}", "\u{3c3}\u{3c2}"] {
+                for method in lower {
+                    assert!(returns_receiver(rt, method, &points(text), &[]), "{text:?}");
+                }
+            }
+            assert!(returns_receiver(rt, super::string_upper, &[0x41, 0xD800], &[]));
+            assert!(returns_receiver(rt, super::string_lower, &[0xDC00, 0x61], &[]));
+            for text in ["aBC", "\u{e9}", "\u{df}", "\u{b5}", "\u{3c9}", "\u{10428}"] {
+                assert!(!returns_receiver(rt, super::string_upper, &points(text), &[]), "{text:?}");
+            }
+            for text in ["Abc", "\u{c9}", "\u{130}", "\u{3a3}", "\u{3b1}\u{3a3}", "\u{10400}"] {
+                assert!(!returns_receiver(rt, super::string_lower, &points(text), &[]), "{text:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn trim_slice_and_replace_return_an_unchanged_receiver() {
+        with_js(|rt| {
+            let whole: [Native; 6] = [
+                super::string_trim,
+                super::string_trim_start,
+                super::string_trim_end,
+                super::string_slice,
+                super::string_substring,
+                super::string_substr,
+            ];
+            let texts = [
+                points("abc"),
+                points("\u{e9}x"),
+                points("\u{65e5} \u{672c}"),
+                points("\u{1f600}x\u{10400}"),
+                vec![0xD800, 0x20, 0x41],
+            ];
+            for text in &texts {
+                for method in whole {
+                    assert!(returns_receiver(rt, method, text, &[]), "{text:x?}");
+                }
+                assert!(returns_receiver(rt, super::string_replace, text, &["\u{3a9}", "y"]), "{text:x?}");
+                assert!(returns_receiver(rt, super::string_replace_all, text, &["q", "\u{3a9}"]), "{text:x?}");
+            }
+            assert!(!returns_receiver(rt, super::string_trim, &points(" \u{65e5}"), &[]));
+            assert!(!returns_receiver(rt, super::string_trim_end, &points("\u{1f600}\u{3000}"), &[]));
+            assert!(!returns_receiver(rt, super::string_replace, &points("\u{65e5}\u{672c}"), &["\u{672c}", "x"]));
+        });
+    }
+
+    #[test]
+    fn small_integral_numbers_share_their_decimal_string() {
+        with_js(|rt| {
+            let ten = super::int_value(10);
+            for this in [super::int_value(7), super::int_value(512), Value::from_f64(512.0), Value::from_f64(2048.0 / 2.0 - 1.0)] {
+                let first = super::number_to_string(rt, Value::NONE, &[this]).unwrap();
+                let second = super::number_to_string(rt, Value::NONE, &[this, ten]).unwrap();
+                assert_eq!(first, second, "{this:?}");
+                assert_eq!(first, super::js_to_string(rt, this).unwrap(), "{this:?}");
+            }
+            let int = super::js_to_string(rt, super::int_value(1023)).unwrap();
+            assert_eq!(super::decimal_number_string(rt, 1023.0).unwrap(), int);
+            let zero = super::decimal_number_string(rt, -0.0).unwrap();
+            assert_eq!(zero, super::decimal_number_string(rt, 0.0).unwrap());
+        });
     }
 }

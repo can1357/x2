@@ -213,10 +213,14 @@ pub fn number_to_text(f: f64) -> String {
     number_text(f, &mut [0; 64]).to_owned()
 }
 
-/// `Number::toString(10)`, without allocating a temporary Rust string.
+/// `Number::toString(10)`, without allocating a temporary Rust string. An integral value
+/// below [`string::SMALL_INT_STRS`] gets the shared string an int immediate gets.
 pub(super) fn number_to_string(rt: &mut Rt, f: f64) -> PyResult<Value> {
     if let Some(text) = special_number_text(f) {
         return name(rt, text);
+    }
+    if f > 0.0 && f < string::SMALL_INT_STRS as f64 && f.fract() == 0.0 {
+        return integer_to_string(rt, f as i64);
     }
     new_str(rt, finite_number_text(f, &mut [0; 64]))
 }

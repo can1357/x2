@@ -33,19 +33,22 @@ fn malformed(rt: &mut Rt) -> objects::Raised {
 fn encode<const WHOLE: bool>(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = js_to_string(rt, arg(args, 0))?;
     let text = Gc::<Str>::exact(value).expect("ToString result");
+    let kept = |point: u32| {
+        u8::try_from(point).is_ok_and(|byte| {
+            byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) || (WHOLE && RESERVED.contains(&byte))
+        })
+    };
+    // Nothing to escape: the result is the string itself.
+    let Some(first) = string::code_points(text).position(|point| !kept(point)) else { return Ok(value); };
     let units = utf16_units(text);
     let mut out = String::with_capacity(units.len());
-    for scalar in char::decode_utf16(units) {
+    // The code points before `first` are kept ASCII, one UTF-16 unit each.
+    out.extend(units[..first].iter().map(|&unit| char::from(unit as u8)));
+    for scalar in char::decode_utf16(units[first..].iter().copied()) {
         let scalar = scalar.map_err(|_| malformed(rt))?;
-        if scalar.is_ascii() {
-            let byte = scalar as u8;
-            if byte.is_ascii_alphanumeric()
-                || b"-_.!~*'()".contains(&byte)
-                || (WHOLE && RESERVED.contains(&byte))
-            {
-                out.push(scalar);
-                continue;
-            }
+        if kept(u32::from(scalar)) {
+            out.push(scalar);
+            continue;
         }
         let mut utf8 = [0; char::MAX_LEN_UTF8];
         for &byte in scalar.encode_utf8(&mut utf8).as_bytes() {
@@ -103,4 +106,46 @@ fn decode<const WHOLE: bool>(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
         out.extend(decoded.encode_utf16());
     }
     from_utf16(rt, &out)
+}
+
+#[cfg(test)]
+mod tests {
+    use abi::Value;
+    use objects::{Rt, string};
+
+    /// Runs `body` on a runtime with the ECMAScript built-ins installed.
+    fn with_js(body: impl FnOnce(&mut Rt)) {
+        let mut interpreter = crate::Interpreter::new(crate::VmConfig {
+            native_stack_bytes: 1 << 20,
+            ..crate::VmConfig::default()
+        })
+        .unwrap();
+        let vm = interpreter.main_context_mut();
+        crate::js_runtime::install_language(vm).unwrap();
+        body(&mut vm.rt);
+    }
+
+    /// Whether `encodeURI` (`WHOLE`) or `encodeURIComponent` returns the string `text` itself.
+    fn unchanged<const WHOLE: bool>(rt: &mut Rt, text: &str) -> bool {
+        abi::rooted(rt, 1, |rt, roots| {
+            let value = string::from_str(rt, text).unwrap();
+            roots.set(0, value);
+            super::encode::<WHOLE>(rt, Value::NONE, &[value]).unwrap() == roots[0]
+        })
+    }
+
+    #[test]
+    fn encoding_returns_a_string_with_nothing_to_escape() {
+        with_js(|rt| {
+            for text in ["", "a", "abcXYZ019-_.!~*'()"] {
+                assert!(unchanged::<true>(rt, text), "{text:?}");
+                assert!(unchanged::<false>(rt, text), "{text:?}");
+            }
+            assert!(unchanged::<true>(rt, ";/?:@&=+$,#"));
+            assert!(!unchanged::<false>(rt, ";/?:@&=+$,#"));
+            for text in ["a b", "%", "\u{e9}", "\u{65e5}", "\u{1f600}"] {
+                assert!(!unchanged::<true>(rt, text), "{text:?}");
+            }
+        });
+    }
 }

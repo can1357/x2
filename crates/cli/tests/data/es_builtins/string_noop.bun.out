@@ -1,0 +1,213 @@
+case "" ["","",true,true]
+case "a" ["A","a",false,true]
+case "A" ["A","a",true,false]
+case "1" ["1","1",true,true]
+case "abc" ["ABC","abc",false,true]
+case "ABC" ["ABC","abc",true,false]
+case "aBc" ["ABC","abc",false,false]
+case "already lower 123" ["ALREADY LOWER 123","already lower 123",false,true]
+case "ALREADY UPPER 123" ["ALREADY UPPER 123","already upper 123",true,false]
+case "!? -" ["!? -","!? -",true,true]
+case "é" ["É","é",false,true]
+case "É" ["É","é",true,false]
+case "àÀ" ["ÀÀ","àà",false,false]
+case "ß" ["SS","ß",false,true]
+case "ÿ" ["Ÿ","ÿ",false,true]
+case "µ" ["Μ","µ",false,true]
+case "×÷" ["×÷","×÷",true,true]
+case "ªº" ["ªº","ªº",true,true]
+case "straße" ["STRASSE","straße",false,true]
+case "STRASSE" ["STRASSE","strasse",true,false]
+case "ωμέγα" ["ΩΜΈΓΑ","ωμέγα",false,true]
+case "ΩΜΈΓΑ" ["ΩΜΈΓΑ","ωμέγα",true,false]
+case "привет" ["ПРИВЕТ","привет",false,true]
+case "ПРИВЕТ" ["ПРИВЕТ","привет",true,false]
+case "日本語" ["日本語","日本語",true,true]
+case "ǅ" ["Ǆ","ǆ",false,false]
+case "ﬀ" ["FF","ﬀ",false,true]
+case "ﬃ" ["FFI","ﬃ",false,true]
+case "ŉ" ["ʼN","ŉ",false,true]
+case "ΐ" ["Ϊ́","ΐ",false,true]
+case "İ" ["İ","i̇",true,false]
+case "ı" ["I","ı",false,true]
+case "K" ["K","k",true,false]
+case "Ω" ["Ω","ω",true,false]
+case "ͅ" ["Ι","ͅ",false,true]
+case "ΑΣ" ["ΑΣ","ας",true,false]
+case "Σ" ["Σ","σ",true,false]
+case "ΑΣ Β" ["ΑΣ Β","ας β",true,false]
+case "ΑΣ." ["ΑΣ.","ας.",true,false]
+case "ΑΣ'Β" ["ΑΣ'Β","ασ'β",true,false]
+case "Α'Σ" ["Α'Σ","α'ς",true,false]
+case "ΑΣΑ" ["ΑΣΑ","ασα",true,false]
+case "ΑΣ́" ["ΑΣ́","ας́",true,false]
+case "σς" ["ΣΣ","σς",false,true]
+case "ΌΣΟΣ ΟΔΟΣ" ["ΌΣΟΣ ΟΔΟΣ","όσος οδος",true,false]
+case "ας" ["ΑΣ","ας",false,true]
+case "𐐀" ["𐐀","𐐨",true,false]
+case "𐐨" ["𐐀","𐐨",false,true]
+case "😀" ["😀","😀",true,true]
+case "a😀B" ["A😀B","a😀b",false,false]
+case "😀abc" ["😀ABC","😀abc",false,true]
+case "ABC😀" ["ABC😀","abc😀",true,false]
+case "𐐀😀" ["𐐀😀","𐐨😀",true,false]
+case "\ud800" ["\ud800","\ud800",true,true]
+case "A\ud800b" ["A\ud800B","a\ud800b",false,false]
+case "\udc00Z" ["\udc00Z","\udc00z",true,false]
+case "Σ\ud800" ["Σ\ud800","σ\ud800",true,false]
+case "ΑΣ\ud800" ["ΑΣ\ud800","ας\ud800",true,false]
+case "\ud800ΑΣ" ["\ud800ΑΣ","\ud800ας",true,false]
+case wrapper "abc" ["ABC","abc","string"]
+case wrapper "ABC" ["ABC","abc","string"]
+case wrapper "é" ["É","é","string"]
+case wrapper "Ω" ["Ω","ω","string"]
+case wrapper "𐐀" ["𐐀","𐐨","string"]
+case number ["123","1e+21"]
+case boolean ["TRUE","false"]
+case object "mixed"#5
+case object lower "lower"#5
+case null THROW TypeError
+case undefined THROW TypeError
+locale "abc" ["ABC","abc","ABC","abc","ABC","abc","ABC","abc"]
+locale "ABC" ["ABC","abc","ABC","abc","ABC","abc","ABC","abc"]
+locale "aBc" ["ABC","abc","ABC","abc","ABC","abc","ABC","abc"]
+locale "ß" ["SS","ß","SS","ß","SS","ß","SS","ß"]
+locale "İ" ["İ","i̇","İ","i̇","İ","i","İ","i̇"]
+locale "I" ["I","i","I","i","I","ı","I","i"]
+locale "i" ["I","i","I","i","İ","i","İ","i"]
+locale "ı" ["I","ı","I","ı","I","ı","I","ı"]
+locale "ΣΣ" ["ΣΣ","σς","ΣΣ","σς","ΣΣ","σς","ΣΣ","σς"]
+locale "𐐀" ["𐐀","𐐨","𐐀","𐐨","𐐀","𐐨","𐐀","𐐨"]
+locale "日本" ["日本","日本","日本","日本","日本","日本","日本","日本"]
+locale tr unchanged [true,"ıi","i̇̀"]
+locale wrapper ["ABC","abc","42"]
+locale null THROW TypeError
+trim "" ["","","",true]
+trim "abc" ["abc","abc","abc",true]
+trim " abc " ["abc","abc "," abc",false]
+trim "é" ["é","é","é",true]
+trim " é " ["é","é "," é",false]
+trim "日本" ["日本","日本","日本",true]
+trim " 日本 " ["日本","日本 "," 日本",false]
+trim "　日本　" ["日本","日本　","　日本",false]
+trim "﻿日本" ["日本","日本","﻿日本",false]
+trim "日本 " ["日本","日本 ","日本",false]
+trim "  " ["","","",false]
+trim "😀" ["😀","😀","😀",true]
+trim " 😀 " ["😀","😀 "," 😀",false]
+trim " 😀 " ["😀","😀 "," 😀",false]
+trim "😀\t" ["😀","😀\t","😀",false]
+trim "\ud800 " ["\ud800","\ud800 ","\ud800",false]
+trim " \udc00" ["\udc00","\udc00"," \udc00",false]
+trim " \ud800 " ["\ud800","\ud800 "," \ud800",false]
+trim "​Ω​" ["​Ω​","​Ω​","​Ω​",true]
+trim "Ω Ω" ["Ω Ω","Ω Ω","Ω Ω",true]
+trim wrapper ["Ω","Ω"]
+trim number "12"#2
+replace ["日本語","x","y"] ["日本語","日本語",true]
+replace ["日本語","本","X"] ["日X語","日X語",false]
+replace ["aé","Ω","y"] ["aé","aé",true]
+replace ["Ω","ΩΩ","y"] ["Ω","Ω",true]
+replace ["a😀b","😀","-"] ["a-b","a-b",false]
+replace ["a😀b","\ud83d","-"] ["a-\ude00b","a-\ude00b",false]
+replace ["a😀b","\ude00",""] ["a\ud83db","a\ud83db",false]
+replace ["a😀b","x","-"] ["a😀b","a😀b",true]
+replace ["日本","","-"] ["-日本","-日-本-",false]
+replace ["😀","","-"] ["-😀","-\ud83d-\ude00-",false]
+replace ["Ω$Ω","$","$$"] ["Ω$Ω","Ω$Ω",true]
+replace ["ΩabΩ","ab","[$`|$&|$']"] ["Ω[Ω|ab|Ω]Ω","Ω[Ω|ab|Ω]Ω",false]
+replace ["ΩΩΩ","Ω","o"] ["oΩΩ","ooo",false]
+replace ["abc","z","Ω"] ["abc","abc",true]
+replace ["abc","b","Ω"] ["aΩc","aΩc",false]
+replace ["","","Ω"] ["Ω","Ω",false]
+replace ["","x","Ω"] ["","",true]
+replace fn ["日本","x"] ["日本","日本",0]
+replace fn ["abc","z"] ["abc","abc",0]
+replace fn ["😀","\ud800"] ["😀","😀",0]
+replace fn ["日本日","日"] ["<日@0>本日","<日@0>本<日@2>",3]
+replace fn ["ab",""] ["<@0>ab","<@0>a<@1>b<@2>",4]
+replace wrapper ["日本","日y","1234"]
+slice "a😀b" ["a😀b","a😀b","a😀b","a😀b","a😀b","😀b","a😀","\ud83d",""]
+substring "a😀b" ["a😀b","a😀b","a😀b","a😀b","😀",""]
+substr "a😀b" ["a😀b","a😀b","a😀b","a😀b","\ud83d",""]
+slice "😀" ["😀","😀","😀","😀","😀","\ude00","\ud83d","\ude00",""]
+substring "😀" ["😀","😀","😀","😀","\ude00",""]
+substr "😀" ["😀","😀","😀","😀","\ude00",""]
+slice "😀😀" ["😀😀","😀😀","😀😀","😀😀","😀😀","\ude00😀","😀\ud83d","\ude00",""]
+substring "😀😀" ["😀😀","😀😀","😀😀","😀😀","\ude00\ud83d",""]
+substr "😀😀" ["😀😀","😀😀","😀😀","😀😀","\ude00",""]
+slice "𐐀xéΩ" ["𐐀xéΩ","𐐀xéΩ","𐐀xéΩ","𐐀xéΩ","𐐀xéΩ","\udc00xéΩ","𐐀xé","\udc00",""]
+substring "𐐀xéΩ" ["𐐀xéΩ","𐐀xéΩ","𐐀xéΩ","𐐀xéΩ","\udc00x",""]
+substr "𐐀xéΩ" ["𐐀xéΩ","𐐀xéΩ","𐐀xéΩ","𐐀xéΩ","\udc00",""]
+slice "\ud800😀\udc00" ["\ud800😀\udc00","\ud800😀\udc00","\ud800😀\udc00","\ud800😀\udc00","\ud800😀\udc00","😀\udc00","\ud800😀","\ud83d",""]
+substring "\ud800😀\udc00" ["\ud800😀\udc00","\ud800😀\udc00","\ud800😀\udc00","\ud800😀\udc00","😀",""]
+substr "\ud800😀\udc00" ["\ud800😀\udc00","\ud800😀\udc00","\ud800😀\udc00","\ud800😀\udc00","\ud83d",""]
+slice "abΩ" ["abΩ","abΩ","abΩ","abΩ","abΩ","bΩ","ab","b",""]
+substring "abΩ" ["abΩ","abΩ","abΩ","abΩ","bΩ",""]
+substr "abΩ" ["abΩ","abΩ","abΩ","abΩ","b",""]
+slice wrapper ["a😀","😀"]
+encodeURI "" ""#0
+encodeURIComponent "" ""#0
+encodeURI "abc" "abc"#3
+encodeURIComponent "abc" "abc"#3
+encodeURI "ABCxyz019-_.!~*'()" "ABCxyz019-_.!~*'()"#18
+encodeURIComponent "ABCxyz019-_.!~*'()" "ABCxyz019-_.!~*'()"#18
+encodeURI ";/?:@&=+$,#" ";/?:@&=+$,#"#11
+encodeURIComponent ";/?:@&=+$,#" "%3B%2F%3F%3A%40%26%3D%2B%24%2C%23"#33
+encodeURI "a b" "a%20b"#5
+encodeURIComponent "a b" "a%20b"#5
+encodeURI "%" "%25"#3
+encodeURIComponent "%" "%25"#3
+encodeURI "é" "%C3%A9"#6
+encodeURIComponent "é" "%C3%A9"#6
+encodeURI "日本" "%E6%97%A5%E6%9C%AC"#18
+encodeURIComponent "日本" "%E6%97%A5%E6%9C%AC"#18
+encodeURI "😀" "%F0%9F%98%80"#12
+encodeURIComponent "😀" "%F0%9F%98%80"#12
+encodeURI "abc😀" "abc%F0%9F%98%80"#15
+encodeURIComponent "abc😀" "abc%F0%9F%98%80"#15
+encodeURI "𐀀" "%F0%90%80%80"#12
+encodeURIComponent "𐀀" "%F0%90%80%80"#12
+encodeURI "a\ud800" THROW URIError
+encodeURIComponent "a\ud800" THROW URIError
+encodeURI "\udc00" THROW URIError
+encodeURIComponent "\udc00" THROW URIError
+encodeURI "abc\ud800" THROW URIError
+encodeURIComponent "abc\ud800" THROW URIError
+encodeURI "\ud800abc" THROW URIError
+encodeURIComponent "\ud800abc" THROW URIError
+encodeURI "😀\udc00" THROW URIError
+encodeURIComponent "😀\udc00" THROW URIError
+encodeURI "http://x.y/a b?q=é#f" "http://x.y/a%20b?q=%C3%A9#f"#27
+encodeURIComponent "http://x.y/a b?q=é#f" "http%3A%2F%2Fx.y%2Fa%20b%3Fq%3D%C3%A9%23f"#41
+encode non-string ["123","undefined","null","true","1.5"]
+encode wrapper ["abc","a%20b","string"]
+encode object "x%2Fy"#5
+decode ["abc","A%3B","日",";"]
+decode bad THROW URIError
+number -1 ["-1","-1","-1","-1","-1","-1","-1","-1--1","-1","-1","-1 -1"]
+number -0 ["0","0","0","0","0","0","0","0-0","0","0","0 0"]
+number 0 ["0","0","0","0","0","0","0","0-0","0","0","0 0"]
+number 9 ["9","9","9","9","9","9","9","9-9","9","9","9 1001"]
+number 10 ["10","10","10","10","10","10","10","10-10","10","10","a 1010"]
+number 1023 ["1023","1023","1023","1023","1023","1023","1023","1023-1023","1023","1023","3ff 1111111111"]
+number 1024 ["1024","1024","1024","1024","1024","1024","1024","1024-1024","1024","1024","400 10000000000"]
+number 1e+21 ["1e+21","1e+21","1e+21","1e+21","1e+21","1e+21","1e+21","1e+21-1e+21","1e+21","1e+21",""]
+number 0.5 ["0.5","0.5","0.5","0.5","0.5","0.5","0.5","0.5-0.5","0.5","0.5",""]
+number NaN ["NaN","NaN","NaN","NaN","NaN","NaN","NaN","NaN-NaN","NaN","NaN",""]
+number Infinity ["Infinity","Infinity","Infinity","Infinity","Infinity","Infinity","Infinity","Infinity-Infinity","Infinity","Infinity",""]
+number -Infinity ["-Infinity","-Infinity","-Infinity","-Infinity","-Infinity","-Infinity","-Infinity","-Infinity--Infinity","-Infinity","-Infinity",""]
+number 1024 ["1024","1024","1024","1024","1024","1024","1024","1024-1024","1024","1024","400 10000000000"]
+number 1023 ["1023","1023","1023","1023","1023","1023","1023","1023-1023","1023","1023","3ff 1111111111"]
+number 2 ["2","2","2","2","2","2","2","2-2","2","2","2 10"]
+number 2047 ["2047","2047","2047","2047","2047","2047","2047","2047-2047","2047","2047","7ff 11111111111"]
+number 0.30000000000000004 ["0.30000000000000004","0.30000000000000004","0.30000000000000004","0.30000000000000004","0.30000000000000004","0.30000000000000004","0.30000000000000004","0.30000000000000004-0.30000000000000004","0.30000000000000004","0.30000000000000004",""]
+number 1e-7 ["1e-7","1e-7","1e-7","1e-7","1e-7","1e-7","1e-7","1e-7-1e-7","1e-7","1e-7",""]
+number 9007199254740992 ["9007199254740992","9007199254740992","9007199254740992","9007199254740992","9007199254740992","9007199254740992","9007199254740992","9007199254740992-9007199254740992","9007199254740992","9007199254740992",""]
+number 123456789012345680000 ["123456789012345680000","123456789012345680000","123456789012345680000","123456789012345680000","123456789012345680000","123456789012345680000","123456789012345680000","123456789012345680000-123456789012345680000","123456789012345680000","123456789012345680000",""]
+number -1023 ["-1023","-1023","-1023","-1023","-1023","-1023","-1023","-1023--1023","-1023","-1023","-3ff -1111111111"]
+number 1023.0000000000001 ["1023.0000000000001","1023.0000000000001","1023.0000000000001","1023.0000000000001","1023.0000000000001","1023.0000000000001","1023.0000000000001","1023.0000000000001-1023.0000000000001","1023.0000000000001","1023.0000000000001",""]
+number wrapper ["1023","1024","0"]
+aliasing ["abccccY","abccccX","ABCCCCW","abccccZ"]
+hot 6159 "ABCabc|ABCabc|ABCabc|ÉÉéé|ΣΣσς|😀X😀x|日 日 | X  x |ASSaß|"
+hot numbers 18230 0:0:0|97:48.5:97|194:97:194|291:145.5:291|388:194:388|485:242.5:485|582:291:582|679:339.5:679|776:388:776|873:436.5:873|970:485:970|1023:511.5:1023|1024:512:1024|1067:533.5:1067|

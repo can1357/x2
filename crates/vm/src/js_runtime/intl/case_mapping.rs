@@ -16,7 +16,8 @@ use crate::js_runtime::type_error;
 /// `undefined` (without one the locale is the default, `en-US`, which takes the root
 /// conversion, so the caller does that without reaching here): canonicalizes `locales`,
 /// picks the case-mapping locale and maps `text` (a string) with ICU, or with the root
-/// conversion when no language-sensitive mapping applies.
+/// conversion when no language-sensitive mapping applies. Either way an unchanged text is
+/// returned as the same string.
 ///
 /// # Errors
 /// What canonicalizing `locales` throws, and a `TypeError` named after the ICU status when
@@ -41,7 +42,8 @@ pub(crate) fn to_locale_case(rt: &mut Rt, text_value: Value, locales: Value, upp
         unsafe { convert(buffer, capacity, units.as_ptr(), length, locale.as_ptr(), status) }
     });
     match mapped {
-        Ok(units) => string(rt, &units),
+        Ok(mapped) if mapped == units => Ok(text_value),
+        Ok(mapped) => string(rt, &mapped),
         Err(code) => Err(type_error(rt, error_name(code))),
     }
 }
