@@ -2,13 +2,13 @@
 //! `CALLG`.
 //!
 //! At a call whose callee is a native function or method descriptor whose definition has a
-//! [`NativeSig`], the recorder takes the typed path when the call passes exactly the sig's
+//! [`objects::NativeSig`], the recorder takes the typed path when the call passes exactly the sig's
 //! arguments positionally and each one is, at recording, a value the contract lets the typed
 //! entry receive without coercion ([`accepts`]). It then guards the callee's identity and its
 //! definition word (a library close may swap it), a method descriptor's receiver type, and
 //! each argument's kind and range, converts the arguments exactly (an int to a double, an
 //! integral float to an int only when the binding permits it), and emits the call of the
-//! definition's call-table row ([`helpers::typed::native`]). Anything else keeps the existing paths.
+//! definition's call-table row ([`helpers::typed::native`]). Inline intrinsics take precedence.
 //!
 //! The entry receives the call's positional window as the interpreter passes it to the boxed
 //! body's arguments: a method descriptor's receiver first, a builtin function's bound `self`
@@ -18,15 +18,15 @@ use core::ops::Range;
 
 use abi::Value;
 use compiler::CodeFlags;
-use objects::descr::{self, NativeEntry, NativeFunction};
-use objects::{MethodDef, NativeSig, SigArg, SigEffects, SigRet};
+use objects::descr;
+use objects::{Gc, MethodDef, SigArg, SigEffects, SigRet, Type};
 
-use super::{Abort, Insn, RecResult, Recorder, as_float, guard_identity, runtime, value_ref};
+use super::{Abort, Insn, RecResult, Recorder, as_float, guard_target, runtime, value_ref};
 use crate::helpers::typed::{self, int_range};
 use crate::helpers;
-use crate::ir::ops::{XLOAD_WIDTH, conv_mode};
+use crate::ir::ops::conv_mode;
 use crate::ir::{IrOp, IrRef, IrType};
-use crate::record::access::{guard_type_is, kptr};
+use crate::record::access::guard_type_is;
 
 /// The largest magnitude of an immediate int's payload, which `CONV flt→int` produces.
 const IMMEDIATE_LIMIT: f64 = (1_u64 << 46) as f64;
@@ -42,14 +42,14 @@ pub(super) fn record(
     insn: &Insn,
     callee_slot: usize,
     callee: Value,
+    def: &'static MethodDef,
+    receiver_owner: Option<Gc<Type>>,
     args: Range<usize>,
 ) -> RecResult<bool> {
+    let Some(sig) = def.sig else { return Ok(false) };
     if typed::disabled() {
         return Ok(false);
     }
-    let Some((def, sig, receiver_owner)) = target(callee) else {
-        return Ok(false);
-    };
     // A method descriptor's window starts with its receiver.
     if args.len() != sig.args.len() || (receiver_owner.is_some() && args.is_empty()) {
         return Ok(false);
@@ -76,15 +76,7 @@ pub(super) fn record(
         return Ok(false);
     };
 
-    let target = value_ref(rec, callee_slot)?;
-    guard_identity(rec, target, callee)?;
-    // The definition word: replaced only by a call (a `bun:ffi` library's `close`), so the
-    // load is shared and hoisted until a call that may store.
-    let word = callee.addr() + NativeFunction::DEF_OFFSET;
-    let at = kptr(rec, word)?;
-    let current = rec.emit(IrOp::XLOAD, IrType::PTR, at.0, XLOAD_WIDTH)?;
-    let expected = kptr(rec, core::ptr::from_ref(def).addr())?;
-    rec.guard(IrOp::EQ, current, expected)?;
+    guard_target(rec, callee_slot, callee, def)?;
     if receiver_owner.is_some() {
         let receiver = rec.get(args.start)?;
         if rec.ty(receiver).base() == IrType::OBJ {
@@ -112,17 +104,6 @@ pub(super) fn record(
     };
     rec.set(insn.a, result);
     Ok(true)
-}
-
-/// The definition, sig and (for a method descriptor) receiver owner of a native callee whose
-/// definition has a sig.
-fn target(
-    callee: Value,
-) -> Option<(&'static MethodDef, &'static NativeSig, Option<objects::Gc<objects::Type>>)> {
-    match descr::native_entry(callee)? {
-        NativeEntry::Bound { def, .. } => Some((def, def.sig?, None)),
-        NativeEntry::Unbound { def, owner } => Some((def, def.sig?, Some(owner))),
-    }
 }
 
 /// Whether `value` may be passed to a typed entry as `kind` without coercion

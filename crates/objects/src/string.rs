@@ -1645,17 +1645,23 @@ fn combine_surrogates(high: u32, low: u32) -> u32 {
 /// JavaScript repetition preserves UTF-16 units, combining adjacent surrogate halves.
 /// The caller enforces its UTF-16 length limit before allocation.
 pub fn repeat_utf16(rt: &mut Rt, text: Gc<Str>, count: usize) -> PyResult<Value> {
-    repeat(rt, text, count, true)
+    repeat(rt, text, count, RepeatUnits::Utf16)
 }
 
-fn repeat(rt: &mut Rt, text: Gc<Str>, count: usize, utf16: bool) -> PyResult<Value> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepeatUnits {
+    CodePoints,
+    Utf16,
+}
+
+fn repeat(rt: &mut Rt, text: Gc<Str>, count: usize, units: RepeatUnits) -> PyResult<Value> {
     if count == 0 || len(text) == 0 {
         return Ok(rt.shared.get().consts.empty_str);
     }
     if count == 1 {
         return exact(rt, text);
     }
-    let wide_utf16 = utf16 && text.width() != 1 && len(text) > 1;
+    let wide_utf16 = units == RepeatUnits::Utf16 && text.width() != 1 && len(text) > 1;
     let points = if wide_utf16 { decoded_points(text).count() } else { len(text) };
     let joins = wide_utf16 && joins_surrogates(text, text);
     // For L-mid-H with joining halves, the result is L (mid-HL) ... mid H:

@@ -1,0 +1,70 @@
+function check(ok, what) { if (!ok) throw new Error(what); }
+
+function textOps(s, pos, end, start, count) {
+    let out;
+    for (let i = 0; i < 50; ++i) {
+        out = [s.startsWith('ab', pos), s.endsWith('ab', end), s.indexOf(':', pos),
+               s.substr(start, count), s.at(-1), s.codePointAt(pos)];
+    }
+    return out.join('|');
+}
+check(textOps('zab:xab', 1, 3, -4, 3) === 'true|true|3|:xa|b|97', 'latin1');
+check(textOps('ab', -5, 99, 99, -1) === 'true|true|-1||b|', 'clamping');
+check(textOps('x😀Ω', 1, 3, 2, 1) === 'false|false|-1|\ude00|Ω|128512', 'UTF-16');
+let invoked = 0;
+check('abcd'.substr({valueOf() { invoked++; return -2; }}) === 'cd' && invoked === 1, 'substr coercion');
+try { 'abc'.startsWith(/a/); throw new Error('accepted RegExp'); } catch (e) { check(e instanceof TypeError, 'RegExp'); }
+
+function characters(n) {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        const a = String.fromCharCode(i & 255);
+        const b = String.fromCodePoint(i & 255);
+        if (a === b) sum += b.codePointAt(0);
+    }
+    return sum;
+}
+check(characters(512) === 65280, 'byte cache');
+check(String.fromCharCode(65537, 98) === '\x01b' && String.fromCodePoint(0x1f600) === '😀', 'outside byte range');
+check(('\ude00x\ud83d').repeat(3) === '\ude00x😀x😀x\ud83d', 'surrogate pair across repeats');
+
+function roundtrip(s) {
+    let result;
+    for (let i = 0; i < 50; i++) result = atob(btoa(s));
+    return result;
+}
+check(roundtrip('a\x00ÿ') === 'a\x00ÿ' && atob(' /w \n') === 'ÿ', 'forgiving base64');
+function decode(s) {
+    let out;
+    for (let i = 0; i < 50; i++) out = atob(s);
+    return out;
+}
+check(decode('/w==') === 'ÿ', 'warm decoder');
+try { decode('A'); throw new Error('accepted invalid input on trace'); }
+catch (e) { check(e.name === 'InvalidCharacterError', 'decoder exit'); }
+for (const [f, x] of [[atob, 'A'], [btoa, 'Ω']]) {
+    try { f(x); throw new Error('accepted invalid base64'); } catch (e) { check(e.name === 'InvalidCharacterError', 'base64 exception'); }
+}
+
+function arrays(a, i) {
+    let item, brand;
+    for (let k = 0; k < 50; k++) { item = a.at(i); brand = Array.isArray(a); }
+    return [item, brand].join('|');
+}
+check(arrays([1, 2, 3], -1) === '3|true' && arrays([], -1) === '|true', 'dense at');
+check(arrays(new Int16Array([-3, 7]), -2) === '-3|false', 'typed at');
+let holes = new Array(2);
+Array.prototype[1] = 42;
+try { check(arrays(holes, -1) === '42|true', 'inherited hole'); } finally { delete Array.prototype[1]; }
+check((function () { return !Array.isArray(arguments); })(1), 'arguments has no array brand');
+const rev = Proxy.revocable([], {}); check(Array.isArray(rev.proxy), 'proxy'); rev.revoke();
+try { Array.isArray(rev.proxy); throw new Error('revoked proxy accepted'); } catch (e) { check(e instanceof TypeError, 'revoked proxy'); }
+
+function integers(x) {
+    let out;
+    for (let i = 0; i < 50; i++) out = (Number.isInteger(x) ? 1 : 0) + (Number.isSafeInteger(x) ? 2 : 0);
+    return out;
+}
+for (const [x, result] of [[-0,3], [0.5,0], [NaN,0], [Infinity,0], [-(2**53-1),3], [2**53,1], [{valueOf(){throw 1;}},0]])
+    check(integers(x) === result, 'integer classification');
+console.log('shared intrinsics ok');

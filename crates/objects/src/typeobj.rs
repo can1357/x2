@@ -706,6 +706,48 @@ pub enum Intrinsic {
     SequenceIndex,
     /// A `math` function with an IR implementation for exact numbers.
     Math,
+    /// Python `math.isfinite` or JavaScript's global `isFinite` on an immediate number.
+    IsFinite,
+    /// Python `math.isnan` or JavaScript's global `isNaN` on an immediate number.
+    IsNan,
+    /// Python `str.startswith`, with Python slice bounds.
+    PyStartsWith,
+    /// Python `str.endswith`, with Python slice bounds.
+    PyEndsWith,
+    /// JavaScript `String.prototype.startsWith`, with a UTF-16 start position.
+    JsStartsWith,
+    /// JavaScript `String.prototype.endsWith`, with a UTF-16 end position.
+    JsEndsWith,
+    /// Python `str.find`, returning a code-point index.
+    PyFind,
+    /// JavaScript `String.prototype.indexOf`, returning a UTF-16 index.
+    JsIndexOf,
+    /// `chr`, `String.fromCharCode` or `String.fromCodePoint` of one immediate byte.
+    ByteCharacter,
+    /// JavaScript `String.prototype.at` (one UTF-16 unit).
+    StringAt,
+    /// JavaScript `Array.prototype.at` on an exact dense array.
+    ArrayAt,
+    /// `%TypedArray%.prototype.at` on an in-bounds fixed-length numeric view.
+    TypedArrayAt,
+    /// JavaScript `Array.isArray` for inputs whose tag decides the brand.
+    IsArray,
+    /// Python `int.is_integer` on its receiver.
+    IntIsInteger,
+    /// Python `float.is_integer` on its receiver.
+    FloatIsInteger,
+    /// JavaScript `Number.isInteger`, without numeric coercion.
+    NumberIsInteger,
+    /// JavaScript `Number.isSafeInteger`, without numeric coercion.
+    NumberIsSafeInteger,
+    /// `int.bit_length` of the absolute magnitude, including zero.
+    BitLength,
+    /// JavaScript `atob` on an exact binary string.
+    Atob,
+    /// JavaScript `btoa` on an exact binary string.
+    Btoa,
+    /// JavaScript `String.prototype.substr(start, length)`, in UTF-16 units.
+    Substr,
     /// `sum(it)`: a trace may fold an immediately consumed, read-only map.
     Sum,
     /// `next(it)`: an exact generator is resumed in the caller's driver.

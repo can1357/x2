@@ -1100,7 +1100,7 @@ static FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("oct", NativeFn::OneArg(oct)),
     MethodDef::method("hex", NativeFn::OneArg(hex)),
     MethodDef::method("callable", NativeFn::OneArg(callable_fn)),
-    MethodDef::method("chr", NativeFn::OneArg(chr)),
+    MethodDef::method("chr", NativeFn::OneArg(chr)).as_intrinsic(Intrinsic::ByteCharacter),
     MethodDef::method("ord", NativeFn::OneArg(ord)).as_intrinsic(Intrinsic::Ord),
     MethodDef::method("len", NativeFn::OneArg(len)).as_intrinsic(Intrinsic::Len),
     MethodDef::method("hash", NativeFn::OneArg(hash)),

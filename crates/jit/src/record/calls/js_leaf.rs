@@ -11,7 +11,7 @@ use objects::string::{self, Str};
 use objects::Gc;
 use vm::js_runtime::{JsLeaf, js_leaf_primitive};
 
-use super::{Abort, Insn, RecResult, Recorder, as_float, guard_identity, helpers, runtime, value_ref};
+use super::{Abort, Insn, RecResult, Recorder, as_float, guard_target, helpers, runtime, value_ref};
 use crate::helpers::natives;
 use crate::ir::ops::{FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, XLOAD_READONLY, conv_mode};
 use crate::ir::{Field, IrOp, IrRef, IrType};
@@ -74,10 +74,11 @@ pub(super) fn record(
         rec.begin_run()?;
     }
 
-    // A same-named native from another module does not qualify, and this guard fixes both
-    // the operation and any bound receiver. All helper refusals happen before any effect.
-    let target = value_ref(rec, callee_slot)?;
-    guard_identity(rec, target, callee)?;
+    // The identity fixes any bound receiver; the definition word fixes the operation.
+    let def = match entry {
+        NativeEntry::Bound { def, .. } | NativeEntry::Unbound { def, .. } => def,
+    };
+    guard_target(rec, callee_slot, callee, def)?;
     let result = if let Some(result) = inline_math(rec, leaf, args.clone())? {
         result
     } else if let Some(result) = inline_receiver(rec, leaf, recv_slot, receiver, args.clone())? {
@@ -210,6 +211,46 @@ fn variadic(
     Ok(best)
 }
 
+/// `ToUint32` followed by CLZ, without calling the runtime to coerce a double. A bounded
+/// double only needs truncation. For a larger finite input, peel off its multiple of 2^32
+/// with exact power-of-two scaling; the remaining integer always fits the checked `CONV`.
+fn number_clz32(rec: &mut Recorder, slot: usize, value: Value) -> RecResult<IrRef> {
+    let x = rec.get(slot)?;
+    let integer = if value.is_float() {
+        let observed = value.as_f64();
+        if observed.is_nan() {
+            rec.guard(IrOp::NE, x, x)?;
+            return rec.kint(32);
+        }
+        // From 2^84 on, successive binary64 values are at least 2^32 apart. All have
+        // zero low bits; either infinity converts to zero as well.
+        const NO_LOW_BITS: f64 = (1_u128 << 84) as f64;
+        if observed.abs() >= NO_LOW_BITS {
+            let magnitude = rec.emit(IrOp::ABS, IrType::FLT, x.0, 0)?;
+            let limit = rec.kflt(NO_LOW_BITS)?;
+            rec.guard(IrOp::GE, magnitude, limit)?;
+            return rec.kint(32);
+        }
+        let truncated = rec.emit(IrOp::FPMATH, IrType::FLT, x.0, FPM_TRUNC)?;
+        let residue = if observed.abs() >= (1_u64 << 46) as f64 {
+            let inv = rec.kflt(1.0 / 4_294_967_296.0)?;
+            let high = rec.emit(IrOp::MUL, IrType::FLT, truncated.0, inv.0)?;
+            let high = rec.emit(IrOp::FPMATH, IrType::FLT, high.0, FPM_TRUNC)?;
+            let scale = rec.kflt(4_294_967_296.0)?;
+            let base = rec.emit(IrOp::MUL, IrType::FLT, high.0, scale.0)?;
+            rec.emit(IrOp::SUB, IrType::FLT, truncated.0, base.0)?
+        } else {
+            truncated
+        };
+        rec.emit(IrOp::CONV, IrType::INT.guarded(), residue.0, conv_mode(IrType::FLT, IrType::INT))?
+    } else {
+        x
+    };
+    let raw = access::widen(rec, integer)?;
+    let count = rec.emit(IrOp::CLZ, IrType::I64, raw.0, 32)?;
+    rec.emit(IrOp::CONV, IrType::INT, count.0, conv_mode(IrType::I64, IrType::INT))
+}
+
 fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResult<Option<IrRef>> {
     use JsLeaf::*;
     let is_number = |value: Value| value.is_int() || value.is_float();
@@ -268,7 +309,7 @@ fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResul
         return Ok(None);
     }
     if args.is_empty() {
-        return Ok(None);
+        return if leaf == Clz32 { rec.kint(32).map(Some) } else { Ok(None) };
     }
     let first = args.start;
     let value = rec.value(first);
@@ -338,19 +379,14 @@ fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResul
             let product = rec.emit(IrOp::MUL, IrType::I64, lhs.0, rhs.0)?;
             js::int32_result(rec, product)?
         }
-        Clz32 if is_number(value) => {
-            let x = rec.get(first)?;
-            let x = js::int32_input(rec, x)?;
-            let count = helpers::call(rec, natives::JS_CLZ32, &[x])?;
-            access::narrow(rec, count)?
-        }
+        Clz32 if is_number(value) => number_clz32(rec, first, value)?,
         _ => return Ok(None),
     };
     Ok(Some(result))
 }
 
 /// Receiver leaves with an inline lowering: exact Map/Set probes, dense array push/pop and
-/// `charCodeAt` of an in-range int index into a BMP-only str with inline units.
+/// `charCodeAt`/`codePointAt` of an in-range int index into eligible inline string storage.
 fn inline_receiver(
     rec: &mut Recorder,
     leaf: JsLeaf,
@@ -382,15 +418,16 @@ fn inline_receiver(
             access::guard_dense_list(rec, items)?;
             access::pop_last(rec, items).map(Some)
         }
-        JsLeaf::StringCharCodeAt => char_code_at(rec, slot, receiver, args),
+        JsLeaf::StringCharCodeAt | JsLeaf::StringCodePointAt => char_code_at(rec, leaf, slot, receiver, args),
         _ => Ok(None),
     }
 }
 
-/// `text.charCodeAt(i)`: the UTF-16 unit, which for width 1 and 2 strs is the stored unit.
-/// Other widths, prefix strs, non-int and out-of-range (NaN) indices keep the helper.
+/// `charCodeAt` reads a stored BMP unit; `codePointAt` can use the same load for
+/// Latin-1, where no surrogate pair can start. Other cases keep the UTF-16 helper.
 fn char_code_at(
     rec: &mut Recorder,
+    leaf: JsLeaf,
     slot: usize,
     receiver: Value,
     args: Range<usize>,
@@ -404,6 +441,7 @@ fn char_code_at(
     let width = string::unit_width(text);
     let at = rec.value(arg);
     if width > 2
+        || (leaf == JsLeaf::StringCodePointAt && width != 1)
         || !text.has_inline_units()
         || !at.is_int()
         || !usize::try_from(at.as_int()).is_ok_and(|index| index < string::len(text))
@@ -411,6 +449,10 @@ fn char_code_at(
         return Ok(None);
     }
     let source = rec.get(slot)?;
+    let index = rec.get(arg)?;
+    if rec.ty(source) != IrType::STR || rec.ty(index) != IrType::INT {
+        return Ok(None);
+    }
     let state = rec.emit(IrOp::FLOAD, IrType::U32, source.0, Field::StrState as u16)?;
     let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;
     // Width bits 0 read as 1; the prefix flag would move the units out of line.
@@ -420,7 +462,6 @@ fn char_code_at(
     let expected = rec.ki64(expected)?;
     rec.guard(IrOp::EQ, kind, expected)?;
     let len = rec.emit(IrOp::FLOAD, IrType::I64, source.0, Field::StrLength as u16)?;
-    let index = rec.get(arg)?;
     let index = rec.emit(IrOp::CONV, IrType::I64, index.0, conv_mode(IrType::INT, IrType::I64))?;
     rec.guard(IrOp::ABC, len, index)?;
     let data = rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::StrData as u16)?;

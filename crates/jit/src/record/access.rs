@@ -1274,6 +1274,31 @@ fn accessor(rec: &mut Recorder, insn: &Insn, load: bool) -> RecResult<()> {
 /// untouched, as in the interpreter. The rest through `CALLG`.
 pub(super) fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let object = rec.value(insn.b);
+    // An immediate has no heap header or instance dictionary. Keep its SSA ref through
+    // LOAD_METHOD so a numeric intrinsic can consume the producing expression directly.
+    if (object.is_int() || object.is_float())
+        && let Some(site) = rec.code().attr_sites().get(insn.c)
+        && let Some(name) = Gc::<Str>::exact(site.name)
+    {
+        let rt = runtime(rec);
+        let ty = rt.type_of(object);
+        if let Some(function) = objects::mro::lookup_cached(rt, ty, name)
+            && let Some(objects::descr::NativeEntry::Unbound { def, owner }) = objects::descr::native_entry(function)
+            && owner == ty && def.intrinsic.is_some() && ty.version.get() != 0
+        {
+            let receiver = rec.get(insn.b)?;
+            if rec.ty(receiver) == super::value_type(object) {
+                let version = ty.version.get();
+                let class = ty.value(rt);
+                let class_ref = rec.kobj(class)?;
+                crate::deps::guard_version(rec, class, class_ref, Field::TypeVersion, version, version)?;
+                let callee = rec.kobj(function)?;
+                rec.set(insn.a, callee);
+                rec.set(insn.a + 2, receiver);
+                return Ok(());
+            }
+        }
+    }
     // (The interpreter also stages a `staticmethod`/`classmethod` as `LOAD_METHOD_FUNC`, with
     // the wrapper as its cached value: what the site finds decides, not its form.)
     if insn.form != Op::LOAD_METHOD_MODULE
@@ -1788,7 +1813,7 @@ enum Seq {
 
 /// An item index as recorded.
 #[derive(Clone, Copy)]
-enum Key {
+pub(super) enum Key {
     /// An immediate int in a slot; `negative` is the sign it had at record time.
     Slot {
         /// The `int` ref.
@@ -1811,7 +1836,7 @@ fn sequence(value: Value) -> Option<(Seq, usize)> {
 
 /// The position `key` names in a sequence of length `len` (Python's negative-index rule),
 /// when it is in range.
-fn position(key: i64, len: usize) -> Option<usize> {
+pub(super) fn position(key: i64, len: usize) -> Option<usize> {
     let len = i64::try_from(len).ok()?;
     let index = if key < 0 { key + len } else { key };
     if (0..len).contains(&index) {
@@ -1860,6 +1885,14 @@ fn item_ref(
     let index = checked_index(rec, len, key, len_now)?;
     let items = seq_items(rec, seq, object)?;
     Ok((aref(rec, items, index)?, index))
+}
+
+/// `Array.prototype.at`: reuse the sequence index proof, but first exclude holes whose
+/// prototype lookup could call guest code.
+pub(super) fn dense_list_item(rec: &mut Recorder, items: IrRef, key: Key, len: usize) -> RecResult<IrRef> {
+    guard_dense_list(rec, items)?;
+    let (at, _) = item_ref(rec, Seq::List, items, key, len)?;
+    rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)
 }
 
 fn checked_index(rec: &mut Recorder, len: IrRef, key: Key, len_now: usize) -> RecResult<IrRef> {
@@ -2120,7 +2153,7 @@ fn key_operand(rec: &mut Recorder, insn: &Insn, key: Value, constant: bool) -> R
 }
 
 /// Load the cached one-character string for an in-range index into an inline Latin-1 str.
-fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key) -> RecResult<IrRef> {
+pub(super) fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key) -> RecResult<IrRef> {
     let len = rec.emit(
         IrOp::FLOAD,
         IrType::I64,
@@ -2173,7 +2206,11 @@ pub(super) fn js_latin1_item(
         unit.0,
         conv_mode(IrType::U8, IrType::I64),
     )?;
-    // The rooted cache is filled with exact one-character strs at startup.
+    cached_latin1_char(rec, unit)
+}
+
+/// Load the exact one-character str from the rooted cache; `unit` is an in-bounds `i64`.
+pub(super) fn cached_latin1_char(rec: &mut Recorder, unit: IrRef) -> RecResult<IrRef> {
     let address = runtime(rec).shared().consts.latin1_chars.as_ptr() as usize;
     // The optimiser folds the length, width and unit of a str loaded from it (`opt::mem`).
     rec.ir().note_char_table(address as u64);

@@ -125,7 +125,7 @@ static METHODS: &[MethodDef] = &[
     MethodDef::getter("byteLength", get_byte_length),
     MethodDef::getter("byteOffset", get_byte_offset),
     MethodDef::getter("length", get_length),
-    method("at", at),
+    method("at", at).as_intrinsic(objects::Intrinsic::TypedArrayAt),
     method("copyWithin", copy_within),
     method("entries", entries),
     method("every", every),

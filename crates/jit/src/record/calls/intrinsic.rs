@@ -1,0 +1,154 @@
+//! Guarded lowerings for native definitions shared by Python and JavaScript. Python bound
+//! methods carry their receiver in the callable; unbound descriptors and JS prototypes
+//! receive it in the call window. Static functions take their first explicit argument.
+
+use core::ops::Range;
+
+use abi::{CmpOp, Value};
+use objects::descr::NativeEntry;
+use objects::{Gc, Intrinsic, list};
+use objects::list::List;
+
+use super::{RecResult, Recorder, access, guard_target, runtime};
+use crate::ir::{IrBuf, IrOp, IrRef, IrType};
+use crate::record::arith::compare_guard;
+
+mod base64;
+mod bits;
+mod character;
+mod integer;
+mod substring;
+mod text;
+
+#[derive(Clone, Copy)]
+enum Input {
+    Slot(usize),
+    Bound(Value),
+}
+
+impl Input {
+    fn value(self, rec: &Recorder) -> Value {
+        match self {
+            Self::Slot(s) => rec.value(s),
+            Self::Bound(v) => v,
+        }
+    }
+
+    fn get(self, rec: &mut Recorder) -> RecResult<IrRef> {
+        match self {
+            Self::Slot(s) => rec.get(s),
+            Self::Bound(v) => rec.constant(v),
+        }
+    }
+}
+
+/// Try the native's intrinsic before its typed or generic body. Each lowering must either
+/// decline before effects or leave guards that prove the boxed body's result on this trace.
+pub(super) fn record(
+    rec: &mut Recorder,
+    callee_slot: usize,
+    callee: Value,
+    entry: NativeEntry,
+    kind: Intrinsic,
+    mut args: Range<usize>,
+) -> RecResult<Option<IrRef>> {
+    use Intrinsic::*;
+    type Lower = fn(&mut Recorder, Intrinsic, Input, Range<usize>) -> RecResult<Option<IrRef>>;
+    let lower: Lower = match kind {
+        PyStartsWith | PyEndsWith | PyFind | JsStartsWith | JsEndsWith | JsIndexOf => text::lower,
+        IntIsInteger | FloatIsInteger | NumberIsInteger | NumberIsSafeInteger => integer::lower,
+        ByteCharacter | StringAt => character::lower,
+        BitLength => bits::lower,
+        Atob | Btoa => base64::lower,
+        Substr => substring::lower,
+        ArrayAt | TypedArrayAt | IsArray => array,
+        IsFinite | IsNan => float_predicate,
+        _ => return Ok(None),
+    };
+    let (def, first, owner) = match entry {
+        NativeEntry::Unbound { def, owner } => {
+            let Some(slot) = args.next() else { return Ok(None) };
+            let actual = runtime(rec).type_of(rec.value(slot));
+            if actual != owner && !(kind == TypedArrayAt && objects::descr::receiver_fits(actual, owner)) {
+                return Ok(None);
+            }
+            (def, Input::Slot(slot), Some(actual))
+        }
+        NativeEntry::Bound { def, bound } => {
+            let first = if matches!(kind, PyStartsWith | PyEndsWith | PyFind | IntIsInteger | FloatIsInteger | BitLength | TypedArrayAt) {
+                Input::Bound(bound)
+            } else if let Some(slot) = args.next() {
+                Input::Slot(slot)
+            } else if matches!(kind, NumberIsInteger | NumberIsSafeInteger | IsArray) {
+                Input::Bound(Value::UNDEFINED)
+            } else {
+                return Ok(None);
+            };
+            (def, first, None)
+        }
+    };
+    guard_target(rec, callee_slot, callee, def)?;
+    if let Some(owner) = owner {
+        let operand = first.get(rec)?;
+        if rec.ty(operand) == IrType::OBJ {
+            access::guard_type_is(rec, operand, owner)?;
+        }
+    }
+    lower(rec, kind, first, args)
+}
+
+fn float_predicate(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {
+    let value = first.value(rec);
+    if !args.is_empty() || !super::is_number(value) { return Ok(None) }
+    let finite = kind == Intrinsic::IsFinite;
+    let x = first.get(rec)?;
+    match rec.ty(x) {
+        IrType::INT => return Ok(Some(IrBuf::kbool(finite))),
+        IrType::FLT => {}
+        _ => return Ok(None),
+    }
+    let (op, left, right, holds) = if finite {
+        let magnitude = rec.emit(IrOp::ABS, IrType::FLT, x.0, 0)?;
+        (CmpOp::Lt, magnitude, rec.kflt(f64::INFINITY)?, value.is_int() || value.as_f64().is_finite())
+    } else {
+        (CmpOp::Ne, x, x, value.is_float() && value.as_f64().is_nan())
+    };
+    rec.guard(compare_guard(op, true, holds), left, right)?;
+    Ok(Some(IrBuf::kbool(holds)))
+}
+
+fn array(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {
+    let value = first.value(rec);
+    if kind == Intrinsic::IsArray {
+        // OBJ includes proxies (revocation can throw), list subclasses, and `arguments`.
+        // Only exact list tags denote arrays unconditionally.
+        if value.is_obj() { return Ok(None) }
+        let x = first.get(rec)?;
+        if rec.ty(x) == IrType::VAL {
+            if !value.is_undefined() { return Ok(None) }
+            let undefined = rec.kval(Value::UNDEFINED)?;
+            rec.guard(IrOp::EQ, x, undefined)?;
+        }
+        return Ok(Some(IrBuf::kbool(rec.ty(x) == IrType::LIST)));
+    }
+    if kind == Intrinsic::TypedArrayAt {
+        let receiver = first.get(rec)?;
+        return crate::record::js::typed_array_at(rec, value, receiver, args.into_iter().next());
+    }
+    let Some(list) = Gc::<List>::exact(value) else { return Ok(None) };
+    if list.header().aux() != 0 { return Ok(None) }
+    let index = if let Some(slot) = args.into_iter().next() {
+        let v = rec.value(slot);
+        if !v.is_int() { return Ok(None) }
+        let i = rec.get(slot)?;
+        if rec.ty(i) != IrType::INT { return Ok(None) }
+        (access::Key::Slot { key: i, negative: v.as_int() < 0 }, v.as_int())
+    } else {
+        (access::Key::Const(0), 0)
+    };
+    let len = list::len(list);
+    if access::position(index.1, len).is_none() { return Ok(None) }
+    let items = first.get(rec)?;
+    if rec.ty(items) != IrType::LIST { return Ok(None) }
+    access::dense_list_item(rec, items, index.0, len).map(Some)
+}

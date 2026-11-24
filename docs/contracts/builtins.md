@@ -54,7 +54,8 @@ impl EventEmitter {
   languages. Quickened `CALL_NATIVE`/`CALL_METHOD_NATIVE` and the JIT tiers pass immediates to
   it and box nothing; any other argument takes the ordinary entry. The body must be
   deterministic and must not read mutable state, write, raise, panic or call back. A Python
-  integer parameter never accepts a float on the typed path.
+  integer parameter never accepts a float on the typed path. The trace recorder inlines
+  `isfinite`/`isFinite` and `isnan`/`isNaN` for immediate numbers instead of calling the entry.
 - **Classes.** The struct's fields are its GC trace (`Value`, `Gc<T>`, scalars, `Cell` of a
   scalar, `Option`s and arrays of those); a destructor or another field type needs a
   hand-written `NativeObject` and `ClassInfo`. Methods take `&self`: guest code re-enters

@@ -130,7 +130,6 @@ fn javascript_native_leaves_trace() {
     for helper in [
         "js_leaf",
         "js_numeric_leaf",
-        "js_clz32",
         "js_extreme",
         "js_extreme_step",
         "js_primitive_number",

@@ -13,8 +13,6 @@ super::js_helpers!(natives;
     JS_LEAF => ("js_leaf", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
     /// Floor, ceiling, truncation and fround on checked number arguments.
     JS_NUMERIC_LEAF => ("js_numeric_leaf", numeric, &[ArgKind::I64, ArgKind::F64], IrType::VAL, Effects::PURE),
-    /// Count the leading zeroes of the low 32 bits.
-    JS_CLZ32 => ("js_clz32", clz32, &[ArgKind::I64], IrType::I64, Effects::PURE),
     /// A double Math.min/Math.max reduction step, preserving NaN and signed zero.
     JS_EXTREME_STEP => ("js_extreme_step", extreme_step, &[ArgKind::I64, ArgKind::F64, ArgKind::F64],
         IrType::FLT, Effects::PURE),
@@ -23,9 +21,11 @@ super::js_helpers!(natives;
     /// Map.get/has, Set.has and the size getters on a receiver table the trace guarded,
     /// probing the private SameValueZero table without callbacks.
     JS_TABLE_READ => ("js_table_read", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, Effects::LOAD),
-    /// Forgiving base64 decoding to an exact Latin-1 string, without ToString.
+    /// Decode a rooted one-byte str into an exact Latin-1 str. Invalid input returns
+    /// UNBOUND before allocation; allocation failure raises with the trace published.
     JS_ATOB => ("js_atob", atob, &[TH, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
-    /// Standard padded base64 of exact Latin-1 string storage, without ToString.
+    /// Standard padded base64, borrowing the rooted one-byte str until the result is
+    /// filled. The width guard excludes conversion and InvalidCharacterError.
     JS_BTOA => ("js_btoa", btoa, &[TH, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
     /// Map.set and Set.add on a guarded receiver table.
     JS_TABLE_STORE => ("js_table_store", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
@@ -50,6 +50,9 @@ super::js_helpers!(natives;
     JS_PRIMITIVE_NUMBER => ("js_primitive_number", primitive_number, &[TH, VL], IrType::VAL, ALLOC_RAISE),
     /// Copy a normalized code-point range (also a UTF-16 range for a BMP source).
     JS_SUBSTR => ("js_substr", substring, &[TH, VL, ArgKind::I64, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
+    /// Find one Latin-1 unit within a guarded inline string's interval, or -1 on a miss.
+    LATIN1_FIND_BYTE => ("latin1_find_byte", latin1_find_byte,
+        &[ArgKind::Ptr, ArgKind::I64, ArgKind::I64, ArgKind::I64], IrType::I64, Effects::PURE),
     /// Literal JS split count on a narrow subject, or -1 to replay the ordinary call.
     JS_SPLIT_LENGTH => ("js_split_length", split_length, &[VL, VL], IrType::I64, Effects::PURE),
     /// UTF-16 length of a template plan, refusing allocation observers.
@@ -106,12 +109,23 @@ unsafe extern "C" fn table_iter_next(th: *mut Thread, iterator: Value) -> u64 {
     to_abi(JsLeaf::step_iterator(rt, iterator))
 }
 
-extern "C" fn numeric(leaf: JsLeaf, a0: f64) -> u64 {
-    leaf.run_numeric(a0).to_bits()
+/// # Safety
+/// The recorder keeps `text` live and guards an inline Latin-1 layout, `start >= 0`,
+/// and `0 <= end <= text.len()`. Python allows `start` beyond the end of the string.
+unsafe extern "C" fn latin1_find_byte(text: Gc<objects::string::Str>, unit: i64, start: i64, end: i64) -> i64 {
+    if start >= end {
+        return -1;
+    }
+    // SAFETY: the nonempty interval is within the string's immutable inline payload.
+    unsafe {
+        let data = text.as_ptr().cast::<u8>().add(objects::string::Str::DATA_OFFSET);
+        let hit = libc::memchr(data.add(start as usize).cast(), unit as libc::c_int, (end - start) as usize);
+        if hit.is_null() { -1 } else { hit.cast::<u8>().offset_from(data) as i64 }
+    }
 }
 
-extern "C" fn clz32(value: i64) -> i64 {
-    i64::from((value as u32).leading_zeros())
+extern "C" fn numeric(leaf: JsLeaf, a0: f64) -> u64 {
+    leaf.run_numeric(a0).to_bits()
 }
 
 extern "C" fn extreme_step(leaf: JsLeaf, best: f64, value: f64) -> f64 {

@@ -504,6 +504,7 @@ fn eval_width(buf: &IrBuf, widths: &[Width], r: IrRef) -> Width {
                 _ => Width::Any,
             }
         }
+        IrOp::CLZ | IrOp::CTZ => Width::U31,
         IrOp::BNOT if t == IrType::I64 => match width_of(buf, widths, ins.ref1()) {
             Width::I32 | Width::U31 => Width::I32,
             Width::Unknown => Width::Unknown,

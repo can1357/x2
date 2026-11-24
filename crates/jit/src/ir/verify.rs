@@ -765,6 +765,10 @@ impl Checker<'_> {
             IrOp::ADD | IrOp::SUB => same(matches!(t.0, 5 | 6 | 16 | 17)),
             IrOp::MUL => same(matches!(t, IrType::FLT | IrType::I64 | IrType::INT)),
             IrOp::UMULH => same(t == IrType::I64),
+            IrOp::CLZ | IrOp::CTZ => ensure(
+                t == IrType::I64 && a == IrType::I64 && matches!(ins.op2, 32 | 64),
+                || format!("{name} needs an i64 and width 32 or 64"),
+            ),
             IrOp::DIV | IrOp::MULERR | IrOp::FSQRT2 => same(t == IrType::FLT),
             IrOp::FDIV2 => {
                 let pair = |arg: IrRef| {

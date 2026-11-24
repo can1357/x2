@@ -11,7 +11,7 @@ use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::typeobj::Type;
 use objects::{
-    BuiltinType, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet,
+    BuiltinType, Gc, Intrinsic, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet,
     TypeFlags, attribute, attrs, call, container, mro, int, repr, typeops,
 };
 
@@ -237,8 +237,8 @@ fn install_constructors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
 static GLOBAL_FUNCTIONS: &[MethodDef] = &[
     function("parseInt", parse_int).with_js_length(2),
     function("parseFloat", parse_float).with_js_length(1),
-    predicates::is_nan::JS,
-    predicates::is_finite::JS,
+    predicates::is_nan::JS.as_intrinsic(Intrinsic::IsNan),
+    predicates::is_finite::JS.as_intrinsic(Intrinsic::IsFinite),
 ];
 
 /// `parseInt(string, radix)`.
@@ -1323,7 +1323,7 @@ fn object_define_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
 static ARRAY_STATICS: &[MethodDef] = &[
     constructor(array_new),
     MethodDef::method("__init__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: array_init }),
-    static_fn("isArray", array_is_array),
+    static_fn("isArray", array_is_array).as_intrinsic(Intrinsic::IsArray),
     MethodDef::class_method("from", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: array_from }).with_js_receiver(),
     MethodDef::class_method("of", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: array_of }).with_js_receiver(),
     static_fn("fromAsync", array_from_async),
@@ -1634,8 +1634,8 @@ fn boolean_value(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 static STRING_STATICS: &[MethodDef] = &[
     constructor(string_new),
     MethodDef::method("__init__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: wrapper_init }),
-    static_fn("fromCharCode", string_from_char_code),
-    static_fn("fromCodePoint", string_from_code_point),
+    static_fn("fromCharCode", string_from_char_code).as_intrinsic(Intrinsic::ByteCharacter),
+    static_fn("fromCodePoint", string_from_code_point).as_intrinsic(Intrinsic::ByteCharacter),
     static_fn("raw", string_raw),
 ];
 
@@ -1690,7 +1690,20 @@ fn append_raw_text(out: &mut Vec<u16>, value: Value) {
     }
 }
 
+/// Both constructors return the shared character for a single immediate byte.
+fn byte_character(rt: &Rt, args: &[Value]) -> Option<Value> {
+    let [value] = args else { return None };
+    if !value.is_int() {
+        return None;
+    }
+    let byte = u8::try_from(value.as_int()).ok()?;
+    Some(rt.shared().consts.latin1_chars[usize::from(byte)])
+}
+
 fn string_from_char_code(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(text) = byte_character(rt, args) {
+        return Ok(text);
+    }
     let mut units = Vec::with_capacity(args.len());
     for &value in args {
         let unit = js_to_uint32(rt, value)? as u16;
@@ -1700,6 +1713,9 @@ fn string_from_char_code(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
 }
 
 fn string_from_code_point(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(text) = byte_character(rt, args) {
+        return Ok(text);
+    }
     let mut points = Vec::with_capacity(args.len());
     for &value in args {
         let n = js_to_number(rt, value)?;

@@ -56,6 +56,7 @@ use crate::record::{generic, join};
 pub(super) mod control;
 mod bigint;
 mod typed;
+pub(super) use typed::typed_array_at;
 
 /// An operand: a constant (`K` operand) or a register.
 #[derive(Clone, Copy)]

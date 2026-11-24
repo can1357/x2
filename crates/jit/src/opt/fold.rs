@@ -162,7 +162,7 @@ fold_rules! {
     (ADD | SUB | MUL | DIV | MIN | MAX | MULERR, KFLT, KFLT) => kfold;
     (NEG | ABS | FPMATH | CONV | BOX, KFLT, any) => kfold;
     (ADD | SUB | MUL | UMULH | BAND | BOR | BXOR | BSHL | BSHR | BSAR | MIN | MAX, KI64, KI64) => kfold;
-    (NEG | ABS | BNOT | CONV, KI64, any) => kfold;
+    (NEG | ABS | BNOT | CLZ | CTZ | CONV, KI64, any) => kfold;
     (ADD | SUB | BAND | BOR | BXOR, K32, K32) => kfold;
     (CONV, K32, any) => kfold;
     (ADD | SUB | BSHL | BSHR, KPTR, KI64) => kfold;
@@ -734,6 +734,10 @@ fn eval(op: IrOp, t: IrType, a_t: IrType, a: u64, b: u64) -> Eval {
         IrOp::BXOR => Eval::Val(normalize(base, a ^ b)),
         IrOp::BNOT if int => Eval::Val(a ^ !INT_LOW_MASK),
         IrOp::BNOT => Eval::Val(normalize(base, !a)),
+        IrOp::CLZ if b == 32 => Eval::Val(u64::from((a as u32).leading_zeros())),
+        IrOp::CLZ => Eval::Val(u64::from(a.leading_zeros())),
+        IrOp::CTZ if b == 32 => Eval::Val(u64::from((a as u32).trailing_zeros())),
+        IrOp::CTZ => Eval::Val(u64::from(a.trailing_zeros())),
         IrOp::BSHL => Eval::Val(normalize(base, a << (b & 63))),
         IrOp::BSHR => Eval::Val(normalize(base, a >> (b & 63))),
         IrOp::BSAR => Eval::Val(normalize(base, ((a as i64) >> (b & 63)) as u64)),
@@ -1590,6 +1594,7 @@ fn i64_width(buf: &IrBuf, r: IrRef, depth: u8) -> WidthFact {
             IrType::U16 | IrType::U8 => WidthFact::U31,
             _ => WidthFact::None,
         },
+        IrOp::CLZ | IrOp::CTZ => WidthFact::U31,
         IrOp::BNOT => match i64_width(buf, ins.ref1(), depth - 1) {
             WidthFact::I32 | WidthFact::U31 => WidthFact::I32,
             _ => WidthFact::None,

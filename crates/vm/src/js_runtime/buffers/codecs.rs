@@ -584,7 +584,7 @@ fn decode_text<I: Iterator<Item = u32>>(rt: &mut Rt, points: impl Fn() -> I) -> 
 /// Without whitespace, unpadded lengths 0, 2 and 3 (mod 4) are valid. Padding, if present,
 /// must exactly finish the last four-digit group.
 fn forgiving_length(input: impl Iterator<Item = u32>) -> Option<usize> {
-    let mut digits = 0;
+    let mut digits = 0usize;
     let mut padding = 0;
     for point in input {
         match point {

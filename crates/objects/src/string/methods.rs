@@ -64,7 +64,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 3,
             f: search::find,
         },
-    ),
+    )
+    .as_intrinsic(crate::Intrinsic::PyFind),
     MethodDef::method(
         "rfind",
         NativeFn::Positional {
@@ -104,7 +105,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 3,
             f: search::startswith,
         },
-    ),
+    )
+    .as_intrinsic(crate::Intrinsic::PyStartsWith),
     MethodDef::method(
         "endswith",
         NativeFn::Positional {
@@ -112,7 +114,8 @@ pub(super) static METHODS: &[MethodDef] = &[
             max: 3,
             f: search::endswith,
         },
-    ),
+    )
+    .as_intrinsic(crate::Intrinsic::PyEndsWith),
     MethodDef::method("removeprefix", NativeFn::OneArg(search::removeprefix)),
     MethodDef::method("removesuffix", NativeFn::OneArg(search::removesuffix)),
     MethodDef::method("replace", NativeFn::Keywords(search::replace)),
@@ -451,7 +454,7 @@ fn repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     // Called directly (`'a'.__mul__(x)`), the method reports `__index__`'s error, as
     // CPython's `sq_repeat` wrapper does; the `*` operator checks first (`number::repeat_slot`).
     let count = number::index_isize(rt, count, Some(Exc::OverflowError))?;
-    super::repeat(rt, receiver(this), count.max(0) as usize, false)
+    super::repeat(rt, receiver(this), count.max(0) as usize, super::RepeatUnits::CodePoints)
 }
 
 macro_rules! comparison {

@@ -153,6 +153,38 @@ fn store(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef, value: IrRef
     Ok(())
 }
 
+/// `%TypedArray%.prototype.at`: the indexed read after resolving a negative index against
+/// the live view length. Out-of-bounds and detached views keep the method's own behavior.
+pub(in crate::record) fn typed_array_at(
+    rec: &mut Recorder,
+    object: Value,
+    receiver: IrRef,
+    slot: Option<usize>,
+) -> RecResult<Option<IrRef>> {
+    let Some(array) = number_array(&object) else { return Ok(None) };
+    let (kind, flags) = (array.kind(), array.flags());
+    if rec.ty(receiver) != IrType::OBJ || !fixed_length(flags) { return Ok(None) }
+    let Some(ty) = element_type(kind) else { return Ok(None) };
+    let zero = rec.ki64(0)?;
+    let (mut i, seen) = if let Some(s) = slot {
+        let Some(result) = index(rec, Operand::reg(s))? else { return Ok(None) };
+        result
+    } else {
+        (zero, 0)
+    };
+    let Some(at) = crate::record::access::position(seen, array.length()) else { return Ok(None) };
+    if ty == IrType::FLT && array.number_at(at).as_f64().is_nan() { return Ok(None) }
+    // `kind` is fixed by the guarded receiver class (or the rooted bound receiver).
+    guard_flags(rec, receiver, flags)?;
+    if seen < 0 {
+        rec.guard(IrOp::LT, i, zero)?;
+        let count = length(rec, receiver)?;
+        i = rec.emit(IrOp::ADD, IrType::I64, count.0, i.0)?;
+    }
+    let at = element(rec, receiver, kind, i)?;
+    load(rec, kind, ty, at).map(Some)
+}
+
 /// `R[A] = R[B][key]` for a typed array `object` and a Number key.
 pub(super) fn get_elem(rec: &mut Recorder, slot: usize, object: Value, key: Operand) -> RecResult<IrRef> {
     let array = number_array(&object).ok_or(Abort("typed array receiver"))?;

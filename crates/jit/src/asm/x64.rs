@@ -60,7 +60,7 @@ use crate::ir::types::box_bits;
 use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType, RetAbi};
 use crate::record::FRAME_CONT;
 use crate::target::x64 as target;
-use isa::x64::{Bmi2, CpuFeatures, Fma, Sse41};
+use isa::x64::{Bmi1, Bmi2, CpuFeatures, Fma, Lzcnt, Sse41};
 
 /// The scratch GPR.
 const TMP: Gpr = Gpr::R11;
@@ -141,7 +141,10 @@ pub struct X64<'a> {
     sse41: Option<Sse41>,
     /// FMA3, when the CPU has it.
     fma: Option<Fma>,
-    /// BMI1 for the inline allocation bitmap.
+    /// BMI1 enables `tzcnt` with a defined zero result.
+    bmi1: Option<Bmi1>,
+    /// LZCNT is gated separately from BMI1.
+    lzcnt: Option<Lzcnt>,
     /// BMI2 for variable raw shifts.
     bmi2: Option<Bmi2>,
     /// Buffer offset of the next free undo island entry ([`ISLAND_ENTRY`] bytes each).
@@ -203,6 +206,8 @@ impl<'a> X64<'a> {
             self_link: None,
             sse41: features.sse41(),
             fma: features.fma3(),
+            bmi1: features.bmi1(),
+            lzcnt: features.lzcnt(),
             bmi2: features.bmi2(),
             island: 0,
             island_end: 0,
@@ -396,6 +401,7 @@ impl Backend for X64<'_> {
             IrOp::FHI => pair_high(cx, r, ins),
             IrOp::BAND | IrOp::BOR | IrOp::BXOR => bitop(cx, r, ins),
             IrOp::BNOT => bnot(cx, r, ins),
+            IrOp::CLZ | IrOp::CTZ => count_zeros(cx, r, ins),
             IrOp::BSHL | IrOp::BSHR | IrOp::BSAR => raw_shift(cx, r, ins),
             IrOp::PSHL | IrOp::PSAR => python_shift(cx, r, ins),
             IrOp::FLOORDIV | IrOp::MOD => floordiv_mod(cx, r, ins),
@@ -1693,6 +1699,32 @@ fn bitop(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let right = gpr_src(cx, b, GPRS.without(dst), true)?;
     alu(cx, op, gpr(dst), right);
     cx.left(dst, a)
+}
+
+/// `bsr`/`bsf` leave the destination undefined on zero but set ZF. In that case keep the
+/// literal instead (for `bsr`, the final XOR turns `2*width-1` into `width`).
+fn count_zeros(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = gpr(cx.dest(r, GPRS)?);
+    let src = gpr(cx.alloc1(ins.ref1(), GPRS)?);
+    let w = if ins.op2 == 32 { Width::W32 } else { Width::W64 };
+    let bits = u32::from(ins.op2);
+    if ins.op() == IrOp::CLZ {
+        if let Some(cap) = cx.be.lzcnt {
+            cx.be.e.lzcnt_rr(cap, w, dst, src);
+        } else {
+            cx.be.e.alu_ri(Alu::Xor, Width::W32, dst, bits as i32 - 1);
+            cx.be.e.cmov_rr(Cond::Ne, Width::W32, dst, TMP);
+            cx.be.e.mov_ri32(dst, 2 * bits - 1);
+            cx.be.e.bsr(w, TMP, src);
+        }
+    } else if let Some(cap) = cx.be.bmi1 {
+        cx.be.e.tzcnt_rr(cap, w, dst, src);
+    } else {
+        cx.be.e.cmov_rr(Cond::Ne, Width::W32, dst, TMP);
+        cx.be.e.mov_ri32(dst, bits);
+        cx.be.e.bsf(w, TMP, src);
+    }
+    Ok(())
 }
 
 /// `~a`: an int flips the payload bits only; raw values flip every bit.

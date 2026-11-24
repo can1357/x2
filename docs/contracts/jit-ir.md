@@ -289,6 +289,8 @@ set), **M** guard bit mandatory.
 | 90 | `NEWCOMPACTDICT` | ref | lit | A M | dict | Exact dict with op2 inline values and a frozen key template in op1. Allocation and stores may sink; exits rebuild a fresh dict with the original keys and latest values. |
 | 91 | `NEWBIGINT` | ref | — | A M | obj | Zero-valued inline integer of type op1 (`KOBJ`); `int.low` and `int.high` stores set its value. May sink with its stores. |
 | 93 | `PROF` | lit | — | S | nil | with `POLL_CPU_PROFILE` pending (`--cpu-prof`), samples the frames of site op1 (`IrBuf::sample_sites`: the inlined frames, then the loop frame's word) and goes on in the trace. Recorded only while the sampler runs, at a frame change (`cpu_profile::frame_change`: an inlined `ENTER` charges its caller; a return, `YIELD` and `ITER_NEXT_GEN` the running frame). The backends test the bit and call `trace::sample`, saving the call-clobbered registers live there; a loop with one keeps its invariants out of them, as for `OBAR`/`ABAR`. |
+| 94 | `CLZ` | ref | lit | N | i64 | count leading zero bits in the low op2 bits of an `i64` (op2 = 32 or 64); all zero yields op2 |
+| 95 | `CTZ` | ref | lit | N | i64 | count trailing zero bits over the same width, including the same result for zero |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
@@ -1586,6 +1588,29 @@ not a Python string's **identity**. A mutable input sequence needs a contents gu
 identity and length cannot detect replacement of an item. A fresh result that escapes or
 is exposed by deoptimization must still be distinguishable from earlier join results.
 
+**Shared builtin intrinsics** (`record/calls/intrinsic.rs`). `CALL` and `CALL_METHOD`
+guard the selected native and its definition word before lowering. A Python bound
+method carries its receiver in the callable; an unbound descriptor checks the
+receiver in the argument window. Rebinding the callable or leaving a guarded case
+returns control to the language implementation, including its coercions and exceptions.
+
+| Operation | Trace case |
+|---|---|
+| `startswith`/`startsWith`, `endswith`/`endsWith` | For inline Latin-1 strings, compare a guarded affix of up to eight bytes with at most two bounded loads. Python uses slice bounds; JavaScript clamps UTF-16 positions. |
+| `find`/`indexOf` | Scan a bounded Latin-1 range for one byte; the same trace returns an index on hits and `-1` on misses. |
+| `chr`, `fromCharCode`, `fromCodePoint` | One immediate integer in `0..256` indexes the runtime character cache. Wider and variadic calls retain their distinct contracts. |
+| `ord(s[i])`, `codePointAt(i)`, string `.at(i)` | An in-range Latin-1 index reads a byte or its cached character. JavaScript must not treat surrogate halves as independent code points in `codePointAt`. |
+| `substr(start, length)` | Immediate bounds on Latin-1/BMP strings normalize to a code-point range for the substring kernel. Wider strings keep UTF-16 slicing. |
+| `atob`, `btoa` | Primitive Latin-1 strings go directly to the allocating web base64 kernels. Decoding uses the forgiving web alphabet, padding and whitespace rules; errors remain `InvalidCharacterError`. |
+| Array and typed-array `.at(i)` | Reuse indexed loads after normalizing an in-range integer against length. Arrays guard dense storage; fixed-length numeric typed arrays also guard class, flags and live backing. Holes may need inherited reads, and detached views may throw. |
+| `Array.isArray`, `isinstance(x, list)` | The exact array tag proves the JS brand. List-backed `arguments` and proxies keep runtime brand checks. Python uses the `isinstance` class/MRO guards. |
+| `is_integer`, `isInteger`, `isSafeInteger` | Immediate integers are integral and safe. Floats compare with their truncation and a finite or safe magnitude bound. JS nonnumbers return false without coercion. |
+| `int.bit_length()`, `Math.clz32` | `CLZ` uses the absolute widened Python magnitude or the JS `ToUint32` input. The Python low-bit idiom `(x & -x).bit_length()` uses `CTZ` and yields zero for `x == 0`. |
+
+String repetition shares a runtime kernel rather than a trace opcode: Python repeats
+code points; JavaScript limits the length in UTF-16 units and can join surrogate halves
+at copy boundaries. The kernel fills the result directly in either case.
+
 **JS `Map`/`Set` leaves** (`record/calls/js_leaf.rs` `on_table`, `access::js_table`,
 `helpers::natives`). A `get`/`has` (Map) or `has` (Set) whose observed probe is short and
 decided by bit identity is probed inline instead (`access::js_collection_probe`, guarded on
@@ -1736,6 +1761,12 @@ by their tag); per argument its kind guard (the typed `SLOAD`), `CONV int→flt`
 kind, `UNBOX bool` for `Bool`, and for an integer kind `CONV flt→int` (guarded: integral and
 immediate) of a float, `CONV int→i64` and `GE`/`LE` guards on the kind's bounds; then the call
 (`helpers::call`).
+
+For definitions tagged `IsFinite` or `IsNan`, the recorder skips the call-table row.
+After the callee and argument guards, an immediate int gives `True` or `False` respectively.
+For a float the recorder guards the observed outcome of `abs(x) < +∞` or `x != x`; the
+negation of the finite check accepts unordered comparisons, so NaN is never finite.
+A changed outcome exits at the call. No coercion runs on this path.
 
 **Baseline tier** (`baseline/{arm64,x64}.rs` `typed_native`). A `CALL_NATIVE` site with a
 `NATIVE_FUNCTION` plan and a `CALL_METHOD_NATIVE` site whose cached callee (compiled from the

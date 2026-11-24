@@ -5,7 +5,7 @@
 //! the recording.
 //!
 //! A native whose definition has a typed entry (`MethodDef::sig`, ADR 0184) is one typed call
-//! when its arguments qualify, before every other native path ([`typed`]).
+//! when its arguments qualify ([`typed`]), unless an exact builtin lowering applies ([`intrinsic`]).
 //!
 //! The leaves, each only for the argument kinds whose result the IR computes exactly as the
 //! builtin does:
@@ -46,6 +46,7 @@ use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, conv_mode};
 use crate::ir::{CallId, Field, IrOp, IrRef, IrType};
 
+mod intrinsic;
 mod js_leaf;
 mod typed;
 
@@ -354,7 +355,7 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return inline_python(rec, insn, callee_slot, callee, window, given, !no_self);
     }
     let window = insn.b + usize::from(receiver.is_no_self())..insn.b + 1 + insn.c;
-    if typed::record(rec, insn, callee_slot, callee, window.clone())? {
+    if native_call(rec, insn, callee_slot, callee, window.clone())? {
         return Ok(());
     }
     if js_leaf::record(rec, insn, callee_slot, callee, window)? {
@@ -2518,7 +2519,7 @@ fn call_leaf(
     if object_setattr(rec, insn, callee_slot, callee, args.clone())? {
         return Ok(());
     }
-    if insn.op == Op::CALL && typed::record(rec, insn, callee_slot, callee, args.clone())? {
+    if insn.op == Op::CALL && native_call(rec, insn, callee_slot, callee, args.clone())? {
         return Ok(());
     }
     if insn.op == Op::CALL && js_leaf::record(rec, insn, callee_slot, callee, args.clone())? {
@@ -2547,8 +2548,12 @@ fn call_leaf(
         }
         return other_call(rec, insn, callee);
     };
-    let callee_ref = value_ref(rec, callee_slot)?;
-    guard_identity(rec, callee_ref, rec.value(callee_slot))?;
+    if let Some(def) = descr::native_def(callee) {
+        guard_target(rec, callee_slot, callee, def)?;
+    } else {
+        let callee_ref = value_ref(rec, callee_slot)?;
+        guard_identity(rec, callee_ref, callee)?;
+    }
     let first = args.start;
     let result = emit_leaf(rec, leaf, args, &values[..count.min(3)])?;
     rec.set(insn.a, result);
@@ -2567,6 +2572,38 @@ fn call_leaf(
         );
     }
     Ok(())
+}
+
+/// Try a definition's inline lowering before registering a typed call-table row.
+fn native_call(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+    args: Range<usize>,
+) -> RecResult<bool> {
+    let Some(entry) = descr::native_entry(callee) else { return Ok(false) };
+    let (def, owner) = match entry {
+        NativeEntry::Bound { def, .. } => (def, None),
+        NativeEntry::Unbound { def, owner } => (def, Some(owner)),
+    };
+    if let Some(kind) = def.intrinsic
+        && let Some(result) = intrinsic::record(rec, callee_slot, callee, entry, kind, args.clone())?
+    {
+        rec.set(insn.a, result);
+        return Ok(true);
+    }
+    typed::record(rec, insn, callee_slot, callee, def, owner, args)
+}
+
+/// Guard a native callable and its replaceable definition word, shared by inline and typed calls.
+fn guard_target(rec: &mut Recorder, slot: usize, callee: Value, def: &objects::MethodDef) -> RecResult<()> {
+    let target = value_ref(rec, slot)?;
+    guard_identity(rec, target, callee)?;
+    let at = access::kptr(rec, callee.addr() + NativeFunction::DEF_OFFSET)?;
+    let current = rec.emit(IrOp::XLOAD, IrType::PTR, at.0, crate::ir::ops::XLOAD_WIDTH)?;
+    let expected = access::kptr(rec, core::ptr::from_ref(def).addr())?;
+    rec.guard(IrOp::EQ, current, expected)
 }
 
 /// Whether `text` is exactly the ASCII string `expected`.
@@ -2641,6 +2678,8 @@ fn leaf_of(rt: &Rt, callee: Value) -> Option<Leaf> {
     // cmath.sqrt and math.sqrt have different return types).
     let def = descr::native_def(callee)?;
     match (def.intrinsic, def.name) {
+        (Some(objects::Intrinsic::IsInstance), _) => return Some(Leaf::IsInstance),
+        (Some(objects::Intrinsic::Ord), _) => return Some(Leaf::Ord),
         (Some(objects::Intrinsic::Extremum), "min") => return Some(Leaf::Min),
         (Some(objects::Intrinsic::Extremum), "max") => return Some(Leaf::Max),
         (Some(objects::Intrinsic::Math), name) => {
@@ -2663,8 +2702,6 @@ fn leaf_of(rt: &Rt, callee: Value) -> Option<Leaf> {
             "len" => Some(Leaf::Len),
             "abs" => Some(Leaf::Abs),
             "sum" => Some(Leaf::Sum),
-            "isinstance" => Some(Leaf::IsInstance),
-            "ord" => Some(Leaf::Ord),
             "iter" => Some(Leaf::Iter),
             _ => None,
         }

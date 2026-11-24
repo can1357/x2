@@ -114,6 +114,34 @@ fn math_and_atomics_pilots_are_typed_calls() {
 }
 
 #[test]
+fn shared_intrinsics_handle_boundaries_and_guard_exits() {
+    for (program, kernels) in [
+        (data!("jit_shared_intrinsics.py"), &[" CTZ ", " CLZ ", ":latin1_find_byte"][..]),
+        (data!("jit_shared_intrinsics.js"), &[":js_substr", ":latin1_find_byte", ":js_atob", ":js_btoa"][..]),
+    ] {
+        let blocks = ir_blocks(program);
+        for kernel in kernels {
+            assert!(blocks.iter().any(|b| b.contains(kernel)), "no {kernel} in {program}");
+        }
+    }
+}
+
+#[test]
+fn number_predicate_traces_preserve_coercion_and_rebinding() {
+    for (program, names) in [
+        (data!("jit_number_predicates.py"), ["isfinite", "isnan"]),
+        (data!("jit_number_predicates.js"), ["isFinite", "isNaN"]),
+    ] {
+        let blocks = ir_blocks(program);
+        assert!(blocks.iter().any(|b| b.contains(" ABS ")), "no finite check in {program}");
+        for name in names {
+            assert!(!blocks.iter().any(|b| calls(b, name)), "typed call of {name} in {program}");
+        }
+        assert!(blocks.concat().contains("predicates ok"), "unfinished {program}");
+    }
+}
+
+#[test]
 fn every_sig_kind_agrees_across_tiers_in_python() {
     let output = same_everywhere(data!("jit_typed_calls.py"));
     assert!(output.ends_with("asserts ok\n"), "{output}");

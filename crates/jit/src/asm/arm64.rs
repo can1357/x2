@@ -479,6 +479,7 @@ impl Backend for Arm64<'_> {
             IrOp::FHI => pair_high(cx, r, ins),
             IrOp::BAND | IrOp::BOR | IrOp::BXOR => bitop(cx, r, ins),
             IrOp::BNOT => bnot(cx, r, ins),
+            IrOp::CLZ | IrOp::CTZ => count_zeros(cx, r, ins),
             IrOp::BSHL | IrOp::BSHR | IrOp::BSAR => raw_shift(cx, r, ins),
             IrOp::PSHL => python_shl(cx, r, ins),
             IrOp::PSAR => python_sar(cx, r, ins),
@@ -1230,6 +1231,7 @@ fn known_i32_i64_body(ir: &IrBuf, r: IrRef, depth: u8) -> bool {
             let k = konst(ir, ins.ref2()).map(|k| k & 63);
             k.is_some_and(|k| k >= 32) || known_i32_i64(ir, ins.ref1(), depth - 1)
         }
+        IrOp::CLZ | IrOp::CTZ => true,
         IrOp::BNOT => known_i32_i64(ir, ins.ref1(), depth - 1),
         _ => false,
     }
@@ -1400,6 +1402,19 @@ fn bitop(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         Shift::Lsl,
         0,
     ))
+}
+
+/// Leading zero bits directly, trailing zero bits as `clz(rbit(x))` at the same width.
+fn count_zeros(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, GPRS)?;
+    let src = hint_alloc(cx, ins.ref1(), dst, GPRS)?;
+    let w = if ins.op2 == 32 { Width::W } else { Width::X };
+    if ins.op() == IrOp::CTZ {
+        cx.be.emit(enc::data_reg1(enc::DataReg1::Clz, w, gpr(dst), gpr(dst)))?;
+        cx.be.emit(enc::data_reg1(enc::DataReg1::Rbit, w, gpr(dst), gpr(src)))
+    } else {
+        cx.be.emit(enc::data_reg1(enc::DataReg1::Clz, w, gpr(dst), gpr(src)))
+    }
 }
 
 /// `~a`: an int flips the payload bits only; raw values flip every bit.

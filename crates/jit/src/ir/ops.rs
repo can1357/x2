@@ -224,6 +224,10 @@ macro_rules! for_each_irop {
             /// trace's sample site op1 ([`IrBuf::sample_sites`](crate::ir::IrBuf)): a frame
             /// change of the inlined frames, recorded only while the sampler runs.
             93 PROF [Store, Lit, No],
+            /// Leading zero bits in the low op2 bits (32 or 64) of an `i64`; zero yields op2.
+            94 CLZ [Pure, Ref, Lit],
+            /// Trailing zero bits in the low op2 bits (32 or 64) of an `i64`; zero yields op2.
+            95 CTZ [Pure, Ref, Lit],
         }
     };
 }

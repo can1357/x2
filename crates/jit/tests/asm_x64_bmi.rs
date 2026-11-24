@@ -28,7 +28,11 @@ snap 0 ins 0002 pc 0 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
 0011 > int PSHL 0002 0005
 0012 > int PSAR 0002 0005
 0013 > tuple NEWTUPLE #2
-snap 1 ins 0014 pc 1 top 4 depth 0 flags 0 count 0 mcofs 0 [ 0:0013 1:0011 2:0012 3:0010 ]
+0014 i64 CLZ 0004 #32
+0015 i64 CTZ 0004 #64
+0016 int CONV 0014 i64.int
+0017 int CONV 0015 i64.int
+snap 1 ins 0018 pc 1 top 6 depth 0 flags 0 count 0 mcofs 0 [ 0:0013 1:0011 2:0012 3:0010 4:0016 5:0017 ]
 ";
 
 /// Decode just the machine instructions attributed to IR instruction `n`.
@@ -51,7 +55,7 @@ fn listing(buf: &[u8], marks: &Marks, n: u16) -> Vec<isa::Text> {
 }
 
 #[test]
-fn raw_shifts_select_bmi2_and_sparse_alloc_does_not_require_bmi1() {
+fn shifts_bit_counts_and_sparse_alloc_gate_cpu_instructions_independently() {
     let heap = Heap::new(HeapConfig {
         reserve_bytes: 1 << 24,
         ..HeapConfig::default()
@@ -61,6 +65,7 @@ fn raw_shifts_select_bmi2_and_sparse_alloc_does_not_require_bmi1() {
         let features = CpuFeatures {
             bmi1,
             bmi2,
+            lzcnt: bmi2, // Exercise LZCNT both with and without BMI1.
             ..CpuFeatures::BASELINE
         };
         let mut ir = jit::ir::parse::parse(TRACE).expect("IR");
@@ -108,5 +113,14 @@ fn raw_shifts_select_bmi2_and_sparse_alloc_does_not_require_bmi1() {
         assert!(has(13, "jb ", ""));
         assert!(!has(13, "blsr ", ""));
         assert!(has(13, "bsf ", ""));
+
+        for (n, legacy, single, enabled) in [
+            (14, "bsr ", "lzcnt ", features.lzcnt),
+            (15, "bsf ", "tzcnt ", bmi1),
+        ] {
+            assert_eq!(has(n, single, ""), enabled);
+            assert_eq!(has(n, legacy, ""), !enabled);
+            assert_eq!(has(n, "cmovne ", ""), !enabled, "legacy zero handling");
+        }
     }
 }

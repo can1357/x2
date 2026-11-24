@@ -158,6 +158,29 @@ fn trace(consts: &str, body: &str) -> String {
 // ── golden tests ───────────────────────────────────────────────────────────────────────────
 
 #[test]
+fn zero_counts_fold_at_the_selected_width() {
+    let mut buf = IrBuf::new(1, 0, 0, 0);
+    let mut opt = Opt::with_flags(OptFlags::ALL);
+    for (value, leading32, trailing32, leading64, trailing64) in [
+        (0, 32, 32, 64, 64),
+        (1i64 << 32, 32, 32, 31, 32),
+        (i64::MIN | 8, 28, 3, 0, 3),
+        (-1, 0, 0, 0, 0),
+    ] {
+        let x = buf.ki64(value).expect("constant");
+        for (op, width, expected) in [
+            (IrOp::CLZ, 32, leading32),
+            (IrOp::CTZ, 32, trailing32),
+            (IrOp::CLZ, 64, leading64),
+            (IrOp::CTZ, 64, trailing64),
+        ] {
+            let result = opt.emit(&mut buf, op, IrType::I64, x.0, width).expect("emit");
+            assert_eq!(buf.const_raw(result.r()), Some(expected));
+        }
+    }
+}
+
+#[test]
 fn int_constants_fold_and_overflow_keeps_the_guard() {
     let consts = "k K004 int KINT 3
 k K006 int KINT 4
