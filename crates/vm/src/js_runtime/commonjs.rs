@@ -10,6 +10,8 @@
 //! file; without one the file is a new main module (its globals' `__name__` is
 //! `"__main__"`) or a module of its own. So `x2 FILE`, `exec` of a module's code and the
 //! import system run CommonJS code alike.
+//! Code that cannot observe any wrapper binding omits the prologue. For a main file,
+//! `process.mainModule` materializes the same module from its pending filename.
 //!
 //! `internal:cjs` keeps Node's module cache in JavaScript and resolves through the shared
 //! resolver ([`super::resolve`]); it reaches the VM through the natives of
@@ -28,8 +30,8 @@ use objects::string::Str;
 use objects::{Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt};
 
 use super::{
-    add_natives, arg, call_this, library, load_path, loader, modules, name, rust_text, str_is, tsconfig,
-    type_error, vm_of,
+    add_natives, arg, call_this, library, load_path, loader, modules, name, rust_text, state_rt, str_is,
+    tsconfig, type_error, vm_of,
 };
 use crate::registry::StateKey;
 use crate::{VmThread, frame, import};
@@ -37,10 +39,23 @@ use crate::{VmThread, frame, import};
 /// The `internal:modules` natives dict, built once per interpreter.
 static NATIVES: StateKey = StateKey::new("js.commonjs.natives");
 
+/// The entry file, kept rooted until its CommonJS wrapper is observed.
+static PENDING_MAIN_FILE: StateKey = StateKey::new("js.commonjs.pending_main_file");
+/// The entry module, or `TRUE` if its body completed without materializing it.
+static MAIN_MODULE: StateKey = StateKey::new("js.commonjs.main_module");
+/// The value assigned to `process.mainModule`, independent of the entry module.
+static MAIN_MODULE_OVERRIDE: StateKey = StateKey::new("js.commonjs.main_module_override");
+
 /// The names a CommonJS module's wrapper binds, in `wrapperArgs` order.
 const WRAPPER_NAMES: [&str; 5] = ["exports", "require", "module", "__filename", "__dirname"];
 
 static NATIVE_FUNCTIONS: &[MethodDef] = &[
+    #[cfg(unix)]
+    MethodDef::method("canonicalPath", NativeFn::JsOneArg(canonical_path)),
+    MethodDef::method("pendingMainFile", NativeFn::JsNoArgs(pending_main_file)),
+    MethodDef::method("mainModule", NativeFn::JsNoArgs(main_module)),
+    MethodDef::method("registerMainModule", NativeFn::JsOneArg(register_main_module)),
+    MethodDef::method("setMainModule", NativeFn::JsOneArg(set_main_module)),
     MethodDef::method("run", NativeFn::Positional { min: 1, max: 1, f: run }),
     // No `NativeSig`: loads library modules and imports Python modules.
     MethodDef::method("builtin", NativeFn::Positional { min: 1, max: 1, f: builtin }),
@@ -68,6 +83,95 @@ static NATIVE_FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("setTsconfigDiagnostics", NativeFn::JsOneArg(tsconfig::set_diagnostics))
         .with_sig(&tsconfig::SET_DIAGNOSTICS_SIG),
 ];
+
+/// Reserves the entry state slots at runtime installation, not while starting a main.
+pub(super) fn init_main_state(vm: &mut VmThread) {
+    start_main(vm, Value::UNBOUND);
+}
+
+/// Starts a new main, with `UNBOUND` as the file for ESM or a missing `__file__`.
+pub(super) fn start_main(vm: &mut VmThread, file: Value) {
+    vm.set_state(&PENDING_MAIN_FILE, file);
+    vm.set_state(&MAIN_MODULE, Value::UNBOUND);
+    vm.set_state(&MAIN_MODULE_OVERRIDE, Value::UNBOUND);
+}
+
+/// Marks the entry complete before the host runs its callbacks.
+pub(super) fn finish_main(vm: &mut VmThread, result: Value) -> PyResult<Value> {
+    let module = vm.state(&MAIN_MODULE);
+    if module.is_unbound() || module == Value::TRUE {
+        if !vm.state(&PENDING_MAIN_FILE).is_unbound() {
+            vm.set_state(&MAIN_MODULE, Value::TRUE);
+        }
+        return Ok(result);
+    }
+    abi::rooted(&mut vm.rt, 2, |rt, roots| {
+        roots.set(0, module);
+        roots.set(1, result);
+        let loaded = name(rt, "loaded")?;
+        super::ops_helpers::set_prop(rt, module, loaded, Value::TRUE)?;
+        Ok(result)
+    })
+}
+
+fn pending_main_file(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let file = state_rt(rt, &PENDING_MAIN_FILE);
+    Ok(if file.is_unbound() { Value::UNDEFINED } else { file })
+}
+
+fn main_module(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    let assigned = state_rt(rt, &MAIN_MODULE_OVERRIDE);
+    if !assigned.is_unbound() {
+        return Ok(assigned);
+    }
+    let module = state_rt(rt, &MAIN_MODULE);
+    Ok(if module.is_unbound() || module == Value::TRUE { Value::UNDEFINED } else { module })
+}
+
+fn register_main_module(rt: &mut Rt, _: Value, module: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    let loaded = vm.state(&MAIN_MODULE) == Value::TRUE;
+    vm.set_state(&PENDING_MAIN_FILE, Value::UNBOUND);
+    vm.set_state(&MAIN_MODULE, module);
+    vm.set_state(&MAIN_MODULE_OVERRIDE, Value::UNBOUND);
+    Ok(Value::from_bool(loaded))
+}
+
+fn set_main_module(rt: &mut Rt, _: Value, module: Value) -> PyResult<Value> {
+    let vm = vm_of(rt);
+    vm.set_state(&PENDING_MAIN_FILE, Value::UNBOUND);
+    vm.set_state(&MAIN_MODULE_OVERRIDE, module);
+    Ok(Value::UNDEFINED)
+}
+
+/// Canonicalizes ordinary POSIX paths without calling Python. `undefined` leaves unusual
+/// paths to `os.path.realpath(os.path.abspath(filename))`, including unresolved tails and
+/// paths with `..`, which `abspath` collapses before following symlinks.
+#[cfg(unix)]
+fn canonical_path(rt: &mut Rt, _: Value, filename: Value) -> PyResult<Value> {
+    let Some(text) = Gc::<Str>::exact(filename) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let path = super::borrowed_rust_text(&text);
+    if matches!(&path, std::borrow::Cow::Owned(path) if path.contains('\u{fffd}')) {
+        // `borrowed_rust_text` also uses this character to replace lone surrogates.
+        return Ok(Value::UNDEFINED);
+    }
+    let path = Path::new(path.as_ref());
+    if path.components().any(|part| part == std::path::Component::ParentDir) {
+        return Ok(Value::UNDEFINED);
+    }
+    let Ok(resolved) = path.canonicalize() else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(resolved) = resolved.to_str() else {
+        return Ok(Value::UNDEFINED);
+    };
+    if path.as_os_str() == std::ffi::OsStr::new(resolved) {
+        return Ok(filename);
+    }
+    super::new_str(rt, resolved)
+}
 
 /// `Bun.JSONC.parse(input)` uses the config reader, including its loose number grammar.
 fn parse_jsonc(rt: &mut Rt, _: Value, input: Value) -> PyResult<Value> {
@@ -108,6 +212,9 @@ pub(super) fn bind(vm: &mut VmThread, filename: Value) -> PyResult<Value> {
     let is_main = dict::lookup(&mut vm.rt, globals, name_key)?
         .and_then(Gc::<Str>::exact)
         .is_some_and(|text| str_is(text, "__main__"));
+    if is_main {
+        vm.set_state(&PENDING_MAIN_FILE, Value::UNBOUND);
+    }
     let wrapper = cjs_export(vm, "wrapperArgs")?;
     let args = [filename, Value::from_bool(is_main)];
     let values = call_this(&mut vm.rt, wrapper, Value::UNDEFINED, &args)?;
@@ -130,9 +237,9 @@ pub(super) fn bind(vm: &mut VmThread, filename: Value) -> PyResult<Value> {
 /// plugin's exports), `enablePlugins(resolveHook, loadHook, id?)` (installs runtime plugin
 /// callbacks), `resolveSync(specifier, from)` and `notFound(request, referrer, requireStack)`
 /// ([`loader`]), `loader(filename)` and `loadData(filename, loader)` (a file's Bun loader and
-/// a data file's value), `builtinModules()` and `isBuiltin(name)` (Bun's builtin names), and
-/// `setTsconfigDiagnostics(enabled)` (off for `bun test`, which never prints tsconfig
-/// diagnostics).
+/// a data file's value), `builtinModules()` and `isBuiltin(name)` (Bun's builtin names),
+/// and the CommonJS entry's lazy `process.mainModule` state. `setTsconfigDiagnostics`
+/// controls diagnostics (`bun test` never prints them).
 ///
 /// # Errors
 /// Allocation failures.

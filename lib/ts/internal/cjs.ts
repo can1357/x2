@@ -23,6 +23,7 @@
 
 import * as os from "py:os";
 import * as natives from "internal:modules";
+import process from "node:process";
 import { codedError } from "internal:errors";
 import { dlopen } from "internal:napi";
 import { validateString } from "internal:validators";
@@ -42,8 +43,24 @@ export function isBuiltin(id: string): boolean {
 
 /** The module whose file `Module#load` is running, until the file's prologue claims it. */
 let pending: Module | undefined;
-/** The main module (`require.main`). */
-let mainModule: Module | undefined;
+const posix = os.name === "posix";
+
+/** `os.path.dirname` on POSIX, including its handling of runs of separators. */
+function dirname(path: string): string {
+	if (!posix) return os.path.dirname(path);
+	const end = path.lastIndexOf("/");
+	if (end < 0) return "";
+	let dirEnd = end;
+	while (dirEnd > 0 && path[dirEnd - 1] === "/") dirEnd--;
+	return path.slice(0, dirEnd === 0 ? end + 1 : dirEnd);
+}
+
+function absoluteDirectory(dir: string): string {
+	if (posix && dir.startsWith("/") && !dir.includes("/.") && !dir.includes("//") && (dir.length === 1 || !dir.endsWith("/"))) {
+		return dir;
+	}
+	return os.path.abspath(dir);
+}
 
 /** The module mocks of `bun:test` (`mock.module`): what `require(request)` from the file `from`
  * gets, and what `require.resolve` gives, for a mocked request; `undefined` otherwise. */
@@ -60,8 +77,9 @@ export function setModuleMocks(mocks: ModuleMocks): void {
 }
 
 /** The node_modules folders searched from directory `from`, innermost first. */
-function nodeModulePaths(from: string): string[] {
-	const parts = os.path.abspath(from).split("/");
+function nodeModulePaths(dir: string): string[] {
+	if (dir === "/") return ["/node_modules"];
+	const parts = dir.split("/");
 	const paths: string[] = [];
 	for (let end = parts.length; end > 0; end--) {
 		if (parts[end - 1] === "node_modules") continue;
@@ -114,7 +132,7 @@ function makeRequire(module: Module): Dynamic {
 		return module.paths;
 	};
 	require.resolve = resolve;
-	require.main = mainModule;
+	require.main = process.mainModule;
 	require.cache = Module._cache;
 	require.extensions = Module._extensions;
 	return require;
@@ -145,6 +163,8 @@ function loadFile(filename: string, parent: Module | null | undefined): Dynamic 
 	return module.exports;
 }
 
+const kModulePaths = Symbol("module.paths");
+
 export class Module {
 	static _cache: Dynamic = Object.create(null);
 	static _extensions: Dynamic = Object.create(null);
@@ -157,17 +177,35 @@ export class Module {
 	filename: string | null;
 	loaded: boolean;
 	children: Module[];
-	paths: string[];
 	parent: Module | null | undefined;
+
+	// An empty directory marks a new module. Undefined means the paths were read or assigned.
+	[kModulePaths]: { dir: string | undefined; paths: string[] | undefined } = { dir: "", paths: undefined };
+
+	/** The module's search paths, computed on first use. */
+	get paths(): string[] {
+		const state = this[kModulePaths];
+		const dir = state.dir;
+		if (dir !== undefined) {
+			state.paths = dir === "" ? [] : nodeModulePaths(dir);
+			state.dir = undefined;
+		}
+		return state.paths!;
+	}
+
+	set paths(paths: string[]) {
+		const state = this[kModulePaths];
+		state.paths = paths;
+		state.dir = undefined;
+	}
 
 	constructor(id = "", parent?: Module | null) {
 		this.id = id;
-		this.path = os.path.dirname(id);
+		this.path = dirname(id);
 		this.exports = {};
 		this.filename = null;
 		this.loaded = false;
 		this.children = [];
-		this.paths = [];
 		this.parent = parent;
 		if (parent) parent.children.push(this);
 	}
@@ -184,7 +222,9 @@ export class Module {
 	/** Evaluates `filename` into this module, as its Bun loader says. */
 	load(filename: string): void {
 		this.filename = filename;
-		this.paths = nodeModulePaths(os.path.dirname(filename));
+		const state = this[kModulePaths];
+		state.dir = absoluteDirectory(dirname(filename));
+		state.paths = undefined;
 		const loader: string = natives.loader(filename);
 		if (loader === "napi") {
 			dlopen(this, filename);
@@ -226,7 +266,7 @@ export class Module {
 	}
 
 	static _nodeModulePaths(from: string): string[] {
-		return nodeModulePaths(from);
+		return nodeModulePaths(os.path.abspath(from));
 	}
 
 	/** A `require` resolving relative to the file `filename` (a path or `file:` URL). */
@@ -253,7 +293,7 @@ export const createRequire = Module.createRequire;
 export function requireFromModule(path: string): Dynamic {
 	const module = new Module(path, null);
 	module.filename = path;
-	module.paths = nodeModulePaths(path.endsWith("/") ? path : os.path.dirname(path));
+	module[kModulePaths].dir = absoluteDirectory(path.endsWith("/") ? path : module.path);
 	return makeRequire(module);
 }
 
@@ -262,7 +302,7 @@ export function requireFromModule(path: string): Dynamic {
 export function runPluginCommonJS(id: string, run: (module: Module) => void): void {
 	const module = new Module(id, null);
 	module.filename = id;
-	module.paths = nodeModulePaths(module.path);
+	module[kModulePaths].dir = absoluteDirectory(module.path);
 	const previous = pending;
 	pending = module;
 	try {
@@ -273,6 +313,22 @@ export function runPluginCommonJS(id: string, run: (module: Module) => void): vo
 	}
 }
 
+function wrappedModule(filename: string, isMain: boolean): Module {
+	const resolved: string = natives.canonicalPath?.(filename) ?? os.path.realpath(os.path.abspath(filename));
+	const module = new Module(isMain ? "." : resolved, null);
+	module.filename = resolved;
+	if (isMain) module.path = dirname(resolved);
+	module[kModulePaths].dir = module.path;
+	if (isMain) module.loaded = natives.registerMainModule(module);
+	Module._cache[resolved] = module;
+	return module;
+}
+
+/** Materializes the entry module when its wrapper was omitted and its identity is observed. */
+export function ensureMainModule(filename: string): Module {
+	return wrappedModule(filename, true);
+}
+
 /**
  * The wrapper bindings of the CommonJS file `filename` whose code is starting:
  * `[exports, require, module, __filename, __dirname]`. The module is the one `Module#load`
@@ -280,23 +336,10 @@ export function runPluginCommonJS(id: string, run: (module: Module) => void): vo
  * under its canonical path.
  */
 export function wrapperArgs(filename: string, isMain: boolean): Dynamic[] {
-	let module = pending;
+	const module = pending ?? wrappedModule(filename, isMain);
 	pending = undefined;
-	if (module === undefined) {
-		const resolved = os.path.realpath(os.path.abspath(filename));
-		module = new Module(isMain ? "." : resolved, null);
-		module.filename = resolved;
-		module.path = os.path.dirname(resolved);
-		module.paths = nodeModulePaths(module.path);
-		Module._cache[resolved] = module;
-		if (isMain) {
-			mainModule = module;
-			const proc = (globalThis as Dynamic).process;
-			if (proc !== undefined) proc.mainModule = module;
-		}
-	}
 	const file = module.filename ?? filename;
-	return [module.exports, makeRequire(module), module, file, os.path.dirname(file)];
+	return [module.exports, makeRequire(module), module, file, dirname(file)];
 }
 
 /** `module.exports` of the CommonJS file `filename`, for an `import` of it. */
@@ -304,4 +347,4 @@ export function importCommonJS(filename: string): Dynamic {
 	return loadFile(os.path.realpath(os.path.abspath(filename)), null);
 }
 
-export default { Module, builtinModules, isBuiltin, createRequire, wrapperArgs, importCommonJS };
+export default { Module, builtinModules, isBuiltin, createRequire, ensureMainModule, wrapperArgs, importCommonJS };

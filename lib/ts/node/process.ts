@@ -34,6 +34,9 @@ type Listener = (...args: Dynamic[]) => unknown;
 
 /** `path` made absolute against the working directory and normalized, like `path.resolve`. */
 function resolvePath(path: string): string {
+	if (path.startsWith("/") && !path.includes("/.") && !path.includes("//") && (path.length === 1 || !path.endsWith("/"))) {
+		return path;
+	}
 	const parts: string[] = [];
 	for (const part of (path.startsWith("/") ? path : `${posix.getcwd()}/${path}`).split("/")) {
 		if (part === "" || part === ".") continue;
@@ -320,7 +323,7 @@ class Process extends EventEmitter {
 	stderr: WriteStream;
 	nextTick: (callback: Listener, ...args: Dynamic[]) => void;
 	hrtime: Dynamic;
-	mainModule: Dynamic;
+	declare mainModule: Dynamic;
 
 	constructor() {
 		super();
@@ -333,7 +336,19 @@ class Process extends EventEmitter {
 		this.stderr = new WriteStream(2, "stderr");
 		this.nextTick = loop.nextTick;
 		this.hrtime = hrtime;
-		this.mainModule = undefined;
+		// CommonJS entry metadata is an own property, but the module need not exist yet.
+		Object.defineProperty(this, "mainModule", {
+			configurable: true,
+			enumerable: true,
+			get() {
+				const filename: string | undefined = natives.pendingMainFile();
+				if (filename === undefined) return natives.mainModule();
+				return natives.builtin("internal:cjs").ensureMainModule(filename);
+			},
+			set(value: Dynamic) {
+				natives.setMainModule(value);
+			},
+		});
 	}
 
 	/** The input stream is opened lazily, after process and the stream library are initialized. */
@@ -346,9 +361,12 @@ class Process extends EventEmitter {
 		const source = sys.argv;
 		if (argvCache === undefined || argvSource !== source) {
 			argvSource = source;
-			const script: string = source.length > 0 ? source[0] : "";
-			const head = script === "" || script === "-c" || script === "-m" || script === "-" ? [] : [resolvePath(script)];
-			argvCache = [this.execPath, ...head, ...source.slice(1)];
+			const length: number = source.length;
+			const script: string = length > 0 ? source[0] : "";
+			const out = [this.execPath];
+			if (script !== "" && script !== "-c" && script !== "-m" && script !== "-") out.push(resolvePath(script));
+			for (let i = 1; i < length; i++) out.push(source[i]);
+			argvCache = out;
 		}
 		return argvCache;
 	}

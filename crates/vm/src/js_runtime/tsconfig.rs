@@ -37,6 +37,7 @@
 //! `extends` unless a config sets them (`merge_jsx`).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -87,9 +88,25 @@ const MAX_CHAIN: usize = 64;
 
 /// Visits the directory of the module file `path`, which is being loaded.
 pub(super) fn visit_file(path: &Path) {
-    if let Some(dir) = path.parent() {
-        enclosing(&dir.to_string_lossy());
+    let Some(dir) = path.parent() else { return };
+    let name = dir.to_string_lossy();
+    if dir.is_absolute() {
+        // The process-wide cache never invalidates. Repeated loads from the same directory
+        // have no additional side effects, so they need not lock it again.
+        LAST_VISITED_DIR.with(|last| {
+            let mut last = last.borrow_mut();
+            if last.as_str() != name.as_ref() {
+                enclosing(&name);
+                name.as_ref().clone_into(&mut last);
+            }
+        });
+    } else {
+        enclosing(&name);
     }
+}
+
+thread_local! {
+    static LAST_VISITED_DIR: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// How JSX compiles in every module, as Bun's runtime transpiler sets it at startup: the
@@ -153,10 +170,15 @@ fn module_jsx() -> &'static ModuleJsx {
 /// Writes the queued diagnostics to `sys.stderr`, separated by blank lines, as Bun prints
 /// its resolver log when a program's event loop first goes idle.
 pub(super) fn flush_diagnostics(vm: &mut VmThread) {
-    if !DIAGNOSTICS_ENABLED.load(Ordering::Relaxed) {
+    if !DIAGNOSTICS_PENDING.load(Ordering::Acquire) {
         return;
     }
-    let pending = std::mem::take(&mut *lock(&DIAGNOSTICS));
+    let pending = {
+        let mut queue = lock(&DIAGNOSTICS);
+        let pending = std::mem::take(&mut *queue);
+        DIAGNOSTICS_PENDING.store(false, Ordering::Release);
+        pending
+    };
     if !pending.is_empty() {
         traceback::write_to_sys_stderr(vm, &pending.join("\n"));
     }
@@ -165,10 +187,18 @@ pub(super) fn flush_diagnostics(vm: &mut VmThread) {
 /// Whether diagnostics are queued and printed; `bun test` never prints them.
 static DIAGNOSTICS_ENABLED: AtomicBool = AtomicBool::new(true);
 
+/// A fast check for the usual idle loop with nothing to print. Updated with the queue locked.
+static DIAGNOSTICS_PENDING: AtomicBool = AtomicBool::new(false);
+
 /// Queues rendered diagnostics unless they are switched off.
 fn queue_diagnostics(messages: impl IntoIterator<Item = String>) {
+    if !DIAGNOSTICS_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut queue = lock(&DIAGNOSTICS);
     if DIAGNOSTICS_ENABLED.load(Ordering::Relaxed) {
-        lock(&DIAGNOSTICS).extend(messages);
+        queue.extend(messages);
+        DIAGNOSTICS_PENDING.store(!queue.is_empty(), Ordering::Release);
     }
 }
 
@@ -190,9 +220,11 @@ pub(super) static SET_DIAGNOSTICS_SIG: NativeSig = NativeSig {
 
 /// The typed entry of `setTsconfigDiagnostics`.
 extern "C" fn set_diagnostics_typed(enabled: bool) {
+    let mut queue = lock(&DIAGNOSTICS);
     DIAGNOSTICS_ENABLED.store(enabled, Ordering::Relaxed);
     if !enabled {
-        lock(&DIAGNOSTICS).clear();
+        queue.clear();
+        DIAGNOSTICS_PENDING.store(false, Ordering::Release);
     }
 }
 

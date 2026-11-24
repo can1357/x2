@@ -3047,8 +3047,13 @@ fn ts_loader_source_to_code(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResu
     } else {
         return Err(vm.rt.raise(Exc::TypeError, "source_to_code() data must be str or bytes"));
     };
-    let unit = compile_ts_text(vm, source, &filename)?;
-    Ok(crate::code::load_owned(vm, unit)?.value(&vm.rt))
+    let module = ts::compile_module_lazy(
+        source,
+        &filename,
+        crate::js_runtime::tsconfig::jsx_options(),
+    )
+    .map_err(|error| ts_syntax_error(vm, &error, source, &filename))?;
+    Ok(crate::code::load_lazy_js(vm, module)?.value(&vm.rt))
 }
 
 fn ts_loader_is_package(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
@@ -3213,7 +3218,7 @@ pub fn compile_js_snippet(
 
 /// Raises the `SyntaxError(message, (filename, lineno, offset, text))` of a rejected
 /// `TypeScript`/`JavaScript` `source` read from `filename`.
-fn ts_syntax_error(
+pub(crate) fn ts_syntax_error(
     vm: &mut VmThread,
     error: &ts::CompileError,
     source: &str,

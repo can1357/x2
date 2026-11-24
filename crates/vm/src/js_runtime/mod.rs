@@ -315,6 +315,7 @@ pub(crate) fn install_language(vm: &mut VmThread) -> PyResult<()> {
         let value = descr::new_native_function(&mut vm.rt, def, Value::NONE)?;
         vm.set_intrinsic(id, value);
     }
+    commonjs::init_main_state(vm);
     vm.set_state(&JS_BUILTINS_KEY, builtins);
     Ok(())
 }
@@ -328,11 +329,22 @@ pub(crate) fn install_language(vm: &mut VmThread) -> PyResult<()> {
 /// The body's exception, uncatchable exceptions and `SystemExit`.
 pub fn run_main(vm: &mut VmThread, namespace: Gc<Dict>, code: Gc<crate::code::Code>) -> PyResult<()> {
     register_ts_loader(crate::import::load_ts_module);
-    let file_key = vm.rt.name(Name::File);
-    if let Some(file) = dict::lookup(&mut vm.rt, namespace, file_key)?.and_then(Gc::<Str>::exact) {
-        tsconfig::visit_file(Path::new(&rust_text(file)));
-    }
-    host::run_ts_main(vm, |vm| crate::import::exec_ts_code(vm, namespace, code))
+    host::run_ts_main(vm, |vm| {
+        let file_key = vm.rt.name(Name::File);
+        let file = dict::lookup(&mut vm.rt, namespace, file_key)?.and_then(Gc::<Str>::exact);
+        if let Some(file) = file {
+            tsconfig::visit_file(Path::new(borrowed_rust_text(&file).as_ref()));
+        }
+        let is_commonjs = code.has_flags(CodeFlags::JS_COMMONJS);
+        let main_file = file.filter(|_| is_commonjs).map_or(Value::UNBOUND, |file| file.value(&vm.rt));
+        commonjs::start_main(vm, main_file);
+        let result = crate::import::exec_ts_code(vm, namespace, code)?;
+        if is_commonjs {
+            commonjs::finish_main(vm, result)
+        } else {
+            Ok(result)
+        }
+    })
 }
 
 /// Runs the `node:worker_threads` worker of channel `id` in this (sub)interpreter, its file as

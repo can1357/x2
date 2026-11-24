@@ -32,6 +32,9 @@ use super::{
 };
 use crate::state::VmThread;
 
+/// Interned `stdout`, `stderr` and `write`, in that order.
+static CONSOLE_NAMES: super::StateKey = super::StateKey::new("js.console.names");
+
 /// `Object` (the constructor class).
 static JS_OBJECT_CTOR: TypeKey = TypeKey::new("js.Object");
 /// `Array` (the constructor class).
@@ -102,6 +105,9 @@ pub fn install(vm: &mut VmThread) -> PyResult<Value> {
     let console = dict::new(rt)?;
     add_natives(rt, Gc::<Dict>::exact(console).expect("fresh dict"), CONSOLE_FUNCTIONS)?;
     put(rt, globals, "console", console)?;
+    let keys = [name(rt, "stdout")?, name(rt, "stderr")?, name(rt, "write")?];
+    let console_names = tuple::from_slice(rt, &keys)?;
+    super::vm_of(rt).set_state(&CONSOLE_NAMES, console_names);
 
     let math = dict::new(rt)?;
     let math_dict = Gc::<Dict>::exact(math).expect("fresh dict");
@@ -339,20 +345,36 @@ static CONSOLE_FUNCTIONS: &[MethodDef] = &[
 ];
 
 /// Writes `text` to `sys.<stream>`.
-fn write_stream(rt: &mut Rt, stream: &'static str, text: &str) -> PyResult<()> {
+fn write_stream(rt: &mut Rt, fd: i64, text: impl FnOnce(&mut Rt) -> PyResult<Value>) -> PyResult<()> {
     let sys = super::vm_of(rt).interpreter().sys_module();
-    let key = name(rt, stream)?;
+    let names = Gc::<Tuple>::exact(state_rt(rt, &CONSOLE_NAMES)).expect("console names installed");
+    let key = tuple::item(names, usize::from(fd == STDERR));
     let Some(target) = attribute::getattr_opt(rt, sys, key)? else {
         return Ok(());
     };
     if target.is_none() {
         return Ok(());
     }
-    let write_key = name(rt, "write")?;
-    let write = attribute::getattr(rt, target, write_key)?;
-    let text = new_str(rt, text)?;
-    call::call(rt, write, &[text], Value::NONE)?;
-    Ok(())
+    let write_key = tuple::item(names, 2);
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, target);
+        let (write, has_receiver) = match attrs::probe_method(rt, target, write_key)? {
+            attrs::MethodPlan::Method { type_version, function, shadow }
+                if attrs::method_hit(rt, target, type_version, shadow) =>
+            {
+                (function, true)
+            }
+            _ => (attribute::getattr(rt, target, write_key)?, false),
+        };
+        roots.set(1, write);
+        let text = text(rt)?;
+        if has_receiver {
+            call::call_method_value(rt, write, target, &[text], Value::NONE)?;
+        } else {
+            call::call(rt, write, &[text], Value::NONE)?;
+        }
+        Ok(())
+    })
 }
 
 /// The file descriptors of the console's streams, which decide its colors.
@@ -370,9 +392,18 @@ fn console_formatter(rt: &mut Rt, export: &'static str, args: &[Value]) -> PyRes
 }
 
 /// The console line of `args` when each prints as its `ToString` (strings, numbers, booleans,
-/// `null`, `undefined`) and no string is a format string; `None` otherwise. Bun's formatter
-/// prints them so, and they need not load it.
+/// `null`, `undefined`) and no string is a format string, including its final newline.
+/// `None` otherwise, when Bun's formatter is needed.
 fn plain_line(rt: &mut Rt, args: &[Value]) -> PyResult<Option<String>> {
+    if let [value] = args
+        && let Some(text) = Gc::<Str>::exact(*value)
+    {
+        let text = super::borrowed_rust_text(&text);
+        let mut line = String::with_capacity(text.len() + 1);
+        line.push_str(&text);
+        line.push('\n');
+        return Ok(Some(line));
+    }
     let mut line = String::new();
     for (index, &value) in args.iter().enumerate() {
         if index > 0 {
@@ -392,33 +423,47 @@ fn plain_line(rt: &mut Rt, args: &[Value]) -> PyResult<Option<String>> {
             return Ok(None);
         }
     }
+    line.push('\n');
     Ok(Some(line))
 }
 
 /// The line `console.log(...args)` writes to `fd`, with its newline: [`plain_line`], else
 /// Bun's formatter (`formatLog`).
 fn format_line(rt: &mut Rt, args: &[Value], fd: i64) -> PyResult<String> {
-    let mut line = match plain_line(rt, args)? {
-        Some(line) => line,
-        None => {
-            let values = list::from_slice(rt, args)?;
-            console_formatter(rt, "formatLog", &[values, int_value(fd)])?
-        }
-    };
+    if let Some(line) = plain_line(rt, args)? {
+        return Ok(line);
+    }
+    let values = list::from_slice(rt, args)?;
+    let mut line = console_formatter(rt, "formatLog", &[values, int_value(fd)])?;
     line.push('\n');
     Ok(line)
 }
 
-fn console_log(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let line = format_line(rt, args, STDOUT)?;
-    write_stream(rt, "stdout", &line)?;
+fn console_print(rt: &mut Rt, args: &[Value], fd: i64) -> PyResult<Value> {
+    if let [value] = args
+        && let Some(text) = Gc::<Str>::exact(*value)
+        && string::is_ascii(text)
+        && let Some(bytes) = string::narrow_units(&text)
+    {
+        write_stream(rt, fd, |rt| {
+            string::from_ascii_fn(rt, bytes.len() + 1, |out| {
+                out[..bytes.len()].copy_from_slice(bytes);
+                out[bytes.len()] = b'\n';
+            })
+        })?;
+    } else {
+        let line = format_line(rt, args, fd)?;
+        write_stream(rt, fd, |rt| new_str(rt, &line))?;
+    }
     Ok(Value::UNDEFINED)
 }
 
+fn console_log(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    console_print(rt, args, STDOUT)
+}
+
 fn console_error(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let line = format_line(rt, args, STDERR)?;
-    write_stream(rt, "stderr", &line)?;
-    Ok(Value::UNDEFINED)
+    console_print(rt, args, STDERR)
 }
 
 fn console_assert(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -433,7 +478,7 @@ fn console_assert(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     } else {
         line.push('\n');
     }
-    write_stream(rt, "stderr", &line)?;
+    write_stream(rt, STDERR, |rt| new_str(rt, &line))?;
     Ok(Value::UNDEFINED)
 }
 
@@ -441,14 +486,14 @@ fn console_assert(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn console_dir(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let mut line = console_formatter(rt, "formatDir", &[arg(args, 0), arg(args, 1), int_value(STDOUT)])?;
     line.push('\n');
-    write_stream(rt, "stdout", &line)?;
+    write_stream(rt, STDOUT, |rt| new_str(rt, &line))?;
     Ok(Value::UNDEFINED)
 }
 
 /// `console.table(data, properties)`.
 fn console_table(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = console_formatter(rt, "consoleTable", &[arg(args, 0), arg(args, 1), int_value(STDOUT)])?;
-    write_stream(rt, "stdout", &text)?;
+    write_stream(rt, STDOUT, |rt| new_str(rt, &text))?;
     Ok(Value::UNDEFINED)
 }
 
