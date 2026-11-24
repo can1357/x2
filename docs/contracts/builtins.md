@@ -378,6 +378,10 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
   Consecutive `BINFLOAT` opcodes in numeric lists share one output reservation. A run
   stops at the same opcode boundary as individual writes; decoding never reads across
   the current frame to extend a run.
+  An entire marked float batch followed by `APPENDS` writes directly into an exact
+  list. The unpickler leaves subclasses, mixed stacks and nested MARKs on the
+  ordinary opcode path. Small tuple construction can take its final integer or
+  memo reference directly, without pushing it first.
 - **`_sre`**: `Pattern.prefixmatch`/`Scanner.prefixmatch` (`match` is an alias whose
   argument errors name `prefixmatch`); locale-ignoring sets test both cases per member.
   Searches skip only starts ruled out by the executable pattern, not by caller-supplied

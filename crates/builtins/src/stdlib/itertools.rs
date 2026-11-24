@@ -12,6 +12,7 @@ use objects::{
     Type, TypeFlags, call, compare, container, instance, int, list, mro, number, repr, string,
 };
 use vm::{TypeKey, VmThread};
+use vm::dunder::iter_rows::REPEAT_TYPE;
 
 mod arguments;
 mod combinatorics;
@@ -37,7 +38,7 @@ keys! {
     FILTERFALSE_TYPE => "filterfalse", GROUPBY_TYPE => "groupby",
     GROUPER_TYPE => "_grouper", ISLICE_TYPE => "islice", PAIRWISE_TYPE => "pairwise",
     PERMUTATIONS_TYPE => "permutations", PRODUCT_TYPE => "product",
-    REPEAT_TYPE => "repeat", STARMAP_TYPE => "starmap", TAKEWHILE_TYPE => "takewhile",
+    STARMAP_TYPE => "starmap", TAKEWHILE_TYPE => "takewhile",
     TEE_TYPE => "_tee", TEE_DATA_TYPE => "_tee_dataobject", ZIP_LONGEST_TYPE => "zip_longest",
 }
 

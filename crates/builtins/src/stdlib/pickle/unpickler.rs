@@ -123,25 +123,24 @@ fn buffer_bytes(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
 }
 
 fn calc_binsize(data: &[u8]) -> Option<usize> {
-    let mut value: u64 = 0;
-    for (index, &byte) in data.iter().enumerate() {
-        value |= u64::from(byte) << (8 * index);
-    }
-    usize::try_from(value)
-        .ok()
-        .filter(|&value| isize::try_from(value).is_ok())
+    let n = match *data {
+        [a] => return Some(usize::from(a)),
+        [a, b] => return Some(usize::from(u16::from_le_bytes([a, b]))),
+        [a, b, c, d] => u64::from(u32::from_le_bytes([a, b, c, d])),
+        [a, b, c, d, e, f, g, h] => u64::from_le_bytes([a, b, c, d, e, f, g, h]),
+        _ => unreachable!("pickle size operand width"),
+    };
+    isize::try_from(n).ok().map(|n| n as usize)
 }
 
 /// `calc_binint`: unsigned for one and two bytes, signed for four.
 fn calc_binint(data: &[u8]) -> i64 {
-    let mut value: i64 = 0;
-    for (index, &byte) in data.iter().enumerate() {
-        value |= i64::from(byte) << (8 * index);
+    match *data {
+        [a] => i64::from(a),
+        [a, b] => i64::from(u16::from_le_bytes([a, b])),
+        [a, b, c, d] => i64::from(i32::from_le_bytes([a, b, c, d])),
+        _ => unreachable!("pickle integer operand width"),
     }
-    if data.len() == 4 {
-        value = i64::from(value as u32 as i32);
-    }
-    value
 }
 
 /// One `load` in progress.
@@ -554,9 +553,7 @@ impl Load<'_> {
     fn load_binint(&mut self, rt: &mut Rt, size: usize) -> PyResult<()> {
         let start = self.read(rt, size)?;
         let value = calc_binint(self.bytes_at(start, size));
-        let value = int::from_i64(rt, value)?;
-        self.push(rt, value);
-        Ok(())
+        self.push_atom(rt, Value::int(value).expect("i32 fits an immediate int"))
     }
 
     fn load_long(&mut self, rt: &mut Rt) -> PyResult<()> {
@@ -613,6 +610,22 @@ impl Load<'_> {
         let tail = &self.input[self.next..self.input_len()];
         let (words, _) = tail.as_chunks::<9>();
         let count = words.iter().position(|word| word[0] != BINFLOAT).unwrap_or(words.len());
+        // An entire marked batch going into an exact list needs neither the
+        // object stack nor its subsequent memcpy. Respect nested MARK fences
+        // and don't look past the frame, even when the next buffer has APPENDS.
+        if tail.get(9 * count) == Some(&b'e') && let Some(list) = self.marked_list() {
+            self.state.marks.borrow_mut().pop();
+            let result = list::extend_floats(rt, list, count + 1, |i| {
+                if i == 0 {
+                    f64::from_be_bytes(data)
+                } else {
+                    let [_, payload @ ..] = words[i - 1];
+                    f64::from_be_bytes(payload)
+                }
+            });
+            self.next += 9 * count + 1;
+            return result;
+        }
         let mut stack = self.state.stack.borrow_mut();
         stack.reserve(1 + count);
         stack.push(Value::from_f64(f64::from_be_bytes(data)));
@@ -622,6 +635,17 @@ impl Load<'_> {
         }));
         self.next += 9 * count;
         Ok(())
+    }
+
+    /// The exact list below the last MARK when the batch has no prior items.
+    fn marked_list(&self) -> Option<Gc<list::List>> {
+        let marks = self.state.marks.borrow();
+        let (&mark, outer) = marks.split_last()?;
+        let stack = self.state.stack.borrow();
+        if stack.len() != mark || mark <= outer.last().copied().unwrap_or(0) {
+            return None;
+        }
+        Gc::<list::List>::exact(stack[mark - 1])
     }
 
     /// Decodes a Python 2 `str` payload with the unpickler's encoding (or keeps bytes).
@@ -770,6 +794,38 @@ impl Load<'_> {
             return Err(self.underflow(rt));
         }
         let value = self.pop_tuple(rt, length - count)?;
+        self.push_tuple(rt, value);
+        Ok(())
+    }
+
+    /// When an integer or memo reference is the last operand of TUPLE1/2/3, it
+    /// can go straight into the tuple instead of onto and off the object stack.
+    fn push_atom(&mut self, rt: &mut Rt, value: Value) -> PyResult<()> {
+        if self.next < self.input_len() && let opcode @ 0x85..=0x87 = self.input[self.next] {
+            let prefix = usize::from(opcode - 0x85);
+            let length = self.len();
+            if let Some(start) = length.checked_sub(prefix) && start >= self.fence() {
+                self.next += 1;
+                // As in pop_tuple the prefix remains traced while the tuple is
+                // allocated; the atom is an immediate int or rooted in the memo.
+                let stack = self.state.stack.borrow();
+                let tuple = match &stack[start..] {
+                    [] => tuple::from_slice(rt, &[value])?,
+                    &[a] => tuple::from_slice(rt, &[a, value])?,
+                    &[a, b] => tuple::from_slice(rt, &[a, b, value])?,
+                    _ => unreachable!("small tuple prefix"),
+                };
+                drop(stack);
+                self.truncate(start);
+                self.push_tuple(rt, tuple);
+                return Ok(());
+            }
+        }
+        self.push(rt, value);
+        Ok(())
+    }
+
+    fn push_tuple(&mut self, rt: &Rt, value: Value) {
         // Protocol 4+ follows a nonempty tuple with MEMOIZE. We already know its
         // top-of-stack operand. Only consume the opcode if it is in this input frame.
         if self.next < self.input_len() && self.input[self.next] == MEMOIZE {
@@ -781,7 +837,6 @@ impl Load<'_> {
         } else {
             self.push(rt, value);
         }
-        Ok(())
     }
 
     fn load_tuple(&self, rt: &mut Rt) -> PyResult<()> {
@@ -1074,8 +1129,7 @@ impl Load<'_> {
         let Some(value) = self.memo_get(index) else {
             return Err(Self::memo_missing(rt, index as isize));
         };
-        self.push(rt, value);
-        Ok(())
+        self.push_atom(rt, value)
     }
 
     fn load_extension(&mut self, rt: &mut Rt, size: usize) -> PyResult<()> {

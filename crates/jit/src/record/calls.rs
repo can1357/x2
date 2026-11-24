@@ -123,16 +123,14 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if super::map_sum::record(rec, insn, callee_slot, callee)? {
         return Ok(());
     }
-    if insn.op == Op::CALL && insn.c == 1 && is_builtin(runtime(rec), callee, "next") {
-        // `next(it)` of a leaf iterator with an item: the loop's own inline step.
+    if insn.op == Op::CALL && insn.c == 1
+        && let Some(NativeEntry::Bound { def, .. }) = descr::native_entry(callee)
+        && def.intrinsic == Some(objects::Intrinsic::Next)
+    {
+        // `next(it)` with an item: the loop's inline step, including native rows.
         let iterator = rec.value(insn.b);
-        let leaf = iter::leaf_iterator(runtime(rec), iterator);
-        if leaf {
-            let callee_ref = value_ref(rec, callee_slot)?;
-            guard_identity(rec, callee_ref, callee)?;
-            if iter::next_leaf(rec, insn, iterator)? {
-                return Ok(());
-            }
+        if iter::next_leaf(rec, insn, iterator, |rec| guard_target(rec, callee_slot, callee, def))? {
+            return Ok(());
         }
         // `next(g)` of a suspended exact generator: the interpreter's `CALL_NATIVE` resumes it
         // in the driver (`generator::resume_from_call`), so its body is inlined as for
@@ -3000,10 +2998,9 @@ pub(super) fn next_raising(rec: &mut Recorder, insn: &Insn) -> RecResult<Option<
     let Some(callee_slot) = insn.b.checked_sub(2) else {
         return Ok(None);
     };
-    let rt = runtime(rec);
     let callee = rec.value(callee_slot);
-    let is_next = module_function(rt, callee)
-        .is_some_and(|(module, name)| name == "next" && text_is(module, "builtins"));
+    let is_next = matches!(descr::native_entry(callee), Some(NativeEntry::Bound { def, .. })
+        if def.intrinsic == Some(objects::Intrinsic::Next));
     // The iterator as it was before the call ran (the call released it).
     let end = rec.call_arg_end();
     let (true, Op::CALL, 1, Some(end)) = (is_next, insn.op, insn.c, end) else {
@@ -3024,11 +3021,6 @@ pub(super) fn builtin_name(rt: &Rt, callee: Value) -> Option<&'static str> {
         .and_then(|(module, function)| text_is(module, "builtins").then_some(function))
 }
 
-/// True when `callee` is the function `name` of the `builtins` module.
-fn is_builtin(rt: &Rt, callee: Value, name: &str) -> bool {
-    module_function(rt, callee)
-        .is_some_and(|(module, function)| function == name && text_is(module, "builtins"))
-}
 
 /// The leaf `callee` is: the `range` class, or a `builtins` or `math` function by name.
 fn leaf_of(rt: &Rt, callee: Value) -> Option<Leaf> {

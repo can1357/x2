@@ -335,8 +335,14 @@ impl<'src> Parser<'src> {
     }
 
     /// The current token; `ENDMARKER` repeats at the end.
+    #[inline]
     fn peek(&self) -> Token {
-        self.nth(0)
+        // bump stops on the final sentinel. Only lookahead, not the cursor
+        // itself, can point beyond it.
+        if self.pos > self.furthest.get() {
+            self.furthest.set(self.pos);
+        }
+        self.tokens[self.pos]
     }
 
     /// The token `n` places ahead; `nth(0) == peek()`.

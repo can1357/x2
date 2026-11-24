@@ -1873,7 +1873,7 @@ impl Save<'_> {
             self.save_bool(object);
             return Ok(());
         }
-        if rt.is_exact(object, BuiltinType::Int) {
+        if object.is_int() || object.is_bigint() {
             return self.save_long(rt, object);
         }
         if object.is_float() {
@@ -1883,29 +1883,32 @@ impl Save<'_> {
         if let Some(index) = self.memo_index(object) {
             return self.write_memo_get(rt, index);
         }
-        if rt.is_exact(object, BuiltinType::Bytes) {
-            return self.save_bytes(rt, object);
-        }
-        if rt.is_exact(object, BuiltinType::Str) {
+        if object.is_str() {
             return self.save_unicode(rt, object);
         }
-        rt.check_native_stack(RECURSION)?;
+        // The dedicated value tags already prove these builtin types exact.
+        // Subclasses remain on the reducer path, including reducer_override.
+        if object.is_tuple() || object.is_list() || object.is_dict() {
+            rt.check_native_stack(RECURSION)?;
+            return if object.is_tuple() {
+                self.save_tuple(rt, object)
+            } else if object.is_list() {
+                self.save_list(rt, object)
+            } else {
+                self.save_dict(rt, object)
+            };
+        }
         let ty = rt.type_of(object);
+        if ty == rt.ty(BuiltinType::Bytes) {
+            return self.save_bytes(rt, object);
+        }
+        rt.check_native_stack(RECURSION)?;
         match objects::layout::family_of(object) {
-            Some(ObjKind::Dict) if ty == rt.ty(BuiltinType::Dict) => {
-                return self.save_dict(rt, object);
-            }
             Some(ObjKind::Set) if ty == rt.ty(BuiltinType::Set) => {
                 return self.save_set(rt, object);
             }
             Some(ObjKind::FrozenSet) if ty == rt.ty(BuiltinType::FrozenSet) => {
                 return self.save_frozenset(rt, object);
-            }
-            Some(ObjKind::List) if ty == rt.ty(BuiltinType::List) => {
-                return self.save_list(rt, object);
-            }
-            Some(ObjKind::Tuple) if ty == rt.ty(BuiltinType::Tuple) => {
-                return self.save_tuple(rt, object);
             }
             Some(ObjKind::ByteArray) if ty == rt.ty(BuiltinType::ByteArray) => {
                 return self.save_bytearray(rt, object);

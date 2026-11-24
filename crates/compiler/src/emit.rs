@@ -490,7 +490,8 @@ pub struct Emitter {
     last_target: u32,
     has_line_markers: bool,
     has_none_loc: bool,
-    had_pending_dest: bool,
+    /// Emitted register destinations still awaiting placement.
+    pending_dests: usize,
     /// In instruction order. Compaction remaps these; jump rewrites may leave a
     /// non-branch at a listed index, but no unlisted instruction can be a jump.
     jumps: Vec<usize>,
@@ -518,7 +519,7 @@ impl Emitter {
             last_target: 0,
             has_line_markers: false,
             has_none_loc: false,
-            had_pending_dest: false,
+            pending_dests: 0,
             jumps: Vec::new(),
             extra_words: 0,
             flow,
@@ -729,7 +730,9 @@ impl Emitter {
         }
         let [a, mut b, c] = fields.map(Operand::value);
         if (a | b | c) > u32::from(u16::MAX) {
-            self.had_pending_dest |= a == Reg::PENDING.index();
+            if fields[0] == Operand::Reg(Reg::PENDING) && self.flow.is_reachable() {
+                self.pending_dests += 1;
+            }
             self.check_wide_limit(fields[0]);
             if matches!(op.info().operands, Operands::Abc { .. }) {
                 self.check_wide_limit(fields[1]);
@@ -920,6 +923,7 @@ impl Emitter {
             "ITER_NEXT delivers its item at the loop body, not here"
         );
         inst.fields[0] = dst.index();
+        self.pending_dests -= 1;
         self.note_dest(dst);
     }
 
@@ -952,6 +956,9 @@ impl Emitter {
             return false;
         }
         inst.fields[0] = to.index();
+        if from == Reg::PENDING {
+            self.pending_dests -= 1;
+        }
         self.note_dest(to);
         true
     }
@@ -1129,11 +1136,7 @@ impl Emitter {
             Some(Op::ENTER),
             "ENTER must come first"
         );
-        assert!(
-            !self.had_pending_dest || self.insts.iter().all(|inst| inst.fields[0] != Reg::PENDING.index()
-                    || !matches!(inst.roles()[0], Some(Role::Reg(_) | Role::Window(..)))),
-            "a pending destination was never placed"
-        );
+        assert_eq!(self.pending_dests, 0, "a pending destination was never placed");
         // Without control-flow rewrites, the sole marker pass can apply the final rules.
         // A handler can make a return reachable following a terminator, even without JMPs.
         if !self.jumps.is_empty() || !self.handlers.is_empty() {
@@ -1232,7 +1235,6 @@ impl Emitter {
         self.last_target = 0;
         self.has_line_markers = false;
         self.has_none_loc = false;
-        self.had_pending_dest = false;
         self.allocated_frame = false;
         self.extent = 0;
         self.limit = None;
@@ -1833,13 +1835,20 @@ impl Emitter {
             self.insts.len() + self.extra_words
         };
         let mut words = Vec::with_capacity(capacity);
+        // Branches, exception handlers, loop headers and JS entry points all
+        // target labels. Without any, no consumer needs the instruction-PC map.
+        let need_pcs = !self.labels.is_empty();
         layout.pcs.clear();
-        layout.pcs.reserve(self.insts.len() + 1);
+        if need_pcs {
+            layout.pcs.reserve(self.insts.len() + 1);
+        }
         let mut entries: Vec<ExceptionEntry> = Vec::new();
         let mut positions: Vec<PositionEntry> = Vec::with_capacity(self.insts.len());
         for (i, inst) in self.insts.iter().enumerate() {
             let start = u32::try_from(words.len()).expect("code object fits in 2**31 words");
-            layout.pcs.push(start);
+            if need_pcs {
+                layout.pcs.push(start);
+            }
             let op = inst.op;
             let wide = if prelayout { layout.wide[i] } else { inst.needs_wide() };
             let [a, b, mut c] = inst.fields;
@@ -1897,8 +1906,10 @@ impl Emitter {
                 entries.push(entry);
             }
         }
-        layout.pcs.push(u32::try_from(words.len()).expect("code object fits in 2**31 words"));
         assert!(i32::try_from(words.len()).is_ok(), "code object fits in 2**31 words");
+        if need_pcs {
+            layout.pcs.push(words.len() as u32);
+        }
         for &i in &self.jumps {
             let inst = &self.insts[i];
             let Some(label) = inst.jump_label() else { continue };

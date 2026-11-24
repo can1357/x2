@@ -13,6 +13,8 @@ use crate::{TypeKey, VmThread};
 pub static ENUMERATE_TYPE: TypeKey = TypeKey::new("enumerate");
 /// Registry identity of the builtin `zip` type.
 pub static ZIP_TYPE: TypeKey = TypeKey::new("zip");
+/// Registry identity of `itertools.repeat`; its instance fields are item and remaining count.
+pub static REPEAT_TYPE: TypeKey = TypeKey::new("itertools.repeat");
 
 /// Instance field holding the source iterator or tuple of source iterators.
 pub const SOURCE_FIELD: u32 = 0;

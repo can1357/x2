@@ -591,8 +591,8 @@ pub struct TypedWindow {
 pub struct DictIncrement {
     /// Whether this receiver has the builtin zero default and inherited dict slots.
     pub accepts: fn(&Rt, Value) -> bool,
-    /// Returns the new immediate int; `None` means fallback with no effect.
-    /// Like a trace body, it must not run Python or inspect the calling frame.
+    /// Insert and return one on a miss; return `UNBOUND` on a hit or decline for
+    /// an unsupported receiver/key, both without effects. Must not run Python.
     pub run: TraceFn,
 }
 

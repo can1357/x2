@@ -293,7 +293,7 @@ pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             } else if helpers::is_leaf_row_iterator(rt, iterator) && fused_row(rec, insn).is_none()
             {
                 row_next(rec, insn, iterator)
-            } else if let Some(leaf) = rev_leaf_of(rt, iterator) {
+            } else if let Some(leaf) = leaf_of(rt, iterator).or_else(|| rev_leaf_of(rt, iterator)) {
                 single_next(rec, insn, leaf)
             } else if is_container_iterator(rt, iterator) {
                 container_next(rec, insn, iterator)
@@ -838,6 +838,8 @@ pub(super) enum Seq {
 enum Leaf {
     /// A range iterator whose state stays immediate.
     Range,
+    /// An exact repeat with no inline slots: its type and whether its count is unbounded.
+    Repeat(Gc<Type>, bool),
     /// An exact list or tuple iterator (of that exact type) over an exact list or tuple.
     Seq(BuiltinType, Seq),
 }
@@ -846,6 +848,17 @@ enum Leaf {
 fn leaf_of(rt: &Rt, iterator: Value) -> Option<Leaf> {
     if Gc::<RangeIter>::downcast(iterator).is_some_and(range::is_small_iterator) {
         return Some(Leaf::Range);
+    }
+    // SAFETY: all recording and exit classification use the executing VmThread's Rt.
+    if unsafe { vm::VmThread::from_rt_ref(rt) }.is_registered_exact(iterator, &vm::dunder::iter_rows::REPEAT_TYPE) {
+        let count = rt.fields(iterator)?.get(1);
+        if count.is_int() && (count.as_int() > 0 || count.as_int() == -1)
+            // SAFETY: the exact repeat instance is a live heap object.
+            && unsafe { read_field_aux(iterator) } & CAPACITY_MASK == 0
+        {
+            return Some(Leaf::Repeat(rt.type_of(iterator), count.as_int() == -1));
+        }
+        return None;
     }
     let sequences = [
         (BuiltinType::ListIterator, Kind::List, Seq::List),
@@ -1114,6 +1127,24 @@ fn leaf_step(
     stores: &mut Vec<Store>,
 ) -> RecResult<IrRef> {
     match leaf {
+        Leaf::Repeat(ty, infinite) => {
+            guard_type_is(rec, it, ty)?;
+            guard_trailing_fields(rec, it)?;
+            let at = rec.emit(IrOp::IREF, IrType::PTR, it.0, 1)?;
+            let count = rec.emit(IrOp::ILOAD, IrType::INT.guarded(), at.0, 0)?;
+            if infinite {
+                let sentinel = rec.kint(-1)?;
+                rec.guard(IrOp::EQ, count, sentinel)?;
+            } else {
+                let zero = rec.kint(0)?;
+                rec.guard(IrOp::GT, count, zero)?;
+                let one = rec.kint(1)?;
+                let left = rec.emit(IrOp::SUB, IrType::INT, count.0, one.0)?;
+                stores.push(Store::Inline { object: it, index: 1, value: left });
+            }
+            let item = rec.emit(IrOp::IREF, IrType::PTR, it.0, 0)?;
+            rec.emit(IrOp::ILOAD, IrType::VAL, item.0, 0)
+        }
         Leaf::Range => {
             // `remaining > 0` is the exhaustion exit; `current + step` must stay immediate.
             let ty = runtime(rec).ty(BuiltinType::RangeIterator);
@@ -1178,25 +1209,31 @@ fn leaf_step(
     }
 }
 
-/// True when `iterator` is a leaf iterator (small range, exact list or tuple iterator) with
-/// an item left: what [`next_leaf`] steps inline.
-pub(super) fn leaf_iterator(rt: &Rt, iterator: Value) -> bool {
-    exhausted_of(rt, iterator).is_none() && leaf_of(rt, iterator).is_some()
-}
-
-/// `next(it)` (`insn` a one-argument `CALL` whose argument `R[B]` is `iterator`, the callee
-/// already guarded) of a leaf iterator that is not exhausted at recording: the same inline
-/// step as `ITER_NEXT` ([`single_next`]: exhaustion exits), the item to A. `Ok(false)` for
-/// any other iterator (nothing emitted).
-pub(super) fn next_leaf(rec: &mut Recorder, insn: &Insn, iterator: Value) -> RecResult<bool> {
+/// `next(it)` with a leaf item or row available. All source guards precede any
+/// iterator mutation, so a declined or exhausted source replays the whole call.
+pub(super) fn next_leaf(
+    rec: &mut Recorder,
+    insn: &Insn,
+    iterator: Value,
+    guard_callee: impl FnOnce(&mut Recorder) -> RecResult<()>,
+) -> RecResult<bool> {
     let rt = runtime(rec);
-    if exhausted_of(rt, iterator).is_some() {
+    if let Some(row) = row_of(rt, iterator) {
+        if !matches!(row_end(rt, iterator, &row), RowEnd::Continues) {
+            return Ok(false);
+        }
+        let ty = rt.type_of(iterator);
+        guard_callee(rec)?;
+        row_next_inline(rec, insn, &row, ty)?;
+    } else if let Some(leaf) = leaf_of(rt, iterator) {
+        if exhausted_of(rt, iterator).is_some() {
+            return Ok(false);
+        }
+        guard_callee(rec)?;
+        single_next(rec, insn, leaf)?;
+    } else {
         return Ok(false);
     }
-    let Some(leaf) = leaf_of(rt, iterator) else {
-        return Ok(false);
-    };
-    single_next(rec, insn, leaf)?;
     Ok(true)
 }
 
@@ -1237,12 +1274,7 @@ fn iter_call_next(
     let rt = runtime(rec);
     let ty = rt.type_of(iterator);
     // SAFETY: an exact `map`/`filter` is a heap instance; `hdr.aux` is its header's word.
-    let aux = unsafe {
-        iterator
-            .as_ptr::<u32>()
-            .add((Field::HdrAux.offset() / 4) as usize)
-            .read()
-    };
+    let aux = unsafe { read_field_aux(iterator) };
     let source = call.source;
     let end = exhausted_of(rt, source);
     let leaf = leaf_of(rt, source);
@@ -1254,11 +1286,7 @@ fn iter_call_next(
         return Err(refused);
     };
     guard_type_is(rec, it, ty)?;
-    let aux = rec.emit(IrOp::FLOAD, IrType::U32, it.0, Field::HdrAux as u16)?;
-    let mask = k32(rec, CAPACITY_MASK)?;
-    let capacity = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
-    let zero = k32(rec, 0)?;
-    rec.guard(IrOp::EQ, capacity, zero)?;
+    guard_trailing_fields(rec, it)?;
     let source_word = rec.emit(IrOp::IREF, IrType::PTR, it.0, 0)?;
     let source_ref = if call.filter {
         rec.emit(IrOp::ILOAD, IrType::OBJ.guarded(), source_word.0, 0)?
@@ -1335,6 +1363,22 @@ impl Row {
 /// The `hdr.aux` capacity byte of an instance: its inline values.
 const CAPACITY_MASK: u32 = 0xff;
 
+/// # Safety
+/// `object` is a live heap object.
+unsafe fn read_field_aux(object: Value) -> u32 {
+    // SAFETY: HdrAux is the u32 auxiliary word of every object header.
+    unsafe { object.as_ptr::<u32>().add((Field::HdrAux.offset() / 4) as usize).read() }
+}
+
+/// With no inline slots, the trailing instance fields start at IREF 0.
+fn guard_trailing_fields(rec: &mut Recorder, object: IrRef) -> RecResult<()> {
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16)?;
+    let mask = k32(rec, CAPACITY_MASK)?;
+    let capacity = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+    let zero = k32(rec, 0)?;
+    rec.guard(IrOp::EQ, capacity, zero)
+}
+
 /// The [`Row`] plan of `iterator` now: an exact builtin with a row writer (`enumerate`,
 /// `zip`), no inline values (so its trailing words 0 and 1 are `IREF` 0 and 1: the source,
 /// or zip's tuple of sources, and enumerate's count), every source a [`Leaf`].
@@ -1345,12 +1389,7 @@ fn row_of(rt: &Rt, iterator: Value) -> Option<Row> {
     }
     rt.type_of(iterator).iternext_into.get()?;
     // SAFETY: a value with a row writer is a heap object; `hdr.aux` is its header's word.
-    let aux = unsafe {
-        iterator
-            .as_ptr::<u32>()
-            .add((Field::HdrAux.offset() / 4) as usize)
-            .read()
-    };
+    let aux = unsafe { read_field_aux(iterator) };
     if aux & CAPACITY_MASK != 0 {
         return None;
     }
@@ -1389,11 +1428,7 @@ fn row_of(rt: &Rt, iterator: Value) -> Option<Row> {
 /// or enumerate's source, each typed `obj`.
 fn row_sources(rec: &mut Recorder, it: IrRef, row: &Row, ty: Gc<Type>) -> RecResult<Vec<IrRef>> {
     guard_type_is(rec, it, ty)?;
-    let aux = rec.emit(IrOp::FLOAD, IrType::U32, it.0, Field::HdrAux as u16)?;
-    let mask = k32(rec, CAPACITY_MASK)?;
-    let capacity = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
-    let zero = k32(rec, 0)?;
-    rec.guard(IrOp::EQ, capacity, zero)?;
+    guard_trailing_fields(rec, it)?;
     let source_word = rec.emit(IrOp::IREF, IrType::PTR, it.0, 0)?;
     if !row.zip {
         let source = rec.emit(IrOp::ILOAD, IrType::OBJ.guarded(), source_word.0, 0)?;
@@ -1499,7 +1534,7 @@ fn row_exhausted(
 /// `UNPACK`, also written to that `UNPACK`'s targets.
 fn row_next_inline(rec: &mut Recorder, insn: &Insn, row: &Row, ty: Gc<Type>) -> RecResult<()> {
     // The interpreter writes the row into the `UNPACK` only when the widths agree.
-    let fused = target_unpack(rec, insn)
+    let fused = (insn.op == Op::ITER_NEXT).then(|| target_unpack(rec, insn)).flatten()
         .filter(|&(_, count)| count == row.width() && fused_row(rec, insn).is_some())
         .map(|(first, _)| first);
     // An item register among the targets holds the tuple unfused and an item fused: no

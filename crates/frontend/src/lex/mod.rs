@@ -21,6 +21,7 @@ const IDENT_START: u8 = 1;
 const IDENT_CONTINUE: u8 = 2;
 const DIGIT: u8 = 4;
 const SPACE: u8 = 8;
+const ASCII_CONTINUE: u8 = 16;
 const CLASSES: [u8; 256] = classes();
 const NUL: UnitSet = UnitSet::new(b"\0");
 const LF: UnitSet = UnitSet::new(b"\n");
@@ -39,6 +40,9 @@ const fn classes() -> [u8; 256] {
         }
         if byte.is_ascii_digit() {
             table[at] |= DIGIT | IDENT_CONTINUE;
+        }
+        if byte.is_ascii() && table[at] & IDENT_CONTINUE != 0 {
+            table[at] |= ASCII_CONTINUE;
         }
         if matches!(byte, b' ' | b'\t' | b'\x0c') {
             table[at] |= SPACE;
@@ -562,11 +566,14 @@ impl Lexer<'_> {
         }
         if CLASSES[byte as usize] & IDENT_START != 0 {
             self.at += 1;
-            while self
-                .byte()
-                .is_some_and(|byte| CLASSES[byte as usize] & IDENT_CONTINUE != 0)
-            {
+            while self.byte().is_some_and(|b| CLASSES[b as usize] & ASCII_CONTINUE != 0) {
                 self.at += 1;
+            }
+            let unicode = !byte.is_ascii() || self.byte().is_some_and(|b| !b.is_ascii());
+            if unicode {
+                while self.byte().is_some_and(|b| CLASSES[b as usize] & IDENT_CONTINUE != 0) {
+                    self.at += 1;
+                }
             }
             if matches!(self.byte(), Some(b'\'' | b'"')) {
                 let prefix = &self.bytes[lo..self.at];
@@ -582,9 +589,8 @@ impl Lexer<'_> {
                     ));
                 }
             }
-            let text = &self.src[lo..self.at];
-            if !text.is_ascii() {
-                let mut chars = text.char_indices();
+            if unicode {
+                let mut chars = self.src[lo..self.at].char_indices();
                 let valid_start = chars
                     .next()
                     .is_some_and(|(_, ch)| ch == '_' || unicode::is_xid_start(u32::from(ch)));

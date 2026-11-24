@@ -297,7 +297,7 @@ pub const MODE_COLLISIONS: u8 = 8;
 /// also routes structural writes through the slow path without taxing ordinary inserts.
 pub const MODE_INLINE: u8 = 16;
 /// The embedded dictionary of a sealed literal template.
-const MODE_TEMPLATE: u8 = 32;
+pub const MODE_TEMPLATE: u8 = 32;
 /// This receiver was allocated compact and no longer has a shared key owner. Its
 /// descriptor points to private table metadata, or is null after allocation-free clear.
 pub const MODE_DETACHED: u8 = 64;
@@ -2403,9 +2403,9 @@ fn setdefault_at(
     Ok(default)
 }
 
-/// Adds one to an immediate int value, starting from zero when absent. Refuses watched
-/// tables, non-immediate operands, overflow and any comparison that may call Python.
-pub fn increment_int_from_zero(
+/// Miss arm of a zero-default increment. Insert one on absence; return `UNBOUND`
+/// without a store on a hit so compiled code can retrain for an existing entry.
+pub fn insert_counter_one(
     rt: &mut Rt,
     dict: Gc<Dict>,
     key: Value,
@@ -2416,20 +2416,7 @@ pub fn increment_int_from_zero(
     let hash = hashing::reserve(key.as_int());
     let one = Value::int(1).expect("one fits");
     Some(match locate_fast(rt, dict, key, hash)? {
-        Location::Found { entry, .. } => {
-            let slot = dict.value_ptr(entry);
-            // SAFETY: a live entry in this unwatched mutable table. No allocation or
-            // callback intervenes. The new immediate needs no barrier or cache invalidation.
-            unsafe {
-                let old = slot.read();
-                if !old.is_int() {
-                    return None;
-                }
-                let new = old.int_add(one)?;
-                slot.write(new);
-                Ok(new)
-            }
-        }
+        Location::Found { .. } => Ok(Value::UNBOUND),
         vacant => insert_absent(rt, dict, key, one, hash, vacant).map(|()| one),
     })
 }

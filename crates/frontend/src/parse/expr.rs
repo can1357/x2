@@ -35,22 +35,22 @@ enum ItemStyle {
     Target,
 }
 
-const fn binary_operator(level: u8, token: TokenKind) -> Option<Operator> {
-    match (level, token) {
-        (0, TokenKind::Vbar) => Some(Operator::BitOr),
-        (1, TokenKind::Circumflex) => Some(Operator::BitXor),
-        (2, TokenKind::Amper) => Some(Operator::BitAnd),
-        (3, TokenKind::LeftShift) => Some(Operator::LShift),
-        (3, TokenKind::RightShift) => Some(Operator::RShift),
-        (4, TokenKind::Plus) => Some(Operator::Add),
-        (4, TokenKind::Minus) => Some(Operator::Sub),
-        (5, TokenKind::Star) => Some(Operator::Mult),
-        (5, TokenKind::At) => Some(Operator::MatMult),
-        (5, TokenKind::Slash) => Some(Operator::Div),
-        (5, TokenKind::DoubleSlash) => Some(Operator::FloorDiv),
-        (5, TokenKind::Percent) => Some(Operator::Mod),
-        _ => None,
-    }
+const fn binary_operator(token: TokenKind) -> Option<(u8, Operator)> {
+    Some(match token {
+        TokenKind::Vbar => (0, Operator::BitOr),
+        TokenKind::Circumflex => (1, Operator::BitXor),
+        TokenKind::Amper => (2, Operator::BitAnd),
+        TokenKind::LeftShift => (3, Operator::LShift),
+        TokenKind::RightShift => (3, Operator::RShift),
+        TokenKind::Plus => (4, Operator::Add),
+        TokenKind::Minus => (4, Operator::Sub),
+        TokenKind::Star => (5, Operator::Mult),
+        TokenKind::At => (5, Operator::MatMult),
+        TokenKind::Slash => (5, Operator::Div),
+        TokenKind::DoubleSlash => (5, Operator::FloorDiv),
+        TokenKind::Percent => (5, Operator::Mod),
+        _ => return None,
+    })
 }
 
 impl Parser<'_> {
@@ -437,13 +437,17 @@ impl Parser<'_> {
         self.binary_expression(0)
     }
 
-    fn binary_expression(&mut self, level: u8) -> PResult<ExprId> {
+    // Only descend the precedence ladder when there is an operator. For a bare
+    // name or literal there is one factor and one lookahead, not six rule frames.
+    fn binary_expression(&mut self, minimum: u8) -> PResult<ExprId> {
         let lo = self.peek().span.lo;
-        let mut left = self.binary_operand(level)?;
-        while let Some(op) = binary_operator(level, self.peek().kind) {
+        let mut left = self.factor()?;
+        while let Some((level, op)) = binary_operator(self.peek().kind) {
+            if level < minimum { break; }
             self.bump();
             let after = self.snapshot();
-            let right = match self.binary_operand(level) {
+            let operand = if level == 5 { self.factor() } else { self.binary_expression(level + 1) };
+            let right = match operand {
                 Ok(right) => right,
                 // `invalid_arithmetic`: `sum ('+'|'-'|'*'|'/'|'%'|'//'|'@') 'not' inversion`.
                 Err(error) if level >= 4 => {
@@ -458,14 +462,6 @@ impl Parser<'_> {
                 .new_expr(Expr::BinOp { left, op, right }, self.span_from(lo));
         }
         Ok(left)
-    }
-
-    fn binary_operand(&mut self, level: u8) -> PResult<ExprId> {
-        if level == 5 {
-            self.factor()
-        } else {
-            self.binary_expression(level + 1)
-        }
     }
 
     fn factor(&mut self) -> PResult<ExprId> {

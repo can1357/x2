@@ -15,3 +15,18 @@ for data in [b']Na.', b'NNa.', b'](Ne.', b'N(Ne.', b'N(e.', b'\x8f(N\x90.', b'N(
         print(data, pickle.loads(data))
     except Exception as e:
         print(data, type(e).__name__)
+
+# BINFLOAT after an empty MARK can append straight to an exact list; a prior
+# integer or a nested fence changes the target. A small tuple can't cross MARK.
+f = b'G?\xf4\0\0\0\0\0\0'
+assert pickle.loads(b'](' + f * 3 + b'e.') == [1.25] * 3
+assert pickle.loads(b'](K\x03' + f + b'e.') == [3, 1.25]
+for malformed in (b']((' + f + b'e.', b'K\x01(K\x02\x86.'):
+    try:
+        pickle.loads(malformed)
+    except pickle.UnpicklingError as exc:
+        assert str(exc) == 'unexpected MARK found'
+    else:
+        raise AssertionError(malformed)
+twins = pickle.loads(b'K\x01K\x02\x86\x94h\x00\x86.')
+assert twins[0] == (1, 2) and twins[0] is twins[1]

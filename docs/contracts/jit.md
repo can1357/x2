@@ -1124,9 +1124,17 @@ Every instruction of the loop frame is then recorded in two halves:
 Instructions that run while the recorded one executes (Python under a native call's nested
 driver) are not recorded.
 
-A fused `defaultdict(int)` increment guards the receiver type and native `__missing__`
-definition, then calls its increment body through `trace_native_direct`. The body checks
-instrumentation, the live factory, table, key and count before updating the entry.
+A fused `defaultdict(int)` increment on a missing key guards the receiver type and
+native `__missing__` definition, then calls its insertion body through `trace_native_direct`.
+If the key now exists, the body leaves it unchanged; a hot hit uses the dict-miss
+retraining policy. An existing immediate count in an ordinary unwatched table with
+the base dict slots needs no factory or helper: one guarded `DPROBE`/load, `ADDOV`
+and store. A comparison requiring Python or an overflow exits before the write.
+
+`next(it)` of an exact `zip` or `enumerate` over leaf iterators can materialize the
+row directly. Sources (including finite or infinite exact `itertools.repeat`) are
+guarded before any advances. Aliased zip sources or overriding iterators replay the
+normal call; a direct `next` never writes the `ITER_NEXT` fused-unpack targets.
 
 **Per-opcode modules.** `control.rs` and `arith.rs` (VmDunder) handle these rows of
 jit-ir.md §3.5:

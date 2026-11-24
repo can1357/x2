@@ -787,6 +787,31 @@ pub fn extend_from_slice(rt: &mut Rt, list: Gc<List>, values: &[Value]) -> PyRes
     Ok(())
 }
 
+/// Extends a list directly from native float data, with one reservation and no
+/// boxed-value scratch buffer. `number` only decodes the already-available input.
+pub fn extend_floats(
+    rt: &mut Rt,
+    list: Gc<List>,
+    count: usize,
+    mut number: impl FnMut(usize) -> f64,
+) -> PyResult<()> {
+    let old = len(list);
+    let total = old.checked_add(count)
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    reserve(rt, list, total)?;
+    let items = list.items.get();
+    for i in 0..count {
+        // SAFETY: reserved capacity covers all these unpublished slots. This
+        // writes only immediate floats, so there are no GC edges to remember.
+        unsafe { items.add(old + i).write(Value::from_f64(number(i))) };
+    }
+    if count != 0 {
+        list.len.set(total);
+        changed(list);
+    }
+    Ok(())
+}
+
 /// Replaces the already clamped range `start..end` with rooted `values` from outside
 /// this list's storage. Moves the surviving tail at most once, behind one barrier.
 pub fn replace_range_from_slice(

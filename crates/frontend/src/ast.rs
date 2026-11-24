@@ -125,9 +125,13 @@ struct Interner {
 }
 
 impl Interner {
+    #[inline]
     fn text(&self, index: usize) -> &str {
-        let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
-        &self.text[start as usize..self.ends[index] as usize]
+        let end = self.ends[index] as usize;
+        let start = index.checked_sub(1).map_or(0, |before| self.ends[before]) as usize;
+        // SAFETY: `intern` records the end of each appended `&str` in order and
+        // never removes text. Both offsets are therefore UTF-8 boundaries.
+        unsafe { self.text.get_unchecked(start..end) }
     }
 
     fn find(&self, hash: u64, text: &str) -> Option<Name> {

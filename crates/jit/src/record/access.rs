@@ -2554,8 +2554,8 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
-/// Fuse `GET_ITEM; IADDVK 1; SET_ITEM` when the dict's native hook supplies the whole
-/// operation. All guard failures resume before the subscription, with the dict unchanged.
+/// Fuse `GET_ITEM; IADDVK 1; SET_ITEM` on a guarded counter hit or native
+/// zero-default miss. Guard failures resume before the subscription, unchanged.
 fn increment_item(
     rec: &mut Recorder,
     get: &Insn,
@@ -2602,6 +2602,28 @@ fn increment_item(
     }
     let rt = runtime(rec);
     let object = rec.value(get.b);
+    if dict_slot(rt, object, Slot::SetItem) != Some(dict) {
+        return Ok(false);
+    }
+    if let Some(previous) = found {
+        if !dict.has_embedded_table() || dict.shape.get() != 0 {
+            return Ok(false);
+        }
+        // An existing key never invokes __missing__ or consults the factory.
+        // DPROBE guards the live table, equality and watchers; overflow and a
+        // changed value type exit before the one store.
+        let receiver = guard_dict(rec, get.b, dict)?;
+        let Some(hit) = first_probe(rec, dict, receiver, key, (!constant).then_some(get.c), true)? else {
+            return Ok(false);
+        };
+        let old = dict_entry_load(rec, hit.0, previous)?;
+        let one = rec.kint(1)?;
+        let value = rec.emit(IrOp::ADDOV, IrType::INT.guarded(), old.0, one.0)?;
+        store_entry(rec, receiver, hit, value)?;
+        rec.set(add.a, value);
+        rec.dict_increment = Some((add.pc, store.pc, store.next));
+        return Ok(true);
+    }
     let Some(hook) = dict.ty().slot(Slot::Missing) else {
         return Ok(false);
     };
@@ -2613,7 +2635,6 @@ fn increment_item(
     let Some(increment) = def.dict_increment.as_ref() else { return Ok(false) };
     if dict.ty() != owner
         || !(increment.accepts)(rt, object)
-        || dict_slot(rt, object, Slot::SetItem) != Some(dict)
         || !calls::may_trace_native(rec, hook)
     {
         return Ok(false);
@@ -2622,9 +2643,11 @@ fn increment_item(
     let key = key_operand(rec, get, key, constant)?;
     let hook = rec.kobj(hook)?;
     calls::guard_definition(rec, hook, def)?;
-    let value = calls::direct_native(rec, &increment.run, receiver, &[key])?;
-    let value = rec.emit(IrOp::UNBOX, IrType::INT.guarded(), value.0, 0)?;
-    rec.set(add.a, value);
+    let result = calls::direct_native(rec, &increment.run, receiver, &[key])?;
+    let one = rec.kint(1)?;
+    let boxed = rec.boxed(one)?;
+    guard_get_miss(rec, result, boxed)?;
+    rec.set(add.a, one);
     rec.dict_increment = Some((add.pc, store.pc, store.next));
     Ok(true)
 }
@@ -2719,7 +2742,7 @@ pub(super) fn first_probe(
         let values = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::DictInlineValues as u16)?;
         return Ok(Some((aref(rec, values, hit.index)?, hit.index, value)));
     }
-    let forbidden = if store { dict::MODE_WATCHED } else { 0 };
+    let forbidden = if store { dict::MODE_WATCHED | dict::MODE_TEMPLATE } else { 0 };
     let Some(DictProbe {
         index,
         entries,
