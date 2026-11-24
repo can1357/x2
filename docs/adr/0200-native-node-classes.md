@@ -65,6 +65,19 @@ function.
    `process.nextTick`, microtasks and `setImmediate` go to the host queues from Rust.
    Each port follows Node v26's `lib/` function by function, so the order of events and
    callbacks matches Node's.
+   - `node::get`, `set` and `call_method` go through a per-interpreter property cache
+     (`node::ic`): two-way sets keyed by the key and the receiver's class version. For an
+     ordinary JS class instance an entry records what the protocol finds past the
+     instance's own properties (a class member or native method, an accessor or other data
+     descriptor, or nothing through `Object.prototype`); prototype views, a class's
+     `prototype` and native records' descriptors and methods are cached the same way.
+     Class versions are never reused and every change to a namespace, a prototype view
+     or a shadowing shared key assigns a new one, so these answers need no other guard;
+     each hit still reads the receiver's own slot, pair or dict and checks
+     `Object.prototype` for a key found nowhere. Plain objects and arrays read their own
+     entries and their prototypes' data properties directly.
+   - Open classes declare the own properties their initializers create, symbol-keyed ones
+     as `"[description]"`, so instances keep them inline instead of materializing a dict.
 5. **Modules.** `node:events`, `node:stream`, `node:net` and `node:http` remain thin TS
    modules that re-export the native classes from `internal:node`. Helpers built from
    promises and async generators stay in TS over the native classes: `events.once`/`on`,

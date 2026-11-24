@@ -1427,7 +1427,7 @@ pub(super) fn instance_lookup(rt: &mut Rt, obj: Value, key: Value, read: bool) -
     })
 }
 
-/// Whether [`instance_lookup`] of the string `key` on an instance of `class` misses every
+/// Whether [`instance_lookup`] of `key` on an instance of `class` misses every
 /// prototype view and ends at `Object.prototype`, given that `class`'s members (its MRO)
 /// lack `key`: no view on the way declares it (the virtual `constructor`, a proto key table
 /// entry) and each view's next object is the next view or, past the last, `Object.prototype`.
@@ -1436,9 +1436,8 @@ pub(super) fn instance_lookup(rt: &mut Rt, obj: Value, key: Value, read: bool) -
 /// Everything read here is pinned by `class.version`: namespaces, proto key and static
 /// tables, and the reparented bit change only with `type_modified` of the class, which
 /// reaches its subclasses. The caller guards `Object.prototype` itself.
-pub(crate) fn instance_lookup_misses(rt: &Rt, class: Gc<Type>, key: Gc<Str>) -> bool {
-    let value = key.value(rt);
-    if private_key(value) || is_python_name(value) || is_constructor_key(value) {
+pub(crate) fn instance_lookup_misses(rt: &Rt, class: Gc<Type>, value: Value) -> bool {
+    if !is_key(rt, value) || private_key(value) || is_python_name(value) || is_constructor_key(value) {
         return false;
     }
     let prototype = prototype_text(rt);
@@ -1478,7 +1477,7 @@ pub(crate) fn instance_lookup_misses(rt: &Rt, class: Gc<Type>, key: Gc<Str>) -> 
 /// The answer is pinned by the owner's version: a prototype member is stored through
 /// [`store_proto`] and removed through [`remove`], which run `type_modified` on the class
 /// and so on every class whose view inherits from it.
-pub(crate) fn view_member(rt: &Rt, view: Value, key: Value) -> Option<(Gc<Type>, Value)> {
+pub(crate) fn view_member(rt: &mut Rt, view: Value, key: Value) -> Option<(Gc<Type>, Value)> {
     let class = owner(view)?;
     if !is_key(rt, key) || private_key(key) || is_constructor_key(key) {
         return None;
@@ -1489,9 +1488,9 @@ pub(crate) fn view_member(rt: &Rt, view: Value, key: Value) -> Option<(Gc<Type>,
             return None;
         }
         let namespace = type_namespace(current);
-        let raw = dict::lookup_fast(rt, namespace, key)?;
+        let raw = native_lookup(rt, namespace, key)?;
         let flags = match proto_keys(rt, current) {
-            Some(table) => dict::lookup_fast(rt, table, key)?.and_then(flags_of),
+            Some(table) => native_lookup(rt, table, key)?.and_then(flags_of),
             None => raw.and_then(|raw| implicit_flags(rt, key, raw)),
         };
         if let Some(flags) = flags {
@@ -1513,6 +1512,39 @@ pub(crate) fn view_member(rt: &Rt, view: Value, key: Value) -> Option<(Gc<Type>,
         current = parent;
     }
     None
+}
+
+/// `class.prototype` when it is the class's prototype view, as [`static_lookup`] finds it:
+/// the frozen `prototype` static, neither moved aside nor in the namespace, and no data
+/// descriptor of the metaclass in the way. `None` for anything else (a builtin with a dict
+/// prototype, a view not made yet). Never allocates or runs JS; pinned by `class.version`
+/// (statics change through [`store_static`] and [`remove`]).
+pub(crate) fn static_prototype(rt: &Rt, class: Gc<Type>) -> Option<Value> {
+    if !has_view(class) || !ordinary_metatype_get(rt, class) {
+        return None;
+    }
+    let text = prototype_text(rt);
+    if mro::lookup_cached(rt, class.ty(), text).is_some_and(|found| slots::is_data_descriptor(rt, found))
+        || static_keys(rt, class).is_some_and(|table| dict::get_str(table, text).is_none())
+        || static_values(rt, class).is_some_and(|values| dict::get_str(values, text).is_some())
+        || !matches!(dict::find_fast(rt, type_namespace(class), text.value(rt)), Some(None))
+    {
+        return None;
+    }
+    let view = class.js_prototype.get();
+    (owner(view) == Some(class)).then_some(view)
+}
+
+/// `map[key]` for a string or symbol key without running Python (a symbol hashes and
+/// compares by identity); `None` when that cannot be told.
+fn native_lookup(rt: &mut Rt, map: Gc<Dict>, key: Value) -> Option<Option<Value>> {
+    if let Some(found) = dict::lookup_fast(rt, map, key) {
+        return Some(found);
+    }
+    if !symbols::is_symbol_value(key) {
+        return None;
+    }
+    dict::lookup(rt, map, key).inspect_err(|_| rt.clear_exception()).ok()
 }
 
 /// Outer `None` delegates to Python. `Some(None)` is a JS miss.
