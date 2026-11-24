@@ -1961,6 +1961,7 @@ fn wait_for_work(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     });
     let backend = event_loop.backend();
     let result = vm.allow_threads(move || super::event_loop::wait(backend, timeout));
+    crate::stack_sampler::skip_idle(&vm.rt.th);
     match result {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => vm.service_poll(),

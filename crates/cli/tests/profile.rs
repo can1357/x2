@@ -104,7 +104,8 @@ function profileLeaf() {
 function profileCaller() { profileLeaf(); }
 profileCaller();
 console.log(process.argv[1]);
-process.exit(23);
+// The runtime's options, as Bun and Node report them.
+process.exit(process.execArgv.includes("--cpu-prof-md") && process.execArgv.includes("-e") ? 23 : 1);
 ''', '--heap-prof', env=env)
     binary, = directory.glob('CPU.*.cpuprofile')
     cpu_md, = directory.glob('CPU.*.md')

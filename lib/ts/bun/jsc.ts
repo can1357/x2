@@ -35,15 +35,21 @@
 // - `drainMicrotasks()` runs a microtask checkpoint: `process.nextTick` callbacks, promise
 //   jobs and `queueMicrotask` callbacks, but no task (timers, I/O, messages).
 // - `getRandomSeed()`/`setRandomSeed(seed)` read and restart `Math.random`'s sequence.
-// - Sampling profiler. A Python thread samples the JS thread's frames
-//   (`sys._current_frames`) every interval (microseconds, default 1000), with the GIL switch
-//   interval lowered to match while it runs. Frames are innermost first; `category` is
-//   "x2" (a sample does not show which tier ran the frame), `location` names the code's
-//   first line and the bytecode offset, and the text reports have JSC's layout without its
-//   tier breakdown. `profile(fn, interval, ...args)` profiles one call (awaiting a returned
-//   promise); `startSamplingProfiler(directory?, interval?)` samples until exit, then writes
-//   the text report into `directory` when one was given; `samplingProfilerStackTraces()`
-//   returns its samples so far.
+// - Sampling profiler. Each thread has one sampler (`vm::stack_sampler`, natives
+//   `startSampler`/`pauseSampler`/`takeSamples`), shared by `profile` and
+//   `startSamplingProfiler` as JSC's per-VM profiler is: a timer posts a request every
+//   interval (microseconds, default 1000) and the thread records its stack at its next
+//   safepoint (typically a loop's back edge), without the GIL changing hands. As in JSC,
+//   which samples only while JS runs, an idle event loop records nothing; a long native call
+//   or blocking wait records one sample when it returns. Frames are innermost first;
+//   `category` is "x2" (a sample does not show which tier ran the frame), `location` names
+//   the code's first line and the instruction's offset, `timestamp` is monotonic seconds, and
+//   the text reports have JSC's layout without its tier breakdown. `profile(fn, interval,
+//   ...args)` profiles one call (awaiting a returned promise), then pauses the sampler and
+//   drops its samples, as Bun's does. `startSamplingProfiler(directory?, interval?)` starts or
+//   resumes it; `samplingProfilerStackTraces()` returns the samples since its previous call and
+//   forgets them (JSC's `stackTracesAsJSON`), and throws until a sampler was started. Given a
+//   directory, the report of the samples left at exit is written there.
 // - `callerSourceOrigin()` is the `file:` URL of the module that called the caller.
 // - `releaseWeakRefs()` releases nothing: x2 keeps no WeakRef targets alive past their job.
 // - Like a JSC build without the corresponding facility: `startRemoteDebugger()` checks its
@@ -381,62 +387,6 @@ export function startRemoteDebugger(host?: unknown, port?: unknown): never {
 // Sampling profiler.
 // ---------------------------------------------------------------------------------------
 
-/** The sampling thread, in Python: it reads the sampled thread's frames, innermost first. */
-const SAMPLER_SOURCE = `
-import sys, threading, time
-
-class Sampler:
-    def __init__(self, interval, ident):
-        self.interval = interval
-        self.ident = ident
-        self.samples = []
-        self.running = True
-        self.thread = threading.Thread(target=self.run, name="bun:jsc sampler", daemon=True)
-        self.thread.start()
-
-    def run(self):
-        while self.running:
-            time.sleep(self.interval)
-            frame = sys._current_frames().get(self.ident)
-            stack = []
-            while frame is not None:
-                code = frame.f_code
-                stack.append((code.co_name, code.co_filename, frame.f_lineno, frame.f_lasti, code.co_firstlineno))
-                frame = frame.f_back
-            if stack:
-                self.samples.append((time.monotonic(), stack))
-
-    def stop(self):
-        self.running = False
-        self.thread.join()
-`;
-
-let samplerClass: Dynamic;
-
-interface Sampling {
-  sampler: Dynamic;
-  interval: number;
-  switchInterval: number;
-}
-
-function startSampling(intervalMicros: number): Sampling {
-  if (samplerClass === undefined) {
-    const namespace: Dynamic = { __builtins__: builtins };
-    builtins.exec(SAMPLER_SOURCE, namespace);
-    samplerClass = namespace.Sampler;
-  }
-  const interval = intervalMicros / 1e6;
-  const switchInterval = Number(sys.getswitchinterval());
-  sys.setswitchinterval(Math.min(switchInterval, interval));
-  const threading = builtins.__import__("threading");
-  return { sampler: samplerClass(interval, threading.get_ident()), interval, switchInterval };
-}
-
-function stopSampling(sampling: Sampling): void {
-  sampling.sampler.stop();
-  sys.setswitchinterval(sampling.switchInterval);
-}
-
 interface StackFrame {
   sourceID: number;
   name: string;
@@ -454,34 +404,56 @@ interface StackTraces {
   sources: { sourceID: number; url: string }[];
 }
 
-function stackTraces(sampling: Sampling): StackTraces {
+/** JSC's line and column of a frame without a source position. */
+const UNKNOWN_POSITION = 4294967295;
+
+/**
+ * The samples the thread's sampler took since the previous call, which it forgets
+ * (`internal:jsc` `takeSamples`); `undefined` when it was never started.
+ */
+function stackTraces(): StackTraces | undefined {
+  const data = natives.takeSamples();
+  if (data === null) return undefined;
+  let at = 0;
+  const interval: number = data[at++];
+  const strings: string[] = [];
+  for (let count: number = data[at++]; count > 0; count--) strings.push(data[at++]);
   const sources: { sourceID: number; url: string }[] = [];
   const sourceIDs = new Map<string, number>();
+  const functions: { name: string; url: string; sourceID: number; firstLine: number }[] = [];
+  for (let count: number = data[at++]; count > 0; count--) {
+    const url = strings[data[at + 1]];
+    let sourceID = sourceIDs.get(url);
+    if (sourceID === undefined) {
+      sourceID = sources.length + 1;
+      sourceIDs.set(url, sourceID);
+      sources.push({ sourceID, url });
+    }
+    functions.push({ name: strings[data[at]], url, sourceID, firstLine: data[at + 2] });
+    at += 3;
+  }
   const traces: { timestamp: number; frames: StackFrame[] }[] = [];
-  for (const sample of builtins.list(sampling.sampler.samples)) {
+  while (at < data.length) {
+    const timestamp: number = data[at++];
     const frames: StackFrame[] = [];
-    for (const entry of sample[1]) {
-      const url = String(entry[1]);
-      let sourceID = sourceIDs.get(url);
-      if (sourceID === undefined) {
-        sourceID = sources.length + 1;
-        sourceIDs.set(url, sourceID);
-        sources.push({ sourceID, url });
-      }
+    for (let depth: number = data[at++]; depth > 0; depth--) {
+      const fn = functions[data[at]];
+      const line: number = data[at + 1];
       frames.push({
-        sourceID,
-        name: String(entry[0]),
-        location: `#${Number(entry[4])}:x2:bc#${Number(entry[3])}`,
-        sourceURL: url,
-        line: Number(entry[2]),
-        column: 4294967295,
+        sourceID: fn.sourceID,
+        name: fn.name,
+        location: `#${fn.firstLine}:x2:bc#${data[at + 3]}`,
+        sourceURL: fn.url,
+        line: line === 0 ? UNKNOWN_POSITION : line,
+        column: line === 0 ? UNKNOWN_POSITION : data[at + 2] + 1,
         category: "x2",
         flags: 0,
       });
+      at += 4;
     }
-    traces.push({ timestamp: Number(sample[0]), frames });
+    traces.push({ timestamp, frames });
   }
-  return { interval: sampling.interval, traces, sources };
+  return { interval, traces, sources };
 }
 
 function topCounts(keys: string[]): string {
@@ -493,8 +465,8 @@ function topCounts(keys: string[]): string {
     .join("");
 }
 
-function reports(sampling: Sampling, traces: StackTraces): { functions: string; bytecodes: string } {
-  const header = `\n\nSampling rate: ${(sampling.interval * 1e6).toFixed(6)} microseconds. Total samples: ${traces.traces.length}\n`;
+function reports(traces: StackTraces): { functions: string; bytecodes: string } {
+  const header = `\n\nSampling rate: ${(traces.interval * 1e6).toFixed(6)} microseconds. Total samples: ${traces.traces.length}\n`;
   const top = traces.traces.map((trace) => trace.frames[0]);
   return {
     functions: `${header}Top functions as <numSamples  'functionName#hash:sourceID'>\n${topCounts(
@@ -506,9 +478,11 @@ function reports(sampling: Sampling, traces: StackTraces): { functions: string; 
   };
 }
 
-function profileResult(sampling: Sampling): { functions: string; bytecodes: string; stackTraces: StackTraces } {
-  const traces = stackTraces(sampling);
-  return { ...reports(sampling, traces), stackTraces: traces };
+/** `profile`'s result: the samples since the call began; the sampler then pauses. */
+function profileResult(): { functions: string; bytecodes: string; stackTraces: StackTraces } {
+  const traces = stackTraces() as StackTraces;
+  natives.pauseSampler();
+  return { ...reports(traces), stackTraces: traces };
 }
 
 // Runs a JS callback: no typed entry.
@@ -518,35 +492,27 @@ export function profile(
   ...args: unknown[]
 ): { functions: string; bytecodes: string; stackTraces: StackTraces } | Promise<unknown> {
   if (typeof callback !== "function") throw new TypeError("First argument must be a function.");
-  const interval = typeof sampleInterval === "number" ? sampleInterval >>> 0 || 1 : 1000;
-  const sampling = startSampling(interval);
+  natives.startSampler(typeof sampleInterval === "number" ? sampleInterval >>> 0 || 1 : 1000);
   let result: unknown;
   try {
     result = (callback as (...rest: unknown[]) => unknown)(...args);
   } catch (error) {
-    stopSampling(sampling);
+    natives.pauseSampler();
     throw error;
   }
   if (result !== null && typeof result === "object" && typeof (result as Dynamic).then === "function") {
-    return Promise.resolve(result).then(
-      () => {
-        stopSampling(sampling);
-        return profileResult(sampling);
-      },
-      (error) => {
-        stopSampling(sampling);
-        throw error;
-      },
-    );
+    return Promise.resolve(result).then(profileResult, (error) => {
+      natives.pauseSampler();
+      throw error;
+    });
   }
-  stopSampling(sampling);
-  return profileResult(sampling);
+  return profileResult();
 }
 
-let processSampling: Sampling | undefined;
+/** Where the exit report goes; set by the first `startSamplingProfiler(directory)`. */
+let reportDirectory: string | undefined;
 
 export function startSamplingProfiler(directory?: unknown, sampleInterval?: unknown): undefined {
-  let reportDirectory: string | undefined;
   if (typeof directory === "string" && directory.length > 0) {
     if (directory.includes("\0")) throw new TypeError("directory must not contain null bytes");
     try {
@@ -554,31 +520,29 @@ export function startSamplingProfiler(directory?: unknown, sampleInterval?: unkn
     } catch {
       throw new TypeError("directory couldn't be created");
     }
+    if (reportDirectory === undefined) {
+      process.once("exit", () => {
+        const traces = stackTraces();
+        if (traces === undefined) return;
+        const { functions, bytecodes } = reports(traces);
+        const file = builtins.open(`${reportDirectory}/JSCSamplingProfile-${posix.getpid()}.txt`, "w");
+        try {
+          file.write(functions + bytecodes);
+        } finally {
+          file.close();
+        }
+      });
+    }
     reportDirectory = directory;
   }
-  const interval = typeof sampleInterval === "number" ? sampleInterval >>> 0 || 1 : 1000;
-  if (processSampling !== undefined) stopSampling(processSampling);
-  const sampling = startSampling(interval);
-  processSampling = sampling;
-  if (reportDirectory !== undefined) {
-    const target = reportDirectory;
-    process.once("exit", () => {
-      stopSampling(sampling);
-      const { functions, bytecodes } = reports(sampling, stackTraces(sampling));
-      const file = builtins.open(`${target}/JSCSamplingProfile-${posix.getpid()}.txt`, "w");
-      try {
-        file.write(functions + bytecodes);
-      } finally {
-        file.close();
-      }
-    });
-  }
+  natives.startSampler(typeof sampleInterval === "number" ? sampleInterval >>> 0 || 1 : undefined);
   return undefined;
 }
 
 export function samplingProfilerStackTraces(): StackTraces {
-  if (processSampling === undefined) throw new Error("Sampling profiler was never started");
-  return stackTraces(processSampling);
+  const traces = stackTraces();
+  if (traces === undefined) throw new Error("Sampling profiler was never started");
+  return traces;
 }
 
 export {

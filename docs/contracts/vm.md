@@ -620,7 +620,9 @@ frame; it may not keep pointers into list or dict storage across such calls.
 
 ### 5.4 Polls
 
-`poll!` services `th.poll` bits (`vm.service_poll()`), in this order: `POLL_GC` → a full
+`poll!` services `th.poll` bits (`vm.service_poll()`), in this order: `POLL_CPU_PROFILE` and
+`POLL_STACK_SAMPLE` → the requested sample of the published stack (`cpu_profile`,
+`stack_sampler`; no heap allocation, no Python); `POLL_GC` → a full
 collection; `POLL_WEAKREF` (raised by the weak sweep when callbacks were queued, possibly by
 that collection) → `rt.service_weakref_callbacks()`, which runs the queued callbacks (Python;
 errors reported by the runtime) and clears the bit (JIT trace code does not leave for it; a

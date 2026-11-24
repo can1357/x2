@@ -3,7 +3,9 @@
 // `posix`, `time` and `resource` and the JS host (`internal:loop`).
 //
 // `process.argv` follows `sys.argv` (`[execPath, absolute script path, ...arguments]`),
-// rebuilt when `sys.argv` is replaced. `process.exit()` emits `exit` and raises
+// rebuilt when `sys.argv` is replaced. `process.execArgv` is the runtime's own options, the
+// words of `sys.orig_argv` between the executable and the script (`-c` with its code), as
+// Bun's and Node's are, read once at start-up. `process.exit()` emits `exit` and raises
 // `SystemExit`, which JS code cannot catch; a program that runs to its end emits `exit`
 // through the host's `onExit` hook. `exit`, `beforeExit`, `uncaughtException` and
 // `unhandledRejection` listeners install their host hook when added. `process.env` is a
@@ -276,6 +278,17 @@ function archName(): string {
 /** The exit code `code` (an integer, an integer string, `undefined` or `null`) as a number. */
 function exitStatus(code: Dynamic): number {
 	return code === undefined || code === null ? 0 : Number(code) | 0;
+}
+
+/** The command line's runtime options: `sys.orig_argv` before the words `sys.argv` keeps. */
+function runtimeOptions(): string[] {
+	const original = sys.orig_argv;
+	const argv = sys.argv;
+	// `x2 -c CODE args` leaves `["-c", args]` in `sys.argv`: CODE is an option word too.
+	const end = original.length - argv.length + (argv.length > 0 && argv[0] === "-c" ? 1 : 0);
+	const out: string[] = [];
+	for (let i = 1; i < end; i++) out.push(String(original[i]));
+	return out;
 }
 
 let argvCache: string[] | undefined;
@@ -636,7 +649,7 @@ class Process extends EventEmitter {
 		this.arch = archName();
 		this.pid = posix.getpid();
 		this.execPath = sys.executable;
-		this.execArgv = [];
+		this.execArgv = runtimeOptions();
 		this.stdout = new WriteStream(1, "stdout");
 		this.stderr = new WriteStream(2, "stderr");
 		this.nextTick = loop.nextTick;

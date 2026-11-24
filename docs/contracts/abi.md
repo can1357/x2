@@ -797,6 +797,7 @@ pub struct Thread {
 | `pub const POLL_REMOTE: u32` | bit 6: `sys.remote_exec` posted a script for the main thread |
 | `pub const POLL_PENDING_CALL: u32` | bit 7: run C pending calls on the main thread |
 | `pub const POLL_CPU_PROFILE: u32` | bit 8: sample the main VM thread's published stack |
+| `pub const POLL_STACK_SAMPLE: u32` | bit 9: the thread's stack sampler (`bun:jsc`) records its published stack |
 | `pub const TRACE_POLL_BITS: u32` | `0xffff`, the low halfword: the bits JIT trace code (a loop's `POLL`, fast exit blocks) leaves for |
 | `pub const DEFAULT_RECURSION_LIMIT: u32` | 1000, as in CPython |
 | `pub const fn new(stack_start: *mut Value, stack_end: *mut Value) -> Thread` | No frame running: `base = high_water = stack_start`, `exc = NONE`, no poll bits set. |

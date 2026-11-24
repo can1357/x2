@@ -322,6 +322,9 @@ impl Thread {
     pub const POLL_PENDING_CALL: u32 = 1 << 7;
     /// The main thread's CPU sampler requested a stack at the next published safepoint.
     pub const POLL_CPU_PROFILE: u32 = 1 << 8;
+    /// A thread's stack sampler (`bun:jsc`'s sampling profiler) requested a stack at the next
+    /// published safepoint.
+    pub const POLL_STACK_SAMPLE: u32 = 1 << 9;
     /// The poll bits JIT trace code leaves for: every bit but [`Self::POLL_WEAKREF`].
     ///
     /// They are the low halfword of [`Self::poll`], which a loop trace's `POLL` and its fast

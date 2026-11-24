@@ -361,8 +361,12 @@ tests in crates/cli/tests/bun_jsc.rs). The module doc defines each export; in sh
   `isRope` = a string built by concatenation. `jscDescribe`/`jscDescribeArray` describe the x2
   object (type, address, size). `setTimeZone` validates the zone, sets `TZ` and runs `tzset`.
   `drainMicrotasks` is a microtask checkpoint. `get`/`setRandomSeed` restart `Math.random`.
-- **Sampling profiler.** A Python thread samples the JS thread's frames (`sys._current_frames`);
-  reports keep JSC's layout without its tier breakdown, frames have category `x2`.
+- **Sampling profiler.** One sampler per thread (`vm::stack_sampler`), shared by `profile` and
+  `startSamplingProfiler` like JSC's per-VM one: a timer posts a poll bit
+  (`POLL_STACK_SAMPLE`) and the thread records its stack at the next safepoint, nothing while
+  the event loop idles. `samplingProfilerStackTraces()` drains (JSC's `stackTracesAsJSON`
+  clears), `profile` pauses and clears after its callback. Reports keep JSC's layout without its
+  tier breakdown, frames have category `x2`.
 - **Absent facilities, as in a JSC build without them:** `startRemoteDebugger` throws (no remote
   inspector), `codeCoverageForFile` throws "No source for file", `bytecodeOrderStats` and
   `percentAvailableMemoryInUse` return null, `releaseWeakRefs` has no kept WeakRef targets.

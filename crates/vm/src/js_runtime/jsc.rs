@@ -9,19 +9,30 @@
 //! - `tripNextEntry(fn)`: makes `fn`'s next call trip its entry counter;
 //! - `getRandomSeed()`, `setRandomSeed(seed)`: the 32-bit seed of `Math.random`'s sequence
 //!   (the caller converts the seed with `ToUint32`).
+//! - `startSampler(intervalMicros?)`, `pauseSampler()`, `takeSamples()`: the calling thread's
+//!   stack sampler (`vm::stack_sampler`): start or resume it (with the interval, or the
+//!   current one when `undefined`), stop it and drop its samples, and hand over the samples
+//!   since the previous call (`null` when it was never started) as one flat array:
+//!   `[interval seconds, stringCount, ...strings, functionCount, ...(name, file, firstLine),
+//!   ...per sample (time seconds, depth, ...(function, line, column, offset) innermost
+//!   first)]`, names, files and functions as indices.
 //!
 //! Every function has a typed entry (ADR 0184); none runs JS code.
 
+use std::time::Duration;
+
 use abi::{Thread, Value, rooted};
 use objects::dict::{self, Dict};
+use objects::list::{self, List};
 use objects::string::{self, Str};
-use objects::{Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet};
+use objects::{Exc, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet};
 
 use super::{add_natives, globals, number_value};
 use crate::code::{Code, JitPolicy};
 use crate::function::Function;
 use crate::jit_api::{CodeCounters, code_counters};
 use crate::registry::StateKey;
+use crate::stack_sampler;
 use crate::state::VmThread;
 
 static JSC_MODULE: StateKey = StateKey::new("js.library.jsc");
@@ -90,6 +101,30 @@ static SET_RANDOM_SEED: NativeSig = NativeSig {
     effects: SigEffects::WRITES,
 };
 
+static START_SAMPLER: NativeSig = NativeSig {
+    entry: start_sampler_typed as *const (),
+    thread: true,
+    args: &[SigArg::Value],
+    ret: SigRet::Value,
+    effects: SigEffects::WRITES.union(SigEffects::THROWS),
+};
+
+static PAUSE_SAMPLER: NativeSig = NativeSig {
+    entry: pause_sampler_typed as *const (),
+    thread: true,
+    args: &[],
+    ret: SigRet::Void,
+    effects: SigEffects::WRITES,
+};
+
+static TAKE_SAMPLES: NativeSig = NativeSig {
+    entry: take_samples_typed as *const (),
+    thread: true,
+    args: &[],
+    ret: SigRet::Value,
+    effects: SigEffects::WRITES.union(SigEffects::ALLOCATES).union(SigEffects::THROWS),
+};
+
 static FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("isConcatenation", NativeFn::JsOneArg(is_concatenation))
         .with_sig(&IS_CONCATENATION),
@@ -105,6 +140,9 @@ static FUNCTIONS: &[MethodDef] = &[
         .with_sig(&GET_RANDOM_SEED),
     MethodDef::method("setRandomSeed", NativeFn::JsOneArg(set_random_seed))
         .with_sig(&SET_RANDOM_SEED),
+    MethodDef::method("startSampler", NativeFn::JsOneArg(start_sampler)).with_sig(&START_SAMPLER),
+    MethodDef::method("pauseSampler", NativeFn::JsNoArgs(pause_sampler)).with_sig(&PAUSE_SAMPLER),
+    MethodDef::method("takeSamples", NativeFn::JsNoArgs(take_samples)).with_sig(&TAKE_SAMPLES),
 ];
 
 /// The `internal:jsc` module object (a dict, cached per interpreter).
@@ -239,4 +277,92 @@ fn set_random_seed(_: &mut Rt, _: Value, seed: Value) -> PyResult<Value> {
 
 extern "C" fn set_random_seed_typed(seed: u32) {
     globals::set_random_seed(seed);
+}
+
+fn start(vm: &mut VmThread, interval: Value) -> PyResult<Value> {
+    let micros = if interval.is_int() {
+        Some(interval.as_int() as f64)
+    } else if interval.is_float() {
+        Some(interval.as_f64())
+    } else {
+        None
+    };
+    let interval = micros.map(|micros| Duration::from_micros(micros.max(1.0) as u64));
+    match stack_sampler::start(vm, interval) {
+        Ok(()) => Ok(Value::UNDEFINED),
+        Err(error) => Err(vm.rt.raise(Exc::OSError, format_args!("sampling profiler: {error}"))),
+    }
+}
+
+fn start_sampler(rt: &mut Rt, _: Value, interval: Value) -> PyResult<Value> {
+    // SAFETY: JS natives run with the `rt` of a live `VmThread`.
+    start(unsafe { VmThread::from_rt(rt) }, interval)
+}
+
+extern "C" fn start_sampler_typed(th: *mut Thread, interval: Value) -> Value {
+    // SAFETY: compiled code passes the running thread.
+    start(unsafe { &mut *VmThread::from_thread_ptr(th) }, interval).unwrap_or(Value::ERR)
+}
+
+fn pause_sampler(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: JS natives run with the `rt` of a live `VmThread`.
+    stack_sampler::pause(unsafe { VmThread::from_rt(rt) });
+    Ok(Value::UNDEFINED)
+}
+
+extern "C" fn pause_sampler_typed(th: *mut Thread) {
+    // SAFETY: compiled code passes the running thread.
+    stack_sampler::pause(unsafe { &mut *VmThread::from_thread_ptr(th) });
+}
+
+/// The flat array of `takeSamples` (module docs).
+fn samples(vm: &mut VmThread) -> PyResult<Value> {
+    let Some(samples) = stack_sampler::take(vm) else { return Ok(Value::NONE) };
+    let words = 4
+        + samples.strings.len()
+        + 3 * samples.functions.len()
+        + 2 * samples.times.len()
+        + 4 * samples.frames.len();
+    let int = |n: u32| number_value(f64::from(n));
+    rooted(vm, 1, |vm, roots| {
+        let rt = &mut vm.rt;
+        let out = list::with_capacity(rt, words)?;
+        roots.set(0, out.value(rt));
+        let push = |rt: &mut Rt, out: Gc<List>, value: Value| list::append(rt, out, value);
+        push(rt, out, Value::from_f64(samples.interval))?;
+        push(rt, out, int(samples.strings.len() as u32))?;
+        for text in &samples.strings {
+            let text = string::from_str(rt, text)?;
+            push(rt, out, text)?;
+        }
+        push(rt, out, int(samples.functions.len() as u32))?;
+        for function in &samples.functions {
+            push(rt, out, int(function.name))?;
+            push(rt, out, int(function.file))?;
+            push(rt, out, int(function.first_line))?;
+        }
+        let mut start = 0;
+        for (&time, &end) in samples.times.iter().zip(&samples.ends) {
+            push(rt, out, Value::from_f64(time))?;
+            push(rt, out, int(end - start))?;
+            for frame in &samples.frames[start as usize..end as usize] {
+                push(rt, out, int(frame.function))?;
+                push(rt, out, int(frame.line))?;
+                push(rt, out, int(frame.column))?;
+                push(rt, out, int(frame.offset))?;
+            }
+            start = end;
+        }
+        Ok(out.value(rt))
+    })
+}
+
+fn take_samples(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: JS natives run with the `rt` of a live `VmThread`.
+    samples(unsafe { VmThread::from_rt(rt) })
+}
+
+extern "C" fn take_samples_typed(th: *mut Thread) -> Value {
+    // SAFETY: compiled code passes the running thread.
+    samples(unsafe { &mut *VmThread::from_thread_ptr(th) }).unwrap_or(Value::ERR)
 }

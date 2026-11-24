@@ -103,6 +103,7 @@ mod scratch;
 pub mod slow;
 pub mod source;
 mod stack;
+pub mod stack_sampler;
 pub mod state;
 pub mod template;
 pub mod threads;

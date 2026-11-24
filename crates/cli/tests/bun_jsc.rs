@@ -173,6 +173,7 @@ assert(jsc.reoptimizationRetryCount(hot) >= 0 && jsc.numberOfDFGCompiles(Math.ma
 function fib(n: number): number {
     return n < 2 ? n : fib(n - 1) + fib(n - 2);
 }
+rejects(() => jsc.samplingProfilerStackTraces(), "Error", "Sampling profiler was never started", "never started");
 let profiled: any;
 const deadline = performance.now() + 5000;
 do {
@@ -187,15 +188,31 @@ const frame = profiled.stackTraces.traces[0].frames[0];
 for (const key of ["sourceID", "name", "location", "sourceURL", "line", "column", "category", "flags"]) {
     assert(key in frame, "frame." + key);
 }
-rejects(() => jsc.samplingProfilerStackTraces(), "Error", "Sampling profiler was never started", "never started");
 rejects(() => jsc.profile(1 as any), "TypeError", "First argument must be a function.", "profile callback");
 jsc.startSamplingProfiler();
 const traces = jsc.samplingProfilerStackTraces();
 assert(Array.isArray(traces.traces) && Array.isArray(traces.sources), "samplingProfilerStackTraces");
-(jsc.profile(async (x: number) => x, 1) as Promise<any>).then((result) => {
-    assert(typeof result.functions === "string", "profile awaits a promise");
-    console.log("ok");
-});
+// Each call returns the samples since the previous one, as JSC's `stackTracesAsJSON` clears.
+const busy = () => {
+    const start = performance.now();
+    while (performance.now() - start < 30) fib(15);
+};
+busy();
+const earlier = jsc.samplingProfilerStackTraces().traces;
+busy();
+const later = jsc.samplingProfilerStackTraces().traces;
+const cut = earlier.length > 0 ? earlier[earlier.length - 1].timestamp : -Infinity;
+assert(later.every((trace: any) => trace.timestamp > cut), "samplingProfilerStackTraces drains");
+// An idle event loop records nothing. (The drain above ran JS after taking its samples.)
+jsc.samplingProfilerStackTraces();
+setTimeout(() => {
+    const idle = jsc.samplingProfilerStackTraces().traces.length;
+    assert(idle <= 2, "idle samples: " + idle);
+    (jsc.profile(async (x: number) => x, 1) as Promise<any>).then((result) => {
+        assert(typeof result.functions === "string", "profile awaits a promise");
+        console.log("ok");
+    });
+}, 200);
 "#;
 
 /// The harness module of Bun's tests imports these.

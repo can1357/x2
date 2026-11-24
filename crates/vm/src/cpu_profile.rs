@@ -83,7 +83,7 @@ pub fn start(vm: &mut VmThread) -> io::Result<()> {
     }
     // SAFETY: the timer is installed in the owning block below, or dropped locally on
     // unwind before returning. No other thread may unregister the block during setup.
-    let timer = unsafe { Timer::start(poll)? };
+    let timer = unsafe { Timer::start(poll, Thread::POLL_CPU_PROFILE, INTERVAL, "x2-cpu-prof")? };
     *slot = Some(Box::new(Sampler::new(timer)));
     ACTIVE.store(true, Ordering::Relaxed);
     vm.refresh_dispatch();
@@ -180,7 +180,8 @@ fn record(vm: &mut VmThread, frames: impl Iterator<Item = (Gc<Code>, u32)>, char
 
 /// A posted bit is the timer's entire interface to the VM. The helper may be woken only
 /// in its originating process: pthread state for vanished threads is unusable after fork.
-struct Timer {
+/// Also drives [`crate::stack_sampler`] with its own bit and interval.
+pub(crate) struct Timer {
     pid: u32,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -188,7 +189,7 @@ struct Timer {
 
 /// The registered block is pinned until the helper is joined. Never used for a non-atomic
 /// access or after the block is freed.
-struct PollTarget(*const AtomicU32);
+struct PollTarget(*const AtomicU32, u32);
 // SAFETY: only the atomic post crosses threads, and Timer::start's lifetime contract
 // keeps the target alive even if the VM unwinds before it finishes profiling.
 unsafe impl Send for PollTarget {}
@@ -196,19 +197,27 @@ unsafe impl Send for PollTarget {}
 impl PollTarget {
     fn post(&self) {
         // SAFETY: see the Send implementation and Timer::start.
-        unsafe { &*self.0 }.fetch_or(Thread::POLL_CPU_PROFILE, Ordering::Relaxed);
+        unsafe { &*self.0 }.fetch_or(self.1, Ordering::Relaxed);
     }
 }
 
 impl Timer {
+    /// Posts `bit` to `poll` every `interval` from a helper thread named `name`.
+    ///
+    /// # Safety
     /// `poll` is at a stable address and remains live until this timer is dropped.
-    unsafe fn start(poll: *const AtomicU32) -> io::Result<Self> {
+    pub(crate) unsafe fn start(
+        poll: *const AtomicU32,
+        bit: u32,
+        interval: Duration,
+        name: &str,
+    ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
-        let target = PollTarget(poll);
-        let handle = thread::Builder::new().name("x2-cpu-prof".into()).spawn(move || {
+        let target = PollTarget(poll, bit);
+        let handle = thread::Builder::new().name(name.into()).spawn(move || {
             loop {
-                thread::park_timeout(INTERVAL);
+                thread::park_timeout(interval);
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
@@ -350,14 +359,7 @@ impl Sampler {
     // between two observations. Borrow ASCII directly, reuse a conversion buffer otherwise.
     fn intern(&mut self, value: Value) -> usize {
         let Some(name) = Gc::<Str>::downcast(value) else { return 0 };
-        let name = if string::is_ascii(name) && let Some(bytes) = string::narrow_units(&name) {
-            // SAFETY: the string is ASCII and these are its one-byte code units.
-            unsafe { std::str::from_utf8_unchecked(bytes) }
-        } else {
-            self.text.clear();
-            self.text.extend(string::code_points(name).map(|c| char::from_u32(c).unwrap_or('\u{fffd}')));
-            self.text.as_str()
-        };
+        let name = text(&name, &mut self.text);
         if let Some(&id) = self.names.get(name) {
             return id;
         }
@@ -407,6 +409,18 @@ impl Sampler {
         }
         let at = self.profile.samples.last().map_or(at, |last| last.at.max(at));
         self.profile.samples.push(Sample { node, at });
+    }
+}
+
+/// The text of `name`: its bytes when ASCII, else converted into `buffer`.
+pub(crate) fn text<'a>(name: &'a Gc<Str>, buffer: &'a mut String) -> &'a str {
+    if string::is_ascii(*name) && let Some(bytes) = string::narrow_units(name) {
+        // SAFETY: the string is ASCII and these are its one-byte code units.
+        unsafe { std::str::from_utf8_unchecked(bytes) }
+    } else {
+        buffer.clear();
+        buffer.extend(string::code_points(*name).map(|c| char::from_u32(c).unwrap_or('\u{fffd}')));
+        buffer.as_str()
     }
 }
 
