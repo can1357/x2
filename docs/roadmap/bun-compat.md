@@ -387,7 +387,7 @@ TypeScript; probes in crates/cli/tests/node_http.rs match Node's output). Left i
 | `node:tls` | 345 | 25 | 60 | 28 / 191 | partial (OpenSSL client/server, socket upgrade and certificate verification) |
 | `node:http` | 701 | 14 | 43 | 38 / 434 | partial |
 | `node:https` | 118 | 2 | 2 | 0 / 79 | partial (TLS over the HTTP parser and Agent pool) |
-| `node:http2` | 730 | 31 | 225 | 10 / 261 | — |
+| `node:http2` | 730 | 31 | 225 | 10 / 261 | partial (client: `connect`, sessions, streams, RFC 9113 framing, HPACK; no server) |
 
 The fetch globals are finished class-complete in this phase:
 
@@ -399,6 +399,17 @@ The `WebSocket` client (internal:websocket, over node:net/node:tls) has Bun's op
 (`protocols`, `headers`, `proxy` through `CONNECT`, `tls`), `nodebuffer` binary messages,
 `ping`/`pong`/`terminate` and `ping`/`pong` events; it offers no extensions (no
 permessage-deflate). `EventSource` and `URLPattern` are missing.
+
+The `node:http2` client is complete for h2c (prior knowledge) and h2 over TLS: `connect`
+(including a caller's `createConnection`), `ClientHttp2Session`, `request()` streams,
+RFC 9113 framing (DATA, HEADERS/CONTINUATION, SETTINGS, PING, GOAWAY, RST_STREAM,
+WINDOW_UPDATE, padding, ignored unknown types), HPACK with the static and dynamic tables
+and Huffman decoding, and both directions of flow control. The server side
+(`createServer`, `createSecureServer`, `performServerHandshake`) throws
+`ERR_NOT_IMPLEMENTED` instead of handing back a server that never answers, server push is
+refused with RST_STREAM, and `request()` takes a headers object only.
+`tests/ts/node/http2-client.test.ts` drives it against a raw frame server with fixed byte
+vectors and prints identical stdout under Node and x2.
 
 Web tests: `js/web/{fetch 73, websocket 33, request 4, abort 3, url 3, urlpattern 1}`.
 
