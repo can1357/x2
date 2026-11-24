@@ -39,6 +39,7 @@ pub const KEY_SLOTS: usize = 64;
 pub const KEY_CACHED: usize = 64;
 
 /// Whether a code point is JSON whitespace.
+#[inline]
 pub const fn is_whitespace(c: u32) -> bool {
     matches!(c, 0x20 | 0x09 | 0x0a | 0x0d)
 }
@@ -67,21 +68,18 @@ fn non_whitespace(block: &[u8; 16]) -> u32 {
 #[inline(always)]
 fn non_whitespace(block: &[u8; 16]) -> u64 {
     use core::arch::aarch64::{
-        vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vorrq_u8, vreinterpret_u64_u8,
-        vreinterpretq_u16_u8, vshrn_n_u16,
+        vandq_u8, vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vqtbl1q_u8,
+        vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
     };
-    // SAFETY: NEON is part of every AArch64 target, and `block` is sixteen readable bytes.
+    // JSON's four whitespace bytes have distinct low nibbles. A full-byte
+    // equality rejects every other byte, including NUL (its entry is space).
+    const BY_NIBBLE: [u8; 16] = [32, 0, 0, 0, 0, 0, 0, 0, 0, 9, 10, 0, 0, 13, 0, 0];
+    // SAFETY: NEON is part of every AArch64 target; both inputs contain 16 bytes.
     let whitespace = unsafe {
         let bytes = vld1q_u8(block.as_ptr());
-        let equals = |byte: u8| vceqq_u8(bytes, vdupq_n_u8(byte));
-        let found = vorrq_u8(
-            vorrq_u8(equals(b' '), equals(b'\n')),
-            vorrq_u8(equals(b'\r'), equals(b'\t')),
-        );
-        // Four bits per byte: the narrowing shift keeps the middle of each 16-bit lane.
-        vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(
-            found,
-        ))))
+        let expected = vqtbl1q_u8(vld1q_u8(BY_NIBBLE.as_ptr()), vandq_u8(bytes, vdupq_n_u8(15)));
+        let found = vceqq_u8(bytes, expected);
+        vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(found))))
     };
     !whitespace
 }
@@ -89,6 +87,7 @@ fn non_whitespace(block: &[u8; 16]) -> u64 {
 /// The index of the first non-whitespace byte of `bytes` at or after `index`, sixteen bytes
 /// at a time: indented documents put long runs of spaces between tokens.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
 pub fn skip_whitespace_run(bytes: &[u8], mut index: usize) -> usize {
     /// Mask bits [`non_whitespace`] reports per byte.
     const BITS: u32 = if cfg!(target_arch = "x86_64") { 1 } else { 4 };
@@ -107,6 +106,7 @@ pub fn skip_whitespace_run(bytes: &[u8], mut index: usize) -> usize {
 
 /// The index of the first non-whitespace byte of `bytes` at or after `index`.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline]
 pub fn skip_whitespace_run(bytes: &[u8], mut index: usize) -> usize {
     while index < bytes.len() && is_whitespace(u32::from(bytes[index])) {
         index += 1;
@@ -297,6 +297,18 @@ pub fn js_decimal(f: f64, out: &mut [u8; 64]) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{NumberSpellings, js_decimal};
+
+    #[test]
+    fn whitespace_scan_accepts_exactly_the_four_json_bytes_in_every_lane() {
+        for pos in 0..34 {
+            for byte in 0..=255 {
+                let mut text = [b' '; 34];
+                text[pos] = byte;
+                let expected = if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') { text.len() } else { pos };
+                assert_eq!(super::skip_whitespace_run(&text, 0), expected);
+            }
+        }
+    }
 
     #[test]
     fn string_stop_matches_scalar_at_word_boundaries() {

@@ -402,7 +402,9 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
 
   Global JS `match` and literal replacements need only group zero. On Latin-1 input
   an exact fixed-width filter visits non-overlapping spans directly; otherwise native
-  matching reuses its private capture registers between hits. Sticky misses stop the
+  matching reuses its private capture registers between hits. An unbounded run between
+  two byte delimiters can use direct byte searches if the run accepts exactly the
+  bytes other than the closer, respecting its minimum length. Sticky misses stop the
   scan; an empty match advances one character, including both units of a Unicode pair.
 
   The design combines [Irregexp's tier-up policy](https://v8.dev/blog/regexp-tier-up)

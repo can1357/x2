@@ -254,7 +254,7 @@ impl Prefix {
                 return Some(last + 1 - self.width);
             }
             let mut at = (done + 1).saturating_sub(self.width);
-            while let Some(span) = sieve.next_span(window, &mut at, self.width) {
+            while let Some(span) = sieve.next_span(window, &mut at) {
                 if done < span.start {
                     done = span.start;
                     active = 0;

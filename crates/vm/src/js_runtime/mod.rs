@@ -1594,6 +1594,9 @@ fn copy_enumerable(
 
 /// `({...source})`, respecting the JS object's property metadata and not Python's map protocol.
 pub(crate) fn spread_object(rt: &mut Rt, target: Gc<Dict>, source: Value) -> PyResult<()> {
+    if let Some(storage) = exact_js_dict(rt, source) {
+        return object_literal::spread_dict(rt, target, source, storage);
+    }
     copy_enumerable(rt, source, |rt, key, property| {
         let value = property.read(rt, source)?;
         properties::define_data(rt, target, key, value)

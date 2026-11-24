@@ -568,14 +568,20 @@ impl Parser<'_> {
         }
     }
 
-    fn skip_space(&mut self) {
-        if self.byte(self.at).is_some_and(|c| json::is_whitespace(u32::from(c))) {
-            if let Some(bytes) = self.narrow {
-                self.at = json::skip_whitespace_run(bytes, self.at + 1);
-            } else {
-                while self.byte(self.at).is_some_and(|c| json::is_whitespace(u32::from(c))) { self.at += 1; }
-            }
+    /// Skip exactly the JSON whitespace and return the first byte of the token.
+    #[inline]
+    fn token(&mut self) -> Option<u8> {
+        if let Some(bytes) = self.narrow {
+            let c = *bytes.get(self.at)?;
+            if !json::is_whitespace(u32::from(c)) { return Some(c); }
+            self.at = json::skip_whitespace_run(bytes, self.at + 1);
+            return bytes.get(self.at).copied();
         }
+        while let Some(c) = self.byte(self.at) {
+            if !json::is_whitespace(u32::from(c)) { return Some(c); }
+            self.at += 1;
+        }
+        None
     }
 
     /// A `SyntaxError` at the cursor.
@@ -602,8 +608,12 @@ impl Parser<'_> {
         if depth > 512 {
             return Err(syntax_error(rt, "JSON nesting too deep"));
         }
-        self.skip_space();
-        match self.byte(self.at) {
+        let token = self.token();
+        self.value_at(rt, depth, token)
+    }
+
+    fn value_at(&mut self, rt: &mut Rt, depth: usize, token: Option<u8>) -> PyResult<Value> {
+        match token {
             Some(b'{') => self.object(rt, depth),
             Some(b'[') => self.array(rt, depth),
             Some(b'"') => self.string(rt, false),
@@ -722,10 +732,13 @@ impl Parser<'_> {
     /// Parses an array.
     fn array(&mut self, rt: &mut Rt, depth: usize) -> PyResult<Value> {
         self.at += 1;
-        self.skip_space();
-        if self.byte(self.at) == Some(b']') {
+        let mut token = self.token();
+        if token == Some(b']') {
             self.at += 1;
             return Ok(list::with_capacity(rt, 0)?.value(rt));
+        }
+        if depth >= 512 {
+            return Err(syntax_error(rt, "JSON nesting too deep"));
         }
         // Buffer the first elements on the native root stack. A short array gets
         // one exact-sized allocation and a single copy, without append barriers.
@@ -734,7 +747,7 @@ impl Parser<'_> {
             let mut count = 0;
             let mut spilled = None;
             loop {
-                let item = self.value(rt, depth + 1)?;
+                let item = self.value_at(rt, depth + 1, token)?;
                 if count < SMALL {
                     roots.set(count, item);
                     count += 1;
@@ -752,19 +765,20 @@ impl Parser<'_> {
                     };
                     list::append(rt, list, item)?;
                 }
-                self.skip_space();
-                if self.byte(self.at) != Some(b',') { break; }
-                self.at += 1;
+                match self.token() {
+                    Some(b']') => { self.at += 1; break; }
+                    Some(b',') => { self.at += 1; token = self.token(); }
+                    _ => return Err(self.error(rt)),
+                }
             }
-            self.expect(rt, "]")?;
             if let Some(list) = spilled { Ok(list.value(rt)) } else { list::from_slice(rt, &roots[..count]) }
         })
     }
 
     fn object(&mut self, rt: &mut Rt, depth: usize) -> PyResult<Value> {
         self.at += 1;
-        self.skip_space();
-        if self.byte(self.at) == Some(b'}') {
+        let mut token = self.token();
+        if token == Some(b'}') {
             self.at += 1;
             return dict::new(rt);
         }
@@ -772,12 +786,11 @@ impl Parser<'_> {
             let mut count = 0;
             let mut overflow = None;
             loop {
-                self.skip_space();
-                if self.byte(self.at) != Some(b'"') { return Err(self.error(rt)); }
+                if token != Some(b'"') { return Err(self.error(rt)); }
                 let key = self.string(rt, true)?;
                 fields.set(2 * FIELDS, key);
-                self.skip_space();
-                self.expect(rt, ":")?;
+                if self.token() != Some(b':') { return Err(self.error(rt)); }
+                self.at += 1;
                 let item = self.value(rt, depth + 1)?;
                 fields.set(2 * FIELDS + 1, item);
                 if overflow.is_none() && count == FIELDS {
@@ -798,11 +811,12 @@ impl Parser<'_> {
                     fields.set(FIELDS + count, item);
                     count += 1;
                 }
-                self.skip_space();
-                if self.byte(self.at) != Some(b',') { break; }
-                self.at += 1;
+                match self.token() {
+                    Some(b'}') => { self.at += 1; break; }
+                    Some(b',') => { self.at += 1; token = self.token(); }
+                    _ => return Err(self.error(rt)),
+                }
             }
-            self.expect(rt, "}")?;
             if let Some(d) = overflow { return Ok(d.value(rt)); }
             let keys = &fields[..count];
             // The key cache hands out one string per spelling, so the key identities name
@@ -890,8 +904,7 @@ fn parse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         let cache = scanner_cache(rt)?;
         let mut parser = Parser { text, narrow: string::narrow_units(&text), at: 0, end: string::len(text), cache };
         let value = parser.value(rt, 0)?;
-        parser.skip_space();
-        if parser.at != string::len(text) { return Err(parser.error(rt)); }
+        if parser.token().is_some() { return Err(parser.error(rt)); }
         Ok(value)
     })?;
     let reviver = arg(args, 1);

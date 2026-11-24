@@ -33,6 +33,56 @@ pub struct Analysis {
     pub start_bytes: Option<[u64; 4]>,
     /// Mandatory literal needle at a known fixed offset (even mid-pattern, for `memmem` skip).
     pub required_literal: Option<RequiredLiteral>,
+    /// Byte-only solver for a capture-free run between single-byte delimiters.
+    pub(crate) delimited: Option<Delimited>,
+}
+
+/// `open B... B{min,} close` where, on a byte subject, B matches every
+/// byte except `close`. Only the very first closing delimiter can end a hit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Delimited {
+    open: u8,
+    close: u8,
+    min: usize,
+}
+
+impl Delimited {
+    fn from_expr(expr: &Expr) -> Option<Self> {
+        let Expr::Concat(parts) = expr else { return None };
+        let [Expr::Atom(open), body @ .., Expr::RepeatAtom { atom, min, max: u32::MAX, .. }, Expr::Atom(close)] =
+            parts.as_slice() else { return None };
+        let open = u8::try_from(open.single_char(255)?).ok()?;
+        let close = u8::try_from(close.single_char(255)?).ok()?;
+        let mut mask = [u64::MAX; 4];
+        mask[usize::from(close >> 6)] &= !(1u64 << (close & 63));
+        if atom.byte_mask() != mask || !body.iter().all(|part| matches!(part, Expr::Atom(a) if a.byte_mask() == mask)) {
+            return None;
+        }
+        Some(Self { open, close, min: body.len().checked_add(*min as usize)? })
+    }
+
+    pub(crate) fn visit(self, bytes: &[u8], sticky: bool, mut visit: impl FnMut(usize, usize)) {
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] != self.open {
+                if sticky { break; }
+                let Some(next) = memchr::memchr(self.open, &bytes[at + 1..]) else { break };
+                at += next + 1;
+            }
+            let Some(len) = memchr::memchr(self.close, &bytes[at + 1..]) else { break };
+            let end = at + 1 + len;
+            if len >= self.min {
+                visit(at, end + 1);
+                at = end + 1;
+            } else if sticky {
+                break;
+            } else {
+                // Later openers in the same short run leave an even shorter
+                // body. When the delimiters coincide, retry this closer as an opener.
+                at = end + usize::from(self.open != self.close);
+            }
+        }
+    }
 }
 
 /// A mandatory literal substring at a fixed offset from the start of a match.
@@ -114,6 +164,8 @@ pub struct NibbleSieve {
     tests: [SieveTest; 4],
     /// Number of active tests (`1..=4`).
     count: usize,
+    /// All test offsets lie in `0..width`, fixed at construction.
+    width: usize,
 }
 
 /// One offset test of a [`NibbleSieve`].
@@ -166,6 +218,7 @@ impl NibbleSieve {
                 high: [0; 16],
             }; SIEVE_MAX_TESTS],
             count: 0,
+            width,
         };
         let mut tuples = [1u64; 64];
         while sieve.count < SIEVE_MAX_TESTS.min(width) {
@@ -212,36 +265,48 @@ impl NibbleSieve {
         &self,
         haystack: &[u8],
         at: &mut usize,
-        width: usize,
     ) -> Option<core::ops::Range<usize>> {
-        // SAFETY: `NibbleSieve::build` verified the required SIMD target feature at runtime.
-        unsafe { self.advance(haystack, at, width) }
+        // Dispatch on the fixed number of tests once per scan, not once per block.
+        // SAFETY: `build` verified the target feature and initialized count tests.
+        unsafe {
+            match self.count {
+                1 => self.advance::<1>(haystack, at),
+                2 => self.advance::<2>(haystack, at),
+                3 => self.advance::<3>(haystack, at),
+                4 => self.advance::<4>(haystack, at),
+                _ => unreachable!("invalid sieve test count"),
+            }
+        }
     }
 
     #[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3"))]
     #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-    unsafe fn advance(
+    unsafe fn advance<const N: usize>(
         &self,
         haystack: &[u8],
         at: &mut usize,
-        width: usize,
     ) -> Option<core::ops::Range<usize>> {
-        while let Some(span) = haystack.get(*at..*at + SIEVE_BLOCK + width - 1) {
-            let found = self.candidates(span);
-            let block = *at;
-            *at += SIEVE_BLOCK;
+        let last_block = haystack.len().checked_sub(SIEVE_BLOCK + self.width - 1)?;
+        let mut block = *at;
+        while block <= last_block {
+            // SAFETY: each test loads 16 bytes at an offset < width, and the
+            // checked block end covers all those reads. `build` bounded width by 64.
+            let found = unsafe { self.candidates::<N>(haystack.as_ptr().add(block)) };
             if found != 0 {
+                *at = block + SIEVE_BLOCK;
                 let first = (found.trailing_zeros() / SIEVE_BITS) as usize;
                 let last = (found.ilog2() / SIEVE_BITS) as usize;
-                return Some(block + first..block + last + width);
+                return Some(block + first..block + last + self.width);
             }
+            block += SIEVE_BLOCK;
         }
+        *at = block;
         None
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "ssse3")]
-    fn candidates(&self, span: &[u8]) -> u64 {
+    unsafe fn candidates<const N: usize>(&self, block: *const u8) -> u64 {
         use core::arch::x86_64::{
             _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
             _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16,
@@ -250,8 +315,9 @@ impl NibbleSieve {
         let load = |block: &[u8; 16]| unsafe { _mm_loadu_si128(block.as_ptr().cast()) };
         let nibble = _mm_set1_epi8(0x0f);
         let mut live = _mm_set1_epi8(-1);
-        for test in &self.tests[..self.count] {
-            let bytes = load(span[test.offset..].first_chunk().expect("16-byte block"));
+        for test in &self.tests[..N] {
+            // SAFETY: advance bounds the entire block plus all tested offsets.
+            let bytes = unsafe { _mm_loadu_si128(block.add(test.offset).cast()) };
             let low = _mm_shuffle_epi8(load(&test.low), _mm_and_si128(bytes, nibble));
             let high = _mm_shuffle_epi8(
                 load(&test.high),
@@ -265,7 +331,7 @@ impl NibbleSieve {
 
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
-    fn candidates(&self, span: &[u8]) -> u64 {
+    unsafe fn candidates<const N: usize>(&self, block: *const u8) -> u64 {
         use core::arch::aarch64::{
             vandq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vqtbl1q_u8, vreinterpret_u64_u8,
             vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8, vtstq_u8,
@@ -273,8 +339,9 @@ impl NibbleSieve {
         // SAFETY: caller passes at least 16 bytes at every test offset.
         let load = |block: &[u8; 16]| unsafe { vld1q_u8(block.as_ptr()) };
         let mut live = vdupq_n_u8(u8::MAX);
-        for test in &self.tests[..self.count] {
-            let bytes = load(span[test.offset..].first_chunk().expect("16-byte block"));
+        for test in &self.tests[..N] {
+            // SAFETY: advance bounds the entire block plus all tested offsets.
+            let bytes = unsafe { vld1q_u8(block.add(test.offset)) };
             let low = vqtbl1q_u8(load(&test.low), vandq_u8(bytes, vdupq_n_u8(0x0f)));
             let high = vqtbl1q_u8(load(&test.high), vshrq_n_u8::<4>(bytes));
             live = vandq_u8(live, vandq_u8(low, high));
@@ -285,7 +352,7 @@ impl NibbleSieve {
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    fn candidates(&self, _span: &[u8]) -> u64 {
+    unsafe fn candidates<const N: usize>(&self, _block: *const u8) -> u64 {
         unreachable!("sieve is not constructed without SIMD support")
     }
 }
@@ -410,7 +477,7 @@ impl Prefilter {
                 };
                 let mut block = 0;
                 if let Some(sieve) = sieve {
-                    while let Some(span) = sieve.next_span(bytes, &mut block, *width) {
+                    while let Some(span) = sieve.next_span(bytes, &mut block) {
                         confirm(span, &mut next);
                     }
                 }
@@ -451,7 +518,7 @@ fn scan_byteset(window: &[u8], mask: &[u64; 4], sieve: Option<&NibbleSieve>) -> 
             return Some(pos);
         }
         let mut at = done;
-        while let Some(span) = sieve.next_span(window, &mut at, 1) {
+        while let Some(span) = sieve.next_span(window, &mut at) {
             if let Some(pos) = window[span.clone()]
                 .iter()
                 .position(|&b| (mask[(b >> 6) as usize] >> (b & 63)) & 1 != 0)
@@ -507,7 +574,7 @@ fn scan_teddy(
             return Some(pos + 1 - width);
         }
         let mut at = (done + 1).saturating_sub(width);
-        while let Some(span) = sieve.next_span(window, &mut at, width) {
+        while let Some(span) = sieve.next_span(window, &mut at) {
             if done < span.start {
                 done = span.start;
                 active = 0;
@@ -562,6 +629,7 @@ pub fn analyze(hir: &Hir) -> Analysis {
         prefilter,
         start_bytes,
         required_literal,
+        delimited: if hir.captures == 0 { Delimited::from_expr(&hir.root) } else { None },
     }
 }
 

@@ -279,19 +279,21 @@ fn is_url(rt: &mut Rt, value: Value) -> PyResult<bool> {
 }
 
 /// `urlToHttpOptions(new URL(input))`, built directly for a URL already in its canonical
-/// `http://host:port/path` form.
-fn url_options(rt: &mut Rt, input: Value) -> PyResult<Value> {
+/// `http://host:port/path` form. The flag is true only for an unexposed
+/// null-prototype dictionary allocated by this function.
+fn url_options(rt: &mut Rt, input: Value) -> PyResult<(Value, bool)> {
     let text = Gc::<Str>::exact(input).expect("a string");
     let parts = string::narrow_units(&text).and_then(super::parse::simple_http_url_parts);
     let Some((host_end, path_start, port)) = parts else {
-        return super::helper(rt, "urlOptions", &[input]);
+        return super::helper(rt, "urlOptions", &[input]).map(|object| (object, false));
     };
+    let private = !rt.heap().alloc_observed();
     let options = super::super::new_null_object(rt)?;
-    let protocol = new_str(rt, "http:")?;
+    let protocol = crate::js_runtime::name(rt, "http:")?;
     put(rt, options, &PROTOCOL, protocol)?;
     let hostname = string::substring(rt, text, 7, host_end)?;
     put(rt, options, &HOSTNAME, hostname)?;
-    let empty = new_str(rt, "")?;
+    let empty = rt.shared().consts.empty_str;
     put(rt, options, &HASH, empty)?;
     put(rt, options, &SEARCH, empty)?;
     let pathname = string::substring(rt, text, path_start, string::len(text))?;
@@ -299,15 +301,16 @@ fn url_options(rt: &mut Rt, input: Value) -> PyResult<Value> {
     put(rt, options, &PATH, pathname)?;
     put(rt, options, &HREF, input)?;
     put(rt, options, &PORT, int_value(i64::from(port)))?;
-    Ok(options)
+    Ok((options, private))
 }
 
 /// Node's `ClientRequest(input, options, cb)` on `this`.
 fn init(rt: &mut Rt, this: Value, input: Value, options: Value, callback: Value) -> PyResult<()> {
     super::outgoing::init(rt, this, Value::UNDEFINED)?;
     let (mut input, mut options, mut callback) = (input, options, callback);
+    let mut private = false;
     if input.is_str() {
-        input = url_options(rt, input)?;
+        (input, private) = url_options(rt, input)?;
     } else if is_url(rt, input)? {
         input = super::helper(rt, "urlToHttpOptions", &[input])?;
     } else {
@@ -319,8 +322,14 @@ fn init(rt: &mut Rt, this: Value, input: Value, options: Value, callback: Value)
         callback = options;
         options = if js_truthy(input) { input } else { super::super::new_object(rt)? };
     } else {
-        let merged = super::super::new_null_object(rt)?;
-        super::spread(rt, merged, input)?;
+        // A canonical URL was just decoded into a private null-prototype
+        // object. No user has seen it: add the option fields in spread order.
+        let merged = if private { input } else {
+            private = !rt.heap().alloc_observed();
+            let merged = super::super::new_null_object(rt)?;
+            super::spread(rt, merged, input)?;
+            merged
+        };
         super::spread(rt, merged, options)?;
         options = merged;
     }
@@ -365,8 +374,13 @@ fn init(rt: &mut Rt, this: Value, input: Value, options: Value, callback: Value)
     if !js_truthy(default_port) && js_truthy(agent) {
         default_port = prop(rt, agent, &DEFAULT_PORT)?;
     }
-    let without_signal = super::super::new_null_object(rt)?;
-    super::spread(rt, without_signal, options)?;
+    // From here only port, host and signal are changed, each after its final
+    // read. Never mutate a caller's options or the result of a user-visible helper.
+    let without_signal = if private { options } else {
+        let copy = super::super::new_null_object(rt)?;
+        super::spread(rt, copy, options)?;
+        copy
+    };
     let mut port = prop(rt, options, &PORT)?;
     if !js_truthy(port) {
         port = if js_truthy(default_port) { default_port } else { int_value(80) };

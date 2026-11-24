@@ -301,6 +301,10 @@ impl CompiledRegex {
     /// match advances one byte; an anchored (sticky) search stops at the first miss.
     /// Capture registers remain private, so native execution can reuse them across matches.
     pub fn for_each_latin1_span(&self, bytes: &[u8], sticky: bool, mut visit: impl FnMut(usize, usize)) {
+        if let Some(delimited) = self.analysis.delimited {
+            delimited.visit(bytes, sticky, visit);
+            return;
+        }
         let end = bytes.len();
         let input = Input::Latin1(bytes);
         let opts = MatchOptions { anchored: sticky, ..MatchOptions::default() };

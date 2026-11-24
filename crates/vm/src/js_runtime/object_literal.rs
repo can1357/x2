@@ -134,10 +134,13 @@ fn spread(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(object)
 }
 
-fn spread_dict(rt: &mut Rt, target: Gc<Dict>, source: Value, storage: Gc<Dict>) -> PyResult<()> {
+pub(super) fn spread_dict(rt: &mut Rt, target: Gc<Dict>, source: Value, storage: Gc<Dict>) -> PyResult<()> {
     // Ordinary string-keyed dictionaries without descriptors have neither a callback, a
     // hidden key, nor a reordering step.
-    if dict::metadata(storage).is_none() {
+    if dict::metadata(storage).is_none() && dict::metadata(target).is_none()
+        && dict::has_only_exact_str_keys(&target) && dict::watchers(target) == 0
+        && !rt.heap().alloc_observed() && storage != target
+    {
         let mut cursor = 0;
         let mut next = dict::next_item(storage, &mut cursor);
         while let Some((key, value)) = next {

@@ -298,11 +298,13 @@ pub struct Rt {
 pub(crate) struct SharedRt(NonNull<RtShared>);
 
 impl SharedRt {
+    #[inline]
     pub(crate) const fn get(&self) -> &RtShared {
         // SAFETY: the embedding holds the interpreter GIL and keeps the shared state live.
         unsafe { self.0.as_ref() }
     }
 
+    #[inline]
     pub(crate) const fn get_mut(&mut self) -> &mut RtShared {
         // SAFETY: as above; the shared borrow may not cross a GIL release.
         unsafe { self.0.as_mut() }

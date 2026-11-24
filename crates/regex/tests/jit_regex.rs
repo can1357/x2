@@ -88,7 +88,8 @@ fn bulk_byte_spans_match_interpreter_at_block_edges() {
     // progression rather than an exact filter.
     let haystack = b"aaaaaaaaaaaaaaabbbaaaaaaaaabbaaaaaaaaaaaabbabacaba\xffbbb";
     for pattern in ["a", "[ab]", "[abc]", "[a-f]", "aaa", "aba|baa", "a[ab]a|ba[ab]",
-                    "(a+)|(bb)", "a*?", "^a+b", "z"] {
+                    "(a+)|(bb)", "a*?", "^a+b", "z", "a[^b]*b", "a[^a][^a]*a",
+                    "b[^a]{2,}?a", "b[^ab]*a", "a[^b]{1,2}b"] {
         let re = compile_with_dialect(pattern, Dialect::JavaScript);
         for end in [0, 1, 15, 16, 17, 31, 32, 33, haystack.len()] {
             for sticky in [false, true] {

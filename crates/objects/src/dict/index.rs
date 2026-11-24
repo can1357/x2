@@ -93,6 +93,7 @@ pub(super) unsafe fn fill<U: Unit>(
 }
 
 /// Selects the smallest bucket-index width for a power-of-two slot count.
+#[inline]
 pub(super) const fn width(slots: usize) -> usize {
     if slots <= 256 {
         1

@@ -76,6 +76,10 @@ function.
      each hit still reads the receiver's own slot, pair or dict and checks
      `Object.prototype` for a key found nowhere. Plain objects and arrays read their own
      entries and their prototypes' data properties directly.
+   - `ClientRequest` normalizes a private null-prototype options object before handing
+     it to the agent. A caller's object is spread, not changed. The native canonical URL
+     parser may supply that private object directly; accessors on options still run once,
+     in property order.
    - Open classes declare the own properties their initializers create, symbol-keyed ones
      as `"[description]"`, so instances keep them inline instead of materializing a dict.
 5. **Modules.** `node:events`, `node:stream`, `node:net` and `node:http` remain thin TS

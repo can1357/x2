@@ -93,6 +93,8 @@ struct Entry {
     /// The receiver the entry was made for: the class's instances, its prototype view, or
     /// the class itself (all three share the version).
     receiver: Receiver,
+    /// The guarded class uses ordinary Instance storage without a native expando.
+    ordinary: bool,
 }
 
 /// What an entry's receiver is to the class whose version keys it.
@@ -112,6 +114,7 @@ impl Entry {
         value: Value::UNDEFINED,
         store: false,
         receiver: Receiver::Instance,
+        ordinary: false,
     };
 
     const fn generic(key: Value, version: u32) -> Self {
@@ -274,8 +277,8 @@ fn instance_dict(rt: &Rt, ty: Gc<Type>, obj: Value) -> Option<Gc<Dict>> {
 /// `Err(())` when that cannot be told.
 #[inline(always)]
 fn entry_of(rt: &mut Rt, map: Gc<Dict>, key: Value) -> Result<Option<Value>, ()> {
-    if let Some(found) = dict::lookup_fast(rt, map, key) {
-        return Ok(found);
+    if !key.is_obj() {
+        return dict::lookup_fast(rt, map, key).ok_or(());
     }
     if !symbols::is_symbol_value(key) {
         return Err(());
@@ -299,7 +302,7 @@ fn object_prototype_lacks(rt: &mut Rt, key: Value) -> bool {
 /// Looks `obj[key]` up through `entry`, made for `obj`'s class and `key`.
 #[inline(always)]
 fn lookup(rt: &mut Rt, ty: Gc<Type>, entry: &Entry, obj: Value, call: bool) -> Hit {
-    if typed_array::is_buffer_family(obj) || native_expando_storage(rt, obj).is_some() {
+    if !entry.ordinary && (typed_array::is_buffer_family(obj) || native_expando_storage(rt, obj).is_some()) {
         return Hit::Slow;
     }
     match entry.kind {
@@ -521,10 +524,6 @@ pub(super) fn method(rt: &mut Rt, obj: Value, key: Value) -> PyResult<(Value, bo
 
 /// `obj[key] = value`.
 pub(super) fn set(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<()> {
-    if typed_array::is_buffer_family(obj) || native_expando_receiver(rt, obj) {
-        // Even a pristine receiver must apply JS setter/integrity semantics.
-        return set_prop(rt, obj, key, value);
-    }
     if let Some(map) = plain_object(rt, obj, key) {
         // An own entry is writable data; a new one goes in when nothing inherited intercepts.
         return match entry_of(rt, map, key) {
@@ -540,6 +539,9 @@ pub(super) fn set(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult
         let ways = ways(payload(&held), key, version, Receiver::Instance);
         let entry = match matching(ways, key, version, Receiver::Instance) {
             Some(way) => way.get(),
+            None if typed_array::is_buffer_family(obj) || native_expando_receiver(rt, obj) => {
+                return set_prop(rt, obj, key, value);
+            }
             None => {
                 let entry = probe(rt, obj, key, version);
                 insert(rt, held, ways, None, entry);
@@ -556,7 +558,9 @@ pub(super) fn set(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult
 /// Stores an own property through `entry`; `false` (nothing stored) leaves it to the protocol.
 #[inline(always)]
 fn store(rt: &mut Rt, ty: Gc<Type>, entry: &Entry, obj: Value, value: Value) -> PyResult<bool> {
-    if !entry.store || entry.receiver != Receiver::Instance {
+    if !entry.store || entry.receiver != Receiver::Instance
+        || !entry.ordinary && (typed_array::is_buffer_family(obj) || native_expando_receiver(rt, obj))
+    {
         return Ok(false);
     }
     if matches!(entry.kind, Kind::Getter | Kind::Descriptor) {
@@ -667,6 +671,10 @@ fn probe(rt: &mut Rt, obj: Value, key: Value, version: u32) -> Entry {
     if !cacheable(rt, obj, ty) {
         return native_probe(rt, obj, ty, key, version);
     }
+    // `cacheable` proves Instance-family storage; typed arrays and raw
+    // generators have other families. Native expando enrollment is fixed
+    // before instances exist. The class version pins this proof across hits.
+    let generic = Entry { ordinary: !ty.js_native_expando.get(), ..generic };
     let store = !ty.has_flags(TypeFlags::CUSTOM_SETATTR);
     let Some(name) = Gc::<Str>::exact(key) else {
         if !symbols::is_symbol(rt, key) || control::is_iterator_key(rt, key) {

@@ -75,7 +75,10 @@ server.listen(0, "127.0.0.1", async () => {
 	await request({ path: "/unicode" });
 	await request({ path: "/nowhere?x=1&y=2" });
 	await new Promise(resolve => {
-		http.get(`http://127.0.0.1:${server.address().port}/length`, res => {
+		let reads = 0;
+		const options = Object.freeze({ get path() { reads++; return "/length"; } });
+		http.get(`http://127.0.0.1:${server.address().port}/overridden`, options, res => {
+			if (reads !== 1 || "port" in options || "host" in options) throw Error("request options leaked");
 			res.resume();
 			res.on("end", () => {
 				console.log("get", res.statusCode, res.complete, typeof res.rawHeaders.length);

@@ -604,6 +604,7 @@ impl Dict {
         self.mode.set(mode | u8::from(general));
     }
 
+    #[inline]
     const fn entry_words(&self) -> usize {
         if self.inline() {
             1
@@ -1119,6 +1120,7 @@ struct Probe {
 }
 
 impl Probe {
+    #[inline]
     const fn new(hash: i64, slots: usize) -> Self {
         Self {
             slot: hash as usize & (slots - 1),
@@ -1127,6 +1129,7 @@ impl Probe {
         }
     }
 
+    #[inline]
     const fn advance(&mut self) {
         self.perturb >>= 5;
         self.slot = self
