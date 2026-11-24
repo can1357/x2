@@ -313,9 +313,9 @@ impl Fixture {
                     let (assembled, stubs) =
                         arm64::assemble_into(&mut ir, reservation.buffer(), origin, id, input)
                             .map_err(|error: AsmError| Abort(error.reason()))?;
-                    let stubs = assembled.start + stubs;
+                    let stubs = assembled.code_start + stubs;
                     let start = if fast.is_empty() {
-                        assembled.start
+                        assembled.code_start
                     } else {
                         counters = engine.exit_counters(id, assembled.snapshots.len());
                         let barrier = jit::helpers::table()
@@ -325,7 +325,7 @@ impl Fixture {
                         arm64::fast_exits(
                             reservation.buffer(),
                             origin,
-                            assembled.start,
+                            assembled.code_start,
                             stubs,
                             &assembled.snapshots,
                             fast,
@@ -951,7 +951,7 @@ fn the_assembled_ir_records_registers_and_spill_slots() {
         jit::ir::dump::dump(&ir)
     );
     // The stub block: stub 0 is `bl common`, two words after the trace id.
-    let at = assembled.start + stubs;
+    let at = assembled.code_start + stubs;
     let word = u32::from_le_bytes(buffer[at..at + 4].try_into().expect("word"));
     assert_eq!(word >> 26, 0b10_0101, "bl");
     let trace_id = u32::from_le_bytes(buffer[at - 8..at - 4].try_into().expect("word"));

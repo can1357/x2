@@ -1785,7 +1785,7 @@ fn set_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 
 /// Pin the observed callable as well as any mutable Function code that determines its
 /// receiver convention. This also exposes a constant callee to the call recorder.
-fn guard_method_callee(rec: &mut Recorder, callee: IrRef, observed: Value) -> RecResult<IrRef> {
+pub(super) fn guard_method_callee(rec: &mut Recorder, callee: IrRef, observed: Value) -> RecResult<IrRef> {
     let expected = rec.constant(observed)?;
     guard_identity(rec, callee, expected)?;
     if let Some(function) = Gc::<Function>::exact(observed) {
@@ -1885,11 +1885,10 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         // take the fast prototype path below.
         return generic::callg(rec, insn);
     }
-    if js_runtime::class_method_wrapper(access::runtime(rec), object, text).is_some() {
-        // The wrapper path guards the class version and the wrapped callable.
-        if access::js_load_method(rec, insn, object)? {
-            return Ok(());
-        }
+    if let Some(wrapper) = js_runtime::class_method_wrapper(access::runtime(rec), object, text)
+        && access::js_class_method(rec, insn, wrapper)?
+    {
+        return Ok(());
     }
     let key = Operand::name(name);
     let result = if let Some(proto) = primitive_proto(rec, object) {

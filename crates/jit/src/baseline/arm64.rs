@@ -2538,23 +2538,36 @@ impl Compiler<'_, '_> {
                     self.asm.imm(X6, bits);
                 }
                 Hit::Unshadowed(bits, field) => {
-                    if field > 4000 {
-                        return false;
+                    if field == u32::from(objects::instance::INLINE_DICT_FIELD) {
+                        self.asm.mem(IntMem::Ldrb, X5, X2, HDR_KIND);
+                        self.asm
+                            .put(a::cmp_imm(W, X5, ObjKind::Instance as u32, false));
+                        self.asm.b_cond(Cond::Ne, slow);
+                        // While `limit != 0` (bits 16..24 of `hdr.aux`), no dict exists.
+                        self.asm.mem(IntMem::LdrW, X5, X2, HDR_AUX);
+                        self.asm
+                            .put(a::logical_imm(Logic::And, W, X5, X5, 0x00ff_0000));
+                        self.asm.cbz(false, W, X5, slow);
+                        self.asm.imm(X6, bits);
+                    } else {
+                        if field > 4000 {
+                            return false;
+                        }
+                        self.asm.mem(IntMem::Ldrb, X5, X2, HDR_KIND);
+                        self.asm
+                            .put(a::cmp_imm(W, X5, ObjKind::Instance as u32, false));
+                        self.asm.b_cond(Cond::Ne, slow);
+                        // The trailing fields follow the inline slots (`capacity` of them).
+                        self.asm.mem(IntMem::LdrW, X5, X2, HDR_AUX);
+                        self.asm.put(a::logical_imm(Logic::And, W, X5, X5, 0xff));
+                        self.asm
+                            .put(a::add_shifted(AddSub::Add, X, X7, X2, X5, Shift::Lsl, 3));
+                        self.asm.ldr(X7, X7, INLINE_VALUES + i64::from(field) * 8);
+                        self.asm.imm(X16, UNBOUND);
+                        self.asm.put(a::cmp(X, X7, X16, Shift::Lsl, 0));
+                        self.asm.b_cond(Cond::Ne, slow);
+                        self.asm.imm(X6, bits);
                     }
-                    self.asm.mem(IntMem::Ldrb, X5, X2, HDR_KIND);
-                    self.asm
-                        .put(a::cmp_imm(W, X5, ObjKind::Instance as u32, false));
-                    self.asm.b_cond(Cond::Ne, slow);
-                    // The trailing fields follow the inline slots (`capacity` of them).
-                    self.asm.mem(IntMem::LdrW, X5, X2, HDR_AUX);
-                    self.asm.put(a::logical_imm(Logic::And, W, X5, X5, 0xff));
-                    self.asm
-                        .put(a::add_shifted(AddSub::Add, X, X7, X2, X5, Shift::Lsl, 3));
-                    self.asm.ldr(X7, X7, INLINE_VALUES + i64::from(field) * 8);
-                    self.asm.imm(X16, UNBOUND);
-                    self.asm.put(a::cmp(X, X7, X16, Shift::Lsl, 0));
-                    self.asm.b_cond(Cond::Ne, slow);
-                    self.asm.imm(X6, bits);
                 }
             }
             if plan != last.saturating_sub(1) {

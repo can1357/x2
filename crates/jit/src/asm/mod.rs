@@ -205,6 +205,9 @@ pub trait Backend: Sized {
     fn defers_snapshot(_cx: &Asm<'_, Self>, _r: IrRef) -> bool {
         false
     }
+    /// True when the backend benefits from pre-interning repeated inline-allocation cursor
+    /// and header constants so the register allocator keeps them across allocations.
+    const HOIST_ALLOC_CONSTS: bool = false;
 }
 
 /// What the assembler needs besides the IR.
@@ -302,8 +305,10 @@ impl DownRecLink {
 /// The result of assembling a trace.
 #[derive(Clone, Debug)]
 pub struct Assembled {
-    /// Buffer offset of the trace's first byte, which is also its entry.
+    /// Buffer offset of the trace's entry.
     pub start: usize,
+    /// First byte of the code, including any out-of-line blocks below the entry.
+    pub code_start: usize,
     /// Buffer offset of the loop's first instruction (`None` without `LOOP`).
     pub loop_start: Option<usize>,
     /// The runtime snapshot of every exit, by exit number.
@@ -318,6 +323,8 @@ pub struct Assembled {
 /// machine code with the IR it came from ([`Input::marks`]).
 #[derive(Clone, Debug, Default)]
 pub struct Marks {
+    /// Buffer offset of the out-of-line allocation paths, if any.
+    pub alloc_cold: Option<usize>,
     /// Buffer offset of the far exit-handler address, if emitted after the code.
     pub handler_literal: Option<usize>,
     /// The code after the last instruction: the loop's back branch or the tail exit or link,
@@ -394,6 +401,30 @@ pub struct Asm<'a, B: Backend> {
     pub(crate) snappos: Vec<usize>,
     /// What [`Assembled::marks`] reports, with [`Input::marks`].
     pub(crate) marks: Option<Marks>,
+    /// Pre-interned `KPTR` refs for size-class cursors shared by multiple inline allocations.
+    pub(crate) alloc_cursors: Vec<(u64, IrRef)>,
+    /// Pre-interned `KI64` refs for second header words shared by multiple inline allocations.
+    pub(crate) alloc_headers: Vec<(u64, IrRef)>,
+}
+
+impl<B: Backend> Asm<'_, B> {
+    /// Pre-interned `KPTR` ref for a shared inline-allocation cursor, if hoisted.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn alloc_cursor_ref(&self, cursor: u64) -> Option<IrRef> {
+        self.alloc_cursors
+            .iter()
+            .find_map(|&(addr, r)| (addr == cursor).then_some(r))
+    }
+
+    /// Pre-interned `KI64` ref for a shared inline-allocation header word, if hoisted.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn alloc_header_ref(&self, header: u64) -> Option<IrRef> {
+        self.alloc_headers
+            .iter()
+            .find_map(|&(word, r)| (word == header).then_some(r))
+    }
 }
 
 /// True when `ins` must be assembled even if nothing uses its result.
@@ -496,6 +527,67 @@ fn initialized_js_prefix(ir: &IrBuf, object: IrRef, count: u16) -> u16 {
     prefix
 }
 
+/// Count the initial inline slots of a `NEWOBJ` guaranteed to be overwritten by straight-line
+/// `ISTORE`s before any guard, safepoint, escape, or load of `object`. The collector only
+/// runs at safepoints, so the inline fast path can skip pre-filling those slots with `None`
+/// while the slow refill helper still receives the full `bound` count.
+fn initialized_obj_prefix(ir: &IrBuf, object: IrRef, bound: u16) -> u16 {
+    if bound == 0 || bound > 64 {
+        return 0;
+    }
+    let mut written: u64 = 0;
+    let target_mask = if bound == 64 {
+        u64::MAX
+    } else {
+        (1_u64 << bound) - 1
+    };
+    for at in object.0 + 1..ir.nins().0 {
+        let ins = ir.ins(IrRef(at));
+        let op = ins.op();
+        if ins.t.is_guard()
+            || op.may_collect()
+            || op.is_call_point()
+            || matches!(op, IrOp::LOOP | IrOp::POLL | IrOp::LREV)
+        {
+            break;
+        }
+        match op {
+            IrOp::ISTORE
+                if !(ir.sink_tags && matches!(ins.r(), RID_SINK | RID_SUNK))
+                    && ir.op(ins.ref1()) == IrOp::IREF =>
+            {
+                let iref = ir.ins(ins.ref1());
+                if iref.ref1() == object && iref.op2 < bound {
+                    written |= 1_u64 << iref.op2;
+                    if written == target_mask {
+                        break;
+                    }
+                    continue;
+                }
+                if ins.ref2() == object
+                    || (ir.op(ins.ref2()) == IrOp::BOX && ir.ins(ins.ref2()).ref1() == object)
+                {
+                    break;
+                }
+            }
+            op if op.is_memory_store() => {
+                if ins.ref2() == object
+                    || (ir.op(ins.ref2()) == IrOp::BOX && ir.ins(ins.ref2()).ref1() == object)
+                {
+                    break;
+                }
+            }
+            IrOp::ILOAD if ir.op(ins.ref1()) == IrOp::IREF && ir.ins(ins.ref1()).ref1() == object => {
+                break;
+            }
+            IrOp::FLOAD if ins.ref1() == object => break,
+            IrOp::XLOAD => break,
+            _ => {}
+        }
+    }
+    (!written).trailing_zeros().min(u32::from(bound)) as u16
+}
+
 /// The inline plan of `ins` (jit-ir.md §3.6) when the runtime's allocation data `alloc` is
 /// known and the object fits a small size class: a `NEWTUPLE` of 1 or more items (length,
 /// `None` items), a `NEWCOMPACTDICT` with a prepared literal template and inline values,
@@ -589,7 +681,12 @@ pub(crate) fn inline_alloc_plan(
             if usize::from(bound) > layout.capacity {
                 return None;
             }
-            payload[0] = PayloadRun::words(abi::GcHeader::SIZE, bound, none);
+            let prefix = initialized_obj_prefix(ir, r, bound);
+            payload[0] = PayloadRun::words(
+                abi::GcHeader::SIZE + 8 * usize::from(prefix),
+                bound - prefix,
+                none,
+            );
             payload[1] = PayloadRun::words(
                 layout.fields_offset,
                 u16::try_from(layout.fields).ok()?,
@@ -649,6 +746,46 @@ pub fn assemble<B: Backend>(
         ir.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0)
             .map_err(|_| AsmError::BadIr("trace too long"))?;
     }
+    let mut alloc_cursors: Vec<(u64, IrRef)> = Vec::new();
+    let mut alloc_headers: Vec<(u64, IrRef)> = Vec::new();
+    if B::HOIST_ALLOC_CONSTS && input.alloc.is_some() {
+        let mut cursor_counts: Vec<(u64, u32)> = Vec::new();
+        let mut header_counts: Vec<(u64, u32)> = Vec::new();
+        let sink = ir.sink_tags;
+        for r in ir.inst_refs() {
+            let ins = ir.ins(r);
+            if sink && matches!(ins.r(), RID_SINK | RID_SUNK) {
+                continue;
+            }
+            if let Some(plan) = inline_alloc_plan(input.alloc, ir, r) {
+                if let Some((_, count)) = cursor_counts.iter_mut().find(|(k, _)| *k == plan.cursor) {
+                    *count += 1;
+                } else {
+                    cursor_counts.push((plan.cursor, 1));
+                }
+                let hdr1 = plan.header[1];
+                if let Some((_, count)) = header_counts.iter_mut().find(|(k, _)| *k == hdr1) {
+                    *count += 1;
+                } else {
+                    header_counts.push((hdr1, 1));
+                }
+            }
+        }
+        for (cursor, count) in cursor_counts {
+            if count >= 2
+                && let Ok(kref) = ir.kptr(cursor)
+            {
+                alloc_cursors.push((cursor, kref));
+            }
+        }
+        for (hdr1, count) in header_counts {
+            if count >= 2
+                && let Ok(kref) = ir.ki64(hdr1 as i64)
+            {
+                alloc_headers.push((hdr1, kref));
+            }
+        }
+    }
     let orignins = ir.nins();
     ir.assembled = true;
     let nsnap = ir.snaps().len();
@@ -690,6 +827,8 @@ pub fn assemble<B: Backend>(
         mcloop: None,
         snappos: vec![0; nsnap],
         marks: input.marks.then(Marks::default),
+        alloc_cursors,
+        alloc_headers,
     };
     cx.run(nsnap as u32)?;
     let start = cx.be.pos();
@@ -714,6 +853,7 @@ pub fn assemble<B: Backend>(
     Ok((
         Assembled {
             start,
+            code_start: start,
             loop_start,
             snapshots,
             roots,
@@ -1024,8 +1164,16 @@ impl<B: Backend> Asm<'_, B> {
     /// slot is live when a ref defined before this point owns it; the others hold values of
     /// later instructions (an earlier iteration's) or nothing of this run.
     pub fn clear_dead_roots(&mut self) {
+        let (regs, slots) = self.dead_roots();
+        if !regs.is_empty() || !slots.is_empty() {
+            B::clear_roots(self, regs, &slots);
+        }
+    }
+
+    /// Reserves the dead-root clears at this instruction for an out-of-line call.
+    pub(crate) fn dead_roots(&mut self) -> (RegSet, Vec<u8>) {
         if no_clear() {
-            return;
+            return (RegSet::EMPTY, Vec::new());
         }
         // Inside the loop body a register free here may still be given (later in the backward
         // pass) to a value defined before `LOOP` whose uses in the body all precede this call:
@@ -1057,9 +1205,7 @@ impl<B: Backend> Asm<'_, B> {
         }
         self.cleared_spills
             .extend(slots.iter().map(|&slot| (slot, here)));
-        if !regs.is_empty() || !slots.is_empty() {
-            B::clear_roots(self, regs, &slots);
-        }
+        (regs, slots)
     }
 
     /// Clears, right after a side trace's head (emitted before it), the spill slots its

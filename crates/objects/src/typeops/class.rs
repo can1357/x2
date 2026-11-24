@@ -134,14 +134,28 @@ pub fn new_class(
     let ty = rt.alloc_type(metatype)?;
     let base_layout = base.layout();
     let member_count = plan.members.map_or(0, list::len);
-    let fields = usize::from(base_layout.fields) + member_count + usize::from(plan.add_dict);
-    let Ok(fields) = u16::try_from(fields) else {
-        return Err(rt.raise(Exc::OverflowError, "too many __slots__"));
-    };
     let mut layout = base_layout;
-    layout.fields = fields;
-    if plan.add_dict {
+    let first_member;
+    if crate::instance::has_inline_dict(base_layout) && member_count > 0 {
+        // A subclass declaring `__slots__` switches back to a trailing `__dict__` so every
+        // class with `INLINE_DICT_FIELD` keeps zero physical trailing fields.
+        let fields = member_count + 1;
+        let Ok(fields) = u16::try_from(fields) else {
+            return Err(rt.raise(Exc::OverflowError, "too many __slots__"));
+        };
+        layout.fields = fields;
         layout.dict_field = fields - 1;
+        first_member = 0;
+    } else {
+        let fields = usize::from(base_layout.fields) + member_count + usize::from(plan.add_dict);
+        let Ok(fields) = u16::try_from(fields) else {
+            return Err(rt.raise(Exc::OverflowError, "too many __slots__"));
+        };
+        layout.fields = fields;
+        if plan.add_dict {
+            layout.dict_field = fields - 1;
+        }
+        first_member = usize::from(base_layout.fields);
     }
     ty.layout.set(layout);
     let mut flags = TypeFlags::HEAP_TYPE.union(TypeFlags::BASE_TYPE);
@@ -165,7 +179,7 @@ pub fn new_class(
     ty.bases.set(rt, ty, bases.value(rt));
     ty.dict.set(rt, ty, ns.value(rt));
 
-    set_attributes(rt, ty, name, &plan, usize::from(base_layout.fields))?;
+    set_attributes(rt, ty, name, &plan, first_member)?;
     finish_ready(rt, ty)?;
     let capacity = if has_inline_values(rt, ty) {
         UNDECIDED_CAPACITY
@@ -630,6 +644,16 @@ pub fn decide_inline_capacity(rt: &Rt, ty: Gc<Type>) -> u16 {
     } else {
         (count + 2 * computed).min(MAX_JS_INLINE_VALUES)
     } as u16;
+    let mut layout = ty.layout();
+    if !ty.js_prototype.get().is_unbound()
+        && layout.kind == Some(ObjKind::Instance)
+        && layout.fields == 1
+        && layout.dict_field == 0
+        && capacity >= 1
+    {
+        layout.dict_field = crate::instance::INLINE_DICT_FIELD;
+        ty.layout.set(layout);
+    }
     ty.inline_capacity.set(capacity);
     capacity
 }

@@ -730,11 +730,11 @@ fn assemble(
             .map(|(exitno, _)| exitno as u32)
             .collect()
     };
-    let stubs = assembled.start + exit_stubs;
+    let stubs = assembled.code_start + exit_stubs;
     let start = if fast.is_empty() {
         // (A trace id reused after a failed assembly keeps no blocks of the earlier attempt.)
         engine.note_fast_tails(trace_id, Vec::new());
-        assembled.start
+        assembled.code_start
     } else {
         // The counters live in the engine (not the machine-code area); the engine allows this
         // call during assembly.
@@ -748,7 +748,7 @@ fn assemble(
         let start = fast_exits(
             reservation.buffer(),
             origin,
-            assembled.start,
+            assembled.code_start,
             stubs,
             &assembled.snapshots,
             &fast,

@@ -1178,16 +1178,15 @@ pub fn forward_load(
             let Some(shape) = buf.allocation_shape(buf.ins(obj).ref1()) else {
                 return Ok(None);
             };
-            let k = buf.k32(IrType::U16, u32::from(shape))?;
+            let k = buf.k32(IrType::U16, shape)?;
             adapt(buf, ins, value_memory, k)
         }
         Loc::Field { obj, field: Field::HdrAux } if obj == floor && buf.op(obj) == IrOp::NEWOBJ => {
             let new = buf.ins(obj);
-            let Some(capacity) = buf.allocation_shape(new.ref1()) else {
+            let Some(aux) = buf.allocation_shape(new.ref1()) else {
                 return Ok(None);
             };
-            let aux = objects::instance::aux_word(u32::from(capacity), u32::from(new.op2));
-            let aux = buf.k32(IrType::U32, aux)?;
+            let aux = buf.k32(IrType::U32, objects::instance::aux_with_used(aux, u32::from(new.op2)))?;
             adapt(buf, ins, value_memory, aux)
         }
         // NEWLIST publishes every initial slot. A density guard on a still-fresh list
@@ -1405,6 +1404,14 @@ pub fn eliminate_store(
     let Some(loc) = store_loc(buf, ins) else {
         return Ok(StoreAction::Emit);
     };
+    if let Loc::Field {
+        obj,
+        field: Field::HdrAux,
+    } = loc
+        && coalesce_newobj_aux(buf, obj, ins.ref2())
+    {
+        return Ok(StoreAction::Drop);
+    }
     let value = ins.op2;
     // A helper with confined stores leaves memory outside that region as the earlier
     // store wrote it (a generator's resume state across a `dict_set`).
@@ -1447,6 +1454,87 @@ pub fn eliminate_store(
         }
     }
     Ok(StoreAction::Emit)
+}
+
+/// Folds a straight-line `FSTORE (FREF newobj, Field::HdrAux), K32(aux(new_used))` into
+/// `NEWOBJ`'s initial `op2` count when no intervening guard, call, collection, or load can
+/// observe `obj`'s old `hdr.aux` or inline slots, and every newly bound slot `[old_used..new_used)`
+/// has already been stored.
+fn coalesce_newobj_aux(buf: &mut IrBuf, obj: IrRef, val: IrRef) -> bool {
+    if obj.is_const() || buf.op(obj) != IrOp::NEWOBJ || buf.op(val) != IrOp::K32 {
+        return false;
+    }
+    let new_ins = buf.ins(obj);
+    let Some(base_aux) = buf.allocation_shape(new_ins.ref1()) else {
+        return false;
+    };
+    let capacity = base_aux & 0xff;
+    let stored = buf.payload(val) as u32;
+    let new_used = (stored >> 8) & 0xff;
+    let old_used = u32::from(new_ins.op2);
+    if new_used <= old_used
+        || new_used > capacity
+        || new_used > 64
+        || stored != objects::instance::aux_with_used(base_aux, new_used)
+    {
+        return false;
+    }
+    let mut stored_mask: u64 = 0;
+    let mut r = IrRef(obj.0 + 1);
+    while r < buf.nins() {
+        let other = buf.ins(r);
+        let op = other.op();
+        if other.t.is_guard()
+            || op.may_collect()
+            || op.is_call_point()
+            || matches!(op, IrOp::LOOP | IrOp::POLL | IrOp::LREV)
+        {
+            return false;
+        }
+        if let Some(read) = load_loc(buf, other) {
+            match read {
+                Loc::Field {
+                    obj: target,
+                    field: Field::HdrAux,
+                }
+                | Loc::Inline { obj: target, .. }
+                    if obj_alias(buf, target, obj) != Alias::No =>
+                {
+                    return false;
+                }
+                Loc::Raw { .. } => return false,
+                _ => {}
+            }
+        }
+        if op == IrOp::ISTORE
+            && let Some(Loc::Inline {
+                obj: target, index, ..
+            }) = store_loc(buf, other)
+            && target == obj
+            && u32::from(index) < new_used
+        {
+            stored_mask |= 1_u64 << index;
+        } else if op == IrOp::FSTORE
+            && let Some(Loc::Field {
+                obj: target,
+                field: Field::HdrAux,
+            }) = store_loc(buf, other)
+            && obj_alias(buf, target, obj) != Alias::No
+        {
+            return false;
+        }
+        r = IrRef(r.0 + 1);
+    }
+    for slot in old_used..new_used {
+        if stored_mask & (1_u64 << slot) == 0 {
+            return false;
+        }
+    }
+    if let Some(slot) = buf.ins_mut(obj) {
+        slot.op2 = new_used as u16;
+        return true;
+    }
+    false
 }
 
 /// Whether nothing after the store at `store` can observe the memory at `loc` it wrote: no

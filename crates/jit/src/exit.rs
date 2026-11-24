@@ -967,7 +967,7 @@ unsafe fn replay(
             // Past the inline values, trailing word `slot` is a field (an `enumerate`'s source
             // and count, a `__slots__` member).
             match u32::from(slot).checked_sub(u32::from(instance::capacity(rt, ty))) {
-                Some(field) if field < u32::from(ty.layout().fields) => {
+                Some(field) if field < instance::trailing_fields(ty.layout()) as u32 => {
                     instance::set_field(rt, object, field, value);
                     true
                 }

@@ -254,7 +254,7 @@ fn new_asend(
     }
     let class_ref = rec.kobj(class.value(rt))?;
     let asend = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
-    rec.ir().note_allocation_shape(class_ref, objects::instance::capacity(rt, class));
+    super::access::note_instance_shape(rec, class, class_ref);
     let fields = vm::coro::fresh_asend_fields(object.value(), abi::Value::NONE);
     for (index, field) in (0_u16..).zip(fields) {
         let stored = match index {

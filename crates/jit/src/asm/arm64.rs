@@ -96,6 +96,8 @@ pub struct Arm64<'a> {
     /// Buffer offsets of the branches to the trace's own start (up-recursion links), patched
     /// once the start is known.
     self_links: Vec<usize>,
+    /// Slow and sparse allocation paths emitted below the hot entry.
+    cold_allocs: Vec<ColdAlloc>,
     /// An encoding error of an infallible emission (a backend bug), reported at the end.
     error: Option<AsmError>,
 }
@@ -167,6 +169,7 @@ impl<'a> Arm64<'a> {
             island: 0,
             island_end: 0,
             self_links: Vec::new(),
+            cold_allocs: Vec::new(),
             error: None,
         }
     }
@@ -195,6 +198,16 @@ impl<'a> Arm64<'a> {
         if error != AsmError::McodeFull && self.error.is_none() {
             self.error = Some(error);
         }
+    }
+
+    /// Calls an absolute native address.
+    fn call_addr(&mut self, addr: usize) -> Result<(), AsmError> {
+        let target = addr as u64;
+        if target::b_reaches(self.e.addr().wrapping_sub(4), target) {
+            return self.e.bl(target).map_err(asm_error);
+        }
+        self.emit(enc::branch_reg(BranchReg::Blr, TMP2))?;
+        self.imm(TMP2, target)
     }
 
     /// Loads `value` into `rd`.
@@ -340,6 +353,7 @@ impl Backend for Arm64<'_> {
     const FPRET: Reg = target::RET_FPR;
     const ARG_GPR: &'static [Reg] = &target::ARG_GPRS;
     const ARG_FPR: &'static [Reg] = &target::ARG_FPRS;
+    const HOIST_ALLOC_CONSTS: bool = true;
 
     fn pos(&self) -> usize {
         self.e.pos()
@@ -546,12 +560,7 @@ impl Backend for Arm64<'_> {
     }
 
     fn call(cx: &mut Asm<'_, Self>, addr: usize) -> Result<(), AsmError> {
-        let target = addr as u64;
-        if target::b_reaches(cx.be.e.addr().wrapping_sub(4), target) {
-            return cx.be.e.bl(target).map_err(asm_error);
-        }
-        cx.be.emit(enc::branch_reg(BranchReg::Blr, TMP2))?;
-        cx.be.imm(TMP2, target)
+        cx.be.call_addr(addr)
     }
 
     fn box_to(cx: &mut Asm<'_, Self>, dst: Reg, r: IrRef) -> Result<(), AsmError> {
@@ -614,27 +623,7 @@ impl Backend for Arm64<'_> {
     }
 
     fn clear_roots(cx: &mut Asm<'_, Self>, regs: RegSet, slots: &[u8]) {
-        for reg in regs.iter() {
-            cx.be.emit_quietly(enc::mov(Width::X, gpr(reg), Gpr::ZR));
-        }
-        let mut rest = slots;
-        while let Some((&slot, tail)) = rest.split_first() {
-            // Adjacent slots pair up in one `stp xzr, xzr` while its 7-bit scaled offset
-            // reaches them (slots below 64); higher slots take one `str xzr` each.
-            if let Some((&next, after)) = tail.split_first()
-                && u16::from(next) == u16::from(slot) + 1
-                && slot < STP_SLOTS
-            {
-                let pair = PairAddr::Offset(Gpr::SP, 8 * i64::from(slot));
-                cx.be
-                    .emit_quietly(enc::ldst_pair(PairOp::StpX, Gpr::ZR, Gpr::ZR, pair));
-                rest = after;
-                continue;
-            }
-            let addr = Addr::Scaled(Gpr::SP, 8 * i64::from(slot));
-            cx.be.emit_quietly(enc::ldst(IntMem::StrX, Gpr::ZR, addr));
-            rest = tail;
-        }
+        clear_roots(&mut cx.be, regs, slots);
     }
 
     fn defers_snapshot(cx: &Asm<'_, Self>, r: IrRef) -> bool {
@@ -2861,10 +2850,10 @@ fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
             false,
         ))?;
     }
-    save_restore(cx, live, false)?;
+    save_restore(&mut cx.be, live, false)?;
     Arm64::call(cx, call.addr)?;
     cx.barrier_arguments(&call, TMP.code() as Reg);
-    save_restore(cx, live, true)?;
+    save_restore(&mut cx.be, live, true)?;
     if bytes != 0 {
         cx.be.emit(enc::add_imm(
             AddSub::Sub,
@@ -2908,14 +2897,14 @@ fn profile(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
             false,
         ))?;
     }
-    save_restore(cx, live, false)?;
+    save_restore(&mut cx.be, live, false)?;
     let helper: crate::trace::SampleFn = crate::trace::sample;
     Arm64::call(cx, helper as usize)?;
     let args = Arm64::ARG_GPR;
     cx.be.imm(gpr(args[2]), site as u64)?;
     Arm64::mov(cx, args[1], Arm64::BASE);
     Arm64::mov(cx, args[0], Arm64::TH);
-    save_restore(cx, live, true)?;
+    save_restore(&mut cx.be, live, true)?;
     if bytes != 0 {
         cx.be.emit(enc::add_imm(
             AddSub::Sub,
@@ -3006,8 +2995,31 @@ fn c_result(cx: &mut Cx<'_, '_>, conv: RetAbi) -> Result<(), AsmError> {
     }
 }
 
+/// Clears dead registers and native stack roots before a collecting call.
+fn clear_roots(be: &mut Arm64<'_>, regs: RegSet, slots: &[u8]) {
+    for reg in regs.iter() {
+        be.emit_quietly(enc::mov(Width::X, gpr(reg), Gpr::ZR));
+    }
+    let mut rest = slots;
+    while let Some((&slot, tail)) = rest.split_first() {
+        // Adjacent slots pair up in one `stp xzr, xzr` while its offset reaches them.
+        if let Some((&next, after)) = tail.split_first()
+            && u16::from(next) == u16::from(slot) + 1
+            && slot < STP_SLOTS
+        {
+            let pair = PairAddr::Offset(Gpr::SP, 8 * i64::from(slot));
+            be.emit_quietly(enc::ldst_pair(PairOp::StpX, Gpr::ZR, Gpr::ZR, pair));
+            rest = after;
+            continue;
+        }
+        let addr = Addr::Scaled(Gpr::SP, 8 * i64::from(slot));
+        be.emit_quietly(enc::ldst(IntMem::StrX, Gpr::ZR, addr));
+        rest = tail;
+    }
+}
+
 /// Stores (`save`) or loads the registers `live` at `[sp, #8 * i]`.
-fn save_restore(cx: &mut Cx<'_, '_>, live: RegSet, save: bool) -> Result<(), AsmError> {
+fn save_restore(be: &mut Arm64<'_>, live: RegSet, save: bool) -> Result<(), AsmError> {
     for (index, reg) in live.iter().enumerate() {
         let addr = Addr::Scaled(Gpr::SP, 8 * index as i64);
         let word = match (reg >= 32, save) {
@@ -3016,7 +3028,7 @@ fn save_restore(cx: &mut Cx<'_, '_>, live: RegSet, save: bool) -> Result<(), Asm
             (false, true) => enc::ldst(IntMem::StrX, gpr(reg), addr),
             (false, false) => enc::ldst(IntMem::LdrX, gpr(reg), addr),
         };
-        cx.be.emit(word)?;
+        be.emit(word)?;
     }
     Ok(())
 }
@@ -3050,66 +3062,82 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     // The inline fast path of a small tuple or instance (jit-ir.md §3.6), joining after the
     // helper call; it needs the result's register (an unused allocation keeps the helper).
     let fast = inline_alloc_plan(cx.input.alloc, cx.ir, r).filter(|_| dst.is_some());
-    // NEWOBJ carries its rooted class as a raw object constant. Reuse its register
-    // for successive headers instead of synthesizing the same address on each bump.
-    let class = if fast.is_some() && ins.op() == IrOp::NEWOBJ {
-        let object = dst.ok_or(AsmError::BadIr("inline allocation without a result"))?;
-        Some(gpr(cx.alloc1(ins.ref1(), GPRS.without(object))?))
-    } else {
-        None
-    };
-    // The cursor bump has no call clobbers. Preserve the live scratch registers in the
-    // collecting slow block only. Its temporary stack window is scanned by the GC and
-    // removed before either the success continuation or an allocation-failure exit.
-    let saved = if fast.is_some() {
+    if let Some(plan) = fast {
+        let object_reg = dst.ok_or(AsmError::BadIr("inline allocation without a result"))?;
+        let mut avoid = RegSet::single(object_reg);
+        // NEWOBJ already carries its header's class as a rooted raw object constant. Give
+        // it (and any shared cursor / header[1] constants) a register once across all
+        // inline allocations in the trace.
+        let class = if ins.op() == IrOp::NEWOBJ {
+            let reg = cx.alloc1(ins.ref1(), GPRS.minus(avoid))?;
+            avoid = avoid.with(reg);
+            Some(gpr(reg))
+        } else {
+            None
+        };
+        let hdr1 = if let Some(hdr1_ref) = cx.alloc_header_ref(plan.header[1]) {
+            let reg = cx.alloc1(hdr1_ref, GPRS.minus(avoid))?;
+            avoid = avoid.with(reg);
+            Some(gpr(reg))
+        } else {
+            None
+        };
+        let cursor = if let Some(cursor_ref) = cx.alloc_cursor_ref(plan.cursor) {
+            let reg = cx.alloc1(cursor_ref, GPRS.minus(avoid))?;
+            Some(gpr(reg))
+        } else {
+            None
+        };
+        // Preserve caller-saved values only on refill. Include snapshot pins and record
+        // the dead-root clears now, so earlier instructions cannot reuse those spills.
         let free = SCRATCH.intersect(cx.free_set());
-        cx.evict_set(free)?; // clobbered on refill; not available for loop invariants
-        SCRATCH.minus(free)
-    } else {
-        cx.evict_set(SCRATCH)?;
-        RegSet::EMPTY
-    };
-    let join = cx.be.e.addr();
-    let result = if saved.is_empty() { gpr(target::RET_GPR) } else { TMP2 };
+        cx.evict_set(free)?;
+        let saved = SCRATCH.minus(free);
+        let (clear_regs, clear_slots) = cx.dead_roots();
+        let pc = cx.input.code_addr.wrapping_add(4 * u64::from(cx.publish_pc(r)));
+        let object = gpr(object_reg);
+        let join = cx.be.e.addr();
+        let exit = ins.t.is_guard().then_some(cx.be.stub_addr(cx.snapno));
+        let (branch, init) = inline_alloc(cx, &plan, object, class, hdr1, cursor)?;
+        cx.be.cold_allocs.push(ColdAlloc {
+            plan,
+            object,
+            cursor: cursor.unwrap_or(Gpr::LR),
+            saved,
+            clear_regs,
+            clear_slots,
+            pc,
+            helper: info.addr,
+            args: allocation_immediates(cx.ir, ins, count)?,
+            branch,
+            init,
+            join,
+            exit,
+        });
+        return Ok(());
+    }
+
+    cx.evict_set(SCRATCH)?;
+    let result = gpr(target::RET_GPR);
     if let Some(dst) = dst {
-        cx.be.emit(enc::logical_imm(
-            Logic::And,
-            Width::X,
-            gpr(dst),
-            result,
-            PAYLOAD_MASK,
-        ))?;
+        cx.be.emit(enc::logical_imm(Logic::And, Width::X, gpr(dst), result, PAYLOAD_MASK))?;
     }
     if ins.t.is_guard() {
-        if fast.is_some() {
-            // Never the inverted loop-end guard: this branch is inside the slow block.
-            let exit = cx.be.stub_addr(cx.snapno);
-            cx.be.e.b_cond(Cond::Eq, exit).map_err(asm_error)?;
-        } else {
-            guard(cx, Cond::Eq)?;
-        }
+        guard(cx, Cond::Eq)?;
         cx.be.emit(enc::cmp(Width::X, result, TMP, Shift::Lsl, 0))?;
         cx.be.imm(TMP, VALUE_MISSING)?;
     }
-    if let Some(plan) = fast {
-        let slow = alloc_slow_call(cx, r, ins, &info, count, saved)?;
-        cx.be.e.b(join).map_err(asm_error)?;
-        let object = gpr(dst.ok_or(AsmError::BadIr("inline allocation without a result"))?);
-        return inline_alloc(cx, &plan, object, class, slow);
-    }
-    alloc_slow_call(cx, r, ins, &info, count, saved).map(|_| ())
+    alloc_slow_call(cx, r, ins, &info, count)
 }
 
-/// The helper call of [`alloc`] (emitted backwards: the call, then its arguments and the
-/// publish above it); returns the address of its first instruction.
+/// The helper-only allocation (backwards: call, arguments, then the state publication).
 fn alloc_slow_call(
     cx: &mut Cx<'_, '_>,
     r: IrRef,
     ins: IrIns,
     info: &crate::ir::CallInfo,
     count: u16,
-    saved: RegSet,
-) -> Result<u64, AsmError> {
+) -> Result<(), AsmError> {
     if ins.op() == IrOp::NEWDICT {
         let pairs = crate::ir::sunk::dict_fields(cx.ir, ins)
             .ok_or(AsmError::BadIr("invalid dictionary recipe"))?;
@@ -3128,81 +3156,91 @@ fn alloc_slow_call(
             box_into(cx, TMP, src)?;
         }
         cx.clear_dead_roots();
-        publish(cx, r)?;
-        return Ok(cx.be.e.addr());
-    }
-    let save_bytes = (8 * saved.len()).next_multiple_of(16);
-    if !saved.is_empty() {
-        cx.be.emit(enc::add_imm(AddSub::Add, Width::X, Gpr::SP, Gpr::SP, save_bytes, false))?;
-        save_restore(cx, saved, false)?;
-        cx.be.emit(enc::mov(Width::X, TMP2, gpr(target::RET_GPR)))?;
+        return publish(cx, r);
     }
     Arm64::call(cx, info.addr)?;
-    if saved.is_empty() {
-        cx.clear_dead_roots();
-    }
-    let args = target::ARG_GPRS;
+    cx.clear_dead_roots();
     if matches!(ins.op(), IrOp::NEWITER | IrOp::NEWSTR) {
         // `(th, source)` placed by the core: the source's register is kept out of the
         // argument registers written before it (`mov x0, TH` must not clobber it).
         cx.call_arguments(&[ins.ref1()], info.args)?;
-        publish(cx, r)?;
-        return Ok(cx.be.e.addr());
+        return publish(cx, r);
     } else if ins.op() == IrOp::NEWMETHOD {
         cx.call_arguments(&[ins.ref1(), ins.ref2()], info.args)?;
-        publish(cx, r)?;
-        return Ok(cx.be.e.addr());
+        return publish(cx, r);
     } else if ins.op() == IrOp::NEWFUNC {
         // `new_function(th, code, spec, parent, w0, w1)` from the argument chain.
         let args = crate::ir::sunk::format_args(cx.ir, ins.ref1())
             .ok_or(AsmError::BadIr("bad NEWFUNC arguments"))?;
         cx.call_arguments(&args, info.args)?;
-        publish(cx, r)?;
-        return Ok(cx.be.e.addr());
-    } else if ins.op() == IrOp::NEWCOMPACTDICT {
-        let template = cx.ir.const_bits(ins.ref1()).ok_or(AsmError::BadIr("missing JS template"))?;
-        cx.be.imm(gpr(args[1]), template)?;
-    } else if ins.op() == IrOp::NEWOBJ {
-        // The class is the raw address of the `KOBJ` type.
-        let class = konst(cx.ir, ins.ref1()).ok_or(AsmError::BadIr("NEWOBJ without a class"))?;
-        cx.be.imm(gpr(args[2]), u64::from(count))?;
-        cx.be.imm(gpr(args[1]), class)?;
-    } else if ins.op() == IrOp::NEWBIGINT {
-        let class =
-            konst(cx.ir, ins.ref1()).ok_or(AsmError::BadIr("NEWBIGINT without a type"))?;
-        cx.be.imm(gpr(args[1]), class)?;
-    } else {
-        cx.be.imm(gpr(args[1]), u64::from(count))?;
+        return publish(cx, r);
     }
-    cx.be.emit(enc::mov(Width::X, gpr(args[0]), TH))?;
-    if !saved.is_empty() {
-        // Inline plans have only immediate arguments; no spill load is emitted with SP
-        // adjusted. Clear the alignment word too so a stale pointer is not a false root.
-        if saved.len() % 2 != 0 {
-            cx.be.emit(enc::ldst(IntMem::StrX, Gpr::ZR, Addr::Scaled(Gpr::SP, i64::from(save_bytes - 8))))?;
-        }
-        save_restore(cx, saved, true)?;
-        cx.be.emit(enc::add_imm(AddSub::Sub, Width::X, Gpr::SP, Gpr::SP, save_bytes, false))?;
-        cx.clear_dead_roots();
-    }
-    publish(cx, r)?;
-    Ok(cx.be.e.addr())
+    emit_allocation_immediates(&mut cx.be, allocation_immediates(cx.ir, ins, count)?)?;
+    publish(cx, r)
 }
 
-/// Bumps the size-class cursor or branches to `slow` when the grant is exhausted.
+fn allocation_immediates(
+    ir: &IrBuf,
+    ins: IrIns,
+    count: u16,
+) -> Result<(u64, Option<u64>), AsmError> {
+    let count = u64::from(count);
+    match ins.op() {
+        IrOp::NEWCOMPACTDICT => {
+            let template = ir.const_bits(ins.ref1()).ok_or(AsmError::BadIr("missing JS template"))?;
+            Ok((template, Some(count)))
+        }
+        IrOp::NEWOBJ | IrOp::NEWBIGINT => {
+            let class = konst(ir, ins.ref1()).ok_or(AsmError::BadIr("missing allocation class"))?;
+            Ok((class, (ins.op() == IrOp::NEWOBJ).then_some(count)))
+        }
+        _ => Ok((count, None)),
+    }
+}
+
+fn emit_allocation_immediates(
+    be: &mut Arm64<'_>,
+    (first, second): (u64, Option<u64>),
+) -> Result<(), AsmError> {
+    let args = target::ARG_GPRS;
+    if let Some(second) = second {
+        be.imm(gpr(args[2]), second)?;
+    }
+    be.imm(gpr(args[1]), first)?;
+    be.emit(enc::mov(Width::X, gpr(args[0]), TH))
+}
+
+/// The bump path falls through to header initialization. Returns the offset of the
+/// sparse branch to patch, and the initialization address sparse allocations join at.
 fn inline_alloc(
     cx: &mut Cx<'_, '_>,
     plan: &InlineAlloc,
     object: Gpr,
     class: Option<Gpr>,
-    slow: u64,
-) -> Result<(), AsmError> {
-    let cursor = Gpr::LR;
+    hdr1: Option<Gpr>,
+    cursor_reg: Option<Gpr>,
+) -> Result<(usize, u64), AsmError> {
+    let cursor = cursor_reg.unwrap_or(Gpr::LR);
     let at = |base: Gpr, offset: usize| Addr::Scaled(base, offset as i64);
     // The payload (a tuple's length and `None` items; an instance's `None` slots and
-    // `UNBOUND` fields).
+    // `UNBOUND` fields), pairing adjacent constant stores with `stp`.
     for run in plan.payload.iter().rev().filter(|run| run.count != 0) {
-        for index in (0..usize::from(run.count)).rev() {
+        let mut index = usize::from(run.count);
+        while index > 0 {
+            if !run.relative && index >= 2 {
+                let offset = run.offset as usize + 8 * (index - 2);
+                if offset <= 504 {
+                    cx.be.emit(enc::ldst_pair(
+                        PairOp::StpX,
+                        TMP,
+                        TMP,
+                        PairAddr::Offset(object, offset as i64),
+                    ))?;
+                    index -= 2;
+                    continue;
+                }
+            }
+            index -= 1;
             let offset = run.offset as usize + 8 * index;
             cx.be
                 .emit(enc::ldst(IntMem::StrX, TMP, at(object, offset)))?;
@@ -3215,9 +3253,14 @@ fn inline_alloc(
     }
     // The header.
     cx.be.emit(enc::ldst_pair(
-        PairOp::StpX, class.unwrap_or(TMP2), TMP, PairAddr::Offset(object, 0),
+        PairOp::StpX,
+        class.unwrap_or(TMP2),
+        hdr1.unwrap_or(TMP),
+        PairAddr::Offset(object, 0),
     ))?;
-    cx.be.imm(TMP, plan.header[1])?;
+    if hdr1.is_none() {
+        cx.be.imm(TMP, plan.header[1])?;
+    }
     if class.is_none() {
         cx.be.imm(TMP2, plan.header[0])?;
     }
@@ -3226,77 +3269,8 @@ fn inline_alloc(
     cx.be.emit(enc::ldst(IntMem::StrX, TMP2, top))?;
     add_const(cx, TMP2, TMP, plan.bytes)?;
     cx.be.emit(enc::mov(Width::X, object, TMP))?;
-    let bump = cx.be.e.addr();
-
-    // Sparse pop: x30 becomes the selected bit after the updated free word is stored.
-    cx.be.e.b(init).map_err(asm_error)?;
-    cx.be.emit(enc::mul3(
-        enc::MulOp::Madd,
-        Width::X,
-        object,
-        Gpr::LR,
-        TMP,
-        TMP2,
-    ))?;
-    cx.be.imm(TMP, plan.bytes)?;
-    cx.be.emit(enc::ldst(
-        IntMem::LdrX,
-        TMP2,
-        at(TMP2, gc::Cursor::WORD_BASE_OFFSET),
-    ))?;
-    cx.be.imm(TMP2, plan.cursor)?;
-    for offset in [
-        gc::Cursor::RELEASE_WORD_OFFSET,
-        gc::Cursor::ALLOC_WORD_OFFSET,
-    ] {
-        if offset == gc::Cursor::ALLOC_WORD_OFFSET || plan.release {
-            cx.be.emit(enc::ldst(IntMem::StrX, object, at(TMP2, 0)))?;
-            cx.be.emit(enc::logical_reg(
-                Logic::Orr,
-                Width::X,
-                object,
-                object,
-                TMP,
-                Shift::Lsl,
-                0,
-            ))?;
-            cx.be.emit(enc::ldst(IntMem::LdrX, object, at(TMP2, 0)))?;
-            cx.be
-                .emit(enc::ldst(IntMem::LdrX, TMP2, at(TMP2, offset)))?;
-            cx.be.imm(TMP2, plan.cursor)?;
-        }
-    }
-    cx.be
-        .emit(enc::data_reg(DataReg::Lsl, Width::X, TMP, TMP, Gpr::LR))?;
-    cx.be.imm(TMP, 1)?;
-    cx.be.emit(enc::data_reg1(
-        enc::DataReg1::Clz,
-        Width::X,
-        Gpr::LR,
-        Gpr::LR,
-    ))?;
-    cx.be
-        .emit(enc::data_reg1(enc::DataReg1::Rbit, Width::X, Gpr::LR, TMP2))?;
-    let free = at(cursor, gc::Cursor::FREE_OFFSET);
-    cx.be.emit(enc::ldst(IntMem::StrX, TMP, free))?;
-    cx.be.emit(enc::logical_reg(
-        Logic::And,
-        Width::X,
-        TMP,
-        TMP,
-        TMP2,
-        Shift::Lsl,
-        0,
-    ))?;
-    cx.be
-        .emit(enc::add_imm(AddSub::Sub, Width::X, TMP, TMP2, 1, false))?;
-    cx.be
-        .e
-        .cbz(false, Width::X, TMP2, slow)
-        .map_err(asm_error)?;
-    cx.be.emit(enc::ldst(IntMem::LdrX, TMP2, free))?;
-
-    cx.be.e.b_cond(Cond::Lo, bump).map_err(asm_error)?;
+    cx.be.emit(enc::b_cond(Cond::Hs, 0))?;
+    let branch = cx.be.e.pos();
     cx.be.emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, 0))?;
     cx.be.emit(enc::ldst_pair(
         PairOp::LdpX,
@@ -3304,7 +3278,108 @@ fn inline_alloc(
         TMP2,
         PairAddr::Offset(cursor, gc::Cursor::TOP_OFFSET as i64),
     ))?;
-    cx.be.imm(cursor, plan.cursor)
+    if cursor_reg.is_none() {
+        cx.be.imm(Gpr::LR, plan.cursor)?;
+    }
+    Ok((branch, init))
+}
+
+/// State needed to emit an allocation's cold paths after the entry address is known.
+struct ColdAlloc {
+    plan: InlineAlloc,
+    object: Gpr,
+    cursor: Gpr,
+    saved: RegSet,
+    clear_regs: RegSet,
+    clear_slots: Vec<u8>,
+    pc: u64,
+    helper: usize,
+    args: (u64, Option<u64>),
+    branch: usize,
+    init: u64,
+    join: u64,
+    exit: Option<u64>,
+}
+
+impl ColdAlloc {
+    /// Emits the refill call and sparse pop below the entry, and patches the bump branch.
+    fn emit(self, be: &mut Arm64<'_>) -> Result<(), AsmError> {
+        let ret = gpr(target::RET_GPR);
+        let result = if self.saved.is_empty() { ret } else { TMP2 };
+        be.e.b(self.join).map_err(asm_error)?;
+        be.emit(enc::logical_imm(Logic::And, Width::X, self.object, result, PAYLOAD_MASK))?;
+        if let Some(exit) = self.exit {
+            be.e.b_cond(Cond::Eq, exit).map_err(asm_error)?;
+            be.emit(enc::cmp(Width::X, result, TMP, Shift::Lsl, 0))?;
+            be.imm(TMP, VALUE_MISSING)?;
+        }
+
+        // The temporary stack window roots live registers during the collecting call,
+        // and is removed before either the result or the allocation-failure exit.
+        let save_bytes = (8 * self.saved.len()).next_multiple_of(16);
+        if !self.saved.is_empty() {
+            be.emit(enc::add_imm(AddSub::Add, Width::X, Gpr::SP, Gpr::SP, save_bytes, false))?;
+            save_restore(be, self.saved, false)?;
+            be.emit(enc::mov(Width::X, TMP2, ret))?;
+        }
+        be.call_addr(self.helper)?;
+        emit_allocation_immediates(be, self.args)?;
+        if !self.saved.is_empty() {
+            if self.saved.len() % 2 != 0 {
+                be.emit(enc::ldst(IntMem::StrX, Gpr::ZR, Addr::Scaled(Gpr::SP, i64::from(save_bytes - 8))))?;
+            }
+            save_restore(be, self.saved, true)?;
+            be.emit(enc::add_imm(AddSub::Sub, Width::X, Gpr::SP, Gpr::SP, save_bytes, false))?;
+        }
+        clear_roots(be, self.clear_regs, &self.clear_slots);
+        be.emit(store_pc_base(TMP, BASE))?;
+        be.imm(TMP, self.pc)?;
+
+        let slow = be.e.addr();
+        inline_alloc_sparse(be, &self.plan, self.object, self.cursor, self.init, slow)?;
+        let displacement = be.e.pos() as i64 - self.branch as i64;
+        let jump = enc::b_cond(Cond::Hs, displacement).map_err(asm_error)?;
+        be.patch(self.branch, jump);
+        Ok(())
+    }
+}
+
+/// Pops a sparse slot or takes the refill call when no free bit remains.
+fn inline_alloc_sparse(
+    be: &mut Arm64<'_>,
+    plan: &InlineAlloc,
+    object: Gpr,
+    cursor_reg: Gpr,
+    init: u64,
+    slow: u64,
+) -> Result<(), AsmError> {
+    let bit = Gpr::LR;
+    let at = |base: Gpr, offset: usize| Addr::Scaled(base, offset as i64);
+    // x30 becomes the selected bit after the updated free word is stored.
+    be.e.b(init).map_err(asm_error)?;
+    be.emit(enc::mul3(enc::MulOp::Madd, Width::X, object, bit, TMP, TMP2))?;
+    be.imm(TMP, plan.bytes)?;
+    be.emit(enc::ldst(IntMem::LdrX, TMP2, at(TMP2, gc::Cursor::WORD_BASE_OFFSET)))?;
+    be.imm(TMP2, plan.cursor)?;
+    for offset in [gc::Cursor::RELEASE_WORD_OFFSET, gc::Cursor::ALLOC_WORD_OFFSET] {
+        if offset == gc::Cursor::ALLOC_WORD_OFFSET || plan.release {
+            be.emit(enc::ldst(IntMem::StrX, object, at(TMP2, 0)))?;
+            be.emit(enc::logical_reg(Logic::Orr, Width::X, object, object, TMP, Shift::Lsl, 0))?;
+            be.emit(enc::ldst(IntMem::LdrX, object, at(TMP2, 0)))?;
+            be.emit(enc::ldst(IntMem::LdrX, TMP2, at(TMP2, offset)))?;
+            be.imm(TMP2, plan.cursor)?;
+        }
+    }
+    be.emit(enc::data_reg(DataReg::Lsl, Width::X, TMP, TMP, bit))?;
+    be.imm(TMP, 1)?;
+    be.emit(enc::data_reg1(enc::DataReg1::Clz, Width::X, bit, bit))?;
+    be.emit(enc::data_reg1(enc::DataReg1::Rbit, Width::X, bit, TMP2))?;
+    let free = at(cursor_reg, gc::Cursor::FREE_OFFSET);
+    be.emit(enc::ldst(IntMem::StrX, TMP, free))?;
+    be.emit(enc::logical_reg(Logic::And, Width::X, TMP, TMP, TMP2, Shift::Lsl, 0))?;
+    be.emit(enc::add_imm(AddSub::Sub, Width::X, TMP, TMP2, 1, false))?;
+    be.e.cbz(false, Width::X, TMP2, slow).map_err(asm_error)?;
+    be.emit(enc::ldst(IntMem::LdrX, TMP2, free))
 }
 
 /// `rd = rn + k`.
@@ -3852,8 +3927,8 @@ fn head_unsink(cx: &mut Cx<'_, '_>, ids: crate::trace::ParentExit) -> Result<(),
 
 /// Assembles `ir` into `buffer`, whose byte 0 executes at `origin`, for trace `trace_id`.
 ///
-/// The code ends at the buffer's end; returns the result (its `start` is the entry) and the
-/// offset of exit stub 0 from the trace's first byte.
+/// The code ends at the buffer's end; returns the result and the offset of exit stub 0 from
+/// `Assembled::code_start`.
 pub fn assemble_into(
     ir: &mut IrBuf,
     buffer: &mut [u8],
@@ -3869,7 +3944,14 @@ pub fn assemble_into(
         handler,
         enc::CpuFeatures::detect(),
     );
-    let (assembled, mut backend) = assemble(ir, backend, input)?;
+    let (mut assembled, mut backend) = assemble(ir, backend, input)?;
+    for cold in core::mem::take(&mut backend.cold_allocs) {
+        cold.emit(&mut backend)?;
+    }
+    assembled.code_start = backend.e.pos();
+    if assembled.code_start != assembled.start && let Some(marks) = &mut assembled.marks {
+        marks.alloc_cold = Some(assembled.code_start);
+    }
     if let Some(error) = backend.error {
         return Err(error);
     }

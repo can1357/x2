@@ -379,7 +379,7 @@ fn new_iterator(rec: &mut Recorder, list: IrRef) -> RecResult<IrRef> {
     let rt = access::runtime(rec);
     let class_ref = rec.kobj(class.value(rt))?;
     let it = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
-    rec.ir().note_allocation_shape(class_ref, instance::capacity(rt, class));
+    access::note_instance_shape(rec, class, class_ref);
     let zero = rec.kint(0)?;
     let kind = rec.kint(ARRAY_ITER_VALUES)?;
     for (field, value) in [(ARRAY_ITER_SOURCE, list), (ARRAY_ITER_INDEX, zero), (ARRAY_ITER_KIND, kind)] {

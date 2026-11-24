@@ -40,7 +40,7 @@ use gc::{Heap, KindOps, TraceMode, Tracer};
 use crate::error::{ErrArg, Exc, PyResult};
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
-use crate::typeobj::{CensusFieldsFn, Type, TypeFlags};
+use crate::typeobj::{Type, TypeFlags};
 
 /// A heap object family's storage struct.
 ///
@@ -61,6 +61,13 @@ pub unsafe trait HeapObject: Sized {
     /// Reports every outgoing reference held by the content (not the header's type, not
     /// the trailing fields). Must not allocate, write, or run Python code.
     fn trace(&self, _tracer: &mut Tracer) {}
+
+    /// Traces content and trailing fields together when their bounds are cached in the
+    /// object. Returns `false` without tracing anything if the bounds are not cached.
+    /// Only called outside the cyclic-garbage census, which needs type-specific hooks.
+    fn trace_cached_fields(&self, _tracer: &mut Tracer) -> bool {
+        false
+    }
 
     /// Size of the content in bytes, header included and fields excluded: the `size`
     /// passed to [`Rt::alloc`]. Variable-size families compute it from their length.
@@ -431,7 +438,7 @@ impl Fields {
             0
         } else {
             // SAFETY: a non-null owner type pointer refers to a live type object.
-            usize::from(unsafe { (*ty).layout().fields })
+            crate::instance::trailing_fields(unsafe { (*ty).layout() })
         };
         Self { owner, start, len }
     }
@@ -467,6 +474,12 @@ impl Fields {
         unsafe { self.start.add(index).write(value) };
     }
 
+    /// Reports every trailing field to the collector.
+    fn trace(self, tracer: &mut Tracer) {
+        // SAFETY: the owner is live; its trailing fields are initialized at allocation.
+        tracer.values(unsafe { slice::from_raw_parts(self.start.as_ptr(), self.len) });
+    }
+
     /// The owning object.
     #[inline(always)]
     pub const fn owner(self) -> NonNull<GcHeader> {
@@ -491,37 +504,33 @@ fn object_size(content_size: usize, fields: usize) -> Option<usize> {
 unsafe fn trace_object<T: HeapObject>(object: NonNull<GcHeader>, tracer: &mut Tracer) {
     // SAFETY: the collector passes live objects of the registered family `T::KIND`.
     let this = unsafe { object.cast::<T>().as_ref() };
-    this.trace(tracer);
-    // SAFETY: as above; `size` is the content size by the trait contract.
-    let fields = unsafe { Fields::at(object, this.size()) };
-    // SAFETY: as above.
-    if let Some(census) = unsafe { census_fields(object, tracer) } {
-        census(fields, tracer);
-        return;
-    }
-    for index in 0..fields.len() {
-        tracer.value(fields.get(index));
+    if tracer.mode() == TraceMode::Census {
+        this.trace(tracer);
+        // SAFETY: as above; this family's `size` is the object's content size.
+        unsafe { trace_census_fields(object, this.size(), tracer) };
+    } else if !this.trace_cached_fields(tracer) {
+        this.trace(tracer);
+        // SAFETY: as above.
+        unsafe { Fields::at(object, this.size()) }.trace(tracer);
     }
 }
 
-/// The census hook of `object`'s type ([`Type::census_fields`]) when `tracer` takes the
-/// cyclic-garbage census, else `None`.
+/// Reports trailing fields for the cyclic-garbage census, honoring the type's hook.
 ///
 /// # Safety
-/// `object` is live.
-#[inline]
-unsafe fn census_fields(object: NonNull<GcHeader>, tracer: &Tracer) -> Option<CensusFieldsFn> {
-    if tracer.mode() != TraceMode::Census {
-        return None;
+/// `object` is live with `content` bytes before its trailing fields.
+#[cold]
+#[inline(never)]
+unsafe fn trace_census_fields(object: NonNull<GcHeader>, content: usize, tracer: &mut Tracer) {
+    // SAFETY: the caller guarantees a live object and the correct content size.
+    let fields = unsafe { Fields::at(object, content) };
+    // SAFETY: the live object's type is either null or a live type object.
+    let ty = unsafe { object.as_ref().ty().cast::<Type>().as_ref() };
+    if let Some(hook) = ty.and_then(|ty| ty.census_fields.get()) {
+        hook(fields, tracer);
+    } else {
+        fields.trace(tracer);
     }
-    // SAFETY: the caller guarantees a live object; its type pointer is null (only `type`
-    // itself, during its own allocation) or a live type object.
-    let ty = unsafe { object.as_ref() }.ty().cast::<Type>();
-    if ty.is_null() {
-        return None;
-    }
-    // SAFETY: a non-null type pointer refers to a live type object.
-    unsafe { (*ty).census_fields.get() }
 }
 
 /// The collector's size entry for family `T`: content plus trailing fields.
@@ -571,7 +580,9 @@ impl Rt {
         // A type without trailing fields or `__del__` (every exact builtin: list, tuple,
         // dict, iterators, functions, …): the object is `size` bytes, usually the caller's
         // constant, so the heap's size class and payload clearing fold at compile time.
-        if ty.layout().fields == 0 && !ty.has_flags(TypeFlags::HAS_FINALIZER) {
+        if crate::instance::trailing_fields(ty.layout()) == 0
+            && !ty.has_flags(TypeFlags::HAS_FINALIZER)
+        {
             debug_assert!(
                 size >= size_of::<T>() && ty.layout().kind == Some(T::KIND),
                 "{:?} instances are not {:?}",
@@ -609,7 +620,9 @@ impl Rt {
     ) -> PyResult<Gc<T>> {
         // As in `alloc`: without trailing fields or `__del__` the size stays the caller's
         // constant, so the size class folds.
-        if ty.layout().fields == 0 && !ty.has_flags(TypeFlags::HAS_FINALIZER) {
+        if crate::instance::trailing_fields(ty.layout()) == 0
+            && !ty.has_flags(TypeFlags::HAS_FINALIZER)
+        {
             // SAFETY: forwarded caller contract; there are no fields to initialise.
             let object = unsafe {
                 self.shared
@@ -716,7 +729,7 @@ impl Rt {
             ty.layout().kind,
             T::KIND
         );
-        match object_size(size, usize::from(ty.layout().fields)) {
+        match object_size(size, crate::instance::trailing_fields(ty.layout())) {
             Some(total) => Ok(total),
             None => Err(self.raise(Exc::MemoryError, ErrArg::Empty)),
         }
@@ -732,7 +745,7 @@ impl Rt {
         size: usize,
         register: bool,
     ) -> Gc<T> {
-        let fields = usize::from(ty.layout().fields);
+        let fields = crate::instance::trailing_fields(ty.layout());
         if fields != 0 {
             // SAFETY: the object was just allocated with room for `fields` values there.
             let start = unsafe { object.byte_add(fields_offset(size)) }.cast::<Value>();

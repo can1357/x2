@@ -43,19 +43,48 @@ use crate::typeops;
 /// value or `UNBOUND`; `used - 1` is the highest set index, so a new attribute appends at or
 /// after it; slots at or above `used` are uninitialised and never read or traced) and bits
 /// 16–23 `limit` (inline slots attributes may still use: `capacity`, or 0 once the
-/// `__dict__` has been materialised). Objects allocated by other packages have `aux == 0`:
-/// no inline slots.
+/// `__dict__` has been materialised). Bits 24–31 cache the trailing field count plus one,
+/// or zero if uncached. Objects allocated by other packages have `aux == 0`: no inline
+/// slots and an uncached field count.
 #[repr(C)]
 pub struct Instance {
     header: GcHeader,
 }
 
+const _: () = assert!(size_of::<Instance>().is_multiple_of(size_of::<Value>()));
+
 /// Bit position of `used` in the header's `aux` word.
 const USED_SHIFT: u32 = 8;
 /// Bit position of `limit` in the header's `aux` word.
 const LIMIT_SHIFT: u32 = 16;
+/// Bit position of the cached trailing field count plus one.
+const FIELDS_SHIFT: u32 = 24;
 /// Mask of one count.
 const COUNT_MASK: u32 = 0xFF;
+
+/// `InstanceLayout::dict_field` sentinel when a class keeps a retired instance's
+/// materialised `__dict__` in inline slot 0 (`limit == 0`, `used == 0`) instead of
+/// allocating a trailing field. `InstanceLayout::fields` still counts the logical dict slot
+/// so layout-difference checks (`member_fields`, `__basicsize__`) stay exact, while
+/// [`trailing_fields`] reports 0 physical trailing fields.
+pub const INLINE_DICT_FIELD: u16 = InstanceLayout::NO_FIELD - 1;
+
+/// True when `layout` keeps a retired instance's `__dict__` in inline slot 0.
+#[inline(always)]
+pub const fn has_inline_dict(layout: InstanceLayout) -> bool {
+    layout.dict_field == INLINE_DICT_FIELD
+}
+
+/// Physical trailing `Value` fields allocated after an object's content (excludes the
+/// virtual dict slot of [`INLINE_DICT_FIELD`] classes).
+#[inline(always)]
+pub const fn trailing_fields(layout: InstanceLayout) -> usize {
+    if has_inline_dict(layout) {
+        layout.fields.saturating_sub(1) as usize
+    } else {
+        layout.fields as usize
+    }
+}
 
 // SAFETY: `#[repr(C)]` with the header first; all-zero is valid (no inline slots); `trace`
 // reports every initialised inline slot (`[0, used)`; the shared trace walks the fields after
@@ -65,11 +94,55 @@ unsafe impl HeapObject for Instance {
     const KIND: ObjKind = ObjKind::Instance;
 
     fn trace(&self, tracer: &mut Tracer) {
-        let used = self.used();
+        let aux = self.header.aux();
+        let used = ((aux >> USED_SHIFT) & COUNT_MASK) as usize;
         if used != 0 {
             // SAFETY: slots `[0, used)` follow the struct and are initialised.
             tracer.values(unsafe { slice::from_raw_parts(self.values(), used) });
+        } else if (aux & COUNT_MASK) != 0 && ((aux >> LIMIT_SHIFT) & COUNT_MASK) == 0 {
+            // SAFETY: the live object's type pointer refers to a live `Type`.
+            let ty = unsafe { &*self.header.ty().cast::<Type>() };
+            if has_inline_dict(ty.layout()) {
+                // SAFETY: a retired inline-dict instance holds its `__dict__` (or `UNBOUND`)
+                // in inline slot 0.
+                tracer.value(unsafe { self.values().read() });
+            }
         }
+    }
+
+    fn trace_cached_fields(&self, tracer: &mut Tracer) -> bool {
+        let aux = self.header.aux();
+        let cached = (aux >> FIELDS_SHIFT) as usize;
+        if cached == 0 {
+            return false;
+        }
+        let values = self.values();
+        let used = ((aux >> USED_SHIFT) & COUNT_MASK) as usize;
+        if cached == 1 {
+            if used != 0 {
+                // SAFETY: slots `[0, used)` follow the struct and are initialised.
+                tracer.values(unsafe { slice::from_raw_parts(values, used) });
+            } else if (aux & COUNT_MASK) != 0 && ((aux >> LIMIT_SHIFT) & COUNT_MASK) == 0 {
+                // SAFETY: `cached == 1` (`trailing_fields == 0`) with `capacity != 0` and
+                // `limit == 0` is a retired inline-dict instance whose dict lives in slot 0.
+                tracer.value(unsafe { values.read() });
+            }
+            return true;
+        }
+        let fields = cached - 1;
+        let capacity = (aux & COUNT_MASK) as usize;
+        if used == capacity {
+            // SAFETY: all inline slots are initialized, followed immediately by the fields.
+            tracer.values(unsafe { slice::from_raw_parts(values, used + fields) });
+        } else {
+            if used != 0 {
+                // SAFETY: slots `[0, used)` are initialized.
+                tracer.values(unsafe { slice::from_raw_parts(values, used) });
+            }
+            // SAFETY: trailing fields follow the inline slots and are initialized.
+            tracer.values(unsafe { slice::from_raw_parts(values.add(capacity), fields) });
+        }
+        true
     }
 
     fn size(&self) -> usize {
@@ -127,14 +200,36 @@ impl Instance {
         // and inside the object.
         unsafe { self.values().add(index).read() }
     }
+
+    /// The materialised `__dict__` stored in inline slot 0 of a retired inline-dict instance,
+    /// or `UNBOUND` while inline storage is still active (`limit != 0`).
+    #[inline(always)]
+    pub(crate) const fn inline_dict(&self) -> Value {
+        if self.limit() != 0 || self.capacity() == 0 {
+            return Value::UNBOUND;
+        }
+        // SAFETY: `capacity >= 1` and `limit == 0` means the inline-dict instance was retired
+        // with slot 0 initialised to a `Dict` or `UNBOUND`.
+        unsafe { self.values().read() }
+    }
 }
 
 impl Gc<Instance> {
+    /// Publishes a newly allocated object's capacity and trailing field count.
+    #[inline(always)]
+    fn init_counts(self, capacity: u32, fields: u16) {
+        let aux = aux_word(capacity, 0, u32::from(fields));
+        // SAFETY: the new object and its trailing fields are initialized above the inline
+        // storage; publishing `used == 0` does not expose any uninitialized slots.
+        unsafe { (*self.header_ptr().as_ptr()).set_aux(aux) };
+    }
+
     /// Writes the inline-value counts into the header's `aux` word.
     #[inline(always)]
     fn set_counts(self, capacity: usize, used: usize, limit: usize) {
         debug_assert!(capacity <= COUNT_MASK as usize && used <= capacity && limit <= capacity);
-        let aux = capacity as u32 | (used as u32) << USED_SHIFT | (limit as u32) << LIMIT_SHIFT;
+        let fields = self.header().aux() & (COUNT_MASK << FIELDS_SHIFT);
+        let aux = fields | capacity as u32 | (used as u32) << USED_SHIFT | (limit as u32) << LIMIT_SHIFT;
         // SAFETY: the header is live (the object is held); `aux` is a plain word no reference
         // points into while this runs (as in `Gc::set_ty`), and it holds no pointer.
         unsafe { (*self.header_ptr().as_ptr()).set_aux(aux) };
@@ -198,6 +293,25 @@ impl Gc<Instance> {
     /// Retires the inline slots after the dict has taken over their values, permanently.
     pub(crate) fn retire_inline(self) {
         self.set_counts(self.capacity(), 0, 0);
+    }
+
+    /// Retires inline storage (if not already retired) and stores `value` (`Dict` or
+    /// `UNBOUND`) in inline slot 0 behind the write barrier.
+    #[inline]
+    pub(crate) fn set_inline_dict(self, rt: &Rt, value: Value) {
+        debug_assert!(
+            self.capacity() >= 1,
+            "inline dict requires at least one inline slot"
+        );
+        if value.is_heap() {
+            rt.barrier(self);
+        }
+        // SAFETY: `capacity >= 1`, so slot 0 lies inside the object; writing before
+        // `retire_inline` guarantees the collector never observes uninitialised slot 0.
+        unsafe { self.values().write(value) };
+        if self.limit() != 0 || self.used() != 0 {
+            self.retire_inline();
+        }
     }
 }
 
@@ -392,10 +506,10 @@ pub fn set_immediate_field(obj: Value, field: u32, value: Value) -> bool {
 /// size call); `None` when out of range.
 #[inline(always)]
 fn instance_field(instance: Gc<Instance>, field: u32) -> Option<*mut Value> {
-    if field >= u32::from(instance.ty().layout().fields) {
+    if field >= trailing_fields(instance.ty().layout()) as u32 {
         return None;
     }
-    // SAFETY: the instance has `layout.fields` fields after its inline slots.
+    // SAFETY: the instance has `trailing_fields` fields after its inline slots.
     Some(unsafe { instance.fields_ptr().add(field as usize) })
 }
 
@@ -403,6 +517,9 @@ fn instance_field(instance: Gc<Instance>, field: u32) -> Option<*mut Value> {
 #[inline(always)]
 pub fn field(rt: &Rt, obj: Value, field: u32) -> Value {
     if let Some(instance) = Gc::<Instance>::downcast(obj) {
+        if field == u32::from(INLINE_DICT_FIELD) && has_inline_dict(instance.ty().layout()) {
+            return instance.inline_dict();
+        }
         // SAFETY: a field of the live instance.
         return instance_field(instance, field)
             .map_or(Value::UNBOUND, |slot| unsafe { slot.read() });
@@ -417,6 +534,10 @@ pub fn field(rt: &Rt, obj: Value, field: u32) -> Value {
 #[inline(always)]
 pub fn set_field(rt: &Rt, obj: Value, field: u32, value: Value) {
     if let Some(instance) = Gc::<Instance>::downcast(obj) {
+        if field == u32::from(INLINE_DICT_FIELD) && has_inline_dict(instance.ty().layout()) {
+            instance.set_inline_dict(rt, value);
+            return;
+        }
         if let Some(slot) = instance_field(instance, field) {
             rt.barrier(instance);
             // SAFETY: a field of the live instance; the barrier ran (G3).
@@ -491,7 +612,7 @@ pub fn new(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
     // the counts are written below before anything can allocate; until then only this local
     // refers to the object.
     let instance = unsafe { rt.alloc_uninit::<Instance>(ty, size)? };
-    instance.set_counts(capacity, 0, capacity);
+    instance.init_counts(capacity as u32, trailing_fields(ty.layout()) as u16);
     Ok(instance.value(rt))
 }
 
@@ -504,7 +625,7 @@ pub fn new_unfinalized(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
     let size = size_of::<Instance>() + capacity * size_of::<Value>();
     // SAFETY: as in `new`.
     let instance = unsafe { rt.alloc_uninit_unfinalized::<Instance>(ty, size)? };
-    instance.set_counts(capacity, 0, capacity);
+    instance.init_counts(capacity as u32, trailing_fields(ty.layout()) as u16);
     Ok(instance.value(rt))
 }
 
@@ -526,7 +647,7 @@ impl FreshLayout {
     /// The header `aux` word of the instance after its first `bound` inline slots were
     /// appended.
     pub const fn aux(&self, bound: u32) -> u32 {
-        aux_word(self.capacity as u32, bound)
+        aux_word(self.capacity as u32, bound, self.fields as u32)
     }
 }
 
@@ -535,7 +656,7 @@ impl FreshLayout {
 pub fn fresh_layout(ty: Gc<Type>) -> Option<FreshLayout> {
     let capacity = usize::from(ty.inline_capacity()?);
     let content = size_of::<Instance>() + capacity * size_of::<Value>();
-    let fields = usize::from(ty.layout().fields);
+    let fields = trailing_fields(ty.layout());
     let offset = fields_offset(content);
     Some(FreshLayout {
         size: offset + fields * size_of::<Value>(),
@@ -545,10 +666,18 @@ pub fn fresh_layout(ty: Gc<Type>) -> Option<FreshLayout> {
     })
 }
 
-/// The `aux` word of a fresh instance with `capacity` inline slots, the first `bound` bound.
-pub const fn aux_word(capacity: u32, bound: u32) -> u32 {
+/// Replaces the initialized slot count in an instance's `aux` word.
+pub const fn aux_with_used(aux: u32, used: u32) -> u32 {
+    debug_assert!(used <= (aux & COUNT_MASK));
+    (aux & !(COUNT_MASK << USED_SHIFT)) | (used << USED_SHIFT)
+}
+
+/// The `aux` word of a fresh instance with `capacity` slots, `bound` initialized, and
+/// `fields` trailing values.
+pub const fn aux_word(capacity: u32, bound: u32, fields: u32) -> u32 {
     debug_assert!(bound <= capacity && capacity <= COUNT_MASK);
-    capacity | bound << USED_SHIFT | capacity << LIMIT_SHIFT
+    let cached = if fields < COUNT_MASK { fields + 1 } else { 0 };
+    cached << FIELDS_SHIFT | capacity | bound << USED_SHIFT | capacity << LIMIT_SHIFT
 }
 
 /// The namespace of `NoneType`.

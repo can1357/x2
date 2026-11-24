@@ -1532,7 +1532,10 @@ impl Recorder {
     /// Notes that the recording depends on the version `version` of field `field` of the
     /// heap constant `constant` (`crate::deps` registered it instead of a guard).
     pub fn note_dependency(&mut self, constant: IrRef, field: Field, version: u32) {
-        self.dependencies.push((constant, field, version));
+        let dependency = (constant, field, version);
+        if !self.dependencies.contains(&dependency) {
+            self.dependencies.push(dependency);
+        }
     }
 
     /// Guards every dependency's version again (`FLOAD field == K32`) at the loop root's

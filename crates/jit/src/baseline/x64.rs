@@ -2525,22 +2525,33 @@ impl Compiler<'_, '_> {
                     self.asm.imm(R9, bits);
                 }
                 Hit::Unshadowed(bits, field) => {
-                    if field > 4000 {
-                        return false;
+                    if field == u32::from(objects::instance::INLINE_DICT_FIELD) {
+                        self.asm.ldb(R8, RDX, HDR_KIND);
+                        self.asm.cmpi32(R8, ObjKind::Instance as u32);
+                        self.asm.jcc(Cond::Ne, slow);
+                        // While `limit != 0` (bits 16..24 of `hdr.aux`), no dict exists.
+                        self.asm.ld32(R8, RDX, HDR_AUX);
+                        self.asm.e(|e| e.test_ri(W, R8, 0x00ff_0000));
+                        self.asm.jcc(Cond::E, slow);
+                        self.asm.imm(R9, bits);
+                    } else {
+                        if field > 4000 {
+                            return false;
+                        }
+                        self.asm.ldb(R8, RDX, HDR_KIND);
+                        self.asm.cmpi32(R8, ObjKind::Instance as u32);
+                        self.asm.jcc(Cond::Ne, slow);
+                        // The trailing fields follow the inline slots (`capacity` of them).
+                        self.asm.ld32(R8, RDX, HDR_AUX);
+                        self.asm.e(|e| e.alu_ri(Alu::And, W, R8, 0xff));
+                        let at = self
+                            .asm
+                            .mi(RDX, R8, Scale::S8, INLINE_VALUES + i64::from(field) * 8);
+                        self.asm.e(|e| e.mov_rm(X, R10, at));
+                        self.asm.cmpi(R10, UNBOUND);
+                        self.asm.jcc(Cond::Ne, slow);
+                        self.asm.imm(R9, bits);
                     }
-                    self.asm.ldb(R8, RDX, HDR_KIND);
-                    self.asm.cmpi32(R8, ObjKind::Instance as u32);
-                    self.asm.jcc(Cond::Ne, slow);
-                    // The trailing fields follow the inline slots (`capacity` of them).
-                    self.asm.ld32(R8, RDX, HDR_AUX);
-                    self.asm.e(|e| e.alu_ri(Alu::And, W, R8, 0xff));
-                    let at = self
-                        .asm
-                        .mi(RDX, R8, Scale::S8, INLINE_VALUES + i64::from(field) * 8);
-                    self.asm.e(|e| e.mov_rm(X, R10, at));
-                    self.asm.cmpi(R10, UNBOUND);
-                    self.asm.jcc(Cond::Ne, slow);
-                    self.asm.imm(R9, bits);
                 }
             }
             if plan != last.saturating_sub(1) {

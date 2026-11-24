@@ -1801,6 +1801,31 @@ fn unbox_known(cx: &mut Fold<'_>) -> Fx {
         }
         r = old.prev;
     }
+    // If an earlier dominating guard proved `a == KVAL(c)`, unbox the constant directly
+    // (respecting the PHI barrier across `LOOP`).
+    let loop_ref = cx.buf.chain(IrOp::LOOP).0;
+    let floor = if cx.is_phi(IrRef(a)) && loop_ref >= REF_BIAS {
+        a.max(loop_ref)
+    } else {
+        a
+    };
+    let mut eq_r = cx.buf.chain(IrOp::EQ).0;
+    while eq_r > floor && eq_r >= REF_BIAS {
+        let old = cx.buf.ins(IrRef(eq_r));
+        if old.t.is_guard() {
+            let kval = if old.op1 == a && cx.buf.op(old.ref2()) == IrOp::KVAL {
+                Some(old.ref2())
+            } else if old.op2 == a && cx.buf.op(old.ref1()) == IrOp::KVAL {
+                Some(old.ref1())
+            } else {
+                None
+            };
+            if let Some(kval) = kval {
+                return cx.set(IrOp::UNBOX, kval.0, cx.ins.op2);
+            }
+        }
+        eq_r = old.prev;
+    }
     Fx::Next
 }
 

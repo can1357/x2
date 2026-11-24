@@ -1923,8 +1923,7 @@ fn allocate_class_instance(
     if class.has_flags(TypeFlags::HAS_FINALIZER) {
         rec.emit(IrOp::USE, IrType::NIL, instance.0, 0)?;
     }
-    let capacity = objects::instance::capacity(runtime(rec), class);
-    rec.ir().note_allocation_shape(class_ref, capacity);
+    access::note_instance_shape(rec, class, class_ref);
     Ok(instance)
 }
 
@@ -2316,8 +2315,7 @@ fn new_enumerate(
     let tuple = rec.ir().ty(sequence).base() == IrType::TUPLE;
     let source = iter::new_seq_iter(rec, sequence, tuple)?;
     let it = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
-    let capacity = objects::instance::capacity(runtime(rec), class);
-    rec.ir().note_allocation_shape(class_ref, capacity);
+    access::note_instance_shape(rec, class, class_ref);
     let source_word = rec.emit(IrOp::IREF, IrType::PTR, it.0, 0)?;
     rec.emit(IrOp::ISTORE, IrType::NIL, source_word.0, source.0)?;
     let zero = ir_ok(rec.ir().kint(0))?;

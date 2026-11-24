@@ -197,6 +197,14 @@ pub fn instance_dict(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<Dict>>> {
     if !layout.has_dict() {
         return Ok(None);
     }
+    if instance::has_inline_dict(layout) {
+        let Some(instance) = Gc::<Instance>::downcast(obj) else {
+            return Ok(None);
+        };
+        let created = dict::new(rt)?;
+        instance.set_inline_dict(rt, created);
+        return Ok(Gc::<Dict>::downcast(created));
+    }
     let Some(fields) = rt.fields(obj) else {
         return Ok(None);
     };
@@ -248,8 +256,17 @@ pub fn dict_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> 
         }
     }
     let layout = rt.type_of(this).layout();
-    let Some(fields) = rt.fields(this).filter(|_| layout.has_dict()) else {
+    if !layout.has_dict() {
         return Err(rt.raise(Exc::AttributeError, "This object has no __dict__"));
+    }
+    let inline_dict = instance::has_inline_dict(layout);
+    let fields = if inline_dict {
+        None
+    } else {
+        let Some(fields) = rt.fields(this) else {
+            return Err(rt.raise(Exc::AttributeError, "This object has no __dict__"));
+        };
+        Some(fields)
     };
     let new = match value {
         Some(value) if rt.has_type_flags(value, TypeFlags::DICT_SUBCLASS) => value,
@@ -264,18 +281,31 @@ pub fn dict_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> 
         }
         None => Value::UNBOUND,
     };
-    if let Some(instance) = instance::inline_instance(this) {
-        instance.retire_inline();
+    if let Some(fields) = fields {
+        if let Some(instance) = instance::inline_instance(this) {
+            instance.retire_inline();
+        }
+        let current = fields.get(usize::from(layout.dict_field));
+        if new != current
+            && let Some(incoming) = Gc::<Dict>::downcast(new)
+        {
+            // A different dict becomes the instance's storage: caches keyed on the old one's
+            // keys version must not match it (§15).
+            dict::invalidate_keys_version(rt, incoming);
+        }
+        fields.set(rt, usize::from(layout.dict_field), new);
+    } else {
+        let Some(instance) = Gc::<Instance>::downcast(this) else {
+            return Err(rt.raise(Exc::AttributeError, "This object has no __dict__"));
+        };
+        let current = instance.inline_dict();
+        if new != current
+            && let Some(incoming) = Gc::<Dict>::downcast(new)
+        {
+            dict::invalidate_keys_version(rt, incoming);
+        }
+        instance.set_inline_dict(rt, new);
     }
-    let current = fields.get(usize::from(layout.dict_field));
-    if new != current
-        && let Some(incoming) = Gc::<Dict>::downcast(new)
-    {
-        // A different dict becomes the instance's storage: caches keyed on the old one's
-        // keys version must not match it (§15).
-        dict::invalidate_keys_version(rt, incoming);
-    }
-    fields.set(rt, usize::from(layout.dict_field), new);
     Ok(())
 }
 
@@ -634,10 +664,14 @@ fn materialize(rt: &mut Rt, instance: Gc<Instance>) -> PyResult<Gc<Dict>> {
         dict::setitem(rt, namespace, key, value)?;
     }
     let layout = ty.layout();
-    instance
-        .fields()
-        .set(rt, usize::from(layout.dict_field), created);
-    instance.retire_inline();
+    if instance::has_inline_dict(layout) {
+        instance.set_inline_dict(rt, created);
+    } else {
+        instance
+            .fields()
+            .set(rt, usize::from(layout.dict_field), created);
+        instance.retire_inline();
+    }
     Ok(namespace)
 }
 

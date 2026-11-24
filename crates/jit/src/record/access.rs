@@ -62,6 +62,17 @@ pub(super) fn ki64(rec: &mut Recorder, value: i64) -> RecResult<IrRef> {
     ir_ok(rec.ir().ki64(value))
 }
 
+/// Notes the initial `hdr.aux` of an instance allocation without emitting a store.
+pub(super) fn note_instance_shape(rec: &mut Recorder, class: Gc<Type>, class_ref: IrRef) {
+    let capacity = instance::capacity(runtime(rec), class);
+    let aux = instance::aux_word(
+        u32::from(capacity),
+        0,
+        instance::trailing_fields(class.layout()) as u32,
+    );
+    rec.ir().note_allocation_shape(class_ref, aux);
+}
+
 /// A raw address constant.
 pub(super) fn kptr(rec: &mut Recorder, address: usize) -> RecResult<IrRef> {
     ir_ok(rec.ir().kptr(address as u64))
@@ -97,6 +108,20 @@ pub(super) fn guard_type_version(rec: &mut Recorder, object: IrRef, version: u32
 /// Guards that the heap object `object` has exactly the type `ty`: its `hdr.type` word is
 /// that type's address.
 pub(super) fn guard_type_is(rec: &mut Recorder, object: IrRef, ty: Gc<Type>) -> RecResult<()> {
+    // `__class__` assignment rejects objects whose type is immutable (except `module`
+    // subclasses), so a rooted constant `KOBJ` of such a type keeps its `hdr.type` forever.
+    if object.is_const() && rec.ir().op(object) == IrOp::KOBJ {
+        let addr = rec.ir().payload(object) as usize;
+        let rt = runtime(rec);
+        // SAFETY: `KOBJ` constants are live rooted heap objects.
+        let header = unsafe { &*core::ptr::with_exposed_provenance::<abi::GcHeader>(addr) };
+        if header.ty() == ty.header_ptr().as_ptr().cast()
+            && ty.has_flags(TypeFlags::IMMUTABLE)
+            && !objects::mro::is_subtype(ty, rt.ty(BuiltinType::Module))
+        {
+            return Ok(());
+        }
+    }
     let loaded = rec.emit(IrOp::FLOAD, IrType::PTR, object.0, Field::HdrType as u16)?;
     let expected = kptr(rec, ty.header_ptr().as_ptr() as usize)?;
     rec.guard(IrOp::EQ, loaded, expected)
@@ -529,7 +554,8 @@ fn emit_load(
     guard_shape(rec, object, receiver, version)?;
     match plan {
         Load::Inline(index) => {
-            let slot = inline_slot(rec, object, index)?;
+            let instance = Gc::<Instance>::downcast(receiver).ok_or(Abort("not an instance"))?;
+            let slot = inline_slot(rec, object, instance, index)?;
             bound_load(rec, slot, objects::instance::inline_value(receiver, index))
         }
         Load::Constant(value) => rec.constant(value),
@@ -560,11 +586,11 @@ fn emit_load(
             bound_load(rec, at, Some(observed))
         }
         Load::UnshadowedInline(value) => {
+            let instance = Gc::<Instance>::downcast(receiver).ok_or(Abort("not an instance"))?;
             let aux = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16)?;
-            if Gc::<Instance>::downcast(receiver).is_some_and(|instance| instance.used() != 0) {
-                // Materializing a dict retires all inline slots: a used slot also
-                // rules out a shadowing dict, and this guard covers a method's reads.
-                guard_used(rec, aux, 0)?;
+            if instance.used() != 0 {
+                // A nonempty initialized prefix also rules out a materialized dict.
+                guard_inline(rec, aux, instance, 0)?;
             } else {
                 let mask = k32(rec, LIMIT_MASK)?;
                 let limit = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
@@ -578,22 +604,29 @@ fn emit_load(
             capacity,
             field,
         } => {
-            let at = field_ref(rec, object, capacity, field)?;
-            let dict = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
-            let unbound = kval(rec, Value::UNBOUND)?;
-            rec.guard(IrOp::EQ, dict, unbound)?;
+            if field == u32::from(instance::INLINE_DICT_FIELD) {
+                let aux = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16)?;
+                let mask = k32(rec, LIMIT_MASK)?;
+                let limit = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+                let zero = k32(rec, 0)?;
+                rec.guard(IrOp::EQ, limit, zero)?;
+                let at = rec.emit(IrOp::IREF, IrType::PTR, object.0, 0)?;
+                let dict = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+                let unbound = kval(rec, Value::UNBOUND)?;
+                rec.guard(IrOp::EQ, dict, unbound)?;
+            } else {
+                let at = field_ref(rec, object, capacity, field)?;
+                let dict = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+                let unbound = kval(rec, Value::UNBOUND)?;
+                rec.guard(IrOp::EQ, dict, unbound)?;
+            }
             rec.constant(value)
         }
         Load::ClassConstant {
             class_version,
             value,
         } => {
-            let loaded = rec.emit(
-                IrOp::FLOAD,
-                IrType::U32,
-                object.0,
-                Field::TypeVersion as u16,
-            )?;
+            let loaded = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::TypeVersion as u16)?;
             let expected = k32(rec, class_version)?;
             rec.guard(IrOp::EQ, loaded, expected)?;
             rec.constant(value)
@@ -652,7 +685,7 @@ const INSTANCE_FIELDS: u32 = 1;
 /// field `field`.
 fn instance_fields(rt: &Rt, object: Value, field: u32) -> Option<u32> {
     Gc::<Instance>::downcast(object)?;
-    if field >= u32::from(rt.type_of(object).layout().fields) {
+    if field >= instance::trailing_fields(rt.type_of(object).layout()) as u32 {
         return None;
     }
     // SAFETY: an `Instance`'s header word `aux` holds its capacity in bits 0..8.
@@ -669,6 +702,13 @@ fn instance_fields(rt: &Rt, object: Value, field: u32) -> Option<u32> {
 /// field `field` and that field is unbound now (the `NoDict` shadow check holds, read
 /// without a call as `method_hit_leaf` reads it); `None` otherwise.
 fn no_dict(rt: &Rt, object: Value, field: u32) -> Option<u32> {
+    if field == u32::from(instance::INLINE_DICT_FIELD) {
+        let instance = Gc::<Instance>::downcast(object)?;
+        if !instance::has_inline_dict(instance.ty().layout()) {
+            return None;
+        }
+        return instance::field(rt, object, field).is_unbound().then_some(0);
+    }
     let capacity = instance_fields(rt, object, field)?;
     // SAFETY: an `Instance` whose type's layout has the field.
     unsafe { instance::field_unchecked(object, field) }
@@ -680,11 +720,15 @@ fn no_dict(rt: &Rt, object: Value, field: u32) -> Option<u32> {
 /// capacity was `capacity` at recording: the capacity guarded (it fixes where the fields
 /// start, `16 + 8 * capacity`), then `IREF obj, capacity + field`.
 fn field_ref(rec: &mut Recorder, object: IrRef, capacity: u32, field: u32) -> RecResult<IrRef> {
-    let aux = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16)?;
-    let mask = k32(rec, CAPACITY_MASK)?;
-    let loaded = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
-    let expected = k32(rec, capacity)?;
-    rec.guard(IrOp::EQ, loaded, expected)?;
+    // An `Instance`'s inline capacity (bits 0..8 of `hdr.aux`) is fixed for its lifetime, so
+    // a rooted `KOBJ` constant never needs a runtime capacity check.
+    if !(object.is_const() && rec.ir().op(object) == IrOp::KOBJ) {
+        let aux = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16)?;
+        let mask = k32(rec, CAPACITY_MASK)?;
+        let loaded = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+        let expected = k32(rec, capacity)?;
+        rec.guard(IrOp::EQ, loaded, expected)?;
+    }
     let word = u16::try_from(capacity + field).map_err(|_| Abort("field out of range"))?;
     rec.emit(IrOp::IREF, IrType::PTR, object.0, word)
 }
@@ -751,15 +795,24 @@ pub(super) fn js_table(
 
 /// The address of inline value `index` of the instance `object`, after guarding that the
 /// instance's `used` count covers it.
-fn inline_slot(rec: &mut Recorder, object: IrRef, index: u32) -> RecResult<IrRef> {
+fn inline_slot(
+    rec: &mut Recorder,
+    object: IrRef,
+    instance: Gc<Instance>,
+    index: u32,
+) -> RecResult<IrRef> {
     let aux = rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16)?;
-    guard_used(rec, aux, index)?;
+    guard_inline(rec, aux, instance, index)?;
     let lit = u16::try_from(index).map_err(|_| Abort("inline index out of range"))?;
     rec.emit(IrOp::IREF, IrType::PTR, object.0, lit)
 }
 
-/// Proves inline slot `index` is initialized (not necessarily bound).
-fn guard_used(rec: &mut Recorder, aux: IrRef, index: u32) -> RecResult<()> {
+/// Proves the slot is initialized; a full instance shares one guard across all its slots.
+fn guard_inline(rec: &mut Recorder, aux: IrRef, instance: Gc<Instance>, index: u32) -> RecResult<()> {
+    if instance.used() == instance.limit() && instance.used() != 0 {
+        let full = k32(rec, instance.header().aux())?;
+        return rec.guard(IrOp::EQ, aux, full);
+    }
     let mask = k32(rec, USED_MASK)?;
     let used = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
     let needed = k32(rec, (index + 1) << USED_SHIFT)?;
@@ -775,7 +828,8 @@ pub(super) fn js_symbol(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     };
     let Some(receiver) = heap_ref(rec, insn.b)? else { return Ok(false) };
     guard_shape(rec, receiver, object, version)?;
-    let slot = inline_slot(rec, receiver, index + 1)?;
+    let instance = Gc::<Instance>::downcast(object).expect("an inline symbol pair belongs to an instance");
+    let slot = inline_slot(rec, receiver, instance, index + 1)?;
     // Anonymous symbol pairs occupy the first 64 slots.
     let at = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, index as u16)?;
     let key = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
@@ -1240,6 +1294,64 @@ fn class_attribute(rec: &Recorder, insn: &Insn, object: Value) -> Option<(u32, L
     }
 }
 
+/// Fixes the identity and version of a class receiver, for accesses to its own namespace.
+fn guard_class_version(
+    rec: &mut Recorder,
+    receiver: IrRef,
+    object: Value,
+    version: u32,
+) -> RecResult<IrRef> {
+    let class = Gc::<Type>::downcast(object).ok_or(Abort("not a class receiver"))?;
+    let expected = rec.kobj(object)?;
+    rec.guard(IrOp::EQ, receiver, expected)?;
+    crate::deps::guard_version(rec, object, expected, Field::TypeVersion, version, class.version.get())?;
+    Ok(expected)
+}
+
+/// Loads an own JS constructor method behind the class member proof supplied by the VM.
+/// The wrapper's callable and its `this` convention can change independently of the class.
+pub(super) fn js_class_method(rec: &mut Recorder, insn: &Insn, wrapper: Value) -> RecResult<bool> {
+    let rt = runtime(rec);
+    let object = rec.value(insn.b);
+    let Some(class) = Gc::<Type>::downcast(object) else {
+        return Ok(false);
+    };
+    let field = objects::descr::WRAPPED_CALLABLE_FIELD;
+    let Some(capacity) = instance_fields(rt, wrapper, field) else {
+        return Ok(false);
+    };
+    let callable = instance::field(rt, wrapper, field);
+    let Some(receiver) = heap_ref(rec, insn.b)? else {
+        return Ok(false);
+    };
+
+    let class = guard_class_version(rec, receiver, object, class.version.get())?;
+    guard_type_is(rec, class, rt.ty(BuiltinType::Type))?;
+    let wrapper = rec.kobj(wrapper)?;
+    let at = field_ref(rec, wrapper, capacity, field)?;
+    let held = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let callee = super::js::guard_method_callee(rec, held, callable)?;
+    let second = if vm::js_runtime::binds_receiver(callable) {
+        class
+    } else {
+        kval(rec, Value::NO_SELF)?
+    };
+    rec.set(insn.a, callee);
+    rec.set(insn.a + 2, second);
+    Ok(true)
+}
+
+/// How a [`WrapperPlan`] guards that an instance receiver has no shadowing `__dict__`.
+#[derive(Clone, Copy)]
+enum WrapperShadow {
+    /// Inline storage is active (`limit != 0`), so no dict exists.
+    Inline,
+    /// Inline-dict instance was retired (`limit == 0`), and slot 0 is `UNBOUND`.
+    RetiredInlineDict,
+    /// Ordinary trailing `__dict__` field at `(capacity, field)` is `UNBOUND`.
+    Trailing(u32, u32),
+}
+
 /// A `staticmethod`/`classmethod` class attribute reached by `LOAD_METHOD`, resolved at
 /// recording (whatever form the interpreter staged the site in).
 #[derive(Clone, Copy)]
@@ -1256,8 +1368,8 @@ struct WrapperPlan {
     on_class: bool,
     /// The version guarded: the receiver's type's (instances) or the class's own.
     version: u32,
-    /// The `NoDict` shadow check of an instance receiver: (capacity, `__dict__` field).
-    shadow: Option<(u32, u32)>,
+    /// The `NoDict` shadow check of an instance receiver.
+    shadow: Option<WrapperShadow>,
 }
 
 /// The [`WrapperPlan`] of `LOAD_METHOD A, B, C` for the receiver in B now: the site's name
@@ -1303,7 +1415,14 @@ fn wrapper_plan(rec: &Recorder, insn: &Insn) -> Option<WrapperPlan> {
         match objects::attrs::shadow_check(owner, name)? {
             objects::attrs::ShadowCheck::None => None,
             objects::attrs::ShadowCheck::NoDict { field } => {
-                Some((no_dict(rt, object, field)?, field))
+                if Gc::<Instance>::downcast(object).is_some_and(|inst| inst.limit() != 0) {
+                    Some(WrapperShadow::Inline)
+                } else if field == u32::from(instance::INLINE_DICT_FIELD) {
+                    no_dict(rt, object, field)?;
+                    Some(WrapperShadow::RetiredInlineDict)
+                } else {
+                    Some(WrapperShadow::Trailing(no_dict(rt, object, field)?, field))
+                }
             }
         }
     };
@@ -1330,25 +1449,39 @@ fn wrapper_method(rec: &mut Recorder, insn: &Insn, plan: WrapperPlan) -> RecResu
     let rt = runtime(rec);
     let class = if plan.on_class {
         guard_type_is(rec, receiver, rt.ty(BuiltinType::Type))?;
-        let loaded = rec.emit(
-            IrOp::FLOAD,
-            IrType::U32,
-            receiver.0,
-            Field::TypeVersion as u16,
-        )?;
+        let loaded = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::TypeVersion as u16)?;
         let expected = k32(rec, plan.version)?;
         rec.guard(IrOp::EQ, loaded, expected)?;
-        // A version belongs to one type only: the guard fixes the class, which goes to A+2 as
-        // a constant (the call's lowering reads window constants, not the interpreter's
-        // registers, which hold a bound method and `NO_SELF` instead).
+        // A unique version fixes the class, which goes to A+2 as a constant.
         rec.kobj(rec.value(insn.b))?
     } else {
         guard_type_version(rec, receiver, plan.version)?;
-        if let Some((capacity, field)) = plan.shadow {
-            let at = field_ref(rec, receiver, capacity, field)?;
-            let dict = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
-            let unbound = kval(rec, Value::UNBOUND)?;
-            rec.guard(IrOp::EQ, dict, unbound)?;
+        match plan.shadow {
+            None => {}
+            Some(WrapperShadow::Inline) => {
+                let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
+                let mask = k32(rec, LIMIT_MASK)?;
+                let limit = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+                let zero = k32(rec, 0)?;
+                rec.guard(IrOp::NE, limit, zero)?;
+            }
+            Some(WrapperShadow::RetiredInlineDict) => {
+                let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
+                let mask = k32(rec, LIMIT_MASK)?;
+                let limit = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+                let zero = k32(rec, 0)?;
+                rec.guard(IrOp::EQ, limit, zero)?;
+                let at = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, 0)?;
+                let dict = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+                let unbound = kval(rec, Value::UNBOUND)?;
+                rec.guard(IrOp::EQ, dict, unbound)?;
+            }
+            Some(WrapperShadow::Trailing(capacity, field)) => {
+                let at = field_ref(rec, receiver, capacity, field)?;
+                let dict = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+                let unbound = kval(rec, Value::UNBOUND)?;
+                rec.guard(IrOp::EQ, dict, unbound)?;
+            }
         }
         let ty = rt.type_of(rec.value(insn.b));
         rec.kobj(ty.value(rt))?
@@ -1519,10 +1652,14 @@ fn store_namespace(rec: &mut Recorder, at: StoreAt, version: u32, name: Value) -
 /// `false` for anything else (nothing emitted).
 fn store_inline(rec: &mut Recorder, at: StoreAt, version: u32, index: u32) -> RecResult<bool> {
     let object = rec.value(at.receiver);
-    let planned = version != 0 && runtime(rec).type_of(object).version.get() == version;
-    // SAFETY: the version matched one recorded for an inline-values plan: an Instance.
-    let bound = planned && unsafe { instance::inline_value_unchecked(object, index) }.is_some();
-    let append = planned && !bound && appendable(object, index);
+    if version == 0 || runtime(rec).type_of(object).version.get() != version {
+        return Ok(false);
+    }
+    let Some(observed) = Gc::<Instance>::downcast(object) else {
+        return Ok(false);
+    };
+    let bound = instance::inline_value(object, index).is_some();
+    let append = observed.used() == index as usize && observed.limit() > index as usize;
     if !bound && !append {
         return Ok(false);
     }
@@ -1532,30 +1669,22 @@ fn store_inline(rec: &mut Recorder, at: StoreAt, version: u32, index: u32) -> Re
     let value = value_ref(rec, at.value)?;
     guard_shape(rec, receiver, object, version)?;
     if bound {
-        let slot = inline_slot(rec, receiver, index)?;
+        let slot = inline_slot(rec, receiver, observed, index)?;
         let old = rec.emit(IrOp::ILOAD, IrType::VAL, slot.0, 0)?;
         let unbound = kval(rec, Value::UNBOUND)?;
         rec.guard(IrOp::NE, old, unbound)?;
         rec.emit(IrOp::ISTORE, IrType::NIL, slot.0, value.0)?;
     } else {
-        // `used == index` and `limit > index`: the append's two conditions.
+        // One guard checks both append conditions and lets the next aux be a constant.
+        let observed_aux = observed.header().aux();
         let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
-        let used_mask = k32(rec, USED_MASK)?;
-        let used = rec.emit(IrOp::BAND, IrType::U32, aux.0, used_mask.0)?;
-        let expected = k32(rec, index << USED_SHIFT)?;
-        rec.guard(IrOp::EQ, used, expected)?;
-        let limit_mask = k32(rec, LIMIT_MASK)?;
-        let limit = rec.emit(IrOp::BAND, IrType::U32, aux.0, limit_mask.0)?;
-        let needed = k32(rec, (index + 1) << LIMIT_SHIFT)?;
-        rec.guard(IrOp::UGE, limit, needed)?;
+        let expected = k32(rec, observed_aux)?;
+        rec.guard(IrOp::EQ, aux, expected)?;
         let lit = u16::try_from(index).map_err(|_| Abort("inline index out of range"))?;
         let slot = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, lit)?;
         // The value first, then the count that makes the collector trace it.
         rec.emit(IrOp::ISTORE, IrType::NIL, slot.0, value.0)?;
-        let rest_mask = k32(rec, !USED_MASK)?;
-        let rest = rec.emit(IrOp::BAND, IrType::U32, aux.0, rest_mask.0)?;
-        let raised = k32(rec, (index + 1) << USED_SHIFT)?;
-        let next = rec.emit(IrOp::BOR, IrType::U32, rest.0, raised.0)?;
+        let next = k32(rec, instance::aux_with_used(observed_aux, index + 1))?;
         let field = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::HdrAux as u16)?;
         rec.emit(IrOp::FSTORE, IrType::NIL, field.0, next.0)?;
     }
@@ -1571,7 +1700,10 @@ fn store_field(rec: &mut Recorder, at: StoreAt, version: u32, field: u32) -> Rec
     let object = rec.value(at.receiver);
     let rt = runtime(rec);
     let ty = rt.type_of(object);
-    if version == 0 || ty.version.get() != version || field >= u32::from(ty.layout().fields) {
+    if version == 0
+        || ty.version.get() != version
+        || field >= instance::trailing_fields(ty.layout()) as u32
+    {
         return Ok(false);
     }
     let capacity = instance_fields(rt, object, field);
@@ -1596,24 +1728,6 @@ fn store_field(rec: &mut Recorder, at: StoreAt, version: u32, field: u32) -> Rec
 
 /// The `limit` count of an instance's `hdr.aux` word, in place (bits 16..24).
 const LIMIT_MASK: u32 = 0x00ff_0000;
-/// Bit position of `limit` in `hdr.aux`.
-const LIMIT_SHIFT: u32 = 16;
-
-/// Whether the next inline value of the instance `object` (whose type version matched an
-/// inline-values plan) is `index`, within its limit: the append case of a store.
-const fn appendable(object: Value, index: u32) -> bool {
-    // SAFETY: a matched inline-values plan proves an `Instance`, whose header word `aux` is
-    // readable; `hdr.aux` is jit-ir.md §4's offset of it.
-    let aux = unsafe {
-        object
-            .as_ptr::<u32>()
-            .add((Field::HdrAux.offset() / 4) as usize)
-            .read()
-    };
-    let used = (aux & USED_MASK) >> USED_SHIFT;
-    let limit = (aux & LIMIT_MASK) >> LIMIT_SHIFT;
-    used == index && index < limit
-}
 
 // ── items ───────────────────────────────────────────────────────────────────────────────
 
@@ -3251,15 +3365,18 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
             }
             // The closure tuple and its entries are immutable; only the contents
             // of the cells can change. Inlined callees already have an identity guard.
-            // Specialize a trace root frame only for observed JS self recursion, rather
-            // than binding every trace to particular instances of its closures.
-            let self_load = load
+            // Specialize a JS trace root frame for observed self recursion or captured
+            // classes (e.g. `static` methods referencing their own class), avoiding a
+            // 4-load `frame -> func -> closure -> cell` chain on every call.
+            let specialize_root = load
                 && code.has_flags(CodeFlags::JS)
                 && rec.inlined_function().is_none()
                 && rec.generator().is_none()
-                && cell_contents(cell) == Some(frame_function_value(rec));
-            if func.is_const() || self_load {
-                if self_load {
+                && cell_contents(cell).is_some_and(|val| {
+                    val == frame_function_value(rec) || Gc::<Type>::downcast(val).is_some()
+                });
+            if func.is_const() || specialize_root {
+                if !func.is_const() {
                     calls::guard_identity(rec, func, frame_function_value(rec))?;
                 }
                 return Ok(Some((rec.kobj(cell)?, cell)));
@@ -3395,7 +3512,7 @@ pub(super) fn load_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let contents = rec.emit(IrOp::FLOAD, IrType::VAL, cell.0, Field::CellContents as u16)?;
     let result = if cell.is_const()
         && rec.code().has_flags(CodeFlags::JS)
-        && value == frame_function_value(rec)
+        && (value == frame_function_value(rec) || Gc::<Type>::downcast(value).is_some())
     {
         // A reassignment (including Python's `cell_contents`) exits before the load.
         // This does not guard the callee's code: that remains the call site's job.

@@ -69,9 +69,9 @@ pub struct IrBuf {
     /// The address of the runtime's table of one-character Latin-1 strs, when the trace
     /// loads from it (0 otherwise).
     char_table: u64,
-    /// Immutable allocation facts keyed by a rooted constant: dict template shape or
-    /// instance class capacity. Empty for parsed IR.
-    allocation_shapes: Vec<(IrRef, u16)>,
+    /// Immutable allocation facts, keyed by the rooted constant: the shape of a dict
+    /// template, or a fresh instance of a class's initial `hdr.aux`. Empty for parsed IR.
+    allocation_shapes: Vec<(IrRef, u32)>,
     /// The sites `PROF` op1 names (`--cpu-prof`); the installed trace keeps them.
     pub sample_sites: Vec<SampleSite>,
 }
@@ -394,11 +394,11 @@ impl IrBuf {
     }
 
     /// Only live recording supplies this proof; an IR constant is not itself a safe address.
-    pub(crate) fn allocation_shape(&self, template: IrRef) -> Option<u16> {
+    pub(crate) fn allocation_shape(&self, template: IrRef) -> Option<u32> {
         self.allocation_shapes.iter().find(|entry| entry.0 == template).map(|entry| entry.1)
     }
 
-    pub(crate) fn note_allocation_shape(&mut self, template: IrRef, shape: u16) {
+    pub(crate) fn note_allocation_shape(&mut self, template: IrRef, shape: u32) {
         if self.allocation_shape(template).is_none() {
             self.allocation_shapes.push((template, shape));
         }
