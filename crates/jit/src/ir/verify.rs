@@ -426,54 +426,121 @@ impl Checker<'_> {
 
     /// Debug check of pointers into a container's buffer (`FLOAD list.items`, `dict.entries`,
     /// `dict.indices` and `AREF`/`ADD` addresses derived from them): no use after a `CALLS` or
-    /// `CALLG` that comes between it and its definition (or, for a use in the loop body of a
-    /// definition before `LOOP`, anywhere in the body), since such a call may grow and move the
-    /// buffer (`list_append`, `list_extend`, `dict_set`, …). `opt::mem` kills those loads at
-    /// such calls; this checks the recorder and the loop optimiser never reuse one.
+    /// `CALLG` that may resize that container kind and comes between it and its definition (or,
+    /// for a use in the loop body of an unrenewed definition before `LOOP`, anywhere in the
+    /// body), since such a call may grow and move the buffer (`list_append`, `list_extend`,
+    /// `dict_set`, …). A pre-roll buffer pointer renewed at the back edge by a `PHI` is valid in
+    /// the body until the first call that may resize it (the `PHI` arm checks both operands up
+    /// to `LOOP` and the back edge). `opt::mem` kills those loads at resizing calls; this checks
+    /// the recorder and the loop optimiser never reuse one.
     fn check_buffer_pointers(&self) -> Res {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BufferKind {
+            List,
+            Dict,
+        }
+        const CONFINED: u16 =
+            Effects::STORE_DICT.0 | Effects::STORE_LIST.0 | Effects::STORE_ITER.0;
         let buf = self.buf;
         let refs: Vec<IrRef> = buf.inst_refs().collect();
         let loop_ref = refs.iter().copied().find(|r| buf.op(*r) == IrOp::LOOP);
-        let resizes: Vec<IrRef> = refs
+        let resizes: Vec<(IrRef, bool, bool)> = refs
             .iter()
             .copied()
-            .filter(|r| matches!(buf.op(*r), IrOp::CALLS | IrOp::CALLG))
+            .filter_map(|r| {
+                let ins = buf.ins(r);
+                match ins.op() {
+                    IrOp::CALLG => Some((r, true, true)),
+                    IrOp::CALLS => {
+                        let Some(info) = self.calls.and_then(|c| c.get(usize::from(ins.op2)))
+                        else {
+                            return Some((r, true, true));
+                        };
+                        let e = info.effects;
+                        if e.contains(Effects::PYTHON) {
+                            return Some((r, true, true));
+                        }
+                        if !e.contains(Effects::STORE) {
+                            return None;
+                        }
+                        if e.0 & CONFINED == 0 {
+                            return Some((r, true, true));
+                        }
+                        let list = e.contains(Effects::STORE_LIST);
+                        let dict = e.contains(Effects::STORE_DICT);
+                        (list || dict).then_some((r, list, dict))
+                    }
+                    _ => None,
+                }
+            })
             .collect();
-        let mut derived = vec![false; refs.len()];
-        let is_derived = |derived: &[bool], r: IrRef| {
-            !r.is_const()
-                && r.0 >= REF_BIAS
-                && derived.get((r.0 - REF_BIAS) as usize) == Some(&true)
+        let mut derived: Vec<Option<BufferKind>> = vec![None; refs.len()];
+        let kind_of = |derived: &[Option<BufferKind>], r: IrRef| -> Option<BufferKind> {
+            (!r.is_const() && r.0 >= REF_BIAS)
+                .then(|| derived.get((r.0 - REF_BIAS) as usize).copied().flatten())
+                .flatten()
         };
         for (i, &r) in refs.iter().enumerate() {
             let ins = buf.ins(r);
             derived[i] = match ins.op() {
-                IrOp::FLOAD => matches!(
-                    Field::from_u16(ins.op2),
-                    Some(Field::ListItems | Field::DictEntries | Field::DictIndices)
-                ),
-                IrOp::AREF | IrOp::ADD => {
-                    ins.t.base() == IrType::PTR && is_derived(&derived, ins.ref1())
+                IrOp::FLOAD => match Field::from_u16(ins.op2) {
+                    Some(Field::ListItems) => Some(BufferKind::List),
+                    Some(Field::DictEntries | Field::DictIndices) => Some(BufferKind::Dict),
+                    _ => None,
+                },
+                IrOp::AREF | IrOp::ADD if ins.t.base() == IrType::PTR => {
+                    kind_of(&derived, ins.ref1())
                 }
-                _ => false,
+                _ => None,
             };
         }
-        let between = |from: IrRef, to: IrRef| resizes.iter().any(|&p| from < p && p < to);
+        let resizes_kind = |(_, list, dict): &(IrRef, bool, bool), kind: BufferKind| match kind {
+            BufferKind::List => *list,
+            BufferKind::Dict => *dict,
+        };
+        let between = |from: IrRef, to: IrRef, kind: BufferKind| {
+            resizes
+                .iter()
+                .any(|entry| entry.0 > from && entry.0 < to && resizes_kind(entry, kind))
+        };
+        let phi_renewed = |d: IrRef, l: IrRef, kind: BufferKind| {
+            let mut found = false;
+            for &r in &refs {
+                let p = buf.ins(r);
+                if p.op() == IrOp::PHI && p.ref1() == d {
+                    found = true;
+                    if p.ref2() <= l || kind_of(&derived, p.ref2()) != Some(kind) {
+                        return false;
+                    }
+                }
+            }
+            found
+        };
         for &u in &refs {
             let ins = buf.ins(u);
             let info = ins.op().info();
             for (mode, operand) in [(info.op1, ins.op1), (info.op2, ins.op2)] {
                 let d = IrRef(operand);
-                if mode != Operand::Ref || !is_derived(&derived, d) {
+                let Some(kind) = (mode == Operand::Ref)
+                    .then(|| kind_of(&derived, d))
+                    .flatten()
+                else {
                     continue;
-                }
+                };
                 // A PHI's operands are used at the back edge, i.e. at the next iteration's start.
                 let stale = match (ins.op(), loop_ref) {
-                    (IrOp::PHI, Some(l)) => between(d, if d < l { l } else { buf.nins() }),
+                    (IrOp::PHI, Some(l)) => between(d, if d < l { l } else { buf.nins() }, kind),
                     (_, Some(l)) if d < l && u > l => {
-                        between(d, l) || resizes.iter().any(|&p| p > l)
+                        if phi_renewed(d, l, kind) {
+                            between(d, u, kind)
+                        } else {
+                            between(d, l, kind)
+                                || resizes
+                                    .iter()
+                                    .any(|entry| entry.0 > l && resizes_kind(entry, kind))
+                        }
                     }
-                    _ => between(d, u),
+                    _ => between(d, u, kind),
                 };
                 ensure(!stale, || {
                     format!(
@@ -1749,6 +1816,129 @@ snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
             check(&body("0005 val CALLS 0002 call:7\n")),
             "trace: 0006: buffer pointer 0004 used after a call that may resize its owner"
         );
+    }
+
+    #[test]
+    fn buffer_pointers_allow_phi_renewed_but_reject_unrenewed_and_late_uses() {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let header = "k K004 i64 KI64 0\n0000 ptr BASE #0 #0\n0001 ptr TH\n\
+snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
+0002 > dict SLOAD #0 #0x1\n";
+        // Pre-roll buffer pointer renewed by a PHI after the body's resizing call, used before it.
+        let renewed = format!(
+            "{header}\
+0003 + ptr FLOAD 0002 dict.entries\n\
+0004 > nil LOOP\n\
+0005 ptr AREF 0003 K004\n\
+0006 val ALOAD 0005\n\
+0007 nil CALLS - call:0\n\
+0008 ptr FLOAD 0002 dict.entries\n\
+0009 ptr PHI 0003 0008\n"
+        );
+        assert_eq!(check(&renewed), "ok");
+        // Unrenewed pre-roll buffer pointer is stale on the next iteration even if used before CALLS.
+        let unrenewed = format!(
+            "{header}\
+0003 ptr FLOAD 0002 dict.entries\n\
+0004 > nil LOOP\n\
+0005 ptr AREF 0003 K004\n\
+0006 val ALOAD 0005\n\
+0007 nil CALLS - call:0\n"
+        );
+        assert_eq!(
+            check(&unrenewed),
+            "trace: 0005: buffer pointer 0003 used after a call that may resize its owner"
+        );
+        // Renewed PHI pointer still cannot be used after the body's resizing call.
+        let late_use = format!(
+            "{header}\
+0003 + ptr FLOAD 0002 dict.entries\n\
+0004 > nil LOOP\n\
+0005 nil CALLS - call:0\n\
+0006 ptr AREF 0003 K004\n\
+0007 val ALOAD 0006\n\
+0008 ptr FLOAD 0002 dict.entries\n\
+0009 ptr PHI 0003 0008\n"
+        );
+        assert_eq!(
+            check(&late_use),
+            "trace: 0006: buffer pointer 0003 used after a call that may resize its owner"
+        );
+        // Renewed PHI's back-edge value cannot be followed by a resizing call before the back edge.
+        let stale_back = format!(
+            "{header}\
+0003 + ptr FLOAD 0002 dict.entries\n\
+0004 > nil LOOP\n\
+0005 ptr AREF 0003 K004\n\
+0006 val ALOAD 0005\n\
+0007 ptr FLOAD 0002 dict.entries\n\
+0008 nil CALLS - call:0\n\
+0009 ptr PHI 0003 0007\n"
+        );
+        assert_eq!(
+            check(&stale_back),
+            "trace: 0009: buffer pointer 0007 used after a call that may resize its owner"
+        );
+        // An unrenewed derived AREF stays stale across iterations even if its base has a PHI.
+        let unrenewed_derived = format!(
+            "{header}\
+0003 + ptr FLOAD 0002 dict.entries\n\
+0004 ptr AREF 0003 K004\n\
+0005 > nil LOOP\n\
+0006 val ALOAD 0004\n\
+0007 nil CALLS - call:0\n\
+0008 ptr FLOAD 0002 dict.entries\n\
+0009 ptr PHI 0003 0008\n"
+        );
+        assert_eq!(
+            check(&unrenewed_derived),
+            "trace: 0006: buffer pointer 0004 used after a call that may resize its owner"
+        );
+    }
+
+    #[test]
+    fn buffer_pointers_honour_confined_store_effects() {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let call = |name, effects| CallInfo {
+            name,
+            addr: 0,
+            args: &[ArgKind::Thread],
+            ret: IrType::NIL,
+            effects,
+            result: crate::ir::RetAbi::Exact,
+        };
+        let calls = [
+            call("store_list", Effects::STORE.with(Effects::STORE_LIST)),
+            call("store_dict", Effects::STORE.with(Effects::STORE_DICT)),
+            call("store_iter", Effects::STORE.with(Effects::STORE_ITER)),
+            call("store_any", Effects::STORE),
+            call("store_py", Effects::STORE.with(Effects::STORE_LIST).with(Effects::PYTHON)),
+        ];
+        let trace = |ty: &str, field: &str, id: usize| {
+            ir(&format!(
+                "k K004 i64 KI64 0\n0000 ptr BASE #0 #0\n0001 ptr TH\n\
+snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
+0002 > {ty} SLOAD #0 #0x1\n\
+0003 ptr FLOAD 0002 {field}\n\
+0004 nil CALLS - call:{id}\n\
+0005 ptr AREF 0003 K004\n\
+0006 val ALOAD 0005\n"
+            ))
+        };
+        assert_eq!(verify(&trace("dict", "dict.entries", 0), Some(&calls)), Ok(()));
+        assert_eq!(verify(&trace("dict", "dict.entries", 2), Some(&calls)), Ok(()));
+        assert!(verify(&trace("dict", "dict.entries", 1), Some(&calls)).is_err());
+        assert!(verify(&trace("dict", "dict.entries", 3), Some(&calls)).is_err());
+        assert!(verify(&trace("dict", "dict.entries", 4), Some(&calls)).is_err());
+        assert_eq!(verify(&trace("list", "list.items", 1), Some(&calls)), Ok(()));
+        assert_eq!(verify(&trace("list", "list.items", 2), Some(&calls)), Ok(()));
+        assert!(verify(&trace("list", "list.items", 0), Some(&calls)).is_err());
+        assert!(verify(&trace("list", "list.items", 3), Some(&calls)).is_err());
+        assert!(verify(&trace("list", "list.items", 4), Some(&calls)).is_err());
     }
 
     #[test]

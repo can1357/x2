@@ -108,6 +108,9 @@ pub(super) fn guard_type_version(rec: &mut Recorder, object: IrRef, version: u32
 /// Guards that the heap object `object` has exactly the type `ty`: its `hdr.type` word is
 /// that type's address.
 pub(super) fn guard_type_is(rec: &mut Recorder, object: IrRef, ty: Gc<Type>) -> RecResult<()> {
+    // Loading the exact str type via the immutable template need not force a NEWSTR
+    // into existence.
+    let object = super::join::contents(rec, object);
     // `__class__` assignment rejects objects whose type is immutable (except `module`
     // subclasses), so a rooted constant `KOBJ` of such a type keeps its `hdr.type` forever.
     if object.is_const() && rec.ir().op(object) == IrOp::KOBJ {
