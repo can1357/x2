@@ -1,17 +1,18 @@
 //! JS `RegExp`, with a native ECMAScript regular expression engine.
 //!
 //! A `RegExp` keeps its source, its flags and its compiled program in fields; `lastIndex`
-//! is an own writable, non-enumerable data property in its instance dict. Programs are
-//! compiled once per source and flags ([`syntax`] parses the pattern, [`matcher`] compiles
-//! and runs it over UTF-16 code units) and shared through a small per-thread cache, since a
-//! regular expression literal creates a new object at every evaluation.
+//! is an own writable, non-enumerable data property in its instance dict. A pattern is
+//! parsed when its `RegExp` is created ([`syntax`], which reports every `SyntaxError`) and
+//! compiled when it first runs ([`matcher`] compiles and runs it over UTF-16 code units).
+//! Programs are compiled once per source and flags and shared through a small per-thread
+//! cache, since a regular expression literal creates a new object at every evaluation.
 
 mod charset;
 mod jit;
 mod matcher;
 mod syntax;
 
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ use super::{
 use crate::registry::TypeKey;
 use crate::state::VmThread;
 use matcher::{Program, UNSET};
+use syntax::Pattern;
 
 /// The source field.
 const SOURCE: u32 = 0;
@@ -116,49 +118,77 @@ impl Flags {
     const fn full_unicode(self) -> bool {
         self.unicode || self.sets
     }
+
+    /// The flags pattern modifiers can change.
+    const fn mode(self) -> syntax::Mode {
+        syntax::Mode { ignore_case: self.ignore_case, multiline: self.multiline, dot_all: self.dot_all }
+    }
 }
 
-/// A `RegExp`'s compiled program and flags.
+/// A `RegExp`'s flags and program.
+///
+/// The program is compiled on first use: a module creates many patterns while it loads that
+/// start-up never runs, and parsing alone finds every `SyntaxError`.
 struct Compiled {
-    program: Arc<Program>,
     flags: Flags,
+    program: OnceCell<Arc<Program>>,
+    /// The parsed pattern and its [`PROGRAMS`] key until `program` is compiled.
+    pending: Cell<Option<(Pattern, ProgramKey)>>,
 }
 
 // SAFETY: the payload holds no GC references.
 unsafe impl NativeObject for Compiled {}
 
+/// A program's source units and flags.
+type ProgramKey = (Vec<u16>, String);
+
 thread_local! {
     /// Programs by source units and flags. Bounded: cleared when it grows past the limit.
-    static PROGRAMS: RefCell<HashMap<(Vec<u16>, String), Arc<Program>>> = RefCell::new(HashMap::new());
+    static PROGRAMS: RefCell<HashMap<ProgramKey, Arc<Program>>> = RefCell::new(HashMap::new());
 }
 
 const CACHE_LIMIT: usize = 512;
 
-/// Compiles `source` for `flags`, or the `SyntaxError` detail.
-fn compile(source: &[u16], flags_text: &str, flags: Flags) -> Result<Arc<Program>, &'static str> {
-    let key = (source.to_vec(), flags_text.to_owned());
-    if let Some(program) = PROGRAMS.with(|cache| cache.borrow().get(&key).cloned()) {
-        return Ok(program);
-    }
-    let unicode = flags.full_unicode();
-    let chars: Vec<u32> = if unicode {
-        char::decode_utf16(source.iter().copied())
-            .map(|c| c.map_or_else(|lone| u32::from(lone.unpaired_surrogate()), u32::from))
-            .collect()
-    } else {
-        source.iter().map(|&u| u32::from(u)).collect()
-    };
-    let mode = syntax::Mode { ignore_case: flags.ignore_case, multiline: flags.multiline, dot_all: flags.dot_all };
-    let pattern = syntax::parse(&chars, unicode, flags.sets, mode)?;
-    let program = Arc::new(matcher::compile(pattern, mode, unicode, flags.sets));
-    PROGRAMS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= CACHE_LIMIT {
-            cache.clear();
+impl Compiled {
+    /// The `RegExp` state for `source` and `flags`: its program when [`PROGRAMS`] has it,
+    /// else its parsed pattern; or the `SyntaxError` detail.
+    fn new(source: &[u16], flags_text: &str, flags: Flags) -> Result<Self, &'static str> {
+        let key = (source.to_vec(), flags_text.to_owned());
+        if let Some(program) = PROGRAMS.with(|cache| cache.borrow().get(&key).cloned()) {
+            return Ok(Self { flags, program: OnceCell::from(program), pending: Cell::new(None) });
         }
-        cache.insert(key, Arc::clone(&program));
-    });
-    Ok(program)
+        let unicode = flags.full_unicode();
+        let chars: Vec<u32> = if unicode {
+            char::decode_utf16(source.iter().copied())
+                .map(|c| c.map_or_else(|lone| u32::from(lone.unpaired_surrogate()), u32::from))
+                .collect()
+        } else {
+            source.iter().map(|&u| u32::from(u)).collect()
+        };
+        let pattern = syntax::parse(&chars, unicode, flags.sets, flags.mode())?;
+        Ok(Self { flags, program: OnceCell::new(), pending: Cell::new(Some((pattern, key))) })
+    }
+
+    /// The program, compiled on the first call (or taken from [`PROGRAMS`]).
+    fn program(&self) -> Arc<Program> {
+        let program = self.program.get_or_init(|| {
+            let (pattern, key) = self.pending.take().expect("an uncompiled RegExp keeps its pattern");
+            if let Some(program) = PROGRAMS.with(|cache| cache.borrow().get(&key).cloned()) {
+                return program;
+            }
+            let flags = self.flags;
+            let program = Arc::new(matcher::compile(pattern, flags.mode(), flags.full_unicode(), flags.sets));
+            PROGRAMS.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.len() >= CACHE_LIMIT {
+                    cache.clear();
+                }
+                cache.insert(key, Arc::clone(&program));
+            });
+            program
+        });
+        Arc::clone(program)
+    }
 }
 
 /// `EscapeRegExpPattern`: the `source` that reparses to the same pattern.
@@ -380,7 +410,7 @@ fn compiled(rt: &mut Rt, re: Value) -> PyResult<(Arc<Program>, Flags)> {
     if is_regexp(rt, re) {
         let program = instance::field(rt, re, PROGRAM);
         if let Some(compiled) = native::get::<Compiled>(&program) {
-            return Ok((Arc::clone(&compiled.program), compiled.flags));
+            return Ok((compiled.program(), compiled.flags));
         }
     }
     Err(type_error(rt, "RegExp method called on an incompatible receiver"))
@@ -500,8 +530,8 @@ fn regexp_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             return Err(syntax_error(rt, format_args!("Invalid regular expression flags '{flags_text}'")));
         };
         let units = utf16_units(Gc::<Str>::exact(source).expect("a string"));
-        let program = match compile(&units, &flags_text, parsed) {
-            Ok(program) => program,
+        let compiled = match Compiled::new(&units, &flags_text, parsed) {
+            Ok(compiled) => compiled,
             Err(detail) => {
                 let source = Gc::<Str>::exact(source).expect("a string");
                 let shown = borrowed_rust_text(&source);
@@ -509,7 +539,7 @@ fn regexp_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             }
         };
         let ty = registered(rt, &PROGRAM_TYPE)?;
-        let compiled = native::alloc(rt, ty, Compiled { program, flags: parsed })?;
+        let compiled = native::alloc(rt, ty, compiled)?;
         instance::set_field(rt, this, SOURCE, roots[0]);
         instance::set_field(rt, this, FLAGS, roots[1]);
         instance::set_field(rt, this, PROGRAM, compiled);
