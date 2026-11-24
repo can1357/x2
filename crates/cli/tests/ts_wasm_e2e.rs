@@ -359,6 +359,33 @@ console.log("host ok");
 }
 
 #[test]
+fn console_prints_python_values_without_a_js_object_model_as_their_repr() {
+    let s = Scratch::new("ts_console_python");
+    s.write(
+        "helper.py",
+        "class Grid:\n    __slots__ = ()\n    def __repr__(self):\n        return 'Grid(\\n  1)'\n",
+    );
+    let main = s.write(
+        "main.ts",
+        r#"
+import { Grid } from "./helper.py";
+import * as builtins from "py:builtins";
+import datetime from "py:datetime";
+
+console.log(builtins.tuple([1, 2]), builtins.bytes([65]), builtins);
+console.log({ day: datetime.date(2024, 1, 2), grid: Grid() });
+console.log(new ArrayBuffer(2), Object.create(null));
+"#,
+    );
+    assert_eq!(
+        run_ok(&[], &main).0,
+        "[Python tuple: (1, 2)] [Python bytes: b'A'] [Python module: <module 'builtins' (built-in)>]\n\
+         {\n  day: [Python date: datetime.date(2024, 1, 2)],\n  grid: [Python Grid: Grid(\n    1)],\n}\n\
+         ArrayBuffer(2) [ 0, 0 ] [Object: null prototype] {}\n"
+    );
+}
+
+#[test]
 fn typescript_file_cache_reuses_and_invalidates_the_compiled_source() {
     let scratch = Scratch::new("ts_file_cache");
     let source = scratch.write("entry.ts", "console.log('first');");

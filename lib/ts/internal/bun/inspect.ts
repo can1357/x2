@@ -1102,7 +1102,9 @@ type ConsoleTag =
     | "GetterSetter"
     | "CustomGetterSetter"
     | "Proxy"
-    | "RevokedProxy";
+    | "RevokedProxy"
+    /** x2: a Python value with no JS object model ({@link isForeignPython}). */
+    | "Python";
 
 interface ConsoleTagResult {
     tag: ConsoleTag;
@@ -1129,6 +1131,22 @@ interface ConsoleTagOptions {
 const NO_TAG_OPTIONS: ConsoleTagOptions = { hideGlobal: false, disableInspectCustom: false };
 
 const REACT_TRANSITIONAL_ELEMENT = Symbol.for("react.transitional.element");
+
+const ModuleType: Dynamic = builtins.type(builtins);
+
+/**
+ * A Python value with no JS object model: a module, or an object with no `__dict__` that is
+ * neither a dict (a JS object) nor of one of the runtime's JS types (module `js`: `WeakRef`,
+ * `ArrayBuffer`, …). It prints as `node:util`'s `inspect` prints it, `[Python <type>: <repr>]`.
+ */
+function isForeignPython(value: Dynamic): boolean {
+    if (builtins.isinstance(value, ModuleType)) return true;
+    return (
+        !builtins.isinstance(value, builtins.dict) &&
+        !builtins.hasattr(value, "__dict__") &&
+        builtins.type(value).__module__ !== "js"
+    );
+}
 
 /** Bun's console `Tag::get_advanced`. */
 function consoleTag(value: unknown, opts: ConsoleTagOptions): ConsoleTagResult {
@@ -1192,6 +1210,7 @@ function consoleTag(value: unknown, opts: ConsoleTagOptions): ConsoleTagResult {
     if (typed !== undefined) return { tag: "TypedArray", cell: typed === "Uint8Array" ? "Uint8Array" : "TypedArray" };
     if (isEvent(obj)) return { tag: "Event", cell: "Event" };
     if (isGeneratorObject(obj)) return { tag: "JSON", cell: "Object" };
+    if (isForeignPython(obj)) return { tag: "Python", cell: "Object" };
     return { tag: "Object", cell: "Object" };
 }
 
@@ -1591,6 +1610,13 @@ class ConsoleFormatter implements MatcherPrinter, WebFormatter {
                 return;
             case "Proxy":
                 return this.printProxy(value);
+            case "Python": {
+                const text = `[Python ${builtins.type(value).__name__}: ${builtins.repr(value)}]`;
+                this.addForNewLine(text.length);
+                const indented = text.replaceAll("\n", `\n${"  ".repeat(this.indent)}`);
+                this.out += this.c("<r><cyan>") + indented + this.c("<r>");
+                return;
+            }
         }
     }
 
