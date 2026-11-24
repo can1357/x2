@@ -3,7 +3,8 @@
 //
 // `import … from "bun"` loads this module; its default export is the `Bun` object. Members
 // arrive with the roadmap's milestones (docs/roadmap/bun-compat.md P5): processes (`spawn`,
-// `spawnSync`, `which`, `Terminal`, `argv`, `main`, `cwd`, `env`, `isMainThread`) and the
+// `spawnSync`, `which`, `Terminal`, `argv`, `main`, `cwd`, `env`, `isMainThread`), HTTP serving
+// (`serve`, internal:bun/serve) and the
 // runtime utilities the test harness needs (`gc`, `sleepSync`, `unsafe`, `version`,
 // `revision`, `version_with_sha`). Property attributes and order follow Bun's object.
 
@@ -27,6 +28,7 @@ import { hash } from "internal:bun/hash";
 import { YAML } from "internal:bun/yaml";
 import { plugin } from "internal:bun/plugin";
 import { semver } from "internal:bun/semver";
+import { serve } from "internal:bun/serve";
 import { SHA256 } from "internal:bun/sha256";
 import { $ } from "internal:bun/shell";
 import { spawn, spawnSync, startupEnv } from "internal:bun/spawn";
@@ -160,7 +162,7 @@ function getMain(): unknown {
 	return resolvedMain;
 }
 
-export { $, CryptoHasher, deepEquals, file, Glob, hash, plugin, randomUUIDv7, resolveSync, semver, SHA256, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
+export { $, CryptoHasher, deepEquals, file, Glob, hash, plugin, randomUUIDv7, resolveSync, semver, serve, SHA256, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
 export const main: unknown = getMain();
 
 const Bun: Dynamic = {};
@@ -198,6 +200,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["resolveSync", value(true, true, resolveSync)],
 	["revision", value(false, true, revision)],
 	["semver", value(false, true, semver)],
+	["serve", value(true, true, serve)],
 	["SHA256", value(true, true, SHA256)],
 	["sleep", value(true, true, sleep)],
 	["sleepSync", value(true, true, sleepSync)],

@@ -1249,6 +1249,18 @@ export class Server extends EventEmitter {
 		throw invalidArgValue("options", args[0], 'must have the property "port" or "path"');
 	}
 
+	/**
+	 * Node's `_listen2` (`setupListenHandle`): listens on the bound descriptor `fd` when one is
+	 * given, else binds `address` (`null`: every interface) and `port` now, without a lookup.
+	 * `'listening'` follows on the next tick; a bind failure is emitted as `'error'` then.
+	 */
+	_listen2(address: string | null, port: number, _addressType: number, backlog: number, fd?: number, flags = 0): void {
+		const st = this[kServerState];
+		if (typeof fd === "number" && fd >= 0) serverListening(this, st, fd, address ?? "", port);
+		// Bit 0 of `flags` is libuv's UV_TCP_IPV6ONLY.
+		else serverListenAt(this, st, address, port, backlog, (flags & 1) !== 0);
+	}
+
 	address(): Dynamic {
 		const handle = this._handle;
 		if (handle === null) return null;

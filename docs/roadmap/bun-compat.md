@@ -315,7 +315,10 @@ test runner. The offline package cache uses a different, older Wyhash algorithm;
 are not interchangeable.
 
 Milestones e and f depend on P7's socket reactor; g is a bundler implementation and the single
-largest work item in this roadmap.
+largest work item in this roadmap. Of e, `Bun.serve` runs over `node:http` on that reactor:
+`fetch`/`error` handlers, streamed request and response bodies, `idleTimeout`, Unix sockets and
+the `Server` members except WebSockets; `websocket`, `routes`, `static` and `tls` throw
+`ERR_NOT_IMPLEMENTED` (internal:bun/serve).
 
 ## P6 — `bun:` modules
 
