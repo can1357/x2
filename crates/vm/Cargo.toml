@@ -15,6 +15,7 @@ libc.workspace = true
 libuv-sys2 = { version = "1.53.1", features = ["skip-pkg-config"] }
 pybi.workspace = true
 num-bigint.workspace = true
+notify = "8.2.0"
 objects.workspace = true
 pal.workspace = true
 regex.workspace = true
@@ -23,9 +24,6 @@ toml.workspace = true
 ts.workspace = true
 unicode.workspace = true
 xutf.workspace = true
-
-[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
-notify = "8.2.0"
 
 [build-dependencies]
 compiler.workspace = true
