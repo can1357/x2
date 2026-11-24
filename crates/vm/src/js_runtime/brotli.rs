@@ -236,7 +236,7 @@ pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
     }
     for (key, name) in [(&ENCODER_TYPE, "BrotliEncoder"), (&DECODER_TYPE, "BrotliDecoder")] {
         let base = vm.rt.ty(BuiltinType::Object);
-        let ty = typeops::new_static_type(
+        let ty = super::native_expando::new_type(
             &mut vm.rt,
             &typeops::StaticTypeSpec {
                 name,

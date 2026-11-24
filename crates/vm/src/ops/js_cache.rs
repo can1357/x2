@@ -130,6 +130,13 @@ pub(super) enum Plan {
     // The attribute site's interned name remains rooted by its Code.
     Namespace { address: usize, version: u32, keys: u32, index: u32, name: Value },
     Method { address: usize, version: u32, function: Value, shadow: ShadowCheck, name: Value },
+    // Only fixed-name sites carry a name; Code already roots it. Computed sites
+    // compare the operand to the key in the live, version-pinned entry.
+    NativeEntry { version: u32, keys: u32, index: u32, name: Option<Value> },
+    NativePlain { version: u32, index: u32, name: Value },
+    // A private symbol miss on an exact Map/Set. The symbol is strong; the
+    // receiver is never retained. A zero own version means no attached storage.
+    NativeSymbolMiss { version: u32, own: u32, root: DictGuard, key: Value },
     ClassStatic { version: u32, member: js_runtime::ClassStatic },
     ClassPrototype { version: u32, prototype: Value },
     NativeGetter { address: usize, version: u32, descriptor: Value },
@@ -239,6 +246,9 @@ impl JsCache {
             if let Plan::AddDict { template, .. } = *plan {
                 tracer.value(template);
             }
+            if let Plan::NativeSymbolMiss { key, .. } = *plan {
+                tracer.value(key);
+            }
             // Wrappers and native getters are weak: a matching live type version pins them.
         }
     }
@@ -295,7 +305,7 @@ pub(super) unsafe fn install(
             cache.len = 0;
         } else {
             cache.insert(plan);
-            if matches!(plan, Plan::Prototype { .. } | Plan::AddDict { .. }) {
+            if matches!(plan, Plan::Prototype { .. } | Plan::AddDict { .. } | Plan::NativeSymbolMiss { .. }) {
                 rt.barrier(owner);
             }
         }
@@ -308,6 +318,77 @@ pub(super) unsafe fn install(
 fn exact_entry(rt: &Rt, map: Gc<Dict>, key: Value) -> Option<u32> {
     Gc::<Str>::exact(key)?;
     u32::try_from(dict::find_fast(rt, map, key)??).ok()
+}
+
+/// Find a primitive symbol by live identity, without running hash/equality.
+/// A foreign key anywhere in a general table could have intercepted the hash
+/// probe before the entry. Only all-string/symbol tables certify this shortcut.
+fn symbol_entry(rt: &Rt, map: Gc<Dict>, key: Value) -> Option<Option<u32>> {
+    if dict::has_only_exact_str_keys(&map) {
+        return Some(None);
+    }
+    let mut cursor = 0;
+    let mut found = None;
+    while let Some((stored, _)) = dict::next_item(map, &mut cursor) {
+        if stored == key {
+            found = Some(u32::try_from(cursor - 1).ok()?);
+            if map.shape.plain_table() { break; }
+        } else if !map.shape.plain_table() && !stored.is_str() && !js_runtime::napi_api::is_symbol(rt, stored) {
+            return None;
+        }
+    }
+    Some(found)
+}
+
+fn collection_type(rt: &Rt, object: Value) -> bool {
+    let ty = Some(rt.type_of(object));
+    ty == js_runtime::type_rt(rt, &js_runtime::JS_MAP_TYPE)
+        || ty == js_runtime::type_rt(rt, &js_runtime::JS_SET_TYPE)
+}
+
+/// The generic symbol walk on an exact collection checks the type namespaces
+/// and class prototype views before Object.prototype. A class version pins all
+/// of those except Object.prototype, which has its own keys guard.
+fn native_symbol_miss(rt: &mut Rt, object: Value, key: Value, own: u32) -> Option<Plan> {
+    if !collection_type(rt, object) { return None; }
+    let class = rt.type_of(object);
+    let version = class.version.get();
+    if version == 0 { return None; }
+    for base in objects::mro::mro_types(class) {
+        if symbol_entry(rt, js_runtime::type_namespace(base), key)?.is_some() { return None; }
+    }
+    if !js_runtime::instance_lookup_misses(rt, class, key) { return None; }
+    let root = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+    if symbol_entry(rt, root, key)?.is_some() { return None; }
+    Some(Plan::NativeSymbolMiss { version, own, root: absent_guard(rt, root)?, key })
+}
+
+fn native_entry(
+    rt: &mut Rt, object: Value, key: Value, map: Option<Gc<Dict>>, named: bool, read: bool,
+) -> Option<Plan> {
+    if !js_runtime::native_expando_cacheable_key(rt, object, key) { return None; }
+    let version = rt.type_of(object).version.get();
+    if version == 0 { return None; }
+    let symbol = js_runtime::napi_api::is_symbol(rt, key);
+    let Some(map) = map else {
+        return (symbol && read).then(|| native_symbol_miss(rt, object, key, 0)).flatten();
+    };
+    Gc::<Dict>::exact(map.value(rt))?;
+    if named && dict::learn_plain_table(rt, map) && let Some(index) = exact_entry(rt, map, key) {
+        return Some(Plan::NativePlain { version, index, name: key });
+    }
+    // Any integrity/descriptor change invalidates the keys version. Decline
+    // metadata even for a writable slot: a miss must let JS call the setter.
+    if dict::metadata(map).is_some() { return None; }
+    let keys = dict::keys_version(rt, map);
+    if keys == 0 { return None; }
+    let index = if symbol {
+        let Some(index) = symbol_entry(rt, map, key)? else {
+            return read.then(|| native_symbol_miss(rt, object, key, keys)).flatten();
+        };
+        index
+    } else { exact_entry(rt, map, key)? };
+    Some(Plan::NativeEntry { version, keys, index, name: named.then_some(key) })
 }
 
 fn namespace_plan(rt: &Rt, object: Value, name: Value, version: u32, keys: u32, index: u32) -> Option<Plan> {
@@ -462,6 +543,19 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
 }
 
 pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan> {
+    if js_runtime::typed_array::is_buffer_family(object) { return None; }
+    let native = js_runtime::native_expando_receiver(rt, object);
+    if native && !js_runtime::native_expando_cacheable_key(rt, object, name) { return None; }
+    if native && let Some(map) = js_runtime::native_expando_storage(rt, object) {
+        if op == Op::JS_LOAD_METHOD
+            && Gc::<Str>::exact(name).is_some_and(|s| matches!(string::narrow_units(&s), Some(b"call" | b"apply")))
+        {
+            // The lowered-call diagnostic depends on the calling bytecode when
+            // an own value is not callable; it can change without re-versioning.
+            return None;
+        }
+        return native_entry(rt, object, name, Some(map), true, op != Op::JS_SET_PROP);
+    }
     if js_runtime::uses_instance_descriptors(rt, object) { return None; }
     if let Some(map) = Gc::<Dict>::downcast(object) {
         if object.is_dict() && dict::learn_plain_table(rt, map)
@@ -540,10 +634,26 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
         // type's version pins, staged with the object as its receiver.
         if js_runtime::uses_python_methods(rt, object)
             && let attrs::MethodPlan::Method { type_version: version, function, shadow } = attrs::probe_method(rt, object, name).ok()?
+            // The NoDict check below reads the enrolled class's actual
+            // expando slot and declines metadata or a shadowing own key.
+            && (!native || matches!(shadow, ShadowCheck::NoDict { .. }))
         {
             let address = rt.type_of(object).as_ptr().addr();
             return Some(Plan::Method { address, version, function, shadow, name });
         }
+    }
+    // Without an own slot, native stores must still apply JS inheritance and
+    // descriptor rules. Only the exact collections' native size getter is an
+    // inherited property load supported below.
+    if native {
+        if op == Op::JS_GET_PROP && collection_type(rt, object) && is_size(name)
+            && js_runtime::uses_python_methods(rt, object)
+            && let Ok(LoadPlan::NativeGetter { type_version: version, descriptor }) = attrs::probe_load(rt, object, name)
+        {
+            let address = rt.type_of(object).as_ptr().addr();
+            return Some(Plan::NativeGetter { address, version, descriptor });
+        }
+        return None;
     }
     let instance = Gc::<Instance>::downcast(object)?;
     let ty = instance.ty();
@@ -558,15 +668,6 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
         LoadPlan::Property { type_version: version, .. } if op == Op::JS_GET_PROP => {
             let (descriptor, _) = js_runtime::ordinary_getter(rt, object, Gc::<Str>::exact(name)?)?;
             Some(Plan::Getter { version, descriptor })
-        }
-        LoadPlan::NativeGetter { type_version: version, descriptor }
-            if op == Op::JS_GET_PROP
-                && (js_runtime::type_rt(rt, &js_runtime::JS_MAP_TYPE) == Some(ty)
-                    || js_runtime::type_rt(rt, &js_runtime::JS_SET_TYPE) == Some(ty)) =>
-        {
-            // These receivers reach ordinary descriptor lookup without an exotic
-            // property hook. Keep other JS receiver families on their own paths.
-            Some(Plan::NativeGetter { address, version, descriptor })
         }
         LoadPlan::Method { type_version: version, function, shadow }
             if op == Op::JS_LOAD_METHOD && Gc::<Function>::exact(function).is_some() =>
@@ -611,7 +712,16 @@ pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value, read: bool) -> 
         }
         return data_entry(rt, object, map, key, read);
     }
+    if js_runtime::native_expando_receiver(rt, object) {
+        let map = js_runtime::native_expando_storage(rt, object);
+        return native_entry(rt, object, key, map, false, read);
+    }
     js_runtime::inline_symbol_slot(rt, object, key).map(|(version, index)| Plan::Symbol { version, index })
+}
+
+#[inline(always)]
+fn is_size(name: Value) -> bool {
+    Gc::<Str>::exact(name).is_some_and(|name| string::narrow_units(&name) == Some(b"size"))
 }
 
 #[inline(always)]
@@ -669,8 +779,30 @@ fn guarded_elem_key(map: Gc<Dict>, index: u32, key: Value, leaf: bool) -> bool {
 }
 
 #[inline(always)]
-fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
+fn native_plain_entry(
+    rt: &Rt, object: Value, version: u32, index: u32, name: Value, leaf: bool,
+) -> Option<(Gc<Dict>, u32, Value)> {
+    if rt.type_of(object).version.get() != version { return None; }
+    let map = js_runtime::native_expando_storage(rt, object)?;
+    if !map.shape.plain_table() && (leaf || !dict::learn_plain_table(rt, map)) { return None; }
+    if let Some(value) = dict::plain_entry(map, index, name) { return Some((map, index, value)); }
+    if leaf { return None; }
+    // Different insertion order on a certified table: locate the current entry
+    // rather than spending the site's miss budget on another native object.
+    let index = exact_entry(rt, map, name)?;
+    Some((map, index, unsafe { dict::value_at(map, index) }))
+}
+
+#[inline(always)]
+fn prop_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<Value> {
     match *plan {
+        Plan::NativePlain { version, index, name } => native_plain_entry(rt, object, version, index, name, leaf)
+            .map(|(_, _, value)| value),
+        Plan::NativeEntry { version, keys, index, name: Some(_) } => {
+            let map = native_map(rt, object, version, keys)?;
+            // SAFETY: the live map's unique version fixes the immutable site's key.
+            Some(unsafe { dict::value_at(map, index) })
+        }
         Plan::PlainEntry { index, name } => dict::plain_entry(Gc::<Dict>::exact(object)?, index, name),
         Plan::ClassStatic { version, member } => {
             if Gc::<Type>::downcast(object)?.version.get() != version { return None; }
@@ -717,7 +849,7 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
 }
 
 #[inline(always)]
-fn method_value(rt: &Rt, plan: &Plan, object: Value) -> Option<(Value, Value)> {
+fn method_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<(Value, Value)> {
     let callable = match *plan {
         Plan::Method { version, function, shadow, name, .. } => {
             if rt.type_of(object).version.get() != version {
@@ -753,7 +885,8 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value) -> Option<(Value, Value)> {
                         _ => return None,
                     }
                 }
-                ProtoStart::Builtin(kind) if !kind.matches(object) => return None,
+                ProtoStart::Builtin(kind) if !kind.matches(object)
+                    || (kind == BuiltinReceiver::Generator && js_runtime::native_expando_storage(rt, object).is_some()) => return None,
                 _ => {}
             }
             if let Some(prior) = prior
@@ -765,7 +898,7 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value) -> Option<(Value, Value)> {
             // constructor or mutates a prototype. Values themselves reload at every hit.
             owner.value()?
         }
-        _ => prop_value(rt, plan, object)?,
+        _ => prop_value(rt, plan, object, leaf)?,
     };
     if js_runtime::proxy::is_proxy(rt, callable) {
         return None;
@@ -846,12 +979,12 @@ pub(super) fn get_prop_mono(rt: &Rt, site: &AttrCache, object: Value) -> Option<
         return cache.predicted_value(rt, map, cache.predicted(layout)?);
     }
     if site.aux_version != 0 { return None; } // The mirrored first way already missed.
-    prop_value(rt, cache.plans().first()?, object)
+    prop_value(rt, cache.plans().first()?, object, true)
 }
 
 #[inline(always)]
 pub(super) fn load_method_mono(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Value, Value)> {
-    method_value(rt, first_plan(site)?, object)
+    method_value(rt, first_plan(site)?, object, true)
 }
 
 #[inline(always)]
@@ -900,7 +1033,7 @@ pub fn get_prop_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
         {
             dict::learn_plain_table(rt, map);
         }
-        if let Some(value) = prop_value(rt, plan, object) {
+        if let Some(value) = prop_value(rt, plan, object, false) {
             return Some(value);
         }
     }
@@ -925,6 +1058,7 @@ pub(super) fn native_getter_hit(rt: &Rt, site: &AttrCache, object: Value) -> Opt
     for &plan in active_attr_cache(site)?.plans() {
         if let Plan::NativeGetter { version, descriptor, .. } = plan
             && rt.type_of(object).version.get() == version
+            && js_runtime::native_expando_storage(rt, object).is_none()
         {
             return Some(descriptor);
         }
@@ -936,7 +1070,7 @@ pub(super) fn native_getter_hit(rt: &Rt, site: &AttrCache, object: Value) -> Opt
 #[inline(always)]
 pub fn load_method_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Value, Value)> {
     for plan in active_attr_cache(site)?.plans() {
-        if let Some(method) = method_value(rt, plan, object) {
+        if let Some(method) = method_value(rt, plan, object, false) {
             return Some(method);
         }
     }
@@ -972,6 +1106,12 @@ pub fn set_prop_hit(rt: &Rt, site: &AttrCache, object: Value, value: Value) -> b
 #[inline(always)]
 fn store_prop(rt: &Rt, plan: &Plan, object: Value, value: Value, leaf: bool) -> bool {
     match *plan {
+        Plan::NativePlain { version, index, name } => native_plain_entry(rt, object, version, index, name, leaf)
+            // SAFETY: a matching plain-table certificate excludes string descriptors.
+            .is_some_and(|(map, index, _)| unsafe { indexed_store(rt, map, index, value, leaf) }),
+        Plan::NativeEntry { version, keys, index, name: Some(_) } => native_map(rt, object, version, keys)
+            // SAFETY: the unique keys version pins this site's writable own entry.
+            .is_some_and(|map| unsafe { indexed_store(rt, map, index, value, leaf) }),
         Plan::AddDict { template, prototype } => {
             let Some(map) = Gc::<Dict>::exact(object) else { return false };
             let Some(proto) = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY)) else { return false };
@@ -1026,19 +1166,63 @@ pub(super) fn array_load(list: Gc<List>, index: usize) -> Option<Value> {
 }
 
 #[inline(always)]
+fn native_map(rt: &Rt, object: Value, version: u32, keys: u32) -> Option<Gc<Dict>> {
+    if rt.type_of(object).version.get() != version { return None; }
+    let map = js_runtime::native_expando_storage(rt, object)?;
+    (map.keys_version.get() == keys).then_some(map)
+}
+
+/// Training accepted only a primitive symbol or an exact string. No dynamic key
+/// lives in the plan: the live map keeps its candidate rooted.
+#[inline(always)]
+fn native_key_matches(map: Gc<Dict>, index: u32, key: Value, leaf: bool) -> bool {
+    // SAFETY: native_map matched the unique keys version for index.
+    let candidate = unsafe { dict::key_at(map, index) };
+    candidate == key || guarded_elem_key(map, index, key, leaf)
+}
+
+#[inline(always)]
 fn symbol_matches(object: Value, key: Value, version: u32, index: u32) -> bool {
     Gc::<Instance>::downcast(object).is_some_and(|o| o.ty().version.get() == version)
         && instance::inline_value(object, index) == Some(key)
 }
 
+/// A computed native-property plan can see a different Map on every iteration.
+/// Its unique keys version is the cheapest proof. A different dictionary may
+/// reuse the predicted position only after validating its own layout and key;
+/// no receiver or dynamically learned positive key is retained.
+#[inline(always)]
+fn native_element(
+    rt: &Rt, object: Value, key: Value, version: u32, keys: u32, index: u32, leaf: bool,
+) -> Option<(Gc<Dict>, Value)> {
+    if rt.type_of(object).version.get() != version { return None; }
+    let map = js_runtime::native_expando_storage(rt, object)?;
+    if map.keys_version.get() == keys {
+        if !native_key_matches(map, index, key, leaf) { return None; }
+        // SAFETY: matching version pins this live, writable data entry.
+        return Some((map, unsafe { dict::value_at(map, index) }));
+    }
+    if !(map.shape.plain_table() || (!leaf && dict::learn_plain_table(rt, map)))
+        || dict::metadata(map).is_some() || !js_runtime::native_expando_cacheable_key(rt, object, key)
+    {
+        return None;
+    }
+    if key.is_str() {
+        return dict::plain_entry(map, index, key).map(|value| (map, value));
+    }
+    let mut cursor = index as usize;
+    let (candidate, value) = dict::next_item(map, &mut cursor)?;
+    (cursor == index as usize + 1 && candidate == key).then_some((map, value))
+}
+
 /// Reads an existing array element or a guarded dictionary entry; a miss runs canonical JS.
 #[inline(always)]
-pub fn get_elem_hit(site: &ItemCache, object: Value, key: Value) -> Option<Value> {
-    get_elem(site, object, key, false)
+pub fn get_elem_hit(rt: &Rt, site: &ItemCache, object: Value, key: Value) -> Option<Value> {
+    get_elem(rt, site, object, key, false)
 }
 
 #[inline(always)]
-pub(super) fn get_elem(site: &ItemCache, object: Value, key: Value, leaf: bool) -> Option<Value> {
+pub(super) fn get_elem(rt: &Rt, site: &ItemCache, object: Value, key: Value, leaf: bool) -> Option<Value> {
     if site.aux == 1 && site.state.counter == SPECIALISED {
         return array_load(Gc::<List>::exact(object)?, array_index(key)?);
     }
@@ -1046,6 +1230,28 @@ pub(super) fn get_elem(site: &ItemCache, object: Value, key: Value, leaf: bool) 
     let cache = unsafe { &*active(site.state, site.js)? };
     cache.plans().iter().find_map(|&plan| match plan {
         Plan::ArrayIndex => array_load(Gc::<List>::exact(object)?, array_index(key)?),
+        Plan::NativeEntry { version, keys, index, name: None } => {
+            native_element(rt, object, key, version, keys, index, leaf).map(|(_, value)| value)
+        }
+        Plan::NativeSymbolMiss { version, own, root, key: expected } if key == expected
+            && rt.type_of(object).version.get() == version =>
+        {
+            match js_runtime::native_expando_storage(rt, object) {
+                None if own == 0 => {}
+                Some(map) if own != 0 && map.keys_version.get() == own => {}
+                // Most private-symbol probes initialize an empty object on the
+                // first miss. Accept its first live entry immediately after the
+                // insertion, without waiting for quickening's miss countdown.
+                Some(map) if own == 0 && dict::metadata(map).is_none()
+                    && (map.shape.plain_table() || (!leaf && dict::learn_plain_table(rt, map))) =>
+                {
+                    return dict::next_item(map, &mut 0).and_then(|(stored, value)| (stored == key).then_some(value));
+                }
+                _ => return None,
+            }
+            root.matches(Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?)
+                .then_some(Value::UNDEFINED)
+        }
         Plan::Symbol { version, index } if symbol_matches(object, key, version, index) => {
             instance::inline_value(object, index + 1)
         }
@@ -1076,6 +1282,9 @@ pub(crate) fn set_elem(rt: &Rt, site: &ItemCache, object: Value, key: Value, val
     // SAFETY: the active site still belongs to its live code.
     unsafe { &*cache }.plans().iter().any(|&plan| match plan {
         Plan::ArrayIndex => list_store(rt, object, key, value, leaf),
+        Plan::NativeEntry { version, keys, index, name: None } => native_element(rt, object, key, version, keys, index, leaf)
+            // SAFETY: a version or certificate plus live key check proves the writable own entry.
+            .is_some_and(|(map, _)| unsafe { indexed_store(rt, map, index, value, leaf) }),
         Plan::Symbol { version, index } if symbol_matches(object, key, version, index) => {
             // The matching live key guarantees the next slot is its initialized value.
             if leaf && objects::object_of(object).is_some_and(|owner| watched_store(owner, value)) {
@@ -1168,24 +1377,24 @@ mod tests {
             assert!(ty.js_prototype.get().is_obj());
             assert_eq!(js_runtime::class_static(rt, class, text), Some(js_runtime::ClassStatic::Wrapper(wrapper)));
             let plan = probe_attr(rt, Op::JS_LOAD_METHOD, class, key).unwrap();
-            assert_eq!(method_value(rt, &plan, class), Some((original, Value::NO_SELF)));
+            assert_eq!(method_value(rt, &plan, class, false), Some((original, Value::NO_SELF)));
 
             let version = ty.version.get();
             let replacement = descr::new_native_function(rt, &GETTER, Value::NONE).unwrap();
             roots.set(7, replacement);
             set(rt, class, key, replacement).unwrap();
             assert_ne!(ty.version.get(), version);
-            assert_eq!(method_value(rt, &plan, class), None);
+            assert_eq!(method_value(rt, &plan, class, false), None);
             let new_plan = probe_attr(rt, Op::JS_LOAD_METHOD, class, key).unwrap();
-            assert_eq!(method_value(rt, &new_plan, class), Some((replacement, Value::NO_SELF)));
+            assert_eq!(method_value(rt, &new_plan, class, false), Some((replacement, Value::NO_SELF)));
             assert_eq!(get(rt, class, key).unwrap(), replacement);
 
             let version = ty.version.get();
             let plan = probe_attr(rt, Op::JS_LOAD_METHOD, class, removed).unwrap();
-            assert_eq!(method_value(rt, &plan, class), Some((original, Value::NO_SELF)));
+            assert_eq!(method_value(rt, &plan, class, false), Some((original, Value::NO_SELF)));
             assert!(delete(rt, class, removed).unwrap());
             assert_ne!(ty.version.get(), version);
-            assert_eq!(method_value(rt, &plan, class), None);
+            assert_eq!(method_value(rt, &plan, class, false), None);
             assert_eq!(probe_attr(rt, Op::JS_LOAD_METHOD, class, removed), None);
             assert_eq!(get(rt, class, removed).unwrap(), Value::UNDEFINED);
         });
@@ -1224,7 +1433,7 @@ mod tests {
             roots.set(11, late);
             let absent = probe_attr(rt, Op::JS_GET_PROP, receiver, key).unwrap();
             assert!(matches!(absent, Plan::AbsentDict { .. }));
-            assert_eq!(prop_value(rt, &absent, receiver), Some(Value::UNDEFINED));
+            assert_eq!(prop_value(rt, &absent, receiver, false), Some(Value::UNDEFINED));
 
             let ctor_key = intern::intern_static(rt, "Object").unwrap();
             let builtins = js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY);
@@ -1239,16 +1448,16 @@ mod tests {
 
             assert!(call(rt, set_proto, ctor, &[default, other_proto]).is_err());
             rt.clear_exception();
-            assert_eq!(prop_value(rt, &absent, receiver), Some(Value::UNDEFINED));
+            assert_eq!(prop_value(rt, &absent, receiver, false), Some(Value::UNDEFINED));
             call(rt, set_proto, ctor, &[receiver, other_proto]).unwrap();
-            assert_eq!(prop_value(rt, &absent, receiver), None);
+            assert_eq!(prop_value(rt, &absent, receiver, false), None);
             assert_eq!(get(rt, receiver, key).unwrap(), Value::FALSE);
 
             let receiver = dict::new(rt).unwrap();
             roots.set(5, receiver);
             let absent = probe_attr(rt, Op::JS_GET_PROP, receiver, key).unwrap();
             assert!(matches!(absent, Plan::AbsentDict { .. }));
-            assert_eq!(prop_value(rt, &absent, receiver), Some(Value::UNDEFINED));
+            assert_eq!(prop_value(rt, &absent, receiver, false), Some(Value::UNDEFINED));
             let descriptor = dict::new(rt).unwrap();
             roots.set(6, descriptor);
             let getter = descr::new_native_function(rt, &GETTER, Value::NONE).unwrap();
@@ -1260,7 +1469,7 @@ mod tests {
             roots.set(8, define);
             call(rt, define, ctor, &[default, key, descriptor]).unwrap();
             assert!(!store_prop(rt, &add, late, Value::FALSE, false));
-            assert_eq!(prop_value(rt, &absent, receiver), None);
+            assert_eq!(prop_value(rt, &absent, receiver, false), None);
             assert_eq!(get(rt, receiver, key).unwrap(), Value::TRUE);
         });
     }
@@ -1286,11 +1495,67 @@ mod tests {
             let key = intern::intern_static(rt, member).unwrap();
             let expected = get(rt, class, key).unwrap();
             let load = probe_attr(rt, Op::JS_GET_PROP, class, key).unwrap();
-            assert_eq!(prop_value(rt, &load, class), Some(expected), "{ctor}.{member}");
+            assert_eq!(prop_value(rt, &load, class, false), Some(expected), "{ctor}.{member}");
             let method = probe_attr(rt, Op::JS_LOAD_METHOD, class, key).unwrap();
             let this = if takes_this { class } else { Value::NO_SELF };
-            assert_eq!(method_value(rt, &method, class), Some((expected, this)), "{ctor}.{member}");
+            assert_eq!(method_value(rt, &method, class, false), Some((expected, this)), "{ctor}.{member}");
         }
+    }
+
+    #[test]
+    fn native_symbol_cache_tracks_first_insert_identity_and_integrity() {
+        let mut interpreter = crate::Interpreter::new(crate::VmConfig {
+            native_stack_bytes: 1 << 20,
+            ..crate::VmConfig::default()
+        }).unwrap();
+        let vm = interpreter.main_context_mut();
+        js_runtime::install_language(vm).unwrap();
+        let rt = &mut vm.rt;
+        abi::rooted(rt, 4, |rt, roots| {
+            let ctor = js_runtime::type_rt(rt, &js_runtime::JS_MAP_TYPE).unwrap().value(rt);
+            let map = construct(rt, ctor, &[]).unwrap();
+            roots.set(0, map);
+            let globals = js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY);
+            let name = intern::intern_static(rt, "Symbol").unwrap();
+            let symbol = get(rt, globals, name).unwrap();
+            let key = call(rt, symbol, Value::UNDEFINED, &[]).unwrap();
+            roots.set(1, key);
+            let other = call(rt, symbol, Value::UNDEFINED, &[]).unwrap();
+            roots.set(2, other);
+            let fresh = construct(rt, ctor, &[]).unwrap();
+            roots.set(3, fresh);
+
+            let mut cache = JsCache::new();
+            let site = ItemCache {
+                state: SiteState { counter: SPECIALISED, misses: 0, respecs: 1 },
+                aux: 0, dict: None, js: &raw mut cache,
+            };
+            cache.insert(probe_elem(rt, map, key, true).expect("cache pristine Map symbol absence"));
+            assert_eq!(get_elem_hit(rt, &site, map, key), Some(Value::UNDEFINED));
+            assert_eq!(get_elem_hit(rt, &site, map, other), None);
+            assert!(js_runtime::native_expando_storage(rt, map).is_none());
+
+            set(rt, map, key, Value::FALSE).unwrap();
+            assert_eq!(get_elem_hit(rt, &site, map, key), Some(Value::FALSE));
+            let store = probe_elem(rt, map, key, false).unwrap();
+            cache.insert(store);
+            assert!(!set_elem_hit(rt, &site, map, other, Value::TRUE));
+            assert!(set_elem_hit(rt, &site, map, key, Value::TRUE));
+            assert_eq!(get(rt, map, key).unwrap(), Value::TRUE);
+
+            let root = js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY);
+            set(rt, root, key, Value::FALSE).unwrap();
+            assert_eq!(get_elem_hit(rt, &site, fresh, key), None);
+            assert_eq!(get(rt, fresh, key).unwrap(), Value::FALSE);
+
+            let name = intern::intern_static(rt, "Object").unwrap();
+            let object = get(rt, globals, name).unwrap();
+            let name = intern::intern_static(rt, "freeze").unwrap();
+            let freeze = get(rt, object, name).unwrap();
+            call(rt, freeze, object, &[map]).unwrap();
+            assert!(!set_elem_hit(rt, &site, map, key, Value::FALSE));
+            assert_eq!(get(rt, map, key).unwrap(), Value::TRUE);
+        });
     }
 
     #[test]
@@ -1313,7 +1578,7 @@ mod tests {
                 panic!("expected native getter, got {plan:?}");
             };
             assert_eq!(rt.type_of(map).version.get(), version);
-            assert_eq!(prop_value(rt, &plan, map), None);
+            assert_eq!(prop_value(rt, &plan, map, false), None);
             assert_eq!(descr::getset_get(rt, descriptor, map).unwrap(), Value::int(0).unwrap());
             let put_key = intern::intern_static(rt, "set").unwrap();
             let put = get(rt, map, put_key).unwrap();

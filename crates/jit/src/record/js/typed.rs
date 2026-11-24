@@ -306,7 +306,7 @@ pub(super) fn set_elem(
 
 /// The exact builtin instance's `length`, `byteLength` or `byteOffset` (no subclass, whose
 /// prototype may redefine them); `None` for other names.
-pub(super) fn metadata(rec: &mut Recorder, slot: usize, object: Value, name: &[u8]) -> RecResult<Option<IrRef>> {
+pub(super) fn metadata(rec: &mut Recorder, slot: usize, object: Value, key: Value, name: &[u8]) -> RecResult<Option<IrRef>> {
     let Some(array) = number_array(&object) else {
         return Ok(None);
     };
@@ -314,10 +314,22 @@ pub(super) fn metadata(rec: &mut Recorder, slot: usize, object: Value, name: &[u
     if name != b"length" && name != b"byteLength" && name != b"byteOffset" {
         return Ok(None);
     }
-    if flags & vm::js_runtime::buffers::VIEW_PROTOTYPE != 0 {
+    let rt = access::runtime_mut(rec);
+    let Some((version, prototype, parent)) = typed_array::metadata_plan(rt, object, key) else {
         return Ok(None);
-    }
-    let receiver = typed_receiver(rec, slot, object)?;
+    };
+    let keys = objects::dict::keys_version(rt, prototype);
+    if keys == 0 { return Ok(None); }
+    let proto = rec.kobj(prototype.value(rt))?;
+    let receiver = rec.get(slot)?;
+    access::guard_shape(rec, receiver, object, version)?;
+    let own = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::JsTaExpandos as u16)?;
+    let undefined = rec.kval(Value::UNDEFINED)?;
+    rec.guard(IrOp::EQ, own, undefined)?;
+    access::guard_keys_version(rec, proto, Some(prototype), keys)?;
+    let link = rec.emit(IrOp::FLOAD, IrType::VAL, proto.0, Field::DictPrototype as u16)?;
+    let expected = rec.constant(parent)?;
+    super::guard_identity(rec, link, expected)?;
     // A nonempty fixed-length view was in bounds at recording; others take the helper (an
     // empty or detached one is rare in a loop).
     if !fixed_length(flags) || count == 0 {

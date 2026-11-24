@@ -145,7 +145,7 @@ fn ensure_type(rt: &mut Rt) -> PyResult<()> {
         return Ok(());
     }
     let base = rt.ty(BuiltinType::Object);
-    let ty = typeops::new_static_type(
+    let ty = super::native_expando::new_type(
         rt,
         &typeops::StaticTypeSpec {
             name: "IcuObject",

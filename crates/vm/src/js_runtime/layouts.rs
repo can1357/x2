@@ -443,10 +443,32 @@ static AGGREGATEERROR_PROTO: &[Member] = &[
     Member::with(Key::Name("message"), WRITABLE | CONFIGURABLE),
     Member::with(Key::Name("constructor"), WRITABLE | CONFIGURABLE),
 ];
-static SUPPRESSEDERROR_STATICS: &[Member] = &[
+static RESOURCE_STATICS: &[Member] = &[
     Member::with(Key::Name("length"), CONFIGURABLE),
     Member::with(Key::Name("name"), CONFIGURABLE),
     Member::with(Key::Name("prototype"), 0),
+];
+static DISPOSABLE_STACK_PROTO: &[Member] = &[
+    Member::with(Key::Name("constructor"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Name("disposed"), ACCESSOR | CONFIGURABLE),
+    Member::with(Key::Name("dispose"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Name("use"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Name("adopt"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Name("defer"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Name("move"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Symbol("dispose"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Symbol("toStringTag"), CONFIGURABLE),
+];
+static ASYNC_DISPOSABLE_STACK_PROTO: &[Member] = &[
+    Member::with(Key::Name("constructor"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Name("disposed"), ACCESSOR | CONFIGURABLE),
+    Member::with(Key::Name("disposeAsync"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Name("use"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Name("adopt"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Name("defer"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Name("move"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Symbol("asyncDispose"), WRITABLE | CONFIGURABLE),
+    Member::with(Key::Symbol("toStringTag"), CONFIGURABLE),
 ];
 static SUPPRESSEDERROR_PROTO: &[Member] = &[
     Member::with(Key::Name("name"), WRITABLE | CONFIGURABLE),
@@ -963,7 +985,9 @@ static GLOBALS: &[Layout] = &[
     ("EvalError", 1, EVALERROR_STATICS, EVALERROR_PROTO),
     ("URIError", 1, URIERROR_STATICS, URIERROR_PROTO),
     ("AggregateError", 2, AGGREGATEERROR_STATICS, AGGREGATEERROR_PROTO),
-    ("SuppressedError", 3, SUPPRESSEDERROR_STATICS, SUPPRESSEDERROR_PROTO),
+    ("SuppressedError", 3, RESOURCE_STATICS, SUPPRESSEDERROR_PROTO),
+    ("DisposableStack", 0, RESOURCE_STATICS, DISPOSABLE_STACK_PROTO),
+    ("AsyncDisposableStack", 0, RESOURCE_STATICS, ASYNC_DISPOSABLE_STACK_PROTO),
     ("ArrayBuffer", 1, ARRAYBUFFER_STATICS, ARRAYBUFFER_PROTO),
     ("SharedArrayBuffer", 1, SHAREDARRAYBUFFER_STATICS, SHAREDARRAYBUFFER_PROTO),
     ("DataView", 1, DATAVIEW_STATICS, DATAVIEW_PROTO),
@@ -1074,7 +1098,7 @@ fn install_error_prototypes(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     {
         dict::setitem(rt, error_storage, to_string, method)?;
     }
-    for global in ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError"] {
+    for global in ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "SuppressedError"] {
         let key = name(rt, global)?;
         let Some(class) = dict::lookup(rt, globals, key)?.and_then(Gc::<Type>::downcast) else { continue };
         let namespace = type_namespace(class);

@@ -208,9 +208,18 @@ pub fn instance_dict(rt: &mut Rt, obj: Value) -> PyResult<Option<Gc<Dict>>> {
     let Some(fields) = rt.fields(obj) else {
         return Ok(None);
     };
-    let created = dict::new(rt)?;
-    fields.set(rt, usize::from(layout.dict_field), created);
-    Ok(Gc::<Dict>::downcast(created))
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, obj);
+        let created = dict::new(rt)?;
+        let index = usize::from(layout.dict_field);
+        // Allocation observers can ask for this same dictionary and even populate it.
+        // The receiver is pinned; its trailing fields never move.
+        if let Some(existing) = Gc::<Dict>::downcast(fields.get(index)) {
+            return Ok(Some(existing));
+        }
+        fields.set(rt, index, created);
+        Ok(Gc::<Dict>::downcast(created))
+    })
 }
 
 /// The C API hooks and the companion of an extension instance (`ObjKind::CObject`) when

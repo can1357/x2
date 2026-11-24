@@ -130,4 +130,29 @@ e = await catchAsyncError(async () => {
 assert(e.message, "fallback failed");
 assertArrayEquals(log, ["fallback"]);
 
+/* These are ordinary own data properties, not aliases to hidden exception slots. */
+e = new SuppressedError(1, 2, "message");
+assert(Object.getPrototypeOf(SuppressedError.prototype), Error.prototype);
+for (const key of ["message", "error", "suppressed"]) {
+    const d = Object.getOwnPropertyDescriptor(e, key);
+    assert(d.enumerable, false);
+    assert(d.writable, true);
+    assert(d.configurable, true);
+    assert(Reflect.ownKeys(e).includes(key), true);
+}
+assert(delete e.message, true);
+assert(Object.hasOwn(e, "message"), false);
+assert(e.message, "");
+assert(delete e.suppressed, true);
+assert(e.suppressed, undefined);
+e.suppressed = 3;
+assertArrayEquals(Object.keys(e), ["suppressed"]);
+Object.defineProperty(e, "error", { get() { return this.suppressed; } });
+assert(e.error, 3);
+Object.freeze(e);
+assert(Reflect.deleteProperty(e, "error"), false);
+assert(Reflect.set(e, "suppressed", 4), false);
+assert(Reflect.defineProperty(e, "error", { value: 5 }), false);
+assert(e.error, 3);
+
 console.log("ok");

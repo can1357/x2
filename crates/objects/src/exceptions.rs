@@ -117,6 +117,10 @@ fn detail_count(id: BuiltinType) -> usize {
         .map_or(0, |&(_, count)| count)
 }
 
+/// Trailing fields inherited by every exception subclass. Native detail cells contribute
+/// to `basic_size`, not to this count; field zero is the instance dictionary.
+pub const BASE_FIELDS: u16 = 1;
+
 /// Registers exception storage, builtin layouts and namespaces, and emergency `MemoryError`.
 pub fn init(rt: &mut Rt) -> PyResult<()> {
     rt.register_kind::<Exception>();
@@ -126,7 +130,7 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
             id,
             InstanceLayout {
                 kind: Some(ObjKind::Exception),
-                fields: 1,
+                fields: BASE_FIELDS,
                 dict_field: 0,
                 basic_size: (size_of::<Exception>() + detail_count(id) * size_of::<ValueCell>())
                     as u32,

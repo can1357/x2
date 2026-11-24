@@ -408,7 +408,7 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         &[base],
     )?;
     vm.register_type(&PROGRAM_TYPE, program);
-    let stream = typeops::new_static_type(
+    let stream = super::native_expando::new_type(
         &mut vm.rt,
         &typeops::StaticTypeSpec {
             name: "RegExpStream", module: "js", doc: None, layout: native::layout(0),

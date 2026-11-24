@@ -45,6 +45,22 @@ pub(super) fn visit_dict_keys(
     rt: &mut Rt,
     storage: Gc<Dict>,
     include_symbol: bool,
+    visit: impl FnMut(&mut Rt, Value, Value) -> PyResult<()>,
+) -> PyResult<()> {
+    visit_keys::<true>(rt, storage, include_symbol, visit)
+}
+
+/// Visit JS-native string keys in the same numeric/insertion order. Provide
+/// opaque host keys verbatim at their insertion position, without coercing
+/// them (an Error's stack marker stands for several non-enumerable names).
+pub(super) fn visit_native_keys(
+    rt: &mut Rt, storage: Gc<Dict>, visit: impl FnMut(&mut Rt, Value, Value) -> PyResult<()>,
+) -> PyResult<()> {
+    visit_keys::<false>(rt, storage, false, visit)
+}
+
+fn visit_keys<const COERCE: bool>(
+    rt: &mut Rt, storage: Gc<Dict>, include_symbol: bool,
     mut visit: impl FnMut(&mut Rt, Value, Value) -> PyResult<()>,
 ) -> PyResult<()> {
     let count = dict::len(storage);
@@ -61,7 +77,7 @@ pub(super) fn visit_dict_keys(
                 roots.set(count + i, Value::NONE);
                 continue;
             }
-            let key = js_to_string(rt, original)?;
+            let key = if COERCE { js_to_string(rt, original)? } else { original };
             roots.set(count + i, key);
             if let Some(index) = array_index(key) {
                 indices.push((index, i));

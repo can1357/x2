@@ -22,6 +22,7 @@ use objects::{Gc, PyResult, Rt};
 use super::{Field, Key, add_number, call_method, delete, get, is_nullish, length, new_null_object, number_is, set, str_is, validate};
 use crate::binding::{Slot, This, native};
 use crate::js_runtime::ops_helpers::{instance_of, js_truthy};
+use crate::js_runtime::properties::Property;
 use crate::js_runtime::{JS_ERROR_TYPE, call_this, exact_property_dict, is_callable, proxy, registered, state_rt, vm_of};
 use crate::registry::StateKey;
 use crate::state::VmThread;
@@ -489,8 +490,10 @@ fn listener_length(rt: &mut Rt, listeners: Value) -> PyResult<f64> {
 
 /// `listener.listener` without a property lookup for the common cases.
 fn wrapped(rt: &mut Rt, listener: Value) -> PyResult<Value> {
-    if let Some(wrapper) = objects::native::get::<OnceState>(&listener) {
-        return Ok(wrapper.listener.get());
+    if let Some(original) = once_listener(listener)
+        && objects::attrs::existing_dict(rt, listener).is_none()
+    {
+        return Ok(original);
     }
     if is_nullish(listener) {
         return Ok(Value::UNDEFINED);
@@ -803,7 +806,9 @@ struct OnceState {
     target: Slot,
     /// The event, dropped with the target.
     event: Slot,
-    listener: Slot,
+    /// The captured call target. Replacing or deleting the public `listener` property
+    /// affects unwrapping, never which function a held wrapper invokes.
+    listener: Value,
     fired: Cell<bool>,
 }
 
@@ -823,19 +828,41 @@ impl OnceState {
         self.fired.set(true);
         self.target.set_immediate(Value::UNDEFINED);
         self.event.set_immediate(Value::UNDEFINED);
-        call_this(rt, self.listener.get(), target, args)
+        call_this(rt, self.listener, target, args)
     }
+}
 
-    /// The wrapped listener.
-    #[getter]
-    fn listener(&self) -> Value {
-        self.listener.get()
-    }
+/// Initial value of a once wrapper's ordinary, enumerable own `listener` property.
+pub(in crate::js_runtime) fn once_listener(value: Value) -> Option<Value> {
+    objects::native::get::<OnceState>(&value).map(|wrapper| wrapper.listener)
+}
 
-    #[setter]
-    fn set_listener(&self, this: This, rt: &mut Rt, listener: Value) {
-        self.listener.set(rt, this, listener);
+/// The virtual data property, only before a dictionary has been published.
+pub(in crate::js_runtime) fn once_listener_property(value: Value, key: Value) -> Option<Property> {
+    let original = once_listener(value)?;
+    str_is(key, "listener").then_some(Property::data(original, true, true, true))
+}
+
+/// Builds the complete first property table before publishing it. Readers and allocation
+/// observers see either the virtual `listener` or the full table, never a missing key.
+pub(in crate::js_runtime) fn materialize_once(rt: &mut Rt, wrapper: Value, listener: Value) -> PyResult<Gc<Dict>> {
+    if let Some(existing) = objects::attrs::existing_dict(rt, wrapper) {
+        return Ok(existing);
     }
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, wrapper);
+        let value = dict::new(rt)?;
+        roots.set(1, value);
+        let storage = Gc::<Dict>::exact(value).expect("new dict");
+        let key = LISTENER.get(rt)?;
+        dict::setitem(rt, storage, key, listener)?;
+        if let Some(existing) = objects::attrs::existing_dict(rt, roots[0]) {
+            return Ok(existing);
+        }
+        let field = u32::from(rt.type_of(roots[0]).layout().dict_field);
+        objects::instance::set_field(rt, roots[0], field, roots[1]);
+        Ok(storage)
+    })
 }
 
 /// The class of `once` wrappers, as `internal:node/events` exports it.
@@ -847,7 +874,7 @@ fn once_wrap(rt: &mut Rt, target: Value, event: Value, listener: Value) -> PyRes
     let state = OnceState {
         target: Slot::new(target),
         event: Slot::new(event),
-        listener: Slot::new(listener),
+        listener,
         fired: Cell::new(false),
     };
     crate::binding::class_alloc(rt, class, state)

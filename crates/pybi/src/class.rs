@@ -323,6 +323,7 @@ pub fn methods(options: TokenStream, mut item: ItemImpl) -> syn::Result<TokenStr
                 ToTokens::to_token_stream,
             );
             let constant = Ident::new(constant, proc_macro2::Span::call_site());
+            let js_properties = (lang == Language::JavaScript).then(|| quote!(.with_js_properties()));
             quote! {
                 /// The class of this type in one language; `install` creates it in an
                 /// interpreter and returns it.
@@ -333,7 +334,8 @@ pub fn methods(options: TokenStream, mut item: ItemImpl) -> syn::Result<TokenStr
                         <#ty as ::vm::binding::ClassInfo>::DOC,
                         &[#(#entries),*],
                     )
-                    .for_payload::<#ty>(#constructed);
+                    .for_payload::<#ty>(#constructed)
+                    #js_properties;
                     &CLASS
                 };
             }

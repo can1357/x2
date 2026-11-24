@@ -170,11 +170,15 @@ fn constructor_class(
     let base = rt.ty(if matches!(instances, Instances::Array) { BuiltinType::List } else { BuiltinType::Object });
     let mut layout = base.layout();
     if matches!(instances, Instances::Wrapper) {
-        // The wrapped primitive, then the `__dict__` of the object's own properties.
-        layout.fields += 2;
-        layout.dict_field = WRAPPED as u16 + 1;
+        // Primitive payload precedes the ordinary own-property field.
+        layout.fields += 1;
     }
-    let ty = typeops::new_static_type(
+    let create = if matches!(instances, Instances::Wrapper) {
+        super::native_expando::new_type
+    } else {
+        typeops::new_static_type
+    };
+    let ty = create(
         rt,
         &typeops::StaticTypeSpec {
             name: class_name,
@@ -1253,7 +1257,8 @@ fn set_integrity(rt: &mut Rt, value: Value, freeze: bool) -> PyResult<Value> {
 /// Whether `value`'s integrity operations are its internal methods' generic composition
 /// (the class views).
 fn generic_object(rt: &Rt, value: Value) -> bool {
-    super::class_prototype::ordinary_instance(rt, value)
+    super::native_expando::accepts(rt, value)
+        || super::class_prototype::ordinary_instance(rt, value)
         || super::class_prototype::uses_class_prototype_protocol(rt, value)
         || super::function_props::js_function(value).is_some()
 }
@@ -1972,7 +1977,7 @@ static ERROR_CLASSES: [(&TypeKey, &str); 7] = [
 /// Creates `Error` (an `Exception` subclass) and its subclasses.
 fn install_errors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     let exception = rt.ty(BuiltinType::Exception);
-    let error = typeops::new_static_type(
+    let error = super::native_expando::new_type(
         rt,
         &typeops::StaticTypeSpec {
             name: "Error",
@@ -2011,7 +2016,7 @@ fn install_errors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
         } else {
             core::slice::from_ref(&error)
         };
-        let ty = typeops::new_static_type(
+        let ty = super::native_expando::new_type(
             rt,
             &typeops::StaticTypeSpec {
                 name: class_name,
@@ -2188,10 +2193,9 @@ pub(super) fn materialize_stack(rt: &mut Rt, obj: Value) -> PyResult<()> {
         let keys = Gc::<List>::exact(keys).expect("a fresh list");
         for index in 0..list::len(keys) {
             let key = list::item_at(keys, index).expect("a key");
-            if let Some(value) = dict::lookup(rt, storage, key)? {
-                dict::delitem(rt, storage, key)?;
-                dict::setitem(rt, storage, key, value)?;
-            }
+            // Reorder the existing entry, not the property: deleting it also
+            // removes descriptor metadata, including accessor getter/setter pairs.
+            dict::move_to_end(rt, storage, key, true)?;
         }
         let site_key = state_rt(rt, &SITE_SLOT);
         dict::setitem(rt, storage, site_key, site)

@@ -5,10 +5,9 @@
 //!
 //! Every typed array, subclass instances included, answers numeric keys from its elements
 //! and never from the prototype chain. Exact builtin instances have no `__dict__`: their
-//! ordinary named own properties are expandos in the payload, read after the live
-//! `length`/`byteLength`/`byteOffset` and before `Kind.prototype`. Other named keys take the
-//! ordinary property path. Exact `ArrayBuffer`/`SharedArrayBuffer` instances keep their own
-//! properties as expandos the same way.
+//! ordinary own properties are expandos in the payload, read before any inherited method
+//! or accessor (including the live `length`/`byteLength`/`byteOffset`). Exact `ArrayBuffer`,
+//! `SharedArrayBuffer` and `DataView` instances keep their own properties the same way.
 //!
 //! Expando dicts are ordinary JS property storage: attributes, accessors and
 //! non-extensibility live in their metadata. Elements of an immutable buffer are
@@ -24,15 +23,14 @@ use objects::typeobj::Type;
 use objects::{Gc, PyResult, Rt};
 
 use super::buffers::{
-    ElemKind, JsArrayBuffer, JsTypedArray, array_buffer, builtin_array_buffer, builtin_data_view, builtin_prototype,
+    ElemKind, JsTypedArray, array_buffer, builtin_prototype,
     construct_builtin, data_view, is_builtin_instance, typed_array as payload,
 };
 use super::ops_helpers::{
-    get_ordinary_prop, integer_to_string, js_to_string, number_of, number_text, same_value_zero,
-    set_ordinary_prop,
+    get_ordinary_prop, integer_to_string, number_of, number_text, same_value_zero,
 };
 use super::properties::{self, Property as OwnProperty};
-use super::{int_value, str_is, symbols};
+use super::{str_is, symbols};
 
 /// A Number typed array view, borrowed from a rooted receiver. Nothing here allocates or
 /// calls guest code; every access re-reads the live span, so a detached or shrunk buffer
@@ -166,123 +164,85 @@ fn string_index(value: Value) -> Option<Option<usize>> {
     (number_text(number, &mut [0; 64]) == text).then(|| index_of(number))
 }
 
+/// Whether a property-key lookup that misses on `object` must stop instead of searching
+/// the prototype. Callers have already performed `ToPropertyKey`.
+pub(super) fn element_key(object: Value, key: Value) -> bool {
+    payload(&object).is_some() && (numeric_index(key).is_some() || string_index(key).is_some())
+}
+
 enum Property {
     /// A canonical numeric key; `None` when it is no valid integer index.
     Index(Option<usize>),
-    /// An ordinary property name (a string).
+    /// An ordinary string or symbol key.
     Named(Value),
 }
 
-/// `ToPropertyKey` and the numeric classification, converting at most once. `None` for
-/// Symbols, which take the callers' own paths.
-fn property(rt: &mut Rt, key: Value) -> PyResult<Option<Property>> {
+/// `ToPropertyKey` and the numeric classification, converting at most once.
+fn property(rt: &mut Rt, key: Value) -> PyResult<Property> {
     if let Some(index) = numeric_index(key) {
-        return Ok(Some(Property::Index(index)));
+        return Ok(Property::Index(index));
     }
-    if symbols::is_symbol(rt, key) {
-        return Ok(None);
-    }
-    let key = if key.is_str() { key } else { js_to_string(rt, key)? };
-    Ok(Some(match string_index(key) {
+    let key = properties::key(rt, key)?;
+    Ok(match string_index(key) {
         Some(index) => Property::Index(index),
         None => Property::Named(key),
-    }))
+    })
 }
 
-/// The accessors on `%TypedArray%.prototype` and the read-only `BYTES_PER_ELEMENT`: writes
-/// through an exact instance are ignored rather than shadowing them with expandos.
+/// Builtin metadata names that cannot use the native method shortcut.
 fn is_fixed_name(text: Gc<Str>) -> bool {
     ["length", "byteLength", "byteOffset", "buffer", "BYTES_PER_ELEMENT"].iter().any(|name| str_is(text, name))
 }
 
-fn metadata(array: &JsTypedArray, key: Value) -> Option<Value> {
-    let text = Gc::<Str>::exact(key)?;
-    if str_is(text, "length") {
-        Some(int_value(array.length() as i64))
-    } else if str_is(text, "byteLength") {
-        Some(int_value((array.length() << array.kind().shift()) as i64))
-    } else if str_is(text, "byteOffset") {
-        Some(int_value(array.byte_offset() as i64))
-    } else {
-        None
-    }
-}
-
-/// An inherited named property an exact builtin instance resolves before the ordinary path
-/// (its own properties answered first): the live metadata or an own entry of
-/// `Kind.prototype`. `prototype` itself is no instance property even though the class
-/// namespace holds it.
+/// Check `Kind.prototype` before consulting descriptors on the shared base via Python's
+/// MRO. Only do the latter while the original prototype link is still in place.
 fn exact_named(rt: &mut Rt, receiver: Value, array: &JsTypedArray, key: Value) -> PyResult<Option<Value>> {
-    let replaced = prototype_override(rt, receiver);
-    if replaced.is_none() {
-        if let Some(value) = metadata(array, key) {
-            return Ok(Some(value));
-        }
-        if Gc::<Str>::exact(key).is_some_and(|text| str_is(text, "prototype")) {
-            return Ok(Some(Value::UNDEFINED));
-        }
-    }
     rooted(rt, 2, |rt, roots| {
         roots.set(0, key);
-        let parent = if let Some(proto) = replaced {
-            proto
-        } else {
-            let Some(proto) = builtin_prototype(rt, array.kind())? else { return Ok(None) };
-            roots.set(1, proto.value(rt));
-            if let Some(property) = properties::own(rt, proto, key)? {
-                return property.read(rt, receiver).map(Some);
-            }
-            // Only the original Kind.prototype link continues through Python's MRO,
-            // where extracting a native descriptor returns the bound method as before.
-            let parent = properties::prototype_or_default(rt, proto);
-            if rt.type_of(receiver).base.get().is_none_or(|base| {
-                let shared = base.js_prototype.get();
-                !shared.is_obj() || parent == shared
-            }) {
+        let Some(proto) = builtin_prototype(rt, array.kind())? else { return Ok(None) };
+        roots.set(1, proto.value(rt));
+        if let Some(property) = properties::own(rt, proto, key)? {
+            return property.read(rt, receiver).map(Some);
+        }
+        let parent = properties::prototype_or_default(rt, proto);
+        if rt.type_of(receiver).base.get().is_some_and(|base| parent == base.js_prototype.get()) {
+            // `prototype` on the constructor is not an instance property.
+            if Gc::<Str>::exact(key).is_none_or(|text| !str_is(text, "prototype")) {
                 return Ok(None);
             }
-            parent
-        };
-        roots.set(1, parent);
+        }
         Ok(Some(super::ops_helpers::lookup_chain(rt, parent, receiver, key, true)?.unwrap_or(Value::UNDEFINED)))
     })
 }
 
-/// The accessors of `ArrayBuffer.prototype`/`SharedArrayBuffer.prototype` and
-/// `DataView.prototype`: writes through an exact instance are ignored rather than
-/// shadowing them with expandos.
-fn is_buffer_accessor(text: Gc<Str>) -> bool {
-    ["byteLength", "maxByteLength", "resizable", "growable", "detached", "immutable", "buffer", "byteOffset"]
-        .iter()
-        .any(|name| str_is(text, name))
-}
 
 /// Whether `value` is a typed array, `ArrayBuffer`/`SharedArrayBuffer` or `DataView` of any
-/// class: one whose named and symbol-keyed own properties live in [`expando_storage`].
-pub(super) fn is_buffer_family(value: Value) -> bool {
+/// class. Named and symbol-keyed own properties on these objects take the JS descriptor
+/// protocol even when their payload also supports native or Python attribute lookups.
+pub fn is_buffer_family(value: Value) -> bool {
     payload(&value).is_some() || array_buffer(&value).is_some() || data_view(&value).is_some()
 }
 
-/// The expandos of an exact builtin typed array, buffer or `DataView`, without allocating:
-/// `None` for other values (subclass instances keep a `__dict__`), `Some(None)` before the
-/// first expando exists.
-fn exact_expandos(rt: &Rt, receiver: Value) -> Option<Option<Gc<Dict>>> {
+/// Outer `None` means not a buffer/view; inner `None` means no payload dictionary.
+fn payload_expandos(receiver: Value) -> Option<Option<Gc<Dict>>> {
     if let Some(array) = payload(&receiver) {
-        return is_builtin_instance(rt, receiver, array).then(|| array.expandos());
+        return Some(array.expandos());
     }
-    if let Some(view) = builtin_data_view(rt, &receiver) {
+    if let Some(view) = data_view(&receiver) {
         return Some(view.expandos());
     }
-    builtin_array_buffer(rt, &receiver).map(JsArrayBuffer::expandos)
+    array_buffer(&receiver).map(|buffer| buffer.expandos())
 }
 
-/// Creates and publishes the expando dict of an exact builtin typed array, buffer or
-/// `DataView`.
+/// Publishes a dictionary in the payload of a buffer or view without an instance dict.
 fn publish_expandos(rt: &mut Rt, receiver: Value) -> PyResult<Gc<Dict>> {
     rooted(rt, 2, |rt, roots| {
         roots.set(0, receiver);
         let storage = dict::new(rt)?;
         roots.set(1, storage);
+        // An allocation observer can attach and populate the sidecar during
+        // allocation of this table; do not erase the observer's properties.
+        if let Some(Some(existing)) = payload_expandos(receiver) { return Ok(existing); }
         let storage = Gc::<Dict>::exact(storage).expect("fresh expando dictionary");
         if let Some(array) = payload(&receiver) {
             array.set_expandos(rt, receiver, storage);
@@ -296,8 +256,8 @@ fn publish_expandos(rt: &mut Rt, receiver: Value) -> PyResult<Gc<Dict>> {
 }
 
 /// The one store of the named and symbol-keyed own properties of a typed array, buffer or
-/// `DataView` ([`is_buffer_family`]): the expando dict of an exact builtin instance
-/// (created when `create`), else the instance `__dict__` of a subclass instance. `None`
+/// `DataView` ([`is_buffer_family`]): use the subclass's instance dict when available,
+/// otherwise its lazy payload dictionary (created when `create`). `None`
 /// for other values, and for a missing store that `create` does not ask for. Reads,
 /// assignments, definitions, deletions, own keys and the integrity levels all go through
 /// it with the descriptor semantics of `properties`.
@@ -305,27 +265,27 @@ fn publish_expandos(rt: &mut Rt, receiver: Value) -> PyResult<Gc<Dict>> {
 /// # Errors
 /// Allocation failures.
 pub(super) fn expando_storage(rt: &mut Rt, receiver: Value, create: bool) -> PyResult<Option<Gc<Dict>>> {
-    match exact_expandos(rt, receiver) {
-        Some(Some(storage)) => Ok(Some(storage)),
-        Some(None) if create => publish_expandos(rt, receiver).map(Some),
-        Some(None) => Ok(None),
-        None if is_buffer_family(receiver) => {
-            if create {
-                objects::attrs::instance_dict(rt, receiver)
-            } else {
-                Ok(objects::attrs::existing_dict(rt, receiver))
-            }
-        }
-        None => Ok(None),
+    let Some(storage) = payload_expandos(receiver) else { return Ok(None) };
+    if rt.type_of(receiver).layout().has_dict() {
+        return if create {
+            objects::attrs::instance_dict(rt, receiver)
+        } else {
+            Ok(objects::attrs::existing_dict(rt, receiver))
+        };
     }
+    if create && storage.is_none() {
+        return publish_expandos(rt, receiver).map(Some);
+    }
+    Ok(storage)
 }
 
 /// [`expando_storage`] without creating it, for listings that cannot allocate.
 pub(super) fn existing_expandos(rt: &Rt, receiver: Value) -> Option<Gc<Dict>> {
-    match exact_expandos(rt, receiver) {
-        Some(storage) => storage,
-        None if is_buffer_family(receiver) => objects::attrs::existing_dict(rt, receiver),
-        None => None,
+    let storage = payload_expandos(receiver)?;
+    if rt.type_of(receiver).layout().has_dict() {
+        objects::attrs::existing_dict(rt, receiver)
+    } else {
+        storage
     }
 }
 
@@ -344,26 +304,14 @@ pub(super) fn own_named(rt: &mut Rt, receiver: Value, key: Value) -> PyResult<Op
     }
 }
 
-/// `receiver[key] = value` for the named or symbol `key` of a typed array, buffer or
-/// `DataView`: an own property or a store refusing new keys decides by its attributes (a
-/// strict refusal throws); else an exact instance stores an expando, and a subclass
-/// instance takes the ordinary assignment (its class's accessors) into its `__dict__`.
+/// Ordinary `[[Set]]`: resolve the descriptor along the real prototype chain. Its setter
+/// receives the JS object, never the dictionary backing the object's own properties.
 fn set_named(rt: &mut Rt, receiver: Value, key: Value, value: Value) -> PyResult<()> {
-    rooted(rt, 3, |rt, roots| {
-        roots.set(0, receiver);
-        roots.set(1, key);
-        roots.set(2, value);
-        let exact = exact_expandos(rt, receiver).is_some();
-        if let Some(storage) = expando_storage(rt, receiver, exact)?
-            && (exact || properties::own(rt, storage, key)?.is_some() || !properties::extensible(rt, storage))
-        {
-            return properties::set(rt, storage, key, value);
-        }
-        if symbols::is_symbol(rt, key) {
-            return symbols::set(rt, receiver, key, value);
-        }
-        set_ordinary_prop(rt, receiver, key, value)
-    })
+    if super::proxy::set(rt, receiver, key, value, receiver)? {
+        Ok(())
+    } else {
+        Err(super::type_error(rt, "Attempted to assign to readonly property."))
+    }
 }
 
 /// `receiver[key] = value` for a symbol `key` of a typed array, buffer or `DataView`;
@@ -394,6 +342,47 @@ pub(super) fn define_named(rt: &mut Rt, receiver: Value, key: Value, requested: 
         let storage = expando_storage(rt, receiver, true)?.expect("a buffer family member's store");
         properties::define_checked(rt, storage, key, requested).map(Some)
     })
+}
+
+/// The concrete kind's prototype does not shadow `key`, and still inherits from the
+/// shared base. A trace guards its keys and parent in addition to the class version.
+fn unshadowed_kind_prototype(rt: &Rt, class: Gc<Type>, key: Value) -> Option<(Gc<Dict>, Value)> {
+    let proto = dict::lookup_fast(rt, super::type_namespace(class), rt.name(objects::Name::Prototype))??;
+    let prototype = super::exact_js_dict(rt, proto)?;
+    let parent = class.base.get()?.js_prototype.get();
+    if !parent.is_obj() || properties::prototype(rt, prototype) != Some(parent)
+        || dict::find_fast(rt, prototype, key)?.is_some()
+    {
+        return None;
+    }
+    Some((prototype, parent))
+}
+
+/// Proof for reading a live native `length`, `byteLength` or `byteOffset` directly.
+/// Guard the class version, absence of expando storage, Kind.prototype's keys version
+/// and its parent link. The type version covers replacement of the shared base getter.
+pub fn metadata_plan(rt: &mut Rt, receiver: Value, key: Value) -> Option<(u32, Gc<Dict>, Value)> {
+    let array = payload(&receiver)?;
+    if !is_builtin_instance(rt, receiver, array) || array.expandos().is_some() {
+        return None;
+    }
+    let text = Gc::<Str>::exact(key)?;
+    let class = rt.type_of(receiver);
+    if super::class_prototype::reparented(rt, class) {
+        return None;
+    }
+    string::hash(rt, text);
+    let getter = objects::mro::lookup_cached(rt, class, text)?;
+    let base = class.base.get()?;
+    let def = objects::descr::native_def(getter)?;
+    if objects::descr::getset_owner(getter) != Some(base)
+        || !matches!(def.name, "length" | "byteLength" | "byteOffset") || !str_is(text, def.name)
+    {
+        return None;
+    }
+    let (prototype, parent) = unshadowed_kind_prototype(rt, class, key)?;
+    let version = class.version.get();
+    (version != 0).then_some((version, prototype, parent))
 }
 
 /// A native descriptor reached by a plain typed array's named method lookup. The
@@ -444,23 +433,13 @@ pub fn method_plan(rt: &mut Rt, receiver: Value, array: &JsTypedArray, key: Valu
     {
         return None;
     }
-    let proto = dict::lookup_fast(rt, super::type_namespace(class), rt.name(objects::Name::Prototype))??;
-    if !proto.is_obj() {
-        return None;
-    }
-    let prototype = super::exact_js_dict(rt, proto)?;
-    let parent = class.base.get()?.js_prototype.get();
-    if !parent.is_obj() || properties::prototype(rt, prototype) != Some(parent)
-        || dict::find_fast(rt, prototype, key)?.is_some()
-    {
-        return None;
-    }
+    let (prototype, parent) = unshadowed_kind_prototype(rt, class, key)?;
     Some(MethodPlan { version: type_version, descriptor: function, has_expandos: expandos.is_some(), prototype, parent })
 }
 
-/// `receiver[key]` for any typed array: elements for numeric keys (`undefined` out of
-/// bounds, never the prototype chain), the exact-instance named properties, else the
-/// ordinary named lookup. `None` for other receivers and for Symbol keys.
+/// `receiver[key]` for a buffer or view. Typed arrays decide every canonical numeric key
+/// here, including misses. `None` leaves another receiver or an inherited ordinary buffer
+/// property to the caller.
 ///
 /// # Errors
 /// Key conversion and lookup errors; allocation failures of BigInt elements.
@@ -493,89 +472,85 @@ pub(super) fn method_window(receiver: Value, value: Value) -> (Value, Value) {
 }
 
 fn get_typed_property(rt: &mut Rt, receiver: Value, array: &JsTypedArray, key: Value) -> PyResult<Option<Value>> {
-    let Some(key) = property(rt, key)? else { return Ok(None) };
-    let key = match key {
+    let key = match property(rt, key)? {
         Property::Index(Some(index)) => return array.get(rt, index).map(Some),
         Property::Index(None) => return Ok(Some(Value::UNDEFINED)),
+        Property::Named(name) if name != key => {
+            return rooted(rt, 1, |rt, roots| {
+                roots.set(0, name);
+                super::ops_helpers::get_prop(rt, receiver, name).map(Some)
+            });
+        }
         Property::Named(key) => key,
     };
     if let Some(Some(property)) = own_named(rt, receiver, key)? {
         return property.read(rt, receiver).map(Some);
     }
+    if symbols::is_symbol(rt, key) {
+        return super::ops_helpers::get_prop(rt, receiver, key).map(Some);
+    }
+    if let Some(proto) = prototype_override(rt, receiver) {
+        return Ok(Some(super::ops_helpers::lookup_chain(rt, proto, receiver, key, true)?.unwrap_or(Value::UNDEFINED)));
+    }
     if is_builtin_instance(rt, receiver, array) {
         if let Some(value) = exact_named(rt, receiver, array, key)? {
             return Ok(Some(value));
         }
-    } else if let Some(text) = Gc::<Str>::exact(key)
-        && let Some(value) = metadata(array, key)
-    {
-        // JS static methods are Python descriptors on the class for interop, but they
-        // cannot shadow an inherited instance accessor (notably Buffer.byteLength).
-        objects::string::hash(rt, text);
-        if objects::mro::lookup_cached(rt, rt.type_of(receiver), text)
-            .is_some_and(|entry| rt.is_exact(entry, objects::BuiltinType::StaticMethod)
-                || rt.is_exact(entry, objects::BuiltinType::ClassMethod))
-            && objects::attrs::existing_dict(rt, receiver)
-                .is_none_or(|storage| dict::get_str(storage, text).is_none())
-        {
-            return Ok(Some(value));
-        }
+    } else if Gc::<Str>::exact(key).is_some_and(is_fixed_name) {
+        // JS statics are not instance properties (notably Buffer.byteLength).
+        let proto = properties::object_prototype(rt, receiver)?;
+        return Ok(Some(super::ops_helpers::lookup_chain(rt, proto, receiver, key, true)?.unwrap_or(Value::UNDEFINED)));
     }
     get_ordinary_prop(rt, receiver, key).map(Some)
 }
 
-/// `receiver[name]` for an own named property of a buffer or `DataView`; `None` otherwise
-/// (inherited ones come from the ordinary path).
+/// An `ArrayBuffer`, `SharedArrayBuffer`, or `DataView` has no indexed exotic keys.
 fn buffer_get(rt: &mut Rt, receiver: Value, key: Value) -> PyResult<Option<Value>> {
-    if !key.is_str() {
+    if !is_buffer_family(receiver) {
         return Ok(None);
     }
-    match own_named(rt, receiver, key)? {
-        Some(Some(property)) => property.read(rt, receiver).map(Some),
-        _ => Ok(None),
+    let name = properties::key(rt, key)?;
+    if name != key {
+        return rooted(rt, 1, |rt, roots| {
+            roots.set(0, name);
+            super::ops_helpers::get_prop(rt, receiver, name).map(Some)
+        });
     }
+    if let Some(Some(property)) = own_named(rt, receiver, name)? {
+        return property.read(rt, receiver).map(Some);
+    }
+    if let Some(proto) = prototype_override(rt, receiver) {
+        return Ok(Some(super::ops_helpers::lookup_chain(rt, proto, receiver, name, true)?.unwrap_or(Value::UNDEFINED)));
+    }
+    Ok(None)
 }
 
-/// `receiver[key] = value` for any typed array; `false` for other receivers and for Symbol
-/// keys. Even invalid numeric indices perform the element conversion before declining the
-/// store, so errors and coercion side effects are preserved.
+/// `receiver[key] = value` for a buffer or view; `false` for other receivers. Even invalid
+/// typed-array indices perform element conversion before declining the store, preserving
+/// errors and coercion side effects.
 ///
 /// # Errors
 /// Conversion and store errors; `TypeError` for an element store into a readonly buffer.
 pub(super) fn set_property(rt: &mut Rt, receiver: Value, key: Value, value: Value) -> PyResult<bool> {
-    let Some(array) = payload(&receiver) else { return buffer_set(rt, receiver, key, value) };
-    let Some(key) = property(rt, key)? else { return Ok(false) };
-    let key = match key {
+    let Some(array) = payload(&receiver) else {
+        if !is_buffer_family(receiver) {
+            return Ok(false);
+        }
+        let name = properties::key(rt, key)?;
+        set_named(rt, receiver, name, value)?;
+        return Ok(true);
+    };
+    let key = match property(rt, key)? {
         Property::Index(index) => {
             array.set_key(rt, index, value)?;
             return Ok(true);
         }
         Property::Named(key) => key,
     };
-    if is_builtin_instance(rt, receiver, array)
-        && Gc::<Str>::exact(key).is_some_and(is_fixed_name)
-        && own_named(rt, receiver, key)?.flatten().is_none()
-    {
-        return Ok(true);
-    }
     set_named(rt, receiver, key, value)?;
     Ok(true)
 }
 
-/// `receiver[name] = value` for a buffer or `DataView`; `false` for other receivers.
-fn buffer_set(rt: &mut Rt, receiver: Value, key: Value, value: Value) -> PyResult<bool> {
-    if !key.is_str() || !is_buffer_family(receiver) {
-        return Ok(false);
-    }
-    if exact_expandos(rt, receiver).is_some()
-        && Gc::<Str>::exact(key).is_some_and(is_buffer_accessor)
-        && own_named(rt, receiver, key)?.flatten().is_none()
-    {
-        return Ok(true);
-    }
-    set_named(rt, receiver, key, value)?;
-    Ok(true)
-}
 
 /// `[[Set]](key, value, receiver)` of the typed array `target` for `Reflect.set`: `Some(true)`
 /// or `Some(false)` when the integer-indexed rules decide (an element of an immutable buffer
@@ -587,7 +562,7 @@ fn buffer_set(rt: &mut Rt, receiver: Value, key: Value, value: Value) -> PyResul
 /// Key and element conversion errors.
 pub(super) fn set_property_checked(rt: &mut Rt, target: Value, key: Value, value: Value, receiver: Value) -> PyResult<Option<bool>> {
     let Some(array) = payload(&target) else { return Ok(None) };
-    let Some(Property::Index(index)) = property(rt, key)? else { return Ok(None) };
+    let Property::Index(index) = property(rt, key)? else { return Ok(None) };
     if target == receiver {
         if array.is_readonly() {
             return Ok(Some(false));
@@ -612,14 +587,13 @@ pub(super) fn set_property_checked(rt: &mut Rt, target: Value, key: Value, value
 pub(super) fn own_property(rt: &mut Rt, object: Value, key: Value) -> PyResult<Option<Option<OwnProperty>>> {
     let name = if let Some(array) = payload(&object) {
         match property(rt, key)? {
-            Some(Property::Index(Some(index))) if index < array.length() => {
+            Property::Index(Some(index)) if index < array.length() => {
                 let value = array.get(rt, index)?;
                 let mutable = !array.is_readonly();
                 return Ok(Some(Some(OwnProperty::data(value, mutable, true, mutable))));
             }
-            Some(Property::Index(_)) => return Ok(Some(None)),
-            Some(Property::Named(name)) => name,
-            None => key,
+            Property::Index(_) => return Ok(Some(None)),
+            Property::Named(name) => name,
         }
     } else {
         key
@@ -658,7 +632,7 @@ fn same_value(a: Value, b: Value) -> bool {
 /// Key and element conversion errors.
 pub(super) fn define_own_property(rt: &mut Rt, object: Value, key: Value, request: DefineRequest) -> PyResult<Option<bool>> {
     let Some(array) = payload(&object) else { return Ok(None) };
-    let Some(Property::Index(index)) = property(rt, key)? else { return Ok(None) };
+    let Property::Index(index) = property(rt, key)? else { return Ok(None) };
     let Some(index) = index.filter(|&index| index < array.length()) else { return Ok(Some(false)) };
     let accessor = request.getter.is_some() || request.setter.is_some();
     if request.enumerable == Some(false) || accessor {
@@ -750,16 +724,14 @@ pub(super) fn test_integrity(rt: &mut Rt, object: Value, frozen: bool) -> PyResu
     properties::sealed(rt, storage, frozen).map(Some)
 }
 
-/// The `[[Prototype]]` an exact builtin typed array got from `Object.setPrototypeOf`
-/// (kept in its expandos' metadata); `None` while it is `Kind.prototype`.
+/// An instance-specific `[[Prototype]]`, kept in the same storage as its own properties.
 pub(super) fn prototype_override(rt: &Rt, object: Value) -> Option<Value> {
-    payload(&object)?;
-    properties::prototype(rt, exact_expandos(rt, object)??)
+    properties::prototype(rt, existing_expandos(rt, object)?)
 }
 
-/// `[[SetPrototypeOf]]` of an exact builtin typed array; `None` for other values.
+/// `[[SetPrototypeOf]]` of a buffer or view, including native-payload subclasses.
 pub(super) fn set_prototype(rt: &mut Rt, object: Value, proto: Value) -> PyResult<Option<properties::Outcome>> {
-    if payload(&object).is_none() || exact_expandos(rt, object).is_none() {
+    if !is_buffer_family(object) {
         return Ok(None);
     }
     if properties::object_prototype(rt, object)? == proto {
@@ -781,9 +753,11 @@ pub(super) fn set_prototype(rt: &mut Rt, object: Value, proto: Value) -> PyResul
             }
             next = properties::object_prototype(rt, next)?;
         }
-        let storage = expando_storage(rt, object, true)?.expect("an exact typed array's expandos");
+        let storage = expando_storage(rt, object, true)?.expect("a buffer family member's store");
         properties::override_prototype(rt, storage, proto)?;
-        payload(&object).expect("a typed array").mark_prototype_replaced();
+        if let Some(array) = payload(&object) {
+            array.mark_prototype_replaced();
+        }
         Ok(Some(Ok(())))
     })
 }
@@ -796,60 +770,34 @@ pub(super) fn is_extensible(rt: &Rt, object: Value) -> Option<bool> {
     Some(existing_expandos(rt, object).is_none_or(|storage| properties::extensible(rt, storage)))
 }
 
-/// `key in receiver` (`own` false) or `HasOwnProperty` for any typed array. `None` for other
-/// receivers, Symbol keys, and string names left to the ordinary path.
+/// `key in receiver` (`own` false) or `HasOwnProperty` for any buffer or view. Index
+/// misses on typed arrays do not search the prototype chain.
 ///
 /// # Errors
 /// Key conversion and lookup errors.
 pub(super) fn has_property(rt: &mut Rt, receiver: Value, key: Value, own: bool) -> PyResult<Option<bool>> {
-    let Some(array) = payload(&receiver) else {
-        // A buffer's or `DataView`'s own properties; everything else is on its prototype.
-        if key.is_str() && own_named(rt, receiver, key)?.flatten().is_some() {
-            return Ok(Some(true));
+    let name = if let Some(array) = payload(&receiver) {
+        match property(rt, key)? {
+            Property::Index(index) => return Ok(Some(index.is_some_and(|index| index < array.length()))),
+            Property::Named(name) => name,
         }
+    } else if is_buffer_family(receiver) {
+        properties::key(rt, key)?
+    } else {
         return Ok(None);
     };
-    let converted = !key.is_str();
-    let Some(key) = property(rt, key)? else { return Ok(None) };
-    let key = match key {
-        Property::Index(index) => return Ok(Some(index.is_some_and(|index| index < array.length()))),
-        Property::Named(key) => key,
-    };
-    if own_named(rt, receiver, key)?.flatten().is_some() {
-        return Ok(Some(true));
-    }
-    if is_builtin_instance(rt, receiver, array) {
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, name);
+        if own_named(rt, receiver, name)?.flatten().is_some() {
+            return Ok(Some(true));
+        }
         if own {
             return Ok(Some(false));
         }
-        if let Some(proto) = prototype_override(rt, receiver) {
-            return rooted(rt, 1, |rt, roots| {
-                roots.set(0, key);
-                Ok(Some(super::ops_helpers::lookup_chain(rt, proto, receiver, key, false)?.is_some()))
-            });
-        }
-        if metadata(array, key).is_some() {
-            return Ok(Some(true));
-        }
-        if Gc::<Str>::exact(key).is_some_and(|text| str_is(text, "prototype")) {
-            return Ok(Some(false));
-        }
-        if let Some(proto) = builtin_prototype(rt, array.kind())?
-            && dict::contains(rt, proto, key)?
-        {
-            return Ok(Some(true));
-        }
-    }
-    if !converted {
-        return Ok(None);
-    }
-    // Answer for the converted name here: the caller would convert the key again.
-    let found = if own {
-        super::protos::has_own(rt, receiver, key)?
-    } else {
-        super::ops_helpers::has_property(rt, receiver, key)?
-    };
-    Ok(Some(found))
+        let proto = properties::object_prototype(rt, receiver)?;
+        roots.set(1, proto);
+        Ok(Some(super::ops_helpers::lookup_chain(rt, proto, receiver, name, false)?.is_some()))
+    })
 }
 
 /// `delete receiver[key]` for any typed array, buffer or `DataView`: elements are not
@@ -860,30 +808,43 @@ pub(super) fn has_property(rt: &mut Rt, receiver: Value, key: Value, own: bool) 
 /// # Errors
 /// Key conversion and deletion errors.
 pub(super) fn delete_property(rt: &mut Rt, receiver: Value, key: Value) -> PyResult<Option<bool>> {
-    if !is_buffer_family(receiver) {
+    remove_property(rt, receiver, key, true)
+}
+
+/// `Reflect.deleteProperty` reports a non-configurable named property as `false` instead
+/// of raising the assignment/deletion error. Both forms keep the integer-indexed rules.
+pub(super) fn delete_property_checked(rt: &mut Rt, receiver: Value, key: Value) -> PyResult<Option<bool>> {
+    remove_property(rt, receiver, key, false)
+}
+
+fn remove_property(rt: &mut Rt, receiver: Value, key: Value, strict: bool) -> PyResult<Option<bool>> {
+    let name = if let Some(array) = payload(&receiver) {
+        match property(rt, key)? {
+            Property::Index(index) => return Ok(Some(index.is_none_or(|index| index >= array.length()))),
+            Property::Named(name) => name,
+        }
+    } else if is_buffer_family(receiver) {
+        properties::key(rt, key)?
+    } else {
         return Ok(None);
-    }
-    let key = match payload(&receiver) {
-        Some(array) => match property(rt, key)? {
-            Some(Property::Index(index)) => return Ok(Some(index.is_none_or(|index| index >= array.length()))),
-            Some(Property::Named(key)) => key,
-            None => key,
-        },
-        None => properties::key(rt, key)?,
     };
     rooted(rt, 1, |rt, roots| {
-        roots.set(0, key);
-        if let Some(storage) = expando_storage(rt, receiver, false)? {
-            properties::delete(rt, storage, key)?;
+        roots.set(0, name);
+        if let Some(storage) = existing_expandos(rt, receiver) {
+            let outcome = properties::remove(rt, storage, name)?;
+            if !strict {
+                return Ok(Some(outcome.is_ok()));
+            }
+            properties::strict(rt, outcome)?;
         }
         Ok(Some(true))
     })
 }
 
 /// Appends the own string keys of any typed array, buffer or `DataView`: the current
-/// indices, then the insertion-ordered string keys of [`expando_storage`] (only the
-/// enumerable ones when `enumerable_only`). `true` when that is every such key; `false` for
-/// other receivers.
+/// typed-array indices, then its named expandos. On ordinary buffers and `DataView`s,
+/// expando array-index names precede other strings. `enumerable_only` filters both.
+/// Returns `false` for other receivers.
 ///
 /// # Errors
 /// Allocation and lookup failures.
@@ -891,21 +852,30 @@ pub(super) fn append_own_keys(rt: &mut Rt, receiver: Value, out: Gc<List>, enume
     if !is_buffer_family(receiver) {
         return Ok(false);
     }
-    if let Some(array) = payload(&receiver) {
-        let mut index = 0;
-        while index < array.length() {
+    let array = payload(&receiver);
+    if let Some(array) = array {
+        for index in 0..array.length() {
             let key = integer_to_string(rt, index as i64)?;
             list::append(rt, out, key)?;
-            index += 1;
         }
     }
     if let Some(storage) = existing_expandos(rt, receiver) {
-        let mut cursor = 0;
-        while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
-            if key.is_str()
-                && (!enumerable_only || properties::own(rt, storage, key)?.is_some_and(OwnProperty::enumerable))
-            {
+        let filter = enumerable_only && dict::metadata(storage).is_some();
+        let append = |rt: &mut Rt, original: Value, key: Value| {
+            if !filter || properties::own(rt, storage, original)?.is_some_and(OwnProperty::enumerable) {
                 list::append(rt, out, key)?;
+            }
+            Ok(())
+        };
+        if array.is_none() {
+            super::object_literal::visit_dict_keys(rt, storage, false, append)?;
+        } else {
+            // A typed array's expando dictionary cannot contain a canonical array index.
+            let mut cursor = 0;
+            while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
+                if key.is_str() {
+                    append(rt, key, key)?;
+                }
             }
         }
     }

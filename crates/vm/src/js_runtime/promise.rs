@@ -1081,7 +1081,7 @@ static AGGREGATE_ERROR_METHODS: &[MethodDef] = &[MethodDef::method(
 /// # Errors
 /// Allocation and type-creation failures; `SystemError` before `Error` exists.
 pub(crate) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
-    let ty = typeops::new_static_type(
+    let ty = super::native_expando::new_type(
         &mut vm.rt,
         &typeops::StaticTypeSpec {
             name: "Promise",
@@ -1113,7 +1113,7 @@ pub(crate) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
     vm.set_state(&JS_PROMISE_PROTO_KEY, proto);
     vm.set_state(&JS_PROMISE_THEN_KEY, then);
     let error = registered(&mut vm.rt, &JS_ERROR_TYPE)?;
-    let aggregate = typeops::new_static_type(
+    let aggregate = super::native_expando::new_type(
         &mut vm.rt,
         &typeops::StaticTypeSpec {
             name: "AggregateError",

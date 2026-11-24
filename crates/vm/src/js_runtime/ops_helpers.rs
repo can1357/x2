@@ -369,6 +369,7 @@ fn lacks_js_object_model(rt: &Rt, val: Value) -> bool {
     !val.is_dict()
         && !val.is_list()
         && Gc::<Dict>::downcast(val).is_none()
+        && arguments::items(rt, val).is_none()
         && !super::proxy::is_proxy(rt, val)
         && super::iterators::instance_proto(rt, val).is_none()
         && !super::class_prototype::has_view(rt.type_of(val))
@@ -893,6 +894,9 @@ pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
         let key = properties::key(rt, key)?;
         return super::proxy::has(rt, obj, key);
     }
+    if let Some(items) = arguments::items(rt, obj) {
+        return Ok(arguments::lookup(rt, items, key, false)?.is_some());
+    }
     let array = super::js_array(rt, obj);
     if array.is_some() && super::control::is_iterator_key(rt, key) {
         return Ok(super::control::iterator_property(rt, obj)?.is_some());
@@ -902,11 +906,6 @@ pub fn has_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
     }
     if let Some(has) = super::typed_array::has_property(rt, obj, key, false)? {
         return Ok(has);
-    }
-    if let Some(items) = arguments::items(rt, obj)
-        && let Some(index) = canonical_index(key)
-    {
-        return Ok(list::has_own_index(items, index));
     }
     if let Some(items) = array {
         let text = if let Some(index) = canonical_index(key) {
@@ -1346,6 +1345,14 @@ pub(super) fn lookup_chain(rt: &mut Rt, start: Value, receiver: Value, key: Valu
                     Ok(super::proxy::has(rt, current, key)?.then_some(Value::TRUE))
                 };
             }
+            if super::native_expando::accepts(rt, current) || super::typed_array::is_buffer_family(current) {
+                if let Some(property) = properties::reflect_own(rt, current, key)? {
+                    return if read { property.read(rt, receiver).map(Some) } else { Ok(Some(Value::TRUE)) };
+                }
+                if super::typed_array::element_key(current, key) { return Ok(None); }
+                current = properties::object_prototype(rt, current)?;
+                continue;
+            }
             if let Some(found) = super::class_prototype::lookup_chain(rt, current, receiver, key, read)? {
                 return Ok(found);
             }
@@ -1366,6 +1373,9 @@ pub(super) fn lookup_chain(rt: &mut Rt, start: Value, receiver: Value, key: Valu
 /// The symbol-keyed property `key` of `obj`; `read` runs accessors (`Get`), else it only
 /// reports presence (`HasProperty`).
 fn symbol_property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<Option<Value>> {
+    if let Some(property) = super::native_props::expando_own(rt, obj, key)? {
+        return if read { property.read(rt, obj).map(Some) } else { Ok(Some(Value::TRUE)) };
+    }
     if let Some(found) = super::class_prototype::property(rt, obj, key, read)? {
         return Ok(found);
     }
@@ -1374,11 +1384,15 @@ fn symbol_property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<
     {
         return Ok(found);
     }
-    if let super::native_props::Own::Present(property) = super::native_props::own(rt, obj, key)? {
+    if let super::native_props::Own::Present(property) = super::native_props::intrinsic_own(rt, obj, key)? {
         return if read { property.read(rt, obj).map(Some) } else { Ok(Some(Value::TRUE)) };
     }
     if let Some(Some(property)) = super::typed_array::own_named(rt, obj, key)? {
         return if read { property.read(rt, obj).map(Some) } else { Ok(Some(Value::TRUE)) };
+    }
+    if super::typed_array::is_buffer_family(obj) {
+        let proto = properties::object_prototype(rt, obj)?;
+        return lookup_chain(rt, proto, obj, key, read);
     }
     if let Some(proto) = super::iterators::instance_proto(rt, obj) {
         return lookup_chain(rt, proto, obj, key, read);
@@ -1437,6 +1451,9 @@ pub fn js_get_prop_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<
 pub fn get_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     if obj.is_dict() && let Some(value) = super::own_data(rt, obj, key) {
         return Ok(value);
+    }
+    if let Some(items) = arguments::items(rt, obj) {
+        return Ok(arguments::lookup(rt, items, key, true)?.unwrap_or(Value::UNDEFINED));
     }
     if key == rt.name(Name::Prototype)
         && let Some(class) = Gc::<Type>::downcast(obj)
@@ -1531,13 +1548,11 @@ fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<V
     if super::proxy::is_proxy(rt, obj) {
         return super::proxy::get(rt, obj, key, obj);
     }
+    if let Some(property) = super::native_props::expando_own(rt, obj, key)? {
+        return property.read(rt, obj);
+    }
     if promise::is_promise(rt, obj) {
         return Ok(promise::js_lookup(rt, obj, key)?.unwrap_or(Value::UNDEFINED));
-    }
-    if let Some(items) = arguments::items(rt, obj)
-        && let Some(index) = text.and_then(index_text)
-    {
-        return Ok(list::item_at(items, index).unwrap_or(Value::UNDEFINED));
     }
     if let Some(items) = super::js_array(rt, obj) {
         if text.is_some_and(|t| str_is(t, "length")) {
@@ -1614,7 +1629,7 @@ fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<V
     {
         return Ok(found.unwrap_or(Value::UNDEFINED));
     }
-    if let super::native_props::Own::Present(property) = super::native_props::own(rt, obj, key)? {
+    if let super::native_props::Own::Present(property) = super::native_props::intrinsic_own(rt, obj, key)? {
         return property.read(rt, obj);
     }
     if let Some(found) = super::class_prototype::reparented_instance_lookup(rt, obj, key, true)? {
@@ -1926,7 +1941,15 @@ fn load_method(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<(Value, V
         let value = get_prop(rt, obj, name)?;
         return Ok(if value.is_undefined() { (value, Value::NO_SELF) } else { with_receiver(Some(value)) });
     }
+    if let Some(items) = arguments::items(rt, obj) {
+        let found = arguments::lookup(rt, items, name, true)?;
+        return method_with_receiver(rt, found, obj);
+    }
     let key = if name.is_str() { name } else { js_to_string(rt, name)? };
+    if let Some(property) = super::native_props::expando_own(rt, obj, key)? {
+        let value = property.read(rt, obj)?;
+        return method_with_receiver(rt, Some(value), obj);
+    }
     if descr_has_own_call(rt, obj, key)
         && let Some(method) = super::own_data(rt, state_rt(rt, &JS_FUNCTION_PROTO_KEY), key)
     {
@@ -1986,7 +2009,7 @@ fn load_method(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<(Value, V
     {
         return Ok(with_receiver(Some(found.unwrap_or(Value::UNDEFINED))));
     }
-    if let super::native_props::Own::Present(property) = super::native_props::own(rt, obj, key)? {
+    if let super::native_props::Own::Present(property) = super::native_props::intrinsic_own(rt, obj, key)? {
         let value = property.read(rt, obj)?;
         return Ok(with_receiver(Some(value)));
     }
@@ -2033,6 +2056,7 @@ pub fn uses_python_methods(rt: &Rt, obj: Value) -> bool {
         && super::buffers::typed_array(&obj).is_none()
         && super::buffers::array_buffer(&obj).is_none()
         && super::js_array(rt, obj).is_none()
+        && arguments::items(rt, obj).is_none()
         && !super::proxy::is_proxy(rt, obj)
         && !promise::is_promise(rt, obj)
         && bigint::integer(obj).is_none()
@@ -2095,6 +2119,7 @@ fn prepare_property_key(rt: &mut Rt, object: Value, key: Value) -> PyResult<Valu
         || (!is_primitive(object)
             && Gc::<Dict>::downcast(object).is_none()
             && super::js_array(rt, object).is_none()
+            && !super::native_expando::accepts(rt, object)
             && (has_slot(rt, object, Slot::GetItem) || has_slot(rt, object, Slot::SetItem)))
     {
         return Ok(key);
@@ -2124,8 +2149,8 @@ pub fn get_elem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     if let Some(value) = super::typed_array::get_property(rt, obj, key)? {
         return Ok(value);
     }
-    if arguments::items(rt, obj).is_some() {
-        return get_ordinary_prop(rt, obj, key);
+    if let Some(items) = arguments::items(rt, obj) {
+        return Ok(arguments::lookup(rt, items, key, true)?.unwrap_or(Value::UNDEFINED));
     }
     if let Some(items) = super::js_array(rt, obj) {
         if !key.is_str() && let Some(index) = canonical_index(key) {
@@ -2157,6 +2182,10 @@ pub fn get_elem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     if is_primitive(obj) {
         return get_ordinary_prop(rt, obj, key);
     }
+    if super::native_expando::accepts(rt, obj) {
+        let key = properties::key(rt, key)?;
+        return get_prop(rt, obj, key);
+    }
     if key.is_str() && !has_slot(rt, obj, Slot::GetItem) {
         return get_ordinary_prop(rt, obj, key);
     }
@@ -2186,10 +2215,20 @@ pub fn set_elem(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()>
     if super::typed_array::set_property(rt, obj, key, val)? {
         return Ok(());
     }
-    if let Some(items) = arguments::items(rt, obj)
-        && let Some(index) = array_index(rt, key)?
-    {
-        return set_index(rt, items, index, val);
+    if let Some(items) = arguments::items(rt, obj) {
+        if !list::is_js_locked(items)
+            && let Some(index) = canonical_index(key).filter(|&i| i < list::len(items))
+        {
+            // Before materialization all dense entries are own writable data properties.
+            // SAFETY: the list still holds a value at index.
+            unsafe { list::set_item_unchecked(rt, items, index, val) };
+            return Ok(());
+        }
+        let key = properties::key(rt, key)?;
+        return abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, key);
+            set_prop(rt, obj, key, val)
+        });
     }
     if let Some(items) = super::js_array(rt, obj) {
         if let Some(index) = array_index(rt, key)? {
@@ -2209,6 +2248,10 @@ pub fn set_elem(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()>
     }
     if is_primitive(obj) {
         return set_ordinary_prop(rt, obj, key, val);
+    }
+    if super::native_expando::accepts(rt, obj) {
+        let key = properties::key(rt, key)?;
+        return set_prop(rt, obj, key, val);
     }
     if !has_slot(rt, obj, Slot::SetItem) {
         return set_ordinary_prop(rt, obj, key, val);

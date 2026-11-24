@@ -205,11 +205,9 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
         (&JS_WEAK_REF_TYPE, "WeakRef", WEAK_REF_METHODS, 1),
         (&JS_FINALIZATION_REGISTRY_TYPE, "FinalizationRegistry", REGISTRY_METHODS, 2),
     ] {
-        // The payload fields, then the `__dict__` of the object's own properties.
         let mut layout = base.layout();
-        layout.dict_field = layout.fields + fields;
-        layout.fields += fields + 1;
-        let ty = typeops::new_static_type(
+        layout.fields += fields;
+        let ty = super::native_expando::new_type(
             rt,
             &typeops::StaticTypeSpec { name, module: "js", doc: None, layout, flags: TypeFlags::BASE_TYPE, methods },
             &[base],

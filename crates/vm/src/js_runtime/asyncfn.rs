@@ -156,12 +156,12 @@ pub(crate) fn install(vm: &mut VmThread) -> PyResult<()> {
         let base = vm.rt.ty(base);
         let mut layout = base.layout();
         layout.fields += fields;
-        if core::ptr::eq(key, &JS_ASYNC_GENERATOR_TYPE) {
-            // Stream iterators expose their source as an own property on the generator.
-            layout.dict_field = layout.fields;
-            layout.fields += 1;
-        }
-        let ty = typeops::new_static_type(
+        let create = if core::ptr::eq(key, &JS_RETURN_SIGNAL_TYPE) {
+            typeops::new_static_type
+        } else {
+            super::native_expando::new_type
+        };
+        let ty = create(
             &mut vm.rt,
             &typeops::StaticTypeSpec {
                 name: type_name,

@@ -411,6 +411,9 @@ pub(super) fn prevent_extensions(rt: &mut Rt, object: Gc<Dict>) -> PyResult<()> 
 /// after `ToObject`): class instances and classes through their class protocol, dicts
 /// through their prototype link, the builtin values through their prototype objects.
 pub(super) fn object_prototype(rt: &mut Rt, object: Value) -> PyResult<Value> {
+    if super::arguments::items(rt, object).is_some() {
+        return Ok(state_rt(rt, &JS_OBJECT_PROTO_KEY));
+    }
     if let Some(proto) = super::typed_array::prototype_override(rt, object) {
         return Ok(proto);
     }
@@ -653,9 +656,6 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
         super::native_props::Own::Absent => return Ok(None),
         super::native_props::Own::NotNative => {}
     }
-    if let Some(value) = super::resource::own_field(rt, object, key) {
-        return Ok(Some(Property::data(value, true, false, true)));
-    }
     if let Some(found) = super::class_prototype::own_property(rt, object, key)? {
         return Ok(found);
     }
@@ -667,24 +667,6 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
     }
     let text = Gc::<Str>::exact(key);
     let length = text.is_some_and(|text| super::str_is(text, "length"));
-    if let Some(values) = super::arguments::items(rt, object)
-    {
-        if length {
-            let n = int_value(i64::try_from(list::len(values)).unwrap_or(i64::MAX));
-            return Ok(Some(Property::data(
-                n,
-                true,
-                false,
-                super::arguments::items(rt, object).is_some(),
-            )));
-        }
-        if let Some(index) = text.and_then(property_index).map(|index| index as usize)
-            && list::has_own_index(values, index)
-        {
-            let value = list::item_at(values, index).expect("own array index");
-            return Ok(Some(Property::data(value, true, true, true)));
-        }
-    }
     if let Some(source) = Gc::<Str>::exact(object) {
         if length {
             let n = int_value(i64::try_from(string::utf16_len(source)).unwrap_or(i64::MAX));
@@ -1153,6 +1135,12 @@ pub(super) fn define_checked(
 /// elements, then dicts; other objects take a data value through an assignment and refuse
 /// accessors.
 pub(super) fn define_own(rt: &mut Rt, object: Value, key: Value, requested: &Descriptor) -> PyResult<Outcome> {
+    if let Some(property) = super::native_props::boxed_property(rt, object, key)? {
+        return Ok(if requested.compatible(Some(property), false) { Ok(()) } else { Err("Cannot redefine property") });
+    }
+    if super::globals::is_error(rt, object) && super::globals::is_stack_key(key) {
+        super::globals::materialize_stack(rt, object)?;
+    }
     if let Some(accepted) = super::typed_array::define_own_property(rt, object, key, requested.request())? {
         return Ok(if accepted { Ok(()) } else { Err("Cannot redefine property") });
     }
@@ -1236,8 +1224,10 @@ pub(super) fn assign(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) ->
                 let done = super::proxy::set(rt, current, key, value, receiver)?;
                 return Ok(if done { Ok(()) } else { Err("'set' on proxy: trap returned falsish") });
             }
-            // A typed array decides its elements' stores through another receiver.
-            if let Some(done) = super::typed_array::set_property_checked(rt, current, key, value, receiver)? {
+            // Native own accessors and integer-indexed exotics use the original
+            // receiver, including when reached as a dictionary's prototype.
+            if super::native_expando::accepts(rt, current) || super::typed_array::is_buffer_family(current) {
+                let done = super::proxy::set(rt, current, key, value, receiver)?;
                 return Ok(if done { Ok(()) } else { Err("Cannot assign to read-only property") });
             }
             break;

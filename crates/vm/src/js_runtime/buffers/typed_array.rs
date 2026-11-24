@@ -80,7 +80,7 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
         put(rt, proto, "BYTES_PER_ELEMENT", width)?;
         put(rt, globals, kind.name(), class)?;
     }
-    let iterator = typeops::new_static_type(
+    let iterator = super::super::native_expando::new_type(
         rt,
         &typeops::StaticTypeSpec {
             name: "Array Iterator",

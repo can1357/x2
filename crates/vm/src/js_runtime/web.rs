@@ -35,9 +35,9 @@ use crate::registry::TypeKey;
 /// JS `DOMException`.
 pub(super) static JS_DOM_EXCEPTION_TYPE: TypeKey = TypeKey::new("js.DOMException");
 
-/// `DOMException` fields.
-const NAME: u32 = 0;
-const MESSAGE: u32 = 1;
+/// `DOMException` fields follow the inherited exception dictionary.
+const NAME: u32 = exceptions::BASE_FIELDS as u32;
+const MESSAGE: u32 = NAME + 1;
 const FIELDS: u16 = 2;
 
 /// The WebIDL error names table: each name with a legacy code, and that code's constant.
@@ -188,7 +188,7 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     }
     let mut layout = error.layout();
     layout.fields += FIELDS;
-    let ty = typeops::new_static_type(
+    let ty = super::native_expando::new_type(
         rt,
         &typeops::StaticTypeSpec {
             name: "DOMException",

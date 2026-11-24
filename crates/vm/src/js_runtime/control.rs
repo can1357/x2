@@ -26,7 +26,7 @@ static ENUM_TYPE: TypeKey = TypeKey::new("JsForInIterator");
 static BIND_TYPE: TypeKey = TypeKey::new("JsArrayBindingIterator");
 static DESCRIBED_ITERATOR_TYPE: TypeKey = TypeKey::new("JsIteratorProperty");
 static DEFAULT_ITERATOR: StateKey = StateKey::new("js.defaultIterator");
-static ARRAY_VALUES: StateKey = StateKey::new("js.Array.values builtin");
+pub(super) static ARRAY_VALUES: StateKey = StateKey::new("js.Array.values builtin");
 static NEXT_NAME: StateKey = StateKey::new("js.iterator.next name");
 static RETURN_NAME: StateKey = StateKey::new("js.iterator.return name");
 static ARRAY_NEXT: StateKey = StateKey::new("js.ArrayIterator.next descriptor");
@@ -99,7 +99,12 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
         (&ENUM_TYPE, "JsForInIterator", 7, &[][..]),
         (&BIND_TYPE, "JsArrayBindingIterator", 4, BIND_METHODS),
     ] {
-        let ty = typeops::new_static_type(
+        let create = if core::ptr::eq(key, &BIND_TYPE) {
+            super::native_expando::new_type
+        } else {
+            typeops::new_static_type
+        };
+        let ty = create(
             &mut vm.rt,
             &typeops::StaticTypeSpec {
                 name,
@@ -396,14 +401,26 @@ pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Valu
         let method = super::proxy::get(rt, obj, key, obj)?;
         return Ok((!method.is_undefined() && !method.is_none()).then_some(method));
     }
+    if let Some(property) = super::native_props::expando_own(rt, obj, key)? {
+        return property.read(rt, obj).map(Some);
+    }
+    if super::typed_array::is_buffer_family(obj) {
+        if let Some(Some(property)) = super::typed_array::own_named(rt, obj, key)? {
+            return property.read(rt, obj).map(Some);
+        }
+        let proto = super::properties::object_prototype(rt, obj)?;
+        let method = super::ops_helpers::lookup_chain(rt, proto, obj, key, true)?;
+        return Ok(Some(method.unwrap_or(Value::UNDEFINED)));
+    }
     if super::protos::is_array_iterator(rt, obj)
         || (obj.is_obj() && super::type_rt(rt, &BIND_TYPE) == Some(rt.type_of(obj)))
     {
         return Ok(Some(state_rt(rt, &DEFAULT_ITERATOR)));
     }
-    if super::arguments::items(rt, obj).is_some() {
-        // An `arguments` object's own `@@iterator` is `Array.prototype.values`.
-        return Ok(Some(state_rt(rt, &ARRAY_VALUES)));
+    if let Some(items) = super::arguments::items(rt, obj) {
+        // A missing method here is JS `undefined`, not the Python iterator fallback.
+        let method = super::arguments::lookup(rt, items, key, true)?;
+        return Ok(Some(method.unwrap_or(Value::UNDEFINED)));
     }
     let mut current = if Gc::<Dict>::downcast(obj).is_some() {
         obj
@@ -682,6 +699,7 @@ pub(super) fn bind_start_method(
     // Python iterator/sequence slots are the interop path, not an implicit iterator for JS
     // object dictionaries or for arrays/strings whose @@iterator has been removed.
     if Gc::<Dict>::downcast(value).is_some() || value.is_list() || Gc::<Str>::exact(value).is_some()
+        || super::native_expando::accepts(rt, value)
         || AnyGen::downcast(value).is_some_and(is_js_generator) || method.is_some() || !value.is_heap()
     {
         return Err(type_error(rt, "Value is not iterable"));
@@ -748,17 +766,18 @@ fn custom_binder(rt: &mut Rt, iterator: Value) -> PyResult<Value> {
     if !is_js_object(iterator) {
         return Err(type_error(rt, "Symbol.iterator did not return an object"));
     }
-    // These exact builtin iterators have no instance dictionary. Their original method
-    // descriptor can be captured without materializing the bound function.
+    // A pristine exact iterator can capture its builtin next without a bound
+    // function. An expanded iterator can override next with a getter; read it once.
+    let pristine = super::native_expando::storage(rt, iterator).is_none();
     let ty = rt.type_of(iterator);
-    if super::protos::is_array_iterator(rt, iterator)
+    if pristine && super::protos::is_array_iterator(rt, iterator)
         && dict::lookup_fast(rt, super::type_namespace(ty), state_rt(rt, &NEXT_NAME))
             == Some(Some(state_rt(rt, &ARRAY_NEXT)))
     {
         return Ok(iterator);
     }
-    if super::collections::builtin_next(rt, iterator, state_rt(rt, &NEXT_NAME))
-        || super::type_rt(rt, &super::buffers::JS_TYPED_ARRAY_ITERATOR_TYPE) == Some(ty)
+    if pristine && (super::collections::builtin_next(rt, iterator, state_rt(rt, &NEXT_NAME))
+        || super::type_rt(rt, &super::buffers::JS_TYPED_ARRAY_ITERATOR_TYPE) == Some(ty))
     {
         return binder(rt, iterator, Value::NONE, NATIVE);
     }
@@ -935,7 +954,8 @@ pub(super) fn bind_close(rt: &mut Rt, state: Value) -> PyResult<()> {
     }
     let kind = instance::field(rt, state, BIND_KIND).as_int();
     let iterator = instance::field(rt, state, BIND_SOURCE);
-    if kind != JS && !(kind == NATIVE && super::collections::is_iterator(rt, iterator)) {
+    if kind != JS && !(kind == NATIVE && (super::collections::is_iterator(rt, iterator)
+        || super::type_rt(rt, &super::buffers::JS_TYPED_ARRAY_ITERATOR_TYPE) == Some(rt.type_of(iterator)))) {
         return Ok(());
     }
     instance::set_field(rt, state, BIND_KIND, int_value(DONE));
@@ -945,6 +965,9 @@ pub(super) fn bind_close(rt: &mut Rt, state: Value) -> PyResult<()> {
 /// A JS accessor on a native iterator prototype lives in the namespace's descriptor
 /// metadata, not in the Python `next` slot. Invoke it once with the actual iterator.
 fn iterator_member(rt: &mut Rt, iterator: Value, key: Value) -> PyResult<Value> {
+    if let Some(property) = super::native_props::expando_own(rt, iterator, key)? {
+        return property.read(rt, iterator);
+    }
     if super::protos::is_array_iterator(rt, iterator) || super::collections::is_iterator(rt, iterator) {
         let namespace = super::type_namespace(rt.type_of(iterator));
         if let Some(property) = super::properties::own(rt, namespace, key)? {
@@ -1022,6 +1045,7 @@ fn enumerate(rt: &mut Rt, source: Value) -> PyResult<Value> {
 /// (their dict is `array_props`' sidecar) and instances of classes extending `Array`.
 fn generic_layer(rt: &Rt, object: Value) -> bool {
     super::proxy::is_proxy(rt, object)
+        || super::native_expando::accepts(rt, object)
         || super::typed_array::is_buffer_family(object)
         || super::class_prototype::uses_class_prototype_protocol(rt, object)
         || super::function_props::js_function(object).is_some()

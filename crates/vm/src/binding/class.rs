@@ -3,14 +3,15 @@
 //!
 //! A [`Class`] is a static description (module, name, method table). [`Class::install`]
 //! turns it into a real VM type once per interpreter, whose methods are ordinary method
-//! descriptors. Nothing here is specific to either language: one Rust type may back several
-//! classes (one per language, with differently named methods), and [`class_ref`] recovers
+//! descriptors. One Rust type may back several classes (one per language, with differently
+//! named methods and their own property-storage policy), and [`class_ref`] recovers
 //! the payload from an instance of any of them.
 //!
 //! # Two layouts
 //!
 //! - **Sealed** (the default). Instances are native objects holding the Rust value inline,
-//!   built by `__new__` ([`MethodDef::new`]). The class cannot be subclassed: a subclass
+//!   built by `__new__` ([`MethodDef::new`]). JS exports reserve a trailing, lazy
+//!   own-property dictionary; Python exports do not. The class cannot be subclassed: a subclass
 //!   instance is allocated before its constructor has the arguments the payload needs.
 //! - **Subclassable** (`subclass` on the struct, [`ClassInfo::SUBCLASS`]). Instances are
 //!   ordinary instances with one hidden field pointing to an object that holds the Rust
@@ -119,6 +120,7 @@ pub struct Class {
     methods: &'static [MethodDef],
     subclass: bool,
     constructor: bool,
+    js_properties: bool,
 }
 
 impl Class {
@@ -139,6 +141,7 @@ impl Class {
             methods,
             subclass: false,
             constructor: false,
+            js_properties: false,
         }
     }
 
@@ -151,6 +154,13 @@ impl Class {
     pub const fn for_payload<T: ClassInfo>(mut self, constructor: bool) -> Self {
         self.subclass = T::SUBCLASS;
         self.constructor = constructor;
+        self
+    }
+
+    /// Opts the JS export of this class into ordinary own-property storage. The Python
+    /// export (even of the same payload) remains a separate, unchanged type.
+    pub const fn with_js_properties(mut self) -> Self {
+        self.js_properties = true;
         self
     }
 
@@ -170,6 +180,11 @@ impl Class {
         if let Some(ty) = vm.registered_type(&self.key) {
             return Ok(ty.value(&vm.rt));
         }
+        let create = if self.js_properties {
+            crate::js_runtime::native_expando::new_type
+        } else {
+            typeops::new_static_type
+        };
         let ty = if self.subclass {
             let object = vm.rt.ty(BuiltinType::Object);
             if vm.registered_type(&HOLDER).is_none() {
@@ -193,7 +208,7 @@ impl Class {
             layout.dict_field = layout.fields;
             layout.fields += 1;
             let spec = self.spec(layout, TypeFlags::BASE_TYPE, 0);
-            typeops::new_static_type(&mut vm.rt, &spec, &[object])?
+            create(&mut vm.rt, &spec, &[object])?
         } else {
             // A sealed class constructs in `__new__` alone: its `__init__` entry is left out.
             let spec = self.spec(
@@ -201,7 +216,7 @@ impl Class {
                 TypeFlags::NONE,
                 usize::from(self.constructor),
             );
-            typeops::new_static_type(&mut vm.rt, &spec, &[])?
+            create(&mut vm.rt, &spec, &[])?
         };
         vm.register_type(&self.key, ty);
         Ok(ty.value(&vm.rt))

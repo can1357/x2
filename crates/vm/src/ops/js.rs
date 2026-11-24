@@ -1083,7 +1083,8 @@ pub unsafe fn JS_GET_ELEM_CACHED(st: &mut St, o: impl Operands) -> Ctl {
     let (object, key, site) = unsafe {
         (st.r(o.b()), st.r(o.c()), item_site(st, (*st.pc).bits() as usize))
     };
-    if let Some(value) = js_cache::get_elem(unsafe { &*site }, object, key, o.fast()) {
+    let rt = unsafe { Rt::from_thread_ref(st.th) };
+    if let Some(value) = js_cache::get_elem(rt, unsafe { &*site }, object, key, o.fast()) {
         // SAFETY: consume X and write the verified destination.
         unsafe {
             let _ = st.fetch();

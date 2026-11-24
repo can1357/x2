@@ -286,6 +286,10 @@ pub struct Type {
     /// Nonliteral computed instance fields declared directly by this JS class. Each may need a
     /// symbol key and value; inherited declarations contribute at allocation time.
     pub js_computed_fields: Cell<u8>,
+    /// Instances of this exact type expose their trailing dict as JS own properties. Set
+    /// when registering native JS types or creating JS subclasses with native storage;
+    /// never copied by Python class creation.
+    pub js_native_expando: Cell<bool>,
     /// Nonzero type version at which JS prototype lookup verified the entire Python MRO
     /// has no reparented prototype. Changing an ancestor invalidates the subclass version.
     pub js_ordinary_mro_version: Cell<u32>,
@@ -1065,6 +1069,7 @@ fn init_type(ty: Gc<Type>) {
     ty.builtin.set(None);
     ty.inline_capacity.set(0);
     ty.js_computed_fields.set(0);
+    ty.js_native_expando.set(false);
     ty.js_ordinary_mro_version.set(0);
     ty.shared_key_bloom.set(0);
     ty.shared_symbol_slots.set(0);

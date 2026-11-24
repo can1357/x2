@@ -74,6 +74,25 @@ symbols occupy anonymous positions. This is **not** a proof about symbol keys
 or complete reflected property order. The interner checks names themselves
 after fingerprint selection, and retains at most 255 bounded witnesses.
 
+**JS properties on native objects.** A native JS receiver's internal payload is
+not its own-property namespace. Enrolled native JS types use a traced trailing
+dictionary field (reusing an existing instance dictionary if present), without
+allocating the dictionary until needed. JS generators reuse a traced slot that
+is otherwise unused for their kind. Neither mechanism enables an instance
+dictionary on Python builtins. Typed arrays and buffer views keep their
+integer-indexed exotic rules ahead of their existing lazy named-property store.
+Native functions, RegExp, string wrappers, arguments objects, and captured
+Errors retain their virtual own properties.
+
+String and primitive-symbol keys share one ordinary JS descriptor table. The
+receiver of an own or inherited accessor is the JS object or explicit Reflect
+receiver, **never** that table. Freezing the object locks its descriptors, not
+its collection contents or other internal slots. A cached prototype method or
+getter must prove the receiver has no shadowing own property; materializing the
+dictionary does not change the receiver's type version. A cached index is valid
+only under its current storage/layout and key guards. In particular, string
+layout IDs alone never prove symbol identity.
+
 Strings: intern identifiers, attribute/global names and `sys.intern` only (weak table). Hash is SipHash-1-3 with a per-process key, computed lazily, cached. Dict lookups with an interned key try pointer equality first.
 
 Numbers: Python floor division and modulo, exact int/float comparison, `hash(1) == hash(1.0) == hash(True)`, shortest-round-trip `repr` (report 01 §3). Do not copy LuaJIT's number formatting or parsing.

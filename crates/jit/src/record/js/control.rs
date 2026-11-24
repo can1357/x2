@@ -100,7 +100,7 @@ pub(in crate::record) fn record(
             Plan::RestOfIterator
         }
         (JsControlOp::BindClose, None, _) if items.is_some() => Plan::CloseList,
-        (JsControlOp::BindClose, None, _) if iterator.is_some() => {
+        (JsControlOp::BindClose, None, _) if iterator.is_some() && js_runtime::native_expando_storage(rt, observed).is_none() => {
             let Some(keys) = js_runtime::array_iterator_close_keys(access::runtime_mut(rec)) else {
                 return Ok(false);
             };
@@ -207,6 +207,9 @@ pub(in crate::record) fn record(
         Plan::CloseIterator(_) => {
             let it = rec.get(object)?;
             guard_iterator_class(rec, it)?;
+            // `next` is captured at iterator acquisition, but `return` is
+            // resolved anew on close. A new own getter must run on this iterator.
+            if !access::guard_pristine_native(rec, object, observed)? { return Ok(false); }
             rec.kval(Value::UNDEFINED)?
         }
         Plan::ForIn => {

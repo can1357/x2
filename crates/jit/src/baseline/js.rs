@@ -263,7 +263,7 @@ pub(super) unsafe extern "C" fn get_elem(
 ) -> u64 {
     // SAFETY: the site is owned by the running code and neither probe can re-enter.
     let (rt, site) = unsafe { (Rt::from_thread_ref(th), &*site) };
-    if let Some(value) = js_cache::get_elem_hit(site, object, key) {
+    if let Some(value) = js_cache::get_elem_hit(rt, site, object, key) {
         return value.to_bits();
     }
     if !key.is_str() || !matches!(site.state.counter, vm::quicken::SPECIALISED | vm::quicken::DISABLED) {

@@ -59,6 +59,7 @@ mod mock_module;
 pub(crate) mod modules;
 pub mod napi_api;
 pub mod napi_hooks;
+pub(crate) mod native_expando;
 mod native_props;
 mod new_target;
 mod openssl;
@@ -130,7 +131,41 @@ pub use class_prototype::{
     ClassStatic, cached_instance_target, class_static, data_prototype, ordinary_instance, reflected_instance_storage, super_method,
 };
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors};
+pub(crate) use class_prototype::instance_lookup_misses;
 pub use properties::{is_accessor, own_string_storage, plain_writable, raw_readable, small_string_keys};
+
+/// Whether the receiver keeps ordinary JS properties beside a native payload.
+#[inline]
+pub fn native_expando_receiver(rt: &Rt, object: Value) -> bool {
+    native_expando::accepts(rt, object)
+}
+
+/// The native receiver's live own-property table. Never materializes a dictionary.
+#[inline]
+pub fn native_expando_storage(rt: &Rt, object: Value) -> Option<Gc<Dict>> {
+    native_expando::storage(rt, object)
+}
+
+/// Training-time eligibility. A per-type cache must not infer absence of a
+/// virtual property from one particular instance's current state.
+pub fn native_expando_cacheable_key(rt: &Rt, object: Value, key: Value) -> bool {
+    if !native_expando::accepts(rt, object) { return false; }
+    if symbols::is_symbol(rt, key) {
+        return !control::is_iterator_key(rt, key);
+    }
+    let Some(text) = Gc::<Str>::exact(key) else { return false };
+    if str_is(text, "listener") && node::events::once_listener(object).is_some() { return false; }
+    if (arguments::items(rt, object).is_some() || globals::string_object_data(rt, object).is_some())
+        && (ops_helpers::canonical_index(key).is_some() || str_is(text, "length") || str_is(text, "callee"))
+    {
+        return false;
+    }
+    if rt.type_of(object).has_flags(TypeFlags::BASE_EXC_SUBCLASS) {
+        return !globals::is_stack_key(key)
+            && !matches!(string::narrow_units(&text), Some(b"error" | b"suppressed" | b"message"));
+    }
+    true
+}
 pub use objects::dict::learn_plain_table;
 pub use lazy_globals::own_data;
 pub use symbols::inline_symbol_slot;
@@ -787,15 +822,19 @@ fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<Li
         } else if let Some(items) = js_array(rt, obj) {
             array_props::append_own_keys(rt, items, out, enumerable_only)?;
         } else if let Some(items) = arguments::items(rt, obj) {
-            for index in 0..list::len(items) {
-                if list::has_own_index(items, index) {
+            if native_expando::storage(rt, obj).is_some() {
+                native_props::append_own_keys(rt, obj, out, enumerable_only)?;
+            } else {
+                for index in 0..list::len(items) {
                     let key = ops_helpers::integer_to_string(rt, index as i64)?;
                     list::append(rt, out, key)?;
                 }
-            }
-            if !enumerable_only {
-                let key = name(rt, "length")?;
-                list::append(rt, out, key)?;
+                if !enumerable_only {
+                    for key in ["length", "callee"] {
+                        let key = name(rt, key)?;
+                        list::append(rt, out, key)?;
+                    }
+                }
             }
         } else if let Some(text) = Gc::<Str>::exact(obj) {
             for index in 0..string::utf16_len(text) {
@@ -1358,7 +1397,8 @@ fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if control::is_iterator_key(rt, key) && control::set_iterator_property(rt, obj, None)? {
         return Ok(Value::TRUE);
     }
-    if native_props::delete(rt, obj, key)?.is_some() {
+    if let Some(outcome) = native_props::remove(rt, obj, key)? {
+        properties::strict(rt, outcome)?;
         return Ok(Value::TRUE);
     }
     if let Some(storage) = Gc::<Dict>::downcast(obj) {

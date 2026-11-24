@@ -111,4 +111,41 @@ done: {
 }
 assertArrayEquals(log, ["case body", "dispose case", "dispose label"]);
 
+/* Stack constructors and prototypes are separate, mutable JS objects. Patching a
+   named method must not overwrite the original method under the disposal symbol. */
+for (const [Ctor, method, symbol] of [
+    [DisposableStack, "dispose", Symbol.dispose],
+    [AsyncDisposableStack, "disposeAsync", Symbol.asyncDispose],
+]) {
+    const proto = Ctor.prototype;
+    const s = new Ctor();
+    assert(Object.getPrototypeOf(s), proto);
+    assert(proto.constructor, Ctor);
+    assert(s instanceof Ctor, true);
+    assert(Object.prototype.toString.call(s), "[object " + Ctor.name + "]");
+    const symbolMethod = Object.getOwnPropertyDescriptor(proto, symbol);
+    assert(symbolMethod.value, proto[method]);
+    assert(symbolMethod.enumerable, false);
+    assert(symbolMethod.configurable, true);
+    assert(symbolMethod.writable, true);
+    const disposed = Object.getOwnPropertyDescriptor(proto, "disposed");
+    assert(disposed.get.call(s), false);
+    assert(disposed.set, undefined);
+    const tag = Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag);
+    assert(tag.writable, false);
+    assert(tag.configurable, true);
+
+    Ctor.note = "static";
+    proto.note = "instance";
+    assert(Ctor.note, "static");
+    assert(s.note, "instance");
+    assert(delete Ctor.note, true);
+    assert(delete proto.note, true);
+    assert(s.note, undefined);
+    proto[method] = function () { return this; };
+    assert(s[method](), s);
+    assert(proto[symbol], symbolMethod.value);
+    proto[method] = symbolMethod.value;
+}
+
 console.log("ok");

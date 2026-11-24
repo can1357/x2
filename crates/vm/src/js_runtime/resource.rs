@@ -30,7 +30,7 @@ use objects::list::{self, List};
 use objects::string::Str;
 use objects::typeobj::Type;
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, call, descr,
+    BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, attribute, attrs, call, descr,
     instance, mro, tuple, typeops,
 };
 
@@ -39,7 +39,7 @@ use super::ops_helpers::{get_elem, is_primitive, js_to_string};
 use super::promise::{self, JS_PROMISE_PROTO_KEY};
 use super::{
     JS_ERROR_TYPE, JS_REFERENCE_ERROR_TYPE, arg, call_this, is_callable, is_js_instance, name,
-    new_str, put, registered, symbols, throw, type_error, type_namespace, type_rt, vm_of,
+    new_str, properties, put, registered, symbols, throw, type_error, type_namespace, type_rt, vm_of,
 };
 use crate::function::Function;
 use crate::registry::{StateKey, TypeKey};
@@ -74,10 +74,6 @@ const ENTRY: usize = 3;
 /// Stack field: the entry list while pending, `None` once disposed or moved, `UNBOUND` in an
 /// instance that was never constructed.
 const ENTRIES: u32 = 0;
-/// `SuppressedError` fields.
-const ERROR: u32 = 0;
-const SUPPRESSED: u32 = 1;
-const MESSAGE: u32 = 2;
 
 /// The record of a suspended asynchronous disposal (a list, so the collector traces it).
 const R_ENTRIES: usize = 0;
@@ -183,48 +179,27 @@ pub(super) fn install(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
     Ok(())
 }
 
-static SUPPRESSED_ERROR_METHODS: &[MethodDef] = &[
-    js_method("__init__", suppressed_init),
-    MethodDef::getset("error", get_error, set_error),
-    MethodDef::getset("suppressed", get_suppressed, set_suppressed),
-    MethodDef::getset("message", get_message, set_message),
-];
+static SUPPRESSED_ERROR_METHODS: &[MethodDef] = &[js_method("__init__", suppressed_init)];
 
-/// `SuppressedError` stores `error`, `suppressed`, and any own `message` in fields so
-/// `Object.keys` does not list them. `SuppressedError.prototype`
-/// is a plain object with `constructor`, `name` and `message`: assigning to it never touches
-/// the immutable class, and disposal never reads it.
+/// `SuppressedError` uses the ordinary Error instance dictionary; layouts installs its
+/// constructor and prototype just as for the other intrinsic Error subclasses.
 fn install_suppressed_error(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
     let error = registered(&mut vm.rt, &JS_ERROR_TYPE)?;
-    let mut layout = error.layout();
-    layout.fields += 3;
-    let ty = typeops::new_static_type(
+    let ty = super::native_expando::new_type(
         &mut vm.rt,
         &typeops::StaticTypeSpec {
             name: "SuppressedError",
             module: "js",
             doc: Some("The JavaScript SuppressedError class."),
-            layout,
+            layout: error.layout(),
             flags: TypeFlags::BASE_TYPE,
             methods: SUPPRESSED_ERROR_METHODS,
         },
         &[error],
     )?;
     vm.register_type(&JS_SUPPRESSED_ERROR_TYPE, ty);
-    let rt = &mut vm.rt;
-    let namespace = type_namespace(ty);
-    let class = ty.value(rt);
-    let shown = new_str(rt, "SuppressedError")?;
-    let empty = new_str(rt, "")?;
-    put(rt, namespace, "name", shown)?;
-    put(rt, namespace, "length", small(3))?;
-    let proto = dict::new(rt)?;
-    let storage = Gc::<Dict>::exact(proto).expect("fresh dict");
-    put(rt, storage, "constructor", class)?;
-    put(rt, storage, "name", shown)?;
-    put(rt, storage, "message", empty)?;
-    put(rt, namespace, "prototype", proto)?;
-    put(rt, globals, "SuppressedError", class)
+    let class = ty.value(&vm.rt);
+    put(&mut vm.rt, globals, "SuppressedError", class)
 }
 
 static DISPOSABLE_STACK_METHODS: &[MethodDef] = &[
@@ -234,9 +209,9 @@ static DISPOSABLE_STACK_METHODS: &[MethodDef] = &[
         f: stack_new,
     }),
     js_method("__init__", stack_init),
-    js_method("use", sync_use),
-    js_method("adopt", sync_adopt),
-    js_method("defer", sync_defer),
+    js_method("use", sync_use).with_js_length(1),
+    js_method("adopt", sync_adopt).with_js_length(2),
+    js_method("defer", sync_defer).with_js_length(1),
     js_method("move", sync_move),
     js_method("dispose", sync_dispose),
     MethodDef::getter("disposed", sync_disposed),
@@ -249,18 +224,16 @@ static ASYNC_DISPOSABLE_STACK_METHODS: &[MethodDef] = &[
         f: stack_new,
     }),
     js_method("__init__", stack_init),
-    js_method("use", async_use),
-    js_method("adopt", async_adopt),
-    js_method("defer", async_defer),
+    js_method("use", async_use).with_js_length(1),
+    js_method("adopt", async_adopt).with_js_length(2),
+    js_method("defer", async_defer).with_js_length(1),
     js_method("move", async_move),
     js_method("disposeAsync", async_dispose),
     MethodDef::getter("disposed", async_disposed),
 ];
 
-/// One stack class. Like the other native classes, the class is its own `prototype` (what
-/// `Object.getPrototypeOf` answers for its instances); `dispose`/`disposeAsync` is also stored
-/// under `Symbol.dispose`/`Symbol.asyncDispose` (the same descriptor object), and the class
-/// carries its `Symbol.toStringTag`.
+/// Install the namespace backing this stack's prototype view. The symbol method and its
+/// named alias start out as the same function but are independently writable properties.
 fn install_stack(vm: &mut VmThread, globals: Gc<Dict>, asynchronous: bool) -> PyResult<()> {
     let (methods, dispose_name) = if asynchronous {
         (ASYNC_DISPOSABLE_STACK_METHODS, "disposeAsync")
@@ -271,7 +244,7 @@ fn install_stack(vm: &mut VmThread, globals: Gc<Dict>, asynchronous: bool) -> Py
     let base = vm.rt.ty(BuiltinType::Object);
     let mut layout = base.layout();
     layout.fields += 1;
-    let ty = typeops::new_static_type(
+    let ty = super::native_expando::new_type(
         &mut vm.rt,
         &typeops::StaticTypeSpec {
             name: type_name,
@@ -287,8 +260,6 @@ fn install_stack(vm: &mut VmThread, globals: Gc<Dict>, asynchronous: bool) -> Py
     let rt = &mut vm.rt;
     let namespace = type_namespace(ty);
     let class = ty.value(rt);
-    put(rt, namespace, "prototype", class)?;
-    put(rt, namespace, "length", small(0))?;
     let symbol = symbols::dispose(rt, asynchronous);
     let tag_key = symbols::to_string_tag(rt);
     if symbol.is_unbound() || tag_key.is_unbound() {
@@ -1015,74 +986,22 @@ fn async_dispose(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
 /// `new SuppressedError(error, suppressed, message?)` (callable without `new`): an own
 /// `message` only when one is given, and no `cause`.
 fn suppressed_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let storage = attrs::instance_dict(rt, this)?.expect("SuppressedError inherits the exception dictionary");
+    let hidden = properties::Attributes { writable: true, enumerable: false, configurable: true };
     let message = arg(args, 2);
+    let args_key = name(rt, "args")?;
     let args_tuple = if message.is_undefined() {
         tuple::from_slice(rt, &[])?
     } else {
+        let key = name(rt, "message")?;
         let text = js_to_string(rt, message)?;
-        instance::set_field(rt, this, MESSAGE, text);
+        properties::install_data(rt, storage, key, text, hidden)?;
         tuple::from_slice(rt, &[text])?
     };
-    let key = name(rt, "args")?;
-    attribute::setattr(rt, this, key, args_tuple)?;
-    instance::set_field(rt, this, ERROR, arg(args, 0));
-    instance::set_field(rt, this, SUPPRESSED, arg(args, 1));
+    attribute::setattr(rt, this, args_key, args_tuple)?;
+    for (index, field) in ["error", "suppressed"].into_iter().enumerate() {
+        let key = name(rt, field)?;
+        properties::install_data(rt, storage, key, arg(args, index), hidden)?;
+    }
     Ok(Value::NONE)
-}
-
-fn get_message(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let value = instance::field(rt, this, MESSAGE);
-    if value.is_unbound() {
-        return new_str(rt, "");
-    }
-    Ok(value)
-}
-
-fn set_message(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
-    instance::set_field(rt, this, MESSAGE, value.unwrap_or(Value::UNBOUND));
-    Ok(())
-}
-
-/// Reads a non-enumerable own field of a `SuppressedError`.
-pub(super) fn own_field(rt: &Rt, this: Value, key: Value) -> Option<Value> {
-    let key = Gc::<objects::string::Str>::exact(key)?;
-    let field = if super::str_is(key, "message") {
-        MESSAGE
-    } else if super::str_is(key, "error") {
-        ERROR
-    } else if super::str_is(key, "suppressed") {
-        SUPPRESSED
-    } else {
-        return None;
-    };
-    if !super::is_js_instance(rt, this, &JS_SUPPRESSED_ERROR_TYPE) {
-        return None;
-    }
-    let value = instance::field(rt, this, field);
-    (!value.is_unbound()).then_some(value)
-}
-
-fn field_value(rt: &Rt, this: Value, index: u32) -> Value {
-    match instance::field(rt, this, index) {
-        v if v.is_unbound() => Value::UNDEFINED,
-        v => v,
-    }
-}
-
-fn get_error(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(field_value(rt, this, ERROR))
-}
-
-fn set_error(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
-    instance::set_field(rt, this, ERROR, value.unwrap_or(Value::UNBOUND));
-    Ok(())
-}
-
-fn get_suppressed(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(field_value(rt, this, SUPPRESSED))
-}
-
-fn set_suppressed(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
-    instance::set_field(rt, this, SUPPRESSED, value.unwrap_or(Value::UNBOUND));
-    Ok(())
 }

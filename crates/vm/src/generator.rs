@@ -249,13 +249,18 @@ pub struct GenCore {
     qualname: Cell<Value>,
     finalizer: Cell<Value>,
     frame: Cell<Value>,
-    /// `cr_origin`: where a coroutine was created, while origin tracking was on; else `None`.
-    origin: Cell<Value>,
+    /// `cr_origin` for coroutines; the lazily created own-property dict for JS generators.
+    /// The two uses are disjoint by family. Both are strong edges, initially `None`.
+    origin_or_js_dict: Cell<Value>,
     /// The `Feed` of the [`consume`] run feeding this object's `YIELD`s, else null. A native
     /// stack object of that run: never traced, never dereferenced after the run.
     feed: Cell<*mut ()>,
     exc: ExcEntry,
 }
+
+// Keep the generator's property word in the original coroutine-origin slot. No Python
+// generator grows, and existing JIT offsets (notably the start of the image) do not move.
+const _: () = assert!(GenCore::JS_EXPANDO_OFFSET == GenCore::FRAME_OFFSET + size_of::<Value>());
 
 impl GenCore {
     /// Byte offset of the life-cycle state (a `u8` [`GenState`]), for compiled code.
@@ -276,6 +281,8 @@ impl GenCore {
     pub const FUNC_OFFSET: usize = core::mem::offset_of!(Self, func);
     /// Byte offset of the frame object (`Value`; `None` until one is made), for compiled code.
     pub const FRAME_OFFSET: usize = core::mem::offset_of!(Self, frame);
+    /// Byte offset of the own-property dict (`None` until needed) for JS generators only.
+    pub const JS_EXPANDO_OFFSET: usize = core::mem::offset_of!(Self, origin_or_js_dict);
     /// Byte offset of the slot image, which follows the core inline.
     pub const IMAGE_OFFSET: usize = size_of::<Self>();
     /// Byte offset of the image's slot count (`u32`, the code's `framesize`), for compiled
@@ -393,7 +400,11 @@ impl GenCore {
     /// families.
     #[inline]
     pub const fn origin(&self) -> Value {
-        self.origin.get()
+        if matches!(self.header.kind(), ObjKind::Coroutine) {
+            self.origin_or_js_dict.get()
+        } else {
+            Value::NONE
+        }
     }
 
     /// The object's handled-exception entry.
@@ -438,7 +449,7 @@ impl GenCore {
             self.name.get(),
             self.qualname.get(),
             self.finalizer.get(),
-            self.origin.get(),
+            self.origin_or_js_dict.get(),
             self.exc.value(),
         ]);
         tracer.borrowed(self.frame.get());
@@ -589,6 +600,26 @@ impl AnyGen {
             core: NonNull::new(value.as_ptr::<GenCore>())?,
             kind,
         })
+    }
+
+    /// Own-property storage is available on raw JS generator objects, never on Python
+    /// generators or coroutines (whose `cr_origin` uses the same word).
+    #[inline]
+    pub(crate) fn has_js_expando_slot(self) -> bool {
+        self.kind != GenKind::Coroutine && self.func().code().has_flags(CodeFlags::JS)
+    }
+
+    /// Reads the generator's JS slot after [`Self::has_js_expando_slot`] was checked.
+    pub(crate) fn js_expando(self) -> Value {
+        debug_assert!(self.has_js_expando_slot());
+        self.origin_or_js_dict.get()
+    }
+
+    /// Publishes a JS own-property dict, keeping the receiver's edge visible to the GC.
+    pub(crate) fn set_js_expando(self, rt: &Rt, dict: Value) {
+        debug_assert!(self.has_js_expando_slot() && dict.is_dict());
+        rt.barrier_object(self.header_ptr());
+        self.origin_or_js_dict.set(dict);
     }
 
     /// Which family.
@@ -802,7 +833,7 @@ pub fn alloc(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<Any
                 slots.set(0, origin);
                 let object = alloc_object(rt, kind, function)?;
                 rt.barrier_object(object.header_ptr());
-                object.origin.set(slots[0]);
+                object.origin_or_js_dict.set(slots[0]);
                 Ok(object)
             });
         }
@@ -875,7 +906,7 @@ fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<
     object.qualname.set(function.field(FunctionField::QualName));
     object.finalizer.set(Value::NONE);
     object.frame.set(Value::NONE);
-    object.origin.set(Value::NONE);
+    object.origin_or_js_dict.set(Value::NONE);
     object.feed.set(ptr::null_mut());
     object.exc.clear();
     object.exc.set_owner(object.header_ptr());

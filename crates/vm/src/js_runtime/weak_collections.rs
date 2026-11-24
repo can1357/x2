@@ -191,7 +191,7 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     ] {
         let mut layout = base.layout();
         layout.fields += 1;
-        let ty = typeops::new_static_type(
+        let ty = super::native_expando::new_type(
             rt,
             &typeops::StaticTypeSpec {
                 name,

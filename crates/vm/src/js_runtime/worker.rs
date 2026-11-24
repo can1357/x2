@@ -677,7 +677,7 @@ pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
         return Ok(cached);
     }
     let base = vm.rt.ty(BuiltinType::Object);
-    let ty = typeops::new_static_type(
+    let ty = super::native_expando::new_type(
         &mut vm.rt,
         &typeops::StaticTypeSpec {
             name: "WorkerPortHandle", module: "js", doc: None, layout: native::layout(0), flags: TypeFlags::NONE, methods: &[],

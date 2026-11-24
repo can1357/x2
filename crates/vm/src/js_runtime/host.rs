@@ -2209,7 +2209,7 @@ pub(crate) fn install_globals(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<
     LazyLock::force(&EPOCH);
     host_type(vm)?;
     for (key, type_name) in [(&JS_TIMEOUT_TYPE, "Timeout"), (&JS_IMMEDIATE_TYPE, "Immediate")] {
-        let ty = typeops::new_static_type(
+        let ty = super::native_expando::new_type(
             &mut vm.rt,
             &typeops::StaticTypeSpec {
                 name: type_name,

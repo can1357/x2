@@ -289,7 +289,13 @@ fn native_type(rt: &mut Rt, key: &'static TypeKey, type_name: &'static str, doc:
     if let Some(ty) = vm.registered_type(key) {
         return Ok(ty);
     }
-    let ty = typeops::new_static_type(
+    // The library handle is returned to JS. The function's bound symbol target never is.
+    let create = if core::ptr::eq(key, &JS_FFI_LIBRARY_TYPE) {
+        super::super::native_expando::new_type
+    } else {
+        typeops::new_static_type
+    };
+    let ty = create(
         &mut vm.rt,
         &typeops::StaticTypeSpec {
             name: type_name,

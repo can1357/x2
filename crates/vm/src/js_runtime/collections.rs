@@ -53,7 +53,7 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         let base = vm.rt.ty(BuiltinType::Object);
         let mut layout = base.layout();
         layout.fields += fields;
-        let ty = typeops::new_static_type(
+        let ty = super::native_expando::new_type(
             &mut vm.rt,
             &typeops::StaticTypeSpec {
                 name,
@@ -83,7 +83,8 @@ fn make_private_type(rt: &mut Rt, key: &'static TypeKey) -> PyResult<Gc<Type>> {
         ("SetIterator", Some("Set Iterator"))
     };
     let base = rt.ty(BuiltinType::Object);
-    let ty = typeops::new_static_type(rt, &typeops::StaticTypeSpec {
+    let create = if tag.is_some() { super::native_expando::new_type } else { typeops::new_static_type };
+    let ty = create(rt, &typeops::StaticTypeSpec {
         name,
         module: "js",
         doc: None,

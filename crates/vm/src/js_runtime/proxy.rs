@@ -782,6 +782,7 @@ pub(crate) fn get(rt: &mut Rt, object: Value, key: Value, receiver: Value) -> Py
             if let Some(property) = properties::reflect_own(rt, object, key)? {
                 return property.read(rt, receiver);
             }
+            if super::typed_array::element_key(object, key) { return Ok(Value::UNDEFINED); }
             let parent = get_prototype_of(rt, object)?;
             if parent.is_none() || !is_js_object(parent) {
                 return Ok(Value::UNDEFINED);
@@ -874,7 +875,10 @@ fn ordinary_set(rt: &mut Rt, object: Value, key: Value, value: Value, receiver: 
             return Ok(properties::assign(rt, storage, key, value)?.is_ok());
         }
         // An array reports a refused element or `length` store below instead of throwing.
-        if super::js_array(rt, object).is_none() && super::class_prototype::descriptor_storage(rt, object).is_none() {
+        if super::js_array(rt, object).is_none()
+            && !super::native_props::applies(rt, object)
+            && !super::typed_array::is_buffer_family(object)
+            && super::class_prototype::descriptor_storage(rt, object).is_none() {
             super::ops_helpers::set_prop(rt, object, key, value)?;
             return Ok(true);
         }
@@ -890,6 +894,9 @@ fn ordinary_set(rt: &mut Rt, object: Value, key: Value, value: Value, receiver: 
         let property = match found {
             Some(property) => property,
             None => {
+                if let Some(done) = super::native_props::inherited_host_set(rt, object, key, value, receiver) {
+                    return done;
+                }
                 let parent = get_prototype_of(rt, object)?;
                 if is_js_object(parent) {
                     return set(rt, parent, key, value, receiver);
@@ -927,6 +934,12 @@ pub(super) fn delete(rt: &mut Rt, object: Value, key: Value) -> PyResult<bool> {
         return modules::delete(rt, object, key);
     }
     if !is_proxy(rt, object) {
+        if let Some(done) = super::typed_array::delete_property_checked(rt, object, key)? {
+            return Ok(done);
+        }
+        if let Some(outcome) = super::native_props::remove(rt, object, key)? {
+            return Ok(outcome.is_ok());
+        }
         if let Some(storage) = Gc::<Dict>::downcast(object) {
             if super::lazy_globals::delete(rt, object, key).is_err() {
                 return Ok(false);
@@ -1300,7 +1313,7 @@ fn reflect_target(rt: &mut Rt, args: &[Value], function: &str) -> PyResult<Value
 
 /// Snapshot the arguments before re-entering JS. Packed arrays need no property calls
 /// or intermediate heap list; sparse/array-like inputs still observe every indexed Get.
-fn with_arguments(
+pub(super) fn with_arguments(
     rt: &mut Rt,
     source: Value,
     invoke: impl FnOnce(&mut Rt, &[Value]) -> PyResult<Value>,

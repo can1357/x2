@@ -38,7 +38,8 @@ use objects::{BuiltinType, Gc, PyResult, Rt, Type, TypeFlags, attribute, attrs, 
 use crate::js_runtime::ops_helpers::{canonical_index, get_prop, set_prop, uses_python_methods};
 use crate::js_runtime::{
     JS_ARRAY_PROTO_KEY, JS_BUILTINS_KEY, JS_OBJECT_PROTO_KEY, call_this, class_prototype, exact_property_dict, proto_dict_proto, control, function_base, function_props, globals, iterators, state_rt,
-    properties, symbols, type_namespace, type_rt, vm_of,
+    native_expando_cacheable_key, native_expando_receiver, native_expando_storage, properties, symbols,
+    type_namespace, type_rt, typed_array, vm_of,
 };
 use crate::registry::{StateKey, TypeKey};
 
@@ -298,6 +299,9 @@ fn object_prototype_lacks(rt: &mut Rt, key: Value) -> bool {
 /// Looks `obj[key]` up through `entry`, made for `obj`'s class and `key`.
 #[inline(always)]
 fn lookup(rt: &mut Rt, ty: Gc<Type>, entry: &Entry, obj: Value, call: bool) -> Hit {
+    if typed_array::is_buffer_family(obj) || native_expando_storage(rt, obj).is_some() {
+        return Hit::Slow;
+    }
     match entry.kind {
         Kind::Generic => Hit::Slow,
         Kind::View => Hit::Value(entry.value),
@@ -517,6 +521,10 @@ pub(super) fn method(rt: &mut Rt, obj: Value, key: Value) -> PyResult<(Value, bo
 
 /// `obj[key] = value`.
 pub(super) fn set(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<()> {
+    if typed_array::is_buffer_family(obj) || native_expando_receiver(rt, obj) {
+        // Even a pristine receiver must apply JS setter/integrity semantics.
+        return set_prop(rt, obj, key, value);
+    }
     if let Some(map) = plain_object(rt, obj, key) {
         // An own entry is writable data; a new one goes in when nothing inherited intercepts.
         return match entry_of(rt, map, key) {
@@ -627,7 +635,8 @@ fn native_probe(rt: &mut Rt, obj: Value, ty: Gc<Type>, key: Value, version: u32)
         Some(found) if !stable_kind(rt, found) => generic,
         Some(found) if slots::is_data_descriptor(rt, found) => Entry { kind: Kind::Descriptor, value: found, store, ..generic },
         // Without a dict nothing of the receiver's own shadows a method.
-        Some(found) if rt.has_type_flags(found, TypeFlags::METHOD_DESCRIPTOR) && !ty.layout().has_dict() => {
+        Some(found) if rt.has_type_flags(found, TypeFlags::METHOD_DESCRIPTOR)
+            && (!ty.layout().has_dict() || native_expando_receiver(rt, obj)) => {
             Entry { kind: Kind::Method, value: found, ..generic }
         }
         _ => generic,
@@ -649,6 +658,11 @@ fn symbol_member(rt: &mut Rt, ty: Gc<Type>, key: Value) -> Result<Option<Value>,
 /// JS or allocating.
 fn probe(rt: &mut Rt, obj: Value, key: Value, version: u32) -> Entry {
     let generic = Entry::generic(key, version);
+    if native_expando_receiver(rt, obj)
+        && !native_expando_cacheable_key(rt, obj, key)
+    {
+        return generic;
+    }
     let ty = rt.type_of(obj);
     if !cacheable(rt, obj, ty) {
         return native_probe(rt, obj, ty, key, version);

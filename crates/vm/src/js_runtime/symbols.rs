@@ -374,6 +374,12 @@ pub(super) fn append_own_symbols(rt: &mut Rt, obj: Value, out: Gc<List>) -> PyRe
         roots.set(0, obj);
         roots.set(1, out.value(rt));
         super::native_props::own_storage(rt, obj)?;
+        if super::arguments::items(rt, obj).is_some()
+            && super::native_expando::storage(rt, obj).is_none()
+        {
+            let key = iterator(rt, false);
+            return list::append(rt, out, key);
+        }
         // A builtin prototype's `@@iterator` lives in a state slot, first among its symbols.
         if super::control::builtin_iterator_own(rt, obj) {
             let key = iterator(rt, false);

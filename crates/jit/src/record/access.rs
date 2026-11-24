@@ -909,6 +909,115 @@ pub(super) fn js_symbol(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     Ok(true)
 }
 
+/// Read the native receiver's actual property slot, never a training-time map
+/// pointer. Guard the class before using its trailing field or generator layout.
+fn native_slot(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<Option<(IrRef, Value)>> {
+    let Some(receiver) = heap_ref(rec, slot)? else { return Ok(None) };
+    let class = runtime(rec).type_of(object);
+    guard_type_is(rec, receiver, class)?;
+    if vm::generator::AnyGen::downcast(object).is_some() {
+        let offset = vm::generator::GenCore::JS_EXPANDO_OFFSET - abi::GcHeader::SIZE;
+        let at = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, (offset / 8) as u16)?;
+        let live = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+        return Ok(Some((live, Value::NONE)));
+    }
+    let field = u32::from(class.layout().dict_field);
+    let live = if let Some(capacity) = instance_fields(runtime(rec), object, field) {
+        let at = field_ref(rec, receiver, capacity, field)?;
+        rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?
+    } else {
+        // Other storage families put their variable tail after a native payload.
+        let index = ki64(rec, i64::from(field))?;
+        helpers::call(rec, helpers::ATTR_FIELD, &[receiver, index])?
+    };
+    Ok(Some((live, Value::UNBOUND)))
+}
+
+/// Prove that a lookup can start at its usual prototype/Python namespace. In
+/// particular a trace recorded on a Python generator can later see a JS
+/// generator of the very same type; guard their shared slot in either case.
+pub(super) fn guard_pristine_native(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<bool> {
+    let rt = runtime(rec);
+    if !vm::js_runtime::native_expando_receiver(rt, object)
+        && !vm::generator::AnyGen::downcast(object).is_some_and(|g| g.kind() != vm::generator::GenKind::Coroutine)
+    {
+        return Ok(true);
+    }
+    if vm::js_runtime::native_expando_storage(rt, object).is_some() { return Ok(false); }
+    let Some((live, empty)) = native_slot(rec, slot, object)? else { return Ok(false) };
+    let empty = rec.kval(empty)?;
+    rec.guard(IrOp::EQ, live, empty)?;
+    Ok(true)
+}
+
+/// Existing ordinary data, with a unique keys version pinning the table, its
+/// descriptor-free state and the entry's word offset. Computed symbols compare
+/// the live table key, not a weak constant or a symbol description.
+pub(super) fn native_own_entry(
+    rec: &mut Recorder, insn: &Insn, key: Value, computed: bool,
+) -> RecResult<bool> {
+    let object = rec.value(insn.b);
+    let rt = runtime(rec);
+    let Some(map) = vm::js_runtime::native_expando_storage(rt, object) else { return Ok(false) };
+    if !map.value(rt).is_dict() || !map.has_embedded_table() || map.shape.strings() != 0
+        || dict::metadata(map).is_some() || !vm::js_runtime::native_expando_cacheable_key(rt, object, key)
+        || vm::generator::AnyGen::downcast(object).is_some()
+    {
+        return Ok(false);
+    }
+    let symbol = vm::js_runtime::napi_api::is_symbol(rt, key);
+    let (index, word, previous) = if symbol {
+        // A general Python table could contain a colliding key whose equality
+        // runs code. The plain-table certificate rules that out before scanning.
+        if !computed || !dict::learn_plain_table(rt, map) { return Ok(false) }
+        let mut cursor = 0;
+        loop {
+            let Some((candidate, value)) = dict::next_item(map, &mut cursor) else { return Ok(false) };
+            if candidate == key {
+                let Ok(index) = u32::try_from(cursor - 1) else { return Ok(false) };
+                // Symbol entries have three words: cached hash, key, value.
+                break (index, cursor * 3 - 1, value);
+            }
+        }
+    } else {
+        let Some(entry) = Gc::<Str>::exact(key).and_then(|name| dict::str_entry_slot(rt, map, name)) else {
+            return Ok(false);
+        };
+        entry
+    };
+    let version = dict::keys_version(runtime_mut(rec), map);
+    if version == 0 { return Ok(false); }
+    let Some((live, _)) = native_slot(rec, insn.b, object)? else { return Ok(false) };
+    let map_ref = rec.emit(IrOp::UNBOX, IrType::DICT.guarded(), live.0, 0)?;
+    guard_keys_version(rec, map_ref, None, version)?;
+    let entries = rec.emit(IrOp::FLOAD, IrType::PTR, map_ref.0, Field::DictEntries as u16)?;
+    if computed {
+        let operand = value_ref(rec, insn.c)?;
+        if symbol {
+            let offset = ki64(rec, word as i64 - 1)?;
+            let at = aref(rec, entries, offset)?;
+            let candidate = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+            let actual = rec.boxed(operand)?;
+            rec.guard(IrOp::EQ, candidate, actual)?;
+        } else {
+            calls::guard_identity(rec, operand, key)?;
+        }
+    }
+    let offset = ki64(rec, word as i64)?;
+    let at = aref(rec, entries, offset)?;
+    if matches!(insn.op, Op::JS_SET_PROP | Op::JS_SET_ELEM) {
+        if runtime(rec).is_lazy_import(rec.value(insn.a)) { return Ok(false) }
+        let value = value_ref(rec, insn.a)?;
+        let Some(value) = plain_store_value(rec, insn.a, value)? else { return Ok(false) };
+        let entry = ki64(rec, i64::from(index))?;
+        store_entry(rec, map_ref, (at, entry, previous), value)?;
+    } else {
+        let value = dict_entry_load(rec, at, previous)?;
+        rec.set(insn.a, value);
+    }
+    Ok(true)
+}
+
 /// `LOAD_ATTR`: the `_DICT`, `_CLASS` and `_MODULE` plans (and those entries of `_POLY`)
 /// inline; the rest through `CALLG`.
 pub(super) fn load_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {

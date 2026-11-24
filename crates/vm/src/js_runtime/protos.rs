@@ -78,7 +78,7 @@ pub fn install(vm: &mut VmThread) -> PyResult<()> {
         dict::setitem(&mut vm.rt, strings, alias, function)?;
     }
     let base = vm.rt.ty(BuiltinType::Object);
-    let ty = typeops::new_static_type(&mut vm.rt, &typeops::StaticTypeSpec {
+    let ty = super::native_expando::new_type(&mut vm.rt, &typeops::StaticTypeSpec {
         name: "ArrayIterator", module: "js", doc: None, layout: instance::layout(3),
         flags: TypeFlags::NONE, methods: ARRAY_ITER_METHODS,
     }, &[base])?;
@@ -191,7 +191,7 @@ macro_rules! default_species_or {
 /// (`internal:es-builtins` export `$export`, given the same arguments) for any other receiver.
 macro_rules! this_array {
     ($rt:expr, $args:expr, $export:expr) => {
-        match Gc::<List>::downcast($args[0]) {
+        match super::arguments::array_items($rt, $args[0]) {
             Some(items) => items,
             None => return super::selfhosted::call($rt, $export, $args),
         }
@@ -498,7 +498,7 @@ fn array_concat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                 n += 1;
                 continue;
             }
-            if let Some(source) = Gc::<List>::downcast(value) {
+            if let Some(source) = super::arguments::array_items(rt, value) {
                 let len = list::len(source);
                 if n + len > MAX_ARRAY_LENGTH {
                     return Err(range_error(rt, "Invalid array length"));
@@ -621,7 +621,8 @@ fn array_to_locale_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
 
 /// The joined `toLocaleString` results of `this`'s elements.
 fn locale_string_parts(rt: &mut Rt, this: Value, locales: Value, options: Value) -> PyResult<Value> {
-    let length = match Gc::<List>::downcast(this) {
+    let array = super::arguments::array_items(rt, this);
+    let length = match array {
         Some(items) => list::len(items) as f64,
         None => {
             let key = super::name(rt, "length")?;
@@ -636,7 +637,7 @@ fn locale_string_parts(rt: &mut Rt, this: Value, locales: Value, options: Value)
         if index > 0 {
             out.push(u16::from(b','));
         }
-        let element = match Gc::<List>::downcast(this) {
+        let element = match array {
             Some(items) => get_item(rt, items, index as usize)?,
             None => get_prop(rt, this, int_value(i64::try_from(index).unwrap_or(i64::MAX)))?,
         };
@@ -1051,7 +1052,7 @@ enum Found {
 }
 
 fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value], export: &'static str) -> PyResult<Found> {
-    let Some(items) = Gc::<List>::downcast(args[0]) else {
+    let Some(items) = super::arguments::array_items(rt, args[0]) else {
         return super::selfhosted::call(rt, export, args).map(Found::Generic);
     };
     let len = list::len(items);
@@ -1131,7 +1132,7 @@ fn array_test<const MATCH: bool>(rt: &mut Rt, args: &[Value], export: &'static s
 fn flatten_into(rt: &mut Rt, out: Gc<List>, source: Gc<List>, len: usize, depth: f64) -> PyResult<()> {
     for index in 0..len {
         let Some(value) = indexed_item(rt, source, index)? else { continue };
-        match Gc::<List>::downcast(value) {
+        match super::arguments::array_items(rt, value) {
             Some(inner) if depth >= 1.0 => flatten_into(rt, out, inner, list::len(inner), depth - 1.0)?,
             _ => list::append(rt, out, value)?,
         }
@@ -1160,7 +1161,7 @@ fn array_flat_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         for index in 0..len {
             if let Some(value) = indexed_item(rt, items, index)? {
                 let mapped = visit(rt, &callback, value, index, args[0])?;
-                if let Some(inner) = Gc::<List>::downcast(mapped) {
+                if let Some(inner) = super::arguments::array_items(rt, mapped) {
                     flatten_into(rt, out, inner, list::len(inner), 0.0)?;
                 } else {
                     list::append(rt, out, mapped)?;
@@ -1324,7 +1325,8 @@ fn array_iter_next(rt: &mut Rt, iter: Value) -> PyResult<Option<Value>> {
         return Ok(None);
     }
     let index = instance::field(rt, iter, ARRAY_ITER_INDEX).as_int() as usize;
-    let len = match Gc::<List>::downcast(source) {
+    let array = super::arguments::array_items(rt, source);
+    let len = match array {
         Some(items) => list::len(items),
         None => length_of_array_like(rt, source)? as usize,
     };
@@ -1337,7 +1339,7 @@ fn array_iter_next(rt: &mut Rt, iter: Value) -> PyResult<Option<Value>> {
     if kind == ArrayIteration::Key as i64 {
         return Ok(Some(index_value(index)));
     }
-    let value = match Gc::<List>::downcast(source) {
+    let value = match array {
         Some(items) => get_item(rt, items, index)?,
         None => super::ops_helpers::get_elem(rt, source, index_value(index))?,
     };
@@ -2313,9 +2315,6 @@ pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
         return Ok(super::properties::reflect_own(rt, obj, key)?.is_some());
     }
     let text = js_to_string(rt, key)?;
-    if super::resource::own_field(rt, obj, text).is_some() {
-        return Ok(true);
-    }
     let keys = super::own_keys(rt, obj)?;
     Ok((0..list::len(keys)).any(|i| js_strict_eq(item(keys, i), text)))
 }
@@ -2803,6 +2802,9 @@ fn function_apply(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return call_this(rt, target, this, &[]);
     }
     if let Some(items) = Gc::<List>::downcast(source) {
+        if super::arguments::items(rt, source).is_some() && super::native_expando::storage(rt, source).is_some() {
+            return super::proxy::with_arguments(rt, source, |rt, args| call_this(rt, target, this, args));
+        }
         return with_list_arguments(rt, items, |rt, args| call_this(rt, target, this, args));
     }
     if let Some(items) = Gc::<Tuple>::downcast(source) {

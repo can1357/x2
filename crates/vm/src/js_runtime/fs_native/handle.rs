@@ -22,7 +22,7 @@ unsafe impl NativeObject for Owner {}
 
 pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
     let base = vm.rt.ty(BuiltinType::Object);
-    let ty = typeops::new_static_type(&mut vm.rt, &typeops::StaticTypeSpec {
+    let ty = super::super::native_expando::new_type(&mut vm.rt, &typeops::StaticTypeSpec {
         name: "FileHandleOwner", module: "js", doc: None, layout: native::layout(0), flags: TypeFlags::NONE, methods: &[],
     }, &[base])?;
     vm.register_type(&FILE_OWNER, ty);

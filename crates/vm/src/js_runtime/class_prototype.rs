@@ -316,6 +316,7 @@ pub(crate) fn mark_class(rt: &mut Rt, ty: Gc<Type>, body: Value) -> PyResult<()>
         return Ok(());
     }
     ty.js_prototype.set(rt, ty, Value::NONE);
+    super::native_expando::enroll_subclass(ty);
     let (statics, computed) = match Gc::<Tuple>::exact(body) {
         Some(pair) if let &[statics, computed] = tuple::as_slice(&pair) => (statics, computed),
         _ => (body, body),

@@ -1149,7 +1149,8 @@ fn js_uses_py_attr(rec: &Recorder, object: Value) -> bool {
         && AnyGen::downcast(object).is_none()
         && !js_runtime::uses_class_prototype_protocol(access::runtime(rec), object)
         && !js_runtime::uses_instance_descriptors(access::runtime(rec), object)
-        && vm::js_runtime::buffers::typed_array(&object).is_none()
+        && !js_runtime::native_expando_receiver(access::runtime(rec), object)
+        && !typed_array::is_buffer_family(object)
 }
 
 /// Whether `object` is a native function. Its JS own properties (`length`, `name`,
@@ -1277,6 +1278,7 @@ pub(super) fn own_property(
 ) -> RecResult<Option<IrRef>> {
     use objects::Intrinsic::{JsHasOwn, JsHasOwnProperty, JsOwnDescriptor, JsOwnSymbols};
     let object = rec.value(slot);
+    if js_runtime::native_expando_receiver(access::runtime(rec), object) { return Ok(None); }
     if let Some(items) = Gc::<List>::exact(object) {
         return array_own_property(rec, kind, slot, items, key);
     }
@@ -1587,9 +1589,10 @@ fn named_property(
     text: Gc<Str>,
 ) -> RecResult<Option<IrRef>> {
     let object = rec.value(slot);
+    let property_key = key.value(rec);
     if typed_array::exact(access::runtime(rec), &object).is_some()
         && let Some(name) = string::narrow_units(&text)
-        && let Some(value) = typed::metadata(rec, slot, object, name)?
+        && let Some(value) = typed::metadata(rec, slot, object, property_key, name)?
     {
         guard_key_name(rec, key)?;
         return Ok(Some(value));
@@ -2115,21 +2118,23 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     if access::js_class_static(rec, insn, text, false)? { return Ok(()); }
+    if access::native_own_entry(rec, insn, name, false)? { return Ok(()); }
     let key = Operand::name(name);
     if let Some(value) = named_property(rec, insn.b, key, text)? {
         rec.set(insn.a, value);
         return Ok(());
     }
-    // Only a native data descriptor on the exact collection wins over every instance
-    // property. A replacement descriptor invalidates the guarded type version.
+    // The pristine receiver has no own `size`; replacing the class descriptor
+    // or subsequently attaching a property table invalidates the lookup.
     if string::narrow_units(&text) == Some(b"size")
-        && js_uses_py_attr(rec, object)
+        && js_runtime::uses_python_methods(access::runtime(rec), object)
         && let Ok(objects::attrs::LoadPlan::NativeGetter { type_version, descriptor }) =
             objects::attrs::probe_load(access::runtime_mut(rec), object, name)
         && type_version != 0
         && let Some(leaf) = js_runtime::JsLeaf::size_getter(descriptor)
         && leaf.accepts(access::runtime(rec), object, Value::UNDEFINED, Value::UNDEFINED)
         && access::js_table_fits(rec, leaf, object)
+        && access::guard_pristine_native(rec, insn.b, object)?
     {
         let receiver = rec.get(insn.b)?;
         access::guard_type_version(rec, receiver, type_version)?;
@@ -2152,7 +2157,7 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 fn set_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let object = rec.value(insn.b);
     if let Some((name, _)) = attr_name(rec, insn)
-        && dict_set(rec, insn, Operand::name(name))?
+        && (access::native_own_entry(rec, insn, name, false)? || dict_set(rec, insn, Operand::name(name))?)
     {
         return Ok(());
     }
@@ -2295,9 +2300,16 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         // take the fast prototype path below.
         return generic::callg(rec, insn);
     }
+    let rt = access::runtime(rec);
+    if js_runtime::native_expando_receiver(rt, object) && !js_runtime::native_expando_cacheable_key(rt, object, name)
+        || !access::guard_pristine_native(rec, insn.b, object)?
+    {
+        return generic::callg(rec, insn);
+    }
     if typed::load_method(rec, insn, object, name)? {
         return Ok(());
     }
+    if typed_array::is_buffer_family(object) { return generic::callg(rec, insn); }
     if access::js_class_static(rec, insn, text, true)? {
         return Ok(());
     }
@@ -2384,7 +2396,8 @@ fn get_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if key.wide(rec) {
         return generic::callg(rec, insn);
     }
-    if seen.is_obj() && access::js_symbol(rec, insn)? {
+    if access::native_own_entry(rec, insn, seen, true)? { return Ok(()); }
+    if !js_runtime::native_expando_receiver(access::runtime(rec), object) && seen.is_obj() && access::js_symbol(rec, insn)? {
         return Ok(());
     }
     let result = if number(seen) && typed::number_array(&object).is_some() {
@@ -2409,7 +2422,8 @@ fn set_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if key.wide(rec) {
         return generic::callg(rec, insn);
     }
-    if seen.is_obj() && access::js_symbol(rec, insn)? {
+    if access::native_own_entry(rec, insn, seen, true)? { return Ok(()); }
+    if !js_runtime::native_expando_receiver(access::runtime(rec), object) && seen.is_obj() && access::js_symbol(rec, insn)? {
         return Ok(());
     }
     if let Some(items) = Gc::<List>::exact(object)
