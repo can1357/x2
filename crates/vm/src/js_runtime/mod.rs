@@ -130,6 +130,7 @@ pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descripto
 pub use properties::{plain_writable, raw_readable};
 pub use symbols::inline_symbol_slot;
 pub use napi_hooks::{NapiHooks, addons_disabled, napi_hooks, set_addons_disabled, set_napi_hooks};
+pub(crate) use resolve::enable_stream_iter;
 pub(crate) use class_prototype::{getter_function, mark_class, ordinary_getter, super_get};
 
 pub(crate) use ops_helpers::is_primitive;
@@ -1535,6 +1536,9 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:brotli" {
         return brotli::module(vm_of(rt));
+    }
+    if spec == "internal:jsonl" {
+        return json::jsonl_module(vm_of(rt));
     }
     if spec == "internal:clone" {
         return structured_clone::clone_module(vm_of(rt));

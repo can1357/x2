@@ -1,4 +1,4 @@
-//! `JSON.parse` and `JSON.stringify`.
+//! `JSON.parse` and `JSON.stringify`, and the JSON Lines scanner behind `Bun.JSONL`.
 
 use abi::Value;
 use objects::dict::{self, Dict};
@@ -6,7 +6,8 @@ use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::json::{self, KEY_SLOTS, Text};
 use objects::tuple::{self, Tuple};
-use objects::{Gc, MethodDef, NativeFn, PyResult, Rt};
+use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt};
+use xutf::{Utf16, Utf32, transcoded_len, unit_offset};
 
 use super::collections::{is_map, is_set};
 use super::ops_helpers::{get_prop, lookup_array_index, set_index};
@@ -14,6 +15,8 @@ use super::{
     add_natives, arg, int_value, is_callable, js_to_number, js_to_string, name, new_str,
     number_value, own_keys, syntax_error, type_error,
 };
+use crate::registry::StateKey;
+use crate::state::VmThread;
 
 static JSON_FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("parse", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: parse }).with_js_length(2),
@@ -448,12 +451,24 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 const FIELDS: usize = 7;
 const SHAPES: usize = 16;
 const CACHE: usize = KEY_SLOTS + SHAPES * (FIELDS + 2);
-static PARSE_CACHE: crate::registry::StateKey = crate::registry::StateKey::new("js.JSON scanner cache");
+static PARSE_CACHE: StateKey = StateKey::new("js.JSON scanner cache");
 
+/// The scanner's key and shape cache, created on first use.
+fn scanner_cache(rt: &mut Rt) -> PyResult<Gc<List>> {
+    if let Some(list) = Gc::exact(super::state_rt(rt, &PARSE_CACHE)) {
+        return Ok(list);
+    }
+    let cache = list::from_slice(rt, &[Value::NONE; CACHE])?;
+    super::vm_of(rt).set_state(&PARSE_CACHE, cache);
+    Ok(Gc::exact(cache).unwrap())
+}
+
+/// A scanner over the code points `..end` of `text` (`narrow`: its Latin-1 units, cut there).
 struct Parser<'a> {
     text: Gc<Str>,
     narrow: Option<&'a [u8]>,
     at: usize,
+    end: usize,
     cache: Gc<List>,
 }
 
@@ -470,7 +485,7 @@ impl Parser<'_> {
     fn byte(&self, at: usize) -> Option<u8> {
         match self.narrow {
             Some(bytes) => bytes.get(at).copied(),
-            None => (at < string::len(self.text)).then(|| string::code_point_at(self.text, at).min(255) as u8),
+            None => (at < self.end).then(|| string::code_point_at(self.text, at).min(255) as u8),
         }
     }
 
@@ -528,7 +543,7 @@ impl Parser<'_> {
         let bytes = if let Some(bytes) = self.narrow {
             &bytes[start..]
         } else {
-            wide = (start..string::len(self.text)).map_while(|i| self.byte(i).filter(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))).collect::<Vec<_>>();
+            wide = (start..self.end).map_while(|i| self.byte(i).filter(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))).collect::<Vec<_>>();
             &wide
         };
         let token = json::number::scan(bytes, 0).ok_or_else(|| self.error(rt))?;
@@ -793,15 +808,8 @@ fn parse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = Gc::<Str>::downcast(source).expect("ToString returns a string");
     let value = abi::rooted(rt, 1, |rt, root| {
         root.set(0, source);
-        let cache = match Gc::exact(super::state_rt(rt, &PARSE_CACHE)) {
-            Some(list) => list,
-            None => {
-                let cache = list::from_slice(rt, &[Value::NONE; CACHE])?;
-                super::vm_of(rt).set_state(&PARSE_CACHE, cache);
-                Gc::exact(cache).unwrap()
-            }
-        };
-        let mut parser = Parser { text, narrow: string::narrow_units(&text), at: 0, cache };
+        let cache = scanner_cache(rt)?;
+        let mut parser = Parser { text, narrow: string::narrow_units(&text), at: 0, end: string::len(text), cache };
         let value = parser.value(rt, 0)?;
         parser.skip_space();
         if parser.at != string::len(text) { return Err(parser.error(rt)); }
@@ -818,5 +826,89 @@ fn parse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         let empty = new_str(rt, "")?;
         dict::setitem(rt, Gc::<Dict>::exact(holder).expect("fresh dict"), empty, value)?;
         revive(rt, reviver, holder, empty)
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// JSON Lines.
+// ---------------------------------------------------------------------------------------
+
+static JSONL_FUNCTIONS: &[MethodDef] = &[
+    MethodDef::method("parseChunk", NativeFn::Positional { min: 3, max: 3, f: parse_chunk }),
+];
+static JSONL_MODULE: StateKey = StateKey::new("js.library.jsonl");
+
+/// `parseChunk`'s stop states: only whitespace after the last value, a value cut off by the
+/// window's end, a syntax error.
+const WHOLE: i64 = 0;
+const PARTIAL: i64 = 1;
+const MALFORMED: i64 = 2;
+
+/// `internal:jsonl`, the scanner behind `Bun.JSONL` (`lib/ts/internal/bun/jsonl.ts`).
+pub(super) fn jsonl_module(vm: &mut VmThread) -> PyResult<Value> {
+    let cached = vm.state(&JSONL_MODULE);
+    if !cached.is_unbound() {
+        return Ok(cached);
+    }
+    abi::rooted(vm, 1, |vm, roots| {
+        let module = dict::new(&mut vm.rt)?;
+        roots.set(0, module);
+        add_natives(&mut vm.rt, Gc::<Dict>::exact(module).expect("fresh dict"), JSONL_FUNCTIONS)?;
+        vm.set_state(&JSONL_MODULE, module);
+        Ok(module)
+    })
+}
+
+/// `parseChunk(text, start, end)`: the JSON values of `text` between the UTF-16 offsets
+/// `start <= end`, one per line (a value may span lines; two may not share one), as
+/// `[values, read, state]`. `read` is the UTF-16 offset just after the last value (`start`
+/// without one); `state` is [`WHOLE`], [`PARTIAL`] or [`MALFORMED`].
+fn parse_chunk(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(text) = Gc::<Str>::exact(args[0]) else {
+        return Err(type_error(rt, "parseChunk() expects a string"));
+    };
+    let wide = string::ucs4_units(&text);
+    let mut offsets = [0; 2];
+    for (offset, &bound) in offsets.iter_mut().zip(&args[1..]) {
+        // Fractions and out-of-range numbers saturate; the caller passes clamped integers.
+        let units = js_to_number(rt, bound)? as usize;
+        *offset = wide.map_or(units.min(string::len(text)), |points| unit_offset::<Utf32, Utf16>(points, units).min(points.len()));
+    }
+    let [start, end] = offsets;
+    let end = end.max(start);
+    abi::rooted(rt, 1, |rt, root| {
+        let values = list::with_capacity(rt, 0)?;
+        root.set(0, values.value(rt));
+        let cache = scanner_cache(rt)?;
+        let mut parser = Parser { text, narrow: string::narrow_units(&text).map(|units| &units[..end]), at: start, end, cache };
+        let mut read = start;
+        let state = loop {
+            // The next value must begin a line of its own, except the first.
+            let mut fresh = parser.at == start;
+            while let Some(c) = parser.byte(parser.at).filter(|&c| json::is_whitespace(u32::from(c))) {
+                fresh |= c == b'\n';
+                parser.at += 1;
+            }
+            if parser.byte(parser.at).is_none() {
+                break WHOLE;
+            }
+            if !fresh {
+                break MALFORMED;
+            }
+            match parser.value(rt, 0) {
+                Ok(value) => {
+                    list::append(rt, values, value)?;
+                    read = parser.at;
+                }
+                Err(raised) => {
+                    if !rt.catch(Exc::SyntaxError) {
+                        return Err(raised);
+                    }
+                    break if parser.at >= end { PARTIAL } else { MALFORMED };
+                }
+            }
+        };
+        let read = wide.map_or(read, |points| transcoded_len::<Utf32, Utf16>(&points[..read]));
+        list::from_slice(rt, &[values.value(rt), int_value(read as i64), int_value(state)])
     })
 }
