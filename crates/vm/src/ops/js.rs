@@ -463,7 +463,7 @@ unsafe fn train_elem(
     let (state, storage) = unsafe { (&raw mut (*site).state, &raw mut (*site).js) };
     // SAFETY: the site is live.
     if unsafe { quicken::due(state) } {
-        let plan = js_cache::probe_elem(&mut vm.rt, object, key);
+        let plan = js_cache::probe_elem(&mut vm.rt, object, key, form.canonical() == Op::JS_GET_ELEM);
         // SAFETY: the published frame roots the code and operands.
         unsafe { js_cache::install(&mut vm.rt, owner, form, state, storage, plan) };
     }

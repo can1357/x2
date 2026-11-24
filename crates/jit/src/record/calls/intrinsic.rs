@@ -63,6 +63,7 @@ pub(super) fn record(
         Substr => substring::lower,
         StringRepeat => repeat,
         ArrayAt | TypedArrayAt | IsArray => array,
+        JsHasOwn | JsHasOwnProperty | JsObjectKeys | JsOwnKeys | JsOwnSymbols | JsOwnDescriptor => property,
         IsFinite | IsNan => float_predicate,
         _ => return Ok(None),
     };
@@ -96,6 +97,11 @@ pub(super) fn record(
         }
     }
     lower(rec, kind, first, args)
+}
+
+fn property(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {
+    let Input::Slot(slot) = first else { return Ok(None) };
+    crate::record::js::own_property(rec, kind, slot, args.into_iter().next())
 }
 
 fn repeat(rec: &mut Recorder, _: Intrinsic, first: Input, mut args: Range<usize>) -> RecResult<Option<IrRef>> {

@@ -737,6 +737,20 @@ pub enum Intrinsic {
     TypedArrayAt,
     /// JavaScript `Array.isArray` for inputs whose tag decides the brand.
     IsArray,
+    /// `Object.keys`: enumerable own strings.
+    JsObjectKeys,
+    /// `Reflect.ownKeys`: all own names and symbols.
+    JsOwnKeys,
+    /// `Object.getOwnPropertySymbols`: only own symbols.
+    JsOwnSymbols,
+    /// `Object.getOwnPropertyDescriptor`: a fresh descriptor or undefined.
+    JsOwnDescriptor,
+    /// Static `Object.hasOwn`.
+    JsHasOwn,
+    /// The receiver-taking `Object.prototype.hasOwnProperty`.
+    JsHasOwnProperty,
+    /// `Function.prototype.call`, with the target as its first positional argument.
+    JsFunctionCall,
     /// Python `int.is_integer` on its receiver.
     IntIsInteger,
     /// Python `float.is_integer` on its receiver.

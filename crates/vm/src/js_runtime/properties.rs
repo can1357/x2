@@ -171,20 +171,26 @@ impl Property {
 
     /// `FromPropertyDescriptor`.
     pub(super) fn reflect(self, rt: &mut Rt) -> PyResult<Value> {
-        let result = dict::new(rt)?;
-        rooted(rt, 1, |rt, roots| {
-            roots.set(0, result);
-            let target = Gc::<Dict>::exact(result).expect("fresh dict");
-            if self.accessor() {
-                put(rt, target, "get", self.getter)?;
-                put(rt, target, "set", self.setter)?;
-            } else {
-                put(rt, target, "value", self.value)?;
-                put(rt, target, "writable", Value::from_bool(self.writable()))?;
+        static DATA: super::StateKey = super::StateKey::new("js.DataDescriptor.template");
+        static ACCESSOR_TEMPLATE: super::StateKey = super::StateKey::new("js.AccessorDescriptor.template");
+        let (slot, names, first, second) = if self.accessor() {
+            (&ACCESSOR_TEMPLATE, ["get", "set"], self.getter, self.setter)
+        } else {
+            (&DATA, ["value", "writable"], self.value, Value::from_bool(self.writable()))
+        };
+        rooted(rt, 2, |rt, roots| {
+            roots.set(0, first);
+            roots.set(1, second);
+            let mut template = state_rt(rt, slot);
+            if template.is_unbound() {
+                let keys = [name(rt, names[0])?, name(rt, names[1])?, name(rt, "enumerable")?, name(rt, "configurable")?];
+                template = dict::literal_template(rt, keys.into_iter())?;
+                super::vm_of(rt).set_state(slot, template);
             }
-            put(rt, target, "enumerable", Value::from_bool(self.enumerable()))?;
-            put(rt, target, "configurable", Value::from_bool(self.configurable()))?;
-            Ok(result)
+            let template = Gc::<dict::FrozenDict>::downcast(template).expect("descriptor template");
+            dict::from_literal_template(rt, template, &[
+                roots[0], roots[1], Value::from_bool(self.enumerable()), Value::from_bool(self.configurable()),
+            ])
         })
     }
 }
@@ -228,6 +234,47 @@ pub(super) fn key(rt: &mut Rt, input: Value) -> PyResult<Value> {
     } else {
         js_to_string(rt, primitive)
     }
+}
+
+/// The ordered keys of a small all-string dictionary. An out-of-order integer index
+/// leaves sorting to the general `OwnPropertyKeys` path.
+pub fn small_string_keys(map: Gc<Dict>, out: &mut [Value]) -> Option<usize> {
+    let count = dict::len(map);
+    let mut cursor = 0;
+    let mut previous = None;
+    let mut named = false;
+    for slot in out.get_mut(..count)? {
+        let (key, _) = dict::next_item(map, &mut cursor)?;
+        let text = Gc::<Str>::exact(key)?;
+        if let Some(index) = property_index(text) {
+            if named || previous.is_some_and(|last| index < last) {
+                return None;
+            }
+            previous = Some(index);
+        } else {
+            named = true;
+        }
+        *slot = key;
+    }
+    Some(count)
+}
+
+/// Ordinary storage whose raw string keys are exactly the visible properties. Host
+/// globals and builtin prototypes can also expose virtual keys outside their storage.
+pub fn own_string_storage(rt: &Rt, object: Value) -> Option<Gc<Dict>> {
+    let Some(map) = super::exact_property_dict(rt, object) else {
+        return super::reflected_instance_storage(rt, object);
+    };
+    if !dict::has_only_exact_str_keys(&map) { return None; }
+    (object != state_rt(rt, &super::JS_BUILTINS_KEY)
+        && super::control::prototype_iterator_slot(rt, map).is_none()).then_some(map)
+}
+
+pub(super) fn small_key_list(rt: &mut Rt, object: Value) -> PyResult<Option<Gc<List>>> {
+    let Some(map) = own_string_storage(rt, object) else { return Ok(None) };
+    let mut keys = [Value::NONE; 16];
+    let Some(count) = small_string_keys(map, &mut keys) else { return Ok(None) };
+    Ok(Gc::<List>::exact(list::from_slice(rt, &keys[..count])?))
 }
 
 /// The explicit `[[Prototype]]`, including `null`: an exact dict's metadata override, else

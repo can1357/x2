@@ -77,8 +77,27 @@ const PROTO_REPARENTED: i64 = 4;
 /// Some ordinary instance of this exact class has used JS descriptor attributes.
 const INSTANCE_DESCRIPTORS: i64 = 8;
 
-pub(crate) fn ordinary_instance(rt: &Rt, obj: Value) -> bool {
+/// An ordinary JS class instance using the instance field/dict layout.
+pub fn ordinary_instance(rt: &Rt, obj: Value) -> bool {
     Gc::<instance::Instance>::downcast(obj).is_some() && is_js_class(rt.type_of(obj))
+}
+
+/// Materialized own fields of a plain JS class whose Python `__dict__` read is the
+/// ordinary built-in getter (not a host exotic or an override). Guard the class version
+/// and reload the dict field on each hit: assigning another instance's dict is legal.
+pub fn reflected_instance_storage(rt: &Rt, object: Value) -> Option<Gc<Dict>> {
+    if !ordinary_instance(rt, object) { return None; }
+    let class = rt.type_of(object);
+    let map = attrs::existing_dict(rt, object)?;
+    if !map.value(rt).is_dict() || dict::metadata(map).is_some()
+        || !dict::has_only_exact_str_keys(&map)
+        || !attribute::uses_generic_getattribute(rt, class)
+        || !mro::mro_types(class).all(|base| is_js_class(base) || base == rt.ty(BuiltinType::Object))
+    {
+        return None;
+    }
+    let getter = mro::lookup_name(rt, class, Name::Dict).and_then(descr::native_def)?;
+    core::ptr::eq(getter, &objects::typeops::SUBTYPE_DICT).then_some(map)
 }
 
 /// These receivers cannot use a type-only Python attribute cache: an own JS getter
@@ -1329,6 +1348,24 @@ fn constructor_parent(rt: &Rt, class: Gc<Type>) -> Value {
     }
 }
 
+/// A JS constructor chain with neither an own `key` nor a function-valued base. The
+/// last lookup, on `Function.prototype`, is guarded separately from the class version.
+pub(super) fn class_symbol_misses(rt: &Rt, mut class: Gc<Type>, key: Value) -> bool {
+    for _ in 0..ops_helpers::MAX_CHAIN {
+        if !has_view(class) || class.ty() != rt.ty(BuiltinType::Type) { return false; }
+        if [Some(type_namespace(class)), static_keys(rt, class), static_values(rt, class)].into_iter().flatten()
+            .any(|dict| ops_helpers::has_symbol_entry(rt, dict, key))
+        {
+            return false;
+        }
+        let next = constructor_parent(rt, class);
+        if next == state_rt(rt, &JS_FUNCTION_PROTO_KEY) { return true; }
+        let Some(parent) = Gc::<Type>::downcast(next) else { return false };
+        class = parent;
+    }
+    false
+}
+
 fn found(rt: &mut Rt, property: Property, receiver: Value, read: bool) -> PyResult<Option<Value>> {
     if read { property.read(rt, receiver).map(Some) } else { Ok(Some(Value::TRUE)) }
 }
@@ -1533,6 +1570,39 @@ pub(crate) fn static_prototype(rt: &Rt, class: Gc<Type>) -> Option<Value> {
     }
     let view = class.js_prototype.get();
     (owner(view) == Some(class)).then_some(view)
+}
+
+/// The ordinary data value of a class's frozen `.prototype`, including builtin dict
+/// prototypes. The class's version pins its static tables and namespace.
+pub fn data_prototype(rt: &Rt, class: Gc<Type>) -> Option<Value> {
+    if class.ty() != rt.ty(BuiltinType::Type) || !has_view(class) { return None; }
+    let text = prototype_text(rt);
+    if mro::lookup_cached(rt, class.ty(), text).is_some()
+        || static_keys(rt, class).is_some_and(|table| dict::get_str(table, text).and_then(flags_of) != Some(FROZEN))
+    {
+        return None;
+    }
+    if let Some(value) = static_values(rt, class).and_then(|table| dict::get_str(table, text)) {
+        return Some(value);
+    }
+    if proto_keys(rt, class).is_none_or(|table| dict::get_str(table, text).is_none())
+        && let Some(value) = dict::lookup_fast(rt, type_namespace(class), text.value(rt))?
+        && Gc::<Dict>::exact(value).is_some()
+    {
+        return Some(value);
+    }
+    static_prototype(rt, class)
+}
+
+/// `prototype_object` without allocating a new view. A constructor with prototype
+/// members uses its view even when the constructor's own `prototype` is stored aside.
+pub fn cached_instance_target(rt: &Rt, class: Gc<Type>) -> Option<Value> {
+    if !has_view(class) { return None; }
+    if proto_keys(rt, class).is_some_and(|table| dict::len(table) != 0) {
+        let view = class.js_prototype.get();
+        return (owner(view) == Some(class)).then_some(view);
+    }
+    data_prototype(rt, class)
 }
 
 /// `map[key]` for a string or symbol key without running Python (a symbol hashes and

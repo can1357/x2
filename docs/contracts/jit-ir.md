@@ -1752,6 +1752,18 @@ payload/element-kind tests use `CALLN`; predicates that read a runtime type, cod
 wrapper field use `CALLL`. The two `internal:types` Python inspection predicates keep their
 fallible Python attribute protocol on the slow path and use `CALLS` with `ERRCHK`.
 
+Own-property builtins take boxed values and use `CALLBACKS | THROWS` for their general
+typed entries (property keys can coerce and proxies can trap). On exact plain storage a
+shape or keys-version guard pins `hasOwn` and string-key data descriptors; the latter
+still load the current value and create a fresh sinkable dict. Compact literal enumeration
+uses a fresh `NEWLIST` of guarded template keys in JS order; dense arrays guard their
+header and length. A native method invoked via `Function.prototype.call` can use its
+intrinsic or typed entry after guarding both definitions and the receiver convention.
+Callable expandos and replaced methods keep the ordinary lookup path.
+A dynamic key hitting a data property of a prototype with unrelated accessors (such as
+`Object.prototype.__proto__`) guards the key's contents and that prototype's descriptor
+version. Reads still load the live value; misses continue to use dynamic presence guards.
+
 **Arguments** (`ArgKind`). `Value` → `Val`; `F64` → `F64`; `F32` → `F32` (a `flt` ref, rounded
 by the backend into the single-precision argument register: `fcvt sN, dM` / `cvtsd2ss`);
 `Bool`, every integer kind and `Ptr` → `I64`, a 64-bit integer the recorder proved in the

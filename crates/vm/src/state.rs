@@ -507,6 +507,9 @@ pub struct Interpreter {
     pub(crate) name_cache: [Cell<NameSlot>; NAME_SLOTS],
     /// Last ordinary JS inline field read without a bytecode-site cache; guarded by type version.
     pub(crate) js_field: Cell<NameSlot>,
+    /// Weak class-prototype values for ordinary `instanceof`, guarded by the unique
+    /// live class version and the keys versions of Function.prototype and Object.prototype.
+    pub(crate) js_instance_targets: [Cell<Option<((u32, u32, u32), Value)>>; 4],
     /// `--cache-stats` counters.
     cache_stats: Option<Box<CacheStats>>,
     /// The collector's view of this state.
@@ -628,6 +631,7 @@ impl Interpreter {
             jit: None,
             name_cache: [const { Cell::new(NameSlot::EMPTY) }; NAME_SLOTS],
             js_field: Cell::new(NameSlot::EMPTY),
+            js_instance_targets: [const { Cell::new(None) }; 4],
             cache_stats: config.cache_stats.then(Box::default),
             config,
             builtins: Value::NONE,

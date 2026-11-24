@@ -949,19 +949,46 @@ fn math_random(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
 // Object.
 // ---------------------------------------------------------------------------------------
 
+// Proxies, key coercion and Python interop can all run user code. These entries serve
+// the cases the recorder cannot answer with plain storage guards.
+macro_rules! property_entry {
+    (@arg $arg:ident) => { SigArg::Value };
+    ($sig:ident, $entry:ident, $body:path, $($arg:ident),+) => {
+        pub(super) static $sig: NativeSig = NativeSig {
+            entry: $entry as *const (),
+            thread: true,
+            args: &[$(property_entry!(@arg $arg)),+],
+            ret: SigRet::Value,
+            effects: SigEffects::CALLBACKS.union(SigEffects::THROWS),
+        };
+        extern "C" fn $entry(th: *mut abi::Thread, $($arg: Value),+) -> Value {
+            // SAFETY: the caller published its frame and exclusively lent the VM thread.
+            let vm = unsafe { VmThread::from_thread(th) };
+            $body(&mut vm.rt, Value::NONE, &[$($arg),+]).unwrap_or(Value::ERR)
+        }
+    };
+}
+
+property_entry!(KEYS_SIG, keys_entry, object_keys, obj);
+property_entry!(SYMBOLS_SIG, symbols_entry, object_symbols, obj);
+property_entry!(DESCRIPTOR_SIG, descriptor_entry, object_descriptor, obj, key);
+property_entry!(HAS_OWN_SIG, has_own_entry, object_has_own, obj, key);
+property_entry!(HAS_OWN_PROPERTY_SIG, has_own_property_entry, super::protos::object_has_own_property, obj, key);
+property_entry!(OWN_KEYS_SIG, own_keys_entry, proxy::reflect_own_keys, obj);
+
 pub(super) static OBJECT_STATICS: &[MethodDef] = &[
     constructor(object_new),
     MethodDef::method("__init__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: ignore_init }),
-    static_fn("keys", object_keys),
+    static_fn("keys", object_keys).as_intrinsic(Intrinsic::JsObjectKeys).with_sig(&KEYS_SIG),
     static_fn("getOwnPropertyNames", object_names),
-    static_fn("getOwnPropertyDescriptor", object_descriptor),
-    static_fn("getOwnPropertySymbols", object_symbols),
+    static_fn("getOwnPropertyDescriptor", object_descriptor).as_intrinsic(Intrinsic::JsOwnDescriptor).with_sig(&DESCRIPTOR_SIG),
+    static_fn("getOwnPropertySymbols", object_symbols).as_intrinsic(Intrinsic::JsOwnSymbols).with_sig(&SYMBOLS_SIG),
     static_fn("values", object_values),
     static_fn("entries", object_entries),
     static_fn("assign", object_assign),
     static_fn("create", object_create),
     static_fn("fromEntries", object_from_entries),
-    static_fn("hasOwn", object_has_own),
+    static_fn("hasOwn", object_has_own).as_intrinsic(Intrinsic::JsHasOwn).with_sig(&HAS_OWN_SIG),
     static_fn("is", object_is),
     static_fn("freeze", object_freeze),
     static_fn("seal", object_seal),
@@ -1000,6 +1027,9 @@ fn require_object(rt: &mut Rt, value: Value) -> PyResult<Value> {
 }
 
 fn object_symbols(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if properties::own_string_storage(rt, arg(args, 0)).is_some() {
+        return list::from_slice(rt, &[]);
+    }
     let obj = require_object(rt, arg(args, 0))?;
     if proxy::is_proxy(rt, obj) || generic_object(rt, obj) {
         return proxy::symbol_keys(rt, obj);
@@ -1026,6 +1056,11 @@ fn object_names(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn object_descriptor(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let obj = require_object(rt, arg(args, 0))?;
     let key = properties::key(rt, arg(args, 1))?;
+    if key.is_str() && let Some(map) = super::exact_property_dict(rt, obj)
+        && let Some(Some(value)) = dict::lookup_fast(rt, map, key)
+    {
+        return properties::Property::data(value, true, true, true).reflect(rt);
+    }
     let descriptor = super::lazy_globals::reflect_own(rt, obj, key)?;
     descriptor.map_or(Ok(Value::UNDEFINED), |desc| desc.reflect(rt))
 }

@@ -4008,6 +4008,8 @@ fn js_member_traces_guard_prototype_mutation_and_numeric_indices() {
     let script = s.write("members.ts", format!("{CHECK}{MEMBER_TRACES}"));
     let (reference, _) = run_ok(&["--baseline=off", "--jit=off"], &script);
     assert_eq!(reference, "members ok\n");
+    let (stressed, _) = run_ok(&["--baseline=off", "--jit-stress"], &script);
+    assert_eq!(stressed, reference);
     let (listing, events) = run_ok(
         &["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace", "--gc-verify"],
         &script,

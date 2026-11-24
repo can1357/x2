@@ -1271,6 +1271,165 @@ fn guard_dict_presence(
     Ok(())
 }
 
+/// A small literal has fixed strings in its shared key template; the shape guard rules
+/// out attached descriptors. Enumerations still create fresh, sinkable arrays, and a
+/// descriptor loads the live value before constructing its fresh result.
+pub(super) fn own_property(
+    rec: &mut Recorder, kind: objects::Intrinsic, slot: usize, key: Option<usize>,
+) -> RecResult<Option<IrRef>> {
+    use objects::Intrinsic::{JsHasOwn, JsHasOwnProperty, JsOwnDescriptor, JsOwnSymbols};
+    let object = rec.value(slot);
+    if let Some(items) = Gc::<List>::exact(object) {
+        return array_own_property(rec, kind, slot, items, key);
+    }
+    if matches!(kind, JsHasOwn | JsHasOwnProperty | JsOwnDescriptor)
+        && let Some(key_slot) = key
+        && let Some(text) = Gc::<Str>::exact(rec.value(key_slot))
+        && js_runtime::ordinary_instance(access::runtime(rec), object)
+    {
+        let class = access::runtime(rec).type_of(object);
+        if class.version.get() == 0 || js_runtime::uses_instance_descriptors(access::runtime(rec), object) {
+            return Ok(None);
+        }
+        if let Some(index) = objects::attrs::key_index(class, text)
+            && objects::instance::inline_value(object, index as u32).is_some()
+        {
+            guard_key_name(rec, Operand::reg(key_slot))?;
+            let receiver = rec.get(slot)?;
+            let value = access::inline_load(rec, receiver, object, class.version.get(), index as u32)?;
+            return if kind == JsOwnDescriptor {
+                reflected_data(rec, value, true).map(Some)
+            } else { Ok(Some(IrBuf::kbool(true))) };
+        }
+    }
+    let (map, receiver) = if let Some(map) = js_runtime::exact_property_dict(access::runtime(rec), object) {
+        if object.is_obj() && map.ty().version.get() == 0 { return Ok(None) }
+        (map, access::guard_dict(rec, slot, map)?)
+    } else if let Some(map) = js_runtime::reflected_instance_storage(access::runtime(rec), object) {
+        let class = access::runtime(rec).type_of(object);
+        if class.version.get() == 0 { return Ok(None) }
+        let receiver = rec.get(slot)?;
+        access::guard_shape(rec, receiver, object, class.version.get())?;
+        let field = rec.ki64(i64::from(class.layout().dict_field))?;
+        let live = helpers::call(rec, helpers::ATTR_FIELD, &[receiver, field])?;
+        (map, rec.emit(IrOp::UNBOX, IrType::DICT.guarded(), live.0, 0)?)
+    } else { return Ok(None) };
+    if matches!(kind, JsHasOwn | JsHasOwnProperty | JsOwnDescriptor) {
+        let Some(key_slot) = key else { return Ok(None) };
+        let name = rec.value(key_slot);
+        if !exact_str(name) { return Ok(None) }
+        let Some(found) = dict::lookup_fast(access::runtime(rec), map, name) else { return Ok(None) };
+        if found.is_none() && js_runtime::is_builtins_dict(vm(rec), object) { return Ok(None) }
+        let key = Operand::reg(key_slot);
+        if !access::specialize_dict_layout(rec, receiver, map) {
+            return Ok(None);
+        }
+        guard_key_name(rec, key)?;
+        if !access::guard_dict_keys(rec, receiver, map)? { return Ok(None) }
+        if kind != JsOwnDescriptor {
+            return Ok(Some(IrBuf::kbool(found.is_some())));
+        }
+        if found.is_none() { return rec.kval(Value::UNDEFINED).map(Some) }
+        let Some(value) = access::dict_versioned_get(rec, receiver, map, name)? else { return Ok(None) };
+        return reflected_data(rec, value, true).map(Some);
+    }
+    if js_runtime::own_string_storage(access::runtime(rec), object).is_none()
+        || !access::specialize_dict_layout(rec, receiver, map)
+    {
+        return Ok(None);
+    }
+    let mut keys = [Value::NONE; 16];
+    let count = if kind == JsOwnSymbols {
+        0
+    } else {
+        let Some(count) = js_runtime::small_string_keys(map, &mut keys) else { return Ok(None) };
+        count
+    };
+    if !access::guard_dict_keys(rec, receiver, map)? { return Ok(None) }
+    if count != 0 && map.shape.get() != 0 {
+        // Equal shapes need not share the original Python string objects.
+        let expected = rec.kobj(dict::inline_key_owner(map).expect("compact literal"))?;
+        let owner = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::DictLiteralOwner as u16)?;
+        guard_identity(rec, owner, expected)?;
+    }
+    // Globals and these prototypes have virtual own keys outside the table.
+    for root in [&js_runtime::JS_BUILTINS_KEY, &js_runtime::JS_OBJECT_PROTO_KEY,
+                 &js_runtime::JS_ARRAY_PROTO_KEY, &js_runtime::JS_STRING_PROTO_KEY, &js_runtime::JS_GENERATOR_PROTO_KEY] {
+        let special = vm(rec).state(root);
+        if special.is_heap() {
+            let other = rec.kobj(special)?;
+            rec.guard(IrOp::NE, receiver, other)?;
+        }
+    }
+    let mut values = [IrRef::NONE; 16];
+    for (out, &key) in values.iter_mut().zip(&keys[..count]) {
+        *out = rec.kobj(key)?;
+    }
+    access::new_list(rec, &values[..count]).map(Some)
+}
+
+/// A writable data descriptor; array `length` alone isn't enumerable or configurable.
+fn reflected_data(rec: &mut Recorder, value: IrRef, enumerable: bool) -> RecResult<IrRef> {
+    let flags = IrBuf::kbool(enumerable);
+    let mut fields = [(Value::NONE, value), (Value::NONE, IrBuf::kbool(true)), (Value::NONE, flags), (Value::NONE, flags)];
+    for ((key, _), spelling) in fields.iter_mut().zip(["value", "writable", "enumerable", "configurable"]) {
+        let rt = access::runtime_mut(rec);
+        *key = objects::intern::intern_static(rt, spelling)
+            .map_err(|_| { rt.clear_exception(); Abort("descriptor key allocation") })?;
+    }
+    super::fixed_dict::new(rec, &fields)
+}
+
+fn array_own_property(
+    rec: &mut Recorder, kind: objects::Intrinsic, slot: usize, items: Gc<List>, key: Option<usize>,
+) -> RecResult<Option<IrRef>> {
+    use objects::Intrinsic::{JsHasOwn, JsHasOwnProperty, JsOwnDescriptor, JsOwnKeys, JsOwnSymbols};
+    if items.header().aux() != 0 { return Ok(None) }
+    let array = rec.get(slot)?;
+    access::guard_dense_list(rec, array)?;
+    if kind == JsOwnSymbols { return access::new_list(rec, &[]).map(Some) }
+    let len = list_len(rec, array)?;
+    if matches!(kind, JsHasOwn | JsHasOwnProperty | JsOwnDescriptor) {
+        let Some(slot) = key else { return Ok(None) };
+        let Some(text) = Gc::<Str>::exact(rec.value(slot)) else { return Ok(None) };
+        guard_key_name(rec, Operand::reg(slot))?;
+        let length = is_length(text);
+        let index = js_runtime::canonical_index(rec.value(slot)).filter(|&i| i <= MAX_LIST_INDEX);
+        let present = if length { true } else if let Some(i) = index {
+            let pos = rec.ki64(i as i64)?;
+            let hit = i < list::len(items);
+            rec.guard(if hit { IrOp::ABC } else { IrOp::ULE }, len, pos)?;
+            hit
+        } else { false };
+        if kind != JsOwnDescriptor { return Ok(Some(IrBuf::kbool(present))); }
+        if !present { return rec.kval(Value::UNDEFINED).map(Some); }
+        let value = if length { i64_to_int(rec, len)? } else {
+            let pos = rec.ki64(index.expect("present element") as i64)?;
+            let at = list_item(rec, array, len, pos)?;
+            rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?
+        };
+        return reflected_data(rec, value, !length).map(Some);
+    }
+    let count = list::len(items);
+    if count > 16 { return Ok(None) }
+    let expected = rec.ki64(count as i64)?;
+    rec.guard(IrOp::EQ, len, expected)?;
+    let mut keys = [IrRef::NONE; 17];
+    for (i, entry) in keys[..count].iter_mut().enumerate() {
+        let rt = access::runtime_mut(rec);
+        let key = objects::intern::intern_str(rt, &i.to_string())
+            .map_err(|_| { rt.clear_exception(); Abort("array index name") })?;
+        *entry = rec.kobj(key)?;
+    }
+    if kind == JsOwnKeys {
+        let rt = access::runtime_mut(rec);
+        let key = objects::intern::intern_static(rt, "length")
+            .map_err(|_| { rt.clear_exception(); Abort("array length name") })?;
+        keys[count] = rec.kobj(key)?;
+    }
+    access::new_list(rec, &keys[..count + usize::from(kind == JsOwnKeys)]).map(Some)
+}
+
 /// A traced property: actual recording-time data plus the live value. Presence-only
 /// consumers inspect the outer `Option` and never load the stored value.
 type Property = Option<(Value, IrRef)>;
@@ -1290,7 +1449,7 @@ fn chain_property(
     rec: &mut Recorder,
     mut object: Value,
     mut slot: Option<usize>,
-    key: Operand,
+    mut key: Operand,
     read: bool,
 ) -> RecResult<Option<Property>> {
     let object_proto = js_runtime::object_proto(vm(rec));
@@ -1316,6 +1475,16 @@ fn chain_property(
         }
         let mut override_proto = None;
         if dict::metadata(map).is_some() {
+            // A hit in a mixed data/accessor prototype may still be plain data at this
+            // particular name. Pin the live key before applying the constant-name proof;
+            // dynamic misses retain their reusable absence guard.
+            if key.constant.is_none() && slot.is_none() && found.is_some()
+                && !js_runtime::raw_readable(rt, map) && exact_str(name)
+            {
+                guard_key_name(rec, key)?;
+                key = Operand::name(name);
+            }
+            let rt = access::runtime(rec);
             if key.constant.is_none() {
                 if object == object_proto && slot.is_none() {
                     // The chain's end: a dynamic key reads `Object.prototype` raw unless a
@@ -1427,6 +1596,36 @@ fn named_property(
         guard_key_name(rec, key)?;
         return Ok(Some(value));
     }
+    if let Some(class) = Gc::<Type>::downcast(object)
+        && string::narrow_units(&text) == Some(b"prototype")
+        && class.version.get() != 0
+        && let Some(value) = js_runtime::data_prototype(access::runtime(rec), class)
+    {
+        guard_key_name(rec, key)?;
+        let receiver = rec.get(slot)?;
+        let ctor = rec.kobj(object)?;
+        guard_identity(rec, receiver, ctor)?;
+        let version = class.version.get();
+        crate::deps::guard_version(rec, object, ctor, Field::TypeVersion, version, version)?;
+        return rec.constant(value).map(Some);
+    }
+    if let Some(map) = Gc::<Dict>::exact(object)
+        && dict::metadata(map).is_some()
+        && js_runtime::own_data(access::runtime(rec), object, key.value(rec)).is_some()
+    {
+        let receiver = rec.get(slot)?;
+        let name = key.value(rec);
+        if (key.constant.is_some() || key.load(rec)?.is_const())
+            && let Some(value) = access::dict_versioned_get(rec, receiver, map, name)?
+        {
+            return Ok(Some(value));
+        }
+        let name = key.load(rec)?;
+        let value = helpers::call(rec, members::JS_OWN_DATA, &[receiver, name])?;
+        let missing = rec.kval(Value::MISSING)?;
+        rec.guard(IrOp::NE, value, missing)?;
+        return Ok(Some(value));
+    }
     let property = if js_runtime::exact_property_dict(access::runtime(rec), object).is_some() {
         chain_property(rec, object, Some(slot), key, true)?
     } else if let Some(proto) = primitive_proto(rec, object) {
@@ -1529,6 +1728,61 @@ fn property_in(rec: &mut Recorder, insn: &Insn, key: Operand, rhs: Operand) -> R
     generic::callg(rec, insn)
 }
 
+/// The walk for dicts and arrays with ordinary storage. A dynamic first receiver
+/// must prove its prototype; every further link is a rooted, guarded constant.
+fn instance_chain(rec: &mut Recorder, lhs: Operand, target: Value) -> RecResult<Option<bool>> {
+    let mut object = lhs.value(rec);
+    let mut receiver = lhs.load(rec)?;
+    let object_proto = js_runtime::object_proto(vm(rec));
+    for _ in 0..8 {
+        let next = if let Some(map) = js_runtime::exact_js_dict(access::runtime(rec), object) {
+            if object.is_obj() {
+                access::guard_type_is(rec, receiver, map.ty())?;
+            }
+            if object == object_proto {
+                let expected = rec.kobj(object_proto)?;
+                guard_identity(rec, receiver, expected)?;
+                return Ok(Some(false));
+            }
+            let end = rec.kobj(object_proto)?;
+            rec.guard(IrOp::NE, receiver, end)?;
+            if dict::metadata(map).is_some() {
+                let Some((_, proto)) = js_runtime::descriptor_table(access::runtime(rec), map, None) else {
+                    return Ok(None);
+                };
+                if !access::guard_descriptor_table(rec, receiver, map)? { return Ok(None) }
+                if let Some(proto) = proto {
+                    proto
+                } else if object.is_obj() {
+                    return Ok(None);
+                } else { object_proto }
+            } else {
+                access::guard_plain_js_dict(rec, receiver)?;
+                if object.is_obj() {
+                    let proto = map.fields().get(js_runtime::PROTO_FIELD as usize);
+                    let link = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::DictPrototype as u16)?;
+                    let expected = rec.constant(proto)?;
+                    guard_identity(rec, link, expected)?;
+                    proto
+                } else { object_proto }
+            }
+        } else if let Some(items) = Gc::<List>::exact(object) {
+            if list::js_properties(items).is_some() { return Ok(None) }
+            let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
+            let mask = access::k32(rec, objects::list::JS_PROPERTIES)?;
+            let flag = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+            let zero = access::k32(rec, 0)?;
+            rec.guard(IrOp::EQ, flag, zero)?;
+            js_runtime::array_proto(vm(rec))
+        } else { return Ok(None) };
+        if next.is_none() || next.is_unbound() || next.is_undefined() { return Ok(Some(false)); }
+        if next == target { return Ok(Some(true)); }
+        object = next;
+        receiver = rec.kobj(next)?;
+    }
+    Ok(None)
+}
+
 fn instanceof(rec: &mut Recorder, insn: &Insn, lhs: Operand, rhs: Operand) -> RecResult<()> {
     if lhs.wide(rec) || rhs.wide(rec) {
         return generic::callg(rec, insn);
@@ -1541,10 +1795,24 @@ fn instanceof(rec: &mut Recorder, insn: &Insn, lhs: Operand, rhs: Operand) -> Re
             return generic::callg(rec, insn);
         }
         // A value with its own `[[Prototype]]` state answers by its JS prototype chain.
-        let Some(observed) = js_runtime::instance_of_type(rt, value, class) else {
+        let ordinary = js_runtime::instance_of_type(rt, value, class);
+        let actual_version = (ordinary.is_some() && value.is_heap()).then(|| rt.type_of(value).version.get());
+        let observed = if let Some(result) = ordinary {
+            result
+        } else if let Some(target) = js_runtime::cached_instance_target(rt, class)
+            && let Some(result) = instance_chain(rec, lhs, target)?
+        {
+            result
+        } else {
             return generic::callg(rec, insn);
         };
-        let actual_version = value.is_heap().then(|| rt.type_of(value).version.get());
+        for proto in [js_runtime::function_proto(vm(rec)), js_runtime::object_proto(vm(rec))] {
+            let Some(map) = Gc::<Dict>::exact(proto) else { return generic::callg(rec, insn) };
+            let map_ref = rec.kobj(proto)?;
+            if !access::guard_descriptor_table(rec, map_ref, map)? {
+                return generic::callg(rec, insn);
+            }
+        }
         if actual_version == Some(0) {
             return generic::callg(rec, insn);
         }
@@ -1991,6 +2259,16 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         access::guard_type_is(rec, receiver, access::runtime(rec).type_of(object))?;
         let proto = vm(rec).state(&js_runtime::JS_GENERATOR_PROTO_KEY);
         chain_property(rec, proto, None, key, true)?.filter(|found| found.is_some())
+    } else if objects::descr::native_def(object).is_some_and(|def| def.intrinsic == Some(objects::Intrinsic::JsHasOwnProperty))
+        && objects::descr::native_js_properties(object).is_none() && string::narrow_units(&text) == Some(b"call")
+    {
+        let receiver = rec.get(insn.b)?;
+        let expected = rec.kobj(object)?;
+        guard_identity(rec, receiver, expected)?;
+        let props = rec.emit(IrOp::FLOAD, IrType::VAL, expected.0, Field::NativeProperties as u16)?;
+        let undefined = rec.kval(Value::UNDEFINED)?;
+        rec.guard(IrOp::EQ, props, undefined)?;
+        chain_property(rec, js_runtime::function_proto(vm(rec)), None, key, true)?
     } else if js_checks_function_proto(rec, object) && !is_native_function(object) {
         let proto = js_runtime::function_proto(vm(rec));
         // The lookup order (prototype before Python attributes) is itself type sensitive.

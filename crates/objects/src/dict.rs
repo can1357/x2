@@ -1397,7 +1397,7 @@ fn remove_ordered_entry(
 }
 
 /// Whether the dictionary uses the exact-string key layout.
-pub(crate) const fn has_only_exact_str_keys(dict: &Dict) -> bool {
+pub const fn has_only_exact_str_keys(dict: &Dict) -> bool {
     !dict.general()
 }
 

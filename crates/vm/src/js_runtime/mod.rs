@@ -126,9 +126,12 @@ pub use ops_helpers::{
 };
 
 pub use bigint::js_bigint_compare;
-pub use class_prototype::{class_method_wrapper, super_method};
+pub use class_prototype::{
+    cached_instance_target, class_method_wrapper, data_prototype, ordinary_instance, reflected_instance_storage, super_method,
+};
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors};
-pub use properties::{is_accessor, plain_writable, raw_readable};
+pub use properties::{is_accessor, own_string_storage, plain_writable, raw_readable, small_string_keys};
+pub use lazy_globals::own_data;
 pub use symbols::inline_symbol_slot;
 pub use napi_hooks::{NapiHooks, addons_disabled, napi_hooks, set_addons_disabled, set_napi_hooks};
 pub(crate) use resolve::enable_stream_iter;
@@ -751,6 +754,9 @@ pub(crate) fn own_keys(rt: &mut Rt, obj: Value) -> PyResult<Gc<List>> {
 
 /// Own string keys in standard JS order, optionally excluding non-enumerables.
 fn string_keys(rt: &mut Rt, obj: Value, enumerable_only: bool) -> PyResult<Gc<List>> {
+    if let Some(result) = properties::small_key_list(rt, obj)? {
+        return Ok(result);
+    }
     if proxy::is_proxy(rt, obj) {
         return proxy::string_keys(rt, obj, enumerable_only);
     }

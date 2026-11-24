@@ -85,6 +85,9 @@ impl NativeFunction {
     /// replaced (a closed `bun:ffi` library's symbols).
     pub const DEF_OFFSET: usize = core::mem::offset_of!(Self, def);
 
+    /// Byte offset of the JS own-property table; `undefined` before first materialization.
+    pub const JS_PROPERTIES_OFFSET: usize = core::mem::offset_of!(Self, js_properties);
+
     /// The definition; every constructed native function has one.
     pub const fn def(&self) -> &'static MethodDef {
         self.def

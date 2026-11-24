@@ -2686,7 +2686,30 @@ fn native_call(
     callee: Value,
     args: Range<usize>,
 ) -> RecResult<bool> {
-    let Some(entry) = descr::native_entry(callee) else { return Ok(false) };
+    let Some(mut entry) = descr::native_entry(callee) else { return Ok(false) };
+    let (mut callee_slot, mut callee, mut args) = (callee_slot, callee, args);
+    if let NativeEntry::Bound { def, .. } = entry
+        && def.intrinsic == Some(objects::Intrinsic::JsFunctionCall)
+    {
+        let Some(target_slot) = args.next() else { return Ok(false) };
+        let target = rec.value(target_slot);
+        let Some(inner @ NativeEntry::Bound { def: target_def, .. }) = descr::native_entry(target) else {
+            return Ok(false);
+        };
+        if target_def.intrinsic.is_none() && target_def.sig.is_none() {
+            return Ok(false);
+        }
+        // A native prototype method gets `this` as its first argument, a static
+        // ignores it. The inner native still guards its own identity and definition.
+        if args.is_empty() || target_def.intrinsic == Some(objects::Intrinsic::JsFunctionCall) {
+            return Ok(false);
+        }
+        guard_target(rec, callee_slot, callee, def)?;
+        if !target_def.js_receiver {
+            args.next();
+        }
+        (entry, callee_slot, callee) = (inner, target_slot, target);
+    }
     let (def, owner) = match entry {
         NativeEntry::Bound { def, .. } => (def, None),
         NativeEntry::Unbound { def, owner } => (def, Some(owner)),

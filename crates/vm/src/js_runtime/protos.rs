@@ -2134,7 +2134,8 @@ fn string_value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 // ---------------------------------------------------------------------------------------
 
 pub(super) static OBJECT_METHODS: &[MethodDef] = &js_receivers([
-    method("hasOwnProperty", object_has_own_property),
+    method("hasOwnProperty", object_has_own_property)
+        .as_intrinsic(objects::Intrinsic::JsHasOwnProperty).with_sig(&super::globals::HAS_OWN_PROPERTY_SIG),
     method("isPrototypeOf", object_is_prototype_of),
     method("propertyIsEnumerable", object_property_is_enumerable),
     method("toString", object_to_string).with_js_length(0),
@@ -2144,7 +2145,24 @@ pub(super) static OBJECT_METHODS: &[MethodDef] = &js_receivers([
 
 /// Whether `obj` has the own property `key`.
 pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
-    if super::class_prototype::uses_class_prototype_protocol(rt, obj) || super::function_props::js_function(obj).is_some() {
+    if key.is_str() && let Some(storage) = super::exact_js_dict(rt, obj)
+        && let Some(hit) = dict::find_fast(rt, storage, key)
+    {
+        return Ok(hit.is_some() || super::lazy_globals::pending(rt, obj, key));
+    }
+    if super::proxy::is_proxy(rt, obj) {
+        let key = super::properties::key(rt, key)?;
+        return Ok(super::proxy::own_property(rt, obj, key)?.is_some());
+    }
+    if let Some(text) = Gc::<Str>::exact(key) && super::ordinary_instance(rt, obj)
+        && objects::attrs::key_index(rt.type_of(obj), text)
+            .is_some_and(|index| instance::inline_value(obj, index as u32).is_some())
+    {
+        return Ok(true);
+    }
+    if super::ordinary_instance(rt, obj) || super::class_prototype::uses_class_prototype_protocol(rt, obj)
+        || super::function_props::js_function(obj).is_some()
+    {
         let key = super::properties::key(rt, key)?;
         return Ok(super::properties::reflect_own(rt, obj, key)?.is_some());
     }
@@ -2174,8 +2192,13 @@ pub fn has_own(rt: &mut Rt, obj: Value, key: Value) -> PyResult<bool> {
     Ok((0..list::len(keys)).any(|i| js_strict_eq(item(keys, i), text)))
 }
 
-fn object_has_own_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(Value::from_bool(has_own(rt, args[0], arg(args, 1))?))
+pub(super) fn object_has_own_property(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let this = arg(args, 0);
+    if this.is_none() || this.is_undefined() {
+        super::properties::key(rt, arg(args, 1))?;
+        return Err(type_error(rt, "Cannot convert undefined or null to object"));
+    }
+    Ok(Value::from_bool(has_own(rt, this, arg(args, 1))?))
 }
 
 fn object_property_is_enumerable(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -2598,7 +2621,7 @@ fn number_value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 // ---------------------------------------------------------------------------------------
 
 static FUNCTION_METHODS: &[MethodDef] = &js_receivers([
-    method("call", function_call).with_js_length(1),
+    method("call", function_call).with_js_length(1).as_intrinsic(objects::Intrinsic::JsFunctionCall),
     method("apply", function_apply).with_js_length(2),
     method("bind", function_bind),
     method("toString", function_to_string).with_js_length(0),
@@ -2617,6 +2640,9 @@ fn this_function(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
 
 fn function_call(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let target = this_function(rt, args)?;
+    if descr::native_def(target).is_some_and(|def| def.intrinsic == Some(objects::Intrinsic::JsHasOwnProperty)) {
+        return object_has_own_property(rt, Value::NONE, &args[1..]);
+    }
     call_this(rt, target, arg(args, 1), args.get(2..).unwrap_or(&[]))
 }
 

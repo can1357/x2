@@ -288,12 +288,15 @@ fields! {
     84 NativeDef "native.def" 16 Ptr true,
     /// An exact typed array's JS expando storage (`undefined` until created).
     85 JsTaExpandos "jsta.expandos" 96 Val false,
+    /// Native function own JS property table, or undefined.
+    86 NativeProperties "native.properties" 48 Val false,
 }
 
 const _: () = {
     use objects::bytes::{ByteArray, Bytes};
 
     assert!(Field::NativeDef.offset() as usize == objects::descr::NativeFunction::DEF_OFFSET);
+    assert!(Field::NativeProperties.offset() as usize == objects::descr::NativeFunction::JS_PROPERTIES_OFFSET);
     assert!(Field::DictShape.offset() as usize == objects::dict::Dict::SHAPE_OFFSET);
     assert!(Field::IntLow.offset() as usize == objects::int::INLINE_PAYLOAD_OFFSET);
     assert!(Field::IntHigh.offset() as usize == objects::int::INLINE_PAYLOAD_OFFSET + 8);

@@ -20,6 +20,8 @@ super::js_helpers!(members;
     /// Indexed assignment to an exact array, creating holes and publishing presence.
     JS_LIST_SET => ("js_list_set", list_set, &[TH, VL, ArgKind::I64, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_LIST)),
+    /// Reads own data on a dict with uncacheable descriptor metadata; declines an accessor.
+    JS_OWN_DATA => ("js_own_data", own_data, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
     /// Callback-free `instanceof` on an exact function, or `MISSING` before any lookup effects.
     JS_FUNCTION_INSTANCEOF => ("js_function_instanceof", function_instanceof, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
     /// Current length of a TypedArray; its buffer may detach or resize.
@@ -67,6 +69,11 @@ unsafe extern "C" fn list_set(th: *mut Thread, items: Value, index: i64, item: V
     // SAFETY: the trace publishes its live values before this allocating helper.
     let rt = unsafe { runtime(th) };
     unit_to_abi(js_runtime::set_index(rt, items, index as usize, item))
+}
+
+unsafe extern "C" fn own_data(th: *mut Thread, object: Value, key: Value) -> u64 {
+    // SAFETY: the running thread and boxed arguments are live throughout this leaf call.
+    js_runtime::own_data(unsafe { runtime(th) }, object, key).unwrap_or(Value::MISSING).to_bits()
 }
 
 unsafe extern "C" fn function_instanceof(th: *mut Thread, value: Value, ctor: Value) -> u64 {

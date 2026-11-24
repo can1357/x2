@@ -964,7 +964,16 @@ pub(super) fn instance_of(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<bo
     if is_primitive(ctor) || symbols::is_symbol(rt, ctor) {
         return Err(type_error(rt, "Right hand side of instanceof is not an object"));
     }
-    if let Some(result) = has_instance_hook(rt, value, ctor)? {
+    let ordinary = Gc::<Type>::downcast(ctor).and_then(|class| ordinary_instance_target(rt, ctor, class));
+    if let Some(target) = ordinary && !target.is_unbound() {
+        if let Some(map) = Gc::<Dict>::exact(value) && dict::metadata(map).is_none() {
+            let proto = state_rt(rt, &JS_OBJECT_PROTO_KEY);
+            return Ok(value != proto && target == proto);
+        }
+        if (value.is_list() || Gc::<Dict>::downcast(value).is_some())
+            && let Some(answer) = has_instance_prototype(rt, value, target) { return Ok(answer); }
+    }
+    if ordinary.is_none() && let Some(result) = has_instance_hook(rt, value, ctor)? {
         return Ok(result);
     }
     if let Some(ty) = Gc::<Type>::downcast(ctor) {
@@ -1023,6 +1032,30 @@ pub(super) fn instance_of(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<bo
     }
 }
 
+/// A class's version guards its own and inherited statics; the versions of the two
+/// builtin prototype dictionaries guard the ordinary tail of `@@hasInstance` lookup.
+fn ordinary_instance_target(rt: &mut Rt, ctor: Value, class: Gc<Type>) -> Option<Value> {
+    let version = class.version.get();
+    if version == 0 { return None; }
+    let function = Gc::<Dict>::exact(state_rt(rt, &JS_FUNCTION_PROTO_KEY))?;
+    let object = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+    let slot = (version as usize) & 3;
+    if let Some((guard, target)) = super::vm_of(rt).interpreter().js_instance_targets[slot].get()
+        && guard == (version, function.keys_version.get(), object.keys_version.get())
+    {
+        return Some(target);
+    }
+    if has_instance_override(rt, ctor) { return None; }
+    let target = super::cached_instance_target(rt, class).unwrap_or(Value::UNBOUND);
+    let f = dict::keys_version(rt, function);
+    let o = dict::keys_version(rt, object);
+    if f != 0 && o != 0 {
+        // Validating the unique live class version keeps its prototype reachable.
+        super::vm_of(rt).interpreter().js_instance_targets[slot].set(Some(((version, f, o), target)));
+    }
+    Some(target)
+}
+
 /// `ctor[Symbol.hasInstance](value)` as a boolean when `ctor` has that method (none of the
 /// builtin constructors does: their answer is `OrdinaryHasInstance`).
 fn has_instance_hook(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<Option<bool>> {
@@ -1047,21 +1080,34 @@ pub fn has_instance_override(rt: &Rt, ctor: Value) -> bool {
         return false;
     }
     if let Some(ty) = Gc::<Type>::downcast(ctor) {
-        return mro::mro_types(ty).any(|base| has_symbol_entry(rt, super::type_namespace(base), key));
+        return !super::class_prototype::class_symbol_misses(rt, ty, key)
+            || !default_function_symbol_misses(rt, key);
     }
     let own = attrs::existing_dict(rt, ctor).is_some_and(|namespace| has_symbol_entry(rt, namespace, key));
-    own || Gc::<Dict>::downcast(state_rt(rt, &JS_FUNCTION_PROTO_KEY)).is_some_and(|proto| has_symbol_entry(rt, proto, key))
+    own || !default_function_symbol_misses(rt, key)
+}
+
+/// On the ordinary builtin tail, neither prototype has the symbol. A reparented
+/// `Function.prototype` may lead to arbitrary objects (including a proxy), so decline.
+fn default_function_symbol_misses(rt: &Rt, key: Value) -> bool {
+    let function = state_rt(rt, &JS_FUNCTION_PROTO_KEY);
+    let object = state_rt(rt, &JS_OBJECT_PROTO_KEY);
+    let Some(function) = Gc::<Dict>::exact(function) else { return false };
+    let Some(base) = Gc::<Dict>::exact(object) else { return false };
+    properties::prototype_or_default(rt, function) == object
+        && !has_symbol_entry(rt, function, key) && !has_symbol_entry(rt, base, key)
 }
 
 /// Whether `storage` has an entry for the symbol `key`, found by identity (symbols have no
 /// equality of their own) without running Python.
-fn has_symbol_entry(rt: &Rt, storage: Gc<Dict>, key: Value) -> bool {
+pub(super) fn has_symbol_entry(rt: &Rt, storage: Gc<Dict>, key: Value) -> bool {
+    if dict::has_only_exact_str_keys(&storage) { return false; }
     if let Some(found) = dict::lookup_fast(rt, storage, key) {
         return found.is_some();
     }
     let mut cursor = 0;
     while let Some((stored, _)) = dict::next_item(storage, &mut cursor) {
-        if stored == key {
+        if stored == key || (!stored.is_str() && !symbols::is_symbol_value(stored)) {
             return true;
         }
     }
@@ -1093,7 +1139,8 @@ pub fn instance_of_type(rt: &Rt, value: Value, ty: Gc<Type>) -> Option<bool> {
     if is_primitive(value) || symbols::is_symbol(rt, value) {
         return Some(false);
     }
-    if Gc::<Dict>::downcast(value).is_some()
+    if super::proxy::is_proxy(rt, value)
+        || Gc::<Dict>::downcast(value).is_some()
         || super::js_array(rt, value).is_some()
         || super::function_props::js_function(value).is_some()
         || super::buffers::typed_array(&value).is_some()
@@ -1384,6 +1431,15 @@ pub fn js_get_prop_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<
 
 /// [`js_get_prop_slow`] on a runtime.
 pub fn get_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
+    if obj.is_dict() && let Some(value) = super::own_data(rt, obj, key) {
+        return Ok(value);
+    }
+    if key == rt.name(Name::Prototype)
+        && let Some(class) = Gc::<Type>::downcast(obj)
+        && let Some(value) = super::data_prototype(rt, class)
+    {
+        return Ok(value);
+    }
     if super::proxy::is_proxy(rt, obj) {
         let key = properties::key(rt, key)?;
         return super::proxy::get(rt, obj, key, obj);
@@ -1867,6 +1923,11 @@ fn load_method(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<(Value, V
         return Ok(if value.is_undefined() { (value, Value::NO_SELF) } else { with_receiver(Some(value)) });
     }
     let key = if name.is_str() { name } else { js_to_string(rt, name)? };
+    if descr_has_own_call(rt, obj, key)
+        && let Some(method) = super::own_data(rt, state_rt(rt, &JS_FUNCTION_PROTO_KEY), key)
+    {
+        return Ok(with_receiver(Some(method)));
+    }
     if let Some(found) = super::class_prototype::reparented_instance_lookup(rt, obj, key, true)? {
         if let Some(method) = found && super::buffers::typed_array(&obj).is_some() {
             return Ok(super::typed_array::method_window(obj, method));
@@ -1945,6 +2006,13 @@ fn load_method(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<(Value, V
         return Ok(with_receiver(chain_lookup(rt, proto, key)?));
     }
     python_method(rt, obj, key)
+}
+
+fn descr_has_own_call(rt: &Rt, object: Value, key: Value) -> bool {
+    key.is_str() && objects::descr::native_def(object).is_some_and(|def| def.intrinsic == Some(objects::Intrinsic::JsHasOwnProperty))
+        && objects::descr::native_js_properties(object).is_none()
+        && Gc::<Str>::exact(key).is_some_and(|s| str_is(s, "call"))
+        && !super::proxy::is_proxy(rt, object)
 }
 
 /// Whether `JS_LOAD_METHOD` on `obj` is Python's `LOAD_METHOD` ([`python_method`]): a plain
@@ -2040,6 +2108,9 @@ pub fn js_get_elem_slow(vm: &mut VmThread, obj: Value, key: Value) -> PyResult<V
 
 /// [`js_get_elem_slow`] on a runtime.
 pub fn get_elem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
+    if obj.is_dict() && let Some(value) = super::own_data(rt, obj, key) {
+        return Ok(value);
+    }
     if super::proxy::is_proxy(rt, obj) {
         return get_prop(rt, obj, key);
     }

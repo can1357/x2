@@ -69,6 +69,8 @@ pub(super) enum BuiltinReceiver {
     Generator,
     /// An immediate int, a float or a big int: `Number.prototype`.
     Number,
+    /// Unexpanded native `hasOwnProperty` for a `.call` site (never its virtual name/length).
+    HasOwnProperty,
 }
 
 impl BuiltinReceiver {
@@ -79,6 +81,10 @@ impl BuiltinReceiver {
             Some(Self::Number)
         } else if AnyGen::downcast(object).is_some() {
             Some(Self::Generator)
+        } else if descr::native_def(object).is_some_and(|def| def.intrinsic == Some(objects::Intrinsic::JsHasOwnProperty))
+            && descr::native_js_properties(object).is_none()
+        {
+            Some(Self::HasOwnProperty)
         } else {
             None
         }
@@ -93,6 +99,7 @@ impl BuiltinReceiver {
         match self {
             Self::Generator => &JS_GENERATOR_PROTO_KEY,
             Self::Number => &JS_NUMBER_PROTO_KEY,
+            Self::HasOwnProperty => &js_runtime::JS_FUNCTION_PROTO_KEY,
         }
     }
 }
@@ -121,6 +128,7 @@ pub(super) enum Plan {
     Namespace { address: usize, version: u32, keys: u32, index: u32, name: Value },
     Method { address: usize, version: u32, function: Value, shadow: ShadowCheck, name: Value },
     ClassMethod { version: u32, wrapper: Value },
+    ClassPrototype { version: u32, prototype: Value },
     NativeGetter { address: usize, version: u32, descriptor: Value },
     Getter { version: u32, descriptor: Value },
     AbsentDict { receiver: DictGuard, prototype: DictGuard },
@@ -260,9 +268,10 @@ fn namespace_plan(rt: &Rt, object: Value, name: Value, version: u32, keys: u32, 
     })
 }
 
-fn plain_entry(rt: &mut Rt, object: Value, map: Gc<Dict>, key: Value) -> Option<Plan> {
+fn data_entry(rt: &mut Rt, object: Value, map: Gc<Dict>, key: Value, read: bool) -> Option<Plan> {
     if dict::metadata(map).is_some() {
-        return None;
+        if !read || Gc::<Dict>::exact(object).is_none() || js_runtime::is_accessor(rt, map, key) { return None; }
+        return Some(Plan::Dict { guard: own_entry_guard(rt, map)?, index: exact_entry(rt, map, key)?, proto_type: 0 });
     }
     let proto_type = if object.is_dict() {
         0
@@ -361,6 +370,11 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
         return None;
     }
     if let Some(kind) = BuiltinReceiver::of(object) {
+        if kind == BuiltinReceiver::HasOwnProperty
+            && Gc::<Str>::exact(key).and_then(|s| string::narrow_units(&s).map(|bytes| bytes == b"call")) != Some(true)
+        {
+            return None;
+        }
         return Some(ProtoStart::Builtin(kind));
     }
     if object.is_list() {
@@ -381,7 +395,7 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
 pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan> {
     if js_runtime::uses_instance_descriptors(rt, object) { return None; }
     if let Some(map) = Gc::<Dict>::downcast(object) {
-        if let Some(plan) = plain_entry(rt, object, map, name) {
+        if let Some(plan) = data_entry(rt, object, map, name, op != Op::JS_SET_PROP) {
             return Some(plan);
         }
         if matches!(op, Op::JS_GET_PROP | Op::JS_LOAD_METHOD)
@@ -402,6 +416,13 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
             return probe_proto(rt, start, name);
         }
         return None;
+    }
+    if op == Op::JS_GET_PROP && name == rt.name(objects::Name::Prototype)
+        && let Some(class) = Gc::<Type>::downcast(object)
+        && class.version.get() != 0
+        && let Some(prototype) = js_runtime::data_prototype(rt, class)
+    {
+        return Some(Plan::ClassPrototype { version: class.version.get(), prototype });
     }
     if op == Op::JS_GET_PROP && is_length(name) {
         if Gc::<List>::exact(object).is_some() {
@@ -487,7 +508,7 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
 }
 
 
-pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value) -> Option<Plan> {
+pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value, read: bool) -> Option<Plan> {
     if let Some(list) = Gc::<List>::exact(object)
         && let Some(index) = array_index(key)
         && index < list::len(list)
@@ -495,7 +516,7 @@ pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value) -> Option<Plan>
         return Some(Plan::ArrayIndex);
     }
     if let Some(map) = Gc::<Dict>::downcast(object) {
-        return plain_entry(rt, object, map, key);
+        return data_entry(rt, object, map, key, read);
     }
     js_runtime::inline_symbol_slot(rt, object, key).map(|(version, index)| Plan::Symbol { version, index })
 }
@@ -557,6 +578,7 @@ fn guarded_elem_key(map: Gc<Dict>, index: u32, key: Value, leaf: bool) -> bool {
 #[inline(always)]
 fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
     match *plan {
+        Plan::ClassPrototype { version, prototype } if Gc::<Type>::downcast(object)?.version.get() == version => Some(prototype),
         Plan::AbsentDict { receiver, prototype } => {
             let map = Gc::<Dict>::exact(object)?;
             let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;

@@ -142,7 +142,8 @@ static REFLECT_FUNCTIONS: &[MethodDef] = &[
     function("getPrototypeOf", reflect_get_prototype_of).with_js_length(1),
     function("has", reflect_has).with_js_length(2),
     function("isExtensible", reflect_is_extensible).with_js_length(1),
-    function("ownKeys", reflect_own_keys).with_js_length(1),
+    function("ownKeys", reflect_own_keys).with_js_length(1)
+        .as_intrinsic(objects::Intrinsic::JsOwnKeys).with_sig(&super::globals::OWN_KEYS_SIG),
     function("preventExtensions", reflect_prevent_extensions).with_js_length(1),
     function("set", reflect_set).with_js_length(3),
     function("setPrototypeOf", reflect_set_prototype_of).with_js_length(2),
@@ -972,6 +973,9 @@ pub(super) fn delete(rt: &mut Rt, object: Value, key: Value) -> PyResult<bool> {
 /// # Errors
 /// Whatever a trap throws; `TypeError` for a malformed trap result or a broken invariant.
 pub(super) fn own_keys(rt: &mut Rt, object: Value) -> PyResult<Gc<List>> {
+    if let Some(result) = properties::small_key_list(rt, object)? {
+        return Ok(result);
+    }
     if modules::is_exotic(object) {
         return modules::own_keys(rt, object);
     }
@@ -1390,7 +1394,7 @@ fn reflect_is_extensible(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
     is_extensible(rt, target).map(Value::from_bool)
 }
 
-fn reflect_own_keys(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn reflect_own_keys(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let target = reflect_target(rt, args, "ownKeys")?;
     Ok(own_keys(rt, target)?.value(rt))
 }
