@@ -244,6 +244,12 @@ pub unsafe fn alloc_direct<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T)
 /// type that only [`alloc`] of `T` instantiates. The borrow cannot outlive the rooted `value`.
 #[inline(always)]
 pub unsafe fn get_unchecked<T: NativeObject>(value: &Value) -> &T {
+    if const { align_of::<T>() <= align_of::<Native>() } {
+        // SAFETY: Native's size is a multiple of its alignment, so alloc_payload
+        // needs no padding before this T. The caller guarantees a live Native
+        // with an initialized T, and keeps its Value rooted for this borrow.
+        return unsafe { &*value.as_ptr::<Native>().add(1).cast::<T>() };
+    }
     // SAFETY: caller contract; a heap value's address is its header, never null.
     unsafe { &*payload_of::<T>(NonNull::new_unchecked(value.as_ptr::<GcHeader>())) }
 }

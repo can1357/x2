@@ -2111,6 +2111,7 @@ fn typed_receiver(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<I
 
 /// `JS_GET_PROP`: `R[A] = R[B].name`.
 fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if super::iter_first::consume(rec, insn)? { return Ok(()); }
     if super::split_count::js_consume(rec, insn)? { return Ok(()); }
     if super::slice_use::consume_length(rec, insn)? { return Ok(()); }
     let object = rec.value(insn.b);
@@ -2138,12 +2139,8 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     {
         let receiver = rec.get(insn.b)?;
         access::guard_type_version(rec, receiver, type_version)?;
-        let selector = rec.ki64(leaf as i64)?;
-        let undef = rec.kval(Value::UNDEFINED)?;
         let table = access::js_table(rec, leaf, (Some(insn.b), object))?;
-        let value = helpers::call(rec, helpers::natives::JS_TABLE_READ, &[selector, table, undef, undef])?;
-        let unbound = rec.kval(Value::UNBOUND)?;
-        rec.guard(IrOp::NE, value, unbound)?;
+        let value = access::js_table_len(rec, table)?;
         rec.set(insn.a, value);
         return Ok(());
     }

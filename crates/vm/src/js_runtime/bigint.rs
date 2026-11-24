@@ -391,9 +391,13 @@ fn boxed_kernel(
     rt: &mut Rt, op: BinOp, (a, left): (Value, Gc<int::BigInt>), (b, right): (Value, Gc<int::BigInt>),
 ) -> PyResult<Value> {
     let (x, y) = (left.inline(), right.inline());
-    if x.is_none() && y.is_none()
-        && let Some(result) = numeric::js_magnitude_arithmetic(rt, op, left, right)
-    {
+    let medium = match (x, y) {
+        (None, None) => numeric::js_magnitude_arithmetic(rt, op, left, right),
+        (Some(n), None) if op == BinOp::Mul => numeric::js_scale_magnitude(rt, right, n),
+        (None, Some(n)) if op == BinOp::Mul => numeric::js_scale_magnitude(rt, left, n),
+        _ => None,
+    };
+    if let Some(result) = medium {
         return result;
     }
     kernel(rt, left.ty(), op, kernel_operand(a, x), kernel_operand(b, y))

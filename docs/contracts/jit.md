@@ -1608,6 +1608,15 @@ For a direct `map.keys().next()` or corresponding Set call, the named-property c
 trace guard the iterator's exact class, no own-property or prototype override, and the
 prototype's keys. An ordinary overwrite preserves the slot: its live function must
 match the branded `next` of that receiver before the trace may step the collection.
+For the adjacent `.keys().next().value` or `.values().next().value` chain on an exact
+Map or Set, the recorder keeps both allocations until it reaches the property read.
+If all intermediate registers die there, the trace retains the producer's lookup,
+callee and table guards, checks the heap's allocation-observer flag and the branded
+prototype `next` data slot and definition, then reads the first live key or value
+(`js_table_first`). A fresh iterator cannot have been shadowed or reparented, and the
+branded step creates a result with its own `value`, including `undefined` on exhaustion.
+Replacement guards resume at the producer call with its original call window. An
+escaping iterator/result, `entries()` pair, or incomplete chain stays materialized.
 The internal cursor used by Map/Set `forEach` is **not** such a record and never
 consults the public prototype's `next`.
 

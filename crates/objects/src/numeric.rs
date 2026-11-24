@@ -212,17 +212,7 @@ fn medium_binary<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp,
         };
         let mut low = [0; 2];
         let (neg, words) = int::limbs(&other, &mut low)?;
-        match scalar {
-            0 => return Some(out.word(rt, 0)),
-            1 => return Some(out.convert(rt, other)),
-            _ => {}
-        }
-        let negative = neg != (scalar < 0);
-        let result = int::from_fill::<TRUNCATE>(rt, out.ty(rt), negative, words.len() + 1, |dest| {
-            int::magnitude::mul_word(words, scalar.unsigned_abs(), dest)
-        });
-        black_box(other);
-        return Some(result);
+        return Some(scale_words::<TRUNCATE>(rt, out, other, neg, words, scalar));
     }
     let (op, square) = match op {
         BinOp::And => return medium_bitwise::<TRUNCATE>(rt, out, Bitwise::And, left, right),
@@ -240,6 +230,39 @@ fn medium_binary<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp,
     Some(magnitude_arithmetic::<TRUNCATE>(rt, out, op, (left, neg_a, a), (rhs, neg_b, b)))
 }
 
+/// Scale inline digits without expanding the boxed scalar into another limb array.
+fn scale_words<const JS: bool>(
+    rt: &mut Rt, out: int::Output, other: Value, negative: bool, words: &[u64], scalar: i64,
+) -> PyResult<Value> {
+    match scalar {
+        0 => return out.word(rt, 0),
+        1 => return out.convert(rt, other),
+        _ => {}
+    }
+    let negative = negative != (scalar < 0);
+    let word = scalar.unsigned_abs();
+    let ty = out.ty(rt);
+    let result = if let Some(four) = words.as_array::<4>() {
+        int::scaled_four_words(rt, ty, negative, four, word)
+    } else {
+        int::from_fill::<JS>(rt, ty, negative, words.len() + 1, |dest| {
+            int::magnitude::mul_word(words, word, dest)
+        })
+    };
+    black_box(other); // owns the digits across allocation
+    result
+}
+
+/// Mixed representation in the JS boxed multiply: one operand is already
+/// unpacked, and the other may have inline limbs.
+pub fn js_scale_magnitude(
+    rt: &mut Rt, object: crate::Gc<int::BigInt>, scalar: i128,
+) -> Option<PyResult<Value>> {
+    let scalar = i64::try_from(scalar).ok()?;
+    let (negative, words) = object.magnitude()?;
+    Some(scale_words::<true>(rt, int::Output::Js(object.ty()), object.value(rt), negative, words, scalar))
+}
+
 /// The binary kernel for a pair already known to be heap integers. When both digit
 /// arrays live in their objects, borrow them directly instead of probing the word
 /// kernel and redispatching. Neither operand can be zero in this representation.
@@ -251,9 +274,17 @@ pub fn js_magnitude_arithmetic(
     }
     let (neg_a, a) = left.magnitude()?;
     let (neg_b, b) = right.magnitude()?;
+    let ty = left.ty();
+    if matches!(op, BinOp::Add | BinOp::Sub)
+        && let (Some(a), Some(b)) = (a.as_array::<4>(), b.as_array::<4>())
+    {
+        let result = sum_words::<true>(rt, ty, neg_a, a, neg_b ^ (op == BinOp::Sub), b);
+        black_box((left, right));
+        return Some(result);
+    }
     let lhs = (left.value(rt), neg_a, a);
     let rhs = (right.value(rt), neg_b, b);
-    Some(magnitude_arithmetic::<true>(rt, int::Output::Js(left.ty()), op, lhs, rhs))
+    Some(magnitude_arithmetic::<true>(rt, int::Output::Js(ty), op, lhs, rhs))
 }
 
 /// Whether two observed integer operands fit the temporary product of [`js_product_remainder`].
@@ -268,11 +299,22 @@ pub fn inline_product_fits(left: Value, right: Value) -> bool {
 pub fn js_product_remainder(
     rt: &mut Rt, left: Value, right: Value, modulus: Value,
 ) -> Option<PyResult<Value>> {
-    let ty = int::js_object(left)?.ty();
+    let object = int::js_object(left)?;
+    let ty = object.ty();
     let (mut la, mut lb, mut lm) = ([0; 2], [0; 2], [0; 2]);
-    let (na, a) = int::limbs(&left, &mut la)?;
-    let (nb, b) = int::limbs(&right, &mut lb)?;
+    let (na, a) = object.limbs(&mut la)?;
+    let (nb, b) = if left == right { (na, a) } else { int::limbs(&right, &mut lb)? };
     let (_, m) = int::limbs(&modulus, &mut lm)?;
+    if let (Some(a), Some(b)) = (a.as_array::<4>(), b.as_array::<4>())
+        && let Some(c) = int::magnitude::radix_complement4(m)
+    {
+        let result = int::from_fill::<true>(rt, ty, na != nb, 4, |dest| {
+            dest.copy_from_slice(&int::magnitude::product_mod4(a, b, c));
+            4
+        });
+        black_box((left, right, modulus));
+        return Some(result);
+    }
     if m.is_empty() || a.len() + b.len() > int::MEDIUM_LIMBS {
         return None;
     }
@@ -303,19 +345,11 @@ fn magnitude_arithmetic<const TRUNCATE: bool>(
     rt: &mut Rt, out: int::Output, op: BinOp, (left, neg_a, a): (Value, bool, &[u64]),
     (right, neg_b, b): (Value, bool, &[u64]),
 ) -> PyResult<Value> {
-    use int::magnitude::{add, mul, order, quotient, remainder, sub, sub_from};
+    use int::magnitude::{mul, order, quotient, remainder, sub, sub_from};
 
     let ty = out.ty(rt);
     let result = match op {
-        BinOp::Add | BinOp::Sub => {
-            let neg_b = neg_b ^ (op == BinOp::Sub);
-            if neg_a == neg_b {
-                int::from_fill::<TRUNCATE>(rt, ty, neg_a, a.len().max(b.len()) + 1, |dest| add(a, b, dest))
-            } else {
-                let (big, small, neg) = if order(a, b).is_lt() { (b, a, neg_b) } else { (a, b, neg_a) };
-                int::from_fill::<TRUNCATE>(rt, ty, neg, big.len(), |dest| sub(big, small, dest))
-            }
-        }
+        BinOp::Add | BinOp::Sub => sum_words::<TRUNCATE>(rt, ty, neg_a, a, neg_b ^ (op == BinOp::Sub), b),
         BinOp::Mul => {
             let negative = neg_a != neg_b;
             let capacity = a.len() + b.len();
@@ -376,6 +410,21 @@ fn magnitude_arithmetic<const TRUNCATE: bool>(
     // These are the GC roots of the borrowed limbs across result allocation.
     black_box((left, right));
     result
+}
+
+/// Signed magnitude sum; the four-limb caller specializes the carry loops and
+/// allocation sizes without changing how cancellation packs into i128.
+#[inline(always)]
+fn sum_words<const JS: bool>(
+    rt: &mut Rt, ty: crate::Gc<crate::Type>, neg_a: bool, a: &[u64], neg_b: bool, b: &[u64],
+) -> PyResult<Value> {
+    use int::magnitude::{add, order, sub};
+    if neg_a == neg_b {
+        int::from_fill::<JS>(rt, ty, neg_a, a.len().max(b.len()) + 1, |dest| add(a, b, dest))
+    } else {
+        let (big, small, neg) = if order(a, b).is_lt() { (b, a, neg_b) } else { (a, b, neg_a) };
+        int::from_fill::<JS>(rt, ty, neg, big.len(), |dest| sub(big, small, dest))
+    }
 }
 
 /// `&`, `|` or `^` of exact ints whose digits are inline, on their two's complements (as

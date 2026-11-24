@@ -2812,7 +2812,7 @@ fn dict_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError>
     Ok(())
 }
 
-/// The JS collection's slots hold live entry indices or `u32::MAX` (no tombstones).
+/// Only `u32::MAX` ends a miss: other slots index live entries or deleted holes.
 fn table_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let args = crate::ir::ops::TableProbeArgs::decode(cx.ir, ins.ref2())
         .ok_or(AsmError::BadIr("bad TPROBE arguments"))?;

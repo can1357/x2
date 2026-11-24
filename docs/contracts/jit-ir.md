@@ -1749,7 +1749,13 @@ the table's published buffer version). Otherwise a recorded `get`/`has`/`set`/`d
 receiver as a rooted constant) whose table exists guards the receiver's `hdr.type`, its
 inline capacity (`hdr.aux`, where its trailing fields start), `ILOAD`s the table from
 `JsLeaf::TABLE_FIELD`, `UNBOX`es it to `obj` and guards its `hdr.type` to be the private table
-class (only the table allocation instantiates it). The `JS_TABLE_READ` (LOAD),
+class (only the table allocation instantiates it). A pristine native `size` getter
+loads the live count at its byte offset from this guarded table. Integer probes mix
+the signed numeric payload, and string probes use the already mixed cached string
+hash. Occupied slots may name dead entries: only `EMPTY` ends a miss. An insertion
+may reuse a hole only after proving there is no equal live key farther along the
+probe chain. At most three quarters of the slots may be occupied.
+The `JS_TABLE_READ` (LOAD),
 `JS_TABLE_STORE` (ALLOC RAISE STORE STORE_DICT), `JS_TABLE_DELETE` (STORE STORE_DICT) and
 `JS_TABLE_ITER` (ALLOC RAISE) rows then take `(th, leaf, table, key, value)` and only
 normalize the key and touch the table (`JsLeaf::run_on_table`): `UNBOUND` (before any

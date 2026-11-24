@@ -1,3 +1,6 @@
+import { disable, enable } from "py:gc";
+import { start, stop, _get_traces } from "py:_tracemalloc";
+
 function check(ok, message) { if (!ok) throw new Error(message); }
 function poison() { throw new Error('public iteration hook'); }
 const map = new Map();
@@ -18,6 +21,16 @@ function hotFirst(collection) {
 }
 const freshMap = new Map([[3, 0]]);
 const freshSet = new Set([5]);
+// Enable observation only after the site's ordinary loop has warmed. With no sweep,
+// tracemalloc must see at least one iterator and one result for every call.
+check(hotFirst(freshMap) === 540, "native first key");
+disable();
+start();
+const observedSum = hotFirst(freshMap);
+const allocations = _get_traces().length;
+stop();
+enable();
+check(observedSum === 540 && allocations >= 360, "allocation observer must see both objects");
 check(hotFirst(freshMap) === 540 && hotFirst(freshSet) === 900, "branded next");
 const original = protos[1].next;
 protos[1].next = function () { return { value: 11, done: false }; };
@@ -27,6 +40,39 @@ let wrongBrand = false;
 try { hotFirst(freshMap); } catch (e) { wrongBrand = e instanceof TypeError; }
 check(wrongBrand, "Set iterator next cannot advance a Map iterator");
 protos[1].next = original;
+const nextDesc = Object.getOwnPropertyDescriptor(protos[1], "next");
+let acquired = 0, escaped;
+Object.defineProperty(protos[1], "next", { configurable: true, get() {
+    acquired++;
+    escaped = this;
+    return original;
+} });
+check(hotFirst(freshMap) === 540 && acquired === 180 && original.call(escaped).done,
+    "a next accessor receives a real fresh iterator and it is stepped exactly once");
+Object.defineProperty(protos[1], "next", nextDesc);
+let producers = 0, valueReads = 0;
+freshMap.keys = function() {
+    producers++;
+    return { next() { return { get value() { valueReads++; return 13; } }; } };
+};
+check(hotFirst(freshMap) === 2340 && producers === 180 && valueReads === 180,
+    "an own producer and its iterator result getter run once per iteration");
+delete freshMap.keys;
+
+function matchFirstValue(collection, expected) {
+    let matches = 0;
+    for (let n = 0; n < 180; n++) if (collection.values().next().value === expected) matches++;
+    return matches;
+}
+const markerValue = {};
+freshMap.set(3, markerValue);
+check(matchFirstValue(freshMap, markerValue) === 180, "Map.values reads the value, not the key");
+freshMap.delete(3);
+check(matchFirstValue(freshMap, undefined) === 180, "a fresh exhausted iterator has an own undefined value");
+freshMap.set(3, undefined);
+check(matchFirstValue(freshMap, undefined) === 180 && matchFirstValue(freshSet, 5) === 180,
+    "present undefined and Set.values");
+
 for (let i = 0; i < iterators.length; ++i) {
     const it = iterators[i], proto = protos[i];
     check(Object.getPrototypeOf(proto) === Iterator.prototype, "iterator parent");

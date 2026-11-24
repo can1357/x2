@@ -54,6 +54,12 @@ function productRemainders() {
         const y = m + 11n;
         const r = x * y % m;
         if (r !== (i % 2 ? m - 77n : 77n - m)) throw new Error("bad product remainder");
+        // Same-width addition/subtraction can either carry or cancel down to i128.
+        const sum = x + y, diff = y - x;
+        if (sum !== (i % 2 ? (m << 1n) + 4n : 18n) ||
+            diff !== (i % 2 ? 18n : (m << 1n) + 4n)) throw new Error("bad signed sum");
+        const scale = -(1n << 63n);
+        if (x * scale !== -(x << 63n) || scale * y !== -(y << 63n)) throw new Error("bad scaled magnitude");
     }
     for (let i = 0; i <= 500; ++i) {
         const x = (1n << 180n) - 1n;

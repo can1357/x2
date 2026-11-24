@@ -15,7 +15,7 @@ use super::{Abort, Insn, RecResult, Recorder, as_float, guard_target, helpers, r
 use crate::helpers::natives;
 use crate::ir::ops::{FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, XLOAD_READONLY, conv_mode};
 use crate::ir::{Field, IrOp, IrRef, IrType};
-use crate::record::{access, join, js};
+use crate::record::{access, iter_first, join, js};
 
 /// Try an exact native leaf with the interpreter's effective positional call window.
 pub(super) fn record(
@@ -89,6 +89,9 @@ pub(super) fn record(
         NativeEntry::Bound { def, .. } | NativeEntry::Unbound { def, .. } => def,
     };
     guard_target(rec, callee_slot, callee, def)?;
+    if positional_next {
+        iter_first::observe_step(rec, insn, receiver, callee, def);
+    }
     let result = if leaf == JsLeaf::ReflectGet {
         let Some(result) = crate::record::js::reflect_get(rec, args.start, args.start + 1)? else { return Ok(false); };
         result
@@ -114,7 +117,7 @@ pub(super) fn record(
         } else if leaf == JsLeaf::ArrayPop {
             helpers::call(rec, natives::JS_ARRAY_POP, &[this])?
         } else if on_receiver {
-            on_table(rec, leaf, (recv_slot, receiver), this, selector, args)?
+            on_table(rec, insn, leaf, (recv_slot, receiver), this, selector, args)?
         } else {
             let can_count = leaf == JsLeaf::StringSplit && args.len() <= 1;
             let [a0, a1] = operands(rec, args)?;
@@ -141,6 +144,7 @@ pub(super) fn record(
 /// receiver `this`; the caller guards the other results' `UNBOUND` (a declined key).
 fn on_table(
     rec: &mut Recorder,
+    insn: &Insn,
     leaf: JsLeaf,
     receiver: (Option<usize>, Value),
     this: IrRef,
@@ -162,6 +166,9 @@ fn on_table(
         _ => return Err(Abort("collection leaf without a table call")),
     };
     let table = access::js_table(rec, leaf, receiver)?;
+    if matches!(leaf, MapKeys | MapValues | SetKeys) {
+        iter_first::producer(rec, insn, table, leaf == MapValues);
+    }
     let [a0, a1] = operands(rec, args)?;
     let result = helpers::call(rec, id, &[selector, table, a0, a1])?;
     if !matches!(leaf, MapSet | SetAdd) {

@@ -187,6 +187,17 @@ function evict(n, m) {
 }
 const lru = new Map([[1, 1], [2, 2], [3, 3]]);
 check(evict(100, lru) === 100 && [...lru.keys()].join() === "1097,1098,1099", "Map iterator leaves");
+// Neither the iterator nor its result can be dropped when it also feeds another read.
+function keepIterator(m) {
+    let sum = 0;
+    for (let i = 0; i < 100; i++) {
+        const it = m.keys();
+        const result = it.next();
+        if (!result.done) sum += result.value + it.next().value;
+    }
+    return sum;
+}
+check(keepIterator(lru) === (1097 + 1098) * 100, "retained iterator and result");
 const mapIteratorProto = Object.getPrototypeOf(lru.keys());
 const originalNext = mapIteratorProto.next;
 let nextCalls = 0;

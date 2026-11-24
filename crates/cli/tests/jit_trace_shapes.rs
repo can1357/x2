@@ -139,6 +139,7 @@ fn javascript_native_leaves_trace() {
         "js_table_read",
         "js_table_store",
         "js_table_delete",
+        "js_table_first",
         "js_table_iter",
         "js_table_iter_next",
     ] {

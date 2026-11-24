@@ -15,6 +15,7 @@ pub fn order(a: &[u64], b: &[u64]) -> Ordering {
 }
 
 /// Adds two magnitudes into caller-provided scratch of more limbs than either.
+#[inline]
 pub fn add(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
     let (low, high) = out.split_at_mut(b.len());
@@ -33,6 +34,7 @@ pub fn add(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
 
 /// Subtracts normalized `b` from `a` (which must be at least as large, so no longer) into
 /// the first `a.len()` limbs of `out`.
+#[inline]
 pub fn sub(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let (low, high) = out[..a.len()].split_at_mut(b.len());
     let mut borrow = false;
@@ -548,6 +550,53 @@ fn quotient_is_one(a: &[u64], b: &[u64]) -> bool {
     }
 }
 
+/// The single-word complement `c` of a four-word divisor `2^256 - c`.
+#[inline]
+pub(crate) fn radix_complement4(b: &[u64]) -> Option<u64> {
+    match b {
+        &[lo, u64::MAX, u64::MAX, u64::MAX] if lo != 0 => Some(lo.wrapping_neg()),
+        _ => None,
+    }
+}
+
+/// Finish a reduction modulo `2^256 - c`: the remaining high word has weight `c`.
+#[inline]
+fn fold4(r: &[u64; 4], carry: u64, c: u64) -> [u64; 4] {
+    let extra = u128::from(carry) * u128::from(c);
+    let (lo, c0) = r[0].overflowing_add(extra as u64);
+    let (hi, c1) = r[1].carrying_add((extra >> 64) as u64, c0);
+    let (mid, c2) = r[2].overflowing_add(u64::from(c1));
+    let (top, wrap) = r[3].overflowing_add(u64::from(c2));
+    if wrap {
+        // The wrapped value is strictly below c * 2^64, so +c fits in two words.
+        let value = (u128::from(hi) << 64 | u128::from(lo)) + u128::from(c);
+        [value as u64, (value >> 64) as u64, 0, 0]
+    } else if lo >= c.wrapping_neg() && hi & mid & top == u64::MAX {
+        [lo.wrapping_add(c), 0, 0, 0]
+    } else {
+        [lo, hi, mid, top]
+    }
+}
+
+#[inline]
+fn double_width_mod4(blocks: &[u64; 8], c: u64) -> [u64; 4] {
+    let mut carry = 0;
+    let mut r = [0; 4];
+    for i in 0..4 {
+        (r[i], carry) = blocks[4 + i].carrying_mul_add(c, blocks[i], carry);
+    }
+    fold4(&r, carry, c)
+}
+
+/// Keep both the four-word product window and its reduction fixed width, even
+/// when the normalized product has only seven words.
+#[inline]
+pub(crate) fn product_mod4(a: &[u64; 4], b: &[u64; 4], c: u64) -> [u64; 4] {
+    let mut product = [0; 8];
+    product_block::<4, false>(a, b, &mut product);
+    double_width_mod4(&product, c)
+}
+
 /// Unsigned remainder of two inline magnitudes (`a > b > 0`) into divisor-width storage.
 pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if let &[word] = b {
@@ -561,37 +610,16 @@ pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if quotient_is_one(a, b) {
         return sub(a, b, out);
     }
-    // The common double-width field product. Fixed-size slices keep the entire
-    // multiply-add window in registers; no prime or coefficient is hard-coded.
-    if let [low, u64::MAX, u64::MAX, u64::MAX] = *b
-        && low != 0 && a.len() == 8
-    {
-        let blocks = a.as_array::<8>().expect("eight-word product");
-        let c = low.wrapping_neg();
-        let mut carry = 0;
-        let mut r = [0; 4];
-        for i in 0..4 {
-            (r[i], carry) = blocks[4 + i].carrying_mul_add(c, blocks[i], carry);
+    if let Some(c) = radix_complement4(b) {
+        // A scalar times a field element frequently leaves just one high word.
+        let fixed = match a {
+            &[lo, hi, mid, top, carry] => Some(fold4(&[lo, hi, mid, top], carry, c)),
+            _ => a.as_array::<8>().map(|blocks| double_width_mod4(blocks, c)),
+        };
+        if let Some(words) = fixed {
+            out[..4].copy_from_slice(&words);
+            return 4;
         }
-        // Fold the remaining high word. If this addition itself wraps at 2^256,
-        // the wrapped value is below c², so its final +c fits in two words.
-        let extra = u128::from(carry) * u128::from(c);
-        let (lo, c0) = r[0].overflowing_add(extra as u64);
-        let (hi, c1) = r[1].carrying_add((extra >> 64) as u64, c0);
-        let (mid, c2) = r[2].overflowing_add(u64::from(c1));
-        let (top, wrap) = r[3].overflowing_add(u64::from(c2));
-        if wrap {
-            let value = (u128::from(hi) << 64 | u128::from(lo)) + u128::from(c);
-            out[0] = value as u64;
-            out[1] = (value >> 64) as u64;
-            return 2;
-        }
-        if lo >= low && hi & mid & top == u64::MAX {
-            out[0] = lo - low;
-            return 1;
-        }
-        out[..4].copy_from_slice(&[lo, hi, mid, top]);
-        return 4;
     }
     if let Some(len) = reduce_near_radix(|| a.iter().copied(), b.iter().copied(), out) {
         return len;
@@ -794,14 +822,30 @@ mod tests {
                     let mut out = vec![0; k];
                     let n = reduce_near_radix(|| a.iter().copied(), modulus.iter().copied(), &mut out).unwrap();
                     assert_eq!(big_from_limbs(&out[..n]), big_from_limbs(&a) % &m);
-                    if k == 4 && len == 8 {
-                        // Run the fixed-width kernel as well, including a high carry folding twice.
+                    if k == 4 && matches!(len, 5 | 8) {
+                        // Exercise both fixed-width folds, including a wrap and re-fold.
                         for top in [1, 1 << 63, u64::MAX] {
-                            a[7] = top;
+                            a[len - 1] = top;
                             let n = remainder(&a, &modulus, &mut out);
                             assert_eq!(big_from_limbs(&out[..n]), big_from_limbs(&a) % &m);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_field_products_reduce_before_normalization() {
+        let max = u64::MAX;
+        for c in [1_u64, 1 << 40, max] {
+            let m = [c.wrapping_neg(), max, max, max];
+            let values = [[0, 0, 0, 1], [max; 4], m, [m[0] - 1, max, max, max]];
+            for a in &values {
+                for b in &values {
+                    // Includes seven-word products, zero residues, and a result of one.
+                    let want = big_from_limbs(a) * big_from_limbs(b) % big_from_limbs(&m);
+                    assert_eq!(big_from_limbs(&product_mod4(a, b, c)), want);
                 }
             }
         }

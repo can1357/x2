@@ -783,6 +783,9 @@ pub(super) fn trace_iterator_plan(rt: &Rt, this: Value) -> Option<(Gc<Type>, Pic
 /// [`trace_iterator_entry`] returns.
 pub(super) const TRACE_ENTRY_LAYOUT: [i64; 4] = table::TRACE_ENTRY_LAYOUT;
 
+/// The live count of a guarded private table, as a byte offset from its GC header.
+pub(super) const TABLE_LIVE_OFFSET: i64 = Table::LIVE_OFFSET;
+
 /// One step of the iterator `this` yielding `pick` (a [`Pick`] as `i64`): the address of the entry it passes, or 0,
 /// with nothing changed, when the step needs the interpreter (another pick, the end, a hole,
 /// a table that moved its entries). The entry is valid until the table next changes.
@@ -850,13 +853,16 @@ pub(super) unsafe fn guarded_delete(rt: &mut Rt, storage: Value, key: Value) -> 
     Some(unsafe { guarded(&storage) }.delete(rt, storage, key))
 }
 
-/// The entry count of a guarded table.
+
+/// The first key or value of a guarded table, as a fresh iterator's `next().value`.
 ///
 /// # Safety
 /// As [`guarded`].
-pub(super) unsafe fn guarded_size(storage: Value) -> Value {
-    // SAFETY: caller contract.
-    int_value(unsafe { guarded(&storage) }.len() as i64)
+pub(super) unsafe fn guarded_first(storage: Value, values: bool) -> Value {
+    // SAFETY: caller contract. The head is the first live entry, or the end.
+    let table = unsafe { guarded(&storage) };
+    table.pair_step(&mut table.start())
+        .map_or(Value::UNDEFINED, |(key, value)| if values { value } else { key })
 }
 
 /// A fresh iterator over the table `storage` (of a trace's guarded receiver) of a `Map`

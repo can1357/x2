@@ -15,7 +15,8 @@ unsafe impl NativeObject for GrowingBuffer {
         self.0.borrow().capacity()
     }
 }
-struct Other;
+#[repr(align(64))]
+struct Other(u64);
 // SAFETY: no references, owned buffers, or destructor effects.
 unsafe impl NativeObject for Other {}
 
@@ -35,6 +36,8 @@ fn external_growth_and_shrinkage_are_reported_without_allocating_or_collecting()
     let result = native::alloc(&mut runtime, ty, GrowingBuffer(RefCell::new(Vec::new())));
     let owner = runtime.ok(result);
     let payload = native::get::<GrowingBuffer>(&owner).expect("native buffer");
+    // SAFETY: owner was allocated above with an initialized GrowingBuffer.
+    assert!(core::ptr::eq(payload, unsafe { native::get_unchecked::<GrowingBuffer>(&owner) }));
     let baseline = runtime.heap().stats();
 
     payload.0.borrow_mut().resize(128 * 1024, 0);
@@ -81,4 +84,11 @@ fn external_growth_and_shrinkage_are_reported_without_allocating_or_collecting()
         runtime.heap().stats().objects_allocated,
         baseline.objects_allocated
     );
+
+    let result = native::alloc(&mut runtime, ty, Other(123));
+    let aligned = runtime.ok(result);
+    // SAFETY: the allocation above stored an initialized Other with its required alignment.
+    let payload = unsafe { native::get_unchecked::<Other>(&aligned) };
+    assert!(core::ptr::eq(payload, native::get::<Other>(&aligned).unwrap()));
+    assert_eq!(payload.0, 123);
 }

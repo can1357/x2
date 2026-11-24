@@ -23,7 +23,7 @@ super::js_helpers!(natives;
         IrType::FLT, Effects::PURE),
     /// Exact array pop, including an empty array's `undefined` result.
     JS_ARRAY_POP => ("js_array_pop", pop, &[TH, VL], IrType::VAL, Effects::STORE.with(Effects::STORE_LIST)),
-    /// Map.get/has, Set.has and the size getters on a receiver table the trace guarded,
+    /// Map.get/has and Set.has on a receiver table the trace guarded,
     /// probing the private SameValueZero table without callbacks.
     JS_TABLE_READ => ("js_table_read", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, Effects::LOAD),
     /// Decode a rooted one-byte str into an exact Latin-1 str. Invalid input returns
@@ -40,6 +40,8 @@ super::js_helpers!(natives;
         Effects::STORE.with(Effects::STORE_DICT)),
     /// Map/Set keys, values and entries: a fresh iterator over a guarded receiver table.
     JS_TABLE_ITER => ("js_table_iter", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
+    /// First key/value of a guarded table, or `undefined` on an empty table.
+    JS_TABLE_FIRST => ("js_table_first", table_first, &[VL, ArgKind::I64], IrType::VAL, Effects::LOAD),
     /// `next()` of a Map/Set iterator whose exact class the trace guarded.
     JS_TABLE_ITER_NEXT => ("js_table_iter_next", table_iter_next, &[TH, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_DICT)),
@@ -157,6 +159,15 @@ unsafe extern "C" fn table_leaf(th: *mut Thread, leaf: JsLeaf, storage: Value, k
     let rt = unsafe { runtime(th) };
     // SAFETY: caller contract.
     to_abi(unsafe { leaf.run_on_table(rt, storage, key, value) })
+}
+
+/// [`JS_TABLE_FIRST`].
+///
+/// # Safety
+/// The trace guarded the table's private class and the elided iterator operations.
+unsafe extern "C" fn table_first(storage: Value, values: i64) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { JsLeaf::first_table_item(storage, values != 0) }.to_bits()
 }
 
 /// [`JS_TABLE_ITER_ENTRY`].

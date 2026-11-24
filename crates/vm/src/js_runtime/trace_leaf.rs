@@ -397,6 +397,9 @@ impl JsLeaf {
     /// The trailing field of an exact `Map`/`Set` that holds its table.
     pub const TABLE_FIELD: u32 = collections::STORAGE;
 
+    /// Byte offset of the live count in the guarded table (a usize bounded by `u32::MAX`).
+    pub const TABLE_LIVE_OFFSET: i64 = collections::TABLE_LIVE_OFFSET;
+
     /// For a collection leaf on `receiver`, the classes a trace guards so that the leaf runs
     /// on the receiver's table directly ([`Self::run_on_table`]): the receiver's exact class
     /// and the private class of the table in its [`Self::TABLE_FIELD`]. `None` for another
@@ -438,7 +441,6 @@ impl JsLeaf {
             }
             MapDelete | SetDelete => unsafe { collections::guarded_delete(rt, storage, key) }
                 .map_or(Value::UNBOUND, Value::from_bool),
-            MapSize | SetSize => unsafe { collections::guarded_size(storage) },
             MapKeys | SetKeys => return collections::trace_iterator(rt, storage, self.map(), Pick::Keys),
             MapValues => return collections::trace_iterator(rt, storage, true, Pick::Values),
             MapEntries | SetEntries => {
@@ -446,6 +448,17 @@ impl JsLeaf {
             }
             _ => unreachable!("collection JS leaf"),
         })
+    }
+
+    /// The first key or value, or `undefined` for an empty table. Neither the iterator
+    /// nor its result object is allocated.
+    ///
+    /// # Safety
+    /// As [`Self::run_on_table`]. The trace must also prove that the public iterator
+    /// method and its `next` are the original builtins and the allocations unobserved.
+    pub unsafe fn first_table_item(storage: Value, values: bool) -> Value {
+        // SAFETY: caller contract.
+        unsafe { collections::guarded_first(storage, values) }
     }
 
     /// The exact class of `receiver` when it is a `Map`/`Set` iterator, which a trace guards

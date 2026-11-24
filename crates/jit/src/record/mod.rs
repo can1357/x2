@@ -46,6 +46,7 @@ mod generic;
 pub(crate) mod header;
 mod inherit;
 pub(crate) mod iter;
+mod iter_first;
 mod join;
 mod js;
 mod map_sum;
@@ -792,6 +793,8 @@ pub struct Recorder {
     stored: bool,
     /// A guarded string producer whose only consumer may be builtin `len`.
     split_count: Option<split_count::Candidate>,
+    /// An unescaped JS Map/Set iterator followed by its branded `next` and `.value`.
+    iter_first: Option<iter_first::Candidate>,
     /// A guarded `str.lower`/`upper`/`casefold` (or JS `toLowerCase`/`toUpperCase`) whose
     /// only consumer may be an equality ([`case_eq`]).
     case_eq: Option<case_eq::Candidate>,
@@ -1039,6 +1042,7 @@ impl Recorder {
             stored: false,
             inner_group: None,
             split_count: None,
+            iter_first: None,
             case_eq: None,
             slice_use: None,
             product_mod: None,
@@ -4042,6 +4046,7 @@ impl Recorder {
     /// interpreter did), whose boundary guards are recorded at the handler.
     fn raised(&mut self, insn: Insn) -> RecResult<()> {
         self.split_count = None; // Unwinding breaks the straight-line producer/consumer group.
+        self.iter_first = None;
         self.product_mod = None;
         self.case_eq = None;
         self.slice_use = None;

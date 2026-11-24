@@ -2772,24 +2772,20 @@ pub(super) fn js_collection_probe(
 
     let key = rec.get(key_slot)?;
     let boxed = rec.boxed(key)?;
-    let raw = if key_now.is_int() {
-        let bits = widen(rec, key)?;
-        let mask = ki64(rec, Value::PAYLOAD_MASK as i64)?;
-        let payload = rec.emit(IrOp::BAND, IrType::I64, bits.0, mask.0)?;
-        let tag = ki64(rec, Value::TAGGED_MIN as i64)?;
-        rec.emit(IrOp::BOR, IrType::I64, payload.0, tag.0)?
+    let hash = if key_now.is_int() {
+        let raw = widen(rec, key)?;
+        let (multiplier, shift) = probe.hash_mix;
+        let multiplier = ki64(rec, multiplier)?;
+        let shift = ki64(rec, shift)?;
+        let mixed = rec.emit(IrOp::MUL, IrType::I64, raw.0, multiplier.0)?;
+        let high = rec.emit(IrOp::BSHR, IrType::I64, mixed.0, shift.0)?;
+        rec.emit(IrOp::BXOR, IrType::I64, mixed.0, high.0)?
     } else {
         let hash = rec.emit(IrOp::FLOAD, IrType::I64, key.0, Field::StrHash as u16)?;
         let uncached = ki64(rec, -1)?;
         rec.guard(IrOp::NE, hash, uncached)?;
         hash
     };
-    let (multiplier, shift) = probe.hash_mix;
-    let multiplier = ki64(rec, multiplier)?;
-    let shift = ki64(rec, shift)?;
-    let mixed = rec.emit(IrOp::MUL, IrType::I64, raw.0, multiplier.0)?;
-    let high = rec.emit(IrOp::BSHR, IrType::I64, mixed.0, shift.0)?;
-    let hash = rec.emit(IrOp::BXOR, IrType::I64, mixed.0, high.0)?;
 
     let layout = k32(rec, layout.bits())?;
     let args = rec.emit(IrOp::CARG, IrType::NIL, slots.0, boxed.0)?;
@@ -2830,6 +2826,14 @@ pub(super) fn js_collection_probe(
         rec.emit(IrOp::OBAR, IrType::NIL, storage.0, 0)?;
     }
     Ok(Some(object))
+}
+
+/// `size` of an exact Map/Set's guarded table. Entry indices are u32, so its
+/// live count fits an immediate and needs no integer range guard or boxing call.
+pub(super) fn js_table_len(rec: &mut Recorder, table: IrRef) -> RecResult<IrRef> {
+    let header = rec.emit(IrOp::FREF, IrType::PTR, table.0, Field::HdrType as u16)?;
+    let count = js_probe_load(rec, header, JsLeaf::TABLE_LIVE_OFFSET, IrType::I64)?;
+    rec.emit(IrOp::CONV, IrType::INT, count.0, conv_mode(IrType::I64, IrType::INT))
 }
 
 fn js_probe_load(rec: &mut Recorder, ptr: IrRef, offset: i64, ty: IrType) -> RecResult<IrRef> {

@@ -103,6 +103,17 @@ impl BigInt {
         })
     }
 
+    /// Digits of a known heap integer, borrowing a magnitude directly or
+    /// expanding its i128 into the caller's two scratch words.
+    #[inline]
+    pub(crate) fn limbs<'a>(&'a self, scratch: &'a mut [u64; 2]) -> Option<(bool, &'a [u64])> {
+        if let Some(n) = self.inline() {
+            Some(small_limbs(n, scratch))
+        } else {
+            self.magnitude()
+        }
+    }
+
     pub(crate) const fn magnitude(&self) -> Option<(bool, &[u64])> {
         let aux = self.header.aux();
         let len = (aux & !NEGATIVE) as usize;
@@ -453,19 +464,19 @@ pub(crate) const MEDIUM_LIMBS: usize = 16;
 /// borrowed from its object. `None` for wide ints and non-integers.
 #[inline(always)]
 pub(crate) fn limbs<'a>(value: &'a Value, scratch: &'a mut [u64; 2]) -> Option<(bool, &'a [u64])> {
-    let small = if value.is_int_or_bool() {
-        i128::from(value.as_int())
+    if value.is_int_or_bool() {
+        Some(small_limbs(i128::from(value.as_int()), scratch))
     } else {
-        let object = storage(value)?;
-        match object.inline() {
-            Some(small) => small,
-            None => return object.magnitude(),
-        }
-    };
+        storage(value)?.limbs(scratch)
+    }
+}
+
+#[inline]
+fn small_limbs(small: i128, scratch: &mut [u64; 2]) -> (bool, &[u64]) {
     let magnitude = small.unsigned_abs();
     *scratch = [magnitude as u64, (magnitude >> 64) as u64];
     let len = magnitude.bit_width().div_ceil(64) as usize;
-    Some((small < 0, &scratch[..len]))
+    (small < 0, &scratch[..len])
 }
 
 /// The magnitude's length in bits, without building a `num_bigint` temporary.
@@ -525,6 +536,12 @@ fn allocate_magnitude(rt: &mut Rt, ty: Gc<Type>, capacity: usize) -> PyResult<Gc
     if crate::instance::trailing_fields(ty.layout()) == 0 && !ty.has_flags(TypeFlags::HAS_FINALIZER) {
         return plain_digits(rt, ty, size);
     }
+    allocate_subclass_digits(rt, ty, size)
+}
+
+// Keep the runtime-layout allocator out of the fixed-size primitive grant paths.
+#[cold]
+fn allocate_subclass_digits(rt: &mut Rt, ty: Gc<Type>, size: usize) -> PyResult<Gc<BigInt>> {
     // SAFETY: the inline forms (`aux` 0 or a limb count) own nothing outside the heap, and
     // an object never becomes wide in place.
     unsafe { rt.alloc_unreleased::<BigInt>(ty, size) }
@@ -561,10 +578,25 @@ fn allocate_limbs(rt: &mut Rt, ty: Gc<Type>, negative: bool, words: &[u64]) -> P
 pub(crate) fn inline_product(rt: &mut Rt, ty: Gc<Type>, negative: bool, a: &[u64], b: &[u64]) -> PyResult<Value> {
     let capacity = a.len() + b.len();
     debug_assert!((4..=MEDIUM_LIMBS).contains(&capacity) && !a.is_empty() && !b.is_empty());
+    product_result(rt, ty, negative, capacity, |dest| { magnitude::mul(a, b, dest); })
+}
+
+/// Nonzero word times a normalized four-limb magnitude: the result has four
+/// or five limbs. Both the size class and the multiply width are constant.
+pub(crate) fn scaled_four_words(
+    rt: &mut Rt, ty: Gc<Type>, negative: bool, a: &[u64; 4], word: u64,
+) -> PyResult<Value> {
+    debug_assert_ne!(word, 0);
+    product_result(rt, ty, negative, 5, |dest| { magnitude::mul_word(a, word, dest); })
+}
+
+#[inline(always)]
+fn product_result(rt: &mut Rt, ty: Gc<Type>, negative: bool, capacity: usize,
+    fill: impl FnOnce(&mut [u64])) -> PyResult<Value> {
     let object = allocate_magnitude(rt, ty, capacity)?;
     // SAFETY: freshly allocated with this capacity; the kernel cannot collect.
     let dest = unsafe { tail(object, capacity) };
-    magnitude::mul(a, b, dest);
+    fill(dest);
     let len = capacity - usize::from(dest[capacity - 1] == 0);
     set_magnitude(object, negative, len);
     Ok(object.value(rt))
@@ -600,15 +632,20 @@ pub(crate) fn from_fill<const JS: bool>(
     let boxed = if JS { object.value(rt) } else { Value::heap(Kind::BigInt, object.as_ptr()) };
     // SAFETY: just allocated with `capacity` limbs; `words` dies before the next allocation.
     let words = unsafe { tail(object, capacity) };
-    let len = fill(words);
-    let len = words[..len]
-        .iter()
-        .rposition(|&digit| digit != 0)
-        .map_or(0, |i| i + 1);
+    let mut len = fill(words);
+    // Arithmetic kernels usually return an already normalized result. Read
+    // the low i128 words only for a result that can actually use them.
+    while len > 0 && words[len - 1] == 0 {
+        len -= 1;
+    }
+    if len > 2 {
+        set_magnitude(object, negative, len);
+        return Ok(boxed);
+    }
     // `fill` may leave stale limbs past the length it returns.
     let low = if len > 0 { words[0] } else { 0 };
     let high = if len > 1 { words[1] } else { 0 };
-    if len > 2 || (high >> 63 != 0 && !(negative && high == 1 << 63 && low == 0)) {
+    if high >> 63 != 0 && !(negative && high == 1 << 63 && low == 0) {
         set_magnitude(object, negative, len);
         return Ok(boxed);
     }

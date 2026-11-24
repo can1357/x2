@@ -18,7 +18,9 @@ fn collection_callbacks_keep_the_live_cursor_in_every_tier() {
         assert!(stdout.lines().any(|line| line == "collection cursor ok"), "{flags:?}: {stdout}");
         if flags.contains(&"--jit-dump=ir") {
             assert!(stdout.contains(":collectionForEachStep"), "no traced collection cursor step\n{stdout}");
-            assert!(stdout.contains("call:js_table_iter_next"), "no traced public iterator step\n{stdout}");
+            assert!(stdout.split("[jit] ir").any(|trace|
+                trace.contains("call:js_table_first") && !trace.contains("call:js_table_iter")
+            ), "no trace reads the first item without allocating an iterator or result\n{stdout}");
         }
     }
 }

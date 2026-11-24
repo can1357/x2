@@ -16,8 +16,8 @@
 //! that query reuses the slot; deleting it leaves the slot ready for reinsertion. A head
 //! position bounds the leading holes an LRU eviction leaves, so a fresh iterator starts at the
 //! first live entry, and compaction keeps the entry and index allocations of a table that
-//! deletes as fast as it appends. At most one slot still points to a deleted entry. An
-//! append can reuse that slot rather than closing and reopening the same probe chain.
+//! deletes as fast as it appends. A deletion at the end of a probe chain clears its bucket;
+//! an interior deletion leaves a reusable indexed hole instead of shifting the chain.
 
 use std::cell::{Cell, RefCell};
 use std::mem::{offset_of, size_of};
@@ -63,11 +63,8 @@ impl Key {
     /// (whose conversion may overflow).
     #[inline]
     pub(super) fn fast(rt: &Rt, value: Value) -> Option<Self> {
-        // The commonest key needs no normalization and hashes by its bits.
-        if value.is_int() {
-            return Some(Self::mix(value, value.to_bits()));
-        }
-        Some(Self::hashed(rt, Self::normalize_fast(value)?))
+        let normalized = if value.is_int() { value } else { Self::normalize_fast(value)? };
+        Some(Self::hashed(rt, normalized))
     }
 
     pub(super) fn normalize_fast(value: Value) -> Option<Value> {
@@ -82,11 +79,19 @@ impl Key {
     }
 
     /// A normalized key with its hash.
+    #[inline]
     fn hashed(rt: &Rt, value: Value) -> Self {
-        let raw = if let Some(text) = Gc::<Str>::exact(value) {
-            string::hash(rt, text) as u64
-        } else if let Some(integer) = bigint::integer(value) {
-            int::hash(integer) as u64
+        if value.is_int() {
+            return Self::mix(value, value.as_int() as u64);
+        }
+        if let Some(text) = Gc::<Str>::exact(value) {
+            // The runtime's salted content hash is already distributed.
+            return Self { value, hash: string::hash(rt, text) as u64 };
+        }
+        let raw = if let Some(integer) = bigint::integer(value) {
+            // Keep small n and n BigInt in different hash domains: they cannot
+            // be SameValueZero, even when their integer payloads coincide.
+            int::hash(integer) as u64 ^ Value::TAGGED_MIN
         } else {
             value.to_bits()
         };
@@ -265,7 +270,7 @@ struct Hint {
     bits: u64,
     epoch: u64,
     slot: usize,
-    /// `EMPTY` means a known vacancy at the indexed hole.
+    /// `EMPTY` means a known vacancy: an empty bucket or a retained indexed hole.
     pos: u32,
 }
 
@@ -281,10 +286,10 @@ pub(super) struct Table {
     /// Entries in insertion order, deleted ones as holes.
     entries: RefCell<Vec<Entry>>,
     /// Linear-probing index of entry positions. A power of two, with at most half its slots
-    /// live plus one indexed hole, or empty.
+    /// live. At most three quarters are occupied (live plus holes).
     slots: RefCell<Vec<u32>>,
-    /// One-based slot of the last deletion, or zero. Its entry holds no key or value.
-    hole: Cell<usize>,
+    /// Buckets still pointing to deleted entries. They never terminate a probe.
+    indexed_holes: Cell<usize>,
     /// Built when a cursor first encounters a hole, then discarded by compaction.
     live_index: RefCell<Option<LiveIndex>>,
     live: Cell<usize>,
@@ -369,15 +374,22 @@ impl Table {
         }
     }
 
+    /// Fixed offset of the native-sized live count in the private table object.
+    pub(super) const LIVE_OFFSET: i64 = {
+        assert!(align_of::<Self>() <= align_of::<native::Native>());
+        assert!(size_of::<usize>() == size_of::<i64>());
+        (size_of::<native::Native>() + offset_of!(Self, live)) as i64
+    };
+
     /// Number of live entries.
     pub(super) fn len(&self) -> usize {
         self.live.get()
     }
 
-    /// The index slot and entry position of `key`, or a known vacant slot (zero for an
-    /// unallocated table). A hole terminates a probe only for the query last deleted there.
+    /// The slot and entry position of `key`, or an insertion slot. Only insertion
+    /// remembers a reusable hole; unless the epoch-valid hint already proves a vacancy, it probes to EMPTY to rule out duplicates.
     #[inline]
-    fn probe(&self, rt: &Rt, key: Key) -> Result<(usize, usize, &Entry), usize> {
+    fn probe<const INSERT: bool>(&self, rt: &Rt, key: Key) -> Result<(usize, usize, &Entry), usize> {
         // SAFETY: Table is thread-confined. No caller holds a mutable borrow of either
         // buffer on entry, and comparison neither allocates nor reenters the runtime.
         // Callers consume the entry before mutating either buffer; only its value Cell
@@ -396,15 +408,19 @@ impl Table {
         }
         let mask = slots.len().checked_sub(1).ok_or(0_usize)?;
         let mut slot = home(key.hash, mask);
+        let mut vacancy = None;
         loop {
-            // SAFETY: the power-of-two mask bounds each slot. Every occupied slot
-            // holds an entry position (possibly the one indexed hole).
+            // SAFETY: the power-of-two mask bounds each slot and every occupied
+            // slot holds an entry position, including indexed holes.
             let pos = unsafe { *slots.get_unchecked(slot) };
             if pos == EMPTY {
-                return Err(slot);
+                return Err(vacancy.unwrap_or(slot));
             }
             let entry = unsafe { entries.get_unchecked(pos as usize) };
-            // The indexed hole's UNBOUND key cannot equal a guest key.
+            if INSERT && !entry.is_live() && vacancy.is_none() {
+                vacancy = Some(slot);
+            }
+            // An indexed hole's UNBOUND key cannot equal a guest key.
             if entry.hash == key.hash && same_key(entry.key, key.value) {
                 self.remember(rt, key.value, slot, pos);
                 return Ok((slot, pos as usize, entry));
@@ -421,7 +437,7 @@ impl Table {
 
     #[inline]
     fn find(&self, rt: &Rt, key: Key) -> Option<(usize, usize, &Entry)> {
-        self.probe(rt, key).ok()
+        self.probe::<false>(rt, key).ok()
     }
 
     #[inline]
@@ -477,7 +493,7 @@ impl Table {
 
     /// Sets `key` to `value`, keeping the position (and original key) of an existing entry.
     pub(super) fn set(&self, rt: &mut Rt, owner: Value, key: Key, value: Value) -> PyResult<()> {
-        match self.probe(rt, key) {
+        match self.probe::<true>(rt, key) {
             Ok((_, _, entry)) => {
                 Self::replace(rt, owner, entry, value);
                 Ok(())
@@ -513,24 +529,20 @@ impl Table {
             return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
         };
         let mut slots = self.slots.borrow_mut();
-        let reindex = live * 2 > slots.len();
+        let holes = self.indexed_holes.get();
+        let reuse = holes != 0 && slots[slot] != EMPTY;
+        let reindex = live * 2 > slots.len()
+            || (!reuse && live + holes > slots.len() - slots.len() / 4);
         if reindex {
             Self::reindex(&mut slots, &entries, live);
-            self.hole.set(0);
+            self.indexed_holes.set(0);
             let mask = slots.len() - 1;
             slot = home(key.hash, mask);
             while slots[slot] != EMPTY {
                 slot = (slot + 1) & mask;
             }
-        } else if let Some(hole) = self.hole.get().checked_sub(1) {
-            // `slot` is the hole itself on a repeated query, else the first EMPTY.
-            // Reuse the hole only if it lies on that (possibly wrapping) probe path.
-            let mask = slots.len() - 1;
-            let start = home(key.hash, mask);
-            if (hole.wrapping_sub(start) & mask) <= (slot.wrapping_sub(start) & mask) {
-                slot = hole;
-                self.hole.set(0);
-            }
+        } else if reuse {
+            self.indexed_holes.set(holes - 1);
         }
         let layout_changed = reindex || pos == entries.capacity();
         let seq = self.next_seq.get();
@@ -571,12 +583,6 @@ impl Table {
     /// Deletes without allocating, or gives the entry position to delete by compaction.
     #[inline]
     pub(super) fn delete_noalloc(&self, rt: &Rt, key: Key) -> Result<bool, usize> {
-        if let Some(hole) = self.hole.take().checked_sub(1) {
-            // The last hole wasn't reused. Close it before finding the next slot, since
-            // shifting a probe chain may move the slot that `find` (or its hint) names.
-            self.hint.set(Hint::default());
-            Self::unlink(&mut self.slots.borrow_mut(), &self.entries.borrow(), hole);
-        }
         let Some((slot, pos, _)) = self.find(rt, key) else {
             return Ok(false);
         };
@@ -599,7 +605,14 @@ impl Table {
         // `find` left this query in the hint. No equal key can appear beyond the
         // hole until another append, even when a distinct key has the same full hash.
         self.hint.set(Hint { pos: EMPTY, ..self.hint.get() });
-        self.hole.set(slot + 1);
+        // The following empty bucket proves that no other key probes across
+        // this one. Otherwise leave its position readable by the JIT's TPROBE.
+        let mut slots = self.slots.borrow_mut();
+        if slots[(slot + 1) & (slots.len() - 1)] == EMPTY {
+            slots[slot] = EMPTY;
+        } else {
+            self.indexed_holes.set(self.indexed_holes.get() + 1);
+        }
         if let Some(index) = self.live_index.borrow_mut().as_mut() {
             index.remove(pos);
         }
@@ -625,7 +638,7 @@ impl Table {
         *self.entries.borrow_mut() = Vec::new();
         *self.live_index.borrow_mut() = None;
         *self.slots.borrow_mut() = Vec::new();
-        self.hole.set(0);
+        self.indexed_holes.set(0);
         self.hint.set(Hint::default());
         self.live.set(0);
         self.head.set(0);
@@ -728,26 +741,6 @@ impl Table {
         None
     }
 
-    /// Closes the one indexed hole by backward shift, preserving every live probe path.
-    fn unlink(slots: &mut [u32], entries: &[Entry], mut hole: usize) {
-        let mask = slots.len() - 1;
-        let mut next = (hole + 1) & mask;
-        loop {
-            let pos = slots[next];
-            if pos == EMPTY {
-                break;
-            }
-            // The entry at `next` may fill the hole unless its home lies in (hole, next].
-            let from_home = next.wrapping_sub(home(entries[pos as usize].hash, mask)) & mask;
-            if from_home >= (next.wrapping_sub(hole) & mask) {
-                slots[hole] = pos;
-                hole = next;
-            }
-            next = (next + 1) & mask;
-        }
-        slots[hole] = EMPTY;
-    }
-
     /// Drops the holes, moving entry positions (cursors re-find theirs by sequence number).
     #[cold]
     fn delete_compacting(&self, rt: &mut Rt, owner: Value, pos: usize) {
@@ -770,7 +763,7 @@ impl Table {
         self.head.set(0);
         self.epoch.set(self.epoch.get() + 1);
         self.hint.set(Hint::default());
-        self.hole.set(0);
+        self.indexed_holes.set(0);
         self.refresh_trace_layout();
         native::sync_external::<Self>(rt, &owner);
     }
@@ -824,7 +817,7 @@ mod tests {
             table.set(rt, owner, c, Value::TRUE).unwrap();
             assert_eq!(table.len(), 2);
             table.set(rt, owner, b, Value::FALSE).unwrap();
-            assert_eq!(table.hole.get(), 0);
+            assert_eq!(table.indexed_holes.get(), 0);
             assert_eq!(next(rt, &mut cursor), Some(c.value));
             assert_eq!(next(rt, &mut cursor), Some(b.value));
             assert_eq!(next(rt, &mut cursor), None);
@@ -832,8 +825,8 @@ mod tests {
             assert!(table.delete(rt, owner, a));
             let other = key(4, 4);
             table.set(rt, owner, other, other.value).unwrap();
-            // This insert probed a disjoint run. Closing the old hole on the next
-            // deletion moves c's slot, even if a preceding get has cached it.
+            // An insertion into a disjoint run cannot reuse a's hole. Further
+            // deletes in the wrapping chain must preserve all subsequent keys.
             assert_eq!(table.get(rt, c), Some(Value::TRUE));
             assert!(table.delete(rt, owner, c));
             assert_eq!(table.get(rt, b), Some(Value::FALSE));
@@ -845,9 +838,27 @@ mod tests {
             for k in [key(5, 2), key(6, 3), key(7, 7)] {
                 table.set(rt, owner, k, k.value).unwrap();
             }
-            assert_eq!(table.hole.get(), 0);
+            assert_eq!(table.indexed_holes.get(), 0);
             assert_eq!(table.len(), 5);
             assert_eq!(table.get(rt, b), Some(Value::FALSE));
+            // Two simultaneous interior holes in a wrapping run. A miss must
+            // probe past both of them; reinserting an equal live key is an update.
+            table.clear(rt, owner);
+            let keys = [key(10, 7), key(11, 7), key(12, 7), key(13, 7)];
+            for k in keys {
+                table.set(rt, owner, k, k.value).unwrap();
+            }
+            assert!(table.delete(rt, owner, keys[0]));
+            assert!(table.delete(rt, owner, keys[1]));
+            assert_eq!(table.indexed_holes.get(), 2);
+            let new_key = key(14, 7);
+            assert!(!table.has(rt, new_key));
+            table.set(rt, owner, keys[3], Value::TRUE).unwrap();
+            table.set(rt, owner, new_key, Value::FALSE).unwrap();
+            assert_eq!(table.indexed_holes.get(), 1);
+            assert_eq!(table.len(), 3);
+            assert_eq!(table.get(rt, keys[3]), Some(Value::TRUE));
+            assert_eq!(table.get(rt, new_key), Some(Value::FALSE));
         });
     }
 
@@ -874,7 +885,7 @@ mod tests {
             let mut cursor = table.start();
             assert_eq!(table.next(rt, owner, &mut cursor), Some((a.value, Value::TRUE)));
             assert!(table.delete(rt, owner, query));
-            assert_eq!(table.probe(rt, query).err(), Some(live_hint.slot));
+            assert_eq!(table.probe::<true>(rt, query).err(), Some(live_hint.slot));
             let vacant_hint = table.hint.get();
             table.set(rt, owner, query, Value::NONE).unwrap();
             assert_eq!(table.next(rt, owner, &mut cursor), Some((b.value, Value::FALSE)));

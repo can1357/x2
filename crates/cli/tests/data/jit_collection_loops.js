@@ -26,6 +26,20 @@ for (let i = 0; i < 40; i++) set.add(i * 3);
 check(entries(map) === 20 * (10 * 4 + 30 * 5 + 780), 'entries');
 check(keysValues(map, set) === `${10 * 4 + 30 * 5 + 780 + 3 * 780}`, 'keys/values/set');
 
+// Both counts must reload after structural changes. An overwrite does not grow a Map.
+function sizes(m, s) {
+    let checksum = 0;
+    for (let i = 0; i < 2000; ++i) {
+        m.set(i, i); s.add(i);
+        checksum += m.size + s.size;
+        m.set(i, -i);
+        m.delete(i); s.delete(i);
+        checksum += m.size + s.size;
+    }
+    return checksum;
+}
+check(sizes(new Map(), new Set()) === 4000, 'live size after insertion and deletion');
+
 // Mutation while iterating: deletions ahead (holes), additions (visited), compaction and clear.
 function mutating(rounds) {
     const log = [];
