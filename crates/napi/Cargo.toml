@@ -13,9 +13,8 @@ num-bigint.workspace = true
 objects.workspace = true
 vm.workspace = true
 
-# The libuv addons call (`uv_*`, `napi_get_uv_event_loop`): the same crate the VM's Linux
-# filesystem pool links, here on every POSIX target.
-[target.'cfg(unix)'.dependencies]
+# The libuv addons call (`uv_*`, `napi_get_uv_event_loop`): the same crate the VM's filesystem
+# pool and event loop link, on every platform libuv supports.
 libuv-sys2 = { version = "1.53.1", features = ["skip-pkg-config"] }
 
 [lints]

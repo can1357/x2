@@ -21,7 +21,7 @@ ts.workspace = true
 vm.workspace = true
 wasm.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 pal.workspace = true
 
 [dev-dependencies]

@@ -15,9 +15,9 @@
 //!   collector's weak sweep), wraps, type tags and finalizers (run after their object died, at
 //!   the next safe point), instance data, cleanup hooks and the env teardown at exit.
 //! - [`work`]: async work on libuv's thread pool, thread-safe functions (posted from any
-//!   thread to the JS host), callback scopes and async contexts, and the libuv loop the JS
-//!   host drives on each thread (`napi_get_uv_event_loop`, `uv_default_loop` on the main
-//!   thread).
+//!   thread to the JS host), callback scopes and async contexts, and the thread's libuv loop
+//!   (`napi_get_uv_event_loop`, `uv_default_loop` on the main thread): the JS host's own loop
+//!   (ADR 0202), on which all of that thread's I/O runs.
 //!
 //! [`install`] registers the runtime hooks (`vm::js_runtime::NapiHooks`).
 

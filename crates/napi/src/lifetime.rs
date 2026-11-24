@@ -944,7 +944,6 @@ pub(crate) fn teardown(vm: &mut VmThread) {
         }
     }
     thread.torn_down = true;
-    crate::work::close_loop(thread);
     crate::env::free_thread(thread);
 }
 

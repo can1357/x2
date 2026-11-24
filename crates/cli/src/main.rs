@@ -324,6 +324,12 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    // The thread that runs the program owns libuv's default loop (ADR 0202): its JS host does
+    // all I/O there, and an addon's `uv_default_loop()` is that loop, as in Node.
+    if let Err(error) = vm::js_runtime::event_loop::init_main() {
+        eprintln!("x2: cannot initialize the event loop: {error}");
+        return ExitCode::FAILURE;
+    }
     let mut interp = match Interpreter::new(invocation.config) {
         Ok(interp) => interp,
         Err(error) => {
@@ -364,7 +370,7 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
     if program::unhandled_keyboard_interrupt() {
         return ExitCode::from(program::exit_via_sigint());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if vm::js_runtime::filesystem_work_in_flight() {
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
