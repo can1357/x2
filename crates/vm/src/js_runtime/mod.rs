@@ -141,7 +141,7 @@ pub use control::{
     for_in_iterator, plain_for_in_source,
 };
 pub use protos::{
-    ARRAY_ITER_INDEX, ARRAY_ITER_KIND, ARRAY_ITER_SOURCE, ARRAY_ITER_VALUES, array_iterator_type,
+    ARRAY_ITER_INDEX, ARRAY_ITER_KIND, ARRAY_ITER_SOURCE, ARRAY_ITER_VALUES, array_iterator_type, repeat_text,
 };
 
 use crate::function::{Function, FunctionField};

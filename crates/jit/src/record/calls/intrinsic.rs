@@ -61,6 +61,7 @@ pub(super) fn record(
         BitLength => bits::lower,
         Atob | Btoa => base64::lower,
         Substr => substring::lower,
+        StringRepeat => repeat,
         ArrayAt | TypedArrayAt | IsArray => array,
         IsFinite | IsNan => float_predicate,
         _ => return Ok(None),
@@ -95,6 +96,23 @@ pub(super) fn record(
         }
     }
     lower(rec, kind, first, args)
+}
+
+fn repeat(rec: &mut Recorder, _: Intrinsic, first: Input, mut args: Range<usize>) -> RecResult<Option<IrRef>> {
+    let Some(slot) = args.next() else { return Ok(None) };
+    let count = rec.value(slot);
+    if !first.value(rec).is_str() || !count.is_int() || count.as_int() < 0 {
+        return Ok(None);
+    }
+    let text = first.get(rec)?;
+    let n = rec.get(slot)?;
+    if rec.ty(text) != IrType::STR || rec.ty(n) != IrType::INT {
+        return Ok(None);
+    }
+    let zero = rec.kint(0)?;
+    rec.guard(IrOp::GE, n, zero)?;
+    let count = access::widen(rec, n)?;
+    crate::helpers::call(rec, crate::helpers::natives::JS_REPEAT, &[text, count]).map(Some)
 }
 
 fn float_predicate(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {

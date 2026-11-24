@@ -26,7 +26,21 @@ function characters(n) {
 }
 check(characters(512) === 65280, 'byte cache');
 check(String.fromCharCode(65537, 98) === '\x01b' && String.fromCodePoint(0x1f600) === '😀', 'outside byte range');
-check(('\ude00x\ud83d').repeat(3) === '\ude00x😀x😀x\ud83d', 'surrogate pair across repeats');
+function hotRepeat(text, count) {
+    let result;
+    for (let i = 0; i < 50; i++) result = text.repeat(count);
+    return result;
+}
+check(hotRepeat('ab', 3) === 'ababab', 'materialized repeat');
+check(hotRepeat('\ude00x\ud83d', 3) === '\ude00x😀x😀x\ud83d', 'surrogate pair across repeats');
+check(hotRepeat('Ω', 0) === '' && hotRepeat('😀', 1) === '😀', 'zero and one');
+let conversions = 0;
+check(hotRepeat('x', {valueOf() { conversions++; return 2.9; }}) === 'xx' && conversions === 50,
+      'repeat must coerce the count once per call');
+for (const n of [-1, 2 ** 28 + 1]) {
+    try { hotRepeat('😀', n); throw new Error('accepted invalid repeat'); }
+    catch (e) { check(e instanceof RangeError, 'repeat count or UTF-16 length limit'); }
+}
 
 function roundtrip(s) {
     let result;

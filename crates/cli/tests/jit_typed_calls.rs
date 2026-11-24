@@ -117,7 +117,7 @@ fn math_and_atomics_pilots_are_typed_calls() {
 fn shared_intrinsics_handle_boundaries_and_guard_exits() {
     for (program, kernels) in [
         (data!("jit_shared_intrinsics.py"), &[" CTZ ", " CLZ ", ":latin1_find_byte"][..]),
-        (data!("jit_shared_intrinsics.js"), &[":js_substr", ":latin1_find_byte", ":js_atob", ":js_btoa"][..]),
+        (data!("jit_shared_intrinsics.js"), &[":js_substr", ":latin1_find_byte", ":js_atob", ":js_btoa", ":js_repeat"][..]),
     ] {
         let blocks = ir_blocks(program);
         for kernel in kernels {

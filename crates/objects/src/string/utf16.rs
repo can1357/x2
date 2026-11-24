@@ -6,12 +6,12 @@
 //! units, so it carries a [`Utf16Index`] after its units (or its append-buffer prefix): its
 //! astral code points, counted on first use, and a cursor at the code point the last lookup
 //! found. A lookup scans from the cursor or from the start, whichever is nearer, so walking
-//! a string forwards or backwards costs O(1) per step; random access stays O(n). Counting and
-//! forward scans run on xutf's UTF-32 to UTF-16 kernels (SIMD over ASCII runs).
+//! a string forwards or backwards costs O(1) per step; random access stays O(n). Offset lookup
+//! uses xutf's UTF-32 to UTF-16 scan; length only needs to count units above the BMP.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
-use xutf::{Utf16, Utf32, transcoded_len, unit_offset};
+use xutf::{Utf16, Utf32, unit_offset};
 
 /// The `UTF-16` lookup cache of a four-byte string. All zeros (a fresh allocation) is empty.
 /// Every field is only a cache; atomics so that a reader on another thread sees a whole
@@ -35,13 +35,19 @@ impl Utf16Index {
     }
 }
 
+/// Each stored code point contributes one UTF-16 unit, plus one if it is outside the BMP.
+#[inline]
+fn count_astral(units: &[u32]) -> usize {
+    units.iter().map(|&cp| usize::from(cp > 0xFFFF)).sum()
+}
+
 /// The astral code points of `units`, counted once into `index`.
 pub(super) fn astral_count(units: &[u32], index: &Utf16Index) -> usize {
     let known = index.astral.load(Relaxed);
     if known != 0 {
         return known as usize - 1;
     }
-    let count = transcoded_len::<Utf32, Utf16>(units) - units.len();
+    let count = count_astral(units);
     if let Ok(stored) = u32::try_from(count + 1) {
         index.astral.store(stored, Relaxed);
     }
@@ -74,7 +80,7 @@ pub(super) fn locate(units: &[u32], index: &Utf16Index, offset: usize) -> Option
         if found == units.len() {
             return None;
         }
-        before += transcoded_len::<Utf32, Utf16>(&units[at..found]) - (found - at);
+        before += count_astral(&units[at..found]);
         at = found;
     } else {
         loop {

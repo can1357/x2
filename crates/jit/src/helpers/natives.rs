@@ -57,6 +57,8 @@ super::js_helpers!(natives;
     JS_SPLIT_LENGTH => ("js_split_length", split_length, &[VL, VL], IrType::I64, Effects::PURE),
     /// UTF-16 length of a template plan, refusing allocation observers.
     JS_PLAN_LENGTH => ("js_plan_length", plan_length, &[TH, VL, VL, VL, VL, VL], IrType::I64, Effects::LOAD),
+    /// Materialize a repeated string with the runtime's UTF-16 length check.
+    JS_REPEAT => ("js_repeat", repeat, &[TH, ArgKind::Ptr, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
 );
 
 /// The trace holds the native arguments live and publishes its state for allocating entries.
@@ -176,6 +178,11 @@ unsafe extern "C" fn packed(th: *mut Thread, leaf: JsLeaf, receiver: Value, args
     let rt = unsafe { runtime(th) };
     let args = Gc::<Tuple>::exact(args).expect("JS leaf argument pack");
     to_abi(leaf.run_variadic(rt, receiver, tuple::as_slice(&args)))
+}
+
+unsafe extern "C" fn repeat(th: *mut Thread, text: Gc<objects::string::Str>, count: usize) -> u64 {
+    // SAFETY: the allocating call publishes its roots; the recorder guards the string and count.
+    to_abi(vm::js_runtime::repeat_text(unsafe { runtime(th) }, text, count))
 }
 
 unsafe extern "C" fn substring(th: *mut Thread, source: Value, start: usize, end: usize) -> u64 {

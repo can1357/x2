@@ -1619,10 +1619,12 @@ shadowing, and the kind prototype's keys and parent. Changing any lookup that wo
 select another method exits before the call. A property read still yields the bound
 method; a loop over different instances need not allocate or guard a bound wrapper.
 
-String repetition shares a runtime kernel rather than a trace opcode. Python copies the
-source units at their stored width and doubles the initialized prefix. JavaScript uses
-the same path when UTF-16 decoding does not join surrogate halves, and otherwise decodes
-into the single result allocation. Its length limit is in UTF-16 units.
+String repetition shares a runtime kernel rather than a trace opcode. For an exact JS
+string and a nonnegative immediate integer count the trace emits `CALLA js_repeat`
+instead of stepping the interpreter. It enforces the UTF-16 length limit and materializes
+the result; other counts keep the language's coercion and error behavior. Python copies
+the source at its stored width and doubles the initialized prefix. JS uses that same
+path unless UTF-16 decoding joins surrogate halves.
 
 **JS `Map`/`Set` leaves** (`record/calls/js_leaf.rs` `on_table`, `access::js_table`,
 `helpers::natives`). A `get`/`has` (Map) or `has` (Set) whose observed probe is short and

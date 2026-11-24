@@ -1307,7 +1307,7 @@ pub(super) static STRING_METHODS: &[MethodDef] = &js_receivers([
     method("toLocaleLowerCase", string_locale_lower).with_js_length(0),
     method("replace", string_replace).with_js_length(2),
     method("replaceAll", string_replace_all).with_js_length(2),
-    method("repeat", string_repeat),
+    method("repeat", string_repeat).as_intrinsic(objects::Intrinsic::StringRepeat),
     method("padStart", string_pad_start),
     method("padEnd", string_pad_end),
     method("concat", string_concat),
@@ -1771,7 +1771,14 @@ fn repeat_string(rt: &mut Rt, text: Gc<Str>, count: Value) -> PyResult<Value> {
     if count < 0.0 || count.is_infinite() {
         return Err(range_error(rt, format_args!("Invalid count value: {}", number_to_text(count))));
     }
-    let count = count as usize;
+    repeat_text(rt, text, count as usize)
+}
+
+/// Repeats a rooted string after JS count conversion, for native and compiled callers.
+///
+/// # Errors
+/// Raises `RangeError` above the UTF-16 length limit, or propagates allocation failure.
+pub fn repeat_text(rt: &mut Rt, text: Gc<Str>, count: usize) -> PyResult<Value> {
     // At most two UTF-16 units per stored point; only scan astral text when the
     // upper bound can actually exceed the JS limit.
     const LIMIT: usize = 1 << 29;

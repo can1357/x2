@@ -753,6 +753,8 @@ pub enum Intrinsic {
     Btoa,
     /// JavaScript `String.prototype.substr(start, length)`, in UTF-16 units.
     Substr,
+    /// JavaScript `String.prototype.repeat` on an exact string and nonnegative integer.
+    StringRepeat,
     /// `sum(it)`: a trace may fold an immediately consumed, read-only map.
     Sum,
     /// `next(it)`: an exact generator is resumed in the caller's driver.
