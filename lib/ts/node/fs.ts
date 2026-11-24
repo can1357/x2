@@ -523,6 +523,48 @@ export function fstatSync(fd: number): Stats {
 	}
 }
 
+const TEMP_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+function tempEncoding(options: Dynamic): string {
+	const encoding = (typeof options === "string" ? options : options?.encoding) ?? "utf8";
+	if (encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
+		throw codedError("ERR_INVALID_ARG_VALUE", `encoding '${encoding}' is an invalid encoding`, TypeError);
+	}
+	return encoding;
+}
+
+function tempName(prefix: string): string {
+	// Reject the last eight byte values so all 62 filename characters are equiprobable.
+	let suffix = "";
+	for (;;) {
+		for (const byte of posix.urandom(8)) {
+			if (byte < 248) suffix += TEMP_ALPHABET[byte % 62];
+			if (suffix.length === 6) return prefix + suffix;
+		}
+	}
+}
+
+function encodedPath(path: string, encoding: string): string | Buffer {
+	if (encoding === "utf8" || encoding === "utf-8") return path;
+	const bytes = Buffer.from(path);
+	return encoding === "buffer" ? bytes : bytes.toString(encoding);
+}
+
+/** Atomically creates a private directory at `prefix` followed by six random characters. */
+export function mkdtempSync(prefix: PathLike, options?: Dynamic): string | Buffer {
+	const path = toPath(prefix, "prefix");
+	const encoding = tempEncoding(options);
+	for (;;) {
+		const dir = tempName(path);
+		try { posix.mkdir(dir, 0o700); }
+		catch (error) {
+			if (error instanceof builtins.FileExistsError) continue;
+			return uvException(error, "mkdtemp", dir);
+		}
+		return encodedPath(dir, encoding);
+	}
+}
+
 /** `mkdir` options (a mode number or octal string, or `{ recursive, mode }`): `recursive` and the numeric mode. */
 function mkdirOptions(options: Dynamic): { recursive: boolean; permissions: number } {
 	const { recursive, mode } = typeof options === "number" || typeof options === "string"
@@ -773,6 +815,20 @@ function fstatAsync(fd: number): Promise<Stats> {
 	);
 }
 
+async function mkdtempAsync(prefix: PathLike, options?: Dynamic): Promise<string | Buffer> {
+	const path = toPath(prefix, "prefix");
+	const encoding = tempEncoding(options);
+	for (;;) {
+		const dir = tempName(path);
+		try { await submit("mkdir", dir, 0o700); }
+		catch (error) {
+			if (error instanceof builtins.FileExistsError) continue;
+			return uvException(error, "mkdtemp", dir);
+		}
+		return encodedPath(dir, encoding);
+	}
+}
+
 function mkdirAsync(path: PathLike, options?: Dynamic): Promise<string | undefined> {
 	const { recursive, permissions } = mkdirOptions(options);
 	const dir = toPath(path);
@@ -892,6 +948,7 @@ export const stat = callbackForm(statAsync);
 export const lstat = callbackForm(lstatAsync);
 export const fstat = callbackForm(fstatAsync);
 export const mkdir = callbackForm(mkdirAsync);
+export const mkdtemp = callbackForm(mkdtempAsync);
 export const unlink = callbackForm(unlinkAsync);
 export const rmdir = callbackForm(rmdirAsync);
 export const rm = callbackForm(rmAsync);
@@ -926,6 +983,7 @@ export const promises = {
 	stat: promiseForm(statAsync),
 	lstat: promiseForm(lstatAsync),
 	mkdir: promiseForm(mkdirAsync),
+	mkdtemp: promiseForm(mkdtempAsync),
 	unlink: promiseForm(unlinkAsync),
 	rmdir: promiseForm(rmdirAsync),
 	rm: promiseForm(rmAsync),
@@ -958,6 +1016,7 @@ export default {
 	lstatSync,
 	fstatSync,
 	mkdirSync,
+	mkdtempSync,
 	unlinkSync,
 	rmdirSync,
 	rmSync,
@@ -976,6 +1035,7 @@ export default {
 	lstat,
 	fstat,
 	mkdir,
+	mkdtemp,
 	unlink,
 	rmdir,
 	rm,

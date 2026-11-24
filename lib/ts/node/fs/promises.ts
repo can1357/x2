@@ -10,6 +10,7 @@ export const {
 	stat,
 	lstat,
 	mkdir,
+	mkdtemp,
 	unlink,
 	rmdir,
 	rm,
