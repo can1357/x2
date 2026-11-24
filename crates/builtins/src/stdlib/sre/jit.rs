@@ -103,15 +103,12 @@ pub(super) fn run_jit(
         budget: None,
     };
     let bounded = |input| {
-        let opts = MatchOptions {
-            budget: Some(4096),
-            ..opts
-        };
-        match compiled.exec_with_budget(input, start, end, opts) {
+        // The same prefilter and bounded native slice as an ordinary match. Refuse
+        // the first poll instead of running Python with trace state or an export borrowed.
+        match compiled.exec_with_poll(input, start, end, opts, 4096, || Err(())) {
             ExecStop::Matched(res) => Some(Ok(Some(hit_from_result(res, groups)))),
             ExecStop::NoMatch => Some(Ok(None)),
-            ExecStop::Budget { .. } => None,
-            ExecStop::PollError(never) => match never {},
+            ExecStop::Budget { .. } | ExecStop::PollError(()) => None,
         }
     };
 

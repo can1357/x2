@@ -159,9 +159,10 @@ assert ('late-cycle', -1) in log
 fn native_socketpair_under_gc_stress() {
     execute_configured(
         r"
-import _socket
+import _socket, os
 a, b = _socket.socketpair()
 assert type(a) is _socket.socket and a.family == _socket.AF_UNIX and a.type == _socket.SOCK_STREAM
+assert not os.get_inheritable(a.fileno()) and not os.get_inheritable(b.fileno())
 assert a.send(b'payload') == 7
 assert b.recv(100) == b'payload'
 buffer = bytearray(4)

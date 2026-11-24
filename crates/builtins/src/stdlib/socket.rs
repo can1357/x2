@@ -291,7 +291,19 @@ fn fs_decode(rt: &mut Rt, data: &[u8]) -> PyResult<Value> {
     objects::bytes::decode(rt, data, Value::MISSING, errors)
 }
 
+/// Darwin has no `SOCK_CLOEXEC`. Set just the close-on-exec bit in one syscall;
+/// reading the old descriptor flags and writing them back is unnecessary.
+#[cfg(target_os = "macos")]
+pub(super) fn set_cloexec(descriptor: i32) -> Result<(), i32> {
+    // SAFETY: FIOCLEX acts on the descriptor alone, with no payload.
+    if unsafe { libc::ioctl(descriptor, libc::FIOCLEX, 0) } < 0 {
+        return Err(errno());
+    }
+    Ok(())
+}
+
 /// Marks a new descriptor close-on-exec where the kernel call could not do it atomically.
+#[cfg(not(target_os = "macos"))]
 pub(super) fn set_cloexec(descriptor: i32) -> Result<(), i32> {
     // SAFETY: F_GETFD has no variadic operand; the OS validates the descriptor.
     let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };

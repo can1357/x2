@@ -466,7 +466,9 @@ impl Program {
             }
         }
         for (pc, inst) in c.code.iter_mut().enumerate() {
-            inst.memo = !sensitive[pc] && (preds[pc].len() >= 2 || pc == entry);
+            // The outer search adds one predecessor to `entry`. Without an internal
+            // predecessor each start visits it at a new position: no memo hit is possible.
+            inst.memo = !sensitive[pc] && preds[pc].len() + usize::from(pc == entry) >= 2;
         }
         Self {
             code: c.code,
