@@ -5436,17 +5436,6 @@ impl Recorder {
             let at = rec.emit(IrOp::ADD, IrType::PTR, base.0, offset.0)?;
             rec.emit(IrOp::XLOAD, t, at.0, XLOAD_WIDTH)
         };
-        // A class call's `__init__`: `None` returned (the continuation's check), the call's
-        // value the instance kept in the word below the frame's header.
-        let result = if caller.init {
-            let none = self.kval(Value::NONE)?;
-            self.guard(IrOp::EQ, result, none)?;
-            let offset = self.ki64(-((FRAME_HEADER_SLOTS as i64 + 1) * 8))?;
-            let at = self.emit(IrOp::ADD, IrType::PTR, IrRef::BASE.0, offset.0)?;
-            self.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_VALUE | XLOAD_WIDTH)?
-        } else {
-            result
-        };
         let ret = word(self, IrRef::BASE, RET_SLOT, IrType::I64)?;
         let ret_bits = self.ki64(caller.ret_bits as i64)?;
         self.guard(IrOp::EQ, ret, ret_bits)?;
@@ -5459,6 +5448,25 @@ impl Recorder {
         // at its anchor. A generator expression is a new closure at every evaluation
         // (json_encode's `quote(key)` returning into one: an identity guard failed at every
         // call and grew a side trace per closure).
+        let result = if caller.init {
+            // A return pc with kind CONT doesn't prove the continuation id or that the
+            // frame is still unmaterialized. Guard the live flags and destination before
+            // reading CONT_INIT's saved instance. The high nargs field is irrelevant.
+            let low = if cfg!(target_endian = "little") { 0 } else { 4 };
+            let offset = self.ki64(INFO_SLOT as i64 * 8 + low)?;
+            let at = self.emit(IrOp::ADD, IrType::PTR, IrRef::BASE.0, offset.0)?;
+            let state = self.emit(IrOp::XLOAD, IrType::U32, at.0, 2 | crate::ir::ops::XLOAD_VOLATILE)?;
+            let expected = FrameInfo::new(caller.ret_dst as u16, vm::frame::CONT_INIT, 0);
+            let expected = full(self.ir.k32(IrType::U32, expected.to_value().to_bits() as u32))?;
+            self.guard(IrOp::EQ, state, expected)?;
+            let none = self.kval(Value::NONE)?;
+            self.guard(IrOp::EQ, result, none)?;
+            let offset = self.ki64(-((FRAME_HEADER_SLOTS as i64 + 1) * 8))?;
+            let at = self.emit(IrOp::ADD, IrType::PTR, IrRef::BASE.0, offset.0)?;
+            self.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_VALUE | XLOAD_WIDTH)?
+        } else {
+            result
+        };
         if caller.guard_frame_object {
             // A Python frame with a frame object hands its locals over in the interpreter.
             let info = word(self, IrRef::BASE, INFO_SLOT, IrType::I64)?;
@@ -5518,6 +5526,8 @@ impl Recorder {
         let ret_word = FrameRet::from_value(ret);
         let info_bits = info;
         let info = FrameInfo::from_value(info);
+        // An exact match excludes a materialized constructor; close_return emits the
+        // same guard for later runs of a trace that records an unmaterialized one.
         let init = ret_word.kind() == FrameKind::Cont && info.flags() == vm::frame::CONT_INIT;
         // A generator's or coroutine's frame resumed by a Python `SEND` (no resumer flag)
         // returns into the `SEND`'s jump target (`generator::deliver`); one resumed otherwise
@@ -5577,11 +5587,6 @@ impl Recorder {
         })?;
         let down_exit = matches!(link, Link::DownExit { .. });
         let has_cells = !code.cells().is_empty();
-        if init && (down_exit || has_cells) {
-            // CONT frames use the interpreter's frame-object registry rather than an info
-            // flag. Don't extend the CONT_INIT fast return to these paths without that check.
-            return None;
-        }
         let guard_frame_object = ret_word.kind() == FrameKind::Py && (down_exit || has_cells);
         if guard_frame_object && info.flags() & vm::frame::INFO_FRAME_OBJECT != 0 {
             return None;

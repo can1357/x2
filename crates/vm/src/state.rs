@@ -603,6 +603,11 @@ impl NameSlot {
 }
 
 impl Interpreter {
+    /// Byte offset of an intrinsic's live value from `Thread`'s interpreter pointer.
+    pub const fn intrinsic_offset(id: Intrinsic) -> usize {
+        offset_of!(Self, intrinsics) + id as usize * size_of::<Value>()
+    }
+
     /// Creates an interpreter, registers its main block, and initializes its object families.
     pub fn new(config: VmConfig) -> Result<Box<Self>, StartError> {
         if !crate::hot::COUNTERS && config.record != Record::Off {

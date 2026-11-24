@@ -174,7 +174,7 @@ const F_FIELDS: u16 = 10;
 /// is the last entry, and the unwinder and `RETURN` find it without a search.
 static LIVE_FRAMES: StateKey = StateKey::new("traceback.live_frames");
 /// How many `CONT` frames are in [`LIVE_FRAMES`] (an int; unset is zero): their `RETURN`
-/// cannot carry [`crate::frame::INFO_FRAME_OBJECT`], so it checks this count instead.
+/// cannot in general carry [`crate::frame::INFO_FRAME_OBJECT`], so it checks this count.
 static CONT_FRAME_OBJECTS: StateKey = StateKey::new("traceback.cont_frame_objects");
 
 /// `UnraisableHookArgs` fields, in CPython's order.
@@ -499,8 +499,8 @@ unsafe fn registered_frame(vm: &VmThread, base: *mut Value, function: Value) -> 
 }
 
 /// Makes `frame` the frame object of the running frame at `base`: `f_locals` then reads and
-/// writes its slots until it is popped. `PY` and `ENTRY` frames carry
-/// [`crate::frame::INFO_FRAME_OBJECT`] so their `RETURN` notices without a lookup.
+/// writes its slots until it is popped. `PY`, `ENTRY` and constructor continuation frames
+/// carry [`crate::frame::INFO_FRAME_OBJECT`] so a compiled `RETURN` can guard it inline.
 ///
 /// # Safety
 /// `base` is a live frame.
@@ -535,8 +535,11 @@ unsafe fn register_live(vm: &mut VmThread, base: *mut Value, frame: Value) -> Py
     }
     // SAFETY: caller contract: the header words exist.
     unsafe {
-        if matches!(kind, FrameKind::Py | FrameKind::Entry) {
-            let info = FrameInfo::from_value(header(base, INFO_SLOT));
+        let info = FrameInfo::from_value(header(base, INFO_SLOT));
+        if matches!(kind, FrameKind::Py | FrameKind::Entry)
+            || (kind == FrameKind::Cont
+                && matches!(info.flags(), crate::frame::CONT_JS_NEW | crate::frame::CONT_INIT))
+        {
             let flagged = FrameInfo::new(
                 info.ret_dst() as u16,
                 info.flags() | crate::frame::INFO_FRAME_OBJECT,

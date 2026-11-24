@@ -435,7 +435,8 @@ pub unsafe extern "C" fn isinstance_cached(th: *mut Thread, value: Value, class:
 /// and a generator that cannot be resumed, takes the generic call without a miss.
 const NATIVE_GENERATOR_NEXT: u32 = 8;
 
-const NATIVE_JS_NEW_CLASS: u32 = 9;
+/// The `JsNew` intrinsic with the class in `R[B]` and its version-guarded JS initializer.
+pub const NATIVE_JS_NEW_CLASS: u32 = 9;
 const NATIVE_JS_NEW_FUNCTION: u32 = 10;
 /// `new C(...)` of a class allocated by default whose initializer is a native taking `this`
 /// (`js_runtime::js_native_new_plan`): the class and metatype versions guard the cached

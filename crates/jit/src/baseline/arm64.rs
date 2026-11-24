@@ -2752,9 +2752,6 @@ impl Compiler<'_, '_> {
         self.asm.mov(BASE, X11);
         self.asm.mov(X0, X9);
         self.asm.b(Target::Label(self.to_transfer));
-        // A `CONT_INIT` frame (an `__init__` a class call pushed) returning `None`: the
-        // instance, kept in the caller's word below the frame's header, goes to the call's
-        // destination (`frame::return_cont`); other continuations take the generic step.
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(cont);
         self.asm.put(a::logical_imm(Logic::And, X, X12, X9, 3));
@@ -2769,11 +2766,17 @@ impl Compiler<'_, '_> {
         self.asm.mem(IntMem::StrW, X13, TH, TH_DEPTH);
         self.asm.b(Target::Label(self.to_word));
         self.asm.bind(continuation);
-        self.asm.put(a::cmp_imm(X, X12, 3, false));
+        self.asm.put(a::cmp_imm(X, X12, abi::FrameKind::Cont as u32, false));
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.ldr(X10, BASE, INFO);
         self.asm.tbz(true, X10, INFO_FRAME_OBJECT_BIT, slow);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X12, X10, 16));
+        self.asm.put(a::shift_imm(Shift::Lsr, W, X12, X10, 16));
+        let receiver = self.asm.label();
+        if source.is_none() {
+            // CONT_JS_NEW is an extended id: CONT_EMIT has the same low nibble.
+            self.asm.put(a::cmp_imm(W, X12, u32::from(vm::frame::CONT_JS_NEW), false));
+            self.asm.b_cond(Cond::Eq, receiver);
+        }
         self.asm.put(a::logical_imm(
             Logic::And,
             X,
@@ -2792,9 +2795,14 @@ impl Compiler<'_, '_> {
         self.asm
             .put(a::cmp_imm(X, X12, u32::from(vm::frame::CONT_INIT), false));
         self.asm.b_cond(Cond::Ne, slow);
-        self.asm.imm(X16, NONE);
-        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Ne, slow);
+        if source.is_some() {
+            self.asm.imm(X16, NONE);
+            self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Ne, slow);
+        }
+        // JS `new` receiving None, or a successful Python __init__: the saved instance
+        // directly below the header is the call result (vm::frame::return_cont).
+        self.asm.bind(receiver);
         self.asm
             .ldr(X0, BASE, -((abi::FRAME_HEADER_SLOTS as i64 + 1) * 8));
         let popped = self.asm.label();
@@ -2810,7 +2818,6 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Eq, slow);
         // `x0` goes to the destination of the caller's instruction, which ends at `ret`.
         self.asm.bind(popped);
-        self.asm.ldr(X11, BASE, CALLER_BASE);
         self.asm
             .put(a::logical_imm(Logic::And, X, X12, X10, 0xffff));
         self.asm.put(a::ldst(
@@ -5018,7 +5025,7 @@ impl Compiler<'_, '_> {
     /// plans) under the site's live guards (callee identity, plan, an unpoisoned site): `len`
     /// of an exact str, list or tuple and `ord` of a one-character, one-byte-wide exact str
     /// inline (the interpreter's leaf hits), else `native_cached` called directly with the
-    /// instruction published. Class plans take the generic step.
+    /// instruction published. Exact Python and JS class plans use [`Self::call_class`].
     fn call_native(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
         let (dest, window, count) = (ins.a(), ins.b(), ins.c());
         if len != 2
@@ -5033,7 +5040,7 @@ impl Compiler<'_, '_> {
             return false;
         };
         let (aux, cached) = (site.aux, site.cached);
-        if aux == vm::jit_api::CLASS_PY_INIT {
+        if matches!(aux, vm::jit_api::CLASS_PY_INIT | vm::jit_api::NATIVE_JS_NEW_CLASS) {
             return self.call_class(pc, len, ins, site);
         }
         let (length, ordinal) = (vm::jit_api::NATIVE_LEN, vm::jit_api::NATIVE_ORD);
@@ -5171,14 +5178,15 @@ impl Compiler<'_, '_> {
         self.asm.section = section;
     }
 
-    /// `CALL_NATIVE` of a class whose plan allocates through `object.__new__` and runs a
-    /// Python `__init__` taking exactly the arguments (`CLASS_PY_INIT` without defaults to
-    /// fill), as `call::class_from_frame`: under the live guards (class identity, metatype and
-    /// class versions, the cached `__init__`), the stack room and the recursion limit, the
-    /// instance from [`allocate_instance`] (the instruction published) is kept below a
-    /// `CONT_INIT` frame for `__init__` built in the window, then `__init__`'s entry runs.
+    /// Direct exact-arity class construction. `JsNew` caches its first argument (the
+    /// class), not the intrinsic, and uses `CONT_JS_NEW` instead of `CONT_INIT`.
     fn call_class(&mut self, pc: usize, len: usize, ins: Ins, site: &CallCache) -> bool {
-        let (dest, window, count) = (ins.a(), ins.b(), ins.c());
+        let (dest, window) = (ins.a(), ins.b());
+        let js = site.aux == vm::jit_api::NATIVE_JS_NEW_CLASS;
+        let Some(count) = ins.c().checked_sub(usize::from(js)) else {
+            return false;
+        };
+        let first = window + usize::from(js);
         let init = site.init;
         // The plan holds `init` weakly: nothing of it is read here. The template reads its
         // arity and frame size once the live class's guards proved it current.
@@ -5194,12 +5202,19 @@ impl Compiler<'_, '_> {
         let slow = self.slow(pc, len);
         self.exec_guard(pc, slow);
         self.asm.imm(X9, address);
+        if js {
+            self.asm.ldr(X10, INTERP, INTERP_JS_NEW);
+            self.asm.ldr(X11, BASE, (window as i64 - 2) * 8);
+            self.asm.put(a::cmp(X, X10, X11, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Ne, slow);
+        }
+        let cached_slot = if js { window } else { window - 2 };
         self.asm.ldr(X10, X9, SITE_CACHED);
-        self.asm.ldr(X11, BASE, (window as i64 - 2) * 8);
+        self.asm.ldr(X11, BASE, cached_slot as i64 * 8);
         self.asm.put(a::cmp(X, X10, X11, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.mem(IntMem::LdrW, X12, X9, SITE_AUX);
-        self.asm.imm(X16, u64::from(vm::jit_api::CLASS_PY_INIT));
+        self.asm.imm(X16, u64::from(site.aux));
         self.asm.put(a::cmp(W, X12, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Ne, slow);
         self.asm
@@ -5207,6 +5222,11 @@ impl Compiler<'_, '_> {
         self.asm.ldr(X13, X12, HDR_TY);
         self.asm.mem(IntMem::LdrW, X14, X13, TYPE_VERSION);
         self.asm.mem(IntMem::LdrW, X15, X9, SITE_VERSION);
+        if js {
+            self.asm.imm(X16, u64::from(vm::quicken::POISON));
+            self.asm.put(a::cmp(W, X15, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, slow);
+        }
         self.asm.put(a::cmp(W, X14, X15, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.mem(IntMem::LdrW, X14, X12, TYPE_VERSION);
@@ -5225,6 +5245,14 @@ impl Compiler<'_, '_> {
         self.asm.put(a::cmp_imm(W, X14, (count + 1) as u32, false));
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.ldr(X14, X13, FUNC_CODE);
+        if js {
+            // A class version pins the initializer, not its code. A matching fast arity
+            // already proves it linked, fixed positional, non-resumable and not JS_THIS.
+            self.asm.mem(IntMem::LdrW, X15, X13, FUNC_VERSION);
+            self.asm.cbz(false, W, X15, slow);
+            self.asm.mem(IntMem::LdrW, X15, X14, vm::code::Code::FLAGS_OFFSET as i64);
+            self.asm.tbz(false, X15, compiler::CodeFlags::JS.bits().trailing_zeros(), slow);
+        }
         self.asm.mem(IntMem::LdrW, X14, X14, CODE_FRAMESIZE);
         self.asm.add_const(X15, BASE, frame);
         self.asm
@@ -5238,14 +5266,14 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Hs, slow);
         let allocate: unsafe extern "C" fn(*mut Thread, Value, *const Value, usize) -> u64 =
             allocate_instance;
-        let args = [Arg::Reg(X11), Arg::Slot(window), Arg::Imm(count as u64)];
+        let args = [Arg::Reg(X11), Arg::Slot(first), Arg::Imm(count as u64)];
         self.call_published(pc, len, allocate as usize, &args, None, false);
         // The instance in `x0`; nothing below can collect before `__init__` runs.
         self.asm.mem(IntMem::LdrW, X4, TH, TH_DEPTH);
         self.asm.put(a::add_imm(AddSub::Add, W, X4, X4, 1, false));
         self.asm.mem(IntMem::StrW, X4, TH, TH_DEPTH);
         for index in (0..count).rev() {
-            self.asm.ldr(X5, BASE, (window + index) as i64 * 8);
+            self.asm.ldr(X5, BASE, (first + index) as i64 * 8);
             self.asm.str(X5, BASE, (window + 3 + index) as i64 * 8);
         }
         self.asm.str(X0, BASE, (window as i64 + 2) * 8);
@@ -5265,7 +5293,8 @@ impl Compiler<'_, '_> {
         self.asm.str(X7, X6, RET);
         self.asm.imm(X8, init.to_bits());
         self.asm.str(X8, X6, FUNC);
-        let info = FrameInfo::new(dest as u16, vm::frame::CONT_INIT, 0)
+        let flags = if js { vm::frame::CONT_JS_NEW } else { vm::frame::CONT_INIT };
+        let info = FrameInfo::new(dest as u16, flags, 0)
             .to_value()
             .to_bits();
         self.asm.imm(X8, info);

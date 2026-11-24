@@ -83,6 +83,7 @@ pub(super) const SHARED_ENTRIES: i64 = offset_of!(Shared, entries) as i64;
 pub(super) const SHARED_EXITS: i64 = offset_of!(Shared, exits) as i64;
 pub(super) const FUNC_KBASE: i64 = Function::KBASE_OFFSET as i64;
 pub(super) const FUNC_ENTRY: i64 = Function::ENTRY_OFFSET as i64;
+pub(super) const FUNC_VERSION: i64 = Function::VERSION_OFFSET as i64;
 pub(super) const FUNC_ARITY: i64 = Function::FAST_ARITY_OFFSET as i64;
 pub(super) const FUNC_RECEIVER_ARITY: i64 = Function::RECEIVER_ARITY_OFFSET as i64;
 pub(super) const FUNC_CODE: i64 = Function::CODE_OFFSET as i64;
@@ -98,6 +99,8 @@ pub(super) const STR_STATE: i64 = Str::STATE_OFFSET as i64;
 pub(super) const STR_DATA: i64 = Str::DATA_OFFSET as i64;
 /// The runtime's shared one-character strings, relative to the interpreter.
 pub(super) const INTERP_LATIN1: i64 = objects::runtime::RtShared::LATIN1_OFFSET as i64;
+pub(super) const INTERP_JS_NEW: i64 =
+    vm::state::Interpreter::intrinsic_offset(compiler::Intrinsic::JsNew) as i64;
 pub(super) const TH_LIMIT: i64 = offset_of!(Thread, recursion_limit) as i64;
 pub(super) const HDR_TY: i64 = GcHeader::TY_OFFSET as i64;
 pub(super) const HDR_GC: i64 = GcHeader::GC_OFFSET as i64;

@@ -913,11 +913,12 @@ pub(crate) unsafe fn enter_cont_construct(
 /// instruction, for frame walking.
 pub const INFO_NATIVE_RESUMER: u16 = 1;
 
-/// `FrameInfo` flag of a `PY` or `ENTRY` frame that has a frame object.
+/// `FrameInfo` flag of a `PY`, `ENTRY`, `CONT_INIT` or `CONT_JS_NEW` frame with a frame object.
 ///
 /// PEP 667 ([`crate::traceback::release_frame_object`]): its `RETURN` hands the frame's slots
-/// to the frame object before popping it. `CONT` frames keep continuation data in these bits, so for
-/// them (and in the unwinder) the frame-object registry is consulted instead.
+/// to the frame object before popping it. The constructor continuations reserve this bit so a
+/// compiled return can test it. Other `CONT` frames may use it for continuation data, so the
+/// interpreter consults the frame-object registry for `CONT` frames.
 pub const INFO_FRAME_OBJECT: u16 = 1 << 15;
 
 /// Counts one more Python frame (CPython's recursion limit counts

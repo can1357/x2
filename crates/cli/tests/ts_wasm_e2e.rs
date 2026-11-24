@@ -3176,6 +3176,42 @@ console.log(drive(make("first")), drive(make("second")));
 }
 
 #[test]
+fn js_baseline_class_new_checks_target_and_binds_arguments_once() {
+    let scratch = Scratch::new("baseline_class_new");
+    let script = scratch.write("construct.js", r#"
+let calls = 0;
+class Packet {
+    constructor(a, b, c) { calls++; this.value = a + 10 * b + 100 * c; }
+}
+class Other {
+    constructor(a, b) { calls++; this.value = b - a; }
+}
+function construct(C, n) {
+    let p;
+    for (let i = 0; i < n; i++) p = new C(i, i + 1, i + 2);
+    return p.value;
+}
+console.log(construct(Packet, 2048), construct(Other, 1), calls);
+"#);
+    let (out, log) = run_ok(
+        &["--jit=off", "--baseline=always", "--baseline-hotfunc=64", "--jit-dump=trace", "--gc-verify"],
+        &script,
+    );
+    assert_eq!(out, "227427 1 2049\n", "{log}");
+    baseline_templates(&log, "construct", &["CALL_NATIVE"]);
+    // A template that always fails its guards also compiles without a generic instruction.
+    // Only the changed constructor or a cold site should visit the handler.
+    if let Some(steps) = log
+        .lines()
+        .find_map(|line| line.strip_prefix("[baseline] steps CALL_NATIVE: "))
+    {
+        let (generic, misses) = steps.split_once(" generic, ").unwrap();
+        let misses = misses.strip_suffix(" template misses").unwrap();
+        assert!(generic.parse::<u64>().unwrap() + misses.parse::<u64>().unwrap() < 16, "{log}");
+    }
+}
+
+#[test]
 fn js_constructor_traces_guard_live_construction_and_resume_body_exits() {
     let s = Scratch::new("js_constructors");
     let script = s.write("constructors.js", format!("{CHECK}{CONSTRUCTOR_TRACES}"));
@@ -3207,6 +3243,60 @@ fn js_constructor_traces_guard_live_construction_and_resume_body_exits() {
         }) && function.contains(" depth 1 "),
         "expected receiver allocation and an inlined constructor frame:\n{function}"
     );
+}
+
+#[test]
+fn js_constructor_return_none_keeps_receiver_and_releases_materialized_frames() {
+    let s = Scratch::new("js_constructor_return_none");
+    s.write("packets.js", r#"
+class Packet {
+    constructor(value, observe) {
+        this.value = value;
+        if (observe) observe();
+    }
+}
+export function make(value, observe) { return new Packet(value, observe); }
+"#);
+    let plain = s.write("plain.js", r#"
+import { make } from "./packets.js";
+const count = +process.argv[2];
+let sum = 0;
+for (let i = 0; i < count; i++) sum += make(i, null).value;
+console.log(sum);
+"#);
+    let flags = &["--jit=off", "--baseline=always", "--jit-dump=trace"];
+    // Opcode counters cover the entire process, including module import. Compare
+    // two warmed runs of the same script: 96 more constructor returns must add
+    // exactly zero generic steps or template misses.
+    let constructor_returns = |count, sum| {
+        let output = run(flags, &plain, &[count]);
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{log}");
+        assert_eq!(output.stdout, sum, "{log}");
+        assert!(log.lines().any(|line| line.starts_with("[baseline] compile Packet.__init__:")),
+                "constructor was not compiled:\n{log}");
+        log.lines().filter(|line| line.starts_with("[baseline] steps RETURN_NONE:"))
+            .map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(constructor_returns("32", &b"496\n"[..]),
+               constructor_returns("128", &b"8128\n"[..]));
+
+    // The same return must hand off the frame's locals if the body exposed its frame.
+    let materialized = s.write("capture.py", r#"
+import sys
+from packets import make
+frames = []
+def observe():
+    frames.append(sys._getframe(1))
+for i in range(128):
+    packet = make(i, observe if i == 37 else None)
+    assert packet.value == i
+frame, = frames
+assert frame.f_code.co_name == '__init__'
+assert frame.f_locals['value'] == 37
+assert frame.f_back.f_code.co_name == 'make'
+"#);
+    run_ok(flags, &materialized);
 }
 
 #[test]

@@ -312,7 +312,13 @@ misprediction later. x86-64 uses `jmp`.
 `caller[ret_dst]`, `BASE = caller`, `pc = ret`, `KBASE = kbase_of(caller)`, frame-object flag check
 (`INFO_FRAME_OBJECT` → generic step), then the transfer. An `ENTRY` without a frame object
 pops the depth and leaves the activation with the boxed result as the driver exit word.
-Materialized frames and unsupported continuations or generator returns take the generic step.
+An unmaterialized constructor continuation returns the instance kept at `BASE[-5]`:
+`CONT_INIT` requires a `None` result; JavaScript `new` (`CONT_JS_NEW`) takes this path for
+`RETURN_NONE`. Its explicit `RETURN` goes through the VM, where a returned object replaces
+the instance. The template checks the full extended id, not just its low nibble (also used
+by `CONT_EMIT`). Both constructor frame kinds set `INFO_FRAME_OBJECT` when materialized,
+so a compiled return leaves the frame intact for the VM to preserve its locals and `f_back`.
+Unsupported continuations and generator returns also take the generic step.
 
 On ordinary threaded dispatch a native caller at `JENTER` claims the installed slot and
 uses its C ABI. A declined slot, tracing, counting or an instrumented entry handler keeps
@@ -747,10 +753,10 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     the site's paired native entry/ABI called with the instruction published (the
     descriptor fallback remains for plans without a direct entry); `ERR` leaves
     with `EXIT_RAISE`, a call that switched the tier off continues in the interpreter.
-  - `RETURN` into a `CONT` frame of an `__init__` returning `None` (`CONT_INIT`: the kept
-    instance goes to the call's destination) or of a binary operator's special method
-    returning anything but `NotImplemented` (`CONT_OPERATOR` without the comparison bit: the
-    result goes to the instruction's destination), as `frame::return_cont`.
+  - Constructor continuations (`CONT_INIT`, `CONT_JS_NEW`) return the saved instance as
+    described in §8.2. A binary operator's special method returning anything but
+    `NotImplemented` (`CONT_OPERATOR` without the comparison bit) sends the result to the
+    instruction's destination, as in `frame::return_cont`.
   - `NOP`, `RESUME`; `LOAD_CELL` (a frame slot's cell or a closure entry; an empty cell raises in the
     generic step).
   - `==`/`!=` of two exact strings inside `BR_CMP`: identity, lengths, one code unit of width
@@ -767,8 +773,13 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     arguments: live class guards (identity, metatype and class versions, cached `__init__`),
     room and recursion limit, `baseline::allocate_instance` with the pc published, then the
     `CONT_INIT` frame built in the window as `call::class_from_frame` does and `__init__`'s
-    entry. Every native-call template also checks that the execution copy still holds the
-    opcode it was compiled from (a requickened site reuses its record's fields).
+    entry. For `NATIVE_JS_NEW_CLASS`, the callee must be this interpreter's `JsNew` intrinsic,
+    and the first argument (not the callee) is the cached class. The template checks the live
+    JS initializer and its exact positional arity, allocates with the remaining arguments,
+    and keeps the receiver below a `CONT_JS_NEW` header as `call::js_new_from_frame` does.
+    Other JS constructor plans and argument binding use the VM. Every native-call template
+    also checks that the execution copy still holds the opcode it was compiled from (a
+    requickened site reuses its record's fields).
   - Arithmetic with a constant operand that is no number (`"%s" % x`, `a + ":"`) is a
     generic step: its template could never hit.
   - `CALL_NATIVE` of a cached builtin function (the `NATIVE_FUNCTION`, `len` and `ord`
