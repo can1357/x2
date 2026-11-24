@@ -67,7 +67,7 @@ pub fn compile_eval(source: &str, scope: Scope<'_>) -> Result<EvalCode, CompileE
     let program = parser::parse(source, &arena, Mode::Script, Dialect::JavaScript)?;
     let (environment, global) = match scope {
         Scope::Direct(environment) => (environment, false),
-        Scope::Global => (GLOBAL_ENVIRONMENT, !has_use_strict(&program, source)),
+        Scope::Global => (GLOBAL_ENVIRONMENT, !codegen::has_use_strict(source, program.body)),
     };
     compile_program(program, source, &arena, environment, global, None)
 }
@@ -78,7 +78,7 @@ pub fn compile_eval(source: &str, scope: Scope<'_>) -> Result<EvalCode, CompileE
 pub fn compile_script(source: &str, filename: &str) -> Result<(EvalCode, bool), CompileError> {
     let arena = crate::ParseScratch::new(source.len());
     let program = parser::parse(source, &arena, Mode::Script, Dialect::JavaScript)?;
-    let strict = has_use_strict(&program, source);
+    let strict = codegen::has_use_strict(source, program.body);
     let code = compile_program(program, source, &arena, GLOBAL_ENVIRONMENT, true, Some(filename))?;
     Ok((code, strict))
 }
@@ -127,20 +127,6 @@ fn function_expression<'a>(source: &'a str, arena: &'a ParseArena) -> Result<Pro
     }
 }
 
-/// Whether the directive prologue of `program` holds an exact `"use strict"` directive.
-fn has_use_strict(program: &Program, source: &str) -> bool {
-    for stmt in program.body {
-        let Stmt::Expr(Expr::Str(_, span), _) = stmt else {
-            return false;
-        };
-        let text = source.get(span.start as usize..span.end as usize).unwrap_or("");
-        if text == "\"use strict\"" || text == "'use strict'" {
-            return true;
-        }
-    }
-    false
-}
-
 fn compile_program<'a>(
     mut program: Program<'a>,
     source: &str,
@@ -151,6 +137,9 @@ fn compile_program<'a>(
 ) -> Result<EvalCode, CompileError> {
     let outer: Outer = scope::parse_outer(environment)
         .ok_or_else(|| CompileError::new("internal compiler error: malformed eval environment", 1, 1))?;
+    // Read the strictness before the completion rewrite turns the leading directive into a
+    // store; a direct eval's caller's strictness is not carried into the code unit.
+    let strict = codegen::has_use_strict(source, program.body);
     let mut completion = Completion {
         next: source.len() as u32 + 1,
         arena,
@@ -164,6 +153,7 @@ fn compile_program<'a>(
         analysis.home,
         source,
         script_filename.unwrap_or(FILENAME),
+        strict,
     )?;
     let unit = crate::verified(unit)?;
     Ok(EvalCode {

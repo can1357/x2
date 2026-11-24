@@ -1,0 +1,9 @@
+strict-function: ReferenceError: undeclaredInStrictFunction is not defined
+global after strict function undefined
+sloppy-function: no error 2
+class-field: ReferenceError: undeclaredInField is not defined
+global after class field undefined
+class-method: ReferenceError: undeclaredInMethod is not defined
+class-static: ReferenceError: undeclaredInStaticMethod is not defined
+global after class methods undefined undefined
+object-method: no error 6

@@ -1,0 +1,14 @@
+plain: ReferenceError: undeclaredPlain is not defined
+compound: ReferenceError: undeclaredCompound is not defined
+update: ReferenceError: undeclaredUpdate is not defined
+destructure: ReferenceError: undeclaredElement is not defined
+object-pattern: ReferenceError: undeclaredProp is not defined
+for-of: ReferenceError: undeclaredHead is not defined
+for-in: ReferenceError: undeclaredKey is not defined
+typeof undefined undefined
+settable 2 2
+set accessor 3
+accessor g g
+read-only: TypeError
+frozen 1
+nested-function: ReferenceError: undeclaredNested is not defined

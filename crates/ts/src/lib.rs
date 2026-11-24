@@ -457,6 +457,9 @@ pub struct LazyJsUnit {
     pub form: LazyFuncForm,
     /// Whether the enclosing module is CommonJS.
     pub commonjs: bool,
+    /// Whether the function is strict-mode code: its enclosing code is strict, its own
+    /// body opens with `"use strict"`, or it is a class member.
+    pub strict: bool,
     /// Whether this function is nested inside a non-module scope (`CodeFlags::NESTED`).
     pub is_nested: bool,
     /// Ordered closure captures matching `MAKE_FUNCTION`'s closure slots `0..N`.

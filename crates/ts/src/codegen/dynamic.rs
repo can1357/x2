@@ -65,7 +65,8 @@ impl<'a> Cx<'a> {
 
 /// Compiles the analyzed eval code `body` (statements of the eval body scope `func` in
 /// `table`, parsed from `source`) to its code unit, named `<eval>`. `home` is the home
-/// object `super` uses.
+/// object `super` uses. `strict` is the eval code's own strictness, read from the directive
+/// prologue before the completion rewrite wrapped it in a store.
 pub(crate) fn compile_eval_unit(
     body: &[Stmt],
     table: &ScopeTable,
@@ -73,6 +74,7 @@ pub(crate) fn compile_eval_unit(
     home: Option<BindingId>,
     source: &str,
     filename: &str,
+    strict: bool,
 ) -> Result<CodeUnit, CompileError> {
     let mut cx = Cx {
         t: table,
@@ -81,6 +83,7 @@ pub(crate) fn compile_eval_unit(
         lower_callable_source: false,
         commonjs: false,
         esm: false,
+        base_strict: strict,
         active: None,
         cells: vec![(FuncId::MAX, compiler::CellIdx::new(0)); table.capture_count as usize],
         outer_cells: Vec::new(),

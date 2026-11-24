@@ -25,6 +25,10 @@ throw error ErrorEvent error string true
 throw close CloseEvent 1 "Worker exited abnormally" false
 exit open Event
 exit close CloseEvent 7 "Worker exited abnormally" false
+bare open Event
+bare message ["installed","function",true,false]
+bare terminate returns undefined
+bare close CloseEvent 0 "Worker terminated normally" true
 park open Event
 park message parked
 park terminate returns undefined

@@ -38,7 +38,10 @@
 //!
 //! All code is compiled with strict-mode semantics (module code is strict, and
 //! `tsc` output is strict in practice): block-level function declarations are
-//! block scoped, `this` is not coerced, assignment to an undeclared name throws.
+//! block scoped and `this` is not coerced. An assignment to a name no scope declares
+//! follows the code's own strictness: strict code (module code, a `"use strict"` function
+//! or script, a class body) throws `ReferenceError`, sloppy code writes the global object
+//! (`codegen::Cx::store_unbound`).
 //!
 //! # Node identity
 //!

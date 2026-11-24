@@ -37,6 +37,11 @@ function worker(mode) {
 		process.exit(7);
 	} else if (mode === "quiet") {
 		postMessage(`quiet ${JSON.stringify(workerData)}`);
+	} else if (mode === "bare") {
+		// A bare assignment: `onmessage` is an accessor of the worker's global object, so
+		// the setter installs the handler the scope's getter then reports.
+		onmessage = (event) => postMessage(["bare", event.data]);
+		postMessage(["installed", typeof onmessage, globalThis.onmessage === onmessage, onmessage === null]);
 	} else if (mode === "park") {
 		self.onmessage = () => {};
 		postMessage("parked");
@@ -108,6 +113,14 @@ async function main() {
 	}
 	{
 		const { closed } = start("exit");
+		await closed;
+	}
+	{
+		const { worker, log, closed } = start("bare");
+		worker.onmessage = (event) => {
+			log("message", JSON.stringify(event.data));
+			log("terminate returns", worker.terminate());
+		};
 		await closed;
 	}
 	{

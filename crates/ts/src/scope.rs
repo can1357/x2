@@ -562,7 +562,9 @@ impl ScopeTable<'_> {
     }
 }
 
-fn is_commonjs_wrapper_name(name: &str) -> bool {
+/// Whether `name` is one of the wrapper names the CommonJS prologue binds in a module's
+/// globals (`internal:commonjs`), so it is not an unresolvable reference.
+pub(crate) fn is_commonjs_wrapper_name(name: &str) -> bool {
     matches!(name, "exports" | "require" | "module" | "__filename" | "__dirname")
 }
 

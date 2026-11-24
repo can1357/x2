@@ -697,7 +697,10 @@ impl<'a> Cx<'a> {
                     self.store_assignment(Some(binding), name, value);
                 }
             }
-            None => self.store_global(value, name),
+            // A declaration the analyzer did not bind is a fallback: it declares a name of
+            // the module's own environment, not one of the global object.
+            None if decl => self.store_global(value, name),
+            None => self.store_unbound(value, name),
         }
     }
 
@@ -722,7 +725,7 @@ impl<'a> Cx<'a> {
                 self.reject_readonly_write();
             }
             Some(binding) => self.store_binding(binding, value),
-            None => self.store_global(value, name),
+            None => self.store_unbound(value, name),
         }
     }
 

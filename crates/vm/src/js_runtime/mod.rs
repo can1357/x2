@@ -96,7 +96,7 @@ mod web;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use abi::Value;
+use abi::{FUNC_SLOT, Value};
 use compiler::{CodeFlags, Intrinsic};
 use objects::descr::{self, BoundMethod, NativeFunction};
 use objects::dict::{self, Dict};
@@ -143,6 +143,7 @@ pub use protos::{
     ARRAY_ITER_INDEX, ARRAY_ITER_KIND, ARRAY_ITER_SOURCE, ARRAY_ITER_VALUES, array_iterator_type, repeat_text,
 };
 
+use crate::frame;
 use crate::function::{Function, FunctionField};
 use crate::registry::{StateKey, TypeKey};
 use crate::state::VmThread;
@@ -316,6 +317,7 @@ pub(crate) fn install_language(vm: &mut VmThread) -> PyResult<()> {
         (Intrinsic::JsControl, &control::CONTROL),
         (Intrinsic::JsDirectEval, &dynamic_source::DIRECT_EVAL),
         (Intrinsic::JsPrivate, &private::PRIVATE),
+        (Intrinsic::JsSetGlobal, &JS_SET_GLOBAL),
     ] {
         let value = descr::new_native_function(&mut vm.rt, def, Value::NONE)?;
         vm.set_intrinsic(id, value);
@@ -923,6 +925,10 @@ static JS_IMPORT: MethodDef = MethodDef::method(
     "_js_import",
     NativeFn::Positional { min: 1, max: 4, f: js_import },
 );
+static JS_SET_GLOBAL: MethodDef = MethodDef::method(
+    "_js_set_global",
+    NativeFn::Positional { min: 3, max: 3, f: js_set_global },
+);
 
 /// Installs the default `prototype` of an ordinary JS function after an attribute miss.
 /// Its own namespace holds the value so reads, assignments and `new` share one property.
@@ -955,6 +961,46 @@ fn is_js_object(value: Value) -> bool {
 
 fn js_readonly(rt: &mut Rt, _: Value) -> PyResult<Value> {
     Err(type_error(rt, "Assignment to constant variable."))
+}
+
+/// `Intrinsic::JsSetGlobal(name, value, strict)`: the assignment to a name no scope declares
+/// (ECMAScript `PutValue` on an unresolvable reference).
+///
+/// The property is written on the realm's global object — the running frame's builtins, the
+/// JS globals dict or a `node:vm` context object — through the ordinary property protocol, so
+/// setters run. Sloppy code creates a missing property and ignores a refused store (a
+/// read-only or getter-only property, a proxy trap's `false`); strict code throws the
+/// `ReferenceError` an assignment to an undeclared name raises when the global object has no
+/// such property, and the `TypeError` a refused store raises.
+fn js_set_global(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let (name, value, strict) = (args[0], args[1], js_truthy(args[2]));
+    // SAFETY: natives run with the caller's frame published, or above the bottom sentinel
+    // whose function word is zero.
+    let caller = unsafe { frame::header(rt.thread().base, FUNC_SLOT) };
+    let object = match Gc::<Function>::exact(caller) {
+        Some(caller) => caller.builtins(),
+        None => state_rt(rt, &JS_BUILTINS_KEY),
+    };
+    let key = properties::key(rt, name)?;
+    if strict {
+        if !ops_helpers::has_property(rt, object, key)? {
+            let shown = Gc::<Str>::downcast(key).map_or_else(String::new, rust_text);
+            return Err(throw(
+                rt,
+                &JS_REFERENCE_ERROR_TYPE,
+                Exc::NameError,
+                format_args!("{shown} is not defined"),
+            ));
+        }
+        ops_helpers::set_prop(rt, object, key, value)?;
+        return Ok(Value::UNDEFINED);
+    }
+    if let Some(storage) = Gc::<Dict>::downcast(object) {
+        let _ = properties::assign(rt, storage, key, value)?;
+        return Ok(Value::UNDEFINED);
+    }
+    ops_helpers::set_prop(rt, object, key, value)?;
+    Ok(Value::UNDEFINED)
 }
 
 /// A linked, fixed positional JS constructor that can run in the caller's driver.

@@ -16,7 +16,10 @@
 //!
 //! Modules compile with `OPTIMIZED | JS` like functions (so the tracing and baseline JITs
 //! run top-level loops too): exported bindings live in the module namespace through
-//! `STORE_GLOBAL`/`LOAD_GLOBAL`, everything else in frame slots.
+//! `STORE_GLOBAL`/`LOAD_GLOBAL`, everything else in frame slots. An assignment to a name no
+//! scope declares (`Cx::store_unbound`) writes the global object instead, through
+//! `Intrinsic::JsSetGlobal`; only the CommonJS wrapper names the runtime binds in the
+//! module's globals keep their namespace storage.
 //!
 //! Every unit starts with `ENTER`, then `MAKE_CELL` for its captured parameters (keeping
 //! their value) and function-scope locals, then `RESUME` when resumable. Block-scoped
@@ -94,6 +97,7 @@ fn compile_with(
         lower_callable_source: program.lower_callable_source,
         commonjs,
         esm,
+        base_strict: esm,
         active: None,
         cells: vec![(FuncId::MAX, CellIdx::new(0)); table.capture_count as usize],
         outer_cells: Vec::new(),
@@ -132,6 +136,7 @@ pub(crate) fn compile_analyzed_lazy(
         lower_callable_source: program.lower_callable_source,
         commonjs,
         esm: !commonjs,
+        base_strict: !commonjs,
         active: None,
         cells: vec![(FuncId::MAX, CellIdx::new(0)); table.capture_count as usize],
         outer_cells: Vec::new(),
@@ -178,6 +183,7 @@ pub(crate) fn compile_lazy_unit<'a>(
         lower_callable_source: false,
         commonjs: lazy.commonjs,
         esm: false,
+        base_strict: lazy.strict,
         active: None,
         cells: vec![(FuncId::MAX, CellIdx::new(0)); table.capture_count as usize],
         outer_cells: Vec::new(),
@@ -371,6 +377,9 @@ pub(crate) struct Unit<'a> {
     /// raw receiver and whether `super()` has run (the scope's `super_state`). Set on the
     /// constructor's unit and inherited by its arrows.
     pub ctor_state: Option<(BindingId, BindingId)>,
+    /// Whether this unit is strict-mode code (ECMA-262 §11.2.1): module code, a class body
+    /// or member, a function whose body opens with `"use strict"`, or code nested in one.
+    pub strict: bool,
     /// `co_qualname`.
     pub qualname: Box<str>,
 }
@@ -389,6 +398,10 @@ pub(crate) struct Cx<'a> {
     /// Whether the unit is an ES module, whose body starts with the module record's prologue
     /// ([`Cx::module_prologue`]); scripts and CommonJS modules have none.
     pub esm: bool,
+    /// Whether the code enclosing the root unit is strict: ES module code is, a script or
+    /// CommonJS module is not without its own `"use strict"` directive (checked per unit).
+    /// A lazily compiled unit carries the strictness of the function that declared it.
+    pub base_strict: bool,
     /// The active frame. All emission and register allocation address it directly,
     /// independent of nesting depth. `None` only before/after the outermost unit.
     active: Option<Unit<'a>>,
@@ -459,6 +472,45 @@ fn js_length(body: Body<'_>) -> u32 {
         .iter()
         .take_while(|param| !param.is_rest && param.default.is_none())
         .count() as u32
+}
+
+/// Whether the statement list `body`, read from `source`, opens with an exact `"use strict"`
+/// directive (ECMA-262 §11.2.1): the leading expression statements that are bare string
+/// literals, up to the first other statement.
+pub(crate) fn has_use_strict(source: &str, body: &[Stmt<'_>]) -> bool {
+    for stmt in body {
+        let Stmt::Expr(Expr::Str(_, literal), statement) = stmt else {
+            return false;
+        };
+        // A parenthesized string (`("use strict")`) is not a directive and ends the
+        // prologue; an escaped one (`"use\u0020strict"`) spells something else.
+        if statement.start != literal.start {
+            return false;
+        }
+        let text = source.get(literal.start as usize..literal.end as usize).unwrap_or("");
+        if text == "\"use strict\"" || text == "'use strict'" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the directive prologue of `body`'s statements holds `"use strict"`: function
+/// bodies and module (script) bodies have one, class bodies, static initializers, namespace
+/// bodies and expression-bodied arrows have none.
+fn body_has_use_strict(source: &str, body: Body<'_>) -> bool {
+    match body {
+        Body::Module(stmts) | Body::Function { body: stmts, .. } => has_use_strict(source, stmts),
+        Body::Ctor {
+            explicit: Some((_, stmts)),
+            ..
+        } => has_use_strict(source, stmts),
+        Body::Ctor { explicit: None, .. }
+        | Body::Arrow { .. }
+        | Body::ClassBody(_)
+        | Body::StaticInit(_)
+        | Body::Namespace(_) => false,
+    }
 }
 
 /// `Number::toString()` of a finite or special `f64`, as a property key.
@@ -603,9 +655,38 @@ impl<'a> Cx<'a> {
         self.e().ad(Op::LOAD_GLOBAL, dst, site);
     }
 
+    /// Stores `R[value]` into the module-namespace global `name` (`STORE_GLOBAL`).
     pub(crate) fn store_global(&mut self, value: Reg, name: &str) {
         let site = self.e().global_site(name);
         self.e().ad(Op::STORE_GLOBAL, value, site);
+    }
+
+    /// Stores `R[value]` into the unresolvable name `name`: the store ECMAScript `PutValue`
+    /// performs on a reference no enclosing scope resolves.
+    ///
+    /// The runtime writes the realm's global object (`globalThis`) through its property
+    /// protocol, so an accessor's setter runs, sloppy code creates a missing property and
+    /// strict code throws `ReferenceError` for one. The CommonJS wrapper names the runtime
+    /// binds in a module's globals keep their module-namespace storage.
+    pub(crate) fn store_unbound(&mut self, value: Reg, name: &str) {
+        if self.commonjs && scope::is_commonjs_wrapper_name(name) {
+            self.store_global(value, name);
+            return;
+        }
+        let name_reg = self.alloc();
+        self.load_str(name_reg, name);
+        let strict = self.unit().strict;
+        let strict_reg = self.alloc();
+        self.e().ad(Op::LOAD_BOOL, strict_reg, Flags(u32::from(strict)));
+        let result = self.alloc();
+        self.call_with(
+            Callee::Intrinsic(Intrinsic::JsSetGlobal),
+            &[name_reg, value, strict_reg],
+            result,
+        );
+        self.free_reg(result);
+        self.free_reg(strict_reg);
+        self.free_reg(name_reg);
     }
 
     /// `R[dst] = R[object].name` (`JS_GET_PROP`).
@@ -852,6 +933,27 @@ impl<'a> Cx<'a> {
 
     // ── units ──────────────────────────────────────────────────────────────────
 
+    /// Whether the unit compiled for the function-like scope `kind` with `body` is
+    /// strict-mode code: strict mode is inherited, forced by a class body or member
+    /// (ECMA-262 §11.2.1: every part of a class is strict), and turned on by a function
+    /// body's own `"use strict"` directive.
+    fn unit_strict(&self, kind: FuncKind, body: Body<'a>) -> bool {
+        self.active
+            .as_ref()
+            .map_or(self.base_strict, |parent| parent.strict)
+            || matches!(
+                kind,
+                FuncKind::Method
+                    | FuncKind::Getter
+                    | FuncKind::Setter
+                    | FuncKind::Constructor
+                    | FuncKind::StaticMethod
+                    | FuncKind::ClassBody
+                    | FuncKind::StaticInit
+            )
+            || body_has_use_strict(self.source, body)
+    }
+
     fn unit_flags(&self, func: FuncId) -> CodeFlags {
         let scope = &self.t.funcs[func];
         let mut flags = CodeFlags::JS;
@@ -1030,6 +1132,7 @@ impl<'a> Cx<'a> {
         }
 
         let flags = self.unit_flags(func) | CodeFlags::JS_FUNCTION_METADATA;
+        let strict = self.unit_strict(scope.kind, body);
         let argcount = scope.argcount();
         let js_length = js_length(body);
         let qualname = self.qualname(name);
@@ -1102,6 +1205,7 @@ impl<'a> Cx<'a> {
             kind: scope.kind,
             form,
             commonjs,
+            strict,
             is_nested,
             captures,
             module_constants,
@@ -1198,6 +1302,7 @@ impl<'a> Cx<'a> {
         let enclosing = self.active.as_ref().filter(|_| scope.kind == FuncKind::Arrow);
         let ctor_class = enclosing.and_then(|parent| parent.ctor_class);
         let ctor_state = enclosing.and_then(|parent| parent.ctor_state);
+        let strict = self.unit_strict(scope.kind, body);
         let parent = self.active.replace(Unit {
             func,
             emit,
@@ -1207,6 +1312,7 @@ impl<'a> Cx<'a> {
             ctor_class,
             ctor_initial: None,
             ctor_state,
+            strict,
             qualname,
         });
         self.prologue(func, first_line, matches!(body, Body::Module(_)));

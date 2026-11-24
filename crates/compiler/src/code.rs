@@ -447,6 +447,11 @@ pub enum Intrinsic {
     JsDirectEval,
     /// Creates and accesses lexical private class brands without ordinary property lookup.
     JsPrivate,
+    /// `js_set_global(name, value, strict)`: `PutValue` on an unresolvable reference — the
+    /// assignment to a name no scope declares writes the realm's global object (the frame's
+    /// builtins) through its property protocol; strict code throws a `ReferenceError` when
+    /// the global object has no such property.
+    JsSetGlobal,
 }
 
 impl Constant {
