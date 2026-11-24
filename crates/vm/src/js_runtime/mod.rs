@@ -972,16 +972,36 @@ fn js_readonly(rt: &mut Rt, _: Value) -> PyResult<Value> {
 /// read-only or getter-only property, a proxy trap's `false`); strict code throws the
 /// `ReferenceError` an assignment to an undeclared name raises when the global object has no
 /// such property, and the `TypeError` a refused store raises.
+///
+/// A `node:vm` Script (or a script run in this realm by `runInThisContext`) runs with its
+/// environment proxy as its globals; the proxy owns the realm's global declarative record —
+/// the top-level `let`/`const`/`class` of every script of that realm or context — so the
+/// store goes through it, exactly as `STORE_GLOBAL` does: a `let` updates the binding, a
+/// `const` or `class` raises `TypeError`, and a name the record does not hold reaches the
+/// context object.
 fn js_set_global(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let (name, value, strict) = (args[0], args[1], js_truthy(args[2]));
     // SAFETY: natives run with the caller's frame published, or above the bottom sentinel
     // whose function word is zero.
     let caller = unsafe { frame::header(rt.thread().base, FUNC_SLOT) };
-    let object = match Gc::<Function>::exact(caller) {
-        Some(caller) => caller.builtins(),
-        None => state_rt(rt, &JS_BUILTINS_KEY),
+    let (environment, object) = match Gc::<Function>::exact(caller) {
+        Some(caller) => (caller.globals(), caller.builtins()),
+        None => {
+            let globals = state_rt(rt, &JS_BUILTINS_KEY);
+            (globals, globals)
+        }
     };
     let key = properties::key(rt, name)?;
+    if proxy::is_proxy(rt, environment) {
+        if proxy::set(rt, environment, key, value, environment)? || !strict {
+            return Ok(Value::UNDEFINED);
+        }
+        let shown = Gc::<Str>::downcast(key).map_or_else(String::new, rust_text);
+        return Err(type_error(
+            rt,
+            format_args!("'set' on proxy: trap returned falsish for property '{shown}'"),
+        ));
+    }
     if strict {
         if !ops_helpers::has_property(rt, object, key)? {
             let shown = Gc::<Str>::downcast(key).map_or_else(String::new, rust_text);
