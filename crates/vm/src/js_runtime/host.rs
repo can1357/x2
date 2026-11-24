@@ -1999,6 +1999,10 @@ pub fn block_on(vm: &mut VmThread, p: Value) -> PyResult<Value> {
     if !promise::is_promise(&vm.rt, p) {
         return Ok(p);
     }
+    // Handled before waiting: the waiter takes `p`'s rejection, and a checkpoint inside
+    // `drive_until_settled` reports rejections that are still unhandled. Marking only after
+    // the wait let such a checkpoint report a promise this call was already observing.
+    promise::mark_handled(&vm.rt, p);
     if promise::state(&vm.rt, p) == PromiseState::Pending {
         if defer_to_import(vm, p) {
             return Ok(Value::UNDEFINED);
@@ -2010,7 +2014,6 @@ pub fn block_on(vm: &mut VmThread, p: Value) -> PyResult<Value> {
             ));
         }
     }
-    promise::mark_handled(&vm.rt, p);
     match promise::state(&vm.rt, p) {
         PromiseState::Fulfilled => Ok(promise::result(&vm.rt, p)),
         PromiseState::Rejected => {

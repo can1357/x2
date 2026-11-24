@@ -322,6 +322,46 @@ Promise.resolve().then(() => q.catch(() => console.log("handled by a later job")
     assert!(err.is_empty(), "{err}");
 }
 
+/// A plugin whose asynchronous `onLoad` rejects while a synchronous `import()` waits: the
+/// waiter already observes that promise, so the rejection must reach the `import()` (Bun's
+/// `ResolveMessage`) and not be reported as an unhandled rejection by the checkpoint inside
+/// the wait. The nested loader resolves only after the event loop turns, which is what makes
+/// that checkpoint run while the promise is still pending.
+#[test]
+fn plugin_onload_rejection_rejects_the_import() {
+    let s = Scratch::new("plugin_onload_rejection");
+    s.write("mid.ts", "import { x } from \"@x2-missing-plugin-dep\";\nexport const m = x && x.k;\n");
+    s.write("entry.ts", "import \"./mid.ts?mtime=1\";\nexport const e = 1;\n");
+    let main = s.write(
+        "main.ts",
+        r#"
+import { readFileSync } from "node:fs";
+const dir = import.meta.dir;
+const slow = (p: string) =>
+	(async () => {
+		await new Promise(resolve => setTimeout(resolve, 1));
+		return { contents: readFileSync(p, "utf8"), loader: "ts" };
+	})();
+Bun.plugin({
+	name: "slow-onload",
+	setup(build) {
+		build.onLoad({ filter: /entry\.ts(?:\?mtime=\d+)?$/ }, () => slow(dir + "/entry.ts"));
+		build.onLoad({ filter: /mid\.ts(?:\?mtime=\d+)?$/ }, () => slow(dir + "/mid.ts"));
+	},
+});
+try {
+	await import(dir + "/entry.ts?mtime=1");
+	console.log("RESOLVED");
+} catch (e) {
+	console.log("CAUGHT", (e as Error).name);
+}
+setTimeout(() => console.log("ALIVE"), 20);
+"#,
+    );
+    let err = expect(&[], &main, 0, "CAUGHT ResolveMessage\nALIVE\n");
+    assert!(err.is_empty(), "{err}");
+}
+
 /// `internal:loop` hooks, `nextTick` before promise jobs, intervals, `unref`, numeric
 /// `clearTimeout`, `onIdle`, `setExitCode`, and the timer handles' `Symbol.toPrimitive` and
 /// `Symbol.dispose`.
