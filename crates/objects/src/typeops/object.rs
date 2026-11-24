@@ -389,6 +389,14 @@ fn object_set_class(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<
             "__class__ assignment only supported for mutable types or ModuleType subclasses",
         ));
     }
+    // A JS class may receive an instance before allocating one itself. Compare the
+    // final storage layout, not the undecided trailing-dict layout.
+    if crate::instance::has_inline_dict(old.layout())
+        && !new.js_prototype.get().is_unbound()
+        && new.inline_capacity().is_none()
+    {
+        crate::instance::capacity(rt, new);
+    }
     mro::check_compatible(rt, old, new, "__class__")?;
     attrs::materialize_inline(rt, this)?;
     let Some(header) = object_of(this) else {
