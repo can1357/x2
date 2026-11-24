@@ -37,11 +37,11 @@ impl Modulus {
 
     /// The Montgomery product `x·y·R^-1` in `(0, 2p)`, for `x·y < p·2^64`.
     #[inline(always)]
-    fn mul(self, x: u64, y: u64) -> u64 {
-        let t = u128::from(x) * u128::from(y);
+    const fn mul(self, x: u64, y: u64) -> u64 {
+        let t = x as u128 * y as u128;
         // `m·p` agrees with `t` in the low word, so `t - m·p` is `(hi - mp)·2^64` exactly.
         let m = (t as u64).wrapping_mul(self.inv);
-        let mp = ((u128::from(m) * u128::from(self.p)) >> 64) as u64;
+        let mp = ((m as u128 * self.p as u128) >> 64) as u64;
         ((t >> 64) as u64).wrapping_sub(mp).wrapping_add(self.p)
     }
 
@@ -53,7 +53,7 @@ impl Modulus {
 
     /// The fully reduced Montgomery product.
     #[inline(always)]
-    fn mul_reduced(self, x: u64, y: u64) -> u64 {
+    const fn mul_reduced(self, x: u64, y: u64) -> u64 {
         self.reduce(self.mul(x, y))
     }
 
@@ -70,12 +70,12 @@ impl Modulus {
     }
 
     /// The Montgomery form `x·R mod p` of any word.
-    fn to_form(self, x: u64) -> u64 {
+    const fn to_form(self, x: u64) -> u64 {
         self.mul_reduced(x, self.r2)
     }
 
     /// `base^exponent` of a reduced Montgomery form.
-    fn pow(self, mut base: u64, mut exponent: u64) -> u64 {
+    const fn pow(self, mut base: u64, mut exponent: u64) -> u64 {
         let mut result = self.one;
         while exponent != 0 {
             if exponent & 1 != 0 {
@@ -167,7 +167,9 @@ impl Plan {
             omega = q.pow(w, m as u64);
             omega_inv = q.mul_reduced(omega, omega);
         }
-        let scale = q.to_form(q.pow(q.to_form(n as u64), q.p - 2));
+        // n divides p-1, so -((p-1)/n) is its inverse modulo p.
+        let n_inv = q.p - (q.p - 1) / n as u64;
+        let scale = q.to_form(q.to_form(n_inv));
         Self { m, forward, backward, up, down, omega, omega_inv, scale }
     }
 }
@@ -201,6 +203,14 @@ fn load(q: Modulus, source: &[u64], dest: &mut [u64]) {
     dest[source.len()..].fill(0);
 }
 
+/// The pair `(x+y, x-y)` modulo `p2 = 2p`, all inputs and outputs below `p2`.
+#[inline(always)]
+fn butterfly(x: u64, y: u64, p2: u64) -> (u64, u64) {
+    let sum = x + y;
+    let diff = x + p2 - y;
+    (if sum >= p2 { sum - p2 } else { sum }, if diff >= p2 { diff - p2 } else { diff })
+}
+
 /// Decimation in frequency: natural-order values in `[0, 2p)` become their transform in
 /// `[0, 2p)`, each radix-2 block in bit-reversed order.
 fn forward(q: Modulus, plan: &Plan, a: &mut [u64]) {
@@ -210,7 +220,7 @@ fn forward(q: Modulus, plan: &Plan, a: &mut [u64]) {
     }
     let p2 = 2 * q.p;
     let mut len = m / 2;
-    while len > 1 {
+    while len > 2 {
         let twiddles = &plan.forward[len..2 * len];
         for block in a.chunks_exact_mut(2 * len) {
             let (low, high) = block.split_at_mut(len);
@@ -223,13 +233,20 @@ fn forward(q: Modulus, plan: &Plan, a: &mut [u64]) {
         }
         len /= 2;
     }
-    // The last layer's only twiddle is 1.
-    for pair in a.chunks_exact_mut(2) {
-        let (u, v) = (pair[0], pair[1]);
-        let sum = u + v;
-        pair[0] = if sum >= p2 { sum - p2 } else { sum };
-        let difference = u + p2 - v;
-        pair[1] = if difference >= p2 { difference - p2 } else { difference };
+    // Fuse the last two layers in registers. Of their four twiddles only the
+    // quarter-turn on the odd difference is not one.
+    if m >= 4 {
+        let w = plan.forward[3];
+        for v in a.as_chunks_mut::<4>().0 {
+            let (s0, d0) = butterfly(v[0], v[2], p2);
+            let (s1, d1) = butterfly(v[1], v[3], p2);
+            (v[0], v[1]) = butterfly(s0, s1, p2);
+            (v[2], v[3]) = butterfly(d0, q.mul(d1, w), p2);
+        }
+    } else {
+        for [x, y] in a.as_chunks_mut::<2>().0 {
+            (*x, *y) = butterfly(*x, *y, p2);
+        }
     }
 }
 
@@ -238,14 +255,20 @@ fn forward(q: Modulus, plan: &Plan, a: &mut [u64]) {
 fn inverse(q: Modulus, plan: &Plan, a: &mut [u64]) {
     let m = plan.m;
     let p2 = 2 * q.p;
-    for pair in a.chunks_exact_mut(2) {
-        let (u, t) = (pair[0], pair[1]);
-        let sum = u + t;
-        pair[0] = if sum >= p2 { sum - p2 } else { sum };
-        let difference = u + p2 - t;
-        pair[1] = if difference >= p2 { difference - p2 } else { difference };
+    if m >= 4 {
+        let w = plan.backward[3];
+        for v in a.as_chunks_mut::<4>().0 {
+            let (s0, d0) = butterfly(v[0], v[1], p2);
+            let (s1, d1) = butterfly(v[2], v[3], p2);
+            (v[0], v[2]) = butterfly(s0, s1, p2);
+            (v[1], v[3]) = butterfly(d0, q.mul(d1, w), p2);
+        }
+    } else {
+        for [x, y] in a.as_chunks_mut::<2>().0 {
+            (*x, *y) = butterfly(*x, *y, p2);
+        }
     }
-    let mut len = 2;
+    let mut len = 4;
     while len < m {
         let twiddles = &plan.backward[len..2 * len];
         for block in a.chunks_exact_mut(2 * len) {
@@ -337,9 +360,11 @@ pub(super) fn multiply(a: &[u64], b: Option<&[u64]>, out: &mut [u64]) {
 fn combine(residues: &[u64], n: usize, scales: [u64; 3], coefficients: usize, out: &mut [u64]) {
     let [q1, q2, q3] = MODULI;
     // Montgomery forms of p1^-1 mod p2, p1^-1 mod p3 and p2^-1 mod p3.
-    let c12 = q2.pow(q2.to_form(q1.p), q2.p - 2);
-    let c13 = q3.pow(q3.to_form(q1.p), q3.p - 2);
-    let c23 = q3.pow(q3.to_form(q2.p), q3.p - 2);
+    let (c12, c13, c23) = const {
+        let [q1, q2, q3] = MODULI;
+        (q2.pow(q2.to_form(q1.p), q2.p - 2), q3.pow(q3.to_form(q1.p), q3.p - 2),
+         q3.pow(q3.to_form(q2.p), q3.p - 2))
+    };
     let p12 = u128::from(q1.p) * u128::from(q2.p);
     let (p12_low, p12_high) = (p12 as u64, (p12 >> 64) as u64);
     let (first, rest) = residues.split_at(n);

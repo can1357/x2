@@ -75,7 +75,10 @@ pub(super) const fn scratch_len(n: usize) -> usize {
 pub(super) fn multiply(a: &[u64], b: &[u64]) -> Vec<u64> {
     let mut out = vec![0; a.len() + b.len()];
     if !a.is_empty() && !b.is_empty() {
-        let mut scratch = vec![0; scratch_len(a.len().max(b.len()))];
+        // Only the recursive products use this workspace, not schoolbook or the transform.
+        let m = a.len().min(b.len());
+        let workspace = if (KARATSUBA..TRANSFORM).contains(&m) { scratch_len(a.len().max(b.len())) } else { 0 };
+        let mut scratch = vec![0; workspace];
         mul_into(a, b, &mut out, &mut scratch);
     }
     out
@@ -85,7 +88,8 @@ pub(super) fn multiply(a: &[u64], b: &[u64]) -> Vec<u64> {
 pub(super) fn square(a: &[u64]) -> Vec<u64> {
     let mut out = vec![0; 2 * a.len()];
     if !a.is_empty() {
-        let mut scratch = vec![0; scratch_len(a.len())];
+        let workspace = if (KARATSUBA_SQUARE..TRANSFORM_SQUARE).contains(&a.len()) { scratch_len(a.len()) } else { 0 };
+        let mut scratch = vec![0; workspace];
         sqr_into(a, &mut out, &mut scratch);
     }
     out
@@ -98,10 +102,7 @@ pub(super) fn mul_into(a: &[u64], b: &[u64], out: &mut [u64], scratch: &mut [u64
     let (n, m) = (a.len(), b.len());
     debug_assert_eq!(out.len(), n + m);
     if m < KARATSUBA {
-        out.fill(0);
-        if m > 0 {
-            magnitude::mul(a, b, out);
-        }
+        magnitude::mul(a, b, out);
     } else if m >= TRANSFORM {
         transform(kernel(), a, Some(b), out);
     } else if m <= n.div_ceil(2) {

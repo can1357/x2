@@ -36,6 +36,38 @@ function divide() {
     }
     return 'no error';
 }
+function signedRemainders() {
+    const min = -(2n ** 63n);
+    const divisors = [8n, -8n, min, 1n, -1n, 7n];
+    for (let i = 0; i < 1800; ++i) {
+        const d = divisors[Math.floor(i / 300)];
+        const x = i % 3 === 0 ? min : BigInt(i % 2 ? -i : i);
+        if (x % d !== x - (x / d) * d) throw new Error("bad signed remainder");
+    }
+}
+// Change the operand signs, then the product width and the divisor class after warmup.
+function productRemainders() {
+    let modulus = (1n << 256n) - (1n << 44n) + 59n;
+    for (let i = 0; i < 800; ++i) {
+        const m = i >= 650 ? 1n << 1400n : modulus;
+        const x = i % 2 ? m - 7n : 7n - m;
+        const y = m + 11n;
+        const r = x * y % m;
+        if (r !== (i % 2 ? m - 77n : 77n - m)) throw new Error("bad product remainder");
+    }
+    for (let i = 0; i <= 500; ++i) {
+        const x = (1n << 180n) - 1n;
+        if (i === 500) modulus = 0n;
+        try {
+            const r = x * x % modulus;
+            if (i === 500 || r < 0n) throw new Error("missing RangeError");
+        } catch (e) {
+            if (i !== 500 || !(e instanceof RangeError)) throw e;
+        }
+    }
+}
+productRemainders();
+signedRemainders();
 console.log(words());
 console.log(overflow());
 console.log(divide());

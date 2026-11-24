@@ -23,6 +23,12 @@ Each starts with `GcHeader`. Details and pitfalls are in the reports named.
 | `Cell` | one `Value` (may be Unbound). Closures never point into frames. | 04 §4.5 |
 | `Code` | §2.6 | 08 §4.6 |
 
+Arithmetic on two JS BigInts with inline limb arrays borrows those arrays directly
+for the same magnitude arithmetic as Python (with truncating JS division). The
+product of nonzero normalized `n`- and `m`-limb operands has `n+m` or `n+m-1`
+limbs: an inline product with at least three guaranteed limbs needs only one
+allocation and one top-word test, never an intermediate Python value.
+
 One byte per bucket, immediately before the dict's index table, records the low byte
 of the sentinel to write on deletion. These bytes are left untouched until the first
 displaced insertion; until then, the mode byte proves deletion can always leave an

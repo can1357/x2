@@ -177,11 +177,11 @@ pub fn mul_word(a: &[u64], word: u64, dest: &mut [u64]) -> usize {
     a.len() + usize::from(carry != 0)
 }
 
-/// Multiplies normalized magnitudes into zeroed caller-provided scratch.
+/// Multiplies magnitudes into caller-provided scratch; no prior contents are read.
 pub fn mul(a: &[u64], b: &[u64], mut out: &mut [u64]) -> usize {
     if let (Some(x), Some(y)) = (a.as_array::<4>(), b.as_array::<4>()) {
         // Fixed-width operands let LLVM keep the four partial products in registers.
-        add_product_block(x, y, &mut out[..8]);
+        product_block::<4, false>(x, y, &mut out[..8]);
         return 8;
     }
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
@@ -189,30 +189,43 @@ pub fn mul(a: &[u64], b: &[u64], mut out: &mut [u64]) -> usize {
         return mul_word(a, word, out);
     }
     let (blocks, tail) = b.as_chunks::<4>();
-    for block in blocks {
-        add_product_block(a, block, out);
+    if let Some((first, rest)) = blocks.split_first() {
+        product_block::<4, false>(a, first, out);
         out = &mut out[4..];
-    }
-    match tail {
-        [] => {}
-        &[x] => add_product_block(a, &[x], out),
-        &[x, y] => add_product_block(a, &[x, y], out),
-        &[x, y, z] => add_product_block(a, &[x, y, z], out),
-        _ => unreachable!("tail of four-limb chunks"),
+        for block in rest {
+            product_block::<4, true>(a, block, out);
+            out = &mut out[4..];
+        }
+        product_tail::<true>(a, tail, out);
+    } else if b.is_empty() {
+        out[..a.len()].fill(0);
+    } else {
+        product_tail::<false>(a, tail, out);
     }
     a.len() + b.len()
 }
 
-/// Add `a * block` to the previous blocks' overlap in `out[..a.len()]`. The next
+#[inline]
+fn product_tail<const ADD: bool>(a: &[u64], tail: &[u64], out: &mut [u64]) {
+    match tail {
+        [] => {}
+        &[x] => product_block::<1, ADD>(a, &[x], out),
+        &[x, y] => product_block::<2, ADD>(a, &[x, y], out),
+        &[x, y, z] => product_block::<3, ADD>(a, &[x, y, z], out),
+        _ => unreachable!("tail of four-limb chunks"),
+    }
+}
+
+/// Write `a * block`, adding the previous blocks' overlap in `out[..a.len()]` if `ADD`. The next
 /// `N` limbs have no previous contribution. Keep the unfinished columns in a fixed-size
 /// window: each input limb finalizes one output limb, not one store per partial product.
 #[inline]
-fn add_product_block<const N: usize>(a: &[u64], block: &[u64; N], out: &mut [u64]) {
+fn product_block<const N: usize, const ADD: bool>(a: &[u64], block: &[u64; N], out: &mut [u64]) {
     let (digits, top) = out.split_at_mut(a.len());
     let mut window = [0; N];
     for (digit, &word) in digits.iter_mut().zip(a) {
         let mut carry;
-        (*digit, carry) = word.carrying_mul_add(block[0], window[0], *digit);
+        (*digit, carry) = word.carrying_mul_add(block[0], window[0], if ADD { *digit } else { 0 });
         for i in 1..N {
             (window[i - 1], carry) = word.carrying_mul_add(block[i], window[i], carry);
         }
@@ -548,6 +561,38 @@ pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if quotient_is_one(a, b) {
         return sub(a, b, out);
     }
+    // The common double-width field product. Fixed-size slices keep the entire
+    // multiply-add window in registers; no prime or coefficient is hard-coded.
+    if let [low, u64::MAX, u64::MAX, u64::MAX] = *b
+        && low != 0 && a.len() == 8
+    {
+        let blocks = a.as_array::<8>().expect("eight-word product");
+        let c = low.wrapping_neg();
+        let mut carry = 0;
+        let mut r = [0; 4];
+        for i in 0..4 {
+            (r[i], carry) = blocks[4 + i].carrying_mul_add(c, blocks[i], carry);
+        }
+        // Fold the remaining high word. If this addition itself wraps at 2^256,
+        // the wrapped value is below c², so its final +c fits in two words.
+        let extra = u128::from(carry) * u128::from(c);
+        let (lo, c0) = r[0].overflowing_add(extra as u64);
+        let (hi, c1) = r[1].carrying_add((extra >> 64) as u64, c0);
+        let (mid, c2) = r[2].overflowing_add(u64::from(c1));
+        let (top, wrap) = r[3].overflowing_add(u64::from(c2));
+        if wrap {
+            let value = (u128::from(hi) << 64 | u128::from(lo)) + u128::from(c);
+            out[0] = value as u64;
+            out[1] = (value >> 64) as u64;
+            return 2;
+        }
+        if lo >= low && hi & mid & top == u64::MAX {
+            out[0] = lo - low;
+            return 1;
+        }
+        out[..4].copy_from_slice(&[lo, hi, mid, top]);
+        return 4;
+    }
     if let Some(len) = reduce_near_radix(|| a.iter().copied(), b.iter().copied(), out) {
         return len;
     }
@@ -749,6 +794,14 @@ mod tests {
                     let mut out = vec![0; k];
                     let n = reduce_near_radix(|| a.iter().copied(), modulus.iter().copied(), &mut out).unwrap();
                     assert_eq!(big_from_limbs(&out[..n]), big_from_limbs(&a) % &m);
+                    if k == 4 && len == 8 {
+                        // Run the fixed-width kernel as well, including a high carry folding twice.
+                        for top in [1, 1 << 63, u64::MAX] {
+                            a[7] = top;
+                            let n = remainder(&a, &modulus, &mut out);
+                            assert_eq!(big_from_limbs(&out[..n]), big_from_limbs(&a) % &m);
+                        }
+                    }
                 }
             }
         }
@@ -756,10 +809,11 @@ mod tests {
 
     #[test]
     fn product_blocks_carry_across_full_and_partial_windows() {
-        for n in 4..=11 {
+        for n in 0..=11 {
             let a = [u64::MAX; 11];
             let b = &a[..n];
-            let mut out = [0; 22];
+            // Recursive products reuse scratch containing earlier partial products.
+            let mut out = [0xdead_beef; 22];
             let len = mul(&a, b, &mut out);
             // (B^11 - 1)(B^n - 1) = B^(11+n) - B^11 - B^n + 1.
             assert_eq!(big_from_limbs(&out[..len]), big_from_limbs(&a) * big_from_limbs(b));

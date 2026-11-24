@@ -285,7 +285,7 @@ fn javascript_bigint_words_stay_in_traces() {
         &["--jit=on", "--baseline=off", "--jit-dump=ir,asm,trace"],
         program,
     );
-    for operation in [" MULOV ", " NEWBIGINT ", "js_bigint_binary", "js_bigint_compare"] {
+    for operation in [" MULOV ", " NEWBIGINT ", "js_bigint_binary", "js_bigint_compare", "js_bigint_mulmod"] {
         assert!(listing.contains(operation), "missing {operation}:\n{listing}\n{log}");
     }
     for refusal in ["generic instruction in an inlined frame", "mostly fallback"] {

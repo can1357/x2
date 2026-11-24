@@ -1645,6 +1645,7 @@ pub fn joins_surrogates(left: Gc<Str>, right: Gc<Str>) -> bool {
 }
 
 /// Whether concatenating this sequence joins a surrogate pair across a boundary.
+#[inline(always)]
 fn sequence_joins_surrogates(parts: impl Iterator<Item = Gc<Str>>) -> bool {
     let mut previous: Option<Gc<Str>> = None;
     for text in parts {

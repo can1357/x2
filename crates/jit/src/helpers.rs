@@ -56,7 +56,7 @@ mod js_base {
     pub(super) const shapes: u16 = natives + super::natives::COUNT as u16;
 }
 
-const CORE_COUNT: usize = TRACE_NATIVE_DIRECT.0 as usize + 1;
+const CORE_COUNT: usize = JS_BIGINT_MULMOD.0 as usize + 1;
 const HELPER_COUNT: usize = js_base::shapes as usize + shapes::COUNT;
 
 
@@ -657,6 +657,8 @@ pub const CAPTURE_FUNCTION: CallId = CallId(141);
 /// A guarded native definition's checked trace body, with a known receiver and positional
 /// arity (at most two). Like `TRACE_NATIVE`, may decline before any visible effect.
 pub const TRACE_NATIVE_DIRECT: CallId = CallId(142);
+/// Fused truncating `(a*b)%m` on guarded JS BigInts, or `MISSING` to replay at `*`.
+pub const JS_BIGINT_MULMOD: CallId = CallId(143);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -783,6 +785,19 @@ unsafe extern "C" fn js_bigint_binary(th: *mut Thread, a: Value, b: Value, op: u
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
     to_abi(vm::js_runtime::js_bigint_binary(rt, BinOp::ALL[op as usize], a, b))
+}
+
+/// [`JS_BIGINT_MULMOD`].
+///
+/// # Safety
+/// The trace supplies three live JS BigInts, with `th` published.
+unsafe extern "C" fn js_bigint_mulmod(th: *mut Thread, a: Value, b: Value, m: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    match objects::numeric::js_product_remainder(rt, a, b, m) {
+        Some(result) => allocated(rt, result),
+        None => Value::MISSING.to_bits(),
+    }
 }
 
 /// [`JS_BIGINT_UNARY`].
@@ -1922,6 +1937,7 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             IrType::VAL,
             ALLOC_RAISE_STORE,
         ),
+        entry("js_bigint_mulmod", js_bigint_mulmod as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
     ]
 }
 
@@ -4851,6 +4867,7 @@ mod tests {
             (NEW_CELL, "new_cell"),
             (CAPTURE_FUNCTION, "capture_function"),
             (TRACE_NATIVE_DIRECT, "trace_native_direct"),
+            (JS_BIGINT_MULMOD, "js_bigint_mulmod"),
         ];
         assert_eq!(names.len(), CORE_COUNT, "every common helper has an id");
         for (id, name) in names {

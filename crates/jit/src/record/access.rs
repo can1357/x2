@@ -3918,13 +3918,13 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
     }
 }
 
-/// A captured RHS of a fused case conversion and comparison. Do not stage the
-/// LOAD_CELL destination: all guards still resume before the original conversion.
-pub(super) fn captured_string(rec: &mut Recorder, index: usize) -> RecResult<IrRef> {
+/// A cell read participating in a fused group. Do not stage the LOAD_CELL
+/// destination: all guards still resume before the original producer.
+pub(super) fn captured_operand(rec: &mut Recorder, index: usize, ty: IrType) -> RecResult<IrRef> {
     let Some((cell, _)) = cell_ref(rec, index, true)? else {
-        return Err(Abort("fused comparison lost its capture"));
+        return Err(Abort("fused operation lost its capture"));
     };
-    rec.emit(IrOp::FLOAD, IrType::STR.guarded(), cell.0, Field::CellContents as u16)
+    rec.emit(IrOp::FLOAD, ty.guarded(), cell.0, Field::CellContents as u16)
 }
 
 fn lazy_slot(rec: &Recorder, index: usize) -> Option<usize> {

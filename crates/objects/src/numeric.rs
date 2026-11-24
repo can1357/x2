@@ -202,8 +202,6 @@ fn integer_fallback<const TRUNCATE: bool>(
 /// computed straight into the one Python integer allocated (`int::from_fill`). `None` for
 /// other operators and for wide operands.
 fn medium_binary<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp, left: Value, right: Value) -> Option<PyResult<Value>> {
-    use int::magnitude::{add, mul, order, quotient, remainder, sub, sub_from};
-
     // Multiplication by a single native word needs neither a second limb view nor a
     // schoolbook matrix. Powers of two are a shift of the magnitude, independent of sign.
     if op == BinOp::Mul && (left.is_int_or_bool() || right.is_int_or_bool()) {
@@ -238,82 +236,146 @@ fn medium_binary<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp,
     let (mut low_a, mut low_b) = ([0; 2], [0; 2]);
     let (neg_a, a) = int::limbs(&left, &mut low_a)?;
     let (neg_b, b) = int::limbs(if square { &left } else { &right }, &mut low_b)?;
-    // The kernel, its operands, the result's sign and an upper bound on its limbs.
-    let (op, a, b, negative, capacity) = match op {
+    let rhs = if square { left } else { right };
+    Some(magnitude_arithmetic::<TRUNCATE>(rt, out, op, (left, neg_a, a), (rhs, neg_b, b)))
+}
+
+/// The binary kernel for a pair already known to be heap integers. When both digit
+/// arrays live in their objects, borrow them directly instead of probing the word
+/// kernel and redispatching. Neither operand can be zero in this representation.
+pub fn js_magnitude_arithmetic(
+    rt: &mut Rt, op: BinOp, left: crate::Gc<int::BigInt>, right: crate::Gc<int::BigInt>,
+) -> Option<PyResult<Value>> {
+    if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod) {
+        return None;
+    }
+    let (neg_a, a) = left.magnitude()?;
+    let (neg_b, b) = right.magnitude()?;
+    let lhs = (left.value(rt), neg_a, a);
+    let rhs = (right.value(rt), neg_b, b);
+    Some(magnitude_arithmetic::<true>(rt, int::Output::Js(left.ty()), op, lhs, rhs))
+}
+
+/// Whether two observed integer operands fit the temporary product of [`js_product_remainder`].
+pub fn inline_product_fits(left: Value, right: Value) -> bool {
+    int::magnitude_bits(left).div_ceil(64) + int::magnitude_bits(right).div_ceil(64) <= int::MEDIUM_LIMBS as u64
+}
+
+/// Truncating `(left * right) % modulus` on inline magnitudes. The product is
+/// temporary scratch, not a GC object. `None` retries the original operations
+/// (including a zero divisor, a wide operand, or a product too long for the
+/// inline division workspace). Callers eliding a box must exclude observers.
+pub fn js_product_remainder(
+    rt: &mut Rt, left: Value, right: Value, modulus: Value,
+) -> Option<PyResult<Value>> {
+    let ty = int::js_object(left)?.ty();
+    let (mut la, mut lb, mut lm) = ([0; 2], [0; 2], [0; 2]);
+    let (na, a) = int::limbs(&left, &mut la)?;
+    let (nb, b) = int::limbs(&right, &mut lb)?;
+    let (_, m) = int::limbs(&modulus, &mut lm)?;
+    if m.is_empty() || a.len() + b.len() > int::MEDIUM_LIMBS {
+        return None;
+    }
+    if a.is_empty() || b.is_empty() {
+        return Some(int::Output::Js(ty).word(rt, 0));
+    }
+    let mut words = [0; int::MEDIUM_LIMBS];
+    int::magnitude::mul(a, b, &mut words);
+    let capacity = a.len() + b.len();
+    let n = capacity - usize::from(words[capacity - 1] == 0);
+    let product = &words[..n];
+    let neg = na != nb;
+    let result = match int::magnitude::order(product, m) {
+        Ordering::Less => int::Output::Js(ty).fill(rt, neg, n, |dest| {
+            dest.copy_from_slice(product);
+            n
+        }),
+        Ordering::Equal => int::Output::Js(ty).word(rt, 0),
+        Ordering::Greater => int::from_fill::<true>(rt, ty, neg, m.len(), |dest| {
+            int::magnitude::remainder(product, m, dest)
+        }),
+    };
+    black_box((left, right, modulus));
+    Some(result)
+}
+
+fn magnitude_arithmetic<const TRUNCATE: bool>(
+    rt: &mut Rt, out: int::Output, op: BinOp, (left, neg_a, a): (Value, bool, &[u64]),
+    (right, neg_b, b): (Value, bool, &[u64]),
+) -> PyResult<Value> {
+    use int::magnitude::{add, mul, order, quotient, remainder, sub, sub_from};
+
+    let ty = out.ty(rt);
+    let result = match op {
         BinOp::Add | BinOp::Sub => {
             let neg_b = neg_b ^ (op == BinOp::Sub);
             if neg_a == neg_b {
-                (BinOp::Add, a, b, neg_a, a.len().max(b.len()) + 1)
-            } else if order(a, b).is_lt() {
-                (BinOp::Sub, b, a, neg_b, b.len())
+                int::from_fill::<TRUNCATE>(rt, ty, neg_a, a.len().max(b.len()) + 1, |dest| add(a, b, dest))
             } else {
-                (BinOp::Sub, a, b, neg_a, a.len())
+                let (big, small, neg) = if order(a, b).is_lt() { (b, a, neg_b) } else { (a, b, neg_a) };
+                int::from_fill::<TRUNCATE>(rt, ty, neg, big.len(), |dest| sub(big, small, dest))
             }
         }
-        BinOp::Mul => (op, a, b, neg_a != neg_b, a.len() + b.len()),
+        BinOp::Mul => {
+            let negative = neg_a != neg_b;
+            let capacity = a.len() + b.len();
+            // For normalized nonzero factors at most the top product limb can vanish.
+            // Thus from four limbs of capacity up the result cannot fold back to i128.
+            if !a.is_empty() && !b.is_empty() && (4..=int::MEDIUM_LIMBS).contains(&capacity) {
+                int::inline_product(rt, ty, negative, a, b)
+            } else {
+                int::from_fill::<TRUNCATE>(rt, ty, negative, capacity, |dest| {
+                    if a.len() > 8 && left == right {
+                        int::magnitude::square(a, dest)
+                    } else {
+                        mul(a, b, dest)
+                    }
+                })
+            }
+        }
         BinOp::FloorDiv | BinOp::Mod if b.is_empty() => {
-            return Some(Err(rt.raise(Exc::ZeroDivisionError, "division by zero")));
+            return Err(rt.raise(Exc::ZeroDivisionError, "division by zero"));
         }
         BinOp::FloorDiv => {
             let negative = neg_a != neg_b;
             if order(a, b).is_lt() {
-                // `|left| < |right|`: 0, or -1 for a nonzero `left` of the other sign.
-                return Some(out.word(rt, -i128::from(!TRUNCATE && negative && !a.is_empty())));
+                return out.word(rt, -i128::from(!TRUNCATE && negative && !a.is_empty()));
             }
-            // Flooring a negative quotient adds one to its magnitude, which can carry.
             let capacity = a.len() - b.len() + 1 + usize::from(!TRUNCATE && negative);
-            (op, a, b, negative, capacity)
-        }
-        _ => {
-            match order(a, b) {
-                Ordering::Less if TRUNCATE || neg_a == neg_b || a.is_empty() => {
-                    return Some(out.convert(rt, left));
-                }
-                Ordering::Less => {
-                    let result = out.fill(rt, neg_b, b.len(), |dest| sub(b, a, dest));
-                    black_box((left, right));
-                    return Some(result);
-                }
-                Ordering::Equal => return Some(out.word(rt, 0)),
-                Ordering::Greater => {}
-            }
-            (op, a, b, if TRUNCATE { neg_a } else { neg_b }, b.len())
-        }
-    };
-    // Avoid an output-format branch in the fill loop and allocator. The type was chosen
-    // by the const-specialized caller, not inspected on either operand.
-    let result = int::from_fill::<TRUNCATE>(rt, out.ty(rt), negative, capacity, |out| match op {
-        BinOp::Add => add(a, b, out),
-        BinOp::Sub => sub(a, b, out),
-        // For small magnitudes the square's separate diagonal/carry pass costs more
-        // than it saves in cross-products. Use the ordinary product for those.
-        BinOp::Mul if a.len() > 8 && (square || left == right) => int::magnitude::square(a, out),
-        BinOp::Mul => mul(a, b, out),
-        BinOp::FloorDiv => {
-            if quotient(a, b, out) && !TRUNCATE && negative {
-                for digit in out.iter_mut() {
-                    let carry;
-                    (*digit, carry) = digit.overflowing_add(1);
-                    if !carry {
-                        break;
+            int::from_fill::<TRUNCATE>(rt, ty, negative, capacity, |dest| {
+                if quotient(a, b, dest) && !TRUNCATE && negative {
+                    for digit in &mut *dest {
+                        let carry;
+                        (*digit, carry) = digit.overflowing_add(1);
+                        if !carry {
+                            break;
+                        }
                     }
                 }
-            }
-            out.len()
+                dest.len()
+            })
         }
-        _ => {
-            // Floor modulo: a nonzero remainder of operands with different signs is `b - r`.
-            let len = remainder(a, b, out);
-            if !TRUNCATE && neg_a != neg_b && out[..len].iter().any(|&digit| digit != 0) {
-                sub_from(b, out, len)
-            } else {
-                len
+        BinOp::Mod => match order(a, b) {
+            Ordering::Less if TRUNCATE || neg_a == neg_b || a.is_empty() => out.convert(rt, left),
+            Ordering::Less => int::from_fill::<TRUNCATE>(rt, ty, neg_b, b.len(), |dest| sub(b, a, dest)),
+            Ordering::Equal => out.word(rt, 0),
+            Ordering::Greater => {
+                let negative = if TRUNCATE { neg_a } else { neg_b };
+                int::from_fill::<TRUNCATE>(rt, ty, negative, b.len(), |dest| {
+                    let len = remainder(a, b, dest);
+                    if !TRUNCATE && neg_a != neg_b && dest[..len].iter().any(|&digit| digit != 0) {
+                        sub_from(b, dest, len)
+                    } else {
+                        len
+                    }
+                })
             }
-        }
-    });
-    // `a` and `b` may borrow the operands' payloads, which only these values keep alive.
+        },
+        _ => unreachable!("inline magnitude arithmetic operator"),
+    };
+    // These are the GC roots of the borrowed limbs across result allocation.
     black_box((left, right));
-    Some(result)
+    result
 }
 
 /// `&`, `|` or `^` of exact ints whose digits are inline, on their two's complements (as

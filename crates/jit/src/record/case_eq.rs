@@ -407,7 +407,7 @@ pub(super) fn consume(rec: &mut Recorder, insn: &Insn) -> RecResult<Option<Scrat
                 receiver
             }
         }
-        Other::Capture { index, .. } => super::access::captured_string(rec, index)?,
+        Other::Capture { index, .. } => super::access::captured_operand(rec, index, IrType::STR)?,
         Other::Plain(Operand::Reg(slot)) => rec.get(slot)?,
         Other::Plain(Operand::Const(value)) => rec.constant(value)?,
     };

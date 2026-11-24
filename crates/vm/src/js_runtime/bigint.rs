@@ -33,13 +33,13 @@ static JS_BIGINT_PROTO_KEY: StateKey = StateKey::new("js.BigInt.prototype");
 /// the original (distinctly typed) GC object rooted throughout the operation.
 #[inline]
 pub(super) fn integer(value: Value) -> Option<Value> {
-    int::js_object(value).map(|_| kernel_operand(value))
+    int::js_object(value).map(|object| kernel_operand(value, object.inline()))
 }
 
 /// [`integer`] of a value known to be a JS BigInt.
 #[inline]
-fn kernel_operand(value: Value) -> Value {
-    int::operand_small(value).and_then(|n| i64::try_from(n).ok()).and_then(Value::int).unwrap_or(value)
+fn kernel_operand(value: Value, inline: Option<i128>) -> Value {
+    inline.and_then(|n| i64::try_from(n).ok()).and_then(Value::int).unwrap_or(value)
 }
 
 fn output(rt: &mut Rt) -> PyResult<int::Output> {
@@ -329,8 +329,11 @@ fn compare_operand(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
 /// Uses the exact operands' storage and type, without another registry lookup or coercion.
 pub(super) fn try_binary(rt: &mut Rt, op: u32, a: Value, b: Value) -> Option<PyResult<Value>> {
     let left = int::js_object(a)?;
-    int::js_object(b)?;
-    Some(arithmetic_typed(rt, left.ty(), op, kernel_operand(a), kernel_operand(b)))
+    let right = int::js_object(b)?;
+    Some(match js_bigint_binop(op) {
+        Some(op) => boxed_kernel(rt, op, (a, left), (b, right)),
+        None => arithmetic_typed(rt, left.ty(), op, a, b),
+    })
 }
 
 pub(super) fn arithmetic(
@@ -378,8 +381,22 @@ pub fn js_bigint_binop(op: u32) -> Option<BinOp> {
 /// (`RangeError`s for a zero divisor, a negative exponent and results past the size limit).
 #[inline]
 pub fn js_bigint_binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
-    let ty = rt.type_of(a);
-    kernel(rt, ty, op, kernel_operand(a), kernel_operand(b))
+    let left = Gc::<int::BigInt>::downcast(a).expect("guarded BigInt");
+    let right = Gc::<int::BigInt>::downcast(b).expect("guarded BigInt");
+    boxed_kernel(rt, op, (a, left), (b, right))
+}
+
+#[inline]
+fn boxed_kernel(
+    rt: &mut Rt, op: BinOp, (a, left): (Value, Gc<int::BigInt>), (b, right): (Value, Gc<int::BigInt>),
+) -> PyResult<Value> {
+    let (x, y) = (left.inline(), right.inline());
+    if x.is_none() && y.is_none()
+        && let Some(result) = numeric::js_magnitude_arithmetic(rt, op, left, right)
+    {
+        return result;
+    }
+    kernel(rt, left.ty(), op, kernel_operand(a, x), kernel_operand(b, y))
 }
 
 /// `a op b` of BigInt kernel operands ([`integer`]) with results of type `ty`.

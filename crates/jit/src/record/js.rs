@@ -54,7 +54,7 @@ use crate::record::{Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, ac
 use crate::record::{generic, join};
 
 pub(super) mod control;
-mod bigint;
+pub(super) mod bigint;
 mod typed;
 pub(super) use typed::typed_array_at;
 
@@ -410,7 +410,7 @@ fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         (x, y)
     };
     let (vx, vy) = (x.value(rec), y.value(rec));
-    if bigint::binary(rec, op, x, y, insn.a)? {
+    if bigint::binary(rec, insn, op, x, y)? {
         return Ok(());
     }
     match op {

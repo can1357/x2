@@ -797,6 +797,8 @@ pub struct Recorder {
     case_eq: Option<case_eq::Candidate>,
     /// A str slice whose only consumer may be an equality or a length ([`slice_use`]).
     slice_use: Option<slice_use::Candidate>,
+    /// A BigInt product whose only use is a truncating remainder.
+    product_mod: Option<js::bigint::ProductMod>,
     /// A guarded `str.split(old)` whose only consumer may be a builtin join.
     split_join: Option<split_join::Candidate>,
     /// A guarded UTF-8 `str.encode` whose only consumer may be builtin `len`.
@@ -1039,6 +1041,7 @@ impl Recorder {
             split_count: None,
             case_eq: None,
             slice_use: None,
+            product_mod: None,
             split_join: None,
             encode_len: None,
             fill_slice: None,
@@ -4039,6 +4042,7 @@ impl Recorder {
     /// interpreter did), whose boundary guards are recorded at the handler.
     fn raised(&mut self, insn: Insn) -> RecResult<()> {
         self.split_count = None; // Unwinding breaks the straight-line producer/consumer group.
+        self.product_mod = None;
         self.case_eq = None;
         self.slice_use = None;
         self.split_join = None;

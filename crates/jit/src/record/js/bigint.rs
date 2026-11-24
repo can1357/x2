@@ -22,7 +22,7 @@
 //! `>>>`, unary `+` and a `BigInt` mixed with another type throw `TypeError`s: the runtime
 //! decides those (`CALLG`).
 
-use abi::{Kind, Value};
+use abi::{Kind, Op, Value};
 use compiler::opflags::{
     JS_OP_ADD, JS_OP_BITAND, JS_OP_BITOR, JS_OP_BITXOR, JS_OP_DIV, JS_OP_ANE, JS_OP_AEQ, JS_OP_SEQ, JS_OP_SNE,
     JS_OP_MOD, JS_OP_MUL, JS_OP_POW, JS_OP_SHL, JS_OP_SHR, JS_OP_SUB, JS_UNARY_BITNOT,
@@ -35,7 +35,7 @@ use super::{Operand, vm};
 use crate::helpers;
 use crate::ir::field::Field;
 use crate::ir::{IrOp, IrRef, IrType};
-use crate::record::{Abort, Mode, RecResult, Recorder, Scratch, access};
+use crate::record::{Abort, Group, Insn, Mode, RecResult, Recorder, Scratch, access, case_eq, decode};
 
 /// A `BigInt` value as the recorder lowers it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,10 +69,28 @@ pub(super) fn guard_class(rec: &mut Recorder, r: IrRef) -> RecResult<()> {
     access::guard_type_is(rec, r, ty)
 }
 
+/// A literal, including a preceding `LOAD_CONST` staged in a register.
+fn constant(rec: &Recorder, operand: Operand) -> Option<Value> {
+    operand.constant.or_else(|| {
+        let r = rec.peek(operand.slot)?;
+        rec.ir.const_bits(r).map(Value::from_bits)
+    })
+}
+
+/// A successful allocating BigInt helper returns only a BigInt; its ERRCHK already
+/// dealt with failure. That proof follows the SSA ref even through register moves.
+fn bigint_result(rec: &Recorder, r: IrRef) -> bool {
+    let ins = rec.ir.ins(r);
+    ins.op() == IrOp::CALLA
+        && [helpers::JS_BIGINT_BINARY, helpers::JS_BIGINT_UNARY, helpers::JS_BIGINT_MULMOD]
+            .iter().any(|id| id.0 == ins.op2)
+}
+
 /// The `BigInt` operand as a typed `obj`, its type guarded (a constant as it is).
 fn object(rec: &mut Recorder, operand: Operand) -> RecResult<IrRef> {
     let r = operand.load(rec)?;
-    if !r.is_const() {
+    let ins = rec.ir.ins(r);
+    if !r.is_const() && !(ins.op() == IrOp::UNBOX && bigint_result(rec, ins.ref1())) {
         guard_class(rec, r)?;
     }
     Ok(r)
@@ -81,13 +99,19 @@ fn object(rec: &mut Recorder, operand: Operand) -> RecResult<IrRef> {
 /// The `BigInt` operand as a `val` for a helper, its type guarded (the helpers take only
 /// `BigInt`s).
 fn value(rec: &mut Recorder, operand: Operand) -> RecResult<IrRef> {
+    if operand.constant.is_none()
+        && let Some(r) = rec.peek(operand.slot)
+        && bigint_result(rec, r)
+    {
+        return Ok(r);
+    }
     let r = object(rec, operand)?;
     rec.boxed(r)
 }
 
 /// The word-sized `BigInt` operand whose value is `n` now as an `i64`.
 fn word(rec: &mut Recorder, operand: Operand, n: i64) -> RecResult<IrRef> {
-    if operand.constant.is_some() {
+    if constant(rec, operand).is_some_and(|v| classify(rec, v) == Some(Big::Word(n))) {
         return rec.ki64(n);
     }
     let r = object(rec, operand)?;
@@ -147,17 +171,23 @@ fn guard_sign(rec: &mut Recorder, x: IrRef, negative: bool) -> RecResult<()> {
 /// false, with nothing emitted, otherwise (the runtime decides).
 pub(super) fn binary(
     rec: &mut Recorder,
+    insn: &Insn,
     op: u32,
     x: Operand,
     y: Operand,
-    dst: usize,
 ) -> RecResult<bool> {
+    let dst = insn.a;
     if !(JS_OP_ADD..=JS_OP_SHR).contains(&op) {
         return Ok(false);
     }
     let (Some(bx), Some(by)) = (classify(rec, x.value(rec)), classify(rec, y.value(rec))) else {
         return Ok(false);
     };
+    if op == JS_OP_MOD && rec.product_mod.is_some()
+        && consume_product(rec, insn, y)?
+    {
+        return Ok(true);
+    }
     if let (Big::Word(a), Big::Word(b)) = (bx, by)
         && let Some(r) = word_binary(rec, op, (x, a), (y, b))?
     {
@@ -166,9 +196,87 @@ pub(super) fn binary(
     }
     let kernel = js_runtime::js_bigint_binop(op).ok_or(Abort("BigInt operator without a kernel"))?;
     let (a, b) = (value(rec, x)?, value(rec, y)?);
+    if op == JS_OP_MUL || (op == JS_OP_POW && constant(rec, y).is_some() && by == Big::Word(2)) {
+        let square = op == JS_OP_POW;
+        let rhs = if square { x } else { y };
+        if objects::numeric::inline_product_fits(x.value(rec), rhs.value(rec)) {
+            register_product(rec, insn, a, if square { a } else { b });
+        }
+    }
     let op = access::binop_index(rec, kernel)?;
     let result = helpers::call(rec, helpers::JS_BIGINT_BINARY, &[a, b, op])?;
     rec.set(dst, result);
+    Ok(true)
+}
+
+/// A temporary product followed by `%` with an optional load of its divisor.
+pub(in crate::record) struct ProductMod {
+    group: Group,
+    factors: [IrRef; 2],
+    cell: Option<usize>,
+    consumer: u32,
+    count: u32,
+    callgs: u32,
+}
+
+fn register_product(rec: &mut Recorder, producer: &Insn, a: IrRef, b: IrRef) {
+    if !rec.frames.is_empty() || rec.elided.is_some() || rec.snap_override.is_some()
+        || access::runtime(rec).heap().alloc_observed()
+    {
+        return;
+    }
+    let Some(next) = decode(rec.code(), producer.next) else { return };
+    let (consumer, cell, distance) = if next.op == Op::LOAD_CELL {
+        let Some(op) = decode(rec.code(), next.next) else { return };
+        let index = next.d as usize;
+        if next.a == producer.a || op.op != Op::JS_BINOP || op.c != next.a
+            || !rec.code().cells().get(index).is_some_and(|d| matches!(d.source,
+                compiler::CellSource::Slot(_) | compiler::CellSource::Closure(_)))
+        {
+            return;
+        }
+        (op, Some(index), 2)
+    } else {
+        (next, None, 1)
+    };
+    if !matches!(consumer.op, Op::JS_BINOP | Op::JS_BINOP_K) || consumer.x != JS_OP_MOD
+        || consumer.b != producer.a || (consumer.op == Op::JS_BINOP && consumer.c == producer.a)
+        || !case_eq::writes_die(rec, &consumer, Some(consumer.a), None,
+            &[producer.a, if cell.is_some() { next.a } else { producer.a }])
+    {
+        return;
+    }
+    rec.product_mod = Some(ProductMod {
+        group: Group { start: rec.ir.nins(), slots: rec.slots.clone(), pc: producer.pc },
+        factors: [a, b], cell, consumer: consumer.pc, count: rec.count + distance, callgs: rec.callgs,
+    });
+}
+
+fn consume_product(rec: &mut Recorder, insn: &Insn, modulus: Operand) -> RecResult<bool> {
+    let Some(plan) = rec.product_mod.take() else { return Ok(false) };
+    let m = modulus.value(rec);
+    if rec.count != plan.count || rec.callgs != plan.callgs || insn.pc != plan.consumer
+        || !rec.frames.is_empty() || classify(rec, m) == Some(Big::Word(0))
+        || objects::int::js_object(m).is_none_or(|obj| obj.header().aux() == objects::int::WIDE)
+    {
+        return Ok(false);
+    }
+    case_eq::restart(rec, plan.group);
+    helpers::guard_unobserved_allocs(rec)?;
+    let divisor = if let Some(index) = plan.cell {
+        let obj = access::captured_operand(rec, index, IrType::OBJ)?;
+        guard_class(rec, obj)?;
+        rec.boxed(obj)?
+    } else {
+        value(rec, modulus)?
+    };
+    let [a, b] = plan.factors;
+    let result = helpers::call(rec, helpers::JS_BIGINT_MULMOD, &[a, b, divisor])?;
+    let missing = rec.kval(Value::MISSING)?;
+    rec.guard(IrOp::NE, result, missing)?;
+    rec.pc = insn.pc;
+    rec.needsnap = true;
+    rec.set(insn.a, result);
     Ok(true)
 }
 
@@ -218,7 +326,7 @@ fn is_nonzero(rec: &mut Recorder, w: IrRef) -> RecResult<IrRef> {
 /// `0n`, or the Number `0` for every operator but the strict (in)equalities, which a
 /// `BigInt` never satisfies against a Number.
 fn constant_zero(rec: &Recorder, op: u32, operand: Operand) -> bool {
-    let Some(value) = operand.constant else { return false };
+    let Some(value) = constant(rec, operand) else { return false };
     if classify(rec, value) == Some(Big::Word(0)) {
         return true;
     }
@@ -311,6 +419,20 @@ fn truncated(
 ) -> RecResult<IrRef> {
     guard_sign(rec, x, a < 0)?;
     let zero = rec.ki64(0)?;
+    // A power-of-two divisor can come from a closure or local, not just a literal.
+    // Pin its value, not the identity of its box. JS keeps the dividend's sign.
+    if !divide && b.unsigned_abs().is_power_of_two() {
+        let divisor = rec.ki64(b)?;
+        rec.guard(IrOp::EQ, y, divisor)?;
+        let mask = rec.ki64((b.unsigned_abs() - 1) as i64)?;
+        if a >= 0 {
+            return rec.emit(IrOp::BAND, IrType::I64, x.0, mask.0);
+        }
+        // Negation is unsigned here, so i64::MIN also yields its exact residue.
+        let abs = rec.emit(IrOp::SUB, IrType::I64, zero.0, x.0)?;
+        let rem = rec.emit(IrOp::BAND, IrType::I64, abs.0, mask.0)?;
+        return rec.emit(IrOp::SUB, IrType::I64, zero.0, rem.0);
+    }
     rec.guard(if b < 0 { IrOp::LT } else { IrOp::GT }, y, zero)?;
     let ir = if divide { IrOp::FLOORDIV } else { IrOp::MOD };
     if (a < 0) == (b < 0) {
@@ -409,11 +531,15 @@ pub(super) fn compare(
     let (vx, vy) = (x.value(rec), y.value(rec));
     let (bx, by) = (classify(rec, vx), classify(rec, vy));
     // Against a constant zero only the sign matters, in whatever form the BigInt is now.
-    if bx.is_some() && constant_zero(rec, op, y) {
+    if bx.is_some() && constant_zero(rec, op, y)
+        && objects::int::js_object(vx).is_some_and(|obj| obj.header().aux() != objects::int::WIDE)
+    {
         let r = object(rec, x)?;
         return Ok(Some(Scratch { x: signum(rec, r)?, y: rec.ki64(0)?, mode: Mode::Numeric { flt: false } }));
     }
-    if by.is_some() && constant_zero(rec, op, x) {
+    if by.is_some() && constant_zero(rec, op, x)
+        && objects::int::js_object(vy).is_some_and(|obj| obj.header().aux() != objects::int::WIDE)
+    {
         let r = object(rec, y)?;
         return Ok(Some(Scratch { x: rec.ki64(0)?, y: signum(rec, r)?, mode: Mode::Numeric { flt: false } }));
     }

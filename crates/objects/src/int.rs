@@ -103,7 +103,7 @@ impl BigInt {
         })
     }
 
-    const fn magnitude(&self) -> Option<(bool, &[u64])> {
+    pub(crate) const fn magnitude(&self) -> Option<(bool, &[u64])> {
         let aux = self.header.aux();
         let len = (aux & !NEGATIVE) as usize;
         if len < 2 {
@@ -192,10 +192,11 @@ pub const SMALL_JS_BIGINTS: usize = 384;
 /// (created on first use; BigInts are immutable and compared by value, so sharing is
 /// invisible to JS), else a fresh inline object.
 fn js_inline(rt: &mut Rt, ty: Gc<Type>, value: i128) -> PyResult<Value> {
-    let index = value.checked_sub(SMALL_JS_BIGINT_MIN).and_then(|offset| usize::try_from(offset).ok());
-    let Some(index) = index.filter(|&index| index < SMALL_JS_BIGINTS) else {
+    let offset = value.wrapping_sub(SMALL_JS_BIGINT_MIN) as u128;
+    if offset >= SMALL_JS_BIGINTS as u128 {
         return allocate_inline(rt, ty, value);
-    };
+    }
+    let index = offset as usize;
     let cached = rt.shared.get().consts.small_js_bigints[index];
     if !cached.is_unbound() && rt.type_of(cached) == ty {
         return Ok(cached);
@@ -242,7 +243,7 @@ impl Output {
         debug_assert!(n > i128::MAX as u128);
         let ty = self.ty(rt);
         if let Self::Python = self {
-            let object = python_digits(rt, ty, INLINE_SIZE)?;
+            let object = plain_digits(rt, ty, INLINE_SIZE)?;
             // SAFETY: the fresh allocation holds both product words. The magnitude tag
             // below, rather than the high bit of the payload, records its positive sign.
             unsafe { write_inline(object, n as i128) };
@@ -331,11 +332,12 @@ pub fn step_heap_int(rt: &mut Rt, value: Value, increment: bool) -> PyResult<Val
     }
 }
 
-/// Exact Python ints have neither trailing instance fields nor a finalizer. Going directly
-/// to their grant keeps the fixed size class constant and the unreleased sweep policy.
+/// An integer type without trailing fields or a finalizer: both primitive types go
+/// straight to their grant, keeping the size class and unreleased sweep policy.
 #[inline(always)]
-fn python_digits(rt: &mut Rt, ty: Gc<Type>, size: usize) -> PyResult<Gc<BigInt>> {
-    debug_assert_eq!(ty, rt.ty(BuiltinType::Int));
+fn plain_digits(rt: &mut Rt, ty: Gc<Type>, size: usize) -> PyResult<Gc<BigInt>> {
+    debug_assert_eq!(crate::instance::trailing_fields(ty.layout()), 0);
+    debug_assert!(!ty.has_flags(TypeFlags::HAS_FINALIZER));
     // SAFETY: these objects keep only inline digits for their entire lifetime.
     let allocated = unsafe { rt.heap_mut().alloc_unreleased(ObjKind::BigInt, ty.as_ptr().cast(), size) };
     let header = allocated.map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
@@ -346,7 +348,7 @@ fn python_digits(rt: &mut Rt, ty: Gc<Type>, size: usize) -> PyResult<Gc<BigInt>>
 #[inline]
 fn allocate_python_inline(rt: &mut Rt, value: i128) -> PyResult<Value> {
     let ty = rt.ty(BuiltinType::Int);
-    let object = python_digits(rt, ty, INLINE_SIZE)?;
+    let object = plain_digits(rt, ty, INLINE_SIZE)?;
     // SAFETY: this fresh inline object has two aligned payload words.
     unsafe { write_inline(object, value) };
     Ok(Value::heap(Kind::BigInt, object.as_ptr()))
@@ -363,9 +365,7 @@ unsafe fn write_inline(object: Gc<BigInt>, value: i128) {
 /// A `ty` instance holding `value` inline: one heap allocation, nothing outside the heap.
 #[inline]
 fn allocate_inline(rt: &mut Rt, ty: Gc<Type>, value: i128) -> PyResult<Value> {
-    // SAFETY: the inline form (`aux` 0, as allocated) owns nothing outside the heap and never
-    // becomes wide in place.
-    let object = unsafe { rt.alloc_unreleased::<BigInt>(ty, INLINE_SIZE) }?;
+    let object = allocate_magnitude(rt, ty, 2)?;
     // SAFETY: this fresh allocation has space for two aligned words after the header.
     unsafe { write_inline(object, value) };
     Ok(object.value(rt))
@@ -519,10 +519,11 @@ fn pack_30bit_digits<const WIDTH: u32>(
 
 /// An exact int of `capacity` zeroed limbs that owns nothing outside the heap, still in the
 /// inline `i128` form (`aux` 0) until the caller tags it.
+#[inline]
 fn allocate_magnitude(rt: &mut Rt, ty: Gc<Type>, capacity: usize) -> PyResult<Gc<BigInt>> {
     let size = size_of::<BigInt>() + capacity.max(2) * size_of::<u64>();
-    if ty == rt.ty(BuiltinType::Int) {
-        return python_digits(rt, ty, size);
+    if crate::instance::trailing_fields(ty.layout()) == 0 && !ty.has_flags(TypeFlags::HAS_FINALIZER) {
+        return plain_digits(rt, ty, size);
     }
     // SAFETY: the inline forms (`aux` 0 or a limb count) own nothing outside the heap, and
     // an object never becomes wide in place.
@@ -554,6 +555,21 @@ fn allocate_limbs(rt: &mut Rt, ty: Gc<Type>, negative: bool, words: &[u64]) -> P
     Ok(object.value(rt))
 }
 
+/// Product of two nonempty normalized magnitudes with `4..=MEDIUM_LIMBS` total
+/// limbs. At least `capacity - 1` limbs are significant, so exactly one in-heap
+/// magnitude is needed, with no search for the leading limb or scalar result.
+pub(crate) fn inline_product(rt: &mut Rt, ty: Gc<Type>, negative: bool, a: &[u64], b: &[u64]) -> PyResult<Value> {
+    let capacity = a.len() + b.len();
+    debug_assert!((4..=MEDIUM_LIMBS).contains(&capacity) && !a.is_empty() && !b.is_empty());
+    let object = allocate_magnitude(rt, ty, capacity)?;
+    // SAFETY: freshly allocated with this capacity; the kernel cannot collect.
+    let dest = unsafe { tail(object, capacity) };
+    magnitude::mul(a, b, dest);
+    let len = capacity - usize::from(dest[capacity - 1] == 0);
+    set_magnitude(object, negative, len);
+    Ok(object.value(rt))
+}
+
 /// The exact int `±m`, where `fill` writes the magnitude `m` into `capacity` zeroed limbs
 /// (least significant first) and returns how many of them it covers, high zero limbs
 /// allowed. Within [`MEDIUM_LIMBS`] limbs `fill` computes straight into the new object,
@@ -579,7 +595,7 @@ pub(crate) fn from_fill<const JS: bool>(
     let object = if JS {
         allocate_magnitude(rt, ty, capacity)?
     } else {
-        python_digits(rt, ty, size_of::<BigInt>() + capacity * size_of::<u64>())?
+        plain_digits(rt, ty, size_of::<BigInt>() + capacity * size_of::<u64>())?
     };
     let boxed = if JS { object.value(rt) } else { Value::heap(Kind::BigInt, object.as_ptr()) };
     // SAFETY: just allocated with `capacity` limbs; `words` dies before the next allocation.
