@@ -132,15 +132,31 @@ pub fn key_slot(body: &[u8]) -> usize {
 /// Unescaped body of a narrow JSON string, excluding its closing quote.
 pub fn plain_body(bytes: &[u8], start: usize, strict: bool) -> Option<&[u8]> {
     let rest = bytes.get(start..)?;
-    for (length, &byte) in rest.iter().enumerate() {
-        if byte == b'"' {
-            return Some(&rest[..length]);
-        }
-        if byte == b'\\' || (byte < 0x20 && strict) {
-            return None;
+    let end = string_stop(rest, strict);
+    (rest.get(end) == Some(&b'"')).then(|| &rest[..end])
+}
+
+/// Offset of the first quote, backslash or (in strict mode) control, or the byte length.
+#[inline]
+pub fn string_stop(bytes: &[u8], strict: bool) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let zero = |word: u64| word.wrapping_sub(ONES) & !word;
+    let (blocks, tail) = bytes.as_chunks::<8>();
+    for (i, &block) in blocks.iter().enumerate() {
+        let word = u64::from_le_bytes(block);
+        let special = zero(word ^ (ONES * u64::from(b'"')))
+            | zero(word ^ (ONES * u64::from(b'\\')));
+        let control = if strict { word.wrapping_sub(ONES * 0x20) & !word } else { 0 };
+        let hit = (special | control) & HIGH;
+        // Borrows can only set spurious bits *after* the first matching byte.
+        if hit != 0 {
+            return i * 8 + (hit.trailing_zeros() / 8) as usize;
         }
     }
-    None
+    blocks.len() * 8 + tail.iter().position(|&b| {
+        matches!(b, b'"' | b'\\') || (strict && b < 0x20)
+    }).unwrap_or(tail.len())
 }
 
 /// `S_CHAR`: printable ASCII that needs no escape.
@@ -281,6 +297,20 @@ pub fn js_decimal(f: f64, out: &mut [u8; 64]) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{NumberSpellings, js_decimal};
+
+    #[test]
+    fn string_stop_matches_scalar_at_word_boundaries() {
+        for pos in 0..25 {
+            for byte in 0..=255 {
+                let mut text = [b'z'; 25];
+                text[pos] = byte;
+                for strict in [false, true] {
+                    let stop = matches!(byte, b'"' | b'\\') || (strict && byte < 32);
+                    assert_eq!(super::string_stop(&text, strict), if stop { pos } else { 25 });
+                }
+            }
+        }
+    }
 
     #[test]
     fn javascript_decimal_cutoffs_and_ties() {

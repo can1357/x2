@@ -96,6 +96,18 @@ trait Units<'a>: Copy {
     /// starts there: at least every character a number can hold, from `start` on.
     fn number_text(self, start: usize) -> Cow<'a, [u8]>;
 
+    /// The next quote, backslash, strict control character or end of input.
+    #[inline]
+    fn string_stop(self, mut index: usize, strict: bool) -> usize {
+        while let Some(cp) = self.get(index) {
+            if cp == u32::from(b'"') || cp == u32::from(b'\\') || (strict && cp < 0x20) {
+                break;
+            }
+            index += 1;
+        }
+        index
+    }
+
     /// The bytes of the string body at `start` when it needs no decoding: closed by a quote
     /// before any backslash and, with `strict`, any control character.
     fn plain_body(self, start: usize, strict: bool) -> Option<&'a [u8]>;
@@ -138,6 +150,11 @@ impl<'a> Units<'a> for Narrow<'a> {
     #[inline(always)]
     fn number_text(self, start: usize) -> Cow<'a, [u8]> {
         Cow::Borrowed(&self.0[start..])
+    }
+
+    #[inline(always)]
+    fn string_stop(self, start: usize, strict: bool) -> usize {
+        start + objects::json::string_stop(&self.0[start..], strict)
     }
 
     #[inline(always)]
@@ -211,22 +228,10 @@ fn scan_string<'a, U: Units<'a>>(
     let mut written = false;
     loop {
         // Find the end of the string or the next escape.
-        let mut c = 0;
-        let mut next = end;
-        while let Some(point) = units.get(next) {
-            c = point;
-            if c == u32::from(b'"') || c == u32::from(b'\\') {
-                break;
-            }
-            if c <= 0x1f && strict {
-                return Err(decode_error(
-                    rt,
-                    "Invalid control character at",
-                    text,
-                    next as isize,
-                ));
-            }
-            next += 1;
+        let mut next = units.string_stop(end, strict);
+        let mut c = units.get(next).unwrap_or(u32::MAX);
+        if c < 0x20 && strict {
+            return Err(decode_error(rt, "Invalid control character at", text, next as isize));
         }
         if c == u32::from(b'"') {
             if !written {
@@ -566,17 +571,30 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
         let units = self.units;
         let stack = self.config.stack;
         let base = list::len(stack);
+        // Short numeric arrays can be materialized directly. Only immediates
+        // stay here across scanner calls; all heap references use the traced stack.
+        let mut prefix = [Value::NONE; 4];
+        let mut staged = Some(0);
         index = units.skip_whitespace(index);
         if !self.at(index, b']') {
             loop {
                 // Arrays are mostly numbers: a digit starts nothing else.
                 let (value, next) = match units.get(index) {
-                    Some(first) if first.wrapping_sub(u32::from(b'0')) < 10 => {
+                    Some(first) if first.wrapping_sub(u32::from(b'0')) < 10
+                        || (first == u32::from(b'-') && !self.at(index + 1, b'I')) => {
                         self.number(rt, index)?
                     }
                     _ => self.scan_once(rt, index)?,
                 };
-                list::append(rt, stack, value)?;
+                if let Some(n) = staged && n < prefix.len() && !value.is_heap() {
+                    prefix[n] = value;
+                    staged = Some(n + 1);
+                } else {
+                    if let Some(n) = staged.take() && n != 0 {
+                        list::extend_from_slice(rt, stack, &prefix[..n])?;
+                    }
+                    list::append(rt, stack, value)?;
+                }
                 index = units.skip_whitespace(next);
                 if self.at(index, b']') {
                     break;
@@ -601,7 +619,11 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
                 }
             }
         }
-        let result = self.pop_list(rt, base)?;
+        let result = if let Some(n) = staged {
+            list::from_slice(rt, &prefix[..n])?
+        } else {
+            self.pop_list(rt, base)?
+        };
         if !self.config.array_hook.is_none() {
             return Ok((rt.call(self.config.array_hook, &[result])?, index + 1));
         }
@@ -693,7 +715,10 @@ impl<'a, U: Units<'a>> Scan<'a, U> {
                 return Ok((cached, start + body.len() + 1));
             }
         }
-        let (key, next) = self.memo_key(rt, start)?;
+        let end = start + body.len();
+        let key = string::substring(rt, self.object, start, end)?;
+        let key = self.memoize(rt, key)?;
+        let next = end + 1;
         // Into the free slot of the pair, else over the first one.
         let slot = if held(slot).is_none() || !held(slot ^ 1).is_none() {
             slot

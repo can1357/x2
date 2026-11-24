@@ -559,6 +559,40 @@ fn bytes_next(rt: &mut Rt, this: Value) -> PyResult<Value> {
     bytes_take(rt, this, stream, -1, true)?
         .ok_or_else(|| rt.raise(Exc::StopIteration, ErrArg::Empty))
 }
+/// Copies the next bytes into `out`, advancing only on a nonempty read.
+///
+/// # Safety
+/// `out` must be valid for `limit` byte writes. An export of this same stream may overlap.
+unsafe fn copy_readinto(stream: &BytesIo, out: *mut u8, limit: usize) -> usize {
+    let (pointer, size) = binary_span(stream);
+    let start = stream.position.get().min(size);
+    let length = limit.min(size - start);
+    if length != 0 {
+        // SAFETY: the backing span is live for the copy, and the caller provides the output.
+        unsafe { core::ptr::copy(pointer.add(start), out, length) };
+        stream.position.set(start + length);
+    }
+    length
+}
+
+/// An unshadowed exact BytesIO's `readinto` into the buffered reader's private window
+/// or fresh result bytes. Declines closed streams for the normal error path.
+pub(super) fn bytes_readinto_direct(
+    rt: &Rt,
+    raw: Value,
+    out: &mut [core::mem::MaybeUninit<u8>],
+) -> Option<usize> {
+    if rt.thread().pending_poll() != 0 || attrs::existing_dict(rt, raw).is_some() {
+        return None;
+    }
+    let stream = native::get::<BytesIo>(&raw)?;
+    if stream.closed.get() {
+        return None;
+    }
+    // SAFETY: the buffered layer supplies this many exclusively writable bytes.
+    Some(unsafe { copy_readinto(stream, out.as_mut_ptr().cast(), out.len()) })
+}
+
 fn bytes_readinto(rt: &mut Rt, this: Value, target: Value) -> PyResult<Value> {
     // Acquire before testing closed: exporters may run Python and mutate this stream.
     let acquired = buffer::get(rt, target, BufferFlags::FULL_RO);
@@ -591,17 +625,8 @@ fn bytes_readinto(rt: &mut Rt, this: Value, target: Value) -> PyResult<Value> {
     let copied = if closed {
         None
     } else if let Some(output) = view.as_mut_slice() {
-        let stream = binary(&this);
-        let (pointer, size) = binary_span(binary(&this));
-        let start = stream.position.get().min(size);
-        let length = output.len().min(size - start);
-        // SAFETY: both spans are live for length bytes, and copy permits overlap
-        // when the writable destination exports this same stream.
-        unsafe { core::ptr::copy(pointer.add(start), output.as_mut_ptr(), length) };
-        if length != 0 {
-            stream.position.set(start + length);
-        }
-        Some(length)
+        // SAFETY: the acquired writable view stays live through the copy.
+        Some(unsafe { copy_readinto(binary(&this), output.as_mut_ptr(), output.len()) })
     } else {
         None
     };

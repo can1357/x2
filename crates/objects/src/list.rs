@@ -576,17 +576,26 @@ fn reserve(rt: &mut Rt, list: Gc<List>, required: usize) -> PyResult<()> {
         return Ok(());
     }
     let cap = grown_capacity(rt, required)?;
+    // Keep Python's visible over-allocation schedule. Small GC buffers that
+    // grow one item at a time can share a power-of-two slot through several
+    // logical growth steps instead of leaving a dead buffer in each size class.
+    let bytes = GcHeader::SIZE + cap * size_of::<Value>();
+    let backing_cap = if required == len(list) + 1 && gc::SizeClass::for_size(bytes).is_some() {
+        (bytes.next_power_of_two() - GcHeader::SIZE) / size_of::<Value>()
+    } else {
+        cap
+    };
     let buffer = match NonNull::new(list.items.get()) {
         Some(_) if list.uses_inline() => {
-            let buffer = rt.heap_buffer::<Value>(cap)?;
+            let buffer = rt.heap_buffer::<Value>(backing_cap)?;
             // SAFETY: the fresh buffer holds cap >= len values and does not overlap the
             // inline area; no Python ran since len was read.
             unsafe { ptr::copy_nonoverlapping(list.items.get(), buffer.as_ptr(), len(list)) };
             buffer
         }
         // SAFETY: the list reports this buffer of `len` initialised items.
-        Some(old) => unsafe { rt.resize_heap_buffer(old, len(list), cap)? },
-        None => rt.heap_buffer(cap)?,
+        Some(old) => unsafe { rt.resize_heap_buffer(old, len(list), backing_cap)? },
+        None => rt.heap_buffer(backing_cap)?,
     };
     // A fully dense old buffer can discard its unused bitmap on growth.
     holes::discard(list);
@@ -1581,20 +1590,27 @@ fn sort_dense_ints(items: &mut [Value], reverse: bool) -> bool {
     for item in &*items {
         counts[(item.as_int() - lo) as usize] += 1;
     }
-    let mut rest = items;
-    for (offset, count) in counts
-        .into_iter()
-        .enumerate()
-        .filter(|&(_, count)| count != 0)
-    {
-        let count = count as usize;
-        let run = if reverse {
-            rest.split_off_mut(rest.len() - count..)
-        } else {
-            rest.split_off_mut(..count)
-        };
-        run.expect("counts cover the input")
-            .fill(Value::int(lo + offset as i64).expect("key between observed immediate ints"));
+    // A range of mostly distinct keys has many one-item runs: write those
+    // scalars directly, rather than invoking a variable-length fill for each.
+    fn emit(items: &mut [Value], lo: i64, counts: impl Iterator<Item = (usize, u32)>) {
+        let mut rest = items;
+        for (offset, count) in counts {
+            if count == 0 {
+                continue;
+            }
+            let value = Value::int(lo + offset as i64).expect("key between observed immediate ints");
+            if count == 1 {
+                *rest.split_off_first_mut().expect("counts cover input") = value;
+            } else {
+                rest.split_off_mut(..count as usize).expect("counts cover input").fill(value);
+            }
+        }
+    }
+    let counts = counts.into_iter().enumerate();
+    if reverse {
+        emit(items, lo, counts.rev());
+    } else {
+        emit(items, lo, counts);
     }
     true
 }

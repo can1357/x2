@@ -646,6 +646,19 @@ fn lent_new(rt: &mut Rt, _: Value, _: &[Value], _: Value) -> PyResult<Value> {
 
 static LENT_METHODS: &[MethodDef] = &[MethodDef::new(NativeFn::Keywords(lent_new))];
 
+/// Reads straight into independent buffered-layer storage when the raw method is native.
+fn direct_readinto(
+    rt: &mut Rt,
+    this: Value,
+    raw: Value,
+    out: &mut [MaybeUninit<u8>],
+) -> Option<PyResult<Option<usize>>> {
+    if state(&this).raw_bytes.get() {
+        return super::memory::bytes_readinto_direct(rt, raw, out).map(|n| Ok(Some(n)));
+    }
+    super::file::exact_readinto_uninit(rt, raw, out)
+}
+
 /// `raw.readinto` into `data[start..start + length]`. The view is released afterwards; a
 /// view raw kept alive past `release()` keeps the lent vector, and `data` gets a copy.
 fn lend(
@@ -655,11 +668,11 @@ fn lend(
     start: usize,
     length: usize,
 ) -> PyResult<Option<usize>> {
-    // An exact FileIO reads straight into the window: no lent object, view or method call.
     let raw_stream = raw(rt, this)?;
-    if let Some(result) =
-        super::file::exact_readinto(rt, raw_stream, &mut data[start..start + length])
-    {
+    let out = &mut data[start..start + length];
+    // SAFETY: MaybeUninit<u8> has u8's layout; the raw read only writes initialized bytes.
+    let out = unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len()) };
+    if let Some(result) = direct_readinto(rt, this, raw_stream, out) {
         return counted(this, result);
     }
     let class = ty(rt, &BUFFERED_WINDOW);
@@ -713,15 +726,15 @@ fn read_block(rt: &mut Rt, this: Value, length: usize) -> PyResult<Option<Vec<u8
 }
 
 /// A raw read of up to `out.len()` bytes straight into a result's payload, as CPython's
-/// `_bufferedreader_raw_read` reads into the bytes it returns: an exact `FileIO` reads into it,
-/// any other raw into a lent block that is copied in (raw may keep its view).
+/// `_bufferedreader_raw_read` reads into the bytes it returns. A non-native raw gets a
+/// lent block that is copied in (raw may keep its view).
 fn read_raw_uninit(
     rt: &mut Rt,
     this: Value,
     out: &mut [MaybeUninit<u8>],
 ) -> PyResult<Option<usize>> {
     let raw_stream = raw(rt, this)?;
-    if let Some(result) = super::file::exact_readinto_uninit(rt, raw_stream, out) {
+    if let Some(result) = direct_readinto(rt, this, raw_stream, out) {
         return counted(this, result);
     }
     let Some(data) = read_block(rt, this, out.len())? else {
@@ -1107,37 +1120,7 @@ fn readline(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 
 // A complete line already in the window needs neither a raw callback nor a refill.
 fn next_in_window(rt: &mut Rt, this: Value) -> Option<PyResult<Value>> {
-    let stream = state(&this);
-    if !stream.initialized.get() {
-        return None;
-    }
-    let _lock = stream.lock.try_lock(rt)?;
-    let start = stream.pos.get();
-    let end = stream.read_end.get()?;
-    if start >= end {
-        return None;
-    }
-    let raw = stream.raw.get();
-    // `locked` permits buffered bytes to be returned even after the raw stream closed, so the
-    // check matters only for its side effects: an exact FileIO's has none.
-    if super::file::exact_closed(rt, raw).is_none() {
-        // SAFETY: installed I/O methods receive the running VmThread's runtime.
-        if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(raw, &super::BYTES_IO) {
-            return None;
-        }
-        if let Err(raised) = super::memory::bytes_closed(rt, raw) {
-            return Some(Err(raised));
-        }
-    }
-    let window = stream.buffer.borrow();
-    let available = window.get(start..end)?;
-    let length = memchr::memchr(b'\n', available)? + 1;
-    let line = bytes::from_bytes(rt, &available[..length]);
-    if line.is_ok() {
-        stream.pos.set(start + length);
-    }
-    black_box(this);
-    Some(line)
+    readline_from_window(rt, this, &[])
 }
 
 /// CPython's `buffered_iternext`: exact readers scan natively, subclasses honour `readline`.
@@ -1229,6 +1212,14 @@ fn release_view<R>(rt: &mut Rt, view: Value, result: PyResult<R>) -> PyResult<R>
     result
 }
 
+/// A read with bytes ahead ignores the raw closed flag, but must preserve any
+/// exception or side effect of looking it up. Both exact raw types have native getters.
+fn window_closed_is_plain(rt: &mut Rt, s: &Buffered) -> bool {
+    s.raw_file.get()
+        || (s.raw_bytes.get() && super::memory::bytes_closed_direct(s.raw.get()).is_some())
+        || raw_base_closed(rt, s.raw.get()).is_some()
+}
+
 /// Takes a free window lock when the raw stream's closed check cannot run Python.
 /// Reads may consume buffered data even if the raw stream has since been closed.
 fn fast_stream<'a>(rt: &mut Rt, this: &'a Value) -> Option<(&'a Buffered, NativeGuard<'a>)> {
@@ -1237,7 +1228,7 @@ fn fast_stream<'a>(rt: &mut Rt, this: &'a Value) -> Option<(&'a Buffered, Native
         return None;
     }
     let guard = s.lock.try_lock(rt)?;
-    if !s.raw_file.get() && raw_base_closed(rt, s.raw.get()).is_none() {
+    if !window_closed_is_plain(rt, s) {
         return None;
     }
     Some((s, guard))
@@ -2411,7 +2402,7 @@ fn probe_read_window(rt: &mut Rt, this: Value) -> Option<usize> {
         return None;
     }
     let (_, available) = ahead_span(s)?;
-    (s.raw_file.get() || raw_base_closed(rt, s.raw.get()).is_some()).then_some(available)
+    window_closed_is_plain(rt, s).then_some(available)
 }
 
 static READER_METHODS: &[MethodDef] = buffered_methods!(

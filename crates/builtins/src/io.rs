@@ -94,7 +94,9 @@ fn print(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Valu
     let mut force_flush = Value::FALSE;
     for i in 0..count {
         let key = tuple::item(names.expect("keywords"), i);
-        let target = if module::name_is(key, "sep") {
+        let target = if key == rt.shared().consts.print_file_keyword {
+            &mut file
+        } else if module::name_is(key, "sep") {
             &mut sep
         } else if module::name_is(key, "end") {
             &mut end
@@ -111,7 +113,11 @@ fn print(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Valu
         };
         *target = args[positional + i];
     }
-    let flush = number::truthy(rt, force_flush)?;
+    let flush = if force_flush.is_bool() {
+        force_flush.as_bool()
+    } else {
+        number::truthy(rt, force_flush)?
+    };
     if file.is_none() {
         file = sys::get(rt, "stdout")?
             .ok_or_else(|| rt.raise(Exc::RuntimeError, "lost sys.stdout"))?;

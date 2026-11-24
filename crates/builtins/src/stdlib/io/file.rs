@@ -136,28 +136,9 @@ fn readable_descriptor(rt: &mut Rt, this: Value) -> PyResult<i32> {
     Ok(descriptor)
 }
 
-/// `FileIO.readinto` of an exact `FileIO` into bytes the buffered layer owns, without the
-/// memoryview and method call of the general path: `None` when `raw` is not an exact
-/// `FileIO` (a subclass's `readinto` must be called), else the count read, `Ok(None)` when a
-/// non-blocking read would block.
-pub(super) fn exact_readinto(
-    rt: &mut Rt,
-    raw: Value,
-    data: &mut [u8],
-) -> Option<PyResult<Option<usize>>> {
-    // SAFETY: MaybeUninit<u8> has u8's layout; the bytes are initialized already and the read
-    // only writes initialized bytes into this exclusive span.
-    let data = unsafe {
-        core::slice::from_raw_parts_mut(
-            data.as_mut_ptr().cast::<core::mem::MaybeUninit<u8>>(),
-            data.len(),
-        )
-    };
-    exact_readinto_uninit(rt, raw, data)
-}
 
-/// [`exact_readinto`] into uninitialized storage (a result's payload being filled): only the
-/// prefix of the reported count becomes initialized.
+/// `FileIO.readinto` straight into the buffered layer's storage. Only the reported
+/// prefix is initialized; `Ok(None)` means would-block and outer `None` declines a subclass.
 pub(super) fn exact_readinto_uninit(
     rt: &mut Rt,
     raw: Value,

@@ -65,19 +65,13 @@ pub fn scan(bytes: &[u8], start: usize) -> Option<Token> {
     if bytes.get(index) == Some(&b'.') && digit(index + 1).is_some() {
         is_float = true;
         index += 1;
-        let fraction = index;
-        while let Some(block) = eight_digits(bytes, index) {
-            mantissa = mantissa.wrapping_mul(100_000_000).wrapping_add(block);
-            index += 8;
-        }
-        while let Some(value) = digit(index) {
-            mantissa = mantissa.wrapping_mul(10).wrapping_add(value);
-            index += 1;
-        }
-        // Zeros after the point of `0.000…` count as digits here: that only sends a long
-        // fraction to the exact parser sooner.
-        digits += index - fraction;
-        exponent = -((index - fraction) as i64);
+        let (length, combined) = fraction_digits(&bytes[index..], mantissa);
+        mantissa = combined;
+        index += length;
+        // Leading zeros after the point count as digits: that only sends a
+        // long fraction to the exact parser sooner.
+        digits += length;
+        exponent = -(length as i64);
     }
     if matches!(bytes.get(index), Some(b'e' | b'E')) {
         let mut next = index + 1;
@@ -109,26 +103,46 @@ pub fn scan(bytes: &[u8], start: usize) -> Option<Token> {
     })
 }
 
-/// The value of the eight bytes of `bytes` at `index` when all are ASCII digits, by the
-/// word-at-a-time method of Lemire's `fast_float`.
+/// Appends a decimal run in groups of eight. When the next delimiter is in
+/// the group, shift its digit prefix into place instead of rescanning it.
 #[inline(always)]
-fn eight_digits(bytes: &[u8], index: usize) -> Option<u64> {
+fn fraction_digits(bytes: &[u8], mut mantissa: u64) -> (usize, u64) {
     const ZEROS: u64 = u64::from_le_bytes([b'0'; 8]);
-    let word = u64::from_le_bytes(*bytes.get(index..)?.first_chunk::<8>()?);
-    // A byte below '0' borrows in the subtraction and one above '9' carries in the addition:
-    // either sets the byte's top bit.
-    let outside = (word.wrapping_add(0x4646_4646_4646_4646) | word.wrapping_sub(ZEROS))
-        & 0x8080_8080_8080_8080;
-    if outside != 0 {
-        return None;
+    const POW10: [u64; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
+
+    #[inline(always)]
+    fn unpack(digits: u64) -> u64 {
+        // Pairs of digits, then pairs of pairs (Lemire's fast_float).
+        let pairs = digits.wrapping_mul(10).wrapping_add(digits >> 8);
+        let low = (pairs & 0x0000_00ff_0000_00ff).wrapping_mul(0x000f_4240_0000_0064);
+        let high = ((pairs >> 16) & 0x0000_00ff_0000_00ff).wrapping_mul(0x0000_2710_0000_0001);
+        low.wrapping_add(high) >> 32
     }
-    // Pairs of digits, then pairs of pairs: the first digit of the text is the lowest byte.
-    let pairs = (word - ZEROS)
-        .wrapping_mul(10)
-        .wrapping_add((word - ZEROS) >> 8);
-    let low = (pairs & 0x0000_00ff_0000_00ff).wrapping_mul(0x000f_4240_0000_0064);
-    let high = ((pairs >> 16) & 0x0000_00ff_0000_00ff).wrapping_mul(0x0000_2710_0000_0001);
-    Some(low.wrapping_add(high) >> 32)
+
+    let (blocks, tail) = bytes.as_chunks::<8>();
+    for (index, &block) in blocks.iter().enumerate() {
+        let word = u64::from_le_bytes(block);
+        let digits = word.wrapping_sub(ZEROS);
+        let outside = (word.wrapping_add(0x4646_4646_4646_4646) | digits) & 0x8080_8080_8080_8080;
+        if outside != 0 {
+            let n = (outside.trailing_zeros() / 8) as usize;
+            if n != 0 {
+                let prefix = unpack(digits << (8 * (8 - n)));
+                mantissa = mantissa.wrapping_mul(POW10[n]).wrapping_add(prefix);
+            }
+            return (index * 8 + n, mantissa);
+        }
+        mantissa = mantissa.wrapping_mul(100_000_000).wrapping_add(unpack(digits));
+    }
+    let mut length = blocks.len() * 8;
+    for &b in tail {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        mantissa = mantissa.wrapping_mul(10).wrapping_add(u64::from(b - b'0'));
+        length += 1;
+    }
+    (length, mantissa)
 }
 
 impl Token {
@@ -273,7 +287,7 @@ fn product(q: i64, w: u64, precision: u32) -> (u64, u64) {
 mod tests {
     use std::fmt::Write;
 
-    use super::{Token, eight_digits, scan};
+    use super::{Token, fraction_digits, scan};
 
     fn token(text: &str) -> Token {
         scan(text.as_bytes(), 0).expect("a number")
@@ -316,17 +330,18 @@ mod tests {
     }
 
     #[test]
-    fn eight_digit_blocks_are_read_or_refused() {
-        assert_eq!(eight_digits(b"12345678", 0), Some(12_345_678));
-        assert_eq!(eight_digits(b"x00000000", 1), Some(0));
-        assert_eq!(eight_digits(b"99999999,", 0), Some(99_999_999));
-        assert_eq!(eight_digits(b"09080706", 0), Some(9_080_706));
-        assert_eq!(eight_digits(b"1234567", 0), None);
-        for position in 0..8 {
-            for other in [b'/', b':', b' ', b'.', b'e', 0, 0x80, 0xff, b'0' + 0x80] {
-                let mut text = *b"13579246";
-                text[position] = other;
-                assert_eq!(eight_digits(&text, 0), None, "{other:#x} at {position}");
+    fn fraction_stops_at_the_first_non_digit() {
+        let base = *b"135792461357924613579246";
+        for len in 0..=base.len() {
+            for position in 0..len {
+                for other in [b'/', b':', b' ', b'.', b'e', 0, 0x80, 0xff, b'0' + 0x80] {
+                    let mut text = base;
+                    text[position] = other;
+                    let expected = base[..position].iter().fold(21_u64, |n, &b| {
+                        n.wrapping_mul(10).wrapping_add(u64::from(b - b'0'))
+                    });
+                    assert_eq!(fraction_digits(&text[..len], 21), (position, expected));
+                }
             }
         }
     }
