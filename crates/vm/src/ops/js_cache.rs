@@ -57,6 +57,9 @@ pub(super) enum ProtoStart {
     Array,
     String,
     Object(DictGuard),
+    // A compiled JS function with no expando storage, or storage proven to
+    // lack the immutable site name and any custom prototype.
+    Function(Option<DictGuard>),
     Builtin(BuiltinReceiver),
 }
 
@@ -165,11 +168,14 @@ impl Plan {
 pub(crate) struct JsCache {
     len: u8,
     plans: [Plan; POLY_WAYS],
+    // Fixed-name sites only. Each entry packs a shared materialized layout id
+    // (0 = empty) and this name's index (255 = absent). No receiver is retained.
+    named: [u16; 8],
 }
 
 impl JsCache {
     fn new() -> Self {
-        Self { len: 0, plans: [Plan::ArrayIndex; POLY_WAYS] }
+        Self { len: 0, plans: [Plan::ArrayIndex; POLY_WAYS], named: [0; 8] }
     }
 
     #[inline(always)]
@@ -180,6 +186,44 @@ impl JsCache {
     #[inline(always)]
     fn plans(&self) -> &[Plan] {
         &self.plans[..self.len()]
+    }
+
+    #[inline(always)]
+    fn named_slot(&self, layout: u8) -> usize {
+        usize::from(layout) & (self.named.len() - 1)
+    }
+
+    /// The outer None means no proof; the inner None certifies absence.
+    #[inline(always)]
+    fn predicted(&self, layout: u8) -> Option<Option<u32>> {
+        let slot = self.named[self.named_slot(layout)];
+        if layout == 0 || slot >> 8 != u16::from(layout) { return None; }
+        let index = slot as u8;
+        Some((index != u8::MAX).then_some(u32::from(index)))
+    }
+
+    fn predict(&mut self, layout: u8, index: Option<u32>) {
+        // `learn_plain_table` limits live and dead entries to 128. Only common
+        // layouts receive a nonzero id, never reused by another ordered string layout.
+        let index = index.map_or(u8::MAX, |i| i as u8);
+        let slot = self.named_slot(layout);
+        self.named[slot] = u16::from(layout) << 8 | u16::from(index);
+    }
+
+    #[inline(always)]
+    fn predicted_value(&self, rt: &Rt, map: Gc<Dict>, index: Option<u32>) -> Option<Value> {
+        if let Some(index) = index {
+            // SAFETY: the matching shared layout pins precisely this site's
+            // name at this initialized entry, independent of the receiver.
+            return Some(unsafe { dict::value_at(map, index) });
+        }
+        // This certificate concerns only the receiver's string keys. Only a
+        // current prototype guard can turn an own miss into `undefined`.
+        let object = map.value(rt);
+        if object == js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY) { return None; }
+        let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+        self.plans().iter().any(|p| matches!(p, Plan::AbsentDict { prototype, .. } if prototype.matches(proto)))
+            .then_some(Value::UNDEFINED)
     }
 
     pub(crate) fn trace(&self, tracer: &mut Tracer) {
@@ -327,6 +371,7 @@ fn probe_proto(rt: &mut Rt, start: ProtoStart, key: Value) -> Option<Plan> {
         ProtoStart::Array => &JS_ARRAY_PROTO_KEY,
         ProtoStart::String => &JS_STRING_PROTO_KEY,
         ProtoStart::Object(_) => &JS_OBJECT_PROTO_KEY,
+        ProtoStart::Function(_) => &js_runtime::JS_FUNCTION_PROTO_KEY,
         ProtoStart::Builtin(kind) => kind.prototype_key(),
     };
     let first = js_runtime::state_rt(rt, first_key);
@@ -370,6 +415,23 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
     {
         // Numeric indices and length on these receivers can take precedence over the prototype.
         return None;
+    }
+    if let Some(function) = Gc::<Function>::exact(object)
+        && function.code().has_flags(compiler::CodeFlags::JS)
+    {
+        let text = Gc::<Str>::exact(key)?;
+        if matches!(string::narrow_units(&text), Some(b"length" | b"name" | b"prototype")) {
+            // These may be virtual even when absent from the namespace.
+            return None;
+        }
+        let guard = if let Some(storage) = attrs::existing_dict(rt, object) {
+            Gc::<Dict>::exact(storage.value(rt))?;
+            if dict::find_fast(rt, storage, key)?.is_some() { return None; }
+            Some(js_dict_guard(rt, storage)?)
+        } else {
+            None
+        };
+        return Some(ProtoStart::Function(guard));
     }
     if let Some(kind) = BuiltinReceiver::of(object) {
         if kind == BuiltinReceiver::HasOwnProperty
@@ -663,6 +725,15 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value) -> Option<(Value, Value)> {
                 }
                 ProtoStart::String if !object.is_str() => return None,
                 ProtoStart::Object(guard) if !Gc::<Dict>::exact(object).is_some_and(|map| guard.matches(map)) => return None,
+                ProtoStart::Function(guard) => {
+                    let function = Gc::<Function>::exact(object)?;
+                    if !function.code().has_flags(compiler::CodeFlags::JS) { return None; }
+                    match (guard, attrs::existing_dict(rt, object)) {
+                        (None, None) => {}
+                        (Some(guard), Some(map)) if guard.matches(map) => {}
+                        _ => return None,
+                    }
+                }
                 ProtoStart::Builtin(kind) if !kind.matches(object) => return None,
                 _ => {}
             }
@@ -745,10 +816,18 @@ fn first_plan(site: &AttrCache) -> Option<&Plan> {
 
 #[inline(always)]
 pub(super) fn get_prop_mono(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
-    if site.aux_version != 0 {
-        return (site.state.counter == SPECIALISED).then(|| load_shortcut(site, object)).flatten();
+    if site.state.counter != SPECIALISED { return None; }
+    if site.aux_version != 0 && let Some(value) = load_shortcut(site, object) { return Some(value); }
+    let cache = active_attr_cache(site)?;
+    if cache.len() != 0 && let Some(map) = Gc::<Dict>::exact(object)
+        && let layout @ 1.. = dict::plain_layout(map)
+    {
+        // An untrained layout goes to the generic part of the same opcode,
+        // which fills the prediction once without spending a site miss.
+        return cache.predicted_value(rt, map, cache.predicted(layout)?);
     }
-    prop_value(rt, first_plan(site)?, object)
+    if site.aux_version != 0 { return None; } // The mirrored first way already missed.
+    prop_value(rt, cache.plans().first()?, object)
 }
 
 #[inline(always)]
@@ -770,8 +849,24 @@ pub fn get_prop_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
     {
         return Some(value);
     }
-    let plans = active_attr_cache(site)?.plans();
-    for plan in plans {
+    active(site.state, site.js)?;
+    let cache = site.js;
+    // The code owns this buffer under the interpreter lock. Release shared
+    // borrows before updating the hint; learning runs neither JS nor GC.
+    if let Some(map) = Gc::<Dict>::exact(object)
+        && unsafe { (*cache).plans() }.iter().any(|p| matches!(p, Plan::PlainEntry { .. } | Plan::AbsentDict { plain_name: Some(_), .. }))
+        && dict::learn_plain_table(rt, map) && let layout @ 1.. = dict::plain_layout(map)
+    {
+        let index = if let Some(index) = unsafe { (*cache).predicted(layout) } {
+            index
+        } else {
+            let index = exact_entry(rt, map, site.name);
+            unsafe { (*cache).predict(layout, index) };
+            index
+        };
+        return unsafe { (*cache).predicted_value(rt, map, index) };
+    }
+    for plan in unsafe { (*cache).plans() } {
         if let Plan::PlainEntry { index, name } = *plan {
             if let Some(map) = Gc::<Dict>::exact(object) && dict::learn_plain_table(rt, map) {
                 if let Some(value) = dict::plain_entry(map, index, name) { return Some(value); }

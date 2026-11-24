@@ -104,6 +104,45 @@ fn literal(rt: &mut Rt, template: Gc<FrozenDict>, values: &[Value]) -> Gc<Dict> 
 }
 
 #[test]
+fn repeated_plain_layouts_share_string_positions_not_watch_masks_or_values() {
+    let mut runtime = TestRuntime::new();
+    abi::rooted(&mut *runtime.rt, 5, |rt, roots| {
+        let other = intern::intern_static(rt, "second_name").unwrap();
+        roots.set(0, other);
+        // Equal spellings need not be the same key object. The witness roots its
+        // own strings even after the first sampled dictionary stops being live.
+        for i in 0..3 {
+            let map = Gc::<Dict>::exact(new(rt).unwrap()).unwrap();
+            roots.set(i + 1, map.value(rt));
+            let key = string::from_latin1(rt, b"first_name").unwrap();
+            roots.set(4, key);
+            setitem(rt, map, key, Value::TRUE).unwrap();
+            setitem(rt, map, other, Value::int(i as i64).unwrap()).unwrap();
+            assert!(super::learn_plain_table(rt, map));
+        }
+        let second = Gc::<Dict>::exact(roots[2]).unwrap();
+        let third = Gc::<Dict>::exact(roots[3]).unwrap();
+        let layout = super::plain_layout(second);
+        assert_ne!(layout, 0);
+        assert_eq!(super::plain_layout(third), layout);
+        assert_eq!(super::watchers(second), 0);
+        super::set_watchers(rt, second, 0);
+        assert_eq!(super::plain_layout(second), layout);
+        super::set_watchers(rt, second, 4);
+        assert_eq!(super::watchers(second), 4);
+        assert_eq!(super::plain_layout(second), 0);
+        super::set_watchers(rt, second, 0);
+        assert!(super::learn_plain_table(rt, second));
+        assert_eq!(super::plain_layout(second), layout);
+        assert_eq!(super::lookup_fast(rt, second, other), Some(Some(i(1))));
+        assert_eq!(super::lookup_fast(rt, third, other), Some(Some(i(2))));
+        delitem(rt, third, other).unwrap();
+        assert_eq!(super::plain_layout(third), 0);
+        assert_eq!(super::lookup_fast(rt, third, other), Some(None));
+    });
+}
+
+#[test]
 fn materialized_prediction_checks_actual_key_and_rejects_general_tables() {
     let mut runtime = TestRuntime::new();
     abi::rooted(&mut *runtime.rt, 3, |rt, roots| {

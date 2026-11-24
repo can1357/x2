@@ -695,10 +695,119 @@ pub unsafe fn reserved(st: &mut St, o: impl Operands) -> Ctl {
     Ctl::Raise
 }
 
-// Fuse a narrow compare into its producer only when the active dispatch entry is
-// ordinary: counting, tracing and step drivers must still see both boundaries.
+/// Finish staging a cached JS method call. The load has *already* produced the real
+/// callable and receiver. Only the plain threaded fast handler comes here, never a JIT
+/// single-step or baseline run. Even there a counting/stress trampoline or a custom
+/// dispatch table may have entered it: check every entry we would bypass.
+///
+/// # Safety
+/// `next` was just fetched after the verified narrow load; `span` is its site's canonical
+/// span, and `dispatch` points to the active 256-entry table.
 #[cfg(not(target_family = "wasm"))]
-macro_rules! fuse_loop_compare {
+#[inline(always)]
+unsafe fn stage_cached_method_call(st: &mut St, next: &mut Ins, dispatch: *const Entry, span: u8) -> bool {
+    if span == 0 {
+        return false;
+    }
+    // `next` is already fetched, as it would be for ordinary threaded dispatch.
+    let call_pc = st.pc.wrapping_sub(1).wrapping_add(usize::from(span) - 1);
+    // SAFETY: the site's span proves call_pc lies in the execution copy.
+    let byte = unsafe { (*call_pc).op_byte() };
+    if byte != Op::CALL_METHOD_NATIVE as u8 && byte != Op::CALL_METHOD_PY_EXACT as u8 {
+        return false; // Cold, de-specialised, or a trace anchor.
+    }
+    // SAFETY: dispatch and THREADED contain every byte's entry.
+    let entry = usize::from(byte);
+    if !core::ptr::fn_addr_eq(unsafe { (*dispatch.add(entry)).0 }, THREADED[entry].0) {
+        return false;
+    }
+    while st.pc.wrapping_sub(1) != call_pc {
+        let Some(arg) = ops::js::MethodArg::decode(*next) else {
+            return false; // An anchor on an argument: resume *at* it.
+        };
+        let byte = usize::from(next.op_byte());
+        // SAFETY: both tables have an entry for byte. The staging instructions cannot
+        // change the table or patch a subsequent instruction.
+        if !core::ptr::fn_addr_eq(unsafe { (*dispatch.add(byte)).0 }, THREADED[byte].0) {
+            return false;
+        }
+        // SAFETY: the live instruction is a verified non-raising argument load. Preserve
+        // its real stack write, including reads of a preceding argument, before advancing.
+        unsafe {
+            arg.stage(st, next.a());
+            *next = st.fetch();
+        }
+    }
+    true
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn cached_method_stages_only_until_the_first_observed_boundary() {
+    let words = [
+        Ins::abc(Op::JS_LOAD_METHOD, 4, 0, 0),
+        Ins::ad(Op::MOVE, 7, 1),
+        Ins::ad(Op::LOAD_CONST, 8, 0),
+        Ins::abc(Op::CALL_METHOD, 0, 6, 2),
+        Ins::x(0),
+    ];
+    let span = ops::js::method_call_span(&words);
+    assert_eq!(span, 3);
+    let constants = [Value::TRUE];
+    let try_tail = |form: Op, anchor: Option<usize>, hook: Option<Op>| {
+        let mut exec = words;
+        exec[3] = with_byte(exec[3], form as u8);
+        if let Some(i) = anchor {
+            exec[i] = with_byte(exec[i], JLOOP);
+        }
+        let mut table = THREADED;
+        if let Some(op) = hook {
+            table[op as usize] = COUNTING[op as usize];
+        }
+        let mut regs = [Value::NONE; 9];
+        regs[1] = Value::FALSE;
+        let mut next = exec[1];
+        let mut st = St {
+            pc: exec.as_ptr().wrapping_add(2),
+            base: regs.as_mut_ptr(),
+            kbase: constants.as_ptr(),
+            th: core::ptr::null_mut(), // The staging instructions cannot touch the thread.
+            ins: exec[0],
+        };
+        // SAFETY: fully backed call window and constant pool, same word layout as the
+        // span's canonical tail. Only the two verified pure loads may execute here.
+        let ready = unsafe { stage_cached_method_call(&mut st, &mut next, table.as_ptr(), span) };
+        (ready, next.op_byte(), regs[7], regs[8])
+    };
+    for form in [Op::CALL_METHOD_NATIVE, Op::CALL_METHOD_PY_EXACT] {
+        assert_eq!(try_tail(form, None, None), (true, form as u8, Value::FALSE, Value::TRUE));
+        assert_eq!(try_tail(form, Some(2), None), (false, JLOOP, Value::FALSE, Value::NONE));
+        assert_eq!(try_tail(form, None, Some(Op::LOAD_CONST)),
+            (false, Op::LOAD_CONST as u8, Value::FALSE, Value::NONE));
+        for rejected in [try_tail(form, Some(3), None), try_tail(form, None, Some(form))] {
+            assert_eq!(rejected, (false, Op::MOVE as u8, Value::NONE, Value::NONE));
+        }
+    }
+}
+
+// Fuse only ordinary successors: an instrumented or replaced dispatch entry must
+// still see its instruction, even if a trampoline entered our fast handler.
+#[cfg(not(target_family = "wasm"))]
+macro_rules! fuse_threaded_successor {
+    (JS_LOAD_METHOD_CACHED, $st:ident, $next:ident, $dispatch:ident) => {
+        // The verifier makes the narrow load's attr site unique: its nonzero span ends
+        // at a call in this same immutable word layout.
+        let span = (*code::attr_site(&$st, $st.ins.c())).method_call_span;
+        if stage_cached_method_call(&mut $st, &mut $next, $dispatch, span) {
+            // Direct transfers into the existing guarded call bodies. They see the real
+            // call PC, X word and rooted window. A call guard miss bails at the call,
+            // never at the method load, and ENTER/return/raise still use normal dispatch.
+            if $next.op_byte() == Op::CALL_METHOD_NATIVE as u8 {
+                become threaded::CALL_METHOD_NATIVE($st.pc, $st.base, $st.kbase, $dispatch, $st.th, $next)
+            }
+            become threaded::CALL_METHOD_PY_EXACT($st.pc, $st.base, $st.kbase, $dispatch, $st.th, $next)
+        }
+    };
     (@emit $cmp:ident, $st:ident, $next:ident, $dispatch:ident) => {
         if $next.op_byte() == Op::$cmp as u8
             && core::ptr::fn_addr_eq((*$dispatch.add(Op::$cmp as usize)).0,
@@ -718,18 +827,18 @@ macro_rules! fuse_loop_compare {
             }
         }
     };
-    (JS_UNARY, $($arg:ident),+) => { fuse_loop_compare!(@emit JS_BR_CMP, $($arg),+) };
-    (JS_BINOP_K, $($arg:ident),+) => { fuse_loop_compare!(@emit JS_BR_CMP, $($arg),+) };
+    (JS_UNARY, $($arg:ident),+) => { fuse_threaded_successor!(@emit JS_BR_CMP, $($arg),+) };
+    (JS_BINOP_K, $($arg:ident),+) => { fuse_threaded_successor!(@emit JS_BR_CMP, $($arg),+) };
     (@python $st:ident, $next:ident, $dispatch:ident) => {
         match $next.op_byte() {
-            x if x == Op::BR_CMP_VK as u8 => { fuse_loop_compare!(@emit BR_CMP_VK, $st, $next, $dispatch) }
-            x if x == Op::BR_CMP_VV as u8 => { fuse_loop_compare!(@emit BR_CMP_VV, $st, $next, $dispatch) }
+            x if x == Op::BR_CMP_VK as u8 => { fuse_threaded_successor!(@emit BR_CMP_VK, $st, $next, $dispatch) }
+            x if x == Op::BR_CMP_VV as u8 => { fuse_threaded_successor!(@emit BR_CMP_VV, $st, $next, $dispatch) }
             _ => {}
         }
     };
-    (IADDVK_ONE, $($arg:ident),+) => { fuse_loop_compare!(@python $($arg),+) };
-    (ISUBVK_ONE, $($arg:ident),+) => { fuse_loop_compare!(@python $($arg),+) };
-    (LOAD_CELL, $($arg:ident),+) => { fuse_loop_compare!(@emit JS_BR_CMP, $($arg),+) };
+    (IADDVK_ONE, $($arg:ident),+) => { fuse_threaded_successor!(@python $($arg),+) };
+    (ISUBVK_ONE, $($arg:ident),+) => { fuse_threaded_successor!(@python $($arg),+) };
+    (LOAD_CELL, $($arg:ident),+) => { fuse_threaded_successor!(@emit JS_BR_CMP, $($arg),+) };
     ($other:ident, $($arg:ident),+) => {};
 }
 
@@ -762,7 +871,7 @@ macro_rules! threaded_handler {
                     Ctl::Next => {
                         #[allow(unused_mut)]
                         let mut next = st.fetch();
-                        fuse_loop_compare!($name, st, next, dispatch);
+                        fuse_threaded_successor!($name, st, next, dispatch);
                         become ((*dispatch.add(usize::from(next.op_byte()))).0)(
                             st.pc, st.base, st.kbase, dispatch, st.th, next,
                         )

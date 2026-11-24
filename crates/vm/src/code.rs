@@ -228,6 +228,8 @@ impl AttrCache {
             aux_version: 0,
             cached: Value::NONE,
             form: 0,
+            #[cfg(not(target_family = "wasm"))]
+            method_call_span: 0,
             type_addr: 0,
             poly: null_mut(),
             js: null_mut(),
@@ -292,6 +294,10 @@ pub struct AttrCache {
     /// The opcode byte of the last monomorphic plan written here (0: none), so a later
     /// specialisation for another type can keep it as a `LOAD_ATTR_POLY` entry.
     pub form: u8,
+    /// `JS_LOAD_METHOD` only: canonical word distance to a narrow `CALL_METHOD` fed by
+    /// this load and pure argument staging, or zero. Never caches a callee or an opcode.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) method_call_span: u8,
     /// The address of the receiver type the last load plan was written for (compared, never
     /// dereferenced: a re-specialisation for the same type replaces its entry, ADR 0018).
     pub type_addr: usize,

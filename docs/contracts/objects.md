@@ -53,6 +53,16 @@ does **not** fix offsets, key order, arity, or presence. Changing the keys,
 storage, or descriptor state retires it. JS sites may learn it again by
 checking the current table; the ordinary hashed path remains valid throughout.
 
+A repeated certified materialized layout may also receive a nonzero byte from a
+bounded per-runtime interner. `dict::plain_layout(dict)` is zero otherwise. This
+byte shares storage with the C API watcher mask: the watcher reads it only with
+`MODE_WATCHED`, the JS layout reads it only with `shape == PLAIN_TABLE`, and
+these guards are mutually exclusive. IDs are never reassigned. Equal IDs prove
+equal string spellings in all physical entry positions; holes and identity
+symbols occupy anonymous positions. This is **not** a proof about symbol keys
+or complete reflected property order. The interner checks names themselves
+after fingerprint selection, and retains at most 255 bounded witnesses.
+
 Strings: intern identifiers, attribute/global names and `sys.intern` only (weak table). Hash is SipHash-1-3 with a per-process key, computed lazily, cached. Dict lookups with an interned key try pointer equality first.
 
 Numbers: Python floor division and modulo, exact int/float comparison, `hash(1) == hash(1.0) == hash(True)`, shortest-round-trip `repr` (report 01 §3). Do not copy LuaJIT's number formatting or parsing.

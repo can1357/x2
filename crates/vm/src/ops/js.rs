@@ -34,6 +34,8 @@
     reason = "JavaScript numbers are f64 and its bitwise operators truncate to 32 bits by definition"
 )]
 
+#[cfg(not(target_family = "wasm"))]
+use abi::Ins;
 use abi::{Ctl, Op, St, Thread, Value};
 use compiler::opflags::{
     JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT, JS_BR_CMP_MAX, JS_BR_CMP_SENSE_BIT,
@@ -345,6 +347,67 @@ unsafe extern "C" fn int_to_string(th: *mut Thread, value: i64) -> u64 {
     to_abi(string::from_i64(rt, value))
 }
 
+/// A narrow argument instruction that cannot raise, allocate, poll or invoke user code.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) enum MethodArg {
+    Slot(usize),
+    Constant(usize),
+    Immediate(Value),
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl MethodArg {
+    #[inline(always)]
+    pub(crate) fn decode(ins: Ins) -> Option<Self> {
+        Some(match ins.op_byte() {
+            b if b == Op::MOVE as u8 => Self::Slot(ins.d()),
+            b if b == Op::LOAD_CONST as u8 => Self::Constant(ins.d()),
+            b if b == Op::LOAD_SMALLINT as u8 => {
+                Self::Immediate(Value::int(ins.sd() as i64).expect("narrow signed immediate fits"))
+            }
+            b if b == Op::LOAD_BOOL as u8 => Self::Immediate(Value::from_bool(ins.d() != 0)),
+            b if b == Op::LOAD_NONE as u8 => Self::Immediate(Value::NONE),
+            _ => return None,
+        })
+    }
+
+    /// # Safety
+    /// Decoded from the verified instruction whose destination is `dst` in the live frame.
+    #[inline(always)]
+    pub(crate) unsafe fn stage(self, st: &mut St, dst: usize) {
+        // SAFETY: register and constant indices belong to this instruction.
+        unsafe {
+            let value = match self {
+                Self::Slot(src) => st.r(src),
+                Self::Constant(index) => st.k(index),
+                Self::Immediate(value) => value,
+            };
+            st.w(dst, value);
+        }
+    }
+}
+
+/// The site's unique canonical tail: zero or more narrow loads directly into successive
+/// argument slots, then a narrow call of exactly that method window. At run time the
+/// execution copy and dispatch table still decide whether each word can run inline.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn method_call_span(words: &[Ins]) -> u8 {
+    let Some((&load, tail)) = words.split_first() else { return 0 };
+    if load.op_byte() != Op::JS_LOAD_METHOD as u8 {
+        return 0; // WIDE
+    }
+    let receiver = load.a() + 2;
+    for (index, &ins) in tail.iter().take(usize::from(u8::MAX)).enumerate() {
+        if ins.op_byte() == Op::CALL_METHOD as u8 && ins.b() == receiver && ins.c() == index {
+            return (index + 1) as u8;
+        }
+        if ins.a() != receiver + 1 + index || MethodArg::decode(ins).is_none() {
+            break;
+        }
+    }
+    0
+}
+
 /// Trains an attribute site before generic semantics run. Inspection cannot re-enter JS
 /// (nor does it depend on an operand remaining in its slot after arbitrary JS has run).
 ///
@@ -371,6 +434,14 @@ unsafe fn train_attr(
         unsafe { js_cache::install(&mut vm.rt, owner, form, state, storage, plan) };
         if form == Op::JS_GET_PROP_CACHED {
             unsafe { js_cache::set_load_shortcut(&mut *site) };
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if form == Op::JS_LOAD_METHOD_CACHED {
+            // SAFETY: slow! published this load's first word in the owner's execution copy.
+            unsafe {
+                let pc = owner.pc_of(vm.rt.th.pc) as usize;
+                (*site).method_call_span = method_call_span(&owner.canon()[pc..]);
+            }
         }
     }
 }

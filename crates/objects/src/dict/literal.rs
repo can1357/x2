@@ -44,6 +44,7 @@ pub(crate) struct ShapeIds {
     words: usize,
     scratch: Vec<u32>,
     slots: [Cell<ShapeSlot>; 32],
+    pub(super) plain: core::cell::RefCell<super::plain::Layouts>,
     /// Each destination template roots its exact interned add-key, so the address in the
     /// map key cannot be recycled. Unlike spelling IDs, these GC roots are bounded tightly.
     transitions: HashMap<(u16, usize), Gc<FrozenDict>>,
@@ -56,6 +57,7 @@ pub(crate) struct ShapeIds {
 
 impl ShapeIds {
     pub(crate) fn report(&self, roots: &mut gc::Roots<'_>) {
+        self.plain.borrow().report(roots);
         if let Some(ty) = self.symbol_type {
             roots.object(ty.as_ptr());
         }

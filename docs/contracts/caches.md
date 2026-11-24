@@ -193,7 +193,13 @@ index across exact dictionaries. The `PLAIN_TABLE` certificate (objects.md),
 a bounds check, and an exact-string key comparison on the *current table*
 prove that the live slot is the requested data property. A different key order
 falls back to probing; an absent result additionally guards the end of the
-prototype chain. Neither an entry pointer nor a query result is cached.
+prototype chain. Neither an entry pointer nor a property value is cached.
+A named-load site additionally remembers up to eight `(plain_layout, index)`
+pairs for stable materialized string layouts; a reserved index means the name
+is absent. Each layout is a proof about the receiver's **own strings only**:
+an absence still checks the prototype guard and excludes JS builtin globals
+before returning `undefined`. Computed string probes can reuse an index on the
+same layout with the ordinary name/collection-epoch guards.
 
 **JS site fields (shared by all tiers).** A `JS_GET_PROP` `AttrCache` with
 `state.counter == SPECIALISED` mirrors its first PIC way in `aux_version` and

@@ -21,6 +21,7 @@ use crate::{
 mod frozen;
 mod index;
 mod literal;
+mod plain;
 mod methods;
 mod proxy;
 mod views;
@@ -31,6 +32,7 @@ mod cache_tests;
 pub use frozen::{FrozenDict, frozen_from_dict, frozen_storage, storage};
 use index::width as index_width;
 pub(crate) use literal::ShapeIds;
+pub use plain::layout as plain_layout;
 pub use literal::{
     LiteralPlan, MAX_INLINE_VALUES, apply_transition, blank_literal, from_literal_template,
     from_literal_descriptor_window, from_literal_window, literal_descriptor, literal_indices,
@@ -128,7 +130,8 @@ pub struct Dict {
     header: GcHeader,
     /// Layout, collision and dependency flags; see the `MODE_*` constants.
     mode: Cell<u8>,
-    /// The C API's dict-watcher bits (`PyDict_Watch`); nonzero makes the dict uncacheable.
+    /// C API watch mask while MODE_WATCHED, otherwise a shared named-layout id
+    /// *only* while shape == PLAIN_TABLE. Neither use overlaps the other's guard.
     watchers: Cell<u8>,
     /// A nonzero literal shape identifies the ordered string keys and their entry indices
     /// within this runtime, NOT the dict or its storage. Zero is never a cache hit.
@@ -394,6 +397,8 @@ impl Dict {
     pub const ENTRIES_OFFSET: usize = size_of::<Self>() + core::mem::offset_of!(Table, entries);
     /// Byte offset of the mode byte (all representations).
     pub const MODE_OFFSET: usize = core::mem::offset_of!(Self, mode);
+    /// Named-layout hint byte. Only meaningful under `shape == PLAIN_TABLE`.
+    pub const PLAIN_LAYOUT_OFFSET: usize = core::mem::offset_of!(Self, watchers);
     /// Byte offset of the runtime-local literal shape (all representations).
     pub const SHAPE_OFFSET: usize = core::mem::offset_of!(Self, shape);
     /// Byte offset of the mutation counter on an embedded table only.
@@ -1639,13 +1644,15 @@ impl Rt {
 
 /// The watcher bits of `dict` (`PyDict_Watch`).
 pub fn watchers(dict: Gc<Dict>) -> u8 {
-    dict.watchers.get()
+    if dict.mode.get() & MODE_WATCHED != 0 { dict.watchers.get() } else { 0 }
 }
 
 /// Sets the watcher bits of `dict`. A watched dict is uncacheable (every store reaches the
 /// hook) and registered for finalization, so its death yields [`DictEvent::Deallocated`].
 pub fn set_watchers(rt: &mut Rt, dict: Gc<Dict>, bits: u8) {
-    let was = dict.watchers.replace(bits);
+    let was = watchers(dict);
+    if bits == 0 && was == 0 { return; }
+    dict.watchers.set(bits);
     let mode = dict.mode.get() & !MODE_WATCHED;
     dict.mode
         .set(if bits == 0 { mode } else { mode | MODE_WATCHED });
@@ -1794,14 +1801,27 @@ pub fn learn_plain_table(rt: &Rt, dict: Gc<Dict>) -> bool {
             }
         }
     }
-    for i in 0..dict.entries_len() {
+    let count = dict.entries_len();
+    let mut names = [core::mem::MaybeUninit::uninit(); 128];
+    let mut fingerprint = count as u64;
+    for (i, slot) in names[..count].iter_mut().enumerate() {
         let entry = dict.entry_unhashed(i);
-        if (!entry.key.is_str() && entry.key != Value::MISSING && !is_symbol(entry.key))
-            || rt.is_lazy_import(entry.value)
-        {
+        if rt.is_lazy_import(entry.value) { return false; }
+        let (key, hash) = if let Some(text) = Gc::<Str>::exact(entry.key) {
+            (entry.key, string::hash(rt, text) as u64)
+        } else if entry.key == Value::MISSING || is_symbol(entry.key) {
+            (Value::MISSING, 0)
+        } else {
             return false;
-        }
+        };
+        slot.write(key);
+        fingerprint = (fingerprint.rotate_left(7) ^ hash).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
+    // SAFETY: the entire prefix was written by the loop, and is borrowed only
+    // while interning. `intern` neither allocates GC objects nor runs guest code.
+    let names = unsafe { core::slice::from_raw_parts(names.as_ptr().cast(), count) };
+    let id = rt.shared.get().literal_shapes.plain.borrow_mut().intern(fingerprint, names);
+    dict.watchers.set(id);
     dict.shape.set(DictShape::PLAIN_TABLE);
     true
 }
@@ -1852,6 +1872,8 @@ pub fn str_entry_slot(rt: &Rt, dict: Gc<Dict>, key: Gc<Str>) -> Option<(u32, usi
 /// version, or on a dict in this runtime whose then-nonzero shape matches `dict.shape`
 /// now. The latter guard proves the same key occupies the same entry, not the same buffer.
 /// A fresh index from [`find_fast`] on the same unchanged table is also valid.
+/// A nonzero, matching [`plain_layout`] pins the positions of *string* keys
+/// across materialized receivers, not their values or buffer addresses.
 #[inline]
 pub unsafe fn value_at(dict: Gc<Dict>, index: u32) -> Value {
     entry_value(dict, index as usize)
@@ -1977,9 +1999,13 @@ pub fn lookup_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>>
 /// needs Python.
 #[inline]
 pub fn find_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
-    let shape = dict.shape.strings();
-    if shape != 0 && let Some(text) = Gc::<Str>::exact(key) {
-        return Some(literal::shape_index(rt, dict, shape, text));
+    if let Some(text) = Gc::<Str>::exact(key) {
+        let shape = dict.shape.strings();
+        if shape != 0 { return Some(literal::shape_index(rt, dict, shape, text)); }
+        let layout = plain_layout(dict);
+        if layout != 0 {
+            return Some(literal::shape_index(rt, dict, DictShape::PLAIN_TABLE | u16::from(layout), text));
+        }
     }
     let hash = fast_key_hash(rt, key)?;
     let slots = dict.slots();

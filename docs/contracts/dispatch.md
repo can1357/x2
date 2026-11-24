@@ -23,6 +23,16 @@ Rules:
 - **D6** Hooks and profiling swap the dispatch-table pointer; no per-instruction flag checks. `--step-reenter` uses a table whose handlers leave the driver after every instruction and re-enter (§2.10).
 - **D7** No interpreter state lives in handler locals across instructions. Everything is in `St`, the frame slots, or the heap.
 
+On a successful narrow `JS_LOAD_METHOD_CACHED`, plain threaded dispatch may
+stage the following non-raising argument loads (`MOVE`, `LOAD_CONST`,
+`LOAD_SMALLINT`, `LOAD_BOOL`, `LOAD_NONE`) and transfer directly to a matching
+`CALL_METHOD_NATIVE` or `CALL_METHOD_PY_EXACT`. The load still happens before
+the arguments, and the call sees the real receiver, callable, verified
+argument window, and call PC. The stage walk stops **before** an anchored
+instruction or a dispatch entry that is not the plain threaded entry. Code
+that can invoke a getter, throw, or evaluate an argument with side effects is
+never skipped. No extra bytecode or independently invalidated callee is stored.
+
 Measured anchors on the dev machine (Apple M4 Max), loop `s = 0; i = 0; while i < N: s += 1; i += 1`:
 
 | Implementation | ns/iteration |
