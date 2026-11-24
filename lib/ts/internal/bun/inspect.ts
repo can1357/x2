@@ -1002,7 +1002,9 @@ export type Tag =
     | "JSON"
     | "NativeCode"
     | "JSX"
-    | "Event";
+    | "Event"
+    /** x2: a Python value with no JS object model ({@link isForeignPython}). */
+    | "Python";
 
 /** The JSC cell types the formatter distinguishes beyond its tag. */
 export type Cell =

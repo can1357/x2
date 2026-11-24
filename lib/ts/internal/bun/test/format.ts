@@ -7,6 +7,7 @@
 import { prettyFmt } from "internal:bun/pretty-fmt";
 import { isMockFunction } from "internal:bun/test/mock";
 import { isProxy } from "internal:types";
+import { formatForeignPython, isForeignPython } from "internal:util/inspect";
 import {
     byteView,
     type Cell,
@@ -115,6 +116,7 @@ function prettyTag(value: unknown): TagResult {
     if (typed !== undefined) return { tag: "TypedArray", cell: typed === "Uint8Array" ? "Uint8Array" : "TypedArray" };
     if (isEvent(obj)) return { tag: "Event", cell: "Event" };
     if (isJsonCell(obj)) return { tag: "JSON", cell: "Object" };
+    if (isForeignPython(obj)) return { tag: "Python", cell: "Object" };
     return { tag: "Object", cell: "Object" };
 }
 
@@ -317,6 +319,13 @@ class PrettyFormatter implements MatcherPrinter {
                 return this.printObject(value);
             case "TypedArray":
                 return this.printTypedArray(value, cell);
+            case "Python": {
+                const text = formatForeignPython(value);
+                this.addForNewLine(text.length);
+                const indented = text.replaceAll("\n", `\n${"  ".repeat(this.indent)}`);
+                this.out += this.c("<r><cyan>") + indented + this.c("<r>");
+                return;
+            }
         }
     }
 

@@ -386,6 +386,43 @@ console.log(new ArrayBuffer(2), Object.create(null));
 }
 
 #[test]
+fn bun_test_compares_python_values_with_python_equality() {
+    let s = Scratch::new("ts_bun_test_python");
+    let main = s.write(
+        "python.test.ts",
+        r#"
+import { expect, test } from "bun:test";
+import * as builtins from "py:builtins";
+import datetime from "py:datetime";
+
+test("equal", () => {
+    expect(builtins.tuple([1, 2])).toEqual(builtins.tuple([1, 2]));
+    expect(builtins.tuple([1, 2])).not.toEqual(builtins.tuple([1, 3]));
+    expect(builtins.frozenset([1])).toEqual(builtins.set([1]));
+    expect(builtins.frozenset([1])).not.toStrictEqual(builtins.set([1]));
+    expect({ d: datetime.date(2024, 1, 2) }).toMatchObject({ d: datetime.date(2024, 1, 2) });
+    expect({ d: datetime.date(2024, 1, 2) }).not.toMatchObject({ d: datetime.date(2024, 1, 3) });
+});
+
+test("diff", () => {
+    expect({ d: datetime.date(2024, 1, 2) }).toEqual({ d: datetime.date(2024, 1, 3) });
+});
+"#,
+    );
+    let output = run(&["test"], &main, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the diff test must fail:\n{stderr}");
+    for line in [
+        "-   \"d\": [Python date: datetime.date(2024, 1, 3)],",
+        "+   \"d\": [Python date: datetime.date(2024, 1, 2)],",
+        "(fail) diff",
+        " 1 pass\n 1 fail\n",
+    ] {
+        assert!(stderr.contains(line), "missing {line:?} in:\n{stderr}");
+    }
+}
+
+#[test]
 fn typescript_file_cache_reuses_and_invalidates_the_compiled_source() {
     let scratch = Scratch::new("ts_file_cache");
     let source = scratch.write("entry.ts", "console.log('first');");

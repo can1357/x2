@@ -7,8 +7,14 @@
 // index keys (what `canPerformFastPropertyEnumeration` accepts for a plain JSC object).
 // Asymmetric matchers (asymmetric.ts) answer through the `asymmetricMatch` symbol, the
 // counterpart of JSC's `JSDOMWrapper` type test plus `matchAsymmetricMatcher`.
+// Python values with no JS object model (tuples, bytes, ndarrays, …: `isForeignPython`) have
+// no properties to compare: they are equal when Python's `bool(a == b)` says so, and under
+// `toStrictEqual` only of the same type.
 
+import * as builtins from "py:builtins";
+import * as operator from "py:_operator";
 import { isProxy } from "internal:types";
+import { isForeignPython } from "internal:util/inspect";
 import * as types from "node:util/types";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -384,6 +390,7 @@ function deepEqualsAt(strict: boolean, v1: Slot, v2: Slot, stack: Stack, addToSt
 }
 
 function compareObjects(strict: boolean, stack: Stack, o1: Dynamic, o2: Dynamic): boolean {
+    if (isForeignPython(o1) || isForeignPython(o2)) return pythonEquals(strict, o1, o2);
     let special = specialObjectsDequal(strict, stack, o1, o2);
     if (special !== undefined) return special;
     special = specialObjectsDequal(strict, stack, o2, o1);
@@ -483,6 +490,15 @@ function compareObjects(strict: boolean, stack: Stack, o1: Dynamic, o2: Dynamic)
 }
 
 /**
+ * Python `bool(a == b)`, the type first when `strict`. Throws what `==` or `bool` raises
+ * (`ValueError` for numpy arrays of more than one element).
+ */
+function pythonEquals(strict: boolean, a: unknown, b: unknown): boolean {
+    if (strict && builtins.type(a) !== builtins.type(b)) return false;
+    return builtins.bool(operator.eq(a, b));
+}
+
+/**
  * Bun's `jestDeepEquals` (`strict` false: `toEqual`) and `jestStrictDeepEquals` (`strict`
  * true: `toStrictEqual`), asymmetric matchers included.
  */
@@ -529,6 +545,7 @@ function deepMatchAt(
     isMatchingObjectContaining: boolean,
 ): boolean {
     if (objValue === subsetValue) return true;
+    if (isForeignPython(objValue) || isForeignPython(subsetValue)) return pythonEquals(false, objValue, subsetValue);
     const subsetProps = enumerableKeys(subsetValue);
     const objIsArray = Array.isArray(objValue);
     if (objIsArray && Array.isArray(subsetValue)) {
