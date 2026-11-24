@@ -58,3 +58,22 @@ shows in the profile as `write`/`open`.
 **Other levers.** `--jit-hotloop=N` (record sooner), `--jit-stress` / `--deopt-stress` (random
 declines and guard failures), the `X2_JIT_NO*` triage knobs and `X2_JIT_TRACEMAX` /
 `X2_JIT_SKIPTRACE` bisection (docs/contracts/jit.md §10.5 "Triage knobs").
+
+## Running programs by hand
+
+Run anything that may start processes (Bun or Node test files, fixtures, servers, repros of
+`child_process`, `net`, `http`, workers) under `tools/timeout.py`, never bare or under
+`timeout`: those leave the servers and fixtures a program never reaps running as orphans that
+hold ports and CPU. `tools/timeout.py DURATION COMMAND [ARG...]` works as `timeout` does (exit
+status 124 when the time runs out; `0` means no limit) and also kills the program's whole
+process group when it exits, times out or is interrupted. From another directory, give its path
+in this checkout.
+
+```sh
+tools/timeout.py 20 target/release/x2 run test-http-agent.js
+root=$PWD   # this checkout
+cd target/corpus-cache/bun/*/test/js/node/test/parallel
+for t in test-http-*.js; do "$root/tools/timeout.py" 30 "$root/target/release/x2" run "$t"; done
+```
+
+`corpus/tools/bun_compat.py` does the same for each test file it runs.

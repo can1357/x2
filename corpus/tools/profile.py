@@ -1,12 +1,12 @@
 """Profile x2 on programs: a samply CPU profile, the JIT's listings and its event stream, and x2's
 own VM stack profile for each program and implementation, and a short report of where the time went.
 
-Usage: profile.py [NAME|PATH ...] [--lang py,js,ts] [--plb] [--impls oracle,x2] [--x2 PATH]
-                  [--out DIR] [--what samply,asm,bc,ir,trace,cpu] [--rate HZ] [--iterations N]
-                  [--top N] [--timeout S]
+Usage: profile.py [NAME|PATH ...] [--lang py,js,ts] [--plb | --ben [--scale F]] [--impls oracle,x2]
+                  [--x2 PATH] [--out DIR] [--what samply,asm,bc,ir,trace,cpu] [--rate HZ]
+                  [--iterations N] [--top N] [--timeout S]
 
 Programs are chosen as ``micro.py`` chooses them (snippet or kernel names, paths, ``--lang``,
-``--plb``), and each runs as a fresh process with its arguments, directory and environment. For
+``--plb``, ``--ben``), and each runs as a fresh process with its arguments, directory and environment. For
 every x2 implementation in ``--impls`` (default ``oracle,x2``: x2's default tiers) the tool runs:
 
 * ``samply record --save-only --unstable-presymbolicate -- x2 <impl flags> --jit-perf FILE ARGS``

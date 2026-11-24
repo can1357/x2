@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,7 +66,13 @@ def reference(lang: str, js: str) -> str:
 
 @dataclass(frozen=True)
 class Program:
-    """A table row's script, arguments and worker settings."""
+    """A table row's script, arguments and worker settings.
+
+    ``timing`` reads a self-timing program's stdout: it returns the duration the program reports
+    for its timed region, which replaces the execution time, and the output left to check against
+    the oracle's (without the varying durations). It raises ``WorkerError`` when the output
+    reports none.
+    """
 
     name: str
     path: Path
@@ -74,6 +81,7 @@ class Program:
     env: dict[str, str] = field(default_factory=dict)
     fork_workers: bool = False
     fresh_worker: bool = False
+    timing: Callable[[bytes], tuple[int, bytes]] | None = None
 
     @property
     def lang(self) -> str:
@@ -144,13 +152,19 @@ class Worker:
         self.resources.close()
 
     def sample(self, program: Program, source: bytes, timeout: float) -> Sample:
-        """Start a new interpreter for each isolated check or timed run, outside the clocks."""
+        """Start a new interpreter for each isolated check or timed run, outside the clocks; a
+        self-timing program's reported duration replaces its execution time."""
         if program.fresh_worker:
             with _Process(self.command, self.env, self.metric) as fresh:
-                return fresh.sample(program, source, timeout)
-        if self.shared is None:
-            self.shared = self.resources.enter_context(_Process(self.command, self.env, self.metric))
-        return self.shared.sample(program, source, timeout)
+                got = fresh.sample(program, source, timeout)
+        else:
+            if self.shared is None:
+                self.shared = self.resources.enter_context(_Process(self.command, self.env, self.metric))
+            got = self.shared.sample(program, source, timeout)
+        if program.timing is None:
+            return got
+        eval_ns, stdout = program.timing(got.stdout)
+        return Sample(got.parse_ns, eval_ns, stdout)
 
 
 class _Process:

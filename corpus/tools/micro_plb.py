@@ -3,11 +3,9 @@
 import hashlib
 import subprocess
 import sys
-import tempfile
-from http.client import HTTPException
 from pathlib import Path
-from urllib.request import urlopen
 
+import corpus_cache
 import oracle
 from micro_worker import LANGS, Program
 
@@ -75,24 +73,8 @@ SOURCES = {
 FORK = {("fasta", "5-m"), ("knucleotide", "3"), ("spectral-norm", "8")}
 
 
-def _save(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
-        temporary = Path(staging) / path.name
-        temporary.write_bytes(data)
-        temporary.replace(path)
-
-
 def _fetch(relative: str) -> Path:
-    path = CACHE / relative
-    if not path.is_file():
-        url = f"{SOURCE}/{relative}"
-        try:
-            with urlopen(url, timeout=30) as response:
-                _save(path, response.read())
-        except (OSError, HTTPException) as error:
-            oracle.die(f"cannot prepare {url}: {error}")
-    return path
+    return corpus_cache.fetch(f"{SOURCE}/{relative}", CACHE / relative)
 
 
 def _fasta_input() -> Path:
@@ -105,7 +87,7 @@ def _fasta_input() -> Path:
                                            env=oracle.child_env(), timeout=30)
             if hashlib.sha256(data).hexdigest() != "c79f4de8054a37bd3f114db149fdd548d25dbeeebe91bdf26049b08b68dbcafe":
                 oracle.die(f"generated {FASTA_INPUT} does not match the upstream fixture")
-            _save(path, data)
+            corpus_cache.save(path, data)
         except (OSError, subprocess.SubprocessError) as error:
             oracle.die(f"cannot prepare {FASTA_INPUT}: {error}")
     return path

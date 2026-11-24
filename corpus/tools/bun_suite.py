@@ -39,6 +39,7 @@ from pathlib import Path
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+import corpus_cache
 import oracle
 
 REV = "38afee6c84fcf48c0edb2466aa4b27d287a59c30"
@@ -113,14 +114,6 @@ def _get(url: str) -> bytes:
         raise
 
 
-def _save(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
-        temporary = Path(staging) / path.name
-        temporary.write_bytes(data)
-        temporary.replace(path)
-
-
 def tree() -> list[dict]:
     """Every blob and tree under ``test/`` at ``REV`` (path relative to the repository root),
     from the GitHub trees API, cached as ``tree-test.json``."""
@@ -133,7 +126,7 @@ def tree() -> list[dict]:
             oracle.die("the GitHub tree listing of test/ is truncated")
         entries = [{"path": f"test/{entry['path']}", "type": entry["type"], "size": entry.get("size", 0)}
                    for entry in listing["tree"]]
-        _save(cached, json.dumps(entries).encode())
+        corpus_cache.save(cached, json.dumps(entries).encode())
     return json.loads(cached.read_text(encoding="utf-8"))
 
 
@@ -182,7 +175,7 @@ def manifest(namespace: str) -> dict:
             continue
         support.extend(path for path in blobs if _under(path, item))
     result = {"tests": sorted(tests), "fixtures": sorted(fixtures), "support": sorted(set(support))}
-    _save(cached, json.dumps(result, indent=1).encode())
+    corpus_cache.save(cached, json.dumps(result, indent=1).encode())
     return result
 
 
@@ -193,7 +186,7 @@ def fetch(namespace: str, jobs: int = 16) -> dict:
               if not (CACHE / path).is_file()]
 
     def one(path: str) -> None:
-        _save(CACHE / path, _get(f"{RAW}/{quote(path)}"))
+        corpus_cache.save(CACHE / path, _get(f"{RAW}/{quote(path)}"))
 
     with ThreadPoolExecutor(jobs) as pool:
         list(pool.map(one, wanted))
@@ -239,7 +232,7 @@ def install(files: dict) -> list[str]:
             if modules.exists():
                 shutil.rmtree(modules)
             shutil.move(str(Path(staging) / "node_modules"), str(modules))
-        _save(marker, json.dumps(everything).encode())
+        corpus_cache.save(marker, json.dumps(everything).encode())
     return sorted(wanted)
 
 

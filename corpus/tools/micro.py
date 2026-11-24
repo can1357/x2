@@ -1,7 +1,8 @@
 """Live table of micro-benchmarks: x2 against the pinned CPython and node (or bun), filled in as results arrive.
 
-Usage: micro.py [NAME|PATH ...] [--lang py,js,ts] [--js node|bun] [--plb] [--impls oracle,static,turbo]
-                [--x2 PATH] [--runs N | --fast] [--metric cpu|wall] [--timeout S]
+Usage: micro.py [NAME|PATH ...] [--lang py,js,ts] [--js node|bun] [--plb | --ben [--scale F]]
+                [--impls oracle,static,turbo] [--x2 PATH] [--runs N | --fast] [--metric cpu|wall]
+                [--timeout S]
 
 ``--lang`` (default ``py``) picks the languages: ``py`` (``.py``), ``js`` (``.js``) and ``ts``
 (``.ts``). NAME is a snippet in ``bench/micro/`` (``call`` for ``bench/micro/call.py``, and
@@ -11,6 +12,12 @@ of its suffix. Default: every snippet of those languages in ``bench/micro/`` exc
 ``NOT_DEFAULT`` (still runnable by name). With ``--plb``, run the pinned Programming Language
 Benchmarks suites of those languages (``py`` and ``js``) instead. Positional names then select
 upstream problems or variants (``nbody`` or ``nbody/2``); no names selects the full suites.
+With ``--ben``, run the Python data structure suite of https://ben-chmarks.com/gemini-neon
+(``micro_ben``) instead: one row per test case at the published entry counts times ``--scale``;
+``btree`` selects a structure's ten cases, ``btree/get_hit`` one. Its drivers time their own loop
+of operations, and those rows report that duration instead of the execution time. Each check
+and sample runs its case twice in a fresh process, a discarded warm-up and then the timed
+repetition, as the site runs each case; ``--runs`` defaults to the site's 2 timed repetitions.
 
 The oracle column runs Python under the pinned CPython and JavaScript and TypeScript under
 ``node`` from PATH, as ``node FILE`` would: a CommonJS module, TypeScript with its types
@@ -34,13 +41,14 @@ so every sample parses afresh, inner functions lazily as V8 does) and execution 
 node's execution lasts until its event loop drains. Each program row shows its best execution
 time. The ``frontend`` row sums the best compilation times across programs; its multiplier compares
 those totals. The geometric mean compares execution alone. Both phases use elapsed time for
-``--plb`` (including waits for child processes), otherwise process CPU time, unless overridden
-by ``--metric``. Neither clock includes interpreter startup or worker IPC.
+``--plb`` (including waits for child processes) and ``--ben`` (like its drivers' clock),
+otherwise process CPU time, unless overridden by ``--metric``. Neither clock includes
+interpreter startup or worker IPC.
 
 Every sample must succeed and print exactly the checking oracle's stdout. Workers persist across
-programs, so imports may already be warm. PLB's HTTP server is the exception: every runtime
-gets a fresh process for each check and sample. Prior samples cannot warm its modules or JIT,
-and Python server threads do not survive the sample.
+programs, so imports may already be warm. PLB's HTTP server and ``--ben`` are the exceptions:
+every runtime gets a fresh process for each check and sample. Prior samples cannot warm their
+modules or JIT, and Python server threads do not survive the sample.
 
 On a terminal the table fits its bars to the available width and follows the active program
 on short screens. The final table includes every program. Piped output prints results as
@@ -246,7 +254,8 @@ class Board:
         title = s(f" x2 vs {self.versus}", BOLD) + s(
             f" · {metric}, best of {self.runs} · {oracle.rel(self.x2)} built {when}", DIM)
         references = "/".join(self.references)
-        legend = s(f" programs = eval · frontend = Σ best parse+compile · × = {references} ÷ x2", DIM)
+        measured = "reported timed region" if any(row.program.timing for row in self.rows) else "eval"
+        legend = s(f" programs = {measured} · frontend = Σ best parse+compile · × = {references} ÷ x2", DIM)
         reference = self.references[0] if len(self.references) == 1 else "reference"
         if self.first_x2 == 2:
             legend += s(" · JS/TS: jitless / JIT; interpreter-only × uses jitless", DIM)
@@ -657,14 +666,21 @@ def measure_table(impls: list[bench.Impl], programs: list[Program], runs: int, m
 
 
 def add_program_arguments(parser: argparse.ArgumentParser) -> None:
-    """The program selection options ``selected_programs`` reads: names or paths, ``--lang`` and ``--plb``."""
+    """The program selection options ``selected_programs`` reads: names or paths, ``--lang``, and
+    ``--plb`` or ``--ben`` with its ``--scale``."""
     parser.add_argument("programs", nargs="*",
-                        help="snippet names, kernel names or paths; with --plb, upstream problems or variants")
+                        help="snippet names, kernel names or paths; with --plb, upstream problems or "
+                             "variants; with --ben, structures or structure/case")
     parser.add_argument("--lang", default="py",
                         help=f"comma list of languages to run, from {', '.join(LANGS)} (default py); "
                              "js and ts are compared with a JavaScript runtime, node by default")
-    parser.add_argument("--plb", action="store_true",
+    suites = parser.add_mutually_exclusive_group()
+    suites.add_argument("--plb", action="store_true",
                         help="run the pinned Programming Language Benchmarks suites instead of local snippets")
+    suites.add_argument("--ben", action="store_true",
+                        help="run the pinned ben-chmarks.com data structure suite (Python) instead of local snippets")
+    parser.add_argument("--scale", type=float, default=1.0,
+                        help="--ben entry counts as a multiple of the published ones (default 1)")
 
 
 def selected_programs(parser: argparse.ArgumentParser, args: argparse.Namespace) -> list[Program]:
@@ -674,9 +690,16 @@ def selected_programs(parser: argparse.ArgumentParser, args: argparse.Namespace)
     langs = list(dict.fromkeys(lang.strip() for lang in args.lang.split(",") if lang.strip()))
     if not langs or any(lang not in LANGS for lang in langs):
         parser.error(f"--lang wants a comma list of {', '.join(LANGS)}, got {args.lang!r}")
+    if not math.isfinite(args.scale) or args.scale <= 0:
+        parser.error("--scale must be positive and finite")
+    if args.scale != 1 and not args.ben:
+        parser.error("--scale applies to --ben only")
     if args.plb:
         import micro_plb
         programs = micro_plb.programs(args.programs, langs)
+    elif args.ben:
+        import micro_ben
+        programs = micro_ben.programs(args.programs, langs, args.scale)
     else:
         programs = local_programs(args.programs, langs)
     order = [*langs, *LANGS]
@@ -697,11 +720,13 @@ def main() -> int:
                         help=f"comma list of {', '.join(bench.IMPLS)}; oracle and one x2 at least")
     parser.add_argument("--x2", default="target/release/x2")
     rounds = parser.add_mutually_exclusive_group()
-    rounds.add_argument("--runs", type=int, default=7, help="timed runs per implementation (best is kept)")
+    rounds.add_argument("--runs", type=int,
+                        help="timed runs per implementation (best is kept; default 7, 2 with --ben)")
     rounds.add_argument("--fast", action="store_true",
                         help="one timed run after the check, as --runs=1: quicker, less precise")
     parser.add_argument("--metric", choices=("cpu", "wall"),
-                        help="wall: elapsed time (default for --plb); cpu: worker process CPU time (default otherwise)")
+                        help="wall: elapsed time (default for --plb and --ben); cpu: worker process CPU time "
+                             "(default otherwise)")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds allowed per run")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -711,8 +736,11 @@ def main() -> int:
     if not impls[0].is_oracle or impls[-1].is_oracle:
         oracle.die("--impls needs the oracle and at least one x2 implementation: multipliers compare them")
     try:
-        metric = args.metric or ("wall" if args.plb else "cpu")
-        board = measure_table(impls, programs, 1 if args.fast else args.runs, metric, args.timeout, args.js)
+        metric = args.metric or ("wall" if args.plb or args.ben else "cpu")
+        runs = 1 if args.fast else args.runs
+        if runs is None:
+            runs = 2 if args.ben else 7
+        board = measure_table(impls, programs, runs, metric, args.timeout, args.js)
     except KeyboardInterrupt:
         return 130
     for problem in board.problems:

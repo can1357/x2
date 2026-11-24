@@ -62,6 +62,9 @@ cargo x micro --plb --runs=1  # upstream Python suite
 cargo x micro --plb --lang=js nbody    # upstream JavaScript suite (or problem), against node
 cargo x micro call closure --lang=js --js=bun  # JavaScript against bun instead of node
 cargo x micro --plb nbody/2 json-serde      # selected upstream variant and problem
+cargo x micro --ben                    # ben-chmarks.com data structures at the published sizes (hours)
+cargo x micro --ben --scale=0.1 btree  # one structure's ten cases at a tenth of its entries
+cargo x micro --ben btree/get_hit      # one case
 ```
 
 `--lang` (comma list of `py`, `js`, `ts`; default `py`) picks the languages. Python is checked and
@@ -91,6 +94,21 @@ has no `ts`. Sources and fixtures are prepared on demand under
 `target/corpus-cache/plb/` and reused offline. Multiprocessing programs use `fork` as in the
 published Linux run. PLB defaults to wall time so those rows include waits for child processes.
 
+`--ben` runs the Python column of the
+[Gemini 4 Neon language bench](https://ben-chmarks.com/gemini-neon): nine data structures
+gemini-4-neon wrote, called by the site's own drivers (`corpus/tools/micro_ben.py` pins both by
+SHA-256 and caches them under `target/corpus-cache/ben/`). Each of the 90 rows is one test case,
+`structure/case`; a structure name selects its ten cases. Entry counts are the published ones
+(400,000 to 4,000,000: tens of seconds per CPython sample, setup included) times `--scale`.
+A driver times only its loop of operations, with `time.perf_counter_ns` after a `gc.collect()`,
+and prints that duration beside checksums of the results: those rows show the reported duration
+instead of the execution time, and the checksums are checked against CPython's. Like the site,
+each check and sample runs in a fresh process: a discarded warm-up repetition, then the timed
+one, each on a freshly built structure, so no case inherits another's JIT state. `--runs`
+defaults to the site's 2 timed repetitions; the site keeps their median, `micro` the best. Its
+JavaScript drivers are ES modules, which the CommonJS node worker cannot run, so `--ben` has no
+`js`.
+
 How it measures:
 
 1. Each persistent worker receives the same source bytes for each program. Its first run
@@ -104,8 +122,8 @@ How it measures:
    bytes inside that interval; Node decodes before timing. Both can defer compilation of
    eligible inner JavaScript functions until first call. **Eval** runs the compiled code in
    a fresh `__main__` namespace. The interpreter and imported modules stay warm across programs.
-   PLB's HTTP server is isolated: every check and sample starts a fresh process for each
-   implementation, including Node/Bun in both JIT modes. This excludes prior imports and JIT
+   PLB's HTTP server and `--ben` are isolated: every check and sample starts a fresh process
+   for each implementation, including Node/Bun in both JIT modes. This excludes prior imports and JIT
    warmup equally and stops any leftover server threads. Startup is outside both clocks;
    this row measures cold HTTP execution, not warmed server throughput.
 3. Each program row shows its best **eval** time. The single **frontend** row sums each program's
@@ -116,8 +134,8 @@ How it measures:
    eval speedup: a 2× speedup and a 0.5× slowdown cancel. It excludes failed or zero-time evals
    and the frontend row. Neither phase includes startup, source transfer or collecting results.
 
-Both phases use the same clock throughout a table: elapsed time for PLB, process CPU time
-(user + system) for local snippets. `--metric=wall` or `--metric=cpu` overrides the default.
+Both phases use the same clock throughout a table: elapsed time for PLB and `--ben`, process CPU
+time (user + system) for local snippets. `--metric=wall` or `--metric=cpu` overrides the default.
 Clock readings still have finite resolution; very short snippets can need a larger loop to give a
 useful eval ratio. Status reports still cite `cargo x bench` lines from the history file.
 
