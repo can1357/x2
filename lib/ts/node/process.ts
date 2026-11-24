@@ -551,7 +551,7 @@ class Process extends EventEmitter {
 		return true;
 	}
 
-	/** Emits `warning` and prints `(x2:PID) Name: message` on stderr. */
+	/** Emits `warning` on the next tick, as Node does, and prints `(x2:PID) Name: message` on stderr. */
 	emitWarning(warning: Dynamic, type?: Dynamic, code?: string): void {
 		let w = warning;
 		if (typeof warning === "string") {
@@ -559,8 +559,10 @@ class Process extends EventEmitter {
 			w.name = typeof type === "string" ? type : typeof type === "object" && type?.type ? type.type : "Warning";
 			if (code !== undefined) w.code = code;
 		}
-		this.emit("warning", w);
-		sys.stderr.write(`(x2:${this.pid}) ${w.code !== undefined ? `[${w.code}] ` : ""}${w.name}: ${w.message}\n`);
+		this.nextTick(() => {
+			this.emit("warning", w);
+			sys.stderr.write(`(x2:${this.pid}) ${w.code !== undefined ? `[${w.code}] ` : ""}${w.name}: ${w.message}\n`);
+		});
 	}
 
 	addListener(type: Dynamic, listener: Listener): this {

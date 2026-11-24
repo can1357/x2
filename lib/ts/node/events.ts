@@ -77,10 +77,11 @@ export function getEventListeners(emitterOrTarget: Dynamic, type: EventName): Li
 	throw invalidArgType("emitter", ["EventEmitter", "EventTarget"], emitterOrTarget);
 }
 
-/** The number of listeners for `type` (deprecated `EventEmitter.listenerCount`). */
-export function listenerCount(emitter: Dynamic, type: EventName): number {
-	if (typeof emitter.listenerCount === "function") return emitter.listenerCount(type);
-	return EventEmitter.prototype.listenerCount.call(emitter, type);
+/** The number of listeners for `type` of an emitter or EventTarget. */
+export function listenerCount(emitterOrTarget: Dynamic, type: EventName): number {
+	if (typeof emitterOrTarget.listenerCount === "function") return emitterOrTarget.listenerCount(type);
+	if (isEventTarget(emitterOrTarget)) return eventTargetListeners(emitterOrTarget, type as string).length;
+	throw invalidArgType("emitter", ["EventEmitter", "EventTarget"], emitterOrTarget);
 }
 
 function removeListenerAgnostic(emitter: Dynamic, name: EventName, listener: Listener, flags?: Dynamic): void {
