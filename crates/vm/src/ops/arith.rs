@@ -25,7 +25,7 @@
 use abi::{Ctl, St, Thread, Value};
 use objects::number::{self, OperatorForm};
 use objects::string::Str;
-use objects::{BinOp, Gc, Rt, float, int, numeric, to_abi};
+use objects::{BinOp, Gc, Rt, float, numeric, to_abi};
 
 use crate::dunder::{self, Operator};
 use crate::operand::Operands;
@@ -341,7 +341,19 @@ pub unsafe fn arith<F: Form>(st: &mut St, o: impl Operands, op: BinOp) -> Ctl {
         // special method can run, so the integer arithmetic directly, in place or not (ints
         // are immutable). `@` keeps the protocol for its form-specific error message.
         if (x.is_int() || x.is_bigint()) && (y.is_int() || y.is_bigint()) && op != BinOp::MatMul {
-            let value = slow!(st, o, int_binary(st.th, x, y, op as u32));
+            // `op` is constant in every opcode: one direct call per operator, shared by
+            // all its operand forms. The generic limb fallback stays out of line.
+            let value = slow!(st, o, match op {
+                BinOp::Add => word_binary::<{ BinOp::Add as u32 }>(st.th, x, y),
+                BinOp::Sub => word_binary::<{ BinOp::Sub as u32 }>(st.th, x, y),
+                BinOp::Mul => word_binary::<{ BinOp::Mul as u32 }>(st.th, x, y),
+                BinOp::And => word_binary::<{ BinOp::And as u32 }>(st.th, x, y),
+                BinOp::Or => word_binary::<{ BinOp::Or as u32 }>(st.th, x, y),
+                BinOp::Xor => word_binary::<{ BinOp::Xor as u32 }>(st.th, x, y),
+                BinOp::LShift => word_binary::<{ BinOp::LShift as u32 }>(st.th, x, y),
+                BinOp::RShift => word_binary::<{ BinOp::RShift as u32 }>(st.th, x, y),
+                _ => int_binary(st.th, x, y, op as u32),
+            });
             // SAFETY: A is a register of the running frame.
             unsafe { st.w(o.a(), value) };
             return Ctl::Next;
@@ -449,24 +461,25 @@ pub unsafe extern "C" fn str_concat(th: *mut Thread, x: Value, y: Value) -> u64 
     to_abi(objects::string::concat(rt, left, right))
 }
 
-/// Slow path of every form on two exact ints: `numeric::binary`, which serves both the
-/// binary and the in-place protocol of exact numbers.
+/// The scalar opcode-specific leaf. The caller publishes the frame exactly as for
+/// `int_binary`, since boxing a scalar result can refill a GC grant.
+#[inline(never)]
+unsafe fn word_binary<const OP: u32>(th: *mut Thread, x: Value, y: Value) -> u64 {
+    // SAFETY: caller publishes the running thread.
+    let rt = unsafe { Rt::from_thread(th) };
+    to_abi(numeric::int_binary(rt, bin_op(OP), x, y))
+}
+
+/// Arithmetic on two exact ints; binary and in-place forms share the integer kernel.
 ///
 /// # Safety
 /// As [`binary`].
-#[cold]
 #[inline(never)]
 pub unsafe extern "C" fn int_binary(th: *mut Thread, x: Value, y: Value, op: u32) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { Rt::from_thread(th) };
-    let op = bin_op(op);
-    // The machine-word path first, without `numeric::binary`'s float and bool dispatch.
-    if let (Some(a), Some(b)) = (int::small(x), int::small(y))
-        && let Some(result) = numeric::small_binary(rt, op, a, b)
-    {
-        return to_abi(result);
-    }
-    to_abi(numeric::binary(rt, op, x, y))
+    // For powers and division the immediate pair has additional exact fast cases.
+    to_abi(numeric::binary(rt, bin_op(op), x, y))
 }
 
 /// Slow path of the binary forms: `number::binary_op` (`POW` with modulus `None`).

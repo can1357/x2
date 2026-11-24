@@ -4,10 +4,10 @@ use core::cmp::Ordering;
 use core::hint::black_box;
 use core::ptr;
 
-use abi::{GcHeader, ObjKind, Value};
+use abi::{GcHeader, Kind, ObjKind, Value};
 use num_bigint::{BigInt as Integer, Sign};
 
-use crate::error::{Exc, PyResult};
+use crate::error::{ErrArg, Exc, PyResult};
 use crate::format as formatting;
 use crate::layout::{Gc, HeapObject};
 use crate::registry::BuiltinType;
@@ -146,8 +146,7 @@ pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
     if let Some(value) = Value::int(value) {
         Ok(value)
     } else {
-        let ty = rt.ty(BuiltinType::Int);
-        allocate_inline(rt, ty, i128::from(value))
+        allocate_python_inline(rt, i128::from(value))
     }
 }
 
@@ -159,8 +158,7 @@ pub fn from_i128(rt: &mut Rt, value: i128) -> PyResult<Value> {
     {
         return Ok(immediate);
     }
-    let ty = rt.ty(BuiltinType::Int);
-    allocate_inline(rt, ty, value)
+    allocate_python_inline(rt, value)
 }
 
 /// Constructs a canonical exact int from an arbitrary-precision result.
@@ -178,7 +176,11 @@ pub fn from_big(rt: &mut Rt, value: Integer) -> PyResult<Value> {
 /// # Errors
 /// Allocation failures.
 pub fn new_zero_inline(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
-    allocate_inline(rt, ty, 0)
+    if ty == rt.ty(BuiltinType::Int) {
+        allocate_python_inline(rt, 0)
+    } else {
+        allocate_inline(rt, ty, 0)
+    }
 }
 
 /// The smallest JS BigInt with a shared object ([`js_inline`]).
@@ -231,6 +233,23 @@ impl Output {
         match self {
             Self::Python => from_i128(rt, n),
             Self::Js(ty) => js_inline(rt, ty, n),
+        }
+    }
+
+    /// Packs a positive two-word product with its top bit set (outside signed i128).
+    #[inline]
+    pub(crate) fn high_unsigned(self, rt: &mut Rt, n: u128) -> PyResult<Value> {
+        debug_assert!(n > i128::MAX as u128);
+        let ty = self.ty(rt);
+        if let Self::Python = self {
+            let object = python_digits(rt, ty, INLINE_SIZE)?;
+            // SAFETY: the fresh allocation holds both product words. The magnitude tag
+            // below, rather than the high bit of the payload, records its positive sign.
+            unsafe { write_inline(object, n as i128) };
+            set_magnitude(object, false, 2);
+            Ok(Value::heap(Kind::BigInt, object.as_ptr()))
+        } else {
+            allocate_limbs(rt, ty, false, &[n as u64, (n >> 64) as u64])
         }
     }
 
@@ -312,6 +331,35 @@ pub fn step_heap_int(rt: &mut Rt, value: Value, increment: bool) -> PyResult<Val
     }
 }
 
+/// Exact Python ints have neither trailing instance fields nor a finalizer. Going directly
+/// to their grant keeps the fixed size class constant and the unreleased sweep policy.
+#[inline(always)]
+fn python_digits(rt: &mut Rt, ty: Gc<Type>, size: usize) -> PyResult<Gc<BigInt>> {
+    debug_assert_eq!(ty, rt.ty(BuiltinType::Int));
+    // SAFETY: these objects keep only inline digits for their entire lifetime.
+    let allocated = unsafe { rt.heap_mut().alloc_unreleased(ObjKind::BigInt, ty.as_ptr().cast(), size) };
+    let header = allocated.map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    // SAFETY: the allocation above wrote the BigInt family header.
+    Ok(unsafe { Gc::from_header(header) })
+}
+
+#[inline]
+fn allocate_python_inline(rt: &mut Rt, value: i128) -> PyResult<Value> {
+    let ty = rt.ty(BuiltinType::Int);
+    let object = python_digits(rt, ty, INLINE_SIZE)?;
+    // SAFETY: this fresh inline object has two aligned payload words.
+    unsafe { write_inline(object, value) };
+    Ok(Value::heap(Kind::BigInt, object.as_ptr()))
+}
+
+/// # Safety
+/// `object` has two writable payload words and is not yet published.
+#[inline(always)]
+unsafe fn write_inline(object: Gc<BigInt>, value: i128) {
+    // SAFETY: caller supplies exclusive access to the allocated payload.
+    unsafe { object.as_ptr().add(1).cast::<[u64; 2]>().write([value as u64, (value >> 64) as u64]) };
+}
+
 /// A `ty` instance holding `value` inline: one heap allocation, nothing outside the heap.
 #[inline]
 fn allocate_inline(rt: &mut Rt, ty: Gc<Type>, value: i128) -> PyResult<Value> {
@@ -319,13 +367,7 @@ fn allocate_inline(rt: &mut Rt, ty: Gc<Type>, value: i128) -> PyResult<Value> {
     // becomes wide in place.
     let object = unsafe { rt.alloc_unreleased::<BigInt>(ty, INLINE_SIZE) }?;
     // SAFETY: this fresh allocation has space for two aligned words after the header.
-    unsafe {
-        object
-            .as_ptr()
-            .add(1)
-            .cast::<[u64; 2]>()
-            .write([value as u64, (value >> 64) as u64]);
-    }
+    unsafe { write_inline(object, value) };
     Ok(object.value(rt))
 }
 
@@ -479,6 +521,9 @@ fn pack_30bit_digits<const WIDTH: u32>(
 /// inline `i128` form (`aux` 0) until the caller tags it.
 fn allocate_magnitude(rt: &mut Rt, ty: Gc<Type>, capacity: usize) -> PyResult<Gc<BigInt>> {
     let size = size_of::<BigInt>() + capacity.max(2) * size_of::<u64>();
+    if ty == rt.ty(BuiltinType::Int) {
+        return python_digits(rt, ty, size);
+    }
     // SAFETY: the inline forms (`aux` 0 or a limb count) own nothing outside the heap, and
     // an object never becomes wide in place.
     unsafe { rt.alloc_unreleased::<BigInt>(ty, size) }
@@ -531,7 +576,12 @@ pub(crate) fn from_fill<const JS: bool>(
         let len = fill(&mut words[..capacity]);
         return from_limbs::<JS>(rt, ty, negative, &words[..len]);
     }
-    let object = allocate_magnitude(rt, ty, capacity)?;
+    let object = if JS {
+        allocate_magnitude(rt, ty, capacity)?
+    } else {
+        python_digits(rt, ty, size_of::<BigInt>() + capacity * size_of::<u64>())?
+    };
+    let boxed = if JS { object.value(rt) } else { Value::heap(Kind::BigInt, object.as_ptr()) };
     // SAFETY: just allocated with `capacity` limbs; `words` dies before the next allocation.
     let words = unsafe { tail(object, capacity) };
     let len = fill(words);
@@ -544,7 +594,7 @@ pub(crate) fn from_fill<const JS: bool>(
     let high = if len > 1 { words[1] } else { 0 };
     if len > 2 || (high >> 63 != 0 && !(negative && high == 1 << 63 && low == 0)) {
         set_magnitude(object, negative, len);
-        return Ok(object.value(rt));
+        return Ok(boxed);
     }
     // Within `i128` (the magnitude is at most 2**127, and exactly that only when negative):
     // an immediate, or this object in the inline form it was allocated in.
@@ -561,7 +611,7 @@ pub(crate) fn from_fill<const JS: bool>(
     }
     words[0] = value as u64;
     words[1] = (value >> 64) as u64;
-    Ok(object.value(rt))
+    Ok(boxed)
 }
 
 /// The exact int `±digits` (least significant limb first, high zero limbs allowed).
@@ -673,14 +723,47 @@ fn unpack_30bit_digits<const WIDTH: u32>(digits: &[u32], mut write: impl FnMut(u
     }
 }
 
+/// An exact Python integer within `i128`, excluding bool, subclasses and JS BigInt.
+#[inline(always)]
+pub fn exact_small(value: Value) -> Option<i128> {
+    if value.is_int() {
+        Some(i128::from(value.as_int()))
+    } else {
+        Gc::<BigInt>::exact(value)?.inline()
+    }
+}
+
 /// The order of two exact ints (immediate or `BigInt`-tagged) when it needs no allocation:
 /// both fit `i128`. `None` for other operands or a value outside `i128`.
 #[inline]
 pub fn exact_order(x: Value, y: Value) -> Option<Ordering> {
-    if !(x.is_int() || x.is_bigint()) || !(y.is_int() || y.is_bigint()) {
-        return None;
+    Some(exact_small(x)?.cmp(&exact_small(y)?))
+}
+
+/// Equality for two `BigInt`-tagged operands, without allocating digit views or invoking
+/// Python. Unlike raw object identity, two separately boxed equal keys compare equal.
+#[inline]
+pub fn exact_bigint_eq(a: Value, b: Value) -> bool {
+    let a = Gc::<BigInt>::exact(a).expect("exact heap int");
+    let b = Gc::<BigInt>::exact(b).expect("exact heap int");
+    let aux = a.header.aux();
+    // Storage ranges are disjoint: signed i128, signed normalized inline magnitudes
+    // outside i128, then external digits beyond MEDIUM_LIMBS.
+    if aux != b.header.aux() {
+        return false;
     }
-    Some(small(x)?.cmp(&small(y)?))
+    if aux == 0 {
+        // Compare scalar words rather than arrays, which may lower to a memcmp call.
+        // SAFETY: both aux words select the initialized pair of inline payload words.
+        let ([al, ah], [bl, bh]) = unsafe {
+            (a.payload().cast::<[u64; 2]>().read(), b.payload().cast::<[u64; 2]>().read())
+        };
+        return (al ^ bl) | (ah ^ bh) == 0;
+    }
+    if aux == WIDE {
+        return a.wide() == b.wide();
+    }
+    a.magnitude() == b.magnitude()
 }
 
 /// Copies an int or bool's mathematical value, including int subclass instances.
@@ -920,15 +1003,20 @@ pub fn format(rt: &mut Rt, value: Value, spec: Gc<Str>) -> PyResult<Value> {
 }
 
 /// Numeric hash modulo 2**61-1, with Python's reserved -1 remapped to -2.
+#[inline]
 pub fn hash(value: Value) -> i64 {
     if value.is_int_or_bool() {
-        let value = value.as_int();
-        return if value == -1 { -2 } else { value };
+        return crate::hashing::reserve(value.as_int());
     }
     let integer = storage(&value).expect("integer storage");
     if let Some(small) = integer.inline() {
         return small_hash(small);
     }
+    hash_noninline(integer)
+}
+
+#[inline(never)]
+fn hash_noninline(integer: &BigInt) -> i64 {
     if let Some((negative, words)) = integer.magnitude() {
         return hash_limbs(negative, words.iter().rev().copied());
     }
@@ -937,36 +1025,33 @@ pub fn hash(value: Value) -> i64 {
 }
 
 fn hash_limbs(negative: bool, digits: impl Iterator<Item = u64>) -> i64 {
-    let mut hash = 0_u64;
-    let modulus = (1_u64 << 61) - 1;
-    for digit in digits {
-        hash = ((u128::from(hash) << 64 | u128::from(digit)) % u128::from(modulus)) as u64;
-    }
-    let result = if negative {
-        -(hash as i64)
-    } else {
-        hash as i64
-    };
-    if result == -1 { -2 } else { result }
+    let hash = digits.fold(0, |hash, digit| {
+        reduce_hash(u128::from(hash) << 64 | u128::from(digit))
+    });
+    signed_hash(negative, hash)
 }
 
 /// [`hash`] of an `i128`: the magnitude reduced modulo the Mersenne prime 2**61-1 by
 /// folding (2**61 ≡ 1), then the sign.
 const fn small_hash(value: i128) -> i64 {
-    const MODULUS: u128 = (1 << 61) - 1;
-    let mut reduced = value.unsigned_abs();
-    while reduced >> 61 != 0 {
-        reduced = (reduced & MODULUS) + (reduced >> 61);
-    }
-    if reduced == MODULUS {
-        reduced = 0;
-    }
-    let result = if value < 0 {
-        -(reduced as i64)
-    } else {
-        reduced as i64
-    };
-    if result == -1 { -2 } else { result }
+    signed_hash(value < 0, reduce_hash(value.unsigned_abs()))
+}
+
+#[inline(always)]
+const fn reduce_hash(magnitude: u128) -> u64 {
+    const MASK: u64 = crate::hashing::MODULUS as u64;
+    // Three base-2^61 digits fit in a u64 sum; folding that sum once leaves at
+    // most MASK + 2. In particular MASK itself must reduce to zero.
+    let sum = (magnitude as u64 & MASK)
+        + ((magnitude >> 61) as u64 & MASK)
+        + (magnitude >> 122) as u64;
+    let folded = (sum & MASK) + (sum >> 61);
+    if folded >= MASK { folded - MASK } else { folded }
+}
+
+#[inline(always)]
+const fn signed_hash(negative: bool, hash: u64) -> i64 {
+    crate::hashing::reserve(if negative { -(hash as i64) } else { hash as i64 })
 }
 
 /// Parses literal/test digits (optional sign, ASCII digits, radix 2..=36).
@@ -1267,5 +1352,24 @@ pub fn subclass(rt: &mut Rt, ty: Gc<Type>, value: Value) -> PyResult<Value> {
         allocate_inline(rt, ty, small)
     } else {
         allocate_wide(rt, ty, to_big(value))
+    }
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+
+    #[test]
+    fn folds_all_three_hash_digits_and_reserves_negative_one() {
+        let p = i128::from(crate::hashing::MODULUS);
+        for multiple in [p, p * p, p << 64] {
+            for delta in [-1, 0, 1] {
+                let n = multiple + delta;
+                let reduced = (n % p) as i64;
+                assert_eq!(small_hash(n), reduced);
+                assert_eq!(small_hash(-n), crate::hashing::reserve(-reduced));
+            }
+        }
+        assert_eq!(small_hash(i128::MIN), -32);
     }
 }

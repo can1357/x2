@@ -113,7 +113,28 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
             _ => {}
         }
     }
-    integer_op::<false>(rt, int::Output::Python, op, a, b)
+    int_binary(rt, op, a, b)
+}
+
+/// Arithmetic on two exact ints, including a mixed int/bool pair. The caller handles
+/// bool/bool separately for its three boolean-valued operators. An opcode with a known
+/// operator inlines just its own scalar kernel; out-of-range inputs share the limb path.
+#[inline(always)]
+pub fn int_binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
+    let unpack = |v: Value| {
+        if v.is_int_or_bool() {
+            Some(i128::from(v.as_int()))
+        } else {
+            crate::Gc::<int::BigInt>::exact(v)?.inline()
+        }
+    };
+    if let Some(x) = unpack(a)
+        && let Some(y) = unpack(b)
+        && let Some(result) = small_binary(rt, op, x, y)
+    {
+        return result;
+    }
+    integer_fallback::<false>(rt, int::Output::Python, op, a, b)
 }
 
 /// Exact integer operation returning a boxed primitive, with division truncated toward
@@ -121,18 +142,20 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
 pub fn truncating_integer_op(
     rt: &mut Rt, ty: crate::Gc<crate::Type>, op: BinOp, a: Value, b: Value,
 ) -> PyResult<Value> {
-    integer_op::<true>(rt, int::Output::Js(ty), op, a, b)
-}
-
-fn integer_op<const TRUNCATE: bool>(
-    rt: &mut Rt, out: int::Output, op: BinOp, a: Value, b: Value,
-) -> PyResult<Value> {
+    let out = int::Output::Js(ty);
     if let Some(x) = int::operand_small(a)
         && let Some(y) = int::operand_small(b)
-        && let Some(result) = small_op::<TRUNCATE>(rt, out, op, x, y)
+        && let Some(result) = small_op::<true>(rt, out, op, x, y)
     {
         return result;
     }
+    integer_fallback::<true>(rt, out, op, a, b)
+}
+
+#[inline(never)]
+fn integer_fallback<const TRUNCATE: bool>(
+    rt: &mut Rt, out: int::Output, op: BinOp, a: Value, b: Value,
+) -> PyResult<Value> {
     if op == BinOp::MatMul {
         return Err(unsupported(rt, op, a, b));
     }
@@ -299,6 +322,22 @@ fn medium_bitwise<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: Bitwi
     let (mut low_a, mut low_b) = ([0; 2], [0; 2]);
     let (neg_a, a) = int::limbs(&left, &mut low_a)?;
     let (neg_b, b) = int::limbs(&right, &mut low_b)?;
+    // AND with a nonnegative machine word needs only the other operand's low word,
+    // even when that operand is negative (two's complement) or hundreds of bits long.
+    if op == Bitwise::And {
+        let masked = if !neg_b && b.len() <= 1 {
+            Some((a, neg_a, b))
+        } else if !neg_a && a.len() <= 1 {
+            Some((b, neg_b, a))
+        } else {
+            None
+        };
+        if let Some((words, negative, mask)) = masked {
+            let lo = words.first().copied().unwrap_or(0);
+            let lo = if negative { lo.wrapping_neg() } else { lo };
+            return Some(out.word(rt, i128::from(lo & mask.first().copied().unwrap_or(0))));
+        }
+    }
     let capacity = a.len().max(b.len()) + 1;
     let negative = op.negative(neg_a, neg_b);
     let result = int::from_fill::<TRUNCATE>(rt, out.ty(rt), negative, capacity, |dest| {
@@ -349,20 +388,29 @@ fn medium_shift<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, left_shift:
 
 /// `x op y` for `i128` operands when machine words compute it exactly; `None` sends
 /// overflow, true division, powers and every error case to the arbitrary-precision path.
-#[inline]
+#[inline(always)]
 pub fn small_binary(rt: &mut Rt, op: BinOp, x: i128, y: i128) -> Option<PyResult<Value>> {
     small_op::<false>(rt, int::Output::Python, op, x, y)
 }
 
-#[inline]
+#[inline(always)]
 fn small_op<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp, x: i128, y: i128) -> Option<PyResult<Value>> {
     let value = match op {
         BinOp::Add => x.checked_add(y)?,
         BinOp::Sub => x.checked_sub(y)?,
-        BinOp::Mul => match (i64::try_from(x), i64::try_from(y)) {
-            (Ok(x), Ok(y)) => i128::from(x) * i128::from(y),
-            _ => x.checked_mul(y)?,
-        },
+        BinOp::Mul => {
+            if let (Ok(a), Ok(b)) = (u64::try_from(x), u64::try_from(y)) {
+                let product = u128::from(a) * u128::from(b);
+                if product > i128::MAX as u128 {
+                    return Some(out.high_unsigned(rt, product));
+                }
+                product as i128
+            } else if let (Ok(a), Ok(b)) = (i64::try_from(x), i64::try_from(y)) {
+                i128::from(a) * i128::from(b)
+            } else {
+                x.checked_mul(y)?
+            }
+        }
         BinOp::And => x & y,
         BinOp::Or => x | y,
         BinOp::Xor => x ^ y,
@@ -374,6 +422,18 @@ fn small_op<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp, x: i
             shifted
         }
         BinOp::RShift if y >= 0 => x >> y.min(127) as u32,
+        BinOp::FloorDiv | BinOp::Mod | BinOp::DivMod
+            if y > 0 && (y as u128).is_power_of_two() && (!TRUNCATE || x >= 0) =>
+        {
+            // Arithmetic right shift already floors a negative dividend.
+            let q = x >> y.trailing_zeros();
+            let r = x & (y - 1);
+            match op {
+                BinOp::FloorDiv => q,
+                BinOp::Mod => r,
+                _ => return Some(small_pair(rt, q, r)),
+            }
+        }
         BinOp::FloorDiv | BinOp::Mod | BinOp::DivMod if y != 0 && (x != i128::MIN || y != -1) => {
             let (mut q, mut r) = if let (Ok(a), Ok(b)) = (i64::try_from(x), i64::try_from(y))
                 && (a != i64::MIN || b != -1)
@@ -547,7 +607,8 @@ pub fn unary_as(rt: &mut Rt, out: int::Output, op: UnaryOp, a: Value) -> PyResul
         let value = match op {
             UnaryOp::Neg | UnaryOp::Abs if x == i128::MIN => None,
             UnaryOp::Neg => Some(-x),
-            UnaryOp::Abs => Some(x.abs()),
+            UnaryOp::Abs if x >= 0 => return out.convert(rt, a),
+            UnaryOp::Abs => Some(-x),
             UnaryOp::Invert => Some(!x),
             UnaryOp::Pos => unreachable!("handled above"),
         };
@@ -768,28 +829,14 @@ fn floor_adjust(a: &Integer, b: &Integer, q: BigUint, r: BigUint) -> (Integer, I
 }
 
 /// Exact comparisons between ints, bools and floats, including NaN's unordered semantics.
+#[inline]
 pub fn compare(a: Value, b: Value, op: RichOp) -> bool {
-    if a.is_float() && b.is_float() {
-        return op.holds_f64(a.as_f64(), b.as_f64());
-    }
+    crate::compare::fast_numeric(a, b, op).unwrap_or_else(|| compare_slow(a, b, op))
+}
+
+/// Numeric comparison after the immediate and inline exact-number leaves have declined.
+pub(crate) fn compare_slow(a: Value, b: Value, op: RichOp) -> bool {
     if !a.is_float() && !b.is_float() {
-        if a.is_int_or_bool() && b.is_int_or_bool() {
-            return op.holds(a.int_cmp(b));
-        }
-        if a.is_int_or_bool() {
-            return op.holds(if int::is_negative(b) {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            });
-        }
-        if b.is_int_or_bool() {
-            return op.holds(if int::is_negative(a) {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            });
-        }
         if let (Some(x), Some(y)) = (int::operand_small(a), int::operand_small(b)) {
             return op.holds(x.cmp(&y));
         }

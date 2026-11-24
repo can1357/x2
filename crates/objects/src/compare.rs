@@ -33,9 +33,9 @@ use crate::list::{self, List};
 use crate::mro;
 use crate::names::Slot;
 use crate::number::{OperandCall, OperandStage, is_exact_number, truthy};
-use crate::numeric;
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
+use crate::{int, numeric};
 use crate::string::{self, Str};
 use crate::tuple::{self, Tuple};
 use crate::typeobj::TypeFlags;
@@ -200,19 +200,39 @@ pub fn identity_equality(rt: &Rt, a: Value, b: Value, op: RichOp) -> Option<bool
     declines.then_some((a == b) != ne)
 }
 
-/// `a op b`: the comparison's result object.
-pub fn rich_compare(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Value> {
+/// Numeric leaves usable by an expression, a branch or a container comparison. Dedicated
+/// tags are sufficient: an int subclass with a Python comparison always has the Obj tag.
+#[inline]
+pub(crate) fn fast_numeric(a: Value, b: Value, op: RichOp) -> Option<bool> {
     if a.is_int_or_bool() && b.is_int_or_bool() {
-        return Ok(Value::from_bool(op.holds(a.int_cmp(b))));
+        return Some(op.holds(a.int_cmp(b)));
     }
     if a.is_float() && b.is_float() {
-        return Ok(Value::from_bool(op.holds_f64(a.as_f64(), b.as_f64())));
+        return Some(op.holds_f64(a.as_f64(), b.as_f64()));
     }
+    if a.is_bigint() || b.is_bigint() {
+        if matches!(op, RichOp::Eq | RichOp::Ne) && a.is_bigint() && b.is_bigint() {
+            return Some(int::exact_bigint_eq(a, b) == (op == RichOp::Eq));
+        }
+        return int::exact_order(a, b).map(|order| op.holds(order));
+    }
+    None
+}
+
+/// `a op b`: the comparison's result object.
+pub fn rich_compare(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Value> {
+    if let Some(holds) = fast_numeric(a, b, op) {
+        return Ok(Value::from_bool(holds));
+    }
+    rich_compare_slow(rt, a, b, op)
+}
+
+fn rich_compare_slow(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<Value> {
     if let Some(result) = identity_equality(rt, a, b, op) {
         return Ok(Value::from_bool(result));
     }
     if is_exact_number(a) && is_exact_number(b) {
-        return Ok(Value::from_bool(numeric::compare(a, b, op)));
+        return Ok(Value::from_bool(numeric::compare_slow(a, b, op)));
     }
     if let (Some(x), Some(y)) = (Gc::<Str>::exact(a), Gc::<Str>::exact(b)) {
         let holds = match op {
@@ -256,13 +276,10 @@ pub fn compare_bool(rt: &mut Rt, a: Value, b: Value, op: RichOp) -> PyResult<boo
             _ => {}
         }
     }
-    if a.is_int_or_bool() && b.is_int_or_bool() {
-        return Ok(op.holds(a.int_cmp(b)));
+    if let Some(holds) = fast_numeric(a, b, op) {
+        return Ok(holds);
     }
-    if a.is_float() && b.is_float() {
-        return Ok(op.holds_f64(a.as_f64(), b.as_f64()));
-    }
-    let result = rich_compare(rt, a, b, op)?;
+    let result = rich_compare_slow(rt, a, b, op)?;
     if result.is_bool() {
         return Ok(result.as_bool());
     }

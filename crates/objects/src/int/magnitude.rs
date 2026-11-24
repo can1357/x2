@@ -179,6 +179,11 @@ pub fn mul_word(a: &[u64], word: u64, dest: &mut [u64]) -> usize {
 
 /// Multiplies normalized magnitudes into zeroed caller-provided scratch.
 pub fn mul(a: &[u64], b: &[u64], mut out: &mut [u64]) -> usize {
+    if let (Some(x), Some(y)) = (a.as_array::<4>(), b.as_array::<4>()) {
+        // Fixed-width operands let LLVM keep the four partial products in registers.
+        add_product_block(x, y, &mut out[..8]);
+        return 8;
+    }
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
     if let &[word] = b {
         return mul_word(a, word, out);
@@ -683,32 +688,23 @@ fn reduce_near_radix<I: ExactSizeIterator<Item = u64>>(
         return None;
     }
     let words = &mut out[..k];
-    let mut start = (len - 1) / k * k;
-    for (word, digit) in words.iter_mut().zip(a().skip(start)) {
-        *word = digit;
+    // First fold directly from the two highest input blocks, including a partial
+    // top block. Copying the top block into the accumulator before multiplying it
+    // would add a full pass for the usual two-block dividend (a field product).
+    let start = (len - 1) / k * k - k;
+    let mut high = a().skip(start + k);
+    let mut carry = 0;
+    for (word, low) in words.iter_mut().zip(a().skip(start)) {
+        (*word, carry) = high.next().unwrap_or(0).carrying_mul_add(c, low, carry);
     }
-    while start != 0 {
-        start -= k;
-        let mut carry = 0_u64;
-        for (word, digit) in words.iter_mut().zip(a().skip(start)) {
-            let sum = u128::from(*word) * u128::from(c) + u128::from(digit) + u128::from(carry);
-            *word = sum as u64;
-            carry = (sum >> 64) as u64;
+    fold_carry(words, c, carry);
+    if start != 0 {
+        // At most three blocks were admitted, so only the low block remains.
+        carry = 0;
+        for (word, low) in words.iter_mut().zip(a()) {
+            (*word, carry) = word.carrying_mul_add(c, low, carry);
         }
-        // Fold the carry at the same radix. k >= 2, so after the first addition any
-        // further overflow is at most one and cannot overflow again after wraparound.
-        while carry != 0 {
-            let mut add = u128::from(carry) * u128::from(c);
-            for word in &mut *words {
-                add += u128::from(*word);
-                *word = add as u64;
-                add >>= 64;
-                if add == 0 {
-                    break;
-                }
-            }
-            carry = add as u64;
-        }
+        fold_carry(words, c, carry);
     }
     // The accumulator is below the radix. If >= m, subtracting m is just adding c
     // to the low word and discarding the carry through all higher all-ones words.
@@ -719,9 +715,44 @@ fn reduce_near_radix<I: ExactSizeIterator<Item = u64>>(
     Some(k)
 }
 
+/// Replaces `carry * radix` with `carry * c` in a radix of at least two limbs.
+#[inline]
+fn fold_carry(words: &mut [u64], c: u64, mut carry: u64) {
+    while carry != 0 {
+        let mut add = u128::from(carry) * u128::from(c);
+        for word in &mut *words {
+            add += u128::from(*word);
+            *word = add as u64;
+            add >>= 64;
+            if add == 0 {
+                break;
+            }
+        }
+        carry = add as u64;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radix_fold_handles_partial_blocks_and_carry() {
+        for k in [2_usize, 4, 8] {
+            for c in [1_u64, (1 << 32) + 977, u64::MAX] {
+                let mut modulus = vec![u64::MAX; k];
+                modulus[0] = c.wrapping_neg();
+                let m = big_from_limbs(&modulus);
+                for len in k + 1..=3 * k {
+                    let mut a = vec![u64::MAX; len];
+                    a[0] -= 1;
+                    let mut out = vec![0; k];
+                    let n = reduce_near_radix(|| a.iter().copied(), modulus.iter().copied(), &mut out).unwrap();
+                    assert_eq!(big_from_limbs(&out[..n]), big_from_limbs(&a) % &m);
+                }
+            }
+        }
+    }
 
     #[test]
     fn product_blocks_carry_across_full_and_partial_windows() {
