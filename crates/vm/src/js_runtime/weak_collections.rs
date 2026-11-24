@@ -98,6 +98,16 @@ unsafe impl NativeObject for WeakTable {
     }
 }
 
+/// The surviving entries of a stopped heap's ephemeron table. Both endpoints are
+/// deliberately absent from ordinary strong tracing.
+pub(crate) fn visit_profile_entries(owner: Value, mut visit: impl FnMut(Value, Value)) {
+    if let Some(table) = native::get::<WeakTable>(&owner) {
+        for (&key, &value) in table.entries.borrow().iter() {
+            visit(Value::from_bits(key), value);
+        }
+    }
+}
+
 /// The table payload of `map`, a value made by [`new_map`].
 fn table<'a>(rt: &mut Rt, map: &'a Value) -> PyResult<&'a WeakTable> {
     native::get::<WeakTable>(map).ok_or_else(|| type_error(rt, "not a weak table"))

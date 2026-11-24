@@ -390,11 +390,12 @@ impl Heap {
         self.collect_explicit(ExplicitCollection::Full);
     }
 
-    /// Collects the full heap and returns its current roots (possibly repeated), including
-    /// conservative native roots, frozen objects and objects queued for finalization. The
-    /// root report uses the same mutator register spill and stack range as the collection;
-    /// frames of the collector and the profiler are not mistaken for mutator frames.
-    /// Addresses are valid only until the next managed allocation or collection.
+    /// Collects the full heap and returns the roots it started marking from (possibly
+    /// repeated), plus any finalizers queued by the sweep. Includes conservative roots
+    /// from the collection's actual mutator register spill and stack range. Embedders
+    /// must also report roots their own weak sweep newly acquired. As with trace edges,
+    /// reported pointers may be outside the heap; resolve them against allocated nodes.
+    /// Allocated addresses are valid only until the next managed allocation or collection.
     pub fn collect_snapshot_roots(&mut self) -> Vec<NonNull<GcHeader>> {
         let mut request = SnapshotCollection {
             heap: self,
@@ -407,12 +408,13 @@ impl Heap {
         request.roots
     }
 
-    fn collect_full(&mut self) {
+    fn collect_full(&mut self, record_roots: impl FnOnce(&[NonNull<GcHeader>])) {
         let started = self.enter();
         if self.marking {
             self.abandon_major();
         }
         self.start_major();
+        record_roots(self.tracer.pending());
         self.finish_major(false);
         self.leave(started);
     }
@@ -819,19 +821,14 @@ impl Heap {
             });
         }
         match operation {
-            ExplicitCollection::Full => heap.collect_full(),
+            ExplicitCollection::Full => heap.collect_full(|_| {}),
             ExplicitCollection::Young => heap.collect_minor_or_finish(),
             ExplicitCollection::Finish => heap.finish_cycle_inner(),
             ExplicitCollection::Snapshot => {
-                heap.collect_full();
-                // The sweep can clear weak references and enqueue new roots (callbacks,
-                // finalizers). Report the roots of the *surviving* graph, before returning
-                // through the entry shim and losing the original native register spill.
-                let mut tracer = Tracer::new();
-                heap.push_major_roots(&mut tracer);
-                snapshot.expect("snapshot request").extend(
-                    tracer.drain().filter(|&object| heap.is_object_start(object)),
-                );
+                let roots = snapshot.expect("snapshot request");
+                heap.collect_full(|reported| roots.extend_from_slice(reported));
+                // Finalizer discovery keeps newly queued objects alive for another cycle.
+                roots.extend(heap.finalizers.queued());
             }
         }
         heap.entry_roots = saved;

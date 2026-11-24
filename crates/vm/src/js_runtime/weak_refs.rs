@@ -150,6 +150,22 @@ unsafe impl NativeObject for Registries {
     }
 }
 
+/// Weak fields left out of strong tracing, for post-collection heap snapshots.
+pub(crate) fn visit_profile_targets(owner: Value, mut visit: impl FnMut(Value)) {
+    if let Some(target) = native::get::<Target>(&owner) {
+        visit(target.target.get());
+    } else if let Some(cells) = native::get::<Cells>(&owner) {
+        for record in cells.records.borrow().iter() {
+            visit(record.target);
+            visit(record.token);
+        }
+    } else if let Some(registries) = native::get::<Registries>(&owner) {
+        for &registry in registries.registries.borrow().iter() {
+            visit(registry);
+        }
+    }
+}
+
 /// The barrier and memory accounting after a store into the payload `owner`.
 fn stored<T: NativeObject>(rt: &mut Rt, owner: Value) {
     if let Some(object) = object_of(owner) {

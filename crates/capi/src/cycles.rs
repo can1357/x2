@@ -438,7 +438,7 @@ pub unsafe fn trace_block(block: usize, tracer: &mut Tracer) {
                     reach(stack, child, &mut report);
                 }
             }
-            TraceMode::Census => {
+            TraceMode::Census | TraceMode::Snapshot => {
                 let mut seen: HashSet<usize> = HashSet::new();
                 let mut pending = vec![op];
                 while let Some(block) = pending.pop() {

@@ -86,8 +86,8 @@ mod selfhosted;
 mod structured_clone;
 mod symbols;
 mod uri;
-mod weak_collections;
-mod weak_refs;
+pub(crate) mod weak_collections;
+pub(crate) mod weak_refs;
 mod web;
 
 use std::path::Path;

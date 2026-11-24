@@ -16,6 +16,9 @@ pub enum TraceMode {
     /// The cyclic-garbage census of an explicit `gc.collect()`, which ignores
     /// [`Tracer::borrowed`] references.
     Census,
+    /// A read-only heap graph. Includes borrowed edges and looks through C-only blocks,
+    /// without changing marking state or registering weak tables for a later sweep.
+    Snapshot,
     /// The verifier's walk ([`Heap::verify`](crate::Heap::verify)): a trace function may leave
     /// out edges the collector reaches by a final rescan instead of a write barrier.
     Verify,
@@ -101,6 +104,10 @@ impl Tracer {
     /// An empty tracer for the cyclic-garbage census (`heap/cycles.rs`).
     pub(crate) const fn for_census() -> Self {
         Self::with_mode(TraceMode::Census)
+    }
+
+    pub(crate) const fn for_snapshot() -> Self {
+        Self::with_mode(TraceMode::Snapshot)
     }
 
     /// An empty tracer for the verifier (`heap/verify.rs`).

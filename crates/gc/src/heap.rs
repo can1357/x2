@@ -1571,7 +1571,7 @@ impl Heap {
     /// A field can point outside this heap; a heap graph should resolve it against the
     /// allocation set from [`Self::visit_objects`], not dereference it.
     pub fn visit_graph(&self, mut visitor: impl FnMut(NonNull<GcHeader>, &[NonNull<GcHeader>])) {
-        let mut tracer = Tracer::new();
+        let mut tracer = Tracer::for_snapshot();
         self.visit_objects(|object| {
             self.trace_fields(object, &mut tracer);
             visitor(object, tracer.pending());

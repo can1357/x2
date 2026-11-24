@@ -212,6 +212,12 @@ pub fn basic(rt: &Rt, target: Value, kind: WeakKind) -> Option<Gc<WeakRef>> {
     }
 }
 
+/// Cleared weak references and callbacks held strongly by the runtime until its next
+/// service point. A heap snapshot needs these roots even when the sweep just queued them.
+pub fn pending_callbacks(rt: &Rt) -> impl Iterator<Item = (Gc<WeakRef>, Value)> + '_ {
+    rt.shared.get().weak.queue.iter().copied()
+}
+
 /// `weakref.getweakrefcount(target)`: live references to `target`.
 pub fn count(rt: &Rt, target: Value) -> usize {
     rt.shared.get().weak.entry(target).map_or(0, Referent::len)
