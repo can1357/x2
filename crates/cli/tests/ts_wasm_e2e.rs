@@ -671,6 +671,50 @@ console.log("ok");
     assert_eq!(stdout, "ok\n");
 }
 
+#[cfg(unix)]
+#[test]
+fn node_fs_worker_transfer_preserves_handle_on_clone_failure() {
+    let scratch = Scratch::new("fs_transfer");
+    let script = scratch.write(
+        "move.cjs",
+        r#"
+const { Worker, isMainThread, workerData, parentPort } = require("worker_threads");
+const fs = require("fs/promises");
+const assert = require("assert/strict");
+const { once } = require("events");
+
+async function run() {
+    if (!isMainThread) {
+        const [handle, alias] = workerData;
+        assert.equal(alias, handle);
+        await handle.write("worker");
+        await handle.close();
+        parentPort.postMessage("done");
+        return;
+    }
+    const handle = await fs.open("file", "wx+");
+    try {
+        const fd = handle.fd;
+        assert.throws(() => new Worker(__filename, {
+            workerData: [handle, () => 1], transferList: [handle],
+        }), { name: "DataCloneError" });
+        assert.equal(handle.fd, fd);
+        await handle.write("main/");
+        const worker = new Worker(__filename, { workerData: [handle, handle], transferList: [handle] });
+        assert.equal(handle.fd, -1);
+        assert.deepEqual(await once(worker, "message"), ["done"]);
+        console.log(await fs.readFile("file", "utf8"));
+    } finally {
+        await handle.close();
+    }
+}
+run().catch(error => { console.error(error); process.exitCode = 1; });
+"#,
+    );
+    let (stdout, _) = run_ok(&[], &script);
+    assert_eq!(stdout, "main/worker\n");
+}
+
 #[test]
 fn typed_arrays_and_python_memoryviews_share_storage() {
     let s = Scratch::new("ts_buffers");

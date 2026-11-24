@@ -6,7 +6,7 @@ import { Buffer } from "node:buffer";
 import { codedError, invalidArgType } from "internal:errors";
 import { nextTick } from "internal:loop";
 import { validateBoolean, validateFunction, validateInteger, validateInt32, validateObject } from "internal:validators";
-import { FileHandle, borrowFile, writeFully, writeVectorFully } from "internal:fs/file-handle";
+import { FileHandle, borrowFile, reserveStream, releaseStream, writeFully, writeVectorFully } from "internal:fs/file-handle";
 import * as io from "internal:fs/fd";
 
 // biome-ignore lint/suspicious/noExplicitAny: public stream options and callback filesystem overrides
@@ -45,8 +45,9 @@ class StreamFile {
 		} else if (handle instanceof FileHandle) {
 			if (this.#custom) throw codedError("ERR_METHOD_NOT_IMPLEMENTED", "FileHandle streams do not support custom fs");
 			this.#handle = handle;
-			stream.fd = handle.fd;
-			handle.once("close", this.#onClose);
+			stream.fd = reserveStream(handle);
+			try { handle.once("close", this.#onClose); }
+			catch (error) { releaseStream(handle); throw error; }
 		} else {
 			validateInt32(handle, "fd", 0); stream.fd = handle;
 		}
@@ -113,10 +114,11 @@ class StreamFile {
 		if (handle) handle.off("close", this.#onClose);
 		if (this.#pending) await this.#pending.catch(() => undefined);
 		this.#stream.fd = null;
-		if (fd != null) {
+		if (handle || fd != null) {
 			if (this.#flush && (!handle || handle.fd >= 0)) {
 				try { await (this.#custom ? this.#customCall("fsync", fd) : handle ? handle.sync() : io.fsync(fd)); } catch (e) { error ??= e; }
 			}
+			if (handle) releaseStream(handle);
 			try { await (this.#custom ? this.#customCall("close", fd) : handle ? handle.close() : this.#ops.close(fd)); } catch (e) { error ??= e; }
 		}
 		done(error);

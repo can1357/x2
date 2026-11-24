@@ -51,6 +51,7 @@ XFAIL_DIR = oracle.CORPUS / "bun"
 NAMESPACES = {
     "bun:test": ["test/js/bun/test"],
     "node:events": ["test/js/node/events", "test/js/node/child_process/fixtures/child-process-echo-options.js"],
+    "node:fs/promises": [],
     "node:stream": ["test/js/node/stream"],
     "node:net": ["test/js/node/net"],
     "node:http": ["test/js/node/http"],
@@ -59,6 +60,7 @@ NAMESPACES = {
 # File names of the vendored Node tests (`NODE_TEST_DIRS`) a namespace borrows.
 NODE_TESTS = {
     "node:events": re.compile(r"test-events?-"),
+    "node:fs/promises": re.compile(r"test-fs-.*(?:promise|filehandle)"),
     "node:stream": re.compile(r"test-(stream|readable|writable|duplex|transform|passthrough)"),
     "node:net": re.compile(r"test-net-"),
     "node:http": re.compile(r"test-http[-.]"),

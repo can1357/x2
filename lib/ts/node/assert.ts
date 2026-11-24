@@ -798,13 +798,13 @@ const impl = {
 	throws(opts: AssertOptions | undefined, args: Dynamic[]): void {
 		expectsError(opts, "throws", getActual(args[0]), args.slice(1));
 	},
-	async rejects(opts: AssertOptions | undefined, args: Dynamic[]): Promise<void> {
+	async "assert.rejects"(opts: AssertOptions | undefined, args: Dynamic[]): Promise<void> {
 		expectsError(opts, "rejects", await waitForActual(args[0]), args.slice(1));
 	},
 	doesNotThrow(opts: AssertOptions | undefined, args: Dynamic[]): void {
 		expectsNoError(opts, "doesNotThrow", getActual(args[0]), args.slice(1));
 	},
-	async doesNotReject(opts: AssertOptions | undefined, args: Dynamic[]): Promise<void> {
+	async "assert.doesNotReject"(opts: AssertOptions | undefined, args: Dynamic[]): Promise<void> {
 		expectsNoError(opts, "doesNotReject", await waitForActual(args[0]), args.slice(1));
 	},
 	ifError(opts: AssertOptions | undefined, args: Dynamic[]): void {
@@ -864,13 +864,13 @@ export class Assert {
 		impl.throws(this.#options, args);
 	}
 	rejects(...args: Dynamic[]): Promise<void> {
-		return impl.rejects(this.#options, args);
+		return impl["assert.rejects"](this.#options, args);
 	}
 	doesNotThrow(...args: Dynamic[]): void {
 		impl.doesNotThrow(this.#options, args);
 	}
 	doesNotReject(...args: Dynamic[]): Promise<void> {
-		return impl.doesNotReject(this.#options, args);
+		return impl["assert.doesNotReject"](this.#options, args);
 	}
 	ifError(...args: Dynamic[]): void {
 		impl.ifError(this.#options, args);
@@ -920,13 +920,13 @@ export function throws(...args: Dynamic[]): void {
 	impl.throws(undefined, args);
 }
 export function rejects(...args: Dynamic[]): Promise<void> {
-	return impl.rejects(undefined, args);
+	return impl["assert.rejects"](undefined, args);
 }
 export function doesNotThrow(...args: Dynamic[]): void {
 	impl.doesNotThrow(undefined, args);
 }
 export function doesNotReject(...args: Dynamic[]): Promise<void> {
-	return impl.doesNotReject(undefined, args);
+	return impl["assert.doesNotReject"](undefined, args);
 }
 export function ifError(...args: Dynamic[]): void {
 	impl.ifError(undefined, args);
