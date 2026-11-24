@@ -438,6 +438,12 @@ same spellings in the same positions, even for a different template. The index a
 `dict.inline_values` on the **current receiver** for both loads and overwrites. The template
 never supplies the property value. Missing or equal-but-nonidentical keys exit before access.
 
+For an observed own miss on a computed string key, the recorder can instead guard a
+clear bit in the **live** template's 16-bit key filter. Each own key sets `hash & 15`'s bit
+when the template is sealed. The receiver must still have a nonzero shape and the query
+must have a cached hash. A clear bit skips only this object's table probe; the prototype
+link and subsequent reads keep their usual guards. A set bit proves nothing.
+
 - **Get** (`d[k]` or `d.get(k, ...)`) loads through the returned physical entry index.
 - **Store of an existing key** only specialises on unwatched dicts and non-lazy-import
   values. A changed value gets an `ASTORE`, a mutation-count increment and `ABAR` for

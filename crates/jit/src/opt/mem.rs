@@ -252,6 +252,7 @@ pub fn lifetime(buf: &IrBuf, ins: IrIns, loc: Loc) -> Life {
             | Field::GenFunc
             | Field::StrLength
             | Field::StrData
+            | Field::FrozenKeyFilter
             | Field::JsTaCell
             | Field::JsTaByteOffset
             | Field::JsTaLength

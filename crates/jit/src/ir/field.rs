@@ -278,6 +278,10 @@ fields! {
     /// The high word of a heap integer's inline `i128` payload (header `aux` 0). Written only
     /// right after its `NEWBIGINT`.
     80 IntHigh "int.high" 24 U64 false,
+    /// Frozen key template of a compact dict. Shape transitions replace the owner.
+    81 DictLiteralOwner "dict.literal_owner" 24 Val false,
+    /// Low hash bits of a sealed template's string keys. A clear bit proves absence.
+    82 FrozenKeyFilter "frozen.key_filter" 110 U16 true,
 }
 
 const _: () = {
@@ -287,6 +291,8 @@ const _: () = {
     assert!(Field::IntLow.offset() as usize == objects::int::INLINE_PAYLOAD_OFFSET);
     assert!(Field::IntHigh.offset() as usize == objects::int::INLINE_PAYLOAD_OFFSET + 8);
     assert!(Field::DictInlineValues.offset() as usize == objects::dict::Dict::INLINE_VALUES_OFFSET);
+    assert!(Field::DictLiteralOwner.offset() as usize == objects::dict::Dict::LITERAL_OWNER_OFFSET);
+    assert!(Field::FrozenKeyFilter.offset() as usize == objects::dict::FrozenDict::KEY_FILTER_OFFSET);
     assert!(Field::DictUsed.offset() as usize == objects::dict::Dict::USED_OFFSET);
     assert!(Field::TypeFlags.offset() as usize == core::mem::offset_of!(objects::Type, flags));
     assert!(Field::ListSorting.offset() as usize == objects::list::List::SORTING_OFFSET);

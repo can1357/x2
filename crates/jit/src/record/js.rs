@@ -1193,6 +1193,32 @@ fn guard_key_name(rec: &mut Recorder, key: Operand) -> RecResult<()> {
     Ok(())
 }
 
+/// Proves absence on the live template rather than specializing the trace to one
+/// receiver's shape. A collision or an unhashed string must take normal lookup.
+fn guard_shape_miss(rec: &mut Recorder, receiver: IrRef, map: Gc<Dict>, key: Operand) -> RecResult<bool> {
+    if !Gc::<Str>::exact(key.value(rec)).is_some_and(|text| dict::shape_excludes(map, text)) {
+        return Ok(false);
+    }
+    let zero = rec.ki64(0)?;
+    let shape = rec.emit(IrOp::FLOAD, IrType::U16, receiver.0, Field::DictShape as u16)?;
+    let no_shape = helpers::ir_ok(rec.ir().k32(IrType::U16, 0))?;
+    rec.guard(IrOp::NE, shape, no_shape)?;
+    let owner = rec.emit(IrOp::FLOAD, IrType::OBJ.guarded(), receiver.0, Field::DictLiteralOwner as u16)?;
+    let filter = rec.emit(IrOp::FLOAD, IrType::U16, owner.0, Field::FrozenKeyFilter as u16)?;
+    let bits = conv(rec, filter, IrType::U16, IrType::I64)?;
+    let name = key.load(rec)?;
+    let hash = rec.emit(IrOp::FLOAD, IrType::I64, name.0, Field::StrHash as u16)?;
+    let uncached = rec.ki64(-1)?;
+    rec.guard(IrOp::NE, hash, uncached)?;
+    let mask = rec.ki64(i64::from(u16::BITS - 1))?;
+    let shift = rec.emit(IrOp::BAND, IrType::I64, hash.0, mask.0)?;
+    let shifted = rec.emit(IrOp::BSHR, IrType::I64, bits.0, shift.0)?;
+    let one = rec.ki64(1)?;
+    let candidate = rec.emit(IrOp::BAND, IrType::I64, shifted.0, one.0)?;
+    rec.guard(IrOp::EQ, candidate, zero)?;
+    Ok(true)
+}
+
 /// A shape/keys-version guard fixes the answer to a constant-key probe and excludes
 /// descriptor metadata. Otherwise re-probe without Python, distinguishing a genuine miss
 /// from a lookup needing user code, after guarding that the dict has no metadata (which
@@ -1207,6 +1233,9 @@ fn guard_dict_presence(
     if key.constant.is_some() && access::specialize_dict_layout(rec, receiver, map)
         && access::guard_dict_keys(rec, receiver, map)?
     {
+        return Ok(());
+    }
+    if !present && key.constant.is_none() && guard_shape_miss(rec, receiver, map, key)? {
         return Ok(());
     }
     // A constant prototype with metadata was guarded accessor-free by `chain_property`.

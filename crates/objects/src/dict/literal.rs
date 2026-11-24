@@ -114,6 +114,18 @@ pub(super) fn shape_index(rt: &Rt, dict: Gc<Dict>, shape: u16, key: Gc<Str>) -> 
     index
 }
 
+/// Whether the current compact shape proves `key` absent without probing the table.
+pub fn shape_excludes(dict: Gc<Dict>, key: Gc<Str>) -> bool {
+    if dict.shape.get() == 0 { return false }
+    let Some(hash) = string::cached_hash(key) else { return false };
+    let owner = Gc::<FrozenDict>::downcast(dict.literal_owner()).expect("sealed literal template");
+    owner.key_filter.get() & key_bit(hash) == 0
+}
+
+const fn key_bit(hash: i64) -> u16 {
+    1u16.wrapping_shl(hash as u32)
+}
+
 /// Builds an exact frozen template from already rooted, ordered, distinct string keys.
 /// Its values are `None`; its string entries are dense, starting at zero. Only its shape ID
 /// (not its keys version) is shared with other literals of the same layout.
@@ -135,9 +147,11 @@ fn make_template(
     let template = frozen::allocate(rt, ty)?;
     let table = FrozenDict::table(template);
     reserve_strings(rt, table, fields.len())?;
+    let mut filter = 0;
     for (i, (key, metadata)) in fields.enumerate() {
-        if Gc::<Str>::exact(key).is_none() { return Ok(None) }
+        let Some(text) = Gc::<Str>::exact(key) else { return Ok(None) };
         setitem(rt, table, key, metadata)?;
+        filter |= key_bit(string::hash(rt, text));
         if table.used() == i {
             return Ok(None);
         }
@@ -145,6 +159,7 @@ fn make_template(
     let shape = rt.shared.get_mut().literal_shapes.intern(table);
     if shape != 0 {
         template.literal_shape.set(shape);
+        template.key_filter.set(filter);
         table.mode.set(table.mode.get() | MODE_TEMPLATE);
         if table.used() == 0 {
             rt.shared.get_mut().literal_shapes.empty.get_or_insert(template);

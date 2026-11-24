@@ -35,7 +35,7 @@ pub use literal::{
     LiteralPlan, MAX_INLINE_VALUES, apply_transition, blank_literal, from_literal_template,
     from_literal_descriptor_window, from_literal_window, literal_descriptor, literal_indices,
     literal_template, lookup_js_transition, lookup_transition, new_dynamic_with_type,
-    prepared_literal_plan, set_js_property, try_from_literal_template,
+    prepared_literal_plan, set_js_property, shape_excludes, try_from_literal_template,
 };
 pub use views::new_view;
 

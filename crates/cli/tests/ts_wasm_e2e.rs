@@ -3735,6 +3735,7 @@ const root: any = Object.prototype;
 root.memberTraceN = 3;
 const exact: any = { own: 1 };
 check(hotLookup(exact, "memberTraceN", 128) === 768, "missing and inherited");
+check(hotLookup(exact, ["o", "wn"].join(""), 128) === 512, "fresh key finds an own field after inherited reads");
 exact.missing = undefined;
 root.memberTraceN = 9;
 check(hotLookup(exact, "memberTraceN", 128) === 14336, "present undefined and changed prototype");

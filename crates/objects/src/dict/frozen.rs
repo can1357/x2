@@ -33,6 +33,8 @@ pub struct FrozenDict {
     pub(super) literal_shape: Cell<u16>,
     /// Nonzero only on the destination template of a cached add-property transition.
     pub(super) transition_from: Cell<u16>,
+    /// Low hash bits of exact string keys, set once when sealing a literal template.
+    pub(super) key_filter: Cell<u16>,
 }
 
 // SAFETY: C layout with the dict (header first) at offset zero; zero cells are valid (an
@@ -46,6 +48,9 @@ unsafe impl HeapObject for FrozenDict {
 }
 
 impl FrozenDict {
+    /// Offset of the sealed template's key filter, read by compiled property-miss guards.
+    pub const KEY_FILTER_OFFSET: usize = core::mem::offset_of!(Self, key_filter);
+
     /// The embedded table, for the read-only dict operations.
     #[inline]
     pub(super) const fn table(this: Gc<Self>) -> Gc<Dict> {
