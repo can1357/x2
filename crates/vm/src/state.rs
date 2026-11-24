@@ -2260,16 +2260,18 @@ impl VmThread {
         self.shared.get_mut().teardown_hooks.push(hook);
     }
 
-    /// Runs and removes the exit hooks (see [`Self::at_exit`]).
+    /// Runs and removes the exit hooks (see [`Self::at_exit`]), after the JavaScript host's
+    /// final checkpoint: pending jobs still run while what the hooks tear down (Node-API envs
+    /// and the functions addons made, the standard streams) is alive.
     pub fn run_exit_hooks(&mut self) {
+        if !self.state(&crate::js_runtime::JS_BUILTINS_KEY).is_unbound() {
+            crate::js_runtime::on_thread_exit(self);
+        }
         while let Some(hook) = self.shared.get_mut().exit_hooks.pop() {
             hook(self);
             if self.rt.is_pending() {
                 self.rt.clear_exception();
             }
-        }
-        if !self.state(&crate::js_runtime::JS_BUILTINS_KEY).is_unbound() {
-            crate::js_runtime::on_thread_exit(self);
         }
     }
 

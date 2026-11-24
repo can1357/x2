@@ -1827,12 +1827,12 @@ pub fn run_ts_main(vm: &mut VmThread, body: impl FnOnce(&mut VmThread) -> PyResu
     h.exit_requested.set(false);
     h.exit_code.set(0);
     crate::coro::register_asyncio_host_hook(super::host_asyncio::host_hook);
-    let evaluation = body(vm)?;
+    let evaluation = body(vm).inspect_err(|_| stop_on_exit(vm))?;
     let main = promise::is_promise(&vm.rt, evaluation).then_some(evaluation);
     if let Some(p) = main {
         promise::watch_main(vm, p)?;
     }
-    run_until_idle(vm)?;
+    run_until_idle(vm).inspect_err(|_| stop_on_exit(vm))?;
     let hv = host_value(vm)?;
     let h = host_ref(&hv);
     let mut code = h.exit_code.get();
@@ -1848,6 +1848,17 @@ pub fn run_ts_main(vm: &mut VmThread, body: impl FnOnce(&mut VmThread) -> PyResu
         return Ok(());
     }
     Err(vm.rt.raise(Exc::SystemExit, ErrArg::Value(small(i64::from(code)))))
+}
+
+/// Ends the host's work when the program ends through `SystemExit` (`process.exit`) or
+/// `KeyboardInterrupt`: as in Node and Bun, no queued job runs after that, not even in the
+/// thread's final checkpoint ([`on_thread_exit`]).
+fn stop_on_exit(vm: &VmThread) {
+    if uncatchable_pending(&vm.rt)
+        && let Some(hv) = existing(vm)
+    {
+        host_ref(&hv).exit_requested.set(true);
+    }
 }
 
 /// Calls the `onExit` hook (Node's `exit` event) with the exit code of a program that ran
