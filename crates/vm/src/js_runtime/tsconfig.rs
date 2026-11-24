@@ -50,6 +50,7 @@ use objects::list;
 use objects::Gc;
 use objects::{NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet};
 
+use super::dirs::{is_dir, is_file};
 use crate::state::VmThread;
 use crate::traceback;
 
@@ -840,14 +841,6 @@ fn main_fields(dir: &str) -> Vec<(&'static str, String)> {
 // ---------------------------------------------------------------------------------------------
 // Paths
 // ---------------------------------------------------------------------------------------------
-
-fn is_file(path: &str) -> bool {
-    fs::metadata(path).is_ok_and(|meta| meta.is_file())
-}
-
-fn is_dir(path: &str) -> bool {
-    fs::metadata(path).is_ok_and(|meta| meta.is_dir())
-}
 
 /// `path` made absolute against the working directory and normalized.
 fn absolute(path: &str) -> String {

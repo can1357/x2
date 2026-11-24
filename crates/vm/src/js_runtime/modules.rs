@@ -296,7 +296,7 @@ fn create_record(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<Value> {
     let file = dict::lookup(rt, globals, file_key)?.and_then(Gc::<Str>::exact).map(rust_text).unwrap_or_default();
     let name_key = rt.name(Name::DunderName);
     let is_main = dict::lookup(rt, globals, name_key)?.and_then(Gc::<Str>::exact).is_some_and(|text| str_is(text, "__main__"));
-    let file = if file.starts_with('/') || is_main { super::resolve::canonical(&super::resolve::absolute(&file)) } else { file };
+    let file = if file.starts_with('/') || is_main { super::dirs::canonical(&super::resolve::absolute(&file)) } else { file };
     let file_value = new_str(rt, &file)?;
     let record = new_record(rt, globals.value(rt), file_value)?;
     rooted(rt, 1, |rt, roots| {

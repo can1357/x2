@@ -29,12 +29,16 @@
 //!
 //! Every file result is canonical (symlinks resolved), which is what makes a workspace
 //! package linked into `node_modules` one module. `package.json` files are parsed once per
-//! process, as Bun caches its directory information.
+//! process and probes answer from directory listings ([`super::dirs`]), as Bun caches its
+//! directory information; a specifier that does not resolve is tried once more after the
+//! listings and the missing `package.json` files are forgotten, so files created since are
+//! found.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::dirs::{canonical, is_dir, is_file};
 use super::library;
 
 mod cache;
@@ -381,13 +385,28 @@ pub(crate) fn resolve(specifier: &str, dir: impl FnOnce() -> String, kind: Kind)
         return Err(Failure::InvalidUrl("Cannot resolve invalid data URL"));
     }
     if let Some(rest) = specifier.strip_prefix("file://") {
-        let path = file_url_path(rest).ok_or(Failure::InvalidUrl("Cannot resolve invalid file URL"))?;
-        return load_as_file_or_directory(&normalize(&path), kind)
-            .map(Resolved::File)
-            .ok_or(Failure::ModuleNotFound);
+        let path = normalize(&file_url_path(rest).ok_or(Failure::InvalidUrl("Cannot resolve invalid file URL"))?);
+        let found = || load_as_file_or_directory(&path, kind).map(Resolved::File).ok_or(Failure::ModuleNotFound);
+        return found().or_else(|failure| if forget() { found() } else { Err(failure) });
     }
     let dir = dir();
-    let dir = dir.as_str();
+    resolve_from(specifier, &dir, kind).or_else(|failure| if forget() { resolve_from(specifier, &dir, kind) } else { Err(failure) })
+}
+
+/// Drops what resolution remembers of the file system that a file created since could
+/// contradict: the directory listings and the directories without a `package.json`.
+/// `false` when nothing was remembered, so a retry would only repeat the same probes.
+fn forget() -> bool {
+    let negative = lock(&PACKAGES).as_mut().is_some_and(|packages| {
+        let before = packages.len();
+        packages.retain(|_, package| package.is_some());
+        packages.len() != before
+    });
+    super::dirs::forget() | negative
+}
+
+/// [`resolve`] of a specifier resolved against the absolute directory `dir`.
+fn resolve_from(specifier: &str, dir: &str, kind: Kind) -> Result<Resolved, Failure> {
     if specifier.starts_with('/') {
         if let Some(found) = super::tsconfig::resolve_in(dir, specifier, tsconfig_kind(kind)) {
             return Ok(Resolved::File(found));
@@ -1094,19 +1113,6 @@ impl JsonParser<'_> {
 // ---------------------------------------------------------------------------------------------
 // Paths
 // ---------------------------------------------------------------------------------------------
-
-fn is_file(path: &str) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
-}
-
-fn is_dir(path: &str) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_dir())
-}
-
-/// `path` with its symlinks resolved (itself when that fails).
-pub(crate) fn canonical(path: &str) -> String {
-    std::fs::canonicalize(path).map_or_else(|_| path.to_owned(), |real| real.to_string_lossy().into_owned())
-}
 
 fn join(base: &str, path: &str) -> String {
     if base.ends_with('/') { format!("{base}{path}") } else { format!("{base}/{path}") }

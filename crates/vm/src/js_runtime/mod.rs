@@ -27,6 +27,7 @@ mod collections;
 pub(crate) mod commonjs;
 mod control;
 mod date;
+mod dirs;
 mod dynamic_source;
 #[cfg(not(target_os = "emscripten"))]
 mod ffi;
