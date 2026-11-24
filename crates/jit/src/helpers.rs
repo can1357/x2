@@ -3116,8 +3116,7 @@ unsafe extern "C" fn raise_through(
     else {
         return unbound;
     };
-    let (pairs, rest) = tuple::as_slice(&shape).as_chunks::<2>();
-    let Some((&[loop_function, loop_pc], inlined)) = pairs.split_last() else {
+    let Some((&loop_pc, shape)) = tuple::as_slice(&shape).split_last() else {
         return unbound;
     };
     let pc_of = |pc: Value| {
@@ -3128,6 +3127,7 @@ unsafe extern "C" fn raise_through(
     let Some(loop_pc) = pc_of(loop_pc) else {
         return unbound;
     };
+    let (inlined, rest) = shape.as_chunks::<2>();
     if !rest.is_empty() || inlined.len() > RAISE_THROUGH_FRAMES {
         return unbound;
     }
@@ -3136,6 +3136,13 @@ unsafe extern "C" fn raise_through(
     let mut frames = [(Value::NONE, 0_u32, Value::NONE, 0_usize); RAISE_THROUGH_FRAMES];
     let mut offset = 0;
     for (frame, &[function, pc]) in frames.iter_mut().zip(inlined) {
+        let function = if function.is_none() {
+            let Some(function) = tuple::item_at(values, offset) else { return unbound };
+            offset += 1;
+            function
+        } else {
+            function
+        };
         let (Some(callee), Some(pc)) = (Gc::<vm::function::Function>::exact(function), pc_of(pc))
         else {
             return unbound;
@@ -3149,6 +3156,8 @@ unsafe extern "C" fn raise_through(
         return unbound;
     }
     let frames = &frames[..inlined.len()];
+    // SAFETY: the trace has published its live physical loop frame.
+    let loop_function = unsafe { vm::frame::header(vm.rt.th.base, abi::FUNC_SLOT) };
     vm::unwind::raise_through_shared(vm, exception, frames, loop_function, loop_pc)
         .unwrap_or(Value::UNBOUND)
         .to_bits()

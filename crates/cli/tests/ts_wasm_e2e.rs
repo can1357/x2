@@ -3130,6 +3130,52 @@ console.log("closures ok");
 }
 
 #[test]
+fn js_captures_from_separate_closures_can_alias_on_a_later_call() {
+    let s = Scratch::new("js_cross_closure_alias");
+    let script = s.write("cells.js", r#"
+function pair(n) {
+    function dec() { return --n; }
+    function scan(step) {
+        let count = 0;
+        for (let i = 0; i < n; i++) { step(); count++; }
+        return count;
+    }
+    return [dec, scan];
+}
+const [a, scan] = pair(120);
+const [b] = pair(120);
+console.log(scan(b), scan(a));
+"#);
+    let (ir, events) = run_ok(&["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace"], &script);
+    assert!(ir.ends_with("120 60\n"), "{ir}");
+    let body = assert_member_trace(&ir, &events, "pair.<locals>.scan");
+    let (_, loop_body) = body.split_once(" nil LOOP").expect("closed native loop");
+    assert!(!loop_body.lines().any(|line| line.contains(" FLOAD ") && line.contains("cell.contents")),
+            "the guarded distinct loop bound must stay out of the back edge: {body}");
+}
+
+#[test]
+fn js_raises_through_live_inlined_closures() {
+    let s = Scratch::new("js_dynamic_raise");
+    let script = s.write("raise.js", r#"
+function make(label) { return function fail(i) { throw new RangeError(label); }; }
+function call(f, i) { return f(i); }
+function drive(f) {
+    let last;
+    for (let i = 0; i < 128; i++) {
+        try { call(f, i); }
+        catch (e) { if (!(e instanceof RangeError)) throw e; last = e; }
+    }
+    return last.message;
+}
+console.log(drive(make("first")), drive(make("second")));
+"#);
+    let (ir, events) = run_ok(&["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace", "--gc-verify"], &script);
+    assert!(ir.ends_with("first second\n"), "{ir}");
+    assert!(assert_member_trace(&ir, &events, "drive").contains("call:raise_through"));
+}
+
+#[test]
 fn js_constructor_traces_guard_live_construction_and_resume_body_exits() {
     let s = Scratch::new("js_constructors");
     let script = s.write("constructors.js", format!("{CHECK}{CONSTRUCTOR_TRACES}"));

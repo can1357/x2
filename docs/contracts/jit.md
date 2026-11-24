@@ -1449,7 +1449,9 @@ frame's call is covered by a handler and no inlined frame has one, stays in the 
 (`Recorder::raise_through`). A class is raised only when its call runs no Python (metatype
 `type`, a direct constructor): its identity and version are guarded and `NEW_DIRECT` builds
 the instance. Each inlined frame's `nlocals` slots go into one tuple, the copy
-the unwinder would take for its traceback entry (ADR 0075). The `raise_through` helper
+the unwinder would take for its traceback entry (ADR 0075). A frame traced by code rather
+than function identity puts its live function before those slots; the constant shape marks
+that position instead of retaining the exemplar function. The `raise_through` helper
 (`vm::unwind::raise_through_shared`, `vm::traceback::new_entry_detached_at`) copies the tuple
 into one list the entries share (each at its start, as one unwinding's slot copies), builds
 the entries, writes the exception's traceback once and adds the loop frame's entry. These still abort and stitch the call: a frame with cells or a
@@ -1607,6 +1609,11 @@ Existing slow/fast trace-entry counters detect repeated returns to the dispatche
 An unproductive specialization yields future invocations to the native path; productive
 ones are sampled again every sixteen invocations. Selection never replays an element,
 times guest code, or performs shadow invocations.
+
+Captures read and written by different closures can alias. The recorder can guard the
+two live cells distinct when the recording observed a store through one and a load through
+the other. This lets a loop hoist the unaffected capture without requiring either closure
+to have the same identity on its next call.
 
 **Call shapes** (`calls.rs`). How each call becomes a frame or a call:
 

@@ -1699,22 +1699,9 @@ impl Recorder {
         if pairs.is_empty() {
             return Ok(());
         }
-        // (A ref noted before a rollback may name another instruction now: only a note of
-        // the instruction the ref still is counts.)
-        let address = |r: IrRef| {
-            let now = self.ir.ins(r);
-            self.objects
-                .iter()
-                .rev()
-                .find_map(|&(object, ins, address)| {
-                    (object == r
-                        && (ins.o, ins.t, ins.op1, ins.op2) == (now.o, now.t, now.op1, now.op2))
-                        .then_some(address)
-                })
-        };
-        let differ = pairs
-            .iter()
-            .all(|&(a, b)| matches!((address(a), address(b)), (Some(x), Some(y)) if x != y));
+        let differ = pairs.iter().all(|&(a, b)| {
+            matches!((self.object_address(a), self.object_address(b)), (Some(x), Some(y)) if x != y)
+        });
         if !differ {
             return Ok(());
         }
@@ -1892,13 +1879,31 @@ impl Recorder {
     pub fn get(&mut self, slot: usize) -> RecResult<IrRef> {
         let r = self.typed_slot(slot)?;
         let value = self.value(slot);
+        self.note_object(r, value);
+        Ok(r)
+    }
+
+    /// Runtime witness for a typed heap ref (including cells loaded through closures).
+    /// A witness only selects a speculation: emitted identity guards prove it.
+    fn note_object(&mut self, r: IrRef, value: Value) {
         if value.is_heap() && !r.is_const() && self.ir.ty(r).is_heap() {
             let noted = (r, self.ir.ins(r), value.addr());
             if self.objects.last() != Some(&noted) {
                 self.objects.push(noted);
             }
         }
-        Ok(r)
+    }
+
+    fn object_address(&self, r: IrRef) -> Option<usize> {
+        if self.ir.op(r) == IrOp::KOBJ {
+            return Some(self.ir.payload(r) as usize);
+        }
+        // After an IR rollback the same ref may denote a different instruction.
+        let now = self.ir.ins(r);
+        self.objects.iter().rev().find_map(|&(object, ins, address)| {
+            (object == r && (ins.o, ins.t, ins.op1, ins.op2) == (now.o, now.t, now.op1, now.op2))
+                .then_some(address)
+        })
     }
 
     /// [`Self::get`] without the note of the object read.
@@ -5117,30 +5122,20 @@ impl Recorder {
             self.caught = Some(entry.target);
             return Ok(());
         }
-        if self.frames.iter().any(|frame| !frame.function.is_const()) {
-            // `raise_through` takes a constant tuple of traceback functions.
-            return Err(Abort("exception in a dynamic frame"));
-        }
-        // `(function, pc, code, base slot)` per inlined frame, innermost first.
-        let last = self.frames.len() - 1;
-        let mut levels = vec![(self.frames[last].value, insn.pc, self.code, self.baseslot)];
-        for level in (1..=last).rev() {
-            let frame = &self.frames[level];
-            let caller = &self.frames[level - 1];
-            levels.push((
-                caller.value,
-                call_pc(frame),
-                frame.caller_code,
-                frame.caller_baseslot,
-            ));
-        }
-        let mut shape = Vec::with_capacity(levels.len() * 2 + 2);
+        // Constant function/PC pairs live in a shared shape. Where identity varies
+        // (a JS callback traced by code), place the live function before its locals
+        // in the existing locals tuple; no extra tuple allocation at the raise.
+        let mut shape = Vec::with_capacity(self.frames.len() * 2 + 1);
         let mut values = Vec::new();
-        for &(function, pc, code, base) in &levels {
+        let (mut pc, mut code, mut base) = (insn.pc, self.code, self.baseslot);
+        for frame in self.frames.iter().rev() {
             // Free cells are reached through the function’s closure, already retained
             // in the traceback shape. Only frame-owned cells need extra slot handling.
             if code.cells().iter().any(|cell| cell.source.local_slot().is_some()) || code.locals_slot().is_some() {
                 return Err(Abort("unwind frame owns cells or a locals mapping"));
+            }
+            if !frame.function.is_const() {
+                values.push(frame.function);
             }
             for slot in base..base + code.nlocals() {
                 let r = self.slots.get(slot).copied().unwrap_or(IrRef::NONE_OPERAND);
@@ -5149,12 +5144,10 @@ impl Recorder {
                 }
                 values.push(r);
             }
-            shape.push(function);
+            shape.push(if frame.function.is_const() { frame.value } else { Value::NONE });
             shape.push(Value::int(i64::from(pc)).ok_or(Abort("pc out of range"))?);
+            (pc, code, base) = (call_pc(frame), frame.caller_code, frame.caller_baseslot);
         }
-        // SAFETY: the loop frame is live and its header holds its function.
-        let loop_function = unsafe { vm::frame::header(self.frame_base, FUNC_SLOT) };
-        shape.push(loop_function);
         shape.push(Value::int(i64::from(outer_pc)).ok_or(Abort("pc out of range"))?);
         let raised = self.raised_value(insn, class)?;
         // SAFETY: the recording's thread is stopped between two instructions; no other borrow

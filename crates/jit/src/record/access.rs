@@ -3874,15 +3874,16 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
             // construct a closure with duplicate captures). Guard the observed
             // distinction, without pinning a trace to one function or closure.
             if !r.is_const() {
-                // An inlined callee often wrote a constant capture, while its
-                // caller's loop bound comes from a dynamic closure entry.
+                // An inlined callee may have written a capture from a different
+                // closure. Neither cell need be constant: guard their actual
+                // addresses apart rather than specializing on either function.
                 let mut store = rec.ir().chain(IrOp::FSTORE);
                 while store.0 != 0 {
                     let ins = rec.ir().ins(store);
                     if let Some(crate::opt::mem::Loc::Field { obj, field: Field::CellContents }) =
                         crate::opt::mem::store_loc(rec.ir(), ins)
-                        && rec.ir().op(obj) == IrOp::KOBJ
-                        && rec.ir().payload(obj) != cell.to_bits() & Value::PAYLOAD_MASK
+                        && obj != r
+                        && rec.object_address(obj).is_some_and(|address| address != cell.addr())
                     {
                         rec.guard(IrOp::NE, r, obj)?;
                     }
@@ -4130,6 +4131,7 @@ pub(super) fn store_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if cell_contents(value).is_none() {
         return generic::callg(rec, insn);
     }
+    rec.note_object(cell, value);
     let stored = value_ref(rec, insn.d as usize)?;
     let field = rec.emit(IrOp::FREF, IrType::PTR, cell.0, Field::CellContents as u16)?;
     rec.emit(IrOp::FSTORE, IrType::NIL, field.0, stored.0)?;
