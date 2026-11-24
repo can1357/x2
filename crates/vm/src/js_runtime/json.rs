@@ -1,4 +1,5 @@
-//! `JSON.parse` and `JSON.stringify`, and the JSON Lines scanner behind `Bun.JSONL`.
+//! `JSON.parse`, `JSON.stringify` and `JSON.rawJSON`/`JSON.isRawJSON`, and the JSON Lines
+//! scanner behind `Bun.JSONL`.
 
 use abi::Value;
 use objects::dict::{self, Dict};
@@ -21,7 +22,12 @@ use crate::state::VmThread;
 static JSON_FUNCTIONS: &[MethodDef] = &[
     MethodDef::method("parse", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: parse }).with_js_length(2),
     MethodDef::method("stringify", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: stringify }).with_js_length(3),
+    MethodDef::method("rawJSON", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: raw_json }).with_js_length(1),
+    MethodDef::method("isRawJSON", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: is_raw_json_fn }).with_js_length(1),
 ];
+
+/// The objects `JSON.rawJSON` made (the `[[IsRawJSON]]` slot), weakly; unset until the first.
+static RAW_JSON: StateKey = StateKey::new("js.JSON raw objects");
 
 /// The `JSON` namespace dict.
 pub fn install(rt: &mut Rt) -> PyResult<Value> {
@@ -46,15 +52,20 @@ struct Writer {
     allow: Option<Gc<List>>,
 }
 
+/// Appends the `\uXXXX` escape of the UTF-16 unit `c`.
+fn unit_escape(out: &mut Text, c: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digit = |shift: u32| HEX[((c >> shift) & 15) as usize];
+    out.ascii(&[b'\\', b'u', digit(12), digit(8), digit(4), digit(0)]);
+}
+
 /// Appends `text` as a JSON string literal.
 fn quote_into(out: &mut Text, text: Gc<Str>) {
     fn point(out: &mut Text, c: u32) {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         if let Some(escape) = json::short_escape(c) {
             out.ascii(&[b'\\', escape]);
         } else if c < 0x20 || (0xd800..=0xdfff).contains(&c) {
-            let digit = |shift: u32| HEX[((c >> shift) & 15) as usize];
-            out.ascii(&[b'\\', b'u', digit(12), digit(8), digit(4), digit(0)]);
+            unit_escape(out, c);
         } else {
             out.push_char(char::from_u32(c).expect("Unicode scalar"));
         }
@@ -221,6 +232,12 @@ impl Writer {
             let key = js_to_string(rt, key)?;
             value = super::call_this(rt, self.replacer, holder, &[key, value])?;
         }
+        if is_raw_json(rt, value)? {
+            let key = name(rt, "rawJSON")?;
+            let raw = get_prop(rt, value, key)?;
+            raw_into(out, Gc::<Str>::downcast(raw).expect("rawJSON holds its source text"));
+            return Ok(true);
+        }
         let value = unwrap_primitive(rt, value)?;
         if value.is_undefined()
             || super::symbols::is_symbol(rt, value)
@@ -341,6 +358,68 @@ fn unwrap_primitive(rt: &mut Rt, value: Value) -> PyResult<Value> {
         return js_to_string(rt, value);
     }
     Ok(super::globals::boolean_value_of(rt, value).map_or(value, Value::from_bool))
+}
+
+/// Appends the source text of a raw JSON value as it is; a lone surrogate in it becomes its
+/// `\u` escape.
+fn raw_into(out: &mut Text, text: Gc<Str>) {
+    for point in string::code_points(text) {
+        match char::from_u32(point) {
+            Some(c) => out.push_char(c),
+            None => unit_escape(out, point),
+        }
+    }
+}
+
+/// Whether `value` came from `JSON.rawJSON`.
+fn is_raw_json(rt: &mut Rt, value: Value) -> PyResult<bool> {
+    let table = super::state_rt(rt, &RAW_JSON);
+    if table.is_unbound() || !value.is_heap() {
+        return Ok(false);
+    }
+    Ok(super::weak_collections::get(rt, table, value)?.is_some())
+}
+
+/// `JSON.isRawJSON(value)`.
+fn is_raw_json_fn(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    is_raw_json(rt, arg(args, 0)).map(Value::from_bool)
+}
+
+/// `JSON.rawJSON(text)`: a frozen null-prototype object whose `rawJSON` is `text`, which
+/// `JSON.stringify` writes as it is.
+///
+/// # Errors
+/// `SyntaxError` unless `text` is one JSON primitive (not an object or array) without
+/// surrounding whitespace.
+fn raw_json(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let source = js_to_string(rt, arg(args, 0))?;
+    let text = Gc::<Str>::downcast(source).expect("ToString returns a string");
+    let len = string::len(text);
+    let padded = |at: usize| matches!(string::code_point_at(text, at), 0x09 | 0x0A | 0x0D | 0x20);
+    if len == 0 || padded(0) || padded(len - 1) || matches!(string::code_point_at(text, 0), 0x5B | 0x7B) {
+        return Err(syntax_error(rt, "JSON.rawJSON cannot be used with an empty string, whitespace at either end, an object or an array"));
+    }
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, source);
+        let cache = scanner_cache(rt)?;
+        let mut parser = Parser { text, narrow: string::narrow_units(&text), at: 0, end: len, cache };
+        parser.value(rt, 0)?;
+        if parser.at != len {
+            return Err(parser.error(rt));
+        }
+        let object = super::properties::create(rt, Value::NONE)?;
+        roots.set(1, object);
+        let key = name(rt, "rawJSON")?;
+        super::ops_helpers::set_prop(rt, object, key, source)?;
+        super::properties::seal(rt, Gc::<Dict>::downcast(object).expect("an ordinary object"), true)?;
+        let mut table = super::state_rt(rt, &RAW_JSON);
+        if table.is_unbound() {
+            table = super::weak_collections::new_map(rt)?;
+            super::vm_of(rt).set_state(&RAW_JSON, table);
+        }
+        super::weak_collections::put(rt, table, object, Value::TRUE)?;
+        Ok(object)
+    })
 }
 
 /// Keeps the first occurrence of each replacer key, in input order.

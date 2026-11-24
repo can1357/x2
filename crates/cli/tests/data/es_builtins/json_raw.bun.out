@@ -1,0 +1,22 @@
+object null true [ "rawJSON" ] {"value":"12345678901234567890","writable":false,"enumerable":true,"configurable":false}
+true false false false false false
+{"big":12345678901234567890,"list":[1.0,"é\n",null,true]}
+12345678901234567890 [
+  12345678901234567890
+]
+{"x":1e400,"y":2}
+{"o":7.50}
+12 string false
+rejected "" SyntaxError
+rejected " 1" SyntaxError
+rejected "1 " SyntaxError
+rejected "\t1" SyntaxError
+rejected "1\n" SyntaxError
+rejected "{}" SyntaxError
+rejected "[1]" SyntaxError
+rejected "abc" SyntaxError
+rejected "\"open" SyntaxError
+rejected "1 2" SyntaxError
+rejected "-" SyntaxError
+1 1 rawJSON isRawJSON
+hot 19780
