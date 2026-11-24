@@ -1260,7 +1260,7 @@ impl Machine<'_> {
             (5, 16) => Some(int_payload(a) as u64),
             (16..=20, 5) => int_raw(a as i64),
             (16, 6) => Some(fr(a as i64 as f64)),
-            (17..=20, 16) => Some(a),
+            (14 | 17..=20, 16) => Some(a), // `val.i64` reinterprets the boxed bits.
             (16, 17) => Some(a as i32 as i64 as u64),
             (16, 18) => Some(a & 0xffff_ffff),
             (16, 19) => Some(a & 0xffff),

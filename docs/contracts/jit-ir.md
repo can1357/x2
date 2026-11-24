@@ -348,7 +348,7 @@ ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UG
 recorder truncates first with `FPMATH trunc` when Python truncates), `int→i64` (payload,
 `x >> 17`), `i64→int` (guard fails outside the int range; unguarded when proven in range),
 `i64→flt`, `u8/u16/u32→i64` (zero-extend), `i32→i64` (sign-extend), `i64→i32/u32/u16/u8`
-(truncate).
+(truncate), and `val→i64` (reinterpret the boxed bits unchanged; not a numeric conversion).
 
 ### 3.3 Semantics the reference interpreter fixes
 
@@ -1814,8 +1814,9 @@ inline capacity (`hdr.aux`, where its trailing fields start), `ILOAD`s the table
 `JsLeaf::TABLE_FIELD`, `UNBOX`es it to `obj` and guards its `hdr.type` to be the private table
 class (only the table allocation instantiates it). A pristine native `size` getter
 loads the live count at its byte offset from this guarded table. Integer probes mix
-the signed numeric payload, and string probes use the already mixed cached string
-hash. Occupied slots may name dead entries: only `EMPTY` ends a miss. An insertion
+the signed numeric payload; exact dict/list/tuple/function keys mix their complete
+tagged `Value` bits, not the payload address alone. String probes use the already mixed
+cached content hash. Occupied slots may name dead entries: only `EMPTY` ends a miss. An insertion
 may reuse a hole only after proving there is no equal live key farther along the
 probe chain. At most three quarters of the slots may be occupied.
 The `JS_TABLE_READ` (LOAD),

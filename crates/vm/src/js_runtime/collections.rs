@@ -752,7 +752,9 @@ pub(super) fn trace_collection_probe(
     if let Some(text) = Gc::<Str>::exact(key) {
         // A fresh string is better served by the helper, which fills its hash cache.
         string::cached_hash(text)?;
-    } else if !key.is_int() {
+    } else if !(key.is_int() || key.is_dict() || key.is_list() || key.is_tuple() || key.is_func()) {
+        // Only tags for which hashing the boxed bits is correct without reading
+        // a payload. In particular a JS BigInt has the general object tag.
         return None;
     }
     let storage = trace_storage(rt, this, map)?;

@@ -2228,7 +2228,7 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             cx.be.e.cvttsd2si_rr(Width::W64, TMP, xmm(src));
             Ok(())
         }
-        (IrType::U8 | IrType::U16 | IrType::U32 | IrType::I32, IrType::I64) => {
+        (IrType::VAL | IrType::U8 | IrType::U16 | IrType::U32 | IrType::I32, IrType::I64) => {
             let dst = cx.dest(r, GPRS)?;
             cx.left(dst, a)
         }

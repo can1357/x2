@@ -2766,7 +2766,7 @@ pub(super) fn first_probe(
     Ok(Some((aref(rec, entries, value_index)?, index, value)))
 }
 
-/// Probe the current table buffers for an exact int or a cached-hash string by identity.
+/// Probe a JS table for an int, cached-hash string, or identity-only object tag.
 /// Ambiguous keys and outcomes that differ from recording resume before the native call.
 /// Only an overwrite can bypass `Map.set`'s insertion and growth logic.
 pub(super) fn js_collection_probe(
@@ -2802,8 +2802,12 @@ pub(super) fn js_collection_probe(
 
     let key = rec.get(key_slot)?;
     let boxed = rec.boxed(key)?;
-    let hash = if key_now.is_int() {
-        let raw = widen(rec, key)?;
+    let hash = if !key_now.is_str() {
+        let raw = if key_now.is_int() { widen(rec, key)? } else {
+            // `get` has guarded the tag. Unlike a normalized JS number, these
+            // objects' hash input is the complete tagged Value, not its payload.
+            rec.emit(IrOp::CONV, IrType::I64, boxed.0, conv_mode(IrType::VAL, IrType::I64))?
+        };
         let (multiplier, shift) = probe.hash_mix;
         let multiplier = ki64(rec, multiplier)?;
         let shift = ki64(rec, shift)?;

@@ -2073,7 +2073,7 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             cx.be
                 .emit(enc::fp_to_int(FpInt::Fcvtzs, Width::X, TMP, fpr(src)))
         }
-        (IrType::U8 | IrType::U16 | IrType::U32 | IrType::I32, IrType::I64) => {
+        (IrType::VAL | IrType::U8 | IrType::U16 | IrType::U32 | IrType::I32, IrType::I64) => {
             let dst = cx.dest(r, GPRS)?;
             let src = hint_alloc(cx, a, dst, GPRS)?;
             if dst != src {

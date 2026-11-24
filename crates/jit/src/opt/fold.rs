@@ -777,7 +777,7 @@ fn eval_conv(mode: u16, a: u64) -> Eval {
         (5, 16) => Eval::Val(int_payload(a) as u64),
         (16..=20, 5) => checked(int_raw(a as i64)),
         (16, 6) => Eval::Val(fr(a as i64 as f64)),
-        (17..=20, 16) => Eval::Val(a),
+        (14 | 17..=20, 16) => Eval::Val(a),
         (16, 17) => Eval::Val(a as i32 as i64 as u64),
         (16, 18) => Eval::Val(a & 0xffff_ffff),
         (16, 19) => Eval::Val(a & 0xffff),

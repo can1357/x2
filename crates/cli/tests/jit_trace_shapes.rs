@@ -206,6 +206,9 @@ fn javascript_native_leaves_trace() {
         program,
     );
     assert!(listing.lines().any(|line| line == "native leaves ok"));
+    assert!(listing.split("=== trace ").any(|block| block.contains(" at objectProbes ")
+        && block.contains("val.i64") && block.contains(" TPROBE ")),
+        "missing native identity-key probe");
     for helper in [
         "js_leaf",
         "js_numeric_leaf",

@@ -173,6 +173,24 @@ const s = new Set();
 check(collections(100, m, s, 12) === 100, "Map/Set numeric leaves");
 check(collections(100, m, s, "x") === 100, "Map/Set string leaves");
 check(collections(100, m, s, NaN) === 100, "Map/Set NaN leaves");
+// The queried object changes on each iteration. Equal contents do not imply
+// equal keys; only identical references may hit after deletion or reinsertion.
+function objectProbes(keys, table, set) {
+    let total = 0;
+    for (let i = 0; i < 400; ++i) {
+        let key = keys[i & 3];
+        total += table.get(key) ?? 0;
+        if (set.has(key)) total++;
+    }
+    return total;
+}
+const objKeys = [{x:1}, {x:1}, [], []];
+const objMap = new Map([[objKeys[0], 7], [objKeys[2], 11]]);
+const objSet = new Set([objKeys[0], objKeys[2]]);
+check(objectProbes(objKeys, objMap, objSet) === 2000, 'mixed reference key probes');
+objMap.delete(objKeys[0]); objMap.set(objKeys[1], 20);
+objSet.delete(objKeys[2]); objSet.add(objKeys[3]);
+check(objectProbes(objKeys, objMap, objSet) === 3300, 'reference mutations');
 m.set(-0, 7);
 check(m.get(0) === 7 && !m.has(999), "Map key normalization");
 check(!s.has(12) && m.get(999) === undefined, "Map/Set misses");
