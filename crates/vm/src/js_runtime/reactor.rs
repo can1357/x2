@@ -1,18 +1,14 @@
-//! Descriptor readiness, thread-safe wake-ups and child-process exit on the JS host
-//! (ADR 0185, ADR 0202).
+//! Descriptor readiness and thread-safe wake-ups on the JS host (ADR 0185, ADR 0202).
 //!
 //! The host owns one [`Reactor`]: its watches on the thread's libuv loop and the JS callback of
 //! each. A descriptor watch is a `uv_poll_t` (level-triggered, so data a callback leaves unread
 //! is reported again; hang-ups always reported); an async watch is a `uv_async_t`, raised from
-//! any thread; exit watches come from a platform exit source — a kernel exit queue on macOS and
-//! Linux, one helper thread per process on Windows (see [`exits`]). Poll and async callbacks
-//! only note reports during the host's loop turn; [`dispatch`] runs them after it, each as a
-//! macrotask followed by a microtask checkpoint, after the due timers and before the immediates
-//! (Node's poll phase). The handles are unreferenced on the libuv loop: a watch is referenced
-//! unless unreferenced, and referenced watches keep the host alive through its own count.
-//!
-//! `spawnSync` uses a private poller with no JS callbacks (`spawn_native::run_sync`), so no
-//! timer, immediate or I/O callback of the program runs while it waits.
+//! any thread. Poll and async callbacks only note reports during the host's loop turn;
+//! [`dispatch`] runs them after it, each as a macrotask followed by a microtask checkpoint,
+//! after the due timers and before the immediates (Node's poll phase). The handles are
+//! unreferenced on the libuv loop: a watch is referenced unless unreferenced, and referenced
+//! watches keep the host alive through its own count. Child processes are libuv's
+//! (`spawn_native`), with their own exit callbacks.
 
 use core::cell::RefCell;
 use core::ffi::c_int;
@@ -25,27 +21,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use abi::Value;
 use libuv_sys2 as uv;
-use objects::list;
 use objects::{Exc, PyResult, Rt};
 
 use super::event_loop::{Loop, free_record, uv_error};
-#[cfg(windows)]
-use super::event_loop::Waker;
 use super::{host, int_value};
 use crate::VmThread;
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod exits;
-#[cfg(windows)]
-#[path = "exits_windows.rs"]
-mod exits;
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-#[path = "exits_stub.rs"]
-mod exits;
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) use self::exits::Poller;
-pub(super) use self::exits::reap;
 
 /// Event bits passed to an I/O callback.
 pub(super) const READABLE: i32 = 1;
@@ -53,11 +33,6 @@ pub(super) const WRITABLE: i32 = 2;
 /// The peer closed (end of file on a read end, a closed reader on a write end).
 pub(super) const HANGUP: i32 = 4;
 pub(super) const ERROR: i32 = 8;
-/// The token's process exited (never combined with the bits above).
-pub(super) const EXITED: i32 = 16;
-
-/// The sink token of the exit source's own event; watch tokens count from 1.
-const EXITS: u64 = 0;
 
 /// A descriptor a watch polls: a file descriptor on Unix, a socket on Windows (libuv's
 /// `uv_poll_t` supports only sockets there).
@@ -65,43 +40,6 @@ const EXITS: u64 = 0;
 pub(super) type Descriptor = std::os::fd::RawFd;
 #[cfg(windows)]
 pub(super) type Descriptor = std::os::windows::io::RawSocket;
-
-/// The process id of an exit watch: a Unix `pid_t` (which Windows libc does not define), a
-/// Windows process id.
-#[cfg(unix)]
-pub(super) type Pid = libc::pid_t;
-#[cfg(windows)]
-pub(super) type Pid = u32;
-
-/// How a child ended, with its resource usage (`wait4`).
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct ExitStatus {
-    /// The exit code, or `None` when a signal ended it.
-    pub code: Option<i32>,
-    /// The terminating signal (0 for a normal exit).
-    pub signal: i32,
-    /// `wait4`'s errno when the child could not be reaped (`ECHILD`: someone else did).
-    pub errno: i32,
-    pub rusage: [i64; 16],
-}
-
-/// The JS form of an exit: `[code | null, signal, errno, ...16 rusage numbers]`.
-pub(super) fn exit_value(rt: &mut Rt, status: &ExitStatus) -> PyResult<Value> {
-    let mut items = Vec::with_capacity(19);
-    items.push(status.code.map_or(Value::NONE, |code| int_value(i64::from(code))));
-    items.push(int_value(i64::from(status.signal)));
-    items.push(int_value(i64::from(status.errno)));
-    items.extend(status.rusage.iter().map(|&n| int_value(n)));
-    list::from_slice(rt, &items)
-}
-
-/// What an exit registration became.
-pub(super) enum ExitWatch {
-    /// The kernel reports the exit.
-    Registered,
-    /// The child already exited: report it on the next turn.
-    AlreadyExited,
-}
 
 fn merge_event(out: &mut Vec<(u64, i32)>, token: u64, bits: i32) {
     if let Some(entry) = out.iter_mut().find(|(t, _)| *t == token) {
@@ -111,8 +49,8 @@ fn merge_event(out: &mut Vec<(u64, i32)>, token: u64, bits: i32) {
     }
 }
 
-/// A JS `Error` for a kernel failure outside the errno protocol (making a poll handle, waiting
-/// on an exit queue).
+/// A JS `Error` for a libuv failure outside the errno protocol (making a poll or async
+/// handle).
 fn os_error(rt: &mut Rt, error: io::Error, syscall: &str) -> objects::Raised {
     super::throw(rt, &super::JS_ERROR_TYPE, Exc::OSError, format_args!("{syscall}: {error}"))
 }
@@ -312,8 +250,6 @@ enum Target {
     Fd { events: i32, poll: NonNull<PollWatch> },
     /// An async wake-up, through its own async handle.
     Async { signal: Arc<Signal> },
-    /// A child's exit, through the platform exit source.
-    Exit { pid: Pid },
 }
 
 struct Watch {
@@ -331,35 +267,11 @@ pub(in crate::js_runtime) struct Reactor {
     /// Referenced watches.
     refs: u32,
     sink: Rc<Sink>,
-    exits: Option<exits::Exits>,
-    #[cfg(windows)]
-    waker: Arc<Waker>,
 }
 
 impl Reactor {
-    #[cfg(not(windows))]
     fn new(event_loop: Loop) -> Self {
-        Self {
-            event_loop,
-            watches: HashMap::with_capacity(128),
-            next: EXITS + 1,
-            refs: 0,
-            sink: Rc::default(),
-            exits: None,
-        }
-    }
-
-    #[cfg(windows)]
-    fn new(event_loop: Loop, waker: Arc<Waker>) -> Self {
-        Self {
-            event_loop,
-            watches: HashMap::with_capacity(128),
-            next: EXITS + 1,
-            refs: 0,
-            sink: Rc::default(),
-            exits: None,
-            waker,
-        }
+        Self { event_loop, watches: HashMap::with_capacity(128), next: 1, refs: 0, sink: Rc::default() }
     }
 
     /// Reports every callback.
@@ -396,36 +308,12 @@ impl Reactor {
         self.refs += 1;
     }
 
-    /// The exit source, made on first use.
-    fn exits(&mut self) -> io::Result<&mut exits::Exits> {
-        if self.exits.is_none() {
-            self.exits = Some(self.make_exits()?);
-        }
-        Ok(self.exits.as_mut().expect("made above"))
-    }
-
-    fn make_exits(&self) -> io::Result<exits::Exits> {
-        #[cfg(windows)]
-        {
-            exits::Exits::new(&self.waker)
-        }
-        #[cfg(not(windows))]
-        {
-            exits::Exits::new(self.event_loop, &self.sink)
-        }
-    }
-
     fn remove(&mut self, token: u64) -> Option<Watch> {
         let watch = self.watches.remove(&token)?;
         if watch.refed {
             self.refs -= 1;
         }
         close_target(&watch.target);
-        if let Target::Exit { pid } = &watch.target
-            && let Some(exits) = self.exits.as_mut()
-        {
-            exits.remove_exit(*pid, token);
-        }
         Some(watch)
     }
 }
@@ -435,14 +323,10 @@ impl Drop for Reactor {
         for watch in self.watches.values() {
             close_target(&watch.target);
         }
-        if let Some(exits) = &self.exits {
-            exits.close();
-        }
     }
 }
 
-/// Releases the loop handle of a watch target (the owner thread only); an exit target owns
-/// none.
+/// Releases the loop handle of a watch target (the owner thread only).
 fn close_target(target: &Target) {
     match target {
         Target::Fd { poll, .. } => close_poll(*poll),
@@ -452,7 +336,6 @@ fn close_target(target: &Target) {
                 unsafe { uv::uv_close(handle.as_ptr().cast(), Some(free_record::<AsyncWatch>)) };
             }
         }
-        Target::Exit { .. } => {}
     }
 }
 
@@ -462,11 +345,7 @@ fn with_reactor<R>(vm: &mut VmThread, body: impl FnOnce(&mut Reactor) -> io::Res
     let hv = host::host_value(vm)?;
     let cell = host::reactor(&hv);
     if cell.borrow().is_none() {
-        #[cfg(windows)]
-        let reactor = Reactor::new(event_loop, host::waker(vm)?);
-        #[cfg(not(windows))]
-        let reactor = Reactor::new(event_loop);
-        *cell.borrow_mut() = Some(reactor);
+        *cell.borrow_mut() = Some(Reactor::new(event_loop));
     }
     let outcome = body(cell.borrow_mut().as_mut().expect("reactor"));
     host::barrier(&vm.rt, hv);
@@ -509,26 +388,6 @@ pub(super) fn watch_signal(vm: &mut VmThread, callback: Value) -> PyResult<(u64,
     })?;
     host::attach_running(vm)?;
     Ok((token, signal))
-}
-
-/// Watches the exit of child `pid`; `callback(status)` runs once ([`exit_value`]) after the
-/// child is reaped.
-///
-/// # Errors
-/// As [`watch_fd`].
-pub(super) fn watch_exit(vm: &mut VmThread, pid: Pid, callback: Value) -> PyResult<u64> {
-    let frame = host::async_frame(vm);
-    let token = with_reactor(vm, |reactor| {
-        let token = reactor.token();
-        match reactor.exits()?.add_exit(pid, token)? {
-            ExitWatch::Registered => {}
-            ExitWatch::AlreadyExited => reactor.sink.push(token, EXITED),
-        }
-        reactor.insert(token, Target::Exit { pid }, callback, frame);
-        Ok(token)
-    })?;
-    host::attach_running(vm)?;
-    Ok(token)
 }
 
 /// Changes the events of an fd watch.
@@ -584,110 +443,50 @@ pub(super) fn unwatch(vm: &mut VmThread, token: u64) -> PyResult<()> {
 enum Report {
     Io(i32),
     Signal,
-    Exit(ExitStatus),
 }
 
 /// Runs the callbacks of the reports noted so far (never waits): the descriptors and async
-/// raises the last loop turn found, and the children the exit source reports. True when any ran.
+/// raises the last loop turn found. True when any ran.
 ///
 /// # Errors
 /// Uncatchable exceptions of the callbacks.
 pub(in crate::js_runtime) fn dispatch(vm: &mut VmThread, hv: Value) -> PyResult<bool> {
-    let cell = host::reactor(&hv);
-    let (polled, events) = {
-        let mut borrow = cell.borrow_mut();
-        let Some(reactor) = borrow.as_mut() else { return Ok(false) };
-        let mut events = reactor.sink.take();
-        let mut polled = Ok(());
-        if let Some(exits) = &reactor.exits
-            && (exits.pending() || events.iter().any(|&(token, _)| token == EXITS))
-        {
-            events.retain(|&(token, _)| token != EXITS);
-            polled = exits.collect(&mut events);
-        }
-        (polled, events)
+    let events = match host::reactor(&hv).borrow().as_ref() {
+        Some(reactor) => reactor.sink.take(),
+        None => return Ok(false),
     };
-    match polled {
-        Err(error) if error.kind() != io::ErrorKind::Interrupted => {
-            Err(os_error(&mut vm.rt, error, "kevent"))
-        }
-        _ => dispatch_events(vm, hv, &events),
-    }
-}
-
-/// What one ready token asks for.
-enum Step {
-    Io(i32),
-    Signal,
-    Exit(Pid),
-}
-
-fn dispatch_events(vm: &mut VmThread, hv: Value, events: &[(u64, i32)]) -> PyResult<bool> {
     let cell = host::reactor(&hv);
     let mut ran = false;
-    for &(token, bits) in events {
+    for (token, bits) in events {
         if host::exit_requested(vm) {
             break;
         }
-        let (callback, frame, step) = {
+        let (callback, frame, report) = {
             let borrow = cell.borrow();
-            let reactor = borrow.as_ref().expect("reactor");
-            let Some(watch) = reactor.watches.get(&token) else { continue };
-            let step = match &watch.target {
+            let Some(watch) = borrow.as_ref().and_then(|reactor| reactor.watches.get(&token)) else { continue };
+            let report = match &watch.target {
                 Target::Fd { events, .. } => {
                     let wanted = bits & (events | HANGUP | ERROR);
-                    if wanted == 0 || bits & EXITED != 0 {
+                    if wanted == 0 {
                         continue;
                     }
-                    Step::Io(wanted)
+                    Report::Io(wanted)
                 }
-                Target::Async { .. } => Step::Signal,
-                Target::Exit { pid } => Step::Exit(*pid),
+                Target::Async { .. } => Report::Signal,
             };
-            (watch.callback, watch.frame, step)
-        };
-        let report = match step {
-            Step::Io(bits) => Report::Io(bits),
-            Step::Signal => Report::Signal,
-            Step::Exit(pid) => {
-                let mut borrow = cell.borrow_mut();
-                let reactor = borrow.as_mut().expect("reactor");
-                match exits_reap(reactor, pid, token) {
-                    Some(status) => Report::Exit(status),
-                    None => continue,
-                }
-            }
+            (watch.callback, watch.frame, report)
         };
         ran = true;
         abi::rooted(vm, 3, |vm, roots| {
             roots.set(0, callback);
             roots.set(2, frame);
-            let argument = match &report {
-                Report::Io(bits) => int_value(i64::from(*bits)),
+            let argument = match report {
+                Report::Io(bits) => int_value(i64::from(bits)),
                 Report::Signal => Value::UNDEFINED,
-                Report::Exit(status) => exit_value(&mut vm.rt, status)?,
             };
             roots.set(1, argument);
             host::run_io_callback(vm, hv, frame, callback, argument)
         })?;
     }
     Ok(ran)
-}
-
-/// Reaps an exited child and drops its watch, or re-arms the source when the exit won the
-/// race with the reaper. `None` when there is nothing to run yet.
-fn exits_reap(reactor: &mut Reactor, pid: Pid, token: u64) -> Option<ExitStatus> {
-    match exits::reap(pid, false) {
-        Some(status) => {
-            reactor.remove(token);
-            Some(status)
-        }
-        None => {
-            let rearmed = reactor.exits.as_mut().map(|exits| exits.rearm_exit(pid, token));
-            if let Some(Ok(ExitWatch::AlreadyExited)) = rearmed {
-                reactor.sink.push(token, EXITED);
-            }
-            None
-        }
-    }
 }

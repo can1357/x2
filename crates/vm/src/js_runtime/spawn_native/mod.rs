@@ -76,6 +76,24 @@ pub(super) fn bytes_arg(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
     buffers::with_source(rt, value, |_, bytes| Ok(bytes.to_vec()))
 }
 
+/// How a child ended: its exit code, or the signal that ended it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ExitStatus {
+    /// The exit code, `None` when a signal ended it.
+    pub code: Option<i32>,
+    /// The terminating signal (0 for a normal exit).
+    pub signal: i32,
+}
+
+/// The JS form of an exit: `[code | null, signal, errno, ...16 rusage numbers]`. libuv reports
+/// neither a reaping error nor resource usage, so those are 0.
+pub(super) fn exit_value(rt: &mut Rt, status: ExitStatus) -> PyResult<Value> {
+    let mut items = [int_value(0); 19];
+    items[0] = status.code.map_or(Value::NONE, |code| int_value(i64::from(code)));
+    items[1] = int_value(i64::from(status.signal));
+    list::from_slice(rt, &items)
+}
+
 fn pair(rt: &mut Rt, a: i64, b: i64) -> PyResult<Value> {
     list::from_slice(rt, &[int_value(a), int_value(b)])
 }

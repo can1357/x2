@@ -949,8 +949,8 @@ pub(in crate::js_runtime) fn dispatch(vm: &mut VmThread, hv: Value) -> PyResult<
                 let result = abi::rooted(vm, 3, |vm, roots| {
                     roots.set(0, callback);
                     roots.set(2, frame);
-                    let status = super::super::reactor::ExitStatus { code, signal, errno: 0, rusage: [0; 16] };
-                    let argument = super::super::reactor::exit_value(&mut vm.rt, &status)?;
+                    let status = super::ExitStatus { code, signal };
+                    let argument = super::exit_value(&mut vm.rt, status)?;
                     roots.set(1, argument);
                     host::run_io_callback(vm, hv, frame, callback, argument)
                 });

@@ -26,7 +26,7 @@ struct SyncState {
     /// The child's pid (0 before it started).
     pid: i32,
     /// Set once the child exited.
-    status: Option<super::super::reactor::ExitStatus>,
+    status: Option<super::ExitStatus>,
     timed_out: bool,
     /// 1 when stdout, 2 when stderr went past `maxBuffer`.
     over: u8,
@@ -75,7 +75,7 @@ struct SyncWrite {
 /// What one run collected.
 struct SyncOut {
     pid: i32,
-    status: Option<super::super::reactor::ExitStatus>,
+    status: Option<super::ExitStatus>,
     collected: [Vec<u8>; 2],
     timed_out: bool,
     over: u8,
@@ -123,7 +123,7 @@ unsafe extern "C" fn on_exit(handle: *mut uv::uv_process_t, exit_status: i64, te
     // SAFETY: the state outlives every callback of the run.
     unsafe {
         let code = (term_signal == 0).then_some(exit_status as i32);
-        (*state).status = Some(super::super::reactor::ExitStatus { code, signal: term_signal, errno: 0, rusage: [0; 16] });
+        (*state).status = Some(super::ExitStatus { code, signal: term_signal });
         uv::uv_close(handle.cast(), None);
         stop_timer(state);
         if (*state).bounded {
@@ -164,9 +164,11 @@ unsafe extern "C" fn on_read(stream: *mut uv::uv_stream_t, nread: isize, buf: *c
     }
     // SAFETY: as above.
     unsafe { super::process::free_buffer(base, len) };
+    // A zero `nread` is libuv's "nothing read yet" (EAGAIN); only end of file or an error ends
+    // the pipe.
     // SAFETY: an exclusive access to the run's read records; a pipe closed by `stop_reads` is
     // already null here, so it is not closed twice.
-    if nread <= 0 && slot != usize::MAX && unsafe { !(*state).reads[slot - 1].is_null() } {
+    if nread < 0 && slot != usize::MAX && unsafe { !(*state).reads[slot - 1].is_null() } {
         // SAFETY: a live read record of the owner thread.
         unsafe {
             uv::uv_read_stop(stream);
@@ -229,7 +231,7 @@ pub(super) fn run_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value>
     match run_loop(&plan, stdin_bytes, i64::from(timeout), max_buffer, kill_signal) {
         Ok(out) => {
             let status = out.status.unwrap_or_default();
-            let status_value = super::super::reactor::exit_value(&mut vm.rt, &status)?;
+            let status_value = super::exit_value(&mut vm.rt, status)?;
             let stdout_piped = matches!(plan.slots.get(1), Some(Slot::Pipe));
             let stderr_piped = matches!(plan.slots.get(2), Some(Slot::Pipe));
             abi::rooted(vm, 1, |vm, roots| {
