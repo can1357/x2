@@ -15,7 +15,7 @@ use objects::{BuiltinType, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, Typ
 
 use super::array_props;
 use super::callback::{Callback, JsOrder};
-use super::native_entry::{V1, V2, V3, callback_sig, value_entry};
+use super::native_entry::{V1, V2, V3, callback_sig, value_entry, value_sig};
 use super::symbols::Matcher;
 use super::regexp::{regexp_match, regexp_replace, regexp_search, regexp_split, is_regexp};
 use super::ops_helpers::{
@@ -232,21 +232,6 @@ fn append_indexed_range(rt: &mut Rt, out: Gc<List>, items: Gc<List>, start: usiz
     })
 }
 
-/// Snapshot indexed Get results into GC-visible argument storage.
-pub fn list_snapshot(rt: &mut Rt, items: Gc<List>) -> PyResult<Gc<Tuple>> {
-    let len = list::len(items);
-    let values = tuple::new_uninitialized(rt, len)?;
-    abi::rooted(rt, 1, |rt, roots| {
-        roots.set(0, values.value(rt));
-        for index in 0..len {
-            let value = get_item(rt, items, index)?;
-            // SAFETY: each slot of this private tuple is initialized once, in bounds.
-            unsafe { tuple::set_initial_item(rt, values, index, value) };
-        }
-        Ok(values)
-    })
-}
-
 /// Calls `callback(value, index, array)`.
 fn visit(rt: &mut Rt, callback: &Callback, value: Value, index: usize, array: Value) -> PyResult<Value> {
     callback.call(rt, &[value, index_value(index), array])
@@ -285,8 +270,8 @@ pub(super) static ARRAY_METHODS: &[MethodDef] = &js_receivers([
     method("lastIndexOf", array_last_index_of),
     method("includes", array_includes),
     method("reverse", array_reverse).with_js_length(0),
-    method("sort", array_sort),
-    method("toSorted", array_to_sorted),
+    method("sort", array_sort).with_sig(&SORT_SIG),
+    method("toSorted", array_to_sorted).with_sig(&TO_SORTED_SIG),
     method("toReversed", array_to_reversed).with_js_length(0),
     method("toSpliced", array_to_spliced).with_js_length(2),
     method("with", array_with).with_js_length(2),
@@ -756,6 +741,19 @@ fn array_reverse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(args[0])
 }
 
+/// A receiver and one argument, returning a value. Comparators, conversions and cold
+/// default-collator initialization can call JS, so both tiers publish the caller.
+const fn comparison_sig(entry: *const ()) -> objects::NativeSig {
+    let mut sig = value_sig(entry, V2);
+    sig.effects = sig.effects.union(objects::SigEffects::CALLBACKS);
+    sig
+}
+
+value_entry!(sort_typed, array_sort, this, comparator);
+value_entry!(to_sorted_typed, array_to_sorted, this, comparator);
+static SORT_SIG: objects::NativeSig = comparison_sig(sort_typed as *const ());
+static TO_SORTED_SIG: objects::NativeSig = comparison_sig(to_sorted_typed as *const ());
+
 fn array_sort(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     sort_array(rt, args, false)
 }
@@ -779,12 +777,19 @@ fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
     }
     let items = this_array!(rt, args, if copy { "toSorted" } else { "sort" });
     let captured_len = list::len(items);
-    let values = list::with_capacity(rt, captured_len)?;
-    abi::rooted(rt, 3, |rt, roots| {
+    let sparse = list::has_holes(items) || list::is_js_locked(items);
+    // SAFETY: no code runs or writes the input during this scan. A dense, defined array
+    // needs only one bulk copy to isolate it from mutations by the comparator.
+    let dense = !sparse && !unsafe { list::items_slice(&items) }.contains(&Value::UNDEFINED);
+    let values = if dense {
+        Gc::<List>::exact(list::copy_range(rt, items, 0, captured_len)?).expect("new exact list")
+    } else {
+        list::with_capacity(rt, captured_len)?
+    };
+    abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, values.value(rt));
-        let sparse = list::has_holes(items) || list::is_js_locked(items);
         let mut undefined = 0;
-        for index in 0..captured_len {
+        for index in 0..if dense { 0 } else { captured_len } {
             let value = if sparse {
                 match indexed_item(rt, items, index)? {
                     Some(value) => value,
@@ -820,10 +825,12 @@ fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
             }
         }
         if copy {
-            let target = list::with_capacity(rt, captured_len)?;
-            roots.set(2, target.value(rt));
-            write_sorted(rt, target, values, undefined, captured_len)?;
-            Ok(roots[2])
+            // `toSorted` read every hole as undefined. Its private list already holds all
+            // the other elements, in order; it can itself become the returned array.
+            for _ in 0..undefined {
+                list::append(rt, values, Value::UNDEFINED)?;
+            }
+            Ok(roots[0])
         } else {
             write_sorted(rt, items, values, undefined, captured_len)?;
             Ok(args[0])
@@ -842,9 +849,10 @@ fn write_sorted(rt: &mut Rt, items: Gc<List>, values: Gc<List>, undefined: usize
         sorted.resize(captured_len.max(count), None);
         return array_props::locked_write(rt, items, 0, &sorted);
     }
-    for index in 0..len {
-        set_index(rt, items, index, item(values, index))?;
-    }
+    // SAFETY: the sort buffer is private, distinct from `items`, rooted by sort_array and
+    // no guest code runs while replacing the prefix. Keep anything appended by a comparator.
+    let sorted = unsafe { list::items_slice(&values) };
+    list::replace_range_from_slice(rt, items, 0, len.min(list::len(items)), sorted)?;
     for index in len..count {
         set_index(rt, items, index, Value::UNDEFINED)?;
     }
@@ -1325,7 +1333,7 @@ pub(super) static STRING_METHODS: &[MethodDef] = &js_receivers([
     method("match", string_match).with_sig(&STRING_MATCH_SIG),
     method("matchAll", string_match_all),
     method("search", string_search).with_sig(&STRING_SEARCH_SIG),
-    method("localeCompare", string_locale_compare),
+    method("localeCompare", string_locale_compare).with_sig(&LOCALE_COMPARE_SIG),
     method("normalize", string_normalize).with_js_length(0),
     method("toString", string_value_of).with_js_length(0),
     method("valueOf", string_value_of).with_js_length(0),
@@ -2118,11 +2126,18 @@ fn string_normalize(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     string::from_code_points(rt, &out)
 }
 
+value_entry!(locale_compare_typed, string_locale_compare, this, that);
+static LOCALE_COMPARE_SIG: objects::NativeSig = comparison_sig(locale_compare_typed as *const ());
+
 /// `String.prototype.localeCompare(that, locales, options)` (JSC's
 /// `stringProtoFuncLocaleCompare`): `ToString` of the receiver and of `that`, then the
 /// collator comparison, which reads `locales` and `options` only after both conversions.
 fn string_locale_compare(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let this = args[0];
+    let that = arg(args, 1);
+    if this.is_str() && that.is_str() {
+        return super::intl::locale_compare(rt, this, that, arg(args, 2), arg(args, 3));
+    }
     if this.is_none() || this.is_undefined() {
         return Err(type_error(rt, "String.prototype.localeCompare requires that |this| not be null or undefined"));
     }

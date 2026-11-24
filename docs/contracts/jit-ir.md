@@ -1748,6 +1748,12 @@ no row is ever changed or removed, so ids stay valid across trace flushes for th
 more registers than the C ABI has (arm64 8 + 8, x86-64 6 + 8; the thread counts) or that
 declares `THROWS` without a `Value` result gets no row; its calls keep the generic paths.
 `--jit-dump=ir` writes these calls as `call:131:atan2` (§8); the asm listing names every call.
+`Array.prototype.sort(compare)`, `toSorted(compare)` and `String.prototype.localeCompare(that)`
+have `Value,Value → Value` entries. All can enter JS (comparators, coercions and cold
+default-collator initialization), so they carry `CALLBACKS | THROWS`. Primitive
+strings and a warm default collator take no guest calls. Explicit locales or options use
+the full boxed entry; the same collation kernel backs `Intl.Collator.prototype.compare`.
+Native-to-guest calls and their return protocol: [baseline-tier.md §8.2](../design/baseline-tier.md#82-returns).
 Runtime natives declare sigs too: a JS async generator's argumentless `next()`, `return()`
 and `throw()` are `Value → Value` entries with `CALLBACKS | THROWS` (serving the request
 resumes the generator's body), so a trace calls them directly after the receiver's type

@@ -196,21 +196,25 @@ fn string_arg(rt: &mut Rt, value: Value) -> PyResult<Gc<Str>> {
 /// # Errors
 /// Whatever constructing the collator throws.
 pub(crate) fn locale_compare(rt: &mut Rt, text: Value, that: Value, locales: Value, options: Value) -> PyResult<Value> {
+    let default = locales.is_undefined() && options.is_undefined();
+    if default {
+        let cached = state_rt(rt, &DEFAULT_COLLATOR);
+        if !cached.is_unbound() {
+            // No allocation or guest call on this path. The arguments and the collator
+            // need no scratch roots; the VM state itself owns the collator.
+            let collator = payload::<Collator>(rt, &cached)?;
+            let x = string_arg(rt, text)?;
+            let y = string_arg(rt, that)?;
+            return Ok(int_value(i64::from(compare_strings(collator, x, y))));
+        }
+    }
     abi::rooted(rt, 3, |rt, roots| {
         roots.set(0, text);
         roots.set(1, that);
-        let collator = if locales.is_undefined() && options.is_undefined() {
-            let cached = state_rt(rt, &DEFAULT_COLLATOR);
-            if cached.is_unbound() {
-                let created = super::call_export(rt, "internal:intl/collator", "localeCompareCollator", &[Value::UNDEFINED, Value::UNDEFINED])?;
-                vm_of(rt).set_state(&DEFAULT_COLLATOR, created);
-                created
-            } else {
-                cached
-            }
-        } else {
-            super::call_export(rt, "internal:intl/collator", "localeCompareCollator", &[locales, options])?
-        };
+        let collator = super::call_export(rt, "internal:intl/collator", "localeCompareCollator", &[locales, options])?;
+        if default {
+            vm_of(rt).set_state(&DEFAULT_COLLATOR, collator);
+        }
         roots.set(2, collator);
         let (text, that, collator) = (roots[0], roots[1], roots[2]);
         let collator = payload::<Collator>(rt, &collator)?;
@@ -229,7 +233,7 @@ enum Units<'a> {
     /// A width-1 string's units.
     Narrow(&'a [u8]),
     /// Any other string as UTF-16.
-    Wide(Vec<u16>),
+    Wide(std::borrow::Cow<'a, [u16]>),
 }
 
 impl<'a> Units<'a> {
@@ -237,13 +241,23 @@ impl<'a> Units<'a> {
     fn of(text: &'a Gc<Str>) -> Self {
         match string::narrow_units(text) {
             Some(units) => Self::Narrow(units),
-            None => Self::Wide(utf16_units(*text)),
+            None => Self::Wide(match string::ucs2_units(text) {
+                Some(units) => std::borrow::Cow::Borrowed(units),
+                None => std::borrow::Cow::Owned(utf16_units(*text)),
+            }),
         }
     }
 
     /// The units as UTF-16 (for `ucol_strcoll`).
-    fn utf16(&self) -> std::borrow::Cow<'_, [u16]> {
+    fn utf16<'s>(&'s self, short: &'s mut [u16; 64]) -> std::borrow::Cow<'s, [u16]> {
         match self {
+            Self::Narrow(units) if units.len() <= short.len() => {
+                let widened = &mut short[..units.len()];
+                for (dst, src) in widened.iter_mut().zip(*units) {
+                    *dst = u16::from(*src);
+                }
+                std::borrow::Cow::Borrowed(widened)
+            }
             Self::Narrow(units) => std::borrow::Cow::Owned(units.iter().map(|&unit| u16::from(unit)).collect()),
             Self::Wide(units) => std::borrow::Cow::Borrowed(units),
         }
@@ -254,11 +268,27 @@ impl<'a> Units<'a> {
 /// and it decides, else `ucol_strcoll`. (JSC's `ucol_strcollUTF8` for ASCII-only Latin-1
 /// strings orders exactly as `ucol_strcoll` does on the same text.)
 pub(super) fn compare_strings(collator: &Collator, x: Gc<Str>, y: Gc<Str>) -> i32 {
+    if x.as_ptr() == y.as_ptr() {
+        return icu::UCOL_EQUAL;
+    }
+    if collator.ascii_ducet
+        && let (Some(a), Some(b)) = (string::narrow_units(&x), string::narrow_units(&y))
+        && let Some(order) = compare_ascii_with_ducet(a, b)
+    {
+        return order;
+    }
+    compare_other(collator, x, y)
+}
+
+/// Non-ASCII, wider strings or tailored collators. Keep their conversion buffers out
+/// of the common entry's stack frame.
+#[inline(never)]
+fn compare_other(collator: &Collator, x: Gc<Str>, y: Gc<Str>) -> i32 {
     let x_units = Units::of(&x);
     let y_units = Units::of(&y);
     if collator.ascii_ducet {
         let fast = match (&x_units, &y_units) {
-            (Units::Narrow(a), Units::Narrow(b)) => compare_ascii_with_ducet(a, b),
+            (Units::Narrow(_), Units::Narrow(_)) => None, // already tried above
             (Units::Narrow(a), Units::Wide(b)) => compare_ascii_with_ducet(a, b),
             (Units::Wide(a), Units::Narrow(b)) => compare_ascii_with_ducet(a, b),
             (Units::Wide(a), Units::Wide(b)) => compare_ascii_with_ducet(a, b),
@@ -267,8 +297,9 @@ pub(super) fn compare_strings(collator: &Collator, x: Gc<Str>, y: Gc<Str>) -> i3
             return order;
         }
     }
-    let a = x_units.utf16();
-    let b = y_units.utf16();
+    let (mut short_a, mut short_b) = ([0; 64], [0; 64]);
+    let a = x_units.utf16(&mut short_a);
+    let b = y_units.utf16(&mut short_b);
     // SAFETY: a live collator; both buffers outlive the call and hold the given lengths.
     unsafe { icu::ucol_strcoll(collator.collator.get(), a.as_ptr(), utf16_length(&a), b.as_ptr(), utf16_length(&b)) }
 }
@@ -330,6 +361,26 @@ fn level1_weight(unit: u32) -> u8 {
     if unit < 128 { DUCET_LEVEL1_WEIGHTS[unit as usize] } else { 0 }
 }
 
+/// Latin-1 letters canonically equivalent to an ASCII letter plus a secondary accent.
+///
+/// Their root primary weight is the base letter's. Only use *distinct* primaries to
+/// decide: equal primaries still need the secondary level, expansions and context in ICU.
+const fn latin1_primary(unit: u32) -> u8 {
+    let base = match unit {
+        0..=127 => return DUCET_LEVEL1_WEIGHTS[unit as usize],
+        0xc0..=0xc5 | 0xe0..=0xe5 => b'a',
+        0xc7 | 0xe7 => b'c',
+        0xc8..=0xcb | 0xe8..=0xeb => b'e',
+        0xcc..=0xcf | 0xec..=0xef => b'i',
+        0xd1 | 0xf1 => b'n',
+        0xd2..=0xd6 | 0xf2..=0xf6 => b'o',
+        0xd9..=0xdc | 0xf9..=0xfc => b'u',
+        0xdd | 0xfd | 0xff => b'y',
+        _ => return 0,
+    };
+    DUCET_LEVEL1_WEIGHTS[base as usize]
+}
+
 /// `followedByNonLatinCharacter`: the unit after `index` exists and is outside Latin-1, so
 /// it might combine with the unit at `index` (always false for Latin-1 strings).
 fn followed_by_non_latin<T: Unit>(units: &[T], index: usize) -> bool {
@@ -339,17 +390,31 @@ fn followed_by_non_latin<T: Unit>(units: &[T], index: usize) -> bool {
 /// `compareASCIIWithUCADUCET`: the order of two strings when their ASCII prefix decides it
 /// under the UCA DUCET, else `None`.
 fn compare_ascii_with_ducet<A: Unit, B: Unit>(x: &[A], y: &[B]) -> Option<i32> {
-    if x.len() == y.len() && x.iter().zip(y).all(|(a, b)| a.get() == b.get()) {
-        return Some(icu::UCOL_EQUAL);
-    }
+    let mut tertiary = icu::UCOL_EQUAL;
     let common = x.len().min(y.len());
     for position in 0..common {
         let left = level1_weight(x[position].get());
         let right = level1_weight(y[position].get());
         if left == 0 || right == 0 {
+            // A following unit of a wider string could combine with this one. Narrow
+            // strings have no combining accents, so a distinct Latin-1 primary decides.
+            if size_of::<A>() == 1 && size_of::<B>() == 1 {
+                let left = latin1_primary(x[position].get());
+                let right = latin1_primary(y[position].get());
+                if left != 0 && right != 0 && left != right {
+                    return Some(if left > right { icu::UCOL_GREATER } else { icu::UCOL_LESS });
+                }
+            }
             return None;
         }
         if left == right {
+            if tertiary == icu::UCOL_EQUAL && x[position].get() != y[position].get() {
+                tertiary = if ducet_level3_weight(x[position].get()) > ducet_level3_weight(y[position].get()) {
+                    icu::UCOL_GREATER
+                } else {
+                    icu::UCOL_LESS
+                };
+            }
             continue;
         }
         if followed_by_non_latin(x, position) || followed_by_non_latin(y, position) {
@@ -358,18 +423,55 @@ fn compare_ascii_with_ducet<A: Unit, B: Unit>(x: &[A], y: &[B]) -> Option<i32> {
         return Some(if left > right { icu::UCOL_GREATER } else { icu::UCOL_LESS });
     }
     if x.len() == y.len() {
-        // `compareASCIIWithUCADUCETLevel3`: same primaries, so only Latin case differs.
-        for (a, b) in x.iter().zip(y) {
-            let left = ducet_level3_weight(a.get());
-            let right = ducet_level3_weight(b.get());
-            if left != right {
-                return Some(if left > right { icu::UCOL_GREATER } else { icu::UCOL_LESS });
-            }
-        }
-        return Some(icu::UCOL_EQUAL);
+        // Equal primaries. Their first tertiary difference was saved as we read them.
+        return Some(tertiary);
     }
     if x.len() > y.len() {
         return (level1_weight(x[y.len()].get()) != 0).then_some(icu::UCOL_GREATER);
     }
     (level1_weight(y[x.len()].get()) != 0).then_some(icu::UCOL_LESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_fast_path_agrees_with_root_icu() {
+        let mut status = icu::U_ZERO_ERROR;
+        // SAFETY: root is a valid NUL-terminated locale; this test owns the handle.
+        let raw = unsafe { icu::ucol_open(c"root".as_ptr(), &raw mut status) };
+        assert!(!icu::failure(status) && !raw.is_null());
+        // SAFETY: a fresh ICU handle, closed on drop.
+        let collator = unsafe { icu::Owned::new(raw, icu::ucol_close) };
+        let mut ascii = vec![Vec::new()];
+        let mut state = 1_u32;
+        while ascii.len() < 2000 {
+            let len = ascii.len() % 13 + 1;
+            let word: Vec<_> = (0..len).map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                b' ' + ((state >> 8) % 95) as u8
+            }).collect();
+            // Include prefix and equal-primary pairs, not just first-character decisions.
+            ascii.push(word.to_ascii_lowercase());
+            if ascii.len() < 2000 { ascii.push(word.to_ascii_uppercase()); }
+            if ascii.len() < 2000 { ascii.push(word[..len - 1].to_vec()); }
+        }
+        let latin: Vec<_> = (0..=255).flat_map(|unit| [vec![unit], vec![b'a', unit, b'B']]).collect();
+        for (sample, printable) in [(ascii, true), (latin, false)] {
+            let wide: Vec<Vec<u16>> = sample.iter().map(|s| s.iter().copied().map(u16::from).collect()).collect();
+            for (i, x) in sample.iter().enumerate() {
+                for (j, y) in sample.iter().enumerate() {
+                    let fast = compare_ascii_with_ducet(x.as_slice(), y.as_slice());
+                    if !printable && fast.is_none() { continue; }
+                    // SAFETY: the live handle and both UTF-16 buffers cover the given lengths.
+                    let expected = unsafe {
+                        icu::ucol_strcoll(collator.get(), wide[i].as_ptr(), wide[i].len() as i32,
+                            wide[j].as_ptr(), wide[j].len() as i32)
+                    };
+                    assert_eq!(fast, Some(expected), "{x:?} vs {y:?}");
+                }
+            }
+        }
+    }
 }

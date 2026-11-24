@@ -27,7 +27,7 @@ use table::{Key, Table};
 
 use super::ops_helpers::{get_elem, lookup_array_index};
 use super::{
-    JS_MAP_TYPE, JS_SET_TYPE, call_this, int_value, is_callable, is_js_instance, name, new_str,
+    JS_MAP_TYPE, JS_SET_TYPE, int_value, is_callable, is_js_instance, name, new_str,
     registered, type_error, type_rt,
 };
 use crate::registry::TypeKey;
@@ -388,9 +388,10 @@ fn for_each(
         return Err(type_error(rt, not_callable));
     }
     let target = storage(rt, this)?;
+    let callback = super::callback::Callback::new(callback, this_arg);
     let mut cursor = Cursor::default();
     while let Some((key, value)) = table::of(&target).next(rt, target, &mut cursor) {
-        call_this(rt, callback, this_arg, &[value, key, this])?;
+        callback.call(rt, &[value, key, this])?;
     }
     Ok(Value::UNDEFINED)
 }

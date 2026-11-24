@@ -2276,8 +2276,8 @@ impl Compiler<'_, '_> {
         self.asm.bind(done);
     }
 
-    /// `RETURN`/`RETURN_NONE` from a `PY` frame without a frame object; other frames take the
-    /// generic step.
+    /// Return to guest code (`PY`), the C caller (`ENTRY`), or a supported continuation,
+    /// without materializing a frame. Other returns take the generic step.
     fn ret(&mut self, pc: usize, len: usize, source: Option<usize>) -> bool {
         let slow = self.slow(pc, len);
         match source {
@@ -2314,6 +2314,17 @@ impl Compiler<'_, '_> {
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(cont);
         self.asm.put(a::logical_imm(Logic::And, X, X12, X9, 3));
+        let continuation = self.asm.label();
+        self.asm.put(a::cmp_imm(X, X12, abi::FrameKind::Entry as u32, false));
+        self.asm.b_cond(Cond::Ne, continuation);
+        // Returning to the native driver: no guest caller destination or tier transfer.
+        self.asm.ldr(X10, BASE, INFO);
+        self.asm.tbz(true, X10, INFO_FRAME_OBJECT_BIT, slow);
+        self.asm.mem(IntMem::LdrW, X13, TH, TH_DEPTH);
+        self.asm.put(a::add_imm(AddSub::Sub, W, X13, X13, 1, false));
+        self.asm.mem(IntMem::StrW, X13, TH, TH_DEPTH);
+        self.asm.b(Target::Label(self.to_word));
+        self.asm.bind(continuation);
         self.asm.put(a::cmp_imm(X, X12, 3, false));
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.ldr(X10, BASE, INFO);

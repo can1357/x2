@@ -953,8 +953,12 @@ pub unsafe fn return_from(st: &mut St, o: impl Operands, value: Value) -> Ctl {
             FrameInfo::from_value(header(st.base, INFO_SLOT)),
         )
     };
+    // SAFETY: `st.th` is the running thread.
+    if let Some(word) = native_return(unsafe { &mut *st.th }, ret, info, value) {
+        return Ctl::Exit(word);
+    }
     if ret.kind() != FrameKind::Py {
-        // The other frame kinds return out of line, in the generic variant (D8).
+        // Resumptions and materialized frames return through the generic variant (D8).
         generic!(st, o);
         let release = match ret.kind() {
             FrameKind::Entry => info.flags() & INFO_FRAME_OBJECT != 0,
@@ -987,6 +991,17 @@ pub unsafe fn return_from(st: &mut St, o: impl Operands, value: Value) -> Ctl {
     // SAFETY: caller contract.
     unsafe { return_py(st, ret, value) };
     Ctl::Next
+}
+
+/// An unmaterialized ENTRY returns a boxed word to the driver, not to another guest
+/// frame. No publication is necessary: `run_nested` restores the caller's boundary.
+#[inline(always)]
+pub(crate) fn native_return(th: &mut Thread, ret: FrameRet, info: FrameInfo, value: Value) -> Option<u64> {
+    if ret.kind() != FrameKind::Entry || info.flags() & INFO_FRAME_OBJECT != 0 {
+        return None;
+    }
+    pop_depth(th);
+    Some(value.to_bits())
 }
 
 /// The `PY` case of [`return_from`]; also uncounts the frame.
@@ -1203,6 +1218,7 @@ impl EntryFrame {
     ///
     /// # Safety
     /// The same caller and callee frame layouts are still live in `vm`.
+    #[inline]
     pub(crate) unsafe fn activate(&self, vm: &mut VmThread) -> PyResult<*mut Value> {
         vm.check_native_nesting()?;
         let th = &mut vm.rt.th;

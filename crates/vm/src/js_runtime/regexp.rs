@@ -34,7 +34,7 @@ use regex::input::Input;
 use super::ops_helpers::{get_prop, js_to_number, set_prop};
 use super::properties::{self, Attributes, Property};
 use super::{
-    JS_REGEXP_TYPE, arg, call_this, from_utf16, int_value, is_callable, is_js_instance, js_to_string, name,
+    JS_REGEXP_TYPE, arg, from_utf16, int_value, is_callable, is_js_instance, js_to_string, name,
     new_str, registered, borrowed_rust_text, syntax_error, type_error, type_rt, utf16_units,
 };
 use crate::registry::{StateKey, TypeKey};
@@ -1355,7 +1355,7 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
     if all && !flags.global {
         return Err(type_error(rt, "replaceAll must be called with a global RegExp"));
     }
-    rooted(rt, 5, |rt, roots| {
+    rooted(rt, 4, |rt, roots| {
         roots.set(0, re);
         roots.set(1, subject);
         roots.set(2, replacement);
@@ -1398,6 +1398,7 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
             } else {
                 builtin_exec(rt, re, &program, flags, units)?.into_iter().collect()
             };
+            let callback = functional.then(|| super::callback::Callback::new(replacement, Value::UNDEFINED));
             let mut out = Vec::with_capacity(units.len());
             let mut next = 0;
             for found in &results {
@@ -1405,20 +1406,18 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                 let groups = groups_object(rt, &program, units, found)?;
                 roots.set(3, groups);
                 if position >= next { append_input(&mut out, units, next, position); }
-                if functional {
-                    let call_args = list::with_capacity(rt, program.captures + 4)?;
-                    roots.set(4, call_args.value(rt));
-                    for group in 0..=program.captures {
-                        let value = substring(rt, units, found.group(group))?;
-                        list::append(rt, call_args, value)?;
-                    }
-                    list::append(rt, call_args, int_value(i64::try_from(position).unwrap_or(i64::MAX)))?;
-                    list::append(rt, call_args, subject)?;
-                    if !roots[3].is_undefined() {
-                        list::append(rt, call_args, roots[3])?;
-                    }
-                    let snapshot = super::protos::list_snapshot(rt, call_args)?;
-                    let result = call_this(rt, roots[2], Value::UNDEFINED, objects::tuple::as_slice(&snapshot))?;
+                if let Some(callback) = &callback {
+                    let groups = roots[3];
+                    let count = program.captures + 3 + usize::from(!groups.is_undefined());
+                    let result = abi::try_rooted(rt, count, |rt, args| {
+                        for group in 0..=program.captures {
+                            args.set(group, substring(rt, units, found.group(group))?);
+                        }
+                        args.set(program.captures + 1, int_value(i64::try_from(position).unwrap_or(i64::MAX)));
+                        args.set(program.captures + 2, subject);
+                        if !groups.is_undefined() { args.set(program.captures + 3, groups); }
+                        callback.call(rt, args)
+                    }).map_err(|_| rt.raise(objects::Exc::MemoryError, objects::ErrArg::Empty))??;
                     if position >= next { out.extend(units_of(rt, result)?); }
                 } else if position >= next {
                     substitution(rt, &mut out, &template, units, found, program.captures, roots[3])?;

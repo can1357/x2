@@ -180,8 +180,8 @@ class CollatorImpl {
 const compareFunction = {
 	compare(this: unknown, x: unknown, y: unknown): number {
 		if (!CollatorImpl.is(this)) throw new TypeError("Intl.Collator.prototype.compare called on value that's not a Collator");
-		const left = toStr(x);
-		const right = toStr(y);
+		const left = typeof x === "string" ? x : toStr(x);
+		const right = typeof y === "string" ? y : toStr(y);
 		return icu.collatorCompare(CollatorImpl.icuCollator(this), left, right);
 	},
 }.compare;

@@ -5,9 +5,8 @@
 //! A complete function body `return x OP y` over its two parameters runs as the
 //! interpreter's own non-allocating operation while that needs no user code (numbers, strict
 //! equality); a comparator `a - b` or `b - a` over numbers sorts them natively. A callback
-//! called with an `undefined` receiver goes through [`RepeatedJsCall`], which reuses its
-//! validated entry frame; anything else (a `thisArg`) goes through [`call_this`] on every
-//! call.
+//! goes through [`RepeatedJsCall`], which reuses a validated entry frame or falls back to
+//! ordinary `call_this` dispatch for an exotic callable.
 
 use core::cell::RefCell;
 
@@ -17,7 +16,7 @@ use objects::list::{self, List, SortLess};
 use objects::{Gc, PyResult, Rt};
 
 use super::ops_helpers::number_of;
-use super::{call_this, js_compare_lt, js_to_number, js_to_string, vm_of};
+use super::{js_compare_lt, js_to_number, js_to_string, vm_of};
 use crate::call::RepeatedJsCall;
 use crate::function::Function;
 
@@ -87,20 +86,16 @@ impl Binop {
 
 /// A builtin's callback with its receiver (`thisArg`), classified once.
 pub(super) struct Callback {
-    value: Value,
-    this: Value,
     binop: Option<Binop>,
-    /// The entry-frame cache for an `undefined` receiver. Only this builtin call reaches
-    /// it, and never from inside one of its own calls.
-    repeated: Option<RefCell<RepeatedJsCall>>,
+    /// Only this builtin call reaches the cache, and never from inside one of its own calls.
+    repeated: RefCell<RepeatedJsCall>,
 }
 
 impl Callback {
     /// Classifies the callable `value`, called with receiver `this` the way a JS method
-    /// call binds it ([`call_this`]). `value` stays rooted by the builtin's arguments.
+    /// call binds it. Both stay rooted by the builtin's arguments.
     pub(super) fn new(value: Value, this: Value) -> Self {
-        let repeated = this.is_undefined().then(|| RefCell::new(RepeatedJsCall::new(value)));
-        Self { value, this, binop: None, repeated }
+        Self { binop: None, repeated: RefCell::new(RepeatedJsCall::new(value, this)) }
     }
 
     /// [`Self::new`] for a callback whose first two arguments are the operands of a
@@ -115,10 +110,7 @@ impl Callback {
     /// What the callback raises.
     #[inline]
     pub(super) fn call(&self, rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
-        match &self.repeated {
-            Some(repeated) => repeated.borrow_mut().call(rt, args),
-            None => call_this(rt, self.value, self.this, args),
-        }
+        self.repeated.borrow_mut().call(rt, args)
     }
 
     /// The body's operation on `(a, b)` when it runs inline: never while a tracing function
@@ -152,7 +144,7 @@ impl Callback {
             Some(result) => result,
             None => self.call(rt, &[x, y])?,
         };
-        js_to_number(rt, result)
+        if let Some(n) = number_of(result) { Ok(n) } else { js_to_number(rt, result) }
     }
 
     /// `ToNumber(callback(x, y)) < 0`: `x` sorts before `y` (`NaN` is `+0`).

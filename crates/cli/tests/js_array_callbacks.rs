@@ -47,6 +47,12 @@ const records = [];
 for (let i = 0; i < 300; i++) records.push({ k: (i * 37) % 7, i });
 const byKey = records.slice().sort((a, b) => a.k - b.k);
 check(byKey.every((r, i) => i === 0 || byKey[i - 1].k < r.k || (byKey[i - 1].k === r.k && byKey[i - 1].i < r.i)), true, "stable");
+const shrinking = [3, 2, 1, 0];
+shrinking.sort((a, b) => { shrinking.length = 0; return a - b; });
+check(shrinking.join(), "0,1,2,3", "writeback after truncation");
+const growing = [3, 2, 1, 0];
+growing.sort((a, b) => { growing[5] = 99; return a - b; });
+check(growing.join(), "0,1,2,3,,99", "writeback preserves appended indices");
 check([5, 1, 4, 2, 3].sort((a, b) => b - a).join(), "5,4,3,2,1", "descending");
 check([3, 1, 2].sort(function (a, b) { return this.s * (a - b); }.bind({ s: -1 })).join(), "3,2,1", "bound");
 check([3, 1, 2].sort(new Proxy((a, b) => a - b, {})).join(), "1,2,3", "proxy");
@@ -77,6 +83,25 @@ try {
 }
 check(thrown.join(), "3,1,2", "unchanged after an exception");
 
+// The traced native call still enters JS and observes exceptions and reentrant sorting.
+let throwNow = false;
+const callback = (a, b) => {
+    if (throwNow) throw new RangeError("late");
+    return [a - b].toSorted((x, y) => x - y)[0];
+};
+for (let i = 0; i < 100; i++) {
+    throwNow = i === 99;
+    const input = [3, 1, 2];
+    try {
+        input.sort(callback);
+        check(throwNow, false, "hot comparator did not throw");
+        check(input.join(), "1,2,3", "hot comparator");
+    } catch (error) {
+        check(throwNow && error instanceof RangeError, true, "hot comparator exception");
+        check(input.join(), "3,1,2", "unchanged after hot exception");
+    }
+}
+
 // Collections from inside the comparator keep every element.
 const objects = [];
 for (let i = 0; i < 2000; i++) objects.push({ v: (i * 7919) % 10007, pad: [i] });
@@ -105,6 +130,34 @@ function* one() { yield 1; }
 check([1, 2].map(one).map(it => it.next().value).join(), "1,1", "generator callbacks");
 const deep = n => n === 0 ? 0 : [n].map(x => deep(x - 1) + 1)[0];
 check(deep(200), 200, "nested callbacks");
+
+// The receiver, ignored/excess parameters, and observable `arguments` follow JS binding
+// across repeated entry; callbacks may mutate their source or invoke another native.
+const receiver = { n: 0 };
+new Map([["k", 7], ["j", 9]]).forEach(function(value, key, map) {
+    check(map.get(key), value, "map forEach arguments");
+    this.n += value;
+}, receiver);
+new Set([2, 3]).forEach(function(value, again) {
+    check(value, again, "set forEach arguments");
+    this.n += value;
+}, receiver);
+check(receiver.n, 21, "forEach receiver");
+const byName = row => row.v;
+let getterReads = 0, trapReads = 0;
+const shapes = Array.from({length: 80}, (_, i) => ({["key" + i]: i, v: i}));
+shapes.push(Object.create({get v() { getterReads++; return 80; }}));
+shapes.push(Object.defineProperty({v: 0}, "v", {get() { getterReads++; return 81; }}));
+shapes.push(new Proxy({v: 82}, {get(o,k) { trapReads++; return o[k]; }}));
+for (let i = 0; i < 30; ++i) {
+    const values = shapes.map(byName);
+    check(values[0]+values[79]+values[80]+values[81]+values[82], 322, "mixed property reads");
+}
+check(getterReads, 60, "own and inherited getters visible");
+check(trapReads, 30, "proxy trap visible");
+check([1, 2].map(function() { return arguments.length + this.n; }, receiver).join(), "24,24", "arguments/prior receiver");
+check("ababa".replace(/(a)(b)?/g, (match, a, b, i, subject) => `${i}${b ?? ":"}${subject.length}`),
+    "0b52b54:5", "replacer captures/offset/subject");
 
 // Typed arrays.
 check(Array.from(new Float64Array([3, NaN, -0, 0, 1]).sort((a, b) => a - b)).map(String).join(), "0,0,1,3,NaN", "typed NaN comparator");
@@ -135,6 +188,7 @@ fn array_sort_and_callbacks_match_node() {
     for flags in [
         &["--jit=off", "--baseline=off"][..],
         &["--jit=on", "--baseline=on", "--jit-hotloop=4"][..],
+        &["--jit=off", "--baseline=always"][..],
         &["--jit=off", "--baseline=off", "--gc-verify"][..],
     ] {
         let output = Command::new(support::x2())

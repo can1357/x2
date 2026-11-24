@@ -188,8 +188,8 @@ All exits go through two per-area stubs:
    comparison id is a compile-time constant, so the `MASK[id]` test of bytecode.md folds into one
    conditional branch per site), `NOT`, `IS`/`IS_NOT`, int and float `ADD`/`SUB`/`MUL` in the VV,
    VK, KV and in-place forms (V4 overflow check), `ITER_NEXT_RANGE`, `ITER_NEXT_LIST`,
-   `GET_ITEM_LIST_INT`, `GET_ITEM_TUPLE_INT`, `SET_ITEM_LIST_INT`, `RETURN`/`RETURN_NONE` (PY frames;
-   the other kinds take the generic step), `ENTER`.
+   `GET_ITEM_LIST_INT`, `GET_ITEM_TUPLE_INT`, `SET_ITEM_LIST_INT`, `RETURN`/`RETURN_NONE` (PY and ENTRY frames
+   without a frame object; §8.2), `ENTER`.
 2. **Inline cache** (§7): `LOAD_ATTR_SLOT`, `_DICT`, `_CLASS`, `_POLY`, `STORE_ATTR_SLOT`, `_DICT`,
    `LOAD_METHOD_FUNC`, `_POLY`, `LOAD_GLOBAL_CACHED`.
 3. **Calls** (§8): `CALL_PY_EXACT`, `CALL_METHOD_PY_EXACT` inline. Every other call form takes the
@@ -310,9 +310,14 @@ misprediction later. x86-64 uses `jmp`.
 
 `RETURN` from a PY frame (kind bits of `BASE[-3]` = 0) inline: `pop_depth`, write the value to
 `caller[ret_dst]`, `BASE = caller`, `pc = ret`, `KBASE = kbase_of(caller)`, frame-object flag check
-(`INFO_FRAME_OBJECT` → generic step), then the transfer. `ENTRY`, `GEN` and `CONT` frames take the
-generic step, which runs `frame::leave` (the generator finish, the CONT continuation, the
-`ENTRY` exit word).
+(`INFO_FRAME_OBJECT` → generic step), then the transfer. An `ENTRY` without a frame object
+pops the depth and leaves the activation with the boxed result as the driver exit word.
+Materialized frames and unsupported continuations or generator returns take the generic step.
+
+On ordinary threaded dispatch a native caller at `JENTER` claims the installed slot and
+uses its C ABI. A declined slot, tracing, counting or an instrumented entry handler keeps
+the regular activation. A trace exit to an uninstrumented native `RETURN` can return its
+restored value slot directly; other exits resume or unwind at the published instruction.
 
 ### 8.3 The transfer
 
@@ -621,7 +626,8 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   call pays `TRANSITION_COST` (the anchor's claim and activation frame, the return's transfer
   and `exit_continue`) on the cost side; when the caller is compiled, staying interpreted
   would cost the caller that much per call, so it counts on the saving side (the callees of
-  compiled functions are compiled eagerly). A refusal that only the caller's tier caused is
+  compiled functions are compiled eagerly). An `ENTRY` from native code has neither debit
+  nor credit: either tier is entered as a new driver activation. A refusal that only the caller's tier caused is
   not remembered: the code's entry counter restarts at `RETRY_ENTRIES` (1024), and trips from
   interpreted callers refuse it again without compiling (`State::deferred`) until one comes
   from a compiled caller. A code object compiled by a loop trip anchors its entry for an
@@ -689,6 +695,11 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     strings (the shared one-character string, as `string::char_at`); `SET_ITEM` on exact unwatched,
     unsorted lists.
   - `ITER_NEXT_LIST`/`_RANGE`.
+  - `JS_GET_PROP`: guarded JS cache hits first. At a permanently canonical site, `dict::lookup_fast`
+    can also read a present own data property of an exact dict, unless the key is an
+    accessor or the value is a lazy import. Sites still warming or specializing keep
+    training normally. Other receivers, missing
+    keys and arbitrary equality fall back. This probe assumes no storage shape or offset.
   - Attribute caches: `LOAD_ATTR_DICT`/`_CLASS`/`_POLY`, `LOAD_METHOD_FUNC`/`_POLY` (with
     the `NoDict` shadow check), `STORE_ATTR_DICT` overwrites, `LOAD_GLOBAL_CACHED`.
   - `CALL`/`CALL_METHOD` and their `PY_EXACT` forms for exact-arity Python functions,

@@ -2,7 +2,8 @@
 //! changed any output slot, so the interpreter can run the original instruction.
 
 use abi::{Thread, Value};
-use objects::Rt;
+use objects::dict::{self, Dict};
+use objects::{Gc, Rt};
 
 use super::MISS;
 use vm::code::{AttrCache, ItemCache};
@@ -14,10 +15,30 @@ pub(super) unsafe extern "C" fn get_prop(
     site: *const AttrCache,
     object: Value,
 ) -> u64 {
-    // SAFETY: TH is live; the verified site belongs to the running code. This probe cannot
-    // run user code or collect.
-    let (rt, site) = unsafe { (Rt::from_thread_ref(th), &*site) };
-    js_cache::get_prop_hit(rt, site, object).map_or(MISS, Value::to_bits)
+    // SAFETY: TH is live; the verified site belongs to the executing code and no callback
+    // can run during these probes.
+    let rt = unsafe { Rt::from_thread_ref(th) };
+    let cache = unsafe { &*site };
+    if let Some(v) = js_cache::get_prop_hit(rt, cache, object) {
+        return v.to_bits();
+    }
+
+    // While a site is training, let the instruction count down, install or retire its PIC.
+    // Once it stays canonical, don't leave compiled code just to read an own data property.
+    // A prototype miss, accessor or Python comparison still needs the original instruction.
+    if cache.state.counter != vm::quicken::DISABLED {
+        return MISS;
+    }
+    let Some(map) = Gc::<Dict>::exact(object) else { return MISS };
+    let name = cache.name;
+    if dict::metadata(map).is_some() && vm::js_runtime::is_accessor(rt, map, name) {
+        return MISS;
+    }
+    let Some(value) = dict::lookup_fast(rt, map, name).flatten() else { return MISS };
+    if objects::runtime::is_lazy_import(value) {
+        return MISS;
+    }
+    value.to_bits()
 }
 
 /// Overwrites a live guarded attribute, or declines without a store.

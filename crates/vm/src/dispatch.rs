@@ -1585,6 +1585,90 @@ for_each_op!(drivers);
 /// `th` is a live `VmThread`'s thread; the frame at `base` is complete and `pc` is an
 /// instruction start of its function's code.
 pub unsafe fn execute(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
+    // A native entry can go straight from the C ABI to the installed entry slot. Avoid
+    // saving all the threaded-handler registers and immediately switching ABIs again.
+    // `claim` does ENTER, stack/recursion and slot-lifetime checks; a decline has run
+    // nothing. Never bypass an instrumented or replacement entry handler.
+    #[cfg(not(target_family = "wasm"))]
+    unsafe {
+        let vm = VmThread::from_thread_ptr(th);
+        if pc.read().op_byte() == JENTER
+            && (*vm).match_key() == KEY_PLAIN
+            && (*vm).config().driver == Driver::Threaded
+            && (*th).pending_poll() & Thread::POLL_CPU_PROFILE == 0
+            && core::ptr::fn_addr_eq(
+                (*(*vm).dispatch_table().add(JENTER as usize)).0,
+                THREADED[JENTER as usize].0,
+            )
+            && let Some(word) = jit_api::fast_enter(th, pc, base, kbase_of(base))
+        {
+            return match word {
+                EXIT_CONTINUE => resume_activation(th, vm),
+                EXIT_RAISE => resume_raised(th, vm),
+                // A recording that started in the activation must not be suspended.
+                RESTART => resume_activation(th, vm),
+                _ => word,
+            };
+        }
+    }
+    // SAFETY: no code ran on a declined fast entry.
+    unsafe { execute_normal(th, pc, base) }
+}
+
+/// Leave the cold interpreter transition out of the native-to-compiled entry's prologue:
+/// calling a `rust-preserve-none` handler saves every C callee-saved register.
+#[cfg(not(target_family = "wasm"))]
+#[inline(never)]
+unsafe fn resume_activation(th: *mut Thread, vm: *mut VmThread) -> u64 {
+    // SAFETY: the compiled exit published a complete frame and an instruction boundary.
+    unsafe {
+        let (base, pc) = ((*th).base, (*th).pc);
+        let ins = pc.read();
+        let byte = ins.op_byte();
+        // Entry traces often finish exactly at their root RETURN. The exit has already
+        // materialized its result slot: return to C without saving all registers to enter
+        // the interpreter for a single instruction. Respect hooks installed inside the call.
+        if (byte == Op::RETURN as u8 || byte == Op::RETURN_NONE as u8)
+            && (*vm).match_key() == KEY_PLAIN
+            && core::ptr::fn_addr_eq((*(*vm).dispatch_table().add(byte as usize)).0, THREADED[byte as usize].0)
+        {
+            let ret = abi::FrameRet::from_value(crate::frame::header(base, abi::RET_SLOT));
+            let info = abi::FrameInfo::from_value(crate::frame::header(base, abi::INFO_SLOT));
+            let value = if byte == Op::RETURN as u8 { base.add(ins.a()).read() } else { Value::NONE };
+            if let Some(word) = crate::frame::native_return(&mut *th, ret, info, value) {
+                return word;
+            }
+        }
+        run_activation(th, vm, pc, base)
+    }
+}
+
+/// Resume an exceptional exit from compiled code inside this same driver.
+///
+/// # Safety
+/// The exception and the instruction that raised it are published in `th`.
+#[cfg(not(target_family = "wasm"))]
+#[cold]
+unsafe fn resume_raised(th: *mut Thread, vm: *mut VmThread) -> u64 {
+    // SAFETY: the published base, pc and their instruction start are live (caller contract).
+    unsafe {
+        let mut st = St { th, base: (*th).base, pc: (*th).pc, kbase: kbase_of((*th).base), ins: Ins::from_bits(0) };
+        loop {
+            match unwind(&mut st) {
+                Ctl::Exit(word) => return word,
+                Ctl::Raise => {}
+                _ => return run_activation(th, vm, st.pc, st.base),
+            }
+        }
+    }
+}
+
+/// The general entry with recording suspension and profiler hooks.
+///
+/// # Safety
+/// As [`execute`].
+#[inline(never)]
+unsafe fn execute_normal(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
     // SAFETY: the handler receives a linked thread from its VM driver.
     let vm = unsafe { VmThread::from_thread_ptr(th) };
     // An activation is a frame change: native code (or startup, for the outermost frame) ran
@@ -1614,6 +1698,7 @@ pub unsafe fn execute(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 
 ///
 /// # Safety
 /// As [`execute`]; `vm` is `th`'s interpreter.
+#[inline(never)]
 unsafe fn run_activation(
     th: *mut Thread,
     vm: *mut VmThread,

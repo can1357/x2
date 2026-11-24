@@ -2300,7 +2300,7 @@ impl Compiler<'_, '_> {
         self.asm.bind(done);
     }
 
-    /// `RETURN`/`RETURN_NONE` from a `PY` frame without a frame object, and the
+    /// `RETURN`/`RETURN_NONE` from a `PY` or `ENTRY` frame without a frame object, and the
     /// `CONT_INIT`/`CONT_OPERATOR` continuations the interpreter finishes inline; other frames
     /// take the generic step.
     fn ret(&mut self, pc: usize, len: usize, source: Option<usize>) -> bool {
@@ -2336,6 +2336,16 @@ impl Compiler<'_, '_> {
         self.asm.bind(cont);
         self.asm.mov(RSI, RCX);
         self.asm.alui(Alu::And, RSI, 3);
+        let continuation = self.asm.label();
+        self.asm.cmpi(RSI, abi::FrameKind::Entry as u64);
+        self.asm.jcc(Cond::Ne, continuation);
+        // An unmaterialized ENTRY frame returns rax straight to its native driver.
+        self.asm.ld(RDX, BASE, INFO);
+        self.asm.e(|e| e.bt_ri(X, RDX, INFO_FRAME_OBJECT_BIT as u8));
+        self.asm.jcc(Cond::B, slow);
+        self.asm.bump(TH, TH_DEPTH, -1);
+        self.asm.jmp(self.to_word);
+        self.asm.bind(continuation);
         self.asm.cmpi(RSI, 3);
         self.asm.jcc(Cond::Ne, slow);
         self.asm.ld(RDX, BASE, INFO);

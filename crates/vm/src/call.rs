@@ -215,15 +215,17 @@ pub fn call_python_with_this(
     vm.rt.from_abi(word)
 }
 
-/// Repeated calls of a rooted JavaScript callback with `undefined` as the receiver.
+/// Repeated calls of a rooted JavaScript callback with the same receiver.
 /// Only plain, synchronous functions use the cached entry; everything else keeps the
 /// ordinary `call_this` dispatch and argument binder.
 pub(crate) struct RepeatedJsCall {
     callable: Value,
+    this: Value,
     entry: Option<JsEntry>,
 }
 
 struct JsEntry {
+    function: Gc<Function>,
     version: u32,
     nargs: usize,
     receiver: usize,
@@ -233,28 +235,34 @@ struct JsEntry {
 }
 
 impl RepeatedJsCall {
-    pub(crate) const fn new(callable: Value) -> Self {
-        Self { callable, entry: None }
+    pub(crate) const fn new(callable: Value, this: Value) -> Self {
+        Self { callable, this, entry: None }
     }
 
     pub(crate) fn call(&mut self, rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
         let vm = crate::js_runtime::vm_of(rt);
-        if let Some(function) = Gc::<Function>::exact(self.callable)
-            && !function.entry().is_null()
-            && !vm.local.trace.active()
+        if !vm.local.trace.active()
+            && let Some(entry) = &self.entry
+            && entry.nargs == args.len() && entry.version == entry.function.version() && entry.frame.matches(vm)
         {
-            let version = function.version();
-            if self.entry.as_ref().is_none_or(|entry| {
-                entry.version != version || entry.nargs != args.len() || !entry.frame.matches(vm)
-            }) {
-                self.entry = JsEntry::new(vm, function, version, args.len());
-            }
-            if let Some(entry) = &self.entry {
-                // SAFETY: the cache key guards the caller, function and argument layout.
-                return unsafe { entry.run(vm, function, args) };
-            }
+            // SAFETY: this callback owns the (rooted) callee; its form and caller still match.
+            return unsafe { entry.run(vm, self.this, args) };
         }
-        crate::js_runtime::call_this(rt, self.callable, Value::UNDEFINED, args)
+        self.prepare(vm, args)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare(&mut self, vm: &mut VmThread, args: &[Value]) -> PyResult<Value> {
+        if let Some(function) = Gc::<Function>::exact(self.callable)
+            && !function.entry().is_null() && !vm.local.trace.active()
+            && let Some(entry) = JsEntry::new(vm, function, function.version(), args.len())
+        {
+            let entry = self.entry.insert(entry);
+            // SAFETY: validated this frame and argument layout immediately above.
+            return unsafe { entry.run(vm, self.this, args) };
+        }
+        crate::js_runtime::call_this(&mut vm.rt, self.callable, self.this, args)
     }
 }
 
@@ -275,19 +283,21 @@ impl JsEntry {
         }
         // Match the entry extent of call_python_with_this vs. a positional call.
         let frame_nargs = if explicit_this { 0 } else { nargs + receiver };
-        let copied = if explicit_this { nargs.min(params - receiver) } else { nargs };
+        // Without rest or `arguments`, JS binding drops every excess argument. Retain
+        // the frame extent/nargs of an ordinary call, but do not write the dead values.
+        let copied = nargs.min(params - receiver);
         let frame = frame::EntryFrame::new(vm, function, frame_nargs)?;
-        Some(Self { version, nargs, receiver, copied, params, frame })
+        Some(Self { function, version, nargs, receiver, copied, params, frame })
     }
 
     /// # Safety
     /// The current caller, callee code and argument count match the prepared entry.
-    unsafe fn run(&self, vm: &mut VmThread, function: Gc<Function>, args: &[Value]) -> PyResult<Value> {
+    unsafe fn run(&self, vm: &mut VmThread, this: Value, args: &[Value]) -> PyResult<Value> {
         // SAFETY: caller contract; nothing can collect before the bound values are written.
         let word = unsafe {
             let base = self.frame.activate(vm)?;
             if self.receiver != 0 {
-                base.write(Value::UNDEFINED);
+                base.write(this);
             }
             frame::write_args(base.add(self.receiver), &args[..self.copied]);
             for slot in self.receiver + self.copied..self.params {
@@ -295,7 +305,7 @@ impl JsEntry {
             }
             // Run ENTER and the ordinary return/unwind path on every invocation so locals,
             // cells, frame objects and recursion accounting are fresh.
-            frame::run_nested(vm, Start::At(function.entry()), base)
+            frame::run_nested(vm, Start::At(self.function.entry()), base)
         };
         vm.rt.from_abi(word)
     }

@@ -492,6 +492,9 @@ enum Caller {
     Loop(u32),
     /// An entry trip whose caller runs interpreted: every call pays [`TRANSITION_COST`].
     Interpreted,
+    /// An entry trip from Rust. Either tier is a fresh driver activation; a direct native
+    /// call into its entry slot doesn't exit a running interpreter or baseline function.
+    Native,
     /// An entry trip whose caller runs compiled code: staying interpreted would cost that
     /// caller [`TRANSITION_COST`] per call.
     Compiled,
@@ -637,7 +640,9 @@ impl Tier {
                     .baseline()
                     .is_null()
             });
-        let caller = if interpreted_caller {
+        let caller = if ret.kind() == abi::FrameKind::Entry {
+            Caller::Native
+        } else if interpreted_caller {
             Caller::Interpreted
         } else {
             Caller::Compiled
@@ -707,9 +712,10 @@ impl Tier {
                 // Compiled from a loop trip: an interpreted caller would pay a transition per
                 // call, which the templates must also save.
                 let (cost, saving) = record.entry_verdict.get();
-                if caller == Caller::Interpreted
+                let debit = usize::from(caller == Caller::Interpreted) * TRANSITION_COST;
+                if matches!(caller, Caller::Interpreted | Caller::Native)
                     && !self.always
-                    && (cost + TRANSITION_COST >= saving || !traced_loops(code).is_empty())
+                    && (cost + debit >= saving || !traced_loops(code).is_empty())
                 {
                     self.retry.set(cost < saving + TRANSITION_COST);
                     return None;
@@ -720,7 +726,7 @@ impl Tier {
                 return None;
             }
         }
-        if caller == Caller::Interpreted && !self.always {
+        if matches!(caller, Caller::Interpreted | Caller::Native) && !self.always {
             let mut state = self.state.borrow_mut();
             if let Some(count) = state.deferred.get_mut(&key) {
                 *count = count.saturating_add(1);
@@ -795,7 +801,7 @@ impl Tier {
         let assembled = isa::assemble(&input)?;
         let header = match caller {
             Caller::Loop(header) => Some(header as usize),
-            Caller::Interpreted | Caller::Compiled => None,
+            Caller::Interpreted | Caller::Native | Caller::Compiled => None,
         };
         let Verdict { cost, saving } = verdict(&input, &assembled, header);
         let entry_verdict = match header {
@@ -806,7 +812,7 @@ impl Tier {
             None => (cost, saving),
         };
         let (debit, credit) = match caller {
-            Caller::Loop(_) => (0, 0),
+            Caller::Loop(_) | Caller::Native => (0, 0),
             Caller::Interpreted => (TRANSITION_COST, 0),
             Caller::Compiled => (0, TRANSITION_COST),
         };
@@ -815,12 +821,12 @@ impl Tier {
         // the loop header directly; through compiled code it would pay a tier transition and
         // the trace entry from a back edge per call (json_encode's `quote`: +4.7% cycles on
         // w54-linux at equal instructions).
-        let traced = caller == Caller::Interpreted && !traced_loops(code).is_empty();
+        let traced = matches!(caller, Caller::Interpreted | Caller::Native) && !traced_loops(code).is_empty();
         let interpreted = !self.always && (traced || cost + debit >= saving + credit);
         self.verdict.set(interpreted);
         // Refused only for its caller's tier: a compiled caller's entry trip compiles it.
         self.retry
-            .set(interpreted && caller == Caller::Interpreted && cost < saving + TRANSITION_COST);
+            .set(interpreted && matches!(caller, Caller::Interpreted | Caller::Native) && cost < saving + TRANSITION_COST);
         if self.dump {
             let generic: Vec<String> = assembled
                 .generic

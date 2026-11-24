@@ -42,9 +42,8 @@ arguments with a `memmove` call.
   user code (and no tracing function is active); for a comparator `a - b`/`b - a` the sort
   compares numbers directly, and when every value is a number other than NaN it sorts them
   with a native stable sort (the same permutation, no visible calls). A callback with an
-  `undefined` receiver is called through `vm::call::RepeatedJsCall`, which reuses one
-  validated `ENTRY` frame window (`frame::EntryFrame`) across the builtin's calls; a
-  `thisArg` goes through `call_this` as before. Users: `sort`, `toSorted`, `reduce`,
+  `undefined` or explicit receiver is called through `vm::call::RepeatedJsCall`, which
+  reuses one validated `ENTRY` frame window (`frame::EntryFrame`) across the builtin's calls. Users: `sort`, `toSorted`, `reduce`,
   `reduceRight`, `map`, `filter`, `forEach`, `find*`, `some`, `every`, `flatMap`, and the
   typed-array `sort`, `every`/`some`/`find*`/`forEach`, `filter`, `map`,
   `reduce`/`reduceRight`. (`RepeatedJsCall`, `EntryFrame` and the native numeric sort came
@@ -54,12 +53,26 @@ arguments with a `memmove` call.
   (the generator and continuation returns moved to a cold `leave_slow`), `push_entry` stores
   up to four arguments directly, and the timsort's one-item moves skip `memmove`.
 
+Dense, defined inputs snapshot and write back in bulk; `toSorted` returns its private sort
+buffer. General comparators use the shared timsort on the original elements, not a
+precomputed order. The repeated-entry cache also binds explicit `thisArg` on JS functions
+and methods, and serves collection `forEach` and regexp replacement callbacks. A regexp replacement
+passes its captures, offset, subject and optional groups in rooted slots rather than a
+temporary array and tuple.
+
 Not done: sharing one `NativeFloor` snapshot across a builtin's calls (the floor contract,
 gc.md and vm.md §13, wants it taken by the nested-run function itself, and the JIT recorder
-keys nested drivers on its address), and entering a callback's entry trace directly from
-native code, which would skip only the `ENTER` dispatch: the trace still leaves at `RETURN`
-through a fast exit, so that gain needs entry traces that return from `ENTRY` frames
-themselves (jit engine).
+keys nested drivers on its address).
+
+An ordinary native driver activation at a compiled entry can claim the live slot and call
+its C entry without first entering the threaded handlers. The baseline `RETURN` pops an
+unmaterialized `ENTRY` and leaves through the activation's word exit, without an interpreter
+step. A trace side exit resumes its published instruction (at an ordinary native `RETURN`,
+the restored slot goes straight to the driver); exceptional exits unwind normally.
+Instrumented and declined entries keep the general driver, and every activation still
+captures its own GC floor. The baseline compile decision for an `ENTRY`
+counts only the body's work: either tier is entered by native code, not via a guest caller's
+tier transition.
 
 ## Evidence
 

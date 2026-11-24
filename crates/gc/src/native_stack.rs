@@ -251,16 +251,20 @@ pub struct NativeFloor {
 
 impl NativeFloor {
     /// Captures the callee-saved registers as the caller holds them.
-    #[inline(never)]
+    #[inline]
     pub fn capture() -> Self {
-        let mut floor = Self {
-            registers: [0; SPILL_WORDS],
-        };
-        // SAFETY: `registers` has room for exactly `SPILL_WORDS` words.
-        unsafe {
-            spill(floor.registers.as_mut_ptr());
-        }
-        floor
+        let mut floor = MaybeUninit::<Self>::uninit();
+        Self::capture_into(&mut floor);
+        // SAFETY: `capture_into` initialized every word.
+        unsafe { floor.assume_init() }
+    }
+
+    /// Spill directly into the driver frame. In particular, do not allocate and copy a
+    /// register image in this helper's own frame on every callback.
+    #[inline(never)]
+    fn capture_into(out: &mut MaybeUninit<Self>) {
+        // SAFETY: all SPILL_WORDS fit the output and `spill` writes them all on each ABI.
+        unsafe { spill(out.as_mut_ptr().cast::<usize>()) };
     }
 
     /// The snapshot's own address: the floor to pass to
