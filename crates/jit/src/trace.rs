@@ -533,6 +533,8 @@ pub struct Trace {
     pub link_poll_target: Cell<Option<u32>>,
     /// Side traces installed in the tree of this root trace.
     pub sides: Cell<u32>,
+    /// Machine-code bytes installed by those side traces, including exit stubs.
+    pub side_bytes: Cell<usize>,
     /// The stitch point a stitch-ended trace's tail leads to: the word after the call the
     /// interpreter makes (docs/contracts/jit.md §15), set once after installation.
     pub stitch: Cell<Option<u32>>,
@@ -638,6 +640,7 @@ impl Trace {
             tail: Cell::new(None),
             link_poll_target: Cell::new(None),
             sides: Cell::new(0),
+            side_bytes: Cell::new(0),
             stitch: Cell::new(None),
             returns: Cell::new(false),
             self_link: Cell::new(false),

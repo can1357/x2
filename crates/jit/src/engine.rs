@@ -517,6 +517,9 @@ pub const START_CHAIN_MAX: usize = 4;
 /// Side traces one root trace's tree may grow (LuaJIT `maxside`).
 pub const MAX_SIDE: u32 = 100;
 
+/// Machine code a root spends on side traces before it stops recording more exits.
+const MAX_SIDE_BYTES: usize = 128 * 1024;
+
 /// Traces alive before the engine flushes (LuaJIT `maxtrace`).
 pub const MAX_TRACES: usize = 1000;
 
@@ -2720,7 +2723,8 @@ impl Engine {
         linked.set(id);
         // The tree grew: its root's short-run account starts over.
         let root = self.root_of(&parent_trace);
-        root.sides.set(root.sides.get() + 1);
+        root.sides.update(|sides| sides + 1);
+        root.side_bytes.update(|bytes| bytes + len);
         root.runs.set(0);
         root.window.set((0, 0));
         if let Some(slot) = &root.slot {
@@ -4339,9 +4343,12 @@ impl Engine {
             return;
         }
         if let Some(this) = self.trace(trace.id)
-            && self.root_of(&this).sides.get() >= MAX_SIDE
+            && {
+                let root = self.root_of(&this);
+                root.sides.get() >= MAX_SIDE || root.side_bytes.get() >= MAX_SIDE_BYTES
+            }
         {
-            // The tree is full (LuaJIT `maxside`): this exit goes to the interpreter for good.
+            // A few large branches can use the budget before the trace count does.
             if let Some(aborts) = trace.side_aborts.get(exit) {
                 aborts.set(SIDE_MAX_ABORTS);
             }

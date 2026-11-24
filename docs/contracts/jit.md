@@ -585,8 +585,10 @@ now; a loop that runs past 4056 passes during an import is traced.
   at the side trace's own start made no progress. After `UNLINK_START_EXITS` (1024) such exits,
   the side trace is unlinked from its parent exit (the original stub bytes, saved by
   `link_exit`, come back) and that parent exit is given up, unless the root is retired
-  instead (below). A root trace's tree holds at most `MAX_SIDE` (100, `maxside`) side traces;
-  at `MAX_TRACES` (1000, `maxtrace`) live
+  instead (below). A root trace stops growing side traces after `MAX_SIDE` installs
+  (100, `maxside`) or once the installed side code reaches 128 KiB. The byte budget
+  also limits compilation in trees with a few large side traces. At `MAX_TRACES`
+  (1000, `maxtrace`) live
   traces or a full machine-code area the engine flushes, and after `MAX_FLUSHES` (2) flushes it
   stops compiling for the run (installed traces keep running). Entry traces: once
   `SHORT_RUN_MIN_ENTRIES` (64) entries ran, more than half of them leaving through the entry
@@ -1321,8 +1323,8 @@ the full restore at the consumer's `ITER_NEXT`, stays for the exits step C refus
   `th.pc`/`th.base`/`th.depth` stay as they are.
 - **Install (VmJit).** The exit is patched (`link_exit`; its fast exit block is bypassed);
   `Input::parent` is the whole snapshot, generator records included. Generator markers add no
-  room and no depth to the root's entry check. Seeded side traces count toward the tree's
-  `MAX_SIDE`.
+  room and no depth to the root's entry check. Seeded side traces count toward both of the
+  root's side-trace budgets.
 - **Exits of a seeded side trace** are ordinary generator exits (full restore by markers) and
   grow seeded side traces of their own.
 
