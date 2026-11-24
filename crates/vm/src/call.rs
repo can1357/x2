@@ -187,20 +187,15 @@ pub fn call_python_with_this(
         };
     }
     let base = frame::push_entry(vm, function, &[])?;
-    // SAFETY: `base` is the frame `push_entry` just made innermost; we pass `args` separately
-    // through `bind` with `Some(this)` as the receiver.
+    // SAFETY: the source is the full, live caller slice, even when it is longer
+    // than the callee's frame. `bind` roots the inputs before it can allocate.
     let bound = unsafe {
-        let count = args.len();
-        let copy = count.min(function.code().framesize());
-        if copy > 0 {
-            ptr::copy_nonoverlapping(args.as_ptr(), base, copy);
-        }
         bind(
             vm,
             function,
             Some(this),
-            base,
-            count,
+            args.as_ptr(),
+            args.len(),
             Value::NONE,
             Target::Frame(base),
         )
@@ -1523,10 +1518,36 @@ unsafe fn bind(
         receiver
     };
     let given = nargs + usize::from(receiver.is_some());
-    if let Target::Frame(frame) = target
-        && !fits(vm, frame, base + count)
-    {
-        return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+    if let Target::Frame(frame) = target {
+        if !fits(vm, frame, base + count) {
+            return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+        }
+        // A simple JS signature needs no temporary roots: positional values go
+        // straight to slot zero, excess arguments are ignored, and defaults
+        // consume `undefined` in the bytecode prologue. The receiver-arity guard
+        // excludes rest, `arguments`, keyword-only and hidden leading slots.
+        if kwnames.is_none() && code.has_flags(CodeFlags::JS) && function.receiver_arity() != NO_FAST_ARITY {
+            if count != 0 {
+                // SAFETY: the entire target window fits and `args` has `nargs`
+                // readable values. Copy first in case source and target overlap;
+                // no call or allocation can observe a partially bound frame.
+                unsafe {
+                    let supplied = if let Some(this) = receiver {
+                        let copied = nargs.min(count - 1);
+                        prepend_receiver(frame, args, copied, this);
+                        copied + 1
+                    } else {
+                        let copied = nargs.min(count);
+                        if !ptr::eq(frame, args) {
+                            ptr::copy(args, frame, copied);
+                        }
+                        copied
+                    };
+                    slice::from_raw_parts_mut(frame.add(supplied), count - supplied).fill(Value::UNDEFINED);
+                }
+            }
+            return Ok(());
+        }
     }
     rooted(&mut vm.rt, given + count, |rt: &mut Rt, slots| {
         let (mut inputs, mut params) = slots.split_at_mut(given);

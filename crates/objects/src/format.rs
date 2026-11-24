@@ -166,7 +166,55 @@ pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
 /// An untagged JS template joins UTF-16, not code points. Check the boundary of
 /// each nonempty part while measuring the output, rather than scanning it twice.
 pub fn build_js_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
-    build_parts::<true>(rt, values)
+    // Resolve each piece's Latin-1 payload just once, before allocating.
+    // The general path also handles empty parts, subclasses and surrogate boundaries.
+    let small = match values {
+        [_, _] => narrow_template(rt, values.first_chunk::<2>().expect("matched two parts")),
+        [_, _, _] => narrow_template(rt, values.first_chunk::<3>().expect("matched three parts")),
+        _ => None,
+    };
+    small.unwrap_or_else(|| build_parts::<true>(rt, values))
+}
+
+/// Joining nonempty one-byte strings needs neither widening nor surrogate checks.
+fn narrow_template<const N: usize>(rt: &mut Rt, values: &[Value; N]) -> Option<PyResult<Value>> {
+    let texts = values.map(Gc::<Str>::exact);
+    let mut pieces = [&[][..]; N];
+    let mut length = 0_usize;
+    let mut ascii = true;
+    for (piece, text) in pieces.iter_mut().zip(&texts) {
+        let text = text.as_ref()?;
+        *piece = text.narrow()?;
+        if piece.is_empty() {
+            return None;
+        }
+        length = length.checked_add(piece.len())?;
+        ascii &= string::is_ascii(*text);
+    }
+    if length > isize::MAX as usize {
+        return None;
+    }
+    // The collector is nonmoving. Rooting `values` keeps the borrowed payloads
+    // (including the backing storage of a prefix string) live across allocation.
+    Some(allocate_parts(rt, values, length, if ascii { 127 } else { 255 }).map(|output| {
+        let mut at = 0;
+        for piece in pieces {
+            string::write_latin1(output, at, piece);
+            at += piece.len();
+        }
+        output.value(rt)
+    }))
+}
+
+#[inline]
+fn allocate_parts(rt: &mut Rt, values: &[Value], length: usize, maximum: u32) -> PyResult<Gc<Str>> {
+    let mut roots = RootRange::new(values.as_ptr(), values.len());
+    // SAFETY: the immutable input slice and root node remain fixed across this allocation.
+    unsafe { rt.th.link_roots(&raw mut roots) };
+    let output = string::unfilled_allocation(rt, length, maximum);
+    // SAFETY: linked above; unlink before propagating an allocation failure.
+    unsafe { rt.th.unlink_roots(&raw mut roots) };
+    output
 }
 
 fn build_parts<const JS: bool>(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
@@ -212,13 +260,7 @@ fn build_parts<const JS: bool>(rt: &mut Rt, values: &[Value]) -> PyResult<Value>
     if let (1, Some(text)) = (filled, last_filled) {
         return string::exact(rt, text);
     }
-    let mut roots = RootRange::new(values.as_ptr(), values.len());
-    // SAFETY: the immutable input slice and root node remain fixed across this allocation.
-    unsafe { rt.th.link_roots(&raw mut roots) };
-    let output = string::unfilled_allocation(rt, length, maximum);
-    // SAFETY: linked above; unlink before propagating an allocation failure.
-    unsafe { rt.th.unlink_roots(&raw mut roots) };
-    let output = output?;
+    let output = allocate_parts(rt, values, length, maximum)?;
     let mut position = 0;
     for &value in values {
         let text = Gc::<Str>::downcast(value).expect("validated immutable input");

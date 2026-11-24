@@ -191,6 +191,29 @@ fn build_string_handles_empty_identity_and_all_unicode_widths() {
 }
 
 #[test]
+fn small_js_templates_keep_canonical_width_and_join_surrogates_across_empty_parts() {
+    let mut runtime = support::Runtime::new();
+    abi::rooted(&mut *runtime, 4, |rt, roots| {
+        for (slot, cp) in roots.cells().iter().zip([65, 0xe9, 0xd83d, 0xde80]) {
+            slot.set(string::from_code_points(rt, &[cp]).expect("part"));
+        }
+        let empty = rt.shared().consts.empty_str;
+        for (parts, expected) in [
+            (&[roots[0], roots[0]][..], &b"AA"[..]),
+            (&[roots[0], roots[1], roots[0]][..], &b"A\xe9A"[..]),
+        ] {
+            let value = format::build_js_str(rt, parts).expect("narrow template");
+            let text = Gc::<Str>::exact(value).expect("exact string");
+            assert_eq!(string::is_ascii(text), expected.is_ascii());
+            assert!(string::code_points(text).eq(expected.iter().copied().map(u32::from)));
+        }
+        assert_eq!(format::build_js_str(rt, &[empty, roots[1], empty]).unwrap(), roots[1]);
+        let pair = format::build_js_str(rt, &[roots[2], empty, roots[3]]).expect("surrogate pair");
+        assert!(string::code_points(Gc::<Str>::exact(pair).unwrap()).eq([0x1f680]));
+    });
+}
+
+#[test]
 fn build_string_reports_the_first_non_string_with_join_wording() {
     let mut runtime = support::Runtime::new();
     let text = string::from_str(&mut runtime, "prefix").expect("part");

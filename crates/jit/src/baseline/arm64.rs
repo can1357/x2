@@ -24,7 +24,7 @@ use vm::cpu_profile::Charge;
 use super::plan::*;
 use super::{
     Assembled, Far, ITER_EXHAUSTED, ITER_ITEM, ITER_MISS, ITER_ROW, Input, RECOMPILE_MISSES,
-    RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, SampleFn, Shared, allocate_instance,
+    RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, SampleFn, Shared, TraceFn, allocate_instance,
     anchored_byte, build_list, build_tuple, dict_item, dict_leaf, dict_remove, dict_store,
     enter_trace, exc_match, get_iter, instruction_len, iter_native, js, list_append, make_function,
     membership, recompile, record_offsets, return_pcs, sample, service, step,
@@ -780,8 +780,9 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.mov(X0, SHARED);
     asm.mov(X1, TH);
     asm.mov(X3, BASE);
-    asm.mov(X4, Gpr::ZR);
-    let trace_entry: HelperFn = enter_trace;
+    asm.mov(X4, KBASE);
+    asm.mov(X5, Gpr::ZR);
+    let trace_entry: TraceFn = enter_trace;
     asm.imm(X16, (trace_entry as usize) as u64);
     asm.put(a::branch_reg(BranchReg::Blr, X16));
     asm.cbz(false, X, X0, traced_not);
@@ -935,7 +936,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
 
     // The trace entry's Rust half, likewise.
     asm.bind(trace_stub);
-    let trace_fn: HelperFn = enter_trace;
+    let trace_fn: TraceFn = enter_trace;
     asm.imm(X16, (trace_fn as usize) as u64);
     asm.put(a::branch_reg(BranchReg::Br, X16));
 
@@ -1639,7 +1640,8 @@ impl Compiler<'_, '_> {
         self.asm.mov(X1, TH);
         self.asm.mov(X2, X13);
         self.asm.mov(X3, BASE);
-        self.asm.mov(X4, Gpr::ZR);
+        self.asm.mov(X4, KBASE);
+        self.asm.mov(X5, Gpr::ZR);
         self.asm.branch(a::bl(0), Target::Far(Far::EnterTrace));
         let leave = self.to_leave;
         self.asm.cbz(true, X, X0, leave);
@@ -2826,9 +2828,9 @@ impl Compiler<'_, '_> {
         if self.input.entry_traces {
             let (body, hook) = (self.asm.label(), self.asm.label());
             self.asm.imm(X16, code.jit_entry_address().addr() as u64);
-            self.asm.ldr(X12, X16, 0);
-            self.asm.cbz(false, X, X12, body);
-            self.asm.mem(IntMem::Ldrb, X12, X12, core::mem::offset_of!(vm::jit_api::EntrySlot, trace) as i64);
+            self.asm.ldr(X5, X16, 0);
+            self.asm.cbz(false, X, X5, body);
+            self.asm.mem(IntMem::Ldrb, X12, X5, core::mem::offset_of!(vm::jit_api::EntrySlot, trace) as i64);
             self.asm.cbz(true, W, X12, hook);
             self.asm.bind(body);
             let section = core::mem::replace(&mut self.asm.section, Section::Cold);
@@ -2837,7 +2839,7 @@ impl Compiler<'_, '_> {
             self.asm.mov(X1, TH);
             self.asm.add_const(X2, KBASE, self.delta(pc));
             self.asm.mov(X3, BASE);
-            self.asm.mov(X4, Gpr::ZR);
+            self.asm.mov(X4, KBASE);
             self.asm.branch(a::bl(0), Target::Far(Far::EnterTrace));
             self.asm.cbz(true, X, X0, self.to_leave);
             self.asm.b(Target::Label(body));

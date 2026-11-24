@@ -3384,8 +3384,7 @@ impl Engine {
             // The interpreter makes the call the trace stopped at: the word after it is a
             // stitch point once the tail is hot (a fast tail counted down to zero, or
             // `hotexit` slow ones; docs/contracts/jit.md §15).
-            let hot_tail =
-                self.exit_counter(id, exitno) == Some(0) || counter.get() >= self.options.hotexit;
+            let hot_tail = fast_zero || counter.get() >= self.options.hotexit;
             // The tail of an entry or stitch root at a loop header of its own frame (recorded
             // before that loop had a trace, so not linked to it): once the loop has a trace,
             // the tail's fast exit block, which writes the state back, jumps straight into it
@@ -3438,22 +3437,21 @@ impl Engine {
                 self.arm_stitch(trace.code, cont);
             }
             if trace.returns.get() && !self.options.knobs.noreclink {
-                // SAFETY: the exit's BASE is the returning frame, live on the value stack.
-                unsafe { self.arm_return_continuation(state.base(), None) };
                 // Once the continuation it returns to has a trace, the hot tail grows a side
                 // trace at the `RETURN`: a bare return link into that trace (and, through its
                 // caller guard's exit, into the other callers' continuations), so recursion
                 // whose base case is the recorded path (binary_trees' `check`) returns in
                 // machine code instead of through the interpreter.
-                // SAFETY: as above.
-                let continued = unsafe { return_continuation(state.base()) }
-                    .is_some_and(|(code, offset)| self.trace_at(code, offset).is_some());
-                tail_side = hot_tail
-                    && continued
-                    && snapshot.kind == ExitKind::Guard
-                    && snapshot.frames.is_empty()
-                    && snapshot.sunk.is_empty()
-                    && snapshot.generators.is_empty();
+                // SAFETY: the exit's BASE is the returning frame, live on the value stack.
+                if let Some((code, offset)) = unsafe { return_continuation(state.base()) } {
+                    self.arm_stitch(code, offset);
+                    tail_side = hot_tail
+                        && snapshot.kind == ExitKind::Guard
+                        && snapshot.frames.is_empty()
+                        && snapshot.sunk.is_empty()
+                        && snapshot.generators.is_empty()
+                        && self.trace_at(code, offset).is_some();
+                }
             }
             // An entry or stitch trace that stops at the header of a loop without a trace (a
             // short loop whose own recordings leave it, a comprehension over two items) ends
@@ -3462,14 +3460,10 @@ impl Engine {
             // through to the trace's next stop (deltablue's `inputs()`: 964 k tail exits).
             tail_side = tail_side
                 || (hot_tail
-                    && trace.parent.is_none()
-                    && trace.kind != AnchorKind::Loop
-                    && trace.tail_code.get().is_none()
+                    && loop_tail
                     && snapshot.kind == ExitKind::Guard
-                    && snapshot.frames.is_empty()
                     && snapshot.sunk.is_empty()
-                    && snapshot.generators.is_empty()
-                    && trace.code.loops().contains(&snapshot.pc));
+                    && snapshot.generators.is_empty());
         } else if fast_zero {
             // The fast exit block counted the exit hot: re-arm it, and let the exit be hot.
             counter.set(counter.get().max(self.options.hotexit));
@@ -3548,35 +3542,36 @@ impl Engine {
         // (A tail exit there ran the trace's whole path: that is progress.)
         // Except at a `RETURN`: its first guards check the caller (fib's two call sites), so a
         // failing one starts a side trace that links to the other caller's continuation.
-        // (At an anchor, compiled or armed, the word holds the patch: its saved byte is the
-        // instruction's, json_encode's root stitch at encode's `return quote(value)`.)
-        // SAFETY: the resume pc is an instruction start of the trace's code.
-        let resumes_at = self
-            .saved_byte(resume)
-            .map_or_else(|| unsafe { resume.read() }.op(), Op::from_u8);
-        let returns = matches!(resumes_at, Some(Op::RETURN | Op::RETURN_NONE));
         // (An exit inside inlined generator bodies made progress even when it resumes at the
         // side trace's start, the consumer's `ITER_NEXT`: the chain advanced.)
         // A side trace that starts inside inlined frames (its parent exit's frames) leaves
         // where it started when the exit has the same frames and pc (asyncio gather: 200
         // chained side traces of one helper's guard at its own start).
-        let at_start = if snapshot.frames.is_empty() {
-            resume == anchor
-        } else {
-            trace
-                .parent
-                .and_then(|parent| {
-                    let up = self.trace(parent.trace)?;
-                    let start = up.snapshots.get(parent.exit as usize)?;
-                    Some(start.frames == snapshot.frames && start.pc == snapshot.pc)
-                })
-                .unwrap_or(false)
-        };
-        let no_progress = !tail
-            && !returns
-            && trace.parent.is_some()
+        let root_start =
+            !tail && trace.parent.is_none() && snapshot.frames.is_empty() && resume == anchor;
+        let side_start = !tail
             && snapshot.generators.is_empty()
-            && at_start;
+            && trace.parent.is_some_and(|parent| {
+                if snapshot.frames.is_empty() {
+                    return resume == anchor;
+                }
+                self.trace(parent.trace).is_some_and(|up| {
+                    up.snapshots.get(parent.exit as usize).is_some_and(|start| {
+                        start.pc == snapshot.pc && start.frames == snapshot.frames
+                    })
+                })
+            });
+        // Only a return to the start needs this exception. At an anchor the word
+        // holds its patch; its saved byte tells whether the instruction is a RETURN.
+        let returns = (root_start || side_start) && {
+            let op = self.saved_byte(resume).map_or_else(
+                // SAFETY: restore published the resume instruction.
+                || unsafe { resume.read() }.op(),
+                Op::from_u8,
+            );
+            matches!(op, Some(Op::RETURN | Op::RETURN_NONE))
+        };
+        let no_progress = side_start && !returns;
         if trace.kind == AnchorKind::Entry && trace.parent.is_none() && exitno == 0 {
             self.note_entry_guard_exit(&trace);
         }
@@ -3665,12 +3660,7 @@ impl Engine {
             } else if exhausted_start && hot {
                 self.rearm_exit(id, exitno, UNLINK_START_EXITS - exits);
             }
-        } else if !tail
-            && !returns
-            && trace.parent.is_none()
-            && snapshot.frames.is_empty()
-            && resume == anchor
-        {
+        } else if root_start && !returns {
             // Back at the anchor (its instruction runs before the trace may be entered here
             // again, above): retire a trace whose exits keep coming back without progress.
             // Only when most entries end so: a loop whose first guard rejects one kind of item
@@ -3789,24 +3779,16 @@ impl Engine {
             // A tree that most entries leave through such an exit, and through the slow
             // handler, costs more than it runs (generators: an exit inside an inlined generator
             // body on every item): retired.
-            // The trace's slow exits in all (one item path per exit in a branchy pipeline),
-            // unless the exit continues in a trace (or an armed stitch) where it resumes.
-            let exits: u64 = trace
-                .exit_counts
-                .iter()
-                .map(|count| u64::from(count.get()))
-                .sum();
-            let continues = self.state.borrow().anchors.contains_key(&resume.addr());
-            // Only exits inside inlined generator bodies: each costs a write-back of every
-            // generator, while other dead ends (chaos's exits with inlined frames) end runs
-            // that did their work.
-            if !continues
-                && !snapshot.generators.is_empty()
-                && exits >= DEAD_END_EXITS
-                && let Some(this) = self.trace(id)
+            // Only count the trace's slow exits (one item path per exit in a branchy
+            // pipeline) for an inlined generator that did not reach a continuation.
+            if !snapshot.generators.is_empty()
+                && !self.state.borrow().anchors.contains_key(&resume.addr())
             {
-                let root = self.root_of(&this);
-                if exits.saturating_mul(4) >= root.all_entries().saturating_mul(3) {
+                let exits: u64 = trace.exit_counts.iter().map(|count| u64::from(count.get())).sum();
+                if exits >= DEAD_END_EXITS
+                    && let Some(root) = self.trace(id).map(|this| self.root_of(&this))
+                    && exits.saturating_mul(4) >= root.all_entries().saturating_mul(3)
+                {
                     self.retire(
                         &root,
                         Abort("exits keep leaving where nothing can grow"),
@@ -4944,7 +4926,7 @@ impl JitEngine for Engine {
             }
         }
         self.reap();
-        if self.running() == 0 && self.flush_pending.get() {
+        if self.flush_pending.get() && self.running() == 0 {
             self.free_code();
         }
         word
@@ -5103,7 +5085,7 @@ impl JitEngine for Engine {
 
     fn release_pending(&self) {
         self.reap();
-        if self.running() == 0 && self.flush_pending.get() {
+        if self.flush_pending.get() && self.running() == 0 {
             self.free_code();
         }
         if let Some(tier) = &self.baseline {

@@ -1540,10 +1540,19 @@ fn string_substr(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 pub(super) fn string_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let text = this_str(rt, args)?;
-    let needle = js_to_string(rt, arg(args, 1))?;
-    let needle = Gc::<Str>::exact(needle).expect("ToString returns a string");
-    let from = clamped(rt, arg(args, 2), string::utf16_len(text), 0)?;
+    let position = arg(args, 2);
+    let (text, needle, from) = if position.is_undefined()
+        && let Some(text) = Gc::<Str>::exact(arg(args, 0))
+        && let Some(needle) = Gc::<Str>::exact(arg(args, 1))
+    {
+        (text, needle, 0)
+    } else {
+        let text = this_str(rt, args)?;
+        let needle = js_to_string(rt, arg(args, 1))?;
+        let needle = Gc::<Str>::exact(needle).expect("ToString returns a string");
+        let from = clamped(rt, position, string::utf16_len(text), 0)?;
+        (text, needle, from)
+    };
     Ok(string::utf16_find::<false>(text, needle, from).map_or_else(|| int_value(-1), index_value))
 }
 

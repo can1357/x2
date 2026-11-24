@@ -55,6 +55,21 @@ pub(super) fn find_range(
             Direction::Reverse => end,
         });
     }
+    // indexOf and includes need one match, not an iterator over all of them.
+    // For Latin-1 the byte offset is already the requested code-point offset.
+    if matches!(direction, Direction::Forward)
+        && let (Some(haystack), Some(pattern)) = (text.narrow(), needle.narrow())
+    {
+        let haystack = &haystack[start..end];
+        let at = if let &[unit] = pattern {
+            memchr::memchr(unit, haystack)
+        } else if haystack.len() < 64 {
+            short_find(haystack, pattern, 0)
+        } else {
+            memmem::find(haystack, pattern)
+        };
+        return at.map(|at| start + at);
+    }
     let mut found = None;
     let Ok(()) = occurrences::<Infallible>(text, needle, start, end, direction, |at| {
         found = Some(at);
@@ -136,7 +151,7 @@ pub(super) fn occurrences<E>(
 }
 
 /// [`occurrences`] over Latin-1 units, offsets reported from `base`: `memchr` for a
-/// one-unit needle, a first-unit scan below 64 units ([`short_find`], where a prepared
+/// one-unit needle, a short scan below 64 units (where a prepared
 /// finder or a rolling hash costs more than it saves), `memmem` otherwise.
 fn narrow_occurrences<E>(
     haystack: &[u8],
@@ -182,15 +197,43 @@ fn narrow_occurrences<E>(
 }
 
 /// The first offset at or after `from` where the nonempty `needle` occurs in `haystack`:
-/// each candidate's first unit, then the rest.
+/// filter eight candidate starts by the first and last bytes at once. This avoids
+/// the setup cost of a prepared searcher without a branch per byte on misses.
 fn short_find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    let (&first, rest) = needle.split_first()?;
-    let last = haystack.len().checked_sub(needle.len())?;
-    (from..=last).find(|&at| haystack[at] == first && haystack[at + 1..at + needle.len()] == *rest)
+    let (&first, &last) = (needle.first()?, needle.last()?);
+    let hay = haystack.get(from..)?;
+    let count = hay.len().checked_sub(needle.len())? + 1;
+    let heads = &hay[..count];
+    let tails = &hay[needle.len() - 1..];
+    let matches = |at: usize| {
+        // SAFETY: at is a candidate offset in 0..count; a full needle fits there.
+        unsafe { equal_bytes(hay.as_ptr().add(at), needle.as_ptr(), needle.len()) }
+    };
+    let (head_words, head_tail) = heads.as_chunks::<8>();
+    let (tail_words, tail_tail) = tails.as_chunks::<8>();
+    let firsts = u64::from_le_bytes([first; 8]);
+    let lasts = u64::from_le_bytes([last; 8]);
+    for (i, (heads, tails)) in head_words.iter().zip(tail_words).enumerate() {
+        let diff = (u64::from_le_bytes(*heads) ^ firsts) | (u64::from_le_bytes(*tails) ^ lasts);
+        // A zero byte sets its high bit; a borrow can also flag a later lane,
+        // which is harmless because the full match is always checked.
+        let mut candidates = diff.wrapping_sub(0x0101_0101_0101_0101) & !diff & 0x8080_8080_8080_8080;
+        while candidates != 0 {
+            let at = i * 8 + (candidates.trailing_zeros() / 8) as usize;
+            if matches(at) {
+                return Some(from + at);
+            }
+            candidates &= candidates - 1;
+        }
+    }
+    let base = head_words.len() * 8;
+    head_tail.iter().zip(tail_tail).enumerate().find_map(|(i, (&a, &b))| {
+        (a == first && b == last && matches(base + i)).then_some(from + base + i)
+    })
 }
 
 /// The last offset where the nonempty `needle` occurs in `haystack` ending at or before
-/// `stop`, as [`short_find`] compares.
+/// `stop`, comparing the leading byte before the rest.
 fn short_rfind(haystack: &[u8], needle: &[u8], stop: usize) -> Option<usize> {
     let (&first, rest) = needle.split_first()?;
     let last = stop.checked_sub(needle.len())?;
@@ -638,6 +681,21 @@ fn kept_maximum(text: Gc<Str>, old: Gc<Str>, count: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{short_find, short_rfind};
+
+    #[test]
+    fn short_find_checks_packed_candidates_and_partial_words() {
+        // Same ends with different middles, high bytes and adjacent zero/one
+        // differences exercise the packed filter, including borrow false positives.
+        let hay = b"\xffaba\xfeaba\xffaca\xfeaca\xffaba\xffaba\xffac";
+        for width in 1..=hay.len() {
+            for needle in hay.windows(width) {
+                for from in 0..=hay.len() {
+                    let expected = hay[from..].windows(width).position(|w| w == needle);
+                    assert_eq!(short_find(hay, needle, from), expected.map(|at| from + at));
+                }
+            }
+        }
+    }
 
     #[test]
     fn short_scans_find_every_occurrence_from_both_ends() {

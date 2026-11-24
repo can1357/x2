@@ -1696,34 +1696,41 @@ pub unsafe extern "C" fn service(
     }
 }
 
-/// A back edge reached the loop header `header`, which carries a trace's anchor.
-///
-/// Runs the trace from the frame at `base` (its fast entry, else the engine) and reports where control
+/// Runs the trace at a loop header or function entry from the frame at `base`
+/// (its fast entry, else the engine) and reports where control
 /// went: [`STEP_NEXT`] when it declined (baseline code runs the header), a transfer to the
 /// boundary the trace left at, or a driver word.
 ///
 /// # Safety
-/// As [`step`]; the frame's slots hold the state at the boundary `header`.
+/// As [`step`]; the frame's slots hold the state at `header`, `kbase` belongs to the
+/// frame, and `loaded` is its live entry slot if the caller already looked it up, else null.
 pub unsafe extern "C" fn enter_trace(
-    _shared: *const Shared,
+    shared: *const Shared,
     th: *mut Thread,
     header: *const Ins,
     base: *mut Value,
-    _unused: *const Ins,
+    kbase: *const Value,
+    loaded: *const EntrySlot,
 ) -> u64 {
-    // SAFETY: caller contract.
+    // SAFETY: caller contract. No safepoint separates the slot load from its claim.
     unsafe {
-        (*th).pc = header;
-        (*th).base = base;
-        let word = match vm::jit_api::fast_enter(th, header, base, kbase_of(base)) {
-            Some(word) => word,
-            None => match vm::jit_api::engine(th) {
+        let code = vm::code::running_code_at(kbase);
+        let slot = if loaded.is_null() { code.jit_slot(header) } else { loaded };
+        let word = if let Some(slot) = slot.as_ref()
+            && slot.try_claim(th, header, base, code)
+        {
+            vm::jit_api::run_claimed(th, slot, base, kbase)
+        } else {
+            // A successful claim publishes the boundary itself.
+            (*th).pc = header;
+            (*th).base = base;
+            match vm::jit_api::engine(th) {
                 Some(engine) => engine.enter(th, header, base),
                 None => NOT_ENTERED,
-            },
+            }
         };
-        if word != NOT_ENTERED && (*_shared).count_transitions {
-            (*_shared).trace_entries.set((*_shared).trace_entries.get() + 1);
+        if word != NOT_ENTERED && (*shared).count_transitions {
+            (*shared).trace_entries.set((*shared).trace_entries.get() + 1);
         }
         match word {
             NOT_ENTERED => STEP_NEXT,
@@ -1746,6 +1753,16 @@ pub unsafe extern "C" fn enter_trace(
         }
     }
 }
+
+/// The signature of [`enter_trace`] for the emitted call sites.
+type TraceFn = unsafe extern "C" fn(
+    *const Shared,
+    *mut Thread,
+    *const Ins,
+    *mut Value,
+    *const Value,
+    *const EntrySlot,
+) -> u64;
 
 /// The CPU sampler's request found pending at a frame change of baseline code (`--cpu-prof`):
 /// takes the sample at `pc` in the frame at `base`, charging that frame's caller when it was

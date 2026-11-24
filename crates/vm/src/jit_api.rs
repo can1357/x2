@@ -464,34 +464,53 @@ pub unsafe fn claim(
     unsafe {
         let code = running_code_at(kbase);
         let pointer = code.jit_slot(start);
-        if pointer.is_null() {
-            return pointer;
+        match pointer.as_ref() {
+            Some(slot) if slot.try_claim(th, start, base, code) => pointer,
+            _ => core::ptr::null(),
         }
-        let slot = &*pointer;
-        let left = slot.untimed.get();
-        if left == 0 || slot.pc != start {
-            return core::ptr::null();
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl EntrySlot {
+    /// Checks and prepares an entry after the caller has loaded this slot.
+    ///
+    /// # Safety
+    /// As [`claim`]; this is a live slot of `code`, the code of the frame at `base`.
+    #[inline]
+    pub unsafe fn try_claim(
+        &self,
+        th: *mut Thread,
+        start: *const Ins,
+        base: *mut Value,
+        code: Gc<Code>,
+    ) -> bool {
+        let left = self.untimed.get();
+        if left == 0 || self.pc != start {
+            return false;
         }
-        if slot.trace && VmThread::from_thread_ref(th).jit_local.decline_once.get() == start.addr()
-        {
-            return core::ptr::null();
-        }
-        {
-            let thread = &*th;
-            if base.wrapping_add(slot.extent.get() as usize) > thread.stack_end
-                || thread.depth.saturating_add(slot.frames.get()) > thread.recursion_limit()
+        // SAFETY: caller contract; nothing here can run Python or invalidate the slot.
+        unsafe {
+            if self.trace
+                && VmThread::from_thread_ref(th).jit_local.decline_once.get() == start.addr()
             {
-                return core::ptr::null();
+                return false;
             }
+            let thread = &*th;
+            if base.wrapping_add(self.extent.get() as usize) > thread.stack_end
+                || thread.depth.saturating_add(self.frames.get()) > thread.recursion_limit()
+            {
+                return false;
+            }
+            self.untimed.set(left - 1);
+            self.entries.set(self.entries.get() + 1);
+            if self.entry {
+                enter_frame(th, code, base);
+            }
+            (*th).pc = start;
+            (*th).base = base;
         }
-        slot.untimed.set(left - 1);
-        slot.entries.set(slot.entries.get() + 1);
-        if slot.entry {
-            enter_frame(th, code, base);
-        }
-        (*th).pc = start;
-        (*th).base = base;
-        pointer
+        true
     }
 }
 
@@ -501,6 +520,7 @@ pub unsafe fn claim(
 /// `slot` was just claimed ([`claim`]) for the frame at `base` (KBASE `kbase`) on the running
 /// thread `th`.
 #[cfg(not(target_family = "wasm"))]
+#[inline]
 pub unsafe fn run_claimed(
     th: *mut Thread,
     slot: &EntrySlot,
@@ -535,9 +555,12 @@ pub unsafe fn enter_frame(th: *mut Thread, code: Gc<Code>, base: *mut Value) {
     // SAFETY: caller contract.
     unsafe {
         note_top(&mut *th, base.add(code.framesize()));
-        let first = base.add(code.clear_start());
-        for index in 0..code.nlocals().saturating_sub(code.clear_start()) {
-            first.add(index).write(Value::UNBOUND);
+        let start = code.clear_start();
+        let first = base.add(start);
+        for index in 0..code.nlocals().saturating_sub(start) {
+            // As in the interpreter's ENTER: keep the stores inline rather than calling
+            // memset_pattern16 for the non-parameter locals of every function entry.
+            first.add(index).write_volatile(Value::UNBOUND);
         }
     }
 }

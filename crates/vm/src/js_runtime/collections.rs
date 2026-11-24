@@ -288,7 +288,7 @@ impl CollectionMethod {
                 table.set_existing(rt, storage, key, value).then_some(receiver)
             }
             Self::Has => Some(Value::from_bool(table.has(key))),
-            Self::Delete => table.delete_existing_noalloc(key).map(Value::from_bool),
+            Self::Delete => table.delete_noalloc(key).ok().map(Value::from_bool),
         }
     }
 }

@@ -94,9 +94,11 @@ unsafe extern "C" fn receiver_call(
     if tool_active(rt) {
         return Value::MISSING.to_bits();
     }
-    let args = [a0, a1, a2];
-    let count = usize::try_from(count).unwrap_or(0).min(args.len());
-    to_abi(objects::call::call_with_self(rt, callee, this, &args[..count], Value::NONE))
+    // The ABI already passes the complete call window. Include `this` here
+    // instead of copying the arguments again to prepend it in call_with_self.
+    let args = [this, a0, a1, a2];
+    let count = usize::try_from(count).unwrap_or(0).min(args.len() - 1);
+    to_abi(objects::call::call(rt, callee, &args[..=count], Value::NONE))
 }
 
 unsafe extern "C" fn deep_equals(th: *mut Thread, a: Value, b: Value, strict: Value) -> u64 {

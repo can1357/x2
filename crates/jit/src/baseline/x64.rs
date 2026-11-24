@@ -30,7 +30,7 @@ use vm::cpu_profile::Charge;
 use super::plan::*;
 use super::{
     Assembled, Far, ITER_EXHAUSTED, ITER_ITEM, ITER_MISS, ITER_ROW, Input, RECOMPILE_MISSES,
-    RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, SampleFn, Shared, allocate_instance,
+    RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, SampleFn, Shared, TraceFn, allocate_instance,
     anchored_byte, build_list, build_tuple, dict_item, dict_leaf, dict_remove, dict_store,
     enter_trace, exc_match, get_iter, instruction_len, iter_native, js, list_append, make_function,
     membership, recompile, record_offsets, return_pcs, sample, service, step,
@@ -890,8 +890,9 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.mov(RDI, SHARED);
     asm.mov(RSI, TH);
     asm.mov(RCX, BASE);
-    asm.imm(R8, 0);
-    let trace_entry: HelperFn = enter_trace;
+    asm.mov(R8, KBASE);
+    asm.imm(R9, 0);
+    let trace_entry: TraceFn = enter_trace;
     asm.imm(R11, (trace_entry as usize) as u64);
     asm.e(|e| e.call_r(R11));
     asm.test(RAX);
@@ -997,15 +998,15 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     let step_fn: HelperFn = step;
     let service_fn: HelperFn = service;
     let recompile_fn: HelperFn = recompile;
-    let trace_fn: HelperFn = enter_trace;
+    let trace_fn: TraceFn = enter_trace;
     for (label, helper) in [
-        (step_stub, step_fn),
-        (service_stub, service_fn),
-        (recompile_stub, recompile_fn),
-        (trace_stub, trace_fn),
+        (step_stub, step_fn as usize),
+        (service_stub, service_fn as usize),
+        (recompile_stub, recompile_fn as usize),
+        (trace_stub, trace_fn as usize),
     ] {
         asm.bind(label);
-        asm.imm(R11, (helper as usize) as u64);
+        asm.imm(R11, helper as u64);
         asm.e(|e| e.jmp_r(R11));
     }
     asm.bind(sample_stub);
@@ -1615,7 +1616,12 @@ impl Compiler<'_, '_> {
         self.asm.jmp(self.pcs[target]);
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(trace);
-        self.helper_args(target, None);
+        // RDX still holds the header whose JLOOP byte we tested.
+        self.asm.mov(RDI, SHARED);
+        self.asm.mov(RSI, TH);
+        self.asm.mov(RCX, BASE);
+        self.asm.mov(R8, KBASE);
+        self.asm.imm(R9, 0);
         self.asm.call_far(Far::EnterTrace);
         let leave = self.to_leave;
         self.asm.test(RAX);
@@ -2816,16 +2822,20 @@ impl Compiler<'_, '_> {
         if self.input.entry_traces {
             let (body, hook) = (self.asm.label(), self.asm.label());
             self.asm.imm(R11, code.jit_entry_address().addr() as u64);
-            self.asm.ld(R10, R11, 0);
-            self.asm.test(R10);
+            self.asm.ld(R9, R11, 0);
+            self.asm.test(R9);
             self.asm.jcc(Cond::E, body);
-            self.asm.ldb(R10, R10, core::mem::offset_of!(vm::jit_api::EntrySlot, trace) as i64);
+            self.asm.ldb(R10, R9, core::mem::offset_of!(vm::jit_api::EntrySlot, trace) as i64);
             self.asm.test(R10);
             self.asm.jcc(Cond::Ne, hook);
             self.asm.bind(body);
             let section = core::mem::replace(&mut self.asm.section, Section::Cold);
             self.asm.bind(hook);
-            self.helper_args(pc, None);
+            self.asm.mov(RDI, SHARED);
+            self.asm.mov(RSI, TH);
+            self.asm.lea(RDX, KBASE, self.delta(pc));
+            self.asm.mov(RCX, BASE);
+            self.asm.mov(R8, KBASE);
             self.asm.call_far(Far::EnterTrace);
             self.asm.test(RAX);
             self.asm.jcc(Cond::Ne, self.to_leave);
