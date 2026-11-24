@@ -1447,6 +1447,10 @@ check(/\p{Emoji}/u.test("1") && !/\p{Emoji}/u.test("a"), "Emoji");
 check(/[\p{Emoji_Modifier}&&\p{EMod}]/v.test("🏿") && !/\p{EMod}/u.test("👋"), "Emoji_Modifier");
 check(/[\p{Extended_Pictographic}&&\p{ExtPict}]/v.test("🚀") && !/\p{ExtPict}/u.test("1"), "Extended_Pictographic");
 check(/[\p{Regional_Indicator}&&\p{RI}]/v.test("🇺") && !/\p{RI}/u.test("U"), "Regional_Indicator");
+for (const flags of ["", "u"]) {
+    const m = new RegExp("[[](?<letter>[a-z])\\1", flags).exec("[aa");
+    check(m[1] === "a" && m.groups.letter === "a", "capture after literal opening bracket");
+}
 const family = "\u{1f469}\u200d\u{1f469}\u200d\u{1f466}";
 check(/^\p{RGI_Emoji}/v.exec(family + "!")[0] === family, "longest RGI sequence before a single emoji");
 check(/^[\p{RGI_Emoji_Flag_Sequence}]$/v.test("🇬🇷") && !/^\p{RGI_Emoji}$/v.test("x"), "string-valued property");

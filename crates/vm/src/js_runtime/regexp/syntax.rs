@@ -49,7 +49,7 @@ type Result<T, E = &'static str> = core::result::Result<T, E>;
 
 /// Parses `source` (code units, or code points with `unicode`).
 pub(super) fn parse(source: &[u32], unicode: bool, sets: bool, mode: Mode) -> Result<Pattern> {
-    let (captures, names) = prescan(source, unicode)?;
+    let (captures, names) = prescan(source, unicode, sets)?;
     let mut parser = Parser {
         src: source,
         pos: 0,
@@ -90,7 +90,7 @@ fn hex_value(c: u32) -> Option<u32> {
 
 /// Counts the capture groups and collects the group names before parsing, since a
 /// backreference may precede its group.
-fn prescan(src: &[u32], unicode: bool) -> Result<(usize, Vec<(String, usize)>)> {
+fn prescan(src: &[u32], unicode: bool, sets: bool) -> Result<(usize, Vec<(String, usize)>)> {
     let mut count = 0;
     let mut names = Vec::new();
     let mut index = 0;
@@ -101,7 +101,9 @@ fn prescan(src: &[u32], unicode: bool) -> Result<(usize, Vec<(String, usize)>)> 
             index += 2;
             continue;
         }
-        if c == ch(b'[') {
+        // Only `v` nests character classes. In `[[]` the second `[` is a literal,
+        // so captures after `]` still need registers and may be referenced forward.
+        if c == ch(b'[') && (sets || class_depth == 0) {
             class_depth += 1;
         } else if c == ch(b']') && class_depth > 0 {
             class_depth -= 1;
