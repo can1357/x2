@@ -763,6 +763,19 @@ impl Descriptor {
         }
     }
 
+    /// A writable, configurable value that is not enumerable (the state builtins keep on
+    /// their instances, as an `Error`'s `line` and `column`).
+    pub(super) const fn hidden(value: Value) -> Self {
+        Self {
+            value: Some(value),
+            getter: None,
+            setter: None,
+            enumerable: Some(false),
+            configurable: Some(true),
+            writable: Some(true),
+        }
+    }
+
     /// The descriptor `SetIntegrityLevel` applies to one key: non-configurable, and for a
     /// frozen data property also non-writable.
     pub(super) const fn locked(writable: Option<bool>) -> Self {

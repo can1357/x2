@@ -1,8 +1,5 @@
-//! `internal:jsc`: the natives behind `bun:jsc` (lib/ts/bun/jsc.ts) and the structured
-//! serializer (lib/ts/internal/serialize.ts).
+//! `internal:jsc`: the natives behind `bun:jsc` (lib/ts/bun/jsc.ts).
 //!
-//! - `isOrdinaryObject(value)`: whether the serializer writes `value` as a plain object (an
-//!   ordinary dictionary or an instance of JS classes only), as `structuredClone` decides;
 //! - `isConcatenation(value)`: whether `value` is a string built by concatenation, x2's
 //!   counterpart of a JSC rope;
 //! - `tracesInstalled(fn)`, `traceAborts(fn)`, `compileTime(fn)`: the JIT engine's tallies
@@ -20,7 +17,7 @@ use objects::dict::{self, Dict};
 use objects::string::{self, Str};
 use objects::{Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet};
 
-use super::{add_natives, globals, number_value, structured_clone};
+use super::{add_natives, globals, number_value};
 use crate::code::{Code, JitPolicy};
 use crate::function::Function;
 use crate::jit_api::{CodeCounters, code_counters};
@@ -28,14 +25,6 @@ use crate::registry::StateKey;
 use crate::state::VmThread;
 
 static JSC_MODULE: StateKey = StateKey::new("js.library.jsc");
-
-static IS_ORDINARY_OBJECT: NativeSig = NativeSig {
-    entry: is_ordinary_object_typed as *const (),
-    thread: true,
-    args: &[SigArg::Value],
-    ret: SigRet::Bool,
-    effects: SigEffects::READS,
-};
 
 static IS_CONCATENATION: NativeSig = NativeSig {
     entry: is_concatenation_typed as *const (),
@@ -102,8 +91,6 @@ static SET_RANDOM_SEED: NativeSig = NativeSig {
 };
 
 static FUNCTIONS: &[MethodDef] = &[
-    MethodDef::method("isOrdinaryObject", NativeFn::JsOneArg(is_ordinary_object))
-        .with_sig(&IS_ORDINARY_OBJECT),
     MethodDef::method("isConcatenation", NativeFn::JsOneArg(is_concatenation))
         .with_sig(&IS_CONCATENATION),
     MethodDef::method("tracesInstalled", NativeFn::JsOneArg(traces_installed))
@@ -146,19 +133,6 @@ fn code_of(value: Value) -> Option<Gc<Code>> {
 /// The engine's tallies for `value`'s code; zeros for anything else.
 fn counters(vm: &VmThread, value: Value) -> CodeCounters {
     code_of(value).map_or_else(CodeCounters::default, |code| code_counters(vm, code))
-}
-
-fn ordinary(rt: &Rt, value: Value) -> bool {
-    structured_clone::is_ordinary_dict(rt, value) || structured_clone::is_class_instance(rt, value)
-}
-
-fn is_ordinary_object(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
-    Ok(Value::from_bool(ordinary(rt, value)))
-}
-
-extern "C" fn is_ordinary_object_typed(th: *mut Thread, value: Value) -> bool {
-    // SAFETY: compiled code passes the running thread.
-    ordinary(&unsafe { VmThread::from_thread_ref(th) }.rt, value)
 }
 
 fn concatenation(value: Value) -> bool {

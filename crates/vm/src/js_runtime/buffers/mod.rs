@@ -1141,6 +1141,34 @@ pub(crate) fn clone_array_buffer(rt: &mut Rt, value: Value) -> PyResult<Option<V
     Ok(Some(copy))
 }
 
+/// Lends the visible bytes of the `ArrayBuffer` or `SharedArrayBuffer` `value` to `body`,
+/// with its `maxByteLength` when it is resizable (growable); `None` when `value` is no buffer
+/// or is detached. `internal:serialize` copies buffers and checks views through here.
+pub(crate) fn with_buffer_bytes<R>(value: &Value, body: impl FnOnce(&[u8], Option<usize>) -> R) -> Option<R> {
+    let buffer = array_buffer(value)?;
+    let cell = buffer.cell.get();
+    cell.sync_shared();
+    let (data, length) = cell.live_span()?;
+    let max = buffer.has(BUFFER_RESIZABLE).then(|| buffer.max_byte_length.get());
+    // SAFETY: the span is live, and `body` gets no runtime to run guest code with, so nothing
+    // detaches, shrinks or frees the storage meanwhile.
+    Some(body(unsafe { core::slice::from_raw_parts(data, length) }, max))
+}
+
+/// A fresh owned `ArrayBuffer` holding a copy of `bytes`, resizable up to `max` (at least
+/// `bytes.len()`) when given.
+///
+/// # Errors
+/// `RangeError` when the storage cannot be allocated.
+pub(crate) fn array_buffer_from_bytes(rt: &mut Rt, bytes: &[u8], max: Option<usize>) -> PyResult<Value> {
+    let (value, cell) = owned_array_buffer(rt, bytes.len(), max)?;
+    if let Some((data, _)) = cell.live_span() {
+        // SAFETY: the fresh storage holds at least `bytes.len()` bytes and is not `bytes`.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+    }
+    Ok(value)
+}
+
 /// Why `value.transfer()` (no argument) would fail, without running guest code; `None` when
 /// it succeeds.
 pub(crate) fn transfer_refusal(_rt: &Rt, value: &Value) -> Option<&'static str> {

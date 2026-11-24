@@ -42,7 +42,7 @@ import * as io from "internal:spawn";
 import * as natives from "internal:worker";
 import { codedError, invalidArgType } from "internal:errors";
 import { registerMessagePortTransfer } from "internal:clone";
-import { deserialize, serialize, setMessagePortBrand } from "internal:serialize";
+import { deserialize, serialize } from "internal:serialize";
 import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 
@@ -483,8 +483,8 @@ export function receiveMessageOnPort(port: MessagePort): { message: unknown } | 
 	return { message: unpack(entry) };
 }
 
+// The brand is also how `internal:serialize` recognizes a port.
 const isMessagePort = (value: unknown): boolean => endpointOf(value) !== undefined;
-setMessagePortBrand(isMessagePort);
 registerMessagePortTransfer(isMessagePort, (ports: MessagePort[]) => {
 	const handles: Dynamic[] = [];
 	for (let i = 0; i < ports.length; i++) handles.push(endpointOf(ports[i])!.handle);

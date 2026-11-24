@@ -85,6 +85,7 @@ pub(crate) mod tsconfig;
 pub mod typed_array;
 mod resource;
 mod selfhosted;
+mod serialize;
 mod structured_clone;
 mod symbols;
 mod uri;
@@ -1464,6 +1465,9 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:clone" {
         return structured_clone::clone_module(vm_of(rt));
+    }
+    if spec == "internal:serialize" {
+        return serialize::module(vm_of(rt));
     }
     #[cfg(all(unix, not(target_os = "emscripten")))]
     if spec == "internal:ffi" {

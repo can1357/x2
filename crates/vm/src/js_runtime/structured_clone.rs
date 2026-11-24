@@ -129,7 +129,9 @@ fn register_port_transfer(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
     Ok(Value::UNDEFINED)
 }
 
-fn is_message_port(rt: &mut Rt, value: Value) -> PyResult<bool> {
+/// Whether `value` is a `MessagePort`, by the brand `node:worker_threads` registered (false
+/// before it loads).
+pub(super) fn is_message_port(rt: &mut Rt, value: Value) -> PyResult<bool> {
     let brand = vm_of(rt).state(&PORT_BRAND);
     Ok(!brand.is_unbound() && call::call(rt, brand, &[value], Value::NONE)? == Value::TRUE)
 }
@@ -201,7 +203,7 @@ const HAS_MESSAGE: i64 = 1;
 const HAS_CAUSE: i64 = 2;
 
 /// The error constructors a cloned error can have, by `name`; any other name is `Error`.
-static ERROR_KINDS: [(&TypeKey, &str); 7] = [
+pub(super) static ERROR_KINDS: [(&TypeKey, &str); 7] = [
     (&JS_ERROR_TYPE, "Error"),
     (&JS_EVAL_ERROR_TYPE, "EvalError"),
     (&JS_RANGE_ERROR_TYPE, "RangeError"),
@@ -635,7 +637,7 @@ impl Cloner {
 }
 
 /// The table of a fresh `Map`/`Set` `collection`.
-fn new_table(rt: &mut Rt, collection: Value, is_map: bool) -> PyResult<Value> {
+pub(super) fn new_table(rt: &mut Rt, collection: Value, is_map: bool) -> PyResult<Value> {
     // Asking for the size creates the table of a fresh collection.
     collections::len(rt, collection)?;
     collections::trace_storage(rt, collection, is_map)
@@ -643,7 +645,7 @@ fn new_table(rt: &mut Rt, collection: Value, is_map: bool) -> PyResult<Value> {
 }
 
 /// Adds `key` (with `item` for a `Map`) to a collection table, as `set`/`add` do.
-fn insert(rt: &mut Rt, storage: Value, key: Value, item: Option<Value>) -> PyResult<()> {
+pub(super) fn insert(rt: &mut Rt, storage: Value, key: Value, item: Option<Value>) -> PyResult<()> {
     if let Some(stored) = collections::trace_store(rt, storage, key, item) {
         return stored;
     }

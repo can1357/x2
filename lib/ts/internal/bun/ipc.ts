@@ -8,7 +8,7 @@
 //   `internal:serialize`; type 1 is the version packet (payload-less, length = version 2),
 //   2 a message, 3 an internal message, 4 a message whose Buffers are restored on receipt
 //   (`[message, buffers]` envelope, `internal/serialization_buffers`). The sender opens with
-//   the version packet. The serializer loads on the first advanced message.
+//   the version packet.
 // The socket is read and written through the host reactor (ADR 0185) under one watch, whose
 // writable interest is on only while a backlog waits; a send the socket cannot take now
 // stays queued (`send` returns false) and goes out when it drains. When the peer goes away
@@ -18,7 +18,7 @@ import * as io from "internal:spawn";
 import * as errno from "py:errno";
 import { nextTick } from "internal:loop";
 import { Buffer } from "node:buffer";
-import * as natives from "internal:modules";
+import { deserialize, serialize } from "internal:serialize";
 import { codedError } from "internal:errors";
 import { systemError } from "internal:bun/errors";
 
@@ -96,14 +96,6 @@ function restoreBuffers(envelope: unknown): unknown {
 	return envelope[0];
 }
 
-/** `internal:serialize` (`serialize`/`deserialize`), loaded when first needed. */
-let serializer: Dynamic = null;
-
-function structured(): Dynamic {
-	serializer ??= natives.builtin("internal:serialize");
-	return serializer;
-}
-
 function header(type: number, length: number): Uint8Array {
 	const bytes = new Uint8Array(5);
 	bytes[0] = type;
@@ -128,7 +120,7 @@ function encode(mode: Mode, message: unknown, internal: boolean): Uint8Array {
 			type = T_BUFFERS;
 		}
 	}
-	const payload: Uint8Array = structured().serialize(value);
+	const payload: Uint8Array = serialize(value);
 	const out = new Uint8Array(5 + payload.length);
 	out.set(header(type, payload.length), 0);
 	out.set(payload, 5);
@@ -295,7 +287,7 @@ export class IpcChannel {
 			if (data.length - start - 5 < length) break;
 			const payload = data.slice(start + 5, start + 5 + length);
 			start += 5 + length;
-			let message: unknown = structured().deserialize(payload);
+			let message: unknown = deserialize(payload);
 			if (type === T_BUFFERS) message = restoreBuffers(message);
 			this.#hooks.message(message, type === T_INTERNAL);
 		}
