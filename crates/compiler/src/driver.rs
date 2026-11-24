@@ -276,6 +276,8 @@ impl Unit {
 pub struct Compiler<'a> {
     /// The tree being compiled.
     pub ast: &'a Ast,
+    /// Last source line located; children of an expression usually share it.
+    location_line: u32,
     /// Its scopes.
     pub symbols: &'a SymbolTable,
     filename: Box<str>,
@@ -345,6 +347,7 @@ impl<'a> Compiler<'a> {
         Self {
             ast,
             symbols,
+            location_line: 1,
             filename: filename.into(),
             units: Vec::new(),
             scratch: ScratchStack::default(),
@@ -461,7 +464,8 @@ impl<'a> Compiler<'a> {
 
     /// Attributes the following instructions to `span`; returns the previous location.
     pub fn set_location(&mut self, span: Span) -> Location {
-        let (start, end) = self.ast.positions(span);
+        let (start, end) = self.ast.lines().byte_positions_near(span, self.location_line);
+        self.location_line = start.line;
         let location = Location {
             line: start.line,
             end_line: end.line,

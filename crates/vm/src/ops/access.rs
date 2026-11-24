@@ -1022,15 +1022,8 @@ rt_path!(dict_or_deref(mapping: Value, name: Value, cell_index: usize) rt => {
         Ok(value)
     })(); to_abi(result)
 });
-/// Returns the generic F6 callee/receiver pair, respecting inline and real-dict shadowing.
-pub fn method_lookup(rt: &mut Rt, object: Value, name: Value) -> PyResult<(Value, Value)> {
-    if let Some(method) = attrs::unbound_method(rt, object, name)? {
-        return Ok((method, object));
-    }
-    attribute::getattr(rt, object, name).map(|value| (value, Value::NO_SELF))
-}
 rt_path!(load_method(object: Value, name: Value, receiver: *mut Value) rt => {
-    let result = method_lookup(rt, object, name).map(|(function, self_value)| {
+    let result = attrs::method_lookup(rt, object, name).map(|(function, self_value)| {
         // SAFETY: verified F6 output slot, committed only after successful lookup.
         unsafe { receiver.write(self_value) };
         function

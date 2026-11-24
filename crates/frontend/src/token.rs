@@ -115,6 +115,22 @@ impl LineIndex {
         (start, end)
     }
 
+    /// As [`Self::byte_positions`], with a 1-based hint for a compiler walking
+    /// nearby expressions. A stale or out-of-range hint changes no position.
+    #[inline]
+    pub fn byte_positions_near(&self, span: Span, hint: u32) -> (Position, Position) {
+        if let Some(&lo) = self.starts.get(hint.wrapping_sub(1) as usize)
+            && lo <= span.lo && lo <= span.hi
+            && self.starts.get(hint as usize).is_none_or(|&hi| span.lo < hi && span.hi < hi)
+        {
+            return (
+                Position { line: hint, col: span.lo - lo },
+                Position { line: hint, col: span.hi - lo },
+            );
+        }
+        self.byte_positions(span)
+    }
+
     /// Position with the column in code points, the `tokenize` module's convention.
     pub fn char_position(&self, src: &str, offset: u32) -> Position {
         let line = self.line(offset);
@@ -539,10 +555,12 @@ mod tests {
         );
         assert_eq!(index.byte_position(0), Position { line: 1, col: 0 });
         for hi in [one, one + 1, index.line_start(2), src.len() as u32] {
-            assert_eq!(
-                index.byte_positions(Span::new(one, hi)),
-                (index.byte_position(one), index.byte_position(hi))
-            );
+            let span = Span::new(one, hi);
+            let expected = (index.byte_position(one), index.byte_position(hi));
+            assert_eq!(index.byte_positions(span), expected);
+            for hint in [0, 1, 2, 3, u32::MAX] {
+                assert_eq!(index.byte_positions_near(span, hint), expected);
+            }
         }
     }
 

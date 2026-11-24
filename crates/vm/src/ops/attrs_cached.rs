@@ -23,7 +23,7 @@ use objects::instance::Instance;
 use objects::string::Str;
 use objects::{Gc, Rt, Type, attribute, attrs, descr, instance};
 
-use super::access::{LOAD_ATTR, LOAD_METHOD, STORE_ATTR, method_lookup};
+use super::access::{LOAD_ATTR, LOAD_METHOD, STORE_ATTR};
 use super::items_cached::watched;
 use crate::code::{AttrCache, Code, POLY_WAYS, PolyAttr, PolyEntry, attr_site};
 use crate::function::Function;
@@ -1168,7 +1168,7 @@ pub unsafe extern "C" fn method_and_specialise(
         let rt = unsafe { Rt::from_thread(th) };
         // SAFETY: live record's immutable name.
         let name = unsafe { (*site).name };
-        let Ok((function, self_value)) = method_lookup(rt, object, name) else {
+        let Ok((function, self_value)) = attrs::method_lookup(rt, object, name) else {
             return Value::ERR.to_bits();
         };
         let plan = if let Ok(plan) = method_plan(rt, object, name) {

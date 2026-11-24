@@ -408,19 +408,30 @@ pub fn instance_attribute(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Opti
 ///
 /// Never materialises or allocates; runs no Python code for `str` names.
 pub fn unbound_method(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
-    let ty = rt.type_of(obj);
-    let Some(key) = Gc::<Str>::downcast(name) else {
-        return Ok(None);
-    };
-    if !attribute::uses_generic_getattribute(rt, ty) {
-        return Ok(None);
-    }
-    let Some(method) = mro::lookup_cached(rt, ty, key)
-        .filter(|&value| rt.type_of(value).has_flags(TypeFlags::METHOD_DESCRIPTOR))
-    else {
-        return Ok(None);
-    };
+    let Some(method) = callable_descriptor(rt, obj, name) else { return Ok(None) };
     Ok(instance_attribute(rt, obj, name)?.is_none().then_some(method))
+}
+
+/// Generic `LOAD_METHOD` / `PyObject_VectorcallMethod` lookup. Return an instance's
+/// override directly, without a second lookup (a dict key comparison can run Python).
+pub fn method_lookup(rt: &mut Rt, obj: Value, name: Value) -> PyResult<(Value, Value)> {
+    if let Some(method) = callable_descriptor(rt, obj, name) {
+        return Ok(match instance_attribute(rt, obj, name)? {
+            Some(shadow) => (shadow, Value::NO_SELF),
+            None => (method, obj),
+        });
+    }
+    attribute::getattr(rt, obj, name).map(|value| (value, Value::NO_SELF))
+}
+
+fn callable_descriptor(rt: &Rt, obj: Value, name: Value) -> Option<Value> {
+    let ty = rt.type_of(obj);
+    let key = Gc::<Str>::downcast(name)?;
+    if !attribute::uses_generic_getattribute(rt, ty) {
+        return None;
+    }
+    mro::lookup_cached(rt, ty, key)
+        .filter(|&value| rt.type_of(value).has_flags(TypeFlags::METHOD_DESCRIPTOR))
 }
 
 /// Moves `obj`'s inline values into a real dict (if it still has inline values) before its

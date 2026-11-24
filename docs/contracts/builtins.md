@@ -478,6 +478,11 @@ tool is `corpus/tools/native_diff.py` (`dump` under any interpreter, `diff`, `co
   file from `open()` carry) do not disable the direct path.
   A fused ASCII formatting-and-write plan is laid out in the sink caller's stack
   workspace; its piece table and digit buffer are not copied back as a return value.
+- **HTTP header reads**: `http.client` and `http.server` can decode ordinary Compat32
+  fields directly from an exact `BufferedReader`'s read-ahead. The private `_x2_http`
+  helper advances the stream only through the blank line and only on success. Split
+  headers, count/line limits, MIME/defect handling, overridden reads, custom raw `closed`
+  access, and active tracing keep the ordinary Python path.
 - **`_locale`**: `getencoding()` ignores UTF-8 mode; `setlocale(category, locale=None, /)`.
 - **`_bisect`**, **`itertools`**: `lo`/`n`/`r cannot be negative`, checked while binding.
   `bisect_left`/`bisect_right` of a float in an exact list or tuple (no `lo`, `hi`, `key`)

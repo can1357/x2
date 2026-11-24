@@ -1242,6 +1242,34 @@ fn ahead_span(s: &Buffered) -> Option<(usize, usize)> {
     (end > pos).then(|| (pos, end - pos))
 }
 
+/// Consume an already-buffered prefix exactly as native `readline` would. The body
+/// must not run Python or block; a decline consumes nothing, so normal `readline`
+/// remains responsible for refills and user-defined methods or `closed` getters.
+pub(crate) fn consume_read_ahead(
+    rt: &mut Rt,
+    reader: Value,
+    body: impl FnOnce(&mut Rt, &[u8]) -> PyResult<Option<(usize, Value)>>,
+) -> PyResult<Value> {
+    // SAFETY: like `next_entry`, this builtin runs on a live VmThread.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if vm.tracing_active() || !vm.is_registered_exact(reader, &BUFFERED_READER)
+        || objects::attrs::existing_dict(rt, reader).is_some()
+        || rt.thread().pending_poll() != 0
+    {
+        return Ok(Value::NONE);
+    }
+    let Some((s, _lock)) = fast_stream(rt, &reader) else { return Ok(Value::NONE) };
+    let Some((pos, available)) = ahead_span(s) else { return Ok(Value::NONE) };
+    let window = s.buffer.borrow();
+    let Some((taken, result)) = body(rt, &window[pos..pos + available])? else {
+        return Ok(Value::NONE);
+    };
+    debug_assert!(taken <= available);
+    s.pos.set(pos + taken);
+    black_box(reader);
+    Ok(result)
+}
+
 /// `read(n)` served from the window's read-ahead bytes (CPython's
 /// `_bufferedreader_read_fast`), without the general path's lock and payload bookkeeping.
 fn read_from_window(rt: &mut Rt, this: Value, args: &[Value]) -> Option<PyResult<Value>> {

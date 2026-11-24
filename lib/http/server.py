@@ -82,10 +82,15 @@ def _parse_request(self):
     )
 
     try:
-        lines = http.client._read_headers(self.rfile, None)
-        fields = email.parser._parse_simple_header_lines(lines)
+        rfile = self.rfile
+        fields = None
+        if email.parser._parse_simple_header_lines is http.client._standard_header_fields:
+            fields = http.client._try_buffered_fields(rfile, None)
         if fields is None:
-            self.headers = http.client._parse_header_lines(lines, self.MessageClass)
+            lines = http.client._read_headers(rfile, None)
+            fields = email.parser._parse_simple_header_lines(lines)
+            if fields is None:
+                self.headers = http.client._parse_header_lines(lines, self.MessageClass)
     except http.client.LineTooLong as err:
         self.send_error(HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
                         'Line too long', str(err))

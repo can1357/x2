@@ -490,7 +490,12 @@ impl Lexer<'_> {
             return Ok(());
         };
         if CLASSES[byte as usize] & SPACE != 0 {
+            // Including indentation on continuation lines (inside brackets), which
+            // carries no INDENT/DEDENT. One dispatch consumes the whole run.
             self.at += 1;
+            while self.byte().is_some_and(|b| CLASSES[b as usize] & SPACE != 0) {
+                self.at += 1;
+            }
             return Ok(());
         }
         if byte == b'#' {

@@ -114,6 +114,19 @@ impl<'a> PyStr<'a> {
         }
     }
 
+    /// Splits after each occurrence of an ASCII delimiter, preserving its byte.
+    pub fn split_inclusive_ascii(self, delimiter: u8) -> impl Iterator<Item = Self> + Clone {
+        assert!(delimiter.is_ascii());
+        self.bytes.split_inclusive(move |&b| b == delimiter).map(|bytes| Self { bytes })
+    }
+
+    /// The suffix starting at a byte offset on a code-point boundary.
+    pub fn suffix(self, start: usize) -> Self {
+        let bytes = &self.bytes[start..];
+        assert!(bytes.first().is_none_or(|&b| b & 0xc0 != 0x80));
+        Self { bytes }
+    }
+
     /// Whether the string is empty.
     pub const fn is_empty(self) -> bool {
         self.bytes.is_empty()
@@ -173,6 +186,11 @@ impl PyString {
     /// Empty string.
     pub const fn new() -> Self {
         Self { bytes: Vec::new() }
+    }
+
+    /// An empty string with space for `bytes` generalized UTF-8 bytes.
+    pub fn with_capacity(bytes: usize) -> Self {
+        Self { bytes: Vec::with_capacity(bytes) }
     }
 
     /// Append a scalar value.

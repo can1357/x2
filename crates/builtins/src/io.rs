@@ -63,17 +63,12 @@ pub fn call_method(
         "close" => rt.name(Name::Close),
         _ => intern::intern_static(rt, name)?,
     };
-    if let attrs::MethodPlan::Method {
-        type_version,
-        function,
-        shadow,
-    } = attrs::probe_method(rt, object, key)?
-        && attrs::method_hit(rt, object, type_version, shadow)
-    {
-        return call::call_method_value(rt, function, object, args, Value::NONE);
+    let (function, receiver) = attrs::method_lookup(rt, object, key)?;
+    if receiver == Value::NO_SELF {
+        call::call(rt, function, args, Value::NONE)
+    } else {
+        call::call_method_value(rt, function, receiver, args, Value::NONE)
     }
-    let method = attribute::getattr(rt, object, key)?;
-    call::call(rt, method, args, Value::NONE)
 }
 
 /// Resolve each write separately: a sink may replace its method between calls.

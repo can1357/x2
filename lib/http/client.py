@@ -79,6 +79,11 @@ import sys
 import collections.abc
 from urllib.parse import urlsplit
 
+try:
+    from _x2_http import buffered_fields as _buffered_fields
+except ImportError:
+    _buffered_fields = None
+
 # HTTPMessage, parse_headers(), and the HTTP status code constants are
 # intentionally omitted for simplicity
 __all__ = ["HTTPResponse", "HTTPConnection",
@@ -260,18 +265,40 @@ def _parse_header_lines(header_lines, _class=HTTPMessage):
     if _class is _HTTP_MESSAGE and _parse_simple_header_lines is not None:
         fields = _parse_simple_header_lines(header_lines)
         if fields is not None:
-            message = _class()
-            message._headers = fields
-            message._payload = ''
-            return message
+            return _message_from_fields(_class, fields)
     hstring = b''.join(header_lines).decode('iso-8859-1')
     return email.parser.Parser(_class=_class).parsestr(hstring)
+
+def _message_from_fields(cls, fields):
+    message = cls()
+    message._headers = fields
+    message._payload = ''
+    return message
+
+
+_standard_read_headers = _read_headers
+_standard_parse_header_lines = _parse_header_lines
+_standard_header_fields = _parse_simple_header_lines
+
+
+def _try_buffered_fields(fp, max_headers):
+    if (_buffered_fields is not None
+            and _read_headers is _standard_read_headers
+            and _parse_header_lines is _standard_parse_header_lines
+            and _parse_simple_header_lines is _standard_header_fields
+            and _standard_header_fields is not None):
+        return _buffered_fields(fp, _MAXLINE, _MAXHEADERS if max_headers is None else max_headers)
+    return None
+
 
 def parse_headers(fp, _class=HTTPMessage, *, _max_headers=None):
     """Parses only RFC 5322 headers from a file pointer."""
 
-    headers = _read_headers(fp, _max_headers)
-    return _parse_header_lines(headers, _class)
+    if _class is _HTTP_MESSAGE:
+        fields = _try_buffered_fields(fp, _max_headers)
+        if fields is not None:
+            return _message_from_fields(_class, fields)
+    return _parse_header_lines(_read_headers(fp, _max_headers), _class)
 
 
 class HTTPResponse(io.BufferedIOBase):

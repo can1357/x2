@@ -778,6 +778,8 @@ later lines that contain anything but spaces; remove up to that many leading spa
 later line. Nothing else changes (no trailing-space stripping, no blank-line removal). Oracle:
 `"""mod\n   doc\n\t  more\n"""` gives `__doc__ == 'mod\ndoc\n       more\n'`. The module and
 class store it with `STORE_NAME __doc__`; a function records it with `set_docstring`.
+Both code generators use the same cleaner. Tab-free docstrings retain their generalized
+UTF-8 encoding throughout: the cleaner copies byte spans instead of re-encoding code points.
 
 **Modes.** The caller parses with the matching `frontend::parse::parse` mode and builds the
 symbol table; the module unit's shape follows the root:

@@ -84,7 +84,10 @@ impl<'a> Compiler<'a> {
     /// Resolves `name` in the current unit.
     pub fn resolve(&self, name: Name) -> Resolved<'a> {
         let text = self.mangled(name);
-        let symbol_name = self.ast.lookup_name(&text);
+        let symbol_name = match &text {
+            Cow::Borrowed(_) => Some(name), // mangling left the interned spelling unchanged
+            Cow::Owned(mangled) => self.ast.lookup_name(mangled),
+        };
         let unit = self.unit();
         let mut scope = None;
         let mut free_in_comprehension = false;
@@ -94,7 +97,7 @@ impl<'a> Compiler<'a> {
             };
             match symbol.scope {
                 SymbolScope::Local | SymbolScope::Cell => {
-                    let access = self.comprehension_local(&text, symbol.scope);
+                    let access = self.comprehension_local(symbol.name, &text, symbol.scope);
                     return Resolved {
                         access,
                         text,
@@ -165,11 +168,8 @@ impl<'a> Compiler<'a> {
     }
 
     /// A comprehension variable of an inlined comprehension: a slot of the enclosing unit.
-    fn comprehension_local(&self, text: &str, scope: SymbolScope) -> Access {
-        let own = self
-            .ast
-            .lookup_name(text)
-            .and_then(|name| self.scope().lookup(name));
+    fn comprehension_local(&self, name: Name, text: &str, scope: SymbolScope) -> Access {
+        let own = self.scope().lookup(name);
         let is_cell = scope == SymbolScope::Cell
             || own.is_some_and(|symbol| {
                 symbol.scope == SymbolScope::Cell
