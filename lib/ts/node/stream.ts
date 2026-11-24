@@ -18,7 +18,7 @@
 // `Duplex.from` of non-stream values and web stream adapters (`node:stream/web` is the
 // WHATWG streams of the web globals).
 
-import { nextTick } from "internal:loop";
+import { createReadableEventOps, nextTick } from "internal:loop";
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { StringDecoder } from "node:string_decoder";
@@ -600,6 +600,7 @@ export class ReadableState {
 	flowing: boolean | null = null;
 	ended = false;
 	endEmitted = false;
+	endScheduled = false;
 	reading = false;
 	constructed = true;
 	sync = true;
@@ -625,6 +626,14 @@ export class ReadableState {
 	[kPaused]: boolean | null = null;
 
 	constructor(options: Dynamic, stream: Dynamic, isDuplex?: boolean) {
+		if (options === undefined) {
+			this.objectMode = false;
+			this.highWaterMark = defaultHighWaterMark;
+			this.emitClose = true;
+			this.autoDestroy = true;
+			this.defaultEncoding = "utf8";
+			return;
+		}
 		if (typeof isDuplex !== "boolean") isDuplex = stream instanceof Duplex;
 		this.objectMode = !!options?.objectMode;
 		if (isDuplex) this.objectMode = this.objectMode || !!options?.readableObjectMode;
@@ -851,13 +860,15 @@ function fromList(n: number, state: ReadableState): Dynamic {
 
 function endReadable(stream: Dynamic): void {
 	const state: ReadableState = stream._readableState;
-	if (!state.endEmitted) {
+	if (!state.endEmitted && !state.endScheduled) {
 		state.ended = true;
+		state.endScheduled = true;
 		nextTick(endReadableNT, state, stream);
 	}
 }
 
 function endReadableNT(state: ReadableState, stream: Dynamic): void {
+	state.endScheduled = false;
 	if (!state.errored && !state.closeEmitted && !state.endEmitted && state.length === 0) {
 		state.endEmitted = true;
 		stream.emit("end");
@@ -1097,39 +1108,6 @@ export class Readable extends Stream {
 		return this;
 	}
 
-	on(ev: Dynamic, fn: Dynamic): this {
-		const res = super.on(ev, fn);
-		if (ev === "data") {
-			const state = this._readableState;
-			state.readableListening = this.listenerCount("readable") > 0;
-			if (state.flowing !== false) this.resume();
-		} else if (ev === "readable") {
-			const state = this._readableState;
-			if (!state.endEmitted && !state.readableListening) {
-				state.readableListening = state.needReadable = true;
-				state.flowing = false;
-				state.emittedReadable = false;
-				if (state.length) emitReadable(this);
-				else if (!state.reading) nextTick(nReadingNextTick, this);
-			}
-		}
-		return res;
-	}
-
-	addListener(ev: Dynamic, fn: Dynamic): this {
-		return this.on(ev, fn);
-	}
-
-	removeListener(ev: Dynamic, fn: Dynamic): this {
-		const res = super.removeListener(ev, fn);
-		if (ev === "readable") nextTick(updateReadableListening, this);
-		return res;
-	}
-
-	off(ev: Dynamic, fn: Dynamic): this {
-		return this.removeListener(ev, fn);
-	}
-
 	removeAllListeners(ev?: Dynamic): this {
 		const res = ev === undefined ? super.removeAllListeners() : super.removeAllListeners(ev);
 		if (ev === "readable" || ev === undefined) nextTick(updateReadableListening, this);
@@ -1298,6 +1276,59 @@ async function* streamToAsyncIterator(stream: Dynamic, options?: Dynamic): Async
 	}
 }
 
+function readableOnDataAdded(self: Dynamic): void {
+	const state: ReadableState = self._readableState;
+	state.readableListening = self.listenerCount("readable") > 0;
+	if (state.flowing !== false) {
+		if (
+			self._fastDataResume === true &&
+			!state.flowing &&
+			!state.readableListening &&
+			state.length === 0 &&
+			!state.ended &&
+			self.listenerCount("resume") === 0 &&
+			self._onFastResume()
+		) {
+			state.flowing = true;
+			state[kPaused] = false;
+			state.sync = false;
+			return;
+		}
+		self.resume();
+	}
+}
+
+function readableOnReadableAdded(self: Dynamic): void {
+	const state: ReadableState = self._readableState;
+	if (!state.endEmitted && !state.readableListening) {
+		state.readableListening = state.needReadable = true;
+		state.flowing = false;
+		state.emittedReadable = false;
+		if (state.length) emitReadable(self);
+		else if (!state.reading) nextTick(nReadingNextTick, self);
+	}
+}
+
+const [readableOn, readableRemoveListener] = createReadableEventOps(
+	EventEmitter.prototype.on,
+	readableOnDataAdded,
+	readableOnReadableAdded,
+	(self: Dynamic) => nextTick(updateReadableListening, self),
+);
+
+for (const [prop, fn] of [
+	["on", readableOn],
+	["addListener", readableOn],
+	["removeListener", readableRemoveListener],
+	["off", readableRemoveListener],
+] as const) {
+	Object.defineProperty(Readable.prototype, prop, {
+		value: fn,
+		writable: true,
+		configurable: true,
+	});
+}
+
 /** `Readable.from` (lib/internal/streams/from.js). */
 function readableFrom(iterable: Dynamic, opts?: Dynamic): Readable {
 	if (typeof iterable === "string" || iterable instanceof Buffer) {
@@ -1461,7 +1492,8 @@ export class WritableState {
 	corked = 0;
 	sync = true;
 	bufferProcessing = false;
-	onwrite: (er?: Dynamic) => void;
+	_onwrite: ((er?: Dynamic) => void) | null = null;
+	_stream: Dynamic;
 	writecb: Callback | null = null;
 	writelen = 0;
 	afterWriteTickInfo: Dynamic = null;
@@ -1482,6 +1514,16 @@ export class WritableState {
 	[kOnFinished]: Callback[] = [];
 
 	constructor(options: Dynamic, stream: Dynamic, isDuplex?: boolean) {
+		this._stream = stream;
+		if (options === undefined) {
+			this.objectMode = false;
+			this.highWaterMark = defaultHighWaterMark;
+			this.decodeStrings = true;
+			this.defaultEncoding = "utf8";
+			this.emitClose = true;
+			this.autoDestroy = true;
+			return;
+		}
 		if (typeof isDuplex !== "boolean") isDuplex = stream instanceof Duplex;
 		this.objectMode = !!options?.objectMode;
 		if (isDuplex) this.objectMode = this.objectMode || !!options?.writableObjectMode;
@@ -1492,9 +1534,22 @@ export class WritableState {
 		else if (encoding === "utf8" || encoding === "latin1" || encoding === "ascii" || encoding === "binary" || encoding === "hex" || encoding === "base64" || encoding === "utf16le" || encoding === "ucs2" || encoding === "base64url") this.defaultEncoding = encoding;
 		else if (Buffer.isEncoding(encoding)) this.defaultEncoding = String(encoding).toLowerCase() === "utf-8" ? "utf8" : String(encoding).toLowerCase();
 		else throw unknownEncoding(encoding);
-		this.onwrite = (er?: Dynamic) => onwrite(stream, er);
 		this.emitClose = !options || options.emitClose !== false;
 		this.autoDestroy = !options || options.autoDestroy !== false;
+	}
+
+	get onwrite(): (er?: Dynamic) => void {
+		let fn = this._onwrite;
+		if (fn === null) {
+			const stream = this._stream;
+			fn = (er?: Dynamic) => onwrite(stream, er);
+			this._onwrite = fn;
+		}
+		return fn;
+	}
+
+	set onwrite(fn: (er?: Dynamic) => void) {
+		this._onwrite = fn;
 	}
 
 	getBuffer(): Dynamic[] {
@@ -1642,9 +1697,13 @@ function afterWrite(stream: Dynamic, state: WritableState, count: number, cb: Ca
 		state.needDrain = false;
 		stream.emit("drain");
 	}
-	while (count-- > 0) {
-		state.pendingcb--;
-		cb(null);
+	if (cb === nop) {
+		state.pendingcb -= count;
+	} else {
+		while (count-- > 0) {
+			state.pendingcb--;
+			cb(null);
+		}
 	}
 	if (state.destroyed) errorBuffer(state);
 	if (state.ending) finishMaybe(stream, state, true);
@@ -1658,8 +1717,10 @@ function errorBuffer(state: WritableState): void {
 		state.length -= len;
 		entry.callback(state.errored ?? errDestroyed("write"));
 	}
-	const onfinishCallbacks = state[kOnFinished].splice(0);
-	for (let i = 0; i < onfinishCallbacks.length; i++) onfinishCallbacks[i](state.errored ?? errDestroyed("end"));
+	if (state[kOnFinished].length !== 0) {
+		const onfinishCallbacks = state[kOnFinished].splice(0);
+		for (let i = 0; i < onfinishCallbacks.length; i++) onfinishCallbacks[i](state.errored ?? errDestroyed("end"));
+	}
 	resetBuffer(state);
 }
 
@@ -1783,8 +1844,10 @@ function finishMaybe(stream: Dynamic, state: WritableState, sync?: boolean): voi
 function finish(stream: Dynamic, state: WritableState): void {
 	state.pendingcb--;
 	state.finished = true;
-	const onfinishCallbacks = state[kOnFinished].splice(0);
-	for (let i = 0; i < onfinishCallbacks.length; i++) onfinishCallbacks[i](null);
+	if (state[kOnFinished].length !== 0) {
+		const onfinishCallbacks = state[kOnFinished].splice(0);
+		for (let i = 0; i < onfinishCallbacks.length; i++) onfinishCallbacks[i](null);
+	}
 	stream.emit("finish");
 	if (state.autoDestroy) {
 		const rState = stream._readableState;

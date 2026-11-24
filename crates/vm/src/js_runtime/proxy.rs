@@ -1118,15 +1118,25 @@ fn list_from_array_like(rt: &mut Rt, source: Value, keys: bool) -> PyResult<Gc<L
     if !is_js_object(source) {
         return Err(type_error(rt, "CreateListFromArrayLike called on non-object"));
     }
+    let length = array_like_length(rt, source)?;
+    collect_array_like(rt, source, length, keys)
+}
+
+fn array_like_length(rt: &mut Rt, source: Value) -> PyResult<usize> {
+    if let Some(items) = Gc::<List>::exact(source) {
+        return Ok(list::len(items));
+    }
+    let key = name(rt, "length")?;
+    let length = get(rt, source, key, source)?;
+    rooted(rt, 1, |rt, roots| {
+        roots.set(0, length);
+        let length = js_to_number(rt, length)?;
+        Ok(if length.is_nan() || length <= 0.0 { 0 } else { length.min(9.0e15) as usize })
+    })
+}
+
+fn collect_array_like(rt: &mut Rt, source: Value, length: usize, keys: bool) -> PyResult<Gc<List>> {
     rooted(rt, 2, |rt, roots| {
-        let length = if let Some(items) = Gc::<List>::exact(source) {
-            list::len(items)
-        } else {
-            let key = name(rt, "length")?;
-            let length = get(rt, source, key, source)?;
-            let length = js_to_number(rt, length)?;
-            if length.is_nan() || length <= 0.0 { 0 } else { length.min(9.0e15) as usize }
-        };
         let out = list::with_capacity(rt, length.min(1 << 16))?;
         roots.set(0, out.value(rt));
         for index in 0..length {
@@ -1307,15 +1317,24 @@ fn with_arguments(
     source: Value,
     invoke: impl FnOnce(&mut Rt, &[Value]) -> PyResult<Value>,
 ) -> PyResult<Value> {
-    let items = match Gc::<List>::exact(source) {
-        Some(items) if !list::has_holes(items) && list::js_properties(items).is_none() => items,
-        _ => list_from_array_like(rt, source, false)?,
-    };
-    rooted(rt, list::len(items), |rt, args| {
-        // SAFETY: no list mutation or callback until the copy into the rooted window finishes.
-        args.copy_from_slice(0, unsafe { list::items_slice(&items) });
-        invoke(rt, args)
-    })
+    if let Some(items) = Gc::<List>::exact(source) {
+        return super::protos::with_list_arguments(rt, items, invoke);
+    }
+    if !is_js_object(source) {
+        return Err(type_error(rt, "CreateListFromArrayLike called on non-object"));
+    }
+    let len = array_like_length(rt, source)?;
+    if len <= 8 {
+        return rooted(rt, len, |rt, args| {
+            for index in 0..len {
+                let value = super::ops_helpers::get_elem(rt, source, int_value(index as i64))?;
+                args.set(index, value);
+            }
+            invoke(rt, args)
+        });
+    }
+    let items = collect_array_like(rt, source, len, false)?;
+    super::protos::with_list_arguments(rt, items, invoke)
 }
 
 fn reflect_apply(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

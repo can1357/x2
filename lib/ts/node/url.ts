@@ -2413,7 +2413,7 @@ export function urlToHttpOptions(url: Dynamic): Dynamic {
 	const { hostname, pathname, port, username, password, search } = url;
 	const options: Dynamic = {
 		__proto__: null,
-		...url,
+		...url, // Match Node's own enumerable extensions, including symbol keys.
 		protocol: url.protocol,
 		hostname: hostname && hostname[0] === "[" ? hostname.slice(1, -1) : hostname,
 		hash: url.hash,

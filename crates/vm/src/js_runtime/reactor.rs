@@ -18,7 +18,8 @@
 //! timer, immediate or I/O callback of the program runs while it waits.
 
 use core::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use core::mem::{self, MaybeUninit};
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 #[cfg(target_os = "linux")]
@@ -124,6 +125,70 @@ pub(super) enum ExitWatch {
     AlreadyExited,
 }
 
+const READY_BATCH: usize = 64;
+
+#[cfg(target_os = "macos")]
+type RawEvent = libc::kevent;
+#[cfg(target_os = "linux")]
+type RawEvent = libc::epoll_event;
+
+/// Stack storage for one kernel wait, independent of the managed heap.
+struct RawEvents {
+    items: [MaybeUninit<RawEvent>; READY_BATCH],
+    len: usize,
+}
+
+// SAFETY: kevent's opaque udata is a numeric token, never a dereferenced pointer.
+#[cfg(target_os = "macos")]
+unsafe impl Send for RawEvents {}
+
+impl RawEvents {
+    const fn new() -> Self {
+        Self { items: [MaybeUninit::uninit(); READY_BATCH], len: 0 }
+    }
+
+    fn wait(&mut self, fd: RawFd, timeout_ms: i32) -> io::Result<()> {
+        self.len = 0;
+        let buf = self.items.as_mut_ptr().cast::<RawEvent>();
+        #[cfg(target_os = "linux")]
+        // SAFETY: the buffer holds READY_BATCH output records.
+        let got = unsafe { libc::epoll_wait(fd, buf, READY_BATCH as i32, timeout_ms) };
+        #[cfg(target_os = "macos")]
+        let got = {
+            let spec;
+            let timeout = if timeout_ms < 0 {
+                core::ptr::null()
+            } else {
+                spec = libc::timespec {
+                    tv_sec: libc::time_t::from(timeout_ms / 1000),
+                    tv_nsec: libc::c_long::from(timeout_ms % 1000) * 1_000_000,
+                };
+                &raw const spec
+            };
+            // SAFETY: the buffer holds READY_BATCH output records, with no input changes.
+            unsafe { libc::kevent(fd, core::ptr::null(), 0, buf, READY_BATCH as i32, timeout) }
+        };
+        if got < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.len = got as usize;
+        Ok(())
+    }
+
+    fn items(&self) -> &[RawEvent] {
+        // SAFETY: the kernel initialized the first `len` records.
+        unsafe { core::slice::from_raw_parts(self.items.as_ptr().cast(), self.len) }
+    }
+}
+
+fn merge_event(out: &mut Vec<(u64, i32)>, token: u64, bits: i32) {
+    if let Some(entry) = out.iter_mut().find(|(t, _)| *t == token) {
+        entry.1 |= bits;
+    } else {
+        out.push((token, bits));
+    }
+}
+
 /// One kernel readiness queue.
 pub(super) struct Poller {
     queue: OwnedFd,
@@ -215,6 +280,11 @@ impl Poller {
 
     /// Changes the interest of `fd` from `old` to `new` event bits (`READABLE | WRITABLE`).
     pub(super) fn set_interest(&self, fd: RawFd, token: u64, old: i32, new: i32) -> io::Result<()> {
+        let old = old & (READABLE | WRITABLE);
+        let new = new & (READABLE | WRITABLE);
+        if old == new {
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         {
             for (bit, filter) in [(READABLE, libc::EVFILT_READ), (WRITABLE, libc::EVFILT_WRITE)] {
@@ -234,8 +304,7 @@ impl Poller {
                 (if bits & READABLE != 0 { libc::EPOLLIN as u32 } else { 0 })
                     | (if bits & WRITABLE != 0 { libc::EPOLLOUT as u32 } else { 0 })
             };
-            match (old & (READABLE | WRITABLE), new & (READABLE | WRITABLE)) {
-                (0, 0) => Ok(()),
+            match (old, new) {
                 (0, bits) => self.epoll(libc::EPOLL_CTL_ADD, fd, mask(bits), token),
                 (_, 0) => {
                     let _ = self.epoll(libc::EPOLL_CTL_DEL, fd, 0, token);
@@ -334,99 +403,93 @@ impl Poller {
     /// The events pending now, or within `timeout_ms` (`-1`: no limit): `(token, bits)`
     /// merged per token in arrival order. `Err(Interrupted)` on a signal.
     pub(super) fn wait(&self, timeout_ms: i32) -> io::Result<Vec<(u64, i32)>> {
-        let mut out: Vec<(u64, i32)> = Vec::new();
-        let mut add = |token: u64, bits: i32| {
-            if let Some(entry) = out.iter_mut().find(|(t, _)| *t == token) {
-                entry.1 |= bits;
-            } else {
-                out.push((token, bits));
-            }
-        };
-        #[cfg(target_os = "linux")]
-        {
-            let posted: Vec<u64> = core::mem::take(&mut *self.exited.lock().expect("child exit list"));
-            let timeout_ms = if posted.is_empty() { timeout_ms } else { 0 };
-            for token in posted {
-                add(token, EXITED);
-            }
-            // SAFETY: an all-zero epoll_event array is valid.
-            let mut events: [libc::epoll_event; 64] = unsafe { core::mem::zeroed() };
-            // SAFETY: the buffer holds 64 records.
-            let got = unsafe { libc::epoll_wait(self.queue.as_raw_fd(), events.as_mut_ptr(), 64, timeout_ms) };
-            if got < 0 {
-                if out.is_empty() {
-                    return Err(io::Error::last_os_error());
-                }
-                return Ok(out);
-            }
-            for event in &events[..got as usize] {
-                let token = event.u64;
-                if token == WAKE {
-                    let mut count = 0u64;
-                    // SAFETY: reads 8 bytes into a live u64.
-                    unsafe { libc::read(self.wake.as_raw_fd(), (&raw mut count).cast(), 8) };
-                    for token in core::mem::take(&mut *self.exited.lock().expect("child exit list")) {
-                        add(token, EXITED);
-                    }
-                    continue;
-                }
-                if self.pidfds.contains_key(&token) {
-                    add(token, EXITED);
-                    continue;
-                }
-                let flags = event.events;
-                let mut bits = 0;
-                if flags & libc::EPOLLIN as u32 != 0 {
-                    bits |= READABLE;
-                }
-                if flags & libc::EPOLLOUT as u32 != 0 {
-                    bits |= WRITABLE;
-                }
-                if flags & (libc::EPOLLHUP | libc::EPOLLRDHUP) as u32 != 0 {
-                    bits |= HANGUP;
-                }
-                if flags & libc::EPOLLERR as u32 != 0 {
-                    bits |= ERROR;
-                }
-                add(token, bits);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let spec;
-            let timeout = if timeout_ms < 0 {
-                core::ptr::null()
-            } else {
-                spec = libc::timespec {
-                    tv_sec: libc::time_t::from(timeout_ms / 1000),
-                    tv_nsec: libc::c_long::from(timeout_ms % 1000) * 1_000_000,
-                };
-                &raw const spec
-            };
-            // SAFETY: an all-zero kevent array is valid.
-            let mut events: [libc::kevent; 64] = unsafe { core::mem::zeroed() };
-            // SAFETY: the buffer holds 64 records.
-            let got = unsafe { libc::kevent(self.queue.as_raw_fd(), core::ptr::null(), 0, events.as_mut_ptr(), 64, timeout) };
-            if got < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            for event in &events[..got as usize] {
-                let token = event.udata as usize as u64;
-                if token == WAKE && event.filter == libc::EVFILT_USER {
-                    continue;
-                }
-                let eof = if event.flags & libc::EV_EOF != 0 { HANGUP } else { 0 };
-                let error = if event.flags & libc::EV_ERROR != 0 { ERROR } else { 0 };
-                match event.filter {
-                    libc::EVFILT_PROC => add(token, EXITED),
-                    libc::EVFILT_READ => add(token, READABLE | eof | error),
-                    libc::EVFILT_WRITE => add(token, WRITABLE | eof | error),
-                    _ => {}
-                }
-            }
-        }
+        let mut out = Vec::new();
+        self.wait_into(timeout_ms, &mut out)?;
         Ok(out)
     }
+
+    fn wait_into(&self, timeout_ms: i32, out: &mut Vec<(u64, i32)>) -> io::Result<()> {
+        let (timeout_ms, posted) = self.prepare_wait(timeout_ms, out);
+        let mut raw = RawEvents::new();
+        finish_wait(raw.wait(self.fd(), timeout_ms), posted)?;
+        self.collect_events(&raw, out);
+        Ok(())
+    }
+
+    /// Publishes posted exits before any kernel events; they preclude blocking.
+    fn prepare_wait(&self, timeout_ms: i32, out: &mut Vec<(u64, i32)>) -> (i32, bool) {
+        #[cfg(target_os = "linux")]
+        if self.collect_exits(out) {
+            return (0, true);
+        }
+        #[cfg(target_os = "macos")]
+        let _ = out;
+        (timeout_ms, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn collect_exits(&self, out: &mut Vec<(u64, i32)>) -> bool {
+        let mut posted = self.exited.lock().expect("child exit list");
+        let any = !posted.is_empty();
+        for token in posted.drain(..) {
+            merge_event(out, token, EXITED);
+        }
+        any
+    }
+
+    fn collect_events(&self, raw: &RawEvents, out: &mut Vec<(u64, i32)>) {
+        #[cfg(target_os = "macos")]
+        let _ = self;
+        #[cfg(target_os = "linux")]
+        for event in raw.items() {
+            let token = event.u64;
+            if token == WAKE {
+                let mut count = 0u64;
+                // SAFETY: reads 8 bytes into a live u64.
+                unsafe { libc::read(self.wake.as_raw_fd(), (&raw mut count).cast(), 8) };
+                self.collect_exits(out);
+                continue;
+            }
+            if self.pidfds.contains_key(&token) {
+                merge_event(out, token, EXITED);
+                continue;
+            }
+            let flags = event.events;
+            let mut bits = 0;
+            if flags & libc::EPOLLIN as u32 != 0 {
+                bits |= READABLE;
+            }
+            if flags & libc::EPOLLOUT as u32 != 0 {
+                bits |= WRITABLE;
+            }
+            if flags & (libc::EPOLLHUP | libc::EPOLLRDHUP) as u32 != 0 {
+                bits |= HANGUP;
+            }
+            if flags & libc::EPOLLERR as u32 != 0 {
+                bits |= ERROR;
+            }
+            merge_event(out, token, bits);
+        }
+        #[cfg(target_os = "macos")]
+        for event in raw.items() {
+            let token = event.udata as usize as u64;
+            if token == WAKE && event.filter == libc::EVFILT_USER {
+                continue;
+            }
+            let eof = if event.flags & libc::EV_EOF != 0 { HANGUP } else { 0 };
+            let error = if event.flags & libc::EV_ERROR != 0 { ERROR } else { 0 };
+            match event.filter {
+                libc::EVFILT_PROC => merge_event(out, token, EXITED),
+                libc::EVFILT_READ => merge_event(out, token, READABLE | eof | error),
+                libc::EVFILT_WRITE => merge_event(out, token, WRITABLE | eof | error),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn finish_wait(result: io::Result<()>, posted: bool) -> io::Result<()> {
+    if posted { Ok(()) } else { result }
 }
 
 /// Wakes a poller from any thread through its [`Poller::wake_fd`].
@@ -472,8 +535,12 @@ pub(in crate::js_runtime) struct Reactor {
     next: u64,
     /// Referenced watches.
     refs: u32,
-    /// Exits to report without a kernel event (children that were zombies at registration).
-    ready: VecDeque<u64>,
+    /// Pending exits reported at registration, plus events already read by a blocking wait.
+    ready: Vec<(u64, i32)>,
+    /// Whether `ready` already contains a batch from the kernel.
+    prefetched: bool,
+    /// Reusable storage when a dispatch has taken `ready` across reentrant callbacks.
+    spare: Vec<(u64, i32)>,
     /// The asyncio loop the queue descriptor is registered with (`None`: none).
     attached: Cell<Value>,
 }
@@ -482,10 +549,12 @@ impl Reactor {
     fn new() -> io::Result<Self> {
         Ok(Self {
             poller: Poller::new()?,
-            watches: HashMap::new(),
+            watches: HashMap::with_capacity(128),
             next: WAKE + 1,
             refs: 0,
-            ready: VecDeque::new(),
+            ready: Vec::with_capacity(READY_BATCH),
+            prefetched: false,
+            spare: Vec::with_capacity(READY_BATCH),
             attached: Cell::new(Value::NONE),
         })
     }
@@ -543,7 +612,7 @@ impl Reactor {
             }
             Target::Exit { pid } => {
                 self.poller.remove_exit(pid, token);
-                self.ready.retain(|&t| t != token);
+                self.ready.retain(|&(t, _)| t != token);
             }
             Target::Native { fd } => {
                 let _ = self.poller.set_interest(fd, token, READABLE, 0);
@@ -621,7 +690,7 @@ pub(super) fn watch_exit(vm: &mut VmThread, pid: libc::pid_t, callback: Value) -
         let token = reactor.insert(Target::Exit { pid }, callback, frame);
         match reactor.poller.add_exit(pid, token) {
             Ok(ExitWatch::Registered) => {}
-            Ok(ExitWatch::AlreadyExited) => reactor.ready.push_back(token),
+            Ok(ExitWatch::AlreadyExited) => reactor.ready.push((token, EXITED)),
             Err(error) => {
                 reactor.remove(token);
                 return Err(error);
@@ -688,28 +757,80 @@ enum Report {
     Exit(ExitStatus),
 }
 
+/// Parks on the reactor's queue, retaining a ready batch for the next dispatch.
+///
+/// # Errors
+/// Kernel wait failures and exceptions from a pending signal handler.
+pub(super) fn wait_blocking(vm: &mut VmThread, hv: Value, timeout_ms: i32) -> PyResult<()> {
+    let cell = host::reactor(&hv);
+    let (fd, timeout_ms, posted) = {
+        let mut borrow = cell.borrow_mut();
+        let reactor = borrow.as_mut().expect("reactor");
+        let (timeout_ms, posted) = reactor.poller.prepare_wait(timeout_ms, &mut reactor.ready);
+        (reactor.fd(), timeout_ms, posted)
+    };
+    let mut raw = RawEvents::new();
+    // The host owns `fd` across the wait. Only fd and stack records cross the GIL release.
+    let result = vm.allow_threads(|| raw.wait(fd, timeout_ms));
+    if result.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::Interrupted) {
+        return vm.service_poll();
+    }
+    match finish_wait(result, posted) {
+        Ok(()) => {
+            let mut borrow = cell.borrow_mut();
+            let reactor = borrow.as_mut().expect("reactor");
+            reactor.poller.collect_events(&raw, &mut reactor.ready);
+            reactor.prefetched = reactor.has_ready();
+            Ok(())
+        }
+        Err(error) => Err(vm.rt.raise(objects::Exc::OSError, format_args!("event loop poll: {error}"))),
+    }
+}
+
 /// Runs the callbacks of the events pending now (never waits). True when any ran.
 ///
 /// # Errors
 /// Uncatchable exceptions of the callbacks.
 pub(in crate::js_runtime) fn dispatch(vm: &mut VmThread, hv: Value) -> PyResult<bool> {
     let cell = host::reactor(&hv);
-    let events = {
+    let (polled, mut events) = {
         let mut borrow = cell.borrow_mut();
         let Some(reactor) = borrow.as_mut() else { return Ok(false) };
         if reactor.watches.is_empty() {
+            reactor.ready.clear();
+            reactor.prefetched = false;
             return Ok(false);
         }
-        let mut events: Vec<(u64, i32)> = reactor.ready.drain(..).map(|token| (token, EXITED)).collect();
-        match reactor.poller.wait(0) {
-            Ok(polled) => events.extend(polled),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(super::spawn_native::os_error(&mut vm.rt, error, "kevent")),
-        }
-        events
+        let polled = if mem::take(&mut reactor.prefetched) && reactor.has_ready() {
+            Ok(())
+        } else {
+            reactor.poller.wait_into(0, &mut reactor.ready)
+        };
+        let events = mem::replace(&mut reactor.ready, mem::take(&mut reactor.spare));
+        (polled, events)
     };
+    let outcome = match polled {
+        Err(error) if error.kind() != io::ErrorKind::Interrupted => {
+            Err(super::spawn_native::os_error(&mut vm.rt, error, "kevent"))
+        }
+        _ => dispatch_events(vm, hv, &events),
+    };
+    events.clear();
+    if let Some(reactor) = cell.borrow_mut().as_mut() {
+        if reactor.ready.is_empty() && reactor.ready.capacity() < events.capacity() {
+            mem::swap(&mut reactor.ready, &mut events);
+        }
+        if reactor.spare.capacity() < events.capacity() {
+            reactor.spare = events;
+        }
+    }
+    outcome
+}
+
+fn dispatch_events(vm: &mut VmThread, hv: Value, events: &[(u64, i32)]) -> PyResult<bool> {
+    let cell = host::reactor(&hv);
     let mut ran = false;
-    for (token, bits) in events {
+    for &(token, bits) in events {
         if host::exit_requested(vm) {
             break;
         }
@@ -734,7 +855,7 @@ pub(in crate::js_runtime) fn dispatch(vm: &mut VmThread, hv: Value) -> PyResult<
                     }
                     None => {
                         match reactor.poller.rearm_exit(pid, token) {
-                            Ok(ExitWatch::AlreadyExited) => reactor.ready.push_back(token),
+                            Ok(ExitWatch::AlreadyExited) => reactor.ready.push((token, EXITED)),
                             Ok(ExitWatch::Registered) | Err(_) => {}
                         }
                         None

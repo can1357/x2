@@ -2517,7 +2517,7 @@ fn number_value_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 // ---------------------------------------------------------------------------------------
 
 static FUNCTION_METHODS: &[MethodDef] = &js_receivers([
-    method("call", function_call),
+    method("call", function_call).with_js_length(1),
     method("apply", function_apply).with_js_length(2),
     method("bind", function_bind),
     method("toString", function_to_string).with_js_length(0),
@@ -2536,30 +2536,50 @@ fn this_function(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
 
 fn function_call(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let target = this_function(rt, args)?;
-    let rest = if args.len() > 2 { &args[2..] } else { &[] };
-    call_this(rt, target, arg(args, 1), rest)
+    call_this(rt, target, arg(args, 1), args.get(2..).unwrap_or(&[]))
 }
 
-/// The items of an array-like `apply` argument list, as a rooted tuple.
-fn argument_tuple(rt: &mut Rt, list_value: Value) -> PyResult<Gc<Tuple>> {
-    if list_value.is_none() || list_value.is_undefined() {
-        let empty = tuple::from_slice(rt, &[])?;
-        return Ok(Gc::<Tuple>::downcast(empty).expect("fresh tuple"));
-    }
-    if let Some(items) = Gc::<List>::downcast(list_value) {
-        return list_snapshot(rt, items);
-    }
-    if let Some(items) = Gc::<Tuple>::downcast(list_value) {
-        return Ok(items);
-    }
-    let value = objects::typeops::sequence_tuple(rt, list_value)?;
-    Gc::<Tuple>::downcast(value).ok_or_else(|| type_error(rt, "CreateListFromArrayLike called on non-object"))
+/// Snapshots a list of call arguments, using inline roots for small lists.
+pub(super) fn with_list_arguments<R>(
+    rt: &mut Rt,
+    items: Gc<List>,
+    invoke: impl FnOnce(&mut Rt, &[Value]) -> PyResult<R>,
+) -> PyResult<R> {
+    abi::try_rooted(rt, list::len(items), |rt, args| {
+        if !list::has_holes(items) && list::js_properties(items).is_none() {
+            // SAFETY: no allocation or callback until the copy into rooted storage finishes.
+            args.copy_from_slice(0, unsafe { list::items_slice(&items) });
+        } else {
+            for index in 0..args.len() {
+                let item = get_item(rt, items, index)?;
+                args.set(index, item);
+            }
+        }
+        invoke(rt, args)
+    })
+    .map_err(|_| rt.raise(objects::Exc::MemoryError, objects::ErrArg::Empty))?
 }
 
 fn function_apply(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let target = this_function(rt, args)?;
-    let values = argument_tuple(rt, arg(args, 2))?;
-    call_this(rt, target, arg(args, 1), tuple::as_slice(&values))
+    let this = arg(args, 1);
+    let source = arg(args, 2);
+    if source.is_none() || source.is_undefined() {
+        return call_this(rt, target, this, &[]);
+    }
+    if let Some(items) = Gc::<List>::downcast(source) {
+        return with_list_arguments(rt, items, |rt, args| call_this(rt, target, this, args));
+    }
+    if let Some(items) = Gc::<Tuple>::downcast(source) {
+        return call_this(rt, target, this, tuple::as_slice(&items));
+    }
+    let value = typeops::sequence_tuple(rt, source)?;
+    let values = Gc::<Tuple>::downcast(value)
+        .ok_or_else(|| type_error(rt, "CreateListFromArrayLike called on non-object"))?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, value);
+        call_this(rt, target, this, tuple::as_slice(&values))
+    })
 }
 
 fn function_bind(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

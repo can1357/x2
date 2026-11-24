@@ -42,6 +42,7 @@
 import * as posix from "py:posix";
 import * as sys from "py:sys";
 import { AbortError, invalidArgType, unhandledError } from "internal:errors";
+import { createEventEmitterOps } from "internal:loop";
 import { inspect } from "internal:util/inspect";
 import {
 	validateAbortSignal,
@@ -79,9 +80,34 @@ let defaultMaxListeners = 10;
 
 const apply = Reflect.apply;
 
-function emitTo(emitter: EventEmitter, listener: Listener, type: EventName, args: Dynamic[]): void {
-	const result = apply(listener, emitter, args);
-	if (result !== undefined && result !== null && emitter[kCapture]) addCatch(emitter, result, type, args);
+function onUnhandledError(er: Dynamic): never {
+	if (er instanceof Error) throw er;
+	let message: Dynamic;
+	try {
+		message = inspect(er);
+	} catch {
+		message = er;
+	}
+	const err: Dynamic = unhandledError(message);
+	err.context = er;
+	throw err;
+}
+
+/** Preserve property reads on a user-supplied listener collection. */
+function emitNonPacked(this: EventEmitter, type: EventName, handler: Dynamic, args: Dynamic[]): void {
+	const emitTo = (listener: Listener): void => {
+		const result = apply(listener, this, args);
+		if (result !== undefined && result !== null && this[kCapture]) addCatch(this, result, type, args);
+	};
+	if (handler.length === 2) {
+		const first = handler[0];
+		const second = handler[1];
+		emitTo(first);
+		emitTo(second);
+	} else {
+		const listeners = handler.slice();
+		for (let i = 0; i < listeners.length; i++) emitTo(listeners[i]);
+	}
 }
 
 /** `process.nextTick` once node:process is loaded, the microtask queue otherwise. */
@@ -128,48 +154,17 @@ function emitUnhandledRejectionOrErr(emitter: Dynamic, err: Dynamic, type: Event
 	}
 }
 
-function addListenerImpl(emitter: Dynamic, type: EventName, listener: Listener, prepend: boolean): Dynamic {
-	if (typeof listener !== "function") validateFunction(listener, "listener");
-	let events = emitter._events;
-	let existing: Dynamic;
-	if (events === undefined) {
-		events = emitter._events = Object.create(null);
-		emitter._eventsCount = 0;
-	} else {
-		if (events.newListener !== undefined) {
-			emitter.emit("newListener", type, (listener as Dynamic).listener ?? listener);
-			events = emitter._events;
-		}
-		existing = events[type as Dynamic];
-	}
-
-	if (existing === undefined) {
-		events[type as Dynamic] = listener;
-		++emitter._eventsCount;
-	} else {
-		if (typeof existing === "function") {
-			existing = prepend ? [listener, existing] : [existing, listener];
-			events[type as Dynamic] = existing;
-		} else if (prepend) {
-			existing.unshift(listener);
-		} else {
-			existing.push(listener);
-		}
-		const m = emitter.getMaxListeners();
-		if (m > 0 && existing.length > m && !existing.warned) {
-			existing.warned = true;
-			const w: Dynamic = new Error(
-				`Possible EventEmitter memory leak detected. ${existing.length} ${String(type)} listeners ` +
-					`added to ${inspect(emitter, { depth: -1 })}. MaxListeners is ${m}. Use emitter.setMaxListeners() to increase limit`,
-			);
-			w.name = "MaxListenersExceededWarning";
-			w.emitter = emitter;
-			w.type = type;
-			w.count = existing.length;
-			emitWarning(w);
-		}
-	}
-	return emitter;
+function warnMaxListeners(emitter: Dynamic, type: EventName, existing: Dynamic, m: number): void {
+	existing.warned = true;
+	const w: Dynamic = new Error(
+		`Possible EventEmitter memory leak detected. ${existing.length} ${String(type)} listeners ` +
+			`added to ${inspect(emitter, { depth: -1 })}. MaxListeners is ${m}. Use emitter.setMaxListeners() to increase limit`,
+	);
+	w.name = "MaxListenersExceededWarning";
+	w.emitter = emitter;
+	w.type = type;
+	w.count = existing.length;
+	emitWarning(w);
 }
 
 export class EventEmitter {
@@ -206,109 +201,6 @@ export class EventEmitter {
 	/** Returns the current max listener value for the event emitter. */
 	getMaxListeners(): number {
 		return this._maxListeners === undefined ? EventEmitter.defaultMaxListeners : this._maxListeners;
-	}
-
-	/** Synchronously calls each of the listeners registered for the event. */
-	emit(type: EventName, ...args: Dynamic[]): boolean {
-		const events = this._events;
-		if (type === "error") {
-			if (events !== undefined && events[kErrorMonitor] !== undefined) this.emit(kErrorMonitor, ...args);
-			if (events === undefined || events.error === undefined) {
-				const er = args[0];
-				if (er instanceof Error) throw er;
-				let message: Dynamic;
-				try {
-					message = inspect(er);
-				} catch {
-					message = er;
-				}
-				const err: Dynamic = unhandledError(message);
-				err.context = er;
-				throw err;
-			}
-		} else if (events === undefined) {
-			return false;
-		}
-
-		const handler = events[type as Dynamic];
-		if (handler === undefined) return false;
-		if (typeof handler === "function") {
-			emitTo(this, handler, type, args);
-		} else if (handler.length === 2) {
-			// A callback can remove or replace the other listener while this emit is running.
-			const first = handler[0];
-			const second = handler[1];
-			emitTo(this, first, type, args);
-			emitTo(this, second, type, args);
-		} else {
-			const listeners = handler.slice();
-			for (let i = 0; i < listeners.length; i++) emitTo(this, listeners[i], type, args);
-		}
-		return true;
-	}
-
-	/** Adds a listener to the event emitter. */
-	addListener(type: EventName, listener: Listener): this {
-		return addListenerImpl(this, type, listener, false);
-	}
-
-	on(type: EventName, listener: Listener): this {
-		return addListenerImpl(this, type, listener, false);
-	}
-
-	/** Adds the `listener` function to the beginning of the listeners array. */
-	prependListener(type: EventName, listener: Listener): this {
-		return addListenerImpl(this, type, listener, true);
-	}
-
-	/** Adds a one-time `listener` function to the event emitter. */
-	once(type: EventName, listener: Listener): this {
-		if (typeof listener !== "function") validateFunction(listener, "listener");
-		this.on(type, onceWrap(this, type, listener));
-		return this;
-	}
-
-	/** Adds a one-time `listener` function to the beginning of the listeners array. */
-	prependOnceListener(type: EventName, listener: Listener): this {
-		if (typeof listener !== "function") validateFunction(listener, "listener");
-		this.prependListener(type, onceWrap(this, type, listener));
-		return this;
-	}
-
-	/** Removes the specified `listener` from the listeners array. */
-	removeListener(type: EventName, listener: Listener): this {
-		if (typeof listener !== "function") validateFunction(listener, "listener");
-		const events = this._events;
-		if (events === undefined) return this;
-		const list = events[type as Dynamic];
-		if (list === undefined) return this;
-
-		if (list === listener || list.listener === listener) {
-			this._eventsCount -= 1;
-			if (this._eventsCount === 0) this._events = Object.create(null);
-			else delete events[type as Dynamic];
-			if (events.removeListener !== undefined) this.emit("removeListener", type, list.listener || listener);
-		} else if (typeof list !== "function") {
-			let position = -1;
-			for (let i = list.length - 1; i >= 0; i--) {
-				if (list[i] === listener || list[i].listener === listener) {
-					position = i;
-					break;
-				}
-			}
-			if (position < 0) return this;
-			if (position === 0) list.shift();
-			else list.splice(position, 1);
-			if (list.length === 1) {
-				events[type as Dynamic] = list[0];
-			}
-			if (events.removeListener !== undefined) this.emit("removeListener", type, listener);
-		}
-		return this;
-	}
-
-	off(type: EventName, listener: Listener): this {
-		return this.removeListener(type, listener);
 	}
 
 	/** Removes all listeners, or those of the specified `type`. */
@@ -386,6 +278,59 @@ export class EventEmitter {
 	}
 }
 
+export interface EventEmitter {
+	/** Synchronously calls each of the listeners registered for the event. */
+	emit(type: EventName, ...args: Dynamic[]): boolean;
+	/** Adds a listener to the event emitter. */
+	addListener(type: EventName, listener: Listener): this;
+	on(type: EventName, listener: Listener): this;
+	/** Adds the `listener` function to the beginning of the listeners array. */
+	prependListener(type: EventName, listener: Listener): this;
+	/** Adds a one-time `listener` function to the event emitter. */
+	once(type: EventName, listener: Listener): this;
+	/** Adds a one-time `listener` function to the beginning of the listeners array. */
+	prependOnceListener(type: EventName, listener: Listener): this;
+	/** Removes the specified `listener` from the listeners array. */
+	removeListener(type: EventName, listener: Listener): this;
+	off(type: EventName, listener: Listener): this;
+}
+
+const [
+	eeEmit,
+	eeOn,
+	eePrependListener,
+	eeOnce,
+	eePrependOnceListener,
+	eeRemoveListener,
+] = createEventEmitterOps(
+	kErrorMonitor,
+	kCapture,
+	onUnhandledError,
+	addCatch,
+	emitNonPacked,
+	validateFunction,
+	warnMaxListeners,
+	EventEmitter,
+	EventEmitter.prototype.getMaxListeners,
+);
+
+for (const [prop, fn] of [
+	["emit", eeEmit],
+	["addListener", eeOn],
+	["on", eeOn],
+	["prependListener", eePrependListener],
+	["once", eeOnce],
+	["prependOnceListener", eePrependOnceListener],
+	["removeListener", eeRemoveListener],
+	["off", eeRemoveListener],
+] as const) {
+	Object.defineProperty(EventEmitter.prototype, prop, {
+		value: fn,
+		writable: true,
+		configurable: true,
+	});
+}
+
 /** Node's `EventEmitter.init(opts)`: (re)initializes the listener table of `target`. */
 function init(this: Dynamic, opts?: { captureRejections?: boolean }): void {
 	if (opts?.captureRejections) {
@@ -399,19 +344,6 @@ function init(this: Dynamic, opts?: { captureRejections?: boolean }): void {
 		this._eventsCount = 0;
 	}
 	this._maxListeners = this._maxListeners || undefined;
-}
-
-function onceWrap(target: EventEmitter, type: EventName, listener: Listener): Listener {
-	let fired = false;
-	const wrapped: Dynamic = (...args: Dynamic[]) => {
-		if (!fired) {
-			target.removeListener(type, wrapped);
-			fired = true;
-			return apply(listener, target, args);
-		}
-	};
-	wrapped.listener = listener;
-	return wrapped;
 }
 
 function listenersOf(target: EventEmitter, type: EventName, unwrap: boolean): Listener[] {

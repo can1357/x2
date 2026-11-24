@@ -21,6 +21,9 @@
 //! | `lookup(host, family, flags)` | `getaddrinfo`: `[[address, family], …]` in resolver order, or an error code (`ENOTFOUND`, `EAI_AGAIN`, …) |
 //! | `aiFlags()` | `[AI_ADDRCONFIG, AI_V4MAPPED, AI_ALL]` |
 //! | `parseHead(bytes, start, end, response, maxSize)` | an HTTP/1 message head (below) |
+//! | `isHttpToken(text)` / `hasInvalidHeaderChar(text)` | HTTP token and field-value validation |
+//! | `lowerHttpHeader(text)` | ASCII header name in lowercase, or `None` for a non-ASCII name |
+//! | `simpleHttpUrl(text)` | offsets and port for a canonical HTTP URL, or `None` for the full URL parser |
 //!
 //! `parseHead` reads the start line and header fields of an HTTP/1.x request (`response`
 //! false) or response from `bytes[start..end]`, after optional empty lines. It returns `0`
@@ -723,6 +726,9 @@ enum HeadError {
     TransferEncoding,
 }
 
+type Field = ((usize, usize), (usize, usize));
+const INLINE_HEADER_FIELDS: usize = 4;
+
 /// A parsed head: offsets into the parsed slice.
 #[derive(Debug, PartialEq, Eq)]
 struct Head {
@@ -734,17 +740,56 @@ struct Head {
     /// The target (requests).
     second: (usize, usize),
     status: u16,
-    fields: Vec<((usize, usize), (usize, usize))>,
+    inline_fields: [Field; INLINE_HEADER_FIELDS],
+    inline_len: usize,
+    overflow: Vec<Field>,
 }
+
+impl Head {
+    fn push_field(&mut self, field: Field) {
+        if let Some(slot) = self.inline_fields.get_mut(self.inline_len) {
+            *slot = field;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(field);
+        }
+    }
+
+    fn fields(&self) -> impl Iterator<Item = &Field> {
+        self.inline_fields[..self.inline_len].iter().chain(&self.overflow)
+    }
+}
+
+const HTTP_TOKEN: [bool; 128] = {
+    let mut table = [false; 128];
+    let mut b = 0;
+    while b < table.len() {
+        table[b] = matches!(b as u8, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+            | b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-'
+            | b'.' | b'^' | b'_' | b'`' | b'|' | b'~');
+        b += 1;
+    }
+    table
+};
+const HTTP_FIELD_VALUE: [bool; 128] = {
+    let mut table = [false; 128];
+    table[9] = true;
+    let mut b = 0x20;
+    while b < 0x7f {
+        table[b] = true;
+        b += 1;
+    }
+    table
+};
 
 /// RFC 9110 `tchar`.
 fn is_token(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+    byte.is_ascii() && HTTP_TOKEN[usize::from(byte)]
 }
 
 /// A field-value or reason-phrase byte: HTAB, visible ASCII, space and obs-text.
 fn is_text(byte: u8) -> bool {
-    byte == b'\t' || (0x20..0x7F).contains(&byte) || byte >= 0x80
+    !byte.is_ascii() || HTTP_FIELD_VALUE[usize::from(byte)]
 }
 
 fn latin1_all(text: Gc<Str>, accept: impl Fn(u8) -> bool) -> bool {
@@ -759,8 +804,8 @@ extern "C" fn http_token_entry(value: Value) -> bool {
     Gc::<Str>::downcast(value).is_some_and(|s| string::len(s) != 0 && latin1_all(s, is_token))
 }
 
-extern "C" fn http_value_entry(value: Value) -> bool {
-    Gc::<Str>::downcast(value).is_some_and(|s| latin1_all(s, is_text))
+extern "C" fn invalid_http_value_entry(value: Value) -> bool {
+    !Gc::<Str>::downcast(value).is_some_and(|s| latin1_all(s, is_text))
 }
 
 const fn string_test(entry: extern "C" fn(Value) -> bool) -> NativeSig {
@@ -768,15 +813,94 @@ const fn string_test(entry: extern "C" fn(Value) -> bool) -> NativeSig {
 }
 
 static HTTP_TOKEN_SIG: NativeSig = string_test(http_token_entry);
-static HTTP_VALUE_SIG: NativeSig = string_test(http_value_entry);
+static HTTP_VALUE_SIG: NativeSig = string_test(invalid_http_value_entry);
 
 fn http_token(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::from_bool(http_token_entry(arg(args, 0))))
 }
 
-fn http_value(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(Value::from_bool(http_value_entry(arg(args, 0))))
+fn invalid_http_value(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_bool(invalid_http_value_entry(arg(args, 0))))
 }
+
+fn lower_http_header(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    let Some(text) = Gc::<Str>::downcast(value).filter(|s| string::is_ascii(*s)) else {
+        return Ok(Value::NONE);
+    };
+    let bytes = string::narrow_units(&text).expect("ASCII is narrow");
+    if !bytes.iter().any(u8::is_ascii_uppercase) {
+        return Ok(value);
+    }
+    string::from_ascii_fn(rt, bytes.len(), |out| {
+        out.copy_from_slice(bytes);
+        out.make_ascii_lowercase();
+    })
+}
+
+value_entry!(lower_http_header_entry, lower_http_header, a);
+static LOWER_HTTP_HEADER_SIG: NativeSig = value_sig(lower_http_header_entry as *const (), V1);
+
+// A fast path for URLs whose WHATWG serialization already matches the input.
+fn simple_http_url_parts(bytes: &[u8]) -> Option<(usize, usize, u16)> {
+    const PREFIX: &[u8] = b"http://";
+    let rest = bytes.strip_prefix(PREFIX)?;
+    let colon = rest.iter().position(|&b| b == b':')?;
+    let host = &rest[..colon];
+    let last = host.rsplit(|&b| b == b'.').next()?;
+    if !last.first().is_some_and(u8::is_ascii_lowercase) {
+        if core::str::from_utf8(host).ok()?.parse::<Ipv4Addr>().is_err() {
+            return None;
+        }
+    } else if !host.split(|&b| b == b'.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with(b"xn--")
+            && label.iter().all(|&b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    }) {
+        return None;
+    }
+
+    let rest = &rest[colon + 1..];
+    let slash = rest.iter().position(|&b| b == b'/')?;
+    let digits = &rest[..slash];
+    if digits.is_empty() || (digits.len() > 1 && digits[0] == b'0') {
+        return None;
+    }
+    let mut port = 0_u16;
+    for &digit in digits {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        port = port.checked_mul(10)?.checked_add(u16::from(digit - b'0'))?;
+    }
+    // The URL serializer would remove the explicit default port.
+    if port == 80 {
+        return None;
+    }
+    if !rest[slash..].split(|&b| b == b'/').all(|part| {
+        !matches!(part, b"." | b"..")
+            && part.iter().all(|&b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9'
+                | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*'
+                | b'+' | b',' | b';' | b'=' | b':' | b'.' | b'-'))
+    }) {
+        return None;
+    }
+    let host_end = PREFIX.len() + colon;
+    Some((host_end, host_end + 1 + slash, port))
+}
+
+fn simple_http_url(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(text) = Gc::<Str>::downcast(arg(args, 0)) else {
+        return Ok(Value::NONE);
+    };
+    let Some((host_end, path_start, port)) = string::narrow_units(&text).and_then(simple_http_url_parts) else {
+        return Ok(Value::NONE);
+    };
+    list::from_slice(rt, &[int_value(host_end as i64), int_value(path_start as i64), int_value(i64::from(port))])
+}
+
+value_entry!(simple_http_url_entry, simple_http_url, a);
+static SIMPLE_HTTP_URL_SIG: NativeSig = value_sig(simple_http_url_entry as *const (), V1);
 
 // `HTTPParser` in node:http consumes these flags after dispatching the headers callback.
 const CHUNKED: u8 = 1;
@@ -893,7 +1017,10 @@ fn parse_head(bytes: &[u8], response: bool, max: usize) -> Result<Option<Head>, 
     let origin = at;
     let Some((end, mut next)) = line(bytes, at)? else { return incomplete(origin) };
     let start = &bytes[at..end];
-    let mut head = Head { body: 0, major: 1, minor: 1, first: (0, 0), second: (0, 0), status: 0, fields: Vec::new() };
+    let mut head = Head {
+        body: 0, major: 1, minor: 1, first: (0, 0), second: (0, 0), status: 0,
+        inline_fields: [((0, 0), (0, 0)); INLINE_HEADER_FIELDS], inline_len: 0, overflow: Vec::new(),
+    };
     if response {
         let (major, minor) = version(start.get(..8).ok_or(HeadError::Version)?)?;
         head.major = major;
@@ -955,7 +1082,7 @@ fn parse_head(bytes: &[u8], response: bool, max: usize) -> Result<Option<Head>, 
         if !field[value_start..value_end].iter().all(|&byte| is_text(byte)) {
             return Err(HeadError::HeaderValue);
         }
-        head.fields.push(((next, next + colon), (next + value_start, next + value_end)));
+        head.push_field(((next, next + colon), (next + value_start, next + value_end)));
         next = after;
     }
 }
@@ -988,15 +1115,16 @@ fn parse_head_native(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             let target = string::from_latin1(rt, &bytes[head.second.0..head.second.1])?;
             list::append(rt, items, target)?;
         }
-        let raw = list::with_capacity(rt, 2 * head.fields.len())?;
+        let raw = list::with_capacity(rt, 2 * (head.inline_len + head.overflow.len()))?;
         list::append(rt, items, raw.value(rt))?;
         let mut framing = Framing::default();
-        for &((a, b), (c, d)) in &head.fields {
+        for &((a, b), (c, d)) in head.fields() {
             let (name, value) = (&bytes[a..b], &bytes[c..d]);
             if let Err(error) = framing.field(name, value) {
                 return Ok(int_value(-(error as i64)));
             }
-            let name = string::from_latin1(rt, name)?;
+            // SAFETY: the token predicate accepted every byte in this header name.
+            let name = unsafe { string::from_ascii_unchecked(rt, name)? };
             list::append(rt, raw, name)?;
             let value = string::from_latin1(rt, value)?;
             list::append(rt, raw, value)?;
@@ -1044,7 +1172,9 @@ static NET_FUNCTIONS: &[MethodDef] = &[
     positional("lookup", 3, lookup).with_sig(&LOOKUP_SIG),
     positional("aiFlags", 0, ai_flags).with_sig(&AI_FLAGS_SIG),
     positional("isHttpToken", 1, http_token).with_sig(&HTTP_TOKEN_SIG),
-    positional("isHttpFieldValue", 1, http_value).with_sig(&HTTP_VALUE_SIG),
+    positional("hasInvalidHeaderChar", 1, invalid_http_value).with_sig(&HTTP_VALUE_SIG),
+    positional("lowerHttpHeader", 1, lower_http_header).with_sig(&LOWER_HTTP_HEADER_SIG),
+    positional("simpleHttpUrl", 1, simple_http_url).with_sig(&SIMPLE_HTTP_URL_SIG),
     positional("parseHead", 5, parse_head_native).with_sig(&PARSE_HEAD_SIG),
 ];
 
@@ -1058,7 +1188,7 @@ pub(super) fn net_module(vm: &mut VmThread) -> PyResult<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeadError, parse_head};
+    use super::{HeadError, is_text, is_token, parse_head, simple_http_url_parts};
 
     fn text<'a>(bytes: &'a [u8], range: (usize, usize)) -> &'a [u8] {
         &bytes[range.0..range.1]
@@ -1071,12 +1201,52 @@ mod tests {
         assert_eq!(text(bytes, head.first), b"POST");
         assert_eq!(text(bytes, head.second), b"/a?b=1");
         assert_eq!((head.major, head.minor), (1, 1));
-        assert_eq!(head.fields.len(), 2);
-        assert_eq!(text(bytes, head.fields[1].0), b"Content-Type");
-        assert_eq!(text(bytes, head.fields[1].1), b"text/plain");
+        assert_eq!(head.fields().count(), 2);
+        let &(name, value) = head.fields().nth(1).expect("content type");
+        assert_eq!(text(bytes, name), b"Content-Type");
+        assert_eq!(text(bytes, value), b"text/plain");
         assert_eq!(&bytes[head.body..], b"body");
         assert_eq!(parse_head(b"GET / HTTP/1.1\r\nHost: x\r\n", false, 16384), Ok(None));
         assert_eq!(parse_head(b"GET / HTTP/1.0\nA: b\n\n", false, 16384).expect("bare LF").expect("complete").minor, 0);
+    }
+
+    #[test]
+    fn header_fields_spill_without_reordering() {
+        let bytes = b"GET / HTTP/1.1\r\nX: 1\r\nX: 2\r\nX: 3\r\nX: 4\r\nX: 5\r\n\r\n";
+        let head = parse_head(bytes, false, 16384).expect("valid").expect("complete");
+        let values: Vec<_> = head.fields().map(|&(_, value)| text(bytes, value)[0]).collect();
+        assert_eq!(values.as_slice(), b"12345");
+    }
+
+    #[test]
+    fn header_byte_classes() {
+        for b in 0_u8..=255 {
+            assert_eq!(is_token(b), b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+            assert_eq!(is_text(b), b == b'\t' || (b >= 0x20 && b != 0x7f));
+        }
+    }
+
+    #[test]
+    fn simple_http_urls() {
+        assert_eq!(simple_http_url_parts(b"http://localhost:1234/"), Some((16, 21, 1234)));
+        assert_eq!(simple_http_url_parts(b"http://127.0.0.1:0/a-b"), Some((16, 18, 0)));
+        for url in [
+            "http://localhost:80/",
+            "http://localhost:00081/",
+            "http://localhost:65536/",
+            "http://LOCALHOST:81/",
+            "http://[::1]:81/",
+            "http://0x7f.1:81/",
+            "http://xn--invalid:81/",
+            "http://user@localhost:81/",
+            "http://localhost:81/a/../b",
+            "http://localhost:81/a%20b",
+            "http://localhost:81/?query",
+            "http://localhost:81/#fragment",
+            "http://localhost:81/é",
+        ] {
+            assert_eq!(simple_http_url_parts(url.as_bytes()), None, "{url}");
+        }
     }
 
     #[test]

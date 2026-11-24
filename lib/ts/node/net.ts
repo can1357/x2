@@ -44,8 +44,6 @@ const EWOULDBLOCK: number = errnoCodes.EWOULDBLOCK;
 const EINTR: number = errnoCodes.EINTR;
 const ENOTCONN: number = errnoCodes.ENOTCONN;
 const ECONNABORTED: number = errnoCodes.ECONNABORTED;
-const EMFILE: number = errnoCodes.EMFILE;
-const ENFILE: number = errnoCodes.ENFILE;
 
 /** Read sizes: one 64 KiB slab is shared by successive reads until less than 16 KiB is left. */
 const POOL_SIZE = 65536;
@@ -158,6 +156,19 @@ function familyName(family: number): string {
 
 const kSocketState = Symbol("kSocketState");
 const kServerState = Symbol("kServerState");
+const kAcceptedSocketOptions = Symbol("kAcceptedSocketOptions");
+
+const defaultSocketOptions = { __proto__: null, allowHalfOpen: false, emitClose: false, autoDestroy: true, decodeStrings: false };
+const duplexWrite = Duplex.prototype.write;
+const duplexPush = Duplex.prototype.push;
+const duplexResume = Duplex.prototype.resume;
+
+interface ConnectingWrite {
+	writev: boolean;
+	data: Dynamic;
+	encoding: string;
+	cb: Callback;
+}
 
 interface PendingWrite {
 	bytes: Uint8Array;
@@ -174,6 +185,7 @@ class SocketState {
 	reading = false;
 	readEnded = false;
 	pending: PendingWrite | null = null;
+	connectingWrite: ConnectingWrite | null = null;
 	connectTimer: Dynamic = null;
 	connectAddress: Dynamic = null;
 	bytesRead = 0;
@@ -246,21 +258,47 @@ function socketCloseHandle(st: SocketState): boolean {
 }
 
 function socketReadLoop(sock: Socket, st: SocketState): void {
+	const rs = sock._readableState;
 	for (let round = 0; round < 64; round++) {
-		if (pool === null || pool.length - poolOffset < MIN_READ) {
-			pool = Buffer.allocUnsafe(POOL_SIZE);
-			poolOffset = 0;
+		let slab = pool;
+		let offset = poolOffset;
+		let room = slab === null ? 0 : slab.length - offset;
+		if (slab === null || room < MIN_READ) {
+			pool = slab = Buffer.allocUnsafe(POOL_SIZE);
+			poolOffset = offset = 0;
+			room = slab.length;
 		}
-		const slab = pool;
-		const offset = poolOffset;
-		const room = slab.length - offset;
 		const got = native.readInto(st.fd, slab, offset, room);
 		if (got > 0) {
 			poolOffset = (offset + got + 7) & ~7;
 			st.bytesRead += got;
 			if (st.timeout !== null) st.timeout.refresh();
-			const chunk = new Buffer(slab.buffer, slab.byteOffset + offset, got);
-			if (!sock.push(chunk)) {
+			const chunk = offset === 0 && got === room ? slab : new Buffer(slab.buffer, slab.byteOffset + offset, got);
+			if (
+				rs.flowing === true &&
+				rs.length === 0 &&
+				rs.decoder === null &&
+				!rs.objectMode &&
+				!rs.ended &&
+				!rs.destroyed &&
+				!rs.errored &&
+				rs.paused !== true &&
+				sock.push === duplexPush &&
+				sock.listenerCount("data") > 0
+			) {
+				rs.reading = false;
+				rs.dataEmitted = true;
+				if (rs.multiAwaitDrain) rs.awaitDrainWriters.clear();
+				else rs.awaitDrainWriters = null;
+				sock.emit("data", chunk);
+				if (st.fd < 0 || !st.reading) return;
+				if (rs.flowing === false || rs.paused === true || (rs.length >= rs.highWaterMark && rs.length > 0)) {
+					st.reading = false;
+					socketSetEvents(sock, st, socketInterest(sock, st));
+					return;
+				}
+				rs.reading = true;
+			} else if (!sock.push(chunk)) {
 				st.reading = false;
 				socketSetEvents(sock, st, socketInterest(sock, st));
 				return;
@@ -285,8 +323,11 @@ function socketReadLoop(sock: Socket, st: SocketState): void {
 
 function socketFlush(sock: Socket, st: SocketState): void {
 	const pending = st.pending as PendingWrite;
-	while (pending.offset < pending.bytes.length) {
-		const written = native.send(st.fd, pending.bytes, pending.offset);
+	const { bytes } = pending;
+	const length = bytes.length;
+	while (pending.offset < length) {
+		const written = native.send(st.fd, bytes, pending.offset);
+		if (written === 0) return;
 		if (written < 0) {
 			const errno = -written;
 			if (errno === EAGAIN || errno === EWOULDBLOCK) return;
@@ -398,7 +439,8 @@ function socketLookupAndConnect(sock: Socket, st: SocketState, options: Dynamic)
 		}
 		const first = addresses[0];
 		sock.emit("lookup", null, first.address, first.family, host);
-		if (addresses.length > 1) {
+		if (addresses.length > 1) sock.autoSelectFamilyAttemptedAddresses = [];
+		if (addresses.length > 2) {
 			const ordered: { address: string; family: number }[] = [];
 			const firstFamily = first.family;
 			const same: { address: string; family: number }[] = [];
@@ -414,7 +456,6 @@ function socketLookupAndConnect(sock: Socket, st: SocketState, options: Dynamic)
 				if (i < other.length) ordered.push(other[i]);
 			}
 			addresses = ordered;
-			sock.autoSelectFamilyAttemptedAddresses = [];
 		}
 		socketAttempt(sock, st, addresses, 0, port, [], attemptTimeout);
 	});
@@ -432,10 +473,15 @@ function socketConnected(sock: Socket, st: SocketState): void {
 	st.connectAddress = null;
 	sock.connecting = false;
 	sock._sockname = null;
-	socketSetEvents(sock, st, socketInterest(sock, st));
-	sock.emit("connect");
-	sock.emit("ready");
-	if (sock.readable && !sock.isPaused()) sock.read(0);
+	// Let the initial read and pending write install their interest before dropping the
+	// connect watch. Most sockets go directly from WRITABLE to READABLE.
+	try {
+		sock.emit("connect");
+		sock.emit("ready");
+		if (sock.readable && !sock.isPaused()) sock.read(0);
+	} finally {
+		socketSetEvents(sock, st, socketInterest(sock, st));
+	}
 }
 
 function socketOnTimeout(sock: Socket, st: SocketState): void {
@@ -502,7 +548,6 @@ function serverAccept(srv: Server): void {
 			if (errno === EAGAIN || errno === EWOULDBLOCK) return;
 			if (errno === ECONNABORTED || errno === EINTR) continue;
 			srv.emit("error", errnoException(errno, "accept"));
-			if (errno === EMFILE || errno === ENFILE) return;
 			return;
 		}
 		if (srv.maxConnections !== undefined && srv._connections >= srv.maxConnections) {
@@ -511,11 +556,14 @@ function serverAccept(srv: Server): void {
 			continue;
 		}
 		const socket = new Socket({
+			__proto__: null,
+			[kAcceptedSocketOptions]: true,
 			fd,
-			allowHalfOpen: srv.allowHalfOpen,
+			allowHalfOpen: !!srv.allowHalfOpen,
 			pauseOnConnect: srv.pauseOnConnect,
-			readable: true,
-			writable: true,
+			emitClose: false,
+			autoDestroy: true,
+			decodeStrings: false,
 			noDelay: srv.noDelay,
 			keepAlive: srv.keepAlive,
 			keepAliveInitialDelay: srv.keepAliveInitialDelay * 1000,
@@ -527,6 +575,26 @@ function serverAccept(srv: Server): void {
 		socket._server = srv;
 		srv.emit("connection", socket);
 	}
+}
+
+function writeOnConnect(this: Socket): void {
+	const st = this[kSocketState];
+	const pending = st.connectingWrite;
+	st.connectingWrite = null;
+	this.removeListener("close", writeOnClose);
+	if (pending !== null) this._writeGeneric(pending.writev, pending.data, pending.encoding, pending.cb);
+}
+
+function writeOnClose(this: Socket): void {
+	const st = this[kSocketState];
+	const pending = st.connectingWrite;
+	st.connectingWrite = null;
+	this.removeListener("connect", writeOnConnect);
+	if (pending !== null) pending.cb(errSocketClosedBeforeConnection());
+}
+
+function emitSocketClose(socket: Socket, hadError: boolean): void {
+	socket.emit("close", hadError);
 }
 
 function onReadableStreamEnd(this: Socket): void {
@@ -578,10 +646,10 @@ export class Socket extends Duplex {
 	constructor(options?: Dynamic) {
 		let opts: Dynamic;
 		let signal: Dynamic = undefined;
-		if (options === undefined) {
-			opts = { allowHalfOpen: false, emitClose: false, autoDestroy: true, decodeStrings: false };
-		} else if (typeof options === "number") {
-			opts = { fd: options, allowHalfOpen: false, emitClose: false, autoDestroy: true, decodeStrings: false };
+		if (options === undefined || typeof options === "number") {
+			opts = defaultSocketOptions;
+		} else if (options[kAcceptedSocketOptions]) {
+			opts = options;
 		} else {
 			opts = {
 				allowHalfOpen: !!options.allowHalfOpen,
@@ -640,19 +708,111 @@ export class Socket extends Duplex {
 		socketSetEvents(this, st, socketInterest(this, st));
 	}
 
+	_onFastResume(): boolean {
+		const st = this[kSocketState];
+		if (
+			this.connecting ||
+			st.fd < 0 ||
+			st.readEnded ||
+			this._read !== Socket.prototype._read ||
+			this.resume !== duplexResume
+		) {
+			return false;
+		}
+		if (!st.reading) {
+			st.reading = true;
+			this._readableState.reading = true;
+			socketSetEvents(this, st, socketInterest(this, st));
+		}
+		return true;
+	}
+
 	// --- writing ---------------------------------------------------------------------------
+
+	write(chunk: Dynamic, encoding?: Dynamic, cb?: Dynamic): boolean {
+		const st = this[kSocketState];
+		const ws = this._writableState;
+		if (
+			!this.connecting &&
+			!this.destroyed &&
+			st.fd >= 0 &&
+			st.pending === null &&
+			!ws.corked &&
+			ws.length === 0 &&
+			ws.pendingcb === 0 &&
+			!ws.writing &&
+			!ws.ending &&
+			!ws.ended &&
+			!ws.errored &&
+			!ws.objectMode &&
+			ws.constructed &&
+			this._write === Socket.prototype._write
+		) {
+			let callback: Dynamic = cb;
+			let enc: Dynamic = encoding;
+			if (typeof enc === "function") {
+				callback = enc;
+				enc = undefined;
+			}
+			if (typeof chunk === "string") {
+				const effEnc = enc || ws.defaultEncoding;
+				if (effEnc === "utf8" || effEnc === "utf-8" || effEnc === "latin1" || effEnc === "binary") {
+					const len = chunk.length;
+					if (len === 0) {
+						if (st.timeout !== null) st.timeout.refresh();
+						if (typeof callback === "function") nextTick(callback, null);
+						return true;
+					}
+					if (len < ws.highWaterMark) {
+						const written = native.sendStr(st.fd, chunk, effEnc === "latin1" || effEnc === "binary");
+						if (typeof written === "number") {
+							if (st.timeout !== null) st.timeout.refresh();
+							if (written === len) {
+								st.bytesWritten += written;
+								if (typeof callback === "function") nextTick(callback, null);
+								return true;
+							}
+							if (written > 0) {
+								st.bytesWritten += written;
+								return duplexWrite.call(this, chunk.slice(written), effEnc, callback);
+							}
+						}
+					}
+				}
+			} else if (chunk instanceof Buffer || chunk instanceof Uint8Array) {
+				const len = chunk.byteLength;
+				if (len === 0) {
+					if (st.timeout !== null) st.timeout.refresh();
+					if (typeof callback === "function") nextTick(callback, null);
+					return true;
+				}
+				if (len < ws.highWaterMark) {
+					const written = native.send(st.fd, chunk, 0);
+					if (st.timeout !== null) st.timeout.refresh();
+					if (written === len) {
+						st.bytesWritten += written;
+						if (typeof callback === "function") nextTick(callback, null);
+						return true;
+					}
+					if (written > 0) {
+						st.bytesWritten += written;
+						const rem = new Buffer(chunk.buffer, chunk.byteOffset + written, len - written);
+						return duplexWrite.call(this, rem, callback);
+					}
+				}
+			}
+		}
+		return duplexWrite.call(this, chunk, encoding, cb);
+	}
 
 	_writeGeneric(writev: boolean, data: Dynamic, encoding: string, cb: Callback): void {
 		const st = this[kSocketState];
 		if (this.connecting) {
 			this._pendingData = data;
 			this._pendingEncoding = encoding;
-			const onClose = () => cb(errSocketClosedBeforeConnection());
-			this.once("connect", () => {
-				this.off("close", onClose);
-				this._writeGeneric(writev, data, encoding, cb);
-			});
-			this.once("close", onClose);
+			st.connectingWrite = { writev, data, encoding, cb };
+			this.once("connect", writeOnConnect);
+			this.once("close", writeOnClose);
 			return;
 		}
 		this._pendingData = null;
@@ -692,20 +852,26 @@ export class Socket extends Duplex {
 			bytes = Buffer.from(data, encoding);
 		} else if (writev) {
 			let allStrings = true;
-			let allLatin1 = true;
+			let latin1 = false;
+			let previous = "";
 			for (let i = 0; i < data.length; i++) {
-				const entry = data[i];
-				if (typeof entry.chunk !== "string") {
+				const { chunk, encoding } = data[i];
+				if (typeof chunk !== "string") {
 					allStrings = false;
 					break;
 				}
-				const e = entry.encoding || "utf8";
-				if (e === "utf8" || e === "utf-8") {
-					allLatin1 = false;
-				} else if (e !== "latin1" && e !== "binary") {
+				if (!chunk) continue;
+				const narrow = encoding === "latin1" || encoding === "binary";
+				if ((!narrow && encoding && encoding !== "utf8" && encoding !== "utf-8") ||
+					(previous && (narrow !== latin1 ||
+						(!narrow && (previous.charCodeAt(previous.length - 1) & 0xfc00) === 0xd800 &&
+							(chunk.charCodeAt(0) & 0xfc00) === 0xdc00)))) {
+					// Mixed encodings and split surrogates must be encoded separately.
 					allStrings = false;
 					break;
 				}
+				latin1 = narrow;
+				previous = chunk;
 			}
 			if (allStrings) {
 				let joined = "";
@@ -714,7 +880,7 @@ export class Socket extends Duplex {
 					cb();
 					return;
 				}
-				const written = native.sendStr(st.fd, joined, allLatin1);
+				const written = native.sendStr(st.fd, joined, latin1);
 				if (typeof written === "number") {
 					if (written === joined.length) {
 						st.bytesWritten += written;
@@ -725,7 +891,7 @@ export class Socket extends Duplex {
 						cb(errnoException(-written, "write"));
 						return;
 					}
-					bytes = Buffer.from(joined, allLatin1 ? "latin1" : "utf8");
+					bytes = Buffer.from(joined, latin1 ? "latin1" : "utf8");
 					const offset = written > 0 ? written : 0;
 					st.bytesWritten += offset;
 					st.pending = { bytes, offset, cb };
@@ -801,15 +967,10 @@ export class Socket extends Duplex {
 		st.pending = null;
 		// Settle the partially sent write so the writable state releases its queue.
 		if (pending !== null) pending.cb(errSocketClosed());
-		if (socketCloseHandle(st)) {
-			const isException = !!exception;
-			cb(exception);
-			callSoon(() => this.emit("close", isException));
-		} else {
-			const isException = !!exception;
-			cb(exception);
-			nextTick(() => this.emit("close", isException));
-		}
+		const closed = socketCloseHandle(st);
+		cb(exception);
+		if (closed) callSoon(emitSocketClose, this, !!exception);
+		else nextTick(emitSocketClose, this, !!exception);
 		if (this._server) {
 			this._server._connections--;
 			if (this._server._emitCloseIfDrained) this._server._emitCloseIfDrained();
@@ -880,8 +1041,14 @@ export class Socket extends Duplex {
 	}
 
 	setTimeout(msecs: number, callback?: () => void): this {
+		if (this.destroyed) return this;
 		if (typeof msecs !== "number" || !(msecs >= 0)) throw invalidArgType("msecs", "number", msecs);
 		const st = this[kSocketState];
+		if (msecs > 0 && msecs === this.timeout && st.timeout !== null) {
+			st.timeout.refresh();
+			if (callback !== undefined) this.once("timeout", callback);
+			return this;
+		}
 		this.timeout = msecs;
 		if (st.timeout !== null) {
 			clearTimeout(st.timeout);
@@ -890,7 +1057,7 @@ export class Socket extends Duplex {
 		if (msecs === 0) {
 			if (callback !== undefined) this.removeListener("timeout", callback);
 		} else {
-			const timer = setTimeout(() => socketOnTimeout(this, st), msecs);
+			const timer = setTimeout(socketOnTimeout, msecs, this, st);
 			timer.unref();
 			st.timeout = timer;
 			if (callback !== undefined) this.once("timeout", callback);
@@ -1000,6 +1167,8 @@ export class Socket extends Duplex {
 		return this;
 	}
 }
+
+(Socket.prototype as Dynamic)._fastDataResume = true;
 
 // ---------------------------------------------------------------------------------------
 // Server.

@@ -9,7 +9,7 @@
 // `lookupService`.
 
 import * as native from "internal:net";
-import { callSoon, nextTick } from "internal:loop";
+import { callSoon, nextTick, now } from "internal:loop";
 import { invalidArgType, invalidArgValue } from "internal:errors";
 import { isIP } from "internal:ip";
 
@@ -141,13 +141,51 @@ function lookupOptions(options: Dynamic): LookupOptions {
 	return { family, hints, all: allAddresses, order };
 }
 
-/** Resolves now: the addresses or a resolver code. */
-function resolveNow(hostname: string, options: LookupOptions): Address[] | string {
-	const found = native.lookup(hostname, options.family, options.hints);
-	if (typeof found === "string") return found;
-	const addresses: Address[] = [];
-	for (const [address, family] of found) addresses.push({ address, family });
-	return sortAddresses(addresses, options.order);
+// Cache only the most recent successful lookup. Keep the cached records private:
+// callers can mutate both the array and its entries when asking for `all`.
+let cachedLookup: {
+	hostname: string;
+	family: number;
+	hints: number;
+	order: string;
+	expires: number;
+	addresses: Address[];
+} | undefined;
+
+function completeLookup(hostname: string, options: LookupOptions, callback: Dynamic): void {
+	const time = now();
+	const { family, hints, order } = options;
+	const cached = cachedLookup;
+	let addresses: Address[];
+	if (cached && cached.hostname === hostname && cached.family === family && cached.hints === hints &&
+		cached.order === order && cached.expires > time) {
+		addresses = cached.addresses;
+	} else {
+		const found = native.lookup(hostname, family, hints);
+		if (typeof found === "string") {
+			callback(dnsException(found, "getaddrinfo", hostname));
+			return;
+		}
+		const records: Address[] = [];
+		for (let i = 0; i < found.length; i++) {
+			const pair = found[i];
+			records.push({ address: pair[0], family: pair[1] });
+		}
+		addresses = sortAddresses(records, order);
+		if (addresses.length !== 0) cachedLookup = { hostname, family, hints, order, expires: time + 1000, addresses };
+	}
+	if (options.all) {
+		const result: Address[] = [];
+		for (let i = 0; i < addresses.length; i++) {
+			const a = addresses[i];
+			result.push({ address: a.address, family: a.family });
+		}
+		callback(null, result);
+	} else if (addresses.length === 0) {
+		callback(dnsException("ENOTFOUND", "getaddrinfo", hostname));
+	} else {
+		callback(null, addresses[0].address, addresses[0].family);
+	}
 }
 
 /** `lookup(hostname[, options], callback)`: `callback(err, address, family)` or, with `all`, `callback(err, addresses)`. */
@@ -170,18 +208,7 @@ export function lookup(hostname: string, options: Dynamic, callback?: Dynamic): 
 		else nextTick(callback, null, hostname, literal);
 		return {};
 	}
-	callSoon(() => {
-		const result = resolveNow(hostname, parsed);
-		if (typeof result === "string") {
-			callback(dnsException(result, "getaddrinfo", hostname));
-		} else if (parsed.all) {
-			callback(null, result);
-		} else if (result.length === 0) {
-			callback(dnsException("ENOTFOUND", "getaddrinfo", hostname));
-		} else {
-			callback(null, result[0].address, result[0].family);
-		}
-	});
+	callSoon(completeLookup, hostname, parsed, callback);
 	return {};
 }
 
