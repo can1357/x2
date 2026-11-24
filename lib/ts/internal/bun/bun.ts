@@ -18,6 +18,7 @@ import { randomUUIDv7 } from "internal:crypto/random";
 import { codedError } from "internal:errors";
 import { invalidArguments, outOfRange } from "internal:bun/errors";
 import { bunInspect, bunInspectTable } from "internal:bun/inspect";
+import { CryptoHasher } from "internal:bun/crypto-hasher";
 import { stringWidth, stripANSI } from "internal:bun/display";
 import { deepEquals } from "internal:bun/equals";
 import { file, stderr, stdin, stdout, write } from "internal:bun/files";
@@ -159,7 +160,7 @@ function getMain(): unknown {
 	return resolvedMain;
 }
 
-export { $, deepEquals, file, Glob, hash, plugin, randomUUIDv7, resolveSync, semver, SHA256, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
+export { $, CryptoHasher, deepEquals, file, Glob, hash, plugin, randomUUIDv7, resolveSync, semver, SHA256, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
 export const main: unknown = getMain();
 
 const Bun: Dynamic = {};
@@ -168,6 +169,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["$", value(true, true, $)],
 	["argv", value(true, true, argv)],
 	["color", value(true, true, color)],
+	["CryptoHasher", value(true, true, CryptoHasher)],
 	["cwd", value(true, false, cwd)],
 	["deepEquals", value(true, true, deepEquals)],
 	["env", value(false, true, env)],
