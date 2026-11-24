@@ -9,16 +9,17 @@ use objects::{Gc, MethodDef, PyResult, Rt};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
-use super::{arg, borrowed_rust_text, buffers, ffi, int_value, name, number_value, ops_helpers, put, spawn_native, vm_of};
+use super::native_entry::value_entry;
+use super::{arg, borrowed_rust_text, buffers, int_value, js_error, name, number_value, ops_helpers, put, vm_of};
 
-spawn_native::value_entry!(entry, color, input, format);
+value_entry!(entry, color, input, format);
 static SIG: objects::NativeSig = {
     // Object properties (including inherited array indices) can be guest accessors.
-    let mut sig = spawn_native::value_sig(entry as *const (), spawn_native::V2);
+    let mut sig = super::native_entry::value_sig(entry as *const (), super::native_entry::V2);
     sig.effects = sig.effects.union(objects::SigEffects::CALLBACKS);
     sig
 };
-pub(super) const METHOD: MethodDef = spawn_native::positional("color", 2, color).with_sig(&SIG);
+pub(super) const METHOD: MethodDef = super::native_entry::positional("color", 2, color).with_sig(&SIG);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Format { Css, Hex, Upper, Rgb, Rgba, Hsl, Lab, Number, Array, ArrayAlpha, Object, ObjectAlpha, Ansi, Ansi16, Ansi256, AnsiRgb, Empty }
@@ -28,7 +29,7 @@ impl Format {
     fn parse(rt: &mut Rt, value: Value) -> PyResult<Self> {
         if value.is_undefined() || value.is_none() { return Ok(Self::Css); }
         let Some(text) = Gc::<Str>::downcast(value) else {
-            return Err(ffi::invalid_arguments(rt, "Expected format to be a string for 'color'."));
+            return Err(js_error::invalid_arguments(rt, "Expected format to be a string for 'color'."));
         };
         Ok(match string::narrow_units(&text) {
             Some(b"hex") => Self::Hex, Some(b"HEX") => Self::Upper,
@@ -39,14 +40,14 @@ impl Format {
             Some(b"hsl") => Self::Hsl, Some(b"lab") => Self::Lab, Some(b"number") => Self::Number,
             Some(b"[rgb]") => Self::Array, Some(b"[rgba]" | b"[r,g,b,a]") => Self::ArrayAlpha,
             Some(b"{rgb}" | b"{r,g,b}") => Self::Object, Some(b"{rgba}") => Self::ObjectAlpha,
-            _ => return Err(ffi::invalid_arguments(rt, FORMATS)),
+            _ => return Err(js_error::invalid_arguments(rt, FORMATS)),
         })
     }
 }
 
 fn color(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let input = arg(args, 0);
-    if input.is_undefined() { return Err(ffi::invalid_arguments(rt, "Expected input to be a string, number, or object for 'color'.")); }
+    if input.is_undefined() { return Err(js_error::invalid_arguments(rt, "Expected input to be a string, number, or object for 'color'.")); }
     let format = Format::parse(rt, arg(args, 1))?;
     let format = if format == Format::Ansi { ansi::depth() } else { format };
     let channels = if let Some(text) = Gc::<Str>::downcast(input) {
@@ -69,7 +70,7 @@ fn color(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         let [a, r, g, b] = ((n as i64) as u32).to_be_bytes();
         [r, g, b, if a == 0 { 255 } else { a }]
     } else if let Some(len) = Gc::<List>::downcast(input).map(list::len).or_else(|| buffers::typed_array(&input).map(|a| a.length())) {
-        if !matches!(len, 3 | 4) { return Err(ffi::throw(rt, ffi::ErrorKind::Error, None, "Expected array length 3 or 4")); }
+        if !matches!(len, 3 | 4) { return Err(js_error::throw(rt, js_error::ErrorKind::Error, None, "Expected array length 3 or 4")); }
         let mut rgba = [255; 4];
         for i in 0..len {
             let value = ops_helpers::js_get_elem_slow(vm_of(rt), input, int_value(i as i64))?;
@@ -91,7 +92,7 @@ fn color(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn channel(rt: &mut Rt, input: Value, key: &str) -> PyResult<u8> {
-    ops_helpers::number_of(input).map(|n| n as u8).ok_or_else(|| ffi::invalid_arguments(rt, &format!("Expected {key} to be a integer for 'color'.")))
+    ops_helpers::number_of(input).map(|n| n as u8).ok_or_else(|| js_error::invalid_arguments(rt, &format!("Expected {key} to be a integer for 'color'.")))
 }
 
 /// All concrete serializations fit in this stack buffer. Allocate only the JS result string.

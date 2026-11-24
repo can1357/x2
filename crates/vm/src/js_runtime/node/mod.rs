@@ -70,8 +70,7 @@ pub(super) fn module(vm: &mut VmThread, name: &str) -> Option<PyResult<Value>> {
 /// # Errors
 /// Loading the module; `AttributeError` when it has no such export.
 pub(crate) fn export_of(vm: &mut VmThread, specifier: &'static str, name: &'static str) -> PyResult<Value> {
-    let module = super::library::load(vm, specifier)?;
-    let exported = super::modules::exported(&mut vm.rt, module)?;
+    let exported = exports(vm, specifier)?;
     let key = super::name(&mut vm.rt, name)?;
     let value = get_prop(&mut vm.rt, exported, key)?;
     if value.is_undefined() {
@@ -81,6 +80,35 @@ pub(crate) fn export_of(vm: &mut VmThread, specifier: &'static str, name: &'stat
         ));
     }
     Ok(value)
+}
+
+/// The export namespace of the module `specifier`, loaded if need be and then kept in a
+/// per-interpreter table keyed by the interned specifier, so the natives that read exports
+/// per call (a lookup function, `Buffer`) pay one probe.
+///
+/// # Errors
+/// Loading the module.
+fn exports(vm: &mut VmThread, specifier: &'static str) -> PyResult<Value> {
+    static EXPORTS: StateKey = StateKey::new("js.node.exports");
+    let table = match Gc::<dict::Dict>::exact(vm.state(&EXPORTS)) {
+        Some(table) => table,
+        None => {
+            let table = dict::new(&mut vm.rt)?;
+            vm.set_state(&EXPORTS, table);
+            Gc::<dict::Dict>::exact(table).expect("fresh dict")
+        }
+    };
+    let key = super::name(&mut vm.rt, specifier)?;
+    if let Some(Some(found)) = dict::lookup_fast(&vm.rt, table, key) {
+        return Ok(found);
+    }
+    let module = super::library::load(vm, specifier)?;
+    let exported = super::modules::exported(&mut vm.rt, module)?;
+    abi::rooted(&mut vm.rt, 1, |rt, held| {
+        held.set(0, exported);
+        dict::setitem(rt, table, key, held[0])
+    })?;
+    Ok(exported)
 }
 
 /// Calls the function export `name` of the module `specifier` (loaded if need be) with

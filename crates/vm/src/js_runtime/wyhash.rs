@@ -4,11 +4,12 @@ use abi::Value;
 use objects::string::{self, Str};
 use objects::{Gc, MethodDef, NativeSig, PyResult, Rt, int};
 
-use super::{JS_BIGINT_TYPE, buffers, registered, spawn_native, type_error};
+use super::native_entry::{V2, positional, value_entry, value_sig};
+use super::{JS_BIGINT_TYPE, buffers, registered, type_error};
 
-spawn_native::value_entry!(entry, hash, source, seed);
-static SIG: NativeSig = spawn_native::value_sig(entry as *const (), spawn_native::V2);
-pub(super) const METHOD: MethodDef = spawn_native::positional("wyhash", 2, hash).with_sig(&SIG);
+value_entry!(entry, hash, source, seed);
+static SIG: NativeSig = value_sig(entry as *const (), V2);
+pub(super) const METHOD: MethodDef = positional("wyhash", 2, hash).with_sig(&SIG);
 
 fn hash(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let seed = int::operand_small(args[1]).ok_or_else(|| type_error(rt, "internal:runtime.wyhash expects a 64-bit seed"))? as u64;
