@@ -2,6 +2,7 @@
 use core::ptr::NonNull;
 
 use abi::{FUNC_SLOT, Kind, Value};
+use num_bigint::BigInt;
 use objects::container::{IntSum, Items};
 use objects::dict::{self, Dict};
 use objects::typeops::StaticTypeSpec;
@@ -477,6 +478,58 @@ fn sorted(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     )?;
     Ok(result)
 }
+/// Reduces the current slots without building an iterator. A subclass's iteration can differ.
+///
+/// # Safety
+/// `reduce` must neither run Python nor mutate the sequence while borrowing the slots.
+#[inline]
+unsafe fn with_sequence<T>(source: Value, reduce: impl FnOnce(&[Value]) -> T) -> Option<T> {
+    if let Some(list) = Gc::<list::List>::exact(source) {
+        // SAFETY: the caller prevents mutation during the borrow.
+        Some(reduce(unsafe { list::items_slice(&list) }))
+    } else {
+        Gc::<tuple::Tuple>::exact(source).map(|tuple| reduce(tuple::as_slice(&tuple)))
+    }
+}
+
+/// Strict comparisons keep the first equal item, including its type and the sign of zero.
+/// Every immediate integer is exactly representable in binary64.
+fn sequence_extreme<const MAX: bool>(items: &[Value]) -> Option<Value> {
+    let (&first, mut rest) = items.split_first()?;
+    let mut best = first;
+    if first.is_int() {
+        while let Some((&item, tail)) = rest.split_first() {
+            if !item.is_int() {
+                break;
+            }
+            if if MAX { best.int_lt(item) } else { item.int_lt(best) } {
+                best = item;
+            }
+            rest = tail;
+        }
+        if rest.is_empty() {
+            return Some(best);
+        }
+    }
+    let number = |v: Value| {
+        if v.is_float() {
+            Some(v.as_f64())
+        } else if v.is_int() {
+            Some(v.as_int() as f64)
+        } else {
+            None
+        }
+    };
+    let mut extreme = number(best)?;
+    for &item in rest {
+        let n = number(item)?;
+        if if MAX { n > extreme } else { n < extreme } {
+            (best, extreme) = (item, n);
+        }
+    }
+    Some(best)
+}
+
 fn extrema(rt: &mut Rt, args: &[Value], names: Value, op: RichOp, name: &str) -> PyResult<Value> {
     let positional = args.len() - keyword_count(names);
     let (key, default) = if positional == 0 || keyword_count(names) != 0 {
@@ -484,6 +537,21 @@ fn extrema(rt: &mut Rt, args: &[Value], names: Value, op: RichOp, name: &str) ->
     } else {
         (Value::NONE, Value::MISSING)
     };
+    if positional == 1 && keyword_count(names) == 0 {
+        // SAFETY: the reduction only compares immediates and declines all other values.
+        let best = unsafe {
+            with_sequence(args[0], |items| {
+                if op == RichOp::Gt {
+                    sequence_extreme::<true>(items)
+                } else {
+                    sequence_extreme::<false>(items)
+                }
+            })
+        };
+        if let Some(Some(best)) = best {
+            return Ok(best);
+        }
+    }
     let mut extreme = Extreme {
         op,
         best: Value::MISSING,
@@ -741,6 +809,13 @@ fn sum(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     if let Some(message) = message {
         return Err(rt.raise(Exc::TypeError, message));
     }
+    // SAFETY: only exact primitive numbers are converted or added while the slots are
+    // borrowed. A declined element goes through the ordinary iterator after the borrow ends.
+    if let Some(result) = unsafe { with_sequence(iterable, |items| sequence_sum(rt, total, items)) }
+        && let Some(result) = result?
+    {
+        return Ok(result);
+    }
     let mut state = SumState {
         sum: FloatSum {
             total,
@@ -791,6 +866,109 @@ fn sum(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
         }
     }
     state.finish(rt)
+}
+
+/// CPython first accumulates exact ints in a `Py_ssize_t`. If an integer overflows
+/// that phase, later floats take ordinary addition, not the compensated float loop.
+fn sequence_sum(rt: &mut Rt, start: Value, mut items: &[Value]) -> PyResult<Option<Value>> {
+    if start.is_float() {
+        return sum_float_slice::<true>(rt, start.as_f64(), items);
+    }
+    if !start.is_int_or_bool() && !start.is_bigint() {
+        return Ok(None);
+    }
+    if !start.is_bool()
+        && let Some(mut total) = int::to_i64(start).and_then(|v| isize::try_from(v).ok())
+    {
+        while let Some((&item, rest)) = items.split_first() {
+            let integer = if item.is_int_or_bool() {
+                Some(item.as_int())
+            } else if item.is_bigint() {
+                int::to_i64(item)
+            } else if item.is_float() {
+                return sum_float_slice::<true>(rt, total as f64 + item.as_f64(), rest);
+            } else {
+                return Ok(None);
+            };
+            let Some(next) = integer.and_then(|n| isize::try_from(n).ok())
+                .and_then(|n| total.checked_add(n))
+            else {
+                return sum_large_slice(rt, total as i128, None, items);
+            };
+            total = next;
+            items = rest;
+        }
+        return int::from_i64(rt, total as i64).map(Some);
+    }
+    if items.is_empty() {
+        return Ok(Some(start));
+    }
+    match int::operand_small(start) {
+        Some(n) => sum_large_slice(rt, n, None, items),
+        None => sum_large_slice(rt, 0, Some(int::to_big(start)), items),
+    }
+}
+
+/// The ordinary-addition phase can still accumulate exact integers without boxing
+/// every partial sum. Allocate digits only when an addend or total outgrows i128.
+fn sum_large_slice(
+    rt: &mut Rt,
+    mut small: i128,
+    mut big: Option<BigInt>,
+    mut items: &[Value],
+) -> PyResult<Option<Value>> {
+    while let Some((&item, tail)) = items.split_first() {
+        items = tail;
+        if item.is_float() {
+            let n = match &big {
+                Some(n) => int::big_to_f64(rt, n)?,
+                None => small as f64,
+            };
+            return sum_float_slice::<false>(rt, n + item.as_f64(), tail);
+        }
+        if !item.is_int_or_bool() && !item.is_bigint() {
+            return Ok(None);
+        }
+        if let Some(n) = int::operand_small(item) {
+            if let Some(total) = &mut big {
+                *total += n;
+            } else if let Some(total) = small.checked_add(n) {
+                small = total;
+            } else {
+                big = Some(BigInt::from(small) + n);
+            }
+        } else {
+            let total = big.get_or_insert_with(|| BigInt::from(small));
+            int::with_big(item, |n| *total += n);
+        }
+    }
+    match big {
+        Some(n) => int::from_big(rt, n).map(Some),
+        None => int::from_i128(rt, small).map(Some),
+    }
+}
+
+fn sum_float_slice<const COMPENSATE: bool>(
+    rt: &mut Rt, start: f64, items: &[Value],
+) -> PyResult<Option<Value>> {
+    let mut sum = Compensated { high: start, low: 0.0 };
+    for &item in items {
+        let n = if item.is_float() {
+            item.as_f64()
+        } else if item.is_int_or_bool() {
+            item.as_int() as f64
+        } else if item.is_bigint() {
+            int::to_f64(rt, item)?
+        } else {
+            return Ok(None);
+        };
+        if COMPENSATE {
+            sum.add(n);
+        } else {
+            sum.high += n;
+        }
+    }
+    Ok(Some(Value::from_f64(if COMPENSATE { sum.value() } else { sum.high })))
 }
 
 /// The table an exact `dict`, `dict_keys` or `dict_values` iterates, and whether it yields

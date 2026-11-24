@@ -1,6 +1,5 @@
 //! Protocol-level builtin regression cases; Python-defined protocol tests need the other VM packages.
-//! Runtime budget by design: six Match/non-reenter interpreters; four small native
-//! protocol GC-stress tests and two normal-GC programs (native sys only).
+//! The small native protocol tests use GC stress; larger Python programs use normal GC.
 mod support;
 use abi::Value;
 use objects::{Gc, call, dict, list, string, tuple};
@@ -139,6 +138,63 @@ fn compensated_sum_and_integer_overflow() {
         support::int((1 << 46) - 1)
     );
 }
+#[test]
+fn direct_numeric_sequence_reductions() {
+    let mut interp = support::start(support::config(Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).expect("install");
+    audit_program(
+        vm,
+        r"
+huge = 1 << 1500
+nan = float('nan')
+for seq in (tuple, list):
+    assert sum(seq([2**64, 2**127 - 1, 1, -2**64])) == 2**127
+    assert sum(seq([huge, -huge, 3, True])) == 4
+    assert sum(seq([1e16, True, -1e16])) == 1.0
+    assert sum(seq([1e16, 1.0, -1e16]), True) == 0.0
+    assert sum(seq([2**62, 2**62, -2**63, 1e16, 1.0, -1e16])) == 0.0
+    assert sum(seq([huge, -huge, 1e16, 1.0, -1e16])) == 0.0
+    assert sum(seq([]), huge) is huge
+    assert str(sum(seq([-0.0]), -0.0)) == '-0.0'
+    try:
+        sum(seq([huge]), 0.0)
+    except OverflowError as e:
+        assert str(e) == 'int too large to convert to float'
+    else:
+        assert False
+    for extreme in (min, max):
+        assert extreme(seq([nan, 1.0, 2])) is nan
+        assert str(extreme(seq([-0.0, 0.0, 0]))) == '-0.0'
+        assert type(extreme(seq([1, 1.0]))) is int
+        assert type(extreme(seq([1.0, 1]))) is float
+        assert extreme(seq([True, 1])) is True
+        assert extreme(seq([1, True])) is not True
+    assert min(seq([2, nan, -9.0])) == -9.0
+    assert max(seq([-4, nan, 2.5])) == 2.5
+
+class MutatingInt(int):
+    def __radd__(self, n):
+        items.append(8)
+        return 3
+    def __gt__(self, n):
+        items.append(8)
+        return False
+
+items = [1, MutatingInt(2)]
+assert sum(items) == 11 and len(items) == 3
+items = [1, MutatingInt(2)]
+assert max(items) == 8 and len(items) == 3
+
+class Reordered(list):
+    def __iter__(self):
+        return iter([9, -2])
+items = Reordered([12, -7])
+assert (min(items), max(items), sum(items)) == (-2, 9, 7)
+",
+    );
+}
+
 #[test]
 fn signatures_and_protocol_errors() {
     let mut interp = start();
