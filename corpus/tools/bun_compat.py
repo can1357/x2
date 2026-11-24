@@ -15,7 +15,9 @@ For each namespace (all of ``bun_suite.NAMESPACES`` when none is given):
   it, from the cached repository root: ``x2 test --timeout=30000 <absolute path>``, and a
   vendored Node test (``bun_suite.is_node_test``) as a script, ``x2 run <flags> <absolute
   path>`` (``node_test_command``). Exit status 0 is a pass; a file still running after
-  ``--file-timeout`` seconds is killed and counted as ``timeout``. Files listed in
+  ``--file-timeout`` seconds is killed and counted as ``timeout``. Each file runs in a session
+  of its own, killed whole when the file's run ends or the report is interrupted, so no
+  process its tests start outlives it. Files listed in
   ``corpus/bun/<namespace>.xfail`` are expected to fail (``xfail``); one that passes is
   reported as ``xpass``, a stale entry. Each file's output is kept in
   ``target/bun-compat/<namespace>/<path>.log``.
@@ -33,11 +35,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import unquote
@@ -145,6 +149,53 @@ def node_test_command(x2: Path, path: str) -> tuple[list[str], dict[str, str]]:
     return command, env
 
 
+class Sessions:
+    """The sessions of the test files running now (``run_file``). A test file's servers and
+    fixtures can outlive it: one it never reaps, or one still running when the file times out,
+    would keep a port, its output pipe or a CPU. A session of its own per file lets its run end
+    with all of them; ``stop`` ends every running file when the report is interrupted."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running: set[int] = set()
+        self._stopped = False
+
+    @contextlib.contextmanager
+    def run(self, command: list[str], env: dict[str, str]) -> Iterator[subprocess.Popen[bytes]]:
+        """Starts ``command`` from the cached repository root in a new session, its output
+        (stdout and stderr) on a pipe; the whole session is killed on leaving the context.
+        Raises ``RuntimeError`` once stopped, so no file starts after an interruption."""
+        with self._lock:
+            if self._stopped:
+                raise RuntimeError("bun_compat interrupted")
+            proc = subprocess.Popen(command, cwd=bun_suite.CACHE, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+            self._running.add(proc.pid)
+        with proc:
+            try:
+                yield proc
+            finally:
+                with self._lock:
+                    self._running.discard(proc.pid)
+                _kill_session(proc.pid)
+
+    def stop(self) -> None:
+        """Kills every running file's session and refuses new ones."""
+        with self._lock:
+            self._stopped = True
+            for pid in self._running:
+                _kill_session(pid)
+
+
+def _kill_session(pid: int) -> None:
+    # The leader's pid is the session's process group; an empty group is already gone.
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pid, signal.SIGKILL)
+
+
+SESSIONS = Sessions()
+
+
 def run_file(x2: Path, path: str, serial: int, timeout: float, log: Path) -> tuple[str, str]:
     """Runs one test file (``serial`` tells it from the others, as Node's `TEST_SERIAL_ID`);
     ``(outcome, one-line summary)``, the outcome ``pass``, ``fail`` or ``timeout``."""
@@ -154,13 +205,10 @@ def run_file(x2: Path, path: str, serial: int, timeout: float, log: Path) -> tup
     else:
         command, extra = [str(x2), "test", f"--timeout={PER_TEST_TIMEOUT_MS}", str(bun_suite.CACHE / path)], {}
     start = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix="buntmp-") as tmp:
-        env = child_env(tmp) | extra
+    with tempfile.TemporaryDirectory(prefix="buntmp-") as tmp, SESSIONS.run(command, child_env(tmp) | extra) as proc:
         try:
-            done = subprocess.run(command, cwd=bun_suite.CACHE, env=env, stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, check=False)
-            output = done.stdout
-            status = done.returncode
+            output, _ = proc.communicate(timeout=timeout)
+            status = proc.returncode
         except subprocess.TimeoutExpired as expired:
             output = expired.stdout or b""
             status = None
@@ -226,20 +274,27 @@ def report(namespace: str, args: argparse.Namespace, x2: Path) -> tuple[bool, li
     counts = {"pass": 0, "fail": 0, "timeout": 0, "xfail": 0, "xpass": 0}
     passing, failing = [], []
     with ThreadPoolExecutor(args.jobs) as pool:
-        for path, outcome, summary in pool.map(one, enumerate(tests)):
-            if path in expected:
-                mark = "xpass" if outcome == "pass" else "xfail"
-            else:
-                mark = outcome
-            counts[mark] += 1
-            if outcome == "pass":
-                passing.append(f"- `{path}`")
-            else:
-                why = summary if outcome == "timeout" else failure_line(logs / f"{path}.log")
-                failing.append(f"- `{path}` ({mark}, {summary}): {why}")
-            if mark != "pass":
-                reason = f"  # {expected[path]}" if path in expected else ""
-                print(f"  {mark} {path} ({summary}){reason}")
+        try:
+            for path, outcome, summary in pool.map(one, enumerate(tests)):
+                if path in expected:
+                    mark = "xpass" if outcome == "pass" else "xfail"
+                else:
+                    mark = outcome
+                counts[mark] += 1
+                if outcome == "pass":
+                    passing.append(f"- `{path}`")
+                else:
+                    why = summary if outcome == "timeout" else failure_line(logs / f"{path}.log")
+                    failing.append(f"- `{path}` ({mark}, {summary}): {why}")
+                if mark != "pass":
+                    reason = f"  # {expected[path]}" if path in expected else ""
+                    print(f"  {mark} {path} ({summary}){reason}")
+        except BaseException:
+            # The sessions are out of reach of the terminal's Ctrl+C: end them here, or the
+            # pool would wait for every running and queued file.
+            pool.shutdown(wait=False, cancel_futures=True)
+            SESSIONS.stop()
+            raise
     ok &= counts["fail"] == 0 and counts["timeout"] == 0 and counts["xpass"] == 0
     totals = (f"tests {len(tests)}: {counts['pass']} pass, {counts['fail']} fail, {counts['timeout']} timeout, "
               f"{counts['xfail']} xfail, {counts['xpass']} xpass")
@@ -251,6 +306,9 @@ def report(namespace: str, args: argparse.Namespace, x2: Path) -> tuple[bool, li
 
 
 def main() -> int:
+    # Termination unwinds as Ctrl+C does, so ``report`` kills the running files' sessions.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda signum, _frame: sys.exit(128 + signum))
     oracle.ensure()
     parser = argparse.ArgumentParser(description="Bun compatibility report for x2.")
     parser.add_argument("namespaces", nargs="*", help=f"default: {', '.join(bun_suite.NAMESPACES)}")
