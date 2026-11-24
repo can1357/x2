@@ -1494,7 +1494,7 @@ pub const INFO_ITER_WIDE: u16 = 8;
 pub const INFO_ASEND_RESUMER: u16 = 16;
 
 /// A narrow async-for SEND entered directly, without allocating its asend.
-const INFO_AITER_RESUMER: u16 = 1 << 12;
+pub const INFO_AITER_RESUMER: u16 = 1 << 12;
 
 /// Resumes an exact async generator through a validated narrow async-for delegation.
 ///

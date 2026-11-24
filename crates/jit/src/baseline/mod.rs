@@ -451,6 +451,8 @@ pub struct Input<'a> {
     pub range: usize,
     /// The address of the `generator` type.
     pub generator: usize,
+    /// The address of the exact Python async generator type.
+    pub async_generator: usize,
     /// The addresses of the `str_ascii_iterator` and `str_iterator` types.
     pub str_iterators: (usize, usize),
     /// `--baseline-stress`: generic steps go through [`step`], which flips the stress coin.
@@ -571,6 +573,8 @@ pub struct Tier {
     range: usize,
     /// [`Input::generator`].
     generator: usize,
+    /// [`Input::async_generator`].
+    async_generator: usize,
     /// [`Input::str_iterators`].
     str_iterators: (usize, usize),
     /// `--jit-dump=trace`: a line per compiled code object, step counts at the flush.
@@ -623,6 +627,7 @@ impl Tier {
             tuple_iterator: vm.rt.ty(BuiltinType::TupleIterator).as_ptr().addr(),
             range: vm.rt.ty(BuiltinType::Range).as_ptr().addr(),
             generator: vm.rt.ty(BuiltinType::Generator).as_ptr().addr(),
+            async_generator: vm.rt.ty(BuiltinType::AsyncGenerator).as_ptr().addr(),
             str_iterators: (
                 vm.rt.ty(BuiltinType::StrAsciiIterator).as_ptr().addr(),
                 vm.rt.ty(BuiltinType::StrIterator).as_ptr().addr(),
@@ -825,6 +830,7 @@ impl Tier {
             tuple_iterator: self.tuple_iterator,
             range: self.range,
             generator: self.generator,
+            async_generator: self.async_generator,
             str_iterators: self.str_iterators,
             stress: self.shared.stress,
             misses,
@@ -1494,8 +1500,8 @@ pub fn return_pcs(canon: &[Ins]) -> Vec<bool> {
 const YIELD_HORIZON: usize = 8;
 
 /// Whether an entry at word `offset` of `code` would leave again at once: the code is a
-/// coroutine's or an async generator's, whose `YIELD`s always take the generic step (no
-/// [`plan::yield_plan`]), and the straight-line path from `offset` reaches one within
+/// coroutine's or an async generator's, and the straight-line path from `offset` reaches
+/// a `YIELD` that requires the generic step (no [`plan::yield_plan`]) within
 /// [`YIELD_HORIZON`] instructions (the header of a loop around an `await`, or the return
 /// point of a call just before one). Entering there costs two transitions for a few
 /// instructions, so such loop headers and re-entry points get no anchor and stay interpreted
@@ -1516,7 +1522,7 @@ fn yields_at_once(code: Gc<Code>, offset: usize) -> bool {
             op => op,
         };
         match core {
-            Some(Op::YIELD) => return true,
+            Some(Op::YIELD) => return plan::yield_plan(code, pc, len).is_none(),
             // A JS `await`: the promise's step suspends at the `YIELD` after the `SEND`.
             Some(Op::SEND) => return js,
             None
@@ -1978,6 +1984,17 @@ extern "C" fn float_divmod<const REMAINDER: bool>(a: f64, b: f64) -> u64 {
     }
     let (q, r) = objects::float::divmod(a, b);
     Value::from_f64(if REMAINDER { r } else { q }).to_bits()
+}
+
+/// A generic heap object's comparison with `None` can use identity only when its
+/// current rich-comparison slots decline. In particular, inherited `__ne__`
+/// must still consult an overridden `__eq__`. This leaf does not run Python.
+unsafe extern "C" fn declines_none(th: *mut Thread, object: Value, ne: u32) -> u64 {
+    use objects::compare::{RichOp, identity_equality};
+    // SAFETY: called from the running thread, without a safepoint.
+    let rt = unsafe { Rt::from_thread_ref(th) };
+    let op = if ne != 0 { RichOp::Ne } else { RichOp::Eq };
+    u64::from(identity_equality(rt, object, Value::NONE, op).is_some())
 }
 
 /// Rare rich comparisons that do not run Python or collect. In particular, never coerce

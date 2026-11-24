@@ -5,7 +5,7 @@
 use core::mem::offset_of;
 
 use abi::{CmpFlags, CmpOp, GcHeader, Ins, Kind, Op, Thread, Value};
-use objects::Type;
+use objects::{Gc, Type};
 use objects::dict::Dict;
 use objects::list::List;
 use objects::range::RangeIter;
@@ -13,7 +13,7 @@ use objects::seqiter::SeqIter;
 use objects::string::Str;
 use objects::tuple::Tuple;
 use vm::VmThread;
-use vm::code::{CallCache, PolyEntry};
+use vm::code::{CallCache, Code, PolyEntry};
 use vm::function::Function;
 use vm::generator::{GenCore, GenState};
 use vm::jit_api::EntrySlot;
@@ -558,8 +558,8 @@ impl Arith {
             Op::SUBVV | Op::ISUBVV => (Self::Sub, Form::Vv),
             Op::MULVV | Op::IMULVV => (Self::Mul, Form::Vv),
             Op::TRUEDIVVV | Op::ITRUEDIVVV => (Self::TrueDiv, Form::Vv),
-            Op::ADDVK | Op::IADDVK => (Self::Add, Form::Vk),
-            Op::SUBVK | Op::ISUBVK => (Self::Sub, Form::Vk),
+            Op::ADDVK | Op::IADDVK | Op::IADDVK_ONE => (Self::Add, Form::Vk),
+            Op::SUBVK | Op::ISUBVK | Op::ISUBVK_ONE => (Self::Sub, Form::Vk),
             Op::MULVK | Op::IMULVK => (Self::Mul, Form::Vk),
             Op::TRUEDIVVK | Op::ITRUEDIVVK => (Self::TrueDiv, Form::Vk),
             Op::ADDKV => (Self::Add, Form::Kv),
@@ -592,6 +592,18 @@ impl Arith {
     }
 }
 
+/// A small signed delta for `x +/- k`. The shifted payload increment fits
+/// AArch64's 12-bit immediate shifted by 12, and x86-64's signed imm32.
+pub(super) fn small_delta(op: Arith, right: Option<Value>) -> Option<(i32, f64)> {
+    let value = right.filter(|v| v.is_int())?.as_int();
+    let delta = match op {
+        Arith::Add => value,
+        Arith::Sub => -value,
+        _ => return None,
+    };
+    (delta.unsigned_abs() < 128).then_some((delta as i32, value as f64))
+}
+
 /// Decode the evaluation order without swapping a rich comparison's operator.
 pub(super) fn compare_operands(ins: Ins, flags: CmpFlags, constant: bool) -> (Operand, Operand) {
     let other = if constant { Operand::K(ins.b()) } else { Operand::R(ins.b()) };
@@ -618,6 +630,18 @@ pub(super) fn value_cmp(op: Op, ins: Ins, words: &[Ins], pc: usize) -> Option<(C
         _ => return None,
     };
     Some((cmp, (Operand::R(ins.b()), Operand::R(ins.c()))))
+}
+
+/// Which side of an equality with literal `None` supplies the dynamic operand.
+pub(super) fn none_comparison(code: Gc<Code>, op: CmpOp, left: Operand, right: Operand) -> Option<bool> {
+    if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+        return None;
+    }
+    match (left, right) {
+        (Operand::R(_), Operand::K(k)) if code.consts().get(k) == Some(&Value::NONE) => Some(true),
+        (Operand::K(k), Operand::R(_)) if code.consts().get(k) == Some(&Value::NONE) => Some(false),
+        _ => None,
+    }
 }
 
 /// A register or constant operand.
@@ -665,6 +689,19 @@ pub(super) fn python_iter_resume(input: &super::Input<'_>) -> bool {
     !input.code.has_flags(compiler::CodeFlags::JS)
 }
 
+/// The VM's cached certificate for narrow `AITER_NEXT; LOAD_NONE; SEND; YIELD`
+/// delegation. Read it on each entry: the VM validates the operands when the
+/// first exact async generator with initialized hooks reaches this site.
+pub(super) fn async_fusion(input: &Input<'_>, pc: usize, len: usize, ins: Ins) -> Option<usize> {
+    if len != 2 || pc + 5 >= input.canon.len()
+        || input.code.has_flags(compiler::CodeFlags::JS)
+    {
+        return None;
+    }
+    let site = input.code.iter_sites().get(ins.c())?;
+    Some((&raw const site.fusion).addr())
+}
+
 /// How a `YIELD` template suspends its generator (`generator::suspend`'s fast variant).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct YieldPlan {
@@ -673,17 +710,21 @@ pub(super) struct YieldPlan {
     /// Where the next resume continues: the next instruction, or the `SEND` two words before
     /// a delegated `YIELD`.
     pub(super) resume: usize,
-    /// A handler covers the `YIELD`: the object must already be registered for
-    /// finalization (else the generic step registers it).
-    pub(super) handler: bool,
+    /// Registration for finalization must already have occurred.
+    pub(super) needs_registration: bool,
+    /// A plain async-generator yield: only the direct async-for resumer qualifies.
+    pub(super) async_for: bool,
 }
 
 /// The template plan of the narrow `YIELD` at `pc` (`len` 1) of a generator's code: at most
 /// [`vm::generator::LEAF_SLOTS`] live slots, as the fast variant; `None` otherwise
-/// (coroutines and async generators take the generic step).
-pub(super) fn yield_plan(input: &Input<'_>, pc: usize, len: usize) -> Option<YieldPlan> {
-    let code = input.code;
-    if len != 1 || !code.has_flags(compiler::CodeFlags::GENERATOR) {
+/// (coroutines and delegated async-generator yields take the generic step).
+pub(super) fn yield_plan(code: Gc<Code>, pc: usize, len: usize) -> Option<YieldPlan> {
+    let flag = code.canon()[pc].c();
+    let async_for = code.has_flags(compiler::CodeFlags::ASYNC_GENERATOR)
+        && !code.has_flags(compiler::CodeFlags::JS)
+        && flag == compiler::opflags::YIELD_VALUE as usize;
+    if len != 1 || !(async_for || code.has_flags(compiler::CodeFlags::GENERATOR)) {
         return None;
     }
     let at = u32::try_from(pc).ok()?;
@@ -691,7 +732,7 @@ pub(super) fn yield_plan(input: &Input<'_>, pc: usize, len: usize) -> Option<Yie
     if live > vm::generator::LEAF_SLOTS {
         return None;
     }
-    let resume = if input.canon[pc].c() == compiler::opflags::YIELD_DELEGATED as usize {
+    let resume = if flag == compiler::opflags::YIELD_DELEGATED as usize {
         pc.checked_sub(2)?
     } else {
         pc + 1
@@ -699,7 +740,8 @@ pub(super) fn yield_plan(input: &Input<'_>, pc: usize, len: usize) -> Option<Yie
     Some(YieldPlan {
         live,
         resume,
-        handler: code.handler_at(at).is_some(),
+        needs_registration: async_for || code.handler_at(at).is_some(),
+        async_for,
     })
 }
 

@@ -1350,6 +1350,7 @@ impl Compiler<'_, '_> {
             Op::ITER_NEXT_RANGE => self.iter_range(pc, len, ins),
             Op::ITER_NEXT_NATIVE => self.iter_next_native(pc, len, ins),
             Op::ITER_NEXT_GEN => self.iter_gen(pc, len, ins),
+            Op::AITER_NEXT => self.async_next(pc, len, ins),
             Op::YIELD => self.yield_value(pc, len, ins),
             Op::SEND => self.send(pc, len, ins),
             Op::EXC_ENTER => self.exc_handled(pc, len, ins, true),
@@ -1786,7 +1787,7 @@ impl Compiler<'_, '_> {
         let taken = self.taken(pc, target);
         let next = self.pcs[pc + len];
         let slow = self.slow(pc, len);
-        self.compare(flags.op(), flags.sense() != BranchSense::IfFalse, taken, next, slow);
+        self.compare(flags.op(), flags.sense() != BranchSense::IfFalse, taken, next, slow, (left, right));
         true
     }
 
@@ -1800,12 +1801,29 @@ impl Compiler<'_, '_> {
             return false;
         }
         let slow = self.slow(pc, len);
-        self.bool_result(dest, |this, yes, no| this.compare(op, false, no, yes, slow));
+        self.bool_result(dest, |this, yes, no| this.compare(op, false, no, yes, slow, (left, right)));
         true
     }
 
     /// Branch on the requested sense; otherwise jump to `next` or fall through to it.
-    fn compare(&mut self, op: CmpOp, sense: bool, taken: Label, next: Label, slow: Label) {
+    fn compare(&mut self, op: CmpOp, sense: bool, taken: Label, next: Label, slow: Label, (left, right): (Operand, Operand)) {
+        if let Some(left_dynamic) = none_comparison(self.input.code, op, left, right) {
+            let value = if left_dynamic { RAX } else { RCX };
+            let (equal, unequal) = if (op == CmpOp::Eq) == sense { (taken, next) } else { (next, taken) };
+            self.asm.alu(Alu::Cmp, RAX, RCX);
+            self.asm.jcc(Cond::E, equal);
+            self.asm.tag(RDX, value);
+            self.asm.cmpi(RDX, HEAP_HI);
+            self.asm.jcc(Cond::Ne, unequal);
+            self.asm.mov(RSI, value);
+            self.asm.mov(RDI, TH);
+            self.asm.imm(RDX, u64::from(op == CmpOp::Ne));
+            self.call_leaf(super::declines_none as *const ());
+            self.asm.test(RAX);
+            self.asm.jcc(Cond::E, slow);
+            self.asm.jmp(unequal);
+            return;
+        }
         let cond = match op {
             CmpOp::Eq | CmpOp::Is => Cond::E,
             CmpOp::Ne | CmpOp::IsNot => Cond::Ne,
@@ -1839,11 +1857,16 @@ impl Compiler<'_, '_> {
         self.asm.section = section;
         let mixed = self.asm.label();
         self.asm.tag(RDX, RAX);
-        self.asm.tag(RSI, RCX);
+        let right_int = self.constant(right).is_some_and(Value::is_int);
+        if !right_int {
+            self.asm.tag(RSI, RCX);
+        }
         self.asm.cmpi(RDX, INT_HI);
         self.asm.jcc(Cond::Ne, mixed);
-        self.asm.cmpi(RSI, INT_HI);
-        self.asm.jcc(Cond::Ne, mixed);
+        if !right_int {
+            self.asm.cmpi(RSI, INT_HI);
+            self.asm.jcc(Cond::Ne, mixed);
+        }
         if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
             self.asm.shift(Shift::Shl, RAX, 17);
             self.asm.shift(Shift::Shl, RCX, 17);
@@ -1852,7 +1875,7 @@ impl Compiler<'_, '_> {
         self.asm.jcc(cond, taken);
         self.asm.jmp(next);
         self.asm.bind(mixed);
-        if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+        if !right_int && matches!(op, CmpOp::Eq | CmpOp::Ne) {
             let on_equal = (op == CmpOp::Eq) == sense;
             let (equal, unequal) = if on_equal {
                 (taken, next)
@@ -2496,6 +2519,34 @@ impl Compiler<'_, '_> {
             None
         };
         let slow = self.slow(pc, len);
+        if let Some((delta, constant)) = small_delta(op, right_const) {
+            if !self.load(RAX, left) { return false; }
+            let (float, store) = (self.asm.label(), self.asm.label());
+            self.asm.tag(RDX, RAX);
+            self.asm.cmpi(RDX, INT_HI);
+            self.asm.jcc(Cond::Ne, float);
+            if delta != 0 {
+                self.asm.shift(Shift::Shl, RAX, 17);
+                self.asm.alui(Alu::Add, RAX, delta << 17);
+                self.asm.jcc(Cond::O, slow);
+                self.asm.shift(Shift::Shr, RAX, 17);
+                self.asm.int_tag(RAX);
+            }
+            let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+            self.asm.bind(float);
+            self.asm.jcc(Cond::A, slow);
+            self.asm.e(|e| e.movq_xr(XMM0, RAX));
+            self.asm.imm(RDX, constant.to_bits());
+            self.asm.e(|e| e.movq_xr(XMM1, RDX));
+            let fop = if op == Arith::Add { SseOp::Add } else { SseOp::Sub };
+            self.asm.e(|e| e.sse_rr(fop, XMM0, XMM1));
+            self.asm.e(|e| e.movq_rx(RAX, XMM0));
+            self.asm.jmp(store);
+            self.asm.section = section;
+            self.asm.bind(store);
+            self.asm.st(RAX, BASE, dest as i64 * 8);
+            return true;
+        }
         if !self.load(RAX, left) || (count.is_none() && !self.load(RCX, right)) {
             return false;
         }
@@ -3877,6 +3928,36 @@ impl Compiler<'_, '_> {
         true
     }
 
+    /// Resume a direct async-for delegate under the VM's site certificate.
+    fn async_next(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let Some(fusion) = async_fusion(self.input, pc, len, ins) else { return false };
+        if (ins.a() + 1) * 8 > MAX_SLOT_BYTES
+            || (self.input.code.framesize() + abi::FRAME_HEADER_SLOTS) * 8 >= 1 << 24
+        {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        self.asm.cmpm32(TH, TH_POLL, 0);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.imm(R11, fusion as u64);
+        self.asm.ldb(RDX, R11, 0);
+        self.asm.cmpi32(RDX, 1);
+        self.asm.jcc(Cond::Ne, slow);
+        if !self.iterator_of(ins.b(), self.input.async_generator, slow) {
+            return false;
+        }
+        self.asm.ldb(RDX, RCX, GEN_STATE);
+        self.asm.cmpi32(RDX, u32::from(GEN_SUSPENDED));
+        self.asm.jcc(Cond::A, slow);
+        self.asm.ld32(RDX, RCX, GEN_FLAGS);
+        let hooks = vm::generator::ASYNC_HOOKS_INITED;
+        self.asm.e(|e| e.alu_ri(Alu::And, W, RDX, (hooks | vm::generator::ASYNC_RUNNING) as i32));
+        self.asm.cmpi32(RDX, hooks);
+        self.asm.jcc(Cond::Ne, slow);
+        self.resume_gen(pc, len + 3, ins.a() + 1, vm::generator::INFO_AITER_RESUMER, None, slow);
+        true
+    }
+
     /// `SEND` (`yield from`), as the interpreter's fast variant: with no poll pending, an
     /// exact generator that is suspended, or created with `None` sent, is resumed as
     /// `generator::resume_from_send` does ([`Self::resume_gen`], no `FrameInfo` flags); a
@@ -4021,6 +4102,15 @@ impl Compiler<'_, '_> {
         self.asm.jcc(Cond::Ae, slow);
         self.asm.e(|e| e.alu_ri(Alu::Add, W, R10, 1));
         self.asm.st32(R10, TH, TH_DEPTH);
+        if flags == vm::generator::INFO_AITER_RESUMER {
+            // Initialize the skipped delegation temporaries at SEND's live top.
+            self.asm.imm(RDX, NONE);
+            self.asm.st(RDX, BASE, (ret_dst - 1) as i64 * 8);
+            self.asm.st(RDX, BASE, ret_dst as i64 * 8);
+            self.asm.ld32(RDX, RCX, GEN_FLAGS);
+            self.asm.e(|e| e.alu_ri(Alu::Or, W, RDX, vm::generator::ASYNC_RUNNING as i32));
+            self.asm.st32(RDX, RCX, GEN_FLAGS);
+        }
         // The image's initialised prefix.
         self.asm.test(RSI);
         self.asm.jcc(Cond::E, copied);
@@ -4089,7 +4179,7 @@ impl Compiler<'_, '_> {
     /// transfer. Other resumers, a frame object, a watched object, an unregistered object
     /// inside a handler take the generic step.
     fn yield_value(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
-        let Some(plan) = yield_plan(self.input, pc, len) else {
+        let Some(plan) = yield_plan(self.input.code, pc, len) else {
             return false;
         };
         if ins.a() * 8 > MAX_SLOT_BYTES || ins.b() * 8 > MAX_SLOT_BYTES {
@@ -4109,12 +4199,17 @@ impl Compiler<'_, '_> {
         self.asm.mov(RSI, RDX);
         self.asm.shift(Shift::Shr, RSI, 16);
         self.asm.e(|e| e.movzx_rr(W, RSI, Ext::Word, RSI));
-        self.asm.cmpi32(RSI, iterating);
-        self.asm.jcc(Cond::E, resumer);
-        self.asm.cmpi32(RSI, calling);
-        self.asm.jcc(Cond::E, resumer);
-        self.asm.e(|e| e.test_rr(W, RSI, RSI));
-        self.asm.jcc(Cond::Ne, slow);
+        if plan.async_for {
+            self.asm.cmpi32(RSI, vm::generator::INFO_AITER_RESUMER.into());
+            self.asm.jcc(Cond::Ne, slow);
+        } else {
+            self.asm.cmpi32(RSI, iterating);
+            self.asm.jcc(Cond::E, resumer);
+            self.asm.cmpi32(RSI, calling);
+            self.asm.jcc(Cond::E, resumer);
+            self.asm.e(|e| e.test_rr(W, RSI, RSI));
+            self.asm.jcc(Cond::Ne, slow);
+        }
         self.asm.bind(resumer);
         self.asm.ld(R8, RCX, GEN_FRAME);
         self.asm.cmpi(R8, NONE);
@@ -4122,7 +4217,7 @@ impl Compiler<'_, '_> {
         self.asm.ldb(R8, RCX, HDR_GC);
         self.asm.e(|e| e.test_ri(W, R8, GC_WATCH));
         self.asm.jcc(Cond::Ne, slow);
-        if plan.handler {
+        if plan.needs_registration {
             self.asm.ld32(R8, RCX, GEN_FLAGS);
             let registered = vm::generator::FINALIZER_REGISTERED as i32;
             self.asm.e(|e| e.test_ri(W, R8, registered));
@@ -4158,6 +4253,17 @@ impl Compiler<'_, '_> {
         let slot = self.asm.mi(R9, RDI, Scale::S8, 0);
         self.asm.e(|e| e.mov_mr(X, slot, RAX));
         self.asm.mov(BASE, R9);
+        if plan.async_for {
+            self.asm.ld32(RDX, RCX, GEN_FLAGS);
+            self.asm.e(|e| e.alu_ri(Alu::And, W, RDX, !vm::generator::ASYNC_RUNNING as i32));
+            self.asm.st32(RDX, RCX, GEN_FLAGS);
+            let displacement = self.asm.m(R8, -4);
+            self.asm.e(|e| e.movsxd_rm(R10, displacement));
+            let body = self.asm.mi(R8, R10, Scale::S4, 0);
+            self.asm.e(|e| e.lea(X, RAX, body));
+            self.asm.jmp(self.to_transfer);
+            return true;
+        }
         self.asm.cmpi32(RSI, iterating);
         self.asm.jcc(Cond::E, iter);
         // After a `SEND` or the call.

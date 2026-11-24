@@ -117,6 +117,7 @@ const _: () = assert!(
     SHARED_RUNNING == 0,
     "slots find the shared block through `running`"
 );
+const _: () = assert!(RET == CALLER_BASE + 8 && INFO == FUNC + 8 && FUNC_ENTRY == FUNC_KBASE + 8);
 const _: () = assert!(ALLOWED >= 0 && ALLOWED <= 4095, "TH-relative byte load");
 const _: () = assert!(TH_INTERP >= 0 && TH_INTERP <= 4095 * 8 && TH_INTERP % 8 == 0);
 const _: () = assert!(TH_WORD >= 0 && TH_WORD <= 4095 * 8 && TH_WORD % 8 == 0);
@@ -1348,6 +1349,7 @@ impl Compiler<'_, '_> {
             Op::ITER_NEXT_RANGE => self.iter_range(pc, len, ins),
             Op::ITER_NEXT_NATIVE => self.iter_next_native(pc, len, ins),
             Op::ITER_NEXT_GEN => self.iter_gen(pc, len, ins),
+            Op::AITER_NEXT => self.async_next(pc, len, ins),
             Op::YIELD => self.yield_value(pc, len, ins),
             Op::SEND => self.send(pc, len, ins),
             Op::EXC_ENTER => self.exc_handled(pc, len, ins, true),
@@ -1814,7 +1816,7 @@ impl Compiler<'_, '_> {
         let taken = self.taken(pc, target);
         let next = self.pcs[pc + len];
         let slow = self.slow(pc, len);
-        self.compare(flags.op(), flags.sense() != BranchSense::IfFalse, taken, next, slow);
+        self.compare(flags.op(), flags.sense() != BranchSense::IfFalse, taken, next, slow, (left, right));
         true
     }
 
@@ -1828,12 +1830,31 @@ impl Compiler<'_, '_> {
             return false;
         }
         let slow = self.slow(pc, len);
-        self.bool_result(dest, |this, yes, no| this.compare(op, false, no, yes, slow));
+        self.bool_result(dest, |this, yes, no| this.compare(op, false, no, yes, slow, (left, right)));
         true
     }
 
     /// Branch on the requested sense; otherwise jump to `next` or fall through to it.
-    fn compare(&mut self, op: CmpOp, sense: bool, taken: Label, next: Label, slow: Label) {
+    fn compare(&mut self, op: CmpOp, sense: bool, taken: Label, next: Label, slow: Label, (left, right): (Operand, Operand)) {
+        if let Some(left_dynamic) = none_comparison(self.input.code, op, left, right) {
+            let value = if left_dynamic { X0 } else { X1 };
+            let (equal, unequal) = if (op == CmpOp::Eq) == sense { (taken, next) } else { (next, taken) };
+            self.asm.put(a::cmp(X, X0, X1, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, equal);
+            // All subclass instances use the generic heap tag. The dedicated tags
+            // are exact builtins whose comparisons with None cannot call Python.
+            self.asm.put(a::shift_imm(Shift::Lsr, X, X2, value, 47));
+            self.asm.imm(X16, HEAP_HI);
+            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Ne, unequal);
+            self.asm.mov(X1, value);
+            self.asm.mov(X0, TH);
+            self.asm.imm(X2, u64::from(op == CmpOp::Ne));
+            self.call_leaf(super::declines_none as *const ());
+            self.asm.cbz(false, X, X0, slow);
+            self.asm.b(Target::Label(unequal));
+            return;
+        }
         let cond = match op {
             CmpOp::Eq | CmpOp::Is => Cond::Eq,
             CmpOp::Ne | CmpOp::IsNot => Cond::Ne,
@@ -1852,7 +1873,7 @@ impl Compiler<'_, '_> {
             cond
         };
         if op.is_ordering() {
-                let scalar = self.asm.label();
+            let scalar = self.asm.label();
             let section = core::mem::replace(&mut self.asm.section, Section::Cold);
             self.asm.bind(scalar);
             self.asm.imm(X2, op as u64);
@@ -1879,18 +1900,23 @@ impl Compiler<'_, '_> {
                 float_cond
             };
             self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
-            self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X1, 47));
+            let right_int = self.constant(right).is_some_and(Value::is_int);
             self.asm.imm(X16, INT_HI);
             self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
-            self.asm
-                .put(a::ccmp(false, X, X3, CcmpOperand::Reg(X16), 0, Cond::Eq));
+            if !right_int {
+                self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X1, 47));
+                self.asm.put(a::ccmp(false, X, X3, CcmpOperand::Reg(X16), 0, Cond::Eq));
+            }
             self.asm.b_cond(Cond::Ne, mixed);
             self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X0, 17));
             self.asm.put(a::cmp(X, X4, X1, Shift::Lsl, 17));
             self.asm.b_cond(cond, taken);
             self.asm.b(Target::Label(next));
             self.asm.bind(mixed);
-            if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            if right_int {
+                self.asm.mov(X3, X16);
+            }
+            if !right_int && matches!(op, CmpOp::Eq | CmpOp::Ne) {
                 let on_equal = (op == CmpOp::Eq) == (sense);
                 let (equal, unequal) = if on_equal {
                     (taken, next)
@@ -2497,6 +2523,35 @@ impl Compiler<'_, '_> {
             return false;
         }
         let slow = self.slow(pc, len);
+        if let Some((delta, constant)) = small_delta(op, self.constant(right)) {
+            if !self.load(X0, left) { return false; }
+            let (float, store) = (self.asm.label(), self.asm.label());
+            self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
+            self.asm.imm(X16, INT_HI);
+            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Ne, float);
+            if delta != 0 {
+                self.asm.put(a::shift_imm(Shift::Lsl, X, X0, X0, 17));
+                let alu = if delta < 0 { AddSub::Subs } else { AddSub::Adds };
+                self.asm.put(a::add_imm(alu, X, X0, X0, delta.unsigned_abs() << 5, true));
+                self.asm.b_cond(Cond::Vs, slow);
+                self.asm.box_shifted(X0);
+            }
+            let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+            self.asm.bind(float);
+            self.asm.b_cond(Cond::Hi, slow);
+            self.asm.put(a::fmov_from_gpr(D0, X0));
+            self.asm.imm(X17, constant.to_bits());
+            self.asm.put(a::fmov_from_gpr(D1, X17));
+            let fop = if op == Arith::Add { a::Fp2::Fadd } else { a::Fp2::Fsub };
+            self.asm.put(Ok(a::fp2(fop, D0, D0, D1)));
+            self.asm.put(a::fmov_to_gpr(X0, D0));
+            self.asm.b(Target::Label(store));
+            self.asm.section = section;
+            self.asm.bind(store);
+            self.asm.str(X0, BASE, dest as i64 * 8);
+            return true;
+        }
         if !self.load(X0, left) || !self.load(X1, right) {
             return false;
         }
@@ -2666,12 +2721,11 @@ impl Compiler<'_, '_> {
             None => self.asm.imm(X0, NONE),
         }
         let cont = self.asm.label();
-        self.asm.ldr(X9, BASE, RET);
+        self.asm.put(a::ldst_pair(PairOp::LdpX, X11, X9, PairAddr::Offset(BASE, CALLER_BASE)));
         self.asm.put(a::tst_imm(X, X9, 3));
         self.asm.b_cond(Cond::Ne, cont);
         self.asm.ldr(X10, BASE, INFO);
         self.asm.tbz(true, X10, INFO_FRAME_OBJECT_BIT, slow);
-        self.asm.ldr(X11, BASE, CALLER_BASE);
         self.asm
             .put(a::logical_imm(Logic::And, X, X12, X10, 0xffff));
         self.asm.put(a::ldst(
@@ -3978,6 +4032,35 @@ impl Compiler<'_, '_> {
         true
     }
 
+    /// Resume a direct async-for delegate only after the VM validated the site's
+    /// `LOAD_NONE; SEND; YIELD` layout. A miss precedes all frame or flag writes.
+    fn async_next(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        let Some(fusion) = async_fusion(self.input, pc, len, ins) else { return false };
+        if (ins.a() + 1) * 8 > MAX_SLOT_BYTES
+            || (self.input.code.framesize() + abi::FRAME_HEADER_SLOTS) * 8 >= 1 << 24
+        {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        self.asm.mem(IntMem::LdrW, X2, TH, TH_POLL);
+        self.asm.cbz(true, W, X2, slow);
+        self.asm.imm(X16, fusion as u64);
+        self.asm.mem(IntMem::Ldrb, X2, X16, 0);
+        self.asm.put(a::cmp_imm(W, X2, 1, false));
+        self.asm.b_cond(Cond::Ne, slow);
+        if !self.iterator_of(ins.b(), self.input.async_generator, slow) {
+            return false;
+        }
+        self.asm.mem(IntMem::Ldrb, X2, X1, GEN_STATE);
+        self.asm.put(a::cmp_imm(W, X2, u32::from(GEN_SUSPENDED), false));
+        self.asm.b_cond(Cond::Hi, slow);
+        self.asm.mem(IntMem::LdrW, X2, X1, GEN_FLAGS);
+        self.asm.tbz(true, X2, vm::generator::ASYNC_RUNNING.trailing_zeros(), slow);
+        self.asm.tbz(false, X2, vm::generator::ASYNC_HOOKS_INITED.trailing_zeros(), slow);
+        self.resume_gen(pc, len + 3, ins.a() + 1, vm::generator::INFO_AITER_RESUMER, None, slow);
+        true
+    }
+
     /// `SEND` (`yield from`), as the interpreter's fast variant: with no poll pending, an
     /// exact generator that is suspended, or created with `None` sent, is resumed as
     /// `generator::resume_from_send` does ([`Self::resume_gen`], no `FrameInfo` flags); a
@@ -4140,6 +4223,15 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Hs, slow);
         self.asm.put(a::add_imm(AddSub::Add, W, X8, X8, 1, false));
         self.asm.mem(IntMem::StrW, X8, TH, TH_DEPTH);
+        if flags == vm::generator::INFO_AITER_RESUMER {
+            // The skipped SEND's two live temporaries must be valid GC roots.
+            self.asm.imm(X9, NONE);
+            self.asm.str(X9, BASE, (ret_dst - 1) as i64 * 8);
+            self.asm.str(X9, BASE, ret_dst as i64 * 8);
+            self.asm.mem(IntMem::LdrW, X9, X1, GEN_FLAGS);
+            self.asm.put(a::logical_imm(Logic::Orr, W, X9, X9, vm::generator::ASYNC_RUNNING.into()));
+            self.asm.mem(IntMem::StrW, X9, X1, GEN_FLAGS);
+        }
         // The image's initialised prefix.
         self.asm.cbz(false, W, X3, copied);
         self.asm.add_const(X8, X1, GEN_IMAGE);
@@ -4209,7 +4301,7 @@ impl Compiler<'_, '_> {
     /// transfer. Other resumers, a frame object, a watched object, an unregistered object
     /// inside a handler take the generic step.
     fn yield_value(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
-        let Some(plan) = yield_plan(self.input, pc, len) else {
+        let Some(plan) = yield_plan(self.input.code, pc, len) else {
             return false;
         };
         if ins.a() * 8 > MAX_SLOT_BYTES || ins.b() * 8 > MAX_SLOT_BYTES {
@@ -4229,11 +4321,17 @@ impl Compiler<'_, '_> {
         self.asm.ldr(X2, BASE, INFO);
         self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X2, 16));
         self.asm.put(a::logical_imm(Logic::And, X, X3, X3, 0xffff));
-        self.asm.put(a::cmp_imm(W, X3, iterating, false));
-        self.asm.b_cond(Cond::Eq, resumer);
-        self.asm.put(a::cmp_imm(W, X3, calling, false));
-        self.asm.b_cond(Cond::Eq, resumer);
-        self.asm.cbz(true, W, X3, slow);
+        if plan.async_for {
+            self.asm.imm(X16, vm::generator::INFO_AITER_RESUMER.into());
+            self.asm.put(a::cmp(W, X3, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Ne, slow);
+        } else {
+            self.asm.put(a::cmp_imm(W, X3, iterating, false));
+            self.asm.b_cond(Cond::Eq, resumer);
+            self.asm.put(a::cmp_imm(W, X3, calling, false));
+            self.asm.b_cond(Cond::Eq, resumer);
+            self.asm.cbz(true, W, X3, slow);
+        }
         self.asm.bind(resumer);
         self.asm.ldr(X4, X1, GEN_FRAME);
         self.asm.imm(X16, NONE);
@@ -4241,7 +4339,7 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.mem(IntMem::Ldrb, X4, X1, HDR_GC);
         self.asm.tbz(true, X4, GC_WATCH.trailing_zeros(), slow);
-        if plan.handler {
+        if plan.needs_registration {
             self.asm.mem(IntMem::LdrW, X4, X1, GEN_FLAGS);
             let registered = vm::generator::FINALIZER_REGISTERED.trailing_zeros();
             self.asm.tbz(false, X4, registered, slow);
@@ -4281,6 +4379,16 @@ impl Compiler<'_, '_> {
             Addr::Index(X7, X8, IndexExt::Lsl, true),
         ));
         self.asm.mov(BASE, X7);
+        if plan.async_for {
+            self.asm.mem(IntMem::LdrW, X4, X1, GEN_FLAGS);
+            self.asm.put(a::logical_imm(Logic::And, W, X4, X4, u64::from(!vm::generator::ASYNC_RUNNING)));
+            self.asm.mem(IntMem::StrW, X4, X1, GEN_FLAGS);
+            // Plain async yields take SEND's jump without a consumer back-edge tick.
+            self.asm.mem(IntMem::Ldrsw, X9, X6, -4);
+            self.asm.put(a::add_shifted(AddSub::Add, X, X0, X6, X9, Shift::Lsl, 2));
+            self.asm.b(Target::Label(self.to_transfer));
+            return true;
+        }
         self.asm.put(a::cmp_imm(W, X3, iterating, false));
         self.asm.b_cond(Cond::Eq, iter);
         // After a `SEND` or the call.
@@ -5328,15 +5436,13 @@ impl Compiler<'_, '_> {
             }
         }
         self.asm.add_const(X6, BASE, window as i64 * 8);
-        self.asm.str(BASE, X6, CALLER_BASE);
         self.asm.add_const(X7, KBASE, self.delta(pc + len));
-        self.asm.str(X7, X6, RET);
-        self.asm.str(X0, X6, FUNC);
+        self.asm.put(a::ldst_pair(PairOp::StpX, BASE, X7, PairAddr::Offset(X6, CALLER_BASE)));
         let info = FrameInfo::new(ins.a() as u16, 0, nargs as u32)
             .to_value()
             .to_bits();
         self.asm.imm(X8, info);
-        self.asm.str(X8, X6, INFO);
+        self.asm.put(a::ldst_pair(PairOp::StpX, X0, X8, PairAddr::Offset(X6, FUNC)));
         self.asm.mov(BASE, X6);
         self.enter_callee();
     }
@@ -5345,8 +5451,7 @@ impl Compiler<'_, '_> {
     /// machine code from its `ENTER` when it has some and the tier is still allowed, else the
     /// interpreter at its word 0.
     fn enter_callee(&mut self) {
-        self.asm.ldr(X0, X2, FUNC_ENTRY);
-        self.asm.ldr(KBASE, X2, FUNC_KBASE);
+        self.asm.put(a::ldst_pair(PairOp::LdpX, KBASE, X0, PairAddr::Offset(X2, FUNC_KBASE)));
         let interpret = self.to_continue;
         self.asm.mem(IntMem::Ldrb, X17, TH, ALLOWED);
         self.asm.cbz(false, W, X17, interpret);

@@ -481,8 +481,8 @@ fn close_step(rec: &mut Recorder, asend: IrRef) -> RecResult<()> {
     let field =
         u16::try_from(vm::coro::ASEND_STATE_FIELD).map_err(|_| Abort("field out of range"))?;
     let at = rec.emit(IrOp::IREF, IrType::PTR, asend.0, field)?;
+    // The closed state is an immediate integer, never a GC edge.
     rec.emit(IrOp::ISTORE, IrType::NIL, at.0, closed.0)?;
-    rec.emit(IrOp::OBAR, IrType::NIL, asend.0, 0)?;
     Ok(())
 }
 

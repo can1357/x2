@@ -6,7 +6,7 @@
 //! sees which way the interpreter went and guards that direction, so the other one is the
 //! guard's exit (the interpreter re-executes the branch there). Truth tests are inline for
 //! `int` (`!= 0`), `float` (`!= 0.0`), the constants `True`/`False`/`None`, exact big ints and
-//! functions (always true), exact `list`/`tuple`/`dict`/`str` (their length) and objects whose
+//! functions (always true), exact `list`/`tuple`/`dict`/`str`/`bytes`/`bytearray` (their length) and objects whose
 //! type has neither `__bool__` nor `__len__` (always true, under the type's version); every
 //! other kind goes through `CALLG`.
 //! `BR_CMP_*` guards numeric comparisons and identity; membership that
@@ -52,6 +52,16 @@ fn truth(rec: &mut Recorder, slot: usize) -> RecResult<Option<Scratch>> {
         }));
     }
     if value.kind() == Kind::Obj {
+        if let Some(ty) = objects::bytes::exact_type(access::runtime(rec), value)
+            && let Some(source) = access::heap_ref(rec, slot)?
+        {
+            access::guard_type_is(rec, source, access::runtime(rec).ty(ty))?;
+            return Ok(Some(Scratch {
+                x: access::bytes_len(rec, source, ty)?,
+                y: rec.ki64(0)?,
+                mode: Mode::Test,
+            }));
+        }
         return plain_object_truth(rec, slot, value);
     }
     if value.kind() == Kind::Special {
@@ -480,30 +490,10 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             return access::membership(rec, item, container, found);
         }
         CmpOp::Eq | CmpOp::Ne | CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge
-            if {
-                let wide_y = constant.is_none() && rec.holds_wide(insn.b);
-                (rec.holds_wide(insn.a) || wide_y)
-                    && (vx.is_int() || rec.holds_wide(insn.a))
-                    && (vy.is_int() || wide_y)
-            } =>
+            if let Some(scratch) =
+                super::arith::inline_compare(rec, flags.operands((None, insn.a), (constant, insn.b)))? =>
         {
-            // A wide int (`i64`) against an int: both as `i64`, the usual numeric guard.
-            let x = if rec.holds_wide(insn.a) {
-                rec.get_val(insn.a)?
-            } else {
-                rec.get(insn.a)?
-            };
-            let y = match constant {
-                Some(value) => rec.constant(value)?,
-                None if rec.holds_wide(insn.b) => rec.get_val(insn.b)?,
-                None => rec.get(insn.b)?,
-            };
-            let (x, y) = flags.operands(x, y);
-            Scratch {
-                x: access::widen(rec, x)?,
-                y: access::widen(rec, y)?,
-                mode: Mode::Numeric { flt: false },
-            }
+            scratch
         }
         _ if op != CmpOp::Is && op != CmpOp::IsNot && big_numbers(rec, vx, vy) => {
             // A big int against a number: the `num_compare` helper's bool, guarded to the
