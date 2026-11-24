@@ -32,14 +32,14 @@ use vm::js_runtime::{self, IteratorPick, JsLeaf};
 
 use super::access::{
     aref, as_wide, byte_at, bytes_len, gen_frame_guards, guard_type_is, heap_ref, k32, ki64, kptr,
-    kval, runtime, value_ref,
+    kval, latin1_item_at, runtime, value_ref,
 };
 use super::{
     Abort, AboveResult, FreshKind, Insn, IterCallKind, Pending, RecResult, Recorder, generic,
 };
 use crate::helpers::{self, ir_ok};
 use crate::helpers::natives;
-use crate::ir::ops::{NEWITER_RANGE, XLOAD_READONLY, XLOAD_VALUE, XLOAD_WIDTH, conv_mode};
+use crate::ir::ops::{NEWITER_RANGE, XLOAD_VALUE, XLOAD_WIDTH};
 use crate::ir::{Field, IrOp, IrRef, IrType};
 
 /// `GET_ITER A, D`: `iter(x)` of an exact list or tuple is a fresh iterator
@@ -702,37 +702,11 @@ fn narrow_source(iterator: Value) -> bool {
 /// precedes the store, so an exit leaves the iterator for the interpreter's step. The item
 /// typed `str`.
 fn str_step(rec: &mut Recorder, it: IrRef) -> RecResult<IrRef> {
-    let table = runtime(rec).shared().consts.latin1_chars.as_ptr() as usize;
-    // The optimiser folds the length, width and unit of a str loaded from it (`opt::mem`).
-    rec.ir().note_char_table(table as u64);
     let field = Field::SeqItSequence as u16;
     let source = rec.emit(IrOp::FLOAD, IrType::STR.guarded(), it.0, field)?;
     let index = rec.emit(IrOp::FLOAD, IrType::I64, it.0, Field::SeqItIndex as u16)?;
     let len = rec.emit(IrOp::FLOAD, IrType::I64, source.0, Field::StrLength as u16)?;
-    rec.guard(IrOp::ABC, len, index)?;
-    let state = rec.emit(IrOp::FLOAD, IrType::U32, source.0, Field::StrState as u16)?;
-    let state = rec.emit(
-        IrOp::CONV,
-        IrType::I64,
-        state.0,
-        conv_mode(IrType::U32, IrType::I64),
-    )?;
-    let mask = ki64(rec, i64::from(6 | objects::string::Str::PREFIX_FLAG))?;
-    let indirect_or_wide = rec.emit(IrOp::BAND, IrType::I64, state.0, mask.0)?;
-    let zero = ki64(rec, 0)?;
-    rec.guard(IrOp::EQ, indirect_or_wide, zero)?;
-    let data = rec.emit(IrOp::FREF, IrType::PTR, source.0, Field::StrData as u16)?;
-    let at = rec.emit(IrOp::ADD, IrType::PTR, data.0, index.0)?;
-    let unit = rec.emit(IrOp::XLOAD, IrType::U8, at.0, XLOAD_READONLY)?;
-    let unit = rec.emit(
-        IrOp::CONV,
-        IrType::I64,
-        unit.0,
-        conv_mode(IrType::U8, IrType::I64),
-    )?;
-    let table = kptr(rec, table)?;
-    let slot = aref(rec, table, unit)?;
-    let item = rec.emit(IrOp::ALOAD, IrType::STR.guarded(), slot.0, 0)?;
+    let item = latin1_item_at(rec, source, len, index)?;
     let one = ki64(rec, 1)?;
     let next = rec.emit(IrOp::ADD, IrType::I64, index.0, one.0)?;
     store(rec, it, Field::SeqItIndex, next)?;

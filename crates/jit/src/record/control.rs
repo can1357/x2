@@ -541,16 +541,10 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             }
         }
         CmpOp::Eq | CmpOp::Ne if vx.is_str() && vy.is_str() => {
-            // `str_eq` (identity first, as interned constants compare) as a `val` bool,
-            // guarded like an identity against the bool that means "the comparison holds".
             let x = rec.get(insn.a)?;
             let y = second(rec, true)?;
-            let [outcome, equal, unequal] = access::str_equal(rec, (x, vx), (y, vy))?;
-            Scratch {
-                x: outcome,
-                y: if op == CmpOp::Eq { equal } else { unequal },
-                mode: Mode::Identity,
-            }
+            let [x, y] = access::str_equal(rec, (x, vx), (y, vy))?;
+            Scratch { x, y, mode: if op == CmpOp::Eq { Mode::Identity } else { Mode::Distinct } }
         }
         CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge if vx.is_str() && vy.is_str() => {
             let x = rec.get(insn.a)?;

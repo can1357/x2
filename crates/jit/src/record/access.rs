@@ -2316,21 +2316,24 @@ pub(super) fn latin1_str_item(rec: &mut Recorder, receiver: IrRef, key: Key) -> 
         Key::Slot { key, negative } => {
             let mode = conv_mode(IrType::INT, IrType::I64);
             let raw = rec.emit(IrOp::CONV, IrType::I64, key.0, mode)?;
-            let zero = ki64(rec, 0)?;
-            rec.guard(if negative { IrOp::LT } else { IrOp::GE }, raw, zero)?;
+            if negative {
+                let zero = ki64(rec, 0)?;
+                rec.guard(IrOp::LT, raw, zero)?;
+            }
             (raw, negative)
         }
     };
     let index = if negative {
         rec.emit(IrOp::ADD, IrType::I64, len.0, raw.0)?
     } else {
+        // An index that changes sign fails the unsigned bounds guard in `latin1_item_at`.
         raw
     };
-    js_latin1_item(rec, receiver, len, index)
+    latin1_item_at(rec, receiver, len, index)
 }
 
 /// An inline Latin-1 character at a physical (non-Python) index.
-pub(super) fn js_latin1_item(
+pub(super) fn latin1_item_at(
     rec: &mut Recorder,
     receiver: IrRef,
     len: IrRef,
@@ -2370,23 +2373,6 @@ pub(super) fn cached_latin1_char(rec: &mut Recorder, unit: IrRef) -> RecResult<I
     rec.emit(IrOp::ALOAD, IrType::STR, slot.0, 0)
 }
 
-/// Recover the code point of a value loaded directly from the immutable Latin-1 cache.
-/// Keep the original str ref in its slot so other users and side exits still see the
-/// actual cached object.
-pub(super) fn cached_latin1_unit(rec: &mut Recorder, item: IrRef) -> Option<IrRef> {
-    let table = runtime(rec).shared().consts.latin1_chars.as_ptr() as u64;
-    let ir = rec.ir();
-    let load = ir.get(item)?;
-    if load.op() != IrOp::ALOAD || load.t.base() != IrType::STR {
-        return None;
-    }
-    let slot = ir.get(IrRef(load.op1))?;
-    if slot.op() == IrOp::AREF && ir.const_raw(IrRef(slot.op1)) == Some(table) {
-        Some(IrRef(slot.op2))
-    } else {
-        None
-    }
-}
 
 /// `GET_ITEM`/`GET_ITEM_K`: an exact list or tuple at an immediate int in range (`ALOAD`),
 /// an exact str at an int (inline Latin-1 or `str_item` + `MISSING` guard), or a dict (exact,
@@ -4834,22 +4820,27 @@ fn str_build(rec: &mut Recorder, parts: &[IrRef]) -> RecResult<IrRef> {
     rec.emit(IrOp::UNBOX, IrType::STR.guarded(), built.0, 0)
 }
 
-/// `a == b` of the exact strs `a` and `b` (typed `str` refs, or `val` refs of exact strs the
-/// caller guarded; `va`, `vb` their values at recording) as `[outcome, equal, unequal]`: the
-/// strs are equal exactly when `outcome` is `equal` and unequal exactly when it is `unequal`,
-/// for the caller to guard in the observed direction.
+/// Two refs whose equality is the equality of the exact strs `a` and `b` (typed `str` refs,
+/// or `val` refs of exact strs the caller guarded; `va`, `vb` their values at recording).
+/// For two Latin-1 table loads, compare their indices directly. The original string refs
+/// remain in the slot map for other consumers and for exits between the two producers.
 ///
-/// Against a constant one-character str below U+0100 (`c`) and a typed `str`: no call, the
-/// outcome is `min((length ^ 1) | (state & 6) | (unit0 ^ c), 1)` (`i64`, 0 equal, 1 unequal):
+/// Against a constant one-character str below U+0100 (`c`) and a typed `str`: no call, compare
+/// `(length ^ 1) | (state & 6) | (unit0 ^ c)` with zero:
 /// a canonical str of one code point below U+0100 has width 1 (`state & 6 == 0`), and its
 /// first unit is that code point (`str.data` is readable for every str; a longer str fails
 /// the length term whatever byte it holds there).
-/// Otherwise the pure `str_eq` helper, a `val` holding `True` or `False`.
+/// Otherwise compare the pure `str_eq` helper's result with `True`.
 pub(super) fn str_equal(
     rec: &mut Recorder,
     (a, va): (IrRef, Value),
     (b, vb): (IrRef, Value),
-) -> RecResult<[IrRef; 3]> {
+) -> RecResult<[IrRef; 2]> {
+    let ua = crate::opt::mem::table_char(rec.ir(), a);
+    let ub = crate::opt::mem::table_char(rec.ir(), b);
+    if let (Some(x), Some(y)) = (ua, ub) {
+        return Ok([x, y]);
+    }
     let constant = |rec: &mut Recorder, r: IrRef, value: Value| {
         if !r.is_const() || rec.ir().op(r) != IrOp::KOBJ {
             return None;
@@ -4859,23 +4850,19 @@ pub(super) fn str_equal(
             .filter(|&point| point < 256)
     };
     let single = match (constant(rec, b, vb), constant(rec, a, va)) {
-        (Some(point), _) => Some((a, point)),
-        (None, Some(point)) => Some((b, point)),
+        (Some(point), _) => Some((a, ua, point)),
+        (None, Some(point)) => Some((b, ub, point)),
         (None, None) => None,
     };
-    if let Some((other, point)) = single
+    if let Some((other, unit, point)) = single
         && rec.ir().ty(other).base() == IrType::STR
     {
+        let expected = ki64(rec, i64::from(point))?;
+        if let Some(unit) = unit {
+            return Ok([unit, expected]);
+        }
         let one = ki64(rec, 1)?;
         let zero = ki64(rec, 0)?;
-        let expected = ki64(rec, i64::from(point))?;
-        if let Some(unit) = cached_latin1_unit(rec, other) {
-            // A str from the table of shared one-character strs (a str iterator's step, a
-            // Latin-1 item): equal exactly when its index is the constant's code point.
-            let unit_bits = rec.emit(IrOp::BXOR, IrType::I64, unit.0, expected.0)?;
-            let outcome = rec.emit(IrOp::MIN, IrType::I64, unit_bits.0, one.0)?;
-            return Ok([outcome, zero, one]);
-        }
         let len = rec.emit(IrOp::FLOAD, IrType::I64, other.0, Field::StrLength as u16)?;
         let state = rec.emit(IrOp::FLOAD, IrType::U32, other.0, Field::StrState as u16)?;
         let state = rec.emit(
@@ -4897,11 +4884,10 @@ pub(super) fn str_equal(
         let unit_bits = rec.emit(IrOp::BXOR, IrType::I64, unit.0, expected.0)?;
         let shape = rec.emit(IrOp::BOR, IrType::I64, length_bits.0, wide_bits.0)?;
         let key = rec.emit(IrOp::BOR, IrType::I64, shape.0, unit_bits.0)?;
-        let outcome = rec.emit(IrOp::MIN, IrType::I64, key.0, one.0)?;
-        return Ok([outcome, zero, one]);
+        return Ok([key, zero]);
     }
     let outcome = helpers::call(rec, helpers::STR_EQ, &[a, b])?;
-    Ok([outcome, rec.kval(Value::TRUE)?, rec.kval(Value::FALSE)?])
+    Ok([outcome, rec.kval(Value::TRUE)?])
 }
 
 /// `A = x + y` of exact strs (`insn` an `ADD` form; `x` the left operand's typed ref, `a`,

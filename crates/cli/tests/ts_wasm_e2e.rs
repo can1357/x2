@@ -3069,6 +3069,36 @@ console.log("constructors ok");
 "#;
 
 #[test]
+fn js_indexed_character_equality_compares_units_and_preserves_exit_operands() {
+    let scratch = Scratch::new("indexed_char_eq");
+    let script = scratch.write("compare.js", r#"
+function count(a, b, offset = 0) {
+    let n = 0;
+    for (let i = 0; i < 256; ++i) {
+        const j = (i & 3) + offset;
+        const x = a[j], y = b[j];
+        if (x === y) ++n;
+        else if (x === "\xff") n += 4;
+    }
+    return n;
+}
+if (count("a\0\xe9\xff", "a\0\xe9x") !== 448) throw Error("Latin-1");
+if (count("a\0\xe9\xff", "\u0100\0\xe9") !== 384) throw Error("wide or missing RHS");
+if (count("a\0\ud83d\ude00", "a\0\ud83d\ude01") !== 192) throw Error("UTF-16");
+if (count("ab", "xa", -1) !== 128) throw Error("negative string index");
+const a = ["a", "b", "c", "d"], b = ["x", "a", "c", "d"];
+if (count(a, b) !== 128) throw Error("dense array");
+a[-1] = "property";
+if (count(a, b, -1) !== 64) throw Error("negative array property");
+console.log("characters ok");
+"#);
+    let (ir, events) = run_ok(&["--jit=on", "--baseline=off", "--jit-hotloop=4", "--jit-dump=ir,trace"], &script);
+    assert!(ir.lines().any(|line| line == "characters ok"));
+    let body = assert_member_trace(&ir, &events, "count");
+    assert!(body.contains("u8 XLOAD") && !body.contains("call:str_eq"), "{body}");
+}
+
+#[test]
 fn js_case_compare_reloads_captured_operand_after_deopt() {
     let scratch = Scratch::new("captured_fold");
     let script = scratch.write("fold.js", r#"

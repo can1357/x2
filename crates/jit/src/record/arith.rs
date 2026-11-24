@@ -730,12 +730,8 @@ fn compare(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         } else if equality && vx.is_str() && vy.is_str() {
             let x = compare_load(rec, left, true)?;
             let y = compare_load(rec, right, true)?;
-            let [outcome, equal, unequal] = access::str_equal(rec, (x, vx), (y, vy))?;
-            Scratch {
-                x: outcome,
-                y: if op == CmpOp::Eq { equal } else { unequal },
-                mode: Mode::Identity,
-            }
+            let [x, y] = access::str_equal(rec, (x, vx), (y, vy))?;
+            Scratch { x, y, mode: if op == CmpOp::Eq { Mode::Identity } else { Mode::Distinct } }
         } else if !equality && vx.is_str() && vy.is_str() {
             let x = compare_load(rec, left, true)?;
             let y = compare_load(rec, right, true)?;

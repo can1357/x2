@@ -381,7 +381,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | | `CMP_IS CMP_IS_NOT` | `EQ/NE` on boxed bits (P13) |
 | | `CMP_IN CMP_NOT_IN` | G |
 | branches | `BR_TRUE BR_FALSE` | truth of int/flt/bool/None/exact container or `str` (`FLOAD *.len`, `str.length`; a constant for a known `str`) as a guard in the observed direction (P13); an object whose type has neither `__bool__` nor `__len__` is constant true behind its `type.version` guard; a type with either slot, and the `Special` singletons, G |
-| | `BR_CMP_VV BR_CMP_VK` | compare guard in the observed direction (P13 for int/flt/identity; else G). Exact strs `==`/`!=`: against a constant one-character str below U+0100 (`c`) and a typed `str`, no call: `MIN((str.length ^ 1) \| (str.state & 6) \| (str.data ^ c), 1)` guarded `EQ`/`NE` 0 (0 equal); otherwise `str_eq` guarded against `True`/`False` |
+| | `BR_CMP_VV BR_CMP_VK` | compare guard in the observed direction (P13 for int/flt/identity; else G). Exact strs `==`/`!=` (also value comparisons and JS equality): two Latin-1 char-table loads compare their indices directly, as does a table load against a constant Latin-1 character. Against such a constant `c` and another typed `str`, guard `(str.length ^ 1) \| (str.state & 6) \| (str.data ^ c)` against zero (equal); otherwise guard `str_eq` against `True` |
 | | `JMP` | forward: nothing; back to the header: `LOOP` + `POLL` (P13) |
 | iteration | `GET_ITER` | range/list/tuple in the pre-roll: G (P13; the iterator object then lives in a slot) |
 | | `ITER_NEXT_RANGE` | P13: `FLOAD rangeit.{current,step,remaining}` (typed int, guarded), guard `remaining > 0` (exit = exhaustion), `FSTORE` current+step, remaining−1; item = current |
@@ -1648,6 +1648,12 @@ literal; JS fuses only Latin-1 operands (the helper refuses others), where code 
 UTF-16 units, and the recorder re-guards the dropped `JS_LOAD_METHOD`'s proof that
 `Array.prototype.join` is the builtin (a patched `join` exits). An empty Python separator
 exits so the interpreter raises.
+
+For an indexed inline Latin-1 character or a present element of a dense JS array,
+the unsigned `ABC length, index` checks the upper bound and rejects a negative index
+(including the JS index parser's non-index sentinel) before addressing. A JS
+lookup that recorded a miss cannot use its unsigned out-of-range guard to prove
+nonnegativity: non-index keys can denote named properties.
 
 `<`, `<=`, `>`, `>=` of two exact strs (`CMP_*`, `CMP_K`, `BR_CMP_*`, JS relational) record
 without a step: against a constant one-character Latin-1 str or a char-table str, an operand

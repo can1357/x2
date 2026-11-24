@@ -13,7 +13,7 @@ use abi::Value;
 use objects::Gc;
 use objects::string::{self, Str};
 
-use super::{Mode, RecResult, Recorder, Scratch, access};
+use super::{Mode, RecResult, Recorder, Scratch};
 use crate::helpers;
 use crate::ir::ops::conv_mode;
 use crate::ir::{Field, IrOp, IrRef, IrType};
@@ -37,7 +37,7 @@ fn unit_of(rec: &mut Recorder, r: IrRef, value: Value) -> RecResult<Option<Unit>
             None => Ok(None),
         };
     }
-    if let Some(unit) = access::cached_latin1_unit(rec, r) {
+    if let Some(unit) = crate::opt::mem::table_char(rec.ir(), r) {
         return Ok(Some(Unit::Known(unit)));
     }
     let inline_latin1 = string::len(text) == 1

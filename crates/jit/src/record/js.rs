@@ -798,12 +798,8 @@ fn compare(rec: &mut Recorder, op: u32, x: Operand, y: Operand) -> RecResult<Opt
     Ok(Some(match tx {
         JsType::Boolean => known_compare(op, vx == vy),
         JsType::String => {
-            let [outcome, equal, _] = access::str_equal(rec, (rx, vx), (ry, vy))?;
-            Scratch {
-                x: outcome,
-                y: equal,
-                mode: Mode::Identity,
-            }
+            let [x, y] = access::str_equal(rec, (rx, vx), (ry, vy))?;
+            Scratch { x, y, mode: Mode::Identity }
         }
         // The same ref (`BindStart`'s list for its source): equal, nothing to guard.
         JsType::Object if rx == ry => known_compare(op, true),
@@ -1204,8 +1200,8 @@ fn guard_key_name(rec: &mut Recorder, key: Operand) -> RecResult<()> {
         let name = key.value(rec);
         let expected = rec.kobj(name)?;
         let actual = key.load(rec)?;
-        let [equal, yes, _] = access::str_equal(rec, (actual, name), (expected, name))?;
-        rec.guard(IrOp::EQ, equal, yes)?;
+        let [x, y] = access::str_equal(rec, (actual, name), (expected, name))?;
+        rec.guard(IrOp::EQ, x, y)?;
     }
     Ok(())
 }
@@ -2002,25 +1998,34 @@ fn str_len(rec: &mut Recorder, source: IrRef, text: Gc<Str>) -> RecResult<IrRef>
     rec.emit(IrOp::FLOAD, IrType::I64, src.0, Field::StrLength as u16)
 }
 
-/// A canonical nonnegative index; guards precede any addressing or side effects.
-fn index_ref(rec: &mut Recorder, key: Operand, index: usize) -> RecResult<IrRef> {
+/// The index, or a negative value for a non-index. Before using it, guard nonnegativity
+/// or guard an unsigned in-bounds comparison (`ABC`), which excludes negative values too.
+fn raw_index(rec: &mut Recorder, key: Operand, index: usize) -> RecResult<IrRef> {
     if key.constant.is_some() {
         return rec.ki64(index as i64);
     }
     let r = key.load(rec)?;
     let ty = rec.ty(r);
-    let raw = if ty == IrType::INT {
-        conv(rec, r, IrType::INT, IrType::I64)?
+    if ty == IrType::INT {
+        conv(rec, r, IrType::INT, IrType::I64)
     } else if ty == IrType::FLT {
         // Exact numeric conversion also accepts -0 as index zero.
         let int = rec.emit(IrOp::CONV, IrType::INT.guarded(), r.0, conv_mode(IrType::FLT, IrType::INT))?;
-        conv(rec, int, IrType::INT, IrType::I64)?
+        conv(rec, int, IrType::INT, IrType::I64)
     } else {
-        helpers::call(rec, members::JS_INDEX, &[r])?
-    };
+        helpers::call(rec, members::JS_INDEX, &[r])
+    }
+}
+
+fn guard_index(rec: &mut Recorder, raw: IrRef) -> RecResult<()> {
     // Unsigned comparison rejects both negative keys and names >= 2^32 - 1.
     let limit = rec.ki64(i64::from(u32::MAX))?;
-    rec.guard(IrOp::ULT, raw, limit)?;
+    rec.guard(IrOp::ULT, raw, limit)
+}
+
+fn index_ref(rec: &mut Recorder, key: Operand, index: usize) -> RecResult<IrRef> {
+    let raw = raw_index(rec, key, index)?;
+    guard_index(rec, raw)?;
     Ok(raw)
 }
 
@@ -2050,10 +2055,11 @@ fn indexed_read(
         }
         return Ok(None);
     };
-    let index_ref = index_ref(rec, key, index)?;
+    let index_ref = raw_index(rec, key, index)?;
     let receiver = rec.get(slot)?;
     if let Some(items) = items {
         if list::has_holes(items) {
+            guard_index(rec, index_ref)?;
             let found = helpers::call(rec, members::JS_LIST_OWN, &[receiver, index_ref])?;
             let missing = rec.kval(Value::MISSING)?;
             let present = list::has_own_index(items, index);
@@ -2068,6 +2074,7 @@ fn indexed_read(
                 let at = list_item(rec, receiver, len, index_ref)?;
                 return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0).map(Some);
             }
+            guard_index(rec, index_ref)?;
             rec.guard(IrOp::ULE, len, index_ref)?;
         }
         // A miss goes on to the `[[Prototype]]`, which the array's JS properties may override.
@@ -2082,6 +2089,7 @@ fn indexed_read(
     }
     let text = text.expect("indexed string");
     if index >= string::utf16_len(text) {
+        guard_index(rec, index_ref)?;
         let len = str_len(rec, receiver, text)?;
         rec.guard(IrOp::ULE, len, index_ref)?;
         return rec.kval(Value::UNDEFINED).map(Some);
@@ -2089,8 +2097,9 @@ fn indexed_read(
     if text.has_inline_units() && string::unit_width(text) == 1 {
         let source = join::contents(rec, receiver);
         let len = rec.emit(IrOp::FLOAD, IrType::I64, source.0, Field::StrLength as u16)?;
-        return access::js_latin1_item(rec, source, len, index_ref).map(Some);
+        return access::latin1_item_at(rec, source, len, index_ref).map(Some);
     }
+    guard_index(rec, index_ref)?;
     helpers::call(rec, members::JS_UTF16_ITEM, &[receiver, index_ref]).map(Some)
 }
 

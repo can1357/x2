@@ -1191,6 +1191,19 @@ def string_value_eq(n):
         hits += equal + unequal
     return hits
 
+def indexed_character_eq(n):
+    a = "a\0\xe9\xff"
+    b = "aX\xe9Y"
+    hits = 0
+    for i in range(n):
+        j = i & 3
+        x = a[j if i < 80 else j - 4]
+        y = b[j]
+        if x != y:
+            hits += 2
+        hits += x == y
+    return hits
+
 def bool_invert_warnings(n):
     import warnings
     flags = (True, False)
@@ -2762,12 +2775,16 @@ fn python_wide_arithmetic_truth_and_value_equality() {
     );
     let traces = fixture.traces("string_value_eq", 100, int(100));
     assert_lowered("str equality as a value", &traces, &["call:str_eq"]);
+    let chars = fixture.traces("indexed_character_eq", 100, int(150));
+    assert_lowered("Latin-1 character equality", &chars, &["u8 XLOAD"]);
+    assert!(chars.iter().all(|ir| !ir.contains("call:str_eq")), "{}", chars.join("\n"));
 
     let mut compiled = Fixture::start(true);
     assert_eq!(compiled.call("wide_float_peer", 100), Value::from_f64(4950.0));
     assert_eq!(compiled.call("wide_truth", 100), int(99));
     assert_eq!(compiled.call("wide_edges", 150), int(150));
     assert_eq!(compiled.call("string_value_eq", 101), int(102));
+    assert_eq!(compiled.call("indexed_character_eq", 101), int(151));
     assert_eq!(compiled.call("reflected_value_exit", 100), int(1111));
     assert_eq!(compiled.call("bool_invert_warnings", 50), int(50));
 }

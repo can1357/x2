@@ -3319,7 +3319,7 @@ fn emit_leaf(
         }
         Leaf::Ord => {
             let x = rec.get(first)?;
-            if let Some(unit) = access::cached_latin1_unit(rec, x) {
+            if let Some(unit) = crate::opt::mem::table_char(rec.ir(), x) {
                 return access::narrow(rec, unit);
             }
             let narrow =
