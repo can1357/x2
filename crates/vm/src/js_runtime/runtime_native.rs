@@ -12,7 +12,7 @@ use abi::Value;
 use objects::{MethodDef, NativeSig, PyResult, Rt, SigEffects, SigRet};
 
 use super::native_entry::{V1, int_arg, natives_module, positional, value_entry, value_sig};
-use super::{arg, host, int_value, name, new_str, number_value, vm_of};
+use super::{arg, int_value, vm_of};
 use crate::VmThread;
 use crate::registry::StateKey;
 

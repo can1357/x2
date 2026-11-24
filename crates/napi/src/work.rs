@@ -21,7 +21,7 @@ use objects::PyResult;
 use vm::VmThread;
 use vm::js_runtime::napi_api;
 
-use crate::env::{Env, NapiThread, call_into_module, check_arg, get_env, env_not_in_gc, js, napi_env, napi_finalize, napi_status, napi_value, thread_state};
+use crate::env::{Env, NapiThread, call_into_module, check_arg, get_env, env_not_in_gc, js, napi_env, napi_finalize, napi_status, napi_value};
 use crate::lifetime::Finalizer;
 use crate::status;
 
