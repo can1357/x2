@@ -78,9 +78,17 @@ fn index(key: Value) -> Option<usize> {
     EXPORTS.iter().position(|&(name, _, _)| str_is(text, name))
 }
 
-fn bits(rt: &mut Rt, key: &'static StateKey) -> i64 {
+// The `RESOLVING`/`DELETED` bitsets, one bit per `EXPORTS` entry, are kept as immediate floats:
+// exact up to 2^53, so no allocation (immediate ints only hold 46 bits).
+const _: () = assert!(EXPORTS.len() <= 53, "the host global bitsets hold 53 globals");
+
+fn bits(rt: &mut Rt, key: &'static StateKey) -> u64 {
     let value = vm_of(rt).state(key);
-    if value.is_int() { value.as_int() } else { 0 }
+    if value.is_float() { value.as_f64() as u64 } else { 0 }
+}
+
+fn set_bits(rt: &mut Rt, key: &'static StateKey, bits: u64) {
+    vm_of(rt).set_state(key, Value::from_f64(bits as f64));
 }
 
 fn is_global(rt: &mut Rt, object: Value) -> bool {
@@ -130,7 +138,7 @@ pub(super) fn delete(rt: &mut Rt, object: Value, key: Value) -> properties::Outc
         if !attributes(EXPORTS[index].0).configurable {
             return Err("Cannot delete non-configurable property");
         }
-        vm_of(rt).set_state(&DELETED, Value::int(deleted | (1 << index)).expect("host global bitset"));
+        set_bits(rt, &DELETED, deleted | (1 << index));
     }
     Ok(())
 }
@@ -167,9 +175,9 @@ pub(crate) fn resolve(rt: &mut Rt, object: Value, key: Value) -> PyResult<Option
             format_args!("Cannot access '{binding}' during initialization of {specifier}"),
         ));
     }
-    vm_of(rt).set_state(&RESOLVING, Value::int(resolving | flag).expect("host global bitset"));
+    set_bits(rt, &RESOLVING, resolving | flag);
     let loaded = library::load(vm_of(rt), specifier);
-    vm_of(rt).set_state(&RESOLVING, Value::int(resolving).expect("host global bitset"));
+    set_bits(rt, &RESOLVING, resolving);
     let module = loaded?;
     let value = super::modules::export_of(rt, module, export)?;
     let target = Gc::<Dict>::exact(object).expect("JS globals dict");
