@@ -418,7 +418,8 @@ fn builtin_errors_have_the_same_fields_under_every_tier() {
     same_everywhere(
         data!("jit_shape_js_error_fields.js"),
         "35 224291674\nError|\"7\"|Error: 7|true|true|Error: 7\n\
-         Error|\"outer\"|Error: outer|true|true|Error: outer 5\n",
+         Error|\"outer\"|Error: outer|true|true|Error: outer 5\n\
+         message 0 3999 2 3\n",
     );
 }
 

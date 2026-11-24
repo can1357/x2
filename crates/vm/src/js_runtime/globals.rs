@@ -2000,6 +2000,7 @@ fn install_errors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
         let key = objects::instance::new(rt, object)?;
         super::vm_of(rt).set_state(slot, key);
     }
+    init_error_layouts(rt)?;
     put(rt, globals, "Error", class)?;
     for &(key, class_name) in &ERROR_CLASSES[..ERROR_CLASSES.len() - 1] {
         let type_error_bases = [error, rt.ty(BuiltinType::TypeError)];
@@ -2047,6 +2048,27 @@ fn error_is_error(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 static STACK_SLOT: super::StateKey = super::StateKey::new("js.Error.stackSlot");
 /// The key of an error's construct site; see [`STACK_SLOT`].
 static SITE_SLOT: super::StateKey = super::StateKey::new("js.Error.siteSlot");
+
+// Immutable key tables for fresh exact Error instances. The stack slot is a private
+// object, not a string, so this is a general dict layout (not a JS literal shape).
+static ERROR_OWN_KEYS: super::StateKey = super::StateKey::new("js.Error.ownKeys");
+static ERROR_MESSAGE_FLAGS: super::StateKey = super::StateKey::new("js.Error.messageFlags");
+
+fn init_error_layouts(rt: &mut Rt) -> PyResult<()> {
+    let message = name(rt, "message")?;
+    let captured = state_rt(rt, &STACK_SLOT);
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, dict::new(rt)?);
+        let storage = Gc::<Dict>::exact(roots[0]).expect("fresh dict");
+        dict::setitem(rt, storage, message, Value::NONE)?;
+        dict::setitem(rt, storage, captured, Value::NONE)?;
+        let own = dict::frozen_from_dict(rt, storage)?;
+        super::vm_of(rt).set_state(&ERROR_OWN_KEYS, own);
+        let metadata = dict::literal_template(rt, [message].into_iter())?;
+        super::vm_of(rt).set_state(&ERROR_MESSAGE_FLAGS, metadata);
+        Ok(())
+    })
+}
 
 /// The own keys a captured error stack shows, in Bun's order.
 const STACK_KEYS: [&str; 6] = ["originalLine", "originalColumn", "line", "column", "sourceURL", "stack"];
@@ -2279,6 +2301,16 @@ fn with_stack_snapshot(
         .and_then(number_of)
         .unwrap_or_default()
         .max(0.0) as usize;
+    with_stack_snapshot_limit(rt, limit, skip_through, inline, finish)
+}
+
+fn with_stack_snapshot_limit(
+    rt: &mut Rt,
+    limit: usize,
+    skip_through: Value,
+    inline: &[Value],
+    finish: impl FnOnce(&mut Rt, &[Value]) -> PyResult<Value>,
+) -> PyResult<Value> {
     let vm = super::vm_of(rt);
     let job = super::host::stack_job(vm);
     let mut frames = vm.python_frames().take_while(|frame| {
@@ -2459,22 +2491,30 @@ pub fn exact_error_constructor(rt: &Rt, ctor: Value) -> bool {
 
 /// Whether the trace leaf [`trace_new_error`] constructs instances of `ctor`: an exact Error
 /// constructor whose `__new__` only allocates. Never runs Python or raises.
-pub fn trace_error_constructor(rt: &Rt, ctor: Value) -> bool {
-    exact_error_constructor(rt, ctor)
-        && Gc::<Type>::downcast(ctor).is_some_and(|class| objects::exceptions::new_allocates(rt, class))
+pub fn trace_error_constructor(rt: &Rt, ctor: Value) -> Option<Gc<Type>> {
+    let class = Gc::<Type>::downcast(ctor)?;
+    if !exact_error_constructor(rt, ctor) || !objects::exceptions::new_allocates(rt, class) {
+        return None;
+    }
+    let init = class.slot(objects::Slot::Init)?;
+    let error = type_rt(rt, &JS_ERROR_TYPE)?;
+    let base = rt.ty(BuiltinType::BaseException);
+    // The fast constructor initializes the args field itself. A redefined initializer or
+    // args descriptor must still run; the recorder guards the versions of these slots.
+    (objects::descr::native_def(init).is_some_and(|def| def.name == "__init__")
+        && Gc::<objects::descr::NativeFunction>::downcast(init).and_then(|f| f.owner()) == Some(error)
+        && mro::lookup_name(rt, class, objects::Name::Args) == mro::lookup_name(rt, base, objects::Name::Args))
+        .then_some(class)
 }
 
-/// True when reading `Error.stackTraceLimit` (each stack snapshot does) runs no code: it is a
-/// number in the class's own namespace, not an accessor a program defined.
-fn plain_stack_limit(rt: &mut Rt) -> PyResult<bool> {
+/// Read the limit once without invoking an accessor. A trace declines any other
+/// representation before constructing the error, so replay cannot duplicate a getter.
+fn plain_stack_limit(rt: &mut Rt) -> PyResult<Option<usize>> {
     let Some(error) = type_rt(rt, &JS_ERROR_TYPE) else {
-        return Ok(false);
+        return Ok(None);
     };
-    let key = name(rt, "stackTraceLimit")?;
-    let Some(key) = Gc::<Str>::exact(key) else {
-        return Ok(false);
-    };
-    Ok(dict::get_str(type_namespace(error), key).is_some_and(|limit| number_of(limit).is_some()))
+    let key = Gc::<Str>::exact(name(rt, "stackTraceLimit")?).expect("interned name");
+    Ok(dict::get_str(type_namespace(error), key).and_then(number_of).map(|n| n.max(0.0) as usize))
 }
 
 /// A message whose JS string conversion cannot call user code.
@@ -2486,25 +2526,51 @@ pub fn trace_error_message(message: Value) -> bool {
 /// Trace leaf for `new Error(message?)`. An object message can invoke JS during coercion:
 /// decline it before allocation. `inline` holds only virtual frames, innermost first;
 /// the publishing helper snapshot supplies the physical caller and the rest of its stack.
-pub fn trace_new_error(rt: &mut Rt, ctor: Value, message: Value, inline: Value) -> PyResult<Value> {
-    if !trace_error_message(message) {
+///
+/// # Safety
+/// `class` was accepted by [`trace_error_constructor`], with its identity and class
+/// and metaclass versions still guarded. Its allocator has the builtin exception layout.
+pub unsafe fn trace_new_error(rt: &mut Rt, class: Gc<Type>, message: Value, inline: Value) -> PyResult<Value> {
+    if rt.heap().alloc_observed() || !trace_error_message(message) {
         return Ok(Value::MISSING);
     }
-    // The class's own `__new__` (`Exception.__new__` for the JS classes), as `new` calls it:
-    // a base's `__new__` refuses a class whose nearest native `__new__` is another one.
-    let Some(class) = Gc::<Type>::downcast(ctor).filter(|&class| objects::exceptions::new_allocates(rt, class))
-    else {
-        return Ok(Value::MISSING);
-    };
-    if !plain_stack_limit(rt)? {
-        return Ok(Value::MISSING);
-    }
+    let Some(limit) = plain_stack_limit(rt)? else { return Ok(Value::MISSING) };
     let inline = Gc::<Tuple>::exact(inline).expect("recorded virtual frame locations");
-    abi::rooted(rt, 1, |rt, roots| {
-        let instance = objects::exceptions::construct_allocating(rt, class, &[])?;
-        roots.set(0, instance);
-        init_error(rt, instance, &[message], tuple::as_slice(&inline))?;
-        Ok(roots[0])
+    abi::rooted(rt, 5, |rt, roots| {
+        let has_message = !message.is_undefined();
+        let text = if has_message { js_to_string(rt, message)? } else { rt.shared().consts.empty_str };
+        roots.set(0, text);
+        // The initializer would replace the allocator's args by exactly this tuple.
+        let instance = objects::exceptions::construct_allocating(rt, class, &[text])?;
+        roots.set(1, instance);
+        let frames = with_stack_snapshot_limit(rt, limit, Value::UNDEFINED, tuple::as_slice(&inline), tuple::from_slice)?;
+        roots.set(2, frames);
+        if has_message {
+            let keys = dict::frozen_storage(state_rt(rt, &ERROR_OWN_KEYS)).expect("Error key table");
+            let own = dict::copy(rt, keys)?;
+            roots.set(3, own);
+            let storage = Gc::<Dict>::exact(own).expect("fresh dict");
+            // SAFETY: a private copy of the dense immutable table from init_error_layouts:
+            // entry 0 is message, entry 1 the captured stack. No observer runs or sees it.
+            unsafe {
+                dict::set_value_at(rt, storage, 0, text);
+                dict::set_value_at(rt, storage, 1, frames);
+            }
+            let template = Gc::<dict::FrozenDict>::downcast(state_rt(rt, &ERROR_MESSAGE_FLAGS))
+                .expect("Error descriptor template");
+            let flags = int_value(i64::from(properties::CONFIGURABLE | properties::WRITABLE));
+            let data = dict::from_literal_template(rt, template, &[flags])?;
+            roots.set(4, data);
+            let data = Gc::<Dict>::exact(data).expect("fresh dict");
+            dict::set_metadata(rt, storage, data)?;
+            objects::instance::set_field(rt, instance, u32::from(class.layout().dict_field), own);
+        } else {
+            // No own `message` or descriptor metadata for new Error(undefined).
+            let storage = attrs::instance_dict(rt, instance)?.expect("Error has an instance dict");
+            let captured = state_rt(rt, &STACK_SLOT);
+            dict::setitem(rt, storage, captured, frames)?;
+        }
+        Ok(instance)
     })
 }
 

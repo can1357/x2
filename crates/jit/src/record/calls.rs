@@ -1878,13 +1878,14 @@ fn js_new(
     use vm::js_runtime::{self, JsNewPlan};
     let ctor = rec.value(insn.b);
     let rt = runtime(rec);
-    if insn.c <= 2 && js_runtime::trace_error_constructor(rt, ctor)
+    if insn.c <= 2 && let Some(class) = js_runtime::trace_error_constructor(rt, ctor)
         && (insn.c == 1 || js_runtime::trace_error_message(rec.value(insn.b + 1)))
     {
         let intrinsic_ref = value_ref(rec, callee_slot)?;
         guard_identity(rec, intrinsic_ref, intrinsic)?;
         let ctor_ref = value_ref(rec, insn.b)?;
         guard_identity(rec, ctor_ref, ctor)?;
+        let class_ref = guard_constructor_class(rec, class)?;
         let message = if insn.c == 2 {
             let value = value_ref(rec, insn.b + 1)?;
             rec.boxed(value)?
@@ -1892,7 +1893,7 @@ fn js_new(
             kval(rec, Value::UNDEFINED)?
         };
         let inline = rec.inline_stack_locations(insn.pc)?;
-        let error = helpers::call(rec, helpers::constructors::JS_NEW_ERROR, &[ctor_ref, message, inline])?;
+        let error = helpers::call(rec, helpers::constructors::JS_NEW_ERROR, &[class_ref, message, inline])?;
         rec.guard_accepted(error)?;
         rec.set(insn.a, error);
         return Ok(true);

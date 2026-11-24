@@ -819,7 +819,7 @@ now; a loop that runs past 4056 passes during an import is traced.
   re-executes it and raises. Every allocating helper (`helpers::allocated`) drops only a
   `MemoryError` so; any other exception panics: a helper declines by checking its inputs
   and returning `MISSING` before it can raise (`range_new` on a zero step, `js_new_error`
-  on a class whose `__new__` does more than allocate), never by raising and clearing. Like every allocating helper call it is a GC point: the trace's
+  on an object message or a nonnumeric `Error.stackTraceLimit`), never by raising and clearing. Like every allocating helper call it is a GC point: the trace's
   live references are in spill slots or callee-saved registers, which the conservative scan of
   the native stack and registers covers (gc.md; the heap does not move).
 - **Fast exits** (LuaJIT's hot-counted exit stubs): every guard exit without sunk objects or a
@@ -1506,6 +1506,17 @@ immediate-int test can select the original constant by index. The recorder remov
 outcome guard only after the observed arm reaches the join; the condition's type guards
 remain. Alternating suffixes such as `{'x' if i & 1 else 'y'}` then share one loop trace
 without changing how user-defined truth tests or formatting execute.
+
+**Constructing JavaScript errors.** A trace can build a registered native Error class when
+its guarded constructor only allocates and it inherits Error's initializer and the ordinary
+exception `args` descriptor. For a primitive message it initializes `args` directly from the
+coerced string. Its own property table has the same insertion order as the generic constructor:
+optional non-enumerable `message`, then the private captured stack. The key layout is shared,
+but the values and property descriptors of each Error are independently mutable. The current
+numeric stack limit applies at construction, including to inlined frames; formatting still
+happens on the first read. An allocation observer, callback-taking coercion, or non-plain
+stack limit declines the helper before observable work. Throwing the result uses the ordinary
+caught-raise path, including its traceback and implicit chaining.
 
 **Elided exceptions** (`X2_JIT_NOELIDE` turns them off). A raise caught by a loop-frame
 handler needs no exception object, traceback, chaining or handled-exception swap when nothing
