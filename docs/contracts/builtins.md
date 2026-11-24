@@ -61,7 +61,18 @@ impl EventEmitter {
   hand-written `NativeObject` and `ClassInfo`. Methods take `&self`: guest code re-enters
   them. Guest values that change live in a guest collection the payload points to, because
   a method cannot run the instance's write barrier. The Python class and the JavaScript class
-  of one type are distinct classes over the same payload type. Neither can be subclassed.
+  of one type are distinct classes over the same payload type.
+- **Subclassing is opt-in.** A class is sealed (payload inside the instance, built by
+  `__new__`, no subclasses) unless its struct says `#[native(subclass)]`. A subclassable
+  class is a static type with `object`'s layout plus one hidden field pointing to the object
+  that holds the payload, as `Map` and `Set` keep their tables. `__new__` allocates an
+  instance of the class being constructed and `__init__` runs the Rust constructor, so it
+  gets the arguments of `super().__init__(...)` or `super(...)`. A payload is attached once:
+  a second `__init__` raises `TypeError`, and so does a method on an instance whose subclass
+  never ran it. `Self` results are instances of the class itself, never of a subclass.
+  Cost: one more allocation per instance and one more load per method call. ES5
+  inheritance (`F.call(obj)`) and receivers that are not instances need an open class
+  (ADR 0200).
 
 ## `_x2`: x2-native introspection (ADR 0031)
 

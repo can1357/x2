@@ -19,7 +19,7 @@ impl Scope {
     const fn expected(self) -> &'static str {
         match self {
             Self::Function => "expected `py`, `js`, `pure`, `coerce` or `validate`",
-            Self::Struct => "expected `module = \"...\"` or `name = \"...\"`",
+            Self::Struct => "expected `module = \"...\"`, `name = \"...\"` or `subclass`",
             Self::Impl | Self::Member => "expected `py`, `js`, `coerce` or `validate`",
         }
     }
@@ -35,6 +35,9 @@ pub struct Options {
     /// `js = "..."`.
     js_name: Option<LitStr>,
     pub pure: bool,
+    /// `subclass`: guests can subclass the class, whose payload then lives outside the
+    /// instance.
+    pub subclass: bool,
     pub policy: Option<Policy>,
     pub module: Option<LitStr>,
     pub name: Option<LitStr>,
@@ -64,6 +67,7 @@ impl Options {
             let known = match key.as_str() {
                 "py" | "js" | "validate" | "coerce" => !class,
                 "pure" => scope == Scope::Function,
+                "subclass" => class,
                 "module" | "name" => class,
                 _ => false,
             };
@@ -74,6 +78,7 @@ impl Options {
                 "py" => options.named.0,
                 "js" => options.named.1,
                 "pure" => options.pure,
+                "subclass" => options.subclass,
                 "module" => options.module.is_some(),
                 "name" => options.name.is_some(),
                 _ => options.policy.is_some(),
@@ -96,6 +101,7 @@ impl Options {
                     (*named, *name) = (true, rename);
                 }
                 "pure" => options.pure = true,
+                "subclass" => options.subclass = true,
                 "module" => options.module = Some(meta.value()?.parse()?),
                 "name" => options.name = Some(meta.value()?.parse()?),
                 "validate" => options.policy = Some(Policy::Validate),

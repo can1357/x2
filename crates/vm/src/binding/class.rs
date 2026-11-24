@@ -2,17 +2,31 @@
 //! its impl block.
 //!
 //! A [`Class`] is a static description (module, name, method table). [`Class::install`]
-//! turns it into a real VM type once per interpreter: instances are native objects holding
-//! the Rust value inline, its methods are ordinary method descriptors, and its constructor is
-//! the type's `__new__` ([`MethodDef::new`]). Python calls the class; JavaScript `new`s it
-//! (a type that is not a JS class constructs through the same type call) and calls its
-//! methods with the instance as receiver. Nothing here is specific to either language: one
-//! Rust type may back several classes (one per language, with differently named methods),
-//! and [`class_ref`] recovers the payload from an instance of any of them.
+//! turns it into a real VM type once per interpreter, whose methods are ordinary method
+//! descriptors. Nothing here is specific to either language: one Rust type may back several
+//! classes (one per language, with differently named methods), and [`class_ref`] recovers
+//! the payload from an instance of any of them.
+//!
+//! # Two layouts
+//!
+//! - **Sealed** (the default). Instances are native objects holding the Rust value inline,
+//!   built by `__new__` ([`MethodDef::new`]). The class cannot be subclassed: a subclass
+//!   instance is allocated before its constructor has the arguments the payload needs.
+//! - **Subclassable** (`subclass` on the struct, [`ClassInfo::SUBCLASS`]). Instances are
+//!   ordinary instances with one hidden field pointing to an object that holds the Rust
+//!   value, as `Map` and `Set` keep their tables. `__new__` allocates an empty instance of
+//!   the class being constructed, and `__init__` runs the Rust constructor and attaches its
+//!   result. A Python subclass reaches it with `super().__init__(...)`, a JavaScript one
+//!   with `super(...)`, and their instances are ordinary instances of their language: a
+//!   `__dict__`, own properties, overridable methods. The price is a second allocation per
+//!   instance and one more load per method call.
+//!
+//! A payload is attached once and never replaced, so it lives exactly as long as its
+//! instance and [`class_ref`] borrows it for as long as the instance is held.
 //!
 //! # Ownership and collection
 //!
-//! The payload lives inside the instance and is dropped when the collector frees it, so
+//! The payload is dropped when the collector frees the object holding it, so
 //! [`NativeObject`]'s contract applies: `trace` reports every [`Value`] the payload holds,
 //! and `Drop` frees Rust resources only (no allocation, no guest code, no other GC object).
 //!
@@ -34,7 +48,10 @@
 use abi::{ObjKind, Value};
 use objects::native::{self, NativeObject};
 use objects::typeops::{self, StaticTypeSpec};
-use objects::{Exc, Gc, MethodDef, PyResult, Raised, Rt, Type, TypeFlags};
+use objects::{
+    BuiltinType, Exc, Gc, InstanceLayout, MethodDef, NativeFn, PyResult, Raised, Rt, Type,
+    TypeFlags, instance,
+};
 
 use crate::registry::TypeKey;
 use crate::state::VmThread;
@@ -51,7 +68,45 @@ pub trait ClassInfo: NativeObject {
     const NAME: &'static str;
     /// The class's `__doc__`: the struct's doc comment.
     const DOC: Option<&'static str>;
+    /// Whether guests can subclass the class: `subclass` on the struct. It selects the
+    /// layout that keeps the payload outside the instance.
+    const SUBCLASS: bool = false;
 }
+
+/// The hidden field of a subclassable class's instances that points to the payload object.
+const PAYLOAD: u32 = 0;
+
+/// The type of the objects that hold the payloads of subclassable classes. Guests never see
+/// one: it is reachable only through its instance's [`PAYLOAD`] field.
+static HOLDER: TypeKey = TypeKey::new("binding.Payload");
+
+/// The `VmThread` around `rt`.
+const fn vm_of(rt: &Rt) -> &VmThread {
+    // SAFETY: every runtime handed to a native entry is the `rt` of a live `VmThread`.
+    unsafe { VmThread::from_rt_ref(rt) }
+}
+
+/// The registered [`HOLDER`] type, which the first subclassable class's install creates.
+fn holder_type(rt: &mut Rt) -> PyResult<Gc<Type>> {
+    vm_of(rt).registered_type(&HOLDER).ok_or_else(|| {
+        rt.raise(
+            Exc::SystemError,
+            "no subclassable native class is installed",
+        )
+    })
+}
+
+/// `__new__` of a subclassable class: an empty instance of the class being constructed,
+/// whatever the arguments of the construction are. `__init__` gets those.
+fn allocate(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
+    match Gc::<Type>::downcast(class) {
+        Some(class) => instance::new(rt, class),
+        None => Err(rt.raise(Exc::TypeError, "__new__ needs the class to instantiate")),
+    }
+}
+
+/// The `__new__` entry of a subclassable class with a constructor.
+pub const ALLOCATE: MethodDef = MethodDef::new(NativeFn::Keywords(allocate));
 
 /// A guest class over a Rust payload. Declare one `static` per guest class; the address
 /// identifies the class, so a `const` cannot stand in for it.
@@ -62,6 +117,8 @@ pub struct Class {
     name: &'static str,
     doc: Option<&'static str>,
     methods: &'static [MethodDef],
+    subclass: bool,
+    constructor: bool,
 }
 
 impl Class {
@@ -80,16 +137,26 @@ impl Class {
             name,
             doc,
             methods,
+            subclass: false,
+            constructor: false,
         }
+    }
+
+    /// The same class with the layout `T` asks for ([`ClassInfo::SUBCLASS`]).
+    ///
+    /// With `constructor`, the method table starts with the two halves of construction in
+    /// both layouts' forms: first the `__init__` that calls [`class_init`], then `__new__`,
+    /// which is [`ALLOCATE`] for a subclassable class and otherwise builds the payload and
+    /// calls [`class_alloc`]. A sealed class installs without the first.
+    pub const fn for_payload<T: ClassInfo>(mut self, constructor: bool) -> Self {
+        self.subclass = T::SUBCLASS;
+        self.constructor = constructor;
+        self
     }
 
     /// The class object of `vm`'s interpreter, created on the first call and returned again
     /// by later ones. The interpreter keeps it alive; binding it to a module or global is
     /// the caller's step.
-    ///
-    /// The class cannot be subclassed: a subclass instance would be allocated by the
-    /// subclass's own rules (a JS `extends` allocates before the constructor runs) and have
-    /// no payload.
     ///
     /// # Errors
     /// Propagates a guest exception raised while the type is built.
@@ -97,25 +164,98 @@ impl Class {
         if let Some(ty) = vm.registered_type(&self.key) {
             return Ok(ty.value(&vm.rt));
         }
-        let ty = typeops::new_static_type(
-            &mut vm.rt,
-            &StaticTypeSpec {
-                name: self.name,
-                module: self.module,
-                doc: self.doc,
-                layout: native::layout(0),
-                flags: TypeFlags::NONE,
-                methods: self.methods,
-            },
-            &[],
-        )?;
+        let ty = if self.subclass {
+            let object = vm.rt.ty(BuiltinType::Object);
+            if vm.registered_type(&HOLDER).is_none() {
+                let spec = StaticTypeSpec {
+                    name: "Payload",
+                    module: "binding",
+                    doc: None,
+                    layout: native::layout(0),
+                    flags: TypeFlags::NONE,
+                    methods: &[],
+                };
+                let holder = typeops::new_static_type(&mut vm.rt, &spec, &[object])?;
+                vm.register_type(&HOLDER, holder);
+            }
+            let mut layout = object.layout();
+            layout.fields += 1;
+            let spec = self.spec(layout, TypeFlags::BASE_TYPE, 0);
+            typeops::new_static_type(&mut vm.rt, &spec, &[object])?
+        } else {
+            // A sealed class constructs in `__new__` alone: its `__init__` entry is left out.
+            let spec = self.spec(
+                native::layout(0),
+                TypeFlags::NONE,
+                usize::from(self.constructor),
+            );
+            typeops::new_static_type(&mut vm.rt, &spec, &[])?
+        };
         vm.register_type(&self.key, ty);
         Ok(ty.value(&vm.rt))
     }
+
+    fn spec(&self, layout: InstanceLayout, flags: TypeFlags, skip: usize) -> StaticTypeSpec {
+        StaticTypeSpec {
+            name: self.name,
+            module: self.module,
+            doc: self.doc,
+            layout,
+            flags,
+            methods: &self.methods[skip..],
+        }
+    }
 }
 
-/// Allocates an instance of `class` holding `data`. `class` is the receiver of the
-/// constructor ([`MethodDef::new`]): the class the guest asked for, never a fixed one.
+/// A new instance of `class` holding `data`: the result of a function returning `Self`.
+/// The instance is of the class itself, never of a subclass, whose constructor did not run.
+///
+/// # Errors
+/// Raises `SystemError` if `class` is not installed, and propagates `MemoryError`.
+pub fn class_instance<T: ClassInfo>(
+    rt: &mut Rt,
+    class: &'static Class,
+    data: T,
+) -> PyResult<Value> {
+    let Some(ty) = vm_of(rt).registered_type(&class.key) else {
+        return Err(rt.raise(
+            Exc::SystemError,
+            format_args!("the native class '{}' is not installed", class.name),
+        ));
+    };
+    if !T::SUBCLASS {
+        return native::alloc(rt, ty, data);
+    }
+    let holder = holder_type(rt)?;
+    // `native::alloc` roots what `data` holds; the holder then stays on the native stack
+    // across the allocation of its instance.
+    let holder = native::alloc(rt, holder, data)?;
+    let object = instance::new(rt, ty)?;
+    instance::set_field(rt, object, PAYLOAD, holder);
+    Ok(object)
+}
+
+/// `__init__` of a subclassable class: attaches `data`, which the Rust constructor made from
+/// the arguments, to the instance `this`.
+///
+/// # Errors
+/// Raises `TypeError` if `this` already has its payload: a payload is never replaced, so
+/// that a borrow of it lasts as long as its instance. Propagates `MemoryError`.
+pub fn class_init<T: ClassInfo>(rt: &mut Rt, this: Value, data: T) -> PyResult<Value> {
+    if !instance::field(rt, this, PAYLOAD).is_unbound() {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format_args!("{} object is already initialized", T::NAME),
+        ));
+    }
+    let holder = holder_type(rt)?;
+    let holder = native::alloc(rt, holder, data)?;
+    instance::set_field(rt, this, PAYLOAD, holder);
+    Ok(Value::NONE)
+}
+
+/// Allocates an instance of the sealed class `class` holding `data` inline. `class` is the
+/// receiver of the constructor ([`MethodDef::new`]): the class the guest asked for.
 ///
 /// # Errors
 /// Raises `TypeError` if `class` is not a class with native instances, and propagates
@@ -143,16 +283,23 @@ pub fn class_arg<'a, L: super::Language, T: ClassInfo>(
     rt: &mut Rt,
     value: &'a Value,
 ) -> PyResult<&'a T> {
-    native::get::<T>(value).ok_or_else(|| {
+    payload::<T>(rt, value).ok_or_else(|| {
         let found = rt.type_name(*value);
         L::type_error(rt, format_args!("expected {}, not {found}", T::NAME))
     })
 }
 
-/// The class of the instance `this`, which a method returning `Self` instantiates.
-#[doc(hidden)]
-pub fn class_of(rt: &Rt, this: Value) -> Value {
-    rt.type_of(this).value(rt)
+/// The payload `value` holds, if it is an instance of a class of `T` that has one.
+fn payload<'a, T: ClassInfo>(rt: &Rt, value: &'a Value) -> Option<&'a T> {
+    if !T::SUBCLASS {
+        return native::get::<T>(value);
+    }
+    let holder = instance::field(rt, *value, PAYLOAD);
+    let payload = core::ptr::from_ref(native::get::<T>(&holder)?);
+    // SAFETY: `holder` is a live native object whose payload is a `T` (`native::get`).
+    // Only `class_instance` and `class_init` write the field, once, so `value` references
+    // the holder for as long as it lives, and objects never move: the payload outlives `'a`.
+    Some(unsafe { &*payload })
 }
 
 /// The error of deleting the property `name`, which generated setters raise.
@@ -168,12 +315,20 @@ pub fn undeletable(rt: &mut Rt, name: &str) -> Raised {
 /// `this` (a method's receiver stays rooted for the whole call).
 ///
 /// # Errors
-/// Raises `TypeError` if `this` is not a native object whose payload is a `T`.
-pub fn class_ref<'a, T: NativeObject>(rt: &mut Rt, this: &'a Value) -> PyResult<&'a T> {
-    native::get::<T>(this).ok_or_else(|| {
+/// Raises `TypeError` if `this` has no `T` payload: it is not an instance of a class of
+/// `T`, or it is an instance of a subclass whose constructor never ran `T`'s `__init__`.
+pub fn class_ref<'a, T: ClassInfo>(rt: &mut Rt, this: &'a Value) -> PyResult<&'a T> {
+    payload::<T>(rt, this).ok_or_else(|| {
+        let found = rt.type_name(*this);
+        let name = T::NAME;
+        let reason = if T::SUBCLASS {
+            ": its __init__() did not run"
+        } else {
+            ""
+        };
         rt.raise(
             Exc::TypeError,
-            format_args!("invalid native payload for '{}'", rt.type_name(*this)),
+            format_args!("'{found}' object has no {name} state{reason}"),
         )
     })
 }

@@ -19,9 +19,16 @@ One attribute, `vm::binding::native`, on a function, a struct or an inherent imp
 - Neither ABI. The macro emits ordinary `MethodDef`s over the existing `NativeFn` variants,
   one per language, each with that language's arity and conversion rules. The existing
   tables keep ownership of names, order and metadata.
-- A class is a static type with a native payload (ADR 0010), one per language over the same
+- A class is a static type over a native payload (ADR 0010), one per language over the same
   Rust type. The payload's trace is derived field by field; a field the derivation cannot
   prove safe does not compile.
+- Two layouts. A sealed class (the default) holds the payload inside the instance and is
+  built by `__new__`. `subclass` on the struct keeps the payload in an object behind one
+  hidden instance field, as `Map` and `Set` keep their tables, and splits construction:
+  `__new__` allocates the class being constructed, `__init__` runs the Rust constructor.
+  That is what a JS `extends` needs, since the constructor's arguments arrive with
+  `super(...)`, after the instance exists; it is opt-in because it costs an allocation and
+  a load.
 - A function declared `pure` over machine scalars also gets a `NativeSig` (ADR 0184) and a
   register-window guard, so quickened bytecode and both JIT tiers call it without boxing.
 - `syn` 2, `quote` and `proc-macro2` are approved for `crates/pybi`, built for the
@@ -35,7 +42,9 @@ One attribute, `vm::binding::native`, on a function, a struct or an inherent imp
 - No name-only compiler rewrite: globals and module attributes stay replaceable, and the
   typed paths guard the callee's identity and definition. Purity is a promise about the Rust
   body; conversions still run user code where the language requires it.
-- Generated classes cannot be subclassed, and a method cannot run its instance's write
-  barrier, so changing guest values live in a guest collection. Node's `EventEmitter` and
-  streams stay on ADR 0200's JS heap classes until both are lifted.
+- A method cannot run its instance's write barrier, so changing guest values live in a
+  guest collection.
+- A subclassable class covers `class X(Base)` and `class X extends Base`. ES5 inheritance
+  (`Base.call(this)`) and methods called on receivers that are not instances are the open
+  classes of ADR 0200, which Node's `EventEmitter` and streams use.
 - See [the binding contract](../contracts/builtins.md#declaring-rust-natives-native-adr-0201).

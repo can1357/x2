@@ -46,8 +46,14 @@ pub enum Returns {
     Value,
     /// `&Self`: the receiver itself, as chaining methods return it.
     Receiver { fallible: bool },
-    /// `Self`: a new instance, of the receiver's class or of the class the call names.
+    /// `Self`: a new instance of the class.
     Instance { fallible: bool },
+    /// A constructor's `Self` in the `__new__` of a sealed class, whose receiver is the
+    /// class being constructed.
+    Construct { fallible: bool },
+    /// A constructor's `Self` in the `__init__` of a subclassable class, whose receiver is
+    /// the instance being initialized.
+    Initialize { fallible: bool },
 }
 
 fn named(ty: &Type, name: &str) -> bool {
@@ -308,15 +314,25 @@ impl Params {
                     true,
                 )
             }
+            // `CLASS` is the static of the class this entry is in.
             (Returns::Instance { fallible }, Target::Associated { ty, .. }) => {
                 let propagate = fallible.then(|| quote!(?));
-                let class = if self.receiver {
-                    quote!(::vm::binding::class_of(rt, this))
-                } else {
-                    quote!(this)
-                };
                 (
-                    quote!({ let class = #class; ::vm::binding::class_alloc::<#ty>(rt, class, result #propagate) }),
+                    quote!(::vm::binding::class_instance::<#ty>(rt, &CLASS, result #propagate)),
+                    false,
+                )
+            }
+            (Returns::Construct { fallible }, Target::Associated { ty, .. }) => {
+                let propagate = fallible.then(|| quote!(?));
+                (
+                    quote!(::vm::binding::class_alloc::<#ty>(rt, this, result #propagate)),
+                    true,
+                )
+            }
+            (Returns::Initialize { fallible }, Target::Associated { ty, .. }) => {
+                let propagate = fallible.then(|| quote!(?));
+                (
+                    quote!(::vm::binding::class_init::<#ty>(rt, this, result #propagate)),
                     true,
                 )
             }

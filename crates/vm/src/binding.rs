@@ -95,6 +95,14 @@
 //! short, methods take `&self` because guest code can re-enter them, and guest values that
 //! change live in a guest collection the payload points to.
 //!
+//! A class is sealed unless its struct says `subclass`: `#[native(module = "events",
+//! subclass)]`. Guests then extend it as any class of their language, `class Chat(Emitter)`
+//! with `super().__init__(...)` or `class Chat extends Emitter` with `super(...)`, and those
+//! calls are what run the Rust constructor. The payload of such a class sits in an object
+//! of its own behind the instance: one more allocation per instance and one more load per
+//! method call than a sealed class, whose payload is inside the instance. A function
+//! returning `Self` makes an instance of the class itself in both layouts.
+//!
 //! # `pure`
 //!
 //! `pure` on a function of `f64`, `bool`, `i32` and `u32` declares a body that is
@@ -108,7 +116,10 @@ mod class;
 mod payload;
 
 pub use abi::Value;
-pub use class::{Class, ClassInfo, class_alloc, class_arg, class_of, class_ref, undeletable};
+pub use class::{
+    ALLOCATE, Class, ClassInfo, class_alloc, class_arg, class_init, class_instance, class_ref,
+    undeletable,
+};
 pub use gc::Tracer;
 pub use objects::native::NativeObject;
 pub use objects::string::Str;

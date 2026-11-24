@@ -1,5 +1,6 @@
 //! `#[native]` classes end to end: one Rust `EventEmitter` exported as a Python class and as a
-//! JavaScript class, driven only by guest scripts.
+//! JavaScript class, driven only by guest scripts. It and `Counter` are subclassable, so the
+//! scripts also extend them; `Ticket` is sealed and refuses.
 //!
 //! The emitter keeps its listeners in a guest dict of guest lists, so the payload's single GC
 //! edge is fixed at construction and registration runs the containers' own barriers; the
@@ -20,11 +21,63 @@ use std::path::Path;
 use objects::dict::Dict;
 use objects::list::List;
 use objects::{Exc, attribute, dict, intern, list};
-use vm::binding::{Gc, PyResult, Rt, Str, Value, native};
+use vm::binding::{Class, Gc, PyResult, Rt, Str, Value, native};
 use vm::{VmThread, call, function, import, js_runtime, module};
 
-/// Events with listeners, after Node's `EventEmitter`.
+/// Counts up from where its constructor says: the argument must come from `super(...)`.
+#[native(module = "events", subclass)]
+struct Counter {
+    count: Cell<u32>,
+}
+
+#[native]
+impl Counter {
+    #[constructor]
+    const fn new(start: u32) -> Self {
+        Self {
+            count: Cell::new(start),
+        }
+    }
+
+    fn bump(&self) -> u32 {
+        let next = self.count.get() + 1;
+        self.count.set(next);
+        next
+    }
+
+    #[getter]
+    const fn count(&self) -> u32 {
+        self.count.get()
+    }
+}
+
+/// A sealed class: the payload is inside the instance and nothing extends the class.
 #[native(module = "events")]
+struct Ticket {
+    number: u32,
+}
+
+#[native]
+impl Ticket {
+    #[constructor]
+    const fn new(number: u32) -> Self {
+        Self { number }
+    }
+
+    #[getter]
+    const fn number(&self) -> u32 {
+        self.number
+    }
+
+    const fn next(&self) -> Self {
+        Self {
+            number: self.number + 1,
+        }
+    }
+}
+
+/// Events with listeners, after Node's `EventEmitter`.
+#[native(module = "events", subclass)]
 struct EventEmitter {
     /// Event name to the list of its listeners, in registration order: a guest dict of guest
     /// lists, created by the constructor and never replaced.
@@ -127,7 +180,7 @@ impl EventEmitter {
 
 const PYTHON: &str = r#"
 import gc
-from events import EventEmitter
+from events import Counter, EventEmitter, Ticket
 
 
 def raises(kind, call, *args, **kwargs):
@@ -268,6 +321,60 @@ assert failing.on("recover", lambda: after.append("recovered")).emit("recover") 
 assert after == ["recovered"]
 
 
+# A subclass is an ordinary Python class over the emitter: its own attributes, overrides that
+# call up, and the Rust constructor reached through super().__init__().
+class Chat(EventEmitter):
+    def __init__(self, room):
+        super().__init__()
+        self.room = room
+        self.log = []
+
+    def emit(self, event, *args):
+        self.log.append(event)
+        return super().emit(event, self.room, *args)
+
+
+chat = Chat("lobby")
+assert isinstance(chat, EventEmitter) and type(chat) is Chat and chat.room == "lobby"
+heard = []
+assert chat.on("say", lambda room, text: heard.append((room, text))) is chat
+assert chat.emit("say", "hi") is True and heard == [("lobby", "hi")] and chat.log == ["say"]
+assert chat.listener_count("say") == 1 and chat.max_listeners == 10
+chat.max_listeners = 2
+assert chat.max_listeners == 2 and chat.fork().max_listeners == 2
+assert type(chat.fork()) is EventEmitter
+assert emitter.mirrors(chat, "tock") is True and chat.mirrors(emitter, "say") is False
+
+
+# The Rust constructor gets super().__init__()'s arguments, not the subclass's.
+class Stepper(Counter):
+    def __init__(self, label, start):
+        super().__init__(start)
+        self.label = label
+
+
+stepper = Stepper("s", 40)
+assert stepper.bump() == 41 and stepper.count == 41 and stepper.label == "s"
+assert Counter(1).bump() == 2 and Counter.__bases__ == (object,)
+raises(TypeError, Counter)
+raises(TypeError, Stepper, "s")
+
+
+# Without the base's __init__ there is no state to borrow, and it is attached only once.
+class Lazy(Counter):
+    def __init__(self):
+        pass
+
+
+raises(TypeError, Lazy().bump)
+raises(TypeError, stepper.__init__, "again", 1)
+assert stepper.bump() == 42
+
+# A sealed class keeps its payload inside the instance and takes no subclass.
+ticket = Ticket(7)
+assert ticket.number == 7 and ticket.next().number == 8 and type(ticket.next()) is Ticket
+raises(TypeError, type, "Fake", (Ticket,), {})
+
 # Listeners reachable only through the payload survive collections, state included.
 def subscribe(target, label):
     calls = []
@@ -287,6 +394,9 @@ report = []
 kept.emit("report", report)
 assert report == ["first:[41, 42]", "second:[41, 42]"]
 
+
+assert chat.emit("say", "later") is True and heard[-1] == ("lobby", "later")
+assert stepper.bump() == 43
 
 # An emitter held only by its own listener is garbage like any other cycle.
 def orphan():
@@ -420,6 +530,55 @@ assert(after.length === 0, "later listeners are skipped");
 assert(failing.on("recover", () => { after.push("recovered"); }).emit("recover") === true, "usable afterwards");
 assert(after.join() === "recovered", "recovered: " + after);
 
+// A subclass is an ordinary JS class over the emitter: own properties, overrides that call
+// up, and the Rust constructor reached through super().
+class Chat extends EventEmitter {
+    constructor(room) {
+        super();
+        this.room = room;
+        this.log = [];
+    }
+    emit(event, ...args) {
+        this.log.push(event);
+        return super.emit(event, this.room, ...args);
+    }
+}
+const chat = new Chat("lobby");
+assert(chat instanceof Chat && chat instanceof EventEmitter && chat.room === "lobby", "a subclass instance");
+const heard = [];
+assert(chat.on("say", (room, text) => { heard.push(room + ":" + text); }) === chat, "inherited on");
+assert(chat.emit("say", "hi") === true && heard.join() === "lobby:hi" && chat.log.join() === "say", "overridden emit: " + heard);
+assert(chat.listenerCount("say") === 1 && chat.maxListeners === 10, "inherited members");
+chat.maxListeners = 2;
+assert(chat.maxListeners === 2 && chat.fork().maxListeners === 2, "inherited accessors");
+assert(chat.fork() instanceof EventEmitter && !(chat.fork() instanceof Chat), "Self is the class itself");
+assert(emitter.mirrors(chat, "tock") === true && chat.mirrors(emitter, "say") === false, "a subclass instance as a payload argument");
+
+// The Rust constructor gets super()'s arguments, not the subclass's; an implicit
+// constructor passes its own up.
+class Stepper extends Counter {
+    constructor(label, start) {
+        super(start);
+        this.label = label;
+    }
+}
+class Plain extends Counter {}
+const stepper = new Stepper("s", 40);
+assert(stepper.bump() === 41 && stepper.count === 41 && stepper.label === "s", "super(start)");
+assert(new Counter(1).bump() === 2 && new Plain(5).bump() === 6, "direct and implicit construction");
+
+// A sealed class keeps its payload inside the instance and takes no subclass.
+const ticket = new Ticket(7);
+assert(ticket.number === 7 && ticket.next().number === 8, "a sealed class");
+let extended = true;
+try {
+    class Fake extends Ticket {}
+    new Fake(1);
+} catch (error) {
+    extended = false;
+}
+assert(!extended, "a sealed class takes no subclass");
+
 // Listeners reachable only through the payload survive collections, state included.
 function subscribe(target, label) {
     const calls = [];
@@ -439,6 +598,9 @@ const report = [];
 kept.emit("report", report);
 assert(report.join("|") === "first:41+42|second:41+42", "closures kept their state: " + report);
 
+assert(chat.emit("say", "later") === true && heard[heard.length - 1] === "lobby:later", "a subclass instance survives collections");
+assert(stepper.bump() === 42, "a subclass instance keeps its payload");
+
 // An emitter held only by its own listener is garbage like any other cycle.
 (function orphan() {
     const cyclic = new EventEmitter();
@@ -447,9 +609,9 @@ assert(report.join("|") === "first:41+42|second:41+42", "closures kept their sta
 gc();
 "#;
 
-/// Installs builtins and both classes, and binds them as an embedder would: Python imports
-/// `EventEmitter` from a module `events`; JavaScript has the globals `EventEmitter` and `gc`
-/// (Python's `gc.collect`, as Node's `--expose-gc`). Returns the Python and the JS class.
+/// Installs builtins and every class, and binds them as an embedder would: Python imports
+/// them from a module `events`; JavaScript has them as globals, with `gc` (Python's
+/// `gc.collect`, as Node's `--expose-gc`). Returns `EventEmitter`'s Python and JS classes.
 fn embed(vm: &mut VmThread) -> PyResult<(Value, Value)> {
     builtins::install(vm)?;
     // Loading the JS script must not leave a code cache entry behind.
@@ -457,20 +619,27 @@ fn embed(vm: &mut VmThread) -> PyResult<(Value, Value)> {
     let sys = vm.sys_module();
     attribute::setattr(&mut vm.rt, sys, key, Value::TRUE)?;
 
-    let python = EventEmitter::PY.install(vm)?;
-    let javascript = EventEmitter::JS.install(vm)?;
-    let class_name = intern::intern_static(&mut vm.rt, "EventEmitter")?;
-
     let module_name = intern::intern_static(&mut vm.rt, "events")?;
     let events = module::new(&mut vm.rt, module_name)?;
-    dict::setitem(&mut vm.rt, module::namespace(events), class_name, python)?;
     let modules = Gc::<Dict>::downcast(vm.modules()).expect("sys.modules is a dict");
-    let events = events.value(&vm.rt);
-    dict::setitem(&mut vm.rt, modules, module_name, events)?;
-
+    let module = events.value(&vm.rt);
+    dict::setitem(&mut vm.rt, modules, module_name, module)?;
     let globals = js_runtime::builtins_dict(vm)?;
     let globals = Gc::<Dict>::exact(globals).expect("the JS globals are a dict");
-    dict::setitem(&mut vm.rt, globals, class_name, javascript)?;
+
+    let classes: [(&'static str, &'static Class, &'static Class); 3] = [
+        ("Counter", Counter::PY, Counter::JS),
+        ("Ticket", Ticket::PY, Ticket::JS),
+        ("EventEmitter", EventEmitter::PY, EventEmitter::JS),
+    ];
+    let (mut python, mut javascript) = (Value::NONE, Value::NONE);
+    for (name, python_class, javascript_class) in classes {
+        let name = intern::intern_static(&mut vm.rt, name)?;
+        python = python_class.install(vm)?;
+        dict::setitem(&mut vm.rt, module::namespace(events), name, python)?;
+        javascript = javascript_class.install(vm)?;
+        dict::setitem(&mut vm.rt, globals, name, javascript)?;
+    }
     let gc_name = intern::intern_static(&mut vm.rt, "gc")?;
     let gc_module = import::import_module(vm, gc_name)?;
     let collect = intern::intern_static(&mut vm.rt, "collect")?;

@@ -26,6 +26,9 @@ pub fn payload(options: TokenStream, item: &ItemStruct) -> syn::Result<TokenStre
         || quote!(::core::option::Option::None),
         |text| quote!(::core::option::Option::Some(#text)),
     );
+    let subclass = options
+        .subclass
+        .then(|| quote!(const SUBCLASS: ::core::primitive::bool = true;));
     let trace = payload::expand(&syn::parse2::<DeriveInput>(item.to_token_stream())?)?;
     Ok(quote! {
         #item
@@ -35,6 +38,7 @@ pub fn payload(options: TokenStream, item: &ItemStruct) -> syn::Result<TokenStre
             const MODULE: &'static str = #module;
             const NAME: &'static str = #class;
             const DOC: ::core::option::Option<&'static str> = #text;
+            #subclass
         }
     })
 }
@@ -42,14 +46,13 @@ pub fn payload(options: TokenStream, item: &ItemStruct) -> syn::Result<TokenStre
 /// What a function of the block is exported as.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
-    /// The class's `__new__`: no receiver, returns `Self`.
+    /// The class's constructor: no receiver, returns `Self`.
     Constructor,
     /// `&self`.
     Method,
     /// No receiver.
     Static,
-    /// No receiver, returns `Self`: a class method that makes an instance of the class it
-    /// is called on.
+    /// No receiver, returns `Self`: a static method that makes an instance of the class.
     Factory,
     /// `#[getter]`: a property read.
     Getter,
@@ -191,11 +194,31 @@ impl Member {
                 quote!(.with_js_length(#length))
             }
         };
+        let cfg = &self.cfg;
         let definition = match self.role {
             Role::Setter => return None,
+            // Both layouts' halves of construction, `__init__` first: `Class::for_payload`.
             Role::Constructor => {
-                let entry = callable();
-                quote!(::vm::binding::MethodDef::new(#entry))
+                let Returns::Instance { fallible } = self.returns else {
+                    unreachable!("a constructor returns `Self`");
+                };
+                let entry = |returns| self.params.entry(lang, target, self.policy, returns);
+                let init = entry(Returns::Initialize { fallible });
+                let new = entry(Returns::Construct { fallible });
+                return Some(quote! {
+                    #(#cfg)*
+                    ::vm::binding::MethodDef::method("__init__", #init),
+                    #(#cfg)*
+                    {
+                        const NEW: ::vm::binding::MethodDef =
+                            if <#ty as ::vm::binding::ClassInfo>::SUBCLASS {
+                                ::vm::binding::ALLOCATE
+                            } else {
+                                ::vm::binding::MethodDef::new(#new)
+                            };
+                        NEW
+                    }
+                });
             }
             Role::Method => {
                 let (entry, extra) = (callable(), described(Some("$self")));
@@ -206,8 +229,8 @@ impl Member {
                 quote!(::vm::binding::MethodDef::static_method(#export, #entry) #extra)
             }
             Role::Factory => {
-                let (entry, extra) = (callable(), described(Some("$type")));
-                quote!(::vm::binding::MethodDef::class_method(#export, #entry) #extra)
+                let (entry, extra) = (callable(), described(None));
+                quote!(::vm::binding::MethodDef::static_method(#export, #entry) #extra)
             }
             Role::Getter => {
                 let get = self.params.getter(lang, ty, &self.function);
@@ -226,7 +249,6 @@ impl Member {
                 }
             }
         };
-        let cfg = &self.cfg;
         Some(quote!(#(#cfg)* #definition))
     }
 }
@@ -274,8 +296,12 @@ pub fn methods(options: TokenStream, mut item: ItemImpl) -> syn::Result<TokenStr
     let renames = options.renames();
     let class = |lang: Language, constant: &str, selected: bool| {
         selected.then(|| {
-            let entries = members
-                .iter()
+            // The construction entries come first, where `Class::for_payload` expects them.
+            let constructor = of(&members, Role::Constructor).next();
+            let constructed = constructor.is_some_and(|member| member.names.get(lang).is_some());
+            let entries = constructor
+                .into_iter()
+                .chain(members.iter().filter(|member| member.role != Role::Constructor))
                 .filter_map(|member| member.entry(lang, &ty, &members));
             let name = renames.get(lang).map_or_else(
                 || quote!(<#ty as ::vm::binding::ClassInfo>::NAME),
@@ -291,7 +317,8 @@ pub fn methods(options: TokenStream, mut item: ItemImpl) -> syn::Result<TokenStr
                         #name,
                         <#ty as ::vm::binding::ClassInfo>::DOC,
                         &[#(#entries),*],
-                    );
+                    )
+                    .for_payload::<#ty>(#constructed);
                     &CLASS
                 };
             }
