@@ -431,9 +431,12 @@ pub struct Emitter {
     last_target: u32,
     has_line_markers: bool,
     has_none_loc: bool,
+    had_pending_dest: bool,
     /// In instruction order. Compaction remaps these; jump rewrites may leave a
     /// non-branch at a listed index, but no unlisted instruction can be a jump.
     jumps: Vec<usize>,
+    /// X words emitted before CFG edits, a capacity hint for final encoding.
+    extra_words: usize,
     flow: Flow,
     consts: ConstPool,
     names: NamePool,
@@ -454,7 +457,9 @@ impl Emitter {
             last_target: 0,
             has_line_markers: false,
             has_none_loc: false,
+            had_pending_dest: false,
             jumps: Vec::new(),
+            extra_words: 0,
             flow,
             consts: ConstPool::default(),
             names: NamePool::default(),
@@ -649,6 +654,7 @@ impl Emitter {
         }
         let [a, mut b, c] = fields.map(Operand::value);
         if (a | b | c) > u32::from(u16::MAX) {
+            self.had_pending_dest |= a == Reg::PENDING.index();
             self.check_wide_limit(fields[0]);
             if matches!(op.info().operands, Operands::Abc { .. }) {
                 self.check_wide_limit(fields[1]);
@@ -691,6 +697,7 @@ impl Emitter {
         if jump != JumpField::None {
             self.jumps.push(index as usize);
         }
+        self.extra_words += op.x_words();
         self.has_none_loc |= inst.location == Location::NONE;
         self.note_flow(&inst);
         self.insts.push(inst);
@@ -1036,9 +1043,7 @@ impl Emitter {
             "ENTER must come first"
         );
         assert!(
-            self.insts
-                .iter()
-                .all(|inst| inst.fields[0] != Reg::PENDING.index()
+            !self.had_pending_dest || self.insts.iter().all(|inst| inst.fields[0] != Reg::PENDING.index()
                     || !matches!(inst.roles()[0], Some(Role::Reg(_) | Role::Window(..)))),
             "a pending destination was never placed"
         );
@@ -1059,8 +1064,7 @@ impl Emitter {
             }
             self.propagate_locations(scratch);
         }
-        self.layout(&mut scratch.layout);
-        let (code, exceptions, positions) = self.encode(&scratch.layout);
+        let (code, exceptions, positions) = self.encode(&mut scratch.layout);
         let mut loops: Vec<u32> = self
             .labels
             .iter()
@@ -1110,12 +1114,14 @@ impl Emitter {
         };
         self.insts.clear();
         self.jumps.clear();
+        self.extra_words = 0;
         self.labels.clear();
         self.handlers.clear();
         self.location = Location::NONE;
         self.last_target = 0;
         self.has_line_markers = false;
         self.has_none_loc = false;
+        self.had_pending_dest = false;
         self.extent = 0;
         self.limit = None;
         unit
@@ -1239,6 +1245,17 @@ impl Emitter {
     /// jump's position, so returning reports the line it came from. Runs that touch an inline
     /// cache site are not copied; copies keep the original's handlers.
     fn duplicate_exits(&mut self, scratch: &mut FinishScratch) {
+        // Most jumps land on source code. Without a forward JMP to an unlocated
+        // instruction there is no candidate exit, so do not build predecessor maps.
+        if !self.jumps.iter().any(|&i| {
+            let jump = &self.insts[i];
+            jump.op == Op::JMP && !jump.resume_skip && jump.jump_label()
+                .and_then(|label| self.labels[label.index()].at)
+                .is_some_and(|at| at as usize > i && self.insts.get(at as usize)
+                    .is_some_and(|inst| inst.location == Location::NONE))
+        }) {
+            return;
+        }
         let count = self.insts.len();
         self.entered(&mut scratch.entered);
         let entered = &scratch.entered;
@@ -1349,21 +1366,18 @@ impl Emitter {
         scratch.handler_entries.resize(count, false);
         let jumps = &mut scratch.jump_entries;
         let handlers = &mut scratch.handler_entries;
-        for (index, inst) in self.insts.iter().enumerate() {
-            let target = inst
-                .jump_label()
-                .and_then(|label| self.labels[label.index()].at);
+        for &index in &self.jumps {
+            let target = self.insts[index].jump_label().and_then(|label| self.labels[label.index()].at);
             if let Some(entry) = target.and_then(|at| jumps.get_mut(at as usize)) {
                 *entry = (entry.0 + 1, index);
             }
-            let handler = inst
-                .handler
-                .map(|handler| self.handlers[handler as usize].target);
-            if let Some(entry) = handler
-                .and_then(|label| self.labels[label.index()].at)
-                .and_then(|at| handlers.get_mut(at as usize))
-            {
-                *entry = true;
+        }
+        if !self.handlers.is_empty() {
+            for id in self.insts.iter().filter_map(|inst| inst.handler) {
+                let target = self.handlers[id as usize].target;
+                if let Some(entry) = self.labels[target.index()].at.and_then(|at| handlers.get_mut(at as usize)) {
+                    *entry = true;
+                }
             }
         }
         for index in 0..count {
@@ -1382,7 +1396,8 @@ impl Emitter {
                 self.insts[index].location = self.insts[from].location;
             }
         }
-        for inst in &mut self.insts {
+        for &index in &self.jumps {
+            let inst = &mut self.insts[index];
             if inst.op == Op::JMP && inst.hidden {
                 inst.location = Location::NONE;
             }
@@ -1682,27 +1697,34 @@ impl Emitter {
         next
     }
 
-    fn encode(&self, layout: &Layout) -> (Vec<Ins>, Vec<ExceptionEntry>, Vec<PositionEntry>) {
-        let mut words = Vec::with_capacity(layout.pcs[self.insts.len()] as usize);
+    fn encode(&self, layout: &mut Layout) -> (Vec<Ins>, Vec<ExceptionEntry>, Vec<PositionEntry>) {
+        // An instruction occupies at most three words (WIDE, core, X). Below
+        // this bound every displacement fits i16: emit once, recording PCs as
+        // we go, then fix up just the branches. Only large branching units need
+        // the iterative width layout before encoding.
+        let prelayout = self.insts.len() > i16::MAX as usize / 3 && !self.jumps.is_empty();
+        let capacity = if prelayout {
+            self.layout(layout);
+            layout.pcs[self.insts.len()] as usize
+        } else {
+            self.insts.len() + self.extra_words
+        };
+        let mut words = Vec::with_capacity(capacity);
+        layout.pcs.clear();
+        layout.pcs.reserve(self.insts.len() + 1);
         let mut entries: Vec<ExceptionEntry> = Vec::new();
         let mut positions: Vec<PositionEntry> = Vec::with_capacity(self.insts.len());
         for (i, inst) in self.insts.iter().enumerate() {
-            let wide = layout.wide[i];
-            let next = i64::from(layout.pcs[i + 1]);
-            let [a, mut b, mut c] = inst.fields;
-            let mut x = inst.x;
-            let displacement = |label| {
-                (i64::from(self.label_pc(Label::new(label), layout)) - next) as i32 as u32
-            };
-            match inst.jump {
-                JumpField::None => {}
-                JumpField::D => b = displacement(b),
-                JumpField::X => x = displacement(x),
-            }
+            let wide = if prelayout { layout.wide[i] } else { inst.needs_wide() };
+            let start = u32::try_from(words.len()).expect("code object fits in 2**31 words");
+            layout.pcs.push(start);
+            let [a, b, mut c] = inst.fields;
             let op = inst.op;
             // A very large loop body can put the unpack block out of short-JMP reach.
             // Keep the ordinary boxed-result path in that case: it can take a WIDE jump.
-            if op == Op::YIELD && c == opflags::YIELD_JS_AWAIT_NEXT_ITEM && layout.wide[i + 1] {
+            if op == Op::YIELD && c == opflags::YIELD_JS_AWAIT_NEXT_ITEM
+                && if prelayout { layout.wide[i + 1] } else { self.insts[i + 1].needs_wide() }
+            {
                 c = opflags::YIELD_JS_AWAIT_NEXT;
             }
             match op.info().operands {
@@ -1720,14 +1742,14 @@ impl Emitter {
                 Operands::Ad { .. } => words.push(Ins::ad(op, a as u8, b as u16)),
             }
             if op.info().x.is_some() {
-                words.push(Ins::x(x));
+                words.push(Ins::x(inst.x));
             }
             if positions
                 .last()
                 .is_none_or(|last| last.location != inst.location)
             {
                 positions.push(PositionEntry {
-                    pc: layout.pcs[i],
+                    pc: start,
                     location: inst.location,
                 });
             }
@@ -1736,9 +1758,9 @@ impl Emitter {
             };
             let handler = self.handlers[handler as usize];
             let entry = ExceptionEntry {
-                start: layout.pcs[i],
-                end: layout.pcs[i + 1],
-                target: self.label_pc(handler.target, layout),
+                start,
+                end: u32::try_from(words.len()).expect("code object fits in 2**31 words"),
+                target: self.labels[handler.target.index()].at.expect("unbound exception handler"),
                 exc_dst: handler.exc.index(),
             };
             if let Some(last) = entries.last_mut()
@@ -1752,6 +1774,28 @@ impl Emitter {
                 // `return` after a `finally` copy, under the restored lexical regions) is inert.
                 entries.push(entry);
             }
+        }
+        layout.pcs.push(u32::try_from(words.len()).expect("code object fits in 2**31 words"));
+        assert!(i32::try_from(words.len()).is_ok(), "code object fits in 2**31 words");
+        for &i in &self.jumps {
+            let inst = &self.insts[i];
+            let Some(label) = inst.jump_label() else { continue };
+            let end = layout.pcs[i + 1];
+            let displacement = self.label_pc(label, layout).wrapping_sub(end);
+            if inst.jump == JumpField::X {
+                words[end as usize - 1] = Ins::x(displacement);
+            } else {
+                let start = layout.pcs[i] as usize;
+                let a = inst.fields[0];
+                if words[start].op_byte() == Op::WIDE as u8 {
+                    words[start..start + 2].copy_from_slice(&Ins::wide_aj(inst.op, a as u16, displacement as i32));
+                } else {
+                    words[start] = Ins::aj(inst.op, a as u8, displacement as i16);
+                }
+            }
+        }
+        for entry in &mut entries {
+            entry.target = layout.pcs[entry.target as usize];
         }
         (words, entries, positions)
     }
