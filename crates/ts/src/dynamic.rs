@@ -123,11 +123,7 @@ fn function_expression<'a>(source: &'a str, arena: &'a ParseArena) -> Result<Pro
         [Stmt::Expr(Expr::FuncExpr(func), _)] if func.span.start == 1 && func.span.end == end => {
             Ok(program)
         }
-        _ => Err(CompileError {
-            message: "Function arguments or body do not form a function".into(),
-            line: 1,
-            column: 1,
-        }),
+        _ => Err(CompileError::new("Function arguments or body do not form a function", 1, 1)),
     }
 }
 
@@ -153,11 +149,8 @@ fn compile_program<'a>(
     global_vars: bool,
     script_filename: Option<&str>,
 ) -> Result<EvalCode, CompileError> {
-    let outer: Outer = scope::parse_outer(environment).ok_or_else(|| CompileError {
-        message: "internal compiler error: malformed eval environment".into(),
-        line: 1,
-        column: 1,
-    })?;
+    let outer: Outer = scope::parse_outer(environment)
+        .ok_or_else(|| CompileError::new("internal compiler error: malformed eval environment", 1, 1))?;
     let mut completion = Completion {
         next: source.len() as u32 + 1,
         arena,

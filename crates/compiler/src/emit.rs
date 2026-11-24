@@ -309,6 +309,52 @@ impl RegisterEffect {
     };
 }
 
+/// When the caller's allocator accounts for the entire frame, an ordinary
+/// instruction affects flow only if it writes a fixed slot. Read windows (including
+/// call arguments and builders) then need not be decoded at all.
+#[derive(Clone, Copy)]
+enum LocalEffect {
+    None,
+    BindA,
+    Other,
+}
+
+impl LocalEffect {
+    const fn of(op: Op) -> Self {
+        if matches!(op, Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE
+            | Op::ASSERT_FAIL | Op::CLEAR | Op::DELETE_LOCAL | Op::LOAD_LOCAL | Op::IMPORT_FROM)
+            || matches!(op.info().x, Some(Role::Jump))
+        {
+            return Self::Other;
+        }
+        let roles = field_roles(op.operands_for_c(0));
+        let mut effect = Self::None;
+        let mut i = 0;
+        while i < roles.len() {
+            match roles[i] {
+                Some(Role::Reg(Access::Write)) if i == 0 => effect = Self::BindA,
+                Some(Role::Reg(Access::Write) | Role::Window(Access::Write, _) | Role::Jump) => {
+                    return Self::Other;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        effect
+    }
+
+    const TABLE: [Self; 256] = {
+        let mut effects = [Self::Other; 256];
+        let mut i = 0;
+        while i < Op::ALL.len() {
+            let op = Op::ALL[i];
+            effects[op as usize] = Self::of(op);
+            i += 1;
+        }
+        effects
+    };
+}
+
 /// Whether `inst` names an inline cache site, which a copy would share.
 fn has_site(inst: &Inst) -> bool {
     inst.roles()
@@ -383,6 +429,14 @@ impl ScratchStack {
         emit
     }
 
+    /// Opens a unit whose fixed slots and temporary windows all come from the
+    /// caller's `Registers`. Its final high-water mark supplies `UnitMeta::framesize`.
+    pub fn open_allocated(&mut self, bound: SlotSet, stable: SlotSet, slot_names: usize) -> Box<Emitter> {
+        let mut emit = self.open(bound, stable, slot_names);
+        emit.allocated_frame = true;
+        emit
+    }
+
     /// Encodes the unit, transfers its owned tables and recycles its emitter.
     pub fn finish(&mut self, mut emit: Box<Emitter>, meta: UnitMeta) -> CodeUnit {
         let code = emit.finish(meta, &mut self.0.finish);
@@ -448,6 +502,7 @@ pub struct Emitter {
     cells: Vec<CellDesc>,
     sites: Sites,
     extent: u32,
+    allocated_frame: bool,
     limit: Option<LimitError>,
 }
 
@@ -471,6 +526,7 @@ impl Emitter {
             cells: Vec::new(),
             sites: Sites::default(),
             extent: 0,
+            allocated_frame: false,
             limit: None,
         }
     }
@@ -709,7 +765,19 @@ impl Emitter {
         }
         self.extra_words += op.x_words();
         self.has_none_loc |= inst.location == Location::NONE;
-        self.note_flow(&inst);
+        if self.allocated_frame {
+            #[cfg(debug_assertions)]
+            for (_, _, end) in inst.windows() {
+                self.extent = self.extent.max(end);
+            }
+            match LocalEffect::TABLE[op as usize] {
+                LocalEffect::None => {}
+                LocalEffect::BindA => self.flow.bind_slot(fields[0]),
+                LocalEffect::Other => self.note_flow(&inst),
+            }
+        } else {
+            self.note_flow(&inst);
+        }
         self.insts.push(inst);
         InsId(index)
     }
@@ -1068,7 +1136,13 @@ impl Emitter {
         if self.has_line_markers {
             self.remove_redundant_nops(true, scratch);
         }
-        if self.has_none_loc {
+        // Hidden jumps transmit a predecessor's location to unpositioned successors,
+        // but never acquire one themselves. In a fully positioned loop body there is
+        // nobody to transmit to. Check after CFG rewrites (a former hidden JMP can
+        // now be a return); avoid building predecessor tables for the whole unit.
+        if self.has_none_loc && self.insts.iter().any(|inst| {
+            inst.location == Location::NONE && !(inst.op == Op::JMP && inst.has_flag(Inst::HIDDEN))
+        }) {
             if !self.jumps.is_empty() {
                 self.duplicate_exits(scratch);
             }
@@ -1083,6 +1157,8 @@ impl Emitter {
             .collect();
         loops.sort_unstable();
         loops.dedup();
+        // The generic decoder still computes the full operand extent in debug builds.
+        debug_assert!(!self.allocated_frame || self.extent <= meta.framesize);
         let framesize = meta.framesize.max(self.extent).max(meta.nlocals);
         let (mut consts, children) = self.consts.take_parts();
         let names = self.names.take_names();
@@ -1132,6 +1208,7 @@ impl Emitter {
         self.has_line_markers = false;
         self.has_none_loc = false;
         self.had_pending_dest = false;
+        self.allocated_frame = false;
         self.extent = 0;
         self.limit = None;
         unit

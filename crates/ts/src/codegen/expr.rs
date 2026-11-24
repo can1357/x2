@@ -2330,7 +2330,7 @@ impl<'a> Cx<'a> {
             .t
             .decls
             .get(func.span.start)
-            .filter(|&binding| self.t.bindings[binding].captured);
+            .filter(|&binding| self.t.bindings[binding].capture.is_some());
         if let Some(binding) = own {
             self.fresh_cells(&[binding]);
         }

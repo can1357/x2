@@ -697,7 +697,7 @@ mod tests {
         let arena = ParseArena::new();
         match parse_with_jsx(source, &arena, Mode::Module, dialect, Some(&JsxOptions::default())) {
             Ok(program) => panic!("{source:?} should be rejected, got {:?}", program.body),
-            Err(error) => error.message.into(),
+            Err(error) => error.into_diagnostic().message.into(),
         }
     }
 

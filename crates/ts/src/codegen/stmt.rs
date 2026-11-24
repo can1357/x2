@@ -1069,7 +1069,7 @@ impl<'a> Cx<'a> {
         if let Some(bindings) = self.t.blocks.get(&key) {
             for &binding in bindings {
                 let entry = &self.t.bindings[binding];
-                if !entry.captured && !entry.global && entry.owner == self.func() {
+                if entry.capture.is_none() && !entry.global && entry.owner == self.func() {
                     let slot = Reg::new(entry.slot);
                     if initialized != Some(slot) {
                         self.e().ad(Op::CLEAR, slot, Count(1));

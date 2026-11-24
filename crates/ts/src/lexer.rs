@@ -30,7 +30,7 @@ use crate::token::{Literal, RegexLiteral, Span, TemplateChunk, Token, TokenKind}
 const UNEXPECTED_END: &str = "Unexpected end of file";
 
 /// `Number.MAX_SAFE_INTEGER` (`2^53 - 1`).
-const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
 /// Splits `source` into tokens, ending with exactly one [`TokenKind::Eof`].
 ///
@@ -38,11 +38,7 @@ const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 /// offsets into `source` with 1-based lines and `char` columns.
 pub fn lex<'a>(source: &'a str, arena: &'a Bump) -> Result<BumpVec<'a, Token<'a>>, CompileError> {
     if u32::try_from(source.len()).is_err() {
-        return Err(CompileError {
-            message: "source file is too large".into(),
-            line: 1,
-            column: 1,
-        });
+        return Err(CompileError::new("source file is too large", 1, 1));
     }
     let mut lexer = Lexer::new(source, arena, None);
     lexer.run()?;
@@ -58,11 +54,7 @@ pub(crate) fn lex_at<'a>(
     arena: &'a Bump,
 ) -> Result<BumpVec<'a, Token<'a>>, CompileError> {
     if u32::try_from(source.len()).is_err() {
-        return Err(CompileError {
-            message: "source file is too large".into(),
-            line,
-            column: col,
-        });
+        return Err(CompileError::new("source file is too large", line, col));
     }
     let mut lexer = Lexer::new(source, arena, None);
     lexer.line = line;
@@ -164,11 +156,7 @@ fn pragma_arg(text: &str, multi_line: bool) -> Option<&str> {
 /// another reason, else the last one.
 pub fn lex_jsx<'a>(source: &'a str, typescript: bool, arena: &'a Bump) -> Result<Lexed<'a>, CompileError> {
     if u32::try_from(source.len()).is_err() {
-        return Err(CompileError {
-            message: "source file is too large".into(),
-            line: 1,
-            column: 1,
-        });
+        return Err(CompileError::new("source file is too large", 1, 1));
     }
     let mut lexer = Lexer::new(source, arena, Some(typescript));
     match lexer.run() {
@@ -399,7 +387,7 @@ fn without_separators<'a>(number: &str, arena: &'a Bump) -> &'a str {
 
 /// The token kind of a numeric literal's value.
 fn number_kind(value: f64) -> TokenKind<'static> {
-    if value.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER).contains(&value) {
+    if value.fract() == 0.0 && (0.0..=MAX_SAFE_INTEGER as f64).contains(&value) {
         TokenKind::Int(value as i64)
     } else {
         TokenKind::Float(value)
@@ -596,11 +584,128 @@ impl<'a> Lexer<'a> {
         // An ordinary file has about one token per four source bytes. Cap the hint so
         // a huge comment or template does not reserve a token array for its contents.
         self.tokens.reserve((self.src.len() / 4).min(32 * 1024) + 1);
-        while let Some(byte) = self.next_nontrivia_byte()? {
-            let start = self.mark();
-            self.scan_next(byte, start)?;
-        }
+        self.scan_source()?;
         self.push(TokenKind::Eof, self.mark());
+        Ok(())
+    }
+
+    /// Scan the ordinary ASCII stream with a local cursor. Trivia, identifiers and
+    /// punctuation together form a single dispatch; only tokens with context, decoding
+    /// or diagnostics synchronize the full lexer state. Never scan or push an EOF here.
+    fn scan_source(&mut self) -> Result<(), CompileError> {
+        let source = self.src;
+        let bytes = source.as_bytes();
+        let mut pos = self.pos;
+        let mut line = self.line;
+        let mut col = self.col;
+        let mut newline = self.newline_before;
+        while let Some(&byte) = bytes.get(pos) {
+            let start = pos;
+            let kind = match byte {
+                b' ' | b'\t' | 0x0b | 0x0c => {
+                    pos += 1;
+                    col += 1;
+                    continue;
+                }
+                b'\r' | b'\n' => {
+                    pos += 1 + usize::from(byte == b'\r' && bytes.get(pos + 1) == Some(&b'\n'));
+                    line += 1;
+                    col = 1;
+                    newline = true;
+                    continue;
+                }
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => {
+                    pos = ascii_identifier_end(bytes, start);
+                    if bytes.get(pos).is_none_or(|&next| next.is_ascii() && next != b'\\') {
+                        let name = &source[start..pos];
+                        Some(TokenKind::keyword_from_str(name).unwrap_or(TokenKind::Ident(name)))
+                    } else {
+                        None
+                    }
+                }
+                b'0'..=b'9' => {
+                    // Exact unseparated decimal integers need no float parser. Let
+                    // the full numeric grammar handle radices, exponents, `n`, and
+                    // adjacency errors (including escaped and Unicode identifiers).
+                    let mut value = i64::from(byte - b'0');
+                    pos += 1;
+                    while let Some(next @ b'0'..=b'9') = bytes.get(pos).copied() {
+                        if value > MAX_SAFE_INTEGER / 10 {
+                            break;
+                        }
+                        value = value * 10 + i64::from(next - b'0');
+                        pos += 1;
+                    }
+                    let ordinary_end = !matches!(bytes.get(pos), Some(
+                        b'.' | b'\\' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | 0x80..=0xff
+                    ));
+                    (ordinary_end && (byte != b'0' || pos == start + 1) && value <= MAX_SAFE_INTEGER)
+                        .then_some(TokenKind::Int(value))
+                }
+                quote @ (b'"' | b'\'') => {
+                    // Most strings borrow the source verbatim. Stop before a byte
+                    // requiring decoding, diagnostics, or Unicode line bookkeeping.
+                    pos += 1;
+                    while let Some(&next) = bytes.get(pos) {
+                        if next == quote || matches!(next, b'\\' | b'\r' | b'\n' | 0x80..=0xff) {
+                            break;
+                        }
+                        pos += 1;
+                    }
+                    if bytes.get(pos) == Some(&quote) {
+                        let raw = &source[start + 1..pos];
+                        pos += 1;
+                        Some(TokenKind::Str(Literal::text(raw)))
+                    } else {
+                        None
+                    }
+                }
+                // Braces in a template substitution need its depth. A slash, a dot
+                // before a digit and `<`/`-` in their special contexts need the full lexer.
+                b'{' | b'}' if !self.brace_scopes.is_empty() => None,
+                b'/' | 0x80..=0xff => None,
+                b'.' if bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) => None,
+                b'<' if self.jsx || bytes[pos..].starts_with(b"<!--") => None,
+                b'-' if (newline || self.tokens.is_empty()) && bytes[pos..].starts_with(b"-->") => None,
+                _ => {
+                    punctuator(byte, bytes.get(pos + 1).copied().unwrap_or(0),
+                        bytes.get(pos + 2).copied().unwrap_or(0)).map(|(kind, len)| {
+                            pos += len;
+                            kind
+                        })
+                }
+            };
+            if let Some(kind) = kind {
+                self.tokens.push(Token {
+                    kind,
+                    span: Span::new(start as u32, pos as u32, line, col),
+                    has_newline_before: newline,
+                });
+                col += (pos - start) as u32;
+                newline = false;
+            } else {
+                self.pos = start;
+                self.line = line;
+                self.col = col;
+                self.newline_before = newline;
+                // A comment or Unicode whitespace may end the file.
+                if matches!(byte, b'/' | 0x80..=0xff) {
+                    if let Some(next) = self.next_nontrivia_byte()? {
+                        self.scan_next(next, self.mark())?;
+                    }
+                } else {
+                    self.scan_next(byte, self.mark())?;
+                }
+                pos = self.pos;
+                line = self.line;
+                col = self.col;
+                newline = self.newline_before;
+            }
+        }
+        self.pos = pos;
+        self.line = line;
+        self.col = col;
+        self.newline_before = newline;
         Ok(())
     }
 
@@ -670,6 +775,7 @@ impl<'a> Lexer<'a> {
         Span::new(start.pos as u32, self.pos as u32, start.line, start.col)
     }
 
+    #[cold]
     fn error(&self, message: impl Into<Box<str>>, start: Mark) -> CompileError {
         CompileError::at(message, self.span_from(start))
     }
@@ -1179,6 +1285,99 @@ impl<'a> Lexer<'a> {
         last.kind.allows_regex_after() && !property_name
     }
 
+}
+
+fn punctuator(c: u8, b1: u8, b2: u8) -> Option<(TokenKind<'static>, usize)> {
+    use TokenKind::*;
+    Some(match c {
+            b'(' => (LParen, 1),
+            b')' => (RParen, 1),
+            b'[' => (LBracket, 1),
+            b']' => (RBracket, 1),
+            b'{' => (LBrace, 1),
+            b'}' => (RBrace, 1),
+            b';' => (Semi, 1),
+            b',' => (Comma, 1),
+            b'~' => (Tilde, 1),
+            b'@' => (At, 1),
+            b':' => (Colon, 1),
+            b'.' if b1 == b'.' && b2 == b'.' => (Ellipsis, 3),
+            b'.' => (Dot, 1),
+            b'?' => match b1 {
+                b'?' if b2 == b'=' => (QuestionQuestionEq, 3),
+                b'?' => (QuestionQuestion, 2),
+                b'.' if !b2.is_ascii_digit() => (QuestionDot, 2),
+                _ => (Question, 1),
+            },
+            b'<' => match b1 {
+                b'<' if b2 == b'=' => (ShlEq, 3),
+                b'<' => (Shl, 2),
+                b'=' => (LtEq, 2),
+                _ => (Lt, 1),
+            },
+            b'>' => (Gt, 1),
+            b'=' => match b1 {
+                b'=' if b2 == b'=' => (EqEqEq, 3),
+                b'=' => (EqEq, 2),
+                b'>' => (Arrow, 2),
+                _ => (Eq, 1),
+            },
+            b'!' => match b1 {
+                b'=' if b2 == b'=' => (NotEqEq, 3),
+                b'=' => (NotEq, 2),
+                _ => (Bang, 1),
+            },
+            b'+' => match b1 {
+                b'+' => (PlusPlus, 2),
+                b'=' => (PlusEq, 2),
+                _ => (Plus, 1),
+            },
+            b'-' => match b1 {
+                b'-' => (MinusMinus, 2),
+                b'=' => (MinusEq, 2),
+                _ => (Minus, 1),
+            },
+            b'*' => match b1 {
+                b'*' if b2 == b'=' => (StarStarEq, 3),
+                b'*' => (StarStar, 2),
+                b'=' => (StarEq, 2),
+                _ => (Star, 1),
+            },
+            b'/' if b1 == b'=' => (SlashEq, 2),
+            b'/' => (Slash, 1),
+            b'%' if b1 == b'=' => (PercentEq, 2),
+            b'%' => (Percent, 1),
+            b'&' => match b1 {
+                b'&' if b2 == b'=' => (AmpAmpEq, 3),
+                b'&' => (AmpAmp, 2),
+                b'=' => (AmpEq, 2),
+                _ => (Amp, 1),
+            },
+            b'|' => match b1 {
+                b'|' if b2 == b'=' => (PipePipeEq, 3),
+                b'|' => (PipePipe, 2),
+                b'=' => (PipeEq, 2),
+                _ => (Pipe, 1),
+            },
+            b'^' if b1 == b'=' => (CaretEq, 2),
+            b'^' => (Caret, 1),
+            _ => return None,
+    })
+}
+
+/// End of the ASCII prefix of an identifier whose first byte is IdentifierStart.
+fn ascii_identifier_end(bytes: &[u8], start: usize) -> usize {
+    let mut pos = start + 1;
+    while let Some(&byte) = bytes.get(pos) {
+        if CHAR_CLASS[byte as usize] & CC_ID_PART == 0 {
+            break;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+impl<'a> Lexer<'a> {
     // ── Identifiers ─────────────────────────────────────────────────────────
 
     /// The first character is already known to be ASCII `IdentifierStart`.
@@ -1195,15 +1394,9 @@ impl<'a> Lexer<'a> {
     #[inline(always)]
     fn scan_ascii_identifier(&mut self) -> bool {
         let bytes = self.src.as_bytes();
-        let len = bytes.len();
-        let start = self.pos;
-        let mut pos = start + 1;
-        while pos < len && (CHAR_CLASS[bytes[pos] as usize] & CC_ID_PART) != 0 {
-            pos += 1;
-        }
-        self.col += (pos - start) as u32;
-        self.pos = pos;
-        pos == len || (bytes[pos] < 0x80 && bytes[pos] != b'\\')
+        let end = ascii_identifier_end(bytes, self.pos);
+        self.bump_ascii(end - self.pos);
+        bytes.get(end).is_none_or(|&byte| byte.is_ascii() && byte != b'\\')
     }
 
     fn scan_identifier(&mut self, start: Mark) -> Result<TokenKind<'a>, CompileError> {
@@ -1721,6 +1914,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Bun's error for a JSX tag missing `what` at the current position.
+    #[cold]
     fn jsx_expected(&self, what: &str) -> CompileError {
         let start = self.mark();
         match self.peek() {

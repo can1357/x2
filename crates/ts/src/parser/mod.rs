@@ -467,6 +467,7 @@ impl<'a> Parser<'a> {
 
     // ── Errors ──────────────────────────────────────────────────────────────
 
+    #[cold]
     fn error_here(&self, message: impl Into<Box<str>>) -> CompileError {
         CompileError::at(message, self.span())
     }
@@ -485,6 +486,7 @@ impl<'a> Parser<'a> {
         matches!(self.dialect, Dialect::TypeScript)
     }
 
+    #[cold]
     fn unexpected(&self) -> CompileError {
         self.error_here(format!("unexpected {}", self.peek()))
     }

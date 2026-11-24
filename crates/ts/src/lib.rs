@@ -142,7 +142,12 @@ mod scratch_tests {
 
 /// A `TypeScript`/`JavaScript` syntax or compile error at a 1-based line and column.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompileError {
+pub struct CompileError(Box<Diagnostic>);
+
+/// Message and source location of a failed compile. Keeping the record off the
+/// success path lets the scanner and grammar pass small `Result`s in registers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnostic {
     /// What went wrong, without location.
     pub message: Box<str>,
     /// 1-based line of the offending source.
@@ -151,14 +156,29 @@ pub struct CompileError {
     pub column: u32,
 }
 
+impl Deref for CompileError {
+    type Target = Diagnostic;
+
+    fn deref(&self) -> &Diagnostic {
+        &self.0
+    }
+}
+
 impl CompileError {
+    /// Takes the diagnostic and its owned message without copying either.
+    pub fn into_diagnostic(self) -> Diagnostic {
+        *self.0
+    }
+
+    #[cold]
+    fn new(message: impl Into<Box<str>>, line: u32, column: u32) -> Self {
+        Self(Box::new(Diagnostic { message: message.into(), line, column }))
+    }
+
     /// An error with `message` at the start of `span`.
+    #[cold]
     pub fn at(message: impl Into<Box<str>>, span: Span) -> Self {
-        Self {
-            message: message.into(),
-            line: span.line,
-            column: span.col,
-        }
+        Self::new(message, span.line, span.col)
     }
 }
 
@@ -350,10 +370,8 @@ pub fn compile(
 /// before the code cache writes it (`vm::source`) or a build embeds it.
 fn verified(unit: compiler::CodeUnit) -> Result<compiler::CodeUnit, CompileError> {
     if cfg!(debug_assertions) {
-        compiler::verify(&unit).map_err(|error| CompileError {
-            message: format!("internal compiler error: invalid bytecode: {error}").into(),
-            line: 1,
-            column: 1,
+        compiler::verify(&unit).map_err(|error| {
+            CompileError::new(format!("internal compiler error: invalid bytecode: {error}"), 1, 1)
         })?;
     }
     Ok(unit)

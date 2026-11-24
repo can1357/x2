@@ -325,15 +325,11 @@ pub fn analyze_eval<'p>(
                 .iter()
                 .position(|known| known == binding)
                 .and_then(|entry| outer.entries[entry].cell);
-            index.ok_or_else(|| CompileError {
-                message: format!(
-                    "internal compiler error: eval code needs `{}` without a cell",
-                    table.bindings[*binding].name
-                )
-                .into(),
-                line: 1,
-                column: 1,
-            })
+            index.ok_or_else(|| CompileError::new(
+                format!("internal compiler error: eval code needs `{}` without a cell", table.bindings[*binding].name),
+                1,
+                1,
+            ))
         })
         .collect::<Result<Vec<u32>, CompileError>>()?;
     Ok(EvalScope {

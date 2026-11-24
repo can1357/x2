@@ -230,8 +230,9 @@ pub struct Binding<'p> {
     /// Its frame slot in the owner (absolute: generator slot and `this` included). Unused
     /// for globals.
     pub slot: u32,
-    /// Whether a nested function uses it: the slot holds a cell.
-    pub captured: bool,
+    /// One-based capture ID when a nested function uses it, so the slot holds a
+    /// cell. Lowering indexes its active closure layout by this compact ID.
+    pub capture: Option<std::num::NonZeroU32>,
     /// A captured loop-head binding whose fresh cell can be deferred until escape.
     pub lazy_cell: bool,
     /// Whether it lives in the module namespace (`LOAD_GLOBAL`/`STORE_GLOBAL`).
@@ -379,6 +380,8 @@ pub struct ScopeTable<'p> {
     pub funcs: Vec<FuncScope>,
     /// Every binding.
     pub bindings: Vec<Binding<'p>>,
+    /// Number of distinct captured bindings across the module.
+    pub capture_count: u32,
     /// The binding each identifier (reference, declaration name, parameter) resolves to,
     /// by the identifier's `span.start`. Absent: a global.
     pub refs: SpanMap,
@@ -635,7 +638,11 @@ pub(crate) fn analyze_lazy<'p>(
         "lazy function discovered unexpected outer capture"
     );
     for &binding in &capture_bindings {
-        table.bindings[binding].captured = true;
+        if table.bindings[binding].capture.is_none() {
+            table.capture_count = table.capture_count.checked_add(1).expect("capture index fits u32");
+            table.bindings[binding].capture = std::num::NonZeroU32::new(table.capture_count);
+            table.funcs[outer].captured_locals += 1;
+        }
     }
     table.funcs[func].free = capture_bindings;
     Ok(LazyScope { table, func })
@@ -934,7 +941,7 @@ impl<'p> Analyzer<'p> {
             kind,
             owner,
             slot: u32::MAX, // unassigned until finish lays out fixed slots
-            captured: false,
+            capture: None,
             lazy_cell: false,
             global: false,
             mirrors: Vec::new(),
@@ -2723,8 +2730,9 @@ impl<'p> Analyzer<'p> {
             if entry.global || entry.owner == func {
                 continue;
             }
-            if !entry.captured {
-                entry.captured = true;
+            if entry.capture.is_none() {
+                self.t.capture_count = self.t.capture_count.checked_add(1).expect("capture index fits u32");
+                entry.capture = std::num::NonZeroU32::new(self.t.capture_count);
                 self.t.funcs[entry.owner].captured_locals += 1;
             }
             let owner = entry.owner;
@@ -2768,7 +2776,7 @@ impl<'p> Analyzer<'p> {
         }
         for (start, head) in self.per_iter.drain(..) {
             let captured: Vec<BindingId> = head
-                .filter(|&binding| self.t.bindings[binding].captured)
+                .filter(|&binding| self.t.bindings[binding].capture.is_some())
                 .collect();
             if !captured.is_empty() {
                 self.t.per_iter.insert(start, captured);

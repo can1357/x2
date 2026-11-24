@@ -419,6 +419,7 @@ fn dump_bytecode(raw: &[u8], filename: &str, live: bool) -> Result<String, Synta
             )
         })?;
         ts::compile_module(source, filename, &ts::JsxOptions::default()).map_err(|error| {
+            let error = error.into_diagnostic();
             SyntaxError::new(
                 SyntaxErrorKind::Syntax,
                 error.message,

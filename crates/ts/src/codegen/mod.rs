@@ -35,7 +35,6 @@ use compiler::build::{Count, Emitter, Flags, Label, Reg, Registers, ScratchStack
 use compiler::opflags::{JsControlOp, MAKE_CELL_KEEP, MAKE_CELL_LAZY_EMPTY, RESUME_START};
 use compiler::{CellDesc, CellIdx, CellSource, CodeFlags, CodeUnit, Constant, Int, Intrinsic, Location, Sites};
 use frontend::ast::PyStr;
-use frontend::hash::FastMap;
 
 use crate::ast::{ClassMember, Expr, MethodKind, Param, Program, PropKey, Span, Stmt};
 use crate::scope::{self, BindKind, BindingId, FuncId, FuncKind, ScopeTable};
@@ -95,7 +94,9 @@ fn compile_with(
         lower_callable_source: program.lower_callable_source,
         commonjs,
         esm,
-        units: Vec::new(),
+        active: None,
+        cells: vec![(FuncId::MAX, CellIdx::new(0)); table.capture_count as usize],
+        outer_cells: Vec::new(),
         scratch: ScratchStack::default(),
         error: None,
         classes: Vec::new(),
@@ -131,7 +132,9 @@ pub(crate) fn compile_analyzed_lazy(
         lower_callable_source: program.lower_callable_source,
         commonjs,
         esm: !commonjs,
-        units: Vec::new(),
+        active: None,
+        cells: vec![(FuncId::MAX, CellIdx::new(0)); table.capture_count as usize],
+        outer_cells: Vec::new(),
         scratch: ScratchStack::default(),
         error: None,
         classes: Vec::new(),
@@ -175,7 +178,9 @@ pub(crate) fn compile_lazy_unit<'a>(
         lower_callable_source: false,
         commonjs: lazy.commonjs,
         esm: false,
-        units: Vec::new(),
+        active: None,
+        cells: vec![(FuncId::MAX, CellIdx::new(0)); table.capture_count as usize],
+        outer_cells: Vec::new(),
         scratch: ScratchStack::default(),
         error: None,
         classes: Vec::new(),
@@ -353,26 +358,24 @@ pub(crate) struct Unit<'a> {
     pub emit: Box<Emitter>,
     /// The register allocator.
     pub regs: Registers,
-    /// The cell index of every captured binding the unit can reach.
-    pub cells: FastMap<BindingId, CellIdx>,
     /// The structured-statement stack.
     pub blocks: Vec<Block<'a>>,
     /// The short-circuit labels of the enclosing optional chains, innermost last.
     pub chains: Vec<Label>,
     /// A derived constructor's class and parameters: its fields and parameter properties
     /// initialize right after `super(…)` returns.
-    pub ctor_class: Option<(ClassRef<'a>, &'a [Param<'a>])>,
+    pub ctor_class: Option<(ClassRef<'a>, &'a [Param<'a>], FuncId)>,
     /// The derived instance allocated by `new` and whether `super()` has already bound `this`.
     pub ctor_initial: Option<(Reg, Reg)>,
     /// The cells a derived constructor shares with the arrows that call `super(…)`: the
     /// raw receiver and whether `super()` has run (the scope's `super_state`). Set on the
-    /// constructor's unit; its arrows reach it through `shared_ctor_state`.
+    /// constructor's unit and inherited by its arrows.
     pub ctor_state: Option<(BindingId, BindingId)>,
     /// `co_qualname`.
     pub qualname: Box<str>,
 }
 
-/// The code generator: a stack of units being built.
+/// The code generator. Recursive child compilation saves the parent on the Rust stack.
 pub(crate) struct Cx<'a> {
     /// The scope analysis.
     pub t: &'a ScopeTable<'a>,
@@ -386,8 +389,15 @@ pub(crate) struct Cx<'a> {
     /// Whether the unit is an ES module, whose body starts with the module record's prologue
     /// ([`Cx::module_prologue`]); scripts and CommonJS modules have none.
     pub esm: bool,
-    /// The units being built, innermost last.
-    pub units: Vec<Unit<'a>>,
+    /// The active frame. All emission and register allocation address it directly,
+    /// independent of nesting depth. `None` only before/after the outermost unit.
+    active: Option<Unit<'a>>,
+    /// The active cell layout, indexed by the capture ID assigned in analysis.
+    /// A function tag rejects stale entries for locals of already finished units.
+    cells: Vec<(FuncId, CellIdx)>,
+    /// When entering a child only its free bindings can shadow a parent layout.
+    /// Saved in closure order and restored when the child finishes.
+    outer_cells: Vec<(FuncId, CellIdx)>,
     /// Emitter buffers of finished units.
     pub scratch: ScratchStack,
     /// The first error.
@@ -494,11 +504,11 @@ impl<'a> Cx<'a> {
     // ── access ─────────────────────────────────────────────────────────────────
 
     pub(crate) fn u(&mut self) -> &mut Unit<'a> {
-        self.units.last_mut().expect("a unit is being built")
+        self.active.as_mut().expect("a unit is being built")
     }
 
     pub(crate) fn unit(&self) -> &Unit<'a> {
-        self.units.last().expect("a unit is being built")
+        self.active.as_ref().expect("a unit is being built")
     }
 
     pub(crate) fn e(&mut self) -> &mut Emitter {
@@ -674,10 +684,10 @@ impl<'a> Cx<'a> {
         if entry.global {
             return Storage::Global;
         }
-        if !entry.captured && entry.owner == self.func() {
+        if entry.capture.is_none() && entry.owner == self.func() {
             return Storage::Slot(Reg::new(entry.slot));
         }
-        if let Some(&cell) = self.unit().cells.get(&binding) {
+        if let Some(cell) = self.cell_of(binding) {
             return Storage::Cell(cell);
         }
         let name = &entry.name;
@@ -690,7 +700,9 @@ impl<'a> Cx<'a> {
 
     /// The cell of a captured binding (owned or free) in the current unit.
     pub(crate) fn cell_of(&self, binding: BindingId) -> Option<CellIdx> {
-        self.unit().cells.get(&binding).copied()
+        let capture = self.t.bindings[binding].capture?;
+        let (func, cell) = self.cells[capture.get() as usize - 1];
+        (func == self.func()).then_some(cell)
     }
 
     fn bound_storage_slot(&mut self, binding: BindingId) -> Option<Reg> {
@@ -830,7 +842,7 @@ impl<'a> Cx<'a> {
     pub(crate) fn fresh_cells(&mut self, bindings: &[BindingId]) {
         for &binding in bindings {
             let entry = &self.t.bindings[binding];
-            if entry.captured && !entry.global && entry.owner == self.func() {
+            if entry.capture.is_some() && !entry.global && entry.owner == self.func() {
                 let slot = Reg::new(entry.slot);
                 let flags = if entry.lazy_cell { MAKE_CELL_LAZY_EMPTY } else { 0 };
                 self.e().ad(Op::MAKE_CELL, slot, Flags(flags));
@@ -861,7 +873,7 @@ impl<'a> Cx<'a> {
         if scope
             .parent
             .is_some_and(|parent| self.t.funcs[parent].kind != FuncKind::Module)
-            || (self.units.is_empty() && self.root_nested)
+            || (self.active.is_none() && self.root_nested)
         {
             flags |= CodeFlags::NESTED;
         }
@@ -913,7 +925,7 @@ impl<'a> Cx<'a> {
     }
 
     fn qualname(&self, name: &str) -> Box<str> {
-        let Some(parent) = self.units.last() else {
+        let Some(parent) = self.active.as_ref() else {
             return self.root_qualname.unwrap_or(name).into();
         };
         let separator = match self.t.funcs[parent.func].kind {
@@ -1145,22 +1157,21 @@ impl<'a> Cx<'a> {
         let mut bound = SlotSet::empty(nlocals);
         bound.insert_range(0, base + params);
         let stable = SlotSet::full(nlocals);
-        let mut emit = self.scratch.open(bound, stable, nlocals as usize);
+        let mut emit = self.scratch.open_allocated(bound, stable, nlocals as usize);
         let mut slot_names = Vec::with_capacity(nlocals as usize);
         if scope.kind == FuncKind::ClassBody {
             slot_names.push(emit.name(".locals"));
         } else if base == 1 {
             slot_names.push(emit.name(".generator"));
         }
-        let mut cells = FastMap::default();
         let cell_count = scope.captured_locals + scope.free.len();
-        cells.reserve(cell_count);
         emit.reserve_cells(cell_count);
+        let outer_top = self.outer_cells.len();
         for &binding in &scope.slots {
             let entry = &t.bindings[binding];
             let name = emit.name(&entry.name);
             slot_names.push(name);
-            if entry.captured {
+            if let Some(capture) = entry.capture {
                 let cell = emit.add_cell(CellDesc {
                     name,
                     source: if entry.lazy_cell {
@@ -1169,7 +1180,7 @@ impl<'a> Cx<'a> {
                         CellSource::Slot(entry.slot)
                     },
                 });
-                cells.insert(binding, cell);
+                self.cells[capture.get() as usize - 1] = (func, cell);
             }
         }
         for (index, &binding) in scope.free.iter().enumerate() {
@@ -1178,19 +1189,24 @@ impl<'a> Cx<'a> {
                 name,
                 source: CellSource::Closure(index as u32),
             });
-            cells.insert(binding, cell);
+            let capture = t.bindings[binding].capture.expect("free binding is captured");
+            self.outer_cells.push(std::mem::replace(&mut self.cells[capture.get() as usize - 1], (func, cell)));
         }
         let qualname = self.qualname(name);
-        self.units.push(Unit {
+        // Arrows inherit their nearest non-arrow constructor's lexical super state;
+        // all other scopes start their own. No child ever needs the parent frame itself.
+        let enclosing = self.active.as_ref().filter(|_| scope.kind == FuncKind::Arrow);
+        let ctor_class = enclosing.and_then(|parent| parent.ctor_class);
+        let ctor_state = enclosing.and_then(|parent| parent.ctor_state);
+        let parent = self.active.replace(Unit {
             func,
             emit,
             regs: Registers::new(nlocals),
-            cells,
             blocks: Vec::new(),
             chains: Vec::new(),
-            ctor_class: None,
+            ctor_class,
             ctor_initial: None,
-            ctor_state: None,
+            ctor_state,
             qualname,
         });
         self.prologue(func, first_line, matches!(body, Body::Module(_)));
@@ -1198,7 +1214,11 @@ impl<'a> Cx<'a> {
         if self.is_reachable() {
             self.epilogue(func);
         }
-        let unit = self.units.pop().expect("the unit pushed above");
+        let unit = std::mem::replace(&mut self.active, parent).expect("the active unit");
+        for (&binding, outer) in scope.free.iter().zip(self.outer_cells.drain(outer_top..)) {
+            let capture = t.bindings[binding].capture.expect("free binding is captured");
+            self.cells[capture.get() as usize - 1] = outer;
+        }
         let mut emit = unit.emit;
         emit.note_framesize(unit.regs.framesize());
         if let Some(limit) = emit.limit() {
@@ -1261,7 +1281,7 @@ impl<'a> Cx<'a> {
             .chain(&scope.rest)
             .chain(&scope.arguments);
         for &binding in keep {
-            if t.bindings[binding].captured {
+            if t.bindings[binding].capture.is_some() {
                 let slot = Reg::new(t.bindings[binding].slot);
                 self.e().ad(Op::MAKE_CELL, slot, Flags(MAKE_CELL_KEEP));
             }

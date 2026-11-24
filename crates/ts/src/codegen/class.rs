@@ -366,7 +366,7 @@ impl<'a> Cx<'a> {
         if class.super_class.is_none() {
             self.init_instance(class, params, func);
         } else if explicit.is_some() {
-            self.u().ctor_class = Some((class, params));
+            self.u().ctor_class = Some((class, params, func));
         } else if let Some(args) = self.t.funcs[func].rest {
             self.super_init_rest(args);
             self.init_instance(class, params, func);
@@ -733,12 +733,12 @@ impl<'a> Cx<'a> {
         if let Some((initial, called)) = state {
             // `super(…)` in the constructor itself: its receiver is one of its registers.
             self.super_call_items("__init__", &items, dst, span, Some(initial));
-            if let Some((_, shared)) = self.shared_ctor_state() {
+            if let Some((_, shared)) = self.unit().ctor_state {
                 // An arrow of this constructor may already have run `super(…)`.
                 self.load_binding_to(shared, called);
             }
             self.finish_super(initial, called, dst);
-        } else if let Some((initial, called)) = self.shared_ctor_state() {
+        } else if let Some((initial, called)) = self.unit().ctor_state {
             // `super(…)` in an arrow of the constructor: its frame reads the receiver and
             // the running flag from the cells the constructor shares with it.
             let receiver = self.load_binding(initial);
@@ -750,38 +750,10 @@ impl<'a> Cx<'a> {
         } else {
             self.super_call_items("__init__", &items, dst, span, None);
         }
-        if let Some((class, params, ctor)) = self.derived_ctor() {
+        if let Some((class, params, ctor)) = self.unit().ctor_class {
             self.init_instance(class, params, ctor);
         }
         self.e().set_location(location);
-    }
-
-    /// The derived constructor's shared `super(…)` cells, when the current unit is or is
-    /// enclosed by a constructor whose arrows call `super(…)` (see `Unit::ctor_state`).
-    fn shared_ctor_state(&self) -> Option<(BindingId, BindingId)> {
-        for unit in self.units.iter().rev() {
-            if let Some(state) = unit.ctor_state {
-                return Some(state);
-            }
-            if self.t.funcs[unit.func].kind != FuncKind::Arrow {
-                return None;
-            }
-        }
-        None
-    }
-
-    /// The derived constructor whose `super(…)` the current unit compiles: the unit
-    /// itself, or the constructor enclosing it through arrows.
-    fn derived_ctor(&self) -> Option<(ClassRef<'a>, &'a [Param<'a>], FuncId)> {
-        for unit in self.units.iter().rev() {
-            if let Some((class, params)) = unit.ctor_class {
-                return Some((class, params, unit.func));
-            }
-            if self.t.funcs[unit.func].kind != FuncKind::Arrow {
-                return None;
-            }
-        }
-        None
     }
 
     /// `super(...args)` of a synthesized derived constructor, `args` its rest parameter.
@@ -816,7 +788,7 @@ impl<'a> Cx<'a> {
         );
         self.store_binding(this, result);
         self.load_const(called, Constant::Bool(true));
-        if let Some((_, shared)) = self.shared_ctor_state() {
+        if let Some((_, shared)) = self.unit().ctor_state {
             // An arrow of the constructor reads whether `super()` has run from this cell.
             self.store_binding(shared, called);
         }
