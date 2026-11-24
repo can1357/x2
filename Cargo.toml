@@ -2,7 +2,7 @@
 resolver = "3"
 # Crates join the workspace when they are first integrated; directories under `crates/`
 # that are still being written are left out so the rest keeps building.
-members = ["crates/abi", "crates/browser", "crates/builtins", "crates/capi", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/icu", "crates/isa", "crates/jit", "crates/napi", "crates/objects", "crates/pal", "crates/regex", "crates/ts", "crates/unicode", "crates/vm", "crates/wasm", "xtask"]
+members = ["crates/abi", "crates/browser", "crates/builtins", "crates/capi", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/icu", "crates/isa", "crates/jit", "crates/napi", "crates/pybi", "crates/objects", "crates/pal", "crates/regex", "crates/ts", "crates/unicode", "crates/vm", "crates/wasm", "xtask"]
 
 # Members inherit every key here (`version.workspace = true`, …) and opt into
 # the lint policy below with `[lints] workspace = true`.
@@ -27,6 +27,7 @@ regex = { path = "crates/regex" }
 jit = { path = "crates/jit" }
 capi = { path = "crates/capi" }
 napi = { path = "crates/napi" }
+pybi = { path = "crates/pybi" }
 ts = { path = "crates/ts" }
 wasm = { path = "crates/wasm" }
 
@@ -36,6 +37,10 @@ memchr = "2.8"
 # ADR 0199: parse runtime package-cache configuration and compare npm package versions.
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 semver = "1"
+# ADR 0201: host-side parsing and expansion of native Rust bindings only.
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
 # Approved by ADR 0197, for the JS/TS parse tree only.
 bumpalo = { version = "3.20.3", features = ["collections"] }
 num-bigint = "0.5"

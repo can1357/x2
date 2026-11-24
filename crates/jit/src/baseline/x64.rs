@@ -4045,6 +4045,7 @@ impl Compiler<'_, '_> {
         self.asm.ld(RAX, RAX, NATIVE_DEF);
         self.asm.cmpi(RAX, core::ptr::from_ref(def).addr() as u64);
         self.asm.jcc(Cond::Ne, generic);
+        let python_ints = def.typed_window.is_some_and(|window| window.python_ints);
         let (mut gprs, mut fprs) = (usize::from(sig.thread), 0);
         for (index, &kind) in sig.args.iter().enumerate() {
             self.asm.ld(RAX, BASE, (first + index) as i64 * 8);
@@ -4071,24 +4072,28 @@ impl Compiler<'_, '_> {
                 }
                 _ => {
                     let (low, high) = int_range(kind).unwrap_or((i64::MIN, i64::MAX));
-                    let (int, have) = (self.asm.label(), self.asm.label());
                     self.asm.tag(R11, RAX);
                     self.asm.e(|e| e.alu_ri(Alu::Cmp, X, R11, INT_HI as i32));
-                    self.asm.jcc(Cond::E, int);
-                    self.asm.jcc(Cond::A, generic);
-                    // A float whose value is an integer: converted and back without change
-                    // (a NaN compares unordered; out of range converts to `i64::MIN`, which
-                    // converts back to -2^63 only from -2^63 itself).
-                    self.asm.e(|e| e.movq_xr(number, RAX));
-                    self.asm.e(|e| e.cvttsd2si_rr(X, RAX, number));
-                    self.asm.e(|e| e.cvtsi2sd_rr(X, back, RAX));
-                    self.asm.e(|e| e.ucomisd_rr(number, back));
-                    self.asm.jcc(Cond::P, generic);
-                    self.asm.jcc(Cond::Ne, generic);
-                    self.asm.jmp(have);
-                    self.asm.bind(int);
-                    self.asm.sext(RAX, RAX);
-                    self.asm.bind(have);
+                    if python_ints {
+                        self.asm.jcc(Cond::Ne, generic);
+                        self.asm.sext(RAX, RAX);
+                    } else {
+                        let (int, have) = (self.asm.label(), self.asm.label());
+                        self.asm.jcc(Cond::E, int);
+                        self.asm.jcc(Cond::A, generic);
+                        // Accept a float that round-trips exactly (NaN is unordered;
+                        // an out-of-range value converts to i64::MIN but won't round-trip).
+                        self.asm.e(|e| e.movq_xr(number, RAX));
+                        self.asm.e(|e| e.cvttsd2si_rr(X, RAX, number));
+                        self.asm.e(|e| e.cvtsi2sd_rr(X, back, RAX));
+                        self.asm.e(|e| e.ucomisd_rr(number, back));
+                        self.asm.jcc(Cond::P, generic);
+                        self.asm.jcc(Cond::Ne, generic);
+                        self.asm.jmp(have);
+                        self.asm.bind(int);
+                        self.asm.sext(RAX, RAX);
+                        self.asm.bind(have);
+                    }
                     if low != i64::MIN {
                         self.asm.cmpi(RAX, low as u64);
                         self.asm.jcc(Cond::L, generic);

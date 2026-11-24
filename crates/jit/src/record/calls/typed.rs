@@ -7,8 +7,8 @@
 //! entry receive without coercion ([`accepts`]). It then guards the callee's identity and its
 //! definition word (a library close may swap it), a method descriptor's receiver type, and
 //! each argument's kind and range, converts the arguments exactly (an int to a double, an
-//! integral float to an int), and emits the call of the definition's call-table row
-//! ([`helpers::typed::native`]). Anything else keeps the existing paths.
+//! integral float to an int only when the binding permits it), and emits the call of the
+//! definition's call-table row ([`helpers::typed::native`]). Anything else keeps the existing paths.
 //!
 //! The entry receives the call's positional window as the interpreter passes it to the boxed
 //! body's arguments: a method descriptor's receiver first, a builtin function's bound `self`
@@ -21,7 +21,7 @@ use compiler::CodeFlags;
 use objects::descr::{self, NativeEntry, NativeFunction};
 use objects::{MethodDef, NativeSig, SigArg, SigEffects, SigRet};
 
-use super::{Insn, RecResult, Recorder, as_float, guard_identity, runtime, value_ref};
+use super::{Abort, Insn, RecResult, Recorder, as_float, guard_identity, runtime, value_ref};
 use crate::helpers::typed::{self, int_range};
 use crate::helpers;
 use crate::ir::ops::{XLOAD_WIDTH, conv_mode};
@@ -64,10 +64,11 @@ pub(super) fn record(
     {
         return Ok(false);
     }
+    let python_ints = def.typed_window.is_some_and(|window| window.python_ints);
     if !args
         .clone()
         .zip(sig.args)
-        .all(|(slot, &kind)| accepts(rec.value(slot), kind))
+        .all(|(slot, &kind)| accepts(rec.value(slot), kind, python_ints))
     {
         return Ok(false);
     }
@@ -93,7 +94,7 @@ pub(super) fn record(
     }
     let mut refs = Vec::with_capacity(sig.args.len());
     for (slot, &kind) in args.zip(sig.args) {
-        refs.push(argument(rec, slot, kind)?);
+        refs.push(argument(rec, slot, kind, python_ints)?);
     }
     let result = helpers::call(rec, id, &refs)?;
     if sig.effects.contains(SigEffects::CALLBACKS) {
@@ -126,9 +127,9 @@ fn target(
 
 /// Whether `value` may be passed to a typed entry as `kind` without coercion
 /// (`objects::native_sig::SigArg`), as far as the trace converts it exactly: an integer kind
-/// takes an int, or a float whose value is an integer of the immediate range (`CONV flt→int`),
-/// inside the kind's range.
-fn accepts(value: Value, kind: SigArg) -> bool {
+/// takes an in-range int, or (unless the binding requires Python ints) an integral float
+/// representable by `CONV flt→int` and inside the kind's range.
+fn accepts(value: Value, kind: SigArg, python_ints: bool) -> bool {
     let number = value.is_int() || value.is_float();
     match kind {
         SigArg::Value => true,
@@ -140,7 +141,7 @@ fn accepts(value: Value, kind: SigArg) -> bool {
             };
             let integer = if value.is_int() {
                 Some(value.as_int())
-            } else if value.is_float() {
+            } else if !python_ints && value.is_float() {
                 let x = value.as_f64();
                 (x.fract() == 0.0 && x.abs() < IMMEDIATE_LIMIT).then_some(x as i64)
             } else {
@@ -153,7 +154,7 @@ fn accepts(value: Value, kind: SigArg) -> bool {
 
 /// The ref passed for slot `slot` as `kind` ([`accepts`] held at recording): guarded and
 /// converted exactly.
-fn argument(rec: &mut Recorder, slot: usize, kind: SigArg) -> RecResult<IrRef> {
+fn argument(rec: &mut Recorder, slot: usize, kind: SigArg, python_ints: bool) -> RecResult<IrRef> {
     match kind {
         SigArg::Value => value_ref(rec, slot),
         SigArg::Bool => {
@@ -177,7 +178,13 @@ fn argument(rec: &mut Recorder, slot: usize, kind: SigArg) -> RecResult<IrRef> {
         _ => {
             let (low, high) = int_range(kind).unwrap_or((i64::MIN, i64::MAX));
             let number = rec.get(slot)?;
-            let int = if rec.ty(number).base() == IrType::FLT {
+            let ty = rec.ty(number).base();
+            // `get` guards the observed tag on load/unbox. Don't pass an existing ref
+            // with a different representation to a binding that requires that exact tag.
+            if python_ints && ty != IrType::INT {
+                return Err(Abort("Python native integer argument is not an immediate int"));
+            }
+            let int = if ty == IrType::FLT {
                 rec.emit(
                     IrOp::CONV,
                     IrType::INT.guarded(),
@@ -209,6 +216,7 @@ mod tests {
 
     #[test]
     fn integer_kinds_take_integral_numbers_in_range() {
+        let accepts = |v, k| accepts(v, k, false);
         assert!(accepts(Value::from_f64(-0.0), SigArg::I32), "-0 is the integer 0");
         assert!(accepts(Value::from_f64(4_294_967_295.0), SigArg::U32));
         assert!(!accepts(Value::from_f64(4_294_967_296.0), SigArg::U32));
@@ -222,7 +230,22 @@ mod tests {
     }
 
     #[test]
+    fn python_integer_parameters_require_an_immediate_int() {
+        let int = |n| Value::int(n).expect("immediate");
+        for kind in [SigArg::I32, SigArg::U32] {
+            assert!(accepts(int(7), kind, true));
+            assert!(!accepts(Value::from_f64(7.0), kind, true));
+            assert!(!accepts(Value::from_bool(true), kind, true));
+        }
+        assert!(!accepts(int(-1), SigArg::U32, true));
+        assert!(accepts(Value::from_f64(7.0), SigArg::F64, true));
+        assert!(accepts(int(7), SigArg::F64, true));
+        assert!(accepts(Value::from_bool(true), SigArg::Bool, true));
+    }
+
+    #[test]
     fn floats_and_bools_take_their_kinds() {
+        let accepts = |v, k| accepts(v, k, false);
         assert!(accepts(Value::int(3).expect("immediate"), SigArg::F32));
         assert!(accepts(Value::from_f64(f64::NAN), SigArg::F64));
         assert!(accepts(Value::from_bool(false), SigArg::Bool));

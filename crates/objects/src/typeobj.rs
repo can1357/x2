@@ -568,6 +568,20 @@ pub type ForeignFn = fn(&mut Rt, &'static MethodDef, Value, &[Value], Value) -> 
 /// before any observable effect if the arguments require the interpreter.
 pub type TraceFn = fn(&mut Rt, Value, &[Value], Value) -> Option<PyResult<Value>>;
 
+/// An immediate-value implementation of a standalone native function. Unlike a [`TraceFn`]
+/// it needs neither a runtime nor a receiver: the interpreter may use it on a positional
+/// argument window without publishing the frame.
+#[derive(Clone, Copy, Debug)]
+pub struct TypedWindow {
+    /// Checks the full arity and primitive argument types before calling the stateless
+    /// kernel. A hit returns the same immediate value as the boxed body, with no allocation
+    /// or guest call; a decline has no effects, so the ordinary body can coerce or raise.
+    pub call: fn(&[Value]) -> Option<Value>,
+    /// Integer parameters require Python integers (not integral-valued floats). Compiled
+    /// tiers must respect this when guarding the associated [`crate::NativeSig`].
+    pub python_ints: bool,
+}
+
 /// Fused dict subscription, integer `+= 1` and assignment, selected from `__missing__`.
 #[derive(Clone, Copy, Debug)]
 pub struct DictIncrement {
@@ -663,6 +677,8 @@ pub struct MethodDef {
     /// A typed entry compiled code calls directly instead of this definition's boxed body
     /// (ADR 0184, [`crate::NativeSig`]).
     pub sig: Option<&'static crate::NativeSig>,
+    /// An immediate-only positional entry for a pure standalone native ([`TypedWindow`]).
+    pub typed_window: Option<&'static TypedWindow>,
     /// True for a JavaScript prototype method whose body takes the receiver (`this`) as its
     /// first argument: a JS method call (`obj.m()`) binds `obj` to it. On a class method it
     /// marks a JS static whose class is the call's `this` (`Uint8Array.from`), so JS reads it
@@ -728,6 +744,7 @@ impl MethodDef {
             trace_plan: None,
             probe: None,
             sig: None,
+            typed_window: None,
             js_receiver: false,
             data: 0,
             js_length: None,
@@ -822,6 +839,13 @@ impl MethodDef {
     /// Supplies the typed entry compiled code calls directly ([`MethodDef::sig`]).
     pub const fn with_sig(mut self, sig: &'static crate::NativeSig) -> Self {
         self.sig = Some(sig);
+        self
+    }
+
+    /// Offers an allocation-free interpreter entry ([`TypedWindow`]) for a definition
+    /// whose behavior does not depend on the receiver.
+    pub const fn with_typed_window(mut self, window: &'static TypedWindow) -> Self {
+        self.typed_window = Some(window);
         self
     }
 

@@ -12,6 +12,11 @@ use objects::dict::{self, Dict};
 use objects::{Gc, Name, intern};
 use vm::{Driver, Interpreter, VmConfig, VmThread, call, function};
 
+#[vm::binding::native(py, pure, validate)]
+fn checked_negate(x: i32) -> i32 {
+    x.wrapping_neg()
+}
+
 const SOURCE: &str = "\
 import _x2
 
@@ -27,6 +32,15 @@ def pure_calls(n):
             t += 1
         i += 1
     return t
+
+def validated_ints(n, last):
+    t = 0
+    for i in range(n):
+        try:
+            t += checked_negate(i if i + 1 < n else last)
+        except TypeError:
+            return t, 'rejected'
+    return t, 'accepted'
 
 def counter(n):
     base = _x2.sig_count()
@@ -96,6 +110,10 @@ impl Fixture {
         let key = vm.rt.name(Name::DunderName);
         let name = intern::intern_static(&mut vm.rt, "__typed_calls__").expect("name");
         dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
+        let key = intern::intern_static(&mut vm.rt, "checked_negate").expect("native name");
+        let negate = objects::descr::new_native_function(&mut vm.rt, &checked_negate::PY, Value::NONE)
+            .expect("native function");
+        dict::setitem(&mut vm.rt, namespace, key, negate).expect("native binding");
         let builtins = vm.builtins();
         let module = function::new(vm, code, globals, builtins).expect("module function");
         call::run_with_locals(vm, module, globals)
@@ -193,6 +211,27 @@ fn pure_natives_become_shared_typed_calls() {
             "{name} is a pure typed call: {calls:?}\n{}",
             dump::dump(&trace.ir)
         );
+    }
+}
+
+#[test]
+fn generated_integer_entry_stays_unboxed_and_rejects_integral_python_floats() {
+    let mut recorder = Fixture::start(Some(false));
+    let traces = recorder.record("validated_ints", &[int(1000), int(999)]);
+    assert!(traces.iter().any(|trace|
+        native_calls(&trace.ir).contains(&("checked_negate", IrOp::CALLN))
+    ), "expected a typed integer call, not a generic native step");
+
+    for engine in [None, Some(true)] {
+        let mut fixture = Fixture::start(engine);
+        for (last, label) in [(int(2), "accepted"), (Value::from_f64(2.0), "rejected")] {
+            let result = fixture.call("validated_ints", &[int(1000), last]);
+            let pair = Gc::<objects::tuple::Tuple>::exact(result).expect("result tuple");
+            let [total, outcome] = objects::tuple::as_slice(&pair) else { panic!("result pair") };
+            let adjustment = if label == "accepted" { 2 } else { 0 };
+            assert_eq!(total.as_int(), -(998 * 999 / 2) - adjustment);
+            assert_eq!(Gc::<objects::string::Str>::exact(*outcome).unwrap().to_string(), label);
+        }
     }
 }
 

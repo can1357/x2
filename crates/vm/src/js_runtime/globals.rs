@@ -718,7 +718,7 @@ pub(super) static MATH_FUNCTIONS: &[MethodDef] = &[
     function("log10", math_log10).with_sig(&LOG10).with_js_length(1),
     function("log1p", math_log1p).with_sig(&LOG1P).with_js_length(1),
     function("clz32", math_clz32).with_js_length(1),
-    function("imul", math_imul).with_js_length(2),
+    imul::JS,
     function("fround", math_fround).with_js_length(1),
     math_hypot::JS.with_js_length(2),
     function("sumPrecise", super::math_number::math_sum_precise).with_js_length(1),
@@ -874,10 +874,9 @@ pub(super) fn math_clz32(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
     let x = js_to_uint32(rt, arg(args, 0))?;
     Ok(int_value(i64::from(x.leading_zeros())))
 }
-pub(super) fn math_imul(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let a = super::js_to_int32(rt, arg(args, 0))?;
-    let b = super::js_to_int32(rt, arg(args, 1))?;
-    Ok(int_value(i64::from(a.wrapping_mul(b))))
+#[crate::binding::native(js, pure)]
+pub(super) fn imul(a: i32, b: i32) -> i32 {
+    a.wrapping_mul(b)
 }
 pub(super) fn math_fround(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let round: fn(f64) -> f64 = |x| f64::from(x as f32);

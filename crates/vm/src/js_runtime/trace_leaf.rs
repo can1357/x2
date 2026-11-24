@@ -274,7 +274,8 @@ impl JsLeaf {
             Floor => globals::math_floor(rt, Value::NONE, &args),
             Ceil => globals::math_ceil(rt, Value::NONE, &args),
             Abs => globals::math_abs(rt, Value::NONE, &args),
-            Imul => globals::math_imul(rt, Value::NONE, &args),
+            Imul => objects::descr::call_def(rt, &globals::imul::JS, Value::NONE, &args)
+                .expect("imul takes every JS call window"),
             Clz32 => globals::math_clz32(rt, Value::NONE, &args),
             Trunc => globals::math_trunc(rt, Value::NONE, &args),
             Fround => globals::math_fround(rt, Value::NONE, &args),

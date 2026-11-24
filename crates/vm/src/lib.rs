@@ -62,6 +62,10 @@
     reason = "explicit_tail_calls may still be flagged incomplete on the pinned nightly"
 )]
 
+// Attribute expansions use the same absolute path inside and outside this crate.
+extern crate self as vm;
+
+pub mod binding;
 pub mod call;
 pub mod callables;
 pub mod cell;

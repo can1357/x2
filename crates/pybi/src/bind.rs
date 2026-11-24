@@ -1,0 +1,391 @@
+//! Binds a Rust signature to a native call window: argument reads, conversions, the call.
+
+use proc_macro2::TokenStream;
+use quote::{format_ident, quote};
+use syn::ext::IdentExt;
+use syn::{
+    Error, FnArg, GenericArgument, Ident, LitStr, Pat, PathArguments, ReturnType, Signature, Type,
+};
+
+use crate::{Language, Policy};
+
+/// How a fixed positional parameter reaches the Rust function.
+#[derive(Clone, Copy)]
+enum Param {
+    /// An owned Rust value, converted or validated from the guest value.
+    Value,
+    /// `&T`: another native object's payload, borrowed in place.
+    Payload,
+}
+
+/// A parsed parameter list.
+pub struct Params {
+    fixed: Vec<(Param, String)>,
+    /// Starts with `&self`.
+    pub receiver: bool,
+    /// Takes `&mut Rt` before the positional parameters.
+    runtime: bool,
+    /// Ends with `&[Value]`: the name of that parameter.
+    rest: Option<String>,
+}
+
+/// What a generated entry calls.
+#[derive(Clone, Copy)]
+pub enum Target<'a> {
+    /// A free function, called from the definitions module beside it.
+    Function(&'a Ident),
+    /// `<ty>::name`, given the receiver's payload first when the parameters start with
+    /// `&self`.
+    Associated { ty: &'a Type, name: &'a Ident },
+}
+
+/// What becomes of the Rust return value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Returns {
+    /// Converted with `IntoReturn`.
+    Value,
+    /// `&Self`: the receiver itself, as chaining methods return it.
+    Receiver { fallible: bool },
+    /// `Self`: a new instance, of the receiver's class or of the class the call names.
+    Instance { fallible: bool },
+}
+
+fn named(ty: &Type, name: &str) -> bool {
+    matches!(ty, Type::Path(path) if path.qself.is_none()
+        && path.path.segments.last().is_some_and(|s| s.ident == name && s.arguments.is_empty()))
+}
+
+/// `T` of a `PyResult<T>`.
+fn fallible(ty: &Type) -> Option<&Type> {
+    let Type::Path(path) = ty else { return None };
+    let last = path
+        .path
+        .segments
+        .last()
+        .filter(|last| last.ident == "PyResult")?;
+    let PathArguments::AngleBracketed(arguments) = &last.arguments else {
+        return None;
+    };
+    match arguments.args.first() {
+        Some(GenericArgument::Type(inner)) if arguments.args.len() == 1 => Some(inner),
+        _ => None,
+    }
+}
+
+impl Returns {
+    /// Classifies `output` for a function of `this`'s impl block (`None`: a free function,
+    /// whose result is always converted).
+    pub fn parse(output: &ReturnType, this: Option<&Type>) -> Self {
+        let (ReturnType::Type(_, ty), Some(this)) = (output, this) else {
+            return Self::Value;
+        };
+        let (inner, fallible) = fallible(ty).map_or((&**ty, false), |inner| (inner, true));
+        let own =
+            |ty: &Type| named(ty, "Self") || quote!(#ty).to_string() == quote!(#this).to_string();
+        match inner {
+            Type::Reference(reference)
+                if reference.mutability.is_none() && own(&reference.elem) =>
+            {
+                Self::Receiver { fallible }
+            }
+            ty if own(ty) => Self::Instance { fallible },
+            _ => Self::Value,
+        }
+    }
+}
+
+impl Params {
+    /// Parses `sig`. `method` permits a leading `&self`.
+    pub fn parse(sig: &Signature, method: bool) -> syn::Result<Self> {
+        if sig.asyncness.is_some()
+            || sig.unsafety.is_some()
+            || sig.abi.is_some()
+            || !sig.generics.params.is_empty()
+            || sig.variadic.is_some()
+        {
+            return Err(Error::new_spanned(
+                sig,
+                "a native entry requires a safe, synchronous, non-generic Rust function",
+            ));
+        }
+        let mut params = Self {
+            fixed: Vec::new(),
+            receiver: false,
+            runtime: false,
+            rest: None,
+        };
+        let mut inputs = sig.inputs.iter().peekable();
+        if let Some(FnArg::Receiver(receiver)) = inputs.peek() {
+            if !method {
+                return Err(Error::new_spanned(
+                    receiver,
+                    "`self` needs a `#[native] impl` block",
+                ));
+            }
+            if receiver.reference.is_none()
+                || receiver.mutability.is_some()
+                || receiver.colon_token.is_some()
+            {
+                return Err(Error::new_spanned(
+                    receiver,
+                    "a native method takes `&self`: guest code can re-enter it, so state changes go through a `Cell` or a guest collection",
+                ));
+            }
+            params.receiver = true;
+            inputs.next();
+        }
+        let count = inputs.len();
+        for (index, input) in inputs.enumerate() {
+            let FnArg::Typed(arg) = input else {
+                return Err(Error::new_spanned(input, "`self` must come first"));
+            };
+            if let Some(attr) = arg.attrs.first() {
+                return Err(Error::new_spanned(
+                    attr,
+                    "attributes on native parameters are not supported",
+                ));
+            }
+            let name = match &*arg.pat {
+                Pat::Ident(pat) => pat.ident.unraw().to_string(),
+                _ => format!("arg{index}"),
+            };
+            let kind = match &*arg.ty {
+                Type::Reference(reference) if reference.mutability.is_some() => {
+                    if index != 0 || !named(&reference.elem, "Rt") {
+                        return Err(Error::new_spanned(
+                            reference,
+                            "the only `&mut` parameter is a leading `&mut Rt`",
+                        ));
+                    }
+                    params.runtime = true;
+                    continue;
+                }
+                Type::Reference(reference) => match &*reference.elem {
+                    Type::Slice(slice) if index + 1 == count && named(&slice.elem, "Value") => {
+                        params.rest = Some(name);
+                        continue;
+                    }
+                    Type::Slice(_) => {
+                        return Err(Error::new_spanned(
+                            reference,
+                            "the only slice parameter is a trailing `&[Value]`",
+                        ));
+                    }
+                    elem if named(elem, "str") => {
+                        return Err(Error::new_spanned(
+                            reference,
+                            "take `Gc<Str>`: the VM string is used in place, without a UTF-8 copy",
+                        ));
+                    }
+                    _ => Param::Payload,
+                },
+                _ => Param::Value,
+            };
+            params.fixed.push((kind, name));
+        }
+        if params.fixed.len() >= usize::from(u16::MAX) {
+            return Err(Error::new_spanned(
+                &sig.inputs,
+                "too many native parameters",
+            ));
+        }
+        Ok(params)
+    }
+
+    /// The number of fixed positional parameters.
+    pub const fn count(&self) -> u16 {
+        self.fixed.len() as u16
+    }
+
+    /// Whether a variadic `&[Value]` tail follows the fixed parameters.
+    pub const fn variadic(&self) -> bool {
+        self.rest.is_some()
+    }
+
+    /// The local of each fixed parameter in a generated entry.
+    pub fn args(&self) -> Vec<Ident> {
+        (0..self.fixed.len())
+            .map(|index| format_ident!("arg{index}"))
+            .collect()
+    }
+
+    /// CPython's text signature of these parameters after `first` (`$module`, `$self`,
+    /// `$type`): everything is positional-only.
+    pub fn signature(&self, first: Option<&str>) -> String {
+        let mut parts: Vec<String> = first.map(str::to_owned).into_iter().collect();
+        parts.extend(self.fixed.iter().map(|(_, name)| name.clone()));
+        if !parts.is_empty() {
+            parts.push("/".to_owned());
+        }
+        parts.extend(self.rest.iter().map(|rest| format!("*{rest}")));
+        format!("({})", parts.join(", "))
+    }
+
+    /// Statements binding `arg` from the guest value `read`.
+    fn bind(
+        kind: Param,
+        lang: Language,
+        policy: Policy,
+        arg: &Ident,
+        read: &TokenStream,
+    ) -> TokenStream {
+        let marker = lang.marker();
+        match (kind, policy) {
+            (Param::Value, Policy::Coerce) => {
+                quote!(let #arg = ::vm::binding::FromArg::<#marker>::from_arg(rt, #read)?;)
+            }
+            (Param::Value, Policy::Validate) => {
+                quote!(let #arg = ::vm::binding::ValidateArg::<#marker>::validate_arg(rt, #read)?;)
+            }
+            (Param::Payload, _) => {
+                let slot = format_ident!("{}_slot", arg);
+                quote! {
+                    let #slot: ::vm::binding::Value = #read;
+                    let #arg = ::vm::binding::class_arg::<#marker, _>(rt, &#slot)?;
+                }
+            }
+        }
+    }
+
+    /// The `NativeFn` that reads these parameters from `lang`'s call window, calls
+    /// `target` and encodes `returns`.
+    pub fn entry(
+        &self,
+        lang: Language,
+        target: Target<'_>,
+        policy: Policy,
+        returns: Returns,
+    ) -> TokenStream {
+        let marker = lang.marker();
+        let count = self.count();
+        let args = self.args();
+        let direct = match (lang, count, self.variadic()) {
+            (Language::Python, 0, false) => Some(quote!(NoArgs)),
+            (Language::Python, 1, false) => Some(quote!(OneArg)),
+            (Language::JavaScript, 0, false) => Some(quote!(JsNoArgs)),
+            (Language::JavaScript, 1, false) => Some(quote!(JsOneArg)),
+            (Language::JavaScript, 2, false) => Some(quote!(JsTwoArgs)),
+            _ => None,
+        };
+        let binds = self
+            .fixed
+            .iter()
+            .zip(&args)
+            .enumerate()
+            .map(|(index, (&(kind, _), arg))| {
+                let read = match (direct.is_some(), lang) {
+                    (true, _) => quote!(#arg),
+                    (false, Language::Python) => quote!(argv[#index]),
+                    (false, Language::JavaScript) => {
+                        quote!(argv.get(#index).copied().unwrap_or(::vm::binding::Value::UNDEFINED))
+                    }
+                };
+                Self::bind(kind, lang, policy, arg, &read)
+            });
+        let runtime = self.runtime.then(|| quote!(rt,));
+        let rest = self.variadic().then(|| {
+            let start = usize::from(count);
+            match lang {
+                _ if start == 0 => quote!(argv),
+                Language::Python => quote!(&argv[#start..]),
+                Language::JavaScript => quote!(argv.get(#start..).unwrap_or_default()),
+            }
+        });
+        let actual = quote!(#runtime #(#args,)* #rest);
+        let (payload, call) = match target {
+            Target::Function(name) => (None, quote!(super::#name(#actual))),
+            Target::Associated { ty, name } if self.receiver => (
+                Some(quote!(let payload = ::vm::binding::class_ref::<#ty>(rt, &this)?;)),
+                quote!(<#ty>::#name(payload, #actual)),
+            ),
+            Target::Associated { ty, name } => (None, quote!(<#ty>::#name(#actual))),
+        };
+        let (finish, class) = match (returns, target) {
+            (Returns::Receiver { fallible }, Target::Associated { ty, .. }) => {
+                let propagate = fallible.then(|| quote!(?));
+                (
+                    quote!({ let _: &#ty = result #propagate; ::core::result::Result::Ok(this) }),
+                    true,
+                )
+            }
+            (Returns::Instance { fallible }, Target::Associated { ty, .. }) => {
+                let propagate = fallible.then(|| quote!(?));
+                let class = if self.receiver {
+                    quote!(::vm::binding::class_of(rt, this))
+                } else {
+                    quote!(this)
+                };
+                (
+                    quote!({ let class = #class; ::vm::binding::class_alloc::<#ty>(rt, class, result #propagate) }),
+                    true,
+                )
+            }
+            _ => (
+                quote!(::vm::binding::IntoReturn::<#marker>::into_return(result, rt)),
+                false,
+            ),
+        };
+        let this = if self.receiver || class {
+            quote!(this)
+        } else {
+            quote!(_)
+        };
+        let body = quote! {{
+            #payload
+            #(#binds)*
+            let result = #call;
+            #finish
+        }};
+        if let Some(variant) = direct {
+            quote!(::vm::binding::NativeFn::#variant(|rt, #this, #(#args),*| #body))
+        } else {
+            let (min, max) = match lang {
+                Language::Python if self.variadic() => {
+                    (count, quote!(::vm::binding::NativeFn::VARARGS))
+                }
+                Language::Python => (count, quote!(#count)),
+                Language::JavaScript => (0, quote!(::vm::binding::NativeFn::VARARGS)),
+            };
+            quote!(::vm::binding::NativeFn::Positional { min: #min, max: #max, f: |rt, #this, argv| #body })
+        }
+    }
+
+    /// A `GetterFn` reading a property through `<ty>::name(&self)`.
+    pub fn getter(&self, lang: Language, ty: &Type, name: &Ident) -> TokenStream {
+        let marker = lang.marker();
+        let runtime = self.runtime.then(|| quote!(, rt));
+        quote! {
+            |rt, this| {
+                let payload = ::vm::binding::class_ref::<#ty>(rt, &this)?;
+                let result = <#ty>::#name(payload #runtime);
+                ::vm::binding::IntoReturn::<#marker>::into_return(result, rt)
+            }
+        }
+    }
+
+    /// A `SetterFn` writing `property` through `<ty>::name(&self, value)`. Deleting raises.
+    pub fn setter(
+        &self,
+        lang: Language,
+        ty: &Type,
+        name: &Ident,
+        policy: Policy,
+        property: &LitStr,
+    ) -> TokenStream {
+        let marker = lang.marker();
+        let runtime = self.runtime.then(|| quote!(rt,));
+        let value = format_ident!("value");
+        let bind = Self::bind(self.fixed[0].0, lang, policy, &value, &quote!(value));
+        quote! {
+            |rt, this, value| {
+                let ::core::option::Option::Some(value) = value else {
+                    return ::core::result::Result::Err(::vm::binding::undeletable(rt, #property));
+                };
+                let payload = ::vm::binding::class_ref::<#ty>(rt, &this)?;
+                #bind
+                let result = <#ty>::#name(payload, #runtime value);
+                ::vm::binding::IntoReturn::<#marker>::into_return(result, rt).map(|_| ())
+            }
+        }
+    }
+}

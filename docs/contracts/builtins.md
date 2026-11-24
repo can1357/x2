@@ -10,6 +10,58 @@ Supporting research: `reports/06-calls-control.md` §3–4; `reports/03-tables-d
 - Dunder dispatch goes through per-type slot tables filled at class creation and refreshed on type mutation.
 - Pure-Python stdlib modules are loaded from the pinned CPython 3.14 `Lib/` directory unchanged. Their C accelerators are reimplemented natively in `crates/builtins` as needed.
 
+## Declaring Rust natives: `#[native]` (ADR 0201)
+
+`vm::binding::native` exposes a Rust function, or a struct with its impl block, to Python,
+JavaScript or both. The reference with every parameter type is the module documentation of
+`crates/vm/src/binding.rs`; the macro is `crates/pybi`. `vm::native::predicates`
+(`math.isfinite`/`isFinite`, `math.isnan`/`isNaN`), `Math.imul` and `Math.hypot` use it, and
+`crates/builtins/tests/native_class.rs` drives an `EventEmitter` class from both languages.
+
+```rust
+#[native(py = "isfinite", js = "isFinite", pure)]
+pub fn is_finite(x: f64) -> bool { x.is_finite() }
+
+#[native(module = "events")]
+pub struct EventEmitter { listeners: Value, max_listeners: Cell<u32> }
+
+#[native]
+impl EventEmitter {
+    #[constructor]
+    fn new(rt: &mut Rt) -> PyResult<Self> { .. }
+    fn on(&self, rt: &mut Rt, event: Gc<Str>, listener: Value) -> PyResult<&Self> { .. }
+    fn emit(&self, rt: &mut Rt, event: Gc<Str>, args: &[Value]) -> PyResult<bool> { .. }
+    #[getter]
+    fn max_listeners(&self) -> u32 { .. }
+}
+```
+
+- **Registration is explicit.** A function yields `name::PY` and `name::JS` (`MethodDef`s for
+  the language's existing table); a class yields `Type::PY` and `Type::JS`, whose
+  `install(vm)` creates the class once per interpreter and returns it. Nothing is installed
+  as a global, and neither language's namespace gains the other's names.
+- **Languages and names.** Both languages unless the attribute names `py` or `js`. Python
+  sees the Rust name, JavaScript its camelCase form; `py = "..."`/`js = "..."` rename.
+- **Each export keeps its language's rules.** Python: exact positional arity, no keywords,
+  `__index__`/float protocol/truth test, a generated `__text_signature__` and the doc comment
+  as `__doc__`. JavaScript: missing arguments are `undefined`, extras ignored, `ToNumber`/
+  `ToInt32`/`ToString`/`ToBoolean`, `length` is the fixed parameter count. `validate` checks
+  instead of converting and runs no guest code. Use the Clinic binder for Python signatures
+  with keywords or defaults.
+- **No copies.** `Value` passes unchanged, `Gc<Str>` is the VM string, a trailing `&[Value]`
+  is a slice of the caller's argument slots, `&T` and `&self` borrow the payload in place.
+- **`pure`** (functions of `f64`/`bool`/`i32`/`u32`): one unboxed machine entry shared by both
+  languages. Quickened `CALL_NATIVE`/`CALL_METHOD_NATIVE` and the JIT tiers pass immediates to
+  it and box nothing; any other argument takes the ordinary entry. The body must be
+  deterministic and must not read mutable state, write, raise, panic or call back. A Python
+  integer parameter never accepts a float on the typed path.
+- **Classes.** The struct's fields are its GC trace (`Value`, `Gc<T>`, scalars, `Cell` of a
+  scalar, `Option`s and arrays of those); a destructor or another field type needs a
+  hand-written `NativeObject` and `ClassInfo`. Methods take `&self`: guest code re-enters
+  them. Guest values that change live in a guest collection the payload points to, because
+  a method cannot run the instance's write barrier. The Python class and the JavaScript class
+  of one type are distinct classes over the same payload type. Neither can be subclassed.
+
 ## `_x2`: x2-native introspection (ADR 0031)
 
 `crates/builtins/src/stdlib/x2_introspect.rs`, registered as `_x2`:

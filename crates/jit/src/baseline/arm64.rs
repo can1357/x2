@@ -4130,6 +4130,7 @@ impl Compiler<'_, '_> {
         self.asm.imm(X16, core::ptr::from_ref(def).addr() as u64);
         self.asm.put(a::cmp(X, X12, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Ne, generic);
+        let python_ints = def.typed_window.is_some_and(|window| window.python_ints);
         let (mut gprs, mut fprs) = (u8::from(sig.thread), 0_u8);
         for (index, &kind) in sig.args.iter().enumerate() {
             self.asm.ldr(X9, BASE, (first + index) as i64 * 8);
@@ -4159,26 +4160,31 @@ impl Compiler<'_, '_> {
                 }
                 _ => {
                     let (low, high) = int_range(kind).unwrap_or((i64::MIN, i64::MAX));
-                    let (int, have) = (self.asm.label(), self.asm.label());
                     self.asm.put(a::shift_imm(Shift::Lsr, X, X10, X9, 47));
                     self.asm.imm(X16, INT_HI);
                     self.asm.put(a::cmp(X, X10, X16, Shift::Lsl, 0));
-                    self.asm.b_cond(Cond::Eq, int);
-                    self.asm.b_cond(Cond::Hi, generic);
-                    // A float whose value is an integer: converted and back without change
-                    // (a NaN compares unordered), not saturated at `i64::MAX`.
-                    self.asm.put(a::fmov_from_gpr(D16, X9));
-                    self.asm.put(a::fp_to_int(FpInt::Fcvtzs, X, X12, D16));
-                    self.asm.put(a::int_to_fp(true, X, D17, X12, 0));
-                    self.asm.put(Ok(a::fcmp(false, D16, Some(D17))));
-                    self.asm.b_cond(Cond::Ne, generic);
-                    self.asm.imm(X16, i64::MAX as u64);
-                    self.asm.put(a::cmp(X, X12, X16, Shift::Lsl, 0));
-                    self.asm.b_cond(Cond::Eq, generic);
-                    self.asm.b(Target::Label(have));
-                    self.asm.bind(int);
-                    self.asm.sext(X12, X9);
-                    self.asm.bind(have);
+                    if python_ints {
+                        self.asm.b_cond(Cond::Ne, generic);
+                        self.asm.sext(X12, X9);
+                    } else {
+                        let (int, have) = (self.asm.label(), self.asm.label());
+                        self.asm.b_cond(Cond::Eq, int);
+                        self.asm.b_cond(Cond::Hi, generic);
+                        // Accept a float that round-trips exactly, excluding NaN and
+                        // saturation at i64::MAX.
+                        self.asm.put(a::fmov_from_gpr(D16, X9));
+                        self.asm.put(a::fp_to_int(FpInt::Fcvtzs, X, X12, D16));
+                        self.asm.put(a::int_to_fp(true, X, D17, X12, 0));
+                        self.asm.put(Ok(a::fcmp(false, D16, Some(D17))));
+                        self.asm.b_cond(Cond::Ne, generic);
+                        self.asm.imm(X16, i64::MAX as u64);
+                        self.asm.put(a::cmp(X, X12, X16, Shift::Lsl, 0));
+                        self.asm.b_cond(Cond::Eq, generic);
+                        self.asm.b(Target::Label(have));
+                        self.asm.bind(int);
+                        self.asm.sext(X12, X9);
+                        self.asm.bind(have);
+                    }
                     if low != i64::MIN {
                         self.asm.imm(X16, low as u64);
                         self.asm.put(a::cmp(X, X12, X16, Shift::Lsl, 0));

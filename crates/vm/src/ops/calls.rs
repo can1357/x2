@@ -434,6 +434,31 @@ const METHOD_TWO_ARGS: u8 = 4;
 const METHOD_POSITIONAL: u8 = 5;
 const METHOD_KEYWORDS: u8 = 6;
 
+// Both native forms reserve this ABI byte for the interpreter's stateless argument window.
+// Leave `aux` as NATIVE_FUNCTION / AUX_NO_SELF: compiled tiers use those plans for NativeSig.
+const NATIVE_TYPED_WINDOW: u8 = 7;
+
+/// A standalone builtin has no defining type and no bound receiver beyond a module.
+/// The marker is a hint, not a cached entry: `set_native_def` can replace the definition.
+fn typed_window_plan(
+    form: Op,
+    aux: u32,
+    callee: Value,
+    def: &MethodDef,
+    bound: Value,
+) -> Option<Plan> {
+    if def.typed_window.is_none()
+        || def.js_receiver
+        || (!bound.is_none() && Gc::<crate::module::Module>::downcast(bound).is_none())
+        || Gc::<NativeFunction>::downcast(callee)?.owner().is_some()
+    {
+        return None;
+    }
+    let mut plan = Plan::new(form, 1, aux, callee);
+    plan.perm[0] = NATIVE_TYPED_WINDOW;
+    Some(plan)
+}
+
 fn native_method_plan(
     version: u32,
     aux: u32,
@@ -628,6 +653,9 @@ fn variant(plan: &Plan) -> &'static str {
                 "exact"
             }
         }
+        Op::CALL_NATIVE | Op::CALL_METHOD_NATIVE if plan.perm[0] == NATIVE_TYPED_WINDOW => {
+            "typed_window"
+        }
         Op::CALL_NATIVE => match plan.aux {
             NATIVE_FUNCTION => "function",
             NATIVE_CLASS => "class",
@@ -710,9 +738,14 @@ fn plan_call(
         Window::Plain => plan_plain(rt, callee, nargs),
         Window::NoSelf => match descr::native_entry(callee) {
             // A builtin function reached through a module or class attribute (`math.sin(x)`):
-            // the entry is fixed for the callable, so its identity is the whole guard.
+            // a typed window reads the live definition; it must not cache a boxed body.
             Some(NativeEntry::Bound { def, bound }) if long_lived_receiver(bound) => {
-                Some(native_method_plan(1, window as u32, callee, def, bound, nargs))
+                Some(
+                    typed_window_plan(Op::CALL_METHOD_NATIVE, AUX_NO_SELF, callee, def, bound)
+                        .unwrap_or_else(|| {
+                            native_method_plan(1, AUX_NO_SELF, callee, def, bound, nargs)
+                        }),
+                )
             }
             _ => None,
         },
@@ -794,18 +827,24 @@ fn plan_plain(rt: &Rt, callee: Value, nargs: usize) -> Option<Plan> {
         // `len(x)` / `ord(c)`: the fast variant may answer them inline.
         let kind = match descr::native_entry(callee) {
             Some(NativeEntry::Bound { bound, .. }) if !long_lived_receiver(bound) => return None,
-            Some(NativeEntry::Bound { def, .. }) => match (def.intrinsic, nargs) {
-                (Some(Intrinsic::Len), 1) => NATIVE_LEN,
-                (Some(Intrinsic::Ord), 1) => NATIVE_ORD,
-                (Some(Intrinsic::Next), 1) => NATIVE_NEXT,
-                (Some(Intrinsic::IsInstance), 2) => NATIVE_ISINSTANCE,
-                (Some(Intrinsic::JsControl), 2 | 3) => NATIVE_JS_CONTROL,
-                _ => NATIVE_FUNCTION,
-            },
+            Some(NativeEntry::Bound { def, bound }) => {
+                if let Some(plan) =
+                    typed_window_plan(Op::CALL_NATIVE, NATIVE_FUNCTION, callee, def, bound)
+                {
+                    return Some(plan);
+                }
+                match (def.intrinsic, nargs) {
+                    (Some(Intrinsic::Len), 1) => NATIVE_LEN,
+                    (Some(Intrinsic::Ord), 1) => NATIVE_ORD,
+                    (Some(Intrinsic::Next), 1) => NATIVE_NEXT,
+                    (Some(Intrinsic::IsInstance), 2) => NATIVE_ISINSTANCE,
+                    (Some(Intrinsic::JsControl), 2 | 3) => NATIVE_JS_CONTROL,
+                    _ => NATIVE_FUNCTION,
+                }
+            }
             _ => NATIVE_FUNCTION,
         };
-        // Native metadata are immutable. A nonzero validity word lets stress mode
-        // poison this guard in the same way it poisons function versions.
+        // The nonzero validity word lets stress mode poison the native identity guard.
         return Some(Plan::new(Op::CALL_NATIVE, 1, kind, callee));
     }
     if nargs == 0
@@ -1439,9 +1478,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         // SAFETY: the X word was fetched and this call site is live.
         return unsafe { js_new_cached(st, o, site, callee, cache) };
     }
-    // `len(x)` / `ord(c)` on an exact builtin argument: the leaf hit. Every other hit calls
-    // out (a native body or a class's construction), so the fast variant bails here rather
-    // than testing the guards twice (D8).
+    // `len(x)` / `ord(c)` on an exact builtin argument: answer in the fast variant.
     if (cache.aux == NATIVE_LEN || cache.aux == NATIVE_ORD)
         && callee == cache.cached
         && cache.version != quicken::POISON
@@ -1524,6 +1561,13 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     } else {
         false
     };
+    if cache.perm[0] == NATIVE_TYPED_WINDOW
+        && callee == cache.cached
+        && cache.version != quicken::POISON
+    {
+        // SAFETY: callee identity and the validity word pin the sampled plain window.
+        return unsafe { call_typed_window(st, o, callee, Op::CALL_NATIVE) };
+    }
     generic!(st, o);
     if stepped {
         // A running or finished generator, another receiver, or tracing: the generic call
@@ -1599,6 +1643,44 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         }
     }
     call_miss!(st, o, site, miss_call)
+}
+
+/// Attempts a pure native entry without publishing the frame or copying the registers.
+/// On a decline, use the *current* boxed definition so its language-specific coercions,
+/// arity handling and exceptions remain authoritative.
+///
+/// # Safety
+/// X was fetched. `form` is the guarded plain or `NO_SELF` native call at this site.
+#[inline(always)]
+unsafe fn call_typed_window(st: &mut St, o: impl Operands, callee: Value, form: Op) -> Ctl {
+    let method = form == Op::CALL_METHOD_NATIVE;
+    let first = o.b() + usize::from(method);
+    // `set_native_def` can replace a definition without changing callee identity. Read the
+    // current entry rather than caching either its kernel or its boxed fallback.
+    // SAFETY: the handler owns the running thread and the verified positional window.
+    if !unsafe { VmThread::from_thread_ref(st.th) }.tracing_active()
+        && let Some(NativeEntry::Bound { def, .. }) = descr::native_entry(callee)
+        && !def.js_receiver
+        && let Some(window) = def.typed_window
+        // SAFETY: a plain window starts at B, a NO_SELF window at B+1; both contain C values.
+        && let Some(value) =
+            (window.call)(unsafe { slice::from_raw_parts(st.base.add(first), o.c()) })
+    {
+        quicken::plans::taken(form, "typed_window");
+        // SAFETY: A is a verified register, written only after the window is consumed.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
+    }
+
+    generic!(st, o);
+    // SAFETY: the unchanged window still holds all boxed arguments and the current callee.
+    unsafe {
+        if method {
+            call::call_method_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE)
+        } else {
+            call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE)
+        }
+    }
 }
 
 /// The quickened `JsNew` path. A changed class or function version misses before using a weak
@@ -1817,7 +1899,12 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     if callee == cache.cached {
         let no_self = receiver.is_no_self();
         let fits = if aux == AUX_NO_SELF {
-            no_self && cache.version != quicken::POISON
+            let fits = no_self && cache.version != quicken::POISON;
+            if fits && cache.perm[0] == NATIVE_TYPED_WINDOW {
+                // SAFETY: the callee, validity word and empty receiver slot all matched.
+                return unsafe { call_typed_window(st, o, callee, Op::CALL_METHOD_NATIVE) };
+            }
+            fits
         } else if no_self {
             false
         } else {

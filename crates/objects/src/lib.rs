@@ -155,6 +155,6 @@ pub use runtime::{
 pub use typeobj::{
     ArgTypeName, BufferOps, ForeignDocFn, ForeignFn, ForeignGetterFn, ForeignSetterFn, GetterFn,
     InstanceLayout, Intrinsic, IterNextFn, IterNextIntoFn, MethodDef, MethodKind, NativeFn,
-    SetterFn, Type, TypeFlags, TypeName,
+    SetterFn, Type, TypeFlags, TypeName, TypedWindow,
 };
 pub use warnings::WarningHook;
