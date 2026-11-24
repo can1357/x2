@@ -127,7 +127,7 @@ pub use ops_helpers::{
 
 pub use bigint::js_bigint_compare;
 pub use class_prototype::{
-    cached_instance_target, class_method_wrapper, data_prototype, ordinary_instance, reflected_instance_storage, super_method,
+    ClassStatic, cached_instance_target, class_static, data_prototype, ordinary_instance, reflected_instance_storage, super_method,
 };
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors};
 pub use properties::{is_accessor, own_string_storage, plain_writable, raw_readable, small_string_keys};
@@ -325,6 +325,7 @@ pub(crate) fn install_language(vm: &mut VmThread) -> PyResult<()> {
         (Intrinsic::JsDirectEval, &dynamic_source::DIRECT_EVAL),
         (Intrinsic::JsPrivate, &private::PRIVATE),
         (Intrinsic::JsSetGlobal, &JS_SET_GLOBAL),
+        (Intrinsic::JsRegExpLiteral, &regexp::LITERAL),
     ] {
         let value = descr::new_native_function(&mut vm.rt, def, Value::NONE)?;
         vm.set_intrinsic(id, value);

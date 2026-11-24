@@ -375,11 +375,12 @@ impl<'a> Cx<'a> {
             Expr::Str(value, _) => self.load_const(dst, Constant::Str(value.to_py_string())),
             Expr::BigInt(text, _) => self.load_const(dst, bigint_constant(text)),
             Expr::Regex { pattern, flags, .. } => {
-                let args = self.regs().reserve(2);
-                self.load_str(args, pattern);
-                self.load_str(args.offset(1), flags);
-                self.call_with(Callee::Global("RegExp"), &[args, args.offset(1)], dst);
-                self.regs().release_to(args);
+                let source = self.str_const(pattern);
+                let flags = self.str_const(flags);
+                let site = self.alloc();
+                self.load_const(site, Constant::Tuple(Box::new([source, flags])));
+                self.call_with(Callee::Intrinsic(Intrinsic::JsRegExpLiteral), &[site], dst);
+                self.free_reg(site);
             }
             Expr::Ident(name, span) => {
                 if !self.t.module_constants.is_empty() && let Some(value) = self.constant_of(expr) {

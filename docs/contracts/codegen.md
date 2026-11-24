@@ -625,6 +625,7 @@ in tracebacks of correct programs.
 | `SetTypeParamDefault` | `f(type_param, evaluate_default)` → sets the lazy `__default__`, returns `type_param` |
 | `SubscriptGeneric` | `f(type_params)` → `typing.Generic[*type_params]` |
 | `TypeAlias` | `f(name, type_params_or_None, evaluate_value)` → `typing.TypeAliasType` with a lazy `__value__` |
+| `JsRegExpLiteral` | `f((source, flags))` → a fresh RegExp with `lastIndex = 0`; the immutable pool tuple keys the realm’s weak cache of compiled payloads. Never reads the `RegExp` binding. |
 
 ### 1.10 Where this contract resolves or changes the abi table
 

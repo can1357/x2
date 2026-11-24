@@ -2076,6 +2076,7 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some((name, text)) = attr_name(rec, insn) else {
         return generic::callg(rec, insn);
     };
+    if access::js_class_static(rec, insn, text, false)? { return Ok(()); }
     let key = Operand::name(name);
     if let Some(value) = named_property(rec, insn.b, key, text)? {
         rec.set(insn.a, value);
@@ -2254,9 +2255,7 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if typed::load_method(rec, insn, object, name)? {
         return Ok(());
     }
-    if let Some(wrapper) = js_runtime::class_method_wrapper(access::runtime(rec), object, text)
-        && access::js_class_method(rec, insn, wrapper)?
-    {
+    if access::js_class_static(rec, insn, text, true)? {
         return Ok(());
     }
     let key = Operand::name(name);

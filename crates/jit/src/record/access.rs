@@ -1397,36 +1397,44 @@ fn guard_class_version(
     Ok(expected)
 }
 
-/// Loads an own JS constructor method behind the class member proof supplied by the VM.
-/// The wrapper's callable and its `this` convention can change independently of the class.
-pub(super) fn js_class_method(rec: &mut Recorder, insn: &Insn, wrapper: Value) -> RecResult<bool> {
+/// Reads an own JS constructor data property behind the class-version proof from the VM.
+/// Wrapped callables are reloaded, and the method form also guards the `this` convention.
+pub(super) fn js_class_static(rec: &mut Recorder, insn: &Insn, name: Gc<Str>, method: bool) -> RecResult<bool> {
+    use vm::js_runtime::ClassStatic;
     let rt = runtime(rec);
     let object = rec.value(insn.b);
-    let Some(class) = Gc::<Type>::downcast(object) else {
+    let Some(member) = vm::js_runtime::class_static(rt, object, name) else {
         return Ok(false);
     };
-    let field = objects::descr::WRAPPED_CALLABLE_FIELD;
-    let Some(capacity) = instance_fields(rt, wrapper, field) else {
-        return Ok(false);
-    };
-    let callable = instance::field(rt, wrapper, field);
-    let Some(receiver) = heap_ref(rec, insn.b)? else {
-        return Ok(false);
-    };
-
+    let class = Gc::<Type>::downcast(object).expect("constructor static");
+    let Some(receiver) = heap_ref(rec, insn.b)? else { return Ok(false); };
     let class = guard_class_version(rec, receiver, object, class.version.get())?;
     guard_type_is(rec, class, rt.ty(BuiltinType::Type))?;
-    let wrapper = rec.kobj(wrapper)?;
-    let at = field_ref(rec, wrapper, capacity, field)?;
-    let held = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
-    let callee = super::js::guard_method_callee(rec, held, callable)?;
-    let second = if vm::js_runtime::binds_receiver(callable) {
-        class
-    } else {
-        kval(rec, Value::NO_SELF)?
+    let (observed, value) = match member {
+        ClassStatic::Value(value) => (value, rec.constant(value)?),
+        ClassStatic::Wrapper(wrapper) => {
+            let field = objects::descr::WRAPPED_CALLABLE_FIELD;
+            let capacity = instance_fields(rt, wrapper, field).ok_or(Abort("invalid static wrapper"))?;
+            let observed = instance::field(rt, wrapper, field);
+            let wrapper = rec.kobj(wrapper)?;
+            let at = field_ref(rec, wrapper, capacity, field)?;
+            let held = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+            if !method {
+                let unbound = rec.kval(Value::UNBOUND)?;
+                rec.guard(IrOp::NE, held, unbound)?;
+            }
+            (observed, held)
+        }
     };
-    rec.set(insn.a, callee);
-    rec.set(insn.a + 2, second);
+    let value = if method {
+        let callee = super::js::guard_method_callee(rec, value, observed)?;
+        let this = if vm::js_runtime::binds_receiver(observed) { class } else { rec.kval(Value::NO_SELF)? };
+        rec.set(insn.a + 2, this);
+        callee
+    } else {
+        value
+    };
+    rec.set(insn.a, value);
     Ok(true)
 }
 

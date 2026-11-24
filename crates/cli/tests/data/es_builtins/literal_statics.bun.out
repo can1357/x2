@@ -1,0 +1,11 @@
+fresh 400 2 0
+original 1000 true
+replaced 1200 4
+accessor 2000 5 800
+deleted true
+restored 1000 true
+wrapper 40
+wrapper replaced 80
+class receiver 100 true
+trim ABC 1 1
+units 56832 abx b

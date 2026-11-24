@@ -1765,6 +1765,18 @@ uses a fresh `NEWLIST` of guarded template keys in JS order; dense arrays guard 
 header and length. A native method invoked via `Function.prototype.call` can use its
 intrinsic or typed entry after guarding both definitions and the receiver convention.
 Callable expandos and replaced methods keep the ordinary lookup path.
+
+Constructor static data reads guard the class identity and version; a staticmethod or
+classmethod wrapper reloads its callable field. Method loads additionally guard the
+callee and its `this` convention. JS RegExp literals use an allocating typed entry with
+a constant recipe, not a constructor call. String trim, case conversion, indexing, slice
+and `padStart` have boxed typed entries for their common arities; they declare callbacks
+because borrowed receivers and arguments may run JS coercions.
+A native definition’s specialized intrinsic or guarded JS leaf takes precedence over its
+typed entry: e.g. a primitive string split can fuse with the following join, while a
+RegExp separator falls through to the typed callback-capable split. Bytecode-window
+fusions require the original direct call, not an inner target of `Function.prototype.call`.
+
 A dynamic key hitting a data property of a prototype with unrelated accessors (such as
 `Object.prototype.__proto__`) guards the key's contents and that prototype's descriptor
 version. Reads still load the live value; misses continue to use dynamic presence guards.

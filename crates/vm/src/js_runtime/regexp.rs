@@ -543,6 +543,56 @@ fn stream_push(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
+/// A recipe belongs to its code's constant pool. Weak identity keys avoid both re-hashing
+/// source text on every evaluation and keeping a discarded code object's recipes alive.
+static LITERAL_SITES: StateKey = StateKey::new("js.RegExp.literalSites");
+
+pub(super) static LITERAL: MethodDef = super::native_entry::positional("js_regexp_literal", 1, regexp_literal)
+    .with_sig(&LITERAL_SIG);
+super::native_entry::value_entry!(literal_entry, regexp_literal, site);
+static LITERAL_SIG: NativeSig = super::native_entry::value_sig(literal_entry as *const (), super::native_entry::V1);
+
+fn regexp_literal(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let site = arg(args, 0);
+    let recipe = Gc::<objects::tuple::Tuple>::exact(site)
+        .filter(|&tuple| objects::tuple::len(tuple) == 2)
+        .ok_or_else(|| type_error(rt, "expected a RegExp literal recipe"))?;
+    let source = objects::tuple::item(recipe, 0);
+    let flags = objects::tuple::item(recipe, 1);
+    let mut sites = super::state_rt(rt, &LITERAL_SITES);
+    if sites.is_unbound() {
+        sites = super::weak_collections::new_map(rt)?;
+        super::vm_of(rt).set_state(&LITERAL_SITES, sites);
+    }
+    let compiled = match super::weak_collections::get(rt, sites, site)? {
+        Some(compiled) => compiled,
+        None => {
+            if !source.is_str() || !flags.is_str() {
+                return Err(type_error(rt, "expected string RegExp literal source and flags"));
+            }
+            let compiled = shared_compiled(rt, source, flags)?;
+            super::weak_collections::put(rt, sites, site, compiled)?;
+            compiled
+        }
+    };
+    let ty = regexp_type(rt)?;
+    let result = instance::new(rt, ty)?;
+    instance::set_field(rt, result, SOURCE, source);
+    instance::set_field(rt, result, FLAGS, flags);
+    instance::set_field(rt, result, PROGRAM, compiled);
+    instance::set_field(rt, result, LAST_INDEX, int_value(0));
+    Ok(result)
+}
+
+fn shared_compiled(rt: &mut Rt, source: Value, flags: Value) -> PyResult<Value> {
+    if let Some(compiled) = cached_compiled(rt, source, flags)? {
+        return Ok(compiled);
+    }
+    let compiled = compile_payload(rt, source, flags)?;
+    remember_compiled(rt, source, flags, compiled)?;
+    Ok(compiled)
+}
+
 fn regexp_new(rt: &mut Rt, _: Value, args: &[Value], _: Value) -> PyResult<Value> {
     let class = Gc::<objects::typeobj::Type>::downcast(arg(args, 0))
         .ok_or_else(|| type_error(rt, "expected RegExp class"))?;
@@ -551,29 +601,25 @@ fn regexp_new(rt: &mut Rt, _: Value, args: &[Value], _: Value) -> PyResult<Value
 
 fn regexp_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let (pattern, flags_arg) = (arg(args, 0), arg(args, 1));
-    let (source, flags) = if is_regexp(rt, pattern) {
-        let source = instance::field(rt, pattern, SOURCE);
-        let flags = if flags_arg.is_undefined() { instance::field(rt, pattern, FLAGS) } else { js_to_string(rt, flags_arg)? };
-        (source, flags)
-    } else {
-        let source = if pattern.is_undefined() { new_str(rt, "")? } else { js_to_string(rt, pattern)? };
-        let flags = if flags_arg.is_undefined() { new_str(rt, "")? } else { js_to_string(rt, flags_arg)? };
-        (source, flags)
-    };
-    rooted(rt, 4, |rt, roots| {
-        roots.set(0, source);
-        roots.set(1, flags);
-        roots.set(3, this);
-        let compiled = match cached_compiled(rt, roots[0], roots[1])? {
-            Some(compiled) => compiled,
-            None => {
-                let compiled = compile_payload(rt, roots[0], roots[1])?;
-                roots.set(2, compiled);
-                remember_compiled(rt, roots[0], roots[1], compiled)?;
-                roots[2]
-            }
-        };
-        let this = roots[3];
+    rooted(rt, 3, |rt, roots| {
+        roots.set(2, this);
+        let is_re = is_regexp(rt, pattern);
+        roots.set(0, if is_re {
+            instance::field(rt, pattern, SOURCE)
+        } else if pattern.is_undefined() {
+            new_str(rt, "")?
+        } else {
+            js_to_string(rt, pattern)?
+        });
+        roots.set(1, if !flags_arg.is_undefined() {
+            js_to_string(rt, flags_arg)?
+        } else if is_re {
+            instance::field(rt, pattern, FLAGS)
+        } else {
+            new_str(rt, "")?
+        });
+        let compiled = shared_compiled(rt, roots[0], roots[1])?;
+        let this = roots[2];
         instance::set_field(rt, this, SOURCE, roots[0]);
         instance::set_field(rt, this, FLAGS, roots[1]);
         instance::set_field(rt, this, PROGRAM, compiled);

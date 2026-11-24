@@ -127,7 +127,7 @@ pub(super) enum Plan {
     // The attribute site's interned name remains rooted by its Code.
     Namespace { address: usize, version: u32, keys: u32, index: u32, name: Value },
     Method { address: usize, version: u32, function: Value, shadow: ShadowCheck, name: Value },
-    ClassMethod { version: u32, wrapper: Value },
+    ClassStatic { version: u32, member: js_runtime::ClassStatic },
     ClassPrototype { version: u32, prototype: Value },
     NativeGetter { address: usize, version: u32, descriptor: Value },
     Getter { version: u32, descriptor: Value },
@@ -439,13 +439,13 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
     }
     // Other storage families (including callable JS exotics) can have a different
     // property protocol. The Instance guard deliberately excludes those here.
+    if matches!(op, Op::JS_GET_PROP | Op::JS_LOAD_METHOD)
+        && let Some(class) = Gc::<Type>::downcast(object)
+        && let Some(member) = js_runtime::class_static(rt, object, Gc::<Str>::exact(name)?)
+    {
+        return Some(Plan::ClassStatic { version: class.version.get(), member });
+    }
     if op == Op::JS_LOAD_METHOD {
-        if let Some(wrapper) = js_runtime::class_method_wrapper(rt, object, Gc::<Str>::exact(name)?) {
-            let class = Gc::<Type>::downcast(object)?;
-            return Some(Plan::ClassMethod {
-                version: class.version.get(), wrapper,
-            });
-        }
         // The slow path's Python tail: any method descriptor (a native one included) the
         // type's version pins, staged with the object as its receiver.
         if js_runtime::uses_python_methods(rt, object)
@@ -578,6 +578,16 @@ fn guarded_elem_key(map: Gc<Dict>, index: u32, key: Value, leaf: bool) -> bool {
 #[inline(always)]
 fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
     match *plan {
+        Plan::ClassStatic { version, member } => {
+            if Gc::<Type>::downcast(object)?.version.get() != version { return None; }
+            match member {
+                js_runtime::ClassStatic::Value(value) => Some(value),
+                js_runtime::ClassStatic::Wrapper(wrapper) => {
+                    let value = instance::field(rt, wrapper, descr::WRAPPED_CALLABLE_FIELD);
+                    (!value.is_unbound()).then_some(value)
+                }
+            }
+        }
         Plan::ClassPrototype { version, prototype } if Gc::<Type>::downcast(object)?.version.get() == version => Some(prototype),
         Plan::AbsentDict { receiver, prototype } => {
             let map = Gc::<Dict>::exact(object)?;
@@ -610,18 +620,6 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
 #[inline(always)]
 fn method_value(rt: &Rt, plan: &Plan, object: Value) -> Option<(Value, Value)> {
     let callable = match *plan {
-        Plan::ClassMethod { version, wrapper } => {
-            let class = Gc::<Type>::downcast(object)?;
-            if class.version.get() != version {
-                return None;
-            }
-            let function = instance::field(rt, wrapper, descr::WRAPPED_CALLABLE_FIELD);
-            // Reload the callable and its receiver convention: Python may reinitialize
-            // the wrapper without replacing its slot on the class.
-            if function.is_unbound() { return None; }
-            let receiver = if js_runtime::binds_receiver(function) { object } else { Value::NO_SELF };
-            return Some((function, receiver));
-        }
         Plan::Method { version, function, shadow, name, .. } => {
             if rt.type_of(object).version.get() != version {
                 return None;
@@ -930,10 +928,10 @@ mod tests {
                 Gc::exact(ns).unwrap(), &[], Value::NONE).unwrap();
             roots.set(4, class);
             let ty = Gc::<Type>::downcast(class).unwrap();
-            assert_eq!(js_runtime::class_method_wrapper(rt, class, text), None);
+            assert_eq!(js_runtime::class_static(rt, class, text), None);
             js_runtime::mark_class(rt, ty, statics).unwrap();
             assert!(ty.js_prototype.get().is_obj());
-            assert_eq!(js_runtime::class_method_wrapper(rt, class, text), Some(wrapper));
+            assert_eq!(js_runtime::class_static(rt, class, text), Some(js_runtime::ClassStatic::Wrapper(wrapper)));
             let plan = probe_attr(rt, Op::JS_LOAD_METHOD, class, key).unwrap();
             assert_eq!(method_value(rt, &plan, class), Some((original, Value::NO_SELF)));
 
@@ -943,7 +941,8 @@ mod tests {
             set(rt, class, key, replacement).unwrap();
             assert_ne!(ty.version.get(), version);
             assert_eq!(method_value(rt, &plan, class), None);
-            assert_eq!(probe_attr(rt, Op::JS_LOAD_METHOD, class, key), None);
+            let new_plan = probe_attr(rt, Op::JS_LOAD_METHOD, class, key).unwrap();
+            assert_eq!(method_value(rt, &new_plan, class), Some((replacement, Value::NO_SELF)));
             assert_eq!(get(rt, class, key).unwrap(), replacement);
 
             let version = ty.version.get();
@@ -1013,6 +1012,34 @@ mod tests {
             assert_eq!(prop_value(rt, &absent, receiver), None);
             assert_eq!(get(rt, receiver, key).unwrap(), Value::TRUE);
         });
+    }
+
+    #[test]
+    fn builtin_static_plans_cover_data_wrappers_and_class_receivers() {
+        let mut interpreter = crate::Interpreter::new(crate::VmConfig {
+            native_stack_bytes: 1 << 20,
+            ..crate::VmConfig::default()
+        }).unwrap();
+        let vm = interpreter.main_context_mut();
+        js_runtime::install_language(vm).unwrap();
+        let rt = &mut vm.rt;
+        let builtins = js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY);
+        for (ctor, member, takes_this) in [
+            ("Number", "parseFloat", false),
+            ("Number", "MAX_VALUE", false),
+            ("String", "fromCharCode", false),
+            ("Array", "from", true),
+        ] {
+            let name = intern::intern_static(rt, ctor).unwrap();
+            let class = get(rt, builtins, name).unwrap();
+            let key = intern::intern_static(rt, member).unwrap();
+            let expected = get(rt, class, key).unwrap();
+            let load = probe_attr(rt, Op::JS_GET_PROP, class, key).unwrap();
+            assert_eq!(prop_value(rt, &load, class), Some(expected), "{ctor}.{member}");
+            let method = probe_attr(rt, Op::JS_LOAD_METHOD, class, key).unwrap();
+            let this = if takes_this { class } else { Value::NO_SELF };
+            assert_eq!(method_value(rt, &method, class), Some((expected, this)), "{ctor}.{member}");
+        }
     }
 
     #[test]

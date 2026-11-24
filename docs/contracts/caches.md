@@ -404,6 +404,11 @@ reinitialize the descriptor in place. The interpreter reloads `fget` and the tra
 guards it before inlining. Reparented prototypes and instance descriptor overrides use
 ordinary JS lookup.
 
+`JS_GET_PROP` and `JS_LOAD_METHOD` cache own constructor data held in a namespace or
+static value table under the class version. A wrapped callable is read afresh; an accessor
+or a descriptor requiring binding takes ordinary lookup. Changing/deleting a static or
+moving it aside for a prototype member invalidates the version first.
+
 Computed loads and overwrites of an existing inline symbol pair guard the receiver version,
 the pair's extent and the live key's identity. The cache holds the position, never the
 symbol: different instances can reuse that position, and materializing an accessor retires it.

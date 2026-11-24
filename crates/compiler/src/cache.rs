@@ -52,7 +52,7 @@ use crate::code::{
 /// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
 /// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
 /// for a deliberate format change.
-pub const FORMAT_VERSION: u32 = 9;
+pub const FORMAT_VERSION: u32 = 10;
 
 /// The first bytes of every blob.
 const TAG: [u8; 4] = *b"X2CO";
@@ -1551,7 +1551,7 @@ impl Writer {
 }
 
 /// Every [`Intrinsic`], in tag order.
-pub const INTRINSICS: [Intrinsic; 31] = [
+pub const INTRINSICS: [Intrinsic; 32] = [
     Intrinsic::StopAsyncIteration,
     Intrinsic::PrintExpr,
     Intrinsic::TypeVar,
@@ -1583,6 +1583,7 @@ pub const INTRINSICS: [Intrinsic; 31] = [
     Intrinsic::JsDirectEval,
     Intrinsic::JsPrivate,
     Intrinsic::JsSetGlobal,
+    Intrinsic::JsRegExpLiteral,
 ];
 
 const _: () = {

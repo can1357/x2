@@ -372,10 +372,7 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return inline_python(rec, insn, callee_slot, callee, window, given, !no_self);
     }
     let window = insn.b + usize::from(receiver.is_no_self())..insn.b + 1 + insn.c;
-    if native_call(rec, insn, callee_slot, callee, window.clone())? {
-        return Ok(());
-    }
-    if js_leaf::record(rec, insn, callee_slot, callee, window)? {
+    if native_call(rec, insn, callee_slot, callee, window)? {
         return Ok(());
     }
     if receiver_native(rec, insn, callee_slot, callee, receiver)? {
@@ -2626,9 +2623,6 @@ fn call_leaf(
     if insn.op == Op::CALL && native_call(rec, insn, callee_slot, callee, args.clone())? {
         return Ok(());
     }
-    if insn.op == Op::CALL && js_leaf::record(rec, insn, callee_slot, callee, args.clone())? {
-        return Ok(());
-    }
     let rt = runtime(rec);
     let values: [Value; 3] = core::array::from_fn(|index| {
         args.clone()
@@ -2687,6 +2681,7 @@ fn native_call(
     args: Range<usize>,
 ) -> RecResult<bool> {
     let Some(mut entry) = descr::native_entry(callee) else { return Ok(false) };
+    let original_slot = callee_slot;
     let (mut callee_slot, mut callee, mut args) = (callee_slot, callee, args);
     if let NativeEntry::Bound { def, .. } = entry
         && def.intrinsic == Some(objects::Intrinsic::JsFunctionCall)
@@ -2718,6 +2713,12 @@ fn native_call(
         && let Some(result) = intrinsic::record(rec, callee_slot, callee, entry, kind, args.clone())?
     {
         rec.set(insn.a, result);
+        return Ok(true);
+    }
+    // A leaf can expose indexed loads or eliminate its allocation with the next call
+    // (split/join, slice/length). Only attempt these bytecode-window fusions for the
+    // original call, not for an inner target unpacked from Function.prototype.call.
+    if callee_slot == original_slot && js_leaf::record(rec, insn, callee_slot, callee, args.clone())? {
         return Ok(true);
     }
     typed::record(rec, insn, callee_slot, callee, def, owner, args)

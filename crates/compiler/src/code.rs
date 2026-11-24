@@ -459,6 +459,8 @@ pub enum Intrinsic {
     /// builtins) through its property protocol; strict code throws a `ReferenceError` when
     /// the global object has no such property.
     JsSetGlobal,
+    /// Makes a fresh JS RegExp from a constant (source, flags) literal recipe.
+    JsRegExpLiteral,
 }
 
 impl Constant {

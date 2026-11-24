@@ -121,3 +121,8 @@ fn object_literal_keys_create_data_properties() {
 fn regexp_last_index_and_string_method_protocol() {
     check("regexp");
 }
+
+#[test]
+fn regexp_literal_identity_and_constructor_static_invalidation() {
+    check("literal_statics");
+}

@@ -228,9 +228,18 @@ pub fn uses_class_prototype_protocol(_rt: &Rt, value: Value) -> bool {
     Gc::<Type>::downcast(value).is_some_and(has_view) || owner(value).is_some()
 }
 
-/// An own, namespace-backed static method. The class version guards the namespace
-/// and the side tables that decide whether JS lookup reaches its wrapper.
-pub fn class_method_wrapper(rt: &Rt, object: Value, name: Gc<Str>) -> Option<Value> {
+/// The storage of a constructor's own JS data property, pinned by the constructor version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassStatic {
+    /// A plain slot, including a receiver-aware native class method descriptor.
+    Value(Value),
+    /// A Python classmethod/staticmethod; `__init__` can replace its callable in place.
+    Wrapper(Value),
+}
+
+/// A non-allocating proof of `static_own` for named data properties. Never unwrap a
+/// descriptor that would bind or call guest code; leave those to the property protocol.
+pub fn class_static(rt: &Rt, object: Value, name: Gc<Str>) -> Option<ClassStatic> {
     let class = Gc::<Type>::downcast(object)?;
     let key = name.value(rt);
     if class.ty() != rt.ty(BuiltinType::Type)
@@ -251,9 +260,9 @@ pub fn class_method_wrapper(rt: &Rt, object: Value, name: Gc<Str>) -> Option<Val
         return None;
     }
     if let Some(values) = static_values(rt, class)
-        && dict::find_fast(rt, values, key)?.is_some()
+        && let Some(value) = dict::lookup_fast(rt, values, key)?
     {
-        return None;
+        return Some(ClassStatic::Value(value));
     }
     if let Some(keys) = proto_keys(rt, class)
         && !private_key(key)
@@ -261,15 +270,18 @@ pub fn class_method_wrapper(rt: &Rt, object: Value, name: Gc<Str>) -> Option<Val
     {
         return None;
     }
-    let wrapper = dict::lookup_fast(rt, type_namespace(class), key)??;
-    let class_method = rt.is_exact(wrapper, BuiltinType::ClassMethod);
-    if !class_method && !rt.is_exact(wrapper, BuiltinType::StaticMethod) {
+    let raw = dict::lookup_fast(rt, type_namespace(class), key)??;
+    if proto_keys(rt, class).is_none() && implicit_flags(rt, key, raw).is_some() {
         return None;
     }
-    // The recorder stages the receiver from the wrapper kind. JS lookup actually
-    // decides from the wrapped value, which Python code can replace in place.
-    let callable = instance::field(rt, wrapper, descr::WRAPPED_CALLABLE_FIELD);
-    (!callable.is_unbound() && binds_receiver(callable) == class_method).then_some(wrapper)
+    if rt.is_exact(raw, BuiltinType::StaticMethod) || rt.is_exact(raw, BuiltinType::ClassMethod) {
+        return (!instance::field(rt, raw, descr::WRAPPED_CALLABLE_FIELD).is_unbound())
+            .then_some(ClassStatic::Wrapper(raw));
+    }
+    if rt.is_exact(raw, BuiltinType::ClassMethodDescriptor) && !super::native_takes_this(raw) {
+        return None;
+    }
+    Some(ClassStatic::Value(raw))
 }
 
 /// The live JS method of a Python `property` that can run as a one-argument getter frame.

@@ -15,7 +15,7 @@ use objects::{BuiltinType, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, Typ
 
 use super::array_props;
 use super::callback::{Callback, JsOrder};
-use super::native_entry::{V2, V3, callback_sig, value_entry};
+use super::native_entry::{V1, V2, V3, callback_sig, value_entry};
 use super::symbols::Matcher;
 use super::regexp::{regexp_match, regexp_replace, regexp_search, regexp_split, is_regexp};
 use super::ops_helpers::{
@@ -1281,10 +1281,10 @@ fn array_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 // ---------------------------------------------------------------------------------------
 
 pub(super) static STRING_METHODS: &[MethodDef] = &js_receivers([
-    method("charAt", string_char_at),
+    method("charAt", string_char_at).with_sig(&CHAR_AT_SIG),
     method("charCodeAt", string_char_code_at),
     method("codePointAt", string_code_point_at),
-    method("slice", string_slice).with_js_length(2),
+    method("slice", string_slice).with_sig(&SLICE_SIG).with_js_length(2),
     method("substring", string_substring).with_js_length(2),
     method("substr", string_substr).with_js_length(2).as_intrinsic(objects::Intrinsic::Substr),
     method("indexOf", string_index_of).as_intrinsic(objects::Intrinsic::JsIndexOf),
@@ -1293,9 +1293,9 @@ pub(super) static STRING_METHODS: &[MethodDef] = &js_receivers([
     method("startsWith", string_starts_with).as_intrinsic(objects::Intrinsic::JsStartsWith),
     method("endsWith", string_ends_with).as_intrinsic(objects::Intrinsic::JsEndsWith),
     method("split", string_split).with_js_length(2).with_sig(&STRING_SPLIT_SIG),
-    method("trim", string_trim).with_js_length(0),
-    method("trimStart", string_trim_start).with_js_length(0),
-    method("trimEnd", string_trim_end).with_js_length(0),
+    method("trim", string_trim).with_sig(&TRIM_SIG).with_js_length(0),
+    method("trimStart", string_trim_start).with_sig(&TRIM_START_SIG).with_js_length(0),
+    method("trimEnd", string_trim_end).with_sig(&TRIM_END_SIG).with_js_length(0),
     method("isWellFormed", string_is_well_formed).with_js_length(0),
     method("toWellFormed", string_to_well_formed).with_js_length(0),
     method("anchor", string_anchor),
@@ -1311,17 +1311,17 @@ pub(super) static STRING_METHODS: &[MethodDef] = &js_receivers([
     method("strike", string_strike).with_js_length(0),
     method("sub", string_sub).with_js_length(0),
     method("sup", string_sup).with_js_length(0),
-    method("toUpperCase", string_upper).with_js_length(0),
-    method("toLowerCase", string_lower).with_js_length(0),
+    method("toUpperCase", string_upper).with_sig(&UPPER_SIG).with_js_length(0),
+    method("toLowerCase", string_lower).with_sig(&LOWER_SIG).with_js_length(0),
     method("toLocaleUpperCase", string_locale_upper).with_js_length(0),
     method("toLocaleLowerCase", string_locale_lower).with_js_length(0),
     method("replace", string_replace).with_js_length(2).with_sig(&STRING_REPLACE_SIG),
     method("replaceAll", string_replace_all).with_js_length(2),
     method("repeat", string_repeat).as_intrinsic(objects::Intrinsic::StringRepeat),
-    method("padStart", string_pad_start),
+    method("padStart", string_pad_start).with_sig(&PAD_START_SIG),
     method("padEnd", string_pad_end),
     method("concat", string_concat),
-    method("at", string_at).as_intrinsic(objects::Intrinsic::StringAt),
+    method("at", string_at).with_sig(&AT_SIG).as_intrinsic(objects::Intrinsic::StringAt),
     method("match", string_match).with_sig(&STRING_MATCH_SIG),
     method("matchAll", string_match_all),
     method("search", string_search).with_sig(&STRING_SEARCH_SIG),
@@ -1330,6 +1330,23 @@ pub(super) static STRING_METHODS: &[MethodDef] = &js_receivers([
     method("toString", string_value_of).with_js_length(0),
     method("valueOf", string_value_of).with_js_length(0),
 ]);
+
+// The window starts with `this`; a borrowed call or an index/filler coercion can run JS.
+macro_rules! string_entry {
+    ($sig:ident, $entry:ident, $body:ident, $args:ident, $($arg:ident),+) => {
+        value_entry!($entry, $body, $($arg),+);
+        static $sig: NativeSig = callback_sig($entry as *const (), $args);
+    };
+}
+string_entry!(TRIM_SIG, trim_entry, string_trim, V1, this);
+string_entry!(TRIM_START_SIG, trim_start_entry, string_trim_start, V1, this);
+string_entry!(TRIM_END_SIG, trim_end_entry, string_trim_end, V1, this);
+string_entry!(UPPER_SIG, upper_entry, string_upper, V1, this);
+string_entry!(LOWER_SIG, lower_entry, string_lower, V1, this);
+string_entry!(CHAR_AT_SIG, char_at_entry, string_char_at, V2, this, index);
+string_entry!(AT_SIG, at_entry, string_at, V2, this, index);
+string_entry!(SLICE_SIG, slice_entry, string_slice, V3, this, start, end);
+string_entry!(PAD_START_SIG, pad_start_entry, string_pad_start, V3, this, length, fill);
 
 // Typed entries (ADR 0184) of the regex methods' common call shapes: `s.match(re)`,
 // `s.search(re)`, `s.split(sep)` and `s.replace(pattern, replacement)`. The window starts
@@ -1346,6 +1363,7 @@ static STRING_REPLACE_SIG: NativeSig = callback_sig(string_replace_entry as *con
 /// `this` coerced to a string value.
 fn this_str(rt: &mut Rt, args: &[Value]) -> PyResult<Gc<Str>> {
     let this = args[0];
+    if let Some(text) = Gc::<Str>::exact(this) { return Ok(text); }
     if this.is_none() || this.is_undefined() {
         return Err(type_error(rt, "String.prototype method called on null or undefined"));
     }
@@ -1587,21 +1605,19 @@ pub(super) fn string_split(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
     Ok(out.value(rt))
 }
 
-/// Whether a UTF-16 unit is JS whitespace.
-fn unit_is_space(unit: u16) -> bool {
-    char::from_u32(u32::from(unit)).is_some_and(is_js_space)
+/// The complete Latin-1 subset of ECMAScript WhiteSpace and LineTerminator.
+fn latin1_space(byte: u8) -> bool {
+    matches!(byte, b'\t'..=b'\r' | b' ' | 0xa0)
 }
 
 /// Trims `this` at the start and/or end.
 fn trim(rt: &mut Rt, args: &[Value], start: bool, end: bool) -> PyResult<Value> {
     let text = this_str(rt, args)?;
     if let Some(bytes) = string::narrow_units(&text) {
-        let mut trimmed = bytes;
-        // JS also strips NBSP, VT and FF; handle all Latin-1 whitespace including mixed runs.
-        if start { trimmed = &trimmed[trimmed.iter().take_while(|&&b| unit_is_space(u16::from(b))).count()..]; }
-        if end { trimmed = &trimmed[..trimmed.len() - trimmed.iter().rev().take_while(|&&b| unit_is_space(u16::from(b))).count()]; }
-        if trimmed.len() == bytes.len() { return Ok(text.value(rt)); }
-        return string::from_latin1(rt, trimmed);
+        let lo = if start { bytes.iter().take_while(|&&b| latin1_space(b)).count() } else { 0 };
+        let hi = if end { bytes.len() - bytes[lo..].iter().rev().take_while(|&&b| latin1_space(b)).count() } else { bytes.len() };
+        if lo == 0 && hi == bytes.len() { return Ok(text.value(rt)); }
+        return string::substring(rt, text, lo, hi);
     }
     // Every JS whitespace is a BMP code point, so trimming whole code points trims the same
     // UTF-16 units; `substring` returns `text` itself when nothing is trimmed.
@@ -1825,10 +1841,7 @@ pub fn repeat_text(rt: &mut Rt, text: Gc<Str>, count: usize) -> PyResult<Value> 
 
 /// `padStart`/`padEnd`.
 fn pad(rt: &mut Rt, args: &[Value], at_start: bool) -> PyResult<Value> {
-    let text = match Gc::<Str>::exact(args[0]) {
-        Some(text) => text,
-        None => this_str(rt, args)?,
-    };
+    let text = this_str(rt, args)?;
     let current = string::utf16_len(text);
     let target = match arg(args, 1) {
         length if length.is_int() => usize::try_from(length.as_int()).unwrap_or(0),
