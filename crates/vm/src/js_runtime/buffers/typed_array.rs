@@ -96,6 +96,22 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     Ok(())
 }
 
+/// `%TypedArray%.prototype[Symbol.iterator]`: the very `values` function, once the
+/// well-known symbols exist.
+///
+/// # Errors
+/// Raises when `%TypedArray%` or its `values` is missing; propagates allocation failures.
+pub(crate) fn install_symbols(rt: &mut Rt) -> PyResult<()> {
+    let base = super::super::registered(rt, &JS_TYPED_ARRAY_TYPE)?;
+    let namespace = type_namespace(base);
+    let values = name(rt, "values")?;
+    let method = dict::lookup(rt, namespace, values)?
+        .ok_or_else(|| rt.raise(objects::Exc::SystemError, "%TypedArray% lost its values method"))?;
+    let iterator = super::super::symbols::iterator(rt, false);
+    dict::setitem(rt, namespace, iterator, method)?;
+    objects::slots::type_modified(rt, base, objects::slots::Change::Attribute)
+}
+
 /// `Kind.prototype` of the builtin constructor of `kind`: own `constructor`,
 /// `BYTES_PER_ELEMENT` and whatever JS adds to it.
 ///

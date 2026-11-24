@@ -288,6 +288,7 @@ pub(crate) fn install_language(vm: &mut VmThread) -> PyResult<()> {
     modules::install(&mut vm.rt)?;
     control::install_iterator_methods(&mut vm.rt)?;
     collections::install_symbols(&mut vm.rt)?;
+    buffers::install_typed_array_symbols(&mut vm.rt)?;
     date::install(&mut vm.rt, globals)?;
     web::install(&mut vm.rt, globals)?;
     structured_clone::install(&mut vm.rt, globals)?;

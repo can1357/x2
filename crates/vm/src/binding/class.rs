@@ -154,6 +154,12 @@ impl Class {
         self
     }
 
+    /// The definition of the method named `name`, to recognise the built-in where a guest
+    /// may have replaced it (`is_native`).
+    pub fn method(&'static self, name: &str) -> Option<&'static MethodDef> {
+        self.methods.iter().find(|def| def.name == name)
+    }
+
     /// The class object of `vm`'s interpreter, created on the first call and returned again
     /// by later ones. The interpreter keeps it alive; binding it to a module or global is
     /// the caller's step.

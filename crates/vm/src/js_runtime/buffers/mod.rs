@@ -74,6 +74,7 @@ pub(crate) use shared::SharedStore;
 
 use super::{registered, type_rt};
 pub(crate) use typed_array::builtin_prototype;
+pub(crate) use typed_array::install_symbols as install_typed_array_symbols;
 use crate::registry::TypeKey;
 
 /// `ArrayBuffer`.

@@ -1,6 +1,8 @@
 // Node Buffer: byte storage and Python buffer exports come from Uint8Array.
 import * as codec from "internal:buffer";
+import { Blob } from "internal:blob";
 import { codedError } from "internal:errors";
+import { addNumericMethods } from "internal:buffer-numbers";
 
 type Encoding = "utf8" | "utf16le" | "latin1" | "ascii" | "hex" | "base64" | "base64url";
 
@@ -155,6 +157,8 @@ export class Buffer extends Uint8Array {
     }
 }
 
+addNumericMethods(Buffer.prototype);
+
 /** How many bytes the inspection of a `Buffer` shows. */
 export const INSPECT_MAX_BYTES = 50;
 
@@ -180,4 +184,5 @@ Object.defineProperty(Buffer.prototype, Symbol.for("nodejs.util.inspect.custom")
 });
 
 export const SlowBuffer = Buffer.allocUnsafeSlow;
-export default { Buffer, SlowBuffer, INSPECT_MAX_BYTES };
+export { Blob };
+export default { Blob, Buffer, SlowBuffer, INSPECT_MAX_BYTES };
