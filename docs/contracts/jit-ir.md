@@ -107,8 +107,10 @@ Rules:
   `from_f64` produces from that NaN); `NEG`/`ABS` only change the sign; `CONV int→flt` never
   yields NaN; `MIN/MAX` select an operand (§3.3). So **boxing a trace-computed `flt` is the
   identity and backends emit no canonicalisation**. Helpers returning `flt` (§6) must return
-  canonical bits (`Value::from_f64(x).as_f64()`); raw f64 loaded from non-`Value` memory is not
-  part of the IR. The reference interpreter applies the `from_f64` rule to every `flt` result,
+  canonical bits (`Value::from_f64(x).as_f64()`). A raw `flt XLOAD` from binary64 memory
+  (such as a `Float64Array`) preserves every non-NaN bit and canonicalizes NaNs before the
+  result enters the IR. Reading arbitrary bytes as a tagged `Value` is never necessary.
+  The reference interpreter applies the `from_f64` rule to every `flt` result,
   which is the identity on hardware results; the sign of a generated NaN is the host ISA's,
   as in the interpreter itself.
 - **Heap kinds** hold the 47-bit address (16-byte aligned, below 2^47); `obj` says nothing
@@ -351,7 +353,10 @@ recorder truncates first with `FPMATH trunc` when Python truncates), `int→i64`
   as int).
 - `XLOAD` op2: bits 0–1 width (`0` u8, `1` u16, `2` u32, `3` u64), `VOLATILE 0x04` (never CSE or
   forward), `READONLY 0x08`, `VALUE 0x10` (the 64-bit word is a `Value`: typed+guarded like
-  SLOAD).
+  SLOAD). Without `VALUE`, width 3 and type `flt` load IEEE binary64, not a tagged word;
+  neither the access nor its result needs a type guard. Like a typed native `F64` return,
+  an ordered result stays in its FP register, while a NaN's sign is retained and its payload
+  cleared. An x86 memory operand may not fuse this conversion away.
 
 ### 3.5 Bytecode → IR (canonical opcodes, `crates/abi/src/opcodes.rs`)
 
@@ -1324,6 +1329,12 @@ come first (`GE x 0.0` before `sqrt(x)`, `NE y 0.0` before `x / y`): it cannot t
 (floating-point exceptions are masked), its only effect is its value, and nothing reads that
 value before the guard has passed; a failing guard exits as before and the interpreter raises
 `ValueError` or `ZeroDivisionError`.
+
+On AArch64, identical operands of a packed division can be broadcast to both lanes with
+`dup`. Expensive scalar FP constants (at least two integer immediate instructions plus an
+`fmov`) can be rematerialized with one PC-relative `ldr dN`. Their exact bits are stored
+once in aligned literal data after the exit stubs. Constants beyond literal load range
+use the normal immediate sequence; no rounding or reassociation is introduced.
 
 **The verifier** requires `FSQRT2` on two `flt`, `FDIV2` on two `CARG`s of `flt`, and `FHI`
 to directly follow the paired operation it names.

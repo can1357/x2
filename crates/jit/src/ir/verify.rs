@@ -1171,7 +1171,7 @@ impl Checker<'_> {
             Self::check_value_load(ins.t)
         } else {
             ensure(
-                ins.t.is_raw() && !ins.t.is_guard() && ins.t.width() == width,
+                (ins.t.is_raw() || ins.t.base() == IrType::FLT) && !ins.t.is_guard() && ins.t.width() == width,
                 || "XLOAD type and width differ".to_owned(),
             )
         }

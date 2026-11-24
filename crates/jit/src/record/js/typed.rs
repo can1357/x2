@@ -17,7 +17,7 @@ use vm::js_runtime::typed_array;
 use super::{JsType, Operand, conv, guard_type, i64_to_int, int32_input, typed_receiver};
 use crate::helpers::{self, ir_ok, members};
 use crate::ir::field::Field;
-use crate::ir::ops::{XLOAD_VALUE, conv_mode};
+use crate::ir::ops::conv_mode;
 use crate::ir::{IrOp, IrRef, IrType};
 use crate::record::{Abort, Insn, RecResult, Recorder, access};
 
@@ -93,6 +93,10 @@ fn element(rec: &mut Recorder, receiver: IrRef, kind: ElemKind, index: IrRef) ->
     let data = rec.emit(IrOp::FLOAD, IrType::PTR, cell.0, Field::BackingData as u16)?;
     let offset = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::JsTaByteOffset as u16)?;
     let first = rec.emit(IrOp::ADD, IrType::PTR, data.0, offset.0)?;
+    if kind.shift() == 3 {
+        // AREF is base + index * 8: both backends can use a scaled memory operand.
+        return rec.emit(IrOp::AREF, IrType::PTR, first.0, index.0);
+    }
     let bytes = match kind.shift() {
         0 => index,
         shift => {
@@ -104,15 +108,12 @@ fn element(rec: &mut Recorder, receiver: IrRef, kind: ElemKind, index: IrRef) ->
 }
 
 /// Reads the element at `at` as the interpreter's Number: an immediate int for the integer
-/// kinds, a float for `Float64Array`. A NaN exits (`Value::from_f64` canonicalizes the
-/// payload; raw bits must never become a tagged value).
+/// kinds, a canonical float for `Float64Array`, never a tagged `Value` read from its bytes.
 fn load(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef) -> RecResult<IrRef> {
-    if ty == IrType::FLT {
-        let value = rec.emit(IrOp::XLOAD, IrType::FLT.guarded(), at.0, XLOAD_VALUE | 3)?;
-        rec.guard(IrOp::EQ, value, value)?;
-        return Ok(value);
-    }
     let raw = rec.emit(IrOp::XLOAD, ty, at.0, ty.width().trailing_zeros() as u16)?;
+    if ty == IrType::FLT {
+        return Ok(raw);
+    }
     let bias = match kind {
         ElemKind::I8 => 0x80,
         ElemKind::I16 => 0x8000,
@@ -210,8 +211,7 @@ pub(in crate::record) fn typed_array_at(
     } else {
         (zero, 0)
     };
-    let Some(at) = crate::record::access::position(seen, array.length()) else { return Ok(None) };
-    if ty == IrType::FLT && array.number_at(at).as_f64().is_nan() { return Ok(None) }
+    if crate::record::access::position(seen, array.length()).is_none() { return Ok(None) }
     // `kind` is fixed by the guarded receiver class (or the rooted bound receiver).
     guard_flags(rec, receiver, flags)?;
     if seen < 0 {
@@ -236,11 +236,8 @@ pub(super) fn get_elem(rec: &mut Recorder, slot: usize, object: Value, key: Oper
         if let Ok(at) = usize::try_from(recorded)
             && at < count
         {
-            // A NaN element exits the native load, so record its helper read instead.
-            if ty != IrType::FLT || !array.number_at(at).as_f64().is_nan() {
-                let at = element(rec, receiver, kind, index)?;
-                return load(rec, kind, ty, at);
-            }
+            let at = element(rec, receiver, kind, index)?;
+            return load(rec, kind, ty, at);
         } else if count > 0 {
             // The view is in bounds, so its fixed count is the live one: any index at or past
             // it (negative ones included, unsigned) reads `undefined` whatever the buffer does.

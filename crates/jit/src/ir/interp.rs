@@ -1125,6 +1125,8 @@ impl Machine<'_> {
                 let bits = self.env.load(base, width);
                 if ins.op2 & XLOAD_VALUE != 0 {
                     Self::typed(r, ins.t, bits, false)
+                } else if ins.t.base() == IrType::FLT {
+                    Ok(Some(canonical_f64(bits)))
                 } else {
                     Ok(Some(normalize(ins.t, bits)))
                 }

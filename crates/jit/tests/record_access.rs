@@ -2047,6 +2047,7 @@ fn js_typed_arrays_and_leaves_lower_natively() {
         fixture.traces("detaching", 100, int(50050));
         let traces = fixture.traces("nans", 100, int(50050));
         assert!(traces.iter().all(|text| !text.contains("CALLG")), "nans:\n{}", traces.join("\n"));
+        assert_native("NaN payloads", &traces, &["flt XLOAD"], &["js_typed_get"]);
         let traces = fixture.traces("leaves", 100, int(100));
         assert_native(
             "JS leaves",

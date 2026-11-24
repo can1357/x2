@@ -486,6 +486,7 @@ fn encode(line: &str) -> R<u32> {
     // (Register operands are lower case throughout the goldens.)
     if ops.first().is_some_and(|op| op.contains(".2d")) {
         return match mnemonic {
+            "dup" if ops[1].ends_with(".d[0]") => Ok(dup_low_2d(vreg(ops[0])?, vreg(ops[1])?)),
             "fsqrt" => Ok(fsqrt_2d(vreg(ops[0])?, vreg(ops[1])?)),
             "fdiv" => Ok(fdiv_2d(vreg(ops[0])?, vreg(ops[1])?, vreg(ops[2])?)),
             _ => Err(format!("unknown vector instruction {mnemonic}")),

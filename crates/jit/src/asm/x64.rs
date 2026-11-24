@@ -497,8 +497,7 @@ impl Backend for X64<'_> {
     }
 
     fn c_result(cx: &mut Asm<'_, Self>, abi: RetAbi) -> Result<(), AsmError> {
-        c_result(cx, abi);
-        Ok(())
+        c_result(cx, abi)
     }
 
     fn jump(cx: &mut Asm<'_, Self>, target: usize) -> Result<(), AsmError> {
@@ -1092,7 +1091,9 @@ fn fusable_load(
             }
         }
         IrOp::ALOAD | IrOp::ILOAD => Some(mem_operand(cx, ins.ref1(), allow)?),
-        IrOp::XLOAD if ins.op2 & XLOAD_WIDTH == 3 => Some(mem_operand(cx, ins.ref1(), allow)?),
+        // Raw doubles must pass NaN canonicalization before they can be used as IR flt.
+        IrOp::XLOAD if ins.op2 & XLOAD_WIDTH == 3 && (!fp || ins.op2 & XLOAD_VALUE != 0) =>
+            Some(mem_operand(cx, ins.ref1(), allow)?),
         _ => None,
     };
     Ok(mem)
@@ -2435,7 +2436,7 @@ const fn fp_fail(op: IrOp) -> (bool, Cond) {
 /// [`Backend::c_result`]: the C result in `rax`/`xmm0` read at its width and converted to the
 /// call's IR result in place (jit-ir.md §6.3). `rcx`, `rdx`, `rsi`, `r11` and `xmm15` are
 /// scratch (the call clobbered them). Emitted backwards: the last instruction first.
-fn c_result(cx: &mut Cx<'_, '_>, abi: RetAbi) {
+fn c_result(cx: &mut Cx<'_, '_>, abi: RetAbi) -> Result<(), AsmError> {
     let e = &mut cx.be.e;
     let (ret, fret) = (Gpr::RAX, Xmm::XMM0);
     match abi {
@@ -2495,21 +2496,28 @@ fn c_result(cx: &mut Cx<'_, '_>, abi: RetAbi) {
             }
         }
         RetAbi::F32 | RetAbi::F64 => {
-            // A NaN becomes `Value::from_f64`'s: its sign over the quiet NaN without payload.
-            e.movq_xr(fret, TMP);
-            e.cmov_rr(Cond::P, Width::W64, TMP, Gpr::RCX);
-            e.ucomisd_rr(fret, fret);
-            e.alu_rr(Alu::Or, Width::W64, Gpr::RCX, Gpr::RDX);
-            e.load_imm(Gpr::RDX, 0x7ff8_0000_0000_0000, false);
-            e.shift_ri(Shift::Shl, Width::W64, Gpr::RCX, 63);
-            e.shift_ri(Shift::Shr, Width::W64, Gpr::RCX, 63);
-            e.mov_rr(Width::W64, Gpr::RCX, TMP);
-            e.movq_rx(TMP, fret);
+            canonicalize_double(e, fret)?;
             if abi == RetAbi::F32 {
                 e.cvtss2sd_rr(fret, fret);
             }
         }
     }
+    Ok(())
+}
+
+fn canonicalize_double(e: &mut Emitter<'_>, reg: Xmm) -> Result<(), AsmError> {
+    let done = e.addr();
+    // Build the canonical high word (0x7ff8 or 0xfff8) using just our reserved TMP;
+    // this also runs at a raw memory load, where other caller-saved registers are live.
+    e.movq_xr(reg, TMP);
+    e.shift_ri(Shift::Shl, Width::W64, TMP, 48);
+    e.alu_ri(Alu::Or, Width::W32, TMP, 0x7ff8);
+    e.alu_ri(Alu::And, Width::W32, TMP, 0x8000);
+    e.shift_ri(Shift::Shr, Width::W64, TMP, 48);
+    e.movq_rx(TMP, reg);
+    e.jcc(Cond::Np, done).map_err(asm_error)?;
+    e.ucomisd_rr(reg, reg);
+    Ok(())
 }
 
 /// The compare guards and `ABC` (LuaJIT `asm_comp`): `cmp`/`test`/`ucomisd` and a branch to
@@ -2904,6 +2912,13 @@ fn load(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         _ => mem_operand(cx, ins.ref1(), GPRS)?,
     };
     let t = ins.t.base();
+    if !value_word && t == IrType::FLT {
+        if let Some(dst) = dst {
+            canonicalize_double(&mut cx.be.e, xmm(dst))?;
+            cx.be.e.movsd_rm(xmm(dst), mem);
+        }
+        return Ok(());
+    }
     if !value_word || t.is_raw() {
         if let Some(dst) = dst {
             load_raw(cx, gpr(dst), mem, width, t);

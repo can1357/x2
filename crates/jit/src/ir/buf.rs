@@ -235,27 +235,22 @@ impl IrBuf {
 
     /// Every constant ref (instruction slots only, payload slots skipped), from `REF_NONE` down.
     pub fn const_refs(&self) -> Vec<IrRef> {
-        let mut refs = Vec::new();
-        let mut r = REF_BIAS - 1;
-        let low = self.nk().0;
-        while r >= low && r >= MIN_CONST_REF {
-            refs.push(IrRef(r));
-            let step = if self.ins(IrRef(r)).op().info().two_slot() {
-                2
-            } else {
-                1
-            };
-            match r.checked_sub(step) {
-                Some(next) => r = next,
-                None => break,
-            }
-        }
-        refs
+        self.iter_consts().collect()
+    }
+
+    /// As [`Self::const_refs`], without collecting the refs for a mutating pass.
+    pub fn iter_consts(&self) -> impl Iterator<Item = IrRef> + '_ {
+        let low = self.nk().0.max(MIN_CONST_REF);
+        let first = (REF_BIAS > low).then_some(IrRef(REF_BIAS - 1));
+        core::iter::successors(first, move |&r| {
+            let step = if self.ins(r).op().info().two_slot() { 2 } else { 1 };
+            r.0.checked_sub(step).filter(|&next| next >= low).map(IrRef)
+        })
     }
 
     /// True when `r` is the instruction slot of a constant (not a payload slot).
     pub fn is_const_slot(&self, r: IrRef) -> bool {
-        r.is_const() && r >= self.nk() && self.const_refs().contains(&r)
+        r.is_const() && r >= self.nk() && self.iter_consts().any(|k| k == r)
     }
 
     // ── emission ─────────────────────────────────────────────────────────────────────

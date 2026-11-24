@@ -103,6 +103,8 @@ pub struct Arm64<'a> {
     cold_allocs: Vec<ColdAlloc>,
     /// Straight-line constant initializers, consumed in reverse IR order.
     images: Vec<image::Init>,
+    /// Expensive FP constants in the literal pool after the exit stubs, sorted by IR ref.
+    fp_literals: Vec<(IrRef, u64)>,
     /// An encoding error of an infallible emission (a backend bug), reported at the end.
     error: Option<AsmError>,
 }
@@ -176,6 +178,7 @@ impl<'a> Arm64<'a> {
             self_links: Vec::new(),
             cold_allocs: Vec::new(),
             images: Vec::new(),
+            fp_literals: Vec::new(),
             error: None,
         }
     }
@@ -373,6 +376,26 @@ impl Backend for Arm64<'_> {
         let stubs = nexits + 1;
         cx.be.step_exit = nexits;
         image::prepare(cx)?;
+        for k in cx.ir.iter_consts() {
+            if cx.ir.op(k) != IrOp::KFLT {
+                continue;
+            }
+            let raw = cx.ir.payload(k);
+            // A literal is eight bytes plus the load. Only pool constants whose
+            // materialization (integer immediate then fmov) would cost at least that.
+            if raw == 0 || enc::fp_imm8(raw).is_some()
+                || enc::imm_sequence(TMP, raw).map_err(asm_error)?.len() < 2
+            {
+                continue;
+            }
+            cx.be.e.align(8);
+            cx.be.e.put_u64(raw);
+            cx.be.fp_literals.push((k, cx.be.e.addr()));
+        }
+        cx.be.fp_literals.reverse();
+        if !cx.be.fp_literals.is_empty() && let Some(marks) = &mut cx.marks {
+            marks.handler_literal = Some(cx.be.e.pos());
+        }
         let top = cx.be.e.pos();
         let span = 4 * stubs as usize;
         let near_call = top.checked_sub(span + 12).ok_or(AsmError::McodeFull)?;
@@ -539,6 +562,13 @@ impl Backend for Arm64<'_> {
             cx.be.emit_quietly(enc::movi(fpr(dst), 0));
         } else if enc::fp_imm8(raw).is_some() {
             cx.be.emit_quietly(enc::fmov_imm(fpr(dst), raw));
+        } else if let Some(literal) = cx.be.fp_literals.binary_search_by_key(&k, |&(r, _)| r)
+            .ok().map(|i| cx.be.fp_literals[i].1)
+            .filter(|&literal| target::bcond_reaches(cx.be.e.addr().wrapping_sub(4), literal))
+        {
+            if let Err(error) = cx.be.e.ldr_literal_fp(fpr(dst), literal) {
+                cx.be.record(asm_error(error));
+            }
         } else {
             cx.be.emit_quietly(enc::fmov_from_gpr(fpr(dst), TMP));
             if let Err(error) = cx.be.imm(TMP, raw) {
@@ -1022,10 +1052,17 @@ fn div_pair(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     };
     // (Emitted backwards: the low dividend is moved in first.)
     cx.be.emit(Ok(enc::fdiv_2d(fpr(dst), fpr(dst), fpr(tmp))))?;
-    cx.be.emit(Ok(enc::ins_high(fpr(tmp), fpr(d2))))?;
-    cx.be.emit(Ok(enc::fp1(Fp1::Fmov, fpr(tmp), fpr(d1))))?;
-    cx.be
-        .emit(Ok(enc::ins_high(fpr(dst), fpr(n2.unwrap_or(dst)))))?;
+    if d1 == d2 {
+        cx.be.emit(Ok(enc::dup_low_2d(fpr(tmp), fpr(d1))))?;
+    } else {
+        cx.be.emit(Ok(enc::ins_high(fpr(tmp), fpr(d2))))?;
+        cx.be.emit(Ok(enc::fp1(Fp1::Fmov, fpr(tmp), fpr(d1))))?;
+    }
+    let low = cx.reg(n1);
+    if n2.is_none() && has_reg(low) {
+        return cx.be.emit(Ok(enc::dup_low_2d(fpr(dst), fpr(low))));
+    }
+    cx.be.emit(Ok(enc::ins_high(fpr(dst), fpr(n2.unwrap_or(dst)))))?;
     cx.left(dst, n1)
 }
 
@@ -2751,6 +2788,13 @@ fn load(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         _ => mem_operand(cx, ins.ref1(), 8)?,
     };
     let t = ins.t.base();
+    if !value_word && t == IrType::FLT {
+        if let Some(dst) = dst {
+            canonicalize_double(cx, fpr(dst))?;
+            cx.be.emit(enc::ldst_fp(FpMem::Ldr, fpr(dst), addr))?;
+        }
+        return Ok(());
+    }
     if !value_word || t.is_raw() {
         let Some(dst) = dst else {
             return Ok(());
@@ -2950,6 +2994,18 @@ fn profile(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
         .emit(enc::ldst(IntMem::Ldrh, TMP, Addr::Scaled(TH, TH_POLL)))
 }
 
+fn canonicalize_double(cx: &mut Cx<'_, '_>, reg: Fpr) -> Result<(), AsmError> {
+    // Ordered inputs keep their FP register (including -0 and infinities). Only a NaN
+    // needs the integer round trip to discard its payload while preserving its sign.
+    let done = cx.be.e.addr();
+    cx.be.emit(enc::fmov_from_gpr(reg, TMP))?;
+    cx.be.emit(enc::logical_imm(Logic::Orr, Width::X, TMP, TMP, abi::Value::CANON_NAN))?;
+    cx.be.emit(enc::logical_imm(Logic::And, Width::X, TMP, TMP, 1 << 63))?;
+    cx.be.emit(enc::fmov_to_gpr(TMP, reg))?;
+    cx.be.e.b_cond(Cond::Vc, done).map_err(asm_error)?;
+    cx.be.emit(Ok(enc::fcmp(false, reg, Some(reg))))
+}
+
 /// [`Backend::c_result`]: the C result in `x0`/`d0` read at its width and converted to the
 /// call's IR result in place (jit-ir.md §6.3), with `x16`/`x17` (and `d0` for a 64-bit
 /// integer) as scratch. Emitted backwards: the last instruction first.
@@ -3002,20 +3058,7 @@ fn c_result(cx: &mut Cx<'_, '_>, conv: RetAbi) -> Result<(), AsmError> {
             cx.be.emit(enc::int_to_fp(signed, Width::X, fret, ret, 0))
         }
         RetAbi::F32 | RetAbi::F64 => {
-            // A NaN becomes `Value::from_f64`'s: its sign over the quiet NaN without payload.
-            cx.be.emit(enc::fmov_from_gpr(fret, TMP))?;
-            cx.be.emit(enc::cond_select(CondSel::Csel, Width::X, TMP, TMP, TMP2, Cond::Vc))?;
-            cx.be.emit(Ok(enc::fcmp(false, fret, Some(fret))))?;
-            cx.be.emit(enc::logical_imm(
-                Logic::Orr,
-                Width::X,
-                TMP2,
-                TMP2,
-                0x7ff8_0000_0000_0000,
-            ))?;
-            cx.be
-                .emit(enc::logical_imm(Logic::And, Width::X, TMP2, TMP, 1 << 63))?;
-            cx.be.emit(enc::fmov_to_gpr(TMP, fret))?;
+            canonicalize_double(cx, fret)?;
             if conv == RetAbi::F32 {
                 cx.be.emit(Ok(enc::fcvt_d_from_s(fret, fret)))?;
             }

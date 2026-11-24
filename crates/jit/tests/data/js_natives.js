@@ -52,17 +52,20 @@ export function detaching(n) {
 }
 
 export function nans(n) {
-    const raw = new Uint8Array(16);
-    const floats = new Float64Array(raw.buffer);
-    // A signalling NaN payload (0x7ff0000000000001) and +0.
-    raw[0] = 1;
-    raw[6] = 0xf0;
-    raw[7] = 0x7f;
+    // +signalling NaN, +0, a negative quiet NaN whose payload looks like a heap tag, -0.
+    const words = new Uint32Array([1, 0x7ff00000, 0, 0, 1, 0xfffc1234, 0, 0x80000000]);
+    const floats = new Float64Array(words.buffer);
+    const out = new Float64Array(1);
+    const bits = new Uint32Array(out.buffer);
     let count = 0;
     for (let i = 0; i < n; i++) {
-        const x = floats[i & 1];
-        if (x !== x) count++;
-        else if (x === 0) count += 1000;
+        const x = floats[i & 3];
+        out[0] = x;
+        if (x !== x) {
+            if (bits[0] === 0 && bits[1] === (i & 2 ? 0xfff80000 : 0x7ff80000)) count++;
+        } else if (x === 0 && bits[1] === (i & 2 ? 0x80000000 : 0)) {
+            count += 1000;
+        }
     }
     return count;
 }

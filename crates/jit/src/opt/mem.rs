@@ -746,7 +746,7 @@ fn byte_buffer(buf: &IrBuf, mut base: IrRef) -> bool {
         let ins = buf.ins(base);
         match ins.op() {
             IrOp::FLOAD => return ins.op2 == Field::BackingData as u16,
-            IrOp::ADD if ins.t.base() == IrType::PTR => base = ins.ref1(),
+            IrOp::ADD | IrOp::AREF if ins.t.base() == IrType::PTR => base = ins.ref1(),
             _ => return false,
         }
     }
@@ -1324,7 +1324,8 @@ fn loc_same_width(buf: &IrBuf, load: IrIns, store: IrIns) -> bool {
     let width = 1_u32 << (load.op2 & XLOAD_WIDTH);
     let t = buf.ty(store.ref2());
     let stored = if t.is_value() { 8 } else { t.width() };
-    width == stored && ((load.op2 & XLOAD_VALUE != 0) == t.is_value())
+    width == stored && ((load.op2 & XLOAD_VALUE != 0) == t.is_value()
+        || (load.t.base() == IrType::FLT && t.base() == IrType::FLT))
 }
 
 /// True when `t` never holds a heap reference: `None`/bools, ints, floats and raw scalars.

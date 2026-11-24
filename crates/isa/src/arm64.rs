@@ -2083,6 +2083,14 @@ pub const fn fdiv_2d(rd: Fpr, rn: Fpr, rm: Fpr) -> u32 {
     )
 }
 
+/// `dup vd.2d, vn.d[0]`: broadcast a scalar double to both lanes.
+pub const fn dup_low_2d(rd: Fpr, rn: Fpr) -> u32 {
+    form!(
+        simd_dp::asimdins,
+        DUP_asimdins_DV_v(1, 8, rn.code(), rd.code())
+    )
+}
+
 /// `mov vd.d[1], vn.d[0]`: the low lane of `vn` into the high lane of `vd`.
 pub const fn ins_high(rd: Fpr, rn: Fpr) -> u32 {
     form!(
