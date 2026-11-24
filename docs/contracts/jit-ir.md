@@ -1722,8 +1722,10 @@ class (only the table allocation instantiates it). The `JS_TABLE_READ` (LOAD),
 `JS_TABLE_ITER` (ALLOC RAISE) rows then take `(th, leaf, table, key, value)` and only
 normalize the key and touch the table (`JsLeaf::run_on_table`): `UNBOUND` (before any
 effect, guarded `NE`) declines a key beyond `i128`; a set or add returns `None` and the
-instruction's result is the receiver. `next()` of an exact Map/Set iterator guards its class
-and calls `JS_TABLE_ITER_NEXT`. Any other receiver of a collection method (a subclass
+instruction's result is the receiver. A direct `it.next()` reads the live method: the
+trace guards its identity and definition and the receiver's exact iterator class before
+calling `JS_TABLE_ITER_NEXT`. The Map and Set prototype methods require their respective
+brands; a borrowed method on the other brand must throw. Any other receiver of a collection method (a subclass
 instance, a collection without its table) takes the generic call.
 
 ### 6.2 Allocations in traces and the GC

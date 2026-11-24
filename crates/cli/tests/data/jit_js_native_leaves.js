@@ -187,6 +187,16 @@ function evict(n, m) {
 }
 const lru = new Map([[1, 1], [2, 2], [3, 3]]);
 check(evict(100, lru) === 100 && [...lru.keys()].join() === "1097,1098,1099", "Map iterator leaves");
+const mapIteratorProto = Object.getPrototypeOf(lru.keys());
+const originalNext = mapIteratorProto.next;
+let nextCalls = 0;
+mapIteratorProto.next = () => { nextCalls++; return { value: -1 }; };
+check(evict(20, lru) === 0 && nextCalls === 20 && lru.size === 23, "changed iterator next");
+mapIteratorProto.next = Object.getPrototypeOf(s.keys()).next;
+let wrongBrand = false;
+try { evict(1, lru); } catch (e) { wrongBrand = e instanceof TypeError; }
+check(wrongBrand && lru.size === 23, "Set iterator next rejects a Map iterator");
+mapIteratorProto.next = originalNext;
 function cursors(round) {
     const m = new Map();
     for (let i = 0; i < 40; i++) m.set(i, i);

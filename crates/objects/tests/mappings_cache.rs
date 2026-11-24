@@ -451,7 +451,13 @@ fn primitive_lookup_fast_distinguishes_guard_misses_and_never_calls_python() {
         dict::lookup_fast(rt, huge, Value::from_f64((1_u64 << 60) as f64)),
         None
     );
-    assert_eq!(dict::lookup_fast(rt, huge, key), None);
+    let equal = int::from_i128(rt, 1_i128 << 60).expect("distinct equal big int");
+    assert_ne!(key, equal);
+    let allocations = rt.heap().stats().objects_allocated;
+    for query in [key, equal] {
+        assert_eq!(dict::lookup_fast(rt, huge, query), Some(Some(i(50))));
+    }
+    assert_eq!(rt.heap().stats().objects_allocated, allocations);
     let nan = Value::from_f64(f64::NAN);
     let nan_dict = new(rt);
     dict::setitem(rt, nan_dict, nan, i(60)).expect("NaN entry");
