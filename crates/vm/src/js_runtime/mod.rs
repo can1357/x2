@@ -114,7 +114,7 @@ use objects::{
 
 pub(crate) use arguments::original_arguments;
 pub use bigint::{js_bigint_binary, js_bigint_binop};
-pub(crate) use collections::MapMethod;
+pub(crate) use collections::CollectionMethod;
 pub(crate) use host::on_thread_exit;
 pub(crate) use open_class::build as build_open_class;
 pub use ops_helpers::{
@@ -131,6 +131,7 @@ pub use class_prototype::{
 };
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors};
 pub use properties::{is_accessor, own_string_storage, plain_writable, raw_readable, small_string_keys};
+pub use objects::dict::learn_plain_table;
 pub use lazy_globals::own_data;
 pub use symbols::inline_symbol_slot;
 pub use napi_hooks::{NapiHooks, addons_disabled, napi_hooks, set_addons_disabled, set_napi_hooks};

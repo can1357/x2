@@ -51,6 +51,38 @@ fn check(label: &str, script: &str, expected: &str) {
 }
 
 #[test]
+fn materialized_named_sites_recheck_keys_and_descriptors() {
+    check("materialized_named_sites", r#"
+const tag = Symbol("private");
+function row(first, value) {
+    const o = {};
+    for (let i = 0; i < 12; i++) o["field" + i] = i;
+    if (first) o.a = 99;
+    o.target = value;
+    if (!first) o.a = 99;
+    Object.defineProperty(o, tag, {value: 11});
+    return o;
+}
+function read(o) { return o.target; }
+function missing(o) { return o.optional; }
+function write(o, n) { o.target = n; }
+const a = row(true, 1), b = row(false, 2);
+for (let i = 0; i < 256; i++) {
+    const item = i % 2 ? a : b;
+    write(item, i); if (read(item) !== i || missing(item) !== undefined) throw Error("wrong entry");
+}
+delete b.target; b.other = 17; b.target = 19;
+console.log(read(a), read(b), b.a, b.other, b[tag]);
+Object.defineProperty(a, "target", {get(){return 71}, set(n){this.saved = n}, configurable:true});
+write(a, 31); console.log(read(a), a.saved, read(b));
+Object.setPrototypeOf(b, {optional: 23}); console.log(missing(a), missing(b));
+Object.defineProperty(b, "target", {value: 42, writable: false});
+try { write(b, 12); } catch {}
+console.log(read(b));
+"#, "255 19 99 17 11\n71 31 19\nundefined 23\n42\n");
+}
+
+#[test]
 fn hot_reflection_guards() {
     check("hot_reflection", r#"
 const p = {x: 3}, a = [4], hop = Object.prototype.hasOwnProperty;

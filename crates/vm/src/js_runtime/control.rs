@@ -699,6 +699,12 @@ pub(super) fn bind_step(rt: &mut Rt, state: Value, fast_index: usize, read: bool
     if super::protos::is_array_iterator(rt, state) {
         return container::next(rt, state);
     }
+    binding_step(rt, state, read)
+}
+
+// The exact binding state's native iterator hook starts here; it cannot be a
+// direct-index array or a builtin array iterator.
+fn binding_step(rt: &mut Rt, state: Value, read: bool) -> PyResult<Option<Value>> {
     let source = instance::field(rt, state, BIND_SOURCE);
     let kind = instance::field(rt, state, BIND_KIND).as_int();
     let result = match kind {
@@ -790,7 +796,7 @@ fn loop_iterator(rt: &mut Rt, value: Value) -> PyResult<Value> {
 }
 
 fn bind_next_native(rt: &mut Rt, state: Value) -> PyResult<Option<Value>> {
-    bind_step(rt, state, 0, true)
+    binding_step(rt, state, true)
 }
 
 fn bind_next_object(rt: &mut Rt, state: Value) -> PyResult<Value> {

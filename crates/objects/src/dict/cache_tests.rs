@@ -104,6 +104,33 @@ fn literal(rt: &mut Rt, template: Gc<FrozenDict>, values: &[Value]) -> Gc<Dict> 
 }
 
 #[test]
+fn materialized_prediction_checks_actual_key_and_rejects_general_tables() {
+    let mut runtime = TestRuntime::new();
+    abi::rooted(&mut *runtime.rt, 3, |rt, roots| {
+        let key = intern::intern_static(rt, "member").unwrap();
+        roots.set(0, key);
+        let other = intern::intern_static(rt, "other").unwrap();
+        roots.set(1, other);
+        roots.set(2, new(rt).unwrap());
+        let map = Gc::<Dict>::exact(roots[2]).unwrap();
+        setitem(rt, map, key, i(12)).unwrap();
+        assert!(super::learn_plain_table(rt, map));
+        assert_eq!(map.shape.get(), 0);
+        assert_eq!(map.shape.strings(), 0);
+        assert_eq!(super::plain_entry(map, 0, key), Some(i(12)));
+        assert_eq!(super::plain_entry(map, 0, other), None);
+        assert_eq!(super::plain_entry(map, 1, key), None);
+        setitem(rt, map, other, i(1)).unwrap();
+        assert!(!map.shape.plain_table());
+        delitem(rt, map, key).unwrap();
+        assert!(super::learn_plain_table(rt, map));
+        assert_eq!(super::plain_entry(map, 0, key), None);
+        setitem(rt, map, i(0), i(3)).unwrap();
+        assert!(!super::learn_plain_table(rt, map));
+    });
+}
+
+#[test]
 fn literal_shapes_share_offsets_not_identity_and_drop_on_key_changes() {
     let mut runtime = TestRuntime::new();
     let rt = &mut *runtime.rt;

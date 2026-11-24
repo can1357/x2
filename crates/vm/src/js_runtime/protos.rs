@@ -1487,21 +1487,51 @@ fn string_last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
     Ok(found.map_or_else(|| int_value(-1), index_value))
 }
 
+/// Compare only the requested UTF-16 range. A string can
+/// contain an astral character anywhere; that must not force decoding both entire
+/// strings just to reject a prefix at its first different unit.
+fn affix_at(text: Gc<Str>, needle: Gc<Str>, pos: usize, suffix: bool) -> bool {
+    if let Some(bytes) = string::narrow_units(&text) {
+        return string::narrow_units(&needle).is_some_and(|pattern| {
+            if suffix { bytes[..pos].ends_with(pattern) } else { bytes[pos..].starts_with(pattern) }
+        });
+    }
+    let count = string::utf16_len(needle);
+    let start = if suffix {
+        let Some(start) = pos.checked_sub(count) else { return false };
+        start
+    } else {
+        if count > string::utf16_len(text) - pos { return false; }
+        pos
+    };
+    (0..count).all(|i| string::utf16_unit_at(text, start + i) == string::utf16_unit_at(needle, i))
+}
+
 /// `text.startsWith(needle)` (or `endsWith`, `suffix`) without a position: UTF-16 units
 /// compared, as the method does for string arguments.
 pub fn has_affix(text: Gc<Str>, needle: Gc<Str>, suffix: bool) -> bool {
-    if let Some(bytes) = string::narrow_units(&text) {
-        return string::narrow_units(&needle).is_some_and(|pattern| {
-            if suffix { bytes.ends_with(pattern) } else { bytes.starts_with(pattern) }
-        });
-    }
-    let (units, pattern) = (utf16_units(text), utf16_units(needle));
-    if suffix { units.ends_with(&pattern) } else { units.starts_with(&pattern) }
+    affix_at(text, needle, if suffix { string::utf16_len(text) } else { 0 }, suffix)
 }
 
 enum Search { Includes, Starts, Ends }
 
 fn search_predicate(rt: &mut Rt, args: &[Value], mode: Search) -> PyResult<Value> {
+    // Exact string primitives neither coerce nor consult @@match. Keep the
+    // position-taking and general object protocols below, in specification order.
+    if arg(args, 2).is_undefined()
+        && let Some(text) = Gc::<Str>::exact(arg(args, 0))
+        && let Some(needle) = Gc::<Str>::exact(arg(args, 1))
+    {
+        match mode {
+            Search::Starts | Search::Ends => {
+                return Ok(Value::from_bool(has_affix(text, needle, matches!(mode, Search::Ends))));
+            }
+            Search::Includes if string::unit_width(text) <= 2 && string::unit_width(needle) <= 2 => {
+                return Ok(Value::from_bool(string::find_str_from(text, needle, 0).is_some()));
+            }
+            Search::Includes => {}
+        }
+    }
     let text = this_str(rt, args)?;
     if is_regexp_like(rt, arg(args, 1))? {
         let method = match mode { Search::Includes => "includes", Search::Starts => "startsWith", Search::Ends => "endsWith" };
@@ -1510,20 +1540,14 @@ fn search_predicate(rt: &mut Rt, args: &[Value], mode: Search) -> PyResult<Value
     let needle = Gc::<Str>::exact(js_to_string(rt, arg(args, 1))?).expect("ToString returns a string");
     let len = string::utf16_len(text);
     let pos = clamped(rt, arg(args, 2), len, if matches!(mode, Search::Ends) { len } else { 0 })?;
-    let result = if let Some(bytes) = string::narrow_units(&text) {
-        string::narrow_units(&needle).is_some_and(|pattern| match mode {
-            Search::Includes => string::find_str_from(text, needle, pos).is_some(),
-            Search::Starts => bytes[pos..].starts_with(pattern),
-            Search::Ends => bytes[..pos].ends_with(pattern),
-        })
-    } else {
-        let units = utf16_units(text);
-        let pattern = utf16_units(needle);
-        match mode {
-            Search::Includes => find_units(&units, &pattern, pos).is_some(),
-            Search::Starts => units[pos..].starts_with(&pattern),
-            Search::Ends => units[..pos].ends_with(&pattern),
-        }
+    let result = match mode {
+        Search::Starts => affix_at(text, needle, pos, false),
+        Search::Ends => affix_at(text, needle, pos, true),
+        // A code-point search is also a UTF-16 search if neither string has
+        // astral characters. Otherwise the pattern may match half a surrogate pair.
+        Search::Includes if string::unit_width(text) <= 2 && string::unit_width(needle) <= 2 =>
+            string::find_str_from(text, needle, pos).is_some(),
+        Search::Includes => find_units(&utf16_units(text), &utf16_units(needle), pos).is_some(),
     };
     Ok(Value::from_bool(result))
 }

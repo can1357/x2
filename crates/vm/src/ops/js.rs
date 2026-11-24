@@ -369,6 +369,9 @@ unsafe fn train_attr(
         }
         // SAFETY: the published frame roots the code and operands.
         unsafe { js_cache::install(&mut vm.rt, owner, form, state, storage, plan) };
+        if form == Op::JS_GET_PROP_CACHED {
+            unsafe { js_cache::set_load_shortcut(&mut *site) };
+        }
     }
 }
 
@@ -466,6 +469,9 @@ unsafe fn train_elem(
         let plan = js_cache::probe_elem(&mut vm.rt, object, key, form.canonical() == Op::JS_GET_ELEM);
         // SAFETY: the published frame roots the code and operands.
         unsafe { js_cache::install(&mut vm.rt, owner, form, state, storage, plan) };
+        if form == Op::JS_GET_ELEM_CACHED {
+            unsafe { js_cache::set_element_shortcut(&mut *site) };
+        }
     }
 }
 

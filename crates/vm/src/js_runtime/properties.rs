@@ -195,10 +195,18 @@ impl Property {
     }
 }
 
+/// The descriptor table may grow during the write and an allocation observer can
+/// reenter JS. Also retire a proof learned during that callback, after publication.
+pub(super) fn metadata_set(rt: &mut Rt, target: Gc<Dict>, data: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
+    let result = dict::setitem(rt, data, key, value);
+    target.shape.forget_plain_table();
+    result
+}
+
 fn metadata(rt: &mut Rt, target: Gc<Dict>) -> PyResult<Gc<Dict>> {
     if let Some(existing) = dict::metadata(target) {
         // The caller may write arbitrary descriptor or prototype state to this table.
-        if target.shape.strings() != 0 {
+        if target.shape.strings() != 0 || target.shape.plain_table() {
             dict::invalidate_keys_version(rt, target);
         }
         return Ok(existing);
@@ -356,7 +364,7 @@ pub(super) fn try_set_prototype(rt: &mut Rt, target: Gc<Dict>, value: Value) -> 
     // Caches accepting the dict (`raw_readable`) guard its keys version.
     dict::invalidate_keys_version(rt, target);
     let data = metadata(rt, target)?;
-    dict::setitem(rt, data, PROTOTYPE, value)?;
+    metadata_set(rt, target, data, PROTOTYPE, value)?;
     // Replacing an override keeps the table's keys: its keys version, which compiled
     // prototype walks guard in place of the override's identity, must change anyway.
     dict::invalidate_keys_version(rt, data);
@@ -396,7 +404,7 @@ pub(super) fn prevent_extensions(rt: &mut Rt, object: Gc<Dict>) -> PyResult<()> 
     // Caches accepting the dict (`raw_readable`) guard its keys version.
     dict::invalidate_keys_version(rt, object);
     let data = metadata(rt, object)?;
-    dict::setitem(rt, data, NOT_EXTENSIBLE, Value::TRUE)
+    metadata_set(rt, object, data, NOT_EXTENSIBLE, Value::TRUE)
 }
 
 /// Ordinary `[[GetPrototypeOf]]` of any value that is not a proxy (`Object.getPrototypeOf`
@@ -540,15 +548,17 @@ pub(super) fn object_prevent_extensions(rt: &mut Rt, object: Value) -> PyResult<
 /// of their own are non-enumerable.
 pub(super) fn hide_entries(rt: &mut Rt, target: Gc<Dict>) -> PyResult<()> {
     let data = metadata(rt, target)?;
-    dict::setitem(rt, data, hidden(), Value::TRUE)
+    metadata_set(rt, target, data, hidden(), Value::TRUE)
 }
 
 /// Whether raw reads of `target`'s entries mean what they say despite its metadata: no
 /// accessor and no `[[Prototype]]` override (attributes such as non-enumerability or a
 /// builtin prototype's non-writable `length` change nothing a read sees). Every change of
 /// the metadata changes the dict's keys version, which the caches accepting it guard.
+#[inline]
 pub fn raw_readable(rt: &Rt, target: Gc<Dict>) -> bool {
-    metadata_entries_all(rt, target, |flags| flags & ACCESSOR == 0)
+    target.shape.plain_table() || dict::metadata(target).is_none()
+        || metadata_entries_all(rt, target, |flags| flags & ACCESSOR == 0)
 }
 
 /// Whether the present key `key` of JS storage `target` may be an accessor, whose raw entry
@@ -556,6 +566,7 @@ pub fn raw_readable(rt: &Rt, target: Gc<Dict>) -> bool {
 /// answer (every metadata change changes it). Conservative when the descriptor table needs
 /// a slow lookup.
 pub fn is_accessor(rt: &Rt, target: Gc<Dict>, key: Value) -> bool {
+    if key.is_str() && target.shape.plain_table() { return false; }
     let Some(data) = dict::metadata(target) else {
         return false;
     };
@@ -725,7 +736,7 @@ pub(super) fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property
     dict::invalidate_keys_version(rt, target);
     let data = metadata(rt, target)?;
     dict::mark_accessor(rt, target);
-    record_accessor(rt, data, key, property)
+    record_accessor(rt, target, data, key, property)
 }
 
 fn save_data_flags(rt: &mut Rt, target: Gc<Dict>, key: Value, flags: u32) -> PyResult<()> {
@@ -737,7 +748,7 @@ fn save_data_flags(rt: &mut Rt, target: Gc<Dict>, key: Value, flags: u32) -> PyR
         dict::invalidate_keys_version(rt, target);
         metadata(rt, target)?
     };
-    dict::setitem(rt, data, key, int_value(i64::from(flags)))
+    metadata_set(rt, target, data, key, int_value(i64::from(flags)))
 }
 
 /// Defines the accessor `key` of a builtin prototype that is never a namespace
@@ -750,17 +761,17 @@ pub(super) fn save_intrinsic_accessor(rt: &mut Rt, target: Gc<Dict>, key: Value,
     store_js(rt, target, key, Value::UNDEFINED)?;
     dict::invalidate_keys_version(rt, target);
     let data = metadata(rt, target)?;
-    record_accessor(rt, data, key, property)
+    record_accessor(rt, target, data, key, property)
 }
 
 /// Records the accessor `property` of `key` in the descriptor table `data`.
-fn record_accessor(rt: &mut Rt, data: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {
+fn record_accessor(rt: &mut Rt, target: Gc<Dict>, data: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {
     rooted(rt, 2, |rt, roots| {
         roots.set(0, property.getter);
         roots.set(1, property.setter);
         let flags = int_value(i64::from(property.flags));
         let descriptor = tuple::from_slice(rt, &[flags, property.getter, property.setter])?;
-        dict::setitem(rt, data, key, descriptor)
+        metadata_set(rt, target, data, key, descriptor)
     })
 }
 
@@ -783,7 +794,7 @@ pub(super) fn save_explicit(rt: &mut Rt, target: Gc<Dict>, key: Value, property:
 pub(super) fn override_prototype(rt: &mut Rt, target: Gc<Dict>, proto: Value) -> PyResult<()> {
     dict::invalidate_keys_version(rt, target);
     let data = metadata(rt, target)?;
-    dict::setitem(rt, data, PROTOTYPE, proto)
+    metadata_set(rt, target, data, PROTOTYPE, proto)
 }
 
 /// A property descriptor whose absent fields are `None` (ES `Property Descriptor`).

@@ -131,7 +131,9 @@ pub(super) enum Plan {
     ClassPrototype { version: u32, prototype: Value },
     NativeGetter { address: usize, version: u32, descriptor: Value },
     Getter { version: u32, descriptor: Value },
-    AbsentDict { receiver: DictGuard, prototype: DictGuard },
+    AbsentDict { receiver: DictGuard, prototype: DictGuard, plain_name: Option<Value> },
+    // A named site on materialized objects: the index is a hint, not a guard.
+    PlainEntry { index: u32, name: Value },
     // `proto_type == 0` means exact dict; the only other permitted type is JsProtoDict
     // itself, never its accessor-bearing subtype.
     Dict { guard: DictGuard, index: u32, proto_type: usize },
@@ -395,6 +397,11 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
 pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan> {
     if js_runtime::uses_instance_descriptors(rt, object) { return None; }
     if let Some(map) = Gc::<Dict>::downcast(object) {
+        if object.is_dict() && dict::learn_plain_table(rt, map)
+            && let Some(index) = exact_entry(rt, map, name)
+        {
+            return Some(Plan::PlainEntry { index, name });
+        }
         if let Some(plan) = data_entry(rt, object, map, name, op != Op::JS_SET_PROP) {
             return Some(plan);
         }
@@ -408,7 +415,9 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
             if let Some(prototype) = absent_guard(rt, proto)
                 && dict::find_fast(rt, proto, name)?.is_none()
             {
-                return Some(Plan::AbsentDict { receiver, prototype });
+                return Some(Plan::AbsentDict {
+                    receiver, prototype, plain_name: map.shape.plain_table().then_some(name),
+                });
             }
         }
         if op == Op::JS_LOAD_METHOD {
@@ -516,6 +525,9 @@ pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value, read: bool) -> 
         return Some(Plan::ArrayIndex);
     }
     if let Some(map) = Gc::<Dict>::downcast(object) {
+        if read && object.is_dict() && key.is_str() && map.shape.strings() == 0 {
+            dict::learn_plain_table(rt, map);
+        }
         return data_entry(rt, object, map, key, read);
     }
     js_runtime::inline_symbol_slot(rt, object, key).map(|(version, index)| Plan::Symbol { version, index })
@@ -578,6 +590,7 @@ fn guarded_elem_key(map: Gc<Dict>, index: u32, key: Value, leaf: bool) -> bool {
 #[inline(always)]
 fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
     match *plan {
+        Plan::PlainEntry { index, name } => dict::plain_entry(Gc::<Dict>::exact(object)?, index, name),
         Plan::ClassStatic { version, member } => {
             if Gc::<Type>::downcast(object)?.version.get() != version { return None; }
             match member {
@@ -589,12 +602,17 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
             }
         }
         Plan::ClassPrototype { version, prototype } if Gc::<Type>::downcast(object)?.version.get() == version => Some(prototype),
-        Plan::AbsentDict { receiver, prototype } => {
+        Plan::AbsentDict { receiver, prototype, plain_name } => {
             let map = Gc::<Dict>::exact(object)?;
+            if !receiver.matches(map) {
+                // A different validated table can have different keys and insertion order.
+                let name = plain_name.filter(|_| map.shape.plain_table())?;
+                if let Some(value) = dict::lookup_fast(rt, map, name)? { return Some(value); }
+            }
             let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
             // Training refused a `[[Prototype]]` override; any metadata change invalidates the
             // keys guard.
-            (receiver.matches(map) && prototype.matches(proto)
+            (prototype.matches(proto)
                 && object != js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY))
                 .then_some(Value::UNDEFINED)
         }
@@ -677,34 +695,97 @@ fn active_attr_cache(site: &AttrCache) -> Option<&JsCache> {
     Some(unsafe { &*active(site.state, site.js)? })
 }
 
-/// The fast handlers only try way 0 of a monomorphic site. The generic handler
-/// re-runs the instruction on a polymorphic site or a miss.
+/// Copy the common named-load guard beside the site's operands. Its hot path need
+/// not chase and decode a separate polymorphic plan just to read one own slot.
+pub(super) fn set_load_shortcut(site: &mut AttrCache) {
+    let Some(plan) = active_attr_cache(site).and_then(|cache| cache.plans().first()).copied() else {
+        site.aux_version = 0;
+        return;
+    };
+    let (guard, index) = match plan {
+        Plan::PlainEntry { index, .. } => (dict::DictShape::PLAIN_TABLE, index),
+        Plan::Dict { guard: DictGuard::StringSlots(shape) | DictGuard::Shape(shape), index, proto_type: 0 } =>
+            (shape, index),
+        _ => (0, 0),
+    };
+    site.aux_version = u32::from(guard);
+    site.index = index;
+}
+
+pub(super) fn set_element_shortcut(site: &mut ItemCache) {
+    site.aux = u32::from(
+        active(site.state, site.js).is_some_and(|ptr| {
+            // SAFETY: attached action buffer of the active item site.
+            matches!(unsafe { &*ptr }.plans(), [Plan::ArrayIndex])
+        })
+    );
+}
+
 #[inline(always)]
-fn monomorphic_plan(site: &AttrCache) -> Option<&Plan> {
+fn load_shortcut(site: &AttrCache, object: Value) -> Option<Value> {
+    let map = Gc::<Dict>::exact(object)?;
+    let guard = site.aux_version;
+    if guard == u32::from(dict::DictShape::PLAIN_TABLE) {
+        return dict::plain_entry(map, site.index, site.name);
+    }
+    if guard != 0 && guard == u32::from(map.shape.strings()) {
+        // SAFETY: the site's string layout fixes the live inline offset.
+        return Some(unsafe { dict::inline_value_at(map, site.index) });
+    }
+    None
+}
+
+/// Try the first way in the threaded leaf even on a polymorphic site. Other ways
+/// are checked by the generic handler, without counting a false miss.
+#[inline(always)]
+fn first_plan(site: &AttrCache) -> Option<&Plan> {
     let cache = active_attr_cache(site)?;
-    (cache.len() == 1).then_some(&cache.plans[0])
+    (cache.len() != 0).then_some(&cache.plans[0])
 }
 
 #[inline(always)]
 pub(super) fn get_prop_mono(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
-    prop_value(rt, monomorphic_plan(site)?, object)
+    if site.aux_version != 0 {
+        return (site.state.counter == SPECIALISED).then(|| load_shortcut(site, object)).flatten();
+    }
+    prop_value(rt, first_plan(site)?, object)
 }
 
 #[inline(always)]
 pub(super) fn load_method_mono(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Value, Value)> {
-    method_value(rt, monomorphic_plan(site)?, object)
+    method_value(rt, first_plan(site)?, object)
 }
 
 #[inline(always)]
 pub(super) fn set_prop_mono(rt: &Rt, site: &AttrCache, object: Value, value: Value) -> bool {
-    let Some(plan) = monomorphic_plan(site) else { return false };
+    let Some(plan) = first_plan(site) else { return false };
     store_prop(rt, plan, object, value, true)
 }
 
 /// Reads a live property through a guarded site action; `None` leaves all effects to the caller.
 #[inline(always)]
 pub fn get_prop_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
-    for plan in active_attr_cache(site)?.plans() {
+    if site.aux_version != 0 && site.state.counter == SPECIALISED
+        && let Some(value) = load_shortcut(site, object)
+    {
+        return Some(value);
+    }
+    let plans = active_attr_cache(site)?.plans();
+    for plan in plans {
+        if let Plan::PlainEntry { index, name } = *plan {
+            if let Some(map) = Gc::<Dict>::exact(object) && dict::learn_plain_table(rt, map) {
+                if let Some(value) = dict::plain_entry(map, index, name) { return Some(value); }
+                // Different insertion order: use the current table rather than spending
+                // the site's miss budget on irrelevant differences in key order.
+                if let Some(value) = dict::lookup_fast(rt, map, name)? { return Some(value); }
+            }
+            continue;
+        }
+        if matches!(plan, Plan::AbsentDict { plain_name: Some(_), .. })
+            && let Some(map) = Gc::<Dict>::exact(object) && !map.shape.plain_table()
+        {
+            dict::learn_plain_table(rt, map);
+        }
         if let Some(value) = prop_value(rt, plan, object) {
             return Some(value);
         }
@@ -753,6 +834,20 @@ pub fn load_method_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Valu
 pub fn set_prop_hit(rt: &Rt, site: &AttrCache, object: Value, value: Value) -> bool {
     let Some(cache) = active_attr_cache(site) else { return false };
     for plan in cache.plans() {
+        if let Plan::PlainEntry { name, index } = *plan {
+            if let Some(map) = Gc::<Dict>::exact(object) && dict::learn_plain_table(rt, map) {
+                let index = if dict::plain_entry(map, index, name).is_some() {
+                    Some(index)
+                } else {
+                    exact_entry(rt, map, name)
+                };
+                if let Some(index) = index {
+                    // SAFETY: a current own data entry on a mutable exact dict.
+                    return unsafe { indexed_store(rt, map, index, value, false) };
+                }
+            }
+            continue;
+        }
         if store_prop(rt, plan, object, value, false) {
             return true;
         }
@@ -763,6 +858,11 @@ pub fn set_prop_hit(rt: &Rt, site: &AttrCache, object: Value, value: Value) -> b
 #[inline(always)]
 fn store_prop(rt: &Rt, plan: &Plan, object: Value, value: Value, leaf: bool) -> bool {
     match *plan {
+        Plan::PlainEntry { index, name } => Gc::<Dict>::exact(object).is_some_and(|map| {
+            dict::plain_entry(map, index, name).is_some() &&
+                // SAFETY: certified data-only string property at this live index.
+                unsafe { indexed_store(rt, map, index, value, leaf) }
+        }),
         Plan::Dict { guard, index, proto_type } => dict_plan(object, guard, proto_type)
             // SAFETY: the plan guard pins the live entry on this mutable dict.
             .is_some_and(|map| unsafe { indexed_store(rt, map, index, value, leaf) }),
@@ -813,6 +913,9 @@ pub fn get_elem_hit(site: &ItemCache, object: Value, key: Value) -> Option<Value
 
 #[inline(always)]
 pub(super) fn get_elem(site: &ItemCache, object: Value, key: Value, leaf: bool) -> Option<Value> {
+    if site.aux == 1 && site.state.counter == SPECIALISED {
+        return array_load(Gc::<List>::exact(object)?, array_index(key)?);
+    }
     // SAFETY: only a live site buffer can be published as active, rooted by the running code.
     let cache = unsafe { &*active(site.state, site.js)? };
     cache.plans().iter().find_map(|&plan| match plan {
@@ -823,7 +926,13 @@ pub(super) fn get_elem(site: &ItemCache, object: Value, key: Value, leaf: bool) 
         Plan::Dict { guard, index, proto_type } => {
             let map = dict_plan(object, guard, proto_type)?;
             // SAFETY: the guard pins the entry and the current key compares equal to its key.
-            guarded_elem_key(map, index, key, leaf).then(|| unsafe { guard.value_at(map, index) })
+            if guarded_elem_key(map, index, key, leaf) {
+                return Some(unsafe { guard.value_at(map, index) });
+            }
+            // Different name at a computed site. On a literal's complete string
+            // projection this is a lookup, not a miss that should disable the site.
+            (map.shape.strings() != 0 || map.shape.plain_table())
+                .then(|| dict::get_str(map, Gc::<Str>::exact(key)?)).flatten()
         }
         _ => None,
     })

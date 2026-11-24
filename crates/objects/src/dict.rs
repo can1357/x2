@@ -82,6 +82,22 @@ impl DictShape {
     /// additional symbol entries. Only the string slots are still at inline offsets.
     pub const SYMBOL_SUFFIX: u16 = 1 << 15;
 
+    /// A materialized exact dict checked for ordinary named JS access. Unlike an
+    /// inline shape this says nothing about the position or presence of any key.
+    pub const PLAIN_TABLE: u16 = Self::SYMBOL_SUFFIX;
+
+    #[inline(always)]
+    pub fn plain_table(&self) -> bool {
+        self.0.get() == Self::PLAIN_TABLE
+    }
+
+    /// Foreign metadata may have changed without editing this dict's own keys.
+    pub fn forget_plain_table(&self) {
+        if self.plain_table() {
+            self.set(0);
+        }
+    }
+
     /// Complete immutable key layout; zero when key identity, arity or order could vary.
     #[inline(always)]
     pub fn get(&self) -> u16 {
@@ -97,7 +113,7 @@ impl DictShape {
 
     #[inline(always)]
     fn projected(&self) -> bool {
-        self.0.get() >= Self::SYMBOL_SUFFIX
+        self.0.get() > Self::SYMBOL_SUFFIX
     }
 
     #[inline(always)]
@@ -428,7 +444,7 @@ impl Dict {
     /// private table. An inline receiver shares the template's table and owns none.
     #[inline(always)]
     fn attached_metadata(&self) -> Option<Gc<Dict>> {
-        if self.inline() {
+        if self.mode.get() & MODE_METADATA == 0 {
             None
         } else {
             self.private_table().and_then(|table| table.metadata.get())
@@ -1752,6 +1768,60 @@ fn set_entry_value(rt: &Rt, dict: Gc<Dict>, index: usize, value: Value) {
             rt.barrier_range(dict, dict.entries_len(), index..index + 1);
         }
     }
+}
+
+/// Certify that this materialized exact dict contains only string and identity-symbol
+/// keys, and that foreign metadata, if present, applies only to symbols. Exact JS
+/// named reads and overwrites then need no descriptor or arbitrary Python comparison.
+pub fn learn_plain_table(rt: &Rt, dict: Gc<Dict>) -> bool {
+    if dict.shape.plain_table() { return true; }
+    if dict.shape.strings() != 0 || dict.ty() != rt.ty(BuiltinType::Dict)
+        || dict.keys_version.get() == KEYS_UNCACHEABLE
+        || dict.mode.get() & (MODE_INLINE | MODE_TEMPLATE | MODE_WATCHED) != 0
+    {
+        return false;
+    }
+    let symbol_ty = rt.shared.get().literal_shapes.symbol_type;
+    let is_symbol = |key: Value| key.is_obj() && Some(rt.type_of(key)) == symbol_ty;
+    // Bound the cost of learning on a cold or adversarial object.
+    if dict.entries_len() > 128 { return false; }
+    if let Some(meta) = dict.attached_metadata() {
+        if meta.entries_len() > 16 { return false; }
+        for i in 0..meta.entries_len() {
+            let info = meta.entry_unhashed(i);
+            if info.key != Value::MISSING && (!is_symbol(info.key) || !info.value.is_int()) {
+                return false;
+            }
+        }
+    }
+    for i in 0..dict.entries_len() {
+        let entry = dict.entry_unhashed(i);
+        if (!entry.key.is_str() && entry.key != Value::MISSING && !is_symbol(entry.key))
+            || rt.is_lazy_import(entry.value)
+        {
+            return false;
+        }
+    }
+    dict.shape.set(DictShape::PLAIN_TABLE);
+    true
+}
+
+/// Validate a predicted entry on the current receiver, not a previous object's
+/// layout. No probe-chain equality can be observable on a certified plain table.
+#[inline(always)]
+pub fn plain_entry(dict: Gc<Dict>, index: u32, name: Value) -> Option<Value> {
+    if !dict.shape.plain_table() || !name.is_str() { return None; }
+    let table = dict.private_table()?;
+    if index as usize >= table.entries_len.get() { return None; }
+    let words = 2 + usize::from(dict.general());
+    // SAFETY: a materialized table with a checked index: key and value are the
+    // last two words of both entry formats, including a deleted entry's hole.
+    let pair = unsafe { table.entries.get().add((index as usize + 1) * words - 2) };
+    let key = unsafe { pair.read() };
+    if key != name && string::eq_short(Gc::<Str>::exact(key)?, Gc::<Str>::exact(name)?) != Some(true) {
+        return None;
+    }
+    Some(unsafe { pair.add(1).read() })
 }
 
 /// Probes an exact string without Python calls or allocation.

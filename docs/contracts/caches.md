@@ -188,6 +188,30 @@ or deleting a JS symbol, or installing data attributes on that symbol, preserves
 this index. Keys-version dependencies still invalidate on these changes. Arbitrary
 Python keys cannot train a projection; watchers and lazy stores disable it.
 
+**Materialized JS named properties.** `PlainEntry` predicts an insertion-order
+index across exact dictionaries. The `PLAIN_TABLE` certificate (objects.md),
+a bounds check, and an exact-string key comparison on the *current table*
+prove that the live slot is the requested data property. A different key order
+falls back to probing; an absent result additionally guards the end of the
+prototype chain. Neither an entry pointer nor a query result is cached.
+
+**JS site fields (shared by all tiers).** A `JS_GET_PROP` `AttrCache` with
+`state.counter == SPECIALISED` mirrors its first PIC way in `aux_version` and
+`index`. `aux_version` is **not** a dictionary keys version:
+
+| `aux_version` | Guard required before reading `index` |
+|---|---|
+| `0` | No scalar plan; use the JS PIC. |
+| `1..0x8000` (exclusive upper bound) | Exact dict with `shape.strings() == aux_version`; read the inline value at `index`. This includes a literal's symbol projection. |
+| `0x8000` (`DictShape::PLAIN_TABLE`) | Exact dict with `shape.plain_table()`; check `index < entries_len` **and** the live key at that index against the site's rooted `name`, then read the materialized entry. There is no inline value offset. |
+
+Only JS cache training writes those two fields on these sites. Consumers must
+not replace them with an independent baseline or trace plan. A miss leaves the
+PIC available, including its other ways; poison and failures retire the shortcut.
+At a specialized `JS_GET_ELEM` site, `ItemCache.aux == 1` means its only way is
+an exact-array element load (nonnegative immediate index, in bounds and not a
+hole). This is a separate site from a Python subscript or slice-fusion site.
+
 **JS method loads (`JS_LOAD_METHOD_CACHED`, `ops::js_cache`).** A receiver whose JS lookup is
 Python's (`js_runtime::uses_python_methods`: a plain heap object or tuple outside the dict,
 proxy, promise, typed array/buffer, `BigInt`, generator, callable and class-prototype

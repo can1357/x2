@@ -287,6 +287,19 @@ pub unsafe fn ITER_NEXT_NATIVE<O: Operands>(st: &mut St, o: O) -> Ctl {
     generic!(st, o);
     // SAFETY: B is a verified register.
     let iterator = unsafe { st.r(o.b()) };
+    // SAFETY: the running code roots the site; native versions are unique per type.
+    let version = unsafe { (*iter_site(st, o.c())).native_version };
+    if version != 0 {
+        let ty = unsafe { Rt::type_of_thread(st.th, iterator) };
+        if ty.version.get() == version && let Some(body) = ty.iternext.get() {
+            let jump = unsafe { st.fetch().x_displacement() };
+            if let Some(value) = slow_opt!(st, o, next_body(st.th, iterator, body)) {
+                unsafe { st.w(o.a(), value) };
+                branch!(st, o, jump);
+            }
+            return Ctl::Next;
+        }
+    }
     let dict_iterator = Gc::<DictIter>::downcast(iterator);
     if let Some(it) = dict_iterator
         && let Some(step) = dict::next_leaf(it)
@@ -491,6 +504,16 @@ unsafe extern "C" fn leaf_tuple(th: *mut Thread, row: *const iter_rows::LeafRow)
     objects::to_abi(row.into_tuple(rt))
 }
 
+/// `container::next` after the site's type guard selects an exact native body.
+#[cold]
+#[inline(never)]
+unsafe fn next_body(th: *mut Thread, iterator: Value, body: objects::IterNextFn) -> u64 {
+    let rt = unsafe { Rt::from_thread(th) };
+    let result = body(rt, iterator);
+    if result.is_err() && rt.catch(Exc::StopIteration) { Value::MISSING.to_bits() }
+    else { lookup_to_abi(result) }
+}
+
 /// `ITER_NEXT_NATIVE`'s advancement: `container::next` tries the exact type's native body or
 /// probe before using the slot. The item, `MISSING` when exhausted, or `ERR`.
 ///
@@ -598,7 +621,16 @@ unsafe fn specialize(th: *mut Thread, iterator: Value, site: *mut IterCache) {
             .is_some_and(|object| object.kind() == GenKind::Generator)
         {
             Some((Op::ITER_NEXT_GEN, Op::ITER_NEXT_LIST))
-        } else if native_next_of(th, iterator).is_some() {
+        } else if let Some(row) = native_next_of(th, iterator) {
+            let ty = rt.type_of(iterator);
+            (*site).native_version = if row.is_none() && ty.iternext.get().is_some()
+                && !matches!(family_of(iterator), Some(ObjKind::SeqIter | ObjKind::RangeIter | ObjKind::DictIter | ObjKind::SetIter | ObjKind::Generator))
+                && !dunder::iteration_may_call(VmThread::from_thread_ref(th), iterator)
+            {
+                ty.version.get()
+            } else {
+                0
+            };
             Some((Op::ITER_NEXT_NATIVE, Op::ITER_NEXT_LIST))
         } else {
             None

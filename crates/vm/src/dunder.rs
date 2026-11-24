@@ -508,6 +508,11 @@ pub struct IterCall {
     pub filter: bool,
 }
 
+/// Only these two iterator types have a continuation-frame step.
+pub(crate) fn iteration_may_call(vm: &VmThread, iterator: Value) -> bool {
+    vm.is_registered_exact(iterator, &MAP_TYPE) || vm.is_registered_exact(iterator, &FILTER_TYPE)
+}
+
 /// The [`IterCall`] of `ITER_NEXT_NATIVE` on `iterator`.
 ///
 /// That is an exact `map` over one iterator or an exact `filter`, whose function is an exact Python function of fast arity 1 and whose

@@ -487,22 +487,22 @@ pub fn js_truthy(val: Value) -> bool {
 
 /// `===`.
 pub fn js_strict_eq(a: Value, b: Value) -> bool {
-    if let (Some(x), Some(y)) = (bigint::integer(a), bigint::integer(b)) {
-        return objects::numeric::compare(x, y, RichOp::Eq);
+    if a == b {
+        return !a.is_float() || !a.as_f64().is_nan();
     }
-    if a.is_int() && b.is_int() {
-        return a == b;
+    if let Some(x) = Gc::<Str>::exact(a) {
+        return Gc::<Str>::exact(b).is_some_and(|y| string::eq(x, y));
     }
     if let (Some(x), Some(y)) = (number_of(a), number_of(b)) {
         return x == y;
     }
-    if let (Some(x), Some(y)) = (Gc::<Str>::exact(a), Gc::<Str>::exact(b)) {
-        return string::eq(x, y);
+    if let (Some(x), Some(y)) = (bigint::integer(a), bigint::integer(b)) {
+        return objects::numeric::compare(x, y, RichOp::Eq);
     }
     if a.is_bigint() && b.is_bigint() {
         return int::exact_order(a, b) == Some(core::cmp::Ordering::Equal);
     }
-    a == b
+    false
 }
 
 /// `SameValueZero` (`includes`, `Map`/`Set` keys): `===` except `NaN` equals itself.

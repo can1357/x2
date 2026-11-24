@@ -44,6 +44,15 @@ still sees the symbol entries as ordinary identity keys. A non-symbol structural
 watcher, lazy value, or descriptor change affecting strings spills the live prefix to
 the detached table and invalidates its guards. No extra word is reserved in a literal.
 
+The raw shape word `0x8000` (a zero string shape with the suffix bit set) is
+distinct from a projected literal. It certifies a *materialized exact dict*
+whose keys are exact strings or primitive identity symbols, with at most
+symbol data descriptors, no prototype override, watchers, or lazy values.
+Both complete-shape and string-shape queries return zero. This certificate
+does **not** fix offsets, key order, arity, or presence. Changing the keys,
+storage, or descriptor state retires it. JS sites may learn it again by
+checking the current table; the ordinary hashed path remains valid throughout.
+
 Strings: intern identifiers, attribute/global names and `sys.intern` only (weak table). Hash is SipHash-1-3 with a per-process key, computed lazily, cached. Dict lookups with an interned key try pointer equality first.
 
 Numbers: Python floor division and modulo, exact int/float comparison, `hash(1) == hash(1.0) == hash(True)`, shortest-round-trip `repr` (report 01 §3). Do not copy LuaJIT's number formatting or parsing.

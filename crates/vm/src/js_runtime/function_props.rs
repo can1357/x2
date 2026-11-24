@@ -287,7 +287,7 @@ pub(super) fn delete(rt: &mut Rt, function: Gc<Function>, key: Value) -> PyResul
         properties::forget(rt, storage, key)?;
         if builtin(function, key).is_some() {
             let data = properties::metadata_of(rt, storage)?;
-            dict::setitem(rt, data, key, DELETED)?;
+            properties::metadata_set(rt, storage, data, key, DELETED)?;
         }
         Ok(Ok(()))
     })

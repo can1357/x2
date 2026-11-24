@@ -281,6 +281,7 @@ pub struct AttrCache {
     /// module namespace's `keys_version`.
     /// Field plans (`LOAD_ATTR_SLOT`, `STORE_ATTR_SLOT`):
     /// 1 for an `Instance`-family receiver (unchecked field access), 0 otherwise.
+    /// On a JS named-load site, zero or the first way's string-slot/PLAIN_TABLE guard.
     pub aux_version: u32,
     /// The method function or class attribute value; `None` when empty. Untraced while
     /// `type_version` guards it (read only after the guard matched the live receiver).
@@ -440,6 +441,7 @@ pub struct ItemCache {
     /// that slice register is dead after the subscript (memoised by the slice fusion in
     /// `ops::data::containers`; 0 until decided). On a constant-key site with a dict
     /// guard this is the guarded entry index. The verifier assigns each site to one PC.
+    /// On a JS element load, 1 denotes a monomorphic exact-array index plan.
     pub aux: u32,
     /// Constant-string subscript guard. Holds no GC references.
     pub(crate) dict: Option<DictGuard>,
@@ -478,6 +480,8 @@ pub struct IterCache {
     pub fusion: u8,
     /// Quickening state.
     pub state: SiteState,
+    /// A type with only a plain native next body (no row fusion or continuation).
+    pub native_version: u32,
 }
 
 /// An array owned by a code object inside one of its blocks, kept as its byte offset there
@@ -3441,6 +3445,7 @@ pub fn materialise(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
                 site: code.iter_site_kind(site),
                 fusion: 0,
                 state,
+                native_version: 0,
             }),
         );
     }

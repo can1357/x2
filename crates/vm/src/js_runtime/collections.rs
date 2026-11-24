@@ -225,20 +225,26 @@ pub(super) static MAP_METHODS: &[MethodDef] = &[
     MethodDef::getter("size", size),
 ];
 
-/// An exact Map method with an allocation-free interpreter path.
+/// An exact Map or Set method with an allocation-free interpreter path.
 #[derive(Clone, Copy)]
 #[repr(u32)]
-pub(crate) enum MapMethod {
+pub(crate) enum CollectionMethod {
     Get = 1,
     Set,
     Has,
     Delete,
 }
 
-impl MapMethod {
+impl CollectionMethod {
     pub(crate) fn plan(rt: &Rt, receiver: Gc<Type>, def: &'static MethodDef) -> Option<Self> {
-        if Some(receiver) != type_rt(rt, &JS_MAP_TYPE)
-            || !MAP_METHODS.iter().any(|entry| core::ptr::eq(entry, def))
+        let methods = if Some(receiver) == type_rt(rt, &JS_MAP_TYPE) {
+            MAP_METHODS
+        } else if Some(receiver) == type_rt(rt, &JS_SET_TYPE) {
+            SET_METHODS
+        } else {
+            return None;
+        };
+        if !methods.iter().any(|entry| core::ptr::eq(entry, def))
         {
             return None;
         }
@@ -255,7 +261,7 @@ impl MapMethod {
     /// native body (lazy storage, key conversion, watched store, insertion or compaction).
     ///
     /// # Safety
-    /// The receiver's exact type is the Map class checked by [`Self::plan`].
+    /// The receiver's exact Map or Set type is the one checked by [`Self::plan`].
     #[inline(always)]
     pub(crate) unsafe fn run(
         self,
@@ -264,7 +270,7 @@ impl MapMethod {
         key: Value,
         value: Value,
     ) -> Option<Value> {
-        // SAFETY: the exact Map has this private field. Only `new_storage` populates it.
+        // SAFETY: both exact collection types have this field. Only `new_storage` populates it.
         let storage = unsafe { instance::field_unchecked(receiver, STORAGE) };
         if storage.is_unbound() {
             return None;

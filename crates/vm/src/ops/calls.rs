@@ -30,7 +30,7 @@ use crate::code::{self, CallCache, Code, call_site, global_site, running_code};
 use crate::frame;
 use crate::function::{self, Function, FunctionField, NO_FAST_ARITY, frame_function};
 use crate::generator::{self, AnyGen, GenKind, GenState};
-use crate::js_runtime::{self, JsNewPlan, MapMethod};
+use crate::js_runtime::{self, JsNewPlan, CollectionMethod};
 use crate::operand::Operands;
 use crate::quicken;
 use crate::slow::{branch, generic, recursion_error, slow};
@@ -266,10 +266,10 @@ pub const AUX_ASYNC_NEXT: u32 = 1 << 13;
 
 /// `CALL_METHOD_NATIVE` stores the exact Map operation above the other leaf flags.
 const MAP_METHOD_SHIFT: u32 = 14;
-const AUX_MAP_GET: u32 = (MapMethod::Get as u32) << MAP_METHOD_SHIFT;
-const AUX_MAP_SET: u32 = (MapMethod::Set as u32) << MAP_METHOD_SHIFT;
-const AUX_MAP_HAS: u32 = (MapMethod::Has as u32) << MAP_METHOD_SHIFT;
-const AUX_MAP_DELETE: u32 = (MapMethod::Delete as u32) << MAP_METHOD_SHIFT;
+const AUX_MAP_GET: u32 = (CollectionMethod::Get as u32) << MAP_METHOD_SHIFT;
+const AUX_MAP_SET: u32 = (CollectionMethod::Set as u32) << MAP_METHOD_SHIFT;
+const AUX_MAP_HAS: u32 = (CollectionMethod::Has as u32) << MAP_METHOD_SHIFT;
+const AUX_MAP_DELETE: u32 = (CollectionMethod::Delete as u32) << MAP_METHOD_SHIFT;
 const AUX_MAP_MASK: u32 = 7 << MAP_METHOD_SHIFT;
 
 /// The site's canonical successor is the ordinary jump over a verified private await.
@@ -869,7 +869,7 @@ fn plan_call(
             } else if nargs <= 2 && js_runtime::is_async_generator_next(def) {
                 AUX_ASYNC_NEXT
             } else if receiver_type == defining
-                && let Some(method) = MapMethod::plan(rt, receiver_type, def)
+                && let Some(method) = CollectionMethod::plan(rt, receiver_type, def)
             {
                 (method as u32) << MAP_METHOD_SHIFT
             } else {
@@ -2027,23 +2027,23 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
                 }
             }
             let map = match aux & AUX_MAP_MASK {
-                AUX_MAP_GET => Some(MapMethod::Get),
-                AUX_MAP_SET => Some(MapMethod::Set),
-                AUX_MAP_HAS => Some(MapMethod::Has),
-                AUX_MAP_DELETE => Some(MapMethod::Delete),
+                AUX_MAP_GET => Some(CollectionMethod::Get),
+                AUX_MAP_SET => Some(CollectionMethod::Set),
+                AUX_MAP_HAS => Some(CollectionMethod::Has),
+                AUX_MAP_DELETE => Some(CollectionMethod::Delete),
                 _ => None,
             };
             if o.fast()
                 && let Some(method) = map
             {
                 // SAFETY: the call window is verified, and the receiver version pins
-                // exact Map for each of these plans. Missing JS arguments are undefined.
+                // exact Map or Set for these plans. Missing JS arguments are undefined.
                 let value = unsafe {
                     method.run(
                         Rt::from_thread_ref(st.th),
                         receiver,
                         method_arg(st, o, 1),
-                        if matches!(method, MapMethod::Set) {
+                        if matches!(method, CollectionMethod::Set) {
                             method_arg(st, o, 2)
                         } else {
                             Value::UNDEFINED
