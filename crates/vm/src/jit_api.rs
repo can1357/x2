@@ -50,7 +50,7 @@ pub use crate::dispatch::{RUN_STOP, jit_resume, x2_jit_step};
 /// Guarded JavaScript site actions used by the interpreter and baseline tier.
 pub mod js_cache {
     pub use crate::ops::js_cache::{
-        get_elem_hit, get_prop_hit, load_method_hit, set_elem_hit, set_prop_hit,
+        get_elem_hit, get_prop_hit, getter_hit, load_method_hit, set_elem_hit, set_prop_hit,
     };
 }
 pub use crate::ops::js::{fast_binop as js_fast_binop, fast_unary as js_fast_unary};

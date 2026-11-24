@@ -337,9 +337,18 @@ fn own_dict(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
         .or_else(|| attrs::existing_dict(rt, obj))
 }
 
+/// The nonzero receiver version and inline key position for a plain JS symbol
+/// read or overwrite. Iterator exotics and descriptor-bearing instances keep their hooks.
+pub fn inline_symbol_slot(rt: &Rt, obj: Value, key: Value) -> Option<(u32, u32)> {
+    let (index, _) = attrs::inline_symbol(obj, key)?;
+    let version = rt.type_of(obj).version.get();
+    (version != 0 && super::class_prototype::ordinary_instance(rt, obj)
+        && super::iterators::instance_proto(rt, obj).is_none()
+        && super::ops_helpers::uses_python_methods(rt, obj)).then_some((version, index))
+}
+
 fn inline_own(obj: Value, key: Value) -> Option<Value> {
-    attrs::inline_symbol_properties(obj)
-        .find_map(|(symbol, value)| (symbol == key).then_some(value))
+    attrs::inline_symbol(obj, key).map(|(_, value)| value)
 }
 
 pub(super) fn own_value(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>> {

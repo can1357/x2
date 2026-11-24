@@ -248,6 +248,28 @@ pub fn class_method_wrapper(rt: &Rt, object: Value, name: Gc<Str>) -> Option<Val
     (!callable.is_unbound() && binds_receiver(callable) == class_method).then_some(wrapper)
 }
 
+/// The live JS method of a Python `property` that can run as a one-argument getter frame.
+pub(crate) fn getter_function(descriptor: Value) -> Option<Gc<Function>> {
+    let function = super::function_props::js_function(descr::cached_getter(descriptor)?)?;
+    (function.positional_arity() == 1 && function.code().has_flags(CodeFlags::METHOD)).then_some(function)
+}
+
+/// An ordinary class getter that JS reads directly. A getter's return value is not a
+/// method to bind, and an exception from its body is not a missing property.
+pub(crate) fn ordinary_getter(rt: &Rt, obj: Value, name: Gc<Str>) -> Option<(Value, Gc<Function>)> {
+    if !ordinary_instance(rt, obj) { return None; }
+    let class = rt.type_of(obj);
+    let descriptor = mro::lookup_cached(rt, class, name)?;
+    if !rt.is_exact(descriptor, BuiltinType::Property)
+        || class.has_flags(TypeFlags::CUSTOM_GETATTRIBUTE) || class.has_flags(TypeFlags::HAS_GETATTR)
+        || !ops_helpers::uses_python_methods(rt, obj)
+        || super::is_js_instance(rt, obj, &super::globals::JS_STRING_CTOR)
+    {
+        return None;
+    }
+    Some((descriptor, getter_function(descriptor)?))
+}
+
 /// Marks a class a JS class body created, and distributes its static members.
 ///
 /// `body` (`crates/ts` `class_body`) carries a statics dict, a computed instance field

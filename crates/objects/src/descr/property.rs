@@ -27,7 +27,7 @@ use super::{get_arguments, instance_of};
 /// Number of fields of a property.
 pub(super) const FIELDS: u16 = 6;
 /// Field holding `fget`.
-const FGET: usize = 0;
+pub const PROPERTY_GETTER_FIELD: usize = 0;
 /// Field holding `fset`.
 const FSET: usize = 1;
 /// Field holding `fdel`.
@@ -146,7 +146,7 @@ fn property_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> Py
     let [fget, fset, fdel, doc] =
         bind_arguments(rt, args, kwnames)?.map(|value| value.filter(|value| !value.is_none()));
     let storage = fields(this);
-    for (index, value) in [(FGET, fget), (FSET, fset), (FDEL, fdel)] {
+    for (index, value) in [(PROPERTY_GETTER_FIELD, fget), (FSET, fset), (FDEL, fdel)] {
         storage.set(rt, index, value.unwrap_or(Value::UNBOUND));
     }
     storage.set(rt, NAME, Value::UNBOUND);
@@ -177,7 +177,7 @@ fn property_name(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     if let Some(name) = field(this, NAME) {
         return Ok(Some(name));
     }
-    let Some(getter) = field(this, FGET) else {
+    let Some(getter) = field(this, PROPERTY_GETTER_FIELD) else {
         return Ok(None);
     };
     let key = rt.name(Name::DunderName);
@@ -219,7 +219,7 @@ pub(super) fn property_get_core(
     let Some(instance) = instance else {
         return Ok(this);
     };
-    match field(this, FGET) {
+    match field(this, PROPERTY_GETTER_FIELD) {
         Some(getter) => call(rt, getter, &[instance], Value::NONE),
         None => Err(missing_accessor(rt, this, instance, "getter")),
     }
@@ -278,9 +278,9 @@ fn property_copy(rt: &mut Rt, this: Value, accessor: Accessor, function: Value) 
         }
     };
     let (fget, fset, fdel) = match accessor {
-        Accessor::Get => (replace(FGET), current(FSET), current(FDEL)),
-        Accessor::Set => (current(FGET), replace(FSET), current(FDEL)),
-        Accessor::Delete => (current(FGET), current(FSET), replace(FDEL)),
+        Accessor::Get => (replace(PROPERTY_GETTER_FIELD), current(FSET), current(FDEL)),
+        Accessor::Set => (current(PROPERTY_GETTER_FIELD), replace(FSET), current(FDEL)),
+        Accessor::Delete => (current(PROPERTY_GETTER_FIELD), current(FSET), replace(FDEL)),
     };
     let getter_doc = fields(this).get(GETTER_DOC) == Value::TRUE;
     let doc = if getter_doc && !fget.is_none() {
@@ -317,7 +317,7 @@ fn property_deleter(rt: &mut Rt, this: Value, function: Value) -> PyResult<Value
 /// instance), for attribute caches (objects-api §15.3).
 pub fn cached_getter(value: Value) -> Option<Value> {
     Gc::<Instance>::downcast(value)?;
-    field(value, FGET)
+    field(value, PROPERTY_GETTER_FIELD)
 }
 
 /// The setter of a `property` instance (`None` when it has none or `value` is no property
@@ -329,7 +329,7 @@ pub fn cached_setter(value: Value) -> Option<Value> {
 
 /// `fget`.
 fn property_fget(_rt: &mut Rt, this: Value) -> PyResult<Value> {
-    Ok(field(this, FGET).unwrap_or(Value::NONE))
+    Ok(field(this, PROPERTY_GETTER_FIELD).unwrap_or(Value::NONE))
 }
 
 /// `fset`.
@@ -375,7 +375,7 @@ fn property_name_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult
 
 /// `__isabstractmethod__`: true when an accessor is abstract.
 fn property_is_abstract(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    for index in [FGET, FSET, FDEL] {
+    for index in [PROPERTY_GETTER_FIELD, FSET, FDEL] {
         if let Some(accessor) = field(this, index)
             && is_abstract(rt, accessor)?
         {

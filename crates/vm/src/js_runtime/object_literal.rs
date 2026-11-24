@@ -10,7 +10,7 @@ use objects::{Gc, MethodDef, NativeFn, PyResult, Rt};
 
 use super::{
     JS_OBJECT_PROTO_KEY, canonical_index, is_js_object, is_proto_dict, js_to_string, name,
-    new_proto_dict_rt, ops_helpers, own_keys, properties, state_rt, vm_of,
+    new_proto_dict_rt, ops_helpers, properties, spread_object, state_rt, vm_of,
 };
 use crate::function::{self, Function, FunctionField};
 
@@ -97,7 +97,7 @@ fn spread(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     if let Some(storage) = Gc::<Dict>::downcast(source) {
         spread_dict(rt, target, source, storage)?;
-    } else if let Some(items) = Gc::<List>::exact(source) {
+    } else if let Some(items) = Gc::<List>::exact(source) && list::js_properties(items).is_none() {
         rooted(rt, 1, |rt, roots| {
             for i in 0..list::len(items) {
                 if !list::has_own_index(items, i) {
@@ -113,17 +113,7 @@ fn spread(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     } else if let Some(text) = Gc::<Str>::exact(source) {
         spread_string(rt, target, text)?;
     } else if !ops_helpers::is_primitive(source) {
-        rooted(rt, 2, |rt, roots| {
-            let keys = own_keys(rt, source)?;
-            roots.set(0, keys.value(rt));
-            for i in 0..list::len(keys) {
-                let key = list::item_at(keys, i).expect("own key snapshot index");
-                let value = ops_helpers::get_prop(rt, source, key)?;
-                roots.set(1, value);
-                create_data(rt, target, key, value)?;
-            }
-            Ok(())
-        })?;
+        spread_object(rt, target, source)?;
     }
     Ok(object)
 }

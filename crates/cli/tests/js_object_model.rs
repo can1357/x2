@@ -70,6 +70,56 @@ console.log(Reflect.defineProperty(box, "extra", { value: 3 }), Object.isExtensi
 "#, "true 99 99 1 5\nfalse false true\nfalse false\n");
 }
 
+/// A symbol slot is not a per-class key. A different instance can recycle the same
+/// position for a different symbol; materializing an accessor must stop raw stores.
+#[test]
+fn symbol_keys_remain_per_instance() {
+    check("symbol_slots", r#"
+const a = Symbol("key"), b = Symbol("key");
+class Holder { [a] = 0; }
+const first = new Holder(), second = new Holder();
+delete second[a];
+second[b] = 10;
+function step(obj, key) { const old = obj[key]; obj[key] = old + 1; return old; }
+for (let i = 0; i < 100; i++) { step(first, a); step(second, b); }
+console.log(first[a], second[b], second[a], first[b]);
+let saved = 3;
+Object.defineProperty(second, b, { get() { return saved; }, set(n) { saved = 2 * n; } });
+console.log(step(second, b), saved, first[a]);
+"#, "100 110 undefined undefined\n3 8 100\n");
+}
+
+/// A warmed inherited getter runs once per read, including a throwing read; an own
+/// descriptor and a reparented prototype each supersede the cached getter.
+#[test]
+fn inherited_getter_after_warmup() {
+    check("inherited_getter", r#"
+let reads = 0;
+class Counter {
+    get count() {
+        reads++;
+        if (this.fail) throw new Error("closed");
+        return this.value;
+    }
+}
+class Channel extends Counter { value = 3; fail = false; }
+const channel = new Channel();
+function sample(n) {
+    let total = 0;
+    for (let i = 0; i < n; i++) total += channel.count;
+    return total;
+}
+console.log(sample(200), reads);
+channel.fail = true;
+try { sample(1); } catch (e) { console.log(e.message, reads); }
+Object.defineProperty(channel, "count", { value: 7, configurable: true });
+console.log(sample(20), reads);
+delete channel.count;
+Object.setPrototypeOf(Channel.prototype, { get count() { return this.value + 2; } });
+console.log(sample(20), reads);
+"#, "600 200\nclosed 201\n140 201\n100 201\n");
+}
+
 /// A user class: methods, accessors, statics (with a static and an instance member sharing a key), symbol members, Symbol.toStringTag, `Object.defineProperty` redefinitions, deletion, `for-in`, freezing.
 #[test]
 fn classes() {

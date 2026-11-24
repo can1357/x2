@@ -37,7 +37,7 @@ static JS_OBJECT_CTOR: TypeKey = TypeKey::new("js.Object");
 /// `Array` (the constructor class).
 static JS_ARRAY_CTOR: TypeKey = TypeKey::new("js.Array");
 /// `String` (the constructor class).
-static JS_STRING_CTOR: TypeKey = TypeKey::new("js.String");
+pub(super) static JS_STRING_CTOR: TypeKey = TypeKey::new("js.String");
 /// `Number` (the constructor class).
 static JS_NUMBER_CTOR: TypeKey = TypeKey::new("js.Number");
 /// `Boolean` (the constructor class).

@@ -382,6 +382,16 @@ the instruction start (`o.start()`, the `WIDE` prefix if any).
 4. **Give up**: a site specialised `MAX_RESPECS` times that misses out again becomes `DISABLED`:
    generic forever.
 
+A `JS_GET_PROP_CACHED` on an ordinary JS class can call a fixed-arity JS getter in the
+current driver. The receiver type version pins the `property`, not its getter: Python can
+reinitialize the descriptor in place. The interpreter reloads `fget` and the tracing JIT
+guards it before inlining. Reparented prototypes and instance descriptor overrides use
+ordinary JS lookup.
+
+Computed loads and overwrites of an existing inline symbol pair guard the receiver version,
+the pair's extent and the live key's identity. The cache holds the position, never the
+symbol: different instances can reuse that position, and materializing an accessor retires it.
+
 ## 5. Modes and statistics
 
 `VmConfig { quicken: Quicken::{On, Off, DeoptStress}, deopt_seed: u64 (default 0x5eed),

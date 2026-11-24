@@ -51,6 +51,7 @@ use super::js_cache::{self, BinaryAction};
 use crate::code::{
     AttrCache, Code, ItemCache, JsBinSite, attr_site, item_site, js_bin_site, running_code,
 };
+use crate::frame::{self, AfterCall};
 use crate::js_runtime;
 use crate::operand::Operands;
 use crate::quicken::{self, SPECIALISED};
@@ -258,26 +259,29 @@ pub fn fast_unary(op: u32, value: Value) -> Option<Value> {
 
 /// Resolves an exact string dictionary key without coercion or arbitrary key equality.
 #[inline(always)]
-fn fast_own(rt: &Rt, object: Value, key: Value, leaf: bool) -> Option<Value> {
+fn fast_own(rt: &Rt, object: Value, key: Value, leaf: bool) -> Option<Option<Value>> {
     Gc::<Str>::exact(key)?;
-    // Dict subtypes and dicts with descriptor metadata may have JS accessors or attributes
-    // independent of their raw entry values.
-    let dict = Gc::<Dict>::exact(object)?;
+    // Python dict subtypes and JS accessors must use their full property protocol.
+    let dict = js_runtime::exact_js_dict(rt, object)?;
     if !crate::js_runtime::raw_readable(rt, dict) {
         return None;
     }
-    if leaf {
-        dict::probe_first_str(rt, dict, key)?
-    } else {
-        dict::lookup_fast(rt, dict, key)?
-    }
+    if leaf { dict::probe_first_str(rt, dict, key) } else { dict::lookup_fast(rt, dict, key) }
+}
+
+#[inline(always)]
+fn fast_dict_get(rt: &Rt, object: Value, key: Value, leaf: bool) -> Option<Value> {
+    // A missing key on Object.create(null) has no inherited fallback.
+    fast_own(rt, object, key, leaf)?.or_else(|| {
+        (!object.is_dict() && js_runtime::proto_dict_proto(rt, object).is_none()).then_some(Value::UNDEFINED)
+    })
 }
 
 /// The inexpensive canonical GET_PROP cases while a site is cold or quickening is off.
 #[inline(always)]
 fn fast_get_prop(rt: &Rt, object: Value, name: Value, leaf: bool) -> Option<Value> {
-    if object.is_dict() {
-        return fast_own(rt, object, name, leaf);
+    if Gc::<Dict>::downcast(object).is_some() {
+        return fast_dict_get(rt, object, name, leaf);
     }
     let name = Gc::<Str>::exact(name)?;
     if string::narrow_units(&name) != Some(b"length") {
@@ -300,7 +304,7 @@ fn fast_get_elem(rt: &Rt, object: Value, key: Value, leaf: bool) -> Option<Value
         let index = usize::try_from(key.as_int()).ok()?;
         return js_cache::array_load(items, index);
     }
-    fast_own(rt, object, key, leaf)
+    fast_dict_get(rt, object, key, leaf)
 }
 
 // ── slow paths ──────────────────────────────────────────────────────────────────────
@@ -837,6 +841,11 @@ pub unsafe fn JS_GET_PROP_CACHED(st: &mut St, o: impl Operands) -> Ctl {
         return Ctl::Next;
     }
     generic!(st, o);
+    if let Some((_, getter)) = js_cache::getter_hit(rt, cache, object) {
+        // SAFETY: a version-matched property holds this one-argument getter. The instruction
+        // has no extension; its return and exception continuations both point past the load.
+        return unsafe { frame::enter_py_above(st, o, getter, &[object], AfterCall::Write(o.a())) };
+    }
     if let Some(descriptor) = js_cache::native_getter_hit(rt, cache, object) {
         let value = slow!(st, o, native_getter_load(st.th, descriptor, object));
         // SAFETY: verified destination, written only after a successful getter.
@@ -905,7 +914,7 @@ pub unsafe fn JS_LOAD_METHOD(st: &mut St, o: impl Operands) -> Ctl {
     };
     let state = unsafe { &raw mut (*site).state };
     let callable = if unsafe { (*state).counter } != 0
-        && let Some(callable) = fast_own(rt, object, unsafe { (*site).name }, o.fast())
+        && let Some(Some(callable)) = fast_own(rt, object, unsafe { (*site).name }, o.fast())
         && !js_runtime::proxy::is_proxy(rt, callable)
     {
         let receiver = if js_runtime::binds_receiver(callable) { object } else { Value::NO_SELF };

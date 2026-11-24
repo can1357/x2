@@ -538,6 +538,13 @@ fn symbol_pairs(instance: Gc<Instance>) -> impl Iterator<Item = (usize, Value, V
     })
 }
 
+/// The inline key slot and its paired value when this instance owns `symbol`. The same
+/// slot can hold a different symbol on another instance of the same class.
+pub fn inline_symbol(obj: Value, symbol: Value) -> Option<(u32, Value)> {
+    symbol_pairs(instance::inline_instance(obj)?)
+        .find_map(|(index, key, value)| (key == symbol).then_some((index as u32, value)))
+}
+
 /// The own inline identity-keyed properties of `obj`, in insertion order. The JS runtime
 /// supplies only identity-hashed symbols for these slots.
 pub fn inline_symbol_properties(obj: Value) -> impl Iterator<Item = (Value, Value)> {

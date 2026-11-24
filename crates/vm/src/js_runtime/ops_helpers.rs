@@ -1440,6 +1440,9 @@ pub(super) fn get_ordinary_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult
     }
     let found = match super::class_prototype::get_property(rt, obj, key)? {
         Some(found) => found,
+        None if let Some((_, getter)) = text.and_then(|name| super::ordinary_getter(rt, obj, name)) => {
+            return call_this(rt, getter.value(rt), obj, &[]);
+        }
         None => attribute::getattr_opt(rt, obj, key)?.map(|value| unbind_js_method(rt, obj, value)),
     };
     if let Some(value) = found {

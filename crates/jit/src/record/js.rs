@@ -1179,7 +1179,9 @@ fn guard_dict_presence(
     key: Operand,
     present: bool,
 ) -> RecResult<()> {
-    if key.constant.is_some() && access::guard_dict_keys(rec, receiver, map)? {
+    if key.constant.is_some() && access::specialize_dict_layout(rec, receiver, map)
+        && access::guard_dict_keys(rec, receiver, map)?
+    {
         return Ok(());
     }
     // A constant prototype with metadata was guarded accessor-free by `chain_property`.
@@ -1929,6 +1931,9 @@ fn get_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if key.wide(rec) {
         return generic::callg(rec, insn);
     }
+    if seen.is_obj() && access::js_symbol(rec, insn)? {
+        return Ok(());
+    }
     let result = if number(seen) && typed::number_array(&object).is_some() {
         Some(typed::get_elem(rec, insn.b, object, key)?)
     } else if let Some(text) = Gc::<Str>::exact(seen) {
@@ -1950,6 +1955,9 @@ fn set_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let seen = key.value(rec);
     if key.wide(rec) {
         return generic::callg(rec, insn);
+    }
+    if seen.is_obj() && access::js_symbol(rec, insn)? {
+        return Ok(());
     }
     if let Some(items) = Gc::<List>::exact(object)
         && let Some(index) = js_runtime::canonical_index(seen)

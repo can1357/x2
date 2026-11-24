@@ -42,7 +42,7 @@ use crate::{attribute, int, string};
 
 pub use bound::new_bound_method;
 pub use member::{MemberAccess, member_field, new_member, new_native_member, new_tuple_member};
-pub use property::{cached_getter, cached_setter};
+pub use property::{PROPERTY_GETTER_FIELD, cached_getter, cached_setter};
 pub use super_type::super_lookup;
 
 /// A native function or descriptor: a static [`MethodDef`], its owner type and, for bound

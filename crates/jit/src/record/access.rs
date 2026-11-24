@@ -766,6 +766,33 @@ fn guard_used(rec: &mut Recorder, aux: IrRef, index: u32) -> RecResult<()> {
     rec.guard(IrOp::UGE, used, needed)
 }
 
+/// An existing symbol pair on a JS class instance. Guard the actual key in the instance,
+/// not just the type: unrelated symbols may occupy this position on different instances.
+pub(super) fn js_symbol(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+    let object = rec.value(insn.b);
+    let Some((version, index)) = vm::js_runtime::inline_symbol_slot(runtime(rec), object, rec.value(insn.c)) else {
+        return Ok(false);
+    };
+    let Some(receiver) = heap_ref(rec, insn.b)? else { return Ok(false) };
+    guard_shape(rec, receiver, object, version)?;
+    let slot = inline_slot(rec, receiver, index + 1)?;
+    // Anonymous symbol pairs occupy the first 64 slots.
+    let at = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, index as u16)?;
+    let key = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+    let Some(expected) = heap_ref(rec, insn.c)? else { return Ok(false) };
+    let expected = rec.boxed(expected)?;
+    rec.guard(IrOp::EQ, key, expected)?;
+    if insn.op == Op::JS_GET_ELEM {
+        let value = rec.emit(IrOp::ILOAD, IrType::VAL, slot.0, 0)?;
+        rec.set(insn.a, value);
+    } else {
+        let value = value_ref(rec, insn.a)?;
+        rec.emit(IrOp::ISTORE, IrType::NIL, slot.0, value.0)?;
+        rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
+    }
+    Ok(true)
+}
+
 /// `LOAD_ATTR`: the `_DICT`, `_CLASS` and `_MODULE` plans (and those entries of `_POLY`)
 /// inline; the rest through `CALLG`.
 pub(super) fn load_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
@@ -787,12 +814,27 @@ pub(super) fn load_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
-/// Lowers a `JavaScript` property load (`JS_GET_PROP`) of a non-container heap object through
-/// the Python attribute probe when the object's lookup goes directly to `attribute::getattr_opt`
-/// (not a dict, list, str, primitive or generator): inline value, slot field, class value,
-/// or instance namespace. Returns `Ok(true)` if lowered, `Ok(false)` to let the caller fall
-/// back to `CALLG`.
+/// Lowers `JS_GET_PROP` on ordinary Python-backed storage: a quickened JS getter as
+/// an inlined frame, otherwise an inline value, slot, class value or instance dictionary.
+/// `false` leaves the lookup to `CALLG`.
 pub(super) fn js_load_attr(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<bool> {
+    if insn.form == Op::JS_GET_PROP_CACHED
+        && let Some(site) = rec.code().attr_sites().get(insn.c)
+        && let Some((descriptor, getter)) = vm::jit_api::js_cache::getter_hit(runtime(rec), site, object)
+    {
+        let field = objects::descr::PROPERTY_GETTER_FIELD as u32;
+        let Some(capacity) = instance_fields(runtime(rec), descriptor, field) else { return Ok(false) };
+        let Some(receiver) = heap_ref(rec, insn.b)? else { return Ok(false) };
+        guard_type_version(rec, receiver, runtime(rec).type_of(object).version.get())?;
+        let prop = rec.kobj(descriptor)?;
+        let at = field_ref(rec, prop, capacity, field)?;
+        let current = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+        let function = getter.value(runtime(rec));
+        let expected = kval(rec, function)?;
+        rec.guard(IrOp::EQ, current, expected)?;
+        rec.push_above_frame(function, &[receiver], AboveResult::Write(insn.a))?;
+        return Ok(true);
+    }
     let cached = rec
         .code()
         .attr_sites()
@@ -2811,6 +2853,13 @@ fn guarded_str_entry(
     Ok(Some((at, entry, previous)))
 }
 
+/// A materialized dictionary's keys version belongs to one object. At a failed
+/// guard's side entry, probe the live receiver instead of specializing on the next
+/// object's version. Shared shapes and constant receivers still admit a fixed layout.
+pub(super) fn specialize_dict_layout(rec: &Recorder, receiver: IrRef, dict: Gc<Dict>) -> bool {
+    !rec.side || rec.count > 1 || receiver.is_const() || dict.shape.get() != 0
+}
+
 /// Guards the complete key layout (including absences) of a dict. Returns `false` for
 /// tables with neither an inline shape nor a cacheable keys version.
 pub(super) fn guard_dict_keys(rec: &mut Recorder, receiver: IrRef, dict: Gc<Dict>) -> RecResult<bool> {
@@ -2891,7 +2940,9 @@ pub(super) fn dict_own_get_at(
 ) -> RecResult<IrRef> {
     if let Some(key_slot) = key_slot {
         rec.get(key_slot)?;
-    } else if let Some((at, _, observed)) = guarded_str_entry(rec, dict, receiver, key)? {
+    } else if specialize_dict_layout(rec, receiver, dict)
+        && let Some((at, _, observed)) = guarded_str_entry(rec, dict, receiver, key)?
+    {
         return dict_entry_load(rec, at, observed);
     }
     // A constant prototype with descriptor metadata reaches here only once the caller

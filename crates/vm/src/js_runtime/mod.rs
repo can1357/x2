@@ -124,8 +124,9 @@ pub use bigint::js_bigint_compare;
 pub use class_prototype::class_method_wrapper;
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors};
 pub use properties::{plain_writable, raw_readable};
+pub use symbols::inline_symbol_slot;
 pub use napi_hooks::{NapiHooks, addons_disabled, napi_hooks, set_addons_disabled, set_napi_hooks};
-pub(crate) use class_prototype::mark_class;
+pub(crate) use class_prototype::{getter_function, mark_class, ordinary_getter};
 
 pub(crate) use ops_helpers::is_primitive;
 
@@ -1388,9 +1389,8 @@ fn copy_enumerable(
         });
     }
     abi::rooted(rt, 1, |rt, roots| {
-        let keys = own_keys(rt, source)?;
+        let keys = proxy::own_keys(rt, source)?;
         roots.set(0, keys.value(rt));
-        symbols::append_own_symbols(rt, source, keys)?;
         for index in 0..list::len(keys) {
             let key = list::item_at(keys, index).expect("snapshot key");
             if let Some(property) = properties::reflect_own(rt, source, key)?

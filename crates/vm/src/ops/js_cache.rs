@@ -121,6 +121,7 @@ pub(super) enum Plan {
     Method { address: usize, version: u32, function: Value, shadow: ShadowCheck },
     ClassMethod { version: u32, wrapper: Value },
     NativeGetter { address: usize, version: u32, descriptor: Value },
+    Getter { version: u32, descriptor: Value },
     AbsentDict { receiver: DictGuard, prototype: DictGuard },
     // `proto_type == 0` means exact dict; the only other permitted type is JsProtoDict
     // itself, never its accessor-bearing subtype.
@@ -130,6 +131,7 @@ pub(super) enum Plan {
     ArrayLength,
     StringLength,
     ArrayIndex,
+    Symbol { version: u32, index: u32 },
 }
 
 impl Plan {
@@ -415,6 +417,10 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
         LoadPlan::DictValue { type_version: version, keys_version: keys, index } => {
             Some(Plan::Namespace { address, version, keys, index })
         }
+        LoadPlan::Property { type_version: version, .. } if op == Op::JS_GET_PROP => {
+            let (descriptor, _) = js_runtime::ordinary_getter(rt, object, Gc::<Str>::exact(name)?)?;
+            Some(Plan::Getter { version, descriptor })
+        }
         LoadPlan::NativeGetter { type_version: version, descriptor }
             if op == Op::JS_GET_PROP
                 && (js_runtime::type_rt(rt, &js_runtime::JS_MAP_TYPE) == Some(ty)
@@ -453,6 +459,7 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
     }
 }
 
+
 pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value) -> Option<Plan> {
     if let Some(list) = Gc::<List>::exact(object)
         && let Some(index) = array_index(key)
@@ -460,7 +467,10 @@ pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value) -> Option<Plan>
     {
         return Some(Plan::ArrayIndex);
     }
-    plain_entry(rt, object, Gc::<Dict>::downcast(object)?, key)
+    if let Some(map) = Gc::<Dict>::downcast(object) {
+        return plain_entry(rt, object, map, key);
+    }
+    js_runtime::inline_symbol_slot(rt, object, key).map(|(version, index)| Plan::Symbol { version, index })
 }
 
 #[inline(always)]
@@ -632,6 +642,19 @@ pub fn get_prop_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
     None
 }
 
+/// The version-pinned JS property and its current exact-arity getter. Reinitializing a
+/// Python `property` can replace its function without changing the receiver class version.
+#[inline]
+pub fn getter_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Value, Gc<Function>)> {
+    let current = rt.type_of(object).version.get();
+    for &plan in active_attr_cache(site)?.plans() {
+        if let Plan::Getter { version, descriptor } = plan && current == version {
+            return Some((descriptor, js_runtime::getter_function(descriptor)?));
+        }
+    }
+    None
+}
+
 /// A version-matched getter for the interpreter. Calling it is not a leaf operation.
 pub(super) fn native_getter_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
     for &plan in active_attr_cache(site)?.plans() {
@@ -706,6 +729,12 @@ pub(super) fn array_load(list: Gc<List>, index: usize) -> Option<Value> {
     list::item_at(list, index)
 }
 
+#[inline(always)]
+fn symbol_matches(object: Value, key: Value, version: u32, index: u32) -> bool {
+    Gc::<Instance>::downcast(object).is_some_and(|o| o.ty().version.get() == version)
+        && instance::inline_value(object, index) == Some(key)
+}
+
 /// Reads an existing array element or a guarded dictionary entry; a miss runs canonical JS.
 #[inline(always)]
 pub fn get_elem_hit(site: &ItemCache, object: Value, key: Value) -> Option<Value> {
@@ -718,6 +747,9 @@ pub(super) fn get_elem(site: &ItemCache, object: Value, key: Value, leaf: bool) 
     let cache = unsafe { &*active(site.state, site.js)? };
     cache.plans().iter().find_map(|&plan| match plan {
         Plan::ArrayIndex => array_load(Gc::<List>::exact(object)?, array_index(key)?),
+        Plan::Symbol { version, index } if symbol_matches(object, key, version, index) => {
+            instance::inline_value(object, index + 1)
+        }
         Plan::Dict { guard, index, proto_type } => {
             let map = dict_plan(object, guard, proto_type)?;
             // SAFETY: the guard pins the entry and the current key compares equal to its key.
@@ -739,6 +771,13 @@ pub(crate) fn set_elem(rt: &Rt, site: &ItemCache, object: Value, key: Value, val
     // SAFETY: the active site still belongs to its live code.
     unsafe { &*cache }.plans().iter().any(|&plan| match plan {
         Plan::ArrayIndex => list_store(rt, object, key, value, leaf),
+        Plan::Symbol { version, index } if symbol_matches(object, key, version, index) => {
+            // The matching live key guarantees the next slot is its initialized value.
+            if leaf && objects::object_of(object).is_some_and(|owner| watched_store(owner, value)) {
+                return false;
+            }
+            instance::set_inline_value(rt, object, index + 1, value)
+        }
         Plan::Dict { guard, index, proto_type } => dict_plan(object, guard, proto_type).is_some_and(|map| {
             // SAFETY: the plan guard pins the live entry on this mutable dict.
             guarded_elem_key(map, index, key, leaf) && unsafe { indexed_store(rt, map, index, value, leaf) }

@@ -1346,6 +1346,12 @@ for (let i = 0; i < 128; i++) { inherited.x = i; sum += inherited.x; }
 check(hits === 1408 && sum === 8256 && !Object.hasOwn(inherited, "x"), "inherited accessor receiver");
 check("x" in inherited && hits === 1408, "presence does not evaluate a getter");
 check(Object.keys({...inherited}).join() === "backing", "spread does not copy inherited properties");
+const opt = Symbol("option"), hidden = Symbol("hidden");
+class Options { [opt] = 23; }
+const options = new Options();
+Object.defineProperty(options, hidden, {value: 42});
+const copiedOptions = {__proto__: null, ...options};
+check(copiedOptions[opt] === 23 && !Object.hasOwn(copiedOptions, hidden), "spread copies enumerable own symbols from class instances");
 const fallback = {["__proto__"]: 9, "__proto__": null, a: 1, a: 7};
 check(Object.getPrototypeOf(fallback) === null && fallback.__proto__ === 9 && fallback.a === 7,
       "prototype setter is distinct from a computed key");

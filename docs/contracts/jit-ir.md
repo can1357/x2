@@ -1526,6 +1526,9 @@ Class attributes and methods behind the `NoDict` shadow check (an instance with 
 field) guard the instance's capacity (`hdr.aux & 0xff`) and `ILOAD(IREF obj, capacity +
 field) == UNBOUND`. While attributes are inline, a nonzero `used` or `limit` also rules
 out a materialized dict; a `used` guard can cover both method lookup and field access.
+A side trace starting at a failed JS dictionary property guard can reuse a shared shape,
+but not another materialized receiver's keys version. For an unshaped, nonconstant receiver
+it probes the current table, still checking descriptors, the prototype and unsupported keys.
 A bound inline or trailing field load guards its observed heap tag, number tag or singleton
 (`None`, booleans, JS `undefined`) at the load. This one guard excludes `UNBOUND` and
 supplies the typed value to subsequent users; a changed tag exits at the attribute read.
