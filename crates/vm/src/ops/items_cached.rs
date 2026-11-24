@@ -93,7 +93,8 @@ pub(super) unsafe fn constant_slot(
 /// Replaces a guarded entry; the fast handler bails before any barrier or invalidation.
 ///
 /// # Safety
-/// A current shape or keys-version guard pins `index` in a live, unwatched mutable `map`.
+/// `index` is a live entry in the unwatched mutable `map`, either freshly probed or
+/// covered by a current shape or keys-version guard.
 #[inline(always)]
 pub(super) unsafe fn indexed_store(
     rt: &Rt,

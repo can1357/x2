@@ -117,8 +117,9 @@ impl Prototype {
 pub(super) enum Plan {
     // `address` identifies a type only to replace a stale way; it is never dereferenced.
     Inline { address: usize, version: u32, index: u32 },
-    Namespace { address: usize, version: u32, keys: u32, index: u32 },
-    Method { address: usize, version: u32, function: Value, shadow: ShadowCheck },
+    // The attribute site's interned name remains rooted by its Code.
+    Namespace { address: usize, version: u32, keys: u32, index: u32, name: Value },
+    Method { address: usize, version: u32, function: Value, shadow: ShadowCheck, name: Value },
     ClassMethod { version: u32, wrapper: Value },
     NativeGetter { address: usize, version: u32, descriptor: Value },
     Getter { version: u32, descriptor: Value },
@@ -248,6 +249,15 @@ pub(super) unsafe fn install(
 fn exact_entry(rt: &Rt, map: Gc<Dict>, key: Value) -> Option<u32> {
     Gc::<Str>::exact(key)?;
     u32::try_from(dict::find_fast(rt, map, key)??).ok()
+}
+
+fn namespace_plan(rt: &Rt, object: Value, name: Value, version: u32, keys: u32, index: u32) -> Option<Plan> {
+    let map = attrs::existing_dict(rt, object)?;
+    // A mixed-key table can contain an intervening key whose equality runs Python.
+    Gc::<Dict>::exact(map.value(rt))?;
+    (exact_entry(rt, map, name)? == index).then(|| Plan::Namespace {
+        address: rt.type_of(object).as_ptr().addr(), version, keys, index, name,
+    })
 }
 
 fn plain_entry(rt: &mut Rt, object: Value, map: Gc<Dict>, key: Value) -> Option<Plan> {
@@ -404,7 +414,7 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
             && let attrs::MethodPlan::Method { type_version: version, function, shadow } = attrs::probe_method(rt, object, name).ok()?
         {
             let address = rt.type_of(object).as_ptr().addr();
-            return Some(Plan::Method { address, version, function, shadow });
+            return Some(Plan::Method { address, version, function, shadow, name });
         }
     }
     let instance = Gc::<Instance>::downcast(object)?;
@@ -415,7 +425,7 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
             Some(Plan::Inline { address, version, index })
         }
         LoadPlan::DictValue { type_version: version, keys_version: keys, index } => {
-            Some(Plan::Namespace { address, version, keys, index })
+            namespace_plan(rt, object, name, version, keys, index)
         }
         LoadPlan::Property { type_version: version, .. } if op == Op::JS_GET_PROP => {
             let (descriptor, _) = js_runtime::ordinary_getter(rt, object, Gc::<Str>::exact(name)?)?;
@@ -433,7 +443,7 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
         LoadPlan::Method { type_version: version, function, shadow }
             if op == Op::JS_LOAD_METHOD && Gc::<Function>::exact(function).is_some() =>
         {
-            Some(Plan::Method { address, version, function, shadow })
+            Some(Plan::Method { address, version, function, shadow, name })
         }
         _ => None,
     };
@@ -443,7 +453,7 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
                 Some(Plan::Inline { address, version, index })
             }
             Ok(StorePlan::DictValue { type_version: version, keys_version: keys, index }) => {
-                Some(Plan::Namespace { address, version, keys, index })
+                namespace_plan(rt, object, name, version, keys, index)
             }
             _ => None,
         },
@@ -493,12 +503,21 @@ fn dict_plan(object: Value, guard: DictGuard, proto_type: usize) -> Option<Gc<Di
 }
 
 #[inline(always)]
-fn namespace(rt: &Rt, object: Value, version: u32, keys: u32) -> Option<Gc<Dict>> {
+fn namespace_entry(rt: &Rt, object: Value, version: u32, keys: u32, index: u32, name: Value) -> Option<(Gc<Dict>, u32)> {
     if rt.type_of(object).version.get() != version {
         return None;
     }
     let map = attrs::existing_dict(rt, object)?;
-    (map.keys_version.get() == keys).then_some(map)
+    if map.keys_version.get() == keys {
+        return Some((map, index));
+    }
+    // A different instance has different versioned storage, not different class
+    // descriptors. Resolve the slot in its own table; never reuse another dict's index.
+    Gc::<Dict>::exact(map.value(rt))?;
+    if map.keys_version.get() == dict::KEYS_UNCACHEABLE || dict::metadata(map).is_some() {
+        return None;
+    }
+    Some((map, exact_entry(rt, map, name)?))
 }
 
 #[inline(always)]
@@ -537,9 +556,10 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value) -> Option<Value> {
             // SAFETY: type version pins the Instance storage family and shared-key index.
             unsafe { instance::inline_value_unchecked(object, index) }
         }
-        Plan::Namespace { version, keys, index, .. } => {
-            // SAFETY: the namespace keys guard pins this entry.
-            Some(unsafe { dict::value_at(namespace(rt, object, version, keys)?, index) })
+        Plan::Namespace { version, keys, index, name, .. } => {
+            let (map, index) = namespace_entry(rt, object, version, keys, index, name)?;
+            // SAFETY: the entry was just located or pinned by the same dict's keys version.
+            Some(unsafe { dict::value_at(map, index) })
         }
         Plan::ArrayLength => Value::int(list::len(Gc::<List>::exact(object)?) as i64),
         Plan::StringLength => Value::int(string::utf16_len(Gc::<Str>::exact(object)?) as i64),
@@ -562,8 +582,20 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value) -> Option<(Value, Value)> {
             let receiver = if js_runtime::binds_receiver(function) { object } else { Value::NO_SELF };
             return Some((function, receiver));
         }
-        Plan::Method { version, function, shadow, .. } => {
-            return attrs::method_hit(rt, object, version, shadow).then_some((function, object));
+        Plan::Method { version, function, shadow, name, .. } => {
+            if rt.type_of(object).version.get() != version {
+                return None;
+            }
+            if let ShadowCheck::NoDict { field } = shadow {
+                let storage = instance::field(rt, object, field);
+                if !storage.is_unbound() {
+                    let map = Gc::<Dict>::exact(storage)?;
+                    if dict::metadata(map).is_some() || dict::find_fast(rt, map, name)?.is_some() {
+                        return None;
+                    }
+                }
+            }
+            return Some((function, object));
         }
         Plan::Prototype { start, prior, owner } => {
             match start {
@@ -696,9 +728,9 @@ fn store_prop(rt: &Rt, plan: &Plan, object: Value, value: Value, leaf: bool) -> 
         Plan::Dict { guard, index, proto_type } => dict_plan(object, guard, proto_type)
             // SAFETY: the plan guard pins the live entry on this mutable dict.
             .is_some_and(|map| unsafe { indexed_store(rt, map, index, value, leaf) }),
-        Plan::Namespace { version, keys, index, .. } => namespace(rt, object, version, keys)
-            // SAFETY: the plan guard pins the live entry on this mutable dict.
-            .is_some_and(|map| unsafe { indexed_store(rt, map, index, value, leaf) }),
+        Plan::Namespace { version, keys, index, name, .. } => namespace_entry(rt, object, version, keys, index, name)
+            // SAFETY: a live entry of this mutable, unwatched map; no intervening calls.
+            .is_some_and(|(map, index)| unsafe { indexed_store(rt, map, index, value, leaf) }),
         Plan::Inline { version, index, .. } if rt.type_of(object).version.get() == version => {
             if leaf {
                 if let Some(owner) = objects::object_of(object) && watched_store(owner, value) {

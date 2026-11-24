@@ -21,6 +21,8 @@
 //! (`kind - 16`), compared with `cmn`; floats are the words whose `asr #47` plus 15 is at least
 //! 15 unsigned.
 
+mod image;
+
 use abi::{FrameInfo, FrameKind};
 use objects::Gc;
 use vm::code::Code;
@@ -98,6 +100,8 @@ pub struct Arm64<'a> {
     self_links: Vec<usize>,
     /// Slow and sparse allocation paths emitted below the hot entry.
     cold_allocs: Vec<ColdAlloc>,
+    /// Straight-line constant initializers, consumed in reverse IR order.
+    images: Vec<image::Init>,
     /// An encoding error of an infallible emission (a backend bug), reported at the end.
     error: Option<AsmError>,
 }
@@ -170,6 +174,7 @@ impl<'a> Arm64<'a> {
             island_end: 0,
             self_links: Vec::new(),
             cold_allocs: Vec::new(),
+            images: Vec::new(),
             error: None,
         }
     }
@@ -366,6 +371,7 @@ impl Backend for Arm64<'_> {
     fn setup(cx: &mut Asm<'_, Self>, nexits: u32) -> Result<(), AsmError> {
         let stubs = nexits + 1;
         cx.be.step_exit = nexits;
+        image::prepare(cx)?;
         let top = cx.be.e.pos();
         let span = 4 * stubs as usize;
         let near_call = top.checked_sub(span + 12).ok_or(AsmError::McodeFull)?;
@@ -431,6 +437,11 @@ impl Backend for Arm64<'_> {
     fn ins(cx: &mut Asm<'_, Self>, r: IrRef) -> Result<(), AsmError> {
         let ins = cx.ir.ins(r);
         let op = ins.op();
+        if matches!(op, IrOp::ISTORE | IrOp::FSTORE)
+            && cx.be.images.last().is_some_and(|init| init.object < r && r <= init.last)
+        {
+            return Ok(());
+        }
         match op {
             IrOp::LT
             | IrOp::GE
@@ -607,7 +618,7 @@ impl Backend for Arm64<'_> {
             cx.be.emit(enc::ldst(IntMem::LdrX, BASE, th_base))?;
         }
         let values = cx.snapshot_stores(snapno)?;
-        store_link_slots(cx, &values, snapno)
+        store_link_slots(cx, values, snapno)
     }
 
     fn tail_uprec(cx: &mut Asm<'_, Self>, snapno: u32, link: UpRecLink) -> Result<(), AsmError> {
@@ -750,19 +761,20 @@ fn box_into(cx: &mut Cx<'_, '_>, dst: Gpr, r: IrRef) -> Result<(), AsmError> {
             cx.be.imm(TMP2, !14)
         }
         _ if t == IrType::BOOL || t.is_heap() => {
-            cx.be.emit(enc::logical_reg(
-                Logic::Orr,
-                Width::X,
-                dst,
-                TMP2,
-                src,
-                Shift::Lsl,
-                0,
-            ))?;
-            cx.be.imm(TMP2, tag_of(t).unwrap_or(0))
+            box_tag(&mut cx.be.e, dst, src, tag_of(t).unwrap_or(0))
         }
         _ => Err(AsmError::BadIr("boxing a raw value")),
     }
+}
+
+/// Tags an unshifted payload. In particular the generic object tag is a single
+/// AArch64 logical immediate; uncommon discontinuous tags need a scratch register.
+fn box_tag(e: &mut Emitter<'_>, dst: Gpr, src: Gpr, tag: u64) -> Result<(), AsmError> {
+    if let Ok(word) = enc::logical_imm(Logic::Orr, Width::X, dst, src, tag) {
+        return put(e, Ok(word));
+    }
+    put(e, enc::logical_reg(Logic::Orr, Width::X, dst, TMP2, src, Shift::Lsl, 0))?;
+    e.load_imm(TMP2, tag).map_err(asm_error)
 }
 
 /// Unboxes the `Value` bits in `src` to type `t` into `dst` (jit-ir.md §2), checking the tag
@@ -3058,7 +3070,8 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         .iter()
         .find(|info| info.name == name)
         .ok_or(AsmError::BadIr("no allocation helper in the call table"))?;
-    let dst = dest_if_used(cx, r)?;
+    let image = cx.be.images.pop_if(|init| init.object == r).map(|init| init.image);
+    let dst = if image.is_some() { Some(cx.dest(r, GPRS)?) } else { dest_if_used(cx, r)? };
     // The inline fast path of a small tuple or instance (jit-ir.md §3.6), joining after the
     // helper call; it needs the result's register (an unused allocation keeps the helper).
     let fast = inline_alloc_plan(cx.input.alloc, cx.ir, r).filter(|_| dst.is_some());
@@ -3068,14 +3081,14 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         // NEWOBJ already carries its header's class as a rooted raw object constant. Give
         // it (and any shared cursor / header[1] constants) a register once across all
         // inline allocations in the trace.
-        let class = if ins.op() == IrOp::NEWOBJ {
+        let class = if image.is_none() && ins.op() == IrOp::NEWOBJ {
             let reg = cx.alloc1(ins.ref1(), GPRS.minus(avoid))?;
             avoid = avoid.with(reg);
             Some(gpr(reg))
         } else {
             None
         };
-        let hdr1 = if let Some(hdr1_ref) = cx.alloc_header_ref(plan.header[1]) {
+        let hdr1 = if image.is_none() && let Some(hdr1_ref) = cx.alloc_header_ref(plan.header[1]) {
             let reg = cx.alloc1(hdr1_ref, GPRS.minus(avoid))?;
             avoid = avoid.with(reg);
             Some(gpr(reg))
@@ -3098,9 +3111,10 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         let object = gpr(object_reg);
         let join = cx.be.e.addr();
         let exit = ins.t.is_guard().then_some(cx.be.stub_addr(cx.snapno));
-        let (branch, init) = inline_alloc(cx, &plan, object, class, hdr1, cursor)?;
+        let (branch, init) = inline_alloc(cx, &plan, object, class, hdr1, cursor, image)?;
         cx.be.cold_allocs.push(ColdAlloc {
             plan,
+            image,
             object,
             cursor: cursor.unwrap_or(Gpr::LR),
             saved,
@@ -3219,8 +3233,42 @@ fn inline_alloc(
     class: Option<Gpr>,
     hdr1: Option<Gpr>,
     cursor_reg: Option<Gpr>,
+    image: Option<image::Image>,
 ) -> Result<(usize, u64), AsmError> {
     let cursor = cursor_reg.unwrap_or(Gpr::LR);
+    let at = |base: Gpr, offset: usize| Addr::Scaled(base, offset as i64);
+    if let Some(image) = image {
+        image.copy(&mut cx.be, object, true)?;
+    } else {
+        inline_alloc_init(cx, plan, object, class, hdr1)?;
+    }
+    let init = cx.be.e.addr();
+    let top = at(cursor, gc::Cursor::TOP_OFFSET);
+    cx.be.emit(enc::ldst(IntMem::StrX, TMP2, top))?;
+    add_const(cx, TMP2, TMP, plan.bytes)?;
+    cx.be.emit(enc::mov(Width::X, object, TMP))?;
+    cx.be.emit(enc::b_cond(Cond::Hs, 0))?;
+    let branch = cx.be.e.pos();
+    cx.be.emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, 0))?;
+    cx.be.emit(enc::ldst_pair(
+        PairOp::LdpX,
+        TMP,
+        TMP2,
+        PairAddr::Offset(cursor, gc::Cursor::TOP_OFFSET as i64),
+    ))?;
+    if cursor_reg.is_none() {
+        cx.be.imm(Gpr::LR, plan.cursor)?;
+    }
+    Ok((branch, init))
+}
+
+fn inline_alloc_init(
+    cx: &mut Cx<'_, '_>,
+    plan: &InlineAlloc,
+    object: Gpr,
+    class: Option<Gpr>,
+    hdr1: Option<Gpr>,
+) -> Result<(), AsmError> {
     let at = |base: Gpr, offset: usize| Addr::Scaled(base, offset as i64);
     // The payload (a tuple's length and `None` items; an instance's `None` slots and
     // `UNBOUND` fields), pairing adjacent constant stores with `stp`.
@@ -3264,29 +3312,13 @@ fn inline_alloc(
     if class.is_none() {
         cx.be.imm(TMP2, plan.header[0])?;
     }
-    let init = cx.be.e.addr();
-    let top = at(cursor, gc::Cursor::TOP_OFFSET);
-    cx.be.emit(enc::ldst(IntMem::StrX, TMP2, top))?;
-    add_const(cx, TMP2, TMP, plan.bytes)?;
-    cx.be.emit(enc::mov(Width::X, object, TMP))?;
-    cx.be.emit(enc::b_cond(Cond::Hs, 0))?;
-    let branch = cx.be.e.pos();
-    cx.be.emit(enc::cmp(Width::X, TMP, TMP2, Shift::Lsl, 0))?;
-    cx.be.emit(enc::ldst_pair(
-        PairOp::LdpX,
-        TMP,
-        TMP2,
-        PairAddr::Offset(cursor, gc::Cursor::TOP_OFFSET as i64),
-    ))?;
-    if cursor_reg.is_none() {
-        cx.be.imm(Gpr::LR, plan.cursor)?;
-    }
-    Ok((branch, init))
+    Ok(())
 }
 
 /// State needed to emit an allocation's cold paths after the entry address is known.
 struct ColdAlloc {
     plan: InlineAlloc,
+    image: Option<image::Image>,
     object: Gpr,
     cursor: Gpr,
     saved: RegSet,
@@ -3307,6 +3339,9 @@ impl ColdAlloc {
         let ret = gpr(target::RET_GPR);
         let result = if self.saved.is_empty() { ret } else { TMP2 };
         be.e.b(self.join).map_err(asm_error)?;
+        if let Some(image) = self.image {
+            image.copy(be, self.object, false)?;
+        }
         be.emit(enc::logical_imm(Logic::And, Width::X, self.object, result, PAYLOAD_MASK))?;
         if let Some(exit) = self.exit {
             be.e.b_cond(Cond::Eq, exit).map_err(asm_error)?;
@@ -3561,7 +3596,7 @@ fn downrec_jump(cx: &mut Cx<'_, '_>, snapno: u32, link: DownRecLink) -> Result<(
     // snapshot (`store_link_slots`), whose exit restores against the caller's base as the
     // room check's does.
     let values = cx.snapshot_stores(snapno)?;
-    store_link_slots(cx, &values, snapno)?;
+    store_link_slots(cx, values, snapno)?;
     // Room for the caller's trace from the caller's base.
     if let Some(extent) = link.unchecked_extent() {
         let stack_end = Addr::Scaled(TH, i64::from(Field::ThStackEnd.offset()));
@@ -3621,7 +3656,7 @@ fn uprec(cx: &mut Cx<'_, '_>, snapno: u32, link: UpRecLink) -> Result<(), AsmErr
             .emit(enc::add_imm_any(AddSub::Add, Width::W, TMP, TMP, depth))?;
         cx.be.emit(enc::ldst(IntMem::LdrW, TMP, th_depth))?;
     }
-    store_link_slots(cx, &values, snapno)?;
+    store_link_slots(cx, values, snapno)?;
     // Room for another pass from the new frame: the stack and the recursion depth.
     if !link.check && wide {
         return Ok(());
@@ -3711,15 +3746,35 @@ fn store_slot(cx: &mut Cx<'_, '_>, slot: u32, r: IrRef) -> Result<(), AsmError> 
 /// spilled values into registers whose value was stored already.
 fn store_link_slots(
     cx: &mut Cx<'_, '_>,
-    values: &[(u32, IrRef)],
+    mut values: Vec<(u32, IrRef)>,
     snapno: u32,
 ) -> Result<(), AsmError> {
-    for &(slot, value) in values {
+    // A recursive link often writes the same argument or callable to several
+    // disjoint frames. Box it once. All SSA sources are in registers or native
+    // spills, not the destination VM stack, so the slots may be reordered.
+    values.sort_unstable_by_key(|&(slot, r)| (r, slot));
+    let exit = cx.be.stub_addr(snapno);
+    for group in values.chunk_by(|a, b| a.1 == b.1) {
+        let (first, rest) = group.split_first().expect("nonempty slot group");
+        let (slot, value) = *first;
+        let ty = cx.ir.ty(value);
+        if value.is_const() || (!ty.is_fp() && ty.base() != IrType::VAL) {
+            // In execution order store_link_slot boxes into TMP before all of
+            // these copies. An unboxable wide constant exits before any stores.
+            for &(slot, _) in rest {
+                let slot = u16::try_from(slot).map_err(|_| AsmError::Unsupported(IrOp::CALLG))?;
+                cx.be.emit(enc::ldst(IntMem::StrX, TMP, slot_addr(slot)?))?;
+            }
+        } else {
+            // VAL and floating-point registers store their representation directly.
+            for &(slot, _) in rest {
+                store_link_slot(cx, slot, value)?;
+            }
+        }
         store_link_slot(cx, slot, value)?;
     }
-    let exit = cx.be.stub_addr(snapno);
-    for &(_, value) in values {
-        link_wide_check(cx, value, exit)?;
+    for group in values.chunk_by(|a, b| a.1 == b.1) {
+        link_wide_check(cx, group[0].1, exit)?;
     }
     Ok(())
 }
@@ -3842,6 +3897,7 @@ fn parent_store(cx: &mut Cx<'_, '_>, entry: &crate::trace::RestoreEntry) -> Resu
         BoxType::Value | BoxType::Float | BoxType::Wide => None,
     };
     match tag {
+        Some((tag, _, 0)) => box_tag(&mut cx.be.e, TMP, src, tag.unwrap_or(0))?,
         Some((tag, shift, amount)) => {
             cx.be.emit(enc::logical_reg(
                 Logic::Orr,
@@ -4706,11 +4762,7 @@ fn fast_restore(
             let tag = IrType::of_heap_kind(kind)
                 .and_then(tag_of)
                 .ok_or(AsmError::BadIr("unboxable restore"))?;
-            put(
-                e,
-                enc::logical_reg(Logic::Orr, Width::X, TMP, TMP2, src, Shift::Lsl, 0),
-            )?;
-            e.load_imm(TMP2, tag).map_err(asm_error)?;
+            box_tag(e, TMP, src, tag)?;
         }
     }
     match entry.loc {

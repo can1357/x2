@@ -41,6 +41,7 @@ mod fixed_dict;
 mod format_length;
 mod fresh_function;
 mod generic;
+pub(crate) mod header;
 mod inherit;
 pub(crate) mod iter;
 mod join;
@@ -754,6 +755,8 @@ pub struct Recorder {
     objects: Vec<(IrRef, IrIns, usize)>,
     /// The identity guards [`Self::tell_apart`] has emitted.
     identity_guards: Vec<IrRef>,
+    /// Exact header fields of seeded SSA values until the first possible mutation.
+    parent_headers: Vec<(IrRef, Field, u64)>,
     /// The instruction being recorded has emitted a store or a call that may store: a guard
     /// emitted now would exit to the instruction's start with that effect done.
     stored: bool,
@@ -990,6 +993,7 @@ impl Recorder {
             fresh: None,
             objects: Vec::new(),
             identity_guards: Vec::new(),
+            parent_headers: Vec::new(),
             stored: false,
             inner_group: None,
             split_count: None,
@@ -1114,6 +1118,16 @@ impl Recorder {
         }
         if snapshot.kind == crate::trace::ExitKind::Guard {
             self.seed_parent_values(snapshot)?;
+            if let Some(facts) = trace.headers.get() {
+                let from = facts.partition_point(|fact| fact.exit < parent.exit);
+                for fact in facts[from..].iter().take_while(|fact| fact.exit == parent.exit) {
+                    if let Some(&r) = self.slots.get(fact.slot as usize)
+                        && r != IrRef::NONE_OPERAND && !r.is_const()
+                    {
+                        self.parent_headers.push((r, fact.field, fact.bits));
+                    }
+                }
+            }
         }
         let frames = snapshot.frames.clone();
         for frame in frames {
@@ -1482,6 +1496,20 @@ impl Recorder {
     /// `trace too long` when the buffer is full; `guard always fails` when FOLD proves the
     /// guard can never hold.
     pub fn emit(&mut self, op: IrOp, t: IrType, op1: u16, op2: u16) -> RecResult<IrRef> {
+        if !self.parent_headers.is_empty() {
+            if !header::preserves(op) {
+                self.parent_headers.clear();
+            } else if op == IrOp::FLOAD && !t.is_guard()
+                && let Some(&(_, field, bits)) = self.parent_headers.iter()
+                    .find(|&&(obj, field, _)| obj.0 == op1 && field as u16 == op2)
+            {
+                match (field, t.base()) {
+                    (Field::HdrType, IrType::PTR) => return full(self.ir.kptr(bits)),
+                    (Field::HdrAux, IrType::U32) => return full(self.ir.k32(IrType::U32, bits as u32)),
+                    _ => {}
+                }
+            }
+        }
         if op == IrOp::ERRCHK && self.generator().is_some() {
             // An exception raised in a generator body unwinds in its frame: the raise exit
             // pushes the bodies as the running frames their consumers' resumes push (ADR

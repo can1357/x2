@@ -567,6 +567,22 @@ fn emit_load(
             Ok(result)
         }
         Load::Namespace(name) => {
+            if let Some((_, (at, _, value))) = namespace_probe(rec, object, receiver, name, false)?
+                && !runtime(rec).is_lazy_import(value)
+            {
+                let ty = super::value_type(value);
+                if ty.is_heap() || ty == IrType::INT || ty == IrType::FLT {
+                    let result = rec.emit(IrOp::ALOAD, ty.guarded(), at.0, 0)?;
+                    if ty == IrType::OBJ { guard_not_lazy(rec, result)?; }
+                    return Ok(result);
+                }
+                if value.is_undefined() || super::is_kpri(ty) {
+                    let result = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+                    let expected = kval(rec, value)?;
+                    rec.guard(IrOp::EQ, result, expected)?;
+                    return rec.constant(value);
+                }
+            }
             let result = namespace_lookup(rec, object, name)?;
             let missing = kval(rec, Value::MISSING)?;
             let unbound = kval(rec, Value::UNBOUND)?;
@@ -644,6 +660,24 @@ fn emit_load(
             versioned_slot(rec, namespace, dict, index)
         }
     }
+}
+
+/// The live dictionary and entry for an instance field. Its class fixes the dict-field
+/// offset, not the table: probe the dictionary loaded from *this* instance. The full
+/// table-mode guard in `first_probe` excludes JS descriptors and table-layout changes.
+fn namespace_probe(
+    rec: &mut Recorder, receiver: IrRef, object: Value, name: Value, store: bool,
+) -> RecResult<Option<(IrRef, (IrRef, IrRef, Value))>> {
+    let rt = runtime(rec);
+    let layout = rt.type_of(object).layout();
+    if !layout.has_dict() { return Ok(None); }
+    let field = u32::from(layout.dict_field);
+    let Some(capacity) = instance_fields(rt, object, field) else { return Ok(None) };
+    let Some(map) = Gc::<Dict>::exact(instance::field(rt, object, field)) else { return Ok(None) };
+    if !map.has_embedded_table() || dict::metadata(map).is_some() { return Ok(None); }
+    let dict_field = field_ref(rec, receiver, capacity, field)?;
+    let live = rec.emit(IrOp::ILOAD, IrType::DICT.guarded(), dict_field.0, 0)?;
+    Ok(first_probe(rec, map, live, name, None, store)?.map(|entry| (live, entry)))
 }
 
 fn namespace_lookup(rec: &mut Recorder, object: IrRef, name: Value) -> RecResult<IrRef> {
@@ -1637,8 +1671,16 @@ fn store_namespace(rec: &mut Recorder, at: StoreAt, version: u32, name: Value) -
         return Ok(false);
     };
     guard_type_version(rec, receiver, version)?;
-    let name = rec.kobj(name)?;
+    let object = rec.value(at.receiver);
     let value = value_ref(rec, at.value)?;
+    if !runtime(rec).is_lazy_import(rec.value(at.value))
+        && let Some((map, entry)) = namespace_probe(rec, receiver, object, name, true)?
+        && let Some(plain) = plain_store_value(rec, at.value, value)?
+    {
+        store_entry(rec, map, entry, plain)?;
+        return Ok(true);
+    }
+    let name = rec.kobj(name)?;
     let replaced = helpers::call(rec, helpers::ATTR_REPLACE, &[receiver, name, value])?;
     let success = kval(rec, Value::TRUE)?;
     rec.guard(IrOp::EQ, replaced, success)?;
@@ -2895,21 +2937,27 @@ fn store_named_entry(
     {
         // A raw VAL input (e.g. a loop-carried float) must not silently become a
         // lazy import. Specialize its tag first; generic OBJ needs the flag check too.
-        let typed = if rec.ty(value).base() == IrType::VAL { rec.get(slot)? } else { value };
-        if rec.ty(typed).base() == IrType::OBJ {
-            let class = rec.emit(IrOp::FLOAD, IrType::PTR, typed.0, Field::HdrType as u16)?;
-            let flags = rec.emit(IrOp::FLOAD, IrType::U32, class.0, Field::TypeFlags as u16)?;
-            let mask = k32(rec, objects::TypeFlags::LAZY_IMPORT.bits())?;
-            let lazy = rec.emit(IrOp::BAND, IrType::U32, flags.0, mask.0)?;
-            let zero = k32(rec, 0)?;
-            rec.guard(IrOp::EQ, lazy, zero)?;
-        }
-        if rec.ty(typed).base() != IrType::VAL || typed.is_const() {
+        if let Some(typed) = plain_store_value(rec, slot, value)? {
             store_entry(rec, receiver, found, typed)?;
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn plain_store_value(rec: &mut Recorder, slot: usize, value: IrRef) -> RecResult<Option<IrRef>> {
+    let typed = if rec.ty(value).base() == IrType::VAL { rec.get(slot)? } else { value };
+    if rec.ty(typed).base() == IrType::OBJ { guard_not_lazy(rec, typed)?; }
+    Ok((rec.ty(typed).base() != IrType::VAL || typed.is_const()).then_some(typed))
+}
+
+fn guard_not_lazy(rec: &mut Recorder, object: IrRef) -> RecResult<()> {
+    let class = rec.emit(IrOp::FLOAD, IrType::PTR, object.0, Field::HdrType as u16)?;
+    let flags = rec.emit(IrOp::FLOAD, IrType::U32, class.0, Field::TypeFlags as u16)?;
+    let mask = k32(rec, objects::TypeFlags::LAZY_IMPORT.bits())?;
+    let lazy = rec.emit(IrOp::BAND, IrType::U32, flags.0, mask.0)?;
+    let zero = k32(rec, 0)?;
+    rec.guard(IrOp::EQ, lazy, zero)
 }
 
 /// A shaped constant-key Python subscript can skip hashing entirely. For ordinary dicts
@@ -3495,6 +3543,7 @@ pub(super) fn make_function(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
+
 /// The current contents of the cell `cell`.
 fn cell_contents(cell: Value) -> Option<Value> {
     Gc::<vm::cell::ClosureCell>::downcast(cell).map(|cell| cell.get())
@@ -3514,8 +3563,10 @@ pub(super) fn load_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         && rec.code().has_flags(CodeFlags::JS)
         && (value == frame_function_value(rec) || Gc::<Type>::downcast(value).is_some())
     {
-        // A reassignment (including Python's `cell_contents`) exits before the load.
-        // This does not guard the callee's code: that remains the call site's job.
+        // Guard the boxed identity once, rather than "not UNBOUND", an object
+        // tag and another identity check at a class member or constructor call.
+        // Rebinding and deleting the cell both exit at LOAD_CELL. Method and
+        // constructor lookup still guard their own versions.
         calls::guard_identity(rec, contents, value)?;
         rec.kobj(value)?
     } else {

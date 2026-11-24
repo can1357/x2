@@ -537,6 +537,8 @@ pub struct Trace {
     pub entries: Cell<u64>,
     /// The parent exit of a side trace (`None` for a root trace).
     pub parent: Option<ParentExit>,
+    /// Header words already checked by this trace on direct inlined guard edges.
+    pub(crate) headers: core::cell::OnceCell<Box<[crate::record::header::Fact]>>,
     /// The side trace each exit links to (0: none), by exit number.
     pub linked: Vec<Cell<u32>>,
     /// Side-trace starts given up, by exit number.
@@ -667,6 +669,7 @@ impl Trace {
             entry_link: Cell::new(None),
             entries: Cell::new(0),
             parent: None,
+            headers: core::cell::OnceCell::new(),
             runs: Cell::new(0),
             window: Cell::new((0, 0)),
             timed: Cell::new((0, 0)),

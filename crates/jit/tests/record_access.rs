@@ -1863,6 +1863,31 @@ fn js_self_cell_read_skips_the_immutable_closure_chain() {
 }
 
 #[test]
+fn js_recursive_class_cells_stay_specific_to_each_closure_and_binding() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/self_cell.js");
+    let mut fixture = Fixture::start(true);
+    let vm = fixture.interpreter.main_context_mut();
+    let module = vm::import::load_ts_module(vm, &path, "self_cell")
+        .unwrap_or_else(|_| panic!("load self_cell: {}", pending(vm)));
+    let module = Gc::<vm::module::Module>::downcast(module).expect("module");
+    fixture.globals = vm::module::namespace(module).value(&vm.rt);
+    assert_eq!(fixture.call("classCells", 100), int(558));
+}
+
+#[test]
+fn instance_initializer_preserves_identity_edges_and_throw_state() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/instance_image.js");
+    let mut fixture = Fixture::start(true);
+    let vm = fixture.interpreter.main_context_mut();
+    let module = vm::import::load_ts_module(vm, &path, "instance_image")
+        .unwrap_or_else(|_| panic!("load instance_image: {}", pending(vm)));
+    let module = Gc::<vm::module::Module>::downcast(module).expect("module");
+    fixture.globals = vm::module::namespace(module).value(&vm.rt);
+    assert_eq!(fixture.call("run", 2400), int(2_905_680));
+    fixture.interpreter.main_context_mut().rt.heap().verify().expect("initialized fields");
+}
+
+#[test]
 fn js_literal_shape_guards_follow_the_receiver_not_the_recorded_dict() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/literal_shapes.js");
     for backend in [false, true] {

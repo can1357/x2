@@ -435,6 +435,11 @@ impl Compiler {
         }
         if let Some(trace) = engine.trace(id) {
             trace.widen_extent(max_top, max_frames);
+            // For entry/continuation trees only. A loop's header is another entry
+            // into its body and its latch may invalidate a straight-line proof.
+            if !loops && trace.snapshots.iter().any(|exit| !exit.frames.is_empty()) {
+                let _ = trace.headers.set(crate::record::header::collect(ir, &trace.snapshots));
+            }
             // A side trace runs after a jump from its parent's exit, and a linked trace after a
             // jump from this one: the root's later entries check their room too (so a side
             // trace's head check rarely fails). The floor is what every way in guarantees: a

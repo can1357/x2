@@ -70,6 +70,33 @@ console.log(Reflect.defineProperty(box, "extra", { value: 3 }), Object.isExtensi
 "#, "true 99 99 1 5\nfalse false true\nfalse false\n");
 }
 
+/// Different insertion orders and a later own method must not reuse another receiver's slot.
+#[test]
+fn materialized_instance_namespaces() {
+    check("materialized_namespaces", r#"
+class Counter { value = 0; read() { return this.value; } }
+function full(reverse) {
+    const obj = new Counter();
+    delete obj.value;
+    for (let i = 0; i < 80; i++) {
+        if (i === (reverse ? 16 : 48)) obj.value = 0;
+        obj["p" + (reverse ? 79-i : i)] = i;
+    }
+    return obj;
+}
+function step(obj) { obj.value += 1; return obj.read(); }
+const a = full(false), b = full(true);
+for (let i = 0; i < 200; i++) { step(a); step(b); }
+console.log(step(a), step(b), a.p0, b.p0);
+b.read = function () { return -this.value; };
+console.log(step(a), step(b));
+delete b.read;
+let saved = 7;
+Object.defineProperty(b, "value", {get() { return saved; }, set(v) { saved = 2*v; }});
+console.log(step(a), step(b), saved);
+"#, "201 201 0 79\n202 -202\n203 16 16\n");
+}
+
 /// A symbol slot is not a per-class key. A different instance can recycle the same
 /// position for a different symbol; materializing an accessor must stop raw stores.
 #[test]

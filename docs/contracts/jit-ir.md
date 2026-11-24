@@ -515,6 +515,12 @@ lowering. The recipe is documented on `gc::Heap::cursor_addr`, with all offsets 
   `UNBOUND`. Both backends implement it (`asm::inline_alloc_plan`, `arm64::inline_alloc`,
   `x64::inline_alloc`); the GC side of the contract is docs/contracts/gc.md "Inline allocation
   in compiled code".
+- **Constant instance initializers (AArch64):** a guard-free sequence of stores to the new
+  instance may copy its final words from read-only trace data instead of storing each constant
+  separately. Every initialized word is accounted for; an unrelated access, call or guard ends
+  the sequence. The bump and sparse paths write the complete header; the successful refill
+  writes only payload and `aux`, preserving the allocator's GC flags. Every execution still
+  allocates its own object, and the original IR constants remain trace roots.
 - **Always the helper** for large sizes, for empty tuples, for lists with a heap buffer, and
   for types with a finalizer (`HAS_FINALIZER`, registered by `finish_object`; the flag only
   appears with a namespace change, which fails the `type.version` guard the recorder emits
@@ -1527,6 +1533,9 @@ Class attributes and methods behind the `NoDict` shadow check (an instance with 
 field) guard the instance's capacity (`hdr.aux & 0xff`) and `ILOAD(IREF obj, capacity +
 field) == UNBOUND`. While attributes are inline, a nonzero `used` or `limit` also rules
 out a materialized dict; a `used` guard can cover both method lookup and field access.
+For materialized fields a `DPROBE` can locate the name in the current receiver's plain
+dictionary. Its guarded load or barriered store uses that table's entry, not an index
+learned from a different instance; unsupported keys and descriptors take the runtime path.
 A side trace starting at a failed JS dictionary property guard can reuse a shared shape,
 but not another materialized receiver's keys version. For an unshaped, nonconstant receiver
 it probes the current table, still checking descriptors, the prototype and unsupported keys.

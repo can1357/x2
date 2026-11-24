@@ -1652,6 +1652,7 @@ pub fn str_entry_slot(rt: &Rt, dict: Gc<Dict>, key: Gc<Str>) -> Option<(u32, usi
 /// `index` came from [`str_entry_index`] on this dict with a still-matching nonzero keys
 /// version, or on a dict in this runtime whose then-nonzero shape matches `dict.shape`
 /// now. The latter guard proves the same key occupies the same entry, not the same buffer.
+/// A fresh index from [`find_fast`] on the same unchanged table is also valid.
 #[inline]
 pub unsafe fn value_at(dict: Gc<Dict>, index: u32) -> Value {
     entry_value(dict, index as usize)
