@@ -264,7 +264,7 @@ pub(super) struct Table {
     /// Linear-probing index of the live entries' positions; a power of two, at most half
     /// full, or empty.
     slots: RefCell<Vec<u32>>,
-    /// Built only for tables with holes, then discarded by compaction.
+    /// Built when a cursor first encounters a hole, then discarded by compaction.
     live_index: RefCell<Option<LiveIndex>>,
     live: Cell<usize>,
     /// The `(slot, entry position)` the last lookup found or the last append filled: a probe
@@ -421,41 +421,40 @@ impl Table {
         true
     }
 
-    #[cold]
     fn append(&self, rt: &mut Rt, owner: Value, key: Key, value: Value) -> PyResult<()> {
-        let live = self.live.get();
-        // `delete` compacts when holes cross the threshold. Appending can only lower
-        // their fraction, so it never needs to check compaction again.
-        let (pos, mut layout_changed) = {
-            let entries = self.entries.borrow();
-            (entries.len(), entries.len() == entries.capacity())
-        };
+        let live = self.live.get() + 1;
+        let mut entries = self.entries.borrow_mut();
+        let pos = entries.len();
         let Some(index) = u32::try_from(pos).ok().filter(|&index| index != EMPTY) else {
+            drop(entries);
             return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
         };
-        if (live + 1) * 2 > self.slots.borrow().len() {
-            self.reindex(live + 1);
-            layout_changed = true;
+        let mut slots = self.slots.borrow_mut();
+        let reindex = live * 2 > slots.len();
+        if reindex {
+            Self::reindex(&mut slots, &entries, live);
         }
+        let layout_changed = reindex || pos == entries.capacity();
         let seq = self.next_seq.get();
         self.next_seq.set(seq + 1);
-        self.entries.borrow_mut().push(Entry { key: key.value, value: Cell::new(value), hash: key.hash, seq });
+        entries.push(Entry { key: key.value, value: Cell::new(value), hash: key.hash, seq });
+
+        let mask = slots.len() - 1;
+        let mut slot = home(key.hash, mask);
+        while slots[slot] != EMPTY {
+            slot = (slot + 1) & mask;
+        }
+        slots[slot] = index;
+        self.hint.set((slot, index));
+        self.live.set(live);
+        drop(slots);
+        drop(entries);
+
         let mut capacity_changed = layout_changed;
         if let Some(index) = self.live_index.borrow_mut().as_mut() {
             index.insert(pos);
             capacity_changed |= pos.is_multiple_of(64);
         }
-        {
-            let mut slots = self.slots.borrow_mut();
-            let mask = slots.len() - 1;
-            let mut slot = home(key.hash, mask);
-            while slots[slot] != EMPTY {
-                slot = (slot + 1) & mask;
-            }
-            slots[slot] = index;
-            self.hint.set((slot, index));
-        }
-        self.live.set(live + 1);
         if layout_changed {
             self.refresh_trace_layout();
         }
@@ -470,27 +469,16 @@ impl Table {
 
     /// Removes `key`; whether it was present.
     pub(super) fn delete(&self, rt: &mut Rt, owner: Value, key: Key) -> bool {
-        let Some((slot, pos, _)) = self.find(key) else {
+        self.delete_existing_noalloc(key).unwrap_or_else(|| self.delete_compacting(rt, owner, key))
+    }
+
+    #[cold]
+    fn delete_compacting(&self, rt: &mut Rt, owner: Value, key: Key) -> bool {
+        let Some((_, pos, _)) = self.find(key) else {
             return false;
         };
-        let live = self.live.get() - 1;
-        let len;
-        let mut capacity_changed;
-        {
-            let mut entries = self.entries.borrow_mut();
-            len = entries.len();
-            let mut index = self.live_index.borrow_mut();
-            capacity_changed = index.is_none();
-            let index = index.get_or_insert_with(|| LiveIndex::full(len));
-            self.remove_entry(&mut entries, index, slot, pos, live);
-        }
-        if Self::needs_compaction(len, live) {
-            self.compact();
-            capacity_changed = true;
-        }
-        if capacity_changed {
-            native::sync_external::<Self>(rt, &owner);
-        }
+        self.compact_without(pos);
+        native::sync_external::<Self>(rt, &owner);
         true
     }
 
@@ -505,8 +493,7 @@ impl Table {
         if Self::needs_compaction(entries.len(), live) {
             return None;
         }
-        let mut index = self.live_index.borrow_mut();
-        self.remove_entry(&mut entries, index.as_mut()?, slot, pos, live);
+        self.remove_entry(&mut entries, slot, pos, live);
         Some(true)
     }
 
@@ -515,10 +502,13 @@ impl Table {
         holes >= MIN_COMPACT_HOLES && holes > live
     }
 
-    fn remove_entry(&self, entries: &mut [Entry], index: &mut LiveIndex, slot: usize, pos: usize, live: usize) {
+    #[inline]
+    fn remove_entry(&self, entries: &mut [Entry], slot: usize, pos: usize, live: usize) {
         self.hint.set((0, EMPTY));
-        self.unlink(entries, slot);
-        index.remove(pos);
+        Self::unlink(&mut self.slots.borrow_mut(), entries, slot);
+        if let Some(index) = self.live_index.borrow_mut().as_mut() {
+            index.remove(pos);
+        }
         entries[pos].key = Value::UNBOUND;
         entries[pos].value.set(Value::UNBOUND);
         // An LRU eviction moves the head past holes before the next live entry.
@@ -547,7 +537,16 @@ impl Table {
     }
 
     /// The next live entry at or after `cursor`, advancing it past the entry.
-    pub(super) fn next(&self, cursor: &mut Cursor) -> Option<(Value, Value)> {
+    pub(super) fn next(&self, rt: &mut Rt, owner: Value, cursor: &mut Cursor) -> Option<(Value, Value)> {
+        let mut index_built = false;
+        let result = self.advance(cursor, &mut index_built);
+        if index_built {
+            native::sync_external::<Self>(rt, &owner);
+        }
+        result
+    }
+
+    fn advance(&self, cursor: &mut Cursor, index_built: &mut bool) -> Option<(Value, Value)> {
         let entries = self.entries.borrow();
         let epoch = self.epoch.get();
         let pos = if cursor.epoch == epoch {
@@ -565,7 +564,19 @@ impl Table {
             let next = if entry.is_live() {
                 Some(pos)
             } else {
-                self.live_index.borrow().as_ref().and_then(|index| index.successor(pos))
+                self.live_index
+                    .borrow_mut()
+                    .get_or_insert_with(|| {
+                        *index_built = true;
+                        let mut index = LiveIndex::full(entries.len());
+                        for (pos, entry) in entries.iter().enumerate() {
+                            if !entry.is_live() {
+                                index.remove(pos);
+                            }
+                        }
+                        index
+                    })
+                    .successor(pos)
             };
             if let Some(pos) = next {
                 let entry = &entries[pos];
@@ -580,8 +591,7 @@ impl Table {
     }
 
     /// Clears index slot `hole` by backward-shift deletion, so probes need no tombstones.
-    fn unlink(&self, entries: &[Entry], mut hole: usize) {
-        let mut slots = self.slots.borrow_mut();
+    fn unlink(slots: &mut [u32], entries: &[Entry], mut hole: usize) {
         let mask = slots.len() - 1;
         let mut next = (hole + 1) & mask;
         loop {
@@ -601,31 +611,33 @@ impl Table {
     }
 
     /// Drops the holes, moving entry positions (cursors re-find theirs by sequence number).
-    fn compact(&self) {
+    fn compact_without(&self, pos: usize) {
         *self.live_index.borrow_mut() = None;
+        let live = self.live.get() - 1;
         {
             let mut entries = self.entries.borrow_mut();
+            // Reindexing below replaces the whole slot table, so no backward shift is needed.
+            entries[pos].key = Value::UNBOUND;
             entries.retain(Entry::is_live);
             // A table that deletes as fast as it appends (an LRU cache) refills the same
             // capacity before its next compaction: only a much smaller table gives memory back.
-            let wanted = (entries.len() * 2).max(8);
+            let wanted = (live * 2).max(8);
             if entries.capacity() > wanted * 4 {
                 entries.shrink_to(wanted);
             }
+            Self::reindex(&mut self.slots.borrow_mut(), &entries, live);
         }
+        self.live.set(live);
         self.head.set(0);
         self.epoch.set(self.epoch.get() + 1);
-        self.reindex(self.live.get());
+        self.hint.set((0, EMPTY));
         self.refresh_trace_layout();
     }
 
     /// Rebuilds the index with room for `count` live entries at most half full.
-    fn reindex(&self, count: usize) {
-        self.hint.set((0, EMPTY));
-        let entries = self.entries.borrow();
+    fn reindex(slots: &mut Vec<u32>, entries: &[Entry], count: usize) {
         let size = (count * 2).max(8).next_power_of_two();
         let mask = size - 1;
-        let mut slots = self.slots.borrow_mut();
         // A compaction keeps the size: reuse the allocation.
         if slots.len() == size {
             slots.fill(EMPTY);
@@ -644,7 +656,26 @@ impl Table {
 
 #[cfg(test)]
 mod tests {
-    use super::LiveIndex;
+    use super::{Cell, Cursor, Entry, LiveIndex, Table, Value};
+
+    #[test]
+    fn cursor_builds_the_index_only_when_it_encounters_a_hole() {
+        let table = Table::default();
+        table.entries.borrow_mut().extend(
+            [Value::TRUE, Value::UNBOUND, Value::FALSE]
+                .into_iter()
+                .enumerate()
+                .map(|(seq, key)| Entry { key, value: Cell::new(key), hash: 0, seq: seq as u64 }),
+        );
+        let mut cursor = Cursor::default();
+        let mut built = false;
+        assert_eq!(table.advance(&mut cursor, &mut built), Some((Value::TRUE, Value::TRUE)));
+        assert!(!built);
+        assert!(table.live_index.borrow().is_none());
+        assert_eq!(table.advance(&mut cursor, &mut built), Some((Value::FALSE, Value::FALSE)));
+        assert!(built);
+        assert!(table.advance(&mut cursor, &mut built).is_none());
+    }
 
     #[test]
     fn successors_survive_empty_words_and_root_growth() {

@@ -389,7 +389,7 @@ fn for_each(
     }
     let target = storage(rt, this)?;
     let mut cursor = Cursor::default();
-    while let Some((key, value)) = table::of(&target).next(&mut cursor) {
+    while let Some((key, value)) = table::of(&target).next(rt, target, &mut cursor) {
         call_this(rt, callback, this_arg, &[value, key, this])?;
     }
     Ok(Value::UNDEFINED)
@@ -505,7 +505,7 @@ fn iterator_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
         return Ok(None);
     }
     let mut cursor = iterator.cursor.get();
-    let Some((key, value)) = table::of(&iterator.table).next(&mut cursor) else {
+    let Some((key, value)) = table::of(&iterator.table).next(rt, iterator.table, &mut cursor) else {
         iterator.done.set(true);
         return Ok(None);
     };
@@ -577,7 +577,7 @@ pub fn is_set(rt: &Rt, value: Value) -> bool {
 /// `TypeError` when `collection` is not a `Map` or `Set`; allocation failure of the table.
 pub fn next_entry(rt: &mut Rt, collection: Value, cursor: &mut Cursor) -> PyResult<Option<(Value, Value)>> {
     let target = storage(rt, collection)?;
-    Ok(table::of(&target).next(cursor))
+    Ok(table::of(&target).next(rt, target, cursor))
 }
 
 /// The number of entries of a `Map`/`Set`.
