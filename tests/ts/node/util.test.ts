@@ -40,6 +40,26 @@ function F(this: any) {} function G(this: any) {} (G as any).prototype.hi = func
 util.inherits(F, G); show("inherits", () => [(new (F as any)()).hi(), (F as any).super_ === G]);
 show("inherits-err", () => util.inherits(F, null as any));
 show("types", () => [types.isDate(new Date()), types.isRegExp(/x/), types.isMap(new Map()), types.isSet(new Set()), types.isPromise(Promise.resolve()), types.isNativeError(new TypeError()), types.isUint8Array(new Uint8Array(1)), types.isTypedArray(new Float64Array(1)), types.isDataView(new DataView(new ArrayBuffer(1))), types.isArrayBuffer(new ArrayBuffer(1)), types.isAnyArrayBuffer(new ArrayBuffer(1)), types.isMapIterator(new Map().keys()), types.isSetIterator(new Set().values()), types.isGeneratorFunction(function* () {}), types.isAsyncFunction(async () => {}), types.isGeneratorObject((function* () {})()), types.isBoxedPrimitive(1), types.isDate({}), types.isUint8Array(new Uint16Array(1)), types.isArgumentsObject((function () { return arguments; })()), types.isArrayBufferView(new Uint8Array(1))]);
+// An internal brand survives subclassing and exhaustion, but cannot be inherited,
+// delegated through a proxy, or supplied by a public tag.
+show("type-brands", () => {
+	class M extends Map {}
+	class Bytes extends Uint8Array {}
+	const m = new M();
+	const it = m.keys();
+	it.next();
+	const tagged = { get [Symbol.toStringTag]() { throw new Error("read public tag"); } };
+	const fake = (ctor: Function) => Object.create(ctor.prototype);
+	return [
+		types.isMap(m), types.isMap(fake(Map)), types.isMap(new Proxy(m, {})),
+		types.isMapIterator(it), types.isSetIterator(it), types.isSetIterator(new Set().values()),
+		types.isMapIterator(tagged), types.isSetIterator(tagged), types.isArgumentsObject(tagged),
+		(function () { return types.isArgumentsObject(arguments); })(),
+		types.isUint8Array(new Bytes()), types.isUint8Array(fake(Uint8Array)),
+		types.isTypedArray(new DataView(new ArrayBuffer(0))), types.isNativeError(fake(Error)),
+		types.isNumberObject(new Number(1)), types.isNumberObject(fake(Number)),
+	];
+});
 show("cs", () => { const s = util.getCallSites(1)[0]; return [Object.keys(s), typeof s.lineNumber, s.functionName]; });
 const p = util.promisify((a: number, cb: (e: unknown, v?: number) => void) => cb(null, a * 2));
 p(21).then((v: unknown) => console.log("promisify", v));

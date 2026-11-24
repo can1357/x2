@@ -68,6 +68,7 @@ mod private;
 mod promise;
 mod properties;
 pub(crate) mod proxy;
+mod type_checks;
 mod regexp;
 pub mod event_loop;
 mod remote;

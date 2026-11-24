@@ -1747,6 +1747,10 @@ Runtime natives declare sigs too: a JS async generator's argumentless `next()`, 
 and `throw()` are `Value → Value` entries with `CALLBACKS | THROWS` (serving the request
 resumes the generator's body), so a trace calls them directly after the receiver's type
 guard that `JS_LOAD_METHOD` already recorded; a call with an argument keeps `CALLG`.
+The native `node:util/types` predicates take one boxed `Value` and return `Bool`. Native
+payload/element-kind tests use `CALLN`; predicates that read a runtime type, code flags or
+wrapper field use `CALLL`. The two `internal:types` Python inspection predicates keep their
+fallible Python attribute protocol on the slow path and use `CALLS` with `ERRCHK`.
 
 **Arguments** (`ArgKind`). `Value` → `Val`; `F64` → `F64`; `F32` → `F32` (a `flt` ref, rounded
 by the backend into the single-precision argument register: `fcvt sN, dM` / `cvtsd2ss`);

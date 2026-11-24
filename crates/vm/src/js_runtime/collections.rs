@@ -39,9 +39,9 @@ pub(super) const STORAGE: u32 = 0;
 /// The internal type of a `Map`/`Set`'s table.
 static TABLE_TYPE: TypeKey = TypeKey::new("js.CollectionTable");
 /// `Map.prototype.entries()` and friends.
-static MAP_ITERATOR_TYPE: TypeKey = TypeKey::new("js.MapIterator");
+pub(super) static MAP_ITERATOR_TYPE: TypeKey = TypeKey::new("js.MapIterator");
 /// `Set.prototype.values()` and friends.
-static SET_ITERATOR_TYPE: TypeKey = TypeKey::new("js.SetIterator");
+pub(super) static SET_ITERATOR_TYPE: TypeKey = TypeKey::new("js.SetIterator");
 
 /// Creates the public `Map` and `Set` classes; private namespaces are built on first use.
 pub fn install(vm: &mut VmThread) -> PyResult<()> {

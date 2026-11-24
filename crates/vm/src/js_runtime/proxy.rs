@@ -67,7 +67,7 @@ pub(crate) fn is_proxy(_: &Rt, value: Value) -> bool {
 }
 
 /// Whether `value` is a JS `Proxy` (revoked or not).
-fn is_real_proxy(value: Value) -> bool {
+pub(super) fn is_real_proxy(value: Value) -> bool {
     value.is_obj() && native::get::<ProxyData>(&value).is_some()
 }
 
@@ -148,11 +148,7 @@ static REFLECT_FUNCTIONS: &[MethodDef] = &[
     function("setPrototypeOf", reflect_set_prototype_of).with_js_length(2),
 ];
 
-static TYPE_CHECKS: &[MethodDef] = &[
-    function("isModuleNamespaceObject", modules::types_is_namespace).with_sig(&modules::IS_NAMESPACE_SIG),
-    function("isProxy", types_is_proxy),
-    function("isWeakMap", types_is_weak_map),
-    function("isWeakSet", types_is_weak_set),
+static INSPECT_DETAILS: &[MethodDef] = &[
     function("previewEntries", types_preview_entries),
     function("promiseDetails", types_promise_details),
 ];
@@ -197,10 +193,8 @@ pub(super) fn install(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     })
 }
 
-/// The `internal:types` module of the self-hosted library: `isModuleNamespaceObject`,
-/// `isProxy`, `isWeakMap` and `isWeakSet`, none of which runs a trap, and what Node's
-/// inspector reads without running JS: `previewEntries` (a `Map`/`Set` iterator's remaining
-/// entries, see [`super::collections::preview_entries`]) and `promiseDetails`.
+/// The `internal:types` predicates and inspector hooks. Brand checks do not run JS;
+/// `previewEntries` and `promiseDetails` read internal state without consuming it.
 ///
 /// # Errors
 /// Propagates allocation failures.
@@ -212,22 +206,12 @@ pub(super) fn types_module(vm: &mut VmThread) -> PyResult<Value> {
     rooted(vm, 1, |vm, roots| {
         let value = dict::new(&mut vm.rt)?;
         roots.set(0, value);
-        add_natives(&mut vm.rt, Gc::<Dict>::exact(value).expect("fresh dict"), TYPE_CHECKS)?;
+        let exports = Gc::<Dict>::exact(value).expect("fresh dict");
+        add_natives(&mut vm.rt, exports, super::type_checks::PREDICATES)?;
+        add_natives(&mut vm.rt, exports, INSPECT_DETAILS)?;
         vm.set_state(&TYPES_MODULE, value);
         Ok(value)
     })
-}
-
-fn types_is_proxy(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(Value::from_bool(is_real_proxy(arg(args, 0))))
-}
-
-fn types_is_weak_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(Value::from_bool(super::weak_collections::is_weak_map(rt, arg(args, 0))))
-}
-
-fn types_is_weak_set(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(Value::from_bool(super::weak_collections::is_weak_set(rt, arg(args, 0))))
 }
 
 fn types_preview_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

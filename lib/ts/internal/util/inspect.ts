@@ -42,7 +42,11 @@
 
 import * as builtins from "py:builtins";
 import * as icu from "internal:icu";
-import { isModuleNamespaceObject, isWeakMap, isWeakSet, previewEntries, promiseDetails } from "internal:types";
+import {
+	isDate, isForeignPython, isModuleNamespaceObject, isNativeError as isError, isPlainObject,
+	isTypedArray, isWeakMap, isWeakSet, previewEntries, promiseDetails,
+} from "internal:types";
+export { isError, isForeignPython };
 import {
 	isAnyArrayBuffer,
 	isArrayBuffer,
@@ -249,43 +253,8 @@ function pyRepr(value: unknown, max: number): string {
 	return text;
 }
 
-function isPlainObject(value: unknown): boolean {
-	return builtins.isinstance(value, builtins.dict) && !Array.isArray(value);
-}
-
-/** JS `Error` instances and Python exceptions. */
-export function isError(value: unknown): boolean {
-	return value instanceof Error || builtins.isinstance(value, builtins.BaseException);
-}
-
-function isDate(value: unknown): boolean {
-	const DateCtor = (globalThis as Dynamic).Date;
-	return typeof DateCtor === "function" && value instanceof DateCtor;
-}
-
-function isTypedArray(value: unknown): boolean {
-	const AB = (globalThis as Dynamic).ArrayBuffer;
-	if (typeof AB !== "function" || typeof AB.isView !== "function" || !AB.isView(value)) return false;
-	const DV = (globalThis as Dynamic).DataView;
-	return !(typeof DV === "function" && value instanceof DV);
-}
-
 function isClass(value: unknown): boolean {
 	return builtins.isinstance(value, PyType);
-}
-
-/**
- * Whether `value` is a Python value with no JS object model, which `inspect`, Bun's console
- * formatter and `bun:test` print as {@link formatForeignPython} and `bun:test` compares with
- * Python `==`: a module, or an object without a `__dict__` that is no JS value (a function, an
- * array, a plain object, a generator, an instance of a runtime JS type such as `Map`,
- * `WeakRef` or `ArrayBuffer`: module `js`).
- */
-export function isForeignPython(value: unknown): boolean {
-	if (typeof value === "function" || Array.isArray(value)) return false;
-	if (builtins.isinstance(value, ModuleType)) return true;
-	if (isPlainObject(value) || builtins.hasattr(value, "__dict__") || isGeneratorObject(value)) return false;
-	return builtins.type(value).__module__ !== "js";
 }
 
 /** `[Python <type>: <repr>]` for an {@link isForeignPython} value, the repr cut at `maxLength`. */

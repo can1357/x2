@@ -39,7 +39,7 @@ use objects::native::{self, NativeObject};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{
-    BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects, SigRet, TypeFlags,
+    BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, TypeFlags,
     attribute, descr, typeops,
 };
 
@@ -1125,23 +1125,4 @@ fn meta_resolution(rt: &mut Rt, namespace: Value, args: &[Value], url: bool) -> 
         }
     };
     new_str(rt, &text)
-}
-
-/// `util.types.isModuleNamespaceObject`.
-pub(super) fn types_is_namespace(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    Ok(Value::from_bool(is_namespace(arg(args, 0))))
-}
-
-/// `isModuleNamespaceObject` tests the immutable native layout of its argument.
-pub(super) static IS_NAMESPACE_SIG: NativeSig = NativeSig {
-    entry: is_namespace_typed as *const (),
-    thread: false,
-    args: &[SigArg::Value],
-    ret: SigRet::Bool,
-    effects: SigEffects::PURE,
-};
-
-/// The typed entry of `isModuleNamespaceObject`.
-extern "C" fn is_namespace_typed(value: Value) -> bool {
-    is_namespace(value)
 }
