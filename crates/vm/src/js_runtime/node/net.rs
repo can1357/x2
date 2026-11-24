@@ -18,7 +18,7 @@
 //!
 //! A watch keeps the loop alive only while it waits for something and is referenced, as an
 //! active libuv handle does. Not here: `BlockList`, `SocketAddress`, IPC and cluster handle
-//! passing, `onread` buffers, `reusePort`, type of service.
+//! passing, `onread` buffers, and `reusePort` outside Linux (`ENOTSUP`, as libuv).
 
 use core::cell::Cell;
 use core::ffi::c_int;
@@ -55,6 +55,8 @@ static CLOSE_AFTER_ERROR: Key = Key::name("_closeAfterHandlingError");
 static K_NO_DELAY: Key = Key::symbol("kSetNoDelay");
 static K_KEEP_ALIVE: Key = Key::symbol("kSetKeepAlive");
 static K_KEEP_ALIVE_DELAY: Key = Key::symbol("kSetKeepAliveInitialDelay");
+static K_SET_TOS: Key = Key::symbol("kSetTOS");
+static K_PERF_CONNECT: Key = Key::symbol("kPerfHooksNetConnectContext");
 static K_BYTES_READ: Key = Key::symbol("kBytesRead");
 static K_BYTES_WRITTEN: Key = Key::symbol("kBytesWritten");
 static PENDING_DATA: Key = Key::name("_pendingData");
@@ -160,6 +162,10 @@ static EV_LOOKUP: Key = Key::name("lookup");
 static EV_LISTENING: Key = Key::name("listening");
 static EV_CONNECTION: Key = Key::name("connection");
 static EV_DROP: Key = Key::name("drop");
+static BLOCK_LIST: Key = Key::name("blockList");
+static ONCONNECTION: Key = Key::name("onconnection");
+static SET_NO_DELAY: Key = Key::name("setNoDelay");
+static SET_KEEP_ALIVE: Key = Key::name("setKeepAlive");
 static EV_ATTEMPT: Key = Key::name("connectionAttempt");
 static EV_ATTEMPT_FAILED: Key = Key::name("connectionAttemptFailed");
 static EV_ATTEMPT_TIMEOUT: Key = Key::name("connectionAttemptTimeout");
@@ -383,7 +389,7 @@ fn timer(rt: &mut Rt, callback: Value, ms: f64, unref: bool, args: &[Value]) -> 
 fn loop_call(rt: &mut Rt, name: &'static str, args: &[Value]) -> PyResult<Value> {
     let module = crate::js_runtime::host::loop_module(vm_of(rt))?;
     let key = crate::js_runtime::name(rt, name)?;
-    let function = objects::attribute::getattr(rt, module, key)?;
+    let function = super::get(rt, module, key)?;
     call_this(rt, function, Value::UNDEFINED, args)
 }
 
@@ -664,7 +670,7 @@ fn family_name(family: u8) -> &'static str {
 
 /// Node's `TCP`/`Pipe` handle (`socket._handle`, `server._handle`): one socket descriptor on
 /// the host reactor, with the state libuv keeps for a stream.
-#[native(module = "net", name = "TCP")]
+#[native(subclass, module = "net", name = "TCP")]
 struct Handle {
     /// The socket or server it serves (`handle[owner_symbol]`).
     owner: Slot,
@@ -697,6 +703,8 @@ struct Handle {
     bytes_written: Cell<f64>,
     /// The connect request in flight ([`Request`]).
     request: Slot,
+    /// The path a pipe server bound, removed on close as libuv does.
+    bound_path: Slot,
 }
 
 #[native(js)]
@@ -737,7 +745,8 @@ impl Handle {
     }
 
     /// Closes the descriptor; `callback` runs from the event loop afterwards.
-    fn close(&self, rt: &mut Rt, callback: Value) -> PyResult<()> {
+    fn close(&self, this: This, rt: &mut Rt, callback: Value) -> PyResult<()> {
+        cancel_connect(rt, this.value(), self)?;
         close_fd(rt, self)?;
         if is_callable(rt, callback) {
             immediate(rt, &CALL_LATER, &[callback])?;
@@ -787,6 +796,19 @@ impl Handle {
         fill_endpoint(rt, self, out, true)
     }
 
+    /// Node's `onconnection` of a listening handle: `status` (0 or a negative errno) of an
+    /// accept, and the handle of the accepted connection.
+    #[native(js = "onconnection")]
+    fn on_connection(&self, rt: &mut Rt, status: Value, client: Value) -> PyResult<()> {
+        let server = self.owner.get();
+        if js_truthy(status) {
+            let errno = crate::js_runtime::ops_helpers::js_to_int32(rt, status)?;
+            let error = errno_exception(rt, -errno, "accept")?;
+            return emit(rt, server, &EV_ERROR, &[error]).map(drop);
+        }
+        on_connection(rt, server, client)
+    }
+
     /// Turns Nagle's algorithm off or on: 0 or a negative errno.
     fn set_no_delay(&self, enable: bool) -> Value {
         int_value(i64::from(net_native::set_no_delay(self.fd.get(), enable)))
@@ -819,6 +841,7 @@ impl Handle {
             bytes_read: Cell::new(0.0),
             bytes_written: Cell::new(0.0),
             request: Slot::new(Value::NONE),
+            bound_path: Slot::new(Value::NONE),
         }
     }
 
@@ -845,13 +868,13 @@ impl Handle {
 
 /// A new handle record of `owner`.
 fn new_handle(rt: &mut Rt, owner: Value, pipe: bool, fd: c_int) -> PyResult<Value> {
-    let class = Handle::JS.install(vm_of(rt))?;
-    crate::binding::class_alloc(rt, class, Handle::new(owner, pipe, fd))
+    Handle::JS.install(vm_of(rt))?;
+    crate::binding::class_instance(rt, &Handle::JS, Handle::new(owner, pipe, fd))
 }
 
 /// The handle record `value` holds, if it is one.
-fn handle_of(value: &Value) -> Option<&Handle> {
-    objects::native::get::<Handle>(value)
+fn handle_of<'a>(rt: &Rt, value: &'a Value) -> Option<&'a Handle> {
+    crate::binding::class_payload::<Handle>(rt, value)
 }
 
 /// `socket[kHandle]`.
@@ -896,7 +919,9 @@ fn sync_watch(rt: &mut Rt, hv: Value, handle: &Handle) -> PyResult<()> {
         handle.events.set(events);
         reactor::set_events(vm_of(rt), handle.token.get(), events)?;
     }
-    let active = handle.refed.get() && events != 0;
+    // A connect or write in flight is an active libuv request: it holds the loop even
+    // while the handle is unreferenced.
+    let active = events != 0 && (handle.refed.get() || handle.connecting.get() || handle.has_pending());
     if active != handle.active.get() {
         handle.active.set(active);
         reactor::set_ref(vm_of(rt), handle.token.get(), active)?;
@@ -920,6 +945,11 @@ fn close_fd(rt: &mut Rt, handle: &Handle) -> PyResult<bool> {
         return Ok(false);
     }
     close_entry(fd);
+    let bound = handle.bound_path.get();
+    handle.bound_path.set_immediate(Value::NONE);
+    if let Some(path) = Gc::<Str>::exact(bound).map(rust_text).filter(|path| !path.starts_with('\0')) {
+        let _ = std::fs::remove_file(path);
+    }
     Ok(true)
 }
 
@@ -937,13 +967,13 @@ static ON_READY: MethodDef = closure("onready", on_ready);
 
 // No sig: it runs the stream's callbacks.
 fn on_ready(rt: &mut Rt, hv: Value, args: &[Value]) -> PyResult<Value> {
-    let Some(handle) = handle_of(&hv) else { return Ok(Value::UNDEFINED) };
+    let Some(handle) = handle_of(rt, &hv) else { return Ok(Value::UNDEFINED) };
     if handle.fd.get() < 0 {
         return Ok(Value::UNDEFINED);
     }
     let bits = args.first().filter(|bits| bits.is_int()).map_or(0, |bits| bits.as_int() as i32);
     if handle.listening.get() {
-        accept_connections(rt, handle)?;
+        accept_connections(rt, hv, handle)?;
         return Ok(Value::UNDEFINED);
     }
     if handle.connecting.get() {
@@ -1297,10 +1327,15 @@ pub(crate) struct Socket;
     fields = ["connecting", "_hadError", "_parent", "_host", "_closeAfterHandlingError", "_pendingData", "_pendingEncoding", "server", "_server", "_sockname"]
 )]
 impl Socket {
-    /// `new net.Socket(options)`, `net.Socket.call(this, options)`.
+    /// `new net.Socket(options)`, `net.Socket.call(this, options)`; a plain call constructs.
     #[constructor]
-    fn new(this: This, rt: &mut Rt, options: Value) -> PyResult<()> {
-        init_socket(rt, this.value(), options)
+    fn new(this: This, rt: &mut Rt, options: Value) -> PyResult<Value> {
+        let class = Self::JS.install(vm_of(rt))?;
+        if !crate::js_runtime::ops_helpers::instance_of(rt, this.value(), class)? {
+            return construct(rt, class, &[options]);
+        }
+        init_socket(rt, this.value(), options)?;
+        Ok(Value::UNDEFINED)
     }
 
     /// Restarts the idle timers of the socket and its parents.
@@ -1319,7 +1354,7 @@ impl Socket {
             return once(rt, this, &EV_CONNECT, later);
         }
         let hv = socket_handle(rt, this)?;
-        let fd = handle_of(&hv).map_or(-1, |handle| handle.fd.get());
+        let fd = handle_of(rt, &hv).map_or(-1, |handle| handle.fd.get());
         if fd < 0 {
             return call_this(rt, callback, Value::UNDEFINED, &[]).map(drop);
         }
@@ -1370,15 +1405,17 @@ impl Socket {
         let socket = this.value();
         let enable = enable.is_undefined() || js_truthy(enable);
         let hv = socket_handle(rt, socket)?;
-        let Some(handle) = handle_of(&hv) else {
+        if !js_truthy(hv) {
             assign(rt, socket, &K_NO_DELAY, Value::from_bool(enable))?;
             return Ok(this);
-        };
-        if !handle.pipe && enable != js_truthy(field(rt, socket, &K_NO_DELAY)?) {
+        }
+        if handle_of(rt, &hv).is_some_and(|handle| handle.pipe) {
+            return Ok(this);
+        }
+        let method = field(rt, hv, &SET_NO_DELAY)?;
+        if js_truthy(method) && enable != js_truthy(field(rt, socket, &K_NO_DELAY)?) {
             assign(rt, socket, &K_NO_DELAY, Value::from_bool(enable))?;
-            if handle.fd.get() >= 0 {
-                net_native::set_no_delay(handle.fd.get(), enable);
-            }
+            call_this(rt, method, hv, &[Value::from_bool(enable)])?;
         }
         Ok(this)
     }
@@ -1389,12 +1426,16 @@ impl Socket {
         let enable = js_truthy(enable);
         let delay = whole_seconds(rt, initial_delay)?;
         let hv = socket_handle(rt, socket)?;
-        let Some(handle) = handle_of(&hv) else {
+        if !js_truthy(hv) {
             assign(rt, socket, &K_KEEP_ALIVE, Value::from_bool(enable))?;
             assign(rt, socket, &K_KEEP_ALIVE_DELAY, int_value(i64::from(delay)))?;
             return Ok(this);
-        };
-        if handle.pipe {
+        }
+        if handle_of(rt, &hv).is_some_and(|handle| handle.pipe) {
+            return Ok(this);
+        }
+        let method = field(rt, hv, &SET_KEEP_ALIVE)?;
+        if !js_truthy(method) {
             return Ok(this);
         }
         let current = js_truthy(field(rt, socket, &K_KEEP_ALIVE)?);
@@ -1402,11 +1443,54 @@ impl Socket {
         if enable != current || (enable && !super::number_is(current_delay, i64::from(delay))) {
             assign(rt, socket, &K_KEEP_ALIVE, Value::from_bool(enable))?;
             assign(rt, socket, &K_KEEP_ALIVE_DELAY, int_value(i64::from(delay)))?;
-            if handle.fd.get() >= 0 {
-                net_native::set_keep_alive(handle.fd.get(), enable, delay);
+            call_this(rt, method, hv, &[Value::from_bool(enable), int_value(i64::from(delay))])?;
+        }
+        Ok(this)
+    }
+
+    /// Sets the IP type of service (0–255), kept for the connection while there is none.
+    fn set_type_of_service(this: This, rt: &mut Rt, tos: Value) -> PyResult<This> {
+        let socket = this.value();
+        if is_number(tos) && number_of(tos).is_nan() {
+            let (name, expected) = (text(rt, "tos")?, text(rt, "number")?);
+            let error = node_error(rt, "invalidArgType", &[name, expected, tos])?;
+            return Err(throw(rt, error));
+        }
+        if !(tos.is_int() && (0..=255).contains(&tos.as_int())) {
+            validate_named(rt, "validateInt32", tos, "tos", &[int_value(0), int_value(255)])?;
+        }
+        let hv = socket_handle(rt, socket)?;
+        let Some(handle) = handle_of(rt, &hv).filter(|handle| !handle.pipe) else {
+            assign(rt, socket, &K_SET_TOS, tos)?;
+            return Ok(this);
+        };
+        if !crate::js_runtime::ops_helpers::js_strict_eq(tos, field(rt, socket, &K_SET_TOS)?) {
+            assign(rt, socket, &K_SET_TOS, tos)?;
+            let fd = handle.fd.get();
+            let status = if fd < 0 { -libc::EBADF } else { net_native::set_type_of_service(fd, crate::js_runtime::ops_helpers::js_to_int32(rt, tos)?) };
+            if status < 0 {
+                let error = errno_exception(rt, -status, "setTypeOfService")?;
+                return Err(throw(rt, error));
             }
         }
         Ok(this)
+    }
+
+    /// The IP type of service: the socket's, or the one kept for the connection (default 0).
+    fn get_type_of_service(this: This, rt: &mut Rt) -> PyResult<Value> {
+        let socket = this.value();
+        let hv = socket_handle(rt, socket)?;
+        let Some(handle) = handle_of(rt, &hv).filter(|handle| !handle.pipe) else {
+            let kept = field(rt, socket, &K_SET_TOS)?;
+            return Ok(if kept.is_undefined() { int_value(0) } else { kept });
+        };
+        let fd = handle.fd.get();
+        let status = if fd < 0 { -libc::EBADF } else { net_native::type_of_service(fd) };
+        if status < 0 {
+            let error = errno_exception(rt, -status, "getTypeOfService")?;
+            return Err(throw(rt, error));
+        }
+        Ok(int_value(i64::from(status)))
     }
 
     /// The local address: `{ address, family, port }`.
@@ -1460,7 +1544,7 @@ impl Socket {
         let socket = this.value();
         let hv = socket_handle(rt, socket)?;
         let connecting = js_truthy(field(rt, socket, &CONNECTING)?);
-        match handle_of(&hv) {
+        match handle_of(rt, &hv) {
             Some(handle) if !connecting => {
                 if !handle.reading.get() && !handle.eof.get() {
                     start_reading(rt, hv, handle)?;
@@ -1487,7 +1571,7 @@ impl Socket {
         static RESET: Key = Key::name("_reset");
         let socket = this.value();
         let hv = socket_handle(rt, socket)?;
-        match handle_of(&hv) {
+        match handle_of(rt, &hv) {
             Some(handle) => {
                 if handle.pipe {
                     return Err(throw_coded(rt, "ERR_INVALID_HANDLE_TYPE", "This handle type cannot be sent", Some(&JS_TYPE_ERROR_TYPE)));
@@ -1542,7 +1626,7 @@ impl Socket {
         let socket = this.value();
         let hv = socket_handle(rt, socket)?;
         let cached = field(rt, socket, &PEERNAME)?;
-        let usable = handle_of(&hv).is_some_and(|handle| !handle.pipe);
+        let usable = handle_of(rt, &hv).is_some_and(|handle| !handle.pipe);
         if !usable || js_truthy(field(rt, socket, &CONNECTING)?) {
             return if js_truthy(cached) { Ok(cached) } else { new_object(rt) };
         }
@@ -1550,7 +1634,7 @@ impl Socket {
             return Ok(cached);
         }
         let out = new_object(rt)?;
-        let handle = handle_of(&hv).expect("checked handle");
+        let handle = handle_of(rt, &hv).expect("checked handle");
         if !super::number_is(fill_endpoint(rt, handle, out, true)?, 0) {
             return Ok(out);
         }
@@ -1563,7 +1647,7 @@ impl Socket {
     #[native(enumerable)]
     fn bytes_read(this: This, rt: &mut Rt) -> PyResult<Value> {
         let hv = socket_handle(rt, this.value())?;
-        match handle_of(&hv) {
+        match handle_of(rt, &hv) {
             Some(handle) => Ok(number(handle.bytes_read.get())),
             None => field(rt, this.value(), &K_BYTES_READ),
         }
@@ -1598,7 +1682,7 @@ impl Socket {
     fn sock_name(this: This, rt: &mut Rt) -> PyResult<Value> {
         let socket = this.value();
         let hv = socket_handle(rt, socket)?;
-        let Some(handle) = handle_of(&hv).filter(|handle| !handle.pipe) else { return new_object(rt) };
+        let Some(handle) = handle_of(rt, &hv).filter(|handle| !handle.pipe) else { return new_object(rt) };
         let cached = field(rt, socket, &SOCKNAME)?;
         if js_truthy(cached) {
             return Ok(cached);
@@ -1657,7 +1741,7 @@ impl Socket {
     #[native(enumerable, js = "_bytesDispatched")]
     fn bytes_dispatched(this: This, rt: &mut Rt) -> PyResult<Value> {
         let hv = socket_handle(rt, this.value())?;
-        match handle_of(&hv) {
+        match handle_of(rt, &hv) {
             Some(handle) => Ok(number(handle.bytes_written.get())),
             None => field(rt, this.value(), &K_BYTES_WRITTEN),
         }
@@ -1717,7 +1801,7 @@ impl Socket {
     fn on_fast_resume(this: This, rt: &mut Rt) -> PyResult<bool> {
         let socket = this.value();
         let hv = socket_handle(rt, socket)?;
-        let Some(handle) = handle_of(&hv) else { return Ok(false) };
+        let Some(handle) = handle_of(rt, &hv) else { return Ok(false) };
         if js_truthy(field(rt, socket, &CONNECTING)?)
             || handle.fd.get() < 0
             || handle.eof.get()
@@ -1810,6 +1894,7 @@ fn init_socket(rt: &mut Rt, this: Value, options: Value) -> PyResult<()> {
     if !service.is_undefined() && !(service.is_int() && (0..=255).contains(&service.as_int())) {
         validate_named(rt, "validateInt32", service, "options.typeOfService", &[int_value(0), int_value(255)])?;
     }
+    assign(rt, this, &K_SET_TOS, service)?;
     let on_end = bound(rt, &ON_READABLE_END, Value::NONE)?;
     let end = EV_END.get(rt)?;
     invoke(rt, this, &ON, &[end, on_end])?;
@@ -1818,7 +1903,7 @@ fn init_socket(rt: &mut Rt, this: Value, options: Value) -> PyResult<()> {
     let empty = text(rt, "")?;
     assign(rt, this, &PENDING_ENCODING, empty)?;
     let hv = socket_handle(rt, this)?;
-    if let Some(handle) = handle_of(&hv)
+    if let Some(handle) = handle_of(rt, &hv)
         && field(rt, copy, &READABLE_KEY)? != Value::FALSE
     {
         if js_truthy(field(rt, copy, &PAUSE_ON_CREATE)?) {
@@ -1835,7 +1920,8 @@ fn init_socket(rt: &mut Rt, this: Value, options: Value) -> PyResult<()> {
     assign(rt, this, &SERVER, Value::NONE)?;
     assign(rt, this, &SERVER_PRIVATE, Value::NONE)?;
     assign(rt, this, &K_BYTES_READ, int_value(0))?;
-    assign(rt, this, &K_BYTES_WRITTEN, int_value(0))
+    assign(rt, this, &K_BYTES_WRITTEN, int_value(0))?;
+    take_block_list(rt, this, copy)
 }
 
 /// Node's `initSocketHandle`: a fresh or reused socket with its handle claimed.
@@ -1843,7 +1929,7 @@ fn init_socket_handle(rt: &mut Rt, socket: Value) -> PyResult<()> {
     invoke(rt, socket, &UNDESTROY, &[])?;
     assign(rt, socket, &SOCKNAME, Value::NONE)?;
     let hv = socket_handle(rt, socket)?;
-    if let Some(handle) = handle_of(&hv) {
+    if let Some(handle) = handle_of(rt, &hv) {
         handle.owner.set(rt, This::new(hv), socket);
     }
     Ok(())
@@ -1913,7 +1999,7 @@ fn check_function(rt: &mut Rt, value: Value, name: &str) -> PyResult<()> {
 /// `ref()`/`unref()`: on the handle, or once connected.
 fn set_socket_ref(rt: &mut Rt, socket: Value, referenced: bool) -> PyResult<()> {
     let hv = socket_handle(rt, socket)?;
-    let Some(handle) = handle_of(&hv) else {
+    let Some(handle) = handle_of(rt, &hv) else {
         let method = field(rt, socket, if referenced { &REF } else { &UNREF })?;
         return once(rt, socket, &EV_CONNECT, method);
     };
@@ -1982,17 +2068,17 @@ fn write_generic(rt: &mut Rt, socket: Value, writev: bool, data: Value, encoding
     let empty = text(rt, "")?;
     assign(rt, socket, &PENDING_ENCODING, empty)?;
     let hv = socket_handle(rt, socket)?;
-    if handle_of(&hv).is_none_or(|handle| handle.fd.get() < 0) {
+    if handle_of(rt, &hv).is_none() {
         let error = coded(rt, "ERR_SOCKET_CLOSED", "Socket is closed", None)?;
         call_this(rt, callback, Value::UNDEFINED, &[error])?;
         return Ok(Value::FALSE);
     }
     invoke(rt, socket, &UNREF_TIMER, &[])?;
     let payload = if writev { gather(rt, data)? } else { payload(rt, data, encoding)? };
-    let Some(handle) = handle_of(&hv).filter(|handle| handle.fd.get() >= 0) else {
-        let error = coded(rt, "ERR_SOCKET_CLOSED", "Socket is closed", None)?;
+    let Some(handle) = handle_of(rt, &hv).filter(|handle| handle.fd.get() >= 0) else {
+        let error = errno_exception(rt, libc::EBADF, "write")?;
         call_this(rt, callback, Value::UNDEFINED, &[error])?;
-        return Ok(Value::FALSE);
+        return Ok(Value::UNDEFINED);
     };
     dispatch_write(rt, hv, handle, payload, callback)?;
     Ok(Value::UNDEFINED)
@@ -2003,7 +2089,7 @@ fn write_generic(rt: &mut Rt, socket: Value, writev: bool, data: Value, encoding
 /// would. `None` when the stream's `write` must run.
 fn write_now(rt: &mut Rt, socket: Value, chunk: Value, encoding: Value, callback: Value) -> PyResult<Option<Value>> {
     let hv = socket_handle(rt, socket)?;
-    let Some(handle) = handle_of(&hv) else { return Ok(None) };
+    let Some(handle) = handle_of(rt, &hv) else { return Ok(None) };
     if handle.fd.get() < 0 || handle.connecting.get() || handle.has_pending() {
         return Ok(None);
     }
@@ -2081,7 +2167,7 @@ fn destroy_socket(rt: &mut Rt, socket: Value, exception: Value, callback: Value)
         current = field(rt, current, &PARENT)?;
     }
     let hv = socket_handle(rt, socket)?;
-    if let Some(handle) = handle_of(&hv) {
+    if let Some(handle) = handle_of(rt, &hv) {
         let had_error = Value::from_bool(js_truthy(exception));
         assign(rt, socket, &K_BYTES_READ, number(handle.bytes_read.get()))?;
         assign(rt, socket, &K_BYTES_WRITTEN, number(handle.bytes_written.get()))?;
@@ -2093,6 +2179,7 @@ fn destroy_socket(rt: &mut Rt, socket: Value, exception: Value, callback: Value)
             }
         }
         let keep = js_truthy(field(rt, socket, &CLOSE_AFTER_ERROR)?);
+        cancel_connect(rt, hv, handle)?;
         close_fd(rt, handle)?;
         immediate(rt, &EMIT_SOCKET_CLOSE, &[socket, had_error, pending, Value::from_bool(keep)])?;
         if !keep {
@@ -2509,6 +2596,65 @@ fn destroy_tick(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     invoke(rt, socket, &DESTROY, &[error])
 }
 
+/// Whether a `PerformanceObserver` watches `'net'` entries: `node:perf_hooks`'
+/// `hasObserver`, once something loaded the module (no observer exists before).
+fn net_observed(rt: &mut Rt) -> PyResult<bool> {
+    if crate::js_runtime::library::loaded(vm_of(rt), "node:perf_hooks")?.is_none() {
+        return Ok(false);
+    }
+    let net = text(rt, "net")?;
+    let observed = super::call_export(rt, "node:perf_hooks", "hasObserver", &[net])?;
+    Ok(js_truthy(observed))
+}
+
+/// Node's `startPerf(socket, kPerfHooksNetConnectContext, { type: 'net', name: 'connect',
+/// detail: { host, port } })`.
+fn start_connect_perf(rt: &mut Rt, socket: Value, host: Value, port: Value) -> PyResult<()> {
+    let detail = new_object(rt)?;
+    set_named(rt, detail, "host", host)?;
+    set_named(rt, detail, "port", port)?;
+    let context = new_object(rt)?;
+    let (kind, name) = (text(rt, "net")?, text(rt, "connect")?);
+    set_named(rt, context, "type", kind)?;
+    set_named(rt, context, "name", name)?;
+    set_named(rt, context, "detail", detail)?;
+    let key = K_PERF_CONNECT.get(rt)?;
+    super::call_export(rt, "node:perf_hooks", "startPerf", &[socket, key, context]).map(drop)
+}
+
+/// `ERR_IP_BLOCKED(ip)`.
+fn ip_blocked(rt: &mut Rt, ip: Value) -> PyResult<Value> {
+    let shown = to_text(rt, ip)?;
+    coded(rt, "ERR_IP_BLOCKED", &format!("IP({shown}) is blocked by net.BlockList"), None)
+}
+
+/// Keeps `options.blockList` on `owner`, which must be a `net.BlockList`.
+fn take_block_list(rt: &mut Rt, owner: Value, options: Value) -> PyResult<()> {
+    static IS_BLOCK_LIST: Key = Key::name("isBlockList");
+    let list = field(rt, options, &BLOCK_LIST)?;
+    if !js_truthy(list) {
+        return Ok(());
+    }
+    let class = export_of(vm_of(rt), "node:net", "BlockList")?;
+    if !js_truthy(invoke(rt, class, &IS_BLOCK_LIST, &[list])?) {
+        let (name, expected) = (text(rt, "options.blockList")?, text(rt, "net.BlockList")?);
+        let error = node_error(rt, "invalidArgType", &[name, expected, list])?;
+        return Err(throw(rt, error));
+    }
+    assign(rt, owner, &BLOCK_LIST, list)
+}
+
+/// Whether `owner.blockList` denies `address` (Node's `blockList?.check(address, family)`).
+fn blocked(rt: &mut Rt, owner: Value, address: Value, address_type: u8) -> PyResult<bool> {
+    static CHECK: Key = Key::name("check");
+    let list = field(rt, owner, &BLOCK_LIST)?;
+    if is_nullish(list) {
+        return Ok(false);
+    }
+    let family = text(rt, if address_type == 6 { "ipv6" } else { "ipv4" })?;
+    Ok(js_truthy(invoke(rt, list, &CHECK, &[address, family])?))
+}
+
 /// `ERR_INVALID_IP_ADDRESS(ip)`.
 fn invalid_ip(rt: &mut Rt, ip: Value) -> PyResult<Value> {
     let shown = to_text(rt, ip)?;
@@ -2656,7 +2802,7 @@ fn looked_up_all(rt: &mut Rt, captured: Value, args: &[Value]) -> PyResult<Value
 /// Where a connect goes: the socket family and the kernel address.
 fn destination(handle: &Handle, address: &str, port: Value) -> Result<(c_int, libc::sockaddr_storage, libc::socklen_t), c_int> {
     if handle.pipe {
-        return net_native::path_sockaddr(address).map(|(sockaddr, length)| (libc::AF_UNIX, sockaddr, length)).ok_or(libc::ENAMETOOLONG);
+        return net_native::path_sockaddr(address).map(|(sockaddr, length)| (libc::AF_UNIX, sockaddr, length)).ok_or(libc::EINVAL);
     }
     let port = u16::try_from(if port.is_int() { port.as_int() } else { number_of(port) as i64 }).unwrap_or(0);
     net_native::ip_sockaddr(address, port).ok_or(libc::EINVAL)
@@ -2681,12 +2827,14 @@ enum Started {
     BindFailed(c_int),
     /// The connect failed at once: the errno.
     Failed(c_int),
+    /// The socket's `blockList` denies the address.
+    Blocked,
 }
 
 /// Starts connecting the handle `hv` for `request`: binds (before `'connectionAttempt'`,
 /// as libuv binds before connecting), emits `'connectionAttempt'`, then connects.
 fn start_connect(rt: &mut Rt, socket: Value, hv: Value, request: Value, local: Option<(Value, Value)>) -> PyResult<Started> {
-    let Some(handle) = handle_of(&hv) else { return Ok(Started::Failed(libc::EBADF)) };
+    let Some(handle) = handle_of(rt, &hv) else { return Ok(Started::Failed(libc::EBADF)) };
     let Some(req) = objects::native::get::<Request>(&request) else { return Ok(Started::Failed(libc::EINVAL)) };
     let (address, port, address_type) = (req.address, req.port, req.address_type);
     let shown = to_text(rt, address)?;
@@ -2705,12 +2853,20 @@ fn start_connect(rt: &mut Rt, socket: Value, hv: Value, request: Value, local: O
             Err(errno) => return Ok(Started::BindFailed(errno)),
         }
     }
-    let attempt = emit(rt, socket, &EV_ATTEMPT, &[address, port, int_value(i64::from(address_type))]);
-    if let Err(raised) = attempt {
-        if fd >= 0 {
-            close_entry(fd);
+    let multiple = objects::native::get::<Attempts>(&req.context).is_some();
+    let screened = |rt: &mut Rt| if address_type == 0 { Ok(false) } else { blocked(rt, socket, address, address_type) };
+    let attempt = (|| {
+        if multiple && screened(rt)? {
+            return Ok(true);
         }
-        return Err(raised);
+        emit(rt, socket, &EV_ATTEMPT, &[address, port, int_value(i64::from(address_type))])?;
+        if multiple { Ok(false) } else { screened(rt) }
+    })();
+    if !matches!(attempt, Ok(false)) && fd >= 0 {
+        close_entry(fd);
+    }
+    if attempt? {
+        return Ok(Started::Blocked);
     }
     let (family, sockaddr, length) = match target {
         Ok(target) => target,
@@ -2718,7 +2874,7 @@ fn start_connect(rt: &mut Rt, socket: Value, hv: Value, request: Value, local: O
             if fd >= 0 {
                 close_entry(fd);
             }
-            return Ok(if handle.pipe { defer_connect_error(rt, hv, handle, request, errno)? } else { Started::Failed(errno) });
+            return Ok(Started::Failed(errno));
         }
     };
     if fd < 0 {
@@ -2756,7 +2912,7 @@ static DEFERRED_CONNECT: MethodDef = closure("afterConnect", deferred_connect);
 
 fn deferred_connect(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let [hv, request, errno] = [0, 1, 2].map(|index| args.get(index).copied().unwrap_or(Value::UNDEFINED));
-    let Some(handle) = handle_of(&hv) else { return Ok(Value::UNDEFINED) };
+    let Some(handle) = handle_of(rt, &hv) else { return Ok(Value::UNDEFINED) };
     if handle.request.get() != request {
         return Ok(Value::UNDEFINED);
     }
@@ -2779,6 +2935,7 @@ fn internal_connect(rt: &mut Rt, socket: Value, address: Value, port: Value, add
     let local = if address_type == 0 { None } else { local_binding(rt, local_address, local_port, address_type)? };
     let request = new_request(rt, address, port, address_type, local, Value::UNDEFINED, 0)?;
     match start_connect(rt, socket, hv, request, local)? {
+        Started::Pending if address_type != 0 && net_observed(rt)? => start_connect_perf(rt, socket, address, port),
         Started::Pending => Ok(()),
         Started::BindFailed(errno) => {
             let (local_address, local_port) = local.unwrap_or((Value::UNDEFINED, Value::UNDEFINED));
@@ -2787,6 +2944,10 @@ fn internal_connect(rt: &mut Rt, socket: Value, address: Value, port: Value, add
         }
         Started::Failed(errno) => {
             let error = exception_with_host_port(rt, errno, "connect", address, port, None)?;
+            invoke(rt, socket, &DESTROY, &[error]).map(drop)
+        }
+        Started::Blocked => {
+            let error = ip_blocked(rt, address)?;
             invoke(rt, socket, &DESTROY, &[error]).map(drop)
         }
     }
@@ -2814,7 +2975,7 @@ fn internal_connect_multiple(rt: &mut Rt, context: Value, canceled: bool) -> PyR
     attempts.current.set(current + 1);
     if current > 0 {
         let old = socket_handle(rt, socket)?;
-        if let Some(handle) = handle_of(&old) {
+        if let Some(handle) = handle_of(rt, &old) {
             close_fd(rt, handle)?;
         }
         let fresh = new_handle(rt, socket, false, -1)?;
@@ -2846,6 +3007,12 @@ fn internal_connect_multiple(rt: &mut Rt, context: Value, canceled: bool) -> PyR
         }
         Started::Failed(errno) => {
             let error = exception_with_host_port(rt, errno, "connect", address, port, None)?;
+            push_error(rt, attempts.errors, error)?;
+            emit(rt, socket, &EV_ATTEMPT_FAILED, &[address, port, int_value(i64::from(address_type)), error])?;
+            return internal_connect_multiple(rt, context, false);
+        }
+        Started::Blocked => {
+            let error = ip_blocked(rt, address)?;
             push_error(rt, attempts.errors, error)?;
             emit(rt, socket, &EV_ATTEMPT_FAILED, &[address, port, int_value(i64::from(address_type)), error])?;
             return internal_connect_multiple(rt, context, false);
@@ -2891,7 +3058,7 @@ fn attempt_timed_out(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     };
     let socket = attempts.socket;
     emit(rt, socket, &EV_ATTEMPT_TIMEOUT, &[req.address, req.port, int_value(i64::from(req.address_type))])?;
-    if let Some(handle) = handle_of(&hv) {
+    if let Some(handle) = handle_of(rt, &hv) {
         if handle.request.get() == request {
             handle.request.set_immediate(Value::NONE);
         }
@@ -2928,6 +3095,31 @@ fn connection_error(rt: &mut Rt, request: Value, errno: c_int) -> PyResult<Value
 fn after_connect_status(rt: &mut Rt, hv: Value, handle: &Handle, status: c_int) -> PyResult<()> {
     let request = handle.request.get();
     handle.request.set_immediate(Value::NONE);
+    connect_settled(rt, hv, handle, request, status)
+}
+
+/// Completes the connect of `request` with `UV_ECANCELED` from the event loop when closing
+/// `handle` drops it, as `uv_close` does before the close callback.
+fn cancel_connect(rt: &mut Rt, hv: Value, handle: &Handle) -> PyResult<()> {
+    let request = handle.request.get();
+    if !handle.connecting.get() || is_nullish(request) {
+        return Ok(());
+    }
+    immediate(rt, &CANCELED_CONNECT, &[hv, request])
+}
+
+/// The connect of a closed handle completes with `UV_ECANCELED`.
+static CANCELED_CONNECT: MethodDef = closure("afterConnect", canceled_connect);
+
+fn canceled_connect(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let [hv, request] = [0, 1].map(|index| args.get(index).copied().unwrap_or(Value::UNDEFINED));
+    let Some(handle) = handle_of(rt, &hv) else { return Ok(Value::UNDEFINED) };
+    connect_settled(rt, hv, handle, request, libc::ECANCELED)?;
+    Ok(Value::UNDEFINED)
+}
+
+/// `request` of `handle` settled with `status`.
+fn connect_settled(rt: &mut Rt, hv: Value, handle: &Handle, request: Value, status: c_int) -> PyResult<()> {
     handle.connecting.set(false);
     if status != 0 {
         close_fd(rt, handle)?;
@@ -2939,6 +3131,9 @@ fn after_connect_status(rt: &mut Rt, hv: Value, handle: &Handle, status: c_int) 
         if status == 0 && current + 1 != attempts.current.get() {
             close_fd(rt, handle)?;
             return Ok(());
+        }
+        if status == 0 && net_observed(rt)? {
+            start_connect_perf(rt, attempts.socket, req.address, req.port)?;
         }
         if status != 0 {
             let socket = attempts.socket;
@@ -2976,17 +3171,29 @@ fn after_connect(rt: &mut Rt, hv: Value, handle: &Handle, request: Value, status
         invoke(rt, socket, &UNREF_TIMER, &[])?;
         let fd = handle.fd.get();
         if !handle.pipe && js_truthy(field(rt, socket, &K_NO_DELAY)?) {
-            net_native::set_no_delay(fd, true);
+            invoke(rt, hv, &SET_NO_DELAY, &[Value::TRUE])?;
         }
         if !handle.pipe && js_truthy(field(rt, socket, &K_KEEP_ALIVE)?) {
             let delay = field(rt, socket, &K_KEEP_ALIVE_DELAY)?;
-            let delay = crate::js_runtime::ops_helpers::js_to_int32(rt, delay)?;
-            net_native::set_keep_alive(fd, true, delay);
+            invoke(rt, hv, &SET_KEEP_ALIVE, &[Value::TRUE, delay])?;
+        }
+        let tos = field(rt, socket, &K_SET_TOS)?;
+        if !handle.pipe && !tos.is_undefined() {
+            let tos = crate::js_runtime::ops_helpers::js_to_int32(rt, tos)?;
+            let status = net_native::set_type_of_service(fd, tos);
+            if status < 0 && status != -libc::EBADF {
+                let error = errno_exception(rt, -status, "setTypeOfService")?;
+                emit(rt, socket, &EV_ERROR, &[error])?;
+            }
         }
         emit(rt, socket, &EV_CONNECT, &[])?;
         emit(rt, socket, &EV_READY, &[])?;
         if !js_truthy(invoke(rt, socket, &IS_PAUSED, &[])?) {
             invoke(rt, socket, &READ, &[int_value(0)])?;
+        }
+        if js_truthy(field(rt, socket, &K_PERF_CONNECT)?) && net_observed(rt)? {
+            let key = K_PERF_CONNECT.get(rt)?;
+            super::call_export(rt, "node:perf_hooks", "stopPerf", &[socket, key])?;
         }
         Ok(())
     })();
@@ -3009,10 +3216,15 @@ pub(crate) struct Server;
     fields = ["_connections", "_handle", "_usingWorkers", "_workers", "_unref", "_listeningId", "allowHalfOpen", "pauseOnConnect", "noDelay", "keepAlive", "keepAliveInitialDelay", "highWaterMark"]
 )]
 impl Server {
-    /// `new net.Server([options][, connectionListener])`.
+    /// `new net.Server([options][, connectionListener])`; a plain call constructs.
     #[constructor]
-    fn new(this: This, rt: &mut Rt, options: Value, connection_listener: Value) -> PyResult<()> {
-        init_server(rt, this.value(), options, connection_listener)
+    fn new(this: This, rt: &mut Rt, options: Value, connection_listener: Value) -> PyResult<Value> {
+        let class = Self::JS.install(vm_of(rt))?;
+        if !crate::js_runtime::ops_helpers::instance_of(rt, this.value(), class)? {
+            return construct(rt, class, &[options, connection_listener]);
+        }
+        init_server(rt, this.value(), options, connection_listener)?;
+        Ok(Value::UNDEFINED)
     }
 
     /// Node's `setupListenHandle`: listens on `address:port` (`port` -1 and `addressType` -1:
@@ -3040,7 +3252,7 @@ impl Server {
     fn address(this: This, rt: &mut Rt) -> PyResult<Value> {
         let server = this.value();
         let hv = field(rt, server, &HANDLE_PRIVATE)?;
-        if let Some(handle) = handle_of(&hv).filter(|handle| !handle.pipe) {
+        if let Some(handle) = handle_of(rt, &hv).filter(|handle| !handle.pipe) {
             let out = new_object(rt)?;
             let status = fill_endpoint(rt, handle, out, false)?;
             if !super::number_is(status, 0) {
@@ -3073,7 +3285,7 @@ impl Server {
             once(rt, server, &EV_CLOSE, listener)?;
         }
         if js_truthy(hv) {
-            match handle_of(&hv) {
+            match handle_of(rt, &hv) {
                 Some(handle) => {
                     close_fd(rt, handle)?;
                 }
@@ -3184,7 +3396,8 @@ fn init_server(rt: &mut Rt, this: Value, options: Value, connection_listener: Va
     assign(rt, this, &KEEP_ALIVE_DELAY, int_value(i64::from(delay)))?;
     let high_water_mark = field(rt, options, &HIGH_WATER_MARK)?;
     let high_water_mark = if is_nullish(high_water_mark) { default_high_water_mark(rt)? } else { high_water_mark };
-    assign(rt, this, &HIGH_WATER_MARK, high_water_mark)
+    assign(rt, this, &HIGH_WATER_MARK, high_water_mark)?;
+    take_block_list(rt, this, options)
 }
 
 /// `stream.getDefaultHighWaterMark(false)`.
@@ -3197,7 +3410,7 @@ fn default_high_water_mark(rt: &mut Rt) -> PyResult<Value> {
 fn set_server_ref(rt: &mut Rt, server: Value, referenced: bool) -> PyResult<()> {
     assign(rt, server, &UNREF_FIELD, Value::from_bool(!referenced))?;
     let hv = field(rt, server, &HANDLE_PRIVATE)?;
-    match handle_of(&hv) {
+    match handle_of(rt, &hv) {
         Some(handle) => {
             handle.refed.set(referenced);
             sync_watch(rt, hv, handle)
@@ -3276,7 +3489,7 @@ fn listen(rt: &mut Rt, server: Value, args: &[Value]) -> PyResult<()> {
     let id = add_number(rt, id, 1)?;
     assign(rt, server, &LISTENING_ID, id)?;
     let minus_one = int_value(-1);
-    if handle_of(&options).is_some() {
+    if handle_of(rt, &options).is_some() {
         assign(rt, server, &HANDLE_PRIVATE, options)?;
         invoke(rt, server, &LISTEN2, &[Value::NONE, minus_one, minus_one, backlog_from_args, Value::UNDEFINED])?;
         return Ok(());
@@ -3324,7 +3537,7 @@ fn listen(rt: &mut Rt, server: Value, args: &[Value]) -> PyResult<()> {
             return Ok(());
         }
         if let Err(errno) = chmod_pipe(&name, readable_all, writable_all) {
-            if let Some(handle) = handle_of(&hv) {
+            if let Some(handle) = handle_of(rt, &hv) {
                 close_fd(rt, handle)?;
             }
             assign(rt, server, &HANDLE_PRIVATE, Value::NONE)?;
@@ -3458,19 +3671,24 @@ fn create_server_handle(rt: &mut Rt, owner: Value, address: Value, port: Value, 
     }
     if super::number_is(port, -1) && address_type == -1 {
         let path = to_text(rt, address)?;
-        let Some((sockaddr, length)) = net_native::path_sockaddr(&path) else { return Ok(Err(libc::ENAMETOOLONG)) };
-        let fd = net_native::bind_listen(libc::AF_UNIX, &sockaddr, length, backlog, false);
+        let Some((sockaddr, length)) = net_native::path_sockaddr(&path) else { return Ok(Err(libc::EINVAL)) };
+        let fd = net_native::bind_listen(libc::AF_UNIX, &sockaddr, length, backlog, false, false);
         if fd < 0 {
             return Ok(Err(-fd));
         }
-        return new_handle(rt, owner, true, fd).map(Ok);
+        let hv = new_handle(rt, owner, true, fd)?;
+        if let Some(handle) = handle_of(rt, &hv) {
+            handle.bound_path.set(rt, This::new(hv), address);
+        }
+        return Ok(Ok(hv));
     }
     let port = u16::try_from(number_of(port) as i64).unwrap_or(0);
     let ipv6_only = flags & 1 != 0;
+    let reuse_port = flags & 2 != 0;
     if !js_truthy(address) {
         for unspecified in ["::", "0.0.0.0"] {
             let (family, sockaddr, length) = net_native::ip_sockaddr(unspecified, port).expect("a literal address");
-            let fd = net_native::bind_listen(family, &sockaddr, length, backlog, ipv6_only);
+            let fd = net_native::bind_listen(family, &sockaddr, length, backlog, ipv6_only, reuse_port);
             if fd >= 0 {
                 return new_handle(rt, owner, false, fd).map(Ok);
             }
@@ -3481,7 +3699,7 @@ fn create_server_handle(rt: &mut Rt, owner: Value, address: Value, port: Value, 
     }
     let shown = to_text(rt, address)?;
     let Some((family, sockaddr, length)) = net_native::ip_sockaddr(&shown, port) else { return Ok(Err(libc::EINVAL)) };
-    let fd = net_native::bind_listen(family, &sockaddr, length, backlog, ipv6_only);
+    let fd = net_native::bind_listen(family, &sockaddr, length, backlog, ipv6_only, reuse_port);
     if fd < 0 {
         return Ok(Err(-fd));
     }
@@ -3500,7 +3718,7 @@ fn setup_listen_handle(rt: &mut Rt, server: Value, address: Value, port: Value, 
     let mut address_type = if is_number(address_type) { number_of(address_type) as i64 } else { 0 };
     let existing = field(rt, server, &HANDLE_PRIVATE)?;
     let hv = if js_truthy(existing) {
-        if let Some(handle) = handle_of(&existing)
+        if let Some(handle) = handle_of(rt, &existing)
             && handle.fd.get() >= 0
         {
             // SAFETY: plain syscall on the handle's descriptor.
@@ -3544,7 +3762,7 @@ fn setup_listen_handle(rt: &mut Rt, server: Value, address: Value, port: Value, 
             }
         }
     };
-    if let Some(handle) = handle_of(&hv) {
+    if let Some(handle) = handle_of(rt, &hv) {
         handle.owner.set(rt, This::new(hv), server);
         handle.listening.set(true);
         sync_watch(rt, hv, handle)?;
@@ -3579,7 +3797,7 @@ fn emit_listening_nt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 /// Accepts the pending connections of a listening handle (libuv's `uv__server_io`).
-fn accept_connections(rt: &mut Rt, handle: &Handle) -> PyResult<()> {
+fn accept_connections(rt: &mut Rt, hv: Value, handle: &Handle) -> PyResult<()> {
     let server = handle.owner.get();
     while handle.fd.get() >= 0 && handle.listening.get() {
         let fd = net_native::accept(handle.fd.get());
@@ -3595,14 +3813,23 @@ fn accept_connections(rt: &mut Rt, handle: &Handle) -> PyResult<()> {
             emit(rt, server, &EV_ERROR, &[error])?;
             return Ok(());
         }
-        on_connection(rt, server, handle.pipe, fd)?;
+        let client = new_handle(rt, Value::NONE, handle.pipe, fd)?;
+        let key = ONCONNECTION.get(rt)?;
+        if crate::js_runtime::protos::has_own(rt, hv, key)? {
+            let method = get(rt, hv, key)?;
+            call_this(rt, method, hv, &[int_value(0), client])?;
+        } else {
+            on_connection(rt, server, client)?;
+        }
     }
     Ok(())
 }
 
-/// Node's `onconnection`: a `Socket` for the accepted descriptor `fd`, or `'drop'` past
+/// Node's `onconnection`: a `Socket` for the accepted handle `hv`, or `'drop'` past
 /// `maxConnections`.
-fn on_connection(rt: &mut Rt, server: Value, pipe: bool, fd: c_int) -> PyResult<()> {
+fn on_connection(rt: &mut Rt, server: Value, hv: Value) -> PyResult<()> {
+    let Some(handle) = handle_of(rt, &hv) else { return Ok(()) };
+    let (pipe, fd) = (handle.pipe, handle.fd.get());
     let max = field(rt, server, &MAX_CONNECTIONS)?;
     if !is_nullish(max) {
         let connections = field(rt, server, &CONNECTIONS)?;
@@ -3622,11 +3849,19 @@ fn on_connection(rt: &mut Rt, server: Value, pipe: bool, fd: c_int) -> PyResult<
                 }
                 emit(rt, server, &EV_DROP, &[data])?;
             }
-            close_entry(fd);
+            close_fd(rt, handle)?;
             return Ok(());
         }
     }
-    let hv = new_handle(rt, Value::NONE, pipe, fd)?;
+    if !pipe && !is_nullish(field(rt, server, &BLOCK_LIST)?) {
+        if let Ok((address, _, family)) = net_native::endpoint(fd, true) {
+            let address = text(rt, &address)?;
+            if family != 0 && blocked(rt, server, address, family)? {
+                close_fd(rt, handle)?;
+                return Ok(());
+            }
+        }
+    }
     let options = new_object(rt)?;
     assign(rt, options, &HANDLE_OPTION, hv)?;
     let allow_half_open = field(rt, server, &ALLOW_HALF_OPEN)?;
@@ -3641,15 +3876,20 @@ fn on_connection(rt: &mut Rt, server: Value, pipe: bool, fd: c_int) -> PyResult<
     let class = Socket::JS.install(vm_of(rt))?;
     let socket = construct(rt, class, &[options])?;
     if !pipe && js_truthy(field(rt, server, &NO_DELAY)?) {
-        assign(rt, socket, &K_NO_DELAY, Value::TRUE)?;
-        net_native::set_no_delay(fd, true);
+        let method = field(rt, hv, &SET_NO_DELAY)?;
+        if js_truthy(method) {
+            assign(rt, socket, &K_NO_DELAY, Value::TRUE)?;
+            call_this(rt, method, hv, &[Value::TRUE])?;
+        }
     }
     if !pipe && js_truthy(field(rt, server, &KEEP_ALIVE)?) {
-        let delay = field(rt, server, &KEEP_ALIVE_DELAY)?;
-        assign(rt, socket, &K_KEEP_ALIVE, Value::TRUE)?;
-        assign(rt, socket, &K_KEEP_ALIVE_DELAY, delay)?;
-        let delay = crate::js_runtime::ops_helpers::js_to_int32(rt, delay)?;
-        net_native::set_keep_alive(fd, true, delay);
+        let method = field(rt, hv, &SET_KEEP_ALIVE)?;
+        if js_truthy(method) {
+            let delay = field(rt, server, &KEEP_ALIVE_DELAY)?;
+            assign(rt, socket, &K_KEEP_ALIVE, Value::TRUE)?;
+            assign(rt, socket, &K_KEEP_ALIVE_DELAY, delay)?;
+            call_this(rt, method, hv, &[Value::TRUE, delay])?;
+        }
     }
     let connections = field(rt, server, &CONNECTIONS)?;
     let connections = add_number(rt, connections, 1)?;
@@ -3789,7 +4029,7 @@ pub(super) fn export(vm: &mut VmThread, module: Value) -> PyResult<()> {
     let buffer = export_of(vm_of(rt), "node:buffer", "Buffer")?;
     set_state(rt, &BUFFER, buffer);
     set_state(rt, &AUTO_SELECT_DEFAULT, Value::TRUE);
-    set_state(rt, &AUTO_SELECT_TIMEOUT_DEFAULT, int_value(250));
+    set_state(rt, &AUTO_SELECT_TIMEOUT_DEFAULT, int_value(500));
     super::export(rt, module, "Socket", socket)?;
     super::export(rt, module, "Stream", socket)?;
     super::export(rt, module, "Server", server)?;

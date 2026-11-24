@@ -109,6 +109,7 @@ function lookupOptions(options: Dynamic): LookupOptions {
 		if (options.hints != null) {
 			if (typeof options.hints !== "number" || (options.hints >>> 0) !== options.hints) throw invalidArgType("options.hints", "number", options.hints);
 			hints = options.hints >>> 0;
+			if ((hints & ~(ADDRCONFIG | ALL | V4MAPPED)) !== 0) throw invalidArgValue("hints", hints);
 		}
 		if (options.family != null) {
 			switch (options.family) {

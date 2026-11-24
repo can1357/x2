@@ -104,14 +104,15 @@ fn unix_sockaddr(path: &CStr) -> Option<(libc::sockaddr_storage, libc::socklen_t
     // SAFETY: as in `inet_sockaddr`.
     let sun = unsafe { &mut *(&raw mut storage).cast::<libc::sockaddr_un>() };
     let bytes = path.to_bytes();
-    if bytes.len() >= sun.sun_path.len() {
+    if bytes.len() > sun.sun_path.len() {
         return None;
     }
     sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (slot, &byte) in sun.sun_path.iter_mut().zip(bytes) {
         *slot = byte as libc::c_char;
     }
-    let length = mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    // A path filling `sun_path` goes without its terminator, as libuv passes it.
+    let length = mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + usize::from(bytes.len() < sun.sun_path.len());
     #[cfg(target_os = "macos")]
     {
         sun.sun_len = length as u8;
@@ -214,7 +215,8 @@ fn discard(fd: c_int, error: c_int) -> c_int {
 }
 
 /// Binds and listens on a fresh socket for `sockaddr`: the descriptor, or `-errno`.
-pub(super) fn bind_listen(family: c_int, sockaddr: &libc::sockaddr_storage, length: libc::socklen_t, backlog: c_int, ipv6_only: bool) -> c_int {
+/// `reuse_port` is libuv's `UV_TCP_REUSEPORT` (`ENOTSUP` where the kernel cannot balance).
+pub(super) fn bind_listen(family: c_int, sockaddr: &libc::sockaddr_storage, length: libc::socklen_t, backlog: c_int, ipv6_only: bool, reuse_port: bool) -> c_int {
     let fd = stream_socket(family);
     if fd < 0 {
         return fd;
@@ -222,6 +224,15 @@ pub(super) fn bind_listen(family: c_int, sockaddr: &libc::sockaddr_storage, leng
     if family != libc::AF_UNIX {
         // libuv sets SO_REUSEADDR on every TCP listener on Unix.
         set_flag(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1);
+    }
+    if reuse_port {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let done = set_flag(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let done = -libc::ENOTSUP;
+        if done < 0 {
+            return discard(fd, -done);
+        }
     }
     if family == libc::AF_INET6 {
         set_flag(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, c_int::from(ipv6_only));
@@ -256,7 +267,7 @@ fn listen(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let backlog = int_arg(rt, arg(args, 2), "backlog")?;
     let ipv6_only = arg(args, 3) == Value::TRUE;
     let Some((family, sockaddr, length)) = ip_sockaddr(&address, port) else { return Ok(int_value(-i64::from(libc::EINVAL))) };
-    Ok(int_value(i64::from(bind_listen(family, &sockaddr, length, backlog, ipv6_only))))
+    Ok(int_value(i64::from(bind_listen(family, &sockaddr, length, backlog, ipv6_only, false))))
 }
 
 value_entry!(listen_entry, listen, a, b, c, d);
@@ -267,7 +278,7 @@ fn listen_unix(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let path = string_arg(rt, arg(args, 0), "path")?;
     let backlog = int_arg(rt, arg(args, 1), "backlog")?;
     let Some((sockaddr, length)) = unix_sockaddr(&path) else { return Ok(int_value(-i64::from(libc::ENAMETOOLONG))) };
-    Ok(int_value(i64::from(bind_listen(libc::AF_UNIX, &sockaddr, length, backlog, false))))
+    Ok(int_value(i64::from(bind_listen(libc::AF_UNIX, &sockaddr, length, backlog, false, false))))
 }
 
 value_entry!(listen_unix_entry, listen_unix, a, b);
@@ -367,6 +378,33 @@ pub(super) fn endpoint(fd: c_int, peer: bool) -> Result<(String, u16, u8), c_int
 /// Turns Nagle's algorithm off (`on`) or back on: `0` or `-errno`.
 pub(super) fn set_no_delay(fd: c_int, on: bool) -> c_int {
     set_flag(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, c_int::from(on))
+}
+
+/// Sets the type of service of `fd` (`IP_TOS`, else `IPV6_TCLASS`), as Node's
+/// `TCPWrap::SetTypeOfService`: 0 or `-errno`.
+pub(super) fn set_type_of_service(fd: c_int, tos: c_int) -> c_int {
+    let v4 = set_flag(fd, libc::IPPROTO_IP, libc::IP_TOS, tos);
+    if v4 == 0 || set_flag(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, tos) == 0 {
+        return 0;
+    }
+    v4
+}
+
+/// The type of service of `fd` (`IP_TOS`, else `IPV6_TCLASS`), or `-errno`.
+pub(super) fn type_of_service(fd: c_int) -> c_int {
+    let read = |level: c_int, option: c_int| {
+        let mut value: c_int = 0;
+        let mut length = mem::size_of::<c_int>() as libc::socklen_t;
+        // SAFETY: a live int option on a caller-owned socket.
+        let done = unsafe { libc::getsockopt(fd, level, option, (&raw mut value).cast(), &raw mut length) };
+        if done < 0 { -errno() } else { value }
+    };
+    let v4 = read(libc::IPPROTO_IP, libc::IP_TOS);
+    if v4 >= 0 {
+        return v4;
+    }
+    let v6 = read(libc::IPPROTO_IPV6, libc::IPV6_TCLASS);
+    if v6 >= 0 { v6 } else { v4 }
 }
 
 /// Turns TCP keep-alive on or off, probing after `seconds` idle when positive: `0` or `-errno`.
