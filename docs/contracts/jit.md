@@ -1618,6 +1618,20 @@ use separate kernels. The selector keeps short, observed, exotic and explicit-`t
 calls on the native path. The callback factory, caller, and prototype methods are not
 special-cased by name in the recorder.
 
+A callback whose whole body is `return x OP y` over its two parameters is classified
+before that selection, from its instructions even when it has never run (a function still
+held as source is classified once a call has compiled it), and stays native while no
+`sys.settrace` function is active. A comparator `a - b` or `b - a` over immediate ints and
+floats without `NaN` and without holes is a numeric sort of the storage itself: of the
+receiver for `sort` when it has no holes and no attribute lock, of the private copy
+otherwise. Ints use the counting or unstable sort of Python's `list.sort` (equal ints are
+indistinguishable); numbers that can compare equal with different representations (`0` and
+`-0`, an int and its float) use a stable sort. A `NaN`, `undefined` or any other value
+leaves the comparator to the timsort. `reduce` and `reduceRight` apply such a body in one
+loop over an array without holes for as long as the operation needs no call, without
+boxing the sums of `+` over immediate ints, and hand the exact index and accumulator to the
+calling loop at the first element that does.
+
 Array, Map, Set, String and RegExp string iterator instances inherit from distinct
 mutable ECMAScript prototype objects. Typed and ordinary array iterators share
 `%ArrayIteratorPrototype%`. When acquiring a public iterator record, a fast native

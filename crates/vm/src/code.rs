@@ -1061,6 +1061,28 @@ impl Code {
         }
     }
 
+    /// The canonical instructions of a body of exactly `N` words, for a builtin that
+    /// decides from a callback's shape how to drive it before any call
+    /// (`js_runtime::callback`). Never prepares the code: deferred code is read from its
+    /// compiled unit or blob and stays deferred, with nothing allocated on the managed heap
+    /// and no error possible; prepared code is read through [`Self::canon`]. `None` for any
+    /// other length, and for a JS function still held as source only, which only a call
+    /// compiles: its caller treats it as unclassified until then.
+    pub(crate) fn short_body<const N: usize>(&self) -> Option<[Ins; N]> {
+        if let Some(unit) = self.pending_unit() {
+            return unit.code.as_slice().try_into().ok();
+        }
+        if self.pending_lazy_js().is_some() {
+            return None;
+        }
+        // SAFETY: a non-null pointer after the unit/lazy cases above points to the owned blob.
+        if let Some(blob) = unsafe { self.pending.get().cast::<Blob>().as_ref() } {
+            let mut words = blob.unit(self.blob_unit.get()).expect("indexed code unit").code();
+            return (words.len() == N).then(|| core::array::from_fn(|_| words.next().expect("counted word")));
+        }
+        self.canon().try_into().ok()
+    }
+
     /// The number of closure cells from the loaded table or its deferred input.
     pub fn free_count(&self) -> usize {
         let is_free = |cell: CellDesc| matches!(cell.source, CellSource::Closure(_));

@@ -4,14 +4,16 @@
 //!
 //! A complete function body `return x OP y` over its two parameters runs as the
 //! interpreter's own non-allocating operation while that needs no user code (numbers, strict
-//! equality); a comparator `a - b` or `b - a` over numbers sorts them natively. A callback
+//! equality); a comparator `a - b` or `b - a` over numbers sorts them natively, and `reduce`
+//! folds an array without holes in one loop while the operation stays inline. A callback
 //! goes through [`RepeatedJsCall`], which reuses a validated entry frame or falls back to
 //! ordinary `call_this` dispatch for an exotic callable.
 
 use core::cell::RefCell;
+use core::ops::Range;
 
 use abi::{Op, Value};
-use compiler::opflags::JS_OP_SUB;
+use compiler::opflags::{JS_OP_ADD, JS_OP_SUB};
 use objects::list::{self, List, SortLess};
 use objects::{Gc, PyResult, Rt};
 
@@ -52,7 +54,7 @@ impl Binop {
         {
             return None;
         }
-        let [enter, op, kind, ret] = code.canon() else { return None };
+        let [enter, op, kind, ret] = code.short_body()?;
         if enter.op() != Some(Op::ENTER)
             || op.op() != Some(Op::JS_BINOP)
             || ret.op() != Some(Op::RETURN)
@@ -81,6 +83,35 @@ impl Binop {
     fn apply(self, a: Value, b: Value) -> Option<Value> {
         let (x, y) = self.operands(a, b);
         crate::ops::js::fast_binop(self.kind, x, y)
+    }
+
+    /// The body applied to an accumulator, from `acc`, and each of `items` in turn (from
+    /// the last one for `REVERSE`) while [`Self::apply`] has a result: the last result and
+    /// how many items it took.
+    #[inline(always)]
+    fn fold<const REVERSE: bool>(self, mut acc: Value, items: &[Value]) -> (Value, usize) {
+        let at = |taken: usize| if REVERSE { items[items.len() - 1 - taken] } else { items[taken] };
+        let mut taken = 0;
+        if self.kind == JS_OP_ADD && self.left != self.right && acc.is_int() {
+            // `+` of two immediate ints whose sum is one too, without boxing each sum.
+            let mut total = acc.as_int();
+            while taken < items.len() && at(taken).is_int() {
+                // Two 47-bit operands cannot overflow an `i64`.
+                let next = total + at(taken).as_int();
+                if !(Value::INT_MIN..=Value::INT_MAX).contains(&next) {
+                    break;
+                }
+                total = next;
+                taken += 1;
+            }
+            acc = Value::int(total).expect("sum kept in the immediate range");
+        }
+        while taken < items.len() {
+            let Some(next) = self.apply(acc, at(taken)) else { break };
+            acc = next;
+            taken += 1;
+        }
+        (acc, taken)
     }
 }
 
@@ -175,33 +206,42 @@ impl Callback {
         Ok(self.compare(rt, x, y)? < 0.0)
     }
 
-    /// Sorts the private list `values` natively when the comparator is `a - b` or `b - a`
-    /// and every value is a number other than NaN: that order is consistent and the body
+    /// Sorts `values` natively in place when the comparator is `a - b` or `b - a` and
+    /// every value is a number other than NaN: that order is consistent and the body
     /// observes nothing, so a stable sort gives exactly the permutation (and no visible
     /// calls) of the general path. False, with `values` untouched, otherwise.
-    ///
-    /// # Errors
-    /// `MemoryError` writing the sorted values back.
-    pub(super) fn sort_numbers(&self, rt: &mut Rt, values: Gc<List>) -> PyResult<bool> {
-        let Some(binop) = self.binop(rt).filter(|binop| binop.kind == JS_OP_SUB && binop.left != binop.right)
-        else {
-            return Ok(false);
-        };
-        let len = list::len(values);
-        let read = |index: usize| list::item_at(values, index).unwrap_or(Value::UNDEFINED);
-        if !(0..len).all(|index| number_of(read(index)).is_some_and(|n| !n.is_nan())) {
-            return Ok(false);
+    pub(super) fn sort_numbers(&self, rt: &mut Rt, values: Gc<List>) -> bool {
+        self.binop(rt)
+            .filter(|binop| binop.kind == JS_OP_SUB && binop.left != binop.right)
+            .is_some_and(|binop| list::sort_numbers(values, binop.left == 1))
+    }
+
+    /// `reduce`'s steps over `items[indices]` from its front (its back for `reverse`),
+    /// for as long as the body's operation runs inline: returns the accumulator after them
+    /// and leaves in `indices` the ones not visited, the first of which needs a call.
+    /// Nothing runs or allocates meanwhile, so `items` cannot change under the loop; an
+    /// array with holes, or shorter than `indices`, is left to the caller entirely.
+    pub(super) fn fold(
+        &self,
+        rt: &mut Rt,
+        items: Gc<List>,
+        indices: &mut Range<usize>,
+        reverse: bool,
+        acc: Value,
+    ) -> Value {
+        let Some(binop) = self.binop(rt) else { return acc };
+        if list::has_holes(items) || indices.end > list::len(items) {
+            return acc;
         }
-        // Every value stays in `values` until the sorted copy replaces it.
-        let mut sorted: Vec<Value> = (0..len).map(read).collect();
-        let descending = binop.left == 1;
-        sorted.sort_by(|a, b| {
-            let (Some(x), Some(y)) = (number_of(*a), number_of(*b)) else { unreachable!("numbers checked") };
-            let order = x.partial_cmp(&y).expect("NaN excluded");
-            if descending { order.reverse() } else { order }
-        });
-        list::replace_range_from_slice(rt, values, 0, len, &sorted)?;
-        Ok(true)
+        // SAFETY: the fold only applies inline number and equality operations.
+        let run = &unsafe { list::items_slice(&items) }[indices.clone()];
+        let (acc, taken) = if reverse { binop.fold::<true>(acc, run) } else { binop.fold::<false>(acc, run) };
+        if reverse {
+            indices.end -= taken;
+        } else {
+            indices.start += taken;
+        }
+        acc
     }
 }
 

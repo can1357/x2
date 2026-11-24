@@ -830,6 +830,11 @@ and special-method continuations check its signature and link it before pushing 
 frame in the same driver. Every function made from a code object shares its immutable
 execution address, even when those functions first link at different times.
 GC traces the backing string table but does not expose it through Python GC inspection.
+`Code::short_body::<N>()` (crate-private) gives the canonical words of a body of exactly
+`N` instructions without preparing it, from the pending unit or blob of deferred code and
+from `canon()` otherwise; `None` for another length or a JS function still held as source.
+The JS callback classifier ([jit.md](jit.md) §11 "Callback-taking builtins") reads a
+callback that has never run through it; nothing else may use it to avoid `prepare`.
 
 **Shared strings.** Each blob string is built on demand and shared across its units. A
 marked string is interned, including `co_name`; `co_qualname` equal to that name and

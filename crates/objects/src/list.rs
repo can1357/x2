@@ -1537,8 +1537,7 @@ fn sort_less(rt: &mut Rt, x: Value, y: Value) -> PyResult<bool> {
 
 /// Sorts `values` in place when there is no key function and every item is an immediate
 /// int or every item is an exact `str`: no comparison can run Python or fail, so the
-/// standard library's sorts apply directly. Ints that compare equal are indistinguishable,
-/// so an unstable sort is exact for them; strings use a stable sort, reversed by flipping
+/// standard library's sorts apply directly. Strings use a stable sort, reversed by flipping
 /// the comparison so equal strings keep their order as CPython's `reverse=True` does.
 /// Returns false, having changed nothing, for any other list.
 fn sort_uniform(values: Gc<List>, key: Value, reverse: bool) -> bool {
@@ -1550,13 +1549,7 @@ fn sort_uniform(values: Gc<List>, key: Value, reverse: bool) -> bool {
     // below allocates on the managed heap or runs Python. The caller applies the full
     // permutation barrier before the next safepoint.
     let items = unsafe { from_raw_parts_mut(values.items.get(), count) };
-    if items.iter().all(|item| item.is_int()) {
-        if !sort_dense_ints(items, reverse) {
-            items.sort_unstable_by_key(|item| item.as_int());
-            if reverse {
-                items.reverse();
-            }
-        }
+    if sort_ints(items, reverse) {
         return true;
     }
     if items.iter().all(|item| item.is_str()) {
@@ -1569,6 +1562,76 @@ fn sort_uniform(values: Gc<List>, key: Value, reverse: bool) -> bool {
         return true;
     }
     false
+}
+
+/// Sorts `items` when every one is an immediate int. Ints that compare equal are
+/// indistinguishable, so an unstable sort is exact for them. Returns false, having changed
+/// nothing, for any other items.
+fn sort_ints(items: &mut [Value], reverse: bool) -> bool {
+    if !items.iter().all(|item| item.is_int()) {
+        return false;
+    }
+    if !sort_dense_ints(items, reverse) {
+        items.sort_unstable_by_key(|item| item.as_int());
+        if reverse {
+            items.reverse();
+        }
+    }
+    true
+}
+
+/// Sorts `list` in place by numeric value, ascending or (`reverse`) descending, when it has
+/// no JS holes and every item is an immediate int or a float other than NaN. Items that
+/// compare equal with different representations (`0` and `-0.0`, `1` and `1.0`) keep their
+/// relative order, as a stable sort leaves them. Returns false, having changed nothing, for
+/// any other list.
+///
+/// No comparison runs code or fails and nothing is allocated on the managed heap, so nothing
+/// observes the list while it is permuted; its items are not heap references, so the collector
+/// reads none of them and the stores need no barrier.
+pub fn sort_numbers(list: Gc<List>, reverse: bool) -> bool {
+    /// A float without a fraction equals an immediate int only up to this magnitude.
+    const INT_SPAN: f64 = -(Value::INT_MIN as f64);
+    let count = len(list);
+    if has_holes(list) {
+        return false;
+    }
+    if count == 0 {
+        return true;
+    }
+    // SAFETY: `count` initialised items; nothing below allocates on the managed heap, runs
+    // code or touches `list` otherwise.
+    let items = unsafe { from_raw_parts_mut(list.items.get(), count) };
+    if sort_ints(items, reverse) {
+        return true;
+    }
+    // Two numbers that compare equal have the same bits unless one is a float equal to an
+    // immediate int: either zero, or the float form of an int.
+    let mut aliased = false;
+    for item in &*items {
+        if item.is_int() {
+            continue;
+        }
+        if !item.is_float() || item.as_f64().is_nan() {
+            return false;
+        }
+        let float = item.as_f64();
+        aliased |= float.abs() <= INT_SPAN && float.trunc() == float;
+    }
+    let number = |item: &Value| if item.is_int() { item.as_int() as f64 } else { item.as_f64() };
+    if aliased {
+        items.sort_by(|a, b| {
+            let order = number(a).partial_cmp(&number(b)).expect("NaN excluded");
+            if reverse { order.reverse() } else { order }
+        });
+    } else if reverse {
+        // Without NaN and `-0.0` the total order is the numeric one, and its ties are
+        // indistinguishable.
+        items.sort_unstable_by(|a, b| number(b).total_cmp(&number(a)));
+    } else {
+        items.sort_unstable_by(|a, b| number(a).total_cmp(&number(b)));
+    }
+    true
 }
 
 /// Counting sort for large, dense ranges of immediate ints. Its scratch space is at

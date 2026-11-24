@@ -791,7 +791,7 @@ fn sort_with_callback(rt: &mut Rt, values: Gc<List>, comparator: Value) -> PyRes
         NativeFn::Positional { min: 2, max: 2, f: grow_sort_buffer },
     );
     let callback = Callback::binary(comparator, Value::UNDEFINED);
-    if callback.sort_numbers(rt, values)? {
+    if callback.sort_numbers(rt, values) {
         return Ok(());
     }
     if let Some(kernel) = SORT.select(rt, comparator, Value::UNDEFINED, list::len(values))? {
@@ -811,6 +811,8 @@ fn sort_with_callback(rt: &mut Rt, values: Gc<List>, comparator: Value) -> PyRes
 /// compared, so it is only counted. Both comparator drivers follow the same stable,
 /// adaptive timsort, including its observable comparisons. Without a comparator, sort by
 /// string keys converted once for primitives. Holes of `sort` end up after the `undefined`s.
+/// A receiver of numbers that nothing locks, under a comparator that is their native order,
+/// needs no private list: `sort` permutes its own storage.
 fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
     let comparator = arg(args, 1);
     if !comparator.is_undefined() {
@@ -819,6 +821,13 @@ fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
     let items = this_array!(rt, args, if copy { "toSorted" } else { "sort" });
     let captured_len = list::len(items);
     let sparse = list::has_holes(items) || list::is_js_locked(items);
+    // A native numeric order runs no code and allocates nothing on the managed heap, and
+    // every element of this receiver is an own writable data property: nothing can observe
+    // the steps between the snapshot, the sort and the writes, so the storage is sorted
+    // directly. The collector may: it reads no heap reference from a number.
+    if !copy && !sparse && Callback::binary(comparator, Value::UNDEFINED).sort_numbers(rt, items) {
+        return Ok(args[0]);
+    }
     // SAFETY: no code runs or writes the input during this scan. A dense, defined array
     // needs only one bulk copy to isolate it from mutations by the comparator.
     let dense = !sparse && !unsafe { list::items_slice(&items) }.contains(&Value::UNDEFINED);
@@ -1010,6 +1019,8 @@ fn reduce_over(
         {
             return Ok(result);
         }
+        let acc = callback.fold(rt, items, &mut indices, reverse, roots[0]);
+        roots.set(0, acc);
         while let Some(index) = next(&mut indices) {
             if let Some(value) = indexed_item(rt, items, index)? {
                 let acc = callback.reduce(rt, roots[0], value, index_value(index), args[0])?;

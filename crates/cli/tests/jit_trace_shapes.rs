@@ -8,7 +8,9 @@
 //! `g.next()` and Python `g.__next__()`/`g.send(x)` method calls inline the generator's body;
 //! a strip-unrolled loop holds a whole number of periods of a parity branch; a loop whose
 //! accumulator changed type for good is retrained, once (`jit_shape_retyped*`, JS outputs
-//! from node); a JS square needs no `-0` guard while other zero products keep their sign.
+//! from node); a JS square needs no `-0` guard while other zero products keep their sign;
+//! JS `sort` and `toSorted` by `a - b` or `b - a` and `reduce` by `a + b` give the general
+//! path's results (outputs from node), from the comparator's first use on.
 //! The `jit_shape_js_error*.js` programs (outputs from node) construct built-in JS errors in
 //! the trace, without hot exits or start chains at the `new`.
 
@@ -519,4 +521,44 @@ fn a_strip_unrolled_loop_stays_in_phase_with_a_parity_branch() {
             "a parity guard of {program} exits:\n{log}"
         );
     }
+}
+
+/// `sort` and `toSorted` by the comparators `a - b` and `b - a`, which sort numbers natively,
+/// and `reduce` by `a + b`, which folds them in one loop. The natively sorted inputs: ints
+/// in a narrow and a wide range, floats, both zeros and floats equal to ints (whose order
+/// `Object.is` tells), infinities, the neighbours of the immediate-int bounds, 3000
+/// elements of each kind against a comparator that is called, and an `Array` subclass
+/// sorted where it is. The inputs left to the general path: `NaN`, `undefined`, holes,
+/// strings, objects, BigInt, frozen and accessor elements, array-likes and a proxy; and
+/// stability under comparators of another shape. `reduce` resumes its calls at the element
+/// that stops the loop with the sum so far, and still throws on an empty array.
+#[test]
+fn numeric_comparators_sort_and_fold_as_the_general_path_does() {
+    same_everywhere(
+        data!("jit_shape_numeric_sort.js"),
+        include_str!("data/jit_shape_numeric_sort.js.out"),
+    );
+}
+
+/// The `hits=` count of the `--cache-stats` line for `JS_BINOP` sites.
+fn binop_hits(stats: &str) -> Option<u64> {
+    let line = stats.lines().find(|line| line.starts_with("cache-stats kind=js-binop "))?;
+    line.split_whitespace().find_map(|field| field.strip_prefix("hits="))?.parse().ok()
+}
+
+/// Two comparators and a reducer used once each, over 4000 numbers: they are classified
+/// from their instructions before they have ever run. The interpreter executes fewer of
+/// their operations than the `n - 1` calls any sort by comparisons makes, and the JIT
+/// selects no self-hosted kernel for them.
+#[test]
+fn a_comparator_is_classified_before_its_first_call() {
+    let program = data!("jit_shape_first_comparator.js");
+    same_everywhere(program, "0 4000 4000 0 8001917\n");
+    let (_, stats) = run(&["--jit=off", "--baseline=off", "--cache-stats"], program);
+    assert!(
+        binop_hits(&stats).is_some_and(|hits| hits < 3999),
+        "the comparators were called:\n{stats}"
+    );
+    let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-dump=trace"], program);
+    assert!(!log.contains("callback kernel"), "a kernel was selected:\n{log}");
 }
