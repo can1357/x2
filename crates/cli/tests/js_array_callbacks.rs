@@ -165,6 +165,36 @@ check(Array.from(new Uint8Array([3, 1, 2]).sort((a, b) => b - a)).join(), "3,2,1
 check(new Int16Array([1, 2, 3]).reduceRight((a, b) => a - b), 0, "typed reduceRight");
 check(Array.from(new Int8Array([1, 2, 3]).map(x => x * 2)).join(), "2,4,6", "typed map");
 
+// Trace-visible traversal captures length once, NOT a snapshot of the values.
+// Mutate an unvisited slot, add beyond the captured length, and force a side exit
+// inside the callback; each callback receives its original source and index once.
+function walk() {
+    const src = Array.from({length: 120}, (_, i) => i);
+    const calls = [];
+    function visit(v, i, a) {
+        if (a !== src || arguments.length !== 3) throw Error("callback arguments");
+        if (i === 2) { delete a[3]; a[7] = 123; a[128] = 456; }
+        calls.push(i);
+        return i < 6 ? String(v) : v + 1;
+    }
+    visit.call = () => { throw Error("callback.call was consulted"); };
+    const out = src.map(visit);
+    check(out.length, 120, "captured map length");
+    check(3 in out, false, "map skips deleted slot");
+    check(out[7], 124, "map reads current value");
+    check(calls.length, 119, "no callback replay");
+    check(src.filter((_, i) => i === 7).join(), "123", "filter current value");
+    check(src.findIndex((v, i) => i === 3 && v === undefined), 3, "find visits a hole");
+    check(src.findLast((_, i) => i === 128), 456, "reverse find");
+    check(src.some((_, i) => i === 7), true, "short circuit some");
+    check(src.every((_, i) => i !== 7), false, "short circuit every");
+    let calls2 = 0;
+    src.forEach(() => { calls2++; });
+    check(calls2, 120, "forEach skips holes");
+    check(src.reduceRight((acc, v, i) => i === 0 ? acc + v : acc, 17), 17, "reverse reduce");
+}
+walk();
+
 console.log("ok");
 "#;
 
@@ -188,6 +218,7 @@ fn array_sort_and_callbacks_match_node() {
     for flags in [
         &["--jit=off", "--baseline=off"][..],
         &["--jit=on", "--baseline=on", "--jit-hotloop=4"][..],
+        &["--jit=on", "--baseline=off", "--jit-hotloop=4", "--deopt-stress", "--gc-verify"][..],
         &["--jit=off", "--baseline=always"][..],
         &["--jit=off", "--baseline=off", "--gc-verify"][..],
     ] {

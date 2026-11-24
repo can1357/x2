@@ -10,7 +10,7 @@ mod table;
 
 use std::cell::Cell;
 
-use abi::Value;
+use abi::{Thread, Value};
 use gc::Tracer;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
@@ -18,19 +18,20 @@ use objects::native::{self, NativeObject};
 use objects::string::{self, Str};
 use objects::typeobj::{IterNextFn, Type};
 use objects::{
-    BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, container,
-    instance, object_of, typeops,
+    BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects,
+    SigRet, TypeFlags, container, instance, object_of, typeops,
 };
 
 pub use table::Cursor;
 use table::{Key, Table};
 
 use super::ops_helpers::{get_elem, lookup_array_index};
+use super::selfhosted::{CallbackKernel, direct_callback, kernel_native};
 use super::{
     JS_MAP_TYPE, JS_SET_TYPE, int_value, is_callable, is_js_instance, name, new_str,
     registered, type_error, type_rt,
 };
-use crate::registry::TypeKey;
+use crate::registry::{StateKey, TypeKey};
 use crate::state::VmThread;
 
 /// The storage field of `Map`/`Set`.
@@ -394,12 +395,56 @@ fn for_each(
         return Err(type_error(rt, not_callable));
     }
     let target = storage(rt, this)?;
+    if direct_callback(rt, callback, this_arg, table::of(&target).len()) {
+        static KERNEL: CallbackKernel =
+            CallbackKernel::new("internal:callback-collections", "collectionForEach");
+        let step = kernel_native(rt, &FOR_EACH_STEP_KEY, &FOR_EACH_STEP)?;
+        let cursor = alloc_iterator(rt, target, is_map(rt, this), Pick::Entries)?;
+        return abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, cursor);
+            KERNEL.call(rt, &[this, callback, cursor, step])
+        });
+    }
     let callback = super::callback::Callback::new(callback, this_arg);
     let mut cursor = Cursor::default();
     while let Some((key, value)) = table::of(&target).next(rt, target, &mut cursor) {
         callback.call(rt, &[value, key, this])?;
     }
     Ok(Value::UNDEFINED)
+}
+
+// This leaf fills one private, dense scratch pair for the entire bytecode loop. Neither
+// cursor nor pair goes to the guest callback, even when the key or value is undefined.
+static FOR_EACH_STEP_KEY: StateKey = StateKey::new("js.collectionForEachStep");
+static FOR_EACH_STEP: MethodDef =
+    MethodDef::method("collectionForEachStep", NativeFn::JsTwoArgs(for_each_step)).with_sig(&NativeSig {
+        entry: for_each_step_typed as *const (),
+        thread: true,
+        args: &[SigArg::Value, SigArg::Value],
+        ret: SigRet::Value,
+        effects: SigEffects::WRITES.union(SigEffects::THROWS).union(SigEffects::ALLOCATES),
+    });
+
+fn for_each_step(rt: &mut Rt, _: Value, cursor: Value, pair: Value) -> PyResult<Value> {
+    let iterator = iterator_of(rt, &cursor)?;
+    let pair = Gc::<List>::exact(pair)
+        .filter(|list| list::len(*list) == 2)
+        .ok_or_else(|| type_error(rt, "Expected an internal collection entry pair"))?;
+    let Some((key, value)) = iterator.next_entry(rt) else {
+        return Ok(Value::FALSE);
+    };
+    // SAFETY: both slots are present and no callback runs between the length check and stores.
+    unsafe {
+        list::set_item_unchecked(rt, pair, 0, key);
+        list::set_item_unchecked(rt, pair, 1, value);
+    }
+    Ok(Value::TRUE)
+}
+
+extern "C" fn for_each_step_typed(th: *mut Thread, cursor: Value, pair: Value) -> Value {
+    // SAFETY: compiled calls pass the running VM thread.
+    let vm = unsafe { &mut *VmThread::from_thread_ptr(th) };
+    for_each_step(&mut vm.rt, Value::NONE, cursor, pair).unwrap_or(Value::ERR)
 }
 
 fn size(rt: &mut Rt, this: Value) -> PyResult<Value> {
@@ -510,18 +555,27 @@ fn iterator_iter(rt: &mut Rt, this: Value) -> PyResult<Value> {
     Ok(this)
 }
 
+impl Iter {
+    fn next_entry(&self, rt: &mut Rt) -> Option<(Value, Value)> {
+        if self.done.get() {
+            return None;
+        }
+        let mut cursor = self.cursor.get();
+        let Some(entry) = table::of(&self.table).next(rt, self.table, &mut cursor) else {
+            self.done.set(true);
+            return None;
+        };
+        self.cursor.set(cursor);
+        Some(entry)
+    }
+}
+
 /// The iterator's next item, `None` once exhausted.
 fn iterator_step(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     let iterator = iterator_of(rt, &this)?;
-    if iterator.done.get() {
-        return Ok(None);
-    }
-    let mut cursor = iterator.cursor.get();
-    let Some((key, value)) = table::of(&iterator.table).next(rt, iterator.table, &mut cursor) else {
-        iterator.done.set(true);
+    let Some((key, value)) = iterator.next_entry(rt) else {
         return Ok(None);
     };
-    iterator.cursor.set(cursor);
     Ok(Some(match iterator.pick {
         Pick::Keys => key,
         Pick::Values => value,

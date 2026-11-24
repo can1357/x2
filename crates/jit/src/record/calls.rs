@@ -201,14 +201,33 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if insn.c != 0 && rec.code().has_flags(CodeFlags::JS) {
         let rt = runtime(rec);
         // SAFETY: this is the active recording's live runtime.
-        let (new, result, unwrap) = unsafe {
+        let (new, result, unwrap, private) = unsafe {
             let vm = vm::VmThread::from_rt_ref(rt);
             (
                 vm.intrinsic(compiler::Intrinsic::JsNew),
                 vm.intrinsic(compiler::Intrinsic::JsConstructorResult),
                 vm.intrinsic(compiler::Intrinsic::JsUnwrapExc),
+                vm.intrinsic(compiler::Intrinsic::JsPrivate),
             )
         };
+        if callee == private && insn.c == 3 && rec.value(insn.b).is_int() {
+            let op = rec.value(insn.b).as_int();
+            if vm::js_runtime::private_read(op, rec.value(insn.b + 1), rec.value(insn.b + 2)).is_some() {
+                let function = value_ref(rec, callee_slot)?;
+                guard_identity(rec, function, callee)?;
+                let selector = rec.get(insn.b)?;
+                let expected = rec.kint(op)?;
+                rec.guard(IrOp::EQ, selector, expected)?;
+                let op = rec.ki64(op)?;
+                let object = value_ref(rec, insn.b + 1)?;
+                let brand = value_ref(rec, insn.b + 2)?;
+                let found = helpers::call(rec, helpers::members::JS_PRIVATE_READ, &[op, object, brand])?;
+                let missing = rec.kval(Value::MISSING)?;
+                rec.guard(IrOp::NE, found, missing)?;
+                rec.set(insn.a, found);
+                return Ok(());
+            }
+        }
         if callee == unwrap && insn.c == 1 {
             let class = rt.type_of(rec.value(insn.b));
             if vm::js_runtime::exact_error_constructor(rt, class.value(rt)) {

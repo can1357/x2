@@ -132,7 +132,7 @@ const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResul
     MethodDef::method(name, NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f })
 }
 
-static REFLECT_FUNCTIONS: &[MethodDef] = &[
+pub(super) static REFLECT_FUNCTIONS: &[MethodDef] = &[
     function("apply", reflect_apply).with_js_length(3),
     function("construct", reflect_construct).with_js_length(2),
     function("defineProperty", reflect_define_property).with_js_length(3),

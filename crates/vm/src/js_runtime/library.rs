@@ -17,6 +17,9 @@ use super::{finish_module_evaluation, new_str};
 static LIBRARY: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/tslib.rs"));
 
 static LOADED: StateKey = StateKey::new("js.library");
+// The bytecode implementing a builtin is not the user-importable module of the
+// same name. In particular, mocks, X2_TS_LIB and namespace edits cannot replace it.
+static INTRINSIC: StateKey = StateKey::new("js.intrinsic_library");
 static BUFFER_CODECS: StateKey = StateKey::new("js.library.buffer_codecs");
 static OVERRIDE: LazyLock<Option<PathBuf>> =
     LazyLock::new(|| std::env::var_os("X2_TS_LIB").map(PathBuf::from));
@@ -46,14 +49,22 @@ pub(super) fn loaded(vm: &mut VmThread, specifier: &str) -> PyResult<Option<Valu
 
 /// Loads a built-in module into the JS cache; never registers it with the Python importer.
 pub(super) fn load(vm: &mut VmThread, specifier: &str) -> PyResult<Value> {
+    load_in(vm, specifier, &LOADED, true)
+}
+
+pub(super) fn intrinsic(vm: &mut VmThread, specifier: &'static str) -> PyResult<Value> {
+    load_in(vm, specifier, &INTRINSIC, false)
+}
+
+fn load_in(vm: &mut VmThread, specifier: &str, registry: &'static StateKey, overrides: bool) -> PyResult<Value> {
     let index = LIBRARY
         .binary_search_by_key(&specifier, |&(name, _)| name)
         .map_err(|_| vm.rt.raise(Exc::ModuleNotFoundError, format_args!("Unknown builtin module '{specifier}'")))?;
-    let cache = if let Some(cache) = Gc::<Dict>::exact(vm.state(&LOADED)) {
+    let cache = if let Some(cache) = Gc::<Dict>::exact(vm.state(registry)) {
         cache
     } else {
         let value = dict::new(&mut vm.rt)?;
-        vm.set_state(&LOADED, value);
+        vm.set_state(registry, value);
         Gc::<Dict>::exact(value).expect("fresh dict")
     };
     let key = new_str(&mut vm.rt, specifier)?;
@@ -61,7 +72,7 @@ pub(super) fn load(vm: &mut VmThread, specifier: &str) -> PyResult<Value> {
         return Ok(value);
     }
 
-    let override_path = OVERRIDE.as_deref().and_then(|root| {
+    let override_path = overrides.then(|| OVERRIDE.as_deref()).flatten().and_then(|root| {
         let (package, suffix) = specifier.split_once(':')?;
         let path = root.join(package).join(format!("{suffix}.ts"));
         path.is_file().then_some(path)
@@ -74,6 +85,18 @@ pub(super) fn load(vm: &mut VmThread, specifier: &str) -> PyResult<Value> {
         })?;
         vm.load_blob(blob)?
     };
+    if !overrides {
+        // Each private load gets a separate Code tree. Never hide frames based
+        // on a user-controlled filename or module specifier.
+        fn mark(code: Gc<crate::code::Code>) {
+            code.add_jit_policy(crate::code::JitPolicy::NATIVE_BUILTIN);
+            for &constant in code.consts() {
+                if let Some(child) = Gc::<crate::code::Code>::downcast(constant) { mark(child); }
+            }
+        }
+        crate::code::prepare_tree(vm, code)?;
+        mark(code);
+    }
     let object = module::new(&mut vm.rt, key)?;
     let namespace = module::namespace(object);
     let file = vm.rt.name(Name::File);

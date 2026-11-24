@@ -125,6 +125,9 @@ impl JitPolicy {
     pub const NO_INLINE: Self = Self(2);
     /// `--deopt-stress` leaves this code's baseline call sites alone.
     pub const NO_DEOPT_STRESS: Self = Self(4);
+    /// Trusted self-hosted implementation of a native builtin. Its scaffolding
+    /// is not a guest call site and does not count toward Error.stackTraceLimit.
+    pub(crate) const NATIVE_BUILTIN: Self = Self(8);
 
     /// Whether every bit of `other` is set.
     #[must_use]

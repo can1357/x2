@@ -122,6 +122,12 @@ pub(crate) fn new_map(rt: &mut Rt) -> PyResult<Value> {
     native::alloc(rt, ty, WeakTable::default())
 }
 
+/// Identity lookup in a runtime-owned weak side table, such as the table
+/// created by `js_private` for a lexical brand. No allocation, coercion or GC.
+pub(super) fn trusted_get(map: Value, key: Value) -> Option<Value> {
+    native::get::<WeakTable>(&map)?.entries.borrow().get(&key.to_bits()).copied()
+}
+
 /// The value `map` holds for the object `key`, if any. Never runs guest code.
 ///
 /// # Errors

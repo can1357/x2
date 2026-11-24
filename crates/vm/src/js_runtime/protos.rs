@@ -15,6 +15,7 @@ use objects::{BuiltinType, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, Typ
 
 use super::array_props;
 use super::callback::{Callback, JsOrder};
+use super::selfhosted::arrays as callback_arrays;
 use super::native_entry::{V1, V2, V3, callback_sig, value_entry, value_sig};
 use super::symbols::Matcher;
 use super::regexp::{regexp_match, regexp_replace, regexp_search, regexp_split, is_regexp};
@@ -695,7 +696,7 @@ fn index_of(rt: &mut Rt, items: Gc<List>, target: Value, indices: impl Iterator<
     Ok(int_value(-1))
 }
 
-fn array_includes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn array_includes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "includes");
     let len = list::len(items);
     if len == 0 {
@@ -762,14 +763,52 @@ fn array_to_sorted(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     sort_array(rt, args, true)
 }
 
+/// Grow a private, exact list with *own* slots before bytecode indexes it. In particular,
+/// an inherited setter installed by the comparator never sees the merge scratch or run stack.
+fn grow_sort_buffer(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(list) = Gc::<List>::exact(args[0]) else {
+        return Err(type_error(rt, "Expected an array for sort storage"));
+    };
+    let Some(length) = super::ops_helpers::number_of(args[1])
+        .filter(|n| n.fract() == 0.0 && (0.0..=MAX_ARRAY_LENGTH as f64).contains(n))
+    else {
+        return Err(range_error(rt, "Invalid sort buffer length"));
+    };
+    list::resize_filled(rt, list, length as usize, Value::UNDEFINED)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn sort_with_callback(rt: &mut Rt, values: Gc<List>, comparator: Value) -> PyResult<()> {
+    use super::selfhosted::{CallbackKernel, direct_callback, kernel_native};
+    use crate::registry::StateKey;
+
+    static SORT: CallbackKernel = CallbackKernel::new("internal:callback-sort", "sortValues");
+    static GROW_KEY: StateKey = StateKey::new("js.callback_sort.grow");
+    static GROW: MethodDef = MethodDef::method(
+        "growSortBuffer",
+        NativeFn::Positional { min: 2, max: 2, f: grow_sort_buffer },
+    );
+    let callback = Callback::binary(comparator, Value::UNDEFINED);
+    if callback.sort_numbers(rt, values)? {
+        return Ok(());
+    }
+    if direct_callback(rt, comparator, Value::UNDEFINED, list::len(values)) {
+        let grow = kernel_native(rt, &GROW_KEY, &GROW)?;
+        let args = [values.value(rt), comparator, grow];
+        SORT.call(rt, &args)?;
+        Ok(())
+    } else {
+        list::timsort_by(rt, values, None, JsOrder::Compare(&callback))
+    }
+}
+
 /// `sort` and `toSorted` (`copy`): `SortIndexedProperties`, then the writes.
 ///
 /// The present elements (every element, holes read as `undefined`, for `toSorted`) are
 /// collected into a private list; `undefined` sorts after everything and is never
-/// compared, so it is only counted. The rest is sorted by `objects::list::timsort_by`, the
-/// stable, adaptive timsort of `list.sort` (implementation-defined comparisons, as V8's
-/// timsort), with the comparator classified once ([`Callback`]); without one, by string
-/// keys converted once for primitives. Holes of `sort` end up after the `undefined`s.
+/// compared, so it is only counted. Both comparator drivers follow the same stable,
+/// adaptive timsort, including its observable comparisons. Without a comparator, sort by
+/// string keys converted once for primitives. Holes of `sort` end up after the `undefined`s.
 fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
     let comparator = arg(args, 1);
     if !comparator.is_undefined() {
@@ -791,11 +830,14 @@ fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
         let mut undefined = 0;
         for index in 0..if dense { 0 } else { captured_len } {
             let value = if sparse {
-                match indexed_item(rt, items, index)? {
-                    Some(value) => value,
-                    None if copy => Value::UNDEFINED,
-                    None => continue,
+                // sort skips holes (HasProperty then Get); toSorted only does Get. On
+                // a proxy in the prototype chain the two traps are separately observable.
+                if !copy && !list::has_own_index(items, index)
+                    && !super::ops_helpers::has_property(rt, args[0], index_value(index))?
+                {
+                    continue;
                 }
+                get_item(rt, items, index)?
             } else {
                 // A dense list stays dense here: nothing below runs JS.
                 item(items, index)
@@ -818,10 +860,7 @@ fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
                 }
                 list::timsort_by(rt, keys, Some(values), JsOrder::Strings)?;
             } else {
-                let callback = Callback::binary(comparator, Value::UNDEFINED);
-                if !callback.sort_numbers(rt, values)? {
-                    list::timsort_by(rt, values, None, JsOrder::Compare(&callback))?;
-                }
+                sort_with_callback(rt, values, comparator)?;
             }
         }
         if copy {
@@ -843,11 +882,30 @@ fn sort_array(rt: &mut Rt, args: &[Value], copy: bool) -> PyResult<Value> {
 fn write_sorted(rt: &mut Rt, items: Gc<List>, values: Gc<List>, undefined: usize, captured_len: usize) -> PyResult<()> {
     let len = list::len(values);
     let count = len + undefined;
-    if list::is_js_locked(items) {
-        let mut sorted: Vec<Option<Value>> = (0..len).map(|index| Some(item(values, index))).collect();
-        sorted.resize(count, Some(Value::UNDEFINED));
-        sorted.resize(captured_len.max(count), None);
-        return array_props::locked_write(rt, items, 0, &sorted);
+    // A comparator may have truncated the receiver, deleted an element, or installed
+    // an accessor. A write to a missing own slot must consult the live prototype chain;
+    // even the next write may see a different descriptor after a setter.
+    if list::is_js_locked(items) || list::has_holes(items) || list::len(items) < count {
+        let receiver = items.value(rt);
+        for index in 0..count {
+            let value = item(values, index); // out of bounds is the trailing undefined
+            if list::has_own_index(items, index) {
+                if list::is_js_locked(items) {
+                    array_props::locked_write(rt, items, index, &[Some(value)])?;
+                } else {
+                    set_index(rt, items, index, value)?;
+                }
+            } else {
+                let key = super::ops_helpers::integer_to_string(rt, index as i64)?;
+                if !super::proxy::set(rt, receiver, key, value, receiver)? {
+                    return Err(type_error(rt, format_args!("Cannot set array index {index}")));
+                }
+            }
+        }
+        for index in count..captured_len.min(list::len(items)) {
+            array_props::locked_write(rt, items, index, &[None])?;
+        }
+        return Ok(());
     }
     // SAFETY: the sort buffer is private, distinct from `items`, rooted by sort_array and
     // no guest code runs while replacing the prefix. Keep anything appended by a comparator.
@@ -866,6 +924,9 @@ fn array_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "map");
     default_species_or!(rt, items, args, "map");
     let len = list::len(items);
+    if callback_arrays::eligible(rt, args, len) {
+        return callback_arrays::collect(rt, args, len, false);
+    }
     let callback = iteration_callback(rt, args)?;
     let out = list::with_capacity(rt, len)?;
     abi::rooted(rt, 1, |rt, roots| {
@@ -885,6 +946,9 @@ fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "filter");
     default_species_or!(rt, items, args, "filter");
     let len = list::len(items);
+    if callback_arrays::eligible(rt, args, len) {
+        return callback_arrays::collect(rt, args, len, true);
+    }
     let callback = iteration_callback(rt, args)?;
     let out = list::with_capacity(rt, 0)?;
     abi::rooted(rt, 2, |rt, roots| {
@@ -907,15 +971,16 @@ fn reduce_over(
     rt: &mut Rt,
     args: &[Value],
     items: Gc<List>,
-    mut indices: impl Iterator<Item = usize>,
+    reverse: bool,
 ) -> PyResult<Value> {
+    let mut indices = 0..list::len(items);
+    let next = |indices: &mut core::ops::Range<usize>| if reverse { indices.next_back() } else { indices.next() };
     let callback = callable(rt, arg(args, 1))?;
     let acc = if args.len() > 2 {
         args[2]
     } else {
         loop {
-            let index = indices
-                .next()
+            let index = next(&mut indices)
                 .ok_or_else(|| type_error(rt, "Reduce of empty array with no initial value"))?;
             if let Some(value) = indexed_item(rt, items, index)? {
                 break value;
@@ -925,7 +990,12 @@ fn reduce_over(
     let callback = Callback::binary(callback, Value::UNDEFINED);
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, acc);
-        for index in indices {
+        if args[0].is_list() && !callback.has_binary_fast_path()
+            && super::selfhosted::direct_callback(rt, args[1], Value::UNDEFINED, indices.len())
+        {
+            return callback_arrays::reduce(rt, args, indices, reverse, roots[0]);
+        }
+        while let Some(index) = next(&mut indices) {
             if let Some(value) = indexed_item(rt, items, index)? {
                 let acc = callback.reduce(rt, roots[0], value, index_value(index), args[0])?;
                 roots.set(0, acc);
@@ -937,17 +1007,20 @@ fn reduce_over(
 
 fn array_reduce(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "reduce");
-    reduce_over(rt, args, items, 0..list::len(items))
+    reduce_over(rt, args, items, false)
 }
 
 fn array_reduce_right(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "reduceRight");
-    reduce_over(rt, args, items, (0..list::len(items)).rev())
+    reduce_over(rt, args, items, true)
 }
 
 fn array_for_each(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "forEach");
     let len = list::len(items);
+    if callback_arrays::eligible(rt, args, len) {
+        return callback_arrays::foreach(rt, args, len);
+    }
     let callback = iteration_callback(rt, args)?;
     for index in 0..len {
         if let Some(value) = indexed_item(rt, items, index)? {
@@ -969,6 +1042,9 @@ fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value], export: &'sta
         return super::selfhosted::call(rt, export, args).map(Found::Generic);
     };
     let len = list::len(items);
+    if callback_arrays::eligible(rt, args, len) {
+        return callback_arrays::find(rt, args, len, REVERSE, matches!(export, "findIndex" | "findLastIndex")).map(Found::Generic);
+    }
     let callback = iteration_callback(rt, args)?;
     abi::rooted(rt, 1, |rt, roots| {
         for offset in 0..len {
@@ -1024,6 +1100,9 @@ fn array_every(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn array_test<const MATCH: bool>(rt: &mut Rt, args: &[Value], export: &'static str) -> PyResult<Value> {
     let items = this_array!(rt, args, export);
     let len = list::len(items);
+    if callback_arrays::eligible(rt, args, len) {
+        return callback_arrays::test(rt, args, len, MATCH);
+    }
     let callback = iteration_callback(rt, args)?;
     for index in 0..len {
         if let Some(value) = indexed_item(rt, items, index)?
@@ -1475,7 +1554,7 @@ pub(super) fn string_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult
     Ok(found.map_or_else(|| int_value(-1), index_value))
 }
 
-fn string_last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn string_last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = this_str(rt, args)?;
     let needle = Gc::<Str>::exact(js_to_string(rt, arg(args, 1))?).expect("ToString returns a string");
     let position = js_to_number(rt, arg(args, 2))?;
@@ -1552,7 +1631,7 @@ fn search_predicate(rt: &mut Rt, args: &[Value], mode: Search) -> PyResult<Value
     Ok(Value::from_bool(result))
 }
 
-fn string_includes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> { search_predicate(rt, args, Search::Includes) }
+pub(super) fn string_includes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> { search_predicate(rt, args, Search::Includes) }
 fn string_starts_with(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> { search_predicate(rt, args, Search::Starts) }
 fn string_ends_with(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> { search_predicate(rt, args, Search::Ends) }
 
@@ -1660,7 +1739,7 @@ fn trim(rt: &mut Rt, args: &[Value], start: bool, end: bool) -> PyResult<Value> 
     string::substring(rt, text, lo, hi)
 }
 
-fn string_trim(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn string_trim(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     trim(rt, args, true, true)
 }
 
@@ -1756,7 +1835,20 @@ fn replace_string(rt: &mut Rt, args: &[Value], all: bool) -> PyResult<Value> {
         let subject = this.value(rt);
         return regexp_replace(rt, pattern, subject, replacement, all);
     }
-    let needle = Gc::<Str>::exact(js_to_string(rt, pattern)?).expect("ToString returns a string");
+    if this.value(rt) == args[0] && let Some(needle) = Gc::<Str>::exact(pattern) {
+        return replace_literal(rt, this, needle, replacement, all);
+    }
+    // A receiver or pattern coerced by user code need not be retained by the original args.
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, this.value(rt));
+        let matched = js_to_string(rt, pattern)?;
+        roots.set(1, matched);
+        let needle = Gc::<Str>::exact(matched).expect("ToString returns a string");
+        replace_literal(rt, this, needle, replacement, all)
+    })
+}
+
+fn replace_literal(rt: &mut Rt, this: Gc<Str>, needle: Gc<Str>, replacement: Value, all: bool) -> PyResult<Value> {
     let functional = is_callable(rt, replacement);
     let template = if functional { None } else {
         Some(Gc::<Str>::exact(js_to_string(rt, replacement)?).expect("ToString returns a string"))
@@ -1780,9 +1872,26 @@ fn replace_string(rt: &mut Rt, args: &[Value], all: bool) -> PyResult<Value> {
         out.extend_from_slice(&bytes[start..]);
         return string::from_latin1(rt, &out);
     }
+    let batch = all && functional && {
+        let length = string::utf16_len(this);
+        let width = string::utf16_len(needle);
+        let possible = length.checked_sub(width).map_or(0, |rest| 1 + rest / width.max(1));
+        super::selfhosted::direct_callback(rt, replacement, Value::UNDEFINED, possible)
+    };
+    if batch && let Some(bytes) = string::narrow_units(&this) && string::narrow_units(&needle).is_some() {
+        return replace_literal_callbacks(rt, this, needle, replacement,
+            |from| string::find_str_from(this, needle, from),
+            |rt, start, end| string::from_latin1(rt, &bytes[start..end]));
+    }
     let units = utf16_units(this);
+    let pattern = utf16_units(needle);
+    if batch {
+        return replace_literal_callbacks(rt, this, needle, replacement,
+            |from| find_units(&units, &pattern, from),
+            |rt, start, end| from_utf16(rt, &units[start..end]));
+    }
     let matched = needle.value(rt);
-    let needle = utf16_units(needle);
+    let needle = pattern;
     let Some(mut found) = find_units(&units, &needle, 0) else { return Ok(this.value(rt)); };
     let template = template.map(utf16_units).unwrap_or_default();
     let mut out: Vec<u16> = Vec::with_capacity(units.len());
@@ -1797,15 +1906,60 @@ fn replace_string(rt: &mut Rt, args: &[Value], all: bool) -> PyResult<Value> {
             expand_template(&mut out, &template, &units, found, needle.len());
         }
         start = found + needle.len();
-        let search = if needle.is_empty() { found + 1 } else { start };
-        if !all || search > units.len() {
-            break;
-        }
-        let Some(next) = find_units(&units, &needle, search) else { break; };
+        let search = start + usize::from(needle.is_empty());
+        if !all || search > units.len() { break; }
+        let Some(next) = find_units(&units, &needle, search) else { break };
         found = next;
     }
     out.extend_from_slice(&units[start.min(units.len())..]);
     from_utf16(rt, &out)
+}
+
+/// The private dense list alternates unmatched text and match offsets, followed by the
+/// tail. Bytecode replaces only the offsets, so no append, species or prototype lookup
+/// participates in assembling the answer.
+fn replace_literal_callbacks(
+    rt: &mut Rt, text: Gc<Str>, needle: Gc<Str>, callback: Value,
+    find: impl Fn(usize) -> Option<usize>, slice: impl Fn(&mut Rt, usize, usize) -> PyResult<Value>,
+) -> PyResult<Value> {
+    static KERNEL: super::selfhosted::CallbackKernel =
+        super::selfhosted::CallbackKernel::new("internal:callback-replace", "replaceLiteral");
+    let length = string::utf16_len(text);
+    let width = string::utf16_len(needle);
+    let Some(mut found) = find(0) else { return Ok(text.value(rt)) };
+    let parts = list::with_capacity(rt, 3)?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, parts.value(rt));
+        let mut start = 0;
+        loop {
+            let gap = slice(rt, start, found)?;
+            list::append(rt, parts, gap)?;
+            list::append(rt, parts, index_value(found))?;
+            start = found + width;
+            let search = start + usize::from(width == 0);
+            if search > length { break; }
+            let Some(at) = find(search) else { break };
+            found = at;
+        }
+        let tail = slice(rt, start, length)?;
+        list::append(rt, parts, tail)?;
+        let subject = text.value(rt);
+        let matched = needle.value(rt);
+        let count = list::len(parts);
+        if super::selfhosted::direct_callback(rt, callback, Value::UNDEFINED, count / 2) {
+            KERNEL.call(rt, &[callback, roots[0], matched, subject])?;
+        } else {
+            // Large input but few matches: consume the known offsets once, natively.
+            for i in (1..count).step_by(2) {
+                let at = list::item_at(parts, i).expect("private match offset");
+                let result = call_this(rt, callback, Value::UNDEFINED, &[matched, at, subject])?;
+                let replacement = js_to_string(rt, result)?;
+                // SAFETY: i is in bounds and parts stays private throughout the call.
+                unsafe { list::set_item_unchecked(rt, parts, i, replacement) };
+            }
+        }
+        super::regexp::join_replacement(rt, parts, count)
+    })
 }
 
 fn string_replace(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

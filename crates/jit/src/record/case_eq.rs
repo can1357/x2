@@ -140,10 +140,14 @@ pub(super) fn writes_die(
 pub(super) fn restart(rec: &mut Recorder, group: Group) {
     rec.ir.rollback(group.start);
     rec.slots.clone_from(&group.slots);
-    rec.insn_slots.clone_from(&group.slots);
-    rec.insn_start = group.start;
     rec.pc = group.pc;
-    rec.fused = Some(group);
+    if rec.frames.is_empty() {
+        // The root call's rollback/stitch group must survive a fusion in an
+        // inlined callback. Its frame markers already describe the callee here.
+        rec.insn_slots.clone_from(&group.slots);
+        rec.insn_start = group.start;
+        rec.fused = Some(group);
+    }
     rec.fresh = None;
     rec.needsnap = true;
 }
@@ -177,6 +181,8 @@ enum Other {
 pub(super) struct Candidate {
     /// The first conversion, after its callee guards.
     group: Group,
+    code: Gc<vm::code::Code>,
+    base: usize,
     /// The first conversion's receiver (typed `str` for Python, the leaf's `this` for JS).
     text: IrRef,
     map: CaseMap,
@@ -274,7 +280,10 @@ fn shape(rec: &Recorder, insn: &Insn, method: &str, js: bool) -> Option<Shape> {
 /// Registers the group of the conversion `insn` (receiver `text`) when it has a shape whose
 /// writes die; the second conversion of an eligible group keeps the first's candidate.
 fn register(rec: &mut Recorder, insn: &Insn, text: IrRef, map: CaseMap, js: bool, method: &str) {
-    if !rec.frames.is_empty() || rec.elided.is_some() || rec.snap_override.is_some() {
+    if rec.frames.iter().any(|frame| !frame.plain_return() || frame.generator.is_some())
+        || rec.elided.is_some() || rec.snap_override.is_some()
+        || (!rec.frames.is_empty() && rec.run.is_some())
+    {
         return;
     }
     let Some(shape) = shape(rec, insn, method, js) else {
@@ -300,6 +309,8 @@ fn register(rec: &mut Recorder, insn: &Insn, text: IrRef, map: CaseMap, js: bool
             slots: rec.slots.clone(),
             pc: insn.pc,
         },
+        code: rec.code(),
+        base: rec.baseslot,
         text,
         map,
         js,
@@ -345,7 +356,8 @@ pub(super) fn consume(rec: &mut Recorder, insn: &Insn) -> RecResult<Option<Scrat
         return Ok(None);
     }
     let plan = rec.case_eq.take().expect("checked candidate");
-    if !rec.frames.is_empty() || rec.count != plan.count || rec.callgs != plan.callgs {
+    if rec.code() != plan.code || rec.baseslot != plan.base
+        || rec.count != plan.count || rec.callgs != plan.callgs {
         return Ok(None);
     }
     let other = match plan.other {

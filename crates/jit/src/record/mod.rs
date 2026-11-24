@@ -3813,6 +3813,8 @@ impl Recorder {
             && matches!(insn.op, Op::CALL | Op::CALL_KW | Op::CALL_METHOD)
         {
             self.callee = Some(self.describe_callee(&insn));
+        } else if self.generic && self.callg_ops.is_some() && insn.op == Op::ITER_NEXT {
+            self.callee = Some(access::runtime(self).type_name(self.value(insn.b)).to_string());
         }
         match recorded {
             Ok(()) if self.uprec => match self.close_uprec() {

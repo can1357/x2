@@ -142,10 +142,12 @@ pub(crate) use ops_helpers::is_primitive;
 
 pub use trace_leaf::{IteratorPick, JsLeaf, plain as js_leaf_primitive};
 pub use deep_equals::try_deep_equals;
+pub use private::trace_read as private_read;
 pub use web::{btoa_string, try_atob_string};
 pub use control::{
     BINDING_KIND, BINDING_NATIVE, BINDING_SOURCE, array_iterator_close_keys, binds_directly,
-    control_quick, default_array_iteration, finish_for_in, for_in_end, for_in_iterator, native_binding, plain_for_in_source,
+    control_quick, default_array_iteration, finish_for_in, for_in_end, for_in_iterator,
+    for_in_key_available, native_binding, next_for_in_key, plain_for_in_source, switch_lookup,
 };
 pub use protos::{
     has_affix as js_has_affix, ARRAY_ITER_INDEX, ARRAY_ITER_KIND, ARRAY_ITER_SOURCE, ARRAY_ITER_VALUES, array_iterator_type, repeat_text,

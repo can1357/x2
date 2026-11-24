@@ -1367,6 +1367,68 @@ fn substitution(
     Ok(())
 }
 
+/// Join only the live prefix: the bytecode compacts private callback records in place.
+pub(super) fn join_replacement(rt: &mut Rt, parts: Gc<list::List>, count: usize) -> PyResult<Value> {
+    let empty = Gc::<Str>::exact(rt.shared().consts.empty_str).expect("empty string");
+    // SAFETY: parts is rooted by the caller, no longer mutated, and join_utf16 on
+    // these exact strings cannot call guest code.
+    let items = unsafe { list::items_slice(&parts) };
+    string::join_utf16(rt, empty, &items[..count])
+}
+
+/// Only builtin matcher results enter here. All execs (and lastIndex changes) have
+/// finished. Building the arguments uses capture ranges, not getters on result objects.
+fn replace_match_callbacks(
+    rt: &mut Rt, program: &Program, units: Input<'_>, results: &[Found], subject: Value, callback: Value,
+) -> PyResult<Value> {
+    static DIRECT: super::selfhosted::CallbackKernel =
+        super::selfhosted::CallbackKernel::new("internal:callback-replace", "replaceMatches");
+    static WIDE: super::selfhosted::CallbackKernel =
+        super::selfhosted::CallbackKernel::new("internal:callback-replace", "replaceWide");
+    let named = !program.names.is_empty();
+    let arity = program.captures + 3 + usize::from(named);
+    // Ordinary arities use fixed CALL windows. For arbitrary arity the VM's own
+    // unmapped arguments object has an own intrinsic iterator even if the callback
+    // replaces Array.prototype[Symbol.iterator]; spreading a guest array would not.
+    let wide = arity > 6;
+    let stride = if wide { 2 } else { arity + 1 };
+    let capacity = results.len().checked_mul(stride).and_then(|n| n.checked_add(1))
+        .ok_or_else(|| rt.raise(objects::Exc::MemoryError, objects::ErrArg::Empty))?;
+    abi::try_rooted(rt, arity + 1, |rt, roots| {
+        let parts = list::with_capacity(rt, capacity)?;
+        roots.set(0, parts.value(rt));
+        let mut next = 0;
+        for found in results {
+            let gap = input_string(rt, units, next, found.start())?;
+            list::append(rt, parts, gap)?;
+            for group in 0..=program.captures {
+                roots.set(1 + group, substring(rt, units, found.group(group))?);
+            }
+            let position = int_value(i64::try_from(found.start()).unwrap_or(i64::MAX));
+            roots.set(program.captures + 2, position);
+            roots.set(program.captures + 3, subject);
+            if named {
+                roots.set(arity, groups_object(rt, program, units, found)?);
+            }
+            if wide {
+                let args = super::arguments::original_arguments(rt, &roots[1..])?;
+                list::append(rt, parts, args)?;
+            } else {
+                list::extend_from_slice(rt, parts, &roots[1..])?;
+            }
+            next = found.end();
+        }
+        let tail = input_string(rt, units, next, units.len())?;
+        list::append(rt, parts, tail)?;
+        if wide {
+            WIDE.call(rt, &[callback, roots[0]])?;
+        } else {
+            DIRECT.call(rt, &[callback, roots[0], int_value(arity as i64)])?;
+        }
+        join_replacement(rt, parts, results.len() * 2 + 1)
+    }).map_err(|_| rt.raise(objects::Exc::MemoryError, objects::ErrArg::Empty))?
+}
+
 /// `subject.replace(re, replacement)` / `replaceAll`.
 ///
 /// # Errors
@@ -1419,6 +1481,11 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
             } else {
                 builtin_exec(rt, re, &program, flags, units)?.into_iter().collect()
             };
+            if flags.global && functional
+                && super::selfhosted::direct_callback(rt, replacement, Value::UNDEFINED, results.len())
+            {
+                return replace_match_callbacks(rt, &program, units, &results, subject, replacement);
+            }
             let callback = functional.then(|| super::callback::Callback::new(replacement, Value::UNDEFINED));
             let mut out = Vec::with_capacity(units.len());
             let mut next = 0;

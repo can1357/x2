@@ -234,7 +234,7 @@ fn install_constructors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
 // Global functions.
 // ---------------------------------------------------------------------------------------
 
-static GLOBAL_FUNCTIONS: &[MethodDef] = &[
+pub(super) static GLOBAL_FUNCTIONS: &[MethodDef] = &[
     function("parseInt", parse_int).with_js_length(2),
     function("parseFloat", parse_float).with_js_length(1),
     predicates::is_nan::JS.as_intrinsic(Intrinsic::IsNan),
@@ -314,7 +314,7 @@ pub fn parse_float_text(text: &str) -> f64 {
 }
 
 /// `parseFloat(string)`.
-fn parse_float(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn parse_float(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = to_text(rt, arg(args, 0))?;
     Ok(Value::from_f64(parse_float_text(&text)))
 }
@@ -1776,7 +1776,9 @@ static NUMBER_STATICS: &[MethodDef] = &[
     constructor(number_construct),
     MethodDef::method("__init__", NativeFn::Positional { min: 0, max: NativeFn::VARARGS, f: wrapper_init }),
     static_fn("isNaN", number_is_nan),
-    static_fn("isFinite", number_is_finite),
+    // The trace lowering applies only to guarded number arguments; all other
+    // inputs retain this non-coercive static's own native semantics.
+    static_fn("isFinite", number_is_finite).as_intrinsic(Intrinsic::IsFinite),
     static_fn("isInteger", number_is_integer).as_intrinsic(Intrinsic::NumberIsInteger),
     static_fn("isSafeInteger", number_is_safe_integer).as_intrinsic(Intrinsic::NumberIsSafeInteger),
 ];
@@ -2299,7 +2301,10 @@ fn with_stack_snapshot(
         let pc = int_value(!i64::from(frame.yield_pc()));
         Some([frame.func().code().value(&vm.rt), pc])
     });
-    let mut pairs = inline.chunks_exact(2).map(|pair| [pair[0], pair[1]]).chain(physical).chain(callers).take(limit);
+    let mut pairs = inline.chunks_exact(2).map(|pair| [pair[0], pair[1]]).chain(physical).chain(callers)
+        .filter(|pair| Gc::<crate::code::Code>::downcast(pair[0]).is_none_or(|code|
+            !code.jit_policy().contains(crate::code::JitPolicy::NATIVE_BUILTIN)))
+        .take(limit);
     let mut slots = [Value::NONE; 20];
     let mut used = 0;
     for pair in pairs.by_ref().take(slots.len() / 2) {

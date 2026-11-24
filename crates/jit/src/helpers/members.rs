@@ -35,15 +35,38 @@ super::js_helpers!(members;
     /// The `for … in` key iterator of a source whose enumeration starts without user code
     /// (`js_runtime::for_in_iterator`), or `MISSING` before any effect.
     JS_FOR_IN => ("js_for_in", for_in, &[TH, VL], IrType::VAL, ALLOC_RAISE.with(Effects::LOAD)),
+    /// Finds a primitive switch key in its immutable case table, or -1.
+    JS_SWITCH => ("js_switch", switch_key, &[VL, VL], IrType::VAL, Effects::PURE),
+    /// Checked private field/method read or brand test; MISSING for an accessor/error.
+    JS_PRIVATE_READ => ("js_private_read", private_read, &[ArgKind::I64, VL, VL], IrType::VAL, Effects::LOAD),
+    /// One current enumerable key on a callback-free ordinary dictionary layer.
+    JS_FOR_IN_KEY => ("js_for_in_key", for_in_key, &[TH, VL], IrType::VAL, Effects::STORE.with(Effects::STORE_ITER)),
     /// Completes a final-layer exhausted for-in step, else declines without advancing.
     JS_FOR_IN_END => ("js_for_in_end", for_in_end, &[TH, VL], IrType::I64, Effects::STORE),
 );
 
 /// # Safety
 /// `th` is the live trace thread.
+unsafe extern "C" fn for_in_key(th: *mut Thread, state: Value) -> u64 {
+    // SAFETY: caller contract.
+    js_runtime::next_for_in_key(unsafe { objects::Rt::from_thread_ref(th) }, state)
+        .unwrap_or(Value::MISSING).to_bits()
+}
+
+/// # Safety
+/// `th` is the live trace thread.
 unsafe extern "C" fn for_in_end(th: *mut Thread, state: Value) -> i64 {
     // SAFETY: caller contract.
     i64::from(js_runtime::finish_for_in(unsafe { objects::Rt::from_thread_ref(th) }, state))
+}
+
+extern "C" fn switch_key(value: Value, table: Value) -> u64 {
+    let keys = Gc::<objects::tuple::Tuple>::exact(table).expect("guarded switch table");
+    js_runtime::switch_lookup(value, keys).to_bits()
+}
+
+extern "C" fn private_read(op: i64, object: Value, brand: Value) -> u64 {
+    js_runtime::private_read(op, object, brand).unwrap_or(Value::MISSING).to_bits()
 }
 
 extern "C" fn index(key: Value) -> i64 {

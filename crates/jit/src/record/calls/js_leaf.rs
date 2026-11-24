@@ -50,6 +50,7 @@ pub(super) fn record(
     {
         return Ok(false);
     }
+    if leaf == JsLeaf::ReflectGet && args.len() != 2 { return Ok(false); }
     if leaf == JsLeaf::StringLocaleCompare && args.len() != 1 {
         // Locales and options change collation and may have observable getters.
         return Ok(false);
@@ -85,7 +86,10 @@ pub(super) fn record(
         NativeEntry::Bound { def, .. } | NativeEntry::Unbound { def, .. } => def,
     };
     guard_target(rec, callee_slot, callee, def)?;
-    let result = if let Some(result) = inline_math(rec, leaf, args.clone())? {
+    let result = if leaf == JsLeaf::ReflectGet {
+        let Some(result) = crate::record::js::reflect_get(rec, args.start, args.start + 1)? else { return Ok(false); };
+        result
+    } else if let Some(result) = inline_math(rec, leaf, args.clone())? {
         result
     } else if let Some(result) = inline_receiver(rec, leaf, recv_slot, receiver, args.clone())? {
         result

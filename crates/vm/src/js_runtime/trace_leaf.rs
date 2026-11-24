@@ -65,6 +65,12 @@ pub enum JsLeaf {
     StringMatch,
     RegExpTest,
     StringLocaleCompare,
+    StringTrim,
+    StringIncludes,
+    StringLastIndexOf,
+    ArrayIncludes,
+    ReflectGet,
+    ParseFloat,
 }
 
 impl JsLeaf {
@@ -93,6 +99,10 @@ impl JsLeaf {
                 "fround" => Fround,
                 _ => return None,
             }
+        } else if in_table(globals::GLOBAL_FUNCTIONS) && def.name == "parseFloat" {
+            ParseFloat
+        } else if in_table(super::proxy::REFLECT_FUNCTIONS) && def.name == "get" {
+            ReflectGet
         } else if in_table(super::runtime_native::RUNTIME_FUNCTIONS) && def.name == "deepEquals" {
             DeepEquals
         } else if in_table(globals::OBJECT_STATICS) {
@@ -108,6 +118,7 @@ impl JsLeaf {
                 "join" => ArrayJoin,
                 "slice" => ArraySlice,
                 "indexOf" => ArrayIndexOf,
+                "includes" => ArrayIncludes,
                 _ => return None,
             }
         } else if in_table(protos::STRING_METHODS) {
@@ -124,6 +135,9 @@ impl JsLeaf {
                 "indexOf" => StringIndexOf,
                 "match" => StringMatch,
                 "localeCompare" => StringLocaleCompare,
+                "trim" => StringTrim,
+                "includes" => StringIncludes,
+                "lastIndexOf" => StringLastIndexOf,
                 "slice" => StringSlice,
                 _ => return None,
             }
@@ -185,7 +199,8 @@ impl JsLeaf {
         matches!(self, ArrayPush | ArrayPop | ArrayJoin | ArraySlice | ArrayIndexOf
             | StringCharCodeAt | StringCodePointAt | StringIndexOf | StringSlice
             | StringSplit | StringUpper | StringLower | StringPadStart | StringPadEnd | ObjectHasOwnProperty
-            | StringCharAt | StringAt | StringMatch | StringLocaleCompare)
+            | StringCharAt | StringAt | StringMatch | StringLocaleCompare | StringTrim
+            | StringIncludes | StringLastIndexOf | ArrayIncludes)
     }
 
     /// Whether the operation uses an exact Map or Set receiver's storage.
@@ -213,10 +228,10 @@ impl JsLeaf {
         match self {
             Min | Max | ArrayPush => None,
             DeepEquals => Some(3),
-            ArrayPop | StringUpper | StringLower | MapKeys | MapValues | MapEntries | MapSize
+            ArrayPop | StringUpper | StringLower | StringTrim | MapKeys | MapValues | MapEntries | MapSize
             | SetKeys | SetEntries | SetSize | IteratorNext => Some(0),
-            Imul | ArraySlice | ArrayIndexOf | StringIndexOf | StringSlice | ObjectHasOwn
-            | StringSplit | StringPadStart | StringPadEnd | MapSet => Some(2),
+            Imul | ArraySlice | ArrayIndexOf | StringIndexOf | StringLastIndexOf | StringIncludes | StringSlice | ObjectHasOwn
+            | StringSplit | StringPadStart | StringPadEnd | ArrayIncludes | ReflectGet | MapSet => Some(2),
             _ => Some(1),
         }
     }
@@ -231,6 +246,9 @@ impl JsLeaf {
             ArrayPop => dense_list(receiver).is_some(),
             ArraySlice => dense_list(receiver).is_some() && plain(a0) && plain(a1),
             ArrayIndexOf => dense_list(receiver).is_some() && plain(a1),
+            ArrayIncludes => dense_list(receiver).is_some() && (a1.is_int() || a1.is_undefined()),
+            ReflectGet => a0.is_dict() && a1.is_str() && super::own_data(rt, a0, a1).is_some(),
+            ParseFloat => a0.is_str(),
             ArrayJoin => plain(a0) && dense_list(receiver).is_some_and(|items| {
                 (0..list::len(items)).all(|i| plain(list::item_at(items, i).expect("in bounds")))
             }),
@@ -238,7 +256,9 @@ impl JsLeaf {
             StringMatch => receiver.is_str() && super::regexp::trace_readable(rt, a0, true),
             RegExpTest => a0.is_str() && super::regexp::trace_readable(rt, receiver, false),
             StringLocaleCompare => receiver.is_str() && a0.is_str() && super::intl::default_collator_ready(rt),
-            StringUpper | StringLower => receiver.is_str(),
+            StringUpper | StringLower | StringTrim => receiver.is_str(),
+            StringIncludes | StringLastIndexOf => receiver.is_str() && a0.is_str()
+                && (a1.is_undefined() || a1.is_int() || a1.is_float()),
             StringPadStart | StringPadEnd => receiver.is_str() && plain(a0) && plain(a1),
             StringCharCodeAt | StringCodePointAt | StringCharAt | StringAt => receiver.is_str() && plain(a0),
             StringIndexOf | StringSlice => receiver.is_str() && plain(a0) && plain(a1),
@@ -306,6 +326,9 @@ impl JsLeaf {
             ArrayJoin => protos::array_join(rt, Value::NONE, &method),
             ArraySlice => protos::array_slice(rt, Value::NONE, &method),
             ArrayIndexOf => protos::array_index_of(rt, Value::NONE, &method),
+            ArrayIncludes => protos::array_includes(rt, Value::NONE, &method),
+            ReflectGet => Ok(super::own_data(rt, a0, a1).unwrap_or(Value::UNBOUND)),
+            ParseFloat => globals::parse_float(rt, Value::NONE, &args),
             StringSplit => protos::string_split(rt, Value::NONE, &method),
             StringUpper => protos::string_upper(rt, Value::NONE, &method),
             StringLower => protos::string_lower(rt, Value::NONE, &method),
@@ -317,6 +340,9 @@ impl JsLeaf {
             StringAt => protos::string_at(rt, Value::NONE, &method),
             StringIndexOf => protos::string_index_of(rt, Value::NONE, &method),
             StringSlice => protos::string_slice(rt, Value::NONE, &method),
+            StringTrim => protos::string_trim(rt, Value::NONE, &method),
+            StringIncludes => protos::string_includes(rt, Value::NONE, &method),
+            StringLastIndexOf => protos::string_last_index_of(rt, Value::NONE, &method),
             StringMatch => super::regexp::regexp_match(rt, a0, receiver),
             RegExpTest => super::regexp::regexp_test(rt, receiver, &[a0]),
             StringLocaleCompare => super::intl::locale_compare(rt, receiver, a0, Value::UNDEFINED, Value::UNDEFINED),

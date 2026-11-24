@@ -468,7 +468,9 @@ fn switch_rank(key: Value) -> Option<u8> {
     else { None }
 }
 
-fn switch_lookup(value: Value, keys: Gc<Tuple>) -> Value {
+/// Match the compiler's sorted table of primitive switch cases, with the same
+/// numeric and string ordering as the ordinary Switch control instruction.
+pub fn switch_lookup(value: Value, keys: Gc<Tuple>) -> Value {
     let miss = || int_value(-1);
     let Some(rank) = switch_rank(value) else { return miss() };
     let keys = tuple::as_slice(&keys);
@@ -1212,6 +1214,41 @@ fn enum_next_fast(rt: &mut Rt, state: Value) -> Option<PyResult<Value>> {
         }
     };
     step(rt).transpose()
+}
+
+/// A single enumerable string on the iterator's current plain dictionary layer.
+fn for_in_key(rt: &Rt, state: Value) -> Option<(Value, usize)> {
+    if !state.is_obj() || super::type_rt(rt, &ENUM_TYPE) != Some(rt.type_of(state))
+        || instance::field(rt, state, ENUM_HAS_PROTO).as_bool()
+        || !instance::field(rt, state, ENUM_SEEN).is_none()
+    {
+        return None;
+    }
+    let source = Gc::<Dict>::exact(instance::field(rt, state, ENUM_SOURCE))?;
+    if instance::field(rt, state, ENUM_STORAGE) != source.value(rt) { return None; }
+    let keys = instance::field(rt, state, ENUM_KEYS);
+    let mut index = instance::field(rt, state, ENUM_INDEX).as_int() as usize;
+    let (candidate, own) = if let Some(owner) = dict::frozen_storage(keys) {
+        (dict::next_item(owner, &mut index)?.0, dict::inline_key_owner(source) == Some(keys))
+    } else {
+        let candidate = tuple::item_at(Gc::<Tuple>::exact(keys)?, index)?;
+        index += 1;
+        (candidate, false)
+    };
+    // A deleted candidate or ambiguous key comparison leaves the cursor for the
+    // full step. On a positive match we still yield the original snapshotted key.
+    (candidate.is_str() && (own || dict::lookup_fast(rt, source, candidate)?.is_some()))
+        .then_some((candidate, index))
+}
+
+/// Read-only eligibility check for a non-callback step of a plain for-in cursor.
+pub fn for_in_key_available(rt: &Rt, state: Value) -> bool { for_in_key(rt, state).is_some() }
+
+/// Advances exactly one current dictionary key; every refusal leaves the state intact.
+pub fn next_for_in_key(rt: &Rt, state: Value) -> Option<Value> {
+    let (value, next) = for_in_key(rt, state)?;
+    instance::set_field(rt, state, ENUM_INDEX, int_value(next as i64));
+    Some(value)
 }
 
 /// Cursor the ordinary final-layer step stores when it exhausts this `for … in`

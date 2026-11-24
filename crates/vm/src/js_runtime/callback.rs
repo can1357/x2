@@ -104,6 +104,12 @@ impl Callback {
         Self { binop: Binop::of(value), ..Self::new(value, this) }
     }
 
+    /// A native loop can evaluate this whole callback without entering a guest
+    /// frame. Keep those loops on their native fast path.
+    pub(super) const fn has_binary_fast_path(&self) -> bool {
+        self.binop.is_some()
+    }
+
     /// `callback(...args)`.
     ///
     /// # Errors

@@ -106,6 +106,7 @@ pub(in crate::record) fn record(
             };
             Plan::CloseIterator(keys)
         }
+        (JsControlOp::Switch, Some(table), _) if rec.value(table).is_kind(abi::Kind::Tuple) => Plan::Switch(table),
         (JsControlOp::Enum, None, _) if js_runtime::plain_for_in_source(rt, observed) => Plan::ForIn,
         (JsControlOp::ArraySpread, Some(source), _)
             if items.is_some() && plain_list(rt, Gc::<List>::exact(rec.value(source))) =>
@@ -144,6 +145,11 @@ pub(in crate::record) fn record(
                 rec.guard(if fast.is_some() { IrOp::GE } else { IrOp::LT }, len, count)?;
             }
             if fast.is_some() { list } else { new_iterator(rec, list)? }
+        }
+        Plan::Switch(slot) => {
+            let value = access::value_ref(rec, object)?;
+            let keys = rec.get(slot)?;
+            helpers::call(rec, helpers::members::JS_SWITCH, &[value, keys])?
         }
         Plan::Intact => {
             array_proto_keys(rec, true)?;
@@ -230,6 +236,8 @@ pub(in crate::record) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult
 /// What [`record`] emits.
 #[derive(Clone, Copy)]
 enum Plan {
+    /// A primitive switch and the slot holding the compiler's immutable case table.
+    Switch(usize),
     /// `BindStart`/`LoopIter` of a list: the list itself for a pattern of the count it holds
     /// (`Some`), else a new array iterator.
     Start(Option<usize>),

@@ -225,6 +225,14 @@ pub(super) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         if super::js::control::iter_next(rec, insn)? || js_collection_next(rec, insn)? {
             return Ok(());
         }
+        if js_runtime::for_in_key_available(rt, iterator) {
+            let it = value_ref(rec, insn.b)?;
+            let key = helpers::call(rec, helpers::members::JS_FOR_IN_KEY, &[it])?;
+            let missing = kval(rec, Value::MISSING)?;
+            rec.guard(IrOp::NE, key, missing)?;
+            rec.set(insn.a, key);
+            return Ok(());
+        }
         if js_runtime::for_in_end(rt, iterator).is_some() {
             let it = value_ref(rec, insn.b)?;
             let end = helpers::call(rec, helpers::members::JS_FOR_IN_END, &[it])?;

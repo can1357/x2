@@ -1688,6 +1688,17 @@ fn named_property(
     }
 }
 
+/// `Reflect.get(object, key)` with a present own data property. In particular,
+/// raw slots never bypass an accessor or a proxy trap.
+pub(super) fn reflect_get(rec: &mut Recorder, object_slot: usize, key_slot: usize) -> RecResult<Option<IrRef>> {
+    let name = rec.value(key_slot);
+    let Some(text) = Gc::<Str>::exact(name) else { return Ok(None); };
+    if !rec.value(object_slot).is_dict() || js_runtime::own_data(access::runtime(rec), rec.value(object_slot), name).is_none() {
+        return Ok(None);
+    }
+    named_property(rec, object_slot, Operand::reg(key_slot), text)
+}
+
 /// A present constant string on a projected receiver with descriptor metadata:
 /// all descriptors affect symbols alone. The named slot's guard pins that fact.
 fn projected_own_slot(rec: &Recorder, object: Value, key: Operand) -> Option<Gc<Dict>> {
@@ -2291,10 +2302,11 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return Ok(());
     }
     let key = Operand::name(name);
-    let result = if let Some(map) = Gc::<Dict>::exact(object)
+    let result = if object.is_dict()
         && let Some(observed) = js_runtime::own_data(access::runtime(rec), object, name)
         && Gc::<Function>::exact(observed).is_some()
-        && (map.shape.strings() != 0 || js_runtime::learn_plain_table(access::runtime(rec), map))
+        // Other properties on this receiver may be accessors. Only this name's
+        // descriptor matters; named_property checks the live data slot on a hit.
         && let Some(value) = named_property(rec, insn.b, key, text)?
     {
         Some(Some((observed, value)))

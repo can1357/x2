@@ -134,7 +134,7 @@ static DATE_METHODS: &[MethodDef] = &[
         f: date_new,
     }),
     method("__init__", date_init),
-    static_fn("now", date_now),
+    static_fn("now", date_now).with_sig(&NOW_SIG),
     static_fn("parse", date_parse),
     static_fn("UTC", date_utc),
     method("valueOf", get_time),
@@ -380,9 +380,20 @@ fn date_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
+// A clock read must neither be commoned nor hoisted. Use the ordered call
+// effect even though it does not mutate the guest heap.
+static NOW_SIG: objects::NativeSig = objects::NativeSig {
+    entry: now_entry as *const (), thread: false, args: &[], ret: objects::SigRet::Value,
+    effects: objects::SigEffects::WRITES,
+};
+
+extern "C" fn now_entry() -> Value {
+    number_value(now())
+}
+
 /// `Date.now()`.
 fn date_now(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
-    Ok(number_value(now()))
+    Ok(now_entry())
 }
 
 /// `Date.parse(string)`.

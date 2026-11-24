@@ -1569,6 +1569,21 @@ interpreter activation. Only coroutine instructions in the trace's own frame abo
 live sets, BASE, slot-map base and previous instruction. `th.depth` must equal the loop
 frame's plus the inline depth.
 
+**Callback-taking builtins.** A large traversal with a direct JS callback can enter a
+private, self-hosted loop instead of calling a new VM driver for every element. Its native
+builtin still owns validation, iterator/species selection, and setup/writeback. Array
+iteration and comparator sort, live Map/Set `forEach`, and repeated functional replacements
+use separate kernels. The selector keeps short, observed, exotic and explicit-`thisArg`
+calls on the native path. The callback factory, caller, and prototype methods are not
+special-cased by name in the recorder.
+
+The loop's index or live cursor, current item, output and callback are ordinary frame
+values. The recorder inlines an eligible callback into that loop; a guard inside the
+callback restores both frames, not the original builtin call. A replacement's result
+is coerced before the next invocation. Private kernels are loaded separately from
+user-importable library modules, never consult a user-overridden callback `.call`,
+and do not contribute frames to `Error.stackTraceLimit`.
+
 **Call shapes** (`calls.rs`). How each call becomes a frame or a call:
 
 | Callee | Window, values | IR |

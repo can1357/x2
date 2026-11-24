@@ -66,6 +66,22 @@ pub(super) static PRIVATE: MethodDef = MethodDef::method(
     NativeFn::Positional { min: 2, max: 4, f: dispatch },
 );
 
+/// Checked trace leaf for a private data/method read or brand check. An absent
+/// field, accessor or non-object receiver declines before raising or calling JS.
+pub fn trace_read(op: i64, obj: Value, token: Value) -> Option<Value> {
+    let op = JsPrivateOp::from_i64(op)?;
+    if !matches!(op, JsPrivateOp::Get | JsPrivateOp::Has) || !is_js_object(obj) { return None; }
+    let brand = native::get::<Brand>(&token)?;
+    let current = weak_collections::trusted_get(brand.entries, obj);
+    if matches!(op, JsPrivateOp::Has) { return Some(Value::from_bool(current.is_some())); }
+    let raw = current?;
+    match native::get::<Descriptor>(&raw) {
+        Some(Descriptor::Method(method)) => Some(*method),
+        Some(Descriptor::Accessor { .. }) => None,
+        None => Some(raw),
+    }
+}
+
 fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let Some(op) = args[0].is_int().then(|| JsPrivateOp::from_i64(args[0].as_int())).flatten() else {
         return Err(rt.raise(Exc::SystemError, "invalid private operation"));
