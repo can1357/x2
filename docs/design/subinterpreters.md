@@ -328,8 +328,8 @@ shared between x2 heaps anyway); its permissive flags (`allow_fork`, `allow_exec
 `node:worker_threads` (ADR 0194) builds on this unchanged: a `Worker` is an isolated
 subinterpreter its parent's thread creates, enters with `_interpreters.exec` (running
 `_x2.run_js_worker`) and destroys. What crosses between the heaps is interpreter-neutral Rust
-data on an `internal:worker` channel (serialized bytes, `Arc` stores of `SharedArrayBuffer`s,
-transferred buffer storage), not `XiData`; `terminate()` uses the target thread's stop request
+data on an `internal:worker` channel (a plain-data graph, or serialized bytes with shared buffer
+stores and transferred storage or endpoints), not `XiData`; `terminate()` uses the target thread's stop request
 (`VmThread::set_stop_request`).
 
 ## 9. Batches

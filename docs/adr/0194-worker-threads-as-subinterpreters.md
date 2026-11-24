@@ -26,12 +26,15 @@ and `Atomics` that hold across threads (they assumed one agent per process).
    worker's side: options, `parentPort`, the error report) and runs the file through the same
    path as `x2 FILE` (`program::run_ts_main`). The parent's thread waits in `exec` with the
    parent's GIL released, so workers run in parallel with their parent and each other.
-2. **Messages are `internal:serialize` bytes on a channel with one queue and one pipe per
-   direction** (`js_runtime/worker.rs`, `internal:worker`). A sender queues the message
-   (bytes, the stores of the `SharedArrayBuffer`s it reaches, the storage of the transferred
-   `ArrayBuffer`s, and any transferred MessagePort endpoints) and signals the pipe; the
-   receiver's reactor watches the read end,
-   so the message wakes the receiving loop wherever it waits, and arrives as a macrotask with a
+2. **Each channel has one message queue and one pipe per direction**
+   (`js_runtime/worker.rs`, `internal:worker`). Without a transfer list, plain data (primitive
+   leaves, dense arrays and ordinary string-keyed data properties) can travel as a flat native
+   graph. Capturing it runs no getters or JS, and retains no pointers into the sending heap.
+   The receiver allocates fresh shells before connecting their fields to preserve cycles and
+   aliases. Other values and transfer lists use `internal:serialize` bytes alongside the stores
+   of the `SharedArrayBuffer`s they reach, the storage of transferred `ArrayBuffer`s, and any
+   transferred MessagePort endpoints. Both forms use the same queue and signal the same pipe;
+   the receiver's reactor watches the read end. Each message arrives as a macrotask with a
    microtask checkpoint after it. The parent's watch is referenced until the worker's exit
    message (queued by the parent's thread once the subinterpreter is destroyed, after every
    message the worker sent); the worker's while `parentPort` has `message` listeners.

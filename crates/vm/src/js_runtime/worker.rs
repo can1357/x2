@@ -6,8 +6,8 @@
 //! script calls `_x2.run_js_worker(id)`, which lands in [`run_worker`].
 //!
 //! Parent and worker talk through a [`Channel`]: per direction, a queue of interpreter-neutral
-//! [`Message`]s (structured-clone bytes written by `internal:serialize`, the stores of the
-//! `SharedArrayBuffer`s they share and the storage of the `ArrayBuffer`s they transfer) and a
+//! [`Message`]s (direct snapshots of ordinary data, or `internal:serialize` bytes with the
+//! stores of shared buffers and the storage and endpoints of transferred buffers and ports) and a
 //! non-blocking pipe whose read end the receiving JS host watches with its reactor (ADR 0185):
 //! a sender queues the message, then writes one byte, which wakes the receiver's loop wherever
 //! it waits. A referenced watch keeps the receiving loop alive (the parent's until the worker's
@@ -23,6 +23,8 @@
 //!
 //! `terminate` raises the worker's stop request (`VmThread::set_stop_request`): its next poll
 //! raises `SystemExit(1)`, also out of a parked loop or an `Atomics.wait`.
+
+mod data;
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -60,19 +62,18 @@ static WORKER_MODULE: StateKey = StateKey::new("js.internal_worker");
 static WORKER_CHANNEL: StateKey = StateKey::new("js.worker_channel");
 
 /// A message between interpreters: nothing in it refers to a heap.
-struct Message {
-    kind: i64,
+enum Message {
+    Packed(i64, Packed),
+    Data(data::Data),
+    Control(i64, i32),
+}
+
+#[derive(Default)]
+struct Packed {
     bytes: Vec<u8>,
     shared: Vec<Arc<SharedStore>>,
     moved: Vec<MovedBuffer>,
     ports: Vec<Port>,
-    code: i32,
-}
-
-impl Message {
-    fn control(kind: i64, code: i32) -> Self {
-        Self { kind, code, bytes: Vec::new(), shared: Vec::new(), moved: Vec::new(), ports: Vec::new() }
-    }
 }
 
 #[derive(Default)]
@@ -139,7 +140,7 @@ impl Side {
     /// user message; starting it again re-arms the pipe. A close at the head is always ready.
     fn pop(&self, receive_messages: bool) -> Option<Message> {
         let mut inbox = self.inbox();
-        let ready = receive_messages || inbox.messages.front().is_some_and(|m| m.kind == CLOSE);
+        let ready = receive_messages || matches!(inbox.messages.front(), Some(Message::Control(CLOSE, _)));
         let result = if ready { inbox.messages.pop_front() } else { None };
         if inbox.signaled && (!ready || inbox.messages.is_empty()) {
             let mut byte = 0u8;
@@ -194,7 +195,7 @@ impl Drop for Port {
         // Releasing a nested port can notify some other queue. Never drop one under a lock.
         drop(messages);
         if let Some(peer) = self.outgoing.upgrade() {
-            peer.push(Message::control(CLOSE, 0));
+            peer.push(Message::Control(CLOSE, 0));
         }
     }
 }
@@ -342,8 +343,8 @@ fn take_port(list: Gc<List>, index: usize) -> Port {
 }
 
 /// Build a message from the serialized bytes and the out-of-band buffers and ports.
-fn message(rt: &mut Rt, kind: i64, args: &[Value], source: Value) -> PyResult<Message> {
-    let mut msg = Message::control(kind, 0);
+fn packed(rt: &mut Rt, args: &[Value], source: Value) -> PyResult<Packed> {
+    let mut msg = Packed::default();
     let bytes = arg(args, 0);
     if !bytes.is_none() && !bytes.is_undefined() {
         msg.bytes = buffers::with_source(rt, bytes, |_, data| Ok(data.to_vec()))?;
@@ -407,8 +408,8 @@ fn open(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         let handle = Handle::new_value(rt, Some(parent))?;
         let out = list::from_slice(rt, &[int_value(id as i64), int_value(channel.thread_id), handle])?;
         roots.set(0, out);
-        let init = message(rt, 1, args.get(2..).unwrap_or_default(), Value::UNDEFINED)?;
-        worker.incoming.push(init);
+        let init = packed(rt, args.get(2..).unwrap_or_default(), Value::UNDEFINED)?;
+        worker.incoming.push(Message::Packed(1, init));
         *channel.worker.lock().unwrap_or_else(PoisonError::into_inner) = Some(worker);
         channels().insert(id, channel);
         Ok(roots[0])
@@ -504,29 +505,50 @@ fn close(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(Value::UNDEFINED)
 }
 
+/// With no transfer list, capture ordinary data without passing it through the public
+/// wire format. Return false *before any observable action* if full serialization is needed.
+fn try_post_data(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let value = arg(args, 0);
+    let h = handle(rt, &value)?;
+    let Some(data) = data::Data::capture(arg(args, 1)) else { return Ok(Value::FALSE) };
+    if let Some(target) = h.port.borrow().as_ref().and_then(|port| port.outgoing.upgrade()) {
+        target.push(Message::Data(data));
+    }
+    Ok(Value::TRUE)
+}
+
 /// Serialize even on a detached sender. Posting the destination to itself cannot deliver:
 /// drop the message rather than forming an ownership cycle with its own queue.
 fn post(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let source = arg(args, 0);
     let h = handle(rt, &source)?;
-    let msg = message(rt, MESSAGE, args.get(1..).unwrap_or_default(), source)?;
+    let msg = packed(rt, args.get(1..).unwrap_or_default(), source)?;
     let target = h.port.borrow().as_ref().and_then(|port| port.outgoing.upgrade());
     if let Some(target) = target && !msg.ports.iter().any(|port| Arc::ptr_eq(&port.incoming, &target)) {
-        target.push(msg);
+        target.push(Message::Packed(MESSAGE, msg));
     }
     Ok(Value::UNDEFINED)
 }
 
-/// One entry, `[kind, bytes, shared, transfer, code, portHandles]`, or undefined.
+/// `[MESSAGE, clonedData]`, a packed/control entry, or undefined. The data case
+/// constructs only the payload and envelope, not empty typed arrays and resource lists.
 fn receive(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = arg(args, 0);
     let h = handle(rt, &value)?;
     let msg = h.port.borrow().as_ref().and_then(|port| port.incoming.pop(arg(args, 1) == Value::TRUE));
-    let Some(msg) = msg else { return Ok(Value::UNDEFINED) };
+    let (kind, msg, code) = match msg {
+        None => return Ok(Value::UNDEFINED),
+        Some(Message::Data(data)) => return abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, data.restore(rt)?);
+            list::from_slice(rt, &[int_value(MESSAGE), roots[0]])
+        }),
+        Some(Message::Control(kind, code)) => (kind, Packed::default(), code),
+        Some(Message::Packed(kind, msg)) => (kind, msg, 0),
+    };
     abi::rooted(rt, 1, |rt, roots| {
         let entry = list::with_capacity(rt, 6)?;
         roots.set(0, entry.value(rt));
-        list::append(rt, entry, int_value(msg.kind))?;
+        list::append(rt, entry, int_value(kind))?;
         let bytes = buffers::uint8_from_vec(rt, msg.bytes)?;
         list::append(rt, entry, bytes)?;
         let shared = list::with_capacity(rt, msg.shared.len())?;
@@ -543,7 +565,7 @@ fn receive(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             let buffer = buffers::array_buffer_from_moved(rt, storage)?;
             list::append(rt, moved, buffer)?;
         }
-        list::append(rt, entry, int_value(i64::from(msg.code)))?;
+        list::append(rt, entry, int_value(i64::from(code)))?;
         let ports = list::with_capacity(rt, msg.ports.len())?;
         let list = ports.value(rt);
         list::append(rt, entry, list)?;
@@ -569,8 +591,11 @@ fn terminate(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn report(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let id = vm_of(rt).state(&WORKER_CHANNEL);
     let channel = channel_arg(rt, id)?;
-    let kind = if args.is_empty() { 2 } else { ERROR };
-    channel.parent.push(message(rt, kind, args, Value::UNDEFINED)?);
+    channel.parent.push(if args.is_empty() {
+        Message::Control(2, 0)
+    } else {
+        Message::Packed(ERROR, packed(rt, args, Value::UNDEFINED)?)
+    });
     Ok(Value::UNDEFINED)
 }
 
@@ -582,10 +607,10 @@ fn finish(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let channel = channels().remove(&id).ok_or_else(|| type_error(rt, "internal:worker: unknown worker"))?;
     let error = arg(args, 1);
     if !error.is_none() && !error.is_undefined() {
-        channel.parent.push(message(rt, ERROR, &[error], Value::UNDEFINED)?);
+        channel.parent.push(Message::Packed(ERROR, packed(rt, &[error], Value::UNDEFINED)?));
         channel.exit_code.store(1, Ordering::Release);
     }
-    channel.parent.push(Message::control(EXIT, channel.exit_code.load(Ordering::Acquire)));
+    channel.parent.push(Message::Control(EXIT, channel.exit_code.load(Ordering::Acquire)));
     Ok(Value::UNDEFINED)
 }
 
@@ -604,6 +629,7 @@ static FUNCTIONS: &[MethodDef] = &[
     function("unwatch", unwatch),
     function("close", close),
     function("report", report),
+    function("tryPostData", try_post_data),
     function("post", post),
     function("receive", receive),
     function("terminate", terminate),

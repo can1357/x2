@@ -55,6 +55,35 @@ async function main() {
 	});
 	console.log(echoed.join("\n"));
 
+	// Interleave a plain cyclic graph and a graph with an accessor. Neither a delayed
+	// read of the sender's objects nor a second getter call on serializer fallback is OK.
+	const leaf = { text: "\u00fc\u{10400}\ud800", n: -0, absent: undefined, nan: NaN };
+	const graph = { list: [leaf, leaf], ["__proto__"]: leaf };
+	graph.list.push(graph);
+	let getterCalls = 0;
+	const order = await run({ mode: "echo" }, {}, (worker, value, events) => {
+		if (value === undefined) {
+			worker.postMessage(graph);
+			leaf.text = "changed";
+			worker.postMessage({ nested: { get value() { return ++getterCalls; } } });
+			worker.postMessage("done");
+		} else if (value.echo.list) {
+			const copy = value.echo;
+			const item = copy.list[0];
+			if (copy === graph || copy.list[2] !== copy || copy.list[1] !== item || item === leaf ||
+				!Object.hasOwn(copy, "__proto__") || copy.__proto__ !== item || Object.getPrototypeOf(copy) !== Object.prototype ||
+				item.text !== "\u00fc\u{10400}\ud800" || !Object.is(item.n, -0) || !Number.isNaN(item.nan) ||
+				!Object.hasOwn(item, "absent") || item.absent !== undefined) throw new Error("worker clone graph");
+			events.push("graph");
+			queueMicrotask(() => events.push("microtask"));
+		} else {
+			events.push(`getter ${value.echo.nested.value}`);
+		}
+	});
+	if (getterCalls !== 1 || order.join("/") !== "online/graph/microtask/getter 1/exit 0") {
+		throw new Error(`worker message order: ${getterCalls} ${order}`);
+	}
+
 	const source = new ArrayBuffer(8);
 	new Uint8Array(source).set([1, 2, 3, 4, 5, 6, 7, 8]);
 	const moved = await run({ mode: "transfer" }, {}, (worker, value, events) => {

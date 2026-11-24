@@ -10,7 +10,8 @@
 // main program, `process.argv` `[execPath, file, ...argv]`), destroys it, and queues the exit
 // code for the parent.
 //
-// Messages are `internal:serialize` bytes: `SharedArrayBuffer`s travel by store, so both
+// Messages are native snapshots of plain data, or `internal:serialize` bytes with resources.
+// `SharedArrayBuffer`s travel by store, so both
 // sides see the same memory (and `Atomics.wait`/`notify` work across them); `ArrayBuffer`s in
 // the transfer list move without a copy and are detached at the sender. Each side's reactor
 // watches its end of the channel; messages arrive as macrotasks, a microtask checkpoint after
@@ -66,8 +67,8 @@ const enqueueClose = queueMicrotask;
 /** `internal:spawn` watch event: readable. */
 const READABLE = 1;
 
-/** A received message: kind, bytes, shared buffers, moved buffers, exit code, native port handles. */
-type Entry = [number, Uint8Array, Dynamic[], Dynamic[], number, Dynamic[]];
+/** An already-cloned message or a wire entry: kind, bytes, shared/moved buffers, exit code, moved ports. */
+type Entry = [typeof MESSAGE, unknown] | [number, Uint8Array, Dynamic[], Dynamic[], number, Dynamic[]];
 type Packed = { bytes: Uint8Array; shared: Dynamic[]; transfer: ArrayBuffer[]; ports: MessagePort[]; handles: Dynamic[] };
 
 let endpointOf: (value: unknown) => Endpoint | undefined;
@@ -108,6 +109,7 @@ function pack(value: unknown, transferList: Dynamic, source?: MessagePort): Pack
 
 /** The value an entry carries. */
 function unpack(entry: Entry): unknown {
+	if (entry.length === 2) return entry[1];
 	const ports: MessagePort[] = [];
 	for (const handle of entry[5]) ports.push(new MessagePort(portToken, handle));
 	return deserialize(entry[1], { shared: entry[2], transfer: entry[3], ports });
@@ -153,6 +155,7 @@ class Endpoint {
 	}
 
 	post(value: unknown, transferList: unknown, source?: MessagePort): void {
+		if (transferList == null && natives.tryPostData(this.handle, value)) return;
 		const m = pack(value, transferList, source);
 		natives.post(this.handle, m.bytes, m.shared, m.transfer, m.handles);
 		detached(m.ports);
