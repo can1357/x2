@@ -529,9 +529,7 @@ impl<'a> Lexer<'a> {
             self.pos = '\u{feff}'.len_utf8();
         }
         if self.rest().starts_with("#!") {
-            while self.peek().is_some_and(|c| !is_line_terminator(c)) {
-                self.bump();
-            }
+            self.skip_line_comment();
         }
         loop {
             self.skip_trivia()?;
@@ -626,6 +624,51 @@ impl<'a> Lexer<'a> {
 
     // ── Trivia ──────────────────────────────────────────────────────────────
 
+    /// Leaves the terminating code point (including both bytes of CRLF) for trivia.
+    /// Scanning on a slice avoids rechecking the cursor and updating it twice per char.
+    fn skip_line_comment(&mut self) {
+        let rest = self.rest();
+        let mut chars = rest.chars();
+        let mut count = 0;
+        loop {
+            let left = chars.as_str().len();
+            if chars.next().is_none_or(is_line_terminator) {
+                self.pos += rest.len() - left;
+                self.col += count;
+                return;
+            }
+            count += 1;
+        }
+    }
+
+    /// Consumes the body of a block comment, not its `*/`. The last column counts
+    /// Unicode scalar values, while `pos` and pragma slices remain UTF-8 byte offsets.
+    fn skip_block_comment(&mut self, start: Mark) -> Result<(), CompileError> {
+        let rest = self.rest();
+        let mut chars = rest.chars();
+        let mut line = self.line;
+        let mut col = self.col;
+        while let Some(c) = chars.next() {
+            match c {
+                '*' if chars.as_str().starts_with('/') => {
+                    self.pos += rest.len() - chars.as_str().len() - 1;
+                    self.newline_before |= line != self.line;
+                    self.line = line;
+                    self.col = col;
+                    return Ok(());
+                }
+                '\r' if chars.as_str().starts_with('\n') => {}
+                '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
+                    line += 1;
+                    col = 1;
+                }
+                _ => col += 1,
+            }
+        }
+        self.pos = self.src.len();
+        Err(self.error("unterminated comment", start))
+    }
+
     fn skip_trivia(&mut self) -> Result<(), CompileError> {
         loop {
             match self.byte_at(0) {
@@ -649,31 +692,16 @@ impl<'a> Lexer<'a> {
                 b'/' if self.byte_at(1) == b'/' => {
                     self.bump_ascii(2);
                     let text_start = self.pos;
-                    while self.peek().is_some_and(|c| !is_line_terminator(c)) {
-                        self.bump();
-                    }
+                    self.skip_line_comment();
                     self.scan_pragmas(text_start, false);
                 }
                 b'/' if self.byte_at(1) == b'*' => {
                     let start = self.mark();
                     self.bump_ascii(2);
                     let text_start = self.pos;
-                    loop {
-                        match self.peek() {
-                            None => return Err(self.error("unterminated comment", start)),
-                            Some('*') if self.byte_at(1) == b'/' => {
-                                self.scan_pragmas(text_start, true);
-                                self.bump_ascii(2);
-                                break;
-                            }
-                            Some(c) => {
-                                if is_line_terminator(c) {
-                                    self.newline_before = true;
-                                }
-                                self.bump();
-                            }
-                        }
-                    }
+                    self.skip_block_comment(start)?;
+                    self.scan_pragmas(text_start, true);
+                    self.bump_ascii(2);
                 }
                 0x80..=0xff => {
                     let c = self.peek().expect("UTF-8 character at the cursor");
@@ -2032,6 +2060,18 @@ cont""#),
         assert_eq!(tokens[5].span, Span::new(16, 18, 2, 7));
         let err = lex_err("a\n  'open");
         assert_eq!((err.line, err.column), (2, 3));
+    }
+
+    #[test]
+    fn comments_preserve_unicode_columns_and_line_terminators() {
+        let arena = Bump::new();
+        let source = "/*é*/x//a\u{10400}\u{2028}/*x\r\ny\rz\u{2029}\u{10400}*/y//é\u{10400}";
+        let tokens = lex(source, &arena).unwrap();
+        assert_eq!(tokens[0].span, Span::new(6, 7, 1, 6));
+        assert_eq!(tokens[1].span.line, 5);
+        assert_eq!(tokens[1].span.col, 4);
+        assert!(tokens[1].has_newline_before);
+        assert_eq!(tokens[2].span.col, 9);
     }
 
     #[test]

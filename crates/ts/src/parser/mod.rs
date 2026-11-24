@@ -272,8 +272,10 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Matches a grammar terminal (a keyword or punctuation), not a token payload.
+    /// Contextual keywords instead use `at_ident`, which also compares the spelling.
     fn at(&self, kind: &TokenKind) -> bool {
-        self.peek() == kind
+        std::mem::discriminant(self.peek()) == std::mem::discriminant(kind)
     }
 
     fn eat(&mut self, kind: &TokenKind) -> bool {

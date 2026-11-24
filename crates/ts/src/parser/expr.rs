@@ -342,14 +342,14 @@ impl<'a> Parser<'a> {
         let is_async = self.at_ident("async") && !self.nth_newline(1) && {
             let next = self.peek_nth(1);
             matches!(next, TokenKind::LParen | TokenKind::Lt)
-                || (self.is_binding_ident(next) && self.peek_nth(2) == &TokenKind::Arrow
+                || (self.is_binding_ident(next) && matches!(self.peek_nth(2), TokenKind::Arrow)
                     && !self.nth_newline(2))
         };
         let prefix = usize::from(is_async);
         let head = self.peek_nth(prefix);
         // `x => …`
         if self.is_binding_ident(head)
-            && self.peek_nth(prefix + 1) == &TokenKind::Arrow
+            && matches!(self.peek_nth(prefix + 1), TokenKind::Arrow)
             && !self.nth_newline(prefix + 1)
         {
             self.advance_by(prefix);
