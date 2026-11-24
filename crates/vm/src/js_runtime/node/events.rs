@@ -19,16 +19,16 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::{Gc, PyResult, Rt};
 
-use super::{Key, add_number, call_method, delete, get, is_nullish, length, new_null_object, number_is, set, str_is, validate};
+use super::{Field, Key, add_number, call_method, delete, get, is_nullish, length, new_null_object, number_is, set, str_is, validate};
 use crate::binding::{Slot, This, native};
 use crate::js_runtime::ops_helpers::{instance_of, js_truthy};
 use crate::js_runtime::{JS_ERROR_TYPE, call_this, exact_property_dict, intl, is_callable, proxy, registered, state_rt, vm_of};
 use crate::registry::StateKey;
 use crate::state::VmThread;
 
-static EVENTS: Key = Key::name("_events");
-static EVENTS_COUNT: Key = Key::name("_eventsCount");
-static MAX_LISTENERS: Key = Key::name("_maxListeners");
+static EVENTS: Field = Field::new("_events");
+static EVENTS_COUNT: Field = Field::new("_eventsCount");
+static MAX_LISTENERS: Field = Field::new("_maxListeners");
 static CAPTURE: Key = Key::symbol("kCapture");
 static SHAPE_MODE: Key = Key::symbol("shapeMode");
 static ERROR_MONITOR: Key = Key::symbol("events.errorMonitor");
@@ -75,8 +75,7 @@ impl EventEmitter {
             let label = super::super::new_str(rt, "setMaxListeners")?;
             validate(rt, "validateNumber", &[n, label, Value::int(0).expect("small")])?;
         }
-        let key = MAX_LISTENERS.get(rt)?;
-        set(rt, this.value(), key, n)?;
+        MAX_LISTENERS.set(rt, this.value(), n)?;
         Ok(this)
     }
 
@@ -151,13 +150,11 @@ impl EventEmitter {
 
     /// The events with listeners (`Reflect.ownKeys(this._events)`).
     fn event_names(this: This, rt: &mut Rt) -> PyResult<Value> {
-        let count = EVENTS_COUNT.get(rt)?;
-        let count = get(rt, this.value(), count)?;
+        let count = EVENTS_COUNT.get(rt, this.value())?;
         if !greater_than_zero(count) {
             return list::from_slice(rt, &[]);
         }
-        let key = EVENTS.get(rt)?;
-        let events = get(rt, this.value(), key)?;
+        let events = EVENTS.get(rt, this.value())?;
         proxy::own_keys(rt, events).map(|keys| keys.value(rt))
     }
 
@@ -224,11 +221,11 @@ impl EventEmitter {
         }
         let key = CAPTURE.get(rt)?;
         define(rt, prototype, key, &Descriptor::full_data(Value::FALSE, true, false, false))?;
-        let key = EVENTS.get(rt)?;
+        let key = EVENTS.key(rt)?;
         data(rt, prototype, key, Value::UNDEFINED)?;
-        let key = EVENTS_COUNT.get(rt)?;
+        let key = EVENTS_COUNT.key(rt)?;
         data(rt, prototype, key, Value::int(0).expect("small"))?;
-        let key = MAX_LISTENERS.get(rt)?;
+        let key = MAX_LISTENERS.key(rt)?;
         data(rt, prototype, key, Value::UNDEFINED)
     }
 }
@@ -253,26 +250,23 @@ pub(super) fn export(vm: &mut VmThread, module: Value) -> PyResult<()> {
 
 /// Node's `EventEmitter.init(opts)` on `this`.
 fn init(rt: &mut Rt, this: Value, opts: Value) -> PyResult<()> {
-    let events_key = EVENTS.get(rt)?;
-    let events = get(rt, this, events_key)?;
+    let events = EVENTS.get(rt, this)?;
     let fresh = events.is_undefined() || {
         let prototype = proxy::get_prototype_of(rt, this)?;
-        events == get(rt, prototype, events_key)?
+        events == EVENTS.get(rt, prototype)?
     };
     let shape = SHAPE_MODE.get(rt)?;
     if fresh {
         let table = new_null_object(rt)?;
-        set(rt, this, events_key, table)?;
-        let count = EVENTS_COUNT.get(rt)?;
-        set(rt, this, count, Value::int(0).expect("small"))?;
+        EVENTS.set(rt, this, table)?;
+        EVENTS_COUNT.set(rt, this, Value::int(0).expect("small"))?;
         set(rt, this, shape, Value::FALSE)?;
     } else {
         set(rt, this, shape, Value::TRUE)?;
     }
-    let max_key = MAX_LISTENERS.get(rt)?;
-    let max = get(rt, this, max_key)?;
+    let max = MAX_LISTENERS.get(rt, this)?;
     if !js_truthy(max) {
-        set(rt, this, max_key, Value::UNDEFINED)?;
+        MAX_LISTENERS.set(rt, this, Value::UNDEFINED)?;
     }
     let capture_key = CAPTURE.get(rt)?;
     let requested = if is_nullish(opts) {
@@ -314,8 +308,7 @@ fn default_max(rt: &Rt) -> Value {
 
 /// Node's `_getMaxListeners`.
 fn max_listeners(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let key = MAX_LISTENERS.get(rt)?;
-    let max = get(rt, this, key)?;
+    let max = MAX_LISTENERS.get(rt, this)?;
     Ok(if max.is_undefined() { default_max(rt) } else { max })
 }
 
@@ -376,8 +369,7 @@ fn is_error_event(rt: &mut Rt, value: Value) -> PyResult<bool> {
 /// Node's `EventEmitter.prototype.emit`.
 pub(crate) fn emit(rt: &mut Rt, this: Value, event: Value, args: &[Value]) -> PyResult<bool> {
     let mut do_error = is_error_event(rt, event)?;
-    let key = EVENTS.get(rt)?;
-    let events = get(rt, this, key)?;
+    let events = EVENTS.get(rt, this)?;
     if !events.is_undefined() {
         if do_error {
             let monitor = ERROR_MONITOR.get(rt)?;
@@ -510,14 +502,12 @@ fn wrapped(rt: &mut Rt, listener: Value) -> PyResult<Value> {
 /// Node's `_addListener`.
 fn add_listener(rt: &mut Rt, target: Value, event: Value, listener: Value, prepend: bool) -> PyResult<()> {
     check_listener(rt, listener)?;
-    let events_key = EVENTS.get(rt)?;
-    let count_key = EVENTS_COUNT.get(rt)?;
-    let mut events = get(rt, target, events_key)?;
+    let mut events = EVENTS.get(rt, target)?;
     let mut existing = Value::UNDEFINED;
     if events.is_undefined() {
         events = new_null_object(rt)?;
-        set(rt, target, events_key, events)?;
-        set(rt, target, count_key, Value::int(0).expect("small"))?;
+        EVENTS.set(rt, target, events)?;
+        EVENTS_COUNT.set(rt, target, Value::int(0).expect("small"))?;
     } else {
         let new_listener = NEW_LISTENER.get(rt)?;
         if !event_get(rt, events, new_listener)?.is_undefined() {
@@ -525,15 +515,15 @@ fn add_listener(rt: &mut Rt, target: Value, event: Value, listener: Value, prepe
             let shown = if is_nullish(unwrapped) { listener } else { unwrapped };
             let emit = EMIT.get(rt)?;
             call_method(rt, target, emit, &[new_listener, event, shown])?;
-            events = get(rt, target, events_key)?;
+            events = EVENTS.get(rt, target)?;
         }
         existing = event_get(rt, events, event)?;
     }
     if existing.is_undefined() {
         event_set(rt, events, event, listener)?;
-        let count = get(rt, target, count_key)?;
+        let count = EVENTS_COUNT.get(rt, target)?;
         let count = add_number(rt, count, 1)?;
-        return set(rt, target, count_key, count);
+        return EVENTS_COUNT.set(rt, target, count);
     }
     if is_callable(rt, existing) {
         let pair = if prepend { [listener, existing] } else { [existing, listener] };
@@ -567,8 +557,7 @@ fn add_listener(rt: &mut Rt, target: Value, event: Value, listener: Value, prepe
 /// Node's `removeListener`.
 fn remove_listener(rt: &mut Rt, this: Value, event: Value, listener: Value) -> PyResult<()> {
     check_listener(rt, listener)?;
-    let events_key = EVENTS.get(rt)?;
-    let events = get(rt, this, events_key)?;
+    let events = EVENTS.get(rt, this)?;
     if events.is_undefined() {
         return Ok(());
     }
@@ -578,16 +567,15 @@ fn remove_listener(rt: &mut Rt, this: Value, event: Value, listener: Value) -> P
     }
     let remove_key = REMOVE_LISTENER.get(rt)?;
     if list_value == listener || wrapped(rt, list_value)? == listener {
-        let count_key = EVENTS_COUNT.get(rt)?;
-        let count = get(rt, this, count_key)?;
+        let count = EVENTS_COUNT.get(rt, this)?;
         let count = add_number(rt, count, -1)?;
-        set(rt, this, count_key, count)?;
+        EVENTS_COUNT.set(rt, this, count)?;
         let shape = SHAPE_MODE.get(rt)?;
         if js_truthy(get(rt, this, shape)?) {
             event_set(rt, events, event, Value::UNDEFINED)?;
         } else if number_is(count, 0) {
             let fresh = new_null_object(rt)?;
-            set(rt, this, events_key, fresh)?;
+            EVENTS.set(rt, this, fresh)?;
         } else {
             event_delete(rt, events, event)?;
         }
@@ -650,10 +638,8 @@ fn element(rt: &mut Rt, listeners: Value, index: usize) -> PyResult<Value> {
 
 /// Node's `removeAllListeners([type])`; `event` is `None` when called without arguments.
 fn remove_all_listeners(rt: &mut Rt, this: Value, event: Option<Value>) -> PyResult<()> {
-    let events_key = EVENTS.get(rt)?;
-    let count_key = EVENTS_COUNT.get(rt)?;
     let shape = SHAPE_MODE.get(rt)?;
-    let events = get(rt, this, events_key)?;
+    let events = EVENTS.get(rt, this)?;
     if events.is_undefined() {
         return Ok(());
     }
@@ -663,16 +649,16 @@ fn remove_all_listeners(rt: &mut Rt, this: Value, event: Option<Value>) -> PyRes
         match event {
             None => {
                 let fresh = new_null_object(rt)?;
-                set(rt, this, events_key, fresh)?;
-                set(rt, this, count_key, zero)?;
+                EVENTS.set(rt, this, fresh)?;
+                EVENTS_COUNT.set(rt, this, zero)?;
             }
             Some(event) if !event_get(rt, events, event)?.is_undefined() => {
-                let count = get(rt, this, count_key)?;
+                let count = EVENTS_COUNT.get(rt, this)?;
                 let count = add_number(rt, count, -1)?;
-                set(rt, this, count_key, count)?;
+                EVENTS_COUNT.set(rt, this, count)?;
                 if number_is(count, 0) {
                     let fresh = new_null_object(rt)?;
-                    set(rt, this, events_key, fresh)?;
+                    EVENTS.set(rt, this, fresh)?;
                 } else {
                     event_delete(rt, events, event)?;
                 }
@@ -694,8 +680,8 @@ fn remove_all_listeners(rt: &mut Rt, this: Value, event: Option<Value>) -> PyRes
         }
         remove_all_listeners(rt, this, Some(remove_key))?;
         let fresh = new_null_object(rt)?;
-        set(rt, this, events_key, fresh)?;
-        set(rt, this, count_key, zero)?;
+        EVENTS.set(rt, this, fresh)?;
+        EVENTS_COUNT.set(rt, this, zero)?;
         return set(rt, this, shape, Value::FALSE);
     };
     let listeners = event_get(rt, events, event)?;
@@ -716,8 +702,7 @@ fn remove_all_listeners(rt: &mut Rt, this: Value, event: Option<Value>) -> PyRes
 
 /// Node's `_listeners`.
 fn listeners(rt: &mut Rt, this: Value, event: Value, unwrap: bool) -> PyResult<Value> {
-    let key = EVENTS.get(rt)?;
-    let events = get(rt, this, key)?;
+    let events = EVENTS.get(rt, this)?;
     if events.is_undefined() {
         return list::from_slice(rt, &[]);
     }
@@ -749,8 +734,7 @@ fn listeners(rt: &mut Rt, this: Value, event: Value, unwrap: bool) -> PyResult<V
 
 /// Node's `listenerCount(type, listener)`.
 fn listener_count(rt: &mut Rt, this: Value, event: Value, listener: Value) -> PyResult<usize> {
-    let key = EVENTS.get(rt)?;
-    let events = get(rt, this, key)?;
+    let events = EVENTS.get(rt, this)?;
     if events.is_undefined() {
         return Ok(0);
     }
@@ -814,8 +798,11 @@ fn add_catch(rt: &mut Rt, this: Value, result: Value, event: Value, args: &[Valu
 /// The state of a `once` wrapper (Node's `_onceWrap` state object).
 #[native(module = "events", name = "onceWrapper")]
 struct OnceState {
-    target: Value,
-    event: Value,
+    /// The emitter, dropped once the wrapper fires so that a held wrapper (a cached
+    /// `rawListeners()` result) does not keep it alive.
+    target: Slot,
+    /// The event, dropped with the target.
+    event: Slot,
     listener: Slot,
     fired: Cell<bool>,
 }
@@ -830,10 +817,13 @@ impl OnceState {
         if self.fired.get() {
             return Ok(Value::UNDEFINED);
         }
+        let (target, event) = (self.target.get(), self.event.get());
         let remove = REMOVE_LISTENER.get(rt)?;
-        call_method(rt, self.target, remove, &[self.event, this.value()])?;
+        call_method(rt, target, remove, &[event, this.value()])?;
         self.fired.set(true);
-        call_this(rt, self.listener.get(), self.target, args)
+        self.target.set_immediate(Value::UNDEFINED);
+        self.event.set_immediate(Value::UNDEFINED);
+        call_this(rt, self.listener.get(), target, args)
     }
 
     /// The wrapped listener.
@@ -855,8 +845,8 @@ type OnceWrapper = OnceState;
 fn once_wrap(rt: &mut Rt, target: Value, event: Value, listener: Value) -> PyResult<Value> {
     let class = OnceState::JS.install(vm_of(rt))?;
     let state = OnceState {
-        target,
-        event,
+        target: Slot::new(target),
+        event: Slot::new(event),
         listener: Slot::new(listener),
         fired: Cell::new(false),
     };

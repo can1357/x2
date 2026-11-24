@@ -1403,29 +1403,40 @@ pub fn get_prop(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     get_ordinary_prop(rt, obj, key)
 }
 
-/// An unshadowed inline field below the JS exotic-object hooks. Defining an own
-/// descriptor materializes the instance dict and retires its inline values.
+/// An inline field below the JS exotic-object hooks that no descriptor of the class
+/// overrides; an inherited plain value (`EventEmitter.prototype._events = undefined`) is
+/// shadowed by the own field, as in JS. Defining an own descriptor materializes the
+/// instance dict and retires its inline values.
 fn inline_class_field(rt: &mut Rt, obj: Value, name: Gc<Str>) -> Option<Value> {
+    let (index, version) = inline_field_slot(rt, obj, name)?;
+    let value = instance::inline_value(obj, index)?;
+    if version != 0 {
+        let slot = NameSlot { name: name.value(rt).to_bits(), epoch: rt.heap().collection_count(), version, index };
+        super::vm_of(rt).interpreter().js_field.set(slot);
+    }
+    Some(value)
+}
+
+/// The inline slot that `obj[name]` reads, as [`inline_class_field`] finds it: its index,
+/// and the class version under which the index stays valid while the slot holds a value
+/// (0: not cacheable, a String wrapper's virtual indices depend on its contents).
+pub(super) fn inline_field_slot(rt: &mut Rt, obj: Value, name: Gc<Str>) -> Option<(u32, u32)> {
     let ty = Gc::<instance::Instance>::downcast(obj)?.ty();
     if !super::class_prototype::is_js_class(ty) {
         return None;
     }
     string::hash(rt, name);
     let index = attrs::key_index(ty, name)? as u32;
-    let value = instance::inline_value(obj, index)?;
+    instance::inline_value(obj, index)?;
     if !attribute::uses_generic_getattribute(rt, ty)
         || super::class_prototype::reparented(rt, ty)
-        || mro::lookup_cached(rt, ty, name).is_some()
+        || mro::lookup_cached(rt, ty, name).is_some_and(|found| objects::slots::is_descriptor(rt, found))
     {
         return None;
     }
     let version = ty.version.get();
-    // A String wrapper's virtual indices depend on its contents, not just its class.
-    if version != 0 && !super::is_js_instance(rt, obj, &globals::JS_STRING_CTOR) {
-        let slot = NameSlot { name: name.value(rt).to_bits(), epoch: rt.heap().collection_count(), version, index };
-        super::vm_of(rt).interpreter().js_field.set(slot);
-    }
-    Some(value)
+    let cacheable = version != 0 && !super::is_js_instance(rt, obj, &globals::JS_STRING_CTOR);
+    Some((index, if cacheable { version } else { 0 }))
 }
 
 /// Ordinary `[[Get]]` of a non-symbol key, below the typed-array hook (which falls back

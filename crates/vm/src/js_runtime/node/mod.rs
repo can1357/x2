@@ -15,6 +15,8 @@
 
 pub(crate) mod events;
 
+use core::cell::Cell;
+
 use abi::Value;
 use objects::{Gc, MethodDef, PyResult, Raised, Rt, dict, string::Str};
 
@@ -145,6 +147,151 @@ impl Key {
         };
         vm_of(rt).set_state(&self.state, key);
         Ok(key)
+    }
+}
+
+/// An own property a native reads and writes on many receivers (`_events`,
+/// `_readableState`), with an inline cache: the class version and inline index of the last
+/// class instance it was found in as an inline field. While the class keeps that version
+/// and the slot holds a value, the field is that slot (no prototype descriptor overrides
+/// it: [`ops_helpers::inline_field_slot`]); anything else takes the JS property protocol.
+///
+/// ```ignore
+/// static EVENTS: Field = Field::new("_events");
+/// let events = EVENTS.get(rt, this)?;
+/// EVENTS.set(rt, this, table)?;
+/// ```
+///
+/// [`ops_helpers::inline_field_slot`]: super::ops_helpers::inline_field_slot
+pub(crate) struct Field {
+    state: StateKey,
+    text: &'static str,
+}
+
+/// A [`Field`]'s interpreter state: its key and its cache.
+struct FieldCache {
+    key: Value,
+    version: Cell<u32>,
+    index: Cell<u32>,
+}
+
+// SAFETY: the key is the only edge, fixed at allocation; the cells hold scalars.
+unsafe impl objects::native::NativeObject for FieldCache {
+    fn trace(&self, tracer: &mut gc::Tracer) {
+        tracer.value(self.key);
+    }
+}
+
+static FIELD_CACHE_TYPE: crate::registry::TypeKey = crate::registry::TypeKey::new("js.node.FieldCache");
+
+impl Field {
+    /// The own property named `text`.
+    pub(crate) const fn new(text: &'static str) -> Self {
+        Self { state: StateKey::new(text), text }
+    }
+
+    /// This interpreter's cache object (a `FieldCache`), made on first use; the
+    /// interpreter state keeps it alive.
+    #[inline]
+    fn cache(&'static self, rt: &mut Rt) -> PyResult<Value> {
+        let held = state_rt(rt, &self.state);
+        if held.is_unbound() { self.make(rt) } else { Ok(held) }
+    }
+
+    /// The payload of a [`Self::cache`] object.
+    #[inline(always)]
+    fn payload(held: &Value) -> &FieldCache {
+        // SAFETY: only `make` stores under a field's key, and it stores a `FieldCache`.
+        unsafe { objects::native::get_unchecked::<FieldCache>(held) }
+    }
+
+    #[cold]
+    fn make(&'static self, rt: &mut Rt) -> PyResult<Value> {
+        let ty = match super::type_rt(rt, &FIELD_CACHE_TYPE) {
+            Some(ty) => ty,
+            None => {
+                let ty = objects::typeops::new_static_type(rt, &objects::typeops::StaticTypeSpec {
+                    name: "FieldCache",
+                    module: "js",
+                    doc: None,
+                    layout: objects::native::layout(0),
+                    flags: objects::TypeFlags::NONE,
+                    methods: &[],
+                }, &[])?;
+                vm_of(rt).register_type(&FIELD_CACHE_TYPE, ty);
+                ty
+            }
+        };
+        let key = super::name(rt, self.text)?;
+        let cache = FieldCache { key, version: Cell::new(0), index: Cell::new(0) };
+        let held = objects::native::alloc(rt, ty, cache)?;
+        vm_of(rt).set_state(&self.state, held);
+        Ok(held)
+    }
+
+    /// The interned name.
+    ///
+    /// # Errors
+    /// Allocation failures the first time.
+    #[inline]
+    pub(crate) fn key(&'static self, rt: &mut Rt) -> PyResult<Value> {
+        self.cache(rt).map(|held| Self::payload(&held).key)
+    }
+
+    /// The inline slot of `obj` the cache names, when it still applies.
+    #[inline(always)]
+    fn slot(cache: &FieldCache, obj: Value) -> Option<u32> {
+        let instance = Gc::<objects::instance::Instance>::downcast(obj)?;
+        let version = instance.ty().version.get();
+        (version != 0 && version == cache.version.get()).then(|| cache.index.get())
+    }
+
+    /// Records where `obj` holds the field, for the next receiver of its class.
+    fn learn(rt: &mut Rt, cache: &FieldCache, obj: Value) {
+        if let Some(name) = Gc::<Str>::exact(cache.key)
+            && let Some((index, version)) = super::ops_helpers::inline_field_slot(rt, obj, name)
+            && version != 0
+        {
+            cache.version.set(version);
+            cache.index.set(index);
+        }
+    }
+
+    /// `obj[name]`.
+    ///
+    /// # Errors
+    /// What the property read throws (getters, proxies, `undefined`/`null` receivers).
+    #[inline]
+    pub(crate) fn get(&'static self, rt: &mut Rt, obj: Value) -> PyResult<Value> {
+        let held = self.cache(rt)?;
+        let cache = Self::payload(&held);
+        if let Some(index) = Self::slot(cache, obj)
+            && let Some(value) = objects::instance::inline_value(obj, index)
+        {
+            return Ok(value);
+        }
+        let value = get_prop(rt, obj, cache.key)?;
+        Self::learn(rt, cache, obj);
+        Ok(value)
+    }
+
+    /// `obj[name] = value`.
+    ///
+    /// # Errors
+    /// What the assignment throws (setters, frozen objects, `undefined`/`null` receivers).
+    #[inline]
+    pub(crate) fn set(&'static self, rt: &mut Rt, obj: Value, value: Value) -> PyResult<()> {
+        let held = self.cache(rt)?;
+        let cache = Self::payload(&held);
+        if let Some(index) = Self::slot(cache, obj)
+            && objects::instance::inline_value(obj, index).is_some()
+            && objects::instance::set_inline_value(rt, obj, index, value)
+        {
+            return Ok(());
+        }
+        set_prop(rt, obj, cache.key, value)?;
+        Self::learn(rt, cache, obj);
+        Ok(())
     }
 }
 
