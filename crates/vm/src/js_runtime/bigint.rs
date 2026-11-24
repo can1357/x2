@@ -12,7 +12,7 @@ use objects::dict::{self, Dict};
 use objects::number::{BinOp, UnaryOp};
 use objects::string::Str;
 use objects::{
-    BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, int, numeric, typeops,
+    BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, int, numeric, typeops,
 };
 
 use super::ops_helpers::{is_js_space, js_to_number, to_primitive};
@@ -33,8 +33,12 @@ static JS_BIGINT_PROTO_KEY: StateKey = StateKey::new("js.BigInt.prototype");
 /// the original (distinctly typed) GC object rooted throughout the operation.
 #[inline]
 pub(super) fn integer(value: Value) -> Option<Value> {
-    let object = int::js_object(value)?;
-    Some(object.inline().and_then(|n| i64::try_from(n).ok()).and_then(Value::int).unwrap_or(value))
+    int::js_object(value).map(|object| kernel_operand(object, value))
+}
+
+#[inline]
+fn kernel_operand(object: Gc<int::BigInt>, value: Value) -> Value {
+    object.inline().and_then(|n| i64::try_from(n).ok()).and_then(Value::int).unwrap_or(value)
 }
 
 fn output(rt: &mut Rt) -> PyResult<int::Output> {
@@ -324,7 +328,16 @@ fn compare_operand(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
 /// Executes a binary arithmetic or bitwise `JS_OP_*` on guarded BigInt operands
 /// without coercing either operand.
 pub fn js_bigint_binary(rt: &mut Rt, op: u32, a: Value, b: Value) -> PyResult<Value> {
-    arithmetic(rt, op, integer(a), integer(b))
+    try_binary(rt, op, a, b).unwrap_or_else(|| Err(type_error(rt, mixed_operands(op))))
+}
+
+/// Uses the exact operands' storage and type, without another registry lookup or coercion.
+pub(super) fn try_binary(rt: &mut Rt, op: u32, a: Value, b: Value) -> Option<PyResult<Value>> {
+    let left = int::js_object(a)?;
+    let right = int::js_object(b)?;
+    Some(arithmetic_typed(
+        rt, left.ty(), op, kernel_operand(left, a), kernel_operand(right, b),
+    ))
 }
 
 pub(super) fn arithmetic(
@@ -337,6 +350,10 @@ pub(super) fn arithmetic(
         return Err(type_error(rt, mixed_operands(op)));
     };
     let ty = registered(rt, &JS_BIGINT_TYPE)?;
+    arithmetic_typed(rt, ty, op, a, b)
+}
+
+fn arithmetic_typed(rt: &mut Rt, ty: Gc<Type>, op: u32, a: Value, b: Value) -> PyResult<Value> {
     match op {
         JS_OP_ADD => numeric::truncating_integer_op(rt, ty, BinOp::Add, a, b),
         JS_OP_SUB => numeric::truncating_integer_op(rt, ty, BinOp::Sub, a, b),
@@ -354,9 +371,10 @@ pub(super) fn arithmetic(
             if int::is_negative(b) {
                 return Err(range_error(rt, "Negative exponent is not allowed"));
             }
-            if int::magnitude_bits(a) > 1
+            let bits = int::magnitude_bits(a);
+            if bits > 1
                 && int::operand_small(b).and_then(|n| i64::try_from(n).ok())
-                    .and_then(|exp| int::magnitude_bits(a).checked_mul(exp as u64))
+                    .and_then(|exp| bits.checked_mul(exp as u64))
                     .is_none_or(|bits| bits > MAX_BITS)
             {
                 return Err(range_error(rt, "Maximum BigInt size exceeded"));
@@ -371,7 +389,7 @@ pub(super) fn arithmetic(
     }
 }
 
-fn shift(rt: &mut Rt, ty: Gc<objects::Type>, a: Value, b: Value, left: bool) -> PyResult<Value> {
+fn shift(rt: &mut Rt, ty: Gc<Type>, a: Value, b: Value, left: bool) -> PyResult<Value> {
     if is_zero(a) {
         return int::Output::Js(ty).convert(rt, a);
     }

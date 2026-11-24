@@ -598,10 +598,8 @@ pub fn binop(rt: &mut Rt, op: u32, a: Value, b: Value) -> PyResult<Value> {
     // BigInt operands are primitives: they go straight to the integer kernels, without the
     // `ToPrimitive` and coercion layers below (what the traces' `js_bigint_*` helpers call).
     if op <= JS_OP_USHR {
-        if let Some(a) = bigint::integer(a)
-            && let Some(b) = bigint::integer(b)
-        {
-            return bigint::arithmetic(rt, op, Some(a), Some(b));
+        if let Some(result) = bigint::try_binary(rt, op, a, b) {
+            return result;
         }
     } else if op <= JS_OP_GE
         && let Some(holds) = bigint::js_bigint_compare(op, a, b)

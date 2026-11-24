@@ -83,41 +83,42 @@ pub fn mul_word(a: &[u64], word: u64, dest: &mut [u64]) -> usize {
 }
 
 /// Multiplies normalized magnitudes into zeroed caller-provided scratch.
-pub fn mul(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+pub fn mul(a: &[u64], b: &[u64], mut out: &mut [u64]) -> usize {
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
-    let Some((&first, rest)) = b.split_first() else {
-        return a.len();
-    };
-    let len = mul_word(a, first, out);
-    if rest.is_empty() {
-        return len;
+    if let &[word] = b {
+        return mul_word(a, word, out);
     }
-    // Tile each row into a fixed number of limbs so LLVM can unroll the multiply-add
-    // carry chain even when operand lengths are not compile-time constants.
-    #[inline(always)]
-    fn mac(digit: &mut u64, factor: u64, word: u64, carry: &mut u128) {
-        let sum = u128::from(factor) * u128::from(word) + u128::from(*digit) + *carry;
-        *digit = sum as u64;
-        *carry = sum >> 64;
+    let (blocks, tail) = b.as_chunks::<4>();
+    for block in blocks {
+        add_product_block(a, block, out);
+        out = &mut out[4..];
     }
-    let (blocks, tail) = a.as_chunks::<4>();
-    for (offset, &factor) in rest.iter().enumerate() {
-        let offset = offset + 1;
-        let span = &mut out[offset..=offset + a.len()];
-        let mut carry = 0;
-        let (digits, top) = span.split_at_mut(a.len());
-        let (dest, rest) = digits.as_chunks_mut::<4>();
-        for (dest, block) in dest.iter_mut().zip(blocks) {
-            for i in 0..4 {
-                mac(&mut dest[i], factor, block[i], &mut carry);
-            }
-        }
-        for (digit, &word) in rest.iter_mut().zip(tail) {
-            mac(digit, factor, word, &mut carry);
-        }
-        top[0] = carry as u64;
+    match tail {
+        [] => {}
+        &[x] => add_product_block(a, &[x], out),
+        &[x, y] => add_product_block(a, &[x, y], out),
+        &[x, y, z] => add_product_block(a, &[x, y, z], out),
+        _ => unreachable!("tail of four-limb chunks"),
     }
     a.len() + b.len()
+}
+
+/// Add `a * block` to the previous blocks' overlap in `out[..a.len()]`. The next
+/// `N` limbs have no previous contribution. Keep the unfinished columns in a fixed-size
+/// window: each input limb finalizes one output limb, not one store per partial product.
+#[inline]
+fn add_product_block<const N: usize>(a: &[u64], block: &[u64; N], out: &mut [u64]) {
+    let (digits, top) = out.split_at_mut(a.len());
+    let mut window = [0; N];
+    for (digit, &word) in digits.iter_mut().zip(a) {
+        let mut carry;
+        (*digit, carry) = word.carrying_mul_add(block[0], window[0], *digit);
+        for i in 1..N {
+            (window[i - 1], carry) = word.carrying_mul_add(block[i], window[i], carry);
+        }
+        window[N - 1] = carry;
+    }
+    top[..N].copy_from_slice(&window);
 }
 
 /// Computes a square into zeroed storage. Each off-diagonal product is computed once;
@@ -626,6 +627,18 @@ fn reduce_near_radix<I: ExactSizeIterator<Item = u64>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn product_blocks_carry_across_full_and_partial_windows() {
+        for n in 4..=11 {
+            let a = [u64::MAX; 11];
+            let b = &a[..n];
+            let mut out = [0; 22];
+            let len = mul(&a, b, &mut out);
+            // (B^11 - 1)(B^n - 1) = B^(11+n) - B^11 - B^n + 1.
+            assert_eq!(big_from_limbs(&out[..len]), big_from_limbs(&a) * big_from_limbs(b));
+        }
+    }
 
     #[test]
     fn squares_match_general_product_across_recursion_boundaries() {
