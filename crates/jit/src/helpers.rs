@@ -314,10 +314,9 @@ pub const RAISE_CAUGHT: CallId = CallId(59);
 pub const RAISED_BY: CallId = CallId(60);
 /// The concatenation of `n & 0xff` (2 to 4) exact strs at once, one allocation.
 ///
-/// A fused chain `a + b + c` keeps `+`'s identity rule (a chain with one non-empty part is
-/// that part); with [`STR_BUILD_JOIN`] set in `n` (an `I64`), `BUILD_STR`'s rule (a new
-/// string unless the result is empty). The new str or `ERR`; `UNBOUND` when a part is not an
-/// exact str (nothing happened).
+/// A fused chain `a + b + c` and `BUILD_STR`'s pieces share one identity rule: a result with
+/// one non-empty part is that part, an empty result the shared empty str. The str or `ERR`;
+/// `UNBOUND` when a part is not an exact str (nothing happened).
 pub const STR_BUILD: CallId = CallId(61);
 
 /// `sep.join((i0, …))` of an exact str separator over `n` (an `I64`, 1 to 3) exact strs.
@@ -674,9 +673,6 @@ pub const BUILD_DICT: i64 = 3;
 
 /// The most items a [`STR_PLAN`] plan holds.
 pub const STR_PLAN_ITEMS: usize = 16;
-
-/// The [`STR_BUILD`] flag for `BUILD_STR`'s identity rule.
-pub const STR_BUILD_JOIN: i64 = 0x100;
 
 /// The [`STR_BUILD`] flag for JavaScript's UTF-16 concatenation: a lone high surrogate
 /// ending one part and a lone low surrogate starting the next form one code point.
@@ -2942,19 +2938,7 @@ unsafe extern "C" fn str_build(
     if n & STR_BUILD_JS != 0 && string::parts_join_surrogates(parts) {
         return to_abi(string::concat_utf16_parts(rt, parts));
     }
-    if n & STR_BUILD_JOIN != 0 {
-        return to_abi(format::build_str(rt, parts));
-    }
-    // As the chain of `+`: an empty operand leaves the other one itself (identity), so a
-    // chain with one non-empty part is that part.
-    let mut filled = parts
-        .iter()
-        .filter(|&&part| Gc::<Str>::exact(part).is_some_and(|text| string::len(text) != 0));
-    match (filled.next(), filled.next()) {
-        (None, _) => rt.shared().consts.empty_str.to_bits(),
-        (Some(&only), None) => only.to_bits(),
-        _ => to_abi(format::build_str(rt, parts)),
-    }
+    to_abi(format::build_str(rt, parts))
 }
 
 /// [`STR_PLAN`].

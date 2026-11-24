@@ -4029,13 +4029,13 @@ fn build_str_parts(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // Up to four parts per `str_build` (one allocation each): the text so far, then three
     // more parts per further step.
     let (first, mut rest) = parts.split_at(parts.len().min(4));
-    let mut text = str_build(rec, first, true)?;
+    let mut text = str_build(rec, first)?;
     while !rest.is_empty() {
         let (next, tail) = rest.split_at(rest.len().min(3));
         let mut step = Vec::with_capacity(4);
         step.push(text);
         step.extend_from_slice(next);
-        text = str_build(rec, &step, true)?;
+        text = str_build(rec, &step)?;
         rest = tail;
     }
     if js {
@@ -4350,18 +4350,19 @@ fn str_plan(rec: &mut Recorder, items: &[Value], args: &[IrRef]) -> RecResult<Ir
     rec.emit(IrOp::UNBOX, IrType::STR.guarded(), built.0, 0)
 }
 
-/// `str_build` of the 2 to 4 typed `str` refs `parts` (`join`: `BUILD_STR`'s identity rule,
-/// else `+`'s), its `UNBOUND` guard and the result typed `str`.
-fn str_build(rec: &mut Recorder, parts: &[IrRef], join: bool) -> RecResult<IrRef> {
+/// `str_build` of the 2 to 4 typed `str` refs `parts`, its `UNBOUND` guard and the result
+/// typed `str`.
+fn str_build(rec: &mut Recorder, parts: &[IrRef]) -> RecResult<IrRef> {
     let none = kval(rec, Value::NONE)?;
     let mut refs = [none; 4];
     for (target, &part) in refs.iter_mut().zip(parts) {
         *target = part;
     }
-    let mut flag = if join { helpers::STR_BUILD_JOIN } else { 0 };
-    if rec.code().has_flags(CodeFlags::JS) {
-        flag |= helpers::STR_BUILD_JS;
-    }
+    let flag = if rec.code().has_flags(CodeFlags::JS) {
+        helpers::STR_BUILD_JS
+    } else {
+        0
+    };
     let count = ki64(rec, i64::try_from(parts.len()).unwrap_or(0) | flag)?;
     let [p0, p1, p2, p3] = refs;
     let built = helpers::call(rec, helpers::STR_BUILD, &[count, p0, p1, p2, p3])?;
@@ -4484,7 +4485,7 @@ pub(super) fn str_concat_at(
     };
     // JS `+` joins a surrogate pair split across the operands: `str_build` with its JS flag.
     let value = if rec.code().has_flags(CodeFlags::JS) {
-        str_build(rec, &[x, y], false)?
+        str_build(rec, &[x, y])?
     } else {
         let joined = helpers::call(rec, helpers::STR_CONCAT, &[x, y])?;
         rec.emit(IrOp::UNBOX, IrType::STR.guarded(), joined.0, 0)?
@@ -4514,7 +4515,7 @@ fn build_concat(rec: &mut Recorder, parts: &[ConcatPart]) -> RecResult<IrRef> {
             ConcatPart::Ref(r) => r,
         });
     }
-    str_build(rec, &refs, false)
+    str_build(rec, &refs)
 }
 
 /// `BUILD_TUPLE A, B, C`: the shared empty tuple for C = 0, else a `NEWTUPLE` of `R[B..B+C]`
