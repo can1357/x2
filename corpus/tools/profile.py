@@ -1,8 +1,8 @@
-"""Profile x2 on programs: a samply CPU profile, the JIT's listings and its event stream for each
-program and implementation, and a short report of where the time went.
+"""Profile x2 on programs: a samply CPU profile, the JIT's listings and its event stream, and x2's
+own VM stack profile for each program and implementation, and a short report of where the time went.
 
 Usage: profile.py [NAME|PATH ...] [--lang py,js,ts] [--plb] [--impls oracle,x2] [--x2 PATH]
-                  [--out DIR] [--what samply,asm,bc,ir,trace] [--rate HZ] [--iterations N]
+                  [--out DIR] [--what samply,asm,bc,ir,trace,cpu] [--rate HZ] [--iterations N]
                   [--top N] [--timeout S]
 
 Programs are chosen as ``micro.py`` chooses them (snippet or kernel names, paths, ``--lang``,
@@ -12,27 +12,40 @@ every x2 implementation in ``--impls`` (default ``oracle,x2``: x2's default tier
 * ``samply record --save-only --unstable-presymbolicate -- x2 <impl flags> --jit-perf FILE ARGS``
   into ``<program>.<impl>.json.gz`` and its ``.json.syms.json`` symbol sidecar; the program's own
   output and samply's messages go to ``<program>.<impl>.out.txt``. ``--jit-perf`` names trace and
-  baseline frames by their listing titles (``/tmp/jit-<pid>.dump``, kept for the assembly view);
+  baseline frames by their listing titles and maps their code to the notes of listing files
+  (``/tmp/jit-<pid>.dump`` and ``/tmp/x2-jit-<pid>/``, kept for the assembly view and the report);
 * ``x2 <impl flags> --jit-dump=asm,bc,ir,trace FILE ARGS`` once more, stdout (listings and the
   program's output) into ``<program>.<impl>.listing.txt`` and stderr (``[jit]`` events) into
   ``<program>.<impl>.trace.txt``. Trace numbers match the profile's frames: recording decisions
   are deterministic. Implementations without a JIT tier (``nojit``, ``match``, ``threaded``) skip
-  this run.
+  this run;
+* ``x2 <impl flags> --cpu-prof --cpu-prof-md FILE ARGS`` a third time, its files moved from the
+  program's working directory to ``<program>.<impl>.cpuprofile`` (Chrome DevTools) and
+  ``.cpu.md``. Its sampler reads the VM's stack at safepoints, which makes traces leave at their
+  polls, so it neither shares the other runs nor sees inside native code.
 
 The ``oracle`` implementation profiles the reference instead, CPython with ``-X perf`` or node with
 ``--perf-basic-prof``, so that their profiles name Python functions and JavaScript functions.
 
 The report gives, per program and implementation, the CPU time each part of x2 took (JIT trace
-code, baseline code, helpers called from JIT code, garbage collection, the JIT compiler, the
-frontend, the interpreter), the hottest frames by self CPU time, the JIT frames with the helpers
-they call, the JIT's events (recordings, installs, aborts and fall backs by reason, retirements,
-flushes, the busiest exits), the artifacts and the ``samply load`` command that opens the profile.
+code, baseline code, helpers called from JIT code, garbage collection, the ``--jit-perf`` hooks
+themselves, the JIT compiler, the frontend, the interpreter), the hottest frames by self CPU time,
+the hottest JIT frames with, under each, its hottest instructions (the IR instruction or, in
+baseline code, the bytecode instruction its listing notes there, the source line, and the native
+code it calls: a sample below a JIT frame goes to the call instruction of its return address), the
+native code JIT code calls with its busiest call sites, the program's hottest functions by
+``--cpu-prof`` self time with the lines sampled in them, the JIT's events (recordings, installs,
+aborts and fall backs by reason, retirements, flushes, the busiest exits with the pc, bytecode
+instruction and source line each resumes at), the artifacts and the ``samply load`` command that
+opens the profile.
 ``--what`` limits the runs to the listed outputs. Files go to ``--out`` (default
 ``target/profile/<time>/``). On macOS, samply records the commands it launches without setup
 (``samply setup`` only matters for attaching with ``--pid``).
 """
 
 import argparse
+import bisect
+import functools
 import gzip
 import json
 import math
@@ -40,12 +53,14 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 import bench
 import micro
@@ -53,26 +68,42 @@ import micro_plb
 import oracle
 from micro_worker import NODE, REFERENCE, Program
 
-WHAT = ("samply", "asm", "bc", "ir", "trace")
+WHAT = ("samply", "asm", "bc", "ir", "trace", "cpu")
 DUMPS = ("asm", "bc", "ir", "trace")
 # How the reference interpreters describe their own JIT or trampoline frames to samply.
 REFERENCE_FLAGS = {"cpython": ["-X", "perf"], "node": ["--perf-basic-prof"]}
 # Where a sample's CPU time went, in report order. A sample in JIT code is trace or baseline code;
-# below a JIT frame it is a helper unless it collects garbage or compiles; elsewhere the crates
-# on its stack decide.
-BUCKETS = ("trace code", "baseline code", "jit code", "helpers", "gc", "jit compiler", "frontend",
-           "interpreter", "other")
+# below a JIT frame it is a helper unless it collects garbage, runs the profiler hooks or compiles;
+# elsewhere the crates on its stack decide.
+BUCKETS = ("trace code", "baseline code", "jit code", "helpers", "gc", "profiler hooks", "jit compiler",
+           "frontend", "interpreter", "other")
 X2_CRATES = frozenset({"abi", "builtins", "capi", "compiler", "frontend", "gc", "isa", "jit", "x2",
                         "objects", "ts", "unicode", "vm", "wasm"})
 FRONTEND_CRATES = frozenset({"compiler", "frontend", "ts"})
 COMPILER_PREFIXES = ("isa::", "jit::record", "jit::opt", "jit::ir", "jit::asm", "jit::compile",
-                     "jit::listing", "jit::target", "jit::mcode", "jit::perf", "jit::baseline::plan",
-                     "jit::baseline::arm64", "jit::baseline::x64")
+                     "jit::target", "jit::mcode", "jit::baseline::plan", "jit::baseline::arm64",
+                     "jit::baseline::x64")
+# What `--jit-perf` itself costs, inside the compiler: building each listing, writing it and the
+# jitdump records, the marker spans. Without the profiler none of it runs.
+HOOK_PREFIXES = ("jit::perf", "jit::listing")
 # Categories of frames samply names from what an interpreter's JIT or trampolines describe.
 CODE_FRAMES = frozenset({"JIT", "Python"})
 # Bits of the per-stack summaries below.
-GC, COMPILER, FRONTEND, X2 = 1, 2, 4, 8
+GC, COMPILER, FRONTEND, X2, HOOKS = 1, 2, 4, 8, 16
 NUMBER = re.compile(r"\d+")
+# Hottest instructions shown under each JIT frame, and call sites under each helper.
+SPOTS, SITES = 4, 3
+# The `--jit-perf` jitdump file samply names a library after; its record ids.
+JITDUMP = re.compile(r"/jit-\d+\.dump$")
+CODE_LOAD, DEBUG_INFO = 0, 2
+# Notes of a JIT listing (crates/jit/src/listing.rs): a source line, a bytecode instruction, an exit.
+SOURCE_NOTE = re.compile(r";; (\S+:\d+)  ")
+BYTECODE_NOTE = re.compile(r";; +(\d+) +\d+  (\S.*)$")
+EXIT_NOTE = re.compile(r";; exit (\d+): pc (\d+)$")
+TRACE_TITLE = re.compile(r"=== trace (\d+) ")
+TITLE_PLACE = re.compile(r" \([^()]*:\d+\)")
+# What `--cpu-prof --cpu-prof-md` prints on exit for each file it wrote into the working directory.
+CPU_WROTE = re.compile(r"x2: wrote (CPU\.\S+\.(cpuprofile|md))$")
 
 
 def samply_binary() -> str:
@@ -116,6 +147,14 @@ class Run:
     @property
     def trace(self) -> Path:
         return self.stem.with_name(f"{self.stem.name}.trace.txt")
+
+    @property
+    def cpu_profile(self) -> Path:
+        return self.stem.with_name(f"{self.stem.name}.cpuprofile")
+
+    @property
+    def cpu_markdown(self) -> Path:
+        return self.stem.with_name(f"{self.stem.name}.cpu.md")
 
     @property
     def jitted(self) -> bool:
@@ -162,6 +201,14 @@ def execute(label: str, cmd: list[str], run: Run, stdout: Path, stderr: Path | N
         run.problems.append(f"{label}: exit {status}: {tail}")
 
 
+class Spot(NamedTuple):
+    """Where in JIT code a sample is: the note of the code's listing in effect there (an IR
+    instruction; a bytecode instruction in baseline code) and the source line it is under."""
+
+    note: str
+    source: str
+
+
 @dataclass
 class Profile:
     """CPU time of a saved samply profile by bucket, leaf frame and nearest JIT frame."""
@@ -172,6 +219,104 @@ class Profile:
     leaves: Counter = field(default_factory=Counter)  # (bucket, name)
     code_self: Counter = field(default_factory=Counter)  # by innermost JIT or Python frame
     code_total: Counter = field(default_factory=Counter)
+    # By innermost JIT frame: (Spot, the native frame it calls, "" for its own code) → time.
+    spots: defaultdict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))
+    jit_files: list[str] = field(default_factory=list)  # the jitdumps and listing directories read
+
+
+@dataclass
+class Code:
+    """One ``JIT_CODE_LOAD`` of a jitdump file: a trace body, its fast exit blocks or a baseline
+    function."""
+
+    start: int  # its address in samply's library of the dump
+    addr: int
+    size: int
+    name: str
+    lines: list[tuple[int, int, str]]  # its JIT_CODE_DEBUG_INFO: (address, line, listing file)
+
+
+@dataclass
+class JitDump:
+    """The code a jitdump file describes, laid out as samply lays it out: one library whose
+    addresses are the code sizes of the loads before, summed (samply's ``jitdump_manager.rs``)."""
+
+    path: str
+    codes: list[Code]
+
+    def spot(self, address: int, name: str) -> Spot | None:
+        """The listing note at ``address`` of the library, which is in code called ``name``. A
+        caller's address is its return address minus one, inside the call instruction."""
+        index = bisect.bisect_right(self.codes, address, key=lambda code: code.start) - 1
+        if index < 0:
+            return None
+        code = self.codes[index]
+        offset = address - code.start
+        if offset >= code.size or code.name != name:
+            return None
+        line = bisect.bisect_right(code.lines, code.addr + offset, key=lambda entry: entry[0]) - 1
+        if line < 0:
+            return None
+        _, number, path = code.lines[line]
+        notes = listing_notes(path)
+        return notes[number - 1] if 0 < number <= len(notes) else None
+
+    def listing_dirs(self) -> list[str]:
+        """The directories of the listing files its line tables name (``/tmp/x2-jit-<pid>``)."""
+        return sorted({str(Path(code.lines[0][2]).parent) for code in self.codes if code.lines})
+
+
+def jitdump(path: str) -> JitDump:
+    """The code loads of the ``--jit-perf`` jitdump file ``path`` (crates/jit/src/perf.rs) with the
+    line tables mapping their addresses to listing files; none when it is gone or not a jitdump."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return JitDump(path, [])
+    order = {b"DTiJ": "<", b"JiTD": ">"}.get(data[:4])
+    if order is None or len(data) < 12:
+        return JitDump(path, [])
+    codes: list[Code] = []
+    tables: dict[int, list[tuple[int, int, str]]] = {}
+    pos = struct.unpack_from(order + "I", data, 8)[0]
+    while pos + 16 <= len(data):
+        kind, size = struct.unpack_from(order + "II", data, pos)
+        end = pos + size
+        if size < 16 or end > len(data):
+            break  # cut short by a killed process
+        body = pos + 16
+        if kind == CODE_LOAD:
+            addr, length = struct.unpack_from(order + "QQ", data, body + 16)
+            name = data[body + 40:data.index(b"\0", body + 40, end)].decode(errors="replace")
+            start = codes[-1].start + codes[-1].size if codes else 0
+            codes.append(Code(start, addr, length, name, tables.pop(addr, [])))
+        elif kind == DEBUG_INFO:
+            addr, count = struct.unpack_from(order + "QQ", data, body)
+            at, lines = body + 16, []
+            for _ in range(count):
+                line_addr, line = struct.unpack_from(order + "QI", data, at)
+                name_end = data.index(b"\0", at + 16, end)
+                lines.append((line_addr, line, data[at + 16:name_end].decode(errors="replace")))
+                at = name_end + 1
+            tables[addr] = lines
+        pos = end
+    return JitDump(path, codes)
+
+
+@functools.cache
+def listing_notes(path: str) -> list[Spot]:
+    """The lines of a ``--jit-perf`` listing file, ``;;`` dropped, each with the source line it is
+    under; none when the file is gone."""
+    try:
+        text = Path(path).read_text(errors="replace")
+    except OSError:
+        return []
+    notes, source = [], ""
+    for line in text.splitlines():
+        if match := SOURCE_NOTE.match(line):
+            source = short(match.group(1))
+        notes.append(Spot(short(line.removeprefix(";; ")), source))
+    return notes
 
 
 def symbol_tables(path: Path) -> dict[tuple[str, str], dict[int, str]]:
@@ -201,44 +346,59 @@ def crate_flags(symbol: str) -> int:
         flags |= FRONTEND
     if path.startswith(COMPILER_PREFIXES):
         flags |= COMPILER
+    elif path.startswith(HOOK_PREFIXES):
+        flags |= HOOKS
     return flags
 
 
 def analyze(run: Run) -> Profile:
     """Attribute every sample's CPU time (samply's per-thread CPU delta, so idle threads count
-    nothing) of every thread and process in ``run``'s profile."""
+    nothing) of every thread and process in ``run``'s profile. A sample in or below JIT code
+    also goes to the listing note of the JIT frame's address, read from the run's jitdump."""
     with gzip.open(run.profile) as stream:
         data = json.load(stream)
     tables = symbol_tables(run.symbols)
     categories = [category["name"] for category in data["meta"]["categories"]]
     libs = data["libs"]
+    dumps = {index: jitdump(lib["path"]) for index, lib in enumerate(libs) if JITDUMP.search(lib["path"] or "")}
     result = Profile()
+    for dump in dumps.values():
+        if dump.codes:
+            result.jit_files += [dump.path, *dump.listing_dirs()]
     for thread in data["threads"]:
         strings = thread["stringArray"]
         frames, funcs, stacks = thread["frameTable"], thread["funcTable"], thread["stackTable"]
         resources = thread["resourceTable"]
-        names, kinds, bits = [], [], []
+        names, kinds, bits, spots = [], [], [], []
         for index in range(frames["length"]):
             func = frames["func"][index]
             name = strings[funcs["name"][func]]
             kind = categories[frames["category"][index]]
             resource = funcs["resource"][func]
-            if name.startswith("0x") and resource is not None and resource >= 0:
-                lib = libs[resources["lib"][resource]]
-                symbol = tables.get((lib["debugName"], lib["codeId"]), {}).get(frames["address"][index])
-                name = symbol or f"{lib['debugName']} {name}"
+            lib = resources["lib"][resource] if resource is not None and resource >= 0 else None
+            spot = None
+            if lib is not None and name.startswith("0x"):
+                symbol = tables.get((libs[lib]["debugName"], libs[lib]["codeId"]), {}).get(frames["address"][index])
+                name = symbol or f"{libs[lib]['debugName']} {name}"
+            elif kind == "JIT" and lib in dumps:
+                spot = dumps[lib].spot(frames["address"][index], name)
             names.append(short(name))
             kinds.append(kind)
             bits.append(0 if kind in ("JIT", "Trampoline") else crate_flags(name))
+            spots.append(spot)
         # Per stack: its leaf frame, the bits of the frames below the innermost JIT frame (all of
-        # them without one), and its innermost JIT or Python frame. A prefix always precedes its
-        # stacks.
-        leaf, region, nearest = [], [], []
+        # them without one), its innermost JIT or Python frame and the frame that one calls. A
+        # prefix always precedes its stacks.
+        leaf, region, nearest, called = [], [], [], []
         for index in range(stacks["length"]):
             frame, prefix = stacks["frame"][index], stacks["prefix"][index]
             jit = kinds[frame] in ("JIT", "Trampoline")
             leaf.append(frame)
             region.append(0 if jit else bits[frame] | (region[prefix] if prefix is not None else 0))
+            if kinds[frame] in CODE_FRAMES or prefix is None or nearest[prefix] is None:
+                called.append(None)
+            else:
+                called.append(frame if called[prefix] is None else called[prefix])
             nearest.append(frame if kinds[frame] in CODE_FRAMES else nearest[prefix] if prefix is not None else None)
         samples = thread["samples"]
         weights = samples.get("threadCPUDelta") or [1] * samples["length"]
@@ -252,6 +412,8 @@ def analyze(run: Run) -> Profile:
                           "baseline code" if name.startswith("baseline ") else "jit code")
             elif flags & GC:
                 bucket = "gc"
+            elif flags & HOOKS:
+                bucket = "profiler hooks"
             elif flags & COMPILER:
                 bucket = "jit compiler"
             elif kind == "Trampoline" or code is not None:
@@ -270,6 +432,9 @@ def analyze(run: Run) -> Profile:
                 result.code_total[names[code]] += weight
                 if frame == code:
                     result.code_self[names[code]] += weight
+                if spots[code] is not None:
+                    callee = called[stack]
+                    result.spots[names[code]][(spots[code], "" if callee is None else names[callee])] += weight
     return result
 
 
@@ -330,6 +495,101 @@ def jit_events(path: Path) -> JitEvents:
     return events
 
 
+def exit_sites(path: Path) -> dict[tuple[str, str], str]:
+    """Where each exit of each trace in the ``--jit-dump=asm`` listing ``path`` resumes, keyed
+    like ``JitEvents.exits``: ``pc 16 BUILD_SLICE r13, r13, #2 (bench/nbody.py:7)``, its pc, the
+    bytecode instruction there and the source line."""
+    sites: dict[tuple[str, str], str] = {}
+    trace, source, bytecode = None, "", ("", "")
+    for line in path.read_text(errors="replace").splitlines():
+        if line.startswith(("===", "[jit] ")):
+            match = TRACE_TITLE.match(line)
+            trace, source, bytecode = match and match.group(1), "", ("", "")
+        elif trace is None or not line.startswith(";; "):
+            continue
+        elif match := SOURCE_NOTE.match(line):
+            source = short(match.group(1))
+        elif match := BYTECODE_NOTE.match(line):
+            bytecode = match.groups()
+        elif match := EXIT_NOTE.match(line):
+            exit_, pc = match.groups()
+            instruction = f" {bytecode[1]}" if bytecode[0] == pc else ""
+            sites.setdefault((trace, exit_), f"pc {pc}{instruction}" + (f" ({source})" if source else ""))
+    return sites
+
+
+@dataclass
+class VmProfile:
+    """x2's ``--cpu-prof`` samples of the VM's stack, taken at safepoints: the program's functions
+    by self and inclusive time, and the lines their samples were at."""
+
+    total: float = 0.0
+    samples: int = 0
+    own: Counter = field(default_factory=Counter)  # "qualname (file:line)" → time
+    inclusive: Counter = field(default_factory=Counter)  # each function once per sample
+    lines: defaultdict[str, Counter] = field(default_factory=lambda: defaultdict(Counter))  # → line → samples
+
+
+def vm_profile(path: Path) -> VmProfile:
+    """Read a DevTools CPU profile. A sample's time runs to the next sample (to the end for the
+    last), as ``--cpu-prof-md`` counts it."""
+    data = json.loads(path.read_text())
+    nodes = {node["id"]: node for node in data["nodes"]}
+    parents = {child: node["id"] for node in data["nodes"] for child in node.get("children", ())}
+
+    def function(node: dict) -> str:
+        frame = node["callFrame"]
+        return f"{frame['functionName'] or '(anonymous)'} ({short(frame['url'])}:{frame['lineNumber'] + 1})"
+
+    names = {id_: function(node) for id_, node in nodes.items()}
+    result = VmProfile(samples=len(data["samples"]))
+    times = [data["startTime"]]
+    for delta in data["timeDeltas"]:
+        times.append(times[-1] + delta)
+    times.append(max(data["endTime"], times[-1]))
+    for index, leaf in enumerate(data["samples"]):
+        span = times[index + 2] - times[index + 1]
+        result.total += span
+        result.own[names[leaf]] += span
+        seen, node = set(), leaf
+        while node in parents:  # the root has none and stands for no function
+            if names[node] not in seen:
+                seen.add(names[node])
+                result.inclusive[names[node]] += span
+            node = parents[node]
+    for id_, node in nodes.items():
+        for tick in node.get("positionTicks", ()):
+            result.lines[names[id_]][tick["line"]] += tick["ticks"]
+    return result
+
+
+def report_vm(vm: VmProfile, top: int) -> None:
+    """Print the program's hottest functions by ``--cpu-prof`` self time with their hottest lines."""
+    print(f"  program  (--cpu-prof: self, total of {vm.total / 1e6:.3f} s in {vm.samples} samples of the VM's"
+          " stack at safepoints, JIT code at its polls; function, lines by samples)")
+    for name, time in vm.own.most_common(min(top, 8)):
+        lines = " · ".join(f":{line} {percent(count, vm.samples).strip()}"
+                           for line, count in vm.lines[name].most_common(SITES))
+        print(f"  {percent(time, vm.total)} {percent(vm.inclusive[name], vm.total)}  {name[:120]}  {lines}".rstrip())
+
+
+def cpu_run(run: Run, timeout: float) -> None:
+    """Run ``run``'s program once more under x2's VM stack sampler, which writes its files into the
+    program's working directory and names them on stderr, and move them next to the others. The
+    sampler makes traces leave at their polls, so it gets a run of its own."""
+    log = run.stem.with_name(f"{run.stem.name}.cpu.txt")
+    run.cpu_profile.unlink(missing_ok=True)
+    run.cpu_markdown.unlink(missing_ok=True)
+    execute("cpu-prof run", [*run.interpreter(), "--cpu-prof", "--cpu-prof-md"], run, log, None, timeout)
+    wrote = [match.groups() for line in log.read_text(errors="replace").splitlines()
+             if (match := CPU_WROTE.match(line))]
+    log.unlink()
+    for name, kind in wrote:
+        shutil.move(run.program.cwd / name, run.cpu_profile if kind == "cpuprofile" else run.cpu_markdown)
+    if not wrote and not run.problems:
+        run.problems.append("cpu-prof run: no profile written")
+
+
 def percent(part: float, whole: float) -> str:
     return f"{100 * part / whole:5.1f}%" if whole else "    -"
 
@@ -341,14 +601,55 @@ def tally(counts: Counter, limit: int) -> str:
     return " · ".join(shown) + (f" · {rest} more" if rest > 0 else "")
 
 
+def brief(title: str) -> str:
+    """A JIT frame's title without its code object's place: ``trace 14 side of 11/1 at advance pc 16``."""
+    return TITLE_PLACE.sub("", title, count=1)
+
+
+def report_code(profile: Profile, top: int) -> None:
+    """Print the innermost JIT or Python frames, under a JIT frame its hottest instructions, then
+    the native code JIT code calls with its busiest call sites."""
+    print("  code     (self, total with what it calls: innermost JIT or Python frames; under a JIT frame,"
+          " its hottest instructions)")
+    for name, time in profile.code_total.most_common(min(top, 8)):
+        print(f"  {percent(profile.code_self[name], profile.total)} {percent(time, profile.total)}  {name[:140]}")
+        own, total, calls = Counter(), Counter(), defaultdict(Counter)
+        for (spot, callee), weight in profile.spots.get(name, {}).items():
+            total[spot] += weight
+            if callee:
+                calls[spot][callee] += weight
+            else:
+                own[spot] += weight
+        hottest = total.most_common(SPOTS)
+        width = max((len(spot.source) for spot, _ in hottest), default=0)
+        for spot, weight in hottest:
+            callee = f" → {calls[spot].most_common(1)[0][0]}" if calls[spot] else ""
+            print(f"  {percent(own[spot], profile.total)} {percent(weight, profile.total)}    "
+                  f"{spot.source:<{width}}  {spot.note}{callee}"[:180])
+    helpers, sites = Counter(), defaultdict(Counter)
+    for name, spots in profile.spots.items():
+        for (spot, callee), weight in spots.items():
+            if callee:
+                helpers[callee] += weight
+                sites[callee][(name, spot)] += weight
+    if helpers:
+        print("  helpers  (total with what they call: native code called from JIT code; its busiest call sites)")
+        for callee, time in helpers.most_common(min(top, 8)):
+            print(f"  {percent(time, profile.total)}  {callee[:140]}")
+            for (name, spot), weight in sites[callee].most_common(SITES):
+                place = f" ({spot.source})" if spot.source else ""
+                print(f"  {percent(weight, profile.total)}    {brief(name)}: {spot.note}{place}"[:180])
+
+
 def report(run: Run, what: set[str], top: int) -> None:
-    """Print ``run``'s summary: problems, CPU split, hottest frames, JIT events, artifacts."""
+    """Print ``run``'s summary: problems, CPU split, hottest frames, the program's hottest functions,
+    JIT events, artifacts."""
     label = run.impl.label if not run.impl.is_oracle else REFERENCE[run.program.lang]
     print(f"\n== {run.program.name} [{run.impl.name}: {label}]")
     for problem in run.problems:
         print("  error    " + problem.replace("\n", "\n           "))
-    if "samply" in what and run.profile.is_file():
-        profile = analyze(run)
+    profile = analyze(run) if "samply" in what and run.profile.is_file() else None
+    if profile is not None:
         print(f"  cpu      {profile.total / 1e6:.3f} s in {profile.samples} samples")
         if not run.impl.is_oracle:
             split = [(bucket, profile.buckets[bucket]) for bucket in BUCKETS if profile.buckets[bucket]]
@@ -364,10 +665,9 @@ def report(run: Run, what: set[str], top: int) -> None:
         for (bucket, name), time in leaves.most_common(top):
             print(f"  {percent(time, profile.total)}  {f'{bucket:<13} ' if bucket else ''}{name[:140]}")
         if profile.code_total:
-            print("  code     (self, with the native code it calls, innermost JIT or Python frame)")
-            for name, time in profile.code_total.most_common(min(top, 8)):
-                print(f"  {percent(profile.code_self[name], profile.total)} {percent(time, profile.total)}"
-                      f"  {name[:140]}")
+            report_code(profile, top)
+    if "cpu" in what and run.cpu_profile.is_file():
+        report_vm(vm_profile(run.cpu_profile), top)
     if run.jitted and "trace" in what and run.trace.is_file():
         events = jit_events(run.trace)
         starts = sum(events.starts.values())
@@ -384,18 +684,21 @@ def report(run: Run, what: set[str], top: int) -> None:
                               ("other", events.other)):
             if counts:
                 print(f"  {title:<8} {tally(counts, 6)}")
-        if events.exits:
-            busiest = sorted(events.exits.items(), key=lambda item: -item[1])[:6]
-            print("  exits    " + " · ".join(f"trace {trace} ({events.traces[trace]}) exit {exit_}: {count}"
-                                             for (trace, exit_), count in busiest))
-    files = [path for path in (run.profile, run.symbols, run.output, run.listing, run.trace) if path.is_file()]
-    print("  files    " + "\n           ".join(oracle.rel(path) for path in files))
+        sites = exit_sites(run.listing) if events.exits and run.listing.is_file() else {}
+        busiest = sorted(events.exits.items(), key=lambda item: -item[1])[:6]
+        for index, ((trace, exit_), count) in enumerate(busiest):
+            site = f" → {sites[trace, exit_]}" if (trace, exit_) in sites else ""
+            print(f"  {'' if index else 'exits':<8} {count}× trace {trace} ({events.traces[trace]}) exit {exit_}{site}")
+    files = [oracle.rel(path) for path in (run.profile, run.symbols, run.output, run.listing, run.trace,
+                                           run.cpu_profile, run.cpu_markdown) if path.is_file()]
+    print("  files    " + "\n           ".join(files + (profile.jit_files if profile else [])))
     if run.profile.is_file():
         print(f"  view     samply load {oracle.rel(run.profile)}")
 
 
 def profile_run(run: Run, samply: str, what: set[str], rate: int, iterations: int, timeout: float) -> None:
-    """Record ``run``'s profile, then its listings and JIT events, as ``what`` asks."""
+    """Record ``run``'s profile, then its listings and JIT events, then its VM stack samples, as
+    ``what`` asks."""
     if "samply" in what:
         perf = [] if run.impl.is_oracle else ["--jit-perf"]
         cmd = [samply, "record", "--save-only", "--no-open", "--unstable-presymbolicate",
@@ -406,6 +709,8 @@ def profile_run(run: Run, samply: str, what: set[str], rate: int, iterations: in
     if run.jitted and dumps:
         cmd = [*run.interpreter(), f"--jit-dump={','.join(dumps)}"]
         execute("listing run", cmd, run, run.listing, run.trace if "trace" in dumps else None, timeout)
+    if "cpu" in what and not run.impl.is_oracle:
+        cpu_run(run, timeout)
 
 
 def main() -> int:

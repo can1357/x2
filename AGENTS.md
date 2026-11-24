@@ -14,7 +14,7 @@ made".
 | `--trace-opt --trace-deopt` | `--jit-dump=trace` | stderr: `[jit]` events (start, abort, install, exits, retire, flush, summary) |
 | `--perf-prof` | `--jit-perf` (`=jitdump`) | `/tmp/jit-<pid>.dump`, `/tmp/x2-jit-<pid>/*.txt`, `/tmp/marker-<pid>.txt` |
 | `--perf-basic-prof` | `--jit-perf=map` | `/tmp/perf-<pid>.map` |
-| `--prof` + `--prof-process` | `cargo x profile PROG --impls=jit` (`corpus/tools/profile.py`) | `target/profile/<time>/`: samply profile, listing and `[jit]` events per implementation; stdout: hottest frames, JIT/helper/GC split, event counts |
+|`--prof` + `--prof-process`|`cargo x profile PROG --impls=jit` (`corpus/tools/profile.py`)|`target/profile/<time>/`: samply profile, listing, `[jit]` events and `--cpu-prof` profile per implementation; stdout: hottest frames, JIT/helper/GC split, hottest IR instructions per trace, helpers by call site, hottest functions, event counts, busiest exits with their resume pc|
 
 Kinds combine: `--jit-dump=asm,bc,ir,trace`. The trace stream stays on stderr because
 `corpus/tools/jitfuzz.py`, `xtask` gates and the `jit_*` CLI tests parse it; never move it.
@@ -48,7 +48,8 @@ shows per-instruction samples, and markers show each recording (`record trace N:
 listing (`/tmp/x2-jit-<pid>/`); samply 0.13.1 serves no lines for jitdump code, a samply
 built from git does. Helper time shows as native frames under the trace frame: walk each sample
 up to its nearest JIT frame and look the return address up in the `--jit-dump=asm` listing of
-the same run to find the IR instruction that called the helper. On Linux:
+the same run to find the IR instruction that called the helper (`cargo x profile` does this walk
+and reports helpers by call site). On Linux:
 `perf record -k mono ... --jit-perf`, then `perf inject -j -i perf.data -o jit.data`.
 
 Writing the listing files costs time at each install: with hundreds of traces (deltablue) it

@@ -192,7 +192,7 @@ timeline shows each recording and flush as a marker.
 ```sh
 cargo x profile call                          # bench/micro/call.py: the reference, then x2
 cargo x profile method_call.js --lang=js --impls=oracle,jit,baseline
-cargo x profile --plb nbody --what=samply     # profiles only, no listing run
+cargo x profile --plb nbody --what=samply     # samply only: no listing or --cpu-prof run
 ```
 
 For each program and implementation of `--impls` (default `oracle,x2`) it records
@@ -200,16 +200,25 @@ For each program and implementation of `--impls` (default `oracle,x2`) it record
 `<program>.<impl>.json.gz` (plus its `.json.syms.json` symbol sidecar and `.out.txt`, the run's
 output), then runs the program again with `--jit-dump=asm,bc,ir,trace` into `.listing.txt`
 (stdout) and `.trace.txt` (the `[jit]` events); the profile's trace numbers name the same traces
-as that listing. `oracle` profiles the reference instead, CPython with `-X perf` or node with
+as that listing. A third run with `--cpu-prof --cpu-prof-md` (`--what=cpu`) leaves
+`.cpuprofile` and `.cpu.md`; its sampler makes traces leave at their polls, so it runs alone.
+`oracle` profiles the reference instead, CPython with `-X perf` or node with
 `--perf-basic-prof`, so their Python or JavaScript functions show as frames (node's profile then
 includes writing its map). Files go to
 `target/profile/<time>/` (`--out DIR`). The report then lists, per run, the CPU time split into
 trace code, baseline code, helpers (native code below a JIT frame), GC (`gc` crate frames),
-the JIT compiler (recorder, optimizer, assembler, the `--jit-perf` files it writes), frontend and
-interpreter; the hottest frames by self CPU time; JIT frames with the native code they call; the
-event counts (starts by kind, installs, aborts, fall backs and retirements by reason, flushes,
-the busiest counted exits); and the `samply load` command that opens the profile. Samples are
-weighted by thread CPU time, so idle threads count nothing. Micro snippets run for milliseconds:
+profiler hooks (the listings and files `--jit-perf` itself makes), the JIT compiler (recorder,
+optimizer, assembler), frontend and interpreter; the hottest frames by self CPU time; the hottest
+JIT frames and under each its hottest instructions: the IR instruction (bytecode instruction in
+baseline code) its listing notes at the sampled address, read through the run's
+`/tmp/jit-<pid>.dump` and `/tmp/x2-jit-<pid>/`, its source line and the native code it calls (a
+sample below a JIT frame counts at the call instruction its return address follows); the native
+code JIT code calls with its busiest call sites; the program's hottest functions by `--cpu-prof`
+self time, with the lines sampled in them (JIT code counts at its loop polls); the event counts
+(starts by kind, installs, aborts, fall backs and retirements by reason, flushes, the busiest
+counted exits with the pc, bytecode instruction and source line each resumes at); and the
+`samply load` command that opens the profile. Samples are weighted by thread CPU time, so idle
+threads count nothing. Micro snippets run for milliseconds:
 raise `--rate` (default 4000 Hz) or `--iterations` for more samples. On macOS samply records the
 commands it launches without `samply setup` (which only matters for attaching with `--pid`).
 
