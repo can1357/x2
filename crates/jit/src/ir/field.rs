@@ -284,11 +284,16 @@ fields! {
     82 FrozenKeyFilter "frozen.key_filter" 110 U16 true,
     /// Mutable prototype slot of an exact `JsProtoDict`, after the dictionary content.
     83 DictPrototype "dict.prototype" 96 Val false,
+    /// The native callable's definition; a library's `close()` can replace it.
+    84 NativeDef "native.def" 16 Ptr true,
+    /// An exact typed array's JS expando storage (`undefined` until created).
+    85 JsTaExpandos "jsta.expandos" 96 Val false,
 }
 
 const _: () = {
     use objects::bytes::{ByteArray, Bytes};
 
+    assert!(Field::NativeDef.offset() as usize == objects::descr::NativeFunction::DEF_OFFSET);
     assert!(Field::DictShape.offset() as usize == objects::dict::Dict::SHAPE_OFFSET);
     assert!(Field::IntLow.offset() as usize == objects::int::INLINE_PAYLOAD_OFFSET);
     assert!(Field::IntHigh.offset() as usize == objects::int::INLINE_PAYLOAD_OFFSET + 8);
@@ -329,6 +334,7 @@ const _: () = {
         assert!(Field::JsTaLength.offset() as usize == payload + 16);
         assert!(Field::JsTaByteEnd.offset() as usize == payload + 24);
         assert!(Field::JsTaFlags.offset() as usize == payload + 33);
+        assert!(Field::JsTaExpandos.offset() as usize == payload + JsTypedArray::EXPANDOS_OFFSET);
     }
 };
 

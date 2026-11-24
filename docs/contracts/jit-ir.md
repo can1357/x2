@@ -1607,9 +1607,16 @@ returns control to the language implementation, including its coercions and exce
 | `is_integer`, `isInteger`, `isSafeInteger` | Immediate integers are integral and safe. Floats compare with their truncation and a finite or safe magnitude bound. JS nonnumbers return false without coercion. |
 | `int.bit_length()`, `Math.clz32` | `CLZ` uses the absolute widened Python magnitude or the JS `ToUint32` input. The Python low-bit idiom `(x & -x).bit_length()` uses `CTZ` and yields zero for `x == 0`. |
 
-String repetition shares a runtime kernel rather than a trace opcode: Python repeats
-code points; JavaScript limits the length in UTF-16 units and can join surrogate halves
-at copy boundaries. The kernel fills the result directly in either case.
+`JS_LOAD_METHOD` on an exact typed array can put the unbound native descriptor and the
+actual receiver in the call window. The trace checks the receiver class, own-property
+shadowing, and the kind prototype's keys and parent. Changing any lookup that would
+select another method exits before the call. A property read still yields the bound
+method; a loop over different instances need not allocate or guard a bound wrapper.
+
+String repetition shares a runtime kernel rather than a trace opcode. Python copies the
+source units at their stored width and doubles the initialized prefix. JavaScript uses
+the same path when UTF-16 decoding does not join surrogate halves, and otherwise decodes
+into the single result allocation. Its length limit is in UTF-16 units.
 
 **JS `Map`/`Set` leaves** (`record/calls/js_leaf.rs` `on_table`, `access::js_table`,
 `helpers::natives`). A `get`/`has` (Map) or `has` (Set) whose observed probe is short and
@@ -1753,10 +1760,10 @@ method descriptor whose definition has a sig:
   integer kind or `Ptr` an int, or a float whose value is an integer below 2^46 in magnitude,
   inside the kind's range (`U64`/`Ptr` below 2^63). Otherwise the call takes the generic path.
 
-It emits: the callee's identity guard; `XLOAD ptr` of the callee's definition word
-(`NativeFunction::DEF_OFFSET`, a `KPTR` into the rooted callee) guarded `EQ` the recorded
-definition (a closed `bun:ffi` library swaps the word inside a call, after which the load is
-re-read); a method descriptor's receiver type (`hdr.type` for an `obj`; other kinds are exact
+It emits: the callee's identity guard; `FLOAD native.def` on the rooted callee guarded `EQ`
+the recorded definition. Iterator advances and other unrelated field stores preserve this
+load; a call that can replace the definition (`bun:ffi` library close) invalidates it.
+Next: a method descriptor's receiver type (`hdr.type` for an `obj`; other kinds are exact
 by their tag); per argument its kind guard (the typed `SLOAD`), `CONV int→flt` for a float
 kind, `UNBOX bool` for `Bool`, and for an integer kind `CONV flt→int` (guarded: integral and
 immediate) of a float, `CONV int→i64` and `GE`/`LE` guards on the kind's bounds; then the call

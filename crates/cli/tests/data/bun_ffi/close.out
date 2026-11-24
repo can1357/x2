@@ -2,6 +2,7 @@
 3
 TypeError bun:ffi: cannot call 'sum' because its library was closed
 seen 5 null
+callback close 401 TypeError
 TypeError bun:ffi: cannot call 'add_i32' because its library was closed
 TypeError bun:ffi: cannot call 'fire_stored' because its library was closed
 failures 5000 add_i32 2 number

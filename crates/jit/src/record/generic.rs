@@ -71,7 +71,8 @@ fn guard_native_callee(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return Ok(());
     };
     if Gc::<Type>::downcast(callee).is_some() {
-        return calls::guard_identity(rec, r, callee);
+        calls::guard_identity(rec, r, callee)?;
+        return Ok(());
     }
     guard_type_is(rec, r, runtime(rec).type_of(callee))
 }

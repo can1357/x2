@@ -1853,13 +1853,16 @@ fn load_method(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<(Value, V
     }
     let key = if name.is_str() { name } else { js_to_string(rt, name)? };
     if let Some(found) = super::class_prototype::reparented_instance_lookup(rt, obj, key, true)? {
+        if let Some(method) = found && super::buffers::typed_array(&obj).is_some() {
+            return Ok(super::typed_array::method_window(obj, method));
+        }
         return Ok(with_receiver(found));
     }
     if uses_python_methods(rt, obj) {
         return python_method(rt, obj, key);
     }
-    if let Some(value) = super::typed_array::get_property(rt, obj, key)? {
-        return Ok(with_receiver(Some(value)));
+    if let Some(window) = super::typed_array::get_method(rt, obj, key)? {
+        return Ok(window);
     }
     if Gc::<Dict>::downcast(obj).is_some() {
         let found = match chain_lookup(rt, obj, key)? {

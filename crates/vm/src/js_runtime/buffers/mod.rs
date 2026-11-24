@@ -844,6 +844,9 @@ unsafe impl NativeObject for JsTypedArray {
 }
 
 impl JsTypedArray {
+    /// Payload-relative offset of the expando `Value`, for a compiled method lookup.
+    pub const EXPANDOS_OFFSET: usize = offset_of!(Self, expandos);
+
     fn with_core(core: ViewCore) -> Self {
         Self { core, expandos: Cell::new(Value::UNDEFINED) }
     }

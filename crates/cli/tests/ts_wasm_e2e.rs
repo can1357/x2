@@ -3946,6 +3946,60 @@ let coercions = 0;
 const boxed = { valueOf() { coercions++; return 258; } };
 check(hotTyped(bytes, 3 / 3, 9 / 3, boxed as any, 32) === 96 &&
       coercions === 32 && bytes[1] === 2, "coercible typed store falls back once");
+
+function hotTypedAt(views: any[], index: number, n: number): number {
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += views[i & 1].at(index);
+    return sum;
+}
+const first = new Int16Array([-2, 3]), second = new Int16Array([7]);
+const views = [first, second];
+check(hotTypedAt(views, -1, 128) === 640, "at uses the current receiver and length");
+check(Number.isNaN(hotTypedAt(views, -2, 2)), "negative out-of-range at");
+const extracted = first.at;
+first.at = second.at;
+check(hotTypedAt(views, -1, 2) === 14 && extracted(-1) === 3, "bound expando keeps its receiver");
+delete first.at;
+
+const kind = Int16Array.prototype;
+const shared = Object.getPrototypeOf(kind);
+const original = shared.at;
+check(original.call(second, -1) === 7, "borrowed at");
+first.at = original;
+check(hotTypedAt(views, -1, 2) === 10, "unbound expando takes the call receiver");
+delete first.at;
+let wrong = false;
+try { original.call({}, 0); } catch (e) { wrong = e instanceof TypeError; }
+check(wrong, "borrowed at rejects incompatible receiver");
+Object.defineProperty(kind, "at", {
+    configurable: true, get() { return () => this[0] + 10; }
+});
+check(hotTypedAt(views, -1, 2) === 25, "kind prototype getter receives the live view");
+delete kind.at;
+Object.setPrototypeOf(kind, { at() { return 19; } });
+check(hotTypedAt(views, -1, 2) === 38, "reparented kind prototype");
+Object.setPrototypeOf(kind, shared);
+shared.at = function () { return this[0]; };
+check(hotTypedAt(views, -1, 2) === 5, "shared descriptor replaced");
+shared.at = original;
+Object.setPrototypeOf(first, { at() { return 11; } });
+check(hotTypedAt(views, -1, 2) === 18, "reparented instance");
+class SubView extends Int16Array { at(i) { return 20; } }
+check(hotTypedAt([new SubView(1), second], -1, 2) === 27, "subclass override");
+
+const buffer = new ArrayBuffer(4, {maxByteLength: 8});
+const fixed = new Int16Array(buffer, 0, 2);
+fixed[1] = 17;
+check(hotTypedAt([fixed, fixed], -1, 128) === 2176, "live fixed view");
+buffer.resize(2);
+let shrunk = false;
+try { hotTypedAt([fixed, fixed], -1, 2); } catch (e) { shrunk = e instanceof TypeError; }
+check(shrunk, "at must reject an out-of-bounds view");
+buffer.resize(4);
+buffer.transfer();
+let detached = false;
+try { hotTypedAt([fixed, fixed], -1, 2); } catch (e) { detached = e instanceof TypeError; }
+check(detached, "at must reject a detached buffer");
 console.log("typed members ok");
 "#;
 
@@ -3961,6 +4015,11 @@ fn js_typed_array_member_traces_preserve_bounds_and_conversion() {
     );
     assert!(listing.lines().any(|line| line == "typed members ok"));
     assert_member_trace(&listing, &events, "hotTyped");
+    // The later prototype mutations may retire this trace; inspect its installed IR
+    // rather than requiring it to remain the live anchor at shutdown.
+    assert!(listing.split("[jit] ir\n").any(|ir|
+        ir.contains("jsta.expandos") && ir.contains("u16 XLOAD") && !ir.contains("CALLG")
+    ), "no direct Int16Array.at method lookup and element load:\n{listing}");
 }
 
 #[test]

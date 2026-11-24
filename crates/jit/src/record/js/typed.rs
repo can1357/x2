@@ -19,7 +19,7 @@ use crate::helpers::{self, ir_ok, members};
 use crate::ir::field::Field;
 use crate::ir::ops::{XLOAD_VALUE, conv_mode};
 use crate::ir::{IrOp, IrRef, IrType};
-use crate::record::{Abort, RecResult, Recorder};
+use crate::record::{Abort, Insn, RecResult, Recorder, access};
 
 /// The Number-kind payload of a typed array of any class.
 pub(super) fn number_array(object: &Value) -> Option<&JsTypedArray> {
@@ -151,6 +151,44 @@ fn store(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef, value: IrRef
     };
     rec.emit(IrOp::XSTORE, IrType::NIL, at.0, bits.0)?;
     Ok(())
+}
+
+/// Stage the VM's unbound descriptor with the actual typed-array receiver. The class
+/// version covers its namespace/MRO, but not the instance's own properties or changes
+/// to the kind prototype dict and its parent link; guard those independently.
+pub(super) fn load_method(rec: &mut Recorder, insn: &Insn, object: Value, name: Value) -> RecResult<bool> {
+    let Some(array) = buffers::typed_array(&object) else { return Ok(false) };
+    let rt = access::runtime_mut(rec);
+    let Some(plan) = typed_array::method_plan(rt, object, array, name) else { return Ok(false) };
+    let keys = objects::dict::keys_version(rt, plan.prototype);
+    if keys == 0 {
+        return Ok(false);
+    }
+    let proto = rec.kobj(plan.prototype.value(rt))?;
+    let receiver = rec.get(insn.b)?;
+    access::guard_shape(rec, receiver, object, plan.version)?;
+    let own = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::JsTaExpandos as u16)?;
+    if plan.has_expandos {
+        // VIEW_PROTOTYPE is set when metadata overrides the instance's prototype.
+        guard_flags(rec, receiver, array.flags())?;
+        let map = rec.emit(IrOp::UNBOX, IrType::DICT.guarded(), own.0, 0)?;
+        let key = rec.kobj(name)?;
+        let found = helpers::call(rec, helpers::DICT_LOOKUP, &[map, key])?;
+        let missing = rec.kval(Value::MISSING)?;
+        rec.guard(IrOp::EQ, found, missing)?;
+    } else {
+        // A prototype override would create the expando store, too.
+        let undefined = rec.kval(Value::UNDEFINED)?;
+        rec.guard(IrOp::EQ, own, undefined)?;
+    }
+    access::guard_keys_version(rec, proto, Some(plan.prototype), keys)?;
+    let parent = rec.emit(IrOp::FLOAD, IrType::VAL, proto.0, Field::DictPrototype as u16)?;
+    let expected = rec.constant(plan.parent)?;
+    super::guard_identity(rec, parent, expected)?;
+    let callee = rec.constant(plan.descriptor)?;
+    rec.set(insn.a, callee);
+    rec.set(insn.a + 2, receiver);
+    Ok(true)
 }
 
 /// `%TypedArray%.prototype.at`: the indexed read after resolving a negative index against

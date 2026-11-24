@@ -214,24 +214,38 @@ fn metadata(array: &JsTypedArray, key: Value) -> Option<Value> {
 /// namespace holds it.
 fn exact_named(rt: &mut Rt, receiver: Value, array: &JsTypedArray, key: Value) -> PyResult<Option<Value>> {
     let replaced = prototype_override(rt, receiver);
-    if replaced.is_none()
-        && let Some(value) = metadata(array, key)
-    {
-        return Ok(Some(value));
+    if replaced.is_none() {
+        if let Some(value) = metadata(array, key) {
+            return Ok(Some(value));
+        }
+        if Gc::<Str>::exact(key).is_some_and(|text| str_is(text, "prototype")) {
+            return Ok(Some(Value::UNDEFINED));
+        }
     }
-    if let Some(proto) = replaced {
-        return rooted(rt, 1, |rt, roots| {
-            roots.set(0, key);
-            Ok(Some(super::ops_helpers::lookup_chain(rt, proto, receiver, key, true)?.unwrap_or(Value::UNDEFINED)))
-        });
-    }
-    if Gc::<Str>::exact(key).is_some_and(|text| str_is(text, "prototype")) {
-        return Ok(Some(Value::UNDEFINED));
-    }
-    match builtin_prototype(rt, array.kind())? {
-        Some(proto) => dict::lookup(rt, proto, key),
-        None => Ok(None),
-    }
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, key);
+        let parent = if let Some(proto) = replaced {
+            proto
+        } else {
+            let Some(proto) = builtin_prototype(rt, array.kind())? else { return Ok(None) };
+            roots.set(1, proto.value(rt));
+            if let Some(property) = properties::own(rt, proto, key)? {
+                return property.read(rt, receiver).map(Some);
+            }
+            // Only the original Kind.prototype link continues through Python's MRO,
+            // where extracting a native descriptor returns the bound method as before.
+            let parent = properties::prototype_or_default(rt, proto);
+            if rt.type_of(receiver).base.get().is_none_or(|base| {
+                let shared = base.js_prototype.get();
+                !shared.is_obj() || parent == shared
+            }) {
+                return Ok(None);
+            }
+            parent
+        };
+        roots.set(1, parent);
+        Ok(Some(super::ops_helpers::lookup_chain(rt, parent, receiver, key, true)?.unwrap_or(Value::UNDEFINED)))
+    })
 }
 
 /// The accessors of `ArrayBuffer.prototype`/`SharedArrayBuffer.prototype` and
@@ -382,6 +396,68 @@ pub(super) fn define_named(rt: &mut Rt, receiver: Value, key: Value, requested: 
     })
 }
 
+/// A native descriptor reached by a plain typed array's named method lookup. The
+/// receiver class version pins the class namespace (including its `prototype` entry)
+/// and the descriptor in its MRO. The instance must still lack both an own property
+/// and a prototype override, and the kind prototype must lack the name and have the same parent.
+pub struct MethodPlan {
+    /// Version of the exact builtin receiver class.
+    pub version: u32,
+    /// Unbound descriptor; the call window supplies the actual receiver.
+    pub descriptor: Value,
+    /// Whether the expando storage exists (and needs a live check for shadowing).
+    pub has_expandos: bool,
+    /// Kind.prototype, a JsProtoDict.
+    pub prototype: Gc<Dict>,
+    /// The shared %TypedArray%.prototype.
+    pub parent: Value,
+}
+
+/// Probe the ordinary unbound descriptor case without binding, invoking a getter or
+/// coercing a key. Both the VM method window and its recording use this proof; property
+/// extraction deliberately does not. `array` is the native payload of `receiver`.
+pub fn method_plan(rt: &mut Rt, receiver: Value, array: &JsTypedArray, key: Value) -> Option<MethodPlan> {
+    use objects::attrs::{MethodPlan::Method, ShadowCheck};
+    use objects::descr::{NativeEntry, native_entry, receiver_fits};
+
+    if array.flags() & super::buffers::VIEW_PROTOTYPE != 0 || !is_builtin_instance(rt, receiver, array) {
+        return None;
+    }
+    let class = rt.type_of(receiver);
+    if super::class_prototype::reparented(rt, class) {
+        return None;
+    }
+    let Method { type_version, function, shadow: ShadowCheck::None } =
+        objects::attrs::probe_method(rt, receiver, key).ok()? else { return None };
+    let NativeEntry::Unbound { def, owner } = native_entry(function)? else { return None };
+    let text = Gc::<Str>::exact(key)?;
+    // Numeric keys, virtual properties and the hidden `prototype` name do not
+    // fall through to Python attributes, even if someone installed a descriptor.
+    if def.js_receiver || string_index(key).is_some() || is_fixed_name(text)
+        || str_is(text, "prototype") || !receiver_fits(class, owner)
+    {
+        return None;
+    }
+    let expandos = array.expandos();
+    if let Some(storage) = expandos
+        && dict::find_fast(rt, storage, key)?.is_some()
+    {
+        return None;
+    }
+    let proto = dict::lookup_fast(rt, super::type_namespace(class), rt.name(objects::Name::Prototype))??;
+    if !proto.is_obj() {
+        return None;
+    }
+    let prototype = super::exact_js_dict(rt, proto)?;
+    let parent = class.base.get()?.js_prototype.get();
+    if !parent.is_obj() || properties::prototype(rt, prototype) != Some(parent)
+        || dict::find_fast(rt, prototype, key)?.is_some()
+    {
+        return None;
+    }
+    Some(MethodPlan { version: type_version, descriptor: function, has_expandos: expandos.is_some(), prototype, parent })
+}
+
 /// `receiver[key]` for any typed array: elements for numeric keys (`undefined` out of
 /// bounds, never the prototype chain), the exact-instance named properties, else the
 /// ordinary named lookup. `None` for other receivers and for Symbol keys.
@@ -390,6 +466,33 @@ pub(super) fn define_named(rt: &mut Rt, receiver: Value, key: Value, requested: 
 /// Key conversion and lookup errors; allocation failures of BigInt elements.
 pub(super) fn get_property(rt: &mut Rt, receiver: Value, key: Value) -> PyResult<Option<Value>> {
     let Some(array) = payload(&receiver) else { return buffer_get(rt, receiver, key) };
+    get_typed_property(rt, receiver, array, key)
+}
+
+/// Method reads can stage an unbound descriptor without ever creating the short-lived
+/// bound native. All other values get exactly the property read's receiver convention.
+pub(super) fn get_method(rt: &mut Rt, receiver: Value, key: Value) -> PyResult<Option<(Value, Value)>> {
+    let value = if let Some(array) = payload(&receiver) {
+        if let Some(plan) = method_plan(rt, receiver, array, key) {
+            return Ok(Some((plan.descriptor, receiver)));
+        }
+        get_typed_property(rt, receiver, array, key)?
+    } else {
+        buffer_get(rt, receiver, key)?
+    };
+    Ok(value.map(|value| method_window(receiver, value)))
+}
+
+/// An expando or replacement prototype may supply a borrowed native descriptor
+/// directly (not a bound native). Give it the JS receiver, as `call_this` does;
+/// its ordinary descriptor call still checks the receiver's brand.
+pub(super) fn method_window(receiver: Value, value: Value) -> (Value, Value) {
+    let binds = super::binds_receiver(value)
+        || matches!(objects::descr::native_entry(value), Some(objects::descr::NativeEntry::Unbound { .. }));
+    (value, if binds { receiver } else { Value::NO_SELF })
+}
+
+fn get_typed_property(rt: &mut Rt, receiver: Value, array: &JsTypedArray, key: Value) -> PyResult<Option<Value>> {
     let Some(key) = property(rt, key)? else { return Ok(None) };
     let key = match key {
         Property::Index(Some(index)) => return array.get(rt, index).map(Some),

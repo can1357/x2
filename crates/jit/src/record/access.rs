@@ -134,7 +134,7 @@ pub(super) fn guard_type_is(rec: &mut Recorder, object: IrRef, ty: Gc<Type>) -> 
 /// Guard a recorded shape: identity belongs to each receiver, but the mutable version
 /// belongs to the class. Multiple instances in the trace share the latter guard (or
 /// its invalidation dependency). NEWOBJ's class identity forwards from the allocation.
-fn guard_shape(rec: &mut Recorder, object: IrRef, observed: Value, version: u32) -> RecResult<()> {
+pub(super) fn guard_shape(rec: &mut Recorder, object: IrRef, observed: Value, version: u32) -> RecResult<()> {
     let rt = runtime(rec);
     let class = rt.type_of(observed);
     let class_value = class.value(rt);

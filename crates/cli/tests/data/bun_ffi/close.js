@@ -19,6 +19,23 @@ fire_stored(5);
 callback.close();
 fire_stored(7);
 console.log("seen", seen, callback.ptr);
+// The same callable changes definition inside a callback, between two calls on one trace.
+// Keep the original library open so a stale cached entry would return instead of throwing.
+const transient = linkSymbols({ inc: { ptr: add_i32.ptr, args: ["i32", "i32"], returns: "i32" } });
+const inc = transient.symbols.inc;
+const closer = new JSCallback(i => { if (i === 200) transient.close(); }, { args: ["i32"] });
+store_cb(closer);
+let count = 0;
+try {
+  for (let i = 0; i < 256; ++i) {
+    count = inc(count, 1);
+    fire_stored(i);
+    count = inc(count, 1);
+  }
+} catch (e) {
+  console.log("callback close", count, e.name);
+}
+closer.close();
 opened.close();
 opened.close();
 for (const call of [() => add_i32(1, 2), () => fire_stored(1)]) {

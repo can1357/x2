@@ -270,6 +270,7 @@ pub fn lifetime(buf: &IrBuf, ins: IrIns, loc: Loc) -> Life {
             | Field::FuncKbase
             | Field::FuncEntry
             | Field::FuncCode
+            | Field::NativeDef
             | Field::FuncVersion
             | Field::FuncFastArity
             | Field::FuncGlobals

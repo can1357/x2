@@ -1917,6 +1917,9 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         // take the fast prototype path below.
         return generic::callg(rec, insn);
     }
+    if typed::load_method(rec, insn, object, name)? {
+        return Ok(());
+    }
     if let Some(wrapper) = js_runtime::class_method_wrapper(access::runtime(rec), object, text)
         && access::js_class_method(rec, insn, wrapper)?
     {

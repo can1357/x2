@@ -2599,9 +2599,8 @@ fn native_call(
 /// Guard a native callable and its replaceable definition word, shared by inline and typed calls.
 fn guard_target(rec: &mut Recorder, slot: usize, callee: Value, def: &objects::MethodDef) -> RecResult<()> {
     let target = value_ref(rec, slot)?;
-    guard_identity(rec, target, callee)?;
-    let at = access::kptr(rec, callee.addr() + NativeFunction::DEF_OFFSET)?;
-    let current = rec.emit(IrOp::XLOAD, IrType::PTR, at.0, crate::ir::ops::XLOAD_WIDTH)?;
+    let function = guard_identity(rec, target, callee)?;
+    let current = rec.emit(IrOp::FLOAD, IrType::PTR, function.0, Field::NativeDef as u16)?;
     let expected = access::kptr(rec, core::ptr::from_ref(def).addr())?;
     rec.guard(IrOp::EQ, current, expected)
 }
@@ -2917,8 +2916,8 @@ fn emit_extreme(rec: &mut Recorder, op: IrOp, slot: usize, items: Value) -> RecR
     best.ok_or(Abort("min/max of nothing"))
 }
 
-/// Guards that the ref `r` is the object `value` (rooted by the trace).
-pub(super) fn guard_identity(rec: &mut Recorder, r: IrRef, value: Value) -> RecResult<()> {
+/// Guards that `r` is `value` and returns the rooted object constant.
+pub(super) fn guard_identity(rec: &mut Recorder, r: IrRef, value: Value) -> RecResult<IrRef> {
     let constant = rec.kobj(value)?;
     let expected = if rec.ir().ty(r).base() == IrType::VAL {
         kval(rec, value)?
@@ -2928,7 +2927,8 @@ pub(super) fn guard_identity(rec: &mut Recorder, r: IrRef, value: Value) -> RecR
     if rec.ir().ty(r).base() != rec.ir().ty(expected).base() {
         return Err(Abort("callee of an unexpected type"));
     }
-    rec.guard(IrOp::EQ, r, expected)
+    rec.guard(IrOp::EQ, r, expected)?;
+    Ok(constant)
 }
 
 /// The `flt` of the number ref `x` (an `int` converts exactly).
