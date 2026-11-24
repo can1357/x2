@@ -1,7 +1,7 @@
 // Node Buffer: byte storage and Python buffer exports come from Uint8Array.
 import * as codec from "internal:buffer";
 import { Blob } from "internal:blob";
-import { codedError } from "internal:errors";
+import { codedError, invalidArgType } from "internal:errors";
 import { addNumericMethods } from "internal:buffer-numbers";
 
 type Encoding = "utf8" | "utf16le" | "latin1" | "ascii" | "hex" | "base64" | "base64url";
@@ -16,6 +16,56 @@ function encoding(name?: string): Encoding {
         case "base64": return "base64";
         case "base64url": return "base64url";
         default: throw codedError("ERR_UNKNOWN_ENCODING", `Unknown encoding: ${name}`, TypeError);
+    }
+}
+
+/** Node's `IndexOfOffset`: where a search for `needleLength` bytes starts in `length` bytes
+ * from `offset` (negative counts from the end); -1 when no position qualifies. */
+function searchStart(length: number, offset: number, needleLength: number, forward: boolean): number {
+    if (offset < 0) {
+        if (offset + length >= 0) return length + offset;
+        return forward || needleLength === 0 ? 0 : -1;
+    }
+    if (offset + needleLength <= length) return offset;
+    if (needleLength === 0) return length;
+    return forward ? -1 : length - 1;
+}
+
+/** Node's `bidirectionalIndexOf`: the first (`forward`) or last position at or after (before)
+ * `byteOffset` where `value` occurs in `buf` (a byte, a string in `enc`, or bytes); -1 if none.
+ * A UTF-16 string only matches at even positions. */
+function search(buf: Uint8Array, value: unknown, byteOffset: unknown, enc: unknown, forward: boolean): number {
+    if (typeof byteOffset === "string") {
+        enc = byteOffset;
+        byteOffset = undefined;
+    }
+    let offset = Math.min(Math.max(+(byteOffset as number), -0x80000000), 0x7fffffff);
+    offset = Number.isNaN(offset) ? (forward ? 0 : buf.length) : Math.trunc(offset);
+    if (typeof value === "number") {
+        const start = searchStart(buf.length, offset, 1, forward);
+        if (start < 0 || buf.length === 0) return -1;
+        const byte = (value >>> 0) & 0xff;
+        return forward ? Uint8Array.prototype.indexOf.call(buf, byte, start) : Uint8Array.prototype.lastIndexOf.call(buf, byte, start);
+    }
+    let needle: Uint8Array;
+    let utf16 = false;
+    if (typeof value === "string") {
+        const resolved = encoding(enc as string | undefined);
+        needle = encode(value, resolved);
+        utf16 = resolved === "utf16le";
+    } else if (value instanceof Uint8Array) {
+        needle = value;
+    } else {
+        throw invalidArgType("value", ["number", "string", "Buffer", "Uint8Array"], value);
+    }
+    let start = searchStart(buf.length, offset, needle.length, forward);
+    if (needle.length === 0) return start;
+    if (buf.length === 0 || start < 0) return -1;
+    for (;;) {
+        const found = forward ? codec.indexOf(buf, needle, start) : codec.lastIndexOf(buf, needle, start);
+        if (found === -1 || !utf16 || found % 2 === 0) return found;
+        start = forward ? found + 1 : found - 1;
+        if (start < 0) return -1;
     }
 }
 
@@ -133,6 +183,9 @@ export class Buffer extends Uint8Array {
     equals(other: Uint8Array): boolean { return codec.compare(this, other) === 0; }
     compare(other: Uint8Array): number { return codec.compare(this, other); }
     slice(start = 0, end = this.length): Buffer { return this.subarray(start, end); }
+    indexOf(value: unknown, byteOffset?: unknown, enc?: string): number { return search(this, value, byteOffset, enc, true); }
+    lastIndexOf(value: unknown, byteOffset?: unknown, enc?: string): number { return search(this, value, byteOffset, enc, false); }
+    includes(value: unknown, byteOffset?: unknown, enc?: string): boolean { return search(this, value, byteOffset, enc, true) !== -1; }
     copy(target: Uint8Array, targetStart = 0, start = 0, end = this.length): number {
         return codec.copyBytes(target, targetStart, this, start, end);
     }
