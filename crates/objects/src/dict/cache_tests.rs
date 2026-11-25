@@ -804,3 +804,54 @@ fn exhausted_key_version_counter_never_reuses_tags_or_issues_cache_poison() {
     rt.collect();
     rt.heap().verify().expect("heap");
 }
+
+/// A one-entry literal attached as descriptor metadata keeps sharing its template's keys.
+/// Removing the described key from the owner (`del`, the fast delete, `clear`) empties that
+/// literal alone: the template and its other literals keep the key, and the emptied table
+/// takes a descriptor again. A literal of more entries gets its own table when attached.
+#[test]
+fn removals_empty_a_shared_descriptor_literal_in_place() {
+    let mut runtime = TestRuntime::new();
+    abi::rooted(&mut *runtime.rt, 8, |rt, roots| {
+        let message = intern::intern_static(rt, "message").unwrap();
+        roots.set(0, message);
+        let other = intern::intern_static(rt, "other").unwrap();
+        roots.set(1, other);
+        roots.set(2, literal_template(rt, [message].into_iter()).unwrap());
+        for index in 0..4 {
+            roots.set(3 + index, new(rt).unwrap());
+            let owner = Gc::<Dict>::exact(roots[3 + index]).unwrap();
+            setitem(rt, owner, message, i(1)).unwrap();
+            setitem(rt, owner, other, i(2)).unwrap();
+        }
+        let owner = |roots: &abi::RootSlots<'_>, index: usize| Gc::<Dict>::exact(roots[3 + index]).unwrap();
+        for index in 0..3 {
+            let described = literal(rt, Gc::downcast(roots[2]).unwrap(), &[i(6)]);
+            super::set_metadata(rt, owner(roots, index), described).unwrap();
+        }
+        delitem(rt, owner(roots, 0), message).unwrap();
+        assert_eq!(super::remove_fast(rt, owner(roots, 1), message), Some(true));
+        clear(rt, owner(roots, 2));
+        for index in 0..3 {
+            let described = super::metadata(owner(roots, index)).expect("still attached");
+            assert_eq!(super::len(described), 0);
+            assert_eq!(lookup(rt, described, message).unwrap(), None);
+        }
+        let fresh = literal(rt, Gc::downcast(roots[2]).unwrap(), &[i(7)]);
+        assert_eq!(lookup(rt, fresh, message).unwrap(), Some(i(7)));
+        let emptied = super::metadata(owner(roots, 0)).unwrap();
+        setitem(rt, emptied, message, i(3)).unwrap();
+        assert_eq!(lookup(rt, emptied, message).unwrap(), Some(i(3)));
+
+        roots.set(7, literal_template(rt, [message, other].into_iter()).unwrap());
+        let pair = literal(rt, Gc::downcast(roots[7]).unwrap(), &[i(4), i(5)]);
+        super::set_metadata(rt, owner(roots, 3), pair).unwrap();
+        delitem(rt, owner(roots, 3), message).unwrap();
+        assert_eq!(super::len(pair), 1);
+        assert_eq!(lookup(rt, pair, other).unwrap(), Some(i(5)));
+        let again = literal(rt, Gc::downcast(roots[7]).unwrap(), &[i(8), i(9)]);
+        assert_eq!(lookup(rt, again, message).unwrap(), Some(i(8)));
+        rt.collect();
+        rt.heap().verify().expect("heap");
+    });
+}
