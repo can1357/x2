@@ -610,9 +610,10 @@ pub struct Trace {
     pub tail: Cell<Option<u32>>,
     /// The guarded destination of a tail link that polls, set once after installation.
     pub link_poll_target: Cell<Option<u32>>,
-    /// Resume instruction addresses of installed sides in this root's tree (including
-    /// unlinked sides). The address distinguishes equal offsets in different inlinees.
-    pub side_sites: RefCell<Vec<usize>>,
+    /// Resume instruction address and inlined-frame depth of each installed side in this
+    /// root's tree (including unlinked sides). The address distinguishes equal offsets in
+    /// different inlinees; the depth, one function unrolled at several depths (ADR 0162).
+    pub side_sites: RefCell<Vec<(usize, usize)>>,
     /// Machine-code bytes installed by those side traces, including exit stubs.
     pub side_bytes: Cell<usize>,
     /// The stitch point a stitch-ended trace's tail leads to: the word after the call the

@@ -609,7 +609,10 @@ now; a loop that runs past 4056 passes during an import is traced.
   (100, `maxside`) or once the installed side code reaches 128 KiB. The byte budget
   also limits compilation in trees with a few large side traces. Within one tree at most
   two sides install at a resume instruction (including starts inside inlined functions,
-  distinguished by code address). Unlinking a side does not refund the budget. A
+  distinguished by code address and inlined-frame depth, so recursion unrolled to several
+  depths gets a budget per depth). Return links of an outermost frame returning into its own
+  code are exempt: recursion needs one per self-call (PLB binarytrees' `createTree` returns
+  into both its calls and `main`; capped, it ran 2.7× slower). Unlinking a side does not refund the budget. A
   side starting at a JS dictionary's `JS_GET_PROP`, `JS_GET_ELEM`, or `JS_LOAD_METHOD`
   already took an exit there, so even the first side reads a string-keyed own data
   property without specializing its layout: a plain-dict probe, or a descriptor-aware

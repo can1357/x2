@@ -2903,7 +2903,8 @@ impl Engine {
         linked.set(id);
         // The tree grew: its root's short-run account starts over.
         let root = parent_trace.root();
-        root.side_sites.borrow_mut().push(start.pc.addr());
+        let depth = parent_trace.snapshots.get(parent.exit as usize).map_or(0, |snapshot| snapshot.frames.len());
+        root.side_sites.borrow_mut().push((start.pc.addr(), depth));
         root.side_bytes.update(|bytes| bytes + len);
         root.runs.set(0);
         root.window.set((0, 0));
@@ -3558,7 +3559,8 @@ impl Engine {
             // the caller it returns to, and different calls return to different callers. A
             // loop tail too, until its loop has a trace to link to.
             let grow_return = trace.returns.get() && !self.options.knobs().noreclink
-                && Self::site_sides(root, trace.code.at(snapshot.pc)) < MAX_SITE_SIDES;
+                // SAFETY: the exit's BASE is the returning frame, live on the value stack.
+                && !unsafe { Self::site_full(root, trace.code, (trace.code.at(snapshot.pc), snapshot.frames.len()), state.base()) };
             let rearm = if grow_return
                 || trace.stitch.get().is_some()
                 || (loop_tail && !linked)
@@ -3880,7 +3882,8 @@ impl Engine {
                     .canon()
                     .get(snapshot.pc as usize)
                     .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)))
-                && Self::site_sides(root, resume) < MAX_SITE_SIDES;
+                // SAFETY: the exit restored and published the returning frame at its BASE.
+                && !unsafe { Self::site_full(root, trace.code, (resume, 0), state.base()) };
             // A trace that is a bare return link (it starts at the `RETURN`: a side trace, or a
             // root stitch after a call, which a callee's return link enters) whose caller guard
             // fails returns into another caller: its side trace would be a return link too, into
@@ -4528,8 +4531,25 @@ impl Engine {
 
     /// Count installs, not attempts or live links. The list is bounded by MAX_SIDE,
     /// allocated only on roots that actually grow, and discarded with the root.
-    fn site_sides(root: &Trace, pc: *const Ins) -> usize {
-        root.side_sites.borrow().iter().filter(|&&site| site == pc.addr()).count()
+    fn site_sides(root: &Trace, (pc, depth): (*const Ins, usize)) -> usize {
+        root.side_sites.borrow().iter().filter(|&&site| site == (pc.addr(), depth)).count()
+    }
+
+    /// Whether `root`'s tree used its [`MAX_SITE_SIDES`] side traces resuming at `pc` of
+    /// `code`. Return links of a frame returning into its own code are exempt: recursion needs
+    /// one per self-call (binarytrees' `createTree` returns into both of its calls and into
+    /// `main`), those are few, and [`MAX_SIDE`] and `MAX_SIDE_BYTES` still bound the tree.
+    ///
+    /// # Safety
+    /// `base` is the published base of the frame running `code` at `pc`.
+    unsafe fn site_full(root: &Trace, code: Gc<Code>, (pc, depth): (*const Ins, usize), base: *mut Value) -> bool {
+        Self::site_sides(root, (pc, depth)) >= MAX_SITE_SIDES
+            && !(code
+                .offset_of(pc)
+                .and_then(|at| code.canon().get(at as usize))
+                .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)))
+                // SAFETY: caller contract.
+                && unsafe { return_continuation(base) }.is_some_and(|(caller, _)| caller == code))
     }
 
     /// Starts recording a side trace of the hot exit `exitno` of `trace`, which resumed the
@@ -4576,8 +4596,15 @@ impl Engine {
         let root = trace.root();
         // Restored generator exits start at the consumer, not the inner guard. They
         // have their own chain accounting and retirement below.
-        let siblings = if snapshot.generators.is_empty() { Self::site_sides(root, resume) } else { 0 };
-        if siblings >= MAX_SITE_SIDES
+        // An outermost exit resumes in the loop frame, published at the thread's BASE.
+        // SAFETY: the exit restored that frame before calling here.
+        let site_full = snapshot.generators.is_empty()
+            && if snapshot.frames.is_empty() {
+                unsafe { Self::site_full(root, trace.code, (resume, 0), vm.rt.thread().base) }
+            } else {
+                Self::site_sides(root, (resume, snapshot.frames.len())) >= MAX_SITE_SIDES
+            };
+        if site_full
             || root.side_sites.borrow().len() >= MAX_SIDE || root.side_bytes.get() >= MAX_SIDE_BYTES
         {
             // A few large branches can use the budget before the trace count does.
