@@ -19,12 +19,51 @@ function literalObjects(n) {
     check(kept[n - 1] !== kept[0] && kept[n - 1].lastIndex === 3, "independent regexp identity");
 }
 literalObjects(160);
+function literalMatch(text, keep) {
+    const re = /(?<letter>[a-z])(x)?/di;
+    const m = text.match(re);
+    if (keep) return [re, m];
+    return m ? m[1] : null;
+}
+for (let i = 0; i < 150; i++) check(literalMatch("0Ax", false) === "A", "fresh literal match");
+check(literalMatch("00", false) === null, "fresh literal miss");
+const [keptRe, got] = literalMatch("0Z", true);
+check(keptRe.lastIndex === 0 && keptRe.flags === "di" && got[1] === "Z" && got[2] === undefined
+    && got.index === 1 && got.input === "0Z" && got.groups.letter === "Z"
+    && got.indices[1][0] === 1 && got.indices[1][1] === 2, "literal and match array on exit");
+let indexReads = 0;
+const observedIndex = {valueOf() { ++indexReads; return 0; }};
+for (let i = 0; i < 40; ++i) {
+    const re = /(x)/;
+    re.lastIndex = observedIndex;
+    check("x".match(re)[1] === "x", "nonfresh literal still coerces lastIndex");
+}
+check(indexReads === 40, "one coercion per match");
+Object.defineProperty(RegExp.prototype, Symbol.match, {configurable: true, value() { return ["hook", "overridden"]; }});
+try { check(literalMatch("0Ax", false) === "overridden", "fresh literal checked the protocol"); }
+finally { delete RegExp.prototype[Symbol.match]; }
+function literalDelete(s, keep) {
+    const re = /[^a-z]+/gi;
+    const result = s.replace(re, "");
+    return keep ? [re, result] : result;
+}
+for (let i = 0; i < 160; ++i) check(literalDelete("a .ÄA", false) === "aA", "fresh literal deletion");
+check(literalDelete("A😀b", false) === "Ab", "wide deletion side exit");
+check(literalDelete("a!".repeat(40), false) === "a".repeat(40), "long deletion side exit");
+const [keptDelete, keptText] = literalDelete("A-b", true);
+check(keptText === "Ab" && keptDelete.flags === "gi" && keptDelete.lastIndex === 0, "escaped global literal");
+Object.defineProperty(RegExp.prototype, Symbol.replace, {configurable: true, value() { return "hook"; }});
+try { check(literalDelete("a!", false) === "hook", "replace override after recording"); }
+finally { delete RegExp.prototype[Symbol.replace]; }
 const runs = /[^\p{Letter}\p{Number}]+/gu;
 runs.lastIndex = 17;
 check(repeat(250, "é!!à 0--", runs, " ") === "é à 0 " && runs.lastIndex === 0, "global Latin-1 runs");
 check(repeat(40, "a b c", runs, " ") === "a b c", "only identity replacements");
 check(repeat(40, "a!!b  c", runs, "") === "abc", "deletion");
 check(sub("!".repeat(64), runs, "") === "", "delete every bit");
+check(sub("!é".repeat(32), runs, "") === "é".repeat(32), "compact 32 disjoint runs");
+check(sub("é!".repeat(32), /!+/gy, "") === "é!".repeat(32), "sticky deletion stops at initial miss");
+check(sub("!z".repeat(33), runs, "") === "z".repeat(33), "long deletion fallback");
 check(sub("a".repeat(62) + "!é", runs, "") === "a".repeat(62) + "é", "retained Latin-1 tail");
 check(sub("!".repeat(63) + "x", /!*/gy, "") === "x", "empty sticky match at the last byte");
 check(repeat(40, "!!", runs, "long") === "long", "expansion");

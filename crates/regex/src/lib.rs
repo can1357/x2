@@ -297,6 +297,16 @@ impl CompiledRegex {
         self.exec_classified(classify(input, end), start, end, opts, true, Vec::new())
     }
 
+    /// Exact byte membership when the complete expression is one maximal run
+    /// of a consuming atom. Valid for Latin-1 subjects, including folded and
+    /// negated classes. Unlike a start-byte prefilter, this describes the whole
+    /// match, so global deletion can compact the surviving bytes without spans.
+    pub fn greedy_latin1_run_mask(&self) -> Option<&[u64; 4]> {
+        if matches!(self.hir.root, hir::Expr::RepeatAtom { min: 1, max: u32::MAX, greedy: true, .. }) {
+            self.analysis.start_bytes.as_ref()
+        } else { None }
+    }
+
     /// Visit non-overlapping whole matches in a byte subject, starting at zero. An empty
     /// match advances one byte; an anchored (sticky) search stops at the first miss.
     /// Capture registers remain private, so native execution can reuse them across matches.
@@ -304,9 +314,7 @@ impl CompiledRegex {
         // A whole greedy repetition of a single consuming atom needs neither
         // capture storage nor a matcher invocation for every run. The byte
         // projection includes folding and negation; wider inputs never use it.
-        if let hir::Expr::RepeatAtom { min: 1, max: u32::MAX, greedy: true, .. } = self.hir.root
-            && let Some(mask) = self.analysis.start_bytes
-        {
+        if let Some(mask) = self.greedy_latin1_run_mask() {
             let member = |byte: u8| mask[(byte >> 6) as usize] & (1_u64 << (byte & 63)) != 0;
             let mut at = 0;
             while at < bytes.len() {

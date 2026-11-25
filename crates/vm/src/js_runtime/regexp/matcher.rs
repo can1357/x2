@@ -112,6 +112,13 @@ pub(super) fn compile(pattern: Pattern, mode: Mode, unicode: bool, sets: bool) -
 }
 
 impl Program {
+    pub(super) fn greedy_latin1_run_mask(&self) -> Option<&[u64; 4]> {
+        match &self.engine {
+            Engine::Regular(re) => re.greedy_latin1_run_mask(),
+            Engine::Extended { .. } => None,
+        }
+    }
+
     /// Negative proof for primitive string operations; a candidate is never
     /// itself treated as a match. Nullable patterns need the ordinary matcher.
     pub(super) fn excludes_bytes(&self, bytes: &[u8]) -> bool {

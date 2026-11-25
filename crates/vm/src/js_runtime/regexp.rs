@@ -918,6 +918,70 @@ fn cached_protocol(rt: &Rt, re: Value) -> bool {
         && PROTOCOL_FREE.get() == (ty.as_ptr().addr(), ty.version.get(), keys)
 }
 
+/// Metadata for intrinsic matching or deletion with a fresh literal. The caller proves its
+/// initialization from its own IR. Prototype changes must still invalidate the
+/// class/version and Object.prototype key guards before matching the program.
+pub fn fresh_op_plan(rt: &Rt, re: Value, delete: bool) -> Option<(Gc<Dict>, [(u16, Value); 4])> {
+    if !is_plain(rt, re) || !trace_replaceable(rt, re) {
+        return None;
+    }
+    let cap = instance::fresh_layout(rt.type_of(re))?.capacity;
+    let proto = Gc::<Dict>::exact(super::state_rt(rt, &super::JS_OBJECT_PROTO_KEY))?;
+    let payload = instance::field(rt, re, PROGRAM);
+    let compiled = native::get::<Compiled>(&payload)?;
+    let program = compiled.program.get()?;
+    if compiled.flags.sticky || compiled.flags.global != delete
+        || (delete && program.greedy_latin1_run_mask().is_none())
+    {
+        return None;
+    }
+    // Compare all four initialization stores, not just the compiled payload.
+    // In particular, an intervening assignment to lastIndex can have coercion
+    // side effects even when matching ignores the resulting number.
+    let field = |f, v| Some((u16::try_from(cap + f as usize).ok()?, v));
+    Some((proto, [
+        field(SOURCE, instance::field(rt, re, SOURCE))?,
+        field(FLAGS, instance::field(rt, re, FLAGS))?,
+        field(PROGRAM, payload)?,
+        field(LAST_INDEX, int_value(0))?,
+    ]))
+}
+
+/// Executes the immutable program directly for a plain fresh, non-global,
+/// non-sticky literal. Neither the subject nor `lastIndex` needs coercion, and
+/// all protocol lookups have already been guarded. A hit produces the ordinary
+/// complete match array, including named/indices properties and capture holes.
+///
+/// # Safety
+/// `payload` is the rooted, initialized `Compiled` of a non-global `fresh_op_plan`.
+pub unsafe fn fresh_match(rt: &mut Rt, payload: Value, text: Gc<Str>) -> PyResult<Value> {
+    // SAFETY: the recorder rooted the exact recipe payload.
+    let compiled = unsafe { native::get_unchecked::<Compiled>(&payload) };
+    let program = compiled.program.get().expect("warmed literal program");
+    let wide = OnceCell::new();
+    let units = subject_input(&text, compiled.flags.full_unicode(), &wide);
+    match find_match(program, compiled.flags, units, 0) {
+        Some(found) => match_array(rt, program, compiled.flags, text.value(rt), units, &found),
+        None => Ok(Value::NONE),
+    }
+}
+
+/// Delete a global literal's complete positive class runs without constructing
+/// its wrapper or touching `lastIndex` (the fresh value and the final value
+/// are both zero). Decline before any effect on a non-short or wide string.
+///
+/// # Safety
+/// `payload` is the rooted, initialized `Compiled` of a deletion `fresh_op_plan`.
+pub unsafe fn fresh_delete(rt: &mut Rt, payload: Value, text: Gc<Str>) -> PyResult<Value> {
+    let Some(bytes) = string::narrow_units(&text).filter(|b| b.len() <= 64) else {
+        return Ok(Value::UNBOUND);
+    };
+    // SAFETY: the recorder rooted the exact recipe payload, with this run mask.
+    let compiled = unsafe { native::get_unchecked::<Compiled>(&payload) };
+    let mask = compiled.program.get().and_then(|p| p.greedy_latin1_run_mask()).expect("literal class runs");
+    compact_deleted_bytes(rt, text.value(rt), bytes, mask)
+}
+
 /// Inputs for recording the no-separator case of a split with its default
 /// limit. Guard the class, root prototype keys, empty instance dictionary and
 /// compiled payload before using the pure search proof.
@@ -1697,6 +1761,26 @@ fn replace_match_callbacks(
     }).map_err(|_| rt.raise(objects::Exc::MemoryError, objects::ErrArg::Empty))?
 }
 
+/// The empty global replacement of positive class runs, for a short Latin-1
+/// input. Span boundaries are not observable. Write a candidate at the output
+/// cursor, advancing it only for a surviving byte: one scan, at most one copy,
+/// and no staging allocation (including the unchanged/all-deleted outcomes).
+fn compact_deleted_bytes(rt: &mut Rt, subject: Value, bytes: &[u8], remove: &[u64; 4]) -> PyResult<Value> {
+    use core::mem::MaybeUninit;
+    let mut scratch = [MaybeUninit::<u8>::uninit(); u64::BITS as usize];
+    let slots = &mut scratch[..bytes.len()];
+    let mut count = 0usize;
+    for &b in bytes {
+        // SAFETY: before processing byte i, at most i bytes have survived.
+        unsafe { slots.get_unchecked_mut(count) }.write(b);
+        count += usize::from(remove[usize::from(b >> 6)] & (1_u64 << (b & 63)) == 0);
+    }
+    if count == bytes.len() { return Ok(subject); }
+    // SAFETY: the surviving bytes were initialized consecutively, in source order.
+    let kept = unsafe { core::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), count) };
+    string::from_latin1(rt, kept)
+}
+
 /// `subject.replace(re, replacement)` / `replaceAll`.
 ///
 /// # Errors
@@ -1741,6 +1825,9 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                     }
                     set_last_index(rt, re, 0)?;
                     if literal.is_empty() && bytes.len() <= u64::BITS as usize {
+                        if !flags.sticky && let Some(mask) = program.greedy_latin1_run_mask() {
+                            return compact_deleted_bytes(rt, subject, bytes, mask);
+                        }
                         // One bit per input unit gives the exact output length and
                         // retained spans without a heap-allocated staging string.
                         let mut removed = 0u64;

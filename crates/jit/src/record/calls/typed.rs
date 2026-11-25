@@ -92,9 +92,9 @@ pub(super) fn record(
             let slot = rec.emit(IrOp::IREF, IrType::PTR, object.0, index)?;
             rec.emit(IrOp::ISTORE, IrType::NIL, slot.0, value.0)?;
         }
-        // These are physical trailing fields, not appendable inline attributes:
-        // the generic instance snapshot recipe must not sink this allocation.
-        rec.emit(IrOp::USE, IrType::NIL, object.0, 0)?;
+        // The exit recipe sets trailing fields of the new shell using its fixed
+        // physical capacity. A consumer using only the immutable program need
+        // not allocate the JS wrapper, but an escaping literal is always real.
         rec.set(insn.a, object);
         return Ok(true);
     }

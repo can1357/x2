@@ -128,6 +128,13 @@ pub(super) fn record(
     if positional_next {
         iter_first::observe_step(rec, insn, receiver, callee, def);
     }
+    if let Some(text) = recv_slot
+        && ((leaf == JsLeaf::StringMatch && args.len() == 1) || (leaf == JsLeaf::StringReplace && args.len() == 2))
+        && let Some(result) = fresh_regexp(rec, text, args.clone(), leaf == JsLeaf::StringReplace)?
+    {
+        rec.set(insn.a, result);
+        return Ok(true);
+    }
     let result = if leaf == JsLeaf::ReflectGet {
         let Some(result) = crate::record::js::reflect_get(rec, args.start, args.start + 1)? else { return Ok(false); };
         result
@@ -186,6 +193,63 @@ pub(super) fn record(
     };
     rec.set(insn.a, result);
     Ok(true)
+}
+
+/// Execute a freshly initialized literal using its immutable program. An
+/// escaping wrapper still materializes; otherwise object sinking removes it.
+fn fresh_regexp(rec: &mut Recorder, text_slot: usize, args: Range<usize>, delete: bool) -> RecResult<Option<IrRef>> {
+    let Some(object) = rec.peek(args.start) else { return Ok(None) };
+    if object.is_const() || rec.ir().op(object) != IrOp::NEWOBJ { return Ok(None); }
+    if delete {
+        // A known empty replacement cannot invoke a replacer or substitute
+        // captures. A different dynamic string must take its normal path.
+        let Some(r) = rec.peek(args.start + 1).filter(|r| r.is_const()) else { return Ok(None) };
+        let Some(bits) = rec.ir().const_bits(r) else { return Ok(None) };
+        if !Gc::<Str>::exact(Value::from_bits(bits)).is_some_and(|s| string::len(s) == 0)
+            || !Gc::<Str>::exact(rec.value(text_slot)).is_some_and(|s|
+                string::narrow_units(&s).is_some_and(|b| b.len() <= 64))
+        {
+            return Ok(None);
+        }
+    }
+    let pattern = rec.value(args.start);
+    let Some((proto, fields)) = vm::js_runtime::regexp_fresh_op_plan(runtime(rec), pattern, delete)
+        else { return Ok(None); };
+    let class = runtime(rec).type_of(pattern);
+    let ty = class.value(runtime(rec));
+    let ir = rec.ir();
+    if ir.const_bits(ir.ins(object).ref1()) != Some(ty.to_bits()) { return Ok(None); }
+    // Only the four literal initialization stores may have happened. Reject
+    // all intervening calls and stores, including a later write to lastIndex.
+    let mut expected = fields.iter();
+    for i in (object.0 + 1)..ir.nins().0 {
+        let ins = ir.ins(IrRef(i));
+        let op = ins.op();
+        if op == IrOp::ISTORE {
+            let at = ir.ins(ins.ref1());
+            let Some(&(field, value)) = expected.next() else { return Ok(None) };
+            if at.op() != IrOp::IREF || at.ref1() != object || at.op2 != field
+                || ir.const_bits(ins.ref2()) != Some(value.to_bits()) { return Ok(None); }
+        } else if op.is_memory_store() || op.is_call_point() || op == IrOp::POLL { return Ok(None); }
+    }
+    if expected.next().is_some() { return Ok(None); }
+    let text = rec.get(text_slot)?;
+    if rec.ty(text) != IrType::STR { return Ok(None); }
+    let klass = rec.kobj(ty)?;
+    let version = class.version.get();
+    crate::deps::guard_version(rec, ty, klass, Field::TypeVersion, version, version)?;
+    let root = rec.kobj(proto.value(runtime(rec)))?;
+    access::guard_keys_version(rec, root, Some(proto), proto.keys_version.get())?;
+    let [_, _, (_, payload), _] = fields; // source, flags, program, lastIndex
+    let program = rec.kobj(payload)?;
+    let program = rec.boxed(program)?;
+    let helper = if delete { natives::JS_LITERAL_DELETE } else { natives::JS_LITERAL_MATCH };
+    let result = helpers::call(rec, helper, &[program, text])?;
+    if delete {
+        let unbound = rec.kval(Value::UNBOUND)?;
+        rec.guard(IrOp::NE, result, unbound)?;
+    }
+    Ok(Some(result))
 }
 
 /// A collection leaf on the exact `Map`/`Set` `receiver` (in slot `recv_slot`, or bound), run

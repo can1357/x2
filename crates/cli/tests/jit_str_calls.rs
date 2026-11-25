@@ -73,6 +73,8 @@ fn javascript_regexp_replace_traces_with_last_index_and_protocol_guards() {
     same_everywhere(program, "regexp replace ok\n");
     let (listing, log) = run(&["--jit=on", "--baseline=off", "--jit-hotloop=3", "--jit-dump=ir,trace"], program);
     assert!(listing.contains("call:js_regexp_replace"), "missing RegExp replace leaf:\n{listing}\n{log}");
+    assert!(listing.contains("call:js_literal_match"), "fresh RegExp unnecessarily materialized:\n{listing}\n{log}");
+    assert!(listing.contains("call:js_literal_delete"), "fresh class-run deletion not lowered:\n{listing}\n{log}");
 }
 
 /// `sep.join(s.split(old))` becomes one `str_split_join` and `len(s.encode(...))` one

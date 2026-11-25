@@ -431,6 +431,20 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | | `UNPACK_EX` | exact tuple of the observed length (middle ≤ 12 items): its items (forwarded from a trace `NEWTUPLE`), the middle a sinkable `NEWLIST`; exact list of at least C + X items: `GE` length guard, leading `ALOAD`s, trailing ones from `len − k`, the middle through `slice_get`; else G |
 | | JS `CALL` of the `JsControl` intrinsic | array ops over an exact list with a zero header word and the builtin `Array.prototype[@@iterator]` (`Array.prototype` keys guarded or depended on): `BindStart` of a long enough list is the list (the `JS_BR_CMP` identity folds), otherwise and `LoopIter` a `NEWOBJ` array value iterator (sinkable); `BindNext`/`BindSkip` and `ITER_NEXT` of one: `IREF` field loads, `ABC`, `ALOAD`, index store; `BindRest` `slice_get`; `BindClose` nothing (an iterator behind the class's and `Object.prototype`'s keys: no `return`); `ArraySpread` of a list `list_extend`; `Enum` of a plain dict/list/str the `js_for_in` helper; `ArrayIntact` (an array literal destructured from its element registers) `true` behind the same keys; else G (`record/js/control.rs`) |
 
+For `String.match` on a fresh non-global/non-sticky RegExp, the recorder can pass
+its immutable compiled program directly to `js_literal_match`. The class and
+`Object.prototype` are guarded, the subject is an exact string, and no operation
+between literal initialization and the call can have exposed or changed the
+wrapper. Its trailing fields use the normal sunk-instance replay on exit. No
+match value is guessed: a miss returns null and a hit still produces the full
+match array with captures, groups, and (when requested) indices.
+For a fresh global, non-sticky literal whose whole expression is one greedy
+positive class run, a constant empty replacement on a short Latin-1 string
+uses `js_literal_delete`. It copies surviving units in order without spans or
+lastIndex traffic (both the initial and final index are zero). A wide or long
+string exits before allocation or observable work. Both lowerings require the
+literal's exact four initialization stores and exclude intervening effects.
+
 For a default-limit `split` on a traced RegExp literal, a pure Latin-1 prefilter
 miss returns a fresh singleton list containing the original string.
 Possible separators (including zero-width ones) or changed matcher
@@ -1976,7 +1990,8 @@ can address the function's closure cells directly; their contents are still live
 Other method loads guard the callee's `this` convention. A JS RegExp literal uses a constant
 recipe, not a constructor call. The typed entry populates the realm's weak recipe cache;
 a trace of a warm constant recipe roots the compiled payload directly and initializes a
-fresh, unsunk instance with the original source, flags and zero `lastIndex`. Allocation
+fresh instance with the original source, flags and zero `lastIndex`. If it does not
+escape, those same trailing fields can be restored on an exit instead. Allocation
 observation and class-version changes use the normal guards. String trim, case conversion, indexing, slice
 and `padStart` have boxed typed entries for their common arities; they declare callbacks
 because borrowed receivers and arguments may run JS coercions.

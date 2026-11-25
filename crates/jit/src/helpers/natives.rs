@@ -13,6 +13,10 @@ super::js_helpers!(natives;
     JS_DEEP_EQUALS => ("js_deep_equals", deep_equals, &[TH, VL, VL, VL], IrType::VAL, Effects::LOAD),
     /// Fixed-arity math, string, and read-only array/object operations.
     JS_LEAF => ("js_leaf", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
+    /// A non-global literal match on an exact string; only the result is allocated.
+    JS_LITERAL_MATCH => ("js_literal_match", literal_match, &[TH, VL, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
+    /// Fresh global class-run regexp, empty replacement, short Latin-1 subject.
+    JS_LITERAL_DELETE => ("js_literal_delete", literal_delete, &[TH, VL, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
     /// Intrinsic RegExp replacement may write `lastIndex`; a declined call changes nothing.
     JS_REGEXP_REPLACE => ("js_regexp_replace", regexp_replace, &[TH, VL, VL, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE)),
@@ -133,6 +137,16 @@ unsafe extern "C" fn deep_equals(th: *mut Thread, a: Value, b: Value, strict: Va
 unsafe extern "C" fn regexp_replace(th: *mut Thread, subject: Value, pattern: Value, replacement: Value) -> u64 {
     // SAFETY: the trace owns the running thread and roots all operands.
     to_abi(JsLeaf::StringReplace.run(unsafe { runtime(th) }, subject, pattern, replacement))
+}
+
+unsafe extern "C" fn literal_match(th: *mut Thread, program: Value, subject: Gc<objects::string::Str>) -> u64 {
+    // SAFETY: the trace owns `th`, roots the private program and holds the string live.
+    to_abi(unsafe { vm::js_runtime::regexp_fresh_match(runtime(th), program, subject) })
+}
+
+unsafe extern "C" fn literal_delete(th: *mut Thread, program: Value, subject: Gc<objects::string::Str>) -> u64 {
+    // SAFETY: the trace owns `th`, roots the private program and holds the string live.
+    to_abi(unsafe { vm::js_runtime::regexp_fresh_delete(runtime(th), program, subject) })
 }
 
 extern "C" fn regexp_split_miss(program: Value, subject: Gc<objects::string::Str>) -> i64 {

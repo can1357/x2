@@ -75,7 +75,7 @@ mod properties;
 pub(crate) mod proxy;
 mod type_checks;
 mod regexp;
-pub use regexp::regexp_literal_plan;
+pub use regexp::{fresh_delete as regexp_fresh_delete, fresh_match as regexp_fresh_match, fresh_op_plan as regexp_fresh_op_plan, regexp_literal_plan};
 pub mod event_loop;
 mod remote;
 mod protos;
