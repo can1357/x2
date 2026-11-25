@@ -1,12 +1,8 @@
-//! Executable memory allocator for compiled regex machine code.
+//! Executable storage for immutable backtracking and DFA kernels.
 //!
-//! Code pages come from [`pal::memory::allocate_code`] and are published with
-//! [`pal::memory::seal_code`], which owns the platform W^X transition (`MAP_JIT` on macOS
-//! `AArch64`, RW→RX elsewhere) and instruction-cache maintenance.
-//!
-//! Each compiled [`CodeBlock`] owns its executable memory directly (rounded up to the OS page
-//! size) and releases it on drop, so `CompiledProgram` is `Send + Sync`
-//! and can be cached across threads safely.
+//! Apple silicon can publish sub-page kernels because its MAP_JIT write windows are
+//! thread-local. On hosts where protection applies to a whole page for all threads,
+//! each kernel needs its own mapping to avoid taking execute access away from readers.
 
 use core::ptr::NonNull;
 use pal::memory;
@@ -21,27 +17,111 @@ pub fn code_epoch() -> u64 {
     CODE_EPOCH.load(Ordering::Acquire)
 }
 
-/// An immutable, executable machine-code buffer owned by a compiled regex kernel.
-///
-/// The buffer is mapped read+execute while live and unmapped on [`Drop`].
-/// Because the bytes are never mutated after publication, sharing `&CodeBlock` across
-/// threads is sound.
+#[derive(Debug)]
+struct Mapping {
+    base: NonNull<u8>,
+    len: usize,
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: this is the last owner of the complete mapping.
+        let _ = unsafe { memory::release(self.base, self.len) };
+    }
+}
+
+// SAFETY: the mapping outlives every code block that can read or execute it. Only
+// the allocating thread may write, and only to bytes it has not published yet.
+unsafe impl Send for Mapping {}
+// SAFETY: no published range is ever overwritten or made non-executable for readers.
+unsafe impl Sync for Mapping {}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod storage {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::{Arc, Weak};
+
+    pub(super) type Owner = Arc<Mapping>;
+    const CHUNK: usize = 64 * 1024;
+
+    // Weak so even the current slab is unmapped on the last kernel's drop. A
+    // full slab is retired as a unit; no freelist, writer lock, or fork hook.
+    thread_local! {
+        static CURSOR: RefCell<(Weak<Mapping>, usize)> = const { RefCell::new((Weak::new(), 0)) };
+    }
+
+    pub(super) fn publish(bytes: &[u8]) -> io::Result<(Owner, NonNull<u8>)> {
+        let size = rounded(bytes.len(), 16)?;
+        let (owner, offset) = CURSOR.with_borrow_mut(|(current, next)| -> io::Result<_> {
+            if let Some(owner) = current.upgrade()
+                && size <= owner.len - *next
+            {
+                let offset = *next;
+                *next += size;
+                return Ok((owner, offset));
+            }
+            let len = rounded(size.max(CHUNK), memory::page_size())?;
+            let owner = Arc::new(Mapping { base: memory::allocate_jit_slab(len)?, len });
+            if size < CHUNK {
+                *current = Arc::downgrade(&owner);
+                *next = size;
+            }
+            Ok((owner, 0))
+        })?;
+        // SAFETY: the bump cursor reserved this disjoint range. The permission
+        // change affects only this thread; the window calls no generated code.
+        let base = unsafe { owner.base.add(offset) };
+        unsafe {
+            memory::slab::protect(owner.base, owner.len, true)?;
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), base.as_ptr(), bytes.len());
+            memory::enable_jit_execution();
+            memory::flush_instruction_cache(base, bytes.len())?;
+        }
+        Ok((owner, base))
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+mod storage {
+    use super::*;
+
+    pub(super) type Owner = Mapping;
+
+    pub(super) fn publish(bytes: &[u8]) -> io::Result<(Owner, NonNull<u8>)> {
+        let len = rounded(bytes.len(), memory::page_size())?;
+        let base = memory::allocate_code(len)?;
+        let owner = Mapping { base, len };
+        // SAFETY: the whole writable mapping is private until publication; the
+        // owner releases it on failure as well as after successful use.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), base.as_ptr(), bytes.len());
+            memory::seal_code(base, len, bytes.len())?;
+        }
+        Ok((owner, base))
+    }
+}
+
+fn rounded(size: usize, alignment: usize) -> io::Result<usize> {
+    size.checked_next_multiple_of(alignment)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "code size overflow"))
+}
+
+/// An immutable executable range and the mapping that keeps it alive.
 #[derive(Debug)]
 pub struct CodeBlock {
     base: NonNull<u8>,
-    mapped_len: usize,
+    mapping: storage::Owner,
     code_len: usize,
 }
 
-// SAFETY: The mapped bytes are immutable and executable once constructed; `Drop` runs only
-// after the last owner releases the `CodeBlock`.
+// SAFETY: the owning mapping keeps the address stable even if this block is moved.
 unsafe impl Send for CodeBlock {}
-// SAFETY: Concurrent threads may execute the same immutable machine code safely.
+// SAFETY: readers only have access to immutable, already-published bytes.
 unsafe impl Sync for CodeBlock {}
 
 impl CodeBlock {
-    /// Allocates executable memory, copies `bytes` into it, flushes the instruction cache,
-    /// and switches the mapping to read+execute.
+    /// Copies machine code into executable memory and publishes it to the instruction cache.
     ///
     /// # Errors
     /// Returns an I/O error if mapping or changing page protection fails, or if `bytes` is empty.
@@ -52,29 +132,9 @@ impl CodeBlock {
                 "cannot allocate empty executable code block",
             ));
         }
-        let page = memory::page_size();
-        let mapped_len = bytes
-            .len()
-            .checked_add(page - 1)
-            .map(|n| n & !(page - 1))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "code size overflow"))?;
-        let base = memory::allocate_code(mapped_len)?;
-        // SAFETY: `base` points to `mapped_len >= bytes.len()` writable bytes owned by this call.
-        let sealed = unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), base.as_ptr(), bytes.len());
-            memory::seal_code(base, mapped_len, bytes.len())
-        };
-        if let Err(err) = sealed {
-            // SAFETY: the mapping is still owned here after a failed seal and is released once.
-            let _ = unsafe { memory::release(base, mapped_len) };
-            return Err(err);
-        }
+        let (mapping, base) = storage::publish(bytes)?;
         CODE_EPOCH.fetch_add(1, Ordering::Release);
-        Ok(Self {
-            base,
-            mapped_len,
-            code_len: bytes.len(),
-        })
+        Ok(Self { base, mapping, code_len: bytes.len() })
     }
 
     /// Address of the first instruction byte.
@@ -95,23 +155,36 @@ impl CodeBlock {
         self.code_len == 0
     }
 
-    /// Mapped size in bytes (multiple of OS page size).
+    /// Size of the backing mapping, which can be shared by several blocks.
     #[inline]
-    pub const fn mapped_len(&self) -> usize {
-        self.mapped_len
+    pub fn mapped_len(&self) -> usize {
+        self.mapping.len
     }
 
-    /// Raw slice of the committed machine code bytes (readable since the mapping is RX).
+    /// Raw slice of the committed machine code bytes.
     #[inline]
     pub const fn bytes(&self) -> &[u8] {
-        // SAFETY: `base..base + code_len` is mapped readable for the lifetime of `self`.
+        // SAFETY: the mapping keeps the immutable range readable for the lifetime of `self`.
         unsafe { core::slice::from_raw_parts(self.as_ptr(), self.code_len) }
     }
 }
 
-impl Drop for CodeBlock {
-    fn drop(&mut self) {
-        // SAFETY: `base`/`mapped_len` came from `allocate_code` and is released once.
-        let _ = unsafe { memory::release(self.base, self.mapped_len) };
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn sibling_kernels_share_storage_until_the_last_owner_drops() {
+        let a = CodeBlock::new(&[1; 7]).unwrap();
+        let b = CodeBlock::new(&[2; 23]).unwrap();
+        let slab = Arc::downgrade(&a.mapping);
+        assert!(Arc::ptr_eq(&a.mapping, &b.mapping));
+        assert_eq!(b.as_ptr().addr() - a.as_ptr().addr(), 16);
+        let large = CodeBlock::new(&vec![3; a.mapped_len() + 1]).unwrap();
+        assert!(!Arc::ptr_eq(&a.mapping, &large.mapping));
+        drop(a);
+        std::thread::spawn(move || assert_eq!(b.bytes(), &[2; 23])).join().unwrap();
+        assert!(slab.upgrade().is_none());
     }
 }

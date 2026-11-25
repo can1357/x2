@@ -198,28 +198,33 @@ pub unsafe fn reset_read_write(base: NonNull<u8>, len: usize) -> io::Result<()> 
     }
 }
 
+/// Allocates an untouched `MAP_JIT` slab without changing the calling thread's W^X
+/// mode. Writers open a thread-local write window only for the range being populated.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn allocate_jit_slab(len: usize) -> io::Result<NonNull<u8>> {
+    // SAFETY: this requests a fresh private mapping and replaces no existing pages.
+    let raw = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+            -1,
+            0,
+        )
+    };
+    if raw == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    NonNull::new(raw.cast()).ok_or_else(|| io::Error::other("mmap returned null"))
+}
+
 /// Allocates a private writable code region for a single write followed by [`seal_code`].
 /// On Apple silicon the caller must write and seal on the same thread.
 pub fn allocate_code(len: usize) -> io::Result<NonNull<u8>> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        // SAFETY: MAP_JIT requests a fresh mapping. The thread-local write mode permits
-        // the caller's copy and is reverted by seal_code.
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let base =
-            NonNull::new(raw.cast()).ok_or_else(|| io::Error::other("mmap returned null"))?;
+        let base = allocate_jit_slab(len)?;
         // SAFETY: changes W^X access of only the calling thread's JIT mappings.
         unsafe { libc::pthread_jit_write_protect_np(0) };
         Ok(base)

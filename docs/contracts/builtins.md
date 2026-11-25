@@ -429,6 +429,13 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
   scan loops for known transitions, and leave unknown transitions to the DFA. The
   incremental engine instead carries a bounded Thompson frontier across chunks, so it
   can handle Unicode and end-sensitive assertions without saving previous text.
+
+  On macOS arm64, each compiling thread packs immutable native matcher and DFA
+  kernels into 64 KiB `MAP_JIT` slabs. Blocks can be executed or dropped on other
+  threads; the last block releases its slab. Oversize kernels get their own
+  page-rounded mapping. Publication switches only the writer's W^X mode and
+  flushes the new instructions. Hosts with process-wide page protection keep
+  separate mappings so compiling a neighbor cannot interrupt an executing kernel.
 - **`_struct`**: `Zf`/`Zd`, non-ASCII formats raise `ValueError`, `__new__` compiles the
   format (subclass `__init__` arguments only warn), explicit re-`__init__` warns
   `FutureWarning`, `format`/`size` are members, clinic-style `pack`/`pack_into` errors.
