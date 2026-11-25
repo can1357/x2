@@ -5,6 +5,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use abi::Value;
+use compiler::CodeFlags;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
@@ -2049,7 +2050,7 @@ fn install_errors(rt: &mut Rt, globals: Gc<Dict>) -> PyResult<()> {
     put(rt, namespace, "stackTraceLimit", int_value(10))?;
     let prepare = objects::descr::new_native_function(rt, &DEFAULT_PREPARE_DEF, Value::NONE)?;
     put(rt, namespace, "prepareStackTrace", prepare)?;
-    for slot in [&STACK_SLOT, &SITE_SLOT] {
+    for slot in [&STACK_SLOT, &SITE_SLOT, &OVERFLOW_SLOT] {
         let object = rt.ty(BuiltinType::Object);
         let key = objects::instance::new(rt, object)?;
         super::vm_of(rt).set_state(slot, key);
@@ -2102,6 +2103,8 @@ fn error_is_error(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 static STACK_SLOT: super::StateKey = super::StateKey::new("js.Error.stackSlot");
 /// The key of an error's construct site; see [`STACK_SLOT`].
 static SITE_SLOT: super::StateKey = super::StateKey::new("js.Error.siteSlot");
+/// The original frames of an engine-raised stack overflow, even when `stack` was read.
+static OVERFLOW_SLOT: super::StateKey = super::StateKey::new("js.Error.overflowSlot");
 
 // Immutable key tables for fresh exact Error instances. The stack slot is a private
 // object, not a string, so this is a general dict layout (not a JS literal shape).
@@ -2134,10 +2137,10 @@ fn init_error_layouts(rt: &mut Rt) -> PyResult<()> {
 /// The own keys a captured error stack shows, in Bun's order.
 const STACK_KEYS: [&str; 6] = ["originalLine", "originalColumn", "line", "column", "sourceURL", "stack"];
 
-/// Whether the instance-dict key `key` is one of an error's stack slots, which are no JS
-/// properties.
+/// Whether the instance-dict key `key` is one of an error's private stack slots.
 pub(super) fn is_stack_slot(rt: &Rt, key: Value) -> bool {
     key == state_rt(rt, &STACK_SLOT) || key == state_rt(rt, &SITE_SLOT)
+        || key == state_rt(rt, &OVERFLOW_SLOT)
 }
 
 /// Whether `key` is the frames slot ([`STACK_SLOT`]), whose place the stack properties take
@@ -2578,6 +2581,134 @@ fn init_error(rt: &mut Rt, this: Value, args: &[Value], inline: &[Value]) -> PyR
         }
         Ok(Value::NONE)
     })
+}
+
+/// Bun's message for exhaustion of either the VM stack or the native stack.
+const STACK_OVERFLOW_MESSAGE: &str = "Maximum call stack size exceeded.";
+
+/// Raises the intrinsic `RangeError` without calling user code on the exhausted stack.
+#[cold]
+pub(crate) fn raise_stack_overflow(rt: &mut Rt) -> objects::Raised {
+    let error = abi::rooted(rt, 3, |rt, roots| {
+        let class = registered(rt, &JS_RANGE_ERROR_TYPE)?;
+        let text = new_str(rt, STACK_OVERFLOW_MESSAGE)?;
+        roots.set(0, text);
+        let error = objects::exceptions::construct_allocating(rt, class, &[text])?;
+        roots.set(1, error);
+        let limit = plain_stack_limit(rt)?.unwrap_or(0);
+        let frames = with_stack_snapshot_limit(rt, limit, Value::UNDEFINED, &[], captured_frames)?;
+        roots.set(2, frames);
+        fill_fresh_error(rt, error, Some(text), frames)?;
+        let storage = attrs::existing_dict(rt, error).expect("initialized error has an instance dict");
+        let key = state_rt(rt, &OVERFLOW_SLOT);
+        dict::setitem(rt, storage, key, frames)?;
+        Ok(error)
+    });
+    super::js_error::raise(rt, error)
+}
+
+/// The Bun CLI diagnostic, only for a genuine engine-raised overflow.
+pub(crate) fn format_stack_overflow(rt: &mut Rt, error: Value) -> Option<String> {
+    if type_rt(rt, &JS_RANGE_ERROR_TYPE)? != rt.type_of(error) {
+        return None;
+    }
+    let storage = attrs::existing_dict(rt, error)?;
+    let key = state_rt(rt, &OVERFLOW_SLOT);
+    let frames = dict::lookup(rt, storage, key).inspect_err(|_| rt.clear_exception()).ok()?
+        .and_then(Gc::<Tuple>::exact)?;
+    abi::rooted(rt, 2, |rt, roots| {
+        roots.set(0, error);
+        roots.set(1, frames.value(rt));
+        let frames = tuple::as_slice(&frames);
+        let mut text = String::new();
+        let mut site = None;
+        if let Some((code, pc, _)) = stack_frames(frames).next() {
+            let location = code.location(pc);
+            let file = overflow_filename(&code);
+            if let Ok(source) = std::fs::read_to_string(file)
+                && location.line != 0
+            {
+                let line = location.line as usize;
+                let start = line.saturating_sub(6);
+                let width = line.to_string().len();
+                for (i, row) in source.lines().enumerate().take(line).skip(start) {
+                    let _ = writeln!(text, "{:>width$} | {row}", i + 1);
+                    if i + 1 == line {
+                        let column = overflow_column(row, location.col);
+                        let caret = width + 3 + column as usize;
+                        let _ = writeln!(text, "{:caret$}^", "");
+                        site = Some((code.filename(), location.line, location.col, column));
+                    }
+                }
+            }
+        }
+        let heading = match error_text(rt, error) {
+            Ok(value) => Gc::<Str>::exact(value).map_or_default(rust_text),
+            Err(_) => {
+                rt.clear_exception();
+                format!("RangeError: {STACK_OVERFLOW_MESSAGE}")
+            }
+        };
+        let _ = writeln!(text, "{heading}");
+        for (code, pc, asynchronous) in stack_frames(frames) {
+            let location = code.location(pc);
+            let file = overflow_filename(&code);
+            let function = Gc::<Str>::exact(code.name()).map_or_default(rust_text);
+            let prefix = if asynchronous { "async " } else { "" };
+            let line = location.line;
+            let column = match site {
+                Some((file, at, original, mapped))
+                    if code.filename() == file && line == at && location.col == original => mapped,
+                _ => location.col,
+            } + 1;
+            if function == "<module>" {
+                let _ = writeln!(text, "      at {prefix}{file}:{line}:{column}");
+            } else if function == "__init__" && code.has_flags(CodeFlags::JS | CodeFlags::METHOD)
+                && !code.has_flags(CodeFlags::JS_THIS)
+            {
+                let qualifier = Gc::<Str>::exact(code.qualname()).map_or_default(rust_text);
+                let class = qualifier.rsplit('.').nth(1).unwrap_or(&qualifier);
+                let _ = writeln!(text, "      at {prefix}new {class} ({file}:{line}:{column})");
+            } else {
+                let _ = writeln!(text, "      at {prefix}{function} ({file}:{line}:{column})");
+            }
+        }
+        let platform = match std::env::consts::OS {
+            "macos" => "macOS",
+            "linux" => "Linux",
+            "windows" => "Windows",
+            os => os,
+        };
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "x64",
+            arch => arch,
+        };
+        // The version exposed by the bundled Bun and process modules.
+        let _ = writeln!(text, "\nBun v1.4.4 ({platform} {arch})");
+        Some(text)
+    })
+}
+
+fn overflow_filename(code: &crate::code::Code) -> String {
+    let name = Gc::<Str>::exact(code.filename()).map_or_default(rust_text);
+    if name.starts_with('<') || name.contains(':') {
+        name
+    } else {
+        super::resolve::absolute(&name)
+    }
+}
+
+/// Bytecode positions for `new C()` name `C`; Bun points at the preceding `new`.
+fn overflow_column(row: &str, column: u32) -> u32 {
+    let Some(prefix) = row.get(..column as usize) else { return column };
+    let Some(before_new) = prefix.trim_end().strip_suffix("new") else { return column };
+    if before_new.len() + 3 == prefix.len()
+        || before_new.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$')
+    {
+        return column;
+    }
+    u32::try_from(before_new.len()).unwrap_or(column)
 }
 
 /// Whether `ctor` is an immutable, registered Error constructor (not a user subclass).

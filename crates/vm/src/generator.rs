@@ -162,7 +162,7 @@ use crate::frame::{self, Start};
 use crate::function::{Function, FunctionField, frame_function};
 use crate::operand::Operands;
 use crate::scratch::rooted;
-use crate::slow::{POLL_AFTER, RECURSION_MESSAGE, generic, recursion_error, slow};
+use crate::slow::{POLL_AFTER, frame_overflow, generic, recursion_error, slow};
 use crate::state::{ExcEntry, VmThread};
 use crate::traceback;
 
@@ -1063,7 +1063,8 @@ pub fn resume_native(vm: &mut VmThread, object: AnyGen, resume: Resume) -> u64 {
 /// [`resume_native`] with the `GEN` frame's `info` flags (which include
 /// [`frame::INFO_NATIVE_RESUMER`]).
 fn resume_native_as(vm: &mut VmThread, object: AnyGen, resume: Resume, flags: u16) -> u64 {
-    if vm.check_native_nesting().is_err() {
+    let function = object.func();
+    if vm.check_native_nesting(function).is_err() {
         return Value::ERR.to_bits();
     }
     let th = vm.thread_ptr();
@@ -1078,10 +1079,10 @@ fn resume_native_as(vm: &mut VmThread, object: AnyGen, resume: Resume, flags: u1
             base.wrapping_add(nslots + FRAME_HEADER_SLOTS) <= (*th).stack_end,
         )
     };
+    let code = function.code();
     if !fits || !frame::push_depth(&mut vm.rt.th) {
-        return to_abi(Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE)));
+        return to_abi(Err(frame_overflow(&mut vm.rt, &code)));
     }
-    let code = object.func().code();
     // SAFETY: as above; the published PC is an instruction word (4-aligned, below 2**47)
     // or null.
     let ret = unsafe { FrameRet::new_unchecked((*th).pc, FrameKind::Gen) };
@@ -1691,7 +1692,7 @@ unsafe fn resume_in_driver(
     };
     // SAFETY: `st.th` is the running thread.
     if !fits || !frame::push_depth(unsafe { &mut *st.th }) {
-        let _ = slow!(st, o, recursion_error(st.th));
+        let _ = slow!(st, o, recursion_error(st.th, object.func.get()));
         return Ctl::Raise;
     }
     // SAFETY: `st.th` is the running thread; nothing else borrows its state during the call.
@@ -2624,10 +2625,10 @@ fn with_linked_frame<R>(
     // SAFETY: the published base is the innermost frame; the linked frame starts above its top.
     let base = unsafe { frame::frame_top(caller).add(FRAME_HEADER_SLOTS) };
     let room = th.stack_end.addr().saturating_sub(base.addr()) / size_of::<Value>();
-    if nslots + FRAME_HEADER_SLOTS > room {
-        return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
-    }
     let code = object.func().code();
+    if nslots + FRAME_HEADER_SLOTS > room {
+        return Err(frame_overflow(&mut vm.rt, &code));
+    }
     // SAFETY: the frame and its header fit the stack (checked above); the image and the stack
     // never overlap, and the image's first `image_top` slots are initialised.
     unsafe {
@@ -3344,8 +3345,7 @@ pub(crate) fn run_job_driver(
     first: crate::js_runtime::asyncfn::JobResumption,
 ) -> Option<PyResult<()>> {
     let crate::js_runtime::asyncfn::JobResumption { driver, object, sent, skip_unpack } = first;
-    if vm.check_native_nesting().is_err() {
-        vm.rt.clear_exception();
+    if vm.rt.native_stack_overflow().is_some() {
         return None;
     }
     let th = vm.thread_ptr();

@@ -1299,7 +1299,8 @@ fn report_fatal_reason(vm: &mut VmThread, hv: Value, reason: Value, prefix: &str
         }
         ignore_catchable(vm)?;
     }
-    let text = format!("{prefix} {}\n", format_reason(vm, reason));
+    let text = super::format_stack_overflow(&mut vm.rt, reason)
+        .unwrap_or_else(|| format!("{prefix} {}\n", format_reason(vm, reason)));
     traceback::write_to_sys_stderr(vm, &text);
     Ok(())
 }
@@ -1816,7 +1817,7 @@ fn wake_native(rt: &mut Rt, _: Value) -> PyResult<Value> {
 /// The recursion limit of a TypeScript-hosted program (raised to, never lowered): Node's
 /// default stack holds about ten thousand plain JS frames. Recursion through native callbacks
 /// (`sort` comparators, getters, async generator resumption) still stops earlier, at the
-/// native stack budget, with the same catchable `RecursionError`.
+/// native stack budget, with the same catchable JS `RangeError`.
 pub const JS_RECURSION_LIMIT: u32 = 10_000;
 
 /// Runs a TypeScript/JavaScript main program: marks this thread TypeScript-hosted, raises

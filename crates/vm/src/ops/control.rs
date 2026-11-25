@@ -5,7 +5,7 @@
     reason = "handler bodies are named after their opcodes"
 )]
 
-use abi::{BranchSense, Ctl, FRAME_HEADER_SLOTS, St, Thread, Value};
+use abi::{BranchSense, Ctl, FRAME_HEADER_SLOTS, FUNC_SLOT, St, Thread, Value};
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
@@ -15,7 +15,7 @@ use objects::{Gc, Rt, number};
 use crate::code::running_code;
 use crate::dispatch::{reserved, run_wide};
 use crate::dunder::{self, TruthUse};
-use crate::frame::{note_top, return_from};
+use crate::frame::{header, note_top, return_from};
 use crate::hot::count_entry;
 use crate::operand::Operands;
 use crate::slow::{branch, generic, poll_after, recursion_error, slow, truth_to_abi};
@@ -48,7 +48,7 @@ pub unsafe fn WIDE32<O: Operands>(st: &mut St, o: O) -> Ctl {
 }
 
 /// `ENTER`: first instruction of every code object (F3). Checks that the frame and the next
-/// frame's header fit the value stack (`RecursionError` otherwise), raises the high-water
+/// frame's header fit the value stack (raising a stack overflow otherwise), raises the high-water
 /// mark, and sets the non-parameter locals to `UNBOUND` (slot 0 of resumable, module and
 /// class code is left alone: `clear_start` is at least 1 there). The hook point for tracing
 /// and the function-entry hot counter (`hot::count_entry!`).
@@ -63,7 +63,9 @@ pub unsafe fn ENTER(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: `st.th` is the running thread.
     let end = unsafe { (*st.th).stack_end };
     if top.wrapping_add(FRAME_HEADER_SLOTS) > end {
-        let _ = slow!(st, o, recursion_error(st.th));
+        // SAFETY: the running frame's header is complete even if its locals do not fit.
+        let function = unsafe { header(st.base, FUNC_SLOT) };
+        let _ = slow!(st, o, recursion_error(st.th, function));
         return Ctl::Raise;
     }
     // SAFETY: as above; no other reference to the thread is live in a handler.

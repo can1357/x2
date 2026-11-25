@@ -34,7 +34,7 @@ use std::time::Instant;
 #[cfg(not(target_family = "wasm"))]
 use abi::Entry;
 use abi::{CommonConst, GcHeader, Kind, Thread, Value};
-use compiler::{CodeUnit, Intrinsic};
+use compiler::{CodeFlags, CodeUnit, Intrinsic};
 use gc::{HeapConfig, HeapError, HeapStats, Liveness, NativeFloor, RootSource, Roots};
 use objects::dict::{self, Dict};
 use objects::layout::object_of;
@@ -2004,12 +2004,13 @@ impl VmThread {
         entry.previous.set(null());
     }
 
-    /// Raises `RecursionError` when one more nested driver (F5) would exhaust the native
-    /// stack budget. Independent of the Python recursion limit, which counts frames
-    /// ([`crate::frame`]); callers check before pushing an `ENTRY` frame or resuming a
-    /// generator from Rust.
-    pub fn check_native_nesting(&mut self) -> PyResult<()> {
-        self.rt.check_native_stack(" while calling a Python object")
+    /// Raises a stack overflow in `function`'s language when one more nested driver (F5)
+    /// would exhaust the native stack budget. Callers check before pushing an `ENTRY` frame
+    /// or resuming a generator from Rust, separately from the recursion limit.
+    pub fn check_native_nesting(&mut self, function: Gc<function::Function>) -> PyResult<()> {
+        self.rt.check_native_stack_with(" while calling a Python object", |rt| {
+            function.code().has_flags(CodeFlags::JS).then(|| crate::js_runtime::raise_stack_overflow(rt))
+        })
     }
 
     /// Makes `exception` (an instance) pending as an exception that is propagating rather

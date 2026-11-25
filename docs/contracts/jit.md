@@ -1544,8 +1544,9 @@ the recursion in machine code with real `GEN` frames:
   linked, `th.depth` counted, `th.base` = the new frame). It checks room for the target's
   extent and the recursion limit for the target's inlined frames; on failure it does nothing
   and its `NE 0` guard exits inside the body (the interpreter re-executes the `SEND` and
-  raises `RecursionError` there). The last snapshot is the loop frame's state at the `SEND`;
-  the tail writes it relative to the old BASE, loads `BASE := th.base` and jumps to `id`
+  raises the overflow in the resumed frame's language there). The last snapshot is the
+  loop frame's state at the `SEND`; the tail writes it relative to the old BASE, loads
+  `BASE := th.base` and jumps to `id`
   (`Input::rebase`). Not under `X2_JIT_NORECLINK`.
 - **Return link from a `GEN` frame** (§14.1 item 3). A side trace reaching the `RETURN` of a
   generator frame resumed by a Python `SEND` (info flags 0) links into the trace at the
@@ -2371,8 +2372,8 @@ return continuations.
   - `target` is the callee trace's entry (`None` = own start, today's self-recursion);
   - `extent`/`frames` are the *target's* room (`Trace::room`, `max_frames`).
 - **Tail** (as `tail_uprec`): room and recursion-limit guards from the new BASE, which exit
-  through the final snapshot so the interpreter makes the call and raises `RecursionError` as
-  usual. Then values and header words exactly as `exit::restore` writes them, `th.depth += d`,
+  through the final snapshot so the interpreter makes the call and raises the overflow in
+  the callee's language. Then values and header words exactly as `exit::restore` writes them, `th.depth += d`,
   the high-water mark (over the snapshot's top and every linked frame's whole top,
   `trace::frames_top`: the callee trace writes any slot of its frame without raising it),
   `BASE :=` the innermost frame, and a jump to `target`.

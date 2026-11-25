@@ -630,15 +630,32 @@ impl Rt {
     /// `hash` of nested containers, …) calls this once per level.
     #[inline]
     pub fn check_native_stack(&mut self, context: &'static str) -> PyResult<()> {
-        let here = native_stack_position();
-        if here >= self.local.native_stack_limit {
+        self.check_native_stack_with(context, |_| None)
+    }
+
+    /// Checks the same native-stack budget as [`Self::check_native_stack`]. A language
+    /// runtime can supply its own exception on overflow, or return `None` for the Python error.
+    #[inline]
+    pub fn check_native_stack_with(
+        &mut self,
+        context: &'static str,
+        raise: impl FnOnce(&mut Self) -> Option<crate::Raised>,
+    ) -> PyResult<()> {
+        let Some(used) = self.native_stack_overflow() else {
             return Ok(());
-        }
-        let used = self.local.native_stack_anchor.saturating_sub(here) / 1024;
-        Err(self.raise(
+        };
+        Err(raise(self).unwrap_or_else(|| self.raise(
             Exc::RecursionError,
             format_args!("Stack overflow (used {used} kB){context}"),
-        ))
+        )))
+    }
+
+    /// Native stack use in KiB when below the recursion guard, otherwise `None`.
+    #[inline]
+    pub fn native_stack_overflow(&self) -> Option<usize> {
+        let here = native_stack_position();
+        (here < self.local.native_stack_limit)
+            .then(|| self.local.native_stack_anchor.saturating_sub(here) / 1024)
     }
 
     /// Runs `body` as the `repr` of `object` unless that repr is already in progress further

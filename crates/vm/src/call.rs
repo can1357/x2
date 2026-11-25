@@ -73,7 +73,7 @@ use crate::function::{self, Function, FunctionField, NO_FAST_ARITY};
 use crate::generator::{self, AnyGen, GenKind};
 use crate::operand::Operands;
 use crate::scratch::rooted;
-use crate::slow::{RECURSION_MESSAGE, recursion_error, slow, slow_opt};
+use crate::slow::{frame_overflow, recursion_error, slow, slow_opt};
 use crate::state::VmThread;
 
 /// Calls any callable with `args` (positionals, then one value per name in `kwnames`, a
@@ -290,7 +290,7 @@ impl JsEntry {
     unsafe fn run(&self, vm: &mut VmThread, this: Value, args: &[Value]) -> PyResult<Value> {
         // SAFETY: caller contract; nothing can collect before the bound values are written.
         let word = unsafe {
-            let base = self.frame.activate(vm)?;
+            let base = self.frame.activate(vm, self.function)?;
             if self.receiver != 0 {
                 base.write(this);
             }
@@ -440,7 +440,7 @@ pub(crate) unsafe fn js_new_from_frame(
     let (function, receiver) = plan.body();
     // SAFETY: this only reads the running stack's limit.
     if !unsafe { fits(VmThread::from_thread_ref(st.th), target, function.code().framesize()) } {
-        let _ = slow!(st, o, recursion_error(st.th));
+        let _ = slow!(st, o, recursion_error(st.th, Value::heap(Kind::Func, function.as_ptr())));
         return Ctl::Raise;
     }
     let instance = match plan {
@@ -542,7 +542,7 @@ unsafe fn class_from_inputs(
                 )
             };
             if !room {
-                let _ = slow!(st, o, recursion_error(st.th));
+                let _ = slow!(st, o, recursion_error(st.th, init));
                 return Ctl::Raise;
             }
             // SAFETY: the full callee frame fits; memmove permits the B-to-B+3 shift; the
@@ -668,12 +668,13 @@ unsafe fn prepare_rooted_init(
     instance: Value,
 ) -> PyResult<Value> {
     let function = Gc::<Function>::exact(init).expect("Python init plan");
+    let code = function.code();
     let target = window.wrapping_add(2);
-    if !function.code().is_resumable()
+    if !code.is_resumable()
         && (vm.rt.th.depth >= vm.rt.th.recursion_limit()
-            || !fits(vm, target, function.code().framesize().max(nargs + 1)))
+            || !fits(vm, target, code.framesize().max(nargs + 1)))
     {
-        return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+        return Err(frame_overflow(&mut vm.rt, &code));
     }
     // SAFETY: enter_python copies inputs to roots before binding; target overlaps the
     // original window intentionally. Its exact path uses memmove for the +3 shift.
@@ -1174,7 +1175,7 @@ unsafe fn enter_python(
         && takes_with_receiver(function, nargs + 1)
     {
         if !fits(vm, window, nargs + 1) {
-            return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+            return Err(frame_overflow(&mut vm.rt, &function.code()));
         }
         // SAFETY: the shifted arguments fit the stack (checked above), and nothing allocates
         // before the handler pushes the frame.
@@ -1573,7 +1574,7 @@ unsafe fn bind(
     let given = nargs + usize::from(receiver.is_some());
     if let Target::Frame(frame) = target {
         if !fits(vm, frame, base + count) {
-            return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+            return Err(frame_overflow(&mut vm.rt, &code));
         }
         // A simple JS signature needs no temporary roots: positional values go
         // straight to slot zero, excess arguments are ignored, and defaults

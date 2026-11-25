@@ -332,7 +332,7 @@ whatever that code raises).
 | Op | Operands | Semantics | Python? / raises |
 |---|---|---|---|
 | `NOP` | – | Nothing. A line marker (§2.0 "Line markers"): the only instruction of a statement's line, so line events fire for it. | no |
-| `ENTER` | – | First instruction of every code object. Checks `BASE + framesize + 4 <= stack_end` (the backstop; the recursion limit is enforced at the frame push, §1.6); sets slots `param_base + param_count .. nlocals` to `UNBOUND`; leaves slot 0 of resumable, module and class code alone. Hook point for tracing. | no / `RecursionError: maximum recursion depth exceeded` on stack overflow |
+| `ENTER` | – | First instruction of every code object. Checks `BASE + framesize + 4 <= stack_end` (the backstop; the recursion limit is enforced at the frame push, §1.6); sets slots `param_base + param_count .. nlocals` to `UNBOUND`; leaves slot 0 of resumable, module and class code alone. Hook point for tracing. | no / `RecursionError` (Python) or `RangeError` (JS) on stack overflow |
 | `MOVE` | A W, D R | `R[A] = R[D]`, raw (the source may be `UNBOUND`: inlined comprehensions save and restore slots this way). | no |
 | `CLEAR` | A WB, D CNT | `R[A .. A+D] = UNBOUND`. | no |
 | `LOAD_CONST` | A W, D K | `R[A] = K[D]`. | no |
@@ -553,9 +553,9 @@ verifier add the implicit edge `YIELD → SEND` (writing v) for a narrow delegat
 - **Recursion depth.** `th.depth` counts the live frames, against `th.recursion_limit`
   (`sys.setrecursionlimit`). The frame **push** increments it and checks the limit before the
   frame exists: the call path's push, the Rust-to-Python entry push, and every generator
-  resume (native and `SEND`, the first one included). Past the limit it raises
-  `RecursionError: maximum recursion depth exceeded` in the caller's context, as CPython does
-  (the callee frame never appears in the traceback). Every frame pop decrements it:
+  resume (native and `SEND`, the first one included). Past the limit it raises the incoming
+  frame's language's stack overflow (`RecursionError` for Python, `RangeError` for JS),
+  at the call in the caller's context. Every frame pop decrements it:
   `RETURN`/`RETURN_NONE`, the unwinder popping a frame, `YIELD` suspending a `GEN` frame,
   generator completion, the `ENTRY` frame's pop. `ENTER` only checks stack space.
 - **Return.** `RETURN`/`RETURN_NONE` in a `GEN` frame marks the object finished and delivers

@@ -1313,7 +1313,7 @@ enum Receiver {
 /// the header with the unchecked constructors and continues at the callee's `ENTER` (which
 /// checks and clears the rest of the frame). `given` counts the values the frame starts with
 /// before the defaults, the receiver included. Past the recursion limit, or when the written
-/// words would pass the stack's end: `RecursionError` at the call, nothing written.
+/// words would pass the stack's end: a stack overflow at the call, nothing written.
 ///
 /// # Safety
 /// Handler-body contract; X fetched; `func` is an exact Python function with plain
@@ -1346,7 +1346,7 @@ unsafe fn enter_exact(
     };
     // SAFETY: as above; the depth is counted only when the words fit.
     if !(fits && frame::push_depth(unsafe { &mut *st.th })) {
-        let _ = slow!(st, o, recursion_error(st.th));
+        let _ = slow!(st, o, recursion_error(st.th, func));
         return Ctl::Raise;
     }
     // SAFETY: caller contract: an exact function; every word written below lies before
@@ -1685,7 +1685,7 @@ unsafe fn enter_keywords(
     };
     // SAFETY: as above; the depth is counted only when the parameters fit.
     if !(fits && frame::push_depth(unsafe { &mut *st.th })) {
-        let _ = slow!(st, o, recursion_error(st.th));
+        let _ = slow!(st, o, recursion_error(st.th, func));
         return Ctl::Raise;
     }
     let mut values = [Value::NONE; MAX_KEYWORDS];

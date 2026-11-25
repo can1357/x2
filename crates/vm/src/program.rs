@@ -3620,6 +3620,12 @@ fn uncaught(vm: &mut VmThread) -> u8 {
     if is_system_exit(&vm.rt, exception) {
         return system_exit(vm, exception);
     }
+    if vm.state(&JS_PROCESS_MAIN) == Value::TRUE
+        && let Some(text) = crate::js_runtime::format_stack_overflow(&mut vm.rt, exception)
+    {
+        traceback::write_to_sys_stderr(vm, &text);
+        return 1;
+    }
     print_exception(vm, exception).unwrap_or(1)
 }
 

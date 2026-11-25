@@ -71,7 +71,8 @@ pub(super) fn is_real_proxy(value: Value) -> bool {
     value.is_obj() && native::get::<ProxyData>(&value).is_some()
 }
 
-/// The target and handler of the live proxy `proxy`; a `TypeError` once it is revoked.
+/// The target and handler of the live proxy `proxy`, guarding recursive forwarding and
+/// traps. A revoked proxy raises `TypeError`.
 fn parts(rt: &mut Rt, proxy: Value, operation: &str) -> PyResult<(Value, Value)> {
     let data = native::get::<ProxyData>(&proxy).expect("a proxy");
     let (target, handler) = (data.target.get(), data.handler.get());
@@ -81,6 +82,7 @@ fn parts(rt: &mut Rt, proxy: Value, operation: &str) -> PyResult<(Value, Value)>
             format_args!("Cannot perform '{operation}' on a proxy that has been revoked"),
         ));
     }
+    super::check_native_stack(rt)?;
     Ok((target, handler))
 }
 
@@ -361,18 +363,24 @@ pub(super) fn call(rt: &mut Rt, func: Value, this: Value, args: &[Value]) -> PyR
 }
 
 /// `IsConstructor`.
-fn is_constructor(rt: &Rt, value: Value) -> bool {
+fn is_constructor(rt: &mut Rt, value: Value) -> PyResult<bool> {
     if let Some(data) = native::get::<ProxyData>(&value) {
-        return is_callable(rt, value) && is_constructor(rt, data.target.get());
+        if !is_callable(rt, value) {
+            return Ok(false);
+        }
+        let target = data.target.get();
+        super::check_native_stack(rt)?;
+        return is_constructor(rt, target);
     }
     if let Some(state) = super::protos::bound_parts(value) {
+        super::check_native_stack(rt)?;
         return is_constructor(rt, tuple::item(state, 0));
     }
     if let Some(function) = Gc::<Function>::exact(value) {
         let code = function.code();
-        return !code.has_flags(CodeFlags::JS) || code.has_flags(CodeFlags::JS_CONSTRUCTABLE);
+        return Ok(!code.has_flags(CodeFlags::JS) || code.has_flags(CodeFlags::JS_CONSTRUCTABLE));
     }
-    is_callable(rt, value)
+    Ok(is_callable(rt, value))
 }
 
 /// `[[Construct]](args, newTarget)`: a proxy runs its `construct` trap; anything else is
@@ -392,7 +400,7 @@ pub(super) fn construct(rt: &mut Rt, ctor: Value, args: &[Value], new_target: Va
         roots.set(0, target);
         roots.set(1, handler);
         roots.set(2, new_target);
-        if !is_constructor(rt, target) {
+        if !is_constructor(rt, target)? {
             return Err(type_error(rt, "proxy is not a constructor"));
         }
         let Some(trap) = trap(rt, handler, "construct")? else {
@@ -415,7 +423,7 @@ fn ordinary_construct(rt: &mut Rt, ctor: Value, args: &[Value], new_target: Valu
         // `this` is ignored, and `new.target` naming the bound function names the target.
         let saved = tuple::as_slice(&state);
         let target = saved[0];
-        if !is_constructor(rt, target) {
+        if !is_constructor(rt, target)? {
             return Err(type_error(rt, "Bound function target is not a constructor"));
         }
         let mut all = saved[2..].to_vec();
@@ -1286,7 +1294,7 @@ pub(super) fn test_integrity_level(rt: &mut Rt, object: Value, frozen: bool) -> 
 /// `IsArray`: a proxy answers for its target.
 ///
 /// # Errors
-/// `TypeError` for a revoked proxy.
+/// `TypeError` for a revoked proxy; `RangeError` if recursion exhausts the stack.
 pub(super) fn is_array(rt: &mut Rt, value: Value) -> PyResult<bool> {
     if modules::is_exotic(value) {
         return Ok(false);
@@ -1349,7 +1357,7 @@ fn reflect_apply(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn reflect_construct(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let ctor = arg(args, 0);
     let new_target = if args.len() > 2 { args[2] } else { ctor };
-    if !is_constructor(rt, ctor) || !is_constructor(rt, new_target) {
+    if !is_constructor(rt, ctor)? || !is_constructor(rt, new_target)? {
         return Err(type_error(rt, "Reflect.construct called on non-constructor"));
     }
     with_arguments(rt, arg(args, 1), |rt, values| construct(rt, ctor, values, new_target))

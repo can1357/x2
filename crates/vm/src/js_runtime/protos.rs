@@ -605,6 +605,7 @@ fn concat_spreadable(rt: &mut Rt, value: Value, key: Value) -> PyResult<bool> {
 
 pub(super) fn array_join(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "join");
+    super::check_native_stack(rt)?;
     let len = list::len(items);
     let separator = match arg(args, 1) {
         v if v.is_undefined() => super::name(rt, ",")?,
@@ -678,6 +679,7 @@ fn array_to_locale_string(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
 
 /// The joined `toLocaleString` results of `this`'s elements.
 fn locale_string_parts(rt: &mut Rt, this: Value, locales: Value, options: Value) -> PyResult<Value> {
+    super::check_native_stack(rt)?;
     let array = super::arguments::array_items(rt, this);
     let length = match array {
         Some(items) => list::len(items) as f64,
@@ -1239,7 +1241,10 @@ fn flatten_into(rt: &mut Rt, out: Gc<List>, source: Gc<List>, len: usize, depth:
     for index in 0..len {
         let Some(value) = indexed_item(rt, source, index)? else { continue };
         match super::arguments::array_items(rt, value) {
-            Some(inner) if depth >= 1.0 => flatten_into(rt, out, inner, list::len(inner), depth - 1.0)?,
+            Some(inner) if depth >= 1.0 => {
+                super::check_native_stack(rt)?;
+                flatten_into(rt, out, inner, list::len(inner), depth - 1.0)?;
+            }
             _ => list::append(rt, out, value)?,
         }
     }

@@ -5,7 +5,8 @@ use core::cell::Cell;
 use core::mem::MaybeUninit;
 use std::borrow::Cow;
 
-use abi::Value;
+use abi::{RootRange, Value};
+use fast_hash::FastSet;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
@@ -45,16 +46,30 @@ pub fn install(rt: &mut Rt) -> PyResult<Value> {
 // stringify.
 // ---------------------------------------------------------------------------------------
 
-/// Serialization state.
+/// JavaScriptCore's side-stack limit for JSON.stringify.
+const STRINGIFY_DEPTH: usize = 40_000;
+
+/// Serialization state. The side stack keeps finite nesting independent of Rust's stack.
 struct Writer {
-    /// The containers being serialized (cycle detection).
-    stack: Vec<Value>,
+    stack: Vec<Container>,
+    /// `[container, keys]` per frame, registered with the collector by `write`.
+    path: Vec<Value>,
+    /// Raw object identities of the containers on `path`.
+    seen: FastSet<u64>,
     /// The indent unit (`""` for compact output).
     gap: String,
+    indent: String,
     /// The replacer function, or `undefined`.
     replacer: Value,
     /// The allow-list of keys from an array replacer, if any.
     allow: Option<Gc<List>>,
+}
+
+struct Container {
+    next: usize,
+    end: usize,
+    array: bool,
+    wrote: bool,
 }
 
 /// Appends the `\uXXXX` escape of the UTF-16 unit `c`.
@@ -563,8 +578,83 @@ impl<'a> Compact<'a> {
 }
 
 impl Writer {
-    /// Serializes `value` found under `key` of `holder`; `false` when it is omitted.
-    fn value(&mut self, rt: &mut Rt, out: &mut Text, holder: Value, key: Value, value: Value, indent: &str) -> PyResult<bool> {
+    fn write(&mut self, rt: &mut Rt, out: &mut Text, holder: Value, key: Value, value: Value) -> PyResult<bool> {
+        super::check_native_stack(rt)?;
+        let mut range = RootRange::new(self.path.as_ptr(), 0);
+        // SAFETY: `range` stays here through `write_rooted`, which updates it after every
+        // path resize, before a GC safepoint. Unlink on both success and error.
+        unsafe { rt.th.link_roots(&raw mut range) };
+        let result = self.write_rooted(rt, out, holder, key, value, &raw mut range);
+        // SAFETY: linked above.
+        unsafe { rt.th.unlink_roots(&raw mut range) };
+        result
+    }
+
+    fn write_rooted(
+        &mut self, rt: &mut Rt, out: &mut Text, holder: Value, key: Value, value: Value, range: *mut RootRange,
+    ) -> PyResult<bool> {
+        let present = self.value(rt, out, holder, key, value, range)?;
+        while let Some(frame) = self.stack.last_mut() {
+            let &[holder, keys] = self.path.last_chunk::<2>().expect("one pair per container");
+            if frame.next == frame.end {
+                let frame = self.stack.pop().expect("a container is open");
+                self.seen.remove(&holder.to_bits());
+                self.path.truncate(self.path.len() - 2);
+                // SAFETY: `write` keeps `range` live. The path has no intervening safepoints.
+                unsafe { (*range).set(self.path.as_ptr(), self.path.len()) };
+                self.indent.truncate(self.indent.len() - self.gap.len());
+                if frame.wrote { self.newline(out); }
+                out.byte(if frame.array { b']' } else { b'}' });
+                continue;
+            }
+            let index = frame.next;
+            let array = frame.array;
+            let wrote = frame.wrote;
+            frame.next += 1;
+            let depth = self.stack.len();
+            let start = out.len();
+            if wrote { out.byte(b','); }
+            self.newline(out);
+            let (key, value) = if array {
+                let item = if let Some(items) = Gc::<List>::downcast(holder) {
+                    lookup_array_index(rt, items, index)?.unwrap_or(Value::UNDEFINED)
+                } else {
+                    tuple::item(Gc::<Tuple>::downcast(holder).expect("tuple container"), index)
+                };
+                (int_value(index as i64), item)
+            } else {
+                let keys = Gc::<List>::exact(keys).expect("object keys");
+                let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
+                let item = get_prop(rt, holder, key)?;
+                let key_text = js_to_string(rt, key)?;
+                quote_into(out, Gc::<Str>::exact(key_text).expect("ToString returns a string"));
+                out.byte(b':');
+                if !self.gap.is_empty() { out.byte(b' '); }
+                (key, item)
+            };
+            let present = self.value(rt, out, holder, key, value, range)?;
+            if !present {
+                if array {
+                    out.ascii(b"null");
+                } else {
+                    out.truncate(start);
+                    continue;
+                }
+            }
+            self.stack[depth - 1].wrote = true;
+        }
+        Ok(present)
+    }
+
+    fn newline(&self, out: &mut Text) {
+        if !self.gap.is_empty() {
+            out.byte(b'\n');
+            out.push_str(&self.indent);
+        }
+    }
+
+    /// Serializes a scalar or opens a container; `false` for an omitted value.
+    fn value(&mut self, rt: &mut Rt, out: &mut Text, holder: Value, key: Value, value: Value, range: *mut RootRange) -> PyResult<bool> {
         if self.replacer.is_undefined() && primitive(out, value) { return Ok(true); }
         let mut value = value;
         if super::bigint::integer(value).is_some() || !super::ops_helpers::is_primitive(value) {
@@ -601,94 +691,35 @@ impl Writer {
             if f.is_finite() { out.js_number(f); } else { out.ascii(b"null"); }
             return Ok(true);
         }
-        if self.stack.contains(&value) {
+        if !self.seen.insert(value.to_bits()) {
             return Err(type_error(rt, "Converting circular structure to JSON"));
         }
-        self.stack.push(value);
-        let inner = format!("{indent}{}", self.gap);
-        let result = abi::rooted(rt, 1, |rt, roots| {
-            // This may be a replacer's fresh result or a property removed by a child callback.
-            roots.set(0, value);
-            if Gc::<List>::downcast(value).is_some() || Gc::<Tuple>::downcast(value).is_some() {
-                self.array(rt, out, value, &inner, indent)
-            } else if is_map(rt, value) || is_set(rt, value) {
-                out.ascii(b"{}");
-                Ok(())
-            } else {
-                self.object(rt, out, value, &inner, indent)
-            }
-        });
-        self.stack.pop();
-        result.map(|()| true)
-    }
-
-    /// Serializes an array (or tuple).
-    fn array(&mut self, rt: &mut Rt, out: &mut Text, value: Value, inner: &str, indent: &str) -> PyResult<()> {
-        let items = Gc::<List>::downcast(value);
-        let tuple = Gc::<Tuple>::downcast(value);
-        let len = items.map_or_else(|| tuple::len(tuple.expect("caller checked tuple")), list::len);
-        out.byte(b'[');
-        for index in 0..len {
-            if index > 0 {
-                out.byte(b',');
-            }
-            if !self.gap.is_empty() {
-                out.byte(b'\n');
-                out.push_str(inner);
-            }
-            let key = int_value(index as i64);
-            // Length is fixed, but an earlier replacer or toJSON can alter the next property.
-            let item = match items {
-                Some(list) => lookup_array_index(rt, list, index)?.unwrap_or(Value::UNDEFINED),
-                None => tuple::item(tuple.expect("caller checked tuple"), index),
+        if self.stack.len() >= STRINGIFY_DEPTH {
+            return Err(super::raise_stack_overflow(rt));
+        }
+        // This may be a replacer's fresh result, or a property a child callback removes.
+        let keys_slot = self.path.len() + 1;
+        self.path.extend([value, Value::NONE]);
+        // SAFETY: `write` keeps `range` live. The path has no intervening safepoints.
+        unsafe { (*range).set(self.path.as_ptr(), self.path.len()) };
+        let (array, len) = if let Some(list) = Gc::<List>::downcast(value) {
+            (true, list::len(list))
+        } else if let Some(tuple) = Gc::<Tuple>::downcast(value) {
+            (true, tuple::len(tuple))
+        } else if is_map(rt, value) || is_set(rt, value) {
+            (false, 0)
+        } else {
+            let keys = match self.allow {
+                Some(allow) => allow,
+                None => own_keys(rt, value)?,
             };
-            if !self.value(rt, out, value, key, item, inner)? {
-                out.ascii(b"null");
-            }
-        }
-        if len > 0 && !self.gap.is_empty() {
-            out.byte(b'\n');
-            out.push_str(indent);
-        }
-        out.byte(b']');
-        Ok(())
-    }
-
-    /// Serializes an object's own enumerable properties.
-    fn object(&mut self, rt: &mut Rt, out: &mut Text, value: Value, inner: &str, indent: &str) -> PyResult<()> {
-        let keys = match self.allow {
-            Some(allow) => allow,
-            None => own_keys(rt, value)?,
+            self.path[keys_slot] = keys.value(rt);
+            (false, list::len(keys))
         };
-        abi::rooted(rt, 1, |rt, roots| {
-            roots.set(0, keys.value(rt));
-            self.object_keys(rt, out, value, inner, indent, keys)
-        })
-    }
-
-    fn object_keys(&mut self, rt: &mut Rt, out: &mut Text, value: Value, inner: &str, indent: &str, keys: Gc<List>) -> PyResult<()> {
-        out.byte(b'{');
-        let mut wrote = false;
-        for index in 0..list::len(keys) {
-            let key = list::item_at(keys, index).unwrap_or(Value::UNDEFINED);
-            let item = get_prop(rt, value, key)?;
-            let start = out.len();
-            if wrote { out.byte(b','); }
-            if !self.gap.is_empty() { out.byte(b'\n'); out.push_str(inner); }
-            let key_text = js_to_string(rt, key)?;
-            quote_into(out, Gc::<Str>::exact(key_text).expect("ToString returns a string"));
-            out.byte(b':');
-            if !self.gap.is_empty() { out.byte(b' '); }
-            if self.value(rt, out, value, key, item, inner)? {
-                wrote = true;
-            } else { out.truncate(start); }
-        }
-        if wrote && !self.gap.is_empty() {
-            out.byte(b'\n');
-            out.push_str(indent);
-        }
-        out.byte(b'}');
-        Ok(())
+        self.stack.push(Container { next: 0, end: len, array, wrote: false });
+        self.indent.push_str(&self.gap);
+        out.byte(if array { b'[' } else { b'{' });
+        Ok(true)
     }
 }
 
@@ -851,12 +882,15 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         let emitted = !plain && replacer.is_undefined() && allow.is_none() && compact_into(rt, &mut out, value, &gap)?;
         if !emitted {
             out.clear();
-            let mut writer = Writer { stack: Vec::new(), gap, replacer, allow };
+            let mut writer = Writer {
+                stack: Vec::new(), path: Vec::new(), seen: FastSet::default(), gap,
+                indent: String::new(), replacer, allow,
+            };
             let holder = dict::new(rt)?;
             roots.set(0, holder);
             let empty = new_str(rt, "")?;
             dict::setitem(rt, Gc::<Dict>::exact(holder).expect("fresh dict"), empty, value)?;
-            if !writer.value(rt, &mut out, holder, empty, value, "")? { return Ok(Value::UNDEFINED); }
+            if !writer.write(rt, &mut out, holder, empty, value)? { return Ok(Value::UNDEFINED); }
         }
         if encoded_gap {
             let mut chars = out.as_str().chars();

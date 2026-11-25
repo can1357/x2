@@ -1184,14 +1184,18 @@ pub unsafe fn keep_entry_locals(
     let code = Gc::<Function>::exact(fields.get(TB_FUNCTION))
         .expect("frames hold functions")
         .code();
-    if let Some(slot) = code.locals_slot() {
+    let count = code.nlocals();
+    // `ENTER` can reject a frame before all its fixed slots have been reserved.
+    let room = vm.rt.th.stack_end.addr().saturating_sub(base.addr()) / core::mem::size_of::<Value>();
+    if count > room {
+        fields.set(&vm.rt, TB_LOCALS, Value::NONE);
+    } else if let Some(slot) = code.locals_slot() {
         // SAFETY: caller contract: a fixed slot of the frame, its locals mapping.
         fields.set(&vm.rt, TB_LOCALS, unsafe { base.add(slot).read() });
-    } else if code.nlocals() == 0 {
+    } else if count == 0 {
         fields.set(&vm.rt, TB_LOCALS, Value::NONE);
     } else {
         let mask = js_exit_mask(vm, &code, vm.rt.th.pc);
-        let count = code.nlocals();
         let list = match copies.list {
             Some(list) if copies.used + count <= list::len(list) => list,
             _ => {

@@ -28,10 +28,10 @@
 //!   ([`cont_saved_slots`]), reported with it. The unwinder pops it like a `PY` frame, except
 //!   that a `StopIteration` leaving a `CONT_NEXT` frame ends the caller's loop.
 //!
-//! **Recursion depth.** `th.depth` counts the Python frames on the stack (all kinds, in
-//! every driver; the module body is depth 1) and `th.recursion_limit` is
-//! `sys.getrecursionlimit()`. A frame push that would make the depth exceed the limit raises
-//! `RecursionError: maximum recursion depth exceeded` in the pusher's context instead
+//! **Recursion depth.** `th.depth` counts the frames on the stack (all kinds, in every
+//! driver; the module body is depth 1) and `th.recursion_limit` is `sys.getrecursionlimit()`.
+//! A frame push that would exceed the limit raises in the pusher's context: Python's
+//! `RecursionError` or JS's `RangeError`, selected by the incoming frame's language
 //! ([`enter_py`], [`push_entry`], generator resumes); every pop uncounts its frame
 //! (`RETURN`, the unwinder, `YIELD`, generator completion, [`pop_entry`]). The failing frame
 //! never exists, so it is not in the traceback (as in CPython). `ENTER` only checks stack
@@ -78,14 +78,14 @@ use abi::{
 };
 use gc::{NativeFloor, Roots};
 use objects::string::Str;
-use objects::{Exc, Gc, PyResult, Rt, typeops, unit_to_abi};
+use objects::{Gc, PyResult, Rt, typeops, unit_to_abi};
 
 use crate::dispatch;
 use crate::dunder;
 use crate::function::{self, Function, frame_function};
 use crate::generator;
 use crate::operand::Operands;
-use crate::slow::{RECURSION_MESSAGE, generic, recursion_error, slow};
+use crate::slow::{frame_overflow, generic, recursion_error, slow};
 use crate::state::VmThread;
 use crate::unwind::unwind;
 
@@ -123,8 +123,8 @@ pub unsafe fn frame_top(base: *mut Value) -> *mut Value {
     };
     // SAFETY: a frame with a function has a complete header.
     let info = FrameInfo::from_value(unsafe { header(base, INFO_SLOT) });
-    // SAFETY: the frame's slots lie inside the value stack.
-    unsafe { base.add(function.code().framesize().max(info.nargs())) }
+    // The nominal top can lie beyond the value stack if `ENTER` rejected the frame.
+    base.wrapping_add(function.code().framesize().max(info.nargs()))
 }
 
 /// Raises the stack's high-water mark to `top` (F1): every frame push calls it.
@@ -207,7 +207,8 @@ pub unsafe fn report_stack(
             let info = FrameInfo::from_value(unsafe { header(base, INFO_SLOT) });
             code.framesize().max(info.nargs())
         });
-        let live_end = base.wrapping_add(live);
+        // A rejected `ENTER` still has a complete header, but not necessarily all its slots.
+        let live_end = base.wrapping_add(live).min(stack_end);
         let live_end = if innermost_top.is_none() {
             live_end
         } else {
@@ -285,7 +286,7 @@ pub unsafe fn report_stack(
         // SAFETY: `[live_end, limit)` lies inside the value stack and belongs to no live frame.
         unsafe { clear_slots(live_end, limit) };
         // SAFETY: as above.
-        let top = unsafe { frame_top(base) };
+        let top = unsafe { frame_top(base) }.min(stack_end);
         if innermost_top.is_none() {
             dead_from = live_end;
             innermost_top = Some(top.max(live_end));
@@ -521,7 +522,7 @@ pub(crate) unsafe fn entry_fits(th: *const Thread, base: *mut Value, slots: usiz
 /// the caller (`B`, or `B + 1` for `CALL_METHOD` with `NO_SELF`), its arguments are already
 /// in place and bound (exact arity, or [`crate::call::call_slow`] returned `MISSING`), and
 /// `ret_dst` is the caller's result register (A). Counts the new frame against the recursion
-/// limit; past it, raises `RecursionError` at the call (the callee frame never exists, as in
+/// limit; past it, raises the callee's stack overflow at the call (the frame never exists, as in
 /// CPython). Otherwise writes the header (including `func`) and continues at the callee's
 /// `ENTER`. The X word has been fetched, so `st.pc` is the caller's resume point. `nargs` is
 /// the number of values in the window the callee's binder has not consumed (0 after
@@ -545,12 +546,12 @@ pub unsafe fn enter_py(
         let function = frame_function(func);
         entry_fits(st.th, st.base.add(window), function.code().framesize().max(nargs))
     } {
-        let _ = slow!(st, o, recursion_error(st.th));
+        let _ = slow!(st, o, recursion_error(st.th, func));
         return Ctl::Raise;
     }
     // SAFETY: `st.th` is the running thread.
     if !unsafe { push_depth(&mut *st.th) } {
-        let _ = slow!(st, o, recursion_error(st.th));
+        let _ = slow!(st, o, recursion_error(st.th, func));
         return Ctl::Raise;
     }
     // SAFETY: caller contract; stack and code addresses are aligned user-space pointers, as
@@ -843,7 +844,7 @@ unsafe fn push_above(
         // SAFETY: the handler owns the running thread.
         let th = unsafe { &*st.th };
         if !fits || th.depth >= th.recursion_limit() {
-            let _ = slow!(st, o, recursion_error(st.th));
+            let _ = slow!(st, o, recursion_error(st.th, Value::heap(Kind::Func, function.as_ptr())));
             return Ctl::Raise;
         }
         // SAFETY: the current frame is live and the argument slices remain live.
@@ -855,7 +856,7 @@ unsafe fn push_above(
     }
     // SAFETY: `st.th` is the running thread.
     if !fits || !unsafe { push_depth(&mut *st.th) } {
-        let _ = slow!(st, o, recursion_error(st.th));
+        let _ = slow!(st, o, recursion_error(st.th, Value::heap(Kind::Func, function.as_ptr())));
         return Ctl::Raise;
     }
     // SAFETY: every word written fits the stack (checked); nothing allocates until the frame
@@ -932,12 +933,12 @@ pub(crate) unsafe fn enter_cont_construct(
         let function = frame_function(init);
         entry_fits(st.th, st.base.add(window + 2), function.code().framesize().max(nargs))
     } {
-        let _ = slow!(st, o, recursion_error(st.th));
+        let _ = slow!(st, o, recursion_error(st.th, init));
         return Ctl::Raise;
     }
     // SAFETY: `st.th` is the running thread.
     if !unsafe { push_depth(&mut *st.th) } {
-        let _ = slow!(st, o, recursion_error(st.th));
+        let _ = slow!(st, o, recursion_error(st.th, init));
         return Ctl::Raise;
     }
     // SAFETY: caller contract: `R[B-4] .. R[B+2+framesize]` lie in the caller's window and the
@@ -1306,11 +1307,11 @@ impl EntryFrame {
     /// # Safety
     /// The same caller and callee frame layouts are still live in `vm`.
     #[inline]
-    pub(crate) unsafe fn activate(&self, vm: &mut VmThread) -> PyResult<*mut Value> {
-        vm.check_native_nesting()?;
+    pub(crate) unsafe fn activate(&self, vm: &mut VmThread, function: Gc<Function>) -> PyResult<*mut Value> {
+        vm.check_native_nesting(function)?;
         let th = &mut vm.rt.th;
         if !push_depth(th) {
-            return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+            return Err(frame_overflow(&mut vm.rt, &function.code()));
         }
         // SAFETY: the caller layout is unchanged and this window fits above it. The value
         // stack is zero-initialized, and only the live thread accesses its slots here.
@@ -1367,21 +1368,22 @@ pub(crate) unsafe fn write_args(base: *mut Value, args: &[Value]) {
 /// caller then binds (exact arity needs nothing) and runs it with [`run_nested`], or drops
 /// it with [`pop_entry`] when binding raised.
 ///
-/// Raises `RecursionError` when the recursion limit, the native stack budget (F5) or the
-/// value stack is exhausted.
+/// Raises a stack overflow in the language of `function` when the recursion limit, native
+/// stack budget (F5) or value stack is exhausted.
 pub fn push_entry(
     vm: &mut VmThread,
     function: Gc<Function>,
     args: &[Value],
 ) -> PyResult<*mut Value> {
-    vm.check_native_nesting()?;
-    let slots = function.code().framesize().max(args.len());
+    vm.check_native_nesting(function)?;
+    let code = function.code();
+    let slots = code.framesize().max(args.len());
     let th = &mut vm.rt.th;
     let Some(base) = entry_base(th, slots) else {
-        return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+        return Err(frame_overflow(&mut vm.rt, &code));
     };
     if !push_depth(th) {
-        return Err(vm.rt.raise(Exc::RecursionError, RECURSION_MESSAGE));
+        return Err(frame_overflow(&mut vm.rt, &code));
     }
     // SAFETY: the frame and its header fit the stack (checked above).
     unsafe {

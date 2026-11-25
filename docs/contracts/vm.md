@@ -325,17 +325,26 @@ the item, as in CPython, and `YIELD` itself does no liveness work. `YIELD` copie
 whole: created images hold the bound parameters and `UNBOUND`; a running generator's image is
 its last suspension, traced conservatively until the next suspension or completion).
 
-**Recursion depth.** `th.depth` counts the Python frames on the stack in every driver (the
+**Recursion depth.** `th.depth` counts the language frames on the stack in every driver (the
 module body is depth 1); `th.recursion_limit` is `sys.getrecursionlimit()` (default 1000). The
 **frame push** counts and checks: `enter_py`, `push_entry`, every generator resume (first one
-included). A push that would exceed the limit raises `RecursionError: maximum recursion depth
-exceeded` in the pusher's context; the frame never exists, so it is not in the traceback (as in
-CPython). **Every pop decrements**: `RETURN`/`RETURN_NONE` (all kinds), the unwinder, `YIELD`,
-generator completion, `pop_entry`. `ENTER` only checks stack space (`BASE + framesize + 4 <=
-stack_end`, same error) as the backstop. Native nesting (Rust → Python → Rust → …) is limited
-separately by `vm.check_native_nesting()` (`RecursionError: Stack overflow (used N kB) while
-calling a Python object`). `sys.setrecursionlimit(n)` must raise `RecursionError: cannot set the
-recursion limit to n at the recursion depth d: the limit is too low` when `th.depth >= n`, and
+included). When a push would exceed the limit, the exception is raised at the call without
+installing the frame. The **callee's language** decides its type, including on a mixed stack:
+Python raises `RecursionError: maximum recursion depth exceeded` and JavaScript raises
+`RangeError: Maximum call stack size exceeded.` **Every pop decrements**:
+`RETURN`/`RETURN_NONE` (all kinds), the unwinder, `YIELD`, generator completion, `pop_entry`.
+`ENTER` checks available stack space (`BASE + framesize + 4 <= stack_end`) as a backstop
+and uses the entering frame's language. Baseline slow steps and trace exits leave the
+overflow to these same checks. Native nesting is limited by a separate native-stack guard:
+`vm.check_native_nesting()` uses the language of the incoming frame, and recursive JS
+native operations (e.g. array traversal, proxy forwarding, and callbacks nested in
+`JSON.stringify`) use the same native budget and JS `RangeError`. The JSON writer keeps
+its data traversal on a side stack (Bun's 40,000-container cap) rather than spending
+native stack on finite input. Python native operations keep their contextual
+`RecursionError: Stack overflow (used N kB) …`. An uncaught JS stack overflow reports its
+captured stack as Bun does and exits with status 1. `sys.setrecursionlimit(n)` must raise
+`RecursionError: cannot set the recursion limit to n at the recursion depth d: the limit
+is too low` when `th.depth >= n`, and
 `ValueError: recursion limit must be greater or equal than 1` for `n < 1` (oracle).
 
 | Item | Meaning |

@@ -369,7 +369,7 @@ impl Cloner {
         if symbols::is_symbol_value(value) {
             return Err(uncloneable(rt, value));
         }
-        rt.check_native_stack(" while cloning a value")?;
+        super::check_native_stack(rt)?;
         abi::rooted(rt, 1, |rt, roots| {
             roots.set(0, value);
             self.serialize_object(rt, value).map(|record| record.value(rt))
@@ -581,7 +581,7 @@ impl Cloner {
         if !existing.is_undefined() {
             return Ok(existing);
         }
-        rt.check_native_stack(" while cloning a value")?;
+        super::check_native_stack(rt)?;
         match int_slot(record, TAG) {
             OBJECT => {
                 let object = dict::new(rt)?;

@@ -55,6 +55,7 @@
 use core::fmt;
 
 use abi::{St, Thread, Value};
+use compiler::CodeFlags;
 use objects::{Exc, PyResult, Rt, to_abi, unit_to_abi};
 
 use crate::operand::Operands;
@@ -219,17 +220,27 @@ pub const BAIL: u64 = u64::MAX - 1;
 /// [`crate::hot::service`] with `st.pc`, then continues at `st.pc`.
 pub const POLL_AFTER: u64 = u64::MAX - 2;
 
-/// `RecursionError`, for a frame push past the recursion limit or a frame that does not fit
-/// the value stack (`ENTER`).
+/// The pending stack overflow for the language of the frame that would exceed the limit.
+#[cold]
+pub(crate) fn frame_overflow(rt: &mut Rt, code: &crate::code::Code) -> objects::Raised {
+    if code.has_flags(CodeFlags::JS) {
+        crate::js_runtime::raise_stack_overflow(rt)
+    } else {
+        rt.raise(Exc::RecursionError, RECURSION_MESSAGE)
+    }
+}
+
+/// Raises a stack overflow for `function`, whose frame would exceed the recursion limit
+/// or does not fit the value stack (`ENTER`).
 ///
 /// # Safety
-/// As [`service_poll`].
+/// As [`service_poll`]; `function` is an exact, live function.
 #[cold]
 #[inline(never)]
-pub unsafe extern "C" fn recursion_error(th: *mut Thread) -> u64 {
+pub unsafe extern "C" fn recursion_error(th: *mut Thread, function: Value) -> u64 {
     // SAFETY: caller contract.
-    let rt = unsafe { Rt::from_thread(th) };
-    to_abi(Err(rt.raise(Exc::RecursionError, RECURSION_MESSAGE)))
+    let (rt, function) = unsafe { (Rt::from_thread(th), crate::function::frame_function(function)) };
+    to_abi(Err(frame_overflow(rt, &function.code())))
 }
 
 /// `SystemError` for a reserved opcode byte, or a `WIDE` prefix on `WIDE` (both rejected by

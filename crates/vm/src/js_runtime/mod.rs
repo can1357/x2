@@ -807,6 +807,17 @@ pub(crate) fn range_error(rt: &mut Rt, message: impl core::fmt::Display) -> obje
     throw(rt, &JS_RANGE_ERROR_TYPE, Exc::ValueError, message)
 }
 
+pub(crate) use globals::{format_stack_overflow, raise_stack_overflow};
+
+/// Checks the native-stack budget for an operation implemented in JS's native runtime.
+#[inline]
+pub(crate) fn check_native_stack(rt: &mut Rt) -> PyResult<()> {
+    if rt.native_stack_overflow().is_some() {
+        return Err(raise_stack_overflow(rt));
+    }
+    Ok(())
+}
+
 /// Raises a JS `SyntaxError`.
 pub(crate) fn syntax_error(rt: &mut Rt, message: impl core::fmt::Display) -> objects::Raised {
     throw(rt, &JS_SYNTAX_ERROR_TYPE, Exc::SyntaxError, message)
