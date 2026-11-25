@@ -257,7 +257,6 @@ const parser = (() => {
 		cannotHaveAUsernamePasswordPort(url: URLRecord): boolean;
 		hasAnOpaquePath(url: URLRecord): boolean;
 		serializeInteger(value: number): string;
-		parseURL(input: string, options?: ParseOptions): URLRecord | null;
 		domainToASCII(domain: string): string;
 	};
 
@@ -677,6 +676,7 @@ const parser = (() => {
 	}
 
 	function serializeHost(host) {
+		if (typeof host === "string") return host;
 		if (typeof host === "number") {
 			return serializeIPv4(host);
 		}
@@ -788,7 +788,7 @@ const parser = (() => {
 		return /^[A-Za-z]:$/u.test(string);
 	}
 
-	function URLStateMachine(input, base, encodingOverride, url, stateOverride) {
+	function URLStateMachine(input, base?, encodingOverride?, url?, stateOverride?) {
 		this.pointer = 0;
 		this.input = input;
 		this.base = base || null;
@@ -1503,7 +1503,7 @@ const parser = (() => {
 		// https://url.spec.whatwg.org/#concept-url-origin
 		switch (url.scheme) {
 			case "blob": {
-				const pathURL = parser.parseURL(serializePath(url));
+				const pathURL = parser.basicURLParse(serializePath(url));
 				if (pathURL === null) {
 					return "null";
 				}
@@ -1714,33 +1714,36 @@ const parser = (() => {
 		};
 	}
 
+	// Cache only whole, base-independent parses. Limit key size as well as entry count
+	// so a few very large URLs cannot remain live indefinitely.
+	const parseCache = new Map<string, URLRecord | null>();
+	const cacheLimit = 256;
+
 	parser.basicURLParse = function (input, options) {
-		if (options === undefined) {
-			const fast = parseSimpleHttpURL(input);
-			if (fast !== null) return fast;
-			options = {};
-		} else if (
-			options.baseURL === undefined &&
-			options.encodingOverride === undefined &&
-			options.url === undefined &&
-			options.stateOverride === undefined
-		) {
-			const fast = parseSimpleHttpURL(input);
-			if (fast !== null) return fast;
+		if (options !== undefined) {
+			const usm = new URLStateMachine(input, options.baseURL, options.encodingOverride, options.url, options.stateOverride);
+			return usm.failure ? null : usm.url;
 		}
 
-		const usm = new URLStateMachine(
-			input,
-			options.baseURL,
-			options.encodingOverride,
-			options.url,
-			options.stateOverride,
-		);
-		if (usm.failure) {
-			return null;
+		const cacheable = input.length <= 2048;
+		let record = cacheable ? parseCache.get(input) : undefined;
+		if (record === undefined) {
+			record = parseSimpleHttpURL(input);
+			if (record === null) {
+				const usm = new URLStateMachine(input);
+				record = usm.failure ? null : usm.url;
+			}
+			if (!cacheable) return record;
+			if (parseCache.size === cacheLimit) parseCache.clear();
+			parseCache.set(input, record);
 		}
-
-		return usm.url;
+		if (record === null) return null;
+		// Every caller owns its record. The completed path and IPv6 arrays are
+		// immutable: setters replace them and relative parsing copies the base path.
+		return {
+			scheme: record.scheme, username: record.username, password: record.password,
+			host: record.host, port: record.port, path: record.path, query: record.query, fragment: record.fragment,
+		};
 	};
 
 	parser.setTheUsername = function (url, username) {
@@ -1764,15 +1767,6 @@ const parser = (() => {
 
 	parser.serializeInteger = function (integer) {
 		return String(integer);
-	};
-
-	parser.parseURL = function (input, options) {
-		if (options === undefined) {
-			options = {};
-		}
-
-		// We don't handle blobs, so this just delegates:
-		return parser.basicURLParse(input, { baseURL: options.baseURL, encodingOverride: options.encodingOverride });
 	};
 
 	return parser;
@@ -2171,7 +2165,7 @@ function parseWithBase(input: unknown, base: unknown): URLRecord | null {
 		baseRecord = parser.basicURLParse(`${base}`);
 		if (baseRecord === null) return null;
 	}
-	return parser.basicURLParse(`${input}`, { baseURL: baseRecord });
+	return baseRecord === undefined ? parser.basicURLParse(`${input}`) : parser.basicURLParse(`${input}`, { baseURL: baseRecord });
 }
 
 /** Drops the trailing spaces of an opaque path once neither a query nor a fragment follows it. */
@@ -2186,6 +2180,9 @@ export class URL {
 	#searchParams: URLSearchParams | undefined = undefined;
 
 	static {
+		// The Web IDL constructor has one required argument. Use rest arguments
+		// below to check arity without materializing x2's full arguments object.
+		Object.defineProperty(this, "length", { value: 1, configurable: true });
 		urlRecordOf = (url) => url.#record;
 		searchParamsModified = (url) => {
 			const query = url.#searchParams === undefined ? "" : serializeParams(getSearchParamsList(url.#searchParams));
@@ -2194,13 +2191,15 @@ export class URL {
 		};
 	}
 
-	constructor(input: unknown, base: unknown = undefined, parsed: unknown = undefined) {
-		if (arguments.length === 0) throw missingArgs("url");
-		if (parsed === kParsedRecord) {
+	constructor(...args: [input: unknown, base?: unknown, parsed?: unknown]) {
+		if (!args.length) throw missingArgs("url");
+		const input = args[0];
+		const base = args[1];
+		if (args[2] === kParsedRecord) {
 			this.#record = input as URLRecord;
 			return;
 		}
-		const text = `${input}`;
+		const text = typeof input === "string" ? input : `${input}`;
 		let baseRecord: URLRecord | null | undefined;
 		let baseText: string | undefined;
 		if (base !== undefined) {
@@ -2208,7 +2207,7 @@ export class URL {
 			baseRecord = parser.basicURLParse(baseText);
 			if (baseRecord === null) throw invalidURL(text, baseText);
 		}
-		const record = parser.basicURLParse(text, { baseURL: baseRecord });
+		const record = baseRecord === undefined ? parser.basicURLParse(text) : parser.basicURLParse(text, { baseURL: baseRecord });
 		if (record === null) throw invalidURL(text, baseText);
 		this.#record = record;
 	}
@@ -2305,7 +2304,8 @@ export class URL {
 	}
 
 	get hostname(): string {
-		return this.#record.host === null ? "" : parser.serializeHost(this.#record.host);
+		const host = this.#record.host;
+		return typeof host === "string" ? host : host === null ? "" : parser.serializeHost(host);
 	}
 
 	set hostname(value: string) {
@@ -2502,20 +2502,20 @@ export function fileURLToPathBuffer(path: unknown, options: Dynamic = undefined)
 
 /** Percent-encodes the characters a file path keeps literally but a URL path cannot hold. */
 function encodePathChars(filepath: string, windows: boolean): string {
-	let out = "";
-	for (const c of filepath) {
-		switch (c) {
-			case "%": out += "%25"; break;
-			case "\\": out += windows ? "/" : "%5C"; break;
-			case "\n": out += "%0A"; break;
-			case "\r": out += "%0D"; break;
-			case "\t": out += "%09"; break;
-			case "#": out += "%23"; break;
-			case "?": out += "%3F"; break;
-			default: out += c;
-		}
-	}
-	return out;
+	// The file-path escapes include more ASCII punctuation than the URL path encode set.
+	// Ordinary ASCII paths need no per-character JS work.
+	// The URL parser drops trailing C0 controls except the ones already escaped by
+	// the file-path encoder (NUL, tab, CR, LF). A trailing space is escaped too.
+	return filepath.replace(/[\x01-\x08\x0b\x0c\x0e-\x1f]+$/, "").replace(/[\x00-\x20"#%<>?\[\\\]^`{|}~\x7f]|[^\x00-\x7f]+/g, (c) => {
+		if (windows && c === "\\") return "/";
+		const code = c.charCodeAt(0);
+		if (code < 128) return `%${code.toString(16).toUpperCase().padStart(2, "0")}`;
+		return encodeURIComponent(toUSV(c));
+	});
+}
+
+function fileRecord(path: string[]): URLRecord {
+	return { scheme: "file", username: "", password: "", host: "", port: null, path, query: null, fragment: null };
 }
 
 /** `url.pathToFileURL(path, {windows})`. */
@@ -2524,22 +2524,28 @@ export function pathToFileURL(filepath: unknown, options: Dynamic = undefined): 
 	const windows: boolean = options?.windows ?? isWindows;
 	const isUNC = windows && filepath.startsWith("\\\\");
 	let resolved = isUNC ? filepath : windows ? win32.resolve(filepath) : posix.resolve(filepath);
+	let record: URLRecord;
 	if (isUNC || (windows && resolved.startsWith("\\\\"))) {
 		const prefixLength = resolved.startsWith("\\\\?\\UNC\\") ? 8 : 2;
 		const hostnameEndIndex = resolved.indexOf("\\", prefixLength);
 		if (hostnameEndIndex === -1) throw invalidArgValue("path", resolved, "Missing UNC resource path");
 		if (hostnameEndIndex === 2) throw invalidArgValue("path", resolved, "Empty UNC servername");
 		const hostname = resolved.slice(prefixLength, hostnameEndIndex);
-		const url = new URL("file://");
-		url.hostname = hostname;
-		url.pathname = encodePathChars(resolved.slice(hostnameEndIndex), true);
-		return url;
+		const tail = resolved.slice(hostnameEndIndex);
+		record = fileRecord([]);
+		if (parser.basicURLParse(toUSV(hostname), { url: record, stateOverride: "file host" }) === null) {
+			throw invalidURL(tail, hostname);
+		}
+		// Raw UNC tails have not gone through path.resolve; the URL path state
+		// handles dot segments without collapsing empty segments.
+		parser.basicURLParse(encodePathChars(tail, true), { url: record, stateOverride: "path start" });
+	} else {
+		const last = filepath.charCodeAt(filepath.length - 1);
+		if ((last === 0x2f || (windows && last === 0x5c)) && resolved[resolved.length - 1] !== (isWindows ? "\\" : "/")) resolved += "/";
+		const pathname = encodePathChars(resolved, windows);
+		record = fileRecord((pathname.startsWith("/") ? pathname.slice(1) : pathname).split("/"));
 	}
-	const last = filepath.charCodeAt(filepath.length - 1);
-	const sep = windows ? "\\" : "/";
-	if ((last === 0x2f || (windows && last === 0x5c)) && resolved[resolved.length - 1] !== sep) resolved += "/";
-	if (windows) return new URL(`file:///${encodePathChars(resolved, true)}`);
-	return new URL(`file://${encodePathChars(resolved, false)}`);
+	return new URL(record, undefined, kParsedRecord);
 }
 
 // ---------------------------------------------------------------------------

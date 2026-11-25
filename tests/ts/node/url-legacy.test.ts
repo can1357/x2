@@ -33,6 +33,8 @@ show("p2f5", () => url.pathToFileURL("\\\\server\\share\\x y", { windows: true }
 show("p2f6", () => url.pathToFileURL("\\\\server", { windows: true }).href);
 show("p2f7", () => url.pathToFileURL(5 as any));
 show("p2f8", () => url.pathToFileURL("/a/../b").href);
+show("p2f encoded literals", () => ["/a b#?%", "/C|/t", "/%2e%2e/", "/ä/😀/", "/\ud800x", "/a\0", "/a\u0001", "/a~[x]^`{} "].map(p => url.pathToFileURL(p, { windows: false }).href));
+show("p2f roots", () => [url.pathToFileURL("/", { windows: false }).href, url.pathToFileURL("C:\\", { windows: true }).href]);
 show("h1", () => url.urlToHttpOptions(new url.URL("https://u%20x:p@[::1]:8443/p?q#h")));
 show("h2", () => url.urlToHttpOptions(null as any));
 show("d2a", () => ["español.com", "xn--iñvalid.com", "EXAMPLE.org", "1.2.3", "a b", "xn--abc", "faß.de", "ﬁ.com", "[::1]"].map((d) => url.domainToASCII(d)));
