@@ -19,7 +19,7 @@ use vm::generator::{GenCore, GenState};
 use vm::jit_api::EntrySlot;
 use vm::jit_api::js_cache::PrototypeMethod;
 
-use super::{Input, Shared, instruction_len, js};
+use super::{Input, NewPlan, Shared, instruction_len, js};
 
 /// `Value` bits the templates compare with or store.
 pub(super) const NONE: u64 = Value::NONE.to_bits();
@@ -401,6 +401,50 @@ impl JsCmp {
         };
         let strict = matches!(id, f::JS_BR_CMP_SEQ | f::JS_BR_CMP_SNE);
         Some((operands, cmp, strict, flags & f::JS_BR_CMP_SENSE_BIT != 0))
+    }
+
+    /// The relation with its operands exchanged (`k < v` is `v > k`), for templates that
+    /// keep a constant operand out of a register.
+    pub(super) const fn swapped(self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+            other => other,
+        }
+    }
+}
+
+/// A numeric constant operand of a JS template, whose type checks and unboxing the template
+/// does at compile time.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum NumK {
+    /// An immediate int (47-bit payload).
+    Int(i64),
+    /// A float.
+    Double(f64),
+}
+
+impl NumK {
+    /// The numeric constant `value`, `None` for every other value.
+    pub(super) const fn of(value: Value) -> Option<Self> {
+        if value.is_int() {
+            Some(Self::Int(value.as_int()))
+        } else if value.is_float() {
+            Some(Self::Double(value.as_f64()))
+        } else {
+            None
+        }
+    }
+
+    /// The bits of the constant converted to a double (exact: a payload has 47 bits).
+    pub(super) const fn double_bits(self) -> u64 {
+        match self {
+            #[expect(clippy::cast_precision_loss, reason = "47-bit payloads convert exactly")]
+            Self::Int(int) => (int as f64).to_bits(),
+            Self::Double(double) => double.to_bits(),
+        }
     }
 }
 
@@ -976,4 +1020,65 @@ pub(super) fn typed_target(
         && crate::helpers::typed::effects(sig).is_some()
         && crate::helpers::typed::fits(sig);
     valid.then_some((def, sig))
+}
+
+/// The inline allocation of a JS object literal (`BUILD_SHAPE`), as
+/// `dict::try_from_literal_template` makes it: a compact dict of the template's size class
+/// whose mode/shape word, frozen owner and `count` inline values follow the header
+/// (gc.md "Inline allocation in compiled code").
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LiteralAlloc {
+    /// The size class's cursor (`gc::Cursor`).
+    pub cursor: u64,
+    /// The size class's slot bytes.
+    pub bytes: u64,
+    /// The two header words.
+    pub header: [u64; 2],
+    /// The mode/shape word at [`Dict::MODE_OFFSET`].
+    pub flags: u64,
+    /// The frozen owner at [`Dict::LITERAL_OWNER_OFFSET`].
+    pub template: u64,
+}
+
+/// The [`LiteralAlloc`] of the literal template `template` built from `count` values;
+/// `None` when the template has no prepared plan for that many values.
+pub(super) fn literal_alloc(input: &Input<'_>, template: Value, count: usize) -> Option<LiteralAlloc> {
+    const _: () = assert!(
+        Dict::MODE_OFFSET == GcHeader::SIZE
+            && Dict::LITERAL_OWNER_OFFSET == Dict::MODE_OFFSET + 8
+            && Dict::INLINE_VALUES_OFFSET == Dict::LITERAL_OWNER_OFFSET + 8
+    );
+    if input.heap.is_null() {
+        return None;
+    }
+    let plan = objects::dict::prepared_literal_plan(Gc::<objects::dict::FrozenDict>::downcast(template)?)?;
+    if plan.count != count {
+        return None;
+    }
+    let class = gc::SizeClass::for_size(plan.bytes)?;
+    let mut header = gc::Heap::header_words(
+        core::ptr::with_exposed_provenance_mut::<abi::OpaqueType>(input.dict_type),
+        abi::ObjKind::Dict,
+        class.layout(),
+    );
+    header[1] |= u64::from(u32::try_from(plan.capacity).ok()?) << (8 * (GcHeader::AUX_OFFSET - 8));
+    // SAFETY: the runtime's heap outlives every compilation; only a cursor address is read.
+    let heap = unsafe { &*input.heap };
+    Some(LiteralAlloc {
+        cursor: heap.cursor_addr(class, abi::ObjKind::Dict).addr() as u64,
+        bytes: class.bytes() as u64,
+        header,
+        flags: u64::from(plan.mode) | (u64::from(plan.shape) << (8 * (Dict::SHAPE_OFFSET - Dict::MODE_OFFSET))),
+        template: plan.template.to_bits(),
+    })
+}
+
+/// The [`NewPlan`] of the class-call site `site` of the compiled code.
+pub(super) fn new_plan(input: &Input<'_>, site: &CallCache) -> Option<*const NewPlan> {
+    if input.new_plans.is_null() {
+        return None;
+    }
+    let index = input.code.call_sites().iter().position(|entry| core::ptr::eq(entry, site))?;
+    // SAFETY: the record holds one plan per call site of the code.
+    Some(unsafe { input.new_plans.add(index) })
 }

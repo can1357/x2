@@ -711,14 +711,17 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   from their canonical form (deltablue ran 1.95 M canonical `LOAD_ATTR` and 1 M `LOAD_METHOD`
   steps that way on x2-w20).
 - **Back edges** complete their instruction first. They then tick the header's hot counter
-  as `slow::poll_after!` does, and when it trips or a poll is pending they call
-  `baseline::service`, which runs `vm::hot::service` with the latch published (a raise
-  leaves with `EXIT_RAISE`). Re-running a completed `ITER_NEXT` would advance the iterator
-  twice.
-- **Traces from baseline code.** At every back edge the template compares the header's
-  execution-copy byte with `JLOOP`. On a match it calls `baseline::enter_trace`, which
-  enters the trace through `jit_api::fast_enter` or `JitEngine::enter`. A decline continues
-  in baseline code; `EXIT_CONTINUE` takes the transfer.
+  as `slow::poll_after!` does (x86-64: one `sub word [counter], 1`), and when it trips or a
+  poll is pending they call `baseline::service`, which runs `vm::hot::service` with the
+  latch published (a raise leaves with `EXIT_RAISE`). Re-running a completed `ITER_NEXT`
+  would advance the iterator twice.
+- **Traces from baseline code.** With the trace engine (`--jit`, `Input::loop_traces`) every
+  back edge compares the header's execution-copy byte with `JLOOP`. On a match it calls
+  `baseline::enter_trace`, which enters the trace through `jit_api::fast_enter` or
+  `JitEngine::enter`. A decline continues in baseline code; `EXIT_CONTINUE` takes the
+  transfer. Without it no anchor byte can appear, and back edges jump to the header. For
+  the same reason a x86-64 `RETURN` then looks the caller's return address up in its record's
+  map inline instead of jumping to the runtime transfer.
 - **Anchors.** Function entries use `JENTER` (`AnchorKind::Entry`). OSR anchors at loop
   headers use the stitch byte (`AnchorKind::Stitch`), because a `JLOOP` byte would make the
   trace hook above re-enter the tier's own anchor. Both are entries of the engine's anchor
@@ -813,6 +816,31 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     requickened site reuses its record's fields).
   - Arithmetic with a constant operand that is no number (`"%s" % x`, `a + ":"`) is a
     generic step: its template could never hit.
+  - JS numbers (`JS_BINOP`, `JS_BINOP_K`, `JS_BR_CMP`, `JS_UNARY` `++`/`--`): a numeric
+    constant operand (`plan::NumK`) is checked and unboxed at compile time and is no
+    register load: an int constant is an immediate (or pool) operand of the add, sub,
+    `imul`, compare, mask, shift count or divisor, a float constant a pool `movsd`/`ldr d`.
+    The int path stays in the hot section and stores its own result; the float path (and,
+    for a strict compare, the string and identity cases) is cold. A branch to the code that
+    follows is omitted. `x % k` (k a nonzero int) divides inline; a zero remainder of a
+    negative dividend is `-0`. `++`/`--` add `1 << 17` to the shifted payload; floats and
+    overflow call the leaf. x86-64 reboxes a shifted result with `shrd` from the checked
+    operand's tag (arm64: `extr`).
+  - Strict equality with a string constant: identity, another type, the constant's length
+    or (when the constant's hash is computed) a computed hash decide inline, the rest calls
+    `js::strict_eq`.
+  - Two JS BigInt operands of an arithmetic, bitwise or shift `JS_BINOP` (both `OBJ`):
+    `js::bigint_binop` (`js_runtime::js_bigint_binary`, as the interpreter's `binop`) with
+    the instruction published; `MISS` (no JS BigInts) takes the generic step.
+  - Allocation from the size-class cursor (gc.md "Inline allocation in compiled code"): a JS
+    object literal (`BUILD_SHAPE` of a prepared template, `plan::literal_alloc`, as
+    `dict::try_from_literal_template`; an `OBJ` value, which may be a lazy import, or an
+    empty contiguous grant calls `try_build_shape`), and the receiver of a class call
+    (`CALL_NATIVE` class plans). The receiver's layout is per call site, a `NewPlan` in the
+    record filled by `allocate_instance_planned` after an allocation for the live class it
+    proved (an `Instance` without trailing fields or `__del__`, not abstract, whose
+    `object.__new__` accepts the call's arguments); the template allocates while the called
+    class's version equals the plan's (versions are never reused), else calls the helper.
   - `CALL_NATIVE` of a cached builtin function (the `NATIVE_FUNCTION`, `len` and `ord`
     plans, live guards on callee, plan and poison): `len` of an exact str, list or tuple and
     `ord` of a one-byte character inline, else `native_cached` with the pc published. The

@@ -128,6 +128,9 @@ pub struct Shared {
     pub quick: *const abi::Entry,
     /// `--jit-dump=trace`: the runtime stubs count activations and exits.
     pub count_transitions: bool,
+    /// The trace engine runs (`--jit`): only it patches `JLOOP` and `JSTITCH` anchor bytes,
+    /// so without it the runtime transfer skips their tests.
+    pub traces: bool,
     /// Activations entered from the interpreter (counted with [`Self::count_transitions`]).
     pub entries: Cell<u64>,
     /// Exits to the interpreter or the driver (counted with [`Self::count_transitions`]).
@@ -171,6 +174,8 @@ pub struct Record {
     map_storage: Box<[u32]>,
     /// Baseline JS slot state; allocated only for JS code and retained across recompiles.
     js_sites: Box<[js::Site]>,
+    /// The class-call allocation plans, one per call site; retained across recompiles.
+    new_plans: Box<[NewPlan]>,
     /// The code object.
     code: Gc<Code>,
     /// The function-entry anchor's slot.
@@ -458,15 +463,25 @@ pub struct Input<'a> {
     pub exec: &'a [u8],
     /// Pinned JS named-access records, one per AttrCache; null outside JS code.
     js_sites: *const js::Site,
+    /// The record's [`NewPlan`]s, one per call site; null without call sites.
+    pub new_plans: *const NewPlan,
     /// Whether the build has hot counters ([`vm::hot::COUNTERS`]).
     pub counters: bool,
     /// Function-entry traces can replace an entry while this code remains installed.
     pub entry_traces: bool,
+    /// Loop traces can be anchored at this code's loop headers (`--jit`): back edges test
+    /// the header's anchor byte. Without the trace engine no anchor byte appears.
+    pub loop_traces: bool,
     /// `--deopt-stress`: call sites take the generic step, whose quickened forms the
     /// stress mode poisons at random.
     pub deopt: bool,
     /// The address of the `list_iterator` type.
     pub list_iterator: usize,
+    /// The runtime's heap (it never moves): templates allocate from its size-class cursors
+    /// inline (gc.md "Inline allocation in compiled code").
+    pub heap: *const gc::Heap,
+    /// The address of the exact `dict` type (JS object literals).
+    pub dict_type: usize,
     /// The addresses of the `int` and `float` types (the types of immediate ints and
     /// floats, whose method sites guard their version like a heap receiver's).
     pub numbers: (usize, usize),
@@ -596,6 +611,10 @@ pub struct Tier {
     always: bool,
     /// [`Input::list_iterator`].
     list_iterator: usize,
+    /// [`Input::heap`].
+    heap: *const gc::Heap,
+    /// [`Input::dict_type`].
+    dict_type: usize,
     /// [`Input::numbers`].
     numbers: (usize, usize),
     /// [`Input::range_iterator`].
@@ -641,6 +660,7 @@ impl Tier {
                 stress: config.baseline_stress,
                 quick: vm::jit_api::quick_run_table(),
                 count_transitions: config.jit_dump & vm::state::JIT_DUMP_TRACE != 0,
+                traces: config.jit,
                 entries: Cell::new(0),
                 exits: Cell::new(0),
             }),
@@ -654,6 +674,8 @@ impl Tier {
             deopt: config.quicken == vm::state::Quicken::DeoptStress,
             always: config.baseline == vm::state::Baseline::Always,
             list_iterator: vm.rt.ty(BuiltinType::ListIterator).as_ptr().addr(),
+            heap: core::ptr::from_ref(vm.rt.heap()),
+            dict_type: vm.rt.ty(BuiltinType::Dict).as_ptr().addr(),
             numbers: (
                 vm.rt.ty(BuiltinType::Int).as_ptr().addr(),
                 vm.rt.ty(BuiltinType::Float).as_ptr().addr(),
@@ -876,7 +898,7 @@ impl Tier {
         canon: &'a [Ins],
         exec: &'a [u8],
         misses: usize,
-        js_sites: *const js::Site,
+        (js_sites, new_plans): (*const js::Site, *const NewPlan),
     ) -> Input<'a> {
         Input {
             code,
@@ -884,12 +906,16 @@ impl Tier {
             kbase: code.kbase().addr(),
             words: code.at(0).addr(),
             js_sites,
+            new_plans,
             exec,
             counters: vm::hot::COUNTERS,
             entry_traces: self.entry_traces,
+            loop_traces: self.entry_traces,
             deopt: self.deopt
                 && !code.jit_policy().contains(vm::code::JitPolicy::NO_DEOPT_STRESS),
             list_iterator: self.list_iterator,
+            heap: self.heap,
+            dict_type: self.dict_type,
             numbers: self.numbers,
             range_iterator: self.range_iterator,
             tuple_iterator: self.tuple_iterator,
@@ -921,7 +947,9 @@ impl Tier {
             code.attr_sites().iter().map(js::Site::new).collect()
         } else { Box::default() };
         let slots = if js_sites.is_empty() { core::ptr::null() } else { js_sites.as_ptr() };
-        let input = self.input(code, code.canon(), &exec, (&raw const *misses).addr(), slots);
+        let new_plans: Box<[NewPlan]> = code.call_sites().iter().map(|_| NewPlan::new()).collect();
+        let plans = if new_plans.is_empty() { core::ptr::null() } else { new_plans.as_ptr() };
+        let input = self.input(code, code.canon(), &exec, (&raw const *misses).addr(), (slots, plans));
         let mut assembled = isa::assemble(&input)?;
         let header = match caller {
             Caller::Loop(header) => Some(header as usize),
@@ -1007,6 +1035,7 @@ impl Tier {
             map: map_storage.as_ptr(),
             map_storage,
             js_sites,
+            new_plans,
             code,
             slot,
             osr: RefCell::new(Vec::new()),
@@ -1228,7 +1257,8 @@ impl Tier {
             record.recompiles.set(record.recompiles.get() + 1);
             record.compiled_from.borrow_mut().clone_from(&now);
             let slots = if record.js_sites.is_empty() { core::ptr::null() } else { record.js_sites.as_ptr() };
-            ((&raw const *record.misses).addr(), now, slots)
+            let plans = if record.new_plans.is_empty() { core::ptr::null() } else { record.new_plans.as_ptr() };
+            ((&raw const *record.misses).addr(), now, (slots, plans))
         };
         let Some(runtime) = self.runtime() else {
             return false;
@@ -2389,6 +2419,100 @@ pub unsafe extern "C" fn iter_native(
         Ok(None) => ITER_EXHAUSTED,
         Err(_) => Value::ERR.to_bits(),
     }
+}
+
+/// The inline allocation of a class call's new instance, per call site.
+///
+/// An `Instance` without trailing fields or `__del__`, as `instance::new` makes it through
+/// `Rt::alloc_uninit`, filled by [`allocate_instance_planned`] for the live class it
+/// allocated for. Its template allocates
+/// from `cursor` while the called class's version is `version` (versions are never reused,
+/// so a match proves the same class and its layout; `u32::MAX` never matches).
+#[repr(C)]
+#[derive(Debug)]
+pub struct NewPlan {
+    /// The class version the plan was made for.
+    pub version: Cell<u32>,
+    /// The size class's cursor (`gc::Cursor`).
+    pub cursor: Cell<usize>,
+    /// The size class's slot bytes.
+    pub bytes: Cell<usize>,
+    /// The two header words of a fresh instance.
+    pub header: [Cell<u64>; 2],
+}
+
+impl NewPlan {
+    /// Byte offset of [`Self::version`], for templates.
+    pub const VERSION_OFFSET: usize = core::mem::offset_of!(Self, version);
+    /// Byte offset of [`Self::cursor`], for templates.
+    pub const CURSOR_OFFSET: usize = core::mem::offset_of!(Self, cursor);
+    /// Byte offset of [`Self::bytes`], for templates.
+    pub const BYTES_OFFSET: usize = core::mem::offset_of!(Self, bytes);
+    /// Byte offset of [`Self::header`], for templates.
+    pub const HEADER_OFFSET: usize = core::mem::offset_of!(Self, header);
+
+    /// An empty plan, which no class matches.
+    const fn new() -> Self {
+        Self {
+            version: Cell::new(u32::MAX),
+            cursor: Cell::new(0),
+            bytes: Cell::new(0),
+            header: [Cell::new(0), Cell::new(0)],
+        }
+    }
+}
+
+/// [`allocate_instance`], then the call site's [`NewPlan`] `plan` for `class`.
+///
+/// The plan is filled when the class's instances allocate as the plan does: an `Instance`
+/// without trailing fields or `__del__`, not abstract, whose `object.__new__` accepts
+/// `nargs` arguments, with a decided inline capacity.
+///
+/// # Safety
+/// As [`allocate_instance`]; `plan` is the call site's plan in the running code's record.
+pub unsafe extern "C" fn allocate_instance_planned(
+    th: *mut Thread,
+    class: Value,
+    args: *const Value,
+    nargs: usize,
+    plan: *const NewPlan,
+) -> u64 {
+    // SAFETY: caller contract.
+    let result = unsafe { allocate_instance(th, class, args, nargs) };
+    if result == Value::ERR.to_bits() {
+        return result;
+    }
+    // SAFETY: caller contract.
+    let (rt, plan) = unsafe { (objects::Rt::from_thread(th), &*plan) };
+    let class = Gc::<objects::Type>::downcast(class).expect("the template checked a class plan");
+    let object = rt.ty(objects::BuiltinType::Object);
+    let accepts = nargs == 0
+        || (class.slot(objects::Slot::New) == object.slot(objects::Slot::New)
+            && class.slot(objects::Slot::Init) != object.slot(objects::Slot::Init));
+    let version = class.version.get();
+    if !accepts
+        || version == 0
+        || version == u32::MAX
+        || class.layout().kind != Some(abi::ObjKind::Instance)
+        || class.has_flags(objects::TypeFlags::HAS_FINALIZER)
+        || class.has_flags(objects::TypeFlags::ABSTRACT)
+    {
+        return result;
+    }
+    let Some(layout) = objects::instance::fresh_layout(class).filter(|layout| layout.fields == 0) else {
+        return result;
+    };
+    let Some(size_class) = gc::SizeClass::for_size(layout.size) else {
+        return result;
+    };
+    let mut header = gc::Heap::header_words(class.as_ptr().cast(), abi::ObjKind::Instance, size_class.layout());
+    header[1] |= u64::from(layout.aux(0)) << (8 * (abi::GcHeader::AUX_OFFSET - 8));
+    plan.cursor.set(rt.heap().cursor_addr(size_class, abi::ObjKind::Instance).addr());
+    plan.bytes.set(size_class.bytes());
+    plan.header[0].set(header[0]);
+    plan.header[1].set(header[1]);
+    plan.version.set(version);
+    result
 }
 
 /// A new instance of `class` for the class-call template; `ERR` when it raised.

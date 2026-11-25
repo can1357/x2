@@ -419,3 +419,22 @@ pub(super) extern "C" fn strict_eq(left: Value, right: Value) -> u64 {
     }
     u64::from(vm::js_runtime::js_strict_eq(left, right))
 }
+
+/// `a <op> b` (`op` a `JS_OP_*` arithmetic, bitwise or shift operator) of two JS `BigInt`s,
+/// as the interpreter's `binop` runs it (`vm::js_runtime::js_bigint_binary`); [`MISS`] when
+/// either operand is no JS BigInt or the operator has no BigInt kernel, `ERR` when it
+/// raised. Allocates: the instruction is published.
+///
+/// # Safety
+/// `th` is the running thread with the instruction published; `a` and `b` are rooted by
+/// the frame.
+pub(super) unsafe extern "C" fn bigint_binop(th: *mut Thread, a: Value, b: Value, op: u32) -> u64 {
+    let Some(op) = vm::js_runtime::js_bigint_binop(op) else {
+        return MISS;
+    };
+    if objects::int::js_object(a).is_none() || objects::int::js_object(b).is_none() {
+        return MISS;
+    }
+    // SAFETY: caller contract; both operands are live JS BigInts.
+    objects::to_abi(unsafe { vm::js_runtime::js_bigint_binary(Rt::from_thread(th), op, a, b) })
+}
