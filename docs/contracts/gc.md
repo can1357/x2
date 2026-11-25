@@ -31,7 +31,7 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
     - the children of every fully remembered old object, and the dirty cards of partially dirty old containers.
   - Old objects are treated as live and are not traced (sticky marks).
   - Only objects first reached from **newly discovered** finalizers stay young: the queued objects and their otherwise-dead referents. After the queue drains, the next minor can free them. A pending queue entry or a new strong reference makes its reachable graph promote normally on the next minor.
-  - Old roots cost nothing: `Roots::value`/`object` drop, in a minor, any root whose header has `OLD` (outside a major cycle, where minors never run, the flag is the side bitmaps' age). The runtime's method cache reports only the young names it stored since the previous collection, and the subclass table skips minors when no class was added (an empty `gc.collect(0)`: 38.6 → 15.2 µs, after `import asyncio` 61 → 19 µs).
+  - Old roots cost nothing: `Roots::value`/`object` drop, in a minor, any old root (outside a major cycle, where minors never run, the header's `OLD` flag is the side bitmaps' age). An arena object's age is read from its arena descriptor, which answers at once for an arena holding no young object, or from the age bitmap; only a large object's is read from its header. The runtime's roots are mostly old and scattered, and their headers would each cost a cache miss: this cut a JS minor's root report by about a quarter. The runtime's method cache reports only the young names it stored since the previous collection, and the subclass table skips minors when no class was added (an empty `gc.collect(0)`: 38.6 → 15.2 µs, after `import asyncio` 61 → 19 µs). The interned-string table likewise reports only the `intern_static` results cached since the previous collection (all of them in a major); a JS program's minor no longer walks its thousands of static spellings (binarytrees: about 30,000 of a minor's 75,000 fixed cycles). The conservative stack scan rejects a word with one range test unless it, or the address it NaN-boxes, lies between the lowest and highest heap address (arena reservation and large mappings), before any arena or large-object lookup.
   - It sweeps only arenas used for allocation or still holding young survivors, plus the large objects.
   - All targets of remembered owners and dirty cards were traced before finalizer discovery and promoted. Clear those entries and rearm `WATCH`.
 - **Major collection.** Marks everything and frees every unmarked object, young or old; survivors are old. It runs incrementally (part (c)) unless forced:
@@ -357,9 +357,14 @@ An automatic collection step runs on the allocation slow path when a trigger is 
 budget in heap allocations alone contributes a sample, and only if at least half the
 budget was already allocated and the pending allocation is smaller than the budget.
 The budget doubles after two consecutive samples freeing at least an eighth of young bytes
-if either an eighth was promoted or the minor took at least one sixteenth of the time
-since the preceding collection finished. This accounts for root/sweep overhead even
-when most objects die young. A sampled pause longer than 12 ms instead halves the
+if either an eighth was promoted or the minor, its ordinary marking counted twice, took at
+least one sixteenth of the time since the preceding collection finished. This accounts
+for root/sweep overhead even when most objects die young. Marking counts twice because a
+promotion costs about as much again later: the promoted objects take fresh pages until a
+major frees them, and the next major traces those still live. Without it, the cheaper minor
+root scan and sweep of Nov 25 kept JS tree builders (merkletrees) at the starting nursery,
+where each minor promoted the tree under construction: 69 → 119 minors and 300k → 372k
+promotions; with it 102 minors and 301k promotions, in 10% less total pause. A sampled pause longer than 12 ms instead halves the
 budget (never below its minimum); a sample over 6 ms disallows growth, even on old
 deaths at the next major, until a shorter sample. Near-total survival alone does not grow it. Sixteen
 consecutive inexpensive samples with less than an eighth surviving (including finalizer

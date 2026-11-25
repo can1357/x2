@@ -309,7 +309,10 @@ impl<'a> Roots<'a> {
     ///
     /// A minor collection drops old roots here: it treats every old object as live without
     /// marking it, so pushing one only costs a lookup. Outside a major cycle (minors never
-    /// run inside one) the header's `OLD` flag is exactly the side bitmaps' age.
+    /// run inside one) the header's `OLD` flag is exactly the side bitmaps' age. An arena
+    /// object's age comes from its arena descriptor (no young object at all) or the compact
+    /// age bitmap rather than its header: the runtime's roots (types, names, singletons) are
+    /// mostly old and scattered, so their headers would each cost a cache miss.
     #[inline]
     pub fn object<T>(&mut self, object: *mut T) {
         let Some(header) = NonNull::new(object.cast::<GcHeader>()) else {
@@ -322,9 +325,15 @@ impl<'a> Roots<'a> {
             search.found = Some(0);
         }
         if self.kind == CollectionKind::Minor
-            // SAFETY: a reported root is the start of a heap object (the contract of every
-            // reporting function), so its header is initialised and readable.
-            && unsafe { header.as_ref() }.flags().contains(GcFlags::OLD)
+            && self
+                .heap
+                .arenas
+                .is_old_outside_major(header.addr().get())
+                .unwrap_or_else(|| {
+                    // SAFETY: a reported root is the start of a heap object (the contract of
+                    // every reporting function), so its header is initialised and readable.
+                    unsafe { header.as_ref() }.flags().contains(GcFlags::OLD)
+                })
         {
             return;
         }
@@ -914,7 +923,9 @@ impl Heap {
             self.trace_children(owner, &mut tracer);
         }
         self.trace_dirty_cards(Scope::Young, &mut tracer);
+        let marking = Instant::now();
         self.mark(&mut tracer, Mark::Minor, usize::MAX);
+        let marking = marking.elapsed();
         self.settle_ephemerons(&mut tracer, Mark::Minor, Scope::Young);
         self.sweep_weak(Scope::Young);
         self.queue_dead_finalizers(Scope::Young, &mut tracer);
@@ -950,8 +961,11 @@ impl Heap {
             let previous = self.log.last_stop();
             let interval = ts_stop.saturating_sub(previous);
             // Compare this minor to its allocation interval, not time since an older
-            // minor across a major cycle. Idle intervals do not encourage growth.
-            let costly = previous != 0 && interval > 0 && elapsed.as_nanos() * 16 >= interval as u128;
+            // minor across a major cycle. Idle intervals do not encourage growth. Its
+            // promotions cost about their marking once more: the old objects take fresh
+            // pages until a major frees them, and the next major traces those still live.
+            let cost = elapsed + marking;
+            let costly = previous != 0 && interval > 0 && cost.as_nanos() * 16 >= interval as u128;
             self.nursery.after_minor(&census, costly, elapsed);
             if self.nursery.bytes < before {
                 self.arenas.trim_cache(self.nursery.bytes / ARENA_SIZE);
@@ -1316,6 +1330,15 @@ impl Heap {
             native_stack::ScanStart::Current(self.native_floor)
         };
         let skip = own..own + size_of::<Self>();
+        // Most stack words (return addresses, stack pointers, small integers, boxed
+        // immediates) point nowhere near the heap: one range test rejects them before any
+        // arena or large-object lookup.
+        let (arenas, large) = (self.arenas.span(), self.large.span());
+        let span = if large.is_empty() {
+            arenas
+        } else {
+            arenas.start.min(large.start)..arenas.end.max(large.end)
+        };
         native_stack::spill_and_scan(base, start, skip, &mut |location, word| {
             // The first location visited is the start of the register spill buffer.
             #[cfg(debug_assertions)]
@@ -1324,6 +1347,10 @@ impl Heap {
                     + native_stack::SPILL_WORDS * size_of::<usize>();
             #[cfg(not(debug_assertions))]
             let _ = location;
+            let value = Value::from_bits(word as u64);
+            if !(span.contains(&word) || (value.is_heap() && span.contains(&value.addr()))) {
+                return;
+            }
             for object in heap.candidates(word).into_iter().flatten() {
                 #[cfg(debug_assertions)]
                 hits.push(ConservativeHit {

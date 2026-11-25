@@ -373,10 +373,20 @@ impl Arena {
         self.at(map, slot / 64) & (1 << (slot % 64)) != 0
     }
 
-    /// Hands every object `scope` frees whose kind has a release function to `release`, and
-    /// counts what the sweep keeps, frees and promotes. Bitmaps are left untouched;
-    /// [`Self::reclaim`] applies the sweep.
-    fn release_dead(&self, scope: Scope, release: &mut impl FnMut(NonNull<GcHeader>)) -> Census {
+    /// Frees every slot `scope` frees, in one pass over the bitmap words: hands each dead
+    /// object whose kind has a release function to `release`, then clears its bits (with
+    /// `poison` the freed slots are also filled with [`POISON`], else their bytes stay as they
+    /// are), clears all marks and counts what the sweep kept, freed and promoted.
+    ///
+    /// A word's dead objects are released before any bit of that word changes; release
+    /// functions read only the dying object (the [`crate::ReleaseFn`] contract), so other
+    /// words may already be swept when they run.
+    fn sweep(
+        &mut self,
+        scope: Scope,
+        poison: bool,
+        release: &mut impl FnMut(NonNull<GcHeader>),
+    ) -> Census {
         let mut kept = 0;
         let mut freed = 0;
         let mut freed_old = 0;
@@ -398,7 +408,8 @@ impl Arena {
                 "a frozen object was not kept"
             );
             let dead = allocated & !survivors;
-            for bit in Bits(dead & self.at(RELEASE, word)) {
+            let released = self.at(RELEASE, word);
+            for bit in Bits(dead & released) {
                 release(self.slot(word * 64 + bit));
             }
             kept += survivors.count_ones() as usize;
@@ -415,6 +426,21 @@ impl Arena {
                     freed_old += (dead & old).count_ones() as usize;
                 }
             }
+            if poison {
+                for bit in Bits(dead) {
+                    let slot = self.slot(word * 64 + bit).cast::<u8>();
+                    // SAFETY: a dead object's slot, `class.bytes()` long inside the chunk; it
+                    // was released above and nothing may refer to it any more.
+                    unsafe { slot.as_ptr().write_bytes(POISON, self.class.bytes()) };
+                }
+            }
+            *self.at_mut(ALLOCATED, word) = survivors;
+            if scope == Scope::Full {
+                *self.at_mut(OLD, word) = survivors;
+            }
+            *self.at_mut(REGISTERED, word) &= survivors;
+            *self.at_mut(RELEASE, word) = released & survivors;
+            *self.at_mut(MARKS, word) = 0;
         }
         let slot_size = self.class.bytes();
         Census {
@@ -427,32 +453,6 @@ impl Arena {
             promoted_bytes: promoted * slot_size,
             retained_young,
             retained_bytes: retained_young * slot_size,
-        }
-    }
-
-    /// Frees every slot `scope` frees (by clearing its bits; with `poison` the freed slots are
-    /// also filled with [`POISON`], else their bytes stay as they are) and clears all marks.
-    fn reclaim(&mut self, scope: Scope, poison: bool) {
-        for word in 0..self.word_count() {
-            let survivors = match scope {
-                Scope::Young => self.at(MARKS, word) | self.at(OLD, word),
-                Scope::Full => self.at(MARKS, word),
-            };
-            if poison {
-                for bit in Bits(self.at(ALLOCATED, word) & !survivors) {
-                    let slot = self.slot(word * 64 + bit).cast::<u8>();
-                    // SAFETY: a dead object's slot, `class.bytes()` long inside the chunk; the
-                    // sweep released it and nothing may refer to it any more.
-                    unsafe { slot.as_ptr().write_bytes(POISON, self.class.bytes()) };
-                }
-            }
-            *self.at_mut(ALLOCATED, word) = survivors;
-            if scope == Scope::Full {
-                *self.at_mut(OLD, word) = survivors;
-            }
-            *self.at_mut(REGISTERED, word) &= survivors;
-            *self.at_mut(RELEASE, word) &= survivors;
-            *self.at_mut(MARKS, word) = 0;
         }
     }
 
@@ -682,6 +682,11 @@ impl Arenas {
         Some((arena, offset & (ARENA_SIZE - 1)))
     }
 
+    /// The reservation's addresses: every arena object lies inside.
+    pub fn span(&self) -> Range<usize> {
+        self.region.addr()..self.region.addr() + self.region.size()
+    }
+
     /// Publishes the consumed part of `cursor` before anyone changes its allocation bits.
     pub fn publish(&self, cursor: &mut Cursor) {
         if cursor.settled != cursor.top {
@@ -840,6 +845,18 @@ impl Arenas {
     /// Whether the arena object starting at `addr` is old; `None` outside the reservation.
     pub fn is_old(&self, addr: usize) -> Option<bool> {
         self.test(addr, OLD)
+    }
+
+    /// [`Self::is_old`] for a minor collection's root filter, answered from the arena
+    /// descriptor alone when its arena holds no young object: `None` outside the reservation
+    /// or in a chunk that is not an arena. Valid only outside a major cycle, where an arena
+    /// off the young list holds only old objects ([`Arena::mark`]).
+    #[inline]
+    pub fn is_old_outside_major(&self, addr: usize) -> Option<bool> {
+        let (arena, offset) = self.locate(addr)?;
+        // SAFETY: non-null table entries are live descriptors owned by this table.
+        let arena = unsafe { arena.as_ref() }?;
+        Some(!arena.young || arena.bit(OLD, offset))
     }
 
     /// Whether the arena object starting at `addr` is frozen; `None` outside the reservation.
@@ -1061,14 +1078,13 @@ impl Arenas {
             if scope == Scope::Full {
                 arena.available = None;
             }
-            let counts = arena.release_dead(scope, release);
+            let counts = arena.sweep(scope, poison, release);
             let (class, slot_count) = (arena.class, arena.slot_count);
             census = census.plus(counts);
             if counts.objects == 0 {
                 self.close_arena(chunk, cache_chunks, poison);
                 return false;
             }
-            arena.reclaim(scope, poison);
             if counts.objects < slot_count && arena.available.is_none() {
                 let list = &mut self.available[class.index()];
                 arena.available = Some(list.len());

@@ -31,6 +31,9 @@ pub struct Interned {
     /// statically allocated identifiers. Strong roots, so the canonical string stays in the
     /// weak table; a program has a fixed, small set of static spellings.
     statics: HashMap<usize, (usize, Value), BuildHasherDefault<AddressHasher>>,
+    /// The `statics` values added since the last collection. Every older one was reported
+    /// as a root to a collection and is old, so a minor collection reports only these.
+    young_statics: Vec<Value>,
 }
 
 /// Hashes a key that is a string's keyed content hash already: it is used as it is, as a
@@ -83,11 +86,17 @@ impl Interned {
             collisions: HashMap::default(),
             young: Vec::new(),
             statics: HashMap::default(),
+            young_statics: Vec::new(),
         }
     }
 
-    /// Reports the cached static spellings, which are strong.
+    /// Reports the cached static spellings, which are strong: in a minor collection only
+    /// those added since the last collection, since the rest are old.
     pub(crate) fn report(&self, roots: &mut Roots<'_>) {
+        if roots.kind() == CollectionKind::Minor {
+            roots.values(&self.young_statics);
+            return;
+        }
         for &(_, value) in self.statics.values() {
             roots.value(value);
         }
@@ -170,6 +179,9 @@ impl Interned {
         // keep only a small young list afterwards instead of that peak's capacity.
         self.young.clear();
         self.young.shrink_to(YOUNG_RETAINED);
+        // The collection reported every young static as a root, so all of them are old now.
+        self.young_statics.clear();
+        self.young_statics.shrink_to(YOUNG_RETAINED);
     }
 }
 
@@ -187,9 +199,10 @@ pub fn intern_static(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
         return Ok(value);
     }
     let value = intern_str(rt, spelling)?;
-    let statics = &mut rt.shared_mut().interned.statics;
-    if statics.try_reserve(1).is_ok() {
-        statics.insert(address, (spelling.len(), value));
+    let interned = &mut rt.shared_mut().interned;
+    if interned.statics.try_reserve(1).is_ok() && interned.young_statics.try_reserve(1).is_ok() {
+        interned.statics.insert(address, (spelling.len(), value));
+        interned.young_statics.push(value);
     }
     Ok(value)
 }

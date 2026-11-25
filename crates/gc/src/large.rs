@@ -6,6 +6,7 @@
 //! check that rejects most candidate words without touching the map.
 
 use core::mem;
+use core::ops::Range;
 use core::ptr::NonNull;
 use std::collections::BTreeMap;
 
@@ -282,6 +283,12 @@ impl LargeObjects {
             self.old_leaf += added;
         }
         Some(added)
+    }
+
+    /// Addresses from the lowest start of a large mapping ever made to the highest end:
+    /// every large object lies inside (empty before the first mapping).
+    pub const fn span(&self) -> Range<usize> {
+        self.low..self.high
     }
 
     /// The large object whose slot contains `addr`, if any.
