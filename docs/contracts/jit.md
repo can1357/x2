@@ -1792,6 +1792,15 @@ The reads must require no getter, proxy trap, inherited lookup or coercion,
 neither number may be NaN, and tracing must be inactive. Otherwise timsort
 invokes that comparison normally, in the same order, on the original operands.
 
+A prepared callback whose whole body is `return x OP c` or `return c OP x`, where `x` is
+its first parameter (or one property `x.name` of it) and `c` a variable captured from an
+enclosing scope (`id => id === wanted`, `item => item.id !== wanted`), is evaluated
+natively by every builtin calling it through the shared callback (`find`, `some`,
+`every`, `filter`, `map`, …): the captured cell is read at each call, `x.name` only as
+an own data property of an exact dict, and the operation only when it needs no user
+code. An unset binding, accessor, inherited or missing property, coercion or an active
+`sys.settrace` function makes that one call enter the function normally.
+
 Array, Map, Set, String and RegExp string iterator instances inherit from distinct
 mutable ECMAScript prototype objects. Typed and ordinary array iterators share
 `%ArrayIteratorPrototype%`. When acquiring a public iterator record, a fast native

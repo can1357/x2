@@ -5,7 +5,9 @@
 //! A complete function body `return x OP y` over its two parameters runs as the
 //! interpreter's own non-allocating operation while that needs no user code (numbers, strict
 //! equality); a comparator `a - b` or `b - a` over numbers sorts them natively, and `reduce`
-//! folds an array without holes in one loop while the operation stays inline. A callback
+//! folds an array without holes in one loop while the operation stays inline. A predicate
+//! body `return x OP c` (or `x.name OP c`) of its first parameter and one captured variable,
+//! `id => id === wanted`, runs the same way for every builtin calling it. A callback
 //! goes through [`RepeatedJsCall`], which reuses a validated entry frame or falls back to
 //! ordinary `call_this` dispatch for an exotic callable.
 
@@ -13,14 +15,118 @@ use core::cell::RefCell;
 use core::ops::Range;
 
 use abi::{Op, Value};
+use compiler::CellSource;
 use compiler::opflags::{JS_OP_ADD, JS_OP_SUB};
 use objects::list::{self, List, SortLess};
+use objects::tuple::{self, Tuple};
 use objects::{Gc, PyResult, Rt};
 
 use super::ops_helpers::number_of;
 use super::{js_compare_lt, js_to_number, js_to_string, vm_of};
 use crate::call::RepeatedJsCall;
+use crate::cell::ClosureCell;
+use crate::code::Code;
 use crate::function::Function;
+
+/// The code flags a callback body evaluated natively may carry: a synchronous,
+/// non-generator JS function whose receiver the body never reads.
+fn plain_body_flags(code: Gc<Code>) -> bool {
+    use compiler::CodeFlags as F;
+    let allowed = F::OPTIMIZED
+        | F::NEWLOCALS
+        | F::JS
+        | F::NESTED
+        | F::JS_FUNCTION_METADATA
+        | F::JS_THIS
+        | F::METHOD
+        | F::JS_CONSTRUCTABLE
+        // A GC-root claim about the frame, not about what the body computes.
+        | F::JS_LIVE_LOCALS;
+    code.has_flags(F::JS | F::OPTIMIZED) && code.flags() & !allowed.bits() == 0 && code.kwonly() == 0
+}
+
+/// The register of a callback's first explicit parameter (after a receiver slot).
+fn first_param(code: Gc<Code>) -> usize {
+    use compiler::CodeFlags as F;
+    usize::from(code.has_flags(F::JS_THIS) || code.has_flags(F::METHOD))
+}
+
+/// A whole body `return x OP c` or `return c OP x`, where `x` is the first parameter or
+/// one property `x.name` of it and `c` a variable captured from an enclosing scope:
+/// `id => id === wanted`, `item => item.id !== wanted`.
+#[derive(Clone, Copy)]
+struct Captured {
+    kind: u32,
+    /// The enclosing scope's binding, rooted by the callback's closure tuple.
+    cell: Gc<ClosureCell>,
+    /// Whether the captured variable is the left operand.
+    captured_left: bool,
+    /// `x.name` reads own data properties only; every other read enters JS.
+    field: Option<Value>,
+}
+
+impl Captured {
+    fn of(callback: Value) -> Option<Self> {
+        let function = Gc::<Function>::exact(callback)?;
+        let code = function.code();
+        let param = first_param(code);
+        // Cell descriptors and property names need the prepared code; the first call
+        // prepares it.
+        if !plain_body_flags(code) || code.argcount() <= param || !code.is_prepared() {
+            return None;
+        }
+        let (enter, load, operand, field, op, kind, ret) =
+            if let Some([enter, load, op, kind, ret]) = code.short_body() {
+                (enter, load, param, None, op, kind, ret)
+            } else {
+                let [enter, a, b, op, kind, ret] = code.short_body()?;
+                let (load, read) = if a.op() == Some(Op::LOAD_CELL) { (a, b) } else { (b, a) };
+                if read.op() != Some(Op::JS_GET_PROP) || read.b() != param || read.a() == param
+                    || read.a() == load.a()
+                {
+                    return None;
+                }
+                (enter, load, read.a(), Some(code.attr_name(read.c())), op, kind, ret)
+            };
+        if enter.op() != Some(Op::ENTER)
+            || load.op() != Some(Op::LOAD_CELL)
+            || op.op() != Some(Op::JS_BINOP)
+            || ret.op() != Some(Op::RETURN)
+            || ret.a() != op.a()
+            || load.a() == param
+        {
+            return None;
+        }
+        let captured_left = if (op.b(), op.c()) == (load.a(), operand) {
+            true
+        } else if (op.b(), op.c()) == (operand, load.a()) {
+            false
+        } else {
+            return None;
+        };
+        let CellSource::Closure(index) = code.cells().get(load.d())?.source else { return None };
+        let closure = Gc::<Tuple>::exact(function.closure())?;
+        let cell = Gc::<ClosureCell>::downcast(tuple::item_at(closure, index as usize)?)?;
+        Some(Self { kind: kind.bits(), cell, captured_left, field })
+    }
+
+    /// The body's result for the first argument `x`, or `None` when the read or the
+    /// operation needs the interpreter (an accessor, an inherited or missing property, an
+    /// unset binding, coercion).
+    #[inline(always)]
+    fn apply(self, rt: &Rt, x: Value) -> Option<Value> {
+        let captured = self.cell.get();
+        if captured.is_unbound() {
+            return None;
+        }
+        let x = match self.field {
+            None => x,
+            Some(key) => super::lazy_globals::own_data(rt, x, key).filter(|value| !rt.is_lazy_import(*value))?,
+        };
+        let (left, right) = if self.captured_left { (captured, x) } else { (x, captured) };
+        crate::ops::js::fast_binop(self.kind, left, right)
+    }
+}
 
 /// A body `return x OP y`: the `JS_BINOP` kind and the parameter (0 or 1) of each operand.
 #[derive(Clone, Copy)]
@@ -37,25 +143,10 @@ impl Binop {
     /// parameters returned at once by a synchronous, non-generator JS function (a receiver,
     /// which such a body never reads, is allowed).
     fn of(callback: Value) -> Option<Self> {
-        use compiler::CodeFlags as F;
         let function = Gc::<Function>::exact(callback)?;
         let code = function.code();
-        let allowed = F::OPTIMIZED
-            | F::NEWLOCALS
-            | F::JS
-            | F::NESTED
-            | F::JS_FUNCTION_METADATA
-            | F::JS_THIS
-            | F::METHOD
-            | F::JS_CONSTRUCTABLE
-            // A GC-root claim about the frame, not about what the body computes.
-            | F::JS_LIVE_LOCALS;
-        let first = usize::from(code.has_flags(F::JS_THIS) || code.has_flags(F::METHOD));
-        if !code.has_flags(F::JS | F::OPTIMIZED)
-            || code.flags() & !allowed.bits() != 0
-            || code.argcount() != first + 2
-            || code.kwonly() != 0
-        {
+        let first = first_param(code);
+        if !plain_body_flags(code) || code.argcount() != first + 2 {
             return None;
         }
         let (enter, op, kind, ret, left, right, field) = if let Some([enter, op, kind, ret]) = code.short_body() {
@@ -135,6 +226,7 @@ impl Binop {
 /// A builtin's callback with its receiver (`thisArg`), classified once.
 pub(super) struct Callback {
     binop: Option<Binop>,
+    captured: Option<Captured>,
     /// Only this builtin call reaches the cache, and never from inside one of its own calls.
     repeated: RefCell<RepeatedJsCall>,
 }
@@ -143,7 +235,11 @@ impl Callback {
     /// Classifies the callable `value`, called with receiver `this` the way a JS method
     /// call binds it. Both stay rooted by the builtin's arguments.
     pub(super) fn new(value: Value, this: Value) -> Self {
-        Self { binop: None, repeated: RefCell::new(RepeatedJsCall::new(value, this)) }
+        Self {
+            binop: None,
+            captured: Captured::of(value),
+            repeated: RefCell::new(RepeatedJsCall::new(value, this)),
+        }
     }
 
     /// [`Self::new`] for a callback whose first two arguments are the operands of a
@@ -164,6 +260,12 @@ impl Callback {
     /// What the callback raises.
     #[inline]
     pub(super) fn call(&self, rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
+        if let Some(captured) = self.captured
+            && !vm_of(rt).local.trace.active()
+            && let Some(result) = captured.apply(rt, args.first().copied().unwrap_or(Value::UNDEFINED))
+        {
+            return Ok(result);
+        }
         self.repeated.borrow_mut().call(rt, args)
     }
 

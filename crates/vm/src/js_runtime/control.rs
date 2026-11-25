@@ -1475,18 +1475,26 @@ fn enum_next_fast(rt: &mut Rt, state: Value) -> Option<PyResult<Value>> {
     step(rt).transpose()
 }
 
+/// A reader of the fields of `state` when it is a `for … in` cursor, without the generic
+/// per-read layout lookup: these helpers run once per key of every traced loop.
+#[inline(always)]
+fn enum_fields(rt: &Rt, state: Value) -> Option<impl Fn(u32) -> Value> {
+    (state.is_obj() && super::type_rt(rt, &ENUM_TYPE) == Some(rt.type_of(state))).then_some(
+        // SAFETY: ENUM_TYPE is our seven-field instance type, checked just above.
+        move |field| unsafe { instance::field_unchecked(state, field) },
+    )
+}
+
 /// A single enumerable string on the iterator's current plain dictionary layer.
 fn for_in_key(rt: &Rt, state: Value) -> Option<(Value, usize)> {
-    if !state.is_obj() || super::type_rt(rt, &ENUM_TYPE) != Some(rt.type_of(state))
-        || instance::field(rt, state, ENUM_HAS_PROTO).as_bool()
-        || !instance::field(rt, state, ENUM_SEEN).is_none()
-    {
+    let field = enum_fields(rt, state)?;
+    if field(ENUM_HAS_PROTO).as_bool() || !field(ENUM_SEEN).is_none() {
         return None;
     }
-    let source = Gc::<Dict>::exact(instance::field(rt, state, ENUM_SOURCE))?;
-    if instance::field(rt, state, ENUM_STORAGE) != source.value(rt) { return None; }
-    let keys = instance::field(rt, state, ENUM_KEYS);
-    let mut index = instance::field(rt, state, ENUM_INDEX).as_int() as usize;
+    let source = Gc::<Dict>::exact(field(ENUM_SOURCE))?;
+    if field(ENUM_STORAGE) != source.value(rt) { return None; }
+    let keys = field(ENUM_KEYS);
+    let mut index = field(ENUM_INDEX).as_int() as usize;
     let (candidate, own) = if let Some(owner) = dict::frozen_storage(keys) {
         (dict::next_item(owner, &mut index)?.0, dict::inline_key_owner(source) == Some(keys))
     } else {
@@ -1515,13 +1523,12 @@ pub fn next_for_in_key(rt: &Rt, state: Value) -> Option<Value> {
 /// iterator. Inspect only immutable key snapshots and ranges; never invoke a
 /// descriptor, prototype walk, indexed getter, or iterator hook.
 pub fn for_in_end(rt: &Rt, state: Value) -> Option<usize> {
-    if !state.is_obj() || super::type_rt(rt, &ENUM_TYPE) != Some(rt.type_of(state))
-        || instance::field(rt, state, ENUM_HAS_PROTO).as_bool()
-    {
+    let field = enum_fields(rt, state)?;
+    if field(ENUM_HAS_PROTO).as_bool() {
         return None;
     }
-    let keys = instance::field(rt, state, ENUM_KEYS);
-    let index = instance::field(rt, state, ENUM_INDEX).as_int() as usize;
+    let keys = field(ENUM_KEYS);
+    let index = field(ENUM_INDEX).as_int() as usize;
     if let Some(owner) = dict::frozen_storage(keys) {
         (index >= dict::entries_end(owner)).then_some(index)
     } else if let Some(items) = Gc::<Tuple>::exact(keys) {
