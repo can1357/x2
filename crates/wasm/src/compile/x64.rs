@@ -217,6 +217,39 @@ fn reload_mem_size(buf: &mut X64Buf) {
     buf.emit(|e| e.mov_rm(Width::W64, MEM_SIZE, at(VMCTX, OFF_MEM_SIZE)));
 }
 
+/// What a same-instance direct call may change about the caller's cached memory.
+#[derive(Clone, Copy)]
+enum DirectMemoryReload {
+    None,
+    Size,
+    BaseAndSize,
+}
+
+impl DirectMemoryReload {
+    fn for_module(module: &Module, num_imported_funcs: usize) -> Self {
+        let Some(mem) = module.memory_type(0) else { return Self::None };
+        let can_grow = mem.limits.max != Some(mem.limits.min);
+        let mut reload = if can_grow
+            && (module.num_imported_memories() != 0
+                || module.exports.iter().any(|e| e.kind == ExportKind::Memory))
+        {
+            Self::Size
+        } else {
+            Self::None
+        };
+        for op in module.bodies.iter().flat_map(|body| body.ops.iter()) {
+            match *op {
+                // Host code can replace the memory even when its limits forbid growth.
+                Op::CallIndirect { .. } => return Self::BaseAndSize,
+                Op::Call(f) if (f as usize) < num_imported_funcs => return Self::BaseAndSize,
+                Op::MemoryGrow(_) if can_grow => reload = Self::Size,
+                _ => {}
+            }
+        }
+        reload
+    }
+}
+
 /// Calls the runtime helper at byte offset `off` of the helper table (arguments already set).
 fn call_helper(buf: &mut X64Buf, off: i32) {
     buf.emit(|e| e.mov_rm(Width::W64, SCRATCH, at(VMCTX, OFF_HELPERS)));
@@ -281,16 +314,7 @@ pub fn compile_module(
     let mut func_sizes = Vec::with_capacity(module.funcs.len());
     let mut fixups = Vec::new();
     let num_imported = module.num_imported_funcs();
-    let memory_may_grow = module.memory_type(0).is_some_and(|mem| {
-        mem.limits.max != Some(mem.limits.min)
-            && (module.num_imported_memories() != 0
-                || module.exports.iter().any(|e| e.kind == ExportKind::Memory)
-                || module.bodies.iter().flat_map(|body| body.ops.iter()).any(|op| match *op {
-                    Op::MemoryGrow(_) | Op::CallIndirect { .. } => true,
-                    Op::Call(f) => (f as usize) < num_imported,
-                    _ => false,
-                }))
-    });
+    let direct_reload = DirectMemoryReload::for_module(module, num_imported);
     let mut vs = VStack::new(TargetArch::X64, FrameLayout::new(0, 0, false, 0, 0)?);
 
     for (i, &type_idx) in module.funcs.iter().enumerate() {
@@ -304,7 +328,7 @@ pub fn compile_module(
         let compiled = vf.and_then(|vf| {
             let body = body?;
             let ty = ty?;
-            FuncCompiler::run(module, (cpu, memory_may_grow), &mut buf, &mut vs, ty, vf, &body.ops)
+            FuncCompiler::run(module, (cpu, direct_reload), &mut buf, &mut vs, ty, vf, &body.ops)
         });
         compiled.map_err(|error| match error {
             CompileError::Unsupported { func: None, message } => {
@@ -775,7 +799,7 @@ struct FuncCompiler<'a> {
     out_buf: i32,
     /// `rbp`-relative offset of the slot saving `r12` across `VmCtx`-switching calls.
     vmctx_save: i32,
-    memory_may_grow: bool,
+    direct_reload: DirectMemoryReload,
     call_args: Vec<StackSlot>,
     frameless: bool,
     /// Integer constant materialization must not clobber a fused comparison's flags.
@@ -785,7 +809,7 @@ struct FuncCompiler<'a> {
 impl<'a> FuncCompiler<'a> {
     fn run(
         module: &'a Module,
-        (cpu, memory_may_grow): (CpuFeatures, bool),
+        (cpu, direct_reload): (CpuFeatures, DirectMemoryReload),
         buf: &'a mut X64Buf,
         vs: &'a mut VStack,
         ty: &'a FuncType,
@@ -831,7 +855,7 @@ impl<'a> FuncCompiler<'a> {
             dead: Vec::new(),
             out_buf,
             vmctx_save,
-            memory_may_grow,
+            direct_reload,
             call_args: Vec::new(),
             frameless,
             keep_flags: false,
@@ -1812,9 +1836,8 @@ impl FuncCompiler<'_> {
         let addr = frame(self.out_buf);
         self.buf.emit(|e| e.lea(Width::W64, Gpr::RDX, addr));
         call_helper(self.buf, OFF_HELPER_CALL_HOST);
-        if self.memory_may_grow {
-            reload_mem_size(self.buf);
-        }
+        // HostCaller can replace the allocation, rather than just growing it in place.
+        reload_mem(self.buf);
         if let Some(locs) = ret_locs(&ty.results) {
             for (i, (&loc, &rty)) in locs.iter().zip(ty.results.iter()).enumerate() {
                 let src = ValLoc::Stack(self.out_buf + 8 * i as i32);
@@ -1891,8 +1914,10 @@ impl FuncCompiler<'_> {
                 self.setup_args(ty, &args)?;
                 self.setup_ret_buf(ty);
                 self.buf.call_func(def);
-                if self.memory_may_grow {
-                    reload_mem_size(self.buf);
+                match self.direct_reload {
+                    DirectMemoryReload::None => {}
+                    DirectMemoryReload::Size => reload_mem_size(self.buf),
+                    DirectMemoryReload::BaseAndSize => reload_mem(self.buf),
                 }
             }
             CallTarget::Imported(imp) => {
