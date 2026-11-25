@@ -4938,6 +4938,28 @@ impl Compiler<'_, '_> {
             self.asm.put(a::cmp(W, X4, X12, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Ne, slow);
         }
+        if !no_self && let Some((leaf, def)) = array_target(cached) {
+            // The site can be retrained after compilation. Guard the live definition
+            // too: guarding only site.cached == callee does not pin a compiled target.
+            self.asm.imm(X16, cached.to_bits());
+            self.asm.put(a::cmp(X, X11, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Ne, slow);
+            self.asm.put(a::logical_imm(Logic::And, X, X12, X11, Value::PAYLOAD_MASK));
+            self.asm.ldr(X12, X12, NATIVE_DEF);
+            self.asm.imm(X16, core::ptr::from_ref(def).addr() as u64);
+            self.asm.put(a::cmp(X, X12, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Ne, slow);
+            self.asm.mov(X0, TH);
+            self.asm.imm(X1, leaf as u64);
+            self.asm.add_const(X2, BASE, window as i64 * 8);
+            self.asm.imm(X3, count as u64);
+            self.call_leaf(array_window as *const ());
+            self.asm.imm(X16, UNBOUND);
+            self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, slow);
+            self.asm.str(X0, BASE, dest as i64 * 8);
+            return true;
+        }
         if let Some(plan) = projected {
             self.job_yield::<true>(window, plan, slow);
             return true;

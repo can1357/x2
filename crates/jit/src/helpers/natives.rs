@@ -23,6 +23,12 @@ super::js_helpers!(natives;
     /// A double Math.min/Math.max reduction step, preserving NaN and signed zero.
     JS_EXTREME_STEP => ("js_extreme_step", extreme_step, &[ArgKind::I64, ArgKind::F64, ArgKind::F64],
         IrType::FLT, Effects::PURE),
+    /// Read-only dense array search; a hole, descriptor or observable fromIndex declines.
+    JS_ARRAY_SEARCH => ("js_array_search", array_search, &[ArgKind::I64, VL, VL, VL], IrType::VAL, Effects::LOAD),
+    /// Dense shift and in-capacity unshift. A decline never moved an element.
+    JS_ARRAY_SHIFT => ("js_array_shift", array_shift, &[TH, VL], IrType::VAL, Effects::STORE.with(Effects::STORE_LIST)),
+    JS_ARRAY_UNSHIFT => ("js_array_unshift", array_unshift, &[TH, ArgKind::I64, VL, VL, VL, VL],
+        IrType::VAL, Effects::STORE.with(Effects::STORE_LIST)),
     /// Exact array pop, including an empty array's `undefined` result.
     JS_ARRAY_POP => ("js_array_pop", pop, &[TH, VL], IrType::VAL, Effects::STORE.with(Effects::STORE_LIST)),
     /// Map.get/has and Set.has on a receiver table the trace guarded,
@@ -246,6 +252,20 @@ extern "C" fn numeric(leaf: JsLeaf, a0: f64) -> u64 {
 
 extern "C" fn extreme_step(leaf: JsLeaf, best: f64, value: f64) -> f64 {
     leaf.extreme_step(best, value)
+}
+
+extern "C" fn array_search(leaf: JsLeaf, receiver: Value, needle: Value, from: Value) -> u64 {
+    leaf.dense_search(receiver, needle, from).to_bits()
+}
+
+unsafe extern "C" fn array_shift(th: *mut Thread, receiver: Value) -> u64 {
+    // SAFETY: the trace owns the running thread.
+    JsLeaf::ArrayShift.dense_front(unsafe { runtime(th) }, receiver, &[]).to_bits()
+}
+
+unsafe extern "C" fn array_unshift(th: *mut Thread, count: usize, receiver: Value, a: Value, b: Value, c: Value) -> u64 {
+    // SAFETY: the trace owns the running thread; count is its immediate (0..=3).
+    JsLeaf::ArrayUnshift.dense_front(unsafe { runtime(th) }, receiver, &[a, b, c][..count]).to_bits()
 }
 
 unsafe extern "C" fn pop(th: *mut Thread, receiver: Value) -> u64 {

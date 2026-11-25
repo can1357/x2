@@ -150,6 +150,13 @@ pub(super) fn record(
         } else if leaf == JsLeaf::StringReplace {
             let [pattern, replacement] = operands(rec, args)?;
             helpers::call(rec, natives::JS_REGEXP_REPLACE, &[this, pattern, replacement])?
+        } else if matches!(leaf, JsLeaf::ArrayIncludes | JsLeaf::ArrayIndexOf | JsLeaf::ArrayLastIndexOf) {
+            let from_given = args.len() >= 2;
+            let [needle, from] = operands(rec, args)?;
+            let from = if from_given { from } else { rec.kval(Value::MISSING)? };
+            helpers::call(rec, natives::JS_ARRAY_SEARCH, &[selector, this, needle, from])?
+        } else if leaf == JsLeaf::ArrayShift {
+            helpers::call(rec, natives::JS_ARRAY_SHIFT, &[this])?
         } else if leaf == JsLeaf::ArrayPop {
             helpers::call(rec, natives::JS_ARRAY_POP, &[this])?
         } else if on_receiver {
@@ -243,17 +250,19 @@ fn variadic(
     if nargs <= 3 {
         let count = rec.ki64(nargs as i64)?;
         let [a0, a1, a2] = operands(rec, args)?;
-        return if leaf == JsLeaf::ArrayPush {
+        return if leaf == JsLeaf::ArrayUnshift {
+            helpers::call(rec, natives::JS_ARRAY_UNSHIFT, &[count, this, a0, a1, a2])
+        } else if leaf == JsLeaf::ArrayPush {
             helpers::call(rec, natives::JS_ARRAY_PUSH, &[count, this, a0, a1, a2])
         } else {
             helpers::call(rec, natives::JS_EXTREME, &[selector, count, a0, a1, a2])
         };
     }
 
-    if leaf == JsLeaf::ArrayPush {
-        // The push must reserve and commit the whole range at once. Keep its wider inputs
+    if matches!(leaf, JsLeaf::ArrayPush | JsLeaf::ArrayUnshift) {
+        // The mutation must reserve and commit the whole range at once. Keep its wider inputs
         // in a rooted tuple; no conditional exits can repeat this observable allocation.
-        let receiver = rec.get(recv_slot.expect("array push receives this"))?;
+        let receiver = rec.get(recv_slot.expect("array method receives this"))?;
         let mut values = Vec::with_capacity(nargs);
         for slot in args {
             values.push(value_ref(rec, slot)?);
@@ -477,7 +486,39 @@ fn inline_receiver(
     let Some(slot) = recv_slot else {
         return Ok(None);
     };
+    if matches!(leaf, JsLeaf::ArrayIncludes | JsLeaf::ArrayIndexOf | JsLeaf::ArrayLastIndexOf)
+        && args.len() == 1 && rec.value(args.start).is_int()
+    {
+        return integer_search_table(rec, leaf, slot, receiver, args.start);
+    }
     match leaf {
+        JsLeaf::ArrayShift if Gc::<List>::exact(receiver).is_some_and(|l| list::len(l) <= 8) => {
+            let n = list::len(Gc::<List>::exact(receiver).expect("observed array"));
+            let items = rec.get(slot)?;
+            access::guard_dense_list(rec, items)?;
+            let len = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListLen as u16)?;
+            let size = rec.ki64(n as i64)?;
+            rec.guard(IrOp::EQ, len, size)?;
+            if n == 0 { return rec.kval(Value::UNDEFINED).map(Some); }
+            let storage = rec.emit(IrOp::FLOAD, IrType::PTR, items.0, Field::ListItems as u16)?;
+            let zero = rec.ki64(0)?;
+            let mut to = access::aref(rec, storage, zero)?;
+            let first = rec.emit(IrOp::ALOAD, IrType::VAL, to.0, 0)?;
+            // Forward memmove, no guards or safepoints after the first store. Mutations
+            // remain visible even if an exit follows shift but precedes a subsequent push.
+            for i in 1..n {
+                let index = rec.ki64(i as i64)?;
+                let from = access::aref(rec, storage, index)?;
+                let live = rec.emit(IrOp::ALOAD, IrType::VAL, from.0, 0)?;
+                rec.emit(IrOp::ASTORE, IrType::NIL, to.0, live.0)?;
+                to = from;
+            }
+            let shorter = rec.ki64(n as i64 - 1)?;
+            let at = rec.emit(IrOp::FREF, IrType::PTR, items.0, Field::ListLen as u16)?;
+            rec.emit(IrOp::FSTORE, IrType::NIL, at.0, shorter.0)?;
+            if n > 1 { rec.emit(IrOp::OBAR, IrType::NIL, items.0, 0)?; }
+            Ok(Some(first))
+        }
         JsLeaf::ArrayIncludes if args.len() == 1 => {
             let Some(list) = Gc::<List>::exact(receiver) else { return Ok(None) };
             // Short observer/dependency lists repeatedly ask about the same
@@ -533,6 +574,77 @@ fn inline_receiver(
         JsLeaf::StringCharAt | JsLeaf::StringAt => char_at(rec, leaf, slot, receiver, args),
         _ => Ok(None),
     }
+}
+
+/// A small stable dense integer array is its own lookup table. Guard its length and
+/// every live word; LICM hoists the proof only if no potentially aliasing store runs.
+/// An index table uses one nibble per candidate, 0 on misses and index+1 on hits. The
+/// first and last nibble stay zero: clamping also handles out-of-domain needles.
+fn integer_search_table(
+    rec: &mut Recorder, leaf: JsLeaf, slot: usize, receiver: Value, needle_slot: usize,
+) -> RecResult<Option<IrRef>> {
+    let Some(items) = Gc::<List>::exact(receiver) else { return Ok(None) };
+    let n = list::len(items);
+    if items.header().aux() != 0 || !(1..=8).contains(&n) { return Ok(None); }
+    let mut words = [0_i64; 8];
+    for (i, word) in words[..n].iter_mut().enumerate() {
+        let v = list::item_at(items, i).expect("observed index");
+        if !v.is_int() { return Ok(None); }
+        *word = v.as_int();
+    }
+    let words = &words[..n];
+    let base = words.iter().min().copied().unwrap() - 1;
+    if words.iter().any(|&v| v - base >= 15) { return Ok(None); }
+
+    let array = rec.get(slot)?;
+    access::guard_dense_list(rec, array)?;
+    let len = rec.emit(IrOp::FLOAD, IrType::I64, array.0, Field::ListLen as u16)?;
+    let size = rec.ki64(n as i64)?;
+    rec.guard(IrOp::EQ, len, size)?;
+    let storage = rec.emit(IrOp::FLOAD, IrType::PTR, array.0, Field::ListItems as u16)?;
+    let includes = leaf == JsLeaf::ArrayIncludes;
+    let mut table = 0_i64;
+    for (i, &value) in words.iter().enumerate() {
+        let index = rec.ki64(i as i64)?;
+        let at = access::aref(rec, storage, index)?;
+        let live = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+        let expected = rec.kval(Value::int(value).expect("observed immediate"))?;
+        rec.guard(IrOp::EQ, live, expected)?;
+        let key = value - base;
+        if includes {
+            table |= 1 << key;
+        } else {
+            let shift = 4 * key;
+            let mask = 15 << shift;
+            if leaf == JsLeaf::ArrayLastIndexOf || table & mask == 0 {
+                table = (table & !mask) | ((i as i64 + 1) << shift);
+            }
+        }
+    }
+    let needle = rec.get(needle_slot)?;
+    let raw = access::widen(rec, needle)?;
+    let base = rec.ki64(base)?;
+    let offset = rec.emit(IrOp::SUB, IrType::I64, raw.0, base.0)?;
+    let zero = rec.ki64(0)?;
+    let limit = rec.ki64(15)?;
+    let key = rec.emit(IrOp::MAX, IrType::I64, offset.0, zero.0)?;
+    let key = rec.emit(IrOp::MIN, IrType::I64, key.0, limit.0)?;
+    let table = rec.ki64(table)?;
+    let one = rec.ki64(1)?;
+    if includes {
+        let bits = rec.emit(IrOp::BSHR, IrType::I64, table.0, key.0)?;
+        let bit = rec.emit(IrOp::BAND, IrType::I64, bits.0, one.0)?;
+        static BOOLS: [Value; 2] = [Value::FALSE, Value::TRUE];
+        let values = access::kptr(rec, BOOLS.as_ptr().addr())?;
+        let at = access::aref(rec, values, bit)?;
+        return rec.emit(IrOp::ALOAD, IrType::BOOL, at.0, 0).map(Some);
+    }
+    let two = rec.ki64(2)?;
+    let shift = rec.emit(IrOp::BSHL, IrType::I64, key.0, two.0)?;
+    let bits = rec.emit(IrOp::BSHR, IrType::I64, table.0, shift.0)?;
+    let code = rec.emit(IrOp::BAND, IrType::I64, bits.0, limit.0)?;
+    let index = rec.emit(IrOp::SUB, IrType::I64, code.0, one.0)?;
+    rec.emit(IrOp::CONV, IrType::INT, index.0, conv_mode(IrType::I64, IrType::INT)).map(Some)
 }
 
 /// `charAt`/`at` of an int index (`at` counts a negative one from the end). In range of an

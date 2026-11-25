@@ -215,6 +215,14 @@ fn python_constant_dict_slots_revalidate_layout_and_equality() {
     same_everywhere(data!("jit_shape_dict_slot.py"), "dict slot guards ok\n");
 }
 
+#[test]
+fn javascript_array_search_and_front() {
+    let program = data!("jit_array_search_front.js");
+    same_everywhere(program, "array intrinsics ok\n");
+    let (stdout, _) = run(&["--jit=off", "--baseline=always"], program);
+    assert_eq!(stdout, "array intrinsics ok\n");
+}
+
 /// Guarded stdlib calls execute direct native leaves, but a lookup or coercion change falls
 /// back to the runtime without replaying an effect.
 #[test]

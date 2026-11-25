@@ -67,6 +67,7 @@ mod native_props;
 mod new_target;
 mod openssl;
 mod pyglue;
+mod array_intrinsics;
 mod ops_helpers;
 mod private;
 mod promise;

@@ -511,6 +511,8 @@ pub struct Interpreter {
     pub(crate) js_array_binding: Cell<crate::js_runtime::ArrayBindingGuard>,
     /// Ordinary ArraySpeciesCreate proof for native array methods.
     pub(crate) js_array_species: Cell<crate::js_runtime::ArraySpeciesGuard>,
+    /// Array/Object prototype layouts known not to intercept unshift's new tail slots.
+    pub(crate) js_front_chain: Cell<(u32, u32)>,
     /// Weak class-prototype values for ordinary `instanceof`, guarded by the unique
     /// live class version and the keys versions of Function.prototype and Object.prototype.
     pub(crate) js_instance_targets: [Cell<Option<((u32, u32, u32), Value)>>; 4],
@@ -654,6 +656,7 @@ impl Interpreter {
             js_field: Cell::new(NameSlot::EMPTY),
             js_array_binding: Cell::default(),
             js_array_species: Cell::default(),
+            js_front_chain: Cell::default(),
             js_instance_targets: [const { Cell::new(None) }; 4],
             js_instance_answers: [const { Cell::new((0, 0, false)) }; 4],
             js_caught_types: [const { Cell::new(0) }; 4],

@@ -377,32 +377,32 @@ pub(super) fn array_pop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
 
 fn array_shift(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "shift");
+    if list::has_holes(items) {
+        // A hole can expose inherited Has/Get/Set traps; even the first Get can
+        // change the shape before the overlapping move begins.
+        return super::selfhosted::call(rt, "shift", args);
+    }
     if list::is_js_locked(items) {
         return array_props::locked_shift(rt, items);
     }
-    let len = list::len(items);
-    if len == 0 || !list::has_holes(items) {
-        return Ok(list::pop_front(rt, items).unwrap_or(Value::UNDEFINED));
-    }
-    let first = get_item(rt, items, 0)?;
-    abi::rooted(rt, 1, |rt, roots| {
-        roots.set(0, first);
-        splice_indexed(rt, items, len, 0, 1, &[])?;
-        Ok(roots[0])
-    })
+    Ok(list::pop_front(rt, items).unwrap_or(Value::UNDEFINED))
 }
 
 fn array_unshift(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "unshift");
+    // Growing the receiver writes absent indices. Inherited indexed setters and read-only
+    // properties must see these Sets, in descending order, even on a fully dense array.
+    if args.len() > 1 && (list::has_holes(items)
+        || array_props::array_prototype(rt, items)? != super::state_rt(rt, &JS_ARRAY_PROTO_KEY)
+        || !super::array_intrinsics::clean_front_chain(rt))
+    {
+        return super::selfhosted::call(rt, "unshift", args);
+    }
     check_growth(rt, items, args.len() - 1)?;
     if list::is_js_locked(items) {
         return array_props::locked_unshift(rt, items, &args[1..]).map(index_value);
     }
-    if list::has_holes(items) {
-        splice_indexed(rt, items, list::len(items), 0, 0, &args[1..])?;
-    } else {
-        list::replace_range_from_slice(rt, items, 0, 0, &args[1..])?;
-    }
+    list::replace_range_from_slice(rt, items, 0, 0, &args[1..])?;
     Ok(index_value(list::len(items)))
 }
 
@@ -694,17 +694,10 @@ fn locale_string_parts(rt: &mut Rt, this: Value, locales: Value, options: Value)
     from_utf16(rt, &out)
 }
 
-/// For an identity-only needle, a dense ordinary array needs neither per-index
-/// property lookup nor JS numeric/string equality. Check the length again
-/// because coercing `fromIndex` may have resized the array since `len` was read.
-fn dense_identity_index(items: Gc<List>, target: Value, from: usize, len: usize) -> Option<Option<usize>> {
-    if items.header().aux() != 0 || list::len(items) != len || super::ops_helpers::is_primitive(target) {
-        return None;
-    }
-    // SAFETY: the initialized dense range is unchanged; this scan compares
-    // Value bits only, never allocates, mutates the list or invokes guest code.
-    let values = unsafe { list::items_slice(&items) };
-    Some(values[from..].iter().position(|&v| v == target).map(|offset| from + offset))
+// Recheck both shape and captured length *after* coercing fromIndex. Coercion can
+// replace the backing store, introduce an accessor, or shrink the array.
+fn unchanged_dense(items: Gc<List>, len: usize) -> bool {
+    items.header().aux() == 0 && list::len(items) == len
 }
 
 pub(super) fn array_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -715,8 +708,8 @@ pub(super) fn array_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
     }
     let from = relative(rt, arg(args, 2), len, 0)?;
     let target = arg(args, 1);
-    if let Some(at) = dense_identity_index(items, target, from, len) {
-        return Ok(at.map_or_else(|| int_value(-1), index_value));
+    if unchanged_dense(items, len) {
+        return Ok(super::array_intrinsics::search_range::<false>(items, target, from, len, false));
     }
     index_of(rt, items, target, from..len)
 }
@@ -737,12 +730,24 @@ fn array_last_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value>
     } else {
         len - 1
     };
+    if unchanged_dense(items, len) {
+        return Ok(super::array_intrinsics::search_range::<true>(items, arg(args, 1), 0, from + 1, false));
+    }
     index_of(rt, items, arg(args, 1), (0..=from).rev())
 }
 
 fn index_of(rt: &mut Rt, items: Gc<List>, target: Value, indices: impl Iterator<Item = usize>) -> PyResult<Value> {
     for index in indices {
-        if indexed_item(rt, items, index)?.is_some_and(|value| js_strict_eq(value, target)) {
+        // `indexOf` and `lastIndexOf` perform HasProperty *then* Get, unlike
+        // includes. A proxy on the prototype chain can distinguish the two.
+        let value = if list::has_own_index(items, index) {
+            item(items, index)
+        } else if super::ops_helpers::has_property(rt, items.value(rt), index_value(index))? {
+            get_item(rt, items, index)?
+        } else {
+            continue;
+        };
+        if js_strict_eq(value, target) {
             return Ok(index_value(index));
         }
     }
@@ -757,8 +762,8 @@ pub(super) fn array_includes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
     }
     let from = relative(rt, arg(args, 2), len, 0)?;
     let target = arg(args, 1);
-    if let Some(at) = dense_identity_index(items, target, from, len) {
-        return Ok(Value::from_bool(at.is_some()));
+    if unchanged_dense(items, len) {
+        return Ok(super::array_intrinsics::search_range::<false>(items, target, from, len, true));
     }
     for index in from..len {
         if same_value_zero(get_item(rt, items, index)?, target) {

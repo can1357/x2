@@ -864,6 +864,34 @@ mod tests {
     }
 }
 
+/// Receiver-first Array.prototype method, chosen by immutable definition, not its name.
+pub(super) fn array_target(callee: Value) -> Option<(vm::js_runtime::JsLeaf, &'static objects::MethodDef)> {
+    use vm::js_runtime::JsLeaf::*;
+    let objects::descr::NativeEntry::Bound { def, bound } = objects::descr::native_entry(callee)? else { return None };
+    let leaf = vm::js_runtime::JsLeaf::of(callee)?;
+    (bound.is_none() && matches!(leaf, ArrayIndexOf | ArrayLastIndexOf | ArrayIncludes | ArrayShift | ArrayUnshift))
+        .then_some((leaf, def))
+}
+
+/// No allocation or guest code. The baseline template checked the callee and definition;
+/// a decline returns to the interpreter at the original call (before any mutation).
+pub(super) unsafe extern "C" fn array_window(
+    th: *mut Thread, leaf: vm::js_runtime::JsLeaf, window: *const Value, nargs: usize,
+) -> u64 {
+    use vm::js_runtime::JsLeaf::*;
+    // SAFETY: emitted from a valid receiver-first call window of the running thread.
+    let (vm, args) = unsafe { (VmThread::from_thread(th), core::slice::from_raw_parts(window.add(1), nargs)) };
+    if vm.tracing_active() { return UNBOUND; }
+    // SAFETY: the first slot is this.
+    let this = unsafe { *window };
+    if matches!(leaf, ArrayShift | ArrayUnshift) {
+        leaf.dense_front(&mut vm.rt, this, args).to_bits()
+    } else {
+        leaf.dense_search(this, args.first().copied().unwrap_or(Value::UNDEFINED),
+            args.get(1).copied().unwrap_or(Value::MISSING)).to_bits()
+    }
+}
+
 /// The definition and sig of a cached native callee whose typed entry (ADR 0184) a call site
 /// calls with its `count` positional window values: a builtin function, or a method
 /// descriptor when `receiver_guarded` (the site guards the receiver's exact type version,

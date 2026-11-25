@@ -72,6 +72,9 @@ pub enum JsLeaf {
     ArrayIncludes,
     ReflectGet,
     ParseFloat,
+    ArrayLastIndexOf,
+    ArrayShift,
+    ArrayUnshift,
 }
 
 impl JsLeaf {
@@ -119,6 +122,9 @@ impl JsLeaf {
                 "join" => ArrayJoin,
                 "slice" => ArraySlice,
                 "indexOf" => ArrayIndexOf,
+                "lastIndexOf" => ArrayLastIndexOf,
+                "shift" => ArrayShift,
+                "unshift" => ArrayUnshift,
                 "includes" => ArrayIncludes,
                 _ => return None,
             }
@@ -202,7 +208,7 @@ impl JsLeaf {
             | StringCharCodeAt | StringCodePointAt | StringIndexOf | StringSlice
             | StringSplit | StringUpper | StringLower | StringPadStart | StringPadEnd | ObjectHasOwnProperty
             | StringCharAt | StringAt | StringMatch | StringReplace | StringLocaleCompare | StringTrim
-            | StringIncludes | StringLastIndexOf | ArrayIncludes)
+            | StringIncludes | StringLastIndexOf | ArrayIncludes | ArrayLastIndexOf | ArrayShift | ArrayUnshift)
     }
 
     /// Whether the operation uses an exact Map or Set receiver's storage.
@@ -240,7 +246,9 @@ impl JsLeaf {
     pub const fn arg_limit(self) -> Option<usize> {
         use JsLeaf::*;
         match self {
-            Min | Max | ArrayPush => None,
+            Min | Max | ArrayPush | ArrayUnshift => None,
+            ArrayShift => Some(0),
+            ArrayLastIndexOf => Some(2),
             DeepEquals => Some(3),
             ArrayPop | StringUpper | StringLower | StringTrim | MapKeys | MapValues | MapEntries | MapSize
             | SetKeys | SetEntries | SetSize | IteratorNext => Some(0),
@@ -259,8 +267,9 @@ impl JsLeaf {
             ArrayPush => receiver.is_list(),
             ArrayPop => dense_list(receiver).is_some(),
             ArraySlice => dense_list(receiver).is_some() && plain(a0) && plain(a1),
-            ArrayIndexOf => dense_list(receiver).is_some() && plain(a1),
-            ArrayIncludes => dense_list(receiver).is_some() && (a1.is_int() || a1.is_undefined()),
+            ArrayIndexOf | ArrayIncludes | ArrayLastIndexOf => Gc::<List>::exact(receiver)
+                .is_some_and(|l| l.header().aux() == 0) && (a1.is_int() || a1.is_undefined() || a1.is_float()),
+            ArrayShift | ArrayUnshift => Gc::<List>::exact(receiver).is_some_and(|l| l.header().aux() == 0),
             ReflectGet => a0.is_dict() && a1.is_str() && super::own_data(rt, a0, a1).is_some(),
             ParseFloat => a0.is_str(),
             ArrayJoin => plain(a0) && dense_list(receiver).is_some_and(|items| {
@@ -340,8 +349,8 @@ impl JsLeaf {
             ArrayPop => protos::array_pop(rt, Value::NONE, &method),
             ArrayJoin => protos::array_join(rt, Value::NONE, &method),
             ArraySlice => protos::array_slice(rt, Value::NONE, &method),
-            ArrayIndexOf => protos::array_index_of(rt, Value::NONE, &method),
-            ArrayIncludes => protos::array_includes(rt, Value::NONE, &method),
+            ArrayIndexOf | ArrayIncludes | ArrayLastIndexOf => Ok(self.dense_search(receiver, a0, a1)),
+            ArrayShift => Ok(self.dense_front(rt, receiver, &[])),
             ReflectGet => Ok(super::own_data(rt, a0, a1).unwrap_or(Value::UNBOUND)),
             ParseFloat => globals::parse_float(rt, Value::NONE, &args),
             StringSplit => protos::string_split(rt, Value::NONE, &method),
@@ -390,6 +399,9 @@ impl JsLeaf {
 
     /// Executes a variadic leaf with the exact argument count, or declines before effects.
     pub fn run_variadic(self, rt: &mut Rt, receiver: Value, args: &[Value]) -> PyResult<Value> {
+        if self == Self::ArrayUnshift {
+            return Ok(self.dense_front(rt, receiver, args));
+        }
         if self == Self::ArrayPush {
             return match Gc::<List>::exact(receiver) {
                 Some(items) => protos::array_push_items(rt, items, args),

@@ -4869,6 +4869,23 @@ impl Compiler<'_, '_> {
             self.asm.cmpm_w(RDI, R9, SITE_VERSION);
             self.asm.jcc(Cond::Ne, slow);
         }
+        if !no_self && let Some((leaf, def)) = array_target(cached) {
+            self.asm.cmpi(R10, cached.to_bits());
+            self.asm.jcc(Cond::Ne, slow);
+            self.asm.payload(RAX, R10);
+            self.asm.ld(RAX, RAX, NATIVE_DEF);
+            self.asm.cmpi(RAX, core::ptr::from_ref(def).addr() as u64);
+            self.asm.jcc(Cond::Ne, slow);
+            self.asm.mov(RDI, TH);
+            self.asm.imm(RSI, leaf as u64);
+            self.asm.lea(RDX, BASE, window as i64 * 8);
+            self.asm.imm(RCX, count as u64);
+            self.call_leaf(array_window as *const ());
+            self.asm.cmpi(RAX, UNBOUND);
+            self.asm.jcc(Cond::E, slow);
+            self.asm.st(RAX, BASE, dest as i64 * 8);
+            return true;
+        }
         if let Some(plan) = projected {
             self.job_yield::<true>(window, plan, slow);
             return true;
