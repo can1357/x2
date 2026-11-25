@@ -1260,8 +1260,14 @@ fn guard_dict_presence(
     if dict::metadata(map).is_none() {
         access::guard_plain_js_dict(rec, receiver)?;
     }
-    if !present && let Some(slot) = key.key_slot() && access::guard_dict_miss(rec, receiver, map, slot)? {
-        return Ok(());
+    if let Some(slot) = key.key_slot() {
+        if present {
+            if access::js_own_probe(rec, map, receiver, key.value(rec), Some(slot), false)?.is_some() {
+                return Ok(());
+            }
+        } else if access::guard_dict_miss(rec, receiver, map, slot)? {
+            return Ok(());
+        }
     }
     let key = key.load(rec)?;
     let actual = helpers::call(rec, helpers::DICT_LOOKUP, &[receiver, key])?;

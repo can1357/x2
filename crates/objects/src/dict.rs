@@ -2236,7 +2236,7 @@ pub fn identity_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, O
     physical_probe_layout(dict, key)
 }
 
-/// A read-only probe on a certified detached JS dictionary. The recorder must
+/// An entry probe on a certified detached JS dictionary. The recorder must
 /// load table members through the guarded live descriptor, not the compact
 /// object's inline tail.
 pub fn detached_named_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Option<Value>)> {

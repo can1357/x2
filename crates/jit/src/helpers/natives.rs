@@ -40,6 +40,12 @@ super::js_helpers!(natives;
     /// Map.delete and Set.delete on a guarded receiver table.
     JS_TABLE_DELETE => ("js_table_delete", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
         Effects::STORE.with(Effects::STORE_DICT)),
+    /// Append to an EMPTY bucket located by TPROBE, preserving growth and iteration order.
+    JS_TABLE_APPEND => ("js_table_append", table_append, &[TH, VL, VL, VL, ArgKind::I64, ArgKind::I64],
+        IrType::VAL, ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_DICT)),
+    /// Delete a live TPROBE bucket, including iterator maintenance and compaction.
+    JS_TABLE_REMOVE => ("js_table_remove", table_remove, &[TH, VL, ArgKind::I64], IrType::NIL,
+        Effects::STORE.with(Effects::STORE_DICT)),
     /// Map/Set keys, values and entries: a fresh iterator over a guarded receiver table.
     JS_TABLE_ITER => ("js_table_iter", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
     /// First key/value of a guarded table, or `undefined` on an empty table.
@@ -153,6 +159,20 @@ unsafe extern "C" fn atob(th: *mut Thread, text: Gc<objects::string::Str>) -> u6
 unsafe extern "C" fn btoa(th: *mut Thread, text: Gc<objects::string::Str>) -> u64 {
     // SAFETY: the running trace owns the thread; btoa_string roots its input.
     to_abi(vm::js_runtime::btoa_string(unsafe { runtime(th) }, text))
+}
+
+/// # Safety
+/// The trace guarded the table class and proved vacancy with the same normalized key/hash.
+unsafe extern "C" fn table_append(th: *mut Thread, table: Value, key: Value, value: Value, hash: u64, bucket: i64) -> u64 {
+    // SAFETY: caller contract; the running trace owns the thread.
+    objects::unit_to_abi(unsafe { vm::js_runtime::trace_table_append(runtime(th), table, key, value, hash, bucket) })
+}
+
+/// # Safety
+/// The trace proved a live bucket of this guarded table. Nothing mutated it since.
+unsafe extern "C" fn table_remove(th: *mut Thread, table: Value, slot: usize) {
+    // SAFETY: caller contract; the running trace owns the thread.
+    unsafe { vm::js_runtime::trace_table_delete(runtime(th), table, slot) }
 }
 
 /// A collection leaf on its receiver's table.

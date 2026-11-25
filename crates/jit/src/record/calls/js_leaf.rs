@@ -467,7 +467,8 @@ fn inline_receiver(
     receiver: Value,
     args: Range<usize>,
 ) -> RecResult<Option<IrRef>> {
-    if matches!(leaf, JsLeaf::MapGet | JsLeaf::MapHas | JsLeaf::MapSet | JsLeaf::SetHas) {
+    if matches!(leaf, JsLeaf::MapGet | JsLeaf::MapHas | JsLeaf::MapSet | JsLeaf::SetHas
+        | JsLeaf::SetAdd | JsLeaf::MapDelete | JsLeaf::SetDelete) {
         let mut args = args;
         let key = args.next();
         let value = args.next();

@@ -1111,13 +1111,16 @@ impl Machine<'_> {
         loop {
             let pos = self.env.load(slots + slot * 4, Width::W32);
             if pos == u64::from(u32::MAX) {
-                return Ok(Some(u64::MAX));
+                return Ok(Some(if args.layout.bucket { !slot } else { u64::MAX }));
             }
             let entry = entries + (pos << args.layout.stride_log);
-            let stored_hash = self.env.load(entry + u64::from(args.layout.hash_offset), Width::W64);
-            if stored_hash == hash {
-                let stored_key = self.env.load(entry + u64::from(args.layout.key_offset), Width::W64);
-                return Ok((stored_key == key).then_some(pos));
+            if args.layout.identity || self.env.load(entry + u64::from(args.layout.hash_offset), Width::W64) == hash {
+                if self.env.load(entry + u64::from(args.layout.key_offset), Width::W64) == key {
+                    return Ok(Some(if args.layout.bucket { slot } else { pos }));
+                }
+                if !args.layout.identity {
+                    return Ok(None);
+                }
             }
             slot = slot.wrapping_add(1) & mask;
         }
@@ -1985,6 +1988,19 @@ snap 1 ins 0009 pc 1 top 1 depth 0 flags 0 count 0 mcofs 0 [ 0:0008 ]
         env.store(0x2000, Width::W32, u64::from(u32::MAX));
         let miss = exit_of(run(&buf, &mut env, &config(1)).expect("runs"));
         assert_eq!((miss.kind, slot(&miss, 0)), (ExitKind::End, int(-1)));
+
+        // Bucket mode preserves the actual slot, not the entry index. When the
+        // tag proves identity equality, even a different live key with the same
+        // hash is skipped. Probe from 3 through 0 to the empty bucket 1.
+        let modes = 1048581 | (1 << 24) | (1 << 25);
+        let bucket = parse(&text.replace("K32 1048581", &format!("K32 {modes}"))).expect("parses");
+        env.store(0x2000, Width::W32, 1);
+        env.store(0x2004, Width::W32, u64::from(u32::MAX));
+        let miss = exit_of(run(&bucket, &mut env, &config(1)).expect("runs"));
+        assert_eq!((miss.kind, slot(&miss, 0)), (ExitKind::End, int(-2)));
+        frame(&mut env, &[int(12)]);
+        let hit = exit_of(run(&bucket, &mut env, &config(1)).expect("runs"));
+        assert_eq!((hit.kind, slot(&hit, 0)), (ExitKind::End, int(0)));
     }
 
     #[test]

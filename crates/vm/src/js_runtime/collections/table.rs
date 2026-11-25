@@ -367,8 +367,11 @@ impl Table {
                 return Some(false);
             }
             let entry = &entries[pos as usize];
-            if entry.hash == key.hash {
-                return (entry.key.to_bits() == key.value.to_bits()).then_some(true);
+            if entry.key.to_bits() == key.value.to_bits() {
+                return Some(true);
+            }
+            if key.value.is_str() && entry.hash == key.hash {
+                return None;
             }
             slot = (slot + 1) & mask;
         }
@@ -491,6 +494,28 @@ impl Table {
         Some(true)
     }
 
+    /// Commit an inline probe's definite miss. `slot` is the terminating EMPTY
+    /// bucket, not necessarily the first reusable hole; `append` may reindex it.
+    pub(super) fn append_probed(
+        &self, rt: &mut Rt, owner: Value, key: Value, hash: u64, value: Value, slot: usize,
+    ) -> PyResult<()> {
+        self.append(rt, owner, Key { value: key, hash }, value, slot)
+    }
+
+    /// Commit an inline probe's hit. Unlike `find` the inline probe did not update
+    /// the hint: do not retain an unrelated query as a remembered vacancy.
+    pub(super) fn delete_probed(&self, rt: &mut Rt, owner: Value, slot: usize) {
+        let pos = self.slots.borrow()[slot] as usize;
+        let live = self.live.get() - 1;
+        let mut entries = self.entries.borrow_mut();
+        if Self::needs_compaction(entries.len(), live) {
+            drop(entries);
+            self.delete_compacting(rt, owner, pos);
+        } else {
+            self.remove_entry(&mut entries, slot, pos, live, Hint::default());
+        }
+    }
+
     /// Sets `key` to `value`, keeping the position (and original key) of an existing entry.
     pub(super) fn set(&self, rt: &mut Rt, owner: Value, key: Key, value: Value) -> PyResult<()> {
         match self.probe::<true>(rt, key) {
@@ -591,7 +616,7 @@ impl Table {
         if Self::needs_compaction(entries.len(), live) {
             return Err(pos);
         }
-        self.remove_entry(&mut entries, slot, pos, live);
+        self.remove_entry(&mut entries, slot, pos, live, Hint { pos: EMPTY, ..self.hint.get() });
         Ok(true)
     }
 
@@ -601,10 +626,8 @@ impl Table {
     }
 
     #[inline]
-    fn remove_entry(&self, entries: &mut [Entry], slot: usize, pos: usize, live: usize) {
-        // `find` left this query in the hint. No equal key can appear beyond the
-        // hole until another append, even when a distinct key has the same full hash.
-        self.hint.set(Hint { pos: EMPTY, ..self.hint.get() });
+    fn remove_entry(&self, entries: &mut [Entry], slot: usize, pos: usize, live: usize, hint: Hint) {
+        self.hint.set(hint);
         // The following empty bucket proves that no other key probes across
         // this one. Otherwise leave its position readable by the JIT's TPROBE.
         let mut slots = self.slots.borrow_mut();

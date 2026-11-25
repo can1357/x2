@@ -24,7 +24,7 @@ pub(crate) mod call_errors;
 pub mod buffers;
 mod callback;
 mod collections;
-pub use collections::{empty_collection_plan, trace_empty_collection};
+pub use collections::{empty_collection_plan, trace_empty_collection, trace_table_append, trace_table_delete};
 pub(crate) mod commonjs;
 mod control;
 mod date;

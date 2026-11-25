@@ -4672,6 +4672,117 @@ if (sum(rows) !== 14336 || reads !== 1024) throw Error("own value after reinsert
     assert!(body.contains(" DPROBE "), "expected a direct detached-table probe for .field:\n{body}");
 }
 
+#[test]
+fn js_computed_own_probes_recheck_descriptors_keys_and_receiver() {
+    let s = Scratch::new("js_keyed_own");
+    let script = s.write("keyed.js", r#"
+function update(o, keys, n) {
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+        const k = keys[i & 1], v = o[k];
+        if (k in o) total += v;
+        o[k] = v + 1;
+    }
+    return total;
+}
+function present(o, keys) {
+    let hits = 0;
+    for (let i = 0; i < 64; i++) if (keys[i & 1] in o) hits++;
+    return hits;
+}
+const o = {};
+for (let i = 0; i < 64; i++) o["name" + i] = i;
+const names = Object.keys(o), a = names[3], b = names[17];
+if (update(o, [a, b], 128) !== (3 + 17) * 64 + 63 * 64) throw Error("own overwrite");
+if (present(o, [a, b]) !== 64) throw Error("own presence");
+delete o[a];
+if (present(o, [a, b]) !== 32) throw Error("deleted key");
+let reads = 0, writes = 0;
+const proto = {};
+Object.defineProperty(proto, a, {get() { reads++; return 7; }, set(v) { writes += v; }});
+Object.setPrototypeOf(o, proto);
+if (update(o, [a, a], 32) !== 224 || reads !== 32 || writes !== 256) throw Error("inherited accessor");
+Object.defineProperty(o, a, {get() { reads++; return 9; }, set(v) { writes += v; }});
+if (update(o, [a, a], 32) !== 288 || reads !== 64 || writes !== 576) throw Error("own accessor");
+const sym = Symbol("name3");
+o[sym] = 1;
+if (update(o, [sym, sym], 2) !== 3 || o[sym] !== 3) throw Error("symbol spelling is not a string");
+const indexed = {"0": 10, "01": 20, "4294967294": 30, "4294967295": 40};
+if (update(indexed, ["0", "01"], 4) !== 62 || update(indexed, ["4294967294", "4294967295"], 4) !== 142)
+    throw Error("numeric-string property");
+const list = [5]; list["01"] = 8;
+if (update(list, ["0", "01"], 4) !== 28 || list.length !== 1) throw Error("array index vs expando");
+let gets = 0, sets = 0, has = 0;
+const proxy = new Proxy({x: 1}, {
+    get(t, k) { gets++; return t[k]; },
+    set(t, k, v) { sets++; t[k] = v; return true; },
+    has(t, k) { has++; return k in t; }
+});
+if (update(proxy, ["x", "x"], 16) !== 136 || gets !== 16 || sets !== 16 || has !== 16)
+    throw Error("proxy traps were skipped or repeated");
+console.log("keyed objects ok");
+"#);
+    let (ir, events) = run_ok(&["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace"], &script);
+    assert!(ir.lines().any(|line| line == "keyed objects ok"), "{ir}");
+    for function in ["update", "present"] {
+        let body = assert_member_trace(&ir, &events, function);
+        assert!(body.contains(" DPROBE ") && !["call:dict_get", "call:dict_set", "call:dict_lookup"]
+            .iter().any(|helper| body.contains(*helper)), "{body}");
+    }
+}
+
+#[test]
+fn js_collection_mutation_probes_keep_live_iterator_order() {
+    let s = Scratch::new("js_keyed_collections");
+    let script = s.write("collections.js", r#"
+function rotate(m, t, n) {
+    let count = 0;
+    for (let i = 0; i < n; i++) {
+        const a = i & 31, b = (a + 16) & 31;
+        m.set(a, i);
+        if (m.delete(b)) count++;
+        t.add(a);
+        t.add(a);
+        if (t.has(a)) count++;
+        if (t.delete(b)) count++;
+    }
+    return count;
+}
+const m = new Map(), t = new Set();
+for (let i = 16; i < 32; i++) { m.set(i, i); t.add(i); }
+const mi = m.keys(), ti = t.values();
+if (mi.next().value !== 16 || ti.next().value !== 16) throw Error("first key");
+if (rotate(m, t, 1024) !== 3072 || m.size !== 16 || t.size !== 16) throw Error("churn count");
+for (let i = 16; i < 32; i++) {
+    if (mi.next().value !== i || ti.next().value !== i || m.get(i) !== 992 + i) throw Error("live cursor");
+}
+if (!mi.next().done || !ti.next().done) throw Error("repeated entry");
+function toggle(m, t, keys) {
+    let count = 0;
+    for (let i = 0; i < 64; i++) {
+        const k = keys[i & 1];
+        if (m.delete(k)) count++;
+        if (t.delete(k)) count++;
+        m.set(k, i); t.add(k);
+    }
+    return count;
+}
+for (const pair of [[3, 3], [-0, 0], [NaN, NaN], ["same", ["sa","me"].join("")], [1n, 1n]]) {
+    const m = new Map(), t = new Set(); m.set(pair[0], 0); t.add(pair[0]);
+    if (toggle(m, t, pair) !== 128 || m.size !== 1 || t.size !== 1) throw Error("SameValueZero");
+}
+const p = {}, q = {};
+const byId = new Map(), ids = new Set(); byId.set(p, 1); ids.add(p);
+if (toggle(byId, ids, [p, q]) !== 126 || byId.size !== 2 || ids.size !== 2) throw Error("identity");
+console.log("keyed collections ok");
+"#);
+    let (ir, events) = run_ok(&["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace"], &script);
+    assert!(ir.lines().any(|line| line == "keyed collections ok"), "{ir}");
+    let body = assert_member_trace(&ir, &events, "rotate");
+    assert!(body.contains(" TPROBE ") && body.contains("call:js_table_append") && body.contains("call:js_table_remove"),
+        "expected probed append and delete:\n{body}");
+}
+
 const TYPED_ARRAY_TRACES: &str = r#"
 function hotTyped(items: any, idx: number, oob: number, v: number, n: number): number {
     let sum = 0;

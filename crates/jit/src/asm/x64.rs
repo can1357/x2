@@ -3160,7 +3160,12 @@ fn table_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError
     let exit = cx.be.stub_addr(cx.snapno);
     let e = &mut cx.be.e;
     let done = e.addr();
-    e.mov_ri_sx(dst, -1);
+    if args.layout.bucket {
+        e.not_r(Width::W64, dst);
+        e.mov_rr(Width::W64, dst, slot);
+    } else {
+        e.mov_ri_sx(dst, -1);
+    }
     let empty = e.addr();
 
     // Advance: slot = (slot + 1) & mask.
@@ -3170,20 +3175,25 @@ fn table_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError
     let advance = e.addr();
 
     e.jmp(done).map_err(asm_error)?;
-    e.jcc(Cond::Ne, exit).map_err(asm_error)?;
+    if args.layout.bucket {
+        e.mov_rr(Width::W64, dst, slot);
+    }
+    e.jcc(Cond::Ne, if args.layout.identity { advance } else { exit }).map_err(asm_error)?;
     e.alu_rm(
         Alu::Cmp,
         Width::W64,
         key,
         indexed(entries, TMP, Scale::S1, i32::from(args.layout.key_offset))?,
     );
-    e.jcc(Cond::Ne, advance).map_err(asm_error)?;
-    e.alu_rm(
-        Alu::Cmp,
-        Width::W64,
-        hash,
-        indexed(entries, TMP, Scale::S1, i32::from(args.layout.hash_offset))?,
-    );
+    if !args.layout.identity {
+        e.jcc(Cond::Ne, advance).map_err(asm_error)?;
+        e.alu_rm(
+            Alu::Cmp,
+            Width::W64,
+            hash,
+            indexed(entries, TMP, Scale::S1, i32::from(args.layout.hash_offset))?,
+        );
+    }
     e.shift_ri(Shift::Shl, Width::W64, TMP, args.layout.stride_log);
     e.mov_rr(Width::W64, TMP, dst);
     e.jcc(Cond::E, empty).map_err(asm_error)?;

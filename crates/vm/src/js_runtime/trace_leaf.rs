@@ -216,20 +216,21 @@ impl JsLeaf {
     pub fn empty_lookup(self, rt: &Rt, receiver: Value) -> Option<Value> {
         let miss = match self {
             Self::MapGet => Value::UNDEFINED,
-            Self::MapHas | Self::SetHas => Value::FALSE,
+            Self::MapHas | Self::SetHas | Self::MapDelete | Self::SetDelete => Value::FALSE,
             _ => return None,
         };
         collections::trace_empty(rt, receiver, self.map()).then_some(miss)
     }
 
-    /// Metadata for an inline Map.get/has/set or Set.has identity probe.
+    /// Metadata for a non-iterating Map/Set operation on a probeable key.
     pub fn collection_probe(
         self,
         rt: &Rt,
         receiver: Value,
         key: Value,
     ) -> Option<collections::CollectionProbe> {
-        if !matches!(self, Self::MapGet | Self::MapHas | Self::MapSet | Self::SetHas) {
+        if !matches!(self, Self::MapGet | Self::MapHas | Self::MapSet | Self::SetHas
+            | Self::SetAdd | Self::MapDelete | Self::SetDelete) {
             return None;
         }
         collections::trace_collection_probe(rt, receiver, self.map(), key)

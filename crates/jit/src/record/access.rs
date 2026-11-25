@@ -2662,7 +2662,7 @@ fn increment_item(
     let result = calls::direct_native(rec, &increment.run, receiver, &[key])?;
     let one = rec.kint(1)?;
     let boxed = rec.boxed(one)?;
-    guard_get_miss(rec, result, boxed)?;
+    guard_get_miss(rec, IrOp::EQ, result, boxed)?;
     rec.set(add.a, one);
     rec.dict_increment = Some((add.pc, store.pc, store.next));
     Ok(true)
@@ -2718,16 +2718,16 @@ pub(super) fn guard_absent(rec: &mut Recorder, found: IrRef) -> RecResult<()> {
         let unbound = kval(rec, Value::UNBOUND)?;
         rec.guard(IrOp::NE, found, unbound)?;
     }
-    guard_get_miss(rec, found, missing)
+    guard_get_miss(rec, IrOp::EQ, found, missing)
 }
 
-fn guard_get_miss(rec: &mut Recorder, found: IrRef, missing: IrRef) -> RecResult<()> {
+fn guard_get_miss(rec: &mut Recorder, op: IrOp, found: IrRef, missing: IrRef) -> RecResult<()> {
     if rec.side || rec.entry || rec.stitch {
-        return rec.guard(IrOp::EQ, found, missing);
+        return rec.guard(op, found, missing);
     }
     rec.take_snapshot(rec.pc, crate::ir::snap::SNAP_DICT_GET_MISS)?;
     rec.needsnap = false;
-    rec.guard(IrOp::EQ, found, missing)?;
+    rec.guard(op, found, missing)?;
     rec.needsnap = true;
     Ok(())
 }
@@ -2759,14 +2759,36 @@ pub(super) fn first_probe(
         return Ok(Some((aref(rec, values, hit.index)?, hit.index, value)));
     }
     let forbidden = if store { dict::MODE_WATCHED | dict::MODE_TEMPLATE } else { 0 };
-    let Some(DictProbe {
-        index,
-        entries,
-        layout,
-        value: Some(value),
-        ..
-    }) = dict_probe(rec, dict, receiver, key, slot, forbidden, DictProbeKind::Entry)?
-    else {
+    let probe = dict_probe(rec, dict, receiver, key, slot, forbidden, DictProbeKind::Entry)?;
+    probe_value_entry(rec, probe)
+}
+
+/// JS object literals can outgrow their inline storage. Their table fields then live
+/// in a separate allocation. Use the *live* descriptor, never an embedded-table offset.
+pub(super) fn js_own_probe(
+    rec: &mut Recorder, dict: Gc<Dict>, receiver: IrRef, key: Value, slot: Option<usize>, store: bool,
+) -> RecResult<Option<(IrRef, IrRef, Value)>> {
+    if let Some(slot) = slot && certified_detached(rec, dict) {
+        let forbidden = if store { dict::MODE_WATCHED | dict::MODE_TEMPLATE } else { 0 };
+        let probe = detached_probe(rec, dict, receiver, (slot, key), forbidden, DictProbeKind::Entry)?;
+        return probe_value_entry(rec, probe);
+    }
+    first_probe(rec, dict, receiver, key, slot, store)
+}
+
+fn certified_detached(rec: &Recorder, dict: Gc<Dict>) -> bool {
+    !dict.has_embedded_table() && dict.shape.get() == 0 && vm::js_runtime::learn_plain_table(runtime(rec), dict)
+}
+
+fn detached_probe(
+    rec: &mut Recorder, dict: Gc<Dict>, receiver: IrRef, (slot, key): (usize, Value), forbidden: u8, kind: DictProbeKind,
+) -> RecResult<Option<DictProbe>> {
+    guard_plain_table(rec, receiver)?;
+    emit_dict_probe(rec, dict, receiver, key, forbidden, kind, true, |rec| rec.get(slot))
+}
+
+fn probe_value_entry(rec: &mut Recorder, probe: Option<DictProbe>) -> RecResult<Option<(IrRef, IrRef, Value)>> {
+    let Some(DictProbe { index, entries, layout, value: Some(value), .. }) = probe else {
         return Ok(None);
     };
     let first = dict_entry_word(rec, index, layout)?;
@@ -2776,8 +2798,8 @@ pub(super) fn first_probe(
 }
 
 /// Probe a JS table for an int, cached-hash string, or identity-only object tag.
-/// Ambiguous keys and outcomes that differ from recording resume before the native call.
-/// Only an overwrite can bypass `Map.set`'s insertion and growth logic.
+/// Ambiguous comparisons or a changed outcome resume before the native call. A
+/// mutation that needs table bookkeeping hands its proved bucket to the runtime.
 pub(super) fn js_collection_probe(
     rec: &mut Recorder,
     leaf: JsLeaf,
@@ -2801,14 +2823,20 @@ pub(super) fn js_collection_probe(
     let Some(probe) = leaf.collection_probe(runtime(rec), receiver.1, key_now) else {
         return Ok(None);
     };
-    if leaf == JsLeaf::MapSet && !probe.hit {
-        return Ok(None);
-    }
+    let delete = matches!(leaf, JsLeaf::MapDelete | JsLeaf::SetDelete);
+    let append = matches!(leaf, JsLeaf::MapSet | JsLeaf::SetAdd) && !probe.hit;
     let [stride, key_offset, value_offset, hash_offset] = probe.entry_layout;
-    let Some(layout) = TableProbeLayout::new(stride, key_offset, hash_offset) else {
+    let Some(layout) = TableProbeLayout::new(stride, key_offset, hash_offset, !key_now.is_str(), delete || append) else {
         return Ok(None);
     };
 
+    // Prepare an argument that may box a wide integer before taking live table pointers.
+    let value = if leaf == JsLeaf::MapSet {
+        Some(match value_slot {
+            Some(slot) => value_ref(rec, slot)?,
+            None => rec.kval(Value::UNDEFINED)?,
+        })
+    } else { None };
     let storage = js_table(rec, leaf, receiver)?;
     let header = rec.emit(IrOp::FREF, IrType::PTR, storage.0, Field::HdrType as u16)?;
     let [mask, slots, entries] = probe.table_layout;
@@ -2819,6 +2847,9 @@ pub(super) fn js_collection_probe(
     let entries = js_probe_load(rec, header, entries, IrType::PTR)?;
 
     let key = rec.get(key_slot)?;
+    if rec.ty(key).base() != super::value_type(key_now) {
+        return Ok(None);
+    }
     let boxed = rec.boxed(key)?;
     let hash = if !key_now.is_str() {
         let raw = if key_now.is_int() { widen(rec, key)? } else {
@@ -2845,13 +2876,28 @@ pub(super) fn js_collection_probe(
     let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, mask.0)?;
     let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, layout.0)?;
     let pos = rec.emit(IrOp::TPROBE, IrType::I64.guarded(), entries.0, args.0)?;
+    if delete {
+        rec.guard(if probe.hit { IrOp::GE } else { IrOp::LT }, pos, zero)?;
+        if probe.hit {
+            helpers::call(rec, helpers::natives::JS_TABLE_REMOVE, &[storage, pos])?;
+        }
+        return Ok(Some(IrBuf::kbool(probe.hit)));
+    }
+    if append {
+        // A fill phase followed by overwrites should retrain on the first hot hit,
+        // not probe once in the miss root and a second time in its side trace.
+        guard_get_miss(rec, IrOp::LT, pos, zero)?;
+        let object = receiver_object(rec, receiver)?;
+        helpers::call(rec, helpers::natives::JS_TABLE_APPEND, &[storage, boxed, value.unwrap_or(boxed), hash, pos])?;
+        return Ok(Some(object));
+    }
     let missing = ki64(rec, -1)?;
     if probe.hit {
         rec.guard(IrOp::NE, pos, missing)?;
     } else if leaf == JsLeaf::MapGet {
         // Only a newly present key reaches the retrain exit; ambiguous equality has
         // already exited through TPROBE's own guard.
-        guard_get_miss(rec, pos, missing)?;
+        guard_get_miss(rec, IrOp::EQ, pos, missing)?;
         return rec.kval(Value::UNDEFINED).map(Some);
     } else {
         rec.guard(IrOp::EQ, pos, missing)?;
@@ -2860,6 +2906,10 @@ pub(super) fn js_collection_probe(
         return rec.constant(Value::from_bool(probe.hit)).map(Some);
     }
 
+    if leaf == JsLeaf::SetAdd {
+        // Adding an existing member neither replaces its key nor moves it in insertion order.
+        return receiver_object(rec, receiver).map(Some);
+    }
     let stride = ki64(rec, stride)?;
     let offset = rec.emit(IrOp::MUL, IrType::I64, pos.0, stride.0)?;
     let entry = rec.emit(IrOp::ADD, IrType::PTR, entries.0, offset.0)?;
@@ -2869,10 +2919,7 @@ pub(super) fn js_collection_probe(
     }
 
     let object = receiver_object(rec, receiver)?;
-    let value = match value_slot {
-        Some(slot) => value_ref(rec, slot)?,
-        None => rec.kval(Value::UNDEFINED)?,
-    };
+    let value = value.expect("Map.set value");
     rec.emit(IrOp::XSTORE, IrType::NIL, at.0, value.0)?;
     if !crate::opt::mem::immediate_value(rec.ir(), value) {
         rec.emit(IrOp::OBAR, IrType::NIL, storage.0, 0)?;
@@ -2911,7 +2958,13 @@ struct DictProbe {
 /// Checks a dynamic own-key miss without pinning the receiver's shape. For compact
 /// objects the probe follows the live template, not the one seen while recording.
 pub(super) fn guard_dict_miss(rec: &mut Recorder, receiver: IrRef, dict: Gc<Dict>, slot: usize) -> RecResult<bool> {
-    Ok(dict_probe(rec, dict, receiver, rec.value(slot), Some(slot), 0, DictProbeKind::Absent)?.is_some())
+    let key = rec.value(slot);
+    let probe = if certified_detached(rec, dict) {
+        detached_probe(rec, dict, receiver, (slot, key), 0, DictProbeKind::Absent)?
+    } else {
+        dict_probe(rec, dict, receiver, key, Some(slot), 0, DictProbeKind::Absent)?
+    };
+    Ok(probe.is_some())
 }
 
 /// Guard the table layout and the recorded outcome of its perturb probe. An
@@ -2942,7 +2995,7 @@ fn emit_dict_probe(
     key: Value,
     forbidden: u8,
     kind: DictProbeKind,
-    detached_read: bool,
+    detached_table: bool,
     key_ref: impl FnOnce(&mut Recorder) -> RecResult<IrRef>,
 ) -> RecResult<Option<DictProbe>> {
     let compact_miss = kind == DictProbeKind::Absent && dict.shape.get() != 0;
@@ -2951,7 +3004,7 @@ fn emit_dict_probe(
     } else {
         dict
     };
-    let shape = if detached_read { dict::detached_named_probe_layout(table, key) }
+    let shape = if detached_table { dict::detached_named_probe_layout(table, key) }
         else { dict::identity_probe_layout(table, key) };
     let Some((mode, slots, previous)) = shape else {
         return Ok(None);
@@ -3012,7 +3065,7 @@ fn emit_dict_probe(
         rec.guard(IrOp::EQ, loaded_mode, expected_mode)?;
         receiver
     };
-    let detached = if detached_read {
+    let detached = if detached_table {
         let tail = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::DictLiteralOwner as u16)?;
         let table = js_probe_load(rec, tail, 0, IrType::PTR)?;
         let null = kptr(rec, 0)?;
@@ -3605,7 +3658,7 @@ pub(super) fn dict_own_get_at(
     if dict::metadata(dict).is_none() {
         guard_plain_js_dict(rec, receiver)?;
     }
-    if let Some((at, _, observed)) = first_probe(rec, dict, receiver, key, key_slot, false)? {
+    if let Some((at, _, observed)) = js_own_probe(rec, dict, receiver, key, key_slot, false)? {
         return dict_entry_load(rec, at, observed);
     }
     let key = match key_slot {
@@ -3731,11 +3784,12 @@ pub(super) fn dict_own_set(
         }
         return add_dict_key(rec, receiver, template, value);
     }
-    // Both a generic boxed value and the generic heap-object tag can hold a lazy import.
-    let plain = !matches!(rec.ir().ty(value).base(), IrType::VAL | IrType::OBJ);
     guard_plain_js_dict(rec, receiver)?;
-    if plain && let Some(found) = first_probe(rec, dict, receiver, key, key_slot, true)? {
-        return store_entry(rec, receiver, found, value);
+    if !runtime(rec).is_lazy_import(rec.value(insn.a))
+        && let Some(found) = js_own_probe(rec, dict, receiver, key, key_slot, true)?
+        && let Some(typed) = plain_store_value(rec, insn.a, value)?
+    {
+        return store_entry(rec, receiver, found, typed);
     }
     if let Some(proto) = inherited
         && !guard_plain_proto(rec, proto, key, key_slot)?

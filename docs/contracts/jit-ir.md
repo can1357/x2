@@ -338,6 +338,7 @@ set), **M** guard bit mandatory.
 | 89 | `NEWMETHOD` | ref | ref | A M | obj | exact Python method binding function constant op1 to receiver op2; exits can materialise the wrapper and restore its receiver |
 | 90 | `NEWCOMPACTDICT` | ref | lit | A M | dict | Exact dict with op2 inline values and a frozen key template in op1. Allocation and stores may sink; exits rebuild a fresh dict with the original keys and latest values. |
 | 91 | `NEWBIGINT` | ref | — | A M | obj, bigint | Zero-valued inline integer of type op1 (`KOBJ`): JS primitive (`obj`) or exact Python heap int (`bigint`). `int.low`, `int.high` and, for unsigned Python products, `hdr.aux` stores set its value (§2.1). May sink with its stores. |
+| 92 | `TPROBE` | ref | ref | L M | i64 | Linear probe of a guarded JS Map/Set table. Returns the entry index or −1; bucket mode returns a live bucket or the one's complement of the terminating empty bucket (§3.6). |
 | 93 | `PROF` | lit | — | S | nil | with `POLL_CPU_PROFILE` pending (`--cpu-prof`), samples the frames of site op1 (`IrBuf::sample_sites`: the inlined frames, then the loop frame's word) and goes on in the trace. Recorded only while the sampler runs, at a frame change (`cpu_profile::frame_change`: an inlined `ENTER` charges its caller; a return, `YIELD` and `ITER_NEXT_GEN` the running frame). The backends test the bit and call `trace::sample`, saving the call-clobbered registers live there; a loop with one keeps its invariants out of them, as for `OBAR`/`ABAR`. |
 | 94 | `CLZ` | ref | lit | N | i64 | count leading zero bits in the low op2 bits of an `i64` (op2 = 32 or 64); all zero yields op2 |
 | 95 | `CTZ` | ref | lit | N | i64 | count trailing zero bits over the same width, including the same result for zero |
@@ -517,6 +518,20 @@ the recorded, rooted template's immutable keys. A matching receiver shape guaran
 same spellings in the same positions, even for a different template. The index addresses
 `dict.inline_values` on the **current receiver** for both loads and overwrites. The template
 never supplies the property value. Missing or equal-but-nonidentical keys exit before access.
+
+On a certified materialized JS dictionary, a computed string read, overwrite or `in`
+test can instead follow the live detached table using the key's cached hash. The
+certificate does not pin positions, sizes or buffers. A hit proves an own data
+property; a miss does not establish absence from the prototype chain.
+
+`TPROBE` on JS collection storage uses the table's linear probe and current mask.
+The recorder guards a normalized immediate integer or identity-only heap tag before using
+bits alone for equality. Exact strings require a cached hash; a same-hash nonidentical
+string exits for content comparison. An existing `Set.add` needs no store. On a proved
+insertion or deletion, the trace passes the bucket to the table's mutation routines
+without hashing or walking the probe chain again. They retain responsibility for growth,
+compaction, iterator positions, GC barriers and hint invalidation. An indexed hole
+does not terminate a miss. A layout change or ambiguous comparison exits before mutation.
 
 For an observed own miss on a computed string key, the recorder can instead guard a
 clear bit in the **live** template's 16-bit key filter. Each own key sets `hash & 15`'s bit

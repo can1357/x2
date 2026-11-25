@@ -3180,11 +3180,15 @@ fn table_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError
     let (dst, key, hash, mask) = (gpr(dst), gpr(key), gpr(hash), gpr(mask));
     let (slot, slots, entries) = (gpr(slot), gpr(slots), gpr(entries));
 
-    // A same-hash, different boxed key exits to resolve equality in the runtime.
-    // An empty bucket instead returns -1 for the recorder's separate hit/miss guard.
+    // An ambiguous string collision exits. EMPTY is distinct from a proven hit
+    // in both result modes; the recorder guards the outcome before mutation.
     let exit = cx.be.stub_addr(cx.snapno);
     let done = cx.be.e.addr();
-    cx.be.imm(dst, u64::MAX)?;
+    if args.layout.bucket {
+        cx.be.emit(enc::mvn(Width::X, dst, slot, Shift::Lsl, 0))?;
+    } else {
+        cx.be.imm(dst, u64::MAX)?;
+    }
     let empty = cx.be.e.addr();
 
     // Advance: slot = (slot + 1) & mask.
@@ -3204,20 +3208,25 @@ fn table_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError
     let advance = cx.be.e.addr();
 
     cx.be.e.b(done).map_err(asm_error)?;
-    cx.be.e.b_cond(Cond::Ne, exit).map_err(asm_error)?;
+    if args.layout.bucket {
+        cx.be.emit(enc::mov(Width::X, dst, slot))?;
+    }
+    cx.be.e.b_cond(Cond::Ne, if args.layout.identity { advance } else { exit }).map_err(asm_error)?;
     cx.be.emit(enc::cmp(Width::X, TMP, key, Shift::Lsl, 0))?;
     cx.be.emit(enc::ldst(
         IntMem::LdrX,
         TMP,
         Addr::Scaled(TMP2, i64::from(args.layout.key_offset)),
     ))?;
-    cx.be.e.b_cond(Cond::Ne, advance).map_err(asm_error)?;
-    cx.be.emit(enc::cmp(Width::X, TMP, hash, Shift::Lsl, 0))?;
-    cx.be.emit(enc::ldst(
-        IntMem::LdrX,
-        TMP,
-        Addr::Scaled(TMP2, i64::from(args.layout.hash_offset)),
-    ))?;
+    if !args.layout.identity {
+        cx.be.e.b_cond(Cond::Ne, advance).map_err(asm_error)?;
+        cx.be.emit(enc::cmp(Width::X, TMP, hash, Shift::Lsl, 0))?;
+        cx.be.emit(enc::ldst(
+            IntMem::LdrX,
+            TMP,
+            Addr::Scaled(TMP2, i64::from(args.layout.hash_offset)),
+        ))?;
+    }
     cx.be.emit(enc::add_shifted(
         AddSub::Add,
         Width::X,

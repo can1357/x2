@@ -886,6 +886,28 @@ pub(super) unsafe fn guarded_store(
     Some(unsafe { guarded(&storage) }.set(rt, storage, key, value))
 }
 
+/// Append a normalized key after a trace's SameValueZero miss, without probing again.
+///
+/// # Safety
+/// `storage` is a guarded collection table; `bucket` is the complement of its
+/// terminating empty slot for `key` with `hash`. No table mutation intervened.
+pub unsafe fn trace_table_append(
+    rt: &mut Rt, storage: Value, key: Value, value: Value, hash: u64, bucket: i64,
+) -> PyResult<()> {
+    // SAFETY: caller guarded the table class.
+    unsafe { guarded(&storage) }.append_probed(rt, storage, key, hash, value, (!bucket) as usize)
+}
+
+/// Delete the entry at a trace's SameValueZero hit, maintaining cursors and GC accounting.
+///
+/// # Safety
+/// `storage` is a guarded collection table; `slot` is the live bucket from the
+/// probe. No table mutation intervened.
+pub unsafe fn trace_table_delete(rt: &mut Rt, storage: Value, slot: usize) {
+    // SAFETY: caller guarded the table class.
+    unsafe { guarded(&storage) }.delete_probed(rt, storage, slot)
+}
+
 /// Deletes `key` from a guarded table: whether it was present.
 ///
 /// # Safety
