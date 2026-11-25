@@ -17,6 +17,8 @@
 
 use abi::Value;
 
+mod predicate;
+
 use crate::ir::ops::{conv_dst, conv_mode, conv_src};
 use crate::ir::types::int_raw;
 use crate::ir::{CounterBound, IrBuf, IrError, IrOp, IrRef, IrType, REF_BIAS, SnapEntry};
@@ -367,7 +369,7 @@ pub fn narrow(buf: &mut IrBuf) -> usize {
     if changed {
         buf.rebuild_chains();
     }
-    count
+    count + loop_ref.map_or(0, |lp| predicate::run(buf, lp, &bounds, &phis))
 }
 
 /// Signed/unsigned 32-bit width fact for an `i64` or `int` instruction across the whole trace
@@ -1117,6 +1119,53 @@ snap 3 ins 0008 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 2:0005 ]
             .expect("s restored");
         let expected = Value::int(Value::INT_MAX - 2).expect("immediate").to_bits();
         assert_eq!(s.bits, expected);
+    }
+
+    #[test]
+    fn counted_products_check_the_rectangle_not_just_the_diagonal() {
+        // i * (n - i): the two ends of the loop can both fit while its interior overflows.
+        let plain = parsed("trace 1 start 4
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 1
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > + int SLOAD #1 #0x1
+0004 > nil LT 0003 0002
+snap 1 ins 0005 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 ]
+0005 > nil LOOP
+0006 > int SUBOV 0002 0003
+0007 > int MULOV 0006 0003
+0008 > + int ADDOV 0003 K004
+snap 2 ins 0009 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0007 ]
+0009 > nil LT 0008 0002
+0010 int PHI 0003 0008
+");
+        let mut predicated = plain.clone();
+        narrow(&mut predicated);
+        verify(&predicated, None).expect("predicated trace verifies");
+        let lp = predicated.chain(IrOp::LOOP);
+        assert!(predicated.chain(IrOp::MULOV) < lp && predicated.chain(IrOp::MUL) > lp);
+        let run = |buf: &IrBuf, n, first| {
+            let config = Config { base: 0x1000, th: 0x2000, max_iterations: 100 };
+            let mut frame = Frame::default();
+            for (slot, x) in [n, first].into_iter().enumerate() {
+                frame.store(config.base + 8 * slot as u64, Width::W64, Value::int(x).unwrap().to_bits());
+            }
+            match interp::run(buf, &mut frame, &config).expect("executes") {
+                Outcome::Exit(exit) => (exit.pc, exit.slots, exit.iterations),
+                Outcome::Limit { .. } => panic!("did not exit"),
+            }
+        };
+        for (n, first) in [(12, -3), (-8, -20), (1 << 32, (1 << 32) - 4)] {
+            assert_eq!(run(&predicated, n, first), run(&plain, n, first));
+        }
+        let (pc, slots, iterations) = run(&predicated, 1 << 25, 1);
+        assert_eq!((pc, iterations), (4, 0));
+        assert_eq!(slots.iter().find(|s| s.slot == 1).unwrap().bits, Value::int(1).unwrap().to_bits());
     }
 
     #[test]

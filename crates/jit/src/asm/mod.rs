@@ -165,6 +165,11 @@ pub trait Backend: Sized {
     /// Puts the `Value` bits of `r` (boxed by its IR type, jit-ir.md §2) into the general
     /// register `dst`: a `Val` argument of a helper call.
     fn box_to(cx: &mut Asm<'_, Self>, dst: Reg, r: IrRef) -> Result<(), AsmError>;
+    /// Rematerializes an otherwise unassigned F64 argument directly into its ABI
+    /// register. Used only when no other argument uses a GPR.
+    fn remat_f64_arg(_cx: &mut Asm<'_, Self>, _dst: Reg, _arg: IrRef) -> Result<bool, AsmError> {
+        Ok(false)
+    }
     /// Emits the rounding of the double in FPR `src` to a C `float` in FPR `dst` (an `F32`
     /// argument).
     fn f32_arg(cx: &mut Asm<'_, Self>, dst: Reg, src: Reg);
@@ -1299,6 +1304,7 @@ impl<B: Backend> Asm<'_, B> {
         targets: &[Reg],
     ) -> Result<(), AsmError> {
         let mut next = args.iter();
+        let only_fp = kinds.iter().all(|kind| kind.is_fp());
         for (index, kind) in kinds.iter().enumerate() {
             let reg = targets[index];
             self.excluded = targets[index + 1..]
@@ -1310,7 +1316,9 @@ impl<B: Backend> Asm<'_, B> {
                     let arg = *next
                         .next()
                         .ok_or(AsmError::BadIr("missing call argument"))?;
-                    self.left(reg, arg)?;
+                    if !(only_fp && B::remat_f64_arg(self, reg, arg)?) {
+                        self.left(reg, arg)?;
+                    }
                 }
                 crate::ir::ArgKind::F32 => {
                     let arg = *next

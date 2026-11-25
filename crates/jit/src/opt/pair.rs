@@ -9,9 +9,9 @@
 //! other pass, no snapshot and no spill slot ever holds a vector.
 //!
 //! Two operations `A` and `B` (`B` later, in the same part of the trace: the pre-roll or the
-//! loop body) are paired at `A`'s position. What `B` computes from must be available there:
-//! every operand of `B` is a constant, comes before `A`, or is computed by a *chain* of pure
-//! float instructions between `A` and `B` whose own operands are of the same kinds; the chain
+//! loop body) are paired at `A`'s position or gathered earlier. Their operands must be
+//! available there: each is a constant, comes before the pair's position, or is computed
+//! by a *chain* of pure float instructions whose operands are available in turn. The chain
 //! (at most [`MAX_CHAIN`] instructions) moves up in front of `A`. `B` must not depend on `A`,
 //! and the two are at most [`MAX_SPAN`] instructions apart (the chain's values and `B`'s
 //! result stay in registers that much longer).
@@ -73,32 +73,80 @@ fn movable(ins: IrIns) -> bool {
         )
 }
 
-/// The instructions at or after `at` that the operations `roots` are computed by, in trace
-/// order (the roots themselves excluded); `None` when one of them cannot move in front of
-/// `at`, or one root depends on another.
-fn chain(buf: &IrBuf, at: IrRef, roots: &[IrRef]) -> Option<Vec<IrRef>> {
-    let mut chain: Vec<IrRef> = Vec::new();
-    let mut work = roots.to_vec();
-    while let Some(r) = work.pop() {
+/// The instructions at or after `floor` that the operations `roots` are computed by, in
+/// trace order (the roots themselves excluded), collected into `moved`. Returns the placement
+/// or `None` when an instruction cannot move or one root depends on another. When `after_sqrt`
+/// a packed root in the chain raises the placement to just after both lanes are available.
+fn chain(
+    buf: &IrBuf,
+    floor: IrRef,
+    roots: &[IrRef],
+    after_sqrt: bool,
+    moved: &mut Vec<IrRef>,
+) -> Option<IrRef> {
+    moved.clear();
+    let mut at = floor;
+    let mut pinned = IrRef::NONE_OPERAND;
+    let mut i = 0;
+    while i < roots.len() + moved.len() {
+        let r = if i < roots.len() {
+            roots[i]
+        } else {
+            moved[i - roots.len()]
+        };
+        i += 1;
+        if r < at {
+            continue;
+        }
         let ins = buf.ins(r);
         let info = ins.op().info();
         for (mode, operand) in [(info.op1, ins.op1), (info.op2, ins.op2)] {
             let operand = IrRef(operand);
-            if mode != Operand::Ref || operand.0 < REF_BIAS || operand < at {
+            if mode != Operand::Ref || operand < at {
                 continue;
             }
-            if chain.contains(&operand) {
-                continue;
-            }
-            if roots.contains(&operand) || chain.len() == MAX_CHAIN || !movable(buf.ins(operand)) {
+            if roots.contains(&operand) {
                 return None;
             }
-            chain.push(operand);
-            work.push(operand);
+            let dep = buf.ins(operand);
+            if after_sqrt {
+                // A packed producer stays put. Its lanes become available together after
+                // FHI. Schedule its consumer there rather than after all subsequent roots.
+                let end = match dep.op() {
+                    IrOp::FSQRT2 => Some(IrRef(operand.0 + 2)),
+                    IrOp::FHI if buf.op(dep.ref1()) == IrOp::FSQRT2 => Some(IrRef(operand.0 + 1)),
+                    _ => None,
+                };
+                if let Some(end) = end {
+                    if end > roots[0] {
+                        return None;
+                    }
+                    at = end;
+                    continue;
+                }
+            }
+            if !movable(dep) {
+                if !after_sqrt || operand >= roots[0] {
+                    return None;
+                }
+                // A later producer may raise `at` past this load. Never move the load.
+                pinned = pinned.max(operand);
+            } else if !moved.contains(&operand) {
+                if moved.len() == MAX_CHAIN {
+                    return None;
+                }
+                moved.push(operand);
+            }
         }
     }
-    chain.sort_unstable();
-    Some(chain)
+    if pinned >= at {
+        return None;
+    }
+    if at != floor {
+        moved.retain(|&r| r >= at);
+    }
+    moved.sort_unstable();
+    Some(at)
 }
 
 /// Replaces `a` and `b` (of kind `kind`, `a` first) by one paired operation in front of the
@@ -203,30 +251,35 @@ fn pair_part(buf: &mut IrBuf, kind: Kind, from: IrRef, mut until: IrRef) -> (usi
     let mut pairs = 0;
     // Where the next pair goes when it can move that far: behind the last one made.
     let mut gather: Option<IrRef> = None;
+    let pipeline = kind == Kind::Div && buf.chain(IrOp::FSQRT2) >= from;
+    let mut moved = Vec::new();
     let mut a = from;
     while a < until {
         if self::kind(buf.ins(a)) != Some(kind) {
             a = IrRef(a.0 + 1);
             continue;
         }
-        let places = [gather.filter(|at| *at < a), Some(a)];
-        // The nearest later operation that can join `a`, at the earliest place.
-        let plan = (a.0 + 1..until.0).map(IrRef).find_map(|b| {
+        let end = until.0.min(a.0.saturating_add(MAX_SPAN + 1));
+        let plan = (a.0 + 1..end).map(IrRef).find_map(|b| {
             if self::kind(buf.ins(b)) != Some(kind) {
                 return None;
             }
-            places.iter().flatten().find_map(|&at| {
-                if b.0 - at.0 > MAX_SPAN {
-                    return None;
-                }
-                let roots: &[IrRef] = if at == a { &[b] } else { &[a, b] };
-                // (In place, `b` must not depend on `a` either.)
-                let chain = chain(buf, at, roots)?;
-                (!chain.contains(&a)).then_some((at, b, chain))
-            })
+            // Keep divider work early, but don't keep two square roots and their inputs
+            // alive across later independent pairs when their quotient can already issue.
+            let floor = gather
+                .unwrap_or(from)
+                .max(IrRef(b.0.saturating_sub(MAX_SPAN)));
+            if floor < a
+                && (pipeline || gather == Some(floor))
+                && let Some(at) = chain(buf, floor, &[a, b], pipeline, &mut moved)
+                && (at != floor || gather == Some(at))
+            {
+                return Some((at, b));
+            }
+            chain(buf, a, &[a, b], false, &mut moved).map(|at| (at, b))
         });
         let before = buf.nins();
-        match plan.and_then(|(at, b, chain)| apply(buf, kind, at, (a, b), &chain)) {
+        match plan.and_then(|(at, b)| apply(buf, kind, at, (a, b), &moved)) {
             Some(next) => {
                 pairs += 1;
                 until = IrRef(until.0 + (buf.nins().0 - before.0));

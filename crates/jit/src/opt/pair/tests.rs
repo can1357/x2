@@ -368,6 +368,52 @@ fn later_pairs_gather_behind_the_first() {
 }
 
 #[test]
+fn divisions_follow_their_packed_producers() {
+    let text = format!(
+        "{HEAD}snap 0 ins 0002 pc 0 top 8 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > flt SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+0004 > flt SLOAD #2 #0x1
+0005 > flt SLOAD #3 #0x1
+0006 flt FPMATH 0002 sqrt
+0007 flt MUL 0002 0006
+0008 flt DIV K006 0007
+0009 flt FPMATH 0003 sqrt
+0010 flt MUL 0003 0009
+0011 flt DIV K006 0010
+snap 1 ins 0012 pc 1 top 8 depth 0 flags 0 count 0 mcofs 0 [ 4:0008 5:0011 ]
+0012 > nil GE 0004 K004
+0013 flt FPMATH 0004 sqrt
+0014 flt MUL 0004 0013
+0015 flt DIV K006 0014
+0016 flt FPMATH 0005 sqrt
+0017 flt MUL 0005 0016
+0018 flt DIV K006 0017
+snap 2 ins 0019 pc 2 top 8 depth 0 flags 0 count 0 mcofs 0 [ 4:0008 5:0011 6:0015 7:0018 ]
+"
+    );
+    let plain = load(&text);
+    let (out, pairs) = paired(&plain);
+    assert_eq!(pairs, 4);
+    let packed: Vec<_> = out
+        .inst_refs()
+        .map(|r| out.op(r))
+        .filter(|op| matches!(op, IrOp::FSQRT2 | IrOp::FDIV2))
+        .collect();
+    assert_eq!(
+        packed,
+        [IrOp::FSQRT2, IrOp::FDIV2, IrOp::FSQRT2, IrOp::FDIV2]
+    );
+    assert_eq!(guards(&out), guards(&plain));
+    for a in SPECIAL {
+        for c in SPECIAL {
+            let slots = [a, f64::INFINITY, c, -0.0];
+            assert_eq!(run(&out, &slots), run(&plain, &slots), "{slots:?}");
+        }
+    }
+}
+
+#[test]
 fn the_verifier_holds_a_high_result_to_its_pair() {
     // An `FHI` reads the register its pair has just written: anything between them, or
     // anything else as its operand, is refused.

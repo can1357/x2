@@ -158,6 +158,18 @@ fn javascript_zero_products_keep_their_sign() {
     );
 }
 
+/// Predicating immediate products must not turn JS multiplication into integer multiplication
+/// modulo 2^32, erase negative zero, or skip effects on an early bounds/overflow exit.
+#[test]
+fn counted_products_match_binary64_before_truncation() {
+    let path = data!("jit_shape_counted_product.js");
+    let (expected, _) = run(TIERS[0], path);
+    assert_eq!(expected.lines().count(), 14);
+    for flags in &TIERS[1..] {
+        assert_eq!(run(flags, path).0, expected, "under {flags:?}");
+    }
+}
+
 /// A cache of a dict and a linked list, driven from one loop: function-entry and
 /// continuation traces of its methods exist by the time the loop's side traces are recorded.
 /// A stitch anchor inside an inlined method is recorded through, so no side trace is given

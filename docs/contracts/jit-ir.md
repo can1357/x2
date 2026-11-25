@@ -113,6 +113,12 @@ Rules:
   The reference interpreter applies the `from_f64` rule to every `flt` result,
   which is the identity on hardware results; the sign of a generated NaN is the host ISA's,
   as in the interpreter itself.
+  On arm64 an unassigned integer-to-double argument of an all-FP native call
+  may convert straight from its live GPR into the ABI argument register. A
+  pre-roll conversion is not recomputed in the body. Repeated out-of-range
+  native call targets can share a PC-relative address literal; nearer targets
+  still use `bl`.
+
 - **Heap kinds** hold the 47-bit address (16-byte aligned, below 2^47); `obj` says nothing
   about the type. Unboxing a heap kind is a tag compare plus `and` with `PAYLOAD_MASK`.
 - **val** is never guarded: values the trace only moves (stores, returns, call arguments,
@@ -1341,11 +1347,12 @@ computed by a *chain* of at most `MAX_CHAIN` (24) instructions that can move the
 flag whose own operands are available in the same way. The partner of `A` is the nearest
 later operation for which this holds, at most `MAX_SPAN` (640) instructions from the place.
 
-**Where.** The first pair of a kind in a part stands where its `A` stood, `B`'s chain moved
-in front of it. A later pair moves up behind the pair before it when `A`'s chain can move
-there too (*gathering*), else it stands at its own `A`. Gathered, the divider operations of a
-straight-line stretch reach the divider together, before the instructions that wait for their
-results fill the processor's scheduler (n-body: five `sqrtpd` in a row, then five `divpd`).
+**Where.** A pair stands where its `A` stood, `B`'s chain moved in front of it, or gathers
+behind the previous pair of its kind when `A`'s chain can move there too. A division pair
+that depends on packed square roots can instead follow their latest producer's `FHI`, never
+before the previous division pair. This lets completed roots and their inputs die before
+the next independent roots; unrelated loads, guards and calls do not move. Gathering keeps
+independent divider work early, before consumers of its results fill the processor's scheduler.
 
 **What stays.** Only the chains and the two operations move, and only upwards; every other
 instruction keeps its order. `IrBuf::reorder` renumbers: the operands, the snapshot entries
@@ -2671,3 +2678,19 @@ its bounds with the instructions above `invar`.
 Tests: `opt::narrow` (`a_counter_in_step_with_a_bounded_one_is_narrowed_in_the_body`,
 `narrowed_counters_agree_with_checked_ones`: differential through the reference interpreter,
 also at the int limit).
+
+### 11.6 Predicating counted products (`opt::narrow`)
+
+For a unit-stride immediate integer PHI with a strict invariant upper bound `n` at both
+entries, every guarded index is in `[first, n - 1]`. This also holds across unrolled copies
+when each increment's input has already passed the bound. For checked sums and differences,
+`narrow` can check the two extreme results in the pre-header; for a product it must check
+**all four** endpoint combinations unless they coincide. Only when these checks pass can the
+loop use plain shifted-immediate arithmetic. An unsigned 32-bit result supplies a static
+range, not permission to perform the preceding Number arithmetic modulo 2³². The zero/sign
+guard of a JS product is independent and remains in place. If the same index addresses an
+invariant array length, `first >= 0 && uint64(n) <= length` also covers its body `ABC`s.
+
+This versioning requires a checked product to eliminate and caps pre-header instructions.
+New guards restore the completed pre-roll's loop-header snapshot on failure; they neither
+replay its effects nor materialize values from iterations that did not execute.

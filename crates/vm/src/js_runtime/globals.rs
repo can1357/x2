@@ -656,41 +656,41 @@ fn inspect_properties(rt: &mut Rt, value: Value, prefix: &str, depth: usize) -> 
 /// [`unary`] (or `atan2`'s body) computes for number arguments, which is every argument
 /// compiled code passes as `F64`.
 macro_rules! math_sigs {
-    (@double $x:ident) => {
-        SigArg::F64
+    (@double $x:ident) => { SigArg::F64 };
+    ($($sig:ident = $func:ident($($x:ident),+);)+) => {
+        mod math_c {
+            // These libm functions accept every binary64 pattern; none takes
+            // a pointer or relies on caller-owned storage.
+            unsafe extern "C" {
+                $(pub(super) safe fn $func($($x: f64),+) -> f64;)+
+            }
+        }
+        $(static $sig: NativeSig = NativeSig {
+            entry: math_c::$func as *const (),
+            thread: false,
+            args: &[$(math_sigs!(@double $x)),+],
+            ret: SigRet::F64,
+            effects: SigEffects::PURE,
+        };)+
     };
-    ($($sig:ident = |$($x:ident),+| $body:expr;)+) => {$(
-        static $sig: NativeSig = {
-            extern "C" fn entry($($x: f64),+) -> f64 {
-                $body
-            }
-            NativeSig {
-                entry: entry as *const (),
-                thread: false,
-                args: &[$(math_sigs!(@double $x)),+],
-                ret: SigRet::F64,
-                effects: SigEffects::PURE,
-            }
-        };
-    )+};
 }
 
 math_sigs! {
-    CBRT = |x| x.cbrt();
-    TAN = |x| x.tan();
-    ASIN = |x| x.asin();
-    ACOS = |x| x.acos();
-    ATAN = |x| x.atan();
-    ATAN2 = |y, x| y.atan2(x);
-    SINH = |x| x.sinh();
-    COSH = |x| x.cosh();
-    TANH = |x| x.tanh();
-    EXP = |x| x.exp();
-    EXPM1 = |x| x.exp_m1();
-    LOG = |x| x.ln();
-    LOG2 = |x| x.log2();
-    LOG10 = |x| x.log10();
-    LOG1P = |x| x.ln_1p();
+    CBRT = cbrt(x);
+    TAN = tan(x);
+    ASIN = asin(x);
+    ACOS = acos(x);
+    ATAN = atan(x);
+    ATAN2 = atan2(y, x);
+    SINH = sinh(x);
+    COSH = cosh(x);
+    TANH = tanh(x);
+    EXP = exp(x);
+    EXPM1 = expm1(x);
+    LOG = log(x);
+    LOG2 = log2(x);
+    LOG10 = log10(x);
+    LOG1P = log1p(x);
 }
 
 pub(super) static MATH_FUNCTIONS: &[MethodDef] = &[
@@ -782,7 +782,7 @@ pub(super) fn math_sqrt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
     unary(rt, args, f64::sqrt)
 }
 fn math_cbrt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::cbrt)
+    unary(rt, args, |x| math_c::cbrt(x))
 }
 fn math_pow(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     super::ops_helpers::binop(rt, compiler::opflags::JS_OP_POW, arg(args, 0), arg(args, 1))
@@ -831,48 +831,48 @@ pub(super) fn math_cos(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value>
     unary(rt, args, f64::cos)
 }
 fn math_tan(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::tan)
+    unary(rt, args, |x| math_c::tan(x))
 }
 fn math_asin(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::asin)
+    unary(rt, args, |x| math_c::asin(x))
 }
 fn math_acos(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::acos)
+    unary(rt, args, |x| math_c::acos(x))
 }
 fn math_atan(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::atan)
+    unary(rt, args, |x| math_c::atan(x))
 }
 fn math_atan2(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let y = num_arg(rt, args, 0)?;
     let x = num_arg(rt, args, 1)?;
-    Ok(Value::from_f64(y.atan2(x)))
+    Ok(Value::from_f64(math_c::atan2(y, x)))
 }
 fn math_sinh(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::sinh)
+    unary(rt, args, |x| math_c::sinh(x))
 }
 fn math_cosh(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::cosh)
+    unary(rt, args, |x| math_c::cosh(x))
 }
 fn math_tanh(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::tanh)
+    unary(rt, args, |x| math_c::tanh(x))
 }
 fn math_exp(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::exp)
+    unary(rt, args, |x| math_c::exp(x))
 }
 fn math_expm1(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::exp_m1)
+    unary(rt, args, |x| math_c::expm1(x))
 }
 fn math_log(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::ln)
+    unary(rt, args, |x| math_c::log(x))
 }
 fn math_log2(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::log2)
+    unary(rt, args, |x| math_c::log2(x))
 }
 fn math_log10(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::log10)
+    unary(rt, args, |x| math_c::log10(x))
 }
 fn math_log1p(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    unary(rt, args, f64::ln_1p)
+    unary(rt, args, |x| math_c::log1p(x))
 }
 pub(super) fn math_clz32(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let x = js_to_uint32(rt, arg(args, 0))?;

@@ -501,6 +501,10 @@ impl IrBuf {
                 *member = remap(*member);
             }
         }
+        for bound in &mut self.counter_bounds {
+            bound.carried = remap(bound.carried);
+            bound.guard = remap(bound.guard);
+        }
         self.insts = insts;
         self.rebuild_chains();
         Ok(())

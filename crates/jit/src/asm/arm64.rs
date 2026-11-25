@@ -105,6 +105,8 @@ pub struct Arm64<'a> {
     images: Vec<image::Init>,
     /// Expensive FP constants in the literal pool after the exit stubs, sorted by IR ref.
     fp_literals: Vec<(IrRef, u64)>,
+    /// Out-of-BL-range helper addresses used repeatedly, with their literal addresses.
+    call_literals: Vec<(u64, u64)>,
     /// An encoding error of an infallible emission (a backend bug), reported at the end.
     error: Option<AsmError>,
 }
@@ -179,6 +181,7 @@ impl<'a> Arm64<'a> {
             cold_allocs: Vec::new(),
             images: Vec::new(),
             fp_literals: Vec::new(),
+            call_literals: Vec::new(),
             error: None,
         }
     }
@@ -216,6 +219,12 @@ impl<'a> Arm64<'a> {
             return self.e.bl(target).map_err(asm_error);
         }
         self.emit(enc::branch_reg(BranchReg::Blr, TMP2))?;
+        if let Ok(i) = self.call_literals.binary_search_by_key(&target, |&(addr, _)| addr) {
+            let literal = self.call_literals[i].1;
+            if target::bcond_reaches(self.e.addr().wrapping_sub(4), literal) {
+                return self.e.ldr_literal(enc::Literal::X, TMP2, literal).map_err(asm_error);
+            }
+        }
         self.imm(TMP2, target)
     }
 
@@ -393,7 +402,30 @@ impl Backend for Arm64<'_> {
             cx.be.fp_literals.push((k, cx.be.e.addr()));
         }
         cx.be.fp_literals.reverse();
-        if !cx.be.fp_literals.is_empty() && let Some(marks) = &mut cx.marks {
+        // One literal serves every occurrence in a strip-unrolled loop. Keep
+        // direct BL for nearby helpers; a rare distant call still builds its
+        // address without paying for both a literal and a load.
+        let mut far = Vec::new();
+        for r in cx.ir.inst_refs() {
+            let ins = cx.ir.ins(r);
+            if ins.op().is_call()
+                && let Some(info) = cx.input.calls.get(usize::from(ins.op2))
+                && !target::b_reaches(cx.be.e.addr(), info.addr as u64)
+            {
+                far.push(info.addr as u64);
+            }
+        }
+        far.sort_unstable();
+        for group in far.chunk_by(|a, b| a == b) {
+            let addr = group[0];
+            if group.len() < 2 || enc::imm_sequence(TMP2, addr).map_err(asm_error)?.len() < 3 {
+                continue;
+            }
+            cx.be.e.align(8);
+            cx.be.e.put_u64(addr);
+            cx.be.call_literals.push((addr, cx.be.e.addr()));
+        }
+        if !(cx.be.fp_literals.is_empty() && cx.be.call_literals.is_empty()) && let Some(marks) = &mut cx.marks {
             marks.handler_literal = Some(cx.be.e.pos());
         }
         let top = cx.be.e.pos();
@@ -608,6 +640,29 @@ impl Backend for Arm64<'_> {
 
     fn box_to(cx: &mut Asm<'_, Self>, dst: Reg, r: IrRef) -> Result<(), AsmError> {
         box_into(cx, gpr(dst), r)
+    }
+
+    fn remat_f64_arg(cx: &mut Asm<'_, Self>, dst: Reg, arg: IrRef) -> Result<bool, AsmError> {
+        let ins = cx.ir.ins(arg);
+        if ins.op() != IrOp::CONV || ins.t.is_phi() || ins.t.is_guard() || cx.used(arg)
+            || conv_dst(ins.op2).base() != IrType::FLT
+            // A pre-roll conversion is a value from the preceding iteration.
+            // Its source can be a PHI whose GPR holds a different integer now.
+            || (arg < cx.loopref && cx.curins > cx.loopref)
+        {
+            return Ok(false);
+        }
+        let scale = match conv_src(ins.op2).base() {
+            IrType::INT => 17,
+            IrType::I64 => 0,
+            _ => return Ok(false),
+        };
+        if !has_reg(cx.reg(ins.ref1())) { return Ok(false); }
+        // The integer already lives in a GPR; SCVTF takes it directly, without
+        // forcing a double to be kept (and spilled) through an intervening call.
+        let src = cx.alloc1(ins.ref1(), GPRS)?;
+        cx.be.emit(enc::int_to_fp(true, Width::X, fpr(dst), gpr(src), scale))?;
+        Ok(true)
     }
 
     fn f32_arg(cx: &mut Asm<'_, Self>, dst: Reg, src: Reg) {
