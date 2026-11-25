@@ -574,6 +574,20 @@ Computed loads and overwrites of an existing inline symbol pair guard the receiv
 the pair's extent and the live key's identity. The cache holds the position, never the
 symbol: different instances can reuse that position, and materializing an accessor retires it.
 
+A computed store that adds a new symbol pair to a plain JS class instance (`AddSymbol`)
+holds the symbol strongly and guards the class version, which pins the class's symbol mask
+(growing it invalidates the version first) and a descriptor-free MRO for that key; the
+receiver must still be inline with the recorded inline count and lack the key among its own
+pairs. The first instance of a class still grows the mask through the slow path.
+
+A computed load of an ordinary symbol on an exact plain dict (`DictSymbol`) holds the symbol
+strongly and probes the live receiver's own table (`js_runtime::plain_symbol_own`) instead of
+recording an entry position, so receivers of any shape share one way. The receiver must have
+no descriptor metadata, a projected literal layout, or a certified plain table (only symbol
+data flags, no `[[Prototype]]` override); the global object and any probe that would need
+Python equality decline. An own miss reads `undefined` only while `Object.prototype`'s keys
+guard still proves the key absent. The generic variant may certify a plain table on the way.
+
 ## 5. Modes and statistics
 
 `VmConfig { quicken: Quicken::{On, Off, DeoptStress}, deopt_seed: u64 (default 0x5eed),

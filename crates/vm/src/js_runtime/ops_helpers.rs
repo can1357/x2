@@ -2233,6 +2233,10 @@ pub fn get_elem(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
     // [`symbol_property`] tries first applies to an exact dict, which reads its own entries
     // and then its `[[Prototype]]` chain. `@@iterator` keeps its builtin-prototype slots.
     if Gc::<Dict>::exact(obj).is_some() && symbols::is_symbol_value(key) && !super::control::is_iterator_key(rt, key) {
+        // Certifies a raw-data table on the way, for the read caches' next visit.
+        if let Some(Some(value)) = symbols::plain_symbol_own(rt, obj, key, true) {
+            return Ok(value);
+        }
         return Ok(lookup_chain(rt, obj, obj, key, true)?.unwrap_or(Value::UNDEFINED));
     }
     if super::proxy::is_proxy(rt, obj) {

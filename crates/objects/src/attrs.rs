@@ -604,6 +604,14 @@ pub fn inline_symbol_properties(obj: Value) -> impl Iterator<Item = (Value, Valu
         .map(|(_, key, value)| (key, value))
 }
 
+/// The key slots of `obj`'s populated inline symbol pairs, in insertion order.
+pub fn inline_symbol_positions(obj: Value) -> impl Iterator<Item = u32> {
+    instance::inline_instance(obj)
+        .into_iter()
+        .flat_map(symbol_pairs)
+        .map(|(index, _, _)| index as u32)
+}
+
 /// Sets or deletes an ordinary own symbol property in the inline storage of a JS instance.
 /// `false` delegates to the normal dictionary path (which may materialise the instance).
 /// Only the JS runtime calls this and `key` must be an identity-hashed symbol.
@@ -654,6 +662,41 @@ pub fn try_store_inline_symbol(
     instance.append_slot(rt, index, key);
     instance.append_slot(rt, index + 1, value);
     Ok(true)
+}
+
+/// Where [`try_store_inline_symbol`] would append a new pair to the JS instance `obj`
+/// without growing its class's symbol mask: `(used, index)`, the instance's current inline
+/// count and the pair's key slot. `None` when `symbol` is already present, the class has
+/// no free pair position past `used`, or the pair would not fit. The class version pins
+/// the mask; [`append_inline_symbol`] rechecks the receiver.
+pub fn inline_symbol_append_slot(obj: Value, symbol: Value) -> Option<(u32, u32)> {
+    let instance = instance::inline_instance(obj)?;
+    let ty = instance.ty();
+    if ty.js_prototype.get().is_unbound() || symbol_pairs(instance).any(|(_, key, _)| key == symbol) {
+        return None;
+    }
+    let used = instance.used();
+    let available = ty.shared_symbol_slots.get().checked_shr(used as u32).unwrap_or(0);
+    if available == 0 {
+        return None;
+    }
+    let index = used + available.trailing_zeros() as usize;
+    (index + 1 < instance.limit()).then_some((used as u32, index as u32))
+}
+
+/// Appends the new pair `key`, `value` at `index` when `obj` is still an inline JS instance
+/// with exactly `used` inline values and no `key` pair, as [`inline_symbol_append_slot`]
+/// computed under the caller's class-version guard. `false` stores nothing.
+pub fn append_inline_symbol(rt: &Rt, obj: Value, used: u32, index: u32, key: Value, value: Value) -> bool {
+    let Some(instance) = instance::inline_instance(obj) else { return false };
+    let (used, index) = (used as usize, index as usize);
+    if instance.used() != used || index + 1 >= instance.limit() || symbol_pairs(instance).any(|(_, found, _)| found == key) {
+        return false;
+    }
+    // No allocation or callback between the two stores: a pair is always traced together.
+    instance.append_slot(rt, index, key);
+    instance.append_slot(rt, index + 1, value);
+    true
 }
 
 /// Moves `instance`'s inline values into a new dict, in key order, and makes the dict its

@@ -1657,8 +1657,10 @@ shared keys list starts empty and grows up to `K` names as instances assign attr
 `object.__new__` allocates with capacity `K`.
 
 JavaScript classes reserve two additional slots per declared instance field whose computed
-name is not statically known (a symbol needs both key and value), within a 64-slot total
-across the hierarchy. With no statically named fields the reservation is at least 20 slots.
+name is not statically known (a symbol needs both key and value), and per distinct
+module-level key of a computed `this[key] = …` write in an instance method (`this[kType]`,
+`this[ns.kState]`; at most four per class; a parameter or local key reserves nothing),
+within a 64-slot total across the hierarchy. With no statically named fields the reservation is at least 20 slots.
 Computed keys still take their actual insertion order; exhausting the slots materialises the
 dictionary.
 

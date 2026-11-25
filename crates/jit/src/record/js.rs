@@ -2336,27 +2336,51 @@ fn cached_property_read(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     Ok(true)
 }
 
+/// `R[A] = R[B][sym]` on an exact plain dict: one probe of the live receiver's table
+/// (`js_runtime::plain_symbol_own`), never a recorded entry position, so receivers of every
+/// shape share the trace. An own miss reads `undefined` when `Object.prototype` lacks the
+/// key, pinned by its keys version; otherwise the helper declines a miss.
 fn plain_symbol_read(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+    let root = vm(rec).state(&js_runtime::JS_OBJECT_PROTO_KEY);
     let rt = access::runtime(rec);
     let key = rec.value(insn.c);
-    let Some(map) = Gc::<Dict>::exact(rec.value(insn.b)) else { return Ok(false) };
-    if !js_runtime::ordinary_symbol_key(rt, key) || !js_runtime::symbol_data_table(rt, map) {
+    let object = rec.value(insn.b);
+    if !js_runtime::ordinary_symbol_key(rt, key) {
         return Ok(false);
     }
-    let mut cursor = 0;
-    while let Some((candidate, _)) = dict::next_item(map, &mut cursor) {
-        if candidate == key {
-            let actual = access::value_ref(rec, insn.c)?;
-            super::calls::guard_identity(rec, actual, key)?;
-            let object = access::value_ref(rec, insn.b)?;
-            let index = rec.ki64((cursor - 1) as i64)?;
-            let value = helpers::call(rec, members::JS_SYMBOL_SLOT, &[object, actual, index])?;
-            rec.guard_accepted(value)?;
-            rec.set(insn.a, value);
-            return Ok(true);
-        }
+    let Some(own) = js_runtime::plain_symbol_own(rt, object, key, true) else { return Ok(false) };
+    let root = Gc::<Dict>::exact(root)
+        .filter(|&root| {
+            dict::lookup_fast(rt, root, key) == Some(None)
+                && (dict::metadata(root).is_none()
+                    || matches!(js_runtime::descriptor_table(rt, root, None), Some((_, None))))
+        });
+    if own.is_none() && root.is_none() {
+        return Ok(false);
     }
-    Ok(false)
+    let miss_ok = if let Some(root) = root {
+        let version = dict::keys_version(access::runtime_mut(rec), root);
+        if version == 0 {
+            false
+        } else {
+            let constant = rec.kobj(root.value(access::runtime(rec)))?;
+            access::guard_keys_version(rec, constant, Some(root), version)?;
+            true
+        }
+    } else {
+        false
+    };
+    if own.is_none() && !miss_ok {
+        return Ok(false);
+    }
+    let actual = access::value_ref(rec, insn.c)?;
+    super::calls::guard_identity(rec, actual, key)?;
+    let receiver = access::value_ref(rec, insn.b)?;
+    let miss = rec.ki64(i64::from(miss_ok))?;
+    let value = helpers::call(rec, members::JS_DICT_SYMBOL, &[receiver, actual, miss])?;
+    rec.guard_accepted(value)?;
+    rec.set(insn.a, value);
+    Ok(true)
 }
 
 /// `JS_GET_PROP`: `R[A] = R[B].name`.

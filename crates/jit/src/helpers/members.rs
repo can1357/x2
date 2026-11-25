@@ -26,8 +26,9 @@ super::js_helpers!(members;
     JS_OWN_DATA => ("js_own_data", own_data, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
     /// Live named-property PIC action. Untrained sites and accessor calls decline.
     JS_PROPERTY_IC => ("js_property_ic", property_ic, &[TH, ArgKind::Ptr, VL], IrType::VAL, Effects::LOAD),
-    /// Own data stored under a JS symbol in a certified ordinary data table.
-    JS_SYMBOL_SLOT => ("js_symbol_slot", symbol_slot, &[TH, VL, VL, ArgKind::I64], IrType::VAL, Effects::LOAD),
+    /// A JS symbol's own data on an exact plain dict, or `undefined` for an own miss when the
+    /// trace pinned `Object.prototype`'s absence of the key (nonzero third argument).
+    JS_DICT_SYMBOL => ("js_dict_symbol", dict_symbol, &[TH, VL, VL, ArgKind::I64], IrType::VAL, Effects::LOAD),
     /// Reads a native receiver's own data entry at its trained index and proof
     /// (`vm::jit_api::js_cache::native_data_bits`), or `MISSING`.
     JS_NATIVE_DATA => ("js_native_data", native_data, &[TH, VL, ArgKind::I64, VL], IrType::VAL, Effects::LOAD),
@@ -134,18 +135,14 @@ unsafe extern "C" fn property_ic(th: *mut Thread, site: *const vm::code::AttrCac
     vm::jit_api::js_cache::get_prop_hit(rt, site, object).unwrap_or(Value::MISSING).to_bits()
 }
 
-unsafe extern "C" fn symbol_slot(th: *mut Thread, object: Value, key: Value, index: usize) -> u64 {
-    let Some(map) = Gc::<objects::dict::Dict>::exact(object) else { return Value::MISSING.to_bits() };
-    // A projected layout contains only data symbols after the string prefix;
-    // the ordinary-table certificate likewise excludes accessors and foreign keys.
+unsafe extern "C" fn dict_symbol(th: *mut Thread, object: Value, key: Value, miss_ok: i64) -> u64 {
     // SAFETY: the trace owns the live thread throughout this callback-free probe.
-    if !js_runtime::symbol_data_table(unsafe { runtime(th) }, map) {
-        return Value::MISSING.to_bits();
+    match js_runtime::plain_symbol_own(unsafe { runtime(th) }, object, key, true) {
+        Some(Some(value)) => value,
+        Some(None) if miss_ok != 0 => Value::UNDEFINED,
+        _ => Value::MISSING,
     }
-    let mut pos = index;
-    objects::dict::next_item(map, &mut pos).filter(|(k, v)| *k == key && pos == index + 1
-        && !objects::runtime::is_lazy_import(*v))
-        .map_or(Value::MISSING, |(_, v)| v).to_bits()
+    .to_bits()
 }
 
 unsafe extern "C" fn native_data(th: *mut Thread, storage: Value, bits: i64, name: Value) -> u64 {

@@ -886,7 +886,7 @@ fn guard_inline(rec: &mut Recorder, aux: IrRef, instance: Gc<Instance>, index: u
 pub(super) fn js_symbol(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     let object = rec.value(insn.b);
     let Some((version, index)) = vm::js_runtime::inline_symbol_slot(runtime(rec), object, rec.value(insn.c)) else {
-        return Ok(false);
+        return if insn.op == Op::JS_SET_ELEM { js_symbol_add(rec, insn) } else { Ok(false) };
     };
     let Some(receiver) = heap_ref(rec, insn.b)? else { return Ok(false) };
     guard_shape(rec, receiver, object, version)?;
@@ -906,6 +906,50 @@ pub(super) fn js_symbol(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
         rec.emit(IrOp::ISTORE, IrType::NIL, slot.0, value.0)?;
         rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
     }
+    Ok(true)
+}
+
+/// A new symbol pair on a JS class instance (`this[kType] = t` in a constructor), as
+/// `vm::js_runtime::inline_symbol_add` proves it: the class version pins the symbol mask
+/// and the descriptor-free MRO, the exact header word pins the receiver's inline count and
+/// capacity, and each existing pair's key slot must hold another symbol.
+fn js_symbol_add(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+    let object = rec.value(insn.b);
+    let key = rec.value(insn.c);
+    let Some((version, used, index)) = vm::js_runtime::inline_symbol_add(runtime(rec), object, key) else {
+        return Ok(false);
+    };
+    // Only a gap-free append: the slots before `index` are all initialized.
+    if used != index || runtime(rec).is_lazy_import(rec.value(insn.a)) {
+        return Ok(false);
+    }
+    let instance = Gc::<Instance>::downcast(object).expect("an inline symbol pair belongs to an instance");
+    let Some(receiver) = heap_ref(rec, insn.b)? else { return Ok(false) };
+    let operand = value_ref(rec, insn.c)?;
+    let value = value_ref(rec, insn.a)?;
+    // The plan holds for this ordinary symbol only, not for a string or `@@iterator`.
+    let constant = super::calls::guard_identity(rec, operand, key)?;
+    guard_shape(rec, receiver, object, version)?;
+    let observed_aux = instance.header().aux();
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
+    let exact = k32(rec, observed_aux)?;
+    rec.guard(IrOp::EQ, aux, exact)?;
+    let expected = rec.boxed(constant)?;
+    for position in objects::attrs::inline_symbol_positions(object) {
+        let at = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, position as u16)?;
+        let other = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+        rec.guard(IrOp::NE, other, expected)?;
+    }
+    let lit = u16::try_from(index).map_err(|_| Abort("inline index out of range"))?;
+    let key_slot = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, lit)?;
+    let value_slot = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, lit + 1)?;
+    // The pair first, then the count that makes the collector trace it.
+    rec.emit(IrOp::ISTORE, IrType::NIL, key_slot.0, expected.0)?;
+    rec.emit(IrOp::ISTORE, IrType::NIL, value_slot.0, value.0)?;
+    let next = k32(rec, instance::aux_with_used(observed_aux, index + 2))?;
+    let field = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::HdrAux as u16)?;
+    rec.emit(IrOp::FSTORE, IrType::NIL, field.0, next.0)?;
+    rec.emit(IrOp::OBAR, IrType::NIL, receiver.0, 0)?;
     Ok(true)
 }
 

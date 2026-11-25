@@ -66,6 +66,8 @@ pub type BindingId = usize;
 
 /// The module scope's [`FuncId`].
 pub const MODULE: FuncId = 0;
+/// Computed `this[key] = …` writes counted per class (see `computed_attributes`).
+pub const MAX_COMPUTED_THIS_KEYS: usize = 4;
 
 /// `super` reference targeting an enclosing class or object method.
 pub(crate) const LAZY_USES_SUPER: u8 = 1 << 0;
@@ -412,6 +414,11 @@ pub struct ScopeTable<'p> {
     pub constant_reads: SpanMap,
     /// Statically named instance attributes, keyed by the class body function.
     pub static_attributes: FastMap<FuncId, Vec<PyString>>,
+    /// Distinct module-level keys of computed `this[key] = …` writes (a brand or tag
+    /// symbol such as `this[kType]`), keyed by the class body function. Each reserves an
+    /// inline key/value pair, as a computed class field does; at most
+    /// [`MAX_COMPUTED_THIS_KEYS`] per class.
+    pub computed_attributes: FastMap<FuncId, Vec<Box<str>>>,
     /// The captured `let`/`const` head bindings of each `for (;;)` loop that needs a fresh
     /// cell per iteration, by the statement's `span.start`.
     pub per_iter: FastMap<u32, Vec<BindingId>>,
@@ -2455,22 +2462,47 @@ impl<'p> Analyzer<'p> {
 
     /// Record a write to an instance's `this`, not a static method's or nested function's.
     fn instance_attribute(&mut self, name: PyString) {
-        let mut owner = self.func;
-        while self.t.funcs[owner].kind.is_transparent() {
-            let Some(parent) = self.t.funcs[owner].parent else { return };
-            owner = parent;
-        }
-        let scope = &self.t.funcs[owner];
-        if !matches!(
-            scope.kind,
-            FuncKind::Constructor | FuncKind::Method | FuncKind::Getter | FuncKind::Setter
-        ) {
-            return;
-        }
-        let class = scope.parent.expect("instance function has a class body");
+        let Some(class) = self.instance_class() else { return };
         let attributes = self.t.static_attributes.entry(class).or_default();
         if !attributes.contains(&name) {
             attributes.push(name);
+        }
+    }
+
+    /// The class body of the instance function this code writes `this` in, not a static
+    /// method's or nested function's.
+    fn instance_class(&self) -> Option<FuncId> {
+        let mut owner = self.func;
+        while self.t.funcs[owner].kind.is_transparent() {
+            owner = self.t.funcs[owner].parent?;
+        }
+        let scope = &self.t.funcs[owner];
+        matches!(
+            scope.kind,
+            FuncKind::Constructor | FuncKind::Method | FuncKind::Getter | FuncKind::Setter
+        )
+        .then(|| scope.parent.expect("instance function has a class body"))
+    }
+
+    /// Notes `this[key] = …` with a key that is a module-level binding or a member of one
+    /// (`kType`, `symbols.kState`): almost always a symbol, unlike a parameter or local.
+    fn computed_instance_attribute(&mut self, key: &Expr) {
+        let (base, spelling) = match key {
+            Expr::Ident(name, _) => (*name, Cow::Borrowed(*name)),
+            Expr::Member { object, prop: MemberProp::Ident(member), optional: false, .. }
+                if let Expr::Ident(name, _) = &**object =>
+            {
+                (*name, Cow::Owned(format!("{name}.{member}")))
+            }
+            _ => return,
+        };
+        if self.lookup(base).is_some_and(|binding| self.t.bindings[binding].owner != MODULE) {
+            return;
+        }
+        let Some(class) = self.instance_class() else { return };
+        let keys = self.t.computed_attributes.entry(class).or_default();
+        if keys.len() < MAX_COMPUTED_THIS_KEYS && !keys.iter().any(|known| **known == *spelling) {
+            keys.push(spelling.into());
         }
     }
 
@@ -2481,7 +2513,13 @@ impl<'p> Analyzer<'p> {
             let name = match prop {
                 MemberProp::Ident(name) => Some(attribute_name(name)),
                 MemberProp::Private(_) => None,
-                MemberProp::Computed(key) => literal_attribute_name(key),
+                MemberProp::Computed(key) => {
+                    let name = literal_attribute_name(key);
+                    if name.is_none() {
+                        self.computed_instance_attribute(key);
+                    }
+                    name
+                }
             };
             if let Some(name) = name {
                 self.instance_attribute(name);

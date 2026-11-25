@@ -207,7 +207,7 @@ pub fn native_expando_own_key(rt: &Rt, object: Value, key: Value) -> bool {
 
 pub use objects::dict::learn_plain_table;
 pub use lazy_globals::own_data;
-pub use symbols::inline_symbol_slot;
+pub use symbols::{inline_symbol_add, inline_symbol_slot, plain_symbol_own};
 
 /// Whether an exact JS dictionary's symbol entries can be read as raw data: a
 /// projected string/symbol layout or a materialized table certified by the VM.

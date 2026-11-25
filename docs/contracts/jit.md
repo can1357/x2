@@ -622,9 +622,14 @@ now; a loop that runs past 4056 passes during an import is traced.
   A root-frame side starting at a `JS_GET_PROP_CACHED` whose live PIC hits, and any
   `JS_GET_PROP_CACHED` no specialized lowering accepts, call the site's PIC data/absence
   action (`js_property_ic`) without caching its result; an untrained site, getter or proxy
-  exits. A `JS_GET_ELEM` with a non-`@@iterator` symbol key on an exact dict with a
-  certified data table reads the recorded entry index (`js_symbol_slot`), exiting when the
-  entry moved or the table lost its certificate.
+  exits. A `JS_GET_ELEM` with a non-`@@iterator` symbol key (identity-guarded) on an exact dict
+  whose symbol entries read as raw data probes the live receiver's own table
+  (`js_dict_symbol`), so differently shaped receivers share the trace; an own miss reads
+  `undefined` when the recording also pinned the key's absence from `Object.prototype`
+  by its keys version, and otherwise (or on a declined receiver) the helper exits.
+  A `JS_SET_ELEM` adding a symbol pair to a plain JS class instance guards the symbol's
+  identity, the class version, the exact header word (inline count and capacity) and each
+  existing pair's key, then stores key, value and the new count without a gap.
   A method hit still guards the callee and its receiver convention. At a saturated
   `RETURN`, the interpreter returns normally instead of arming more callers. Exits inside
   inlined generator bodies keep their separate consumer-start policy above. Entry traces: once

@@ -343,6 +343,31 @@ fn own_dict(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {
         .or_else(|| attrs::existing_dict(rt, obj))
 }
 
+/// The own data value of the ordinary symbol `key` on the exact plain dict `object`, with no
+/// callback or allocation: `Some(Some(value))` for an own entry, `Some(None)` for an own miss
+/// of a receiver whose `[[Prototype]]` is the default `Object.prototype` (the caller proves
+/// that prototype's absence), `None` when the general path must decide. The receiver's
+/// symbol entries must read as raw data: no metadata at all, a projected literal, or a
+/// certified plain table (only symbol data flags; [`dict::learn_plain_table`], which `learn`
+/// allows on a cold path). The global object keeps its virtual globals.
+pub fn plain_symbol_own(rt: &Rt, object: Value, key: Value, learn: bool) -> Option<Option<Value>> {
+    let map = Gc::<Dict>::exact(object)?;
+    if dict::metadata(map).is_some()
+        && !(map.shape.strings() != 0 && map.shape.get() == 0)
+        && !map.shape.plain_table()
+        && !(learn && dict::learn_plain_table(rt, map))
+    {
+        return None;
+    }
+    if object == state_rt(rt, &super::JS_BUILTINS_KEY) {
+        return None;
+    }
+    match dict::lookup_fast(rt, map, key)? {
+        Some(value) if objects::runtime::is_lazy_import(value) => None,
+        found => Some(found),
+    }
+}
+
 /// The nonzero receiver version and inline key position for a plain JS symbol
 /// read or overwrite. Iterator exotics and descriptor-bearing instances keep their hooks.
 pub fn inline_symbol_slot(rt: &Rt, obj: Value, key: Value) -> Option<(u32, u32)> {
@@ -351,6 +376,27 @@ pub fn inline_symbol_slot(rt: &Rt, obj: Value, key: Value) -> Option<(u32, u32)>
     (version != 0 && super::class_prototype::ordinary_instance(rt, obj)
         && super::iterators::instance_proto(rt, obj).is_none()
         && super::ops_helpers::uses_python_methods(rt, obj)).then_some((version, index))
+}
+
+/// The nonzero class version and inline `(used, index)` at which `obj[key] = value` adds a
+/// new symbol pair to a plain JS class instance, as [`set`] would: an ordinary symbol, the
+/// receiver's hooks as for [`inline_symbol_slot`], and no class namespace on its MRO holding
+/// `key` (a descriptor there decides the store). The version pins all of these but the
+/// receiver's own pairs, which [`attrs::append_inline_symbol`] rechecks.
+pub fn inline_symbol_add(rt: &Rt, obj: Value, key: Value) -> Option<(u32, u32, u32)> {
+    if !is_symbol_value(key) || super::control::is_iterator_key(rt, key) {
+        return None;
+    }
+    let (used, index) = attrs::inline_symbol_append_slot(obj, key)?;
+    let ty = rt.type_of(obj);
+    let version = ty.version.get();
+    let plain = version != 0
+        && super::class_prototype::ordinary_instance(rt, obj)
+        && super::iterators::instance_proto(rt, obj).is_none()
+        && super::ops_helpers::uses_python_methods(rt, obj)
+        && !super::native_expando_receiver(rt, obj)
+        && mro::mro_types(ty).all(|base| dict::lookup_fast(rt, type_namespace(base), key) == Some(None));
+    plain.then_some((version, used, index))
 }
 
 fn inline_own(obj: Value, key: Value) -> Option<Value> {

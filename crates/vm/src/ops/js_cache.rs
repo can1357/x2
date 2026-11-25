@@ -141,6 +141,15 @@ pub(super) enum Plan {
     // A private symbol miss on an exact Map/Set. The symbol is strong; the
     // receiver is never retained. A zero own version means no attached storage.
     NativeSymbolMiss { version: u32, own: u32, root: DictGuard, key: Value },
+    // An ordinary symbol on any exact plain dict whose symbol entries read as raw data
+    // (`js_runtime::plain_symbol_own`): a probe of the receiver's own table, never a
+    // recorded position, so differently shaped receivers share it. `root` pins the key's
+    // absence from `Object.prototype` for an own miss. The symbol is strong.
+    DictSymbol { key: Value, root: DictGuard },
+    // A new symbol pair on a plain JS class instance (`this[kType] = t`): the class
+    // version pins its symbol mask and descriptor-free MRO; the receiver must still have
+    // `used` inline values and lack the key. The symbol is strong.
+    AddSymbol { version: u32, used: u32, index: u32, key: Value },
     ClassStatic { version: u32, member: js_runtime::ClassStatic },
     ClassPrototype { version: u32, prototype: Value },
     NativeGetter { address: usize, version: u32, descriptor: Value },
@@ -259,7 +268,7 @@ impl JsCache {
             if let Plan::AddDict { template, .. } = *plan {
                 tracer.value(template);
             }
-            if let Plan::NativeSymbolMiss { key, .. } = *plan {
+            if let Plan::NativeSymbolMiss { key, .. } | Plan::DictSymbol { key, .. } | Plan::AddSymbol { key, .. } = *plan {
                 tracer.value(key);
             }
             // Wrappers and native getters are weak: a matching live type version pins them.
@@ -318,7 +327,11 @@ pub(super) unsafe fn install(
             cache.len = 0;
         } else {
             cache.insert(plan);
-            if matches!(plan, Plan::Prototype { .. } | Plan::AddDict { .. } | Plan::NativeSymbolMiss { .. } | Plan::IteratorNext { .. }) {
+            if matches!(
+                plan,
+                Plan::Prototype { .. } | Plan::AddDict { .. } | Plan::NativeSymbolMiss { .. }
+                    | Plan::DictSymbol { .. } | Plan::AddSymbol { .. } | Plan::IteratorNext { .. }
+            ) {
                 rt.barrier(owner);
             }
         }
@@ -374,6 +387,16 @@ fn native_symbol_miss(rt: &mut Rt, object: Value, key: Value, own: u32) -> Optio
     let root = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
     if symbol_entry(rt, root, key)?.is_some() { return None; }
     Some(Plan::NativeSymbolMiss { version, own, root: absent_guard(rt, root)?, key })
+}
+
+/// A [`Plan::DictSymbol`] read: `key` is an ordinary symbol, the receiver's symbol entries
+/// read as raw data, and `Object.prototype` lacks the key.
+fn dict_symbol(rt: &mut Rt, object: Value, key: Value) -> Option<Plan> {
+    if !js_runtime::ordinary_symbol_key(rt, key) { return None; }
+    js_runtime::plain_symbol_own(rt, object, key, true)?;
+    let root = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+    if symbol_entry(rt, root, key)?.is_some() { return None; }
+    Some(Plan::DictSymbol { key, root: absent_guard(rt, root)? })
 }
 
 fn native_entry(
@@ -778,6 +801,9 @@ pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value, read: bool) -> 
         return Some(Plan::StringIndex);
     }
     if let Some(map) = Gc::<Dict>::downcast(object) {
+        if read && !key.is_str() && let Some(plan) = dict_symbol(rt, object, key) {
+            return Some(plan);
+        }
         if read && object.is_dict() && key.is_str() && map.shape.strings() == 0 {
             dict::learn_plain_table(rt, map);
         }
@@ -787,7 +813,11 @@ pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value, read: bool) -> 
         let map = js_runtime::native_expando_storage(rt, object);
         return native_entry(rt, object, key, map, false, read);
     }
-    js_runtime::inline_symbol_slot(rt, object, key).map(|(version, index)| Plan::Symbol { version, index })
+    if let Some((version, index)) = js_runtime::inline_symbol_slot(rt, object, key) {
+        return Some(Plan::Symbol { version, index });
+    }
+    if read { return None; }
+    js_runtime::inline_symbol_add(rt, object, key).map(|(version, used, index)| Plan::AddSymbol { version, used, index, key })
 }
 
 #[inline(always)]
@@ -1776,6 +1806,13 @@ fn elem_ways(rt: &Rt, site: &ItemCache, object: Value, key: Value, leaf: bool) -
         Plan::Symbol { version, index } if symbol_matches(object, key, version, index) => {
             instance::inline_value(object, index + 1)
         }
+        Plan::DictSymbol { key: expected, root } if key == expected => {
+            match js_runtime::plain_symbol_own(rt, object, key, !leaf)? {
+                Some(value) => Some(value),
+                None => root.matches(Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?)
+                    .then_some(Value::UNDEFINED),
+            }
+        }
         Plan::Dict { guard, index, proto_type } => dict_elem(guard, index, proto_type, object, key, leaf),
         _ => None,
     })
@@ -1867,6 +1904,14 @@ fn set_elem_ways(rt: &Rt, site: &ItemCache, object: Value, key: Value, value: Va
                 return false;
             }
             instance::set_inline_value(rt, object, index + 1, value)
+        }
+        Plan::AddSymbol { version, used, index, key: expected } if key == expected
+            && Gc::<Instance>::downcast(object).is_some_and(|o| o.ty().version.get() == version) =>
+        {
+            if leaf && objects::object_of(object).is_some_and(|owner| watched_store(owner, value)) {
+                return false;
+            }
+            attrs::append_inline_symbol(rt, object, used, index, key, value)
         }
         Plan::Dict { guard, index, proto_type } => dict_plan(object, guard, proto_type).is_some_and(|map| {
             // SAFETY: the plan guard pins the live entry on this mutable dict.

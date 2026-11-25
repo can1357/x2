@@ -146,6 +146,9 @@ impl<'a> Cx<'a> {
     pub(crate) fn class_body(&mut self, class: ClassRef<'a>) {
         let t = self.t;
         let info = &t.classes[&class.span.start];
+        // Computed fields and computed `this[key] = …` writes each size one inline pair.
+        let computed_fields = usize::from(info.computed_fields)
+            + t.computed_attributes.get(&info.body).map_or(0, Vec::len);
 
         // type_new deduplicates these names across the bases. Computed fields carry a
         // separate size hint: evaluating their keys here could run user code.
@@ -168,7 +171,7 @@ impl<'a> Cx<'a> {
             matches!(member, ClassMember::Method { is_static: true, key, .. } if !matches!(key, PropKey::Private(_)))
         });
         let statics = has_statics.then(|| {
-            let statics = self.regs().reserve(if info.computed_fields == 0 { 1 } else { 2 });
+            let statics = self.regs().reserve(if computed_fields == 0 { 1 } else { 2 });
             self.e().abc(Op::BUILD_DICT, statics, statics, Count(0));
             statics
         });
@@ -273,7 +276,7 @@ impl<'a> Cx<'a> {
         self.free_reg(init);
         // A body returns its statics, its computed-field count, or both. The common
         // cases need no wrapper and no JS-visible property holds VM metadata.
-        let computed = i64::from(info.computed_fields);
+        let computed = computed_fields as i64;
         if let Some(statics) = statics {
             if computed != 0 {
                 self.load_int(statics.offset(1), computed);
