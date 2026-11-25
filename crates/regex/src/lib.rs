@@ -348,6 +348,27 @@ impl CompiledRegex {
         }
         let mut captures = Vec::new();
         let mut pos = 0;
+        if let Some(filter) = filter
+            && let Some(dispatch) = &self.analysis.dispatch
+        {
+            // Settle the candidates here; only those the arms cannot decide need the matcher.
+            while let Some((at, _)) = filter.find(bytes, pos, end) {
+                match dispatch.resolve(bytes, at, end) {
+                    analysis::Resolved::Match(width) => {
+                        visit(at, at + width);
+                        pos = at + width;
+                    }
+                    analysis::Resolved::Miss => pos = at + 1,
+                    analysis::Resolved::Engine => {
+                        let Some(m) = self.exec_classified(input, at, end, opts, false, captures) else { break };
+                        visit(m.start, m.end);
+                        pos = m.end + usize::from(m.start == m.end);
+                        captures = m.captures;
+                    }
+                }
+            }
+            return;
+        }
         while pos <= end {
             let Some(m) = self.exec_classified(input, pos, end, opts, true, captures) else { break };
             visit(m.start, m.end);
@@ -524,17 +545,25 @@ impl CompiledRegex {
         {
             return None;
         }
-        #[cfg(target_family = "wasm")]
-        drop(captures); // The portable interpreter owns its register file.
         let mut from = start;
         if prefilter && !opts.anchored && !opts.fullmatch && !opts.must_advance {
             match input {
                 Input::Latin1(bytes) => {
                     if let Some(pf) = &self.analysis.prefilter {
-                        let (candidate, exact) = pf.find(bytes, from, end)?;
-                        from = candidate;
-                        if let Some(width) = exact {
-                            return Some(exact_match(from, width));
+                        loop {
+                            let (candidate, exact) = pf.find(bytes, from, end)?;
+                            from = candidate;
+                            if let Some(width) = exact {
+                                return Some(exact_match_into(captures, from, width));
+                            }
+                            let Some(dispatch) = &self.analysis.dispatch else { break };
+                            match dispatch.resolve(bytes, from, end) {
+                                analysis::Resolved::Match(width) => {
+                                    return Some(exact_match_into(captures, from, width));
+                                }
+                                analysis::Resolved::Miss => from += 1,
+                                analysis::Resolved::Engine => break,
+                            }
                         }
                     }
                 }
@@ -552,6 +581,8 @@ impl CompiledRegex {
                 _ => {}
             }
         }
+        #[cfg(target_family = "wasm")]
+        drop(captures); // The portable interpreter owns its register file.
         #[cfg(not(target_family = "wasm"))]
         let mut opts = opts;
         #[cfg(not(target_family = "wasm"))]
@@ -644,6 +675,14 @@ impl CompiledRegex {
         });
         (status, matched, resume_pos)
     }
+}
+
+/// [`exact_match`] in a capture-free pattern's reusable register vector.
+fn exact_match_into(mut captures: Vec<usize>, start: usize, width: usize) -> MatchResult {
+    captures.clear();
+    captures.push(start);
+    captures.push(start + width);
+    MatchResult { start, end: start + width, captures, lastindex: None }
 }
 
 fn exact_match(start: usize, width: usize) -> MatchResult {

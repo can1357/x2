@@ -155,6 +155,17 @@ impl Program {
         }
     }
 
+    /// Whether a match starts at or after `start`, for a boolean `test`: a regular pattern
+    /// needs neither capture slots nor the leftmost match's end.
+    pub(super) fn is_match(&self, input: Input<'_>, start: usize) -> bool {
+        if let Engine::Regular(compiled) = &self.engine
+            && !matches!(input, Input::Utf16(_))
+        {
+            return compiled.is_match_in(input, start, input.len(), MatchOptions::default());
+        }
+        exec(self, input, start, false).is_some()
+    }
+
     pub(super) fn stream(&self, anchored: bool) -> Option<RegexStream> {
         match &self.engine {
             Engine::Regular(compiled) => compiled.stream(anchored),

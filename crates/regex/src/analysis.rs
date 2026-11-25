@@ -35,6 +35,111 @@ pub struct Analysis {
     pub required_literal: Option<RequiredLiteral>,
     /// Byte-only solver for a capture-free run between single-byte delimiters.
     pub(crate) delimited: Option<Delimited>,
+    /// Resolves an inexact prefilter candidate of a capture-free top-level alternation.
+    pub(crate) dispatch: Option<ArmDispatch>,
+}
+
+/// How [`ArmDispatch::resolve`] settled a candidate start.
+pub(crate) enum Resolved {
+    /// The whole match starts at the candidate and has this many bytes.
+    Match(usize),
+    /// No match starts at the candidate.
+    Miss,
+    /// Only the full engine can decide.
+    Engine,
+}
+
+/// First-byte dispatch for a capture-free top-level alternation on byte subjects.
+///
+/// Leftmost-first matching tries the arms in pattern order, and an arm whose first
+/// byte class excludes the candidate's byte fails there at once. When every arm that
+/// admits that byte is a fixed run of byte classes (as `\n` in `>.*\n|\n`), testing
+/// those runs in order decides the match without the engine. A byte that some arm
+/// with another shape (a repetition, an assertion, a nullable arm) may begin, at or
+/// before the first fixed arm admitting it, goes to the engine.
+#[derive(Clone, Debug)]
+pub(crate) struct ArmDispatch {
+    /// For each first byte, the index of its chain in `chains`, or [`Self::ENGINE`].
+    chain_of: Box<[u16; 256]>,
+    /// Arms to try in pattern order. An empty chain proves that no match starts there.
+    chains: Vec<Box<[u16]>>,
+    /// Byte classes of each fixed arm, by arm index; empty for the other arms.
+    arms: Vec<Box<[[u64; 4]]>>,
+}
+
+impl ArmDispatch {
+    const ENGINE: u16 = u16::MAX;
+    /// Longest fixed arm considered; longer arms go to the engine.
+    const MAX_ARM: usize = 64;
+
+    fn from_expr(root: &Expr) -> Option<Self> {
+        let mut unwrapped = root;
+        while let Expr::Capture { body, .. } | Expr::Atomic(body) = unwrapped {
+            unwrapped = body;
+        }
+        let Expr::Alt(alternatives) = unwrapped else { return None };
+        if alternatives.len() >= usize::from(Self::ENGINE) {
+            return None;
+        }
+        // Arms to try for each first byte; `None` once the engine must decide it.
+        let mut tries: Vec<Option<Vec<u16>>> = vec![Some(Vec::new()); 256];
+        let mut arms = Vec::with_capacity(alternatives.len());
+        for (index, arm) in (0u16..).zip(alternatives) {
+            let (masks, complete) = arm_prefix_masks(arm, Self::MAX_ARM);
+            let complete = complete && !masks.is_empty() && masks.len() < Self::MAX_ARM;
+            for (byte, slot) in tries.iter_mut().enumerate() {
+                let Some(list) = slot else { continue };
+                match masks.first() {
+                    // Nullable, or its first byte is unknown: it may begin anywhere.
+                    None => *slot = None,
+                    Some(first) if mask_has(first, byte) => {
+                        if complete { list.push(index) } else { *slot = None }
+                    }
+                    Some(_) => {}
+                }
+            }
+            arms.push(if complete { masks.into_boxed_slice() } else { Box::default() });
+        }
+        let mut chain_of = Box::new([Self::ENGINE; 256]);
+        let mut chains: Vec<Box<[u16]>> = Vec::new();
+        for (byte, list) in tries.into_iter().enumerate() {
+            let Some(list) = list else { continue };
+            let index = chains.iter().position(|chain| **chain == *list).unwrap_or_else(|| {
+                chains.push(list.into_boxed_slice());
+                chains.len() - 1
+            });
+            chain_of[byte] = u16::try_from(index).ok()?;
+        }
+        // Without a decided byte the engine handles every candidate anyway.
+        chains.iter().any(|chain| !chain.is_empty()).then_some(Self { chain_of, chains, arms })
+    }
+
+    /// Settles a candidate start `at < end` of an unanchored search in `bytes[..end]`.
+    #[inline]
+    pub(crate) fn resolve(&self, bytes: &[u8], at: usize, end: usize) -> Resolved {
+        let chain = self.chain_of[usize::from(bytes[at])];
+        let Some(chain) = self.chains.get(usize::from(chain)) else { return Resolved::Engine };
+        let rest = &bytes[at..end];
+        'arms: for &arm in chain {
+            let masks = &self.arms[usize::from(arm)];
+            if masks.len() > rest.len() {
+                continue;
+            }
+            // Every arm of the chain admits the first byte.
+            for (offset, mask) in masks.iter().enumerate().skip(1) {
+                if !mask_has(mask, usize::from(rest[offset])) {
+                    continue 'arms;
+                }
+            }
+            return Resolved::Match(masks.len());
+        }
+        Resolved::Miss
+    }
+}
+
+#[inline]
+const fn mask_has(mask: &[u64; 4], byte: usize) -> bool {
+    mask[byte >> 6] & (1 << (byte & 63)) != 0
 }
 
 /// `open B... B{min,} close` where, on a byte subject, B matches every
@@ -66,10 +171,10 @@ impl Delimited {
         while at < bytes.len() {
             if bytes[at] != self.open {
                 if sticky { break; }
-                let Some(next) = memchr::memchr(self.open, &bytes[at + 1..]) else { break };
+                let Some(next) = find_near(self.open, &bytes[at + 1..]) else { break };
                 at += next + 1;
             }
-            let Some(len) = memchr::memchr(self.close, &bytes[at + 1..]) else { break };
+            let Some(len) = find_near(self.close, &bytes[at + 1..]) else { break };
             let end = at + 1 + len;
             if len >= self.min {
                 visit(at, end + 1);
@@ -83,6 +188,16 @@ impl Delimited {
             }
         }
     }
+}
+
+/// The first `byte` in `haystack`. Delimiters are often close together: a short inline
+/// scan finds those without the setup of a vector search.
+#[inline]
+fn find_near(byte: u8, haystack: &[u8]) -> Option<usize> {
+    const NEAR: usize = 8;
+    let near = &haystack[..haystack.len().min(NEAR)];
+    near.iter().position(|&b| b == byte)
+        .or_else(|| memchr::memchr(byte, &haystack[near.len()..]).map(|at| at + near.len()))
 }
 
 /// A mandatory literal substring at a fixed offset from the start of a match.
@@ -166,6 +281,9 @@ pub struct NibbleSieve {
     count: usize,
     /// All test offsets lie in `0..width`, fixed at construction.
     width: usize,
+    /// Whether the CPU has AVX2, so the scan can test 32 starts per step.
+    #[cfg(target_arch = "x86_64")]
+    wide: bool,
 }
 
 /// One offset test of a [`NibbleSieve`].
@@ -219,6 +337,8 @@ impl NibbleSieve {
             }; SIEVE_MAX_TESTS],
             count: 0,
             width,
+            #[cfg(target_arch = "x86_64")]
+            wide: std::arch::is_x86_feature_detected!("avx2"),
         };
         let mut tuples = [1u64; 64];
         while sieve.count < SIEVE_MAX_TESTS.min(width) {
@@ -266,9 +386,30 @@ impl NibbleSieve {
         haystack: &[u8],
         at: &mut usize,
     ) -> Option<core::ops::Range<usize>> {
+        let (block, found) = self.next_block(haystack, at)?;
+        let first = (found.trailing_zeros() / SIEVE_BITS) as usize;
+        let last = (found.ilog2() / SIEVE_BITS) as usize;
+        Some(block + first..block + last + self.width)
+    }
+
+    /// As [`Self::next_span`], but returns the first non-empty block's start and its
+    /// candidate bits: start `block + i` passed every test iff bits
+    /// `i * SIEVE_BITS..(i + 1) * SIEVE_BITS` are set.
+    #[inline]
+    fn next_block(&self, haystack: &[u8], at: &mut usize) -> Option<(usize, u64)> {
         // Dispatch on the fixed number of tests once per scan, not once per block.
         // SAFETY: `build` verified the target feature and initialized count tests.
         unsafe {
+            #[cfg(target_arch = "x86_64")]
+            if self.wide {
+                return match self.count {
+                    1 => self.advance_wide::<1>(haystack, at),
+                    2 => self.advance_wide::<2>(haystack, at),
+                    3 => self.advance_wide::<3>(haystack, at),
+                    4 => self.advance_wide::<4>(haystack, at),
+                    _ => unreachable!("invalid sieve test count"),
+                };
+            }
             match self.count {
                 1 => self.advance::<1>(haystack, at),
                 2 => self.advance::<2>(haystack, at),
@@ -281,11 +422,7 @@ impl NibbleSieve {
 
     #[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3"))]
     #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
-    unsafe fn advance<const N: usize>(
-        &self,
-        haystack: &[u8],
-        at: &mut usize,
-    ) -> Option<core::ops::Range<usize>> {
+    unsafe fn advance<const N: usize>(&self, haystack: &[u8], at: &mut usize) -> Option<(usize, u64)> {
         let last_block = haystack.len().checked_sub(SIEVE_BLOCK + self.width - 1)?;
         let mut block = *at;
         while block <= last_block {
@@ -294,14 +431,54 @@ impl NibbleSieve {
             let found = unsafe { self.candidates::<N>(haystack.as_ptr().add(block)) };
             if found != 0 {
                 *at = block + SIEVE_BLOCK;
-                let first = (found.trailing_zeros() / SIEVE_BITS) as usize;
-                let last = (found.ilog2() / SIEVE_BITS) as usize;
-                return Some(block + first..block + last + self.width);
+                return Some((block, found));
             }
             block += SIEVE_BLOCK;
         }
         *at = block;
         None
+    }
+
+    /// [`Self::advance`] over 32-byte AVX2 blocks, then at most one 16-byte block.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn advance_wide<const N: usize>(&self, haystack: &[u8], at: &mut usize) -> Option<(usize, u64)> {
+        use core::arch::x86_64::{
+            __m256i, _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256,
+            _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+            _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16,
+        };
+        const WIDE: usize = 2 * SIEVE_BLOCK;
+        if let Some(last_block) = haystack.len().checked_sub(WIDE + self.width - 1) {
+            let tests = &self.tests[..N];
+            // SAFETY: the tables are 16 bytes each; AVX2 is enabled for this function.
+            let table = |lut: &[u8; 16]| unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(lut.as_ptr().cast())) };
+            let low: [__m256i; N] = core::array::from_fn(|i| table(&tests[i].low));
+            let high: [__m256i; N] = core::array::from_fn(|i| table(&tests[i].high));
+            let nibble = _mm256_set1_epi8(0x0f);
+            let mut block = *at;
+            while block <= last_block {
+                let mut live = _mm256_set1_epi8(-1);
+                for (i, test) in tests.iter().enumerate() {
+                    // SAFETY: `block <= last_block` keeps 32 bytes at every offset < width
+                    // inside the haystack.
+                    let bytes = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(block + test.offset).cast()) };
+                    let lo = _mm256_shuffle_epi8(low[i], _mm256_and_si256(bytes, nibble));
+                    let hi = _mm256_shuffle_epi8(high[i], _mm256_and_si256(_mm256_srli_epi16::<4>(bytes), nibble));
+                    live = _mm256_and_si256(live, _mm256_and_si256(lo, hi));
+                }
+                let dead = _mm256_movemask_epi8(_mm256_cmpeq_epi8(live, _mm256_setzero_si256()));
+                let found = u64::from(!dead.cast_unsigned());
+                if found != 0 {
+                    *at = block + WIDE;
+                    return Some((block, found));
+                }
+                block += WIDE;
+            }
+            *at = block;
+        }
+        // SAFETY: AVX2 implies the SSSE3 the narrow scan needs.
+        unsafe { self.advance::<N>(haystack, at) }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -459,29 +636,47 @@ impl Prefilter {
             }
             Self::Teddy { sieve, mask, first, last, width, .. } => {
                 let mut next = 0;
-                // Each span starts at its first candidate and includes the entire
-                // last candidate. Adjacent spans may overlap in their suffix bytes,
-                // but their candidate starts belong to different SIMD blocks.
-                let mut confirm = |span: core::ops::Range<usize>, next: &mut usize| {
-                    let start = span.start.max(*next);
-                    let mut active = 0;
-                    let Some(window) = bytes.get(start..span.end) else { return };
-                    for (i, &byte) in window.iter().enumerate() {
-                        active = ((active << 1) | *first) & mask[usize::from(byte)];
-                        if active & *last != 0 {
-                            *next = start + i + 1;
-                            visit(*next - *width, *next);
-                            active = 0;
-                        }
-                    }
-                };
                 let mut block = 0;
                 if let Some(sieve) = sieve {
-                    while let Some(span) = sieve.next_span(bytes, &mut block) {
-                        confirm(span, &mut next);
+                    // Every arm is `width` bytes long, so each start the sieve passes is
+                    // confirmed from that start alone, without re-reading the bytes between
+                    // candidates. The block reads cover `start + width` for every start.
+                    let lane = u64::MAX >> (u64::BITS - SIEVE_BITS);
+                    while let Some((base, mut found)) = sieve.next_block(bytes, &mut block) {
+                        while found != 0 {
+                            // A start's bits are all set or all clear, so the lowest set
+                            // bit begins its lane.
+                            let bit = found.trailing_zeros();
+                            found &= !(lane << bit);
+                            let at = base + (bit / SIEVE_BITS) as usize;
+                            if at < next {
+                                continue;
+                            }
+                            let window = &bytes[at..at + *width];
+                            let mut active = *first & mask[usize::from(window[0])];
+                            for &byte in &window[1..] {
+                                if active == 0 {
+                                    break;
+                                }
+                                active = (active << 1) & mask[usize::from(byte)];
+                            }
+                            if active & *last != 0 {
+                                next = at + *width;
+                                visit(at, next);
+                            }
+                        }
                     }
                 }
-                confirm(block..bytes.len(), &mut next);
+                // Shift-And from the first start the sieve has not examined.
+                let start = block.max(next);
+                let mut active = 0;
+                for (i, &byte) in bytes.get(start..).unwrap_or_default().iter().enumerate() {
+                    active = ((active << 1) | *first) & mask[usize::from(byte)];
+                    if active & *last != 0 {
+                        visit(start + i + 1 - *width, start + i + 1);
+                        active = 0;
+                    }
+                }
             }
             Self::ByteSet { .. } => {
                 let mut next = 0;
@@ -626,10 +821,14 @@ pub fn analyze(hir: &Hir) -> Analysis {
         has_conditional: flags.has_conditional,
         is_regular,
         dfa_eligible,
-        prefilter,
         start_bytes,
-        required_literal,
         delimited: if hir.captures == 0 { Delimited::from_expr(&hir.root) } else { None },
+        dispatch: prefilter
+            .as_ref()
+            .filter(|filter| hir.captures == 0 && !filter.is_exact())
+            .and_then(|_| ArmDispatch::from_expr(&hir.root)),
+        prefilter,
+        required_literal,
     }
 }
 

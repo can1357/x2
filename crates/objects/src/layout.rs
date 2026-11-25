@@ -253,15 +253,17 @@ unsafe fn heap_object(value: Value) -> NonNull<GcHeader> {
     unsafe { NonNull::new_unchecked(value.as_ptr::<GcHeader>()) }
 }
 
-/// Copies `count` bytes between non-overlapping ranges. Copies the runtime makes are mostly
-/// short (string pieces, small lists and tuples), so up to 128 bytes are moved with a few
-/// possibly overlapping fixed-size loads and stores instead of a `memcpy` call.
+/// Copies `count` bytes between non-overlapping ranges.
+///
+/// Copies the runtime makes are mostly short (string pieces, small lists and tuples, the
+/// pieces of a JS `RegExp` replacement), so up to 128 bytes are moved with a few possibly
+/// overlapping fixed-size loads and stores instead of a `memcpy` call.
 ///
 /// # Safety
 /// `source..source + count` is readable, `target..target + count` writable, and they do not
 /// overlap.
 #[inline(always)]
-pub(crate) unsafe fn copy_bytes(source: *const u8, target: *mut u8, count: usize) {
+pub unsafe fn copy_bytes(source: *const u8, target: *mut u8, count: usize) {
     /// Copies the first and the last `N * size_of::<T>()` bytes; together they cover
     /// `count` bytes when `N * size_of::<T>() <= count <= 2 * N * size_of::<T>()`.
     ///

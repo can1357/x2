@@ -1282,7 +1282,7 @@ fn test_from_zero(program: &Program, flags: Flags, text: Gc<Str>) -> bool {
         return predicate.test(text);
     }
     let wide = OnceCell::new();
-    matcher::exec(program, subject_input(&text, flags.full_unicode(), &wide), 0, false).is_some()
+    program.is_match(subject_input(&text, flags.full_unicode(), &wide), 0)
 }
 
 /// `trace_readable(rt, re, false)` established an intrinsic `exec`, an integer `lastIndex`
@@ -1816,6 +1816,65 @@ fn compact_deleted_bytes(rt: &mut Rt, subject: Value, bytes: &[u8], remove: &[u6
     string::from_latin1(rt, kept)
 }
 
+/// The global replacement of every match in a Latin-1 `subject` of `len` units by a
+/// Latin-1 `literal` without `$`. Collect the changed spans, then write the result once
+/// at its exact length: no staging copy of the whole subject.
+fn replace_latin1_spans(
+    rt: &mut Rt, program: &Program, sticky: bool, subject: Gc<Str>, bytes: &[u8], len: u32, literal: &[u8],
+) -> PyResult<Value> {
+    // The first spans stay on the stack: a short subject needs no allocation for them.
+    let mut first = [[0u32; 2]; 32];
+    let mut more: Vec<[u32; 2]> = Vec::new();
+    let mut count = 0;
+    let mut removed = 0;
+    program.for_each_span(Input::Latin1(bytes), sticky, |at, to| {
+        // A run already equal to the replacement needs no copy.
+        // The next changed span will include it in its prefix.
+        if &bytes[at..to] == literal { return; }
+        removed += to - at;
+        // Both ends are at most `len`, a `u32`.
+        let span = [at, to].map(|end| u32::try_from(end).unwrap_or(len));
+        match first.get_mut(count) {
+            Some(slot) => *slot = span,
+            None => more.push(span),
+        }
+        count += 1;
+    });
+    if count == 0 { return Ok(subject.value(rt)); }
+    let spans = first[..count.min(first.len())].iter().chain(&more);
+    let size = literal.len().checked_mul(count).and_then(|added| (bytes.len() - removed).checked_add(added))
+        .ok_or_else(|| rt.raise(objects::Exc::MemoryError, objects::ErrArg::Empty))?;
+    // A flagged subject needs no scan: the result holds its bytes and the literal.
+    let known_ascii = string::is_ascii(subject);
+    let fill = |out: &mut [core::mem::MaybeUninit<u8>]| {
+        let mut written = 0;
+        // Pieces between nearby matches are short: copy them inline, not by a library call.
+        let mut put = |piece: &[u8]| {
+            let target = &mut out[written..written + piece.len()];
+            // SAFETY: `target` is `piece.len()` writable bytes of the unpublished result,
+            // which shares no memory with the subject or the literal.
+            unsafe { objects::layout::copy_bytes(piece.as_ptr(), target.as_mut_ptr().cast(), piece.len()) };
+            written += piece.len();
+        };
+        let mut next = 0;
+        let mut ascii = literal.is_ascii();
+        for &[at, to] in spans {
+            let kept = &bytes[next..at as usize];
+            ascii &= known_ascii || kept.is_ascii();
+            put(kept);
+            put(literal);
+            next = to as usize;
+        }
+        let tail = &bytes[next..];
+        ascii &= known_ascii || tail.is_ascii();
+        put(tail);
+        ascii
+    };
+    // SAFETY: the kept runs between spans and one literal per span partition the output,
+    // `size` units in all, each written once in order. The flag describes exactly those units.
+    unsafe { string::from_latin1_fill(rt, size, fill) }
+}
+
 /// `subject.replace(re, replacement)` / `replaceAll`.
 ///
 /// # Errors
@@ -1893,20 +1952,10 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                             ascii && tail.is_ascii()
                         }) };
                     }
-                    let mut out = Vec::new();
-                    let mut next = 0;
-                    program.for_each_span(units, flags.sticky, |at, to| {
-                        // A run already equal to the replacement needs no copy.
-                        // The next changed span will include it in its prefix.
-                        if &bytes[at..to] == literal { return; }
-                        if out.capacity() == 0 { out.reserve(bytes.len() - (to - at) + literal.len()); }
-                        out.extend_from_slice(&bytes[next..at]);
-                        out.extend_from_slice(literal);
-                        next = to;
-                    });
-                    if out.is_empty() && next == 0 { return Ok(subject); }
-                    out.extend_from_slice(&bytes[next..]);
-                    return string::from_latin1(rt, &out);
+                    if let Ok(len) = u32::try_from(bytes.len()) {
+                        let text = Gc::<Str>::exact(subject).expect("ToString returns a string");
+                        return replace_latin1_spans(rt, &program, flags.sticky, text, bytes, len, literal);
+                    }
                 }
             }
             let results = if flags.global {

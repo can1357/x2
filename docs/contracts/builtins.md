@@ -394,9 +394,10 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
   argument errors name `prefixmatch`); locale-ignoring sets test both cases per member.
   Searches skip only starts ruled out by the executable pattern, not by caller-supplied
   `INFO` hints. On one-byte subjects, selective class/alternation prefixes can reject
-  sixteen starts at a time using SSSE3 or NEON. Surviving candidates still pass the scalar
-  prefix check in left-to-right order; captures and continuations run in the backtracking
-  engine. Reused patterns and longer searches can tier up from SRE words to `crates/regex`.
+  sixteen starts at a time using SSSE3 or NEON, thirty-two with AVX2. Surviving
+  candidates still pass the scalar prefix check in left-to-right order; captures and
+  continuations run in the backtracking engine. Reused patterns and longer searches can
+  tier up from SRE words to `crates/regex`.
   Its AArch64 and x86-64 kernels specialize on one-, two-, or four-byte units and have a
   bounded backtracking stack. Unsupported SRE translations (including locale-dependent
   predicates) stay on SRE; a native bailout is not a negative match.
@@ -423,7 +424,12 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
 
   Global JS `match` and literal replacements need only group zero. On Latin-1 input
   an exact fixed-width filter visits non-overlapping spans directly; otherwise native
-  matching reuses its private capture registers between hits. An unbounded run between
+  matching reuses its private capture registers between hits. A capture-free top-level
+  alternation settles a filter candidate by its first byte when every arm that byte can
+  begin is a fixed run of byte classes (the `\n` of `>.*\n|\n`): those arms are tried in
+  order, and only bytes that some other arm may begin reach the matcher. A literal
+  replacement of a Latin-1 subject collects the changed spans and writes the result once
+  at its exact length. An unbounded run between
   two byte delimiters can use direct byte searches if the run accepts exactly the
   bytes other than the closer, respecting its minimum length. Sticky misses stop the
   scan; an empty match advances one character, including both units of a Unicode pair.
