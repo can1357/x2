@@ -3753,12 +3753,13 @@ fn guard_plain_proto(rec: &mut Recorder, proto: Value, key: Value, key_slot: Opt
             Some(None) => {}
             Some(Some(exception)) => {
                 let text = Gc::<Str>::exact(key).expect("exact string store");
-                if objects::string::len(text) != objects::string::len(exception) {
-                    let len = rec.emit(IrOp::FLOAD, IrType::I64, name.0, Field::StrLength as u16)?;
-                    let intercepted = ki64(rec, objects::string::len(exception) as i64)?;
-                    rec.guard(IrOp::NE, len, intercepted)?;
+                if objects::string::eq(text, exception) { return Ok(false); }
+                if let Some(bytes) = objects::string::narrow_units(&exception)
+                    && (1..=16.min(Str::DATA_OFFSET)).contains(&bytes.len())
+                {
+                    let bytes = bytes.to_vec();
+                    guard_not_narrow_spelling(rec, name, &bytes)?;
                 } else {
-                    if objects::string::eq(text, exception) { return Ok(false); }
                     let spelling = exception.value(runtime(rec));
                     let other = rec.kobj(spelling)?;
                     let [lhs, rhs] = str_equal(rec, (name, key), (other, spelling))?;
@@ -3774,6 +3775,53 @@ fn guard_plain_proto(rec: &mut Recorder, proto: Value, key: Value, key_slot: Opt
         }
     }
     Ok(true)
+}
+
+/// Guard the typed `str` `name` is not the one-byte spelling `bytes` (1 to 16 units, at most
+/// `Str::DATA_OFFSET`), without a call or a side exit for other keys of that length:
+/// `(length ^ n) | (state & 6) | Σ(word ^ expected)` must be nonzero. The words are read at
+/// `data + min(length - n, 0)`: inside the data when `length >= n`, else ending at the
+/// string's last unit and starting no earlier than its fixed prefix, so every read stays in
+/// the object. Only strings of at least 64 units carry `PREFIX_FLAG`, so an `n`-unit string's
+/// units are inline; a shorter string fails the length term whatever bytes were read.
+fn guard_not_narrow_spelling(rec: &mut Recorder, name: IrRef, bytes: &[u8]) -> RecResult<()> {
+    let n = bytes.len() as i64;
+    let len = rec.emit(IrOp::FLOAD, IrType::I64, name.0, Field::StrLength as u16)?;
+    let expected_len = ki64(rec, n)?;
+    let mut diff = rec.emit(IrOp::BXOR, IrType::I64, len.0, expected_len.0)?;
+    let state = rec.emit(IrOp::FLOAD, IrType::U32, name.0, Field::StrState as u16)?;
+    let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;
+    let wide_mask = ki64(rec, 6)?;
+    let wide = rec.emit(IrOp::BAND, IrType::I64, state.0, wide_mask.0)?;
+    diff = rec.emit(IrOp::BOR, IrType::I64, diff.0, wide.0)?;
+    let short = rec.emit(IrOp::SUB, IrType::I64, len.0, expected_len.0)?;
+    let sign_shift = ki64(rec, 63)?;
+    let sign = rec.emit(IrOp::BSAR, IrType::I64, short.0, sign_shift.0)?;
+    let back = rec.emit(IrOp::BAND, IrType::I64, short.0, sign.0)?;
+    let data = rec.emit(IrOp::FREF, IrType::PTR, name.0, Field::StrData as u16)?;
+    let base = rec.emit(IrOp::ADD, IrType::PTR, data.0, back.0)?;
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let (width, ty, mode) = match bytes.len() - offset {
+            8.. => (8, IrType::I64, 3),
+            4..=7 => (4, IrType::U32, 2),
+            2..=3 => (2, IrType::U16, 1),
+            _ => (1, IrType::U8, 0),
+        };
+        let at = js_probe_address(rec, base, offset as i64)?;
+        let mut got = rec.emit(IrOp::XLOAD, ty, at.0, mode | XLOAD_READONLY)?;
+        if width != 8 {
+            got = rec.emit(IrOp::CONV, IrType::I64, got.0, conv_mode(ty, IrType::I64))?;
+        }
+        let mut raw = [0u8; 8];
+        raw[..width].copy_from_slice(&bytes[offset..offset + width]);
+        let expected = ki64(rec, u64::from_le_bytes(raw) as i64)?;
+        let term = rec.emit(IrOp::BXOR, IrType::I64, got.0, expected.0)?;
+        diff = rec.emit(IrOp::BOR, IrType::I64, diff.0, term.0)?;
+        offset += width;
+    }
+    let zero = ki64(rec, 0)?;
+    rec.guard(IrOp::NE, diff, zero)
 }
 
 /// A `JavaScript` own-property store of register A of `insn` into the exact dict in slot

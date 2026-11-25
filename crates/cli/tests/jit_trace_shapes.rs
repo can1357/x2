@@ -110,6 +110,23 @@ fn polymorphic_reads_bound_side_traces() {
     }
 }
 
+/// A dynamic-key store that may add a key proves exactly that the key is not `__proto__`:
+/// other keys of the same length stay on the entry trace instead of growing a store side,
+/// and a computed `__proto__` still sets the prototype.
+#[test]
+fn dynamic_key_store_checks_proto_spelling_exactly() {
+    let (stdout, log) = run(
+        &["--jit=on", "--hot-func=3", "--jit-hotloop=60000", "--jit-dump=trace"],
+        data!("jit_shape_js_proto_key_store.js"),
+    );
+    assert_eq!(stdout, "42000 true 0\n");
+    assert!(log.lines().any(|line| line.contains("Entry at make pc 0")), "{log}");
+    assert!(
+        !log.lines().any(|line| line.contains(" side of ") && line.contains(" at make pc 3:")),
+        "a same-length key left the store trace:\n{log}"
+    );
+}
+
 /// An own-property overwrite on a JS constructor's dict-subclass receiver needs
 /// a whole-owner barrier, not the indexed barrier for an exact dict.
 #[test]
