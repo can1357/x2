@@ -152,6 +152,34 @@ fn unknown_and_truncated_bytes_are_data() {
 }
 
 #[test]
+fn decoding_stops_at_the_architectural_length_limit() {
+    let mut bytes = [0x66; 16];
+    bytes[14] = 0x90;
+    assert_eq!(decode(&bytes, PC).len, 15);
+    // A following byte cannot complete an instruction that already occupies 15 bytes.
+    bytes[14] = 0x0f;
+    bytes[15] = 0x05;
+    assert_eq!(decode(&bytes, PC), Decoded::byte(0x66));
+}
+
+#[test]
+fn unsupported_extensions_do_not_consume_the_next_instruction() {
+    for bytes in [
+        &[0xd9, 0xe8, 0x90][..],                     // fld1 (x87)
+        &[0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc1, 0x90], // vaddps zmm0,zmm0,zmm1
+        &[0xf3, 0x0f, 0x1e, 0xfa, 0x90],             // endbr64, not a reserved NOP
+    ] {
+        assert_eq!(decode(bytes, PC), Decoded::byte(bytes[0]));
+    }
+}
+
+#[test]
+fn only_the_rex_adjacent_to_the_opcode_selects_low_byte_registers() {
+    assert_eq!(decode(&[0x40, 0x66, 0x88, 0xe0], PC).text, "mov al, ah");
+    assert_eq!(decode(&[0x66, 0x40, 0x88, 0xe0], PC).text, "mov al, spl");
+}
+
+#[test]
 fn single_precision_and_bit_count_forms_decode() {
     let cases: &[(&[u8], &str, Option<u64>)] = &[
         (&[0xf3, 0x41, 0x0f, 0x10, 0xc9], "movss xmm1, xmm9", None),

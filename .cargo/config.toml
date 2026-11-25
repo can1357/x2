@@ -18,7 +18,7 @@ fingerprint = "content"
 [env]
 # The macOS floor for local builds: rustc's default (11.0) is below what x2 links. Homebrew's
 # static zstd and brotli and its libcrypto.dylib are built for the host OS, and CMake builds
-# libuv and zydis for the SDK, so each link warned once per object ("built for newer 'macOS'
+# libuv for the SDK, so each link warned once per object ("built for newer 'macOS'
 # version"). Raise this with Homebrew's bottles. An exported MACOSX_DEPLOYMENT_TARGET still wins:
 # tools/wheels/build.py sets its own. Ignored for non-Apple targets.
 MACOSX_DEPLOYMENT_TARGET = "27.0"

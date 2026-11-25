@@ -34,7 +34,9 @@ mod oracle;
 
 mod decode;
 mod features;
-pub use decode::{Instruction, decode, instruction, relative_target};
+pub use decode::{
+    DecodedMemory, DecodedRegister, Instruction, Operand, decode, instruction, relative_target,
+};
 pub use features::{Avx, Bmi1, Bmi2, CpuFeatures, Fma, Lzcnt, Popcnt, Sse41};
 
 /// A general-purpose register, numbered by its hardware encoding.

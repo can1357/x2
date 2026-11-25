@@ -9,7 +9,6 @@ license.workspace = true
 aarchmrs-instructions.workspace = true
 aarchmrs-types.workspace = true
 decoderant-a64.workspace = true
-zydis.workspace = true
 
 [[bench]]
 name = "isa"

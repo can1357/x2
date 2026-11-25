@@ -3,7 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["iced-x86==1.21.0"]
 # ///
-"""Regenerate the Rust instruction forms and independent encoder fixtures (not a build step).
+"""Regenerate Rust instruction forms, decoder tables and encoder fixtures (not a build step).
 
 Instruction metadata: iced-x86 1.21.0, https://github.com/icedland/iced (MIT).
 Read the published OpCodeInfo API, not private generator formats or mnemonic patterns.
@@ -159,13 +159,22 @@ macro_rules! case {
 }
 '''
 
-def generate():
-    out, tests, families = [HEADER], [], Counter()
+def selected_forms():
+    """The encoder and decoder have exactly one instruction-profile predicate."""
     for code, name in enum_names(Code).items():
         o = OpCodeInfo(code); ins = Instruction(); ins.code = code
         fs = {FEATURES[k] for k in ins.cpuid_features()}
         if not (o.is_instruction and o.mode64 and o.intel_decoder64 and fs <= BASE | CAP.keys()): continue
         assert fs and o.encoding in (EncodingKind.LEGACY,EncodingKind.VEX) and not o.is_rm_group, name
+        yield name, o, fs
+
+def generate():
+    from generate_decoder import generate_decoder
+
+    profile = list(selected_forms())
+    generate_decoder(ROOT / 'decode' / 'data.rs', profile, KINDS)
+    out, tests, families = [HEADER], [], Counter()
+    for name, o, fs in profile:
         families.update(fs)
         tokens = sorted({CAP[f] for f in fs if f in CAP})
         kinds = [KINDS[x] for x in o.op_kinds()]
