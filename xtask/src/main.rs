@@ -51,13 +51,15 @@ const USAGE: &str = "usage: cargo x <command> [args]
   profile [name|path ...] [flags] samply profile, JIT listings and `[jit]` events of programs chosen
                                   as micro chooses them, with a hottest-frames report; files in
                                   target/profile/<time>/
+  ops [op ...] [flags]            instructions per JavaScript operation in each x2 tier against bun
+                                  or node in the matching mode; records nothing
   asm <crate> <symbol-substring> [--target TRIPLE]
                                   release assembly of the matching functions
   dist [--out DIR]                relocatable installation x2-<version>-<os>-<arch>/ and its .tar.gz
                                   (default target/dist; ADR 0176)
 
 `cargo x <command> --help` shows the options of the Python tool behind corpus, t0, bless, lint, status, bench, micro, plb,
-profile, fuzz, import-probe and bun-compat.";
+profile, ops, fuzz, import-probe and bun-compat.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -83,6 +85,7 @@ fn dispatch(args: &[String]) -> Result<(), Failure> {
         "micro" => interpreter_tool("micro.py", rest),
         "plb" => interpreter_tool("plb_standing.py", rest),
         "profile" => interpreter_tool("profile.py", rest),
+        "ops" => interpreter_tool("ops.py", rest),
         "import-probe" => interpreter_tool("import_probe.py", rest),
         "bun-compat" => interpreter_tool("bun_compat.py", rest),
         "capi-test" => capi::test_command(rest),

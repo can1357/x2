@@ -160,6 +160,39 @@ forks their workers. End to end, those programs need `fork` (fasta/5-m and knucl
 with `X2_MP_START_METHOD=fork` as its PLB entry would (ADR 0169), and on macOS, whose default
 `spawn` breaks them, both are told to fork. Nothing is recorded.
 
+## Instructions per JavaScript operation
+
+```sh
+cargo x ops --js=bun                                  # every op, every tier, against bun
+cargo x ops map set --tiers=baseline --js=bun         # ops named map.* and set.*, baseline tier only
+cargo x ops arr --js=none --x2=../before/target/release/x2 --x2=target/release/x2   # two builds
+tools/remote.py cargo x ops throw --js=bun            # x86-64 counts, through perf
+```
+
+`cargo x ops` (`corpus/tools/ops.py`) prices one operation at a time: `t += m.get(1)`,
+`a.push(i); a.pop()`, `o[key] = v`, `throw new Error("x")` and about forty more (`OPS`). Each op
+runs as a `for` loop inside a function, once for 200,000 and once for 1,200,000 iterations, each in
+a fresh process; the difference in user-mode instructions retired divided by the difference in
+iterations is the cost of one iteration, the loop's own increment and compare included (the
+`loop` row). Start-up, compilation and warm-up cancel. Counts come from `/usr/bin/time -l` on macOS
+and `perf stat -e instructions:u` on Linux and do not depend on machine load, so two builds compare
+reliably on a busy machine; each cell is the lower of two measurements, since JIT and collector
+timing still move a count by a few instructions. A negative or near-zero count means the work left
+the loop (the JIT hoisted or folded it).
+
+Rows are op × tier (`--tiers`, default `interp,baseline,jit,default`: x2 with
+`--jit=off --baseline=off`, `--jit=off --baseline=on`, `--jit=on --baseline=off`, and no flags).
+Columns are the `--x2` builds (repeatable; default `target/release/x2`), named by their checkout,
+then the reference `--js` (`node`, the default, `bun`, or `none`). The reference runs each tier in
+its closest mode: `interp` with its JIT off (`BUN_JSC_useJIT=0`, `node --jitless`), `baseline` with
+only its baseline compiler (`BUN_JSC_useDFGJIT=0`: JavaScriptCore's LLInt and Baseline JIT;
+`node --no-opt --no-maglev`: Ignition and Sparkplug), `jit` and `default` unrestricted. Every run's
+output must match the reference's (the first build's with `--js=none`): a cell reads `WRONG` when
+it does not and `FAILED` when the program fails.
+
+To see where one op's instructions go, run its loop under `cargo x profile --what=steps` (below):
+the lap it reports is one or a few iterations, instruction by instruction.
+
 ## CPU and heap profiles
 
 ```sh
@@ -219,7 +252,7 @@ timeline shows each recording and flush as a marker.
 cargo x profile call                          # bench/micro/call.py: the reference, then x2
 cargo x profile method_call.js --lang=js --impls=oracle,jit,baseline
 cargo x profile --plb nbody --what=samply     # samply only: no listing or --cpu-prof run
-cargo x profile loop.js --lang=js --impls=nojit --what=steps --warmup=2   # instructions per iteration
+cargo x profile loop.js --lang=js --impls=nojit --what=steps --warmup=2   # instructions per iteration, step by step
 ```
 
 For each program and implementation of `--impls` (default `oracle,x2`) it records
