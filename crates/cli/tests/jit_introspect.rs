@@ -1,4 +1,4 @@
-//! Script-side JIT, IR, bytecode and instruction-counter contracts in Python and JavaScript.
+//! Script-side JIT, IR, bytecode and performance-counter contracts in Python and JavaScript.
 
 mod support;
 
@@ -85,6 +85,31 @@ fn capture_options_and_ir_reinstall() {
 fn no_engine_errors() {
     for script in SCRIPTS {
         run(script, OFF, &["off"]);
+    }
+}
+
+#[test]
+fn counter_reports_and_measurement_warmup() {
+    const KEYS: &str = concat!(
+        "instructions cycles user_ns system_ns branches branch_misses cache_references cache_misses ",
+        "page_faults context_switches page_ins package_idle_wakeups interrupt_wakeups ",
+        "disk_read_bytes disk_write_bytes qos_default_ns qos_maintenance_ns qos_background_ns ",
+        "qos_utility_ns qos_legacy_ns qos_user_initiated_ns qos_user_interactive_ns billed_system_ns ",
+        "serviced_system_ns logical_write_bytes peak_physical_footprint_bytes billed_energy ",
+        "serviced_energy runnable_ns performance_user_ns performance_system_ns performance_instructions ",
+        "performance_cycles energy_nj performance_energy_nj secure_system_ns performance_secure_system_ns ",
+        "peak_neural_footprint_bytes page_wait_ns page_cache_hits thread_cycles thread_user_ns thread_system_ns ",
+        "peak_resident_bytes peak_commit_bytes peak_paged_pool_bytes peak_nonpaged_pool_bytes",
+    );
+    let scope = if cfg!(target_os = "linux") {
+        "thread"
+    } else if cfg!(any(target_os = "macos", windows)) {
+        "task"
+    } else {
+        "none"
+    };
+    for script in SCRIPTS {
+        run(script, OFF, &["counters", KEYS, scope]);
     }
 }
 

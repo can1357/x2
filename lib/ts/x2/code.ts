@@ -19,13 +19,28 @@ export interface SiteState {
   opcode: string;
 }
 
-/** Hardware counters and CPU times for this task (macOS) or thread (Linux). */
-export interface Counters {
-  instructions: number | null;
-  cycles: number | null;
-  userNs: number | null;
-  systemNs: number | null;
+/** Numeric keys returned by `counters()`, whether supported or not. */
+export type CounterName =
+  | "instructions" | "cycles" | "userNs" | "systemNs"
+  | "branches" | "branchMisses" | "cacheReferences" | "cacheMisses"
+  | "pageFaults" | "contextSwitches" | "pageIns" | "packageIdleWakeups" | "interruptWakeups"
+  | "diskReadBytes" | "diskWriteBytes"
+  | "qosDefaultNs" | "qosMaintenanceNs" | "qosBackgroundNs" | "qosUtilityNs"
+  | "qosLegacyNs" | "qosUserInitiatedNs" | "qosUserInteractiveNs"
+  | "billedSystemNs" | "servicedSystemNs" | "logicalWriteBytes" | "peakPhysicalFootprintBytes"
+  | "billedEnergy" | "servicedEnergy" | "runnableNs"
+  | "performanceUserNs" | "performanceSystemNs" | "performanceInstructions" | "performanceCycles"
+  | "energyNj" | "performanceEnergyNj" | "secureSystemNs" | "performanceSecureSystemNs"
+  | "peakNeuralFootprintBytes" | "pageWaitNs" | "pageCacheHits"
+  | "threadCycles" | "threadUserNs" | "threadSystemNs"
+  | "peakResidentBytes" | "peakCommitBytes" | "peakPagedPoolBytes" | "peakNonpagedPoolBytes";
+
+/** A host counter snapshot. Unavailable counters are `null`. */
+export interface Counters extends Record<CounterName, number | null> {
+  /** Default scope: macOS and Windows task, or Linux thread. `thread*` keys always refer to the calling thread. */
   scope: "task" | "thread" | null;
+  /** The camelCase names of the counters with readings, not including metadata. */
+  available: CounterName[];
 }
 
 /** Parse and verify a `--dump=bc` listing, including nested code, and load it as code. */
@@ -50,11 +65,12 @@ export const instructions: () => number | null = natives.instructions;
 /** CPU cycles so far, or `null` if unavailable. */
 export const cycles: () => number | null = natives.cycles;
 
-/** Read the available hardware counters and CPU times in nanoseconds. */
+/** Read the available hardware and OS performance counters. */
 export const counters: () => Counters = natives.counters;
 
 /**
  * Estimate instructions per iteration from `fn(n1, ...args)` and `fn(n2, ...args)`.
+ * First call `fn(n1, ...args)` as an unmeasured warm-up for start-up and compilation.
  * The default counts are 200,000 and 1,200,000; throws if there is no instruction counter.
  */
 export const measure: <Args extends unknown[]>(
@@ -63,3 +79,15 @@ export const measure: <Args extends unknown[]>(
   n2?: number | null,
   ...args: Args
 ) => number = natives.measure;
+
+/**
+ * Like `measure`, including its unmeasured warm-up, but for the named counter.
+ * Throws if the counter is unavailable.
+ */
+export const measureBy: <Args extends unknown[]>(
+  counter: CounterName,
+  fn: (n: number, ...args: Args) => unknown,
+  n1?: number | null,
+  n2?: number | null,
+  ...args: Args
+) => number = natives.measureBy;

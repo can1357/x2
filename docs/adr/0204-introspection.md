@@ -45,9 +45,14 @@ already available inside the process. See [the design](../design/introspection.m
 - Use the existing IR text format for capture and root reinstall. Check structure and object
   constants before assembling against the original roots. Read bytecode listings back into
   verified code units; patches preserve instruction width and load a fresh code object.
-  Read hardware counters through PAL: task scope on macOS, thread scope on Linux. The counter
-  record reports `instructions`, `cycles`, `user_ns`, `system_ns` and `scope`; unavailable
-  scalar counts return `None`/`null`, and `measure` raises when no instruction counter exists.
+  Read hardware and OS counters through PAL: task scope on macOS and Windows, thread scope
+  on Linux, with explicit Windows thread cycle and time counters. Report a stable union of
+  [counter keys](../contracts/builtins.md#bytecode-assembly-and-counters-adr-0204), leaving
+  unavailable readings as `None`/`null`; `available` lists the keys with readings, using
+  the enclosing record's key spelling. Keep `measure` for retired instructions, and use
+  `measure_by`/`measureBy` to select a different counter without changing the interpretation
+  of positional arguments. Both reject unavailable counters and call the body once
+  unmeasured to absorb start-up and compilation before differencing two measured calls.
 
 ## Consequences
 

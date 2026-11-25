@@ -259,31 +259,50 @@ const g = functionOf(code);
 
 ## 7. Counters (`_x2` / `x2:code`)
 
-- `instructions()` and `cycles()` return the counts retired so far; `counters()` both with
-  the user and system CPU time. `pal::counters`: on macOS `proc_pid_rusage` of the own pid
-  (`RUSAGE_INFO_V4`: the whole task, every thread, user and kernel); on Linux a
-  `perf_event_open` counter of user-mode instructions (and one of cycles) opened on first
-  use for the calling thread (`pid = 0`, inherited by threads it starts later); elsewhere
-  `None`. The two differ, as `counters.py` documents, and `counters()` says which it is
-  (`scope: "task" | "thread"`).
-- `measure(fn, n1=200_000, n2=1_200_000, *args)` calls `fn(n1, *args)` and `fn(n2, *args)`
-  and returns `(c2 - c1) / (n2 - n1)` instructions per iteration, the `ops.py` trick in one
-  process: start-up and compilation cancel, the loop's own increment and compare are
-  included. The script chooses the tier by running under the flags, or with `_jit.off(fn)`
-  and `drop_baseline(fn)` for the interpreter. It is a native so that both languages have it
-  and the measured calls carry no wrapper frames.
+- `instructions()` and `cycles()` return the running counts or `None`/`null`.
+  `counters()` returns the [stable set of fields](../contracts/builtins.md#bytecode-assembly-and-counters-adr-0204),
+  with an unavailable reading represented as `None`/`null`. `available` lists the readable
+  counter keys in the current snapshot, using snake_case in Python and camelCase in
+  JavaScript. It excludes `scope` and `available` itself.
+- Linux (`scope: "thread"`): open each `perf_event_open` event lazily for the caller
+  (`pid = 0`, inherited by its subsequently created descendants). Read unscaled hardware
+  instructions, cycles, branches, branch misses, cache references and misses, and software
+  page faults and context switches. Kernel switches need kernel perf permission; failures
+  (including those from `perf_event_paranoid`) leave that event unavailable. User/system
+  CPU time comes from `getrusage(RUSAGE_THREAD)`.
+- macOS (`scope: "task"`): query `proc_pid_rusage` of this process, newest accepted flavor
+  through V6, and `getrusage(RUSAGE_SELF)` for faults and switches. The task covers all
+  threads, user and kernel. Besides instructions and cycles, the report includes page-ins,
+  energy, and later-flavor counters such as performance-core instructions and cycles when
+  supplied by the kernel. Exclude flags, gauges, and resettable interval peaks.
+- Windows (`scope: "task"`): `QueryProcessCycleTime`, `GetProcessTimes` and
+  `K32GetProcessMemoryInfo` supply the process cycles, CPU times, fault count and memory
+  peaks. `QueryThreadCycleTime` and `GetThreadTimes` supply explicit `thread_*` counts.
+  Windows does not supply a retired-instruction count through these APIs. Hosts without a
+  backend return all counters unavailable and a null scope.
+- `measure(fn, n1=200_000, n2=1_200_000, *args)` first calls `fn(n1, *args)` unmeasured,
+  so first-call start-up and compilation happen in the warm-up. It then measures
+  `fn(n1, *args)` and `fn(n2, *args)` and returns `(c2 - c1) / (n2 - n1)` instructions
+  per iteration, including the loop's increment and compare. `measure_by(counter, fn,
+  n1=200_000, n2=1_200_000, *args)` (JS `measureBy`) uses a named counter and otherwise
+  works the same way. The script chooses the tier with CLI flags or JIT controls, for
+  example `_jit.off(fn)` and `drop_baseline(fn)` for the interpreter. The measured calls
+  are native and carry no wrapper frames.
 
 ```python
-from _x2 import measure
+from _x2 import counters, measure, measure_by
 import _jit
 def body(n):
     t = 0
     for i in range(n):
         t += i & 7
     return t
-print(measure(body))                    # default tiers
-_jit.opt("-abc"); _jit.flush()
-print(measure(body))
+if "instructions" in counters()["available"]:
+    print(measure(body))                # default tiers
+    _jit.opt("-abc"); _jit.flush()
+    print(measure(body))
+if "cycles" in counters()["available"]:
+    print(measure_by("cycles", body))
 ```
 
 ## 8. Rules

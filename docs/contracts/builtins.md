@@ -124,25 +124,48 @@ Code arguments accept a code object, function or bound method. PCs are word offs
 | `function_of(code, globals=None)` | Make a function from code with no free variables; use the caller's globals by default. |
 | `site_state(code)` | One adaptive-cache record per site: `pc`, `kind` (`attr`, `global`, `call`, `item`, `iter`, `binary`), `state` (`specialised`, `disabled`, `warming`), `warming` (executions until the next attempt, or `None`), `misses`, `respecs`, `opcode` (current opcode name). |
 | `instructions()`, `cycles()` | Running retired instruction and cycle counts, respectively; `None` if unavailable. |
-| `counters()` | A report with `instructions`, `cycles`, `user_ns`, `system_ns`, `scope`; `None` where counters are unsupported. |
-| `measure(fn, n1=200_000, n2=1_200_000, *args)` | Call `fn(n1, *args)` and `fn(n2, *args)` natively, without guest wrapper frames. Return `(c2 - c1) / (n2 - n1)` for the instruction counts of the two calls. The loop's increment and comparison are included; the subtraction removes shared fixed costs. Raises `RuntimeError("no instruction counter")` when unavailable. |
+| `counters()` | The counters listed below, `scope` (`"task"`, `"thread"`, or `None`), and `available` (a list of the numeric field names with readings in this snapshot). Unsupported or unreadable fields are present as `None` and omitted from `available`. |
+| `measure(fn, n1=200_000, n2=1_200_000, *args)` | First call `fn(n1, *args)` unmeasured, so first-call start-up and compilation happen in the warm-up. Then measure `fn(n1, *args)` and `fn(n2, *args)` natively, without guest wrapper frames. Return `(c2 - c1) / (n2 - n1)` for the instruction counts of those measured calls. The loop's increment and comparison are included; the subtraction removes shared fixed costs. Raises `RuntimeError("no instruction counter")` when unavailable. |
+| `measure_by(counter, fn, n1=200_000, n2=1_200_000, *args)` | Like `measure`, including the warm-up, for a numeric `counters()` key. The name can be snake_case or camelCase. An unknown name raises `ValueError`; an unavailable counter raises `RuntimeError` before calling `fn`. |
 
 Parse errors identify the 1-based listing line. Verification checks bytecode invariants,
 not the intent of an edit: experimental patches can miscompile or crash (ADR 0203).
 
-On macOS, PAL reads `proc_pid_rusage` (`RUSAGE_INFO_V4`) for the current task: all threads,
-user and kernel (`scope: "task"`). Linux opens user-mode `perf_event_open` instruction
-and cycle counters on first use for the calling thread, inherited by threads it starts
-later (`scope: "thread"`). Counts of different scopes are not equivalent. Choose a
-measurement tier with command-line flags or JIT controls, for example `off(fn)` and
-`drop_baseline(fn)` to measure the interpreter.
+Each report has the union of these keys, with the default scope shown by host. Names ending
+in `_ns`, `_bytes`, and `_nj` are in nanoseconds, bytes, and nanojoules, respectively.
+
+| Host | Scope | Numeric keys that may be available |
+|---|---|---|
+| Linux | `thread` | `instructions`, `cycles`, `user_ns`, `system_ns`, `branches`, `branch_misses`, `cache_references`, `cache_misses`, `page_faults`, `context_switches` |
+| macOS | `task` | `instructions`, `cycles`, `user_ns`, `system_ns`, `page_ins`, `page_faults`, `context_switches`, `package_idle_wakeups`, `interrupt_wakeups`, `disk_read_bytes`, `disk_write_bytes`, `qos_default_ns`, `qos_maintenance_ns`, `qos_background_ns`, `qos_utility_ns`, `qos_legacy_ns`, `qos_user_initiated_ns`, `qos_user_interactive_ns`, `billed_system_ns`, `serviced_system_ns`, `logical_write_bytes`, `peak_physical_footprint_bytes`, `billed_energy`, `serviced_energy`, `runnable_ns`, `performance_user_ns`, `performance_system_ns`, `performance_instructions`, `performance_cycles`, `energy_nj`, `performance_energy_nj`, `secure_system_ns`, `performance_secure_system_ns`, `peak_neural_footprint_bytes`, `page_wait_ns`, `page_cache_hits` |
+| Windows | `task` (except `thread_*`) | `cycles`, `user_ns`, `system_ns`, `thread_cycles`, `thread_user_ns`, `thread_system_ns`, `page_faults`, `peak_resident_bytes`, `peak_commit_bytes`, `peak_paged_pool_bytes`, `peak_nonpaged_pool_bytes` |
+| Other | `None` | None |
+
+Linux hardware and software perf counters start on first use on the calling thread;
+descendants created after an event opens inherit it. Hardware and page-fault events
+exclude kernel mode; the context-switch event includes it and can therefore be denied
+when user-mode perf events are allowed. These are raw counts, not scaled for PMU
+multiplexing. Unavailable events, including those blocked by `perf_event_paranoid`, have no
+fallback count. CPU times are for the calling thread.
+
+The macOS task includes all its threads in both user and kernel mode. PAL uses the newest
+`proc_pid_rusage` flavor the host accepts, plus task `getrusage` for faults and switches.
+Some optional Mach fields use zero both for an absent kernel provider and for a not-yet
+observed count; these are omitted from `available` until a nonzero reading is reported.
+Billed and serviced energy use the kernel's accounting units. Windows uses process cycles,
+CPU times and lifetime memory peaks, plus explicit calling-thread cycles and times; its
+page-fault count is a native 32-bit count and there is no retired-instruction counter.
+
+Counts of different scopes or sources are not equivalent. Choose a measurement tier with
+command-line flags or JIT controls, for example `off(fn)` and `drop_baseline(fn)` to measure
+the interpreter.
 
 ### `x2:code` (JavaScript)
 
 `lib/ts/x2/code.ts` over `internal:x2` exports `assemble`, `patch`, `functionOf`,
-`siteState`, `instructions`, `cycles`, `counters` and `measure`. The contract above
-applies, with camelCase record keys, `null` for `None` and JavaScript errors as specified
-in [jit.md §10.9](jit.md#109-script-side-introspection-adr-0204). The other `_x2`
+`siteState`, `instructions`, `cycles`, `counters`, `measure` and `measureBy`. The contract above
+applies, with camelCase record keys and names in `available`, `null` for `None`, and
+JavaScript errors as specified in [jit.md §10.9](jit.md#109-script-side-introspection-adr-0204). The other `_x2`
 inspection functions remain available through `py:_x2`.
 
 ## `_jit` and `x2:jit` (ADR 0204)

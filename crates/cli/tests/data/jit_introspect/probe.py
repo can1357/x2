@@ -108,6 +108,55 @@ def no_engine():
         no_engine_fault(body)
 
 
+def counter_reports(keys, scope):
+    import math
+
+    names = set(keys.split())
+    before = code.counters()
+    assert empty(10000) == 10000
+    after = code.counters()
+    assert before['scope'] == after['scope'] == (None if scope == 'none' else scope)
+    for report in (before, after):
+        assert set(report) == names | {'scope', 'available'}
+        available = set(report['available'])
+        assert available <= names and len(available) == len(report['available'])
+        for name in names:
+            value = report[name]
+            if name in available:
+                assert isinstance(value, int) and value >= 0, (name, value)
+            else:
+                assert value is None, (name, value)
+    for name in before['available']:
+        assert name in after['available'] and after[name] >= before[name], (name, before[name], after[name])
+
+    calls = []
+
+    def record(n, marker):
+        calls.append((n, marker))
+        return empty(n)
+
+    if 'user_ns' in after['available']:
+        assert math.isfinite(code.measure_by('user_ns', record, 3, 6, 'selected'))
+        assert calls == [(3, 'selected'), (3, 'selected'), (6, 'selected')]
+    if 'instructions' in after['available']:
+        calls.clear()
+        assert math.isfinite(code.measure(record, 3, 6, 'default'))
+        assert calls == [(3, 'default'), (3, 'default'), (6, 'default')]
+    calls.clear()
+    unsupported = 'thread_cycles' if scope == 'thread' else 'branches'
+    assert after[unsupported] is None
+    no_engine_fault(lambda: code.measure_by(unsupported, record, 3, 6, 'unsupported'),
+                    f'no {unsupported} counter')
+    assert not calls
+    try:
+        code.measure_by('scope', record, 3, 6, 'unknown')
+    except ValueError as error:
+        assert str(error) == 'unknown performance counter'
+        assert not calls
+    else:
+        raise AssertionError('metadata is not a counter')
+
+
 def measure(tier):
     if tier == 'baseline':
         jit.compile_baseline(empty)
@@ -165,6 +214,8 @@ elif mode == 'ir':
     inline_ir()
 elif mode == 'off':
     no_engine()
+elif mode == 'counters':
+    counter_reports(sys.argv[2], sys.argv[3])
 elif mode == 'measure':
     measure(sys.argv[2])
 elif mode == 'bytecode':
