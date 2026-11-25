@@ -183,6 +183,20 @@ while (chunk := os.read(read_end, 100)):
 os.close(read_end)
 assert data == b'OSError:2:', data
 assert (got := os.waitpid(pid, 0)) == (pid, 255 << 8), ('os.waitpid(pid, 0) == (pid, 255 << 8)', got)
+# Unlike fork_exec, Node has no use for a failed child. The direct Darwin spawn
+# result has no pid or error-pipe payload, and preserves PATH error precedence.
+import sys
+if sys.platform == 'darwin':
+    import errno
+    for paths, cwd, expected in [
+        ((b'/etc/passwd', b'/nonexistent/x2-b'), None, errno.EACCES),
+        ((b'/bin/sh',), '/nonexistent/x2-cwd', errno.ENOENT),
+    ]:
+        rd, wr = os.pipe()
+        result = _posixsubprocess._node_spawn([b'x'], paths, True, (wr,), cwd, None, -1, -1, -1, -1, -1, -1, rd, wr, True, False, -1, None, None, None, -1, None)
+        os.close(wr)
+        assert (result, os.read(rd, 100)) == (-expected, b''), result
+        os.close(rd)
 "#,
     );
 }

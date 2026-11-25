@@ -1,9 +1,9 @@
 // node:child_process — spawning processes (Node.js lib/child_process.js and
 // lib/internal/child_process.js).
 //
-// Processes start through `_posixsubprocess.fork_exec`, the primitive under Python's
-// `subprocess` (the 7 ms `subprocess` import is never needed): pipes come from `pipe(2)`,
-// exec failures come back through CPython's error-pipe protocol, the program is looked up
+// Processes share `_posixsubprocess`'s launch code with Python's `subprocess` without
+// importing it. Pipes come from `pipe(2)`; spawn errors are returned directly on macOS,
+// fork/exec failures come back through CPython's error-pipe protocol, the program is looked up
 // on the child environment's PATH as libuv does, and the child restores default signal
 // dispositions. The synchronous functions multiplex the pipes with `select` and honour
 // `input`, `timeout`, `killSignal` and `maxBuffer` like Node's SyncProcessRunner (on a
@@ -22,7 +22,7 @@ import * as posix from "py:posix";
 import * as pyos from "py:os";
 import * as select from "py:select";
 import * as sys from "py:sys";
-import { fork_exec as forkExec } from "py:_posixsubprocess";
+import { _node_spawn as nodeSpawn } from "py:_posixsubprocess";
 import { nextTick } from "internal:loop";
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
@@ -264,9 +264,8 @@ function launch(spec: NormalizedSpawn, plumbing: Plumbing): number | { errno: nu
 		if (pair.startsWith("PATH=")) path = pair.slice(5);
 	}
 	const executables = spec.file.includes("/")
-		? [pyos.fsencode(spec.file)]
-		: pyos.get_exec_path(path === undefined ? {} : { PATH: path }).map((dir: string) => pyos.fsencode(pyos.path.join(dir, spec.file)));
-	const env = spec.envPairs.map((pair) => pyos.fsencode(pair));
+		? [spec.file]
+		: pyos.get_exec_path(path === undefined ? {} : { PATH: path }).map((dir: string) => pyos.path.join(dir, spec.file));
 	const [errRead, errWrite] = posix.pipe();
 	const keep = [...new Set([...plumbing.passFds, errWrite])].sort((a, b) => a - b);
 	const [p2cread, c2pwrite, errwrite] = plumbing.child;
@@ -274,13 +273,13 @@ function launch(spec: NormalizedSpawn, plumbing: Plumbing): number | { errno: nu
 	flushPythonStdio();
 	let pid: number;
 	try {
-		pid = forkExec(
+		pid = nodeSpawn(
 			spec.args,
-			builtins.tuple(executables),
+			executables,
 			true,
 			builtins.tuple(keep),
 			spec.cwd ?? null,
-			env,
+			spec.envPairs,
 			p2cread,
 			parent[0] ?? -1,
 			parent[1] ?? -1,
@@ -305,6 +304,10 @@ function launch(spec: NormalizedSpawn, plumbing: Plumbing): number | { errno: nu
 		throw e;
 	}
 	closeQuietly(errWrite);
+	if (pid < 0) {
+		closeQuietly(errRead);
+		return { errno: -pid };
+	}
 	let report = "";
 	try {
 		for (;;) {

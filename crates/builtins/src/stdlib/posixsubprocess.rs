@@ -25,6 +25,7 @@ use super::posix::fd::fs_path;
 const MODULE_DOC: &str = "A POSIX helper for the subprocess module.";
 
 static FORK_EXEC: MethodDef = MethodDef::method("fork_exec", NativeFn::Keywords(fork_exec));
+static NODE_SPAWN: MethodDef = MethodDef::method("_node_spawn", NativeFn::Keywords(node_spawn));
 
 /// Creates `_posixsubprocess`.
 pub fn init(vm: &mut VmThread) -> PyResult<Value> {
@@ -32,6 +33,7 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     let doc = string::from_str(&mut vm.rt, MODULE_DOC)?;
     crate::module::add(vm, module, "__doc__", doc)?;
     crate::module::native(&mut vm.rt, module, &FORK_EXEC)?;
+    crate::module::native(&mut vm.rt, module, &NODE_SPAWN)?;
     Ok(module)
 }
 
@@ -255,6 +257,16 @@ static FORK_EXEC_SIGNATURE: clinic::Signature = clinic::Signature {
 };
 
 fn fork_exec(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    launch(rt, args, names, false)
+}
+
+/// Node needs only the errno of a failed launch, not a waitable child or the distinction
+/// between `noexec:chdir` and an exec failure in CPython's error-pipe protocol.
+fn node_spawn(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    launch(rt, args, names, true)
+}
+
+fn launch(rt: &mut Rt, args: &[Value], names: Value, node: bool) -> PyResult<Value> {
     let args: [Value; ARGUMENTS] = clinic::bind(rt, &FORK_EXEC_SIGNATURE, args, names)?;
     let close_fds = clinic::flag(rt, args[2], false)?;
     if !rt.has_type_flags(args[3], TypeFlags::TUPLE_SUBCLASS) {
@@ -297,7 +309,10 @@ fn fork_exec(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Va
         return Err(rt.raise(Exc::ValueError, "errpipe_write must be >= 3"));
     }
     let keep = fds_to_keep(rt, args[3])?;
-    let executables = byte_strings(rt, args[1])?;
+    // Node already has strings: encode them here, as for argv, instead of allocating
+    // one guest bytes object per PATH candidate and environment entry at every launch.
+    let strings = if node { arguments } else { byte_strings };
+    let executables = strings(rt, args[1])?;
     let argv = if args[0].is_none() {
         Vec::new()
     } else {
@@ -306,7 +321,7 @@ fn fork_exec(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Va
     let environment = if args[5].is_none() {
         None
     } else {
-        Some(byte_strings(rt, args[5])?)
+        Some(strings(rt, args[5])?)
     };
     let cwd = if args[4].is_none() {
         None
@@ -368,7 +383,7 @@ fn fork_exec(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Va
 
     let preexec = !preexec_fn.is_none();
     #[cfg(target_os = "macos")]
-    if !preexec && let Some(pid) = child.try_spawn(rt)? {
+    if !preexec && let Some(pid) = child.try_spawn(rt, node)? {
         return int::from_i64(rt, i64::from(pid));
     }
     if preexec {
@@ -480,10 +495,10 @@ fn write_all(fd: c_int, mut data: &[u8]) {
 
 impl Child<'_> {
     /// Darwin's fork eagerly copies MAP_JIT pages. Express ordinary launches as file
-    /// actions instead. Fall back on setup/exec errors: spawn doesn't distinguish a bad
-    /// cwd from a missing executable, but fork_exec's error-pipe protocol does.
+    /// actions instead. CPython needs fork's waitable pid and precise error-pipe report
+    /// on failure; the private Node caller can consume a negative spawn errno directly.
     #[cfg(target_os = "macos")]
-    fn try_spawn(&self, rt: &mut Rt) -> PyResult<Option<libc::pid_t>> {
+    fn try_spawn(&self, rt: &mut Rt, direct_errno: bool) -> PyResult<Option<libc::pid_t>> {
         if self.uid.is_some()
             || self.gid.is_some()
             || self.groups.is_some()
@@ -579,12 +594,22 @@ impl Child<'_> {
             } else {
                 self.envp.cast()
             };
+            let mut saved = 0;
+            let mut error = libc::ENOENT;
             for &name in self.executables {
                 let mut pid = 0;
-                if libc::posix_spawn(&raw mut pid, name, actions, attr, self.argv.cast(), env) == 0
-                {
+                error = libc::posix_spawn(&raw mut pid, name, actions, attr, self.argv.cast(), env);
+                if error == 0 {
                     return Ok(Some(pid));
                 }
+                // Match exec's PATH search: retain the first non-lookup error.
+                if saved == 0 && error != libc::ENOENT && error != libc::ENOTDIR {
+                    saved = error;
+                }
+            }
+            if direct_errno {
+                let error = if saved != 0 { saved } else { error };
+                return Ok(Some(-error));
             }
         }
         Ok(None)

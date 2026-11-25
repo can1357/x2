@@ -190,8 +190,10 @@ uids and gids like `_Py_Uid_Converter`/`_Py_Gid_Converter`
   CPython's order. Everything the child needs (argv, executable list, environment, cwd, kept
   descriptors, groups) is converted before launch. On macOS ordinary children use `posix_spawn`
   file actions; credential changes, umask, overlapping stdio remaps, and `preexec_fn` use fork.
-  On spawn failure fork reports the precise setup/exec error through the standard pipe. On the
-  fork path, without `preexec_fn` the child makes only
+  On spawn failure fork reports the precise setup/exec error through the standard pipe.
+  `node:child_process` uses the same launcher via `_node_spawn`, which can instead return the
+  negative spawn errno on macOS: Node needs no waitable pid or `noexec:chdir` detail on failure.
+  On the fork path, without `preexec_fn` the child makes only
   async-signal-safe calls on that data. With `preexec_fn`, the `os.register_at_fork` callbacks run
   around the fork (`before`, `after_in_child`, `after_in_parent`), and the child calls the
   function before closing descriptors. Failures reach the parent through `errpipe_write` as
