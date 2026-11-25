@@ -553,8 +553,19 @@ impl Heap {
     /// Old bytes (heap plus external) past which a minor starts a major: the size after
     /// the last major grown by `major_growth_percent`, with a floor of `major_floor`
     /// or the starting nursery if larger. Nursery adaptation does not move this floor.
+    ///
+    /// While a startup floor holds (no major has freed an eighth of the old managed bytes
+    /// since [`Self::set_startup_major_floor`]), the growth is doubled: a startup graph that
+    /// is still mostly live would otherwise be traced again every 1.5× of growth for little
+    /// garbage (omp's launch: majors at 128, 172 and 233 MiB of old bytes freed 11–13% each).
     const fn major_limit(&self) -> usize {
-        let growth = 100 + self.config.major_growth_percent as usize;
+        let percent = self.config.major_growth_percent as usize;
+        let percent = if self.major_floor > MAJOR_FLOOR {
+            percent.saturating_mul(2)
+        } else {
+            percent
+        };
+        let growth = 100 + percent;
         let grown = (self.size_after_major / 100).saturating_mul(growth);
         let start = self.config.budget_bytes;
         let floor = if start > self.major_floor {
@@ -567,30 +578,34 @@ impl Heap {
 
     /// Bytes of old large objects without references (byte strings, strs, big ints) plus
     /// external memory past which a minor collection starts a major cycle: those the last
-    /// major left plus an allowance, the largest of four starting nurseries, the rest of
-    /// what the last major left (the bytes it marked), and half `major_growth_percent` of
-    /// the leaf and external bytes it left.
+    /// major left plus an allowance, the largest of four starting nurseries, `marked` (the
+    /// old bytes besides them that a major would mark now, [`Self::old_marked_bytes`]), and
+    /// half `major_growth_percent` of the leaf and external bytes it left.
     ///
     /// Such memory costs a major no marking, so its garbage is weighed against the marking
     /// work a major costs: a major runs once it can free at least as many leaf bytes as it
-    /// marks. A loop that replaces a 16 MiB `pickle.dumps` result on a small heap then frees
-    /// the dead results at the next major instead of piling up half the live bytes of them
+    /// marks. The marking work is the current old generation's, not the last major's: before
+    /// the first major, the last major marked nothing, and a growing module graph whose
+    /// external buffers passed four nurseries started a major that found almost nothing
+    /// dead (omp's launch: at 52 MiB of old bytes, 96% live). A loop that replaces a 16 MiB
+    /// `pickle.dumps` result on a small heap then frees the dead results at the next major
+    /// instead of piling up half the live bytes of them
     /// first (the io micros' pickle loop: 182 → 114 MB peak RSS); live leaf or external memory
     /// that keeps growing (a C extension's tracked arrays) still gets geometrically spaced
     /// majors, 1.25× apart; the four-nursery floor keeps a loop rebuilding a 100 KB byte
     /// string from running a major every few minors.
-    const fn large_limit(&self) -> usize {
+    const fn large_limit(&self, marked: usize) -> usize {
         let growth = self.config.major_growth_percent as usize;
-        let by_marked = self.size_after_major.saturating_sub(self.large_after_major);
         let by_leaf = (self.large_after_major / 200).saturating_mul(growth);
         let floor = self.config.budget_bytes.saturating_mul(4);
-        let allowance = if by_marked > by_leaf {
-            by_marked
-        } else {
-            by_leaf
-        };
+        let allowance = if marked > by_leaf { marked } else { by_leaf };
         let allowance = if allowance > floor { allowance } else { floor };
         self.large_after_major.saturating_add(allowance)
+    }
+
+    /// Old heap bytes besides the old leaf objects: what a major would mark now.
+    const fn old_marked_bytes(&self) -> usize {
+        (self.stats.live_bytes - self.rescued.1).saturating_sub(self.large.old_leaf_bytes())
     }
 
     /// Recomputes the two collection limits from the trigger settings and the counters at

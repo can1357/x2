@@ -885,7 +885,7 @@ impl Heap {
         }
         let external = self.stats.external_bytes;
         self.stats.live_bytes - self.rescued.1 + external > self.major_limit()
-            || self.large.old_leaf_bytes() + external > self.large_limit()
+            || self.large.old_leaf_bytes() + external > self.large_limit(self.old_marked_bytes())
     }
 
     /// Objects allocated and not freed yet: the `heap_size` a collection logs.
@@ -903,7 +903,8 @@ impl Heap {
             && pending.is_some_and(|pending| {
                 let allocated =
                     self.stats.bytes_allocated - self.bytes_at_collection - self.reclaimed.0;
-                self.nursery.byte_paced(allocated, pending)
+                self.nursery
+                    .byte_paced(allocated, self.external_since_collection as u64, pending)
             });
         let heap_size = self.live_object_count();
         self.verify_point("before a minor collection");
@@ -3633,6 +3634,8 @@ mod tests {
         assert!(is_old(&fixture, owner));
         collect(&mut fixture);
         assert_eq!(fixture.heap.major_limit(), 128 << 20, "live startup graph");
+        fixture.heap.size_after_major = 100 << 20;
+        assert_eq!(fixture.heap.major_limit(), 200 << 20, "startup growth is doubled");
         fixture.roots().top = 0;
         collect(&mut fixture);
         assert_reclaimed(&fixture, owner);
@@ -3640,6 +3643,8 @@ mod tests {
         fixture.heap.set_startup_major_floor(128 << 20);
         fixture.heap.set_major_growth_percent(50);
         assert_eq!(fixture.heap.major_limit(), 32 << 20, "explicit policy wins");
+        fixture.heap.size_after_major = 100 << 20;
+        assert_eq!(fixture.heap.major_limit(), 150 << 20, "ordinary growth");
     }
 
     #[test]
@@ -3667,6 +3672,27 @@ mod tests {
             heap.major_due(),
             "the configured growth now leaves only the floor"
         );
+    }
+
+    /// Leaf and external bytes are weighed against what a major would mark now, so a growing
+    /// old graph does not start a major before its first one just because external memory
+    /// passed four nurseries.
+    #[test]
+    fn leaf_trigger_weighs_against_the_current_old_generation() {
+        let mut fixture = Fixture::new(HeapConfig {
+            reserve_bytes: ARENA_SIZE,
+            budget_bytes: 2 << 20,
+            max_budget_bytes: 8 << 20,
+            ..HeapConfig::default()
+        });
+        let heap = &mut fixture.heap;
+        heap.set_startup_major_floor(128 << 20);
+        heap.stats.external_bytes = 9 << 20;
+        assert!(heap.major_due(), "past four nurseries with nothing else to mark");
+        heap.stats.live_bytes = 40 << 20;
+        assert!(!heap.major_due(), "a major would mark more than it could free");
+        heap.stats.external_bytes = (40 << 20) + 1;
+        assert!(heap.major_due());
     }
 
     /// Old large objects without references start a major once they outgrow what the last
@@ -3697,8 +3723,9 @@ mod tests {
         assert_eq!(fixture.heap.large_after_major, LEAF);
         assert!(!fixture.heap.major_due());
         let marked = fixture.heap.size_after_major - LEAF;
+        assert_eq!(fixture.heap.old_marked_bytes(), marked);
         assert_eq!(
-            fixture.heap.large_limit(),
+            fixture.heap.large_limit(marked),
             LEAF + marked
                 .max(LEAF / 200 * 50)
                 .max(4 * fixture.heap.config.budget_bytes)

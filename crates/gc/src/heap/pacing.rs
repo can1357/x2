@@ -38,11 +38,11 @@ impl Nursery {
 
     /// Samples must fill the nursery with heap allocations, not just hit the object or
     /// external-memory cap, or consist largely of one pending allocation.
-    pub(super) const fn byte_paced(&self, allocated: u64, pending: usize) -> bool {
+    pub(super) const fn byte_paced(&self, allocated: u64, external: u64, pending: usize) -> bool {
         self.minimum < self.maximum
             && allocated >= (self.bytes / 2) as u64
             && pending < self.bytes
-            && allocated.saturating_add(pending as u64) > self.bytes as u64
+            && allocated.saturating_add(external).saturating_add(pending as u64) > self.bytes as u64
     }
 
     /// Track actual old-space growth from every automatic minor, even if external
@@ -167,12 +167,13 @@ mod tests {
     #[test]
     fn samples_only_heap_byte_paced_minors_and_never_a_fixed_nursery() {
         let fixed = Nursery::new(DEFAULT_BUDGET, DEFAULT_BUDGET);
-        assert!(!fixed.byte_paced(DEFAULT_BUDGET as u64, 16));
+        assert!(!fixed.byte_paced(DEFAULT_BUDGET as u64, 0, 16));
         let nursery = adaptive();
-        assert!(!nursery.byte_paced(DEFAULT_BUDGET as u64 - 16, 16));
-        assert!(!nursery.byte_paced(16, DEFAULT_BUDGET));
-        assert!(!nursery.byte_paced((DEFAULT_BUDGET / 2 - 1) as u64, DEFAULT_BUDGET - 1));
-        assert!(nursery.byte_paced(DEFAULT_BUDGET as u64 - 15, 16));
+        assert!(!nursery.byte_paced(DEFAULT_BUDGET as u64 - 16, 0, 16));
+        assert!(!nursery.byte_paced(16, 0, DEFAULT_BUDGET));
+        assert!(!nursery.byte_paced((DEFAULT_BUDGET / 2 - 1) as u64, DEFAULT_BUDGET as u64, 16));
+        assert!(nursery.byte_paced(DEFAULT_BUDGET as u64 - 15, 0, 16));
+        assert!(nursery.byte_paced((DEFAULT_BUDGET / 2) as u64, (DEFAULT_BUDGET / 2) as u64, 16));
     }
 
     #[test]
