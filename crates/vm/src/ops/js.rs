@@ -378,6 +378,10 @@ fn fast_get_elem(rt: &Rt, object: Value, key: Value, leaf: bool) -> Option<Value
 #[cold]
 #[inline(never)]
 unsafe extern "C" fn binop_slow(th: *mut Thread, op: u32, x: Value, y: Value) -> u64 {
+    if js_runtime::js_heap_integers(x, y) {
+        // SAFETY: caller contract.
+        return unsafe { bigint_binop_slow(th, op, x, y) };
+    }
     // SAFETY: caller contract.
     let vm = unsafe { VmThread::from_thread(th) };
     to_abi(js_runtime::js_binop_slow(vm, op, x, y))
@@ -398,6 +402,23 @@ unsafe extern "C" fn concat_slow(th: *mut Thread, x: Value, y: Value) -> u64 {
         Some(joined) => to_abi(joined),
         None => to_abi(js_runtime::js_binop_slow(vm, JS_OP_ADD, x, y)),
     }
+}
+
+/// [`binop_slow`] of two heap integers: two `BigInt`s skip the Python-operand tests of the
+/// general slow path, which takes any other pair.
+///
+/// # Safety
+/// As [`binop_slow`].
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn bigint_binop_slow(th: *mut Thread, op: u32, x: Value, y: Value) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let result = match js_runtime::js_bigint_operator(&mut vm.rt, op, x, y) {
+        Some(result) => result,
+        None => js_runtime::js_binop_slow(vm, op, x, y),
+    };
+    to_abi(result)
 }
 
 /// Slow path of `JS_UNARY`.

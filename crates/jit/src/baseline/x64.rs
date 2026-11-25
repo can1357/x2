@@ -2549,7 +2549,7 @@ impl Compiler<'_, '_> {
         self.asm.imm(RCX, u64::from(op));
         self.asm.mov(RDI, TH);
         self.call_leaf(js::bigint_binop as *const ());
-        self.asm.cmpi(RAX, super::MISS);
+        self.asm.cmpi(RAX, Value::MISSING.to_bits());
         self.asm.jcc(Cond::E, slow);
         self.finish_call(pc, len, Some(dest), true);
         self.asm.jmp(self.pcs[pc + len]);

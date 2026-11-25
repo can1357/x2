@@ -335,7 +335,52 @@ fn compare_operand(rt: &mut Rt, value: Value) -> PyResult<Option<Value>> {
     Ok((!n.is_nan()).then_some(Value::from_f64(n)))
 }
 
+/// Whether both operands have integer storage: the interpreter's inline test ahead of the
+/// out-of-line [`js_bigint_operator`], which other operand types never pay for.
+#[inline(always)]
+pub fn js_heap_integers(a: Value, b: Value) -> bool {
+    a.is_obj() && Gc::<int::BigInt>::downcast(a).is_some() && b.is_obj() && Gc::<int::BigInt>::downcast(b).is_some()
+}
+
+/// The binary operator `op` (a `JS_OP_*`) of two JS `BigInt`s; `None` unless both are.
+///
+/// The interpreter's binary slow path takes it before `js_binop_slow`'s tests for Python
+/// operands, which `BigInt`s never are. Machine-word payloads compute in place; everything else runs [`try_binary`]'s
+/// kernels or the exact comparison; `in`, `instanceof` and key preparation return `None`.
+#[inline(never)]
+pub fn js_bigint_operator(rt: &mut Rt, op: u32, a: Value, b: Value) -> Option<PyResult<Value>> {
+    let left = int::js_object(a)?;
+    let right = int::js_object(b)?;
+    let small = left.inline().zip(right.inline());
+    let Some(kernel_op) = js_bigint_binop(op) else {
+        if op == JS_OP_USHR {
+            return Some(Err(type_error(rt, NO_UNSIGNED_SHIFT)));
+        }
+        let holds = if let Some((x, y)) = small {
+            match op {
+                JS_OP_SEQ | JS_OP_AEQ => x == y,
+                JS_OP_SNE | JS_OP_ANE => x != y,
+                JS_OP_LT => x < y,
+                JS_OP_LE => x <= y,
+                JS_OP_GT => x > y,
+                JS_OP_GE => x >= y,
+                _ => return None,
+            }
+        } else {
+            js_bigint_compare(op, a, b)?
+        };
+        return Some(Ok(Value::from_bool(holds)));
+    };
+    if let Some((x, y)) = small
+        && let Some(result) = numeric::js_small_op(rt, left.ty(), kernel_op, x, y)
+    {
+        return Some(result);
+    }
+    Some(boxed_kernel(rt, kernel_op, (a, left), (b, right)))
+}
+
 /// Uses the exact operands' storage and type, without another registry lookup or coercion.
+#[inline(always)]
 pub(super) fn try_binary(rt: &mut Rt, op: u32, a: Value, b: Value) -> Option<PyResult<Value>> {
     let left = int::js_object(a)?;
     let right = int::js_object(b)?;

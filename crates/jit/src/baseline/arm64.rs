@@ -2913,9 +2913,7 @@ impl Compiler<'_, '_> {
         self.asm.imm(X3, u64::from(op));
         self.asm.mov(X0, TH);
         self.call_leaf(js::bigint_binop as *const ());
-        self.asm.imm(X16, super::MISS);
-        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Eq, slow);
+        self.missing_slow(slow);
         self.asm.imm(X16, Value::ERR.to_bits());
         self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Eq, raise);

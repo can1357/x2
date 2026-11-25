@@ -577,6 +577,15 @@ pub fn small_binary(rt: &mut Rt, op: BinOp, x: i128, y: i128) -> Option<PyResult
     small_op::<false>(rt, int::Output::Python, op, x, y)
 }
 
+/// `x op y` on the `i128` payloads of two JS `BigInt`s of type `ty`, division truncating.
+///
+/// The interpreter's `BigInt` operator path runs it ahead of the boxed kernels; `None` exactly
+/// when [`truncating_integer_op`] would take its arbitrary-precision path.
+#[inline(always)]
+pub fn js_small_op(rt: &mut Rt, ty: crate::Gc<crate::Type>, op: BinOp, x: i128, y: i128) -> Option<PyResult<Value>> {
+    small_op::<true>(rt, int::Output::Js(ty), op, x, y)
+}
+
 #[inline(always)]
 fn small_op<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp, x: i128, y: i128) -> Option<PyResult<Value>> {
     let value = match op {

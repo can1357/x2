@@ -830,8 +830,9 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     or (when the constant's hash is computed) a computed hash decide inline, the rest calls
     `js::strict_eq`.
   - Two JS BigInt operands of an arithmetic, bitwise or shift `JS_BINOP` (both `OBJ`):
-    `js::bigint_binop` (`js_runtime::js_bigint_binary`, as the interpreter's `binop`) with
-    the instruction published; `MISS` (no JS BigInts) takes the generic step.
+    `js::bigint_binop` (`js_runtime::js_bigint_operator`, as the interpreter's slow path)
+    with the instruction published; `MISSING` (no JS BigInts) takes the generic step and
+    `ERR` raises (the shared `MISS` has `ERR`'s bits, so it cannot mean a decline here).
   - Allocation from the size-class cursor (gc.md "Inline allocation in compiled code"): a JS
     object literal (`BUILD_SHAPE` of a prepared template, `plan::literal_alloc`, as
     `dict::try_from_literal_template`; an `OBJ` value, which may be a lazy import, or an
