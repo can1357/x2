@@ -1,6 +1,7 @@
 //! POSIX clocks and calendar time, backed by the host's libc.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use abi::Value;
@@ -57,7 +58,7 @@ unsafe extern "C" {
     fn c_strftime(buffer: *mut c_char, size: usize, format: *const c_char, tm: *const Tm) -> usize;
     #[link_name = "tzset"]
     fn c_tzset();
-    static tzname: [*const c_char; 2];
+    static mut tzname: [*const c_char; 2];
     #[cfg(target_os = "emscripten")]
     fn emscripten_sleep(milliseconds: u32);
     #[cfg(target_os = "macos")]
@@ -384,13 +385,35 @@ const fn blank_tm() -> Tm {
     unsafe { std::mem::zeroed() }
 }
 
-fn calendar(rt: &mut Rt, timestamp: libc::time_t, local: Calendar) -> PyResult<Tm> {
+// Serialize x2's libc timezone calls and every read of tzname. Copy any
+// libc-owned local timezone name before releasing this process-wide lock.
+static TIMEZONE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_timezone() -> MutexGuard<'static, ()> {
+    TIMEZONE_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn timezone_name(index: usize, _lock: &MutexGuard<'static, ()>) -> CString {
+    // SAFETY: the lock excludes x2's timezone updates. Each slot is either
+    // NULL or points to a NUL-terminated libc-owned name valid under the lock.
+    unsafe {
+        let name = tzname[index];
+        if name.is_null() {
+            CString::default()
+        } else {
+            CStr::from_ptr(name).to_owned()
+        }
+    }
+}
+
+fn calendar(rt: &mut Rt, timestamp: libc::time_t, local: Calendar<'_>) -> PyResult<Tm> {
     let mut result = blank_tm();
-    // SAFETY: the two pointers address live records with the host time_t/tm ABI.
+    // SAFETY: the pointers address live records with the host time_t/tm ABI.
+    // The Local variant carries the lock excluding x2's other timezone calls.
     let pointer = unsafe {
         match local {
-            Calendar::Local => c_localtime(&timestamp, &raw mut result),
-            Calendar::Utc => c_gmtime(&timestamp, &raw mut result),
+            Calendar::Local { .. } => c_localtime(&raw const timestamp, &raw mut result),
+            Calendar::Utc => c_gmtime(&raw const timestamp, &raw mut result),
         }
     };
     if pointer.is_null() {
@@ -403,8 +426,10 @@ fn calendar(rt: &mut Rt, timestamp: libc::time_t, local: Calendar) -> PyResult<T
 }
 
 #[derive(Clone, Copy)]
-enum Calendar {
-    Local,
+enum Calendar<'a> {
+    Local {
+        _lock: &'a MutexGuard<'static, ()>,
+    },
     Utc,
 }
 
@@ -429,7 +454,7 @@ fn new_record(
     structseq::new(rt, ty, &all)
 }
 
-fn record(rt: &mut Rt, tm: Tm) -> PyResult<Value> {
+fn record(rt: &mut Rt, tm: Tm, zone: Option<&CStr>) -> PyResult<Value> {
     let values = [
         i64::from(tm.year) + 1900,
         i64::from(tm.mon) + 1,
@@ -442,12 +467,10 @@ fn record(rt: &mut Rt, tm: Tm) -> PyResult<Value> {
         i64::from(tm.isdst),
     ]
     .map(|value| Value::int(value).expect("calendar component"));
-    let zone = if tm.zone.is_null() {
-        Value::NONE
+    let zone = if let Some(zone) = zone {
+        string::from_str(rt, &zone.to_string_lossy())?
     } else {
-        // SAFETY: libc owns the null-terminated timezone name returned with tm.
-        let zone = unsafe { CStr::from_ptr(tm.zone) }.to_string_lossy();
-        string::from_str(rt, &zone)?
+        Value::NONE
     };
     let offset = int::from_i64(rt, tm.gmtoff as i64)?;
     // SAFETY: the runtime is embedded at offset zero of VmThread.
@@ -460,13 +483,27 @@ fn record(rt: &mut Rt, tm: Tm) -> PyResult<Value> {
 fn gmtime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let timestamp = optional_timestamp(rt, args)?;
     let tm = calendar(rt, timestamp, Calendar::Utc)?;
-    record(rt, tm)
+    // SAFETY: gmtime_r returns a NULL or permanently valid UTC name.
+    let zone = (!tm.zone.is_null()).then(|| unsafe { CStr::from_ptr(tm.zone) });
+    record(rt, tm, zone)
+}
+
+fn local_calendar_with_zone(
+    rt: &mut Rt,
+    timestamp: libc::time_t,
+) -> PyResult<(Tm, Option<CString>)> {
+    let lock = lock_timezone();
+    let mut tm = calendar(rt, timestamp, Calendar::Local { _lock: &lock })?;
+    // SAFETY: the lock keeps the non-NULL libc name valid until we've copied it.
+    let zone = (!tm.zone.is_null()).then(|| unsafe { CStr::from_ptr(tm.zone) }.to_owned());
+    tm.zone = std::ptr::null();
+    Ok((tm, zone))
 }
 
 fn localtime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let timestamp = optional_timestamp(rt, args)?;
-    let tm = calendar(rt, timestamp, Calendar::Local)?;
-    record(rt, tm)
+    let (tm, zone) = local_calendar_with_zone(rt, timestamp)?;
+    record(rt, tm, zone.as_deref())
 }
 
 fn time_tuple(rt: &mut Rt, value: Value, name: &str) -> PyResult<Tm> {
@@ -537,8 +574,11 @@ fn time_tuple(rt: &mut Rt, value: Value, name: &str) -> PyResult<Tm> {
 fn mktime(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     let mut tm = time_tuple(rt, value, "mktime")?;
     tm.wday = -1;
-    // SAFETY: tm is a writable host-ABI record; libc normalizes it in place.
-    let timestamp = unsafe { c_mktime(&raw mut tm) };
+    let timestamp = {
+        let _lock = lock_timezone();
+        // SAFETY: tm is writable and the lock excludes other x2 timezone calls.
+        unsafe { c_mktime(&raw mut tm) }
+    };
     if timestamp == -1 && tm.wday == -1 {
         return Err(rt.raise(Exc::OverflowError, "mktime argument out of range"));
     }
@@ -584,7 +624,8 @@ fn asctime_tm(rt: &mut Rt, mut tm: Tm) -> PyResult<Value> {
 fn asctime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let tm = if args.is_empty() {
         let timestamp = optional_timestamp(rt, &[])?;
-        calendar(rt, timestamp, Calendar::Local)?
+        let lock = lock_timezone();
+        calendar(rt, timestamp, Calendar::Local { _lock: &lock })?
     } else {
         time_tuple(rt, args[0], "asctime")?
     };
@@ -593,7 +634,10 @@ fn asctime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 fn ctime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let timestamp = optional_timestamp(rt, args)?;
-    let tm = calendar(rt, timestamp, Calendar::Local)?;
+    let tm = {
+        let lock = lock_timezone();
+        calendar(rt, timestamp, Calendar::Local { _lock: &lock })?
+    };
     asctime_tm(rt, tm)
 }
 
@@ -607,14 +651,13 @@ fn strftime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             ),
         ));
     };
-    let mut tm = if args.len() < 2 {
+    let (mut tm, mut zone_storage) = if args.len() < 2 {
         let timestamp = optional_timestamp(rt, &[])?;
-        calendar(rt, timestamp, Calendar::Local)?
+        local_calendar_with_zone(rt, timestamp)?
     } else {
-        time_tuple(rt, args[1], "strftime")?
+        (time_tuple(rt, args[1], "strftime")?, None)
     };
     validate_tm(rt, &mut tm)?;
-    let zone_storage;
     if args.len() == 2 {
         // SAFETY: the runtime belongs to a VmThread.
         if unsafe { VmThread::from_rt(rt) }.is_registered_exact(args[1], &STRUCT_TIME) {
@@ -625,24 +668,26 @@ fn strftime(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                 if let Some(length) = bytes.iter().position(|byte| *byte == 0) {
                     bytes.truncate(length);
                 }
-                zone_storage = CString::new(bytes).expect("timezone excludes NUL");
-                tm.zone = zone_storage.as_ptr();
+                zone_storage = Some(CString::new(bytes).expect("timezone excludes NUL"));
             } else if !zone.is_none() {
                 return Err(rt.raise(Exc::TypeError, "bad argument type for built-in operation"));
             }
         }
     }
     // Ordinary tuples derive their timezone from tm_isdst, like CPython.
-    if tm.zone.is_null() && tm.isdst >= 0 {
+    if zone_storage.is_none() && tm.isdst >= 0 {
+        let lock = lock_timezone();
         let mut normalized = tm;
-        // SAFETY: tzset initializes the timezone strings and mktime fills the
-        // offset according to the supplied DST flag without changing our tuple.
+        // SAFETY: the lock excludes other x2 timezone calls and normalized is writable.
         unsafe {
             c_tzset();
             c_mktime(&raw mut normalized);
-            tm.zone = tzname[usize::from(tm.isdst > 0)];
         }
+        zone_storage = Some(timezone_name(usize::from(tm.isdst > 0), &lock));
         tm.gmtoff = normalized.gmtoff;
+    }
+    if let Some(zone) = &zone_storage {
+        tm.zone = zone.as_ptr();
     }
     let mut result = Vec::new();
     let mut segment = String::new();
@@ -674,15 +719,19 @@ fn append_strftime(result: &mut Vec<u32>, segment: &mut String, tm: &Tm) {
         } else {
             &mut heap[..]
         };
-        // SAFETY: segment is NUL-terminated and not modified during this call;
-        // buffer is writable and tm (including its timezone name) stays live.
-        let length = unsafe {
-            c_strftime(
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                segment.as_ptr().cast(),
-                tm,
-            )
+        let length = {
+            // libc strftime can itself call tzset.
+            let _lock = lock_timezone();
+            // SAFETY: segment is NUL-terminated, buffer is writable and tm
+            // (including its owned timezone name) stays live throughout the call.
+            unsafe {
+                c_strftime(
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    segment.as_ptr().cast(),
+                    tm,
+                )
+            }
         };
         if length != 0 {
             result.extend(
@@ -868,24 +917,27 @@ fn get_clock_info(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
 }
 
 fn timezone_values(rt: &mut Rt, module: Value) -> PyResult<()> {
-    // SAFETY: this process has a single Python mutator; tzset and tzname share libc state.
-    unsafe { c_tzset() };
     let now = read_clock(rt, clock_id("CLOCK_REALTIME"))?.sec;
-    let current = calendar(rt, now, Calendar::Local)?;
-    let mut january = current;
-    january.mon = 0;
-    january.mday = 1;
-    january.hour = 0;
-    january.min = 0;
-    january.sec = 0;
-    january.isdst = -1;
-    let mut july = january;
-    july.mon = 6;
-    // SAFETY: the records use the host ABI and are writable throughout normalization.
-    unsafe {
-        c_mktime(&raw mut january);
-        c_mktime(&raw mut july);
-    }
+    let (january, july, first, second) = {
+        let lock = lock_timezone();
+        // SAFETY: the lock excludes other x2 timezone calls and reads of tzname.
+        unsafe { c_tzset() };
+        let mut january = calendar(rt, now, Calendar::Local { _lock: &lock })?;
+        january.mon = 0;
+        january.mday = 1;
+        january.hour = 0;
+        january.min = 0;
+        january.sec = 0;
+        january.isdst = -1;
+        let mut july = january;
+        july.mon = 6;
+        // SAFETY: both records are writable and the timezone lock is held.
+        unsafe {
+            c_mktime(&raw mut january);
+            c_mktime(&raw mut july);
+        }
+        (january, july, timezone_name(0, &lock), timezone_name(1, &lock))
+    };
     let standard = january.gmtoff.min(july.gmtoff);
     let summer = january.gmtoff.max(july.gmtoff);
     let daylight = january.isdst != july.isdst;
@@ -897,12 +949,8 @@ fn timezone_values(rt: &mut Rt, module: Value) -> PyResult<()> {
         let value = int::from_i64(rt, value)?;
         crate::module::set(rt, module, name, value)?;
     }
-    // SAFETY: tzset initializes two null-terminated libc-owned timezone names.
-    let first = unsafe { CStr::from_ptr(tzname[0]) }.to_string_lossy();
-    let first = string::from_str(rt, &first)?;
-    // SAFETY: same tzname contract as above.
-    let second = unsafe { CStr::from_ptr(tzname[1]) }.to_string_lossy();
-    let second = string::from_str(rt, &second)?;
+    let first = string::from_str(rt, &first.to_string_lossy())?;
+    let second = string::from_str(rt, &second.to_string_lossy())?;
     let names = tuple::from_slice(rt, &[first, second])?;
     crate::module::set(rt, module, "tzname", names)
 }

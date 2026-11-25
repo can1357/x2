@@ -71,3 +71,33 @@ fn errors_exit_codes_and_terminate_in_workers() {
 fn web_worker_global_and_worker_scope_events() {
     check_against("web_worker", "web_worker.bun.out");
 }
+
+/// x2-only: every worker imports Python's native time module in its own VM.
+#[test]
+fn python_time_initializes_concurrently_in_workers() {
+    check_threaded_timezone("timezone_import.js");
+}
+
+#[test]
+fn python_threads_can_refresh_and_format_timezones() {
+    check_threaded_timezone("timezone_threads.py");
+}
+
+fn check_threaded_timezone(probe: &str) {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let data = repo.join("crates/cli/tests/data/node_worker_threads");
+    let output = Command::new(repo.join("tools/timeout.py"))
+        .arg("30")
+        .arg(support::x2())
+        .arg(data.join(probe))
+        .env("TZ", "America/New_York")
+        .output()
+        .expect("run threaded timezone probe");
+    assert!(
+        output.status.success() && output.stdout == b"ok\n",
+        "{probe} ({:?})\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
