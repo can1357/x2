@@ -199,6 +199,11 @@ const percent = (() => {
 	// The "-Internal" variant here has code points as JS strings. The external version used by other files has code points
 	// as JS numbers, like the rest of the codebase.
 	function utf8PercentEncodeCodePointInternal(codePoint, percentEncodePredicate) {
+		// An ASCII code point is its own single UTF-8 byte.
+		if (codePoint.length === 1 && codePoint.charCodeAt(0) < 0x80) {
+			const byte = codePoint.charCodeAt(0);
+			return percentEncodePredicate(byte) ? percentEncode(byte) : codePoint;
+		}
 		const bytes = utf8Encode(codePoint);
 		let output = "";
 		for (const byte of bytes) {
@@ -837,7 +842,7 @@ const parser = (() => {
 			const cStr = isNaN(c) ? undefined : String.fromCodePoint(c);
 
 			// exec state machine
-			const ret = this[`parse ${this.state}`](c, cStr);
+			const ret = stateHandler(this.state).call(this, c, cStr);
 			if (!ret) {
 				break; // terminate algorithm
 			} else if (ret === failure) {
@@ -845,6 +850,17 @@ const parser = (() => {
 				break;
 			}
 		}
+	}
+
+	// The `parse <state>` method of the prototype, without building its name per code point.
+	const stateHandlers = new Map<string, Function>();
+	function stateHandler(state: string): Function {
+		let handler = stateHandlers.get(state);
+		if (handler === undefined) {
+			handler = URLStateMachine.prototype[`parse ${state}`];
+			stateHandlers.set(state, handler);
+		}
+		return handler;
 	}
 
 	URLStateMachine.prototype["parse scheme start"] = function parseSchemeStart(c, cStr) {
@@ -1714,6 +1730,32 @@ const parser = (() => {
 		};
 	}
 
+	// `file:///` and an absolute path of segments the path state copies unchanged: no
+	// percent-encoding, `.`/`..` segment, backslash, Windows drive quirk, query or fragment.
+	function parseSimpleFileURL(input) {
+		const len = input.length;
+		if (len < 8 || !input.startsWith("file:///")) return null;
+		const path = [];
+		let segStart = 8;
+		for (let pos = 8; pos <= len; pos++) {
+			const c = pos < len ? input.charCodeAt(pos) : 0x2f;
+			if (c === 0x2f) {
+				const seg = input.slice(segStart, pos);
+				if (seg === "." || seg === "..") return null;
+				path.push(seg);
+				segStart = pos + 1;
+			} else if (!(
+				(c >= 0x61 && c <= 0x7a) ||
+				(c >= 0x41 && c <= 0x5a) ||
+				(c >= 0x30 && c <= 0x39) ||
+				c === 0x2d || c === 0x5f || c === 0x2e || c === 0x7e || c === 0x3a || c === 0x40 || c === 0x21 || c === 0x24 || c === 0x26 || c === 0x27 || c === 0x28 || c === 0x29 || c === 0x2a || c === 0x2b || c === 0x2c || c === 0x3b || c === 0x3d
+			)) {
+				return null;
+			}
+		}
+		return { scheme: "file", username: "", password: "", host: "", port: null, path, query: null, fragment: null };
+	}
+
 	// Cache only whole, base-independent parses. Limit key size as well as entry count
 	// so a few very large URLs cannot remain live indefinitely.
 	const parseCache = new Map<string, URLRecord | null>();
@@ -1728,7 +1770,7 @@ const parser = (() => {
 		const cacheable = input.length <= 2048;
 		let record = cacheable ? parseCache.get(input) : undefined;
 		if (record === undefined) {
-			record = parseSimpleHttpURL(input);
+			record = parseSimpleHttpURL(input) ?? parseSimpleFileURL(input);
 			if (record === null) {
 				const usm = new URLStateMachine(input);
 				record = usm.failure ? null : usm.url;

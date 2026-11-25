@@ -89,6 +89,8 @@ mod js_error;
 mod native_entry;
 mod runtime_native;
 mod wyhash;
+mod path_normalize;
+mod units;
 mod yaml;
 mod worker;
 mod trace_leaf;
