@@ -296,8 +296,9 @@ impl CollectionMethod {
 
     /// [`Self::run`] where nothing has to be called, for the interpreter's fast variant:
     /// a key that needs no normalizing, hashing or comparison of contents
-    /// ([`Key::leaf`]), and a store that replaces a value or fills spare capacity. `None`
-    /// leaves the operation, with nothing changed, for [`Self::run`].
+    /// ([`Key::leaf`]), a store that replaces a value or fills spare capacity, and a removal
+    /// that does not compact. `None` leaves the operation, with nothing changed, for
+    /// [`Self::run`].
     ///
     /// # Safety
     /// As [`Self::run`].
@@ -333,7 +334,7 @@ impl CollectionMethod {
                 // SAFETY: no barrier is needed, tested just above with nothing run since.
                 if unsafe { table.set_leaf(rt, key, value) } { Some(receiver) } else { None }
             }
-            Self::Delete => None,
+            Self::Delete => table.delete_leaf(rt, key).map(Value::from_bool),
         }
     }
 
@@ -842,7 +843,9 @@ pub(super) fn trace_store(
 }
 
 // The guarded trace operations: the trace proved the receiver's exact class and its storage's
-// table class ([`trace_classes`]), so they only normalize the key and touch the table.
+// table class ([`trace_classes`]), so they only normalize the key and touch the table. Each
+// stays out of line: inlined, it would widen the prologue of the trace's collection dispatch
+// (`JsLeaf::run_on_table`) for every operation.
 
 /// The exact class of `this` and the private table class of its storage, the two classes a
 /// trace guards before it runs a collection operation on the table directly; `None` unless
@@ -911,6 +914,7 @@ unsafe fn guarded(storage: &Value) -> &Table {
 ///
 /// # Safety
 /// As [`guarded`].
+#[inline(never)]
 pub(super) unsafe fn guarded_probe(rt: &Rt, storage: Value, key: Value) -> Option<Option<Value>> {
     let key = Key::fast(rt, key)?;
     // SAFETY: caller contract.
@@ -921,6 +925,7 @@ pub(super) unsafe fn guarded_probe(rt: &Rt, storage: Value, key: Value) -> Optio
 ///
 /// # Safety
 /// As [`guarded`].
+#[inline(never)]
 pub(super) unsafe fn guarded_store(
     rt: &mut Rt,
     storage: Value,
@@ -959,6 +964,7 @@ pub unsafe fn trace_table_delete(rt: &mut Rt, storage: Value, slot: usize) {
 ///
 /// # Safety
 /// As [`guarded`].
+#[inline(never)]
 pub(super) unsafe fn guarded_delete(rt: &mut Rt, storage: Value, key: Value) -> Option<bool> {
     let key = Key::fast(rt, key)?;
     // SAFETY: caller contract.

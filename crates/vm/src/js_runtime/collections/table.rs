@@ -8,9 +8,10 @@
 //! objects, SameValueZero for numbers, `true` distinct from `1`).
 //!
 //! Entries stay in insertion order in one vector; a deletion leaves a hole until the table
-//! compacts. Each entry carries an increasing sequence number, so a [`Cursor`] that saw
-//! compaction or `clear` resumes at the first entry at or after its next sequence number:
-//! entries added during iteration are visited, deleted ones are not.
+//! compacts, except that the newest entry, once its bucket is cleared, is dropped. Each
+//! entry carries an increasing sequence number, so a [`Cursor`] that saw compaction, such a
+//! drop or `clear` resumes at the first entry at or after its next sequence number: entries
+//! added during iteration are visited, deleted ones are not.
 //!
 //! Remember the last query, even if it matched a distinct equal string or BigInt. Repeating
 //! that query reuses the slot; deleting it leaves the slot ready for reinsertion. A head
@@ -25,11 +26,12 @@ use std::mem::{offset_of, size_of};
 use abi::Value;
 use gc::Tracer;
 use objects::compare::RichOp;
+use objects::int::BigInt;
 use objects::native::{self, NativeObject};
 use objects::string::{self, Str};
 use objects::{ErrArg, Exc, Gc, PyResult, Rt, int, numeric, object_of};
 
-use super::super::{bigint, number_value, ops_helpers, symbols};
+use super::super::{bigint, ops_helpers, symbols};
 
 /// An index slot holding no entry.
 const EMPTY: u32 = u32::MAX;
@@ -78,9 +80,9 @@ impl Key {
         })
     }
 
-    /// [`Key::fast`] where it calls nothing: an immediate that is no float, a string whose
-    /// hash is cached, or another heap value that is no integer. `None` for the rest (a
-    /// float or integer object to normalize, a string to hash).
+    /// [`Key::fast`] where it calls nothing: an immediate (a float normalized in place), a
+    /// string whose hash is cached, a JS `BigInt`, or another heap value that is no integer.
+    /// `None` for the rest (a Python integer object to normalize, a string to hash).
     #[inline(always)]
     pub(super) fn leaf(value: Value) -> Option<Self> {
         if value.is_int() {
@@ -92,10 +94,45 @@ impl Key {
                 None => None,
             };
         }
-        if value.is_float() || value.is_bigint() || int::js_object(value).is_some() {
+        if value.is_float() {
+            return Some(Self::float(value.as_f64()));
+        }
+        if value.is_bigint() {
             return None;
         }
+        if let Some(object) = int::js_object(value) {
+            return Some(Self::js_bigint_leaf(value, object));
+        }
         Some(Self::mix(value, value.to_bits()))
+    }
+
+    /// [`Self::js_bigint`] out of the interpreter's inlined leaves.
+    #[inline(never)]
+    fn js_bigint_leaf(value: Value, object: Gc<BigInt>) -> Self {
+        Self::js_bigint(value, object)
+    }
+
+    /// The key of the JS `BigInt` `value` (`object`), hashed by its value: `SameValueZero`
+    /// compares `BigInt`s by value. Pure arithmetic on the digits.
+    #[inline]
+    fn js_bigint(value: Value, object: Gc<BigInt>) -> Self {
+        // A value that fits `i128` is always stored inline, so an inline and a wide BigInt are
+        // never equal and each may hash its own way: an inline one by its two words.
+        let raw = match object.inline() {
+            Some(wide) => (wide as u64).wrapping_add(((wide >> 64) as u64).wrapping_mul(HASH_MULTIPLIER as u64)),
+            None => int::hash(value) as u64,
+        };
+        // Keep small n and n BigInt in different hash domains: they cannot be SameValueZero,
+        // even when their integer payloads coincide.
+        Self::mix(value, raw ^ Value::TAGGED_MIN)
+    }
+
+    /// The key of the number `number`, kept out of the interpreter's inlined leaves.
+    #[inline(never)]
+    fn float(number: f64) -> Self {
+        let normalized = normalize_number(number);
+        let raw = if normalized.is_int() { normalized.as_int() as u64 } else { normalized.to_bits() };
+        Self::mix(normalized, raw)
     }
 
     /// A normalized key with its hash.
@@ -108,14 +145,10 @@ impl Key {
             // The runtime's salted content hash is already distributed.
             return Self { value, hash: string::hash(rt, text) as u64 };
         }
-        let raw = if let Some(integer) = bigint::integer(value) {
-            // Keep small n and n BigInt in different hash domains: they cannot
-            // be SameValueZero, even when their integer payloads coincide.
-            int::hash(integer) as u64 ^ Value::TAGGED_MIN
-        } else {
-            value.to_bits()
-        };
-        Self::mix(value, raw)
+        if let Some(object) = int::js_object(value) {
+            return Self::js_bigint(value, object);
+        }
+        Self::mix(value, value.to_bits())
     }
 
     /// The key `value` with its hash spread from `raw`.
@@ -131,14 +164,37 @@ impl Key {
     }
 }
 
+/// The `SameValueZero` form of a number: `number_value`'s, with `-0` as `+0` and every NaN
+/// the canonical one. The integral test is a conversion round trip, not `fract` (a libm
+/// call on x86-64).
+#[inline(always)]
 fn normalize_number(number: f64) -> Value {
-    if number == 0.0 {
-        number_value(0.0)
-    } else if number.is_nan() {
-        Value::from_f64(f64::NAN)
-    } else {
-        number_value(number)
+    // `as` saturates and turns NaN into 0, so the round trip holds exactly for integral
+    // values, `-0` included (it compares equal to `0`).
+    let int = number as i64;
+    if int as f64 == number
+        && int.unsigned_abs() < 1 << 46
+        && let Some(value) = Value::int(int)
+    {
+        return value;
     }
+    // What `number_value` makes of the rest: the float itself.
+    Value::from_f64(if number.is_nan() { f64::NAN } else { number })
+}
+
+/// [`same_key`] of two distinct keys with equal hashes, the second a [`Key::leaf`] heap key,
+/// where it calls nothing: two strings short enough for [`string::eq_short`] or two JS
+/// `BigInt`s by value; `None` for longer strings. Out of the interpreter's inlined leaves,
+/// which reach it for equal strings and `BigInt`s and full-hash collisions only.
+#[inline(never)]
+fn same_leaf_key(stored: Value, query: Value) -> Option<bool> {
+    if let Some(text) = Gc::<Str>::exact(query) {
+        return match Gc::<Str>::exact(stored) {
+            Some(stored) => string::eq_short(text, stored),
+            None => Some(false),
+        };
+    }
+    Some(int::js_object(query).is_some() && same_key(stored, query))
 }
 
 /// SameValueZero on normalized keys.
@@ -319,7 +375,8 @@ pub(super) struct Table {
     /// No live entry precedes this position, so a fresh cursor starts here.
     head: Cell<usize>,
     next_seq: Cell<u64>,
-    /// Counts the times entry positions moved (compaction, `clear`).
+    /// Counts the times entry positions moved (compaction, `clear`) or one past the end was
+    /// freed for another entry (dropping the newest).
     epoch: Cell<u64>,
     trace_layout: Cell<TraceLayout>,
 }
@@ -473,18 +530,17 @@ impl Table {
         self.find(rt, key).is_some()
     }
 
-    /// The entry of a [`Key::leaf`] key, or the empty slot that ends its probe (0 in a table
-    /// without an index), found without a call and without touching the hint. `None` when
-    /// only a comparison that calls can tell: a string key met another string with its
+    /// The slot and entry of a [`Key::leaf`] key, or the empty slot that ends its probe (0 in
+    /// a table without an index), found without a call and without touching the hint. `None`
+    /// when only a comparison that calls can tell: a string key met another string with its
     /// hash that is too long to compare here ([`string::eq_short`]).
     #[inline(always)]
-    fn peek(&self, key: Key) -> Option<Result<&Entry, usize>> {
+    fn peek(&self, key: Key) -> Option<Result<(usize, &Entry), usize>> {
         // SAFETY: as in `probe`.
         let (slots, entries) = unsafe { (&*self.slots.as_ptr(), &*self.entries.as_ptr()) };
         let Some(mask) = slots.len().checked_sub(1) else {
             return Some(Err(0));
         };
-        let text = Gc::<Str>::exact(key.value);
         let mut slot = home(key.hash, mask);
         loop {
             // SAFETY: as in `probe`.
@@ -497,14 +553,13 @@ impl Table {
             if entry.hash == key.hash {
                 // An indexed hole's flipped hash and UNBOUND key match no guest key.
                 if entry.key.to_bits() == key.value.to_bits() {
-                    return Some(Ok(entry));
+                    return Some(Ok((slot, entry)));
                 }
-                // Only two strings are the same key without being the same object.
-                if let Some(text) = text
-                    && let Some(stored) = Gc::<Str>::exact(entry.key)
-                {
-                    match string::eq_short(text, stored) {
-                        Some(true) => return Some(Ok(entry)),
+                // Only two strings or two BigInts are the same key without being the same
+                // object.
+                if key.value.is_heap() {
+                    match same_leaf_key(entry.key, key.value) {
+                        Some(true) => return Some(Ok((slot, entry))),
                         Some(false) => {}
                         None => return None,
                     }
@@ -519,7 +574,7 @@ impl Table {
     #[inline(always)]
     pub(super) fn get_leaf(&self, key: Key) -> Option<Option<Value>> {
         match self.peek(key) {
-            Some(Ok(entry)) => Some(Some(entry.value.get())),
+            Some(Ok((_, entry))) => Some(Some(entry.value.get())),
             Some(Err(_)) => Some(None),
             None => None,
         }
@@ -536,10 +591,10 @@ impl Table {
     }
 
     /// [`Self::set`] of a [`Key::leaf`] key where it calls nothing: the value of an existing
-    /// entry is replaced, a new entry goes into spare capacity. `false` leaves the table
-    /// unchanged for [`Self::set`]: [`Self::peek`] cannot tell, or the append needs what
-    /// [`Self::append`] does out of line (a larger index or entry buffer, a reusable hole,
-    /// the cursor index).
+    /// entry is replaced, a new entry goes into spare capacity and the empty slot ending its
+    /// probe. `false` leaves the table unchanged for [`Self::set`]: [`Self::peek`] cannot
+    /// tell, or the append needs what [`Self::append`] does out of line (a larger index or
+    /// entry buffer, a rebuilt index that drops the indexed holes, the cursor index).
     ///
     /// # Safety
     /// The store needs no barrier: neither `key` nor `value` is a heap reference, or the
@@ -547,7 +602,7 @@ impl Table {
     #[inline(always)]
     pub(super) unsafe fn set_leaf(&self, rt: &Rt, key: Key, value: Value) -> bool {
         let slot = match self.peek(key) {
-            Some(Ok(entry)) => {
+            Some(Ok((_, entry))) => {
                 entry.value.set(value);
                 return true;
             }
@@ -560,7 +615,14 @@ impl Table {
             unsafe { (&mut *self.slots.as_ptr(), &mut *self.entries.as_ptr(), &*self.live_index.as_ptr()) };
         let live = self.live.get() + 1;
         let pos = entries.len();
-        if live * 2 > slots.len() || self.indexed_holes.get() != 0 || pos >= EMPTY as usize || cursor_index.is_some() {
+        // The index stays at most half live and, with its indexed holes (which an LRU's
+        // deletions leave), three quarters occupied, as `append` keeps it.
+        let len = slots.len();
+        if live * 2 > len
+            || live + self.indexed_holes.get() > len - len / 4
+            || pos >= EMPTY as usize
+            || cursor_index.is_some()
+        {
             return false;
         }
         let Some(spare) = entries.spare_capacity_mut().first_mut() else {
@@ -577,6 +639,30 @@ impl Table {
         self.remember(rt, key.value, slot, pos as u32);
         self.live.set(live);
         true
+    }
+
+    /// [`Self::delete`] of a [`Key::leaf`] key where it calls nothing and moves no entry:
+    /// whether it was present, `None` with nothing changed when [`Self::peek`] cannot tell
+    /// or the removal would compact. Like [`Self::delete_noalloc`] it leaves the key's slot
+    /// as the hint's known vacancy, for a reinsertion of the key.
+    // Out of line: the interpreter's leaf handler inlines the other leaves, and this one would
+    // crowd their registers; the removal calls out anyway.
+    #[inline(never)]
+    pub(super) fn delete_leaf(&self, rt: &Rt, key: Key) -> Option<bool> {
+        let Ok((slot, _)) = self.peek(key)? else {
+            return Some(false);
+        };
+        let live = self.live.get() - 1;
+        let mut entries = self.entries.borrow_mut();
+        if Self::needs_compaction(entries.len(), live) {
+            return None;
+        }
+        // SAFETY: `peek` found the key at this slot of the index.
+        let pos = unsafe { *(&*self.slots.as_ptr()).get_unchecked(slot) } as usize;
+        let epoch = if key.value.is_heap() { rt.heap().collection_count() } else { 0 };
+        let hint = Hint { bits: key.value.to_bits(), epoch, slot, pos: EMPTY };
+        self.remove_entry(&mut entries, slot, pos, live, hint);
+        Some(true)
     }
 
     /// Compare insertion-ordered entries without materializing JS iterators. Probe by
@@ -631,7 +717,9 @@ impl Table {
     /// Commit an inline probe's hit. Unlike `find` the inline probe did not update
     /// the hint: do not retain an unrelated query as a remembered vacancy.
     pub(super) fn delete_probed(&self, rt: &mut Rt, owner: Value, slot: usize) {
-        let pos = self.slots.borrow()[slot] as usize;
+        // SAFETY: the inline probe found a live entry in this slot of the index, which has
+        // not changed since.
+        let pos = unsafe { *(&*self.slots.as_ptr()).get_unchecked(slot) } as usize;
         let live = self.live.get() - 1;
         let mut entries = self.entries.borrow_mut();
         if Self::needs_compaction(entries.len(), live) {
@@ -673,19 +761,20 @@ impl Table {
 
     fn append(&self, rt: &mut Rt, owner: Value, key: Key, value: Value, mut slot: usize) -> PyResult<()> {
         let live = self.live.get() + 1;
-        let mut entries = self.entries.borrow_mut();
+        // SAFETY: Table is thread-confined, no caller holds a borrow of either buffer, and
+        // nothing runs guest code, allocates on the GC heap or reenters the table before the
+        // last use of both references (the entry count stored below).
+        let (entries, slots) = unsafe { (&mut *self.entries.as_ptr(), &mut *self.slots.as_ptr()) };
         let pos = entries.len();
         let Some(index) = u32::try_from(pos).ok().filter(|&index| index != EMPTY) else {
-            drop(entries);
             return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
         };
-        let mut slots = self.slots.borrow_mut();
         let holes = self.indexed_holes.get();
         let reuse = holes != 0 && slots[slot] != EMPTY;
         let reindex = live * 2 > slots.len()
             || (!reuse && live + holes > slots.len() - slots.len() / 4);
         if reindex {
-            Self::reindex(&mut slots, &entries, live);
+            Self::reindex(slots, entries, live);
             self.indexed_holes.set(0);
             let mask = slots.len() - 1;
             slot = home(key.hash, mask);
@@ -703,8 +792,6 @@ impl Table {
         slots[slot] = index;
         self.remember(rt, key.value, slot, index);
         self.live.set(live);
-        drop(slots);
-        drop(entries);
 
         let mut capacity_changed = layout_changed;
         if let Some(index) = self.live_index.borrow_mut().as_mut() {
@@ -752,18 +839,32 @@ impl Table {
     }
 
     #[inline]
-    fn remove_entry(&self, entries: &mut [Entry], slot: usize, pos: usize, live: usize, hint: Hint) {
+    fn remove_entry(&self, entries: &mut Vec<Entry>, slot: usize, pos: usize, live: usize, hint: Hint) {
         self.hint.set(hint);
+        // SAFETY: Table is thread-confined; the caller holds only the entries, and nothing
+        // here reenters the table, so these are the only references to the index and the
+        // cursor index until this returns.
+        let (slots, cursor_index) = unsafe { (&mut *self.slots.as_ptr(), &mut *self.live_index.as_ptr()) };
         // The following empty bucket proves that no other key probes across
         // this one. Otherwise leave its position readable by the JIT's TPROBE.
-        let mut slots = self.slots.borrow_mut();
-        if slots[(slot + 1) & (slots.len() - 1)] == EMPTY {
+        let unindexed = slots[(slot + 1) & (slots.len() - 1)] == EMPTY;
+        if unindexed {
             slots[slot] = EMPTY;
         } else {
             self.indexed_holes.set(self.indexed_holes.get() + 1);
         }
-        if let Some(index) = self.live_index.borrow_mut().as_mut() {
+        if let Some(index) = cursor_index {
             index.remove(pos);
+        }
+        if unindexed && pos + 1 == entries.len() {
+            // The newest entry, which no bucket names any more, leaves no hole: deleting and
+            // re-adding the last key (a toggle, a stack) never compacts. Its position will
+            // name the next entry, so cursors past it re-find theirs by sequence number.
+            entries.pop();
+            self.epoch.set(self.epoch.get() + 1);
+            self.head.set(self.head.get().min(pos));
+            self.live.set(live);
+            return;
         }
         entries[pos].key = Value::UNBOUND;
         entries[pos].value.set(Value::UNBOUND);
@@ -1048,6 +1149,37 @@ mod tests {
                 table.hint.set(super::Hint { bits: b.value.to_bits(), ..stale });
                 assert_eq!(table.get(rt, b), Some(Value::FALSE));
             }
+        });
+    }
+
+    #[test]
+    fn dropping_the_newest_entry_leaves_no_hole_and_cursors_see_the_next_one() {
+        let mut vm = crate::Interpreter::new(Default::default()).expect("interpreter");
+        let rt = &mut vm.main_context_mut().rt;
+        let ty = super::super::private_type(rt, &super::super::TABLE_TYPE).expect("table type");
+        abi::rooted(rt, 1, |rt, roots| {
+            roots.set(0, super::native::alloc(rt, ty, Table::default()).expect("table"));
+            let owner = roots[0];
+            let table = super::of(&owner);
+            let key = |n| Key { value: Value::int(n).unwrap(), hash: n as u64 };
+            for k in [key(1), key(2)] {
+                table.set(rt, owner, k, k.value).unwrap();
+            }
+            let mut cursor = table.start();
+            assert_eq!(table.next(rt, owner, &mut cursor), Some((key(1).value, key(1).value)));
+            assert_eq!(table.next(rt, owner, &mut cursor), Some((key(2).value, key(2).value)));
+            assert!(table.delete(rt, owner, key(2)));
+            assert_eq!(table.entries.borrow().len(), 1);
+            assert_eq!(table.indexed_holes.get(), 0);
+            // The position the cursor stands on now names the re-added key.
+            table.set(rt, owner, key(2), Value::TRUE).unwrap();
+            assert_eq!(table.next(rt, owner, &mut cursor), Some((key(2).value, Value::TRUE)));
+            assert_eq!(table.next(rt, owner, &mut cursor), None);
+            // Deleting the only entry resets the head for a fresh cursor.
+            assert!(table.delete(rt, owner, key(2)));
+            assert!(table.delete(rt, owner, key(1)));
+            table.set(rt, owner, key(3), Value::FALSE).unwrap();
+            assert_eq!(table.next(rt, owner, &mut table.start()), Some((key(3).value, Value::FALSE)));
         });
     }
 

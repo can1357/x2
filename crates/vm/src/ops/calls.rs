@@ -360,6 +360,7 @@ const LEAF_COLLECTION: u32 = MethodLeaf::END - 1;
 const LEAF_MAP_GET: u32 = LEAF_COLLECTION + CollectionMethod::Get as u32;
 const LEAF_MAP_SET: u32 = LEAF_COLLECTION + CollectionMethod::Set as u32;
 const LEAF_MAP_HAS: u32 = LEAF_COLLECTION + CollectionMethod::Has as u32;
+const LEAF_MAP_DELETE: u32 = LEAF_COLLECTION + CollectionMethod::Delete as u32;
 const LEAF_SET_ADD: u32 = LEAF_COLLECTION + CollectionMethod::Add as u32;
 /// The leaf of `list.append`.
 const LEAF_LIST_APPEND: u32 = LEAF_SET_ADD + 1;
@@ -1021,9 +1022,7 @@ fn plan_call(
             } else if receiver_type == defining
                 && let Some(method) = CollectionMethod::plan(rt, receiver_type, def)
             {
-                // A removal has no call-free form: its site keeps the generic variant's leaf.
-                let leaf = if matches!(method, CollectionMethod::Delete) { 0 } else { LEAF_COLLECTION + method as u32 };
-                (method as u32) << MAP_METHOD_SHIFT | leaf << LEAF_SHIFT
+                (method as u32) << MAP_METHOD_SHIFT | (LEAF_COLLECTION + method as u32) << LEAF_SHIFT
             } else {
                 0
             };
@@ -2337,6 +2336,8 @@ unsafe fn site_leaf(
         },
         LEAF_MAP_GET => unsafe { CollectionMethod::Get.run_leaf(rt, receiver, first, Value::UNDEFINED) },
         LEAF_MAP_HAS => unsafe { CollectionMethod::Has.run_leaf(rt, receiver, first, Value::UNDEFINED) },
+        // SAFETY: as for the other Map/Set arms.
+        LEAF_MAP_DELETE => unsafe { CollectionMethod::Delete.run_leaf(rt, receiver, first, Value::UNDEFINED) },
         LEAF_SET_ADD => unsafe { CollectionMethod::Add.run_leaf(rt, receiver, first, Value::UNDEFINED) },
         LEAF_MAP_SET => unsafe { CollectionMethod::Set.run_leaf(rt, receiver, first, arg(2)) },
         _ => match MethodLeaf::from_id(leaf) {
