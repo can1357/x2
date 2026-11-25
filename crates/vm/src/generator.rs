@@ -231,6 +231,9 @@ pub const AWAITED: u32 = 1 << 2;
 /// [`GenCore::flags`] bit owned by finalization: the object is registered with the heap's
 /// finalizer list (gc.md "Phase 7 design" (d)).
 pub const FINALIZER_REGISTERED: u32 = 1 << 8;
+/// [`GenCore::flags`] bit set at allocation: the body is JavaScript code (so a resume
+/// without a sent value tests one word, not the function's code flags).
+pub const JS_BODY: u32 = 1 << 9;
 
 /// The state shared by the three families; the slot image follows it inline.
 #[repr(C)]
@@ -915,6 +918,9 @@ fn alloc_object(rt: &mut Rt, kind: GenKind, function: Gc<Function>) -> PyResult<
     object.exc.set_owner(object.header_ptr());
     object.send_slot.set(NO_SEND_SLOT);
     object.state.set(GenState::Created);
+    if code.has_flags(CodeFlags::JS) {
+        object.flags.set(JS_BODY);
+    }
     if kind == GenKind::Coroutine {
         // A coroutine that is never awaited warns when it dies.
         register_finalizer(rt, object);
@@ -1360,7 +1366,7 @@ pub unsafe fn resume_from_send(
 /// frames take the internal initial None sentinel, and Python iterators send None.
 #[inline]
 pub(crate) fn iter_send_value(object: AnyGen, js_caller: bool) -> Value {
-    if js_caller && object.state() == GenState::Suspended && object.func().code().has_flags(CodeFlags::JS) {
+    if js_caller && object.state() == GenState::Suspended && object.flags() & JS_BODY != 0 {
         Value::UNDEFINED
     } else {
         Value::NONE
@@ -1728,20 +1734,51 @@ pub unsafe fn running(base: *mut Value) -> AnyGen {
 /// [`copy_words`]); a larger live image takes the generic variant and `copy_values`.
 pub const LEAF_SLOTS: usize = 16;
 
-/// Copies `count` values a word at a time.
+/// Copies `count` (at most [`LEAF_SLOTS`]) values in fixed-size chunks, one per bit of
+/// `count`.
 ///
-/// The volatile stores keep this a short inline loop: `copy_values` (or a plain loop, which
-/// LLVM turns into one) has a `memcpy` arm whose call gives every handler that inlines it a
-/// stack frame. For the at most [`LEAF_SLOTS`] slots of a fast resume or suspension.
+/// Each chunk is a constant-size copy, so it stays a few inline vector moves:
+/// `copy_values` (or a loop, which LLVM turns into an unrolled one or a `memcpy` call) has a
+/// `memcpy` arm whose call would give every handler that inlines it a stack frame, and a
+/// word loop costs a compare and a branch per word. For the slots of a fast resume or
+/// suspension.
 ///
 /// # Safety
-/// `source..source + count` is readable, `target..target + count` writable, and they do not
-/// overlap.
+/// `count <= LEAF_SLOTS`; `source..source + count` is readable, `target..target + count`
+/// writable, and they do not overlap.
 #[inline(always)]
 unsafe fn copy_words(source: *const Value, target: *mut Value, count: usize) {
-    for index in 0..count {
+    const _: () = assert!(LEAF_SLOTS == 16, "one chunk per bit of a count up to 16");
+    debug_assert!(count <= LEAF_SLOTS);
+    let (mut source, mut target) = (source, target);
+    // SAFETY: the chunks taken sum to `count` (caller contract).
+    unsafe {
+        copy_chunk::<16>(&mut source, &mut target, count);
+        copy_chunk::<8>(&mut source, &mut target, count);
+        copy_chunk::<4>(&mut source, &mut target, count);
+        copy_chunk::<2>(&mut source, &mut target, count);
+        copy_chunk::<1>(&mut source, &mut target, count);
+    }
+}
+
+/// [`copy_words`]' chunk of `N` values (a power of two), taken when `count` has that bit;
+/// both cursors move past it.
+///
+/// # Safety
+/// As [`copy_words`], for the chunk at the cursors.
+#[inline(always)]
+unsafe fn copy_chunk<const N: usize>(
+    source: &mut *const Value,
+    target: &mut *mut Value,
+    count: usize,
+) {
+    if count & N != 0 {
         // SAFETY: caller contract.
-        unsafe { target.add(index).write_volatile(source.add(index).read()) };
+        unsafe {
+            source.copy_to_nonoverlapping(*target, N);
+            *source = source.add(N);
+            *target = target.add(N);
+        }
     }
 }
 
@@ -1766,7 +1803,7 @@ unsafe fn clear_words(target: *mut Value, count: usize) {
 /// # Safety
 /// `st` is a running handler's state in a `GEN` frame.
 #[inline(always)]
-pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: usize) -> Ctl {
+pub unsafe fn suspend<O: Operands>(st: &mut St, o: O, value: Value, send_slot: usize) -> Ctl {
     // SAFETY: caller contract.
     let object = unsafe { running(st.base) };
     // SAFETY: `st.th` is the running thread.
@@ -1778,10 +1815,7 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
     let (next_pc, mut yield_pc) = unsafe { (code.pc_of(st.pc), code.pc_of(o.start())) };
     // A delegated YIELD without a WIDE prefix resumes at its SEND, the two words before it
     // (codegen.md §1.5.10); a WIDE one at the next instruction (its `JMP` back to the SEND).
-    // SAFETY: `o.start()` is this instruction's first word.
-    let first = unsafe { *o.start() };
-    // Byte compares: `Ins::op` decodes through the whole opcode table.
-    let mut resume_pc = if first.op_byte() == Op::YIELD as u8 && first.c() == YIELD_DELEGATED as usize {
+    let mut resume_pc = if !O::WIDE && o.c() == YIELD_DELEGATED as usize {
         yield_pc - 2
     } else {
         next_pc
@@ -1791,6 +1825,11 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
     if info.flags() & (INFO_JS_NEXT | INFO_JS_ASYNC_RESUMER | INFO_JOB_RESUMER) != 0 {
         // Iterator-result allocation and a JS request's or job's completion belong to the
         // published generic handler.
+        generic!(st, o);
+    }
+    if info.flags() & !FAST_YIELD_RESUMERS != 0 {
+        // The other resumers' deliveries call out of line; one test keeps them out of the
+        // fast variant, which so needs no stack frame.
         generic!(st, o);
     }
     let mut flag = o.c() as u32;
@@ -1860,7 +1899,21 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
     // Without a frame object nothing above is ever read, so nothing is cleared; with one,
     // `[live, image_top)` becomes `None` (the slots past the previous suspension's live top
     // are `None` already), so suspension is O(live), not O(frame).
-    let live = code.live_top(yield_pc).min(object.nslots());
+    // The live top comes from the K block's yield entries, else from the code's live-top
+    // table (inline, recorded for the next suspension here); only code whose table is not
+    // computed yet computes it, in the generic variant, so the fast variant stays a leaf
+    // (nothing but the idempotent record was written yet).
+    // SAFETY: `st.kbase` is the running generator frame's `K[0]`.
+    let live = if let Some(live) = unsafe { crate::code::cached_yield_top(st.kbase, yield_pc) } {
+        live
+    } else if let Some(live) = code.known_live_top(yield_pc) {
+        code.record_yield_top(yield_pc, live);
+        live
+    } else {
+        generic!(st, o);
+        code.yield_live_top(yield_pc)
+    }
+    .min(object.nslots());
     let stale = if object.frame().is_none() {
         0
     } else {
@@ -1928,7 +1981,7 @@ pub unsafe fn suspend(st: &mut St, o: impl Operands, value: Value, send_slot: us
     // rather than decoding the instruction again through the newly suspended object.
     let completion = Completion::Yielded { flag, elided_await: flag != o.c() as u32 };
     // SAFETY: caller contract.
-    let ctl = unsafe { deliver(st, object, value, completion) };
+    let ctl = unsafe { deliver(st, object, value, completion, info) };
     match latch {
         // SAFETY: `deliver` left the consumer's frame running at its loop header.
         Some(latch) if matches!(ctl, Ctl::Next) => unsafe { count_consumer_loop(st, o, latch) },
@@ -2028,7 +2081,10 @@ pub unsafe fn finish(st: &mut St, value: Value) -> Ctl {
     unsafe { crate::traceback::generator_finished(vm, object, st.base, pc) };
     finish_object(vm, object);
     // SAFETY: caller contract.
-    unsafe { deliver(st, object, value, Completion::Returned) }
+    unsafe {
+        let info = FrameInfo::from_value(frame::header(st.base, INFO_SLOT));
+        deliver(st, object, value, Completion::Returned, info)
+    }
 }
 
 /// Marks the running `object` (whose frame is the innermost) finished: no references kept,
@@ -2140,18 +2196,35 @@ impl Completion {
     }
 }
 
+/// The `GEN` frame flags whose yields the fast `YIELD` delivers: plain `SEND`, `for`-loop,
+/// call, asend and async-for resumes and a native resumer that is no job (with or without a
+/// frame object). The rest take the generic variant.
+const FAST_YIELD_RESUMERS: u16 = frame::INFO_NATIVE_RESUMER
+    | INFO_ITER_RESUMER
+    | INFO_ITER_WIDE
+    | INFO_CALL_RESUMER
+    | INFO_ASEND_RESUMER
+    | INFO_AITER_RESUMER
+    | frame::INFO_FRAME_OBJECT;
+
 /// Pops `object`'s `GEN` frame (uncounting it) and hands `value` to its resumer (see the
-/// module docs). A yield, including one driven by an asend, needs no Python calls.
+/// module docs). A yield, including one driven by an asend, needs no Python calls. `info` is
+/// the frame's header word, passed in so the caller's flag tests carry over.
 ///
 /// # Safety
-/// `st` is a running handler's state in a `GEN` frame.
+/// `st` is a running handler's state in a `GEN` frame whose `INFO` word is `info`.
 #[inline(always)]
-unsafe fn deliver(st: &mut St, object: AnyGen, value: Value, completion: Completion) -> Ctl {
+unsafe fn deliver(
+    st: &mut St,
+    object: AnyGen,
+    value: Value,
+    completion: Completion,
+    info: FrameInfo,
+) -> Ctl {
     // SAFETY: the header words of a GEN frame were written by `push_frame`; `st.th` is the
     // running thread.
     unsafe {
         frame::pop_depth(&mut *st.th);
-        let info = FrameInfo::from_value(frame::header(st.base, INFO_SLOT));
         if info.flags() & frame::INFO_NATIVE_RESUMER != 0 {
             if info.flags() & INFO_JOB_RESUMER != 0 {
                 let yield_flag = match completion {

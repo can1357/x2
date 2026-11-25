@@ -158,6 +158,10 @@ pub const KBASE_BASELINE_SLOT: isize = -9;
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct KBlockHeader {
+    /// `kbase[-12]`, `kbase[-11]`: the live tops of the two `YIELD`s that last suspended this
+    /// code ([`cached_yield_top`]), each `pc << 32 | live_top(pc)`; [`NO_YIELD_TOP`] when
+    /// empty. Handlers fill them ([`Code::yield_live_top`]); untraced, never copied.
+    pub yield_tops: [u64; 2],
     /// `kbase[-10]`: JavaScript binary actions, biased by the first site's absolute PC index.
     /// Null when the code has no specialisable binary operator.
     js_bin: *mut JsBinSite,
@@ -189,7 +193,11 @@ pub struct KBlockHeader {
 
 const _: () = assert!(size_of::<KBlockHeader>().is_multiple_of(size_of::<Value>()));
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(KBLOCK_HEADER_WORDS == 10);
+const _: () = assert!(KBLOCK_HEADER_WORDS == 12);
+
+/// An empty [`KBlockHeader::yield_tops`] entry: its PC half, `u32::MAX`, is no instruction's
+/// (word offsets are below the `u32` word count).
+pub const NO_YIELD_TOP: u64 = u64::MAX;
 
 /// Quickening state of one site (docs/contracts/caches.md §4), shared by every record kind.
 #[repr(C)]
@@ -1706,15 +1714,34 @@ impl Code {
     /// is past its end. A unit may supply a table; otherwise it is computed on first use.
     /// The collector scans exactly these slots of a frame at `pc` and clears the rest.
     pub fn live_top(&self, pc: u32) -> usize {
+        if self.live_tops_narrow.len.get() == 0 && (pc as usize) < self.canon_len() {
+            self.analyses()
+                .tops
+                .get_or_init(|| compiler::live_tops(&CodeLive(self)));
+        }
+        // The table exists now, so the lookup answers.
+        self.known_live_top(pc).unwrap_or_else(|| self.framesize())
+    }
+
+    /// [`Self::live_top`] without computing anything: `None` while the code has neither a
+    /// supplied table nor the computed one. Inline and call-free, for handlers.
+    #[inline(always)]
+    pub fn known_live_top(&self, pc: u32) -> Option<usize> {
         let framesize = self.framesize();
         let index = pc as usize;
         if index >= self.canon_len() {
-            return framesize;
+            return Some(framesize);
         }
         let top = if self.live_tops_narrow.len.get() == 0 {
-            self.analyses()
+            let analyses = self.analyses.get();
+            if analyses.is_null() {
+                return None;
+            }
+            // SAFETY: a non-null `analyses` is the box `Self::analyses` made, alive until
+            // `release`.
+            unsafe { &*analyses }
                 .tops
-                .get_or_init(|| compiler::live_tops(&CodeLive(self)))
+                .get()?
                 .as_ref()
                 .and_then(|tops| tops.get(index))
                 .copied()
@@ -1728,9 +1755,35 @@ impl Code {
                 .get(index)
                 .map(|&top| usize::from(top))
         };
-        top.map_or(framesize, |top| {
+        Some(top.map_or(framesize, |top| {
             top.clamp(self.nlocals().min(framesize), framesize)
-        })
+        }))
+    }
+
+    /// [`Self::live_top`] of the `YIELD` at word `pc`, recorded in the K block's yield
+    /// entries ([`cached_yield_top`]) for the next suspension there.
+    ///
+    /// The newest entry goes first ([`Self::record_yield_top`]), so a body alternating
+    /// between two `YIELD`s finds both. The code has a load block (it runs).
+    pub fn yield_live_top(&self, pc: u32) -> usize {
+        let top = self.live_top(pc);
+        self.record_yield_top(pc, top);
+        top
+    }
+
+    /// Records `top`, the live top of the `YIELD` at word `pc`, as the newest of the K block's
+    /// yield entries (the older one keeps the previous newest). Idempotent cache state: a
+    /// handler may record before it bails to its generic variant.
+    #[inline(always)]
+    pub fn record_yield_top(&self, pc: u32, top: usize) {
+        let header = self.kblock_header();
+        // SAFETY: the K block header lives as long as the code object; it is written only by
+        // the thread that runs the code, between instructions.
+        unsafe {
+            let tops = &raw mut (*header).yield_tops;
+            (*tops)[1] = (*tops)[0];
+            (*tops)[0] = u64::from(pc) << 32 | top as u64;
+        }
     }
 
     /// [`Self::live_top`] for a code pointer, or `None` when `pc` is not inside this code's
@@ -2261,6 +2314,31 @@ pub const unsafe fn kblock_header<'a>(kbase: *const Value) -> &'a KBlockHeader {
     // SAFETY: `KBASE` points just past the header inside the code's K block (caller
     // contract), and the code outlives its frames.
     unsafe { &*kbase.cast::<KBlockHeader>().sub(1) }
+}
+
+/// The recorded live top of the `YIELD` at word `pc` of the code whose K block holds `kbase`.
+///
+/// [`Code::live_top`] when one of the two yield entries ([`KBlockHeader::yield_tops`]) holds
+/// it; `None` sends the caller to [`Code::yield_live_top`].
+///
+/// # Safety
+/// As [`kblock_header`].
+#[inline(always)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "an entry's low half is the live top"
+)]
+pub unsafe fn cached_yield_top(kbase: *const Value, pc: u32) -> Option<usize> {
+    // SAFETY: caller contract.
+    let [newest, older] = unsafe { kblock_header(kbase) }.yield_tops;
+    let key = u64::from(pc);
+    if newest >> 32 == key {
+        Some(newest as u32 as usize)
+    } else if older >> 32 == key {
+        Some(older as u32 as usize)
+    } else {
+        None
+    }
 }
 
 /// The function-entry hot counter of the code whose K block `kbase` points into
@@ -3386,6 +3464,7 @@ fn build_block(
             } else {
                 bin_sites.wrapping_sub(execution.add(binary_first).addr() / size_of::<Ins>())
             },
+            yield_tops: [NO_YIELD_TOP; 2],
             baseline: core::ptr::null(),
             hot_mask: slots as u32 - 1,
             hot_entry: counters.entry,
