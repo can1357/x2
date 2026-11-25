@@ -13,8 +13,7 @@ pub(super) fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
     Ok(())
 }
 
-/// Queries the OS process's current working directory (`libc::getcwd`).
-pub(super) fn process_cwd(rt: &mut Rt) -> PyResult<Vec<u8>> {
+fn cwd(rt: &mut Rt) -> PyResult<Vec<u8>> {
     let mut buffer = vec![0u8; 1024];
     loop {
         // SAFETY: the buffer is writable for its entire advertised length.
@@ -39,155 +38,6 @@ pub(super) fn process_cwd(rt: &mut Rt) -> PyResult<Vec<u8>> {
     }
 }
 
-/// Validates that `candidate` (absolute or relative to process cwd) is an existing,
-/// searchable directory and returns its canonical absolute path bytes (ADR 0207).
-pub(super) fn validate_directory(
-    rt: &mut Rt,
-    candidate: &CStr,
-    filename: Value,
-) -> PyResult<Vec<u8>> {
-    let mut stat = core::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `candidate` is NUL-terminated and `stat` is writable storage.
-    if unsafe { libc::stat(candidate.as_ptr(), stat.as_mut_ptr()) } < 0 {
-        return Err(last_error(rt, filename, Value::NONE));
-    }
-    // SAFETY: `stat` succeeded and initialized the structure.
-    let stat = unsafe { stat.assume_init() };
-    #[cfg_attr(
-        target_os = "linux",
-        expect(clippy::useless_conversion, reason = "`mode_t` is `u16` on macOS")
-    )]
-    let mode = u32::from(stat.st_mode);
-    if mode & u32::from(libc::S_IFMT) != u32::from(libc::S_IFDIR) {
-        return Err(os_error(rt, libc::ENOTDIR, filename, Value::NONE));
-    }
-    // SAFETY: `candidate` is NUL-terminated.
-    if unsafe { libc::access(candidate.as_ptr(), libc::X_OK) } < 0 {
-        return Err(last_error(rt, filename, Value::NONE));
-    }
-    // Canonicalize so `os.getcwd()`, `Path('.').resolve()` and child `pwd` agree.
-    // SAFETY: `realpath(path, NULL)` allocates a NUL-terminated buffer freed with `free`.
-    let real = unsafe { libc::realpath(candidate.as_ptr(), core::ptr::null_mut()) };
-    if !real.is_null() {
-        // SAFETY: `real` is a live NUL-terminated C string from `realpath`.
-        let out = unsafe { CStr::from_ptr(real) }.to_bytes().to_vec();
-        // SAFETY: `real` was allocated by libc `realpath` with a NULL destination.
-        unsafe { libc::free(real.cast()) };
-        return Ok(out);
-    }
-    // Fallback if a parent component is execute-only (unreadable by `realpath`): normalize
-    // lexically against process cwd if still relative.
-    let raw = candidate.to_bytes();
-    let absolute = if raw.starts_with(b"/") {
-        raw.to_vec()
-    } else {
-        let mut base = process_cwd(rt)?;
-        if base != b"/" {
-            base.push(b'/');
-        }
-        base.extend_from_slice(raw);
-        base
-    };
-    Ok(normalize_absolute_bytes(&absolute))
-}
-
-/// Lexically normalizes an absolute POSIX path (`/`-rooted, collapsing `.` and `..`).
-fn normalize_absolute_bytes(path: &[u8]) -> Vec<u8> {
-    let mut parts: Vec<&[u8]> = Vec::new();
-    for part in path.split(|&b| b == b'/') {
-        if part.is_empty() || part == b"." {
-            continue;
-        }
-        if part == b".." {
-            parts.pop();
-        } else {
-            parts.push(part);
-        }
-    }
-    if parts.is_empty() {
-        return b"/".to_vec();
-    }
-    let mut out = Vec::with_capacity(path.len());
-    for part in parts {
-        out.push(b'/');
-        out.extend_from_slice(part);
-    }
-    out
-}
-
-/// Resolves an open directory descriptor `descriptor` to its canonical path and installs it
-/// as this interpreter's private cwd without calling `libc::fchdir` (ADR 0207).
-fn fchdir_private(rt: &mut Rt, descriptor: i32, filename: Value) -> PyResult<Value> {
-    let mut stat = core::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `stat` is writable storage; `fstat` validates the descriptor.
-    if unsafe { libc::fstat(descriptor, stat.as_mut_ptr()) } < 0 {
-        return Err(last_error(rt, filename, Value::NONE));
-    }
-    // SAFETY: `fstat` succeeded.
-    let stat = unsafe { stat.assume_init() };
-    #[cfg_attr(
-        target_os = "linux",
-        expect(clippy::useless_conversion, reason = "`mode_t` is `u16` on macOS")
-    )]
-    let mode = u32::from(stat.st_mode);
-    if mode & u32::from(libc::S_IFMT) != u32::from(libc::S_IFDIR) {
-        return Err(os_error(rt, libc::ENOTDIR, filename, Value::NONE));
-    }
-    let path_bytes = fd_path(rt, descriptor, filename)?;
-    let value = bytes::from_bytes(rt, &path_bytes)?;
-    // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
-    unsafe { VmThread::from_rt(rt) }.set_private_cwd(value);
-    Ok(Value::NONE)
-}
-
-#[cfg(target_os = "macos")]
-fn fd_path(rt: &mut Rt, descriptor: i32, filename: Value) -> PyResult<Vec<u8>> {
-    let mut buf = vec![0_u8; libc::MAXPATHLEN as usize];
-    // SAFETY: `F_GETPATH` writes a NUL-terminated path into a `MAXPATHLEN`-byte buffer.
-    if unsafe { libc::fcntl(descriptor, libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
-        return Err(last_error(rt, filename, Value::NONE));
-    }
-    // SAFETY: `F_GETPATH` NUL-terminated `buf`.
-    let len = unsafe { CStr::from_ptr(buf.as_ptr().cast()) }.to_bytes().len();
-    buf.truncate(len);
-    Ok(buf)
-}
-
-#[cfg(target_os = "linux")]
-fn fd_path(rt: &mut Rt, descriptor: i32, filename: Value) -> PyResult<Vec<u8>> {
-    let link = CString::new(format!("/proc/self/fd/{descriptor}")).expect("ascii path");
-    let mut buf = vec![0_u8; 256];
-    loop {
-        // SAFETY: `buf` is writable for `buf.len()` bytes and `link` is NUL-terminated.
-        let len = unsafe { libc::readlink(link.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-        if len < 0 {
-            return Err(last_error(rt, filename, Value::NONE));
-        }
-        if (len as usize) < buf.len() {
-            buf.truncate(len as usize);
-            return Ok(buf);
-        }
-        let next = buf
-            .len()
-            .checked_mul(2)
-            .ok_or_else(|| rt.raise(Exc::MemoryError, objects::ErrArg::Empty))?;
-        buf.resize(next, 0);
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn fd_path(rt: &mut Rt, _descriptor: i32, filename: Value) -> PyResult<Vec<u8>> {
-    Err(os_error(rt, libc::ENOSYS, filename, Value::NONE))
-}
-
-fn cwd(rt: &mut Rt) -> PyResult<Vec<u8>> {
-    // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
-    if let Some(private) = unsafe { VmThread::from_rt(rt) }.private_cwd() {
-        return Ok(bytes::as_bytes(&private).to_vec());
-    }
-    process_cwd(rt)
-}
-
 fn getcwd(rt: &mut Rt, _: Value) -> PyResult<Value> {
     let data = cwd(rt)?;
     decode_path(rt, &data)
@@ -208,32 +58,54 @@ fn audit_directory(directory: libc::c_int) -> Value {
     .expect("directory descriptor")
 }
 
+/// Whether this interpreter has a private working directory (ADR 0207).
+fn has_private_cwd(rt: &mut Rt) -> bool {
+    // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
+    unsafe { VmThread::from_rt(rt) }.private_cwd().is_some()
+}
+
+/// `chdir`/`fchdir` in an interpreter with a private working directory: `dir` becomes the
+/// interpreter's and the calling thread's; the process's does not change (ADR 0208).
+pub(super) fn chdir_private(
+    rt: &mut Rt,
+    dir: std::io::Result<vm::os_state::Directory>,
+    filename: Value,
+) -> PyResult<Value> {
+    // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
+    match dir.and_then(|dir| unsafe { VmThread::from_rt(rt) }.set_private_cwd(dir)) {
+        Ok(()) => Ok(Value::NONE),
+        Err(error) => Err(os_error(
+            rt,
+            error.raw_os_error().unwrap_or(libc::EIO),
+            filename,
+            Value::NONE,
+        )),
+    }
+}
+
 fn chdir(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [value] = bind(rt, "chdir", args, names, ["path"], 1, 1)?;
-    // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
-    let has_private = unsafe { VmThread::from_rt(rt) }.private_cwd().is_some();
     if !is_path(rt, value) && has_index(rt, value) {
         let descriptor = path_descriptor(rt, value)?;
         audit(rt, "os.chdir", &[value])?;
-        if has_private {
-            return fchdir_private(rt, descriptor, value);
+        if has_private_cwd(rt) {
+            return chdir_private(rt, vm::os_state::Directory::duplicate(descriptor), value);
         }
-        // SAFETY: fchdir validates its integer argument (-1 included, as in CPython 3.15).
-        let result = unsafe { libc::fchdir(descriptor) };
+        let result = vm::os_state::change_process_cwd(|| {
+            // SAFETY: fchdir validates its integer argument (-1 included, as in CPython 3.15).
+            unsafe { libc::fchdir(descriptor) }
+        });
         return status(rt, result, value, Value::NONE);
     }
     let value = path(rt, value, "chdir", PathKind::Descriptor)?;
     audit(rt, "os.chdir", &[value.value])?;
-    if has_private {
-        let resolved = resolve_at(rt, &value.c, libc::AT_FDCWD).into_owned();
-        let canonical = validate_directory(rt, &resolved, value.value)?;
-        let stored = bytes::from_bytes(rt, &canonical)?;
-        // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
-        unsafe { VmThread::from_rt(rt) }.set_private_cwd(stored);
-        return Ok(Value::NONE);
+    if has_private_cwd(rt) {
+        return chdir_private(rt, vm::os_state::Directory::open(&value.c), value.value);
     }
-    // SAFETY: the C path is valid and NUL-terminated for the duration of the call.
-    let result = unsafe { libc::chdir(value.c.as_ptr()) };
+    let result = vm::os_state::change_process_cwd(|| {
+        // SAFETY: the C path is valid and NUL-terminated for the duration of the call.
+        unsafe { libc::chdir(value.c.as_ptr()) }
+    });
     status(rt, result, value.value, Value::NONE)
 }
 
@@ -245,12 +117,13 @@ fn fchdir(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
         "os.chdir",
         &[Value::int(i64::from(descriptor)).expect("descriptor")],
     )?;
-    // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
-    if unsafe { VmThread::from_rt(rt) }.private_cwd().is_some() {
-        return fchdir_private(rt, descriptor, Value::NONE);
+    if has_private_cwd(rt) {
+        return chdir_private(rt, vm::os_state::Directory::duplicate(descriptor), Value::NONE);
     }
-    // SAFETY: fchdir only reads the descriptor integer.
-    let result = unsafe { libc::fchdir(descriptor) };
+    let result = vm::os_state::change_process_cwd(|| {
+        // SAFETY: fchdir only reads the descriptor integer.
+        unsafe { libc::fchdir(descriptor) }
+    });
     status(rt, result, Value::NONE, Value::NONE)
 }
 
@@ -269,8 +142,7 @@ fn mkdir(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
             audit_directory(directory),
         ],
     )?;
-    let resolved = resolve_at(rt, &value.c, directory);
-    let name: &CStr = resolved.as_ref();
+    let name: &CStr = &value.c;
     // The directory mutations below run with the GIL released, as in CPython (no `EINTR`
     // retry).
     let result = release::released(rt, || {
@@ -299,8 +171,7 @@ fn delete(
         },
         &[value.value, audit_directory(directory)],
     )?;
-    let resolved = resolve_at(rt, &value.c, directory);
-    let name: &CStr = resolved.as_ref();
+    let name: &CStr = &value.c;
     let result = release::released(rt, || {
         // SAFETY: unlinkat consumes a NUL-terminated path; flags are one of its defined modes.
         release::check(unsafe { libc::unlinkat(directory, name.as_ptr(), flags) })
@@ -344,10 +215,7 @@ fn move_path(rt: &mut Rt, args: &[Value], names: Value, function: &str) -> PyRes
             audit_directory(destination_directory),
         ],
     )?;
-    let resolved_source = resolve_at(rt, &source.c, source_directory);
-    let resolved_destination = resolve_at(rt, &destination.c, destination_directory);
-    let (source_name, destination_name): (&CStr, &CStr) =
-        (resolved_source.as_ref(), resolved_destination.as_ref());
+    let (source_name, destination_name): (&CStr, &CStr) = (&source.c, &destination.c);
     let result = release::released(rt, || {
         // SAFETY: both C strings live through renameat and the kernel validates descriptors.
         release::check(unsafe {
@@ -387,9 +255,8 @@ fn access(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     let follow = number::truthy(rt, default(follow, Value::TRUE))?;
     let flags = if effective { libc::AT_EACCESS } else { 0 }
         | if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-    let resolved = resolve_at(rt, &value.c, directory);
     // SAFETY: faccessat consumes valid scalar arguments and a terminated path.
-    let result = unsafe { libc::faccessat(directory, resolved.as_ptr(), mode, flags) };
+    let result = unsafe { libc::faccessat(directory, value.c.as_ptr(), mode, flags) };
     Ok(boolean(result == 0))
 }
 
@@ -456,8 +323,7 @@ fn chmod(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
     let PathOrFd::Path(value) = source else {
         unreachable!("descriptor returned above")
     };
-    let resolved = resolve_at(rt, &value.c, directory);
-    let result = chmod_at(directory, resolved.as_ref(), mode, symlinks);
+    let result = chmod_at(directory, value.c.as_c_str(), mode, symlinks);
     if result < 0 {
         let errno = std::io::Error::last_os_error()
             .raw_os_error()
@@ -512,9 +378,8 @@ fn lchmod(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
             Value::int(-1).expect("directory sentinel"),
         ],
     )?;
-    let resolved = resolve_at(rt, &value.c, libc::AT_FDCWD);
     // SAFETY: path is a terminated C string and mode is a scalar bitmask.
-    let result = unsafe { libc::lchmod(resolved.as_ptr(), mode as libc::mode_t) };
+    let result = unsafe { libc::lchmod(value.c.as_ptr(), mode as libc::mode_t) };
     status(rt, result, value.value, Value::NONE)
 }
 
@@ -522,14 +387,13 @@ fn readlink(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
     let [value, directory] = bind(rt, "readlink", args, names, ["path", "dir_fd"], 1, 1)?;
     let value = path(rt, value, "readlink", PathKind::Plain)?;
     let directory = dir_fd(rt, directory)?;
-    let resolved = resolve_at(rt, &value.c, directory);
     let mut buffer = vec![0u8; 256];
     loop {
         // SAFETY: buffer is writable for its length and path is a C string.
         let length = unsafe {
             libc::readlinkat(
                 directory,
-                resolved.as_ptr(),
+                value.c.as_ptr(),
                 buffer.as_mut_ptr().cast(),
                 buffer.len(),
             )
@@ -569,11 +433,7 @@ fn symlink(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
         "os.symlink",
         &[source.value, destination.value, audit_directory(directory)],
     )?;
-    // Only the link's own path (`destination`) resolves against cwd; `source` is stored
-    // verbatim in the symlink target.
-    let resolved_destination = resolve_at(rt, &destination.c, directory);
-    let (source_name, destination_name): (&CStr, &CStr) =
-        (&source.c, resolved_destination.as_ref());
+    let (source_name, destination_name): (&CStr, &CStr) = (&source.c, &destination.c);
     let result = release::released(rt, || {
         // SAFETY: both C strings remain alive and symlinkat copies their bytes.
         release::check(unsafe {
@@ -615,10 +475,7 @@ fn link(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> 
         ],
     )?;
     let flags = if follow { libc::AT_SYMLINK_FOLLOW } else { 0 };
-    let resolved_source = resolve_at(rt, &source.c, source_directory);
-    let resolved_destination = resolve_at(rt, &destination.c, destination_directory);
-    let (source_name, destination_name): (&CStr, &CStr) =
-        (resolved_source.as_ref(), resolved_destination.as_ref());
+    let (source_name, destination_name): (&CStr, &CStr) = (&source.c, &destination.c);
     let result = release::released(rt, || {
         // SAFETY: both paths are valid C strings and all other parameters are scalar.
         release::check(unsafe {
@@ -767,9 +624,8 @@ fn utime(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
         unreachable!("descriptor returned above")
     };
     let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-    let resolved = resolve_at(rt, &value.c, directory);
     // SAFETY: pointer is null or points to two timespecs; path is a valid C string.
-    let result = unsafe { libc::utimensat(directory, resolved.as_ptr(), pointer, flags) };
+    let result = unsafe { libc::utimensat(directory, value.c.as_ptr(), pointer, flags) };
     status(rt, result, value.value, Value::NONE)
 }
 

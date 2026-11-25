@@ -297,17 +297,25 @@ pub fn create_dynamic(vm: &mut VmThread, spec: Value) -> PyResult<Value> {
     let init_name = format!("{init_prefix}_{encoded}");
     let abi = file_abi(&path_text);
     if let Some(symbol) = find_symbol(handle, &export_name) {
-        // Snapshot writable static data before the export hook runs (ADR 0205).
+        // Rebind the environment imports (ADR 0208) and snapshot writable static data
+        // (ADR 0205) before the export hook runs.
         // SAFETY: `symbol` came from `dlsym` on a loaded extension handle.
-        let image_base = unsafe { crate::binding::snapshot_image(symbol.cast_const()) };
+        let image_base = unsafe {
+            crate::image::rebind_environment(symbol.cast_const());
+            crate::binding::snapshot_image(symbol.cast_const())
+        };
         // SAFETY: by the PEP 793 convention `PyModExport_<name>` has this signature.
         let hook = unsafe { core::mem::transmute::<*mut c_void, ExportHook>(symbol) };
         return run_export(&mut vm.rt, hook, spec, name, abi, image_base);
     }
     if let Some(symbol) = find_symbol(handle, &init_name) {
-        // Snapshot writable static data before `PyInit_*` runs (ADR 0205).
+        // Rebind the environment imports (ADR 0208) and snapshot writable static data
+        // (ADR 0205) before `PyInit_*` runs.
         // SAFETY: `symbol` came from `dlsym` on a loaded extension handle.
-        let image_base = unsafe { crate::binding::snapshot_image(symbol.cast_const()) };
+        let image_base = unsafe {
+            crate::image::rebind_environment(symbol.cast_const());
+            crate::binding::snapshot_image(symbol.cast_const())
+        };
         // SAFETY: by the C API convention `PyInit_<name>` has this signature.
         let hook = unsafe { core::mem::transmute::<*mut c_void, InitHook>(symbol) };
         let origin = Some(Origin {

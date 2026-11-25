@@ -587,9 +587,10 @@ fn waitid(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     super::records::record(rt, &super::records::WAITID_RESULT, &values)
 }
 
-/// Runs `/bin/sh -c <command>` with `posix_spawn`, in the private cwd and environment of the
-/// interpreter (ADR 0207), returning the raw wait status (or `-1` if spawning fails), matching
-/// `libc::system`.
+/// Runs `/bin/sh -c <command>` with `posix_spawn` and the interpreter's private environment
+/// (ADR 0207), returning the raw wait status (or `-1` if spawning fails), matching
+/// `libc::system`. The shell starts in the calling thread's OS working directory, which is the
+/// interpreter's private one (ADR 0208).
 ///
 /// On a thread `_x2.interrupt` can target the shell leads its own process group and the wait
 /// is interruptible: an interrupt kills the group, reaps the shell and raises
@@ -597,7 +598,6 @@ fn waitid(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
 fn system_spawned(
     rt: &mut Rt,
     command: &CStr,
-    private_cwd: Option<&CStr>,
     private_env: Option<&[CString]>,
 ) -> PyResult<i32> {
     let sh = c"/bin/sh";
@@ -624,15 +624,6 @@ fn system_spawned(
     let signal = release::interrupt_signal(rt);
 
     let mut state = super::spawn::SpawnState::new(rt)?;
-    if let Some(dir) = private_cwd {
-        // SAFETY: `state.actions` is initialized and `dir` is NUL-terminated.
-        let err = unsafe {
-            libc::posix_spawn_file_actions_addchdir_np(&raw mut state.actions, dir.as_ptr())
-        };
-        if err != 0 {
-            return Ok(-1);
-        }
-    }
     if signal.is_some() {
         // SAFETY: `state.attributes` is initialized; process group 0 is the child's own pid.
         let err = unsafe {
@@ -705,16 +696,9 @@ fn system(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     let [command] = bind(rt, "system", args, names, ["command"], 1, 1)?;
     let encoded = crate::stdlib::posix::fd::fs_path(rt, command)?;
     audit(rt, "os.system", &[command])?;
-    let private_cwd = private_cwd_cstring(rt);
     let private_env = private_env_cstrings(rt);
-    if private_cwd.is_some() || private_env.is_some() || release::interrupt_signal(rt).is_some()
-    {
-        let result = system_spawned(
-            rt,
-            &encoded,
-            private_cwd.as_deref(),
-            private_env.as_deref(),
-        )?;
+    if private_env.is_some() || release::interrupt_signal(rt).is_some() {
+        let result = system_spawned(rt, &encoded, private_env.as_deref())?;
         return int::from_i64(rt, i64::from(result));
     }
     let command: &CStr = &encoded;

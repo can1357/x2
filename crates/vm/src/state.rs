@@ -66,27 +66,6 @@ use crate::threads::{
 };
 use crate::{cell, function, generator, import, module, traceback};
 
-/// Per-interpreter private working directory (`bytes` object holding absolute path bytes),
-/// installed by `_x2.private_os_state` (ADR 0207).
-static PRIVATE_CWD: StateKey = StateKey::new("os.private_cwd");
-
-/// Per-interpreter private environment (`dict` mapping `bytes -> bytes`), installed by
-/// `_x2.private_os_state` (ADR 0207).
-static PRIVATE_ENV: StateKey = StateKey::new("os.private_env");
-
-/// Converts raw POSIX path bytes into a [`std::path::PathBuf`].
-fn bytes_to_path_buf(raw: &[u8]) -> std::path::PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(raw))
-    }
-    #[cfg(not(unix))]
-    {
-        std::path::PathBuf::from(String::from_utf8_lossy(raw).into_owned())
-    }
-}
-
 /// Which driver runs bytecode (D1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Driver {
@@ -576,6 +555,13 @@ pub struct Interpreter {
     thread_exit_hooks: Vec<ThreadExitHook>,
     /// The per-module import locks ([`import::ModuleLocks`]).
     module_locks: import::ModuleLocks,
+    /// The private working directory `_x2.private_os_state` installed (ADRs 0207, 0208).
+    #[cfg(unix)]
+    private_cwd: Option<crate::os_state::PrivateCwd>,
+    /// The private environment `_x2.private_os_state` installed (ADRs 0207, 0208), shared
+    /// with the threads running C code of this interpreter.
+    #[cfg(unix)]
+    private_env: Option<Arc<crate::os_state::PrivateEnv>>,
     /// The thread registry and its stable execution blocks. Dropped after the heap.
     threads: Threads,
 }
@@ -742,6 +728,10 @@ impl Interpreter {
             parking: ParkingLot::default(),
             thread_exit_hooks: Vec::new(),
             module_locks: import::ModuleLocks::default(),
+            #[cfg(unix)]
+            private_cwd: None,
+            #[cfg(unix)]
+            private_env: None,
             threads: Threads::empty(),
         });
         let ptr = NonNull::from(&mut *interpreter);
@@ -1520,6 +1510,14 @@ impl VmThread {
                 vm.rt.heap_mut().set_stack_base((*state).stack_base);
             }
             vm.gil().set_eval_breaker(vm.rt.thread().poll_word());
+            #[cfg(unix)]
+            {
+                let interpreter = vm.shared.get();
+                crate::os_state::activate(
+                    interpreter.private_cwd.as_ref(),
+                    interpreter.private_env.as_ref(),
+                );
+            }
             if let Some(engine) = vm.shared.get().jit {
                 engine.as_ref().resume_thread(vm);
             }
@@ -1994,48 +1992,44 @@ impl VmThread {
         taken
     }
 
-    /// This interpreter's private working directory (`bytes` object), or `None` when it uses
-    /// the process cwd (ADR 0207).
-    pub fn private_cwd(&self) -> Option<Gc<objects::bytes::Bytes>> {
-        Gc::<objects::bytes::Bytes>::downcast(self.state(&PRIVATE_CWD))
+    /// The path of this interpreter's private working directory, or `None` when it uses the
+    /// process's (ADRs 0207, 0208).
+    #[cfg(unix)]
+    pub fn private_cwd(&self) -> Option<&[u8]> {
+        self.shared.get().private_cwd.as_ref().map(|cwd| &*cwd.path)
     }
 
-    /// Installs this interpreter's private working directory (`bytes` object, absolute path).
-    pub fn set_private_cwd(&mut self, value: Value) {
-        self.set_state(&PRIVATE_CWD, value);
+    /// Makes `dir` this interpreter's private working directory: the calling thread enters it
+    /// now, the interpreter's other threads at their next GIL take (ADR 0208).
+    ///
+    /// # Errors
+    /// Entering `dir` failed (`EACCES`, `ENOTDIR`, on Linux `unshare`); nothing changed.
+    #[cfg(unix)]
+    pub fn set_private_cwd(&mut self, dir: crate::os_state::Directory) -> io::Result<()> {
+        crate::os_state::install(&mut self.shared.get_mut().private_cwd, dir)
     }
 
-    /// This interpreter's private environment (`dict` of `bytes -> bytes`), or `None` when it
-    /// uses the process environment (ADR 0207).
-    pub fn private_env(&self) -> Option<Gc<Dict>> {
-        Gc::<Dict>::exact(self.state(&PRIVATE_ENV))
+    /// This interpreter's private environment, or `None` when it uses the process's
+    /// (ADRs 0207, 0208).
+    #[cfg(unix)]
+    pub fn private_env(&self) -> Option<&crate::os_state::PrivateEnv> {
+        self.shared.get().private_env.as_deref()
     }
 
-    /// Installs this interpreter's private environment (`dict` of `bytes -> bytes`).
-    pub fn set_private_env(&mut self, value: Value) {
-        self.set_state(&PRIVATE_ENV, value);
-    }
-
-    /// This interpreter's current working directory: its private cwd if set (ADR 0207), else
-    /// `std::env::current_dir()`.
-    pub fn current_dir(&self) -> io::Result<std::path::PathBuf> {
-        let Some(cwd) = self.private_cwd() else {
-            return std::env::current_dir();
-        };
-        Ok(bytes_to_path_buf(objects::bytes::as_bytes(&cwd)))
-    }
-
-    /// Resolves a relative, non-empty filesystem path against this interpreter's private cwd
-    /// when one is set (ADR 0207); absolute paths, empty paths, and interpreters without a
-    /// private cwd are returned unchanged.
-    pub fn resolve_os_path(&self, path: &std::path::Path) -> std::path::PathBuf {
-        if path.is_absolute() || path.as_os_str().is_empty() {
-            return path.to_path_buf();
+    /// Makes `env` this interpreter's private environment, for its threads and the C code
+    /// they run (ADR 0208).
+    #[cfg(unix)]
+    pub fn set_private_env(&mut self, env: crate::os_state::PrivateEnv) {
+        let interpreter = self.shared.get_mut();
+        if let Some(current) = &interpreter.private_env {
+            current.replace(env);
+            return;
         }
-        let Some(cwd) = self.private_cwd() else {
-            return path.to_path_buf();
-        };
-        bytes_to_path_buf(objects::bytes::as_bytes(&cwd)).join(path)
+        interpreter.private_env = Some(Arc::new(env));
+        crate::os_state::activate(
+            interpreter.private_cwd.as_ref(),
+            interpreter.private_env.as_ref(),
+        );
     }
 
     /// Delivers `exception` (an instance) to be raised at this thread's next poll.

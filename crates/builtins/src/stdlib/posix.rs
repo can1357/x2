@@ -1,6 +1,5 @@
 //! Native POSIX services for Python's unchanged `os`, `posixpath` and `genericpath`.
 
-use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 
 use abi::Value;
@@ -457,119 +456,38 @@ fn path_output(rt: &mut Rt, data: &[u8], source: &Path) -> PyResult<Value> {
     }
 }
 
-/// Resolves `raw` against this interpreter's private cwd when one is set, `directory` is
-/// `AT_FDCWD`, and `raw` is a non-empty relative path (ADR 0207). Paths relative to an
-/// explicit `dir_fd` stay relative to that fd, and empty paths stay empty so the kernel still
-/// reports `ENOENT`.
-pub(super) fn resolve_at<'a>(rt: &mut Rt, raw: &'a CStr, directory: libc::c_int) -> Cow<'a, CStr> {
-    if directory != libc::AT_FDCWD {
-        return Cow::Borrowed(raw);
-    }
-    let raw_bytes = raw.to_bytes();
-    if raw_bytes.is_empty() || raw_bytes[0] == b'/' {
-        return Cow::Borrowed(raw);
-    }
-    // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
-    let Some(cwd) = unsafe { VmThread::from_rt(rt) }.private_cwd() else {
-        return Cow::Borrowed(raw);
-    };
-    let cwd_bytes = bytes::as_bytes(&cwd);
-    let mut joined = Vec::with_capacity(cwd_bytes.len() + 1 + raw_bytes.len());
-    joined.extend_from_slice(cwd_bytes);
-    if cwd_bytes != b"/" {
-        joined.push(b'/');
-    }
-    joined.extend_from_slice(raw_bytes);
-    Cow::Owned(CString::new(joined).expect("valid POSIX path bytes"))
-}
-
-/// Resolves an owned `CString` against this interpreter's private cwd if set (ADR 0207).
-pub(crate) fn resolve_path_cstring(rt: &mut Rt, raw: CString) -> CString {
-    match resolve_at(rt, &raw, libc::AT_FDCWD) {
-        Cow::Borrowed(_) => raw,
-        Cow::Owned(resolved) => resolved,
-    }
-}
-
-/// This interpreter's private cwd as a `CString`, or `None` when using the process cwd.
-pub(crate) fn private_cwd_cstring(rt: &mut Rt) -> Option<CString> {
-    // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
-    let cwd = unsafe { VmThread::from_rt(rt) }.private_cwd()?;
-    Some(CString::new(bytes::as_bytes(&cwd)).expect("valid private cwd"))
-}
-
-/// This interpreter's private environment as `KEY=VALUE` `CString`s, or `None` when using the
-/// process environment (ADR 0207).
+/// This interpreter's private environment as `KEY=VALUE` `CString`s, or `None` when it uses
+/// the process environment (ADR 0207).
 pub(crate) fn private_env_cstrings(rt: &mut Rt) -> Option<Vec<CString>> {
     // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
-    let env = unsafe { VmThread::from_rt(rt) }.private_env()?;
-    let mut out = Vec::new();
-    let mut cursor = 0;
-    while let Some((key, value)) = dict::next_item(env, &mut cursor) {
-        if let (Some(k), Some(v)) = (
-            Gc::<bytes::Bytes>::downcast(key),
-            Gc::<bytes::Bytes>::downcast(value),
-        ) {
-            let kb = bytes::as_bytes(&k);
-            let vb = bytes::as_bytes(&v);
-            let mut entry = Vec::with_capacity(kb.len() + 1 + vb.len());
-            entry.extend_from_slice(kb);
-            entry.push(b'=');
-            entry.extend_from_slice(vb);
-            if let Ok(cstring) = CString::new(entry) {
-                out.push(cstring);
-            }
-        }
-    }
-    Some(out)
+    unsafe { VmThread::from_rt(rt) }
+        .private_env()
+        .map(vm::os_state::PrivateEnv::entries)
 }
 
-/// Looks up `name` in this interpreter's private environment (`None` if private env is unset
-/// or the key is absent).
-#[cfg(not(target_os = "emscripten"))]
-pub(super) fn private_env_lookup(rt: &mut Rt, name: &[u8]) -> PyResult<Option<Vec<u8>>> {
-    // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
-    let Some(env) = unsafe { VmThread::from_rt(rt) }.private_env() else {
-        return Ok(None);
-    };
-    let key = bytes::from_bytes(rt, name)?;
-    let Some(value) = dict::lookup(rt, env, key)? else {
-        return Ok(None);
-    };
-    Ok(Gc::<bytes::Bytes>::downcast(value).map(|b| bytes::as_bytes(&b).to_vec()))
-}
-
-/// Copies a `dict` of `bytes -> bytes` into a fresh `dict`.
-fn copy_bytes_dict(rt: &mut Rt, source: Gc<dict::Dict>) -> PyResult<Value> {
-    let copy = dict::new(rt)?;
-    let target = Gc::<dict::Dict>::exact(copy).expect("dict");
-    let mut cursor = 0;
-    while let Some((key, value)) = dict::next_item(source, &mut cursor) {
-        dict::setitem(rt, target, key, value)?;
-    }
-    Ok(copy)
-}
-
-/// Copies the host process's current environment (`std::env::vars_os()`) into a `dict` of
-/// `bytes -> bytes`.
-fn process_environment(rt: &mut Rt) -> PyResult<Value> {
-    use std::os::unix::ffi::OsStrExt;
+/// A `dict` of `bytes -> bytes` holding `variables`.
+fn environ_dict(rt: &mut Rt, variables: Vec<(Vec<u8>, Vec<u8>)>) -> PyResult<Value> {
     let value = dict::new(rt)?;
     let mapping = Gc::<dict::Dict>::exact(value).expect("dict");
-    for (key, content) in std::env::vars_os() {
-        let key = bytes::from_bytes(rt, key.as_bytes())?;
-        let content = bytes::from_bytes(rt, content.as_bytes())?;
+    for (key, content) in variables {
+        let key = bytes::from_bytes(rt, &key)?;
+        let content = bytes::from_bytes(rt, &content)?;
         dict::setitem(rt, mapping, key, content)?;
     }
     Ok(value)
 }
 
+/// `posix.environ`: this interpreter's private environment (ADR 0207), else the process's.
 fn environment(rt: &mut Rt) -> PyResult<Value> {
+    use std::os::unix::ffi::OsStrExt;
     // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
-    if let Some(env) = unsafe { VmThread::from_rt(rt) }.private_env() {
-        return copy_bytes_dict(rt, env);
-    }
-    process_environment(rt)
+    let variables = match unsafe { VmThread::from_rt(rt) }.private_env() {
+        Some(env) => env.variables(),
+        None => std::env::vars_os()
+            .map(|(key, content)| (key.as_bytes().to_vec(), content.as_bytes().to_vec()))
+            .collect(),
+    };
+    environ_dict(rt, variables)
 }
 
 fn create_environ(rt: &mut Rt, _: Value) -> PyResult<Value> {
@@ -597,7 +515,7 @@ fn putenv(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     audit(rt, "os.putenv", &[encoded_name, encoded_value])?;
     // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
     if let Some(env) = unsafe { VmThread::from_rt(rt) }.private_env() {
-        dict::setitem(rt, env, encoded_name, encoded_value)?;
+        env.set(name.c.as_bytes(), value.c.as_bytes());
         return Ok(Value::NONE);
     }
     // SAFETY: both C strings are NUL-terminated and setenv copies their bytes.
@@ -612,7 +530,7 @@ fn unsetenv(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     audit(rt, "os.unsetenv", &[encoded_name])?;
     // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
     if let Some(env) = unsafe { VmThread::from_rt(rt) }.private_env() {
-        let _ = dict::delitem_if(rt, env, encoded_name, |_, _| true)?;
+        env.remove(name.c.as_bytes());
         return Ok(Value::NONE);
     }
     // SAFETY: name remains a NUL-terminated string after the audit hook returns.
@@ -620,9 +538,9 @@ fn unsetenv(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
     status(rt, result, Value::NONE, Value::NONE)
 }
 
-/// Validates a `str -> str` mapping for `_x2.private_os_state(environ=...)` and builds a
-/// `dict` of filesystem-encoded `bytes -> bytes`.
-fn build_private_env(rt: &mut Rt, mapping: Value) -> PyResult<Value> {
+/// Validates a `str -> str` mapping for `_x2.private_os_state(environ=...)` and encodes it
+/// with the filesystem encoding.
+fn build_private_env(rt: &mut Rt, mapping: Value) -> PyResult<vm::os_state::PrivateEnv> {
     let getitem = intern::intern_static(rt, "__getitem__")?;
     if objects::attribute::getattr_opt(rt, mapping, getitem)?.is_none() {
         return Err(rt.raise(
@@ -639,8 +557,7 @@ fn build_private_env(rt: &mut Rt, mapping: Value) -> PyResult<Value> {
     let keys_tuple = objects::typeops::sequence_tuple(rt, keys_iter)?;
     let keys = Gc::<tuple::Tuple>::downcast(keys_tuple).expect("keys tuple");
     let errors = intern::intern_static(rt, "surrogateescape")?;
-    let out = dict::new(rt)?;
-    let target = Gc::<dict::Dict>::exact(out).expect("dict");
+    let mut variables = Vec::with_capacity(tuple::len(keys));
     for index in 0..tuple::len(keys) {
         let key_obj = tuple::item(keys, index);
         let value_obj = objects::container::getitem(rt, mapping, key_obj)?;
@@ -673,16 +590,13 @@ fn build_private_env(rt: &mut Rt, mapping: Value) -> PyResult<Value> {
         if value_bytes.contains(&0) {
             return Err(rt.raise(Exc::ValueError, "embedded null character"));
         }
-        let k = bytes::from_bytes(rt, &key_bytes)?;
-        let v = bytes::from_bytes(rt, &value_bytes)?;
-        dict::setitem(rt, target, k, v)?;
+        variables.push((key_bytes, value_bytes));
     }
-    Ok(out)
+    Ok(vm::os_state::PrivateEnv::new(variables))
 }
 
-/// `_x2.private_os_state(*, cwd=None, environ=None)` (ADR 0207): installs (or resets) this
-/// subinterpreter's private working directory and environment without mutating process libc
-/// state.
+/// `_x2.private_os_state(*, cwd=None, environ=None)` (ADRs 0207, 0208): installs (or resets)
+/// this subinterpreter's private working directory and environment; the process's stay.
 pub(crate) fn set_private_os_state(
     vm: &mut VmThread,
     cwd_arg: Value,
@@ -693,24 +607,30 @@ pub(crate) fn set_private_os_state(
             .rt
             .raise(Exc::RuntimeError, "private_os_state() is only supported in subinterpreters"));
     }
-    let cwd_bytes = if cwd_arg.is_missing() || cwd_arg.is_none() {
-        filesystem::process_cwd(&mut vm.rt)?
+    let (dir, filename) = if cwd_arg.is_missing() || cwd_arg.is_none() {
+        (vm::os_state::Directory::process(), Value::NONE)
     } else {
         let parsed = path(&mut vm.rt, cwd_arg, "private_os_state", PathKind::Plain)?;
-        let resolved = resolve_at(&mut vm.rt, &parsed.c, libc::AT_FDCWD).into_owned();
-        filesystem::validate_directory(&mut vm.rt, &resolved, parsed.value)?
+        (vm::os_state::Directory::open(&parsed.c), parsed.value)
     };
-    let env_value = if environ_arg.is_missing() || environ_arg.is_none() {
-        process_environment(&mut vm.rt)?
+    let dir = dir.map_err(|error| {
+        os_error(
+            &mut vm.rt,
+            error.raw_os_error().unwrap_or(libc::EIO),
+            filename,
+            Value::NONE,
+        )
+    })?;
+    let env = if environ_arg.is_missing() || environ_arg.is_none() {
+        vm::os_state::PrivateEnv::from_process()
     } else {
         build_private_env(&mut vm.rt, environ_arg)?
     };
-    let cwd_value = bytes::from_bytes(&mut vm.rt, &cwd_bytes)?;
-    vm.set_private_cwd(cwd_value);
-    vm.set_private_env(env_value);
+    filesystem::chdir_private(&mut vm.rt, Ok(dir), filename)?;
+    let variables = env.variables();
+    vm.set_private_env(env);
     // If `posix` is already imported in this interpreter, update `posix.environ` in place so
     // `os.environ` and `os.environb` (whose `_data` is `posix.environ`) immediately reflect it.
-    let env_dict = Gc::<dict::Dict>::exact(env_value).expect("dict");
     if let Some(modules) = Gc::<dict::Dict>::exact(vm.modules()) {
         let posix_name = intern::intern_static(&mut vm.rt, "posix")?;
         if let Some(posix_mod) = dict::lookup(&mut vm.rt, modules, posix_name)? {
@@ -720,9 +640,10 @@ pub(crate) fn set_private_os_state(
                 && let Some(posix_dict) = Gc::<dict::Dict>::exact(posix_env)
             {
                 dict::clear(&mut vm.rt, posix_dict);
-                let mut cursor = 0;
-                while let Some((key, value)) = dict::next_item(env_dict, &mut cursor) {
-                    dict::setitem(&mut vm.rt, posix_dict, key, value)?;
+                for (key, content) in variables {
+                    let key = bytes::from_bytes(&mut vm.rt, &key)?;
+                    let content = bytes::from_bytes(&mut vm.rt, &content)?;
+                    dict::setitem(&mut vm.rt, posix_dict, key, content)?;
                 }
             }
         }

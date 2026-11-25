@@ -324,10 +324,9 @@ fn launch(rt: &mut Rt, args: &[Value], names: Value, node: bool) -> PyResult<Val
         Some(strings(rt, args[5])?)
     };
     let cwd = if args[4].is_none() {
-        crate::stdlib::posix::private_cwd_cstring(rt)
+        None
     } else {
-        let raw = fs_path(rt, args[4])?;
-        Some(crate::stdlib::posix::resolve_path_cstring(rt, raw))
+        Some(fs_path(rt, args[4])?)
     };
     let groups = if args[18].is_none() {
         None

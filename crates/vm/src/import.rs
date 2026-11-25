@@ -1698,7 +1698,7 @@ pub(crate) fn has_path_importer(vm: &mut VmThread, path: &str) -> PyResult<bool>
 fn path_importer(vm: &mut VmThread, entry: Value) -> PyResult<Value> {
     let sys = sys_object(vm)?.ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "lost sys module"))?;
     let key = if Gc::<Str>::downcast(entry).is_some_and(|entry| string::len(entry) == 0) {
-        let directory = match vm.current_dir() {
+        let directory = match std::env::current_dir() {
             Ok(directory) => directory,
             Err(error)
                 if matches!(
@@ -1729,7 +1729,7 @@ fn path_importer(vm: &mut VmThread, entry: Value) -> PyResult<Value> {
         && list::item_at(hooks, 1) == Some(default_hook)
     {
         let name = text(key).expect("path string");
-        if vm.resolve_os_path(Path::new(&name)).is_dir() {
+        if Path::new(&name).is_dir() {
             default_file_finder(vm, key)?
         } else {
             match zip_path_hook(&mut vm.rt, Value::NONE, key) {
@@ -2043,9 +2043,7 @@ static ZIP_PATH_HOOK: MethodDef =
 /// the script path has an importer).
 fn zip_path_hook(rt: &mut Rt, _capture: Value, path: Value) -> PyResult<Value> {
     if let Some(path_text) = text(path) {
-        // SAFETY: path hooks run in the interpreter whose runtime they receive.
-        let resolved = unsafe { VmThread::from_rt(rt) }.resolve_os_path(Path::new(&path_text));
-        let mut prefix = resolved.as_path();
+        let mut prefix = Path::new(&path_text);
         let is_archive = loop {
             match std::fs::metadata(prefix) {
                 Ok(metadata) => break metadata.is_file() && may_be_zip(prefix),
@@ -2106,9 +2104,7 @@ fn file_finder_path_hook(rt: &mut Rt, class: Value, args: &[Value]) -> PyResult<
 }
 fn file_path_hook(rt: &mut Rt, capture: Value, path: Value) -> PyResult<Value> {
     let path_text = text(path).ok_or_else(|| rt.raise(Exc::TypeError, "path must be a string"))?;
-    // SAFETY: path hooks run in the interpreter whose runtime they receive.
-    let resolved = unsafe { VmThread::from_rt(rt) }.resolve_os_path(Path::new(&path_text));
-    if !resolved.is_dir() {
+    if !Path::new(&path_text).is_dir() {
         let _ = rt.raise(Exc::ImportError, "only directories are supported");
         let exception = rt.take_exception();
         set_attr(rt, exception, "path", path)?;
@@ -2147,10 +2143,8 @@ fn file_finder_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value>
 }
 fn finder_absolute_path(rt: &mut Rt, path: Value) -> PyResult<Value> {
     if !number::truthy(rt, path)? {
-        // SAFETY: native finder methods run in their interpreter's runtime.
-        let current = unsafe { VmThread::from_rt(rt) }
-            .current_dir()
-            .map_err(|error| os_error(rt, error, Path::new("")))?;
+        let current =
+            std::env::current_dir().map_err(|error| os_error(rt, error, Path::new("")))?;
         return string::from_str(rt, &current.to_string_lossy());
     }
     if let Some(path_text) = Gc::<Str>::exact(path) {
@@ -2158,10 +2152,8 @@ fn finder_absolute_path(rt: &mut Rt, path: Value) -> PyResult<Value> {
         if Path::new(&path_text).is_absolute() {
             return Ok(path);
         }
-        // SAFETY: native finder methods run in their interpreter's runtime.
-        let current = unsafe { VmThread::from_rt(rt) }
-            .current_dir()
-            .map_err(|error| os_error(rt, error, Path::new("")))?;
+        let current =
+            std::env::current_dir().map_err(|error| os_error(rt, error, Path::new("")))?;
         let absolute = if path_text == "." {
             current
         } else {
@@ -2178,10 +2170,7 @@ fn finder_absolute_path(rt: &mut Rt, path: Value) -> PyResult<Value> {
     }
     let replace = get_attr(rt, path, "replace")?;
     let path = object_call::call(rt, replace, &[separator, separator], Value::NONE)?;
-    // SAFETY: native finder methods run in their interpreter's runtime.
-    let current = unsafe { VmThread::from_rt(rt) }
-        .current_dir()
-        .map_err(|error| os_error(rt, error, Path::new("")))?;
+    let current = std::env::current_dir().map_err(|error| os_error(rt, error, Path::new("")))?;
     let current = string::from_str(rt, current.to_string_lossy().trim_end_matches('/'))?;
     if !number::truthy(rt, path)? {
         return Ok(current);
@@ -2297,14 +2286,14 @@ fn file_find_spec(
         while let Some((suffix, class)) = loaders.next(&mut vm.rt)? {
             candidate.truncate(init);
             let _ = write!(candidate, "{}", *suffix);
-            if vm.resolve_os_path(Path::new(&candidate)).is_file() {
+            if Path::new(&candidate).is_file() {
                 let location = string::from_str(&mut vm.rt, &candidate[..base])?;
                 let locations = list::from_slice(&mut vm.rt, &[location])?;
                 return file_spec(vm, fullname, class, &candidate, locations);
             }
         }
         candidate.truncate(base);
-        if vm.resolve_os_path(Path::new(&candidate)).is_dir() {
+        if Path::new(&candidate).is_dir() {
             namespace = Some(string::from_str(&mut vm.rt, &candidate)?);
         }
         candidate.truncate(root);
@@ -2319,7 +2308,7 @@ fn file_find_spec(
         let root = directory_prefix(&mut candidate);
         candidate.truncate(root);
         let _ = write!(candidate, "{}{}", *tail, *suffix);
-        if vm.resolve_os_path(Path::new(&candidate)).is_file() {
+        if Path::new(&candidate).is_file() {
             return file_spec(vm, fullname, class, &candidate, Value::NONE);
         }
     }
@@ -2409,7 +2398,7 @@ fn file_spec(
     };
     let origin = if path.starts_with('/') {
         file
-    } else if let Ok(current) = vm.current_dir() {
+    } else if let Ok(current) = std::env::current_dir() {
         let current = current.to_string_lossy();
         let relative = path.strip_prefix("./").unwrap_or(path);
         let absolute = format!("{}/{relative}", current.trim_end_matches('/'));
@@ -2490,9 +2479,9 @@ fn relax_case(vm: &mut VmThread) -> PyResult<bool> {
     let modules = original_modules(vm)?;
     let name = intern::intern_static(&mut vm.rt, "posix")?;
     let Some(posix) = dict::lookup(&mut vm.rt, modules, name)? else {
+        #[cfg(unix)]
         if let Some(env) = vm.private_env() {
-            let key = objects::bytes::from_bytes(&mut vm.rt, b"PYTHONCASEOK")?;
-            return Ok(dict::lookup(&mut vm.rt, env, key)?.is_some());
+            return Ok(env.get(b"PYTHONCASEOK").is_some());
         }
         // Nothing has changed `os.environ` before `posix` exists.
         return Ok(std::env::var_os("PYTHONCASEOK").is_some());
@@ -2543,9 +2532,9 @@ fn directory_prefix(directory: &mut String) -> usize {
 /// be statted) differs from `_path_mtime`, which then records it.
 fn refresh_listing(vm: &mut VmThread, finder: Value, directory: &str) -> PyResult<()> {
     let metadata = if directory.is_empty() {
-        vm.current_dir().and_then(std::fs::metadata)
+        std::env::current_dir().and_then(std::fs::metadata)
     } else {
-        std::fs::metadata(vm.resolve_os_path(Path::new(directory)))
+        std::fs::metadata(directory)
     };
     #[cfg(unix)]
     let mtime = metadata.map_or(Value::int(-1).expect("minus one"), |metadata| {
@@ -2592,12 +2581,10 @@ fn file_finder_fill_cache(rt: &mut Rt, this: Value) -> PyResult<Value> {
         path,
         "listdir: path should be string, bytes, os.PathLike, integer or None",
     )?;
-    // SAFETY: native finder methods run in their interpreter's runtime.
-    let vm = unsafe { VmThread::from_rt(rt) };
     let entries = if directory.is_empty() {
-        vm.current_dir().and_then(std::fs::read_dir)
+        std::env::current_dir().and_then(std::fs::read_dir)
     } else {
-        std::fs::read_dir(vm.resolve_os_path(Path::new(&directory)))
+        std::fs::read_dir(&directory)
     };
     let entries = match entries {
         Ok(entries) => Some(entries),
@@ -2664,10 +2651,8 @@ fn file_finder_iter_modules(rt: &mut Rt, this: Value, args: &[Value]) -> PyResul
             ),
         )
     })?);
-    // SAFETY: native finder methods run in their interpreter's runtime.
-    let resolved = unsafe { VmThread::from_rt(rt) }.resolve_os_path(&path);
     let mut found = std::collections::BTreeMap::new();
-    if let Ok(entries) = std::fs::read_dir(&resolved) {
+    if let Ok(entries) = std::fs::read_dir(&path) {
         for entry in entries.flatten() {
             let filename = entry.file_name().to_string_lossy().into_owned();
             let file = entry.path();
@@ -2768,9 +2753,7 @@ fn file_finder_children(rt: &mut Rt, this: Value) -> PyResult<Value> {
         let (suffix, _) = import_pair(rt, pair)?;
         suffixes.push(text(suffix).unwrap_or_default());
     }
-    // SAFETY: native finder methods run in their interpreter's runtime.
-    let resolved = unsafe { VmThread::from_rt(rt) }.resolve_os_path(&directory);
-    let entries = std::fs::read_dir(&resolved).map_err(|error| os_error(rt, error, &directory))?;
+    let entries = std::fs::read_dir(&directory).map_err(|error| os_error(rt, error, &directory))?;
     let result = list::from_slice(rt, &[])?;
     let output = Gc::<list::List>::downcast(result).expect("list");
     for entry in entries.flatten() {
@@ -3122,7 +3105,7 @@ fn ts_file_spec(
         }
         directory.truncate(root);
         let _ = write!(directory, "{}{suffix}", *tail);
-        if !vm.resolve_os_path(Path::new(directory.as_str())).is_file() {
+        if !Path::new(directory.as_str()).is_file() {
             continue;
         }
         let file = string::from_str(&mut vm.rt, directory)?;
@@ -3140,8 +3123,7 @@ fn absolute_origin(rt: &mut Rt, path: &str, file: Value) -> PyResult<Value> {
     if path.starts_with('/') {
         return Ok(file);
     }
-    // SAFETY: native finder helpers run in their interpreter's runtime.
-    let Ok(current) = unsafe { VmThread::from_rt(rt) }.current_dir() else {
+    let Ok(current) = std::env::current_dir() else {
         return Ok(file);
     };
     let current = current.to_string_lossy();
@@ -3151,8 +3133,7 @@ fn absolute_origin(rt: &mut Rt, path: &str, file: Value) -> PyResult<Value> {
 
 /// Reads the UTF-8 text of the `TypeScript`/`JavaScript` file at `path`.
 fn read_ts_source(vm: &mut VmThread, path: &Path) -> PyResult<String> {
-    let resolved = vm.resolve_os_path(path);
-    let raw = std::fs::read(&resolved).map_err(|error| os_error(&mut vm.rt, error, path))?;
+    let raw = std::fs::read(path).map_err(|error| os_error(&mut vm.rt, error, path))?;
     ts_source_text(vm, raw, path)
 }
 
@@ -4743,9 +4724,8 @@ fn cached_path(vm: &mut VmThread, path: &str) -> PyResult<String> {
     let head = if head.starts_with('/') {
         head.to_owned()
     } else {
-        let cwd = vm
-            .current_dir()
-            .map_err(|error| os_error(&mut vm.rt, error, Path::new("")))?;
+        let cwd =
+            std::env::current_dir().map_err(|error| os_error(&mut vm.rt, error, Path::new("")))?;
         path_join(&[
             &cwd.to_string_lossy(),
             head.strip_prefix("./").unwrap_or(head),
@@ -5150,10 +5130,9 @@ fn loader_source(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     }
     let path = loader_filename(rt, this, name)?;
     let path = text(path).unwrap_or_default();
+    let raw = std::fs::read(&path).map_err(|error| os_error(rt, error, Path::new(&path)))?;
     // SAFETY: source loader methods execute in their interpreter's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let resolved = vm.resolve_os_path(Path::new(&path));
-    let raw = std::fs::read(&resolved).map_err(|error| os_error(&mut vm.rt, error, Path::new(&path)))?;
     let text = source::decode(vm, &raw, &path, frontend::lex::SourceKind::Bytes)?;
     string::from_str(&mut vm.rt, &text)
 }
@@ -5175,11 +5154,10 @@ fn loader_code(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> {
     let filename = module_code_filename(module_name.as_deref(), Path::new(&path));
     // SAFETY: native methods receive the current interpreter's runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    let resolved = vm.resolve_os_path(Path::new(&path));
     let options = source::compile_options(vm);
     let code = source::compile_module(
         vm,
-        &resolved,
+        Path::new(&path),
         &filename,
         module_name.as_deref(),
         &options,
@@ -5369,9 +5347,7 @@ fn install_stdlib_listing(vm: &mut VmThread, module: Value, path: &Path) -> PyRe
 fn loader_get_data(rt: &mut Rt, _this: Value, path: Value) -> PyResult<Value> {
     let path = repr::to_str(rt, path)?;
     let path = text(path).unwrap_or_default();
-    // SAFETY: loader methods execute in their interpreter's runtime.
-    let resolved = unsafe { VmThread::from_rt(rt) }.resolve_os_path(Path::new(&path));
-    let raw = std::fs::read(&resolved).map_err(|error| os_error(rt, error, Path::new(&path)))?;
+    let raw = std::fs::read(&path).map_err(|error| os_error(rt, error, Path::new(&path)))?;
     objects::bytes::from_bytes(rt, &raw)
 }
 /// `FileLoader.get_resource_reader(name)`: `importlib.readers.FileReader(self)`.

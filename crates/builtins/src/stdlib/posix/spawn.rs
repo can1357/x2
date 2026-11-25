@@ -341,22 +341,6 @@ fn spawn(rt: &mut Rt, args: &[Value], names: Value, lookup: Lookup) -> PyResult<
         Some(descriptors::environment_argv(rt, environment, function)?)
     };
     let mut state = SpawnState::new(rt)?;
-    let private_cwd = private_cwd_cstring(rt);
-    if let Some(dir) = &private_cwd {
-        // Add `chdir` before user `file_actions` so relative `POSIX_SPAWN_OPEN` paths and the
-        // child itself both use this interpreter's private cwd (ADR 0207).
-        state.paths.push(dir.clone());
-        let dir_ptr = state.paths.last().expect("pushed cwd").as_ptr();
-        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        {
-            // SAFETY: `state.actions` is initialized and `state.paths` retains `dir`.
-            let error =
-                unsafe { libc::posix_spawn_file_actions_addchdir_np(&raw mut state.actions, dir_ptr) };
-            check(rt, error)?;
-        }
-        #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
-        let _ = dir_ptr;
-    }
     file_actions(rt, &mut state, actions)?;
     let mut flags = 0;
     if !group.is_missing() && !group.is_none() {
@@ -433,42 +417,19 @@ fn spawn(rt: &mut Rt, args: &[Value], names: Value, lookup: Lookup) -> PyResult<
         .map(|value| value.as_ptr().cast_mut())
         .collect();
     environment_pointers.push(core::ptr::null_mut());
-    // Resolve the executable path against private cwd / private PATH when private OS state
-    // is active (ADR 0207).
-    let has_slash = value.c.as_bytes().contains(&b'/');
-    // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
-    let has_private_env = unsafe { VmThread::from_rt(rt) }.private_env().is_some();
-    let search_private_path =
-        matches!(lookup, Lookup::SearchPath) && !has_slash && (private_cwd.is_some() || has_private_env);
-    let candidates: Vec<CString> = if search_private_path {
-        let search = if has_private_env {
-            private_env_lookup(rt, b"PATH")?.unwrap_or_else(|| b"/bin:/usr/bin".to_vec())
-        } else {
-            std::env::var_os("PATH")
-                .map(|v| std::os::unix::ffi::OsStrExt::as_bytes(v.as_os_str()).to_vec())
-                .unwrap_or_else(|| b"/bin:/usr/bin".to_vec())
-        };
-        let file = value.c.as_bytes();
-        let mut out = Vec::new();
-        for dir in search.split(|&b| b == b':') {
-            let entry = if dir.is_empty() { b"." } else { dir };
-            let mut full = Vec::with_capacity(entry.len() + 1 + file.len());
-            full.extend_from_slice(entry);
-            if entry != b"/" && !entry.ends_with(b"/") {
-                full.push(b'/');
-            }
-            full.extend_from_slice(file);
-            if let Ok(candidate) = CString::new(full) {
-                out.push(resolve_path_cstring(rt, candidate));
-            }
-        }
-        out
-    } else if matches!(lookup, Lookup::Exact) || has_slash {
-        vec![resolve_at(rt, &value.c, libc::AT_FDCWD).into_owned()]
-    } else {
-        Vec::new()
-    };
     let name: &CStr = &value.c;
+    // `posix_spawnp` searches the process's `PATH`: in an interpreter with a private
+    // environment, its `PATH` is searched here instead (ADR 0207).
+    // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
+    let private_path = unsafe { VmThread::from_rt(rt) }
+        .private_env()
+        .map(|env| env.get(b"PATH").unwrap_or_else(|| b"/bin:/usr/bin".to_vec()));
+    let candidates = match (lookup, private_path) {
+        (Lookup::SearchPath, Some(search)) if !name.to_bytes().contains(&b'/') => {
+            Some(search_candidates(&search, name.to_bytes()))
+        }
+        _ => None,
+    };
     // SAFETY: the pointers address the initialized spawn state and the null-terminated
     // argument and environment arrays, whose CStrings this frame owns; nothing else uses
     // them until the spawn returns.
@@ -485,12 +446,13 @@ fn spawn(rt: &mut Rt, args: &[Value], names: Value, lookup: Lookup) -> PyResult<
     let spawned = release::released(rt, || {
         let (actions, attributes, arguments, environment) = inputs.into_inner();
         let mut pid = 0;
-        if search_private_path {
+        if let Some(candidates) = &candidates {
+            // As `execvp`: the first error other than a missing file wins.
             let mut saved = 0;
-            let mut last_err = libc::ENOENT;
-            for candidate in &candidates {
-                // SAFETY: as for `inputs`; `candidate` is a live NUL-terminated CString.
-                last_err = unsafe {
+            let mut last = libc::ENOENT;
+            for candidate in candidates {
+                // SAFETY: as for `inputs`; `candidate` is a live NUL-terminated string.
+                last = unsafe {
                     libc::posix_spawn(
                         &raw mut pid,
                         candidate.as_ptr(),
@@ -500,29 +462,21 @@ fn spawn(rt: &mut Rt, args: &[Value], names: Value, lookup: Lookup) -> PyResult<
                         environment,
                     )
                 };
-                if last_err == 0 {
+                if last == 0 {
                     return Ok(pid);
                 }
-                if saved == 0 && last_err != libc::ENOENT && last_err != libc::ENOTDIR {
-                    saved = last_err;
+                if saved == 0 && last != libc::ENOENT && last != libc::ENOTDIR {
+                    saved = last;
                 }
             }
-            return Err(if saved != 0 { saved } else { last_err });
+            return Err(if saved != 0 { saved } else { last });
         }
         // SAFETY: as for `inputs`; POSIX spawn returns only after consuming these inputs.
         let error = unsafe {
             match lookup {
                 Lookup::Exact => libc::posix_spawn(
                     &raw mut pid,
-                    candidates[0].as_ptr(),
-                    actions,
-                    attributes,
-                    arguments,
-                    environment,
-                ),
-                Lookup::SearchPath if has_slash => libc::posix_spawn(
-                    &raw mut pid,
-                    candidates[0].as_ptr(),
+                    name.as_ptr(),
                     actions,
                     attributes,
                     arguments,
@@ -542,6 +496,24 @@ fn spawn(rt: &mut Rt, args: &[Value], names: Value, lookup: Lookup) -> PyResult<
     });
     let pid = spawned.map_err(|error| os_error(rt, error, value.value, Value::NONE))?;
     int::from_i64(rt, i64::from(pid))
+}
+
+/// The paths `execvp` tries for `file` along `search` (a `PATH` value; an empty entry is the
+/// working directory).
+fn search_candidates(search: &[u8], file: &[u8]) -> Vec<CString> {
+    search
+        .split(|&byte| byte == b':')
+        .filter_map(|directory| {
+            let directory: &[u8] = if directory.is_empty() { b"." } else { directory };
+            let mut full = Vec::with_capacity(directory.len() + 1 + file.len());
+            full.extend_from_slice(directory);
+            if !directory.ends_with(b"/") {
+                full.push(b'/');
+            }
+            full.extend_from_slice(file);
+            CString::new(full).ok()
+        })
+        .collect()
 }
 
 /// A copy of the process environment (`environ`), taken with the GIL held so a spawn running

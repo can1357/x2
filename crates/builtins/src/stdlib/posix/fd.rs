@@ -36,8 +36,7 @@ pub(super) fn open_path(
     mode: libc::mode_t,
     directory: i32,
 ) -> PyResult<i32> {
-    let resolved = resolve_at(rt, &value.c, directory);
-    let name: &CStr = resolved.as_ref();
+    let name: &CStr = &value.c;
     let opened = release::syscall(rt, || {
         // SAFETY: the pathname is terminated, and mode is promoted for the C variadic ABI.
         release::check(unsafe {

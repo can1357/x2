@@ -861,6 +861,9 @@ struct Start {
     main: ThreadMain,
     /// Native stack the thread's recursion guard allows.
     native_budget: usize,
+    /// The starter's directory state, which the thread may share (ADR 0208).
+    #[cfg(unix)]
+    directory: crate::os_state::Inherited,
 }
 
 // SAFETY: the new thread uses the pointers only while it holds the GIL, which orders every
@@ -889,6 +892,8 @@ pub fn spawn(
         gil: Arc::clone(vm.gil()),
         main,
         native_budget: recursion_budget(stack_size, config.native_stack_bytes),
+        #[cfg(unix)]
+        directory: crate::os_state::inherited(),
     };
     match thread::Builder::new()
         .stack_size(stack_size)
@@ -922,7 +927,11 @@ fn run(start: Start) {
         gil,
         main,
         native_budget,
+        #[cfg(unix)]
+        directory,
     } = start;
+    #[cfg(unix)]
+    crate::os_state::start_thread(directory);
     gil::set_current_thread_state(state.as_ptr());
     gil.take(state.as_ptr());
     // SAFETY: this thread owns the GIL, and its block was registered by the starter.

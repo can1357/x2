@@ -151,8 +151,7 @@ fn open_directory(
         let current = string::from_str(rt, ".")?;
         path(rt, current, function, PathKind::Directory)?
     };
-    let resolved = resolve_at(rt, &value.c, libc::AT_FDCWD);
-    let name: &CStr = resolved.as_ref();
+    let name: &CStr = &value.c;
     // CPython releases the GIL around `opendir`.
     let opened = release::released(rt, || {
         // SAFETY: name is a NUL-terminated C string.

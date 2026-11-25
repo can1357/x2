@@ -135,8 +135,7 @@ fn truncate(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
             Ok(Value::NONE)
         }
         PathOrFd::Path(value) => {
-            let resolved = resolve_at(rt, &value.c, libc::AT_FDCWD);
-            let name: &CStr = resolved.as_ref();
+            let name: &CStr = &value.c;
             // CPython releases the GIL around `truncate` and does not retry `EINTR`.
             let result = release::released(rt, || {
                 // SAFETY: the pathname is terminated and length is a scalar.
@@ -879,82 +878,33 @@ pub(super) fn argv(rt: &mut Rt, value: Value, function: &str) -> PyResult<Vec<CS
     Ok(result)
 }
 
-/// Runs `do_exec` after switching to `private_cwd` (if present and `executable` looks
-/// executable), restoring the process cwd if `exec` fails so failed `exec` calls never alter
-/// process state (ADR 0207).
-#[cfg(not(target_os = "emscripten"))]
-unsafe fn exec_with_private_cwd(
-    private_cwd: Option<&CStr>,
-    executable: Option<&CStr>,
-    do_exec: impl FnOnce(),
-) -> i32 {
-    let can_switch = private_cwd.is_some()
-        && executable.is_none_or(|path| {
-            let mut st = core::mem::MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: `path` is NUL-terminated and `st` is writable.
-            unsafe {
-                libc::stat(path.as_ptr(), st.as_mut_ptr()) == 0
-                    && (st.assume_init().st_mode & libc::S_IFMT) == libc::S_IFREG
-                    && libc::access(path.as_ptr(), libc::X_OK) == 0
-            }
-        });
-    let saved_cwd = if can_switch {
-        // SAFETY: static NUL-terminated path.
-        let fd = unsafe {
-            libc::open(
-                c".".as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if fd >= 0 {
-            if let Some(dir) = private_cwd {
-                // SAFETY: `dir` is NUL-terminated.
-                let _ = unsafe { libc::chdir(dir.as_ptr()) };
-            }
-        }
-        fd
-    } else {
-        -1
-    };
-    do_exec();
-    let err = release::errno();
-    if saved_cwd >= 0 {
-        // SAFETY: `saved_cwd` was opened above and restores the previous process cwd.
-        unsafe {
-            let _ = libc::fchdir(saved_cwd);
-            libc::close(saved_cwd);
-        }
-    }
-    err
-}
-
 #[cfg(not(target_os = "emscripten"))]
 fn execv(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let value = path(rt, args[0], "execv", PathKind::Plain)?;
     check_exec_allowed(rt)?;
     let arguments = argv(rt, args[1], "execv")?;
     super::audit(rt, "os.exec", &[value.value, args[1], Value::NONE])?;
-    let resolved = resolve_at(rt, &value.c, libc::AT_FDCWD).into_owned();
-    let private_cwd = private_cwd_cstring(rt);
-    let private_env = private_env_cstrings(rt);
+    // The calling thread is in the interpreter's working directory (ADR 0208), which the new
+    // image keeps; only the environment needs passing.
+    let environment = private_env_cstrings(rt);
     let mut pointers: Vec<_> = arguments.iter().map(|value| value.as_ptr()).collect();
     pointers.push(core::ptr::null());
-    let env_pointers: Option<Vec<_>> = private_env.as_ref().map(|vars| {
-        let mut ptrs: Vec<_> = vars.iter().map(|value| value.as_ptr()).collect();
-        ptrs.push(core::ptr::null());
-        ptrs
-    });
-    // SAFETY: all argv/env pointers and path point to live terminated strings; arrays end in null.
-    let err = unsafe {
-        exec_with_private_cwd(private_cwd.as_deref(), Some(&resolved), || {
-            if let Some(envp) = &env_pointers {
-                libc::execve(resolved.as_ptr(), pointers.as_ptr(), envp.as_ptr());
-            } else {
-                libc::execv(resolved.as_ptr(), pointers.as_ptr());
+    // SAFETY: all argv/env pointers and path point to live terminated strings; both arrays end
+    // in null.
+    unsafe {
+        match &environment {
+            Some(variables) => {
+                let mut environment: Vec<_> =
+                    variables.iter().map(|value| value.as_ptr()).collect();
+                environment.push(core::ptr::null());
+                libc::execve(value.c.as_ptr(), pointers.as_ptr(), environment.as_ptr());
             }
-        })
-    };
-    Err(os_error(rt, err, Value::NONE, Value::NONE))
+            None => {
+                libc::execv(value.c.as_ptr(), pointers.as_ptr());
+            }
+        }
+    }
+    Err(last_error(rt, Value::NONE, Value::NONE))
 }
 
 #[cfg(not(target_os = "emscripten"))]
@@ -978,11 +928,6 @@ fn execve(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
         "os.exec",
         &[audit_path, original_arguments, environment],
     )?;
-    let resolved = match &source {
-        PathOrFd::Path(value) => Some(resolve_at(rt, &value.c, libc::AT_FDCWD).into_owned()),
-        PathOrFd::Descriptor(..) => None,
-    };
-    let private_cwd = private_cwd_cstring(rt);
     let mut pointers: Vec<_> = arguments.iter().map(|value| value.as_ptr()).collect();
     pointers.push(core::ptr::null());
     let mut environment: Vec<_> = variables.iter().map(|value| value.as_ptr()).collect();
@@ -991,15 +936,12 @@ fn execve(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
         PathOrFd::Path(value) => value.value,
         PathOrFd::Descriptor(_, value) => *value,
     };
-    // SAFETY: both arrays are null-terminated and retain every C string until exec returns.
-    let err = unsafe {
-        exec_with_private_cwd(private_cwd.as_deref(), resolved.as_deref(), || match source {
-            PathOrFd::Path(_) => {
-                libc::execve(
-                    resolved.as_deref().expect("resolved path").as_ptr(),
-                    pointers.as_ptr(),
-                    environment.as_ptr(),
-                );
+    // SAFETY: both arrays are null-terminated and retain every C string until exec
+    // returns.
+    unsafe {
+        match source {
+            PathOrFd::Path(value) => {
+                libc::execve(value.c.as_ptr(), pointers.as_ptr(), environment.as_ptr());
             }
             #[cfg(target_os = "linux")]
             PathOrFd::Descriptor(descriptor, _) => {
@@ -1007,9 +949,9 @@ fn execve(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
             }
             #[cfg(not(target_os = "linux"))]
             PathOrFd::Descriptor(_, _) => unreachable!("descriptor execution is Linux-only"),
-        })
-    };
-    Err(os_error(rt, err, filename, Value::NONE))
+        }
+    }
+    Err(last_error(rt, filename, Value::NONE))
 }
 
 /// Converts an execution environment into owned, validated `key=value` strings.

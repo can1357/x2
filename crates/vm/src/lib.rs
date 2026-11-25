@@ -93,6 +93,8 @@ pub mod modules;
 pub mod monitoring;
 pub mod native;
 pub mod operand;
+#[cfg(unix)]
+pub mod os_state;
 mod ops;
 pub mod program;
 pub mod quicken;
