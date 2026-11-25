@@ -345,7 +345,7 @@ x2 options:
 --gc-at=N : collect once before heap allocation N (1-based), instead of normal GC pacing
 --js-keep-dead-locals : keep JavaScript locals alive until their function returns
 --thread-stress[=SEED] : hand the GIL over at every safepoint while threads exist
---hot-loop=N / --hot-func=N : loop back-edge / function-entry hot thresholds (default 1000)
+--hot-loop=N / --hot-func=N : loop back-edge / function-entry hot thresholds (defaults 1000 / 3000)
 --no-hot : hot counters never trip
 --record[=FILE] : record one trace per hot loop to stderr or FILE (docs/contracts/jit.md)
 --jit=on|off, --jit-stress : the tracing JIT (on by default; stress declines entries at random)

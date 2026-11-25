@@ -55,7 +55,7 @@ starts recording that loop (§5) unless a recording or a tracing function is act
 was recorded before; an entry trip writes `hot function NAME (FILE:LINE)` once per code object.
 
 **Flags** (`VmConfig`): `--hot-loop=N` (`hot_loop`, default 1000), `--hot-func=N`
-(`hot_func`, default 1000), N in 1..=65535; `--no-hot` (`hot = false`): counters still tick
+(`hot_func`, default 3000), N in 1..=65535; `--no-hot` (`hot = false`): counters still tick
 (they are in the handler code) but re-arm at 65535 and never trip.
 
 **Counter-free build.** With `--cfg x2_no_hot` (`RUSTFLAGS="--cfg x2_no_hot"`), `hot::tick_loop`
@@ -656,11 +656,16 @@ now; a loop that runs past 4056 passes during an import is traced.
   bare return link into it; its caller guard's exit grows the links to the other callers), so
   recursion whose recorded path is the base case returns in machine code. A class call's
   `__init__` returning through its `CONT_INIT` frame counts as a plain return. An entry trace
-  entered (slow, sampled) `CALLER_ARM_ENTRIES` (64) times from one interpreted call site arms
+  entered (slow, sampled) `CALLER_ARM_ENTRIES` (64) times from one interpreted call site
+  (`JS_STITCH_WARMUP`, 256, for JavaScript callers outside JIT stress) arms
   the code after that call as a stitch point (`Engine::note_interpreted_call`), so the callee's
   returns can link into a trace there instead of the interpreter. A root trace of the caller
   whose stitch tail ends at that call (recorded before the callee had an entry trace) is
   retired then, so its re-recording links into the callee (`Link::Call`).
+  A stitch retired because its exits keep returning to its own anchor waits for at least
+  `STITCH_RETRY_ARRIVALS` (512) actual arrivals at the rearmed continuation before recording
+  again, even if a callee is already hot. A larger `hotexit` still wins. Installing a new
+  stitch there or flushing the trace generation clears this backoff.
 - **Loop nests (ADR 0161).** A loop trip of a short `for` loop (fewer than `LOOP_UNROLL`
   items left, `record::iter::remaining`, and fewer than that in all when
   `record::iter::consumed` knows how many were handed out) does not record it the first
@@ -2425,7 +2430,10 @@ Owners:
 
 **Arming.** When the stitch trace's tail exit has been taken `hotexit` times, the engine
 patches `JSTITCH` (`JLOOP + 2`, `AnchorKind::Stitch`) over `cont` (`Engine::arm_stitch`). The
-anchor has no trace yet: its `AnchorEntry` is *armed* and carries a countdown (`hotloop`).
+anchor has no trace yet: its `AnchorEntry` is *armed* and carries an arrival countdown
+(`hotexit`, at least `JS_STITCH_WARMUP` = 256 for JavaScript code outside JIT stress).
+This also applies when a return tail arms a different caller's continuation: it is the
+continuation, not the returning callee, which needs to be hot enough to compile.
 `patch_anchor` accepts any instruction start for `Stitch`, except `WIDE`, `YIELD`, `SEND`
 and the lazy entry. The engine arms nothing at a loop header, nor at the latch of a loop
 without a trace (an instruction branching back to a header, e.g. the `ITER_NEXT` after a call

@@ -97,7 +97,7 @@ never both; with a `&mut VmThread` use `vm.rt` for the runtime.
 hot_loop: u16, hot_func: u16, record: Record, hash_seed:
 Option<u64>, recursion_limit: u32, native_stack_bytes: usize, stack_bytes: usize }`, `Default`
 (threaded driver, 1000, 6 MiB native budget, 64 MiB value stack). `Driver { Threaded, Match }`.
-`Quicken { On, Off, DeoptStress }` is recorded for Phase 6. `Record { Off, Stderr, File, Buffer }` (`--record[=FILE]`, jit.md §5); `hot`/`hot_loop`/`hot_func` are `--no-hot`, `--hot-loop=N`, `--hot-func=N` (defaults on, 1000, 1000; jit.md §2). `StartError { Stack(io::Error),
+`Quicken { On, Off, DeoptStress }` is recorded for Phase 6. `Record { Off, Stderr, File, Buffer }` (`--record[=FILE]`, jit.md §5); `hot`/`hot_loop`/`hot_func` are `--no-hot`, `--hot-loop=N`, `--hot-func=N` (defaults on, 1000, 3000; jit.md §2). `StartError { Stack(io::Error),
 Heap(HeapError), Bootstrap(String) }` (`Display`, `Error`).
 
 **Handled-exception stack** (codegen.md §1.2). `ExcEntry` (`value()`, `set(&self, rt, v)`,

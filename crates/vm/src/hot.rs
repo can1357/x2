@@ -44,7 +44,7 @@ use crate::state::{Baseline, Record, VmConfig, VmThread};
 /// `--hot-loop` default: taken back edges of one loop header per trip.
 pub const DEFAULT_HOT_LOOP: u16 = 1000;
 /// `--hot-func` default: entries of one code object per trip.
-pub const DEFAULT_HOT_FUNC: u16 = 1000;
+pub const DEFAULT_HOT_FUNC: u16 = 3000;
 
 /// The number of loop slots `P` (a power of two) for loop headers at word offsets `loops`.
 ///

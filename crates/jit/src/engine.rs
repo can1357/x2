@@ -621,9 +621,18 @@ pub const LINKED_RUN_MIN_ENTRIES: u64 = 256;
 /// generator body, with inlined frames, or given up) before the tree may be retired for it.
 pub const DEAD_END_EXITS: u64 = 4096;
 
-/// Slow (sampled) entries of entry traces from one interpreted call site before the code after
-/// that call is armed as a stitch point ([`Engine::note_interpreted_call`]).
+/// Slow (sampled) entries from an interpreted Python call site before arming its
+/// continuation ([`Engine::note_interpreted_call`]).
 pub const CALLER_ARM_ENTRIES: u32 = 64;
+
+/// JavaScript startup reaches many different continuations of the same hot callee. Count
+/// arrivals at the caller before compiling the continuation and its potential side tree.
+const JS_STITCH_WARMUP: u16 = 256;
+
+/// Minimum fresh arrivals at a continuation before retrying a stitch that made no progress.
+pub const STITCH_RETRY_ARRIVALS: u16 = 512;
+
+const NO_PROGRESS: Abort = Abort("exits keep returning to the anchor");
 
 /// Hot-counter trips of a loop in code without `OPTIMIZED` before the baseline tier compiles it.
 ///
@@ -759,6 +768,9 @@ struct State {
     /// Armed stitch anchors by address: arrivals left and whether disarming should give
     /// the continuation back to an existing baseline re-entry slot.
     armed: WordMap<usize, (u16, bool)>,
+    /// A stitch retired for returning to its own anchor. Until a replacement installs,
+    /// rearming it requires fresh heat at the continuation itself.
+    stalled_stitches: HashSet<usize, BuildHasherDefault<WordHasher>>,
     /// Side traces installed so far (the `X2_JIT_SIDEMAX` limit).
     side_installs: u64,
     /// Code objects (addresses) with at least one installed trace.
@@ -976,6 +988,7 @@ impl Engine {
                 nest_waits: WordMap::default(),
                 prompt: HashSet::default(),
                 armed: WordMap::default(),
+                stalled_stitches: HashSet::default(),
                 side_installs: 0,
                 productive: HashSet::default(),
                 failures: WordMap::default(),
@@ -2006,7 +2019,14 @@ impl Engine {
                 },
             );
             let count = u16::try_from(self.options.hotexit.max(1)).unwrap_or(u16::MAX);
-            state.armed.insert(pc, (count, baseline.is_some()));
+            let minimum = if state.stalled_stitches.contains(&pc) {
+                STITCH_RETRY_ARRIVALS
+            } else if !self.options.stress && code.has_flags(compiler::CodeFlags::JS) {
+                JS_STITCH_WARMUP
+            } else {
+                1
+            };
+            state.armed.insert(pc, (count.max(minimum), baseline.is_some()));
         }
         self.forget_anchor(pc);
         self.dump_trace(format_args!("arm stitch at pc {cont}"));
@@ -2686,6 +2706,9 @@ impl Engine {
                 },
             );
             state.armed.remove(&pc);
+            if kind == AnchorKind::Stitch {
+                state.stalled_stitches.remove(&pc);
+            }
             state.stats.installed += 1;
             if kind != AnchorKind::Loop {
                 state.link_targets += 1;
@@ -3032,6 +3055,7 @@ impl Engine {
             let mut state = self.state.borrow_mut();
             state.penalties.clear();
             state.armed.clear();
+            state.stalled_stitches.clear();
             // Code addresses may be reused once the traces stop rooting their code.
             state.failures.clear();
             state.productive.clear();
@@ -3074,6 +3098,9 @@ impl Engine {
             drop(state);
             self.forget_anchor(pc.addr());
             let mut state = self.state.borrow_mut();
+            if trace.kind == AnchorKind::Stitch && reason == NO_PROGRESS {
+                state.stalled_stitches.insert(pc.addr());
+            }
             let retires = state.retires.entry(pc.addr()).or_insert(0);
             *retires = retires.saturating_add(1);
             (entry, *retires)
@@ -3730,7 +3757,7 @@ impl Engine {
             } else if exits >= u64::from(self.options.hotexit)
                 && exits.saturating_mul(4) >= trace.all_entries().saturating_mul(3)
             {
-                self.retire(&trace, Abort("exits keep returning to the anchor"), false);
+                self.retire(&trace, NO_PROGRESS, false);
             }
         } else if counter.get() >= self.options.hotexit && recordable {
             // An exit that resumes at a `RETURN` of a recursive call returns into the same
@@ -3857,7 +3884,7 @@ impl Engine {
     }
 
     /// Counts a slow entry of an entry trace whose frame at `base` an interpreted caller made:
-    /// at [`CALLER_ARM_ENTRIES`] from one call site, the code after the call becomes a stitch
+    /// at [`CALLER_ARM_ENTRIES`] (JavaScript: [`JS_STITCH_WARMUP`]) from one site, the code after the call becomes a stitch
     /// point, so the callee's returns can link into a trace there and the caller's code after
     /// the call stops running interpreted (a fragment entered from the interpreter millions of
     /// times makes its return site traced).
@@ -3879,7 +3906,12 @@ impl Engine {
             *hits = hits.saturating_add(1);
             *hits
         };
-        if hits == CALLER_ARM_ENTRIES {
+        let threshold = if code.has_flags(compiler::CodeFlags::JS) && !self.options.stress {
+            u32::from(JS_STITCH_WARMUP)
+        } else {
+            CALLER_ARM_ENTRIES
+        };
+        if hits == threshold {
             self.arm_stitch(code, offset);
             // A caller trace that ended at this call with a stitch was recorded before
             // the callee had an entry trace: re-recorded now, it links into it
@@ -4818,7 +4850,7 @@ impl JitEngine for Engine {
             && !self.gave_up_root(code, code.at(0))
         {
             // Eager mode historically offers the first entry to the tracer. Installing
-            // a floor there must not delay that offer by hot_func (usually 1000).
+            // a floor there must not delay that offer by a full hot_func interval.
             self.install_floor(tier, code);
             let first = vm::hot::rearm(vm.config(), false);
             let remaining = vm.config().hot_func.saturating_sub(first);

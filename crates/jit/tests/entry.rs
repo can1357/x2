@@ -243,18 +243,18 @@ impl Fixture {
 }
 
 impl Fixture {
-    /// Installs a trace at `f`'s loop header whose entry exits at once through a snapshot
-    /// resuming at the header and restoring nothing (an entry guard that always fails).
-    fn install_exit_at_once_trace(&mut self) -> u32 {
+    /// Installs a trace whose entry exits at once, resuming at its own anchor.
+    fn install_exit_at_once_trace(&mut self, anchor: u32, kind: AnchorKind) -> u32 {
+        let code = self.code();
         // A `Sync` exit (the state at the header is already in memory) cannot start a side
         // trace, so the engine's answer to it is retirement, not a side trace from the anchor.
-        self.install_exiting_trace(ExitSnapshot {
-            pc: HEADER,
+        self.install_exiting_trace_at(TraceSpec { code, anchor, kind }, ExitSnapshot {
+            pc: anchor,
             kind: ExitKind::Sync,
             dict_get_miss: false,
             speculated: false,
             declined: false,
-            top: 3,
+            top: code.framesize() as u32,
             frames: Vec::new(),
             entries: Vec::new(),
             sunk: Vec::new(),
@@ -704,7 +704,7 @@ fn an_exit_back_to_the_anchor_makes_progress_and_retires_the_trace() {
     for driver in [Driver::Threaded, Driver::Match] {
         let mut fixture = Fixture::new(config(driver));
         assert_eq!(fixture.f(3), 3);
-        let id = fixture.install_exit_at_once_trace();
+        let id = fixture.install_exit_at_once_trace(HEADER, AnchorKind::Loop);
         // Every entry exits back to the header; the interpreter runs the header instruction
         // before the trace may be entered again, so the loop finishes.
         assert_eq!(fixture.f(30), expected(30), "on {driver:?}");
@@ -854,6 +854,33 @@ fn link_polls_resume_the_destination_in_its_own_frame_without_claiming_its_slot(
 }
 
 #[test]
+fn a_stalled_stitch_waits_for_fresh_continuation_heat() {
+    let mut fixture = Fixture::with_source(
+        config(Driver::Threaded),
+        "def g(n): return n\ndef f(n): return g(n) + 1\n",
+    );
+    assert_eq!(fixture.f(5), 6); // Materialize f's bytecode before patching its continuation.
+    let code = fixture.code();
+    let (call, cont) = (3, 5);
+    assert_eq!(code.canon()[call as usize].op(), Some(Op::CALL));
+    assert_eq!(code.canon()[cont as usize].op(), Some(Op::ADDVK));
+    fixture.install_exit_at_once_trace(cont, AnchorKind::Stitch);
+    let engine = fixture.engine();
+    for _ in 0..engine.options().hotexit {
+        assert_eq!(fixture.f(5), 6);
+    }
+    assert_eq!(engine.stats().retired, 1);
+    engine.move_stitch(code, call, cont);
+    let starts = engine.stats().starts;
+    for _ in 1..jit::engine::STITCH_RETRY_ARRIVALS {
+        assert_eq!(fixture.f(5), 6);
+    }
+    assert_eq!(engine.stats().starts, starts);
+    assert_eq!(fixture.f(5), 6);
+    assert_eq!(engine.stats().starts, starts + 1);
+}
+
+#[test]
 fn an_anchor_that_keeps_retiring_traces_is_blacklisted() {
     let mut fixture = Fixture::new(config(Driver::Threaded));
     assert_eq!(fixture.f(3), 3);
@@ -866,7 +893,7 @@ fn an_anchor_that_keeps_retiring_traces_is_blacklisted() {
             rounds <= 20,
             "blacklisted after the penalty passed its maximum"
         );
-        fixture.install_exit_at_once_trace();
+        fixture.install_exit_at_once_trace(HEADER, AnchorKind::Loop);
         assert_eq!(fixture.f(40), expected(40));
     }
     assert_eq!(rounds, u32::from(MAX_RETIRES));
