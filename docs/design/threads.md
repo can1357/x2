@@ -248,7 +248,9 @@ word; releasing it withdraws that pointer before the block can be freed.
 `POLL_CPU_PROFILE` targets the main block only while sampling is enabled; the timer posts a
 request but never inspects the stack. `POLL_STACK_SAMPLE` targets the block whose thread
 started its stack sampler (`bun:jsc`, `stack_sampler`), at that sampler's interval; the host
-drops a request posted while it waited for events. `POLL_WEAKREF` is outside the trace's low-halfword
+drops a request posted while it waited for events. If a sampling interval elapses while the
+host is waiting, the helper parks until the wait returns, instead of ticking throughout idle
+time. `POLL_WEAKREF` is outside the trace's low-halfword
 mask. Pending C calls have their own bit so a worker consuming shared collector work
 cannot clear main's notification.
 

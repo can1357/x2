@@ -882,6 +882,22 @@ const fn wide_count(value: u64, filler: u16, halves: u32) -> u32 {
     if count == 0 { 1 } else { count }
 }
 
+/// Halfwords that no logical immediate can match. For an element at least 16 bits wide,
+/// a 16-bit window on its circular run of ones has at most two transitions (including
+/// the wrap from bit 15 to bit 0). Shorter elements repeat at least twice per halfword.
+const fn non_bitmask_halves(value: u64) -> u32 {
+    let mut mask = 0;
+    let mut i = 0;
+    while i < 4 {
+        let h = halfword(value, i);
+        if h as u8 != (h >> 8) as u8 && (h ^ h.rotate_left(1)).count_ones() > 2 {
+            mask |= 1 << i;
+        }
+        i += 1;
+    }
+    mask
+}
+
 /// The shortest instruction sequence that sets `rd` to `value`.
 ///
 /// Candidates are `movz`/`movn` followed by `movk` for the remaining halfwords (in 32-bit form
@@ -905,7 +921,8 @@ pub const fn imm_sequence(rd: Gpr, value: u64) -> Result<ImmSequence, EmitError>
     let zeros = wide_count(value, 0, halves);
     let ones = wide_count(value, 0xffff, halves);
     let wide = if zeros <= ones { zeros } else { ones };
-    if wide > 1 {
+    let required = if wide > 2 { non_bitmask_halves(value) } else { 0 };
+    if wide > 1 && required == 0 {
         if let Some(bits) = encode_logical_imm(value, Width::X) {
             out.push(tri!(logical_fields(
                 Logic::Orr,
@@ -929,7 +946,7 @@ pub const fn imm_sequence(rd: Gpr, value: u64) -> Result<ImmSequence, EmitError>
             return Ok(out);
         }
     }
-    if wide > 2 {
+    if wide > 2 && required.count_ones() <= wide - 2 {
         // `orr` with a bitmask that differs from `value` in at most `wide - 2` halfwords, then
         // `movk` for those. A bitmask agreeing with `value` outside a set of halfwords exists
         // exactly when one exists with each of those halfwords replaced by 0, 0xffff or a
@@ -951,7 +968,7 @@ pub const fn imm_sequence(rd: Gpr, value: u64) -> Result<ImmSequence, EmitError>
         let mut best_pattern = 0u64;
         let mut set = 0u32;
         while set < 16 {
-            if set.count_ones() == replaced {
+            if set & required == required && set.count_ones() == replaced {
                 let low = set.trailing_zeros();
                 let high = set.ilog2();
                 let mut first = 0usize;

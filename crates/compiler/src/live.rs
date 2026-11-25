@@ -406,17 +406,7 @@ impl TempSets {
 
     /// Adds the temporaries of `start .. end` to `set` (those beyond the set are dropped).
     pub fn insert(&self, set: &mut [u64], start: u32, end: u32) {
-        let end = end.min(self.base + set.len() as u32 * 64);
-        let start = start.max(self.base);
-        if start >= end {
-            return;
-        }
-        Self::fill(
-            set,
-            (start - self.base) as usize,
-            (end - self.base) as usize,
-            true,
-        );
+        Self::fill_range(self.base, set, start, end, true);
     }
 
     /// Sets (`on`) or clears the bits `first .. last` of `set`, a word at a time.
@@ -442,17 +432,15 @@ impl TempSets {
 
     /// Removes the temporaries of `start .. end` from `set` (`end` may lie beyond the frame).
     pub fn remove(&self, set: &mut [u64], start: u32, end: u32) {
-        let end = end.min(self.base + set.len() as u32 * 64);
-        let start = start.max(self.base);
-        if start >= end {
-            return;
+        Self::fill_range(self.base, set, start, end, false);
+    }
+
+    fn fill_range(base: u32, set: &mut [u64], start: u32, end: u32, on: bool) {
+        let end = end.min(base + set.len() as u32 * 64);
+        let start = start.max(base);
+        if start < end {
+            Self::fill(set, (start - base) as usize, (end - base) as usize, on);
         }
-        Self::fill(
-            set,
-            (start - self.base) as usize,
-            (end - self.base) as usize,
-            false,
-        );
     }
 
     /// The first temporary of `start .. end` in `set`.
@@ -725,16 +713,16 @@ pub fn collector_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
     let (instructions, graph, mut live) = solve(code)?;
     for (index, ins) in instructions.iter().enumerate() {
         let effects = &graph.effects[index];
-        let mut row = live.row(index).to_vec();
-        for (start, end) in effects.reads.iter() {
-            live.insert(&mut row, start, end);
-        }
+        let base = live.base;
+        let row = live.row_mut(index);
+        // Reads already belong to the live-in row (`solve`). Convert that row into
+        // the collector set in place; no later row depends on it after the solve.
         let result = effects.header.map(|_| ins.value(0));
         for (start, end) in effects.writes.iter() {
-            live.insert(&mut row, start, end);
+            TempSets::fill_range(base, row, start, end, true);
         }
         if let Some((start, end)) = effects.header {
-            live.insert(&mut row, start, end);
+            TempSets::fill_range(base, row, start, end, true);
         }
         // A result in `B-4 .. B-2` is dead across the call for every consumer of these sets:
         // - `vm::frame::report_stack`: with a Python callee whose frame starts at `B` the
@@ -758,9 +746,8 @@ pub fn collector_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
                 .header
                 .is_some_and(|(start, end)| (start + 2..end).contains(&result))
         {
-            live.remove(&mut row, result, result + 1);
+            TempSets::fill_range(base, row, result, result + 1, false);
         }
-        live.row_mut(index).copy_from_slice(&row);
     }
     let pcs: Vec<u32> = instructions.iter().map(|ins| ins.pc).collect();
     let loops = code

@@ -73,6 +73,14 @@ actual filename to the root and deferred children at materialization. Thus relat
 stack traces, and introspection see this checkout, while a user literal equal to the old
 path is still the original literal. Normal marshal and embedded blobs keep their filenames.
 
+### JS/TS lookup before the code cache
+
+For extensionless imports, probe candidate paths in extension order without listing their
+parent directory. The resolver's metadata and manifest answers are local to a request:
+files created by the program, including higher-priority candidates, are visible to the next
+resolution. In the first two seconds of a warm `omp` TUI startup, directory enumeration
+alone accounted for 244 ms of main-thread CPU despite more than 2,000 TS cache hits.
+
 ## Evidence
 
 Measured on the JS micro programs before this change (warm loop, per compile): stale entry

@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -183,9 +183,14 @@ fn record(vm: &mut VmThread, frames: impl Iterator<Item = (Gc<Code>, u32)>, char
 /// Also drives [`crate::stack_sampler`] with its own bit and interval.
 pub(crate) struct Timer {
     pid: u32,
-    stop: Arc<AtomicBool>,
+    mode: Arc<AtomicU8>,
     handle: Option<JoinHandle<()>>,
 }
+
+const RUNNING: u8 = 0;
+const IDLE: u8 = 1;
+const PARKED: u8 = 2;
+const STOPPED: u8 = 3;
 
 /// The registered block is pinned until the helper is joined. Never used for a non-atomic
 /// access or after the block is freed.
@@ -212,19 +217,40 @@ impl Timer {
         interval: Duration,
         name: &str,
     ) -> io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
+        let mode = Arc::new(AtomicU8::new(RUNNING));
+        let worker = Arc::clone(&mode);
         let target = PollTarget(poll, bit);
         let handle = thread::Builder::new().name(name.into()).spawn(move || {
             loop {
                 thread::park_timeout(interval);
-                if stopped.load(Ordering::Acquire) {
-                    break;
+                match worker.load(Ordering::Acquire) {
+                    RUNNING => target.post(),
+                    STOPPED => break,
+                    _ => {
+                        if worker.compare_exchange(IDLE, PARKED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                            while worker.load(Ordering::Acquire) == PARKED {
+                                thread::park();
+                            }
+                        }
+                        if worker.load(Ordering::Acquire) == STOPPED {
+                            break;
+                        }
+                    }
                 }
-                target.post();
             }
         })?;
-        Ok(Self { pid: std::process::id(), stop, handle: Some(handle) })
+        Ok(Self { pid: std::process::id(), mode, handle: Some(handle) })
+    }
+    /// A JS host wait cannot contribute a stack sample. Let the next tick put the
+    /// helper to sleep; a wait shorter than the interval needs no thread wakeup.
+    pub(crate) fn enter_idle(&self) {
+        self.mode.store(IDLE, Ordering::Release);
+    }
+
+    pub(crate) fn leave_idle(&self) {
+        if self.mode.swap(RUNNING, Ordering::AcqRel) == PARKED {
+            self.handle.as_ref().expect("running timer").thread().unpark();
+        }
     }
 }
 
@@ -232,7 +258,7 @@ impl Drop for Timer {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
             if self.pid == std::process::id() {
-                self.stop.store(true, Ordering::Release);
+                self.mode.store(STOPPED, Ordering::Release);
                 handle.thread().unpark();
                 let _ = handle.join();
             } else {

@@ -1,13 +1,10 @@
-//! Filesystem probes shared by the candidates of one module resolution. Exact paths go
-//! straight to `stat`; only a search for siblings (extensions, rewrites, index files)
-//! lists a directory. A listing rules out absent names, not permissions or file types:
-//! the OS still decides whether a possible match is a file or directory, follows links,
-//! and handles case and normalization. Nothing here survives the request.
+//! Filesystem probes shared by the candidates of one module resolution. Probe exact names
+//! in precedence order, including extension candidates. A resolution tries only a handful
+//! of siblings; enumerating their whole directory on every import costs more than the stats.
+//! The OS handles case, normalization, permissions and symlinks. No answers survive the request.
 
 use std::fs;
-use std::io::ErrorKind;
-
-use frontend::hash::{FastMap, FastSet};
+use frontend::hash::FastMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -19,9 +16,6 @@ enum Kind {
 /// The filesystem answers used by one resolution. Empty maps don't allocate.
 #[derive(Default)]
 pub(super) struct Probes {
-    /// Case-folded ASCII names (`None`: stat instead). Unicode folding can even map
-    /// non-ASCII entries to ASCII lookups, so don't reject names from a mixed listing.
-    listings: FastMap<Box<str>, Option<FastSet<Box<str>>>>,
     stats: FastMap<Box<str>, Kind>,
     /// Missing, unreadable and malformed manifests must not cause extra opens when a
     /// tsconfig candidate and ordinary package resolution visit the same directory.
@@ -46,9 +40,6 @@ impl Probes {
         let mut candidate = String::with_capacity(base.len() + stem.len() + 5);
         candidate.push_str(base);
         candidate.push_str(stem);
-        if extensions.len() > 1 && let Some((dir, _)) = split(&candidate) {
-            self.list(dir);
-        }
         let len = candidate.len();
         for extension in extensions {
             candidate.truncate(len);
@@ -58,12 +49,6 @@ impl Probes {
             }
         }
         None
-    }
-
-    fn list(&mut self, dir: &str) {
-        if !self.listings.contains_key(dir) {
-            self.listings.insert(dir.into(), names(dir));
-        }
     }
 
     pub(super) fn is_file(&mut self, path: &str) -> bool {
@@ -78,67 +63,66 @@ impl Probes {
         if let Some(&kind) = self.stats.get(path) {
             return kind;
         }
-        if let Some((dir, name)) = split(path)
-            && let Some(Some(names)) = self.listings.get(dir)
-            && name.is_ascii()
-        {
-            let folded;
-            let key = if name.bytes().any(|ch| ch.is_ascii_uppercase()) {
-                folded = name.to_ascii_lowercase();
-                folded.as_str()
-            } else {
-                name
-            };
-            if !names.contains(key) {
-                return Kind::Other;
-            }
-        }
         let kind = match fs::metadata(path) {
             Ok(meta) if meta.is_file() => Kind::File,
             Ok(meta) if meta.is_dir() => Kind::Dir,
             _ => Kind::Other,
         };
         // An exact file ends the simple-import path: don't allocate a map or copy its name.
-        if kind != Kind::File || !self.stats.is_empty() || !self.listings.is_empty() {
+        if kind != Kind::File || !self.stats.is_empty() {
             self.stats.insert(path.into(), kind);
         }
         kind
     }
 }
 
-fn names(dir: &str) -> Option<FastSet<Box<str>>> {
-    let reader = match fs::read_dir(dir) {
-        Ok(reader) => reader,
-        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Some(FastSet::default()),
-        Err(_) => return None,
-    };
-    let mut names = FastSet::default();
-    // Each fallback checks only a handful of extensions. Do not copy a whole workspace
-    // or node_modules into a temporary hash table for every extensionless import.
-    const MAX_NAMES: usize = 64;
-    for (index, entry) in reader.enumerate() {
-        if index == MAX_NAMES {
-            return None;
-        }
-        let mut name = entry.ok()?.file_name().into_string().ok()?;
-        if !name.is_ascii() {
-            return None;
-        }
-        name.make_ascii_lowercase();
-        names.insert(name.into_boxed_str());
-    }
-    Some(names)
-}
-
 /// `path` with symbolic links resolved, or itself when that fails.
 pub(crate) fn canonical(path: &str) -> String {
+    #[cfg(target_os = "macos")]
+    if already_canonical(path.as_bytes()) {
+        return path.to_owned();
+    }
     fs::canonicalize(path).map_or_else(|_| path.to_owned(), |real| real.to_string_lossy().into_owned())
 }
 
-fn split(path: &str) -> Option<(&str, &str)> {
-    let (dir, name) = path.rsplit_once('/')?;
-    if !path.starts_with('/') || matches!(name, "" | "." | "..") {
-        return None;
+/// Darwin's `realpath` walks every path component even for the ordinary absolute paths
+/// most imports resolve to. The kernel can confirm one of those in one lookup. Never
+/// substitute a *different* kernel path: e.g. firmlink aliases can differ from realpath.
+#[cfg(target_os = "macos")]
+fn already_canonical(path: &[u8]) -> bool {
+    const MAX: usize = libc::PATH_MAX as usize;
+    if path.first() != Some(&b'/') || path.len() >= MAX {
+        return false;
     }
-    Some((if dir.is_empty() { "/" } else { dir }, name))
+    let mut name = [0_u8; MAX];
+    name[..path.len()].copy_from_slice(path);
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_FULLPATH,
+        volattr: 0, dirattr: 0, fileattr: 0, forkattr: 0,
+    };
+    // The result is a length, an attrreference (relative offset, NUL-inclusive length),
+    // then the path. Decline any other layout, including truncated results.
+    #[repr(C)]
+    struct ResultPath {
+        size: u32,
+        reference: libc::attrreference_t,
+        text: [u8; MAX],
+    }
+    let mut output = core::mem::MaybeUninit::<ResultPath>::uninit();
+    // SAFETY: `name` is terminated, `attrs` requests exactly one variable-length field,
+    // and the aligned output has room for the header and a maximum-length path.
+    unsafe {
+        let buf = output.as_mut_ptr();
+        if libc::getattrlist(name.as_ptr().cast(), (&raw mut attrs).cast(), buf.cast(), size_of::<ResultPath>(), 0) != 0 {
+            return false;
+        }
+        let bytes = (*buf).size as usize;
+        let start = core::mem::offset_of!(ResultPath, text);
+        bytes >= start + path.len() + 1 && bytes <= size_of::<ResultPath>()
+            && (*buf).reference.attr_dataoffset as usize == size_of::<libc::attrreference_t>()
+            && (*buf).reference.attr_length as usize == path.len() + 1
+            && core::slice::from_raw_parts((&raw const (*buf).text).cast::<u8>(), path.len() + 1) == &name[..=path.len()]
+    }
 }

@@ -10,7 +10,7 @@
 //! them, as JSC's `stackTracesAsJSON` does; [`pause`] stops the timer and drops them.
 //!
 //! JSC samples only while JS runs. A request posted while the JS host waits for events is
-//! dropped ([`skip_idle`]), so an idle thread records nothing. A long native call or another
+//! dropped ([`leave_idle`]); during a longer wait the timer parks. A long native call or another
 //! blocking wait records one sample when it returns (the bit coalesces), and the sample shows
 //! the next safepoint (typically a loop's back edge) rather than an arbitrary instruction.
 
@@ -141,10 +141,25 @@ pub fn take(vm: &mut VmThread) -> Option<Samples> {
     Some(Samples { interval, ..samples })
 }
 
-/// Drops the request a tick posted while the JS host waited for events: JSC samples only
-/// while JS runs. Call when the wait returns, before any safepoint.
-pub(crate) fn skip_idle(th: &Thread) {
-    th.clear_poll(Thread::POLL_STACK_SAMPLE);
+fn timer(vm: &VmThread) -> Option<&Timer> {
+    // SAFETY: the calling VM thread owns its registered block's sampler under the GIL.
+    unsafe { vm.thread_state().as_ref() }?.stack_sampler.as_ref()?.timer.as_ref()
+}
+
+/// Stop ticking during a JS event wait without throwing away the capture.
+pub(crate) fn enter_idle(vm: &VmThread) {
+    if let Some(timer) = timer(vm) {
+        timer.enter_idle();
+    }
+}
+
+/// A tick racing the start of the wait does not represent JS execution. Drop it before
+/// the next safepoint, then allow ticks again.
+pub(crate) fn leave_idle(vm: &VmThread) {
+    vm.rt.th.clear_poll(Thread::POLL_STACK_SAMPLE);
+    if let Some(timer) = timer(vm) {
+        timer.leave_idle();
+    }
 }
 
 /// The forking thread's sampler: its timer thread exists only in the parent.

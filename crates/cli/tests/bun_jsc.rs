@@ -208,6 +208,14 @@ jsc.samplingProfilerStackTraces();
 setTimeout(() => {
     const idle = jsc.samplingProfilerStackTraces().traces.length;
     assert(idle <= 2, "idle samples: " + idle);
+    // The same capture must resume when the parked JS host starts executing again.
+    const until = performance.now() + 5000;
+    let active;
+    do {
+        busy();
+        active = jsc.samplingProfilerStackTraces().traces;
+    } while (active.length === 0 && performance.now() < until);
+    assert(active.length > 0, "no samples after idle wait");
     (jsc.profile(async (x: number) => x, 1) as Promise<any>).then((result) => {
         assert(typeof result.functions === "string", "profile awaits a promise");
         console.log("ok");

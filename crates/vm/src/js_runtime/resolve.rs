@@ -29,7 +29,7 @@
 //!
 //! Every file result is canonical (symlinks resolved), which is what makes a workspace
 //! package linked into `node_modules` one module. `package.json` files are parsed once per
-//! process. Missing manifests, directory listings and metadata are shared only within a
+//! process. Missing manifests and file metadata are shared only within a
 //! resolution, including its tsconfig and install-cache candidates. Later requests see
 //! created or removed candidates without flushing unrelated caches or retrying a search.
 
