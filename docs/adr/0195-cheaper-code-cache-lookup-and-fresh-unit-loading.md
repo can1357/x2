@@ -40,26 +40,44 @@ verifier took 7.8%, encode + decode 7.7%.
 ### JS/TS files: content objects and a path index
 
 A second checkout or node_modules copy should not have to compile the same source again.
-The JS/TS store has immutable, atomically published objects and a packed path index:
+The JS/TS store has immutable, checksummed objects and a single indexed pack:
 
-- `o<SHA-256(recipe || source bytes)>` is a path-independent bytecode blob, its 32-byte
+- Each object, keyed by `SHA-256(recipe || source bytes)`, is a path-independent bytecode blob, its 32-byte
   ID and its blob checksum. The fixed-size recipe is itself SHA-256 over the bytecode
   magic, TS compiler fingerprint, length-prefixed filename extension (dialect, JSX and
   forced CommonJS depend on it), and JSX options for loaders that accept JSX. On a
   content hit the blob checksum, ID and strict decoder must all agree. On a true miss
   the compiler verifies the unit before the store writes it.
-- `index-v1` contains up to 65,536 directly addressed 128-byte records. The low 16 bits
-  of the absolute path hash select a candidate. A record contains the recipe, device, inode,
+- `pack-v1` starts with 65,536 136-byte path records in 2-way sets. The low 15 bits of the
+  absolute path hash select a set, read in one positioned read (one-way slots made ~100 of
+  omp's 2,600 modules collide and re-hash their source on every launch). A write replaces
+  the record of the same file (recipe, device, inode), else an empty or damaged one, else
+  the path's fixed victim. A record contains the recipe, device, inode,
   size, mtime and ctime (seconds and nanoseconds), content ID and index checksum. An
   index hit does **not** read or hash imported source. A stat mismatch reads the file
   once, hashes its bytes, and tries the object before compiling. `x2 FILE` can use
   the bytes and fd stamp from its already-required `.pyc` carrier check. Publication
   requires a regular file's stat to match across the read, and the recorded ctime
   second to have passed before the read (no metadata-only shortcut for a source still
-  writable within its filesystem's timestamp tick). Each VM thread retains one index descriptor for its current cache root: a warm load
-  needs one positioned index read, then one open of the object. Hash collisions evict
-  hints, not objects; short or torn records fail validation. Positioned I/O also makes
-  external truncation an ordinary miss rather than a mapped-file fault.
+  writable within its filesystem's timestamp tick).
+- The same file contains a 65,536-slot content index followed by up to 256 MiB of appended
+  objects. A path record points straight to the extent; a relocated checkout uses a content
+  record instead. Both records are checksummed. Extents carry the full source ID and blob
+  checksum independently of the records; validate both and strictly decode the private bytes.
+  Positioned reads copy an extent into private memory, so no file-backed mapping can fault
+  on truncation or change beneath already validated references.
+- Advertised extents are never rewritten (git-pack model): each VM thread keeps the one
+  descriptor it opened for the current root and a reader does no per-lookup `stat` of the
+  pack. A writer first checks that the pathname still names its pack and otherwise reopens,
+  so a reader on a replaced pack self-heals at its next write. A nonblocking writer lock
+  serializes choosing the append offset and publishing the content record; readers never
+  lock. The newest object owns a colliding content slot (an old extent stays valid for
+  path records that name it). A writer replaces a missing or damaged pack (bad header,
+  extra hard link) and a full one with an empty pack, through a temporary file and a
+  rename, so no reader opens a pack without its header; abandoned objects go with the old
+  file. Busy writers and an unusable pathname (for example a directory) fall back to
+  atomically replaced `o<digest>` objects. Colliding path slots only evict hints, never
+  bytecode. Partial appends and torn records cannot supply a different object.
   Synthetic `-e` input never gets
   a path index. Old path-specific TS `.pyc` entries are ignored; Python is unchanged.
 
@@ -79,7 +97,7 @@ stack traces, and introspection see this checkout, while a user literal equal to
 path is still the original literal. Normal marshal and embedded blobs keep their filenames.
 
 A warm object read reserves its stat extent plus one byte, so the usual read collects
-the body and trailer and checks the end without an extra EOF syscall. The reader still
+the body and trailer and checks the end without an extra EOF syscall on the loose path. The reader still
 checks the ID, checksum, and strict blob framing. The root loader reuses the decoded
 unit header for its shell and its tables; children still defer table materialization.
 Views into the resulting immutable blob reuse the indexer's extent and reference
@@ -87,7 +105,9 @@ checks rather than rescanning constant and keyword-name references while buildin
 
 A process shares an already validated, immutable image while deferred code shells still
 own it. The weak registry is keyed by the selected store's absolute object path (including
-its digest). A lookup opens the selected object and matches its file identity and timestamps;
+its digest). A packed image is registered under that path with a stamp no file has: any
+validated extent with this root and digest is the same code. A loose lookup opens the
+selected object and matches its file identity and timestamps;
 it does not reread or decode unchanged bytes. A warm object needs one `fstat`: the image
 is registered under that stamp, which a subsequent write cannot retain once the ctime
 tick has passed. A newly written object's stamp is checked again after reading. A different prefix or replaced

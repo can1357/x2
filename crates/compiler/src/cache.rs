@@ -1135,24 +1135,30 @@ impl Index {
         let ends_at = input.at;
         let ends = input.take(strings * 4)?;
         let text_at = input.at;
+        // Most modules contain long runs of ASCII names and literals. Validate their
+        // concatenated bytes once rather than starting a separate ASCII scan per name.
+        let ends = ends.as_chunks::<4>().0;
+        let text = input.take(ends.last().map_or(0, |end| u32::from_le_bytes(*end) as usize))?;
         let mut start = 0;
-        for (&kind, end) in kinds.iter().zip(ends.as_chunks::<4>().0) {
+        let mut ascii_start = 0;
+        for (&kind, end) in kinds.iter().zip(ends) {
             let end = u32::from_le_bytes(*end) as usize;
-            let len = end
-                .checked_sub(start)
-                .ok_or_else(|| invalid("bad string table"))?;
-            let text = input.take(len)?;
-            let valid = match kind & !STR_INTERNED {
-                STR_ASCII => text.is_ascii(),
-                STR_TEXT => std::str::from_utf8(text).is_ok(),
-                STR_SURROGATES => py_string(text).is_ok(),
-                _ => false,
-            };
-            if !valid {
-                return Err(invalid("malformed string"));
+            if end < start || end > text.len() { return Err(invalid("bad string table")); }
+            let kind = kind & !STR_INTERNED;
+            if kind != STR_ASCII {
+                let word = &text[start..end];
+                if !text[ascii_start..start].is_ascii() || !match kind {
+                    STR_TEXT => std::str::from_utf8(word).is_ok(),
+                    STR_SURROGATES => py_string(word).is_ok(),
+                    _ => false,
+                } {
+                    return Err(invalid("malformed string"));
+                }
+                ascii_start = end;
             }
             start = end;
         }
+        if !text[ascii_start..].is_ascii() { return Err(invalid("malformed string")); }
         let mut units = vec![[0; 8]];
         Self::index_unit(&mut input, strings, &mut units, 0, 0)?;
         let index = Self { strings, kinds_at, ends_at, text_at, units: Cow::Owned(units) };
@@ -1287,17 +1293,28 @@ struct Context {
 /// A fast 64-bit checksum of `bytes` (eight bytes per step; detects corruption, not
 /// tampering).
 pub fn checksum(bytes: &[u8]) -> u64 {
-    const MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
-    let (words, tail) = bytes.as_chunks::<8>();
-    let mut hash = FNV_BASIS ^ (bytes.len() as u64).wrapping_mul(MULTIPLIER);
-    for word in words {
-        hash = (hash ^ u64::from_le_bytes(*word))
-            .wrapping_mul(MULTIPLIER)
-            .rotate_left(29);
+    const PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
+    #[inline(always)]
+    fn mix(hash: u64, word: u64) -> u64 {
+        (hash ^ word).wrapping_mul(PRIME).rotate_left(29)
     }
+    let mut hash = FNV_BASIS ^ (bytes.len() as u64).wrapping_mul(PRIME);
+    let (words, tail) = bytes.as_chunks::<8>();
+    let (groups, rest) = words.as_chunks::<4>();
+    if !groups.is_empty() {
+        // Independent streams hide the integer multiply latency on large blobs.
+        let mut lanes = [hash; 4];
+        for group in groups {
+            for i in 0..4 {
+                lanes[i] = mix(lanes[i], u64::from_le_bytes(group[i]));
+            }
+        }
+        for lane in lanes { hash = mix(hash, lane); }
+    }
+    for word in rest { hash = mix(hash, u64::from_le_bytes(*word)); }
     let mut last = [0_u8; 8];
     last[..tail.len()].copy_from_slice(tail);
-    hash = (hash ^ u64::from_le_bytes(last)).wrapping_mul(MULTIPLIER);
+    hash = (hash ^ u64::from_le_bytes(last)).wrapping_mul(PRIME);
     hash ^ (hash >> 32)
 }
 

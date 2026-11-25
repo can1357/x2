@@ -698,19 +698,38 @@ fn typescript_file_cache_reuses_and_invalidates_the_compiled_source() {
     assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
     assert_eq!(second.stdout, b"first\n");
     let object = ts_cache_hit(&second, &source).expect("cached entry");
-    // An otherwise intact, checksummed image must end at its trailer.
-    {
-        use std::io::Write;
-        std::fs::OpenOptions::new().append(true).open(&object).unwrap().write_all(&[0]).unwrap();
-    }
-    let extended = invoke();
-    assert_eq!(extended.stdout, b"first\n");
-    assert!(ts_cache_hit(&extended, &source).is_none());
+    // A later append cannot invalidate an earlier immutable extent, but truncating
+    // its trailer must. There is only one packed TS object in this cache.
+    use std::io::Write;
+    assert_eq!(object.file_name().unwrap(), "pack-v1");
+    let file = std::fs::OpenOptions::new().write(true).append(true).open(&object).unwrap();
+    let end = file.metadata().unwrap().len();
+    (&file).write_all(&[0]).unwrap();
+    assert_eq!(ts_cache_hit(&invoke(), &source).as_ref(), Some(&object));
+    file.set_len(end - 1).unwrap();
+    let truncated = invoke();
+    assert_eq!(truncated.stdout, b"first\n");
+    assert!(ts_cache_hit(&truncated, &source).is_none());
 
     std::fs::write(&object, b"truncated object").expect("corrupt cache");
     let repaired = invoke();
     assert_eq!(repaired.stdout, b"first\n");
     assert!(ts_cache_hit(&repaired, &source).is_none());
+
+    // A writer replaced the damaged pack as a unit.
+    assert_eq!(ts_cache_hit(&invoke(), &source).as_ref(), Some(&object));
+
+    // An unavailable pack falls back to loose objects. Those must still end
+    // exactly at their trailer; extra bytes cannot be treated as another object.
+    std::fs::remove_file(&object).unwrap();
+    std::fs::create_dir(&object).unwrap();
+    assert!(ts_cache_hit(&invoke(), &source).is_none());
+    let loose = ts_cache_hit(&invoke(), &source).unwrap();
+    assert_ne!(loose, object);
+    std::fs::OpenOptions::new().append(true).open(&loose).unwrap().write_all(&[0]).unwrap();
+    let extended = invoke();
+    assert_eq!(extended.stdout, b"first\n");
+    assert!(ts_cache_hit(&extended, &source).is_none());
 
     let mtime = source.metadata().unwrap().modified().unwrap();
     scratch.write("entry.ts", "console.log('other');"); // identical byte length
@@ -719,6 +738,34 @@ fn typescript_file_cache_reuses_and_invalidates_the_compiled_source() {
     assert!(changed.status.success(), "{}", String::from_utf8_lossy(&changed.stderr));
     assert_eq!(changed.stdout, b"other\n");
     assert!(ts_cache_hit(&changed, &source).is_none());
+}
+
+#[test]
+fn typescript_file_cache_keys_jsx_modules_by_tsconfig() {
+    let scratch = Scratch::new("ts_cache_tsconfig");
+    let cache = scratch.dir.join("cache");
+    let config = |factory: &str| {
+        scratch.write("tsconfig.json", &format!(r#"{{ "compilerOptions": {{ "jsx": "react", "jsxFactory": "{factory}" }} }}"#));
+    };
+    let source = scratch.write("view.tsx",
+        "function h(tag: string) { return 'h:' + tag; }\nfunction g(tag: string) { return 'g:' + tag; }\nconsole.log(<div />);");
+    let invoke = || run_cached_ts(&source, &cache);
+    config("h");
+    assert_eq!(invoke().stdout, b"h:div\n");
+    let warm = invoke();
+    assert_eq!(warm.stdout, b"h:div\n");
+    let pack = ts_cache_hit(&warm, &source).expect("cached entry");
+    // The unchanged source's path record must not serve code compiled for other options.
+    config("g");
+    let changed = invoke();
+    assert_eq!(changed.stdout, b"g:div\n");
+    assert!(ts_cache_hit(&changed, &source).is_none());
+    assert_eq!(ts_cache_hit(&invoke(), &source).as_ref(), Some(&pack));
+    // Both variants stay packed: switching back reuses the first object without compiling.
+    config("h");
+    let back = invoke();
+    assert_eq!(back.stdout, b"h:div\n");
+    assert_eq!(ts_cache_hit(&back, &source).as_ref(), Some(&pack));
 }
 
 #[test]
