@@ -1227,6 +1227,20 @@ pub fn compile_module(
     module: Option<&str>,
     options: &Options,
 ) -> PyResult<Gc<Code>> {
+    if let Some((original, image)) = startup_image(filename)
+        && *options == Options::default()
+        && *CACHE_ENABLED
+        && !vm.has_audit_callbacks()
+        && crate::program::flags(vm).verbose == 0
+        && pycache_prefix(vm).is_none()
+        && fs::read(path).is_ok_and(|current| current == original)
+    {
+        // SAFETY: build_startup_modules pairs source with its verified embedded image.
+        // The loader's real module/spec and ordinary execution (including sitecustomize)
+        // remain unchanged; only the bytecode lookup was satisfied from the executable.
+        bump(vm, &CACHE_HITS);
+        return vm.load_blob(unsafe { Blob::from_embedded(image) });
+    }
     compile_cached(vm, path, filename, *options, |vm, raw| {
         // Compile-time warnings name the module, as `source_to_code(…, module=fullname)` does.
         let module = match module {
@@ -1235,6 +1249,10 @@ pub fn compile_module(
         };
         compile_bytes(vm, &raw, filename, *options, module)
     })
+}
+
+fn startup_image(filename: &str) -> Option<(&'static [u8], &'static [u8])> {
+    include!(concat!(env!("OUT_DIR"), "/startup-images.rs"))
 }
 
 /// The code of the Python module source file at `path` through the code cache ([`compile_module`]).

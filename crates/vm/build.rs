@@ -78,6 +78,7 @@ fn main() {
     let root = Path::new(&manifest).join(ROOT);
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"));
     build_frozen_bootstrap(Path::new(directory), &out);
+    build_startup_modules(Path::new(directory), &out);
     if emscripten {
         // Starting a command imports linecache. Compiling this bundled module inside a
         // browser worker otherwise consumes the engine's much smaller Wasm call stack.
@@ -210,7 +211,27 @@ fn build_frozen_bootstrap(stdlib: &Path, out: &Path) {
     }
 }
 
-fn build_frozen(path: &Path, filename: &str, output: &Path) {
+/// The import graph of `site` is executed normally, including the user's .pth files and
+/// customization hooks. Ship verified default-option bytecode for its pinned stdlib inputs.
+fn build_startup_modules(stdlib: &Path, out: &Path) {
+    use std::fmt::Write as _;
+    let mut table = String::from("match filename {\n");
+    for name in ["site", "os", "_sitebuiltins", "_collections_abc", "abc", "stat", "genericpath", "ntpath", "posixpath"] {
+        let source = stdlib.join(format!("{name}.py"));
+        let stem = format!("startup-{name}");
+        let original = build_frozen(&source, &format!("<frozen {name}>"), &out.join(format!("{stem}.x2c")));
+        // Embed the exact input too. A relocated or edited installation must never execute
+        // different source merely because its size and timestamp happen to match.
+        fs::write(out.join(format!("{stem}.py")), original).expect("write startup source");
+        writeln!(table,
+            "\"<frozen {name}>\" => Some((include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{stem}.py\")).as_slice(), include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{stem}.x2c\")).as_slice())),"
+        ).unwrap();
+    }
+    table.push_str("_ => None,\n}");
+    fs::write(out.join("startup-images.rs"), table).expect("write startup image table");
+}
+
+fn build_frozen(path: &Path, filename: &str, output: &Path) -> Vec<u8> {
     println!("cargo:rerun-if-changed={}", path.display());
     let source = std::fs::read(path).unwrap_or_else(|error| panic!("{filename}: {error}"));
     let text = frontend::lex::decode_with_options(
@@ -237,4 +258,5 @@ fn build_frozen(path: &Path, filename: &str, output: &Path) {
     );
     let bytes = compiler::cache::encode_embedded(&unit).unwrap_or_else(|error| panic!("{filename}: {error}"));
     std::fs::write(output, bytes).unwrap_or_else(|error| panic!("{filename}: {error}"));
+    source
 }

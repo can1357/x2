@@ -2610,8 +2610,9 @@ fn file_finder_fill_cache(rt: &mut Rt, this: Value) -> PyResult<Value> {
         let name = crate::program::decode_os_string(rt, &file_name)?;
         set::add(rt, listing, name)?;
         if let Some(relaxed) = relaxed {
-            let lower = get_attr(rt, name, "lower")?;
-            let lowered = object_call::call(rt, lower, &[], Value::NONE)?;
+            // decode_os_string produced an exact str; use its builtin Unicode case
+            // conversion directly rather than allocating a bound method per entry.
+            let lowered = string::change_case(rt, Gc::<Str>::exact(name).expect("filesystem name"), false)?;
             set::add_any(rt, relaxed, lowered)?;
         }
     }

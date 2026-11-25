@@ -1417,7 +1417,14 @@ installation whose landmark records another bootstrap digest (ADR 0176) or activ
 callbacks keep the source/cache path. Both run `_setup(sys, _imp)` and
 `_set_bootstrap_module` as CPython's `_install` does, without
 adding Python finders; their spec origin is `frozen`. `importlib` therefore takes its
-frozen-module branch, as on CPython. The modules CPython freezes besides those (`os`, `posixpath`, `runpy`, `codecs`, `io`, `abc`, `stat`, `site`, `zipimport`, `importlib.util`, …) compile from the standard library with the code filename `<frozen NAME>`. No CPython bytecode is read or written:
+frozen-module branch, as on CPython. The other modules CPython freezes (`os`, `posixpath`,
+`runpy`, `codecs`, `io`, `abc`, `stat`, `site`, `zipimport`, `importlib.util`, …) use
+the standard library's source and the code filename `<frozen NAME>`. For `site` and its
+startup dependencies, an exact byte match with the pinned source can satisfy a default-option
+code-cache lookup from a verified image in the executable. A source edit, nondefault
+compilation options, audit hooks, verbose imports, a custom pycache prefix or a disabled
+code cache leaves the regular source/cache path in charge. Every module still executes,
+including `site`'s `.pth`, `sitecustomize`, and `usercustomize` processing. No CPython bytecode is read or written:
 `sys.implementation.cache_tag` is `'x2-315'` (`vm::source::CACHE_TAG`, ADR 0079), so importlib's
 own loaders, `py_compile` and `compileall` read and write `__pycache__/<stem>.x2-315.pyc` files of
 marshalled x2 code under x2's own magic number (`vm::source::pyc_magic_number_token`); the

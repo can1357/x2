@@ -46,6 +46,29 @@ const fn stats(hits: u64, misses: u64, writes: u64) -> CodeCacheStats {
 }
 
 #[test]
+fn startup_image_never_masks_an_edit_of_the_same_length() {
+    let root = std::env::temp_dir().join(format!("x2-startup-image-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("stat.py");
+    let source = std::fs::read(vm::import::default_stdlib_path().join("stat.py")).unwrap();
+    std::fs::write(&path, &source).unwrap();
+    let mut interp = support::start(support::config(vm::Driver::Match, false, false));
+    let vm = interp.main_context_mut();
+    builtins::install(vm).unwrap();
+    let opts = compiler::Options::default();
+    let code = vm::source::compile_module(vm, &path, "<frozen stat>", Some("stat"), &opts).unwrap();
+    let words = code.canon().len();
+    let before = code_cache_stats(vm);
+    let mut edited = vec![b' '; source.len()];
+    edited[..5].copy_from_slice(b"pass\n");
+    std::fs::write(&path, edited).unwrap();
+    let changed = vm::source::compile_module(vm, &path, "<frozen stat>", Some("stat"), &opts).unwrap();
+    assert!(changed.canon().len() < words);
+    assert_eq!(code_cache_stats(vm).misses, before.misses + 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn modules_are_cached_invalidated_and_written_only_when_allowed() {
     let root: PathBuf = std::env::temp_dir().join(format!(
         "x2-code-cache-{}-{}",

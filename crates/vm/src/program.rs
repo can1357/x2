@@ -1552,8 +1552,10 @@ fn absolute_path(path: &str, cwd: &Path) -> String {
 /// The `realpath` of the directory of the script `script` names (CPython's `sys.path[0]`).
 fn script_directory(script: &str) -> String {
     let absolute = PathBuf::from(main_path(script));
-    let resolved = absolute.canonicalize().unwrap_or(absolute);
-    resolved.parent().map_or_else(String::new, |directory| {
+    if let Ok(resolved) = absolute.canonicalize() {
+        return resolved.parent().map_or_else(String::new, |dir| dir.to_string_lossy().into_owned());
+    }
+    absolute.parent().map_or_else(String::new, |directory| {
         directory
             .canonicalize()
             .unwrap_or_else(|_| directory.to_path_buf())

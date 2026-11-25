@@ -10,6 +10,9 @@
 //! on everything but the directories) restores text that is right there too. An area file is
 //! therefore included, not a module file: it cannot start with `//!` inner docs.
 
+#[path = "build_docs.rs"]
+mod build_docs;
+
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -19,6 +22,8 @@ fn main() {
     let manifest =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    build_docs::pack(&out);
+
     let areas_dir = manifest.join("tests").join("vectors").join("areas");
     println!("cargo::rerun-if-changed=tests/vectors/areas");
 
