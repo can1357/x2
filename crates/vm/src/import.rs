@@ -3048,7 +3048,8 @@ fn ts_loader_source_to_code(rt: &mut Rt, _this: Value, args: &[Value]) -> PyResu
     } else {
         return Err(vm.rt.raise(Exc::TypeError, "source_to_code() data must be str or bytes"));
     };
-    let module = gc::scratch(|| ts::compile_module_lazy(source, &filename, crate::js_runtime::tsconfig::jsx_options()))
+    // Outside `gc::scratch`, as `compile_ts_text` explains.
+    let module = ts::compile_module_lazy(source, &filename, crate::js_runtime::tsconfig::jsx_options())
         .map_err(|error| ts_syntax_error(vm, &error, source, &filename))?;
     Ok(crate::code::load_lazy_js(vm, module)?.value(&vm.rt))
 }
@@ -3195,12 +3196,11 @@ pub(crate) fn compile_ts_text(
     source: &str,
     filename: &str,
 ) -> PyResult<compiler::CodeUnit> {
-    // Group the compiler's small allocations on nearby pages, rather than dirtying
-    // malloc size-class pages throughout the process. The CodeUnit is fully owned:
-    // allocation blocks outliving this scope pin their chunk until the last free.
-    // Scratch scopes are thread-local and nest; no borrowed arena storage escapes.
-    let unit = gc::scratch(|| ts::compile_module(source, filename, crate::js_runtime::tsconfig::jsx_options()));
-    unit.map_err(|error| ts_syntax_error(vm, &error, source, filename))
+    // No `gc::scratch` scope: the unit's blocks live as long as the module's code and
+    // would pin the whole chunk, the compiler's freed temporaries included, while each
+    // compile faulted in a fresh chunk. The malloc heap reuses the temporaries' memory.
+    ts::compile_module(source, filename, crate::js_runtime::tsconfig::jsx_options())
+        .map_err(|error| ts_syntax_error(vm, &error, source, filename))
 }
 
 /// Compiles editor JavaScript as an ES module, regardless of Bun's file classification.

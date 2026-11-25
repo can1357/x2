@@ -32,6 +32,12 @@ Cross-cutting, **26.7%** of all samples sit in `__rust_alloc`/`deallocate`/`libs
 - **Per-parse arena.** One arena per `ts::compile_module` call, owned by the parse result. AST nodes
   (and any token text that does not borrow the source) are allocated in it, so the tree is freed in
   one step instead of by recursive drops of thousands of small allocations.
+- **Reused per thread.** A parse resets the arena when it ends; the thread keeps it (its newest
+  chunk, at most 1 MiB) for its next parse, so a compile writes to resident pages instead of
+  faulting in a fresh mapping (`ts::ParseScratch`). A fresh arena starts at 80 bytes per source
+  byte, at least 128 KiB: its own mapping, touched only as far as parses reach. The compile runs
+  outside `gc::scratch`, whose bump chunks never reuse freed blocks: every compile faulted in a
+  fresh chunk, which the unit's long-lived blocks then pinned with all the temporaries.
 - **The arena never escapes the parse.** No `Code` object, no cached `CodeUnit`, no VM value may
   retain a reference into it; lifetimes stay inside `crates/ts` (plus the one parse call site in
   `crates/vm/src/js_runtime/mock_module.rs`, which passes a local arena in and keeps nothing).

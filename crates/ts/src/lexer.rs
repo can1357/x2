@@ -603,8 +603,14 @@ impl<'a> Lexer<'a> {
             let start = pos;
             let kind = match byte {
                 b' ' | b'\t' | 0x0b | 0x0c => {
-                    pos += 1;
-                    col += 1;
+                    // Indentation comes in runs of spaces: finish the run here rather
+                    // than dispatching once per byte.
+                    let mut end = pos + 1;
+                    while bytes.get(end) == Some(&b' ') {
+                        end += 1;
+                    }
+                    col += (end - pos) as u32;
+                    pos = end;
                     continue;
                 }
                 b'\r' | b'\n' => {
@@ -618,7 +624,14 @@ impl<'a> Lexer<'a> {
                     pos = ascii_identifier_end(bytes, start);
                     if bytes.get(pos).is_none_or(|&next| next.is_ascii() && next != b'\\') {
                         let name = &source[start..pos];
-                        Some(TokenKind::keyword_from_str(name).unwrap_or(TokenKind::Ident(name)))
+                        // Every reserved word is 2 to 10 lowercase letters.
+                        let may_be_keyword = byte.is_ascii_lowercase() && (2..=10).contains(&name.len());
+                        Some(
+                            may_be_keyword
+                                .then(|| TokenKind::keyword_from_str(name))
+                                .flatten()
+                                .unwrap_or(TokenKind::Ident(name)),
+                        )
                     } else {
                         None
                     }

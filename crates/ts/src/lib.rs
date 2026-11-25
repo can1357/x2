@@ -41,6 +41,18 @@ thread_local! {
     static PARSE_SCRATCH: RefCell<Option<parser::ParseArena>> = const { RefCell::new(None) };
 }
 
+/// Arena bytes a parse takes per source byte (tokens, tree and synthesized text), rounded
+/// up: 6.5 KB of plain JS fills about 490 KB.
+const ARENA_BYTES_PER_SOURCE_BYTE: usize = 80;
+/// The smallest fresh arena chunk. Above `gc::scratch`'s largest block and glibc's mmap
+/// threshold, the chunk is its own mapping: it neither pins a scratch chunk nor sits in
+/// the malloc heap, and its pages are touched (bumpalo fills downward from the end) only
+/// as far as parses reach.
+const ARENA_MIN_CHUNK: usize = 128 * 1024;
+/// The largest arena a thread keeps between compiles. Reusing it, a compile writes to
+/// pages that are already resident instead of faulting in a fresh mapping each time.
+const ARENA_RETAIN_LIMIT: usize = 1024 * 1024;
+
 struct ParseScratch(Option<parser::ParseArena>);
 
 impl ParseScratch {
@@ -50,9 +62,10 @@ impl ParseScratch {
             .ok()
             .flatten()
             .unwrap_or_else(|| {
-                // Keep initial arena proportional to source size so small files after
-                // `fork()` touch minimal CoW pages.
-                parser::ParseArena::with_capacity(source_bytes.saturating_mul(8).clamp(2048, 32 * 1024))
+                let estimate = source_bytes.saturating_mul(ARENA_BYTES_PER_SOURCE_BYTE);
+                // bumpalo rounds a chunk and its footer up to whole pages: a page less
+                // keeps the largest first chunk within the retain limit.
+                parser::ParseArena::with_capacity(estimate.clamp(ARENA_MIN_CHUNK, ARENA_RETAIN_LIMIT - 4096))
             });
         Self(Some(arena))
     }
@@ -75,17 +88,16 @@ impl DerefMut for ParseScratch {
 impl Drop for ParseScratch {
     fn drop(&mut self) {
         let Some(mut arena) = self.0.take() else { return };
-        // Keep the TLS scratch arena compact (<= 64 KB) so post-fork small compiles
-        // don't fault across dozens of pre-fork CoW pages.
-        if arena.allocated_bytes() > 64 * 1024 {
+        // `reset` keeps only the newest, largest chunk.
+        arena.reset();
+        if arena.allocated_bytes() > ARENA_RETAIN_LIMIT {
             return;
         }
-        arena.reset();
         let _ = PARSE_SCRATCH.try_with(|slot| {
-            if let Ok(mut slot) = slot.try_borrow_mut() {
-                if slot.is_none() {
-                    *slot = Some(arena);
-                }
+            if let Ok(mut slot) = slot.try_borrow_mut()
+                && slot.is_none()
+            {
+                *slot = Some(arena);
             }
         });
     }
@@ -109,6 +121,9 @@ mod scratch_tests {
         reused.alloc_slice_fill_copy(3 * 1024 * 1024, 0u8);
         drop(reused);
         PARSE_SCRATCH.with(|slot| assert!(slot.borrow().is_none()));
+        // The largest fresh arena is still kept.
+        drop(ParseScratch::new(usize::MAX));
+        PARSE_SCRATCH.with(|slot| assert!(slot.borrow().is_some()));
     }
 
     #[test]
