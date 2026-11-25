@@ -308,6 +308,53 @@ pub fn category(cp: u32) -> Category {
     category_of(record(cp))
 }
 
+/// Calls `visit(first, last)` for consecutive runs of code points that share one property
+/// record, in code-point order, covering `0..=0x10_FFFF`. Every record property of a run's
+/// members (category, bidi class, the `str` predicates, case flags) equals that of `first`.
+/// Walks the shared 256-code-point blocks, so whole-range property tables need not look up
+/// every code point. Runs are not always maximal: code points below 128 are runs of their own.
+pub fn record_runs(mut visit: impl FnMut(u32, u32)) {
+    // The ASCII fast path of `record` reads its own table.
+    for cp in 0..128 {
+        visit(cp, cp);
+    }
+    let index = include_bytes!("tables/properties_index.bin");
+    let id_at = |block: usize, low: usize| u16_at(PROPERTY_BLOCKS, (block * 256 + low) * 2);
+    // Per block id: the record id all 256 entries share, if they do (found on first use).
+    let mut uniform: Vec<Option<Option<u16>>> = Vec::new();
+    let mut first = 128;
+    let mut current = id_at(usize::from(u16_at(index, 0)), 128);
+    for chunk in 0..=(0x10_FFFF_usize >> 8) {
+        let block = usize::from(u16_at(index, chunk * 2));
+        let base = (chunk << 8) as u32;
+        if uniform.len() <= block {
+            uniform.resize(block + 1, None);
+        }
+        let whole = *uniform[block].get_or_insert_with(|| {
+            let id = id_at(block, 0);
+            (1..256).all(|low| id_at(block, low) == id).then_some(id)
+        });
+        if chunk != 0
+            && let Some(id) = whole
+        {
+            if id != current {
+                visit(first, base - 1);
+                (first, current) = (base, id);
+            }
+            continue;
+        }
+        for low in if chunk == 0 { 128 } else { 0 }..256 {
+            let id = id_at(block, low);
+            if id != current {
+                let cp = base + low as u32;
+                visit(first, cp - 1);
+                (first, current) = (cp, id);
+            }
+        }
+    }
+    visit(first, 0x10_FFFF);
+}
+
 /// Return the bidirectional class, or the empty string for undefined classes.
 pub fn bidirectional(cp: u32) -> &'static str {
     bidirectional_of(record(cp))

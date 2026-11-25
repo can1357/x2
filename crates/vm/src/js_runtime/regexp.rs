@@ -1100,6 +1100,13 @@ impl Found {
     }
 }
 
+impl Drop for Found {
+    /// The next search on this thread fills these registers instead of allocating.
+    fn drop(&mut self) {
+        regex::recycle_captures(core::mem::take(&mut self.slots));
+    }
+}
+
 /// `RegExpBuiltinExec` on the subject's units.
 fn builtin_exec(rt: &mut Rt, re: Value, program: &Program, flags: Flags, units: Input<'_>) -> PyResult<Option<Found>> {
     let start = last_index(rt, re)?;
@@ -1568,12 +1575,12 @@ pub fn regexp_search(rt: &mut Rt, pattern: Value, subject: Value) -> PyResult<Va
             let key = last_index_key(rt)?;
             roots.set(1, get_prop(rt, re, key)?);
             set_last_index(rt, re, 0)?;
-            let found = matcher::exec(&program, units, 0, flags.sticky);
+            let found = matcher::exec(&program, units, 0, flags.sticky).map(|slots| Found { slots });
             if flags.global || flags.sticky {
-                set_last_index(rt, re, found.as_ref().map_or(0, |slots| slots[1]))?;
+                set_last_index(rt, re, found.as_ref().map_or(0, Found::end))?;
             }
             set_prop(rt, re, key, roots[1])?;
-            Ok(int_value(found.map_or(-1, |slots| i64::try_from(slots[0]).unwrap_or(i64::MAX))))
+            Ok(int_value(found.map_or(-1, |found| i64::try_from(found.start()).unwrap_or(i64::MAX))))
         })
     })
 }
@@ -1616,7 +1623,7 @@ pub fn regexp_split(rt: &mut Rt, re: Value, subject: Value, limit: usize) -> PyR
             });
         }
         let size = units.len();
-        if size == 0 && matcher::exec(&program, units, 0, true).is_some() {
+        if size == 0 && matcher::exec(&program, units, 0, true).map(regex::recycle_captures).is_some() {
             return list::from_slice(rt, &[]);
         }
         let Some(mut found) = split_match(&program, units, 0) else {

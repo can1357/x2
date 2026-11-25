@@ -158,6 +158,26 @@ fn every_algorithmic_lookup_and_sequence_matches_cpython() {
 }
 
 #[test]
+fn record_runs_share_every_record_property() {
+    let props = |cp: u32| {
+        let flags = [isalpha, isdecimal, isdigit, isnumeric, isalnum, isspace, isprintable, islower, isupper, istitle];
+        let more = [is_cased, is_case_ignorable, is_linebreak, is_whitespace, mirrored];
+        (category(cp), bidirectional(cp), east_asian_width(cp), combining(cp), flags.map(|f| f(cp)), more.map(|f| f(cp)))
+    };
+    let mut next = 0;
+    record_runs(|first, last| {
+        assert_eq!(first, next, "runs are consecutive");
+        assert!(first <= last);
+        let expected = props(first);
+        for cp in first..=last {
+            assert_eq!(props(cp), expected, "U+{cp:04X} in run U+{first:04X}..=U+{last:04X}");
+        }
+        next = last + 1;
+    });
+    assert_eq!(next, 0x11_0000);
+}
+
+#[test]
 fn edge_cases() {
     assert_eq!(UNICODE_VERSION, "17.0.0");
     assert_eq!(category(0), Category::Control);

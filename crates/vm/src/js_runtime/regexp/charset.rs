@@ -255,7 +255,8 @@ pub(super) const fn is_line_terminator(c: u32) -> bool {
     matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029)
 }
 
-/// The binary-property and general-category tables, computed in one pass.
+/// The binary-property and general-category tables, computed in one pass over the runs of
+/// code points that share a Unicode property record.
 struct Properties {
     categories: Vec<CharSet>,
     lowercase: CharSet,
@@ -267,12 +268,13 @@ struct Properties {
 static PROPERTIES: LazyLock<Properties> = LazyLock::new(|| {
     let mut categories: Vec<Vec<(u32, u32)>> = vec![Vec::new(); 30];
     let mut flags: [Vec<(u32, u32)>; 4] = Default::default();
-    let push = |ranges: &mut Vec<(u32, u32)>, c: u32| match ranges.last_mut() {
-        Some(last) if last.1 + 1 == c => last.1 = c,
-        _ => ranges.push((c, c)),
+    let push = |ranges: &mut Vec<(u32, u32)>, first: u32, last: u32| match ranges.last_mut() {
+        Some(prev) if prev.1 + 1 == first => prev.1 = last,
+        _ => ranges.push((first, last)),
     };
-    for c in 0..=MAX {
-        push(&mut categories[unicode::category(c) as usize], c);
+    // A run's first code point answers every record property for the whole run.
+    unicode::record_runs(|first, last| {
+        push(&mut categories[unicode::category(first) as usize], first, last);
         for (index, test) in [
             unicode::islower as fn(u32) -> bool,
             unicode::isupper,
@@ -282,11 +284,11 @@ static PROPERTIES: LazyLock<Properties> = LazyLock::new(|| {
         .into_iter()
         .enumerate()
         {
-            if test(c) {
-                push(&mut flags[index], c);
+            if test(first) {
+                push(&mut flags[index], first, last);
             }
         }
-    }
+    });
     let [lowercase, uppercase, cased, case_ignorable] = flags.map(|ranges| CharSet { ranges });
     Properties {
         categories: categories.into_iter().map(|ranges| CharSet { ranges }).collect(),

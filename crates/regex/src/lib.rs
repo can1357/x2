@@ -37,6 +37,7 @@ mod stream;
 pub use stream::RegexStream;
 
 use std::borrow::Cow;
+use std::cell::Cell;
 #[cfg(not(target_family = "wasm"))]
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -68,6 +69,28 @@ const JIT_DEFAULT_BUDGET: i64 = 16_384;
 #[cfg(not(target_family = "wasm"))]
 thread_local! {
     static JIT_BT_STACK: RefCell<Vec<u64>> = RefCell::new(vec![0u64; JIT_BT_STACK_WORDS]);
+}
+
+/// Largest capture register file kept for reuse (in slots).
+const SPARE_CAPTURES_MAX: usize = 256;
+
+thread_local! {
+    /// One capture register file a finished search handed back: the next search on this
+    /// thread takes it instead of allocating (a failed search hands its own back).
+    static SPARE_CAPTURES: Cell<Vec<usize>> = const { Cell::new(Vec::new()) };
+}
+
+/// A capture register file to fill: the thread's spare one, else an empty new one.
+fn spare_captures() -> Vec<usize> {
+    SPARE_CAPTURES.take()
+}
+
+/// Hands the capture registers of a match the caller is done with back for reuse by the
+/// next search on this thread, so a stream of short searches allocates no register files.
+pub fn recycle_captures(captures: Vec<usize>) {
+    if captures.capacity() != 0 && captures.capacity() <= SPARE_CAPTURES_MAX {
+        SPARE_CAPTURES.set(captures);
+    }
 }
 
 /// Shared tiered regex execution engine backing Rust [`Regex`], [`BytesRegex`], Python `_sre`,
@@ -631,6 +654,9 @@ impl CompiledRegex {
         budget: i64,
         mut captures: Vec<usize>,
     ) -> (JitStatus, Option<MatchResult>, usize) {
+        if captures.capacity() == 0 {
+            captures = spare_captures();
+        }
         captures.clear();
         captures.resize(2 * self.captures_len(), UNSET);
         let mut flags = 0u32;
@@ -667,13 +693,17 @@ impl CompiledRegex {
             let status = unsafe { jit.execute(&mut ctx) };
             (status, ctx.resume_pos, ctx.lastindex)
         });
-        let matched = (status == JitStatus::Matched).then(|| MatchResult {
+        if status != JitStatus::Matched {
+            recycle_captures(captures);
+            return (status, None, resume_pos);
+        }
+        let matched = MatchResult {
             start: captures[0],
             end: captures[1],
             captures,
             lastindex: (self.hir.track_lastindex && lastindex != 0).then_some(lastindex as usize),
-        });
-        (status, matched, resume_pos)
+        };
+        (status, Some(matched), resume_pos)
     }
 }
 
@@ -686,12 +716,7 @@ fn exact_match_into(mut captures: Vec<usize>, start: usize, width: usize) -> Mat
 }
 
 fn exact_match(start: usize, width: usize) -> MatchResult {
-    MatchResult {
-        start,
-        end: start + width,
-        captures: vec![start, start + width],
-        lastindex: None,
-    }
+    exact_match_into(spare_captures(), start, width)
 }
 
 // Check the whole subject prefix: a lookbehind or boundary may read before `start`.
