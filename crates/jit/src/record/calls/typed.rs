@@ -77,6 +77,27 @@ pub(super) fn record(
     };
 
     guard_target(rec, callee_slot, callee, def)?;
+    if args.len() == 1 && receiver_owner.is_none()
+        && let Some(site) = rec.peek(args.start).filter(|r| r.is_const())
+        && let Some(bits) = rec.ir().const_bits(site)
+        && let Some((class, fields)) = vm::js_runtime::regexp_literal_plan(rt, def, Value::from_bits(bits))
+    {
+        let class_ref = rec.kobj(class.value(rt))?;
+        let version = class.version.get();
+        crate::deps::guard_version(rec, class.value(rt), class_ref, crate::ir::Field::TypeVersion, version, version)?;
+        helpers::guard_unobserved_allocs(rec)?;
+        let object = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
+        for (index, value) in fields {
+            let value = rec.constant(value)?;
+            let slot = rec.emit(IrOp::IREF, IrType::PTR, object.0, index)?;
+            rec.emit(IrOp::ISTORE, IrType::NIL, slot.0, value.0)?;
+        }
+        // These are physical trailing fields, not appendable inline attributes:
+        // the generic instance snapshot recipe must not sink this allocation.
+        rec.emit(IrOp::USE, IrType::NIL, object.0, 0)?;
+        rec.set(insn.a, object);
+        return Ok(true);
+    }
     if receiver_owner.is_some() {
         let receiver = rec.get(args.start)?;
         if rec.ty(receiver).base() == IrType::OBJ {

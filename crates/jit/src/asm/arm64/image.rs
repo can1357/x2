@@ -78,7 +78,7 @@ fn initializer(ir: &IrBuf, object: IrRef, plan: &InlineAlloc) -> Option<(Vec<u64
     let initial_aux = (plan.header[1] >> 32) as u32;
     let capacity = (initial_aux & 0xff) as usize;
     let count = 2 + capacity + usize::from(plan.payload[1].count);
-    if count > usize::from(STP_SLOTS) || capacity == 0 { return None; }
+    if count > usize::from(STP_SLOTS) || count == 2 { return None; }
     // Reject holes, without allocating temporary vectors for ordinary constructors.
     let mut words = [0; STP_SLOTS as usize];
     words[..2].copy_from_slice(&plan.header);
@@ -104,7 +104,7 @@ fn initializer(ir: &IrBuf, object: IrRef, plan: &InlineAlloc) -> Option<(Vec<u64
                 let at = ir.ins(ins.ref1());
                 if at.ref1() != object || !ins.ref2().is_const() { break; }
                 match (ins.op(), at.op()) {
-                    (IrOp::ISTORE, IrOp::IREF) if usize::from(at.op2) < capacity => {
+                    (IrOp::ISTORE, IrOp::IREF) if 2 + usize::from(at.op2) < count => {
                         let word = 2 + usize::from(at.op2);
                         words[word] = ir.const_bits(ins.ref2())?;
                         initialized |= 1 << word;
