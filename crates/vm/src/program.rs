@@ -3044,6 +3044,9 @@ fn run_ts_main_code(
     if vm.state(&JS_PROCESS_MAIN) == Value::FALSE {
         vm.set_state(&JS_PROCESS_MAIN, Value::TRUE);
     }
+    // Module and catalog graphs usually survive startup. Keep Python's smaller floor,
+    // and let the collector withdraw this allowance as soon as old objects start dying.
+    vm.rt.heap_mut().set_startup_major_floor(128 << 20);
     crate::js_runtime::ensure_installed(vm)?;
     let code = load(vm)?;
     let namespace = new_main(vm, MainSource::TypeScript(path))?;

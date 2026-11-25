@@ -318,6 +318,8 @@ pub struct Heap {
     /// Old bytes (heap plus external) left by the last major collection; the next major
     /// cycle starts once the old generation outgrows it by `major_growth_percent`.
     size_after_major: usize,
+    /// Startup allowance, withdrawn once a major finds appreciable old garbage.
+    major_floor: usize,
     /// Objects and bytes in `stats.live_*` last counted as young finalizer survivors.
     rescued: (usize, usize),
     /// Bytes of large objects without references and of external memory the last major
@@ -396,6 +398,7 @@ impl Heap {
             external_since_collection: 0,
             external_at_slice: 0,
             size_after_major: 0,
+            major_floor: MAJOR_FLOOR,
             rescued: (0, 0),
             large_after_major: 0,
             stress_minors: 0,
@@ -533,6 +536,7 @@ impl Heap {
     /// value). Takes effect at the next minor collection.
     pub const fn set_major_growth_percent(&mut self, percent: u32) {
         self.config.major_growth_percent = percent;
+        self.major_floor = MAJOR_FLOOR;
     }
 
     /// The major growth policy set by [`Self::set_major_growth_percent`].
@@ -540,17 +544,23 @@ impl Heap {
         self.config.major_growth_percent
     }
 
+    /// Gives a growing startup graph more room until a major finds that at least an
+    /// eighth of its old managed bytes died. Does not relax the independent leaf limit.
+    pub fn set_startup_major_floor(&mut self, bytes: usize) {
+        self.major_floor = bytes.max(MAJOR_FLOOR);
+    }
+
     /// Old bytes (heap plus external) past which a minor starts a major: the size after
-    /// the last major grown by `major_growth_percent`, with a floor of 32 MiB or the
-    /// starting nursery if larger. Nursery adaptation does not move this floor.
+    /// the last major grown by `major_growth_percent`, with a floor of `major_floor`
+    /// or the starting nursery if larger. Nursery adaptation does not move this floor.
     const fn major_limit(&self) -> usize {
         let growth = 100 + self.config.major_growth_percent as usize;
         let grown = (self.size_after_major / 100).saturating_mul(growth);
         let start = self.config.budget_bytes;
-        let floor = if start > MAJOR_FLOOR {
+        let floor = if start > self.major_floor {
             start
         } else {
-            MAJOR_FLOOR
+            self.major_floor
         };
         if grown > floor { grown } else { floor }
     }

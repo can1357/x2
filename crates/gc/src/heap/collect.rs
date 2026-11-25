@@ -1120,6 +1120,10 @@ impl Heap {
             self.nursery.set_live_heap(census.bytes);
         }
         self.nursery.after_major(sample.then_some(census.freed_old_bytes));
+        let old = self.stats.live_bytes - self.rescued.1;
+        if census.freed_old_bytes != 0 && census.freed_old_bytes >= old.div_ceil(8) {
+            self.major_floor = super::MAJOR_FLOOR;
+        }
         self.stats.major_collections += 1;
         self.stats.minor_collections_since_major = 0;
         self.stats.major_objects_collected += census.freed_objects as u64;
@@ -3591,6 +3595,24 @@ mod tests {
         assert_eq!(fixture.heap.major_growth_percent(), 200);
         fixture.heap.size_after_major = 100 << 20;
         assert_eq!(fixture.heap.major_limit(), 300 << 20);
+    }
+
+    #[test]
+    fn startup_major_floor_lasts_until_old_garbage_or_explicit_tuning() {
+        let mut fixture = Fixture::small();
+        fixture.heap.set_startup_major_floor(128 << 20);
+        let owner = root_pair(&mut fixture, Value::NONE);
+        collect_young(&mut fixture);
+        assert!(is_old(&fixture, owner));
+        collect(&mut fixture);
+        assert_eq!(fixture.heap.major_limit(), 128 << 20, "live startup graph");
+        fixture.roots().top = 0;
+        collect(&mut fixture);
+        assert_reclaimed(&fixture, owner);
+        assert_eq!(fixture.heap.major_limit(), 32 << 20, "old garbage");
+        fixture.heap.set_startup_major_floor(128 << 20);
+        fixture.heap.set_major_growth_percent(50);
+        assert_eq!(fixture.heap.major_limit(), 32 << 20, "explicit policy wins");
     }
 
     #[test]
