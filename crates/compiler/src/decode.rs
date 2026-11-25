@@ -33,7 +33,7 @@ impl Field {
 /// One decoded instruction.
 #[derive(Debug)]
 pub struct Instruction {
-    /// Word offset of its first word (the `WIDE` prefix, if any).
+    /// Word offset of its first word (the widening prefix, if any).
     pub pc: u32,
     /// Word offset of the next instruction.
     pub next: u32,
@@ -133,20 +133,15 @@ pub fn decode(code: &[Ins]) -> Result<Vec<Instruction>, DecodeError> {
     let mut offset = 0_usize;
     while offset < code.len() {
         let pc = offset as u32;
-        let first = code[offset];
-        let prefix = (first.op() == Some(Op::WIDE)).then_some(first);
-        offset += usize::from(prefix.is_some());
-        let core = *code
-            .get(offset)
-            .ok_or_else(|| DecodeError::at(pc, "truncated WIDE prefix"))?;
+        let (core, wide, prefix) = Wide::split(&code[offset..])
+            .ok_or_else(|| DecodeError::at(pc, "truncated widening prefix"))?;
         let op = core
             .op()
-            .filter(|op| *op != Op::WIDE && !op.is_quickened())
+            .filter(|op| core.prefix_words() == 0 && !op.is_quickened())
             .ok_or_else(|| {
                 DecodeError::at(pc, format!("invalid core opcode 0x{:02x}", core.op_byte()))
             })?;
-        offset += 1;
-        let wide = prefix.map(|prefix| Wide::new(prefix, core));
+        offset += prefix + 1;
         let a = wide.map_or_else(|| core.a(), Wide::a);
         let info = op.info();
         let mut fields = [Field::EMPTY; 4];
@@ -171,6 +166,17 @@ pub fn decode(code: &[Ins]) -> Result<Vec<Instruction>, DecodeError> {
                 } else {
                     Field::unsigned(dr, wide.map_or_else(|| core.d(), Wide::d))
                 };
+            }
+        }
+        if prefix == 2 {
+            let fits_wide = |field: &Field| field.value <= i64::from(u16::MAX);
+            let [_, b, c, _] = fields;
+            if !matches!(info.operands, Operands::Abc { .. })
+                || (fits_wide(&b) && fits_wide(&c))
+                || !(fits_wide(&b) || b.role.is_table_index())
+                || !(fits_wide(&c) || c.role.is_table_index())
+            {
+                return Err(DecodeError::at(pc, "WIDE32 must extend an ABC table index only"));
             }
         }
         if let Some(role) = info.x {

@@ -6656,17 +6656,12 @@ unsafe fn frame_slots(base: *mut Value, count: usize) -> Vec<u64> {
 /// a method call ([`InlineFrame::js_next`]).
 fn consumer_flags(code: Gc<Code>, pc: u32, js_next: bool) -> u16 {
     let canon = code.canon();
-    let first = canon.get(pc as usize).and_then(|word| word.op());
-    let wide = first == Some(Op::WIDE);
-    let op = if wide {
-        canon.get(pc as usize + 1).and_then(|word| word.op())
-    } else {
-        first
-    };
-    let wide = if wide {
-        vm::generator::INFO_ITER_WIDE
-    } else {
-        0
+    let prefix = canon.get(pc as usize).map_or(0, |word| word.prefix_words());
+    let op = canon.get(pc as usize + prefix).and_then(|word| word.op());
+    let wide = match prefix {
+        0 => 0,
+        1 => vm::generator::INFO_ITER_WIDE,
+        _ => vm::generator::INFO_ITER_WIDE32,
     };
     match op {
         Some(Op::SEND) => 0,
@@ -6726,13 +6721,7 @@ pub(crate) fn counted_latch_distance(code: Gc<Code>, insn: &Insn, header: u32, s
 pub(crate) fn decode(code: Gc<Code>, offset: u32) -> Option<Insn> {
     let canon = code.canon();
     let at = offset as usize;
-    let first = *canon.get(at)?;
-    let (core, wide, prefix) = if first.op() == Some(Op::WIDE) {
-        let core = *canon.get(at + 1)?;
-        (core, Some(Wide::new(first, core)), 1)
-    } else {
-        (first, None, 0)
-    };
+    let (core, wide, prefix) = Wide::split(canon.get(at..)?)?;
     let op = core.op()?;
     let info = op.info();
     let (a, b, c, d, d_role) = match (info.operands, wide) {

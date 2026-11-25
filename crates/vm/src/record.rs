@@ -215,13 +215,7 @@ struct Decoded {
 fn decode(code: &Code, offset: u32) -> Option<Decoded> {
     let canon = code.canon();
     let at = offset as usize;
-    let first = *canon.get(at)?;
-    let (core, wide, prefix) = if first.op() == Some(Op::WIDE) {
-        let core = *canon.get(at + 1)?;
-        (core, Some(Wide::new(first, core)), 1)
-    } else {
-        (first, None, 0)
-    };
+    let (core, wide, prefix) = Wide::split(canon.get(at..)?)?;
     let op = core.op()?;
     let field = |name: u8, signed: bool| -> i64 {
         match (wide, name) {

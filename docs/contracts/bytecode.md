@@ -17,7 +17,12 @@ X     a raw u32 payload word belonging to the previous instruction
 - Registers are frame slots. Results go to an explicit destination. Constants are `K[i]`.
 - Each opcode has a fixed number of `X` words (0 or 1). Handlers know it statically. Jumps are relative to the next instruction.
 - `WIDE` (opcode 0) prefixes one instruction and supplies the high bytes of A/B/C or D. Its handler decodes both words and runs the operation's generic implementation through a slow path; normal handlers never see wide operands. A stdlib census found 6 of 97,271 code objects need it (report 08 §4.3).
-- PC of an instruction means the offset of its first word, including `WIDE`.
+- An ABC table index above 65,535 uses `WIDE32`, an ABC widening prefix plus a word
+  carrying the top 16 bits of B and C. It uses the same cold handler. Register and
+  window operands remain 16 bits; a frame may have up to 65,536 slots.
+- AD's D operand already widens to 32 bits (including global-site, name and constant
+  indices). X operands, including item and call sites, are always 32 bits.
+- PC means the offset of the first word of an instruction, including any prefix.
 - Serialized form is little-endian canonical words; never quickened state.
 
 **Opcode authority.** `crates/abi/src/opcodes.rs` is the single source of truth for opcode numbers and operand modes. `reports/08-bytecode.md` §4.4 is the table it was transcribed from.
@@ -49,7 +54,8 @@ d0-dd    quickened forms (Phase 6): LOAD_ATTR_SLOT/DICT, STORE_ATTR_SLOT, LOAD_G
 e0-ef    reserved for JIT entry forms         f0-f5  JS quickened forms
 f6       CMP_K                            f7-f8  JS_BINOP_INT_ADD/SUB
 f9-fa    IADDVK_ONE/ISUBVK_ONE            fb     CALL_METHOD_LEAF
-fc-ff    reserved for instrumentation
+fc       WIDE32                           (two-word prefix for full-width ABC table indices)
+fd-ff    reserved for instrumentation
 ```
 
 The JS compiler also uses flag-selected constant operands. `JS_BR_CMP_K` is `JS_BR_CMP`

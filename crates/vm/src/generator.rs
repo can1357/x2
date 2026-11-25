@@ -1391,7 +1391,12 @@ pub unsafe fn resume_from_iter<O: Operands>(
     object: AnyGen,
     ret_dst: usize,
 ) -> Ctl {
-    let flags = INFO_ITER_RESUMER | if O::WIDE { INFO_ITER_WIDE } else { 0 };
+    let width = match o.prefix_words() {
+        0 => 0,
+        1 => INFO_ITER_WIDE,
+        _ => INFO_ITER_WIDE32,
+    };
+    let flags = INFO_ITER_RESUMER | width;
     // SAFETY: caller contract.
     unsafe {
         let sent = iter_send_value(object, running_code(st).has_flags(CodeFlags::JS));
@@ -1506,6 +1511,9 @@ pub(crate) unsafe fn resume_join<O: Operands>(st: &mut St, o: O, object: AnyGen)
 /// resuming `ITER_NEXT_GEN`, `SEND` or `CALL_NATIVE` has a `WIDE`
 /// prefix, so its first word is three words before the return PC (two without).
 pub const INFO_ITER_WIDE: u16 = 8;
+
+/// `FrameInfo` flag of an `ITER_NEXT` resumer with a two-word `WIDE32` prefix.
+pub const INFO_ITER_WIDE32: u16 = 1 << 14;
 
 /// `FrameInfo` flag of an async generator's `GEN` frame resumed by `SEND` for an
 /// `async_generator_asend` awaitable.
@@ -1962,9 +1970,11 @@ pub unsafe fn suspend<O: Operands>(st: &mut St, o: O, value: Value, send_slot: u
     // An `ITER_NEXT_GEN` consumer's loop closes at that instruction, but the yield lands
     // directly on its loop body: the back edge never runs, so the delivery counts it. The
     // consumer's `ITER_NEXT_GEN` (the latch) starts two words before the return PC (its core
-    // word and X word), three with a `WIDE` prefix.
+    // word and X word), plus any prefix.
     let latch = (info.flags() & INFO_ITER_RESUMER != 0).then(|| {
-        let back = if info.flags() & INFO_ITER_WIDE != 0 {
+        let back = if !o.fast() && info.flags() & INFO_ITER_WIDE32 != 0 {
+            4
+        } else if info.flags() & INFO_ITER_WIDE != 0 {
             3
         } else {
             2

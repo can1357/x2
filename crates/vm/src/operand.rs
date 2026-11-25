@@ -11,8 +11,8 @@
 //! and reads its fields through `o` (`o.a()`, `o.b()`, `o.c()`, `o.d()`, `o.sd()`), never
 //! through `st.a()` and friends. The drivers instantiate each body twice: with [`Narrow`]
 //! (8-bit A/B/C, 16-bit D, decoded from `st.ins`) in the hot threaded and `match` handlers,
-//! and with [`WideOps`] (16-bit A/B/C, 32-bit D) inside the cold `WIDE` path. Normal handlers
-//! therefore never see wide operands, and no body is written twice.
+//! and with [`WideOps`] (16-bit A, 16- or 32-bit B/C, 32-bit D) inside the cold widening path.
+//! Normal handlers therefore never see wide operands, and no body is written twice.
 //!
 //! `o` also knows where the instruction starts ([`Operands::start`]), WIDE prefix included,
 //! which is what `slow!` publishes as `th.pc` (D2): a body may fetch its X word whenever it
@@ -30,7 +30,7 @@ use abi::{Ins, St, Wide};
 
 /// The decoded operand fields of the running instruction and the address of its first word.
 pub trait Operands: Copy {
-    /// True for the `WIDE`-prefixed form.
+    /// True for either prefixed form.
     const WIDE: bool;
     /// True for the fast variant (D8): slow paths bail to the generic variant.
     const FAST: bool = false;
@@ -39,6 +39,12 @@ pub trait Operands: Copy {
     #[inline(always)]
     fn fast(self) -> bool {
         Self::FAST
+    }
+
+    /// The number of words before the core.
+    #[inline(always)]
+    fn prefix_words(self) -> usize {
+        0
     }
 
     /// Field A.
@@ -184,6 +190,11 @@ impl WideOps {
 
 impl Operands for WideOps {
     const WIDE: bool = true;
+
+    #[inline(always)]
+    fn prefix_words(self) -> usize {
+        self.wide.prefix_words()
+    }
 
     #[inline(always)]
     fn a(self) -> usize {

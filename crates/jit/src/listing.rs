@@ -267,19 +267,13 @@ impl Listing {
         let mut sources = Sources::new(read_sources);
         let canon = code.canon();
         let mut pc = 0;
-        while let Some(op) = canon.get(pc).and_then(|word| word.op()) {
+        while let Some(len) = crate::baseline::instruction_len(canon, pc) {
             if let Some(&offset) = map.get(pc)
                 && offset != 0
             {
                 sources.annotate(&mut notes, offset as usize, code, pc as u32);
             }
-            pc += op.words();
-            if op == abi::Op::WIDE {
-                let Some(core) = canon.get(pc).and_then(|word| word.op()) else {
-                    break;
-                };
-                pc += core.words();
-            }
+            pc += len;
         }
         notes.sort_by_key(|note| note.offset);
         Self {

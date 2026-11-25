@@ -231,7 +231,9 @@ AD   op | A << 8 | D << 16               D: 16 bits, signed when its role is Imm
 X    raw u32 payload of the previous instruction
 WIDE prefix (opcode 00) in the core word's layout: ABC → A,B,C = lo | hi << 8 (16 bits);
      AD → A = lo | hi << 8, D = Dlo | Dhi << 16 (32 bits, sign-extended from bit 31 when signed).
-     X words are never widened. One prefix at most.
+WIDE32 prefix (opcode fc) as ABC WIDE, plus a raw word before the core carrying the top
+     16 bits of B in its low half and of C in its high half. Only table indices widen to 32 bits.
+     A stays 16 bits. X words are never widened. One prefix at most.
 ```
 
 | Signature | Meaning |
@@ -240,12 +242,14 @@ WIDE prefix (opcode 00) in the core word's layout: ABC → A,B,C = lo | hi << 8 
 | `pub const fn ad(op: Op, a: u8, d: u16) -> Ins` | AD word with unsigned D. |
 | `pub const fn aj(op: Op, a: u8, j: i16) -> Ins` | AD word with signed D (jump or immediate); debug-asserts the D role is signed. |
 | `pub const fn wide_abc(op: Op, a: u16, b: u16, c: u16) -> [Ins; 2]` | `[WIDE prefix, core]`. |
+| `pub const fn wide32_abc(op: Op, a: u16, b: u32, c: u32) -> [Ins; 3]` | `[WIDE32 prefix, extension, core]`. |
 | `pub const fn wide_ad(op: Op, a: u16, d: u32) -> [Ins; 2]` | `[WIDE prefix, core]`. |
 | `pub const fn wide_aj(op: Op, a: u16, j: i32) -> [Ins; 2]` | `[WIDE prefix, core]`, signed 32-bit D. |
 | `pub const fn x(payload: u32) -> Ins` | X word: site index, count, flags, name or constant. |
 | `pub const fn x_jump(displacement: i32) -> Ins` | X word: signed jump. |
 | `pub const fn from_bits(bits: u32) -> Ins` / `bits(self) -> u32` | Raw word; `bits` is also an X word's unsigned payload. |
 | `pub const fn with_op(self, op: Op) -> Ins` | Replaces only the opcode byte (quickening). |
+| `pub const fn prefix_words(self) -> usize` | Words before the core when this is the first word: 0, 1 (`WIDE`) or 2 (`WIDE32`). |
 | `pub const fn op_byte(self) -> u8` | Opcode byte. |
 | `pub const fn op(self) -> Option<Op>` | Opcode; `None` for a reserved byte. |
 | `pub const fn a(self) -> usize` / `b` / `c` / `d` | Unsigned fields. |
@@ -257,12 +261,15 @@ WIDE prefix (opcode 00) in the core word's layout: ABC → A,B,C = lo | hi << 8 
 | Signature | Meaning |
 |---|---|
 | `pub const fn new(prefix: Ins, core: Ins) -> Wide` | Debug-asserts that `prefix` is `WIDE`. |
+| `pub const fn new32(prefix: Ins, extension: Ins, core: Ins) -> Wide` | Debug-asserts that `prefix` is `WIDE32`. |
+| `pub fn split(words: &[Ins]) -> Option<(Ins, Option<Wide>, usize)>` | Core, any wide operands, and number of words before the core; `None` if the first word, prefix or core is truncated. |
+| `pub const fn prefix_words(self) -> usize` | Words before the core: 1 or 2. |
 | `pub const fn core(self) -> Ins` | Core word; its opcode byte is the operation. |
-| `pub const fn a(self) -> usize` / `b` / `c` | 16-bit fields. |
+| `pub const fn a(self) -> usize` / `b` / `c` | 16-bit A, 16- or 32-bit B and C. |
 | `pub const fn d(self) -> usize` | 32-bit unsigned D. |
 | `pub const fn sd(self) -> isize` | D sign-extended from 32 bits. |
 
-Jumps (D, WIDE D, or an X word) count words from the *next* instruction: after the core word, the WIDE prefix if any, and the X word if any. PC means the first word of an instruction, including `WIDE`.
+Jumps (D, WIDE D, or an X word) count words from the *next* instruction: after any prefix, the core word, and any X word. PC means the first word of an instruction, including any prefix.
 
 ## 5. Opcode table
 
@@ -277,7 +284,7 @@ Variants are spelled as mnemonics (`Op::LOAD_CONST`, `Op::ADDVV`); `Debug` print
 
 | Signature | Meaning |
 |---|---|
-| `pub const ALL: &'static [Op]` | Every opcode in ascending numeric order (209). |
+| `pub const ALL: &'static [Op]` | Every opcode in ascending numeric order. |
 | `pub const fn from_u8(byte: u8) -> Option<Op>` | `None` for reserved bytes. |
 | `pub fn from_name(name: &str) -> Option<Op>` | Inverse of `name`. |
 | `pub const fn name(self) -> &'static str` | Mnemonic. |
@@ -285,9 +292,9 @@ Variants are spelled as mnemonics (`Op::LOAD_CONST`, `Op::ADDVV`); `Debug` print
 | `pub const fn canonical(self) -> Op` | Canonical opcode of the quickening family (itself unless quickened). |
 | `pub const fn is_quickened(self) -> bool` | True for runtime-only specializations (`op.canonical() != op`). |
 | `pub const fn x_words(self) -> usize` | 0 or 1. |
-| `pub const fn words(self) -> usize` | `1 + x_words()`, without `WIDE`. |
+| `pub const fn words(self) -> usize` | `1 + x_words()`, without a prefix. |
 | `pub const JIT_OPCODES: RangeInclusive<u8>` | `0xe0..=0xef`, reserved for JIT entry forms |
-| `pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8>` | `0xfc..=0xff`, reserved for instrumentation |
+| `pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8>` | `0xfd..=0xff`, reserved for instrumentation |
 
 ```rust
 pub struct OpInfo { pub operands: Operands, pub x: Option<Role> }
@@ -345,7 +352,8 @@ be-df     quickened, runtime only; same layout as canonical (cf, de, df: docs/co
 e0-ef     JIT_OPCODES (reserved)       f0-f5  JS quickened forms
 f6        CMP_K (value comparison)      f7-f8  JS_BINOP_INT_ADD/SUB
 f9-fa     IADDVK_ONE/ISUBVK_ONE         fb     CALL_METHOD_LEAF
-fc-ff     INSTRUMENTATION_OPCODES (reserved)
+fc        WIDE32
+fd-ff     INSTRUMENTATION_OPCODES (reserved)
 ```
 
 Every byte not in §5.3 is reserved and rejected. Quickening rewrites only the opcode byte, and only within a family (`op.canonical()`).

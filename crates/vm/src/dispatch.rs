@@ -51,7 +51,7 @@
 //! **Entering.** Rust code enters a driver only through [`crate::frame::run_nested`] (for an
 //! `ENTRY` or `GEN` frame it pushed), which calls [`execute`].
 //!
-//! **WIDE.** The `WIDE` body calls [`run_wide`], which decodes the prefix and the core word
+//! **Wide operands.** Both widening prefixes call [`run_wide`], which decodes the operands
 //! and runs the core opcode's body with [`WideOps`] operands: the same bodies, instantiated
 //! for wide operands in this one cold function.
 //!
@@ -668,7 +668,7 @@ unsafe fn settle(st: &mut St, mut ctl: Ctl) -> Ctl {
     ctl
 }
 
-/// The body of every byte without an opcode, and of a `WIDE` prefix on `WIDE`. On native
+/// The body of every byte without an opcode, and of a nested widening prefix. On native
 /// targets, a JIT anchor byte runs `anchor_body`. An entry that has not run yet
 /// ([`code::LAZY_ENTRY`] at word 0 of its execution copy) is materialised
 /// ([`code::materialise`]) and runs from its restored `ENTER`. Anything else raises
@@ -1462,7 +1462,7 @@ macro_rules! drivers {
             }
         }
 
-        /// The bodies of `WIDE`-prefixed instructions, one function each (see
+        /// The bodies of prefixed instructions, one function each (see
         /// [`generic_body`]).
         #[expect(non_snake_case, reason = "bodies are named after their opcodes")]
         mod wide_body {
@@ -1478,7 +1478,7 @@ macro_rules! drivers {
                 }
             )*
 
-            /// A reserved core byte after a `WIDE` prefix.
+            /// A reserved core byte after a widening prefix.
             #[cold]
             #[inline(never)]
             pub unsafe fn RESERVED(st: &mut St, o: WideOps) -> Ctl {
@@ -1755,19 +1755,27 @@ macro_rules! drivers {
             }
         }
 
-        /// Runs a `WIDE`-prefixed instruction: the core opcode's body with wide operands.
-        /// `start` is the prefix's address; `st.ins` is the prefix and `st.pc` the core word.
+        /// Runs a `WIDE`- or `WIDE32`-prefixed instruction with the core opcode's wide body.
+        /// `start` is the prefix's address; `st.ins` is the prefix and `st.pc` follows it.
         ///
         /// # Safety
-        /// `st` is a running handler's state at a `WIDE` prefix of verified code.
+        /// `st` is a running handler's state at a widening prefix of verified code.
         #[cold]
         #[inline(never)]
         pub unsafe fn run_wide(st: &mut St, start: *const Ins) -> Ctl {
             let prefix = st.ins;
-            // SAFETY: the verifier guarantees a core word follows every prefix.
-            let core = unsafe { st.fetch() };
+            // SAFETY: the verifier guarantees an extension word for WIDE32 and a core for either prefix.
+            let wide = unsafe {
+                if prefix.op_byte() == abi::Op::WIDE32 as u8 {
+                    let extension = st.fetch();
+                    Wide::new32(prefix, extension, st.fetch())
+                } else {
+                    Wide::new(prefix, st.fetch())
+                }
+            };
+            let core = wide.core();
             st.ins = core;
-            let o = WideOps::new(Wide::new(prefix, core), start);
+            let o = WideOps::new(wide, start);
             // `--cache-stats` counts the core opcode of a wide instruction too (the drivers
             // count only the prefix byte), except under step-reenter (caches.md §5).
             // SAFETY: `st.th` is the running thread.

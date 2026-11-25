@@ -2073,9 +2073,13 @@ impl Code {
                 own = entry.location;
             }
             let first = op_at(pc as u32);
-            let wide = first == Some(Op::WIDE);
-            let core = if wide { op_at(pc as u32 + 1) } else { first };
-            let words = core.map_or(1, |op| op.words() + usize::from(wide));
+            let prefix = match first {
+                Some(Op::WIDE) => 1,
+                Some(Op::WIDE32) => 2,
+                _ => 0,
+            };
+            let core = if prefix != 0 { op_at(pc as u32 + prefix as u32) } else { first };
+            let words = core.map_or(1, |op| op.words() + prefix);
             let words = words.min(len - pc);
             let location = if inherit && own == Location::NONE && core == Some(Op::JMP) {
                 previous
@@ -3497,9 +3501,9 @@ fn build_block(
     let mut binary_first = None;
     let mut binary_end = 0;
     while let Some(first) = words_iter.next() {
-        let wide = first.op() == Some(Op::WIDE);
-        let core = if wide {
-            words_iter.next().expect("verified WIDE core")
+        let prefix = first.prefix_words();
+        let core = if prefix != 0 {
+            words_iter.nth(prefix - 1).expect("verified prefixed core")
         } else {
             first
         };
@@ -3512,7 +3516,7 @@ fn build_block(
             binary_first.get_or_insert(pc);
             binary_end = pc + 1;
         }
-        pc += op.words() + usize::from(wide);
+        pc += op.words() + prefix;
     }
     let binary_first = binary_first.unwrap_or(0);
     let binary_len = binary_end - binary_first;
@@ -3693,13 +3697,11 @@ fn specialize_unit_steps(code: &Code) {
     let constants = code.consts();
     let mut pc = 1; // ENTER
     while pc < canon.len() {
-        let first = canon[pc];
-        let wide = first.op_byte() == Op::WIDE as u8;
-        pc += usize::from(wide);
-        let core = canon[pc];
+        let (core, wide, prefix) = abi::Wide::split(&canon[pc..]).expect("verified instruction");
+        pc += prefix;
         let op = core.op().expect("verified instruction");
         if matches!(op, Op::IADDVK | Op::ISUBVK) {
-            let k = if wide { abi::Wide::new(first, core).c() } else { core.c() };
+            let k = wide.map_or_else(|| core.c(), abi::Wide::c);
             if constants[k] == const { Value::int(1).unwrap() } {
                 let byte = if op == Op::IADDVK { Op::IADDVK_ONE } else { Op::ISUBVK_ONE };
                 // SAFETY: pc indexes the execution copy's core word, distinct from canon.

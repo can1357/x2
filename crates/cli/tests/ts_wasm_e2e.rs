@@ -98,6 +98,32 @@ fn run_ok(flags: &[&str], script: &Path) -> (String, String) {
 }
 
 #[test]
+fn js_function_can_address_more_than_65536_attribute_sites() {
+    let scratch = Scratch::new("wide_attr_sites");
+    let accesses = "    o.pad;\n".repeat(1 << 16);
+    let script = scratch.write("main.js", format!(
+        "function many(o, pad) {{\n\
+             if (pad) {{\n{accesses}    }}\n\
+             let result = 0;\n\
+             for (let i = 0; i < 32; i++) {{\n\
+                 o.after = o.before + 1;\n\
+                 result = o.method();\n\
+             }}\n\
+             return result;\n\
+         }}\n\
+         console.log(many({{pad: 1, before: 39, method() {{ return this.after + 2; }}}}, false));\n"
+    ));
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--jit=off", "--baseline=always"],
+        &["--jit=on", "--baseline=off", "--jit-hotloop=2"],
+        &[],
+    ] {
+        assert_eq!(run_ok(flags, &script).0, "42\n");
+    }
+}
+
+#[test]
 fn js_lexical_lifetimes_keep_only_active_bindings() {
     let s = Scratch::new("js_scope_lifetime");
     s.write("scope_probe.py", "import sys\ndef has(name):\n    return name in sys._getframe(1).f_locals\n");

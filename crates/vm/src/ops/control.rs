@@ -37,6 +37,16 @@ pub unsafe fn WIDE<O: Operands>(st: &mut St, o: O) -> Ctl {
     unsafe { run_wide(st, o.start()) }
 }
 
+/// `WIDE32`: runs the prefixed ABC instruction with full-width table operands.
+///
+/// # Safety
+/// Handler-body contract ([`crate::ops`]).
+#[inline(always)]
+pub unsafe fn WIDE32<O: Operands>(st: &mut St, o: O) -> Ctl {
+    // SAFETY: same prefix handler contract as WIDE.
+    unsafe { WIDE(st, o) }
+}
+
 /// `ENTER`: first instruction of every code object (F3). Checks that the frame and the next
 /// frame's header fit the value stack (`RecursionError` otherwise), raises the high-water
 /// mark, and sets the non-parameter locals to `UNBOUND` (slot 0 of resumable, module and

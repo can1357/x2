@@ -70,14 +70,13 @@ fn spec_constants(canon: &[Ins]) -> Vec<usize> {
     let mut specs = Vec::new();
     let mut pc = 0;
     while pc < canon.len() {
-        let prefix = (canon[pc].op() == Some(Op::WIDE)).then(|| canon[pc]);
-        pc += usize::from(prefix.is_some());
-        let core = canon[pc];
+        let Some((core, wide, prefix)) = Wide::split(&canon[pc..]) else { break };
+        pc += prefix;
         let Some(op) = core.op() else { break };
         if op == Op::MAKE_FUNCTION
             && let Operands::Abc { .. } = op.info().operands
         {
-            specs.push(prefix.map_or_else(|| core.c(), |prefix| Wide::new(prefix, core).c()));
+            specs.push(wide.map_or_else(|| core.c(), Wide::c));
         }
         pc += op.words();
     }

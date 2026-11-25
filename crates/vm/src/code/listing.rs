@@ -129,7 +129,7 @@ impl Listing for CodeListing {
             return Ok(());
         }
         let canon = self.code.canon();
-        let core = pc + usize::from(canon[pc].op() == Some(Op::WIDE));
+        let core = pc + canon[pc].prefix_words();
         let op = canon[core].op();
         let binary = if op == Some(Op::JS_BINOP)
             && crate::ops::js_cache::numeric_operator(canon[core + 1].bits())

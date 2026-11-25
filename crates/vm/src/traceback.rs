@@ -684,15 +684,10 @@ unsafe fn final_offset(raised: Value, code: &Code, pc: *const Ins) -> Value {
 }
 
 /// The canonical operation at word offset `pc` of `code`, its A operand and its length in
-/// words before any X word (2 after a `WIDE` prefix).
+/// words before any X word.
 fn canonical_at(code: &Code, pc: u32) -> Option<(Op, usize, u32)> {
-    let words = code.canon();
-    let first = *words.get(pc as usize)?;
-    if first.op()? == Op::WIDE {
-        let core = *words.get(pc as usize + 1)?;
-        return Some((core.op()?, core.a() | (first.a() << 8), 2));
-    }
-    Some((first.op()?, first.a(), 1))
+    let (core, wide, prefix) = abi::Wide::split(code.canon().get(pc as usize..)?)?;
+    Some((core.op()?, wide.map_or_else(|| core.a(), abi::Wide::a), (1 + prefix) as u32))
 }
 
 /// Whether the instruction at word offset `pc` is a `RERAISE` that puts its frame back where

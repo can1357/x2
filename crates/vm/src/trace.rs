@@ -783,27 +783,24 @@ struct Decoded {
 /// Decodes the canonical (never quickened) instruction starting at word `offset`.
 fn decode(code: &Code, offset: u32) -> Option<Decoded> {
     let canon = code.canon();
-    let first = *canon.get(offset as usize)?;
-    let op = first.op()?;
-    if op == Op::WIDE {
-        let core = *canon.get(offset as usize + 1)?;
-        let core_op = core.op()?;
-        let wide = Wide::new(first, core);
+    let (core, wide, prefix) = Wide::split(canon.get(offset as usize..)?)?;
+    let op = core.op()?;
+    if let Some(wide) = wide {
         return Some(Decoded {
-            op: core_op,
+            op,
             a: wide.a(),
             b: wide.b(),
             c: wide.c(),
             d: wide.d(),
-            len: 1 + core_op.words() as u32,
+            len: (prefix + op.words()) as u32,
         });
     }
     Some(Decoded {
         op,
-        a: first.a(),
-        b: first.b(),
-        c: first.c(),
-        d: first.d(),
+        a: core.a(),
+        b: core.b(),
+        c: core.c(),
+        d: core.d(),
         len: op.words() as u32,
     })
 }
@@ -822,19 +819,13 @@ fn has_jump(op: Op) -> bool {
 /// relative to the next instruction as encoded.
 fn jump_target(code: &Code, offset: u32, decoded: Decoded) -> Option<u32> {
     let canon = code.canon();
-    let first = *canon.get(offset as usize)?;
-    let wide = first.op() == Some(Op::WIDE);
-    let core_at = offset as usize + usize::from(wide);
-    let core = *canon.get(core_at)?;
+    let (core, wide, prefix) = Wide::split(canon.get(offset as usize..)?)?;
+    let core_at = offset as usize + prefix;
     let info = decoded.op.info();
     let displacement = if info.x == Some(Role::Jump) {
         canon.get(core_at + 1)?.x_displacement()
     } else if matches!(info.operands, Operands::Ad { d: Role::Jump, .. }) {
-        if wide {
-            Wide::new(first, core).sd()
-        } else {
-            core.sd()
-        }
+        wide.map_or_else(|| core.sd(), Wide::sd)
     } else {
         return None;
     };

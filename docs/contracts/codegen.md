@@ -2352,7 +2352,7 @@ Rules (each failure names its rule id):
 
 | Id | Rule |
 |---|---|
-| `decode` | Every word sequence decodes: each core byte is an `Op`, not quickened (`d0`–`dd`), not in the JIT/instrumentation ranges; a `WIDE` prefix is followed by a non-`WIDE` core; each instruction's X word is present; the code ends exactly at an instruction boundary; the code length fits `u32` (the PC representation). |
+| `decode` | Each core byte is a canonical, non-prefix `Op`. Each prefix includes its payload. `WIDE32` requires at least one B or C index past 16 bits and may only extend table indices as selected by the decoded ABC operand roles. Each X word is present; the code ends at an instruction boundary and its length fits `u32` (the PC representation). |
 | `enter` | The first instruction is `ENTER`; `ENTER` appears nowhere else. |
 | `unused` | `Unused` fields are 0, in the core and in a `WIDE` prefix's matching byte. |
 | `reg` | `Reg` operands `< framesize`; checked locals (`LOAD_LOCAL` B, `DELETE_LOCAL` A, `MAKE_CELL` A) `< nlocals`. |

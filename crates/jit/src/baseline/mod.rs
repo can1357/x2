@@ -571,15 +571,15 @@ impl Input<'_> {
     }
 }
 
-/// The words of the instruction at word `pc` of `canon` (its `WIDE` prefix and X word
-/// included), or `None` for a malformed stream.
+/// The words of the instruction at word `pc` of `canon` (prefix and X word included),
+/// or `None` for an invalid core opcode or missing prefix words.
 pub fn instruction_len(canon: &[Ins], pc: usize) -> Option<usize> {
-    let ins = canon.get(pc)?;
-    let op = ins.op()?;
-    if op == abi::Op::WIDE {
-        return instruction_len(canon, pc + 1).map(|len| len + 1);
+    let prefix = canon.get(pc)?.prefix_words();
+    let core = canon.get(pc + prefix)?;
+    if core.prefix_words() != 0 {
+        return None;
     }
-    Some(1 + usize::from(op.info().x.is_some()))
+    Some(prefix + core.op()?.words())
 }
 
 /// The tier's mutable state.
@@ -1646,10 +1646,7 @@ pub fn return_pcs(canon: &[Ins]) -> Vec<bool> {
         let Some(len) = instruction_len(canon, pc) else {
             break;
         };
-        let core = match canon[pc].op() {
-            Some(Op::WIDE) => canon.get(pc + 1).and_then(|word| word.op()),
-            op => op,
-        };
+        let core = canon[pc + canon[pc].prefix_words()].op();
         if matches!(
             core,
             Some(Op::CALL | Op::CALL_KW | Op::CALL_METHOD | Op::CALL_EX)
@@ -1683,10 +1680,7 @@ fn yields_at_once(code: Gc<Code>, offset: usize) -> bool {
         let Some(len) = instruction_len(canon, pc) else {
             return false;
         };
-        let core = match canon[pc].op() {
-            Some(Op::WIDE) => canon.get(pc + 1).and_then(|word| word.op()),
-            op => op,
-        };
+        let core = canon[pc + canon[pc].prefix_words()].op();
         match core {
             Some(Op::YIELD) => return plan::yield_plan(code, pc, len).is_none()
                 && plan::job_yield_plan(code, pc, len).is_none(),

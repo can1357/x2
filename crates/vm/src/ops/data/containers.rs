@@ -288,8 +288,9 @@ const SCAN_BUDGET: usize = 512;
 
 /// Opcodes whose operand roles do not tell every register they read or write, or whose
 /// control flow the scan does not model: [`written_before_read`] answers "live" on them.
-const UNMODELLED: [Op; 9] = [
+const UNMODELLED: [Op; 10] = [
     Op::WIDE,
+    Op::WIDE32,
     Op::ENTER,
     Op::DICT_MERGE,
     Op::SEND,

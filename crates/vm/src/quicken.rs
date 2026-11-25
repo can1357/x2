@@ -221,7 +221,7 @@ pub unsafe fn poisoned(th: *mut Thread) -> bool {
     vm.config().quicken == Quicken::DeoptStress && vm.deopt_coin()
 }
 
-/// The core word of the instruction starting at `at` (the word after a `WIDE` prefix).
+/// The core word of the instruction starting at `at`, skipping any prefix.
 ///
 /// # Safety
 /// `at` is an instruction start in a code object's execution copy.
@@ -229,11 +229,7 @@ pub unsafe fn poisoned(th: *mut Thread) -> bool {
 pub unsafe fn core_word(at: *const Ins) -> *mut Ins {
     // SAFETY: caller contract; a prefix is always followed by its core word.
     unsafe {
-        if (*at).op() == Some(Op::WIDE) {
-            at.add(1).cast_mut()
-        } else {
-            at.cast_mut()
-        }
+        at.add((*at).prefix_words()).cast_mut()
     }
 }
 

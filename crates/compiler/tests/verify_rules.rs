@@ -99,6 +99,10 @@ fn decode_rule() {
         pair("decode", &valid, &invalid);
     }
     for tail in [
+        vec![Ins::from_bits(u32::from(Op::WIDE32 as u8))],
+        vec![Ins::from_bits(u32::from(Op::WIDE32 as u8)), Ins::x(0)],
+        Ins::wide32_abc(Op::ADDVV, 1, 0x1_0000, 2).to_vec(),
+        Ins::wide32_abc(Op::ADDVV, 1, 0, 2).to_vec(),
         vec![Ins::from_bits(0)],
         vec![Ins::from_bits(0), Ins::from_bits(0)],
         vec![Ins::abc(Op::GET_ITEM, 0, 0, 0)],
@@ -109,6 +113,21 @@ fn decode_rule() {
         invalid.code.extend(tail);
         pair("decode", &valid, &invalid);
     }
+}
+
+#[test]
+fn wide32_keeps_full_site_indices_and_payloads_off_instruction_boundaries() {
+    let mut body = vec![Ins::aj(Op::BR_TRUE, 0, 0)];
+    body.extend(Ins::wide32_abc(Op::LOAD_ATTR, 0, 0, 0x1_0000));
+    let mut valid = unit(&body);
+    valid.names.push("x".into());
+    valid.sites.attr.resize(0x1_0001, NameIdx::new(0));
+    accepted(&valid);
+    valid.code[1] = Ins::aj(Op::BR_TRUE, 0, 1);
+    rejected(&valid, "jump");
+    valid.code[1] = Ins::aj(Op::BR_TRUE, 0, 0);
+    valid.sites.attr.pop();
+    rejected(&valid, "site");
 }
 
 #[test]

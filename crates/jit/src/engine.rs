@@ -4206,13 +4206,8 @@ impl Engine {
                 let dict_item = || {
                     let words = trace.code.canon();
                     let pc = snapshot.pc as usize;
-                    let first = *words.get(pc)?;
-                    let (core, receiver) = if first.op() == Some(Op::WIDE) {
-                        let core = *words.get(pc + 1)?;
-                        (core, abi::Wide::new(first, core).b())
-                    } else {
-                        (first, first.b())
-                    };
+                    let (core, wide, _) = abi::Wide::split(words.get(pc..)?)?;
+                    let receiver = wide.map_or_else(|| core.b(), abi::Wide::b);
                     let slot = match core.op()? {
                         Op::GET_ITEM | Op::GET_ITEM_K => objects::Slot::GetItem,
                         Op::SET_ITEM | Op::SET_ITEM_K => objects::Slot::SetItem,
@@ -4631,7 +4626,7 @@ pub(crate) const fn kind_name(kind: AnchorKind) -> &'static str {
 pub(crate) fn anchorless(code: Gc<Code>, offset: u32) -> bool {
     code.canon()
         .get(offset as usize)
-        .is_some_and(|ins| matches!(ins.op(), Some(Op::YIELD | Op::SEND | Op::WIDE)))
+        .is_some_and(|ins| matches!(ins.op(), Some(Op::YIELD | Op::SEND | Op::WIDE | Op::WIDE32)))
 }
 
 /// Whether exit `exitno` of the root loop `trace` is the type check of a slot its loop

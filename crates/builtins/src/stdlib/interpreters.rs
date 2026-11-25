@@ -478,14 +478,11 @@ fn x_returns_value(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Valu
 /// Whether canonical words `words` contain a `RETURN` instruction.
 fn returns_value(words: &[Ins]) -> bool {
     let mut offset = 0;
-    while let Some(word) = words.get(offset) {
-        offset += 1;
-        let Some(op) = word.op() else {
-            continue;
-        };
-        if op == Op::WIDE {
-            continue;
-        }
+    while let Some(first) = words.get(offset) {
+        let prefix = first.prefix_words();
+        let Some(word) = words.get(offset + prefix) else { break };
+        offset += 1 + prefix;
+        let Some(op) = word.op() else { continue };
         if op.canonical() == Op::RETURN {
             return true;
         }

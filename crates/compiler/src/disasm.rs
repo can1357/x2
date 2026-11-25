@@ -171,11 +171,7 @@ fn write_live_unit(out: &mut String, code: &CodeUnit) -> fmt::Result {
     let sets = live_sets(code).expect("emitted code has live sets");
     for index in 0..sets.len() {
         let pc = sets.pc(index) as usize;
-        let word = if code.code[pc].op() == Some(Op::WIDE) {
-            code.code[pc + 1]
-        } else {
-            code.code[pc]
-        };
+        let word = code.code[pc + code.code[pc].prefix_words()];
         let op = word.op().expect("live sets require valid bytecode");
         write!(out, "  {pc:5}  {:<24} ", op.name())?;
         write_temporaries(out, &sets, index)?;
@@ -344,13 +340,9 @@ pub fn write_instruction<L: Listing + ?Sized>(
     line: u32,
 ) -> Result<usize, fmt::Error> {
     let words = code.words();
-    let mut pc = start;
-    let prefix = (words[pc].op() == Some(Op::WIDE)).then(|| words[pc]);
-    pc += usize::from(prefix.is_some());
-    let core = words[pc];
+    let (core, wide, prefix) = Wide::split(&words[start..]).expect("valid instruction");
     let op = core.op().expect("disassembly requires valid bytecode");
-    let wide = prefix.map(|prefix| Wide::new(prefix, core));
-    pc += op.words();
+    let pc = start + prefix + op.words();
     write!(out, "  {start:5} ")?;
     if line == 0 {
         write!(out, "{:>5}", "-")?;

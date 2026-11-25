@@ -153,6 +153,8 @@ const USE_COMPARE: u16 = 3 << 12;
 const NEGATE: u16 = 1 << 14;
 /// Flags bit 15: the instruction has a `WIDE` prefix.
 const WIDE: u16 = 1 << 15;
+/// For a branch or iterator continuation only, bit 14 distinguishes `WIDE32` from `WIDE`.
+const WIDE32: u16 = NEGATE;
 
 /// `FrameInfo.flags` of a `CONT_OPERATOR` frame (bits 4–13; see the module docs).
 const fn encode(operator: Operator, stage: OperandStage) -> u16 {
@@ -205,6 +207,21 @@ fn decode(flags: u16) -> Option<(Operator, OperandStage)> {
 /// The [`WIDE`] flag of an instruction decoded by `O`.
 const fn wide_bit<O: Operands>() -> u16 {
     if O::WIDE { WIDE } else { 0 }
+}
+
+/// Width flags of an instruction with an X-word displacement.
+#[inline]
+fn jump_width(o: impl Operands) -> u16 {
+    match o.prefix_words() {
+        0 => 0,
+        1 => WIDE,
+        _ => WIDE | WIDE32,
+    }
+}
+
+/// Width of a prefix encoded with [`jump_width`].
+const fn jump_prefix(flags: u16) -> usize {
+    if flags & WIDE == 0 { 0 } else if flags & WIDE32 == 0 { 1 } else { 2 }
 }
 
 /// The runtime, for probes that read type slots only.
@@ -378,7 +395,7 @@ pub unsafe fn start_compare_branch<O: Operands>(
 ) -> Option<Ctl> {
     // SAFETY: caller contract.
     let rt = unsafe { probe(st) };
-    let use_bits = USE_COMPARE | wide_bit::<O>();
+    let use_bits = USE_COMPARE | jump_width(o);
     if let CmpOp::In | CmpOp::NotIn = flags.op() {
         let method = python_method(rt, y, Slot::Contains, 2)?;
         // SAFETY: exact arity 2; caller contract.
@@ -475,7 +492,7 @@ pub unsafe fn start_next<O: Operands>(
 ) -> Option<Ctl> {
     // SAFETY: caller contract.
     let method = python_method(unsafe { probe(st) }, iterator, Slot::Next, 1)?;
-    let flags = CONT_NEXT | wide_bit::<O>();
+    let flags = CONT_NEXT | jump_width(o);
     // SAFETY: exact arity 1; caller contract.
     Some(unsafe { frame::enter_cont(st, o, method, &[iterator], &[], flags, dst) })
 }
@@ -583,7 +600,7 @@ pub unsafe fn start_iter_call<O: Operands>(
             call.function,
             &kept,
             saved,
-            id | wide_bit::<O>(),
+            id | jump_width(o),
             dst,
         )
     }
@@ -629,11 +646,7 @@ pub const fn caller_pc(ret: FrameRet, flags: u16) -> *const abi::Ins {
         CONT_CONTAINS | CONT_COMPARE_BRANCH => flags & USE_MASK == USE_COMPARE,
         _ => false,
     };
-    let back = match (jump_word, flags & WIDE != 0) {
-        (false, _) => 1,
-        (true, false) => 2,
-        (true, true) => 3,
-    };
+    let back = if jump_word { 2 + jump_prefix(flags) } else { 1 };
     ret.pc().wrapping_sub(back)
 }
 
@@ -965,10 +978,12 @@ unsafe fn use_truth(st: &mut St, ret: FrameRet, flags: u16, dst: usize, truth: b
             // before it, and a prefix (recorded in the flags) before that.
             let (displacement, c) = unsafe {
                 let core = ret.pc().sub(2);
-                let c = if wide {
-                    Wide::new(*core.sub(1), *core).c()
-                } else {
+                let prefix = jump_prefix(flags);
+                let c = if prefix == 0 {
                     (*core).c()
+                } else {
+                    // C is a flags byte; WIDE32 only extends the constant in B.
+                    (*core).c() | ((*core.sub(prefix)).c() << 8)
                 };
                 ((*ret.pc().sub(1)).x_displacement(), c)
             };

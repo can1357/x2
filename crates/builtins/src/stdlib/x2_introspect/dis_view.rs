@@ -233,14 +233,12 @@ fn decode(words: &[Ins]) -> Vec<Decoded> {
     let mut pc = 0;
     while pc < words.len() {
         let start = pc;
-        let prefix = (words[pc].op() == Some(Op::WIDE)).then(|| words[pc]);
-        pc += usize::from(prefix.is_some());
-        let Some(&word) = words.get(pc) else { break };
+        let Some((word, wide, prefix)) = Wide::split(&words[pc..]) else { break };
+        pc += prefix;
         let Some(op) = word.op() else { break };
-        if op == Op::WIDE || pc + op.words() > words.len() {
+        if word.prefix_words() != 0 || pc + op.words() > words.len() {
             break;
         }
-        let wide = prefix.map(|prefix| Wide::new(prefix, word));
         let core = pc;
         pc += op.words();
         decoded.push(Decoded {

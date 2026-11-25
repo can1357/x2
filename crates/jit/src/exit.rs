@@ -490,14 +490,12 @@ unsafe fn push_generators(
                 .raise(Exc::SystemError, "x2: generator exit without a generator");
             return None;
         };
-        // The word after the consuming instruction: its core word and X word, after a `WIDE`
-        // prefix if it has one.
-        let wide = caller_code
+        // The consuming instruction's core and X word follow any widening prefix.
+        let prefix = caller_code
             .canon()
             .get(generator.resume as usize)
-            .and_then(|word| word.op())
-            == Some(Op::WIDE);
-        let ret = caller_code.at(generator.resume + if wide { 3 } else { 2 });
+            .map_or(0, |word| word.prefix_words());
+        let ret = caller_code.at(generator.resume + 2 + prefix as u32);
         let (room, frames) = if index == 0 {
             (room, pending)
         } else {

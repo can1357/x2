@@ -627,7 +627,7 @@ fn patch_byte(code: Gc<Code>, offset: u32, byte: u8) -> Result<u8, PatchError> {
         return Err(PatchError::NotAnAnchor);
     };
     match canonical.op() {
-        Some(Op::WIDE) => return Err(PatchError::Wide),
+        Some(Op::WIDE | Op::WIDE32) => return Err(PatchError::Wide),
         Some(Op::YIELD | Op::SEND) => return Err(PatchError::Unsupported),
         _ => {}
     }

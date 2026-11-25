@@ -9,7 +9,7 @@
 //!
 //! Instructions stay symbolic until [`ScratchStack::finish`]: operands are typed and checked
 //! against the opcode table when emitted, jumps name [`Label`]s, and every table refers to
-//! instruction positions. Layout then decides which instructions need a `WIDE` prefix
+//! instruction positions. Layout then decides which instructions need a widening prefix
 //! (growing short jumps until every displacement fits), assigns PCs and encodes the words,
 //! the exception table, the position table and the loop headers. Nothing is ever patched
 //! through a displacement chain. Before layout, conditional branches over a `JMP` are
@@ -133,24 +133,25 @@ impl Inst {
         )
     }
 
-    /// Words this instruction occupies without a `WIDE` prefix.
+    /// Words this instruction occupies without a widening prefix.
     const fn words(&self) -> u32 {
         self.op.words() as u32
     }
 
-    /// Whether a field other than a D jump exceeds its narrow width.
-    fn needs_wide(&self) -> bool {
+    /// Words of widening prefix needed before considering the displacement of a D jump.
+    fn prefix_words(&self) -> u8 {
         let [a, b, c] = self.fields;
         match self.op.info().operands {
-            Operands::Abc { .. } => (a | b | c) > 0xff,
-            Operands::Ad { d, .. } => {
+            Operands::Abc { .. } if (b | c) > 0xffff => 2,
+            Operands::Abc { .. } => u8::from((a | b | c) > 0xff),
+            Operands::Ad { d, .. } => u8::from(
                 a > 0xff
                     || match d {
                         Role::Jump => false,
                         Role::Imm => i16::try_from(b as i32).is_err(),
                         _ => b > 0xffff,
-                    }
-            }
+                    },
+            ),
         }
     }
 
@@ -384,11 +385,11 @@ struct Handler {
     exc: Reg,
 }
 
-/// PCs of every instruction (plus the end) and which instructions carry `WIDE`.
+/// PCs of every instruction (plus the end) and number of words of prefix before each core.
 #[derive(Debug, Default)]
 struct Layout {
     pcs: Vec<u32>,
-    wide: Vec<bool>,
+    prefixes: Vec<u8>,
 }
 
 /// Emitters are boxed so entering/leaving a nested function moves one pointer, not
@@ -707,7 +708,7 @@ impl Emitter {
     #[inline]
     fn push_inst(&mut self, op: Op, fields: [Operand; 3], x: Option<Operand>, resume_skip: bool) -> InsId {
         debug_assert!(
-            !op.is_quickened() && op != Op::WIDE,
+            !op.is_quickened() && !matches!(op, Op::WIDE | Op::WIDE32),
             "{op:?} is never emitted by the compiler"
         );
         if cfg!(debug_assertions) {
@@ -735,8 +736,11 @@ impl Emitter {
             }
             self.check_wide_limit(fields[0]);
             if matches!(op.info().operands, Operands::Abc { .. }) {
-                self.check_wide_limit(fields[1]);
-                self.check_wide_limit(fields[2]);
+                for operand in [fields[1], fields[2]] {
+                    if !matches!(operand, Operand::Const(_) | Operand::Name(_) | Operand::Cell(_) | Operand::Site(_)) {
+                        self.check_wide_limit(operand);
+                    }
+                }
             }
         }
         let mut x_value = x.map_or(0, Operand::value);
@@ -1109,7 +1113,7 @@ impl Emitter {
         previous
     }
 
-    /// The first operand that overflowed its field even with `WIDE`.
+    /// The first operand that overflowed its field even with widening.
     pub const fn limit(&self) -> Option<LimitError> {
         self.limit
     }
@@ -1127,7 +1131,7 @@ impl Emitter {
     /// Lays out and encodes the unit, and resets the emitter for reuse.
     ///
     /// Panics on compiler bugs: a missing `ENTER`, an open region, a pending destination or
-    /// a jump to a label that was never bound. Operands beyond the `WIDE` range are
+    /// a jump to a label that was never bound. Operands beyond their widened range are
     /// reported by [`Emitter::limit`] and truncated here.
     fn finish(&mut self, meta: UnitMeta, scratch: &mut FinishScratch) -> CodeUnit {
         assert!(self.active.is_empty(), "exception regions left open");
@@ -1774,16 +1778,16 @@ impl Emitter {
     ///
     /// Sizes only grow, so this terminates.
     fn layout(&self, layout: &mut Layout) {
-        layout.wide.clear();
-        layout.wide.reserve(self.insts.len());
+        layout.prefixes.clear();
+        layout.prefixes.reserve(self.insts.len());
         layout.pcs.clear();
         layout.pcs.reserve(self.insts.len() + 1);
         let mut pc = 0u32;
         for inst in &self.insts {
-            let wide = inst.needs_wide();
-            layout.wide.push(wide);
+            let prefix = inst.prefix_words();
+            layout.prefixes.push(prefix);
             layout.pcs.push(pc);
-            pc = Self::advance_pc(pc, inst, wide);
+            pc = Self::advance_pc(pc, inst, prefix);
         }
         layout.pcs.push(pc);
         // Every possible displacement fits. Ordinary units need just the first
@@ -1794,12 +1798,12 @@ impl Emitter {
         loop {
             let mut first_growth = self.insts.len();
             for &i in &self.jumps {
-                if self.insts[i].jump == JumpField::D && !layout.wide[i] {
+                if self.insts[i].jump == JumpField::D && layout.prefixes[i] == 0 {
                     let target = self.insts[i].short_jump().expect("short jump");
                     let displacement =
                         i64::from(self.label_pc(target, layout)) - i64::from(layout.pcs[i + 1]);
                     if i16::try_from(displacement).is_err() {
-                        layout.wide[i] = true;
+                        layout.prefixes[i] = 1;
                         first_growth = first_growth.min(i);
                     }
                 }
@@ -1810,24 +1814,24 @@ impl Emitter {
             let mut pc = layout.pcs[first_growth];
             for (offset, inst) in self.insts[first_growth..].iter().enumerate() {
                 let i = first_growth + offset;
-                pc = Self::advance_pc(pc, inst, layout.wide[i]);
+                pc = Self::advance_pc(pc, inst, layout.prefixes[i]);
                 layout.pcs[i + 1] = pc;
             }
         }
     }
 
-    fn advance_pc(pc: u32, inst: &Inst, wide: bool) -> u32 {
-        let next = pc + inst.words() + u32::from(wide);
+    fn advance_pc(pc: u32, inst: &Inst, prefix: u8) -> u32 {
+        let next = pc + inst.words() + u32::from(prefix);
         assert!(i32::try_from(next).is_ok(), "code object fits in 2**31 words");
         next
     }
 
     fn encode(&self, layout: &mut Layout) -> (Vec<Ins>, Vec<ExceptionEntry>, Vec<PositionEntry>) {
-        // An instruction occupies at most three words (WIDE, core, X). Below
+        // An instruction occupies at most four words (WIDE32, extension, core, X). Below
         // this bound every displacement fits i16: emit once, recording PCs as
         // we go, then fix up just the branches. Only large branching units need
         // the iterative width layout before encoding.
-        let prelayout = self.insts.len() > i16::MAX as usize / 3 && !self.jumps.is_empty();
+        let prelayout = self.insts.len() > i16::MAX as usize / 4 && !self.jumps.is_empty();
         let capacity = if prelayout {
             self.layout(layout);
             layout.pcs[self.insts.len()] as usize
@@ -1850,26 +1854,29 @@ impl Emitter {
                 layout.pcs.push(start);
             }
             let op = inst.op;
-            let wide = if prelayout { layout.wide[i] } else { inst.needs_wide() };
+            let prefix = if prelayout { layout.prefixes[i] } else { inst.prefix_words() };
             let [a, b, mut c] = inst.fields;
             // A projected await followed by a WIDE jump takes the ordinary boxed path.
             if op == Op::YIELD && c == opflags::YIELD_JS_AWAIT_NEXT_ITEM
-                && if prelayout { layout.wide[i + 1] } else { self.insts[i + 1].needs_wide() }
+                && (if prelayout { layout.prefixes[i + 1] } else { self.insts[i + 1].prefix_words() }) != 0
             {
                 c = opflags::YIELD_JS_AWAIT_NEXT;
             }
             match op.info().operands {
-                Operands::Abc { .. } if wide => {
+                Operands::Abc { .. } if prefix == 2 => {
+                    words.extend(Ins::wide32_abc(op, a as u16, b, c));
+                }
+                Operands::Abc { .. } if prefix == 1 => {
                     words.extend(Ins::wide_abc(op, a as u16, b as u16, c as u16));
                 }
                 Operands::Abc { .. } => words.push(Ins::abc(op, a as u8, b as u8, c as u8)),
-                Operands::Ad { d, .. } if d.is_signed() && wide => {
+                Operands::Ad { d, .. } if d.is_signed() && prefix != 0 => {
                     words.extend(Ins::wide_aj(op, a as u16, b as i32));
                 }
                 Operands::Ad { d, .. } if d.is_signed() => {
                     words.push(Ins::aj(op, a as u8, b as i32 as i16));
                 }
-                Operands::Ad { .. } if wide => words.extend(Ins::wide_ad(op, a as u16, b)),
+                Operands::Ad { .. } if prefix != 0 => words.extend(Ins::wide_ad(op, a as u16, b)),
                 Operands::Ad { .. } => words.push(Ins::ad(op, a as u8, b as u16)),
             }
             if op.info().x.is_some() {
@@ -2020,12 +2027,9 @@ mod tests {
         let mut pc = 0;
         while pc < code.len() {
             let start = pc;
-            let prefix = (code[pc].op() == Some(Op::WIDE)).then(|| code[pc]);
-            pc += usize::from(prefix.is_some());
-            let core = code[pc];
-            pc += 1;
+            let (core, wide, prefix) = Wide::split(&code[pc..]).expect("valid instruction");
+            pc += prefix + 1;
             let op = core.op().expect("valid opcode");
-            let wide = prefix.map(|prefix| Wide::new(prefix, core));
             let x = (op.x_words() == 1).then(|| code[pc]);
             pc += op.x_words();
             let displacement = match (op.info().x, x, op.info().operands) {
@@ -2101,6 +2105,39 @@ mod tests {
         assert_eq!(code.code[9].sd(), -300);
         assert_eq!(code.code.len(), 11);
         assert_eq!(code.framesize, 301);
+    }
+
+    #[test]
+    fn table_indices_keep_their_high_bits_in_each_operand_layout() {
+        let mut e = emitter(1);
+        let constant = (0..=0x1_0000)
+            .map(|i| e.constant(Constant::Int(Int::Small(i))))
+            .last()
+            .expect("constants");
+        let name = (0..=0x1_0000)
+            .map(|i| e.name(&format!("name{i}")))
+            .last()
+            .expect("names");
+        let site = (0..=0x1_0000)
+            .map(|_| e.global_site("g"))
+            .last()
+            .expect("global sites");
+        let target = e.label();
+        e.ad(Op::LOAD_CONST, Reg::new(0), constant);
+        e.ad(Op::STORE_NAME, Reg::new(0), name);
+        e.ad(Op::STORE_GLOBAL, Reg::new(0), site);
+        e.abcx(Op::JS_BR_CMP, Reg::new(0), constant, Flags(crate::opflags::JS_BR_CMP_CONST), target);
+        e.abc(Op::ADDVK, Reg::new(0), Reg::new(0), constant);
+        e.bind(target);
+        e.ad(Op::RETURN, Reg::new(0), ());
+        let code = finish(e);
+        let ins = crate::decode::decode(&code.code).expect("valid encoded instructions");
+        assert_eq!(ins[1].value(1), 0x1_0000, "32-bit AD constant");
+        assert_eq!(ins[2].value(1), 0x1_0000, "32-bit AD name");
+        assert_eq!(ins[3].value(1), 0x1_0000, "32-bit AD global site");
+        assert_eq!(ins[4].value(1), 0x1_0000, "32-bit ABC B constant");
+        assert_eq!(ins[5].value(2), 0x1_0000, "32-bit ABC C constant");
+        assert_eq!(ins[4].jump().unwrap().0, i64::from(ins[6].pc));
     }
 
     #[test]

@@ -688,19 +688,17 @@ fn cell_names(rt: &mut Rt, code: Gc<Code>, indices: &[usize]) -> PyResult<Value>
     })
 }
 
-/// Canonical instructions, combining WIDE operands and skipping X payloads.
+/// Canonical instructions, combining widened operands and skipping X payloads.
 pub(crate) fn instructions(code: Gc<Code>, mut visit: impl FnMut(Op, [usize; 4], Option<Ins>)) {
     let words = code.canon();
     let mut pc = 0;
     while pc < words.len() {
-        let first = words[pc];
-        let (core, operands) = if first.op() == Some(Op::WIDE) {
-            let wide = Wide::new(first, words[pc + 1]);
-            pc += 1;
-            (wide.core(), [wide.a(), wide.b(), wide.c(), wide.d()])
-        } else {
-            (first, [first.a(), first.b(), first.c(), first.d()])
-        };
+        let (core, wide, prefix) = Wide::split(&words[pc..]).expect("verified instruction");
+        pc += prefix;
+        let operands = wide.map_or_else(
+            || [core.a(), core.b(), core.c(), core.d()],
+            |wide| [wide.a(), wide.b(), wide.c(), wide.d()],
+        );
         let op = core.op().expect("verified opcode");
         let x = (op.x_words() != 0).then(|| words[pc + 1]);
         visit(op, operands, x);

@@ -649,9 +649,10 @@ asynchronous exception propagates.
 
 ## 6. WIDE
 
-`WIDE`'s body calls `dispatch::run_wide`, a cold function that reads the prefix and the core
-word and runs the core opcode's body with `WideOps` operands (a prefix on `WIDE` raises
-`SystemError`). Every body is therefore its own generic implementation for wide operands;
+`WIDE` and `WIDE32` call `dispatch::run_wide`, a cold function that reads the prefix,
+the `WIDE32` extension if present, and the core word, then runs the core opcode's body
+with `WideOps` operands. Nested prefixes are invalid. Normal handlers keep `Narrow`
+operands. Every body is its own generic implementation for wide operands;
 families share one generic function (`arith::<Form>(st, o, op)`), so no body is written twice.
 X words are never widened. `o.start()` is the prefix, the instruction's PC (codegen.md H6).
 
