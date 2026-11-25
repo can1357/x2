@@ -832,6 +832,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
     }
 
+    /// Takes a pending shift that occupies the top stack slot, without emitting code:
+    /// `drop` discards the slot, so the caller releases any temporary register it owns.
+    fn take_top_deferred_shift(&mut self) -> Option<DeferredShift> {
+        let ds = self.deferred_shift?;
+        if ds.slot_idx + 1 != self.vs.len() {
+            return None;
+        }
+        self.deferred_shift = None;
+        Some(ds)
+    }
+
     fn set_unreachable(&mut self) {
         self.discard_deferred_shift();
         self.vs.set_unreachable();
