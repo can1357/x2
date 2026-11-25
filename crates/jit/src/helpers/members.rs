@@ -28,6 +28,9 @@ super::js_helpers!(members;
     JS_PROPERTY_IC => ("js_property_ic", property_ic, &[TH, ArgKind::Ptr, VL], IrType::VAL, Effects::LOAD),
     /// Own data stored under a JS symbol in a certified ordinary data table.
     JS_SYMBOL_SLOT => ("js_symbol_slot", symbol_slot, &[TH, VL, VL, ArgKind::I64], IrType::VAL, Effects::LOAD),
+    /// Reads a native receiver's own data entry at its trained index and proof
+    /// (`vm::jit_api::js_cache::native_data_bits`), or `MISSING`.
+    JS_NATIVE_DATA => ("js_native_data", native_data, &[TH, VL, ArgKind::I64, VL], IrType::VAL, Effects::LOAD),
     /// Callback-free `instanceof` on an exact function, or `MISSING` before any lookup effects.
     JS_FUNCTION_INSTANCEOF => ("js_function_instanceof", function_instanceof, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
     /// Current length of a TypedArray; its buffer may detach or resize.
@@ -143,6 +146,12 @@ unsafe extern "C" fn symbol_slot(th: *mut Thread, object: Value, key: Value, ind
     objects::dict::next_item(map, &mut pos).filter(|(k, v)| *k == key && pos == index + 1
         && !objects::runtime::is_lazy_import(*v))
         .map_or(Value::MISSING, |(_, v)| v).to_bits()
+}
+
+unsafe extern "C" fn native_data(th: *mut Thread, storage: Value, bits: i64, name: Value) -> u64 {
+    // SAFETY: the running thread and boxed arguments are live throughout this leaf call.
+    let rt = unsafe { runtime(th) };
+    vm::jit_api::js_cache::native_data_entry(rt, storage, bits.cast_unsigned(), name).to_bits()
 }
 
 unsafe extern "C" fn function_instanceof(th: *mut Thread, value: Value, ctor: Value) -> u64 {

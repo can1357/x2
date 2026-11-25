@@ -1708,6 +1708,14 @@ interpreter has built it when the `RAISE` is recorded). On that path:
   local, which is always live: the TypeScript compiler empties it (`CLEAR`) on every way out
   of its clause, where the binding goes out of scope.
 
+Outside an elided window the recorder lowers a `catch` clause's `JsUnwrapExc` call to the
+identity under a guard of the exception's class: for an exact Error instance, and for an
+instance of a type the interpreter has seen caught as it is (`js_runtime::unwrap_quick`, a
+class extending `Error`), under that class's version too, which alone decides the answer.
+The clause's reads of the error's own data (`e.message`, `e.name` stored by its
+constructor) lower to the class guard and the `JS_NATIVE_DATA` leaf (caches.md "Own data of
+native receivers").
+
 Any other instruction, and a branch on anything but such an outcome, leaves the throw
 unelided: a clause that reads a property of the error, stores it, calls with it, rethrows it,
 captures the parameter in a closure, or writes a captured variable.

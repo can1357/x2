@@ -2685,15 +2685,11 @@ fn fill_fresh_error(rt: &mut Rt, instance: Value, text: Option<Value>, frames: V
     };
     abi::rooted(rt, 2, |rt, roots| {
         let keys = dict::frozen_storage(state_rt(rt, &ERROR_OWN_KEYS)).expect("Error key table");
-        let own = dict::copy(rt, keys)?;
+        // The dense immutable table from init_error_layouts: entry 0 is message, entry 1
+        // the captured stack.
+        let own = dict::copy_with_values(rt, keys, &[text, frames])?;
         roots.set(0, own);
         let storage = Gc::<Dict>::exact(own).expect("fresh dict");
-        // SAFETY: a private copy of the dense immutable table from init_error_layouts:
-        // entry 0 is message, entry 1 the captured stack. No observer runs or sees it.
-        unsafe {
-            dict::set_value_at(rt, storage, 0, text);
-            dict::set_value_at(rt, storage, 1, frames);
-        }
         let template = Gc::<dict::FrozenDict>::downcast(state_rt(rt, &ERROR_MESSAGE_FLAGS))
             .expect("Error descriptor template");
         let flags = int_value(i64::from(properties::CONFIGURABLE | properties::WRITABLE));
@@ -2705,6 +2701,27 @@ fn fill_fresh_error(rt: &mut Rt, instance: Value, text: Option<Value>, frames: V
         objects::instance::set_field(rt, instance, field, own);
         Ok(())
     })
+}
+
+/// Whether `class`'s `args` is `BaseException`'s, remembered by the class's version (which
+/// a change of the class or of a base replaces): `super(message)` asks at every
+/// construction.
+fn inherits_plain_args(rt: &Rt, class: Gc<Type>) -> bool {
+    let version = class.version.get();
+    // SAFETY: every runtime handed to the JS helpers is the `rt` of a live `VmThread`.
+    let seen = &unsafe { crate::VmThread::from_rt_ref(rt) }.interpreter().js_plain_args;
+    if version != 0 && seen.iter().any(|seen| seen.get() == version) {
+        return true;
+    }
+    let args_key = Gc::<Str>::exact(rt.name(objects::Name::Args)).expect("interned name");
+    let base = rt.ty(BuiltinType::BaseException);
+    if mro::lookup_cached(rt, class, args_key) != mro::lookup_cached(rt, base, args_key) {
+        return false;
+    }
+    if version != 0 {
+        seen[version as usize % seen.len()].set(version);
+    }
+    true
 }
 
 /// [`init_error`] of a fresh instance, as `super(message)` in a class extending `Error`
@@ -2722,9 +2739,7 @@ fn init_fresh_error(rt: &mut Rt, this: Value, args: &[Value], inline: &[Value]) 
     if layout.kind != Some(abi::ObjKind::Exception) || !layout.has_dict() || attrs::existing_dict(rt, this).is_some() {
         return Ok(false);
     }
-    let args_key = Gc::<Str>::exact(rt.name(objects::Name::Args)).expect("interned name");
-    let base = rt.ty(BuiltinType::BaseException);
-    if mro::lookup_cached(rt, class, args_key) != mro::lookup_cached(rt, base, args_key) {
+    if !inherits_plain_args(rt, class) {
         return Ok(false);
     }
     let Some(limit) = plain_stack_limit(rt)? else { return Ok(false) };
@@ -2826,16 +2841,25 @@ pub(super) fn add_error_property(rt: &mut Rt, object: Value, key: Value, value: 
         return Ok(false);
     }
     let Some(storage) = attrs::existing_dict(rt, object) else { return Ok(false) };
-    if Gc::<Dict>::exact(storage.value(rt)).is_none() || has_own_key(rt, storage, key)? {
+    if Gc::<Dict>::exact(storage.value(rt)).is_none() {
         return Ok(false);
     }
     // The descriptor table a fresh error's `message` got from its template holds nothing
     // else: the error is extensible, a new key takes the default attributes and no stale
     // attributes of `key` exist.
-    let template_metadata = dict::metadata(storage).is_none_or(|data| {
+    let metadata = dict::metadata(storage);
+    let template_metadata = metadata.is_none_or(|data| {
         let shape = data.shape.get();
         shape != 0 && int_value(i64::from(shape)) == state_rt(rt, &ERROR_MESSAGE_SHAPE)
     });
+    // Under such a table an own `key` other than a described `message` is a writable data
+    // property, which the store overwrites as `OrdinarySet` does: only `message` (or any
+    // key under other metadata) must be absent for the store to proceed.
+    let plain_own = template_metadata
+        && (metadata.is_none() || Gc::<Str>::exact(key).is_some_and(|text| !super::str_is(text, "message")));
+    if !plain_own && has_own_key(rt, storage, key)? {
+        return Ok(false);
+    }
     if !template_metadata && !properties::extensible(rt, storage) || !store_proven(rt, object, class, key)? {
         return Ok(false);
     }

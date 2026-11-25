@@ -560,6 +560,27 @@ const NATIVE_JS_NEW_NATIVE: u32 = 12;
 /// plan whose hit answers `js_runtime::control_quick`'s operations (a destructured dense
 /// array, the array-iteration check) without the native call.
 pub const NATIVE_JS_CONTROL: u32 = 11;
+/// A call of the JavaScript `catch` helper ([`Intrinsic::JsUnwrapExc`]).
+///
+/// A `NATIVE_FUNCTION` plan whose fast variant passes an exception of a type it has seen
+/// caught through (`js_runtime::unwrap_quick`) without the native call.
+pub const NATIVE_JS_UNWRAP: u32 = 13;
+/// A call of the JavaScript constructor-result helper ([`Intrinsic::JsConstructorResult`]).
+///
+/// A `NATIVE_FUNCTION` plan whose fast variant picks the result of a `new` or `super(...)`
+/// that cannot throw (`js_runtime::constructor_result_quick`) without the native call.
+pub const NATIVE_JS_CONSTRUCTOR_RESULT: u32 = 14;
+
+/// The inline answer of a [`NATIVE_JS_UNWRAP`] or [`NATIVE_JS_CONSTRUCTOR_RESULT`] call on
+/// `args`, or `None` when the helper must run. Reads only.
+#[inline(always)]
+fn js_helper_quick(rt: &Rt, kind: u32, args: &[Value]) -> Option<Value> {
+    match (kind, args) {
+        (NATIVE_JS_UNWRAP, &[exc]) => js_runtime::unwrap_quick(rt, exc),
+        (NATIVE_JS_CONSTRUCTOR_RESULT, args) => js_runtime::constructor_result_quick(args),
+        _ => None,
+    }
+}
 
 // The `aux` word of the Python forms (`CALL_PY_EXACT`, `CALL_METHOD_PY_EXACT`): the window in
 // the low byte, the callee's shape in two flags, the number of trailing defaults to fill
@@ -855,6 +876,8 @@ fn variant(plan: &Plan) -> &'static str {
             NATIVE_JS_NEW_FUNCTION => "js_new_function",
             NATIVE_JS_NEW_NATIVE => "js_new_native",
             NATIVE_JS_CONTROL => "js_control",
+            NATIVE_JS_UNWRAP => "js_unwrap",
+            NATIVE_JS_CONSTRUCTOR_RESULT => "js_constructor_result",
             _ => "?",
         },
         Op::CALL_METHOD_NATIVE | Op::CALL_METHOD_LEAF => {
@@ -1059,6 +1082,8 @@ fn plan_plain(rt: &Rt, callee: Value, nargs: usize) -> Option<Plan> {
                     (Some(Intrinsic::Next), 1) => NATIVE_NEXT,
                     (Some(Intrinsic::IsInstance), 2) => NATIVE_ISINSTANCE,
                     (Some(Intrinsic::JsControl), 2 | 3) => NATIVE_JS_CONTROL,
+                    (Some(Intrinsic::JsUnwrapExc), 1) => NATIVE_JS_UNWRAP,
+                    (Some(Intrinsic::JsConstructorResult), 1..=3) => NATIVE_JS_CONSTRUCTOR_RESULT,
                     _ => NATIVE_FUNCTION,
                 }
             }
@@ -1741,6 +1766,23 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         unsafe { st.w(o.a(), value) };
         return Ctl::Next;
     }
+    // A JS `catch` entry receiving an exception of a type it saw caught as it is, or a
+    // constructor result that cannot throw.
+    if (cache.aux == NATIVE_JS_UNWRAP || cache.aux == NATIVE_JS_CONSTRUCTOR_RESULT)
+        && callee == cache.cached
+        && cache.version != quicken::POISON
+        // SAFETY: B..B+C is the verified argument window of this call; the answer only
+        // reads, and the runtime borrow ends with it.
+        && let Some(value) = unsafe {
+            let args = slice::from_raw_parts(st.base.wrapping_add(o.b()).cast_const(), o.c());
+            js_helper_quick(Rt::from_thread_ref(st.th), cache.aux, args)
+        }
+    {
+        quicken::plans::taken(Op::CALL_NATIVE, "js_helper");
+        // SAFETY: A is a verified register.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
+    }
     // A JS control call answered inline (`js_runtime::control_quick`: an array destructured
     // by direct indexing, the array-iteration check). Every other operation calls the helper.
     if cache.aux == NATIVE_JS_CONTROL
@@ -1850,6 +1892,8 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             || cache.aux == NATIVE_NEXT
             || cache.aux == NATIVE_ISINSTANCE
             || cache.aux == NATIVE_JS_CONTROL
+            || cache.aux == NATIVE_JS_UNWRAP
+            || cache.aux == NATIVE_JS_CONSTRUCTOR_RESULT
         {
             (cache.version != quicken::POISON, None)
         } else {
@@ -2786,6 +2830,9 @@ pub unsafe extern "C" fn native_cached(
     if kind == NATIVE_JS_CONTROL
         && let Some(value) = js_runtime::control_quick(rt, args)
     {
+        return to_abi(Ok(value));
+    }
+    if let Some(value) = js_helper_quick(rt, kind, args) {
         return to_abi(Ok(value));
     }
     let result = if kind == NATIVE_CLASS {

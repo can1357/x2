@@ -208,6 +208,19 @@ an absence still checks the prototype guard and excludes JS builtin globals
 before returning `undefined`. Computed string probes can reuse an index on the
 same layout with the ordinary name/collection-epoch guards.
 
+**Own data of native receivers.** A native receiver's own-property table (an error's, whose
+hidden stack key makes it general and whose `message` attributes give it metadata) gets no
+plain-table certificate, and its keys version belongs to one object. A named
+`JS_GET_PROP` of a string own data entry there caches `Plan::NativeData` instead: the
+class version, the entry index, and a `properties::DataProof` of its data attributes (no
+metadata, or a metadata literal of one complete string layout, such as every fresh error's
+`message` attributes, whose entry for the name, if any, is read on each hit). A hit
+requires the entry at that index to hold the site's very name (identity:
+`dict::identical_entry`), so it proves presence and never absence; `message`, virtual on an
+error without the own property, is therefore cacheable here though no absence plan takes
+it. The trace recorder emits the same check as the leaf helper `JS_NATIVE_DATA` after the
+class guard (`access::native_own_data`).
+
 **JS site fields (shared by all tiers).** After every training attempt a named JS site
 (`JS_GET_PROP`, `JS_SET_PROP`, `JS_LOAD_METHOD`) mirrors its first PIC way in its own
 `AttrCache` (`js_cache::mirror_first_way`), so a hit needs neither the plan buffer nor a
@@ -464,7 +477,11 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
   indexes directly (an exact list with header `aux` 0, long enough, while
   `Array.prototype[Symbol.iterator]` is the builtin `values`) with the array, and
   `ArrayIntact` with that last check, inline (`js_runtime::control_quick`, a leaf, in both
-  variants); every other operation calls the helper.
+  variants); every other operation calls the helper. A call of the JS `catch` helper (the
+  def tagged `Intrinsic::JsUnwrapExc`, `aux` `NATIVE_JS_UNWRAP`) passes an exception whose
+  type version `js_caught_types` holds through inline (`js_runtime::unwrap_quick`, in the
+  fast variant and in `native_cached`, which the baseline tier calls); every other value
+  calls the helper.
 - `CALL_METHOD_NATIVE` with the `GENERATOR_STEP` flag (`g.__next__()`, the slot wrapper
   tagged `Intrinsic::GeneratorNext` with no argument, or `g.send(x)`, the def tagged
   `Intrinsic::GeneratorSend` with one): under the plan's guards, an exact generator of

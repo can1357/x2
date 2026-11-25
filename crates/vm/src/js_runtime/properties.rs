@@ -620,6 +620,74 @@ pub fn is_accessor(rt: &Rt, target: Gc<Dict>, key: Value) -> bool {
     dict::lookup_fast(rt, data, key).is_none_or(|info| info.is_some_and(|info| !info.is_int() && !info.is_none()))
 }
 
+/// What makes a string key of JS storage a data property across receivers.
+///
+/// A read cache checks it per object without a lookup ([`data_proof`]): no metadata, or a
+/// metadata literal of the complete key layout `shape` (as fresh errors share, holding
+/// `message`'s attributes) whose entry `position` holds the key's attributes, or which
+/// does not hold the key (`position` [`DataProof::ABSENT`]: the default attributes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataProof {
+    shape: u16,
+    position: u8,
+}
+
+impl DataProof {
+    const ABSENT: u8 = u8::MAX;
+
+    /// The proof in the low 24 bits of a word, for compiled code's helper arguments.
+    #[must_use]
+    pub fn to_bits(self) -> u32 {
+        u32::from(self.shape) | (u32::from(self.position) << 16)
+    }
+
+    /// The proof [`DataProof::to_bits`] packed.
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "unpacks the fields to_bits packed")]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self { shape: bits as u16, position: (bits >> 16) as u8 }
+    }
+
+    /// Whether the key [`data_proof`] proved for is a data property of `target` too:
+    /// `target` has no metadata, or metadata of the proven layout whose entry for the key
+    /// (if any) is a data property's attributes now.
+    #[inline(always)]
+    pub fn holds(self, target: Gc<Dict>) -> bool {
+        let Some(data) = dict::metadata(target) else { return true };
+        if self.shape == 0 || data.shape.get() != self.shape {
+            return false;
+        }
+        if self.position == Self::ABSENT {
+            return true;
+        }
+        // SAFETY: the complete literal shape just matched is the one `position` was
+        // resolved on, which fixes the inline value word of that entry.
+        let info = unsafe { dict::inline_value_at(data, u32::from(self.position)) };
+        info.is_none() || (info.is_int() && info.as_int() as u32 & ACCESSOR == 0)
+    }
+}
+
+/// A [`DataProof`] that `key` (an exact string) of `target` is a data property, when its
+/// metadata, if any, is a literal of a complete string key layout; `None` otherwise or
+/// when `key` is an accessor.
+pub fn data_proof(rt: &Rt, target: Gc<Dict>, key: Value) -> Option<DataProof> {
+    let proof = match dict::metadata(target) {
+        None => DataProof { shape: 0, position: DataProof::ABSENT },
+        Some(data) => {
+            let shape = data.shape.get();
+            if shape == 0 || !key.is_str() {
+                return None;
+            }
+            let position = match dict::find_fast(rt, data, key)? {
+                None => DataProof::ABSENT,
+                Some(index) => u8::try_from(index).ok().filter(|&index| index != DataProof::ABSENT)?,
+            };
+            DataProof { shape, position }
+        }
+    };
+    proof.holds(target).then_some(proof)
+}
+
 /// [`raw_readable`], and every property writable: no property of `target` intercepts a
 /// store of its name into an object inheriting from it.
 pub fn plain_writable(rt: &Rt, target: Gc<Dict>) -> bool {

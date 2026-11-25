@@ -144,7 +144,7 @@ pub use class_prototype::{
 };
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors};
 pub(crate) use class_prototype::instance_lookup_misses;
-pub use properties::{is_accessor, named_write_exception, own_string_storage, plain_writable, raw_readable, small_string_keys};
+pub use properties::{DataProof, data_proof, is_accessor, named_write_exception, own_string_storage, plain_writable, raw_readable, small_string_keys};
 
 /// `obj.name = val` ([`ops_helpers::js_set_prop_slow`]).
 ///
@@ -193,6 +193,18 @@ pub fn native_expando_cacheable_key(rt: &Rt, object: Value, key: Value) -> bool 
     }
     true
 }
+
+/// Whether a read cache proving `key`'s own entry present at every hit may serve it.
+///
+/// That is [`native_expando_cacheable_key`], or an error's `message`, whose virtual value
+/// ([`ops_helpers`]' `get_ordinary_prop`) only shows when no own property shadows it.
+pub fn native_expando_own_key(rt: &Rt, object: Value, key: Value) -> bool {
+    native_expando_cacheable_key(rt, object, key)
+        || (native_expando::accepts(rt, object)
+            && rt.type_of(object).has_flags(TypeFlags::BASE_EXC_SUBCLASS)
+            && Gc::<Str>::exact(key).is_some_and(|text| string::narrow_units(&text) == Some(b"message")))
+}
+
 pub use objects::dict::learn_plain_table;
 pub use lazy_globals::own_data;
 pub use symbols::inline_symbol_slot;
@@ -1026,13 +1038,15 @@ static JS_NEW: MethodDef = MethodDef::method(
 static JS_CONSTRUCTOR_RESULT: MethodDef = MethodDef::method(
     "_js_constructor_result",
     NativeFn::Positional { min: 1, max: 3, f: js_constructor_result },
-);
+)
+.as_intrinsic(objects::Intrinsic::JsConstructorResult);
 static JS_DELETE_PROP: MethodDef = MethodDef::method(
     "_js_delete_prop",
     NativeFn::Positional { min: 2, max: 2, f: js_delete_prop },
 );
 static JS_ENUM_KEYS: MethodDef = MethodDef::method("_js_enum_keys", NativeFn::OneArg(js_enum_keys));
-static JS_UNWRAP_EXC: MethodDef = MethodDef::method("_js_unwrap_exc", NativeFn::OneArg(js_unwrap_exc));
+static JS_UNWRAP_EXC: MethodDef = MethodDef::method("_js_unwrap_exc", NativeFn::OneArg(js_unwrap_exc))
+    .as_intrinsic(objects::Intrinsic::JsUnwrapExc);
 static JS_OBJECT_REST: MethodDef = MethodDef::method(
     "_js_object_rest",
     NativeFn::Positional { min: 2, max: 2, f: js_object_rest },
@@ -1304,6 +1318,17 @@ pub fn js_new_function_proto(rt: &Rt, ctor: Value) -> Option<Value> {
 #[inline]
 pub fn js_new_result(instance: Value, result: Value) -> Value {
     if is_js_object(result) { result } else { instance }
+}
+
+/// [`js_constructor_result`] of `args` when it cannot throw: the chosen result, else `None`.
+/// The interpreter's `new` and `super(...)` epilogues answer with it without the call.
+#[inline]
+pub fn constructor_result_quick(args: &[Value]) -> Option<Value> {
+    match *args {
+        [receiver, result] | [receiver, result, Value::FALSE] => Some(js_new_result(receiver, result)),
+        [result] if is_js_object(result) => Some(result),
+        _ => None,
+    }
 }
 
 /// Selects an object result over the given receiver, or checks an explicit derived return
@@ -1607,13 +1632,26 @@ pub(crate) fn wrap_thrown_value(rt: &mut Rt, val: Value) -> PyResult<Value> {
     Ok(exc)
 }
 
-/// `catch (e)`: the raw thrown value of a `JsThrownValue`, else the exception itself.
-fn js_unwrap_exc(rt: &mut Rt, _: Value, exc: Value) -> PyResult<Value> {
+/// [`js_unwrap_exc`] of an exception whose type it has seen caught as it is, else `None`.
+///
+/// Such a type is neither a wrapped thrown value nor one JS code must let through, so the
+/// answer is `exc` itself. The interpreter's `catch` entry answers with it without the
+/// native call.
+#[inline]
+pub fn unwrap_quick(rt: &Rt, exc: Value) -> Option<Value> {
     // The exception's type alone decides both tests, and a version names one type as it is.
     let version = if exc.is_heap() { rt.type_of(exc).version.get() } else { 0 };
-    if version != 0 && vm_of(rt).interpreter().js_caught_types.iter().any(|seen| seen.get() == version) {
+    // SAFETY: every runtime handed to the JS helpers is the `rt` of a live `VmThread`.
+    let seen = &unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_caught_types;
+    (version != 0 && seen.iter().any(|seen| seen.get() == version)).then_some(exc)
+}
+
+/// `catch (e)`: the raw thrown value of a `JsThrownValue`, else the exception itself.
+fn js_unwrap_exc(rt: &mut Rt, _: Value, exc: Value) -> PyResult<Value> {
+    if let Some(exc) = unwrap_quick(rt, exc) {
         return Ok(exc);
     }
+    let version = if exc.is_heap() { rt.type_of(exc).version.get() } else { 0 };
     if asyncfn::is_uncatchable(rt, exc) {
         return Err(vm_of(rt).raise_propagating(exc));
     }

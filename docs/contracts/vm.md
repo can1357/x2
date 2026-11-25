@@ -758,7 +758,9 @@ interpreter remembers between two such operations, in `Interpreter` cells: wheth
 takes that path (`js_error_classes`), `Error.stackTraceLimit` as a plain number
 (`js_stack_limit`, by the version of `Error`, which any store to the class changes), and the
 exception types a `catch` clause receives as they are (`js_caught_types`, for `JsUnwrapExc`:
-neither a wrapped thrown value nor an exception JS code must let through). `value instanceof
+neither a wrapped thrown value nor an exception JS code must let through; the
+`NATIVE_JS_UNWRAP` plan answers from it without the call), and the classes whose `args` is
+`BaseException`'s (`js_plain_args`, for `super(message)` below). `value instanceof
 class`, for an object that keeps no prototype of its own, is remembered by the two versions
 (`js_instance_answers`) and read only under the class's `js_instance_targets` proof that no
 `Symbol.hasInstance` method applies. Errors captured from the same frames share one frames
@@ -766,13 +768,17 @@ tuple (state key `js.Error.lastStack`): it is immutable and no JS property names
 A JS class extending `Error` takes the class construct path (`JsNewPlan::Class`): its
 receiver comes from the ordinary exception allocator (`typeops::allocate_instance`), and
 `super(message)` reaching `Error`'s initializer on that fresh instance gives it the same
-prepared own properties as `new Error(message)` (`init_fresh_error`). A store adding a plain
+prepared own properties as `new Error(message)` (`init_fresh_error`): one copy of the prepared
+key table with both values written in (`dict::copy_with_values`) and the `message` attribute
+literal as its metadata. A store adding a plain
 own property to such an error (`this.name = …`; `js_runtime::js_set_prop_slow` first, the
 native-expando store too) skips the general `OrdinarySet` walk once a walk of the class's
 prototype chain proved that `key` meets no accessor, read-only property, proxy or exotic
 there: the proof (state key `js.Error.storeProofs`, at most eight) holds the key, the
 class version (which pins every class prototype view on the chain) and each dict on the
-chain with its keys version.
+chain with its keys version. Under that literal metadata (or none) every own key but a
+described `message` is a writable data property, so the store skips the own-key probe for
+those keys and overwrites one that exists, as `OrdinarySet` does.
 
 **JavaScript `+` with a string.** When `+` has a string operand and the numeric fast path
 declines, the handlers call `concat_slow` (`ops::js`), whose

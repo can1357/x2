@@ -246,14 +246,23 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             }
         }
         if callee == unwrap && insn.c == 1 {
-            let class = rt.type_of(rec.value(insn.b));
-            if vm::js_runtime::exact_error_constructor(rt, class.value(rt)) {
+            let thrown = rec.value(insn.b);
+            let class = rt.type_of(thrown);
+            let exact = vm::js_runtime::exact_error_constructor(rt, class.value(rt));
+            // A type the interpreter saw caught as it is (a class extending `Error`): the
+            // answer depends on the type alone, which its version pins.
+            let seen = !exact && vm::js_runtime::unwrap_quick(rt, thrown).is_some();
+            if exact || seen {
                 // The catch intrinsic only unwraps JsThrownValue or propagates an
                 // uncatchable exception. Neither is an exact standard Error instance.
+                let version = class.version.get();
                 let callee_ref = value_ref(rec, callee_slot)?;
                 guard_identity(rec, callee_ref, callee)?;
                 let object = rec.get(insn.b)?;
                 guard_type_is(rec, object, class)?;
+                if seen {
+                    guard_type_version(rec, object, version)?;
+                }
                 rec.set(insn.a, object);
                 return Ok(());
             }

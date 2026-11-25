@@ -134,6 +134,10 @@ pub(super) enum Plan {
     // compare the operand to the key in the live, version-pinned entry.
     NativeEntry { version: u32, keys: u32, index: u32, name: Option<Value> },
     NativePlain { version: u32, index: u32, name: Value },
+    // A named read of an own data entry of a native receiver whose table no plain-table
+    // certificate covers (an error's, with its hidden stack key and `message` attributes):
+    // the entry at `index` must hold the site's very name, and `proof` its data attributes.
+    NativeData { version: u32, index: u32, name: Value, proof: js_runtime::DataProof },
     // A private symbol miss on an exact Map/Set. The symbol is strong; the
     // receiver is never retained. A zero own version means no attached storage.
     NativeSymbolMiss { version: u32, own: u32, root: DictGuard, key: Value },
@@ -409,6 +413,55 @@ fn namespace_plan(rt: &Rt, object: Value, name: Value, version: u32, keys: u32, 
     })
 }
 
+/// [`Plan::NativeData`] for a named read of `object`, a native receiver, when its storage
+/// holds `name` as a data property and no plain-table certificate covers the storage
+/// ([`Plan::NativePlain`] serves those).
+fn native_data(rt: &mut Rt, object: Value, name: Value) -> Option<Plan> {
+    if !js_runtime::native_expando_own_key(rt, object, name) { return None; }
+    let version = rt.type_of(object).version.get();
+    if version == 0 { return None; }
+    let map = js_runtime::native_expando_storage(rt, object)?;
+    if Gc::<Dict>::exact(map.value(rt)).is_none() || dict::learn_plain_table(rt, map) { return None; }
+    let index = exact_entry(rt, map, name)?;
+    let value = dict::identical_entry(map, index, name)?;
+    if rt.is_lazy_import(value) { return None; }
+    let proof = js_runtime::data_proof(rt, map, name)?;
+    Some(Plan::NativeData { version, index, name, proof })
+}
+
+/// [`Plan::NativeData`]'s entry index and proof for a named read of `object`, packed for
+/// [`native_data_entry`]: the trace recorder's form of the plan, whose class guard
+/// replaces the version.
+pub fn native_data_bits(rt: &mut Rt, object: Value, name: Value) -> Option<u64> {
+    let Plan::NativeData { index, proof, .. } = native_data(rt, object, name)? else { return None };
+    Some(u64::from(index) | (u64::from(proof.to_bits()) << 32))
+}
+
+/// The own data entry `bits` ([`native_data_bits`]) locate in `storage`, or `MISSING`.
+///
+/// `storage` is the live storage of a receiver of the trained class; `MISSING` when it no
+/// longer holds `name` there as a data property. Calls nothing: a compiled read's leaf.
+#[inline]
+#[expect(clippy::cast_possible_truncation, reason = "unpacks the fields native_data_bits packed")]
+pub fn native_data_entry(rt: &Rt, storage: Value, bits: u64, name: Value) -> Value {
+    let Some(map) = Gc::<Dict>::exact(storage) else { return Value::MISSING };
+    let proof = js_runtime::DataProof::from_bits((bits >> 32) as u32);
+    dict::identical_entry(map, bits as u32, name)
+        .filter(|&value| proof.holds(map) && !rt.is_lazy_import(value))
+        .unwrap_or(Value::MISSING)
+}
+
+/// A [`Plan::NativeData`] hit: the entry its trained index holds on this receiver.
+#[inline(always)]
+fn native_data_value(
+    rt: &Rt, object: Value, version: u32, index: u32, name: Value, proof: js_runtime::DataProof,
+) -> Option<Value> {
+    if rt.type_of(object).version.get() != version { return None; }
+    let map = js_runtime::native_expando_storage(rt, object)?;
+    let value = dict::identical_entry(map, index, name)?;
+    (proof.holds(map) && !rt.is_lazy_import(value)).then_some(value)
+}
+
 fn data_entry(rt: &mut Rt, object: Value, map: Gc<Dict>, key: Value, read: bool) -> Option<Plan> {
     if map.shape.strings() == 0 && dict::metadata(map).is_some() {
         if !read || Gc::<Dict>::exact(object).is_none() || js_runtime::is_accessor(rt, map, key) { return None; }
@@ -554,6 +607,9 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
 pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan> {
     if js_runtime::typed_array::is_buffer_family(object) { return None; }
     let native = js_runtime::native_expando_receiver(rt, object);
+    if native && op == Op::JS_GET_PROP && let Some(plan) = native_data(rt, object, name) {
+        return Some(plan);
+    }
     if native && !js_runtime::native_expando_cacheable_key(rt, object, name) { return None; }
     if native && let Some(map) = js_runtime::native_expando_storage(rt, object) {
         return native_entry(rt, object, name, Some(map), true, op != Op::JS_SET_PROP);
@@ -813,6 +869,7 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<Value> 
     match *plan {
         Plan::NativePlain { version, index, name } => native_plain_entry(rt, object, version, index, name, leaf)
             .map(|(_, _, value)| value),
+        Plan::NativeData { version, index, name, proof } => native_data_value(rt, object, version, index, name, proof),
         Plan::NativeEntry { version, keys, index, name: Some(_) } => {
             let map = native_map(rt, object, version, keys)?;
             // SAFETY: the live map's unique version fixes the immutable site's key.

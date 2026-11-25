@@ -818,6 +818,12 @@ pub enum Intrinsic {
     /// The JavaScript control helper (`_js_control`): the interpreter answers the array
     /// destructuring checks (`BindStart` of a dense array, `ArrayIntact`) without the call.
     JsControl,
+    /// The JavaScript `catch` helper (`_js_unwrap_exc`): the interpreter passes an exception
+    /// of a type it saw caught as it is through without the call.
+    JsUnwrapExc,
+    /// The JavaScript constructor-result helper (`_js_constructor_result`): the interpreter
+    /// picks the result of a `new` or `super(...)` without the call when nothing can throw.
+    JsConstructorResult,
 }
 
 impl MethodDef {

@@ -2066,6 +2066,22 @@ pub unsafe fn key_at(dict: Gc<Dict>, index: u32) -> Value {
     dict.entry_unhashed(index as usize).key
 }
 
+/// The value of entry `index` of `dict` when that entry's key is `name` itself.
+///
+/// Any representation; `None` for an index past the entries, a hole or another key. Never
+/// hashes, compares strings or calls anything. A JS read cache proving an own entry's
+/// presence at its trained index on every hit (the interned site name is the key) uses it
+/// on receivers whose keys version belongs to one object.
+#[inline]
+pub fn identical_entry(dict: Gc<Dict>, index: u32, name: Value) -> Option<Value> {
+    let index = index as usize;
+    if index >= dict.entries_len() {
+        return None;
+    }
+    let entry = dict.entry_unhashed(index);
+    (entry.key == name).then_some(entry.value)
+}
+
 /// Replaces a guarded entry without a GC write barrier or lazy-import invalidation.
 ///
 /// # Safety
@@ -2907,6 +2923,32 @@ pub fn pop_known_hash(
 /// Copies dict storage into an exact dict without calling overridden iteration or key hashing.
 pub fn copy(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<Value> {
     methods::copy_dict(rt, dict)
+}
+
+/// A new exact dict with the keys of `source` and `values` as its first values.
+///
+/// `source` is a frozen dict's table: [`copy`] then a store per entry, without
+/// the copy protocol's events (the fresh dict has no watcher) or a keys change per store.
+/// The constructors of fresh JS errors build their instance dicts from one prepared table.
+/// No value may be a lazy import.
+///
+/// # Errors
+/// Allocation failures.
+///
+/// # Panics
+/// When `source` is not a frozen dict's table, has holes, or fewer entries than `values`.
+pub fn copy_with_values(rt: &mut Rt, source: Gc<Dict>, values: &[Value]) -> PyResult<Value> {
+    assert!(frozen::is_frozen(source) && source.used() == source.entries_len() && values.len() <= source.entries_len());
+    let result = new(rt)?;
+    let target = Gc::<Dict>::exact(result).expect("fresh dict");
+    clone_table(rt, target, source)?;
+    for (index, &value) in values.iter().enumerate() {
+        // SAFETY: the cloned table holds `source`'s dense entries, `index` among them, in
+        // a private buffer nothing else has seen.
+        unsafe { target.value_ptr(index).write(value) };
+    }
+    rt.barrier(target);
+    Ok(result)
 }
 
 /// Deletes a resolved entry only if its current value passes a non-Python predicate.

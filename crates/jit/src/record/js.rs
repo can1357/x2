@@ -2370,6 +2370,7 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     };
     if access::js_class_static(rec, insn, text, false)? { return Ok(()); }
     if access::native_own_entry(rec, insn, name, false)? { return Ok(()); }
+    if access::native_own_data(rec, insn, name)? { return Ok(()); }
     if let Some(value) = named_site_property(rec, insn, name, text)? {
         rec.set(insn.a, value);
         return Ok(());

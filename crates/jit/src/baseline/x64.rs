@@ -5582,6 +5582,8 @@ impl Compiler<'_, '_> {
             && aux != ordinal
             && !isinstance
             && !js_control
+            && aux != vm::jit_api::NATIVE_JS_UNWRAP
+            && aux != vm::jit_api::NATIVE_JS_CONSTRUCTOR_RESULT
         {
             return false;
         }

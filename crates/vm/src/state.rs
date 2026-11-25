@@ -532,6 +532,10 @@ pub struct Interpreter {
     /// Versions of the exception classes `new` was asked to build, each with whether it only
     /// fills the prepared key layout (`js_runtime::new_plain_error`).
     pub(crate) js_error_classes: [Cell<(u32, bool)>; 8],
+    /// Versions of the exception classes whose `args` is `BaseException`'s, which
+    /// `super(message)` of a class extending `Error` fills directly
+    /// (`js_runtime::globals::inherits_plain_args`).
+    pub(crate) js_plain_args: [Cell<u32>; 4],
     /// `Error.stackTraceLimit` as a plain number, with the version of `Error` it was read at.
     pub(crate) js_stack_limit: Cell<(u32, usize)>,
     /// `--cache-stats` counters.
@@ -668,6 +672,7 @@ impl Interpreter {
             js_instance_answers: [const { Cell::new((0, 0, false)) }; 4],
             js_caught_types: [const { Cell::new(0) }; 4],
             js_error_classes: [const { Cell::new((0, false)) }; 8],
+            js_plain_args: [const { Cell::new(0) }; 4],
             js_stack_limit: Cell::new((0, 0)),
             cache_stats: config.cache_stats.then(Box::default),
             config,

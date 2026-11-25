@@ -1018,6 +1018,26 @@ pub(super) fn native_own_entry(
     Ok(true)
 }
 
+/// A named read of an own data entry of a native receiver whose storage neither a keys
+/// version nor a plain-table certificate pins across receivers (an error's `message`, or
+/// what its constructor stored): the class guard, then a leaf helper that checks the
+/// trained entry index, the name and its data attributes on the live storage.
+pub(super) fn native_own_data(rec: &mut Recorder, insn: &Insn, key: Value) -> RecResult<bool> {
+    let object = rec.value(insn.b);
+    if vm::generator::AnyGen::downcast(object).is_some() { return Ok(false) }
+    let Some(bits) = vm::jit_api::js_cache::native_data_bits(runtime_mut(rec), object, key) else {
+        return Ok(false);
+    };
+    let Some((live, _)) = native_slot(rec, insn.b, object)? else { return Ok(false) };
+    let bits = ki64(rec, bits.cast_signed())?;
+    let name = rec.kobj(key)?;
+    let value = helpers::call(rec, helpers::members::JS_NATIVE_DATA, &[live, bits, name])?;
+    let missing = rec.kval(Value::MISSING)?;
+    rec.guard(IrOp::NE, value, missing)?;
+    rec.set(insn.a, value);
+    Ok(true)
+}
+
 /// `LOAD_ATTR`: the `_DICT`, `_CLASS` and `_MODULE` plans (and those entries of `_POLY`)
 /// inline; the rest through `CALLG`.
 pub(super) fn load_attr(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
