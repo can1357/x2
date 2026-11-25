@@ -219,7 +219,7 @@ fn write_point(f: &mut fmt::Formatter<'_>, point: u32, quote: Option<char>) -> f
     }
 }
 
-fn noncanonical_nan(bits: u64) -> bool {
+const fn noncanonical_nan(bits: u64) -> bool {
     f64::from_bits(bits).is_nan() && bits != f64::NAN.to_bits()
 }
 

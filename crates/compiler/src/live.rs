@@ -767,6 +767,7 @@ pub fn collector_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
 }
 
 /// Computes both maps a stack scan needs when the loaded unit has no live-top table.
+///
 /// They share the graph and its solved rows; compute the tops before modifying the rows
 /// for collection. The projections can fail independently (e.g. an invalid loop header
 /// prevents constructing sets but not tops).
@@ -827,10 +828,12 @@ fn collector_writes(ins: &Instruction, effects: &Effects, base: u32, row: &mut [
 }
 
 /// Collector and snapshot mask over *only* `0 .. nlocals` of an eligible ordinary JS
-/// function. The caller checks the frontend eligibility flag. This is the same backward
-/// analysis as [`collector_sets`], over disjoint bits: no temporary rows are duplicated.
-/// Owned cells are implicit reads at arbitrary PCs, including on closure and callback
-/// paths that have no register operand; closure-tuple entries are not frame slots.
+/// function.
+///
+/// The caller checks the frontend eligibility flag. This is the same backward analysis as
+/// [`collector_sets`], over disjoint bits: no temporary rows are duplicated. Owned cells are
+/// implicit reads at arbitrary PCs, including on closure and callback paths that have no
+/// register operand; closure-tuple entries are not frame slots.
 ///
 /// `None` asks the caller to retain all fixed slots. In particular, bound both the decoded
 /// graph and the cached mask for unusually large functions rather than allocating either

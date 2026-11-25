@@ -67,7 +67,7 @@ impl Instruction {
 }
 
 /// The short unpack jump and continuation a projected await resumes past.
-pub(crate) fn projected_resume(instructions: &[Instruction], index: usize) -> Option<usize> {
+pub fn projected_resume(instructions: &[Instruction], index: usize) -> Option<usize> {
     let yield_ = instructions.get(index)?;
     if yield_.op != Op::YIELD || !matches!(
         yield_.value(2),
@@ -81,7 +81,7 @@ pub(crate) fn projected_resume(instructions: &[Instruction], index: usize) -> Op
 }
 
 /// The internal yield a guarded method call can enter instead of its ordinary jump.
-pub(crate) fn projected_call(instructions: &[Instruction], index: usize) -> Option<usize> {
+pub fn projected_call(instructions: &[Instruction], index: usize) -> Option<usize> {
     let call = instructions.get(index)?;
     let jump = instructions.get(index + 1)?;
     let marked = instructions.get(index + 2)?;

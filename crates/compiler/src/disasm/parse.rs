@@ -156,7 +156,10 @@ struct Block<'a> {
     code_refs: Vec<(Line<'a>, Box<str>, u32)>,
 }
 
-fn header_fields(line: Line<'_>) -> Result<(Cow<'_, str>, Cow<'_, str>, Cow<'_, str>, u32)> {
+/// A code header's qualified name, name, file and first line.
+type HeaderFields<'a> = (Cow<'a, str>, Cow<'a, str>, Cow<'a, str>, u32);
+
+fn header_fields(line: Line<'_>) -> Result<HeaderFields<'_>> {
     let (qualname, rest) = line.split(line.strip(line.text, "code ")?, " name=")?;
     let (name, rest) = line.split(rest, " file=")?;
     let (file, first) = line.split(rest, " line=")?;
@@ -594,8 +597,8 @@ fn instruction_words(unit: &CodeUnit, pc: u32, line: Line<'_>, symbols: Option<&
             let half = i64::from(u16::MAX);
             let full = i64::from(u32::MAX);
             let wide32 = !fits(bv, half) || !fits(cv, half);
-            let prefix = if marked != 0 { marked } else if wide32 { 2 }
-                else if fits(av, byte) && fits(bv, byte) && fits(cv, byte) { 0 } else { 1 };
+            let narrow = fits(av, byte) && fits(bv, byte) && fits(cv, byte);
+            let prefix = if marked != 0 { marked } else if wide32 { 2 } else { i64::from(!narrow) };
             if !fits(av, half) || !fits(bv, full) || !fits(cv, full) {
                 return Err(range_error());
             }
@@ -669,7 +672,7 @@ fn operand(unit: &CodeUnit, op: Op, role: Role, text: &str, line: Line<'_>, symb
             if !name.is_empty() {
                 let wanted = metadata(line, name)?;
                 let actual = unit.names.get(unit.cells[index as usize].name.index());
-                if actual.is_none_or(|actual| &**actual != &*wanted) {
+                if actual.is_none_or(|actual| **actual != *wanted) {
                     return Err(line.error(format!("cell U{index} does not name {wanted:?}")));
                 }
             }

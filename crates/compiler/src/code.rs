@@ -467,7 +467,7 @@ pub enum Intrinsic {
     JsAddDisposable,
     /// Runs a lexical stack's disposers, combining any errors with a pending exception.
     JsDispose,
-    /// Raises a JavaScript TypeError on writing an immutable lexical binding.
+    /// Raises a JavaScript `TypeError` on writing an immutable lexical binding.
     JsReadonly,
     /// Closes a JavaScript iterator when a loop finishes abruptly.
     JsCloseIterator,
@@ -480,7 +480,7 @@ pub enum Intrinsic {
     /// builtins) through its property protocol; strict code throws a `ReferenceError` when
     /// the global object has no such property.
     JsSetGlobal,
-    /// Makes a fresh JS RegExp from a constant (source, flags) literal recipe.
+    /// Makes a fresh JS `RegExp` from a constant (source, flags) literal recipe.
     JsRegExpLiteral,
     /// Calls a resolved JS member reference with its original receiver, without an
     /// observable lookup of `Function.prototype.call` or `apply`.

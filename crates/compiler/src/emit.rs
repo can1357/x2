@@ -127,7 +127,7 @@ impl Inst {
 
     /// Whether control can continue to the next instruction.
     const fn falls_through(&self) -> bool {
-        self.has_flag(Inst::RESUME_SKIP) || !matches!(
+        self.has_flag(Self::RESUME_SKIP) || !matches!(
             self.op,
             Op::JMP | Op::RETURN | Op::RETURN_NONE | Op::RAISE | Op::RERAISE | Op::ASSERT_FAIL
         )
@@ -1792,7 +1792,7 @@ impl Emitter {
         layout.pcs.push(pc);
         // Every possible displacement fits. Ordinary units need just the first
         // layout pass, without collecting and revisiting their branch instructions.
-        if pc <= i16::MAX as u32 || self.jumps.is_empty() {
+        if i16::try_from(pc).is_ok() || self.jumps.is_empty() {
             return;
         }
         loop {

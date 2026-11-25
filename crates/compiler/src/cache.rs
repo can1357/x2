@@ -194,9 +194,11 @@ pub fn decode_unverified(bytes: &[u8]) -> Result<CodeUnit, CacheError> {
         .to_unit(&strings)
 }
 
-/// Builds a verified, preindexed image for `include_bytes!`. The prefix is a regular cache
-/// blob; only executable-embedded data carries this private trailer of little-endian unit
-/// offsets and the byte offset of the trailer. Disk caches still take the strict reader.
+/// Builds a verified, preindexed image for `include_bytes!`.
+///
+/// The prefix is a regular cache blob; only executable-embedded data carries this private
+/// trailer of little-endian unit offsets and the byte offset of the trailer. Disk caches
+/// still take the strict reader.
 pub fn encode_embedded(unit: &CodeUnit) -> Result<Vec<u8>, CacheError> {
     let blob = Blob::new(encode(unit))?;
     blob.verify()?;
@@ -1295,7 +1297,7 @@ struct Context {
 pub fn checksum(bytes: &[u8]) -> u64 {
     const PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
     #[inline(always)]
-    fn mix(hash: u64, word: u64) -> u64 {
+    const fn mix(hash: u64, word: u64) -> u64 {
         (hash ^ word).wrapping_mul(PRIME).rotate_left(29)
     }
     let mut hash = FNV_BASIS ^ (bytes.len() as u64).wrapping_mul(PRIME);

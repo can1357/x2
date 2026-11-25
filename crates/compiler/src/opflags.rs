@@ -20,9 +20,11 @@ pub const YIELD_DELEGATED: u32 = 1;
 /// `YIELD` C: the driver of a JS async function or async generator awaits the operand A and
 /// delivers its outcome to B in a job.
 pub const YIELD_JS_AWAIT: u32 = 2;
-/// `YIELD` C: a `for await` step of a JS async function or async generator: the driver
-/// calls `next()` on the async iterator A (a JS async generator gets a request whose
-/// outcome goes straight to the driver), awaits the result and delivers it to B in a job.
+/// `YIELD` C: a `for await` step of a JS async function or async generator.
+///
+/// The driver calls `next()` on the async iterator A (a JS async generator gets a request
+/// whose outcome goes straight to the driver), awaits the result and delivers it to B in a
+/// job.
 pub const YIELD_JS_AWAIT_NEXT: u32 = 3;
 /// `YIELD` C: a `for await` step with a one-word jump to ordinary result unpacking after
 /// the YIELD. The driver can skip the jump and send a native iterator's raw item to B.
@@ -195,9 +197,10 @@ pub const SUPER_ZERO_ARGS: u32 = 0;
 /// `LOAD_SUPER_ATTR`/`LOAD_SUPER_METHOD` X: `super(C, obj)`, staged as `super`, `C`, `obj`.
 pub const SUPER_TWO_ARGS: u32 = 1;
 /// `LOAD_SUPER_ATTR`/`LOAD_SUPER_METHOD` X bit 1: JavaScript's `super.name` in a method of
-/// the class `R[B+1]` (`js_runtime::super_get`): `[[Get]]` from the home object's
-/// `[[Prototype]]` with the object as receiver, the value unbound; the method form passes
-/// the object to a callee that takes `this`.
+/// the class `R[B+1]` (`js_runtime::super_get`).
+///
+/// A `[[Get]]` from the home object's `[[Prototype]]` with the object as receiver, the value
+/// unbound; the method form passes the object to a callee that takes `this`.
 pub const SUPER_JS: u32 = 2;
 
 /// `IMPORT_NAME` C bits 0–1: an import the PEP 810 global mode (`-X lazy_imports`,

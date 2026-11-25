@@ -21,7 +21,7 @@ pub fn doc_constant(cx: &mut Compiler<'_>, value: ConstId) -> ConstIdx {
 
 /// `_PyCompile_CleanDoc`: expands tabs, strips the first line's leading spaces and the
 /// common leading spaces of the lines after it (lines of only spaces do not count).
-pub(crate) fn clean(text: PyStr<'_>) -> PyString {
+pub fn clean(text: PyStr<'_>) -> PyString {
     // ASCII tabs, spaces and newlines cannot occur inside a multibyte code point,
     // even for lone surrogates. Keep all other bytes in their original encoding.
     let expanded;
