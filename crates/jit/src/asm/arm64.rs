@@ -3122,6 +3122,7 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::NEWFUNC => ("new_function", 0),
         IrOp::NEWOBJ => ("alloc_object", ins.op2),
         IrOp::NEWBIGINT => ("alloc_bigint", 0),
+        IrOp::NEWCELL => ("alloc_cell", 0),
         op => return Err(AsmError::Unsupported(op)),
     };
     let info = *cx
@@ -3257,30 +3258,33 @@ fn allocation_immediates(
     ir: &IrBuf,
     ins: IrIns,
     count: u16,
-) -> Result<(u64, Option<u64>), AsmError> {
+) -> Result<(Option<u64>, Option<u64>), AsmError> {
     let count = u64::from(count);
     match ins.op() {
+        IrOp::NEWCELL => Ok((None, None)),
         IrOp::NEWCOMPACTDICT => {
             let template = ir.const_bits(ins.ref1()).ok_or(AsmError::BadIr("missing JS template"))?;
-            Ok((template, Some(count)))
+            Ok((Some(template), Some(count)))
         }
         IrOp::NEWOBJ | IrOp::NEWBIGINT => {
             let class = konst(ir, ins.ref1()).ok_or(AsmError::BadIr("missing allocation class"))?;
-            Ok((class, (ins.op() == IrOp::NEWOBJ).then_some(count)))
+            Ok((Some(class), (ins.op() == IrOp::NEWOBJ).then_some(count)))
         }
-        _ => Ok((count, None)),
+        _ => Ok((Some(count), None)),
     }
 }
 
 fn emit_allocation_immediates(
     be: &mut Arm64<'_>,
-    (first, second): (u64, Option<u64>),
+    (first, second): (Option<u64>, Option<u64>),
 ) -> Result<(), AsmError> {
     let args = target::ARG_GPRS;
     if let Some(second) = second {
         be.imm(gpr(args[2]), second)?;
     }
-    be.imm(gpr(args[1]), first)?;
+    if let Some(first) = first {
+        be.imm(gpr(args[1]), first)?;
+    }
     be.emit(enc::mov(Width::X, gpr(args[0]), TH))
 }
 
@@ -3386,7 +3390,7 @@ struct ColdAlloc {
     clear_slots: Vec<u8>,
     pc: u64,
     helper: usize,
-    args: (u64, Option<u64>),
+    args: (Option<u64>, Option<u64>),
     branch: usize,
     init: u64,
     join: u64,

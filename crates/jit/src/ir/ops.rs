@@ -228,6 +228,9 @@ macro_rules! for_each_irop {
             94 CLZ [Pure, Ref, Lit],
             /// Trailing zero bits in the low op2 bits (32 or 64) of an `i64`; zero yields op2.
             95 CTZ [Pure, Ref, Lit],
+            /// A fresh empty closure cell of the builtin class op1. `cell.contents` stores
+            /// initialize and update it; a failed allocation retries its original bytecode.
+            96 NEWCELL [Alloc, Ref, No, M, SINK, GC],
         }
     };
 }

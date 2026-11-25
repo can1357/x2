@@ -1828,6 +1828,14 @@ impl Recorder {
         self.run = None;
     }
 
+    /// A frame local is still represented by a trace-created cell. An opaque helper
+    /// must not expose the physical frame before that binding has been written back.
+    pub(crate) fn has_recorded_cell(&self) -> bool {
+        self.ir.chain(IrOp::NEWCELL).0 != 0 && self.slots.iter().any(|&slot| {
+            !slot.is_const() && self.ir.op(slot) == IrOp::NEWCELL
+        })
+    }
+
     /// How many slots of the slot map hold `r`.
     pub fn slots_holding(&self, r: IrRef) -> usize {
         self.slots.iter().filter(|&&slot| slot == r).count()

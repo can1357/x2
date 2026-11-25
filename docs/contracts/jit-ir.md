@@ -335,6 +335,7 @@ set), **M** guard bit mandatory.
 | 93 | `PROF` | lit | — | S | nil | with `POLL_CPU_PROFILE` pending (`--cpu-prof`), samples the frames of site op1 (`IrBuf::sample_sites`: the inlined frames, then the loop frame's word) and goes on in the trace. Recorded only while the sampler runs, at a frame change (`cpu_profile::frame_change`: an inlined `ENTER` charges its caller; a return, `YIELD` and `ITER_NEXT_GEN` the running frame). The backends test the bit and call `trace::sample`, saving the call-clobbered registers live there; a loop with one keeps its invariants out of them, as for `OBAR`/`ABAR`. |
 | 94 | `CLZ` | ref | lit | N | i64 | count leading zero bits in the low op2 bits of an `i64` (op2 = 32 or 64); all zero yields op2 |
 | 95 | `CTZ` | ref | lit | N | i64 | count trailing zero bits over the same width, including the same result for zero |
+| 96 | `NEWCELL` | ref | — | A M | obj | Empty closure cell of the builtin class op1 (`KOBJ`); `FSTORE cell.contents` initializes a captured parameter. |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
@@ -385,7 +386,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | prefix | `WIDE` | recorded as its core instruction (P13); loops whose header is wide are not compiled |
 | moves/constants | `NOP MOVE CLEAR LOAD_CONST LOAD_SMALLINT LOAD_NONE LOAD_BOOL LOAD_COMMON_CONST COPY_RANGE` | slot renames and constants, no code (P13) |
 | checked locals | `LOAD_LOCAL DELETE_LOCAL` | `NE slot, KVAL(UNBOUND)` guard; delete = rename to `KVAL(UNBOUND)` (P13) |
-| cells | `LOAD_CELL STORE_CELL DELETE_CELL CELL_REF MAKE_CELL` | `FLOAD/FSTORE cell.contents` (+`OBAR`, `NE UNBOUND`); `new_cell` under an allocation-observer guard. Lazy raw slots stay unboxed until captured; guards distinguish an actual cell from an ordinary object. A delete or unsupported lazy transition uses G. |
+| cells | `LOAD_CELL STORE_CELL DELETE_CELL CELL_REF MAKE_CELL` | `FLOAD/FSTORE cell.contents` (+`OBAR`, `NE UNBOUND`); `NEWCELL` under an allocation-observer guard. Lazy raw slots stay unboxed until captured; guards distinguish an actual cell from an ordinary object. A delete or unsupported lazy transition uses G. |
 | functions | `MAKE_FUNCTION` | `NEWFUNC` for up to two inputs; a larger capture-only window builds the live closure tuple and passes it to `capture_function`. Other windows use G. |
 | globals/names | `LOAD_GLOBAL` / `LOAD_GLOBAL_CACHED` | P14: `FLOAD dict.keys_version` == K32 guards (globals, builtins), `XLOAD KPTR(slot) VALUE`; P13: G |
 | | `STORE_GLOBAL DELETE_GLOBAL LOAD_NAME STORE_NAME DELETE_NAME LOAD_LOCALS LOAD_FROM_DICT_OR_GLOBALS LOAD_FROM_DICT_OR_DEREF` | G (code without `OPTIMIZED` is not compiled in Phase 13) |
@@ -793,6 +794,16 @@ sunk `enumerate`, sinks with them. A `NEWITER`'s sinkable stores are `FSTORE seq
 `FSTORE seqit.sequence`; `opt::mem` forwards a fresh iterator's sequence and index (0). A range
 iterator's (kind 2) are `FSTORE rangeit.current` and `FSTORE rangeit.remaining`; `opt::mem`
 forwards its step (1, never stored).
+
+A private `NEWCELL` and its `cell.contents` stores can sink. A guard exit makes one
+empty cell per allocation, then restores the stores before resuming, so aliases share
+a binding and different calls do not. A real closure, a generic step that publishes the
+cell, or a link that carries the cell needs its identity on trace: the cell stays real
+and uses the normal fixed-size grant, with a collecting refill that retries the bytecode
+on failure. An opaque reentrant or traceback-producing helper that publishes only the
+pc/base cannot expose an unpublished cell: recording declines that path. `CALLG`, by
+contrast, writes the bindings back before stepping. This changes no frame-slot or
+bytecode representation.
 
 A class call's instance (`record::calls::class_call`) sinks when its inlined `__init__` and
 the rest of the trace only store into it and read it back: the recorder notes the
@@ -1463,7 +1474,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 46 `ITEM_SLICE` | `item_slice` | `(th, seq, slice)` | val | ALLOC RAISE | `seq[slice]` as `slice_get` on the slice's parts |
 | 47 `NATIVE_METHOD` | `native_method` | `(th, callee, nargs i64, receiver, a0, a1)` | val | ALLOC RAISE LOAD STORE | a whitelisted method of an exact str/list/dict (`calls::NATIVE_METHODS`: `str.join`/`split`/`strip`/…, `list.extend`/`pop`/`insert`/…, `dict.items`/`keys`/`values`/…) with kind-guarded arguments that keep it free of Python |
 | 48 `MAKE_FUNCTION` | `make_function` | `(th, code, spec i64, parent, w0, w1)` | val | ALLOC RAISE | `MAKE_FUNCTION` with its ≤ 2 window values (defaults, closure cells…) by value, in the parent function's globals/builtins |
-| 140 `NEW_CELL` | `new_cell` | `(th, contents)` | val | ALLOC | new closure cell, or `MISSING` on allocation failure for interpreter replay |
+| 140 `ALLOC_CELL` | `alloc_cell` | `(th)` | val | ALLOC | Unsunk `NEWCELL` refill: empty closure cell, or `MISSING` on allocation failure for interpreter replay. |
 | 141 `CAPTURE_FUNCTION` | `capture_function` | `(th, code, parent, cells)` | val | ALLOC | closure-only construction from an existing tuple of captured cells; `MISSING` on allocation failure |
 | 49 `GLOBAL_LOOKUP` | `global_lookup` | `(globals, builtins, name)` | val | LOAD | an uncached `LOAD_GLOBAL`: the value in the exact globals dict, else builtins; `UNBOUND` when missing, lazy or not a dict (the interpreter decides) |
 | 50 `SET_REMOVE` | `set_remove` | `(th, set, key, missing_ok i64)` | val | STORE | `set.remove`/`set.discard` with one probe (`objects::set::remove_fast`) when it runs no Python; `UNBOUND` (nothing changed) when it would, or `remove`'s key is absent; never allocates or raises |

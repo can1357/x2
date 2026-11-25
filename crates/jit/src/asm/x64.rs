@@ -3168,6 +3168,7 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::NEWFUNC => "new_function",
         IrOp::NEWOBJ => "alloc_object",
         IrOp::NEWBIGINT => "alloc_bigint",
+        IrOp::NEWCELL => "alloc_cell",
         op => return Err(AsmError::Unsupported(op)),
     };
     let info = *cx
@@ -3219,6 +3220,8 @@ fn allocate(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     if ins.op() == IrOp::NEWCOMPACTDICT {
         let template = cx.ir.const_bits(ins.ref1()).ok_or(AsmError::BadIr("missing JS template"))?;
         cx.be.e.load_imm(Gpr::RSI, template, true);
+        cx.be.e.mov_rr(Width::W64, Gpr::RDI, TH);
+    } else if ins.op() == IrOp::NEWCELL {
         cx.be.e.mov_rr(Width::W64, Gpr::RDI, TH);
     } else if matches!(ins.op(), IrOp::NEWITER | IrOp::NEWSTR) {
         // `new_iter`/`str_copy(th, source)`: the source boxed, TH from its register.

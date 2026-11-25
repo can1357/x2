@@ -649,8 +649,8 @@ pub const STR_SPLIT_JOIN: CallId = CallId(138);
 /// The UTF-8 encoded length of an exact str, or -1 when it holds a surrogate (or is not an
 /// exact str). Reads only the immutable string.
 pub const STR_UTF8_LEN: CallId = CallId(139);
-/// A new closure cell holding the argument, or `MISSING` on allocation failure.
-pub const NEW_CELL: CallId = CallId(140);
+/// A fresh empty closure cell, or `MISSING` to retry the bytecode on failure.
+pub const ALLOC_CELL: CallId = CallId(140);
 /// Creates a function with the supplied closure tuple in its parent's environment.
 pub const CAPTURE_FUNCTION: CallId = CallId(141);
 /// A guarded native definition's checked trace body, with a known receiver and positional
@@ -1928,7 +1928,7 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             IrType::I64,
             Effects::PURE,
         ),
-        entry("new_cell", new_cell as *const () as usize, &[TH, VL], IrType::VAL, Effects::ALLOC),
+        entry("alloc_cell", alloc_cell as *const () as usize, &[TH], IrType::VAL, Effects::ALLOC),
         entry("capture_function", capture_function as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
         entry(
             "trace_native_direct",
@@ -2008,6 +2008,13 @@ pub fn ir_ok<T>(result: Result<T, IrError>) -> RecResult<T> {
 pub fn call(rec: &mut Recorder, id: CallId, args: &[IrRef]) -> RecResult<IrRef> {
     let info = info(id);
     debug_assert_eq!(args.len(), info.ir_args(), "{} argument count", info.name);
+    // Unlike CALLG, a native helper publishes the pc/base but not the dirty slots.
+    // A callback or a traceback could expose a frame whose cell still lives in SSA.
+    if (info.effects.contains(Effects::PYTHON) || matches!(id, RAISE_CAUGHT | RAISE_THROUGH))
+        && rec.has_recorded_cell()
+    {
+        return Err(Abort("frame-exposing helper with an unpublished cell"));
+    }
     if info.effects.publishes() {
         rec.snap()?;
     }
@@ -3622,11 +3629,11 @@ pub(crate) unsafe fn make_function_at_exit(
 }
 
 /// # Safety
-/// `th` is the published trace thread and `contents` is live.
-unsafe extern "C" fn new_cell(th: *mut Thread, contents: Value) -> u64 {
+/// `th` is the published trace thread.
+unsafe extern "C" fn alloc_cell(th: *mut Thread) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { runtime(th) };
-    let result = vm::cell::new(rt, contents).map(|cell| cell.value(rt));
+    let result = vm::cell::new(rt, Value::UNBOUND).map(|cell| cell.value(rt));
     allocated(rt, result)
 }
 
@@ -4854,7 +4861,7 @@ mod tests {
             (STR_EQ_SLICE, "str_eq_slice"),
             (STR_SPLIT_JOIN, "str_split_join"),
             (STR_UTF8_LEN, "str_utf8_len"),
-            (NEW_CELL, "new_cell"),
+            (ALLOC_CELL, "alloc_cell"),
             (CAPTURE_FUNCTION, "capture_function"),
             (TRACE_NATIVE_DIRECT, "trace_native_direct"),
             (JS_BIGINT_MULMOD, "js_bigint_mulmod"),

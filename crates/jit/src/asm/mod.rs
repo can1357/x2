@@ -660,6 +660,21 @@ pub(crate) fn inline_alloc_plan(
             );
             (abi::ObjKind::Dict, alloc.dict_type, plan.bytes, u32::try_from(plan.capacity).ok()?)
         }
+        IrOp::NEWCELL if ir.op(ins.ref1()) == IrOp::KOBJ => {
+            use crate::ir::Field;
+            // A KEEP initializer normally follows immediately. Skip the empty word
+            // only when that store executes before any guard, escape or GC point.
+            let initialized = r.0.checked_add(2).and_then(|at| ir.get(IrRef(at))).is_some_and(|store| {
+                let field = ir.ins(IrRef(r.0 + 1));
+                field.op() == IrOp::FREF && field.ref1() == r && field.op2 == Field::CellContents as u16
+                    && store.op() == IrOp::FSTORE && store.op1 == r.0 + 1
+                    && !(ir.sink_tags && matches!(store.r(), RID_SINK | RID_SUNK))
+            });
+            if !initialized {
+                payload[0] = PayloadRun::words(Field::CellContents.offset() as usize, 1, Value::UNBOUND.to_bits());
+            }
+            (abi::ObjKind::Cell, ir.payload(ins.ref1()), size_of::<vm::cell::ClosureCell>(), 0)
+        }
         // A heap integer holding 0 inline (`aux` 0), as `int::Output::word` makes it; the
         // payload stores follow.
         IrOp::NEWBIGINT if ir.op(ins.ref1()) == IrOp::KOBJ => {

@@ -90,7 +90,7 @@ pub struct SunkObject {
     pub op: IrOp,
     /// The allocation's IR type (`tuple`, `list`, `obj`).
     pub ty: IrType,
-    /// `NEWOBJ`, `NEWBIGINT`: the type constant (`KOBJ`); `NEWITER`: the sequence (which may itself be a
+    /// `NEWOBJ`, `NEWBIGINT`, `NEWCELL`: the type constant (`KOBJ`); `NEWITER`: the sequence (which may itself be a
     /// sunk allocation); `NEWSTR`: its constant contents; `NEWFUNC`: its argument chain (the
     /// code constant, spec, parent and window, [`format_args`]); otherwise ref 0.
     pub class: IrRef,
@@ -155,6 +155,7 @@ pub fn store_target(buf: &IrBuf, store: IrIns) -> Option<(IrRef, SunkTarget)> {
             buf.op(address.ref1()) == IrOp::FLOAD && (0..i64::from(alloc.op1)).contains(&k)
         }
         (IrOp::NEWOBJ, SunkTarget::Inline(_) | SunkTarget::Field(_)) => true,
+        (IrOp::NEWCELL, SunkTarget::Field(Field::CellContents)) => true,
         (IrOp::NEWBIGINT, SunkTarget::Field(field)) => {
             matches!(field, Field::IntLow | Field::IntHigh | Field::HdrAux)
         }
@@ -180,7 +181,7 @@ pub fn sunk_object(buf: &IrBuf, alloc: IrRef, limit: IrRef) -> Option<SunkObject
     }
     let (class, count) = match op {
         IrOp::NEWOBJ | IrOp::NEWITER | IrOp::NEWSTR | IrOp::NEWCOMPACTDICT => (ins.ref1(), ins.op2),
-        IrOp::NEWBIGINT => (ins.ref1(), 0),
+        IrOp::NEWBIGINT | IrOp::NEWCELL => (ins.ref1(), 0),
         IrOp::NEWDICT => (IrRef::NONE_OPERAND, ins.op2),
         IrOp::VSTR => (IrRef::NONE_OPERAND, 0),
         IrOp::NEWMETHOD | IrOp::NEWFUNC => (ins.ref1(), 0),

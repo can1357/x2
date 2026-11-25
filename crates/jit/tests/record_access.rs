@@ -200,6 +200,40 @@ def cells(n):
         i = i + 1
     return t + bump()
 
+def change_caller_cell():
+    import sys
+    local = sys._getframe(1).f_locals
+    local['x'] = (local['x'][0] + 1,)
+
+def maybe_share_cell(x, save):
+    x = (x + 1,)
+    if save:
+        def get():
+            return x
+        def put(value):
+            nonlocal x
+            x = value
+        change_caller_cell()
+        return get, put
+    return x[0]
+
+def guarded_cells(n):
+    import gc
+    pairs = []
+    total = 0
+    for i in range(n):
+        value = maybe_share_cell(i, i >= n - 2)
+        if i < n - 2:
+            total += value
+        else:
+            pairs.append(value)
+    (get, put), (other, _) = pairs
+    if get.__closure__[0] is not put.__closure__[0] or get.__closure__[0] is other.__closure__[0]:
+        return -1
+    gc.collect()
+    put((get()[0] + 10,))
+    return total + get()[0] + other()[0]
+
 def iterate_list(n):
     xs = list(range(n))
     t = 0
@@ -2347,6 +2381,42 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
         &traces,
         &["NEWTUPLE", "seqit.index", "hdr.aux"],
     );
+}
+
+#[test]
+fn guard_exit_restores_one_cell_per_binding() {
+    use abi::{GcHeader, ObjKind};
+    use std::{cell::Cell, ptr::NonNull};
+
+    let expected = int(64 * 65 / 2 + 2 + 10); // two frame writes, one closure write
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.call("guarded_cells", 64), expected);
+    assert!(fixture.recorder().take_finished().iter().any(|trace| {
+        trace.ir.inst_refs().any(|r| trace.ir.op(r) == jit::ir::IrOp::NEWCELL
+            && jit::ir::sunk::is_sunk(&trace.ir, r))
+    }), "the no-capture loop should sink the argument cell");
+    drop(fixture);
+
+    let mut compiled = Fixture::start(true);
+    assert_eq!(compiled.call("guarded_cells", 64), expected);
+    // SAFETY: the fixture owns the running interpreter and engine.
+    let engine = unsafe { Engine::of(compiled.interpreter.main_context_mut()) }.expect("installed JIT");
+    assert!(engine.stats().installed > 0, "warm-up installed a trace");
+    // Warm native code must also stop eliding cells when an observer is installed.
+    thread_local! { static CELLS: Cell<usize> = const { Cell::new(0) }; }
+    fn allocated(header: NonNull<GcHeader>, _: usize) {
+        // SAFETY: the observer receives an object whose header is initialized.
+        if unsafe { header.as_ref() }.kind() == ObjKind::Cell {
+            CELLS.set(CELLS.get() + 1);
+        }
+    }
+    CELLS.set(0);
+    compiled.interpreter.main_context_mut().rt.heap_mut()
+        .set_alloc_observer(Some(gc::AllocObserver { allocated, freed: |_| {} }));
+    let result = compiled.call("guarded_cells", 64);
+    compiled.interpreter.main_context_mut().rt.heap_mut().set_alloc_observer(None);
+    assert_eq!(result, expected);
+    assert_eq!(CELLS.get(), 64);
 }
 
 #[test]

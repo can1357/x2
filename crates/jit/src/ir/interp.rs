@@ -66,8 +66,8 @@ pub trait Env {
     /// Allocates the shell for `op`, or returns zero on failure. `count` gives the number
     /// of tuple/list items or instance slots, or the iterator kind. `type_addr` identifies
     /// the instance class, string template, or prepared JS literal template (the environment
-    /// allocates its compact dict with `count` inline None values). The interpreter initializes the fields of
-    /// iterators and bound methods, including their references to other allocations.
+    /// allocates its compact dict with `count` inline None values), or the builtin cell
+    /// class. The interpreter initializes iterator, cell and bound-method fields.
     fn alloc(&mut self, op: IrOp, type_addr: u64, count: u16) -> u64;
     /// Calls helper `id` with the IR arguments (raw register contents) and returns its result.
     fn call(&mut self, id: CallId, args: &[u64]) -> u64;
@@ -517,6 +517,8 @@ impl Machine<'_> {
         };
         let addr = if object.op == IrOp::NEWMETHOD {
             self.bound_method(alloc, abi::Value::NONE.to_bits())?
+        } else if object.op == IrOp::NEWCELL {
+            self.empty_cell(class)
         } else {
             self.env.alloc(object.op, class, object.count)
         };
@@ -574,6 +576,19 @@ impl Machine<'_> {
         }
         self.env.barrier(addr);
         Ok(bits)
+    }
+
+    /// The same empty shell for a kept allocation and for an exit before store replay.
+    fn empty_cell(&mut self, class: u64) -> u64 {
+        let addr = self.env.alloc(IrOp::NEWCELL, class, 0);
+        if addr != 0 {
+            self.env.store(
+                addr + u64::from(Field::CellContents.offset()),
+                Width::W64,
+                abi::Value::UNBOUND.to_bits(),
+            );
+        }
+        addr
     }
 
     /// A bound-method shell; a sunk receiver is filled in after its shell is registered.
@@ -859,6 +874,13 @@ impl Machine<'_> {
                     (0, ins.op1)
                 };
                 match self.env.alloc(op, type_addr, count) {
+                    0 => return Ok(Step::Fail),
+                    addr => addr,
+                }
+            }
+            IrOp::NEWCELL => {
+                let class = self.val(ins.ref1())?;
+                match self.empty_cell(class) {
                     0 => return Ok(Step::Fail),
                     addr => addr,
                 }

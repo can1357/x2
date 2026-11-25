@@ -1229,12 +1229,18 @@ pub fn forward_load(
             let k = buf.ki64(i64::from(count))?;
             adapt(buf, ins, value_memory, k)
         }
+        Loc::Field { obj, field: Field::CellContents }
+            if obj == floor && buf.op(obj) == IrOp::NEWCELL =>
+        {
+            let empty = buf.kval(abi::Value::UNBOUND.to_bits())?;
+            adapt(buf, ins, value_memory, empty)
+        }
         // A fresh instance's type is its class (`alloc_object`'s header).
         Loc::Field {
             obj,
             field: Field::HdrType,
         } if obj == floor
-            && matches!(buf.op(obj), IrOp::NEWOBJ | IrOp::NEWBIGINT)
+            && matches!(buf.op(obj), IrOp::NEWOBJ | IrOp::NEWBIGINT | IrOp::NEWCELL)
             && buf.op(buf.ins(obj).ref1()) == IrOp::KOBJ =>
         {
             let class = buf.payload(buf.ins(obj).ref1());

@@ -913,10 +913,10 @@ impl Checker<'_> {
                 ensure(t == IrType::LIST, || "NEWLIST is list".to_owned())?;
                 self.check_alloc_snapshot(r)
             }
-            IrOp::NEWOBJ => {
+            IrOp::NEWOBJ | IrOp::NEWCELL => {
                 ensure(
                     t == IrType::OBJ && self.buf.op(ins.ref1()) == IrOp::KOBJ,
-                    || "NEWOBJ is obj of a KOBJ type".to_owned(),
+                    || format!("{op:?} needs an obj result and a KOBJ class"),
                 )?;
                 self.check_alloc_snapshot(r)
             }

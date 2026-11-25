@@ -4002,8 +4002,16 @@ fn lazy_binding(rec: &mut Recorder, slot: usize) -> RecResult<(IrRef, bool)> {
 
 fn new_cell(rec: &mut Recorder, contents: IrRef) -> RecResult<IrRef> {
     helpers::guard_unobserved_allocs(rec)?;
-    let value = helpers::call(rec, helpers::NEW_CELL, &[contents])?;
-    rec.emit(IrOp::UNBOX, IrType::OBJ.guarded(), value.0, 0)
+    let rt = runtime(rec);
+    let class = rt.ty(BuiltinType::Cell).value(rt);
+    let class = rec.kobj(class)?;
+    let cell = rec.emit(IrOp::NEWCELL, IrType::OBJ.guarded(), class.0, 0)?;
+    if rec.ir().const_bits(contents) != Some(Value::UNBOUND.to_bits()) {
+        let field = rec.emit(IrOp::FREF, IrType::PTR, cell.0, Field::CellContents as u16)?;
+        // No GC point between a fresh allocation and its first store.
+        rec.emit(IrOp::FSTORE, IrType::NIL, field.0, contents.0)?;
+    }
+    Ok(cell)
 }
 
 /// Ordinary cells are allocated now; iteration-local lazy cells stay raw until captured.

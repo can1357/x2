@@ -360,6 +360,8 @@ pub enum SunkKind {
     CompactDict(Value),
     /// `NEWSTR`: a distinct exact str with the contents of this trace-rooted constant.
     String(Value),
+    /// `NEWCELL`: an empty closure cell; stores restore its contents.
+    Cell,
     /// `NEWLIST n`: an exact list of length `n`.
     List(u16),
     /// `NEWOBJ`: an instance of `class` (a `KOBJ` type, rooted by the trace) with `slots`

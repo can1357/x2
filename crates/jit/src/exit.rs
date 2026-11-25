@@ -783,6 +783,7 @@ unsafe fn materialise(
                 None => Err(rt.raise(Exc::SystemError, "x2: invalid sunk string template")),
             },
             SunkKind::Dict => objects::dict::new(rt),
+            SunkKind::Cell => vm::cell::new(rt, Value::UNBOUND).map(|cell| cell.value(rt)),
             SunkKind::CompactDict(template) => match Gc::<objects::dict::FrozenDict>::downcast(template) {
                 Some(template) => objects::dict::blank_literal(rt, template),
                 None => Err(rt.raise(Exc::SystemError, "invalid compact dict template")),
