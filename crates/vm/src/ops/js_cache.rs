@@ -2042,8 +2042,22 @@ mod tests {
 pub fn instance_hint(site: &AttrCache) -> Option<LoadPlan> {
     match *active_attr_cache(site)?.plans() {
         [Plan::Inline { version, index, .. }] => Some(LoadPlan::InlineValue { type_version: version, index }),
-        [Plan::Method { version, function, shadow, .. }] if function.is_func() =>
+        // Any callable the type pins, a native method descriptor of `Map.prototype.get`
+        // included: a hit stages it with the receiver, as `method_value` does.
+        [Plan::Method { version, function, shadow, .. }] =>
             Some(LoadPlan::Method { type_version: version, function, shadow }),
+        _ => None,
+    }
+}
+
+/// Whether a warmed `.length` load's first way is an array's (`true`) or a string's.
+///
+/// For the baseline tier's inline length, which guards the receiver's tag and declines a
+/// string whose UTF-16 length differs from its code-point count.
+pub fn length_hint(site: &AttrCache) -> Option<bool> {
+    match *active_attr_cache(site)?.plans().first()? {
+        Plan::ArrayLength => Some(true),
+        Plan::StringLength => Some(false),
         _ => None,
     }
 }

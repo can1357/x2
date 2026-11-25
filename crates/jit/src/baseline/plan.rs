@@ -98,6 +98,8 @@ pub(super) const STR_HASH: i64 = Str::HASH_OFFSET as i64;
 pub(super) const STR_LENGTH: i64 = Str::LENGTH_OFFSET as i64;
 pub(super) const STR_STATE: i64 = Str::STATE_OFFSET as i64;
 pub(super) const STR_DATA: i64 = Str::DATA_OFFSET as i64;
+/// A string's UTF-16 layout word: zero when its UTF-16 length is its code-point count.
+pub(super) const STR_UTF16_BACK: i64 = Str::UTF16_BACK_OFFSET as i64;
 /// The runtime's shared one-character strings, relative to the interpreter.
 pub(super) const INTERP_LATIN1: i64 = objects::runtime::RtShared::LATIN1_OFFSET as i64;
 pub(super) const INTERP_JS_NEW: i64 =
@@ -453,18 +455,22 @@ impl JsArith {
 /// Only the sampled fast way is emitted at a warmed site. Other ways and untrained
 /// sites use the cache stub; no guest-visible action is performed by a failed guard.
 /// `Prototype` is a native method of `Array.prototype` or `String.prototype` that a method
-/// load's site mirrors (`vm::jit_api::js_cache::prototype_method_hint`).
+/// load's site mirrors (`vm::jit_api::js_cache::prototype_method_hint`). `Length` is an
+/// exact Array's (`true`) or a BMP string's (`false`) `.length` (`length_hint`).
 #[derive(Clone, Copy)]
-pub(super) enum InlineJs { Shape(u16, u32), Dense, Table, Prototype(PrototypeMethod) }
+pub(super) enum InlineJs { Shape(u16, u32), Dense, Table, Prototype(PrototypeMethod), Length(bool) }
 
 impl InlineJs {
     pub(super) fn of(input: &Input<'_>, pc: usize, ins: Ins, op: Op) -> Option<Self> {
-        use vm::jit_api::js_cache::{dense_array_hint, prototype_method_hint, string_slot_hint};
+        use vm::jit_api::js_cache::{dense_array_hint, length_hint, prototype_method_hint, string_slot_hint};
         match op {
             Op::JS_GET_PROP | Op::JS_SET_PROP | Op::JS_LOAD_METHOD => {
                 let site = input.code.attr_sites().get(ins.c())?;
                 if op == Op::JS_LOAD_METHOD && let Some(method) = prototype_method_hint(site) {
                     return Some(Self::Prototype(method));
+                }
+                if op == Op::JS_GET_PROP && let Some(array) = length_hint(site) {
+                    return Some(Self::Length(array));
                 }
                 // A method site's guard is a dict's only without a holder slot.
                 if (op == Op::JS_GET_PROP || (op == Op::JS_LOAD_METHOD && site.type_addr == 0))

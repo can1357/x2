@@ -2435,12 +2435,31 @@ impl Compiler<'_, '_> {
             return false;
         }
         let slow = self.slow(pc, len);
-        self.asm.imm(X1, plan.site as u64);
+        let hint = InlineJs::of(self.input, pc, ins, op);
+        // Only the shared-table probe reads the site on a hit; the others load it on a miss.
+        let site_first = hint.is_none_or(|hint| matches!(hint, InlineJs::Table));
+        if site_first { self.asm.imm(X1, plan.site as u64); }
         let mut section = None;
-        if let Some(hint) = InlineJs::of(self.input, pc, ins, op) {
+        if let Some(hint) = hint {
             let (miss, hit) = (self.asm.label(), self.asm.label());
             match hint {
                 InlineJs::Dense => self.asm.js_array_slot(op == Op::JS_SET_ELEM, miss),
+                InlineJs::Length(array) => {
+                    self.asm.tag(X6, X2);
+                    self.asm.cmp_tag(X6, if array { LIST_HI } else { STR_HI });
+                    self.asm.b_cond(Cond::Ne, miss);
+                    self.asm.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
+                    if array {
+                        self.asm.ldr(X0, X5, LIST_LEN);
+                    } else {
+                        // A string with an astral code point counts it twice.
+                        self.asm.mem(IntMem::LdrW, X6, X5, STR_UTF16_BACK);
+                        self.asm.cbz(true, W, X6, miss);
+                        self.asm.ldr(X0, X5, STR_LENGTH);
+                    }
+                    // A length is far below 2**46: the immediate int's tag on top.
+                    self.asm.box_native_int(X0);
+                }
                 InlineJs::Shape(shape, index) => {
                     self.asm.tag(X6, X2);
                     self.asm.cmp_tag(X6, DICT_HI);
@@ -2448,8 +2467,12 @@ impl Compiler<'_, '_> {
                     self.asm.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
                     self.asm.mem(IntMem::Ldrh, X6, X5, DICT_SHAPE);
                     self.asm.put(a::logical_imm(Logic::And, W, X6, X6, u64::from(STRING_SHAPE_MASK)));
-                    self.asm.imm(X16, u64::from(shape));
-                    self.asm.put(a::cmp(W, X6, X16, Shift::Lsl, 0));
+                    if shape < 4096 {
+                        self.asm.put(a::cmp_imm(W, X6, u32::from(shape), false));
+                    } else {
+                        self.asm.imm(X16, u64::from(shape));
+                        self.asm.put(a::cmp(W, X6, X16, Shift::Lsl, 0));
+                    }
                     self.asm.b_cond(Cond::Ne, miss);
                     let at = DICT_VALUES + i64::from(index) * 8;
                     if op == Op::JS_SET_PROP {
@@ -2525,9 +2548,10 @@ impl Compiler<'_, '_> {
             }
             self.asm.bind(hit);
             if let Some(dest) = plan.dest { self.asm.str(X0, BASE, dest as i64 * 8); }
-            self.asm.b(Target::Label(self.pcs[pc + len]));
+            // The hit falls through to the next instruction, compiled right after.
             section = Some(core::mem::replace(&mut self.asm.section, Section::Cold));
             self.asm.bind(miss);
+            if !site_first { self.asm.imm(X1, plan.site as u64); }
         }
         if let Some(slot) = js::Slot::of(op) {
             self.asm.branch(a::bl(0), Target::Far(Far::JsSlot(slot)));

@@ -603,6 +603,15 @@ impl Asm {
         self.shift(Shift::Shr, rd, 47);
     }
 
+    /// `rd` = the payload of `rs` when its tag is `hi`; else branches to `miss`. Subtracting
+    /// the tag leaves a payload below `2**47` only for that tag.
+    fn exact_payload(&mut self, rd: Gpr, rs: Gpr, hi: u64, miss: Label) {
+        self.mov(rd, rs);
+        self.pooled(hi << 47, |e, mem| e.alu_rm(Alu::Sub, X, rd, mem));
+        self.pooled(1 << 47, |e, mem| e.alu_rm(Alu::Cmp, X, rd, mem));
+        self.jcc(Cond::Ae, miss);
+    }
+
     /// `rd = rs & PAYLOAD_MASK`.
     fn payload(&mut self, rd: Gpr, rs: Gpr) {
         self.mov(rd, rs);
@@ -2358,17 +2367,30 @@ impl Compiler<'_, '_> {
             return false;
         }
         let slow = self.slow(pc, len);
-        self.asm.imm(RSI, plan.site as u64);
+        let hint = InlineJs::of(self.input, pc, ins, op);
+        // Only the shared-table probe reads the site on a hit; the others load it on a miss.
+        let site_first = hint.is_none_or(|hint| matches!(hint, InlineJs::Table));
+        if site_first { self.asm.imm(RSI, plan.site as u64); }
         let mut section = None;
-        if let Some(hint) = InlineJs::of(self.input, pc, ins, op) {
+        if let Some(hint) = hint {
             let (miss, hit) = (self.asm.label(), self.asm.label());
             match hint {
                 InlineJs::Dense => self.asm.js_array_slot(op == Op::JS_SET_ELEM, miss),
+                InlineJs::Length(array) => {
+                    self.asm.exact_payload(R9, RDX, if array { LIST_HI } else { STR_HI }, miss);
+                    if array {
+                        self.asm.ld(RAX, R9, LIST_LEN);
+                    } else {
+                        // A string with an astral code point counts it twice.
+                        self.asm.cmpm32(R9, STR_UTF16_BACK, 0);
+                        self.asm.jcc(Cond::Ne, miss);
+                        self.asm.ld(RAX, R9, STR_LENGTH);
+                    }
+                    // A length is far below 2**46: the immediate int's tag on top.
+                    self.asm.int_tag(RAX);
+                }
                 InlineJs::Shape(shape, index) => {
-                    self.asm.tag(RAX, RDX);
-                    self.asm.cmpi(RAX, DICT_HI);
-                    self.asm.jcc(Cond::Ne, miss);
-                    self.asm.payload(R9, RDX);
+                    self.asm.exact_payload(R9, RDX, DICT_HI, miss);
                     self.asm.ldh(RAX, R9, DICT_SHAPE);
                     self.asm.alui(Alu::And, RAX, STRING_SHAPE_MASK as i32);
                     self.asm.cmpi32(RAX, u32::from(shape));
@@ -2450,9 +2472,10 @@ impl Compiler<'_, '_> {
             }
             self.asm.bind(hit);
             if let Some(dest) = plan.dest { self.asm.st(RAX, BASE, dest as i64 * 8); }
-            self.asm.jmp(self.pcs[pc + len]);
+            // The hit falls through to the next instruction, compiled right after.
             section = Some(core::mem::replace(&mut self.asm.section, Section::Cold));
             self.asm.bind(miss);
+            if !site_first { self.asm.imm(RSI, plan.site as u64); }
         }
         self.asm.mov(RDI, TH);
         if let Some(slot) = js::Slot::of(op) {

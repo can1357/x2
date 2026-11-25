@@ -241,8 +241,14 @@ handlers and re-writes it at the next training attempt. `form` and `poly` stay z
 sites, and `type_addr` except for a method holder's slot: the trace recorder's Python
 site-plan path (`form == LOAD_ATTR_DICT` and friends) must not see these mirrors. The
 baseline tier takes instance plans from `js_cache::instance_hint` (the PIC), not from these
-fields. For a method load it compiles a mirrored `Array.prototype`/`String.prototype`
-holder as constants (`js_cache::prototype_method_hint`: the receiver kind, the prototype's
+fields: an inline value, or a method of any callable kind the type version pins (a native
+`Map.prototype.get` too), staged with the receiver after the shadow field (the native
+expando slot of a `Map`/`Set`) reads unset. A `.length` load whose first way is
+`Plan::ArrayLength`/`Plan::StringLength` (`js_cache::length_hint`) reads an exact array's
+length, or a string's code-point count while its UTF-16 layout word is zero (no astral
+code point), and leaves anything else to the stub. For a method load it compiles a
+mirrored `Array.prototype`/`String.prototype` holder as constants
+(`js_cache::prototype_method_hint`: the receiver kind, the prototype's
 keys version, the slot, and the native method's type and definition, whose `js_receiver`
 stages the receiver), and reads a mirrored string-layout or plain-table way at run time as
 for a `JS_GET_PROP` site, after testing that `type_addr` is zero.
