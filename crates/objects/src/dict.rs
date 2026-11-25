@@ -89,6 +89,8 @@ impl DictShape {
     /// inline shape this says nothing about the position or presence of any key.
     pub const PLAIN_TABLE: u16 = Self::SYMBOL_SUFFIX;
 
+    /// True when the physical shape word is exactly the plain-table marker, i.e. a
+    /// materialized exact dict with only string slots at inline offsets.
     #[inline(always)]
     pub fn plain_table(&self) -> bool {
         self.0.get() == Self::PLAIN_TABLE
