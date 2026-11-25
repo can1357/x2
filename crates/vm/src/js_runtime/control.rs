@@ -608,6 +608,8 @@ const TEXT: i64 = 2;
 const JS: i64 = 3;
 const NATIVE: i64 = 4;
 const PYTHON: i64 = 5;
+/// Steps a generator source whose captured `next` is the pristine `Generator.prototype.next`.
+const GENERATOR: i64 = 6;
 
 /// Field of a binding state holding the iterator it steps.
 pub const BINDING_SOURCE: u32 = BIND_SOURCE;
@@ -877,9 +879,19 @@ fn custom_binder(rt: &mut Rt, iterator: Value) -> PyResult<Value> {
         if kind.is_some_and(|kind| next == kind.original_next(rt)) {
             binder(rt, iterator, Value::NONE, NATIVE)
         } else {
-            binder(rt, iterator, next, JS)
+            method_binder(rt, iterator, next)
         }
     })
+}
+
+/// A record of `iterator` and its once-read `next`. The pristine generator `next` keeps no
+/// identity in the record: the step resumes the generator directly.
+fn method_binder(rt: &mut Rt, iterator: Value, next: Value) -> PyResult<Value> {
+    if super::is_generator_next(next) && AnyGen::downcast(iterator).is_some() {
+        binder(rt, iterator, Value::NONE, GENERATOR)
+    } else {
+        binder(rt, iterator, next, JS)
+    }
 }
 
 fn default_iterator(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -919,6 +931,7 @@ fn binding_step(rt: &mut Rt, state: Value, read: bool) -> PyResult<Option<Value>
         NATIVE => rt.type_of(source).iternext.get().expect("captured native iterator")(rt, source),
         PYTHON => container::next(rt, source),
         JS => js_step(rt, source, instance::field(rt, state, BIND_NEXT), read),
+        GENERATOR => super::protos::generator_step(rt, AnyGen::downcast(source).expect("generator binding source")),
         _ => return Err(type_error(rt, "Invalid JS binding iterator")),
     };
     if !matches!(result, Ok(Some(_))) {
@@ -998,7 +1011,7 @@ fn loop_iterator(rt: &mut Rt, value: Value) -> PyResult<Value> {
             return Ok(value);
         }
         // Cache the actual next once, including a getter's non-builtin result.
-        return binder(rt, value, next, JS);
+        return method_binder(rt, value, next);
     }
     bind_start_method(rt, value, None, method)
 }
@@ -1053,7 +1066,7 @@ pub(super) fn bind_close(rt: &mut Rt, state: Value) -> PyResult<()> {
         // Here `state` is the string iterator itself. Its return method can call next.
         return iterator_close_source(rt, state);
     }
-    if kind == JS || kind == NATIVE {
+    if kind == JS || kind == NATIVE || kind == GENERATOR {
         instance::set_field(rt, state, BIND_KIND, int_value(DONE));
         return iterator_close_source(rt, instance::field(rt, state, BIND_SOURCE));
     }

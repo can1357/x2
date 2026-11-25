@@ -2936,16 +2936,28 @@ fn generator_next(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             "Generator.prototype.next called on non-generator",
         ));
     };
-    let send_val = if generator.state() == crate::generator::GenState::Created {
-        Value::NONE
-    } else {
-        arg(args, 1)
+    let (value, done) = generator_resume(rt, generator, arg(args, 1))?;
+    super::iterator_result(rt, value, done)
+}
+
+/// `Generator.prototype.next` on `generator` sending `value`, as its result's value and done.
+fn generator_resume(rt: &mut Rt, generator: crate::generator::AnyGen, value: Value) -> PyResult<(Value, bool)> {
+    use crate::generator::GenState;
+    let value = match generator.state() {
+        GenState::Finished => return Ok((Value::UNDEFINED, true)),
+        GenState::Created => Value::NONE,
+        _ => value,
     };
-    if generator.state() == crate::generator::GenState::Finished {
-        return super::iterator_result(rt, Value::UNDEFINED, true);
-    }
-    let result = crate::generator::send(vm_of(rt), generator, send_val);
-    generator_result(rt, result)
+    let result = crate::generator::send(vm_of(rt), generator, value);
+    generator_completion(rt, result)
+}
+
+/// One step of an iterator record whose captured method is the pristine
+/// `Generator.prototype.next`: the step the call `next()` and the reads of its fresh
+/// result's own `done` and `value` data properties observe, without allocating the result.
+pub(super) fn generator_step(rt: &mut Rt, generator: crate::generator::AnyGen) -> PyResult<Option<Value>> {
+    let (value, done) = generator_resume(rt, generator, Value::UNDEFINED)?;
+    Ok((!done).then_some(value))
 }
 
 fn generator_return(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -2980,11 +2992,18 @@ fn generator_throw(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn generator_result(rt: &mut Rt, result: PyResult<crate::generator::Sent>) -> PyResult<Value> {
+    let (value, done) = generator_completion(rt, result)?;
+    super::iterator_result(rt, value, done)
+}
+
+/// A resumption's normal completion, or the completion of its `return()` signal, as the
+/// iterator result's value and done.
+fn generator_completion(rt: &mut Rt, result: PyResult<crate::generator::Sent>) -> PyResult<(Value, bool)> {
     use crate::generator::Sent;
 
     match result {
-        Ok(Sent::Yielded(value)) => super::iterator_result(rt, value, false),
-        Ok(Sent::Returned(value)) => super::iterator_result(rt, value, true),
+        Ok(Sent::Yielded(value)) => Ok((value, false)),
+        Ok(Sent::Returned(value)) => Ok((value, true)),
         Err(raised) => {
             let exception = rt.exception_value();
             if !super::asyncfn::is_async_return(rt, exception) {
@@ -2992,7 +3011,7 @@ fn generator_result(rt: &mut Rt, result: PyResult<crate::generator::Sent>) -> Py
             }
             let value = super::asyncfn::signal_value(rt, exception);
             rt.clear_exception();
-            super::iterator_result(rt, value, true)
+            Ok((value, true))
         }
     }
 }
