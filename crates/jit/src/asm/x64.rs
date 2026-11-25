@@ -26,6 +26,10 @@
 //! the branch is inverted (LuaJIT `loopinv`): it continues the loop and falls through into
 //! `jmp stub`.
 //!
+//! **Cold paths.** Write barriers and profiler polls fall through when no helper is needed.
+//! Their calls, and the sparse and refill allocation paths, live below the trace entry. They
+//! preserve live scratch registers there rather than forcing spills in the hot loop.
+//!
 //! **Values in memory** are boxed by their IR type (jit-ir.md §2) on store and unboxed with a
 //! tag check on guarded loads. Boxing needs no 64-bit constant: an int (`payload << 17`, low
 //! bits zero) gets its 17-bit tag or-ed into the low bits and rotated right by 17
@@ -45,8 +49,8 @@ use objects::Gc;
 use vm::code::Code;
 
 use crate::asm::{
-    Asm, AsmError, Assembled, Backend, DownRecLink, InlineAlloc, Input, Reg, RegSet, UpRecLink,
-    assemble, has_reg, inline_alloc_plan,
+    Asm, AsmError, Assembled, Backend, BarrierCall, DownRecLink, InlineAlloc, Input, Reg, RegSet,
+    UpRecLink, assemble, has_reg, inline_alloc_plan,
 };
 use isa::x64::{
     Alu, Cond, EmitError, Emitter, Ext, Fixup, Gpr, Mem, PdOp, Round, Scale, Shift, ShiftX, SseOp,
@@ -164,6 +168,10 @@ pub struct X64<'a> {
     island_end: usize,
     /// Allocation paths emitted below the trace entry after the backward pass.
     cold_allocs: Vec<ColdAlloc>,
+    /// Barrier and profiler calls emitted below the entry after the backward pass.
+    cold_calls: Vec<ColdCall>,
+    /// Unmodified scratch registers live across the loop backedge (known at `LOOP`).
+    loop_live_scratch: RegSet,
     /// RIP-relative double constants, sorted by IR ref.
     fp_literals: Vec<(IrRef, u64)>,
     /// Aligned packed masks for NEG and ABS respectively.
@@ -232,6 +240,8 @@ impl<'a> X64<'a> {
             island: 0,
             island_end: 0,
             cold_allocs: Vec::new(),
+            cold_calls: Vec::new(),
+            loop_live_scratch: RegSet::EMPTY,
             fp_literals: Vec::new(),
             fp_masks: [None; 2],
         }
@@ -378,6 +388,9 @@ impl Backend for X64<'_> {
 
     fn finish(&mut self, assembled: &mut Assembled) -> Result<(), AsmError> {
         for cold in core::mem::take(&mut self.cold_allocs) {
+            cold.emit(self)?;
+        }
+        for cold in core::mem::take(&mut self.cold_calls) {
             cold.emit(self)?;
         }
         if let Some(fixup) = self.self_link.take() {
@@ -619,6 +632,9 @@ impl Backend for X64<'_> {
     }
 
     fn loop_fixup(cx: &mut Asm<'_, Self>) -> Result<(), AsmError> {
+        // phi_shuffle restores modified invariants. An unchanged invariant whose last
+        // use precedes a cold call may not have been allocated when we recorded the site.
+        cx.be.loop_live_scratch = Self::SCRATCH.minus(cx.free_set().union(cx.modset));
         let start = cx.be.e.addr();
         if let Some(inverted) = cx.be.inverted {
             cx.be.e.fix(inverted, start).map_err(asm_error)
@@ -3387,29 +3403,8 @@ fn reverse_list(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
 /// A watched owner needs a barrier, unless the boxed RHS of an indexed store is immediate.
 fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     let call = cx.barrier_call(ins)?;
-    // The cold call saves and restores the call-clobbered registers in use around itself
-    // (below the spill area, 16-byte aligned) instead of evicting them, so the hot path is a
-    // `test` and a branch with nothing reloaded after it (the helpers never collect).
-    let live = cold_live_scratch(cx)?;
-    let bytes = (8 * live.len()).next_multiple_of(16) as i32;
-    let end = cx.be.e.addr();
-    if bytes != 0 {
-        cx.be.e.alu_ri(Alu::Add, Width::W64, SP, bytes);
-    }
-    save_restore(&mut cx.be.e, live, false);
-    X64::call(cx, call.addr)?;
-    cx.barrier_arguments(&call, TMP.code());
-    save_restore(&mut cx.be.e, live, true);
-    if bytes != 0 {
-        cx.be.e.alu_ri(Alu::Sub, Width::W64, SP, bytes);
-    }
-    if let Some(value) = call.value {
-        cx.be.e.jcc(Cond::B, end).map_err(asm_error)?;
-        cx.be.e.alu_rr(Alu::Cmp, Width::W64, gpr(value), TMP);
-        cx.be.tmp_imm(abi::Value::HEAP_MIN);
-    }
-    cx.be.e.jcc(Cond::E, end).map_err(asm_error)?;
     let gc = Mem::base(gpr(call.owner), Field::HdrGc.offset() as i32);
+    defer_call(cx, ColdHelper::Barrier(call));
     cx.be.e.test_mi8(gc, 1);
     Ok(())
 }
@@ -3419,35 +3414,92 @@ fn barrier(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
 /// and restores the call-clobbered registers in use, so the hot path is a `test` and a branch.
 fn profile(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     let site = cx.input.samples + usize::from(ins.op1) * size_of::<crate::trace::SampleSite>();
-    let live = cold_live_scratch(cx)?;
-    let bytes = (8 * live.len()).next_multiple_of(16) as i32;
-    let end = cx.be.e.addr();
-    if bytes != 0 {
-        cx.be.e.alu_ri(Alu::Add, Width::W64, SP, bytes);
-    }
-    save_restore(&mut cx.be.e, live, false);
-    let helper: crate::trace::SampleFn = crate::trace::sample;
-    X64::call(cx, helper as usize)?;
-    let args = X64::ARG_GPR;
-    cx.be.e.load_imm(gpr(args[2]), site as u64, false);
-    X64::mov(cx, args[1], X64::BASE);
-    X64::mov(cx, args[0], X64::TH);
-    save_restore(&mut cx.be.e, live, true);
-    if bytes != 0 {
-        cx.be.e.alu_ri(Alu::Sub, Width::W64, SP, bytes);
-    }
-    cx.be.e.jcc(Cond::E, end).map_err(asm_error)?;
+    defer_call(cx, ColdHelper::Profile(site));
     let mask = abi::Thread::POLL_CPU_PROFILE as i32;
     cx.be.e.test_mi(Width::W32, Mem::base(TH, TH_POLL), mask);
     Ok(())
 }
 
-/// Marks the free call-clobbered registers modified so an invariant assigned later in
-/// the backward pass cannot occupy them across the call. No register is evicted here.
-fn cold_live_scratch(cx: &mut Cx<'_, '_>) -> Result<RegSet, AsmError> {
-    let free = X64::SCRATCH.intersect(cx.free_set());
-    cx.evict_set(free)?;
-    Ok(X64::SCRATCH.minus(free))
+/// Scratch registers to preserve on a cold edge. Loop invariants not yet allocated at
+/// this site are known once the backward pass reaches the loop header.
+struct ColdLive {
+    at_site: RegSet,
+    in_loop: bool,
+}
+
+impl ColdLive {
+    fn capture(cx: &Cx<'_, '_>) -> Self {
+        Self {
+            at_site: X64::SCRATCH.minus(cx.free_set()),
+            in_loop: cx.loopref.0 != 0 && cx.curins > cx.loopref,
+        }
+    }
+
+    fn resolve(&self, be: &X64<'_>) -> RegSet {
+        if self.in_loop { self.at_site.union(be.loop_live_scratch) } else { self.at_site }
+    }
+}
+
+enum ColdHelper {
+    Barrier(BarrierCall),
+    Profile(usize),
+}
+
+struct ColdCall {
+    helper: ColdHelper,
+    live: ColdLive,
+    branch: Fixup,
+    join: u64,
+}
+
+/// The hot test falls through to the join; only its taken edge opens a call frame.
+fn defer_call(cx: &mut Cx<'_, '_>, helper: ColdHelper) {
+    let live = ColdLive::capture(cx);
+    let join = cx.be.e.addr();
+    let branch = cx.be.e.jcc32_fixup(Cond::Ne);
+    cx.be.cold_calls.push(ColdCall { helper, live, branch, join });
+}
+
+impl ColdCall {
+    fn emit(self, be: &mut X64<'_>) -> Result<(), AsmError> {
+        let live = self.live.resolve(be);
+        let bytes = (8 * live.len()).next_multiple_of(16) as i32;
+        be.e.jmp(self.join).map_err(asm_error)?;
+        if bytes != 0 {
+            be.e.alu_ri(Alu::Add, Width::W64, SP, bytes);
+            save_restore(&mut be.e, live, false);
+        }
+        let value = match self.helper {
+            ColdHelper::Barrier(call) => {
+                be.call_addr(call.addr)?;
+                call.arguments::<X64<'_>>(TMP.code(), |dst, src| {
+                    be.e.mov_rr(Width::W64, gpr(dst), gpr(src));
+                });
+                call.value
+            }
+            ColdHelper::Profile(site) => {
+                let helper: crate::trace::SampleFn = crate::trace::sample;
+                be.call_addr(helper as usize)?;
+                let args = X64::ARG_GPR;
+                be.e.load_imm(gpr(args[2]), site as u64, false);
+                be.e.mov_rr(Width::W64, gpr(args[1]), BASE);
+                be.e.mov_rr(Width::W64, gpr(args[0]), TH);
+                None
+            }
+        };
+        if bytes != 0 {
+            save_restore(&mut be.e, live, true);
+            be.e.alu_ri(Alu::Sub, Width::W64, SP, bytes);
+        }
+        if let Some(value) = value {
+            // Even a watched owner needs no indexed barrier for an immediate RHS.
+            // Test before touching rsp or the argument registers.
+            be.e.jcc(Cond::B, self.join).map_err(asm_error)?;
+            be.e.alu_rr(Alu::Cmp, Width::W64, gpr(value), TMP);
+            be.tmp_imm(abi::Value::HEAP_MIN);
+        }
+        be.e.fix(self.branch, be.e.addr()).map_err(asm_error)
+    }
 }
 
 /// Stores (`save`) or loads the registers `live` at `[rsp + 8 * i]`.
@@ -3583,7 +3635,7 @@ struct ColdAlloc {
     plan: InlineAlloc,
     object: Gpr,
     cursor: Option<Gpr>,
-    saved: RegSet,
+    live: ColdLive,
     clear_regs: RegSet,
     clear_slots: Vec<u8>,
     pc: u64,
@@ -3604,7 +3656,7 @@ fn defer_alloc(
     helper: usize,
 ) -> Result<(), AsmError> {
     let class_ref = (ins.op() == IrOp::NEWOBJ).then(|| ins.ref1());
-    let header_ref = cx.alloc_header_ref(plan.header[1]);
+    let header_ref = cx.alloc_word_ref(plan.header[1]);
     let cursor_ref = cx.alloc_cursor_ref(plan.cursor);
     let mut allow = GPRS.without(dst);
     let mut hoist = |r| -> Result<Gpr, AsmError> {
@@ -3616,7 +3668,7 @@ fn defer_alloc(
     let hdr1 = header_ref.map(&mut hoist).transpose()?;
     let cursor = cursor_ref.map(hoist).transpose()?;
 
-    let saved = cold_live_scratch(cx)?;
+    let live = ColdLive::capture(cx);
     let (clear_regs, clear_slots) = cx.dead_roots();
     let pc = cx.input.code_addr.wrapping_add(4 * u64::from(cx.publish_pc(r)));
     let args = match ins.op() {
@@ -3651,7 +3703,7 @@ fn defer_alloc(
     }
     let exit = cx.be.stub_addr(cx.snapno);
     cx.be.cold_allocs.push(ColdAlloc {
-        plan, object, cursor, saved, clear_regs, clear_slots, pc, helper, args,
+        plan, object, cursor, live, clear_regs, clear_slots, pc, helper, args,
         branch, init, join, exit,
     });
     Ok(())
@@ -3702,8 +3754,9 @@ impl ColdAlloc {
     /// Restores the trace stack and live registers before joining or exiting on failure.
     fn emit(self, be: &mut X64<'_>) -> Result<(), AsmError> {
         let ret = gpr(RAX);
-        let result = if self.saved.contains(RAX) { TMP } else { ret };
-        let bytes = (8 * self.saved.len()).next_multiple_of(16) as i32;
+        let saved = self.live.resolve(be);
+        let result = if saved.contains(RAX) { TMP } else { ret };
+        let bytes = (8 * saved.len()).next_multiple_of(16) as i32;
         let e = &mut be.e;
         e.jmp(self.join).map_err(asm_error)?;
         e.shift_ri(Shift::Shr, Width::W64, self.object, 17);
@@ -3715,7 +3768,7 @@ impl ColdAlloc {
         if bytes != 0 {
             // LEA keeps the flags from the allocation failure check intact.
             e.lea(Width::W64, SP, Mem::base(SP, bytes));
-            save_restore(e, self.saved, false);
+            save_restore(e, saved, false);
         }
         if result != ret {
             e.mov_rr(Width::W64, result, ret);
@@ -3733,20 +3786,22 @@ impl ColdAlloc {
         }
         e.mov_rr(Width::W64, Gpr::RDI, TH);
         if bytes != 0 {
-            if self.saved.len() % 2 != 0 {
+            if saved.len() % 2 != 0 {
                 e.mov_mi(Width::W64, Mem::base(SP, bytes - 8), 0);
             }
-            save_restore(e, self.saved, true);
+            save_restore(e, saved, true);
             e.alu_ri(Alu::Sub, Width::W64, SP, bytes);
         }
         clear_roots(e, self.clear_regs, &self.clear_slots);
         publish_state(e, self.pc);
         let refill = e.addr();
-        self.sparse(e, be.bmi1, refill)?;
+        self.sparse(e, be.bmi1, refill, saved)?;
         e.fix(self.branch, e.addr()).map_err(asm_error)
     }
 
-    fn sparse(&self, e: &mut Emitter<'_>, bmi1: Option<Bmi1>, refill: u64) -> Result<(), AsmError> {
+    fn sparse(
+        &self, e: &mut Emitter<'_>, bmi1: Option<Bmi1>, refill: u64, saved: RegSet,
+    ) -> Result<(), AsmError> {
         let mut scratch = [Gpr::RAX, Gpr::RDX, Gpr::RSI]
             .into_iter()
             .filter(|&reg| reg != self.object && Some(reg) != self.cursor);
@@ -3755,7 +3810,7 @@ impl ColdAlloc {
         let word = scratch.next().ok_or(AsmError::BadIr("no sparse bitmap register"))?;
         let temps = [word, cursor];
         let live = temps.into_iter().filter(|&reg| {
-            Some(reg) != self.cursor && self.saved.contains(reg.code())
+            Some(reg) != self.cursor && saved.contains(reg.code())
         });
         let free = Mem::base(cursor, gc::Cursor::FREE_OFFSET as i32);
         let bytes = i32::try_from(self.plan.bytes).map_err(|_| AsmError::BadIr("slot size"))?;

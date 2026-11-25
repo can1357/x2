@@ -164,14 +164,18 @@ struct Asm {
 /// branches (in bytes) and the length before the constant pool.
 type Finished = (Vec<u8>, Vec<usize>, Vec<(usize, Far)>, usize);
 
+/// Distance of a tagged high field (`bits >> 47`) from the end of the 17-bit space.
+const fn tag_distance(hi: u64) -> u32 {
+    ((1 << 17) - hi) as u32
+}
+
 impl Asm {
     /// Projected string slots reload from the receiver; only unique keys versions may
     /// dereference a cached slot pointer. X1..X4 remain live on a miss.
     fn js_dict_slot(&mut self, store: bool, shared_load: bool, probe: Label) {
         let (versioned, access) = (self.label(), self.label());
-        self.put(a::shift_imm(Shift::Lsr, X, X6, X2, 47));
-        self.imm(X16, DICT_HI);
-        self.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+        self.tag(X6, X2);
+        self.cmp_tag(X6, DICT_HI);
         self.b_cond(Cond::Ne, probe);
         self.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
         if shared_load {
@@ -200,9 +204,8 @@ impl Asm {
         if store {
             self.guard_element_store(X5, X3, probe);
             // A lazy import (generic Obj tag) must invalidate the receiver's guard.
-            self.put(a::shift_imm(Shift::Lsr, X, X7, X3, 47));
-            self.imm(X16, HEAP_HI);
-            self.put(a::cmp(X, X7, X16, Shift::Lsl, 0));
+            self.tag(X7, X3);
+            self.cmp_tag(X7, HEAP_HI);
             self.b_cond(Cond::Eq, probe);
             self.str(X3, X6, 0);
         } else {
@@ -261,9 +264,8 @@ impl Asm {
     /// Only an exact compiled function has a method-window convention fixed by these
     /// flags. Other callables take the runtime path, without staging a receiver first.
     fn js_method_window(&mut self, miss: Label) {
-        self.put(a::shift_imm(Shift::Lsr, X, X6, X0, 47));
-        self.imm(X16, FUNC_HI);
-        self.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+        self.tag(X6, X0);
+        self.cmp_tag(X6, FUNC_HI);
         self.b_cond(Cond::Ne, miss);
         self.put(a::logical_imm(Logic::And, X, X6, X0, Value::PAYLOAD_MASK));
         self.ldr(X6, X6, FUNC_CODE);
@@ -280,9 +282,8 @@ impl Asm {
     /// indirect tables, descriptors, lazy-import dictionaries and collisions, exactly as
     /// the authoritative dictionary lookup would before exposing an own data value.
     fn js_hash_read(&mut self, prop: bool, miss: Label) {
-        self.put(a::shift_imm(Shift::Lsr, X, X6, X2, 47));
-        self.imm(X16, DICT_HI);
-        self.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+        self.tag(X6, X2);
+        self.cmp_tag(X6, DICT_HI);
         self.b_cond(Cond::Ne, miss);
         self.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
         self.mem(IntMem::Ldrb, X7, X5, DICT_MODE);
@@ -300,9 +301,8 @@ impl Asm {
             self.ldr(X8, X1, JS_SLOT_IC);
             self.ldr(X8, X8, ATTR_NAME);
         } else {
-            self.put(a::shift_imm(Shift::Lsr, X, X6, X3, 47));
-            self.imm(X16, STR_HI);
-            self.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+            self.tag(X6, X3);
+            self.cmp_tag(X6, STR_HI);
             self.b_cond(Cond::Ne, miss);
             self.mov(X8, X3);
         }
@@ -330,12 +330,11 @@ impl Asm {
     /// An in-bounds immediate index of a dense, ordinary exact Array. Neither a negative
     /// property name nor an inherited hole is a Python sequence index.
     fn js_array_slot(&mut self, store: bool, probe: Label) {
-        for (value, tag) in [(X2, LIST_HI), (X3, INT_HI)] {
-            self.put(a::shift_imm(Shift::Lsr, X, X7, value, 47));
-            self.imm(X16, tag);
-            self.put(a::cmp(X, X7, X16, Shift::Lsl, 0));
-            self.b_cond(Cond::Ne, probe);
-        }
+        self.tag(X6, X2);
+        self.tag(X7, X3);
+        self.cmp_tag(X6, LIST_HI);
+        self.and_cmp_tag(X7, INT_HI);
+        self.b_cond(Cond::Ne, probe);
         self.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
         self.mem(IntMem::LdrW, X7, X5, HDR_AUX);
         self.cbz(true, W, X7, probe);
@@ -462,9 +461,43 @@ impl Asm {
         self.put(a::bitfield_alias(BitfieldAlias::Sbfx, X, rd, rn, 0, 47));
     }
 
-    /// Boxes a shifted integer using the int tag already in `x16`.
-    fn box_shifted(&mut self, rd: Gpr) {
-        self.put(a::extr(X, rd, X16, rd, 17));
+    /// All 47 payload bits of a known immediate int convert to double exactly.
+    fn int_to_double(&mut self, value: Gpr, double: Fpr) {
+        self.sext(X17, value);
+        self.put(a::int_to_fp(true, X, double, X17, 0));
+    }
+
+    /// Extracts the high 17 bits, sign-extended so a boxed tag is a small negative.
+    fn tag(&mut self, rd: Gpr, value: Gpr) {
+        self.put(a::shift_imm(Shift::Asr, X, rd, value, 47));
+    }
+
+    /// Sign extension preserves unsigned ordering among the 17-bit fields. Adding the
+    /// negated expected tag therefore gives the original unsigned comparison's C and Z.
+    fn cmp_tag(&mut self, tag: Gpr, hi: u64) {
+        self.put(a::cmn_imm(X, tag, tag_distance(hi), false));
+    }
+
+    /// Keep Z set only if the previous comparison matched and this tag also matches.
+    fn and_cmp_tag(&mut self, tag: Gpr, hi: u64) {
+        self.put(a::ccmp(true, X, tag, CcmpOperand::Imm(tag_distance(hi)), 0, Cond::Eq));
+    }
+
+    /// Boxes a shifted payload using the tag register of an already-guarded int.
+    fn box_shifted(&mut self, rd: Gpr, tag: Gpr) {
+        self.put(a::extr(X, rd, tag, rd, 17));
+    }
+
+    /// Replaces bits 47..63 of an unshifted payload with an already-guarded int's tag.
+    fn box_int(&mut self, rd: Gpr, tag: Gpr) {
+        self.put(a::bitfield_alias(BitfieldAlias::Bfi, X, rd, tag, 47, 17));
+    }
+
+    /// A native result has no guarded input tag to reuse. Only the low 17 bits of the
+    /// tag source matter to BFI, so its sign-extended form fits a single MOVN.
+    fn box_native_int(&mut self, rd: Gpr) {
+        self.put(a::move_wide(MoveWide::Movn, X, X16, (!INT_HI) as u16, 0));
+        self.box_int(rd, X16);
     }
 
     /// Extracts an inline slot count from `Instance`'s packed aux word.
@@ -959,9 +992,8 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         asm.put(a::shift_imm(Shift::Lsr, W, X9, X3, 24));
         asm.put(a::add_shifted(AddSub::Add, X, X9, BASE, X9, Shift::Lsl, 3));
         asm.ldr(X0, X9, -16);
-        asm.put(a::shift_imm(Shift::Lsr, X, X5, X0, 47));
-        asm.imm(X16, FUNC_HI);
-        asm.put(a::cmp(X, X5, X16, Shift::Lsl, 0));
+        asm.tag(X5, X0);
+        asm.cmp_tag(X5, FUNC_HI);
         asm.b_cond(Cond::Ne, miss);
         asm.put(a::logical_imm(Logic::And, X, X5, X0, Value::PAYLOAD_MASK));
         asm.put(a::shift_imm(Shift::Lsr, W, X6, X3, 16));
@@ -1748,9 +1780,8 @@ impl Compiler<'_, '_> {
         self.asm.imm(X16, NONE);
         self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Eq, falsy);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
-        self.asm.imm(X16, INT_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.tag(X2, X0);
+        self.asm.cmp_tag(X2, INT_HI);
         let not_int = self.asm.label();
         let float = self.asm.label();
         self.asm.b_cond(Cond::Lo, float);
@@ -1761,15 +1792,13 @@ impl Compiler<'_, '_> {
         self.asm.bind(not_int);
         // The exact bigint tag represents only non-immediate integers, never zero.
         for tag in [BIGINT_HI, FUNC_HI] {
-            self.asm.imm(X16, tag);
-            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.cmp_tag(X2, tag);
             self.asm.b_cond(Cond::Eq, truthy);
         }
         self.asm.put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
         for (tag, length) in [(LIST_HI, LIST_LEN), (TUPLE_HI, TUPLE_LEN), (STR_HI, STR_LENGTH), (DICT_HI, DICT_USED)] {
             let other = self.asm.label();
-            self.asm.imm(X16, tag);
-            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.cmp_tag(X2, tag);
             self.asm.b_cond(Cond::Ne, other);
             if tag == DICT_HI {
                 self.asm.mem(IntMem::Ldrb, X4, X3, DICT_MODE);
@@ -1856,9 +1885,8 @@ impl Compiler<'_, '_> {
             self.asm.b_cond(Cond::Eq, equal);
             // All subclass instances use the generic heap tag. The dedicated tags
             // are exact builtins whose comparisons with None cannot call Python.
-            self.asm.put(a::shift_imm(Shift::Lsr, X, X2, value, 47));
-            self.asm.imm(X16, HEAP_HI);
-            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.tag(X2, value);
+            self.asm.cmp_tag(X2, HEAP_HI);
             self.asm.b_cond(Cond::Ne, unequal);
             self.asm.mov(X1, value);
             self.asm.mov(X0, TH);
@@ -1912,13 +1940,12 @@ impl Compiler<'_, '_> {
             } else {
                 float_cond
             };
-            self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
+            self.asm.tag(X2, X0);
             let right_int = self.constant(right).is_some_and(Value::is_int);
-            self.asm.imm(X16, INT_HI);
-            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.cmp_tag(X2, INT_HI);
             if !right_int {
-                self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X1, 47));
-                self.asm.put(a::ccmp(false, X, X3, CcmpOperand::Reg(X16), 0, Cond::Eq));
+                self.asm.tag(X3, X1);
+                self.asm.and_cmp_tag(X3, INT_HI);
             }
             self.asm.b_cond(Cond::Ne, mixed);
             self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X0, 17));
@@ -1926,9 +1953,6 @@ impl Compiler<'_, '_> {
             self.asm.b_cond(cond, taken);
             self.asm.b(Target::Label(next));
             self.asm.bind(mixed);
-            if right_int {
-                self.asm.mov(X3, X16);
-            }
             if !right_int && matches!(op, CmpOp::Eq | CmpOp::Ne) {
                 let on_equal = (op == CmpOp::Eq) == (sense);
                 let (equal, unequal) = if on_equal {
@@ -1939,7 +1963,11 @@ impl Compiler<'_, '_> {
                 self.string_equality(equal, unequal, scalar);
             }
             self.load_double(X0, X2, D0, scalar);
-            self.load_double(X1, X3, D1, scalar);
+            if right_int {
+                self.asm.int_to_double(X1, D1);
+            } else {
+                self.load_double(X1, X3, D1, scalar);
+            }
             self.asm.put(Ok(a::fcmp(false, D0, Some(D1))));
             self.asm.b_cond(float_cond, taken);
             return;
@@ -1970,9 +1998,8 @@ impl Compiler<'_, '_> {
 
     /// `ToBoolean` of the live JS value in X0.
     fn js_truth(&mut self, truthy: Label, falsy: Label) {
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
-        self.asm.imm(X16, INT_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.tag(X2, X0);
+        self.asm.cmp_tag(X2, INT_HI);
         let (float, nonnumber, string) = (self.asm.label(), self.asm.label(), self.asm.label());
         self.asm.b_cond(Cond::Lo, float);
         self.asm.b_cond(Cond::Hi, nonnumber);
@@ -1987,11 +2014,9 @@ impl Compiler<'_, '_> {
         self.asm.b(Target::Label(truthy));
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(nonnumber);
-        self.asm.imm(X16, STR_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.cmp_tag(X2, STR_HI);
         self.asm.b_cond(Cond::Eq, string);
-        self.asm.imm(X16, HEAP_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.cmp_tag(X2, HEAP_HI);
         let object = self.asm.label();
         self.asm.b_cond(Cond::Hi, truthy);
         self.asm.b_cond(Cond::Eq, object);
@@ -2067,7 +2092,7 @@ impl Compiler<'_, '_> {
             return;
         }
         let number = self.asm.label();
-        self.js_tags();
+        self.number_tags();
         self.int_pair(number);
         self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X0, 17));
         self.asm.put(a::cmp(X, X4, X1, Shift::Lsl, 17));
@@ -2101,11 +2126,9 @@ impl Compiler<'_, '_> {
             // The tags match. String identity, unequal lengths and available unequal
             // hashes decide in mcode; wider payloads fall back to the shared comparison.
             self.string_equality(equal, unequal, leaf);
-            self.asm.imm(X16, BIGINT_HI);
-            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.cmp_tag(X2, BIGINT_HI);
             self.asm.b_cond(Cond::Eq, leaf);
-            self.asm.imm(X16, HEAP_HI);
-            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.cmp_tag(X2, HEAP_HI);
             self.asm.b_cond(Cond::Ne, unequal);
             self.asm.put(a::logical_imm(Logic::And, X, X4, X0, Value::PAYLOAD_MASK));
             self.asm.mem(IntMem::Ldrb, X4, X4, HDR_KIND);
@@ -2118,18 +2141,16 @@ impl Compiler<'_, '_> {
         }
     }
 
-    /// Extracts tags for the numeric templates, with `INT_HI` in X16.
-    fn js_tags(&mut self) {
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X1, 47));
-        self.asm.imm(X16, INT_HI);
+    /// Extracts both operand tags for integer checks and the mixed-number path.
+    fn number_tags(&mut self) {
+        self.asm.tag(X2, X0);
+        self.asm.tag(X3, X1);
     }
 
-    /// Takes `slow` unless the tags from `js_tags` are both immediate ints.
+    /// Takes `slow` unless the tags from `number_tags` are both immediate ints.
     fn int_pair(&mut self, slow: Label) {
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
-        self.asm
-            .put(a::ccmp(false, X, X3, CcmpOperand::Reg(X16), 0, Cond::Eq));
+        self.asm.cmp_tag(X2, INT_HI);
+        self.asm.and_cmp_tag(X3, INT_HI);
         self.asm.b_cond(Cond::Ne, slow);
     }
 
@@ -2162,7 +2183,7 @@ impl Compiler<'_, '_> {
                 let slow = self.slow(pc, len);
                 let number = self.asm.label();
                 let store = self.asm.label();
-                self.js_tags();
+                self.number_tags();
                 if op != JsArith::Div {
                     self.int_pair(number);
                     self.asm.put(a::shift_imm(Shift::Lsl, X, X4, X0, 17));
@@ -2185,7 +2206,7 @@ impl Compiler<'_, '_> {
                         self.asm.put(a::add_shifted(alu, X, X6, X4, X1, Shift::Lsl, 17));
                         self.asm.b_cond(Cond::Vs, number);
                     }
-                    self.asm.box_shifted(X6);
+                    self.asm.box_shifted(X6, X2);
                     self.asm.b(Target::Label(store));
                 }
                 self.asm.bind(number);
@@ -2206,7 +2227,7 @@ impl Compiler<'_, '_> {
             JsArith::And | JsArith::Or | JsArith::Xor | JsArith::Shl | JsArith::Shr
             | JsArith::Ushr => {
                 let slow = self.slow(pc, len);
-                self.js_tags();
+                self.number_tags();
                 self.int_pair(slow);
                 let word = match op {
                     JsArith::And => a::logical_reg(Logic::And, W, X6, X0, X1, Shift::Lsl, 0),
@@ -2220,7 +2241,7 @@ impl Compiler<'_, '_> {
                 if op != JsArith::Ushr {
                     self.asm.put(a::extend(a::ExtendOp::Sxtw, X, X6, X6));
                 }
-                self.asm.put(a::bitfield_alias(BitfieldAlias::Bfi, X, X6, X16, 47, 17));
+                self.asm.box_int(X6, X2);
                 X6
             }
         };
@@ -2255,11 +2276,11 @@ impl Compiler<'_, '_> {
         } else {
             if op == compiler::opflags::JS_UNARY_TYPEOF {
                 let (cold, done) = (self.asm.label(), self.asm.label());
-                self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X0, 47));
-                self.asm.put(a::logical_imm(Logic::And, W, X3, X3, 15));
-                self.asm.imm(X16, Value::TAGGED_MIN);
-                self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
-                self.asm.put(a::cond_select(CondSel::Csel, X, X3, Gpr::ZR, X3, Cond::Lo));
+                self.asm.tag(X3, X0);
+                // Tagged words wrap to their kind number, floats select 0 (including
+                // the canonical negative NaN, which wraps to 0 itself).
+                self.asm.put(a::add_imm(AddSub::Adds, X, X3, X3, tag_distance(TAG_BASE), false));
+                self.asm.put(a::cond_select(CondSel::Csel, X, X3, X3, Gpr::ZR, Cond::Hs));
                 self.asm.add_const(X4, SHARED, core::mem::offset_of!(Shared, typeof_words) as i64);
                 self.asm.put(a::ldst(IntMem::LdrX, X3, Addr::Index(X4, X3, IndexExt::Lsl, true)));
                 self.asm.cbz(false, X, X3, cold);
@@ -2281,9 +2302,8 @@ impl Compiler<'_, '_> {
             }
             let leaf = if op == compiler::opflags::JS_UNARY_TOSTRING {
                 let slow = self.slow(pc, len);
-                self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
-                self.asm.imm(X16, STR_HI);
-                self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+                self.asm.tag(X2, X0);
+                self.asm.cmp_tag(X2, STR_HI);
                 self.asm.b_cond(Cond::Ne, slow);
                 self.asm.str(X0, BASE, ins.a() as i64 * 8);
                 return true;
@@ -2352,9 +2372,8 @@ impl Compiler<'_, '_> {
             match hint {
                 InlineJs::Dense => self.asm.js_array_slot(op == Op::JS_SET_ELEM, miss),
                 InlineJs::Shape(shape, index) => {
-                    self.asm.put(a::shift_imm(Shift::Lsr, X, X6, X2, 47));
-                    self.asm.imm(X16, DICT_HI);
-                    self.asm.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+                    self.asm.tag(X6, X2);
+                    self.asm.cmp_tag(X6, DICT_HI);
                     self.asm.b_cond(Cond::Ne, miss);
                     self.asm.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
                     self.asm.mem(IntMem::Ldrh, X6, X5, DICT_SHAPE);
@@ -2365,9 +2384,8 @@ impl Compiler<'_, '_> {
                     let at = DICT_VALUES + i64::from(index) * 8;
                     if op == Op::JS_SET_PROP {
                         self.asm.guard_element_store(X5, X3, miss);
-                        self.asm.put(a::shift_imm(Shift::Lsr, X, X6, X3, 47));
-                        self.asm.imm(X16, HEAP_HI);
-                        self.asm.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+                        self.asm.tag(X6, X3);
+                        self.asm.cmp_tag(X6, HEAP_HI);
                         self.asm.b_cond(Cond::Eq, miss);
                         self.asm.str(X3, X5, at);
                     } else {
@@ -2376,9 +2394,8 @@ impl Compiler<'_, '_> {
                     }
                 }
                 InlineJs::Table => {
-                    self.asm.put(a::shift_imm(Shift::Lsr, X, X6, X2, 47));
-                    self.asm.imm(X16, DICT_HI);
-                    self.asm.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+                    self.asm.tag(X6, X2);
+                    self.asm.cmp_tag(X6, DICT_HI);
                     self.asm.b_cond(Cond::Ne, miss);
                     self.asm.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
                     self.asm.js_shared_load(miss, Some(hit));
@@ -2471,14 +2488,11 @@ impl Compiler<'_, '_> {
     /// `x0 == x1` for two exact strings (tags in `x2`/`x3`), as the interpreter's
     /// `quick_string_equality`: the same object, different lengths, two single code units of
     /// width one, or two computed hashes that differ decide; other string pairs take `slow`.
-    /// Falls through, with `x0`..`x3` and `x16` kept, unless both are exact strings.
+    /// Falls through, with `x0`..`x3` kept, unless both are exact strings.
     fn string_equality(&mut self, equal: Label, unequal: Label, slow: Label) {
         let strings = self.asm.label();
-        // `x16` keeps `INT_HI` for `load_double` after the fall-through.
-        self.asm.imm(X17, STR_HI);
-        self.asm.put(a::cmp(X, X2, X17, Shift::Lsl, 0));
-        self.asm
-            .put(a::ccmp(false, X, X3, CcmpOperand::Reg(X17), 0, Cond::Eq));
+        self.asm.cmp_tag(X2, STR_HI);
+        self.asm.and_cmp_tag(X3, STR_HI);
         self.asm.b_cond(Cond::Eq, strings);
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(strings);
@@ -2553,16 +2567,15 @@ impl Compiler<'_, '_> {
         if let Some((delta, constant)) = small_delta(op, self.constant(right)) {
             if !self.load(X0, left) { return false; }
             let (float, store) = (self.asm.label(), self.asm.label());
-            self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
-            self.asm.imm(X16, INT_HI);
-            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.tag(X2, X0);
+            self.asm.cmp_tag(X2, INT_HI);
             self.asm.b_cond(Cond::Ne, float);
             if delta != 0 {
                 self.asm.put(a::shift_imm(Shift::Lsl, X, X0, X0, 17));
                 let alu = if delta < 0 { AddSub::Subs } else { AddSub::Adds };
                 self.asm.put(a::add_imm(alu, X, X0, X0, delta.unsigned_abs() << 5, true));
                 self.asm.b_cond(Cond::Vs, slow);
-                self.asm.box_shifted(X0);
+                self.asm.box_shifted(X0, X2);
             }
             let section = core::mem::replace(&mut self.asm.section, Section::Cold);
             self.asm.bind(float);
@@ -2584,16 +2597,10 @@ impl Compiler<'_, '_> {
         }
         let mixed = self.asm.label();
         let store = self.asm.label();
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X1, 47));
-        self.asm.imm(X16, INT_HI);
+        self.number_tags();
         if op != Arith::TrueDiv {
-            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
-            self.asm
-                .put(a::ccmp(false, X, X3, CcmpOperand::Reg(X16), 0, Cond::Eq));
             let int_only = op.int_only();
-            self.asm
-                .b_cond(Cond::Ne, if int_only { slow } else { mixed });
+            self.int_pair(if int_only { slow } else { mixed });
             if matches!(op, Arith::And | Arith::Or | Arith::Xor) {
                 // AND and OR preserve the common tag; only XOR must restore it.
                 let logic = match op {
@@ -2604,8 +2611,7 @@ impl Compiler<'_, '_> {
                 self.asm
                     .put(a::logical_reg(logic, X, X6, X0, X1, Shift::Lsl, 0));
                 if op == Arith::Xor {
-                    self.asm
-                        .put(a::logical_reg(Logic::Orr, X, X6, X6, X16, Shift::Lsl, 47));
+                    self.asm.box_int(X6, X2);
                 }
             } else if int_only || matches!(op, Arith::Mod | Arith::FloorDiv) {
                 self.asm.sext(X4, X0);
@@ -2647,8 +2653,7 @@ impl Compiler<'_, '_> {
                     self.asm.put(a::cmp(X, X8, X6, Shift::Lsl, 0));
                     self.asm.b_cond(Cond::Ne, slow);
                 }
-                self.asm
-                    .put(a::bitfield_alias(BitfieldAlias::Bfi, X, X6, X16, 47, 17));
+                self.asm.box_int(X6, X2);
                 if !int_only {
                     self.asm.b(Target::Label(store));
                 }
@@ -2671,7 +2676,7 @@ impl Compiler<'_, '_> {
                         .put(a::add_shifted(alu, X, X6, X4, X1, Shift::Lsl, 17));
                     self.asm.b_cond(Cond::Vs, slow);
                 }
-                self.asm.box_shifted(X6);
+                self.asm.box_shifted(X6, X2);
                 self.asm.b(Target::Label(store));
             }
         }
@@ -2719,19 +2724,17 @@ impl Compiler<'_, '_> {
         true
     }
 
-    /// `double = number` for the value in `value` whose `bits >> 47` is in `tag` (x16 holds
-    /// `INT_HI`): an immediate int converted exactly, a float as is; else `slow`.
+    /// Converts a float or immediate int with the sign-extended high field `tag`; else `slow`.
     fn load_double(&mut self, value: Gpr, tag: Gpr, double: Fpr, slow: Label) {
         let int = self.asm.label();
         let done = self.asm.label();
-        self.asm.put(a::cmp(X, tag, X16, Shift::Lsl, 0));
+        self.asm.cmp_tag(tag, INT_HI);
         self.asm.b_cond(Cond::Eq, int);
         self.asm.b_cond(Cond::Hi, slow);
         self.asm.put(a::fmov_from_gpr(double, value));
         self.asm.b(Target::Label(done));
         self.asm.bind(int);
-        self.asm.sext(X17, value);
-        self.asm.put(a::int_to_fp(true, X, double, X17, 0));
+        self.asm.int_to_double(value, double);
         self.asm.bind(done);
     }
 
@@ -2925,9 +2928,8 @@ impl Compiler<'_, '_> {
             return false;
         }
         let (immediate, typed) = (self.asm.label(), self.asm.label());
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X1, X0, 47));
-        self.asm.imm(X16, HEAP_HI);
-        self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+        self.asm.tag(X1, X0);
+        self.asm.cmp_tag(X1, HEAP_HI);
         let below = if numbers { immediate } else { slow };
         self.asm.b_cond(Cond::Lo, below);
         self.asm
@@ -2942,12 +2944,10 @@ impl Compiler<'_, '_> {
             self.asm
                 .put(a::logical_imm(Logic::And, X, X2, X0, Value::PAYLOAD_MASK));
             self.asm.imm(X3, int as u64);
-            self.asm.imm(X16, INT_HI);
-            self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+            self.asm.cmp_tag(X1, INT_HI);
             self.asm.b_cond(Cond::Eq, typed);
             // Below the tagged space every value is a float.
-            self.asm.imm(X16, TAG_BASE);
-            self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+            self.asm.cmp_tag(X1, TAG_BASE);
             self.asm.b_cond(Cond::Hs, slow);
             self.asm.imm(X3, float as u64);
             self.asm.b(Target::Label(typed));
@@ -3261,14 +3261,13 @@ impl Compiler<'_, '_> {
         if !self.load(X0, Operand::R(ins.d())) {
             return false;
         }
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
-        self.asm.imm(X16, INT_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.tag(X2, X0);
+        self.asm.cmp_tag(X2, INT_HI);
         self.asm.b_cond(Cond::Lo, float);
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.put(a::neg(X, true, X3, X0, Shift::Lsl, 17));
         self.asm.b_cond(Cond::Vs, slow);
-        self.asm.box_shifted(X3);
+        self.asm.box_shifted(X3, X2);
         self.asm.b(Target::Label(store));
         self.asm.bind(float);
         self.asm.put(a::logical_imm(Logic::Eor, X, X3, X0, 1 << 63));
@@ -3288,11 +3287,10 @@ impl Compiler<'_, '_> {
         if !self.load(X0, Operand::R(ins.b())) {
             return false;
         }
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
+        self.asm.tag(X2, X0);
         self.asm
             .put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
-        self.asm.imm(X16, TUPLE_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.cmp_tag(X2, TUPLE_HI);
         self.asm.b_cond(Cond::Ne, list);
         self.asm.ldr(X4, X3, TUPLE_LEN);
         self.asm.put(a::cmp_imm(X, X4, count as u32, false));
@@ -3300,8 +3298,7 @@ impl Compiler<'_, '_> {
         self.asm.add_const(X5, X3, TUPLE_ITEMS);
         self.asm.b(Target::Label(copy));
         self.asm.bind(list);
-        self.asm.imm(X16, LIST_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.cmp_tag(X2, LIST_HI);
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.ldr(X4, X3, LIST_LEN);
         self.asm.put(a::cmp_imm(X, X4, count as u32, false));
@@ -3335,20 +3332,17 @@ impl Compiler<'_, '_> {
             return false;
         }
         let slow = self.slow(pc, len);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
-        self.asm.imm(X16, INT_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.tag(X2, X0);
+        self.asm.cmp_tag(X2, INT_HI);
         if invert {
             self.asm.b_cond(Cond::Ne, slow);
             self.asm.put(a::logical_imm(Logic::Eor, X, X0, X0, Value::PAYLOAD_MASK));
         } else {
             let store = self.asm.label();
             self.asm.b_cond(Cond::Ls, store);
-            self.asm.imm(X16, BIGINT_HI);
-            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.cmp_tag(X2, BIGINT_HI);
             self.asm.b_cond(Cond::Eq, store);
-            self.asm.imm(X16, FALSE >> 47);
-            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.cmp_tag(X2, BOOL_HI);
             self.asm.b_cond(Cond::Ne, slow);
             self.asm.put(a::logical_imm(Logic::Eor, X, X0, X0, FALSE ^ (INT_HI << 47)));
             self.asm.bind(store);
@@ -3362,24 +3356,21 @@ impl Compiler<'_, '_> {
     /// (a negative index counts from the end once); else `slow`.
     fn sequence_index(&mut self, tuples: bool, slow: Label) {
         let (found, tuple) = (self.asm.label(), self.asm.label());
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X1, 47));
-        self.asm.imm(X16, INT_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.tag(X2, X1);
+        self.asm.cmp_tag(X2, INT_HI);
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.sext(X3, X1);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X4, X0, 47));
+        self.asm.tag(X4, X0);
         self.asm
             .put(a::logical_imm(Logic::And, X, X5, X0, Value::PAYLOAD_MASK));
-        self.asm.imm(X16, LIST_HI);
-        self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
+        self.asm.cmp_tag(X4, LIST_HI);
         self.asm.b_cond(Cond::Ne, if tuples { tuple } else { slow });
         self.asm.ldr(X6, X5, LIST_LEN);
         self.asm.ldr(X7, X5, LIST_ITEMS);
         self.asm.b(Target::Label(found));
         self.asm.bind(tuple);
         if tuples {
-            self.asm.imm(X16, TUPLE_HI);
-            self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
+            self.asm.cmp_tag(X4, TUPLE_HI);
             self.asm.b_cond(Cond::Ne, slow);
             self.asm.ldr(X6, X5, TUPLE_LEN);
             self.asm.add_const(X7, X5, TUPLE_ITEMS);
@@ -3417,9 +3408,8 @@ impl Compiler<'_, '_> {
             return false;
         }
         let string = self.asm.label();
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X4, X0, 47));
-        self.asm.imm(X17, STR_HI);
-        self.asm.put(a::cmp(X, X4, X17, Shift::Lsl, 0));
+        self.asm.tag(X4, X0);
+        self.asm.cmp_tag(X4, STR_HI);
         self.asm.b_cond(Cond::Eq, string);
         self.sequence_index(true, slow);
         self.asm.put(a::ldst(
@@ -3433,9 +3423,8 @@ impl Compiler<'_, '_> {
         let next = self.pcs[pc + len];
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(string);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X1, 47));
-        self.asm.imm(X16, INT_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.tag(X2, X1);
+        self.asm.cmp_tag(X2, INT_HI);
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.sext(X3, X1);
         self.asm
@@ -3497,15 +3486,13 @@ impl Compiler<'_, '_> {
         let (helper, done) = (self.asm.label(), self.asm.label());
         self.dict_guard(X1, helper);
         // The hash in `x4`.
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X5, X2, 47));
-        self.asm.imm(X16, INT_HI);
-        self.asm.put(a::cmp(X, X5, X16, Shift::Lsl, 0));
+        self.asm.tag(X5, X2);
+        self.asm.cmp_tag(X5, INT_HI);
         self.asm.b_cond(Cond::Ne, string);
         self.asm.sext(X4, X2);
         self.asm.b(Target::Label(hashed));
         self.asm.bind(string);
-        self.asm.imm(X16, STR_HI);
-        self.asm.put(a::cmp(X, X5, X16, Shift::Lsl, 0));
+        self.asm.cmp_tag(X5, STR_HI);
         self.asm.b_cond(Cond::Ne, helper);
         self.asm
             .put(a::logical_imm(Logic::And, X, X6, X2, Value::PAYLOAD_MASK));
@@ -3605,11 +3592,10 @@ impl Compiler<'_, '_> {
         true
     }
 
-    /// Branches to `slow` unless `value` is an exact dict (clobbers `x3`, `x16`).
+    /// Branches to `slow` unless `value` is an exact dict (clobbers `x3`).
     fn dict_guard(&mut self, value: Gpr, slow: Label) {
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X3, value, 47));
-        self.asm.imm(X16, DICT_HI);
-        self.asm.put(a::cmp(X, X3, X16, Shift::Lsl, 0));
+        self.asm.tag(X3, value);
+        self.asm.cmp_tag(X3, DICT_HI);
         self.asm.b_cond(Cond::Ne, slow);
     }
 
@@ -3661,9 +3647,8 @@ impl Compiler<'_, '_> {
         if !self.load(X0, Operand::R(source)) {
             return false;
         }
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X1, X0, 47));
-        self.asm.imm(X16, HEAP_HI);
-        self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+        self.asm.tag(X1, X0);
+        self.asm.cmp_tag(X1, HEAP_HI);
         self.asm.b_cond(Cond::Lo, slow);
         self.asm
             .put(a::logical_imm(Logic::And, X, X1, X0, Value::PAYLOAD_MASK));
@@ -3714,9 +3699,8 @@ impl Compiler<'_, '_> {
     /// instruction at `pc` published (its `None` result to `R[dest]`, if given). Anything else
     /// goes to `slow`.
     fn append(&mut self, pc: usize, len: usize, slow: Label, dest: Option<usize>) {
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
-        self.asm.imm(X16, LIST_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.tag(X2, X0);
+        self.asm.cmp_tag(X2, LIST_HI);
         self.asm.b_cond(Cond::Ne, slow);
         self.asm
             .put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
@@ -3829,14 +3813,12 @@ impl Compiler<'_, '_> {
         let slow = self.slow(pc, len);
         let call = self.asm.label();
         self.asm.ldr(X0, BASE, source as i64 * 8);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
+        self.asm.tag(X2, X0);
         for tag in [LIST_HI, TUPLE_HI, STR_HI, DICT_HI] {
-            self.asm.imm(X16, tag);
-            self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+            self.asm.cmp_tag(X2, tag);
             self.asm.b_cond(Cond::Eq, call);
         }
-        self.asm.imm(X16, HEAP_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.cmp_tag(X2, HEAP_HI);
         self.asm.b_cond(Cond::Lo, slow);
         self.asm
             .put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
@@ -3928,9 +3910,8 @@ impl Compiler<'_, '_> {
         if !self.load(X0, Operand::R(ins.b())) {
             return false;
         }
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X1, X0, 47));
-        self.asm.imm(X16, HEAP_HI);
-        self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+        self.asm.tag(X1, X0);
+        self.asm.cmp_tag(X1, HEAP_HI);
         self.asm.b_cond(Cond::Lo, slow);
         self.asm
             .put(a::logical_imm(Logic::And, X, X1, X0, Value::PAYLOAD_MASK));
@@ -3950,9 +3931,8 @@ impl Compiler<'_, '_> {
         self.asm.ldr(X4, X1, SEQ_INDEX);
         self.asm.put(a::cmn_imm(X, X4, 1, false));
         self.asm.b_cond(Cond::Eq, next);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X5, X3, 47));
-        self.asm.imm(X17, STR_HI);
-        self.asm.put(a::cmp(X, X5, X17, Shift::Lsl, 0));
+        self.asm.tag(X5, X3);
+        self.asm.cmp_tag(X5, STR_HI);
         self.asm.b_cond(Cond::Ne, slow);
         self.asm
             .put(a::logical_imm(Logic::And, X, X5, X3, Value::PAYLOAD_MASK));
@@ -4012,14 +3992,12 @@ impl Compiler<'_, '_> {
             PairAddr::Offset(X1, RANGE_CURRENT),
         ));
         self.asm.ldr(X5, X1, RANGE_REMAINING);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X7, X4, 47));
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X6, X5, 47));
-        self.asm.imm(X16, INT_HI);
-        self.asm.put(a::cmp(X, X16, X3, Shift::Lsr, 47));
-        self.asm
-            .put(a::ccmp(false, X, X7, CcmpOperand::Reg(X16), 0, Cond::Eq));
-        self.asm
-            .put(a::ccmp(false, X, X6, CcmpOperand::Reg(X16), 0, Cond::Eq));
+        self.asm.tag(X8, X4);
+        self.asm.tag(X6, X5);
+        // Step and current must have the same tag, and it (and remaining) must be int.
+        self.asm.put(a::cmp(X, X8, X3, Shift::Asr, 47));
+        self.asm.and_cmp_tag(X8, INT_HI);
+        self.asm.and_cmp_tag(X6, INT_HI);
         self.asm.b_cond(Cond::Ne, slow);
         // The remaining count, shifted to the top: negative takes the generic step, zero is
         // exhaustion (nothing changes).
@@ -4030,7 +4008,7 @@ impl Compiler<'_, '_> {
         self.asm
             .put(a::add_shifted(AddSub::Adds, X, X7, X7, X4, Shift::Lsl, 17));
         self.asm.b_cond(Cond::Vs, slow);
-        self.asm.box_shifted(X7);
+        self.asm.box_shifted(X7, X8);
         self.asm.str(X7, X1, RANGE_CURRENT);
         // A positive immediate count minus one never borrows into the tag.
         self.asm.put(a::add_imm(AddSub::Sub, X, X5, X5, 1, false));
@@ -4134,9 +4112,8 @@ impl Compiler<'_, '_> {
         self.asm.mem(IntMem::LdrW, X12, TH, TH_POLL);
         self.asm.cbz(true, W, X12, slow);
         self.asm.ldr(X0, BASE, delegate as i64 * 8);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X1, X0, 47));
-        self.asm.imm(X16, HEAP_HI);
-        self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+        self.asm.tag(X1, X0);
+        self.asm.cmp_tag(X1, HEAP_HI);
         self.asm.b_cond(Cond::Lo, slow);
         self.asm
             .put(a::logical_imm(Logic::And, X, X1, X0, Value::PAYLOAD_MASK));
@@ -4576,9 +4553,8 @@ impl Compiler<'_, '_> {
         let (raise, off, general) = (self.asm.label(), self.asm.label(), self.asm.label());
         // A dict iterator's leaf steps first ([`dict_leaf`]: nothing published).
         self.asm.ldr(X1, BASE, source as i64 * 8);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X1, 47));
-        self.asm.imm(X16, HEAP_HI);
-        self.asm.put(a::cmp(X, X2, X16, Shift::Lsl, 0));
+        self.asm.tag(X2, X1);
+        self.asm.cmp_tag(X2, HEAP_HI);
         self.asm.b_cond(Cond::Ne, general);
         self.asm
             .put(a::logical_imm(Logic::And, X, X2, X1, Value::PAYLOAD_MASK));
@@ -4664,9 +4640,8 @@ impl Compiler<'_, '_> {
     /// keys version is `version`.
     fn dict_version(&mut self, function: Gpr, field: i64, version: u32, slow: Label) {
         self.asm.ldr(X2, function, field);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X4, X2, 47));
-        self.asm.imm(X16, DICT_HI);
-        self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
+        self.asm.tag(X4, X2);
+        self.asm.cmp_tag(X4, DICT_HI);
         self.asm.b_cond(Cond::Ne, slow);
         self.asm
             .put(a::logical_imm(Logic::And, X, X2, X2, Value::PAYLOAD_MASK));
@@ -4718,9 +4693,8 @@ impl Compiler<'_, '_> {
                     gprs += 1;
                 }
                 SigArg::Bool => {
-                    self.asm.put(a::shift_imm(Shift::Lsr, X, X10, X9, 47));
-                    self.asm.imm(X16, BOOL_HI);
-                    self.asm.put(a::cmp(X, X10, X16, Shift::Lsl, 0));
+                    self.asm.tag(X10, X9);
+                    self.asm.cmp_tag(X10, BOOL_HI);
                     self.asm.b_cond(Cond::Ne, generic);
                     self.asm
                         .put(a::logical_imm(Logic::And, X, reg(gprs), X9, 1));
@@ -4729,8 +4703,7 @@ impl Compiler<'_, '_> {
                 SigArg::F64 | SigArg::F32 => {
                     let double = freg(fprs);
                     fprs += 1;
-                    self.asm.put(a::shift_imm(Shift::Lsr, X, X10, X9, 47));
-                    self.asm.imm(X16, INT_HI);
+                    self.asm.tag(X10, X9);
                     self.load_double(X9, X10, double, generic);
                     if kind == SigArg::F32 {
                         self.asm.put(Ok(a::fcvt_s_from_d(double, double)));
@@ -4738,9 +4711,8 @@ impl Compiler<'_, '_> {
                 }
                 _ => {
                     let (low, high) = int_range(kind).unwrap_or((i64::MIN, i64::MAX));
-                    self.asm.put(a::shift_imm(Shift::Lsr, X, X10, X9, 47));
-                    self.asm.imm(X16, INT_HI);
-                    self.asm.put(a::cmp(X, X10, X16, Shift::Lsl, 0));
+                    self.asm.tag(X10, X9);
+                    self.asm.cmp_tag(X10, INT_HI);
                     if python_ints {
                         self.asm.b_cond(Cond::Ne, generic);
                         self.asm.sext(X12, X9);
@@ -4857,10 +4829,7 @@ impl Compiler<'_, '_> {
                     _ => (false, 32),
                 };
                 self.asm.put(int(signed, bits));
-                self.asm
-                    .put(a::logical_imm(Logic::And, X, X0, X0, Value::PAYLOAD_MASK));
-                self.asm.imm(X16, INT_HI << 47);
-                self.asm.put(a::logical_reg(Logic::Orr, X, X0, X0, X16, Shift::Lsl, 0));
+                self.asm.box_native_int(X0);
             }
             SigRet::I64 | SigRet::U64 | SigRet::Ptr => {
                 // The immediate when in range, else the nearest float.
@@ -4873,14 +4842,8 @@ impl Compiler<'_, '_> {
                     self.asm.put(a::tst_imm(X, X0, !((1 << 46) - 1)));
                 }
                 self.asm.put(a::fmov_to_gpr(X17, D0));
-                self.asm
-                    .put(a::logical_imm(Logic::And, X, X16, X0, Value::PAYLOAD_MASK));
-                self.asm
-                    .put(a::logical_imm(Logic::Orr, X, X16, X16, 0xfff8 << 48));
-                self.asm
-                    .put(a::logical_imm(Logic::Orr, X, X16, X16, 1 << 47));
-                self.asm
-                    .put(a::cond_select(CondSel::Csel, X, X0, X16, X17, Cond::Eq));
+                self.asm.box_native_int(X0);
+                self.asm.put(a::cond_select(CondSel::Csel, X, X0, X0, X17, Cond::Eq));
             }
             SigRet::F32 | SigRet::F64 => {
                 if ret == SigRet::F32 {
@@ -5116,25 +5079,22 @@ impl Compiler<'_, '_> {
         if (aux == length || aux == ordinal) && count == 1 {
             let have = self.asm.label();
             self.asm.ldr(X0, BASE, window as i64 * 8);
-            self.asm.put(a::shift_imm(Shift::Lsr, X, X2, X0, 47));
+            self.asm.tag(X2, X0);
             self.asm
                 .put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
-            self.asm.imm(X17, STR_HI);
-            self.asm.put(a::cmp(X, X2, X17, Shift::Lsl, 0));
+            self.asm.cmp_tag(X2, STR_HI);
             if aux == length {
                 let (not_str, not_list) = (self.asm.label(), self.asm.label());
                 self.asm.b_cond(Cond::Ne, not_str);
                 self.asm.ldr(X4, X3, STR_LENGTH);
                 self.asm.b(Target::Label(have));
                 self.asm.bind(not_str);
-                self.asm.imm(X17, LIST_HI);
-                self.asm.put(a::cmp(X, X2, X17, Shift::Lsl, 0));
+                self.asm.cmp_tag(X2, LIST_HI);
                 self.asm.b_cond(Cond::Ne, not_list);
                 self.asm.ldr(X4, X3, LIST_LEN);
                 self.asm.b(Target::Label(have));
                 self.asm.bind(not_list);
-                self.asm.imm(X17, TUPLE_HI);
-                self.asm.put(a::cmp(X, X2, X17, Shift::Lsl, 0));
+                self.asm.cmp_tag(X2, TUPLE_HI);
                 self.asm.b_cond(Cond::Ne, call);
                 self.asm.ldr(X4, X3, TUPLE_LEN);
             } else {
@@ -5152,9 +5112,7 @@ impl Compiler<'_, '_> {
             }
             self.asm.bind(have);
             // A length or code point is far below 2**46: the immediate int's tag on top.
-            self.asm.imm(X16, INT_HI << 47);
-            self.asm
-                .put(a::logical_reg(Logic::Orr, X, X4, X4, X16, Shift::Lsl, 0));
+            self.asm.box_native_int(X4);
             self.asm.str(X4, BASE, dest as i64 * 8);
             self.asm.b(Target::Label(done));
         }
@@ -5184,12 +5142,10 @@ impl Compiler<'_, '_> {
         let (quick, answer) = (self.asm.label(), self.asm.label());
         self.asm.ldr(X1, BASE, window as i64 * 8);
         self.asm.ldr(X2, BASE, (window as i64 + 1) * 8);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X3, X1, 47));
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X4, X2, 47));
-        self.asm.imm(X16, HEAP_HI);
-        self.asm.put(a::cmp(X, X3, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Ne, quick);
-        self.asm.put(a::cmp(X, X4, X16, Shift::Lsl, 0));
+        self.asm.tag(X3, X1);
+        self.asm.tag(X4, X2);
+        self.asm.cmp_tag(X3, HEAP_HI);
+        self.asm.and_cmp_tag(X4, HEAP_HI);
         self.asm.b_cond(Cond::Ne, quick);
         self.asm
             .put(a::logical_imm(Logic::And, X, X3, X1, Value::PAYLOAD_MASK));
@@ -5438,9 +5394,8 @@ impl Compiler<'_, '_> {
         bound: Label,
     ) {
         self.asm.ldr(X0, BASE, (ins.b() as i64 - 2) * 8);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X1, X0, 47));
-        self.asm.imm(X16, FUNC_HI);
-        self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+        self.asm.tag(X1, X0);
+        self.asm.cmp_tag(X1, FUNC_HI);
         self.asm.b_cond(Cond::Ne, bound);
         self.enter_frame(pc, len, ins, window, nargs, arity, slow, None);
     }
@@ -5458,8 +5413,7 @@ impl Compiler<'_, '_> {
         slow: Label,
         shift: bool,
     ) {
-        self.asm.imm(X16, HEAP_HI);
-        self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+        self.asm.cmp_tag(X1, HEAP_HI);
         self.asm.b_cond(Cond::Lo, slow);
         self.asm
             .put(a::logical_imm(Logic::And, X, X2, X0, Value::PAYLOAD_MASK));
@@ -5469,9 +5423,8 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.ldr(X9, X2, BoundMethod::RECEIVER_OFFSET as i64);
         self.asm.ldr(X0, X2, BoundMethod::FUNCTION_OFFSET as i64);
-        self.asm.put(a::shift_imm(Shift::Lsr, X, X1, X0, 47));
-        self.asm.imm(X16, FUNC_HI);
-        self.asm.put(a::cmp(X, X1, X16, Shift::Lsl, 0));
+        self.asm.tag(X1, X0);
+        self.asm.cmp_tag(X1, FUNC_HI);
         self.asm.b_cond(Cond::Ne, slow);
         self.enter_frame(pc, len, ins, ins.b(), given + 1, FUNC_RECEIVER_ARITY, slow, Some(shift));
     }

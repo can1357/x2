@@ -7,7 +7,9 @@
 //! Register conventions (see the plan's section 6.2): `r12` holds the `VmCtx`, `r13`/`r14`
 //! cache the base and byte size of memory 0, `r11` and `xmm15` are scratch, `rbp` is the frame
 //! pointer. Operand values live in `rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8`-`r10` and
-//! `xmm0`-`xmm14`; `rbx` and `r15` hold pinned integer locals when needed.
+//! `xmm0`-`xmm14`; `rbx` and `r15` hold pinned integer locals when needed. Functions
+//! without returning calls can also pin locals in caller-saved GPRs and XMMs; their
+//! expression register pool excludes those homes.
 //!
 //! Internal calling convention: integer and reference parameters in `rdi`, `rsi`, `rdx`,
 //! `rcx`, `r8`, `r9`, float parameters in `xmm0`-`xmm7` (each class counted separately), the
@@ -33,8 +35,8 @@ use isa::x64::CpuFeatures;
 
 use super::asm_x64::{FP_SCRATCH, SCRATCH, X64Buf, patch_module_calls};
 use super::vstack::{
-    ControlFrame, CtrlKind, FrameLayout, Label, LocalHome, LocalPlan, Move, StackSlot, VStack,
-    ValLoc,
+    ControlFrame, CtrlKind, FrameLayout, Label, LocalHome, LocalPlan, Move, RegPool, StackSlot,
+    VStack, ValLoc, X64_ALLOCATABLE_FPRS, X64_ALLOCATABLE_GPRS,
 };
 use crate::runtime::vmctx::{
     IMPORT_FUNC_SIZE, OFF_GLOBALS, OFF_HELPER_CALL_HOST, OFF_HELPER_DATA_DROP,
@@ -462,10 +464,14 @@ struct CallNeeds {
     /// Whether some call may switch `VmCtx` (imported functions, `call_indirect`), needing a
     /// save slot for the caller's.
     save_vmctx: bool,
+    /// Includes returning helper calls, but not non-returning cold trap stubs.
+    has_calls: bool,
+    /// Nested control frames can force stack canonicalization regardless of register pressure.
+    nested_control: bool,
 }
 
 impl CallNeeds {
-    fn scan(module: &Module, ops: &[Op]) -> CResult<Self> {
+    fn scan(module: &Module, cpu: CpuFeatures, ops: &[Op]) -> CResult<Self> {
         let mut needs = Self::default();
         for op in ops {
             let (ty, may_switch) = match *op {
@@ -480,8 +486,26 @@ impl CallNeeds {
                         .ok_or_else(|| internal("call_indirect type"))?,
                     true,
                 ),
-                _ => continue,
+                Op::Block(_) | Op::Loop(_) | Op::If(_) => {
+                    needs.nested_control = true;
+                    continue;
+                }
+                _ => {
+                    needs.has_calls = needs.has_calls || match *op {
+                        Op::TableGet(t) => !super::is_private_table(module, t),
+                        Op::I32Popcnt | Op::I64Popcnt => cpu.popcnt().is_none(),
+                        Op::F32Ceil | Op::F32Floor | Op::F32Trunc | Op::F32Nearest
+                        | Op::F64Ceil | Op::F64Floor | Op::F64Trunc | Op::F64Nearest => cpu.sse41().is_none(),
+                        Op::RefFunc(_) | Op::TableSet(_) | Op::TableInit { .. } | Op::ElemDrop(_)
+                        | Op::TableCopy { .. } | Op::TableGrow(_) | Op::TableFill(_)
+                        | Op::MemoryGrow(_) | Op::MemoryInit { .. } | Op::DataDrop(_)
+                        | Op::MemoryCopy { .. } | Op::MemoryFill(_) => true,
+                        _ => false,
+                    };
+                    continue;
+                }
             };
+            needs.has_calls = true;
             needs.stack_args = needs.stack_args.max(stack_arg_words(&ty.params));
             let ret_words = if fits_in_regs(&ty.results) { 0 } else { ty.results.len() };
             let words = if may_switch {
@@ -624,18 +648,6 @@ enum DivOp {
     RemU,
 }
 
-/// Multiplier, post-shift, and add correction for unsigned constant division.
-fn unsigned_magic(divisor: u64, bits: u32) -> (u64, u8, bool) {
-    let shift = divisor.ilog2();
-    let scale = 1u128 << (bits + shift);
-    let d = u128::from(divisor);
-    let (mut magic, rem) = (scale / d, scale % d);
-    let add = d - rem >= 1u128 << shift;
-    if add {
-        magic = 2 * magic + u128::from(2 * rem >= d);
-    }
-    ((magic + 1) as u64, shift as u8, add)
-}
 
 const fn int_const(ty: ValType, bits: u64) -> ValLoc {
     if is32(ty) { ValLoc::ConstI32(bits as i32) } else { ValLoc::ConstI64(bits as i64) }
@@ -821,12 +833,12 @@ impl<'a> FuncCompiler<'a> {
         {
             return Err(internal("local types do not match the signature"));
         }
-        let needs = CallNeeds::scan(module, ops)?;
+        let needs = CallNeeds::scan(module, cpu, ops)?;
         let has_ret_buf = !fits_in_regs(&ty.results);
         let max_depth = vf
             .max_stack_depth
             .max(u32::try_from(ty.results.len()).map_err(|_| internal("too many results"))?);
-        let locals = LocalPlan::build(TargetArch::X64, &vf.local_types, ops);
+        let locals = LocalPlan::build_x64(&vf.local_types, ops, !needs.has_calls);
         let layout = FrameLayout::with_saved_area(
             vf.total_locals,
             max_depth,
@@ -838,8 +850,31 @@ impl<'a> FuncCompiler<'a> {
         vs.reset(layout);
         let out_buf = layout.out_ret_buf_offset();
         let vmctx_save = out_buf + 8 * needs.buf_words as i32;
-        let frameless = !vf.has_calls && layout.total_frame_size() == 0
-            && locals.saved_gprs().is_empty() && locals.saved_fprs().is_empty();
+        let mut gprs = X64_ALLOCATABLE_GPRS;
+        let mut fprs = X64_ALLOCATABLE_FPRS;
+        let mut all_pinned = true;
+        if !needs.has_calls {
+            for idx in 0..vf.total_locals {
+                match locals.home(&layout, idx) {
+                    LocalHome::Gpr(r) => gprs &= !(1 << r),
+                    LocalHome::Fpr(r) => fprs &= !(1 << r),
+                    LocalHome::Stack(_) => all_pinned = false,
+                }
+            }
+        }
+        if vs.regs().allocatable_gprs() != gprs || vs.regs().allocatable_fprs() != fprs {
+            *vs.regs_mut() = RegPool::new(gprs, fprs);
+        }
+        // Single-result function exits merge directly into rax/xmm0. Without nested
+        // merges, each stack value needs at most one register, even when snapshotting a
+        // local. Reserve two extra GPRs for the largest transient (magic division uses
+        // four registers while consuming two operands). Fixed-register evictions move
+        // to free registers before resorting to a spill.
+        let register_budget = gprs.count_ones().min(fprs.count_ones());
+        let register_only = !needs.nested_control && ty.results.len() <= 1 && all_pinned
+            && locals.saved_area_bytes() == 0 && max_depth.saturating_add(2) <= register_budget
+            && stack_arg_words(&ty.params) == 0;
+        let frameless = !needs.has_calls && (layout.total_frame_size() == 0 || register_only);
         let mut c = Self {
             module,
             cpu,
@@ -860,7 +895,10 @@ impl<'a> FuncCompiler<'a> {
             frameless,
             keep_flags: false,
         };
-        c.prologue(ty)?;
+        if !frameless {
+            c.prologue_frame()?;
+        }
+        c.init_locals(ty);
         let start_label = c.buf.new_label();
         let end_label = c.buf.new_label();
         c.vs.push_control(ControlFrame {
@@ -924,19 +962,13 @@ impl<'a> FuncCompiler<'a> {
     // -----------------------------------------------------------------------------------------
     // Prologue, epilogue, traps.
 
-    fn prologue(&mut self, ty: &FuncType) -> CResult {
-        if self.frameless {
-            return Ok(());
-        }
+    fn prologue_frame(&mut self) -> CResult {
         let layout = *self.vs.layout();
         let total = disp(u64::from(layout.total_frame_size()))?;
         prologue_enter(self.buf);
         // Stack-overflow check before touching the new frame. `rsp` is 16-byte aligned after
         // `push rbp` and `total` is a multiple of 16, so it stays aligned at every call.
-        self.buf.emit(|e| e.mov_rr(Width::W64, SCRATCH, Gpr::RSP));
-        if total != 0 {
-            self.buf.emit(|e| e.alu_ri(Alu::Sub, Width::W64, SCRATCH, total));
-        }
+        self.buf.emit(|e| e.lea(Width::W64, SCRATCH, at(Gpr::RSP, -total)));
         self.buf.emit(|e| e.alu_rm(Alu::Cmp, Width::W64, SCRATCH, at(VMCTX, OFF_STACK_LIMIT)));
         let overflow = self.trap(TrapCode::StackOverflow);
         self.buf.jcc(Cond::B, overflow)?;
@@ -955,43 +987,44 @@ impl<'a> FuncCompiler<'a> {
             let slot = frame(layout.ret_buf_slot_offset());
             self.buf.emit(|e| e.mov_mr(Width::W64, slot, RET_BUF));
         }
-        for (i, (loc, &pty)) in arg_locs(&ty.params).zip(ty.params.iter()).enumerate() {
-            let idx = i as u32;
-            match self.locals.home(&layout, idx) {
-                LocalHome::Gpr(dst) => {
-                    let dst = g(dst);
-                    let w = width(pty);
-                    match loc {
-                        ArgLoc::Gpr(r) => self.buf.emit(|e| e.mov_rr(w, dst, r)),
-                        ArgLoc::Xmm(_) => return Err(internal("float parameter pinned to GPR")),
-                        ArgLoc::Stack(k) => {
-                            let src = frame(FrameLayout::in_stack_arg_offset(k));
-                            self.buf.emit(|e| e.mov_rm(w, dst, src));
-                        }
-                    }
-                }
-                LocalHome::Fpr(dst) => {
-                    let src = match loc {
-                        ArgLoc::Gpr(r) => ValLoc::Gpr(r.code()),
-                        ArgLoc::Xmm(x) => ValLoc::Fpr(x.code()),
-                        ArgLoc::Stack(k) => ValLoc::Stack(FrameLayout::in_stack_arg_offset(k)),
-                    };
-                    self.load_fpr(pty, src, xr(dst));
-                }
+        Ok(())
+    }
+
+    fn init_locals(&mut self, ty: &FuncType) {
+        let layout = *self.vs.layout();
+        // An incoming argument register may be another parameter's home. Only writes
+        // to such registers must wait until all the other arguments have been read.
+        let mut pending = [None; ARG_GPRS.len() + NUM_ARG_XMMS as usize];
+        let mut count = 0;
+        for (i, (arg, &pty)) in arg_locs(&ty.params).zip(ty.params.iter()).enumerate() {
+            let from = match arg {
+                ArgLoc::Gpr(r) => ValLoc::Gpr(r.code()),
+                ArgLoc::Xmm(x) => ValLoc::Fpr(x.code()),
+                ArgLoc::Stack(k) => ValLoc::Stack(FrameLayout::in_stack_arg_offset(k)),
+            };
+            let to = match self.locals.home(&layout, i as u32) {
+                LocalHome::Gpr(r) => ValLoc::Gpr(r),
+                LocalHome::Fpr(r) => ValLoc::Fpr(r),
                 LocalHome::Stack(off) => {
-                    let local = frame(off);
-                    match loc {
-                        ArgLoc::Gpr(r) => self.buf.emit(|e| e.mov_mr(Width::W64, local, r)),
-                        ArgLoc::Xmm(x) => self.store(pty, ValLoc::Fpr(x.code()), local),
-                        ArgLoc::Stack(k) => {
-                            let src = frame(FrameLayout::in_stack_arg_offset(k));
-                            self.buf.emit(|e| e.mov_rm(Width::W64, SCRATCH, src));
-                            self.buf.emit(|e| e.mov_mr(Width::W64, local, SCRATCH));
-                        }
-                    }
+                    self.store(pty, from, frame(off));
+                    continue;
+                }
+            };
+            if from != to {
+                let overlaps_args = match to {
+                    ValLoc::Gpr(r) => ARG_GPRS.contains(&g(r)),
+                    ValLoc::Fpr(r) => r < NUM_ARG_XMMS,
+                    _ => unreachable!(),
+                };
+                if overlaps_args {
+                    pending[count] = Some((StackSlot { ty: pty, loc: from }, to));
+                    count += 1;
+                } else {
+                    self.transfer(pty, from, to);
                 }
             }
         }
+        self.parallel_copies(&mut pending[..count]);
         let num_params = ty.params.len() as u32;
         if layout.num_locals() > num_params {
             let mut zeroed_scratch = false;
@@ -1015,7 +1048,6 @@ impl<'a> FuncCompiler<'a> {
                 }
             }
         }
-        Ok(())
     }
 
     /// Moves the results (in their merge locations) to their ABI locations and returns.
@@ -1219,6 +1251,7 @@ impl<'a> FuncCompiler<'a> {
 
     /// Emits the transfer of a value of `ty` from `from` to `to`.
     fn transfer(&mut self, ty: ValType, from: ValLoc, to: ValLoc) {
+        debug_assert!(!self.frameless || !matches!((from, to), (ValLoc::Stack(_), _) | (_, ValLoc::Stack(_))));
         match to {
             ValLoc::Gpr(r) => self.load_gpr(ty, from, g(r)),
             ValLoc::Fpr(r) => self.load_fpr(ty, from, xr(r)),
@@ -1442,6 +1475,10 @@ impl<'a> FuncCompiler<'a> {
     /// Calls helper `off` with `args` (operands already spilled), pushing its result of type
     /// `ret`; `reload` refreshes the cached memory size afterwards.
     fn helper(&mut self, off: i32, args: &[HArg], ret: Option<ValType>, reload: bool) -> CResult {
+        // Keep CallNeeds::scan in sync with lowering: returning calls require a
+        // checked frame and cannot have live caller-saved local homes.
+        debug_assert!(!self.frameless && self.vs.regs().allocatable_gprs() == X64_ALLOCATABLE_GPRS
+            && self.vs.regs().allocatable_fprs() == X64_ALLOCATABLE_FPRS);
         let (mut gi, mut fi) = (0usize, 0u8);
         for &arg in args {
             let dst = *ARG_GPRS.get(gi).ok_or_else(|| internal("too many helper arguments"))?;
@@ -1749,14 +1786,6 @@ impl FuncCompiler<'_> {
     /// Moves arguments to their ABI locations: stack words first, then parallel register
     /// copies, then loads from constants and frame slots.
     fn setup_args(&mut self, ty: &FuncType, args: &[StackSlot]) -> CResult {
-        fn reg_bit(loc: ValLoc) -> u32 {
-            match loc {
-                ValLoc::Gpr(r) => 1 << r,
-                ValLoc::Fpr(r) => 1 << (16 + r),
-                _ => 0,
-            }
-        }
-
         let total = disp(u64::from(self.vs.layout().total_frame_size()))?;
         let mut pending = [None; ARG_GPRS.len() + NUM_ARG_XMMS as usize];
         let mut count = 0;
@@ -1775,7 +1804,18 @@ impl FuncCompiler<'_> {
                 count += 1;
             }
         }
-        let pending = &mut pending[..count];
+        self.parallel_copies(&mut pending[..count]);
+        Ok(())
+    }
+
+    fn parallel_copies(&mut self, pending: &mut [Option<(StackSlot, ValLoc)>]) {
+        fn reg_bit(loc: ValLoc) -> u32 {
+            match loc {
+                ValLoc::Gpr(r) => 1 << r,
+                ValLoc::Fpr(r) => 1 << (16 + r),
+                _ => 0,
+            }
+        }
         loop {
             let mut sources = pending.iter().flatten().fold(0, |set, (s, _)| set | reg_bit(s.loc));
             if sources == 0 {
@@ -1813,7 +1853,6 @@ impl FuncCompiler<'_> {
         for (slot, to) in pending.iter().flatten() {
             self.transfer(slot.ty, slot.loc, *to);
         }
-        Ok(())
     }
 
     /// `lea r10, [out_buf]` when the results of `ty` come back through the return buffer.
@@ -2425,7 +2464,7 @@ impl FuncCompiler<'_> {
 
         // Granlund–Montgomery unsigned quotient; for signed division, apply it to the
         // unsigned magnitude and restore the quotient/remainder sign after the multiply.
-        let (magic, shift, add) = unsigned_magic(d, bits);
+        let (magic, shift, add) = super::unsigned_magic(d, bits);
         let (rax, rdx) = (Gpr::RAX, Gpr::RDX);
         if lhs.loc != ValLoc::Gpr(rax.code()) {
             let mv = self.vs.take_specific_gpr(rax.code(), None);
@@ -2708,6 +2747,10 @@ impl FuncCompiler<'_> {
     fn float_rhs(&mut self, slot: StackSlot) -> (Xmm, bool) {
         if let ValLoc::Fpr(r) = slot.loc {
             (xr(r), true)
+        } else if let ValLoc::Local(idx) = slot.loc
+            && let Some(r) = self.locals.pinned_fpr(idx)
+        {
+            (xr(r), false)
         } else {
             self.load_fpr(slot.ty, slot.loc, FP_SCRATCH);
             (FP_SCRATCH, false)
@@ -2719,7 +2762,14 @@ impl FuncCompiler<'_> {
         let single = is32(ty);
         let rhs = self.pop()?;
         let lhs = self.pop()?;
-        let dst = self.fpr_of(lhs);
+        // An accumulator can be updated directly in its XMM home unless the stack
+        // still carries an older snapshot of that local.
+        let update = match (lhs.loc, self.peek_next_op()) {
+            (ValLoc::Local(idx), Some(Op::LocalSet(to) | Op::LocalTee(to))) if idx == *to =>
+                self.locals.pinned_fpr(idx).filter(|_| !self.vs.slots().iter().any(|s| s.loc == lhs.loc)),
+            _ => None,
+        };
+        let dst = update.unwrap_or_else(|| self.fpr_of(lhs));
         let d = xr(dst);
         if let Some(mem) = self.stack_mem(rhs.loc) {
             if single {
@@ -2739,7 +2789,13 @@ impl FuncCompiler<'_> {
             self.sse_rr(single, op, d, src);
         }
         self.vs.release_loc(rhs.loc);
-        self.push_fpr(ty, dst);
+        if update.is_some() {
+            if matches!(self.consume_next_op(), Some(Op::LocalTee(_))) {
+                self.vs.push(ty, lhs.loc);
+            }
+        } else {
+            self.push_fpr(ty, dst);
+        }
         Ok(())
     }
 

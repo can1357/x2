@@ -1,5 +1,5 @@
-//! Exercise each BMI dispatch independently, including on non-x86 hosts. The forced code
-//! is only assembled and decoded, never executed.
+//! Inspect x86-64 instruction selection and cold paths, including on non-x86 hosts.
+//! The forced code is only assembled and decoded, never executed.
 
 use gc::{Heap, HeapConfig};
 use jit::asm::x64::X64;
@@ -58,6 +58,53 @@ fn listing(buf: &[u8], marks: &Marks, n: u16) -> Vec<isa::Text> {
     panic!("IR {n} emitted no code");
 }
 
+fn input(alloc: Option<AllocFast>) -> Input<'static> {
+    Input {
+        calls: jit::helpers::table(),
+        code_addr: 0,
+        parent: None,
+        link: None,
+        rebase: false,
+        uprec: None,
+        downrec: None,
+        alloc,
+        room_check: None,
+        marks: true,
+        samples: 0,
+    }
+}
+
+#[test]
+fn cold_barrier_preserves_an_invariant_used_only_before_it() {
+    let mut ir = jit::ir::parse::parse("trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > flt SLOAD #0 #0x1
+0003 > list SLOAD #1 #0x1
+snap 1 ins 0004 pc 0 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
+0004 > nil LOOP
+0005 nil XSTORE 0000 0002
+0006 nil OBAR 0003
+").expect("IR");
+    let mut buf = [0; 4096];
+    let backend = X64::new(&mut buf, 0, 1, 0, CpuFeatures::BASELINE);
+    let (assembled, _) = assemble(&mut ir, backend, input(None)).expect("assembles");
+    let marks = assembled.marks.expect("instruction ranges");
+    let hot = listing(&buf, &marks, 6);
+    assert!(matches!(hot.as_slice(), [test, branch]
+        if test.starts_with("test ") && branch.starts_with("jne ")));
+
+    // At OBAR in the backwards pass no XMM register is live yet. The call must save and
+    // restore the XMM assigned by XSTORE, or the next iteration stores a clobbered value.
+    let cold = decode_range(&buf, assembled.code_start, assembled.start);
+    assert!(cold.iter().any(|s| s.starts_with("movsd ") && s.contains("[rsp") && s.contains(", xmm")));
+    assert!(cold.iter().any(|s| s.starts_with("movsd xmm") && s.contains("[rsp")));
+}
+
 #[test]
 fn shifts_bit_counts_and_sparse_alloc_gate_cpu_instructions_independently() {
     let heap = Heap::new(HeapConfig {
@@ -75,24 +122,12 @@ fn shifts_bit_counts_and_sparse_alloc_gate_cpu_instructions_independently() {
         let mut ir = jit::ir::parse::parse(TRACE).expect("IR");
         let mut buf = [0; 8192];
         let backend = X64::new(&mut buf, 0, 1, 0, features);
-        let input = Input {
-            calls: jit::helpers::table(),
-            code_addr: 0,
-            parent: None,
-            link: None,
-            rebase: false,
-            uprec: None,
-            downrec: None,
-            alloc: Some(AllocFast {
-                heap: &raw const heap,
-                tuple_type: 0,
-                list_type: 0,
-                dict_type: 0,
-            }),
-            room_check: None,
-            marks: true,
-            samples: 0,
-        };
+        let input = input(Some(AllocFast {
+            heap: &raw const heap,
+            tuple_type: 0,
+            list_type: 0,
+            dict_type: 0,
+        }));
         let (assembled, _) = assemble(&mut ir, backend, input).expect("assembles");
         let marks = assembled.marks.expect("instruction ranges");
         let has = |n, op, suffix| {

@@ -198,7 +198,7 @@ impl Machine {
                 x64::assemble_into(&mut ir, reservation.buffer(), origin, trace_id, input)
                     .map_err(|error: AsmError| Abort(error.reason()))?;
             Ok(Placed {
-                start: assembled.start,
+                start: assembled.code_start,
                 entry: assembled.start,
                 exit_stubs,
                 snapshots: assembled.snapshots,

@@ -59,8 +59,8 @@ fn has_mnemonic(text: &str, mnemonic: &str) -> bool {
     has(text, |insn| insn.split_whitespace().next() == Some(mnemonic))
 }
 
-/// No undecodable bytes. The functions in these fixtures reserve frame slots and return;
-/// every trampoline returns too.
+/// No undecodable bytes or unbalanced frames. Register-only leaves need neither an
+/// `rbp` prologue nor frame-relative operands.
 fn check_well_formed(text: &str, features: CpuFeatures) {
     let unknown: Vec<&str> = text.lines().filter(|line| line.contains(".byte")).collect();
     assert!(
@@ -74,8 +74,11 @@ fn check_well_formed(text: &str, features: CpuFeatures) {
         let header = section.lines().next().unwrap_or("");
         if section.starts_with("func_") {
             funcs += 1;
-            assert!(has(section, |i| i == "push rbp"), "no `push rbp` in {header}:\n{section}");
-            assert!(has(section, |i| i == "pop rbp"), "no `pop rbp` in {header}:\n{section}");
+            let framed = has(section, |i| i == "push rbp");
+            assert_eq!(framed, has(section, |i| i == "pop rbp"), "unbalanced frame in {header}:\n{section}");
+            if !framed {
+                assert!(!has(section, |i| i.contains("rbp")), "frameless function uses rbp in {header}:\n{section}");
+            }
             assert!(has(section, |i| i == "ret"), "no `ret` in {header}:\n{section}");
         } else if section.starts_with("trampoline") {
             trampolines += 1;
@@ -507,6 +510,48 @@ fn float_ops_select_extensions_or_fallbacks() {
     assert!(!has_mnemonic(&base, "roundss"), "baseline must not use roundss");
     assert!(has_mnemonic(&base, "call"), "baseline rounding calls a helper");
     assert_ne!(base, full);
+}
+
+#[test]
+fn leaf_frames_follow_hardware_and_preserve_overlapping_argument_homes() {
+    let mut m = ModuleBuilder::new();
+    let calc = m.func(&[I32, I32], &[I32], |f| {
+        // `b` outranks `a`, reversing the incoming rdi/rsi assignment.
+        f.local_get(0).local_get(1).local_get(1).op(Op::I32Mul).op(Op::I32Sub);
+    });
+    m.export_func("calc", calc);
+    let accum = m.func(&[F64, F64], &[F64], |f| {
+        // The first update must snapshot a; the second may update its XMM in place.
+        f.local_get(0).local_get(0).local_get(1).op(Op::F64Add).local_set(0)
+            .local_get(0).local_get(1).op(Op::F64Mul).local_tee(0).op(Op::F64Sub);
+    });
+    m.export_func("accum", accum);
+    op_func(&mut m, &[F64], F64, Op::F64Floor);
+    op_func(&mut m, &[I32], I32, Op::I32Popcnt);
+    let bytes = m.build();
+    let (base, full) = both(&bytes);
+    for (text, extensions) in [(&base, false), (&full, true)] {
+        let mut functions = text.split("\n;; ").filter(|s| s.starts_with("func_"));
+        let calc = functions.next().unwrap();
+        assert!(!has(calc, |i| i.contains("rbp")), "pure integer leaf:\n{calc}");
+        let accum = functions.next().unwrap();
+        assert!(!has(accum, |i| i.contains("rbp")), "float accumulator leaf:\n{accum}");
+        assert!(has(accum, |i| i.starts_with("mulsd xmm") && !i.contains('[')), "XMM update:\n{accum}");
+        for f in functions {
+            assert_eq!(has(f, |i| i == "push rbp"), !extensions, "helper fallback:\n{f}");
+            assert_eq!(has_mnemonic(f, "call"), !extensions, "helper fallback:\n{f}");
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use wasm::{Imports, Instance, WasmVal};
+        let compiled = Engine::new().compile(&bytes).unwrap();
+        let instance = Instance::new(&compiled, &Imports::new()).unwrap();
+        let result = instance.call("calc", &[WasmVal::I32(25), WasmVal::I32(4)]).unwrap();
+        assert!(matches!(result.as_slice(), [WasmVal::I32(9)]));
+        let result = instance.call("accum", &[WasmVal::F64(3.0), WasmVal::F64(2.0)]).unwrap();
+        assert_eq!(result.as_slice(), &[WasmVal::F64(-7.0)]);
+    }
 }
 
 #[test]

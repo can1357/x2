@@ -30,6 +30,19 @@ fn is_private_table(module: &Module, table_idx: u32) -> bool {
             .any(|export| export.kind == ExportKind::Table && export.index == table_idx)
 }
 
+/// Multiplier, post-shift, and add correction for non-power-of-two unsigned division.
+fn unsigned_magic(divisor: u64, bits: u32) -> (u64, u8, bool) {
+    let shift = divisor.ilog2();
+    let scale = 1u128 << (bits + shift);
+    let d = u128::from(divisor);
+    let (mut magic, rem) = (scale / d, scale % d);
+    let add = d - rem >= 1u128 << shift;
+    if add {
+        magic = 2 * magic + u128::from(2 * rem >= d);
+    }
+    ((magic + 1) as u64, shift as u8, add)
+}
+
 /// Compiles `module` for `arch` using the extensions in `features`.
 ///
 /// # Errors

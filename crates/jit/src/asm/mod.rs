@@ -31,6 +31,7 @@ pub mod snap;
 pub mod x64;
 
 use core::fmt;
+use std::collections::BTreeMap;
 
 use abi::Value;
 
@@ -255,6 +256,16 @@ pub trait Backend: Sized {
     /// True when the backend benefits from pre-interning repeated inline-allocation cursor
     /// and header constants so the register allocator keeps them across allocations.
     const HOIST_ALLOC_CONSTS: bool = false;
+
+    /// Intern backend-only operands before sizing the register allocator's per-ref tables.
+    fn prepare_constants(cx: &mut Asm<'_, Self>) -> Result<(), AsmError> {
+        if Self::HOIST_ALLOC_CONSTS && cx.input.alloc.is_some() {
+            cx.hoisted = Hoisted::collect(
+                cx.ir, cx.input.alloc, cx.loopref, core::iter::empty(), |_| false, |_, _| None,
+            );
+        }
+        Ok(())
+    }
 }
 
 /// What the assembler needs besides the IR.
@@ -471,29 +482,23 @@ pub struct Asm<'a, B: Backend> {
     pub(crate) snappos: Vec<usize>,
     /// What [`Assembled::marks`] reports, with [`Input::marks`].
     pub(crate) marks: Option<Marks>,
-    /// Pre-interned `KPTR` refs for size-class cursors shared by multiple inline allocations.
-    pub(crate) alloc_cursors: Vec<(u64, IrRef)>,
-    /// Pre-interned `KI64` refs for second header words shared by multiple inline allocations.
-    pub(crate) alloc_headers: Vec<(u64, IrRef)>,
+    /// Backend-only constant operands for stores and inline allocations.
+    hoisted: Hoisted,
 }
 
 impl<B: Backend> Asm<'_, B> {
-    /// Pre-interned `KPTR` ref for a shared inline-allocation cursor, if hoisted.
-    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    /// Pre-interned `KPTR` ref for an inline-allocation cursor, if hoisted.
     #[inline]
     pub(crate) fn alloc_cursor_ref(&self, cursor: u64) -> Option<IrRef> {
-        self.alloc_cursors
-            .iter()
-            .find_map(|&(addr, r)| (addr == cursor).then_some(r))
+        let i = self.hoisted.cursors.binary_search_by_key(&cursor, |&(addr, _)| addr).ok()?;
+        Some(self.hoisted.cursors[i].1)
     }
 
-    /// Pre-interned `KI64` ref for a shared inline-allocation header word, if hoisted.
-    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    /// Pre-interned ref with these exact machine bits, if hoisted.
     #[inline]
-    pub(crate) fn alloc_header_ref(&self, header: u64) -> Option<IrRef> {
-        self.alloc_headers
-            .iter()
-            .find_map(|&(word, r)| (word == header).then_some(r))
+    pub(crate) fn alloc_word_ref(&self, word: u64) -> Option<IrRef> {
+        let i = self.hoisted.words.binary_search_by_key(&word, |&(bits, _)| bits).ok()?;
+        Some(self.hoisted.words[i].1)
     }
 }
 
@@ -569,32 +574,73 @@ pub(crate) struct InlineAlloc {
 /// observed, escape, or exit. Inspect final optimized IR, not the recorder's recipe:
 /// DSE or store deferral may have removed one of the original stores. The collector
 /// only runs at mutator safepoints, not between these straight-line machine stores.
-fn initialized_js_prefix(ir: &IrBuf, object: IrRef, count: u16) -> u16 {
-    if count == 0 {
-        return 0;
-    }
+fn initialized_item_prefix(ir: &IrBuf, object: IrRef, count: u16) -> u16 {
+    use crate::ir::Field;
+    use crate::ir::sunk::{SunkTarget, store_target};
+
+    let (base_op, field) = match ir.op(object) {
+        IrOp::NEWTUPLE => (IrOp::FREF, Field::TupleItem0),
+        IrOp::NEWLIST => (IrOp::FLOAD, Field::ListItems),
+        IrOp::NEWCOMPACTDICT => (IrOp::FREF, Field::DictInlineValues),
+        _ => unreachable!(),
+    };
     let mut prefix = 0;
     for at in object.0 + 1..ir.nins().0 {
+        if prefix == count {
+            break;
+        }
         let ins = ir.ins(IrRef(at));
         if ins.t.is_guard() {
             break;
         }
         match ins.op() {
             IrOp::NOP | IrOp::AREF => {}
-            IrOp::FREF if ins.ref1() == object && ins.op2 == crate::ir::field::Field::DictInlineValues as u16 => {}
-            IrOp::ASTORE
-                if !(ir.sink_tags && matches!(ins.r(), RID_SINK | RID_SUNK))
-                    && crate::ir::sunk::dict_store(ir, ins) == Some((object, crate::ir::StoreTarget::DictInline(prefix))) =>
-            {
-                prefix += 1;
-                if prefix == count {
+            op if op == base_op && ins.ref1() == object && ins.op2 == field as u16 => {}
+            IrOp::ASTORE if !(ir.sink_tags && matches!(ins.r(), RID_SINK | RID_SUNK)) => {
+                let Some((owner, target)) = store_target(ir, ins) else { break };
+                let index = match target {
+                    SunkTarget::Item(i) => i,
+                    SunkTarget::DictInline(i) => i64::from(i),
+                    _ => break,
+                };
+                if owner != object || index != i64::from(prefix) {
                     break;
                 }
+                prefix += 1;
             }
             _ => break,
         }
     }
     prefix
+}
+
+#[test]
+fn sequence_prefill_only_skips_stores_before_a_safepoint_that_survive_sinking() {
+    use crate::ir::Field;
+
+    for (op, ty, base_op, field) in [
+        (IrOp::NEWTUPLE, IrType::TUPLE, IrOp::FREF, Field::TupleItem0),
+        (IrOp::NEWLIST, IrType::LIST, IrOp::FLOAD, Field::ListItems),
+    ] {
+        let mut ir = IrBuf::new(1, 0, 0, 0);
+        let object = ir.emit(op, ty.guarded(), 3, 0).expect("room");
+        let base = ir.emit(base_op, IrType::PTR, object.0, field as u16).expect("room");
+        let store = |ir: &mut IrBuf, i| {
+            let k = ir.ki64(i).expect("room");
+            let at = ir.emit(IrOp::AREF, IrType::PTR, base.0, k.0).expect("room");
+            ir.emit(IrOp::ASTORE, IrType::NIL, at.0, IrRef::TRUE.0).expect("room")
+        };
+        store(&mut ir, 0);
+        let deferred = store(&mut ir, 1);
+        ir.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0).expect("room");
+        store(&mut ir, 2);
+        assert_eq!(initialized_item_prefix(&ir, object, 3), 2);
+        ir.sink_tags = true;
+        for r in ir.inst_refs() {
+            ir.ins_mut(r).expect("ins").set_regsp(if r == deferred { RID_SUNK } else { RID_NONE }, 0);
+        }
+        assert_eq!(initialized_item_prefix(&ir, object, 3), 1);
+    }
 }
 
 /// Count the initial inline slots of a `NEWOBJ` guaranteed to be overwritten by straight-line
@@ -702,6 +748,9 @@ fn initializes_bigint_payload(ir: &IrBuf, object: IrRef) -> bool {
 /// finalizer (the header's inline counts, `None` in the bound slots, `UNBOUND` trailing
 /// fields, as `alloc_object` makes it), or a `NEWBIGINT` (from the unreleased cursor).
 /// `None`: the helper only.
+/// A tuple, list or compact dict skips `None` fills only for the contiguous prefix
+/// definitely initialized before any observation; the refill helper still constructs
+/// the whole object before returning.
 ///
 /// A class's finalizer flag can only appear with a namespace change, which bumps the
 /// `type.version` the recorder guards before every `NEWOBJ` (`record::calls::class_call`).
@@ -722,7 +771,8 @@ pub(crate) fn inline_alloc_plan(
             let count = ins.op1;
             let items = size_of::<objects::tuple::Tuple>();
             payload[0] = PayloadRun::words(abi::GcHeader::SIZE, 1, u64::from(count));
-            payload[1] = PayloadRun::words(items, count, none);
+            let prefix = initialized_item_prefix(ir, r, count);
+            payload[1] = PayloadRun::words(items + 8 * usize::from(prefix), count - prefix, none);
             let size = items + 8 * usize::from(count);
             (abi::ObjKind::Tuple, alloc.tuple_type, size, 0)
         }
@@ -744,7 +794,10 @@ pub(crate) fn inline_alloc_plan(
                     runs += 1;
                 }
             }
-            payload[runs] = PayloadRun::words(fresh.items_offset, count, none);
+            let prefix = initialized_item_prefix(ir, r, count);
+            payload[runs] = PayloadRun::words(
+                fresh.items_offset + 8 * usize::from(prefix), count - prefix, none,
+            );
             (abi::ObjKind::List, alloc.list_type, fresh.size, 0)
         }
         IrOp::NEWCOMPACTDICT => {
@@ -764,7 +817,7 @@ pub(crate) fn inline_alloc_plan(
                 | (u64::from(plan.shape) << (8 * (Dict::SHAPE_OFFSET - Dict::MODE_OFFSET)));
             payload[0] = PayloadRun::words(Dict::MODE_OFFSET, 1, flags);
             payload[1] = PayloadRun::words(Dict::LITERAL_OWNER_OFFSET, 1, plan.template.to_bits());
-            let prefix = initialized_js_prefix(ir, r, count);
+            let prefix = initialized_item_prefix(ir, r, count);
             payload[JS_DICT_WORDS] = PayloadRun::words(
                 Dict::INLINE_VALUES_OFFSET + 8 * usize::from(prefix),
                 count - prefix,
@@ -855,6 +908,98 @@ pub(crate) fn inline_alloc_plan(
     })
 }
 
+/// Sorted fast-path operands. `KI64` is the exact machine word; any object it
+/// contains is rooted independently by an original IR constant or the runtime.
+#[derive(Default)]
+struct Hoisted {
+    cursors: Vec<(u64, IrRef)>,
+    words: Vec<(u64, IrRef)>,
+}
+
+impl Hoisted {
+    /// A second static use, or an expensive use in a rolled loop, amortizes the
+    /// register. In a fused constructor image only the cursor is used.
+    fn collect(
+        ir: &mut IrBuf,
+        alloc: Option<AllocFast>,
+        loopref: IrRef,
+        images: impl Iterator<Item = (IrRef, IrRef)>,
+        costly: impl Fn(u64) -> bool,
+        boxed_store: impl Fn(&IrBuf, IrIns) -> Option<u64>,
+    ) -> Self {
+        let mut images = images.peekable();
+        let mut cursors = BTreeMap::new();
+        let mut words = BTreeMap::new();
+        let note = |uses: &mut BTreeMap<u64, bool>, bits, repeated| {
+            uses.entry(bits).and_modify(|again| *again = true).or_insert(repeated);
+        };
+        for r in ir.inst_refs() {
+            while images.next_if(|&(_, end)| end < r).is_some() {}
+            let image = images.peek().is_some_and(|&(start, _)| start <= r);
+            let ins = ir.ins(r);
+            if ir.sink_tags && matches!(ins.r(), RID_SINK | RID_SUNK) {
+                continue;
+            }
+            let in_loop = loopref.0 != 0 && r > loopref;
+            if ins.op().is_memory_store() {
+                if !image && let Some(bits) = boxed_store(ir, ins) {
+                    note(&mut words, bits, in_loop);
+                }
+            } else if ins.op().is_sinkable() && let Some(plan) = inline_alloc_plan(alloc, ir, r) {
+                note(&mut cursors, plan.cursor, in_loop && costly(plan.cursor));
+                if image {
+                    continue;
+                }
+                note(&mut words, plan.header[1], in_loop && costly(plan.header[1]));
+                if !matches!(ins.op(), IrOp::NEWOBJ | IrOp::NEWCELL | IrOp::NEWBIGINT)
+                    && costly(plan.header[0])
+                {
+                    note(&mut words, plan.header[0], in_loop);
+                }
+                for run in &plan.payload {
+                    if run.count != 0 && !run.relative && costly(run.word) {
+                        note(&mut words, run.word, in_loop);
+                    }
+                }
+            }
+        }
+        // After sinking the constant chains are gone. Intern in bulk: one walk of
+        // existing constants, rather than a temporary list and linear scan per word.
+        let repeated = |uses: BTreeMap<u64, bool>| {
+            uses.into_iter().filter_map(|(bits, keep)| keep.then_some((bits, IrRef(0)))).collect()
+        };
+        let mut result = Self { cursors: repeated(cursors), words: repeated(words) };
+        if result.cursors.is_empty() && result.words.is_empty() {
+            return result;
+        }
+        for k in ir.iter_consts() {
+            let table = match ir.op(k) {
+                IrOp::KPTR => &mut result.cursors,
+                IrOp::KI64 => &mut result.words,
+                _ => continue,
+            };
+            if let Ok(i) = table.binary_search_by_key(&ir.payload(k), |&(bits, _)| bits) {
+                table[i].1 = k;
+            }
+        }
+        for (table, op, ty) in [
+            (&mut result.cursors, IrOp::KPTR, IrType::PTR),
+            (&mut result.words, IrOp::KI64, IrType::I64),
+        ] {
+            table.retain_mut(|(bits, r)| {
+                if r.0 == 0 {
+                    let Ok(k) = ir.push_const_raw(IrIns::new(op, ty, 0, 0), Some(*bits)) else {
+                        return false; // No constant slots left: emit the ordinary immediate.
+                    };
+                    *r = k;
+                }
+                true
+            });
+        }
+        result
+    }
+}
+
 /// Assembles `ir` with backend `be`; returns the result and the backend (its emitter holds
 /// the code).
 pub fn assemble<B: Backend>(
@@ -878,48 +1023,7 @@ pub fn assemble<B: Backend>(
         ir.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0)
             .map_err(|_| AsmError::BadIr("trace too long"))?;
     }
-    let mut alloc_cursors: Vec<(u64, IrRef)> = Vec::new();
-    let mut alloc_headers: Vec<(u64, IrRef)> = Vec::new();
-    if B::HOIST_ALLOC_CONSTS && input.alloc.is_some() {
-        let mut cursor_counts: Vec<(u64, u32)> = Vec::new();
-        let mut header_counts: Vec<(u64, u32)> = Vec::new();
-        let sink = ir.sink_tags;
-        for r in ir.inst_refs() {
-            let ins = ir.ins(r);
-            if sink && matches!(ins.r(), RID_SINK | RID_SUNK) {
-                continue;
-            }
-            if let Some(plan) = inline_alloc_plan(input.alloc, ir, r) {
-                if let Some((_, count)) = cursor_counts.iter_mut().find(|(k, _)| *k == plan.cursor) {
-                    *count += 1;
-                } else {
-                    cursor_counts.push((plan.cursor, 1));
-                }
-                let hdr1 = plan.header[1];
-                if let Some((_, count)) = header_counts.iter_mut().find(|(k, _)| *k == hdr1) {
-                    *count += 1;
-                } else {
-                    header_counts.push((hdr1, 1));
-                }
-            }
-        }
-        for (cursor, count) in cursor_counts {
-            if count >= 2
-                && let Ok(kref) = ir.kptr(cursor)
-            {
-                alloc_cursors.push((cursor, kref));
-            }
-        }
-        for (hdr1, count) in header_counts {
-            if count >= 2
-                && let Ok(kref) = ir.ki64(hdr1 as i64)
-            {
-                alloc_headers.push((hdr1, kref));
-            }
-        }
-    }
     let orignins = ir.nins();
-    ir.assembled = true;
     let nsnap = ir.snaps().len();
     // A real NEWDICT stages its boxed pairs in the conservative spill area. The window
     // is shared by all constructors; sunk recipes need no stack slots.
@@ -939,7 +1043,7 @@ pub fn assemble<B: Backend>(
         weak: RegSet::EMPTY,
         phiset: RegSet::EMPTY,
         occupants: [0; 64],
-        uses: vec![UseInfo::default(); usize::from(orignins.0 - first_ref)],
+        uses: Vec::new(),
         first_ref,
         clobbers: Vec::new(),
         runtime_calls: Vec::new(),
@@ -964,8 +1068,7 @@ pub fn assemble<B: Backend>(
         mcloop: None,
         snappos: vec![0; nsnap],
         marks: input.marks.then(Marks::default),
-        alloc_cursors,
-        alloc_headers,
+        hoisted: Hoisted::default(),
     };
     cx.run(nsnap as u32)?;
     let start = cx.be.pos();
@@ -1002,6 +1105,10 @@ pub fn assemble<B: Backend>(
 impl<B: Backend> Asm<'_, B> {
     /// The backward pass.
     fn run(&mut self, nsnap: u32) -> Result<(), AsmError> {
+        B::prepare_constants(self)?;
+        self.first_ref = self.ir.nk().0;
+        self.uses.resize(usize::from(self.orignins.0 - self.first_ref), UseInfo::default());
+        self.ir.assembled = true;
         B::setup(self, nsnap)?;
         self.setup_regsp();
         if self.loopref == IrRef(0) {
@@ -1288,12 +1395,6 @@ impl<B: Backend> Asm<'_, B> {
             .filter(|info| info.name == name)
             .map(|info| info.addr)
             .ok_or(AsmError::BadIr("no barrier helper in the call table"))
-    }
-
-    /// Set up `(thread, owner[, entry])` in parallel, without allocating registers in the
-    /// conditional block. Only the entry can have to survive the move to the owner's slot.
-    fn barrier_arguments(&mut self, call: &BarrierCall, tmp: Reg) {
-        call.arguments::<B>(tmp, |dst, src| B::mov(self, dst, src));
     }
 
     /// The IR arguments of the call at `r` in order: op1 is no argument (`0`), one ref, or a
