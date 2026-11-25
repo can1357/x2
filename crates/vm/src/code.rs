@@ -466,8 +466,8 @@ pub struct ItemCache {
     /// that slice register is dead after the subscript (memoised by the slice fusion in
     /// `ops::data::containers`; 0 until decided). On a constant-key site with a dict
     /// guard this is the guarded entry index. The verifier assigns each site to one PC.
-    /// On a JS element load, 1 denotes a monomorphic exact-array index plan, 2 a
-    /// monomorphic string index plan and 3 a monomorphic dict entry plan.
+    /// On a JS element load or store, 1 denotes a monomorphic exact-array index plan, 2 a
+    /// monomorphic string index plan (loads only) and 3 a monomorphic dict entry plan.
     pub aux: u32,
     /// Constant-string subscript guard. Holds no GC references.
     pub(crate) dict: Option<DictGuard>,

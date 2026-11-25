@@ -1953,6 +1953,37 @@ pub fn get_identical(dict: Gc<Dict>, key: Value, hint: u32) -> Option<Value> {
     None
 }
 
+/// [`get_identical`]'s entry index instead of its value.
+///
+/// The entry whose key is `key` itself on a literal's inline storage or a plain table,
+/// `hint` first, then (at most [`IDENTITY_SCAN`] entries) every entry. The index addresses
+/// the entry as a shape or keys guard's cached index does ([`set_value_at`]). The
+/// interpreter's computed-key store (`o[k] = v`, `vm::ops::js_cache`) finds another interned
+/// name of its guarded dict here. Never calls anything.
+#[inline(always)]
+pub fn identical_index(dict: Gc<Dict>, key: Value, hint: u32) -> Option<u32> {
+    let (keys, words, count) = if dict.inline() {
+        let table = dict.key_table().embedded();
+        (table.entries.get(), 2, table.entries_len.get())
+    } else if dict.shape.plain_table() {
+        let table = dict.private_table()?;
+        let words = 2 + usize::from(dict.general());
+        (table.entries.get().wrapping_add(words - 2), words, table.entries_len.get())
+    } else {
+        return None;
+    };
+    // SAFETY: callers pass `index < count`, an initialized entry of the table read above.
+    let key_at = |index: usize| unsafe { keys.add(index * words).read() };
+    let hint = hint as usize;
+    if hint < count && key_at(hint) == key {
+        return Some(hint as u32);
+    }
+    if count > IDENTITY_SCAN {
+        return None;
+    }
+    (0..count).find(|&index| key_at(index) == key).map(|index| index as u32)
+}
+
 /// Probes an exact string without Python calls or allocation.
 pub fn get_str(dict: Gc<Dict>, key: Gc<Str>) -> Option<Value> {
     str_entry(dict, key).map(|index| entry_value(dict, index))

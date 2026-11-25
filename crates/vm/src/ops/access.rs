@@ -259,7 +259,7 @@ fn store_name_fast(vm: &VmThread, locals: Gc<Dict>, name: Value, value: Value) -
 }
 
 /// [`NameSlot::index`] of an absent name.
-const ABSENT: u32 = u32::MAX;
+pub(super) const ABSENT: u32 = u32::MAX;
 /// [`NameSlot::index`] of a name missed once in the dict at [`NameSlot::epoch`] (an address):
 /// a second miss records it, so a dict used once (an `exec` namespace) is never versioned.
 const CANDIDATE: u32 = u32::MAX - 1;
@@ -272,9 +272,10 @@ const fn name_set(name: Value, version: u64) -> usize {
 }
 
 /// The entry index (or [`ABSENT`]) the name cache holds for `name` in `dict`, valid while the
-/// dict's keys version and the heap's collection count are those recorded.
+/// dict's keys version and the heap's collection count are those recorded. JS `key in
+/// object` (`js_cache::has_property`) also asks it about `Object.prototype`.
 #[inline(always)]
-fn cached_name(vm: &VmThread, dict: Gc<Dict>, name: Value) -> Option<u32> {
+pub(super) fn cached_name(vm: &VmThread, dict: Gc<Dict>, name: Value) -> Option<u32> {
     let version = dict.keys_version.get();
     let set = name_set(name, u64::from(version));
     let hit = |slot: NameSlot| {
@@ -293,7 +294,7 @@ fn cached_name(vm: &VmThread, dict: Gc<Dict>, name: Value) -> Option<u32> {
 
 /// Puts `entry` into its set: over the way that holds the same name and version (or
 /// candidate address), else in front, the older way dropping out.
-fn insert_name(rt: &mut Rt, set: usize, entry: NameSlot) {
+fn insert_name(rt: &Rt, set: usize, entry: NameSlot) {
     // SAFETY: slow paths run on the runtime of a live `VmThread`; only its cache is touched.
     let cache = &unsafe { VmThread::from_rt_ref(rt) }
         .interpreter()
@@ -311,6 +312,30 @@ fn insert_name(rt: &mut Rt, set: usize, entry: NameSlot) {
         }
         cache[set].set(entry);
     }
+}
+
+/// Records `index`, where a probe that ran nothing found `name` in `dict` (`None`: absent),
+/// for [`cached_name`] when the dict already has a keys version. JS `key in object`
+/// (`js_cache::has_property`) remembers its `Object.prototype` lookups here.
+pub(super) fn remember_name(rt: &Rt, dict: Gc<Dict>, name: Value, index: Option<usize>) {
+    let version = dict.keys_version.get();
+    if version == 0 || version == dict::KEYS_UNCACHEABLE {
+        return;
+    }
+    let index = match index {
+        None => ABSENT,
+        Some(index) => match u32::try_from(index) {
+            Ok(index) if index < CANDIDATE => index,
+            _ => return,
+        },
+    };
+    let entry = NameSlot {
+        name: name.to_bits(),
+        epoch: rt.heap().collection_count(),
+        version,
+        index,
+    };
+    insert_name(rt, name_set(name, u64::from(version)), entry);
 }
 
 /// Records where `name` is in `dict` (or that it is absent) for [`cached_name`], on the second

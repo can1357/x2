@@ -276,6 +276,12 @@ PIC available, including its other ways; poison and failures retire the shortcut
 At a specialized `JS_GET_ELEM` site, `ItemCache.aux == 1` means its only way is
 an exact-array element load (nonnegative immediate index, in bounds and not a
 hole). This is a separate site from a Python subscript or slice-fusion site.
+A specialized `JS_SET_ELEM` site keeps the same marks for its stores: `aux == 1` runs the
+exact-array store (`js_cache::list_store`, which checks the array itself) without scanning the
+PIC, and `aux == 3` stores into the only `Plan::Dict` way's guarded dict at the entry whose key
+is the computed key itself (`dict::identical_index`, as `dict::get_identical` finds it), so
+one site serves every interned name of an object literal's layout (`o[ks[i]] = v`); a key
+found otherwise takes the ways.
 A `Plan::StringIndex` way reads `text[i]` of a string without astral code points as the
 shared one-character string (`string::char_at`), which exists for Latin-1 units only;
 `ItemCache.aux == 2` marks a site whose only way it is, and `aux == 3` one whose only way
@@ -286,9 +292,11 @@ entry of a dict of at most `dict::IDENTITY_SCAN`), which is all the fast variant
 the generic variant then compares the trained entry's key and looks the string up
 (`dict::get_str`).
 `JS_BINOP` with `in` answers `key in object` for an exact dict without property metadata
-and a string key in place (`js_cache::has_property`): the fast variant finds an own key by
-identity; the generic variant also looks it up there and in `Object.prototype`. The global
-object and every other receiver take `has_property`.
+and a string key in place (`js_cache::has_property`): an own key by identity, then (out of
+line in the fast variant) the own lookup, which a literal's key filter skips for most absent
+keys (`dict::shape_excludes`), and `Object.prototype`'s, kept in the interpreter's name cache
+under that dict's keys version and the collection count (`ops::access::cached_name`,
+`remember_name`). The global object and every other receiver take `has_property`.
 JS array element paths accept only canonical index names from `0` through
 `4294967294` (numeric `-0` names `"0"`). Other numeric keys, including
 negative integers, use ordinary string-property lookup and assignment.

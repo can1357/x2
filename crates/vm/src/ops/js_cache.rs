@@ -1132,16 +1132,17 @@ const fn shadow_field(shadow: ShadowCheck) -> u32 {
     }
 }
 
-/// `ItemCache::aux` of a JS element load whose only way is [`Plan::ArrayIndex`].
+/// `ItemCache::aux` of a JS element load or store whose only way is [`Plan::ArrayIndex`].
 const ELEM_ARRAY: u32 = 1;
 /// `ItemCache::aux` of a JS element load whose only way is [`Plan::StringIndex`].
 const ELEM_STRING: u32 = 2;
-/// `ItemCache::aux` of a JS element load whose only way is a [`Plan::Dict`] guarded by a
-/// string layout.
+/// `ItemCache::aux` of a JS element load or store whose only way is a [`Plan::Dict`]
+/// guarded by a string layout.
 const ELEM_DICT: u32 = 3;
 
-/// Records in `ItemCache::aux` whether a JS element load's only way is an array or string
-/// index or a dict entry, which the fast variant then serves without scanning the plans.
+/// Records in `ItemCache::aux` whether a JS element load's or store's only way is an array
+/// or string index or a dict entry, which the fast variant then serves without scanning the
+/// plans (a store finds any interned name of the guarded dict by identity).
 pub(super) fn set_element_shortcut(site: &mut ItemCache) {
     let plans = active(site.state, site.js).map(|ptr| {
         // SAFETY: attached action buffer of the active item site.
@@ -1523,9 +1524,10 @@ fn string_char(rt: &Rt, object: Value, key: Value) -> Option<Value> {
 
 /// `key in object` for an exact dict with no property metadata (so no accessor and the
 /// default `[[Prototype]]`, `Object.prototype`) and a string key, without running
-/// anything. The `leaf` form only finds an own key by identity ([`dict::get_identical`]);
-/// the other also looks the key up in the dict and then in `Object.prototype`, whose
-/// `[[Prototype]]` is `null`. `None` leaves the operator to `has_property`.
+/// anything. An own key is found by identity first ([`dict::get_identical`]); otherwise
+/// the key is looked up in the dict and then in `Object.prototype`, whose `[[Prototype]]` is
+/// `null` (out of line in the `leaf` form: the lookups call nothing that allocates or runs
+/// code). `None` leaves the operator to `has_property`.
 #[inline(always)]
 pub(super) fn has_property(rt: &Rt, key: Value, object: Value, leaf: bool) -> Option<bool> {
     let map = Gc::<Dict>::exact(object)?;
@@ -1536,14 +1538,36 @@ pub(super) fn has_property(rt: &Rt, key: Value, object: Value, leaf: bool) -> Op
         return Some(true);
     }
     // The global object can also have names not loaded yet (`lazy_globals::pending`).
-    if leaf || object == js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY) {
+    if object == js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY) {
         return None;
     }
-    if dict::find_fast(rt, map, key)?.is_some() {
+    if leaf { has_property_leaf(rt, map, key) } else { has_property_lookup(rt, map, key) }
+}
+
+/// [`has_property_lookup`] for a fast variant, out of line.
+#[inline(never)]
+fn has_property_leaf(rt: &Rt, map: Gc<Dict>, key: Value) -> Option<bool> {
+    has_property_lookup(rt, map, key)
+}
+
+/// The lookups of [`has_property`] after its identity probe missed: the own string key
+/// (a literal's key filter proves most absent keys without probing), then
+/// `Object.prototype`'s, whose answer the interpreter's name cache keeps under its keys
+/// version ([`super::access::cached_name`]).
+#[inline(always)]
+fn has_property_lookup(rt: &Rt, map: Gc<Dict>, key: Value) -> Option<bool> {
+    let text = Gc::<Str>::exact(key)?;
+    if !dict::shape_excludes(map, text) && dict::find_fast(rt, map, key)?.is_some() {
         return Some(true);
     }
     let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
-    Some(dict::find_fast(rt, proto, key)?.is_some())
+    // SAFETY: every runtime handed to the JS operators is the `rt` of a live `VmThread`.
+    if let Some(index) = super::access::cached_name(unsafe { crate::VmThread::from_rt_ref(rt) }, proto, key) {
+        return Some(index != super::access::ABSENT);
+    }
+    let found = dict::find_fast(rt, proto, key)?;
+    super::access::remember_name(rt, proto, key, found);
+    Some(found.is_some())
 }
 
 /// Arrays with a hole may inherit a value from a prototype rather than the raw list slot.
@@ -1726,6 +1750,35 @@ pub fn set_elem_hit(rt: &Rt, site: &ItemCache, object: Value, key: Value, value:
 
 #[inline(always)]
 pub(crate) fn set_elem(rt: &Rt, site: &ItemCache, object: Value, key: Value, value: Value, leaf: bool) -> bool {
+    if site.state.counter == SPECIALISED {
+        // A store's [`set_element_shortcut`]: the only way an array index, or a dict entry
+        // whose guarded table also serves the site's other interned names.
+        if site.aux == ELEM_ARRAY {
+            return list_store(rt, object, key, value, leaf);
+        }
+        if site.aux == ELEM_DICT
+            && key.is_str()
+            && let Some(&Plan::Dict { guard, index, proto_type }) = first_item_plan(site)
+            && let Some(map) = dict_plan(object, guard, proto_type)
+            && let Some(found) = dict::identical_index(map, key, index)
+        {
+            // SAFETY: the plan's shape guard pins the table: every entry of it is a writable
+            // data property, as the trained one is, and `found` holds this very key.
+            return unsafe { indexed_store(rt, map, found, value, leaf) };
+        }
+    }
+    if leaf { set_elem_ways_leaf(rt, site, object, key, value) } else { set_elem_ways(rt, site, object, key, value, false) }
+}
+
+/// [`set_elem_ways`] for a fast variant, out of line.
+#[inline(never)]
+fn set_elem_ways_leaf(rt: &Rt, site: &ItemCache, object: Value, key: Value, value: Value) -> bool {
+    set_elem_ways(rt, site, object, key, value, true)
+}
+
+/// Stores through the first of an active item site's ways that serves `object[key] = value`.
+#[inline(always)]
+fn set_elem_ways(rt: &Rt, site: &ItemCache, object: Value, key: Value, value: Value, leaf: bool) -> bool {
     let Some(cache) = active(site.state, site.js) else { return false };
     // SAFETY: the active site still belongs to its live code.
     unsafe { &*cache }.plans().iter().any(|&plan| match plan {
