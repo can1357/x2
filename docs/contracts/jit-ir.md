@@ -1818,7 +1818,9 @@ receiver as a rooted constant) whose table exists guards the receiver's `hdr.typ
 inline capacity (`hdr.aux`, where its trailing fields start), `ILOAD`s the table from
 `JsLeaf::TABLE_FIELD`, `UNBOX`es it to `obj` and guards its `hdr.type` to be the private table
 class (only the table allocation instantiates it). A pristine native `size` getter
-loads the live count at its byte offset from this guarded table. Integer probes mix
+loads the live count at its byte offset from this guarded table. For `has` or `get`
+on an empty table, that same count guarded zero decides absence for any key, with no
+hash, key-type guard or native call. Integer probes on populated tables mix
 the signed numeric payload; exact dict/list/tuple/function keys mix their complete
 tagged `Value` bits, not the payload address alone. String probes use the already mixed
 cached content hash. Occupied slots may name dead entries: only `EMPTY` ends a miss. An insertion

@@ -715,6 +715,10 @@ pub(super) fn trace_storage(rt: &Rt, this: Value, map: bool) -> Option<Value> {
     native::get::<Table>(&storage).is_some().then_some(storage)
 }
 
+pub(super) fn trace_empty(rt: &Rt, this: Value, map: bool) -> bool {
+    trace_storage(rt, this, map).is_some_and(|storage| table::of(&storage).len() == 0)
+}
+
 /// Compare two collections of the same exact builtin class through their internal slots.
 pub(super) fn deep_equal(
     rt: &Rt, a: Value, b: Value, child: impl FnMut(Value, Value) -> Option<bool>,

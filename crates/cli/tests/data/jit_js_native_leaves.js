@@ -194,6 +194,17 @@ check(objectProbes(objKeys, objMap, objSet) === 3300, 'reference mutations');
 m.set(-0, 7);
 check(m.get(0) === 7 && !m.has(999), "Map key normalization");
 check(!s.has(12) && m.get(999) === undefined, "Map/Set misses");
+function countHas(keys, set) {
+    let n = 0;
+    for (let i=0; i<240; i++) if (set.has(keys[i & 3])) n++;
+    return n;
+}
+const initiallyEmpty = new Set();
+check(countHas(objKeys, initiallyEmpty) === 0, 'empty membership');
+initiallyEmpty.add(objKeys[3]);
+check(countHas(objKeys, initiallyEmpty) === 60, 'membership after first insertion');
+initiallyEmpty.clear();
+check(countHas(objKeys, initiallyEmpty) === 0, 'membership after clear');
 function evict(n, m) {
     let good = 0;
     for (let i = 0; i < n; i++) {

@@ -2785,6 +2785,15 @@ pub(super) fn js_collection_probe(
     key_slot: Option<usize>,
     value_slot: Option<usize>,
 ) -> RecResult<Option<IrRef>> {
+    if let Some(result) = leaf.empty_lookup(runtime(rec), receiver.1) {
+        // The brand and GC storage are still checked. Unlike a miss in a
+        // populated table this needs neither a hash nor a guard on the key.
+        let storage = js_table(rec, leaf, receiver)?;
+        let count = js_table_len(rec, storage)?;
+        let zero = rec.kint(0)?;
+        rec.guard(IrOp::EQ, count, zero)?;
+        return rec.kval(result).map(Some);
+    }
     let Some(key_slot) = key_slot else {
         return Ok(None);
     };

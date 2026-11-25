@@ -211,6 +211,17 @@ impl JsLeaf {
         self.map() || matches!(self, SetAdd | SetHas | SetDelete | SetKeys | SetEntries | SetSize)
     }
 
+    /// A lookup into an empty, initialized exact collection, decided independently
+    /// of its key. The trace must guard the live count before returning this result.
+    pub fn empty_lookup(self, rt: &Rt, receiver: Value) -> Option<Value> {
+        let miss = match self {
+            Self::MapGet => Value::UNDEFINED,
+            Self::MapHas | Self::SetHas => Value::FALSE,
+            _ => return None,
+        };
+        collections::trace_empty(rt, receiver, self.map()).then_some(miss)
+    }
+
     /// Metadata for an inline Map.get/has/set or Set.has identity probe.
     pub fn collection_probe(
         self,
