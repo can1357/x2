@@ -935,21 +935,59 @@ fn active_attr_cache(site: &AttrCache) -> Option<&JsCache> {
     Some(unsafe { &*active(site.state, site.js)? })
 }
 
-/// Copy the common named-load guard beside the site's operands. Its hot path need
-/// not chase and decode a separate polymorphic plan just to read one own slot.
-pub(super) fn set_load_shortcut(site: &mut AttrCache) {
-    let Some(plan) = active_attr_cache(site).and_then(|cache| cache.plans().first()).copied() else {
-        site.aux_version = 0;
-        return;
-    };
-    let (guard, index) = match plan {
-        Plan::PlainEntry { index, .. } => (dict::DictShape::PLAIN_TABLE, index),
-        Plan::Dict { guard: DictGuard::StringSlots(shape) | DictGuard::Shape(shape), index, proto_type: 0 } =>
-            (shape, index),
-        _ => (0, 0),
-    };
-    site.aux_version = u32::from(guard);
-    site.index = index;
+/// Copies the first way of a named site beside its operands, where the fast handler
+/// variants read it without the plan buffer (caches.md, "JS site fields"). At most one of
+/// the two guards is nonzero:
+/// - `type_version`: an inline instance value at `index` (loads and stores), or for a
+///   method load the method `cached`, whose shadow field is `index` (`u32::MAX`: none);
+/// - `aux_version`: an exact dict's slot at `index` (a string layout or `PLAIN_TABLE`).
+///
+/// `cached` is untraced while `type_version` is nonzero (`Code::trace`): it is read only
+/// after that version matched a live receiver, whose type keeps the method alive. The two
+/// are therefore written and cleared together, and a cleared site holds `NONE`.
+pub(super) fn mirror_first_way(site: &mut AttrCache, form: Op) {
+    let plan = active_attr_cache(site).and_then(|cache| cache.plans().first()).copied();
+    let (mut version, mut guard, mut slot, mut cached) = (0, 0, 0, Value::NONE);
+    match (form, plan) {
+        (Op::JS_GET_PROP_CACHED | Op::JS_SET_PROP_CACHED, Some(Plan::Inline { version: v, index, .. })) => {
+            (version, slot) = (v, index);
+        }
+        (Op::JS_LOAD_METHOD_CACHED, Some(Plan::Method { version: v, function, shadow, .. })) => {
+            (version, slot, cached) = (v, shadow_field(shadow), function);
+        }
+        (Op::JS_GET_PROP_CACHED, Some(Plan::PlainEntry { index, .. })) => {
+            (guard, slot) = (u32::from(dict::DictShape::PLAIN_TABLE), index);
+        }
+        (
+            Op::JS_GET_PROP_CACHED,
+            Some(Plan::Dict { guard: DictGuard::StringSlots(shape) | DictGuard::Shape(shape), index, proto_type: 0 }),
+        )
+        | (
+            Op::JS_SET_PROP_CACHED,
+            Some(Plan::Dict { guard: DictGuard::StringSlots(shape), index, proto_type: 0 }),
+        ) => (guard, slot) = (u32::from(shape), index),
+        _ => {}
+    }
+    // An unguarded method would be traced, a guarded `NONE` read: keep them paired.
+    if version == 0 {
+        cached = Value::NONE;
+    }
+    site.type_version = version;
+    site.aux_version = guard;
+    site.index = slot;
+    site.cached = cached;
+}
+
+/// `AttrCache::index` of a mirrored method whose receivers have no `__dict__` to shadow it.
+const NO_SHADOW_FIELD: u32 = u32::MAX;
+
+/// The field a method hit requires unset, as a mirrored method's `AttrCache::index`.
+#[inline(always)]
+const fn shadow_field(shadow: ShadowCheck) -> u32 {
+    match shadow {
+        ShadowCheck::None => NO_SHADOW_FIELD,
+        ShadowCheck::NoDict { field } => field,
+    }
 }
 
 pub(super) fn set_element_shortcut(site: &mut ItemCache) {
@@ -975,39 +1013,171 @@ fn load_shortcut(site: &AttrCache, object: Value) -> Option<Value> {
     None
 }
 
-/// Try the first way in the threaded leaf even on a polymorphic site. Other ways
-/// are checked by the generic handler, without counting a false miss.
+/// The first way of an active site, for the fast variants: no slice, so no panic branch.
 #[inline(always)]
 fn first_plan(site: &AttrCache) -> Option<&Plan> {
     let cache = active_attr_cache(site)?;
     (cache.len() != 0).then_some(&cache.plans[0])
 }
 
+/// The way a site that sees several classes holds for a receiver whose type version is
+/// `current`, when its first way (the mirrored one) is for another class: a scan of at most
+/// `POLY_WAYS` plans, without a slice.
 #[inline(always)]
-pub(super) fn get_prop_mono(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
+fn class_way<T>(site: &AttrCache, current: u32, way: impl Fn(&Plan) -> Option<(u32, T)>) -> Option<T> {
+    let cache = active_attr_cache(site)?;
+    cache.plans.iter().take(cache.len()).find_map(|plan| {
+        way(plan).and_then(|(version, found)| (version == current).then_some(found))
+    })
+}
+
+/// [`class_way`] for an inline instance value: its index.
+#[inline(always)]
+fn inline_way(site: &AttrCache, current: u32) -> Option<u32> {
+    class_way(site, current, |plan| match *plan {
+        Plan::Inline { version, index, .. } => Some((version, index)),
+        _ => None,
+    })
+}
+
+/// [`js_runtime::state_rt`] for a leaf: that function carries no inline attribute, so a
+/// leaf that called it would depend on the optimizer to stay a leaf.
+#[inline(always)]
+fn leaf_state(rt: &Rt, key: &'static StateKey) -> Value {
+    // SAFETY: every runtime a handler receives is the `rt` of a live `VmThread`.
+    unsafe { crate::VmThread::from_rt_ref(rt) }.state(key)
+}
+
+/// A property load for the fast handler variant (D8): the mirrored first way, then the
+/// other ways that need neither a call nor a panic branch, so the handler keeps no frame.
+/// `None` leaves every other way, and every miss, to the generic variant
+/// ([`get_prop_hit`]), which counts a miss only after trying all ways.
+#[inline(always)]
+pub(super) fn get_prop_leaf(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
+    let version = site.type_version;
+    if version != 0 {
+        let current = rt.type_of(object).version.get();
+        let index = if current == version { site.index } else { inline_way(site, current)? };
+        // SAFETY: the version is one an inline-values plan recorded: an Instance.
+        return unsafe { instance::inline_value_unchecked(object, index) };
+    }
     if site.state.counter != SPECIALISED { return None; }
     if site.aux_version != 0 && let Some(value) = load_shortcut(site, object) { return Some(value); }
     let cache = active_attr_cache(site)?;
     if cache.len() != 0 && let Some(map) = Gc::<Dict>::exact(object)
         && let layout @ 1.. = dict::plain_layout(map)
     {
-        // An untrained layout goes to the generic part of the same opcode,
-        // which fills the prediction once without spending a site miss.
-        return cache.predicted_value(rt, map, cache.predicted(layout)?);
+        // An untrained layout and a certified absence go to the generic variant, which
+        // fills the prediction once without spending a site miss.
+        return dict::plain_entry(map, cache.predicted(layout)??, site.name);
     }
     if site.aux_version != 0 { return None; } // The mirrored first way already missed.
-    prop_value(rt, cache.plans().first()?, object, true)
+    match *first_plan(site)? {
+        Plan::ArrayLength => Value::int(list::len(Gc::<List>::exact(object)?) as i64),
+        Plan::StringLength => {
+            let text = Gc::<Str>::exact(object)?;
+            // Without astral code points the UTF-16 length is the code point count.
+            string::ucs4_units(&text).is_none().then(|| Value::int(string::len(text) as i64))?
+        }
+        Plan::AbsentDict { receiver, prototype, .. } => {
+            let map = Gc::<Dict>::exact(object)?;
+            let proto = Gc::<Dict>::exact(leaf_state(rt, &JS_OBJECT_PROTO_KEY))?;
+            (receiver.matches(map) && prototype.matches(proto)
+                && object != leaf_state(rt, &js_runtime::JS_BUILTINS_KEY))
+                .then_some(Value::UNDEFINED)
+        }
+        Plan::ClassStatic { version, member: js_runtime::ClassStatic::Value(value) } => {
+            (Gc::<Type>::downcast(object)?.version.get() == version).then_some(value)
+        }
+        Plan::ClassPrototype { version, prototype } => {
+            (Gc::<Type>::downcast(object)?.version.get() == version).then_some(prototype)
+        }
+        Plan::Dict { guard, index, proto_type } => {
+            let map = dict_plan(object, guard, proto_type)?;
+            // SAFETY: this guard pins the live entry for the site's immutable name: a
+            // keys version its slot, a shape its inline offset.
+            Some(unsafe {
+                match guard {
+                    DictGuard::Keys(_) => dict::value_slot(map, index).read(),
+                    DictGuard::Shape(_) | DictGuard::StringSlots(_) => dict::inline_value_at(map, index),
+                }
+            })
+        }
+        _ => None,
+    }
 }
 
+/// A method load for the fast handler variant: the mirrored type method while nothing
+/// shadows it, else the first way, even on a polymorphic site. Other ways are checked by the
+/// generic handler, without counting a false miss. Unlike the load and store variants this
+/// one is not a leaf: prototype and native-receiver ways call out, and they stay here so
+/// that the handler can stage the call that follows (dispatch.md).
 #[inline(always)]
 pub(super) fn load_method_mono(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Value, Value)> {
+    let version = site.type_version;
+    if version != 0 {
+        let current = rt.type_of(object).version.get();
+        let way = if current == version {
+            Some((site.cached, site.index))
+        } else {
+            class_way(site, current, |plan| match *plan {
+                Plan::Method { version, function, shadow, .. } => {
+                    Some((version, (function, shadow_field(shadow))))
+                }
+                _ => None,
+            })
+        };
+        if let Some((function, field)) = way
+            && (field == NO_SHADOW_FIELD || instance::field(rt, object, field).is_unbound())
+        {
+            return Some((function, object));
+        }
+    }
     method_value(rt, first_plan(site)?, object, true)
 }
 
+/// A property store for the fast handler variant (D8): the mirrored first way when the
+/// barrier would do nothing. `false` leaves every other way to the generic variant
+/// ([`set_prop_hit`]); nothing is stored then.
 #[inline(always)]
-pub(super) fn set_prop_mono(rt: &Rt, site: &AttrCache, object: Value, value: Value) -> bool {
-    let Some(plan) = first_plan(site) else { return false };
-    store_prop(rt, plan, object, value, true)
+pub(super) fn set_prop_leaf(rt: &Rt, site: &AttrCache, object: Value, value: Value) -> bool {
+    let version = site.type_version;
+    if version != 0 {
+        let current = rt.type_of(object).version.get();
+        let index = if current == version {
+            site.index
+        } else {
+            let Some(index) = inline_way(site, current) else { return false };
+            index
+        };
+        if let Some(owner) = objects::object_of(object) && watched_store(owner, value) {
+            return false;
+        }
+        // SAFETY: the version is one an inline-values plan recorded (an Instance), and the
+        // barrier would do nothing.
+        return unsafe { instance::set_inline_value_unwatched(object, index, value) };
+    }
+    let guard = site.aux_version;
+    if guard != 0 {
+        if site.state.counter != SPECIALISED {
+            return false;
+        }
+        let Some(map) = Gc::<Dict>::exact(object) else { return false };
+        // SAFETY: the site's string layout fixes the live entry of this mutable exact dict.
+        return guard == u32::from(map.shape.strings())
+            && unsafe { indexed_store(rt, map, site.index, value, true) };
+    }
+    match first_plan(site) {
+        Some(&Plan::PlainEntry { index, name }) => Gc::<Dict>::exact(object).is_some_and(|map| {
+            dict::plain_entry(map, index, name).is_some()
+                // SAFETY: certified data-only string property at this live index.
+                && unsafe { indexed_store(rt, map, index, value, true) }
+        }),
+        Some(&Plan::Dict { guard, index, proto_type }) => dict_plan(object, guard, proto_type)
+            // SAFETY: the plan guard pins the live entry on this mutable dict.
+            .is_some_and(|map| unsafe { indexed_store(rt, map, index, value, true) }),
+        _ => false,
+    }
 }
 
 /// Reads a live property through a guarded site action; `None` leaves all effects to the caller.
@@ -1113,7 +1283,7 @@ pub fn set_prop_hit(rt: &Rt, site: &AttrCache, object: Value, value: Value) -> b
             }
             continue;
         }
-        if store_prop(rt, plan, object, value, false) {
+        if store_prop(rt, plan, object, value) {
             return true;
         }
     }
@@ -1121,48 +1291,37 @@ pub fn set_prop_hit(rt: &Rt, site: &AttrCache, object: Value, value: Value) -> b
 }
 
 #[inline(always)]
-fn store_prop(rt: &Rt, plan: &Plan, object: Value, value: Value, leaf: bool) -> bool {
+fn store_prop(rt: &Rt, plan: &Plan, object: Value, value: Value) -> bool {
     match *plan {
-        Plan::NativePlain { version, index, name } => native_plain_entry(rt, object, version, index, name, leaf)
+        Plan::NativePlain { version, index, name } => native_plain_entry(rt, object, version, index, name, false)
             // SAFETY: a matching plain-table certificate excludes string descriptors.
-            .is_some_and(|(map, index, _)| unsafe { indexed_store(rt, map, index, value, leaf) }),
+            .is_some_and(|(map, index, _)| unsafe { indexed_store(rt, map, index, value, false) }),
         Plan::NativeEntry { version, keys, index, name: Some(_) } => native_map(rt, object, version, keys)
             // SAFETY: the unique keys version pins this site's writable own entry.
-            .is_some_and(|map| unsafe { indexed_store(rt, map, index, value, leaf) }),
+            .is_some_and(|map| unsafe { indexed_store(rt, map, index, value, false) }),
         Plan::AddDict { template, prototype } => {
             let Some(map) = Gc::<Dict>::exact(object) else { return false };
             let Some(proto) = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY)) else { return false };
             if !prototype.matches(proto) || object == js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY) {
                 return false;
             }
-            // The write installs a heap template even when the value is immediate.
-            // SAFETY: the exact receiver's header is live.
-            if leaf && unsafe { gc::Heap::needs_barrier(map.header_ptr()) } { return false; }
             let template = Gc::downcast(template).expect("sealed add-property template");
             dict::apply_transition(rt, map, template, value)
         }
         Plan::PlainEntry { index, name } => Gc::<Dict>::exact(object).is_some_and(|map| {
             dict::plain_entry(map, index, name).is_some() &&
                 // SAFETY: certified data-only string property at this live index.
-                unsafe { indexed_store(rt, map, index, value, leaf) }
+                unsafe { indexed_store(rt, map, index, value, false) }
         }),
         Plan::Dict { guard, index, proto_type } => dict_plan(object, guard, proto_type)
             // SAFETY: the plan guard pins the live entry on this mutable dict.
-            .is_some_and(|map| unsafe { indexed_store(rt, map, index, value, leaf) }),
+            .is_some_and(|map| unsafe { indexed_store(rt, map, index, value, false) }),
         Plan::Namespace { version, keys, index, name, .. } => namespace_entry(rt, object, version, keys, index, name)
             // SAFETY: a live entry of this mutable, unwatched map; no intervening calls.
-            .is_some_and(|(map, index)| unsafe { indexed_store(rt, map, index, value, leaf) }),
+            .is_some_and(|(map, index)| unsafe { indexed_store(rt, map, index, value, false) }),
         Plan::Inline { version, index, .. } if rt.type_of(object).version.get() == version => {
-            if leaf {
-                if let Some(owner) = objects::object_of(object) && watched_store(owner, value) {
-                    return false;
-                }
-                // SAFETY: a matching instance version and no GC barrier work proved above.
-                unsafe { instance::set_inline_value_unwatched(object, index, value) }
-            } else {
-                // SAFETY: type version pins the Instance storage family and shared-key index.
-                unsafe { instance::set_inline_value_unchecked(rt, object, index, value) }
-            }
+            // SAFETY: type version pins the Instance storage family and shared-key index.
+            unsafe { instance::set_inline_value_unchecked(rt, object, index, value) }
         }
         _ => false,
     }
@@ -1443,8 +1602,8 @@ mod tests {
             roots.set(10, row);
             let add = probe_attr(rt, Op::JS_SET_PROP, row, key).unwrap();
             assert!(matches!(add, Plan::AddDict { .. }));
-            assert!(store_prop(rt, &add, row, Value::TRUE, false));
-            assert!(!store_prop(rt, &add, row, Value::FALSE, false));
+            assert!(store_prop(rt, &add, row, Value::TRUE));
+            assert!(!store_prop(rt, &add, row, Value::FALSE));
             assert_eq!(get(rt, row, key).unwrap(), Value::TRUE);
             let late = fresh(rt);
             roots.set(11, late);
@@ -1485,7 +1644,7 @@ mod tests {
             let define = get(rt, ctor, define_key).unwrap();
             roots.set(8, define);
             call(rt, define, ctor, &[default, key, descriptor]).unwrap();
-            assert!(!store_prop(rt, &add, late, Value::FALSE, false));
+            assert!(!store_prop(rt, &add, late, Value::FALSE));
             assert_eq!(prop_value(rt, &absent, receiver, false), None);
             assert_eq!(get(rt, receiver, key).unwrap(), Value::TRUE);
         });

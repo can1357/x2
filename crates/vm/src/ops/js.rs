@@ -483,9 +483,8 @@ unsafe fn train_attr(
         }
         // SAFETY: the published frame roots the code and operands.
         unsafe { js_cache::install(&mut vm.rt, owner, form, state, storage, plan) };
-        if form == Op::JS_GET_PROP_CACHED {
-            unsafe { js_cache::set_load_shortcut(&mut *site) };
-        }
+        // SAFETY: the live site; a failed or poisoned attempt clears its mirror.
+        unsafe { js_cache::mirror_first_way(&mut *site, form) };
         #[cfg(not(target_family = "wasm"))]
         if form == Op::JS_LOAD_METHOD_CACHED {
             // SAFETY: slow! published this load's first word in the owner's execution copy.
@@ -1009,7 +1008,7 @@ pub unsafe fn JS_GET_PROP_CACHED(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: the running frame roots the attribute site.
     let cache = unsafe { &*site };
     let hit = if o.fast() {
-        js_cache::get_prop_mono(rt, cache, object)
+        js_cache::get_prop_leaf(rt, cache, object)
     } else {
         js_cache::get_prop_hit(rt, cache, object)
     };
@@ -1064,7 +1063,7 @@ pub unsafe fn JS_SET_PROP_CACHED(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: the running frame roots the attribute site.
     let cache = unsafe { &*site };
     let hit = if o.fast() {
-        js_cache::set_prop_mono(rt, cache, object, value)
+        js_cache::set_prop_leaf(rt, cache, object, value)
     } else {
         js_cache::set_prop_hit(rt, cache, object, value)
     };

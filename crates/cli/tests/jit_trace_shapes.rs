@@ -24,6 +24,9 @@
 //! immediate-int range, NaN, a dead zone, polled back edges and compiled loop headers.
 //! `jit_shape_js_template_parts.js` (output from node) converts and pads every kind of
 //! template part, `String(x)` argument and `padStart`/`padEnd` operand, cold and compiled.
+//! `jit_shape_js_property_sites.js` (output from node) warms named loads, stores and method
+//! calls on class instances, literals and builtin receivers, then changes what each site
+//! cached.
 
 use std::process::Command;
 
@@ -817,5 +820,31 @@ fn javascript_template_parts_convert_and_pad_as_node_does() {
     let listing = ir_listing(program);
     for helper in ["call:js_plan_length", "call:str_plan", "call:str_build"] {
         assert!(listing.contains(helper), "no {helper} in the traces");
+    }
+}
+/// Named loads, stores and method calls whose site is warm on one receiver and then meets
+/// what its cached way must not serve: an accessor or a read-only descriptor put on the
+/// instance or the literal, a frozen, sealed or non-extensible receiver, a field deleted and
+/// added again, a method replaced, shadowed, deleted or turned into a getter along the
+/// prototype chain, other classes (same fields in another order, subclasses with more),
+/// literals, arrays, functions, natives, primitives, `null` and proxies at the same site, a
+/// setter put on `Object.prototype` after an add-property site is warm, an instance that
+/// outgrows its inline fields, and a replaced method read again after allocation churn.
+#[test]
+fn a_warm_property_site_rechecks_what_it_cached() {
+    let program = data!("jit_shape_js_property_sites.js");
+    let expected = include_str!("data/jit_shape_js_property_sites.js.out");
+    same_everywhere(program, expected);
+    // The baseline tier alone, declined trace entries, poisoned site caches, the `match`
+    // driver, and a collection at every allocation (a site holds its method weakly).
+    for flags in [
+        &["--jit=off", "--baseline=always"][..],
+        &["--jit=on", "--baseline=off", "--jit-stress"],
+        &["--jit=off", "--baseline=off", "--deopt-stress"],
+        &["--jit=off", "--baseline=off", "--driver=match"],
+        &["--jit=off", "--baseline=off", "--gc-stress"],
+    ] {
+        let (stdout, _) = run(flags, program);
+        assert_eq!(stdout, expected, "under {flags:?}");
     }
 }

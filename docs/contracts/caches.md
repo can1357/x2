@@ -208,9 +208,37 @@ an absence still checks the prototype guard and excludes JS builtin globals
 before returning `undefined`. Computed string probes can reuse an index on the
 same layout with the ordinary name/collection-epoch guards.
 
-**JS site fields (shared by all tiers).** A `JS_GET_PROP` `AttrCache` with
-`state.counter == SPECIALISED` mirrors its first PIC way in `aux_version` and
-`index`. `aux_version` is **not** a dictionary keys version:
+**JS site fields (shared by all tiers).** After every training attempt a named JS site
+(`JS_GET_PROP`, `JS_SET_PROP`, `JS_LOAD_METHOD`) mirrors its first PIC way in its own
+`AttrCache` (`js_cache::mirror_first_way`), so a hit needs neither the plan buffer nor a
+plan switch. At most one of `type_version` and `aux_version` is nonzero; a failed or
+poisoned attempt clears all four fields.
+
+| `type_version` | Site | Guard and meaning |
+|---|---|---|
+| `0` | any | No instance plan; `cached` is `NONE`. |
+| nonzero | `JS_GET_PROP`, `JS_SET_PROP` | First way `Plan::Inline`: a receiver whose type has this version is an `Instance` with the name at inline value `index` (bounds, unset slot and, for a store, the barrier are still checked). |
+| nonzero | `JS_LOAD_METHOD` | First way `Plan::Method`: for such a receiver the method is `cached`, staged with the receiver, when trailing field `index` (the `__dict__`) is unset; `index == u32::MAX` means the type has none to check. |
+
+`cached` follows the rule of Python's method plans (§ "GC" below): `Code::trace` skips it
+while `type_version` is nonzero, and it is read only after that version matched a live
+receiver, whose type keeps the method alive. The two fields are written and cleared
+together. A type version is never reused, so a mirror left on a site that later
+de-specialised states nothing false; the interpreter reads it only in the quickened
+handlers and re-writes it at the next training attempt. `form`, `type_addr` and `poly` stay
+zero on JS sites: the trace recorder's Python site-plan path (`form == LOAD_ATTR_DICT` and
+friends) must not see these mirrors. The baseline tier takes instance plans from
+`js_cache::instance_hint` (the PIC), not from these fields.
+
+A site whose first way is mirrored by `type_version` and that sees other classes keeps
+their ways in the PIC; the fast variants scan its at most `POLY_WAYS` plans for the
+receiver's type version before leaving the instruction to the generic variant.
+
+`aux_version` mirrors a dict way with `state.counter == SPECIALISED`: on a `JS_GET_PROP`
+site as below, on a `JS_SET_PROP` site only the string-layout row (first way `Plan::Dict`
+with a `StringSlots` guard: the store overwrites the entry at `index` when the barrier
+would do nothing and the value is no lazy import). `aux_version` is **not** a dictionary
+keys version:
 
 | `aux_version` | Guard required before reading `index` |
 |---|---|
@@ -218,7 +246,7 @@ same layout with the ordinary name/collection-epoch guards.
 | `1..0x8000` (exclusive upper bound) | Exact dict with `shape.strings() == aux_version`; read the inline value at `index`. This includes a literal's symbol projection. |
 | `0x8000` (`DictShape::PLAIN_TABLE`) | Exact dict with `shape.plain_table()`; check `index < entries_len` **and** the live key at that index against the site's rooted `name`, then read the materialized entry. There is no inline value offset. |
 
-Only JS cache training writes those two fields on these sites. Consumers must
+Only JS cache training writes those fields on these sites. Consumers must
 not replace them with an independent baseline or trace plan. A miss leaves the
 PIC available, including its other ways; poison and failures retire the shortcut.
 At a specialized `JS_GET_ELEM` site, `ItemCache.aux == 1` means its only way is

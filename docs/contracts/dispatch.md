@@ -33,6 +33,31 @@ instruction or a dispatch entry that is not the plain threaded entry. Code
 that can invoke a getter, throw, or evaluate an argument with side effects is
 never skipped. No extra bytecode or independently invalidated callee is stored.
 
+The fast variants of `JS_GET_PROP_CACHED` and `JS_SET_PROP_CACHED` are leaves (no frame,
+no call, no panic branch). They serve the site's mirrored first way (caches.md, "JS site
+fields"): an inline instance value under its type version, with the other classes of a
+polymorphic site found by a scan of its plans, and an exact dict's slot under its string
+layout. A load also serves a certified plain-table entry, an array length, the length of
+a string without astral code points, an absent name on the trained literal layout, a class
+data static and a keys-guarded dict entry; a store also serves a plain-table entry and a
+keys-guarded dict entry. Every other way (namespace instances, native objects, getters,
+add-property transitions, a watched owner taking a heap value) and every miss bails to the
+generic variant before any effect; that variant tries all ways and only then counts a
+miss. `JS_LOAD_METHOD_CACHED` reads the mirrored method first but is not a leaf: prototype
+and native-receiver ways call out and stay in the fast variant so the call that follows
+can be staged.
+
+A fast variant is a leaf only while every function it reaches is inlined, and with
+separate codegen units the optimizer inlines a function without an inline attribute in
+one build and not in the next. A leaf variant therefore calls only private always-inline
+helpers of `ops::js_cache` and functions of other crates that carry an inline attribute:
+`#[inline(always)]` wherever the body is not trivial or the function is generic (`Gc::eq`,
+`Dict::value_ptr`, `Str::ucs4`), plain `#[inline]` for the one-load accessors every
+handler uses (`Rt::type_of`, `string::len`, `list::len`, `VmThread::state`). A new callee
+needs an attribute or a call-free body, and the result is checked in the release
+disassembly of every fast variant (no `bl`, no `sub sp`): a rebuild can move a callee out
+of line in a handler the change never touched.
+
 Plain threaded dispatch also runs a following `JS_BR_CMP` inside `JS_UNARY`,
 `JS_BINOP_K` and `LOAD_CELL`, under the same conditions: the next word is an
 unanchored `JS_BR_CMP` and its dispatch entry is the plain threaded one. The

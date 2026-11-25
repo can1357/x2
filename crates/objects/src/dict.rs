@@ -613,7 +613,7 @@ impl Dict {
         self.mode.set(mode | u8::from(general));
     }
 
-    #[inline]
+    #[inline(always)]
     const fn entry_words(&self) -> usize {
         if self.inline() {
             1
@@ -627,7 +627,7 @@ impl Dict {
     /// A tagged literal still owns its original inline string values. The general
     /// table owns the entire key order/probe index and the symbol values, so all
     /// mapping operations retain Python's ordinary hash/equality and iteration rules.
-    #[inline]
+    #[inline(always)]
     fn value_ptr(&self, index: usize) -> *mut Value {
         let words = self.entry_words();
         // SAFETY: caller supplies an initialized entry. Only a projected general

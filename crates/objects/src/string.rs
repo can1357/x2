@@ -182,6 +182,7 @@ impl Str {
     }
 
     /// Borrows the payload when it consists of four-byte (UCS-4) code units.
+    #[inline(always)]
     pub(crate) fn ucs4(&self) -> Option<&[u32]> {
         if self.width() != 4 {
             return None;
