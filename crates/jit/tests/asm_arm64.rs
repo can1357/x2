@@ -262,11 +262,10 @@ impl Fixture {
 
     /// Assembles the loop trace `text` of function `name` and installs it at its header.
     fn install(&mut self, name: &'static str, text: &str) -> u32 {
-        self.install_with(name, text, &[], None).0
+        self.install_with(name, text, &[], None)
     }
 
-    /// [`Fixture::install`] with fast exit blocks for the exits `fast`; also returns the
-    /// address of the exits' hot counters (0 without fast exits). With `uprec` the trace is
+    /// [`Fixture::install`] with the exits `fast` eligible for promotion. With `uprec` the trace is
     /// a function-entry trace (anchored at word 0, starting at word 1) ending in an
     /// up-recursion link.
     fn install_with(
@@ -275,7 +274,7 @@ impl Fixture {
         text: &str,
         fast: &[u32],
         uprec: Option<UpRecLink>,
-    ) -> (u32, u64) {
+    ) -> u32 {
         let code = self.code(name);
         let (header, kind, anchor_op) = if uprec.is_some() {
             (0, AnchorKind::Entry, JENTER)
@@ -286,7 +285,6 @@ impl Fixture {
         let code_addr = code.at(0).addr() as u64;
         let fast_alloc = self.alloc;
         let engine = self.engine();
-        let mut counters = 0;
         let id = engine
             .install_trace(
                 TraceSpec {
@@ -313,33 +311,11 @@ impl Fixture {
                     let (assembled, stubs) =
                         arm64::assemble_into(&mut ir, reservation.buffer(), origin, id, input)
                             .map_err(|error: AsmError| Abort(error.reason()))?;
-                    let stubs = assembled.code_start + stubs;
-                    let start = if fast.is_empty() {
-                        assembled.code_start
-                    } else {
-                        counters = engine.exit_counters(id, assembled.snapshots.len());
-                        let barrier = jit::helpers::table()
-                            .get(usize::from(jit::helpers::BARRIER.0))
-                            .expect("barrier helper in the call table")
-                            .addr as u64;
-                        arm64::fast_exits(
-                            reservation.buffer(),
-                            origin,
-                            assembled.code_start,
-                            stubs,
-                            &assembled.snapshots,
-                            fast,
-                            (id, barrier),
-                            counters,
-                            (code_addr, None),
-                            &mut Vec::new(),
-                        )
-                        .map_err(|error| Abort(error.reason()))?
-                    };
                     Ok(Placed {
-                        start,
+                        start: assembled.code_start,
                         entry: assembled.start,
-                        exit_stubs: stubs - start,
+                        exit_stubs: stubs,
+                        fast_exits: fast.iter().fold(0, |bits, &exit| bits | (1_u64 << exit)),
                         snapshots: assembled.snapshots,
                         roots: assembled.roots,
                         samples: Box::default(),
@@ -349,7 +325,7 @@ impl Fixture {
             .unwrap_or_else(|abort| panic!("install: {}", abort.0));
         // SAFETY: the header is an instruction of the live code object.
         assert_eq!(unsafe { code.at(header).read() }.op_byte(), anchor_op);
-        (id, counters)
+        id
     }
 
     /// The runtime's allocation fast-path constants.
@@ -991,57 +967,30 @@ fn fast_exits_restore_in_machine_code_count_down_and_fall_back() {
     for driver in [Driver::Threaded, Driver::Match] {
         let mut fixture = Fixture::new(config(driver));
         let header = fixture.code("g").loops()[0];
-        let (id, counters) = fixture.install_with("g", &g_exit_trace(header), &[1, 3], None);
-        assert_ne!(counters, 0);
-        let counter = |k: usize| {
-            // SAFETY: the engine keeps the trace's counters until a flush; the test does not
-            // flush, and nothing else writes them while no trace runs.
-            unsafe {
-                std::ptr::with_exposed_provenance::<u32>(counters as usize)
-                    .add(k)
-                    .read()
-            }
-        };
-        let armed = counter(3);
-        assert!(armed > 4, "hotexit leaves room to count down");
-        // Exits through the handler (fast exits never count).
-        let slow_before = fixture.engine().stats().exits;
-        // Each call runs the loop (several iterations) and leaves through exit 3.
-        for k in 1..=3_u32 {
+        let id = fixture.install_with("g", &g_exit_trace(header), &[1, 3], None);
+        let engine = fixture.engine();
+        let used = engine.mcode_used();
+        let before = engine.stats().exits;
+        let hot = engine.options().hotexit;
+        assert!(hot > 4);
+        for hit in 1..=3 {
             assert_eq!(fixture.int("gw", &[0, 0, 10]), 45);
-            assert_eq!(counter(3), armed - k, "exit 3 counted down in machine code");
+            assert_eq!(engine.stats().exits, before + hit);
+            assert_eq!(engine.mcode_used() == used, hit < 3, "promotion on the third exit");
         }
-        // A single iteration leaves through the pre-roll's exit 1.
+        let grown = engine.mcode_used();
+        // The other eligible exit is independent and remains cold on its first hit.
         assert_eq!(fixture.int("gw", &[7, 0, 1]), 7);
-        assert_eq!(counter(1), armed - 1);
-        assert_eq!(
-            fixture.engine().stats().exits,
-            slow_before,
-            "fast exits skip the handler"
-        );
-        // Run the counter down to 1, then the exit that reaches zero takes the slow path;
-        // every result stays Python's.
-        let expected = (3 + (2..20).sum::<i64>()) % MODULUS as i64;
-        for _ in 0..armed - 4 {
-            assert_eq!(fixture.int("gw", &[3, 2, 20]), expected);
+        assert_eq!(engine.mcode_used(), grown);
+        assert_eq!(engine.stats().exits, before + 4);
+        // The three slow hits count toward the same hot-exit budget. Intermediate native
+        // restores bypass the handler; the hit reaching zero returns to it.
+        for _ in 4..hot {
+            assert_eq!(fixture.int("gw", &[0, 0, 10]), 45);
+            assert_eq!(engine.stats().exits, before + 4);
         }
-        assert_eq!(counter(3), 1);
-        assert_eq!(fixture.engine().stats().exits, slow_before);
-        assert_eq!(fixture.int("gw", &[3, 2, 20]), expected);
-        // The exit reaching zero went through the handler, which counted it hot and re-armed
-        // its counter (a side-trace start at it may abort, which resets `Trace::exits`).
-        assert_eq!(
-            fixture.engine().stats().exits,
-            slow_before + 1,
-            "slow path at zero"
-        );
-        // Re-armed: with `hotexit` when a side trace may still start there, or for good
-        // (`u32::MAX`) when none can (a side trace at this `RETURN` is refused).
-        let rearmed = counter(3);
-        assert!(
-            rearmed == armed || rearmed == u32::MAX,
-            "re-armed: {rearmed}"
-        );
+        assert_eq!(fixture.int("gw", &[0, 0, 10]), 45);
+        assert_eq!(engine.stats().exits, before + 5);
         assert!(fixture.entries(id) > 10, "the trace ran");
     }
 }
@@ -1086,7 +1035,7 @@ fn up_recursion_links_enter_the_trace_again_one_frame_up() {
             poll: false,
             target: None,
         };
-        let (id, _) = fixture.install_with("r", &r_trace(function), &[], Some(link));
+        let id = fixture.install_with("r", &r_trace(function), &[], Some(link));
         for n in [0_i64, 1, 2, 10, 100, 500] {
             // Every level runs the trace: the link writes the callee frame and recurses in
             // machine code; `n <= 0` exits and the interpreter returns through the frames.
@@ -1135,11 +1084,11 @@ fn fast_exits_box_immediate_wide_ints_and_leave_big_ones_to_the_handler() {
         // the loop header, where the anchor enters the trace again and leaves at once through
         // the pre-roll's exit 0 (the handler): only exit 1's handler count tells the paths
         // apart.
-        let (id, _) = fixture.install_with("wl", &wl_trace(header), &[1], None);
+        let id = fixture.install_with("wl", &wl_trace(header), &[1], None);
         let handled =
             |fixture: &mut Fixture| fixture.engine().trace(id).expect("installed").exits(1);
         // `x` stays an immediate int: the fast block boxes it.
-        for (x, n) in [(5, 2), (7, 10), (3, 20)] {
+        for (x, n) in [(5, 2), (7, 10), (3, 20), (5, 3), (1, 6)] {
             assert_eq!(
                 fixture.int("wlw", &[x, n]),
                 wl_expected(x, n),
@@ -1148,8 +1097,8 @@ fn fast_exits_box_immediate_wide_ints_and_leave_big_ones_to_the_handler() {
         }
         assert_eq!(
             handled(&mut fixture),
-            0,
-            "immediate wide ints leave through the fast block"
+            3,
+            "after promotion immediate wide ints leave through the fast block"
         );
         // Past the immediate range the block falls back to the handler's big int.
         for (x, n) in [(123, 45), (2, 200)] {
@@ -1159,7 +1108,7 @@ fn fast_exits_box_immediate_wide_ints_and_leave_big_ones_to_the_handler() {
                 "wl({x}, {n})"
             );
         }
-        assert!(handled(&mut fixture) > 0, "big ints take the handler");
+        assert!(handled(&mut fixture) > 3, "big ints take the handler");
         assert!(fixture.entries(id) >= 4, "the trace ran");
     }
 }
@@ -1247,7 +1196,7 @@ fn deferred_stores_are_written_by_the_exit_handler_and_fast_exits() {
         });
         let header = fixture.code("rs").loops()[0];
         let exits: &[u32] = if fast { &[2] } else { &[] };
-        let (id, _) = fixture.install_with("rs", &rs_trace(header), exits, None);
+        let id = fixture.install_with("rs", &rs_trace(header), exits, None);
         for n in [2, 3, 10, 500] {
             assert_eq!(
                 fixture.int("rsw", &[n]),
@@ -1260,7 +1209,7 @@ fn deferred_stores_are_written_by_the_exit_handler_and_fast_exits() {
         // whether its fast block did the stores.
         let handled = fixture.engine().trace(id).expect("installed").exits(2);
         if fast {
-            assert_eq!(handled, 0, "the loop body's exit stores in machine code");
+            assert_eq!(handled, 3, "the promoted exit stores in machine code");
         } else {
             assert_eq!(handled, 4, "the handler writes the stores");
         }

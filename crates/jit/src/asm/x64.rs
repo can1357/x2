@@ -4241,223 +4241,157 @@ pub fn patch_fast_tail(tail: u64, target: u64) -> Result<[u8; 5], AsmError> {
 /// area and the alignment word).
 const ENTRY_FRAME_RESERVE: i32 = 2056;
 
-/// Emits a fast exit block for each exit in `fast` (LuaJIT's exit stubs with a hot count,
-/// restoring in machine code).
-///
-/// The blocks go below the trace whose first byte is buffer offset `code_start` (exit stub 0
-/// at buffer offset `stubs`); each such stub is patched to jump to its block, and the new
-/// first byte's buffer offset is returned.
-///
-/// A block, in program order: `counters[k] -= 1` (`counters`: the address of a `u32` per
-/// exit) and the slow path when it reaches 0 or a poll is pending; every restore entry of
-/// `snapshots[k]` boxed into its slot; the inlined frames' header words and `th.depth`; the
-/// stack's high-water mark raised to the snapshot's top; the innermost frame's `th.pc` and
-/// `th.base` published; `EXIT_CONTINUE` returned from the `x2_jit_enter` frame. The slow
-/// path is the stub's old code (`push k; jmp common`): the exit handler, which treats a zero
-/// counter as a hot exit. A snapshot with sunk objects calls `x2_jit_unsink_handler` (with
-/// `trace_id` and `k`, as a side trace's head does) after the slow-path checks: it
-/// materialises them into their slots and makes the delayed stores naming them; the barrier
-/// checks follow it (it may collect). Every exit in `fast` has a guard snapshot, no sunk
-/// objects inside inlined frames, and generator markers only at depth 0.
-///
-/// For each block, `(exitno, address)` of its five-byte jump to the shared return epilogue
-/// is pushed to `tails`: [`patch_fast_tail`] retargets the jump to a side trace, entered
-/// with `BASE`, `TH` and the spill frame of the trace.
-///
-/// # Errors
-/// [`AsmError::McodeFull`] when the blocks do not fit; [`AsmError::BadIr`] for an exit that
-/// cannot take a fast block.
-pub fn fast_exits(
-    buffer: &mut [u8],
-    origin: u64,
-    code_start: usize,
-    stubs: usize,
-    snapshots: &[crate::trace::ExitSnapshot],
-    fast: &[u32],
-    (trace_id, barrier): (u32, u64),
-    counters: u64,
-    (root_addr, tail_addr): (u64, Option<u64>),
-    tails: &mut Vec<(u32, u64)>,
-) -> Result<usize, AsmError> {
-    let trace = i32::try_from(trace_id).map_err(|_| AsmError::BadIr("trace id"))?;
-    let nstubs = snapshots.len() + 1;
-    let common = origin + (stubs + target::EXIT_STUB_BYTES * nstubs) as u64;
-    let (low, high) = buffer.split_at_mut(code_start);
-    let mut e = Emitter::new(low, origin);
-    let mut epilogue = None;
-    for &exitno in fast {
-        let snapshot = snapshots
-            .get(exitno as usize)
-            .ok_or(AsmError::BadIr("fast exit of no snapshot"))?;
-        let code_addr = if exitno as usize + 1 == snapshots.len() {
-            tail_addr.unwrap_or(root_addr)
-        } else {
-            root_addr
-        };
-        if !snapshot.sunk.is_empty() && !snapshot.frames.is_empty() {
-            return Err(AsmError::BadIr(
-                "fast exit with sunk objects inside inlined frames",
-            ));
+/// Emit one detached restore block and return its offset and patchable tail address.
+pub fn fast_exit(
+    buffer: &mut [u8], origin: u64, input: super::FastExit<'_>,
+) -> Result<(usize, u64), AsmError> {
+    let super::FastExit { snapshot, id, stub, counter, code_addr, barrier } = input;
+    let trace = i32::try_from(id.trace).map_err(|_| AsmError::BadIr("trace id"))?;
+    let exitno = id.exit;
+    // The patch replaces only `push imm32`; the following jump to the common handler stays.
+    let common = stub.as_ptr().addr() as u64 + 5;
+    let mut e = Emitter::new(buffer, origin);
+    // Objects' addresses go through a register no restored location names; an exit
+    // whose snapshot names every one keeps the handler (no block, no tail).
+    let scratch = if snapshot.stores.is_empty() && snapshot.generators.is_empty() {
+        Gpr::RBP
+    } else {
+        match exit_scratch(snapshot) {
+            Some(scratch) => scratch,
+            None => return Err(AsmError::BadIr("no fast exit scratch register")),
         }
-        if !snapshot.generators.is_empty() && !snapshot.frames.is_empty() {
-            return Err(AsmError::BadIr(
-                "fast exit with generator markers inside inlined frames",
-            ));
-        }
-        // Objects' addresses go through a register no restored location names; an exit
-        // whose snapshot names every one keeps the handler (no block, no tail).
-        let scratch = if snapshot.stores.is_empty() && snapshot.generators.is_empty() {
-            Gpr::RBP
-        } else {
-            match exit_scratch(snapshot) {
-                Some(scratch) => scratch,
-                None => continue,
-            }
-        };
-        let epilogue = *epilogue.get_or_insert_with(|| {
-            // Return `EXIT_CONTINUE` from the trampoline's frame.
-            e.ret();
-            for reg in [Gpr::RBP, Gpr::RBX, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15] {
-                e.pop_r(reg);
-            }
-            e.alu_ri(Alu::Add, Width::W64, SP, ENTRY_FRAME_RESERVE);
-            e.mov_ri_sx(Gpr::RAX, vm::jit_api::EXIT_CONTINUE as i64 as i32);
-            e.addr()
-        });
-        // The slow path: the stub's original code.
-        e.jmp(common).map_err(asm_error)?;
-        e.push_i32(exitno as i32);
-        let slow = e.addr();
-        e.jmp32(epilogue).map_err(asm_error)?;
-        tails.push((exitno, e.addr()));
-        // Publish the resume point: the innermost frame's base and pc.
-        let th_base = Mem::base(TH, Field::ThBase.offset() as i32);
-        let pc_addr = match snapshot.frames.last() {
-            None => {
-                e.mov_mr(Width::W64, th_base, BASE);
-                // Inside inlined generator bodies: the loop frame's `ITER_NEXT` resumes the
-                // chain.
-                let resume = snapshot
-                    .generators
-                    .first()
-                    .map_or(snapshot.pc, |generator| generator.resume);
-                code_addr.wrapping_add(4 * u64::from(resume))
-            }
-            Some(frame) => {
-                e.mov_mr(Width::W64, th_base, TMP);
-                e.lea(
-                    Width::W64,
-                    TMP,
-                    Mem::base(BASE, slots_disp(frame.base_slot)?),
-                );
-                frame.function.code()
-                    .ok_or(AsmError::BadIr("frame of a non-function"))?
-                    .at(snapshot.pc)
-                    .addr() as u64
-            }
-        };
-        e.mov_mr(Width::W64, Mem::base(TH, Field::ThPc.offset() as i32), TMP);
-        e.load_imm(TMP, pc_addr, true);
-        // Raise the high-water mark to the snapshot's top.
-        let high_water = Mem::base(TH, Field::ThHighWater.offset() as i32);
-        let raised = e.addr();
-        e.mov_mr(Width::W64, high_water, TMP);
-        e.jcc(Cond::Be, raised).map_err(asm_error)?;
-        e.alu_rm(Alu::Cmp, Width::W64, TMP, high_water);
-        let top = i32::try_from(8 * u64::from(snapshot.top))
-            .map_err(|_| AsmError::BadIr("snapshot top out of range"))?;
-        e.lea(Width::W64, TMP, Mem::base(BASE, top));
-        // The inlined frames: their headers and the depth.
-        if !snapshot.frames.is_empty() {
-            let depth = i32::try_from(snapshot.frames.len())
-                .map_err(|_| AsmError::BadIr("too many frames"))?;
-            let th_depth = Mem::base(TH, Field::ThDepth.offset() as i32);
-            e.alu_mi(Alu::Add, Width::W32, th_depth, depth);
-            frame_headers(&mut e, &snapshot.frames, code_addr)?;
-        }
-        // Inlined generator frames (as `exit::restore_generator`), after the slots.
-        for generator in snapshot.generators.iter().rev() {
-            fast_generator(&mut e, generator, scratch)?;
-        }
-        // The restored slots (the unsink call wrote the sunk objects').
-        for entry in &snapshot.entries {
-            if !matches!(entry.loc, crate::trace::Loc::Sunk(_)) {
-                fast_restore(&mut e, entry)?;
-            }
-        }
-        // The delayed stores (jit-ir.md §5.10), before the slots: their objects are not
-        // watched (checked below), so they need no barrier. (The unsink call made those
-        // naming a sunk object.)
-        for store in snapshot
-            .stores
-            .iter()
-            .rev()
-            .filter(|store| !store.names_sunk())
-        {
-            let (value, offset, indirect) = store_parts(store)?;
-            fast_restore_at(&mut e, &value, Mem::base(scratch, offset))?;
-            if indirect {
-                e.mov_rm(
-                    Width::W64,
-                    scratch,
-                    Mem::base(scratch, Field::DictEntries.offset() as i32),
-                );
-            }
-            object_to_reg(&mut e, scratch, &store_object(store))?;
-        }
-        // A generator or a delayed store's object whose write barrier is armed (`WATCH`)
-        // gets the barrier call, before anything is written (whether a collection armed it
-        // is the allocator's schedule: diverting to the handler would make the exit counts
-        // depend on it, §10.5 "Determinism").
-        let live = exit_live_scratch(snapshot);
-        for generator in &snapshot.generators {
-            fast_barrier(&mut e, &generator.object, live, barrier)?;
-        }
-        for store in snapshot
-            .stores
-            .iter()
-            .filter(|store| store.needs_barrier() && !store.names_sunk())
-        {
-            fast_barrier(&mut e, &store_object(store), live, barrier)?;
-        }
-        // The sunk objects: materialised by the unsink handler, which restores every register
-        // and returns (or leaves through the exit when an allocation fails).
-        if !snapshot.sunk.is_empty() {
-            e.call_r(TMP);
-            e.load_imm(TMP, crate::entry::unsink_handler_address() as u64, true);
-            e.push_i32(trace);
-            e.push_i32(exitno as i32);
-        }
-        // A wide int beyond the immediate range needs a big int (jit-ir.md §2.1): the slow
-        // path, before anything is written.
-        let wides = snapshot.entries.iter().chain(
-            snapshot
-                .generators
-                .iter()
-                .flat_map(|generator| generator.slots.iter()),
-        );
-        for entry in wides.filter(|entry| entry.ty == crate::trace::BoxType::Wide) {
-            fast_wide_check(&mut e, entry, slow)?;
-        }
-        // The hot count and pending polls: the poll word's low halfword
-        // (`Thread::TRACE_POLL_BITS`, collector work waits for the interpreter).
-        e.jcc(Cond::Ne, slow).map_err(asm_error)?;
-        e.test_mi(Width::W32, Mem::base(TH, TH_POLL), POLL_MASK);
-        e.jcc(Cond::E, slow).map_err(asm_error)?;
-        e.alu_mi(Alu::Sub, Width::W32, Mem::base(TMP, 0), 1);
-        e.load_imm(TMP, counters.wrapping_add(4 * u64::from(exitno)), true);
-        let block = e.addr();
-        // Stub `exitno` jumps to the block.
-        let stub = stubs + target::EXIT_STUB_BYTES * exitno as usize;
-        let at = stub
-            .checked_sub(code_start)
-            .ok_or(AsmError::BadIr("exit stubs below the code"))?;
-        let bytes = high
-            .get_mut(at..at + 5)
-            .ok_or(AsmError::BadIr("exit stub outside the code"))?;
-        Emitter::new(bytes, origin.wrapping_add(stub as u64)).jmp32(block).map_err(asm_error)?;
+    };
+    // Return EXIT_CONTINUE from the trampoline frame.
+    e.ret();
+    for reg in [Gpr::RBP, Gpr::RBX, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15] {
+        e.pop_r(reg);
     }
-    e.finish().map_err(asm_error)
+    e.alu_ri(Alu::Add, Width::W64, SP, ENTRY_FRAME_RESERVE);
+    e.mov_ri_sx(Gpr::RAX, vm::jit_api::EXIT_CONTINUE as i64 as i32);
+    let epilogue = e.addr();
+    // The slow path: the stub's original code.
+    e.jmp(common).map_err(asm_error)?;
+    e.push_i32(exitno as i32);
+    let slow = e.addr();
+    e.jmp32(epilogue).map_err(asm_error)?;
+    let tail = e.addr();
+    // Publish the resume point: the innermost frame's base and pc.
+    let th_base = Mem::base(TH, Field::ThBase.offset() as i32);
+    let pc_addr = match snapshot.frames.last() {
+        None => {
+            e.mov_mr(Width::W64, th_base, BASE);
+            // Inside inlined generator bodies: the loop frame's `ITER_NEXT` resumes the
+            // chain.
+            let resume = snapshot
+                .generators
+                .first()
+                .map_or(snapshot.pc, |generator| generator.resume);
+            code_addr.wrapping_add(4 * u64::from(resume))
+        }
+        Some(frame) => {
+            e.mov_mr(Width::W64, th_base, TMP);
+            e.lea(
+                Width::W64,
+                TMP,
+                Mem::base(BASE, slots_disp(frame.base_slot)?),
+            );
+            frame.function.code()
+                .ok_or(AsmError::BadIr("frame of a non-function"))?
+                .at(snapshot.pc)
+                .addr() as u64
+        }
+    };
+    e.mov_mr(Width::W64, Mem::base(TH, Field::ThPc.offset() as i32), TMP);
+    e.load_imm(TMP, pc_addr, true);
+    // Raise the high-water mark to the snapshot's top.
+    let high_water = Mem::base(TH, Field::ThHighWater.offset() as i32);
+    let raised = e.addr();
+    e.mov_mr(Width::W64, high_water, TMP);
+    e.jcc(Cond::Be, raised).map_err(asm_error)?;
+    e.alu_rm(Alu::Cmp, Width::W64, TMP, high_water);
+    let top = i32::try_from(8 * u64::from(snapshot.top))
+        .map_err(|_| AsmError::BadIr("snapshot top out of range"))?;
+    e.lea(Width::W64, TMP, Mem::base(BASE, top));
+    // The inlined frames: their headers and the depth.
+    if !snapshot.frames.is_empty() {
+        let depth = i32::try_from(snapshot.frames.len())
+            .map_err(|_| AsmError::BadIr("too many frames"))?;
+        let th_depth = Mem::base(TH, Field::ThDepth.offset() as i32);
+        e.alu_mi(Alu::Add, Width::W32, th_depth, depth);
+        frame_headers(&mut e, &snapshot.frames, code_addr)?;
+    }
+    // Inlined generator frames (as `exit::restore_generator`), after the slots.
+    for generator in snapshot.generators.iter().rev() {
+        fast_generator(&mut e, generator, scratch)?;
+    }
+    // The restored slots (the unsink call wrote the sunk objects').
+    for entry in &snapshot.entries {
+        if !matches!(entry.loc, crate::trace::Loc::Sunk(_)) {
+            fast_restore(&mut e, entry)?;
+        }
+    }
+    // The delayed stores (jit-ir.md §5.10), before the slots: their objects are not
+    // watched (checked below), so they need no barrier. (The unsink call made those
+    // naming a sunk object.)
+    for store in snapshot
+        .stores
+        .iter()
+        .rev()
+        .filter(|store| !store.names_sunk())
+    {
+        let (value, offset, indirect) = store_parts(store)?;
+        fast_restore_at(&mut e, &value, Mem::base(scratch, offset))?;
+        if indirect {
+            e.mov_rm(
+                Width::W64,
+                scratch,
+                Mem::base(scratch, Field::DictEntries.offset() as i32),
+            );
+        }
+        object_to_reg(&mut e, scratch, &store_object(store))?;
+    }
+    // A generator or a delayed store's object whose write barrier is armed (`WATCH`)
+    // gets the barrier call, before anything is written (whether a collection armed it
+    // is the allocator's schedule: diverting to the handler would make the exit counts
+    // depend on it, §10.5 "Determinism").
+    let live = exit_live_scratch(snapshot);
+    for generator in &snapshot.generators {
+        fast_barrier(&mut e, &generator.object, live, barrier)?;
+    }
+    for store in snapshot
+        .stores
+        .iter()
+        .filter(|store| store.needs_barrier() && !store.names_sunk())
+    {
+        fast_barrier(&mut e, &store_object(store), live, barrier)?;
+    }
+    // The sunk objects: materialised by the unsink handler, which restores every register
+    // and returns (or leaves through the exit when an allocation fails).
+    if !snapshot.sunk.is_empty() {
+        e.call_r(TMP);
+        e.load_imm(TMP, crate::entry::unsink_handler_address() as u64, true);
+        e.push_i32(trace);
+        e.push_i32(exitno as i32);
+    }
+    // A wide int beyond the immediate range needs a big int (jit-ir.md §2.1): the slow
+    // path, before anything is written.
+    let wides = snapshot.entries.iter().chain(
+        snapshot
+            .generators
+            .iter()
+            .flat_map(|generator| generator.slots.iter()),
+    );
+    for entry in wides.filter(|entry| entry.ty == crate::trace::BoxType::Wide) {
+        fast_wide_check(&mut e, entry, slow)?;
+    }
+    // The hot count and pending polls: the poll word's low halfword
+    // (`Thread::TRACE_POLL_BITS`, collector work waits for the interpreter).
+    e.jcc(Cond::Ne, slow).map_err(asm_error)?;
+    e.test_mi(Width::W32, Mem::base(TH, TH_POLL), POLL_MASK);
+    e.jcc(Cond::E, slow).map_err(asm_error)?;
+    e.alu_mi(Alu::Sub, Width::W32, Mem::base(TMP, 0), 1);
+    e.load_imm(TMP, counter, true);
+    Ok((e.finish().map_err(asm_error)?, tail))
 }
 
 /// Emits the program-order store of one restore entry into its slot (boxing through `r11`).

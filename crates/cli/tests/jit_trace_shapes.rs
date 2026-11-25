@@ -142,8 +142,8 @@ fn retyped(log: &str) -> Vec<&str> {
 /// inside the iteration, one consumed from a generator whose check is the trace's first
 /// guard (its exit resumes at the loop's own anchor), and a pair of recurrences feeding each
 /// other. Each loop is retired once and recorded again at its next arrival, with the float:
-/// the new root is entered once and runs as one looping trace to the loop's end (no exit
-/// counted, no side trace bounced through at every pass).
+/// the new root is entered once and runs as one looping trace to the loop's end. The
+/// terminal exit is cold, so its single hit is counted by the slow stub.
 #[test]
 fn a_loop_whose_accumulator_changed_type_is_retrained() {
     let program = data!("jit_shape_retyped.js");
@@ -166,7 +166,7 @@ fn a_loop_whose_accumulator_changed_type_is_retrained() {
             .collect();
         assert!(
             matches!(live[..], [root] if root.contains(", 1 slow entries, 0 fast entries,")
-                && root.ends_with(" 0 counted exits []")),
+                && root.contains(", 1 counted exits [") && root.ends_with(":1]")),
             "`{name}` does not end as one looping trace ({live:?}):\n{log}"
         );
     }

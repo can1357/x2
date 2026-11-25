@@ -166,50 +166,20 @@ fn open(mode: JitPerf, pid: u32) -> Option<Sink> {
     })
 }
 
-/// Tells the profiler about the published code `code` (its bytes at their final address)
-/// and its `listing`: the fast exit blocks and the rest as two symbols.
+/// Publishes one contiguous region (trace body, detached restore block or baseline code).
 pub fn code_loaded(listing: &Listing, code: &[u8]) {
-    if mode() == JitPerf::Off {
-        return;
-    }
-    let (fast, body) = code.split_at(listing.entry.min(code.len()));
-    let regions = [
-        (format!("{} fast exits", listing.title), fast, 0),
-        (listing.title.clone(), body, listing.entry),
-    ];
+    if mode() == JitPerf::Off || code.is_empty() { return; }
     with_sink(|sink| {
         let file = sink.listings.as_ref().and_then(|dir| {
-            let (text, lines) = listing.render_notes();
-            let path = dir.join(format!(
-                "{:05}-{}.txt",
-                sink.index,
-                file_name(&listing.title)
-            ));
+            let (text, mut lines) = listing.render_notes();
+            lines.retain(|&(offset, _)| offset < code.len());
+            let path = dir.join(format!("{:05}-{}.txt", sink.index, file_name(&listing.title)));
             std::fs::write(&path, text).ok()?;
             Some((path.to_string_lossy().into_owned(), lines))
         });
-        for (name, bytes, start) in regions {
-            if bytes.is_empty() {
-                continue;
-            }
-            let lines = file.as_ref().map(|(path, lines)| {
-                let end = start + bytes.len();
-                // The line in effect at the region's start, then the region's own entries.
-                let first = lines.iter().rev().find(|&&(offset, _)| offset <= start);
-                // Offsets from the region's own first byte.
-                let entries = first
-                    .into_iter()
-                    .map(|&(_, line)| (0, line))
-                    .chain(
-                        lines
-                            .iter()
-                            .filter(|&&(offset, _)| offset > start && offset < end)
-                            .map(|&(offset, line)| (offset - start, line)),
-                    )
-                    .collect::<Vec<_>>();
-                (path.as_str(), entries)
-            });
-            load(sink, &name, bytes, lines);
+        match file {
+            Some((path, lines)) => load(sink, &listing.title, code, Some((&path, lines))),
+            None => load(sink, &listing.title, code, None),
         }
     });
 }

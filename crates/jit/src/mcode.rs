@@ -236,6 +236,18 @@ impl McodeArea {
         Ok(())
     }
 
+    /// Writes a patch into previously committed code under an existing write guard.
+    fn write_patch(&mut self, addr: *mut u8, bytes: &[u8]) -> Result<(usize, usize), McodeError> {
+        let start = addr.addr().wrapping_sub(self.base.as_ptr().addr());
+        let end = start.checked_add(bytes.len()).ok_or(McodeError::OutOfRange)?;
+        if start < self.top || end > self.size {
+            return Err(McodeError::OutOfRange);
+        }
+        // SAFETY: the caller holds exclusive write access and the destination is committed.
+        unsafe { self.base.as_ptr().add(start).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+        Ok((start, end))
+    }
+
     /// Flushes `[start, end)` from the instruction cache and makes the area executable.
     fn finish_writing(&mut self, start: usize, end: usize) {
         if start < end {
@@ -305,11 +317,29 @@ impl Reservation<'_> {
     /// Commits the code written at `[start, len)` of [`Self::buffer`] (`len` = the buffer's
     /// length): flushes it, makes it executable, and returns the address of its first byte.
     /// The free space now ends at `start` rounded down to [`CODE_ALIGN`].
-    pub fn commit(mut self, start: usize) -> Result<*const u8, McodeError> {
+    pub fn commit(self, start: usize) -> Result<*const u8, McodeError> {
+        self.publish(start, None)
+    }
+
+    /// Publishes a block and redirects its stub under the same write guard and GIL.
+    /// No scan/flush of the (possibly large) gap between the two code ranges.
+    pub(crate) fn commit_patched(
+        self, start: usize, stub: *mut u8, bytes: &[u8],
+    ) -> Result<*const u8, McodeError> {
+        self.publish(start, Some((stub, bytes)))
+    }
+
+    fn publish(mut self, start: usize, patch: Option<(*mut u8, &[u8])>) -> Result<*const u8, McodeError> {
         let end = self.area.top;
         let start = self.area.low + start;
         if start >= end {
             return Err(McodeError::OutOfRange);
+        }
+        if let Some((stub, bytes)) = patch {
+            let (lo, hi) = self.area.write_patch(stub, bytes)?;
+            // SAFETY: write_patch validated [lo, hi) in this area. The new block below it
+            // is flushed by finish_writing before execution resumes on any thread.
+            unsafe { os::flush_icache(self.area.base.as_ptr().add(lo), hi - lo) };
         }
         self.closed = true;
         self.area.top = start - start % CODE_ALIGN;
@@ -349,21 +379,7 @@ pub struct PatchGuard<'a> {
 impl PatchGuard<'_> {
     /// Writes `bytes` at `addr`, which must lie with all of `bytes` inside the committed code.
     pub fn write(&mut self, addr: *mut u8, bytes: &[u8]) -> Result<(), McodeError> {
-        let base = self.area.base.as_ptr().addr();
-        let start = addr.addr().wrapping_sub(base);
-        let end = start.wrapping_add(bytes.len());
-        if start < self.area.top || end > self.area.size || end < start {
-            return Err(McodeError::OutOfRange);
-        }
-        // SAFETY: `[start, end)` lies inside the committed part of the mapping, writable for
-        // this thread while the guard is open.
-        unsafe {
-            self.area
-                .base
-                .as_ptr()
-                .add(start)
-                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-        }
+        let (start, end) = self.area.write_patch(addr, bytes)?;
         self.dirty = Some(match self.dirty {
             Some((lo, hi)) => (lo.min(start), hi.max(end)),
             None => (start, end),
@@ -482,6 +498,24 @@ mod tests {
             (area.used(), area.protection()),
             (used, Protection::Executable)
         );
+        assert_eq!(call(entry), 42);
+    }
+
+    #[test]
+    fn rejected_stub_patch_does_not_publish_its_block() {
+        let mut area = McodeArea::new(1 << 16).expect("map");
+        let entry = install(&mut area, RET42);
+        let used = area.used();
+        let mut reservation = area.reserve().expect("reserve");
+        let start = reservation.buffer().len() - RET7.len();
+        reservation.buffer()[start..].copy_from_slice(RET7);
+        let uncommitted = reservation.lo().wrapping_add(start);
+        assert!(matches!(
+            reservation.commit_patched(start, uncommitted, RET7),
+            Err(McodeError::OutOfRange)
+        ));
+        assert_eq!(area.used(), used);
+        assert_eq!(area.protection(), Protection::Executable);
         assert_eq!(call(entry), 42);
     }
 

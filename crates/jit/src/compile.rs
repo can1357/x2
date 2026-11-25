@@ -19,14 +19,14 @@ use crate::engine::{Engine, MCODE_FULL, TraceStart};
 use crate::helpers;
 use crate::ir::{IrBuf, IrOp, IrType, SnapEntry};
 use crate::listing::{Listing, TraceLayout};
-use crate::mcode::Reservation;
+use crate::mcode::{McodeArea, Reservation};
 use crate::record::{self, Finished, Link};
 use crate::trace::{Abort, BoxType, ExitKind, Loc, Placed, TraceSpec};
 
 #[cfg(target_arch = "aarch64")]
-use crate::asm::arm64::{assemble_into, fast_exits};
+use crate::asm::arm64::{assemble_into, fast_exit, patch_fast_tail};
 #[cfg(target_arch = "x86_64")]
-use crate::asm::x64::{assemble_into, fast_exits};
+use crate::asm::x64::{assemble_into, fast_exit, patch_fast_tail};
 
 /// The backend of the host instruction set.
 #[derive(Clone, Copy, Debug, Default)]
@@ -79,9 +79,7 @@ impl record::Backend for Compiler {
             // to the interpreter and to whatever traces its calls grow.
             Err(abort) if link == Link::Loop && abort == abort_of(AsmError::PhiTooComplex) => {
                 let ended = (Link::Stop, true);
-                Self::install_ir(engine, &plain, &roots, start, extent, ended).inspect(|&id| {
-                    engine.link_own_tail(id);
-                })
+                Self::install_ir(engine, &plain, &roots, start, extent, ended)
             }
             installed => installed,
         };
@@ -725,13 +723,12 @@ struct Identity<'a> {
     title: &'a dyn Fn(u32) -> String,
 }
 
-/// Assembles `ir` as trace `trace_id` into `reservation`, ending at its end, with fast exit
-/// blocks for every exit that can restore in machine code (a guard snapshot without sunk
+/// Assembles `ir` as trace `trace_id` into `reservation`, ending at its end, marking every exit that can restore in machine code (a guard snapshot without sunk
 /// objects or a generator frame that does not resume at the tree root's `anchor` at depth 0,
 /// whose exits the engine sees so the interpreter runs that instruction before the tree is
 /// entered there again, and not an entry trace's entry-guard exit, which the engine counts;
 /// a side trace passes its root's anchor as `AnchorKind::Loop`: its exit 0 is no entry guard;
-/// the flag beside the anchor gives the tail of a root without `LOOP` a block even at the
+/// the flag beside the anchor allows a block for the tail of a root without `LOOP` even at the
 /// anchor: it ran the whole trace, and [`Engine::link_own_tail`] enters the trace from it);
 /// the placement with the runtime snapshots and every root (`roots` from the recording, plus
 /// the code's), the offset of the loop's first instruction from the entry when the trace
@@ -768,11 +765,11 @@ fn assemble(
         .map(|tail| tail.at(0).addr() as u64);
     // A trace with many exits gets no fast blocks: most of its exits stay cold or get side
     // traces, and the blocks only grow the code (nbody's 483-exit outer loop: 7% slower).
-    let fast: Vec<u32> = if knobs.nofast
+    let fast_exits = if knobs.nofast
         || assembled.snapshots.len() > FAST_EXITS_MAX
         || knobs.fastmax.is_some_and(|max| u64::from(trace_id) > max)
     {
-        Vec::new()
+        0
     } else {
         assembled
             .snapshots
@@ -830,40 +827,10 @@ fn assemble(
                             || kind == AnchorKind::Entry && exitno == 0)
                     })
             })
-            .map(|(exitno, _)| exitno as u32)
-            .collect()
+            .fold(0, |mask, (exitno, _)| mask | (1_u64 << exitno))
     };
     let stubs = assembled.code_start + exit_stubs;
-    let start = if fast.is_empty() {
-        // (A trace id reused after a failed assembly keeps no blocks of the earlier attempt.)
-        engine.note_fast_tails(trace_id, Vec::new());
-        assembled.code_start
-    } else {
-        // The counters live in the engine (not the machine-code area); the engine allows this
-        // call during assembly.
-        let counters = engine.exit_counters(trace_id, assembled.snapshots.len());
-        let barrier = helpers::table()
-            .get(usize::from(helpers::BARRIER.0))
-            .filter(|info| info.name == "barrier")
-            .ok_or(Abort("no barrier helper in the call table"))?
-            .addr as u64;
-        let mut tails = Vec::with_capacity(fast.len());
-        let start = fast_exits(
-            reservation.buffer(),
-            origin,
-            assembled.code_start,
-            stubs,
-            &assembled.snapshots,
-            &fast,
-            (trace_id, barrier),
-            counters,
-            (input.code_addr, tail_addr),
-            &mut tails,
-        )
-        .map_err(abort_of)?;
-        engine.note_fast_tails(trace_id, tails);
-        start
-    };
+    let start = assembled.code_start;
     let listing = assembled.marks.as_ref().map(|marks| {
         let layout = TraceLayout {
             start,
@@ -886,10 +853,54 @@ fn assemble(
         start,
         entry: assembled.start,
         exit_stubs: stubs - start,
+        fast_exits,
         snapshots: assembled.snapshots,
         roots: all_roots,
         samples,
     };
     let loop_at = assembled.loop_start.map(|at| at - assembled.start);
     Ok((placed, loop_at, listing))
+}
+
+/// Publish the block with a patch to only the original stub (leaving guard branches
+/// aimed there so a subsequent side link and unlink can replace and restore it normally).
+/// Failure leaves the original slow path; an optional block never forces a trace flush.
+pub(crate) fn install_fast(
+    area: &mut McodeArea, trace: &crate::trace::Trace, exitno: u32, counter: &core::cell::Cell<u32>,
+) -> Result<(*const u8, usize, u64), Abort> {
+    let width = crate::target::EXIT_STUB_BYTES;
+    let at = trace.exit_stubs + exitno as usize * width;
+    if at + width > trace.len {
+        return Err(Abort("exit stub outside trace"));
+    }
+    // SAFETY: this committed stub remains valid while we assemble in disjoint free space.
+    let stub = unsafe { core::slice::from_raw_parts(trace.start.add(at), width) };
+    let code = if trace.tail.get() == Some(exitno) { trace.tail_code.get().unwrap_or(trace.code) } else { trace.code };
+    let input = crate::asm::FastExit {
+        snapshot: &trace.snapshots[exitno as usize],
+        id: crate::trace::ParentExit { trace: trace.id, exit: exitno },
+        stub, counter: counter.as_ptr().addr() as u64, code_addr: code.at(0).addr() as u64,
+        barrier: helpers::table()[usize::from(helpers::BARRIER.0)].addr as u64,
+    };
+    loop {
+        let mut reservation = area.reserve().map_err(|_| MCODE_FULL)?;
+        let origin = reservation.lo().addr() as u64;
+        let (start, tail) = match fast_exit(reservation.buffer(), origin, input) {
+            Err(AsmError::McodeFull) => {
+                reservation.abort();
+                if area.grow() { continue; }
+                return Err(MCODE_FULL);
+            }
+            result => result.map_err(abort_of)?,
+        };
+        let target = origin + start as u64;
+        let stub_addr = stub.as_ptr();
+        let patch = patch_fast_tail(stub_addr.addr() as u64, target).map_err(abort_of)?;
+        #[cfg(target_arch = "aarch64")]
+        let patch = patch.to_le_bytes();
+        let len = reservation.buffer().len() - start;
+        let block = reservation.commit_patched(start, stub_addr.cast_mut(), &patch)
+            .map_err(|_| Abort("fast exit stub patch failed"))?;
+        return Ok((block, len, tail));
+    }
 }

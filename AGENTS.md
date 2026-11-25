@@ -33,8 +33,8 @@ target/release/x2 --jit=on --jit-dump=trace prog.py 2>&1 >/dev/null | grep -v 'h
 ```
 
 **Reading `--jit-dump=asm`.** `=== trace N loop at <qualname> (<file>:<line>) pc P: <bytes>
-bytes at <address>`, then regions (`-- fast exit blocks`, `-- body`, `-- tail and exit handler
-call`, `-- exit stubs`). Before the code each note applies to: `;; <file>:<line>  <source>`
+bytes at <address>`, then regions (`-- cold paths`, `-- body`, `-- tail and exit handler
+call`, `-- exit stubs`). Promoted fast exits get their own listing (`trace N fast exit E`). Before the code each note applies to: `;; <file>:<line>  <source>`
 when the line changes, `;; <pc> <line>  <BYTECODE>` and `;; exit N: pc P` for each snapshot,
 `;; <IR line>` (`@x12 [sp+40]` register/spill allocation).
 Branch targets are named: `; exit 12`, `; -> loop`, `; runtime transfer`. An IR instruction

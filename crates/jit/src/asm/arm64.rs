@@ -4715,99 +4715,26 @@ fn put(e: &mut Emitter<'_>, word: Result<u32, EmitError>) -> Result<(), AsmError
     e.emit(word).map_err(asm_error)
 }
 
-/// Emits a fast exit block for each exit in `fast` below the trace.
-///
-/// The trace's first byte is buffer offset `code_start`, exit stub 0 is at buffer offset
-/// `stubs`; patches each such stub to branch to its block, and returns the new first byte's
-/// buffer offset.
-///
-/// A block counts its exit down in `counters[k]` (a `[u32; nexits]` the engine owns) and
-/// takes the stub's original path to the exit handler when the count reaches zero or a poll
-/// is pending. Otherwise it writes the snapshot's values into the frame boxed like
-/// [`crate::exit::box_value`], raises `th.high_water` to the snapshot's top, publishes
-/// `th.pc`/`th.base` and returns `EXIT_CONTINUE` from the `x2_jit_enter` frame. Inlined
-/// frames get their header words; inlined generator frames are written back into their
-/// objects as `exit::restore` does (a generator or delayed-store object with an armed write
-/// barrier gets the `barrier` helper's call first, at `barrier`). A snapshot with sunk objects calls `x2_jit_unsink_handler` (with `trace_id` and
-/// `k`, as a side trace's head does) after the slow-path checks: it materialises them into
-/// their slots and makes the delayed stores naming them; the barrier checks follow it (it
-/// may collect). Snapshots in `fast` have no sunk objects inside inlined frames, and
-/// generator markers only at depth 0.
-pub fn fast_exits(
-    buffer: &mut [u8],
-    origin: u64,
-    code_start: usize,
-    stubs: usize,
-    snapshots: &[crate::trace::ExitSnapshot],
-    fast: &[u32],
-    (trace_id, barrier): (u32, u64),
-    counters: u64,
-    (root_addr, tail_addr): (u64, Option<u64>),
-    tails: &mut Vec<(u32, u64)>,
-) -> Result<usize, AsmError> {
-    let stub0 = buffer
-        .get(stubs..stubs + 4)
-        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-        .ok_or(AsmError::BadIr("exit stubs outside the buffer"))?;
-    let common_offset =
-        enc::branch_offset(stub0).ok_or(AsmError::BadIr("exit stub 0 is not a branch"))?;
-    let stub_addr = |k: u32| origin.wrapping_add((stubs + 4 * k as usize) as u64);
-    let common = stub_addr(0).wrapping_add(common_offset as u64);
-    let prefix = buffer
-        .get_mut(..code_start)
-        .ok_or(AsmError::BadIr("trace start outside the buffer"))?;
-    let mut e = Emitter::new(prefix, origin);
-    if !fast.is_empty() {
-        fast_epilogue(&mut e)?;
-    }
+/// Emit one detached restore block. Its slow edge reproduces the original stub's BL,
+/// including the LR value from which the common handler decodes the exit number.
+/// Returns the block's offset and its patchable tail address.
+pub fn fast_exit(
+    buffer: &mut [u8], origin: u64, input: super::FastExit<'_>,
+) -> Result<(usize, u64), AsmError> {
+    let word = input.stub.first_chunk().ok_or(AsmError::BadIr("short exit stub"))?;
+    let offset = enc::branch_offset(u32::from_le_bytes(*word))
+        .ok_or(AsmError::BadIr("exit stub is not a branch"))?;
+    let stub = input.stub.as_ptr().addr() as u64;
+    let common = stub.wrapping_add_signed(offset);
+    let mut e = Emitter::new(buffer, origin);
+    fast_epilogue(&mut e)?;
     let epilogue = e.addr();
-    let mut blocks = Vec::with_capacity(fast.len());
-    for &k in fast {
-        let snapshot = snapshots
-            .get(k as usize)
-            .ok_or(AsmError::BadIr("fast exit without a snapshot"))?;
-        let code_addr = if k as usize + 1 == snapshots.len() {
-            tail_addr.unwrap_or(root_addr)
-        } else {
-            root_addr
-        };
-        if !snapshot.sunk.is_empty() && !snapshot.frames.is_empty() {
-            return Err(AsmError::BadIr(
-                "fast exit with sunk objects in inlined frames",
-            ));
-        }
-        if !snapshot.generators.is_empty() && !snapshot.frames.is_empty() {
-            return Err(AsmError::BadIr(
-                "fast exit with generator markers inside inlined frames",
-            ));
-        }
-        let counter = counters.wrapping_add(4 * u64::from(k));
-        let unsink = if snapshot.sunk.is_empty() {
-            None
-        } else {
-            Some(u64::from(trace_id) << 32 | u64::from(k))
-        };
-        let tail = fast_block(
-            &mut e,
-            snapshot,
-            (stub_addr(k), common, epilogue),
-            counter,
-            code_addr,
-            (unsink, barrier),
-        )?;
-        tails.push((k, tail));
-        blocks.push((k, e.addr_of(e.pos())));
-    }
-    let start = e.finish().map_err(asm_error)?;
-    for (k, block) in blocks {
-        let at = stubs + 4 * k as usize;
-        let word = enc::b(block.wrapping_sub(stub_addr(k)) as i64).map_err(asm_error)?;
-        buffer
-            .get_mut(at..at + 4)
-            .ok_or(AsmError::BadIr("exit stub outside the buffer"))?
-            .copy_from_slice(&word.to_le_bytes());
-    }
-    Ok(start)
+    let unsink = (!input.snapshot.sunk.is_empty()).then_some(
+        u64::from(input.id.trace) << 32 | u64::from(input.id.exit)
+    );
+    let tail = fast_block(&mut e, input.snapshot, (stub, common, epilogue), input.counter,
+        input.code_addr, (unsink, input.barrier))?;
+    Ok((e.finish().map_err(asm_error)?, tail))
 }
 
 /// Returns `EXIT_CONTINUE` from the `x2_jit_enter` frame (entry/arm64.rs).
@@ -4835,7 +4762,7 @@ fn fast_epilogue(e: &mut Emitter<'_>) -> Result<(), AsmError> {
     put(e, enc::add_imm(AddSub::Add, Width::X, sp, sp, 2048, false))
 }
 
-/// One fast exit block (emitted backwards): see [`fast_exits`]. `stub` is the exit's stub,
+/// One fast exit block (emitted backwards): see [`fast_exit`]. `stub` is the exit's stub,
 /// `common` the stub block's common entry, `epilogue` the shared return sequence,
 /// `counter` the address of the exit's count,
 /// `unsink` the unsink handler's `trace << 32 | exit` word for a snapshot with sunk objects,
@@ -4850,7 +4777,11 @@ fn fast_block(
 ) -> Result<u64, AsmError> {
     // Slow path: exactly what `bl common` at the stub did.
     e.b(common).map_err(asm_error)?;
-    e.adr(Gpr::LR, stub.wrapping_add(4)).map_err(asm_error)?;
+    // Detached blocks may be outside ADR's ±1 MiB reach.
+    let ret = stub.wrapping_add(4);
+    if e.adr(Gpr::LR, ret).is_err() {
+        e.load_imm(Gpr::LR, ret).map_err(asm_error)?;
+    }
     let slow = e.addr_of(e.pos());
     // One patchable branch: BASE, TH, `sp` and the spill frame still match the exit
     // stub here, so `patch_fast_tail` can send this exit to a side trace instead.
@@ -5041,7 +4972,7 @@ fn fast_barrier(
 }
 
 /// The word that replaces the branch to the shared return at `tail` with `b target`
-/// (`fast_exits`' `tails`), linking the fast exit to a side trace.
+/// (returned by `fast_exit`), linking the fast exit to a side trace.
 pub fn patch_fast_tail(tail: u64, target: u64) -> Result<u32, AsmError> {
     enc::b(target.wrapping_sub(tail) as i64).map_err(|_| AsmError::BranchRange)
 }

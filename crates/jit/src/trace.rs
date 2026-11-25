@@ -479,6 +479,8 @@ pub struct Placed {
     pub entry: usize,
     /// Offset of exit stub 0 from the trace's first byte (for side-trace exit patching).
     pub exit_stubs: usize,
+    /// Referenced, eligible exits (at most 64) which may acquire a native restore block.
+    pub fast_exits: u64,
     /// The snapshot of each exit, by exit number.
     pub snapshots: Vec<ExitSnapshot>,
     /// Every heap value the machine code embeds; rooted for the trace's life.
@@ -486,6 +488,14 @@ pub struct Placed {
     /// The sites the code's `PROF` instructions name, by number; the code holds their
     /// addresses.
     pub samples: Box<[SampleSite]>,
+}
+
+/// Writable metadata for a detached restore block. Its counter's address is embedded in
+/// machine code; the trace (also in a retired generation) owns the allocation.
+#[derive(Debug, Default)]
+pub(crate) struct FastSlot {
+    pub counter: Cell<u32>,
+    pub tail: Cell<u64>,
 }
 
 /// One installed trace.
@@ -509,6 +519,10 @@ pub struct Trace {
     pub exit_stubs: usize,
     /// The snapshot of each exit.
     pub snapshots: Vec<ExitSnapshot>,
+    /// Eligible exits not yet tried for promotion.
+    pub(crate) pending_fast: Cell<u64>,
+    /// Allocated on first promotion; a zero tail means the exit has no block.
+    pub(crate) fast_slots: core::cell::OnceCell<Box<[FastSlot]>>,
     /// Exits taken, by exit number.
     pub exit_counts: Vec<Cell<u32>>,
     /// Heap values the machine code embeds (rooted).
@@ -638,6 +652,16 @@ pub struct ParentExit {
 pub type Work = (Box<[(u32, u32)]>, u32);
 
 impl Trace {
+    pub(crate) fn fast_slot(&self, exitno: u32) -> Option<&FastSlot> {
+        self.fast_slots.get()?.get(exitno as usize).filter(|slot| slot.tail.get() != 0)
+    }
+
+    pub(crate) fn rearm_exit(&self, exitno: u32, count: u32) {
+        if let Some(slot) = self.fast_slot(exitno) {
+            slot.counter.set(count);
+        }
+    }
+
     /// A trace anchored as `spec` whose machine code (`placed`) was committed at
     /// `[start, start + len)` and is entered at `entry`.
     pub fn new(
@@ -685,6 +709,8 @@ impl Trace {
             start,
             len,
             exit_stubs: placed.exit_stubs,
+            pending_fast: Cell::new(placed.fast_exits),
+            fast_slots: core::cell::OnceCell::new(),
             exit_counts: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
             linked: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
             side_aborts: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),

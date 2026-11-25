@@ -193,7 +193,7 @@ fn jitdump_describes_trace_code_and_points_into_listings() {
                 let end = 40 + body[40..].iter().position(|&b| b == 0).expect("nul");
                 let name = String::from_utf8_lossy(&body[40..end]).into_owned();
                 assert_eq!(body.len() - end - 1, size as usize, "{name}: code bytes");
-                if !name.starts_with("trace ") || name.ends_with("fast exits") {
+                if !name.starts_with("trace ") {
                     continue;
                 }
                 traces += 1;

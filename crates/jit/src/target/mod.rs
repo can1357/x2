@@ -24,3 +24,9 @@ pub fn popcnt() -> bool {
         isa::x64::CpuFeatures::detect().popcnt().is_some()
     }
 }
+
+/// Bytes of one numbered exit stub in host machine code.
+pub const EXIT_STUB_BYTES: usize = cfg_select! {
+    target_arch = "aarch64" => arm64::EXIT_STUB_BYTES,
+    _ => x64::EXIT_STUB_BYTES,
+};

@@ -271,6 +271,24 @@ pub trait Backend: Sized {
     }
 }
 
+/// Inputs for one detached restore block. The numbered stub still contains its original
+/// slow path when this block is assembled; the engine publishes the block before redirecting it.
+#[derive(Clone, Copy)]
+pub struct FastExit<'a> {
+    /// State to restore, after the compiler's fast-exit eligibility checks.
+    pub snapshot: &'a ExitSnapshot,
+    /// Trace and numbered exit for the slow path and unsinking.
+    pub id: crate::trace::ParentExit,
+    /// The unpatched numbered stub at its executable address.
+    pub stub: &'a [u8],
+    /// Address of the exit's writable `u32` countdown.
+    pub counter: u64,
+    /// Address of word zero of the frame's code (the caller's for a cross-code return).
+    pub code_addr: u64,
+    /// Address of the GC write-barrier helper.
+    pub barrier: u64,
+}
+
 /// What the assembler needs besides the IR.
 #[derive(Clone, Copy, Debug)]
 pub struct Input<'a> {

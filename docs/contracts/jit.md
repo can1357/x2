@@ -800,7 +800,7 @@ now; a loop that runs past 4056 passes during an import is traced.
   loop frame): its side trace starts there after the full restore (no head; the recording
   re-inlines the suspended generators). It is not linked into the exit stub (a head cannot
   rebuild generator frames). Instead the exit's fast exit block, which does that restore,
-  has its return patched into a jump to the side trace (`fast_exits` reports each block's
+  has its return patched into a jump to the side trace (`fast_exit` reports the block's
   return address, `patch_fast_tail` encodes the jump; the exit's counter is re-armed to
   `u32::MAX`), so the restore runs straight on into the side trace. Without a block, an exit
   resuming at the anchor sets `redirect` and the next entry attempt there (declined for the
@@ -864,13 +864,16 @@ now; a loop that runs past 4056 passes during an import is traced.
   on an object message or a nonnumeric `Error.stackTraceLimit`), never by raising and clearing. Like every allocating helper call it is a GC point: the trace's
   live references are in spill slots or callee-saved registers, which the conservative scan of
   the native stack and registers covers (gc.md; the heap does not move).
-- **Fast exits** (LuaJIT's hot-counted exit stubs): every guard exit without sunk objects or a
-  generator frame that does not resume at the root's own anchor at depth 0 gets a block in
-  machine code (inlined frames: the block writes their header words as `exit::restore` does,
-  `th.depth += d`, and publishes the innermost frame's base and pc)
-  (`asm::{x64,arm64}::fast_exits`), its stub patched to jump there: it decrements the exit's
-  hot counter (`Engine::exit_counters`, a `u32` per exit armed with `hotexit`, RW memory owned
-  by the engine until the next flush), takes the slow path (the stub's old code, through
+- **Fast exits** (LuaJIT's hot-counted exit stubs): a trace is installed with only slow
+  stubs. On the third counted slow hit of an eligible guard (earlier if `hotexit` is lower),
+  `asm::{x64,arm64}::fast_exit` builds that exit's restore block separately in the same
+  machine-code area. The block and stub patch are published together under one write guard.
+  Cold hits count toward `hotexit` but do not arm caller stitches early. An
+  unrepresentable block or full area leaves the slow handler in place without a flush.
+  An entry guard and an exit that must run the root's anchor first cannot be promoted. The
+  new block decrements its own counter, armed with the remaining hits to `hotexit` (RW
+  memory owned by the trace, also while its generation is retired). It takes the slow path
+  (the original stub's continuation, through
   `x2_jit_exit`) when it reaches zero or a trace poll bit is pending (the poll word's low
   byte, `Thread::TRACE_POLL_BITS`: not the collector's queued work, §10.5
   "Determinism"), else writes the snapshot's
@@ -945,7 +948,7 @@ now; a loop that runs past 4056 passes during an import is traced.
 - **Listings** (`jit::listing`). With `--jit-dump=asm` or `bc`, or the profiler hooks on,
   the assembler records where each IR instruction's code starts (`asm::Input::marks`,
   `asm::Assembled::marks`), and every installed trace and baseline function gets a
-  `Listing`: notes keyed by code offset (regions: fast exit blocks, body, head, tail and exit
+  `Listing`: notes keyed by code offset (regions: cold paths, body, head, tail and exit
   handler call, exit stubs; for each snapshot its source line when it changes, its bytecode
   instruction (`compiler::write_instruction` over `vm::code::listing::CodeListing`) and
   `exit N: pc P`, a snapshot after the last instruction just before the tail; each IR
@@ -965,7 +968,7 @@ now; a loop that runs past 4056 passes during an import is traced.
   order, timestamps from `CLOCK_UPTIME_RAW` on macOS and `CLOCK_MONOTONIC` elsewhere, the
   clocks samply and `perf record -k mono` use; on Linux the file's first page stays mapped
   executable so `perf inject -j` finds it): one `JIT_CODE_LOAD` per trace body (named by its
-  title), its fast exit blocks (`<title> fast exits`), each baseline function, and the
+  title), each promoted exit (`trace N fast exit E at <qualname> (<file>:<line>) pc P`), each baseline function, and the
   baseline runtime stubs (`Trampoline: x2 baseline runtime`), each but the last preceded by a
   `JIT_CODE_DEBUG_INFO` mapping its addresses to lines of its listing file
   `/tmp/x2-jit-<pid>/<n>-<title>.txt` (the notes alone, one per line; code maps to the last
@@ -2108,8 +2111,8 @@ follows the last instruction.
   position components).
 - **A loop the assembler gives up** (`jit::compile`, `AsmError::PhiTooComplex` on a `Link::Loop`
   trace) is installed as the recorded iteration without `LOOP` (`Finished::plain`, ending at
-  the header with `Link::Stop`), its tail given a fast exit block even though it resumes at
-  the root's anchor (it ran the whole trace: that is progress) and patched to enter the
+  the header with `Link::Stop`), its tail eligible for fast-exit promotion even though it resumes at
+  the root's anchor (it ran the whole trace: that is progress). On promotion its block enters the
   trace again (`Engine::link_own_tail`, the event `link tail N of trace T to its own start`):
   every pass writes the frame back and runs the trace's slot loads and guards once more.
   Without this the loop anchor was penalised into a blacklist and the loop ran in the

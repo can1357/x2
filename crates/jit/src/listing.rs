@@ -35,11 +35,7 @@ use crate::asm::Marks;
 use crate::ir::{IrBuf, IrOp, RID_SINK, RID_SUNK, dump};
 use crate::trace::ExitSnapshot;
 
-/// Bytes of one exit stub of the host's traces.
-const EXIT_STUB_BYTES: usize = cfg_select! {
-    target_arch = "aarch64" => crate::target::arm64::EXIT_STUB_BYTES,
-    _ => crate::target::x64::EXIT_STUB_BYTES,
-};
+use crate::target::EXIT_STUB_BYTES;
 
 /// What a note says, which decides how a listing file attributes code to it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -82,8 +78,6 @@ pub struct Listing {
     pub title: String,
     /// The code object the code starts in.
     pub code: Gc<Code>,
-    /// Offset of the entry; the bytes before it are a trace's fast exit blocks.
-    pub entry: usize,
     /// Notes in offset order (stable: several may share an offset).
     notes: Vec<Note>,
     /// A trace's exit stubs.
@@ -100,7 +94,7 @@ pub struct Listing {
 /// Where the parts of an assembled trace lie in its assembly buffer.
 #[derive(Clone, Copy, Debug)]
 pub struct TraceLayout {
-    /// Buffer offset of the trace's first byte (its fast exit blocks, or its entry).
+    /// Buffer offset of the trace's first byte (including any cold paths before the entry).
     pub start: usize,
     /// Buffer offset of the entry.
     pub entry: usize,
@@ -129,9 +123,6 @@ impl Listing {
             text: format!("-- {text}"),
         };
         let mut notes = Vec::new();
-        if marks.alloc_cold.unwrap_or(layout.entry) > layout.start {
-            notes.push(region(0, "fast exit blocks"));
-        }
         if let Some(cold) = marks.alloc_cold {
             notes.push(region(at(cold), "cold paths"));
         }
@@ -209,7 +200,6 @@ impl Listing {
         Self {
             title,
             code,
-            entry: at(layout.entry),
             notes,
             stubs: Some(Stubs {
                 offset: at(layout.stubs),
@@ -218,6 +208,19 @@ impl Listing {
             loop_start: layout.loop_start.map(at),
             symbols: Vec::new(),
             data: marks.handler_literal.map_or(usize::MAX, at),
+        }
+    }
+
+    /// A separately published restore block, named by the trace and exit it belongs to.
+    pub(crate) fn fast_exit(trace: &crate::trace::Trace, exitno: u32) -> Self {
+        Self {
+            title: format!("trace {} fast exit {exitno} at {} pc {}", trace.id, code_title(trace.code), trace.anchor),
+            code: trace.code,
+            notes: vec![Note { offset: 0, kind: NoteKind::Region, text: format!("-- fast exit {exitno}") }],
+            stubs: None,
+            loop_start: None,
+            symbols: Vec::new(),
+            data: usize::MAX,
         }
     }
 
@@ -250,7 +253,6 @@ impl Listing {
         Self {
             title: format!("baseline {}", code_title(code)),
             code,
-            entry: 0,
             notes,
             stubs: None,
             loop_start: None,
@@ -276,7 +278,6 @@ impl Listing {
             self.title,
             code.len()
         );
-        let blocks = self.fast_blocks(code, origin);
         let mut notes = self.notes.iter().peekable();
         let mut at = 0;
         while at < code.len() {
@@ -292,9 +293,6 @@ impl Listing {
                     at += 8;
                 }
                 break;
-            }
-            if let Some(&(_, exit)) = blocks.iter().find(|&&(offset, _)| offset == at) {
-                let _ = writeln!(out, ";; fast exit block of exit {exit}");
             }
             // The A64 common stub embeds the trace id and exit count immediately before
             // stub 0. Small ids are valid UDF instructions; bytes alone cannot identify data.
@@ -339,22 +337,6 @@ impl Listing {
             }
         }
         (text, lines)
-    }
-
-    /// A trace's fast exit blocks: the offset each exit stub branches to below the entry, with
-    /// its exit.
-    fn fast_blocks(&self, code: &[u8], origin: u64) -> Vec<(usize, usize)> {
-        let Some(stubs) = self.stubs else {
-            return Vec::new();
-        };
-        (0..stubs.count)
-            .filter_map(|exit| {
-                let at = stubs.offset + exit * EXIT_STUB_BYTES;
-                let target = isa::relative_target(code.get(at..)?, origin.wrapping_add(at as u64))?;
-                let offset = usize::try_from(target.checked_sub(origin)?).ok()?;
-                (offset < self.entry).then_some((offset, exit))
-            })
-            .collect()
     }
 
     /// The name of a branch target: a runtime stub, the loop, an exit stub, another offset of

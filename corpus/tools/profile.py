@@ -526,7 +526,8 @@ def jit_events(path: Path) -> JitEvents:
         elif event.startswith("start "):
             events.starts[event.split()[1]] += 1
         elif event.startswith("install "):
-            events.installs += 1
+            if not event.startswith("install fast exit "):
+                events.installs += 1
             events.code_bytes += int(event.rsplit(", ", 1)[1].split()[0])
         elif event.startswith("abort "):
             events.aborts[reason] += 1

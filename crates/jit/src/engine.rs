@@ -289,8 +289,6 @@ struct RetiredGeneration {
     traces: Vec<Rc<Trace>>,
     /// Its machine code, unmapped when the generation is freed.
     _area: Option<McodeArea>,
-    /// Its exit hot counters, which its fast exit blocks decrement.
-    _counters: Vec<Box<[Cell<u32>]>>,
 }
 
 /// The frame slot of the iterator of the `for` loop whose header is word `anchor` of `code`:
@@ -848,14 +846,6 @@ pub struct Engine {
     compiler: OnceCell<Box<dyn TraceCompiler>>,
     /// Recently entered anchors by address bits: the entry path's lookup without hashing.
     anchor_cache: RefCell<Vec<Option<CachedAnchor>>>,
-    /// The hot counters of each trace's fast exit blocks, by trace id (`u32` per exit,
-    /// decremented by the machine code; see [`Engine::exit_counters`]).
-    exit_counters: RefCell<WordMap<u32, Box<[Cell<u32>]>>>,
-    /// Counters replaced by a reassembly, kept until the next flush.
-    retired_counters: RefCell<Vec<Box<[Cell<u32>]>>>,
-    /// The return point of each fast exit block, by trace id: `(exit, address)` (see
-    /// [`Engine::note_fast_tails`]).
-    fast_tails: RefCell<WordMap<u32, Vec<(u32, u64)>>>,
     /// Recordings since the last scratch release (`release_scratch`).
     scratch_recordings: Cell<u32>,
     /// The original bytes of each linked parent exit, by `(trace << 32) | exit`, restored
@@ -1028,9 +1018,6 @@ impl Engine {
             rng: Cell::new(options.seed | 1),
             compiler: OnceCell::new(),
             anchor_cache: RefCell::new(vec![None; ANCHOR_CACHE]),
-            exit_counters: RefCell::new(WordMap::default()),
-            retired_counters: RefCell::new(Vec::new()),
-            fast_tails: RefCell::new(WordMap::default()),
             scratch_recordings: Cell::new(0),
             exit_links: RefCell::new(WordMap::default()),
             superseded: RefCell::new(WordMap::default()),
@@ -1466,46 +1453,6 @@ impl Engine {
             .map_or(0, McodeArea::used)
     }
 
-    /// The address of trace `trace_id`'s exit hot counters (`exits` of them, each armed with
-    /// the `hotexit` count), for its fast exit blocks: the memory stays until the next flush.
-    /// May be called while the trace is being assembled.
-    pub fn exit_counters(&self, trace_id: u32, exits: usize) -> u64 {
-        let mut counters = self.exit_counters.borrow_mut();
-        if let Some(block) = counters.get(&trace_id)
-            && block.len() == exits
-        {
-            // The same trace assembled again (or asked twice): the same counters.
-            return block.as_ptr().addr() as u64;
-        }
-        // A trace id reused after a failed assembly with another exit count: new counters
-        // (the old ones are kept until the next flush, so no code can point at freed memory).
-        let block: Box<[Cell<u32>]> = (0..exits)
-            .map(|_| Cell::new(self.options.hotexit.max(1)))
-            .collect();
-        let address = block.as_ptr().addr() as u64;
-        if let Some(old) = counters.insert(trace_id, block) {
-            self.retired_counters.borrow_mut().push(old);
-        }
-        address
-    }
-
-    /// Records where trace `trace_id`'s fast exit blocks return to the interpreter: `(exit,
-    /// address)` pairs from the backend's `fast_exits`, where a side trace started after the
-    /// block's restore is linked (`link_fast_tail`). May be called while the trace is being
-    /// assembled.
-    pub fn note_fast_tails(&self, trace_id: u32, tails: Vec<(u32, u64)>) {
-        self.fast_tails.borrow_mut().insert(trace_id, tails);
-    }
-
-    /// The fast-exit hot counter of exit `exitno` of trace `trace_id`, if it has fast exits.
-    pub fn exit_counter(&self, trace_id: u32, exitno: u32) -> Option<u32> {
-        self.exit_counters
-            .borrow()
-            .get(&trace_id)
-            .and_then(|counters| counters.get(exitno as usize))
-            .map(Cell::get)
-    }
-
     /// Finds the guarded native entry a loop or link poll can resume in the same native
     /// frame. Servicing the poll can run Python, change stack limits, or allow another thread
     /// to retire a root, unlink a side trace or flush the generation.
@@ -1558,24 +1505,35 @@ impl Engine {
         .then_some(dest.entry)
     }
 
-    /// Whether exit `exitno` of trace `trace_id` has a fast exit block.
-    fn has_fast_block(&self, trace_id: u32, exitno: u32) -> bool {
-        self.fast_tails
-            .borrow()
-            .get(&trace_id)
-            .is_some_and(|tails| tails.iter().any(|&(exit, _)| exit == exitno))
-    }
-
-    /// Re-arms the fast-exit hot counter of exit `exitno` of trace `trace_id` with `count`.
-    fn rearm_exit(&self, trace_id: u32, exitno: u32, count: u32) {
-        if let Some(counter) = self
-            .exit_counters
-            .borrow()
-            .get(&trace_id)
-            .and_then(|counters| counters.get(exitno as usize))
-        {
-            counter.set(count);
+    /// Try each eligible stub once, only after repeat use. Counters live with their trace
+    /// so native entries in a retired generation never outlive their storage.
+    fn promote_exit(&self, trace: &Trace, exitno: u32, count: u32) -> bool {
+        let Some(bit) = 1_u64.checked_shl(exitno) else { return false };
+        let pending = trace.pending_fast.get();
+        if pending & bit == 0 || trace.linked[exitno as usize].get() != 0 || self.flush_pending.get() {
+            return false;
         }
+        trace.pending_fast.set(pending & !bit);
+        let slots = trace.fast_slots.get_or_init(|| {
+            (0..trace.snapshots.len()).map(|_| crate::trace::FastSlot::default()).collect()
+        });
+        let slot = &slots[exitno as usize];
+        let Some((block, len, tail)) = self.state.borrow_mut().mcode.as_mut().and_then(|area| {
+            crate::compile::install_fast(area, trace, exitno, &slot.counter).ok()
+        }) else { return false };
+        slot.tail.set(tail);
+        slot.counter.set(self.options.hotexit.saturating_sub(count).max(1));
+        if trace.parent.is_some() {
+            trace.root().side_bytes.update(|bytes| bytes + len);
+        }
+        self.dump_trace(format_args!("install fast exit {exitno} of trace {}, {len} bytes", trace.id));
+        if self.wants_listings() {
+            let listing = crate::listing::Listing::fast_exit(trace, exitno);
+            // SAFETY: this was just committed, and the GIL excludes area mutation here.
+            let bytes = unsafe { core::slice::from_raw_parts(block, len) };
+            crate::listing::publish(&listing, bytes, self.options.dump);
+        }
+        true
     }
 
     /// Both slow dispatch and entry use this slot: fetching just the byte need not clone
@@ -1810,9 +1768,9 @@ impl Engine {
             let Ok(mut guard) = area.patch() else {
                 return false;
             };
-            for (offset, bytes) in writes {
+            for (address, bytes) in writes {
                 if guard
-                    .write(parent_trace.start.cast_mut().wrapping_add(offset), &bytes)
+                    .write(address as *mut u8, &bytes)
                     .is_err()
                 {
                     return false;
@@ -1823,7 +1781,7 @@ impl Engine {
             linked.set(0);
         }
         if !give_up {
-            self.rearm_exit(parent.trace, parent.exit, self.options.hotexit.max(1));
+            parent_trace.rearm_exit(parent.exit, self.options.hotexit.max(1));
             self.dump_trace(format_args!(
                 "unlink side trace {} from trace {} exit {} (invalidated)",
                 side.id, parent.trace, parent.exit
@@ -1833,7 +1791,7 @@ impl Engine {
         if let Some(aborts) = parent_trace.side_aborts.get(parent.exit as usize) {
             aborts.set(SIDE_MAX_ABORTS);
         }
-        self.rearm_exit(parent.trace, parent.exit, u32::MAX);
+        parent_trace.rearm_exit(parent.exit, u32::MAX);
         self.dump_trace(format_args!(
             "unlink side trace {} from trace {} exit {} (its start keeps exiting)",
             side.id, parent.trace, parent.exit
@@ -2539,7 +2497,7 @@ impl Engine {
             if let Some(counter) = trace.exit_counts.get(parent.exit as usize) {
                 counter.set(0);
             }
-            self.rearm_exit(parent.trace, parent.exit, self.options.hotexit.max(1));
+            trace.rearm_exit(parent.exit, self.options.hotexit.max(1));
         }
         if let Some(trace) = &trace {
             self.tally(trace.code, |counters| counters.aborts += 1);
@@ -2765,7 +2723,7 @@ impl Engine {
         if !restore_link {
             self.link_exit(&parent_trace, parent.exit, entry)?;
         } else if self.link_fast_tail(&parent_trace, parent.exit, entry)? {
-            self.rearm_exit(parent.trace, parent.exit, u32::MAX);
+            parent_trace.rearm_exit(parent.exit, u32::MAX);
         }
         linked.set(id);
         // The tree grew: its root's short-run account starts over.
@@ -2803,7 +2761,7 @@ impl Engine {
             crate::asm::x64::patch_exit(origin, trace.exit_stubs, exitno, target)
                 .map_err(|error| Abort(error.reason()))?
                 .into_iter()
-                .map(|(offset, bytes)| (offset, bytes.to_vec()))
+                .map(|(offset, bytes)| (origin as usize + offset, bytes.to_vec()))
                 .collect();
         #[cfg(target_arch = "aarch64")]
         let writes: Vec<(usize, Vec<u8>)> = {
@@ -2813,7 +2771,7 @@ impl Engine {
             crate::asm::arm64::patch_exit(code, origin, trace.exit_stubs, exitno, target)
                 .map_err(|error| Abort(error.reason()))?
                 .into_iter()
-                .map(|(offset, word)| (offset, word.to_le_bytes().to_vec()))
+                .map(|(offset, word)| (origin as usize + offset, word.to_le_bytes().to_vec()))
                 .collect()
         };
         self.apply_link(trace, exitno, writes)
@@ -2823,20 +2781,8 @@ impl Engine {
     /// the block restores everything, then enters the side trace instead of the interpreter.
     /// `Ok(false)` when the exit has no fast exit block.
     fn link_fast_tail(&self, trace: &Trace, exitno: u32, target: *const u8) -> Result<bool, Abort> {
-        let tail = self.fast_tails.borrow().get(&trace.id).and_then(|tails| {
-            tails
-                .iter()
-                .find(|&&(exit, _)| exit == exitno)
-                .map(|&(_, address)| address)
-        });
-        let Some(tail) = tail else {
-            return Ok(false);
-        };
-        let origin = trace.start.addr() as u64;
-        let offset = tail
-            .checked_sub(origin)
-            .and_then(|offset| usize::try_from(offset).ok())
-            .ok_or(Abort("exit patch outside the trace"))?;
+        let Some(slot) = trace.fast_slot(exitno) else { return Ok(false) };
+        let tail = slot.tail.get();
         let target = target.addr() as u64;
         #[cfg(target_arch = "x86_64")]
         let bytes = crate::asm::x64::patch_fast_tail(tail, target)
@@ -2847,7 +2793,7 @@ impl Engine {
             .map_err(|error| Abort(error.reason()))?
             .to_le_bytes()
             .to_vec();
-        self.apply_link(trace, exitno, vec![(offset, bytes)])?;
+        self.apply_link(trace, exitno, vec![(tail as usize, bytes)])?;
         Ok(true)
     }
 
@@ -2856,16 +2802,8 @@ impl Engine {
     /// the trace again instead of leaving, so every pass runs the trace's slot loads and
     /// guards once more (its `POLL` still leaves for a pending poll). `false` when the tail
     /// has no fast exit block: the trace then leaves at the header after every pass.
-    pub(crate) fn link_own_tail(&self, id: u32) -> bool {
-        self.dump_trace(format_args!(
-            "trace {id} loops through the frame: more values carried than registers"
-        ));
-        let Some(trace) = self.trace(id) else {
-            return false;
-        };
-        let Some(exitno) = trace.tail.get() else {
-            return false;
-        };
+    fn link_own_tail(&self, trace: &Trace, exitno: u32) -> bool {
+        let id = trace.id;
         let at_anchor = trace.parent.is_none()
             && trace.kind == AnchorKind::Loop
             && trace.tail_code.get().is_none()
@@ -2875,10 +2813,9 @@ impl Engine {
                 .is_some_and(|snapshot| snapshot.frames.is_empty() && snapshot.pc == trace.anchor);
         let linked = at_anchor
             && self
-                .link_fast_tail(&trace, exitno, trace.entry)
+                .link_fast_tail(trace, exitno, trace.entry)
                 .unwrap_or(false);
         if linked {
-            self.rearm_exit(id, exitno, u32::MAX);
             self.dump_trace(format_args!(
                 "link tail {exitno} of trace {id} to its own start"
             ));
@@ -2886,7 +2823,7 @@ impl Engine {
         linked
     }
 
-    /// Writes the patch `writes` (`(offset from the trace's first byte, bytes)`) linking exit
+    /// Writes the patch `writes` (`(absolute address, bytes)`) linking exit
     /// `exitno` of `trace`, keeping the replaced bytes for `unlink_side`.
     fn apply_link(
         &self,
@@ -2894,33 +2831,23 @@ impl Engine {
         exitno: u32,
         writes: Vec<(usize, Vec<u8>)>,
     ) -> Result<(), Abort> {
-        // The bytes the patch replaces, for `unlink_side`.
         let mut original = Vec::with_capacity(writes.len());
-        for (offset, bytes) in &writes {
-            if offset
-                .checked_add(bytes.len())
-                .is_none_or(|end| end > trace.len)
-            {
-                return Err(Abort("exit patch outside the trace"));
-            }
-            // SAFETY: `[offset, offset + len)` lies inside the trace's committed code (checked
-            // above), which stays mapped and readable until a flush.
-            let old = unsafe { core::slice::from_raw_parts(trace.start.add(*offset), bytes.len()) };
-            original.push((*offset, old.to_vec()));
-        }
         {
             let mut state = self.state.borrow_mut();
-            let area = state
-                .mcode
-                .as_mut()
-                .ok_or(Abort("no machine-code memory"))?;
-            let mut guard = area
-                .patch()
-                .map_err(|_| Abort("machine-code protection failed"))?;
-            for (offset, bytes) in writes {
-                guard
-                    .write(trace.start.cast_mut().wrapping_add(offset), &bytes)
-                    .map_err(|_| Abort("exit patch outside the trace"))?;
+            let area = state.mcode.as_mut().ok_or(Abort("no machine-code memory"))?;
+            // A side link may patch the body or a detached block. Validate all the absolute
+            // addresses against this generation before changing any of them.
+            for (address, bytes) in &writes {
+                if !area.contains(*address) || !address.checked_add(bytes.len() - 1).is_some_and(|end| area.contains(end)) {
+                    return Err(Abort("exit patch outside committed code"));
+                }
+                // SAFETY: both endpoints are in the area's contiguous committed range.
+                let old = unsafe { core::slice::from_raw_parts(*address as *const u8, bytes.len()) };
+                original.push((*address, old.to_vec()));
+            }
+            let mut guard = area.patch().map_err(|_| Abort("machine-code protection failed"))?;
+            for (address, bytes) in writes {
+                guard.write(address as *mut u8, &bytes).map_err(|_| Abort("exit patch outside committed code"))?;
             }
         }
         let key = (u64::from(trace.id) << 32) | u64::from(exitno);
@@ -3161,14 +3088,6 @@ impl Engine {
         for (code, _) in self.loop_slots.borrow_mut().drain().map(|(_, entry)| entry) {
             code.set_jit_loops(core::ptr::null(), 0);
         }
-        let counters: Vec<Box<[Cell<u32>]>> = self
-            .exit_counters
-            .borrow_mut()
-            .drain()
-            .map(|(_, counters)| counters)
-            .chain(self.retired_counters.borrow_mut().drain(..))
-            .collect();
-        self.fast_tails.borrow_mut().clear();
         self.exit_links.borrow_mut().clear();
         self.superseded.borrow_mut().clear();
         self.deps.release();
@@ -3183,11 +3102,9 @@ impl Engine {
                 generation,
                 traces,
                 _area: area,
-                _counters: counters,
             });
         } else {
             state.traces.clear();
-            drop(counters);
             if let Some(area) = state.mcode.as_mut() {
                 area.flush();
             }
@@ -3316,9 +3233,8 @@ impl Engine {
         // anyway. (Write barriers a collection armed are taken by the blocks themselves.)
         // SAFETY: caller contract: `th` is the running thread.
         let polled = unsafe { (*th).pending_poll() } & Thread::TRACE_POLL_BITS != 0;
-        let diverted = polled
-            && self.has_fast_block(id, exitno)
-            && self.exit_counter(id, exitno).is_some_and(|left| left != 0);
+        let fast_count = trace.fast_slot(exitno).map(|slot| slot.counter.get());
+        let diverted = polled && fast_count.is_some_and(|left| left != 0);
         // The link's wide stores share its poll stub. If one needs to box a big int, the
         // link would have left even without a poll, so the tail exit still counts.
         let link_poll = polled
@@ -3384,12 +3300,17 @@ impl Engine {
             return EXIT_CONTINUE;
         }
         // The exit's fast exit block ran its hot count down to zero (read before any re-arm).
-        let fast_zero = self.exit_counter(id, exitno) == Some(0);
+        let fast_zero = fast_count == Some(0);
         let counter = &trace.exit_counts[exitno as usize];
         counter.set(counter.get().saturating_add(1));
         // The tail of a trace without `LOOP` is its normal way out, never a side exit.
         let tail = trace.tail.get() == Some(exitno);
         let root = trace.root();
+        // A cold restore that used to be handled entirely in machine code is not a
+        // hot return notification. In particular it must not arm a caller's stitch.
+        let warming = trace.pending_fast.get() & 1_u64.checked_shl(exitno).unwrap_or(0) != 0;
+        let promoted = counter.get() == self.options.hotexit.clamp(1, 3)
+            && self.promote_exit(&trace, exitno, counter.get());
         let mut tail_side = false;
         if tail {
             // The interpreter makes the call the trace stopped at: the word after it is a
@@ -3443,13 +3364,17 @@ impl Engine {
             } else {
                 u32::MAX
             };
-            self.rearm_exit(id, exitno, rearm);
+            if promoted && self.link_own_tail(&trace, exitno) {
+                trace.rearm_exit(exitno, u32::MAX);
+            } else if !promoted || hot_tail {
+                trace.rearm_exit(exitno, rearm);
+            }
             if let Some(cont) = trace.stitch.get()
                 && hot_tail
             {
                 self.arm_stitch(trace.code, cont);
             }
-            if grow_return {
+            if grow_return && (!warming || hot_tail) {
                 // Once the continuation it returns to has a trace, the hot tail grows a side
                 // trace at the `RETURN`: a bare return link into that trace (and, through its
                 // caller guard's exit, into the other callers' continuations), so recursion
@@ -3480,7 +3405,7 @@ impl Engine {
         } else if fast_zero {
             // The fast exit block counted the exit hot: re-arm it, and let the exit be hot.
             counter.set(counter.get().max(self.options.hotexit));
-            self.rearm_exit(id, exitno, self.options.hotexit.max(1));
+            trace.rearm_exit(exitno, self.options.hotexit.max(1));
         }
         let hot = !tail && counter.get() == self.options.hotexit;
         {
@@ -3686,7 +3611,7 @@ impl Engine {
                     self.unlink_side(&trace, true);
                 }
             } else if exhausted_start && hot {
-                self.rearm_exit(id, exitno, UNLINK_START_EXITS - exits);
+                trace.rearm_exit(exitno, UNLINK_START_EXITS - exits);
             }
         } else if root_start && !returns {
             // Back at the anchor (its instruction runs before the trace may be entered here
@@ -3770,7 +3695,7 @@ impl Engine {
                 // SAFETY: the exit restored and published the returning frame at its BASE.
                 if !native { unsafe { self.arm_return_continuation(state.base(), None) }; }
                 counter.set(0);
-                self.rearm_exit(id, exitno, RETURN_REARM);
+                trace.rearm_exit(exitno, RETURN_REARM);
             } else {
                 if returns {
                     // SAFETY: the exit restored and published the returning frame at its BASE.
@@ -3804,7 +3729,7 @@ impl Engine {
                     .is_some_and(|aborts| aborts.get() >= SIDE_MAX_ABORTS));
         if side_given_up {
             // Nothing will grow here: the fast exit block need not come back.
-            self.rearm_exit(id, exitno, u32::MAX);
+            trace.rearm_exit(exitno, u32::MAX);
             // A tree that most entries leave through such an exit, and through the slow
             // handler, costs more than it runs (generators: an exit inside an inlined generator
             // body on every item): retired.
@@ -4454,7 +4379,7 @@ impl Engine {
             if let Some(aborts) = trace.side_aborts.get(exit) {
                 aborts.set(SIDE_MAX_ABORTS);
             }
-            self.rearm_exit(trace.id, exitno, u32::MAX);
+            trace.rearm_exit(exitno, u32::MAX);
             return;
         }
         // In generator code the recorder refuses the fragments that would only run to the
@@ -4473,7 +4398,7 @@ impl Engine {
             if let Some(aborts) = trace.side_aborts.get(exit) {
                 aborts.set(SIDE_MAX_ABORTS);
             }
-            self.rearm_exit(trace.id, exitno, u32::MAX);
+            trace.rearm_exit(exitno, u32::MAX);
             return;
         }
         let Some(compiler) = self.compiler.get() else {
