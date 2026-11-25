@@ -347,11 +347,13 @@ impl<B: Backend> Asm<'_, B> {
         self.phiset.contains(reg) || self.ir.ty(self.occupant(reg)).is_phi()
     }
 
-    /// Evicts the cheapest non-PHI register of `allow` (one register class, every
-    /// member taken; LuaJIT `ra_evict`).
+    /// Evicts from `allow` when a register is required and none is free. Prefer any
+    /// non-PHI over a PHI, then the cheapest restore. In a saturated loop even a
+    /// multi-register request may have only PHIs to choose from. `restore` preserves
+    /// their values in spill slots without changing the back-edge register assignment.
     pub fn evict(&mut self, allow: RegSet) -> Result<Reg, AsmError> {
         let taken = allow.minus(self.free);
-        let reg = taken.iter().filter(|&reg| !self.protected(reg)).min_by_key(|&reg| {
+        let reg = taken.iter().min_by_key(|&reg| {
             let r = self.occupant(reg);
             let uses = self.use_info(r);
             let units = if r.is_const() {
@@ -361,20 +363,9 @@ impl<B: Backend> Asm<'_, B> {
             } else {
                 1 + u8::from(self.spill(r) == 0)
             };
-            u32::from(units) * u32::from(uses.weight.max(1))
-        }).ok_or(if taken.is_empty() { AsmError::BadAllocation } else { AsmError::PhiTooComplex })?;
+            (self.protected(reg), u32::from(units) * u32::from(uses.weight.max(1)))
+        }).ok_or(AsmError::BadAllocation)?;
         self.restore(self.occupant(reg))
-    }
-
-    /// A fixed-register instruction cannot move to another register. Spill and
-    /// restore its occupant explicitly, even if the register belongs to a PHI.
-    fn evict_for(&mut self, requested: RegSet, allow: RegSet) -> Result<Reg, AsmError> {
-        if requested == allow && requested.len() == 1
-            && let Some(reg) = allow.bot()
-        {
-            return self.restore(self.occupant(reg));
-        }
-        self.evict(allow)
     }
 
     /// A free register of `allow`, evicting one if none is free (LuaJIT `ra_pick`).
@@ -382,7 +373,7 @@ impl<B: Backend> Asm<'_, B> {
         let allowed = allow.minus(self.excluded);
         match B::pick_register(self.free.intersect(allowed)) {
             Some(reg) => Ok(reg),
-            None => self.evict_for(allow, allowed),
+            None => self.evict(allowed),
         }
     }
 
@@ -429,7 +420,7 @@ impl<B: Backend> Asm<'_, B> {
         let pick = self.free.intersect(allowed);
         let crosses_call = self.use_info(r).flags & UseInfo::CROSSES_CALL != 0;
         let reg = if pick.is_empty() {
-            self.evict_for(allow, allowed)?
+            self.evict(allowed)?
         } else {
             let hinted = match self.hint(r).filter(|&hint| !crosses_call || !B::SCRATCH.contains(hint)) {
                 Some(hint) if pick.contains(hint) => Some(hint),

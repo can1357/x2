@@ -13,8 +13,8 @@ use crate::ir::{IrOp, IrRef, IrType, RID_SINK};
 
 impl<B: Backend> Asm<'_, B> {
     /// Assigns the register of `PHI` instruction `r` (LuaJIT `asm_phi`): a register for the
-    /// right operand (copied when it already has another one), or a spill slot shared by both
-    /// operands when fewer than two registers are free.
+    /// right operand (copied when it already has another one), or distinct current
+    /// and next-iteration spill slots when fewer than two registers are free.
     pub(crate) fn asm_phi(&mut self, r: IrRef) -> Result<(), AsmError> {
         let ins = self.ir.ins(r);
         if ins.r() == RID_SINK {
@@ -43,9 +43,14 @@ impl<B: Backend> Asm<'_, B> {
                 self.set_hint(lref, reg);
             }
         } else {
-            if has_reg(self.reg(lref)) || has_reg(self.reg(rref)) {
+            // Constants have no definition that would write the next-iteration slot.
+            if has_reg(self.reg(lref)) || has_reg(self.reg(rref)) || rref.is_const() {
                 return Err(AsmError::PhiTooComplex);
             }
+            // The loop body and its exits may still read the left value after the
+            // right has been computed. Give the two separate homes now, before a
+            // snapshot can pin the left in an otherwise unmodified register.
+            self.spill_slot(lref)?;
             let slot = self.spill_slot(r)?;
             self.set_spill(rref, slot);
         }
@@ -75,7 +80,9 @@ impl<B: Backend> Asm<'_, B> {
         if candidates.is_empty() {
             return Ok(());
         }
-        let up = self.pick(allow.minus(blocked))?;
+        // Never displace an already aligned PHI to break somebody else's cycle.
+        // asm_phi leaves at least one register outside the back-edge assignments.
+        let up = self.pick(allow.minus(self.phiset))?;
         if !candidates.minus(blockedby).is_empty() {
             candidates = candidates.minus(blockedby);
         }
@@ -141,8 +148,8 @@ impl<B: Backend> Asm<'_, B> {
         Ok(())
     }
 
-    /// Copies PHI spill slots that differ from their left operand's (LuaJIT
-    /// `asm_phi_copyspill`).
+    /// Transfers stack PHIs on the back edge, before the common header shuffle.
+    /// The pre-roll already established the left values in these same locations.
     fn phi_copyspill(&mut self) {
         let mut r = self.orignins;
         while r.0 > self.loopref.0 + 1 {
@@ -151,9 +158,20 @@ impl<B: Backend> Asm<'_, B> {
             if ins.op() != IrOp::PHI {
                 break;
             }
-            let (phi_slot, left_slot) = (self.spill(r), self.spill(ins.ref1()));
-            if phi_slot != 0 && left_slot != 0 && phi_slot != left_slot {
-                B::spill_copy(self, left_slot, phi_slot);
+            let next = self.spill(r);
+            if next == 0 {
+                continue;
+            }
+            let left = ins.ref1();
+            let current = self.spill(left);
+            let reg = self.reg(left);
+            if has_reg(reg) {
+                // The shuffle may keep this register across the header. Its
+                // contents change each iteration even if the body never writes it.
+                B::spill_store(self, reg, current);
+                B::spill_load(self, reg, next);
+            } else if current != next {
+                B::spill_copy(self, current, next);
             }
         }
     }
