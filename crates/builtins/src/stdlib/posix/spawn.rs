@@ -115,14 +115,14 @@ pub(super) fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
     Ok(())
 }
 
-struct SpawnState {
-    attributes: libc::posix_spawnattr_t,
-    actions: libc::posix_spawn_file_actions_t,
+pub(in crate::stdlib) struct SpawnState {
+    pub(in crate::stdlib) attributes: libc::posix_spawnattr_t,
+    pub(in crate::stdlib) actions: libc::posix_spawn_file_actions_t,
     paths: Vec<CString>,
 }
 
 impl SpawnState {
-    fn new(rt: &mut Rt) -> PyResult<Self> {
+    pub(in crate::stdlib) fn new(rt: &mut Rt) -> PyResult<Self> {
         let mut attributes = core::mem::MaybeUninit::uninit();
         // SAFETY: attributes is aligned writable storage for one spawn attribute object.
         let error = unsafe { libc::posix_spawnattr_init(attributes.as_mut_ptr()) };

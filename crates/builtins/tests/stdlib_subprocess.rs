@@ -67,6 +67,8 @@ r = subprocess.run(['/bin/sh', '-c', 'pwd'], capture_output=True, cwd='/')
 assert r.stdout == b'/\n', r
 r = subprocess.run(['sh', '-c', 'echo found'], capture_output=True)
 assert r.stdout == b'found\n', r
+r = subprocess.run(['./sh', '-c', 'pwd'], cwd='/bin', capture_output=True, start_new_session=True)
+assert r.returncode == 0 and r.stdout == b'/bin\n', r
 p = subprocess.Popen(['/bin/cat'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 out, err = p.communicate(b'payload')
 assert (got := (out, err, p.returncode)) == (b'payload', None, 0), ("(out, err, p.returncode) == (b'payload', None, 0)", got)

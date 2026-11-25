@@ -367,6 +367,10 @@ fn fork_exec(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Va
     };
 
     let preexec = !preexec_fn.is_none();
+    #[cfg(target_os = "macos")]
+    if !preexec && let Some(pid) = child.try_spawn(rt)? {
+        return int::from_i64(rt, i64::from(pid));
+    }
     if preexec {
         run_at_fork(rt, 0)?;
     }
@@ -475,6 +479,117 @@ fn write_all(fd: c_int, mut data: &[u8]) {
 }
 
 impl Child<'_> {
+    /// Darwin's fork eagerly copies MAP_JIT pages. Express ordinary launches as file
+    /// actions instead. Fall back on setup/exec errors: spawn doesn't distinguish a bad
+    /// cwd from a missing executable, but fork_exec's error-pipe protocol does.
+    #[cfg(target_os = "macos")]
+    fn try_spawn(&self, rt: &mut Rt) -> PyResult<Option<libc::pid_t>> {
+        if self.uid.is_some()
+            || self.gid.is_some()
+            || self.groups.is_some()
+            || self.umask >= 0
+            || self.errpipe_read < 0
+            || (self.call_setsid && self.pgid_to_set >= 0)
+            || self.c2pwrite == 0
+            || matches!(self.errwrite, 0 | 1)
+        {
+            // The fork path also handles stdio sources that an earlier dup would overwrite.
+            return Ok(None);
+        }
+        unsafe extern "C" {
+            fn posix_spawn_file_actions_addinherit_np(
+                actions: *mut libc::posix_spawn_file_actions_t,
+                fd: c_int,
+            ) -> c_int;
+        }
+        let mut state = super::posix::spawn::SpawnState::new(rt)?;
+        // SAFETY: state owns both initialized objects. All paths and pointer arrays are
+        // NUL-terminated and owned by fork_exec until spawn returns. The GIL protects environ.
+        unsafe {
+            let actions = &raw mut state.actions;
+            let attr = &raw mut state.attributes;
+            let mut flags = 0;
+            if self.close_fds {
+                flags |= libc::POSIX_SPAWN_CLOEXEC_DEFAULT as i16;
+            }
+            for &fd in self.keep {
+                // Unlike other pass_fds, the error writer retains its original CLOEXEC bit.
+                let inherit = fd != self.errpipe_write
+                    || libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC == 0;
+                if inherit && posix_spawn_file_actions_addinherit_np(actions, fd) != 0 {
+                    return Ok(None);
+                }
+            }
+            let closed = [self.p2cwrite, self.c2pread, self.errread, self.errpipe_read];
+            for fd in closed {
+                if fd != -1 && libc::posix_spawn_file_actions_addclose(actions, fd) != 0 {
+                    return Ok(None);
+                }
+            }
+            for (fd, target) in [(self.p2cread, 0), (self.c2pwrite, 1), (self.errwrite, 2)] {
+                let error = if fd == target {
+                    posix_spawn_file_actions_addinherit_np(actions, target)
+                } else if fd != -1 {
+                    libc::posix_spawn_file_actions_adddup2(actions, fd, target)
+                } else if self.close_fds && !closed.contains(&target) {
+                    // Unredirected stdio survives exec only if open and not CLOEXEC.
+                    let status = libc::fcntl(target, libc::F_GETFD);
+                    if status >= 0 && status & libc::FD_CLOEXEC == 0 {
+                        posix_spawn_file_actions_addinherit_np(actions, target)
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                if error != 0 {
+                    return Ok(None);
+                }
+            }
+            if !self.cwd.is_null()
+                && libc::posix_spawn_file_actions_addchdir_np(actions, self.cwd) != 0
+            {
+                return Ok(None);
+            }
+            if self.call_setsid {
+                flags |= 0x0400; // POSIX_SPAWN_SETSID (macOS 10.15+).
+            }
+            if self.pgid_to_set >= 0 {
+                flags |= libc::POSIX_SPAWN_SETPGROUP as i16;
+                if libc::posix_spawnattr_setpgroup(attr, self.pgid_to_set) != 0 {
+                    return Ok(None);
+                }
+            }
+            // Keep the caller's mask; only restore dispositions Python changed at startup.
+            if self.restore_signals {
+                let mut defaults = 0;
+                libc::sigemptyset(&raw mut defaults);
+                libc::sigaddset(&raw mut defaults, libc::SIGPIPE);
+                libc::sigaddset(&raw mut defaults, libc::SIGXFSZ);
+                flags |= libc::POSIX_SPAWN_SETSIGDEF as i16;
+                if libc::posix_spawnattr_setsigdefault(attr, &raw const defaults) != 0 {
+                    return Ok(None);
+                }
+            }
+            if libc::posix_spawnattr_setflags(attr, flags) != 0 {
+                return Ok(None);
+            }
+            let env = if self.envp.is_null() {
+                (*libc::_NSGetEnviron()).cast_const()
+            } else {
+                self.envp.cast()
+            };
+            for &name in self.executables {
+                let mut pid = 0;
+                if libc::posix_spawn(&raw mut pid, name, actions, attr, self.argv.cast(), env) == 0
+                {
+                    return Ok(Some(pid));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// The child side of `fork_exec` (CPython's `child_exec`): never returns.
     ///
     /// # Safety

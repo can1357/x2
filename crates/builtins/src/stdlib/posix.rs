@@ -23,7 +23,7 @@ mod platform;
 mod process;
 mod records;
 #[cfg(not(target_os = "emscripten"))]
-mod spawn;
+pub(super) mod spawn;
 #[cfg(not(target_os = "emscripten"))]
 mod terminal;
 #[cfg(not(target_os = "emscripten"))]
