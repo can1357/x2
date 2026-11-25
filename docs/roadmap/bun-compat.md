@@ -408,6 +408,12 @@ TypeScript; probes in crates/cli/tests/node_http.rs match Node's output). Left i
 | `node:https` | 118 | 2 | 2 | 0 / 79 | partial (TLS over the HTTP parser and Agent pool) |
 | `node:http2` | 730 | 31 | 225 | 10 / 261 | partial (client: `connect`, sessions, streams, RFC 9113 framing, HPACK; no server) |
 
+`node:tls` reuses up to 16 SSL contexts for matching protocol and verification policies.
+Custom CA, certificate, key or passphrase options always get a private context. Hostname
+verification and SNI are per connection. On macOS, `rootCertificates` enumerates the
+same default CA store used by the default client context. Linux and Windows retain
+Python's additional platform-specific root certificate sources.
+
 The fetch globals are finished class-complete in this phase:
 
 - `fetch`, `Request`, `Response` (7,674 refs), `Headers`, `FormData`, `Blob`/`File`

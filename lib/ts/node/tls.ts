@@ -30,8 +30,6 @@ function alpn(protocols: Dynamic): Uint8Array {
 }
 
 export const DEFAULT_CIPHERS = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA";
-const lib = ssl();
-export const rootCertificates = Object.freeze(Array.from(lib.create_default_context().get_ca_certs(true), cert => lib.DER_cert_to_PEM_cert(cert)));
 export const DEFAULT_MIN_VERSION = "TLSv1.2";
 export const DEFAULT_MAX_VERSION = "TLSv1.3";
 function protocol(version: string): number {
@@ -44,43 +42,72 @@ function protocol(version: string): number {
 	}
 }
 
+// Hosts and SNI are per SSLObject; only the protocol and verification policy belong here.
+// Bound the number of native CA stores retained by applications with varying policies.
+const contexts = new Map<string, Dynamic>();
 function context(opts: Dynamic, server: boolean): Dynamic {
+	const { ca, cert, key, passphrase, ALPNProtocols } = opts;
+	const requestCert = server && !!opts.requestCert;
+	const reject = opts.rejectUnauthorized !== false;
+	const min = protocol(opts.minVersion ?? DEFAULT_MIN_VERSION);
+	const max = protocol(opts.maxVersion ?? DEFAULT_MAX_VERSION);
+	const cipherList = opts.ciphers ?? DEFAULT_CIPHERS;
+	// Snapshot caller-owned wire bytes: even a SharedArrayBuffer mutation must not
+	// make the cached policy differ from the one installed in OpenSSL.
+	const protocols = ALPNProtocols instanceof Uint8Array ? Buffer.from(ALPNProtocols) : ALPNProtocols ? alpn(ALPNProtocols) : null;
+	let cacheKey: string | undefined;
+	if (ca == null && cert == null && key == null && passphrase == null && typeof cipherList === "string" &&
+		(protocols === null || protocols instanceof Uint8Array)) {
+		cacheKey = !server && reject && min === 0x303 && max === 0x304 && cipherList === DEFAULT_CIPHERS && protocols === null
+			? "" : JSON.stringify([server, requestCert, reject, min, max, cipherList === DEFAULT_CIPHERS ? null : cipherList, protocols?.toString("hex")]);
+		const cached = contexts.get(cacheKey);
+		if (cached !== undefined) return cached;
+	}
 	const lib = ssl();
 	const ctx = lib.SSLContext(server ? lib.PROTOCOL_TLS_SERVER : lib.PROTOCOL_TLS_CLIENT);
 	// Chain validation is OpenSSL's. Node checks the identity separately, only after the chain passed.
 	py.setattr(ctx, "check_hostname", false);
-	const mode = server ? (opts.requestCert ? (opts.rejectUnauthorized === false ? lib.CERT_OPTIONAL : lib.CERT_REQUIRED) : lib.CERT_NONE)
-		: opts.rejectUnauthorized === false ? lib.CERT_NONE : lib.CERT_REQUIRED;
+	const mode = server ? (requestCert ? (reject ? lib.CERT_REQUIRED : lib.CERT_OPTIONAL) : lib.CERT_NONE)
+		: reject ? lib.CERT_REQUIRED : lib.CERT_NONE;
 	py.setattr(ctx, "verify_mode", mode);
-	py.setattr(ctx, "minimum_version", protocol(opts.minVersion ?? DEFAULT_MIN_VERSION));
-	py.setattr(ctx, "maximum_version", protocol(opts.maxVersion ?? DEFAULT_MAX_VERSION));
-	if (opts.ca != null) {
-		const roots = pem(opts.ca);
+	py.setattr(ctx, "minimum_version", min);
+	py.setattr(ctx, "maximum_version", max);
+	if (ca != null) {
+		const roots = pem(ca);
 		if (roots.length) ctx.load_verify_locations(null, null, roots);
-	} else if (!server || opts.requestCert) {
+	} else if (!server || requestCert) {
 		ctx.set_default_verify_paths();
 	}
-	const ciphers = (opts.ciphers ?? DEFAULT_CIPHERS).split(":");
+	const ciphers = cipherList.split(":");
 	const suites = ciphers.filter(item => item.startsWith("TLS_"));
 	const legacy = ciphers.filter(item => !item.startsWith("TLS_"));
 	if (suites.length) ctx.set_ciphersuites(suites.join(":"));
 	if (legacy.length) ctx.set_ciphers(legacy.join(":"));
 	else if (suites.length) py.setattr(ctx, "minimum_version", protocol("TLSv1.3"));
-	else throw invalidArgValue("ciphers", opts.ciphers);
-	if (opts.ALPNProtocols) ctx._set_alpn_protocols(alpn(opts.ALPNProtocols));
-	if (opts.cert != null || opts.key != null) {
+	else throw invalidArgValue("ciphers", cipherList);
+	if (protocols !== null) ctx._set_alpn_protocols(protocols);
+	if (cert != null || key != null) {
 		// load_cert_chain requires paths. NamedTemporaryFile creates a private 0600 file
 		// atomically and unlinks it on close, including on parse/password errors.
 		const file = tempfile().NamedTemporaryFile();
 		try {
-			if (opts.cert != null) file.write(Buffer.from(pem(opts.cert) + "\n"));
-			if (opts.key != null) file.write(Buffer.from(pem(opts.key) + "\n"));
+			if (cert != null) file.write(Buffer.from(pem(cert) + "\n"));
+			if (key != null) file.write(Buffer.from(pem(key) + "\n"));
 			file.flush();
-			ctx.load_cert_chain(file.name, null, opts.passphrase ?? "");
+			ctx.load_cert_chain(file.name, null, passphrase ?? "");
 		} finally { file.close(); }
+	}
+	if (cacheKey !== undefined) {
+		if (contexts.size >= 16) contexts.delete(contexts.keys().next().value);
+		contexts.set(cacheKey, ctx);
 	}
 	return ctx;
 }
+
+// Python may supplement OpenSSL defaults with Linux fallback paths or Windows stores.
+const lib = ssl();
+const rootsContext = process.platform === "linux" || process.platform === "win32" ? lib.create_default_context() : context({}, false);
+export const rootCertificates = Object.freeze(Array.from(rootsContext.get_ca_certs(true), cert => lib.DER_cert_to_PEM_cert(cert)));
 
 const verifyCodes: Dynamic = {
 	2: "UNABLE_TO_GET_ISSUER_CERT", 7: "CERT_SIGNATURE_FAILURE", 9: "CERT_NOT_YET_VALID", 10: "CERT_HAS_EXPIRED",

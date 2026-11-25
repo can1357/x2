@@ -2,3 +2,5 @@ trusted upgrade: true h2 reply:ping
 no CA: rejected
 wrong name: wrong hostname
 verification disabled: false h2 reply:ping
+strict after permissive: rejected
+different ALPN: false http/1.1 reply:ping

@@ -3,7 +3,7 @@ const net = require('node:net');
 const { ca, cert, key } = require('./tls-fixture.js');
 
 async function main() {
-	const server = tls.createServer({ cert, key, ALPNProtocols: ['h2'] }, socket => {
+	const server = tls.createServer({ cert, key, ALPNProtocols: ['h2', 'http/1.1'] }, socket => {
 		socket.on('error', () => {}); // a client may reject our name after the handshake
 		socket.once('data', chunk => socket.end(Buffer.concat([Buffer.from('reply:'), chunk])));
 	});
@@ -28,6 +28,8 @@ async function main() {
 	console.log('no CA:', await attempt({}));
 	console.log('wrong name:', await attempt({ ca, servername: 'other.example' }));
 	console.log('verification disabled:', await attempt({ rejectUnauthorized: false }));
+	console.log('strict after permissive:', await attempt({}));
+	console.log('different ALPN:', await attempt({ rejectUnauthorized: false, ALPNProtocols: ['http/1.1'] }));
 	await new Promise(resolve => server.close(resolve));
 }
 main().catch(e => { console.error(e); process.exitCode = 1; });
