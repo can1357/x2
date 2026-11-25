@@ -3877,9 +3877,15 @@ impl Recorder {
         };
         // Recorded through an anchor (whatever word the dispatch hands over): the lowering sees
         // the instruction's own (possibly quickened) form, not the anchor's byte.
-        // SAFETY: the recording's thread has its engine registered for its life.
-        let engine = unsafe { Engine::of(vm) };
-        if let Some(saved) = engine.and_then(|engine| engine.saved_byte(self.code.at(offset))) {
+        // `st.ins` can already hold the saved byte; check the live execution word.
+        // SAFETY: `start` is an instruction start of the recording's live frame.
+        let saved = if is_anchor(unsafe { start.read() }.op_byte()) {
+            // SAFETY: the recording's thread has its engine registered for its life.
+            unsafe { Engine::of(vm) }.and_then(|engine| engine.saved_byte(start))
+        } else {
+            None
+        };
+        if let Some(saved) = saved {
             insn.form = Op::from_u8(saved).unwrap_or(insn.op);
         }
         if (self.side || self.entry || self.stitch)
@@ -3982,11 +3988,7 @@ impl Recorder {
             }
         }
         self.st = *st;
-        if is_anchor(st.ins.op_byte())
-            // SAFETY: the recording's thread has its engine registered for its life.
-            && let Some(saved) = unsafe { Engine::of(vm) }
-                .and_then(|engine| engine.saved_byte(self.code.at(offset)))
-        {
+        if is_anchor(st.ins.op_byte()) && let Some(saved) = saved {
             // Recorded through an anchor: the per-opcode modules see the instruction's own
             // (possibly quickened) byte, not the anchor's.
             self.st.ins = Ins::from_bits((st.ins.bits() & !0xff) | u32::from(saved));

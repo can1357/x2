@@ -558,7 +558,13 @@ now; a loop that runs past 4056 passes during an import is traced.
   returns `Placed`: buffer offsets of the first byte and the entry, the offset of exit stub
   0 from the first byte, the runtime snapshots and the embedded roots; it must not allocate
   on the GC heap, run Python or re-enter the engine), commits, and records the trace
-  (`Rc<Trace>`) and its anchor with the saved byte. Trace ids start at 1.
+  (`Rc<Trace>`) and its anchor with the saved byte. Slow dispatch caches the saved byte and
+  target together, including baseline and armed stitch targets. Quickening, changing the
+  target, or removing the anchor invalidates its cached entry. Trace ids start at 1 and
+  are contiguous within a generation; slow exits index its trace vector by id minus the
+  generation's first id. A flush advances the first id; an older id cannot alias a new trace.
+  Each side trace retains its original root directly: exits use that tree for progress and
+  accounting even if the same bytecode word has since acquired a different root.
 - **Side traces** (LuaJIT `trace_hotside`): when an exit of a guard snapshot (at any frame
   depth; no generator record) has fired `hotexit` times and resumes the interpreter at an instruction that is no anchor, the
   engine starts a side recording there (`TraceStart::parent = ParentExit { trace, exit }`,

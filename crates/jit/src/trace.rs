@@ -542,6 +542,11 @@ pub struct Trace {
     pub entries: Cell<u64>,
     /// The parent exit of a side trace (`None` for a root trace).
     pub parent: Option<ParentExit>,
+    /// Side traces retain their original root, even after a new root takes its anchor.
+    /// A root has no reference to itself; links from parents to children use ids.
+    pub(crate) tree_root: Option<Rc<Trace>>,
+    /// True once links into this retired root have been cut to exit 0.
+    pub(crate) entry_cut: Cell<bool>,
     /// Header words already checked by this trace on direct inlined guard edges.
     pub(crate) headers: core::cell::OnceCell<Box<[crate::record::header::Fact]>>,
     /// The side trace each exit links to (0: none), by exit number.
@@ -694,6 +699,8 @@ impl Trace {
             entry_link: Cell::new(None),
             entries: Cell::new(0),
             parent: None,
+            tree_root: None,
+            entry_cut: Cell::new(false),
             headers: core::cell::OnceCell::new(),
             runs: Cell::new(0),
             window: Cell::new((0, 0)),
@@ -714,6 +721,11 @@ impl Trace {
             work: core::cell::OnceCell::new(),
             generation: Rc::default(),
         }
+    }
+
+    /// The tree used for progress and profitability decisions at exits.
+    pub(crate) fn root(&self) -> &Self {
+        self.tree_root.as_deref().unwrap_or(self)
     }
 
     /// Heap constants embedded in the installed machine code.

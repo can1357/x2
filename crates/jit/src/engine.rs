@@ -731,10 +731,11 @@ struct AnchorEntry {
 
 /// The engine's mutable state.
 struct State {
-    /// Installed traces by id.
-    traces: WordMap<u32, Rc<Trace>>,
-    /// The next trace id.
-    next_id: u32,
+    /// Installed traces in id order. Retirement unpatches an anchor but cannot remove
+    /// its trace: other machine code may still link into it until the generation ends.
+    traces: Vec<Rc<Trace>>,
+    /// The id at index zero of this generation (never reset or reused by a flush).
+    first_id: u32,
     /// Patched anchors by execution-copy address.
     anchors: WordMap<usize, AnchorEntry>,
     /// The penalty cache.
@@ -799,6 +800,16 @@ struct State {
     stats: Stats,
 }
 
+impl State {
+    fn next_id(&self) -> u32 {
+        self.first_id + self.traces.len() as u32
+    }
+
+    fn trace(&self, id: u32) -> Option<&Rc<Trace>> {
+        self.traces.get(id.wrapping_sub(self.first_id) as usize)
+    }
+}
+
 /// The JIT engine of one interpreter; see the module docs.
 pub struct Engine {
     /// The options.
@@ -836,7 +847,7 @@ pub struct Engine {
     /// The recorder and assembler, once registered.
     compiler: OnceCell<Box<dyn TraceCompiler>>,
     /// Recently entered anchors by address bits: the entry path's lookup without hashing.
-    anchor_cache: RefCell<Vec<CachedAnchor>>,
+    anchor_cache: RefCell<Vec<Option<CachedAnchor>>>,
     /// The hot counters of each trace's fast exit blocks, by trace id (`u32` per exit,
     /// decremented by the machine code; see [`Engine::exit_counters`]).
     exit_counters: RefCell<WordMap<u32, Box<[Cell<u32>]>>>,
@@ -850,10 +861,9 @@ pub struct Engine {
     /// The original bytes of each linked parent exit, by `(trace << 32) | exit`, restored
     /// when the side trace is unlinked.
     exit_links: RefCell<WordMap<u64, Vec<Patch>>>,
-    /// The retired root traces of each anchor address, with whether their entry was cut
-    /// ([`Engine::cut_entry`]): other traces' links may still jump into them until the next
-    /// flush, and a new root at the anchor takes those links over ([`Engine::adopt_links`]).
-    superseded: RefCell<WordMap<usize, Vec<(u32, bool)>>>,
+    /// The retired roots of each anchor address: other traces may still jump into them until
+    /// a new root at the anchor takes those links over ([`Engine::adopt_links`]) or a flush.
+    superseded: RefCell<WordMap<usize, Vec<u32>>>,
     /// The runtime constants of the inline allocation fast path (jit-ir.md §3.6), set when
     /// the engine is installed for a thread.
     alloc_fast: Cell<Option<crate::asm::AllocFast>>,
@@ -892,14 +902,18 @@ pub(crate) const ENTRY_PATCH_BYTES: usize = if cfg!(target_arch = "x86_64") { 5 
 type LoopSlots = (Gc<Code>, Box<[Cell<*const EntrySlot>]>);
 
 /// One slot of the anchor cache.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct CachedAnchor {
-    /// The anchor's address (0: empty).
     pc: usize,
-    /// Its saved byte.
     saved: u8,
-    /// Its trace.
-    trace: Option<Rc<Trace>>,
+    target: AnchorTarget,
+}
+
+#[derive(Clone, Debug)]
+enum AnchorTarget {
+    Trace(Rc<Trace>),
+    Baseline,
+    Armed,
 }
 
 impl core::fmt::Debug for Engine {
@@ -973,8 +987,8 @@ impl Engine {
         Self {
             options,
             state: RefCell::new(State {
-                traces: WordMap::default(),
-                next_id: 1,
+                traces: Vec::new(),
+                first_id: 1,
                 anchors: WordMap::default(),
                 penalties: Penalties::new(),
                 blacklist: HashSet::default(),
@@ -1013,7 +1027,7 @@ impl Engine {
             unoptimized_trips: RefCell::new(WordMap::default()),
             rng: Cell::new(options.seed | 1),
             compiler: OnceCell::new(),
-            anchor_cache: RefCell::new(vec![CachedAnchor::default(); ANCHOR_CACHE]),
+            anchor_cache: RefCell::new(vec![None; ANCHOR_CACHE]),
             exit_counters: RefCell::new(WordMap::default()),
             retired_counters: RefCell::new(Vec::new()),
             fast_tails: RefCell::new(WordMap::default()),
@@ -1176,15 +1190,6 @@ impl Engine {
     /// The baseline tier, when `--baseline` asked for one.
     pub const fn baseline(&self) -> Option<&crate::baseline::Tier> {
         self.baseline.as_ref()
-    }
-
-    /// Whether the anchor at `pc` is a baseline-compiled function's entry (not a trace).
-    pub fn anchor_is_baseline(&self, pc: *const Ins) -> bool {
-        self.state
-            .borrow()
-            .anchors
-            .get(&pc.addr())
-            .is_some_and(|anchor| anchor.trace == BASELINE_ANCHOR)
     }
 
     /// A function-entry trip of `code` with the baseline tier on: compiles it and makes its
@@ -1383,7 +1388,7 @@ impl Engine {
 
     /// The installed trace `id`.
     pub fn trace(&self, id: u32) -> Option<Rc<Trace>> {
-        self.state.borrow().traces.get(&id).cloned()
+        self.state.borrow().trace(id).cloned()
     }
 
     /// The trace anchored at word `offset` of `code`, if one is installed (an armed stitch
@@ -1423,7 +1428,7 @@ impl Engine {
             state
                 .anchors
                 .get(&header.addr())
-                .and_then(|anchor| state.traces.get(&anchor.trace).cloned())
+                .and_then(|anchor| state.trace(anchor.trace).cloned())
         };
         trace.is_some_and(|trace| {
             let (runs, nanos) = trace.timed.get();
@@ -1521,14 +1526,14 @@ impl Engine {
             return None;
         }
         let state = self.state.borrow();
-        let dest = state.traces.get(&id)?;
+        let dest = state.trace(id)?;
         let pc = dest.code.at(dest.anchor);
         if dest.anchor != offset || th.pc != pc {
             return None;
         }
         let mut child = source;
         while let Some(parent) = child.parent {
-            let up = state.traces.get(&parent.trace)?;
+            let up = state.trace(parent.trace)?;
             if up.linked.get(parent.exit as usize)?.get() != child.id {
                 return None;
             }
@@ -1573,38 +1578,30 @@ impl Engine {
         }
     }
 
-    /// The saved byte and trace of the anchor at address `pc`, through the anchor cache.
-    fn anchor(&self, pc: usize) -> Option<(u8, Rc<Trace>)> {
-        let slot = (pc >> 2) & (ANCHOR_CACHE - 1);
-        {
-            let cache = self.anchor_cache.borrow();
-            let entry = &cache[slot];
-            if entry.pc == pc
-                && let Some(trace) = &entry.trace
-            {
-                return Some((entry.saved, Rc::clone(trace)));
-            }
+    /// Both slow dispatch and entry use this slot: fetching just the byte need not clone
+    /// the trace, and entry need not probe the tables again to distinguish anchor kinds.
+    fn anchor<T>(&self, pc: usize, read: impl FnOnce(&CachedAnchor) -> T) -> Option<T> {
+        let mut cache = self.anchor_cache.borrow_mut();
+        let slot = &mut cache[(pc >> 2) & (ANCHOR_CACHE - 1)];
+        if let Some(hit) = slot && hit.pc == pc {
+            return Some(read(hit));
         }
-        let found = {
-            let state = self.state.borrow();
-            let anchor = state.anchors.get(&pc)?;
-            let trace = state.traces.get(&anchor.trace)?;
-            (anchor.saved, Rc::clone(trace))
+        let state = self.state.borrow();
+        let entry = state.anchors.get(&pc)?;
+        let target = match entry.trace {
+            0 => AnchorTarget::Armed,
+            BASELINE_ANCHOR => AnchorTarget::Baseline,
+            id => AnchorTarget::Trace(Rc::clone(state.trace(id)?)),
         };
-        self.anchor_cache.borrow_mut()[slot] = CachedAnchor {
-            pc,
-            saved: found.0,
-            trace: Some(Rc::clone(&found.1)),
-        };
-        Some(found)
+        Some(read(slot.insert(CachedAnchor { pc, saved: entry.saved, target })))
     }
 
     /// Drops the anchor at address `pc` from the anchor cache (it changed or went away).
     fn forget_anchor(&self, pc: usize) {
         let slot = (pc >> 2) & (ANCHOR_CACHE - 1);
         let mut cache = self.anchor_cache.borrow_mut();
-        if cache[slot].pc == pc {
-            cache[slot] = CachedAnchor::default();
+        if cache[slot].as_ref().is_some_and(|entry| entry.pc == pc) {
+            cache[slot] = None;
         }
     }
 
@@ -1645,15 +1642,6 @@ impl Engine {
             return Err(Abort("side trace limit (X2_JIT_SIDEMAX)"));
         }
         Ok(())
-    }
-
-    /// The root of `trace`'s tree.
-    pub(crate) fn root_of(&self, trace: &Rc<Trace>) -> Rc<Trace> {
-        let mut root = Rc::clone(trace);
-        while let Some(up) = root.parent.and_then(|up| self.trace(up.trace)) {
-            root = up;
-        }
-        root
     }
 
     /// How many traces above `trace` in its tree start at its start pc, one below the other
@@ -1738,7 +1726,7 @@ impl Engine {
     /// whose tail links into it (a stitch or side trace at its anchor, a call or return link,
     /// its own recursion) leaves there with the state the link wrote, instead of running a
     /// tree whose runs end in exits that cost more than interpreting. Those exits restore and
-    /// continue without counting or growing anything ([`Self::entry_cut`]). Nothing happens
+    /// continue without counting or growing anything ([`Trace::entry_cut`]). Nothing happens
     /// when the trace was not retired, a loop's back edge lands in its entry, or its exit 0
     /// restores more than constants: the links then keep running its code.
     fn cut_entry(&self, trace: &Trace) {
@@ -1747,28 +1735,13 @@ impl Engine {
             .superseded
             .borrow()
             .get(&pc)
-            .is_some_and(|roots| roots.iter().any(|&(id, _)| id == trace.id));
+            .is_some_and(|roots| roots.contains(&trace.id));
         if !retired || trace.entry_link.get().is_none() || !self.patch_entry_exit(trace) {
             return;
         }
-        if let Some(roots) = self.superseded.borrow_mut().get_mut(&pc) {
-            for root in roots.iter_mut().filter(|root| root.0 == trace.id) {
-                root.1 = true;
-            }
-        }
+        trace.entry_cut.set(true);
         self.count(|stats| &mut stats.links_cut);
         self.dump_trace(format_args!("cut the links into trace {}", trace.id));
-    }
-
-    /// Whether the entry of the root `trace` was cut ([`Self::cut_entry`]): its exit 0 is
-    /// then where links into it leave.
-    fn entry_cut(&self, trace: &Trace) -> bool {
-        trace.parent.is_none()
-            && self
-                .superseded
-                .borrow()
-                .get(&trace.code.at(trace.anchor).addr())
-                .is_some_and(|roots| roots.iter().any(|&(id, cut)| cut && id == trace.id))
     }
 
     /// Moves the links into the retired roots of `trace`'s anchor to `trace`, a root just
@@ -1788,7 +1761,7 @@ impl Engine {
             .get(&pc)
             .into_iter()
             .flatten()
-            .map(|&(id, _)| id)
+            .copied()
             .collect();
         let floor = trace.floor.get();
         for id in retired {
@@ -2210,9 +2183,7 @@ impl Engine {
             "[jit] summary {} starts, {} installs, {} aborts",
             state.stats.starts, state.stats.installed, state.stats.aborts,
         );
-        let mut traces: Vec<&Rc<Trace>> = state.traces.values().collect();
-        traces.sort_unstable_by_key(|trace| trace.id);
-        for trace in traces {
+        for trace in &state.traces {
             let name = Gc::<Str>::downcast(trace.code.qualname())
                 .map_or_else(|| "?".to_owned(), |name| name.to_string());
             let start = if let Some(parent) = trace.parent {
@@ -2694,8 +2665,8 @@ impl Engine {
         let trace = Rc::new(trace);
         {
             let mut state = self.state.borrow_mut();
-            state.next_id = id + 1;
-            state.traces.insert(id, Rc::clone(&trace));
+            debug_assert_eq!(id, state.next_id());
+            state.traces.push(Rc::clone(&trace));
             state.anchors.insert(
                 pc,
                 AnchorEntry {
@@ -2714,6 +2685,8 @@ impl Engine {
                 state.link_targets += 1;
             }
         }
+        // An armed stitch may already be cached at this address.
+        self.forget_anchor(pc);
         self.ended_recording(pc, true);
         self.publish_slot(&trace);
         self.dump_trace(format_args!(
@@ -2771,11 +2744,12 @@ impl Engine {
         let mut trace = Trace::new(id, spec, placed, entry, first, len);
         trace.generation = Rc::clone(&self.generation.borrow());
         trace.parent = Some(parent);
+        trace.tree_root = Some(Rc::clone(parent_trace.tree_root.as_ref().unwrap_or(&parent_trace)));
         let trace = Rc::new(trace);
         {
             let mut state = self.state.borrow_mut();
-            state.next_id = id + 1;
-            state.traces.insert(id, Rc::clone(&trace));
+            debug_assert_eq!(id, state.next_id());
+            state.traces.push(Rc::clone(&trace));
             state.side_installs += 1;
         }
         self.ended_recording(0, true);
@@ -2795,7 +2769,7 @@ impl Engine {
         }
         linked.set(id);
         // The tree grew: its root's short-run account starts over.
-        let root = self.root_of(&parent_trace);
+        let root = parent_trace.root();
         root.side_sites.borrow_mut().push(start.pc.addr());
         root.side_bytes.update(|bytes| bytes + len);
         root.runs.set(0);
@@ -2974,7 +2948,7 @@ impl Engine {
                 }
             }
         }
-        let id = state.next_id;
+        let id = state.next_id();
         // The area leaves the state while the assembler runs, so the state is not borrowed
         // then: a collection reports the engine's roots through it (`report_roots`).
         let Some(mut area) = state.mcode.take() else {
@@ -3047,7 +3021,7 @@ impl Engine {
             anchors.retain(|_, anchor| anchor.trace != BASELINE_ANCHOR);
             anchors
         };
-        self.anchor_cache.borrow_mut().fill(CachedAnchor::default());
+        self.anchor_cache.borrow_mut().fill(None);
         for anchor in anchors.values() {
             unpatch_anchor(anchor.code, anchor.offset, anchor.saved);
         }
@@ -3114,7 +3088,7 @@ impl Engine {
             .borrow_mut()
             .entry(pc.addr())
             .or_default()
-            .push((trace.id, false));
+            .push(trace.id);
         self.count(|stats| &mut stats.retired);
         self.dump_trace(format_args!("retire trace {}: {}", trace.id, reason.0));
         if permanent || retires >= MAX_RETIRES {
@@ -3180,8 +3154,8 @@ impl Engine {
         }
         // Codes stop pointing at slots and tables before they are freed (the traces root
         // the codes until `traces` is cleared below).
-        let traces: Vec<Rc<Trace>> = self.state.borrow().traces.values().cloned().collect();
-        for trace in &traces {
+        let mut state = self.state.borrow_mut();
+        for trace in &state.traces {
             self.unpublish_slot(trace);
         }
         for (code, _) in self.loop_slots.borrow_mut().drain().map(|(_, entry)| entry) {
@@ -3198,9 +3172,9 @@ impl Engine {
         self.exit_links.borrow_mut().clear();
         self.superseded.borrow_mut().clear();
         self.deps.release();
-        let mut state = self.state.borrow_mut();
-        state.traces.clear();
+        state.first_id = state.next_id();
         if busy {
+            let traces = core::mem::take(&mut state.traces);
             let generation = core::mem::take(&mut *self.generation.borrow_mut());
             generation.retired.set(true);
             let area = state.mcode.take();
@@ -3212,7 +3186,7 @@ impl Engine {
                 _counters: counters,
             });
         } else {
-            drop(traces);
+            state.traces.clear();
             drop(counters);
             if let Some(area) = state.mcode.as_mut() {
                 area.flush();
@@ -3226,7 +3200,7 @@ impl Engine {
     /// rely on dependencies, `crate::deps`) jump from their entry to their exit 0, side traces
     /// are unlinked from their parents' exits. False when some trace could not be closed.
     fn close_generation(&self) -> bool {
-        let traces: Vec<Rc<Trace>> = self.state.borrow().traces.values().cloned().collect();
+        let traces = self.state.borrow().traces.clone();
         traces.iter().all(|trace| {
             if trace.parent.is_some() {
                 self.unlink_side(trace, false)
@@ -3287,7 +3261,7 @@ impl Engine {
         exitno: u32,
         resume: &mut *const u8,
     ) -> u64 {
-        let current = self.state.borrow().traces.get(&id).cloned();
+        let current = self.trace(id);
         let retired = current.is_none();
         let trace = current.or_else(|| self.retired_trace(id));
         if let Some(trace) = &trace
@@ -3308,7 +3282,7 @@ impl Engine {
             return EXIT_RAISE;
         };
         let snapshot = &trace.snapshots[exitno as usize];
-        if retired || (exitno == 0 && self.entry_cut(&trace)) {
+        if retired || (exitno == 0 && trace.entry_cut.get()) {
             // A trace of a retired generation, still on a stack: restore and leave, nothing
             // grows from it or is patched into it any more. So does a link into a retired
             // root whose entry was cut (`cut_entry`): the interpreter goes on at its anchor.
@@ -3415,7 +3389,7 @@ impl Engine {
         counter.set(counter.get().saturating_add(1));
         // The tail of a trace without `LOOP` is its normal way out, never a side exit.
         let tail = trace.tail.get() == Some(exitno);
-        let root = self.root_of(&trace);
+        let root = trace.root();
         let mut tail_side = false;
         if tail {
             // The interpreter makes the call the trace stopped at: the word after it is a
@@ -3460,7 +3434,7 @@ impl Engine {
             // the caller it returns to, and different calls return to different callers. A
             // loop tail too, until its loop has a trace to link to.
             let grow_return = trace.returns.get() && !self.options.knobs.noreclink
-                && Self::site_sides(&root, trace.code.at(snapshot.pc)) < MAX_SITE_SIDES;
+                && Self::site_sides(root, trace.code.at(snapshot.pc)) < MAX_SITE_SIDES;
             let rearm = if grow_return
                 || trace.stitch.get().is_some()
                 || (loop_tail && !linked)
@@ -3603,11 +3577,13 @@ impl Engine {
         // Only a return to the start needs this exception. At an anchor the word
         // holds its patch; its saved byte tells whether the instruction is a RETURN.
         let returns = (root_start || side_start) && {
-            let op = self.saved_byte(resume).map_or_else(
-                // SAFETY: restore published the resume instruction.
-                || unsafe { resume.read() }.op(),
-                Op::from_u8,
-            );
+            // SAFETY: restore published the resume instruction.
+            let byte = unsafe { resume.read() }.op_byte();
+            let op = if vm::jit_api::is_anchor(byte) {
+                self.saved_byte(resume).and_then(Op::from_u8)
+            } else {
+                Op::from_u8(byte)
+            };
             matches!(op, Some(Op::RETURN | Op::RETURN_NONE))
         };
         let no_progress = side_start && !returns;
@@ -3704,8 +3680,8 @@ impl Engine {
                 {
                     // Most entries fall all the way out of this tree. Unlinking just the
                     // last side trace would leave the other failing guards on the path.
-                    self.retire(&root, Abort("exits keep exhausting a side trace chain"), false);
-                    self.cut_entry(&root);
+                    self.retire(root, Abort("exits keep exhausting a side trace chain"), false);
+                    self.cut_entry(root);
                 } else {
                     self.unlink_side(&trace, true);
                 }
@@ -3771,7 +3747,7 @@ impl Engine {
                     .canon()
                     .get(snapshot.pc as usize)
                     .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)))
-                && Self::site_sides(&root, resume) < MAX_SITE_SIDES;
+                && Self::site_sides(root, resume) < MAX_SITE_SIDES;
             // A trace that is a bare return link (it starts at the `RETURN`: a side trace, or a
             // root stitch after a call, which a callee's return link enters) whose caller guard
             // fails returns into another caller: its side trace would be a return link too, into
@@ -3839,16 +3815,16 @@ impl Engine {
             {
                 let exits: u64 = trace.exit_counts.iter().map(|count| u64::from(count.get())).sum();
                 if exits >= DEAD_END_EXITS
-                    && let Some(root) = self.trace(id).map(|this| self.root_of(&this))
+                    && self.state.borrow().trace(id).is_some()
                     && exits.saturating_mul(4) >= root.all_entries().saturating_mul(3)
                 {
                     self.retire(
-                        &root,
+                        root,
                         Abort("exits keep leaving where nothing can grow"),
                         false,
                     );
                     // Links into it would run its code to those exits at every pass.
-                    self.cut_entry(&root);
+                    self.cut_entry(root);
                 }
             }
         }
@@ -3920,7 +3896,7 @@ impl Engine {
                 .state
                 .borrow()
                 .traces
-                .values()
+                .iter()
                 .filter(|trace| {
                     trace.code == code && trace.stitch.get() == Some(offset)
                 })
@@ -3988,7 +3964,7 @@ impl Engine {
     /// the tail of a trace that links into other machine code, and not an exit of another
     /// tree the run linked into: a linked run's model covers its own pass only, so what the
     /// code it links to costs or saves is that tree's account.
-    pub(crate) fn note_unsink(&self, vm: &VmThread, trace: &Rc<Trace>, exitno: u32) {
+    pub(crate) fn note_unsink(&self, vm: &VmThread, trace: &Trace, exitno: u32) {
         let local = &vm.jit_local;
         let Some(measured) = local.measured.get() else {
             return;
@@ -3998,7 +3974,7 @@ impl Engine {
             .get(exitno as usize)
             .is_none_or(|side| side.get() != 0);
         let links_on = trace.tail.get() == Some(exitno) && trace.self_link.get();
-        if !linked && !links_on && self.root_of(trace).id == measured {
+        if !linked && !links_on && trace.root().id == measured {
             local.unsinks.set(local.unsinks.get() + 1);
         }
     }
@@ -4464,11 +4440,13 @@ impl Engine {
         {
             return;
         }
-        let Some(this) = self.trace(trace.id) else { return };
-        let root = self.root_of(&this);
+        if self.state.borrow().trace(trace.id).is_none() {
+            return;
+        }
+        let root = trace.root();
         // Restored generator exits start at the consumer, not the inner guard. They
         // have their own chain accounting and retirement below.
-        let siblings = if snapshot.generators.is_empty() { Self::site_sides(&root, resume) } else { 0 };
+        let siblings = if snapshot.generators.is_empty() { Self::site_sides(root, resume) } else { 0 };
         if siblings >= MAX_SITE_SIDES
             || root.side_sites.borrow().len() >= MAX_SIDE || root.side_bytes.get() >= MAX_SIDE_BYTES
         {
@@ -4574,10 +4552,7 @@ impl Engine {
     /// such side traces of one tree start at the same pc, the tree is that: no resume link
     /// keeps such a chain in machine code yet (ADR 0092 links `yield from` only).
     fn unrolls_generator_chain(&self, trace: &Trace, pc: u32) -> bool {
-        let Some(this) = self.trace(trace.id) else {
-            return false;
-        };
-        let root = self.root_of(&this);
+        let root = trace.root();
         if !root.code.is_resumable() {
             return false;
         }
@@ -4585,7 +4560,7 @@ impl Engine {
             .state
             .borrow()
             .traces
-            .values()
+            .iter()
             .filter(|side| side.parent.is_some() && side.code == root.code && side.anchor == pc)
             .cloned()
             .collect();
@@ -4601,14 +4576,14 @@ impl Engine {
                             .is_some_and(|snapshot| !snapshot.generators.is_empty())
                     })
                 });
-                seeded && self.root_of(side).id == root.id
+                seeded && side.root().id == root.id
             })
             .count();
         if chain < START_CHAIN_MAX {
             return false;
         }
         self.retire(
-            &root,
+            root,
             Abort("a generator chain deeper than its trace"),
             true,
         );
@@ -4898,15 +4873,16 @@ impl JitEngine for Engine {
     }
 
     unsafe fn enter(&self, th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
-        let Some((_, trace)) = self.anchor(pc.addr()) else {
-            if let Some(tier) = &self.baseline
-                && self.anchor_is_baseline(pc)
-            {
-                // SAFETY: caller contract.
+        let trace = match self.anchor(pc.addr(), |entry| entry.target.clone()) {
+            Some(AnchorTarget::Trace(trace)) => trace,
+            Some(AnchorTarget::Baseline) => {
+                let tier = self.baseline.as_ref().expect("baseline anchor");
+                // SAFETY: caller contract; only the baseline tier installs these anchors.
                 return unsafe { tier.enter(th, pc, base) };
             }
             // SAFETY: caller contract.
-            return unsafe { self.enter_armed(th, pc, base) };
+            Some(AnchorTarget::Armed) => return unsafe { self.enter_armed(th, pc, base) },
+            None => return NOT_ENTERED,
         };
         // SAFETY: caller contract. The local borrow ends before entering native code.
         let local = unsafe { &VmThread::from_thread_ref(th).jit_local };
@@ -5020,12 +4996,7 @@ impl JitEngine for Engine {
     }
 
     fn saved_byte(&self, pc: *const Ins) -> Option<u8> {
-        // Armed stitch anchors have a saved byte but no trace.
-        self.state
-            .borrow()
-            .anchors
-            .get(&pc.addr())
-            .map(|anchor| anchor.saved)
+        self.anchor(pc.addr(), |entry| entry.saved)
     }
 
     fn set_saved_byte(&self, pc: *const Ins, byte: u8) -> bool {
@@ -5089,7 +5060,7 @@ impl JitEngine for Engine {
                 .is_none_or(|compiler| compiler.record_sink().is_none());
         let state = self.state.borrow();
         // Each part names itself to the verifier's search for a bad root.
-        for trace in state.traces.values() {
+        for trace in &state.traces {
             roots.object(trace.code.as_ptr());
             if let Some(code) = trace.tail_code.get() {
                 roots.object(code.as_ptr());
@@ -5150,7 +5121,7 @@ impl JitEngine for Engine {
             };
             state
                 .traces
-                .values()
+                .iter()
                 .any(|trace| trace.roots().iter().any(|&value| !liveness.is_live(value)))
         };
         if dead {
@@ -5282,7 +5253,7 @@ impl JitEngine for Engine {
             // Retirement removes the anchor, not necessarily the trace. A baseline
             // or armed stitch anchor has no corresponding entry in `traces`.
             let Some(trace) = state.anchors.get(&kernel.at(header).addr())
-                .and_then(|anchor| state.traces.get(&anchor.trace))
+                .and_then(|anchor| state.trace(anchor.trace))
             else {
                 continue;
             };

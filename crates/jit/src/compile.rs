@@ -375,9 +375,10 @@ impl Compiler {
             // the root's own exits there).
             let root_anchor = engine
                 .trace(parent.trace)
-                .map(|parent| engine.root_of(&parent))
-                .filter(|root| root.code == start.code)
-                .map(|root| (root.anchor, AnchorKind::Loop, false));
+                .and_then(|parent| {
+                    let root = parent.root();
+                    (root.code == start.code).then_some((root.anchor, AnchorKind::Loop, false))
+                });
             engine.install_side_trace(
                 parent,
                 &start,
@@ -449,7 +450,7 @@ impl Compiler {
             // trace's head check rarely fails). The floor is what every way in guarantees: a
             // root's own room now, a side trace's parent floor and its own need (checked in
             // its head when larger, above).
-            let root = engine.root_of(&trace);
+            let root = trace.root();
             root.widen_extent(need.0, need.1);
             let floor = parent_trace.as_ref().map_or_else(
                 || (trace.room(), trace.max_frames.get()),

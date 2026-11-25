@@ -518,7 +518,30 @@ fn a_loop_trace_runs_and_exits_on_both_drivers() {
         assert_eq!(engine.mcode_used(), 0);
         assert_eq!(fixture.f(100), 4950);
         assert_eq!(engine.stats().entries, 5, "no entry after the flush");
+        let next_id = fixture.install_loop_trace();
+        assert_eq!(next_id, id + 1);
+        assert!(engine.trace(id).is_none(), "old id cannot resolve in the new generation");
+        assert_eq!(engine.trace(next_id).unwrap().id, next_id);
     }
+}
+
+#[test]
+fn cached_saved_byte_tracks_rewrites_and_flushes() {
+    let mut fixture = Fixture::new(config(Driver::Threaded));
+    assert_eq!(fixture.f(3), 3);
+    let at = fixture.code().at(HEADER);
+    let original = fixture.header_byte();
+    fixture.install_loop_trace();
+    let engine = fixture.engine();
+    assert_eq!(engine.saved_byte(at), Some(original));
+    // Change the saved byte without executing it, exactly as a quickening rewrite does.
+    let new = Op::RETURN as u8;
+    assert!(engine.set_saved_byte(at, new));
+    assert_eq!(engine.saved_byte(at), Some(new));
+    assert_eq!(fixture.header_byte(), JLOOP);
+    engine.flush(fixture.interpreter.main_context_mut());
+    assert_eq!(fixture.header_byte(), new);
+    assert_eq!(engine.saved_byte(at), None);
 }
 
 #[test]
