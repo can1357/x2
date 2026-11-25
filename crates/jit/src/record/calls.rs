@@ -2090,6 +2090,10 @@ fn js_new(
         return Ok(false);
     }
     let (function, takes_receiver) = plan.body();
+    let original_args = function.code().has_flags(CodeFlags::JS_ARGUMENTS);
+    if original_args && (insn.c > 4 || rt.heap().alloc_observed()) {
+        return Ok(false);
+    }
     let intrinsic_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, intrinsic_ref, intrinsic)?;
     let ctor_ref = value_ref(rec, insn.b)?;
@@ -2099,6 +2103,8 @@ fn js_new(
     let bind = usize::from(takes_receiver);
     let copy = (insn.c - 1).min(arity - bind);
     let args = window_refs(rec, insn.b + 1..insn.b + 1 + copy)?;
+    // No allocation can have become visible when this guard retries the whole `new`.
+    if original_args { helpers::guard_unobserved_allocs(rec)?; }
     let receiver = match plan {
         JsNewPlan::Class(class, _) => {
             let class_ref = guard_constructor_class(rec, class)?;
@@ -2115,6 +2121,16 @@ fn js_new(
             receiver
         }
     };
+    let arguments = if original_args {
+        let mut window = [IrRef::NONE; 3];
+        let count = insn.c - 1;
+        for (offset, arg) in window[..count].iter_mut().enumerate() {
+            *arg = value_ref(rec, insn.b + 1 + offset)?;
+        }
+        let n = rec.ki64(count as i64)?;
+        let [a, b, c] = window;
+        Some(helpers::call(rec, helpers::constructors::JS_ORIGINAL_ARGUMENTS, &[n, a, b, c])?)
+    } else { None };
     let window = insn.b + 2;
     if takes_receiver {
         rec.set(window, receiver);
@@ -2126,7 +2142,10 @@ fn js_new(
     for index in bind + copy..arity {
         rec.set(window + index, undefined);
     }
-    rec.push_js_new_frame(function, function_ref, window, arity, receiver)?;
+    if let Some(arguments) = arguments {
+        rec.set(window + arity, arguments);
+    }
+    rec.push_js_new_frame(function, function_ref, window, arity + usize::from(original_args), receiver)?;
     Ok(true)
 }
 

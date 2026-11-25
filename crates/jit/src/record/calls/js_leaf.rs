@@ -101,6 +101,8 @@ pub(super) fn record(
     let value = |index| args.clone().nth(index).map_or(Value::UNDEFINED, |s| rec.value(s));
     let accepts = if leaf == JsLeaf::DeepEquals {
         args.len() >= 2 && vm::js_runtime::try_deep_equals(runtime(rec), value(0), value(1), value(2)).is_some()
+    } else if leaf == JsLeaf::ReflectGet {
+        value(0).is_dict() && value(1).is_str()
     } else if matches!(leaf, JsLeaf::Min | JsLeaf::Max) {
         args.clone().all(|slot| js_leaf_primitive(rec.value(slot)))
     } else {

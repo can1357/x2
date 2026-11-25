@@ -14,6 +14,9 @@ super::js_helpers!(constructors;
     JS_NEW_ERROR => ("js_new_error", new_error, &[TH, ArgKind::Ptr, VL, VL], IrType::VAL, Effects::ALLOC),
     /// Exact registered typed array, fresh zeroed backing, callback-free primitive length.
     JS_NEW_TYPED_ARRAY => ("js_new_typed_array", new_typed_array, &[TH, ArgKind::I64, VL, VL], IrType::VAL, Effects::ALLOC),
+    /// Strict unmapped arguments captured before a constructor binds its formal parameters.
+    JS_ORIGINAL_ARGUMENTS => ("js_original_arguments", original_arguments, &[TH, ArgKind::I64, VL, VL, VL],
+        IrType::VAL, super::ALLOC_RAISE),
     /// The receiver of a JS class extending `Error`: its exception allocator's instance
     /// holding the (at most three) arguments.
     JS_NEW_EXCEPTION => ("js_new_exception", new_exception, &[TH, ArgKind::Ptr, ArgKind::I64, VL, VL, VL],
@@ -29,6 +32,13 @@ super::js_helpers!(constructors;
     /// An object constructor result replaces the allocated receiver; any primitive does not.
     JS_NEW_RESULT => ("js_new_result", new_result, &[VL, VL], IrType::VAL, Effects::PURE),
 );
+
+/// # Safety
+/// `th` is published at the call site; the argument count and callable were guarded at recording.
+unsafe extern "C" fn original_arguments(th: *mut Thread, count: usize, a: Value, b: Value, c: Value) -> u64 {
+    // SAFETY: caller contract.
+    objects::to_abi(vm::js_runtime::original_arguments(unsafe { runtime(th) }, &[a, b, c][..count]))
+}
 
 /// # Safety
 /// `th` is published at the call site; `ctor` is live across the allocation.

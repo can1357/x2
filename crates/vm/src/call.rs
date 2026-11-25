@@ -450,6 +450,16 @@ pub(crate) unsafe fn js_new_from_frame(
         }
         JsNewPlan::Function(_) => slow!(st, o, allocate_js_receiver(st.th, proto)),
     };
+    if function.code().has_flags(compiler::CodeFlags::JS_ARGUMENTS) {
+        // Class plans only. The ordinary binder roots the newly allocated receiver and
+        // collects *all* explicit arguments before overlapping the caller's window.
+        let func = Value::heap(Kind::Func, function.as_ptr());
+        let base = st.base.wrapping_add(window);
+        let prepared = slow!(st, o, prepare_init(st.th, base, args, nargs, Value::NONE, func, instance));
+        debug_assert!(prepared.is_missing());
+        // SAFETY: prepare_init bound every parameter at B+2 and no allocation intervenes.
+        return unsafe { frame::enter_cont_construct(st, o, o.a(), window, 0, func, instance, frame::CONT_JS_NEW) };
+    }
     let skip = usize::from(receiver);
     let copy = nargs.min(arity - skip);
     // SAFETY: the complete frame fits; the source is still the rooted call window, and

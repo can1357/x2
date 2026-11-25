@@ -1825,13 +1825,20 @@ fn named_property(
     }
 }
 
-/// `Reflect.get(object, key)` with a present own data property. In particular,
+/// `Reflect.get(object, key)` with an ordinary data lookup or proven miss. In particular,
 /// raw slots never bypass an accessor or a proxy trap.
 pub(super) fn reflect_get(rec: &mut Recorder, object_slot: usize, key_slot: usize) -> RecResult<Option<IrRef>> {
     let name = rec.value(key_slot);
     let Some(text) = Gc::<Str>::exact(name) else { return Ok(None); };
-    if !rec.value(object_slot).is_dict() || js_runtime::own_data(access::runtime(rec), rec.value(object_slot), name).is_none() {
-        return Ok(None);
+    let object = rec.value(object_slot);
+    let Some(map) = Gc::<Dict>::exact(object) else { return Ok(None) };
+    if js_runtime::own_data(access::runtime(rec), object, name).is_none() {
+        // Nothing except ordinary prototype lookup may synthesize the property.
+        if dict::metadata(map).is_some() || js_runtime::is_builtins_dict(vm(rec), object) { return Ok(None); }
+        let receiver = rec.get(object_slot)?;
+        access::guard_plain_js_dict(rec, receiver)?;
+        let globals = rec.kobj(vm(rec).state(&js_runtime::JS_BUILTINS_KEY))?;
+        rec.guard(IrOp::NE, receiver, globals)?;
     }
     named_property(rec, object_slot, Operand::reg(key_slot), text)
 }

@@ -125,7 +125,7 @@ use objects::{
     instance, intern, mro, typeops,
 };
 
-pub(crate) use arguments::original_arguments;
+pub use arguments::original_arguments;
 pub use bigint::{js_bigint_binary, js_bigint_binop, js_bigint_operator, js_bigint_square, js_heap_integers};
 pub(crate) use collections::CollectionMethod;
 pub(crate) use host::on_thread_exit;
@@ -1241,7 +1241,7 @@ impl JsNewPlan {
             && code.kwonly() == 0
             && !code.has_flags(CodeFlags::VARARGS)
             && !code.has_flags(CodeFlags::VARKEYWORDS)
-            && !code.has_flags(CodeFlags::JS_ARGUMENTS)
+            && (class || !code.has_flags(CodeFlags::JS_ARGUMENTS))
             // A function that reads `new.target` is entered through `js_new`, which offers it
             // (`new_target`); a class constructor finds it from its receiver.
             && (class || !code.has_flags(CodeFlags::JS_NEW_TARGET)))

@@ -39,7 +39,7 @@ fn install(rt: &mut Rt) -> PyResult<Gc<Type>> {
 }
 
 /// Collects explicit arguments before defaults, rest binding, or local assignments.
-pub(crate) fn original_arguments(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
+pub fn original_arguments(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     let ty = type_rt(rt, &TYPE).map_or_else(|| install(rt), Ok)?;
     let args = list::new_empty(rt, ty)?;
     list::extend_from_slice(rt, args, values)?;

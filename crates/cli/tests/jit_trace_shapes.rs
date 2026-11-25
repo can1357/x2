@@ -931,3 +931,15 @@ fn javascript_method_leaves_answer_as_the_native_bodies_do() {
         assert_eq!(stdout, expected, "under {flags:?}");
     }
 }
+
+/// Object spread, rest and literal definition, private writes, `new` of a class constructor
+/// that reads `arguments`, and native leaves all record inside inlined frames.
+#[test]
+fn javascript_inline_intrinsics() {
+    let program = data!("jit_shape_js_inline_intrinsics.js");
+    same_everywhere(program, "inline intrinsics ok\n");
+    let listing = ir_listing(program);
+    for helper in ["js_original_arguments", "js_native_four", "js_private_read", "js_numeric_leaf"] {
+        assert!(listing.contains(&format!("call:{helper}")), "missing {helper}\n{listing}");
+    }
+}
