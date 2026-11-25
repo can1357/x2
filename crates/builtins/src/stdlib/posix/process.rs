@@ -435,11 +435,16 @@ fn retry_wait<T: Send>(
 }
 
 fn wait(rt: &mut Rt, _: Value) -> PyResult<Value> {
-    let (pid, status_word) = retry_wait(rt, || {
-        let mut status_word = 0;
-        // SAFETY: `status_word` is writable.
-        (unsafe { libc::wait(&raw mut status_word) }, status_word)
-    })?;
+    let (pid, status_word) = if let Some(signal) = release::interrupt_signal(rt) {
+        release::wait_pid_interruptible(rt, -1, 0, &signal)?
+            .map_err(|error| os_error(rt, error, Value::NONE, Value::NONE))?
+    } else {
+        retry_wait(rt, || {
+            let mut status_word = 0;
+            // SAFETY: `status_word` is writable.
+            (unsafe { libc::wait(&raw mut status_word) }, status_word)
+        })?
+    };
     let pid = int::from_i64(rt, i64::from(pid))?;
     let status_word = int::from_i64(rt, i64::from(status_word))?;
     tuple::from_slice(rt, &[pid, status_word])
@@ -463,17 +468,44 @@ fn wait_with_usage(
     tuple::from_slice(&mut vm.rt, &values)
 }
 
-fn wait3(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
-    let [options] = bind(rt, "wait3", args, names, ["options"], 1, 1)?;
-    let options = fd(rt, options)?;
-    let (pid, (status_word, usage)) = retry_wait(rt, || {
+fn wait4_interruptible(
+    rt: &mut Rt,
+    pid: libc::pid_t,
+    options: libc::c_int,
+) -> PyResult<(libc::pid_t, (libc::c_int, libc::rusage))> {
+    if options & libc::WNOHANG == 0 && release::interrupt_signal(rt).is_some() {
+        let waited = release::retry_wait_interruptible(rt, || {
+            let mut status_word = 0;
+            // SAFETY: an all-zero rusage is valid output storage.
+            let mut usage: libc::rusage = unsafe { core::mem::zeroed() };
+            // SAFETY: both outputs are writable; `WNOHANG` never blocks.
+            let child = unsafe {
+                libc::wait4(pid, &raw mut status_word, options | libc::WNOHANG, &raw mut usage)
+            };
+            if child < 0 {
+                Err(release::errno())
+            } else if child == 0 {
+                Ok(None)
+            } else {
+                Ok(Some((child, (status_word, usage))))
+            }
+        })?;
+        return waited.map_err(|error| os_error(rt, error, Value::NONE, Value::NONE));
+    }
+    retry_wait(rt, || {
         let mut status_word = 0;
         // SAFETY: an all-zero rusage is valid output storage.
         let mut usage: libc::rusage = unsafe { core::mem::zeroed() };
-        // SAFETY: both outputs are writable; `wait4(-1, ...)` is `wait3`.
-        let pid = unsafe { libc::wait4(-1, &raw mut status_word, options, &raw mut usage) };
-        (pid, (status_word, usage))
-    })?;
+        // SAFETY: both outputs are writable.
+        let child = unsafe { libc::wait4(pid, &raw mut status_word, options, &raw mut usage) };
+        (child, (status_word, usage))
+    })
+}
+
+fn wait3(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let [options] = bind(rt, "wait3", args, names, ["options"], 1, 1)?;
+    let options = fd(rt, options)?;
+    let (pid, (status_word, usage)) = wait4_interruptible(rt, -1, options)?;
     wait_with_usage(rt, pid, status_word, &usage)
 }
 
@@ -481,14 +513,7 @@ fn wait4(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
     let [pid, options] = bind(rt, "wait4", args, names, ["pid", "options"], 2, 2)?;
     let pid = pid_arg(rt, pid)?;
     let options = fd(rt, options)?;
-    let (child, (status_word, usage)) = retry_wait(rt, || {
-        let mut status_word = 0;
-        // SAFETY: an all-zero rusage is valid output storage.
-        let mut usage: libc::rusage = unsafe { core::mem::zeroed() };
-        // SAFETY: both outputs are writable.
-        let child = unsafe { libc::wait4(pid, &raw mut status_word, options, &raw mut usage) };
-        (child, (status_word, usage))
-    })?;
+    let (child, (status_word, usage)) = wait4_interruptible(rt, pid, options)?;
     wait_with_usage(rt, child, status_word, &usage)
 }
 
@@ -500,25 +525,53 @@ fn waitid(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     let id = fd(rt, id)?;
     let options = fd(rt, options)?;
     // PEP 475: an interrupted wait runs signal handlers (which may raise) and retries.
-    let waited = release::syscall(rt, || {
-        // SAFETY: an all-zero siginfo is valid output storage.
-        let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
-        // SAFETY: `info` is writable; the id type is validated by the kernel.
-        let result = unsafe {
-            libc::waitid(
-                idtype as libc::idtype_t,
-                id as libc::id_t,
-                &raw mut info,
-                options,
-            )
-        };
-        if result < 0 {
-            return Err(release::errno());
-        }
-        // SAFETY: waitid filled the siginfo for the reported child.
-        let (pid, uid, status_word) = unsafe { (info.si_pid(), info.si_uid(), info.si_status()) };
-        Ok((pid, uid, info.si_signo, status_word, info.si_code))
-    })?;
+    let waited = if options & libc::WNOHANG == 0 && release::interrupt_signal(rt).is_some() {
+        release::retry_wait_interruptible(rt, || {
+            // SAFETY: an all-zero siginfo is valid output storage.
+            let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
+            // SAFETY: `info` is writable; `WNOHANG` never blocks.
+            let result = unsafe {
+                libc::waitid(
+                    idtype as libc::idtype_t,
+                    id as libc::id_t,
+                    &raw mut info,
+                    options | libc::WNOHANG,
+                )
+            };
+            if result < 0 {
+                return Err(release::errno());
+            }
+            // SAFETY: waitid filled the siginfo (with `si_pid == 0` when no child is ready).
+            let (pid, uid, status_word) =
+                unsafe { (info.si_pid(), info.si_uid(), info.si_status()) };
+            if pid == 0 {
+                Ok(None)
+            } else {
+                Ok(Some((pid, uid, info.si_signo, status_word, info.si_code)))
+            }
+        })?
+    } else {
+        release::syscall(rt, || {
+            // SAFETY: an all-zero siginfo is valid output storage.
+            let mut info: libc::siginfo_t = unsafe { core::mem::zeroed() };
+            // SAFETY: `info` is writable; the id type is validated by the kernel.
+            let result = unsafe {
+                libc::waitid(
+                    idtype as libc::idtype_t,
+                    id as libc::id_t,
+                    &raw mut info,
+                    options,
+                )
+            };
+            if result < 0 {
+                return Err(release::errno());
+            }
+            // SAFETY: waitid filled the siginfo for the reported child.
+            let (pid, uid, status_word) =
+                unsafe { (info.si_pid(), info.si_uid(), info.si_status()) };
+            Ok((pid, uid, info.si_signo, status_word, info.si_code))
+        })?
+    };
     let (pid, uid, signo, status_word, code) =
         waited.map_err(|error| os_error(rt, error, Value::NONE, Value::NONE))?;
     if pid == 0 {
@@ -534,10 +587,127 @@ fn waitid(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     super::records::record(rt, &super::records::WAITID_RESULT, &values)
 }
 
+/// Runs `/bin/sh -c <command>` with an explicit private cwd and/or environment (ADR 0207),
+/// returning the raw wait status (or `-1` if spawning fails), matching `libc::system`.
+fn system_private(
+    rt: &mut Rt,
+    command: &CStr,
+    private_cwd: Option<&CStr>,
+    private_env: Option<&[CString]>,
+) -> PyResult<i32> {
+    let sh = c"/bin/sh";
+    let dash_c = c"-c";
+    let argv: [*mut libc::c_char; 4] = [
+        sh.as_ptr().cast_mut(),
+        dash_c.as_ptr().cast_mut(),
+        command.as_ptr().cast_mut(),
+        core::ptr::null_mut(),
+    ];
+    let owned_env;
+    let env_slice: &[CString] = match private_env {
+        Some(vars) => vars,
+        None => {
+            owned_env = super::spawn::inherited_environment();
+            &owned_env
+        }
+    };
+    let mut envp: Vec<*mut libc::c_char> = env_slice
+        .iter()
+        .map(|entry| entry.as_ptr().cast_mut())
+        .collect();
+    envp.push(core::ptr::null_mut());
+
+    #[cfg(target_os = "macos")]
+    let pid = {
+        let mut state = super::spawn::SpawnState::new(rt)?;
+        if let Some(dir) = private_cwd {
+            // SAFETY: `state.actions` is initialized and `dir` is NUL-terminated.
+            let err = unsafe {
+                libc::posix_spawn_file_actions_addchdir_np(&raw mut state.actions, dir.as_ptr())
+            };
+            if err != 0 {
+                return Ok(-1);
+            }
+        }
+        // SAFETY: all pointers stay alive until `posix_spawn` returns.
+        let inputs = unsafe {
+            release::Detached::new((
+                &raw const state.actions,
+                &raw const state.attributes,
+                argv.as_ptr(),
+                envp.as_ptr(),
+            ))
+        };
+        release::released(rt, || {
+            let (actions, attributes, argv, envp) = inputs.into_inner();
+            let mut pid = 0;
+            // SAFETY: valid spawn inputs; `sh` is a static C string.
+            let err = unsafe {
+                libc::posix_spawn(&raw mut pid, sh.as_ptr(), actions, attributes, argv, envp)
+            };
+            if err == 0 { pid } else { -1 }
+        })
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let pid = {
+        // SAFETY: child only runs async-signal-safe `chdir` + `execve` + `_exit`.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            if let Some(dir) = private_cwd {
+                // SAFETY: `dir` is NUL-terminated.
+                if unsafe { libc::chdir(dir.as_ptr()) } != 0 {
+                    // SAFETY: `_exit` in forked child.
+                    unsafe { libc::_exit(127) };
+                }
+            }
+            // SAFETY: null-terminated argv and envp arrays.
+            unsafe {
+                libc::execve(sh.as_ptr(), argv.as_ptr().cast(), envp.as_ptr().cast());
+                libc::_exit(127);
+            }
+        }
+        pid
+    };
+
+    if pid < 0 {
+        return Ok(-1);
+    }
+    let waited = if let Some(signal) = release::interrupt_signal(rt) {
+        release::wait_pid_interruptible(rt, pid, 0, &signal)?
+    } else {
+        release::syscall(rt, || {
+            let mut status = 0;
+            // SAFETY: `status` is writable storage.
+            let res = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+            if res < 0 {
+                Err(release::errno())
+            } else {
+                Ok((res, status))
+            }
+        })?
+    };
+    Ok(match waited {
+        Ok((_, status)) => status,
+        Err(_) => -1,
+    })
+}
+
 fn system(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [command] = bind(rt, "system", args, names, ["command"], 1, 1)?;
     let encoded = crate::stdlib::posix::fd::fs_path(rt, command)?;
     audit(rt, "os.system", &[command])?;
+    let private_cwd = private_cwd_cstring(rt);
+    let private_env = private_env_cstrings(rt);
+    if private_cwd.is_some() || private_env.is_some() {
+        let result = system_private(
+            rt,
+            &encoded,
+            private_cwd.as_deref(),
+            private_env.as_deref(),
+        )?;
+        return int::from_i64(rt, i64::from(result));
+    }
     let command: &CStr = &encoded;
     // CPython releases the GIL around `system` (it waits for the shell).
     let result = release::released(rt, || {

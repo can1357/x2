@@ -184,19 +184,36 @@ pub(super) fn call_ex<T: Send>(
     let deadline = has_timeout
         .then(|| Instant::now().checked_add(Duration::from_nanos(timeout as u64)))
         .flatten();
+    let signal = if timeout == 0 {
+        None
+    } else {
+        release::interrupt_signal(rt)
+    };
     loop {
-        if has_timeout || connect {
-            let interval = match deadline {
-                Some(deadline) => remaining(deadline),
-                None => Some(timeout),
-            };
+        if has_timeout || connect || (timeout < 0 && signal.is_some()) {
             let descriptor = sock.fd.get();
-            let ready = match interval {
-                None => Ok(false),
-                // A closed socket counts as ready, as in CPython's `internal_select`.
-                Some(_) if descriptor < 0 => Ok(true),
-                Some(interval) => {
-                    release::released(rt, || wait_ready(descriptor, writing, connect, interval))
+            let ready = if let Some(signal) = signal.as_deref() {
+                if descriptor < 0 {
+                    Ok(true)
+                } else {
+                    let mut events = if writing { libc::POLLOUT } else { libc::POLLIN };
+                    if connect {
+                        events |= libc::POLLERR;
+                    }
+                    release::poll_fd_interruptible(rt, descriptor, events, deadline, signal)?
+                }
+            } else {
+                let interval = match deadline {
+                    Some(deadline) => remaining(deadline),
+                    None => Some(timeout),
+                };
+                match interval {
+                    None => Ok(false),
+                    // A closed socket counts as ready, as in CPython's `internal_select`.
+                    Some(_) if descriptor < 0 => Ok(true),
+                    Some(interval) => {
+                        release::released(rt, || wait_ready(descriptor, writing, connect, interval))
+                    }
                 }
             };
             match ready {
@@ -546,20 +563,39 @@ fn internal_connect(
     raise: bool,
 ) -> PyResult<c_int> {
     let descriptor = sock.fd.get();
+    // On an interruptible blocking socket, make connect non-blocking for the handshake so
+    // `call_ex` waits on `poll([socket, wake_fd])` and restores blocking mode afterwards.
+    let temp_nonblock = descriptor >= 0
+        && sock.timeout.get() < 0
+        && release::interrupt_signal(rt).is_some()
+        && {
+            check_signals(rt)?;
+            set_blocking(descriptor, false).is_ok()
+        };
+    let restore = |sock: &Socket| {
+        if temp_nonblock && sock.fd.get() == descriptor {
+            let _ = set_blocking(descriptor, true);
+        }
+    };
     let connected = release::released(rt, || {
         // SAFETY: address holds len initialized bytes of a sockaddr.
         release::check(unsafe { libc::connect(descriptor, address.as_ptr(), address.len) })
     });
     let Err(code) = connected else {
+        restore(sock);
         return Ok(0);
     };
     let wait = if code == libc::EINTR {
-        check_signals(rt)?;
+        if let Err(raised) = check_signals(rt) {
+            restore(sock);
+            return Err(raised);
+        }
         sock.timeout.get() != 0
     } else {
-        sock.timeout.get() > 0 && code == libc::EINPROGRESS
+        (sock.timeout.get() > 0 || temp_nonblock) && code == libc::EINPROGRESS
     };
     if !wait {
+        restore(sock);
         return if raise {
             Err(os_error(rt, code))
         } else {
@@ -567,7 +603,9 @@ fn internal_connect(
         };
     }
     let timeout = sock.timeout.get();
-    match call_ex(rt, sock, true, true, timeout, connect_finished)? {
+    let result = call_ex(rt, sock, true, true, timeout, connect_finished);
+    restore(sock);
+    match result? {
         Ok(()) => Ok(0),
         Err(failure) if raise => Err(failure.raise(rt)),
         Err(failure) => Ok(failure.code()),

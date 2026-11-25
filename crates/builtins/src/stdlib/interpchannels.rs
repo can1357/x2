@@ -416,6 +416,9 @@ fn c_send(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
         return Ok(small(added.err().unwrap_or(0)));
     };
     let waiting = Arc::new(Waiting::default());
+    // SAFETY: native module functions receive the `Rt` prefix of their `VmThread`.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    vm.service_poll()?;
     let id = match add(
         cid,
         interpreter,
@@ -429,8 +432,6 @@ fn c_send(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> {
     let deadline = u64::try_from(timeout)
         .ok()
         .map(|nanos| Instant::now() + Duration::from_nanos(nanos));
-    // SAFETY: native module functions receive the `Rt` prefix of their `VmThread`.
-    let vm = unsafe { VmThread::from_rt(rt) };
     loop {
         let slice = deadline.map_or(WAIT_SLICE, |deadline| {
             deadline

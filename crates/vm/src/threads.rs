@@ -13,7 +13,7 @@ use std::io;
 use std::os::unix::thread::JoinHandleExt;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, RawHandle};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(not(target_os = "emscripten"))]
 use std::thread;
 
@@ -55,6 +55,200 @@ pub enum ThreadKind {
     Foreign,
 }
 
+/// What exception a cross-thread stop request raises at the next poll (ADR 0194, ADR 0206).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum StopKind {
+    /// `SystemExit(1)` (`Worker.terminate`, ADR 0194); stays active until removed.
+    SystemExit = 0,
+    /// `KeyboardInterrupt()` (`_x2.interrupt`, ADR 0206); consumed when raised.
+    KeyboardInterrupt = 1,
+}
+
+/// Shared flag and lazy OS wake-up pipe for a cross-thread stop request (ADR 0194, ADR 0206).
+///
+/// The signaller calls [`Self::trigger`], which marks the request pending and writes a byte
+/// if the target opened a wake-up pipe. The target checks [`Self::is_pending`] in polls and
+/// [`VmThread::park`], consumes one-shot stops with [`Self::take`] (draining the pipe), and
+/// opens the pipe lazily only before blocking POSIX syscalls ([`Self::wake_fd`]).
+#[derive(Debug)]
+pub struct StopSignal {
+    kind: StopKind,
+    pending: AtomicBool,
+    #[cfg(all(unix, not(target_os = "emscripten")))]
+    pipe: Mutex<Option<[libc::c_int; 2]>>,
+}
+
+impl StopSignal {
+    /// Creates an untriggered stop signal of `kind`.
+    #[must_use]
+    pub const fn new(kind: StopKind) -> Self {
+        Self {
+            kind,
+            pending: AtomicBool::new(false),
+            #[cfg(all(unix, not(target_os = "emscripten")))]
+            pipe: Mutex::new(None),
+        }
+    }
+
+    /// The exception kind this stop signal delivers.
+    #[must_use]
+    pub const fn kind(&self) -> StopKind {
+        self.kind
+    }
+
+    /// Whether the stop request is currently pending.
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    /// Marks the stop request pending and wakes any blocking POSIX syscall watching its pipe.
+    pub fn trigger(&self) {
+        #[cfg(all(unix, not(target_os = "emscripten")))]
+        {
+            let guard = self.pipe.lock().unwrap_or_else(PoisonError::into_inner);
+            self.pending.store(true, Ordering::Release);
+            if let Some([_, write_fd]) = *guard {
+                write_wake_byte(write_fd);
+            }
+        }
+        #[cfg(not(all(unix, not(target_os = "emscripten"))))]
+        {
+            self.pending.store(true, Ordering::Release);
+        }
+    }
+
+    /// Consumes a pending one-shot stop (draining its pipe) or reports a sticky stop.
+    pub fn take(&self) -> bool {
+        if !self.pending.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.kind == StopKind::SystemExit {
+            return true;
+        }
+        #[cfg(all(unix, not(target_os = "emscripten")))]
+        {
+            let guard = self.pipe.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.pending.swap(false, Ordering::AcqRel) {
+                if let Some([read_fd, _]) = *guard {
+                    drain_wake_pipe(read_fd);
+                }
+                return true;
+            }
+            false
+        }
+        #[cfg(not(all(unix, not(target_os = "emscripten"))))]
+        {
+            self.pending.swap(false, Ordering::AcqRel)
+        }
+    }
+
+    /// Returns the read end of the lazy non-blocking, close-on-exec wake-up pipe, creating it
+    /// on first use. Returns `None` if the pipe cannot be created (e.g. descriptor limit).
+    #[cfg(all(unix, not(target_os = "emscripten")))]
+    pub fn wake_fd(&self) -> Option<libc::c_int> {
+        let mut guard = self.pipe.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some([read_fd, _]) = *guard {
+            return Some(read_fd);
+        }
+        let pair = open_wake_pipe()?;
+        if self.pending.load(Ordering::Acquire) {
+            write_wake_byte(pair[1]);
+        }
+        *guard = Some(pair);
+        Some(pair[0])
+    }
+
+    /// Drains any unread wake bytes when no stop is pending.
+    #[cfg(all(unix, not(target_os = "emscripten")))]
+    pub fn drain_if_idle(&self) {
+        let guard = self.pipe.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.pending.load(Ordering::Acquire)
+            && let Some([read_fd, _]) = *guard
+        {
+            drain_wake_pipe(read_fd);
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "emscripten")))]
+impl Drop for StopSignal {
+    fn drop(&mut self) {
+        if let Some([read_fd, write_fd]) =
+            *self.pipe.get_mut().unwrap_or_else(PoisonError::into_inner)
+        {
+            // SAFETY: this signal owns both descriptors and no holder remains on drop.
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+            }
+        }
+    }
+}
+
+/// Opens a non-blocking, close-on-exec pipe for waking blocking POSIX syscalls.
+#[cfg(all(unix, not(target_os = "emscripten")))]
+fn open_wake_pipe() -> Option<[libc::c_int; 2]> {
+    let mut fds = [-1; 2];
+    // SAFETY: `fds` is writable two-element storage.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+        return None;
+    }
+    for fd in fds {
+        // SAFETY: `fd` is an open pipe descriptor; scalar fcntl commands only.
+        let ok = unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            let cloexec = flags >= 0 && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == 0;
+            let status = libc::fcntl(fd, libc::F_GETFL);
+            let nonblock =
+                status >= 0 && libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK) == 0;
+            cloexec && nonblock
+        };
+        if !ok {
+            // SAFETY: both descriptors were opened above and have not been closed.
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return None;
+        }
+    }
+    Some(fds)
+}
+
+/// Writes one wake byte to a non-blocking pipe; ignores a full pipe (`EAGAIN`).
+#[cfg(all(unix, not(target_os = "emscripten")))]
+fn write_wake_byte(write_fd: libc::c_int) {
+    let byte = 1_u8;
+    loop {
+        // SAFETY: one readable byte and an open descriptor protected by `StopSignal::pipe`.
+        if unsafe { libc::write(write_fd, (&raw const byte).cast(), 1) } >= 0 {
+            break;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break;
+        }
+    }
+}
+
+/// Drains all buffered bytes from a non-blocking wake pipe.
+#[cfg(all(unix, not(target_os = "emscripten")))]
+fn drain_wake_pipe(read_fd: libc::c_int) {
+    let mut buf = [0_u8; 64];
+    loop {
+        // SAFETY: `buf` is writable storage and `read_fd` is protected by `StopSignal::pipe`.
+        let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            continue;
+        }
+        if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
 /// VM fields that belong to one executing or parked thread.
 #[repr(C)]
 pub struct VmLocal {
@@ -81,9 +275,9 @@ pub struct VmLocal {
     /// True while this thread's `gc.collect()` runs: its collections are not reported to the
     /// collection hook and keep the JIT's trace constants alive.
     pub(crate) collections_suppressed: bool,
-    /// A stop request another OS thread may raise (`Worker.terminate`, ADR 0194): once set,
-    /// the next `POLL_ASYNC_EXC` service raises `SystemExit(1)`.
-    pub(crate) stop: Option<Arc<AtomicBool>>,
+    /// Cross-thread stop requests installed on this thread, indexed by [`StopKind`]
+    /// (`Worker.terminate`, ADR 0194; `_x2.interrupt`, ADR 0206).
+    pub(crate) stop: [Option<Arc<StopSignal>>; 2],
 }
 
 impl VmLocal {
@@ -102,7 +296,7 @@ impl VmLocal {
             deopt_rng: deopt_seed | 1,
             trace: TraceState::new(),
             collections_suppressed: false,
-            stop: None,
+            stop: [const { None }; 2],
         }
     }
 

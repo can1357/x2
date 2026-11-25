@@ -256,6 +256,21 @@ fn select(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     ];
     let deadline = timeout.and_then(deadline_after);
     let mut wait = timeout;
+    let signal = if wait == Some(0) {
+        None
+    } else {
+        let signal = release::interrupt_signal(rt);
+        if signal.is_some() {
+            check_signals(rt)?;
+        }
+        signal
+    };
+    let wake_fd = signal
+        .as_deref()
+        .and_then(|signal| signal.wake_fd())
+        .filter(|&fd| fd >= 0 && (fd as usize) < libc::FD_SETSIZE);
+    let slice_fallback = signal.is_some() && wake_fd.is_none();
+    let fallback_ns = i64::from(release::FALLBACK_SLICE_MS) * 1_000_000;
     // SAFETY: fd_set is a plain bit array, valid when zeroed.
     let mut sets: [libc::fd_set; 3] = unsafe { core::mem::zeroed() };
     loop {
@@ -263,7 +278,17 @@ fn select(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         for (set, watched) in sets.iter_mut().zip(&lists) {
             fill(set, watched, &mut highest);
         }
-        let mut interval = wait.map(|nanoseconds| {
+        if let Some(fd) = wake_fd {
+            // SAFETY: `fd` is within `0..FD_SETSIZE` and `sets[0]` was initialised by `fill`.
+            unsafe { libc::FD_SET(fd, &mut sets[0]) };
+            highest = highest.max(fd);
+        }
+        let step = if slice_fallback {
+            Some(wait.map_or(fallback_ns, |left| left.min(fallback_ns)))
+        } else {
+            wait
+        };
+        let mut interval = step.map(|nanoseconds| {
             let microseconds = nanoseconds.saturating_add(1000 - 1).div_euclid(1000);
             libc::timeval {
                 tv_sec: (microseconds / 1_000_000) as libc::time_t,
@@ -285,13 +310,28 @@ fn select(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                 )
             })
         });
-        let Err(code) = result else {
-            break;
-        };
-        if code != libc::EINTR {
-            return Err(os_error(rt, code));
+        match result {
+            Ok(count) => {
+                // SAFETY: `fd` is within `0..FD_SETSIZE` and `sets[0]` is initialised.
+                if let Some(fd) = wake_fd
+                    && unsafe { libc::FD_ISSET(fd, &sets[0]) }
+                {
+                    check_signals(rt)?;
+                    if let Some(signal) = signal.as_deref() {
+                        signal.drain_if_idle();
+                    }
+                    if count > 1 {
+                        break;
+                    }
+                } else if count == 0 && slice_fallback {
+                    check_signals(rt)?;
+                } else {
+                    break;
+                }
+            }
+            Err(libc::EINTR) => check_signals(rt)?,
+            Err(code) => return Err(os_error(rt, code)),
         }
-        check_signals(rt)?;
         if let Some(deadline) = deadline {
             if let Some(left) = remaining(deadline) {
                 wait = Some(left);

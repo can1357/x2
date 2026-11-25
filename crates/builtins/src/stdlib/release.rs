@@ -13,6 +13,10 @@
 use core::cell::Cell;
 use core::ffi::c_int;
 use core::sync::atomic::Ordering;
+#[cfg(all(unix, not(target_os = "emscripten")))]
+use std::sync::Arc;
+#[cfg(all(unix, not(target_os = "emscripten")))]
+use std::time::Duration;
 use std::time::Instant;
 
 use abi::Value;
@@ -20,6 +24,8 @@ use objects::buffer::{self, BufferFlags, PinnedView, RawSlice};
 use objects::{PyResult, Rt};
 use vm::VmThread;
 use vm::gil::{Wait, WaitWord};
+#[cfg(all(unix, not(target_os = "emscripten")))]
+use vm::threads::StopSignal;
 
 /// Runs `blocking` once with the GIL released (CPython's `Py_BEGIN_ALLOW_THREADS` ...
 /// `Py_END_ALLOW_THREADS`).
@@ -48,6 +54,292 @@ pub fn syscall<T: Send>(
             // SAFETY: native entry points receive the executing thread's linked runtime.
             Err(libc::EINTR) => unsafe { VmThread::from_rt(rt) }.service_poll()?,
             done => return Ok(done),
+        }
+    }
+}
+
+/// The active cross-thread interrupt signal of the running thread, if any (ADR 0206).
+///
+/// Returns `None` on the main interpreter and on threads started with `threading`, so those
+/// paths pay no wake-pipe overhead.
+#[cfg(all(unix, not(target_os = "emscripten")))]
+pub fn interrupt_signal(rt: &mut Rt) -> Option<Arc<StopSignal>> {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.interrupt_signal()
+}
+
+/// Fallback poll slice when a wake-up pipe cannot be allocated (descriptor exhaustion).
+#[cfg(all(unix, not(target_os = "emscripten")))]
+pub const FALLBACK_SLICE_MS: c_int = 20;
+
+/// Waits until `fd` reports `events` or `deadline` passes, waking immediately on `signal`
+/// (ADR 0206).
+///
+/// Returns `Ok(Ok(true))` when `fd` has any `revents` (including `POLLHUP`/`POLLERR`/`POLLNVAL`),
+/// `Ok(Ok(false))` on timeout, `Ok(Err(errno))` on a non-`EINTR` `poll` error, or `Err(raised)`
+/// when a signal handler or cross-thread interrupt raised.
+#[cfg(all(unix, not(target_os = "emscripten")))]
+pub fn poll_fd_interruptible(
+    rt: &mut Rt,
+    fd: c_int,
+    events: i16,
+    deadline: Option<Instant>,
+    signal: &StopSignal,
+) -> PyResult<Result<bool, c_int>> {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    unsafe { VmThread::from_rt(rt) }.service_poll()?;
+    let wake_fd = signal.wake_fd();
+    loop {
+        let timeout_ms = match deadline {
+            None => {
+                if wake_fd.is_some() {
+                    -1
+                } else {
+                    FALLBACK_SLICE_MS
+                }
+            }
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(Ok(false));
+                }
+                let ms = i32::try_from(remaining.as_nanos().div_ceil(1_000_000))
+                    .unwrap_or(i32::MAX)
+                    .max(1);
+                if wake_fd.is_some() {
+                    ms
+                } else {
+                    ms.min(FALLBACK_SLICE_MS)
+                }
+            }
+        };
+        let mut fds = [
+            libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let count: libc::nfds_t = if wake_fd.is_some() { 2 } else { 1 };
+        let res = released(rt, || {
+            // SAFETY: `fds` holds `count` writable pollfd entries for the call.
+            check(unsafe { libc::poll(fds.as_mut_ptr(), count, timeout_ms) })
+        });
+        match res {
+            Err(libc::EINTR) => {
+                // SAFETY: native entry points receive the executing thread's linked runtime.
+                unsafe { VmThread::from_rt(rt) }.service_poll()?;
+            }
+            Err(code) => return Ok(Err(code)),
+            Ok(0) => {
+                if wake_fd.is_none() {
+                    // SAFETY: native entry points receive the executing thread's linked runtime.
+                    unsafe { VmThread::from_rt(rt) }.service_poll()?;
+                }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Ok(Ok(false));
+                }
+            }
+            Ok(_) => {
+                if wake_fd.is_some() && fds[1].revents != 0 {
+                    // SAFETY: native entry points receive the executing thread's linked runtime.
+                    unsafe { VmThread::from_rt(rt) }.service_poll()?;
+                    signal.drain_if_idle();
+                }
+                if fds[0].revents != 0 {
+                    return Ok(Ok(true));
+                }
+            }
+        }
+    }
+}
+
+/// Closes a temporary descriptor when dropped.
+#[cfg(all(unix, not(target_os = "emscripten")))]
+struct OwnedRawFd(c_int);
+
+#[cfg(all(unix, not(target_os = "emscripten")))]
+impl Drop for OwnedRawFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: owned temporary descriptor not shared elsewhere.
+            unsafe { libc::close(self.0) };
+        }
+    }
+}
+
+/// Waits until child `pid` exits or `signal` fires, using `kqueue(EVFILT_PROC)` on macOS.
+/// Returns `Ok(true)` if the wait completed/woke, or `Ok(false)` to fall back to polling.
+#[cfg(target_os = "macos")]
+fn wait_proc_exit(rt: &mut Rt, pid: libc::pid_t, signal: &StopSignal) -> PyResult<bool> {
+    let Some(wake_fd) = signal.wake_fd() else {
+        return Ok(false);
+    };
+    // SAFETY: `kqueue` takes no arguments.
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return Ok(false);
+    }
+    let kq = OwnedRawFd(kq);
+    // SAFETY: scalar fcntl on an owned kqueue descriptor.
+    unsafe {
+        let flags = libc::fcntl(kq.0, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(kq.0, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+    let changes = [
+        libc::kevent {
+            ident: pid as usize,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: core::ptr::null_mut(),
+        },
+        libc::kevent {
+            ident: wake_fd as usize,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD,
+            fflags: 0,
+            data: 0,
+            udata: core::ptr::null_mut(),
+        },
+    ];
+    // SAFETY: `kevent` is plain integers and a nullable pointer, valid when zeroed.
+    let mut events: [libc::kevent; 2] = unsafe { core::mem::zeroed() };
+    let kq_fd = kq.0;
+    // SAFETY: both slices are Rust-owned plain C records used exclusively by this call.
+    let args = unsafe { Detached::new((changes, &mut events)) };
+    let res = released(rt, || {
+        let (changes, events) = args.into_inner();
+        // SAFETY: `changes` and `events` are valid arrays of length 2.
+        check(unsafe {
+            libc::kevent(
+                kq_fd,
+                changes.as_ptr(),
+                changes.len() as c_int,
+                events.as_mut_ptr(),
+                events.len() as c_int,
+                core::ptr::null(),
+            )
+        })
+    });
+    drop(kq);
+    match res {
+        Ok(count) => {
+            let mut woke_by_signal = false;
+            for event in &events[..count as usize] {
+                if event.filter == libc::EVFILT_READ && event.ident == wake_fd as usize {
+                    woke_by_signal = true;
+                }
+            }
+            if woke_by_signal {
+                // SAFETY: native entry points receive the executing thread's linked runtime.
+                unsafe { VmThread::from_rt(rt) }.service_poll()?;
+                signal.drain_if_idle();
+            }
+            Ok(true)
+        }
+        Err(libc::EINTR) => {
+            // SAFETY: native entry points receive the executing thread's linked runtime.
+            unsafe { VmThread::from_rt(rt) }.service_poll()?;
+            Ok(true)
+        }
+        Err(_) => Ok(false),
+    }
+}
+
+/// Waits until child `pid` exits or `signal` fires, using `pidfd_open` + `poll` on Linux.
+#[cfg(target_os = "linux")]
+fn wait_proc_exit(rt: &mut Rt, pid: libc::pid_t, signal: &StopSignal) -> PyResult<bool> {
+    // SAFETY: `SYS_pidfd_open(pid, 0)` takes scalar arguments and returns a new fd or -1.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) as c_int };
+    if pidfd < 0 {
+        return Ok(errno() == libc::ESRCH);
+    }
+    let pidfd = OwnedRawFd(pidfd);
+    let _ = poll_fd_interruptible(rt, pidfd.0, libc::POLLIN, None, signal)?;
+    Ok(true)
+}
+
+/// Runs a blocking `waitpid` that wakes immediately on `signal` (ADR 0206).
+#[cfg(all(unix, not(target_os = "emscripten")))]
+pub fn wait_pid_interruptible(
+    rt: &mut Rt,
+    pid: libc::pid_t,
+    options: c_int,
+    signal: &StopSignal,
+) -> PyResult<Result<(libc::pid_t, c_int), c_int>> {
+    if options & libc::WNOHANG != 0 {
+        return syscall(rt, || {
+            let mut status = 0;
+            // SAFETY: `status` is writable scalar storage.
+            let res = unsafe { libc::waitpid(pid, &raw mut status, options) };
+            if res < 0 {
+                Err(errno())
+            } else {
+                Ok((res, status))
+            }
+        });
+    }
+    let mut delay = Duration::from_millis(1);
+    loop {
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        vm.service_poll()?;
+        let mut status = 0;
+        // SAFETY: `status` is writable scalar storage; `WNOHANG` never blocks.
+        let res = unsafe { libc::waitpid(pid, &raw mut status, options | libc::WNOHANG) };
+        if res > 0 {
+            return Ok(Ok((res, status)));
+        }
+        if res < 0 {
+            let code = errno();
+            if code == libc::EINTR {
+                continue;
+            }
+            return Ok(Err(code));
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if pid > 0 && options == 0 && wait_proc_exit(rt, pid, signal)? {
+            continue;
+        }
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        let _ = vm.park(None, Some(Instant::now() + delay));
+        delay = (delay * 2).min(Duration::from_millis(20));
+    }
+}
+
+/// Runs a non-blocking wait probe (`WNOHANG`) in a park-backoff loop so `wait`/`wait3`/`wait4`/
+/// `waitid` wake immediately on cross-thread interrupts (ADR 0206).
+///
+/// `probe` returns `Ok(Some(value))` when a child was reaped, `Ok(None)` when none is ready
+/// yet, or `Err(errno)`.
+#[cfg(all(unix, not(target_os = "emscripten")))]
+pub fn retry_wait_interruptible<T>(
+    rt: &mut Rt,
+    mut probe: impl FnMut() -> Result<Option<T>, c_int>,
+) -> PyResult<Result<T, c_int>> {
+    let mut delay = Duration::from_millis(1);
+    loop {
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        let vm = unsafe { VmThread::from_rt(rt) };
+        vm.service_poll()?;
+        match probe() {
+            Ok(Some(value)) => return Ok(Ok(value)),
+            Ok(None) => {
+                let _ = vm.park(None, Some(Instant::now() + delay));
+                delay = (delay * 2).min(Duration::from_millis(20));
+            }
+            Err(libc::EINTR) => {}
+            Err(code) => return Ok(Err(code)),
         }
     }
 }

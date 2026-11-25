@@ -22,8 +22,8 @@ use compiler::{
     live_sets as compute_live_sets, write_listing,
 };
 use objects::{
-    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, attribute, container, dict, int, intern,
-    list, string, tuple,
+    Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, Type, attribute, call, container, dict, int,
+    intern, list, number, string, tuple,
 };
 use vm::VmThread;
 use vm::code::listing::{CodeListing, text_of};
@@ -793,6 +793,91 @@ fn run_js_worker(rt: &mut Rt, _: Value, channel: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
+/// Raises `_interpreters.InterpreterNotFoundError(f'unrecognized interpreter ID {id}')`.
+fn raise_interpreter_not_found(vm: &mut VmThread, id: i64) -> objects::Raised {
+    let built = (|| -> PyResult<Value> {
+        let namespace = crate::stdlib::interpreters::glue(vm)?;
+        let key = intern::intern_static(&mut vm.rt, "InterpreterNotFoundError")?;
+        let class = dict::lookup(&mut vm.rt, namespace, key)?.ok_or_else(|| {
+            vm.rt
+                .raise(Exc::RuntimeError, "_interpreters lacks InterpreterNotFoundError")
+        })?;
+        let message = string::from_str(&mut vm.rt, &format!("unrecognized interpreter ID {id}"))?;
+        call::call(&mut vm.rt, class, &[message], Value::NONE)
+    })();
+    match built {
+        Ok(instance) => vm.rt.raise_value(instance),
+        Err(raised) => raised,
+    }
+}
+
+/// `_x2.interrupt(id, /)`: raises `KeyboardInterrupt` in the thread running the outermost
+/// active `_interpreters.exec`/`call` in interpreter `id` (ADR 0206).
+fn interrupt(rt: &mut Rt, _: Value, id_obj: Value) -> PyResult<Value> {
+    let has_index = id_obj.is_int_or_bool() || rt.type_of(id_obj).slot(Slot::Index).is_some();
+    if !has_index {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("interpreter ID must be an int, got {}", rt.type_name(id_obj)),
+        ));
+    }
+    let indexed = number::index(rt, id_obj)?;
+    let Some(id) = int::to_i64(indexed) else {
+        return Err(rt.raise(Exc::OverflowError, "int too big to convert"));
+    };
+    if id < 0 {
+        return Err(rt.raise(
+            Exc::ValueError,
+            format!("interpreter ID must be a non-negative int, got {id}"),
+        ));
+    }
+    // SAFETY: native functions receive the runtime of the running interpreter.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    match vm::interpreters::interrupt(vm, id) {
+        Ok(signalled) => Ok(Value::from_bool(signalled)),
+        Err(vm::interpreters::InterruptError::Current) => Err(vm
+            .rt
+            .raise(Exc::RuntimeError, "cannot interrupt the current interpreter")),
+        Err(vm::interpreters::InterruptError::NotFound) => Err(raise_interpreter_not_found(vm, id)),
+    }
+}
+
+/// `_x2.private_os_state(*, cwd=None, environ=None)`: gives this subinterpreter its own
+/// working directory and environment without mutating process libc state (ADR 0207).
+fn private_os_state(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
+    let keyword_count = Gc::<tuple::Tuple>::downcast(names).map_or(0, tuple::len);
+    let positional = args.len() - keyword_count;
+    if positional != 0 {
+        return Err(rt.raise(
+            Exc::TypeError,
+            format!("private_os_state() takes no positional arguments ({positional} given)"),
+        ));
+    }
+    let mut cwd = Value::NONE;
+    let mut environ = Value::NONE;
+    if let Some(keywords) = Gc::<tuple::Tuple>::downcast(names) {
+        for index in 0..tuple::len(keywords) {
+            let key = tuple::item(keywords, index);
+            let value = args[positional + index];
+            if crate::module::name_is(key, "cwd") {
+                cwd = value;
+            } else if crate::module::name_is(key, "environ") {
+                environ = value;
+            } else {
+                let key = Gc::<string::Str>::downcast(key).expect("keyword str");
+                return Err(rt.raise(
+                    Exc::TypeError,
+                    format!("private_os_state() got an unexpected keyword argument '{}'", *key),
+                ));
+            }
+        }
+    }
+    // SAFETY: native functions receive the runtime of the running interpreter.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    crate::stdlib::posix::set_private_os_state(vm, cwd, environ)?;
+    Ok(Value::NONE)
+}
+
 /// `_x2.code_cache_stats()`: this interpreter's code-cache counters (ADR 0033): modules
 /// loaded from the cache, compiled because no valid entry existed, and entries written.
 fn code_cache_stats(rt: &mut Rt, _: Value) -> PyResult<Value> {
@@ -883,6 +968,12 @@ static METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("run_js_worker", NativeFn::OneArg(run_js_worker)).with_doc(
         "run_js_worker($module, channel, /)\n--\n\nRun the node:worker_threads worker of the given channel in this interpreter: its\nfile as the main program, event loop included. Its exit code and unhandled error go\nto the parent; only an unknown channel raises.",
+    ),
+    MethodDef::method("interrupt", NativeFn::OneArg(interrupt)).with_doc(
+        "interrupt($module, id, /)\n--\n\nRaise KeyboardInterrupt in the thread running the outermost active\n_interpreters.exec/call in interpreter id. Return True if a running thread\nwas signalled, False if the interpreter is idle.",
+    ),
+    MethodDef::method("private_os_state", NativeFn::Keywords(private_os_state)).with_doc(
+        "private_os_state($module, /, *, cwd=None, environ=None)\n--\n\nInstall (or reset) this subinterpreter's private working directory and\nenvironment without changing the process cwd or libc environ.\nRaises RuntimeError in the main interpreter.",
     ),
 ];
 

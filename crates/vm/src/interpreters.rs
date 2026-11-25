@@ -16,16 +16,17 @@
 //! undoes all of it. One entry per interpreter at a time.
 
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use abi::Value;
+use abi::{Thread, Value};
 use objects::{Exc, PyResult, Rt};
 
 use crate::gil;
 use crate::program::{self, Invocation};
 use crate::registry::StateKey;
 use crate::state::{Interpreter, VmThread};
-use crate::threads::{ThreadKind, ThreadState};
+use crate::threads::{StopKind, StopSignal, ThreadKind, ThreadState};
 
 /// `_interpreters.WHENCE_UNKNOWN`.
 pub const WHENCE_UNKNOWN: i64 = 0;
@@ -218,6 +219,29 @@ pub fn checks_extensions(vm: &VmThread) -> bool {
 /// The interpreter id of a subinterpreter's `VmThread` (unbound in a main interpreter).
 static ID: StateKey = StateKey::new("interpreters.id");
 
+/// Live poll and wait-word addresses of an attached [`ActiveEntry`].
+///
+/// Published under [`REGISTRY`] only after the `ThreadState` is allocated and cleared under
+/// [`REGISTRY`] before [`crate::threads::finish`] frees it, so reading them under [`REGISTRY`]
+/// is sound.
+#[derive(Clone, Copy)]
+struct LiveTarget {
+    /// Exposed address of the entering thread's `Thread::poll` (`AtomicU32`).
+    poll: usize,
+    /// Exposed address of the entering thread's `ThreadState::wake` (`WaitWord`).
+    wake: usize,
+}
+
+/// One active [`enter`] call into a subinterpreter, oldest first.
+struct ActiveEntry {
+    /// Unique token identifying this entry so teardown removes only itself.
+    token: u64,
+    /// Shared interrupt flag and lazy wake pipe (`StopKind::KeyboardInterrupt`).
+    stop: Arc<StopSignal>,
+    /// Present while the thread is attached to the target interpreter.
+    live: Option<LiveTarget>,
+}
+
 /// A subinterpreter owned by the registry.
 struct Entry {
     /// Its id.
@@ -232,6 +256,8 @@ struct Entry {
     config: Config,
     /// Some thread runs it now ([`enter`]).
     running: bool,
+    /// Active [`enter`] calls targeting this interpreter, earliest first.
+    active: Vec<ActiveEntry>,
     /// `incref`/`decref` count.
     refs: i64,
     /// The last `decref` destroys it (`create(reqrefs=True)`, `incref(implieslink=True)`).
@@ -246,6 +272,8 @@ struct Entry {
 struct Registry {
     /// The id the next subinterpreter gets.
     next_id: i64,
+    /// Monotonic token for [`ActiveEntry`] registration.
+    next_entry_token: u64,
     /// Subinterpreters, oldest first.
     entries: Vec<Entry>,
     /// Start-up records of main interpreters, by interpreter address.
@@ -255,6 +283,7 @@ struct Registry {
 /// The registry; held only for short bookkeeping, never while Python runs.
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     next_id: 1,
+    next_entry_token: 1,
     entries: Vec::new(),
     startups: Vec::new(),
 });
@@ -292,6 +321,15 @@ pub enum EnterError {
     Current,
     /// The calling OS thread could not get a thread state in it (the message says why).
     Thread(String),
+}
+
+/// Why [`interrupt`] could not target an interpreter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptError {
+    /// No interpreter of the caller's family has the id.
+    NotFound,
+    /// The id names the caller's own interpreter.
+    Current,
 }
 
 /// Registers what the embedder runs on interpreters created at run time ([`create`]); the
@@ -573,12 +611,27 @@ where
         whence,
         config,
         running: false,
+        active: Vec::new(),
         refs: 0,
         requires_ref,
         startup,
         gil: made_gil,
     });
     Ok(id)
+}
+
+/// Keeps an attached [`ActiveEntry`] registered only while its `ThreadState` is live.
+struct ActiveGuard<'a> {
+    id: i64,
+    token: u64,
+    vm: &'a mut VmThread,
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        detach_entry(self.id, self.token);
+        self.vm.clear_stop_request(StopKind::KeyboardInterrupt);
+    }
 }
 
 /// Runs `body` in interpreter `id` of `caller`'s family on the calling OS thread
@@ -600,14 +653,73 @@ where
     R: Send,
     F: FnOnce(&mut VmThread) -> R + Send,
 {
-    let target = claim(caller, id)?;
+    let (target, token, stop) = claim_enter(caller, id)?;
     let budget = caller.rt.native_stack_budget();
     let result = caller.allow_threads(move || {
         // SAFETY: the registry owns the target and does not free it while it is claimed.
-        unsafe { attached(target, budget, |vm, _| body(vm), Attach::Fresh) }
+        unsafe {
+            attached(
+                target,
+                budget,
+                |vm, state| {
+                    vm.set_stop_request(StopKind::KeyboardInterrupt, Some(Arc::clone(&stop)));
+                    let live = LiveTarget {
+                        poll: core::ptr::from_ref(vm.rt.th.poll_word()).expose_provenance(),
+                        wake: core::ptr::from_ref(&(*state.as_ptr()).wake).expose_provenance(),
+                    };
+                    attach_entry(id, token, live);
+                    if stop.is_pending() {
+                        vm.rt.th.request_poll(Thread::POLL_ASYNC_EXC);
+                    }
+                    let guard = ActiveGuard { id, token, vm };
+                    body(guard.vm)
+                },
+                Attach::Fresh,
+            )
+        }
     });
-    unclaim(id);
+    unclaim_enter(id, token);
     result
+}
+
+/// Raises `KeyboardInterrupt` in the thread running the outermost active [`enter`] call in
+/// interpreter `id` (ADR 0206); returns `Ok(true)` if a running thread was signalled, or
+/// `Ok(false)` if the interpreter is idle (leaving nothing pending for a later entry).
+///
+/// # Errors
+/// [`InterruptError::Current`] when `id` is the caller's own interpreter;
+/// [`InterruptError::NotFound`] when no interpreter of the caller's family has `id`.
+pub fn interrupt(caller: &VmThread, id: i64) -> Result<bool, InterruptError> {
+    if id == id_of(caller) {
+        return Err(InterruptError::Current);
+    }
+    if id == 0 {
+        // The main interpreter is not entered through `_interpreters.exec`/`call`; its
+        // interruption remains SIGINT.
+        return Ok(false);
+    }
+    let registry = registry();
+    let root = root_of(&registry, caller);
+    let entry = registry
+        .entries
+        .iter()
+        .find(|entry| entry.id == id && entry.root == root)
+        .ok_or(InterruptError::NotFound)?;
+    let Some(active) = entry.active.first() else {
+        return Ok(false);
+    };
+    active.stop.trigger();
+    if let Some(live) = active.live {
+        // SAFETY: `live` is published after `ThreadState` allocation and removed under
+        // `REGISTRY` before `threads::finish` frees it; we hold `REGISTRY` here.
+        unsafe {
+            let poll = &*core::ptr::with_exposed_provenance::<AtomicU32>(live.poll);
+            poll.fetch_or(Thread::POLL_ASYNC_EXC, Ordering::Release);
+            let wake = &*core::ptr::with_exposed_provenance::<gil::WaitWord>(live.wake);
+            gil::wake_signal(wake);
+        }
+    }
+    Ok(true)
 }
 
 /// Runs `body` in the main interpreter of `caller`'s family on the calling OS thread, as
@@ -659,6 +771,57 @@ fn claim(caller: &VmThread, id: i64) -> Result<usize, EnterError> {
     }
     entry.running = true;
     Ok(entry.vm)
+}
+
+/// Claims interpreter `id` for [`enter`] and registers an active entry for [`interrupt`].
+fn claim_enter(caller: &VmThread, id: i64) -> Result<(usize, u64, Arc<StopSignal>), EnterError> {
+    if id == 0 {
+        return Err(EnterError::Running);
+    }
+    let mut registry = registry();
+    let root = root_of(&registry, caller);
+    let token = registry.next_entry_token;
+    registry.next_entry_token += 1;
+    let entry = registry
+        .entries
+        .iter_mut()
+        .find(|entry| entry.id == id && entry.root == root)
+        .ok_or(EnterError::NotFound)?;
+    if entry.running {
+        return Err(EnterError::Running);
+    }
+    entry.running = true;
+    let stop = Arc::new(StopSignal::new(StopKind::KeyboardInterrupt));
+    entry.active.push(ActiveEntry {
+        token,
+        stop: Arc::clone(&stop),
+        live: None,
+    });
+    Ok((entry.vm, token, stop))
+}
+
+/// Publishes the live poll and wake-word addresses of an active [`enter`] once attached.
+fn attach_entry(id: i64, token: u64, live: LiveTarget) {
+    if let Some(entry) = registry().entries.iter_mut().find(|entry| entry.id == id)
+        && let Some(active) = entry.active.iter_mut().find(|active| active.token == token)
+    {
+        active.live = Some(live);
+    }
+}
+
+/// Removes an active [`enter`] before its `ThreadState` is freed.
+fn detach_entry(id: i64, token: u64) {
+    if let Some(entry) = registry().entries.iter_mut().find(|entry| entry.id == id) {
+        entry.active.retain(|active| active.token != token);
+    }
+}
+
+/// Clears the running mark [`claim_enter`] set (and removes any unattached entry on failure).
+fn unclaim_enter(id: i64, token: u64) {
+    if let Some(entry) = registry().entries.iter_mut().find(|entry| entry.id == id) {
+        entry.active.retain(|active| active.token != token);
+        entry.running = false;
+    }
 }
 
 /// Clears the running mark [`claim`] set.

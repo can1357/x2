@@ -36,7 +36,8 @@ pub(super) fn open_path(
     mode: libc::mode_t,
     directory: i32,
 ) -> PyResult<i32> {
-    let name: &CStr = &value.c;
+    let resolved = resolve_at(rt, &value.c, directory);
+    let name: &CStr = resolved.as_ref();
     let opened = release::syscall(rt, || {
         // SAFETY: the pathname is terminated, and mode is promoted for the C variadic ABI.
         release::check(unsafe {
@@ -78,12 +79,34 @@ pub fn read(rt: &mut Rt, descriptor: i32, output: &mut [u8]) -> PyResult<Result<
     read_uninit(rt, descriptor, output)
 }
 
+/// On an interruptible thread with a blocking descriptor, waits in `poll([fd, wake_fd])`
+/// before calling `read`/`write` so `_x2.interrupt` wakes blocking pipe/stream I/O.
+#[cfg(all(unix, not(target_os = "emscripten")))]
+fn wait_descriptor_if_interruptible(rt: &mut Rt, descriptor: i32, events: i16) -> PyResult<()> {
+    if descriptor < 0 {
+        return Ok(());
+    }
+    let Some(signal) = release::interrupt_signal(rt) else {
+        return Ok(());
+    };
+    // SAFETY: scalar fcntl query on descriptor.
+    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+    if flags >= 0 && flags & libc::O_NONBLOCK == 0 {
+        let _ = release::poll_fd_interruptible(rt, descriptor, events, None, &signal)?;
+    }
+    Ok(())
+}
+
 /// [`read`] into spare capacity; only the returned prefix becomes initialized.
 pub fn read_uninit(
     rt: &mut Rt,
     descriptor: i32,
     output: &mut [MaybeUninit<u8>],
 ) -> PyResult<Result<usize, i32>> {
+    #[cfg(all(unix, not(target_os = "emscripten")))]
+    if !output.is_empty() {
+        wait_descriptor_if_interruptible(rt, descriptor, libc::POLLIN)?;
+    }
     release::syscall(rt, || {
         // SAFETY: the exclusive span is writable for exactly its length; read does not
         // inspect uninitialized output and returns the size of its initialized prefix.
@@ -97,6 +120,10 @@ pub fn read_uninit(
 /// `_Py_write`); `Ok(Err(errno))` reports the failure. `data` is Rust-owned, an immutable
 /// payload or pinned ([`release::HeldBytes`]).
 pub fn write(rt: &mut Rt, descriptor: i32, data: &[u8]) -> PyResult<Result<usize, i32>> {
+    #[cfg(all(unix, not(target_os = "emscripten")))]
+    if !data.is_empty() {
+        wait_descriptor_if_interruptible(rt, descriptor, libc::POLLOUT)?;
+    }
     release::syscall(rt, || {
         // SAFETY: the input remains readable for its advertised length throughout write.
         release::check_size(unsafe { libc::write(descriptor, data.as_ptr().cast(), data.len()) })

@@ -27,7 +27,7 @@
 mod data;
 
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -45,6 +45,7 @@ use super::event_loop::Waker;
 use super::{JS_ERROR_TYPE, add_natives, arg, host, int_value, library, reactor, rust_text, throw, type_error, type_rt, vm_of};
 use crate::VmThread;
 use crate::registry::{StateKey, TypeKey};
+use crate::threads::{StopKind, StopSignal};
 
 /// A message the receiver delivers as a `message` event.
 const MESSAGE: i64 = 0;
@@ -228,7 +229,7 @@ struct Channel {
     /// The worker's exit code, set by [`run_worker`] (1 until then: it never ran).
     exit_code: AtomicI32,
     /// `terminate` was called.
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     /// The poll word of the thread running the worker (null when none runs it), and the
     /// waker of its libuv loop once its host has one.
     poll: Mutex<(usize, Option<Arc<Waker>>)>,
@@ -421,7 +422,7 @@ fn open(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         argv,
         thread_id: NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed) as i64,
         exit_code: AtomicI32::new(1),
-        stop: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(StopSignal::new(StopKind::SystemExit)),
         poll: Mutex::new((0, None)),
         worker: Mutex::new(None),
     });
@@ -612,7 +613,7 @@ fn receive(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn terminate(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let id = id_arg(rt, arg(args, 0))?;
     if let Some(channel) = lookup(id) {
-        channel.stop.store(true, Ordering::Release);
+        channel.stop.trigger();
         channel.interrupt();
     }
     Ok(Value::UNDEFINED)
@@ -721,10 +722,10 @@ pub fn run_worker(vm: &mut VmThread, id: u64) -> PyResult<()> {
         return Err(vm.rt.raise(Exc::RuntimeError, format_args!("no worker channel {id}")));
     };
     vm.set_state(&WORKER_CHANNEL, int_value(id as i64));
-    vm.set_stop_request(Some(Arc::clone(&channel.stop)));
+    vm.set_stop_request(StopKind::SystemExit, Some(Arc::clone(&channel.stop)));
     channel.poll.lock().unwrap_or_else(PoisonError::into_inner).0 =
         core::ptr::from_ref(vm.rt.th.poll_word()).expose_provenance();
-    if channel.stop.load(Ordering::Acquire) {
+    if channel.stop.is_pending() {
         vm.rt.th.request_poll(Thread::POLL_ASYNC_EXC);
     }
     let path = channel.path.clone();
@@ -755,8 +756,7 @@ pub fn run_worker(vm: &mut VmThread, id: u64) -> PyResult<()> {
         }
     };
     *channel.poll.lock().unwrap_or_else(PoisonError::into_inner) = (0, None);
-    vm.set_stop_request(None);
-    vm.rt.th.clear_poll(Thread::POLL_ASYNC_EXC);
+    vm.clear_stop_request(StopKind::SystemExit);
     channel.exit_code.store(code, Ordering::Release);
     Ok(())
 }

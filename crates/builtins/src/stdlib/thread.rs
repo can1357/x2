@@ -272,7 +272,9 @@ fn pass_on(rt: &mut Rt, this: Value) {
 pub(crate) fn after_wait(rt: &mut Rt) -> PyResult<()> {
     // SAFETY: native entry points receive the executing thread's linked runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    if vm.is_main_thread() && vm.rt.thread().pending_poll() & abi::Thread::POLL_SIGNAL != 0 {
+    if (vm.is_main_thread() && vm.rt.thread().pending_poll() & abi::Thread::POLL_SIGNAL != 0)
+        || vm.has_pending_stop()
+    {
         vm.service_poll()?;
     }
     Ok(())

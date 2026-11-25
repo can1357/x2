@@ -61,8 +61,31 @@ use crate::program::ProfileOptions;
 use crate::quicken::CacheStats;
 use crate::registry::{StateKey, TypeKey};
 use crate::stack::STACK_BYTES;
-use crate::threads::{ParkingLot, ThreadKind, ThreadReaders, ThreadState, Threads, VmLocal};
+use crate::threads::{
+    ParkingLot, StopKind, StopSignal, ThreadKind, ThreadReaders, ThreadState, Threads, VmLocal,
+};
 use crate::{cell, function, generator, import, module, traceback};
+
+/// Per-interpreter private working directory (`bytes` object holding absolute path bytes),
+/// installed by `_x2.private_os_state` (ADR 0207).
+static PRIVATE_CWD: StateKey = StateKey::new("os.private_cwd");
+
+/// Per-interpreter private environment (`dict` mapping `bytes -> bytes`), installed by
+/// `_x2.private_os_state` (ADR 0207).
+static PRIVATE_ENV: StateKey = StateKey::new("os.private_env");
+
+/// Converts raw POSIX path bytes into a [`std::path::PathBuf`].
+fn bytes_to_path_buf(raw: &[u8]) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+    }
+    #[cfg(not(unix))]
+    {
+        std::path::PathBuf::from(String::from_utf8_lossy(raw).into_owned())
+    }
+}
 
 /// Which driver runs bytecode (D1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1101,6 +1124,7 @@ impl VmThread {
         core::mem::forget(replace(&mut self.shared.get_mut().gil, Arc::new(lock)));
         self.shared.get_mut().parking = ParkingLot::default();
         self.shared.get_mut().module_locks = import::ModuleLocks::default();
+        self.local.stop = [const { None }; 2];
         self.rt.th.clear_poll(Thread::POLL_GIL);
         gil::set_current_thread_state(current);
         gil::set_holds_gil(true);
@@ -1416,6 +1440,7 @@ impl VmThread {
             self.shared.get_mut().parking.enqueue(key, state);
         }
         let main = self.is_main_thread();
+        let stops = self.local.stop.clone();
         #[expect(
             clippy::deref_addrof,
             reason = "the raw pointer unties the reference from the `self` borrow below"
@@ -1425,13 +1450,19 @@ impl VmThread {
         let poll: &AtomicU32 = unsafe { &*(&raw const self.rt.th.poll) };
         let waited = self.allow_threads(|| {
             loop {
-                // Read before the signal checks and waited on: a signal raised after the
-                // checks changes the word ([`gil::wake_main`]), so the wait returns at once.
+                // Read before the signal/stop checks and waited on: a wake raised after the
+                // checks changes the word ([`gil::wake_signal`]), so the wait returns at once.
                 let seen = word.get();
                 if seen & gil::UNPARKED != 0 {
                     return Wait::Woken;
                 }
                 if main && poll.load(Ordering::Relaxed) & Thread::POLL_SIGNAL != 0 {
+                    return Wait::Interrupted;
+                }
+                if stops
+                    .iter()
+                    .any(|slot| slot.as_ref().is_some_and(|stop| stop.is_pending()))
+                {
                     return Wait::Interrupted;
                 }
                 match word.wait(seen, deadline) {
@@ -1886,12 +1917,81 @@ impl VmThread {
         }
     }
 
-    /// Installs (or with `None` removes) this thread's stop request: once another OS thread
-    /// sets `flag` and raises `POLL_ASYNC_EXC` on this thread's poll word, the next poll
-    /// raises `SystemExit(1)` here (`Worker.terminate`, ADR 0194). Blocking waits that
-    /// service polls (`Atomics.wait`, the JS host's parked loop) end there too.
-    pub fn set_stop_request(&mut self, flag: Option<std::sync::Arc<core::sync::atomic::AtomicBool>>) {
-        self.local.stop = flag;
+    /// Installs (or with `None` removes) this thread's stop request for `kind`: once another
+    /// OS thread triggers it and raises `POLL_ASYNC_EXC` on this thread's poll word, the next
+    /// poll raises `SystemExit(1)` (`Worker.terminate`, ADR 0194) or `KeyboardInterrupt`
+    /// (`_x2.interrupt`, ADR 0206). Blocking waits in x2 natives end there too.
+    pub fn set_stop_request(&mut self, kind: StopKind, signal: Option<Arc<StopSignal>>) {
+        self.local.stop[kind as usize] = signal;
+    }
+
+    /// Removes this thread's stop request for `kind` and clears `POLL_ASYNC_EXC` if no other
+    /// asynchronous exception or stop request remains pending.
+    pub fn clear_stop_request(&mut self, kind: StopKind) {
+        self.local.stop[kind as usize] = None;
+        if self.local.async_exc.is_none() && !self.has_pending_stop() {
+            self.rt.th.clear_poll(Thread::POLL_ASYNC_EXC);
+        }
+    }
+
+    /// Whether any stop request installed on this thread is currently triggered.
+    pub fn has_pending_stop(&self) -> bool {
+        self.local
+            .stop
+            .iter()
+            .any(|slot| slot.as_ref().is_some_and(|stop| stop.is_pending()))
+    }
+
+    /// The active interruptible stop signal for this thread, if any (used by blocking POSIX
+    /// natives to watch the lazy wake-up pipe).
+    pub fn interrupt_signal(&self) -> Option<Arc<StopSignal>> {
+        self.local.stop[StopKind::KeyboardInterrupt as usize]
+            .clone()
+            .or_else(|| self.local.stop[StopKind::SystemExit as usize].clone())
+    }
+
+    /// This interpreter's private working directory (`bytes` object), or `None` when it uses
+    /// the process cwd (ADR 0207).
+    pub fn private_cwd(&self) -> Option<Gc<objects::bytes::Bytes>> {
+        Gc::<objects::bytes::Bytes>::downcast(self.state(&PRIVATE_CWD))
+    }
+
+    /// Installs this interpreter's private working directory (`bytes` object, absolute path).
+    pub fn set_private_cwd(&mut self, value: Value) {
+        self.set_state(&PRIVATE_CWD, value);
+    }
+
+    /// This interpreter's private environment (`dict` of `bytes -> bytes`), or `None` when it
+    /// uses the process environment (ADR 0207).
+    pub fn private_env(&self) -> Option<Gc<Dict>> {
+        Gc::<Dict>::exact(self.state(&PRIVATE_ENV))
+    }
+
+    /// Installs this interpreter's private environment (`dict` of `bytes -> bytes`).
+    pub fn set_private_env(&mut self, value: Value) {
+        self.set_state(&PRIVATE_ENV, value);
+    }
+
+    /// This interpreter's current working directory: its private cwd if set (ADR 0207), else
+    /// `std::env::current_dir()`.
+    pub fn current_dir(&self) -> io::Result<std::path::PathBuf> {
+        let Some(cwd) = self.private_cwd() else {
+            return std::env::current_dir();
+        };
+        Ok(bytes_to_path_buf(objects::bytes::as_bytes(&cwd)))
+    }
+
+    /// Resolves a relative, non-empty filesystem path against this interpreter's private cwd
+    /// when one is set (ADR 0207); absolute paths, empty paths, and interpreters without a
+    /// private cwd are returned unchanged.
+    pub fn resolve_os_path(&self, path: &std::path::Path) -> std::path::PathBuf {
+        if path.is_absolute() || path.as_os_str().is_empty() {
+            return path.to_path_buf();
+        }
+        let Some(cwd) = self.private_cwd() else {
+            return path.to_path_buf();
+        };
+        bytes_to_path_buf(objects::bytes::as_bytes(&cwd)).join(path)
     }
 
     /// Delivers `exception` (an instance) to be raised at this thread's next poll.
@@ -2737,6 +2837,7 @@ impl VmThread {
         self.rt.th.clear_poll(
             bits & !(Thread::POLL_WEAKREF
                 | Thread::POLL_COLLECTED
+                | Thread::POLL_ASYNC_EXC
                 | Thread::POLL_REMOTE
                 | Thread::POLL_PENDING_CALL
                 | Thread::POLL_INTROSPECT),
@@ -2848,22 +2949,35 @@ impl VmThread {
             }
         }
         if bits & Thread::POLL_ASYNC_EXC != 0 {
+            self.rt.th.clear_poll(Thread::POLL_ASYNC_EXC);
             let exception = replace(&mut self.local.async_exc, Value::NONE);
             if let Some(class) = Gc::<Type>::downcast(exception) {
+                if self.has_pending_stop() {
+                    self.rt.th.request_poll(Thread::POLL_ASYNC_EXC);
+                }
                 // Posted by `post_async_exception`: instantiated here, without arguments.
                 return Err(self.rt.raise_class(class, objects::ErrArg::Empty));
             }
             if !exception.is_none() {
+                if self.has_pending_stop() {
+                    self.rt.th.request_poll(Thread::POLL_ASYNC_EXC);
+                }
                 return Err(self.rt.raise_value(exception));
             }
-            if self
-                .local
-                .stop
+            if self.local.stop[StopKind::SystemExit as usize]
                 .as_ref()
-                .is_some_and(|stop| stop.load(core::sync::atomic::Ordering::Acquire))
+                .is_some_and(|stop| stop.take())
             {
                 let code = Value::int(1).expect("small int");
                 return Err(self.rt.raise(Exc::SystemExit, objects::ErrArg::Value(code)));
+            }
+            if self.local.stop[StopKind::KeyboardInterrupt as usize]
+                .as_ref()
+                .is_some_and(|stop| stop.take())
+            {
+                return Err(self
+                    .rt
+                    .raise(Exc::KeyboardInterrupt, objects::ErrArg::Empty));
             }
         }
         if bits & Thread::POLL_INTROSPECT != 0

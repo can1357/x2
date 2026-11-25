@@ -222,27 +222,60 @@ fn poll(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult<Valu
     let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; maximum as usize];
     let deadline = timeout.and_then(deadline_after);
     let mut wait = timeout.map_or(-1, milliseconds);
-    let count = loop {
-        // Read afresh: another thread may close the object while this one waits.
-        let descriptor = native::get::<Epoll>(&this).map_or(-1, |epoll| epoll.fd.get());
-        let result = release::released(rt, || {
-            // SAFETY: events is writable for `maximum` records.
-            release::check(unsafe {
-                libc::epoll_wait(descriptor, events.as_mut_ptr(), maximum, wait)
-            })
-        });
-        let code = match result {
-            Ok(count) => break count as usize,
-            Err(code) => code,
-        };
-        if code != libc::EINTR {
-            return Err(os_error(rt, code));
+    let signal = if wait == 0 {
+        None
+    } else {
+        release::interrupt_signal(rt)
+    };
+    let count = if let Some(signal) = signal {
+        loop {
+            let descriptor = native::get::<Epoll>(&this).map_or(-1, |epoll| epoll.fd.get());
+            match release::poll_fd_interruptible(rt, descriptor, libc::POLLIN, deadline, &signal)? {
+                Ok(false) => break 0,
+                Err(code) => return Err(os_error(rt, code)),
+                Ok(true) => {}
+            }
+            let descriptor = native::get::<Epoll>(&this).map_or(-1, |epoll| epoll.fd.get());
+            let result = release::released(rt, || {
+                // SAFETY: events is writable for `maximum` records.
+                release::check(unsafe {
+                    libc::epoll_wait(descriptor, events.as_mut_ptr(), maximum, 0)
+                })
+            });
+            match result {
+                Ok(count) if count > 0 => break count as usize,
+                Ok(_) => {
+                    if deadline.is_some_and(|deadline| remaining(deadline).is_none()) {
+                        break 0;
+                    }
+                }
+                Err(libc::EINTR) => check_signals(rt)?,
+                Err(code) => return Err(os_error(rt, code)),
+            }
         }
-        check_signals(rt)?;
-        if let Some(deadline) = deadline {
-            match remaining(deadline) {
-                Some(left) => wait = milliseconds(left),
-                None => break 0,
+    } else {
+        loop {
+            // Read afresh: another thread may close the object while this one waits.
+            let descriptor = native::get::<Epoll>(&this).map_or(-1, |epoll| epoll.fd.get());
+            let result = release::released(rt, || {
+                // SAFETY: events is writable for `maximum` records.
+                release::check(unsafe {
+                    libc::epoll_wait(descriptor, events.as_mut_ptr(), maximum, wait)
+                })
+            });
+            let code = match result {
+                Ok(count) => break count as usize,
+                Err(code) => code,
+            };
+            if code != libc::EINTR {
+                return Err(os_error(rt, code));
+            }
+            check_signals(rt)?;
+            if let Some(deadline) = deadline {
+                match remaining(deadline) {
+                    Some(left) => wait = milliseconds(left),
+                    None => break 0,
+                }
             }
         }
     };

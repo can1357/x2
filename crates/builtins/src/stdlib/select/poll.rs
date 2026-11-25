@@ -179,60 +179,119 @@ fn poll(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if poll.running.get() {
         return Err(rt.raise(Exc::RuntimeError, "concurrent poll() invocation"));
     }
+    let deadline = timeout.and_then(deadline_after);
+    let mut wait = timeout.map_or(-1, milliseconds);
+    let signal = if wait == 0 {
+        None
+    } else {
+        let signal = release::interrupt_signal(rt);
+        if signal.is_some() {
+            check_signals(rt)?;
+        }
+        signal
+    };
+    let wake_fd = signal.as_deref().and_then(|signal| signal.wake_fd());
+    let slice_fallback = signal.is_some() && wake_fd.is_none();
     let mut inline = [libc::pollfd {
         fd: 0,
         events: 0,
         revents: 0,
-    }; 8];
+    }; 9];
     let mut heap;
-    let entries = {
+    let (entries, user_len) = {
         let registrations = poll.registrations.borrow();
+        let user_len = registrations.len();
+        let total = user_len + usize::from(wake_fd.is_some());
         let to_entry = |&(fd, events)| libc::pollfd {
             fd,
             events,
             revents: 0,
         };
-        if registrations.len() <= inline.len() {
-            let entries = &mut inline[..registrations.len()];
-            for (entry, registration) in entries.iter_mut().zip(registrations.iter()) {
+        let entries = if total <= inline.len() {
+            let entries = &mut inline[..total];
+            for (entry, registration) in entries[..user_len].iter_mut().zip(registrations.iter()) {
                 *entry = to_entry(registration);
             }
             entries
         } else {
-            heap = registrations.iter().map(to_entry).collect::<Vec<_>>();
+            heap = Vec::with_capacity(total);
+            heap.extend(registrations.iter().map(to_entry));
+            if wake_fd.is_some() {
+                heap.push(libc::pollfd {
+                    fd: 0,
+                    events: 0,
+                    revents: 0,
+                });
+            }
             heap.as_mut_slice()
+        };
+        if let Some(fd) = wake_fd {
+            entries[user_len] = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
         }
+        (entries, user_len)
     };
-    let deadline = timeout.and_then(deadline_after);
-    let mut wait = timeout.map_or(-1, milliseconds);
     poll.running.set(true);
     let outcome = loop {
+        let step = if slice_fallback {
+            if wait < 0 {
+                release::FALLBACK_SLICE_MS
+            } else {
+                wait.min(release::FALLBACK_SLICE_MS)
+            }
+        } else {
+            wait
+        };
         let mut syscall = || {
             // SAFETY: entries is a writable array of entries.len() pollfd records.
             release::check(unsafe {
-                libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, wait)
+                libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, step)
             })
         };
-        let result = if wait == 0 {
+        let result = if step == 0 {
             syscall()
         } else {
             release::released(rt, syscall)
         };
-        let Err(code) = result else {
-            break Ok(());
-        };
-        if code != libc::EINTR {
-            break Err(code);
-        }
-        if let Err(error) = check_signals(rt) {
-            poll.running.set(false);
-            return Err(error);
+        match result {
+            Ok(count) => {
+                if wake_fd.is_some() && entries[user_len].revents != 0 {
+                    if let Err(error) = check_signals(rt) {
+                        poll.running.set(false);
+                        return Err(error);
+                    }
+                    if let Some(signal) = signal.as_deref() {
+                        signal.drain_if_idle();
+                    }
+                    entries[user_len].revents = 0;
+                    if count > 1 {
+                        break Ok(());
+                    }
+                } else if count == 0 && slice_fallback {
+                    if let Err(error) = check_signals(rt) {
+                        poll.running.set(false);
+                        return Err(error);
+                    }
+                } else {
+                    break Ok(());
+                }
+            }
+            Err(libc::EINTR) => {
+                if let Err(error) = check_signals(rt) {
+                    poll.running.set(false);
+                    return Err(error);
+                }
+            }
+            Err(code) => break Err(code),
         }
         if let Some(deadline) = deadline {
             if let Some(left) = remaining(deadline) {
                 wait = milliseconds(left);
             } else {
-                for entry in entries.iter_mut() {
+                for entry in &mut entries[..user_len] {
                     entry.revents = 0;
                 }
                 break Ok(());
@@ -245,7 +304,10 @@ fn poll(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     }
     let result = list::from_slice(rt, &[])?;
     let items = Gc::<list::List>::exact(result).expect("list");
-    for entry in entries.iter().filter(|entry| entry.revents != 0) {
+    for entry in entries[..user_len]
+        .iter()
+        .filter(|entry| entry.revents != 0)
+    {
         let pair = tuple::from_slice(
             rt,
             &[

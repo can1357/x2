@@ -319,14 +319,15 @@ fn launch(rt: &mut Rt, args: &[Value], names: Value, node: bool) -> PyResult<Val
         arguments(rt, args[0])?
     };
     let environment = if args[5].is_none() {
-        None
+        crate::stdlib::posix::private_env_cstrings(rt)
     } else {
         Some(strings(rt, args[5])?)
     };
     let cwd = if args[4].is_none() {
-        None
+        crate::stdlib::posix::private_cwd_cstring(rt)
     } else {
-        Some(fs_path(rt, args[4])?)
+        let raw = fs_path(rt, args[4])?;
+        Some(crate::stdlib::posix::resolve_path_cstring(rt, raw))
     };
     let groups = if args[18].is_none() {
         None
@@ -561,10 +562,15 @@ impl Child<'_> {
                     return Ok(None);
                 }
             }
-            if !self.cwd.is_null()
-                && libc::posix_spawn_file_actions_addchdir_np(actions, self.cwd) != 0
-            {
-                return Ok(None);
+            if !self.cwd.is_null() {
+                // Relative executables must resolve after `chdir(self.cwd)`; fall back to
+                // `fork` + `chdir` + `exec` when any candidate is relative.
+                if self.executables.iter().any(|&name| *name != b'/' as c_char) {
+                    return Ok(None);
+                }
+                if libc::posix_spawn_file_actions_addchdir_np(actions, self.cwd) != 0 {
+                    return Ok(None);
+                }
             }
             if self.call_setsid {
                 flags |= 0x0400; // POSIX_SPAWN_SETSID (macOS 10.15+).

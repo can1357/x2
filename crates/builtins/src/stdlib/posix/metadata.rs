@@ -214,20 +214,26 @@ fn chown(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
         PathOrFd::Descriptor(_, value) => *value,
     };
     audit_chown(rt, target, uid, gid, directory)?;
-    // SAFETY: the path is NUL-terminated; the other arguments are scalars.
-    let result = unsafe {
-        match &source {
-            PathOrFd::Descriptor(descriptor, _) => libc::fchown(*descriptor, uid, gid),
-            PathOrFd::Path(path) if !follow && directory == libc::AT_FDCWD => {
-                libc::lchown(path.c.as_ptr(), uid, gid)
+    let result = match &source {
+        // SAFETY: scalar arguments.
+        PathOrFd::Descriptor(descriptor, _) => unsafe { libc::fchown(*descriptor, uid, gid) },
+        PathOrFd::Path(path) if !follow && directory == libc::AT_FDCWD => {
+            let resolved = resolve_at(rt, &path.c, directory);
+            // SAFETY: the path is NUL-terminated.
+            unsafe { libc::lchown(resolved.as_ptr(), uid, gid) }
+        }
+        PathOrFd::Path(path) => {
+            let resolved = resolve_at(rt, &path.c, directory);
+            // SAFETY: the path is NUL-terminated; the other arguments are scalars.
+            unsafe {
+                libc::fchownat(
+                    directory,
+                    resolved.as_ptr(),
+                    uid,
+                    gid,
+                    if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW },
+                )
             }
-            PathOrFd::Path(path) => libc::fchownat(
-                directory,
-                path.c.as_ptr(),
-                uid,
-                gid,
-                if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW },
-            ),
         }
     };
     status(rt, result, target, Value::NONE)
@@ -250,8 +256,9 @@ fn lchown(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     let uid = id_converter(rt, uid, "uid")?;
     let gid = id_converter(rt, gid, "gid")?;
     audit_chown(rt, value.value, uid, gid, libc::AT_FDCWD)?;
+    let resolved = resolve_at(rt, &value.c, libc::AT_FDCWD);
     // SAFETY: the path is NUL-terminated.
-    let result = unsafe { libc::lchown(value.c.as_ptr(), uid, gid) };
+    let result = unsafe { libc::lchown(resolved.as_ptr(), uid, gid) };
     status(rt, result, value.value, Value::NONE)
 }
 
@@ -286,12 +293,13 @@ fn chflags(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Valu
     let follow = number::truthy(rt, default(follow, Value::TRUE))?;
     let audit_flags = int::from_i64(rt, i64::from(flags))?;
     audit(rt, "os.chflags", &[value.value, audit_flags])?;
+    let resolved = resolve_at(rt, &value.c, libc::AT_FDCWD);
     // SAFETY: the path is NUL-terminated.
     let result = unsafe {
         if follow {
-            libc::chflags(value.c.as_ptr(), flags)
+            libc::chflags(resolved.as_ptr(), flags)
         } else {
-            libc::lchflags(value.c.as_ptr(), flags)
+            libc::lchflags(resolved.as_ptr(), flags)
         }
     };
     status(rt, result, value.value, Value::NONE)
@@ -304,16 +312,18 @@ fn lchflags(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
     let flags = flags_arg(rt, flags, "lchflags")?;
     let audit_flags = int::from_i64(rt, i64::from(flags))?;
     audit(rt, "os.chflags", &[value.value, audit_flags])?;
+    let resolved = resolve_at(rt, &value.c, libc::AT_FDCWD);
     // SAFETY: the path is NUL-terminated.
-    let result = unsafe { libc::lchflags(value.c.as_ptr(), flags) };
+    let result = unsafe { libc::lchflags(resolved.as_ptr(), flags) };
     status(rt, result, value.value, Value::NONE)
 }
 
 fn chroot(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [value] = bind(rt, "chroot", args, names, ["path"], 1, 1)?;
     let value = path(rt, value, "chroot", PathKind::Plain)?;
+    let resolved = resolve_at(rt, &value.c, libc::AT_FDCWD);
     // SAFETY: the path is NUL-terminated.
-    let result = unsafe { libc::chroot(value.c.as_ptr()) };
+    let result = unsafe { libc::chroot(resolved.as_ptr()) };
     status(rt, result, value.value, Value::NONE)
 }
 
@@ -323,7 +333,8 @@ fn mkfifo(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     let value = path(rt, value, "mkfifo", PathKind::Plain)?;
     let mode = fd(rt, default(mode, small(0o666)))?;
     let directory = dir_fd(rt, directory)?;
-    let name: &CStr = &value.c;
+    let resolved = resolve_at(rt, &value.c, directory);
+    let name: &CStr = resolved.as_ref();
     // PEP 475 with the GIL released, as CPython does.
     let result = release::syscall(rt, || {
         // SAFETY: the path is NUL-terminated.
@@ -382,7 +393,8 @@ fn mknod(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
     let mode = fd(rt, default(mode, small(0o600)))?;
     let device = device_arg(rt, default(device, small(0)))?;
     let directory = dir_fd(rt, directory)?;
-    let name: &CStr = &value.c;
+    let resolved = resolve_at(rt, &value.c, directory);
+    let name: &CStr = resolved.as_ref();
     // PEP 475 with the GIL released, as CPython does.
     let result = release::syscall(rt, || {
         // SAFETY: the path is NUL-terminated.
@@ -510,9 +522,13 @@ fn statvfs_result(rt: &mut Rt, info: &libc::statvfs) -> PyResult<Value> {
 fn statvfs(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [value] = bind(rt, "statvfs", args, names, ["path"], 1, 1)?;
     let source = path_or_fd(rt, value, "statvfs")?;
+    let resolved = match &source {
+        PathOrFd::Path(path) => Some(resolve_at(rt, &path.c, libc::AT_FDCWD).into_owned()),
+        PathOrFd::Descriptor(..) => None,
+    };
     let (descriptor, name): (i32, Option<&CStr>) = match &source {
         PathOrFd::Descriptor(descriptor, _) => (*descriptor, None),
-        PathOrFd::Path(path) => (-1, Some(path.c.as_c_str())),
+        PathOrFd::Path(_) => (-1, resolved.as_deref()),
     };
     // PEP 475 with the GIL released, as CPython does.
     let found = release::syscall(rt, || {
@@ -556,10 +572,13 @@ fn pathconf(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
     let name = configuration_name(rt, name, PATHCONF_NAMES)?;
     super::descriptors::clear_errno();
     // SAFETY: the path is NUL-terminated.
-    let limit = unsafe {
-        match &source {
-            PathOrFd::Descriptor(descriptor, _) => libc::fpathconf(*descriptor, name),
-            PathOrFd::Path(path) => libc::pathconf(path.c.as_ptr(), name),
+    let limit = match &source {
+        // SAFETY: scalar descriptor and config name.
+        PathOrFd::Descriptor(descriptor, _) => unsafe { libc::fpathconf(*descriptor, name) },
+        PathOrFd::Path(path) => {
+            let resolved = resolve_at(rt, &path.c, libc::AT_FDCWD);
+            // SAFETY: the path is NUL-terminated.
+            unsafe { libc::pathconf(resolved.as_ptr(), name) }
         }
     };
     if limit == -1 && errno() != 0 {

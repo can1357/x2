@@ -476,6 +476,10 @@ fn getxattr(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
     let follow = follow(rt, follow_symlinks)?;
     check_descriptor(rt, &source, follow, "getxattr")?;
     audit(rt, "os.getxattr", &[source_value(&source), attribute_value])?;
+    let resolved = match &source {
+        PathOrFd::Path(path) => Some(resolve_at(rt, &path.c, libc::AT_FDCWD).into_owned()),
+        PathOrFd::Descriptor(..) => None,
+    };
     let mut size = 128_usize;
     loop {
         let mut buffer = vec![0_u8; size];
@@ -488,14 +492,14 @@ fn getxattr(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
                     buffer.as_mut_ptr().cast(),
                     size,
                 ),
-                PathOrFd::Path(path) if follow => libc::getxattr(
-                    path.c.as_ptr(),
+                PathOrFd::Path(_) if follow => libc::getxattr(
+                    resolved.as_deref().expect("resolved path").as_ptr(),
                     attribute.as_ptr(),
                     buffer.as_mut_ptr().cast(),
                     size,
                 ),
-                PathOrFd::Path(path) => libc::lgetxattr(
-                    path.c.as_ptr(),
+                PathOrFd::Path(_) => libc::lgetxattr(
+                    resolved.as_deref().expect("resolved path").as_ptr(),
                     attribute.as_ptr(),
                     buffer.as_mut_ptr().cast(),
                     size,
@@ -538,6 +542,10 @@ fn setxattr(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
         "os.setxattr",
         &[source_value(&source), attribute_value, content, audit_flags],
     )?;
+    let resolved = match &source {
+        PathOrFd::Path(path) => Some(resolve_at(rt, &path.c, libc::AT_FDCWD).into_owned()),
+        PathOrFd::Descriptor(..) => None,
+    };
     // SAFETY: the data is readable for its length; the names are terminated.
     let result = unsafe {
         match &source {
@@ -548,15 +556,15 @@ fn setxattr(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
                 data.len(),
                 flags,
             ),
-            PathOrFd::Path(path) if follow => libc::setxattr(
-                path.c.as_ptr(),
+            PathOrFd::Path(_) if follow => libc::setxattr(
+                resolved.as_deref().expect("resolved path").as_ptr(),
                 attribute.as_ptr(),
                 data.as_ptr().cast(),
                 data.len(),
                 flags,
             ),
-            PathOrFd::Path(path) => libc::lsetxattr(
-                path.c.as_ptr(),
+            PathOrFd::Path(_) => libc::lsetxattr(
+                resolved.as_deref().expect("resolved path").as_ptr(),
                 attribute.as_ptr(),
                 data.as_ptr().cast(),
                 data.len(),
@@ -587,16 +595,24 @@ fn removexattr(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<
         "os.removexattr",
         &[source_value(&source), attribute_value],
     )?;
+    let resolved = match &source {
+        PathOrFd::Path(path) => Some(resolve_at(rt, &path.c, libc::AT_FDCWD).into_owned()),
+        PathOrFd::Descriptor(..) => None,
+    };
     // SAFETY: the names are terminated.
     let result = unsafe {
         match &source {
             PathOrFd::Descriptor(descriptor, _) => {
                 libc::fremovexattr(*descriptor, attribute.as_ptr())
             }
-            PathOrFd::Path(path) if follow => {
-                libc::removexattr(path.c.as_ptr(), attribute.as_ptr())
-            }
-            PathOrFd::Path(path) => libc::lremovexattr(path.c.as_ptr(), attribute.as_ptr()),
+            PathOrFd::Path(_) if follow => libc::removexattr(
+                resolved.as_deref().expect("resolved path").as_ptr(),
+                attribute.as_ptr(),
+            ),
+            PathOrFd::Path(_) => libc::lremovexattr(
+                resolved.as_deref().expect("resolved path").as_ptr(),
+                attribute.as_ptr(),
+            ),
         }
     };
     status(rt, result, source_value(&source), Value::NONE)
@@ -621,6 +637,10 @@ fn listxattr(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Va
     let follow = follow(rt, follow_symlinks)?;
     check_descriptor(rt, &source, follow, "listxattr")?;
     audit(rt, "os.listxattr", &[source_value(&source)])?;
+    let resolved = match &source {
+        PathOrFd::Path(path) => Some(resolve_at(rt, &path.c, libc::AT_FDCWD).into_owned()),
+        PathOrFd::Descriptor(..) => None,
+    };
     let mut size = 256_usize;
     let data = loop {
         let mut buffer = vec![0_u8; size];
@@ -630,12 +650,16 @@ fn listxattr(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Va
                 PathOrFd::Descriptor(descriptor, _) => {
                     libc::flistxattr(*descriptor, buffer.as_mut_ptr().cast(), size)
                 }
-                PathOrFd::Path(path) if follow => {
-                    libc::listxattr(path.c.as_ptr(), buffer.as_mut_ptr().cast(), size)
-                }
-                PathOrFd::Path(path) => {
-                    libc::llistxattr(path.c.as_ptr(), buffer.as_mut_ptr().cast(), size)
-                }
+                PathOrFd::Path(_) if follow => libc::listxattr(
+                    resolved.as_deref().expect("resolved path").as_ptr(),
+                    buffer.as_mut_ptr().cast(),
+                    size,
+                ),
+                PathOrFd::Path(_) => libc::llistxattr(
+                    resolved.as_deref().expect("resolved path").as_ptr(),
+                    buffer.as_mut_ptr().cast(),
+                    size,
+                ),
             }
         };
         if result >= 0 {
@@ -834,6 +858,11 @@ fn sched_rr_get_interval(rt: &mut Rt, _: Value, pid: Value) -> PyResult<Value> {
 }
 
 fn clearenv(rt: &mut Rt, _: Value) -> PyResult<Value> {
+    // SAFETY: native POSIX entry points receive the executing interpreter's runtime.
+    if let Some(env) = unsafe { VmThread::from_rt(rt) }.private_env() {
+        dict::clear(rt, env);
+        return Ok(Value::NONE);
+    }
     // SAFETY: the process environment's writers run with the GIL held.
     let result = unsafe { libc::clearenv() };
     if result != 0 {

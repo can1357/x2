@@ -283,45 +283,124 @@ fn control(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let mut events: Vec<libc::kevent> = vec![unsafe { core::mem::zeroed() }; maximum as usize];
     let deadline = timeout.and_then(deadline_after);
     let mut wait = timeout;
-    let count = loop {
-        let interval = wait.map(|nanoseconds| libc::timespec {
-            tv_sec: (nanoseconds / 1_000_000_000) as libc::time_t,
-            tv_nsec: (nanoseconds % 1_000_000_000) as libc::c_long,
-        });
-        // Read afresh: another thread may close the queue while this one waits.
-        let descriptor = native::get::<Kqueue>(&this).map_or(-1, Kqueue::descriptor);
-        // SAFETY: both lists are Rust-owned and used by nothing else until the call returns;
-        // `udata` holds an integer the kernel copies, never a heap reference.
-        let lists = unsafe { release::Detached::new((changes.as_slice(), events.as_mut_slice())) };
-        let result = release::released(rt, || {
-            let (changes, events) = lists.into_inner();
-            // SAFETY: changes and events are arrays of the given lengths; the timespec is
-            // readable for the call when present.
-            release::check(unsafe {
-                libc::kevent(
-                    descriptor,
-                    changes.as_ptr(),
-                    change_count,
-                    events.as_mut_ptr(),
-                    maximum,
-                    interval
-                        .as_ref()
-                        .map_or(core::ptr::null(), core::ptr::from_ref),
-                )
-            })
-        });
-        let code = match result {
-            Ok(count) => break count as usize,
-            Err(code) => code,
-        };
-        if code != libc::EINTR {
-            return Err(os_error(rt, code));
-        }
+    let signal = if maximum > 0 && wait != Some(0) {
+        release::interrupt_signal(rt)
+    } else {
+        None
+    };
+    let count = if let Some(signal) = signal {
         check_signals(rt)?;
-        if let Some(deadline) = deadline {
-            match remaining(deadline) {
-                Some(left) => wait = Some(left),
-                None => break 0,
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut applied = change_count == 0;
+        loop {
+            // Read afresh: another thread may close the queue while this one waits.
+            let descriptor = native::get::<Kqueue>(&this).map_or(-1, Kqueue::descriptor);
+            if !applied {
+                // SAFETY: both lists are Rust-owned plain C records.
+                let lists =
+                    unsafe { release::Detached::new((changes.as_slice(), events.as_mut_slice())) };
+                let result = release::released(rt, || {
+                    let (changes, events) = lists.into_inner();
+                    // SAFETY: changes, events and zero are valid for the call.
+                    release::check(unsafe {
+                        libc::kevent(
+                            descriptor,
+                            changes.as_ptr(),
+                            change_count,
+                            events.as_mut_ptr(),
+                            maximum,
+                            &raw const zero,
+                        )
+                    })
+                });
+                match result {
+                    Ok(count) if count > 0 => break count as usize,
+                    Ok(_) => applied = true,
+                    Err(libc::EINTR) => {
+                        check_signals(rt)?;
+                        continue;
+                    }
+                    Err(code) => return Err(os_error(rt, code)),
+                }
+            }
+            match release::poll_fd_interruptible(rt, descriptor, libc::POLLIN, deadline, &signal)? {
+                Ok(false) => break 0,
+                Err(code) => return Err(os_error(rt, code)),
+                Ok(true) => {}
+            }
+            let descriptor = native::get::<Kqueue>(&this).map_or(-1, Kqueue::descriptor);
+            // SAFETY: `events` is Rust-owned writable kevent storage.
+            let out = unsafe { release::Detached::new(events.as_mut_slice()) };
+            let result = release::released(rt, || {
+                let events = out.into_inner();
+                // SAFETY: `events` and `zero` are valid for the non-blocking harvest.
+                release::check(unsafe {
+                    libc::kevent(
+                        descriptor,
+                        core::ptr::null(),
+                        0,
+                        events.as_mut_ptr(),
+                        maximum,
+                        &raw const zero,
+                    )
+                })
+            });
+            match result {
+                Ok(count) if count > 0 => break count as usize,
+                Ok(_) => {
+                    if deadline.is_some_and(|deadline| remaining(deadline).is_none()) {
+                        break 0;
+                    }
+                }
+                Err(libc::EINTR) => check_signals(rt)?,
+                Err(code) => return Err(os_error(rt, code)),
+            }
+        }
+    } else {
+        loop {
+            let interval = wait.map(|nanoseconds| libc::timespec {
+                tv_sec: (nanoseconds / 1_000_000_000) as libc::time_t,
+                tv_nsec: (nanoseconds % 1_000_000_000) as libc::c_long,
+            });
+            // Read afresh: another thread may close the queue while this one waits.
+            let descriptor = native::get::<Kqueue>(&this).map_or(-1, Kqueue::descriptor);
+            // SAFETY: both lists are Rust-owned and used by nothing else until the call returns;
+            // `udata` holds an integer the kernel copies, never a heap reference.
+            let lists =
+                unsafe { release::Detached::new((changes.as_slice(), events.as_mut_slice())) };
+            let result = release::released(rt, || {
+                let (changes, events) = lists.into_inner();
+                // SAFETY: changes and events are arrays of the given lengths; the timespec is
+                // readable for the call when present.
+                release::check(unsafe {
+                    libc::kevent(
+                        descriptor,
+                        changes.as_ptr(),
+                        change_count,
+                        events.as_mut_ptr(),
+                        maximum,
+                        interval
+                            .as_ref()
+                            .map_or(core::ptr::null(), core::ptr::from_ref),
+                    )
+                })
+            });
+            let code = match result {
+                Ok(count) => break count as usize,
+                Err(code) => code,
+            };
+            if code != libc::EINTR {
+                return Err(os_error(rt, code));
+            }
+            check_signals(rt)?;
+            if let Some(deadline) = deadline {
+                match remaining(deadline) {
+                    Some(left) => wait = Some(left),
+                    None => break 0,
+                }
             }
         }
     };

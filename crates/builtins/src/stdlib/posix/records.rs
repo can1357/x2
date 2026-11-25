@@ -278,7 +278,8 @@ fn stat_impl(
         };
         filename = value.value;
         let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-        let name: &CStr = &value.c;
+        let resolved = resolve_at(rt, &value.c, directory);
+        let name: &CStr = resolved.as_ref();
         release::released(rt, || -> Result<libc::stat, libc::c_int> {
             let mut result = MaybeUninit::<libc::stat>::uninit();
             // SAFETY: path is terminated and result is writable for one stat structure.
