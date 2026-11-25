@@ -154,7 +154,7 @@ pub fn set_js_properties(rt: &mut Rt, list: Gc<List>, value: Option<Value>) -> P
 
 /// Whether JS element stores and appends must check attributes (see [`set_js_locked`]).
 #[inline(always)]
-pub fn is_js_locked(list: Gc<List>) -> bool {
+pub const fn is_js_locked(list: Gc<List>) -> bool {
     list.header().aux() & JS_LOCKED != 0
 }
 
@@ -447,8 +447,10 @@ pub fn item_at(list: Gc<List>, index: usize) -> Option<Value> {
 }
 
 /// Removes and returns the last item of a list that has no JS holes, keeping the storage;
-/// `None` for an empty list. Calls nothing: with no hole map there is nothing to update but
-/// the length (the interpreter's `Array.prototype.pop` leaf).
+/// `None` for an empty list.
+///
+/// Calls nothing: with no hole map there is nothing to update but the length (the
+/// interpreter's `Array.prototype.pop` leaf).
 #[inline(always)]
 pub fn pop_dense(list: Gc<List>) -> Option<Value> {
     debug_assert!(!has_holes(list), "pop_dense on a list with holes");
@@ -1621,10 +1623,11 @@ fn sort_ints(items: &mut [Value], reverse: bool) -> bool {
 }
 
 /// Sorts `list` in place by numeric value, ascending or (`reverse`) descending, when it has
-/// no JS holes and every item is an immediate int or a float other than NaN. Items that
-/// compare equal with different representations (`0` and `-0.0`, `1` and `1.0`) keep their
-/// relative order, as a stable sort leaves them. Returns false, having changed nothing, for
-/// any other list.
+/// no JS holes and every item is an immediate int or a float other than NaN.
+///
+/// Items that compare equal with different representations (`0` and `-0.0`, `1` and `1.0`)
+/// keep their relative order, as a stable sort leaves them. Returns false, having changed
+/// nothing, for any other list.
 ///
 /// No comparison runs code or fails and nothing is allocated on the managed heap, so nothing
 /// observes the list while it is permuted; its items are not heap references, so the collector
@@ -1877,10 +1880,11 @@ impl SortLess for PyOrder {
     }
 }
 
-/// Sorts the private lists `keys` (and `values`, permuted in lockstep) by `order`: the same
-/// stable, adaptive timsort as `list.sort` (natural runs, binary insertion up to the
-/// minimum run, powersort merging, galloping), so a sorted or reversed input costs `n - 1`
-/// comparisons.
+/// Sorts the private lists `keys` (and `values`, permuted in lockstep) by `order`.
+///
+/// The same stable, adaptive timsort as `list.sort` (natural runs, binary insertion up to
+/// the minimum run, powersort merging, galloping), so a sorted or reversed input costs
+/// `n - 1` comparisons.
 ///
 /// The lists must be exact, hole-free lists of equal length that no other code can reach
 /// while the sort runs (`order` can run user code, which must not see or resize them); the
@@ -1996,7 +2000,7 @@ struct Merge<L: SortLess> {
 /// # Safety
 /// As `ptr::copy`.
 #[inline(always)]
-unsafe fn copy_items(src: *const Value, dst: *mut Value, count: usize) {
+const unsafe fn copy_items(src: *const Value, dst: *mut Value, count: usize) {
     // SAFETY: caller contract.
     unsafe {
         if count == 1 {

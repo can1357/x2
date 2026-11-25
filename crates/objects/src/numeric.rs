@@ -116,9 +116,11 @@ pub fn binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
     int_binary(rt, op, a, b)
 }
 
-/// Arithmetic on two exact ints, including a mixed int/bool pair. The caller handles
-/// bool/bool separately for its three boolean-valued operators. An opcode with a known
-/// operator inlines just its own scalar kernel; out-of-range inputs share the limb path.
+/// Arithmetic on two exact ints, including a mixed int/bool pair.
+///
+/// The caller handles bool/bool separately for its three boolean-valued operators. An
+/// opcode with a known operator inlines just its own scalar kernel; out-of-range inputs
+/// share the limb path.
 #[inline(always)]
 pub fn int_binary(rt: &mut Rt, op: BinOp, a: Value, b: Value) -> PyResult<Value> {
     let unpack = |v: Value| {
@@ -298,9 +300,10 @@ pub fn js_square(rt: &mut Rt, a: crate::Gc<int::BigInt>) -> PyResult<Value> {
     result
 }
 
-/// The binary kernel for a pair already known to be heap integers. When both digit
-/// arrays live in their objects, borrow them directly instead of probing the word
-/// kernel and redispatching. Neither operand can be zero in this representation.
+/// The binary kernel for a pair already known to be heap integers.
+///
+/// When both digit arrays live in their objects, borrow them directly instead of probing
+/// the word kernel and redispatching. Neither operand can be zero in this representation.
 #[inline]
 pub fn js_magnitude_arithmetic(
     rt: &mut Rt, op: BinOp, left: crate::Gc<int::BigInt>, right: crate::Gc<int::BigInt>,
@@ -350,12 +353,13 @@ pub fn inline_product_fits(left: Value, right: Value) -> bool {
     int::magnitude_bits(left).div_ceil(64) + int::magnitude_bits(right).div_ceil(64) <= int::MEDIUM_LIMBS as u64
 }
 
-/// Truncating `(left * right) % modulus` on inline magnitudes. The product is
-/// temporary scratch, not a GC object. `None` retries the original operations
-/// (including a zero divisor, a wide operand, or a product too long for the
-/// inline division workspace). With `NORMALIZE`, require a positive modulus and
-/// replace a negative residue by `m - |r|` before boxing. Callers that elide an
-/// allocation must exclude observers.
+/// Truncating `(left * right) % modulus` on inline magnitudes.
+///
+/// The product is temporary scratch, not a GC object. `None` retries the original
+/// operations (including a zero divisor, a wide operand, or a product too long for the
+/// inline division workspace). With `NORMALIZE`, require a positive modulus and replace a
+/// negative residue by `m - |r|` before boxing. Callers that elide an allocation must
+/// exclude observers.
 pub fn js_product_remainder<const NORMALIZE: bool>(
     rt: &mut Rt, left: Value, right: Value, modulus: Value,
 ) -> Option<PyResult<Value>> {
@@ -672,14 +676,15 @@ fn integer_binary(
                 return Err(rt.raise(Exc::ZeroDivisionError, "division by zero"));
             }
             match op {
-                BinOp::FloorDiv => match short_quotient(x, y, truncate) {
-                    Some(q) => out.word(rt, q),
-                    None => {
+                BinOp::FloorDiv => {
+                    if let Some(q) = short_quotient(x, y, truncate) {
+                        out.word(rt, q)
+                    } else {
                         let sign = x.sign() * y.sign();
                         let q = int::magnitude::wide_quotient(x.magnitude(), y.magnitude(), !truncate && sign == Sign::Minus);
                         out.big(rt, Integer::from_biguint(sign, q))
                     }
-                },
+                }
                 BinOp::Mod => {
                     if x.bits() <= y.bits() {
                         match x.magnitude().cmp(y.magnitude()) {
@@ -918,7 +923,7 @@ fn word_power(rt: &mut Rt, out: int::Output, base: i64, exponent: u64) -> PyResu
     if word.is_power_of_two()
         && let Some(shift) = u64::from(word.trailing_zeros()).checked_mul(exponent)
         && let Ok(shift) = usize::try_from(shift)
-        && shift <= isize::MAX as usize
+        && isize::try_from(shift).is_ok()
     {
         return out.big(rt, Integer::from_biguint(sign, BigUint::ONE << shift));
     }

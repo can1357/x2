@@ -589,9 +589,10 @@ pub type ForeignFn = fn(&mut Rt, &'static MethodDef, Value, &[Value], Value) -> 
 /// before any observable effect if the arguments require the interpreter.
 pub type TraceFn = fn(&mut Rt, Value, &[Value], Value) -> Option<PyResult<Value>>;
 
-/// An immediate-value implementation of a standalone native function. Unlike a [`TraceFn`]
-/// it needs neither a runtime nor a receiver: the interpreter may use it on a positional
-/// argument window without publishing the frame.
+/// An immediate-value implementation of a standalone native function.
+///
+/// Unlike a [`TraceFn`] it needs neither a runtime nor a receiver: the interpreter may use
+/// it on a positional argument window without publishing the frame.
 #[derive(Clone, Copy, Debug)]
 pub struct TypedWindow {
     /// Checks the full arity and primitive argument types before calling the stateless
@@ -613,14 +614,17 @@ pub struct DictIncrement {
     pub run: TraceFn,
 }
 
+/// The body of a [`TracePlan`]: `(rt, keyword value, plan items, field values)`. Like a
+/// [`TraceFn`], `None` means no observable effect.
+pub type TracePlanFn = fn(&mut Rt, Value, &[Value], &[Value]) -> Option<PyResult<Value>>;
+
 /// A trace body for a builtin taking one formatted string and one keyword argument.
 #[derive(Clone, Copy, Debug)]
 pub struct TracePlan {
     /// The required keyword name.
     pub keyword: &'static str,
-    /// `(rt, keyword value, plan items, field values)`: like `TraceFn`, `None` means
-    /// no observable effect. This body never runs Python or releases the GIL.
-    pub write: fn(&mut Rt, Value, &[Value], &[Value]) -> Option<PyResult<Value>>,
+    /// The body. It never runs Python or releases the GIL.
+    pub write: TracePlanFn,
 }
 
 /// Whether a [`TraceFn`] would take this receiver, these arguments and keyword names now.
@@ -752,7 +756,7 @@ pub enum Intrinsic {
     ByteCharacter,
     /// JavaScript `String.prototype.at` (one UTF-16 unit).
     StringAt,
-    /// Trusted map output writer: CreateDataProperty at the source index.
+    /// Trusted map output writer: `CreateDataProperty` at the source index.
     JsDefineResultIndex,
     /// Trusted filter output writer: append the accepted value to the private result.
     JsAppendResult,

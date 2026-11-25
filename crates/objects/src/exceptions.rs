@@ -406,8 +406,10 @@ fn ordinary_new(rt: &Rt, ty: Gc<Type>, new: Value) -> bool {
 }
 
 /// True when `ty.__new__(ty, *args)` only allocates an exception instance holding `args`,
-/// whatever its `__init__` does afterwards (a class with its own initializer, such as the
-/// JS `Error` classes). Never runs Python or raises.
+/// whatever its `__init__` does afterwards.
+///
+/// Such a class has its own initializer, like the JS `Error` classes. Never runs Python or
+/// raises.
 #[inline]
 pub fn new_allocates(rt: &Rt, ty: Gc<Type>) -> bool {
     ty.slot(crate::names::Slot::New)
@@ -430,9 +432,11 @@ pub fn allocates_only(rt: &Rt, ty: Gc<Type>) -> bool {
 }
 
 /// `C(*args)` for an exception class [`allocates_only`] accepted, unchanged since (its version
-/// guarded): the instance whose `args` is the tuple of `args`, without checking the class again.
-/// For a class only [`new_allocates`] accepted it is `C.__new__(C, *args)`: the caller runs
-/// the initializer.
+/// guarded).
+///
+/// The instance whose `args` is the tuple of `args`, without checking the class again. For a
+/// class only [`new_allocates`] accepted it is `C.__new__(C, *args)`: the caller runs the
+/// initializer.
 pub fn construct_allocating(rt: &mut Rt, ty: Gc<Type>, args: &[Value]) -> PyResult<Value> {
     construct_direct(rt, ty, args)
 }

@@ -281,7 +281,7 @@ impl NumberSpellings {
     /// High-entropy numeric streams cost more to cache than to format directly.
     /// Occasionally retry the cache in case a later part of the document repeats.
     #[inline]
-    pub fn enabled(&mut self) -> bool {
+    pub const fn enabled(&mut self) -> bool {
         if self.bypass == 0 {
             true
         } else {
@@ -345,6 +345,7 @@ mod tests {
     use super::{NumberSpellings, js_decimal, key_slot, same_bytes, short_word};
 
     #[test]
+    #[expect(clippy::unnecessary_to_owned, reason = "the copies put equal bytes at another address")]
     fn short_key_words_and_comparisons_match_their_bytes() {
         let source = b"abcdefghijklmnopqrstuvwxyz0123456789";
         for len in 0..8 {

@@ -402,9 +402,11 @@ pub fn instance_attribute(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Opti
 }
 
 /// The method `obj.name(…)` calls with `obj` as its first argument, skipping the bound method
-/// (CPython's `LOAD_METHOD`): a `METHOD_DESCRIPTOR` found on `type(obj)` under the generic
-/// `__getattribute__` that no instance attribute shadows. `None`: the caller binds through the
-/// ordinary attribute lookup. The `LOAD_METHOD` slow paths of Python and JS share it.
+/// (CPython's `LOAD_METHOD`).
+///
+/// A `METHOD_DESCRIPTOR` found on `type(obj)` under the generic `__getattribute__` that no
+/// instance attribute shadows. `None`: the caller binds through the ordinary attribute
+/// lookup. The `LOAD_METHOD` slow paths of Python and JS share it.
 ///
 /// Never materialises or allocates; runs no Python code for `str` names.
 pub fn unbound_method(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Value>> {
@@ -613,6 +615,7 @@ pub fn inline_symbol_positions(obj: Value) -> impl Iterator<Item = u32> {
 }
 
 /// Sets or deletes an ordinary own symbol property in the inline storage of a JS instance.
+///
 /// `false` delegates to the normal dictionary path (which may materialise the instance).
 /// Only the JS runtime calls this and `key` must be an identity-hashed symbol.
 pub fn try_store_inline_symbol(
@@ -665,10 +668,12 @@ pub fn try_store_inline_symbol(
 }
 
 /// Where [`try_store_inline_symbol`] would append a new pair to the JS instance `obj`
-/// without growing its class's symbol mask: `(used, index)`, the instance's current inline
-/// count and the pair's key slot. `None` when `symbol` is already present, the class has
-/// no free pair position past `used`, or the pair would not fit. The class version pins
-/// the mask; [`append_inline_symbol`] rechecks the receiver.
+/// without growing its class's symbol mask.
+///
+/// `(used, index)`: the instance's current inline count and the pair's key slot. `None`
+/// when `symbol` is already present, the class has no free pair position past `used`, or
+/// the pair would not fit. The class version pins the mask; [`append_inline_symbol`]
+/// rechecks the receiver.
 pub fn inline_symbol_append_slot(obj: Value, symbol: Value) -> Option<(u32, u32)> {
     let instance = instance::inline_instance(obj)?;
     let ty = instance.ty();
@@ -685,8 +690,10 @@ pub fn inline_symbol_append_slot(obj: Value, symbol: Value) -> Option<(u32, u32)
 }
 
 /// Appends the new pair `key`, `value` at `index` when `obj` is still an inline JS instance
-/// with exactly `used` inline values and no `key` pair, as [`inline_symbol_append_slot`]
-/// computed under the caller's class-version guard. `false` stores nothing.
+/// with exactly `used` inline values and no `key` pair.
+///
+/// That is the state [`inline_symbol_append_slot`] computed under the caller's class-version
+/// guard. `false` stores nothing.
 pub fn append_inline_symbol(rt: &Rt, obj: Value, used: u32, index: u32, key: Value, value: Value) -> bool {
     let Some(instance) = instance::inline_instance(obj) else { return false };
     let (used, index) = (used as usize, index as usize);
@@ -1150,8 +1157,10 @@ pub fn probe_store(rt: &mut Rt, obj: Value, name: Value) -> PyResult<StorePlan> 
 }
 
 /// Describes how `object.__setattr__(obj, name, value)` would store, without running Python
-/// (§15.3): [`probe_store`]'s plan without regard to the class's own `__setattr__`, which the
-/// call bypasses (a frozen dataclass's generated `__init__`).
+/// (§15.3).
+///
+/// [`probe_store`]'s plan without regard to the class's own `__setattr__`, which the call
+/// bypasses (a frozen dataclass's generated `__init__`).
 pub fn probe_generic_store(rt: &mut Rt, obj: Value, name: Value) -> PyResult<StorePlan> {
     let Some((ty, key, version)) = probe_subject(rt, obj, name) else {
         return Ok(StorePlan::Generic);

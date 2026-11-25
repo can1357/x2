@@ -157,6 +157,7 @@ pub fn format_value(rt: &mut Rt, value: Value, spec: Value, conversion: u32) -> 
 }
 
 /// Concatenates already-formatted strings into an exact str with at most one allocation.
+///
 /// When only one part is non-empty the result is that part (an exact copy of a subclass
 /// instance), as for a chain of `+`.
 pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
@@ -222,9 +223,10 @@ fn narrow_template<const N: usize>(rt: &mut Rt, values: &[Value; N]) -> Option<P
     }))
 }
 
-/// An untagged template made from an already-typed, native-stack window of
-/// strings. The first pass checks boundaries only when needed; the second
-/// copies from the same typed references. No second type check or root list.
+/// An untagged template made from an already-typed, native-stack window of strings.
+///
+/// The first pass checks boundaries only when needed; the second copies from the same typed
+/// references. No second type check or root list.
 pub fn js_template<const N: usize>(rt: &mut Rt, texts: [Gc<Str>; N]) -> PyResult<Value> {
     if let Some(joined) = string::join_narrow(rt, texts) {
         return joined;

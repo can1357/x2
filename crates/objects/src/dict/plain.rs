@@ -21,7 +21,7 @@ struct Layout {
 /// unbounded number of names or consume the entire id space at startup.
 #[derive(Default)]
 pub(super) struct Layouts {
-    layouts: FastMap<u64, Layout>,
+    by_fingerprint: FastMap<u64, Layout>,
     candidates: [u64; 32],
     retained_units: usize,
     // Compiled code can keep a pointer into a boxed projection for this runtime's
@@ -37,7 +37,7 @@ struct Projection {
 
 impl Layouts {
     pub(super) fn report(&self, roots: &mut gc::Roots<'_>) {
-        for layout in self.layouts.values() {
+        for layout in self.by_fingerprint.values() {
             roots.values(&layout.keys);
         }
         for projection in self.projections.values() {
@@ -48,12 +48,12 @@ impl Layouts {
     /// Each key is an exact str or MISSING, at the receiver's physical entry index.
     /// Hash collisions never alias: equality checks the complete ordered witness.
     pub(super) fn intern(&mut self, fingerprint: u64, keys: &[Value]) -> u8 {
-        if let Some(layout) = self.layouts.get(&fingerprint) {
+        if let Some(layout) = self.by_fingerprint.get(&fingerprint) {
             return if keys.len() == layout.keys.len() && keys.iter().zip(&layout.keys).all(|(&a, &b)| {
                 a == b || Gc::<Str>::exact(a).zip(Gc::<Str>::exact(b)).is_some_and(|(x, y)| string::eq(x, y))
             }) { layout.id } else { 0 };
         }
-        if self.layouts.len() == usize::from(u8::MAX) { return 0; }
+        if self.by_fingerprint.len() == usize::from(u8::MAX) { return 0; }
         let candidate = &mut self.candidates[(fingerprint as usize) & 31];
         if *candidate != fingerprint {
             *candidate = fingerprint;
@@ -65,22 +65,23 @@ impl Layouts {
             .try_fold(self.retained_units, |n, key| n.checked_add(string::len(key)));
         let Some(total) = units.filter(|&n| n <= 1 << 16) else { return 0; };
         let mut copy = Vec::new();
-        if copy.try_reserve_exact(keys.len()).is_err() || self.layouts.try_reserve(1).is_err() { return 0; }
+        if copy.try_reserve_exact(keys.len()).is_err() || self.by_fingerprint.try_reserve(1).is_err() { return 0; }
         copy.extend_from_slice(keys);
-        let id = (self.layouts.len() + 1) as u8;
-        self.layouts.insert(fingerprint, Layout { id, keys: copy.into_boxed_slice() });
+        let id = (self.by_fingerprint.len() + 1) as u8;
+        self.by_fingerprint.insert(fingerprint, Layout { id, keys: copy.into_boxed_slice() });
         self.retained_units = total;
         id
     }
 }
 
 /// Runtime-owned table of physical string ordinals indexed by `plain_layout`.
+///
 /// 255 means no known slot. Each other byte is immutable once published: layout
 /// ids are never recycled. The pointer is valid until runtime teardown, including
 /// when the interner grows. Reads must guard the plain-table marker first.
 pub fn named_indices(rt: &crate::Rt, name: Gc<Str>) -> Option<*const u8> {
     let mut state = rt.shared.get().literal_shapes.plain.borrow_mut();
-    let Layouts { layouts, projections, .. } = &mut *state;
+    let Layouts { by_fingerprint: layouts, projections, .. } = &mut *state;
     let hash = string::hash(rt, name);
     if !projections.contains_key(&hash) {
         // Bound both the table storage and the names we keep rooted. Missing

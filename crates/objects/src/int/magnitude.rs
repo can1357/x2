@@ -214,7 +214,7 @@ pub fn mul(a: &[u64], b: &[u64], mut out: &mut [u64]) -> usize {
 
 /// Fixed operands for both the boxed product and the scratch product in modular arithmetic.
 #[inline(always)]
-pub(crate) fn mul4(a: &[u64; 4], b: &[u64; 4]) -> [u64; 8] {
+pub fn mul4(a: &[u64; 4], b: &[u64; 4]) -> [u64; 8] {
     let [p0, r1, r2, r3, r4] = mul4_word(a, b[0]);
     let [p1, r2, r3, r4, r5] = add_row(mul4_word(a, b[1]), [r1, r2, r3, r4]);
     let [p2, r3, r4, r5, r6] = add_row(mul4_word(a, b[2]), [r2, r3, r4, r5]);
@@ -250,7 +250,7 @@ fn add_row(row: [u64; 5], previous: [u64; 4]) -> [u64; 5] {
 /// start in the same column. Add those as a double word, carrying into 2*3
 /// two columns higher; the remaining halves form just one carry chain.
 #[inline(always)]
-pub(crate) fn square4(&[a, b, c, d]: &[u64; 4]) -> [u64; 8] {
+pub fn square4(&[a, b, c, d]: &[u64; 4]) -> [u64; 8] {
     let (x1, h1) = a.carrying_mul(b, 0);
     let (l2, h2) = a.carrying_mul(c, 0);
     let (middle, carry) = (u128::from(a) * u128::from(d)).overflowing_add(u128::from(b) * u128::from(c));
@@ -369,7 +369,7 @@ fn ntt_size(a: usize, b: usize) -> Option<usize> {
 }
 
 #[inline]
-fn ntt_add(a: u64, b: u64) -> u64 {
+const fn ntt_add(a: u64, b: u64) -> u64 {
     let (mut sum, overflow) = a.overflowing_add(b);
     if overflow {
         sum += NTT_EPSILON;
@@ -381,7 +381,7 @@ fn ntt_add(a: u64, b: u64) -> u64 {
 }
 
 #[inline]
-fn ntt_sub(a: u64, b: u64) -> u64 {
+const fn ntt_sub(a: u64, b: u64) -> u64 {
     let (diff, borrow) = a.overflowing_sub(b);
     if borrow { diff - NTT_EPSILON } else { diff }
 }
@@ -487,7 +487,7 @@ fn ntt_convolution(
     lhs
 }
 
-fn ntt_scale(n: usize) -> u64 {
+const fn ntt_scale(n: usize) -> u64 {
     // n * ((p - 1) / n) = -1 mod p.
     NTT_MODULUS - ((NTT_MODULUS - 1) / n as u64)
 }
@@ -645,7 +645,7 @@ pub fn parse_integer(text: &[u8], radix: u32) -> Option<Integer> {
 
 /// For `a >= b > 0` of the same width, the leading limbs can prove `a < 2*b`.
 #[inline]
-fn quotient_is_one(a: &[u64], b: &[u64]) -> bool {
+const fn quotient_is_one(a: &[u64], b: &[u64]) -> bool {
     a.len() == b.len() && {
         let top = b.len() - 1;
         a[top] - b[top] < b[top]
@@ -654,7 +654,7 @@ fn quotient_is_one(a: &[u64], b: &[u64]) -> bool {
 
 /// The single-word complement `c` of a four-word divisor `2^256 - c`.
 #[inline]
-pub(crate) fn radix_complement4(b: &[u64]) -> Option<u64> {
+pub const fn radix_complement4(b: &[u64]) -> Option<u64> {
     match b {
         &[lo, u64::MAX, u64::MAX, u64::MAX] if lo != 0 => Some(lo.wrapping_neg()),
         _ => None,
@@ -696,12 +696,12 @@ fn fold_high4<const N: usize>(mut low: [u64; 4], high: &[u64; N], c: u64) -> [u6
 
 /// Reduce a dividend with one through four excess words by `2^256 - c`.
 #[inline]
-pub(crate) fn remainder_mod4(a: &[u64], c: u64) -> Option<[u64; 4]> {
+pub fn remainder_mod4(a: &[u64], c: u64) -> Option<[u64; 4]> {
     let (low, high) = a.split_first_chunk::<4>()?;
-    Some(match high {
-        &[x] => fold4(low, x, c),
-        &[x, y] => fold_high4(*low, &[x, y], c),
-        &[x, y, z] => fold_high4(*low, &[x, y, z], c),
+    Some(match *high {
+        [x] => fold4(low, x, c),
+        [x, y] => fold_high4(*low, &[x, y], c),
+        [x, y, z] => fold_high4(*low, &[x, y, z], c),
         _ => fold_high4(*low, high.as_array::<4>()?, c),
     })
 }
@@ -709,7 +709,7 @@ pub(crate) fn remainder_mod4(a: &[u64], c: u64) -> Option<[u64; 4]> {
 /// Keep both the four-word product window and its reduction fixed width, even
 /// when the normalized product has only seven words.
 #[inline]
-pub(crate) fn product_mod4(a: &[u64; 4], b: &[u64; 4], c: u64) -> [u64; 4] {
+pub fn product_mod4(a: &[u64; 4], b: &[u64; 4], c: u64) -> [u64; 4] {
     let product = if core::ptr::eq(a, b) { square4(a) } else { mul4(a, b) };
     let [low, high] = product.as_chunks::<4>().0 else { unreachable!() };
     fold_high4(*low, high, c)

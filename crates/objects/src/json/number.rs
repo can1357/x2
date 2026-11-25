@@ -111,7 +111,7 @@ fn fraction_digits(bytes: &[u8], mut mantissa: u64) -> (usize, u64) {
     const POW10: [u64; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
 
     #[inline(always)]
-    fn unpack(digits: u64) -> u64 {
+    const fn unpack(digits: u64) -> u64 {
         // Pairs of digits, then pairs of pairs (Lemire's fast_float).
         let pairs = digits.wrapping_mul(10).wrapping_add(digits >> 8);
         let low = (pairs & 0x0000_00ff_0000_00ff).wrapping_mul(0x000f_4240_0000_0064);

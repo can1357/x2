@@ -33,7 +33,7 @@ fn powers(count: usize) -> Vec<Vec<u64>> {
 }
 
 /// The smallest level whose blocks of `19·2^level` digits hold `digits` digits.
-fn level_for(digits: usize) -> usize {
+const fn level_for(digits: usize) -> usize {
     let mut level = 0;
     while GROUP_DIGITS << level < digits {
         level += 1;

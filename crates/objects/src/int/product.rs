@@ -40,17 +40,18 @@ pub(super) enum Transform {
 /// [`TRANSFORM_SQUARE`] limbs.
 pub(super) const TRANSFORM_KERNEL: Transform = Transform::ThreePrime;
 
-/// The transform in use: [`TRANSFORM_KERNEL`], or the one a test selected for its thread.
+/// The transform in use: the one a test selected for its thread.
 #[inline]
+#[cfg(test)]
 fn kernel() -> Transform {
-    #[cfg(test)]
-    {
-        tests::KERNEL.get()
-    }
-    #[cfg(not(test))]
-    {
-        TRANSFORM_KERNEL
-    }
+    tests::KERNEL.get()
+}
+
+/// The transform in use: [`TRANSFORM_KERNEL`].
+#[inline]
+#[cfg(not(test))]
+const fn kernel() -> Transform {
+    TRANSFORM_KERNEL
 }
 
 /// Writes `a·b`, or `a²` for `b = None`, by `kernel` into all `a.len() + b.len()` limbs of
@@ -191,7 +192,7 @@ fn karatsuba(a: &[u64], b: Option<&[u64]>, out: &mut [u64], scratch: &mut [u64])
 /// `toom_interpolate_5pts`; only `W(-1)` can be negative, and it is consumed by the first
 /// two steps. The shorter operand must be longer than `2k`.
 fn toom3(a: &[u64], b: Option<&[u64]>, out: &mut [u64], scratch: &mut [u64]) {
-    fn pieces(x: &[u64], k: usize) -> (&[u64], &[u64], &[u64]) {
+    const fn pieces(x: &[u64], k: usize) -> (&[u64], &[u64], &[u64]) {
         let (x0, rest) = x.split_at(k);
         let (x1, x2) = rest.split_at(k);
         (x0, x1, x2)

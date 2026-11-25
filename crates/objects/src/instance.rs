@@ -64,9 +64,11 @@ const COUNT_MASK: u32 = 0xFF;
 
 /// `InstanceLayout::dict_field` sentinel when a class keeps a retired instance's
 /// materialised `__dict__` in inline slot 0 (`limit == 0`, `used == 0`) instead of
-/// allocating a trailing field. `InstanceLayout::fields` still counts the logical dict slot
-/// so layout-difference checks (`member_fields`, `__basicsize__`) stay exact, while
-/// [`trailing_fields`] reports 0 physical trailing fields.
+/// allocating a trailing field.
+///
+/// `InstanceLayout::fields` still counts the logical dict slot so layout-difference checks
+/// (`member_fields`, `__basicsize__`) stay exact, while [`trailing_fields`] reports 0
+/// physical trailing fields.
 pub const INLINE_DICT_FIELD: u16 = InstanceLayout::NO_FIELD - 1;
 
 /// True when `layout` keeps a retired instance's `__dict__` in inline slot 0.

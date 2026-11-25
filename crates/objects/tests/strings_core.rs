@@ -13,7 +13,7 @@ fn text(rt: &mut Rt, value: &str) -> Value {
 
 /// The allocation of an inline string: the fixed fields, the units and terminator, and for a
 /// four-byte string its 16-byte `UTF-16` index at the next 8-byte boundary.
-fn inline_size(length: usize, width: usize) -> usize {
+const fn inline_size(length: usize, width: usize) -> usize {
     let units = (length + 1) * width;
     size_of::<Str>() + if width == 4 { units.next_multiple_of(8) + 16 } else { units }
 }

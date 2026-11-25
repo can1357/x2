@@ -254,7 +254,7 @@ impl Output {
     pub(crate) fn high_unsigned(self, rt: &mut Rt, n: u128) -> PyResult<Value> {
         debug_assert!(n > i128::MAX as u128);
         let ty = self.ty(rt);
-        if let Self::Python = self {
+        if matches!(self, Self::Python) {
             let object = plain_digits(rt, ty, INLINE_SIZE)?;
             // SAFETY: the fresh allocation holds both product words. The magnitude tag
             // below, rather than the high bit of the payload, records its positive sign.
@@ -369,7 +369,7 @@ fn allocate_python_inline(rt: &mut Rt, value: i128) -> PyResult<Value> {
 /// # Safety
 /// `object` has two writable payload words and is not yet published.
 #[inline(always)]
-unsafe fn write_inline(object: Gc<BigInt>, value: i128) {
+const unsafe fn write_inline(object: Gc<BigInt>, value: i128) {
     // SAFETY: caller supplies exclusive access to the allocated payload.
     unsafe { object.as_ptr().add(1).cast::<[u64; 2]>().write([value as u64, (value >> 64) as u64]) };
 }

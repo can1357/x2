@@ -216,7 +216,7 @@ impl<'a> DenseHits<'a> {
     pub(super) const MEAN_GAP: usize = 64;
 
     #[inline]
-    pub(super) fn new(haystack: &'a [u8], unit: u8) -> Self {
+    pub(super) const fn new(haystack: &'a [u8], unit: u8) -> Self {
         Self {
             haystack,
             lanes: u64::from_ne_bytes([unit; 8]),

@@ -135,8 +135,7 @@ pub fn new_class(
     let base_layout = base.layout();
     let member_count = plan.members.map_or(0, list::len);
     let mut layout = base_layout;
-    let first_member;
-    if crate::instance::has_inline_dict(base_layout) && member_count > 0 {
+    let first_member = if crate::instance::has_inline_dict(base_layout) && member_count > 0 {
         // A subclass declaring `__slots__` switches back to a trailing `__dict__` so every
         // class with `INLINE_DICT_FIELD` keeps zero physical trailing fields.
         let fields = member_count + 1;
@@ -145,7 +144,7 @@ pub fn new_class(
         };
         layout.fields = fields;
         layout.dict_field = fields - 1;
-        first_member = 0;
+        0
     } else {
         let fields = usize::from(base_layout.fields) + member_count + usize::from(plan.add_dict);
         let Ok(fields) = u16::try_from(fields) else {
@@ -155,8 +154,8 @@ pub fn new_class(
         if plan.add_dict {
             layout.dict_field = fields - 1;
         }
-        first_member = usize::from(base_layout.fields);
-    }
+        usize::from(base_layout.fields)
+    };
     ty.layout.set(layout);
     let mut flags = TypeFlags::HEAP_TYPE.union(TypeFlags::BASE_TYPE);
     if plan.add_weak {

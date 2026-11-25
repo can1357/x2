@@ -339,8 +339,8 @@ pub(super) fn trace_setitem(
     names: Value,
 ) -> Option<PyResult<Value>> {
     let &[key, value] = args else { return None };
-    (names.is_none() && key.is_int() && (value.is_int_or_bool() || value.is_float()))
-        .then(|| setitem(rt, this, args))
+    let numeric = value.is_int_or_bool() || value.is_float();
+    (names.is_none() && key.is_int() && numeric).then(|| setitem(rt, this, args))
 }
 
 pub(super) fn delitem(rt: &mut Rt, this: Value, _key: Value) -> PyResult<Value> {

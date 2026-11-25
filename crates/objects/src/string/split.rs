@@ -287,10 +287,11 @@ fn split_cuts(rt: &mut Rt, text: Gc<Str>, sep: Gc<Str>, remaining: usize) -> PyR
 }
 
 /// JavaScript's `text.split(sep, limit)` for a nonempty literal `sep` and a nonzero `limit`,
-/// cutting at code points: the pieces between the leftmost non-overlapping occurrences of
-/// `sep`, at most `limit` of them (the rest of `text` is dropped, unlike Python's
-/// `maxsplit`). A caller with UTF-16 semantics passes strings whose code points are their
-/// UTF-16 units (width at most 2).
+/// cutting at code points.
+///
+/// The pieces between the leftmost non-overlapping occurrences of `sep`, at most `limit` of
+/// them (the rest of `text` is dropped, unlike Python's `maxsplit`). A caller with UTF-16
+/// semantics passes strings whose code points are their UTF-16 units (width at most 2).
 ///
 /// # Errors
 /// Allocation failures.
@@ -319,16 +320,17 @@ fn count_cuts(text: Gc<Str>, sep: Gc<Str>, most: usize) -> usize {
 /// of `text` when `rest`.
 fn cut_list(rt: &mut Rt, text: Gc<Str>, sep: Gc<Str>, cuts: usize, rest: bool) -> PyResult<Value> {
     let list = list::with_capacity(rt, cuts + usize::from(rest))?;
-    let mut start = 0;
-    if let (Some(units), Some(&[unit])) = (text.narrow(), sep.narrow()) {
-        start = cut_units(rt, list, text, units, unit, cuts)?;
+    let start = if let (Some(units), Some(&[unit])) = (text.narrow(), sep.narrow()) {
+        cut_units(rt, list, text, units, unit, cuts)?
     } else {
+        let mut start = 0;
         leftmost(text, sep, cuts, |found| {
             let item = substring(rt, text, start, found)?;
             start = found + len(sep);
             list::append(rt, list, item)
         })?;
-    }
+        start
+    };
     if rest {
         let item = substring(rt, text, start, len(text))?;
         list::append(rt, list, item)?;

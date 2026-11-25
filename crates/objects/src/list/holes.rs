@@ -18,7 +18,7 @@ const _: () = {
 
 /// Whether JS indexed reads need to distinguish holes from own `undefined` values.
 #[inline(always)]
-pub fn has_holes(list: Gc<List>) -> bool {
+pub const fn has_holes(list: Gc<List>) -> bool {
     list.header().aux() & super::JS_HOLES != 0
 }
 
@@ -30,8 +30,8 @@ pub fn has_own_index(list: Gc<List>, index: usize) -> bool {
 
 #[inline]
 fn set_sparse(list: Gc<List>, sparse: bool) {
-    // SAFETY: just this type-local header word, under the GIL (no outstanding borrow).
     let aux = (list.header().aux() & !super::JS_HOLES) | u32::from(sparse);
+    // SAFETY: just this type-local header word, under the GIL (no outstanding borrow).
     unsafe { (*list.header_ptr().as_ptr()).set_aux(aux) };
 }
 
@@ -55,17 +55,17 @@ impl Map {
     }
 
     #[inline]
-    fn word(&self, i: usize) -> *mut u64 {
+    const fn word(&self, i: usize) -> *mut u64 {
         // SAFETY: callers only access indices below the buffer's capacity.
         unsafe { self.header.add(1 + i / BITS) }
     }
 
-    fn get(&self, i: usize) -> bool {
+    const fn get(&self, i: usize) -> bool {
         // SAFETY: `word` is initialized and within this view's bitmap.
         unsafe { self.word(i).read() & (1 << (i % BITS)) != 0 }
     }
 
-    fn mask(&mut self, i: usize, mask: u64, hole: bool) {
+    const fn mask(&mut self, i: usize, mask: u64, hole: bool) {
         let word = self.word(i);
         // SAFETY: `word` is live and exclusively modified under the GIL.
         unsafe {
@@ -80,7 +80,7 @@ impl Map {
         }
     }
 
-    fn put(&mut self, i: usize, hole: bool) {
+    const fn put(&mut self, i: usize, hole: bool) {
         self.mask(i, 1 << (i % BITS), hole);
     }
 
@@ -240,7 +240,7 @@ pub(super) fn delete_stride(list: Gc<List>, low: usize, stride: usize, count: us
         let mut dst = low;
         for src in low..old {
             let relative = src - low;
-            if relative % stride != 0 || relative / stride >= count {
+            if !relative.is_multiple_of(stride) || relative / stride >= count {
                 map.put(dst, map.get(src));
                 dst += 1;
             }

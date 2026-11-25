@@ -13,7 +13,7 @@ pub(super) const BURNIKEL_ZIEGLER: usize = 64;
 
 /// The Möller–Granlund reciprocal `⌊(β² - 1)/d⌋ - β` of a word with its top bit set.
 pub(super) fn reciprocal(d: u64) -> u64 {
-    debug_assert!(d >> 63 == 1);
+    debug_assert_eq!(d >> 63, 1);
     (u128::MAX / u128::from(d)) as u64
 }
 
@@ -207,7 +207,7 @@ fn truncated(a: &[u64], b: &[u64], remainder: Remainder<'_>) -> Vec<u64> {
 /// split into `t` blocks of `n`.
 fn burnikel_ziegler(a: &[u64], b: &[u64], remainder: Remainder<'_>) -> Vec<u64> {
     let s = b.len();
-    let levels = usize::BITS - (s / BURNIKEL_ZIEGLER).leading_zeros();
+    let levels = (s / BURNIKEL_ZIEGLER).bit_width();
     let j = s.div_ceil(1 << levels);
     let n = j << levels;
     let sigma = b[s - 1].leading_zeros();
@@ -244,23 +244,20 @@ fn burnikel_ziegler(a: &[u64], b: &[u64], remainder: Remainder<'_>) -> Vec<u64> 
     }
     let a = &mut dividend[..2 * n];
     let q = &mut quotient[..n];
-    match remainder {
-        Remainder::Keep(_) => {
-            d2n1n(a, &divisor, q, &mut scratch);
-            remainder.finish(&mut quotient, &a[pad..n], sigma);
-        }
-        _ => {
-            // Top-level block sizing always gives an even n. Only the last D3n2n needs no
-            // remainder; all earlier blocks feed their remainder into the next estimate.
-            let h = n / 2;
-            let (low, high) = q.split_at_mut(h);
-            d3n2n(&mut a[h..], &divisor, high, &mut scratch);
-            let a = &mut a[..3 * h];
-            estimate_3n2n(a, &divisor, low, &mut scratch);
-            let inexact = finish_quotient(a, &divisor, low, &mut scratch);
-            if inexact && matches!(remainder, Remainder::RoundUp) {
-                increment(&mut quotient);
-            }
+    if let Remainder::Keep(_) = remainder {
+        d2n1n(a, &divisor, q, &mut scratch);
+        remainder.finish(&mut quotient, &a[pad..n], sigma);
+    } else {
+        // Top-level block sizing always gives an even n. Only the last D3n2n needs no
+        // remainder; all earlier blocks feed their remainder into the next estimate.
+        let h = n / 2;
+        let (low, high) = q.split_at_mut(h);
+        d3n2n(&mut a[h..], &divisor, high, &mut scratch);
+        let a = &mut a[..3 * h];
+        estimate_3n2n(a, &divisor, low, &mut scratch);
+        let inexact = finish_quotient(a, &divisor, low, &mut scratch);
+        if inexact && matches!(remainder, Remainder::RoundUp) {
+            increment(&mut quotient);
         }
     }
     trim(&mut quotient);

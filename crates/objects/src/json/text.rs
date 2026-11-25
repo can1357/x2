@@ -106,7 +106,7 @@ pub unsafe fn write_js_number(f: f64, dst: *mut u8) -> usize {
             put(b"-");
         }
         if negative_exponent {
-            put(&b"0.00000"[..magnitude + 1]);
+            put(&b"0.00000"[..=magnitude]);
             put(&[lead]);
             put(rest);
         } else if rest.len() <= magnitude {

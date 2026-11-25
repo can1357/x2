@@ -42,8 +42,11 @@ struct ShapeSlot {
     index: u16,
 }
 
+/// A store site's last added key and the template that addition led to.
+type Addition = (Value, Gc<FrozenDict>);
+
 #[derive(Default)]
-pub(crate) struct ShapeIds {
+pub struct ShapeIds {
     ids: FastMap<Box<[u32]>, u16>,
     words: usize,
     scratch: Vec<u32>,
@@ -55,7 +58,7 @@ pub(crate) struct ShapeIds {
     // Per-store-site shortcut for a repeated literal suffix. Both the added name
     // and the template are permanently rooted by `transitions`; PC aliasing is
     // harmless because key identity and the full source shape are guarded.
-    additions: [Cell<Option<(Value, Gc<FrozenDict>)>>; 32],
+    additions: [Cell<Option<Addition>>; 32],
     empty: Option<Gc<FrozenDict>>,
     /// Exact, immutable VM symbol type. Its keys compare by identity, never to a
     /// string. Keeping this here lets Python and foreign raw dict stores share the
@@ -150,6 +153,7 @@ const fn key_bit(hash: i64) -> u16 {
 }
 
 /// Builds an exact frozen template from already rooted, ordered, distinct string keys.
+///
 /// Its values are `None`; its string entries are dense, starting at zero. Only its shape ID
 /// (not its keys version) is shared with other literals of the same layout.
 pub fn literal_template(
@@ -200,8 +204,10 @@ fn make_template(
 }
 
 /// Materializes a private constant-pool descriptor from the actual, rooted key constants,
-/// never interning a Python literal. A replacement may contain arbitrary Python objects:
-/// do not hash them until the display executes, after evaluating *all* its values.
+/// never interning a Python literal.
+///
+/// A replacement may contain arbitrary Python objects: do not hash them until the display
+/// executes, after evaluating *all* its values.
 pub fn literal_descriptor(
     rt: &mut Rt,
     fields: impl ExactSizeIterator<Item = (u32, Value)> + Clone,
@@ -224,6 +230,7 @@ pub fn literal_descriptor(
 }
 
 /// The immutable constant indices in a private display descriptor, in insertion order.
+///
 /// A modified key can compare equal to another or be non-serializable; an identity
 /// search for its old K index is thus not sufficient for repeated replacements.
 pub fn literal_indices(descriptor: Value) -> Option<Vec<u32>> {
@@ -433,9 +440,10 @@ fn add_site(rt: &Rt) -> &Cell<Option<(Value, Gc<FrozenDict>)>> {
 }
 
 /// An immutable snapshot of the complete compact layout's keys in JS enumeration
-/// order, if insertion order is already that order. Only the first visit to a
-/// template classifies index spellings. The snapshot outlives receiver mutations
-/// when rooted by a callback-capable enumerator.
+/// order, if insertion order is already that order.
+///
+/// Only the first visit to a template classifies index spellings. The snapshot outlives
+/// receiver mutations when rooted by a callback-capable enumerator.
 pub fn ordered_literal_keys(dict: Gc<Dict>) -> Option<Gc<Dict>> {
     if dict.shape.get() == 0 || !dict.inline() { return None; }
     let owner = Gc::<FrozenDict>::downcast(dict.literal_owner()).expect("inline literal owner");
@@ -456,8 +464,10 @@ pub fn ordered_literal_keys(dict: Gc<Dict>) -> Option<Gc<Dict>> {
 }
 
 /// Installs a cached target shape and appends a value without a probe, allocation or
-/// callback. On a mismatch (including a full, watched, lazy or materialized receiver)
-/// nothing is written. Compiled stores use exactly the same structural guards.
+/// callback.
+///
+/// On a mismatch (including a full, watched, lazy or materialized receiver) nothing is
+/// written. Compiled stores use exactly the same structural guards.
 pub fn apply_transition(rt: &Rt, dict: Gc<Dict>, template: Gc<FrozenDict>, value: Value) -> bool {
     if !can_transition(dict)
         || template.transition_from.get() != dict.shape.get()
@@ -495,8 +505,10 @@ pub fn apply_transition(rt: &Rt, dict: Gc<Dict>, template: Gc<FrozenDict>, value
 }
 
 /// Seed the first spread of a literal from an already validated source in JS
-/// enumeration order. The target must still be the fresh empty shape, without
-/// watchers, descriptors or compiled key dependencies. No source callbacks run.
+/// enumeration order.
+///
+/// The target must still be the fresh empty shape, without watchers, descriptors or
+/// compiled key dependencies. No source callbacks run.
 pub fn seed_literal_spread(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<bool> {
     if target.mode.get() != MODE_INLINE || target.shape.get() == 0 || target.used() != 0 {
         return Ok(false);
@@ -524,13 +536,14 @@ pub fn seed_literal_spread(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> P
 }
 
 /// Seed the empty `target` of a spread or rest copy with the entries of an already
-/// validated `source` that `keep` accepts (a source whose descriptors hide some keys, or
-/// that has no literal layout to share), in source order, when they do not fit the
-/// target's inline literal tail: [`seed_literal_spread`]'s sized-table route, minus the
-/// skipped keys. `keep` accepts only exact strings; `kept` bounds how many it accepts and
-/// is exact when `target` is an inline literal. Declines before any change when the target
-/// is not empty or the kept entries fit an inline literal (whose layout the per-key
-/// transitions keep).
+/// validated `source` that `keep` accepts, in source order, when they do not fit the
+/// target's inline literal tail.
+///
+/// Such a source has descriptors that hide some keys, or no literal layout to share; this
+/// is [`seed_literal_spread`]'s sized-table route, minus the skipped keys. `keep` accepts
+/// only exact strings; `kept` bounds how many it accepts and is exact when `target` is an
+/// inline literal. Declines before any change when the target is not empty or the kept
+/// entries fit an inline literal (whose layout the per-key transitions keep).
 pub fn seed_spread_entries(
     rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, kept: usize, keep: impl Fn(Value) -> bool,
 ) -> PyResult<bool> {
@@ -560,7 +573,7 @@ pub fn set_js_property(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) ->
 
 /// Registers the immutable JS primitive Symbol type. Only this exact type's keys may
 /// extend a string layout without changing its string equality or absence proofs.
-pub fn register_js_symbol_type(rt: &mut Rt, ty: Gc<Type>) {
+pub const fn register_js_symbol_type(rt: &mut Rt, ty: Gc<Type>) {
     rt.shared.get_mut().literal_shapes.symbol_type = Some(ty);
 }
 
@@ -630,10 +643,11 @@ pub(super) fn try_growable_insert<const JS: bool>(
     Ok(false)
 }
 
-/// Instantiates already rooted values in an exact mutable dict with independent storage. Check
-/// the format even for a `FrozenDict`: a Python-created one may have general keys, holes
-/// from a table clone, or a different arity. A dense exact-string table works without an
-/// assigned shape (including when the runtime's ID budget is exhausted).
+/// Instantiates already rooted values in an exact mutable dict with independent storage.
+///
+/// Check the format even for a `FrozenDict`: a Python-created one may have general keys,
+/// holes from a table clone, or a different arity. A dense exact-string table works without
+/// an assigned shape (including when the runtime's ID budget is exhausted).
 pub fn from_literal_template(
     rt: &mut Rt,
     template: Gc<FrozenDict>,

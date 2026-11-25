@@ -232,9 +232,11 @@ pub fn alloc<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResult<V
     result
 }
 
-/// [`alloc`] for a payload whose every edge is a `Value` held inline in `value`: the
-/// conservative native-stack scan sees those edges while `value` lives, so no edge buffer is
-/// linked (a short-lived iterator over a collection allocates at the rate it is stepped).
+/// [`alloc`] for a payload whose every edge is a `Value` held inline in `value`.
+///
+/// The conservative native-stack scan sees those edges while `value` lives, so no edge
+/// buffer is linked (a short-lived iterator over a collection allocates at the rate it is
+/// stepped).
 ///
 /// # Safety
 /// `value.trace` reports only `Value`s stored directly in `value`, none held in Rust-owned
@@ -279,8 +281,8 @@ fn alloc_payload<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResu
     Ok(object.value(rt))
 }
 
-fn typed<T: NativeObject>(value: &Value) -> Option<Gc<Native>> {
-    let object = Gc::<Native>::downcast(*value)?;
+fn typed<T: NativeObject>(value: Value) -> Option<Gc<Native>> {
+    let object = Gc::<Native>::downcast(value)?;
     (object.payload_type() == Some(TypeId::of::<T>())).then_some(object)
 }
 
@@ -288,7 +290,7 @@ fn typed<T: NativeObject>(value: &Value) -> Option<Gc<Native>> {
 ///
 /// The borrow is tied to the caller's rooted Value, as with tuple/bytes borrowed views.
 pub fn get<T: NativeObject>(value: &Value) -> Option<&T> {
-    typed::<T>(value)?;
+    typed::<T>(*value)?;
     // SAFETY: the storage family and payload type matched above.
     Some(unsafe { get_unchecked::<T>(value) })
 }
@@ -313,7 +315,7 @@ pub fn holder(owner: &Value, field: *const u8, len: usize) -> Option<NonNull<GcH
 /// to the next allocation's collection budget; shrinkage removes the live-byte charge.
 /// Returns false only for a non-Native value or a different/uninitialized payload type.
 pub fn sync_external<T: NativeObject>(rt: &mut Rt, owner: &Value) -> bool {
-    let Some(object) = typed::<T>(owner) else {
+    let Some(object) = typed::<T>(*owner) else {
         return false;
     };
     // SAFETY: typed matched T, and NativeObject's size query cannot allocate or run Python.

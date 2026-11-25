@@ -363,8 +363,10 @@ pub fn affix(text: Gc<Str>, pattern: Gc<Str>, pos: usize, suffix: bool) -> bool 
 }
 
 /// First occurrence starting at or after `pos`, or last occurrence starting at or
-/// before it. One-/two-byte texts already have UTF-16 offsets. A four-byte string
-/// must match even half an astral character, without allocating a transcoded copy.
+/// before it.
+///
+/// One-/two-byte texts already have UTF-16 offsets. A four-byte string must match even
+/// half an astral character, without allocating a transcoded copy.
 #[inline]
 pub fn find<const BACK: bool>(
     text: Gc<Str>, pattern: Gc<Str>, pos: usize,

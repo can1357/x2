@@ -47,9 +47,10 @@ const fn convert_unit(unit: u8, map: CaseMap) -> Option<u32> {
 }
 
 /// `map(a) == map(b)` (`both`), else `map(a) == b`, for two Latin-1 strs, unit by unit and
-/// without allocating. Python's and JavaScript's conversions agree on Latin-1. `None` when
-/// either str is wider (unless its conversion is known unchanged) or an expanding
-/// unit decides the answer.
+/// without allocating.
+///
+/// Python's and JavaScript's conversions agree on Latin-1. `None` when either str is wider
+/// (unless its conversion is known unchanged) or an expanding unit decides the answer.
 pub fn latin1_case_eq(a: Gc<Str>, b: Gc<Str>, map: CaseMap, both: bool) -> Option<bool> {
     // The normal case conversions cache this proof on immutable strings. Catalog
     // names (and other already-normalized keys) need only an ordinary equality.

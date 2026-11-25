@@ -88,7 +88,7 @@ impl Modulus {
     }
 
     /// The Montgomery form of a primitive `n`-th root of unity, `n` dividing `p - 1`.
-    fn root(self, n: usize) -> u64 {
+    const fn root(self, n: usize) -> u64 {
         self.pow(self.to_form(self.generator), (self.p - 1) / n as u64)
     }
 }
@@ -205,7 +205,7 @@ fn load(q: Modulus, source: &[u64], dest: &mut [u64]) {
 
 /// The pair `(x+y, x-y)` modulo `p2 = 2p`, all inputs and outputs below `p2`.
 #[inline(always)]
-fn butterfly(x: u64, y: u64, p2: u64) -> (u64, u64) {
+const fn butterfly(x: u64, y: u64, p2: u64) -> (u64, u64) {
     let sum = x + y;
     let diff = x + p2 - y;
     (if sum >= p2 { sum - p2 } else { sum }, if diff >= p2 { diff - p2 } else { diff })

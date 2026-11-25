@@ -196,7 +196,7 @@ impl Str {
     }
 
     /// Where a four-byte string's [`Utf16Index`] lives: the end of its [`tail_size`].
-    fn utf16_index_ptr(&self) -> *mut Utf16Index {
+    const fn utf16_index_ptr(&self) -> *mut Utf16Index {
         let end = tail_size(self.has_inline_units(), self.length.get(), 4);
         // SAFETY: a four-byte allocation spans the whole tail (`storage_size`, `accumulate::append`).
         unsafe { self.tail().add(end - size_of::<Utf16Index>()).cast::<Utf16Index>().cast_mut() }
@@ -214,7 +214,7 @@ impl Str {
 
 /// Bytes after the fixed fields: the inline units and terminator, or the append-buffer
 /// prefix; a four-byte string's [`Utf16Index`] follows at the next 8-byte boundary.
-fn tail_size(inline: bool, length: usize, width: usize) -> usize {
+const fn tail_size(inline: bool, length: usize, width: usize) -> usize {
     let units = if inline {
         (length + 1) * width
     } else {
@@ -334,8 +334,10 @@ pub fn utf16_len(text: Gc<Str>) -> usize {
 }
 
 /// The `UTF-16` code unit at `index` of `text` (`JavaScript`'s `charCodeAt`), splitting astral
-/// code points into surrogate pairs; `None` when `index` is out of range. O(1) unless `text`
-/// holds an astral code point; then O(1) per step when walking it in order ([`utf16`]).
+/// code points into surrogate pairs; `None` when `index` is out of range.
+///
+/// O(1) unless `text` holds an astral code point; then O(1) per step when walking it in
+/// order ([`utf16`]).
 #[inline]
 pub fn utf16_unit_at(text: Gc<Str>, index: usize) -> Option<u16> {
     let Some((units, cache)) = text.utf16() else {
@@ -437,9 +439,10 @@ pub fn is_ascii(text: Gc<Str>) -> bool {
 }
 
 /// Return whether every code point is printable ASCII other than `"` and `\`, so a JSON
-/// encoder copies the string between quotes unchanged in any escaping mode. Computed on the
-/// first call and remembered in the string, like its hash: an object's property names are
-/// encoded again for every object that has them.
+/// encoder copies the string between quotes unchanged in any escaping mode.
+///
+/// Computed on the first call and remembered in the string, like its hash: an object's
+/// property names are encoded again for every object that has them.
 #[inline]
 pub fn json_plain(text: Gc<Str>) -> bool {
     let state = text.state.get();
@@ -716,8 +719,10 @@ pub fn from_code_points(rt: &mut Rt, points: &[u32]) -> PyResult<Value> {
 }
 
 /// Construct a string from a stream whose size and largest code point are already known,
-/// writing directly into its compact storage. The caller must yield exactly `length` code
-/// points with the stated maximum (including for strings containing lone surrogates).
+/// writing directly into its compact storage.
+///
+/// The caller must yield exactly `length` code points with the stated maximum (including
+/// for strings containing lone surrogates).
 pub fn from_sized_code_points(
     rt: &mut Rt,
     length: usize,
@@ -1075,9 +1080,10 @@ pub unsafe fn from_ascii_unchecked(rt: &mut Rt, units: &[u8]) -> PyResult<Value>
 pub const SMALL_INT_STRS: usize = 1024;
 
 /// The decimal spelling of `value` as an exact str: its digits are counted, then written
-/// straight into the allocation two per division (no scratch buffer, no copy). Values below
-/// [`SMALL_INT_STRS`] share one immutable str each, created on first use, which must never
-/// be written in place. Language-level digit limits are the caller's.
+/// straight into the allocation two per division (no scratch buffer, no copy).
+///
+/// Values below [`SMALL_INT_STRS`] share one immutable str each, created on first use, which
+/// must never be written in place. Language-level digit limits are the caller's.
 pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
     let magnitude = value.unsigned_abs();
     if value >= 0 && magnitude < 10 {
@@ -1732,8 +1738,10 @@ const fn is_low_surrogate(point: u32) -> bool {
 
 /// Whether JavaScript's concatenation of `left` then `right` forms a surrogate pair across
 /// the boundary: `left` ends with a lone high surrogate and `right` starts with a lone low
-/// one. JS strings are UTF-16, so that pair is one astral code point; Python keeps both
-/// code points. O(1); Latin-1 text never holds a surrogate.
+/// one.
+///
+/// JS strings are UTF-16, so that pair is one astral code point; Python keeps both code
+/// points. O(1); Latin-1 text never holds a surrogate.
 #[inline]
 pub fn joins_surrogates(left: Gc<Str>, right: Gc<Str>) -> bool {
     if left.width() == 1 || right.width() == 1 {
@@ -1774,7 +1782,7 @@ fn decoded_points(text: Gc<Str>) -> impl Iterator<Item = u32> {
     })
 }
 
-fn combine_surrogates(high: u32, low: u32) -> u32 {
+const fn combine_surrogates(high: u32, low: u32) -> u32 {
     0x1_0000 + ((high - 0xD800) << 10) + (low - 0xDC00)
 }
 
@@ -1876,9 +1884,11 @@ unsafe fn repeat_prefix(output: *mut u8, mut filled: usize, total: usize) {
     }
 }
 
-/// The JavaScript string of the strs `parts` concatenated: their code points in order with
-/// every high surrogate directly followed by a low surrogate combined into one astral code
-/// point, as UTF-16 concatenation reads them. Non-strs are skipped.
+/// The JavaScript string of the strs `parts` concatenated.
+///
+/// Their code points in order, with every high surrogate directly followed by a low
+/// surrogate combined into one astral code point, as UTF-16 concatenation reads them.
+/// Non-strs are skipped.
 ///
 /// # Errors
 /// Allocation failures.
@@ -1948,8 +1958,10 @@ pub fn concat_utf16(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Valu
 }
 
 /// JavaScript's `left + text.slice(start, end)` after integer conversion of the bounds,
-/// without a temporary substring. Both strings stay rooted across the allocation, even
-/// when an optimized copy only needs their (possibly out-of-line) payloads afterwards.
+/// without a temporary substring.
+///
+/// Both strings stay rooted across the allocation, even when an optimized copy only needs
+/// their (possibly out-of-line) payloads afterwards.
 pub fn append_utf16_substring(
     rt: &mut Rt, left: Gc<Str>, text: Gc<Str>, start: i64, end: i64,
 ) -> PyResult<Value> {

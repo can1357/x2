@@ -92,7 +92,7 @@ impl DictShape {
     /// True when the physical shape word is exactly the plain-table marker, i.e. a
     /// materialized exact dict with only string slots at inline offsets.
     #[inline(always)]
-    pub fn plain_table(&self) -> bool {
+    pub const fn plain_table(&self) -> bool {
         self.0.get() == Self::PLAIN_TABLE
     }
 
@@ -105,19 +105,19 @@ impl DictShape {
 
     /// Complete immutable key layout; zero when key identity, arity or order could vary.
     #[inline(always)]
-    pub fn get(&self) -> u16 {
+    pub const fn get(&self) -> u16 {
         let bits = self.0.get();
         if bits < Self::SYMBOL_SUFFIX { bits } else { 0 }
     }
 
     /// Layout of the exact string keys, independent of a JS symbol suffix.
     #[inline(always)]
-    pub fn strings(&self) -> u16 {
+    pub const fn strings(&self) -> u16 {
         self.0.get() & !Self::SYMBOL_SUFFIX
     }
 
     #[inline(always)]
-    fn projected(&self) -> bool {
+    const fn projected(&self) -> bool {
         self.0.get() > Self::SYMBOL_SUFFIX
     }
 
@@ -133,8 +133,8 @@ pub struct Dict {
     header: GcHeader,
     /// Layout, collision and dependency flags; see the `MODE_*` constants.
     mode: Cell<u8>,
-    /// C API watch mask while MODE_WATCHED, otherwise a shared named-layout id
-    /// *only* while shape == PLAIN_TABLE. Neither use overlaps the other's guard.
+    /// C API watch mask while `MODE_WATCHED`, otherwise a shared named-layout id
+    /// *only* while shape == `PLAIN_TABLE`. Neither use overlaps the other's guard.
     watchers: Cell<u8>,
     /// A nonzero literal shape identifies the ordered string keys and their entry indices
     /// within this runtime, NOT the dict or its storage. Zero is never a cache hit.
@@ -294,9 +294,11 @@ pub const MODE_WATCHED: u8 = 2;
 pub const MODE_JIT: u8 = 4;
 /// [`Dict::mode`] bit: an insertion probed past another bucket; flags are initialized.
 pub const MODE_COLLISIONS: u8 = 8;
-/// The allocation uses inline value words. Alone this means a shared frozen template;
-/// together with `MODE_DETACHED` only the string prefix is inline. The latter combination
-/// also routes structural writes through the slow path without taxing ordinary inserts.
+/// The allocation uses inline value words.
+///
+/// Alone this means a shared frozen template; together with `MODE_DETACHED` only the string
+/// prefix is inline. The latter combination also routes structural writes through the slow
+/// path without taxing ordinary inserts.
 pub const MODE_INLINE: u8 = 16;
 /// The embedded dictionary of a sealed literal template.
 pub const MODE_TEMPLATE: u8 = 32;
@@ -344,8 +346,10 @@ pub fn set_metadata(rt: &mut Rt, dict: Gc<Dict>, metadata: Gc<Dict>) -> PyResult
 }
 
 /// The descriptor table for a JS symbol data property, if the receiver still has a
-/// projected string shape. Re-version the complete keys/descriptor layout, but keep
-/// the shape: no string read, write, or prototype lookup is intercepted by this edit.
+/// projected string shape.
+///
+/// Re-version the complete keys/descriptor layout, but keep the shape: no string read,
+/// write, or prototype lookup is intercepted by this edit.
 pub fn symbol_data_metadata(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<Option<Gc<Dict>>> {
     if !dict.shape.projected() {
         return Ok(None);
@@ -374,11 +378,12 @@ pub fn symbol_data_metadata(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<Option<Gc<D
     Ok(Some(data))
 }
 
-/// Whether raw reads might bypass a JavaScript getter on this mapping. Conservative: a
-/// metadata-bearing receiver is uncacheable after any storage change, and an uncacheable
-/// mapping may run getter code, so it never takes a raw read cache. A builtin prototype's
-/// intrinsic accessor (`Object.prototype.__proto__`) is not counted: caches over prototypes
-/// decline it by key (`vm::js_runtime::is_accessor`).
+/// Whether raw reads might bypass a JavaScript getter on this mapping.
+///
+/// Conservative: a metadata-bearing receiver is uncacheable after any storage change, and an
+/// uncacheable mapping may run getter code, so it never takes a raw read cache. A builtin
+/// prototype's intrinsic accessor (`Object.prototype.__proto__`) is not counted: caches over
+/// prototypes decline it by key (`vm::js_runtime::is_accessor`).
 #[inline]
 pub fn has_accessors(dict: Gc<Dict>) -> bool {
     dict.mode.get() & MODE_METADATA != 0 && dict.keys_version.get() == KEYS_UNCACHEABLE
@@ -470,7 +475,7 @@ impl Dict {
     /// Auxiliary JavaScript property state ([`metadata`]) attached at the receiver's own
     /// private table. An inline receiver shares the template's table and owns none.
     #[inline(always)]
-    fn attached_metadata(&self) -> Option<Gc<Dict>> {
+    fn attached_metadata(&self) -> Option<Gc<Self>> {
         if self.mode.get() & MODE_METADATA == 0 {
             None
         } else {
@@ -556,7 +561,7 @@ impl Dict {
     }
 
     fn mark_symbol_suffix(&self, shape: u16) {
-        debug_assert!(self.mode.get() & (MODE_GENERAL | MODE_DETACHED) == MODE_GENERAL | MODE_DETACHED);
+        debug_assert_eq!(self.mode.get() & (MODE_GENERAL | MODE_DETACHED), MODE_GENERAL | MODE_DETACHED);
         self.mode.set(self.mode.get() | MODE_INLINE);
         self.shape.set(shape | DictShape::SYMBOL_SUFFIX);
     }
@@ -744,7 +749,7 @@ impl Dict {
     }
 
     #[inline]
-    fn probe_flags(&self) -> *mut u8 {
+    const fn probe_flags(&self) -> *mut u8 {
         let table = self.writable();
         table.indices.get().wrapping_sub(table.slots.get())
     }
@@ -790,7 +795,7 @@ impl Dict {
         }
     }
 
-    fn set_bucket(&self, slot: usize, entry: usize) {
+    const fn set_bucket(&self, slot: usize, entry: usize) {
         let table = self.writable();
         // SAFETY: probes supply slots within this exclusively owned index allocation.
         unsafe { index::store(table.indices.get(), slot, index_width(table.slots.get()), entry) };
@@ -1854,8 +1859,10 @@ fn set_entry_value(rt: &Rt, dict: Gc<Dict>, index: usize, value: Value) {
 }
 
 /// Certify that this materialized exact dict contains only string and identity-symbol
-/// keys, and that foreign metadata, if present, applies only to symbols. Exact JS
-/// named reads and overwrites then need no descriptor or arbitrary Python comparison.
+/// keys, and that foreign metadata, if present, applies only to symbols.
+///
+/// Exact JS named reads and overwrites then need no descriptor or arbitrary Python
+/// comparison.
 pub fn learn_plain_table(rt: &Rt, dict: Gc<Dict>) -> bool {
     if dict.shape.plain_table() { return true; }
     if dict.shape.strings() != 0 || dict.ty() != rt.ty(BuiltinType::Dict)
@@ -1913,10 +1920,12 @@ pub fn plain_entry(dict: Gc<Dict>, index: u32, name: Value) -> Option<Value> {
     // SAFETY: a materialized table with a checked index: key and value are the
     // last two words of both entry formats, including a deleted entry's hole.
     let pair = unsafe { table.entries.get().add((index as usize + 1) * words - 2) };
+    // SAFETY: `pair` is the entry's key word, inside the table (above).
     let key = unsafe { pair.read() };
     if key != name && string::eq_short(Gc::<Str>::exact(key)?, Gc::<Str>::exact(name)?) != Some(true) {
         return None;
     }
+    // SAFETY: the entry's value word directly follows its key word.
     Some(unsafe { pair.add(1).read() })
 }
 
@@ -1925,9 +1934,11 @@ pub const IDENTITY_SCAN: usize = 8;
 
 /// The value of the entry whose key is `key` itself in a literal's dict or a certified
 /// plain table: entry `hint` first, then, in a dict of at most [`IDENTITY_SCAN`] entries,
-/// every entry. No hash and no comparison, so `None` says only that no key is that very
-/// object (an equal key in another object is not looked for); interned names and the keys
-/// `Object.keys` hands out hit. Any other dict gives `None`. Never calls anything.
+/// every entry.
+///
+/// No hash and no comparison, so `None` says only that no key is that very object (an equal
+/// key in another object is not looked for); interned names and the keys `Object.keys` hands
+/// out hit. Any other dict gives `None`. Never calls anything.
 #[inline(always)]
 pub fn get_identical(dict: Gc<Dict>, key: Value, hint: u32) -> Option<Value> {
     let inline = dict.inline();
@@ -2234,7 +2245,7 @@ struct TableView {
 impl TableView {
     /// The view of `dict`'s current table; `dict.slots` must be nonzero.
     #[inline(always)]
-    fn of(dict: &Dict) -> Self {
+    const fn of(dict: &Dict) -> Self {
         let table = dict.key_metadata().expect("nonempty dict key table");
         let general = dict.general();
         Self {
@@ -2499,8 +2510,10 @@ pub fn set_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option
 }
 
 /// A trace has proved the JS receiver/prototype assignment protocol, but not the
-/// current key's identity. Preserve JS canonicalization for fresh string names;
-/// decline user comparison and lazy-import invalidation before any mutation.
+/// current key's identity.
+///
+/// Preserve JS canonicalization for fresh string names; decline user comparison and
+/// lazy-import invalidation before any mutation.
 pub fn set_js_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option<PyResult<()>> {
     if rt.is_lazy_import(value) { return None; }
     set_fast_mode::<true>(rt, dict, key, value)
@@ -3023,7 +3036,7 @@ pub fn clear(rt: &mut Rt, dict: Gc<Dict>) {
             mutations: mutations.into(),
             metadata: Cell::new(metadata),
             ..Table::default()
-        }) };
+        }); };
     } else if metadata.is_some() {
         // A compact receiver whose attached metadata must survive keeps an empty private
         // table: dropping the descriptor would drop the traced property state with it.
