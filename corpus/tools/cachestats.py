@@ -3,7 +3,7 @@
 Format (docs/contracts/caches.md §5), one line per site kind, then one per opcode the interpreter
 executed, each starting with ``cache-stats ``::
 
-    cache-stats kind=<attr|global|call|item|iter> specialised=<int> failed=<int> hits=<int> misses=<int> despecialised=<int> disabled=<int> hit_rate=<float|nan>
+    cache-stats kind=<attr|global|call|item|iter|js-binop> specialised=<int> failed=<int> hits=<int> misses=<int> despecialised=<int> disabled=<int> hit_rate=<float|nan>
     cache-stats op=<NAME> executions=<int>
 
 ``hit_rate`` is informational; totals recompute it from ``hits`` and ``misses``. Opcode lines are
@@ -16,8 +16,8 @@ import re
 
 PREFIX = "cache-stats "
 COUNTERS = ("specialised", "failed", "hits", "misses", "despecialised", "disabled")
-KINDS = ("attr", "global", "call", "item", "iter")
-LINE = re.compile(r"cache-stats kind=(\w+)((?: \w+=\S+)*)")
+KINDS = ("attr", "global", "call", "item", "iter", "js-binop")
+LINE = re.compile(r"cache-stats kind=([\w-]+)((?: \w+=\S+)*)")
 OP_LINE = re.compile(r"cache-stats op=\w+ executions=\d+")
 
 Totals = dict[str, dict[str, int]]
@@ -72,7 +72,7 @@ def table(totals: Totals) -> list[str]:
         counters = totals[kind]
         rate = hit_rate(counters)
         shown = "-" if rate is None else f"{rate * 100:.2f}%"
-        lines.append(f"{kind:7} hit rate {shown:>8}  " + " ".join(f"{name}={counters[name]}" for name in COUNTERS))
+        lines.append(f"{kind:8} hit rate {shown:>8}  " + " ".join(f"{name}={counters[name]}" for name in COUNTERS))
     return lines
 
 

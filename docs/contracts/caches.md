@@ -474,7 +474,7 @@ hex, up to 64 bits), `--cache-stats`; the corpus runner passes them through (`X2
 - **`--cache-stats`**: the thread runs the `COUNTING` threaded table / `COUNT` `match` driver,
   which count executions per opcode byte (not under `--step-reenter`); an exit hook prints on
   stderr, after `atexit` callbacks and the final flush, exactly one line per site kind:
-  `cache-stats kind=<attr|global|call|item|iter> specialised=N failed=N hits=N misses=N
+  `cache-stats kind=<attr|global|call|item|iter|js-binop> specialised=N failed=N hits=N misses=N
   despecialised=N disabled=N hit_rate=R` (decimal integers; `hits` = executions of the kind's
   quickened forms − `misses`; `R` a percentage with one decimal, or `-`), then one line per
   opcode byte the counting driver executed, in byte order: `cache-stats op=NAME executions=N`

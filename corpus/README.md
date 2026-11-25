@@ -157,7 +157,7 @@ count), `--timeout=S` (default 30 per test, 300 with `--gc-stress`, `--gc-verify
 times out, so the processes it leaves behind die with it.
 
 With `--cache-stats`, x2 prints its inline-cache report to stderr at exit, one line per site kind:
-`cache-stats kind=<attr|global|call|item|iter> specialised=N failed=N hits=N misses=N
+`cache-stats kind=<attr|global|call|item|iter|js-binop> specialised=N failed=N hits=N misses=N
 despecialised=N disabled=N hit_rate=R`, then one line per opcode the interpreter executed:
 `cache-stats op=NAME executions=N`. These lines never take part in the comparison (stdout is
 compared, and exception detection skips them); `run.py` sums the kind lines over all tests, prints the
