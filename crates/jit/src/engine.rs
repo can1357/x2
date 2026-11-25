@@ -1327,39 +1327,37 @@ impl Engine {
 
     fn reclaim_baseline(&self, tier: &crate::baseline::Tier) {
         tier.release_pending();
-        if tier.take_full() {
-            self.dump_trace(format_args!("flush baseline (machine-code area full)"));
-            self.release_baseline(true);
+        if let Some(window) = tier.cold_window() {
+            self.dump_trace(format_args!("evict baseline (machine-code area full): {} bytes", window.len()));
+            self.release_baseline(Some(window));
         }
     }
 
     /// Unpatch all baseline anchors before retiring the area. Running and parked
     /// activations retain the old records and code until their last return.
-    fn release_baseline(&self, capacity: bool) {
+    fn release_baseline(&self, window: Option<core::ops::Range<usize>>) {
         let Some(tier) = &self.baseline else {
             return;
         };
         let anchors: Vec<AnchorEntry> = {
             let mut state = self.state.borrow_mut();
-            let anchors = state
-                .anchors
-                .values()
-                .filter(|anchor| anchor.trace == BASELINE_ANCHOR)
-                .copied()
-                .collect();
-            state
-                .anchors
-                .retain(|_, anchor| anchor.trace != BASELINE_ANCHOR);
-            anchors
+            state.anchors.extract_if(|_, anchor| {
+                anchor.trace == BASELINE_ANCHOR && window.as_ref().is_none_or(|w| tier.in_window(anchor.code, w))
+            }).map(|(_, anchor)| anchor).collect()
+
         };
         for anchor in anchors {
             let at = anchor.code.at(anchor.offset);
             self.forget_anchor(at.addr());
             unpatch_anchor(anchor.code, anchor.offset, anchor.saved);
-            if capacity && anchor.offset == 0 {
+            if window.is_some() && anchor.offset == 0 {
                 // The old compiled caller may have parked this entry at u16::MAX.
                 // SAFETY: the collected anchor retains the code and its counter.
                 unsafe { *anchor.code.entry_counter() = tier.entry_threshold };
+            }
+            if window.is_some() && anchor.code.loops().binary_search(&anchor.offset).is_ok() {
+                // SAFETY: a collected anchor keeps its code and backedge counter live.
+                unsafe { *anchor.code.loop_counter(anchor.offset) = tier.loop_threshold };
             }
             if anchor.offset != 0
                 && let Some((_, table)) = self.loop_slots.borrow().get(&anchor.code.as_ptr().addr())
@@ -1367,7 +1365,7 @@ impl Engine {
                 table[anchor.code.jit_slot_index(at)].set(core::ptr::null());
             }
         }
-        tier.flush();
+        tier.retire(window);
     }
 
     /// The installed trace `id`.
@@ -5135,7 +5133,7 @@ impl JitEngine for Engine {
     fn flush(&self, _vm: &mut VmThread) {
         self.dump_summary();
         self.release_all();
-        self.release_baseline(false);
+        self.release_baseline(None);
         self.count(|stats| &mut stats.flushes);
         self.dump_trace(format_args!("flush"));
     }

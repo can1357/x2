@@ -933,6 +933,16 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         PairAddr::Offset(Gpr::FP, F_BASE),
     ));
     asm.ldr(INTERP, Gpr::FP, F_INTERP);
+    // Only a run that reached its stop returns to its site. All other outcomes
+    // leave through the same runtime targets regardless of the calling function.
+    let stopped = asm.label();
+    asm.put(a::cmn_imm(X, X0, RUN_STOP_NEG, false));
+    asm.b_cond(Cond::Eq, stopped);
+    asm.put(a::cmn_imm(X, X0, 1, false));
+    asm.b_cond(Cond::Ne, exit_word);
+    asm.put(a::ldst_pair(PairOp::LdpX, X0, BASE, PairAddr::Offset(TH, TH_PC)));
+    asm.b(Target::Label(transfer));
+    asm.bind(stopped);
     asm.ldr(Gpr::LR, Gpr::FP, F_LR);
     asm.put(a::branch_reg(BranchReg::Ret, Gpr::LR));
 
@@ -967,9 +977,14 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
 
     // The recompilation's Rust half, likewise.
     asm.bind(recompile_stub);
+    asm.mov(X0, SHARED);
+    asm.mov(X1, TH);
+    asm.mov(X3, BASE);
+    asm.mov(X4, Gpr::ZR);
     let recompile_fn: HelperFn = recompile;
     asm.imm(X16, (recompile_fn as usize) as u64);
-    asm.put(a::branch_reg(BranchReg::Br, X16));
+    asm.put(a::branch_reg(BranchReg::Blr, X16));
+    asm.b(Target::Label(leave));
 
     // The trace entry's Rust half, likewise.
     asm.bind(trace_stub);
@@ -1052,6 +1067,110 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         asm.put(a::branch_reg(BranchReg::Ret, Gpr::LR));
         entry
     });
+    let returns = [false, true].map(|value| {
+        let (entry, slow) = (asm.label(), asm.label());
+        asm.bind(entry);
+        let cont = asm.label();
+        asm.put(a::ldst_pair(PairOp::LdpX, X11, X9, PairAddr::Offset(BASE, CALLER_BASE)));
+        asm.put(a::tst_imm(X, X9, 3));
+        asm.b_cond(Cond::Ne, cont);
+        asm.ldr(X10, BASE, INFO);
+        asm.tbz(true, X10, INFO_FRAME_OBJECT_BIT, slow);
+        asm
+            .put(a::logical_imm(Logic::And, X, X12, X10, 0xffff));
+        asm.put(a::ldst(
+            IntMem::StrX,
+            X0,
+            Addr::Index(X11, X12, IndexExt::Lsl, true),
+        ));
+        asm.mem(IntMem::LdrW, X13, TH, TH_DEPTH);
+        asm.put(a::add_imm(AddSub::Sub, W, X13, X13, 1, false));
+        asm.mem(IntMem::StrW, X13, TH, TH_DEPTH);
+        asm.mov(BASE, X11);
+        asm.mov(X0, X9);
+        asm.b(Target::Label(transfer));
+        asm.bind(cont);
+        asm.put(a::logical_imm(Logic::And, X, X12, X9, 3));
+        let continuation = asm.label();
+        asm.put(a::cmp_imm(X, X12, abi::FrameKind::Entry as u32, false));
+        asm.b_cond(Cond::Ne, continuation);
+        // Returning to the native driver: no guest caller destination or tier transfer.
+        asm.ldr(X10, BASE, INFO);
+        asm.tbz(true, X10, INFO_FRAME_OBJECT_BIT, slow);
+        asm.mem(IntMem::LdrW, X13, TH, TH_DEPTH);
+        asm.put(a::add_imm(AddSub::Sub, W, X13, X13, 1, false));
+        asm.mem(IntMem::StrW, X13, TH, TH_DEPTH);
+        asm.b(Target::Label(exit_word));
+        asm.bind(continuation);
+        asm.put(a::cmp_imm(X, X12, abi::FrameKind::Cont as u32, false));
+        asm.b_cond(Cond::Ne, slow);
+        asm.ldr(X10, BASE, INFO);
+        asm.tbz(true, X10, INFO_FRAME_OBJECT_BIT, slow);
+        asm.put(a::shift_imm(Shift::Lsr, W, X12, X10, 16));
+        let receiver = asm.label();
+        if !value {
+            // CONT_JS_NEW is an extended id: CONT_EMIT has the same low nibble.
+            asm.put(a::cmp_imm(W, X12, u32::from(vm::frame::CONT_JS_NEW), false));
+            asm.b_cond(Cond::Eq, receiver);
+        }
+        asm.put(a::logical_imm(
+            Logic::And,
+            X,
+            X12,
+            X12,
+            u64::from(vm::frame::CONT_ID_MASK),
+        ));
+        let operator = asm.label();
+        asm.put(a::cmp_imm(
+            X,
+            X12,
+            u32::from(vm::frame::CONT_OPERATOR),
+            false,
+        ));
+        asm.b_cond(Cond::Eq, operator);
+        asm
+            .put(a::cmp_imm(X, X12, u32::from(vm::frame::CONT_INIT), false));
+        asm.b_cond(Cond::Ne, slow);
+        if value {
+            asm.imm(X16, NONE);
+            asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+            asm.b_cond(Cond::Ne, slow);
+        }
+        // JS `new` receiving None, or a successful Python __init__: the saved instance
+        // directly below the header is the call result (vm::frame::return_cont).
+        asm.bind(receiver);
+        asm
+            .ldr(X0, BASE, -((abi::FRAME_HEADER_SLOTS as i64 + 1) * 8));
+        let popped = asm.label();
+        asm.b(Target::Label(popped));
+        // A binary operator's special method (`CONT_OPERATOR`, not a comparison) whose result
+        // is not `NotImplemented`: the result is the instruction's value
+        // (`number::operand_resume`).
+        asm.bind(operator);
+        let compare = 16 + vm::dunder::COMPARE_BIT.trailing_zeros();
+        asm.tbz(true, X10, compare, slow);
+        asm.imm(X16, Value::NOT_IMPLEMENTED.to_bits());
+        asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        asm.b_cond(Cond::Eq, slow);
+        // `x0` goes to the destination of the caller's instruction, which ends at `ret`.
+        asm.bind(popped);
+        asm
+            .put(a::logical_imm(Logic::And, X, X12, X10, 0xffff));
+        asm.put(a::ldst(
+            IntMem::StrX,
+            X0,
+            Addr::Index(X11, X12, IndexExt::Lsl, true),
+        ));
+        asm.mem(IntMem::LdrW, X13, TH, TH_DEPTH);
+        asm.put(a::add_imm(AddSub::Sub, W, X13, X13, 1, false));
+        asm.mem(IntMem::StrW, X13, TH, TH_DEPTH);
+        asm.mov(BASE, X11);
+        asm.put(a::logical_imm(Logic::And, X, X0, X9, !3));
+        asm.b(Target::Label(transfer));
+        asm.bind(slow);
+        asm.put(a::branch_reg(BranchReg::Ret, Gpr::LR));
+        entry
+    });
     // Each site passes the Rust leaf's ABI. A native hit returns straight to the site;
     // a miss tail-calls the existing runtime probe with its arguments unchanged.
     let js_slots = js::Slot::ALL.map(|slot| {
@@ -1100,6 +1219,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
             sample: at(sample_stub),
             js_slots: js_slots.map(at),
             js_calls: js_calls.map(at),
+            returns: returns.map(at),
         },
     ))
 }
@@ -1204,9 +1324,8 @@ struct Compiler<'a, 'b> {
     to_leave: Label,
     /// After a generic step that left the driver: `x0` holds the word.
     to_word: Label,
-    /// After a generic run that did not reach its stop: `x0` holds `STEP_EXIT` (the boundary
-    /// is published) or a driver word.
-    to_exited: Label,
+    /// Bodies whose run stops are known only once all templates have been selected.
+    pending: Vec<(Label, usize, usize, bool)>,
     /// The instructions compiled as generic steps, with their (quickened) opcodes.
     generic: Vec<(usize, Op)>,
     /// The generic runs found by the first pass.
@@ -1216,25 +1335,13 @@ struct Compiler<'a, 'b> {
     returns: Vec<bool>,
 }
 
-/// Compiles the code object `input` describes: a first pass finds the generic instructions,
-/// a second one hands each run of them to the interpreter in one generic step
-/// (`--baseline-stress` steps each instruction alone).
+/// Emit each template once. Generic entries and template misses use cold bodies;
+/// bind those after selection, when adjacent generic instructions can be coalesced.
 pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
-    let first = compile(input, Runs::default())?;
-    if input.stress || first.generic.is_empty() {
-        return Some(first);
-    }
-    let runs = Runs::of(input.canon, &first.generic)?;
-    compile(input, runs)
-}
-
-/// One pass of [`assemble`] with the generic runs `runs` (empty: every step runs one
-/// instruction).
-fn compile(input: &Input<'_>, runs: Runs) -> Option<Assembled> {
     let words = input.canon.len();
     let mut asm = Asm::new();
     let pcs: Vec<Label> = (0..=words).map(|_| asm.label()).collect();
-    let [to_transfer, to_continue, to_leave, to_word, to_exited] =
+    let [to_transfer, to_continue, to_leave, to_word] =
         core::array::from_fn(|_| asm.label());
     let mut compiler = Compiler {
         asm,
@@ -1245,9 +1352,9 @@ fn compile(input: &Input<'_>, runs: Runs) -> Option<Assembled> {
         to_continue,
         to_leave,
         to_word,
-        to_exited,
+        pending: Vec::new(),
         generic: Vec::new(),
-        runs,
+        runs: Runs::default(),
         returns: return_pcs(input.canon),
     };
     compiler.asm.bind(to_transfer);
@@ -1258,16 +1365,6 @@ fn compile(input: &Input<'_>, runs: Runs) -> Option<Assembled> {
     compiler.asm.b(Target::Far(Far::Leave));
     compiler.asm.bind(to_word);
     compiler.asm.b(Target::Far(Far::ExitWord));
-    compiler.asm.bind(to_exited);
-    compiler.asm.put(a::cmn_imm(X, X0, 1, false));
-    compiler.asm.b_cond(Cond::Ne, to_word);
-    compiler.asm.put(a::ldst_pair(
-        PairOp::LdpX,
-        X0,
-        BASE,
-        PairAddr::Offset(TH, TH_PC),
-    ));
-    compiler.asm.b(Target::Far(Far::Transfer));
     let mut starts = Vec::new();
     let mut pc = 0;
     while pc < words {
@@ -1284,7 +1381,22 @@ fn compile(input: &Input<'_>, runs: Runs) -> Option<Assembled> {
     let end = compiler.pcs[words];
     compiler.asm.bind(end);
     compiler.asm.put(Ok(a::brk(0)));
-    let pcs = compiler.pcs.clone();
+    if !input.stress && !compiler.generic.is_empty() {
+        compiler.runs = Runs::of(input.canon, &compiler.generic)?;
+    }
+    compiler.asm.section = Section::Cold;
+    for (label, pc, len, miss) in core::mem::take(&mut compiler.pending) {
+        compiler.asm.bind(label);
+        let next = pc + len;
+        let (stop, quickening) = compiler.runs.at(if miss { next } else { pc }).unwrap_or_else(|| {
+            let count = !miss && input.exec_op(pc).or_else(|| input.canon[pc].op()).is_some_and(quickens);
+            (next, u32::from(count))
+        });
+        if quickening != 0 { compiler.count_misses(pc, quickening); }
+        compiler.emit_step(pc, len, miss, stop);
+        compiler.asm.b(Target::Label(compiler.pcs[stop]));
+    }
+    let pcs = compiler.pcs;
     let generic = core::mem::take(&mut compiler.generic);
     let (bytes, positions, far, pool) = compiler.asm.finish()?;
     let mut map = vec![0_u32; words];
@@ -1435,7 +1547,9 @@ impl Compiler<'_, '_> {
         };
         if !done {
             self.generic.push((pc, op));
-            self.generic_run(pc, len, op);
+            let label = self.asm.label();
+            self.asm.b(Target::Label(label));
+            self.pending.push((label, pc, len, false));
         }
     }
 
@@ -1459,24 +1573,6 @@ impl Compiler<'_, '_> {
         self.asm.branch(a::bl(0), Target::Far(Far::Sample));
         self.asm.b(Target::Label(back));
         self.asm.section = section;
-    }
-
-    /// The generic instruction at `pc` (quickened opcode `op`) and the rest of its run in one
-    /// step, then the run's stop. Canonical forms that quicken later count their executions
-    /// as misses first, so a site that specialises after compilation gets its template on
-    /// recompilation.
-    fn generic_run(&mut self, pc: usize, len: usize, op: Op) {
-        let (stop, quickening) = self
-            .runs
-            .at(pc)
-            .unwrap_or_else(|| (pc + len, u32::from(quickens(op))));
-        if quickening > 0 {
-            self.count_misses(pc, quickening);
-        }
-        self.emit_step(pc, len, false, stop);
-        if stop != pc + len {
-            self.asm.b(Target::Label(self.pcs[stop]));
-        }
     }
 
     /// Adds `count` to the inline-cache misses; crossing [`RECOMPILE_MISSES`] compiles the code
@@ -1516,13 +1612,8 @@ impl Compiler<'_, '_> {
     /// Calls [`super::recompile`] for the instruction at `pc` (nothing of it has run), then
     /// the transfer to it.
     fn recompile_call(&mut self, pc: usize) {
-        self.asm.mov(X0, SHARED);
-        self.asm.mov(X1, TH);
         self.asm.add_const(X2, KBASE, self.delta(pc));
-        self.asm.mov(X3, BASE);
-        self.asm.mov(X4, Gpr::ZR);
-        self.asm.branch(a::bl(0), Target::Far(Far::Recompile));
-        self.asm.b(Target::Label(self.to_leave));
+        self.asm.b(Target::Far(Far::Recompile));
     }
 
     /// The execution-copy address of word `pc`, relative to KBASE.
@@ -1571,11 +1662,11 @@ impl Compiler<'_, '_> {
     /// publishing what they need as in the interpreter. Then the tier's registers come back
     /// from the activation frame, and the handlers' `RUN_STOP` (the stop reached in the same
     /// frame, the tier allowed) continues; anything else goes to the transfer or leaves the
-    /// driver (`to_exited`). An anchor byte at a loop header, the entry or a call's return address
+    /// driver. An anchor byte at a loop header, the entry or a call's return address
     /// runs its canonical word instead (no saved-byte lookup).
     fn quick_step(&mut self, pc: usize, stop: usize) {
         self.asm.add_const(HPC, KBASE, self.delta(pc) + 4);
-        self.asm.add_const(X17, KBASE, self.delta(stop));
+        self.asm.add_const(X17, HPC, ((stop - pc - 1) * 4) as i64);
         let loops = self.input.code.loops();
         let header = pc <= 1
             || self.returns[pc]
@@ -1593,9 +1684,7 @@ impl Compiler<'_, '_> {
         } else {
             self.asm.branch(a::bl(0), Target::Far(Far::Run));
         }
-        let exited = self.to_exited;
-        self.asm.put(a::cmn_imm(X, X0, RUN_STOP_NEG, false));
-        self.asm.b_cond(Cond::Ne, exited);
+
     }
 
     /// The instruction's slow path: its generic step in the cold section, together with the
@@ -1604,17 +1693,8 @@ impl Compiler<'_, '_> {
         if let Some(label) = self.slow[pc] {
             return label;
         }
-        let (stop, quickening) = self.runs.at(pc + len).unwrap_or((pc + len, 0));
         let label = self.asm.label();
-        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
-        self.asm.bind(label);
-        if quickening > 0 {
-            self.count_misses(pc, quickening);
-        }
-        self.emit_step(pc, len, true, stop);
-        let next = self.pcs[stop];
-        self.asm.b(Target::Label(next));
-        self.asm.section = section;
+        self.pending.push((label, pc, len, true));
         self.slow[pc] = Some(label);
         label
     }
@@ -2000,48 +2080,20 @@ impl Compiler<'_, '_> {
 
     /// `ToBoolean` of the live JS value in X0.
     fn js_truth(&mut self, truthy: Label, falsy: Label) {
-        self.asm.tag(X2, X0);
-        self.asm.cmp_tag(X2, INT_HI);
-        let (float, nonnumber, string) = (self.asm.label(), self.asm.label(), self.asm.label());
-        self.asm.b_cond(Cond::Lo, float);
-        self.asm.b_cond(Cond::Hi, nonnumber);
-        self.asm.put(a::shift_imm(Shift::Lsl, X, X2, X0, 17));
-        self.asm.cbz(false, X, X2, falsy);
-        self.asm.b(Target::Label(truthy));
-        self.asm.bind(float);
-        self.asm.put(a::fmov_from_gpr(D0, X0));
-        self.asm.put(Ok(a::fcmp(false, D0, None)));
-        self.asm.b_cond(Cond::Vs, falsy);
-        self.asm.b_cond(Cond::Eq, falsy);
-        self.asm.b(Target::Label(truthy));
+        // FALSE and TRUE differ only in the low bit. Branch directly on boolean
+        // predicates; keep the full tagged-value dispatch in one GC-free leaf.
+        let other = self.asm.label();
+        self.asm.imm(X16, FALSE);
+        self.asm.put(a::logical_reg(Logic::Eor, X, X2, X0, X16, Shift::Lsl, 0));
+        self.asm.put(a::cmp_imm(X, X2, 1, false));
+        self.asm.b_cond(Cond::Hi, other);
+        self.asm.b_cond(Cond::Eq, truthy);
+        self.asm.b(Target::Label(falsy));
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
-        self.asm.bind(nonnumber);
-        self.asm.cmp_tag(X2, STR_HI);
-        self.asm.b_cond(Cond::Eq, string);
-        self.asm.cmp_tag(X2, HEAP_HI);
-        let object = self.asm.label();
-        self.asm.b_cond(Cond::Hi, truthy);
-        self.asm.b_cond(Cond::Eq, object);
-        for value in [FALSE, NONE, UNDEFINED] {
-            self.asm.imm(X16, value);
-            self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
-            self.asm.b_cond(Cond::Eq, falsy);
-        }
-        self.asm.b(Target::Label(truthy));
-        self.asm.bind(object);
-        self.asm.put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
-        self.asm.mem(IntMem::Ldrb, X4, X3, HDR_KIND);
-        self.asm.put(a::cmp_imm(W, X4, ObjKind::BigInt as u32, false));
-        self.asm.b_cond(Cond::Ne, truthy);
+        self.asm.bind(other);
         self.call_leaf(js::truthy as *const ());
-        self.asm.cbz(false, X, X0, falsy);
-        self.asm.b(Target::Label(truthy));
-        self.asm.bind(string);
-        self.asm
-            .put(a::logical_imm(Logic::And, X, X3, X0, Value::PAYLOAD_MASK));
-        self.asm.ldr(X4, X3, STR_LENGTH);
-        self.asm.cbz(false, X, X4, falsy);
-        self.asm.b(Target::Label(truthy));
+        self.asm.cbz(true, X, X0, truthy);
+        self.asm.b(Target::Label(falsy));
         self.asm.section = section;
     }
 
@@ -2409,10 +2461,10 @@ impl Compiler<'_, '_> {
             section = Some(core::mem::replace(&mut self.asm.section, Section::Cold));
             self.asm.bind(miss);
         }
-        self.asm.mov(X0, TH);
         if let Some(slot) = js::Slot::of(op) {
             self.asm.branch(a::bl(0), Target::Far(Far::JsSlot(slot)));
         } else {
+            self.asm.mov(X0, TH);
             self.call_leaf(plan.helper);
         }
         self.asm.imm(X16, super::MISS);
@@ -2752,105 +2804,10 @@ impl Compiler<'_, '_> {
             }
             None => self.asm.imm(X0, NONE),
         }
-        let cont = self.asm.label();
-        self.asm.put(a::ldst_pair(PairOp::LdpX, X11, X9, PairAddr::Offset(BASE, CALLER_BASE)));
-        self.asm.put(a::tst_imm(X, X9, 3));
-        self.asm.b_cond(Cond::Ne, cont);
-        self.asm.ldr(X10, BASE, INFO);
-        self.asm.tbz(true, X10, INFO_FRAME_OBJECT_BIT, slow);
-        self.asm
-            .put(a::logical_imm(Logic::And, X, X12, X10, 0xffff));
-        self.asm.put(a::ldst(
-            IntMem::StrX,
-            X0,
-            Addr::Index(X11, X12, IndexExt::Lsl, true),
-        ));
-        self.asm.mem(IntMem::LdrW, X13, TH, TH_DEPTH);
-        self.asm.put(a::add_imm(AddSub::Sub, W, X13, X13, 1, false));
-        self.asm.mem(IntMem::StrW, X13, TH, TH_DEPTH);
-        self.asm.mov(BASE, X11);
-        self.asm.mov(X0, X9);
-        self.asm.b(Target::Label(self.to_transfer));
-        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
-        self.asm.bind(cont);
-        self.asm.put(a::logical_imm(Logic::And, X, X12, X9, 3));
-        let continuation = self.asm.label();
-        self.asm.put(a::cmp_imm(X, X12, abi::FrameKind::Entry as u32, false));
-        self.asm.b_cond(Cond::Ne, continuation);
-        // Returning to the native driver: no guest caller destination or tier transfer.
-        self.asm.ldr(X10, BASE, INFO);
-        self.asm.tbz(true, X10, INFO_FRAME_OBJECT_BIT, slow);
-        self.asm.mem(IntMem::LdrW, X13, TH, TH_DEPTH);
-        self.asm.put(a::add_imm(AddSub::Sub, W, X13, X13, 1, false));
-        self.asm.mem(IntMem::StrW, X13, TH, TH_DEPTH);
-        self.asm.b(Target::Label(self.to_word));
-        self.asm.bind(continuation);
-        self.asm.put(a::cmp_imm(X, X12, abi::FrameKind::Cont as u32, false));
-        self.asm.b_cond(Cond::Ne, slow);
-        self.asm.ldr(X10, BASE, INFO);
-        self.asm.tbz(true, X10, INFO_FRAME_OBJECT_BIT, slow);
-        self.asm.put(a::shift_imm(Shift::Lsr, W, X12, X10, 16));
-        let receiver = self.asm.label();
-        if source.is_none() {
-            // CONT_JS_NEW is an extended id: CONT_EMIT has the same low nibble.
-            self.asm.put(a::cmp_imm(W, X12, u32::from(vm::frame::CONT_JS_NEW), false));
-            self.asm.b_cond(Cond::Eq, receiver);
-        }
-        self.asm.put(a::logical_imm(
-            Logic::And,
-            X,
-            X12,
-            X12,
-            u64::from(vm::frame::CONT_ID_MASK),
-        ));
-        let operator = self.asm.label();
-        self.asm.put(a::cmp_imm(
-            X,
-            X12,
-            u32::from(vm::frame::CONT_OPERATOR),
-            false,
-        ));
-        self.asm.b_cond(Cond::Eq, operator);
-        self.asm
-            .put(a::cmp_imm(X, X12, u32::from(vm::frame::CONT_INIT), false));
-        self.asm.b_cond(Cond::Ne, slow);
-        if source.is_some() {
-            self.asm.imm(X16, NONE);
-            self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
-            self.asm.b_cond(Cond::Ne, slow);
-        }
-        // JS `new` receiving None, or a successful Python __init__: the saved instance
-        // directly below the header is the call result (vm::frame::return_cont).
-        self.asm.bind(receiver);
-        self.asm
-            .ldr(X0, BASE, -((abi::FRAME_HEADER_SLOTS as i64 + 1) * 8));
-        let popped = self.asm.label();
-        self.asm.b(Target::Label(popped));
-        // A binary operator's special method (`CONT_OPERATOR`, not a comparison) whose result
-        // is not `NotImplemented`: the result is the instruction's value
-        // (`number::operand_resume`).
-        self.asm.bind(operator);
-        let compare = 16 + vm::dunder::COMPARE_BIT.trailing_zeros();
-        self.asm.tbz(true, X10, compare, slow);
-        self.asm.imm(X16, Value::NOT_IMPLEMENTED.to_bits());
-        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
-        self.asm.b_cond(Cond::Eq, slow);
-        // `x0` goes to the destination of the caller's instruction, which ends at `ret`.
-        self.asm.bind(popped);
-        self.asm
-            .put(a::logical_imm(Logic::And, X, X12, X10, 0xffff));
-        self.asm.put(a::ldst(
-            IntMem::StrX,
-            X0,
-            Addr::Index(X11, X12, IndexExt::Lsl, true),
-        ));
-        self.asm.mem(IntMem::LdrW, X13, TH, TH_DEPTH);
-        self.asm.put(a::add_imm(AddSub::Sub, W, X13, X13, 1, false));
-        self.asm.mem(IntMem::StrW, X13, TH, TH_DEPTH);
-        self.asm.mov(BASE, X11);
-        self.asm.put(a::logical_imm(Logic::And, X, X0, X9, !3));
-        self.asm.b(Target::Label(self.to_transfer));
-        self.asm.section = section;
+        // The shared dispatcher transfers on success. Only an unsupported frame
+        // returns here; the guest frame is still intact for the generic step.
+        self.asm.branch(a::bl(0), Target::Far(Far::Return(source.is_some())));
+        self.asm.b(Target::Label(slow));
         true
     }
 

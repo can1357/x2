@@ -30,6 +30,7 @@
 
 use core::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use core::ops::Range;
 
 use abi::{Ins, JIT_OPCODES, Op, Thread, Value};
 use gc::Roots;
@@ -41,7 +42,7 @@ use vm::dunder::iter_rows;
 use vm::frame::kbase_of;
 use vm::jit_api::{EnterFn, EntrySlot, JitEngine, NOT_ENTERED, STEP_EXIT, x2_jit_step};
 
-use crate::mcode::McodeArea;
+use crate::mcode::{CODE_ALIGN, McodeArea};
 
 #[cfg(target_arch = "aarch64")]
 mod arm64;
@@ -192,9 +193,13 @@ pub struct Record {
     /// entry trip from an interpreted caller anchors the function's entry only when the
     /// templates also pay for that caller's transitions.
     entry_verdict: Cell<(usize, usize)>,
+    /// Immutable canonical backedge ranges; a trace anchor on a header is checked live.
+    loops: Box<[core::ops::RangeInclusive<usize>]>,
     /// A loop may install this floor before its first function-entry counter trip.
     /// Consume the shorter baseline warmup only on that trip, not on installation.
     entry_warmup_pending: Cell<bool>,
+    /// Slot entries observed at the previous capacity sweep.
+    previous_entries: Cell<u64>,
 }
 
 /// Byte offsets of the [`Record`] fields the machine code reads.
@@ -250,6 +255,9 @@ pub struct Runtime {
     pub js_slots: [*const u8; 5],
     /// Plain and method-window JS positional frame pushes.
     pub js_calls: [*const u8; 2],
+    /// Shared RETURN_NONE / RETURN continuations.
+    #[cfg(target_arch = "aarch64")]
+    pub returns: [*const u8; 2],
 }
 
 /// A function's code before it is placed: words, the map (offsets in bytes) and the branches
@@ -302,6 +310,9 @@ pub enum Far {
     JsSlot(js::Slot),
     /// A plain call (false) or method call (true); returns only on a miss.
     JsCall(bool),
+    /// Return from a guest frame; only an unsupported continuation comes back.
+    #[cfg(target_arch = "aarch64")]
+    Return(bool),
 }
 
 impl Runtime {
@@ -321,6 +332,8 @@ impl Runtime {
             Far::RunCanonical => self.run_canonical,
             Far::Sample => self.sample,
             Far::JsSlot(slot) => self.js_slots[slot as usize],
+            #[cfg(target_arch = "aarch64")]
+            Far::Return(value) => self.returns[value as usize],
             Far::JsCall(method) => self.js_calls[method as usize],
         }
     }
@@ -345,6 +358,10 @@ impl Runtime {
             (Far::JsSlot(js::Slot::GetElem), "runtime js_get_elem"),
             (Far::JsSlot(js::Slot::SetElem), "runtime js_set_elem"),
             (Far::JsSlot(js::Slot::LoadMethod), "runtime js_load_method"),
+            #[cfg(target_arch = "aarch64")]
+            (Far::Return(false), "runtime return_none"),
+            #[cfg(target_arch = "aarch64")]
+            (Far::Return(true), "runtime return"),
             (Far::JsCall(false), "runtime js_call"),
             (Far::JsCall(true), "runtime js_call_method"),
         ]
@@ -389,6 +406,9 @@ pub struct RuntimeOffsets {
     pub js_slots: [usize; 5],
     /// Offsets of the positional frame push stubs.
     pub js_calls: [usize; 2],
+    /// Offsets of the shared return paths.
+    #[cfg(target_arch = "aarch64")]
+    pub returns: [usize; 2],
 }
 
 impl RuntimeOffsets {
@@ -410,6 +430,8 @@ impl RuntimeOffsets {
             run_canonical: base.wrapping_add(self.run_canonical),
             sample: base.wrapping_add(self.sample),
             js_slots: self.js_slots.map(|offset| base.wrapping_add(offset)),
+            #[cfg(target_arch = "aarch64")]
+            returns: self.returns.map(|offset| base.wrapping_add(offset)),
             js_calls: self.js_calls.map(|offset| base.wrapping_add(offset)),
         }
     }
@@ -498,6 +520,10 @@ struct State {
     area: Option<McodeArea>,
     /// The runtime stubs of the area, emitted after it was mapped or flushed.
     runtime: Option<Runtime>,
+    /// End of allocatable bodies, below the permanently resident runtime stubs.
+    body_end: usize,
+    /// Committed space available after a partial eviction; never written while retired activations run.
+    reuse: Range<usize>,
     /// Records by code object address.
     records: HashMap<usize, Box<Record>>,
     /// Records taken off their code by a flush while activations ran: freed with the area.
@@ -550,13 +576,15 @@ pub struct Tier {
     maxmcode: usize,
     /// A fitting function could not be placed. Recycle at a subsequent hot trip, never
     /// while the assembler owns a reservation or a record is borrowed.
-    full: Cell<bool>,
+    full: Cell<usize>,
     /// Materialized trace exits resumed from the PC map, for dump statistics.
     resumes: Cell<u64>,
     /// The tracing tier is enabled alongside this floor.
     entry_traces: bool,
     /// Entry countdown restored on capacity eviction (not on an explicit engine flush).
     pub(super) entry_threshold: u16,
+    /// Backedge counter restored when a parked loop loses its compiled body.
+    pub(super) loop_threshold: u16,
     /// `--deopt-stress` ([`Input::deopt`]).
     deopt: bool,
     /// `--baseline=always`: every code object is compiled, whatever its generic share.
@@ -612,10 +640,11 @@ impl Tier {
             }),
             state: RefCell::new(State::default()),
             maxmcode: config.baseline_maxmcode,
-            full: Cell::new(false),
+            full: Cell::new(0),
             resumes: Cell::new(0),
             entry_traces: config.jit,
             entry_threshold: vm::hot::rearm(config, false),
+            loop_threshold: vm::hot::rearm(config, true),
             deopt: config.quicken == vm::state::Quicken::DeoptStress,
             always: config.baseline == vm::state::Baseline::Always,
             list_iterator: vm.rt.ty(BuiltinType::ListIterator).as_ptr().addr(),
@@ -640,8 +669,37 @@ impl Tier {
         })
     }
 
-    pub(super) fn take_full(&self) -> bool {
-        self.full.replace(false)
+    /// Select a contiguous batch of cold bodies. Score recent slot claims, not lifetime
+    /// counts, so a formerly hot startup function does not pin the area forever. The
+    /// window also reclaims dead machine code from earlier recompilations.
+    pub(super) fn cold_window(&self) -> Option<Range<usize>> {
+        let wanted = self.full.replace(0);
+        if wanted == 0 { return None; }
+        let state = self.state.borrow();
+        let area = state.area.as_ref()?;
+        let mut low = area.base().addr() + area.size() - area.used();
+        let goal = wanted.max(self.maxmcode / 8).next_multiple_of(CODE_ALIGN);
+        let mut bodies: Vec<_> = state.records.values().map(|r| {
+            let n = r.osr.borrow().iter().fold(r.slot.entries.get(), |n, slot| n.wrapping_add(slot.entries.get()));
+            (r.start.addr() & !(CODE_ALIGN - 1), n.wrapping_sub(r.previous_entries.replace(n)))
+        }).collect();
+        bodies.sort_unstable_by_key(|&(at, _)| at);
+        let mut best = None;
+        let mut hits = 0_u64;
+        for (at, entries) in bodies.into_iter().chain([(state.body_end, 0)]) {
+            if at - low >= goal {
+                if best.as_ref().is_none_or(|(old, _)| hits <= *old) { best = Some((hits, low..at)); }
+                low = at;
+                hits = 0;
+            }
+            hits = hits.saturating_add(entries);
+        }
+        best.map(|(_, range)| range)
+    }
+
+    /// Whether `code` is one of the records the selected window will retire.
+    pub(super) fn in_window(&self, code: Gc<Code>, window: &Range<usize>) -> bool {
+        self.state.borrow().records.get(&code.as_ptr().addr()).is_some_and(|r| window.contains(&r.start.addr()))
     }
 
     /// Whether `code` has machine code.
@@ -702,7 +760,7 @@ impl Tier {
         // Code with a traced loop is entered by compiled callers through its record only:
         // the entry anchor would send its interpreted callers through the tier too (see
         // `compile_new`). The counter restarts, so the anchor follows once no trace is left.
-        if !self.always && !traced_loops(code).is_empty() {
+        if !self.always && self.state.borrow().records.get(&code.as_ptr().addr()).is_some_and(|r| has_traced_loop(code, &r.loops)) {
             self.retry.set(true);
             return None;
         }
@@ -748,12 +806,12 @@ impl Tier {
                 && !self.always
                 && let Some(record) = state.records.get(&key)
             {
-                let Verdict { cost, saving } = verdict_of(
-                    code,
-                    &record.map_storage,
-                    &record.generic.borrow(),
-                    Some(header as usize),
-                );
+                let (cost, saving) = if record.loops.is_empty() {
+                    record.entry_verdict.get()
+                } else {
+                    let v = verdict_of(code, &record.map_storage, &record.generic.borrow(), &record.loops, Some(header as usize));
+                    (v.cost, v.saving)
+                };
                 if cost >= saving {
                     state.refused_loops.insert((key, header));
                     self.verdict.set(true);
@@ -767,7 +825,7 @@ impl Tier {
                 let debit = usize::from(caller == Caller::Interpreted) * TRANSITION_COST;
                 if matches!(caller, Caller::Interpreted | Caller::Native)
                     && !self.always
-                    && (cost + debit >= saving || !traced_loops(code).is_empty())
+                    && (cost + debit >= saving || has_traced_loop(code, &record.loops))
                 {
                     self.retry.set(cost < saving + TRANSITION_COST);
                     return None;
@@ -788,7 +846,8 @@ impl Tier {
         }
         let compiled = self.compile_new(engine, code, caller);
         if self.retry.get() {
-            self.state.borrow_mut().deferred.entry(key).or_insert(0);
+            // Lack of free code space does not mean this caller is unprofitable.
+            if self.verdict.get() { self.state.borrow_mut().deferred.entry(key).or_insert(0); }
         } else if compiled.is_none() {
             let mut state = self.state.borrow_mut();
             match caller {
@@ -857,15 +916,17 @@ impl Tier {
         } else { Box::default() };
         let slots = if js_sites.is_empty() { core::ptr::null() } else { js_sites.as_ptr() };
         let input = self.input(code, code.canon(), &exec, (&raw const *misses).addr(), slots);
-        let assembled = isa::assemble(&input)?;
+        let mut assembled = isa::assemble(&input)?;
         let header = match caller {
             Caller::Loop(header) => Some(header as usize),
             Caller::Interpreted | Caller::Native | Caller::Compiled | Caller::Floor => None,
         };
-        let Verdict { cost, saving } = verdict(&input, &assembled, header);
+        let loops = loop_ranges(code.canon());
+        let judge = |header| verdict_of(code, &assembled.map, &assembled.generic, &loops, header);
+        let Verdict { cost, saving } = judge(header);
         let entry_verdict = match header {
             Some(_) => {
-                let whole = verdict(&input, &assembled, None);
+                let whole = judge(None);
                 (whole.cost, whole.saving)
             }
             None => (cost, saving),
@@ -880,7 +941,7 @@ impl Tier {
         // the loop header directly; through compiled code it would pay a tier transition and
         // the trace entry from a back edge per call (json_encode's `quote`: +4.7% cycles on
         // w54-linux at equal instructions).
-        let traced = matches!(caller, Caller::Interpreted | Caller::Native) && !traced_loops(code).is_empty();
+        let traced = matches!(caller, Caller::Interpreted | Caller::Native) && has_traced_loop(code, &loops);
         let interpreted = caller != Caller::Floor && !self.always && (traced || cost + debit >= saving + credit);
         self.verdict.set(interpreted);
         // Refused only for its caller's tier: a compiled caller's entry trip compiles it.
@@ -905,7 +966,7 @@ impl Tier {
         if interpreted {
             return None;
         }
-        let start = self.place(code, &assembled, &runtime)?;
+        let start = self.place(code, &mut assembled, &runtime)?;
         // The anchor's entry: instruction 1, after `ENTER` (`claim` does `ENTER`'s work).
         let entry = *assembled.map.get(1).filter(|&&offset| offset != 0)?;
         let mcode = start.wrapping_add(entry as usize);
@@ -949,7 +1010,9 @@ impl Tier {
             reentry: RefCell::new(reentry_points(code.canon(), &assembled.generic)),
             generic: RefCell::new(assembled.generic.into_boxed_slice()),
             entry_verdict: Cell::new(entry_verdict),
+            loops: loops.into_boxed_slice(),
             entry_warmup_pending: Cell::new(caller == Caller::Floor),
+            previous_entries: Cell::new(0),
         });
         code.set_baseline((&raw const *record).cast());
         let slot = &raw const *record.slot;
@@ -981,41 +1044,48 @@ impl Tier {
         let bytes = unsafe { core::slice::from_raw_parts(base, code.len()) };
         crate::perf::code_loaded_bare("Trampoline: x2 baseline runtime", bytes);
         let runtime = offsets.at(base);
+        state.body_end = base.addr() & !(CODE_ALIGN - 1);
         state.runtime = Some(runtime);
         Some(runtime)
     }
 
     /// Places `assembled` (compiled from `code`) in the area, links its runtime branches,
     /// publishes its listing ([`crate::listing::publish`]) and returns its start.
-    fn place(&self, code: Gc<Code>, assembled: &Assembled, runtime: &Runtime) -> Option<*const u8> {
+    fn place(&self, code: Gc<Code>, assembled: &mut Assembled, runtime: &Runtime) -> Option<*const u8> {
         let len = assembled.bytes.len();
+        let link = |bytes: &mut [u8], start: usize| assembled.far.iter().all(|&(offset, far)| {
+            isa::link(bytes, offset, start + offset, runtime.target(far).addr())
+        });
         let start = {
             let mut state = self.state.borrow_mut();
-            let area = state.area.as_mut()?;
-            let mut reservation = match area.reserve_for(len) {
-                Ok(reservation) => reservation,
-                Err(crate::mcode::McodeError::Full) => {
-                    // Never discard a whole working set for one body taking more than
-                    // half the budget. Other fitting bodies can trigger a recycle later.
-                    if len <= self.maxmcode / 2 {
-                        self.full.set(true);
-                        self.retry.set(true);
+            if state.reuse.len() >= len {
+                let start = state.reuse.end - len;
+                let area = state.area.as_mut()?;
+                let ptr = area.base().with_addr(start);
+                if !link(&mut assembled.bytes, start) { return None; }
+                area.patch().ok()?.write(ptr.cast_mut(), &assembled.bytes).ok()?;
+                state.reuse.end = start & !(CODE_ALIGN - 1);
+                ptr
+            } else {
+                let area = state.area.as_mut()?;
+                let mut reservation = match area.reserve_for(len) {
+                    Ok(reservation) => reservation,
+                    Err(crate::mcode::McodeError::Full) => {
+                        if len <= self.maxmcode / 2 {
+                            self.full.set(len);
+                            self.retry.set(true);
+                        }
+                        return None;
                     }
-                    return None;
-                }
-                Err(_) => return None,
-            };
-            let start = reservation.hi().addr().checked_sub(len)?;
-            let buffer = reservation.buffer();
-            let at = buffer.len().checked_sub(len)?;
-            let bytes = &mut buffer[at..];
-            bytes.copy_from_slice(&assembled.bytes);
-            for &(offset, far) in &assembled.far {
-                if !isa::link(bytes, offset, start + offset, runtime.target(far).addr()) {
-                    return None;
-                }
+                    Err(_) => return None,
+                };
+                let start = reservation.hi().addr().checked_sub(len)?;
+                if !link(&mut assembled.bytes, start) { return None; }
+                let buffer = reservation.buffer();
+                let at = buffer.len().checked_sub(len)?;
+                buffer[at..].copy_from_slice(&assembled.bytes);
+                reservation.commit(at).ok()?
             }
-            reservation.commit(at).ok()?
         };
         if self.listings != 0 || crate::perf::enabled() {
             let listing =
@@ -1158,17 +1228,17 @@ impl Tier {
             return false;
         };
         let input = self.input(code, code.canon(), &exec, misses, slots);
-        let Some(assembled) = isa::assemble(&input) else {
+        let Some(mut assembled) = isa::assemble(&input) else {
             return false;
         };
-        let Some(start) = self.place(code, &assembled, &runtime) else {
+        let Some(start) = self.place(code, &mut assembled, &runtime) else {
             return false;
         };
-        let whole = verdict(&input, &assembled, None);
         let mut state = self.state.borrow_mut();
         let Some(record) = state.records.get_mut(&key) else {
             return false;
         };
+        let whole = verdict_of(code, &assembled.map, &assembled.generic, &record.loops, None);
         let map = assembled.map.into_boxed_slice();
         let entry = map.get(1).copied().unwrap_or(0);
         record.start = start;
@@ -1258,34 +1328,30 @@ impl Tier {
         Some(pointer)
     }
 
-    /// Drops every record: codes stop pointing at their machine code and entry slots now,
-    /// the area is emptied when no activation runs (else when the last one leaves). The
-    /// engine unpatches the anchors first.
-    pub fn flush(&self) {
-        self.full.set(false);
-        if self.dump {
-            self.dump_steps();
-        }
+    /// Unlink records after their anchors were removed. A full reset drops the area;
+    /// capacity pressure keeps the runtime and records outside `window` intact.
+    pub(super) fn retire(&self, window: Option<Range<usize>>) {
+        self.full.set(0);
+        if self.dump { self.dump_steps(); }
         {
             let mut state = self.state.borrow_mut();
-            let records: Vec<Box<Record>> =
-                state.records.drain().map(|(_, record)| record).collect();
-            for record in records {
+            let State { records, retired, .. } = &mut *state;
+            for (_, record) in records.extract_if(|_, r| window.as_ref().is_none_or(|w| w.contains(&r.start.addr()))) {
                 record.code.set_baseline(core::ptr::null());
                 if record.code.jit_slot(record.code.at(0)) == &raw const *record.slot {
                     record.code.set_jit_entry(core::ptr::null());
                 }
-                state.retired.push(record);
+                retired.push(record);
             }
-            state.refused.clear();
-            state.deferred.clear();
-            state.refused_loops.clear();
+            if window.is_none() {
+                state.refused.clear();
+                state.deferred.clear();
+                state.refused_loops.clear();
+            }
+            state.reuse = window.unwrap_or_default();
         }
-        if self.shared.running.get() == 0 {
-            self.free_code();
-        } else {
-            self.shared.flush_pending.set(true);
-        }
+        self.shared.flush_pending.set(true);
+        self.release_pending();
     }
 
     /// Prints the step counts (`--jit-dump=trace`): the opcodes most often run as generic
@@ -1355,9 +1421,9 @@ impl Tier {
     fn free_code(&self) {
         let mut state = self.state.borrow_mut();
         state.retired.clear();
-        state.runtime = None;
-        if let Some(area) = state.area.as_mut() {
-            area.flush();
+        if state.reuse.is_empty() {
+            state.runtime = None;
+            if let Some(area) = state.area.as_mut() { area.flush(); }
         }
         self.shared.flush_pending.set(false);
     }
@@ -1415,61 +1481,44 @@ struct Verdict {
     saving: usize,
 }
 
-/// The [`Verdict`] of `assembled`, compiled from `input`. For a loop trip at the word
+/// The cost of the compiled map and generic steps. For a loop trip at the word
 /// `header` only the instructions inside the loops around it count (all of them when none is
 /// found; other loops may not have run yet, so their sites are not quickened). A `RERAISE`
 /// counts as no generic step: it runs only while an exception propagates (the restore code
 /// of every inlined comprehension ends with one).
-fn verdict(input: &Input<'_>, assembled: &Assembled, header: Option<usize>) -> Verdict {
-    verdict_of(input.code, &assembled.map, &assembled.generic, header)
-}
-
-/// [`verdict`] of `code` compiled to the code offsets `map` with the generic instructions
-/// `steps`.
 fn verdict_of(
     code: Gc<Code>,
     map: &[u32],
     steps: &[(usize, Op)],
+    ranges: &[core::ops::RangeInclusive<usize>],
     header: Option<usize>,
 ) -> Verdict {
-    let canon = code.canon();
-    let loops: Vec<core::ops::RangeInclusive<usize>> = header.map_or_else(Vec::new, |header| {
-        let all = loop_ranges(canon);
-        let around: Vec<_> = all
-            .iter()
-            .filter(|range| range.contains(&header))
-            .cloned()
-            .collect();
-        if around.is_empty() { all } else { around }
-    });
-    // A loop whose header carries a trace's anchor runs in the trace whatever tier its
-    // function runs in: its instructions neither cost nor save anything.
-    let traced = traced_loops(code);
-    let counted = |pc: usize| {
-        (loops.is_empty() || loops.iter().any(|range| range.contains(&pc)))
-            && !traced.iter().any(|range| range.contains(&pc))
+    let around = header.filter(|h| ranges.iter().any(|r| r.contains(h)));
+    let counted = |pc| {
+        let mut inside = header.is_none() || ranges.is_empty();
+        for range in ranges.iter().filter(|r| r.contains(&pc)) {
+            // SAFETY: every range starts at a canonical backedge target of this code.
+            if unsafe { code.at(*range.start() as u32).read() }.op_byte() == vm::jit_api::JLOOP { return false; }
+            inside |= around.is_none_or(|h| range.contains(&h));
+        }
+        inside
     };
-    let generic: Vec<usize> = steps
-        .iter()
-        .filter(|&&(pc, op)| counted(pc) && op != Op::RERAISE)
-        .map(|&(pc, _)| pc)
-        .collect();
-    let instructions = (0..map.len())
-        .filter(|&pc| map[pc] != 0 && counted(pc))
-        .count()
-        - (steps
-            .iter()
-            .filter(|&&(pc, op)| counted(pc) && op == Op::RERAISE)
-            .count());
-    // A run starts at a generic instruction no generic instruction falls through to.
-    let ends: HashSet<usize> = steps
-        .iter()
-        .filter_map(|&(pc, _)| instruction_len(canon, pc).map(|len| pc + len))
-        .collect();
-    let runs = generic.iter().filter(|pc| !ends.contains(pc)).count();
+    let mut instructions = (0..map.len()).filter(|&pc| map[pc] != 0 && counted(pc)).count();
+    let (mut generic, mut runs, mut previous_end) = (0, 0, None);
+    // Steps are emitted in bytecode order. Only the preceding generic instruction
+    // can fall through to this one, even when that predecessor was excluded above.
+    for &(pc, op) in steps {
+        if counted(pc) {
+            if op == Op::RERAISE { instructions -= 1; } else {
+                generic += 1;
+                runs += usize::from(previous_end != Some(pc));
+            }
+        }
+        previous_end = instruction_len(code.canon(), pc).map(|len| pc + len);
+    }
     Verdict {
-        cost: runs * RUN_COST + (generic.len() - runs) * RUN_STEP_COST,
-        saving: (instructions - generic.len()) * TEMPLATE_GAIN,
+        cost: runs * RUN_COST + (generic - runs) * RUN_STEP_COST,
+        saving: (instructions - generic) * TEMPLATE_GAIN,
     }
 }
 
@@ -1591,18 +1640,13 @@ fn loop_ranges(canon: &[Ins]) -> Vec<core::ops::RangeInclusive<usize>> {
     ranges
 }
 
-/// The loops of `code` whose header carries a trace's anchor (`JLOOP` in the execution copy).
-fn traced_loops(code: Gc<Code>) -> Vec<core::ops::RangeInclusive<usize>> {
-    loop_ranges(code.canon())
-        .into_iter()
-        .filter(|range| {
-            u32::try_from(*range.start()).is_ok_and(|header| {
-                // SAFETY: the header is a word of the live code's execution copy, read by
-                // value.
-                unsafe { code.at(header).read() }.op_byte() == vm::jit_api::JLOOP
-            })
-        })
-        .collect()
+/// Whether any previously decoded backedge header has a live trace anchor.
+fn has_traced_loop(code: Gc<Code>, ranges: &[core::ops::RangeInclusive<usize>]) -> bool {
+    ranges.iter().any(|range| {
+        let pc = *range.start() as u32;
+        // SAFETY: the loop header is in this code's live execution copy.
+        unsafe { code.at(pc).read() }.op_byte() == vm::jit_api::JLOOP
+    })
 }
 
 /// The opcode bytes of `code`'s execution copy, word by word, with the saved byte `engine`

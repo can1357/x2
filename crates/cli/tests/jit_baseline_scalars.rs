@@ -96,11 +96,13 @@ print(fib(24))
 fn full_baseline_area_readmits_later_hot_callbacks() {
     let script = r#"
 def nested(fn): return fn()
+def hot(x): return x + 1
 def churn():
     for i in range(100):
         scope = {}
         exec(f'def f(x):\n    marker = {i}\n' + '    x = x * 2 - 1\n' * 48 + '    return x\n', scope)
         assert scope['f'](1) == 1
+        assert sum(map(hot, range(16))) == 136
     return 12
 nested(lambda: 0)
 assert nested(churn) == 12
@@ -114,7 +116,10 @@ print(sum(map(late, range(10000))))
     let log = String::from_utf8(output.stderr).unwrap();
     assert!(output.status.success(), "{log}");
     assert_eq!(output.stdout, b"50005000\n");
-    assert!(log.contains("flush baseline (machine-code area full)"), "{log}");
+    assert!(log.lines().any(|line| line.contains("evict baseline (machine-code area full):")
+        && line.split_whitespace().rev().nth(1).and_then(|n| n.parse::<usize>().ok())
+            .is_some_and(|bytes| bytes < 1 << 20)), "expected a partial eviction:\n{log}");
+    assert_eq!(log.matches("[baseline] compile hot:").count(), 1, "hot callback was discarded:\n{log}");
     assert!(log.contains("[baseline] entered late:"), "late code was not entered after eviction:\n{log}");
 }
 

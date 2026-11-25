@@ -468,7 +468,12 @@ boundary.
 - Size: richards has 25 code objects and 525 instructions, deltablue 31 and 692. At about 64
   bytes per instruction (hot template plus cold stub) that is under 50 KB. A function above 16 K
   instructions is not compiled.
-- Flush (area full, or the engine's flush): it clears every `kbase[-9]`, unpatches the tier's
+- Capacity eviction: on pressure, score contiguous batches of whole functions by the number
+  of new interpreter slot claims since the previous sweep. Retire the least active batch
+  large enough for the failed body and at least one eighth of the budget. Only its anchors
+  and records are unlinked; their bytes (including obsolete versions) can be overwritten
+  once all running and parked activations have left. Other bodies and runtime stubs stay put.
+- Explicit engine flush: it clears every `kbase[-9]`, unpatches the tier's
   anchors and frees the area, but only when no activation is running (`running == 0`). While one
   runs, the flush is pending: `allowed` is cleared, so every activation leaves at its next
   transfer or helper, and the last exit flushes (the engine's `flush_pending`/`release_pending`
@@ -603,8 +608,9 @@ VmJit's conditions, accepted:
 Where the implementation (crates/jit/src/baseline/) refines the design above:
 
 - **Generic runs.** A run of consecutive instructions without a template goes to the
-  interpreter in one call. The compiler makes two passes: the first finds the generic
-  instructions, the second gives each of them the *stop* word after its run. The inline
+  interpreter in one call. The compiler emits ARM64 templates once, deferring generic
+  entries and misses to the cold section until the *stop* word after each run is known.
+  Shared runtime stubs dispatch run outcomes and frame returns. The cold
   sequence (`Compiler::quick_step`) calls the first instruction's handler from
   `vm::jit_api::quick_run_table()` (`dispatch::QUICK_RUN`) with the interpreter's own
   registers and the stop address in the `dispatch` argument. Each quick-run handler runs its
