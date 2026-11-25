@@ -58,6 +58,11 @@ built every object with `dict::with_capacity` and one `setitem` (hash and probe)
   in compact output) and grows one newline-plus-indent prefix with
   nesting depth. If a hook, non-ordinary object or key order needs the general writer, the
   speculative bytes are discarded before any observable access.
+  Descriptors that change no encoding stay compact: a dict whose metadata describes only
+  data properties, with every non-enumerable one symbol-keyed and no `[[Prototype]]`
+  override (memo tags set by `Object.defineProperty`, frozen or sealed records), skips its
+  symbol entries; an array whose own-property dict has neither an own `toJSON` nor a
+  prototype override (named or symbol expandos, element attributes) writes its elements.
 - `JSON.parse` and Python's scanner keep object layouts in pairs of windows chosen by a hash
   of the key identities (the key cache hands out one string per spelling; the heap never
   moves objects), newest first. Python's scanner now builds objects of up to 8 members whose

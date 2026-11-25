@@ -332,7 +332,8 @@ struct Compact<'a> {
     /// The [`STRINGIFY_CACHE`] slots: owners cached by earlier calls are vetted.
     cache: &'a [Value],
     /// Key owners of inline literals ([`dict::inline_key_owner`]) whose keys are all
-    /// strings in property order (no array index after another key) without `toJSON`:
+    /// strings in property order (no array index after another key) or skipped symbols,
+    /// without `toJSON`:
     /// direct mapped by address. Such a dict's keys are exactly its owner's, so a dict
     /// with a vetted owner needs neither the `toJSON` probe nor the index checks. Nothing
     /// collects or moves during the traversal, and every owner stays reachable from the
@@ -435,8 +436,20 @@ impl<'a> Compact<'a> {
         encoded
     }
 
+    /// Named properties, symbol keys and element attributes of an array are never
+    /// serialized (an accessor element is a hole); only an own `toJSON` or a `[[Prototype]]`
+    /// override changes its encoding.
+    fn inert_array_props(&self, rt: &Rt, list: Gc<List>) -> bool {
+        list::js_properties(list).is_none_or(|props| {
+            Gc::<Dict>::exact(props).is_some_and(|storage| {
+                super::properties::prototype(rt, storage).is_none()
+                    && dict::lookup_fast(rt, storage, self.hook) == Some(None)
+            })
+        })
+    }
+
     fn array<const PRETTY: bool>(&mut self, rt: &Rt, out: &mut Text, list: Gc<List>) -> bool {
-        if !self.arrays || list::js_properties(list).is_some() || list::has_holes(list) { return false; }
+        if !self.arrays || list::has_holes(list) || !self.inert_array_props(rt, list) { return false; }
         out.byte(b'[');
         // SAFETY: compact encoding neither calls user code nor mutates any object.
         let items = unsafe { list::items_slice(&list) };
@@ -453,7 +466,7 @@ impl<'a> Compact<'a> {
     }
 
     fn object<const PRETTY: bool>(&mut self, rt: &Rt, out: &mut Text, d: Gc<Dict>) -> bool {
-        if !self.objects || dict::metadata(d).is_some() { return false; }
+        if !self.objects || !super::properties::json_plain(rt, d) { return false; }
         let owner = dict::inline_key_owner(d);
         let mut vetted = false;
         if let Some(owner) = owner {
@@ -486,7 +499,11 @@ impl<'a> Compact<'a> {
         let mut strings = false;
         let mut wrote = false;
         while let Some((key, item)) = dict::next_item(d, &mut cursor) {
-            let Some(text) = Gc::<Str>::exact(key) else { return false };
+            let Some(text) = Gc::<Str>::exact(key) else {
+                // Symbol keys are never serialized, enumerable or not.
+                if super::symbols::is_symbol_value(key) { continue; }
+                return false;
+            };
             if !ordered {
                 if let Some(i) = super::canonical_index(key).filter(|&i| i < u32::MAX as usize) {
                     if strings || last.is_some_and(|prev| prev > i) { return false; }

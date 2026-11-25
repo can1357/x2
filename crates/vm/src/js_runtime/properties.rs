@@ -740,6 +740,16 @@ pub(super) fn enumerable_data(target: Gc<Dict>, mut hidden_key: impl FnMut(Value
     true
 }
 
+/// Whether `JSON.stringify` may walk `target`'s raw entries in order: no `[[Prototype]]`
+/// override and no accessor, and every non-enumerable property symbol-keyed (serialization
+/// skips symbol keys whatever their attributes). Memo tags set with `Object.defineProperty`
+/// and frozen records qualify.
+pub(super) fn json_plain(rt: &Rt, target: Gc<Dict>) -> bool {
+    let Some(data) = dict::metadata(target) else { return true };
+    dict::lookup_fast(rt, data, PROTOTYPE).flatten().is_none()
+        && enumerable_data(target, symbols::is_symbol_value)
+}
+
 /// The attributes of a plain entry of `target`.
 fn plain_flags(rt: &Rt, target: Gc<Dict>) -> u32 {
     match dict::metadata(target) {
