@@ -24,7 +24,7 @@ import { dirname, resolve as resolvePath } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { AbortError, codedError, invalidArgType, invalidArgValue, methodNotImplemented, uvException } from "internal:errors";
-import { fileFd, realpathSync as canonicalPath, submit } from "internal:fs";
+import { fileFd, readdirSync as readTypedDirectory, realpathSync as canonicalPath, submit } from "internal:fs";
 import { lengthOf, modeOf, ownerId, timestampOf } from "internal:fs/metadata";
 import { createTraversal, Dir } from "internal:fs/traversal";
 import { openWatch, type PathWatch, watchPath } from "internal:fs/watch";
@@ -439,10 +439,10 @@ export class Dirent {
 	}
 }
 
-/** The entry names of `dir` in byte order (libuv's `scandir` order). */
-function listDirectory(dir: string): string[] {
+/** A single directory in libuv order; names alone never require type information. */
+function listDirectory(dir: string, typed: boolean): Dynamic[] {
 	try {
-		return builtins.sorted(posix.listdir(dir));
+		return typed ? readTypedDirectory(dir) : builtins.sorted(posix.listdir(dir));
 	} catch (e) {
 		return uvException(e, "scandir", dir);
 	}
@@ -452,20 +452,17 @@ export function readdirSync(path: PathLike, options?: Dynamic): Dynamic[] {
 	const { encoding, withFileTypes, recursive } = optionsOf(options, { encoding: "utf8", withFileTypes: false, recursive: false });
 	const root = toPath(path);
 	const result: Dynamic[] = [];
+	if (!withFileTypes && !recursive) {
+		for (const name of listDirectory(root, false)) result.push(encoding === "buffer" ? Buffer.from(name) : name);
+		return result;
+	}
 	const pending = [""];
-	while (pending.length > 0) {
-		const relative = pending.shift() as string;
+	for (let next = 0; next < pending.length; next++) {
+		const relative = pending[next];
 		const dir = relative === "" ? root : os.path.join(root, relative);
-		for (const name of listDirectory(dir)) {
+		for (const [name, mode] of listDirectory(dir, true)) {
 			const entry = relative === "" ? name : os.path.join(relative, name);
-			let type = UV_DIRENT_UNKNOWN;
-			if (withFileTypes || recursive) {
-				try {
-					type = direntType(posix.lstat(os.path.join(dir, name)).st_mode);
-				} catch {
-					type = UV_DIRENT_UNKNOWN;
-				}
-			}
+			const type = direntType(mode);
 			if (recursive && type === UV_DIRENT_DIR) pending.push(entry);
 			const shown = encoding === "buffer" ? Buffer.from(withFileTypes ? name : entry) : withFileTypes ? name : entry;
 			result.push(withFileTypes ? new Dirent(shown, type, dir) : shown);

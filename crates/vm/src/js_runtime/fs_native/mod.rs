@@ -31,6 +31,7 @@ static MODULE: StateKey = StateKey::new("js.library.fs");
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 static METHODS: &[MethodDef] = &[
     MethodDef::method("submit", NativeFn::Positional { min: 1, max: NativeFn::VARARGS, f: submit }),
+    MethodDef::method("readdirSync", NativeFn::Positional { min: 1, max: 1, f: readdir_sync }),
     MethodDef::method("realpathSync", NativeFn::Positional { min: 1, max: 1, f: realpath_sync }),
     MethodDef::method("fileFd", NativeFn::Positional { min: 1, max: 1, f: handle::fd }),
     MethodDef::method("closeFileSync", NativeFn::Positional { min: 1, max: 1, f: handle::close_sync }),
@@ -54,6 +55,13 @@ pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
         vm.set_state(&MODULE, value);
         Ok(value)
     })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn readdir_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let path = ops::path_arg(rt, args[0])?;
+    let out = ops::Request::Readdir(path).execute().map_err(|e| ops::failure(rt, e))?;
+    ops::materialize(rt, out)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
