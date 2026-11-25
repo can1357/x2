@@ -16,7 +16,7 @@ made".
 | `--perf-basic-prof` | `--jit-perf=map` | `/tmp/perf-<pid>.map` |
 |`--prof` + `--prof-process`|`cargo x profile PROG --impls=jit` (`corpus/tools/profile.py`)|`target/profile/<time>/`: samply profile, listing, `[jit]` events and `--cpu-prof` profile per implementation; stdout: hottest frames, JIT/helper/GC split, hottest IR instructions per trace, helpers by call site, hottest native instructions of x2's hottest functions, hottest functions, event counts, busiest exits with their resume pc|
 |(none)|`cargo x profile PROG --impls=nojit --what=steps`|`<program>.<impl>.steps.txt`: the executed instructions with disassembly and source lines; stdout: instructions and function entries per repeating machine-code lap, when detected|
-|(none)|`cargo x ops [OP...] --js=bun` (`corpus/tools/ops.py`)|stdout: instructions per iteration of one JavaScript operation (`m.get`, `o[k] = v`, `throw`, …) in each x2 tier and `--x2` build, against bun or node in the matching mode; bench/README.md "Instructions per JavaScript operation"|
+|(none)|`cargo x ops [OP...] --js=bun` (`corpus/tools/ops.py`)|stdout: instructions (or with `--metric=cpu` user+system CPU ns) per iteration of one JavaScript operation (`m.get`, `o[k] = v`, `throw`, …) in each x2 tier and `--x2` build, against bun or node in the matching mode; bench/README.md "Cost per JavaScript operation"|
 
 **Counting instructions, not samples.** `--what=steps` captures `--steps` native instructions
 after `--warmup` seconds and exits. x2 steps itself on arm64 macOS and x86-64 Linux (glibc);

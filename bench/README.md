@@ -160,13 +160,14 @@ forks their workers. End to end, those programs need `fork` (fasta/5-m and knucl
 with `X2_MP_START_METHOD=fork` as its PLB entry would (ADR 0169), and on macOS, whose default
 `spawn` breaks them, both are told to fork. Nothing is recorded.
 
-## Instructions per JavaScript operation
+## Cost per JavaScript operation
 
 ```sh
 cargo x ops --js=bun                                  # every op, every tier, against bun
 cargo x ops map set --tiers=baseline --js=bun         # ops named map.* and set.*, baseline tier only
 cargo x ops arr --js=none --x2=../before/target/release/x2 --x2=target/release/x2   # two builds
 tools/remote.py cargo x ops throw --js=bun            # x86-64 counts, through perf
+cargo x ops JSON --metric=cpu --js=bun                # CPU nanoseconds instead of instructions
 ```
 
 `cargo x ops` (`corpus/tools/ops.py`) prices one operation at a time: `t += m.get(1)`,
@@ -179,6 +180,17 @@ and `perf stat -e instructions:u` on Linux and do not depend on machine load, so
 reliably on a busy machine; each cell is the lower of two measurements, since JIT and collector
 timing still move a count by a few instructions. A negative or near-zero count means the work left
 the loop (the JIT hoisted or folded it).
+
+Instructions do not show how fast they run: cache misses, long dependency chains and divisions
+cost time, not instructions. `--metric=cpu` measures the process's user plus system CPU time
+instead, from `wait4` (microsecond resolution), in nanoseconds per iteration. A first pair at the
+default sizes estimates each implementation's cost; the larger loop then grows until the
+difference costs about `--seconds` (default 0.3) of CPU in the tier's fastest implementation and at
+most four times that in its slowest, and each cell is the median of `--repeat` (default 5) pairs.
+A full table takes about 20 minutes. On a loaded machine the instruction count of an op spreads
+by 0.4–10% between measurements and its CPU time by 3–12% (more for ops of a nanosecond or two),
+and CPU time also moves with clock speed and with whatever shares the core: compare builds within
+one run, and prefer instructions for small differences between builds.
 
 Rows are op × tier (`--tiers`, default `interp,baseline,jit,default`: x2 with
 `--jit=off --baseline=off`, `--jit=off --baseline=on`, `--jit=on --baseline=off`, and no flags).

@@ -51,8 +51,8 @@ const USAGE: &str = "usage: cargo x <command> [args]
   profile [name|path ...] [flags] samply profile, JIT listings and `[jit]` events of programs chosen
                                   as micro chooses them, with a hottest-frames report; files in
                                   target/profile/<time>/
-  ops [op ...] [flags]            instructions per JavaScript operation in each x2 tier against bun
-                                  or node in the matching mode; records nothing
+  ops [op ...] [flags]            instructions (or --metric=cpu CPU time) per JavaScript operation in
+                                  each x2 tier against bun or node in the matching mode; records nothing
   asm <crate> <symbol-substring> [--target TRIPLE]
                                   release assembly of the matching functions
   dist [--out DIR]                relocatable installation x2-<version>-<os>-<arch>/ and its .tar.gz

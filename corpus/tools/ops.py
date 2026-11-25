@@ -1,13 +1,22 @@
-"""Instructions per JavaScript operation: x2 in each tier against bun or node in the matching mode.
+"""Cost of one JavaScript operation: x2 in each tier against bun or node in the matching mode.
 
 Usage: ops.py [OP ...] [--x2 PATH ...] [--js bun|node|none] [--tiers interp,baseline,jit,default]
+              [--metric instructions|cpu] [--seconds S] [--repeat N]
 
 Each OP (default: all of ``OPS``; a name selects every op it is a prefix of) is a loop of N1 and
 of N2 iterations in a fresh process. (count(N2) - count(N1)) / (N2 - N1) is the cost of one
 iteration, the loop's own increment and compare included; start-up and JIT compilation cancel.
-Counts are user-mode instructions retired: ``/usr/bin/time -l`` on macOS, ``perf stat`` on
-Linux. They do not depend on machine load, so builds compare on a busy machine; each cell is the
-smaller of two measurements, since JIT and GC timing still move them by a few instructions.
+
+``--metric=instructions`` (the default) counts user-mode instructions retired: ``/usr/bin/time
+-l`` on macOS, ``perf stat`` on Linux. They barely depend on machine load, so builds compare on a
+busy machine; each cell is the smaller of two measurements, since JIT and GC timing still move
+them by a few instructions. They do not see how fast the instructions run (cache misses, long
+dependency chains, divisions): ``--metric=cpu`` measures the process's user plus system CPU time
+instead (``wait4``, microsecond resolution), in nanoseconds per iteration. A first pair at the
+default sizes estimates every implementation's cost; N2 then grows until the difference costs
+about ``--seconds`` (default 0.3) of CPU in the fastest implementation of the tier and at most
+four times that in the slowest, and each cell is the median of ``--repeat`` (default 5) pairs.
+CPU time moves with load and clock speed: compare builds measured in one run, on a quiet machine.
 
 ``--x2`` (repeatable; default ``target/release/x2``) adds a column per build, named by the
 checkout holding it. The reference runtime runs each tier in its closest mode: ``interp`` without
@@ -21,12 +30,16 @@ import argparse
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 N1, N2 = 200_000, 1_200_000
+# The most iterations a CPU-time run sizes a loop to, and the least nanoseconds per iteration it
+# assumes (a cycle at 4 GHz), so a near-free op does not size its loop past what runs in seconds.
+N_MAX, FLOOR_NS = 1_000_000_000, 0.25
 TIERS = {
     "interp": ["--jit=off", "--baseline=off"],
     "baseline": ["--jit=off", "--baseline=on"],
@@ -111,9 +124,16 @@ def source(op, n):
             f"  console.log(String({result}));\n}}\nmain();\n")
 
 
-def count(cmd, env=None):
-    """User-mode instructions `cmd` retired and its stdout, or (None, output) when it failed."""
+def count(cmd, env, metric):
+    """`cmd`'s cost in `metric` (user-mode instructions retired, or user plus system CPU
+    nanoseconds) and its stdout, or (None, output) when it failed."""
     env = {**os.environ, **(env or {})}
+    if metric == "cpu":
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True)
+        out = p.stdout.read()
+        _, status, usage = os.wait4(p.pid, 0)
+        p.returncode = os.waitstatus_to_exitcode(status)
+        return ((usage.ru_utime + usage.ru_stime) * 1e9 if p.returncode == 0 else None), out
     if sys.platform == "darwin":
         p = subprocess.run(["/usr/bin/time", "-l", *cmd], capture_output=True, text=True, env=env)
         m = re.search(r"(\d+)\s+instructions retired", p.stderr)
@@ -131,23 +151,38 @@ def label(path):
     return parts[-4] if len(parts) >= 4 and parts[-3] == "target" else path
 
 
-def per_iteration(files, cmd, env, want):
-    """Instructions of one iteration (best of two), or `WRONG`/`FAILED`."""
-    best = None
-    for _ in range(2):
+def per_iteration(pairs, cmd, env, want, metric):
+    """One iteration's cost in `metric` from each pair of (path, iterations) programs, or
+    `WRONG`/`FAILED`; `want` maps iterations to the expected stdout (the first run's)."""
+    values = []
+    for pair in pairs:
         counts = []
-        for path, n in files:
-            c, out = count([*cmd, path], env)
+        for path, n in pair:
+            c, out = count([*cmd, path], env, metric)
             if c is None:
                 return "FAILED"
-            if want.get(n) is None:
-                want[n] = out
-            elif out != want[n]:
+            if want.setdefault(n, out) != out:
                 return "WRONG"
             counts.append(c)
-        value = (counts[1] - counts[0]) / (N2 - N1)
-        best = value if best is None else min(best, value)
-    return f"{best:.0f}"
+        values.append((counts[1] - counts[0]) / (pair[1][1] - pair[0][1]))
+    return values
+
+
+def sized(estimates, seconds):
+    """N2 at which the difference costs about `seconds` of CPU in the fastest implementation
+    (nanoseconds per iteration `estimates`) and at most four times that in the slowest."""
+    fast, slow = max(min(estimates), FLOOR_NS), max(max(estimates), FLOOR_NS)
+    n = min(int(seconds * 1e9 / fast), int(4 * seconds * 1e9 / slow), N_MAX)
+    return N1 + max(n, N2 - N1)
+
+
+def cell(values, metric):
+    """The table cell of `per_iteration`'s result: the smallest count, or the median time."""
+    if isinstance(values, str):
+        return values
+    if metric == "cpu":
+        return f"{statistics.median(values):.1f}"
+    return f"{min(values):.0f}"
 
 
 def main():
@@ -156,6 +191,11 @@ def main():
     parser.add_argument("--x2", action="append", help="x2 build (repeatable; default target/release/x2)")
     parser.add_argument("--js", choices=("bun", "node", "none"), default="node", help="reference runtime")
     parser.add_argument("--tiers", default=",".join(TIERS), help="comma list of " + ", ".join(TIERS))
+    parser.add_argument("--metric", choices=("instructions", "cpu"), default="instructions",
+                        help="instructions retired, or user+system CPU nanoseconds per iteration")
+    parser.add_argument("--seconds", type=float, default=0.3,
+                        help="cpu: CPU seconds the fastest implementation spends in the measured difference")
+    parser.add_argument("--repeat", type=int, default=5, help="cpu: pairs per cell (the median is shown)")
     args = parser.parse_args()
     builds = args.x2 or ["target/release/x2"]
     tiers = args.tiers.split(",")
@@ -171,25 +211,36 @@ def main():
             parser.error(f"{args.js} is not on PATH (--js=none measures x2 alone)")
         version = subprocess.run([reference, "--version"], capture_output=True, text=True).stdout.strip()
     titles = [label(b) for b in builds] + ([f"{args.js} {version.lstrip('v')}"] if reference else [])
+    unit = "user+system CPU ns" if args.metric == "cpu" else "instructions"
+    print(f"{unit} per iteration\n")
     print("| op | tier | " + " | ".join(titles) + " |")
     print("|---|---|" + "---|" * len(titles), flush=True)
     with tempfile.TemporaryDirectory(prefix="ops-") as work:
         for op in ops:
-            files = []
-            for n in (N1, N2):
+            def program(n, op=op):
                 path = os.path.join(work, f"{re.sub(r'[^a-z]', '_', op.lower())}_{n}.js")
-                Path(path).write_text(source(op, n))
-                files.append((path, n))
+                if not os.path.exists(path):
+                    Path(path).write_text(source(op, n))
+                return path, n
+            base = (program(N1), program(N2))
             want = {}
             for tier in tiers:
-                cells = []
+                # The reference runs first: its output is the one every build must match.
+                runs = [([build, *TIERS[tier]], None) for build in builds]
                 if reference:
                     env, flags = REFERENCE_MODES[args.js].get(tier, ({}, []))
-                    ref = per_iteration(files, [reference, *flags], env, want)
-                for build in builds:
-                    cells.append(per_iteration(files, [build, *TIERS[tier]], None, want))
+                    runs.insert(0, ([reference, *flags], env))
+                if args.metric == "cpu":
+                    first = [per_iteration([base], cmd, env, want, "cpu") for cmd, env in runs]
+                    estimates = [v[0] for v in first if not isinstance(v, str)]
+                    pairs = [(base[0], program(sized(estimates, args.seconds)))] * args.repeat if estimates else []
+                    values = [v if isinstance(v, str) else per_iteration(pairs, cmd, env, want, "cpu")
+                              for v, (cmd, env) in zip(first, runs)]
+                else:
+                    values = [per_iteration([base, base], cmd, env, want, "instructions") for cmd, env in runs]
+                cells = [cell(v, args.metric) for v in values]
                 if reference:
-                    cells.append(ref)
+                    cells.append(cells.pop(0))
                 print(f"| {op} | {tier} | " + " | ".join(cells) + " |", flush=True)
 
 
