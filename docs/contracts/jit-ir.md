@@ -1940,8 +1940,11 @@ Constructor static data reads guard the class identity and version; a staticmeth
 classmethod wrapper reloads its callable field. A method load from that specific wrapper
 guards an exact function by identity and its current code/version, so an inlined call
 can address the function's closure cells directly; their contents are still live.
-Other method loads guard the callee's `this` convention. JS RegExp literals use an allocating typed entry with
-a constant recipe, not a constructor call. String trim, case conversion, indexing, slice
+Other method loads guard the callee's `this` convention. A JS RegExp literal uses a constant
+recipe, not a constructor call. The typed entry populates the realm's weak recipe cache;
+a trace of a warm constant recipe roots the compiled payload directly and initializes a
+fresh, unsunk instance with the original source, flags and zero `lastIndex`. Allocation
+observation and class-version changes use the normal guards. String trim, case conversion, indexing, slice
 and `padStart` have boxed typed entries for their common arities; they declare callbacks
 because borrowed receivers and arguments may run JS coercions.
 A native definition’s specialized intrinsic or guarded JS leaf takes precedence over its

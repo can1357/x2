@@ -6,11 +6,27 @@ function repeat(n, text, re, replacement) {
     return result;
 }
 
+function literalObjects(n) {
+    const kept = [];
+    for (let i = 0; i < n; i++) {
+        const r = /([a-z]+)/gi;
+        check(r.lastIndex === 0 && r.source === "([a-z]+)" && r.flags === "gi", "fresh regexp fields");
+        r.lastIndex = 1;
+        check(r.exec("0Ab")[1] === "Ab" && r.lastIndex === 3, "shared compiled program");
+        kept.push(r);
+    }
+    kept[0].lastIndex = 7;
+    check(kept[n - 1] !== kept[0] && kept[n - 1].lastIndex === 3, "independent regexp identity");
+}
+literalObjects(160);
 const runs = /[^\p{Letter}\p{Number}]+/gu;
 runs.lastIndex = 17;
 check(repeat(250, "é!!à 0--", runs, " ") === "é à 0 " && runs.lastIndex === 0, "global Latin-1 runs");
 check(repeat(40, "a b c", runs, " ") === "a b c", "only identity replacements");
 check(repeat(40, "a!!b  c", runs, "") === "abc", "deletion");
+check(sub("!".repeat(64), runs, "") === "", "delete every bit");
+check(sub("a".repeat(62) + "!é", runs, "") === "a".repeat(62) + "é", "retained Latin-1 tail");
+check(sub("!".repeat(63) + "x", /!*/gy, "") === "x", "empty sticky match at the last byte");
 check(repeat(40, "!!", runs, "long") === "long", "expansion");
 check(repeat(40, "a😀b", runs, ":") === "a:b", "wide input");
 check(repeat(40, "  a  ", /\s+/gy, "x") === "xa  ", "sticky stops at first miss");

@@ -220,14 +220,22 @@ fn map_kernels_distinguish_caller_pc_and_callback_code_but_use_live_captures() {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/callback_kernel_sites.js");
     for (trace, flags) in [
         (false, &["--jit=off", "--baseline=off"][..]),
-        (true, &["--jit=on", "--baseline=off", "--jit-hotloop=4", "--jit-dump=trace"][..]),
+        (true, &["--jit=on", "--baseline=off", "--jit-hotloop=4", "--jit-dump=trace,asm"][..]),
     ] {
         let output = Command::new(support::x2()).args(flags).arg(script).output().expect("run x2");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{flags:?}: {stderr}");
-        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "callback sites ok");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.lines().any(|line| line == "callback sites ok"));
         if !trace { continue; }
+        assert!(stdout.split("=== trace ").any(|block| block.starts_with(|c: char| c.is_ascii_digit())
+            && block.lines().next().is_some_and(|line| line.contains(" loop at map "))
+            && block.contains(" LOOP") && block.contains(" ASTORE ")
+            && !block.contains(":defineResultIndex")), "no closed map loop with a direct result store");
 
+        let first = stderr.find("initial forwarded traversal complete").expect("traversal marker");
+        let trial = stderr.find("[jit] callback kernel map at forwarded pc ").expect("forwarding trial");
+        assert!(first < trial, "an untrained interprocedural callback got an eager kernel: {stderr}");
         let mut shift = std::collections::BTreeSet::new();
         let mut scale = std::collections::BTreeSet::new();
         for line in stderr.lines() {

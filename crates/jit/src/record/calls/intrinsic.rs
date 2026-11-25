@@ -63,6 +63,7 @@ pub(super) fn record(
         Substr => substring::lower,
         StringRepeat => repeat,
         ArrayAt | TypedArrayAt | IsArray => array,
+        JsDefineResultIndex => define_result_index,
         TypedArrayFill => typed_fill,
         JsHasOwn | JsHasOwnProperty | JsObjectKeys | JsOwnKeys | JsOwnSymbols | JsOwnDescriptor => property,
         IsFinite | IsNan => float_predicate,
@@ -167,6 +168,31 @@ fn typed_fill(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usize>
     let result = helpers::call(rec, JS_TYPED_FILL, &[this, value, start, end])?;
     rec.guard_accepted(result)?;
     Ok(Some(this))
+}
+
+/// `put(out, i, value)` of the private traversal kernels. On the dense path `i`
+/// is the next result slot, so this is an ordinary traceable append, not a
+/// native call clobbering the callback's loop invariants. A gap (a deleted or
+/// inherited source index), a sparse write or another index uses the full
+/// `define` leaf. The callback has already returned and is never replayed.
+fn define_result_index(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {
+    if args.len() != 2 { return Ok(None); }
+    let out = first.value(rec);
+    let Some(list) = Gc::<List>::exact(out) else { return Ok(None) };
+    let key = rec.value(args.start);
+    if !key.is_int() || key.as_int() as u64 >= u64::from(u32::MAX)
+        || key.as_int() as usize != list::len(list) { return Ok(None); }
+    let items = first.get(rec)?;
+    let key = rec.get(args.start)?;
+    if rec.ty(items) != IrType::LIST || rec.ty(key) != IrType::INT { return Ok(None); }
+    let index = access::widen(rec, key)?;
+    let max = rec.ki64(i64::from(u32::MAX))?;
+    rec.guard(IrOp::ULT, index, max)?;
+    let len = rec.emit(IrOp::FLOAD, IrType::I64, items.0, crate::ir::Field::ListLen as u16)?;
+    rec.guard(IrOp::EQ, index, len)?;
+    let value = access::value_ref(rec, args.start + 1)?;
+    access::append(rec, out, items, value)?;
+    rec.kval(Value::UNDEFINED).map(Some)
 }
 
 fn array(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {

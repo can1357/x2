@@ -79,14 +79,31 @@ impl CallbackKernel {
             seen => {
                 if seen.is_none() {
                     if weak_collections::trusted_len(arms) >= 2 { return Ok(None); }
-                    if work < 32 * usize::from(vm_of(rt).config().jit_hotloop.max(1)) {
-                        // For a medium traversal, demonstrate reuse before paying
-                        // for a private code object and its machine-code tree.
+                    if work < 32 * usize::from(vm_of(rt).config().jit_hotloop.max(1))
+                        || (!self.helpers && fn_code.callback_has_calls())
+                    {
+                        // Medium traversals need reuse to amortize compilation. Even
+                        // a short callback with calls can invoke cold, unbounded
+                        // initialization: warm its callees on the ordinary driver.
                         weak_collections::put(rt, arms, key, Value::TRUE)?;
                         return Ok(None);
                     }
                 }
                 let (function, scope) = self.specialize(rt)?;
+                if seen == Some(Value::TRUE) && !self.helpers
+                    && let [_] = scope.loops()
+                {
+                    // A previously observed traversal already supplied the backedge
+                    // budget. Give its fresh clone a root trial at the first latch,
+                    // before a callee's return can install a continuation inside
+                    // the kernel and consume the loop's backedges.
+                    let vm = vm_of(rt);
+                    if vm.config().hot && !vm.config().jit_stress {
+                        // SAFETY: this new, prepared single-loop clone owns exactly
+                        // one hot-counter slot, independent of its exec-copy address.
+                        unsafe { *scope.hot() = crate::hot::scaled(vm, 1) };
+                    }
+                }
                 let state = list::from_slice(rt, &[function, scope.value(rt), int_value(TRIAL_CALLS), int_value(0), int_value(0)])?;
                 weak_collections::put(rt, arms, key, state)?;
                 if vm_of(rt).config().jit_dump & crate::state::JIT_DUMP_TRACE != 0 {

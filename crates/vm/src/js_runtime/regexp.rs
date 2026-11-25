@@ -586,6 +586,26 @@ pub(super) static LITERAL: MethodDef = super::native_entry::positional("js_regex
 super::native_entry::value_entry!(literal_entry, regexp_literal, site);
 static LITERAL_SIG: NativeSig = super::native_entry::value_sig(literal_entry as *const (), super::native_entry::V1);
 
+/// Initial fields of a fresh literal when its immutable recipe has already run in
+/// this realm. A trace roots the class, strings and compiled payload; it must still
+/// allocate a distinct instance and must not skip the original observable allocation.
+pub fn regexp_literal_plan(rt: &Rt, def: &MethodDef, site: Value) -> Option<(Gc<Type>, [(u16, Value); 4])> {
+    if !core::ptr::eq(def, &LITERAL) || rt.heap().alloc_observed() { return None; }
+    let recipe = Gc::<objects::tuple::Tuple>::exact(site)?;
+    if objects::tuple::len(recipe) != 2 { return None; }
+    let payload = super::weak_collections::trusted_get(super::state_rt(rt, &LITERAL_SITES), site)?;
+    let class = type_rt(rt, &JS_REGEXP_TYPE)?;
+    let layout = instance::fresh_layout(class)?;
+    if layout.fields <= LAST_INDEX as usize || class.version.get() == 0 { return None; }
+    let physical = |field| u16::try_from(layout.capacity + field as usize).ok();
+    Some((class, [
+        (physical(SOURCE)?, objects::tuple::item(recipe, 0)),
+        (physical(FLAGS)?, objects::tuple::item(recipe, 1)),
+        (physical(PROGRAM)?, payload),
+        (physical(LAST_INDEX)?, int_value(0)),
+    ]))
+}
+
 fn regexp_literal(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let site = arg(args, 0);
     let recipe = Gc::<objects::tuple::Tuple>::exact(site)
@@ -1696,9 +1716,40 @@ pub fn regexp_replace(rt: &mut Rt, re: Value, subject: Value, replacement: Value
                             prefix.is_ascii() && literal.is_ascii() && suffix.is_ascii()
                         }) };
                     }
+                    set_last_index(rt, re, 0)?;
+                    if literal.is_empty() && bytes.len() <= u64::BITS as usize {
+                        // One bit per input unit gives the exact output length and
+                        // retained spans without a heap-allocated staging string.
+                        let mut removed = 0u64;
+                        program.for_each_span(units, flags.sticky, |at, to| {
+                            if at != to { removed |= (u64::MAX >> (64 - (to - at))) << at; }
+                        });
+                        if removed == 0 { return Ok(subject); }
+                        let len = bytes.len() - removed.count_ones() as usize;
+                        // SAFETY: each nonremoved source byte is copied exactly once,
+                        // into successive disjoint slots; these account for `len`.
+                        return unsafe { string::from_latin1_fill(rt, len, |out| {
+                            let mut written = 0;
+                            let mut start = 0;
+                            let mut ascii = true;
+                            while removed != 0 {
+                                let keep = removed.trailing_zeros() as usize;
+                                let chunk = &bytes[start..start + keep];
+                                out[written..written + keep].write_copy_of_slice(chunk);
+                                ascii &= chunk.is_ascii();
+                                written += keep;
+                                removed >>= keep;
+                                let drop = removed.trailing_ones() as usize;
+                                start += keep + drop;
+                                removed = removed.checked_shr(drop as u32).unwrap_or(0);
+                            }
+                            let tail = &bytes[start..];
+                            out[written..].write_copy_of_slice(tail);
+                            ascii && tail.is_ascii()
+                        }) };
+                    }
                     let mut out = Vec::new();
                     let mut next = 0;
-                    set_last_index(rt, re, 0)?;
                     program.for_each_span(units, flags.sticky, |at, to| {
                         // A run already equal to the replacement needs no copy.
                         // The next changed span will include it in its prefix.
