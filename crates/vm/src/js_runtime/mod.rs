@@ -288,11 +288,11 @@ pub const PROTO_FIELD: u32 = 0;
 /// The thrown-value field of a `JsThrownValue`.
 const THROWN_FIELD: u32 = 0;
 
-/// Whether a filesystem syscall may still be blocked on libuv's pool after interpreter
+/// Whether a filesystem or resolver syscall may still be blocked on libuv's pool after interpreter
 /// shutdown (libuv joins its pool at process exit).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub fn filesystem_work_in_flight() -> bool {
-    fs_native::has_in_flight()
+pub fn pool_work_in_flight() -> bool {
+    fs_native::has_in_flight() || net_native::lookup_in_flight()
 }
 
 /// Loads a `TypeScript`/`JavaScript` source file as a module: `(vm, path, module key)`. The

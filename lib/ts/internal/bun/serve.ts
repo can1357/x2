@@ -19,7 +19,7 @@
 import * as native from "internal:net";
 import { syncBytesOf } from "internal:fetch/body";
 import { responseInternal } from "internal:fetch/response";
-import { codedError, invalidArgType, uvErrmapGet } from "internal:errors";
+import { codedError, invalidArgType, lookupErrorCode, uvErrmapGet } from "internal:errors";
 import { Buffer } from "node:buffer";
 import * as http from "node:http";
 import { Readable } from "node:stream";
@@ -44,9 +44,9 @@ function bind(hostname: string | undefined, port: number): { fd: number; shown: 
 		if (fd < 0) fd = native.listen("0.0.0.0", port, BACKLOG, false);
 		return { fd, shown: "localhost" };
 	}
-	const found = native.lookup(hostname, 0, 0);
-	if (typeof found === "string" || found.length === 0) {
-		throw codedError(typeof found === "string" ? found : "ENOTFOUND", `Failed to start server. Could not resolve hostname: ${hostname}`);
+	const found = native.lookupSync(hostname, 0, 0);
+	if (typeof found === "number" || found.length === 0) {
+		throw codedError(typeof found === "number" ? lookupErrorCode(found) : "ENOTFOUND", `Failed to start server. Could not resolve hostname: ${hostname}`);
 	}
 	return { fd: native.listen(found[0][0], port, BACKLOG, false), shown: hostname };
 }

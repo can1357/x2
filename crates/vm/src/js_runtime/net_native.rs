@@ -14,12 +14,12 @@
 //! |---|---|
 //! | `listen(address, port, backlog, ipv6Only)` | a token for a bound listening TCP socket |
 //! | `listenUnix(path, backlog)` | a token for a bound listening Unix-domain socket / pipe |
-//! | `lookup(host, family, flags)` | `getaddrinfo`: `[[address, family], …]` in resolver order, or an error code (`ENOTFOUND`, `EAI_AGAIN`, …) |
+//! | `lookup(host, family, flags, callback)` | asynchronously delivers `[[address, family], …]` in resolver order or a negative libuv status |
+//! | `lookupSync(host, family, flags)` | the synchronous form for `Bun.serve`'s immediate bind |
 //! | `aiFlags()` | `[AI_ADDRCONFIG, AI_V4MAPPED, AI_ALL]` |
 //!
 //! A `listen` token is adopted by the server that passes it to `_listen2` ([`take_bound`]).
-//! `lookup` blocks in `getaddrinfo` with the GIL released, as libuv's thread pool does; the TS
-//! layer delivers its result asynchronously.
+//! `lookup` submits misses to libuv's resolver pool; only the owner loop touches JS values.
 
 use core::cell::Cell;
 use core::ffi::{c_char, c_int};
@@ -28,7 +28,8 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use libuv_sys2 as uv;
@@ -96,12 +97,10 @@ pub(super) enum Event {
     ShutDown(c_int),
 }
 
-/// One queued event, named by the id of the JS handle that owns `sock`.
-pub(super) struct Report {
-    /// The id of the JS handle the event belongs to.
-    pub id: u64,
-    /// What happened.
-    pub event: Event,
+/// Owner-thread notifications, in the order libuv delivered them.
+enum Report {
+    Socket { id: u64, event: Event },
+    Lookup { id: u64, result: LookupResult },
 }
 
 /// A listening socket `internal:net`'s `listen`/`listenUnix` bound, held until the server
@@ -123,7 +122,7 @@ thread_local! {
     static READ_BUFFERS: RefCell<Vec<Box<[u8]>>> = RefCell::new(Vec::new());
     /// Listening sockets awaiting adoption by a server.
     static BOUND: RefCell<HashMap<u64, Bound>> = RefCell::new(HashMap::new());
-    /// The next token a bound listening socket is held under.
+    /// Next owner-thread id for a bound listener or pending lookup.
     static NEXT_TOKEN: Cell<u64> = const { Cell::new(1 << 40) };
 }
 
@@ -134,16 +133,6 @@ const READ_SIZE: usize = 65536;
 pub(super) fn kind_of(sock: *mut Socket) -> Kind {
     // SAFETY: a live record.
     unsafe { (*sock).kind.get() }
-}
-
-/// The events queued since the last call, in arrival order.
-pub(super) fn take_reports() -> Vec<Report> {
-    SINK.with(|sink| sink.borrow_mut().drain(..).collect())
-}
-
-/// Whether events wait for a dispatch.
-pub(super) fn has_reports() -> bool {
-    SINK.with(|sink| !sink.borrow().is_empty())
 }
 
 /// Gives a bound listening socket to its adopting server, or `None` for an unknown token.
@@ -715,7 +704,7 @@ unsafe extern "C" fn on_connection(server: *mut uv::uv_stream_t, status: c_int) 
 fn push_event(sock: *mut Socket, event: Event) {
     // SAFETY: a live record.
     let id = unsafe { (*sock).id.get() };
-    SINK.with(|sink| sink.borrow_mut().push_back(Report { id, event }));
+    SINK.with(|sink| sink.borrow_mut().push_back(Report::Socket { id, event }));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -780,173 +769,264 @@ static LISTEN_UNIX_SIG: NativeSig = value_sig(listen_unix_entry as *const (), V2
 
 /// Holds a bound listening socket under a fresh token.
 fn hold_bound(sock: *mut Socket, pipe: bool, path: Option<String>) -> Value {
-    let token = NEXT_TOKEN.with(|next| {
-        let token = next.get();
-        next.set(token.wrapping_add(1));
-        token
-    });
+    let token = next_token();
     BOUND.with(|bound| bound.borrow_mut().insert(token, Bound { sock, pipe, path }));
     int_value(token as i64)
 }
 
-/// Runs the events libuv's callbacks queued this turn, through the stream layer.
+fn next_token() -> u64 {
+    NEXT_TOKEN.with(|next| {
+        let token = next.get();
+        next.set(token.checked_add(1).expect("network request ids"));
+        token
+    })
+}
+
+/// Runs the events libuv's callbacks queued this turn. Leave later reports in the queue
+/// while invoking guest code: it can re-enter the host and drive other completions.
 ///
 /// # Errors
 /// What the stream layer's callbacks raise (uncatchable exceptions).
 pub(super) fn dispatch(vm: &mut VmThread) -> PyResult<()> {
-    if !has_reports() {
+    let count = SINK.with_borrow(VecDeque::len);
+    if count == 0 {
         return Ok(());
     }
-    super::node::net::dispatch(vm)
+    for _ in 0..count {
+        match SINK.with_borrow_mut(VecDeque::pop_front) {
+            Some(Report::Socket { id, event }) => super::node::net::deliver_event(vm, id, event)?,
+            Some(Report::Lookup { id, result }) => {
+                let hv = super::host::host_value(vm)?;
+                let Some((callback, frame)) = super::host::lookup_callbacks(&hv).borrow_mut().remove(&id) else {
+                    continue; // A previous host on this thread was torn down.
+                };
+                abi::rooted(vm, 3, |vm, roots| {
+                    roots.set(0, callback);
+                    roots.set(1, frame);
+                    let arg = lookup_value(&mut vm.rt, result)?;
+                    roots.set(2, arg);
+                    super::host::run_io_callback(vm, hv, frame, callback, arg)
+                })?;
+            }
+            None => break,
+        }
+    }
+    super::host::checkpoint(vm)
 }
 
 // ---------------------------------------------------------------------------------------
 // Name resolution.
 // ---------------------------------------------------------------------------------------
 
-/// Node's code for a `getaddrinfo` failure (`ENOTFOUND` for a name with no address).
-fn resolver_code(code: c_int) -> &'static str {
-    match code {
-        libc::EAI_NONAME => "ENOTFOUND",
-        #[cfg(not(windows))]
-        libc::EAI_NODATA => "ENOTFOUND",
-        libc::EAI_AGAIN => "EAI_AGAIN",
-        libc::EAI_BADFLAGS => "EAI_BADFLAGS",
-        libc::EAI_FAIL => "EAI_FAIL",
-        libc::EAI_FAMILY => "EAI_FAMILY",
-        libc::EAI_MEMORY => "EAI_MEMORY",
-        libc::EAI_SERVICE => "EAI_SERVICE",
-        libc::EAI_SOCKTYPE => "EAI_SOCKTYPE",
-        libc::EAI_OVERFLOW => "EAI_OVERFLOW",
-        _ => "EAI_FAIL",
-    }
-}
-
-/// Short-lived cache for successful `getaddrinfo` results (avoids repeated resolver syscalls
-/// for hot hosts like `"localhost"` while staying fresh for DNS/hosts changes).
-const DNS_CACHE_TTL: Duration = Duration::from_secs(5);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 const DNS_CACHE_MAX_ENTRIES: usize = 64;
 
-#[derive(Clone, Eq, PartialEq)]
-struct DnsCacheKey {
-    host: Box<[u8]>,
+type Addresses = Arc<Vec<(String, u8)>>;
+type LookupResult = Result<Addresses, c_int>;
+
+#[derive(Eq, PartialEq)]
+struct LookupKey {
+    host: CString,
     family: c_int,
     flags: c_int,
 }
 
-struct DnsCacheEntry {
-    key: DnsCacheKey,
-    expires: Instant,
-    addresses: Vec<(String, u8)>,
+impl LookupKey {
+    fn parse(rt: &mut Rt, args: &[Value]) -> PyResult<Self> {
+        Ok(Self {
+            host: string_arg(rt, arg(args, 0), "host")?,
+            family: int_arg(rt, arg(args, 1), "family")?,
+            flags: int_arg(rt, arg(args, 2), "flags")?,
+        })
+    }
+
+    fn hints(&self) -> uv::addrinfo {
+        // SAFETY: an all-zero addrinfo is a valid hints record.
+        let mut hints: uv::addrinfo = unsafe { mem::zeroed() };
+        hints.ai_family = match self.family {
+            4 => libc::AF_INET,
+            6 => libc::AF_INET6,
+            _ => libc::AF_UNSPEC,
+        };
+        hints.ai_socktype = libc::SOCK_STREAM;
+        hints.ai_flags = self.flags;
+        hints
+    }
+
+    fn cached(&self) -> Option<Addresses> {
+        let now = Instant::now();
+        let cache = DNS_CACHE.lock().expect("DNS cache");
+        cache.iter().find(|entry| &entry.key == self && entry.expires > now)
+            .map(|entry| Arc::clone(&entry.addresses))
+    }
 }
 
-static DNS_CACHE: LazyLock<Mutex<Vec<DnsCacheEntry>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+struct DnsCacheEntry {
+    key: LookupKey,
+    expires: Instant,
+    addresses: Addresses,
+}
 
-/// The stream addresses of `host` in resolver order, without duplicates.
-fn resolve(host: &CStr, family: c_int, flags: c_int) -> Result<Vec<(String, u8)>, c_int> {
-    let now = Instant::now();
-    let host_bytes = host.to_bytes();
-    if let Ok(cache) = DNS_CACHE.lock()
-        && let Some(entry) = cache.iter().find(|entry| {
-            entry.key.family == family
-                && entry.key.flags == flags
-                && entry.key.host.as_ref() == host_bytes
-                && entry.expires > now
-        })
-    {
-        return Ok(entry.addresses.clone());
-    }
-    // SAFETY: an all-zero addrinfo is a valid hints record.
-    let mut hints: libc::addrinfo = unsafe { mem::zeroed() };
-    hints.ai_family = match family {
-        4 => libc::AF_INET,
-        6 => libc::AF_INET6,
-        _ => libc::AF_UNSPEC,
-    };
-    hints.ai_socktype = libc::SOCK_STREAM;
-    hints.ai_flags = flags;
-    let mut found: *mut libc::addrinfo = core::ptr::null_mut();
-    // SAFETY: live strings and hints; `found` receives a list freed below.
-    let code = unsafe { libc::getaddrinfo(host.as_ptr(), core::ptr::null(), &raw const hints, &raw mut found) };
-    if code != 0 {
-        return Err(code);
-    }
-    let mut out: Vec<(String, u8)> = Vec::new();
+static DNS_CACHE: LazyLock<Mutex<VecDeque<DnsCacheEntry>>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+/// Consumes libuv's result list; only successful, nonempty answers enter the bounded cache.
+fn finish_lookup(key: LookupKey, status: c_int, found: *mut uv::addrinfo) -> LookupResult {
+    let mut out = Vec::new();
     let mut entry = found;
     while !entry.is_null() {
-        // SAFETY: a node of the list getaddrinfo returned.
+        // SAFETY: a node of the live result list supplied by libuv.
         let info = unsafe { &*entry };
         if !info.ai_addr.is_null() {
             let mut buffer = [0 as c_char; 96];
-            // SAFETY: `ai_addr` is a live address of the family `ai_family`.
+            // SAFETY: ai_addr points to a sockaddr of ai_family.
             let (status, family) = unsafe {
                 match info.ai_family {
-                    libc::AF_INET => (uv::uv_ip4_name(info.ai_addr.cast::<uv::sockaddr_in>(), buffer.as_mut_ptr(), buffer.len()), 4u8),
-                    libc::AF_INET6 => (uv::uv_ip6_name(info.ai_addr.cast::<uv::sockaddr_in6>(), buffer.as_mut_ptr(), buffer.len()), 6u8),
-                    _ => (-libc::EAFNOSUPPORT, 0u8),
+                    libc::AF_INET => (uv::uv_ip4_name(info.ai_addr.cast(), buffer.as_mut_ptr(), buffer.len()), 4),
+                    libc::AF_INET6 => (uv::uv_ip6_name(info.ai_addr.cast(), buffer.as_mut_ptr(), buffer.len()), 6),
+                    _ => (-1, 0),
                 }
             };
-            if status >= 0 {
-                // SAFETY: libuv wrote a NUL-terminated name into the buffer.
-                let text = unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy().into_owned();
+            if status == 0 {
+                // SAFETY: libuv wrote a NUL-terminated numeric address.
+                let text = unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy();
                 if !out.iter().any(|(seen, _)| *seen == text) {
-                    out.push((text, family));
+                    out.push((text.into_owned(), family));
                 }
             }
         }
         entry = info.ai_next;
     }
-    // SAFETY: the list getaddrinfo returned, freed once.
-    unsafe { libc::freeaddrinfo(found) };
-    if let Ok(mut cache) = DNS_CACHE.lock() {
-        cache.retain(|entry| entry.expires > now);
-        if let Some(existing) = cache.iter_mut().find(|entry| {
-            entry.key.family == family
-                && entry.key.flags == flags
-                && entry.key.host.as_ref() == host_bytes
-        }) {
-            existing.expires = now + DNS_CACHE_TTL;
-            existing.addresses = out.clone();
-        } else {
-            if cache.len() >= DNS_CACHE_MAX_ENTRIES {
-                cache.remove(0);
-            }
-            cache.push(DnsCacheEntry {
-                key: DnsCacheKey {
-                    host: host_bytes.into(),
-                    family,
-                    flags,
-                },
-                expires: now + DNS_CACHE_TTL,
-                addresses: out.clone(),
-            });
-        }
+    // SAFETY: the libuv result (possibly null), freed exactly once.
+    unsafe { uv::uv_freeaddrinfo(found) };
+    if status < 0 {
+        return Err(status);
     }
-    Ok(out)
+    let addresses = Arc::new(out);
+    if !addresses.is_empty() {
+        let now = Instant::now();
+        let mut cache = DNS_CACHE.lock().expect("DNS cache");
+        cache.retain(|entry| entry.expires > now && entry.key != key);
+        if cache.len() == DNS_CACHE_MAX_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back(DnsCacheEntry { key, expires: now + DNS_CACHE_TTL, addresses: Arc::clone(&addresses) });
+    }
+    Ok(addresses)
 }
 
-/// `lookup(host, family, flags)`.
+fn lookup_value(rt: &mut Rt, result: LookupResult) -> PyResult<Value> {
+    let addresses = match result {
+        Ok(addresses) => addresses,
+        Err(status) => return Ok(int_value(i64::from(status))),
+    };
+    abi::rooted(rt, 2, |rt, roots| {
+        let items = list::with_capacity(rt, addresses.len())?;
+        roots.set(0, items.value(rt));
+        for (text, family) in addresses.iter() {
+            let text = new_str(rt, text)?;
+            roots.set(1, text);
+            let pair = list::from_slice(rt, &[text, int_value(i64::from(*family))])?;
+            roots.set(1, pair);
+            list::append(rt, items, pair)?;
+        }
+        Ok(items.value(rt))
+    })
+}
+
+/// Only `Bun.serve` requires a synchronous bind. libuv accepts a null loop in synchronous
+/// mode; the call uses no host state and releases the interpreter lock.
+fn lookup_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let key = LookupKey::parse(rt, args)?;
+    let result = if let Some(addresses) = key.cached() {
+        Ok(addresses)
+    } else {
+        vm_of(rt).allow_threads(move || {
+            // SAFETY: zero initializes the request, including its result pointer on early
+            // failure. Without a callback libuv finishes before returning.
+            unsafe {
+                let mut req: uv::uv_getaddrinfo_t = mem::zeroed();
+                let hints = key.hints();
+                let status = uv::uv_getaddrinfo(core::ptr::null_mut(), &raw mut req, None, key.host.as_ptr(), core::ptr::null(), &raw const hints);
+                finish_lookup(key, status, req.addrinfo)
+            }
+        })
+    };
+    lookup_value(rt, result)
+}
+
+value_entry!(lookup_sync_entry, lookup_sync, a, b, c);
+static LOOKUP_SYNC_SIG: NativeSig = value_sig(lookup_sync_entry as *const (), V3);
+
+/// The libuv request is the first field. No guest value leaves the traced owner host.
+#[repr(C)]
+struct LookupRequest {
+    req: uv::uv_getaddrinfo_t,
+    id: u64,
+    key: LookupKey,
+}
+
+static DNS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether an outstanding DNS request could block a libuv pool join at shutdown.
+pub(super) fn lookup_in_flight() -> bool {
+    DNS_IN_FLIGHT.load(Ordering::Acquire) != 0
+}
+
+unsafe extern "C" fn on_lookup(req: *mut uv::uv_getaddrinfo_t, status: c_int, found: *mut uv::addrinfo) {
+    // SAFETY: libuv returns the first field of the boxed record once, on the owner loop.
+    let LookupRequest { key, id, .. } = *unsafe { Box::from_raw(req.cast::<LookupRequest>()) };
+    DNS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    let result = finish_lookup(key, status, found);
+    SINK.with_borrow_mut(|sink| sink.push_back(Report::Lookup { id, result }));
+}
+
 fn lookup(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let host = string_arg(rt, arg(args, 0), "host")?;
-    let family = int_arg(rt, arg(args, 1), "family")?;
-    let flags = int_arg(rt, arg(args, 2), "flags")?;
-    let resolved = vm_of(rt).allow_threads(move || resolve(&host, family, flags));
-    match resolved {
-        Err(code) => new_str(rt, resolver_code(code)),
-        Ok(addresses) => {
-            let items = list::with_capacity(rt, addresses.len())?;
-            for (text, family) in addresses {
-                let text = new_str(rt, &text)?;
-                let pair = list::from_slice(rt, &[text, int_value(i64::from(family))])?;
-                list::append(rt, items, pair)?;
+    let key = LookupKey::parse(rt, args)?;
+    let callback = arg(args, 3);
+    let vm = vm_of(rt);
+    let immediate = if let Some(addresses) = key.cached() {
+        lookup_value(&mut vm.rt, Ok(addresses))?
+    } else {
+        let hv = super::host::host_value(vm)?;
+        let event_loop = super::host::io_loop(vm)?;
+        let id = next_token();
+        let hints = key.hints();
+        let req = Box::into_raw(Box::new(LookupRequest {
+            // SAFETY: the empty request before uv_getaddrinfo initializes it.
+            req: unsafe { mem::zeroed() }, id, key,
+        }));
+        DNS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: the loop and boxed record live through on_lookup; libuv copies the hints
+        // and hostname before returning and cannot dispatch a completion until the next turn.
+        let status = unsafe {
+            uv::uv_getaddrinfo(event_loop.as_ptr(), req.cast(), Some(on_lookup), (*req).key.host.as_ptr(), core::ptr::null(), &raw const hints)
+        };
+        if status == 0 {
+            super::host::lookup_callbacks(&hv).borrow_mut().insert(id, (callback, super::host::async_frame(vm)));
+            super::host::barrier(&vm.rt, hv);
+            // A Windows asyncio host arms polling only when the loop is already alive.
+            if let Err(raised) = super::host::attach_running(vm) {
+                super::host::lookup_callbacks(&hv).borrow_mut().remove(&id);
+                return Err(raised);
             }
-            Ok(items.value(rt))
+            return Ok(Value::UNDEFINED);
         }
-    }
+        DNS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        // SAFETY: submission failed: no callback owns the box.
+        drop(unsafe { Box::from_raw(req) });
+        int_value(i64::from(status))
+    };
+    // Hits and submission errors have no active libuv request. A referenced immediate
+    // captures the context and guarantees asynchronous delivery even if it is the last work.
+    abi::rooted(vm, 1, |vm, roots| {
+        roots.set(0, immediate);
+        super::host::new_immediate(vm, callback, &[immediate])?;
+        Ok(Value::UNDEFINED)
+    })
 }
 
-value_entry!(lookup_entry, lookup, a, b, c);
-static LOOKUP_SIG: NativeSig = value_sig(lookup_entry as *const (), V3);
+value_entry!(lookup_entry, lookup, a, b, c, d);
+static LOOKUP_SIG: NativeSig = value_sig(lookup_entry as *const (), V4);
 
 /// `aiFlags()`.
 fn ai_flags(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
@@ -973,7 +1053,8 @@ fn port_arg(rt: &mut Rt, value: Value) -> PyResult<u16> {
 static NET_FUNCTIONS: &[MethodDef] = &[
     positional("listen", 4, listen_native).with_sig(&LISTEN_SIG),
     positional("listenUnix", 2, listen_unix).with_sig(&LISTEN_UNIX_SIG),
-    positional("lookup", 3, lookup).with_sig(&LOOKUP_SIG),
+    positional("lookup", 4, lookup).with_sig(&LOOKUP_SIG),
+    positional("lookupSync", 3, lookup_sync).with_sig(&LOOKUP_SYNC_SIG),
     positional("aiFlags", 0, ai_flags).with_sig(&AI_FLAGS_SIG),
 ];
 

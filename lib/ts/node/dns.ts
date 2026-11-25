@@ -1,6 +1,6 @@
 // node:dns — name resolution through the operating system's resolver (`dns.lookup`,
-// lib/dns.js): `getaddrinfo` from `internal:net`, run on a later turn of the event loop
-// with the interpreter lock released, as libuv runs it on its thread pool. Results keep the
+// lib/dns.js): `internal:net` submits `uv_getaddrinfo` to libuv's pool; the owner's I/O
+// phase runs the completion without ever blocking the JS thread. Results keep the
 // resolver's order (`verbatim`, Node's default) unless `order` or `setDefaultResultOrder`
 // ask for IPv4 or IPv6 first. Errors are Node's: `getaddrinfo ENOTFOUND host` with `errno`,
 // `code`, `syscall` and `hostname`.
@@ -9,8 +9,8 @@
 // `lookupService`.
 
 import * as native from "internal:net";
-import { callSoon, nextTick, now } from "internal:loop";
-import { invalidArgType, invalidArgValue } from "internal:errors";
+import { nextTick } from "internal:loop";
+import { invalidArgType, invalidArgValue, lookupErrorCode } from "internal:errors";
 import { isIP } from "internal:ip";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -52,19 +52,6 @@ export const LOADIPHLPAPI = "ELOADIPHLPAPI";
 export const ADDRGETNETWORKPARAMS = "EADDRGETNETWORKPARAMS";
 export const CANCELLED = "ECANCELLED";
 
-/** libuv's error numbers of the `getaddrinfo` codes `internal:net` reports. */
-const resolverErrno: { [code: string]: number } = {
-	ENOTFOUND: -3008,
-	EAI_AGAIN: -3001,
-	EAI_BADFLAGS: -3002,
-	EAI_FAIL: -3004,
-	EAI_FAMILY: -3005,
-	EAI_MEMORY: -3006,
-	EAI_OVERFLOW: -3009,
-	EAI_SERVICE: -3010,
-	EAI_SOCKTYPE: -3011,
-};
-
 let defaultResultOrder = "verbatim";
 
 export function getDefaultResultOrder(): string {
@@ -76,9 +63,10 @@ export function setDefaultResultOrder(order: string): void {
 	defaultResultOrder = order;
 }
 
-function dnsException(code: string, syscall: string, hostname: string): Dynamic {
+function dnsException(status: number, syscall: string, hostname: string): Dynamic {
+	const code = lookupErrorCode(status);
 	const err: Dynamic = new Error(`${syscall} ${code}${hostname ? ` ${hostname}` : ""}`);
-	err.errno = resolverErrno[code];
+	err.errno = status;
 	err.code = code;
 	err.syscall = syscall;
 	if (hostname) err.hostname = hostname;
@@ -142,53 +130,6 @@ function lookupOptions(options: Dynamic): LookupOptions {
 	return { family, hints, all: allAddresses, order };
 }
 
-// Cache only the most recent successful lookup. Keep the cached records private:
-// callers can mutate both the array and its entries when asking for `all`.
-let cachedLookup: {
-	hostname: string;
-	family: number;
-	hints: number;
-	order: string;
-	expires: number;
-	addresses: Address[];
-} | undefined;
-
-function completeLookup(hostname: string, options: LookupOptions, callback: Dynamic): void {
-	const time = now();
-	const { family, hints, order } = options;
-	const cached = cachedLookup;
-	let addresses: Address[];
-	if (cached && cached.hostname === hostname && cached.family === family && cached.hints === hints &&
-		cached.order === order && cached.expires > time) {
-		addresses = cached.addresses;
-	} else {
-		const found = native.lookup(hostname, family, hints);
-		if (typeof found === "string") {
-			callback(dnsException(found, "getaddrinfo", hostname));
-			return;
-		}
-		const records: Address[] = [];
-		for (let i = 0; i < found.length; i++) {
-			const pair = found[i];
-			records.push({ address: pair[0], family: pair[1] });
-		}
-		addresses = sortAddresses(records, order);
-		if (addresses.length !== 0) cachedLookup = { hostname, family, hints, order, expires: time + 1000, addresses };
-	}
-	if (options.all) {
-		const result: Address[] = [];
-		for (let i = 0; i < addresses.length; i++) {
-			const a = addresses[i];
-			result.push({ address: a.address, family: a.family });
-		}
-		callback(null, result);
-	} else if (addresses.length === 0) {
-		callback(dnsException("ENOTFOUND", "getaddrinfo", hostname));
-	} else {
-		callback(null, addresses[0].address, addresses[0].family);
-	}
-}
-
 /** `lookup(hostname[, options], callback)`: `callback(err, address, family)` or, with `all`, `callback(err, addresses)`. */
 export function lookup(hostname: string, options: Dynamic, callback?: Dynamic): Dynamic {
 	if (hostname && typeof hostname !== "string") throw invalidArgType("hostname", "string", hostname);
@@ -209,7 +150,23 @@ export function lookup(hostname: string, options: Dynamic, callback?: Dynamic): 
 		else nextTick(callback, null, hostname, literal);
 		return {};
 	}
-	callSoon(completeLookup, hostname, parsed, callback);
+	native.lookup(hostname, parsed.family, parsed.hints, (found: [string, number][] | number) => {
+		if (typeof found === "number") {
+			callback(dnsException(found, "getaddrinfo", hostname));
+			return;
+		}
+		if (parsed.all) {
+			const records: Address[] = [];
+			for (let i = 0; i < found.length; i++) records.push({ address: found[i][0], family: found[i][1] });
+			callback(null, sortAddresses(records, parsed.order));
+		} else if (found.length === 0) {
+			callback(dnsException(-3008, "getaddrinfo", hostname));
+		} else {
+			const preferred = parsed.order === "ipv4first" ? 4 : parsed.order === "ipv6first" ? 6 : 0;
+			const pair = preferred ? found.find(a => a[1] === preferred) ?? found[0] : found[0];
+			callback(null, pair[0], pair[1]);
+		}
+	});
 	return {};
 }
 

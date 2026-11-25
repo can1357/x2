@@ -980,23 +980,12 @@ fn take_pending(handle: &Handle) -> Value {
     callback
 }
 
-/// Runs the events libuv's callbacks queued this turn (macrotasks, then a checkpoint).
-///
-/// # Errors
-/// Uncatchable exceptions of the stream callbacks.
-pub(crate) fn dispatch(vm: &mut VmThread) -> PyResult<()> {
-    for report in net_native::take_reports() {
-        deliver_report(vm, report)?;
-    }
-    crate::js_runtime::host::checkpoint(vm)
-}
-
-/// Runs one queued event for the handle it names (a closed handle's events are dropped).
-fn deliver_report(vm: &mut VmThread, report: net_native::Report) -> PyResult<()> {
+/// Runs one queued socket event (a closed handle's events are dropped).
+pub(in crate::js_runtime) fn deliver_event(vm: &mut VmThread, id: u64, event: net_native::Event) -> PyResult<()> {
     let rt = &mut vm.rt;
-    let handle_value = registered_handle(rt, report.id)?;
+    let handle_value = registered_handle(rt, id)?;
     let Some(handle) = handle_of(rt, &handle_value) else { return Ok(()) };
-    match report.event {
+    match event {
         net_native::Event::Read(bytes) => on_read(rt, handle_value, handle, bytes),
         net_native::Event::Eof => on_read_stopped(rt, handle, 0),
         net_native::Event::ReadError(errno) => on_read_stopped(rt, handle, -i64::from(errno)),

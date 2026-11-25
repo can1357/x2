@@ -19,6 +19,10 @@ const TIERS: [&[&str]; 3] = [
 
 /// Runs `<probe>.js` in every tier and compares its stdout with `<probe>.out`.
 fn check(probe: &str) {
+    check_env(probe, &[]);
+}
+
+fn check_env(probe: &str, env: &[(&str, &str)]) {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/node_http");
     let expected = std::fs::read_to_string(data.join(format!("{probe}.out"))).expect("read the recorded output");
     let script = data.join(format!("{probe}.js"));
@@ -29,6 +33,7 @@ fn check(probe: &str) {
             .current_dir(&data)
             .env("PYTHONHASHSEED", "0")
             .env("PYTHONDONTWRITEBYTECODE", "1")
+            .envs(env.iter().copied())
             .output()
             .expect("run x2");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -81,6 +86,11 @@ fn upgrade_and_connect_heads_carry_trailing_bytes() {
 #[test]
 fn tls_verifies_peers_and_wraps_existing_sockets() {
     check("tls_roundtrip");
+}
+
+#[test]
+fn dns_lookup_callbacks_cache_and_context() {
+    check_env("dns_lookup", &[("UV_THREADPOOL_SIZE", "1")]);
 }
 
 #[test]

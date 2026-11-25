@@ -423,6 +423,14 @@ export function uvErrorMap(): Map<number, [string, string]> {
 	return map;
 }
 
+let resolverErrors: Map<number, [string, string]> | undefined;
+
+/** Node calls libuv's no-name/no-data errors ENOTFOUND; preserve the underlying errno. */
+export function lookupErrorCode(status: number): string {
+	if (status === -3008 || status === -3007) return "ENOTFOUND";
+	return (resolverErrors ??= uvErrorMap()).get(status)?.[0] ?? "UNKNOWN";
+}
+
 /** Node's `AbortError`: `name` `AbortError`, `code` `ABORT_ERR`. */
 export class AbortError extends JsError {
 	code: string;

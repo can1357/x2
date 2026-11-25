@@ -406,7 +406,7 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
         return ExitCode::from(program::exit_via_sigint());
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if vm::js_runtime::filesystem_work_in_flight() {
+    if vm::js_runtime::pool_work_in_flight() {
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
         // SAFETY: the interpreter has finalized. libc exit would join libuv's workers and

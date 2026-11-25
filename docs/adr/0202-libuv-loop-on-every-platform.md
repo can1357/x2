@@ -79,6 +79,14 @@ CPU in 1000 ms of wall time, and never delivered the callback.
    work, and thread-safe functions are the same loop the host turns, so `LoopDriver`,
    `napi::work::close_loop` and the second loop are gone.
 
+`node:dns.lookup` submits `uv_getaddrinfo` to the shared pool on the requesting loop, rather
+than running the resolver in a JS macrotask. Its active request keeps the host alive; the
+completion queues a network report, and dispatch invokes the rooted callback in its captured
+async context. A process-wide positive cache holds up to 64 resolver-order answers for 30 s
+from completion, keyed by hostname, family and flags. Cache hits still deliver asynchronously
+and callers never share mutable JS records. `Bun.serve` alone needs synchronous name resolution
+to bind a caller-specified hostname before it returns.
+
 `fs.watch` uses the owning host's unreferenced `uv_fs_event_t` on macOS and Windows,
 including `UV_FS_EVENT_RECURSIVE` for a tree watch. Canonicalization runs on the filesystem
 worker. The handle is started on the loop, and its close callback frees it only after libuv

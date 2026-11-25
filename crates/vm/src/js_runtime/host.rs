@@ -215,6 +215,8 @@ pub(crate) struct JsHost {
     /// Submitted background operations waiting for settlement on this host.
     external_work: Cell<u32>,
     fs_completions: RefCell<Option<super::fs_native::CompletionSource>>,
+    /// DNS request id → (completion callback, captured async context).
+    lookup_callbacks: RefCell<HashMap<u64, (Value, Value)>>,
     /// Descriptor readiness and child exits (ADR 0185).
     reactor: RefCell<Option<super::reactor::Reactor>>,
     /// Running children and their pipes (ADR 0202).
@@ -275,6 +277,7 @@ impl JsHost {
             resumes: Cell::new(0),
             external_work: Cell::new(0),
             fs_completions: RefCell::new(None),
+            lookup_callbacks: RefCell::new(HashMap::new()),
             reactor: RefCell::new(None),
             spawn: RefCell::new(None),
             remote: RefCell::new(None),
@@ -326,6 +329,10 @@ unsafe impl NativeObject for JsHost {
     fn trace(&self, tracer: &mut gc::Tracer) {
         if let Some(source) = self.fs_completions.borrow().as_ref() {
             source.trace(tracer);
+        }
+        for &(callback, frame) in self.lookup_callbacks.borrow().values() {
+            tracer.value(callback);
+            tracer.value(frame);
         }
         if let Some(reactor) = self.reactor.borrow().as_ref() {
             reactor.trace(tracer);
@@ -687,6 +694,11 @@ pub(crate) fn report_pending_uncaught(vm: &mut VmThread) -> PyResult<()> {
 /// The descriptor reactor owned by this host (ADR 0185).
 pub(super) fn reactor(host: &Value) -> &RefCell<Option<super::reactor::Reactor>> {
     &host_ref(host).reactor
+}
+
+/// The owning host's pending DNS callbacks. Inserts must run its write barrier.
+pub(super) fn lookup_callbacks(host: &Value) -> &RefCell<HashMap<u64, (Value, Value)>> {
+    &host_ref(host).lookup_callbacks
 }
 
 /// The running children and pipes owned by this host (ADR 0202).
@@ -1541,7 +1553,7 @@ fn new_timer(vm: &mut VmThread, callback: Value, delay: f64, repeat: bool, args:
 }
 
 /// `setImmediate`/`callSoon`: an `Immediate` running after the due timers.
-fn new_immediate(vm: &mut VmThread, callback: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn new_immediate(vm: &mut VmThread, callback: Value, args: &[Value]) -> PyResult<Value> {
     let (hv, handle) = new_handle(vm, &JS_IMMEDIATE_TYPE, callback, args, 0.0, IMMEDIATE)?;
     activate(&vm.rt, hv, handle);
     let u = Value::UNDEFINED;
