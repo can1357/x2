@@ -778,7 +778,10 @@ pub(super) fn js_round(x: f64) -> f64 {
     if !x.is_finite() || x.fract() == 0.0 {
         return x;
     }
-    let rounded = (x + 0.5).floor();
+    // `floor(x + 0.5)` would round up the largest double below 0.5 (the sum rounds to 1);
+    // the fraction `x - floor(x)` is exact.
+    let floor = x.floor();
+    let rounded = if x - floor >= 0.5 { floor + 1.0 } else { floor };
     if rounded == 0.0 && x < 0.0 { -0.0 } else { rounded }
 }
 pub(super) fn math_trunc(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

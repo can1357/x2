@@ -340,7 +340,10 @@ fn round(x: f64) -> f64 {
     if !(x.abs() < 4_503_599_627_370_496.0) || integral(x, Toward::Zero) == x {
         return x;
     }
-    let rounded = integral(x + 0.5, Toward::Down);
+    // The fraction `x - floor(x)` is exact; `floor(x + 0.5)` is not (the largest double
+    // below 0.5 would round up).
+    let floor = integral(x, Toward::Down);
+    let rounded = if x - floor >= 0.5 { floor + 1.0 } else { floor };
     if rounded == 0.0 && x < 0.0 { -0.0 } else { rounded }
 }
 
