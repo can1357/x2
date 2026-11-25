@@ -16,6 +16,7 @@
 mod charset;
 mod jit;
 mod matcher;
+mod predicate;
 mod syntax;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -205,8 +206,8 @@ impl Compiled {
     }
 
     /// The program, compiled on the first call (or taken from [`PROGRAMS`]).
-    fn program(&self) -> Arc<Program> {
-        let program = self.program.get_or_init(|| {
+    fn program(&self) -> &Arc<Program> {
+        self.program.get_or_init(|| {
             let (pattern, key) = self.pending.take().expect("an uncompiled RegExp keeps its pattern");
             if let Some(program) = PROGRAMS.with(|cache| cache.borrow().get(&key).cloned()) {
                 return program;
@@ -221,8 +222,7 @@ impl Compiled {
                 cache.insert(key, Arc::clone(&program));
             });
             program
-        });
-        Arc::clone(program)
+        })
     }
 }
 
@@ -485,7 +485,7 @@ fn compiled(rt: &mut Rt, re: Value) -> PyResult<(Arc<Program>, Flags)> {
     if is_plain(rt, re) || is_regexp(rt, re) {
         let program = instance::field(rt, re, PROGRAM);
         if let Some(compiled) = native::get::<Compiled>(&program) {
-            return Ok((compiled.program(), compiled.flags));
+            return Ok((Arc::clone(compiled.program()), compiled.flags));
         }
     }
     Err(type_error(rt, "RegExp method called on an incompatible receiver"))
@@ -791,9 +791,34 @@ thread_local! {
     /// The `RegExp` type (address and version) and `Object.prototype` keys version under
     /// which [`builtin_protocol`] last found no `Symbol.match`, `matchAll`, `replace`,
     /// `search` or `split` on the `RegExp` prototype chain.
-    /// The accompanying bit says ordinary method lookup also selected the intrinsic
-    /// `exec`; a trace must never derive either proof from a getter's result.
-    static PROTOCOL_FREE: Cell<((usize, u32, u32), bool)> = const { Cell::new(((0, 0, 0), false)) };
+    static PROTOCOL_FREE: Cell<(usize, u32, u32)> = const { Cell::new((0, 0, 0)) };
+}
+
+/// The version of this VM's exact RegExp class under which ordinary method lookup
+/// selected its intrinsic `exec`. Unlike the String protocols, `test` does not care
+/// about Symbol methods. A getter returning the intrinsic cannot establish this proof.
+static INTRINSIC_EXEC_VERSION: StateKey = StateKey::new("js.RegExp.exec.version");
+
+/// Caller checks for an exact RegExp without own overrides.
+fn intrinsic_exec_version(rt: &Rt, re: Value) -> bool {
+    let version = rt.type_of(re).version.get();
+    version != 0 && super::state_rt(rt, &INTRINSIC_EXEC_VERSION) == int_value(i64::from(version))
+}
+
+fn plain_intrinsic_exec(rt: &mut Rt, re: Value) -> PyResult<bool> {
+    if !is_plain(rt, re) || objects::attrs::existing_dict(rt, re).is_some() {
+        return Ok(false);
+    }
+    if intrinsic_exec_version(rt, re) { return Ok(true); }
+    let key = name(rt, "exec")?;
+    let ty = rt.type_of(re);
+    if super::class_prototype::reparented(rt, ty) { return Ok(false); }
+    let intrinsic = objects::attrs::unbound_method(rt, re, key)?.is_some_and(|f| is_intrinsic_exec(f, re));
+    let version = ty.version.get();
+    if intrinsic && version != 0 {
+        super::vm_of(rt).set_state(&INTRINSIC_EXEC_VERSION, int_value(i64::from(version)));
+    }
+    Ok(intrinsic)
 }
 
 /// Whether the `String.prototype` regex methods may run `value` through the builtin
@@ -818,7 +843,7 @@ pub(super) fn builtin_protocol(rt: &mut Rt, value: Value) -> PyResult<bool> {
     if state.1 == 0 || keys == 0 || super::class_prototype::reparented(rt, ty) {
         return Ok(false);
     }
-    if PROTOCOL_FREE.get().0 == state {
+    if PROTOCOL_FREE.get() == state {
         return Ok(true);
     }
     use super::symbols::Matcher;
@@ -839,9 +864,9 @@ pub(super) fn builtin_protocol(rt: &mut Rt, value: Value) -> PyResult<bool> {
             return Ok(false);
         }
     }
-    let exec = name(rt, "exec")?;
-    let intrinsic_exec = objects::attrs::unbound_method(rt, value, exec)?.is_some_and(|f| is_intrinsic_exec(f, value));
-    PROTOCOL_FREE.set((state, intrinsic_exec));
+    // Prime the independent exec proof for traced replacements as well.
+    plain_intrinsic_exec(rt, value)?;
+    PROTOCOL_FREE.set(state);
     Ok(true)
 }
 
@@ -855,7 +880,11 @@ pub(super) fn trace_readable(rt: &Rt, re: Value, protocol: bool) -> bool {
     if !native::get::<Compiled>(&program).is_some_and(|p| !p.flags.global && !p.flags.sticky) {
         return false;
     }
-    !protocol || cached_protocol(rt, re)
+    if protocol {
+        cached_protocol(rt, re)
+    } else {
+        objects::attrs::existing_dict(rt, re).is_none() && intrinsic_exec_version(rt, re)
+    }
 }
 
 fn cached_protocol(rt: &Rt, re: Value) -> bool {
@@ -866,7 +895,7 @@ fn cached_protocol(rt: &Rt, re: Value) -> bool {
     let keys = proto.keys_version.get();
     objects::attrs::existing_dict(rt, re).is_none() && !super::class_prototype::reparented(rt, ty)
         && ty.version.get() != 0 && keys != 0 && keys != objects::dict::KEYS_UNCACHEABLE
-        && PROTOCOL_FREE.get().0 == (ty.as_ptr().addr(), ty.version.get(), keys)
+        && PROTOCOL_FREE.get() == (ty.as_ptr().addr(), ty.version.get(), keys)
 }
 
 /// The trace never warms a cache or looks up a property: every decline precedes even
@@ -875,7 +904,7 @@ pub(super) fn trace_replaceable(rt: &Rt, re: Value) -> bool {
     if !last_index_field(rt, re).is_some_and(Value::is_int) || rt.heap().alloc_observed() {
         return false;
     }
-    PROTOCOL_FREE.get().1 && cached_protocol(rt, re)
+    intrinsic_exec_version(rt, re) && cached_protocol(rt, re)
 }
 
 /// `[[GetOwnProperty]]` of a plain `RegExp`'s `lastIndex` while it lives in its field.
@@ -1120,10 +1149,60 @@ fn exec_array(
     }
 }
 
+/// Boolean-only execution from index zero. Range predicates read the VM string directly;
+/// other programs retain their original matcher and input encoding.
+fn test_from_zero(program: &Program, flags: Flags, text: Gc<Str>) -> bool {
+    if let Some(predicate) = &program.predicate {
+        return predicate.test(text);
+    }
+    let wide = OnceCell::new();
+    matcher::exec(program, subject_input(&text, flags.full_unicode(), &wide), 0, false).is_some()
+}
+
+/// `trace_readable(rt, re, false)` established an intrinsic `exec`, an integer `lastIndex`
+/// and a non-global, non-sticky program. No step here calls JS or allocates a GC object.
+pub(super) fn trace_test(rt: &Rt, re: Value, subject: Value) -> Value {
+    let field = instance::field(rt, re, PROGRAM);
+    let compiled = native::get::<Compiled>(&field).expect("guarded RegExp");
+    let text = Gc::<Str>::exact(subject).expect("guarded string");
+    Value::from_bool(test_from_zero(compiled.program(), compiled.flags, text))
+}
+
 pub(super) fn regexp_test(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    let (program, flags) = compiled(rt, this)?;
-    with_subject(rt, arg(args, 0), flags.full_unicode(), |rt, _, units| {
-        Ok(Value::from_bool(builtin_exec(rt, this, &program, flags, units)?.is_some()))
+    let input = arg(args, 0);
+    if input.is_str() && trace_readable(rt, this, false) {
+        return Ok(trace_test(rt, this, input));
+    }
+    if !super::is_js_object(this) {
+        return Err(type_error(rt, "RegExp method called on an incompatible receiver"));
+    }
+    let subject = js_to_string(rt, input)?;
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, subject);
+        // RegExpExec gets the current `exec` *after* ToString and before ToLength.
+        if !plain_intrinsic_exec(rt, this)? {
+            let key = name(rt, "exec")?;
+            let exec = get_prop(rt, this, key)?;
+            if is_callable(rt, exec) && !is_intrinsic_exec(exec, this) {
+                roots.set(1, exec);
+                let result = super::call_this(rt, roots[1], this, &[subject])?;
+                if !result.is_none() && !super::is_js_object(result) {
+                    return Err(type_error(rt, "RegExp exec method must return an object or null"));
+                }
+                return Ok(Value::from_bool(!result.is_none()));
+            }
+        }
+        let (program, flags) = compiled(rt, this)?;
+        // ToLength is observable even when the matcher does not use its result.
+        let start = last_index(rt, this)?;
+        let text = Gc::<Str>::exact(subject).expect("ToString returns a string");
+        if !flags.global && !flags.sticky {
+            return Ok(Value::from_bool(test_from_zero(&program, flags, text)));
+        }
+        let wide = OnceCell::new();
+        let found = find_match(&program, flags, subject_input(&text, flags.full_unicode(), &wide), start);
+        update_match_index(rt, this, flags, found.as_ref())?;
+        Ok(Value::from_bool(found.is_some()))
     })
 }
 

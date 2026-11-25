@@ -1568,8 +1568,14 @@ pub(super) fn string_char_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<
 
 pub(super) fn string_char_code_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = this_str(rt, args)?;
-    let at = to_integer(rt, arg(args, 1))?;
-    let unit = (at >= 0.0).then(|| string::utf16_unit_at(text, at as usize)).flatten();
+    let index = arg(args, 1);
+    let at = if index.is_int() {
+        usize::try_from(index.as_int()).ok()
+    } else {
+        let number = to_integer(rt, index)?;
+        (number >= 0.0).then_some(number as usize)
+    };
+    let unit = at.and_then(|i| string::utf16_unit_at(text, i));
     Ok(unit.map_or_else(|| Value::from_f64(f64::NAN), |unit| int_value(i64::from(unit))))
 }
 

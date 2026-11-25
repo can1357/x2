@@ -10,7 +10,7 @@ Each starts with `GcHeader`. Details and pitfalls are in the reports named.
 
 | Object | Layout | Source |
 |---|---|---|
-| `Str` | `hash: i64` (-1 = unknown), `len` in code points, `state` (unit width and flags). Ordinary strings keep their canonical units and zero terminator inline. Concatenation may share append storage across immutable prefixes; C exports retain a stable, zero-terminated view of the individual prefix. A four-byte string ends with a 16-byte `UTF-16` index at an 8-byte boundary after its terminator or prefix (its astral count and a lookup cursor, `string::utf16`). | 02 §4.1 |
+| `Str` | `hash: i64` (-1 = unknown), `len` in code points, `state` (unit width and flags). Ordinary strings keep their canonical units and zero terminator inline. Concatenation may share append storage across immutable prefixes; C exports retain a stable, zero-terminated view of the individual prefix. A four-byte string ends with a 16-byte `UTF-16` index at an 8-byte boundary after its terminator or prefix (its astral count, first astral position and a lookup cursor, `string::utf16`). | 02 §4.1 |
 | `Bytes` | `hash`, `len`, inline payload | 02 §4.1 |
 | `BigInt` | `aux` 0: inline `i128`; `aux` 1: `num-bigint` with external digits; otherwise a signed limb count with up to sixteen inline `u64` limbs (the slot may hold more limbs than the count). Python `int` and JavaScript BigInt share this storage, not an arithmetic type: the JS primitive carries its own type in the header and always uses the `Obj` value tag. | 01 §4.6 |
 | `List` | `len`, `cap`, `items: *mut Value` | 03 §4.3 |
@@ -22,6 +22,15 @@ Each starts with `GcHeader`. Details and pitfalls are in the reports named.
 | `Function` | `kbase`, `entry_pc`, `code`, `globals`, `defaults`, `kwdefaults`, `closure`, `version: u32`, `fast_arity: u16` (0xffff when a call needs the full binder) | 06 §4.2 |
 | `Cell` | one `Value` (may be Unbound). Closures never point into frames. | 04 §4.5 |
 | `Code` | §2.6 | 08 §4.6 |
+
+String builders can widen complete canonical unit runs directly into the final
+payload. JavaScript operations still use UTF-16 distances, not storage indices.
+A Latin-1 needle cannot match a surrogate half, so it can search a wide payload
+by code point and translate only the match back to units. Aligned slices copy
+code points directly unless the slice must decode a pair of stored surrogates.
+Node-API UTF-16 and Latin-1 copies write directly into the caller's buffer;
+their bounds and return counts are in UTF-16 units, even when a buffer ends
+between an astral character's two halves.
 
 Arithmetic on two JS BigInts with inline limb arrays borrows those arrays directly
 for the same magnitude arithmetic as Python (with truncating JS division). The

@@ -577,6 +577,45 @@ pub unsafe extern "C" fn napi_get_value_string_utf8(
     env.ok()
 }
 
+/// Write at most `room` JS code units directly to the addon's buffer. In
+/// particular, a short buffer may end between the halves of an astral point.
+///
+/// # Safety
+/// `out` can hold the units written and does not overlap the source.
+unsafe fn copy_js_units<T: Copy>(text: Gc<Str>, out: *mut T, room: usize, convert: impl Fn(u16) -> T) -> usize {
+    if let Some(bytes) = string::narrow_units(&text) {
+        let n = room.min(bytes.len());
+        for (i, &byte) in bytes[..n].iter().enumerate() {
+            // SAFETY: i is below n <= room.
+            unsafe { out.add(i).write(convert(u16::from(byte))) };
+        }
+        return n;
+    }
+    if let Some(words) = string::ucs2_units(&text) {
+        let n = room.min(words.len());
+        for (i, &word) in words[..n].iter().enumerate() {
+            // SAFETY: i is below n <= room.
+            unsafe { out.add(i).write(convert(word)) };
+        }
+        return n;
+    }
+    let mut written = 0;
+    for &cp in string::ucs4_units(&text).expect("four-byte string") {
+        if written == room { break; }
+        let first = if cp <= 0xffff { cp as u16 } else { 0xd800 | (((cp - 0x10000) >> 10) as u16) };
+        // SAFETY: room checked above.
+        unsafe { out.add(written).write(convert(first)) };
+        written += 1;
+        if cp > 0xffff {
+            if written == room { break; }
+            // SAFETY: the low surrogate also fits.
+            unsafe { out.add(written).write(convert(0xdc00 | (cp & 1023) as u16)) };
+            written += 1;
+        }
+    }
+    written
+}
+
 /// `napi_get_value_string_latin1`: the UTF-16 length (`buf` null), or the low byte of each
 /// code unit, up to `bufsize - 1`, NUL-terminated.
 ///
@@ -603,12 +642,8 @@ pub unsafe extern "C" fn napi_get_value_string_latin1(
     }
     let mut written = 0;
     if bufsize != 0 {
-        let units = napi_api::string_utf16(text);
-        written = units.len().min(bufsize - 1);
-        for (index, unit) in units[..written].iter().enumerate() {
-            // SAFETY: `index < bufsize - 1`.
-            unsafe { *buf.add(index) = *unit as u8 as c_char };
-        }
+        // SAFETY: Node-API's caller supplies bufsize writable bytes.
+        written = unsafe { copy_js_units(text, buf, bufsize - 1, |unit| unit as c_char) };
         // SAFETY: `written <= bufsize - 1`.
         unsafe { *buf.add(written) = 0 };
     }
@@ -645,13 +680,10 @@ pub unsafe extern "C" fn napi_get_value_string_utf16(
     }
     let mut written = 0;
     if bufsize != 0 {
-        let units = napi_api::string_utf16(text);
-        written = units.len().min(bufsize - 1);
-        // SAFETY: `written <= bufsize - 1` units of `buf`.
-        unsafe {
-            core::ptr::copy_nonoverlapping(units.as_ptr(), buf, written);
-            *buf.add(written) = 0;
-        }
+        // SAFETY: Node-API's caller supplies bufsize writable UTF-16 units.
+        written = unsafe { copy_js_units(text, buf, bufsize - 1, |unit| unit) };
+        // SAFETY: the reserved terminator is within bufsize.
+        unsafe { *buf.add(written) = 0 };
     }
     if !result.is_null() {
         // SAFETY: valid out-pointer.

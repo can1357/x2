@@ -119,6 +119,20 @@ function strings(n, text) {
 check(strings(100, "a😀b") === 100, "UTF-16 string leaves");
 check("😀".charCodeAt(9) !== "😀".charCodeAt(9), "character lookup NaN");
 check("😀".slice(1, 2).charCodeAt(0) === 0xde00, "split surrogate");
+// Warm the indexed call on four-byte storage first; then vary storage, bounds and
+// the position of a surrogate pair underneath the same call site.
+function integerUnits(text, start) {
+    let sum = 0;
+    for (let i = 0; i < 128; i++) {
+        const unit = text.charCodeAt(start + i % 4);
+        sum += unit === unit ? unit : -1;
+    }
+    return sum;
+}
+check(integerUnits("a😀b", 0) === 32 * (97 + 0xd83d + 0xde00 + 98), "UTF16 units of astral text");
+check(integerUnits("😀bc💩", 2) === 32 * (98 + 99 + 0xd83d + 0xdca9), "several astrals");
+check(integerUnits("\ud800Āz", -1) === 32 * (-1 + 0xd800 + 0x100 + 122), "negative and lone surrogate");
+check(integerUnits("x", 0) === 32 * (120 - 3), "Latin-1 and past-end units");
 function splitLengths(text, separator) {
     let sum = 0;
     for (let i = 0; i < 100; i++) {
@@ -135,6 +149,7 @@ check(splitLengths("a-a", /(-)/) === 1300, "regexp captures are split pieces");
 const charCodeAt = String.prototype.charCodeAt;
 String.prototype.charCodeAt = () => 7;
 check(strings(20, "a😀b") === 0, "string prototype mutation");
+check(integerUnits("a😀b", -1) === 128 * 7, "overridden integer charCodeAt");
 String.prototype.charCodeAt = charCodeAt;
 
 function objectLeaves(n, object) {

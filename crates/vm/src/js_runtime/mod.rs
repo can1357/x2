@@ -640,7 +640,7 @@ pub(crate) fn utf16_units(text: Gc<Str>) -> Vec<u16> {
 
 /// A string from UTF-16 code units: valid pairs combine, lone surrogates stay code points.
 pub(crate) fn from_utf16(rt: &mut Rt, units: &[u16]) -> PyResult<Value> {
-    string::from_utf16_units(rt, || units.iter().copied())
+    string::from_utf16_slice(rt, units)
 }
 
 /// A JS number result: an immediate int when `f` is integral, not `-0` and in range,

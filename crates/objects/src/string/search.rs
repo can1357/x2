@@ -68,6 +68,27 @@ pub(super) fn find_range(
         let at = find_bytes(haystack, pattern);
         return at.map(|at| start + at);
     }
+    // A short Latin-1 needle fits in registers or a small stack array. Widen it
+    // once, not at every candidate position in the UCS-2/UCS-4 haystack.
+    if let Some(bytes) = needle.narrow()
+        && bytes.len() <= 8
+    {
+        macro_rules! short_wide {
+            ($hay:expr, $unit:ty, $encoding:ty) => {{
+                let mut widened = [0 as $unit; 8];
+                let pat = &mut widened[..bytes.len()];
+                for (dst, &src) in pat.iter_mut().zip(bytes) { *dst = <$unit>::from(src); }
+                let hay = &$hay[start..end];
+                let hit = match direction {
+                    Direction::Forward => xutf::find::<$encoding>(hay, pat),
+                    Direction::Reverse => xutf::rfind::<$encoding>(hay, pat),
+                };
+                return hit.map(|at| start + at);
+            }};
+        }
+        if let Some(hay) = text.ucs2() { short_wide!(hay, u16, xutf::Utf16<false>); }
+        if let Some(hay) = text.ucs4() { short_wide!(hay, u32, xutf::Utf32<false>); }
+    }
     let mut found = None;
     let Ok(()) = occurrences::<Infallible>(text, needle, start, end, direction, |at| {
         found = Some(at);

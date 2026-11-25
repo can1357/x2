@@ -25,6 +25,30 @@ const forward = (s) => Array.from({ length: s.length + 1 }, (_, i) => i);
 const orders = (s) => [forward(s), forward(s).reverse()];
 const jumps = (s) => forward(s).map((i) => (i * 7919) % (s.length + 1));
 
+// Search and slice every UTF-16 boundary, including the middle of a pair.
+for (const s of ["ab\u0300abc", "\u{1f600}ab\u{1f600}\u00e9ab\u{10000}", "x\ud800z\udc00\u{1f600}x"]) {
+  const chars = Array.from({ length: s.length }, (_, i) => s.charCodeAt(i));
+  const part = (i, j) => String.fromCharCode(...chars.slice(i, j));
+  for (let pos = 0; pos <= chars.length; ++pos) {
+    for (let end = pos; end <= chars.length; ++end) {
+      if (s.slice(pos, end) !== part(pos, end)) throw new Error("UTF-16 slice mismatch");
+    }
+    for (const needle of ["a", "ab", "\u00e9", "\ud800", "\u{1f600}", "not found"]) {
+      let first = -1, last = -1;
+      for (let i = 0; i + needle.length <= s.length; ++i) {
+        if (part(i, i + needle.length) !== needle) continue;
+        if (i >= pos && first === -1) first = i;
+        if (i <= pos) last = i;
+      }
+      if (s.indexOf(needle, pos) !== first || s.lastIndexOf(needle, pos) !== last ||
+          s.startsWith(needle, pos) !== (part(pos, pos + needle.length) === needle) ||
+          s.endsWith(needle, pos) !== (pos >= needle.length && part(pos - needle.length, pos) === needle)) {
+        throw new Error("UTF-16 positioned search mismatch");
+      }
+    }
+  }
+}
+
 let last;
 // Hot loop: the compiled tiers run the string natives too.
 for (let round = 0; round < 20; round++) {

@@ -196,25 +196,40 @@ fn cluster_width(mut points: impl Iterator<Item = u32>, wide: bool) -> usize {
     width
 }
 
+/// Fixed-width input. Plain text from a caller that already stripped escapes
+/// need not drive the ANSI state machine again. Check all the introducers,
+/// including C1 OSC, DCS, APC, SOS and PM, not only ESC.
+fn wide_width<U: Copy + Into<u32>>(units: &[U], count_ansi: bool, wide: bool, per_point: bool) -> usize {
+    fn measure(points: impl Iterator<Item = u32>, wide: bool, per_point: bool) -> usize {
+        if per_point { points.map(|cp| node_width(cp, wide)).sum() }
+        else { cluster_width(points.filter(|&cp| !(0xd800..=0xdfff).contains(&cp)), wide) }
+    }
+    let points = units.iter().copied().map(Into::into);
+    if count_ansi || !points.clone().any(|cp| matches!(cp, 0x1b | 0x90 | 0x98 | 0x9b | 0x9d..=0x9f)) {
+        return measure(points, wide, per_point);
+    }
+    let mut escape = Escape::Ground;
+    measure(points.filter_map(|cp| escape.visible(cp)), wide, per_point)
+}
+
 fn display_width(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let s = Gc::<Str>::exact(arg(args, 0)).ok_or_else(|| type_error(rt, "internal:icu: expected a string"))?;
     let count_ansi = flag(arg(args, 1));
     let wide = flag(arg(args, 2));
     let per_code_point = flag(arg(args, 3));
-    let mut state = Escape::Ground;
-    let visible = |cp| if count_ansi { Some(cp) } else { state.visible(cp) };
     let width = if let Some(bytes) = string::narrow_units(&s) {
         // Latin-1 never needs clustering. This covers complete ASCII/ANSI prompt frames
         // without allocating, using a break iterator, or looking up Unicode properties.
-        bytes.iter().map(|&c| u32::from(c)).filter_map(visible).map(|cp| {
+        let mut state = Escape::Ground;
+        bytes.iter().map(|&c| u32::from(c)).filter_map(|cp| if count_ansi { Some(cp) } else { state.visible(cp) }).map(|cp| {
             if cp < 0xa0 { usize::from((0x20..0x7f).contains(&cp)) }
             else if per_code_point { node_width(cp, wide) }
             else if !wide { usize::from(cp != 0xad) } else { scalar_width(cp, true) }
         }).sum()
+    } else if let Some(units) = string::ucs2_units(&s) {
+        wide_width(units, count_ansi, wide, per_code_point)
     } else {
-        let points = string::code_points(s).filter_map(visible);
-        if per_code_point { points.map(|cp| node_width(cp, wide)).sum() }
-        else { cluster_width(points.filter(|&cp| !(0xd800..=0xdfff).contains(&cp)), wide) }
+        wide_width(string::ucs4_units(&s).expect("wide string"), count_ansi, wide, per_code_point)
     };
     Ok(int_value(width as i64))
 }

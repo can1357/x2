@@ -309,6 +309,7 @@ pub fn utf16_len(text: Gc<Str>) -> usize {
 /// The `UTF-16` code unit at `index` of `text` (`JavaScript`'s `charCodeAt`), splitting astral
 /// code points into surrogate pairs; `None` when `index` is out of range. O(1) unless `text`
 /// holds an astral code point; then O(1) per step when walking it in order ([`utf16`]).
+#[inline]
 pub fn utf16_unit_at(text: Gc<Str>, index: usize) -> Option<u16> {
     let Some((units, cache)) = text.utf16() else {
         return (index < len(text)).then(|| text.point(index) as u16);
@@ -562,16 +563,75 @@ pub(crate) fn copy_into(target: Gc<Str>, start: usize, source: Gc<Str>) {
         // its previous frontier, disjoint even from a source with the same backing.
         unsafe { copy_bytes(from, to.cast_mut().add(start * width), len(source) * width) };
     } else {
-        widen_into(target, start, source);
+        widen_into(target, start, source, len(source));
     }
 }
 
-/// [`copy_into`] for a narrower source: code point by code point.
-#[cold]
-fn widen_into(target: Gc<Str>, start: usize, source: Gc<Str>) {
-    for (offset, cp) in code_points(source).enumerate() {
-        write_point(target, start + offset, cp);
+/// Copy a narrower source into unpublished storage. Choose the widening conversion
+/// once: lengths, widths and backing pointers do not change during the copy.
+fn widen_into(target: Gc<Str>, start: usize, source: Gc<Str>, count: usize) {
+    #[inline]
+    unsafe fn widen<S: Copy, T: From<S>>(src: *const u8, dst: *mut u8, count: usize) {
+        // SAFETY: the caller supplies disjoint, aligned ranges of count units.
+        let input = unsafe { slice::from_raw_parts(src.cast::<S>(), count) };
+        for (i, &unit) in input.iter().enumerate() {
+            // SAFETY: i < count; this fresh target range has count T slots.
+            unsafe { dst.cast::<T>().add(i).write(T::from(unit)) };
+        }
     }
+    let src = source.payload();
+    let width = target.width();
+    // SAFETY: callers sized the fresh target or reserved disjoint, unpublished
+    // append space. Both payloads are aligned to the size of their units.
+    unsafe {
+        let dst = target.payload().cast_mut().add(start * width);
+        match (source.width(), width) {
+            (1, 2) => widen::<u8, u16>(src, dst, count),
+            (1, 4) => widen::<u8, u32>(src, dst, count),
+            (2, 4) => widen::<u16, u32>(src, dst, count),
+            // `copy_prefix_into` can select a narrower target when only its
+            // prefix fits (the full source may contain larger code points).
+            _ => {
+                for (offset, cp) in code_points(source).take(count).enumerate() {
+                    write_point(target, start + offset, cp);
+                }
+            }
+        }
+    }
+}
+
+/// Construct from BMP code points (not a UTF-16 decoder): surrogate code
+/// points are preserved. `maximum` is the largest unit in `points`.
+fn from_bmp(rt: &mut Rt, points: &[u16], maximum: u32) -> PyResult<Value> {
+    if points.len() <= 1 {
+        return match points.first() {
+            Some(&unit) => from_known(rt, &[u32::from(unit)], u32::from(unit)),
+            None => from_known(rt, &[], 0),
+        };
+    }
+    let result = unfilled_allocation(rt, points.len(), maximum)?;
+    // SAFETY: the fresh target holds this many units; maximum determines their width.
+    unsafe {
+        let dst = result.payload().cast_mut();
+        if maximum <= 255 {
+            for (i, &unit) in points.iter().enumerate() { dst.add(i).write(unit as u8); }
+        } else {
+            ptr::copy_nonoverlapping(points.as_ptr(), dst.cast::<u16>(), points.len());
+        }
+    }
+    Ok(result.value(rt))
+}
+
+/// Decode contiguous UTF-16 input. A BMP-only slice may already have the
+/// destination's representation; keep lone halves, and decode actual pairs.
+pub fn from_utf16_slice(rt: &mut Rt, units: &[u16]) -> PyResult<Value> {
+    let maximum = u32::from(units.iter().copied().max().unwrap_or(0));
+    if maximum < 0xd800 || !units.windows(2).any(|p|
+        is_high_surrogate(u32::from(p[0])) && is_low_surrogate(u32::from(p[1])))
+    {
+        return from_bmp(rt, units, maximum);
+    }
+    from_utf16_units(rt, || units.iter().copied())
 }
 
 fn from_known(rt: &mut Rt, points: &[u32], maximum: u32) -> PyResult<Value> {
@@ -1100,26 +1160,15 @@ pub fn substring(rt: &mut Rt, text: Gc<Str>, start: usize, end: usize) -> PyResu
         let cp = text.point(start);
         return from_known(rt, &[cp], cp);
     }
-    let maximum = (start..end)
-        .map(|index| text.point(index))
-        .max()
-        .unwrap_or(0);
-    let result = unfilled_allocation(rt, end - start, maximum)?;
-    if result.width() == text.width() {
-        // SAFETY: both ranges are within immutable source/fresh target allocations.
-        unsafe {
-            copy_bytes(
-                text.payload().add(start * text.width()),
-                result.payload().cast_mut(),
-                (end - start) * text.width(),
-            );
-        };
+    let result = if let Some(units) = text.ucs2() {
+        let points = &units[start..end];
+        from_bmp(rt, points, u32::from(*points.iter().max().expect("nonempty range")))
     } else {
-        for index in start..end {
-            write_point(result, index - start, text.point(index));
-        }
-    }
-    Ok(result.value(rt))
+        let points = &text.ucs4().expect("wide string")[start..end];
+        from_known(rt, points, *points.iter().max().expect("nonempty range"))
+    };
+    core::hint::black_box(text); // roots the borrowed prefix or inline payload across allocation
+    result
 }
 
 /// [`substring`] of a width-1 string whose code units are `units`, for `start <= end <=
@@ -1566,9 +1615,7 @@ pub(crate) fn copy_prefix_into(target: Gc<Str>, start: usize, source: Gc<Str>, c
             );
         }
     } else {
-        for (offset, cp) in code_points(source).take(count).enumerate() {
-            write_point(target, start + offset, cp);
-        }
+        widen_into(target, start, source, count);
     }
 }
 

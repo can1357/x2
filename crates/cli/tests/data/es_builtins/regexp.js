@@ -16,6 +16,45 @@ t("literal identity", () => { const lit = () => /z/g; const a = lit(); a.lastInd
 t("clone", () => { const r = /q/gi; r.lastIndex = 5; const c = structuredClone(r); return [String(c), c.lastIndex, Reflect.ownKeys(c)]; });
 t("subclass", () => { class R extends RegExp { constructor(s) { super(s, "g"); this.extra = 1; } } const r = new R("b"); return [r.lastIndex, r.test("abc"), r.lastIndex]; });
 
+// Exercise one warmed boolean call site across storage widths, then change its exec.
+{
+  function check(ok, step) { if (!ok) throw new Error("RegExp.test: " + step); }
+  function probe(re, s) { return re.test(s); }
+  const subjects = ["", "7", "00", "1234", "12345", "9\n", "é", "β", "\ud800", "🐬", "🐬β", "🐬7"];
+  for (const re of [/^[0-9]{2,4}$/, /^7*?$/, /[α-ω]/u, /7/, /^[A-Z]+$/i, /^7+$/m,
+                    /[\ud800-\udbff]/, /[\ud800-\udbff]/u, /[\u{1f400}-\u{1f4ff}]/u]) {
+    for (let n = 0; n < 96; n++) {
+      const s = subjects[n % subjects.length];
+      check(probe(re, s) === (re.exec(s) !== null), "boolean and exec disagree: " + re + ", " + n);
+    }
+  }
+  const re = /^[0-9]*$/;
+  const original = Object.getOwnPropertyDescriptor(RegExp.prototype, "exec");
+  let reads = 0;
+  try {
+    Object.defineProperty(RegExp.prototype, "exec", {
+      configurable: true,
+      get() {
+        reads++;
+        return reads === 1 ? original.value : function (s) {
+          check(this === re && s === "7", "overridden exec receiver or subject");
+          return null;
+        };
+      }
+    });
+    check(probe(re, "7") && !probe(re, "7") && reads === 2, "getter returning intrinsic did not warm a proof");
+  } finally { Object.defineProperty(RegExp.prototype, "exec", original); }
+  let log = "";
+  re.lastIndex = { valueOf() { log += "i"; return 42; } };
+  Object.defineProperty(re, "exec", { configurable: true, get() { log += "e"; return null; } });
+  check(probe(re, { toString() { log += "s"; return "7"; } }) && log === "sei", "ToString, Get(exec), ToLength");
+  Object.defineProperty(re, "exec", { value(s) { return s === "9" ? {} : false; } });
+  check(probe(re, 9) && log === "sei", "custom exec skips lastIndex");
+  let threw = false;
+  try { probe(re, "0"); } catch (e) { threw = e instanceof TypeError; }
+  check(threw, "invalid exec result");
+}
+
 // The String methods skip the Symbol.* lookups for a plain RegExp while nothing defines them;
 // these definitions come after the warm-up, so a stale answer would show.
 let acc = 0;

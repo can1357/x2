@@ -65,6 +65,7 @@ enum Inst {
 
 pub(super) struct Program {
     engine: Engine,
+    pub(super) predicate: Option<super::predicate::Predicate>,
     /// Capture groups, not counting the whole match.
     pub(super) captures: usize,
     pub(super) names: Vec<(String, Vec<usize>)>,
@@ -90,6 +91,7 @@ struct Backtracking {
 
 /// Compiles a parsed pattern.
 pub(super) fn compile(pattern: Pattern, mode: Mode, unicode: bool, sets: bool) -> Program {
+    let predicate = super::predicate::Predicate::compile(&pattern.node, mode);
     let native = super::jit::compile_js(&pattern, mode, unicode, sets);
     let engine = match native {
         Some(compiled) if compiled.analysis().is_regular => Engine::Regular(compiled),
@@ -106,7 +108,7 @@ pub(super) fn compile(pattern: Pattern, mode: Mode, unicode: bool, sets: bool) -
             }
         }
     };
-    Program { engine, captures: pattern.captures, names: pattern.names }
+    Program { engine, predicate, captures: pattern.captures, names: pattern.names }
 }
 
 impl Program {

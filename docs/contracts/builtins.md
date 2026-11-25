@@ -407,6 +407,15 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
   `RegExp.prototype.stream()` (independent of `lastIndex`); Rust exposes `Regex::stream()`
   and `BytesRegex::stream()`. In JS Unicode mode a surrogate pair can span pushes.
 
+  JS `RegExp.test` with a non-global, non-sticky matcher needs only a boolean. A
+  single positive BMP range (or literal) excluding surrogates can be searched directly
+  in all VM string widths. When both non-multiline anchors enclose a repetition of
+  that atom, count and membership suffice. The shared compiled program records these
+  plans; case folding and other patterns stay on the matcher. The trace requires a
+  primitive string, integer `lastIndex` and an intrinsic `exec` proven by method
+  lookup, never by invoking a getter. Ordinary calls still coerce the input before
+  reading `exec` and coerce `lastIndex` when running the built-in matcher.
+
   Global JS `match` and literal replacements need only group zero. On Latin-1 input
   an exact fixed-width filter visits non-overlapping spans directly; otherwise native
   matching reuses its private capture registers between hits. An unbounded run between

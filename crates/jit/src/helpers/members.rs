@@ -13,6 +13,8 @@ super::js_helpers!(members;
     JS_INDEX => ("js_index", index, &[VL], IrType::I64, Effects::PURE),
     /// UTF-16 length of an exact string, including astral code points.
     JS_UTF16_LEN => ("js_utf16_len", utf16_len, &[VL], IrType::I64, Effects::PURE),
+    /// UTF-16 code unit at a signed integer index of an exact string, or -1 out of bounds.
+    JS_UTF16_UNIT => ("js_utf16_unit", utf16_unit, &[VL, ArgKind::I64], IrType::I64, Effects::PURE),
     /// UTF-16 indexed character of an exact string; `undefined` out of bounds.
     JS_UTF16_ITEM => ("js_utf16_item", utf16_item, &[TH, VL, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
     /// Own element of an exact array, or `MISSING` for a hole or out-of-range index.
@@ -82,6 +84,11 @@ extern "C" fn index(key: Value) -> i64 {
 extern "C" fn utf16_len(text: Value) -> i64 {
     let text = Gc::<Str>::exact(text).expect("exact string guard");
     string::utf16_len(text) as i64
+}
+
+extern "C" fn utf16_unit(text: Value, index: i64) -> i64 {
+    let text = Gc::<Str>::exact(text).expect("exact string guard");
+    usize::try_from(index).ok().and_then(|at| string::utf16_unit_at(text, at)).map_or(-1, i64::from)
 }
 
 unsafe extern "C" fn utf16_item(th: *mut Thread, text: Value, index: i64) -> u64 {

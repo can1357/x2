@@ -90,6 +90,10 @@ static napi_value strings(napi_env env, napi_callback_info info) {
     CHECK(napi_get_value_string_utf8(env, arg, buf, 4, &len));
     if (len != 3 || strcmp(buf, "h\xc3\xa9") != 0) { napi_throw_error(env, NULL, "utf8 truncation must keep whole characters"); return NULL; }
     char16_t units[16];
+    CHECK(napi_get_value_string_utf16(env, arg, units, 4, &len));
+    if (len != 3 || units[2] != 0xd83d || units[3] != 0) { napi_throw_error(env, NULL, "partial UTF-16 surrogate"); return NULL; }
+    CHECK(napi_get_value_string_latin1(env, arg, buf, 5, &len));
+    if (len != 4 || (unsigned char)buf[2] != 0x3d || buf[3] != 0 || buf[4] != 0) { napi_throw_error(env, NULL, "low bytes of UTF-16"); return NULL; }
     CHECK(napi_get_value_string_utf16(env, arg, units, 16, &len));
     CHECK(napi_create_string_utf16(env, units, len, &utf16));
     CHECK(napi_create_string_latin1(env, "caf\xe9", NAPI_AUTO_LENGTH, &latin1));

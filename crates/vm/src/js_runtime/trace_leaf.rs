@@ -359,7 +359,7 @@ impl JsLeaf {
             StringLastIndexOf => protos::string_last_index_of(rt, Value::NONE, &method),
             StringMatch => super::regexp::regexp_match(rt, a0, receiver),
             StringReplace => super::regexp::regexp_replace(rt, a0, receiver, a1, false),
-            RegExpTest => super::regexp::regexp_test(rt, receiver, &[a0]),
+            RegExpTest => Ok(super::regexp::trace_test(rt, receiver, a0)),
             StringLocaleCompare => super::intl::locale_compare(rt, receiver, a0, Value::UNDEFINED, Value::UNDEFINED),
             ObjectKeys => globals::object_keys(rt, Value::NONE, &args),
             _ => unreachable!("fixed JS leaf"),

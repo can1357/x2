@@ -571,8 +571,9 @@ fn char_at(
     }
 }
 
-/// `charCodeAt` reads a stored BMP unit; `codePointAt` can use the same load for
-/// Latin-1, where no surrogate pair can start. Other cases keep the UTF-16 helper.
+/// A direct unit load for inline BMP storage; `codePointAt` shares it only for Latin-1,
+/// where no surrogate pair can start. Other integer `charCodeAt` reads use a pure UTF-16
+/// lookup, not the allocating/coercive JS call path.
 fn char_code_at(
     rec: &mut Recorder,
     leaf: JsLeaf,
@@ -588,18 +589,31 @@ fn char_code_at(
     };
     let width = string::unit_width(text);
     let at = rec.value(arg);
-    if width > 2
-        || (leaf == JsLeaf::StringCodePointAt && width != 1)
-        || !text.has_inline_units()
-        || !at.is_int()
-        || !usize::try_from(at.as_int()).is_ok_and(|index| index < string::len(text))
-    {
+    if !at.is_int() {
+        return Ok(None);
+    }
+    let position = usize::try_from(at.as_int()).ok();
+    let inline = width <= 2 && text.has_inline_units() && position.is_some_and(|i| i < string::len(text));
+    if leaf == JsLeaf::StringCodePointAt && !(inline && width == 1) {
         return Ok(None);
     }
     let source = rec.get(slot)?;
     let index = rec.get(arg)?;
     if rec.ty(source) != IrType::STR || rec.ty(index) != IrType::INT {
         return Ok(None);
+    }
+    let source = join::contents(rec, source);
+    if !inline {
+        let index = access::widen(rec, index)?;
+        let unit = helpers::call(rec, helpers::members::JS_UTF16_UNIT, &[source, index])?;
+        let missing = rec.ki64(-1)?;
+        if position.and_then(|i| string::utf16_unit_at(text, i)).is_none() {
+            rec.guard(IrOp::EQ, unit, missing)?;
+            return rec.kflt(f64::NAN).map(Some);
+        }
+        rec.guard(IrOp::NE, unit, missing)?;
+        // All hits fit in an immediate, even a lone surrogate.
+        return rec.emit(IrOp::CONV, IrType::INT, unit.0, conv_mode(IrType::I64, IrType::INT)).map(Some);
     }
     let state = rec.emit(IrOp::FLOAD, IrType::U32, source.0, Field::StrState as u16)?;
     let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;

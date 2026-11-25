@@ -149,12 +149,6 @@ pub fn string_from_utf16(rt: &mut Rt, units: &[u16]) -> PyResult<Value> {
     super::from_utf16(rt, units)
 }
 
-/// The UTF-16 code units of a string.
-#[must_use]
-pub fn string_utf16(text: Gc<Str>) -> Vec<u16> {
-    super::utf16_units(text)
-}
-
 /// A string's text, lone surrogates replaced by U+FFFD.
 #[must_use]
 pub fn string_text(text: Gc<Str>) -> String {
