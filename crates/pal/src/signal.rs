@@ -25,9 +25,11 @@ pub fn crash_report_suppressed() -> bool {
 /// Linux reports a sent signal as `SI_USER` (0) or a negative code (`SI_QUEUE`, `SI_TKILL`,
 /// …). Darwin's `<sys/signal.h>` names `SI_USER` … `SI_MESGQ` 0x10001–0x10005, but its
 /// `kill()` and `raise()` deliver a `SIGSEGV`/`SIGBUS` with a fault code (`SEGV_ACCERR`,
-/// `BUS_ADRALN`), no sender and no address, like a fault at address 0; what tells them apart
-/// is where the thread stopped: right after the system call instruction that sent the signal.
-/// A signal another process sends interrupts some thread anywhere and counts as a fault there.
+/// `BUS_ADRALN`), no sender and no address, like a fault at address 0, and a `SIGILL` with a
+/// fault code (`ILL_ILLTRP`) and the interrupted pc as its address, like an illegal instruction
+/// there (`SIGFPE`, `SIGTRAP` and `SIGABRT` arrive with code 0); what tells them apart is where
+/// the thread stopped: right after the system call instruction that sent the signal. A signal
+/// another process sends interrupts some thread anywhere and counts as a fault there.
 ///
 /// # Safety
 /// `info` and `context` are the arguments the kernel passed to an `SA_SIGINFO` handler.
@@ -45,7 +47,9 @@ pub unsafe fn sent(info: *const libc::siginfo_t, context: *const c_void) -> bool
                 return true;
             }
             // SAFETY: caller contract.
-            info.si_addr.is_null() && after_system_call(unsafe { interrupted_pc(context) })
+            let pc = unsafe { interrupted_pc(context) };
+            let address = info.si_addr.addr() as u64;
+            (address == 0 || address == pc) && after_system_call(pc)
         }
         _ => {
             let _ = context;

@@ -248,3 +248,43 @@ fn a_deliberate_crash_ends_the_process_without_a_report() {
     assert_eq!(crash_files(&dir), (None, None));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A fault signal the process sends itself (`os.kill`, `signal.raise_signal`) is not a crash:
+/// the default action ends the process, with no report and no files, as in CPython. On Darwin
+/// a sent `SIGILL` carries a fault code and the interrupted pc as its address, like an illegal
+/// instruction right after the system call that sent it.
+#[test]
+fn a_fatal_signal_the_process_sends_itself_ends_it_without_a_report() {
+    let dir = crash_dir("sent");
+    let signals = [
+        ("SIGSEGV", libc::SIGSEGV),
+        ("SIGBUS", libc::SIGBUS),
+        ("SIGILL", libc::SIGILL),
+        ("SIGFPE", libc::SIGFPE),
+        ("SIGTRAP", libc::SIGTRAP),
+    ];
+    for (name, signal) in signals {
+        for send in [
+            "os.kill(os.getpid(), signal.{name})",
+            "signal.raise_signal(signal.{name})",
+        ] {
+            let send = send.replace("{name}", name);
+            let source = format!("import os, signal\n{send}\nprint('survived')\n");
+            let output = run(&dir, "sent.py", &source, &[]);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.signal(),
+                Some(signal),
+                "{send}: {:?}\n{stdout}{stderr}",
+                output.status
+            );
+            assert!(
+                !stderr.contains("x2 crashed"),
+                "a report for {send}:\n{stderr}"
+            );
+            assert_eq!(crash_files(&dir), (None, None), "{send}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

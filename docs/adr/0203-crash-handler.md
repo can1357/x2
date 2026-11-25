@@ -25,7 +25,8 @@ on macOS never reached any handler.
   crashes `faulthandler` suppresses (`pal::signal::suppress_crash_report`) end the process at
   once. `pal::signal::sent` tells sent from raised: Linux by `si_code`; Darwin by `si_code`, or
   a null address with the thread stopped right after the system-call instruction that sent
-  it. `signal/fault.rs` uses the same test.
+  it (`SIGSEGV`/`SIGBUS`; a sent `SIGILL` carries the interrupted pc as its address).
+  `signal/fault.rs` uses the same test.
 - **Report** (stderr): the signal, the stack innermost first with Rust/C frames (demangled),
   JIT code named as `--jit-dump` names it, and each driver activation's
   Python/JavaScript frames above the native frame that entered its driver; the registers; the
