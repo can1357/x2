@@ -132,6 +132,11 @@ pub struct Shared {
     pub entries: Cell<u64>,
     /// Exits to the interpreter or the driver (counted with [`Self::count_transitions`]).
     pub exits: Cell<u64>,
+    /// `Object.prototype`'s address and the JS global object's bits, zero until the first
+    /// `in` leaf call ([`js::has_in`]) publishes them: the `in` template probes the first
+    /// and leaves the second (lazily loaded names) to the leaf. Both live as long as the
+    /// runtime, and objects never move.
+    pub js_in_words: [Cell<u64>; 2],
 }
 
 /// Whether `--baseline-stress` sends this step to the interpreter.
@@ -630,6 +635,7 @@ impl Tier {
             shared: Box::new(Shared {
                 running: Cell::new(0),
                 typeof_words: core::array::from_fn(|_| Cell::new(0)),
+                js_in_words: [Cell::new(0), Cell::new(0)],
                 trace_entries: Cell::new(0),
                 flush_pending: Cell::new(false),
                 stress: config.baseline_stress,

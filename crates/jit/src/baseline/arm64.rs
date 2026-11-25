@@ -370,6 +370,105 @@ impl Asm {
         }
     }
 
+    /// The own entry of the string `key` in the exact dict `object` with a literal's inline
+    /// keys, found by identity as `dict::get_identical`: every entry of a literal of at most
+    /// `IDENTITY_SCAN` keys, else entry `hint`. An inline dict has no property metadata, so
+    /// the entry is a plain data property. Leaves the dict in `x5` and the entry's value
+    /// offset (8 times its index) in `x6`; clobbers `x7` to `x10` and `x16`.
+    fn js_literal_entry(&mut self, object: Gpr, key: Gpr, hint: u32, miss: Label) {
+        use objects::dict::{IDENTITY_SCAN, MODE_DETACHED, MODE_INLINE};
+        let (big, next, found) = (self.label(), self.label(), self.label());
+        self.tag(X6, object);
+        self.tag(X7, key);
+        self.cmp_tag(X6, DICT_HI);
+        self.and_cmp_tag(X7, STR_HI);
+        self.b_cond(Cond::Ne, miss);
+        self.put(a::logical_imm(Logic::And, X, X5, object, Value::PAYLOAD_MASK));
+        self.mem(IntMem::Ldrb, X6, X5, DICT_MODE);
+        self.imm(X16, u64::from(MODE_INLINE | MODE_DETACHED));
+        self.put(a::logical_reg(Logic::And, W, X6, X6, X16, Shift::Lsl, 0));
+        self.put(a::cmp_imm(W, X6, u32::from(MODE_INLINE), false));
+        self.b_cond(Cond::Ne, miss);
+        // The keys are the literal's frozen template's dense two-word entries.
+        self.ldr(X8, X5, TABLE_BASE);
+        self.put(a::logical_imm(Logic::And, X, X8, X8, Value::PAYLOAD_MASK));
+        self.ldr(X9, X8, TABLE_BASE + TABLE_ENTRIES_LEN);
+        self.ldr(X8, X8, DICT_ENTRIES);
+        self.mov(X10, X8);
+        self.put(a::cmp_imm(X, X9, IDENTITY_SCAN as u32, false));
+        self.b_cond(Cond::Hi, big);
+        // `x9`: the end of the entries.
+        self.put(a::add_shifted(AddSub::Add, X, X9, X8, X9, Shift::Lsl, 4));
+        self.put(a::cmp(X, X8, X9, Shift::Lsl, 0));
+        self.b_cond(Cond::Hs, miss);
+        self.bind(next);
+        self.ldr(X7, X8, 0);
+        self.put(a::cmp(X, X7, key, Shift::Lsl, 0));
+        self.b_cond(Cond::Eq, found);
+        self.put(a::add_imm(AddSub::Add, X, X8, X8, 16, false));
+        self.put(a::cmp(X, X8, X9, Shift::Lsl, 0));
+        self.b_cond(Cond::Lo, next);
+        self.b(Target::Label(miss));
+        self.bind(big);
+        if hint <= 4095 {
+            self.put(a::cmp_imm(X, X9, hint, false));
+            self.b_cond(Cond::Ls, miss);
+            self.add_const(X8, X8, i64::from(hint) * 16);
+            self.ldr(X7, X8, 0);
+            self.put(a::cmp(X, X7, key, Shift::Lsl, 0));
+            self.b_cond(Cond::Eq, found);
+        }
+        self.b(Target::Label(miss));
+        self.bind(found);
+        self.put(a::add_shifted(AddSub::Sub, X, X6, X8, X10, Shift::Lsl, 0));
+        self.put(a::shift_imm(Shift::Lsr, X, X6, X6, 1));
+    }
+
+    /// The probe of `dict::find_fast` for the string `key` (`x3`) with the cached hash `x4`
+    /// in the compact, embedded string table of the dict `x5`, with a one-byte index: `found`
+    /// at the identical key, `absent` at an empty bucket, `undecided` at a key of the same
+    /// (or no cached) hash, which only a string comparison decides, and at any other table.
+    /// Clobbers `x5` to `x11` and `x16`.
+    fn js_str_probe(&mut self, found: Label, absent: Label, undecided: Label) {
+        use objects::dict::{MODE_DETACHED, MODE_GENERAL, MODE_INLINE};
+        let (probe, next) = (self.label(), self.label());
+        self.mem(IntMem::Ldrb, X11, X5, DICT_MODE);
+        self.imm(X16, u64::from(MODE_GENERAL | MODE_INLINE | MODE_DETACHED));
+        self.put(a::logical_reg(Logic::And, W, X11, X11, X16, Shift::Lsl, 0));
+        self.cbz(true, W, X11, undecided);
+        self.ldr(X9, X5, DICT_SLOTS);
+        self.put(a::add_imm(AddSub::Sub, X, X9, X9, 1, false));
+        self.put(a::cmp_imm(X, X9, (DICT_BYTE_SLOTS - 1) as u32, false));
+        self.b_cond(Cond::Hi, undecided);
+        self.ldr(X10, X5, DICT_INDICES);
+        self.ldr(X8, X5, DICT_ENTRIES);
+        self.put(a::logical_reg(Logic::And, X, X6, X4, X9, Shift::Lsl, 0));
+        self.mov(X7, X4);
+        self.bind(probe);
+        self.put(a::ldst(IntMem::Ldrb, X11, Addr::Index(X10, X6, IndexExt::Lsl, false)));
+        self.put(a::cmp_imm(W, X11, DICT_BYTE_SENTINEL, false));
+        self.b_cond(Cond::Eq, next);
+        self.b_cond(Cond::Hi, absent);
+        self.put(a::add_shifted(AddSub::Add, X, X11, X8, X11, Shift::Lsl, 4));
+        self.ldr(X11, X11, 0);
+        self.put(a::cmp(X, X11, X3, Shift::Lsl, 0));
+        self.b_cond(Cond::Eq, found);
+        self.put(a::logical_imm(Logic::And, X, X11, X11, Value::PAYLOAD_MASK));
+        self.ldr(X11, X11, STR_HASH);
+        self.put(a::cmp(X, X11, X4, Shift::Lsl, 0));
+        self.b_cond(Cond::Eq, undecided);
+        self.put(a::cmn_imm(X, X11, 1, false));
+        self.b_cond(Cond::Eq, undecided);
+        // `dict::Probe::advance`.
+        self.bind(next);
+        self.put(a::shift_imm(Shift::Lsr, X, X7, X7, 5));
+        self.put(a::add_shifted(AddSub::Add, X, X6, X6, X6, Shift::Lsl, 2));
+        self.put(a::add_shifted(AddSub::Add, X, X6, X6, X7, Shift::Lsl, 0));
+        self.put(a::add_imm(AddSub::Add, X, X6, X6, 1, false));
+        self.put(a::logical_reg(Logic::And, X, X6, X6, X9, Shift::Lsl, 0));
+        self.b(Target::Label(probe));
+    }
+
     /// Branch to the interpreter's precise writer only when this store needs its barrier.
     fn guard_element_store(&mut self, owner: Gpr, value: Gpr, slow: Label) {
         let store = self.label();
@@ -2227,6 +2326,9 @@ impl Compiler<'_, '_> {
     /// `JS_BINOP` and `JS_BINOP_K`: immediate ints first, then native doubles, with the
     /// interpreter handling coercions and operators without templates.
     fn js_arith(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if let Some(operands) = super::plan::js_in_operands(ins, self.input.canon[pc + 1].bits()) {
+            return self.js_in(pc, len, ins.a(), operands);
+        }
         let dest = ins.a();
         let Some((op, (left, right))) = JsArith::of(ins, self.input.canon[pc + 1].bits()) else {
             return false;
@@ -2316,6 +2418,67 @@ impl Compiler<'_, '_> {
             }
         };
         self.asm.str(result, BASE, dest as i64 * 8);
+        true
+    }
+
+    /// `key in object` (`JS_BINOP`/`JS_BINOP_K` `in`) for a string key with a cached hash and
+    /// an exact dict without property metadata, whose `[[Prototype]]` is `Object.prototype`
+    /// (`js_cache::has_property`): the probes of the dict's key table (a literal's template's)
+    /// and then of `Object.prototype`'s; a probe they do not settle asks [`js::has_in`] (no
+    /// call, no allocation, so nothing is published); anything else, a `TypeError` included,
+    /// takes the generic step.
+    fn js_in(&mut self, pc: usize, len: usize, dest: usize, (key, object): (Operand, Operand)) -> bool {
+        use objects::dict::{MODE_DETACHED, MODE_INLINE, MODE_METADATA};
+        if dest * 8 > MAX_SLOT_BYTES || !self.load(X3, key) || !self.load(X2, object) {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        let [leaf, own, proto, yes, no, store] = [(); 6].map(|()| self.asm.label());
+        self.asm.tag(X6, X2);
+        self.asm.tag(X7, X3);
+        self.asm.cmp_tag(X6, DICT_HI);
+        self.asm.and_cmp_tag(X7, STR_HI);
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.put(a::logical_imm(Logic::And, X, X5, X3, Value::PAYLOAD_MASK));
+        self.asm.ldr(X4, X5, STR_HASH);
+        self.asm.put(a::cmn_imm(X, X4, 1, false));
+        self.asm.b_cond(Cond::Eq, leaf);
+        self.asm.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
+        self.asm.mem(IntMem::Ldrb, X6, X5, DICT_MODE);
+        self.asm.tbz(true, X6, MODE_METADATA.trailing_zeros(), leaf);
+        self.asm.imm(X16, u64::from(MODE_INLINE | MODE_DETACHED));
+        self.asm.put(a::logical_reg(Logic::And, W, X6, X6, X16, Shift::Lsl, 0));
+        self.asm.put(a::cmp_imm(W, X6, u32::from(MODE_INLINE), false));
+        self.asm.b_cond(Cond::Ne, own);
+        // A literal's keys are its frozen template's.
+        self.asm.ldr(X5, X5, TABLE_BASE);
+        self.asm.put(a::logical_imm(Logic::And, X, X5, X5, Value::PAYLOAD_MASK));
+        self.asm.bind(own);
+        self.asm.js_str_probe(yes, proto, leaf);
+        // The global object can also have names not loaded yet.
+        self.asm.bind(proto);
+        self.asm.ldr(X7, SHARED, SHARED_JS_IN + 8);
+        self.asm.put(a::cmp(X, X2, X7, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, leaf);
+        self.asm.ldr(X5, SHARED, SHARED_JS_IN);
+        self.asm.cbz(false, X, X5, leaf);
+        self.asm.js_str_probe(yes, no, leaf);
+        self.asm.bind(yes);
+        self.asm.imm(X0, TRUE);
+        self.asm.b(Target::Label(store));
+        self.asm.bind(no);
+        self.asm.imm(X0, FALSE);
+        self.asm.b(Target::Label(store));
+        self.asm.bind(leaf);
+        self.asm.mov(X0, TH);
+        self.asm.mov(X1, X3);
+        self.asm.mov(X3, SHARED);
+        self.call_leaf(js::has_in as *const ());
+        self.asm.imm(X16, super::MISS);
+        self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+        self.asm.b_cond(Cond::Eq, slow);
+        self.asm.bind(store);
+        self.asm.str(X0, BASE, dest as i64 * 8);
         true
     }
 
@@ -2459,6 +2622,47 @@ impl Compiler<'_, '_> {
                     }
                     // A length is far below 2**46: the immediate int's tag on top.
                     self.asm.box_native_int(X0);
+                }
+                InlineJs::StringIndex => {
+                    // `string::char_at` of a one-byte string; a negative index is out of
+                    // range as an unsigned payload.
+                    self.asm.tag(X6, X2);
+                    self.asm.tag(X7, X3);
+                    self.asm.cmp_tag(X6, STR_HI);
+                    self.asm.and_cmp_tag(X7, INT_HI);
+                    self.asm.b_cond(Cond::Ne, miss);
+                    self.asm.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
+                    self.asm.mem(IntMem::LdrW, X9, X5, STR_STATE);
+                    self.asm.put(a::tst_imm(W, X9, u64::from(Str::PREFIX_FLAG)));
+                    self.asm.b_cond(Cond::Ne, miss);
+                    self.asm.put(a::logical_imm(Logic::And, W, X9, X9, 7));
+                    self.asm.put(a::cmp_imm(W, X9, 1, false));
+                    self.asm.b_cond(Cond::Hi, miss);
+                    self.asm.put(a::logical_imm(Logic::And, X, X6, X3, Value::PAYLOAD_MASK));
+                    self.asm.ldr(X7, X5, STR_LENGTH);
+                    self.asm.put(a::cmp(X, X6, X7, Shift::Lsl, 0));
+                    self.asm.b_cond(Cond::Hs, miss);
+                    self.asm.add_const(X8, X5, STR_DATA);
+                    self.asm.put(a::ldst(IntMem::Ldrb, X8, Addr::Index(X8, X6, IndexExt::Lsl, false)));
+                    self.asm.add_const(X9, INTERP, INTERP_LATIN1);
+                    self.asm.put(a::ldst(IntMem::LdrX, X0, Addr::Index(X9, X8, IndexExt::Lsl, true)));
+                    self.asm.imm(X16, UNBOUND);
+                    self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+                    self.asm.b_cond(Cond::Eq, miss);
+                }
+                InlineJs::Literal(hint) => {
+                    self.asm.js_literal_entry(X2, X3, hint, miss);
+                    self.asm.add_const(X7, X5, DICT_VALUES);
+                    let at = Addr::Index(X7, X6, IndexExt::Lsl, false);
+                    if op == Op::JS_SET_ELEM {
+                        self.asm.guard_element_store(X5, X4, miss);
+                        self.asm.tag(X8, X4);
+                        self.asm.cmp_tag(X8, HEAP_HI);
+                        self.asm.b_cond(Cond::Eq, miss);
+                        self.asm.put(a::ldst(IntMem::StrX, X4, at));
+                    } else {
+                        self.asm.put(a::ldst(IntMem::LdrX, X0, at));
+                    }
                 }
                 InlineJs::Shape(shape, index) => {
                     self.asm.tag(X6, X2);

@@ -296,7 +296,10 @@ and a string key in place (`js_cache::has_property`): an own key by identity, th
 line in the fast variant) the own lookup, which a literal's key filter skips for most absent
 keys (`dict::shape_excludes`), and `Object.prototype`'s, kept in the interpreter's name cache
 under that dict's keys version and the collection count (`ops::access::cached_name`,
-`remember_name`). The global object and every other receiver take `has_property`.
+`remember_name`). The global object and every other receiver take `has_property`. The
+baseline tier reads these shortcuts as compile-time hints only (`string_index_hint`,
+`literal_elem_hint`): its templates guard every receiver themselves
+(docs/design/baseline-tier.md).
 JS array element paths accept only canonical index names from `0` through
 `4294967294` (numeric `-0` names `"0"`). Other numeric keys, including
 negative integers, use ordinary string-property lookup and assignment.

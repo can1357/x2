@@ -746,8 +746,20 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
     descriptor checks or lazy-import invalidation use the runtime probe. Its miss executes
     the original instruction at its own PC. A warmed present string-shape or certified
     plain-table get, known function method window or dense-array element is emitted inline;
-    other layouts use the smaller shared stub. Primitive `typeof` results use an area-wide
-    tag table of already-interned strings; non-uniform object tags never train the table.
+    other layouts use the smaller shared stub. An element site whose only way is a string
+    index (`aux == 2`) reads a one-byte string's shared one-character string inline; one
+    whose first way is a literal's string-keyed entry finds a computed string key among
+    the literal's template keys by identity (`dict::get_identical`) and reads or overwrites
+    the receiver's inline value (a store bails before a barrier or a generic heap value).
+    Primitive `typeof` results use an area-wide tag table of already-interned strings;
+    non-uniform object tags never train the table.
+  - `JS_BINOP`/`JS_BINOP_K` with `in`: a string key with a cached hash and an exact dict
+    without the metadata bit probe the dict's compact one-byte-index key table (a literal's
+    template's), then `Object.prototype`'s, as `dict::find_fast` would, comparing keys by
+    identity. An equal hash on another key, any other table or the global object calls
+    `js::has_in` (`js_cache::has_property_hit`, nothing published); its first call publishes
+    `Object.prototype` and the global object in `Shared::js_in_words`. Other operands,
+    `TypeError`s included, take the generic step.
   - JS positional calls share exact-arity frame-push stubs; warmed exact windows can
     transfer directly from the call site. A prepared simple JS
     callee accepts the correct `this` slot and missing/excess positional arguments;

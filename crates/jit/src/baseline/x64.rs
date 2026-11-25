@@ -331,15 +331,13 @@ impl Asm {
 
     /// Dense ordinary Array at an unsigned, in-bounds immediate index.
     fn js_array_slot(&mut self, store: bool, probe: Label) {
-        for (value, tag) in [(RDX, LIST_HI), (RCX, INT_HI)] {
-            self.tag(RAX, value);
-            self.cmpi(RAX, tag);
-            self.jcc(Cond::Ne, probe);
-        }
+        self.tag(RAX, RDX);
+        self.cmpi(RAX, LIST_HI);
+        self.jcc(Cond::Ne, probe);
         self.payload(R9, RDX);
         self.cmpm32(R9, HDR_AUX, 0);
         self.jcc(Cond::Ne, probe);
-        self.payload(RAX, RCX);
+        self.index_payload(RAX, RCX);
         self.cmpm(RAX, R9, LIST_LEN);
         self.jcc(Cond::Ae, probe);
         self.ld(R10, R9, LIST_ITEMS);
@@ -353,6 +351,116 @@ impl Asm {
         } else {
             self.e(|e| e.mov_rm(X, RAX, at));
         }
+    }
+
+    /// `rd` = the payload of `value` when it is an immediate int: a nonnegative int is its
+    /// index; a negative int (at least 2^46) and any other value (another tag, at least 2^47
+    /// or wrapped below zero) are beyond every length, so an unsigned bounds check is also
+    /// the tag check.
+    fn index_payload(&mut self, rd: Gpr, value: Gpr) {
+        self.mov(rd, value);
+        self.pooled(INT_HI << 47, |e, mem| e.alu_rm(Alu::Sub, X, rd, mem));
+    }
+
+    /// The own entry of the string `key` in the exact dict `object` with a literal's inline
+    /// keys, found by identity as `dict::get_identical`: every entry of a literal of at most
+    /// `IDENTITY_SCAN` keys, else entry `hint`. An inline dict has no property metadata, so
+    /// the entry is a plain data property. Leaves the dict in `r9` and the entry's value
+    /// offset (8 times its index) in `rdi`; clobbers `rax`, `r10` and `r11`.
+    fn js_literal_entry(&mut self, object: Gpr, key: Gpr, hint: u32, miss: Label) {
+        use objects::dict::{IDENTITY_SCAN, MODE_DETACHED, MODE_INLINE};
+        let (big, next, found) = (self.label(), self.label(), self.label());
+        self.tag(RAX, object);
+        self.cmpi(RAX, DICT_HI);
+        self.jcc(Cond::Ne, miss);
+        self.tag(RAX, key);
+        self.cmpi(RAX, STR_HI);
+        self.jcc(Cond::Ne, miss);
+        self.payload(R9, object);
+        self.ldb(RAX, R9, DICT_MODE);
+        self.alui(Alu::And, RAX, i32::from(MODE_INLINE | MODE_DETACHED));
+        self.cmpi32(RAX, u32::from(MODE_INLINE));
+        self.jcc(Cond::Ne, miss);
+        // The keys are the literal's frozen template's dense two-word entries.
+        self.ld(RDI, R9, TABLE_BASE);
+        self.payload(RDI, RDI);
+        self.ld(R11, RDI, TABLE_BASE + TABLE_ENTRIES_LEN);
+        self.ld(RDI, RDI, DICT_ENTRIES);
+        self.mov(R10, RDI);
+        self.cmpi(R11, IDENTITY_SCAN as u64);
+        self.jcc(Cond::A, big);
+        // `r11`: the end of the entries.
+        self.shift(Shift::Shl, R11, 4);
+        self.alu(Alu::Add, R11, RDI);
+        self.alu(Alu::Cmp, RDI, R11);
+        self.jcc(Cond::Ae, miss);
+        self.bind(next);
+        self.cmpm(key, RDI, 0);
+        self.jcc(Cond::E, found);
+        self.alui(Alu::Add, RDI, 16);
+        self.alu(Alu::Cmp, RDI, R11);
+        self.jcc(Cond::B, next);
+        self.jmp(miss);
+        self.bind(big);
+        if let Some(index) = i32::try_from(hint).ok().filter(|&index| index <= 4095) {
+            self.cmpi(R11, u64::from(hint));
+            self.jcc(Cond::Be, miss);
+            self.alui(Alu::Add, RDI, index * 16);
+            self.cmpm(key, RDI, 0);
+            self.jcc(Cond::E, found);
+        }
+        self.jmp(miss);
+        self.bind(found);
+        self.alu(Alu::Sub, RDI, R10);
+        self.shift(Shift::Shr, RDI, 1);
+    }
+
+    /// The probe of `dict::find_fast` for the string `key` (`rcx`) with the cached hash `r8`
+    /// in the compact, embedded string table of the dict `r9`, with a one-byte index: `found`
+    /// at the identical key, `absent` at an empty bucket, `undecided` at a key of the same
+    /// (or no cached) hash, which only a string comparison decides, and at any other table.
+    /// Clobbers `rax`, `rsi`, `rdi` and `r9` to `r11`.
+    fn js_str_probe(&mut self, found: Label, absent: Label, undecided: Label) {
+        use objects::dict::{MODE_DETACHED, MODE_GENERAL, MODE_INLINE};
+        let (probe, next) = (self.label(), self.label());
+        self.ldb(R10, R9, DICT_MODE);
+        self.e(|e| e.test_ri(W, R10, i32::from(MODE_GENERAL | MODE_INLINE | MODE_DETACHED)));
+        self.jcc(Cond::Ne, undecided);
+        self.ld(R11, R9, DICT_SLOTS);
+        self.alui(Alu::Sub, R11, 1);
+        self.cmpi(R11, DICT_BYTE_SLOTS - 1);
+        self.jcc(Cond::A, undecided);
+        self.ld(RDI, R9, DICT_INDICES);
+        self.ld(R9, R9, DICT_ENTRIES);
+        self.mov(RAX, R8);
+        self.alu(Alu::And, RAX, R11);
+        self.mov(RSI, R8);
+        self.bind(probe);
+        let bucket = self.mi(RDI, RAX, Scale::S1, 0);
+        self.e(|e| e.movzx_rm(W, R10, Ext::Byte, bucket));
+        self.cmpi32(R10, DICT_BYTE_SENTINEL);
+        self.jcc(Cond::E, next);
+        self.jcc(Cond::A, absent);
+        self.shift(Shift::Shl, R10, 4);
+        let key = self.mi(R9, R10, Scale::S1, 0);
+        self.e(|e| e.mov_rm(X, R10, key));
+        self.alu(Alu::Cmp, R10, RCX);
+        self.jcc(Cond::E, found);
+        self.shift(Shift::Shl, R10, 17);
+        self.shift(Shift::Shr, R10, 17);
+        self.ld(R10, R10, STR_HASH);
+        self.alu(Alu::Cmp, R10, R8);
+        self.jcc(Cond::E, undecided);
+        self.cmpi(R10, u64::MAX);
+        self.jcc(Cond::E, undecided);
+        // `dict::Probe::advance`.
+        self.bind(next);
+        self.shift(Shift::Shr, RSI, 5);
+        let step = self.mi(RAX, RAX, Scale::S4, 1);
+        self.e(|e| e.lea(X, RAX, step));
+        self.alu(Alu::Add, RAX, RSI);
+        self.alu(Alu::And, RAX, R11);
+        self.jmp(probe);
     }
 
     /// Branches to the interpreter's precise writer only when this store needs its barrier
@@ -2156,6 +2264,9 @@ impl Compiler<'_, '_> {
     /// interpreter handling coercions and operators without templates.
     fn js_arith(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
         let dest = ins.a();
+        if let Some(operands) = super::plan::js_in_operands(ins, self.input.canon[pc + 1].bits()) {
+            return self.js_in(pc, len, dest, operands);
+        }
         let Some((op, (left, right))) = JsArith::of(ins, self.input.canon[pc + 1].bits()) else {
             return false;
         };
@@ -2245,6 +2356,67 @@ impl Compiler<'_, '_> {
                 self.asm.int_tag(RAX);
             }
         }
+        self.asm.st(RAX, BASE, dest as i64 * 8);
+        true
+    }
+
+    /// `key in object` (`JS_BINOP`/`JS_BINOP_K` `in`) for a string key with a cached hash and
+    /// an exact dict without property metadata, whose `[[Prototype]]` is `Object.prototype`
+    /// (`js_cache::has_property`): the probes of the dict's key table (a literal's template's)
+    /// and then of `Object.prototype`'s; a probe they do not settle asks [`js::has_in`] (no
+    /// call, no allocation, so nothing is published); anything else, a `TypeError` included,
+    /// takes the generic step.
+    fn js_in(&mut self, pc: usize, len: usize, dest: usize, (key, object): (Operand, Operand)) -> bool {
+        use objects::dict::{MODE_DETACHED, MODE_INLINE, MODE_METADATA};
+        if dest * 8 > MAX_SLOT_BYTES || !self.load(RCX, key) || !self.load(RDX, object) {
+            return false;
+        }
+        let slow = self.slow(pc, len);
+        let [leaf, own, proto, yes, no, store] = [(); 6].map(|()| self.asm.label());
+        self.asm.tag(RAX, RDX);
+        self.asm.cmpi(RAX, DICT_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.tag(RAX, RCX);
+        self.asm.cmpi(RAX, STR_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.payload(RAX, RCX);
+        self.asm.ld(R8, RAX, STR_HASH);
+        self.asm.cmpi(R8, u64::MAX);
+        self.asm.jcc(Cond::E, leaf);
+        self.asm.payload(R9, RDX);
+        self.asm.ldb(RAX, R9, DICT_MODE);
+        self.asm.e(|e| e.test_ri(W, RAX, i32::from(MODE_METADATA)));
+        self.asm.jcc(Cond::Ne, leaf);
+        self.asm.alui(Alu::And, RAX, i32::from(MODE_INLINE | MODE_DETACHED));
+        self.asm.cmpi32(RAX, u32::from(MODE_INLINE));
+        self.asm.jcc(Cond::Ne, own);
+        // A literal's keys are its frozen template's.
+        self.asm.ld(R9, R9, TABLE_BASE);
+        self.asm.payload(R9, R9);
+        self.asm.bind(own);
+        self.asm.js_str_probe(yes, proto, leaf);
+        // The global object can also have names not loaded yet.
+        self.asm.bind(proto);
+        self.asm.cmpm(RDX, SHARED, SHARED_JS_IN + 8);
+        self.asm.jcc(Cond::E, leaf);
+        self.asm.ld(R9, SHARED, SHARED_JS_IN);
+        self.asm.test(R9);
+        self.asm.jcc(Cond::E, leaf);
+        self.asm.js_str_probe(yes, no, leaf);
+        self.asm.bind(yes);
+        self.asm.imm(RAX, TRUE);
+        self.asm.jmp(store);
+        self.asm.bind(no);
+        self.asm.imm(RAX, FALSE);
+        self.asm.jmp(store);
+        self.asm.bind(leaf);
+        self.asm.mov(RDI, TH);
+        self.asm.mov(RSI, RCX);
+        self.asm.mov(RCX, SHARED);
+        self.call_leaf(js::has_in as *const ());
+        self.asm.cmpi(RAX, super::MISS);
+        self.asm.jcc(Cond::E, slow);
+        self.asm.bind(store);
         self.asm.st(RAX, BASE, dest as i64 * 8);
         true
     }
@@ -2388,6 +2560,34 @@ impl Compiler<'_, '_> {
                     }
                     // A length is far below 2**46: the immediate int's tag on top.
                     self.asm.int_tag(RAX);
+                }
+                InlineJs::StringIndex => {
+                    // `string::char_at` of a one-byte string; a negative index is out of
+                    // range as an unsigned payload.
+                    self.asm.tag(RAX, RDX);
+                    self.asm.cmpi(RAX, STR_HI);
+                    self.asm.jcc(Cond::Ne, miss);
+                    self.asm.payload(R9, RDX);
+                    self.one_byte_wide(R9, RAX, miss);
+                    self.asm.index_payload(RAX, RCX);
+                    self.asm.cmpm(RAX, R9, STR_LENGTH);
+                    self.asm.jcc(Cond::Ae, miss);
+                    let byte = self.asm.mi(R9, RAX, Scale::S1, STR_DATA);
+                    self.asm.e(|e| e.movzx_rm(W, R10, Ext::Byte, byte));
+                    self.latin1(R10, RAX, miss);
+                }
+                InlineJs::Literal(hint) => {
+                    self.asm.js_literal_entry(RDX, RCX, hint, miss);
+                    let at = self.asm.mi(R9, RDI, Scale::S1, DICT_VALUES);
+                    if op == Op::JS_SET_ELEM {
+                        self.asm.guard_element_store(R9, R8, miss);
+                        self.asm.tag(RAX, R8);
+                        self.asm.cmpi(RAX, HEAP_HI);
+                        self.asm.jcc(Cond::E, miss);
+                        self.asm.e(|e| e.mov_mr(X, at, R8));
+                    } else {
+                        self.asm.e(|e| e.mov_rm(X, RAX, at));
+                    }
                 }
                 InlineJs::Shape(shape, index) => {
                     self.asm.exact_payload(R9, RDX, DICT_HI, miss);

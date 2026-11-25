@@ -318,6 +318,25 @@ pub(super) unsafe extern "C" fn set_elem(
     }
 }
 
+/// `key in object` on an exact dict the template's probes did not settle
+/// ([`js_cache::has_property_hit`]): a boolean, or [`MISS`] for the generic step. Publishes
+/// `Object.prototype` and the global object for the template ([`super::Shared::js_in_words`]).
+pub(super) unsafe extern "C" fn has_in(
+    th: *mut Thread,
+    key: Value,
+    object: Value,
+    shared: *const super::Shared,
+) -> u64 {
+    // SAFETY: the running thread's VM and the tier's shared block; the probes only read
+    // the runtime and call nothing.
+    let (vm, words) = unsafe { (vm::VmThread::from_thread_ref(th), &(*shared).js_in_words) };
+    if words[0].get() == 0 && let Some(proto) = Gc::<Dict>::exact(vm::js_runtime::object_proto(vm)) {
+        words[1].set(vm.state(&vm::js_runtime::JS_BUILTINS_KEY).to_bits());
+        words[0].set(proto.as_ptr().addr() as u64);
+    }
+    js_cache::has_property_hit(&vm.rt, key, object).map_or(MISS, |found| Value::from_bool(found).to_bits())
+}
+
 /// A warm typeof spelling is rooted in the runtime's static intern table. Before the
 /// first use of a spelling the original instruction interns it at a published safepoint.
 pub(super) unsafe extern "C" fn typeof_value(value: Value, th: *mut Thread, shared: *const super::Shared) -> u64 {

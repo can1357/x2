@@ -1570,6 +1570,24 @@ fn has_property_lookup(rt: &Rt, map: Gc<Dict>, key: Value) -> Option<bool> {
     Some(found.is_some())
 }
 
+/// `key in object` for the baseline tier's `in` leaf, once its inline identity scan of a
+/// literal's keys missed: [`has_property`]'s generic form, where a literal's key filter
+/// ([`dict::shape_excludes`]) proves an own key absent without a probe. `None` leaves the
+/// operator to the generic step.
+pub fn has_property_hit(rt: &Rt, key: Value, object: Value) -> Option<bool> {
+    let map = Gc::<Dict>::exact(object)?;
+    let text = Gc::<Str>::exact(key)?;
+    // The global object can also have names not loaded yet (`lazy_globals::pending`).
+    if dict::metadata(map).is_some() || object == js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY) {
+        return None;
+    }
+    if !dict::shape_excludes(map, text) && dict::find_fast(rt, map, key)?.is_some() {
+        return Some(true);
+    }
+    let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+    Some(dict::find_fast(rt, proto, key)?.is_some())
+}
+
 /// Arrays with a hole may inherit a value from a prototype rather than the raw list slot.
 #[inline(always)]
 pub(super) fn array_load(list: Gc<List>, index: usize) -> Option<Value> {
@@ -2132,6 +2150,22 @@ pub fn varying_plain_entry(site: &AttrCache, index: u32) -> bool {
 pub fn string_slot_hint(site: &AttrCache) -> Option<(u16, u32)> {
     match *active_attr_cache(site)?.plans().first()? {
         Plan::Dict { guard: DictGuard::Shape(shape) | DictGuard::StringSlots(shape), index, proto_type: 0 } => Some((shape, index)),
+        _ => None,
+    }
+}
+
+/// Whether a JS element load's only way is a string index ([`ELEM_STRING`]): the baseline
+/// tier then compiles `string[index]` inline. A hint, not a guard.
+pub const fn string_index_hint(site: &ItemCache) -> bool {
+    site.aux == ELEM_STRING
+}
+
+/// The entry of a JS element site whose first way is an own string-keyed entry of an exact
+/// dict with a literal's layout: the baseline tier then compiles an identity scan of the
+/// literal's keys ([`dict::get_identical`]) starting at that entry. A hint, not a guard.
+pub fn literal_elem_hint(site: &ItemCache) -> Option<u32> {
+    match *first_item_plan(site)? {
+        Plan::Dict { guard: DictGuard::Shape(_) | DictGuard::StringSlots(_), index, proto_type: 0 } => Some(index),
         _ => None,
     }
 }

@@ -82,6 +82,7 @@ pub(super) const SITE_INIT: i64 = offset_of!(CallCache, init) as i64;
 pub(super) const SHARED_QUICK: i64 = offset_of!(Shared, quick) as i64;
 pub(super) const SHARED_ENTRIES: i64 = offset_of!(Shared, entries) as i64;
 pub(super) const SHARED_EXITS: i64 = offset_of!(Shared, exits) as i64;
+pub(super) const SHARED_JS_IN: i64 = offset_of!(Shared, js_in_words) as i64;
 pub(super) const FUNC_KBASE: i64 = Function::KBASE_OFFSET as i64;
 pub(super) const FUNC_ENTRY: i64 = Function::ENTRY_OFFSET as i64;
 pub(super) const FUNC_VERSION: i64 = Function::VERSION_OFFSET as i64;
@@ -456,9 +457,19 @@ impl JsArith {
 /// sites use the cache stub; no guest-visible action is performed by a failed guard.
 /// `Prototype` is a native method of `Array.prototype` or `String.prototype` that a method
 /// load's site mirrors (`vm::jit_api::js_cache::prototype_method_hint`). `Length` is an
-/// exact Array's (`true`) or a BMP string's (`false`) `.length` (`length_hint`).
+/// exact Array's (`true`) or a BMP string's (`false`) `.length` (`length_hint`). `StringIndex`
+/// is a one-byte string's shared one-character string at an immediate index; `Literal(hint)`
+/// the own entry of an exact dict with a literal's keys found by identity, entry `hint` first.
 #[derive(Clone, Copy)]
-pub(super) enum InlineJs { Shape(u16, u32), Dense, Table, Prototype(PrototypeMethod), Length(bool) }
+pub(super) enum InlineJs {
+    Shape(u16, u32),
+    Dense,
+    Table,
+    Prototype(PrototypeMethod),
+    Length(bool),
+    StringIndex,
+    Literal(u32),
+}
 
 impl InlineJs {
     pub(super) fn of(input: &Input<'_>, pc: usize, ins: Ins, op: Op) -> Option<Self> {
@@ -480,12 +491,33 @@ impl InlineJs {
                 Some(Self::Shape(shape, index))
             }
             Op::JS_GET_ELEM | Op::JS_SET_ELEM => {
+                use vm::jit_api::js_cache::{literal_elem_hint, string_index_hint};
                 let site = input.code.item_sites().get(input.canon[pc+1].bits() as usize)?;
-                dense_array_hint(site).then_some(Self::Dense)
+                if dense_array_hint(site) {
+                    return Some(Self::Dense);
+                }
+                if op == Op::JS_GET_ELEM && string_index_hint(site) {
+                    return Some(Self::StringIndex);
+                }
+                literal_elem_hint(site).map(Self::Literal)
             }
             _ => None,
         }
     }
+}
+
+/// The operands (key, object) of a `JS_BINOP` or `JS_BINOP_K` `in`, in evaluation order.
+pub(super) const fn js_in_operands(ins: Ins, x: u32) -> Option<(Operand, Operand)> {
+    use compiler::opflags as f;
+    if x & !f::JS_BINOP_K_LEFT != f::JS_OP_IN {
+        return None;
+    }
+    let b = Operand::R(ins.b());
+    Some(if ins.op_byte() == Op::JS_BINOP_K as u8 {
+        if x & f::JS_BINOP_K_LEFT == 0 { (b, Operand::K(ins.c())) } else { (Operand::K(ins.c()), b) }
+    } else {
+        (b, Operand::R(ins.c()))
+    })
 }
 
 /// A JS property that can use the instance version/inline-slot templates.
