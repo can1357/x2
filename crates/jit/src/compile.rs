@@ -184,7 +184,7 @@ impl Compiler {
         // The jump skips the target's entry check: this trace covers the target's room as it is
         // now (jit.md §14 "Room").
         let target_room = target.as_ref().map(|target| target.link_in());
-        let link_poll_target = target.as_ref().map(|target| target.id);
+        let mut link_poll_target = target.as_ref().map(|target| target.id);
         let target = target.map(|target| target.entry.addr() as u64);
         // A generator call link (`gen_push` pushed the generator's frame and checked its room
         // from the new BASE): the last snapshot is written relative to the old BASE, BASE
@@ -242,16 +242,22 @@ impl Compiler {
                 extent: max_top,
                 frames: max_frames,
                 check: true,
+                poll: false,
                 target: None,
             }),
             // Without its target (flushed meanwhile) the trace leaves through the callee's
             // entry snapshot: the interpreter makes the call.
             Link::Call(callee) if !gen_tail => engine.trace(callee).map(|callee| {
                 let (extent, frames) = callee.link_in();
+                let poll = callee.kind == AnchorKind::Loop;
+                if poll {
+                    link_poll_target = Some(callee.id);
+                }
                 UpRecLink {
                     extent,
                     frames,
                     check: true,
+                    poll,
                     target: Some(callee.entry.addr() as u64),
                 }
             }),

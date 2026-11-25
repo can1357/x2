@@ -149,7 +149,9 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
         "2:",
         // Discard ExitState and the two stub words, not the trace's entry frame.
         "add rsp, 528",
+        "mov rbx, [r12 + {base}]",
         "jmp rdx",
+        base = const core::mem::offset_of!(Thread, base),
         exit = sym crate::exit::x2_jit_exit,
     )
 }

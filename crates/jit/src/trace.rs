@@ -34,7 +34,7 @@ pub enum ExitKind {
     /// A guard failed: restore the snapshot, resume at its pc (the interpreter re-executes the
     /// guarded instruction).
     Guard,
-    /// A same-frame link's poll guard, or its wide-value store that could not box inline.
+    /// A loop link's poll guard, or another failing check sharing its tail snapshot.
     /// Restore the link's destination state; never patch this exit to bypass the poll.
     LinkPoll,
     /// After a generic interpreter step (`CALLG`): the state is already in memory; resume at
@@ -571,7 +571,7 @@ pub struct Trace {
     /// The tail exit of a trace without `LOOP` (its last snapshot: the trace's normal way
     /// out, never a side-trace start), set once after installation.
     pub tail: Cell<Option<u32>>,
-    /// The root a same-frame tail links to, set once after installation.
+    /// The guarded destination of a tail link that polls, set once after installation.
     pub link_poll_target: Cell<Option<u32>>,
     /// Side traces installed in the tree of this root trace.
     pub sides: Cell<u32>,

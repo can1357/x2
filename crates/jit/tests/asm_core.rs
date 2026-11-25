@@ -802,6 +802,7 @@ fn uprec_ends_write_the_callee_frame_and_branch() {
         extent: 14,
         frames: 1,
         check: true,
+        poll: false,
         target: None,
     };
     let (_, code, _) = check_with(&text, &[int(20)], None, Some(link), None);
@@ -809,6 +810,16 @@ fn uprec_ends_write_the_callee_frame_and_branch() {
     assert_eq!(count(&code, |ins| matches!(ins, M::Store { .. })), 2);
     // The first guard still exits through its snapshot.
     check_with(&text, &[flt(1.5)], None, Some(link), None);
+
+    // At a callee loop the same frame materialisation must wait until the poll
+    // passes. Its failure restores the original values and frame from the tail.
+    let link = UpRecLink { poll: true, target: Some(UPREC_TARGET), ..link };
+    let (ir, code, result) = check_with(&text, &[int(20)], None, Some(link), None);
+    let exit = simulate(&ir, &code, &[int(20)], Thread::POLL_SIGNAL, 10_000).expect("poll exits");
+    assert!(exit.link.is_none());
+    let snap = &result.snapshots[exit.exitno as usize];
+    assert_eq!(snap.kind, TraceExitKind::LinkPoll);
+    assert_eq!(snap.frames.len(), 1);
 }
 
 #[test]

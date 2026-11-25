@@ -289,9 +289,9 @@ pub enum Link {
     /// interpreter, and the word offset given (the instruction after the call, same frame)
     /// is the continuation where a stitch trace starts.
     Stitch(u32),
-    /// A call into a function with a live entry trace (jit.md §14.1, a generalised
-    /// [`Link::UpRec`]): the last snapshot is at the callee's word 1 in its new innermost
-    /// frame, and the tail materialises the frames and jumps to the given trace.
+    /// A cross-frame link (jit.md §14.1, a generalised [`Link::UpRec`]): the final
+    /// snapshot is at the innermost callee's entry or compiled loop header. The tail
+    /// materialises the frames and enters the given trace with the callee's BASE.
     Call(u32),
     /// A return into a caller whose resume pc has a live trace (jit.md §14.1, LuaJIT
     /// `LJ_TRLINK_DOWNREC` across traces): the last snapshot is at the caller's resume pc with
@@ -3616,6 +3616,22 @@ impl Recorder {
         // An entry trace stops at the first loop header of its frame (an anchor, a backward
         // jump's target, an entry of `Code::loops`): the loop gets its own root trace.
         let header = backward || self.code.loops().contains(&offset);
+        // Reaching the compiled loop of an ordinary callee need not rewind the
+        // call and run it in baseline. The snapshot at the header already has
+        // exactly the frames a call link materialises. Leave short-loop unrolling,
+        // nest recordings and virtual or nonstandard continuations alone.
+        if anchor && inlined && !self.start.nest && !self.knobs.noreclink
+            && self.fill_slice.is_none() && self.inner_closable()
+            // SAFETY: the running recorder's engine is registered for its lifetime.
+            && let Some(engine) = unsafe { Engine::of(vm) }
+            && let Some(id) = engine.trace_at(self.code, offset)
+            && engine.trace(id).is_some_and(|trace| trace.kind == AnchorKind::Loop)
+        {
+            return match self.close_inner(offset, Link::Call(id)) {
+                Ok(()) => Step::Stop(End::Closed),
+                Err(abort) => Step::Stop(End::Abort(abort)),
+            };
+        }
         // A root loop recording that reaches, in its own frame, the anchor of another loop
         // with a live trace ends there and links into it (LuaJIT `LJ_TRLINK_ROOT`): the inner
         // loop's exit grows a side trace that runs the rest of the outer body back to this
@@ -3985,7 +4001,7 @@ impl Recorder {
             && self.inner_closable()
         {
             self.call_insn = None;
-            return match self.close_inner(pc) {
+            return match self.close_inner(pc, Link::Stop) {
                 Ok(()) => Step::Stop(End::Closed),
                 Err(abort) => Step::Stop(End::Abort(abort)),
             };
@@ -4021,17 +4037,15 @@ impl Recorder {
             && self.count > 0
     }
 
-    /// Ends the trace at word offset `pc` of the innermost inlined frame (an abandoned
-    /// consumer's mark, [`Self::abandon_inner_consumer`]): the final snapshot is the state
-    /// there with every inlined frame, which the tail's exit builds; the interpreter goes on
-    /// from it.
-    fn close_inner(&mut self, pc: u32) -> RecResult<()> {
+    /// Ends inside the innermost plain frame. At an abandoned consumer's mark the
+    /// tail exits; at a compiled loop header it writes the same frames and links.
+    fn close_inner(&mut self, pc: u32, link: Link) -> RecResult<()> {
         // SAFETY: the loop frame is live and has `framesize` slots.
         self.exit_slots = unsafe { frame_slots(self.frame_base, self.start.code.framesize()) };
         self.pc = pc;
         self.take_snapshot(pc, 0)?;
         self.needsnap = false;
-        self.link = Link::Stop;
+        self.link = link;
         self.finish_arithmetic();
         self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {

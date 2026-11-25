@@ -164,7 +164,9 @@ pub unsafe extern "C" fn x2_jit_exit_handler() {
         "2:",
         // Discard ExitState, not the trace's entry frame.
         "add sp, sp, #512",
+        "ldr x19, [x20, #{base}]",
         "br x1",
+        base = const core::mem::offset_of!(Thread, base),
         exit = sym crate::exit::x2_jit_exit,
     )
 }

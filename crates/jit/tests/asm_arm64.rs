@@ -1083,6 +1083,7 @@ fn up_recursion_links_enter_the_trace_again_one_frame_up() {
             extent: 14,
             frames: 1,
             check: true,
+            poll: false,
             target: None,
         };
         let (id, _) = fixture.install_with("r", &r_trace(function), &[], Some(link));

@@ -880,7 +880,7 @@ now; a loop that runs past 4056 passes during an import is traced.
   sizes, which depend on the addresses constants load
   (`crates/cli/tests/jit_determinism.rs`). Nor does any decision read the collector's schedule.
   Trace code does not leave for the work a collection queues (`Thread::POLL_WEAKREF`:
-  weak-reference callbacks, finalizers, C-API releases): loop and same-frame link `POLL`s
+  weak-reference callbacks, finalizers, C-API releases): loop and link `POLL`s
   and the fast exit blocks load only the poll word's low halfword (`Thread::TRACE_POLL_BITS`).
   The work runs at
   the interpreter's next poll or at the next slow exit (`x2_jit_exit` services every pending
@@ -2195,8 +2195,16 @@ return continuations.
   call site links one receiver's method here and grows a side trace per other receiver at
   that guard, each linking into its own method's entry trace. Not inside an elided
   exception's handler window (the callee could observe the exception).
-- **Snapshot.** Exactly as for `UpRec`: the final snapshot is at the callee's word 1, with
-  every frame marker including the callee's, and its non-parameter locals `UNBOUND`.
+- **Callee's compiled loop.** Reaching a live loop anchor inside ordinary inlined frames can
+  end the trace at that header instead of rewinding the call. Short loops selected for
+  unrolling, nest recordings, generator/consumer frames and overridden snapshots do not
+  take this link. The caller keeps its guards and the callee prefix runs exactly once.
+- **Snapshot.** At entry, as for `UpRec`: word 1, every frame marker including the callee's,
+  and its non-parameter locals `UNBOUND`. At a loop header, the final snapshot holds the
+  live state there, including locals the callee prefix wrote. This link polls before any
+  frame is committed: the target could exit before reaching its own loop poll. A pending
+  poll restores the snapshot and, if still eligible, resumes the target with the restored
+  innermost BASE. The target's ordinary guards and snapshots do not change.
 - **Mapping.** `compile.rs` sets `Input::uprec = UpRecLink { extent, frames, target }`:
   - `target` is the callee trace's entry (`None` = own start, today's self-recursion);
   - `extent`/`frames` are the *target's* room (`Trace::room`, `max_frames`).

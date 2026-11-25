@@ -1499,9 +1499,7 @@ impl Engine {
         link_changes: [u64; 4],
     ) -> Option<*const u8> {
         let th = vm.rt.thread();
-        let pc = source.code.at(offset);
-        if th.pc != pc
-            || th.base != base
+        if th.base != base
             || vm.jit_local.inhibited.get()
             || self.flush_pending.get()
             || source.generation.retired.get()
@@ -1510,7 +1508,8 @@ impl Engine {
         }
         let state = self.state.borrow();
         let dest = state.traces.get(&id)?;
-        if dest.code != source.code || dest.anchor != offset {
+        let pc = dest.code.at(dest.anchor);
+        if dest.anchor != offset || th.pc != pc {
             return None;
         }
         let mut child = source;
@@ -3306,7 +3305,7 @@ impl Engine {
         }
         // An exit taken only because a poll is pending: a fast exit block that diverted to
         // this handler with its hot count not run down to zero (it tests the poll word's
-        // trace bits), or a `POLL` at a loop header or a same-frame link. When a signal, a GIL
+        // trace bits), or a `POLL` at a loop header or link. When a signal, a GIL
         // hand-off or overdue collector work arrives depends on the OS or the allocator's
         // schedule (which the code cache's hits change), not on the program: such an exit
         // feeds no counter, no hot exit, no retirement and no run model (§10.5
@@ -3355,9 +3354,14 @@ impl Engine {
             } else {
                 loop_poll.then_some(trace.id)
             };
+            // A framed loop link restores the callee; its native destination
+            // expects that BASE, not the outer trace's. Keep the expected base
+            // across the poll so a change by its callback still rejects re-entry.
             let continuation = dest.map(|id| {
                 (
                     id,
+                    // SAFETY: restore just published the destination on this thread.
+                    unsafe { (*th).base },
                     vm::gil::current_thread_state(),
                     self.state.borrow().stats.link_changes(),
                 )
@@ -3369,10 +3373,10 @@ impl Engine {
             }
             // A loop or link poll restarts at the destination's guards without making
             // another interpreter entry (including through a fast slot) or ending this run.
-            if let Some((id, thread, changes)) = continuation
+            if let Some((id, destination_base, thread, changes)) = continuation
                 && thread == vm::gil::current_thread_state()
                 && let Some(entry) =
-                    self.poll_destination(&trace, (id, snapshot.pc), vm, state.base(), changes)
+                    self.poll_destination(&trace, (id, snapshot.pc), vm, destination_base, changes)
             {
                 *resume = entry;
             }

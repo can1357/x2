@@ -707,14 +707,28 @@ fn an_exit_back_to_the_anchor_makes_progress_and_retires_the_trace() {
 }
 
 #[test]
-fn a_same_frame_link_poll_resumes_a_different_trace_without_entering_its_anchor() {
-    for source_untimed in [0, 1] {
-        let mut fixture = Fixture::new(config(Driver::Threaded));
+fn link_polls_resume_the_destination_in_its_own_frame_without_claiming_its_slot() {
+    for (source_untimed, framed) in [(0, false), (1, false), (0, true), (1, true)] {
+        let program = format!(
+            "{SOURCE}\ndef inner(n):\n    saved = n\n    while n < 0:\n        n += 1\n    return saved\n"
+        );
+        let mut fixture = Fixture::with_source(config(Driver::Threaded), &program);
         assert_eq!(fixture.f(3), 3);
+        assert_eq!(fixture.call("inner", -1), -1);
         let code = fixture.code();
+        let inner = fixture.global("inner");
+        let inner_code = Gc::<Function>::exact(inner).expect("function").code();
+        let (destination, target_pc, return_pc, kind) = if framed {
+            let ret = inner_code.canon().iter()
+                .rposition(|ins| ins.op() == Some(Op::RETURN)).expect("return");
+            (inner_code, inner_code.loops()[0], ret as u32, AnchorKind::Loop)
+        } else {
+            (code, AFTER_LOOP, AFTER_LOOP, AnchorKind::Stitch)
+        };
         let target_snapshot = ExitSnapshot {
-            pc: AFTER_LOOP,
-            kind: ExitKind::Sync,
+            pc: return_pc,
+            // Guard restore uses the BASE actually seen by the target trace.
+            kind: if framed { ExitKind::Guard } else { ExitKind::Sync },
             dict_get_miss: false,
             speculated: false,
             declined: false,
@@ -728,19 +742,44 @@ fn a_same_frame_link_poll_resumes_a_different_trace_without_entering_its_anchor(
         };
         let target_id = fixture.install_exiting_trace_at(
             TraceSpec {
-                code,
-                anchor: AFTER_LOOP,
-                kind: AnchorKind::Stitch,
+                code: destination,
+                anchor: target_pc,
+                kind,
             },
             target_snapshot.clone(),
         );
-        let source_id = fixture.install_exiting_trace(ExitSnapshot {
-            kind: ExitKind::LinkPoll,
-            entries: vec![RestoreEntry {
-                slot: 1,
+        let base_slot = if framed { (code.framesize() + abi::FRAME_HEADER_SLOTS) as u32 } else { 0 };
+        let frames = if framed {
+            vec![jit::trace::FrameRecord {
+                base_slot,
+                function: jit::trace::FrameCallee::Constant(inner),
+                ret_pc: AFTER_LOOP,
+                ret_dst: 1,
+                flags: 0,
+                nargs: 1,
+            }]
+        } else {
+            Vec::new()
+        };
+        let mut entries = vec![RestoreEntry {
+            slot: base_slot + 1,
+            ty: BoxType::Value,
+            loc: Loc::Const(Value::int(41).expect("immediate").to_bits()),
+        }];
+        if framed {
+            // The restored inner parameter is live at its loop header too.
+            entries.insert(0, RestoreEntry {
+                slot: base_slot,
                 ty: BoxType::Value,
-                loc: Loc::Const(Value::int(41).expect("immediate").to_bits()),
-            }],
+                loc: Loc::Const(Value::int(-1).expect("immediate").to_bits()),
+            });
+        }
+        let source_id = fixture.install_exiting_trace(ExitSnapshot {
+            pc: target_pc,
+            top: base_slot + 3,
+            frames,
+            kind: ExitKind::LinkPoll,
+            entries,
             ..target_snapshot
         });
         let engine = fixture.engine();
@@ -755,9 +794,9 @@ fn a_same_frame_link_poll_resumes_a_different_trace_without_entering_its_anchor(
         let function = Gc::<Function>::exact(fixture.global("f")).expect("function");
         let vm = fixture.interpreter.main_context_mut();
         vm.set_signal_hook(Some(|vm| {
-            // SAFETY: the signal runs at the restored destination in `f`'s live frame.
+            // SAFETY: the signal runs at the restored destination in its live frame.
             unsafe {
-                assert_eq!(vm.rt.th.pc.read().op_byte(), vm::jit_api::JSTITCH);
+                assert!(matches!(vm.rt.th.pc.read().op_byte(), vm::jit_api::JSTITCH | JLOOP));
                 let sum = vm.rt.th.base.add(1);
                 assert_eq!(
                     sum.read(),
@@ -1318,6 +1357,56 @@ fn hot_exits_grow_side_traces() {
         assert!(stats.side_starts >= 1, "{stats:?}");
         assert!(stats.installed >= 2, "a root and a side trace: {stats:?}");
     }
+}
+
+#[test]
+fn an_inlined_callee_links_at_its_compiled_scan_header() {
+    deep(|| {
+        let mut fixture = Fixture::with_source(
+            VmConfig { hot_func: u16::MAX, baseline: Baseline::Off, ..recording_config(Driver::Threaded) },
+            "\
+def scan(stop):
+    bias = stop * 3
+    text = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx!'
+    i = 0
+    while i < stop:
+        if text[i] == '!':
+            return bias - i
+        i += 1
+    return bias + i
+
+def run(n):
+    total = 0
+    i = 0
+    while i < n:
+        total += scan(95 + (i & 3))
+        i += 1
+    return total
+",
+        );
+        // Train the mismatch loop. Even the first recorded caller iteration has
+        // a long scan (not a short-trip unroll) and a traceable argument prefix.
+        assert_eq!(fixture.call("scan", 96), 384);
+        let scan = fixture.global("scan");
+        let scan_code = Gc::<Function>::exact(scan).expect("function").code();
+        let engine = fixture.engine();
+        let target = engine.trace_at(scan_code, scan_code.loops()[0]).expect("callee loop");
+        assert_eq!(fixture.call("run", 8), 2314);
+        let outer = Gc::<Function>::exact(fixture.global("run")).expect("function").code();
+        let link = engine.trace_at(outer, outer.loops()[0])
+            .and_then(|id| engine.trace(id)).expect("caller root");
+        assert_eq!(link.link_poll_target.get(), Some(target));
+        let tail = link.snapshots.last().expect("link snapshot");
+        assert_eq!(tail.kind, ExitKind::LinkPoll);
+        assert_eq!(tail.frames.last().and_then(|f| f.function.code()), Some(scan_code));
+
+        // Both exits consume the index, callee locals, and the caller's live total.
+        let expected = (0..128).map(|i| {
+            let n = 95 + (i & 3);
+            if n > 96 { 3 * n - 96 } else { 4 * n }
+        }).sum::<i64>();
+        assert_eq!(fixture.call("run", 128), expected);
+    });
 }
 
 /// Tuples that escape into a list: the trace allocates them (an unsunk `NEWTUPLE`), and under

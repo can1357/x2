@@ -276,6 +276,9 @@ pub struct UpRecLink {
     /// trace's head already checked at least as much from the same BASE
     /// ([`Input::room_check`]).
     pub check: bool,
+    /// A link into a callee's loop polls before materialising any frame: the
+    /// target can take a match or loop-end exit before reaching its own latch.
+    pub poll: bool,
     /// The entry of the callee's trace, or `None` for the trace's own start.
     pub target: Option<u64>,
 }
@@ -734,14 +737,14 @@ pub fn assemble<B: Backend>(
         .inst_refs()
         .find(|r| ir.op(*r) == IrOp::LOOP)
         .unwrap_or(IrRef(0));
-    // A root guard can jump straight into a side trace whose tail links back to the root's
-    // entry. That cycle skips the root's rolled loop and its poll. Guard direct same-frame
-    // links with the tail snapshot so pending work can resume at the destination bytecode.
+    // Linked paths can cycle without reaching a rolled latch. Poll at same-frame
+    // links and at links into a callee's loop, before writing the destination state.
     let link_poll = loopref == IrRef(0)
-        && input.uprec.is_none()
-        && input.downrec.is_none()
-        && input.link.is_some()
-        && !input.rebase;
+        && (input.uprec.is_some_and(|link| link.poll)
+            || (input.uprec.is_none()
+                && input.downrec.is_none()
+                && input.link.is_some()
+                && !input.rebase));
     if link_poll {
         ir.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0)
             .map_err(|_| AsmError::BadIr("trace too long"))?;
