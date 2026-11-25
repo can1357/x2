@@ -15,15 +15,13 @@ made".
 | `--perf-prof` | `--jit-perf` (`=jitdump`) | `/tmp/jit-<pid>.dump`, `/tmp/x2-jit-<pid>/*.txt`, `/tmp/marker-<pid>.txt` |
 | `--perf-basic-prof` | `--jit-perf=map` | `/tmp/perf-<pid>.map` |
 |`--prof` + `--prof-process`|`cargo x profile PROG --impls=jit` (`corpus/tools/profile.py`)|`target/profile/<time>/`: samply profile, listing, `[jit]` events and `--cpu-prof` profile per implementation; stdout: hottest frames, JIT/helper/GC split, hottest IR instructions per trace, helpers by call site, hottest native instructions of x2's hottest functions, hottest functions, event counts, busiest exits with their resume pc|
-|(none)|`cargo x profile PROG --impls=nojit --what=steps`|`<program>.<impl>.steps.txt`: the instructions of one iteration of the hot loop with disassembly and source lines; stdout: instructions and calls per iteration of each handler, helper and trace, and the iteration's path through them|
+|(none)|`cargo x profile PROG --impls=nojit --what=steps`|`<program>.<impl>.steps.txt`: the executed instructions with disassembly and source lines; stdout: instructions and function entries per repeating machine-code lap, when detected|
 
-**Counting instructions, not samples.** Do not write lldb scripts to single-step x2 or to
-disassemble hot addresses: `--what=steps` interrupts the program after `--warmup` seconds and
-single-steps `--steps` instructions (about 2 ms each) under lldb, finds the iteration they repeat
-with and counts exactly what each function costs per iteration; the samply report's `native`
-section already shows the hottest instructions of x2's hottest functions. The program must still
-run its hot loop when the warm-up ends: give a micro snippet more iterations (a path works as a
-program). Compare two binaries by running it with `--x2` for each.
+**Counting instructions, not samples.** `--what=steps` captures `--steps` native instructions
+after `--warmup` seconds and exits. x2 steps itself on arm64 macOS and x86-64 Linux (glibc);
+no debugger is needed. Use a program that stays in its hot loop past warm-up. The report looks
+for a repeating machine-code lap, which can span several source-level iterations. Compare
+builds with `--x2`. For sampled hot instructions instead, use the samply report's `native` section.
 
 Kinds combine: `--jit-dump=asm,bc,ir,trace`. The trace stream stays on stderr because
 `corpus/tools/jitfuzz.py`, `xtask` gates and the `jit_*` CLI tests parse it; never move it.

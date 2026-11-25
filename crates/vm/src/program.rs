@@ -52,6 +52,7 @@ use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use abi::Value;
 use compiler::CodeUnit;
@@ -169,8 +170,8 @@ pub enum Target {
     },
 }
 
-/// Profile files to write on program exit. Both CPU formats can share a capture;
-/// Markdown takes precedence when both heap formats are requested.
+/// Profile files to write on program exit, and the instructions to single-step. Both CPU
+/// formats can share a capture; Markdown takes precedence when both heap formats are requested.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProfileOptions {
     /// `--cpu-prof`: a Chrome DevTools CPU profile.
@@ -181,18 +182,44 @@ pub struct ProfileOptions {
     pub heap: bool,
     /// `--heap-prof-md`: a Markdown heap profile.
     pub heap_md: bool,
+    /// `--steps=N`: the main thread's instructions to single-step (0: none); the `x2` command
+    /// writes them into `Steps.PID.json` and exits.
+    pub steps: u32,
+    /// `--steps-after=SECONDS`: how long the program runs before stepping (the `x2` command
+    /// waits one second without it).
+    pub steps_after: Option<Duration>,
 }
 
 impl ProfileOptions {
+    /// Records `arg` when it is one of the options with a valid value; whether it was.
     fn take(&mut self, arg: &str) -> bool {
         match arg {
             "--cpu-prof" => self.cpu = true,
             "--cpu-prof-md" => self.cpu_md = true,
             "--heap-prof" => self.heap = true,
             "--heap-prof-md" => self.heap_md = true,
-            _ => return false,
+            _ => {
+                if let Some(count) = arg.strip_prefix("--steps=") {
+                    match count.parse() {
+                        Ok(count) if count > 0 => self.steps = count,
+                        _ => return false,
+                    }
+                } else if let Some(seconds) = arg.strip_prefix("--steps-after=") {
+                    match seconds.parse().map(Duration::try_from_secs_f64) {
+                        Ok(Ok(after)) => self.steps_after = Some(after),
+                        _ => return false,
+                    }
+                } else {
+                    return false;
+                }
+            }
         }
         true
+    }
+
+    /// Whether any profile file is to be written at exit.
+    pub const fn writes_files(&self) -> bool {
+        self.cpu || self.cpu_md || self.heap || self.heap_md
     }
 }
 
@@ -326,6 +353,8 @@ x2 options:
 --jit-perf[=jitdump|map] : describe JIT code to samply/perf (/tmp/jit-PID.dump or /tmp/perf-PID.map)
 --cpu-prof / --cpu-prof-md : sample VM stacks; write DevTools JSON, Markdown, or both on exit
 --heap-prof / --heap-prof-md : snapshot the live heap on exit (V8 JSON; Markdown takes precedence)
+--steps=N, --steps-after=S : single-step the main thread's next N instructions after S seconds
+    (default 1), write Steps.PID.json and exit (arm64 macOS or x86-64 Linux with glibc)
 --baseline=off|on|always, --baseline-stress : the baseline template compiler (on by default)
 --baseline-hotfunc=N, --baseline-maxmcode=MiB : baseline compile threshold and code limit
 --dump=tokens|ast|ast-pos|sym|bc|live FILE : print a canonical dump of FILE

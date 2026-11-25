@@ -241,9 +241,9 @@ baseline code) its listing notes at the sampled address, read through the run's
 `/tmp/jit-<pid>.dump` and `/tmp/x2-jit-<pid>/`, its source line and the native code it calls (a
 sample below a JIT frame counts at the call instruction its return address follows); the native
 code JIT code calls with its busiest call sites; the hottest functions of x2's binary by self
-time with their hottest instructions (offset, disassembly, source line and inlined function, read
-by lldb); the program's hottest functions by `--cpu-prof` self time, with the lines sampled in
-them; the event counts
+time with their hottest instructions (offset, disassembly, and source lines and inlined
+functions when debug info is available); the program's hottest functions by `--cpu-prof` self
+time, with the lines sampled in them; the event counts
 (starts by kind, installs, aborts, fall backs and retirements by reason, flushes, the busiest
 counted exits with the pc, bytecode instruction and source line each resumes at); and the
 `samply load` command that opens the profile. Samples are weighted by thread CPU time, so idle
@@ -251,15 +251,14 @@ threads count nothing. Micro snippets run for milliseconds:
 raise `--rate` (default 4000 Hz) or `--iterations` for more samples. On macOS samply records the
 commands it launches without `samply setup` (which only matters for attaching with `--pid`).
 
-`--what=steps` (not in the default) counts instructions instead of sampling time: lldb launches
-the program, interrupts it after `--warmup` seconds (default 1) and single-steps its first thread
-`--steps` instructions (default 4000, about 2 ms each; `corpus/tools/profile_lldb.py`) into
-`.steps.json`. The report finds the lap they repeat with, an iteration of the hot loop (the
-shortest period nearly all of them repeat with, so a collection in the middle does not hide it),
-and prints each function's instructions and calls (entries) per lap, interpreter handlers,
-helpers and traces alike, and the lap's path through them; `.steps.txt` lists the lap's
-instructions with their disassembly, source lines and inlined functions, in JIT code with the
-listing's notes. The program must still run its hot loop when the warm-up ends.
+`--what=steps` (opt-in) runs a separate process on arm64 macOS or x86-64 Linux (glibc).
+After `--warmup` seconds (default 1), x2 single-steps its main thread for `--steps` instructions
+(default 4000), writes `.steps.json` and exits without running the program's exit handlers.
+Keep the program in its hot loop past warm-up. If the PC sequence repeats, the report counts
+instructions and function entries for one machine-code lap; that lap need not match one source
+iteration. `.steps.txt` lists the executed instructions and includes JIT listing notes or native
+source locations when available. The native annotations use `nm` and `objdump` plus
+`dsymutil`/`atos` on macOS or `addr2line` on Linux. Neither mode uses a debugger.
 
 ## On the x86-64 box
 

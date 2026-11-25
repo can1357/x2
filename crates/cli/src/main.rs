@@ -28,6 +28,11 @@
 //!   the exit status is the program's.
 
 mod profile;
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64", target_env = "gnu", target_pointer_width = "64"),
+))]
+mod steps;
 
 use std::env;
 use std::ffi::OsString;
@@ -363,7 +368,29 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
     });
     // The remote-debugging channel (ADR 0122): `sys.remote_exec` and `_remote_debugging`.
     builtins::stdlib::remote_debugging::start_listener(vm);
-    profile::start(vm, invocation.profiles);
+    if invocation.profiles.steps > 0 {
+        if invocation.profiles.writes_files() {
+            eprintln!("x2: --steps ends execution before exit profiles can be written; run it separately");
+            return ExitCode::FAILURE;
+        }
+        cfg_select! {
+            any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "linux", target_arch = "x86_64", target_env = "gnu", target_pointer_width = "64"),
+            ) => {
+                if let Err(error) = steps::start(invocation.profiles.steps, invocation.profiles.steps_after) {
+                    eprintln!("x2: cannot start --steps: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            _ => {
+                eprintln!("x2: --steps requires arm64 macOS or x86-64 Linux (glibc)");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        profile::start(vm, invocation.profiles);
+    }
     let status = program::run(vm, &invocation.target);
     builtins::stdlib::remote_debugging::stop_listener();
     drop(interp);

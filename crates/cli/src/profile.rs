@@ -13,7 +13,7 @@ use vm::{VmThread, cpu_profile, heap_profile::HeapProfile};
 
 /// Starts the requested capture and registers its writer before the target runs.
 pub(super) fn start(vm: &mut VmThread, options: ProfileOptions) {
-    if options == ProfileOptions::default() {
+    if !options.writes_files() {
         return;
     }
     if options.heap && options.heap_md {

@@ -23,16 +23,11 @@ every x2 implementation in ``--impls`` (default ``oracle,x2``: x2's default tier
   program's working directory to ``<program>.<impl>.cpuprofile`` (Chrome DevTools) and
   ``.cpu.md``. Its sampler reads the VM's stack at safepoints, which makes traces leave at their
   polls, so it neither shares the other runs nor sees inside native code;
-* with ``--what=steps`` only (it is not in the default), ``lldb -b -o 'steps …' -- x2 <impl flags>
-  [--jit-perf] FILE ARGS`` (the ``steps`` command of ``profile_lldb.py``): ``--warmup`` seconds
-  (default 1) after its launch lldb interrupts the program and single-steps its first thread
-  ``--steps`` instructions (default 4000, about 2 ms each), their addresses and what lldb knows of
-  each instruction into ``<program>.<impl>.steps.json``. Where the samply run gives shares of time,
-  this gives exact counts: the report finds the lap the instructions repeat with (an iteration of
-  the hot loop), prints each function's instructions and calls per lap (an interpreter handler, a
-  helper, a trace) and the lap's path through them, and writes the lap's instructions with their
-  disassembly, source lines and, in JIT code, listing notes into ``.steps.txt``. The program must
-  still run its hot loop when the warm-up ends.
+* with ``--what=steps`` (opt-in), x2 runs for ``--warmup`` seconds (default 1), single-steps
+  its main thread for ``--steps`` instructions (default 4000), writes the trace and exits.
+  The report counts instructions and function entries in a repeating machine-code lap, if
+  found. ``.steps.json`` holds the capture; ``.steps.txt`` lists the lap with disassembly,
+  source lines where available, and JIT listing notes. The program must outlast warm-up.
 
 The ``oracle`` implementation profiles the reference instead, CPython with ``-X perf`` or node with
 ``--perf-basic-prof``, so that their profiles name Python functions and JavaScript functions.
@@ -44,8 +39,9 @@ the hottest JIT frames with, under each, its hottest instructions (the IR instru
 baseline code, the bytecode instruction its listing notes there, the source line, and the native
 code it calls: a sample below a JIT frame goes to the call instruction of its return address), the
 native code JIT code calls with its busiest call sites, the hottest functions of x2's binary by
-self time with their hottest instructions (offset, disassembly, source line and inlined function,
-which lldb reads when it is installed), the program's hottest functions by ``--cpu-prof`` self time with the lines sampled in them, the JIT's events (recordings, installs,
+self time with their hottest instructions (offset, disassembly and, with debug info, source line
+and inlined function), the program's hottest functions by ``--cpu-prof`` self time with the
+lines sampled in them, the JIT's events (recordings, installs,
 aborts and fall backs by reason, retirements, flushes, the busiest exits with the pc, bytecode
 instruction and source line each resumes at), the artifacts and the ``samply load`` command that
 opens the profile.
@@ -64,7 +60,6 @@ import math
 import operator
 import os
 import re
-import shlex
 import shutil
 import signal
 import struct
@@ -81,12 +76,12 @@ import bench
 import micro
 import micro_plb
 import oracle
+import profile_native
 from micro_worker import RUNTIMES, Program, reference
 
 WHAT = ("samply", "asm", "bc", "ir", "trace", "cpu", "steps")
-# Single-stepping needs lldb and a program that outlasts its warm-up: only on request.
+# Single-stepping ends the target early and needs it to outlast warm-up: only on request.
 DEFAULT_WHAT = WHAT[:-1]
-LLDB_COMMANDS = Path(__file__).with_name("profile_lldb.py")
 DUMPS = ("asm", "bc", "ir", "trace")
 # How the reference interpreters describe their own JIT or trampoline frames to samply.
 REFERENCE_FLAGS = {"cpython": ["-X", "perf"], "node": ["--perf-basic-prof"]}
@@ -117,7 +112,7 @@ NATIVE, HOT = 6, 6
 LAP_MATCH = 0.75
 # The longest lap path printed, in functions.
 PATH = 40
-# Where build caches and toolchains put the sources lldb names: the workspace's crates, the
+# Sources remapped by build caches and toolchains: the workspace's crates, the
 # standard library, crates.io.
 SOURCE_ROOT = re.compile(r"^.*?/(?=crates/)|^/rustc/[0-9a-f]+/|^.*/registry/src/[^/]+/")
 PLAIN_PATH = re.compile(r"\w+(?:::\w+)+")
@@ -132,6 +127,7 @@ TRACE_TITLE = re.compile(r"=== trace (\d+) ")
 TITLE_PLACE = re.compile(r" \([^()]*:\d+\)")
 # What `--cpu-prof --cpu-prof-md` prints on exit for each file it wrote into the working directory.
 CPU_WROTE = re.compile(r"x2: wrote (CPU\.\S+\.(cpuprofile|md))$")
+STEPS_WROTE = re.compile(r"^x2: wrote (Steps\.[0-9]+\.json)$", re.MULTILINE)
 
 
 def samply_binary() -> str:
@@ -148,14 +144,9 @@ def short(text: str) -> str:
 
 
 def source_path(path: str) -> str:
-    """A source path lldb names, from the workspace (``crates/vm/src/ops/js.rs:110``), the standard
+    """A source path from the workspace (``crates/vm/src/ops/js.rs:110``), the standard
     library (``library/core/…``) or the crate (``hashbrown-0.15.2/src/…``) on."""
     return SOURCE_ROOT.sub("", short(path), count=1)
-
-
-def lldb_batch(lldb: str, command: str) -> list[str]:
-    """lldb running ``command`` of ``profile_lldb.py`` on the target the arguments after it name."""
-    return [lldb, "-b", "-o", f"command script import {shlex.quote(str(LLDB_COMMANDS))}", "-o", command, "--"]
 
 
 @dataclass
@@ -704,41 +695,28 @@ def report_code(profile: Profile, top: int) -> None:
                 print(f"  {percent(weight, profile.total)}    {brief(name)}: {spot.note}{place}"[:180])
 
 
-def describe(lldb: str, binary: str, rvas: list[int]) -> dict[int, dict]:
-    """What lldb knows of the instructions of ``binary`` at ``rvas`` (addresses relative to its base),
-    as the ``describe`` command of ``profile_lldb.py`` writes it; none when lldb fails."""
-    with tempfile.TemporaryDirectory() as directory:
-        out = Path(directory) / "code.json"
-        command = f"describe {shlex.quote(str(out))} {' '.join(map(str, rvas))}"
-        try:
-            subprocess.run([*lldb_batch(lldb, command), binary], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
-            data = json.loads(out.read_text())
-        except (subprocess.TimeoutExpired, FileNotFoundError, json.JSONDecodeError):
-            return {}
-    return {int(address): info for address, info in data.get("code", {}).items()}
+def place(location: profile_native.Location) -> str:
+    """Join the available source line and inlined function."""
+    return "  ".join(filter(None, (source_path(location.source), location.inlined)))
 
 
-def place(info: dict) -> str:
-    """The source line and inlined function of an instruction lldb describes."""
-    return "  ".join(filter(None, (source_path(info.get("source", "")), info.get("inlined", ""))))
-
-
-def report_native(profile: Profile, lldb: str | None, top: int) -> None:
-    """Print the hottest functions of x2's binary by self time, under each its hottest instructions."""
+def report_native(profile: Profile, top: int) -> None:
+    """Print the hottest functions of x2's binary by self time and their hottest instructions."""
     hottest = sorted(profile.hot.items(), key=lambda item: -sum(item[1].values()))[:min(top, NATIVE)]
-    rvas = sorted({rva for _, counts in hottest for rva, _ in counts.most_common(HOT)})
-    code = describe(lldb, profile.binary, rvas) if lldb else {}
-    missing = "" if code else f"; addresses only: {'lldb described none' if lldb else 'lldb is not installed'}"
-    print(f"  native   (self: x2's hottest functions, under each its hottest instructions: offset, instruction, "
-          f"source line, inlined function{missing})")
+    binary = profile_native.binary(profile.binary)
+    base = binary.base
+    addresses = {base + rva for _, counts in hottest for rva, _ in counts.most_common(HOT)} if base is not None else set()
+    code, locations = binary.instructions(addresses), binary.locations(addresses)
+    print("  native   (self: sampled instructions in x2; offset, disassembly and source when available)")
     for name, counts in hottest:
         print(f"  {percent(sum(counts.values()), profile.total)}  {name[:140]}")
         for rva, weight in counts.most_common(HOT):
-            info = code.get(rva, {})
-            where = f"+{info['offset']}" if "offset" in info else f"0x{rva:x}"
-            text = info.get("text", "").partition("  ; ")[0]  # without lldb's comment
-            print(f"  {percent(weight, profile.total)}    {where:<7} {text:<36} {place(info)}"[:180].rstrip())
+            address = base + rva if base is not None else -1
+            symbol = binary.symbol(address)
+            where = f"+{symbol[1]}" if symbol and symbol[0] == name else f"0x{rva:x}"
+            text = code.get(address, "")
+            location = place(locations.get(address, profile_native.Location()))
+            print(f"  {percent(weight, profile.total)}    {where:<7} {text:<36} {location}"[:180].rstrip())
 
 
 class Step(NamedTuple):
@@ -752,7 +730,7 @@ class Step(NamedTuple):
 
 @dataclass
 class Stepping:
-    """``--what=steps``: the instructions lldb single-stepped the program's first thread through."""
+    """``--what=steps``: the instruction sequence recorded on the program's main thread."""
 
     pcs: list[int]
     steps: dict[int, Step]
@@ -762,23 +740,37 @@ class Stepping:
 
 
 def stepping(run: Run) -> Stepping:
-    """Read ``run``'s steps data, naming JIT code with the jitdump ``--jit-perf`` wrote."""
+    """Read a capture, naming JIT code with the jitdump and native code with the binary's symbols."""
     data = json.loads(run.steps_data.read_text())
-    dump = jitdump(f"/tmp/jit-{data['pid']}.dump")
+    dump = jitdump(f"/tmp/jit-{data['pid']}.dump") if run.jitted else JitDump("", [])
+    path = os.path.realpath(run.impl.cmd[0])
+    own = {int(pc): info["address"] for pc, info in data["code"].items()
+           if "address" in info and os.path.realpath(info["image"]) == path}
+    binary = profile_native.binary(path)
+    locations = binary.locations(set(own.values()))
     steps = {}
     for key, info in data["code"].items():
         pc = int(key)
-        code = None if "symbol" in info else dump.at(pc)
+        text = info.get("text", "")
+        code = dump.at(pc) if "image" not in info else None
         if code is not None:
             spot = code.note(pc)
             note = "  ".join(filter(None, (spot.source, spot.note))) if spot else ""
-            steps[pc] = Step(code.name, pc - code.addr, info.get("text", ""), note)
-        elif "symbol" in info:
-            steps[pc] = Step(short(info["symbol"]), info["offset"], info.get("text", ""), place(info))
+            steps[pc] = Step(code.name, pc - code.addr, text, note)
+            continue
+        address = own.get(pc)
+        symbol = binary.symbol(address) if address is not None else None
+        if symbol is None:
+            symbol = (info["symbol"], info["offset"]) if "symbol" in info else None
+        location = place(locations.get(address, profile_native.Location()))
+        if symbol:
+            name, offset = symbol
+            steps[pc] = Step(short(name), offset, text, location)
         else:
-            steps[pc] = Step("(unknown code)", None, info.get("text", ""), f"0x{pc:x}")
+            name = Path(info["image"]).name if "image" in info else "(unknown code)"
+            steps[pc] = Step(name, None, text, location or f"0x{pc:x}")
     files = [dump.path, *dump.listing_dirs()] if dump.codes else []
-    return Stepping(data["pcs"], steps, data["warmup"], data["stop"], files)
+    return Stepping(data["pcs"], steps, data["after"], data["stop"], files)
 
 
 def find_lap(pcs: list[int], entries: set[int]) -> tuple[int, int] | None:
@@ -857,7 +849,7 @@ def report_steps(run: Run, top: int) -> list[str]:
     return stepped.jit_files
 
 
-def report(run: Run, what: set[str], top: int, lldb: str | None) -> None:
+def report(run: Run, what: set[str], top: int) -> None:
     """Print ``run``'s summary: problems, CPU split, hottest frames, the program's hottest functions,
     the stepped instructions, JIT events, artifacts."""
     label = run.impl.label if not run.impl.is_oracle else reference(run.program.lang, "node")
@@ -883,7 +875,7 @@ def report(run: Run, what: set[str], top: int, lldb: str | None) -> None:
         if profile.code_total:
             report_code(profile, top)
         if profile.hot:
-            report_native(profile, lldb, top)
+            report_native(profile, top)
     if "cpu" in what and run.cpu_profile.is_file():
         report_vm(vm_profile(run.cpu_profile), top)
     stepped_files = report_steps(run, top) if "steps" in what and run.steps_data.is_file() else []
@@ -916,26 +908,34 @@ def report(run: Run, what: set[str], top: int, lldb: str | None) -> None:
         print(f"  view     samply load {oracle.rel(run.profile)}")
 
 
-def steps_run(run: Run, lldb: str, warmup: float, count: int, timeout: float) -> None:
-    """Single-step ``run``'s program under lldb into the run's steps data, with ``--jit-perf`` naming
-    its JIT code; a failure becomes one of ``run``'s problems and leaves lldb's log."""
+def steps_run(run: Run, warmup: float, count: int, timeout: float) -> None:
+    """Capture a separate, untimed run and move the trace out of the program's working directory."""
     log = run.stem.with_name(f"{run.stem.name}.steps.log")
     run.steps_data.unlink(missing_ok=True)
+    run.steps_listing.unlink(missing_ok=True)
     perf = ["--jit-perf"] if run.jitted else []
-    command = f"steps {shlex.quote(str(run.steps_data))} {warmup!r} {count}"
-    execute("steps run", [*lldb_batch(lldb, command), *run.interpreter(), *perf], run, log, None, timeout)
-    try:
-        error = json.loads(run.steps_data.read_text()).get("error")
-    except (FileNotFoundError, json.JSONDecodeError):
-        error = "lldb wrote no steps"
-    if error is None:
-        log.unlink()
-        return
-    run.steps_data.unlink(missing_ok=True)
-    run.problems.append(f"steps run: {error} (lldb's output: {oracle.rel(log)})")
+    cmd = [*run.interpreter(), *perf, f"--steps={count}", f"--steps-after={warmup}"]
+    before = len(run.problems)
+    with tempfile.TemporaryDirectory() as directory:
+        err = Path(directory) / "steps.err"
+        execute("steps run", cmd, run, log, err, timeout)
+        stderr = err.read_text(errors="replace")
+    if (match := STEPS_WROTE.search(stderr)) and (capture := run.program.cwd / match[1]).is_file():
+        shutil.move(capture, run.steps_data)
+        if stop := json.loads(run.steps_data.read_text())["stop"]:
+            run.problems.append(f"steps run: {stop}")
+        else:
+            log.unlink()
+            return
+    elif len(run.problems) == before:
+        run.problems.append("steps run: no trace written; the program must outlast --warmup "
+                            "(stepping requires a supported x2 build)")
+    with log.open("a") as stream:
+        stream.write(stderr)
+    run.problems.append(f"steps log: {oracle.rel(log)}")
 
 
-def profile_run(run: Run, args: argparse.Namespace, what: set[str], samply: str, lldb: str | None) -> None:
+def profile_run(run: Run, args: argparse.Namespace, what: set[str], samply: str) -> None:
     """Record ``run``'s profile, then its listings and JIT events, then its VM stack samples, then
     its single steps, as ``what`` asks and with ``args``' rate, iterations, warm-up, steps and
     timeout."""
@@ -951,8 +951,8 @@ def profile_run(run: Run, args: argparse.Namespace, what: set[str], samply: str,
         execute("listing run", cmd, run, run.listing, run.trace if "trace" in dumps else None, args.timeout)
     if "cpu" in what and not run.impl.is_oracle:
         cpu_run(run, args.timeout)
-    if "steps" in what and lldb and not run.impl.is_oracle:
-        steps_run(run, lldb, args.warmup, args.steps, args.timeout)
+    if "steps" in what and not run.impl.is_oracle:
+        steps_run(run, args.warmup, args.steps, args.timeout)
 
 
 def main() -> int:
@@ -971,7 +971,7 @@ def main() -> int:
     parser.add_argument("--iterations", type=int, default=1,
                         help="profile this many runs of each program into one profile (default 1)")
     parser.add_argument("--steps", type=int, default=4000,
-                        help="instructions --what=steps single-steps, about 2 ms each (default 4000)")
+                        help="instructions captured by --what=steps (default 4000)")
     parser.add_argument("--warmup", type=float, default=1.0,
                         help="seconds the program runs before --what=steps interrupts it (default 1)")
     parser.add_argument("--top", type=int, default=12, help="hottest frames shown (default 12)")
@@ -989,10 +989,6 @@ def main() -> int:
     programs = micro.selected_programs(parser, args)
     impls = bench.make_impls(args.impls, args.x2)
     samply = samply_binary() if "samply" in what else ""
-    lldb = shutil.which("lldb")
-    if "steps" in what and lldb is None:
-        oracle.die("lldb is not installed; --what=steps single-steps under it (Xcode's command line tools "
-                   "on macOS, the lldb package on Linux)")
     out = args.out or oracle.ROOT / "target" / "profile" / datetime.now().strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
 
@@ -1002,8 +998,8 @@ def main() -> int:
             for impl in impls:
                 run = Run(program, impl, out.resolve() / f"{program.name.replace('/', '-')}.{impl.name}")
                 print(f"profiling {program.name} [{impl.name}] …", file=sys.stderr, flush=True)
-                profile_run(run, args, what, samply, lldb)
-                report(run, what, args.top, lldb)
+                profile_run(run, args, what, samply)
+                report(run, what, args.top)
                 failed |= bool(run.problems)
     except KeyboardInterrupt:
         return 130
