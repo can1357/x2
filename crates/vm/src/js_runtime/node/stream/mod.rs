@@ -350,18 +350,28 @@ pub(super) fn missing_state(rt: &mut Rt, value: Value, name: &str) -> objects::R
 }
 
 /// Node's `this._events ??= { close: undefined, … }`: an events object shaped for the
-/// events a stream emits most.
+/// events a stream emits most. The literal is built from an object-literal template of
+/// `names`, made once per interpreter under `template`.
 ///
 /// # Errors
 /// What reading or assigning `_events` throws.
-pub(super) fn preset_events(rt: &mut Rt, stream: Value, names: &[&'static Key]) -> PyResult<()> {
+pub(super) fn preset_events(rt: &mut Rt, stream: Value, template: &'static StateKey, names: &[&'static Key]) -> PyResult<()> {
     if !is_nullish(prop(rt, stream, &EVENTS)?) {
         return Ok(());
     }
-    let table = super::new_object(rt)?;
-    for name in names {
-        put(rt, table, name, Value::UNDEFINED)?;
+    let mut layout = state_rt(rt, template);
+    if layout.is_unbound() {
+        let mut keys = Vec::with_capacity(names.len());
+        for name in names {
+            // Interned keys, held by the interpreter's state.
+            keys.push(name.get(rt)?);
+        }
+        layout = objects::dict::literal_template(rt, keys.into_iter())?;
+        vm_of(rt).set_state(template, layout);
     }
+    let layout = Gc::<objects::dict::FrozenDict>::downcast(layout).expect("an events literal template");
+    let undefined = [Value::UNDEFINED; 8];
+    let table = objects::dict::from_literal_template(rt, layout, &undefined[..names.len()])?;
     put(rt, stream, &EVENTS, table)
 }
 

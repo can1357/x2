@@ -970,7 +970,8 @@ fn mirror(rt: &mut Rt, stream: Value, key: &'static Key, absent: Value, field: i
 /// # Errors
 /// What building the state, reading the options or a `signal` throws.
 fn init(rt: &mut Rt, stream: Value, options: Value) -> PyResult<()> {
-    preset_events(rt, stream, &[&CLOSE, &ERROR, &PREFINISH, &FINISH, &DRAIN])?;
+    static EVENTS_TEMPLATE: crate::registry::StateKey = crate::registry::StateKey::new("js.node.stream.writableEvents");
+    preset_events(rt, stream, &EVENTS_TEMPLATE, &[&CLOSE, &ERROR, &PREFINISH, &FINISH, &DRAIN])?;
     let state = new_state(rt, options, stream, false)?;
     put(rt, stream, &WRITABLE_STATE, state)?;
     if js_truthy(options) {

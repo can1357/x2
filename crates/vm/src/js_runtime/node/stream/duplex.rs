@@ -129,7 +129,8 @@ fn side_destroyed(rt: &mut Rt, side: Value) -> PyResult<bool> {
 /// # Errors
 /// What building the states, reading the options or a `signal` throws.
 pub(super) fn init(rt: &mut Rt, stream: Value, options: Value) -> PyResult<()> {
-    preset_events(rt, stream, &[&CLOSE, &ERROR, &PREFINISH, &FINISH, &DRAIN, &DATA, &END, &READABLE])?;
+    static EVENTS_TEMPLATE: crate::registry::StateKey = crate::registry::StateKey::new("js.node.stream.duplexEvents");
+    preset_events(rt, stream, &EVENTS_TEMPLATE, &[&CLOSE, &ERROR, &PREFINISH, &FINISH, &DRAIN, &DATA, &END, &READABLE])?;
     let r = readable::new_state(rt, options, true)?;
     put(rt, stream, &READABLE_STATE, r)?;
     let w = writable::new_state(rt, options, stream, true)?;

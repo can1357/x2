@@ -20,7 +20,8 @@
 //! proves the class, and with it its namespace, alive and unchanged. Each hit checks what
 //! the version does not pin: the receiver's own property (its inline slot or symbol pair, or
 //! its materialized dict; a bound method the protocol would unbind goes to the protocol),
-//! `Object.prototype` lacking a key found nowhere else, and an accessor's current getter.
+//! `Object.prototype` lacking a key found nowhere else (answered from a small table of string
+//! keys it lacked, each under the guard of its keys then), and an accessor's current getter.
 //! Stores go to the receiver's own storage only where no class setter, read-only member or
 //! `__setattr__` intercepts them. Keys are traced (an entry compares key identity), and
 //! storing one runs the table's barrier.
@@ -125,14 +126,27 @@ impl Entry {
 /// The per-interpreter table.
 struct Table {
     entries: Box<[Cell<Entry>]>,
+    /// Keys `Object.prototype` lacked, each under the guard of its keys at the time
+    /// ([`object_prototype_lacks`]), direct-mapped by key.
+    absent: Box<[Cell<Absent>]>,
+}
+
+/// The absent-keys cache holds `2^ABSENT_BITS` keys.
+const ABSENT_BITS: u32 = 9;
+
+/// A key `Object.prototype` lacked while its keys matched `guard`.
+#[derive(Clone, Copy)]
+struct Absent {
+    /// The key; `UNBOUND` in an empty slot.
+    key: Value,
+    guard: Option<crate::code::DictGuard>,
 }
 
 // SAFETY: the keys are the only strong edges and are reported; member values are pinned by
 // their class's version (see the module docs). Stores of a key run the owner's barrier.
 unsafe impl native::NativeObject for Table {
     fn trace(&self, tracer: &mut gc::Tracer) {
-        for entry in self.entries.iter() {
-            let key = entry.get().key;
+        for key in self.entries.iter().map(|entry| entry.get().key).chain(self.absent.iter().map(|slot| slot.get().key)) {
             if !key.is_unbound() {
                 tracer.value(key);
             }
@@ -186,7 +200,8 @@ fn make(rt: &mut Rt, roots: [Value; 3]) -> PyResult<Value> {
             }
         };
         let entries = (0..ENTRIES).map(|_| Cell::new(Entry::EMPTY)).collect();
-        let table = native::alloc(rt, ty, Table { entries })?;
+        let absent = (0..1_usize << ABSENT_BITS).map(|_| Cell::new(Absent { key: Value::UNBOUND, guard: None })).collect();
+        let table = native::alloc(rt, ty, Table { entries, absent })?;
         vm_of(rt).set_state(&TABLE, table);
         Ok(table)
     })
@@ -292,11 +307,35 @@ fn entry_of(rt: &mut Rt, map: Gc<Dict>, key: Value) -> Result<Option<Value>, ()>
     }
 }
 
-/// Whether `Object.prototype`, where a [`Kind::Missing`] walk ends, lacks `key`.
+/// Whether `Object.prototype`, where a [`Kind::Missing`] walk ends, lacks `key`. A string
+/// key it lacked is remembered under the guard of its string keys (a shape or keys version,
+/// which every key change replaces, as `ops::js_cache` guards an absent key), so a repeated
+/// miss skips the probe.
 #[inline(always)]
 fn object_prototype_lacks(rt: &mut Rt, key: Value) -> bool {
-    Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY))
-        .is_some_and(|proto| matches!(entry_of(rt, proto, key), Ok(None)))
+    let Some(proto) = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY)) else { return false };
+    let held = state_rt(rt, &TABLE);
+    let slot = (!held.is_unbound() && key.is_str()).then(|| {
+        let index = (key.to_bits().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - ABSENT_BITS)) as usize;
+        &payload(&held).absent[index]
+    });
+    if let Some(slot) = slot {
+        let cached = slot.get();
+        if cached.key == key && cached.guard.is_some_and(|guard| guard.matches(proto)) {
+            return true;
+        }
+    }
+    let lacks = matches!(entry_of(rt, proto, key), Ok(None));
+    if lacks
+        && let Some(slot) = slot
+        && let Some(guard) = crate::code::DictGuard::new(rt, proto)
+    {
+        slot.set(Absent { key, guard: Some(guard) });
+        if let Some(object) = objects::object_of(held) {
+            rt.barrier_object(object);
+        }
+    }
+    lacks
 }
 
 /// Looks `obj[key]` up through `entry`, made for `obj`'s class and `key`.
@@ -417,8 +456,13 @@ fn length(obj: Value, key: Value) -> Option<Value> {
 /// is no index: the data property of `Array.prototype` or, past it, `Object.prototype`
 /// (`undefined` when neither has it). `None` for an accessor, a moved `[[Prototype]]`, or
 /// when the lookup cannot be told without running Python.
+#[inline(always)]
 fn array_get(rt: &mut Rt, obj: Value, key: Value) -> Option<Value> {
-    let items = Gc::<objects::list::List>::exact(obj)?;
+    array_named_get(rt, Gc::<objects::list::List>::exact(obj)?, key)
+}
+
+/// [`array_get`] once `items` is known to be an array.
+fn array_named_get(rt: &mut Rt, items: Gc<objects::list::List>, key: Value) -> Option<Value> {
     if objects::list::js_properties(items).is_some() || !key.is_str() || canonical_index(key).is_some() {
         return None;
     }
@@ -474,17 +518,20 @@ fn plain_get(rt: &mut Rt, obj: Value, map: Gc<Dict>, key: Value) -> Option<Value
 
 /// `obj[key]`.
 pub(super) fn get(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
-    if let Some(length) = length(obj, key) {
-        return Ok(length);
-    }
-    if let Some(value) = array_get(rt, obj, key) {
-        return Ok(value);
-    }
-    if let Some(map) = plain_object(rt, obj, key) {
-        return match plain_get(rt, obj, map, key) {
-            Some(value) => Ok(value),
-            None => get_prop(rt, obj, key),
-        };
+    // A class instance, the usual receiver, is no string, array or plain object.
+    if Gc::<instance::Instance>::downcast(obj).is_none() {
+        if let Some(length) = length(obj, key) {
+            return Ok(length);
+        }
+        if let Some(value) = array_get(rt, obj, key) {
+            return Ok(value);
+        }
+        if let Some(map) = plain_object(rt, obj, key) {
+            return match plain_get(rt, obj, map, key) {
+                Some(value) => Ok(value),
+                None => get_prop(rt, obj, key),
+            };
+        }
     }
     let hit = find(rt, obj, key, Value::UNDEFINED, false)?;
     if let Hit::Value(value) = hit {
@@ -499,15 +546,17 @@ pub(super) fn get(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Value> {
 /// `obj[key]` as the callee of `obj[key](...)`: `(callable, true)` for a class's native
 /// method, which the caller runs with `obj` as its receiver.
 pub(super) fn method(rt: &mut Rt, obj: Value, key: Value) -> PyResult<(Value, bool)> {
-    if let Some(value) = array_get(rt, obj, key) {
-        return Ok((value, false));
-    }
-    if let Some(map) = plain_object(rt, obj, key) {
-        let value = match plain_get(rt, obj, map, key) {
-            Some(value) => value,
-            None => get_prop(rt, obj, key)?,
-        };
-        return Ok((value, false));
+    if Gc::<instance::Instance>::downcast(obj).is_none() {
+        if let Some(value) = array_get(rt, obj, key) {
+            return Ok((value, false));
+        }
+        if let Some(map) = plain_object(rt, obj, key) {
+            let value = match plain_get(rt, obj, map, key) {
+                Some(value) => value,
+                None => get_prop(rt, obj, key)?,
+            };
+            return Ok((value, false));
+        }
     }
     let hit = find(rt, obj, key, Value::UNDEFINED, true)?;
     match hit {
@@ -524,7 +573,9 @@ pub(super) fn method(rt: &mut Rt, obj: Value, key: Value) -> PyResult<(Value, bo
 
 /// `obj[key] = value`.
 pub(super) fn set(rt: &mut Rt, obj: Value, key: Value, value: Value) -> PyResult<()> {
-    if let Some(map) = plain_object(rt, obj, key) {
+    if Gc::<instance::Instance>::downcast(obj).is_none()
+        && let Some(map) = plain_object(rt, obj, key)
+    {
         // An own entry is writable data; a new one goes in when nothing inherited intercepts.
         return match entry_of(rt, map, key) {
             Ok(Some(_)) => properties::store_js(rt, map, key, value),
