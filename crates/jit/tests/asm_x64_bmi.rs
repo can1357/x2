@@ -93,8 +93,7 @@ fn shifts_bit_counts_and_sparse_alloc_gate_cpu_instructions_independently() {
             marks: true,
             samples: 0,
         };
-        let (mut assembled, backend) = assemble(&mut ir, backend, input).expect("assembles");
-        backend.finish(&mut assembled).expect("emits cold paths");
+        let (assembled, _) = assemble(&mut ir, backend, input).expect("assembles");
         let marks = assembled.marks.expect("instruction ranges");
         let has = |n, op, suffix| {
             listing(&buf, &marks, n)

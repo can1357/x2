@@ -287,25 +287,6 @@ impl<'a> X64<'a> {
         self.tmp_imm(target);
         Ok(())
     }
-
-    /// Emits the deferred allocation paths, fixes the branches, and returns the offset of
-    /// exit stub 0 from the first byte of the assembled code.
-    pub fn finish(mut self, assembled: &mut Assembled) -> Result<usize, AsmError> {
-        for cold in core::mem::take(&mut self.cold_allocs) {
-            cold.emit(&mut self)?;
-        }
-        if let Some(fixup) = self.self_link {
-            self.e.fix(fixup, self.e.addr_of(assembled.start)).map_err(asm_error)?;
-        }
-        assembled.code_start = self.e.pos();
-        if assembled.code_start != assembled.start && let Some(marks) = &mut assembled.marks {
-            marks.alloc_cold = Some(assembled.code_start);
-        }
-        let start = self.e.finish().map_err(asm_error)?;
-        self.stubs
-            .checked_sub(start)
-            .ok_or(AsmError::BadIr("exit stubs before the code"))
-    }
 }
 
 /// The assembly state with this backend.
@@ -393,6 +374,23 @@ impl Backend for X64<'_> {
 
     fn near_limit(&self) -> bool {
         self.e.is_full() || self.e.pos() < 256
+    }
+
+    fn finish(&mut self, assembled: &mut Assembled) -> Result<(), AsmError> {
+        for cold in core::mem::take(&mut self.cold_allocs) {
+            cold.emit(self)?;
+        }
+        if let Some(fixup) = self.self_link.take() {
+            self.e.fix(fixup, self.e.addr_of(assembled.start)).map_err(asm_error)?;
+        }
+        if self.e.is_full() {
+            return Err(AsmError::McodeFull);
+        }
+        assembled.code_start = self.e.pos();
+        if assembled.code_start != assembled.start && let Some(marks) = &mut assembled.marks {
+            marks.alloc_cold = Some(assembled.code_start);
+        }
+        Ok(())
     }
 
     fn setup(cx: &mut Asm<'_, Self>, nexits: u32) -> Result<(), AsmError> {
@@ -4133,8 +4131,9 @@ pub fn assemble_into(
 ) -> Result<(Assembled, usize), AsmError> {
     let handler = crate::entry::exit_handler_address() as u64;
     let backend = X64::new(buffer, origin, trace_id, handler, CpuFeatures::detect());
-    let (mut assembled, backend) = assemble(ir, backend, input)?;
-    let stubs = backend.finish(&mut assembled)?;
+    let (assembled, backend) = assemble(ir, backend, input)?;
+    let stubs = backend.stubs().checked_sub(assembled.code_start)
+        .ok_or(AsmError::BadIr("exit stubs before the code"))?;
     Ok((assembled, stubs))
 }
 
