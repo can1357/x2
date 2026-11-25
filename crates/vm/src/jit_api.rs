@@ -35,7 +35,7 @@ use core::cell::{Cell, RefCell};
 use abi::Handler;
 use abi::{Ins, JIT_OPCODES, Op, Thread, Value};
 use gc::{Liveness, Roots};
-use objects::Gc;
+use objects::{Gc, PyResult};
 
 use crate::code::Code;
 #[cfg(not(target_family = "wasm"))]
@@ -306,6 +306,11 @@ pub trait JitEngine {
     /// thread releases the GIL while other threads exist (docs/design/threads.md §7.3). Called
     /// between instructions or from inside one, never from the recorder's own hooks.
     fn abort_recording(&self, _vm: &mut VmThread, _reason: &'static str) {}
+
+    /// Delivers queued introspection events to the attached callbacks.
+    fn service_introspect(&self, _vm: &mut VmThread) -> PyResult<()> {
+        Ok(())
+    }
 
     /// Whether trips may start recordings: off while the interpreter starts up (`site`, `os`,
     /// the encodings: [`crate::program::run`] turns it off before its start-up steps and on

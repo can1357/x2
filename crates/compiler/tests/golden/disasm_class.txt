@@ -2,11 +2,14 @@ code <module> name=<module> file=class.py line=1
   flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=14
   slots: r0 .locals
   consts:
-    K0 = <code C>
+    K0 = <code C> [child 0]
     K1 = spec{base r11, cells 0}
     K2 = 'C'
-    K3 = kwnames('metaclass')
+    K3 = kwnames('metaclass') [refs N5]
   sites: attr ; global __build_class__; call C0 kw=K3, C1; item 0; iter 
+  names: '.locals', 'd', '__build_class__', 'B', 'M', 'metaclass', 'C'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:1:1:2, 2:2:4:0:33, 5:2:2:8:9, 6:2:2:21:22, 7:2:4:0:33, 9:1:1:1:2, 11:2:4:0:33
   code:
       0     -  ENTER
       1     1  LOAD_NAME r3, N'd'
@@ -26,11 +29,14 @@ code C name=C file=class.py line=1
   cells: U0 __class__ slot r1, U1 __classdict__ slot r2
   consts:
     K0 = 'C'
-    K1 = <code C.m>
+    K1 = <code C.m> [child 0]
     K2 = spec{base r3, cells 1}
-    K3 = <code C.__annotate__>
-    K4 = ()
+    K3 = <code C.__annotate__> [child 1]
+    K4 = () [refs]
   sites: attr ; global ; call ; item 0; iter 
+  names: '.locals', '__class__', '__classdict__', '__name__', '__module__', '__qualname__', '__firstlineno__', 'x', 'm', '__annotate_func__', '__static_attributes__', '__classdictcell__', '__classcell__'
+  children: 2
+  positions: 0:1:1:0:0, 11:3:3:4:5, 13:4:4:4:33, 16:1:1:0:0
   code:
       0     1  ENTER
       1     1  MAKE_CELL r1, 0
@@ -64,6 +70,8 @@ code C.m name=m file=class.py line=4
   slots: r0 self
   cells: U0 __class__ closure 0
   sites: attr ; global ; call ; item 0; iter 
+  names: 'self', '__class__'
+  positions: 0:4:4:0:0, 1:4:4:24:33, 2:4:4:17:33
   code:
       0     4  ENTER
       1     4  LOAD_CELL r1, U0 __class__
@@ -77,6 +85,8 @@ code C.__annotate__ name=__annotate__ file=class.py line=3
     K0 = 2
     K1 = 'x'
   sites: attr ; global ; call ; item 0; iter 
+  names: '.format', '__classdict__', 'format', 'int'
+  positions: 0:3:3:0:0, 1:1:1:0:0, 6:3:3:7:10, 8:1:1:0:0
   code:
       0     3  ENTER
       1     1  BR_CMP_VK r0, K0, GT|IfFalse, -> 5

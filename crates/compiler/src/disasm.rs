@@ -3,13 +3,15 @@
 //! The instruction listing is generic over [`Listing`], so the runtime's `_x2.dis` lists
 //! loaded code objects with the same format.
 
+mod parse;
 mod repr;
 
 use std::fmt::{self, Write};
 
 use abi::{CmpFlags, CommonConst, Ins, Op, Operands, Role, SiteKind, Wide};
+use fast_hash::FastSet;
 
-use crate::code::{CellSource, CodeFlags, CodeUnit, IterSite, PositionEntry};
+use crate::code::{CellSource, CodeFlags, CodeUnit, Constant, IterSite, NameIdx, PositionEntry};
 use crate::live::live_sets;
 use crate::opflags::{
     FORMAT_HAS_SPEC, IMPORT_EAGER, IMPORT_LAZY, IMPORT_LEVEL_SHIFT, IMPORT_MODE_MASK,
@@ -17,6 +19,7 @@ use crate::opflags::{
     JS_BR_IF_TRUE, MAKE_CELL_KEEP, SUPER_JS, SUPER_TWO_ARGS, YIELD_DELEGATED,
 };
 use repr::ConstantRepr;
+pub use parse::{ParseError, listing_line, parse, parse_instruction, parse_instruction_at};
 pub use repr::Text;
 
 /// A code object whose instructions [`write_listing`] can print.
@@ -28,7 +31,8 @@ pub trait Listing {
     /// The position table, one entry per run of equal locations.
     fn positions(&self) -> &[PositionEntry];
     /// Writes the symbolic operand `index` of `role`: a `Role::Name`, a `Role::Cell` (as
-    /// `U<i> name`) or an attribute or global site (as `@name`).
+    /// `U<i> name`) or an attribute or global site (as `@name`). Ambiguous symbols carry
+    /// an `@index` suffix.
     fn write_symbol(&self, f: &mut fmt::Formatter<'_>, role: Role, index: usize) -> fmt::Result;
     /// Appends text to the line of the instruction starting at `pc` before its newline;
     /// `site` is the instruction's inline-cache site operand, if it has one.
@@ -54,15 +58,120 @@ impl Listing for CodeUnit {
 
     fn write_symbol(&self, f: &mut fmt::Formatter<'_>, role: Role, index: usize) -> fmt::Result {
         match role {
-            Role::Name => write!(f, "N'{}'", Text(&self.names[index])),
+            Role::Name => {
+                let name = self.name(NameIdx::new(index as u32));
+                let ambiguous = self.names.iter().filter(|text| text.as_ref() == name).nth(1).is_some();
+                write_name_operand(f, name, index, ambiguous)
+            }
             Role::Cell => write!(f, "U{index} {}", Text(self.name(self.cells[index].name))),
-            Role::Site(SiteKind::Attr) => write!(f, "@{}", Text(self.name(self.sites.attr[index]))),
-            Role::Site(SiteKind::Global) => {
-                write!(f, "@{}", Text(self.name(self.sites.global[index])))
+            Role::Site(SiteKind::Attr | SiteKind::Global) => {
+                let sites = site_names(self, role);
+                let name = self.name(sites[index]);
+                let ambiguous = sites.iter().filter(|&&id| self.name(id) == name).nth(1).is_some();
+                write_site_operand(f, name, index, ambiguous)
             }
             _ => unreachable!("only names, cells and named sites are symbolic"),
         }
     }
+}
+
+fn site_names(code: &CodeUnit, role: Role) -> &[NameIdx] {
+    match role {
+        Role::Site(SiteKind::Attr) => &code.sites.attr,
+        Role::Site(SiteKind::Global) => &code.sites.global,
+        _ => unreachable!("expected a named site role"),
+    }
+}
+
+fn duplicates<'a>(names: impl IntoIterator<Item = &'a str>) -> FastSet<&'a str> {
+    let mut seen = FastSet::default();
+    let mut repeated = FastSet::default();
+    for name in names {
+        if !seen.insert(name) {
+            repeated.insert(name);
+        }
+    }
+    repeated
+}
+
+/// Formats the symbolic spelling of a name operand; adds its index only when ambiguous.
+pub fn write_name_operand(
+    f: &mut fmt::Formatter<'_>,
+    name: &str,
+    index: usize,
+    ambiguous: bool,
+) -> fmt::Result {
+    write!(f, "N'{}'", Text(name))?;
+    if ambiguous {
+        write!(f, "@{index}")?;
+    }
+    Ok(())
+}
+
+/// Formats a named cache site; adds its index only when several sites share the spelling.
+pub fn write_site_operand(
+    f: &mut fmt::Formatter<'_>,
+    name: &str,
+    index: usize,
+    ambiguous: bool,
+) -> fmt::Result {
+    write!(f, "@{}", Text(name))?;
+    if ambiguous {
+        write!(f, "@{index}")?;
+    }
+    Ok(())
+}
+
+/// Canonical instruction symbols indexed once per block, rather than searched per operand.
+struct UnitListing<'a, L: ?Sized> {
+    code: &'a CodeUnit,
+    listing: &'a L,
+    repeated_names: FastSet<&'a str>,
+    repeated_attr: FastSet<&'a str>,
+    repeated_global: FastSet<&'a str>,
+}
+
+impl<L: Listing + ?Sized> Listing for UnitListing<'_, L> {
+    fn words(&self) -> &[Ins] {
+        &self.code.code
+    }
+
+    fn positions(&self) -> &[PositionEntry] {
+        &self.code.positions
+    }
+
+    fn annotate(&self, out: &mut String, pc: usize, site: Option<(SiteKind, usize)>) -> fmt::Result {
+        self.listing.annotate(out, pc, site)
+    }
+
+    fn write_symbol(&self, f: &mut fmt::Formatter<'_>, role: Role, index: usize) -> fmt::Result {
+        match role {
+            Role::Name => {
+                let name = &*self.code.names[index];
+                write_name_operand(f, name, index, self.repeated_names.contains(name))
+            }
+            Role::Site(kind @ (SiteKind::Attr | SiteKind::Global)) => {
+                let name = self.code.name(site_names(self.code, role)[index]);
+                let repeated = if kind == SiteKind::Attr { &self.repeated_attr } else { &self.repeated_global };
+                write_site_operand(f, name, index, repeated.contains(name))
+            }
+            _ => self.code.write_symbol(f, role, index),
+        }
+    }
+}
+
+fn write_descriptor(
+    out: &mut String,
+    code: &CodeUnit,
+    repeated: &FastSet<&str>,
+    index: NameIdx,
+) -> fmt::Result {
+    let name = code.name(index);
+    write!(out, "{}", Text(name))?;
+    if name.is_empty() || repeated.contains(name) {
+        write!(out, "@{}", index.raw())?;
+    }
+    Ok(())
 }
 
 /// Prints a code unit and its children depth-first in the canonical bytecode dump format.
@@ -73,6 +182,21 @@ pub fn disassemble(code: &CodeUnit) -> String {
 }
 
 fn write_unit(out: &mut String, code: &CodeUnit) -> fmt::Result {
+    write_block(out, code, code)?;
+    for child in &code.children {
+        out.push('\n');
+        write_unit(out, child)?;
+    }
+    Ok(())
+}
+
+/// Appends one code block without its children, optionally annotating its instructions
+/// through a live [`Listing`] of the same code.
+pub fn write_block<L: Listing + ?Sized>(
+    out: &mut String,
+    code: &CodeUnit,
+    listing: &L,
+) -> fmt::Result {
     writeln!(
         out,
         "code {} name={} file={} line={}",
@@ -86,11 +210,13 @@ fn write_unit(out: &mut String, code: &CodeUnit) -> fmt::Result {
         "  flags={} argcount={} posonly={} kwonly={} nlocals={} framesize={}",
         code.flags, code.argcount, code.posonly, code.kwonly, code.nlocals, code.framesize
     )?;
+    let repeated_names = duplicates(code.names.iter().map(AsRef::as_ref));
     if !code.slot_names.is_empty() {
         out.push_str("  slots: ");
         for (i, &name) in code.slot_names.iter().enumerate() {
             separator(out, i);
-            write!(out, "r{i} {}", Text(code.name(name)))?;
+            write!(out, "r{i} ")?;
+            write_descriptor(out, code, &repeated_names, name)?;
         }
         out.push('\n');
     }
@@ -98,7 +224,9 @@ fn write_unit(out: &mut String, code: &CodeUnit) -> fmt::Result {
         out.push_str("  cells: ");
         for (i, cell) in code.cells.iter().enumerate() {
             separator(out, i);
-            write!(out, "U{i} {} ", Text(code.name(cell.name)))?;
+            write!(out, "U{i} ")?;
+            write_descriptor(out, code, &repeated_names, cell.name)?;
+            out.push(' ');
             match cell.source {
                 CellSource::Slot(slot) => write!(out, "slot r{slot}")?,
                 CellSource::LazySlot(slot) => write!(out, "lazy slot r{slot}")?,
@@ -110,12 +238,72 @@ fn write_unit(out: &mut String, code: &CodeUnit) -> fmt::Result {
     if !code.consts.is_empty() {
         out.push_str("  consts:\n");
         for (i, constant) in code.consts.iter().enumerate() {
-            writeln!(out, "    K{i} = {}", ConstantRepr { code, constant })?;
+            write!(out, "    K{i} = {}", ConstantRepr { code, constant })?;
+            match constant {
+                Constant::Tuple(items)
+                | Constant::FrozenSet(items)
+                | Constant::DictShape(items)
+                | Constant::Template(items) => {
+                    write_refs(out, items.iter().map(|index| index.raw()), 'K')?;
+                }
+                Constant::Slice { start, stop, step } => {
+                    write_refs(out, [start.raw(), stop.raw(), step.raw()], 'K')?;
+                }
+                Constant::KwNames(names) => {
+                    write_refs(out, names.iter().map(|index| index.raw()), 'N')?;
+                }
+                Constant::ClassPattern(pattern) => {
+                    write_refs(out, pattern.keywords.iter().map(|index| index.raw()), 'N')?;
+                }
+                Constant::Code(index) => write!(out, " [child {index}]")?,
+                _ => {}
+            }
+            out.push('\n');
         }
     }
-    write_sites(out, code)?;
+    write_sites(out, code, &repeated_names)?;
+    if !code.names.is_empty() {
+        out.push_str("  names: ");
+        for (i, name) in code.names.iter().enumerate() {
+            separator(out, i);
+            write!(out, "'{}'", Text(name))?;
+        }
+        out.push('\n');
+    }
+    if !code.children.is_empty() {
+        writeln!(out, "  children: {}", code.children.len())?;
+    }
+    if let Some(index) = code.docstring {
+        writeln!(out, "  docstring: K{}", index.raw())?;
+    }
+    if !code.positions.is_empty() {
+        out.push_str("  positions: ");
+        for (i, PositionEntry { pc, location }) in code.positions.iter().enumerate() {
+            separator(out, i);
+            write!(
+                out,
+                "{pc}:{}:{}:{}:{}",
+                location.line, location.end_line, location.col, location.end_col
+            )?;
+        }
+        out.push('\n');
+    }
+    if !code.live_tops.is_empty() {
+        out.push_str("  live_tops: ");
+        for (i, top) in code.live_tops.iter().enumerate() {
+            separator(out, i);
+            write!(out, "{top}")?;
+        }
+        out.push('\n');
+    }
     out.push_str("  code:\n");
-    write_listing(out, code)?;
+    write_listing(out, &UnitListing {
+        code,
+        listing,
+        repeated_names,
+        repeated_attr: duplicates(code.sites.attr.iter().map(|&id| code.name(id))),
+        repeated_global: duplicates(code.sites.global.iter().map(|&id| code.name(id))),
+    })?;
     if !code.exceptions.is_empty() {
         out.push_str("  exceptions:\n");
         for entry in &code.exceptions {
@@ -134,10 +322,21 @@ fn write_unit(out: &mut String, code: &CodeUnit) -> fmt::Result {
         }
         out.push('\n');
     }
-    for child in &code.children {
-        out.push('\n');
-        write_unit(out, child)?;
+    Ok(())
+}
+
+// Repr is for reading; the suffix keeps the original table entries even if two slots
+// have the same repr and value.
+fn write_refs(
+    out: &mut String,
+    items: impl IntoIterator<Item = u32>,
+    prefix: char,
+) -> fmt::Result {
+    out.push_str(" [refs");
+    for index in items {
+        write!(out, " {prefix}{index}")?;
     }
+    out.push(']');
     Ok(())
 }
 
@@ -241,31 +440,22 @@ impl fmt::Display for CodeFlags {
     /// The set flags by name, `|`-separated (`0` when none), as `x2 --dump=bc` prints them.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut first = true;
-        for (flag, name) in [
-            (Self::OPTIMIZED, "OPTIMIZED"),
-            (Self::NEWLOCALS, "NEWLOCALS"),
-            (Self::VARARGS, "VARARGS"),
-            (Self::VARKEYWORDS, "VARKEYWORDS"),
-            (Self::NESTED, "NESTED"),
-            (Self::GENERATOR, "GENERATOR"),
-            (Self::COROUTINE, "COROUTINE"),
-            (Self::ASYNC_GENERATOR, "ASYNC_GENERATOR"),
-            (Self::FUTURE_ANNOTATIONS, "FUTURE_ANNOTATIONS"),
-            (Self::HAS_DOCSTRING, "HAS_DOCSTRING"),
-            (Self::METHOD, "METHOD"),
-            (Self::JS, "JS"),
-            (Self::JS_THIS, "JS_THIS"),
-            (Self::JS_CONSTRUCTABLE, "JS_CONSTRUCTABLE"),
-            (Self::JS_ARGUMENTS, "JS_ARGUMENTS"),
-            (Self::JS_NEW_TARGET, "JS_NEW_TARGET"),
-        ] {
+        let mut remaining = self.bits();
+        for (flag, name) in CODE_FLAGS {
             if self.contains(flag) {
                 if !first {
                     f.write_char('|')?;
                 }
                 f.write_str(name)?;
+                remaining &= !flag.bits();
                 first = false;
             }
+        }
+        if remaining != 0 {
+            if !first {
+                f.write_char('|')?;
+            }
+            return write!(f, "{remaining:#x}");
         }
         if first {
             f.write_char('0')?;
@@ -274,16 +464,38 @@ impl fmt::Display for CodeFlags {
     }
 }
 
-fn write_sites(out: &mut String, code: &CodeUnit) -> fmt::Result {
+const CODE_FLAGS: [(CodeFlags, &str); 19] = [
+    (CodeFlags::OPTIMIZED, "OPTIMIZED"),
+    (CodeFlags::NEWLOCALS, "NEWLOCALS"),
+    (CodeFlags::VARARGS, "VARARGS"),
+    (CodeFlags::VARKEYWORDS, "VARKEYWORDS"),
+    (CodeFlags::NESTED, "NESTED"),
+    (CodeFlags::GENERATOR, "GENERATOR"),
+    (CodeFlags::COROUTINE, "COROUTINE"),
+    (CodeFlags::ASYNC_GENERATOR, "ASYNC_GENERATOR"),
+    (CodeFlags::FUTURE_ANNOTATIONS, "FUTURE_ANNOTATIONS"),
+    (CodeFlags::HAS_DOCSTRING, "HAS_DOCSTRING"),
+    (CodeFlags::METHOD, "METHOD"),
+    (CodeFlags::JS, "JS"),
+    (CodeFlags::JS_THIS, "JS_THIS"),
+    (CodeFlags::JS_CONSTRUCTABLE, "JS_CONSTRUCTABLE"),
+    (CodeFlags::JS_ARGUMENTS, "JS_ARGUMENTS"),
+    (CodeFlags::JS_NEW_TARGET, "JS_NEW_TARGET"),
+    (CodeFlags::JS_LIVE_LOCALS, "JS_LIVE_LOCALS"),
+    (CodeFlags::JS_FUNCTION_METADATA, "JS_FUNCTION_METADATA"),
+    (CodeFlags::JS_COMMONJS, "JS_COMMONJS"),
+];
+
+fn write_sites(out: &mut String, code: &CodeUnit, repeated: &FastSet<&str>) -> fmt::Result {
     out.push_str("  sites: attr ");
     for (i, &name) in code.sites.attr.iter().enumerate() {
         separator(out, i);
-        write!(out, "{}", Text(code.name(name)))?;
+        write_descriptor(out, code, repeated, name)?;
     }
     out.push_str("; global ");
     for (i, &name) in code.sites.global.iter().enumerate() {
         separator(out, i);
-        write!(out, "{}", Text(code.name(name)))?;
+        write_descriptor(out, code, repeated, name)?;
     }
     out.push_str("; call ");
     for (i, site) in code.sites.call.iter().enumerate() {
@@ -424,8 +636,10 @@ pub fn write_instruction<L: Listing + ?Sized>(
             }
         )?;
     }
-    if wide.is_some() {
-        out.push_str(" [wide]");
+    match prefix {
+        1 => out.push_str(" [wide]"),
+        2 => out.push_str(" [wide32]"),
+        _ => {}
     }
     code.annotate(out, start, site)?;
     out.push('\n');
@@ -469,9 +683,18 @@ impl<L: Listing + ?Sized> fmt::Display for OperandRepr<'_, L> {
     }
 }
 
+const JS_BINOPS: &[&str] = &[
+    "ADD", "SUB", "MUL", "DIV", "MOD", "POW", "BITAND", "BITOR", "BITXOR", "SHL", "SHR",
+    "USHR", "SEQ", "SNE", "AEQ", "ANE", "LT", "LE", "GT", "GE", "IN", "INSTANCEOF", "PREPARE_KEY",
+];
+const JS_UNARY_OPS: &[&str] = &[
+    "POS", "NEG", "BITNOT", "NOT", "BOOL", "TYPEOF", "TOSTRING", "TONUMERIC", "INC", "DEC",
+];
+const JS_COMPARISONS: &[&str] = &["SEQ", "SNE", "AEQ", "ANE", "LT", "LE", "GT", "GE"];
+
 fn write_flag(f: &mut fmt::Formatter<'_>, op: Op, value: u32) -> fmt::Result {
     match op.canonical() {
-        Op::LOAD_BOOL | Op::RERAISE => write!(f, "{value}"),
+        Op::LOAD_BOOL | Op::RERAISE | Op::TRY_COUNT_RANGE_BIT => write!(f, "{value}"),
         Op::MAKE_CELL => f.write_str(match value {
             MAKE_CELL_KEEP => "KEEP",
             2 => "LAZY_EMPTY",
@@ -539,39 +762,10 @@ fn write_flag(f: &mut fmt::Formatter<'_>, op: Op, value: u32) -> fmt::Result {
             };
             write!(f, "level={}|{mode}", value >> IMPORT_LEVEL_SHIFT)
         }
-        Op::JS_BINOP | Op::JS_BINOP_K => f.write_str(
-            [
-                "ADD",
-                "SUB",
-                "MUL",
-                "DIV",
-                "MOD",
-                "POW",
-                "BITAND",
-                "BITOR",
-                "BITXOR",
-                "SHL",
-                "SHR",
-                "USHR",
-                "SEQ",
-                "SNE",
-                "AEQ",
-                "ANE",
-                "LT",
-                "LE",
-                "GT",
-                "GE",
-                "IN",
-                "INSTANCEOF",
-                "PREPARE_KEY",
-            ][(value & !JS_BINOP_K_LEFT) as usize],
-        ),
-        Op::JS_UNARY => f.write_str(
-            [
-                "POS", "NEG", "BITNOT", "NOT", "BOOL", "TYPEOF", "TOSTRING", "TONUMERIC", "INC",
-                "DEC",
-            ][value as usize],
-        ),
+        Op::JS_BINOP | Op::JS_BINOP_K => {
+            f.write_str(JS_BINOPS[(value & !JS_BINOP_K_LEFT) as usize])
+        }
+        Op::JS_UNARY => f.write_str(JS_UNARY_OPS[value as usize]),
         Op::JS_BR_TRUTHY => f.write_str(if value == JS_BR_IF_TRUE {
             "IF_TRUE"
         } else {
@@ -580,8 +774,7 @@ fn write_flag(f: &mut fmt::Formatter<'_>, op: Op, value: u32) -> fmt::Result {
         Op::JS_BR_CMP => write!(
             f,
             "{}|{}{}",
-            ["SEQ", "SNE", "AEQ", "ANE", "LT", "LE", "GT", "GE"]
-                [((value & JS_BR_CMP_MAX) >> 1) as usize],
+            JS_COMPARISONS[((value & JS_BR_CMP_MAX) >> 1) as usize],
             if value & JS_BR_CMP_SENSE_BIT == 0 {
                 "IfFalse"
             } else {

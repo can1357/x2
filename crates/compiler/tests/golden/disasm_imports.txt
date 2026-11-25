@@ -2,11 +2,14 @@ code <module> name=<module> file=imports.py line=1
   flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=4
   slots: r0 .locals
   consts:
-    K0 = <code f>
+    K0 = <code f> [child 0]
     K1 = spec{base r1, cells 0}
     K2 = '*'
-    K3 = ('*',)
+    K3 = ('*',) [refs K2]
   sites: attr ; global ; call ; item 0; iter 
+  names: '.locals', 'f', 'n'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:4:0:14, 3:5:5:0:15
   code:
       0     -  ENTER
       1     1  MAKE_FUNCTION r1, K0, K1
@@ -22,8 +25,10 @@ code f name=f file=imports.py line=1
   consts:
     K0 = 'e'
     K1 = 'h'
-    K2 = ('e', 'h')
+    K2 = ('e', 'h') [refs K0 K1]
   sites: attr ; global ; call ; item 0; iter 
+  names: 'd', 'g', 'h', 'k', 'a.b.c', 'b', 'c', 'm', 'e', 'k.l'
+  positions: 0:1:1:0:0, 1:2:2:4:21, 8:3:3:4:29, 15:4:4:4:14
   code:
       0     1  ENTER
       1     2  LOAD_NONE r6

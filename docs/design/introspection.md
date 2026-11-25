@@ -1,7 +1,8 @@
 # Introspection: the JIT, the bytecode and the counters from a script
 
-Status: design. Record: ADR 0204 (lands with slice 1). Contract: docs/contracts/jit.md §10.9
-(same slice). Code: `crates/jit/src/introspect/` (`_jit`, `x2:jit`), `crates/builtins/src/
+Status: accepted (slices 1–3; later work is listed in §10). Record: [ADR 0204](../adr/0204-introspection.md).
+Contract: [jit.md §10.9](../contracts/jit.md#109-script-side-introspection-adr-0204).
+Code: `crates/jit/src/introspect/` (`_jit`, `x2:jit`), `crates/builtins/src/
 stdlib/x2_introspect.rs` and `crates/compiler/src/disasm/parse.rs` (`_x2`, `x2:code`),
 `crates/pal/src/counters.rs`.
 

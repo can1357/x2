@@ -971,7 +971,7 @@ fn fast_exits_restore_in_machine_code_count_down_and_fall_back() {
         let engine = fixture.engine();
         let used = engine.mcode_used();
         let before = engine.stats().exits;
-        let hot = engine.options().hotexit;
+        let hot = engine.options().hotexit();
         assert!(hot > 4);
         for hit in 1..=3 {
             assert_eq!(fixture.int("gw", &[0, 0, 10]), 45);

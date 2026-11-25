@@ -2,9 +2,12 @@ code <module> name=<module> file=generic_function.py line=1
   flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=6
   slots: r0 .locals
   consts:
-    K0 = <code <generic parameters of first>>
+    K0 = <code <generic parameters of first>> [child 0]
     K1 = spec{base r6, cells 0}
   sites: attr ; global ; call C0; item 0; iter 
+  names: '.locals', 'first'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:1:0:44
   code:
       0     -  ENTER
       1     1  LOAD_NONE r5
@@ -20,11 +23,14 @@ code <generic parameters of first> name=<generic parameters of first> file=gener
   consts:
     K0 = intrinsic TypeVar
     K1 = 'T'
-    K2 = <code __annotate__>
+    K2 = <code __annotate__> [child 0]
     K3 = spec{base r3, cells 1}
-    K4 = <code first>
+    K4 = <code first> [child 1]
     K5 = spec{ANNOTATE|TYPE_PARAMS, base r2, cells 0}
   sites: attr ; global ; call C0; item 0; iter 
+  names: '.defaults', 'T'
+  children: 2
+  positions: 0:1:1:0:0, 2:1:1:10:11, 7:1:1:0:44
   code:
       0     1  ENTER
       1     1  MAKE_CELL r1, 0
@@ -48,6 +54,8 @@ code __annotate__ name=__annotate__ file=generic_function.py line=1
     K1 = 'xs'
     K2 = 'return'
   sites: attr ; global list; call ; item 1; iter 
+  names: '.format', 'T', 'format', 'list'
+  positions: 0:1:1:0:0, 1:1:1:0:44, 6:1:1:17:21, 7:1:1:22:23, 8:1:1:17:24, 10:1:1:0:44, 11:1:1:29:30, 12:1:1:0:44
   code:
       0     1  ENTER
       1     1  BR_CMP_VK r0, K0, GT|IfFalse, -> 5
@@ -68,6 +76,8 @@ code first name=first file=generic_function.py line=1
   consts:
     K0 = 0
   sites: attr ; global ; call ; item 1; iter 
+  names: 'xs'
+  positions: 0:1:1:0:0, 1:1:1:39:44, 3:1:1:32:44
   code:
       0     1  ENTER
       1     1  GET_ITEM_K r1, r0, K0 +I0

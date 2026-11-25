@@ -345,7 +345,49 @@ impl Listing {
     }
 }
 
-impl Marking<'_> {
+impl<'a> Marking<'a> {
+    /// The labels and data boundaries of a trace installed without a listing.
+    pub(crate) fn for_trace(trace: &crate::trace::Trace, notes: &'a [Note]) -> Self {
+        let layout = trace.layout.get().copied().unwrap_or_default();
+        Self {
+            notes,
+            stubs: Some(Stubs {
+                offset: trace.exit_stubs,
+                count: trace.snapshots.len() + 1,
+            }),
+            loop_start: layout.loop_start,
+            symbols: &[],
+            data: layout.data.unwrap_or(usize::MAX),
+        }
+    }
+
+    /// Decodes the instruction or data at an in-bounds offset of `code`.
+    pub(crate) fn decode_at(&self, code: &[u8], origin: u64, at: usize) -> isa::Decoded {
+        let data = |len, word: core::fmt::Arguments<'_>| {
+            let mut text = isa::Text::new();
+            let _ = text.write_fmt(word);
+            isa::Decoded { len, text, target: None }
+        };
+        if at >= self.data {
+            let len = (code.len() - at).min(8);
+            let mut bytes = [0; 8];
+            bytes[..len].copy_from_slice(&code[at..at + len]);
+            return data(len, format_args!(".quad {:#018x}", u64::from_le_bytes(bytes)));
+        }
+        // The A64 common stub embeds the trace id and exit count immediately before
+        // stub 0. Small ids are valid UDF instructions; bytes alone cannot identify data.
+        #[cfg(target_arch = "aarch64")]
+        if self.stubs.is_some_and(|stubs| matches!(stubs.offset.checked_sub(at), Some(4 | 8)))
+            && let Some(word) = code[at..].first_chunk::<4>()
+        {
+            return data(4, format_args!(".word {:#010x}", u32::from_le_bytes(*word)));
+        }
+        isa::decode(
+            &code[at..code.len().min(self.data)],
+            origin.wrapping_add(at as u64),
+        )
+    }
+
     /// Lists `code` (executing at `origin`) titled `title`, line by line: `line` gets each
     /// line's text (no newline) and the address of the code it lists (`None` for the title and
     /// the notes).
@@ -367,34 +409,16 @@ impl Marking<'_> {
                 let _ = write!(text, "{}{}", prefix(note.kind), note.text);
                 line(None, &text);
             }
-            if at >= self.data {
-                for word in code[at..].chunks(8) {
-                    let mut bytes = [0; 8];
-                    bytes[..word.len()].copy_from_slice(word);
-                    let value = u64::from_le_bytes(bytes);
-                    text.clear();
-                    let _ = write!(text, "  {at:08x}  .quad {value:#018x}");
-                    line(Some(origin.wrapping_add(at as u64)), &text);
-                    at += 8;
-                }
-                break;
+            let in_data = at >= self.data;
+            if in_data {
+                // Notes appear before the data pool, not between its words.
+                notes = [].iter().peekable();
             }
             let address = origin.wrapping_add(at as u64);
+            let insn = self.decode_at(code, origin, at);
             text.clear();
-            // The A64 common stub embeds the trace id and exit count immediately before
-            // stub 0. Small ids are valid UDF instructions; bytes alone cannot identify data.
-            #[cfg(target_arch = "aarch64")]
-            if self.stubs.is_some_and(|stubs| matches!(stubs.offset.checked_sub(at), Some(4 | 8)))
-                && let Some(word) = code[at..].first_chunk::<4>()
-            {
-                let _ = write!(text, "  {at:08x}  .word {:#010x}", u32::from_le_bytes(*word));
-                line(Some(address), &text);
-                at += 4;
-                continue;
-            }
-            let insn = isa::decode(&code[at..code.len().min(self.data)], address);
             let _ = write!(text, "  {at:08x}  {}", insn.text);
-            if insn.target.is_some() || self.stub_at(at).is_some() {
+            if !in_data && (insn.target.is_some() || self.stub_at(at).is_some()) {
                 let pad = 50_usize.saturating_sub(text.len()).max(1);
                 let _ = write!(text, "{:pad$}; ", "");
                 if let Some(target) = insn.target {
@@ -410,16 +434,22 @@ impl Marking<'_> {
 
     /// The name of a branch target: a runtime stub, the loop, an exit stub, another offset of
     /// the code, or an address outside it.
-    fn write_target(&self, out: &mut String, target: u64, origin: u64, len: usize) {
+    pub(crate) fn write_target(
+        &self,
+        out: &mut impl core::fmt::Write,
+        target: u64,
+        origin: u64,
+        len: usize,
+    ) {
         if let Some(&(_, name)) = self.symbols.iter().find(|&&(addr, _)| addr == target) {
-            out.push_str(name);
+            let _ = out.write_str(name);
         } else if let Some(offset) = target
             .checked_sub(origin)
             .and_then(|offset| usize::try_from(offset).ok())
             .filter(|&offset| offset < len)
         {
             if self.loop_start == Some(offset) {
-                out.push_str("-> loop");
+                let _ = out.write_str("-> loop");
             } else if let Some(exit) = self.stub_at(offset) {
                 let _ = write!(out, "exit {exit}");
             } else {

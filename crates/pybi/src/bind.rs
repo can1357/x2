@@ -432,14 +432,16 @@ impl Params {
         }
     }
 
-    /// A `GetterFn` reading a property through `<ty>::name(&self)`.
+    /// A `GetterFn` reading a property through `<ty>::name(&self)`, with an empty rest slice
+    /// when the body takes one.
     pub fn getter(&self, lang: Language, ty: &Type, name: &Ident) -> TokenStream {
         let marker = lang.marker();
         let runtime = self.runtime.then(|| quote!(, rt));
+        let rest = self.variadic().then(|| quote!(, &[]));
         quote! {
             |rt, this| {
                 let payload = ::vm::binding::class_ref::<#ty>(rt, &this)?;
-                let result = <#ty>::#name(payload #runtime);
+                let result = <#ty>::#name(payload #runtime #rest);
                 ::vm::binding::IntoReturn::<#marker>::into_return(result, rt)
             }
         }

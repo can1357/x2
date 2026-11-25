@@ -188,6 +188,9 @@ fn start_child(child: &mut VmThread, startup: Option<&Invocation>) -> Result<(),
         };
         crate::install_with_options(child, &options)?;
         registry::run_new_interpreter_hook(child);
+        if child.native_initializer("_jit").is_some() {
+            crate::sys::refresh_builtin_module_names(child)?;
+        }
         program::start_subinterpreter(child)
     })();
     started.map_err(|_| {

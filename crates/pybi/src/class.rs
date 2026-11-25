@@ -135,8 +135,8 @@ impl Member {
                     "a constructor takes no `self` and returns `Self` or `PyResult<Self>`",
                 );
             }
-            Some(Role::Getter) if !params.receiver || params.count() != 0 || params.variadic() => {
-                return fail("a getter takes `&self` and no arguments");
+            Some(Role::Getter) if !params.receiver || params.count() != 0 => {
+                return fail("a getter takes `&self` and no fixed positional arguments");
             }
             Some(Role::Setter) if !params.receiver || params.count() != 1 || params.variadic() => {
                 return fail("a setter takes `&self` and the new value");

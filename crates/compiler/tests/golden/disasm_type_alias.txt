@@ -5,10 +5,13 @@ code <module> name=<module> file=type_alias.py line=1
     K0 = intrinsic TypeAlias
     K1 = 'A'
     K2 = 1
-    K3 = (1,)
-    K4 = <code A>
+    K3 = (1,) [refs K2]
+    K4 = <code A> [child 0]
     K5 = spec{DEFAULTS, base r8, cells 0}
   sites: attr ; global ; call C0; item 0; iter 
+  names: '.locals', 'A'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:1:0:18
   code:
       0     -  ENTER
       1     1  LOAD_CONST r3, K0
@@ -26,6 +29,8 @@ code A name=A file=type_alias.py line=1
   consts:
     K0 = 2
   sites: attr ; global list, int; call ; item 1; iter 
+  names: '.format', 'list', 'int'
+  positions: 0:1:1:0:0, 1:1:1:9:18, 5:1:1:9:13, 6:1:1:14:17, 7:1:1:9:18
   code:
       0     1  ENTER
       1     1  BR_CMP_VK r0, K0, GT|IfFalse, -> 5

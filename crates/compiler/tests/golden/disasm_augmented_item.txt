@@ -2,9 +2,12 @@ code <module> name=<module> file=augmented_item.py line=1
   flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
   slots: r0 .locals
   consts:
-    K0 = <code f>
+    K0 = <code f> [child 0]
     K1 = spec{base r1, cells 0}
   sites: attr ; global ; call ; item 0; iter 
+  names: '.locals', 'f'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:1:0:22
   code:
       0     -  ENTER
       1     1  MAKE_FUNCTION r1, K0, K1
@@ -17,6 +20,8 @@ code f name=f file=augmented_item.py line=1
   consts:
     K0 = 1
   sites: attr ; global ; call ; item 2; iter 
+  names: 'a', 'i'
+  positions: 0:1:1:0:0, 1:1:1:13:17, 3:1:1:13:22, 4:1:1:13:17
   code:
       0     1  ENTER
       1     1  GET_ITEM r2, r0, r1 +I0

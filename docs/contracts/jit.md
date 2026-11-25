@@ -1194,6 +1194,155 @@ builtin identity before typed lowering. A marked call ends the trace before the
 call so the interpreter can check scheduler ownership and the live request
 guards. Unmarked calls can still use the typed native entry.
 
+### 10.9 Script-side introspection (ADR 0204)
+
+Python `_jit` and JavaScript `x2:jit` (over `internal:jit`) expose the same natives.
+Names and record keys below use Python spelling; JavaScript uses camelCase except for
+string values, which do not change. Python dicts, lists and tuples, `bytes` and `str` map
+to JavaScript plain objects, arrays, `Uint8Array` and strings. `None` maps to `null`.
+Arguments are positional; omission, `None`, `null` and `undefined` select defaults for
+optional positions. A code argument can be a code object, a Python or JavaScript function,
+or a bound method. PCs are bytecode word offsets, not byte offsets.
+
+The modules exist even without an engine. `enabled()` and `tiers()` still answer; every
+other JIT call raises `RuntimeError("no JIT engine")`. Engine borrow conflicts raise
+`RuntimeError("engine busy")`. In JavaScript, runtime and lookup faults are `Error`,
+value faults are `RangeError`, and type faults are `TypeError` (Python `LookupError`,
+`ValueError` and `TypeError` for the latter three fault kinds). Existing guest exceptions
+propagate unchanged.
+
+#### Reading
+
+| Function | Result |
+|---|---|
+| `enabled()` | Whether a JIT engine is installed. |
+| `tiers()` | `{jit, baseline}`: which compiled tiers are enabled. |
+| `stats()` | `loop_trips`, `entry_trips`, `starts`, `aborts`, `blacklisted`, `installed`, `entries`, `declined`, `exits`, `step_exits`, `hot_exits`, `retired`, `side_starts`, `flushes`, `invalidated`, `links_moved`, `links_cut` (the engine's counters), plus `mcode_used`, `mcode_limit` (bytes) and `traces` (the current generation's trace count). |
+| `options()` | The options record below. |
+| `traces()`, `trace(id)`, `traces_of(fn)`, `trace_at(fn, pc)` | Enumerate traces, look up a trace by id, list traces of a code object, or look up its trace at a word offset. Results use `Trace` handles and include traces of retained retired generations. |
+| `baseline(fn)` | `None` without a record; otherwise `address`, `bytes` (machine code), `map` (machine-code offset per word, zero for none), `hot`, `pool`, `generic` (words run as generic steps with their opcodes), `misses`, `recompiles`, `reentry`. |
+| `tier(fn)` | The tier for the next call: `"interp"`, `"baseline"` or `"trace"` (entry anchored). |
+| `tier_here()` | The caller's tier now: `"trace N"` if a native trace activation has the caller as its root or an inlined frame, `"baseline"` if the baseline tier has a running activation and the caller's code has a record, otherwise `"interp"`. |
+| `disasm(data, address=0)` | Host-ISA decoding of the bytes: `(offset, length, text, target)` per instruction. |
+| `events()` | Drain queued events in order (see below). |
+
+`Trace` is sealed and holds an id and generation, not a trace reference. Operations
+resolve the handle against the live or retired generation; a handle from a freed
+generation raises `LookupError`. Properties: `id`, `kind` (`loop`, `entry`, `stitch`,
+`side`), `code`, `anchor` (PC), `parent` (`(trace, exit)` or `None`), `title` (the
+`--jit-dump` title), `retired`.
+
+| Method | Result |
+|---|---|
+| `info()` | `entries` (slow entries), `fast_entries`, `runs`, `timed`, `bytes`, `address`, `entry`, `link` (`loop`, `stop`, `return`, `call`, `stitch`, `root`), `floor`, `max_top`, `max_frames`, `root` (tree root id), `self_link`, `recursive`, `int_slots`, `carried_slots`. |
+| `exits()` | One record per exit: `exit`, `pc`, `kind`, `count`, `side` (linked side trace id, zero for none), `aborts`, `depth` (inlined frames), `sunk`, `stores`, `fast` (promoted). |
+| `ir(plain=False)` | Retained pre-assembly IR text; `plain` selects the form before loop optimisation. Raises if unavailable. |
+| `mcode()` | A copy of the machine code: body, stubs and data. |
+| `layout()` | `start`, `entry`, `loop`, `stubs`, `data` offsets and `stride` (exit-stub stride). |
+| `listing()` | Retained `(offset, kind, text)` notes. Kinds: `region`, `source`, `bytecode`, `ir`. Raises if unavailable. |
+| `disasm()` | `(offset, length, text, target)` per instruction, with branch targets named as in the dump (`exit 12`, `-> loop`). |
+| `render()` | Trace text in `--jit-dump=asm` format; requires the retained listing. |
+| `flush()` | Permanently retire this trace, cutting its links as for a dead-end root. |
+| `reinstall(text)` | Replace a root trace with edited IR (see below). |
+
+#### Control and options
+
+| Function | Effect |
+|---|---|
+| `on(fn)`, `off(fn)` | Clear or set `JitPolicy::NO_TRACE`; `off` also retires the traces anchored in the code. |
+| `no_inline(fn, flag=True)` | Set or clear `JitPolicy::NO_INLINE`. |
+| `trip(fn)`, `trip_loop(fn, pc)` | Trip the next `ENTER` or the next back edge to loop header `pc`. |
+| `flush(fn=None)` | With a code argument, permanently retire its anchored traces; with a function, also invalidate traces that registered the function as a dependency (ADR 0085). Without an argument, flush every trace and unpatch every anchor. |
+| `compile_baseline(fn)`, `drop_baseline(fn)` | Prepare the code and compile as for an interpreted caller, bypassing the cost verdict; or drop the baseline record and slot. |
+| `opt(*switches)` | Apply the switches below atomically and return the `options()` record. |
+| `dump(kinds)` | Set the print bits as `--jit-dump` would; `""` disables printing. |
+| `retain(kinds)` | Set retention for subsequent installations without printing: `ir` keeps pre-assembly and plain IR; `asm` keeps the annotated listing. `""` clears retention. |
+| `attach(callback, kinds=...)`, `detach(callback)` | Register a callback for comma-separated event kinds (defaults below), or remove the callback. |
+| `capture(fn, pc=None, install=False)`, `captured()`, `install_ir(trace, text)` | Capture a recording or replace a trace (see below). |
+
+The options record contains `hotloop`, `hotexit`, `maxmcode` (MiB), `stress`, `seed`,
+`dump`, `retain`, the pass flags, and every knob. `dump` and `retain` are comma-joined
+kind strings ordered `ir,asm,bc,trace` (`""` for none). Unset numeric knobs are `None`.
+
+- `+pass` enables and `-pass` disables `fold`, `cse`, `abc`, `fwd` or `dse`.
+- `knob` sets and `-knob` clears `noside`, `noentry`, `nofast`, `noframeside`, `nosunkside`,
+  `nonest`, `noinline`, `nosink`, `nopair`, `noelide`, `nostitch`, `nodirect`, `noreclink`
+  or `nodeps`. `-sink` sets `nosink`; `+sink` clears it.
+- `name=N` sets `hotloop`, `hotexit`, `tracemax`, `sidemax`, `skiptrace`, `fastmax`,
+  `callgmax`, `short_nanos`, `ir_picos` or `maxmcode` (1–128 MiB). The `stress_seed` knob and the
+  `stress` and `seed` options are reported but not set by `opt`.
+
+A bad switch raises `ValueError` and changes nothing. New recordings take the new switches;
+the new `hotloop` is used when counters rearm. Installed traces stay installed: flush to
+re-record. A later retention request cannot recover IR or listing data omitted when a trace
+was installed. Flush, `off`, reinstall, capture and baseline compile/drop abort any active
+recording with reason `introspection` before changing engine state.
+
+#### Events
+
+The first `events()` call or attached hook enables capture. While enabled, each line through
+`Engine::dump_trace` queues a record even if not printed. Every ordinary record contains
+`kind` (the event kind) and `text` (without `[jit] `), with additional fields as below.
+The `trace_kind` field describes the recording or trace, not the event kind.
+
+| Kind | Additional fields |
+|---|---|
+| `start` | `code`, `pc`, `trace_kind` (`loop`, `entry`, `side`), `parent` (`(trace, exit)` or `None`) |
+| `abort` | `code`, `pc`, `reason`, `penalty`, `blacklisted` |
+| `install` | `trace`, `trace_kind`, `code`, `pc`, `exits`, `bytes`, `link` |
+| `exit` | `trace`, `exit`, `count` (hot exit), `side_started` |
+| `retire` | `trace`, `reason`, `permanent` |
+| `flush` | `reason`, `traces` |
+| `baseline` | `code`, `words`, `bytes`, `cost`, `saving`, `generic` (`(pc, opcode-name)` pairs) |
+| `note` | None; lines that do not fall into the seven structured kinds. |
+
+The queue holds 4096 events; overflow discards the oldest and is reported once as
+`{kind: "dropped", count: N}` before the remaining records. The default hook kinds are
+`"start,abort,install,exit,retire,flush,baseline"`; explicitly supplied kinds can also include
+`note` and `dropped`. `events()` drains all kinds.
+`POLL_INTROSPECT` is outside `TRACE_POLL_BITS`: delivery alone does not force a trace exit.
+`VmThread::service_poll` delivers records one at a time on the producing thread at its next
+poll or slow exit, deferred while recording, like finalizers. A callback exception propagates
+from that poll as a signal handler's exception does.
+
+#### Capturing and replacing IR
+
+`capture(fn, pc=None, install=False)` arms the entry or specified loop header and trips its
+counter. The next recording at that anchor stores its finished IR and metadata in the
+capture slot. With `install=False` it does not install: the engine neither counts nor
+penalises the synthetic `captured` abort. With `install=True` it also installs normally.
+`captured()` returns and clears `{ir, plain, link, loop_error, max_top, max_frames}`, or
+`{abort: reason}` if recording failed, or `None` if no result is ready.
+
+`Trace.reinstall(text)` and `install_ir(trace, text)` parse edited IR for a root trace.
+Parse errors include a line number. The checks reject new `KOBJ`/`KPTR`/`KVAL` payloads
+outside the original roots and embedded pointers, invalid operand references, snapshots
+outside the frame extent and a last snapshot incompatible with the link. Invalid input
+raises `ValueError` before replacement. Installation reuses the original anchor, roots,
+extent and link, retires the live trace and returns the new `Trace`; the replacement
+adopts prior links as in §10.5. An assembly failure raises `RuntimeError` with its reason,
+leaves the old trace retired and lets the anchor record again on a trip. Side-trace
+reinstall is not supported.
+
+#### Invariants
+
+- **Determinism.** JIT decisions do not read retained reports, the event queue, capture
+  results or counter samples. Explicit control operations and option changes take effect
+  as such. `--jit-dump=trace` remains deterministic for the same script (§10.5).
+- **No engine callback.** Guest callbacks run at `service_poll`, between instructions,
+  not inside a trip, recording, installation or flush.
+- **Handles are ids.** No `Rc<Trace>` crosses into a guest object; the payload has no GC edge.
+- **No panic on borrow conflicts.** Use `try_borrow`/`try_borrow_mut` for engine `RefCell`s;
+  return `engine busy` on conflict.
+- **GC.** Build reports through `rt` in G1–G4 order ([objects-api.md](objects-api.md) §6),
+  with engine state unborrowed. Copy machine-code bytes out before guest allocation;
+  never hold an engine borrow across allocation, a guest call or another engine method.
+- **Threads.** The engine belongs to the interpreter. The GIL serialises module calls;
+  events are delivered on the producing thread. Linux performance counters are per thread.
+- **Experiments, not validated transformations.** Edited IR and bytecode can miscompile or
+  crash even if they pass the checks. The crash report identifies the code (ADR 0203).
+  Bytecode and counters are specified in [builtins.md](builtins.md#_x2-x2-native-introspection-adrs-0031-and-0204).
+
 ## 11. The trace recorder (`jit::record`, ADR 0061)
 
 `record::TraceRecorder` is the engine's `TraceCompiler` and the recording dispatch state's

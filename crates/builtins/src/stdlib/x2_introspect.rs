@@ -9,6 +9,8 @@
 //! `run_js_main` runs a JS main as `x2 FILE` does, for tools (the micro benchmark worker)
 //! that time compilation and execution separately.
 
+mod assemble;
+mod counters;
 pub(crate) mod dis_view;
 mod sigs;
 
@@ -85,11 +87,23 @@ fn spec_constants(canon: &[Ins]) -> Vec<usize> {
 
 /// Appends the `--dump=bc` listing of `code` and its nested code objects, depth-first.
 fn write_code(rt: &mut Rt, out: &mut String, code: Gc<Code>, adaptive: bool) -> PyResult<()> {
+    // SAFETY: this is a VM native, and `rt` is not used while `vm` borrows it.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    vm::code::prepare_tree(vm, code)?;
+    if let Some(unit) = vm::code::to_unit(vm, code) {
+        write_header(out, code, &unit, adaptive).expect("writing to a String cannot fail");
+        return Ok(());
+    }
+    write_repr_code(rt, out, code, adaptive)
+}
+
+/// A code object rebuilt with arbitrary `co_consts` need not have an assembly representation.
+fn write_repr_code(rt: &mut Rt, out: &mut String, code: Gc<Code>, adaptive: bool) -> PyResult<()> {
     write_code_alone(rt, out, code, adaptive)?;
     for &value in code.consts() {
         if let Some(child) = Gc::<Code>::downcast(value) {
             out.push('\n');
-            write_code(rt, out, child, adaptive)?;
+            write_repr_code(rt, out, child, adaptive)?;
         }
     }
     Ok(())
@@ -111,11 +125,30 @@ fn write_code_alone(rt: &mut Rt, out: &mut String, code: Gc<Code>, adaptive: boo
         });
     }
     let listing = CodeListing::new(code, adaptive);
-    write_header(out, &listing, &consts).expect("writing to a String cannot fail");
+    write_repr_header(out, &listing, &consts).expect("writing to a String cannot fail");
     Ok(())
 }
 
-fn write_header(out: &mut String, listing: &CodeListing, consts: &[String]) -> fmt::Result {
+fn write_header(
+    out: &mut String,
+    code: Gc<Code>,
+    unit: &compiler::CodeUnit,
+    adaptive: bool,
+) -> fmt::Result {
+    if adaptive {
+        compiler::disasm::write_block(out, unit, &CodeListing::new(code, true))?;
+    } else {
+        compiler::disasm::write_block(out, unit, unit)?;
+    }
+    let children = code.consts().iter().copied().filter_map(Gc::<Code>::downcast);
+    for (child, unit) in children.zip(&unit.children) {
+        out.push('\n');
+        write_header(out, child, unit, adaptive)?;
+    }
+    Ok(())
+}
+
+fn write_repr_header(out: &mut String, listing: &CodeListing, consts: &[String]) -> fmt::Result {
     let code = &*listing.code();
     writeln!(
         out,
@@ -159,7 +192,7 @@ fn write_header(out: &mut String, listing: &CodeListing, consts: &[String]) -> f
     if !consts.is_empty() {
         out.push_str("  consts:\n");
         for (i, constant) in consts.iter().enumerate() {
-            writeln!(out, "    K{i} = {}", Text(constant))?;
+            writeln!(out, "    K{i} = {constant}")?;
         }
     }
     out.push_str("  sites: attr ");
@@ -862,8 +895,25 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
         "x2-native introspection: register bytecode, code tables, live sets and counters.",
     )?;
     crate::module::add(vm, module, "__doc__", doc)?;
-    for definition in METHODS.iter().chain(sigs::METHODS) {
+    for definition in METHODS
+        .iter()
+        .chain(sigs::METHODS)
+        .chain(assemble::PY)
+        .chain(counters::PY)
+    {
         crate::module::native(&mut vm.rt, module, definition)?;
     }
     Ok(module)
+}
+
+/// Creates the `internal:x2` JavaScript namespace.
+pub fn js_module(vm: &mut VmThread) -> PyResult<Value> {
+    rooted(&mut vm.rt, 1, |rt, roots| {
+        let namespace = dict::new(rt)?;
+        roots.set(0, namespace);
+        let target = Gc::<dict::Dict>::exact(namespace).expect("a dict");
+        vm::js_runtime::add_natives(rt, target, assemble::JS)?;
+        vm::js_runtime::add_natives(rt, target, counters::JS)?;
+        Ok(namespace)
+    })
 }

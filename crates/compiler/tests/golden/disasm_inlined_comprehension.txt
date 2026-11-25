@@ -2,9 +2,12 @@ code <module> name=<module> file=inlined_comprehension.py line=1
   flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
   slots: r0 .locals
   consts:
-    K0 = <code f>
+    K0 = <code f> [child 0]
     K1 = spec{base r1, cells 0}
   sites: attr ; global ; call ; item 0; iter 
+  names: '.locals', 'f'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:1:0:40
   code:
       0     -  ENTER
       1     1  MAKE_FUNCTION r1, K0, K1
@@ -17,6 +20,8 @@ code f name=f file=inlined_comprehension.py line=1
   consts:
     K0 = 2
   sites: attr ; global ; call ; item 0; iter T0 for
+  names: 'a', 'x'
+  positions: 0:1:1:0:0, 1:1:1:17:40, 2:1:1:33:34, 4:1:1:17:40, 6:0:0:0:0, 7:1:1:38:39, 8:1:1:18:23, 10:1:1:33:34, 12:1:1:17:40, 13:1:1:10:40, 14:1:1:17:40
   code:
       0     1  ENTER
       1     1  BUILD_LIST r2, r2, #0

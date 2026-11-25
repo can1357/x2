@@ -47,8 +47,8 @@ impl Member {
             Some(Role::Constructor) if !params.this => {
                 return fail("an open class's constructor initializes `this: This`");
             }
-            Some(Role::Getter) if params.count() != 0 || params.variadic() => {
-                return fail("a getter takes no arguments");
+            Some(Role::Getter) if params.count() != 0 => {
+                return fail("a getter takes no fixed positional arguments");
             }
             Some(Role::Setter) if params.count() != 1 || params.variadic() => {
                 return fail("a setter takes the new value");

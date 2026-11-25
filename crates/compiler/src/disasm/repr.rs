@@ -33,7 +33,11 @@ impl fmt::Display for ConstantRepr<'_> {
                 }
                 if matches!(self.constant, Constant::BigInt(_)) { f.write_char('n') } else { Ok(()) }
             }
+            Constant::Float(bits) if noncanonical_nan(*bits) => write!(f, "float_bits({bits:#x})"),
             Constant::Float(bits) => f.write_str(&float_repr(f64::from_bits(*bits))),
+            Constant::Complex { real, imag } if noncanonical_nan(*real) || noncanonical_nan(*imag) => {
+                write!(f, "complex_bits({real:#x}, {imag:#x})")
+            }
             Constant::Complex { real, imag } => {
                 write_complex(f, f64::from_bits(*real), f64::from_bits(*imag))
             }
@@ -79,6 +83,7 @@ impl fmt::Display for FunctionSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("spec{")?;
         let mut first = true;
+        let mut remaining = self.inputs.bits();
         for (flag, name) in [
             (FunctionInputs::DEFAULTS, "DEFAULTS"),
             (FunctionInputs::KWDEFAULTS, "KWDEFAULTS"),
@@ -90,8 +95,16 @@ impl fmt::Display for FunctionSpec {
                     f.write_char('|')?;
                 }
                 f.write_str(name)?;
+                remaining &= !flag.bits();
                 first = false;
             }
+        }
+        if remaining != 0 {
+            if !first {
+                f.write_char('|')?;
+            }
+            write!(f, "{remaining:#x}")?;
+            first = false;
         }
         if !first {
             f.write_str(", ")?;
@@ -137,13 +150,22 @@ impl ConstantRepr<'_> {
     }
 }
 
-/// Unquoted metadata escaped to keep the dump ASCII and line-oriented.
+/// Unquoted metadata escaped to keep the dump ASCII and distinguish text from listing delimiters.
 pub struct Text<'a>(pub &'a str);
 
 impl fmt::Display for Text<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for point in self.0.chars().map(u32::from) {
-            write_point(f, point, None)?;
+        let leading = self.0.len() - self.0.trim_start_matches(' ').len();
+        let trailing = self.0.trim_end_matches(' ').len();
+        for (offset, ch) in self.0.char_indices() {
+            let point = u32::from(ch);
+            if matches!(ch, '"' | '\'' | '(' | ')' | '+' | ',' | ';' | '=' | '@' | '[' | ']' | '{' | '|' | '}')
+                || (ch == ' ' && (offset < leading || offset >= trailing))
+            {
+                write!(f, "\\x{point:02x}")?;
+            } else {
+                write_point(f, point, None)?;
+            }
         }
         Ok(())
     }
@@ -195,6 +217,10 @@ fn write_point(f: &mut fmt::Formatter<'_>, point: u32, quote: Option<char>) -> f
         256..=65535 => write!(f, "\\u{point:04x}"),
         _ => write!(f, "\\U{point:08x}"),
     }
+}
+
+fn noncanonical_nan(bits: u64) -> bool {
+    f64::from_bits(bits).is_nan() && bits != f64::NAN.to_bits()
 }
 
 fn float_repr(value: f64) -> String {
@@ -307,7 +333,7 @@ fn write_complex(f: &mut fmt::Formatter<'_>, real: f64, imag: f64) -> fmt::Resul
 mod tests {
     use frontend::ast::{PyStr, PyString};
 
-    use super::{ConstantRepr, float_repr};
+    use super::{ConstantRepr, float_repr, noncanonical_nan};
     use crate::code::{
         ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant, FunctionInputs, FunctionSpec, Int,
         Intrinsic, NameIdx, Sites,
@@ -398,12 +424,14 @@ mod tests {
             (2.675, "2.675"),
         ] {
             assert_eq!(float_repr(value), expected);
-            assert_eq!(repr(&Constant::float(value)), expected);
+            if !noncanonical_nan(value.to_bits()) {
+                assert_eq!(repr(&Constant::float(value)), expected);
+            }
         }
     }
 
     #[test]
-    fn complex_reprs_preserve_signed_zero_and_ignore_nan_sign() {
+    fn complex_reprs_preserve_signed_zero_and_nan_bits() {
         for (real, imag, expected) in [
             (0.0, 0.0, "0j"),
             (0.0, -0.0, "-0j"),
@@ -413,8 +441,9 @@ mod tests {
             (1.0, -2.0, "(1-2j)"),
             (1e16, 1e-5, "(1e+16+1e-05j)"),
             (f64::INFINITY, f64::NEG_INFINITY, "(inf-infj)"),
-            (f64::NAN, -f64::NAN, "(nan+nanj)"),
-            (0.0, -f64::NAN, "nanj"),
+            (f64::NAN, f64::NAN, "(nan+nanj)"),
+            (0.0, f64::NAN, "nanj"),
+            (0.0, -f64::NAN, "complex_bits(0x0, 0xfff8000000000000)"),
         ] {
             assert_eq!(repr(&Constant::complex(real, imag)), expected);
         }

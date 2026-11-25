@@ -78,11 +78,37 @@
 //!
 //! # Results
 //!
-//! The types above are also results ([`IntoReturn`]). `()` is Python's `None` or
-//! JavaScript's `undefined`, and [`PyResult<T>`](PyResult) raises `Err`. In an impl block,
-//! `&Self` returns the receiver (`emitter.on(..).on(..)`), and `Self` a new instance: of the
-//! receiver's class from a method, of the class the call names from a function without a
-//! receiver.
+//! Native results convert through [`IntoReturn`]:
+//!
+//! | Result | Python | JavaScript |
+//! | --- | --- | --- |
+//! | [`Value`], [`This`] | unchanged | unchanged |
+//! | `bool`, `f64` | `bool`, `float` | boolean, number |
+//! | `i32`, `u32`, `i64`, `u64`, `usize` | `int` | number (rounded outside its exact range) |
+//! | `Gc<Str>`, `&str`, `String` | `str` | string |
+//! | `()` | `None` | `undefined` |
+//! | `Option<T>` | converted `T` or `None` | converted `T` or `null` |
+//! | `Vec<T>`, [`Array`] | `list` | `Array` |
+//! | tuples of 2–4 results | `tuple` | `Array` |
+//! | [`Object`] | `dict` | plain object |
+//! | `Box<[u8]>`, [`Bytes`] | `bytes` | `Uint8Array` |
+//!
+//! Implement `IntoReturn<L>` for a Rust report to build it with `Object::<L>::new` and
+//! `set`; pass snake_case keys and JavaScript gets camelCase. `Array::<L>::push` appends
+//! converted values, and `Bytes::<L>::new` copies a byte slice. Keep builders in native
+//! locals, not in untraced heap storage. `.value()` exposes the guest value held by
+//! a builder. If a Rust `Vec` already contains guest values, keep them rooted separately.
+//!
+//! [`PyResult<T>`](PyResult) propagates an already pending exception. `Result<T, Fault>` can also
+//! report new errors without knowing the language: [`Fault::runtime`] and [`Fault::lookup`]
+//! raise `RuntimeError` or `LookupError` in Python and `Error` in JavaScript;
+//! [`Fault::value`] raises `ValueError` or `RangeError`, and [`Fault::type_error`] raises
+//! `TypeError` in both. `?` propagates an existing guest exception unchanged.
+//!
+//! In an impl block, `&Self` returns the receiver (`emitter.on(..).on(..)`), and `Self` a
+//! new instance: of the receiver's class from a method, of the class the call names from
+//! a function without a receiver. A property read supplies no positional arguments, so
+//! a getter's trailing `&[Value]`, if present, receives an empty slice.
 //!
 //! # Classes
 //!
@@ -115,6 +141,7 @@
 mod class;
 mod open;
 mod payload;
+mod returns;
 
 pub use abi::Value;
 pub use class::{
@@ -130,11 +157,12 @@ pub use objects::{
 };
 pub use payload::{PayloadField, Slot};
 pub use pybi::native;
+pub use returns::{Array, Bytes, Fault, Language, Object};
 
 use crate::js_runtime::{
     js_to_int32, js_to_number, js_to_string, js_to_uint32, js_truthy, type_error,
 };
-use objects::{Exc, Raised, number};
+use objects::{Exc, number};
 
 /// The receiver of a method: any object for an open class (ADR 0200), the instance holding
 /// `&self` for a sealed one, which a [`Slot`] store names. Returning it gives the receiver
@@ -187,31 +215,6 @@ pub struct Python;
 
 /// Selects JavaScript's native argument and result conventions.
 pub struct JavaScript;
-
-/// A guest language: [`Python`] or [`JavaScript`], the `L` of the conversion traits.
-pub trait Language: sealed::Sealed {
-    /// Raises the language's own `TypeError` class.
-    #[doc(hidden)]
-    fn type_error(rt: &mut Rt, message: core::fmt::Arguments<'_>) -> Raised;
-}
-
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for super::Python {}
-    impl Sealed for super::JavaScript {}
-}
-
-impl Language for Python {
-    fn type_error(rt: &mut Rt, message: core::fmt::Arguments<'_>) -> Raised {
-        rt.raise(Exc::TypeError, message)
-    }
-}
-
-impl Language for JavaScript {
-    fn type_error(rt: &mut Rt, message: core::fmt::Arguments<'_>) -> Raised {
-        type_error(rt, message)
-    }
-}
 
 /// Converts one guest argument to a Rust value under language `L`'s rules.
 pub trait FromArg<L>: Sized {

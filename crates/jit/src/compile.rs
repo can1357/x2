@@ -60,9 +60,12 @@ const fn abort_of(error: AsmError) -> Abort {
 
 impl record::Backend for Compiler {
     fn install(&self, engine: &Engine, trace: Finished) -> Result<u32, Abort> {
+        if engine.capture.finish(&trace) {
+            return Err(crate::introspect::inline_ir::CAPTURED);
+        }
         let Finished {
-            ir,
-            plain,
+            mut ir,
+            mut plain,
             start,
             roots,
             max_top,
@@ -71,21 +74,32 @@ impl record::Backend for Compiler {
             ..
         } = trace;
         let extent = (max_top, max_frames);
-        let installed = match Self::install_ir(engine, &ir, &roots, start, extent, (link, false)) {
+        let mut used_plain = false;
+        let installed = match Self::install_ir(engine, &ir, &roots, start, extent, (link, false), false) {
             // The loop carries more values than the assembler shuffles (LuaJIT `NYIPHI`;
             // `opt::loop_` caps what forwarded loads carry, not what arithmetic does): the
             // recorded iteration is installed without `LOOP`, its tail entering it again
             // through the frame (`Engine::link_own_tail`). Giving the loop up would leave it
             // to the interpreter and to whatever traces its calls grow.
             Err(abort) if link == Link::Loop && abort == abort_of(AsmError::PhiTooComplex) => {
+                used_plain = true;
                 let ended = (Link::Stop, true);
-                Self::install_ir(engine, &plain, &roots, start, extent, ended)
+                Self::install_ir(engine, &plain, &roots, start, extent, ended, false)
             }
             installed => installed,
         };
-        if installed.is_err() && engine.options().dump & vm::state::JIT_DUMP_IR != 0 {
+        if installed.is_err() && engine.options().dump() & vm::state::JIT_DUMP_IR != 0 {
             let text = crate::ir::dump::dump(&ir);
             crate::listing::write_stdout(&format!("[jit] uninstalled ir\n{text}"));
+        }
+        if let Ok(id) = installed
+            && engine.options().retain() & vm::state::JIT_DUMP_IR != 0
+            && let Some(trace) = engine.trace(id)
+        {
+            ir.id = id;
+            plain.id = id;
+            let _ = trace.ir.set(if used_plain { plain.clone() } else { ir });
+            let _ = trace.plain.set(plain);
         }
         installed
     }
@@ -95,13 +109,14 @@ impl Compiler {
     /// Assembles the trace `ir` recorded from `start` (its `roots` and frame `extent`, ending
     /// with `link`) and installs it: its trace id. With `own_tail`, the tail of a root trace
     /// that ends at its own anchor gets a fast exit block (for [`Engine::link_own_tail`]).
-    fn install_ir(
+    pub(crate) fn install_ir(
         engine: &Engine,
         ir: &IrBuf,
         roots: &[Value],
         start: TraceStart,
         (max_top, max_frames): (u32, u32),
         (link, own_tail): (Link, bool),
+        replacement: bool,
     ) -> Result<u32, Abort> {
         // Opt-in until the rule has no false positives (jit-ir.md §6.2).
         if cfg!(debug_assertions)
@@ -110,6 +125,9 @@ impl Compiler {
                 collector_keeps(start.code, pc, slot)
             })
         {
+            if replacement {
+                return Err(Abort("trace IR reloads a slot the collector clears"));
+            }
             // A trace that reloads a frame slot a collection may have set to `None` reads a
             // stale value only when that collection happens: debug builds fail at once.
             panic!(
@@ -399,7 +417,7 @@ impl Compiler {
                 kind: start.kind,
             };
             let anchor = Some((start.anchor, start.kind, own_tail));
-            engine.install_trace(spec, &mut |reservation, trace_id| {
+            let mut emit = |reservation: &mut Reservation<'_>, trace_id: u32| {
                 let (placed, looped, listed, laid) = assemble(
                     engine,
                     ir,
@@ -419,16 +437,25 @@ impl Compiler {
                 listing = listed;
                 layout = laid;
                 Ok(placed)
-            })?
+            };
+            if replacement {
+                engine.install_replacement_trace(spec, &mut emit)?
+            } else {
+                engine.install_trace(spec, &mut emit)?
+            }
         };
-        if engine.options().dump & vm::state::JIT_DUMP_IR != 0 {
+        if engine.options().dump() & vm::state::JIT_DUMP_IR != 0 {
             let text = crate::ir::dump::dump_with_id(ir, id);
             crate::listing::write_stdout(&format!("[jit] ir\n{text}"));
         }
         if let Some(listing) = listing {
             engine.publish_listing(id, listing);
         }
+        engine.events.installed_link(id, link, link == Link::Stop && input.link.is_some());
         if let Some(trace) = engine.trace(id) {
+            let _ = trace.link.set(link);
+            trace.own_tail.set(own_tail);
+            trace.recorded_extent.set((max_top, max_frames));
             let _ = trace.layout.set(layout);
             trace.widen_extent(max_top, max_frames);
             // For entry/continuation trees only. A loop's header is another entry
@@ -753,7 +780,7 @@ fn assemble(
     };
     let (assembled, exit_stubs) =
         assemble_into(&mut ir, reservation.buffer(), origin, trace_id, input).map_err(abort_of)?;
-    let knobs = engine.options().knobs;
+    let knobs = engine.options().knobs();
     let tail_addr = tail_code
         .filter(|&tail| tail != code)
         .map(|tail| tail.at(0).addr() as u64);

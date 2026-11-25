@@ -2,9 +2,12 @@ code <module> name=<module> file=for_else.py line=1
   flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
   slots: r0 .locals
   consts:
-    K0 = <code f>
+    K0 = <code f> [child 0]
     K1 = spec{base r1, cells 0}
   sites: attr ; global ; call ; item 0; iter 
+  names: '.locals', 'f'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:6:0:11
   code:
       0     -  ENTER
       1     1  MAKE_FUNCTION r1, K0, K1
@@ -15,6 +18,8 @@ code f name=f file=for_else.py line=1
   flags=OPTIMIZED|NEWLOCALS argcount=1 posonly=0 kwonly=0 nlocals=2 framesize=8
   slots: r0 a, r1 x
   sites: attr ; global g, h; call C0, C1; item 0; iter T0 for
+  names: 'a', 'x', 'g', 'h'
+  positions: 0:1:1:0:0, 1:2:2:13:14, 3:0:0:0:0, 4:3:3:11:12, 5:4:4:8:9, 6:4:4:10:11, 7:4:4:8:12, 9:2:2:13:14, 11:6:6:8:9, 12:6:6:8:11, 15:3:3:11:12
   code:
       0     1  ENTER
       1     2  GET_ITER r2, r0 +T0

@@ -2,9 +2,12 @@ code <module> name=<module> file=closure.py line=1
   flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
   slots: r0 .locals
   consts:
-    K0 = <code outer>
+    K0 = <code outer> [child 0]
     K1 = spec{base r1, cells 0}
   sites: attr ; global ; call ; item 0; iter 
+  names: '.locals', 'outer'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:3:0:16
   code:
       0     -  ENTER
       1     1  MAKE_FUNCTION r1, K0, K1
@@ -16,9 +19,12 @@ code outer name=outer file=closure.py line=1
   slots: r0 y, r1 inner
   cells: U0 y slot r0
   consts:
-    K0 = <code outer.<locals>.inner>
+    K0 = <code outer.<locals>.inner> [child 0]
     K1 = spec{base r2, cells 1}
   sites: attr ; global ; call ; item 0; iter 
+  names: 'y', 'inner'
+  children: 1
+  positions: 0:1:1:0:0, 2:2:2:4:25, 4:3:3:4:16
   code:
       0     1  ENTER
       1     1  MAKE_CELL r0, KEEP
@@ -30,6 +36,8 @@ code outer.<locals>.inner name=inner file=closure.py line=2
   flags=OPTIMIZED|NEWLOCALS|NESTED argcount=0 posonly=0 kwonly=0 nlocals=0 framesize=1
   cells: U0 y closure 0
   sites: attr ; global ; call ; item 0; iter 
+  names: 'y'
+  positions: 0:2:2:0:0, 1:2:2:24:25, 2:2:2:17:25
   code:
       0     2  ENTER
       1     2  LOAD_CELL r0, U0 y

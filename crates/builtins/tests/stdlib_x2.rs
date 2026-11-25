@@ -36,6 +36,8 @@ assert ''.join(w.parts) == (
     '  flags=OPTIMIZED|NEWLOCALS argcount=1 posonly=0 kwonly=0 nlocals=1 framesize=1\n'
     '  slots: r0 a\n'
     '  sites: attr ; global ; call ; item 0; iter \n'
+    "  names: 'a'\n"
+    '  positions: 0:14:14:0:0, 1:15:15:4:12\n'
     '  code:\n'
     '      0    14  ENTER\n'
     '      1    15  RETURN r0\n'

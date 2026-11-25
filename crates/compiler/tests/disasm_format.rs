@@ -5,6 +5,7 @@ use compiler::{
     CallSite, CellDesc, CellSource, CodeFlags, CodeUnit, ConstIdx, Constant, ExceptionEntry,
     IterSite, Location, NameIdx, PositionEntry, compile, disassemble,
 };
+use compiler::disasm::{parse as parse_listing, parse_instruction, parse_instruction_at};
 use frontend::ast::Mode;
 use frontend::{parse, symtable};
 
@@ -86,8 +87,10 @@ fn wide_pc_lines_slots_cells_sites_and_tables_have_the_contract_layout() {
             "  slots: r0 x, r1 y\n",
             "  cells: U0 x slot r0, U1 y closure 0\n",
             "  consts:\n",
-            "    K0 = kwnames('x')\n",
+            "    K0 = kwnames('x') [refs N0]\n",
             "  sites: attr attr; global global; call C0 kw=K0, C1; item 1; iter T0 for, T1 async-for, T2 yield-from\n",
+            "  names: 'x', 'y', 'attr', 'global'\n",
+            "  positions: 0:42:42:0:1, 3:0:0:0:0\n",
             "  code:\n",
             "      0    42  ENTER\n",
             "      1    42  LOAD_SMALLINT r300, -32769 [wide]\n",
@@ -99,6 +102,7 @@ fn wide_pc_lines_slots_cells_sites_and_tables_have_the_contract_layout() {
             "  loops: 0\n",
         )
     );
+    assert_eq!(parse_listing(&disassemble(&code)).unwrap(), code);
 }
 
 #[test]
@@ -117,6 +121,7 @@ fn units_are_depth_first_with_exactly_one_blank_separator() {
     assert_eq!(output.matches("\n\ncode ").count(), 3);
     assert!(!output.contains("\n\n\n"));
     assert!(output.ends_with('\n'));
+    assert_eq!(parse_listing(&output).unwrap(), root);
 }
 
 #[test]
@@ -205,4 +210,98 @@ fn empty_tables_and_all_flag_operand_names() {
             "missing {instruction}: {output}"
         );
     }
+    assert_eq!(parse_listing(&output).unwrap(), code);
+}
+
+#[test]
+fn listing_preserves_hidden_metadata_and_exact_constant_references() {
+    use compiler::{ClassPattern, FunctionInputs, FunctionSpec, Int, Intrinsic, Sites};
+    use frontend::ast::{PyStr, PyString};
+
+    let mut code = unit(" q'name");
+    code.filename = "demo line=3, unicode: \u{2028}\t".into();
+    code.flags = CodeFlags::from_bits_retain(0x800);
+    code.names = vec!["same".into(), "same".into(), "".into(), "q', ;@".into()];
+    code.slot_names = vec![NameIdx::new(1)];
+    code.sites = Sites {
+        attr: vec![NameIdx::new(1), NameIdx::new(0)],
+        global: vec![NameIdx::new(2), NameIdx::new(3)],
+        ..Sites::default()
+    };
+    code.code = vec![
+        Ins::ad(Op::ENTER, 0, 0),
+        Ins::abc(Op::LOAD_ATTR, 0, 0, 1),
+        Ins::abc(Op::LOAD_ATTR, 0, 0, 0),
+        Ins::ad(Op::LOAD_GLOBAL, 0, 0),
+        Ins::ad(Op::LOAD_GLOBAL, 0, 1),
+        Ins::ad(Op::LOAD_NAME, 0, 1),
+        Ins::ad(Op::RETURN_NONE, 0, 0),
+    ];
+    code.live_tops = vec![1; code.code.len()];
+    code.children = vec![unit("duplicate"), unit("duplicate")];
+    let mut surrogate = PyString::new();
+    surrogate.push_code_point(0xd800);
+    code.consts = vec![
+        Constant::str(PyStr::new("'quotes', \\n")),
+        Constant::str(PyStr::new("'quotes', \\n")),
+        Constant::Str(surrogate),
+        Constant::Bytes(Box::new([b'\\', b'"', b'\'', 0xff])),
+        Constant::Int(Int::Small(i64::MIN)),
+        Constant::BigInt(Int::from_limbs(&[1, 2, 3]).negated()),
+        Constant::Float(0xfff8_0000_0000_0101),
+        Constant::complex(-0.0, -f64::INFINITY),
+        Constant::complex(f64::NAN, f64::NAN),
+        Constant::Float(f64::NAN.to_bits()),
+        Constant::None,
+        Constant::Ellipsis,
+        Constant::Undefined,
+        Constant::Bool(true),
+        Constant::Tuple(Box::new([ConstIdx::new(1), ConstIdx::new(2)])),
+        Constant::FrozenSet(Box::new([ConstIdx::new(1), ConstIdx::new(4)])),
+        Constant::Slice { start: ConstIdx::new(4), stop: ConstIdx::new(10), step: ConstIdx::new(10) },
+        Constant::DictShape(Box::new([ConstIdx::new(1)])),
+        Constant::Template(Box::new([ConstIdx::new(1), ConstIdx::new(2)])),
+        Constant::KwNames(Box::new([NameIdx::new(1)])),
+        Constant::ClassPattern(ClassPattern { positional: 2, keywords: Box::new([NameIdx::new(1)]) }),
+        Constant::Code(1),
+        Constant::Code(0),
+        Constant::Function(FunctionSpec { inputs: FunctionInputs::from_bits_retain(16), base: 0, cells: 0 }),
+        Constant::Intrinsic(Intrinsic::JsReferenceApply),
+        Constant::Filename,
+    ];
+    code.docstring = Some(ConstIdx::new(1));
+    let listing = disassemble(&code);
+    assert!(listing.contains("LOAD_ATTR r0, r0, @same@1"));
+    assert!(listing.contains("LOAD_ATTR r0, r0, @same@0"));
+    assert!(listing.contains("LOAD_NAME r0, N'same'@1"));
+    assert_eq!(parse_listing(&listing).unwrap(), code);
+    assert!(parse_instruction(&code, "LOAD_ATTR r0, r0, @same").is_err());
+}
+
+#[test]
+fn instruction_parser_encodes_width_and_absolute_jump_from_the_instruction_end() {
+    let mut code = unit("instructions");
+    code.consts.resize(65_537, Constant::None);
+    assert_eq!(
+        parse_instruction(&code, "MAKE_FUNCTION r1, K65536, K0 [wide32]").unwrap(),
+        Ins::wide32_abc(Op::MAKE_FUNCTION, 1, 65_536, 0),
+    );
+    assert_eq!(
+        parse_instruction_at(&code, 20, "BR_TRUE r300, -> 10 [wide]").unwrap(),
+        Ins::wide_aj(Op::BR_TRUE, 300, -12),
+    );
+    assert_eq!(
+        parse_instruction_at(&code, 20, "JS_BR_CMP_K r1, K0, LT|IfTrue|KLeft, -> 25").unwrap(),
+        [Ins::abc(Op::JS_BR_CMP, 1, 0, 0b11_1001), Ins::x_jump(3)],
+    );
+    assert!(parse_instruction(&code, "LOAD_ATTR_SLOT r0, r1, @x").is_err());
+}
+
+#[test]
+fn listing_errors_report_the_original_line() {
+    let listing = disassemble(&unit("invalid"));
+    let expected = listing.lines().position(|line| line.contains("  ENTER")).unwrap() + 1;
+    let error = parse_listing(&listing.replacen("  ENTER\n", "  NO_SUCH_OP\n", 1)).unwrap_err();
+    assert_eq!(error.line, expected);
+    assert!(error.to_string().starts_with(&format!("line {expected}: ")));
 }

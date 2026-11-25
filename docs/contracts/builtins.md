@@ -90,7 +90,7 @@ impl EventEmitter {
   initializer creates (inline storage). Node's `EventEmitter`, streams, `net` and `http`
   classes (`js_runtime::node`) are open classes over sealed state records.
 
-## `_x2`: x2-native introspection (ADR 0031)
+## `_x2`: x2-native introspection (ADRs 0031 and 0204)
 
 `crates/builtins/src/stdlib/x2_introspect.rs`, registered as `_x2`:
 
@@ -110,6 +110,47 @@ The stdlib `dis` bindings render ordinary x2 code through `dis_view`; `dis.findl
 reads only the canonical word section of x2's NOP-wrapped `co_code` (ADR 0011). The other
 payload sections are for verified `types.CodeType` reconstruction, not a CPython decoder.
 CPython twins keep CPython bytecode and are passed to those decoders instead (ADR 0181).
+
+### Bytecode assembly and counters (ADR 0204)
+
+The following natives also back JavaScript's `x2:code`. Arguments are positional;
+omission, `None`, `null` or `undefined` in an optional position selects its default.
+Code arguments accept a code object, function or bound method. PCs are word offsets.
+
+| Function | Result |
+|---|---|
+| `assemble(text)` | Parse a `--dump=bc` listing, verify it and load a code object. Nested code blocks, literal constants, function specs, cache sites, loops and exception entries use the listing's syntax. Assembling a canonical listing preserves the words, tables and constant values of its code unit. |
+| `patch(code, edits)` | Rewrite single instructions in a fresh verified code object. `edits` maps word offsets to instruction text without the PC column; opcodes must be canonical, operands use the existing tables, and each instruction must keep its word length (including `WIDE`). Given a function, also rebind its `__code__`. New execution state starts cold. |
+| `function_of(code, globals=None)` | Make a function from code with no free variables; use the caller's globals by default. |
+| `site_state(code)` | One adaptive-cache record per site: `pc`, `kind` (`attr`, `global`, `call`, `item`, `iter`, `binary`), `state` (`specialised`, `disabled`, `warming`), `warming` (executions until the next attempt, or `None`), `misses`, `respecs`, `opcode` (current opcode name). |
+| `instructions()`, `cycles()` | Running retired instruction and cycle counts, respectively; `None` if unavailable. |
+| `counters()` | A report with `instructions`, `cycles`, `user_ns`, `system_ns`, `scope`; `None` where counters are unsupported. |
+| `measure(fn, n1=200_000, n2=1_200_000, *args)` | Call `fn(n1, *args)` and `fn(n2, *args)` natively, without guest wrapper frames. Return `(c2 - c1) / (n2 - n1)` for the instruction counts of the two calls. The loop's increment and comparison are included; the subtraction removes shared fixed costs. Raises `RuntimeError("no instruction counter")` when unavailable. |
+
+Parse errors identify the 1-based listing line. Verification checks bytecode invariants,
+not the intent of an edit: experimental patches can miscompile or crash (ADR 0203).
+
+On macOS, PAL reads `proc_pid_rusage` (`RUSAGE_INFO_V4`) for the current task: all threads,
+user and kernel (`scope: "task"`). Linux opens user-mode `perf_event_open` instruction
+and cycle counters on first use for the calling thread, inherited by threads it starts
+later (`scope: "thread"`). Counts of different scopes are not equivalent. Choose a
+measurement tier with command-line flags or JIT controls, for example `off(fn)` and
+`drop_baseline(fn)` to measure the interpreter.
+
+### `x2:code` (JavaScript)
+
+`lib/ts/x2/code.ts` over `internal:x2` exports `assemble`, `patch`, `functionOf`,
+`siteState`, `instructions`, `cycles`, `counters` and `measure`. The contract above
+applies, with camelCase record keys, `null` for `None` and JavaScript errors as specified
+in [jit.md §10.9](jit.md#109-script-side-introspection-adr-0204). The other `_x2`
+inspection functions remain available through `py:_x2`.
+
+## `_jit` and `x2:jit` (ADR 0204)
+
+`crates/jit/src/introspect/` registers Python `_jit` and the `internal:jit` namespace
+behind JavaScript `lib/ts/x2/jit.ts`. Both imports work with the engine disabled;
+`enabled()` and `tiers()` report that state. See [jit.md §10.9](jit.md#109-script-side-introspection-adr-0204)
+for the `Trace` class, reports, controls, runtime options, events and IR experiments.
 
 ## GIL releases in native modules (ADR 0088, docs/design/threads.md §5)
 

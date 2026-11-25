@@ -2287,6 +2287,11 @@ impl Code {
         self.jit_policy.set(self.jit_policy.get() | policy.0);
     }
 
+    /// Clears `policy` from the tier controls of this code (`_jit.on`).
+    pub fn remove_jit_policy(&self, policy: JitPolicy) {
+        self.jit_policy.set(self.jit_policy.get() & !policy.0);
+    }
+
     /// The function-entry hot counter, in the K block header ([`crate::hot`]).
     #[inline]
     pub const fn entry_counter(&self) -> *mut u16 {

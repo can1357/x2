@@ -386,7 +386,7 @@ interpreters. Their docstrings and text signatures come from the same generated 
 the `__name__` of the module a function is bound to; `sweep_module_functions.py` checks every
 function that both define.
 
-- Modules only x2 defines natively: `_x2` (its functions keep their own docstrings)
+- Modules only x2 defines natively: `_jit`, `_x2` (their functions keep their own docstrings)
 - Functions only in x2: none
 - Functions only in CPython: `faulthandler._fatal_error_c_thread`, `faulthandler._stack_overflow`
   (`sys.remote_exec` exists since ADR 0122)

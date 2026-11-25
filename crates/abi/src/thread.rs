@@ -310,6 +310,9 @@ impl Thread {
     /// collection queues work depends on the allocator's schedule, not on the program; the
     /// work runs at the interpreter's next poll or the trace's next exit.
     pub const POLL_WEAKREF: u32 = 1 << 16;
+    /// Queued JIT events await callbacks on this thread. This bit does not force trace
+    /// code to leave: delivery waits for the next interpreter poll or slow trace exit.
+    pub const POLL_INTROSPECT: u32 = 1 << 17;
     /// [`Self::poll`] bit: a collection finished and its statistics await the collection hook.
     pub const POLL_COLLECTED: u32 = 1 << 4;
     /// [`Self::poll`] bit: another thread has waited a switch interval for the GIL; the
@@ -325,7 +328,8 @@ impl Thread {
     /// A thread's stack sampler (`bun:jsc`'s sampling profiler) requested a stack at the next
     /// published safepoint.
     pub const POLL_STACK_SAMPLE: u32 = 1 << 9;
-    /// The poll bits JIT trace code leaves for: every bit but [`Self::POLL_WEAKREF`].
+    /// The poll bits JIT trace code leaves for, excluding [`Self::POLL_WEAKREF`] and
+    /// [`Self::POLL_INTROSPECT`].
     ///
     /// They are the low halfword of [`Self::poll`], which a loop trace's `POLL` and its fast
     /// exit blocks load (docs/contracts/jit.md §10.5 "Determinism").

@@ -2,9 +2,12 @@ code <module> name=<module> file=generator_expression.py line=1
   flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
   slots: r0 .locals
   consts:
-    K0 = <code f>
+    K0 = <code f> [child 0]
     K1 = spec{base r1, cells 0}
   sites: attr ; global ; call ; item 0; iter 
+  names: '.locals', 'f'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:1:0:31
   code:
       0     -  ENTER
       1     1  MAKE_FUNCTION r1, K0, K1
@@ -15,9 +18,12 @@ code f name=f file=generator_expression.py line=1
   flags=OPTIMIZED|NEWLOCALS argcount=1 posonly=0 kwonly=0 nlocals=1 framesize=6
   slots: r0 a
   consts:
-    K0 = <code f.<locals>.<genexpr>>
+    K0 = <code f.<locals>.<genexpr>> [child 0]
     K1 = spec{base r5, cells 0}
   sites: attr ; global ; call C0; item 0; iter T0 for
+  names: 'a'
+  children: 1
+  positions: 0:1:1:0:0, 1:1:1:17:31, 6:1:1:10:31
   code:
       0     1  ENTER
       1     1  MAKE_FUNCTION r3, K0, K1
@@ -29,6 +35,8 @@ code f.<locals>.<genexpr> name=<genexpr> file=generator_expression.py line=1
   flags=OPTIMIZED|NEWLOCALS|NESTED|GENERATOR argcount=1 posonly=0 kwonly=0 nlocals=3 framesize=4
   slots: r0 .generator, r1 .0, r2 x
   sites: attr ; global ; call ; item 0; iter T0 for
+  names: '.generator', '.0', 'x'
+  positions: 0:1:1:0:0, 2:0:0:0:0, 3:1:1:18:19, 4:1:1:29:30
   code:
       0     1  ENTER
       1     1  RESUME r3, START

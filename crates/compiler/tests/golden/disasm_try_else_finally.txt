@@ -2,9 +2,12 @@ code <module> name=<module> file=try_else_finally.py line=1
   flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
   slots: r0 .locals
   consts:
-    K0 = <code f>
+    K0 = <code f> [child 0]
     K1 = spec{base r1, cells 0}
   sites: attr ; global ; call ; item 0; iter 
+  names: '.locals', 'f'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:9:0:11
   code:
       0     -  ENTER
       1     1  MAKE_FUNCTION r1, K0, K1
@@ -15,6 +18,8 @@ code f name=f file=try_else_finally.py line=1
   flags=OPTIMIZED|NEWLOCALS argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=11
   slots: r0 e
   sites: attr ; global g, k, E, h, z, z; call C0, C1, C2, C3, C4; item 0; iter 
+  names: 'e', 'g', 'k', 'E', 'h', 'z'
+  positions: 0:1:1:0:0, 1:2:9:4:11, 2:3:3:8:9, 3:3:3:8:11, 5:7:7:8:9, 6:7:7:8:11, 8:0:0:0:0, 10:4:4:11:12, 11:4:5:4:12, 14:5:5:8:9, 15:5:5:10:11, 16:5:5:8:12, 21:0:0:0:0, 25:4:5:4:12, 26:0:0:0:0, 28:9:9:8:9, 29:9:9:8:11, 32:0:0:0:0, 33:9:9:8:9, 34:9:9:8:11, 38:0:0:0:0
   code:
       0     1  ENTER
       1     2  NOP
@@ -41,11 +46,11 @@ code f name=f file=try_else_finally.py line=1
      25     4  RERAISE r2, 0
      26     -  EXC_LEAVE r3
      27     -  RERAISE r4, 0
-     28     9  LOAD_GLOBAL r4, @z
+     28     9  LOAD_GLOBAL r4, @z@4
      29     9  CALL r2, r6, #0 +C3
      31     9  RETURN_NONE
      32     -  EXC_ENTER r2, r1
-     33     9  LOAD_GLOBAL r6, @z
+     33     9  LOAD_GLOBAL r6, @z@5
      34     9  CALL r4, r8, #0 +C4
      36     9  EXC_LEAVE r2
      37     9  RERAISE r1, 0

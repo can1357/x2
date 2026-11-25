@@ -734,7 +734,7 @@ fn an_exit_back_to_the_anchor_makes_progress_and_retires_the_trace() {
         // before the trace may be entered again, so the loop finishes.
         assert_eq!(fixture.f(30), expected(30), "on {driver:?}");
         let engine = fixture.engine();
-        let limit = engine.options().hotexit;
+        let limit = engine.options().hotexit();
         let trace = engine.trace(id).expect("kept until a flush");
         // Retired once the exit back to the anchor was hot: unpatched, never entered again.
         assert_eq!(trace.exits(0), limit, "on {driver:?}");
@@ -891,7 +891,7 @@ fn a_stalled_stitch_waits_for_fresh_continuation_heat() {
     assert_eq!(code.canon()[cont as usize].op(), Some(Op::ADDVK));
     fixture.install_exit_at_once_trace(cont, AnchorKind::Stitch);
     let engine = fixture.engine();
-    for _ in 0..engine.options().hotexit {
+    for _ in 0..engine.options().hotexit() {
         assert_eq!(fixture.f(5), 6);
     }
     assert_eq!(engine.stats().retired, 1);

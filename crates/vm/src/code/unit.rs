@@ -18,7 +18,7 @@
 //! A value no [`Constant`] can hold (an object `code.replace(co_consts=...)` put there, or a
 //! container whose items are not earlier entries) makes the code unrepresentable.
 
-use abi::Value;
+use abi::{Op, Operands, Role, SiteKind, Value, Wide};
 use compiler::{
     CallSite, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant, Int, NameIdx, Sites,
 };
@@ -28,7 +28,7 @@ use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, bytes, complex, dict, int, set, slice};
 
 use super::wire::{ConstRole, constant_roles};
-use super::{Code, NO_DOCSTRING, NO_KWNAMES, class_pattern, function_spec};
+use super::{Code, NO_DOCSTRING, NO_KWNAMES, SiteState, class_pattern, function_spec};
 use crate::state::VmThread;
 
 /// The unit `code` was loaded from, or an equivalent one (same words, tables and constant
@@ -106,6 +106,74 @@ pub fn to_unit(vm: &VmThread, code: Gc<Code>) -> Option<CodeUnit> {
             code.block_table(code.live_tops_wide()).to_vec()
         },
     })
+}
+
+impl Code {
+    /// Snapshots each instruction's cache state and execution opcode, in word-offset order.
+    ///
+    /// A binary number cache has no [`SiteKind`] or explicit operand, so its kind is `None`.
+    /// The code must have been prepared before iteration.
+    pub fn instruction_sites(
+        &self,
+    ) -> impl Iterator<Item = (u32, Option<SiteKind>, SiteState, Op)> + '_ {
+        let words = self.canon();
+        let mut pc = 0;
+        core::iter::from_fn(move || {
+            while pc < words.len() {
+                let start = pc;
+                let (core, wide, prefix) = Wide::split(&words[start..])?;
+                let op = core.op()?;
+                let core_pc = start + prefix;
+                pc = core_pc + op.words();
+                let a = wide.map_or_else(|| core.a(), Wide::a);
+                let c = wide.map_or_else(|| core.c(), Wide::c);
+
+                let mut explicit = None;
+                let mut field = |role, value| {
+                    if let Role::Site(kind) = role {
+                        explicit = Some((kind, value));
+                    }
+                };
+                match op.operands_for_c(c as u32) {
+                    Operands::Abc { a: ar, b, c: cr } => {
+                        field(ar, a);
+                        field(b, wide.map_or_else(|| core.b(), Wide::b));
+                        field(cr, c);
+                    }
+                    Operands::Ad { a: ar, d } => {
+                        field(ar, a);
+                        field(d, wide.map_or_else(|| core.d(), Wide::d));
+                    }
+                }
+                if let Some(role) = op.info().x {
+                    field(role, words.get(pc - 1)?.bits() as usize);
+                }
+                let (kind, state) = if let Some((kind, index)) = explicit {
+                    (Some(kind), self.site_state(kind, index))
+                } else if op == Op::JS_BINOP
+                    && words.get(core_pc + 1).is_some_and(|word| {
+                        crate::ops::js_cache::numeric_operator(word.bits())
+                    })
+                {
+                    // SAFETY: verified instructions and the load block use the same
+                    // opcode/selector predicate to identify the binary sites.
+                    let state = unsafe { self.js_bin_site(start as u32).as_ref() };
+                    (None, state.map(|site| site.state))
+                } else {
+                    continue;
+                };
+                if let Some(state) = state {
+                    return Some((
+                        start as u32,
+                        kind,
+                        state,
+                        self.execution_op(core_pc as u32).unwrap_or(op),
+                    ));
+                }
+            }
+            None
+        })
+    }
 }
 
 /// Reconstruction state of one unit's constant pool.

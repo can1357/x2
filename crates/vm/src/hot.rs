@@ -247,21 +247,20 @@ pub unsafe extern "C" fn service(th: *mut Thread, pc: *const Ins) -> u64 {
             running_code_at(kbase),
         )
     };
-    let config = *vm.config();
     // SAFETY: the counters live in the code's K block header and table (see
     // `tick_entry`/`tick_loop`).
     unsafe {
         let entry = entry_counter_at(kbase);
         if *entry == 0 {
-            *entry = scaled(vm, rearm(&config, false));
-            if config.hot {
+            *entry = scaled(vm, rearm(vm.config(), false));
+            if vm.config().hot {
                 entry_trip(vm, code, base);
             }
         }
         let counter = slots.add((pc.addr() >> 2) & mask);
         if *counter == 0 {
-            *counter = scaled(vm, rearm(&config, true));
-            if config.hot {
+            *counter = scaled(vm, rearm(vm.config(), true));
+            if vm.config().hot {
                 loop_trip(vm, code, pc, latch, base);
             }
         }

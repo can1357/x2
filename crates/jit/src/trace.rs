@@ -641,6 +641,16 @@ pub struct Trace {
     /// Its listing, kept when the run builds listings ([`crate::Engine::wants_listings`]) for
     /// crash reports (`crate::crash`).
     pub(crate) listing: core::cell::OnceCell<crate::listing::Listing>,
+    /// The installed IR, before register allocation, when requested by `retain`.
+    pub(crate) ir: core::cell::OnceCell<crate::ir::IrBuf>,
+    /// The recorded IR before the loop optimisation, when requested by `retain`.
+    pub(crate) plain: core::cell::OnceCell<crate::ir::IrBuf>,
+    /// How the installed IR ends.
+    pub(crate) link: core::cell::OnceCell<crate::record::Link>,
+    /// Whether a plain loop's tail enters its own anchor through the frame.
+    pub(crate) own_tail: Cell<bool>,
+    /// The recorder's room, before a side trace or another link widens this root.
+    pub(crate) recorded_extent: Cell<(u32, u32)>,
 }
 
 /// A frame slot a root loop trace carries around its loop as a recurrence on itself
@@ -766,6 +776,11 @@ impl Trace {
             generation: Rc::default(),
             layout: core::cell::OnceCell::new(),
             listing: core::cell::OnceCell::new(),
+            ir: core::cell::OnceCell::new(),
+            plain: core::cell::OnceCell::new(),
+            link: core::cell::OnceCell::new(),
+            own_tail: Cell::new(false),
+            recorded_extent: Cell::new((0, 0)),
         }
     }
 

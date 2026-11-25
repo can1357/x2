@@ -70,8 +70,6 @@ pub enum Entry {
 /// The dependency table of one engine.
 #[derive(Debug)]
 pub struct Deps {
-    /// False with `X2_JIT_NODEPS`: recordings guard every version.
-    enabled: bool,
     /// The table.
     inner: RefCell<Inner>,
 }
@@ -94,23 +92,20 @@ struct Inner {
 }
 
 impl Deps {
-    /// An empty table; `enabled` false makes [`Self::usable`] always false.
-    pub fn new(enabled: bool) -> Self {
+    /// An empty dependency table.
+    pub fn new() -> Self {
         Self {
-            enabled,
             inner: RefCell::new(Inner::default()),
         }
     }
 
     /// Whether a recording may depend on the object at `object` (not unstable).
     pub fn usable(&self, object: usize) -> bool {
-        self.enabled
-            && self
-                .inner
-                .borrow()
-                .changes
-                .get(&object)
-                .is_none_or(|&count| count < UNSTABLE_AFTER)
+        self.inner
+            .borrow()
+            .changes
+            .get(&object)
+            .is_none_or(|&count| count < UNSTABLE_AFTER)
     }
 
     /// Registers that the recording depends on the object at `object`.
@@ -133,6 +128,32 @@ impl Deps {
         for object in objects {
             inner.drop_dependent(object, PENDING);
         }
+    }
+
+    /// Seeds a replacement with the dependencies of a still-valid installed root.
+    ///
+    /// False when the original trace was invalidated or the table is busy.
+    pub(crate) fn begin_replacement(&self, id: u32) -> bool {
+        let Ok(mut inner) = self.inner.try_borrow_mut() else {
+            return false;
+        };
+        if inner.invalid.contains(&id) {
+            return false;
+        }
+        let objects = core::mem::take(&mut inner.pending_objects);
+        for object in objects {
+            inner.drop_dependent(object, PENDING);
+        }
+        inner.entry = Entry::Patched;
+        inner.pending_invalid = false;
+        let Inner { dependents, pending_objects, .. } = &mut *inner;
+        for (&object, ids) in dependents.iter_mut() {
+            if ids.contains(&id) {
+                ids.push(PENDING);
+                pending_objects.push(object);
+            }
+        }
+        true
     }
 
     /// How the recording's entry is closed by an invalidation (see [`Self::begin`]).
@@ -162,6 +183,11 @@ impl Deps {
                 }
             }
         }
+    }
+
+    /// Whether the dependency table can be updated by an introspection flush.
+    pub(crate) fn can_flush(&self) -> bool {
+        self.inner.try_borrow_mut().is_ok()
     }
 
     /// The object at `object` changed: marks its dependents (and the recording) invalid,
@@ -237,6 +263,9 @@ impl Inner {
 /// # Errors
 /// As [`Recorder::kobj`].
 pub fn depend(rec: &mut Recorder, object: Value) -> RecResult<bool> {
+    if !rec.allows_dependencies() {
+        return Ok(false);
+    }
     let Some(header) = object_of(object) else {
         return Ok(false);
     };
@@ -311,7 +340,7 @@ mod tests {
 
     #[test]
     fn installed_dependents_are_invalidated_once() {
-        let deps = Deps::new(true);
+        let deps = Deps::new();
         deps.begin(Entry::Unlinked);
         deps.add(0x1000);
         deps.add(0x2000);
@@ -333,7 +362,7 @@ mod tests {
 
     #[test]
     fn a_change_during_recording_refuses_the_install() {
-        let deps = Deps::new(true);
+        let deps = Deps::new();
         deps.begin(Entry::Patched);
         deps.add(0x1000);
         assert!(
@@ -348,7 +377,7 @@ mod tests {
 
     #[test]
     fn aborted_recordings_leave_no_registrations() {
-        let deps = Deps::new(true);
+        let deps = Deps::new();
         deps.begin(Entry::Unlinked);
         deps.add(0x1000);
         deps.begin(Entry::Unlinked);
@@ -357,7 +386,7 @@ mod tests {
 
     #[test]
     fn objects_that_keep_changing_become_unstable() {
-        let deps = Deps::new(true);
+        let deps = Deps::new();
         for round in 0..u32::from(UNSTABLE_AFTER) {
             assert!(deps.usable(0x1000));
             deps.begin(Entry::Unlinked);
@@ -367,12 +396,11 @@ mod tests {
         }
         assert!(!deps.usable(0x1000));
         assert!(deps.usable(0x2000));
-        assert!(!Deps::new(false).usable(0x2000));
     }
 
     #[test]
     fn a_flush_without_registrations_refuses_nothing() {
-        let deps = Deps::new(true);
+        let deps = Deps::new();
         deps.flush();
         assert!(deps.pending_valid(), "no recording has begun");
         deps.begin(Entry::Checked);
@@ -382,7 +410,7 @@ mod tests {
 
     #[test]
     fn flush_keeps_the_table_until_release() {
-        let deps = Deps::new(true);
+        let deps = Deps::new();
         deps.begin(Entry::Unlinked);
         deps.add(0x1000);
         deps.adopt(1);

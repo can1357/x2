@@ -2,9 +2,12 @@ code <module> name=<module> file=return_finally.py line=1
   flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
   slots: r0 .locals
   consts:
-    K0 = <code f>
+    K0 = <code f> [child 0]
     K1 = spec{base r1, cells 0}
   sites: attr ; global ; call ; item 0; iter 
+  names: '.locals', 'f'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:5:0:11
   code:
       0     -  ENTER
       1     1  MAKE_FUNCTION r1, K0, K1
@@ -14,16 +17,18 @@ code <module> name=<module> file=return_finally.py line=1
 code f name=f file=return_finally.py line=1
   flags=OPTIMIZED|NEWLOCALS argcount=0 posonly=0 kwonly=0 nlocals=0 framesize=7
   sites: attr ; global g, z, z, z; call C0, C1, C2, C3; item 0; iter 
+  names: 'g', 'z'
+  positions: 0:1:1:0:0, 1:2:5:4:11, 2:3:3:15:16, 3:3:3:15:18, 5:5:5:8:9, 6:5:5:8:11, 9:0:0:0:0, 10:5:5:8:9, 11:5:5:8:11, 15:0:0:0:0
   code:
       0     1  ENTER
       1     2  NOP
       2     3  LOAD_GLOBAL r3, @g
       3     3  CALL r1, r5, #0 +C0
-      5     5  LOAD_GLOBAL r4, @z
+      5     5  LOAD_GLOBAL r4, @z@1
       6     5  CALL r2, r6, #0 +C1
       8     5  RETURN r1
       9     -  EXC_ENTER r1, r0
-     10     5  LOAD_GLOBAL r5, @z
+     10     5  LOAD_GLOBAL r5, @z@3
      11     5  CALL r3, r7, #0 +C3
      13     5  EXC_LEAVE r1
      14     5  RERAISE r0, 0

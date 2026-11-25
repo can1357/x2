@@ -2,9 +2,12 @@ code <module> name=<module> file=match.py line=1
   flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
   slots: r0 .locals
   consts:
-    K0 = <code f>
+    K0 = <code f> [child 0]
     K1 = spec{base r1, cells 0}
   sites: attr ; global ; call ; item 0; iter 
+  names: '.locals', 'f'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:5:0:20
   code:
       0     -  ENTER
       1     1  MAKE_FUNCTION r1, K0, K1
@@ -16,9 +19,11 @@ code f name=f file=match.py line=1
   slots: r0 x, r1 r, r2 a, r3 c
   consts:
     K0 = 1
-    K1 = pattern{1, ('b',)}
+    K1 = pattern{1, ('b',)} [refs N6]
     K2 = None
   sites: attr ; global g, C, g; call C0, C1; item 0; iter 
+  names: 'x', 'r', 'a', 'c', 'g', 'C', 'b'
+  positions: 0:1:1:0:0, 1:2:2:10:11, 2:3:3:13:20, 9:3:3:14:15, 11:3:3:13:20, 12:3:3:24:25, 13:3:3:27:28, 14:3:3:29:30, 15:3:3:27:31, 18:4:4:13:14, 19:4:4:13:22, 26:4:4:24:25, 27:4:4:26:27, 28:4:4:24:28, 31:5:5:16:20
   code:
       0     1  ENTER
       1     2  NOP
@@ -30,7 +35,7 @@ code f name=f file=match.py line=1
       9     3  BR_CMP_VK r4, K0, EQ|IfFalse, -> 18
      11     3  MOVE r1, r5
      12     3  BR_FALSE r1, -> 18
-     13     3  LOAD_GLOBAL r6, @g
+     13     3  LOAD_GLOBAL r6, @g@0
      14     3  MOVE r8, r1
      15     3  CALL r4, r8, #1 +C0
      17     3  RETURN_NONE
@@ -40,7 +45,7 @@ code f name=f file=match.py line=1
      23     4  UNPACK r5, r4, #2
      24     4  MOVE r2, r5
      25     4  MOVE r3, r6
-     26     4  LOAD_GLOBAL r6, @g
+     26     4  LOAD_GLOBAL r6, @g@2
      27     4  MOVE r8, r3
      28     4  CALL r4, r8, #1 +C1
      30     4  RETURN_NONE

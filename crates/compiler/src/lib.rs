@@ -58,7 +58,7 @@ pub mod cpython;
 mod decode;
 mod definition;
 mod desc;
-mod disasm;
+pub mod disasm;
 mod driver;
 mod emit;
 mod exception;

@@ -585,17 +585,17 @@ pub unsafe fn adopt_foreign(
     vm: *mut Interpreter,
     gil: &Arc<Gil>,
 ) -> io::Result<NonNull<ThreadState>> {
-    // SAFETY: caller contract; the settings never change after start-up.
-    let config = unsafe { VmThread::config_unlocked(vm) };
-    // SAFETY: caller contract keeps the interpreter live and configuration immutable.
-    let mut state =
-        unsafe { ThreadState::new(NonNull::new_unchecked(vm), config.thread_stack_bytes) }?;
+    // SAFETY: caller contract keeps the interpreter live.
+    let (thread_stack_bytes, native_stack_bytes) =
+        unsafe { VmThread::thread_stack_limits_unlocked(vm) };
+    // SAFETY: the caller supplies a live interpreter.
+    let mut state = unsafe { ThreadState::new(NonNull::new_unchecked(vm), thread_stack_bytes) }?;
     state.kind = ThreadKind::Foreign;
     // The native budget is what is left of this thread's stack below the caller's frames.
     let here = ptr::from_ref(&state).addr();
     let native_budget = recursion_budget(
         here.saturating_sub(gc::current_stack_limit()),
-        config.native_stack_bytes,
+        native_stack_bytes,
     );
     let state = NonNull::from(Box::leak(state));
     gil::set_current_thread_state(state.as_ptr());

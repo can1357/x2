@@ -25,6 +25,7 @@ pub mod buffers;
 mod callback;
 mod collections;
 pub use collections::{empty_collection_plan, trace_empty_collection, trace_table_append, trace_table_delete};
+pub use collections::{Cursor as CollectionCursor, is_map, next_entry as next_collection_entry};
 pub(crate) mod commonjs;
 mod control;
 mod date;
@@ -349,6 +350,35 @@ static TS_LOADER: OnceLock<TsLoaderHook> = OnceLock::new();
 /// registration wins.
 pub fn register_ts_loader(hook: TsLoaderHook) {
     let _ = TS_LOADER.set(hook);
+}
+
+/// The namespaces built by registered `internal:` initializers in this interpreter.
+static INTERNAL_NAMESPACES: StateKey = StateKey::new("js.internal_namespaces");
+
+/// Registers `init` for a full `internal:` specifier. The first registration wins.
+/// Imports try built-in native handlers first, then use this registry, keeping the
+/// namespace alive and reusing it after the first successful initialization.
+pub fn register_internal(vm: &mut VmThread, specifier: &'static str, init: fn(&mut VmThread) -> PyResult<Value>) {
+    vm.shared_mut().js_internal_modules.entry(specifier).or_insert(init);
+}
+
+fn load_registered_internal(vm: &mut VmThread, key: Value, init: crate::native::NativeInit) -> PyResult<Value> {
+    let cache = if let Some(cache) = Gc::<Dict>::exact(vm.state(&INTERNAL_NAMESPACES)) {
+        cache
+    } else {
+        let cache = dict::new(&mut vm.rt)?;
+        vm.set_state(&INTERNAL_NAMESPACES, cache);
+        Gc::<Dict>::exact(cache).expect("fresh dict")
+    };
+    if let Some(namespace) = dict::lookup(&mut vm.rt, cache, key)? {
+        return Ok(namespace);
+    }
+    let namespace = init(vm)?;
+    abi::rooted(vm, 1, |vm, roots| {
+        roots.set(0, namespace);
+        dict::setitem(&mut vm.rt, cache, key, namespace)?;
+        Ok(namespace)
+    })
 }
 
 /// Installs the JS runtime into this interpreter once; later calls return at once.
@@ -823,8 +853,11 @@ pub(crate) fn syntax_error(rt: &mut Rt, message: impl core::fmt::Display) -> obj
     throw(rt, &JS_SYNTAX_ERROR_TYPE, Exc::SyntaxError, message)
 }
 
-/// Fills a namespace dict with native functions created from `defs` (receiver `None`).
-pub(crate) fn add_natives(rt: &mut Rt, target: Gc<Dict>, defs: &'static [MethodDef]) -> PyResult<()> {
+/// Fills a rooted namespace dict with native functions created from `defs` (receiver `None`).
+///
+/// # Errors
+/// Propagates allocation failures.
+pub fn add_natives(rt: &mut Rt, target: Gc<Dict>, defs: &'static [MethodDef]) -> PyResult<()> {
     for def in defs {
         let key = name(rt, def.name)?;
         let function = descr::new_native_function(rt, def, Value::NONE)?;
@@ -1882,6 +1915,11 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:binding" {
         return modules::binding(vm_of(rt), arg(args, 1), arg(args, 2));
+    }
+    if spec.starts_with("internal:")
+        && let Some(init) = vm_of(rt).interpreter().js_internal_modules.get(&*spec).copied()
+    {
+        return load_registered_internal(vm_of(rt), args[0], init);
     }
     let from = Gc::<Str>::exact(arg(args, 1));
     let from = from.as_ref().map_or_default(borrowed_rust_text);

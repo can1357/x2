@@ -73,6 +73,15 @@ impl OptFlags {
     /// Every pass.
     pub const ALL: Self = Self(0x1f);
 
+    /// Guest switch names for the independently selectable passes.
+    pub(crate) const NAMED: [(&'static str, Self); 5] = [
+        ("fold", Self::FOLD),
+        ("cse", Self::CSE),
+        ("abc", Self::ABC),
+        ("fwd", Self::FWD),
+        ("dse", Self::DSE),
+    ];
+
     /// True when every pass in `other` is on.
     #[inline]
     pub const fn contains(self, other: Self) -> bool {

@@ -420,7 +420,7 @@ pub struct Interpreter {
     rt: UnsafeCell<RtShared>,
     recursion_limit: u32,
     pending_shared_poll: u32,
-    /// Start-up settings.
+    /// Start-up settings and the live JIT loop threshold.
     config: VmConfig,
     /// The interpreter's `sys.monitoring` event sets, shared by its threads (never swapped).
     pub(crate) monitoring: crate::trace::MonitoringSets,
@@ -496,6 +496,8 @@ pub struct Interpreter {
     finalizing: bool,
     /// Native-module initialisers by module name (Rust only; holds no GC values).
     native_modules: BTreeMap<&'static str, NativeModule>,
+    /// Native `internal:` JavaScript namespace initializers (Rust only).
+    pub(crate) js_internal_modules: BTreeMap<&'static str, crate::native::NativeInit>,
     /// The native modules whose initializer has run in this interpreter
     /// ([`Self::init_native`]).
     natives_initialized: BTreeSet<&'static str>,
@@ -706,6 +708,7 @@ impl Interpreter {
             teardown_hooks: Vec::new(),
             finalizing: false,
             native_modules: BTreeMap::new(),
+            js_internal_modules: BTreeMap::new(),
             natives_initialized: BTreeSet::new(),
             native_reinit: 0,
             superseded_types: Vec::new(),
@@ -774,7 +777,7 @@ impl Interpreter {
         &self.threads
     }
 
-    /// Start-up settings (immutable after interpreter creation).
+    /// Interpreter settings; the JIT loop threshold can change at a guest's request.
     pub const fn config(&self) -> &VmConfig {
         &self.config
     }
@@ -1015,20 +1018,29 @@ impl VmThread {
         unsafe { &raw mut (*vm).rt.th }
     }
 
-    /// Start-up settings.
+    /// Interpreter settings; the JIT loop threshold can change at a guest's request.
     #[inline]
     pub const fn config(&self) -> &VmConfig {
         &self.shared.get().config
     }
 
-    /// The start-up settings read without the GIL (they never change after start-up), for a
-    /// thread that must prepare before it may touch the interpreter.
+    /// Sets the JIT loop threshold used when a counter is next armed.
+    pub fn set_jit_hotloop(&mut self, hotloop: u16) {
+        self.shared.get_mut().config.jit_hotloop = hotloop;
+    }
+
+    /// The value and native stack limits for a foreign thread preparing to take the GIL.
     ///
     /// # Safety
     /// `vm` points to a live interpreter.
-    pub const unsafe fn config_unlocked(vm: *const Interpreter) -> VmConfig {
-        // SAFETY: caller contract; the field is written only by `Interpreter::new`.
-        unsafe { (&raw const (*vm).config).read() }
+    pub(crate) const unsafe fn thread_stack_limits_unlocked(vm: *const Interpreter) -> (usize, usize) {
+        // SAFETY: caller contract; these two fields are written only by `Interpreter::new`.
+        unsafe {
+            (
+                (&raw const (*vm).config.thread_stack_bytes).read(),
+                (&raw const (*vm).config.native_stack_bytes).read(),
+            )
+        }
     }
 
     /// The thread part of the child side of `fork()` (CPython's `PyOS_AfterFork_Child`): the
@@ -2721,12 +2733,13 @@ impl VmThread {
         let bits = self.rt.th.pending_poll();
         // The weak-reference and collection bits are cleared by their services, and a
         // collection run here may raise them again. `POLL_REMOTE` waits for an eval-breaker
-        // check ([`Self::service_eval_breaker`]).
+        // check ([`Self::service_eval_breaker`]); introspection waits for recording to end.
         self.rt.th.clear_poll(
             bits & !(Thread::POLL_WEAKREF
                 | Thread::POLL_COLLECTED
                 | Thread::POLL_REMOTE
-                | Thread::POLL_PENDING_CALL),
+                | Thread::POLL_PENDING_CALL
+                | Thread::POLL_INTROSPECT),
         );
         if bits & Thread::POLL_CPU_PROFILE != 0 {
             let (base, pc) = (self.rt.th.base, self.rt.th.pc);
@@ -2851,6 +2864,16 @@ impl VmThread {
             {
                 let code = Value::int(1).expect("small int");
                 return Err(self.rt.raise(Exc::SystemExit, objects::ErrArg::Value(code)));
+            }
+        }
+        if bits & Thread::POLL_INTROSPECT != 0
+            && self.rt.th.pending_poll() & Thread::POLL_INTROSPECT != 0
+            && !self.recording_now()
+        {
+            self.rt.th.clear_poll(Thread::POLL_INTROSPECT);
+            if let Some(engine) = self.jit_engine_ptr() {
+                // SAFETY: the registered engine lives as long as this interpreter.
+                unsafe { engine.as_ref() }.service_introspect(self)?;
             }
         }
         Ok(())

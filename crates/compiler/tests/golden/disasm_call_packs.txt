@@ -2,9 +2,12 @@ code <module> name=<module> file=call_packs.py line=1
   flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
   slots: r0 .locals
   consts:
-    K0 = <code f>
+    K0 = <code f> [child 0]
     K1 = spec{base r1, cells 0}
   sites: attr ; global ; call ; item 0; iter 
+  names: '.locals', 'f'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:1:0:47
   code:
       0     -  ENTER
       1     1  MAKE_FUNCTION r1, K0, K1
@@ -16,8 +19,10 @@ code f name=f file=call_packs.py line=1
   slots: r0 g, r1 a, r2 x, r3 m
   consts:
     K0 = 'k'
-    K1 = dict_shape('k')
+    K1 = dict_shape('k') [refs K0]
   sites: attr ; global ; call C0; item 0; iter 
+  names: 'g', 'a', 'x', 'm'
+  positions: 0:1:1:0:0, 1:1:1:26:27, 2:1:1:28:29, 3:1:1:26:47, 6:1:1:40:41, 7:1:1:26:47, 12:1:1:19:47
   code:
       0     1  ENTER
       1     1  MOVE r6, r0

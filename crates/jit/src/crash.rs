@@ -18,7 +18,7 @@ use objects::Gc;
 use vm::code::Code;
 
 use crate::engine::{Engine, Options, Stats};
-use crate::listing::{Listing, Marking, Note, NoteKind, Stubs, code_title, text, trace_title};
+use crate::listing::{Listing, Marking, Note, NoteKind, code_title, text, trace_title};
 use crate::target::EXIT_STUB_BYTES;
 use crate::trace::Trace;
 
@@ -301,7 +301,7 @@ impl Snapshot {
         Self {
             regions,
             traces,
-            options: *engine.options(),
+            options: engine.options().clone(),
             stats,
             recording,
             busy,
@@ -400,7 +400,6 @@ impl Region {
                 if let Some(listing) = trace.listing.get() {
                     listing.render_lines(code, origin, &mut line);
                 } else {
-                    let layout = trace.layout.get().copied().unwrap_or_default();
                     let entry = trace.entry.addr().saturating_sub(trace.start.addr());
                     let region = |offset, text: &str| Note {
                         offset,
@@ -414,17 +413,7 @@ impl Region {
                     notes.push(region(entry, "-- body"));
                     notes.push(region(trace.exit_stubs, "-- exit stubs"));
                     notes.sort_by_key(|note| note.offset);
-                    Marking {
-                        notes: &notes,
-                        stubs: Some(Stubs {
-                            offset: trace.exit_stubs,
-                            count: trace.snapshots.len() + 1,
-                        }),
-                        loop_start: layout.loop_start,
-                        symbols: &[],
-                        data: layout.data.unwrap_or(usize::MAX),
-                    }
-                    .render(&self.title, code, origin, &mut line);
+                    Marking::for_trace(trace, &notes).render(&self.title, code, origin, &mut line);
                 }
             }
             RegionKind::FastExit { trace, exit } => {

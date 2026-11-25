@@ -3,13 +3,16 @@ code <module> name=<module> file=decorated_function.py line=1
   slots: r0 .locals
   consts:
     K0 = 1
-    K1 = (1,)
+    K1 = (1,) [refs K0]
     K2 = 'e'
-    K3 = <code f.__annotate__>
+    K3 = <code f.__annotate__> [child 0]
     K4 = spec{base r9, cells 0}
-    K5 = <code f>
+    K5 = <code f> [child 1]
     K6 = spec{DEFAULTS|KWDEFAULTS|ANNOTATE, base r6, cells 0}
   sites: attr ; global ; call C0; item 0; iter 
+  names: '.locals', 'deco', 'f'
+  children: 2
+  positions: 0:0:1:0:0, 1:1:1:1:5, 2:2:2:0:46, 4:2:2:26:27, 5:2:2:0:46, 8:1:1:1:5, 10:2:2:0:46
   code:
       0     -  ENTER
       1     1  LOAD_NAME r3, N'deco'
@@ -30,6 +33,8 @@ code f.__annotate__ name=__annotate__ file=decorated_function.py line=2
     K0 = 2
     K1 = 'return'
   sites: attr ; global int; call ; item 0; iter 
+  names: '.format', 'format', 'int'
+  positions: 0:2:2:0:0, 1:2:2:0:46, 6:2:2:37:40, 7:2:2:0:46
   code:
       0     2  ENTER
       1     2  BR_CMP_VK r0, K0, GT|IfFalse, -> 5
@@ -44,6 +49,8 @@ code f name=f file=decorated_function.py line=1
   flags=OPTIMIZED|NEWLOCALS|VARARGS|VARKEYWORDS argcount=2 posonly=1 kwonly=2 nlocals=6 framesize=6
   slots: r0 a, r1 b, r2 d, r3 e, r4 c, r5 g
   sites: attr ; global ; call ; item 0; iter 
+  names: 'a', 'b', 'd', 'e', 'c', 'g'
+  positions: 0:1:1:0:0, 1:2:2:42:46
   code:
       0     1  ENTER
       1     2  RETURN_NONE

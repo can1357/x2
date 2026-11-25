@@ -2,9 +2,12 @@ code <module> name=<module> file=async_with.py line=1
   flags=0 argcount=0 posonly=0 kwonly=0 nlocals=1 framesize=2
   slots: r0 .locals
   consts:
-    K0 = <code f>
+    K0 = <code f> [child 0]
     K1 = spec{base r1, cells 0}
   sites: attr ; global ; call ; item 0; iter 
+  names: '.locals', 'f'
+  children: 1
+  positions: 0:0:1:0:0, 1:1:3:0:11
   code:
       0     -  ENTER
       1     1  MAKE_FUNCTION r1, K0, K1
@@ -15,6 +18,8 @@ code f name=f file=async_with.py line=1
   flags=OPTIMIZED|NEWLOCALS|COROUTINE argcount=1 posonly=0 kwonly=0 nlocals=2 framesize=9
   slots: r0 .generator, r1 m
   sites: attr ; global g; call C0; item 0; iter 
+  names: '.generator', 'm', 'g'
+  positions: 0:1:1:0:0, 2:2:2:15:16, 8:3:3:8:9, 9:3:3:8:11, 11:2:2:15:16, 30:0:0:0:0
   code:
       0     1  ENTER
       1     1  RESUME r2, START

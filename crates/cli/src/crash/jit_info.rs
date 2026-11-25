@@ -61,11 +61,11 @@ pub fn encode(snapshot: &Snapshot, out: &mut Writer) {
 /// `JitOptions`.
 fn options(options: &Options, w: &mut Writer) {
     w.flag(1, options.stress);
-    w.uint(2, u64::from(options.dump));
-    w.uint(3, u64::from(options.hotexit));
-    w.uint(4, options.maxmcode as u64);
+    w.uint(2, u64::from(options.dump()));
+    w.uint(3, u64::from(options.hotexit()));
+    w.uint(4, options.maxmcode() as u64);
     w.uint(5, options.seed);
-    let knobs = &options.knobs;
+    let knobs = options.knobs();
     for (set, name) in [
         (knobs.noside, "X2_JIT_NOSIDE"),
         (knobs.noentry, "X2_JIT_NOENTRY"),

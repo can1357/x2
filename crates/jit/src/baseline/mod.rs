@@ -28,7 +28,7 @@
 //! entry slot at once and frees the area when no activation runs, else when the last one
 //! leaves.
 
-use core::cell::{Cell, RefCell};
+use core::cell::{BorrowError, Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use core::ops::Range;
 
@@ -248,6 +248,28 @@ impl Record {
     pub fn offsets(&self) -> &[u32] {
         &self.map_storage
     }
+}
+
+/// Detached values from one baseline record, safe to turn into guest objects.
+pub(crate) struct Inspection {
+    /// Address of the first byte of machine code.
+    pub(crate) address: usize,
+    /// The machine code, including its slow paths and constant pool.
+    pub(crate) bytes: Box<[u8]>,
+    /// Machine-code offset per bytecode word; zero means no start there.
+    pub(crate) map: Vec<u32>,
+    /// Size of the hot machine-code section.
+    pub(crate) hot: usize,
+    /// Offset of the constant pool.
+    pub(crate) pool: usize,
+    /// Generic instruction words and opcode names.
+    pub(crate) generic: Vec<(usize, &'static str)>,
+    /// Inline-cache misses in the current body.
+    pub(crate) misses: usize,
+    /// Number of recompilations attempted for the record.
+    pub(crate) recompiles: usize,
+    /// Bytecode words where a callee can return to baseline code.
+    pub(crate) reentry: Vec<u32>,
 }
 
 /// The runtime stubs of the tier's area and the block they lie in.
@@ -654,8 +676,6 @@ pub struct Tier {
     entry_traces: bool,
     /// Entry countdown restored on capacity eviction (not on an explicit engine flush).
     pub(super) entry_threshold: u16,
-    /// Backedge counter restored when a parked loop loses its compiled body.
-    pub(super) loop_threshold: u16,
     /// `--deopt-stress` ([`Input::deopt`]).
     deopt: bool,
     /// `--baseline=always`: every code object is compiled, whatever its generic share.
@@ -721,7 +741,6 @@ impl Tier {
             resumes: Cell::new(0),
             entry_traces: config.jit,
             entry_threshold: vm::hot::rearm(config, false),
-            loop_threshold: vm::hot::rearm(config, true),
             deopt: config.quicken == vm::state::Quicken::DeoptStress,
             always: config.baseline == vm::state::Baseline::Always,
             list_iterator: vm.rt.ty(BuiltinType::ListIterator).as_ptr().addr(),
@@ -789,6 +808,34 @@ impl Tier {
             .contains_key(&code.as_ptr().addr())
     }
 
+    /// Whether `code` has a baseline record, without panicking on a busy tier.
+    pub(crate) fn try_is_compiled(&self, code: Gc<Code>) -> Result<bool, BorrowError> {
+        Ok(self.state.try_borrow()?.records.contains_key(&code.as_ptr().addr()))
+    }
+
+    /// The current thread has a baseline activation on its native stack.
+    pub(crate) fn has_running_activation(&self) -> bool {
+        self.shared.running.get() > self.parked.get()
+    }
+
+    /// Whether an introspection flush can retire and, when enabled, dump its records.
+    pub(crate) fn can_flush(&self) -> bool {
+        self.state.try_borrow_mut().is_ok_and(|state| {
+            !self.dump || state.records.values().all(|record| record.osr.try_borrow().is_ok())
+        })
+    }
+
+    /// Whether introspection can compile or restore a baseline slot for the code at `code`.
+    pub(crate) fn can_repatch(&self, code: usize) -> bool {
+        self.state.try_borrow_mut().is_ok_and(|state| {
+            state.records.get(&code).is_none_or(|record| {
+                record.osr.try_borrow_mut().is_ok()
+                    && record.generic.try_borrow().is_ok()
+                    && record.reentry.try_borrow().is_ok()
+            })
+        })
+    }
+
     pub(super) fn take_entry_warmup(&self, code: Gc<Code>) -> bool {
         self.state.borrow().records.get(&code.as_ptr().addr())
             .is_some_and(|record| record.entry_warmup_pending.replace(false))
@@ -835,7 +882,7 @@ impl Tier {
         } else {
             Caller::Compiled
         };
-        let slot = self.compile_for(engine, code, caller)?;
+        let slot = self.compile_for(engine, code, caller, false)?;
         // Code with a traced loop is entered by compiled callers through its record only:
         // the entry anchor would send its interpreted callers through the tier too (see
         // `compile_new`). The counter restarts, so the anchor follows once no trace is left.
@@ -856,14 +903,26 @@ impl Tier {
         }
     }
 
-    /// [`Self::compile_entry`] and the OSR compile, for `caller`.
+    /// Compiles prepared and materialised `code` for an interpreted caller, ignoring the
+    /// cost verdict. Returns its slot so the caller can publish an entry anchor.
+    pub(crate) fn compile_now(
+        &self,
+        engine: &dyn JitEngine,
+        code: Gc<Code>,
+    ) -> Option<*const EntrySlot> {
+        self.compile_for(engine, code, Caller::Interpreted, true)
+    }
+
+    /// Entry, floor and OSR compilations, with a possible explicit cost override.
     fn compile_for(
         &self,
         engine: &dyn JitEngine,
         code: Gc<Code>,
         caller: Caller,
+        forced: bool,
     ) -> Option<*const EntrySlot> {
         let key = code.as_ptr().addr();
+        let always = self.always || forced;
         self.retry.set(false);
         self.verdict.set(false);
         if self.shared.flush_pending.get() {
@@ -882,7 +941,7 @@ impl Tier {
             // comprehension ran every later loop's `LOAD_NAME`/`STORE_NAME` as generic steps:
             // +10% on ints_struct with the JIT on, w60-linux).
             if let Caller::Loop(header) = caller
-                && !self.always
+                && !always
                 && let Some(record) = state.records.get(&key)
             {
                 let (cost, saving) = if record.loops.is_empty() {
@@ -903,7 +962,7 @@ impl Tier {
                 let (cost, saving) = record.entry_verdict.get();
                 let debit = usize::from(caller == Caller::Interpreted) * TRANSITION_COST;
                 if matches!(caller, Caller::Interpreted | Caller::Native)
-                    && !self.always
+                    && !always
                     && (cost + debit >= saving || has_traced_loop(code, &record.loops))
                 {
                     self.retry.set(cost < saving + TRANSITION_COST);
@@ -911,11 +970,11 @@ impl Tier {
                 }
                 return Some(&raw const *record.slot);
             }
-            if state.failed || state.refused.contains(&key) {
+            if state.failed || (!forced && state.refused.contains(&key)) {
                 return None;
             }
         }
-        if matches!(caller, Caller::Interpreted | Caller::Native) && !self.always {
+        if matches!(caller, Caller::Interpreted | Caller::Native) && !always {
             let mut state = self.state.borrow_mut();
             if let Some(count) = state.deferred.get_mut(&key) {
                 *count = count.saturating_add(1);
@@ -923,7 +982,10 @@ impl Tier {
                 return None;
             }
         }
-        let compiled = self.compile_new(engine, code, caller);
+        let compiled = self.compile_new(engine, code, caller, always);
+        if forced {
+            return compiled;
+        }
         if self.retry.get() {
             // Lack of free code space does not mean this caller is unprofitable.
             if self.verdict.get() { self.state.borrow_mut().deferred.entry(key).or_insert(0); }
@@ -987,6 +1049,7 @@ impl Tier {
         engine: &dyn JitEngine,
         code: Gc<Code>,
         caller: Caller,
+        always: bool,
     ) -> Option<*const EntrySlot> {
         if !code.is_materialised() || code.canon().len() > MAX_WORDS || code.canon().is_empty() {
             return None;
@@ -1026,27 +1089,54 @@ impl Tier {
         // the loop header directly; through compiled code it would pay a tier transition and
         // the trace entry from a back edge per call (json_encode's `quote`: +4.7% cycles on
         // w54-linux at equal instructions).
-        let traced = matches!(caller, Caller::Interpreted | Caller::Native) && has_traced_loop(code, &loops);
-        let interpreted = caller != Caller::Floor && !self.always && (traced || cost + debit >= saving + credit);
+        let interpreted = caller != Caller::Floor
+            && !always
+            && (cost + debit >= saving + credit
+                || (matches!(caller, Caller::Interpreted | Caller::Native) && has_traced_loop(code, &loops)));
         self.verdict.set(interpreted);
         // Refused only for its caller's tier: a compiled caller's entry trip compiles it.
         self.retry
             .set(interpreted && matches!(caller, Caller::Interpreted | Caller::Native) && cost < saving + TRANSITION_COST);
-        if self.dump {
-            let generic: Vec<String> = assembled
-                .generic
-                .iter()
-                .map(|(pc, op)| format!("{pc}:{op:?}"))
-                .collect();
-            eprintln!(
-                "[baseline] {} {}: {} words, {} bytes ({} hot), cost {cost}+{debit}, saving {saving}+{credit}, generic [{}]",
+        let events = if interpreted {
+            None
+        } else {
+            engine.as_any().downcast_ref::<crate::engine::Engine>()
+                .map(|engine| &engine.events)
+                .filter(|queue| queue.active())
+        };
+        if self.dump || events.is_some() {
+            let generic = core::fmt::from_fn(|f| {
+                for (index, (pc, op)) in assembled.generic.iter().enumerate() {
+                    if index != 0 {
+                        write!(f, " ")?;
+                    }
+                    write!(f, "{pc}:{op:?}")?;
+                }
+                Ok(())
+            });
+            let report = |text: core::fmt::Arguments<'_>| {
+                if self.dump {
+                    eprintln!("[baseline] {text}");
+                }
+                if let Some(queue) = events {
+                    queue.push(text.to_string(), crate::introspect::events::Event::Baseline {
+                        code,
+                        words: code.canon().len(),
+                        bytes: assembled.bytes.len(),
+                        cost: cost + debit,
+                        saving: saving + credit,
+                        generic: assembled.generic.clone(),
+                    });
+                }
+            };
+            report(format_args!(
+                "{} {}: {} words, {} bytes ({} hot), cost {cost}+{debit}, saving {saving}+{credit}, generic [{generic}]",
                 if interpreted { "interpret" } else { "compile" },
                 qualname(code),
                 code.canon().len(),
                 assembled.bytes.len(),
                 assembled.hot,
-                generic.join(" ")
-            );
+            ));
         }
         if interpreted {
             return None;
@@ -1376,14 +1466,14 @@ impl Tier {
         if crate::engine::anchorless(code, offset) || (!self.always && yields_at_once(code, offset as usize)) {
             return None;
         }
-        let entry = self.compile_for(engine, code, Caller::Loop(offset))?;
+        let entry = self.compile_for(engine, code, Caller::Loop(offset), false)?;
         self.body_slot(code, offset, entry)
     }
 
     /// Compile a hot floor without replacing a trace entry. Word one is reached only
     /// after ENTER performed its normal stack checks, clears and counter trip.
     pub(super) fn floor_slot(&self, engine: &dyn JitEngine, code: Gc<Code>) -> Option<*const EntrySlot> {
-        let entry = self.compile_for(engine, code, Caller::Floor)?;
+        let entry = self.compile_for(engine, code, Caller::Floor, false)?;
         self.body_slot(code, 1, entry)
     }
 
@@ -1421,6 +1511,25 @@ impl Tier {
         let pointer = &raw const *slot;
         record.osr.borrow_mut().push(slot);
         Some(pointer)
+    }
+
+    /// Drops `code`'s record after the engine has unpatched its baseline anchors. Running
+    /// machine code keeps the record's data alive until the area is reclaimed.
+    pub(crate) fn drop_record(&self, code: Gc<Code>) -> Result<(), core::cell::BorrowMutError> {
+        let mut state = self.state.try_borrow_mut()?;
+        let Some(record) = state.records.remove(&code.as_ptr().addr()) else {
+            return Ok(());
+        };
+        code.set_baseline(core::ptr::null());
+        if code.jit_slot(code.at(0)) == &raw const *record.slot {
+            code.set_jit_entry(core::ptr::null());
+        }
+        if self.shared.running.get() != 0 {
+            state.retired.push(record);
+        } else {
+            state.retired.clear();
+        }
+        Ok(())
     }
 
     /// Unlink records after their anchors were removed. A full reset drops the area;
@@ -1548,6 +1657,29 @@ impl Tier {
         self.shared
             .running
             .set(self.shared.running.get() - self.parked.take());
+    }
+
+    /// Copies one installed record so a report can allocate guest objects after the borrow ends.
+    pub(crate) fn inspect_code(&self, code: Gc<Code>) -> Result<Option<Inspection>, BorrowError> {
+        let state = self.state.try_borrow()?;
+        let Some(record) = state.records.get(&code.as_ptr().addr()) else {
+            return Ok(None);
+        };
+        let generic = record.generic.try_borrow()?;
+        let reentry = record.reentry.try_borrow()?;
+        // SAFETY: the tier's area owns these committed bytes while its state is borrowed.
+        let bytes = unsafe { core::slice::from_raw_parts(record.start, record.len) };
+        Ok(Some(Inspection {
+            address: record.start.addr(),
+            bytes: Box::from(bytes),
+            map: record.map_storage.to_vec(),
+            hot: record.hot,
+            pool: record.pool,
+            generic: generic.iter().map(|&(word, op)| (word, op.name())).collect(),
+            misses: record.misses.get() as usize,
+            recompiles: usize::from(record.recompiles.get()),
+            reentry: reentry.to_vec(),
+        }))
     }
 
     /// Visits every record, the installed ones (`false`) and those a flush retired while

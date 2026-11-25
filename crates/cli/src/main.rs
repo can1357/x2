@@ -373,6 +373,11 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
     capi::pyos::set_os_hooks(&CAPI_OS_HOOKS);
     napi::install();
     jit::install(vm);
+    if builtins::sys::refresh_builtin_module_names(vm).is_err() {
+        let exception = vm.rt.take_exception();
+        eprint!("{}", vm::traceback::format_exception(vm, exception));
+        return ExitCode::FAILURE;
+    }
     vm::interpreters::set_new_interpreter_hook(|vm| {
         jit::install(vm);
     });

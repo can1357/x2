@@ -15,6 +15,7 @@ pub mod engine;
 pub mod entry;
 pub mod exit;
 pub mod helpers;
+pub(crate) mod introspect;
 pub mod ir;
 pub mod listing;
 pub mod mcode;

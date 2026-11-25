@@ -1,6 +1,7 @@
 //! Host platform primitives shared by the interpreter and native code engines.
 
 pub mod clock;
+pub mod counters;
 #[cfg_attr(target_os = "emscripten", path = "memory/emscripten.rs")]
 pub mod memory;
 #[cfg(all(unix, not(target_os = "emscripten")))]

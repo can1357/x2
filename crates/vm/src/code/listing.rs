@@ -4,7 +4,9 @@
 use core::fmt::{self, Write as _};
 
 use abi::{Ins, Op, Role, SiteKind, Value};
+use compiler::disasm::{write_name_operand, write_site_operand};
 use compiler::{Listing, PositionEntry, Text};
+use fast_hash::{FastMap, FastSet};
 use objects::Gc;
 use objects::string::Str;
 use objects::tuple;
@@ -25,6 +27,9 @@ pub struct CodeListing {
     global: Vec<String>,
     cells: Vec<String>,
     positions: Vec<PositionEntry>,
+    repeated_names: FastSet<usize>,
+    repeated_attr: FastSet<usize>,
+    repeated_global: FastSet<usize>,
     adaptive: bool,
 }
 
@@ -32,19 +37,20 @@ impl CodeListing {
     /// The listing of `code`; `adaptive` adds each site's quickening state
     /// ([`Listing::annotate`]).
     pub fn new(code: Gc<Code>, adaptive: bool) -> Self {
-        let names = Gc::<tuple::Tuple>::downcast(code.names()).map_or_else(Vec::new, |names| {
+        let names: Vec<_> = Gc::<tuple::Tuple>::downcast(code.names()).map_or_else(Vec::new, |names| {
             (0..tuple::len(names))
                 .map(|i| text_of(tuple::item(names, i)))
                 .collect()
         });
+        let attr: Vec<_> = (0..code.attr_site_count()).map(|site| text_of(code.attr_name(site))).collect();
+        let global: Vec<_> = (0..code.global_site_count()).map(|site| text_of(code.global_name(site))).collect();
         Self {
+            repeated_names: repeated_indices(&names),
+            repeated_attr: repeated_indices(&attr),
+            repeated_global: repeated_indices(&global),
             names,
-            attr: (0..code.attr_site_count())
-                .map(|site| text_of(code.attr_name(site)))
-                .collect(),
-            global: (0..code.global_site_count())
-                .map(|site| text_of(code.global_name(site)))
-                .collect(),
+            attr,
+            global,
             cells: code
                 .cells()
                 .iter()
@@ -87,6 +93,19 @@ impl CodeListing {
     }
 }
 
+fn repeated_indices(names: &[String]) -> FastSet<usize> {
+    let mut first = FastMap::default();
+    let mut repeats = FastSet::default();
+    for (index, name) in names.iter().enumerate() {
+        let origin = *first.entry(name.as_str()).or_insert(index);
+        if origin != index {
+            repeats.insert(origin);
+            repeats.insert(index);
+        }
+    }
+    repeats
+}
+
 impl Listing for CodeListing {
     fn words(&self) -> &[Ins] {
         self.code.canon()
@@ -97,19 +116,17 @@ impl Listing for CodeListing {
     }
 
     fn write_symbol(&self, f: &mut fmt::Formatter<'_>, role: Role, index: usize) -> fmt::Result {
-        let missing = String::new();
+        fn at(names: &[String], index: usize) -> &str {
+            names.get(index).map_or("", String::as_str)
+        }
         match role {
-            Role::Name => write!(f, "N'{}'", Text(self.names.get(index).unwrap_or(&missing))),
-            Role::Cell => write!(
-                f,
-                "U{index} {}",
-                Text(self.cells.get(index).unwrap_or(&missing))
-            ),
+            Role::Name => write_name_operand(f, at(&self.names, index), index, self.repeated_names.contains(&index)),
+            Role::Cell => write!(f, "U{index} {}", Text(at(&self.cells, index))),
             Role::Site(SiteKind::Attr) => {
-                write!(f, "@{}", Text(self.attr.get(index).unwrap_or(&missing)))
+                write_site_operand(f, at(&self.attr, index), index, self.repeated_attr.contains(&index))
             }
             Role::Site(SiteKind::Global) => {
-                write!(f, "@{}", Text(self.global.get(index).unwrap_or(&missing)))
+                write_site_operand(f, at(&self.global, index), index, self.repeated_global.contains(&index))
             }
             _ => Ok(()),
         }

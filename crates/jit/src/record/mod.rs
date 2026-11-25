@@ -85,7 +85,7 @@ use vm::js_runtime;
 use vm::quicken::core_word;
 use vm::state::{JIT_DUMP_IR, JIT_DUMP_TRACE};
 
-use crate::engine::{Engine, Knobs, Options, TraceCompiler, TraceStart};
+use crate::engine::{Engine, Knobs, TraceCompiler, TraceStart};
 use crate::ir::ops::{SLOAD_PARENT, SLOAD_TYPECHECK, XLOAD_VALUE, XLOAD_WIDTH};
 use crate::ir::{
     Field, FrameData, IrBuf, IrIns, IrOp, IrRef, IrType, REF_BIAS, SNAP_SYNC, SnapEntry, dump,
@@ -93,7 +93,7 @@ use crate::ir::{
 };
 use crate::opt::loop_::{self, LoopError};
 use crate::opt::mem::Mem;
-use crate::opt::{Folded, Opt};
+use crate::opt::{Folded, Opt, OptFlags};
 use crate::opt::{dce, narrow, pair, sink};
 
 pub use crate::trace::Abort;
@@ -977,12 +977,18 @@ const fn is_kpri(t: IrType) -> bool {
 }
 
 impl Recorder {
+    /// Whether this recording may use dependencies instead of version guards.
+    pub(crate) fn allows_dependencies(&self) -> bool {
+        !self.knobs.nodeps
+    }
+
     /// A recording of the loop `start` in the frame running `code`, or the abort refusing it.
     fn new(
         id: u32,
         vm: &VmThread,
         start: &TraceStart,
         knobs: Knobs,
+        flags: OptFlags,
         describe: bool,
     ) -> RecResult<Self> {
         let entry = start.kind == AnchorKind::Entry;
@@ -1030,7 +1036,7 @@ impl Recorder {
             ),
             None => (0, 0),
         };
-        let mut opt = Opt::new();
+        let mut opt = Opt::with_flags(flags);
         opt.set_mem(Box::new(Mem::new(crate::helpers::table())));
         let mut recorder = Self {
             start: *start,
@@ -6767,15 +6773,12 @@ pub(crate) fn decode(code: Gc<Code>, offset: u32) -> Option<Insn> {
 
 /// The recorder registered as the engine's [`TraceCompiler`]: one recording at a time, the
 /// finished traces handed to the [`Backend`].
+#[derive(Default)]
 pub struct TraceRecorder {
     /// The recording in progress.
     active: RefCell<Option<Box<Recorder>>>,
     /// Recordings started (trace numbers count from 1).
     traces: Cell<u32>,
-    /// `--jit-dump` bits.
-    dump: u8,
-    /// The engine's triage switches, handed to every recording.
-    knobs: Knobs,
     /// Optimiser and assembler, once registered.
     backend: OnceCell<Box<dyn Backend>>,
     /// Finished traces nothing installed (no backend), for inspection.
@@ -6804,22 +6807,6 @@ impl core::fmt::Debug for TraceRecorder {
 }
 
 impl TraceRecorder {
-    /// A recorder with the engine's options and no backend.
-    pub fn new(options: &Options) -> Self {
-        Self {
-            active: RefCell::new(None),
-            traces: Cell::new(0),
-            dump: options.dump,
-            knobs: options.knobs,
-            backend: OnceCell::new(),
-            finished: RefCell::new(Vec::new()),
-            aborts: RefCell::new(Vec::new()),
-            live_roots: RefCell::new(None),
-            refused_natives: Rc::default(),
-            observing_handlers: Rc::default(),
-        }
-    }
-
     /// Registers the optimiser and assembler; the one already registered keeps its place.
     ///
     /// # Errors
@@ -6833,6 +6820,13 @@ impl TraceRecorder {
         self.active
             .try_borrow()
             .map_or(true, |active| active.is_some())
+    }
+
+    /// Whether aborting can acquire the recorder's mutable state.
+    pub(crate) fn can_abort(&self) -> bool {
+        self.active.try_borrow_mut().is_ok()
+            && self.live_roots.try_borrow_mut().is_ok()
+            && self.aborts.try_borrow_mut().is_ok()
     }
 
     /// The finished traces no backend installed, emptied.
@@ -6873,7 +6867,11 @@ impl TraceRecorder {
             End::Abort(reason) => reason,
         };
         *self.live_roots.borrow_mut() = None;
-        if self.dump & JIT_DUMP_TRACE != 0 {
+        if reason == crate::introspect::inline_ir::CAPTURED {
+            engine.abort(&start, reason);
+            return;
+        }
+        if engine.options().dump() & JIT_DUMP_TRACE != 0 {
             let code = Gc::<Str>::downcast(start.code.qualname());
             eprintln!("[jit] recording failed [{} pc {}]: {}", code.map_or_else(|| "?".into(), |s| s.to_string()), start.anchor, reason.0);
         }
@@ -6898,10 +6896,10 @@ impl TraceRecorder {
         } else if recorder.side || recorder.stitch {
             others == 0
         } else {
-            callgs * 100 > (others + callgs) * most
+            most < 100 && callgs * 100 > (others + callgs) * most
         };
         if refused {
-            if self.dump & JIT_DUMP_TRACE != 0 {
+            if engine.options().dump() & JIT_DUMP_TRACE != 0 {
                 let mut ops = recorder.callg_ops.clone().unwrap_or_default();
                 ops.sort_unstable();
                 eprintln!(
@@ -6929,7 +6927,7 @@ impl TraceRecorder {
             ..
         } = recorder;
         if let Err(error) = verify::verify(&ir, Some(crate::helpers::table())) {
-            if self.dump & JIT_DUMP_IR != 0 {
+            if engine.options().dump() & JIT_DUMP_IR != 0 {
                 eprint!("[jit] invalid IR: {error}\n{}", dump::dump(&ir));
             }
             return Err(Abort(invalid_ir(&error)));
@@ -6962,6 +6960,9 @@ impl TraceRecorder {
             let code = trace.start.code;
             let began = std::time::Instant::now();
             let installed = backend.install(engine, trace).map(drop);
+            if installed == Err(crate::introspect::inline_ir::CAPTURED) {
+                return installed;
+            }
             let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
             engine.tally(code, |counters| {
                 counters.compile_nanos = counters.compile_nanos.saturating_add(nanos);
@@ -6969,7 +6970,7 @@ impl TraceRecorder {
             });
             installed
         } else {
-            if self.dump & JIT_DUMP_IR != 0 {
+            if engine.options().dump() & JIT_DUMP_IR != 0 {
                 let text = dump::dump(&trace.ir);
                 crate::listing::write_stdout(&format!("[jit] ir\n{text}"));
             }
@@ -7034,14 +7035,15 @@ impl RecordSink for TraceRecorder {
 }
 
 impl TraceCompiler for TraceRecorder {
-    fn start(&self, _engine: &Engine, vm: &mut VmThread, start: &TraceStart) -> Result<(), Abort> {
+    fn start(&self, engine: &Engine, vm: &mut VmThread, start: &TraceStart) -> Result<(), Abort> {
         if self.recording() {
             return Ok(());
         }
         let id = self.traces.get() + 1;
         self.traces.set(id);
-        let describe = self.dump & JIT_DUMP_TRACE != 0;
-        let mut recorder = Recorder::new(id, vm, start, self.knobs, describe)?;
+        let options = engine.options();
+        let describe = options.dump() & JIT_DUMP_TRACE != 0;
+        let mut recorder = Recorder::new(id, vm, start, options.knobs(), options.opt(), describe)?;
         recorder.refused_natives = Rc::clone(&self.refused_natives);
         recorder.observing_handlers = Rc::clone(&self.observing_handlers);
         *self.live_roots.borrow_mut() = Some(Rc::clone(&recorder.roots));

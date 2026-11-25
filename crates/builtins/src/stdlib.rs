@@ -215,6 +215,7 @@ pub fn register(vm: &mut VmThread) {
     #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_socket", socket::init);
     register_native(vm, "_x2", x2_introspect::init);
+    vm::js_runtime::register_internal(vm, "internal:x2", x2_introspect::js_module);
     register_native(vm, "_x2_http", http::init);
     register_native(vm, "_collections", collections::init);
     register_native(vm, "_contextvars", contextvars::init);

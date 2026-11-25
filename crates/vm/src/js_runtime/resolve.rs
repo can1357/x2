@@ -9,8 +9,8 @@
 //! - **Builtins first.** Bun's alias table for its own target ([`builtin`]): Node's modules
 //!   with and without `node:`, `bun`, `bun:*`, the npm packages Bun replaces (`ws`,
 //!   `undici`, …), and while `bun test` runs, `@jest/globals` and `vitest` (Bun's runtime
-//!   has no `bun:<node module>` names: `bun:fs` does not resolve). x2's `py:` modules and
-//!   its `internal:` library modules resolve to themselves.
+//!   has no `bun:<node module>` names: `bun:fs` does not resolve). x2's `x2:` builtins,
+//!   `py:` modules and `internal:` library modules resolve to themselves.
 //! - **Paths.** `file:` URLs, absolute and relative specifiers are probed as a file (exact,
 //!   then each extension of the request kind's order, then TypeScript's `.js` → `.ts`
 //!   rewrites), then as a directory (`package.json` main fields, then `index`), and last as
@@ -293,6 +293,9 @@ const BUN_ALIASES: &[Alias] = &[
     alias("next/dist/compiled/undici", "undici"),
 ];
 
+/// x2's own public builtins, separate from Bun's compatibility lists.
+const X2_ALIASES: &[Alias] = &[alias("x2:jit", "x2:jit"), alias("x2:code", "x2:code")];
+
 /// `bun test`'s additions (`BUN_TEST_EXTRA_ALIAS_KVS`), active while the runner says so
 /// ([`super::bun_test_native::bun_test_aliases`]).
 const BUN_TEST_ALIASES: &[Alias] = &[alias("@jest/globals", "bun:test"), alias("vitest", "bun:test")];
@@ -311,10 +314,12 @@ pub(crate) fn enable_stream_iter() {
     STREAM_ITER.store(true, Ordering::Relaxed);
 }
 
-/// The builtin module `specifier` names for Bun's runtime, if any (`Alias::get` for the Bun
-/// target).
+/// The builtin module `specifier` names, if any (x2's own and Bun's `Alias::get`).
 pub(crate) fn builtin(specifier: &str) -> Option<&'static str> {
     let find = |table: &[Alias]| table.iter().find(|entry| entry.key == specifier).map(|entry| entry.path);
+    if specifier.starts_with("x2:") {
+        return find(X2_ALIASES);
+    }
     find(COMMON_ALIASES)
         .or_else(|| find(BUN_ALIASES))
         .or_else(|| STREAM_ITER.load(Ordering::Relaxed).then(|| find(ITER_ALIASES)).flatten())
@@ -355,7 +360,7 @@ pub(crate) fn library_specifier(name: &str) -> Option<&str> {
 /// Whether a builtin alias Bun keeps for a third-party package (`ws`, `undici`, …): where x2
 /// has no module for it, the package itself is resolved instead.
 fn is_package_override(name: &str) -> bool {
-    !name.starts_with("node:") && !name.starts_with("bun") && !name.starts_with("internal")
+    !name.starts_with("node:") && !name.starts_with("bun") && !name.starts_with("internal") && !name.starts_with("x2:")
 }
 
 /// Resolves `specifier` for a request of `kind` from the absolute directory `dir` returns.
