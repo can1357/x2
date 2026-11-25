@@ -157,8 +157,10 @@ CPU times and lifetime memory peaks, plus explicit calling-thread cycles and tim
 page-fault count is a native 32-bit count and there is no retired-instruction counter.
 
 Counts of different scopes or sources are not equivalent. Choose a measurement tier with
-command-line flags or JIT controls, for example `off(fn)` and `drop_baseline(fn)` to measure
-the interpreter.
+command-line flags or JIT controls: `off(fn)` keeps `fn` out of traces and
+`compile_baseline(fn)` puts it in the baseline tier. To measure the interpreter, run with
+`--baseline=off` as well as `off(fn)`: a baseline tier compiles a hot loop where it runs,
+so `drop_baseline(fn)` lasts only until then.
 
 ### `x2:code` (JavaScript)
 

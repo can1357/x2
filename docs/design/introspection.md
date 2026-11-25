@@ -285,8 +285,11 @@ const g = functionOf(code);
   `fn(n1, *args)` and `fn(n2, *args)` and returns `(c2 - c1) / (n2 - n1)` instructions
   per iteration, including the loop's increment and compare. `measure_by(counter, fn,
   n1=200_000, n2=1_200_000, *args)` (JS `measureBy`) uses a named counter and otherwise
-  works the same way. The script chooses the tier with CLI flags or JIT controls, for
-  example `_jit.off(fn)` and `drop_baseline(fn)` for the interpreter. The measured calls
+  works the same way. The script chooses the tier with CLI flags or JIT controls:
+  `_jit.off(fn)` keeps `fn` out of traces and `compile_baseline(fn)` puts it in the
+  baseline tier, but an interpreter number needs a `--baseline=off` run, since a baseline
+  tier compiles a hot loop where it runs and `drop_baseline(fn)` lasts only until then.
+  The measured calls
   are native and carry no wrapper frames.
 
 ```python
