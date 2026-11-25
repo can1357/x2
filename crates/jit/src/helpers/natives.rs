@@ -48,6 +48,14 @@ super::js_helpers!(natives;
         IrType::FLT, Effects::PURE),
     /// Read-only dense array search; a hole, descriptor or observable fromIndex declines.
     JS_ARRAY_SEARCH => ("js_array_search", array_search, &[ArgKind::I64, VL, VL, VL], IrType::VAL, Effects::LOAD),
+    /// `includes` of a number (an int or float `val`) over the items of a guarded dense array:
+    /// `SameValueZero`.
+    JS_DENSE_INCLUDES => ("js_dense_includes", dense_includes, &[ArgKind::Ptr, ArgKind::I64, VL],
+        IrType::BOOL, Effects::LOAD),
+    /// `indexOf` (`last` 0) or `lastIndexOf` (1) of a number over the items of a guarded dense
+    /// array: strict equality, the index or -1.
+    JS_DENSE_INDEX => ("js_dense_index", dense_index, &[ArgKind::Ptr, ArgKind::I64, VL, ArgKind::I64],
+        IrType::I64, Effects::LOAD),
     /// Dense shift and in-capacity unshift. A decline never moved an element.
     JS_ARRAY_SHIFT => ("js_array_shift", array_shift, &[TH, VL], IrType::VAL, Effects::STORE.with(Effects::STORE_LIST)),
     JS_ARRAY_UNSHIFT => ("js_array_unshift", array_unshift, &[TH, ArgKind::I64, VL, VL, VL, VL],
@@ -390,6 +398,86 @@ extern "C" fn extreme_step(leaf: JsLeaf, best: f64, value: f64) -> f64 {
 
 extern "C" fn array_search(leaf: JsLeaf, receiver: Value, needle: Value, from: Value) -> u64 {
     leaf.dense_search(receiver, needle, from).to_bits()
+}
+
+/// The immediate int word equal to the float `needle`, else its own bits, which no int word
+/// equals (`-0` gives the word of `0`).
+fn int_word(needle: f64) -> u64 {
+    #[expect(clippy::cast_possible_truncation, reason = "checked to round-trip below")]
+    let whole = needle as i64;
+    #[expect(clippy::cast_precision_loss, reason = "an immediate int converts exactly")]
+    let exact = whole as f64 == needle;
+    exact.then(|| Value::int(whole)).flatten().map_or_else(|| needle.to_bits(), Value::to_bits)
+}
+
+/// The first (or, with `last`, the final) index of the number `needle` (an immediate int or
+/// a float) among `items`, `NaN` matching `NaN` when `nan` is set. A word equal to the
+/// needle's int word (its own for an int, the equal int's for an integral float) matches;
+/// a float word (below the tagged range) also compares as a number (an integral float
+/// item equals an int needle, `-0` equals `0`). The forward scan tests four words per step.
+#[inline(always)]
+fn number_index(items: &[Value], needle: Value, nan: bool, last: bool) -> Option<usize> {
+    #[expect(clippy::cast_precision_loss, reason = "an immediate int converts exactly")]
+    let (word, x) = if needle.is_int() {
+        (needle.to_bits(), needle.as_int() as f64)
+    } else {
+        let x = needle.as_f64();
+        (if x.is_nan() { x.to_bits() } else { int_word(x) }, x)
+    };
+    if x.is_nan() && !nan {
+        return None;
+    }
+    let equal = |item: &Value| {
+        let bits = item.to_bits();
+        bits == word
+            || (bits < Value::TAGGED_MIN && {
+                let f = f64::from_bits(bits);
+                f == x || (nan && f.is_nan() && x.is_nan())
+            })
+    };
+    if last {
+        return items.iter().rposition(equal);
+    }
+    let (blocks, rest) = items.as_chunks::<4>();
+    for (number, block) in blocks.iter().enumerate() {
+        if let Some(index) = block.iter().position(equal) {
+            return Some(4 * number + index);
+        }
+    }
+    rest.iter().position(equal).map(|index| items.len() - rest.len() + index)
+}
+
+/// The items of a guarded dense array.
+///
+/// # Safety
+/// `items` points at `len` initialized item words of a live list the trace guarded dense.
+unsafe fn dense_items<'a>(items: *const Value, len: i64) -> &'a [Value] {
+    let len = usize::try_from(len).unwrap_or(0);
+    if len == 0 {
+        return &[];
+    }
+    // SAFETY: caller contract.
+    unsafe { core::slice::from_raw_parts(items, len) }
+}
+
+/// [`JS_DENSE_INCLUDES`].
+///
+/// # Safety
+/// As [`dense_items`].
+unsafe extern "C" fn dense_includes(items: *const Value, len: i64, needle: Value) -> u64 {
+    // SAFETY: caller contract.
+    let items = unsafe { dense_items(items, len) };
+    u64::from(number_index(items, needle, true, false).is_some())
+}
+
+/// [`JS_DENSE_INDEX`]. `NaN` is never found.
+///
+/// # Safety
+/// As [`dense_items`].
+unsafe extern "C" fn dense_index(items: *const Value, len: i64, needle: Value, last: i64) -> i64 {
+    // SAFETY: caller contract.
+    let items = unsafe { dense_items(items, len) };
+    number_index(items, needle, false, last != 0).map_or(-1, |index| index as i64)
 }
 
 unsafe extern "C" fn array_shift(th: *mut Thread, receiver: Value) -> u64 {

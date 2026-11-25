@@ -346,7 +346,7 @@ fn divisors_keep_floor_semantics_under_every_tier() {
     let (stdout, log) = run(&["--jit=on", "--jit-dump=trace"], program);
     assert_eq!(stdout, DIVISORS);
     assert!(
-        log.contains("speculated divisor varies"),
+        log.contains("speculated value varies"),
         "no speculation was given up:\n{log}"
     );
 }

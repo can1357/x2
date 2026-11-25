@@ -69,6 +69,7 @@ use isa::x64::{Avx, Bmi1, Bmi2, CpuFeatures, Fma, Lzcnt, Popcnt, RegMem, Sse41, 
 
 use super::arm64::{
     fusable_i32_source, fusable_rotate, fusable_u32_source, fusable_value, implied_by_next_abc,
+    is_rounded,
 };
 
 /// The scratch GPR.
@@ -2490,6 +2491,12 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             let src = cx.alloc1(a, FPRS)?;
             guard(cx, Cond::O)?;
             cx.be.e.imul_rri(Width::W64, gpr(dst), TMP, INT_SCALE);
+            if is_rounded(cx.ir, a) {
+                // `floor`/`ceil`/`trunc` output is integral: truncation is exact. NaN and
+                // out-of-range values give the indefinite integer, which fails the range.
+                cx.be.e.cvttsd2si_rr(Width::W64, TMP, xmm(src));
+                return Ok(());
+            }
             guard_plain(cx, Cond::P)?;
             guard_plain(cx, Cond::Ne)?;
             cx.be.e.ucomisd_rr(FTMP, xmm(src));

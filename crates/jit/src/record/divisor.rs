@@ -39,8 +39,9 @@ pub fn refuse(site: usize) {
     });
 }
 
-/// Whether the instruction at address `site` may speculate.
-fn allowed(site: usize) -> bool {
+/// Whether the instruction at address `site` may speculate (also the key filter of
+/// `record::js`'s absent-key proof).
+pub(super) fn allowed(site: usize) -> bool {
     REFUSED.with(|refused| {
         let refused = refused.borrow();
         refused.len() < REFUSED_MAX && !refused.contains(&site)
@@ -87,6 +88,17 @@ pub(super) fn power_of_two(magnitude: f64) -> bool {
     magnitude >= 1.0 && magnitude.is_finite() && magnitude.to_bits() & ((1_u64 << 52) - 1) == 0
 }
 
+/// Emits `guard op a, b` under a snapshot of its own flagged [`SNAP_SPECULATED`] at the
+/// current instruction: hot exits through it refuse the instruction's speculation and
+/// record a root loop again ([`refuse`]).
+pub(super) fn speculated_guard(rec: &mut Recorder, op: IrOp, a: IrRef, b: IrRef) -> RecResult<()> {
+    rec.take_snapshot(rec.pc, SNAP_SPECULATED)?;
+    rec.needsnap = false;
+    rec.guard(op, a, b)?;
+    rec.needsnap = true;
+    Ok(())
+}
+
 /// Specializes a loaded numeric divisor after the caller checked that the proposed
 /// remainder computation is exact for that divisor.
 pub(super) fn guard_loaded(
@@ -105,9 +117,6 @@ pub(super) fn guard_loaded(
         _ => return Ok(y),
     };
     // The guard gets its own snapshot, which tells the engine what a hot exit means.
-    rec.take_snapshot(rec.pc, SNAP_SPECULATED)?;
-    rec.needsnap = false;
-    rec.guard(IrOp::EQ, y, constant)?;
-    rec.needsnap = true;
+    speculated_guard(rec, IrOp::EQ, y, constant)?;
     Ok(constant)
 }

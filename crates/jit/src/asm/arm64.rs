@@ -1481,6 +1481,14 @@ fn fpmath(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     cx.be.emit(Ok(enc::fp1(op, fpr(dst), fpr(src))))
 }
 
+/// Whether `r` is an `FPMATH` `floor`, `ceil` or `trunc`: an integral `flt`, NaN or an
+/// infinity. `CONV flt.int` of it needs no exactness check (both backends).
+pub(super) fn is_rounded(ir: &IrBuf, r: IrRef) -> bool {
+    r >= IrRef::FIRST
+        && ir.op(r) == IrOp::FPMATH
+        && matches!(ir.ins(r).op2, FPM_FLOOR | FPM_CEIL | FPM_TRUNC)
+}
+
 /// An operand that has no allocated use or side exit and can move to its consumer.
 pub(super) fn fusable_value<B: Backend>(cx: &Asm<'_, B>, r: IrRef) -> Option<IrIns> {
     if r < IrRef::FIRST || r <= cx.fuseref || cx.used(r) {
@@ -2457,6 +2465,34 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
                 .emit(enc::shift_imm(Shift::Asr, Width::X, TMP, gpr(dst), 17))?;
             cx.be
                 .emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), gpr(src), 17))
+        }
+        (IrType::FLT, IrType::INT) if is_rounded(cx.ir, a) => {
+            // `floor`/`ceil`/`trunc` output is integral: convert with the same rounding
+            // straight from the unrounded operand when nothing else needs the rounded value
+            // (one `fcvtms`/`fcvtps`/`fcvtzs`), else truncate the rounded value. Both give 0
+            // for NaN, so an unordered self-compare exits; infinities saturate past the range.
+            let dst = cx.dest(r, GPRS)?;
+            let (op, src) = match fusable_value(cx, a) {
+                Some(round) => {
+                    let op = match round.op2 {
+                        FPM_FLOOR => FpInt::Fcvtms,
+                        FPM_CEIL => FpInt::Fcvtps,
+                        _ => FpInt::Fcvtzs,
+                    };
+                    (op, cx.alloc1(round.ref1(), FPRS)?)
+                }
+                None => (FpInt::Fcvtzs, cx.alloc1(a, FPRS)?),
+            };
+            guard(cx, Cond::Ne)?;
+            cx.be.emit(enc::cmp(Width::X, TMP2, TMP, Shift::Lsl, 0))?;
+            cx.be
+                .emit(enc::shift_imm(Shift::Asr, Width::X, TMP2, gpr(dst), 17))?;
+            cx.be
+                .emit(enc::shift_imm(Shift::Lsl, Width::X, gpr(dst), TMP, 17))?;
+            guard(cx, Cond::Vs)?;
+            cx.be
+                .emit(Ok(enc::fcmp(false, fpr(src), Some(fpr(src)))))?;
+            cx.be.emit(enc::fp_to_int(op, Width::X, TMP, fpr(src)))
         }
         (IrType::FLT, IrType::INT) => {
             let dst = cx.dest(r, GPRS)?;

@@ -1,5 +1,6 @@
 //! `map.keys().next().value` and the Map/Set values variants. Record both ordinary
 //! calls until the property read: a partial trace must leave real objects in the frame.
+//! The three instructions may run in an inlined frame (a method's body); they all stay in it.
 
 use abi::{Op, Value};
 use objects::dict::{self, Dict};
@@ -29,12 +30,14 @@ pub(super) struct Candidate {
     at: u32,
     count: u32,
     callgs: u32,
+    /// Inlined frames when the producer recorded: the three instructions stay in its frame.
+    depth: usize,
     next: Option<Next>,
 }
 
 /// The producer callee, its definition, receiver and private table are already guarded.
 pub(super) fn producer(rec: &mut Recorder, insn: &Insn, table: IrRef, values: bool) {
-    if insn.op != Op::CALL_METHOD || insn.c != 0 || !rec.frames.is_empty()
+    if insn.op != Op::CALL_METHOD || insn.c != 0
         || rec.elided.is_some() || rec.snap_override.is_some() || access::runtime(rec).heap().alloc_observed()
     {
         return;
@@ -59,14 +62,17 @@ pub(super) fn producer(rec: &mut Recorder, insn: &Insn, table: IrRef, values: bo
     }
     rec.iter_first = Some(Candidate {
         group: Group { start: rec.ir.nins(), slots: rec.slots.clone(), pc: insn.pc },
-        table, values, method_name, at: get.pc, count: rec.count + 3, callgs: rec.callgs, next: None,
+        table, values, method_name, at: get.pc, count: rec.count + 3, callgs: rec.callgs,
+        depth: rec.frames.len(), next: None,
     });
 }
 
 /// Called only for the native `next` whose definition matches the actual receiver's brand.
 pub(super) fn observe_step(rec: &mut Recorder, insn: &Insn, iterator: Value, callee: Value, def: &'static MethodDef) {
     let Some(plan) = &rec.iter_first else { return };
-    if insn.next != plan.at || rec.count + 1 != plan.count || rec.callgs != plan.callgs || !rec.frames.is_empty() {
+    if insn.next != plan.at || rec.count + 1 != plan.count || rec.callgs != plan.callgs
+        || rec.frames.len() != plan.depth
+    {
         return;
     }
     let Some((proto, index, function)) = js_runtime::collection_next_slot(access::runtime(rec), iterator, plan.method_name)
@@ -80,8 +86,8 @@ pub(super) fn observe_step(rec: &mut Recorder, insn: &Insn, iterator: Value, cal
 pub(super) fn consume(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     let Some(plan) = rec.iter_first.take() else { return Ok(false) };
     let Some(next) = plan.next else { return Ok(false) };
-    if insn.pc != plan.at || rec.count != plan.count || rec.callgs != plan.callgs || !rec.frames.is_empty()
-        || dict::keys_version(access::runtime_mut(rec), next.proto) != next.version
+    if insn.pc != plan.at || rec.count != plan.count || rec.callgs != plan.callgs
+        || rec.frames.len() != plan.depth || dict::keys_version(access::runtime_mut(rec), next.proto) != next.version
     {
         return Ok(false);
     }

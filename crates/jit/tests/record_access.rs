@@ -2943,7 +2943,9 @@ fn python_wide_arithmetic_truth_and_value_equality() {
         traces.join("\n")
     );
     let traces = fixture.traces("string_value_eq", 100, int(100));
-    assert_lowered("str equality as a value", &traces, &["call:str_eq"]);
+    // Against a short Latin-1 constant: one 8-byte data load, no `str_eq` call.
+    assert_lowered("str equality as a value", &traces, &["i64 XLOAD"]);
+    assert!(traces.iter().all(|ir| !ir.contains("call:str_eq")), "{}", traces.join("\n"));
     let chars = fixture.traces("indexed_character_eq", 100, int(150));
     assert_lowered("Latin-1 character equality", &chars, &["u8 XLOAD"]);
     assert!(chars.iter().all(|ir| !ir.contains("call:str_eq")), "{}", chars.join("\n"));

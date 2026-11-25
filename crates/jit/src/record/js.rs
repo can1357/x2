@@ -628,8 +628,9 @@ fn int_arithmetic(
                 return rec.kflt(-0.0);
             }
             let product = rec.emit(guarded, int, x.0, y.0)?;
-            if x == y {
-                // A square is `-0` for no int: its zero needs no sign guard.
+            if x == y || (x.is_const() && a > 0) || (y.is_const() && b > 0) {
+                // A square is `-0` for no int, nor is a product with a positive constant
+                // factor (its zero is `+0 * k`): no sign guard.
                 return Ok(product);
             }
             if exact == 0 {
@@ -1262,8 +1263,15 @@ fn guard_key_name(rec: &mut Recorder, key: Operand) -> RecResult<()> {
 
 /// Proves absence on the live template rather than specializing the trace to one
 /// receiver's shape. A collision or an unhashed string must take normal lookup.
+///
+/// The filter guard is speculative (`divisor::speculated_guard`): keys that vary at the
+/// site collide with the template's keys for some hash seeds, and a hot collision exit
+/// would leave the loop for a side trace on every such key. It refuses the site instead;
+/// the root records again with the probe ([`guard_dict_presence`]).
 fn guard_shape_miss(rec: &mut Recorder, receiver: IrRef, map: Gc<Dict>, key: Operand) -> RecResult<bool> {
-    if !Gc::<Str>::exact(key.value(rec)).is_some_and(|text| dict::shape_excludes(map, text)) {
+    if !Gc::<Str>::exact(key.value(rec)).is_some_and(|text| dict::shape_excludes(map, text))
+        || !super::divisor::allowed(rec.code().at(rec.pc).addr())
+    {
         return Ok(false);
     }
     let zero = rec.ki64(0)?;
@@ -1280,7 +1288,71 @@ fn guard_shape_miss(rec: &mut Recorder, receiver: IrRef, map: Gc<Dict>, key: Ope
     let shifted = rec.emit(IrOp::BSHR, IrType::I64, bits.0, shift.0)?;
     let one = rec.ki64(1)?;
     let candidate = rec.emit(IrOp::BAND, IrType::I64, shifted.0, one.0)?;
-    rec.guard(IrOp::EQ, candidate, zero)?;
+    super::divisor::speculated_guard(rec, IrOp::EQ, candidate, zero)?;
+    Ok(true)
+}
+
+/// Most slots of a [`guard_table_miss`] table (8-byte hashes).
+const MISS_TABLE_MAX: usize = 256;
+
+/// Proves a dynamic string key absent from a dict whose key set the trace fixes (a shape or
+/// keys-version guard, invariant for a constant prototype or a loop-invariant receiver):
+/// the recorder hashes the dict's keys into a table of their full hashes indexed by the low
+/// bits, collision-free at a power-of-two size, empty slots `-1` (the uncached-hash
+/// sentinel the key's own guard excludes). The key is absent when its slot holds another
+/// hash: `and`, one load and a compare, no probe loop and no speculation. A key whose full
+/// hash matches exits. Declines (`false`) for keys that are not exact hashed strs.
+fn guard_table_miss(rec: &mut Recorder, receiver: IrRef, map: Gc<Dict>, key: Operand) -> RecResult<bool> {
+    let Some(name) = Gc::<Str>::exact(key.value(rec)) else { return Ok(false) };
+    let Some(wanted) = string::cached_hash(name) else { return Ok(false) };
+    let rt = access::runtime_mut(rec);
+    let mut hashes = Vec::with_capacity(dict::len(map));
+    let mut cursor = 0;
+    while let Some((k, _)) = dict::next_item(map, &mut cursor) {
+        let Some(text) = Gc::<Str>::exact(k) else { return Ok(false) };
+        hashes.push(string::hash(rt, text));
+    }
+    if hashes.contains(&wanted) || !access::specialize_dict_layout(rec, receiver, map) {
+        return Ok(false);
+    }
+    let Some(size) = (3..=MISS_TABLE_MAX.trailing_zeros())
+        .map(|bits| 1_usize << bits)
+        .filter(|&size| size >= 2 * hashes.len())
+        .find(|&size| {
+            let mut used = vec![false; size];
+            hashes.iter().all(|&h| !core::mem::replace(&mut used[h as usize & (size - 1)], true))
+        })
+    else {
+        return Ok(false);
+    };
+    if !access::guard_dict_keys(rec, receiver, map)? {
+        return Ok(false);
+    }
+    let mut table = vec![-1_i64; size];
+    for &h in &hashes {
+        table[h as usize & (size - 1)] = h;
+    }
+    let bytes = objects::bytes::new_zeroed(access::runtime_mut(rec), size * 8).map_err(|_| {
+        access::runtime_mut(rec).clear_exception();
+        Abort("absent-key table allocation")
+    })?;
+    // SAFETY: the fresh, unpublished bytes object holds `size * 8` zeroed payload bytes; its
+    // payload is 8-aligned (a 32-byte header in a 16-byte granule).
+    unsafe {
+        core::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), objects::bytes::data_ptr(bytes), size * 8);
+    }
+    let owner = bytes.value(access::runtime(rec));
+    let owner = rec.kobj(owner)?;
+    let data = rec.emit(IrOp::FREF, IrType::PTR, owner.0, Field::BytesData as u16)?;
+    let name = key.load(rec)?;
+    let hash = rec.emit(IrOp::FLOAD, IrType::I64, name.0, Field::StrHash as u16)?;
+    let uncached = rec.ki64(-1)?;
+    rec.guard(IrOp::NE, hash, uncached)?;
+    let mask = rec.ki64((size - 1) as i64)?;
+    let index = rec.emit(IrOp::BAND, IrType::I64, hash.0, mask.0)?;
+    let at = access::aref(rec, data, index)?;
+    let stored = rec.emit(IrOp::XLOAD, IrType::I64, at.0, 3 | crate::ir::ops::XLOAD_READONLY)?;
+    rec.guard(IrOp::NE, stored, hash)?;
     Ok(true)
 }
 
@@ -1312,7 +1384,7 @@ fn guard_dict_presence(
             if access::js_own_probe(rec, map, receiver, key.value(rec), Some(slot), false)?.is_some() {
                 return Ok(());
             }
-        } else if access::guard_dict_miss(rec, receiver, map, slot)? {
+        } else if guard_table_miss(rec, receiver, map, key)? || access::guard_dict_miss(rec, receiver, map, slot)? {
             return Ok(());
         }
     }

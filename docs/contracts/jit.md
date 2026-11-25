@@ -785,7 +785,7 @@ now; a loop that runs past 4056 passes during an import is traced.
   accumulator crossed 2**46), the root is retired at once: its
   re-recording reads the slot as a wide int (`Trace::int_slots`). A hot exit of a root loop
   through a snapshot flagged `SNAP_DICT_GET_MISS` or `SNAP_SPECULATED` (a `dict.get` recorded
-  missing now hits; a speculated divisor varies, below) retires the root once per anchor for
+  missing now hits; a speculated divisor or absent-key filter bit varies, below) retires the root once per anchor for
   *retraining* (`Engine::retrain`): the give-up is counted like any other, but the anchor's
   counter is parked at 1, so its next arrival records again. A wait of the penalty would let
   the interpreter run the loop, calls included, until the entry anchors of the functions the
@@ -1806,7 +1806,8 @@ Map or Set, the recorder keeps both allocations until it reaches the property re
 If all intermediate registers die there, the trace retains the producer's lookup,
 callee and table guards, checks the heap's allocation-observer flag and the branded
 prototype `next` data slot and definition, then reads the first live key or value
-(`js_table_first`). A fresh iterator cannot have been shadowed or reparented, and the
+(`js_table_first`). The chain may sit in an inlined callee (a method such as an LRU's
+`put`); its three instructions must all record in that frame. A fresh iterator cannot have been shadowed or reparented, and the
 branded step creates a result with its own `value`, including `undefined` on exhaustion.
 Replacement guards resume at the producer call with its original call window. An
 escaping iterator/result, `entries()` pair, or incomplete chain stays materialized.
@@ -1990,6 +1991,14 @@ instruction's address (`record::refuse_divisor`, a per-thread hint table of at m
 sites; a stale address only costs that site the speculation), no later recording of that
 instruction speculates, and a root loop trace is retired once for retraining (§10.5), so its
 loop body divides instead of leaving through the guard and a side trace at every pass.
+The engine logs the retraining as `speculated value varies`.
+
+The JS absent-key proof on a literal template (`record/js.rs` `guard_shape_miss`: the key's
+hash bit is clear in the template's 16-bit `frozen.key_filter`) guards that bit under the same
+flagged snapshot and the same per-instruction refusal: keys that vary at the site collide with
+the template's keys for some hash seeds (string hashes are randomized per process), and a hot
+collision exit refuses the site and retrains the root, which then proves absence with the
+dict probe (`DPROBE`) for every key instead of a side trace per colliding pass.
 
 Floating JS Number `%` also uses this guard for a loaded immediate power-of-two divisor.
 Its reduction scales the dividend's magnitude by the exact reciprocal, truncates, and

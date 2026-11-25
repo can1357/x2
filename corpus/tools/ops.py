@@ -56,6 +56,8 @@ OPS = {
     "arr[i]=": ("const a = [1, 2, 3, 4, 5, 6, 7, 8];", "a[i & 7] = i;", "a[3]"),
     "arr.length": ("const a = [1, 2, 3];", "t += a.length;", "t"),
     "arr.includes": ("const a = [1, 2, 3, 4, 5, 6, 7, 8];", "if (a.includes(i & 15)) t++;", "t"),
+    "arr.includes wide": ("const a = [1, 20, 300, 4000, 5, 60, 7, 8000];", "if (a.includes(i & 15)) t++;", "t"),
+    "arr.includes f64": ("const a = [1.5, 2, 3, 4, 5, 6, 7, 8];", "if (a.includes(i & 15)) t++;", "t"),
     "arr.indexOf": ("const a = [1, 2, 3, 4, 5, 6, 7, 8];", "t += a.indexOf(i & 15);", "t"),
     "arr.shift+push": ("const a = [1, 2, 3, 4];", "a.push(i); t += a.shift();", "t"),
     "map.get": ("const m = new Map([[1, 2], [3, 4]]);", "t += m.get(1);", "t"),

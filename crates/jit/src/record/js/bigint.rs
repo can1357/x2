@@ -40,7 +40,7 @@ use crate::record::{Abort, Group, Insn, Mode, RecResult, Recorder, Scratch, acce
 
 /// A `BigInt` value as the recorder lowers it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Big {
+pub(in crate::record) enum Big {
     /// Fits a machine word: the unboxed lowering.
     Word(i64),
     /// Beyond a machine word: the helpers.
@@ -53,7 +53,7 @@ fn bigint_type(rec: &Recorder) -> Option<Gc<Type>> {
 }
 
 /// What `value` is when it is a `BigInt`.
-pub(super) fn classify(rec: &Recorder, value: Value) -> Option<Big> {
+pub(in crate::record) fn classify(rec: &Recorder, value: Value) -> Option<Big> {
     if value.kind() != Kind::Obj || Some(access::runtime(rec).type_of(value)) != bigint_type(rec) {
         return None;
     }
@@ -109,6 +109,12 @@ fn value(rec: &mut Recorder, operand: Operand) -> RecResult<IrRef> {
     }
     let r = object(rec, operand)?;
     rec.boxed(r)
+}
+
+/// The `BigInt` in register `slot` (the caller checked its value with [`classify`]) as a
+/// `val`, its type guarded: the result of `BigInt(x)`, which returns a `BigInt` `x` itself.
+pub(in crate::record) fn identity_operand(rec: &mut Recorder, slot: usize) -> RecResult<IrRef> {
+    value(rec, Operand::reg(slot))
 }
 
 /// The word-sized `BigInt` operand whose value is `n` now as an `i64`.

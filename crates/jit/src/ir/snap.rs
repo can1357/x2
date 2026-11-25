@@ -15,7 +15,8 @@ pub const SNAP_DICT_GET_MISS: u8 = 0x02;
 
 /// A guard that a value the trace loaded still is what it was at recording.
 ///
-/// The value is the divisor of a `//` or `%` (`record::divisor`). Hot exits through it mean
+/// The value is the divisor of a `//` or `%` (`record::divisor`) or the key-filter bit of
+/// an absent JS key (`record::js`). Hot exits through it mean
 /// the value varies: the site stops speculating, and a root loop is recorded again once;
 /// restoring the snapshot is unchanged.
 pub const SNAP_SPECULATED: u8 = 0x80;

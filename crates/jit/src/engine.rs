@@ -3558,8 +3558,8 @@ impl Engine {
             && self.start_chain(&trace) < START_CHAIN_MAX;
         let exhausted_start = no_progress && !start_chain;
         if hot && snapshot.speculated {
-            // The divisor the recording speculated on varies: the instruction (where the
-            // exit resumes) divides in every later recording.
+            // The value the recording speculated on varies (a divisor, an absent key's
+            // filter bit): the instruction (where the exit resumes) no longer speculates.
             crate::record::refuse_divisor(resume.addr());
         }
         // SAFETY: restore published this exit's live frame and its slots above.
@@ -3588,7 +3588,7 @@ impl Engine {
             // A wrong divisor speculation likewise: the fresh root divides in its loop body
             // instead of leaving it through the guard and a side trace at every pass.
             let reason = if snapshot.speculated {
-                "speculated divisor varies"
+                "speculated value varies"
             } else {
                 "dict.get miss guard became hot"
             };

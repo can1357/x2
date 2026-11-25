@@ -652,9 +652,16 @@ fn inline_receiver(
         return Ok(None);
     };
     if matches!(leaf, JsLeaf::ArrayIncludes | JsLeaf::ArrayIndexOf | JsLeaf::ArrayLastIndexOf)
-        && args.len() == 1 && rec.value(args.start).is_int()
+        && args.len() == 1
     {
-        return integer_search_table(rec, leaf, slot, receiver, args.start);
+        if rec.value(args.start).is_int()
+            && let Some(found) = integer_search_table(rec, leaf, slot, receiver, args.start)?
+        {
+            return Ok(Some(found));
+        }
+        if let Some(found) = number_search(rec, leaf, slot, receiver, args.start)? {
+            return Ok(Some(found));
+        }
     }
     match leaf {
         JsLeaf::ArrayShift if Gc::<List>::exact(receiver).is_some_and(|l| list::len(l) <= 8) => {
@@ -809,6 +816,41 @@ fn integer_search_table(
     let bits = rec.emit(IrOp::BSHR, IrType::I64, table.0, shift.0)?;
     let code = rec.emit(IrOp::BAND, IrType::I64, bits.0, limit.0)?;
     let index = rec.emit(IrOp::SUB, IrType::I64, code.0, one.0)?;
+    rec.emit(IrOp::CONV, IrType::INT, index.0, conv_mode(IrType::I64, IrType::INT)).map(Some)
+}
+
+/// `includes`/`indexOf`/`lastIndexOf` of a number on a dense exact array (no holes, no
+/// indexed accessors: the guarded `hdr.aux` word is zero): one read-only scan of the item
+/// words ([`natives::JS_DENSE_INCLUDES`], [`natives::JS_DENSE_INDEX`]) with the boxed needle.
+/// Numbers compare numerically whatever their representation (an int item, an integral
+/// float item); `includes` finds `NaN` (`SameValueZero`), the index searches never do; `-0`
+/// equals `0`. Other items never equal a number. `None` for other receivers or needles.
+fn number_search(
+    rec: &mut Recorder,
+    leaf: JsLeaf,
+    slot: usize,
+    receiver: Value,
+    needle_slot: usize,
+) -> RecResult<Option<IrRef>> {
+    let dense = Gc::<List>::exact(receiver).is_some_and(|items| items.header().aux() == 0);
+    let target = rec.value(needle_slot);
+    if !dense || !(target.is_int() || target.is_float()) {
+        return Ok(None);
+    }
+    let needle = rec.get(needle_slot)?;
+    if !matches!(rec.ty(needle), IrType::INT | IrType::FLT) {
+        return Ok(None);
+    }
+    let array = rec.get(slot)?;
+    access::guard_dense_list(rec, array)?;
+    let len = rec.emit(IrOp::FLOAD, IrType::I64, array.0, Field::ListLen as u16)?;
+    let storage = rec.emit(IrOp::FLOAD, IrType::PTR, array.0, Field::ListItems as u16)?;
+    let needle = rec.boxed(needle)?;
+    if leaf == JsLeaf::ArrayIncludes {
+        return helpers::call(rec, natives::JS_DENSE_INCLUDES, &[storage, len, needle]).map(Some);
+    }
+    let last = rec.ki64(i64::from(leaf == JsLeaf::ArrayLastIndexOf))?;
+    let index = helpers::call(rec, natives::JS_DENSE_INDEX, &[storage, len, needle, last])?;
     rec.emit(IrOp::CONV, IrType::INT, index.0, conv_mode(IrType::I64, IrType::INT)).map(Some)
 }
 

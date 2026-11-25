@@ -267,6 +267,22 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         if callee == result && (1..=3).contains(&insn.c) {
             return constructor_result(rec, insn, callee_slot, callee);
         }
+        // `BigInt(x)` of a `BigInt` returns `x` itself (`js_runtime::bigint`'s `construct`).
+        // As a generic step it refused traces whose inlined callee converts (edigits).
+        // SAFETY: this is the active recording's live runtime.
+        let bigint = unsafe { vm::VmThread::from_rt_ref(rt) }.registered_type(&vm::js_runtime::JS_BIGINT_TYPE);
+        if insn.c == 1
+            && let Some(class) = bigint
+            && callee == class.value(rt)
+            && super::js::bigint::classify(rec, rec.value(insn.b)).is_some()
+        {
+            let callee_ref = value_ref(rec, callee_slot)?;
+            guard_identity(rec, callee_ref, callee)?;
+            guard_constructor_class(rec, class)?;
+            let argument = super::js::bigint::identity_operand(rec, insn.b)?;
+            rec.set(insn.a, argument);
+            return Ok(());
+        }
     }
     call_leaf(rec, insn, callee_slot, insn.b..insn.b + insn.c)
 }

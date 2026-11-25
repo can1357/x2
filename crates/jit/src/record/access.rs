@@ -5070,6 +5070,9 @@ fn str_build(rec: &mut Recorder, parts: &[IrRef]) -> RecResult<IrRef> {
 /// a canonical str of one code point below U+0100 has width 1 (`state & 6 == 0`), and its
 /// first unit is that code point (`str.data` is readable for every str; a longer str fails
 /// the length term whatever byte it holds there).
+/// Against a constant Latin-1 str of 2 to 8 units and a typed inline `str` (no
+/// [`Str::PREFIX_FLAG`], guarded): compare `(length ^ n) | (state & 6) | ((word0 & mask) ^ k)`
+/// with zero, where `word0` is the first 8 data bytes ([`latin1_word_equal`]).
 /// Otherwise compare the pure `str_eq` helper's result with `True`.
 pub(super) fn str_equal(
     rec: &mut Recorder,
@@ -5126,8 +5129,66 @@ pub(super) fn str_equal(
         let key = rec.emit(IrOp::BOR, IrType::I64, shape.0, unit_bits.0)?;
         return Ok([key, zero]);
     }
+    if let Some(key) = latin1_word_equal(rec, (a, va), (b, vb))? {
+        let zero = ki64(rec, 0)?;
+        return Ok([key, zero]);
+    }
     let outcome = helpers::call(rec, helpers::STR_EQ, &[a, b])?;
     Ok([outcome, rec.kval(Value::TRUE)?])
+}
+
+/// [`str_equal`] of a typed `str` against a constant Latin-1 str of 2 to 8 units: an `i64`
+/// that is zero exactly when they are equal, or `None` for other operands.
+///
+/// Every str allocation spans at least 48 bytes (a 40-byte header plus a terminated tail in
+/// 16-byte size classes), so the 8-byte load at `str.data` stays inside the object whatever
+/// its length; the length term decides for every other length. A canonical str equal to a
+/// Latin-1 constant has width 1 (`state & 6 == 0`). An append-buffer str keeps a pointer
+/// after its first byte: the guard on [`Str::PREFIX_FLAG`] exits for it (a recording that
+/// sees one keeps `str_eq`).
+fn latin1_word_equal(
+    rec: &mut Recorder,
+    (a, va): (IrRef, Value),
+    (b, vb): (IrRef, Value),
+) -> RecResult<Option<IrRef>> {
+    let constant = |rec: &mut Recorder, r: IrRef, value: Value| {
+        if !r.is_const() || rec.ir().op(r) != IrOp::KOBJ {
+            return None;
+        }
+        Gc::<Str>::exact(value)
+            .and_then(|text| objects::string::narrow_units(&text).map(<[u8]>::to_vec))
+            .filter(|bytes| (2..=8).contains(&bytes.len()))
+    };
+    let (other, observed, bytes) = match (constant(rec, b, vb), constant(rec, a, va)) {
+        (Some(bytes), _) => (a, va, bytes),
+        (None, Some(bytes)) => (b, vb, bytes),
+        (None, None) => return Ok(None),
+    };
+    let inline = Gc::<Str>::exact(observed).is_some_and(|text| text.has_inline_units());
+    if other.is_const() || rec.ir().ty(other).base() != IrType::STR || !inline {
+        return Ok(None);
+    }
+    let mut raw = [0_u8; 8];
+    raw[..bytes.len()].copy_from_slice(&bytes);
+    let expected = ki64(rec, i64::from_le_bytes(raw))?;
+    let mask = ki64(rec, if bytes.len() == 8 { -1 } else { (1_i64 << (8 * bytes.len())) - 1 })?;
+    let count = ki64(rec, bytes.len() as i64)?;
+    let state = rec.emit(IrOp::FLOAD, IrType::U32, other.0, Field::StrState as u16)?;
+    let state = rec.emit(IrOp::CONV, IrType::I64, state.0, conv_mode(IrType::U32, IrType::I64))?;
+    let prefix = ki64(rec, i64::from(Str::PREFIX_FLAG))?;
+    let indirect = rec.emit(IrOp::BAND, IrType::I64, state.0, prefix.0)?;
+    let zero = ki64(rec, 0)?;
+    rec.guard(IrOp::EQ, indirect, zero)?;
+    let len = rec.emit(IrOp::FLOAD, IrType::I64, other.0, Field::StrLength as u16)?;
+    let data = rec.emit(IrOp::FREF, IrType::PTR, other.0, Field::StrData as u16)?;
+    let word = rec.emit(IrOp::XLOAD, IrType::I64, data.0, XLOAD_WORD | XLOAD_READONLY)?;
+    let word = rec.emit(IrOp::BAND, IrType::I64, word.0, mask.0)?;
+    let unit_bits = rec.emit(IrOp::BXOR, IrType::I64, word.0, expected.0)?;
+    let length_bits = rec.emit(IrOp::BXOR, IrType::I64, len.0, count.0)?;
+    let wide_mask = ki64(rec, 6)?;
+    let wide_bits = rec.emit(IrOp::BAND, IrType::I64, state.0, wide_mask.0)?;
+    let shape = rec.emit(IrOp::BOR, IrType::I64, length_bits.0, wide_bits.0)?;
+    rec.emit(IrOp::BOR, IrType::I64, shape.0, unit_bits.0).map(Some)
 }
 
 /// `A = x + y` of exact strs (`insn` an `ADD` form; `x` the left operand's typed ref, `a`,
