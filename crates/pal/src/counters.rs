@@ -13,7 +13,7 @@ macro_rules! counters {
             /// All counter keys in report order, including ones unavailable on this host.
             pub const ALL: &'static [Self] = &[$(Self::$variant),+];
 
-            /// The counter's snake_case record key.
+            /// The counter's `snake_case` record key.
             pub const fn key(self) -> &'static str {
                 match self {
                     $(Self::$variant => $key),+
@@ -144,7 +144,7 @@ impl Snapshot {
         self.values[counter as usize]
     }
 
-    fn set(&mut self, counter: Counter, value: Option<u64>) {
+    const fn set(&mut self, counter: Counter, value: Option<u64>) {
         self.values[counter as usize] = value;
     }
 }
@@ -233,7 +233,7 @@ mod platform {
     }
 
     fn ns(ticks: u64) -> Option<u64> {
-        #[allow(deprecated)] // Only the timebase is needed, already bound by libc.
+        #[expect(deprecated, reason = "only the timebase is needed, already bound by libc")]
         static TIMEBASE: LazyLock<Option<(u128, u128)>> = LazyLock::new(|| {
             let mut info = MaybeUninit::<libc::mach_timebase_info>::uninit();
             // SAFETY: writes a mach_timebase_info on success.

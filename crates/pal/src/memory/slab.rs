@@ -16,7 +16,9 @@ mod platform {
 
     /// Maps `[base + offset, base + offset + len)` of a reservation with `MAP_JIT` (read,
     /// write and execute; this thread's `pthread_jit_write_protect_np` state decides which
-    /// of write and execute applies). Darwin refuses `MAP_JIT | MAP_FIXED` (`EINVAL`), and
+    /// of write and execute applies).
+    ///
+    /// Darwin refuses `MAP_JIT | MAP_FIXED` (`EINVAL`), and
     /// unmapping the range to map it again at a hint leaves a hole another thread's mapping
     /// can take. So a fresh `MAP_JIT` chunk is mapped anywhere and copied over the range by
     /// `mach_vm_remap` with `VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE`: the kernel replaces the
@@ -102,10 +104,12 @@ mod platform {
     }
 
     /// Switches this thread between writing (`writable`) and executing `MAP_JIT` memory.
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "the signature is shared with the mprotect version, which can fail"
-    )]
+    ///
+    /// # Safety
+    /// None of its own: the call changes only this thread's `MAP_JIT` view and touches no
+    /// memory. The signature matches the mprotect version, whose caller must own
+    /// `[base, base + size)` and serialize code writes with execution; callers meet that
+    /// contract on every host.
     pub unsafe fn protect(_base: NonNull<u8>, _size: usize, writable: bool) -> io::Result<()> {
         // SAFETY: changes only this thread's view of `MAP_JIT` memory.
         unsafe { libc::pthread_jit_write_protect_np(i32::from(!writable)) };
@@ -158,10 +162,6 @@ mod platform {
     ///
     /// # Safety
     /// None (the signature matches the macOS arm64 version).
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "the signature is shared with the MAP_JIT version, which can fail"
-    )]
     pub const unsafe fn commit(
         _base: NonNull<u8>,
         _offset: usize,
@@ -171,6 +171,10 @@ mod platform {
     }
 
     /// Makes the usable area read-write (`writable`) or read-execute.
+    ///
+    /// # Safety
+    /// `base`/`size` describe a range from [`reserve`] that the caller owns, and no thread
+    /// executes code in it while it is writable or writes it while it is executable.
     pub unsafe fn protect(base: NonNull<u8>, size: usize, writable: bool) -> io::Result<()> {
         use super::super::Access;
         let access = if writable {

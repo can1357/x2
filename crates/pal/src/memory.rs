@@ -379,6 +379,13 @@ mod platform {
     ///
     /// # Safety
     /// The range must be mapped, readable and contain the published code only.
+    #[cfg_attr(
+        not(target_arch = "aarch64"),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "the arm64 body runs cache maintenance instructions, so no target's version is const"
+        )
+    )]
     pub unsafe fn flush_instruction_cache(base: NonNull<u8>, len: usize) -> io::Result<()> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
