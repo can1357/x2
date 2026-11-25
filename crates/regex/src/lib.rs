@@ -447,7 +447,7 @@ impl CompiledRegex {
             ..opts
         };
         #[cfg(not(target_family = "wasm"))]
-        if let Some((status, matched, resume)) = self.jit_slice(input, from, end, slice, Vec::new()) {
+        if let Some((status, matched, resume)) = self.jit_slice(input, from, end, slice, Vec::new(), JIT_DEFAULT_BUDGET) {
             match status {
                 JitStatus::Matched => return ExecStop::Matched(matched.expect("JIT capture zero")),
                 JitStatus::NoMatch => return ExecStop::NoMatch,
@@ -482,7 +482,7 @@ impl CompiledRegex {
         else {
             return Some((JitStatus::NoMatch, None, start));
         };
-        self.jit_slice(classify(input, end), start, end, opts, Vec::new())
+        self.jit_slice(classify(input, end), start, end, opts, Vec::new(), JIT_DEFAULT_BUDGET)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -493,6 +493,7 @@ impl CompiledRegex {
         end: usize,
         opts: MatchOptions,
         captures: Vec<usize>,
+        budget_limit: i64,
     ) -> Option<(JitStatus, Option<MatchResult>, usize)> {
         let width = match input {
             Input::Latin1(_) => CharWidth::One,
@@ -501,10 +502,7 @@ impl CompiledRegex {
             _ => return None,
         };
         let jit = self.jit_for_width(width)?;
-        let budget = opts
-            .budget
-            .unwrap_or(JIT_DEFAULT_BUDGET)
-            .min(JIT_DEFAULT_BUDGET);
+        let budget = opts.budget.unwrap_or(budget_limit).min(budget_limit);
         if budget <= 0 {
             return Some((JitStatus::Bail, None, start));
         }
@@ -557,7 +555,17 @@ impl CompiledRegex {
         #[cfg(not(target_family = "wasm"))]
         let mut opts = opts;
         #[cfg(not(target_family = "wasm"))]
-        if let Some((status, matched, resume)) = self.jit_slice(input, from, end, opts, captures) {
+        let budget_limit = if !opts.fullmatch && matches!(self.hir.root,
+            hir::Expr::RepeatAtom { min: 1, max: u32::MAX, greedy: true, .. })
+        {
+            // For a bare atom+ each missed start costs one test; the first
+            // successful run consumes its members once and has no suffix to
+            // backtrack into. An ordinary (non-polling) search is linear, so a
+            // long subject need not switch from native code to the memoized VM.
+            i64::MAX
+        } else { JIT_DEFAULT_BUDGET };
+        #[cfg(not(target_family = "wasm"))]
+        if let Some((status, matched, resume)) = self.jit_slice(input, from, end, opts, captures, budget_limit) {
             match status {
                 JitStatus::Matched | JitStatus::NoMatch => return matched,
                 JitStatus::Bail => {

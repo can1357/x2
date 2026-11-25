@@ -558,8 +558,24 @@ fn switch_rank(key: Value) -> Option<u8> {
 /// numeric and string ordering as the ordinary Switch control instruction.
 pub fn switch_lookup(value: Value, keys: Gc<Tuple>) -> Value {
     let miss = || int_value(-1);
-    let Some(rank) = switch_rank(value) else { return miss() };
     let keys = tuple::as_slice(&keys);
+    if let Some(header) = keys.first().and_then(|&v| Gc::<objects::bytes::Bytes>::downcast(v)) {
+        let Some(text) = Gc::<Str>::exact(value) else { return miss() };
+        let [initial, lo, slots @ ..] = objects::bytes::as_bytes(&header) else { return miss() };
+        let unit = match initial {
+            0 => string::len(text),
+            1 if string::len(text) != 0 => string::code_point_at(text, 0) as usize,
+            _ => return miss(),
+        };
+        let Some(&index) = slots.get(unit.wrapping_sub(usize::from(*lo))) else { return miss() };
+        if let Some(key) = keys.get(usize::from(index)).and_then(|&v| Gc::<Str>::exact(v))
+            && string::eq(text, key)
+        {
+            return int_value(i64::from(index) - 1);
+        }
+        return miss();
+    }
+    let Some(rank) = switch_rank(value) else { return miss() };
     let ordinal = keys.binary_search_by(|&key| {
         // A pair of immediate numbers is exact and has the same rank. Avoid
         // converting both to a double and checking their ranks at every probe.

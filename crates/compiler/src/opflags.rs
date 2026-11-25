@@ -55,7 +55,12 @@ pub enum JsControlOp {
     BindClose,
     /// Close while propagating an existing exception, which takes precedence.
     BindAbort,
-    /// Return the ordinal of a matching static case, or `-1`.
+    /// Return the ordinal of a matching static case, or `-1`. Keys are sorted
+    /// primitive literals. A tuple of ASCII strings can start with an index
+    /// header (`bytes` is never a case key): `[selector, low, slots...]`.
+    /// Selector 0 extracts string length, 1 the initial code point. At offset
+    /// `extracted - low`, zero means miss; `n` selects literal ordinal `n-1`,
+    /// which still must match by strict equality.
     Switch,
     /// Advance past an elision without reading the iterator result's `value`.
     BindSkip,

@@ -296,6 +296,21 @@ fn polling_and_budgeted_execution() {
 }
 
 #[test]
+fn long_wide_atom_run_preserves_poll_and_budget_boundaries() {
+    let re = compile_with_dialect("[a-z]+", Dialect::JavaScript);
+    let start = 32_768;
+    let mut units = vec![0x1234; start];
+    units.extend([u16::from(b'a'), u16::from(b'z'), 0x1234]);
+    let input = Input::Ucs2(&units);
+    let opts = MatchOptions::default();
+    assert_eq!(re.exec(input, 0, units.len(), opts).unwrap().captures, [start, start + 2]);
+    assert!(re.exec(input, 0, units.len(), MatchOptions { anchored: true, ..opts }).is_none());
+    assert_eq!(re.exec_with_poll(input, 0, units.len(), opts, 8, || Err("stop")), ExecStop::PollError("stop"));
+    assert!(matches!(re.exec_with_budget(input, 0, units.len(), MatchOptions { budget: Some(8), ..opts }),
+        ExecStop::Budget { .. }));
+}
+
+#[test]
 fn redos_immunity_catastrophic_patterns() {
     // Classic exponential backtracking patterns must finish in milliseconds, never hang!
     let evil = Regex::new(r"^(a+)+b$").unwrap();

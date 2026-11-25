@@ -1448,6 +1448,14 @@ function sw(v: number | string): string {
     switch (v) { case 1: return "one"; case "1": return "str"; case 2: case 3: return "few"; default: return "many"; }
 }
 check([1, "1", 3, 9].map(sw).join() === "one,str,few,many", "switch is strict");
+function byLength(x: unknown) {
+    switch (x) { case "a": return 1; case "aa": return 2; case "aaa": return 3; case "aaaa": return 4; default: return 0; }
+}
+function byInitial(x: unknown) {
+    switch (x) { case "aa": return 1; case "bb": return 2; case "cc": return 3; case "dd": return 4; default: return 0; }
+}
+check(["a", "aaaa", "bb", 3, ""].map(byLength).join() === "1,4,0,0,0", "length selects only a candidate");
+check(["aa", "bb", "c", "da", ""].map(byInitial).join() === "1,2,0,0,0", "initial selects only a candidate");
 
 let found = "";
 outer: for (let i = 0; i < 3; i++) {

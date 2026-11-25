@@ -427,6 +427,10 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
   two byte delimiters can use direct byte searches if the run accepts exactly the
   bytes other than the closer, respecting its minimum length. Sticky misses stop the
   scan; an empty match advances one character, including both units of a Unicode pair.
+  For an ordinary search for a bare greedy `atom+`, even a long fixed-width subject
+  can stay in the native matcher: failed starts test one unit, and the first successful
+  run has no suffix to backtrack into. Polling, explicit budgets and bounded native
+  slice requests retain their limits.
 
   The design combines [Irregexp's tier-up policy](https://v8.dev/blog/regexp-tier-up)
   and [Yarr's specialized matcher and bounded candidate checks](https://github.com/WebKit/WebKit/blob/main/Source/JavaScriptCore/yarr/YarrJIT.h)

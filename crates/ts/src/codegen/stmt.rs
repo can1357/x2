@@ -73,6 +73,40 @@ fn switch_order(a: &Constant, b: &Constant) -> Ordering {
     }
 }
 
+/// A byte header for switches whose case ordinals are uniquely determined by
+/// their string lengths or initial units. Entry 0 means miss; other entries
+/// index the keys following the header (the VM still checks string equality).
+fn switch_string_index(run: &[(Constant, Label, Span)]) -> Option<Constant> {
+    if run.len() > 255 || !run.iter().all(|(key, _, _)| matches!(key, Constant::Str(s) if s.as_py_str().as_bytes().is_ascii())) {
+        return None;
+    }
+    for initial in [false, true] {
+        let mut slots = [0u8; 256];
+        let mut lo = usize::MAX;
+        let mut hi = 0;
+        let unique = run.iter().enumerate().all(|(index, (key, _, _))| {
+            let Constant::Str(s) = key else { unreachable!() };
+            let bytes = s.as_py_str().as_bytes();
+            let unit = if initial {
+                let Some(&first) = bytes.first() else { return false };
+                usize::from(first)
+            } else { bytes.len() };
+            if unit >= slots.len() || slots[unit] != 0 { return false; }
+            slots[unit] = (index + 1) as u8;
+            lo = lo.min(unit);
+            hi = hi.max(unit);
+            true
+        });
+        if unique && hi - lo < 4 * run.len() {
+            let mut header = Vec::with_capacity(3 + hi - lo);
+            header.extend([u8::from(initial), lo as u8]);
+            header.extend_from_slice(&slots[lo..=hi]);
+            return Some(Constant::Bytes(header.into_boxed_slice()));
+        }
+    }
+    None
+}
+
 /// How a `for…of`/`for await…of` loop closes its iterator: see [`Cx::iteration`] and
 /// [`Cx::iterator_exits`].
 struct IteratorClose {
@@ -1547,7 +1581,8 @@ impl<'a> Cx<'a> {
         run.sort_by(|a, b| switch_order(&a.0, &b.0));
         run.dedup_by(|next, previous| switch_order(&next.0, &previous.0) == Ordering::Equal);
         let keys = self.alloc();
-        let items = run.iter().map(|(key, _, _)| self.e().constant(key.clone())).collect();
+        let items = switch_string_index(run).into_iter().chain(run.iter().map(|(key, _, _)| key.clone()))
+            .map(|key| self.e().constant(key)).collect();
         self.load_const(keys, Constant::Tuple(items));
         let ordinal = self.alloc();
         self.control(JsControlOp::Switch, &[value, keys], ordinal);
