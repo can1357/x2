@@ -730,6 +730,40 @@ pub(super) fn async_fusion(input: &Input<'_>, pc: usize, len: usize, ins: Ins) -
     Some((&raw const site.fusion).addr())
 }
 
+/// Narrow JS async-generator yields that can switch between scheduler-owned frames
+/// without stepping the interpreter. For a primitive await adjacent to its value
+/// yield, use the latter's live image, PC and send destination.
+pub(super) fn job_yield_plan(code: Gc<Code>, pc: usize, len: usize) -> Option<(u32, u32, Ins)> {
+    use compiler::opflags::{YIELD_JS_AWAIT, YIELD_JS_AWAIT_CALL_ITEM, YIELD_JS_AWAIT_NEXT_ITEM, YIELD_VALUE};
+    if len != 1 || !code.has_flags(compiler::CodeFlags::JS) || !code.has_flags(compiler::CodeFlags::ASYNC_GENERATOR) {
+        return None;
+    }
+    let ins = code.canon()[pc];
+    let (pc, effective) = match ins.c() as u32 {
+        YIELD_JS_AWAIT => {
+            let next = *code.canon().get(pc + 1)?;
+            if next.op_byte() != Op::YIELD as u8 || next.c() as u32 != YIELD_VALUE || next.a() != ins.b() {
+                return None;
+            }
+            (pc + 1, next)
+        }
+        YIELD_JS_AWAIT_CALL_ITEM | YIELD_JS_AWAIT_NEXT_ITEM => (pc, ins),
+        _ => return None,
+    };
+    let pc = u32::try_from(pc).ok()?;
+    Some((pc, code.live_top(pc).min(code.framesize()) as u32, effective))
+}
+
+/// A zero-argument builtin `next` whose private result is immediately projected.
+pub(super) fn next_call_yield(
+    code: Gc<Code>, next: usize, ins: Ins, callee: Value,
+) -> Option<(u32, u32, Ins)> {
+    if ins.c() != 0 { return None; }
+    let at = vm::jit_api::marked_async_next(&code, u32::try_from(next).ok()?, ins.a(), callee)? as usize;
+    if code.canon()[at].op_byte() != Op::YIELD as u8 { return None; }
+    job_yield_plan(code, at, 1)
+}
+
 /// How a `YIELD` template suspends its generator (`generator::suspend`'s fast variant).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct YieldPlan {

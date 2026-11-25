@@ -4227,6 +4227,11 @@ impl Compiler<'_, '_> {
     /// transfer. Other resumers, a frame object, a watched object, an unregistered object
     /// inside a handler take the generic step.
     fn yield_value(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if let Some(plan) = job_yield_plan(self.input.code, pc, len) {
+            let slow = self.slow(pc, len);
+            self.job_yield::<false>(ins.a(), plan, slow);
+            return true;
+        }
         let Some(plan) = yield_plan(self.input.code, pc, len) else {
             return false;
         };
@@ -4803,6 +4808,19 @@ impl Compiler<'_, '_> {
         }
     }
 
+    fn job_yield<const CALL: bool>(&mut self, slot: usize, (at, live, ins): (u32, u32, Ins), slow: Label) {
+        self.asm.mov(RDI, TH);
+        self.asm.mov(RSI, BASE);
+        self.asm.ld(RDX, BASE, slot as i64 * 8);
+        self.asm.imm(RCX, u64::from(at));
+        self.asm.imm(R8, u64::from(live));
+        self.asm.imm(R9, u64::from(ins.bits()));
+        self.call_leaf(vm::generator::try_job_yield::<CALL> as *const ());
+        self.asm.test(RAX);
+        self.asm.jcc(Cond::E, slow);
+        self.asm.jmp(self.to_transfer);
+    }
+
     /// `CALL_METHOD_NATIVE`: under the site's live guards the cached native body is called
     /// directly as the interpreter's fast path does, with the instruction published;
     /// `list.append` on an exact list appends ([`Self::append`]).
@@ -4821,10 +4839,11 @@ impl Compiler<'_, '_> {
         };
         let (aux, cached) = (site.aux, site.cached);
         let append = aux & vm::jit_api::AUX_LIST_APPEND != 0;
-        // A JS async generator's `next` runs in the interpreter's driver (ADR 0196).
-        if (append && count != 1) || aux & vm::jit_api::AUX_ASYNC_NEXT != 0 {
-            return false;
-        }
+        if append && count != 1 { return false; }
+        let projected = if aux & vm::jit_api::AUX_ASYNC_NEXT != 0 {
+            let Some(plan) = next_call_yield(self.input.code, pc + len, ins, cached) else { return false };
+            Some(plan)
+        } else { None };
         let site = core::ptr::from_ref(site).addr() as u64;
         let slow = self.slow(pc, len);
         self.native_site(pc, site, window - 2, aux, slow);
@@ -4849,6 +4868,10 @@ impl Compiler<'_, '_> {
             }
             self.asm.cmpm_w(RDI, R9, SITE_VERSION);
             self.asm.jcc(Cond::Ne, slow);
+        }
+        if let Some(plan) = projected {
+            self.job_yield::<true>(window, plan, slow);
+            return true;
         }
         let done = self.asm.label();
         let (first, nargs) = if no_self {

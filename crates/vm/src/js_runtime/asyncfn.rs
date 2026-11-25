@@ -402,7 +402,7 @@ fn plain_generator_fields(rt: &Rt, value: Value) -> Option<objects::layout::Fiel
 }
 
 #[inline]
-fn can_project_request(vm: &VmThread) -> bool {
+pub(crate) fn can_project_request(vm: &VmThread) -> bool {
     !vm.tracing_active() && vm.rt.th.pending_poll() == 0 && host::can_elide_await(vm)
 }
 

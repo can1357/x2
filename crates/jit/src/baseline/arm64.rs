@@ -4341,6 +4341,11 @@ impl Compiler<'_, '_> {
     /// transfer. Other resumers, a frame object, a watched object, an unregistered object
     /// inside a handler take the generic step.
     fn yield_value(&mut self, pc: usize, len: usize, ins: Ins) -> bool {
+        if let Some(plan) = job_yield_plan(self.input.code, pc, len) {
+            let slow = self.slow(pc, len);
+            self.job_yield::<false>(ins.a(), plan, slow);
+            return true;
+        }
         let Some(plan) = yield_plan(self.input.code, pc, len) else {
             return false;
         };
@@ -4894,6 +4899,18 @@ impl Compiler<'_, '_> {
         }
     }
 
+    fn job_yield<const CALL: bool>(&mut self, slot: usize, (at, live, ins): (u32, u32, Ins), slow: Label) {
+        self.asm.mov(X0, TH);
+        self.asm.mov(X1, BASE);
+        self.asm.ldr(X2, BASE, slot as i64 * 8);
+        self.asm.imm(X3, u64::from(at));
+        self.asm.imm(X4, u64::from(live));
+        self.asm.imm(X5, u64::from(ins.bits()));
+        self.call_leaf(vm::generator::try_job_yield::<CALL> as *const ());
+        self.asm.cbz(false, X, X0, slow);
+        self.asm.b(Target::Label(self.to_transfer));
+    }
+
     /// `CALL_METHOD_NATIVE`: under the site's live guards (callee identity, window word, and
     /// the receiver's exact type version, or an empty `NoSelf` receiver slot for a module
     /// function) the cached native body is called directly as the interpreter's fast path
@@ -4915,10 +4932,11 @@ impl Compiler<'_, '_> {
         };
         let (aux, cached) = (site.aux, site.cached);
         let append = aux & vm::jit_api::AUX_LIST_APPEND != 0;
-        // A JS async generator's `next` runs in the interpreter's driver (ADR 0196).
-        if (append && count != 1) || aux & vm::jit_api::AUX_ASYNC_NEXT != 0 {
-            return false;
-        }
+        if append && count != 1 { return false; }
+        let projected = if aux & vm::jit_api::AUX_ASYNC_NEXT != 0 {
+            let Some(plan) = next_call_yield(self.input.code, pc + len, ins, cached) else { return false };
+            Some(plan)
+        } else { None };
         let site = core::ptr::from_ref(site).addr() as u64;
         let slow = self.slow(pc, len);
         self.exec_guard(pc, slow);
@@ -4956,6 +4974,10 @@ impl Compiler<'_, '_> {
             self.asm.mem(IntMem::LdrW, X12, X9, SITE_VERSION);
             self.asm.put(a::cmp(W, X4, X12, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Ne, slow);
+        }
+        if let Some(plan) = projected {
+            self.job_yield::<true>(window, plan, slow);
+            return true;
         }
         let done = self.asm.label();
         let (first, nargs) = if no_self {

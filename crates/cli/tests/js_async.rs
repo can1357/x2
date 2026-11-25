@@ -186,16 +186,18 @@ async function* source() {
         yield i;
     }
 }
-async function run() {
-    const it = source();
-    let sum = 0;
+async function* relay(it) {
     for (let i = 0; i < 101; i++) {
         if (i === 64) it.next = async () => ({value: 500, done: false});
         if (i === 65) delete it.next;
         const n = (await it.next()).value;
         if (n === 40) order.push("delivered");
-        sum += n;
+        yield n;
     }
+}
+async function run() {
+    let sum = 0;
+    for await (const n of relay(source())) sum += n;
     console.log(sum, order.join(","));
 }
 run();

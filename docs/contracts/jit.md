@@ -1101,6 +1101,15 @@ The request records whether the consumer has a projected continuation, not wheth
 it may run immediately. Delivery checks the live scheduler state after the producer
 has run. A direct handoff retains the persistent frame's native caller, return PC
 and flags; the allocating fallback republishes the caller and rebuilds that linkage.
+The baseline tier can perform that same handoff at a narrow projected request or an
+implicit primitive await immediately followed by its value yield. It uses the effective
+yield's verified live top, send slot and resume PC. A hit swaps two job frames at the same
+depth and transfers through the PC map. A poll, observer, materialized frame, pending
+registration or scheduler miss leaves the original instruction intact for the generic step.
+A zero-argument `CALL_METHOD_NATIVE` to the builtin `next` can enter this transfer
+directly at its verified projection marker. The original callee, aux and receiver
+version guards still apply, as do the idle producer and live scheduler checks. A miss
+retries the original method call before any result or request has been written.
 
 The trace recorder uses the same canonical marker decoder and checks the exact
 builtin identity before typed lowering. A marked call ends the trace before the

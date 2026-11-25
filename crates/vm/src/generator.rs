@@ -3282,6 +3282,72 @@ pub(crate) fn run_job_driver(
     })
 }
 
+/// Direct scheduler-to-scheduler yield from baseline code. No Python, GC, or
+/// user-visible state change on a miss. Both jobs occupy the same physical frame
+/// and count as one recursion level throughout the transfer.
+///
+/// # Safety
+/// `base` is the running frame of verified JS async-generator code. `yield_pc`,
+/// `live` and `word` describe its narrow projected request, or the value yield
+/// immediately following its implicit await. `value` is the original YIELD input,
+/// or the receiver of the guarded builtin `next` when the call and its verified
+/// projected yield are fused (`CALL`).
+pub unsafe extern "C" fn try_job_yield<const CALL: bool>(
+    th: *mut abi::Thread, base: *mut Value, value: Value, yield_pc: u32, live: u32, word: u32,
+) -> *const Ins {
+    // SAFETY: the running thread owns `base` and its four frame header words.
+    let vm = unsafe { VmThread::from_thread(th) };
+    let info = FrameInfo::from_value(unsafe { frame::header(base, INFO_SLOT) });
+    if info.flags() != (frame::INFO_NATIVE_RESUMER | INFO_JOB_RESUMER) || !vm.baseline_allowed
+        || vm.rt.th.pending_poll() != 0
+    {
+        return ptr::null();
+    }
+    // SAFETY: the job flag proves the saved driver; the caller proves the raw generator.
+    let driver = unsafe { base.sub(JOB_DRIVER_SLOT).read() };
+    let object = unsafe { running(base) };
+    if object.flags() & FINALIZER_REGISTERED == 0 || !object.frame().is_none()
+        || live as usize > object.nslots()
+    {
+        return ptr::null();
+    }
+    let ins = Ins::from_bits(word);
+    let flag = ins.c() as u32;
+    let primitive = flag == YIELD_VALUE;
+    if primitive && (!crate::js_runtime::is_primitive(value)
+        || !crate::js_runtime::asyncfn::can_elide_primitive_yield(vm, Some(driver))) {
+        return ptr::null();
+    }
+    if CALL && !crate::js_runtime::asyncfn::can_project_request(vm) {
+        return ptr::null();
+    }
+    let room = vm.rt.th.stack_end.addr().saturating_sub(base.addr()) / size_of::<Value>();
+    // The ordinary path checks room after decrementing depth. At exactly the
+    // limit the stricter check here simply leaves the original yield to that path.
+    let Some(next) = crate::js_runtime::asyncfn::handoff_yield(vm, driver, object, flag, primitive, value, room) else {
+        return ptr::null();
+    };
+    // All guards passed. The queue has been updated; the image copies, GC
+    // barrier and handled-exception swap cannot call user code or collect.
+    unsafe {
+        if primitive || CALL {
+            base.add(ins.a()).write(value);
+        }
+        copy_values(base, object.slots(), live as usize);
+        object.image_top.set(live);
+        vm.rt.barrier_object(object.header_ptr());
+        object.pc.set(yield_pc + 1);
+        object.yield_pc.set(yield_pc);
+        object.send_slot.set(ins.b() as u32);
+        object.set_state(GenState::Suspended);
+        vm.pop_handled(object.exc());
+
+        base.sub(JOB_DRIVER_SLOT).write(next.driver);
+        activate_image(vm, next.object, base, Some(next.sent), false);
+        frame_function(next.object.func.get()).entry().add(next.object.pc() as usize + usize::from(next.skip_unpack))
+    }
+}
+
 /// [`deliver`] (and, through [`job_unwound`], the unwinder) for the job driver's frame at
 /// `st.base`, already popped and uncounted, whose object left as `end`.
 ///

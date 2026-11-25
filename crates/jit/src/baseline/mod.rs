@@ -1205,7 +1205,10 @@ impl Tier {
         code: Gc<Code>,
         offset: u32,
     ) -> Option<*const EntrySlot> {
-        if !self.always && yields_at_once(code, offset as usize) {
+        // YIELD, SEND and WIDE may have native PC-map entries for transfers,
+        // but neither a loop trip nor a call return can patch an anchor on them.
+        // Decline before rescoring the whole function, so the loop counter parks.
+        if crate::engine::anchorless(code, offset) || (!self.always && yields_at_once(code, offset as usize)) {
             return None;
         }
         let entry = self.compile_for(engine, code, Caller::Loop(offset))?;
@@ -1522,7 +1525,8 @@ fn yields_at_once(code: Gc<Code>, offset: usize) -> bool {
             op => op,
         };
         match core {
-            Some(Op::YIELD) => return plan::yield_plan(code, pc, len).is_none(),
+            Some(Op::YIELD) => return plan::yield_plan(code, pc, len).is_none()
+                && plan::job_yield_plan(code, pc, len).is_none(),
             // A JS `await`: the promise's step suspends at the `YIELD` after the `SEND`.
             Some(Op::SEND) => return js,
             None
