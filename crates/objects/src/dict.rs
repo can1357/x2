@@ -33,7 +33,7 @@ mod cache_tests;
 pub use frozen::{FrozenDict, frozen_from_dict, frozen_storage, storage};
 use index::width as index_width;
 pub(crate) use literal::ShapeIds;
-pub use plain::layout as plain_layout;
+pub use plain::{layout as plain_layout, named_indices};
 pub use literal::{
     LiteralPlan, MAX_INLINE_VALUES, apply_transition, blank_literal, from_literal_template,
     from_literal_descriptor_window, from_literal_window, literal_descriptor, literal_indices,

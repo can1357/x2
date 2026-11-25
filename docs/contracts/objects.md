@@ -135,6 +135,11 @@ equal string spellings in all physical entry positions; holes and identity
 symbols occupy anonymous positions. This is **not** a proof about symbol keys
 or complete reflected property order. The interner checks names themselves
 after fingerprint selection, and retains at most 255 bounded witnesses.
+Named traces may share a bounded per-runtime projection of those witnesses onto a
+single string. Indexed by layout ID, a byte is either that string's physical ordinal
+or 255 (no prediction, including ID zero). Pointers to published projections remain
+valid until runtime teardown; an assigned ordinal is never changed. Projections
+neither root receivers nor record their values.
 
 **JS properties on native objects.** A native JS receiver's internal payload is
 not its own-property namespace. Enrolled native JS types use a traced trailing

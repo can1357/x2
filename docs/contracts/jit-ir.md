@@ -1708,8 +1708,12 @@ dictionary. Its guarded load or barriered store uses that table's entry, not an 
 learned from a different instance; unsupported keys and descriptors take the runtime path.
 A named read on a materialized ordinary JS table may use a predicted physical entry
 instead of hashing or pinning one receiver. Guard the plain-table certificate, a
-cacheable keys word, entry stride and embedded/detached layout; check the live entry
-limit and key before loading its value. A detached descriptor must be non-null. A
+cacheable keys word, entry stride and embedded/detached storage. For a registered
+materialized shape, index a runtime-owned byte table for the name by `dict.plain_layout`.
+A non-sentinel byte fixes the string's physical ordinal for that layout: load the value
+word from the current entries pointer without a hash probe or per-layout side exit.
+Otherwise check the predicted entry's live limit and key. A detached descriptor
+must be non-null. Without a shared layout, a
 non-interned inline Latin-1 key of up to eight bytes can match by length, width and
 exact spelling. When the named site's PIC has seen another physical index, or a
 side trace starts at this read, a nonconstant receiver instead probes the current

@@ -292,6 +292,8 @@ fields! {
     86 NativeProperties "native.properties" 48 Val false,
     /// Simple UTF-16 layout: BMP (0), distance to sole astral from end, or unknown (MAX).
     87 StrUtf16Back "str.utf16_back" 36 U32 true,
+    /// Shared string-entry positions of a materialized dict, only under `PLAIN_TABLE`.
+    88 DictPlainLayout "dict.plain_layout" 17 U8 false,
 }
 
 const _: () = {
@@ -301,6 +303,7 @@ const _: () = {
     assert!(Field::NativeDef.offset() as usize == objects::descr::NativeFunction::DEF_OFFSET);
     assert!(Field::NativeProperties.offset() as usize == objects::descr::NativeFunction::JS_PROPERTIES_OFFSET);
     assert!(Field::DictShape.offset() as usize == objects::dict::Dict::SHAPE_OFFSET);
+    assert!(Field::DictPlainLayout.offset() as usize == objects::dict::Dict::PLAIN_LAYOUT_OFFSET);
     assert!(Field::IntLow.offset() as usize == objects::int::INLINE_PAYLOAD_OFFSET);
     assert!(Field::IntHigh.offset() as usize == objects::int::INLINE_PAYLOAD_OFFSET + 8);
     assert!(Field::DictInlineValues.offset() as usize == objects::dict::Dict::INLINE_VALUES_OFFSET);

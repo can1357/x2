@@ -3579,6 +3579,28 @@ fn dict_entry_load(rec: &mut Recorder, at: IrRef, observed: Value) -> RecResult<
     rec.emit(IrOp::ALOAD, ty, at.0, 0)
 }
 
+/// A shared named layout fixes string ordinals, not how a table stores its entries.
+fn materialized_table(
+    rec: &mut Recorder, receiver: IrRef, map: Gc<Dict>, general: bool,
+) -> RecResult<IrRef> {
+    let mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
+    let flags = dict::MODE_DETACHED | dict::MODE_GENERAL;
+    let mask = ir_ok(rec.ir().k32(IrType::U8, u32::from(flags)))?;
+    let layout = rec.emit(IrOp::BAND, IrType::U8, mode.0, mask.0)?;
+    let bits = if general { dict::MODE_GENERAL } else { 0 }
+        | if map.has_embedded_table() { 0 } else { dict::MODE_DETACHED };
+    let expected = ir_ok(rec.ir().k32(IrType::U8, u32::from(bits)))?;
+    rec.guard(IrOp::EQ, layout, expected)?;
+    let descriptor = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::DictLiteralOwner as u16)?;
+    if map.has_embedded_table() {
+        return Ok(descriptor);
+    }
+    let table = js_probe_load(rec, descriptor, 0, IrType::PTR)?;
+    let null = kptr(rec, 0)?;
+    rec.guard(IrOp::NE, table, null)?;
+    Ok(table)
+}
+
 /// Predict a materialized JS object's entry position without pinning the receiver's
 /// keys version. The certificate excludes string descriptors and user key comparisons;
 /// it does not imply presence, order, storage kind, or a stable entry buffer.
@@ -3595,11 +3617,32 @@ pub(super) fn predicted_named_entry(
         return Ok(None);
     };
     let receiver = guard_dict(rec, insn.b, map)?;
+    guard_plain_table(rec, receiver)?;
+    // The name's bounded projection maps *any* registered layout to its own
+    // ordinal. It doesn't specialize on a different whole object at each exit.
+    let general = (value_word + 1) / (index as usize + 1) == 3;
+    if dict::plain_layout(map) != 0 && let Some(slots) = dict::named_indices(runtime(rec), text) {
+        let layout = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictPlainLayout as u16)?;
+        let layout = rec.emit(IrOp::CONV, IrType::I64, layout.0, conv_mode(IrType::U8, IrType::I64))?;
+        let projection = kptr(rec, slots.addr())?;
+        let addr = rec.emit(IrOp::ADD, IrType::PTR, projection.0, layout.0)?;
+        let index = rec.emit(IrOp::XLOAD, IrType::U8, addr.0, 0)?;
+        let unknown = ir_ok(rec.ir().k32(IrType::U8, u32::from(u8::MAX)))?;
+        rec.guard(IrOp::NE, index, unknown)?;
+        let index = rec.emit(IrOp::CONV, IrType::I64, index.0, conv_mode(IrType::U8, IrType::I64))?;
+        let table = materialized_table(rec, receiver, map, general)?;
+        let entries = js_probe_load(rec, table, (Dict::ENTRIES_OFFSET - size_of::<Dict>()) as i64, IrType::PTR)?;
+        let stride = ki64(rec, if general { 3 } else { 2 })?;
+        let first = rec.emit(IrOp::MUL, IrType::I64, index.0, stride.0)?;
+        let value = ki64(rec, if general { 2 } else { 1 })?;
+        let word = rec.emit(IrOp::ADD, IrType::I64, first.0, value.0)?;
+        let at = aref(rec, entries, word)?;
+        return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0).map(Some);
+    }
     // The immutable name at this live slot can witness its spelling even when
     // the source and the bytecode refer to distinct equal string objects.
     // SAFETY: `index` was freshly resolved and no guest code ran.
     let physical_key = unsafe { dict::key_at(map, index) };
-    guard_plain_table(rec, receiver)?;
     // At a side entry this named load has already failed a specialization. A
     // detached identity probe still specializes on the stored spelling and entry
     // format; repeating it here grows a chain at this very instruction. Use the
@@ -3633,25 +3676,7 @@ pub(super) fn predicted_named_entry(
         rec.guard(IrOp::NE, value, missing)?;
         return Ok(Some(value));
     }
-    let mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
-    let flags = dict::MODE_DETACHED | dict::MODE_GENERAL;
-    let mask = ir_ok(rec.ir().k32(IrType::U8, u32::from(flags)))?;
-    let layout = rec.emit(IrOp::BAND, IrType::U8, mode.0, mask.0)?;
-    // A general entry has three words (hash, key, value); a string entry has two.
-    let general = (value_word + 1) / (index as usize + 1) == 3;
-    let bits = if general { dict::MODE_GENERAL } else { 0 }
-        | if map.has_embedded_table() { 0 } else { dict::MODE_DETACHED };
-    let expected = ir_ok(rec.ir().k32(IrType::U8, u32::from(bits)))?;
-    rec.guard(IrOp::EQ, layout, expected)?;
-    let descriptor = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::DictLiteralOwner as u16)?;
-    let table = if bits & dict::MODE_DETACHED == 0 {
-        descriptor
-    } else {
-        let table = js_probe_load(rec, descriptor, 0, IrType::PTR)?;
-        let null = kptr(rec, 0)?;
-        rec.guard(IrOp::NE, table, null)?;
-        table
-    };
+    let table = materialized_table(rec, receiver, map, general)?;
     let len = js_probe_load(rec, table, (Dict::ENTRIES_LEN_OFFSET - size_of::<Dict>()) as i64, IrType::I64)?;
     let minimum = ki64(rec, i64::from(index))?;
     rec.guard(IrOp::UGT, len, minimum)?;

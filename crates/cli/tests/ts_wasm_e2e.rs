@@ -5015,6 +5015,45 @@ fn js_member_traces_guard_prototype_mutation_and_numeric_indices() {
 }
 
 #[test]
+fn js_named_field_trace_indexes_shared_materialized_layouts() {
+    let s = Scratch::new("js_shared_named_layout");
+    let script = s.write("shared_field.js", r#"
+function row(n) {
+    const o = {};
+    for (let i = 0; i < 20; i++) {
+        if ((n & 1) && i === 4) o.provider = n;
+        o["key" + i] = i;
+    }
+    if (!(n & 1)) o.provider = n;
+    return o;
+}
+const rows = [];
+for (let i = 0; i < 32; i++) {
+    const o = row(i);
+    if (o.provider !== i) throw Error("initial value");
+    if (i >= 16) rows.push(o);
+}
+function sum(rows) {
+    let total = 0;
+    for (let i = 0; i < 1024; i++) total += rows[i & 15].provider;
+    return total;
+}
+if (sum(rows) !== 24064) throw Error("cross-receiver value");
+rows[0].provider = 32;
+if (sum(rows) !== 25088) throw Error("updated value");
+delete rows[0].provider;
+rows[0].other = 99;
+Object.defineProperty(rows[0], "provider", {get() { return 48; }});
+if (sum(rows) !== 26112) throw Error("replaced by getter");
+console.log("shared layout ok");
+"#);
+    let (ir, events) = run_ok(&["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace"], &script);
+    assert!(ir.lines().any(|line| line == "shared layout ok"), "{ir}");
+    let body = assert_member_trace(&ir, &events, "sum");
+    assert!(body.contains("dict.plain_layout") && !body.contains("call:dict_get") && !body.contains(" DPROBE "), "{body}");
+}
+
+#[test]
 fn js_named_field_trace_probes_across_materialized_offsets() {
     let s = Scratch::new("js_moving_field");
     let script = s.write("moving_field.js", r#"

@@ -2,6 +2,8 @@
 //! A symbol or a hole occupies an anonymous position. Such layouts fix named
 //! string slots and absences; they never fix symbol identities or dictionary size.
 
+use core::cell::Cell;
+
 use fast_hash::FastMap;
 
 use abi::Value;
@@ -22,12 +24,24 @@ pub(super) struct Layouts {
     layouts: FastMap<u64, Layout>,
     candidates: [u64; 32],
     retained_units: usize,
+    // Compiled code can keep a pointer into a boxed projection for this runtime's
+    // lifetime. The key is a string hash; a collision simply declines the hint.
+    projections: FastMap<i64, Projection>,
+}
+
+struct Projection {
+    name: Gc<Str>,
+    filled: usize,
+    indices: Box<[Cell<u8>; 256]>,
 }
 
 impl Layouts {
     pub(super) fn report(&self, roots: &mut gc::Roots<'_>) {
         for layout in self.layouts.values() {
             roots.values(&layout.keys);
+        }
+        for projection in self.projections.values() {
+            roots.object(projection.name.as_ptr());
         }
     }
 
@@ -58,6 +72,38 @@ impl Layouts {
         self.retained_units = total;
         id
     }
+}
+
+/// Runtime-owned table of physical string ordinals indexed by `plain_layout`.
+/// 255 means no known slot. Each other byte is immutable once published: layout
+/// ids are never recycled. The pointer is valid until runtime teardown, including
+/// when the interner grows. Reads must guard the plain-table marker first.
+pub fn named_indices(rt: &crate::Rt, name: Gc<Str>) -> Option<*const u8> {
+    let mut state = rt.shared.get().literal_shapes.plain.borrow_mut();
+    let Layouts { layouts, projections, .. } = &mut *state;
+    let hash = string::hash(rt, name);
+    if !projections.contains_key(&hash) {
+        // Bound both the table storage and the names we keep rooted. Missing
+        // predictions only prevent an optimization.
+        if projections.len() == 128 || string::len(name) > 128 { return None; }
+        projections.try_reserve(1).ok()?;
+    }
+    let p = projections.entry(hash).or_insert_with(|| Projection {
+        name, filled: 0, indices: Box::new([const { Cell::new(u8::MAX) }; 256]),
+    });
+    if p.name != name && !string::eq(p.name, name) { return None; }
+    if p.filled < layouts.len() {
+        for layout in layouts.values().filter(|l| usize::from(l.id) > p.filled) {
+            if let Some(index) = layout.keys.iter().position(|&k| Gc::<Str>::exact(k)
+                .is_some_and(|k| k == name || string::eq(k, name)))
+            {
+                // Plain certificates are bounded to 128 physical positions.
+                p.indices[usize::from(layout.id)].set(index as u8);
+            }
+        }
+        p.filled = layouts.len();
+    }
+    Some(p.indices.as_ptr().cast())
 }
 
 /// The marker is the lifetime guard for the borrowed watcher byte. Every
