@@ -382,6 +382,9 @@ memory limit follows OpenSSL (`128·r·(N+p+2)` bytes against `maxmem`, default 
   list. The unpickler leaves subclasses, mixed stacks and nested MARKs on the
   ordinary opcode path. Small tuple construction can take its final integer or
   memo reference directly, without pushing it first.
+  The pickler reuses a tuple's vacant memo slot only while the memo epoch is
+  unchanged; recursive element saves and memo edits invalidate that hint. Small
+  `TUPLE1`/`TUPLE2`/`TUPLE3` groups of immediate operands decode within one frame.
 - **`_sre`**: `Pattern.prefixmatch`/`Scanner.prefixmatch` (`match` is an alias whose
   argument errors name `prefixmatch`); locale-ignoring sets test both cases per member.
   Searches skip only starts ruled out by the executable pattern, not by caller-supplied
@@ -489,6 +492,10 @@ tool is `corpus/tools/native_diff.py` (`dump` under any interpreter, `diff`, `co
   helper advances the stream only through the blank line and only on success. Split
   headers, count/line limits, MIME/defect handling, overridden reads, custom raw `closed`
   access, and active tracing keep the ordinary Python path.
+  The server publishes the actual header message on the handler, not a lazy property.
+  For outgoing headers, an exact ASCII name and one exact Latin-1 string or byte
+  value without line breaks can be assembled in one allocation. Replaced validators,
+  custom conversion methods, and obsolete line folding take the Python path.
 - **`_locale`**: `getencoding()` ignores UTF-8 mode; `setlocale(category, locale=None, /)`.
 - **`_bisect`**, **`itertools`**: `lo`/`n`/`r cannot be negative`, checked while binding.
   `bisect_left`/`bisect_right` of a float in an exact list or tuple (no `lo`, `hi`, `key`)

@@ -80,9 +80,9 @@ import collections.abc
 from urllib.parse import urlsplit
 
 try:
-    from _x2_http import buffered_fields as _buffered_fields
+    from _x2_http import buffered_fields as _buffered_fields, header_line as _header_line
 except ImportError:
-    _buffered_fields = None
+    _buffered_fields = _header_line = None
 
 # HTTPMessage, parse_headers(), and the HTTP status code constants are
 # intentionally omitted for simplicity
@@ -155,6 +155,8 @@ _MIN_READ_BUF_SIZE = 1 << 20
 # definitions to allow for backwards compatibility
 _is_legal_header_name = re.compile(rb'[^:\s][^:\r\n]*').fullmatch
 _is_illegal_header_value = re.compile(rb'\n(?![ \t])|\r(?![ \t\n])').search
+_standard_header_name = _is_legal_header_name
+_standard_header_value = _is_illegal_header_value
 
 # These characters are not allowed within HTTP URL paths.
 #  See https://tools.ietf.org/html/rfc3986#section-3.3 and the
@@ -937,6 +939,9 @@ class HTTPConnection:
             else:
                 return None
 
+        if type(body) is bytes or type(body) is bytearray or type(body) is str:
+            return len(body)
+
         if hasattr(body, 'read'):
             # file-like object.
             return None
@@ -1139,7 +1144,7 @@ class HTTPConnection:
 
         if self.debuglevel > 0:
             print("send:", repr(data))
-        if hasattr(data, "read") :
+        if type(data) is not bytes and hasattr(data, "read"):
             if self.debuglevel > 0:
                 print("sending a readable")
             encode = self._is_textIO(data)
@@ -1190,6 +1195,12 @@ class HTTPConnection:
         msg = b"\r\n".join(self._buffer)
         del self._buffer[:]
         self.send(msg)
+
+        # One immutable byte string is already a complete, sendable chunk.
+        # Keep using send (including audit/overrides), separately from the headers.
+        if type(message_body) is bytes and encode_chunked is False and message_body:
+            self.send(message_body)
+            return
 
         if message_body is not None:
 
@@ -1397,6 +1408,13 @@ class HTTPConnection:
         """
         if self.__state != _CS_REQ_STARTED:
             raise CannotSendHeader()
+
+        if (_header_line is not None and _is_legal_header_name is _standard_header_name
+                and _is_illegal_header_value is _standard_header_value):
+            line = _header_line(header, values)
+            if line is not None:
+                self._output(line)
+                return
 
         if hasattr(header, 'encode'):
             header = header.encode('ascii')

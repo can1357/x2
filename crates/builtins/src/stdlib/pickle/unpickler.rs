@@ -65,8 +65,8 @@ struct UnpicklerObject {
     prefetched: Cell<usize>,
     /// `frame_end`: where the current frame ends in `input`, `None` outside a frame.
     frame_end: Cell<Option<usize>>,
-    encoding: RefCell<String>,
-    errors: RefCell<String>,
+    encoding: RefCell<Cow<'static, str>>,
+    errors: RefCell<Cow<'static, str>>,
     proto: Cell<u8>,
     fix_imports: Cell<bool>,
     running: Cell<bool>,
@@ -143,6 +143,21 @@ fn calc_binint(data: &[u8]) -> i64 {
     }
 }
 
+/// A complete, callback-free immediate opcode and its successor in the current
+/// input frame. Anything else stays with the full dispatcher.
+fn small_atom(input: &[u8]) -> Option<(Value, &[u8])> {
+    let (n, tail) = match input {
+        [b'K', a, tail @ ..] => (i64::from(*a), tail),
+        [b'M', a, b, tail @ ..] => (i64::from(u16::from_le_bytes([*a, *b])), tail),
+        [b'J', a, b, c, d, tail @ ..] => (i64::from(i32::from_le_bytes([*a, *b, *c, *d])), tail),
+        [b'N', tail @ ..] => return Some((Value::NONE, tail)),
+        [0x88, tail @ ..] => return Some((Value::TRUE, tail)),
+        [0x89, tail @ ..] => return Some((Value::FALSE, tail)),
+        _ => return None,
+    };
+    Some((Value::int(n).expect("i32 fits an immediate int"), tail))
+}
+
 /// One `load` in progress.
 struct Load<'a> {
     this: Value,
@@ -161,8 +176,8 @@ struct Load<'a> {
     buffers: Option<Value>,
     /// The `persistent_load` to call; `None` for the default, which only raises.
     persistent_hook: Option<Value>,
-    encoding: String,
-    errors: String,
+    encoding: Cow<'static, str>,
+    errors: Cow<'static, str>,
 }
 
 impl Load<'_> {
@@ -801,27 +816,45 @@ impl Load<'_> {
     /// When an integer or memo reference is the last operand of TUPLE1/2/3, it
     /// can go straight into the tuple instead of onto and off the object stack.
     fn push_atom(&mut self, rt: &mut Rt, value: Value) -> PyResult<()> {
-        if self.next < self.input_len() && let opcode @ 0x85..=0x87 = self.input[self.next] {
-            let prefix = usize::from(opcode - 0x85);
-            let length = self.len();
-            if let Some(start) = length.checked_sub(prefix) && start >= self.fence() {
+        // Keep up to one small tuple's worth of adjacent atoms in native
+        // registers/stack slots. The first can be a rooted memo reference;
+        // the others are all immediate. No callback or file refill here.
+        let end = self.input_len();
+        let mut tail = &self.input[self.next..end];
+        let mut items = [value; 3];
+        let mut count = 1;
+        while count < items.len() && let Some((atom, next)) = small_atom(tail) {
+            items[count] = atom;
+            count += 1;
+            tail = next;
+        }
+        self.next = end - tail.len();
+
+        if let Some(&opcode @ 0x85..=0x87) = tail.first() {
+            let width = usize::from(opcode - 0x84);
+            if width == count {
                 self.next += 1;
-                // As in pop_tuple the prefix remains traced while the tuple is
-                // allocated; the atom is an immediate int or rooted in the memo.
-                let stack = self.state.stack.borrow();
-                let tuple = match &stack[start..] {
-                    [] => tuple::from_slice(rt, &[value])?,
-                    &[a] => tuple::from_slice(rt, &[a, value])?,
-                    &[a, b] => tuple::from_slice(rt, &[a, b, value])?,
-                    _ => unreachable!("small tuple prefix"),
-                };
-                drop(stack);
+                let tuple = tuple::from_slice(rt, &items[..count])?;
+                self.push_tuple(rt, tuple);
+                return Ok(());
+            }
+            if let Some(prefix) = width.checked_sub(count)
+                && let Some(start) = self.len().checked_sub(prefix)
+                && start >= self.fence()
+            {
+                self.next += 1;
+                items.copy_within(..count, prefix);
+                items[..prefix].copy_from_slice(&self.state.stack.borrow()[start..]);
+                let tuple = tuple::from_slice(rt, &items[..width])?;
                 self.truncate(start);
                 self.push_tuple(rt, tuple);
                 return Ok(());
             }
         }
-        self.push(rt, value);
+        self.state.stack.borrow_mut().extend_from_slice(&items[..count]);
+        if value.is_heap() {
+            barrier(rt, self.this);
+        }
         Ok(())
     }
 

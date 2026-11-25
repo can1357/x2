@@ -1,7 +1,7 @@
 //! Private accelerator for the plain header fields shared by http.client and http.server.
 
 use abi::Value;
-use objects::{MethodDef, NativeFn, PyResult, Rt, list, string, tuple};
+use objects::{BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, bytes, list, string, tuple};
 use vm::VmThread;
 
 pub(super) fn init(vm: &mut VmThread) -> PyResult<Value> {
@@ -10,7 +10,58 @@ pub(super) fn init(vm: &mut VmThread) -> PyResult<Value> {
         min: 3, max: 3, f: buffered_fields,
     });
     crate::module::native(&mut vm.rt, module, &FIELDS)?;
+    static HEADER: MethodDef = MethodDef::method("header_line", NativeFn::Positional {
+        min: 2, max: 2, f: header_line,
+    }).with_trace(|rt, _, args, names| {
+        (args.len() == 2 && names.is_none()).then(|| header_line(rt, Value::NONE, args))
+    });
+    crate::module::native(&mut vm.rt, module, &HEADER)?;
     Ok(module)
+}
+
+/// Exact `str` has no overridable encode method and its narrow storage is already
+/// Latin-1. Exact `bytes` needs no encoding at all.
+enum HeaderPart {
+    Text(Gc<string::Str>),
+    Bytes(Gc<bytes::Bytes>),
+}
+
+impl HeaderPart {
+    fn of(rt: &Rt, value: Value) -> Option<Self> {
+        if let Some(text) = Gc::exact(value) {
+            Some(Self::Text(text))
+        } else if rt.is_exact(value, BuiltinType::Bytes) {
+            Gc::downcast(value).map(Self::Bytes)
+        } else {
+            None
+        }
+    }
+
+    fn units(&self) -> Option<&[u8]> {
+        match self {
+            Self::Text(text) => string::narrow_units(text),
+            Self::Bytes(data) => Some(bytes::as_bytes(data)),
+        }
+    }
+}
+
+/// Common single-valued outgoing header. Accept a strict subset of http.client's
+/// validators; in particular *all* CR/LF cases replay their regular expressions.
+/// Conversion failures and custom values must take the original path too.
+fn header_line(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let [name, values] = *args else { return Ok(Value::NONE) };
+    let Some(values) = Gc::<tuple::Tuple>::exact(values) else { return Ok(Value::NONE) };
+    let &[value] = tuple::as_slice(&values) else { return Ok(Value::NONE) };
+    let (Some(name), Some(value)) = (HeaderPart::of(rt, name), HeaderPart::of(rt, value)) else {
+        return Ok(Value::NONE);
+    };
+    let (Some(name), Some(value)) = (name.units(), value.units()) else { return Ok(Value::NONE) };
+    if name.is_empty() || !name.iter().all(|b| b.is_ascii_graphic() && *b != b':')
+        || memchr::memchr2(b'\r', b'\n', value).is_some()
+    {
+        return Ok(Value::NONE);
+    }
+    bytes::from_parts(rt, &[name, b": ", value])
 }
 
 /// Limits and incomplete/malformed fields are handled by the Python parser. In particular,

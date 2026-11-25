@@ -221,6 +221,28 @@ static WRITEV: Signature = positional("writev", "posix.writev", &["fd", "buffers
 fn writev(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value> {
     let [descriptor, buffers] = clinic::bind(rt, &WRITEV, args, names)?;
     let descriptor = fd(rt, descriptor)?;
+    // Framed writes commonly consist of a header and payload. With two native
+    // spans the tuple already holds the arguments: neither dynamic subscription,
+    // three scratch Vecs nor heap-allocated detached buffer guards are needed.
+    if let Some(pair) = Gc::<objects::tuple::Tuple>::exact(buffers)
+        && let &[a, b] = objects::tuple::as_slice(&pair)
+        && [a, b].into_iter().all(|v| rt.is_exact(v, BuiltinType::Bytes) || rt.is_exact(v, BuiltinType::MemoryView))
+    {
+        return buffer::with_raw_export(rt, a, |rt, first| {
+            buffer::with_raw_export(rt, b, |rt, second| {
+                let result = retry(rt, move || {
+                    let vectors = [first, second].map(|span| libc::iovec {
+                        iov_base: span.as_ptr().cast_mut().cast(),
+                        iov_len: span.nbytes(),
+                    });
+                    // SAFETY: both export scopes remain live across the system call and retries.
+                    unsafe { libc::writev(descriptor, vectors.as_ptr(), 2) }
+                });
+                let count = counted(rt, result)?;
+                int::from_i64(rt, count as i64)
+            })
+        });
+    }
     let buffers = sequence(rt, buffers, "writev()")?;
     let pins = pin_all(rt, &buffers, BufferFlags::C_CONTIGUOUS)?;
     let mut vectors = iovecs(&pins);

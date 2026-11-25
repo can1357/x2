@@ -100,6 +100,15 @@ pub fn hash_of<T: Hash + ?Sized>(value: &T) -> u64 {
     hasher.finish()
 }
 
+/// Hash of a standalone spelling (not a field in a composite key). `write`
+/// already distinguishes the final byte count, so no `str::hash` terminator is needed.
+#[inline]
+pub fn hash_text(text: &str) -> u64 {
+    let mut hasher = FastHasher::default();
+    hasher.write(text.as_bytes());
+    hasher.finish()
+}
+
 /// An open-addressing hash index over entries the caller stores itself (by position in a
 /// vector), so each key is kept once: the index holds only a 32-bit hash and the position.
 ///
@@ -128,20 +137,45 @@ impl IndexTable {
 
     /// The entry stored under `hash` for which `matches` holds.
     #[inline]
-    pub fn find(&self, hash: u64, mut matches: impl FnMut(u32) -> bool) -> Option<u32> {
+    pub fn find(&self, hash: u64, matches: impl FnMut(u32) -> bool) -> Option<u32> {
         if self.slots.is_empty() {
             return None;
         }
+        let at = self.probe(Self::short(hash), matches);
+        let entry = self.slots[at].1;
+        (entry != Self::EMPTY).then_some(entry)
+    }
+
+    /// The live entry, or `new` after publishing it in the vacancy that proved the miss.
+    /// The caller appends its key iff this returns `new`.
+    #[inline]
+    pub fn intern(&mut self, hash: u64, new: u32, matches: impl FnMut(u32) -> bool) -> u32 {
         let short = Self::short(hash);
+        if !self.slots.is_empty() {
+            let at = self.probe(short, matches);
+            let entry = self.slots[at].1;
+            if entry != Self::EMPTY {
+                return entry;
+            }
+            if (self.len + 1) * 4 <= self.slots.len() * 3 {
+                assert_ne!(new, Self::EMPTY);
+                self.slots[at] = (short, new);
+                self.len += 1;
+                return new;
+            }
+        }
+        self.insert(hash, new);
+        new
+    }
+
+    #[inline]
+    fn probe(&self, short: u32, mut matches: impl FnMut(u32) -> bool) -> usize {
         let mask = self.slots.len() - 1;
         let mut at = short as usize & mask;
         loop {
             let (stored, entry) = self.slots[at];
-            if entry == Self::EMPTY {
-                return None;
-            }
-            if stored == short && matches(entry) {
-                return Some(entry);
+            if entry == Self::EMPTY || (stored == short && matches(entry)) {
+                return at;
             }
             at = (at + 1) & mask;
         }

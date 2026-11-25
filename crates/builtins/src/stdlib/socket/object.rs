@@ -5,7 +5,7 @@ use core::ffi::c_int;
 use std::time::{Duration, Instant};
 
 use abi::Value;
-use objects::buffer::{self, BufferFlags, PinnedView, RawSlice, RawSliceMut};
+use objects::buffer::{self, RawSlice, RawSliceMut};
 use objects::{
     BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Type, TypeFlags, bytes, int, native,
     number, repr, string, tuple, typeops,
@@ -238,59 +238,26 @@ pub(super) fn sock_call<T: Send>(
     }
 }
 
-/// Pins a `y*` argument for a send that runs with the GIL released.
-fn pin_readable(rt: &mut Rt, value: Value) -> PyResult<(PinnedView, RawSlice)> {
-    let pinned = buffer::get(rt, value, BufferFlags::SIMPLE)?.detach();
-    if let Some(data) = pinned.as_raw() {
-        Ok((pinned, data))
-    } else {
-        pinned.release(rt);
-        Err(os_error(rt, libc::EFAULT))
-    }
-}
-
-/// Pins a `w*` argument for a receive that runs with the GIL released, raising CPython's
-/// `TypeError` for an argument that is not a read-write bytes-like object.
-fn pin_writable(
+/// Pins a `w*` argument before converting flags/count. Only acquisition errors
+/// are translated to the socket method's `TypeError`; conversion and syscall
+/// errors inside the pin propagate unchanged.
+fn with_writable<T>(
     rt: &mut Rt,
-    value: Value,
+    target: Value,
     function: &str,
-    position: usize,
-) -> PyResult<(PinnedView, RawSliceMut)> {
-    let pinned = match buffer::get(rt, value, BufferFlags::WRITABLE).map(buffer::BufferView::detach)
-    {
-        Ok(pinned) => pinned,
-        Err(error) => {
-            if rt.pending_matches(Exc::TypeError) || rt.pending_matches(Exc::BufferError) {
-                rt.clear_exception();
-                return Err(rt.raise(
-                    Exc::TypeError,
-                    format!(
-                        "{function}() argument {position} must be read-write bytes-like object, not {}",
-                        rt.type_name(value)
-                    ),
-                ));
-            }
-            return Err(error);
-        }
-    };
-    if let Some(output) = pinned.as_raw_mut() {
-        Ok((pinned, output))
-    } else {
-        pinned.release(rt);
-        Err(os_error(rt, libc::EFAULT))
-    }
-}
-
-/// Runs `body`, then ends the pin of `pinned`, also when `body` failed.
-fn with_pinned<T>(
-    rt: &mut Rt,
-    pinned: PinnedView,
-    body: impl FnOnce(&mut Rt) -> PyResult<T>,
+    body: impl FnOnce(&mut Rt, RawSliceMut) -> PyResult<T>,
 ) -> PyResult<T> {
-    let result = body(rt);
-    pinned.release(rt);
-    result
+    match buffer::with_writable_export(rt, target, |rt, span| Ok(body(rt, span))) {
+        Ok(result) => result,
+        Err(_) if rt.pending_matches(Exc::TypeError) || rt.pending_matches(Exc::BufferError) => {
+            rt.clear_exception();
+            Err(rt.raise(
+                Exc::TypeError,
+                format!("{function}() argument 1 must be read-write bytes-like object, not {}", rt.type_name(target)),
+            ))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn new(rt: &mut Rt, class: Value, _args: &[Value], _names: Value) -> PyResult<Value> {
@@ -883,9 +850,8 @@ fn recv_into(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult
         ["buffer", "nbytes", "flags"],
         1,
     )?;
-    let (pinned, mut output) = pin_writable(rt, target, "recv_into", 1)?;
-    let capacity = pinned.nbytes();
-    let received = with_pinned(rt, pinned, |rt| {
+    let received = with_writable(rt, target, "recv_into", |rt, mut output| {
+        let capacity = output.nbytes();
         let requested = if nbytes.is_missing() {
             0
         } else {
@@ -902,9 +868,6 @@ fn recv_into(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyResult
         } else {
             requested as usize
         };
-        // SAFETY: the view stays pinned until `with_pinned` releases it, and only this
-        // receive writes it.
-        let output = unsafe { output.as_mut_slice() };
         let timeout = sock.timeout.get();
         call_ex(rt, sock, false, false, timeout, |fd| {
             // SAFETY: output is writable for its length, which bounds `length`.
@@ -927,9 +890,8 @@ fn recvfrom_into(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRe
         ["buffer", "nbytes", "flags"],
         1,
     )?;
-    let (pinned, mut output) = pin_writable(rt, target, "recvfrom_into", 1)?;
-    let capacity = pinned.nbytes();
-    let received = with_pinned(rt, pinned, |rt| {
+    let received = with_writable(rt, target, "recvfrom_into", |rt, mut output| {
+        let capacity = output.nbytes();
         let requested = if nbytes.is_missing() {
             0
         } else {
@@ -949,9 +911,6 @@ fn recvfrom_into(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRe
         } else {
             requested as usize
         };
-        // SAFETY: the view stays pinned until `with_pinned` releases it, and only this
-        // receive writes it.
-        let output = unsafe { output.as_mut_slice() };
         let timeout = sock.timeout.get();
         call_ex(rt, sock, false, false, timeout, |fd| {
             let mut address = SockAddr::empty();
@@ -980,23 +939,20 @@ fn recvfrom_into(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> PyRe
 fn send_once(
     rt: &mut Rt,
     sock: &Socket,
-    data: &[u8],
+    data: RawSlice,
     flags: c_int,
     timeout: i64,
 ) -> PyResult<Result<usize, Failure>> {
-    call_ex(rt, sock, true, false, timeout, |fd| {
-        // SAFETY: data is readable for its length.
-        release::check_size(unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), flags) })
+    call_ex(rt, sock, true, false, timeout, move |fd| {
+        // SAFETY: callers hold the contiguous export pinned until the call returns.
+        release::check_size(unsafe { libc::send(fd, data.as_ptr().cast(), data.nbytes(), flags) })
     })
 }
 
 /// `send(data[, flags])`: sends from the pinned buffer with the GIL released.
 fn send(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let sock = state(rt, &this)?;
-    let (pinned, data) = pin_readable(rt, args[0])?;
-    // SAFETY: the view stays pinned until `with_pinned` releases it.
-    let data = unsafe { data.as_slice() };
-    let sent = with_pinned(rt, pinned, |rt| {
+    let sent = buffer::with_raw_export(rt, args[0], |rt, data| {
         let flags = flags_argument(rt, args, 1)?;
         let timeout = sock.timeout.get();
         send_once(rt, sock, data, flags, timeout)
@@ -1008,10 +964,7 @@ fn send(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 /// `sendall(data[, flags])`: sends from the pinned buffer until done.
 fn sendall(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let sock = state(rt, &this)?;
-    let (pinned, data) = pin_readable(rt, args[0])?;
-    // SAFETY: the view stays pinned until `with_pinned` releases it.
-    let data = unsafe { data.as_slice() };
-    with_pinned(rt, pinned, |rt| {
+    buffer::with_raw_export(rt, args[0], |rt, data| {
         let flags = flags_argument(rt, args, 1)?;
         send_all(rt, sock, data, flags)
     })?;
@@ -1020,7 +973,7 @@ fn sendall(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 
 /// The loop of CPython's `sock_sendall`: one deadline for the whole send, and signal handlers
 /// run between chunks (a send interrupted by a signal may succeed partially).
-fn send_all(rt: &mut Rt, sock: &Socket, data: &[u8], flags: c_int) -> PyResult<()> {
+fn send_all(rt: &mut Rt, sock: &Socket, data: RawSlice, flags: c_int) -> PyResult<()> {
     let timeout = sock.timeout.get();
     let deadline = (timeout > 0)
         .then(|| Instant::now().checked_add(Duration::from_nanos(timeout as u64)))
@@ -1034,13 +987,13 @@ fn send_all(rt: &mut Rt, sock: &Socket, data: &[u8], flags: c_int) -> PyResult<(
             },
             None => timeout,
         };
-        let rest = &data[offset.min(data.len())..];
+        let rest = data.suffix(offset);
         match send_once(rt, sock, rest, flags, interval)? {
             Ok(count) => offset += count,
             Err(failure) => return Err(failure.raise(rt)),
         }
         check_signals(rt)?;
-        if offset >= data.len() {
+        if offset >= data.nbytes() {
             return Ok(());
         }
     }
@@ -1058,21 +1011,18 @@ fn sendto(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
             ));
         }
     };
-    let (pinned, payload) = pin_readable(rt, data)?;
-    // SAFETY: the view stays pinned until `with_pinned` releases it.
-    let payload = unsafe { payload.as_slice() };
-    let sent = with_pinned(rt, pinned, |rt| {
+    let sent = buffer::with_raw_export(rt, data, |rt, payload| {
         let address = address::parse_for(rt, sock, target, "sendto")?;
         audit(rt, "socket.sendto", &[this, target])?;
         let timeout = sock.timeout.get();
-        call_ex(rt, sock, true, false, timeout, |fd| {
+        call_ex(rt, sock, true, false, timeout, move |fd| {
             // SAFETY: payload is readable for its length; address holds len initialized
             // bytes of a sockaddr.
             release::check_size(unsafe {
                 libc::sendto(
                     fd,
                     payload.as_ptr().cast(),
-                    payload.len(),
+                    payload.nbytes(),
                     flags,
                     address.as_ptr(),
                     address.len,

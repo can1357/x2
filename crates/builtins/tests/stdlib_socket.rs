@@ -169,6 +169,17 @@ buffer = bytearray(4)
 a.sendall(b'abcdef')
 assert b.recv_into(buffer) == 4 and buffer == bytearray(b'abcd')
 assert b.recv_into(buffer, 2) == 2 and buffer == bytearray(b'efcd')
+view = memoryview(buffer)[1:3]
+class Count:
+    def __index__(self):
+        try:
+            view.release()
+        except BufferError:
+            return 1
+        raise AssertionError('recv_into released the destination before parsing nbytes')
+a.sendall(memoryview(b'xyz')[1:2])
+assert b.recv_into(view, Count()) == 1 and buffer == bytearray(b'eycd')
+view.release()
 assert a.gettimeout() is None and a.getblocking() is True
 a.settimeout(0.0)
 assert a.gettimeout() == 0.0 and a.getblocking() is False

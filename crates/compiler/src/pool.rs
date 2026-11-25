@@ -1,9 +1,8 @@
 //! The per-unit constant pool and names table, both deduplicated by exact value.
 
 use std::borrow::Borrow;
-use std::hash::Hash;
 
-use frontend::hash::{IndexTable, hash_of};
+use frontend::hash::{IndexTable, hash_of, hash_text};
 
 use crate::code::{CodeUnit, ConstIdx, Constant, NameIdx};
 
@@ -18,10 +17,10 @@ struct PoolIndex {
 }
 
 impl PoolIndex {
-    fn intern<T, Q>(&mut self, items: &[T], key: &Q) -> u32
+    fn intern<T, Q>(&mut self, items: &[T], key: &Q, hash: impl Fn(&Q) -> u64) -> u32
     where
         T: Borrow<Q>,
-        Q: Eq + Hash + ?Sized,
+        Q: Eq + ?Sized,
     {
         let stored = |i: u32| -> &Q { items[i as usize].borrow() };
         if self.used <= self.small.len() {
@@ -37,19 +36,14 @@ impl PoolIndex {
                 return next;
             }
             for &i in &self.small {
-                self.table.insert(hash_of(stored(i)), i);
+                self.table.insert(hash(stored(i)), i);
             }
             self.used += 1;
-            self.table.insert(hash_of(key), next);
+            self.table.insert(hash(key), next);
             return next;
         }
-        let hash = hash_of(key);
-        if let Some(i) = self.table.find(hash, |i| stored(i) == key) {
-            return i;
-        }
         let next = u32::try_from(items.len()).expect("pool index fits u32");
-        self.table.insert(hash, next);
-        next
+        self.table.intern(hash(key), next, |i| stored(i) == key)
     }
 
     fn clear(&mut self, len: usize) {
@@ -76,7 +70,7 @@ pub struct ConstPool {
 impl ConstPool {
     /// The index of `constant`, adding it on first use. Equality is by kind and exact value.
     pub fn add(&mut self, constant: Constant) -> ConstIdx {
-        let at = self.index.intern(&self.items, &constant);
+        let at = self.index.intern(&self.items, &constant, hash_of);
         if at as usize == self.items.len() {
             self.items.push(constant);
         }
@@ -136,7 +130,7 @@ impl NamePool {
     /// The index of `name`, adding it on first use.
     #[inline]
     pub fn intern(&mut self, name: &str) -> NameIdx {
-        let at = self.index.intern(&self.names, name);
+        let at = self.index.intern(&self.names, name, hash_text);
         if at as usize == self.names.len() {
             self.names.push(name.into());
         }

@@ -14,7 +14,7 @@ use std::fmt::Write;
 use xutf::{UnitSet, Utf8};
 
 use crate::ast::TypeIgnore;
-use crate::token::{Keyword, Span, Token, TokenKind};
+use crate::token::{Keyword, LineIndex, Span, Token, TokenKind};
 use crate::{SyntaxError, SyntaxErrorKind};
 
 const IDENT_START: u8 = 1;
@@ -107,7 +107,15 @@ struct Bracket {
     line: u32,
 }
 
-struct Lexer<'src> {
+/// Facts the parser needs from the same source walk. Standalone tokenization
+/// doesn't collect them or allocate the AST's line index.
+struct ParserScan {
+    starts: Vec<u32>,
+    ascii_names: bool,
+}
+
+struct Lexer<'src, 'scan> {
+    scan: Option<&'scan mut ParserScan>,
     src: &'src str,
     bytes: &'src [u8],
     at: usize,
@@ -173,6 +181,24 @@ pub fn tokenize_prefix(src: &str) -> Lexed {
 /// `TYPE_COMMENT` token spanning its text; a `TYPE_COMMENT` alone on its line ends a
 /// logical line like a statement does.
 pub fn tokenize_prefix_with(src: &str, type_comments: bool) -> Lexed {
+    tokenize_internal(src, type_comments, None)
+}
+
+/// Tokenizes for the parser, collecting its physical line starts without a
+/// second pass. A lexical error may stop mid-file; diagnostics in that case
+/// still get the full index, not just the prefix that produced tokens.
+pub(crate) fn for_parser(src: &str, type_comments: bool) -> (Lexed, LineIndex, bool) {
+    let mut scan = ParserScan { starts: vec![0], ascii_names: true };
+    let lexed = tokenize_internal(src, type_comments, Some(&mut scan));
+    let lines = if lexed.error.is_some() {
+        LineIndex::new(src)
+    } else {
+        LineIndex::from_starts(scan.starts, src.len())
+    };
+    (lexed, lines, scan.ascii_names)
+}
+
+fn tokenize_internal(src: &str, type_comments: bool, scan: Option<&mut ParserScan>) -> Lexed {
     if u32::try_from(src.len()).is_err() {
         return Lexed::failed(
             Vec::new(),
@@ -198,6 +224,7 @@ pub fn tokenize_prefix_with(src: &str, type_comments: bool) -> Lexed {
         );
     }
     let mut lexer = Lexer {
+        scan,
         src,
         bytes: src.as_bytes(),
         at: 0,
@@ -224,7 +251,15 @@ pub fn tokenize_prefix_with(src: &str, type_comments: bool) -> Lexed {
     }
 }
 
-impl Lexer<'_> {
+impl Lexer<'_, '_> {
+    /// The offset just past a physical LF, including escapes and literal text.
+    #[inline]
+    fn crossed_lf(&mut self, end: usize) {
+        self.line += 1;
+        if let Some(scan) = &mut self.scan {
+            scan.starts.push(end as u32);
+        }
+    }
     fn run(&mut self) -> Result<(), SyntaxError> {
         while self.at < self.bytes.len() {
             match self.modes.last().copied() {
@@ -409,7 +444,7 @@ impl Lexer<'_> {
                 continuation = (column, alternate);
             }
             self.at += 2;
-            self.line += 1;
+            self.crossed_lf(self.at);
             if self.at == self.bytes.len() {
                 return Err(Self::error_at(
                     "unexpected EOF while parsing",
@@ -515,7 +550,7 @@ impl Lexer<'_> {
         if byte == b'\n' {
             let lo = self.at;
             self.at += 1;
-            self.line += 1;
+            self.crossed_lf(self.at);
             self.line_start = true;
             self.continued = false;
             if self.brackets.is_empty() && self.logical_line {
@@ -554,7 +589,7 @@ impl Lexer<'_> {
                 ));
             }
             self.at += 1;
-            self.line += 1;
+            self.crossed_lf(self.at);
             self.line_start = false;
             self.continued = true;
             return Ok(());
@@ -590,6 +625,9 @@ impl Lexer<'_> {
                 }
             }
             if unicode {
+                if let Some(scan) = &mut self.scan {
+                    scan.ascii_names = false;
+                }
                 let mut chars = self.src[lo..self.at].char_indices();
                 let valid_start = chars
                     .next()
@@ -892,11 +930,11 @@ impl Lexer<'_> {
                 if width == 1 {
                     return Err(self.unterminated_string(literal, escaped_quote));
                 }
-                self.line += 1;
+                self.crossed_lf(self.at + 1);
             } else if byte == b'\\' {
                 self.at += 1;
                 match self.byte() {
-                    Some(b'\n') => self.line += 1,
+                    Some(b'\n') => self.crossed_lf(self.at + 1),
                     Some(byte) if byte == quote => escaped_quote = true,
                     _ => {}
                 }
@@ -1044,12 +1082,12 @@ impl Lexer<'_> {
                     }
                     return Err(self.unterminated_literal(literal));
                 }
-                self.line += 1;
+                self.crossed_lf(self.at + 1);
             } else if byte == b'\\' {
                 self.at += 1;
                 match self.byte() {
                     Some(b'\n') => {
-                        self.line += 1;
+                        self.crossed_lf(self.at + 1);
                         self.at += 1;
                     }
                     Some(b'{' | b'}') => {}
@@ -1062,7 +1100,7 @@ impl Lexer<'_> {
                                 if literal.width == 1 {
                                     return Err(self.unterminated_literal(literal));
                                 }
-                                self.line += 1;
+                                self.crossed_lf(self.at + 1);
                             }
                             self.at += 1;
                         }

@@ -110,6 +110,20 @@ ENDMARKER 6:0-6:0
 }
 
 #[test]
+fn parser_line_index_matches_the_decoded_source() {
+    for (source, ascii) in [
+        ("x = (1 + \\\n2)\n# trailing comment\n", true),
+        ("a = '''a\nb\\\nc'''\nf'''é\n{a}'''\n", true),
+        ("if True:\n    \\\n    K = 'é'\n", false),
+        ("α = (1\n\x01\nlast\n", false),
+    ] {
+        let (_, lines, ascii_names) = super::for_parser(source, false);
+        assert_eq!(lines, crate::token::LineIndex::new(source), "{source:?}");
+        assert_eq!(ascii_names, ascii, "{source:?}");
+    }
+}
+
+#[test]
 fn long_literal_runs_and_unicode_newlines() {
     let raw = format!("'''{}é\r\n{}😀\rfin'''\n", "a".repeat(80), "b".repeat(80));
     let decoded = decode(raw.as_bytes()).unwrap();

@@ -30,3 +30,8 @@ for malformed in (b']((' + f + b'e.', b'K\x01(K\x02\x86.'):
         raise AssertionError(malformed)
 twins = pickle.loads(b'K\x01K\x02\x86\x94h\x00\x86.')
 assert twins[0] == (1, 2) and twins[0] is twins[1]
+# Mixed widths, a tuple narrower than the run (the first atom remains live),
+# and a tuple wider than the run (a prior memoized object supplies its prefix).
+assert pickle.loads(b'K\x02M\x00\x01J\xff\xff\xff\xff\x87.') == (2, 256, -1)
+assert pickle.loads(b'K\x02\x88N\x86\x86.') == (2, (True, None))
+assert pickle.loads(b']\x94h\x00K\x07\x87.')[0:2] == ([], [])

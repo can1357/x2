@@ -180,14 +180,11 @@ pub fn parse_with_options(
     mode: Mode,
     type_comments: bool,
 ) -> (Result<Ast, SyntaxError>, Vec<CompileWarning>) {
-    let Lexed {
-        tokens,
-        error: lexical,
-        type_ignores,
-    } = lex::tokenize_prefix_with(src, type_comments);
+    let (Lexed { tokens, error: lexical, type_ignores }, lines, ascii_names) =
+        lex::for_parser(src, type_comments);
     let lexical = lexical.map(|error| bare_continuation(src, mode, &tokens, error));
     literal::reset_named_escape();
-    let mut parser = Parser::new(src, tokens, mode);
+    let mut parser = Parser::new(src, tokens, mode, lines, ascii_names);
     let result = match (parser.start(mode), lexical) {
         (Ok(root), None) => {
             parser.ast.set_root(root);
@@ -263,6 +260,8 @@ fn bare_continuation(src: &str, mode: Mode, tokens: &[Token], error: SyntaxError
 /// The token cursor and the tree under construction.
 struct Parser<'src> {
     src: &'src str,
+    /// All names the lexer emitted were ASCII already; no NFKC check needed.
+    ascii_names: bool,
     tokens: Vec<Token>,
     pos: usize,
     ast: Ast,
@@ -298,16 +297,17 @@ struct Snapshot {
 }
 
 impl<'src> Parser<'src> {
-    fn new(src: &'src str, tokens: Vec<Token>, mode: Mode) -> Self {
+    fn new(src: &'src str, tokens: Vec<Token>, mode: Mode, lines: crate::token::LineIndex, ascii_names: bool) -> Self {
         debug_assert!(
             tokens
                 .last()
                 .is_some_and(|token| token.kind == TokenKind::EndMarker)
         );
-        let mut ast = Ast::new(src);
+        let mut ast = Ast::with_lines(lines);
         ast.reserve(tokens.len());
         Self {
             src,
+            ascii_names,
             tokens,
             pos: 0,
             ast,
@@ -520,7 +520,7 @@ impl<'src> Parser<'src> {
         }
         self.bump();
         let text = self.text(token.span);
-        let name = if text.is_ascii() {
+        let name = if self.ascii_names || text.is_ascii() {
             self.ast.intern(text)
         } else {
             let points: Vec<u32> = text.chars().map(u32::from).collect();

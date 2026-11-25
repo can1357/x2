@@ -23,7 +23,7 @@ pub use nodes::{
     UnaryOp, WithItem,
 };
 
-use crate::hash::{IndexTable, hash_of};
+use crate::hash::{IndexTable, hash_text};
 use crate::token::{LineIndex, Position, Span};
 use constant::ConstPool;
 use list::ArenaSizes;
@@ -127,11 +127,16 @@ struct Interner {
 impl Interner {
     #[inline]
     fn text(&self, index: usize) -> &str {
-        let end = self.ends[index] as usize;
-        let start = index.checked_sub(1).map_or(0, |before| self.ends[before]) as usize;
+        Self::spelling(&self.text, &self.ends, index)
+    }
+
+    #[inline]
+    fn spelling<'a>(text: &'a str, ends: &[u32], index: usize) -> &'a str {
+        let end = ends[index] as usize;
+        let start = index.checked_sub(1).map_or(0, |before| ends[before]) as usize;
         // SAFETY: `intern` records the end of each appended `&str` in order and
         // never removes text. Both offsets are therefore UTF-8 boundaries.
-        unsafe { self.text.get_unchecked(start..end) }
+        unsafe { text.get_unchecked(start..end) }
     }
 
     fn find(&self, hash: u64, text: &str) -> Option<Name> {
@@ -141,16 +146,15 @@ impl Interner {
     }
 
     fn intern(&mut self, text: &str) -> Name {
-        let hash = hash_of(text);
-        if let Some(name) = self.find(hash, text) {
-            return name;
+        let new = u32::try_from(self.ends.len()).expect("name index fits u32");
+        let at = self.index.intern(hash_text(text), new, |at| {
+            Self::spelling(&self.text, &self.ends, at as usize) == text
+        });
+        if at == new {
+            self.text.push_str(text);
+            self.ends.push(u32::try_from(self.text.len()).expect("interned names fit 4 GiB"));
         }
-        let name = Name::from_index(self.ends.len());
-        self.text.push_str(text);
-        self.ends
-            .push(u32::try_from(self.text.len()).expect("interned names fit 4 GiB"));
-        self.index.insert(hash, name.0.get() - 1);
-        name
+        Name::from_index(at as usize)
     }
 }
 
@@ -337,9 +341,13 @@ impl Ast {
     /// The root starts as an empty `Module`; the parser replaces it with
     /// [`Ast::set_root`] once the start rule is complete.
     pub fn new(src: &str) -> Self {
+        Self::with_lines(LineIndex::new(src))
+    }
+
+    pub(crate) fn with_lines(lines: LineIndex) -> Self {
         Self {
             root: Mod::Module { body: List::EMPTY },
-            lines: LineIndex::new(src),
+            lines,
             exprs: Vec::new(),
             expr_spans: Vec::new(),
             stmts: Vec::new(),
@@ -562,7 +570,7 @@ impl Ast {
 
     /// The id of `text` if it has been interned.
     pub fn lookup_name(&self, text: &str) -> Option<Name> {
-        self.names.find(hash_of(text), text)
+        self.names.find(hash_text(text), text)
     }
 
     /// Line starts of the source, for offset → line lookups.

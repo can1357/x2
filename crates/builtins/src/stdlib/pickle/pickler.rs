@@ -121,29 +121,20 @@ const fn memo_key(object: Value) -> u64 {
 struct MemoMap {
     /// A power of two of slots, or none before the first insert.
     slots: Vec<MemoSlot>,
-    /// The occupied slots.
-    len: usize,
-    /// The memoised objects, in insertion order (a slot's `position`).
+    /// The memoised objects in insertion order, for dense GC card tracing.
     objects: Vec<Value>,
 }
 
-/// One slot of a [`MemoMap`]: a key, its memo index and the position of its object in
-/// [`MemoMap::objects`]; empty while the position is [`EMPTY`].
+/// One identity and its wire index. The copy used for tracing stays in `objects`;
+/// updating an existing key cannot change that object and needs no new barrier.
 #[derive(Clone, Copy)]
 struct MemoSlot {
-    key: u64,
+    object: Value,
     index: usize,
-    position: usize,
 }
 
-/// The position of an empty [`MemoSlot`].
-const EMPTY: usize = usize::MAX;
-
-const EMPTY_SLOT: MemoSlot = MemoSlot {
-    key: 0,
-    index: 0,
-    position: EMPTY,
-};
+// MISSING is an internal sentinel, never a user-supplied memo value.
+const EMPTY_SLOT: MemoSlot = MemoSlot { object: Value::MISSING, index: 0 };
 
 impl MemoMap {
     /// The slot holding `key`, or the empty slot that ends its probe sequence. The table
@@ -156,46 +147,46 @@ impl MemoMap {
         let mut index = (mixed ^ (mixed >> 32)) as usize & mask;
         loop {
             let slot = &self.slots[index];
-            if slot.key == key || slot.position == EMPTY {
+            if memo_key(slot.object) == key || slot.object.is_missing() {
                 return index;
             }
             index = (index + 1) & mask;
         }
     }
 
-    /// The memo index stored under `key`. Lookup need not touch the object array:
-    /// the table keeps it only for tracing and for user-visible memo copies.
+    /// The wire index, if present, and the hash slot. A tuple can reuse a
+    /// vacancy for insertion if saving its elements didn't change the memo.
     #[inline]
-    fn index(&self, key: u64) -> Option<usize> {
-        if self.len == 0 {
-            return None;
+    fn probe(&self, key: u64) -> (Option<usize>, usize) {
+        if self.slots.is_empty() {
+            return (None, 0); // insert allocates and probes the new table
         }
-        let slot = &self.slots[self.find(key)];
-        (slot.position != EMPTY).then_some(slot.index)
+        let at = self.find(key);
+        let slot = &self.slots[at];
+        ((!slot.object.is_missing()).then_some(slot.index), at)
     }
 
-    /// Stores (memo index, object) `entry` under `key`: the position in
-    /// [`MemoMap::objects`] written.
-    fn insert(&mut self, key: u64, entry: (usize, Value)) -> usize {
-        if self.slots.is_empty() {
+    /// Stores the memo association, returning the position of a newly rooted
+    /// object, or `None` when only an existing object's wire index changed.
+    fn insert(&mut self, object: Value, index: usize, vacancy: Option<usize>) -> Option<usize> {
+        let at = if self.slots.is_empty() {
             self.slots = vec![EMPTY_SLOT; MEMO_INITIAL];
+            self.find(memo_key(object))
+        } else {
+            vacancy.unwrap_or_else(|| self.find(memo_key(object)))
+        };
+        let slot = &mut self.slots[at];
+        slot.index = index;
+        if !slot.object.is_missing() {
+            return None;
         }
-        let index = self.find(key);
-        let slot = &mut self.slots[index];
-        slot.key = key;
-        slot.index = entry.0;
-        if slot.position != EMPTY {
-            self.objects[slot.position] = entry.1;
-            return slot.position;
-        }
+        slot.object = object;
         let position = self.objects.len();
-        slot.position = position;
-        self.objects.push(entry.1);
-        self.len += 1;
-        if self.len * 3 >= self.slots.len() * 2 {
+        self.objects.push(object);
+        if self.objects.len() * 3 >= self.slots.len() * 2 {
             self.grow();
         }
-        position
+        Some(position)
     }
 
     /// `_PyMemoTable_ResizeTable`: rehashes into the smallest power of two of at least
@@ -203,19 +194,20 @@ impl MemoMap {
     #[cold]
     #[inline(never)]
     fn grow(&mut self) {
-        let wanted = self.len * if self.len > 50_000 { 2 } else { 4 };
+        let len = self.objects.len();
+        let wanted = len * if len > 50_000 { 2 } else { 4 };
         let size = wanted.next_power_of_two().max(MEMO_INITIAL);
         let old = core::mem::replace(&mut self.slots, vec![EMPTY_SLOT; size]);
         for slot in old {
-            if slot.position != EMPTY {
-                let index = self.find(slot.key);
+            if !slot.object.is_missing() {
+                let index = self.find(memo_key(slot.object));
                 self.slots[index] = slot;
             }
         }
     }
 
     const fn len(&self) -> usize {
-        self.len
+        self.objects.len()
     }
 
     /// CPython's `mt_allocated`: the slots, of which a new table already has its minimum.
@@ -225,7 +217,6 @@ impl MemoMap {
 
     fn clear(&mut self) {
         self.slots.fill(EMPTY_SLOT);
-        self.len = 0;
         self.objects.clear();
     }
 
@@ -233,8 +224,8 @@ impl MemoMap {
     fn values(&self) -> impl Iterator<Item = (usize, Value)> {
         self.slots
             .iter()
-            .filter(|slot| slot.position != EMPTY)
-            .map(|slot| (slot.index, self.objects[slot.position]))
+            .filter(|slot| !slot.object.is_missing())
+            .map(|slot| (slot.index, slot.object))
     }
 
     /// The objects a trace visits: all of them, or a remembered card of them
@@ -319,7 +310,7 @@ thread_local! {
     /// any size then writes into memory that is already allocated and touched.
     static SPARE_OUTPUT: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
     static SPARE_MEMO: Cell<MemoMap> = const {
-        Cell::new(MemoMap { slots: Vec::new(), len: 0, objects: Vec::new() })
+        Cell::new(MemoMap { slots: Vec::new(), objects: Vec::new() })
     };
 }
 
@@ -366,7 +357,7 @@ struct Save<'p> {
 
 impl Save<'_> {
     fn memo_index(&self, object: Value) -> Option<usize> {
-        self.state.memo.borrow().entries.index(memo_key(object))
+        self.state.memo.borrow().entries.probe(memo_key(object)).0
     }
 
     /// `_Pickler_Write`. Inlined so opcode writes of constant length compile to a capacity
@@ -512,17 +503,21 @@ impl Save<'_> {
 
     /// `memo_put`.
     fn memo_put(&mut self, rt: &mut Rt, object: Value) -> PyResult<()> {
+        self.memo_put_at(rt, object, None)
+    }
+
+    fn memo_put_at(&mut self, rt: &mut Rt, object: Value, vacancy: Option<usize>) -> PyResult<()> {
         if self.fast {
             return Ok(());
         }
         let (index, position, extent) = {
             let mut memo = self.state.memo.borrow_mut();
             let index = memo.entries.len();
-            let position = memo.entries.insert(memo_key(object), (index, object));
+            let position = memo.entries.insert(object, index, vacancy);
             (index, position, memo.entries.objects.len())
         };
         bump_epoch(self.state);
-        if let Some(owner) = objects::object_of(self.pickler) {
+        if let Some(position) = position && let Some(owner) = objects::object_of(self.pickler) {
             // One object stored: a minor collection traces only its card, not the whole
             // memo (which grows with every container a long dump saves).
             // SAFETY: the pickler is a live heap object whose trace numbers the memo's
@@ -880,15 +875,15 @@ impl Save<'_> {
         Ok(())
     }
 
-    /// Whether saving its elements memoized `tuple`, which was not memoized before, when
-    /// the memo was at `epoch`.
-    fn memoized_since(&self, epoch: u64, tuple: Value) -> bool {
-        self.state.memo_epoch.get() != epoch && self.memo_index(tuple).is_some()
-    }
 
     /// `save_tuple`.
     fn save_tuple(&mut self, rt: &mut Rt, object: Value) -> PyResult<()> {
-        let length = tuple::len(Gc::<tuple::Tuple>::downcast(object).expect("tuple"));
+        let (index, slot) = self.state.memo.borrow().entries.probe(memo_key(object));
+        if let Some(index) = index {
+            return self.write_memo_get(rt, index);
+        }
+        rt.check_native_stack(RECURSION)?;
+        let length = tuple::len(Gc::<tuple::Tuple>::exact(object).expect("exact tuple"));
         if length == 0 {
             if self.proto > 0 {
                 self.write(&[EMPTY_TUPLE]);
@@ -897,32 +892,30 @@ impl Save<'_> {
             }
             return Ok(());
         }
-        let epoch = self.state.memo_epoch.get();
-        if length <= 3 && self.proto >= 2 {
-            self.store_tuple_elements(rt, object)?;
-            if self.memoized_since(epoch, object) {
-                for _ in 0..length {
-                    self.write(&[POP]);
-                }
-                return self.memo_get(rt, object);
-            }
-            self.write(&[[EMPTY_TUPLE, TUPLE1, TUPLE2, TUPLE3][length]]);
-            return self.memo_put(rt, object);
+        let compact = length <= 3 && self.proto >= 2;
+        if !compact {
+            self.write(&[MARK]);
         }
-        self.write(&[MARK]);
+        let epoch = self.state.memo_epoch.get();
         self.store_tuple_elements(rt, object)?;
-        if self.memoized_since(epoch, object) {
-            if self.bin {
+        let unchanged = self.state.memo_epoch.get() == epoch;
+        if !unchanged && let Some(index) = self.memo_index(object) {
+            if !compact && self.bin {
                 self.write(&[POP_MARK]);
             } else {
-                for _ in 0..=length {
+                for _ in 0..length + usize::from(!compact) {
                     self.write(&[POP]);
                 }
             }
-            return self.memo_get(rt, object);
+            return self.write_memo_get(rt, index);
         }
-        self.write(&[TUPLE]);
-        self.memo_put(rt, object)
+        let opcode = if compact {
+            [EMPTY_TUPLE, TUPLE1, TUPLE2, TUPLE3][length]
+        } else {
+            TUPLE
+        };
+        self.write(&[opcode]);
+        self.memo_put_at(rt, object, unchanged.then_some(slot))
     }
 
     /// The note added when saving item `index` of `container` fails.
@@ -1880,6 +1873,9 @@ impl Save<'_> {
             self.save_float(object);
             return Ok(());
         }
+        if object.is_tuple() {
+            return self.save_tuple(rt, object);
+        }
         if let Some(index) = self.memo_index(object) {
             return self.write_memo_get(rt, index);
         }
@@ -1888,11 +1884,9 @@ impl Save<'_> {
         }
         // The dedicated value tags already prove these builtin types exact.
         // Subclasses remain on the reducer path, including reducer_override.
-        if object.is_tuple() || object.is_list() || object.is_dict() {
+        if object.is_list() || object.is_dict() {
             rt.check_native_stack(RECURSION)?;
-            return if object.is_tuple() {
-                self.save_tuple(rt, object)
-            } else if object.is_list() {
+            return if object.is_list() {
                 self.save_list(rt, object)
             } else {
                 self.save_dict(rt, object)
@@ -2765,7 +2759,7 @@ fn set_memo(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
             };
             let index = number::index_isize(rt, tuple::item(pair, 0), Some(Exc::OverflowError))?;
             let object = tuple::item(pair, 1);
-            entries.insert(memo_key(object), (index as usize, object));
+            let _ = entries.insert(object, index as usize, None);
         }
     } else {
         return Err(rt.raise(

@@ -255,10 +255,10 @@ pub(super) fn str_argument(
     function: &str,
     parameter: &str,
     value: Value,
-    default: &str,
-) -> PyResult<String> {
+    default: &'static str,
+) -> PyResult<std::borrow::Cow<'static, str>> {
     if value.is_missing() {
-        return Ok(default.to_owned());
+        return Ok(default.into());
     }
     let Some(text) = Gc::<string::Str>::downcast(value) else {
         let type_name = if value.is_none() {
@@ -275,7 +275,7 @@ pub(super) fn str_argument(
     if text.contains('\0') {
         return Err(rt.raise(Exc::ValueError, "embedded null character"));
     }
-    Ok(text)
+    Ok(text.into())
 }
 
 /// The payload of a `pickle.PickleBuffer`: a full read-only view, or `MISSING` once released.
@@ -434,9 +434,9 @@ pub(super) struct LoadOptions {
     /// `fix_imports`.
     pub(super) fix_imports: bool,
     /// `encoding`.
-    pub(super) encoding: String,
+    pub(super) encoding: std::borrow::Cow<'static, str>,
     /// `errors`.
-    pub(super) errors: String,
+    pub(super) errors: std::borrow::Cow<'static, str>,
     /// `buffers`, `MISSING` or `None` for none.
     pub(super) buffers: Value,
 }

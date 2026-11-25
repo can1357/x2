@@ -423,6 +423,23 @@ pub fn from_bytes(rt: &mut Rt, data: &[u8]) -> PyResult<Value> {
     }
 }
 
+/// Concatenates independent, rooted byte spans directly into one exact `bytes`.
+pub fn from_parts(rt: &mut Rt, parts: &[&[u8]]) -> PyResult<Value> {
+    let len = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len()))
+        .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
+    // SAFETY: the slices have exactly `len` bytes in total and the new object
+    // is disjoint from every source. No Python runs during the copies.
+    unsafe {
+        from_fn_uninit(rt, len, |out| {
+            let mut offset = 0;
+            for &part in parts {
+                out[offset..offset + part.len()].write_copy_of_slice(part);
+                offset += part.len();
+            }
+        })
+    }
+}
+
 /// Builds exact bytes of at most `capacity` bytes read straight into their payload.
 ///
 /// `fill` writes a prefix of the unpublished, uninitialised payload and returns its length (as

@@ -831,15 +831,28 @@ pub struct RawSlice {
     len: usize,
 }
 
-// SAFETY: the bytes stay pinned and unchanged by Python until the view is released, which
-// happens after the code holding this copy has finished (release point rules R0–R7).
+// SAFETY: this transports an address and byte count, not a borrow of the contents.
+// Access without the GIL requires the caller to keep the underlying export pinned.
 unsafe impl Send for RawSlice {}
 
 impl RawSlice {
+    /// Raw address for an OS operation while the export is held.
+    pub const fn as_ptr(&self) -> *const u8 { self.data }
+
+    /// Remaining range of the same pinned export.
+    pub const fn suffix(self, offset: usize) -> Self {
+        assert!(offset <= self.len);
+        Self { data: self.data.wrapping_add(offset), len: self.len - offset }
+    }
+
+    /// Byte count of the pinned extent.
+    pub const fn nbytes(&self) -> usize { self.len }
+
     /// The bytes.
     ///
     /// # Safety
-    /// The [`PinnedView`] this came from is not released yet.
+    /// The originating export is held, and the backing storage is not mutated
+    /// for the lifetime of the returned shared borrow.
     pub const unsafe fn as_slice(&self) -> &[u8] {
         // SAFETY: caller contract; the span is valid for `len` bytes while pinned.
         unsafe { slice::from_raw_parts(self.data, self.len) }
@@ -853,16 +866,22 @@ pub struct RawSliceMut {
     len: usize,
 }
 
-// SAFETY: as for `RawSlice`; while the GIL is released no Python code can read or write the
-// pinned bytes through the exporter.
+// SAFETY: like `RawSlice`, this transports the raw address of a pinned extent.
+// No exclusive Rust reference is created by sending the address to an OS call.
 unsafe impl Send for RawSliceMut {}
 
 impl RawSliceMut {
+    /// Raw address for a writable OS operation while the export is held.
+    pub const fn as_mut_ptr(&mut self) -> *mut u8 { self.data }
+
+    /// Byte count of the pinned extent.
+    pub const fn nbytes(&self) -> usize { self.len }
+
     /// The bytes.
     ///
     /// # Safety
-    /// The [`PinnedView`] this came from is not released yet, and no other slice of the same
-    /// bytes is in use.
+    /// The originating export is held, and nothing else accesses the bytes
+    /// for the lifetime of the returned exclusive borrow.
     pub const unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: caller contract.
         unsafe { slice::from_raw_parts_mut(self.data, self.len) }
@@ -1024,7 +1043,34 @@ pub fn with_contiguous_export<R>(
     value: Value,
     body: impl FnOnce(&mut Rt, *const [u8]) -> PyResult<R>,
 ) -> PyResult<R> {
-    if rt.is_exact(value, BuiltinType::Bytes) {
+    scoped_span::<false, _>(rt, value, body)
+}
+
+/// [`with_contiguous_export`] with an address that can enter a GIL-released syscall.
+pub fn with_raw_export<R>(
+    rt: &mut Rt,
+    value: Value,
+    body: impl FnOnce(&mut Rt, RawSlice) -> PyResult<R>,
+) -> PyResult<R> {
+    scoped_span::<false, _>(rt, value, |rt, span| body(rt, RawSlice { data: span.cast(), len: span.len() }))
+}
+
+/// Writable counterpart of [`with_raw_export`]. The address stays pinned
+/// through the callback; do not retain a Rust `&mut` across GIL handoff.
+pub fn with_writable_export<R>(
+    rt: &mut Rt,
+    value: Value,
+    body: impl FnOnce(&mut Rt, RawSliceMut) -> PyResult<R>,
+) -> PyResult<R> {
+    scoped_span::<true, _>(rt, value, |rt, span| body(rt, RawSliceMut { data: span.cast::<u8>().cast_mut(), len: span.len() }))
+}
+
+fn scoped_span<const WRITABLE: bool, R>(
+    rt: &mut Rt,
+    value: Value,
+    body: impl FnOnce(&mut Rt, *const [u8]) -> PyResult<R>,
+) -> PyResult<R> {
+    if !WRITABLE && rt.is_exact(value, BuiltinType::Bytes) {
         let owner = Gc::<bytes::Bytes>::downcast(value).expect("exact bytes");
         return with_export_roots(rt, slice::from_ref(&value), |rt| {
             body(rt, bytes::as_bytes(&owner))
@@ -1033,6 +1079,9 @@ pub fn with_contiguous_export<R>(
     if rt.is_exact(value, BuiltinType::MemoryView) {
         let view = receiver(&value);
         view.live(rt)?;
+        if WRITABLE && view.export.readonly {
+            return Err(rt.raise(Exc::BufferError, "memoryview: underlying buffer is not writable"));
+        }
         if !view.export.contiguous(Order::C) {
             return Err(rt.raise(
                 Exc::BufferError,
@@ -1046,9 +1095,8 @@ pub fn with_contiguous_export<R>(
             body(rt, view.export.span_ptr())
         });
     }
-    with_export(rt, value, BufferFlags::SIMPLE, |rt, export| {
-        body(rt, export.span_ptr())
-    })
+    let flags = if WRITABLE { BufferFlags::WRITABLE } else { BufferFlags::SIMPLE };
+    with_export(rt, value, flags, |rt, export| body(rt, export.span_ptr()))
 }
 
 /// Lends bytes for a native-only callback; strided inputs are gathered once.

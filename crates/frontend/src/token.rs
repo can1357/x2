@@ -81,6 +81,13 @@ impl LineIndex {
         Self { starts, len }
     }
 
+    /// Index of a decoded source whose physical line starts were recorded by
+    /// the lexer (zero followed by the offset after every LF).
+    pub(crate) fn from_starts(starts: Vec<u32>, len: usize) -> Self {
+        debug_assert_eq!(starts.first(), Some(&0));
+        Self { starts, len: u32::try_from(len).expect("decoded source fits u32") }
+    }
+
     /// 1-based line containing `offset`; `offset == len` belongs to the last line start at or before it.
     pub fn line(&self, offset: u32) -> u32 {
         self.starts.partition_point(|&start| start <= offset) as u32
