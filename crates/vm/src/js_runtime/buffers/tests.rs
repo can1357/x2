@@ -125,6 +125,27 @@ fn exported_cells_keep_storage_until_dropped() {
 }
 
 #[test]
+fn small_fixed_buffer_survives_relocation_before_publication_and_pinned_export() {
+    use std::rc::Rc;
+    let cell = super::new_cell(false, 21, None).expect("small cell");
+    let moved = Rc::try_unwrap(cell).ok().expect("unique cell");
+    let cell = Rc::new(moved);
+    let lease = super::CellLease::acquire(Rc::clone(&cell));
+    let published = super::CellRc::new(Rc::clone(&cell));
+    let data = published.get().data.get();
+    assert_eq!(data, cell.data());
+    // SAFETY: 21 visible, initially zeroed bytes. The lease keeps the span
+    // alive even if an external host detaches and no VM buffer remains.
+    unsafe { assert_eq!(data.add(20).read(), 0); data.add(20).write(42); }
+    cell.detach();
+    drop(published);
+    drop(cell);
+    // SAFETY: `lease` is still live, so its exported byte 20 is readable.
+    assert_eq!(unsafe { data.add(20).read() }, 42);
+    drop(lease);
+}
+
+#[test]
 fn reallocation_zeroes_growth() {
     let storage = alloc_zeroed(3).expect("allocation");
     // SAFETY: a fresh three-byte allocation.

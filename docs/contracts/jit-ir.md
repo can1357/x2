@@ -430,6 +430,16 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | | `UNPACK_EX` | exact tuple of the observed length (middle ≤ 12 items): its items (forwarded from a trace `NEWTUPLE`), the middle a sinkable `NEWLIST`; exact list of at least C + X items: `GE` length guard, leading `ALOAD`s, trailing ones from `len − k`, the middle through `slice_get`; else G |
 | | JS `CALL` of the `JsControl` intrinsic | array ops over an exact list with a zero header word and the builtin `Array.prototype[@@iterator]` (`Array.prototype` keys guarded or depended on): `BindStart` of a long enough list is the list (the `JS_BR_CMP` identity folds), otherwise and `LoopIter` a `NEWOBJ` array value iterator (sinkable); `BindNext`/`BindSkip` and `ITER_NEXT` of one: `IREF` field loads, `ABC`, `ALOAD`, index store; `BindRest` `slice_get`; `BindClose` nothing (an iterator behind the class's and `Object.prototype`'s keys: no `return`); `ArraySpread` of a list `list_extend`; `Enum` of a plain dict/list/str the `js_for_in` helper; `ArrayIntact` (an array literal destructured from its element registers) `true` behind the same keys; else G (`record/js/control.rs`) |
 
+For a default-limit `split` on a traced RegExp literal, a pure Latin-1 prefilter
+miss returns a fresh singleton list containing the original string.
+Possible separators (including zero-width ones) or changed matcher
+protocols resume at the ordinary call.
+
+A string `LoopIter` guards `String.prototype`'s iterator slot and the public `next`
+selected at acquisition. Native steps over inline Latin-1 use a bounds-checked byte load
+and the shared character table, updating the binding index only after all guards pass.
+Wider inputs retain code-point and surrogate-pair handling; close still looks up `return`.
+
 **Equality with `None`.** `CMP_EQ`/`CMP_NE` and their fused branches use identity when the
 other operand's tag fixes an exact builtin, or its versioned type inherits `object.__eq__`
 (and `object.__ne__` for `!=`). A guard miss resumes at the comparison, so an override can

@@ -86,6 +86,13 @@ pub(in crate::record) fn record(
             Plan::Start(usize::try_from(count).ok().filter(|&count| count <= length))
         }
         (JsControlOp::LoopIter, None, _) if plain_list(rt, items) => Plan::Start(None),
+        (JsControlOp::LoopIter, None, _) if observed.is_str() && !rt.heap().alloc_observed() => {
+            let Some((class, iter_proto, next, builtin)) = js_runtime::string_iterator_plan(rt) else { return Ok(false) };
+            let Some(proto) = Gc::<Dict>::downcast(js_runtime::string_proto(vm(rec))) else { return Ok(false) };
+            let Some(keys) = keys_version(rec, proto) else { return Ok(false) };
+            let Some(iter_keys) = keys_version(rec, iter_proto) else { return Ok(false) };
+            Plan::Text { class, proto, keys, iter_proto, iter_keys, next, builtin }
+        }
         (JsControlOp::ArrayIntact, None, _) if js_runtime::default_array_iteration(rt) => Plan::Intact,
         (JsControlOp::BindNext | JsControlOp::BindSkip, Some(_), Some(index))
             if index >= 0 && iterator.is_some_and(|it| steppable(rt, it)) =>
@@ -172,6 +179,26 @@ pub(in crate::record) fn record(
             }
             if fast.is_some() { list } else { new_iterator(rec, list)? }
         }
+        Plan::Text { class, proto, keys, iter_proto, iter_keys, next, builtin } => {
+            helpers::guard_unobserved_allocs(rec)?;
+            let text = rec.get(object)?;
+            let p = rec.kobj(proto.value(access::runtime(rec)))?;
+            access::guard_keys_version(rec, p, Some(proto), keys)?;
+            let live = access::versioned_entry(rec, iter_proto, iter_keys, next)?;
+            calls::guard_identity(rec, live, builtin)?;
+            let class_ref = rec.kobj(class.value(access::runtime(rec)))?;
+            let it = rec.emit(IrOp::NEWOBJ, IrType::OBJ.guarded(), class_ref.0, 0)?;
+            access::note_instance_shape(rec, class, class_ref);
+            let zero = rec.kint(0)?;
+            let kind = rec.kint(js_runtime::BINDING_TEXT)?;
+            let none = rec.kval(Value::NONE)?;
+            for (field, value) in [(js_runtime::BINDING_SOURCE, text), (js_runtime::BINDING_NEXT, none),
+                (js_runtime::BINDING_INDEX, zero), (js_runtime::BINDING_KIND, kind)] {
+                store_field(rec, it, field, value)?;
+            }
+            rec.emit(IrOp::OBAR, IrType::NIL, it.0, 0)?;
+            it
+        }
         Plan::Switch(slot) => {
             let value = access::value_ref(rec, object)?;
             let keys = rec.get(slot)?;
@@ -244,6 +271,38 @@ pub(in crate::record) fn record(
 pub(in crate::record) fn iter_next(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     let observed = rec.value(insn.b);
     let rt = access::runtime(rec);
+    if let Some((class, step)) = js_runtime::text_binding(rt, observed) {
+        let done = matches!(step, js_runtime::TextStep::Done);
+        let Some(it) = access::heap_ref(rec, insn.b)? else { return Ok(false) };
+        guard_binding_class(rec, it, class)?;
+        let kind_at = field_ref(rec, it, js_runtime::BINDING_KIND)?;
+        let kind = rec.emit(IrOp::ILOAD, IrType::INT.guarded(), kind_at.0, 0)?;
+        let expected = rec.kint(if done { js_runtime::BINDING_DONE } else { js_runtime::BINDING_TEXT })?;
+        rec.guard(IrOp::EQ, kind, expected)?;
+        if done {
+            rec.pending = Pending::IterEnd;
+        } else {
+            let source = field_ref(rec, it, js_runtime::BINDING_SOURCE)?;
+            let text = rec.emit(IrOp::ILOAD, IrType::STR.guarded(), source.0, 0)?;
+            let pos = field_ref(rec, it, js_runtime::BINDING_INDEX)?;
+            let index = rec.emit(IrOp::ILOAD, IrType::INT.guarded(), pos.0, 0)?;
+            let i = access::widen(rec, index)?;
+            let len = rec.emit(IrOp::FLOAD, IrType::I64, text.0, Field::StrLength as u16)?;
+            if matches!(step, js_runtime::TextStep::End) {
+                rec.guard(IrOp::GE, i, len)?;
+                let done = rec.kint(js_runtime::BINDING_DONE)?;
+                store_field(rec, it, js_runtime::BINDING_KIND, done)?;
+                rec.pending = Pending::IterEnd;
+            } else {
+                let item = access::latin1_item_at(rec, text, len, i)?;
+                let one = rec.kint(1)?;
+                let next = rec.emit(IrOp::ADDOV, IrType::INT.guarded(), index.0, one.0)?;
+                store_field(rec, it, js_runtime::BINDING_INDEX, next)?;
+                rec.set(insn.a, item);
+            }
+        }
+        return Ok(true);
+    }
     if !array_iterator(rt, observed).is_some_and(|it| steppable(rt, it)) {
         return Ok(false);
     }
@@ -265,6 +324,8 @@ enum Plan {
     /// `BindStart`/`LoopIter` of a list: the list itself for a pattern of the count it holds
     /// (`Some`), else a new array iterator.
     Start(Option<usize>),
+    /// A native string iterator with guarded acquisition.
+    Text { class: Gc<Type>, proto: Gc<Dict>, keys: u32, iter_proto: Gc<Dict>, iter_keys: u32, next: u32, builtin: Value },
     /// `ArrayIntact` while the builtin array iteration holds.
     Intact,
     /// `BindNext`/`BindSkip` of an array iterator.
@@ -382,6 +443,10 @@ fn iterator_class(rec: &Recorder) -> Gc<Type> {
 /// [`new_iterator`] made).
 fn guard_iterator_class(rec: &mut Recorder, it: IrRef) -> RecResult<()> {
     let class = iterator_class(rec);
+    guard_binding_class(rec, it, class)
+}
+
+fn guard_binding_class(rec: &mut Recorder, it: IrRef, class: Gc<Type>) -> RecResult<()> {
     let class_ref = rec.kobj(class.value(access::runtime(rec)))?;
     if !it.is_const() && rec.ir().op(it) == IrOp::NEWOBJ && rec.ir().ins(it).op1 == class_ref.0 {
         return Ok(());

@@ -918,6 +918,29 @@ fn cached_protocol(rt: &Rt, re: Value) -> bool {
         && PROTOCOL_FREE.get() == (ty.as_ptr().addr(), ty.version.get(), keys)
 }
 
+/// Inputs for recording the no-separator case of a split with its default
+/// limit. Guard the class, root prototype keys, empty instance dictionary and
+/// compiled payload before using the pure search proof.
+pub fn split_miss_plan(rt: &Rt, re: Value, text: Value) -> Option<(Gc<Dict>, u32, u32, Value)> {
+    if rt.heap().alloc_observed() || !is_plain(rt, re)
+        || !intrinsic_exec_version(rt, re) || !cached_protocol(rt, re)
+    {
+        return None;
+    }
+    let payload = instance::field(rt, re, PROGRAM);
+    if !split_miss(payload, Gc::<Str>::exact(text)?) { return None; }
+    let proto = Gc::<Dict>::exact(super::state_rt(rt, &super::JS_OBJECT_PROTO_KEY))?;
+    Some((proto, DICT, PROGRAM, payload))
+}
+
+/// An immutable compiled program's prefix analysis proves absence on these
+/// exact Latin-1 units. False includes unsupported encodings and possible hits.
+pub fn split_miss(payload: Value, text: Gc<Str>) -> bool {
+    let Some(bytes) = string::narrow_units(&text) else { return false };
+    native::get::<Compiled>(&payload).and_then(|p| p.program.get())
+        .is_some_and(|program| program.excludes_bytes(bytes))
+}
+
 /// The trace never warms a cache or looks up a property: every decline precedes even
 /// the global reset of `lastIndex`. A plain integer field cannot run coercion code.
 pub(super) fn trace_replaceable(rt: &Rt, re: Value) -> bool {

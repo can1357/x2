@@ -146,6 +146,21 @@ check(splitLengths("😀ß", "") === 1400, "astral code units and expanded case"
 check(splitLengths("", "") === 100, "empty subject and empty separator");
 check(splitLengths("", undefined) === 300, "absent separator");
 check(splitLengths("a-a", /(-)/) === 1300, "regexp captures are split pieces");
+function splitLiteral(s) {
+    let total = 0;
+    for (let i = 0; i < 100; i++) {
+        const a = s.split(/(,+)/);
+        total += a.length;
+        a.push("private");
+    }
+    return total;
+}
+check(splitLiteral("xx") === 100 && splitLiteral("x,,x") === 300, "fresh split miss then captured hit");
+const savedSplit = Object.getOwnPropertyDescriptor(RegExp.prototype, Symbol.split);
+Object.defineProperty(RegExp.prototype, Symbol.split, {configurable: true, value() { return [1,2]; }});
+check(splitLiteral("xx") === 200, "a split miss must honor a replaced matcher");
+if (savedSplit) Object.defineProperty(RegExp.prototype, Symbol.split, savedSplit);
+else delete RegExp.prototype[Symbol.split];
 const charCodeAt = String.prototype.charCodeAt;
 String.prototype.charCodeAt = () => 7;
 check(strings(20, "a😀b") === 0, "string prototype mutation");

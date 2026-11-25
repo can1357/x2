@@ -1545,6 +1545,18 @@ const [firstChar, nextChar] = "😀é";
 check(a === 1 && b === 2 && short === 4 && missing === undefined && none.length === 0, "short/extra/rest");
 check(firstChar === "😀" && nextChar === "é", "string iterator code points");
 
+function walk(s) {
+    let out = "";
+    for (const c of s) out += `[${c}]`;
+    return out;
+}
+for (let i=0; i<100; i++) check(walk("éa") === "[é][a]", "Latin-1 for-of");
+check(walk("😀é") === "[😀][é]", "astral input after warmup");
+const originalIteration = String.prototype[Symbol.iterator];
+String.prototype[Symbol.iterator] = function* () { yield "changed"; };
+try { check(walk("éa") === "[changed]", "string iterator acquisition is guarded"); }
+finally { String.prototype[Symbol.iterator] = originalIteration; }
+
 let calls = "";
 const custom = {
     [Symbol.iterator]() {

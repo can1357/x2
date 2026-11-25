@@ -1015,6 +1015,14 @@ fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return Ok(result);
     }
     let callback = iteration_callback(rt, args)?;
+    if len == 1 {
+        let Some(value) = indexed_item(rt, items, 0)? else { return list::from_slice(rt, &[]); };
+        return abi::rooted(rt, 1, |rt, root| {
+            root.set(0, value); // The callback may remove its argument from the receiver.
+            let keep = js_truthy(visit(rt, &callback, value, 0, args[0])?);
+            list::from_slice(rt, &root[..usize::from(keep)])
+        });
+    }
     abi::rooted(rt, 2, |rt, roots| {
         let mut output = None;
         for index in 0..len {
@@ -1612,11 +1620,14 @@ fn string_substr(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 pub(super) fn string_index_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let position = arg(args, 2);
-    let (text, needle, from) = if position.is_undefined()
+    let (text, needle, from) = if (position.is_undefined() || position.is_int())
         && let Some(text) = Gc::<Str>::exact(arg(args, 0))
         && let Some(needle) = Gc::<Str>::exact(arg(args, 1))
     {
-        (text, needle, 0)
+        let pos = if position.is_int() {
+            usize::try_from(position.as_int().max(0)).unwrap_or(usize::MAX)
+        } else { 0 };
+        (text, needle, pos)
     } else {
         let text = this_str(rt, args)?;
         let needle = js_to_string(rt, arg(args, 1))?;

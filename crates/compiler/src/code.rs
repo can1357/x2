@@ -68,21 +68,25 @@ macro_rules! bit_flags {
             }
 
             /// The raw bits.
+            #[inline]
             pub const fn bits(self) -> u32 {
                 self.0
             }
 
             /// The flags with raw bits `bits`, unknown bits kept.
+            #[inline]
             pub const fn from_bits_retain(bits: u32) -> Self {
                 Self(bits)
             }
 
             /// Whether every flag in `other` is set.
+            #[inline]
             pub const fn contains(self, other: Self) -> bool {
                 self.0 & other.0 == other.0
             }
 
             /// Whether any flag in `other` is set.
+            #[inline]
             pub const fn intersects(self, other: Self) -> bool {
                 self.0 & other.0 != 0
             }
@@ -96,6 +100,7 @@ macro_rules! bit_flags {
         impl BitOr for $name {
             type Output = Self;
 
+            #[inline]
             fn bitor(self, other: Self) -> Self {
                 Self(self.0 | other.0)
             }

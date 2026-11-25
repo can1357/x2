@@ -98,9 +98,10 @@ pub(super) fn lower(
     let pattern = rec.value(arg);
     if kind == JsIndexOf && first.value(rec).is_str() && pattern.is_str() {
         let needle = rec.get(arg)?;
-        // A variable needle is not a one-character constant just because it has
-        // length one while recording. Keep the byte intrinsic for literal chars.
-        if !needle.is_const() || inline_latin1(pattern).is_none_or(|p| string::len(p) != 1)
+        // A variable needle isn't a character just because it was one during
+        // recording. The Latin-1 character table proves width one for every hit.
+        if (!needle.is_const() && crate::opt::mem::table_char(rec.ir(), needle).is_none())
+            || inline_latin1(pattern).is_none_or(|p| string::len(p) != 1)
             || inline_latin1(first.value(rec)).is_none()
         {
             let text = first.get(rec)?;
@@ -188,12 +189,16 @@ pub(super) fn lower(
     }
     if find {
         // The character itself need not be constant: extract its unit every iteration.
-        guard_inline(rec, pattern_ref)?;
-        let n = rec.emit(IrOp::FLOAD, IrType::I64, pattern_ref.0, Field::StrLength as u16)?;
-        let one = rec.ki64(1)?;
-        rec.guard(IrOp::EQ, n, one)?;
-        let unit = rec.emit(IrOp::FLOAD, IrType::U8, pattern_ref.0, Field::StrData as u16)?;
-        let unit = raw(rec, unit, IrType::U8)?;
+        let unit = if let Some(unit) = crate::opt::mem::table_char(rec.ir(), pattern_ref) {
+            unit
+        } else {
+            guard_inline(rec, pattern_ref)?;
+            let n = rec.emit(IrOp::FLOAD, IrType::I64, pattern_ref.0, Field::StrLength as u16)?;
+            let one = rec.ki64(1)?;
+            rec.guard(IrOp::EQ, n, one)?;
+            let unit = rec.emit(IrOp::FLOAD, IrType::U8, pattern_ref.0, Field::StrData as u16)?;
+            raw(rec, unit, IrType::U8)?
+        };
         let index = helpers::call(rec, natives::LATIN1_FIND_BYTE, &[source, unit, start.ir, end.ir])?;
         return access::narrow(rec, index).map(Some);
     }

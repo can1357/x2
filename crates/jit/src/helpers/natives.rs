@@ -16,6 +16,8 @@ super::js_helpers!(natives;
     /// Intrinsic RegExp replacement may write `lastIndex`; a declined call changes nothing.
     JS_REGEXP_REPLACE => ("js_regexp_replace", regexp_replace, &[TH, VL, VL, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE)),
+    /// Exact string has no candidate start for this immutable, already compiled program.
+    JS_REGEXP_SPLIT_MISS => ("js_regexp_split_miss", regexp_split_miss, &[VL, ArgKind::Ptr], IrType::I64, Effects::PURE),
     /// Floor, ceiling, truncation and fround on checked number arguments.
     JS_NUMERIC_LEAF => ("js_numeric_leaf", numeric, &[ArgKind::I64, ArgKind::F64], IrType::VAL, Effects::PURE),
     /// A double Math.min/Math.max reduction step, preserving NaN and signed zero.
@@ -119,6 +121,10 @@ unsafe extern "C" fn deep_equals(th: *mut Thread, a: Value, b: Value, strict: Va
 unsafe extern "C" fn regexp_replace(th: *mut Thread, subject: Value, pattern: Value, replacement: Value) -> u64 {
     // SAFETY: the trace owns the running thread and roots all operands.
     to_abi(JsLeaf::StringReplace.run(unsafe { runtime(th) }, subject, pattern, replacement))
+}
+
+extern "C" fn regexp_split_miss(program: Value, subject: Gc<objects::string::Str>) -> i64 {
+    i64::from(vm::js_runtime::regexp_split_miss(program, subject))
 }
 
 /// The trace holds the native arguments live and publishes its state for allocating entries.

@@ -62,6 +62,42 @@ pub(super) fn record(
     if let Some(limit) = limit {
         args.end = args.end.min(args.start + limit);
     }
+    if leaf == JsLeaf::StringSplit && args.len() == 1 && let Some(slot) = recv_slot
+        && let Some((proto, dict_field, program_field, payload)) =
+            vm::js_runtime::regexp_split_miss_plan(runtime(rec), rec.value(args.start), receiver)
+    {
+        let re = rec.get(args.start)?;
+        let class = runtime(rec).type_of(rec.value(args.start));
+        let class_ref = rec.kobj(class.value(runtime(rec)))?;
+        // Read the literal producer's physical trailing fields, after any inline slots.
+        if !re.is_const() && rec.ir().op(re) == IrOp::NEWOBJ && rec.ir().ins(re).op1 == class_ref.0
+            && let Some(layout) = objects::instance::fresh_layout(class)
+        {
+            let def = match entry { NativeEntry::Bound { def, .. } | NativeEntry::Unbound { def, .. } => def };
+            guard_target(rec, callee_slot, callee, def)?;
+            let text = rec.get(slot)?;
+            if rec.ty(text) != IrType::STR { return Ok(false); }
+            helpers::guard_unobserved_allocs(rec)?;
+            access::guard_shape(rec, re, rec.value(args.start), class.version.get())?;
+            let root = rec.kobj(proto.value(runtime(rec)))?;
+            access::guard_keys_version(rec, root, Some(proto), proto.keys_version.get())?;
+            for (field, expected) in [(dict_field, Value::UNBOUND), (program_field, payload)] {
+                let index = u16::try_from(layout.capacity + field as usize).map_err(|_| Abort("regexp field index"))?;
+                let at = rec.emit(IrOp::IREF, IrType::PTR, re.0, index)?;
+                let live = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+                let expected = rec.constant(expected)?;
+                let expected = rec.boxed(expected)?;
+                rec.guard(IrOp::EQ, live, expected)?;
+            }
+            let program = rec.kobj(payload)?;
+            let miss = helpers::call(rec, natives::JS_REGEXP_SPLIT_MISS, &[program, text])?;
+            let one = rec.ki64(1)?;
+            rec.guard(IrOp::EQ, miss, one)?;
+            let result = access::new_list(rec, &[text])?;
+            rec.set(insn.a, result);
+            return Ok(true);
+        }
+    }
     let value = |index| args.clone().nth(index).map_or(Value::UNDEFINED, |s| rec.value(s));
     let accepts = if leaf == JsLeaf::DeepEquals {
         args.len() >= 2 && vm::js_runtime::try_deep_equals(runtime(rec), value(0), value(1), value(2)).is_some()

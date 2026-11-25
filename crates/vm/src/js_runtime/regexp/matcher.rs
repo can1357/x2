@@ -112,6 +112,15 @@ pub(super) fn compile(pattern: Pattern, mode: Mode, unicode: bool, sets: bool) -
 }
 
 impl Program {
+    /// Negative proof for primitive string operations; a candidate is never
+    /// itself treated as a match. Nullable patterns need the ordinary matcher.
+    pub(super) fn excludes_bytes(&self, bytes: &[u8]) -> bool {
+        let Engine::Regular(re) = &self.engine else { return false };
+        let info = re.analysis();
+        info.min_len > bytes.len() || (info.min_len != 0 && info.prefilter.as_ref()
+            .is_some_and(|filter| filter.find(bytes, 0, bytes.len()).is_none()))
+    }
+
     /// Global match/replace with a literal replacement only consumes group zero.
     pub(super) fn for_each_span(&self, input: Input<'_>, sticky: bool, mut visit: impl FnMut(usize, usize)) {
         if let Engine::Regular(compiled) = &self.engine

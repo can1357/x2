@@ -51,7 +51,7 @@ pub(super) use codecs::utf8_of;
 
 
 use core::alloc::Layout;
-use core::cell::Cell;
+use core::cell::{Cell, UnsafeCell};
 use core::mem::offset_of;
 use core::ptr::{self, NonNull};
 use std::rc::Rc;
@@ -139,6 +139,19 @@ enum BackingState {
     Detached,
 }
 
+/// Mutually exclusive owners. Small fixed buffers fit their aligned bytes in
+/// the space otherwise used for storage pointers, inside the pinned Rc.
+enum Storage {
+    Allocation(Cell<*mut [u8]>),
+    Inline { words: UnsafeCell<[u64; 4]>, length: u8 },
+    External { _pin: Option<Rc<dyn BufferLease>> },
+    Shared(Arc<SharedStore>),
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Storage>()
+    <= size_of::<*mut [u8]>() + size_of::<Option<Rc<dyn BufferLease>>>() + size_of::<Option<Arc<SharedStore>>>());
+
 /// The live bytes of an `ArrayBuffer`, shared (`Rc`) by the buffer, all its views and the
 /// leases of its Python exports, and by the owner of external storage (a `wasm.Memory`'s
 /// current buffer).
@@ -154,13 +167,7 @@ pub struct BackingCell {
     /// Python acquisitions of these bytes (memoryviews, C `Py_buffer`s); detaching or moving
     /// the storage is refused while any is held.
     exports: ExportCounter,
-    /// The owned allocation (a raw `Box<[u8]>`, null when none): its length is the
-    /// capacity, of which the first `byte_len` bytes are visible.
-    owned: Cell<*mut [u8]>,
-    /// Keeps external storage valid for as long as anything holds the cell.
-    pin: Option<Rc<dyn BufferLease>>,
-    /// The bytes of a `SharedArrayBuffer`, shared with other interpreters.
-    store: Option<Arc<SharedStore>>,
+    storage: Storage,
 }
 
 const _: () = assert!(offset_of!(BackingCell, data) == 0);
@@ -227,9 +234,18 @@ impl BackingCell {
             byte_len: Cell::new(byte_len),
             state: Cell::new(BackingState::Private),
             exports: ExportCounter::new(),
-            owned: Cell::new(storage),
-            pin: None,
-            store: None,
+            storage: Storage::Allocation(Cell::new(storage)),
+        })
+    }
+
+    fn inline(length: u8) -> Rc<Self> {
+        debug_assert!(usize::from(length) <= size_of::<[u64; 4]>());
+        Rc::new(Self {
+            data: Cell::new(NonNull::dangling().as_ptr()),
+            byte_len: Cell::new(usize::from(length)),
+            state: Cell::new(BackingState::Private),
+            exports: ExportCounter::new(),
+            storage: Storage::Inline { words: UnsafeCell::new([0; 4]), length },
         })
     }
 
@@ -240,22 +256,20 @@ impl BackingCell {
             byte_len: Cell::new(store.len()),
             state: Cell::new(BackingState::NonPrivate),
             exports: ExportCounter::new(),
-            owned: Cell::new(no_allocation()),
-            pin: None,
-            store: Some(store),
+            storage: Storage::Shared(store),
         })
     }
 
     /// The shared store of a `SharedArrayBuffer`'s cell.
     pub(crate) fn shared_store(&self) -> Option<&Arc<SharedStore>> {
-        self.store.as_ref()
+        if let Storage::Shared(store) = &self.storage { Some(store) } else { None }
     }
 
     /// Takes on growth of a shared store made through another cell (another agent's
     /// `grow`); lengths only grow.
     #[inline]
     fn sync_shared(&self) {
-        if let Some(store) = &self.store {
+        if let Storage::Shared(store) = &self.storage {
             let len = store.len();
             if len > self.byte_len.get() {
                 self.byte_len.set(len);
@@ -270,9 +284,7 @@ impl BackingCell {
             byte_len: Cell::new(0),
             state: Cell::new(BackingState::NonPrivate),
             exports: ExportCounter::new(),
-            owned: Cell::new(no_allocation()),
-            pin: None,
-            store: None,
+            storage: Storage::External { _pin: None },
         })
     }
 
@@ -290,14 +302,17 @@ impl BackingCell {
             byte_len: Cell::new(byte_len),
             state: Cell::new(BackingState::NonPrivate),
             exports: ExportCounter::new(),
-            owned: Cell::new(no_allocation()),
-            pin,
-            store: None,
+            storage: Storage::External { _pin: pin },
         }
     }
 
     /// The first visible byte (dangling once detached).
     pub fn data(&self) -> *mut u8 {
+        // A host can move a uniquely owned BackingCell before passing it to
+        // another buffer. Keep the Rust API independent of its old Rc address.
+        if let Storage::Inline { words, .. } = &self.storage && !self.is_detached() {
+            return words.get().cast();
+        }
         self.data.get()
     }
 
@@ -323,7 +338,8 @@ impl BackingCell {
     /// owned one, `byte_len` does not exceed the owned capacity. The cell is not detached.
     pub unsafe fn set_byte_len(&self, byte_len: usize) {
         debug_assert!(!self.is_detached());
-        debug_assert!(self.owned.get().is_null() || byte_len <= self.owned.get().len());
+        debug_assert!(matches!(&self.storage, Storage::External { .. } | Storage::Shared(_))
+            || byte_len <= self.capacity());
         self.byte_len.set(byte_len);
     }
 
@@ -333,44 +349,48 @@ impl BackingCell {
         self.byte_len.set(0);
         self.data.set(NonNull::dangling().as_ptr());
         self.state.set(BackingState::Detached);
-        if self.exports.active() == 0 {
-            free(self.owned.replace(no_allocation()));
+        if self.exports.active() == 0 && let Storage::Allocation(owned) = &self.storage {
+            free(owned.replace(no_allocation()));
         }
     }
 
     /// The owned or shared capacity (0 for external storage).
     fn capacity(&self) -> usize {
-        if let Some(store) = &self.store {
-            return store.capacity();
+        match &self.storage {
+            Storage::Shared(store) => store.capacity(),
+            Storage::Allocation(owned) => owned.get().len(),
+            Storage::Inline { length, .. } if !self.is_detached() || self.exports.active() != 0 => usize::from(*length),
+            _ => 0,
         }
-        let owned = self.owned.get();
-        if owned.is_null() { 0 } else { owned.len() }
     }
 
-    /// Whether the storage is owned by this cell.
+    /// Whether this cell has a separate allocation that transfer can take
+    /// without copying (an inline buffer uses the ordinary copy-out path).
     fn is_owned(&self) -> bool {
-        !self.owned.get().is_null()
+        matches!(&self.storage, Storage::Allocation(owned) if !owned.get().is_null())
     }
 
     /// Moves the owned allocation out (the caller detaches the cell right after).
     fn take_owned(&self) -> *mut [u8] {
-        self.owned.replace(no_allocation())
+        let Storage::Allocation(owned) = &self.storage else { unreachable!("separate owned storage") };
+        owned.replace(no_allocation())
     }
 
     /// Puts back an allocation [`Self::take_owned`] removed, after a failed move.
     fn restore_owned(&self, storage: *mut [u8]) {
-        self.owned.set(storage);
+        let Storage::Allocation(owned) = &self.storage else { unreachable!("separate owned storage") };
+        owned.set(storage);
     }
 
     /// The visible span when live.
     fn live_span(&self) -> Option<(*mut u8, usize)> {
-        (!self.is_detached()).then(|| (self.data.get(), self.byte_len.get()))
+        (!self.is_detached()).then(|| (self.data(), self.byte_len.get()))
     }
 }
 
 impl Drop for BackingCell {
     fn drop(&mut self) {
-        free(self.owned.get());
+        if let Storage::Allocation(owned) = &self.storage { free(owned.get()); }
     }
 }
 
@@ -402,7 +422,14 @@ struct CellRc(Cell<*const BackingCell>);
 
 impl CellRc {
     fn new(cell: Rc<BackingCell>) -> Self {
-        Self(Cell::new(Rc::into_raw(cell)))
+        Self(Cell::new(Self::pinned_raw(cell)))
+    }
+
+    fn pinned_raw(cell: Rc<BackingCell>) -> *const BackingCell {
+        // Publish the compiled-code data word only under this strong Rc.
+        // While a VM buffer or view exists, the allocation cannot move.
+        if let Storage::Inline { .. } = &cell.storage { cell.data.set(cell.data()); }
+        Rc::into_raw(cell)
     }
 
     /// The cell. Callers do not keep this borrow across guest code (rule 1): a pending
@@ -423,7 +450,7 @@ impl CellRc {
     }
 
     fn replace(&self, cell: Rc<BackingCell>) {
-        let old = self.0.replace(Rc::into_raw(cell));
+        let old = self.0.replace(Self::pinned_raw(cell));
         // SAFETY: the old pointer was owned by this value and is released exactly once.
         drop(unsafe { Rc::from_raw(old) });
     }
@@ -589,6 +616,9 @@ fn try_owned_buffer(rt: &mut Rt, shared: bool, len: usize, max: Option<usize>) -
 fn new_cell(shared: bool, len: usize, max: Option<usize>) -> Option<Rc<BackingCell>> {
     if shared {
         return Some(BackingCell::shared(Arc::new(SharedStore::new(len, max)?)));
+    }
+    if max.is_none() && (1..=size_of::<[u64; 4]>()).contains(&len) {
+        return Some(BackingCell::inline(len as u8));
     }
     Some(BackingCell::owning(alloc_zeroed(max.unwrap_or(len))?, len))
 }

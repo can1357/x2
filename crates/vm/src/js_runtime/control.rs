@@ -595,6 +595,55 @@ pub const BINDING_KIND: u32 = BIND_KIND;
 /// native step.
 pub const BINDING_NATIVE: i64 = NATIVE;
 
+/// Field holding the method for a custom iterator (`None` for text).
+pub const BINDING_NEXT: u32 = BIND_NEXT;
+/// Next code-point index of a string binding.
+pub const BINDING_INDEX: u32 = BIND_INDEX;
+/// A binding that steps its string source directly.
+pub const BINDING_TEXT: i64 = TEXT;
+/// An exhausted binding; exhaustion remains sticky.
+pub const BINDING_DONE: i64 = DONE;
+
+/// Recorded state of the native string binding's next step.
+pub enum TextStep {
+    /// Return an in-bounds Latin-1 character.
+    Item,
+    /// Mark the binding exhausted without returning a character.
+    End,
+    /// Already exhausted.
+    Done,
+}
+
+/// Prototype entry proving that acquisition of an exact string constructs the native
+/// string record. The caller guards String.prototype's keys (including its iterator
+/// slot), and the returned iterator prototype's keys and live `next` value.
+pub fn string_iterator_plan(rt: &Rt) -> Option<(Gc<Type>, Gc<Dict>, u32, Value)> {
+    if state_rt(rt, &STRING_ITERATOR_PROPERTY) != state_rt(rt, &DEFAULT_ITERATOR) { return None; }
+    let class = super::type_rt(rt, &BIND_TYPE)?;
+    let layout = instance::fresh_layout(class)?;
+    if layout.fields_offset != abi::GcHeader::SIZE || layout.capacity != 0 { return None; }
+    let (proto, slot, method) = NativeKind::String.next_slot(rt)?;
+    Some((class, proto, slot, method))
+}
+
+/// An existing binding whose captured step is the builtin string step; its
+/// public `next` may already have changed without affecting its captured method.
+pub fn text_binding(rt: &Rt, value: Value) -> Option<(Gc<Type>, TextStep)> {
+    if !is_text_iterator(rt, value) { return None; }
+    let class = rt.type_of(value);
+    let layout = instance::fresh_layout(class)?;
+    if layout.fields_offset != abi::GcHeader::SIZE || layout.capacity != 0 { return None; }
+    let kind = instance::field(rt, value, BIND_KIND);
+    if kind == int_value(DONE) { return Some((class, TextStep::Done)); }
+    if kind != int_value(TEXT) { return None; }
+    let text = Gc::<Str>::exact(instance::field(rt, value, BIND_SOURCE))?;
+    let index = instance::field(rt, value, BIND_INDEX);
+    if !index.is_int() || index.as_int() < 0 || !text.has_inline_units() || string::unit_width(text) != 1 {
+        return None;
+    }
+    Some((class, if index.as_int() as usize >= string::len(text) { TextStep::End } else { TextStep::Item }))
+}
+
 /// The exact class of the binding state `value` and the iterator in its [`BINDING_SOURCE`],
 /// when it steps that iterator natively ([`BINDING_NATIVE`]) and keeps its fields inline at
 /// the fixed offsets a trace loads them from.
@@ -860,14 +909,19 @@ fn binding_index(rt: &Rt, state: Value) -> usize {
     instance::field(rt, state, BIND_INDEX).as_int() as usize
 }
 
-fn set_index(rt: &Rt, state: Value, index: usize) {
-    instance::set_field(rt, state, BIND_INDEX, int_value(index as i64));
+fn set_index(state: Value, index: usize) {
+    let wrote = instance::set_immediate_field(state, BIND_INDEX, int_value(index as i64));
+    debug_assert!(wrote, "the string binding has an index field");
 }
 
 fn text_step(rt: &mut Rt, state: Value, text: Gc<Str>, read: bool) -> PyResult<Option<Value>> {
     let index = binding_index(rt, state);
     if index >= string::len(text) {
         return Ok(None);
+    }
+    if let Some(ch) = string::char_at(rt, text, index) {
+        set_index(state, index + 1);
+        return Ok(Some(if read { ch } else { Value::UNDEFINED }));
     }
     let mut point = string::code_point_at(text, index);
     let mut next = index + 1;
@@ -879,15 +933,11 @@ fn text_step(rt: &mut Rt, state: Value, text: Gc<Str>, read: bool) -> PyResult<O
             next += 1;
         }
     }
-    set_index(rt, state, next);
+    set_index(state, next);
     if !read {
         return Ok(Some(Value::UNDEFINED));
     }
-    if let Some(char) = string::char_at(rt, text, index) {
-        Ok(Some(char))
-    } else {
-        string::from_code_points(rt, &[point]).map(Some)
-    }
+    string::from_code_points(rt, &[point]).map(Some)
 }
 
 fn js_step(rt: &mut Rt, iterator: Value, next: Value, read: bool) -> PyResult<Option<Value>> {

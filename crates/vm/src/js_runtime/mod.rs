@@ -179,13 +179,15 @@ pub(crate) use class_prototype::{getter_function, mark_class, ordinary_getter, s
 pub(crate) use ops_helpers::is_primitive;
 
 pub use trace_leaf::{IteratorPick, JsLeaf, plain as js_leaf_primitive};
+pub use regexp::{split_miss as regexp_split_miss, split_miss_plan as regexp_split_miss_plan};
 pub use deep_equals::try_deep_equals;
 pub use iterators::{collection_next_def, collection_next_slot, has_native_iterator_prototype};
 pub use private::{trace_read as private_read, trace_slot as private_slot};
 pub use web::{btoa_string, try_atob_string};
 pub(crate) use control::{ArrayBindingGuard, next_binding_pair, spread_into};
 pub use control::{
-    BINDING_KIND, BINDING_NATIVE, BINDING_SOURCE, array_iterator_close_keys, array_iterator_next_plan, binds_directly,
+    BINDING_DONE, BINDING_INDEX, BINDING_KIND, BINDING_NATIVE, BINDING_NEXT, BINDING_SOURCE, BINDING_TEXT,
+    TextStep, array_iterator_close_keys, array_iterator_next_plan, binds_directly, string_iterator_plan, text_binding,
     control_quick, default_array_iteration, finish_for_in, for_in_end, for_in_iterator,
     for_in_key_available, native_binding, next_for_in_key, plain_for_in_source, switch_lookup,
 };
