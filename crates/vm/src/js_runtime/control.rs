@@ -1052,7 +1052,12 @@ pub(super) fn bind_close(rt: &mut Rt, state: Value) -> PyResult<()> {
         return iterator_close_source(rt, state);
     }
     if super::protos::is_array_iterator(rt, state) {
-        return if instance::field(rt, state, super::protos::ARRAY_ITER_SOURCE).is_none() {
+        // A loop's array iterator is the fresh one `BindStart` made: no code saw it, so it
+        // has no own `return`, and its chain has none while the guarded keys say so.
+        return if instance::field(rt, state, super::protos::ARRAY_ITER_SOURCE).is_none()
+            || array_binding_intact(rt)
+            || array_iterator_close_keys(rt).is_some()
+        {
             Ok(())
         } else {
             iterator_close_source(rt, state)

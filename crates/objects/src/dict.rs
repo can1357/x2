@@ -2046,7 +2046,11 @@ pub unsafe fn set_value_at_unwatched(dict: Gc<Dict>, index: u32, value: Value) {
     unsafe { value_slot(dict, index).cast_mut().write(value) };
 }
 
-/// The hash of a builtin number or exact string, without Python slot dispatch.
+/// The hash of a builtin number, exact string or JS symbol, without Python slot dispatch.
+///
+/// A JS symbol hashes and compares by identity (`object.__hash__`, `object.__eq__`), so a
+/// probe for one runs no Python either: [`fast_key_eq`] declines only a candidate object of
+/// another type that happens to carry the same hash.
 #[inline]
 pub(crate) fn fast_key_hash(rt: &Rt, key: Value) -> Option<i64> {
     if key.is_int_or_bool() {
@@ -2055,8 +2059,11 @@ pub(crate) fn fast_key_hash(rt: &Rt, key: Value) -> Option<i64> {
         Some(float::hash(key.as_f64()))
     } else if key.is_bigint() {
         Some(int::hash(key))
+    } else if let Some(text) = Gc::<Str>::exact(key) {
+        Some(string::hash(rt, text))
     } else {
-        Gc::<Str>::exact(key).map(|text| string::hash(rt, text))
+        (key.is_obj() && rt.shared.get().literal_shapes.symbol_type == Some(rt.type_of(key)))
+            .then(|| hashing::identity(key))
     }
 }
 
@@ -2099,7 +2106,7 @@ pub(crate) fn fast_key_eq(candidate: Value, key: Value) -> Option<bool> {
     None
 }
 
-/// Probes builtin numbers or exact strings without allocation or Python callbacks.
+/// Probes builtin numbers, exact strings or JS symbols without allocation or Python callbacks.
 ///
 /// `None` is a guard miss (unsupported key or required user equality); `Some(None)` is a
 /// genuine miss. No pointers into the backing table survive this call.

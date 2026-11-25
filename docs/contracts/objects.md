@@ -79,7 +79,10 @@ object key can a type-pointer comparison select this layout. JS, Python and nati
 extension writes all use the same dict insertion rule.
 Generic value loads, copies and GC visit the same canonical words as cached loads.
 JS reflection still applies integer/string/symbol ordering and descriptors; Python
-still sees the symbol entries as ordinary identity keys. A non-symbol structural edit,
+still sees the symbol entries as ordinary identity keys; as `object.__hash__` and
+`object.__eq__` decide them, the no-callback probes (`dict::fast_key_hash`, `lookup_fast`)
+hash a JS symbol by its rotated `id()` and decline only a non-identical candidate object
+with the same hash. A non-symbol structural edit,
 watcher, lazy value, or descriptor change affecting strings spills the live prefix to
 the detached table and invalidates its guards. No word is reserved solely for symbols.
 

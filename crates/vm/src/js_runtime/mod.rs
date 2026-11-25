@@ -1469,6 +1469,13 @@ fn js_new(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// `delete obj[key]`.
 fn js_delete_prop(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let (obj, key) = (args[0], args[1]);
+    // A string key of a plain object: no exotic receiver below applies to an exact dict.
+    if key.is_str() && let Some(storage) = Gc::<Dict>::exact(obj) {
+        let outcome = lazy_globals::delete(rt, obj, key);
+        properties::strict(rt, outcome)?;
+        properties::delete(rt, storage, key)?;
+        return Ok(Value::TRUE);
+    }
     if let Some(deleted) = typed_array::delete_property(rt, obj, key)? {
         return Ok(Value::from_bool(deleted));
     }

@@ -14,6 +14,8 @@ use objects::tuple::{self, Tuple};
 use objects::typeobj::Type;
 use objects::{BuiltinType, Gc, PyResult, Rt, instance};
 
+use crate::registry::StateKey;
+
 use super::ops_helpers::{MAX_CHAIN, get_prop, has_property, js_truthy, property_index};
 use super::{
     JS_FUNCTION_PROTO_KEY, JS_NUMBER_PROTO_KEY, JS_OBJECT_PROTO_KEY,
@@ -859,23 +861,33 @@ impl Descriptor {
         if !is_js_object(descriptor) {
             return Err(type_error(rt, "Property description must be an object"));
         }
-        fn read(rt: &mut Rt, descriptor: Value, field: &'static str) -> PyResult<Option<Value>> {
-            let key = name(rt, field)?;
-            if has_property(rt, descriptor, key)? {
-                get_prop(rt, descriptor, key).map(Some)
+        let names = descriptor_names(rt)?;
+        let [enumerable, configurable, value, writable, getter, setter] =
+            if let Some(fields) = plain_descriptor_fields(rt, descriptor, &names) {
+                fields
             } else {
-                Ok(None)
-            }
-        }
-        let enumerable = read(rt, descriptor, "enumerable")?.map(js_truthy);
-        let configurable = read(rt, descriptor, "configurable")?.map(js_truthy);
-        let value = read(rt, descriptor, "value")?;
+                let mut fields = [None; 6];
+                // The spec's order: each read may run a getter or proxy trap seeing the last.
+                for (index, key) in names.into_iter().enumerate() {
+                    if has_property(rt, descriptor, key)? {
+                        let field = get_prop(rt, descriptor, key)?;
+                        // Kept across the next reads: the values rooted, the flags as bools.
+                        fields[index] = Some(match [None, None, Some(0), None, Some(1), Some(2)][index] {
+                            Some(slot) => {
+                                roots.set(slot, field);
+                                field
+                            }
+                            None => Value::from_bool(js_truthy(field)),
+                        });
+                    }
+                }
+                fields
+            };
         roots.set(0, value.unwrap_or(Value::NONE));
-        let writable = read(rt, descriptor, "writable")?.map(js_truthy);
-        let getter = read(rt, descriptor, "get")?;
         roots.set(1, getter.unwrap_or(Value::NONE));
-        let setter = read(rt, descriptor, "set")?;
         roots.set(2, setter.unwrap_or(Value::NONE));
+        let (enumerable, configurable, writable) =
+            (enumerable.map(js_truthy), configurable.map(js_truthy), writable.map(js_truthy));
         let descriptor = Self { value, getter, setter, enumerable, configurable, writable };
         if descriptor.accessor() && descriptor.is_data() {
             return Err(type_error(rt, "Invalid mixed data and accessor descriptor"));
@@ -888,6 +900,50 @@ impl Descriptor {
         Ok(descriptor)
     }
 
+}
+
+/// `ToPropertyDescriptor`'s field names in the order it reads them: `enumerable`,
+/// `configurable`, `value`, `writable`, `get`, `set`.
+fn descriptor_names(rt: &mut Rt) -> PyResult<[Value; 6]> {
+    let mut names = state_rt(rt, &DESCRIPTOR_NAMES);
+    if names.is_unbound() {
+        let mut interned = [Value::NONE; 6];
+        for (slot, field) in interned.iter_mut().zip(["enumerable", "configurable", "value", "writable", "get", "set"]) {
+            *slot = name(rt, field)?;
+        }
+        names = tuple::from_slice(rt, &interned)?;
+        super::vm_of(rt).set_state(&DESCRIPTOR_NAMES, names);
+    }
+    let names = Gc::<Tuple>::exact(names).expect("descriptor field names");
+    Ok(core::array::from_fn(|index| tuple::item(names, index)))
+}
+
+static DESCRIPTOR_NAMES: StateKey = StateKey::new("js.ToPropertyDescriptor.names");
+
+/// The fields of a descriptor that is a plain object without accessors or a `[[Prototype]]`
+/// override, each an own data property or absent from it and from `Object.prototype`: no
+/// read can run code, so `HasProperty` and `Get` of a field are one raw probe. `None` sends
+/// any other descriptor to the general reads.
+fn plain_descriptor_fields(rt: &Rt, descriptor: Value, names: &[Value; 6]) -> Option<[Option<Value>; 6]> {
+    let map = Gc::<Dict>::exact(descriptor)?;
+    let root = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+    // `raw_readable` refuses accessors and a `[[Prototype]]` override, so the chain is
+    // `map`, then `Object.prototype`. None of the names is a lazy global.
+    if !raw_readable(rt, map) {
+        return None;
+    }
+    let mut fields = [None; 6];
+    for (field, &key) in fields.iter_mut().zip(names) {
+        match dict::lookup_fast(rt, map, key)? {
+            Some(value) => *field = Some(value),
+            None if dict::lookup_fast(rt, root, key)?.is_none() => {}
+            None => return None,
+        }
+    }
+    Some(fields)
+}
+
+impl Descriptor {
     /// `{ value }`: changes only the value (`OrdinarySetWithOwnDescriptor` on an existing
     /// receiver property).
     pub(super) const fn value_only(value: Value) -> Self {

@@ -69,6 +69,13 @@ pub fn hash_bytes(rt: &Rt, data: &[u8]) -> i64 {
     }
 }
 
+/// `object.__hash__` of `value`: its rotated `id()` (CPython's `_Py_HashPointer`),
+/// with the `-1` rule applied, as `hash()` reduces what `object.__hash__` returns.
+#[inline(always)]
+pub const fn identity(value: Value) -> i64 {
+    reserve((value.id() as u64).rotate_right(4) as i64)
+}
+
 /// The hash of an immediate int, with the `-1` rule applied.
 #[inline(always)]
 pub const fn reserve(hash: i64) -> i64 {

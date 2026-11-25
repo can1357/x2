@@ -190,8 +190,7 @@ fn object_str(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 /// `object.__hash__`: the identity hash (CPython's `_Py_HashPointer`).
 fn object_hash(rt: &mut Rt, this: Value) -> PyResult<Value> {
-    let rotated = (this.id() as u64).rotate_right(4) as i64;
-    int::from_i64(rt, if rotated == -1 { -2 } else { rotated })
+    int::from_i64(rt, crate::hashing::identity(this))
 }
 
 /// `object.__eq__`: `True` for the same object, else `NotImplemented`.
