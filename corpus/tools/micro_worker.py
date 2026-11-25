@@ -2,11 +2,16 @@
 
 The parent sends each request (JSON metadata, then the source bytes) over a socket. Under a clock
 (``cpu``, ``wall``) the child replies with two nanosecond durations it measured: compilation and
-execution. Counting ``instructions``, the parent reads the child's counter (``counters.Live``) at
-three boundaries the child signals: a byte before compiling and a byte after it, at each of which
-the child blocks until the parent acknowledges with a byte, then the reply (two zeros) once
-execution has finished and its output is flushed. Compilation is the count between the first two
-reads, execution the count between the last two. Each phase also carries a fixed overhead: one
+execution. ``cpu`` is the worker's user plus system time and that of the child processes it has
+reaped (a multiprocessing pool's workers once joined), so programs that fork their work are
+charged for it; ``wall`` is elapsed time. Counting ``instructions``, the parent reads the child's
+counter (``counters.Live``) at the boundaries the child signals with an ``ACK`` byte, each time
+blocking until the parent acknowledges with one: before compiling, after it, and, for a
+self-timing program (``Program.timing``), at every call of its clock. Once execution has finished
+and its output is flushed the child sends ``DONE`` instead, and the parent reads a last time.
+Compilation is the count between the first two reads, execution the count from the second to the
+last, and a self-timing program's timed region the count between its last two clock calls. Each
+phase also carries a fixed overhead: one
 handshake (the signal's write returning, the acknowledgement's read blocking; on macOS the
 kernel's syscalls and context switches too) and the worker's own bookkeeping. An empty program
 reads about 50k instructions per phase on macOS and 20k to 50k on Linux: noise against a
@@ -34,8 +39,9 @@ import oracle
 
 CHILD = Path(__file__).resolve().with_name("micro_worker_child.py")
 JS_CHILD = CHILD.with_name("micro_worker_child.cjs")
-TIMINGS = struct.Struct("!QQ")  # parse+compile ns, exec ns (zeros when counting); only successful runs reply
+TIMINGS = struct.Struct("!QQ")  # parse+compile ns, exec ns, under a clock; only successful runs reply
 ACK = b"\0"  # a phase boundary signalled by the child, and the parent's acknowledgement
+DONE = b"\1"  # counting: execution finished and its output flushed, in place of TIMINGS
 # Languages by the suffixes x2 compiles as each (`vm::program::is_ts_or_js_file`), the first one
 # naming snippet files; a program with any other suffix is Python.
 LANGS = {"py": (".py",), "js": (".js", ".mjs", ".cjs"), "ts": (".ts", ".mts", ".cts")}
@@ -84,9 +90,12 @@ class Program:
     """A table row's script, arguments and worker settings.
 
     ``timing`` reads a self-timing program's stdout: it returns the duration the program reports
-    for its timed region, which replaces the execution time, and the output left to check against
-    the oracle's (without the varying durations). It raises ``WorkerError`` when the output
-    reports none.
+    for its timed region, and the output left to check against the oracle's (without the varying
+    durations). It raises ``WorkerError`` when the output reports none. The region's cost replaces
+    the execution cost. The program must time itself with ``time.perf_counter_ns``, which the
+    worker replaces while it runs: under ``cpu`` by the worker's CPU clock, so the reported
+    duration is CPU time; counting instructions by a phase boundary, so the parent counts the
+    region between the program's last two clock calls (the reported duration is then ignored).
     """
 
     name: str
@@ -117,11 +126,13 @@ class Program:
 @dataclass(frozen=True)
 class Sample:
     """One successful execution, with the cost of each phase in the worker's metric (nanoseconds
-    or instructions) and raw stdout for oracle validation."""
+    or instructions) and raw stdout for oracle validation. Counting instructions, ``region_cost``
+    is the count between a self-timing program's last two clock calls (None without any)."""
 
     parse_cost: int
     eval_cost: int
     stdout: bytes
+    region_cost: int | None = None
 
 
 class WorkerError(Exception):
@@ -179,8 +190,12 @@ class Worker:
             got = self.shared.sample(program, source, timeout)
         if program.timing is None:
             return got
-        eval_ns, stdout = program.timing(got.stdout)
-        return Sample(got.parse_cost, eval_ns, stdout)
+        reported, stdout = program.timing(got.stdout)
+        if self.metric != "instructions":
+            return Sample(got.parse_cost, reported, stdout)
+        if got.region_cost is None:
+            raise WorkerError("no region", "the program never called time.perf_counter_ns twice")
+        return Sample(got.parse_cost, got.region_cost, stdout, got.region_cost)
 
 
 class _Process:
@@ -229,7 +244,7 @@ class _Process:
     def __exit__(self, *exc) -> None:
         self.resources.close()
 
-    def _exchange(self, program: Program, source: bytes, deadline: float) -> tuple[int, int]:
+    def _exchange(self, program: Program, source: bytes, deadline: float) -> tuple[int, int, int | None]:
         def remaining() -> float:
             left = deadline - time.monotonic()
             if left <= 0:
@@ -250,21 +265,30 @@ class _Process:
             metadata = json.dumps({"path": str(program.path.resolve()), "args": program.args,
                                    "cwd": str(program.cwd.resolve()), "env": program.env,
                                    "fork_workers": program.fork_workers,
-                                   "fresh_worker": program.fresh_worker}).encode()
+                                   "fresh_worker": program.fresh_worker,
+                                   "timed_region": program.timing is not None}).encode()
             self.control.settimeout(remaining())
             self.control.sendall(len(metadata).to_bytes(8, "big") + metadata)
             self.control.settimeout(remaining())
             self.control.sendall(len(source).to_bytes(8, "big") + source)
             if self.counter is None:
-                return TIMINGS.unpack(receive(TIMINGS.size))
+                return *TIMINGS.unpack(receive(TIMINGS.size)), None
+            # Compilation's start and end, then any clock calls of a self-timing program, each
+            # with the child blocked on our ACK; then DONE.
             counts = []
-            for _ in range(2):  # before and after compiling, the child blocked on our ACK
-                receive(len(ACK))
+            while True:
+                boundary = receive(1)
                 counts.append(self.counter.read())
+                if boundary == DONE:
+                    break
+                if boundary != ACK:
+                    raise WorkerError("worker error", f"unexpected worker signal {boundary!r}")
                 self.control.sendall(ACK)
-            receive(TIMINGS.size)
-            finished = self.counter.read()
-            return counts[1] - counts[0], finished - counts[1]
+            if len(counts) < 3:
+                raise WorkerError("worker error", f"worker finished after {len(counts) - 1} boundaries")
+            clocks = counts[2:-1]
+            region = clocks[-1] - clocks[-2] if len(clocks) >= 2 else None
+            return counts[1] - counts[0], counts[-1] - counts[1], region
         except (EOFError, ConnectionError):
             status = self.proc.wait(timeout=remaining())
             self.stderr.seek(max(0, os.fstat(self.stderr.fileno()).st_size - 1000))
@@ -275,14 +299,14 @@ class _Process:
     def sample(self, program: Program, source: bytes, timeout: float) -> Sample:
         """Run a source once, bounding execution and the protocol exchange."""
         try:
-            parse_cost, eval_cost = self._exchange(program, source, time.monotonic() + timeout)
+            parse_cost, eval_cost, region_cost = self._exchange(program, source, time.monotonic() + timeout)
             self.stdout.seek(0)
             output = self.stdout.read(os.fstat(self.stdout.fileno()).st_size)
             # The child flushed both streams before replying and is awaiting its next command.
             for stream in (self.stdout, self.stderr):
                 stream.seek(0)
                 stream.truncate()
-            return Sample(parse_cost, eval_cost, output)
+            return Sample(parse_cost, eval_cost, output, region_cost)
         except (TimeoutError, subprocess.TimeoutExpired):
             self.resources.close()
             raise WorkerError("timeout", f"worker timed out after {timeout:g}s") from None

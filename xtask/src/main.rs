@@ -45,7 +45,7 @@ const USAGE: &str = "usage: cargo x <command> [args]
   fuzz [flags]                    differential random programs; --count N --seed S --level 1-6
   bench [kernel ...] [flags]      check and measure bench/ kernels (instructions by default); appends to bench/history.jsonl
   micro [name|path ...] [flags]   live table of x2 against the oracle on bench/micro/ snippets (or any
-                                  programs) by instructions retired (or --metric=wall|cpu); records nothing
+                                  programs) by instructions retired (or --metric=cpu|wall); records nothing
   plb [problem[/variant] ...] [flags]  estimated Programming Language Benchmarks standing of x2
                                   against V8 and LuaJIT, from published results; records nothing
   profile [name|path ...] [flags] samply profile, instruction count, JIT listings and `[jit]` events of

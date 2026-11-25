@@ -8,11 +8,18 @@ The timed compilation is the front end alone, from the source bytes in memory: `
 Python, ``TsFileLoader.source_to_code`` for JavaScript and TypeScript. Neither reads the file
 nor probes or writes a code cache (``.pyc``), so the result does not depend on the cache's state.
 
+The ``cpu`` clock is this process's user plus system time and that of the children it has
+reaped (``RUSAGE_CHILDREN``), so a program that forks its work is charged for it.
+
 Counting instructions, the parent reads this process's counter instead: at the start and the end
 of compilation the worker writes a byte to the control socket and blocks until the parent, having
-read the counter, writes one back (``handshake``); execution ends at the reply, after the output
-is flushed. Between two reads the worker runs one phase plus the fixed tail and head of a
+read the counter, writes one back (``handshake``); execution ends at the ``DONE`` byte, after the
+output is flushed. Between two reads the worker runs one phase plus the fixed tail and head of a
 handshake (``os.write`` returning, ``os.read`` blocking).
+
+A self-timing program (request ``timed_region``) runs with ``time.perf_counter_ns`` replaced:
+under ``cpu`` by the ``cpu`` clock, so the duration it reports is CPU time; counting by a
+handshake before the real clock's reading, so the parent counts between its clock calls.
 """
 
 import builtins
@@ -20,6 +27,7 @@ import json
 import multiprocessing
 import os
 import posix
+import resource
 import sys
 import time
 
@@ -42,14 +50,15 @@ def ts_runtime():
     return type(spec.loader), module.__builtins__, run_js_main
 
 
-def measure(source, path, clock, mark, ts):
+def measure(source, path, clock, mark, ts, region_clock):
     """Time compilation and execution in a fresh script namespace using the requested clock;
     ``mark`` starts and ends compilation (``clock``, or a ``handshake`` when counting, with a
     ``clock`` that reads 0).
 
     ``ts`` is ``ts_runtime()`` for a JavaScript or TypeScript program, whose loader compiles
     ``source`` (the contents of the file at ``path``) without reading the file or its code
-    cache, else None. A JS program's execution time includes its event loop.
+    cache, else None. A JS program's execution time includes its event loop. ``region_clock``,
+    when given, stands in for ``time.perf_counter_ns`` while the program executes.
     """
     main = type(sys)("__main__")
     main.__file__ = path
@@ -68,6 +77,9 @@ def measure(source, path, clock, mark, ts):
     else:
         code = compile(source, path, "exec", dont_inherit=True)
     compiled = mark()
+    perf_counter_ns = time.perf_counter_ns
+    if region_clock is not None:
+        time.perf_counter_ns = region_clock
     try:
         try:
             if ts:
@@ -76,14 +88,21 @@ def measure(source, path, clock, mark, ts):
                 exec(code, namespace)
         finally:
             finished = clock()
+            time.perf_counter_ns = perf_counter_ns
     except SystemExit as exc:
         if exc.code is not None and not (isinstance(exc.code, int) and exc.code == 0):
             raise
     return compiled - start, finished - compiled
 
 
+def cpu_ns():
+    """User plus system nanoseconds of this process and of the children it has reaped."""
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return time.process_time_ns() + round((children.ru_utime + children.ru_stime) * 1e9)
+
+
 def serve():
-    """Read framed programs and return two nanosecond counters per request (zeros when counting
+    """Read framed programs and reply two nanosecond durations per request (``DONE`` when counting
     instructions, whose phase boundaries are handshakes)."""
     _, descriptor, metric = sys.argv
     fd = int(descriptor)
@@ -97,11 +116,17 @@ def serve():
             raise EOFError("benchmark parent went away")
         return 0
 
+    perf_counter_ns = time.perf_counter_ns
     if metric == "instructions":
         clock, mark = int, handshake
+
+        def region_clock():
+            handshake()
+            return perf_counter_ns()
     else:
-        clock = time.process_time_ns if metric == "cpu" else time.perf_counter_ns
+        clock = cpu_ns if metric == "cpu" else perf_counter_ns
         mark = clock
+        region_clock = cpu_ns if metric == "cpu" else None
     base_path = sys.path.copy()
     environ = os.environ
     base_env = environ.copy()
@@ -154,13 +179,15 @@ def serve():
                     runtime = ts
                 else:
                     runtime = None
-                parse_ns, eval_ns = measure(source, path, clock, mark, runtime)
+                parse_ns, eval_ns = measure(source, path, clock, mark, runtime,
+                                            region_clock if metadata.get("timed_region") else None)
                 sys.modules["__main__"] = worker_main
                 # Flush real output descriptors even if the program replaced sys.stdout/stderr.
                 for stream in (*stdio[1:], sys.stdout, sys.stderr):
                     if stream is not None and not getattr(stream, "closed", False):
                         stream.flush()
-                replies.write(parse_ns.to_bytes(8, "big") + eval_ns.to_bytes(8, "big"))
+                replies.write(b"\1" if metric == "instructions"
+                              else parse_ns.to_bytes(8, "big") + eval_ns.to_bytes(8, "big"))
                 replies.flush()
             except BaseException:
                 if isolated:

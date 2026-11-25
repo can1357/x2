@@ -78,15 +78,14 @@ iteration is three instructions and may lose a few percent); the suite geomean m
 2 %.
 
 **Measuring the cost** (Gate 9, `cargo x gate 9` does this): build the counter-free binary
-into its own target directory, then time both binaries on the whole suite, alternating them
-run by run on each kernel so machine drift affects both alike, best of 10 runs per kernel
-(each kernel's floor settles within about 0.5 %, enough for the 20-kernel geomean to resolve
-2 %), and require the default build's geomean speed to be at least 0.98 of the counter-free
-build's:
+into its own target directory, then count the instructions both binaries retire on the whole
+suite, one run per kernel (a count reproduces within about 0.5 %, enough for the 20-kernel
+geomean to resolve 2 %), and require the default build's geomean to be at most 1/0.98 of the
+counter-free build's:
 
 ```sh
 RUSTFLAGS="--cfg x2_no_hot" CARGO_TARGET_DIR=target/no-hot cargo build --release -p cli
-cargo x bench --impls=x2,x2-no-hot --tag=gate9 --metric=wall --runs=10 --require-geomean-within=x2-no-hot:0.02
+cargo x bench --impls=x2,x2-no-hot --tag=gate9 --metric=instructions --require-geomean-within=x2-no-hot:0.02
 ```
 
 `bench.py` prints `geomean speed of x2 relative to x2-no-hot: xR` and the per-kernel times
@@ -328,7 +327,7 @@ cargo test -p vm --test hot --test record                 # counters and recorde
 cargo x corpus --step-reenter --driver=threaded           # §2.10 item 2 still green (interp mode)
 cargo x corpus --step-reenter --driver=match
 RUSTFLAGS="--cfg x2_no_hot" CARGO_TARGET_DIR=target/no-hot cargo build --release -p cli
-cargo x bench --impls=nojit,x2-no-hot --tag=gate9 --metric=wall --runs=10 \
+cargo x bench --impls=nojit,x2-no-hot --tag=gate9 --metric=instructions \
   --require-geomean-within=x2-no-hot:0.02               # counter cost <= 2 %
 cargo x gate 9                                            # all of the above, plus the sections check
 ```

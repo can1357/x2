@@ -17,7 +17,7 @@ Each `bench/<name>.py` is a kernel (PLAN.md §3.3); the same kernels also live i
 
 ```sh
 cargo x bench                     # every kernel; oracle, the interpreter with each driver
-cargo x bench fib nbody --metric=wall --runs=10
+cargo x bench fib nbody --metric=cpu --runs=10
 cargo x bench --impls=oracle,nojit --require-faster=fib,nqueens --require-under=count_loop=5G
 ```
 
@@ -43,15 +43,16 @@ kernel it:
   `time`'s own few instructions, a constant). One run reproduces within a fraction of a percent
   whatever else the machine is doing, so `--runs` defaults to 1. When counters do not work
   (another OS, `perf_event_paranoid`, no PMU in a VM) bench.py stops and says so; pass
-  `--metric=wall`.
+  `--metric=cpu`.
 - `cpu`: user + system time of the process; `wall`: elapsed time. Both default to 5 runs, best
   kept.
 
 Instruction counts measure work, not speed: they do not see cache misses, branch mispredictions or
 dependency chains. A ratio of counts between x2 and CPython is therefore a proxy for their speed
-ratio, good for tracking a change and less so for an absolute claim; time with `--metric=wall`
-for that, as the gates do. Only `instructions` counts: `wall` and `cpu` runs start uncounted, as
-before, so their times stay comparable with gate thresholds and earlier history.
+ratio, good for tracking a change and less so for an absolute claim; time with `--metric=cpu`
+for that, as the gates do (CPU time leaves out the scheduler's waits that move wall time on a busy
+machine). Only `instructions` counts: `wall` and `cpu` runs start uncounted, as before, so their
+times stay comparable with gate thresholds and earlier history.
 
 Implementations (`--impls`, comma separated): `oracle` (pinned CPython), `x2` and `default` (x2's
 defaults, no flags: the tracing JIT and the baseline tier on), `nojit` (`--jit=off --baseline=off`,
@@ -73,8 +74,8 @@ have none.
 cargo x micro                          # every default snippet: oracle, x2 --driver=match, x2 --driver=threaded
 cargo x micro call attr_rw --runs=15   # chosen snippets
 cargo x micro fib nbody                # names not found in bench/micro/ fall back to bench/ kernels
-cargo x micro --metric=wall            # wall time (best of 7) instead of instructions retired
-cargo x micro --metric=cpu --fast      # CPU time, one timed run after the check instead of 7
+cargo x micro --metric=cpu            # CPU time (best of 7) instead of instructions retired
+cargo x micro --metric=cpu --fast     # CPU time, one timed run after the check instead of 7
 cargo x micro --fast                   # count the check run itself: cold, half the work
 cargo x micro --lang=js                # the JavaScript snippets, against node
 cargo x micro call closure --lang=py,js  # both languages, grouped: call.py, closure.py, call.js, closure.js
@@ -113,8 +114,9 @@ at a pinned revision, using the first timing input for each problem. A problem n
 its variants; `problem/variant` selects one. PLB's TypeScript programs target deno, so `--plb`
 has no `ts`. Sources and fixtures are prepared on demand under
 `target/corpus-cache/plb/` and reused offline. Multiprocessing programs use `fork` as in the
-published Linux run. PLB defaults to wall time so those rows include waits for child processes,
-which a worker's instruction counter does not see.
+published Linux run. PLB defaults to CPU time, the worker's and that of the child processes it
+has reaped, since a worker's instruction counter does not see children; `--plb` refuses
+`--metric=instructions` for the programs that fork.
 
 `--ben` runs the Python column of the
 [Gemini 4 Neon language bench](https://ben-chmarks.com/gemini-neon): nine data structures
@@ -123,12 +125,15 @@ SHA-256 and caches them under `target/corpus-cache/ben/`). Each of the 90 rows i
 `structure/case`; a structure name selects its ten cases. Entry counts are the published ones
 (400,000 to 4,000,000: tens of seconds per CPython sample, setup included) times `--scale`.
 A driver times only its loop of operations, with `time.perf_counter_ns` after a `gc.collect()`,
-and prints that duration beside checksums of the results: those rows show the reported duration
-instead of the execution time, and the checksums are checked against CPython's. Like the site,
+and prints that duration beside checksums of the results: those rows show the timed region
+instead of the execution time, and the checksums are checked against CPython's. The worker
+stands in for the drivers' clock: counting instructions (the default), each call of
+`perf_counter_ns` is a boundary at which the parent reads the counter, and the row counts the
+timed repetition's region; under `--metric=cpu` the clock reads CPU time, so the drivers report
+it; under `--metric=wall` they report their own elapsed time. Like the site,
 each check and sample runs in a fresh process: a discarded warm-up repetition, then the timed
-one, each on a freshly built structure, so no case inherits another's JIT state. `--runs`
-defaults to the site's 2 timed repetitions; the site keeps their median, `micro` the best. A
-reported duration has no instruction count: `--ben` times with `wall` (default) or `cpu`. Its
+one, each on a freshly built structure, so no case inherits another's JIT state. Timing, `--runs`
+defaults to the site's 2 timed repetitions; the site keeps their median, `micro` the best. Its
 JavaScript drivers are ES modules, which the CommonJS node worker cannot run, so `--ben` has no
 `js`.
 
@@ -157,21 +162,22 @@ How it measures:
    eval speedup: a 2× speedup and a 0.5× slowdown cancel. It excludes failed or zero-cost evals
    and the frontend row. Neither phase includes startup, source transfer or collecting results.
 
-Both phases use the same metric throughout a table. Local snippets, kernels and paths default to
+Both phases use the same metric throughout a table. Everything but `--plb` defaults to
 **instructions retired** by the worker process (`corpus/tools/counters.py`): on macOS every
 thread's, kernel mode included; on Linux user mode only. The worker signals the start and end of
 compilation over its control socket and blocks until the parent has read its counter; execution
-ends at its reply. One counted run reproduces to a fraction of a percent on x2's columns (node's
+ends when it reports done. One counted run reproduces to a fraction of a percent on x2's columns (node's
 JIT, tiering up on other threads, drifts a little more), so `--runs` defaults to 1, and `--fast`
 counts the check run itself, cold. Each phase carries a fixed overhead, about 50k instructions on
 macOS and 20k–50k on Linux for an empty program: noise against an eval, a visible share of a small
 snippet's frontend. Child processes are not counted. Where `micro` refuses to count (no counter
-access, e.g. `perf_event_paranoid` on Linux) it says so; pass `--metric=wall`.
+access, e.g. `perf_event_paranoid` on Linux) it says so; pass `--metric=cpu`.
 
 Comparing implementations by instructions is a proxy: it ignores how fast each instruction runs
 (cache misses, branch mispredictions, dependency chains), and CPython, node and x2 spend theirs
-differently. Use `--metric=wall` (elapsed time, the default for PLB and `--ben`) or `--metric=cpu`
-(process CPU time, user + system) to time instead: both keep the best of `--runs` (default 7; one
+differently. Use `--metric=cpu` (user + system time of the worker and of the child processes it
+has reaped; the default for PLB) or `--metric=wall` (elapsed time) to time instead: both keep the
+best of `--runs` (default 7; one
 timed run after the check with `--fast`). Clock readings have finite resolution; very short
 snippets can need a larger loop to give a useful eval ratio. Status reports still cite `cargo x
 bench` lines from the history file.
@@ -444,8 +450,10 @@ Every performance claim in a status report cites a line from this file.
 
 Gates assert performance with these options. Each applies to every `x2` configuration measured
 and compares against the oracle measured in the same invocation, so `oracle` must be in `--impls`.
-"Best", "speed" and "cost" below are by `--metric`; every gate passes `--metric=wall`, since its
-thresholds are seconds and wall-clock speedups calibrated in PLAN.md:
+"Best", "speed" and "cost" below are by `--metric`. Gates that claim speed across different code
+(x2 against the oracle, the JIT against the interpreter) pass `--metric=cpu`: their thresholds
+are seconds and speedups calibrated in PLAN.md, and CPU time leaves out the scheduler's waits.
+Gate 9, which bounds what a change to the same interpreter costs, passes `--metric=instructions`:
 
 | Option | Fails when |
 |---|---|
@@ -473,9 +481,9 @@ prints one line to stderr at exit:
 total_pause_us=N pause_histogram=N,N,…` (bucket `i` counts pauses of `2**i` to `2**(i+1)` µs; the
 first also counts shorter pauses, the last longer ones). The record is printed with a compact
 histogram and stored as `gc` in that kernel's history line for the configuration. A missing or
-malformed line fails the run. Gate 7 runs `--impls=oracle,nojit --metric=wall --tag=gate7 --gc-stats`.
+malformed line fails the run. Gate 7 runs `--impls=oracle,nojit --metric=cpu --tag=gate7 --gc-stats`.
 
-Gates 5–9 measure the interpreter alone. Gate 5 runs `--impls=oracle,nojit --metric=wall --tag=gate5 --require-under=count_loop=0.22` (`count_loop.py`
+Gates 5–9 measure the interpreter alone. Gate 5 runs `--impls=oracle,nojit --metric=cpu --tag=gate5 --require-under=count_loop=0.22` (`count_loop.py`
 runs 44,000,000 iterations, so 0.22 s is 5 ns/iteration) and
 `--require-faster=fib,fannkuch,spectral_norm,nqueens`. Gate 6 requires `--require-faster=all`,
 `--require-hit-rate` 0.9 for `attr`, `global` and `call`, and reports the speedup over
@@ -486,14 +494,15 @@ cost (docs/contracts/jit.md §2) against a binary built without them:
 
 ```sh
 RUSTFLAGS="--cfg x2_no_hot" CARGO_TARGET_DIR=target/no-hot cargo build --release -p cli
-cargo x bench --impls=nojit,x2-no-hot --metric=wall --tag=gate9 --runs=10 --require-geomean-within=x2-no-hot:0.02
+cargo x bench --impls=nojit,x2-no-hot --metric=instructions --tag=gate9 --require-geomean-within=x2-no-hot:0.02
 ```
 
 Implementation `x2-no-hot` runs the binary given by `--x2-no-hot` (default
 `target/no-hot/release/x2`) as the interpreter alone (`--jit=off --baseline=off`) and is recorded
-in the history as `impl` `x2-no-hot`. The two binaries
-alternate run by run on each kernel, so machine drift hits both alike; best of 10 runs keeps each
-kernel's floor within about half a percent, which the 20-kernel geometric mean needs to resolve 2%.
+in the history as `impl` `x2-no-hot`. Both binaries run the same interpreter but for the
+counters, so the instructions they retire measure what the counters cost; one counted run per
+kernel reproduces within about half a percent whatever the machine is doing, which the 20-kernel
+geometric mean needs to resolve 2% (on wall time that took the best of 10).
 `--no-hot` alone passes `--no-hot` to every `x2` configuration (counters keep counting but never
 trip, so it does not measure their cost); `--variant=FLAG` (repeatable) measures every `x2`
 configuration a second time with `FLAG` appended, recorded with its flags. If

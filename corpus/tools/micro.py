@@ -18,9 +18,10 @@ With ``--ben``, run the Python data structure suite of https://ben-chmarks.com/g
 ``btree`` selects a structure's ten cases, ``btree/get_hit`` one. Its drivers time their own loop
 of operations, and those rows report that duration instead of the execution time. Each check
 and sample runs its case twice in a fresh process, a discarded warm-up and then the timed
-repetition, as the site runs each case; ``--runs`` defaults to the site's 2 timed repetitions.
-A reported duration has no instruction count, so ``--ben`` takes ``--metric=wall`` (its default)
-or ``--metric=cpu``.
+repetition, as the site runs each case. The worker stands in for the drivers' clock
+(``micro_worker.Program.timing``): counting instructions, a row counts the timed repetition's
+region; under ``--metric=cpu`` the drivers report CPU time; under ``--metric=wall`` their own
+elapsed time, with ``--runs`` defaulting to the site's 2 timed repetitions.
 
 The oracle column runs Python under the pinned CPython and JavaScript and TypeScript under
 ``node`` from PATH, as ``node FILE`` would: a CommonJS module, TypeScript with its types
@@ -45,17 +46,17 @@ loop drains. Each program row shows its least execution cost. The ``frontend`` r
 compilation costs across programs; its multiplier compares those totals. The geometric mean
 compares execution alone.
 
-``--metric`` picks the cost. ``instructions`` (the default for local programs) counts the
+``--metric`` picks the cost. ``instructions`` (the default, but for ``--plb``) counts the
 instructions the worker process retires in each phase (``counters.Live``, read at handshakes
 ``micro_worker`` describes): every thread, user and kernel mode on macOS; user mode on Linux.
 One counted run reproduces to a fraction of a percent, so ``--runs`` defaults to 1, and
 ``--fast`` counts the check run itself (cold: quicker, less precise). Instructions say nothing
 of how fast they run, and one runtime's instruction is not another's work, so the ``×`` against
-CPython or node is a proxy. Clocks: ``wall`` (elapsed time; the default for ``--plb``, whose rows
-wait for child processes a worker's counter does not see, and ``--ben``, like its drivers' clock)
-and ``cpu`` (worker process CPU time) keep the best of ``--runs`` (default 7; one timed run after
-the check with ``--fast``). No metric includes interpreter startup or worker IPC beyond a fixed
-handshake.
+CPython or node is a proxy. Clocks: ``cpu`` (user plus system time of the worker and of the
+child processes it reaped; the default for ``--plb``, some of whose programs fork workers a
+worker's counter does not see, so ``--plb`` refuses to count those) and ``wall`` (elapsed time)
+keep the best of ``--runs`` (default 7; one timed run after the check with ``--fast``). No
+metric includes interpreter startup or worker IPC beyond a fixed handshake.
 
 Every sample must succeed and print exactly the checking oracle's stdout. Workers persist across
 programs, so imports may already be warm. PLB's HTTP server and ``--ben`` are the exceptions:
@@ -272,12 +273,12 @@ class Board:
                     else f"fewest of {self.runs} runs")
             metric = f"instructions retired (excludes child processes), {runs}"
         else:
-            what = "process CPU time (excludes child processes)" if self.metric == "cpu" else "wall time"
+            what = "CPU time (worker and reaped children)" if self.metric == "cpu" else "wall time"
             metric = f"{what}, best of {self.runs}"
         title = s(f" x2 vs {self.versus}", BOLD) + s(
             f" · {metric} · {oracle.rel(self.x2)} built {when}", DIM)
         references = "/".join(self.references)
-        measured = "reported timed region" if any(row.program.timing for row in self.rows) else "eval"
+        measured = "timed region" if any(row.program.timing for row in self.rows) else "eval"
         best = "" if self.runs <= 1 else "best "
         legend = s(f" programs = {measured} · frontend = Σ {best}parse+compile · × = {references} ÷ x2", DIM)
         reference = self.references[0] if len(self.references) == 1 else "reference"
@@ -752,19 +753,17 @@ def main() -> int:
                         help="quicker, less precise: counting instructions, the check run is the measured "
                              "one (cold); timing, one timed run after the check, as --runs=1")
     parser.add_argument("--metric", choices=("instructions", "cpu", "wall"),
-                        help="instructions: retired by the worker process (default for local programs); "
-                             "wall: elapsed time (default for --plb and --ben); cpu: worker process CPU time")
+                        help="instructions: retired by the worker process (default but for --plb); "
+                             "cpu: CPU time of the worker and its reaped children (default for --plb); "
+                             "wall: elapsed time")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds allowed per run")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be positive and finite")
-    metric = args.metric or ("wall" if args.plb or args.ben else "instructions")
+    metric = args.metric or ("cpu" if args.plb else "instructions")
     if metric == "instructions":
-        if args.ben:
-            parser.error("--ben rows report their drivers' timed region, which has no instruction "
-                         "count: use --metric=wall or --metric=cpu")
         if reason := counters.unavailable():
-            oracle.die(f"{reason}; pass --metric=wall to time with the clock instead")
+            oracle.die(f"{reason}; pass --metric=cpu to measure CPU time instead")
         runs = 0 if args.fast else 1 if args.runs is None else max(1, args.runs)
     else:
         runs = 1 if args.fast else args.runs
@@ -772,6 +771,9 @@ def main() -> int:
             runs = 2 if args.ben else 7
         runs = max(1, runs)
     programs = selected_programs(parser, args)
+    if metric == "instructions" and (forking := [p.name for p in programs if p.fork_workers]):
+        parser.error(f"{', '.join(forking)} fork workers whose instructions the worker's counter "
+                     "does not see: use --metric=cpu")
     impls = sorted(bench.make_impls(args.impls, args.x2), key=lambda impl: not impl.is_oracle)
     if not impls[0].is_oracle or impls[-1].is_oracle:
         oracle.die("--impls needs the oracle and at least one x2 implementation: multipliers compare them")

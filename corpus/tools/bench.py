@@ -30,7 +30,8 @@ before, uncounted). Every measured run yields wall and CPU time, and instruction
 ``instructions``; the best of each is recorded. Dies when the metric is ``instructions``
 and counters do not work. The table, speedups, geomeans and
 every ``--require-*`` threshold but the RSS one compare the chosen metric (gates pass
-``--metric=wall``: their thresholds are seconds and wall-clock speedups). The x2 binaries'
+``--metric=cpu`` where a threshold claims speed across different code, in seconds and speedups,
+and ``--metric=instructions`` where it bounds the cost of a change to the same code). The x2 binaries'
 paths and build times head the output; when one changes on disk during the run, measuring
 stops, nothing is recorded and the exit status is 1. One JSON line per
 measurement is appended to ``bench/history.jsonl``. Thresholds apply to every
@@ -58,12 +59,12 @@ every x2 implementation, a twin with ``FLAG`` appended (recorded with its flags)
 speed is at least ``1 - X`` times its twin's. ``--require-geomean-within=IMPL:X``
 asserts that every other x2 implementation's geometric-mean speed is at least
 ``1 - X`` times IMPL's, over the kernels both measured (Gate 9:
-``--impls=nojit,x2-no-hot --metric=wall --require-geomean-within=x2-no-hot:0.02`` bounds what the
+``--impls=nojit,x2-no-hot --metric=instructions --require-geomean-within=x2-no-hot:0.02`` bounds what the
 hot counters cost; ``--no-hot`` cannot, since it only stops counters from tripping).
 ``--require-speedup-over=IMPL:X:KERNELS`` asserts that every other x2 implementation is at
 least X times faster than IMPL on each listed kernel (or ``all``), and
 ``--require-kernel-within=IMPL:FRACTION`` that every other x2 implementation costs at most
-``1 + FRACTION`` times IMPL's on every kernel (Gate 13: ``--impls=nojit,jit --metric=wall
+``1 + FRACTION`` times IMPL's on every kernel (Gate 13: ``--impls=nojit,jit --metric=cpu
 --require-speedup-over=nojit:2:count_loop,nbody,... --require-kernel-within=nojit:0.02``).
 ``--require-under=KERNEL=LIMIT`` takes seconds, or with ``instructions`` a count (``400M``).
 ``--baseline-tag`` compares with the tagged run's recorded value of the same metric and fails
@@ -466,7 +467,7 @@ def baseline(tag: str, metric: str) -> tuple[dict[tuple[str, tuple[str, ...], st
     lines = [r for r in tagged if r["run"] == run]
     if any(r.get(key) is None for r in lines):
         return {}, (f"the latest `{tag}` run in bench/history.jsonl ({run}) did not record `{key}`, "
-                    f"so it cannot be compared by {metric}; pass --metric=wall")
+                    f"so it cannot be compared by {metric}; pass --metric=cpu or --metric=wall")
     return {(r["impl"], tuple(r["flags"]), r["kernel"]): r[key] for r in lines}, None
 
 
@@ -556,7 +557,7 @@ def main() -> int:
     # shim), so their times stay comparable with gate thresholds and earlier history.
     count = args.metric == "instructions"
     if count and (missing := counters.unavailable()):
-        oracle.die(f"{missing}; pass --metric=wall to time the kernels instead")
+        oracle.die(f"{missing}; pass --metric=cpu to time the kernels instead")
     watch = BinaryWatch(impls)
     for line in watch.header():
         print(line)

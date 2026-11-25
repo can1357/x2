@@ -148,8 +148,10 @@ enum Check {
         min_mib_per_s: f64,
     },
     /// `corpus/tools/bench.py` with these arguments, thresholds included, succeeds. Every list that
-    /// times kernels passes `--metric=wall`: gate thresholds are seconds and wall-clock speedups
-    /// calibrated in PLAN.md, whatever bench.py's default metric is.
+    /// measures kernels names its metric, whatever bench.py's default is: `--metric=cpu` where a
+    /// threshold claims speed across different code (x2 against the oracle, the JIT against the
+    /// interpreter), as seconds and speedups calibrated in PLAN.md but without the scheduler's
+    /// waits; `--metric=instructions` where it bounds the cost of a change to the same code.
     Bench(&'static [&'static str]),
     /// As [`Check::Bench`], with the counter-free `x2` (built with `--cfg x2_no_hot` into
     /// `target/no-hot`) available as implementation `x2-no-hot`.
@@ -416,7 +418,7 @@ static GATES: [Gate; 15] = [
         steps: &[
             Step::Check(Check::Bench(&[
                 "--impls=oracle,nojit",
-                "--metric=wall",
+                "--metric=cpu",
                 "--tag=gate5",
                 "--require-under=count_loop=0.22",
                 "--require-faster=fib,fannkuch,spectral_norm,nqueens",
@@ -457,7 +459,7 @@ static GATES: [Gate; 15] = [
             },
             Step::Check(Check::Bench(&[
                 "--impls=oracle,nojit",
-                "--metric=wall",
+                "--metric=cpu",
                 "--tag=gate6",
                 "--require-faster=all",
                 "--baseline-tag=gate5",
@@ -483,7 +485,7 @@ static GATES: [Gate; 15] = [
             },
             Step::Check(Check::Bench(&[
                 "--impls=oracle,nojit",
-                "--metric=wall",
+                "--metric=cpu",
                 "--tag=gate7",
                 "--gc-stats",
             ])),
@@ -526,7 +528,7 @@ static GATES: [Gate; 15] = [
             },
             Step::Check(Check::Bench(&[
                 "--impls=oracle,nojit",
-                "--metric=wall",
+                "--metric=cpu",
                 "--tag=gate8",
                 "--require-faster=all",
                 "--require-geomean=2.0",
@@ -547,13 +549,13 @@ static GATES: [Gate; 15] = [
                 what: "recorder output (`x2 --record`) for five benchmark loops, one `## ` section each",
             }),
             // The default build against the counter-free build (`--cfg x2_no_hot`): at most 2%
-            // slower in geomean. Runs interleave the two binaries per kernel; best of 10 keeps the
-            // per-kernel floor within ~0.5% so the 20-kernel geomean resolves 2%.
+            // more instructions in geomean. The same interpreter with and without its counters, so
+            // instructions measure the counters' cost, and one counted run reproduces within
+            // ~0.5% per kernel where a 2% bound on wall time needed the best of 10.
             Step::Check(Check::BenchNoHot(&[
                 "--impls=nojit,x2-no-hot",
-                "--metric=wall",
+                "--metric=instructions",
                 "--tag=gate9",
-                "--runs=10",
                 "--require-geomean-within=x2-no-hot:0.02",
             ])),
             Step::Corpus {
@@ -647,7 +649,7 @@ static GATES: [Gate; 15] = [
             Step::Check(Check::Traces(JIT_KERNELS)),
             Step::Check(Check::Bench(&[
                 "--impls=nojit,jit",
-                "--metric=wall",
+                "--metric=cpu",
                 "--tag=gate13",
                 "--runs=10",
                 "--require-speedup-over=nojit:2:count_loop,fib,nbody,spectral_norm,fannkuch,float_ops",
@@ -678,14 +680,14 @@ static GATES: [Gate; 15] = [
             Step::Check(Check::FuzzWith(&["--mode=jit", "--jit-stress"])),
             Step::Check(Check::Bench(&[
                 "--impls=oracle,jit",
-                "--metric=wall",
+                "--metric=cpu",
                 "--tag=gate14",
                 "--require-geomean=5.0",
                 "--require-rss-at-most-oracle=all",
             ])),
             Step::Check(Check::Bench(&[
                 "--impls=nojit,jit",
-                "--metric=wall",
+                "--metric=cpu",
                 "--tag=gate14-interp",
                 "--runs=10",
                 "--require-kernel-within=nojit:0",

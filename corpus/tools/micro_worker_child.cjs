@@ -15,8 +15,10 @@
 //
 // Counting instructions, the parent reads this process's counter instead: `mark` writes a byte
 // before and after compilation and blocks until the parent, having read the counter, writes one
-// back; execution ends at the reply. Each phase carries the fixed tail and head of one handshake
-// (`writeSync` returning, `readSync` blocking).
+// back; execution ends at the DONE byte. Each phase carries the fixed tail and head of one
+// handshake (`writeSync` returning, `readSync` blocking). The `cpu` clock is the process's own
+// user plus system time: node has no reading of its children's, and no JavaScript program here
+// starts any.
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -35,6 +37,7 @@ const clock = counting
     ? () => { const { user, system } = process.cpuUsage(); return BigInt(user + system) * 1000n; }
     : () => process.hrtime.bigint();
 const ack = Buffer.alloc(1);
+const DONE = Buffer.from([1]); // counting: the run finished, in place of the two durations
 
 /** A compilation boundary: the clock, or when counting a handshake with the parent. */
 function mark() {
@@ -100,10 +103,14 @@ process.on("beforeExit", () => {
   const finished = clock();
   const [start, compiled] = running;
   running = null;
-  const reply = Buffer.alloc(16);
-  reply.writeBigUInt64BE(compiled - start, 0);
-  reply.writeBigUInt64BE(finished - compiled, 8);
-  fs.writeSync(fd, reply);
+  if (counting) {
+    fs.writeSync(fd, DONE);
+  } else {
+    const reply = Buffer.alloc(16);
+    reply.writeBigUInt64BE(compiled - start, 0);
+    reply.writeBigUInt64BE(finished - compiled, 8);
+    fs.writeSync(fd, reply);
+  }
   setImmediate(serve);
 });
 
