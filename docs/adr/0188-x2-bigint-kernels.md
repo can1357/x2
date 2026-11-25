@@ -37,10 +37,12 @@ The kernels are:
     from 160 limbs. Both recurse inside one workspace of `5n + 64` limbs allocated per
     top-level product. There is no allocation in the recursion;
   - products at most half as long as the other operand, multiplied as slices of the longer;
-  - a number-theoretic transform from 1200 limbs.
+  - a number-theoretic transform from 1200 limbs on aarch64 and 4800 on x86-64, whose
+    slower 64×64-bit multiplier keeps Toom-3 ahead up to there (`kernel_thresholds` on the
+    x86-64 build box, 2026-11).
 
   Squaring has its own thresholds: Karatsuba from 32 limbs, Toom-3 from 200, the transform
-  from 1200.
+  from 1200 (aarch64) or 3000 (x86-64).
 - **Transforms.** `int::ntt` is a three-prime transform: the primes are `c·3·2^k + 1` between
   2^61 and 2^62, and each 64-bit limb is one coefficient. It uses Montgomery arithmetic with
   lazy reduction, `2^k` and `3·2^k` lengths (a radix-3 layer ahead of the radix-2 layers), and
@@ -56,7 +58,9 @@ The kernels are:
   true quotient, and then corrected against one product. Otherwise the division is
   Burnikel–Ziegler (D2n1n/D3n2n) over the dispatcher's multiplication, with V8's block sizing:
   the divisor is padded to `j·2^k` limbs with `j ≤ 64`, so the halving recursion ends in
-  schoolbook blocks of `j` limbs. `divmod` produces both results in one division. Quotient-only
+  schoolbook blocks of `j` limbs. When the dividend's top block holds at most `n/2`
+  significant limbs (a quotient barely longer than a block), those limbs and the next block
+  divide directly instead of by a full D2n1n. `divmod` produces both results in one division. Quotient-only
   callers do not export a remainder; opposite-sign Python floor division rounds up the
   magnitude only when the division is inexact. In the last D3n2n block, the estimated quotient
   `q` is corrected by comparing its product with the low divisor block against the residual

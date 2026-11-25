@@ -225,7 +225,21 @@ fn burnikel_ziegler(a: &[u64], b: &[u64], remainder: Remainder<'_>) -> Vec<u64> 
     }
     let mut quotient = vec![0; (t - 1) * n];
     let mut scratch = vec![0; n + product::scratch_len(n / 2)];
-    for i in (1..t - 1).rev() {
+    // A top block of at most n/2 significant limbs makes its D2n1n a short quotient at the full
+    // block's cost. Those limbs and the next block divide directly (schoolbook or a truncated
+    // estimate), leaving the remainder in the next block.
+    let mut blocks = t - 1;
+    let top = product::trimmed(&dividend[(t - 1) * n..]).len();
+    if t > 2 && top <= n / 2 {
+        let start = (t - 2) * n;
+        let mut r = Vec::new();
+        let q = divide_to(product::trimmed(&dividend[start..start + n + top]), &divisor, Remainder::Keep(&mut r));
+        quotient[start..start + q.len()].copy_from_slice(&q);
+        dividend[start..].fill(0);
+        dividend[start..start + r.len()].copy_from_slice(&r);
+        blocks -= 1;
+    }
+    for i in (1..blocks).rev() {
         d2n1n(&mut dividend[i * n..(i + 2) * n], &divisor, &mut quotient[i * n..(i + 1) * n], &mut scratch);
     }
     let a = &mut dividend[..2 * n];

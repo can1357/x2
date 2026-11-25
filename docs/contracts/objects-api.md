@@ -1008,7 +1008,7 @@ package's §9 entry points exist with the stated semantics. Everyone also respec
   both signed results from one division, and returns `x` itself (or `x + y`) when
   `|x| < |y|`, as `%` does. Wide operands run x2's kernels on limb slices (ADR 0188):
   - products of two operands of at least 32 limbs: Karatsuba, Toom-3 from 160 limbs and a
-    number-theoretic transform from 1200, in one workspace per product;
+    number-theoretic transform from 1200 (4800 on x86-64), in one workspace per product;
   - squares and powers;
   - division by at least 64 limbs: schoolbook, a quotient estimated from leading limbs
     when it is much shorter than the divisor, else Burnikel–Ziegler;

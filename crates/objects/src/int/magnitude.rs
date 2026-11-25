@@ -18,13 +18,16 @@ pub fn order(a: &[u64], b: &[u64]) -> Ordering {
 #[inline]
 pub fn add(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
-    let (low, high) = out.split_at_mut(b.len());
+    let (m, n) = (b.len(), a.len());
+    let (low, high) = out[..n].split_at_mut(m);
+    let (a_low, a_high) = a.split_at(m);
     let mut carry = false;
-    for ((digit, &x), &y) in low.iter_mut().zip(a).zip(b) {
-        (*digit, carry) = x.carrying_add(y, carry);
+    // Indexed loops: zip adapters can resolve to an upstream crate's non-inlined instances.
+    for i in 0..m {
+        (low[i], carry) = a_low[i].carrying_add(b[i], carry);
     }
-    for (digit, &x) in high.iter_mut().zip(&a[b.len()..]) {
-        (*digit, carry) = x.overflowing_add(u64::from(carry));
+    for i in 0..n - m {
+        (high[i], carry) = a_high[i].overflowing_add(u64::from(carry));
     }
     if carry {
         out[a.len()] = 1;
@@ -36,13 +39,15 @@ pub fn add(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
 /// the first `a.len()` limbs of `out`.
 #[inline]
 pub fn sub(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
-    let (low, high) = out[..a.len()].split_at_mut(b.len());
+    let (m, n) = (b.len(), a.len());
+    let (low, high) = out[..n].split_at_mut(m);
+    let (a_low, a_high) = a.split_at(m);
     let mut borrow = false;
-    for ((digit, &x), &y) in low.iter_mut().zip(a).zip(b) {
-        (*digit, borrow) = x.borrowing_sub(y, borrow);
+    for i in 0..m {
+        (low[i], borrow) = a_low[i].borrowing_sub(b[i], borrow);
     }
-    for (digit, &x) in high.iter_mut().zip(&a[b.len()..]) {
-        (*digit, borrow) = x.overflowing_sub(u64::from(borrow));
+    for i in 0..n - m {
+        (high[i], borrow) = a_high[i].overflowing_sub(u64::from(borrow));
     }
     debug_assert!(!borrow);
     a.len()
@@ -51,10 +56,11 @@ pub fn sub(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
 /// Replaces the magnitude `out[..len]` with `b - out[..len]` (`b` at least as large), in
 /// all `b.len()` limbs of `out`; the limbs of `out` past `len` are read as zero.
 pub fn sub_from(b: &[u64], out: &mut [u64], len: usize) -> usize {
+    let out = &mut out[..b.len()];
     let mut borrow = false;
-    for (index, (digit, &x)) in out.iter_mut().zip(b).enumerate() {
-        let y = if index < len { *digit } else { 0 };
-        (*digit, borrow) = x.borrowing_sub(y, borrow);
+    for index in 0..b.len() {
+        let y = if index < len { out[index] } else { 0 };
+        (out[index], borrow) = b[index].borrowing_sub(y, borrow);
     }
     debug_assert!(!borrow);
     b.len()
@@ -160,20 +166,20 @@ pub fn shift_right(a: &[u64], count: usize, out: &mut [u64]) -> (usize, bool) {
 pub fn mul_word(a: &[u64], word: u64, dest: &mut [u64]) -> usize {
     let carry = if word.is_power_of_two() {
         let shift = word.trailing_zeros();
+        let low = &mut dest[..a.len()];
         let mut carry = 0;
-        for (dest, &limb) in dest.iter_mut().zip(a) {
-            *dest = (limb << shift) | carry;
-            carry = limb.unbounded_shr(64 - shift);
+        for i in 0..a.len() {
+            low[i] = (a[i] << shift) | carry;
+            carry = a[i].unbounded_shr(64 - shift);
         }
         carry
     } else {
-        let mut carry = 0_u128;
-        for (dest, &limb) in dest.iter_mut().zip(a) {
-            let product = u128::from(limb) * u128::from(word) + carry;
-            *dest = product as u64;
-            carry = product >> 64;
+        let low = &mut dest[..a.len()];
+        let mut carry = 0;
+        for i in 0..a.len() {
+            (low[i], carry) = a[i].carrying_mul(word, carry);
         }
-        carry as u64
+        carry
     };
     dest[a.len()] = carry;
     a.len() + usize::from(carry != 0)
@@ -290,7 +296,8 @@ fn product_tail<const ADD: bool>(a: &[u64], tail: &[u64], out: &mut [u64]) {
 fn product_block<const N: usize, const ADD: bool>(a: &[u64], block: &[u64; N], out: &mut [u64]) {
     let (digits, top) = out.split_at_mut(a.len());
     let mut window = [0; N];
-    for (digit, &word) in digits.iter_mut().zip(a) {
+    for (index, &word) in a.iter().enumerate() {
+        let digit = &mut digits[index];
         let mut carry;
         (*digit, carry) = word.carrying_mul_add(block[0], window[0], if ADD { *digit } else { 0 });
         for i in 1..N {
@@ -319,19 +326,24 @@ pub(super) fn variable_square(a: &[u64], out: &mut [u64]) -> usize {
     let Some((&first, rest)) = a.split_first() else { return 0 };
     out[0] = 0;
     let mut carry = 0;
-    for (digit, &y) in out[1..n].iter_mut().zip(rest) {
-        (*digit, carry) = first.carrying_mul(y, carry);
+    let row = &mut out[1..n];
+    for j in 0..n - 1 {
+        (row[j], carry) = first.carrying_mul(rest[j], carry);
     }
     out[n] = carry;
-    for (i, &x) in a.iter().enumerate().skip(1) {
+    for i in 1..n {
+        let x = a[i];
+        let (row, ys) = (&mut out[2 * i + 1..i + n], &a[i + 1..]);
         let mut carry = 0;
-        for (digit, &y) in out[2 * i + 1..i + n].iter_mut().zip(&a[i + 1..]) {
-            (*digit, carry) = x.carrying_mul_add(y, *digit, carry);
+        for j in 0..ys.len() {
+            (row[j], carry) = x.carrying_mul_add(ys[j], row[j], carry);
         }
         out[i + n] = carry;
     }
     let mut carry = 0;
-    for (pair, &word) in out[..2 * n].as_chunks_mut::<2>().0.iter_mut().zip(a) {
+    let pairs = &mut out[..2 * n].as_chunks_mut::<2>().0[..n];
+    for (index, pair) in pairs.iter_mut().enumerate() {
+        let word = a[index];
         let diagonal = u128::from(word) * u128::from(word);
         let lo = 2 * u128::from(pair[0]) + u128::from(diagonal as u64) + carry;
         let hi = 2 * u128::from(pair[1]) + (diagonal >> 64) + (lo >> 64);
@@ -706,11 +718,7 @@ pub(crate) fn product_mod4(a: &[u64; 4], b: &[u64; 4], c: u64) -> [u64; 4] {
 /// Unsigned remainder of two inline magnitudes (`a > b > 0`) into divisor-width storage.
 pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if let &[word] = b {
-        let word = u128::from(word);
-        out[0] = a
-            .iter()
-            .rev()
-            .fold(0, |r, &digit| (r << 64 | u128::from(digit)) % word) as u64;
+        out[0] = divide_by_word(a, word, None);
         return 1;
     }
     if quotient_is_one(a, b) {
@@ -725,35 +733,55 @@ pub fn remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     if let Some(len) = reduce_near_radix(|| a.iter().copied(), b.iter().copied(), out) {
         return len;
     }
+    long_remainder(a, b, out)
+}
+
+/// [`remainder`] by Knuth's algorithm D, kept out of line so the fixed-modulus fast paths
+/// above do not carry its workspace.
+#[inline(never)]
+fn long_remainder(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
     let n = b.len();
     let mut u = [0; MEDIUM_LIMBS + 1];
     let shift = long_division(a, b, &mut u, |_, _| {});
-    for (digit, &[low, high]) in out.iter_mut().zip(u[..=n].array_windows()) {
-        *digit = (low >> shift) | high.unbounded_shl(64 - shift);
+    let out = &mut out[..n];
+    for i in 0..n {
+        out[i] = (u[i] >> shift) | u[i + 1].unbounded_shl(64 - shift);
     }
     n
+}
+
+/// `a mod word` for a nonzero word, also writing `⌊a / word⌋` into `quotient[..a.len()]` when
+/// given: one Möller–Granlund step per limb with the normalized divisor's reciprocal.
+#[inline(never)]
+fn divide_by_word(a: &[u64], word: u64, mut quotient: Option<&mut [u64]>) -> u64 {
+    let shift = word.leading_zeros();
+    let d = word << shift;
+    let v = division::reciprocal(d);
+    // The dividend shifted by `shift`: its extra top limb is below `d`, the first remainder.
+    let mut rest = a.last().map_or(0, |&top| top.unbounded_shr(64 - shift));
+    for i in (0..a.len()).rev() {
+        let below = if i == 0 { 0 } else { a[i - 1].unbounded_shr(64 - shift) };
+        let q;
+        (q, rest) = division::div_2by1(rest, (a[i] << shift) | below, d, v);
+        if let Some(out) = quotient.as_deref_mut() {
+            out[i] = q;
+        }
+    }
+    rest >> shift
 }
 
 /// Unsigned quotient of inline magnitudes, `a` no smaller than the nonzero `b`, into the low
 /// `a.len() - b.len() + 1` limbs of zeroed `out`. Returns whether a remainder is left.
 pub fn quotient(a: &[u64], b: &[u64], out: &mut [u64]) -> bool {
     if let &[word] = b {
-        let word = u128::from(word);
         if word.is_power_of_two() {
             let shift = word.trailing_zeros();
-            for (i, (&limb, dest)) in a.iter().zip(out).enumerate() {
-                *dest = (limb >> shift) | a.get(i + 1).copied().unwrap_or(0).unbounded_shl(64 - shift);
+            for i in 0..a.len().min(out.len()) {
+                out[i] = (a[i] >> shift) | a.get(i + 1).copied().unwrap_or(0).unbounded_shl(64 - shift);
             }
-            return u128::from(a[0]) & (word - 1) != 0;
+            return a[0] & (word - 1) != 0;
         }
-        let mut rest = 0_u128;
-        for (digit, &limb) in out[..a.len()].iter_mut().zip(a).rev() {
-            let pair = rest << 64 | u128::from(limb);
-            let q = pair / word;
-            *digit = q as u64;
-            rest = pair - q * word;
-        }
-        return rest != 0;
+        return divide_by_word(a, word, Some(out)) != 0;
     }
     if quotient_is_one(a, b) {
         out[0] = 1;
@@ -779,10 +807,11 @@ fn long_division(
     let n = b.len();
     let shift = b[n - 1].leading_zeros();
     let normalize = |source: &[u64], out: &mut [u64]| {
+        let out = &mut out[..source.len()];
         let mut carry = 0;
-        for (dest, &word) in out.iter_mut().zip(source) {
-            *dest = (word << shift) | carry;
-            carry = word.unbounded_shr(64 - shift);
+        for i in 0..source.len() {
+            out[i] = (source[i] << shift) | carry;
+            carry = source[i].unbounded_shr(64 - shift);
         }
         carry
     };
@@ -793,6 +822,7 @@ fn long_division(
     u[a.len()] = carry;
     let top = u128::from(v[n - 1]);
     let next = u128::from(v[n - 2]);
+    let reciprocal = division::reciprocal(v[n - 1]);
     for j in (0..=a.len() - n).rev() {
         let window = &mut u[j..=j + n];
         let high = u128::from(window[n]);
@@ -800,27 +830,26 @@ fn long_division(
         let (mut q, mut r) = if high >= top {
             (u128::from(u64::MAX), low + top)
         } else {
-            let pair = high << 64 | low;
-            let q = pair / top;
-            (q, pair - q * top)
+            let (q, r) = division::div_2by1(high as u64, low as u64, v[n - 1], reciprocal);
+            (u128::from(q), u128::from(r))
         };
         while r <= u128::from(u64::MAX) && q * next > (r << 64 | u128::from(window[n - 2])) {
             q -= 1;
             r += top;
         }
         let mut carry = 0;
-        for (digit, &word) in window.iter_mut().zip(v.iter()) {
-            let product = q * u128::from(word) + carry;
+        for i in 0..n {
+            let product = q * u128::from(v[i]) + carry;
             let borrow;
-            (*digit, borrow) = digit.overflowing_sub(product as u64);
+            (window[i], borrow) = window[i].overflowing_sub(product as u64);
             carry = (product >> 64) + u128::from(borrow);
         }
         // The estimate was one too high when the subtraction borrowed past the window.
         let overshot = u128::from(window[n]) < carry;
         if overshot {
             let mut carry = false;
-            for (digit, &word) in window.iter_mut().zip(v.iter()) {
-                (*digit, carry) = digit.carrying_add(word, carry);
+            for i in 0..n {
+                (window[i], carry) = window[i].carrying_add(v[i], carry);
             }
         }
         store(j, (q - u128::from(overshot)) as u64);
@@ -981,6 +1010,47 @@ mod tests {
             let len = mul(&a, b, &mut out);
             // (B^11 - 1)(B^n - 1) = B^(11+n) - B^11 - B^n + 1.
             assert_eq!(big_from_limbs(&out[..len]), big_from_limbs(&a) * big_from_limbs(b));
+        }
+    }
+
+    #[test]
+    fn inline_quotients_and_remainders_match_biguint() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let edges = [1, 2, 3, 10, 1 << 63, (1 << 63) + 1, u64::MAX - 1, u64::MAX];
+        for a_len in 1..=MEDIUM_LIMBS {
+            for b_len in 1..=a_len.min(MEDIUM_LIMBS / 2) {
+                for round in 0..24 {
+                    let mut a: Vec<u64> = (0..a_len).map(|_| next()).collect();
+                    let mut b: Vec<u64> = (0..b_len).map(|_| next() >> (next() % 64)).collect();
+                    if round < edges.len() {
+                        b[b_len - 1] = edges[round];
+                        a[a_len - 1] = edges[(round + 3) % edges.len()];
+                    }
+                    if b[b_len - 1] == 0 {
+                        b[b_len - 1] = 1;
+                    }
+                    if a[a_len - 1] == 0 {
+                        a[a_len - 1] = 1;
+                    }
+                    let (x, y) = (big_from_limbs(&a), big_from_limbs(&b));
+                    if x < y {
+                        continue;
+                    }
+                    let mut q = vec![0; a_len - b_len + 1];
+                    let inexact = quotient(&a, &b, &mut q);
+                    assert_eq!(big_from_limbs(&q), &x / &y, "{a:x?} / {b:x?}");
+                    assert_eq!(inexact, &x % &y != BigUint::ZERO, "{a:x?} / {b:x?}");
+                    let mut r = vec![0; b_len];
+                    let n = remainder(&a, &b, &mut r);
+                    assert_eq!(big_from_limbs(&r[..n]), &x % &y, "{a:x?} % {b:x?}");
+                }
+            }
         }
     }
 

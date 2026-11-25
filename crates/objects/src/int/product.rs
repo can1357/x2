@@ -13,15 +13,17 @@ use super::ntt;
 pub(super) const KARATSUBA: usize = 32;
 /// Shorter-operand limbs from which Toom-3 replaces Karatsuba.
 const TOOM3: usize = 160;
-/// Shorter-operand limbs from which the transform replaces Toom-3.
-pub(super) const TRANSFORM: usize = 1200;
+/// Shorter-operand limbs from which the transform replaces Toom-3. x86-64's slower
+/// 64×64-bit multiplier puts the three-prime transform's crossover (`kernel_thresholds`)
+/// about four times later than on aarch64.
+pub(super) const TRANSFORM: usize = if cfg!(target_arch = "x86_64") { 4800 } else { 1200 };
 /// Limbs from which Karatsuba squaring replaces the schoolbook square, which computes each
 /// cross product once.
 const KARATSUBA_SQUARE: usize = 32;
 /// Limbs from which Toom-3 squaring replaces Karatsuba squaring.
 const TOOM3_SQUARE: usize = 200;
 /// Limbs from which the transform squares (two transforms per prime instead of three).
-pub(super) const TRANSFORM_SQUARE: usize = 1200;
+pub(super) const TRANSFORM_SQUARE: usize = if cfg!(target_arch = "x86_64") { 3000 } else { 1200 };
 
 /// A number-theoretic transform for the largest products.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
