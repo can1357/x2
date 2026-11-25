@@ -55,7 +55,7 @@ use isa::x64::{
 use crate::ir::ops::{
     DictProbeKind,
     FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS, XLOAD_VALUE,
-    XLOAD_WIDTH, conv_dst, conv_src,
+    XLOAD_VOLATILE, XLOAD_WIDTH, conv_dst, conv_src,
 };
 use crate::ir::types::box_bits;
 use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType, RID_SINK, RID_SUNK, RetAbi};
@@ -379,7 +379,12 @@ impl Backend for X64<'_> {
     }
 
     fn cold_preserves_scratch(op: IrOp) -> bool {
-        op.may_collect() || matches!(op, IrOp::OBAR | IrOp::ABAR | IrOp::PROF)
+        // Only allocation kinds accepted by inline_alloc_plan can outline the helper.
+        matches!(
+            op,
+            IrOp::OBAR | IrOp::ABAR | IrOp::PROF | IrOp::NEWTUPLE | IrOp::NEWLIST
+                | IrOp::NEWCOMPACTDICT | IrOp::NEWCELL | IrOp::NEWBIGINT | IrOp::NEWOBJ
+        )
     }
 
     fn pos(&self) -> usize {
@@ -1142,7 +1147,7 @@ fn no_conflict(cx: &Cx<'_, '_>, load: IrRef) -> bool {
     let mut at = IrRef(load.0 + 1);
     while at < cx.curins {
         let op = cx.ir.op(at);
-        if op.info().side_effect() || op.is_call() || matches!(op, IrOp::CALLG) {
+        if op.info().side_effect() || op.is_call_point() {
             return false;
         }
         at = IrRef(at.0 + 1);
@@ -1150,7 +1155,7 @@ fn no_conflict(cx: &Cx<'_, '_>, load: IrRef) -> bool {
     true
 }
 
-/// The memory operand and width of an unchecked, single-use load whose register contents
+/// The memory operand and width of an unchecked, nonvolatile load whose register contents
 /// are the raw bytes, zero-extended if narrow, with no conflicting write in between.
 fn fusable_load(
     cx: &mut Cx<'_, '_>,
@@ -1182,6 +1187,9 @@ fn fusable_load(
         IrOp::SLOAD if !fp || ins.op2 & SLOAD_TYPECHECK == 0 => 8,
         IrOp::FLOAD => {
             let f = Field::from_u16(ins.op2).ok_or(AsmError::BadIr("unknown field"))?;
+            if matches!(f, Field::ThPoll | Field::HdrGc) {
+                return Ok(None);
+            }
             field = Some(f);
             match f.kind() {
                 FieldKind::Val => 8,
@@ -1192,7 +1200,9 @@ fn fusable_load(
         }
         IrOp::ALOAD | IrOp::ILOAD => 8,
         // Raw doubles must pass NaN canonicalization, even if not guarded.
-        IrOp::XLOAD if !fp || ins.op2 & XLOAD_VALUE != 0 => 1_u32 << (ins.op2 & XLOAD_WIDTH),
+        IrOp::XLOAD if ins.op2 & XLOAD_VOLATILE == 0 && (!fp || ins.op2 & XLOAD_VALUE != 0) => {
+            1_u32 << (ins.op2 & XLOAD_WIDTH)
+        }
         _ => return Ok(None),
     };
     let plain = if width == 8 {
@@ -3285,7 +3295,15 @@ fn store_raw(cx: &mut Cx<'_, '_>, mem: Mem, value: IrRef, width: u32) -> Result<
 fn store_value(cx: &mut Cx<'_, '_>, mem: Mem, value: IrRef) -> Result<(), AsmError> {
     let vt = cx.ir.ty(value).base();
     if let Some(bits) = value.is_const().then(|| cx.ir.const_bits(value)).flatten() {
-        store_const(&mut cx.be.e, mem, bits);
+        if imm32(bits).is_none() && let Some(addr) = cx.be.fp_literal(value) {
+            // KFLT bits are already canonical, so the pooled word is the boxed float.
+            let e = &mut cx.be.e;
+            e.mov_mr(Width::W64, mem, TMP);
+            let literal = e.rip(addr).ok_or(AsmError::BranchRange)?;
+            e.mov_rm(Width::W64, TMP, literal);
+        } else {
+            store_const(&mut cx.be.e, mem, bits);
+        }
         return Ok(());
     }
     if vt == IrType::FLT {
