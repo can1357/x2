@@ -137,6 +137,9 @@ bit_flags! {
         /// entry takes the target its construct offers (`docs/contracts/vm.md`), so a
         /// construct must not enter it without offering one.
         JS_NEW_TARGET = 0x400,
+        /// The JS compiler proved this ordinary function has no dynamic access to its
+        /// frame slots. Its GC roots may use fixed-local liveness in addition to temp liveness.
+        JS_LIVE_LOCALS = 0x0001_0000,
         /// JS formal length and original source occupy the final internal constant record.
         JS_FUNCTION_METADATA = 0x0080_0000,
         /// Compiled under `from __future__ import annotations`.
@@ -168,6 +171,16 @@ bit_flags! {
 }
 
 impl CodeFlags {
+    /// Discards the JS compiler's scope claim on code rebuilt from public metadata.
+    /// The same raw bit in user-defined Python `co_flags` has no such meaning.
+    pub const fn without_js_live_locals(self) -> Self {
+        if self.contains(Self::JS) {
+            Self(self.0 & !Self::JS_LIVE_LOCALS.0)
+        } else {
+            self
+        }
+    }
+
     /// Calls create a generator, coroutine or async generator instead of running the body.
     pub const fn is_resumable(self) -> bool {
         self.intersects(Self(

@@ -41,6 +41,7 @@
 //! the recorder left (`loop_undo`), and the trace stays a plain one that exits to the header.
 
 use abi::FRAME_HEADER_SLOTS;
+use compiler::LiveSets;
 
 use crate::helpers::UNBOX_WIDE;
 use crate::ir::ops::conv_mode;
@@ -109,6 +110,8 @@ pub enum LoopError {
     /// An unbox of a carried box of an allocation was taken as the carried allocation, but
     /// the body does not box the allocation's copy.
     CarriedBox,
+    /// A missing fixed entry might be an old backedge binding discarded by GC.
+    UnprovenLocal,
     /// The IR buffer is full.
     Full,
     /// A guard the recorder emitted on speculation ([`optimize_watching`]) is not loop
@@ -126,6 +129,7 @@ impl LoopError {
             Self::TooManyPhis => "too many PHIs",
             Self::Frames => "inlined frames",
             Self::CarriedBox => "carried box",
+            Self::UnprovenLocal => "unproven carried JS local",
             Self::Full => "trace too long",
             Self::Speculation => "speculated guard varies in the loop",
         }
@@ -198,7 +202,7 @@ impl Unroll {
 /// # Errors
 /// Why the loop was left unoptimised.
 pub fn optimize(buf: &mut IrBuf, opt: &mut Opt) -> Result<(), LoopError> {
-    optimize_with(buf, opt, Carried::HOST, &[])
+    optimize_with(buf, opt, Carried::HOST, &[], None)
 }
 
 /// [`optimize`] for a backend that carries `carried` values around a loop.
@@ -206,7 +210,7 @@ pub fn optimize(buf: &mut IrBuf, opt: &mut Opt) -> Result<(), LoopError> {
 /// # Errors
 /// Why the loop was left unoptimised.
 pub fn optimize_within(buf: &mut IrBuf, opt: &mut Opt, carried: Carried) -> Result<(), LoopError> {
-    optimize_with(buf, opt, carried, &[])
+    optimize_with(buf, opt, carried, &[], None)
 }
 
 /// [`optimize`] that fails with [`LoopError::Speculation`] when one of the guards `watch` is
@@ -214,8 +218,13 @@ pub fn optimize_within(buf: &mut IrBuf, opt: &mut Opt, carried: Carried) -> Resu
 ///
 /// # Errors
 /// As [`optimize`].
-pub fn optimize_watching(buf: &mut IrBuf, opt: &mut Opt, watch: &[IrRef]) -> Result<(), LoopError> {
-    optimize_with(buf, opt, Carried::HOST, watch)
+pub fn optimize_watching(
+    buf: &mut IrBuf,
+    opt: &mut Opt,
+    watch: &[IrRef],
+    fixed: Option<&LiveSets>,
+) -> Result<(), LoopError> {
+    optimize_with(buf, opt, Carried::HOST, watch, fixed)
 }
 
 /// [`optimize_within`] and [`optimize_watching`] in one.
@@ -224,6 +233,7 @@ fn optimize_with(
     opt: &mut Opt,
     carried: Carried,
     watch: &[IrRef],
+    fixed: Option<&LiveSets>,
 ) -> Result<(), LoopError> {
     let invar = buf.nins();
     let nsnap = buf.snaps().len();
@@ -248,7 +258,7 @@ fn optimize_with(
     // The loads copied as loads (module docs, 6): none at first.
     let mut unforwarded: Vec<u16> = Vec::new();
     for round in 0..=CAP_ROUNDS {
-        let state = match unroll(buf, opt, invar, nsnap, &loopmap, &unforwarded, watch) {
+        let state = match unroll(buf, opt, invar, nsnap, &loopmap, &unforwarded, watch, fixed) {
             Ok(state) => state,
             Err(error) => {
                 loop_undo(buf, invar, looped, &loopmap);
@@ -373,6 +383,7 @@ fn unroll(
     loopmap: &[SnapEntry],
     unforwarded: &[u16],
     watch: &[IrRef],
+    fixed: Option<&LiveSets>,
 ) -> Result<Unroll, LoopError> {
     // Snapshot 0 at the header with nothing changed covers nothing in the body: the copies of
     // its instructions run under the loop snapshot, the state at the start of every body
@@ -403,6 +414,11 @@ fn unroll(
     }
     buf.emit(IrOp::LOOP, IrType::NIL.guarded(), 0, 0)?;
     let mut after_callg = false;
+    // Only the fixed slots which a backedge value could complete, until the first
+    // CALLG. A value once dead at a publication cannot be inherited again at a
+    // later input without an intervening definition providing the SSA source.
+    let merge_fixed = fixed.filter(|sets| loopmap.iter().any(|e| e.slot() < sets.framesize()));
+    let mut kept = Vec::<u64>::new();
     // Pre-roll `unbox_wide` calls whose body copy is the loop-carried `i64` ([`wide_forward`]).
     let mut elided: Vec<u16> = Vec::new();
     // `(box, alloc)`: a body `UNBOX` of the carried `BOX alloc` taken as the carried `alloc`
@@ -417,11 +433,24 @@ fn unroll(
             // trace changed since, and the loop snapshot's values may be stale.
             let merge = first_callg.is_none_or(|callg| buf.snaps()[osnap].ins <= callg);
             let fallback = if merge { loopmap } else { &[] };
-            subst_snap(buf, osnap as u32, fallback, &state)?;
+            subst_snap(buf, osnap as u32, fallback, &state, merge_fixed, &kept)?;
             osnap += 1;
         }
         let ir = buf.ins(IrRef(ins));
         let op = ir.op();
+        if !after_callg && let Some(sets) = merge_fixed
+            && crate::helpers::collecting_publication(ir)
+        {
+            let pc = crate::ir::snap::published_pc(buf, IrRef(ins));
+            if let Some(row) = sets.row_containing(pc) {
+                let bits = sets.temporaries(row);
+                if kept.is_empty() {
+                    kept.extend_from_slice(bits);
+                } else {
+                    for (word, &live) in kept.iter_mut().zip(bits) { *word &= live; }
+                }
+            }
+        }
         if op == IrOp::NOP {
             // Removed by DCE: nothing to copy.
             continue;
@@ -1045,6 +1074,8 @@ fn subst_snap(
     n: u32,
     loopmap: &[SnapEntry],
     state: &Unroll,
+    fixed: Option<&LiveSets>,
+    kept: &[u64],
 ) -> Result<(), LoopError> {
     let osnap: SnapShot = buf.snaps()[n as usize];
     if osnap.is_sync() {
@@ -1052,6 +1083,24 @@ fn subst_snap(
         return Ok(());
     }
     let omap = buf.snap_entries(n).to_vec();
+    // An absent fixed slot may be dead here, not merely unchanged since the
+    // pre-roll. Do not resurrect its backedge value on this side exit.
+    let row = fixed.and_then(|sets| {
+        let pc = crate::ir::snap::root_pc(osnap.pc, &omap);
+        sets.row_containing(pc).map(|row| (sets, row))
+    });
+    let keep = |entry: SnapEntry| -> Result<bool, LoopError> {
+        let slot = entry.slot();
+        if let Some((sets, row)) = row && slot < sets.framesize() {
+            if !sets.needs_input(row, slot) { return Ok(false); }
+            if !kept.is_empty() && kept[slot as usize / 64] & (1 << (slot % 64)) == 0 {
+                // A genuinely needed input has no mapped SSA source. Neither the
+                // pre-roll's stale binding nor the physical slot is proof here.
+                return Err(LoopError::UnprovenLocal);
+            }
+        }
+        Ok(true)
+    };
     let mut nmap = Vec::with_capacity(omap.len() + loopmap.len());
     let mut ln = 0;
     let mut in_loop_frame = true;
@@ -1071,7 +1120,7 @@ fn subst_snap(
                 while let Some(&loop_entry) = loopmap.get(ln)
                     && loop_entry.slot() < limit
                 {
-                    nmap.push(loop_entry);
+                    if keep(loop_entry)? { nmap.push(loop_entry); }
                     ln += 1;
                 }
                 ln = loopmap.len();
@@ -1092,7 +1141,7 @@ fn subst_snap(
             while let Some(&loop_entry) = loopmap.get(ln)
                 && loop_entry.slot() < entry.slot()
             {
-                nmap.push(loop_entry);
+                if keep(loop_entry)? { nmap.push(loop_entry); }
                 ln += 1;
             }
             if loopmap.get(ln).is_some_and(|e| e.slot() == entry.slot()) {
@@ -1102,7 +1151,13 @@ fn subst_snap(
         nmap.push(entry.with_value(IrRef(state.sub(entry.value().0))));
         index += 1;
     }
-    nmap.extend_from_slice(&loopmap[ln..]);
+    if row.is_some() {
+        for &entry in &loopmap[ln..] {
+            if keep(entry)? { nmap.push(entry); }
+        }
+    } else {
+        nmap.extend_from_slice(&loopmap[ln..]);
+    }
     let highest = value_entries(&nmap)
         .map(|e| e.slot() + 1)
         .max()

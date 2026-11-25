@@ -1062,6 +1062,9 @@ fn verbose_importtime_frozen_modules_and_help_texts() {
             Ok(Command::Print(text)) => {
                 assert!(text.starts_with(start), "{option}");
                 assert!(text.contains(cpu_count_help), "{option}");
+                if option == "--help-all" {
+                    assert!(text.contains("--js-keep-dead-locals"));
+                }
             }
             other => panic!("expected help text for {option}, got {other:?}"),
         }

@@ -645,6 +645,9 @@ pub struct Code {
     /// from allocation.
     jit_policy: Cell<u8>,
     narrow_positions: Cell<bool>,
+    /// Set for bodies built or replaced through Python's code API. Their public
+    /// `co_flags` round-trip verbatim, but do not grant compiler-only GC guarantees.
+    user_created: Cell<bool>,
     /// The name of each attribute site (immutable descriptors the cache arrays are built from).
     attr_names: Table<NameIdx>,
     /// The name of each global site.
@@ -736,6 +739,9 @@ struct Analyses {
     tops: OnceCell<Option<Vec<u16>>>,
     /// The collector sets ([`Code::collector_temporaries_at`]), for the collector.
     collector: OnceCell<Option<LiveSets>>,
+    /// Fixed-slot collector/snapshot mask for eligible JS functions. Don't reserve a full
+    /// LiveSets in the analysis block of every Python code object.
+    js_locals: OnceCell<Option<Box<LiveSets>>>,
     /// The live-register sets ([`Code::live_sets`]), for the JIT's recorder.
     live: OnceCell<Option<LiveSets>>,
     /// The twin [`new_twin`] made of this code (ADR 0181), or `None`; traced with the code.
@@ -758,6 +764,7 @@ impl Default for Analyses {
         Self {
             tops: OnceCell::new(),
             collector: OnceCell::new(),
+            js_locals: OnceCell::new(),
             live: OnceCell::new(),
             twin: ValueCell::new(Value::NONE),
             name_source: ValueCell::new(Value::NONE),
@@ -1750,6 +1757,29 @@ impl Code {
         Some(self.live_top(offset))
     }
 
+    /// Temporary and (when requested) fixed-local collector masks for one physical frame.
+    /// Both tables use the same canonical instruction order, so one PC lookup serves both.
+    pub(crate) fn collector_masks_at(
+        &self,
+        pc: *const Ins,
+        at_instruction: bool,
+        js_locals: bool,
+    ) -> Option<(&[u64], Option<&[u64]>)> {
+        let offset = self.offset_of(pc)?;
+        let temps = self.collector_sets()?;
+        let row = if at_instruction {
+            temps.index_of(offset)
+        } else {
+            temps.row_containing(offset)
+        }?;
+        let locals = if js_locals {
+            self.js_local_sets().map(|sets| sets.temporaries(row))
+        } else {
+            None
+        };
+        Some((temps.temporaries(row), locals))
+    }
+
     /// The collector set's temporaries of the instruction starting at code pointer `pc` (bit
     /// `b` of word `w`: register `nlocals + 64 * w + b`; codegen.md §1.3.1, "Collector sets"),
     /// or `None` when `pc` is not an instruction start of this code's execution copy or the
@@ -1802,6 +1832,24 @@ impl Code {
             .collector
             .get_or_init(|| compiler::collector_sets(&CodeLive(self)))
             .as_ref()
+    }
+
+    /// Only compiler-issued metadata can establish that bytecode makes no dynamic local reads.
+    pub(crate) fn has_js_local_liveness(&self) -> bool {
+        !self.user_created.get() && self.has_flags(CodeFlags::JS | CodeFlags::JS_LIVE_LOCALS)
+    }
+
+    /// Collector-safe mask of fixed slots at each instruction of an eligible JS function.
+    /// `None` means keep all fixed slots. Consumers honor the VM's keep-dead-locals option
+    /// before asking for the mask; the cached analysis itself does not depend on that option.
+    pub fn js_local_sets(&self) -> Option<&LiveSets> {
+        if !self.has_js_local_liveness() {
+            return None;
+        }
+        self.analyses()
+            .js_locals
+            .get_or_init(|| compiler::js_local_sets(&CodeLive(self), self.cells()).map(Box::new))
+            .as_deref()
     }
 
     /// The per-instruction live-register sets (`compiler::live_sets`), computed on first use
@@ -3881,6 +3929,7 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
     ] {
         target.set(source.get());
     }
+    copy.user_created.set(true);
     copy.param_base.set(code.param_base.get());
     copy.locals_slot.set(code.locals_slot.get());
     copy.first_line

@@ -397,14 +397,14 @@ fn a_watched_guard_must_be_loop_invariant() {
     // `n > i` is tested in every iteration: the loop is refused and the buffer left alone.
     let mut buf = load(&text);
     assert_eq!(
-        optimize_watching(&mut buf, &mut Opt::new(), &[invariant, varying]),
+        optimize_watching(&mut buf, &mut Opt::new(), &[invariant, varying], None),
         Err(LoopError::Speculation)
     );
     assert_eq!(dump(&buf), dump(&plain));
     // `n > 1` stays in the pre-roll.
     let mut buf = load(&text);
     assert_eq!(
-        optimize_watching(&mut buf, &mut Opt::new(), &[invariant]),
+        optimize_watching(&mut buf, &mut Opt::new(), &[invariant], None),
         Ok(())
     );
     let out = dump(&buf);

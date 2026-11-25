@@ -246,9 +246,14 @@ impl ExecContext {
     /// # Safety
     /// The context is suspended on a registered block and a collection is reporting roots;
     /// its saved frames are linked through complete headers and its copy is readable.
-    pub(crate) unsafe fn report(&mut self, roots: &mut Roots<'_>, margin: usize) {
+    pub(crate) unsafe fn report(
+        &mut self,
+        roots: &mut Roots<'_>,
+        margin: usize,
+        js_liveness: bool,
+    ) {
         // SAFETY: caller contract: the saved fields describe a frozen value stack.
-        unsafe { frame::report_stack(&raw mut self.th, roots, margin) };
+        unsafe { frame::report_stack(&raw mut self.th, roots, margin, js_liveness) };
         roots.values(&[self.exc_bottom.value(), self.context]);
         self.trace.report(roots);
         let copy = self.scanned_copy();

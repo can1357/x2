@@ -278,7 +278,11 @@ pub fn published_pc(buf: &IrBuf, r: IrRef) -> u32 {
     let Some(n) = buf.snapshot_at(r) else {
         return buf.start_pc;
     };
-    let entries = buf.snap_entries(n);
+    root_pc(buf.snaps()[n as usize].pc, buf.snap_entries(n))
+}
+
+/// Root-frame word offset represented by an existing snapshot or a copied map.
+pub(crate) fn root_pc(pc: u32, entries: &[SnapEntry]) -> u32 {
     match entries.iter().position(|entry| entry.is_frame()) {
         Some(marker) => {
             let data = FrameData(entries.get(marker + 1).map_or(0, |word| word.0));
@@ -288,7 +292,7 @@ pub fn published_pc(buf: &IrBuf, r: IrRef) -> u32 {
                 data.resume().saturating_sub(1)
             }
         }
-        None => buf.snaps()[n as usize].pc,
+        None => pc,
     }
 }
 

@@ -121,11 +121,11 @@ sets, it derives both from the same backward fixed point.
 
 Guarantees, for every instruction (violating one is a lost object):
 
-1. `nlocals <= top(pc) <= framesize`. Every fixed slot (named locals, cells, hidden slots,
-   the reserved `.generator`/`.locals` slots) counts as always live: `locals()`, frame
-   objects and generator images read `[0, nlocals)` at any time, and a local keeps its
-   object alive until it is rebound or deleted (CPython semantics). Precision comes only
-   from the temporaries above `nlocals`.
+1. `nlocals <= top(pc) <= framesize`. The *top* always covers every fixed slot (named
+   locals, cells, hidden slots and reserved `.generator`/`.locals` slots). Python
+   introspection can read them at any time; a Python local keeps its object alive until
+   rebound, deleted or its frame released. Precision below `nlocals` for eligible JS
+   code is a separate per-PC mask, described under “Collector sets”.
 2. Every register the instruction reads or writes is below `top(pc)`: operands by their
    roles in the opcode table, whole windows (a call's callee `B-2`, receiver/`NoSelf`,
    arguments, `CALL_EX` packs, and the four header slots `B-4 .. B` the vm fills at the
@@ -171,21 +171,39 @@ this (Part 3, P5).
 executing the instruction at its pc; computed lazily per code object on first need). Within the
 top, the collector reports only the registers that can matter while that instruction runs:
 
-    collector(pc) = [0, nlocals)  ∪  live-in(pc)  ∪  reads(pc)  ∪  writes(pc)  ∪  header(pc)
-                    minus a call's own result register A, unless the call also reads A
+    collector(pc) = fixed(pc) ∪ temporary_set(pc)
+    temporary_set(pc) = live-in(pc) ∪ reads(pc) ∪ writes(pc) ∪ header(pc), slots ≥ nlocals
+                        minus a call's own result register A, unless the call also reads A
 
-and overwrites every other temporary below the top with `None`. **A call's result register is
-not scanned while the call runs:** the vm writes A only after the callee returns (or, for a
+The collector overwrites every other temporary below the top with `None`. **A call's temporary
+result register is not scanned while the call runs:** the vm writes A only after the callee returns (or, for a
 class call with a Python `__init__`, when the `CONT_INIT` frame returns), so its old value
 (typically a returned callee's local left in a reused window) is dead. Everything else stays a
 root, for these reasons:
 
-- **fixed slots `[0, nlocals)`**: always (frame introspection, cells, `.locals`).
-  The JS frontend emits `CLEAR` when an uncaptured block-local lexical binding ends,
-  including on jumps and exception edges into a surrounding cleanup or catch. Re-entering
-  the block starts a fresh binding; the previous iteration’s value is not a root while
-  its replacement is constructed. In-scope locals remain available to Python frame
-  introspection even after their last JS use. Captured cells and Python locals are unchanged;
+- **fixed slots `[0, nlocals)`**: always in Python. By default eligible ordinary JS
+  functions use a second, lazily cached backward-dataflow mask over the fixed prefix.
+  A collection can clear a binding to `UNBOUND` if no continuation of the instruction
+  (including a handler or a `finally` block) can read its current value. Captured cell
+  slots are never cleared by last use. Slots required by the currently executing
+  instruction and its exceptional successors are retained, even where a normally
+  returning call would replace them. An unknown PC or unavailable analysis retains
+  the whole prefix. The same policy applies to interpreter, baseline and trace frames.
+  A safepoint inside an instruction retains its outputs because a helper may already
+  have written one. A side exit replaying that instruction needs its **inputs**, not
+  the old occupants of write-only destinations. Sparse differences from the same
+  dataflow result distinguish the two, including old destination values a handler can
+  read on failure. Trace snapshots omit dead fixed slots; ordinary execution does not clear them at
+  death points. An `f_locals` proxy filters physical JS slots through this same mask
+  so a trace exit cannot expose a previous occupant of an omitted slot. Thus Python's
+  `sys._getframe().f_locals` may omit an in-scope JS binding after its last use, even
+  before a collection. **`--js-keep-dead-locals`** disables last-use pruning for the
+  interpreter and both JIT tiers: Python sees every initialized, still-in-scope binding.
+  Direct eval, `debugger`, `arguments`-observing functions, async functions, generators
+  and code implementing a module/class namespace do not use last-use pruning (`with`
+  statements are not supported by the JS frontend). In either mode the JS frontend still
+  emits `CLEAR` for uncaptured lexical bindings leaving scope (including jumps,
+  exception edges and entry to a fresh loop iteration);
 - **live-in(pc)**: every value some path from here reads before writing, the exception edges
   (handler reads, minus `exc_dst`, which the unwinder writes) and delegation exits included:
   this covers `with`/`for` iterator slots, handler value slots and loop-carried values;
@@ -245,9 +263,10 @@ verifier rejects.
   register the instruction only writes is not in its row. `registers(i)` lists the set
   ascending, `contains(i, r)` tests one register, `temporaries(i)` is the raw bitset (bit
   `b` of word `w` is `r(nlocals + 64w + b)`), `top(i)` is one past the highest member.
-- Fixed slots are always members on purpose: frame introspection (`f_locals`, tracebacks,
-  `locals()`), cells (`U` operands address slots implicitly) and the namespace slot read them
-  without register operands, so a snapshot or deopt exit must materialise them.
+- Fixed slots are always members of this general-purpose set: frame introspection
+  (`f_locals`, tracebacks, `locals()`), cells (`U` operands address slots implicitly)
+  and the namespace slot can read them without register operands. The separate JS fixed-slot
+  mask above refines which values collection and deoptimization must preserve.
 - `loop_headers()` is `(header pc, row)` per `CodeUnit::loops` entry: the set live around
   the back edge, which is what a trace recorded from that header must keep in its exit
   snapshots.

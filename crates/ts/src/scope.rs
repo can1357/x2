@@ -259,6 +259,9 @@ pub struct FuncScope {
     pub is_async: bool,
     /// `function*`.
     pub is_generator: bool,
+    /// This body can inspect locals dynamically (eval/debugger), including code from
+    /// a constructor's instance initializers when it runs those at `super()` in an arrow.
+    pub keep_all_locals: bool,
     /// The `this` binding, in slot `base()`, when the function has one.
     pub this_binding: Option<BindingId>,
     /// The original arguments, materialized only when the implicit binding is referenced.
@@ -819,6 +822,7 @@ impl<'p> Analyzer<'p> {
             parent,
             is_async,
             is_generator,
+            keep_all_locals: false,
             this_binding: None,
             arguments: None,
             new_target: None,
@@ -2015,7 +2019,11 @@ impl<'p> Analyzer<'p> {
                 .filter(|(param, _)| param.prop_assign.is_some())
                 .map(|(_, &binding)| binding),
         );
+        // The field initializers were analyzed in the constructor but can execute in
+        // the arrow's frame. Propagate any dynamic-access exclusion to that frame.
+        let keep_all_locals = scope.keep_all_locals;
         for &arrow in &ctor.arrows {
+            self.t.funcs[arrow].keep_all_locals |= keep_all_locals;
             for &binding in &reached {
                 self.uses.push((arrow, binding));
             }
@@ -2107,9 +2115,9 @@ impl<'p> Analyzer<'p> {
                 self.note_ns_members(func, param, span.start);
                 self.leave_func(saved);
             }
+            Stmt::Debugger(_) => self.t.funcs[self.func].keep_all_locals = true,
             Stmt::Import(_)
             | Stmt::Empty(_)
-            | Stmt::Debugger(_)
             | Stmt::Break(..)
             | Stmt::Continue(..) => {}
             Stmt::Export(decl, _) => self.export(decl),

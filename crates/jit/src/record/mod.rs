@@ -49,6 +49,7 @@ pub(crate) mod iter;
 mod iter_first;
 mod join;
 mod js;
+mod js_locals;
 mod map_sum;
 mod set_probe;
 mod slice_use;
@@ -624,6 +625,15 @@ struct InlineFrame {
 }
 
 impl InlineFrame {
+    /// The word at which the collector sees this frame's caller suspended.
+    fn suspend_pc(&self) -> u32 {
+        if self.generator.is_some() {
+            self.ret_pc
+        } else {
+            self.ret_pc.saturating_sub(1)
+        }
+    }
+
     /// The `FrameData` flags of the frame's marker: 0 for a `PY` frame, otherwise a continuation
     /// id with [`FRAME_CONT`].
     const fn data_flags(&self) -> u16 {
@@ -684,6 +694,14 @@ pub struct Recorder {
     code: Gc<Code>,
     /// Live sets of `code`.
     live: LiveSets,
+    /// Whether a collection can clear eligible JS fixed slots in this VM.
+    prune_js_locals: bool,
+    /// Eligible fixed slots of the physical root, zero when that code has no mask.
+    js_fixed_root: usize,
+    /// Most recent collecting publication that could clear each fixed root slot, and
+    /// most recent CALLG (which may overwrite any slot). Used only on eligible roots.
+    js_cleared_at: Vec<IrRef>,
+    js_step: IrRef,
     /// The loop frame's BASE.
     frame_base: *mut Value,
     /// The current frame's BASE (the loop frame's, or an inlined callee's).
@@ -1018,6 +1036,14 @@ impl Recorder {
             opt,
             code,
             live,
+            prune_js_locals: !vm.config().js_keep_dead_locals,
+            js_fixed_root: if !vm.config().js_keep_dead_locals && code.js_local_sets().is_some() {
+                code.nlocals()
+            } else {
+                0
+            },
+            js_cleared_at: Vec::new(),
+            js_step: IrRef::NONE_OPERAND,
             frame_base: start.base,
             cur_base: start.base,
             depth: vm.rt.thread().depth,
@@ -1326,6 +1352,8 @@ impl Recorder {
                 Some(inner) => inner.caller_live.index_of(live_pc).map(|row| (true, row)),
                 None => self.live.index_of(live_pc).map(|row| (false, row)),
             };
+            let suspended = self.frames.get(level + 1).map_or(live_pc, InlineFrame::suspend_pc);
+            let fixed = js_local_row(self.prune_js_locals, &code, suspended);
             for relative in 0..code.framesize() {
                 let reg = u32::try_from(relative).map_err(|_| Abort("slot out of range"))?;
                 let is_live = match live {
@@ -1338,7 +1366,9 @@ impl Recorder {
                     .slots
                     .get(index)
                     .is_some_and(|&r| r != IrRef::NONE_OPERAND);
-                if !is_live || known {
+                if !is_live || known || (relative < code.nlocals()
+                    && fixed.is_some_and(|(sets, row)| !sets.needs_input(row, reg)))
+                {
                     continue;
                 }
                 let literal = slot_literal(index)?;
@@ -1600,6 +1630,11 @@ impl Recorder {
     /// `trace too long` when the buffer is full; `guard always fails` when FOLD proves the
     /// guard can never hold.
     pub fn emit(&mut self, op: IrOp, t: IrType, op1: u16, op2: u16) -> RecResult<IrRef> {
+        let op2 = if op == IrOp::SLOAD && usize::from(op1) < self.js_fixed_root {
+            op2 | crate::ir::ops::SLOAD_GC_LOCAL
+        } else {
+            op2
+        };
         if !self.parent_children.is_empty() {
             if !header::preserves(op) {
                 self.parent_children.clear();
@@ -1671,8 +1706,14 @@ impl Recorder {
             // stores only into sets or an iterator's state).
             self.deps_stale = true;
         }
+        let before = self.ir.nins();
         match full(self.opt.emit(&mut self.ir, op, t, op1, op2))? {
-            Folded::Ref(r) => Ok(r),
+            Folded::Ref(r) => {
+                if r >= before && self.js_fixed_root != 0 && op.is_call_point() {
+                    self.note_js_publication(r);
+                }
+                Ok(r)
+            }
             Folded::Drop => Ok(IrRef::NONE_OPERAND),
             Folded::Fail(_) => Err(Abort("guard always fails")),
         }
@@ -1834,6 +1875,14 @@ impl Recorder {
         self.ir.chain(IrOp::NEWCELL).0 != 0 && self.slots.iter().any(|&slot| {
             !slot.is_const() && self.ir.op(slot) == IrOp::NEWCELL
         })
+    }
+
+    /// A helper which inspects guest frames needs their actual slots, not just a
+    /// published PC. CALLG (or a stitch) materializes them before handing off.
+    pub(crate) fn has_virtual_js_locals(&self) -> bool {
+        self.prune_js_locals
+            && (self.code.js_local_sets().is_some()
+                || self.frames.iter().any(|frame| frame.caller_code.js_local_sets().is_some()))
     }
 
     /// How many slots of the slot map hold `r`.
@@ -3082,9 +3131,16 @@ impl Recorder {
     /// reads has a ref: a load there is refused, except in a frame a side trace was seeded
     /// with, whose slots the parent's exit wrote.
     fn load_literal(&self, index: usize) -> RecResult<u16> {
-        // (A frame seeded from a parent exit has its slots in memory.)
-        if self.frames.last().is_some_and(|frame| !frame.seeded) {
-            return Err(Abort("unbound slot in an inlined frame"));
+        if let Some(frame) = self.frames.last() {
+            // At side entry, seed_frames loaded every live input before anything can
+            // collect. A JS fixed slot we subsequently forgot was dead; do not try to
+            // reconstruct its old value from unreported memory behind a virtual frame.
+            if !frame.seeded || (!self.ir.snaps().is_empty() && self.prune_js_locals
+                && index - self.baseslot < self.code.nlocals()
+                && self.code.js_local_sets().is_some())
+            {
+                return Err(Abort("unbound slot in an inlined frame"));
+            }
         }
         slot_literal(index)
     }
@@ -3136,14 +3192,64 @@ impl Recorder {
         (ins.op() == IrOp::SLOAD && usize::from(ins.op1) == slot).then_some(r)
     }
 
-    /// A same-slot load can be left in memory, unless guest code redefined a temporary
-    /// with it. The collector preserves fixed locals, but clears a dead temporary (e.g.
-    /// the old result register while a native call is running).
-    fn unmodified(&self, slot: usize, r: IrRef) -> bool {
+    /// A dead binding has no SSA restore source. Do not write a sentinel to the frame:
+    /// until the next collection it may still contain a perfectly valid old value.
+    fn forget_dead_js_locals(&mut self, pc: u32) {
+        let code = self.code;
+        let Some((sets, row)) = js_local_row(self.prune_js_locals, &code, pc) else { return };
+        let base = self.baseslot;
+        if let Some(slots) = self.slots.get_mut(base..) {
+            for (slot, value) in slots.iter_mut().take(code.nlocals()).enumerate() {
+                if !sets.needs_input(row, slot as u32) {
+                    *value = IrRef::NONE_OPERAND;
+                }
+            }
+        }
+    }
+
+    /// The collector can invalidate only the slots not kept at the actual publication
+    /// (possibly an earlier replay PC, or the physical root's inlined call). Rollbacks
+    /// may leave a conservative extra restore; a newer load has fresh provenance.
+    fn note_js_publication(&mut self, r: IrRef) {
+        let ins = self.ir.ins(r);
+        if ins.op() == IrOp::CALLG {
+            self.js_step = self.js_step.max(r);
+            return;
+        }
+        if !crate::helpers::collecting_publication(ins) { return; }
+        let code = self.start.code;
+        let Some(sets) = code.js_local_sets() else { return };
+        let pc = crate::ir::snap::published_pc(&self.ir, r);
+        let row = sets.row_containing(pc).filter(|_| (pc as usize) < code.canon().len());
+        if self.js_cleared_at.is_empty() {
+            self.js_cleared_at.resize(code.nlocals(), IrRef::NONE_OPERAND);
+        }
+        for (slot, last) in self.js_cleared_at.iter_mut().enumerate() {
+            if row.is_none_or(|row| !sets.contains(row, slot as u32)) {
+                *last = (*last).max(r);
+            }
+        }
+    }
+
+    /// An own SLOAD need not be written back if no step redefined it and no intervening
+    /// GC could clear it. The finished IR (including optimized loops and their backedges)
+    /// is also checked before installation.
+    fn unmodified(&self, slot: usize, r: IrRef, clearable_fixed: bool) -> bool {
         let Some(load) = self.own_load(slot, r) else { return false };
+        if clearable_fixed {
+            return load > self.js_step
+                && self.js_cleared_at.get(slot).is_none_or(|&last| load > last);
+        }
         slot.checked_sub(self.start.code.nlocals())
             .and_then(|temp| self.reassigned_loads.get(temp))
             .is_none_or(|&last| load > last)
+    }
+
+    /// The source of a restored slot. An exact primitive is known from its type guard
+    /// and has no dynamic machine value (unlike a general `bool`).
+    fn snapshot_value(&self, r: IrRef) -> IrRef {
+        let t = self.ir.ty(r);
+        if t.is_prim() { IrBuf::kpri(t) } else { r }
     }
 
     /// Takes a snapshot of the slot map at word offset `pc` of the current frame with
@@ -3335,6 +3441,12 @@ impl Recorder {
                 }
             }
             let row = live.index_of(at);
+            // A suspended caller is at the call, not its normal successor: its handler
+            // may read a binding the normal continuation overwrites. Generator markers
+            // already carry their consumer's instruction start.
+            let level_code = callee.map_or(self.code, |inner| inner.caller_code);
+            let suspended = callee.map_or(pc, InlineFrame::suspend_pc);
+            let fixed = js_local_row(self.prune_js_locals, &level_code, suspended);
             // A generator body's image is listed up to its top, the call window of a function
             // frame inlined above it included (ADR 0117: the exit raises the image top, and
             // the collector traces every image slot below it; the pushes copy the image over
@@ -3345,16 +3457,24 @@ impl Recorder {
                 end
             };
             for slot in base..stop.min(self.slots.len()) {
+                let relative = (slot - base) as u32;
+                let js_fixed = fixed.is_some() && slot - base < level_code.nlocals();
+                if js_fixed && fixed.is_some_and(|(sets, row)| !sets.needs_input(row, relative)) {
+                    continue;
+                }
                 let r = self.slots[slot];
                 // (Only the loop frame's slots stay in memory: an inlined frame's, a seeded
                 // one's included, are listed whenever the map has them.)
                 if r == IrRef::NONE_OPERAND
-                    || (level == 0 && self.unmodified(slot, r))
-                    || (!image && ret_dst == Some(slot - base))
+                    || (level == 0 && self.unmodified(slot, r, js_fixed))
+                    || (!image && !js_fixed && ret_dst == Some(slot - base))
                 {
                     continue;
                 }
-                let relative = (slot - base) as u32;
+                // Keep the same-slot SLOAD for the `unmodified` proof above, but never
+                // ask an exit to recover its exact true/false/None from a register.
+                // Such a load emits only a tag guard, not a native result.
+                let r = self.snapshot_value(r);
                 if image {
                     // An image's entries cover every mapped slot below its top, live or not:
                     // the exit raises `image_top`, and the collector traces each slot below
@@ -3372,7 +3492,7 @@ impl Recorder {
             }
             for slot in end..end + saved {
                 let r = self.slots.get(slot).copied().unwrap_or(IrRef::NONE);
-                entries.push(SnapEntry::new(slot as u32, r, 0));
+                entries.push(SnapEntry::new(slot as u32, self.snapshot_value(r), 0));
                 highest = slot as u32 + 1;
             }
         }
@@ -3508,6 +3628,7 @@ impl Recorder {
         let start = st.pc.wrapping_sub(1);
         // SAFETY: the current frame runs `self.code`; `start` is its instruction's first word.
         let offset = unsafe { self.code.pc_of(start) };
+        self.forget_dead_js_locals(offset);
         // Back at a loop root's header after a call that may have changed what the trace
         // depends on: the next iteration's uses before its first call are not guarded.
         if self.deps_stale
@@ -5512,7 +5633,12 @@ impl Recorder {
             if !frame.function.is_const() {
                 values.push(frame.function);
             }
+            let fixed = js_local_row(self.prune_js_locals, &code, pc);
             for slot in base..base + code.nlocals() {
+                if fixed.is_some_and(|(sets, row)| !sets.needs_input(row, (slot - base) as u32)) {
+                    values.push(full(self.ir.kval(Value::UNBOUND.to_bits()))?);
+                    continue;
+                }
                 let r = self.slots.get(slot).copied().unwrap_or(IrRef::NONE_OPERAND);
                 if r == IrRef::NONE_OPERAND {
                     return Err(Abort("missing traceback local"));
@@ -5862,8 +5988,13 @@ impl Recorder {
         let slot = u32::try_from(caller.ret_dst).map_err(|_| Abort("slot out of range"))?;
         let top = (caller.code.live_top(caller.resume) as u32).max(slot + 1);
         let top = u16::try_from(top).map_err(|_| Abort("slot out of range"))?;
+        // This tail materializes in the existing physical caller, not in the trace's
+        // root. Do not install the returned object in a dead fixed binding there.
+        let dead = caller.ret_dst < caller.code.nlocals()
+            && js_local_row(self.prune_js_locals, &caller.code, caller.resume)
+                .is_some_and(|(sets, row)| !sets.needs_input(row, slot));
         let entries = [SnapEntry::new(slot, result, 0)];
-        full(self.ir.snapshot(caller.resume, top, 0, 0, &entries))?;
+        full(self.ir.snapshot(caller.resume, top, 0, 0, if dead { &[] } else { &entries }))?;
         self.needsnap = false;
         self.link = caller.link;
         self.finish_arithmetic();
@@ -6152,7 +6283,9 @@ impl Recorder {
             .copied()
             .filter(|&r| r < nins && self.ir.op(r) == IrOp::NE && self.ir.ins(r).t.is_guard())
             .collect();
-        match loop_::optimize_watching(&mut self.ir, &mut self.opt, &watch) {
+        let code = self.start.code;
+        let fixed = if self.prune_js_locals { code.js_local_sets() } else { None };
+        match loop_::optimize_watching(&mut self.ir, &mut self.opt, &watch, fixed) {
             Ok(()) => {
                 self.link = Link::Loop;
             }
@@ -6522,6 +6655,20 @@ fn consumer_flags(code: Gc<Code>, pc: u32, js_next: bool) -> u16 {
     }
 }
 
+/// Fixed-slot row at a running instruction or a suspended caller's call word. Its
+/// input bits govern restoration; its collector bits govern the physical slot's
+/// survival during execution. An unknown PC retains the conservative policy.
+fn js_local_row(prune: bool, code: &Code, pc: u32) -> Option<(&LiveSets, usize)> {
+    if !prune {
+        return None;
+    }
+    let sets = code.js_local_sets()?;
+    if pc as usize >= code.canon().len() {
+        return None;
+    }
+    Some((sets, sets.row_containing(pc)?))
+}
+
 /// The live sets of `code` (a code the recording enters), from the code's own cache.
 ///
 /// # Errors
@@ -6756,6 +6903,7 @@ impl TraceRecorder {
         let Recorder {
             ir,
             start,
+            prune_js_locals,
             roots,
             entry_slots,
             exit_slots,
@@ -6774,6 +6922,15 @@ impl TraceRecorder {
             return Err(Abort(invalid_ir(&error)));
         }
         let plain = plain.ok_or(Abort("loop not closed"))?;
+        if prune_js_locals && let Some(sets) = start.code.js_local_sets() {
+            let returning = matches!(link, Link::DownRec { .. } | Link::DownExit { .. });
+            let words = start.code.canon().len();
+            js_locals::check(&ir, sets, words, returning)?;
+            // The backend may install the plain iteration if it cannot allocate PHIs.
+            if link == Link::Loop {
+                js_locals::check(&plain, sets, words, false)?;
+            }
+        }
         let roots = roots.borrow().clone();
         let trace = Finished {
             ir,

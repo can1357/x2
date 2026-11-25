@@ -281,6 +281,7 @@ pub fn analyze_eval<'p>(
     analyzer.frames.last_mut().expect("the outer frame").class = home;
 
     let body = analyzer.new_func(FuncKind::Arrow, false, false);
+    analyzer.t.funcs[body].keep_all_locals = true;
     let saved = analyzer.enter_func(body, ExportTarget::None);
     analyzer.function_body(body, &[], FnBody::Stmts(&program.body));
     analyzer.leave_func(saved);
@@ -362,6 +363,7 @@ impl Analyzer<'_> {
         }
         self.t.needs_commonjs_wrapper = true;
         self.mark_lazy_ancestors(self.func, super::MODULE, LAZY_USES_DIRECT_EVAL);
+        self.t.funcs[self.func].keep_all_locals = true;
         let mut names: Vec<_> = self.names.values().map(|&at| self.shadows[at].binding).collect();
         names.sort_unstable_by_key(|&binding| &self.t.bindings[binding].name);
         // As `super` resolves: the innermost class, unless an object literal method

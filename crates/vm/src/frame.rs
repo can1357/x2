@@ -51,7 +51,7 @@
 //! the frame above), and overwrites every other slot up to the next frame's header (above the
 //! innermost frame: up to the high-water mark) with `None`. The invariant this keeps: **every
 //! slot of the value stack holds a value written since the last collection, a value that
-//! collection reported, or `None`** — so a register that becomes live without being written
+//! collection reported, or a non-heap sentinel** — so a register that becomes live without being written
 //! (a call window's spare header words, an instruction's not-yet-written destination, the
 //! locals `ENTER` has not cleared yet) can always be scanned, and a dead register keeps
 //! nothing alive. When the innermost frame's published PC is not inside its own code (from
@@ -149,7 +149,12 @@ pub fn note_top(th: &mut Thread, top: *mut Value) {
 /// (docs/design/threads.md §6.2): its published `base` is its innermost frame, every frame
 /// below it is linked through complete headers, and nothing else accesses the value stack
 /// during the call.
-pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>, margin: usize) {
+pub unsafe fn report_stack(
+    th: *mut Thread,
+    roots: &mut Roots<'_>,
+    margin: usize,
+    js_liveness: bool,
+) {
     // SAFETY: caller contract; only the frame-pointer and stack-bound fields are read.
     let (mut base, mut pc, high_water, stack_end) =
         unsafe { ((*th).base, (*th).pc, (*th).high_water, (*th).stack_end) };
@@ -186,7 +191,17 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>, margin: usize
             )
         });
         let code = function.code();
-        let known = code.collector_live_top_at(pc);
+        // SAFETY: every frame has its four header words.
+        let ret = FrameRet::from_value(unsafe { header(base, RET_SLOT) });
+        let prune_locals = js_liveness && code.has_js_local_liveness();
+        // A newly pushed ENTRY frame's arguments are live while Rust binds them.
+        // Its published PC is still its pusher's, which can belong to the *same*
+        // Code on native reentry. Equality is ambiguous; keep the whole frame.
+        let known = if prune_locals && ret.kind() == FrameKind::Entry && ret.pc() == pc {
+            None
+        } else {
+            code.collector_live_top_at(pc)
+        };
         let live = known.unwrap_or_else(|| {
             // SAFETY: the header words exist.
             let info = FrameInfo::from_value(unsafe { header(base, INFO_SLOT) });
@@ -226,11 +241,9 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>, margin: usize
         // suspended in a call (`ret - 1`) uses the set of the instruction containing that
         // word (the call's own reads, writes and header; its window above the callee's
         // header belongs to the callee frame and is cut at `limit`).
-        let temporaries = match (known, at_instruction) {
-            (None, _) => None,
-            (Some(_), true) => code.collector_temporaries_at(pc),
-            (Some(_), false) => code.collector_temporaries_within(pc),
-        };
+        let (temporaries, js_locals) = known
+            .and_then(|_| code.collector_masks_at(pc, at_instruction, prune_locals))
+            .map_or((None, None), |(temps, locals)| (Some(temps), locals));
         // A `NO_SELF` method callee's frame starts at `B+1`, its header at `B-3`, so the
         // caller's `R[B-4]` lies below the cut at that header yet in the call's collector set,
         // and holds what an earlier call left there. Only for a plain Python callee: a
@@ -251,11 +264,21 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>, margin: usize
             unsafe { clear_slots(stale, stale.wrapping_add(1).min(live_end)) };
         }
         let fixed = base.wrapping_add(code.nlocals());
-        // SAFETY: `[base, scan_end)` and `[resume, live_end)` are slots of this frame, inside
+        // The caller's return PC may point into an X word. An unknown PC or an
+        // instruction-start mismatch must retain named locals, not assume them dead.
+        let from = if let Some(bits) = js_locals {
+            let end = scan_end.min(fixed);
+            // SAFETY: fixed slots below the next frame's header belong to this frame.
+            unsafe { report_js_locals(roots, base, end, bits) };
+            end
+        } else {
+            base
+        };
+        // SAFETY: `[from, scan_end)` and `[resume, live_end)` are slots of this frame, inside
         // the value stack, and by the invariant above they hold values or `None`; `[scan_end,
         // resume)` holds no live value, nor does a temporary outside `temporaries`.
         unsafe {
-            report_slots(roots, base, scan_end, fixed, temporaries);
+            report_slots(roots, from, scan_end, fixed, temporaries);
             clear_slots(scan_end, resume);
             report_slots(roots, resume, live_end, fixed, temporaries);
         }
@@ -273,9 +296,7 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>, margin: usize
             describe_root(word, base, function, pc, at_instruction, depth, live)
         });
         depth += 1;
-        // SAFETY: `base` is a frame with complete header words.
-        let kind = FrameRet::from_value(unsafe { header(base, RET_SLOT) }).kind();
-        py_callee = (saved == 0 && kind == FrameKind::Py).then_some(base);
+        py_callee = (saved == 0 && ret.kind() == FrameKind::Py).then_some(base);
         // The caller owns its slots up to this frame's header (and saved words).
         limit = base.wrapping_sub(FRAME_HEADER_SLOTS + saved);
         // SAFETY: as above.
@@ -369,6 +390,40 @@ const unsafe fn saved_slots(base: *mut Value) -> usize {
             crate::generator::JOB_SAVED_SLOTS
         }
         _ => 0,
+    }
+}
+
+
+/// Clear a dead named binding to UNBOUND (not `None`), so `f_locals` omits it.
+/// Live ranges are reported in bulk and include cell slots used implicitly.
+unsafe fn report_js_locals(roots: &mut Roots<'_>, base: *mut Value, end: *mut Value, bits: &[u64]) {
+    // SAFETY: caller supplies this frame's exclusive, contiguous fixed prefix.
+    let slots = unsafe { slice::from_raw_parts_mut(base, end.offset_from_unsigned(base)) };
+    for (word, chunk) in bits.iter().copied().zip(slots.chunks_mut(64)) {
+        let mut rest = chunk;
+        let mut mask = word;
+        loop {
+            let n = (mask.trailing_ones() as usize).min(rest.len());
+            if n != 0 {
+                let (live, tail) = rest.split_at_mut(n);
+                roots.values(live);
+                rest = tail;
+            }
+            if rest.is_empty() {
+                break;
+            }
+            mask >>= n;
+            let n = (mask.trailing_zeros() as usize).min(rest.len());
+            let (dead, tail) = rest.split_at_mut(n);
+            // Omitted roots must not leave dangling pointers in potentially observable
+            // frame slots after sweeping. This store is at GC, never at bytecode death.
+            dead.fill(Value::UNBOUND);
+            rest = tail;
+            if rest.is_empty() {
+                break;
+            }
+            mask >>= n;
+        }
     }
 }
 

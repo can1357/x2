@@ -142,42 +142,61 @@ pub fn verify_gc_slots(buf: &IrBuf, kept: &dyn Fn(u32, u32) -> bool) -> Result<(
     if !cfg!(debug_assertions) {
         return Ok(());
     }
-    let refs: Vec<IrRef> = buf.inst_refs().collect();
-    let loop_ref = refs.iter().copied().find(|r| buf.op(*r) == IrOp::LOOP);
-    let steps: Vec<IrRef> = refs
-        .iter()
-        .copied()
-        .filter(|r| buf.op(*r) == IrOp::CALLG)
+    let mut slots: Vec<(u16, Option<(IrRef, u32)>)> = buf.inst_refs()
+        .filter(|&r| buf.op(r) == IrOp::SLOAD)
+        .map(|r| (buf.ins(r).op1, None))
         .collect();
-    let stepped = |from: IrRef, to: IrRef| steps.iter().any(|&c| from < c && c < to);
-    let points: Vec<(IrRef, u32)> = refs
-        .iter()
-        .copied()
-        .filter(|r| buf.op(*r).may_collect() && buf.op(*r) != IrOp::CALLG)
-        .map(|r| (r, crate::ir::snap::published_pc(buf, r)))
-        .collect();
-    for &r in refs.iter().filter(|r| buf.op(**r) == IrOp::SLOAD) {
-        let slot = u32::from(buf.ins(r).op1);
-        let cleared = points.iter().find(|&&(at, pc)| {
-            let reaches = if at < r {
-                !stepped(at, r)
-            } else {
-                // Through the back edge: `at` in the body after `r`, which is in the body too.
-                loop_ref.is_some_and(|l| r > l && !stepped(at, buf.nins()) && !stepped(l, r))
-            };
-            reaches && !kept(pc, slot)
-        });
-        if let Some(&(at, pc)) = cleared {
-            return Err(VerifyError {
-                location: Location::Ins(r),
-                message: format!(
-                    "SLOAD of slot {slot}, which the collection point {:04} (pc {pc}) does not keep",
-                    at.ins_number()
-                ),
-            });
+    if slots.is_empty() {
+        return Ok(());
+    }
+    slots.sort_unstable_by_key(|&(slot, _)| slot);
+    slots.dedup_by_key(|slot| slot.0);
+    walk_gc_paths(buf, |r| {
+        let ins = buf.ins(r);
+        if ins.op() == IrOp::SLOAD {
+            let index = slots.partition_point(|&(slot, _)| slot < ins.op1);
+            if let Some((at, pc)) = slots[index].1 {
+                return Err(VerifyError {
+                    location: Location::Ins(r),
+                    message: format!(
+                        "SLOAD of slot {}, which the collection point {:04} (pc {pc}) does not keep",
+                        ins.op1, at.ins_number()
+                    ),
+                });
+            }
+        } else if ins.op() == IrOp::CALLG {
+            for (_, hazard) in &mut slots { *hazard = None; }
+        } else if ins.op().may_collect() {
+            let pc = crate::ir::snap::published_pc(buf, r);
+            for (slot, hazard) in &mut slots {
+                if hazard.is_none() && !kept(pc, u32::from(*slot)) {
+                    *hazard = Some((r, pc));
+                }
+            }
+        }
+        Ok(())
+    }).map(|_| ())
+}
+
+/// Visit every native path on which a load can observe a frame word cleared by GC:
+/// pre-roll -> body, then body -> body. After the next synchronizing CALLG the first
+/// pass already checked the rest of the iteration. Returns whether the trace loops.
+pub(crate) fn walk_gc_paths<E>(
+    buf: &IrBuf,
+    mut visit: impl FnMut(IrRef) -> Result<(), E>,
+) -> Result<bool, E> {
+    let mut body = None;
+    for r in buf.inst_refs() {
+        visit(r)?;
+        if buf.op(r) == IrOp::LOOP { body = Some(r); }
+    }
+    if let Some(body) = body {
+        for r in (body.0..buf.nins().0).map(IrRef) {
+            visit(r)?;
+            if buf.op(r) == IrOp::CALLG { break; }
         }
     }
-    Ok(())
+    Ok(body.is_some())
 }
 
 

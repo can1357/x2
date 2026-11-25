@@ -114,7 +114,26 @@ function abrupt() {
     catch (e) { check(e instanceof TypeError, 'BigInt comparator result'); }
 }
 
+// Both merge directions get hot; a side exit must restore the actual boolean
+// direction, not the register used only to guard its singleton tag.
+function stableSideExits() {
+    let seed = 1;
+    for (let pass = 0; pass < 3; pass++) {
+        const rows = [];
+        for (let id = 0; id < 256; id++) {
+            seed = (seed * 1664525 + 1013904223) >>> 0;
+            rows.push({rank: (seed >>> 20) % 29, id});
+        }
+        rows.sort((a, b) => a.rank - b.rank);
+        for (let i = 1; i < rows.length; i++) {
+            const a = rows[i - 1], b = rows[i];
+            check(a.rank < b.rank || (a.rank === b.rank && a.id < b.id), 'stable merge after side exit');
+        }
+    }
+}
+
 if (process.argv[2] !== 'trace') {
+    stableSideExits();
     runsAndMutations();
     sparse(false); sparse(true);
     abrupt();

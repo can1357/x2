@@ -1945,6 +1945,101 @@ fn instance_initializer_preserves_identity_edges_and_throw_state() {
 }
 
 #[test]
+fn js_snapshots_require_inputs_but_not_unchanged_or_write_only_slots() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/snapshot_flag.js");
+    let mut fixture = Fixture::new();
+    let vm = fixture.interpreter.main_context_mut();
+    let module = vm::import::load_ts_module(vm, &path, "snapshot_flag")
+        .unwrap_or_else(|_| panic!("load snapshot_flag: {}", pending(vm)));
+    let module = Gc::<vm::module::Module>::downcast(module).expect("module");
+    fixture.globals = vm::module::namespace(module).value(&vm.rt);
+    fixture.recorder().take_finished();
+    assert_eq!(fixture.call("sum", 100), int(100));
+    let mut checked = false;
+    for trace in fixture.recorder().take_finished() {
+        let ir = &trace.plain;
+        for r in ir.inst_refs() {
+            let ins = ir.ins(r);
+            if ins.op() != jit::ir::IrOp::SLOAD || !ins.t.is_prim()
+                || ins.op2 & jit::ir::ops::SLOAD_GC_LOCAL == 0
+            {
+                continue;
+            }
+            let code = trace.start.code;
+            let sets = code.js_local_sets().expect("eligible JS frame");
+            for (n, snap) in ir.snaps().iter().enumerate().filter(|(_, snap)| snap.ins > r) {
+                let entries = ir.snap_entries(n as u32);
+                if entries.iter().any(|e| e.is_frame()) || snap.is_sync() { continue; }
+                let slot = u32::from(ins.op1);
+                if sets.index_of(snap.pc).is_some_and(|row| sets.needs_input(row, slot)) {
+                    checked = true;
+                    assert!(!entries.iter().any(|e| !e.is_store() && e.slot() == slot),
+                        "snapshot at pc {} reinstalls an unchanged boolean", snap.pc);
+                }
+                assert!(!entries.iter().any(|e| !e.is_store() && e.value() == r),
+                    "a guard-only SLOAD has no register for an exit to restore");
+            }
+        }
+    }
+    assert!(checked, "expected a snapshot with a live guarded fixed boolean");
+
+    assert_eq!(fixture.call("firstCharCount", 100), int(50));
+    let mut saw_output = false;
+    for trace in fixture.recorder().take_finished() {
+        let code = trace.start.code;
+        let Some(sets) = code.js_local_sets() else { continue };
+        for (n, snap) in trace.plain.snaps().iter().enumerate() {
+            let entries = trace.plain.snap_entries(n as u32);
+            if snap.is_sync() || entries.iter().any(|e| e.is_frame()) { continue; }
+            let Some(ins) = code.canon().get(snap.pc as usize) else { continue };
+            if ins.op() != Some(abi::Op::JS_GET_ELEM) { continue; }
+            let row = sets.index_of(snap.pc).expect("instruction start");
+            let dest = ins.a() as u32;
+            if sets.contains(row, dest) && !sets.needs_input(row, dest) {
+                saw_output = true;
+                assert!(!entries.iter().any(|e| !e.is_store() && e.slot() == dest));
+            }
+        }
+    }
+    assert!(saw_output, "indexed read must trace after the collecting slice");
+}
+
+#[test]
+fn js_loop_snapshot_completion_never_reinstalls_a_dead_local() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/literal_shapes.js");
+    let mut fixture = Fixture::new();
+    let vm = fixture.interpreter.main_context_mut();
+    let module = vm::import::load_ts_module(vm, &path, "literal_shapes")
+        .unwrap_or_else(|_| panic!("load literal_shapes: {}", pending(vm)));
+    let module = Gc::<vm::module::Module>::downcast(module).expect("module");
+    fixture.globals = vm::module::namespace(module).value(&vm.rt);
+    fixture.recorder().take_finished();
+    assert_eq!(fixture.call("literalShapes", 100), int(10500));
+    let mut saw_dead = false;
+    for trace in fixture.recorder().take_finished() {
+        if trace.start.kind != vm::jit_api::AnchorKind::Loop || trace.start.parent.is_some() {
+            continue;
+        }
+        let code = trace.start.code;
+        let Some(sets) = code.js_local_sets() else { continue };
+        for ir in [&trace.plain, &trace.ir] {
+            for (n, snap) in ir.snaps().iter().enumerate() {
+                let entries = ir.snap_entries(n as u32);
+                if snap.is_sync() || entries.iter().any(|e| e.is_frame()) { continue; }
+                let row = sets.index_of(snap.pc).expect("root snapshot at an instruction");
+                for slot in 0..code.nlocals() as u32 {
+                    if sets.needs_input(row, slot) { continue; }
+                    saw_dead = true;
+                    assert!(!entries.iter().any(|e| !e.is_store() && e.slot() == slot),
+                        "snapshot {n} at pc {} writes dead local {slot}", snap.pc);
+                }
+            }
+        }
+    }
+    assert!(saw_dead, "expected a snapshot with a dead JS binding");
+}
+
+#[test]
 fn js_literal_shape_guards_follow_the_receiver_not_the_recorded_dict() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/literal_shapes.js");
     for backend in [false, true] {

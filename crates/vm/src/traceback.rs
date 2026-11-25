@@ -610,8 +610,20 @@ pub unsafe fn release_frame_object(vm: &mut VmThread, base: *mut Value, pc: Opti
         }
         if code.locals_slot().is_none() {
             // SAFETY: caller contract: the frame's fixed slots are intact.
-            let slots = unsafe { core::slice::from_raw_parts(base, code.nlocals()) };
-            let copy = list::from_slice(&mut vm.rt, slots)?;
+            let copy = if let Some(mask) = pc.and_then(|pc| js_exit_mask(vm, &code, pc)) {
+                let result = list::with_capacity(&mut vm.rt, code.nlocals())?;
+                for i in 0..code.nlocals() {
+                    // SAFETY: frame is intact. The fresh list has reserved space and
+                    // nothing can collect or promote it until its last element is set.
+                    let value = unsafe { copy_slot(base, i, Some(mask)) };
+                    let appended = unsafe { list::append_unwatched(result, value) };
+                    debug_assert!(appended);
+                }
+                result.value(&vm.rt)
+            } else {
+                let slots = unsafe { core::slice::from_raw_parts(base, code.nlocals()) };
+                list::from_slice(&mut vm.rt, slots)?
+            };
             set_field(&vm.rt, frame, F_LOCALS, copy);
         }
         // SAFETY: caller contract: the frame is live, so is its caller.
@@ -627,6 +639,29 @@ pub unsafe fn release_frame_object(vm: &mut VmThread, base: *mut Value, pc: Opti
     }
     if let Some(exception) = pending {
         let _ = vm.rt.raise_value(exception);
+    }
+}
+
+/// Use the real exit instruction, not the earlier traceback position a cleanup
+/// RERAISE may restore. Filter the copy rather than clearing the physical frame.
+fn js_exit_mask<'a>(
+    vm: &VmThread, code: &'a Code, pc: *const Ins,
+) -> Option<(&'a compiler::LiveSets, usize)> {
+    if vm.config().js_keep_dead_locals {
+        return None;
+    }
+    let sets = code.js_local_sets()?;
+    Some((sets, sets.row_containing(code.offset_of(pc)?)?))
+}
+
+/// # Safety
+/// `index` is within the frame's owned fixed prefix.
+unsafe fn copy_slot(base: *const Value, index: usize, mask: Option<(&compiler::LiveSets, usize)>) -> Value {
+    if mask.is_some_and(|(sets, row)| !sets.needs_input(row, index as u32)) {
+        Value::UNBOUND
+    } else {
+        // SAFETY: caller contract.
+        unsafe { base.add(index).read() }
     }
 }
 
@@ -1160,6 +1195,7 @@ pub unsafe fn keep_entry_locals(
     } else if code.nlocals() == 0 {
         fields.set(&vm.rt, TB_LOCALS, Value::NONE);
     } else {
+        let mask = js_exit_mask(vm, &code, vm.rt.th.pc);
         let count = code.nlocals();
         let list = match copies.list {
             Some(list) if copies.used + count <= list::len(list) => list,
@@ -1189,7 +1225,7 @@ pub unsafe fn keep_entry_locals(
             // SAFETY: `used + count <= len(list)` (checked or allocated above); caller
             // contract: the frame's fixed slots are intact.
             unsafe {
-                let slot = base.add(index).read();
+                let slot = copy_slot(base, index, mask);
                 list::set_item_unchecked(&vm.rt, list, copies.used + index, slot);
             }
         }

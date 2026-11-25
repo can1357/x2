@@ -16,6 +16,14 @@ use super::{
     named_call,
 };
 
+/// Marshal supplies verified instructions, not the JS compiler's scope analysis.
+fn drop_js_scope_claim(unit: &mut compiler::CodeUnit) {
+    unit.flags = unit.flags.without_js_live_locals();
+    for child in &mut unit.children {
+        drop_js_scope_claim(child);
+    }
+}
+
 /// A pinned immutable input, a retained buffer export, or a binary file protocol.
 pub(super) enum Source {
     Bytes {
@@ -443,12 +451,13 @@ impl Reader {
                 match self.byte(rt)? {
                     CODE_UNIT => {
                         let count = self.length(rt, "code object")?;
-                        let unit = compiler::cache::decode(self.read(rt, count)?)
+                        let mut unit = compiler::cache::decode(self.read(rt, count)?)
                             .map_err(|_| bad_data(rt, "invalid x2 code object"))?;
+                        drop_js_scope_claim(&mut unit);
                         // SAFETY: native module functions run on the Rt prefix of their
                         // VmThread.
                         let vm = unsafe { VmThread::from_rt(rt) };
-                        vm::code::load(vm, &unit)?.value(&vm.rt)
+                        vm::code::load_owned(vm, unit)?.value(&vm.rt)
                     }
                     kind @ (CODE_STAND_IN | CODE_TWIN) => {
                         let reference = self.reserve_pending(rt, flag)?;

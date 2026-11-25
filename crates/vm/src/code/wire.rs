@@ -951,6 +951,7 @@ fn load(vm: &mut VmThread, body: Body, fields: &[Value; 18]) -> PyResult<Value> 
         let ty = rt.ty(BuiltinType::Code);
         let code = rt.alloc::<Code>(ty, core::mem::size_of::<Code>())?;
         roots.set(1, code.value(rt));
+        code.user_created.set(true);
         set_frame_shape(
             code,
             [

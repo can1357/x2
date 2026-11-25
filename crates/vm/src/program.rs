@@ -343,6 +343,7 @@ x2 options:
 --no-quicken, --deopt-stress, --deopt-seed=N : quickening control
 --gc-stress, --gc-verify, --gc-stats, --cache-stats, --step-reenter : diagnostics
 --gc-at=N : collect once before heap allocation N (1-based), instead of normal GC pacing
+--js-keep-dead-locals : keep JavaScript locals alive until their function returns
 --thread-stress[=SEED] : hand the GIL over at every safepoint while threads exist
 --hot-loop=N / --hot-func=N : loop back-edge / function-entry hot thresholds (default 1000)
 --no-hot : hot counters never trip
@@ -488,16 +489,17 @@ pub fn parse_command_line(
     parse_python_command_line(args, env)
 }
 
-/// Start the bundled test runner with the same profile switches for its isolated workers.
-fn bun_test_source(profiles: ProfileOptions) -> String {
+/// Start the bundled test runner with the same profiling and GC options for its workers.
+fn bun_test_source(flags: BunFlags) -> String {
     let mut source = String::from(
         "import { main } from \"internal:bun/test/cli\";\nawait main(process.argv.slice(1), [",
     );
     for (flag, enabled) in [
-        ("--cpu-prof", profiles.cpu),
-        ("--cpu-prof-md", profiles.cpu_md),
-        ("--heap-prof", profiles.heap),
-        ("--heap-prof-md", profiles.heap_md),
+        ("--cpu-prof", flags.profiles.cpu),
+        ("--cpu-prof-md", flags.profiles.cpu_md),
+        ("--heap-prof", flags.profiles.heap),
+        ("--heap-prof-md", flags.profiles.heap_md),
+        ("--js-keep-dead-locals", flags.js_keep_dead_locals),
     ] {
         if enabled {
             let _ = write!(source, "\"{flag}\",");
@@ -601,7 +603,7 @@ fn parse_bun_command_line(
             // An `internal:` name keeps the runner's own frames out of reported stacks.
             as_module(
                 "internal:bun/test/main".to_owned(),
-                bun_test_source(flags.profiles),
+                bun_test_source(flags),
                 &tokens[index + 1..],
                 flags,
             )
@@ -617,6 +619,7 @@ fn parse_bun_command_line(
 #[derive(Clone, Copy, Default)]
 struct BunFlags {
     no_addons: bool,
+    js_keep_dead_locals: bool,
     experimental_stream_iter: bool,
     profiles: ProfileOptions,
 }
@@ -627,6 +630,7 @@ impl BunFlags {
         match arg {
             "--no-ffi-cc" => {}
             "--no-addons" => self.no_addons = true,
+            "--js-keep-dead-locals" => self.js_keep_dead_locals = true,
             "--experimental-stream-iter" => self.experimental_stream_iter = true,
             // Node's flags that gate tests of internals and experiments: accepted, without
             // effect (x2 has no `internal/*` modules and warns as Node does by default).
@@ -638,6 +642,7 @@ impl BunFlags {
 
     fn apply(self, invocation: &mut Invocation) {
         invocation.no_addons = self.no_addons;
+        invocation.config.js_keep_dead_locals = self.js_keep_dead_locals;
         invocation.experimental_stream_iter = self.experimental_stream_iter;
         invocation.profiles = self.profiles;
     }
@@ -1193,6 +1198,7 @@ fn x2_option(
         }
         "gc-stress" => config.gc_stress = true,
         "gc-verify" => config.gc_verify = true,
+        "js-keep-dead-locals" => config.js_keep_dead_locals = true,
         "gc-stats" => config.gc_stats = true,
         "no-quicken" => config.quicken = Quicken::Off,
         "deopt-stress" => config.quicken = Quicken::DeoptStress,

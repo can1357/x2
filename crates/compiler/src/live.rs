@@ -2,7 +2,8 @@
 //!
 //! The collector scans a frame only below the live top of its current instruction, so a
 //! temporary that no later instruction reads stops keeping its object alive. Fixed slots
-//! (`0 .. nlocals`) are always live; liveness is computed for the temporaries above them by
+//! (`0 .. nlocals`) are implicit roots unless [`js_local_sets`] supplies a finer mask.
+//! Both fixed and temporary masks are computed by
 //! a backward may-analysis over the encoded code, its exception table and the implicit
 //! edges of delegation loops. The verifier checks the table with a forward analysis over the
 //! same [`Graph`].
@@ -13,7 +14,7 @@
 
 use abi::{Access, Ins, Op, Role, Span};
 
-use crate::code::{CodeUnit, Constant, ExceptionEntry, FunctionSpec};
+use crate::code::{CellDesc, CodeUnit, Constant, ExceptionEntry, FunctionSpec, MAX_FRAMESIZE};
 use crate::decode::{Instruction, decode, projected_call, projected_resume};
 use crate::opflags::{ASSERT_NO_MESSAGE, RAISE_CAUSE, RAISE_EXC, YIELD_DELEGATED};
 
@@ -381,9 +382,13 @@ impl TempSets {
     /// register at or above the limit does nothing.
     pub fn below<C: LiveCode + ?Sized>(code: &C, rows: usize, limit: u32) -> Self {
         let top = limit.min(code.framesize());
-        let words = top.saturating_sub(code.nlocals()).div_ceil(64) as usize;
+        Self::over(rows, code.nlocals(), top)
+    }
+
+    fn over(rows: usize, base: u32, limit: u32) -> Self {
+        let words = limit.saturating_sub(base).div_ceil(64) as usize;
         Self {
-            base: code.nlocals(),
+            base,
             words,
             bits: vec![0; rows * words],
         }
@@ -562,10 +567,16 @@ fn solve<C: LiveCode + ?Sized>(code: &C) -> Option<(Vec<Instruction>, Graph, Tem
     let instructions = decode(code.words()).ok()?;
     let graph = Graph::new(code, &instructions)?;
     let mut live = TempSets::new(code, instructions.len());
+    solve_graph(&graph, &mut live);
+    Some((instructions, graph, live))
+}
+
+/// Reads, kills and successors apply independently to each word of the chosen register range.
+fn solve_graph(graph: &Graph, live: &mut TempSets) {
     let mut changed = true;
     while changed {
         changed = false;
-        for index in (0..instructions.len()).rev() {
+        for index in (0..graph.effects.len()).rev() {
             let reads = &graph.effects[index].reads;
             let edges = graph.edges(index);
             // Word `w` of a row depends only on word `w` of its successors' rows, so updating
@@ -584,7 +595,6 @@ fn solve<C: LiveCode + ?Sized>(code: &C) -> Option<(Vec<Instruction>, Graph, Tem
             }
         }
     }
-    Some((instructions, graph, live))
 }
 
 /// Per-instruction live-register sets of one code object (PLAN Phase 9), from [`live_sets`].
@@ -595,7 +605,8 @@ fn solve<C: LiveCode + ?Sized>(code: &C) -> Option<(Vec<Instruction>, Graph, Tem
 /// delegation loop) reads before writing it. Fixed slots are always members: frame
 /// introspection (`f_locals`, tracebacks, `locals()`), cells and the namespace slot read them
 /// implicitly, so a snapshot must keep them. Temporaries are stored as one bit each from
-/// `nlocals`, `words` `u64`s per row.
+/// `nlocals`, `words` `u64`s per row. [`js_local_sets`] instead uses the same representation
+/// for just the fixed slots: no implicit prefix (`nlocals() == 0`), one bit per local.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveSets {
     nlocals: u32,
@@ -604,6 +615,9 @@ pub struct LiveSets {
     pcs: Vec<u32>,
     bits: Vec<u64>,
     loops: Vec<(u32, usize)>,
+    // Word indices whose JS collector row additionally covers a write-only
+    // destination. Only a safepoint inside the instruction needs those bits.
+    output_only: Box<[(usize, u64)]>,
 }
 
 impl LiveSets {
@@ -651,6 +665,26 @@ impl LiveSets {
         &self.bits[index * self.words..][..self.words]
     }
 
+    /// JS snapshot input word, excluding output slots a partially completed
+    /// instruction makes collectible but a replay at its start does not read.
+    /// Other kinds of sets have no such refinement.
+    pub fn input_word(&self, index: usize, word: usize) -> u64 {
+        let at = index * self.words + word;
+        let outputs = self.output_only.binary_search_by_key(&at, |&(w, _)| w)
+            .map_or(0, |i| self.output_only[i].1);
+        self.bits[at] & !outputs
+    }
+
+    /// Like `contains`, but a JS side exit need not reconstruct an old binding
+    /// solely because the resumed instruction is about to overwrite its slot.
+    pub fn needs_input(&self, index: usize, reg: u32) -> bool {
+        if reg < self.nlocals {
+            return true;
+        }
+        let bit = (reg - self.nlocals) as usize;
+        reg < self.framesize && self.input_word(index, bit / 64) & (1 << (bit % 64)) != 0
+    }
+
     /// Whether register `reg` is live on entry to instruction `index`.
     pub fn contains(&self, index: usize, reg: u32) -> bool {
         if reg < self.nlocals {
@@ -692,19 +726,28 @@ impl LiveSets {
 /// rejects such code; emitted code always has sets).
 pub fn live_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
     let (instructions, _, live) = solve(code)?;
+    finish_sets(&instructions, code.loops(), code.framesize(), live)
+}
+
+fn finish_sets(
+    instructions: &[Instruction],
+    loops: &[u32],
+    limit: u32,
+    live: TempSets,
+) -> Option<LiveSets> {
     let pcs: Vec<u32> = instructions.iter().map(|ins| ins.pc).collect();
-    let loops = code
-        .loops()
+    let loops = loops
         .iter()
         .map(|&pc| Some((pc, pcs.binary_search(&pc).ok()?)))
         .collect::<Option<Vec<_>>>()?;
     Some(LiveSets {
-        nlocals: code.nlocals(),
-        framesize: code.framesize(),
+        nlocals: live.base,
+        framesize: limit,
         words: live.words,
         pcs,
         bits: live.bits,
         loops,
+        output_only: Box::default(),
     })
 }
 
@@ -744,57 +787,126 @@ fn collector_rows<C: LiveCode + ?Sized>(
     mut live: TempSets,
 ) -> Option<LiveSets> {
     for (index, ins) in instructions.iter().enumerate() {
-        let effects = &graph.effects[index];
         let base = live.base;
         let row = live.row_mut(index);
-        // Reads already belong to the live-in row (`solve`). Convert that row into
-        // the collector set in place; no later row depends on it after the solve.
-        let result = effects.header.map(|_| ins.value(0));
+        let effects = &graph.effects[index];
+        collector_writes(ins, effects, base, row);
+        // A temporary result is private staging, not a named assignment target: the
+        // handler writes a temporary call result before reading it. Keep the historical
+        // temporary contract, also when A is the caller-owned B-4 of a NO_SELF call.
+        if let Some((start, end)) = effects.header {
+            let result = ins.value(0);
+            if !(start + 2..end).contains(&result)
+                && !effects.reads.iter().any(|(lo, hi)| (lo..hi).contains(&result))
+            {
+                TempSets::fill_range(base, row, result, result + 1, false);
+            }
+        }
+    }
+    finish_sets(instructions, code.loops(), code.framesize(), live)
+}
+
+/// Add registers a helper may populate before it finishes. Never remove a live-in bit:
+/// when a call throws, the unwinder writes `exc_dst`, not the call's result.
+fn collector_writes(ins: &Instruction, effects: &Effects, base: u32, row: &mut [u64]) {
+    if let Some((start, end)) = effects.header {
+        // The sole ordinary write, A, happens on return. The header survives unless A
+        // occupies B-4 or B-3, which are only populated by a pushed callee.
+        let result = ins.value(0);
+        if (start..start + 2).contains(&result) {
+            TempSets::fill_range(base, row, start, result, true);
+            TempSets::fill_range(base, row, result + 1, end, true);
+        } else {
+            TempSets::fill_range(base, row, start, end, true);
+        }
+    } else {
         for (start, end) in effects.writes.iter() {
             TempSets::fill_range(base, row, start, end, true);
         }
-        if let Some((start, end)) = effects.header {
-            TempSets::fill_range(base, row, start, end, true);
-        }
-        // A result in `B-4 .. B-2` is dead across the call for every consumer of these sets:
-        // - `vm::frame::report_stack`: with a Python callee whose frame starts at `B` the
-        //   words belong to the callee's header (reported by the callee's scan; the caller's
-        //   scan stops below them), before a push or with a native callee `call_header_gap`
-        //   clears them, and for a `NO_SELF` method call the callee's frame starts at `B+1`,
-        //   so `B-4` is the caller's and holds only the value `A` had before the call;
-        // - JIT and baseline exits restore a frame at a call PC to re-run the call, which
-        //   writes `A`; an exit after the call uses the next instruction's set;
-        // - generator images use the sets of `YIELD`s and resume points, never of calls;
-        // - the unwinder and handlers: a call that raises leaves `A` unwritten, and the frame
-        //   continues at a handler whose code writes a call result before reading it, the
-        //   same fact this rule already uses for an `A` outside the header;
-        // - `f_locals` and every named slot: fixed slots, always members, never `A` here.
-        if let Some(result) = result
-            && !effects
-                .reads
-                .iter()
-                .any(|(start, end)| (start..end).contains(&result))
-            && !effects
-                .header
-                .is_some_and(|(start, end)| (start + 2..end).contains(&result))
+    }
+}
+
+/// Collector and snapshot mask over *only* `0 .. nlocals` of an eligible ordinary JS
+/// function. The caller checks the frontend eligibility flag. This is the same backward
+/// analysis as [`collector_sets`], over disjoint bits: no temporary rows are duplicated.
+/// Owned cells are implicit reads at arbitrary PCs, including on closure and callback
+/// paths that have no register operand; closure-tuple entries are not frame slots.
+///
+/// `None` asks the caller to retain all fixed slots. In particular, bound both the decoded
+/// graph and the cached mask for unusually large functions rather than allocating either
+/// in proportion to an unchecked product of bytecode size and local count.
+pub fn js_local_sets<C: LiveCode + ?Sized>(code: &C, cells: &[CellDesc]) -> Option<LiveSets> {
+    const MAX_CODE_WORDS: usize = 64 * 1024;
+    const MAX_MASK_WORDS: usize = (8 * 1024 * 1024) / size_of::<u64>();
+    let limit = code.nlocals();
+    if limit == 0
+        || limit > code.framesize()
+        || code.framesize() > MAX_FRAMESIZE
+        || code.words().len() > MAX_CODE_WORDS
+    {
+        return None;
+    }
+    let instructions = decode(code.words()).ok()?;
+    let words = limit.div_ceil(64) as usize;
+    let mask_words = instructions.len().checked_mul(words)?;
+    if mask_words > MAX_MASK_WORDS || code.loops().len() > instructions.len() {
+        return None;
+    }
+    let max_extras = (MAX_MASK_WORDS - mask_words) * size_of::<u64>() / size_of::<(usize, u64)>();
+    for ins in &instructions {
+        // These operations depend on a namespace or resumable frame, outside this analysis.
+        // A method-lookup window reserves its middle word but doesn't actually write it;
+        // the JS emitter places these windows above locals.
+        if matches!(
+            ins.op,
+            Op::LOAD_NAME | Op::STORE_NAME | Op::DELETE_NAME | Op::IMPORT_STAR
+                | Op::LOAD_LOCALS | Op::YIELD | Op::RESUME
+        ) || (matches!(ins.op, Op::LOAD_METHOD | Op::JS_LOAD_METHOD | Op::LOAD_SUPER_METHOD)
+            && ins.value(0) + 1 < limit)
         {
-            TempSets::fill_range(base, row, result, result + 1, false);
+            return None;
         }
     }
-    let pcs: Vec<u32> = instructions.iter().map(|ins| ins.pc).collect();
-    let loops = code
-        .loops()
-        .iter()
-        .map(|&pc| Some((pc, pcs.binary_search(&pc).ok()?)))
-        .collect::<Option<Vec<_>>>()?;
-    Some(LiveSets {
-        nlocals: code.nlocals(),
-        framesize: code.framesize(),
-        words: live.words,
-        pcs,
-        bits: live.bits,
-        loops,
-    })
+    let graph = Graph::new(code, &instructions)?;
+    let mut live = TempSets::over(instructions.len(), 0, limit);
+    let mut pinned = Vec::new();
+    for slot in cells.iter().filter_map(|cell| cell.source.local_slot()) {
+        if slot >= limit {
+            return None;
+        }
+        if pinned.is_empty() {
+            pinned = live.scratch();
+        }
+        live.insert(&mut pinned, slot, slot + 1);
+    }
+
+    solve_graph(&graph, &mut live);
+    let mut writes = live.scratch();
+    let mut output_only = Vec::new();
+    for (index, ins) in instructions.iter().enumerate() {
+        writes.fill(0);
+        collector_writes(ins, &graph.effects[index], 0, &mut writes);
+        // Rounding up to a full word may have included a few temporaries.
+        TempSets::fill_range(0, &mut writes, limit, u32::MAX, false);
+        let row = live.row_mut(index);
+        for (bits, cells) in row.iter_mut().zip(&pinned) {
+            *bits |= cells;
+        }
+        TempSets::fill_range(0, row, limit, u32::MAX, false);
+        for (word, (&written, bits)) in writes.iter().zip(row).enumerate() {
+            let extra = written & !*bits;
+            if extra != 0 {
+                if output_only.len() == max_extras {
+                    return None;
+                }
+                output_only.push((index * words + word, extra));
+                *bits |= extra;
+            }
+        }
+    }
+    let mut sets = finish_sets(&instructions, code.loops(), limit, live)?;
+    sets.output_only = output_only.into_boxed_slice();
+    Some(sets)
 }
 
 /// What wrote a temporary on every path to an instruction ([`origins`]).
@@ -914,8 +1026,11 @@ pub fn origins<C: LiveCode + ?Sized>(code: &C) -> Option<Origins> {
 mod tests {
     use abi::{Ins, Op};
 
-    use super::{Origin, collector_sets, collector_sets_and_tops, live_sets, live_tops, origins};
-    use crate::code::{CodeFlags, CodeUnit, ExceptionEntry, Location, PositionEntry, Sites};
+    use super::{Origin, collector_sets, collector_sets_and_tops, js_local_sets, live_sets, live_tops, origins};
+    use crate::code::{
+        CellDesc, CellSource, CodeFlags, CodeUnit, ExceptionEntry, Location, NameIdx, PositionEntry,
+        Sites,
+    };
 
     fn unit(nlocals: u32, framesize: u32, code: Vec<Ins>) -> CodeUnit {
         CodeUnit {
@@ -1194,6 +1309,100 @@ mod tests {
 
         code.loops.push(3); // X word, not an instruction start.
         assert_eq!(collector_sets_and_tops(&code), (None, Some(tops)));
+    }
+
+    #[test]
+    fn js_call_keeps_the_old_result_only_when_an_exception_path_needs_it() {
+        let mut code = unit(
+            3,
+            9,
+            vec![
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::abc(Op::CALL, 0, 7, 0),
+                Ins::x(0),
+                Ins::ad(Op::RETURN, 0, 0),
+                Ins::ad(Op::EXC_ENTER, 8, 2),
+                Ins::abc(Op::ADDVV, 8, 0, 1),
+                Ins::ad(Op::RETURN, 8, 0),
+            ],
+        );
+        code.exceptions.push(ExceptionEntry {
+            start: 1,
+            end: 3,
+            target: 4,
+            exc_dst: 2,
+        });
+        let sets = js_local_sets(&code, &[]).expect("local sets");
+        let call = sets.index_of(1).expect("call instruction");
+        assert_eq!(
+            sets.row_containing(2),
+            Some(call),
+            "suspended caller's X word"
+        );
+        // The call may fail before writing r0. Only the handler reads the old r0 and r1;
+        // the incoming exception overwrites r2 before the handler reads it.
+        assert_eq!(sets.registers(call).collect::<Vec<_>>(), [0, 1]);
+        assert!(sets.contains(sets.index_of(4).expect("exception handler"), 2));
+        assert!(sets.needs_input(call, 0), "old result is an exceptional input");
+
+        code.exceptions.clear();
+        let sets = js_local_sets(&code, &[]).expect("local sets");
+        assert_eq!(sets.top(call), 0, "success writes r0 only after the call");
+        assert!(sets.contains(sets.index_of(3).expect("normal return"), 0));
+    }
+
+    #[test]
+    fn js_owned_cells_stay_roots_and_closure_indices_are_not_slots() {
+        let mut code = unit(
+            65,
+            67,
+            vec![
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::ad(Op::DICT_MERGE, 65, 66),
+                Ins::abc(Op::UNPACK, 0, 65, 2),
+                Ins::ad(Op::RETURN_NONE, 0, 0),
+            ],
+        );
+        for source in [
+            CellSource::Slot(2),
+            CellSource::LazySlot(64),
+            CellSource::Closure(0),
+        ] {
+            code.cells.push(CellDesc {
+                name: NameIdx::new(0),
+                source,
+            });
+        }
+        let sets = js_local_sets(&code, &code.cells).expect("local sets");
+        let row = |index| sets.registers(index).collect::<Vec<_>>();
+        assert_eq!(row(0), [2, 62, 64], "DICT_MERGE's implicit callee (A-3)");
+        assert_eq!(row(1), [2, 62, 64]);
+        assert_eq!(
+            row(2),
+            [0, 1, 2, 64],
+            "a helper may have written part of UNPACK"
+        );
+        assert!(!sets.needs_input(2, 0), "UNPACK does not read the old destination");
+        assert!(sets.needs_input(2, 2), "captured cells remain observable inputs");
+        assert_eq!(sets.input_word(2, 1), 1, "preserve a cell in the second word");
+        assert_eq!(
+            row(3),
+            [2, 64],
+            "only frame-owned cell descriptors pin slots"
+        );
+        assert_eq!(sets.top(1), 65, "no padded bits from temporaries");
+    }
+
+    #[test]
+    fn js_local_sets_decline_unsupported_and_oversized_code() {
+        let mut code = unit(1, 1, vec![Ins::ad(Op::LOAD_LOCALS, 0, 0)]);
+        assert!(js_local_sets(&code, &[]).is_none());
+        code.code[0] = Ins::abc(Op::CALL, 0, 4, 0); // missing X word
+        assert!(js_local_sets(&code, &[]).is_none());
+        code.code = vec![Ins::ad(Op::NOP, 0, 0); 2048];
+        code.nlocals = 65_536;
+        code.framesize = code.nlocals;
+        assert!(js_local_sets(&code, &[]).is_none());
     }
 
     #[test]

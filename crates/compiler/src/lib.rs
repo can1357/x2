@@ -97,8 +97,8 @@ pub use disasm::{
 };
 pub use driver::{Options, compile, compile_source, compile_with_options, compile_with_warnings};
 pub use live::{
-    LiveCode, LiveSets, Origin, Origins, collector_sets, collector_sets_and_tops, live_sets,
-    live_tops, origins,
+    LiveCode, LiveSets, Origin, Origins, collector_sets, collector_sets_and_tops, js_local_sets,
+    live_sets, live_tops, origins,
 };
 pub use verify::{VerifyError, verify};
 pub use warnings::preprocess_warnings;

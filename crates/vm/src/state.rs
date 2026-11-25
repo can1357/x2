@@ -170,6 +170,8 @@ pub struct VmConfig {
     /// `--gc-verify`: verify the heap around every collection step (gc.md (e)); panics on
     /// the first error.
     pub gc_verify: bool,
+    /// `--js-keep-dead-locals`: retain even dead fixed locals in JavaScript frames.
+    pub js_keep_dead_locals: bool,
     /// `--no-quicken` / `--deopt-stress`.
     pub quicken: Quicken,
     /// `--deopt-seed=N`: the seed of `--deopt-stress`'s generator.
@@ -241,6 +243,7 @@ impl Default for VmConfig {
             gc_stress: false,
             gc_at: None,
             gc_verify: false,
+            js_keep_dead_locals: false,
             quicken: Quicken::default(),
             deopt_seed: DEFAULT_DEOPT_SEED,
             cache_stats: false,
@@ -3165,16 +3168,19 @@ unsafe fn report_threads(
 ) {
     // SAFETY: the caller guarantees a live registry that cannot change during collection.
     let mut state = unsafe { (*interpreter).threads.head() };
+    // The option is per-interpreter and immutable; parked threads and orphaned
+    // execution stacks must follow the same policy as the running thread.
+    let js_liveness = !unsafe { (*interpreter).config.js_keep_dead_locals };
     while !state.is_null() {
         // SAFETY: registered contexts and their published root lists remain live.
         unsafe {
             let vm = ThreadState::context(state);
             (*state).report_own(roots);
             Rt::report_local_roots(&raw const (*vm).rt, roots);
-            frame::report_stack(&raw mut (*vm).rt.th, roots, margin);
+            frame::report_stack(&raw mut (*vm).rt.th, roots, margin, js_liveness);
             (*vm).local.report(roots);
             roots.label(|_| format!("thread state {state:p}"));
-            (*state).report_contexts(roots, margin);
+            (*state).report_contexts(roots, margin, js_liveness);
             let low = (*state).park_low;
             if state != active && low != 0 {
                 roots.conservative(low..(*state).stack_base);
@@ -3188,7 +3194,7 @@ unsafe fn report_threads(
     while !orphan.is_null() {
         // SAFETY: as above.
         unsafe {
-            (*orphan).report(roots, margin);
+            (*orphan).report(roots, margin, js_liveness);
             orphan = (*orphan).next_suspended();
         }
     }

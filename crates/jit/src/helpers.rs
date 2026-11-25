@@ -1998,6 +1998,16 @@ pub fn ir_ok<T>(result: Result<T, IrError>) -> RecResult<T> {
     }
 }
 
+/// A native instruction that publishes the physical frame and may collect. CALLG
+/// synchronizes separately; non-publishing leaves may share an opcode with callbacks.
+pub(crate) fn collecting_publication(ins: crate::ir::IrIns) -> bool {
+    if ins.op().is_call() {
+        table()[usize::from(ins.op2)].effects.publishes()
+    } else {
+        ins.op().may_collect() && ins.op() != IrOp::CALLG
+    }
+}
+
 /// Emits a call of helper `id` with IR arguments `args` (every argument but the thread).
 ///
 /// In C order: the instruction's snapshot first when the helper publishes, the `CARG` chain,
@@ -2010,10 +2020,16 @@ pub fn call(rec: &mut Recorder, id: CallId, args: &[IrRef]) -> RecResult<IrRef> 
     debug_assert_eq!(args.len(), info.ir_args(), "{} argument count", info.name);
     // Unlike CALLG, a native helper publishes the pc/base but not the dirty slots.
     // A callback or a traceback could expose a frame whose cell still lives in SSA.
-    if (info.effects.contains(Effects::PYTHON) || matches!(id, RAISE_CAUGHT | RAISE_THROUGH))
-        && rec.has_recorded_cell()
-    {
+    let calls_python = info.effects.contains(Effects::PYTHON);
+    if (calls_python || matches!(id, RAISE_CAUGHT | RAISE_THROUGH)) && rec.has_recorded_cell() {
         return Err(Abort("frame-exposing helper with an unpublished cell"));
+    }
+    // RAISE_THROUGH passes the unwound frames' locals in its tuple. Both native
+    // raises only register a live view of the physical catching function frame;
+    // they neither read its named slots nor run guest traceback hooks. A later
+    // Python observer still needs materialization, as does handing off on return.
+    if calls_python && rec.has_virtual_js_locals() {
+        return Err(Abort("frame-exposing helper with virtual JS locals"));
     }
     if info.effects.publishes() {
         rec.snap()?;

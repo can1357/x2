@@ -984,6 +984,16 @@ impl<'a> Cx<'a> {
             _ => {}
         }
         flags |= CodeFlags::OPTIMIZED | CodeFlags::NEWLOCALS;
+        // Keep module/class bodies (above) and TS namespace environments conservative.
+        // Class *members* use explicit operands for `this`/`super`, like other functions.
+        // `with` is rejected; captures are kept by the cell slots or the closure tuple.
+        if scope.kind != FuncKind::Namespace
+            && !scope.is_resumable()
+            && !scope.keep_all_locals
+            && scope.arguments.is_none()
+        {
+            flags |= CodeFlags::JS_LIVE_LOCALS;
+        }
         if scope
             .parent
             .is_some_and(|parent| self.t.funcs[parent].kind != FuncKind::Module)

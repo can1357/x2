@@ -283,6 +283,19 @@ struct Target {
     frame: Value,
     function: Gc<Function>,
     view: View,
+    // Only for a physical JS frame: a side exit may legitimately omit the slot of
+    // a dead binding, leaving an older, unrelated value in that stack word.
+    js_row: Option<usize>,
+}
+
+fn js_row(vm: &VmThread, base: *mut Value, function: Gc<Function>) -> Option<usize> {
+    if vm.config().js_keep_dead_locals {
+        return None;
+    }
+    let code = function.code();
+    let sets = code.js_local_sets()?;
+    let (_, pc) = super::stack_frame(vm, base.addr(), function.value(&vm.rt))?;
+    sets.row_containing(code.offset_of(pc)?)
 }
 
 fn target(vm: &mut VmThread, proxy: Value) -> PyResult<Target> {
@@ -294,6 +307,7 @@ fn target(vm: &mut VmThread, proxy: Value) -> PyResult<Target> {
             frame,
             function: object.func(),
             view,
+            js_row: None,
         });
     }
     let function =
@@ -317,14 +331,30 @@ fn target(vm: &mut VmThread, proxy: Value) -> PyResult<Target> {
         frame,
         function,
         view,
+        js_row: match view {
+            View::Stack(base) => js_row(vm, base, function),
+            _ => None,
+        },
     })
 }
 
 /// The raw slot word `index` of the target, or `None` when the view has no slots.
 fn raw_slot(target: &Target, index: usize) -> Option<Value> {
     match target.view {
-        // SAFETY: a running frame's fixed slots are inside the value stack.
-        View::Stack(base) => Some(unsafe { base.add(index).read() }),
+        View::Stack(base) => {
+            if let Some(row) = target.js_row
+                && !target
+                    .function
+                    .code()
+                    .js_local_sets()
+                    .expect("cached JS local row")
+                    .needs_input(row, index as u32)
+            {
+                return None;
+            }
+            // SAFETY: a fixed slot of the physical frame, not omitted by its root mask.
+            Some(unsafe { base.add(index).read() })
+        }
         View::Image(object) => (index < object.nslots()).then(|| {
             // SAFETY: the image holds `nslots` slots and fixed slots come first.
             unsafe { object.slots().add(index).read() }
@@ -480,6 +510,7 @@ pub(super) unsafe fn live_snapshot(
         frame: Value::NONE,
         function,
         view: View::Stack(base),
+        js_row: js_row(vm, base, function),
     };
     let result = dict::new(&mut vm.rt)?;
     let output = Gc::<Dict>::exact(result).expect("new dict");

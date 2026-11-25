@@ -285,6 +285,13 @@ the published innermost one:
   suspended in (`ret - 1`, the call's X word, for `PY` and `SEND`-resumed `GEN` frames; the
   published PC its Rust pusher left for `ENTRY` and natively resumed `GEN` frames), capped at the
   next frame's header (a zero-copy callee owns its window);
+- eligible ordinary JS frames refine the fixed prefix using the compiler's per-PC local
+  collector set (codegen.md §1.3). Collection skips dead JS bindings and replaces stale
+  stack references with `UNBOUND`; no extra bytecode is emitted at their last use and
+  traces omit dead entries rather than emitting clearing stores on fast exits. A binding
+  may therefore be absent from `frame.f_locals` even while its lexical scope is active.
+  `--js-keep-dead-locals` restores scope lifetimes and exact
+  Python introspection for JS locals. Python frames and captured cells are unaffected;
 - a frame whose PC is the start of a call-family instruction (`CALL`, `CALL_KW`, `CALL_METHOD`,
   `CALL_EX` and their quickened forms; the innermost frame, or the caller of an `ENTRY`/natively
   resumed frame) does not report the window's two callee-written header words
@@ -296,7 +303,7 @@ the published innermost one:
   high-water mark drops to the innermost live end.
 
 Invariant: **every value-stack slot holds a value written since the last collection, a value
-that collection reported, or `None`**. Hence a register that becomes live without having been
+that collection reported, or a non-heap sentinel (`None`/`UNBOUND`)**. Hence a register that becomes live without having been
 written (spare call-window header words, a destination not yet written, locals `ENTER` has not
 cleared) is always safe to scan; a dead register keeps nothing alive. A too-small live top
 therefore shows up as a wrong value (`None`) under `--gc-stress`, not as a dangling pointer.
@@ -1039,6 +1046,8 @@ recorded in, ADR 0075; made on first access for an entry recorded without its fr
 `f_code f_globals f_builtins f_locals f_lineno` (settable through `trace::set_f_lineno`) `f_lasti f_back f_trace f_trace_lines f_trace_opcodes clear() __repr__` (`traceback::{frame_trace, frame_trace_lines, frame_trace_opcodes}` read the trace fields; stores call `trace::note_frame_trace`). A
 frame reached through a traceback keeps the locals it had when the exception left it (a frame that
 caught the exception: its locals when it returned), and its `f_back` is its caller's frame object.
+The copy from an eligible JS frame uses the same local mask as a collection at its last
+instruction; the frame object or traceback cannot resurrect last-use-dead bindings.
 
 `traceback::init` registers the ready traceback type with `vm.rt.set_traceback_type(traceback)`
 as well as the VM type registry's `TRACEBACK_TYPE` key. The objects runtime roots that type
@@ -1234,7 +1243,9 @@ Result<Command, CliError>` is CPython 3.15.2's parser (probed) for `-b -B -c -d 
 -I -m -O -P -q -R -s -S -u -V -W -x -X`, `--help`, `--version` and x2's long options
 (`--driver=`, `--gc-stress`, `--gc-at=`, `--gc-verify`, `--gc-stats`, `--no-quicken`, `--deopt-stress`,
 `--deopt-seed=`, `--cache-stats`, `--step-reenter`, `--no-hot`, `--hot-loop=`, `--hot-func=`,
-`--record[=FILE]`). `Command::{Run(Box<Invocation>), Version(level), Help}`;
+`--record[=FILE]`, `--js-keep-dead-locals`). The last option trades JS collection precision
+for full scope-lifetime frame introspection (see “Precise registers” above).
+`Command::{Run(Box<Invocation>), Version(level), Help}`;
 `CliError::Usage(line)` (the CLI appends `usage_text(argv0)`, status 2: `Unknown option: -Z`,
 `Argument expected for the -c option`) and `CliError::Fatal(text)` (status 1: invalid
 `PYTHONHASHSEED`, `PYTHONUTF8`, `-X utf8`, `int_max_str_digits`, `-X lazy_imports`/`PYTHON_LAZY_IMPORTS`

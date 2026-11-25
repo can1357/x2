@@ -321,7 +321,12 @@ impl ThreadState {
     ///
     /// # Safety
     /// The block is registered and a collection is reporting roots: nothing runs on it.
-    pub(crate) unsafe fn report_contexts(&self, roots: &mut Roots<'_>, margin: usize) {
+    pub(crate) unsafe fn report_contexts(
+        &self,
+        roots: &mut Roots<'_>,
+        margin: usize,
+        js_liveness: bool,
+    ) {
         if !self.exec_running.is_null() {
             // SAFETY: the running context stays live while it runs (caller contract).
             roots.value(unsafe { (*self.exec_running).bottom_handled() });
@@ -330,7 +335,7 @@ impl ThreadState {
         while !context.is_null() {
             // SAFETY: linked contexts stay live and suspended while linked.
             unsafe {
-                (*context).report(roots, margin);
+                (*context).report(roots, margin, js_liveness);
                 context = (*context).next_suspended();
             }
         }

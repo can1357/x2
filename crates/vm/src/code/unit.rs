@@ -57,12 +57,13 @@ pub fn to_unit(vm: &VmThread, code: Gc<Code>) -> Option<CodeUnit> {
     let Builder {
         names, children, ..
     } = builder;
+    let flags = CodeFlags::from_bits_retain(code.flags());
     Some(CodeUnit {
         name: text(Gc::<Str>::downcast(code.name())?).into(),
         qualname: text(Gc::<Str>::downcast(code.qualname())?).into(),
         filename: text(Gc::<Str>::downcast(code.filename())?).into(),
         first_line: code.first_line(),
-        flags: CodeFlags::from_bits_retain(code.flags()),
+        flags: if code.user_created.get() { flags.without_js_live_locals() } else { flags },
         argcount: code.argcount.get(),
         posonly: code.posonly.get(),
         kwonly: code.kwonly.get(),
