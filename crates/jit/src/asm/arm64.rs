@@ -401,7 +401,35 @@ impl Backend for Arm64<'_> {
     const HOIST_ALLOC_CONSTS: bool = true;
 
     fn cold_preserves_scratch(op: IrOp) -> bool {
-        op.may_collect() || matches!(op, IrOp::OBAR | IrOp::ABAR | IrOp::PROF)
+        matches!(
+            op,
+            IrOp::OBAR | IrOp::ABAR | IrOp::PROF | IrOp::NEWTUPLE | IrOp::NEWLIST
+                | IrOp::NEWCOMPACTDICT | IrOp::NEWCELL | IrOp::NEWBIGINT | IrOp::NEWOBJ
+        )
+    }
+
+    fn finish(&mut self, assembled: &mut Assembled) -> Result<(), AsmError> {
+        for cold in core::mem::take(&mut self.cold_allocs) {
+            cold.emit(self)?;
+        }
+        for cold in core::mem::take(&mut self.cold_calls) {
+            cold.emit(self)?;
+        }
+        if self.e.is_full() {
+            return Err(AsmError::McodeFull);
+        }
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        for at in core::mem::take(&mut self.self_links) {
+            let word = enc::b(assembled.start as i64 - at as i64).map_err(asm_error)?;
+            self.patch(at, word);
+        }
+        assembled.code_start = self.e.pos();
+        if assembled.code_start != assembled.start && let Some(marks) = &mut assembled.marks {
+            marks.alloc_cold = Some(assembled.code_start);
+        }
+        Ok(())
     }
 
     fn pos(&self) -> usize {
@@ -662,7 +690,10 @@ impl Backend for Arm64<'_> {
         }
     }
 
-    fn remat_cost(ir: &IrBuf, k: IrRef) -> u8 {
+    fn remat_cost(&self, ir: &IrBuf, k: IrRef) -> u8 {
+        if self.literal_for(k).is_some() {
+            return 1;
+        }
         let raw = ir.const_raw(k).unwrap_or(0);
         let fp = ir.ty(k).is_fp();
         if fp && (raw == 0 || enc::fp_imm8(raw).is_some()) {
@@ -4550,24 +4581,7 @@ pub fn assemble_into(
         handler,
         enc::CpuFeatures::detect(),
     );
-    let (mut assembled, mut backend) = assemble(ir, backend, input)?;
-    for cold in core::mem::take(&mut backend.cold_allocs) {
-        cold.emit(&mut backend)?;
-    }
-    for cold in core::mem::take(&mut backend.cold_calls) {
-        cold.emit(&mut backend)?;
-    }
-    assembled.code_start = backend.e.pos();
-    if assembled.code_start != assembled.start && let Some(marks) = &mut assembled.marks {
-        marks.alloc_cold = Some(assembled.code_start);
-    }
-    if let Some(error) = backend.error {
-        return Err(error);
-    }
-    for at in core::mem::take(&mut backend.self_links) {
-        let word = enc::b(assembled.start as i64 - at as i64).map_err(asm_error)?;
-        backend.patch(at, word);
-    }
+    let (assembled, backend) = assemble(ir, backend, input)?;
     let stubs = backend.stubs;
     let start = backend.e.finish().map_err(asm_error)?;
     let stubs = stubs

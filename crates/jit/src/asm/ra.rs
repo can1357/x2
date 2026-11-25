@@ -343,14 +343,17 @@ impl<B: Backend> Asm<'_, B> {
         calls == 0 || self.runtime_calls[calls - 1] <= r
     }
 
-    /// Evicts the cheapest register of `allow` (one register class, every member taken),
-    /// preferring non-PHIs and then lower weighted restore cost (LuaJIT `ra_evict`).
+    fn protected(&self, reg: Reg) -> bool {
+        self.phiset.contains(reg) || self.ir.ty(self.occupant(reg)).is_phi()
+    }
+
+    /// Evicts the cheapest non-PHI register of `allow` (one register class, every
+    /// member taken; LuaJIT `ra_evict`).
     pub fn evict(&mut self, allow: RegSet) -> Result<Reg, AsmError> {
         let taken = allow.minus(self.free);
-        let reg = taken.iter().min_by_key(|&reg| {
+        let reg = taken.iter().filter(|&reg| !self.protected(reg)).min_by_key(|&reg| {
             let r = self.occupant(reg);
             let uses = self.use_info(r);
-            let protected = self.phiset.contains(reg) || self.ir.ty(r).is_phi();
             let units = if r.is_const() {
                 uses.remat_cost.max(1)
             } else if self.weak.contains(reg) {
@@ -358,17 +361,28 @@ impl<B: Backend> Asm<'_, B> {
             } else {
                 1 + u8::from(self.spill(r) == 0)
             };
-            (protected, u32::from(units) * u32::from(uses.weight.max(1)))
-        }).ok_or(AsmError::BadAllocation)?;
+            u32::from(units) * u32::from(uses.weight.max(1))
+        }).ok_or(if taken.is_empty() { AsmError::BadAllocation } else { AsmError::PhiTooComplex })?;
         self.restore(self.occupant(reg))
+    }
+
+    /// A fixed-register instruction cannot move to another register. Spill and
+    /// restore its occupant explicitly, even if the register belongs to a PHI.
+    fn evict_for(&mut self, requested: RegSet, allow: RegSet) -> Result<Reg, AsmError> {
+        if requested == allow && requested.len() == 1
+            && let Some(reg) = allow.bot()
+        {
+            return self.restore(self.occupant(reg));
+        }
+        self.evict(allow)
     }
 
     /// A free register of `allow`, evicting one if none is free (LuaJIT `ra_pick`).
     pub fn pick(&mut self, allow: RegSet) -> Result<Reg, AsmError> {
-        let allow = allow.minus(self.excluded);
-        match B::pick_register(self.free.intersect(allow)) {
+        let allowed = allow.minus(self.excluded);
+        match B::pick_register(self.free.intersect(allowed)) {
             Some(reg) => Ok(reg),
-            None => self.evict(allow),
+            None => self.evict_for(allow, allowed),
         }
     }
 
@@ -411,17 +425,18 @@ impl<B: Backend> Asm<'_, B> {
     /// invariants, or a register suited to the value's call lifetime. Evicts a register when
     /// none are free.
     pub fn alloc_ref(&mut self, r: IrRef, allow: RegSet) -> Result<Reg, AsmError> {
-        let allow = allow.minus(self.excluded);
-        let pick = self.free.intersect(allow);
+        let allowed = allow.minus(self.excluded);
+        let pick = self.free.intersect(allowed);
         let crosses_call = self.use_info(r).flags & UseInfo::CROSSES_CALL != 0;
         let reg = if pick.is_empty() {
-            self.evict(allow)?
+            self.evict_for(allow, allowed)?
         } else {
             let hinted = match self.hint(r).filter(|&hint| !crosses_call || !B::SCRATCH.contains(hint)) {
                 Some(hint) if pick.contains(hint) => Some(hint),
                 Some(hint)
-                    if allow.contains(hint)
+                    if allowed.contains(hint)
                         && !self.is_free(hint)
+                        && !self.protected(hint)
                         && self.occupant(hint).is_const()
                         && self.use_info(self.occupant(hint)).remat_cost <= 1 =>
                 {

@@ -234,12 +234,17 @@ pub trait Backend: Sized {
     fn cold_preserves_scratch(_op: IrOp) -> bool {
         false
     }
+    /// Finalizes backend state before assembled code is returned: deferred cold paths,
+    /// self-links, and cold-region marks. Called by [`assemble`] after the body.
+    fn finish(&mut self, _assembled: &mut Assembled) -> Result<(), AsmError> {
+        Ok(())
+    }
     /// The preferred free register in a class.
     fn pick_register(allow: RegSet) -> Option<Reg> {
         allow.top()
     }
     /// Estimated cost of materializing a constant, in instructions.
-    fn remat_cost(_ir: &IrBuf, _r: IrRef) -> u8 {
+    fn remat_cost(&self, _ir: &IrBuf, _r: IrRef) -> u8 {
         1
     }
     /// Rematerialises an evicted read-only `SLOAD` into `dst`; `Ok(false)` means the
@@ -982,17 +987,16 @@ pub fn assemble<B: Backend>(
     }
     let roots = snap::roots(cx.ir);
     let marks = cx.marks.take();
-    Ok((
-        Assembled {
-            start,
-            code_start: start,
-            loop_start,
-            snapshots,
-            roots,
-            marks,
-        },
-        cx.be,
-    ))
+    let mut assembled = Assembled {
+        start,
+        code_start: start,
+        loop_start,
+        snapshots,
+        roots,
+        marks,
+    };
+    cx.be.finish(&mut assembled)?;
+    Ok((assembled, cx.be))
 }
 
 impl<B: Backend> Asm<'_, B> {
@@ -1005,6 +1009,7 @@ impl<B: Backend> Asm<'_, B> {
                 return Err(AsmError::BadIr("trace without LOOP or snapshot"));
             };
             self.snapno = last;
+            self.mark_tail_snapshot(last);
             if let Some(link) = self.input.downrec {
                 if link.exit {
                     self.snap_alloc(last)?;
@@ -1128,7 +1133,7 @@ impl<B: Backend> Asm<'_, B> {
     fn setup_regsp(&mut self) {
         let sink = self.ir.sink_tags;
         for k in self.ir.const_refs() {
-            let cost = B::remat_cost(self.ir, k);
+            let cost = self.be.remat_cost(self.ir, k);
             self.use_info_mut(k).remat_cost = cost;
             if let Some(ins) = self.ir.ins_mut(k) {
                 ins.set_regsp(RID_NONE, 0);
@@ -1137,6 +1142,36 @@ impl<B: Backend> Asm<'_, B> {
         for fixed in [IrRef::BASE, IrRef::TH] {
             if let Some(ins) = self.ir.ins_mut(fixed) {
                 ins.set_regsp(RID_NONE, 0);
+            }
+        }
+        // Count uses before classifying calls: an allocation without a result register goes
+        // straight to its helper, even if the object has an inline layout.
+        let mut frame_readonly = true;
+        for r in IrRef::FIRST.0..self.orignins.0 {
+            let r = IrRef(r);
+            let ins = self.ir.ins(r);
+            if sink && matches!(ins.r(), RID_SINK | RID_SUNK) {
+                continue;
+            }
+            let op = ins.op();
+            // Raw writes may alias BASE, and interpreter steps or effectful helpers
+            // can write frame slots without an explicit store in this IR. Heap-field
+            // stores and direct TH fields cannot address the interpreter frame.
+            frame_readonly = frame_readonly && match op {
+                IrOp::ASTORE | IrOp::XSTORE | IrOp::LREV | IrOp::CALLG | IrOp::CALLS => false,
+                IrOp::FSTORE | IrOp::ISTORE => {
+                    let base = self.ir.ins(ins.ref1()).ref1();
+                    self.ir.ty(base).is_heap() || base == IrRef::TH
+                }
+                _ => true,
+            };
+            let weight = if self.loopref.0 != 0 && r > self.loopref { 4 } else { 1 };
+            let info = op.info();
+            for (mode, arg) in [(info.op1, ins.ref1()), (info.op2, ins.ref2())] {
+                if mode == crate::ir::Operand::Ref && arg.0 >= self.first_ref && arg < self.orignins {
+                    let uses = self.use_info_mut(arg);
+                    uses.weight = uses.weight.saturating_add(weight);
+                }
             }
         }
         let mut inloop = false;
@@ -1151,31 +1186,30 @@ impl<B: Backend> Asm<'_, B> {
                 r = IrRef(r.0 + 1);
                 continue;
             }
+            let op = ins.op();
             if let Some(slot) = self.ir.ins_mut(r) {
                 slot.set_regsp(RID_NONE, 0);
+                if frame_readonly && op == IrOp::SLOAD {
+                    slot.op2 |= crate::ir::ops::SLOAD_READONLY;
+                }
             }
-            let op = ins.op();
             let info = op.info();
             for (mode, arg) in [(info.op1, ins.ref1()), (info.op2, ins.ref2())] {
-                if mode == crate::ir::Operand::Ref && arg.0 >= self.first_ref && arg < self.orignins {
-                    let uses = self.use_info_mut(arg);
-                    uses.weight = uses.weight.saturating_add(if inloop { 4 } else { 1 });
-                    if !arg.is_const() && arg < last_clobber {
-                        uses.flags |= UseInfo::CROSSES_CALL;
-                    }
+                if mode == crate::ir::Operand::Ref && arg >= IrRef::FIRST && arg < last_clobber {
+                    self.use_info_mut(arg).flags |= UseInfo::CROSSES_CALL;
                 }
             }
             if op.may_collect() {
                 self.runtime_calls.push(r);
             }
-            if op.is_call() || op.may_collect() {
-                if op.is_call()
-                    || !B::cold_preserves_scratch(op)
-                    || inline_alloc_plan(self.input.alloc, self.ir, r).is_none()
-                {
-                    self.clobbers.push(r);
-                    last_clobber = r;
-                }
+            let preserving = B::cold_preserves_scratch(op)
+                && (!op.may_collect()
+                    || (op.is_sinkable() && self.use_info(r).weight != 0
+                        && inline_alloc_plan(self.input.alloc, self.ir, r).is_some()));
+            let clobbers = op.is_call() || (op.may_collect() && !preserving);
+            if clobbers {
+                self.clobbers.push(r);
+                last_clobber = r;
             }
             match op {
                 IrOp::LOOP => inloop = true,
@@ -1186,7 +1220,7 @@ impl<B: Backend> Asm<'_, B> {
                     }
                 }
                 op if op.may_collect() || matches!(op, IrOp::OBAR | IrOp::ABAR | IrOp::PROF) => {
-                    if inloop && !B::cold_preserves_scratch(op) {
+                    if inloop && !preserving {
                         self.modset = self.modset.union(B::SCRATCH);
                     }
                 }

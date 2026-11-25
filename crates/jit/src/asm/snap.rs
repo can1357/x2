@@ -181,6 +181,28 @@ impl<B: Backend> Asm<'_, B> {
         Ok((values, frames))
     }
 
+    /// Linked tails can emit without `snap_alloc`, but their final exit still needs
+    /// locations for its values. Mark SLOADs before tail emission can evict them.
+    pub(crate) fn mark_tail_snapshot(&mut self, snapno: u32) {
+        let count = self.ir.snap_entries(snapno).len();
+        let mut index = 0;
+        while index < count {
+            let entry = self.ir.snap_entries(snapno)[index];
+            let frame = entry.is_frame();
+            let r = entry.value();
+            if (!entry.is_norestore() || frame) && self.ir.op(r) == IrOp::SLOAD {
+                self.use_info_mut(r).flags |= UseInfo::SNAPSHOT;
+            }
+            if entry.is_store() {
+                let object = entry.store_object();
+                if self.ir.op(object) == IrOp::SLOAD {
+                    self.use_info_mut(object).flags |= UseInfo::SNAPSHOT;
+                }
+            }
+            index += if frame { 2 } else { 1 };
+        }
+    }
+
     /// Allocates one value a snapshot restores (LuaJIT `asm_snap_alloc1`): a sunk allocation
     /// allocates the values of its sunk stores instead.
     fn snap_alloc1(&mut self, r: IrRef) -> Result<(), AsmError> {
