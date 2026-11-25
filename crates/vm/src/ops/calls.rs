@@ -1712,6 +1712,12 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: the code owns the record.
     let cache = unsafe { *site };
     if matches!(cache.aux, NATIVE_JS_NEW_CLASS | NATIVE_JS_NEW_FUNCTION | NATIVE_JS_NEW_NATIVE) {
+        if cache.aux == NATIVE_JS_NEW_CLASS
+            // SAFETY: the X word was fetched; the window is verified.
+            && let Some(ctl) = unsafe { js_new_class_quick(st, o, callee, &cache) }
+        {
+            return ctl;
+        }
         generic!(st, o);
         // SAFETY: the X word was fetched and this call site is live.
         return unsafe { js_new_cached(st, o, site, callee, cache) };
@@ -1918,6 +1924,79 @@ unsafe fn call_typed_window(st: &mut St, o: impl Operands, callee: Value, form: 
         } else {
             call::call_from_frame(st, o, o.a(), o.b(), o.c(), Value::NONE)
         }
+    }
+}
+
+/// `new C(...)` of the cached JS class in either variant: the plan's guards, the receiver from
+/// the heap's charged grant (`instance::try_new_granted`, which cannot collect) and the
+/// constructor's `CONT_JS_NEW` frame, with no call staging. `None` before any effect when a
+/// guard fails, the constructor has no exact positional arity, the frame or depth does not fit
+/// or the grant is empty: [`js_new_cached`] then constructs (or raises) in the generic variant.
+///
+/// # Safety
+/// As `CALL_NATIVE`, with its X word fetched; `cache` is the site's `NATIVE_JS_NEW_CLASS` plan.
+#[inline(always)]
+unsafe fn js_new_class_quick(
+    st: &mut St,
+    o: impl Operands,
+    intrinsic: Value,
+    cache: &CallCache,
+) -> Option<Ctl> {
+    // SAFETY: the running VM and verified argument window are live.
+    let (vm, ctor) = unsafe { (VmThread::from_thread_ref(st.th), st.r(o.b())) };
+    if ctor != cache.cached
+        || cache.version == quicken::POISON
+        || intrinsic != vm.intrinsic(compiler::Intrinsic::JsNew)
+        || vm.tracing_active()
+    {
+        return None;
+    }
+    let class = Gc::<Type>::downcast(ctor)?;
+    if class.version.get() != cache.class_version || class.ty().version.get() != cache.version {
+        return None;
+    }
+    // Live: the current class holds its initializer. A fast arity proves it linked, fixed
+    // positional, non-resumable and without `arguments` or `JS_THIS` (`JsNewPlan::arity`).
+    let init = Gc::<Function>::exact(cache.init)?;
+    let arity = init.fast_arity();
+    let code = init.code();
+    if arity == NO_FAST_ARITY || arity == 0 || init.version() == 0 || !code.has_flags(CodeFlags::JS) {
+        return None;
+    }
+    let arity = usize::from(arity);
+    let window = o.b();
+    let target = st.base.wrapping_add(window + 2);
+    // SAFETY: `st.th` is the running thread.
+    let th = unsafe { &*st.th };
+    let room = th.stack_end.addr().saturating_sub(target.addr()) / size_of::<Value>();
+    if code.framesize() + abi::FRAME_HEADER_SLOTS > room || th.depth >= th.recursion_limit() {
+        return None;
+    }
+    // SAFETY: the running thread; the grant runs no code and cannot collect.
+    let instance = objects::instance::try_new_granted(unsafe { Rt::from_thread(st.th) }, class)?;
+    quicken::plans::taken(Op::CALL_NATIVE, "js_new_class");
+    let args = st.base.wrapping_add(window + 1);
+    let copy = (o.c() - 1).min(arity - 1);
+    // SAFETY: the complete frame fits; the source is the call window, which nothing has
+    // written; the receiver needs no root until the frame (and `R[B-3]`) holds it, and
+    // nothing below can collect.
+    unsafe {
+        core::ptr::copy(args, target.add(1), copy);
+        target.write(instance);
+        for index in 1 + copy..arity {
+            target.add(index).write(Value::UNDEFINED);
+        }
+        let func = Value::heap(abi::Kind::Func, init.as_ptr());
+        Some(frame::enter_cont_construct(
+            st,
+            o,
+            o.a(),
+            window,
+            0,
+            func,
+            instance,
+            frame::CONT_JS_NEW,
+        ))
     }
 }
 

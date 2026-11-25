@@ -1009,11 +1009,23 @@ pub unsafe fn return_from(st: &mut St, o: impl Operands, value: Value) -> Ctl {
             FrameInfo::from_value(header(st.base, INFO_SLOT)),
         )
     };
+    if ret.kind() == FrameKind::Py && info.flags() & INFO_FRAME_OBJECT == 0 {
+        // SAFETY: caller contract.
+        unsafe { return_py(st, ret, value) };
+        return Ctl::Next;
+    }
     // SAFETY: `st.th` is the running thread.
     if let Some(word) = native_return(unsafe { &mut *st.th }, ret, info, value) {
         return Ctl::Exit(word);
     }
     if ret.kind() != FrameKind::Py {
+        // A JS constructor without a frame object (whose registration sets
+        // `INFO_FRAME_OBJECT` in its flags) runs no code on return: either variant.
+        if ret.kind() == FrameKind::Cont && info.flags() == CONT_JS_NEW {
+            // SAFETY: caller contract.
+            unsafe { return_js_new(st, ret, info, value) };
+            return Ctl::Next;
+        }
         // Resumptions and materialized frames return through the generic variant (D8).
         generic!(st, o);
         let release = match ret.kind() {
@@ -1038,12 +1050,8 @@ pub unsafe fn return_from(st: &mut St, o: impl Operands, value: Value) -> Ctl {
         // SAFETY: caller contract.
         return unsafe { leave(st, ret, value) };
     }
-    let value = if info.flags() & INFO_FRAME_OBJECT == 0 {
-        value
-    } else {
-        // A frame with a frame object hands its slots over before it is popped (PEP 667).
-        slow!(st, o, crate::traceback::release_on_return(st.th, value))
-    };
+    // A frame with a frame object hands its slots over before it is popped (PEP 667).
+    let value = slow!(st, o, crate::traceback::release_on_return(st.th, value));
     // SAFETY: caller contract.
     unsafe { return_py(st, ret, value) };
     Ctl::Next
@@ -1058,6 +1066,29 @@ pub(crate) fn native_return(th: &mut Thread, ret: FrameRet, info: FrameInfo, val
     }
     pop_depth(th);
     Some(value.to_bits())
+}
+
+/// The `CONT_JS_NEW` case of [`return_from`] for a frame without a frame object: the
+/// returned object, else the receiver kept below the header (`return_cont`'s
+/// `js_new_result`), goes to the caller's destination. Nothing runs, so unlike
+/// [`return_cont`] the caller is not published, as in [`return_py`].
+///
+/// # Safety
+/// As [`return_from`], for a `CONT_JS_NEW` frame.
+#[inline(always)]
+unsafe fn return_js_new(st: &mut St, ret: FrameRet, info: FrameInfo, value: Value) {
+    // SAFETY: a CONT frame's caller is a live frame; the receiver is its `R[B-3]`, the word
+    // directly below this frame's header.
+    unsafe {
+        pop_depth(&mut *st.th);
+        let caller = CallerBase::from_value(header(st.base, CALLER_BASE_SLOT)).base();
+        let instance = st.base.sub(FRAME_HEADER_SLOTS + 1).read();
+        let result = crate::js_runtime::js_new_result(instance, value);
+        caller.add(info.ret_dst()).write(result);
+        st.base = caller;
+        st.pc = ret.pc();
+        st.kbase = kbase_of(caller);
+    }
 }
 
 /// The `PY` case of [`return_from`]; also uncounts the frame.

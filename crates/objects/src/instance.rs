@@ -31,7 +31,7 @@ use crate::layout::{Gc, HeapObject, fields_offset};
 use crate::names::Name;
 use crate::registry::BuiltinType;
 use crate::runtime::Rt;
-use crate::typeobj::{InstanceLayout, MethodDef, NativeFn, Type};
+use crate::typeobj::{InstanceLayout, MethodDef, NativeFn, Type, TypeFlags};
 use crate::typeops;
 
 /// The `Instance` family: a header, `capacity` inline attribute values, then the type's
@@ -627,6 +627,33 @@ pub fn new_unfinalized(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Value> {
     let instance = unsafe { rt.alloc_uninit_unfinalized::<Instance>(ty, size)? };
     instance.init_counts(capacity as u32, trailing_fields(ty.layout()) as u16);
     Ok(instance.value(rt))
+}
+
+/// [`new`] from the heap's already charged grant, which never collects, raises or runs code.
+///
+/// `None` (nothing allocated) when `ty` is not a plain `Instance`-family class (trailing
+/// fields, `__del__`, abstract, capacity not yet decided) or the grant is empty. The
+/// interpreter's fast `new C(...)` (`vm::ops::calls`) allocates its receiver here, where no
+/// collection may run.
+#[inline]
+pub fn try_new_granted(rt: &mut Rt, ty: Gc<Type>) -> Option<Value> {
+    if ty.layout().kind != Some(ObjKind::Instance)
+        || trailing_fields(ty.layout()) != 0
+        || ty.has_flags(TypeFlags::HAS_FINALIZER)
+        || ty.has_flags(TypeFlags::ABSTRACT)
+    {
+        return None;
+    }
+    let capacity = usize::from(ty.inline_capacity()?);
+    let size = size_of::<Instance>() + capacity * size_of::<Value>();
+    let header = rt
+        .heap_mut()
+        .try_alloc_granted(ObjKind::Instance, ty.as_ptr().cast(), size)?;
+    // SAFETY: a successful grant is a fresh, zeroed object of family `Instance`, type `ty` and
+    // `size` bytes: the counts below make its zero inline slots unused.
+    let instance = unsafe { Gc::<Instance>::from_header(header) };
+    instance.init_counts(capacity as u32, 0);
+    Some(instance.value(rt))
 }
 
 /// Where [`new`] puts things in an instance of `ty`: what compiled code that inlines the

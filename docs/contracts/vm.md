@@ -348,7 +348,7 @@ recursion limit to n at the recursion depth d: the limit is too low` when `th.de
 | `unsafe fn frame::enter_py(st: &mut St, o: impl Operands, ret_dst: usize, window: usize, nargs: usize, func: Value) -> Ctl` | Push a `PY` frame at caller slot `window` (callee already in `R[window-2]`, arguments bound), counting depth; `Ctl::Next` at the callee's `ENTER`, or `Ctl::Raise` past the limit. Fetch the X word first. |
 | `unsafe fn frame::enter_py_above(st, o, function: Gc<Function>, args: &[Value], then: AfterCall) -> Ctl`, `enum AfterCall { Write(usize), Discard }`, `CONT_DISCARD` | Protocol calls without nested drivers: from an instruction with no call window (property getter/setter; `GET_ITEM`/`GET_ITEM_K` with a plain Python `__getitem__`, `SET_ITEM`/`SET_ITEM_K` with `__setitem__`, through `ops::access::python_dunder` and `slots::python_slot`). `frame::enter_cont` + `CONT_OPERATOR` (module `dunder`; every kind in §3.1): the arithmetic families (plain and in place) and the value-producing rich comparisons, when the operator protocol's first step (`number::operand_call` / `compare::compare_call`) is a plain Python method of fast arity 2 and an operand's class is a heap type, push that method as a `CONT` frame whose flags encode operation and stage (bits 0–3 id, 4–6 stage, 7 compare, 8 in place, 9–13 operator) and which keeps both operands in its two saved words below its header (`frame::cont_saved_slots`) (reported by `report_stack`); its return resumes the protocol natively (`operand_resume` / `compare_resume`) with the caller innermost at the instruction, so later steps and the `TypeError` behave as in CPython, pushes `function`'s frame above the running frame's top with `args` (exactly its fast arity) and continues at its `ENTER`. `Write(r)`: a `PY` frame whose result goes to `R[r]`; `Discard`: a `CONT` frame (`CONT_DISCARD`) whose result is dropped. Tracebacks and the unwinder see the caller at the instruction (`ret - 1`). |
 | `const fn frame::push_depth(th: &mut Thread) -> bool`, `const fn frame::pop_depth(th: &mut Thread)` | The counter (false = would exceed; unchanged). |
-| `unsafe fn frame::return_from(st: &mut St, o: impl Operands, value: Value) -> Ctl` | F4 for every frame kind (non-`PY` frames in the generic variant, D8). |
+| `unsafe fn frame::return_from(st: &mut St, o: impl Operands, value: Value) -> Ctl` | F4 for every frame kind (non-`PY` frames in the generic variant, D8, except a `CONT_JS_NEW` frame without a frame object). |
 | `fn frame::push_entry(vm, function: Gc<Function>, args: &[Value]) -> PyResult<*mut Value>` | `ENTRY` frame with `args` in its first slots; publishes it as `th.base`. |
 | `unsafe fn frame::pop_entry(vm, base)` | Drop an `ENTRY` frame that will not run. |
 | `vm.python_frames(&self) -> frame::PythonFrames<'_>` | Safe walk of the live Python frames from the innermost (published `th.base`/`th.pc`) outwards, yielding `frame::PythonFrame { base: *mut Value, function: Gc<Function>, pc: *const Ins }` with `offset() -> u32` (word offset; `function.code().location(offset)` is the source position). Shared by `sys._getframe(depth)` (`traceback::live_frame(vm, f.base, f.pc)`), warnings stack levels, `inspect`. Native code reached through `slow!` sees its Python caller first; empty when no Python code runs. |
@@ -738,6 +738,16 @@ function plan (`CONT_JS_NEW` frames, `js_new_from_frame`) whose code has the fla
 construct takes the generic `JsNew` call; class plans need no offer. The trace recorder
 aborts at `JsControl(NewTarget, …)` (an inlined frame has no construct); the baseline tier runs
 the call as a generic step with the frame published.
+A `NATIVE_JS_NEW_CLASS` site constructs in either handler variant
+(`ops::calls::js_new_class_quick`): the plan's class, metatype and initializer guards, the
+initializer's `fast_arity` (linked, fixed positional, no `arguments`, not `JS_THIS`; missing
+arguments become `undefined`, extra ones are dropped), room for its frame and depth, then the
+receiver from the heap's charged grant (`instance::try_new_granted`: an `Instance`-family class
+without trailing fields, `__del__` or abstract methods, never collecting) and the
+`CONT_JS_NEW` frame. Any failed condition declines before an effect to `js_new_cached` in the
+generic variant. The `RETURN` of a `CONT_JS_NEW` frame whose flags are exactly `CONT_JS_NEW`
+(no frame object registered) pops it in either variant (`frame::return_js_new`): the returned
+object, else the receiver kept below the header, goes to the caller's destination.
 
 **JavaScript errors in the interpreter.** `new` of an exception class first asks
 `js_runtime::new_plain_error` (`ops::calls::js_new_call`): an exact Error class given at most
