@@ -109,6 +109,7 @@ dependencies = [
  "libc",
  "num-bigint",
  "objects",
+ "pal",
  "unicode",
  "vm",
 ]

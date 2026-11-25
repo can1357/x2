@@ -94,11 +94,31 @@ fn store(vm: &VmThread, index: usize, value: Value) {
         .set(&vm.rt, index, value);
 }
 
+/// `sigaction(2)`. Once `_x2.interrupt` installed its `SIGURG` handler, `SIGURG`'s
+/// disposition is the one that handler forwards other deliveries to (ADR 0209).
+///
+/// # Safety
+/// As `sigaction(2)`.
+unsafe fn os_sigaction(
+    number: i32,
+    act: *const libc::sigaction,
+    old: *mut libc::sigaction,
+) -> i32 {
+    #[cfg(not(target_os = "emscripten"))]
+    // SAFETY: caller contract.
+    return unsafe { pal::signal::kick::sigaction(number, act, old) };
+    #[cfg(target_os = "emscripten")]
+    // SAFETY: caller contract.
+    unsafe {
+        libc::sigaction(number, act, old)
+    }
+}
+
 fn action(signum: i32) -> Result<libc::sigaction, i32> {
     // SAFETY: sigaction is a plain C structure; zeroing initialises its padding too.
     let mut result: libc::sigaction = unsafe { mem::zeroed() };
     // SAFETY: result is writable and the null action asks only for the disposition.
-    if unsafe { libc::sigaction(signum, std::ptr::null(), &raw mut result) } < 0 {
+    if unsafe { os_sigaction(signum, std::ptr::null(), &raw mut result) } < 0 {
         Err(errno())
     } else {
         Ok(result)
@@ -189,7 +209,7 @@ fn set_action(vm: &mut VmThread, number: i32, handler: libc::sighandler_t) -> Py
     replacement.sa_sigaction = handler;
     // Deliberately omit SA_RESTART: signal.signal enables syscall interruption.
     // SAFETY: number was validated; replacement and its empty signal mask are initialised.
-    if unsafe { libc::sigaction(number, &raw const replacement, std::ptr::null_mut()) } < 0 {
+    if unsafe { os_sigaction(number, &raw const replacement, std::ptr::null_mut()) } < 0 {
         return Err(error(&mut vm.rt, errno(), None));
     }
     Ok(())
@@ -293,8 +313,11 @@ fn finalize(vm: &mut VmThread) {
             continue;
         }
         if !is_default_or_ignore(handler) {
+            // SAFETY: a zeroed sigaction with an empty mask is the default disposition.
+            let mut default: libc::sigaction = unsafe { mem::zeroed() };
+            default.sa_sigaction = libc::SIG_DFL;
             // SAFETY: restoring the default disposition of a valid signal number.
-            unsafe { libc::signal(number, libc::SIG_DFL) };
+            unsafe { os_sigaction(number, &raw const default, std::ptr::null_mut()) };
         }
         store(vm, number as usize, Value::NONE);
     }
@@ -341,7 +364,7 @@ fn cleanup(vm: &mut VmThread) {
             };
         }
         // SAFETY: old is the original disposition for this valid number.
-        unsafe { libc::sigaction(number, &raw const old, std::ptr::null_mut()) };
+        unsafe { os_sigaction(number, &raw const old, std::ptr::null_mut()) };
     }
     #[cfg(not(target_os = "emscripten"))]
     if let saved_mask = field(vm, SAVED_MASK)
@@ -627,9 +650,10 @@ fn alarm(rt: &mut Rt, _module: Value, value: Value) -> PyResult<Value> {
 fn pause(rt: &mut Rt, _module: Value) -> PyResult<Value> {
     // SAFETY: native entry points receive the executing thread's linked runtime.
     let vm = unsafe { VmThread::from_rt(rt) };
-    // SAFETY: pause has no arguments and returns after a handled POSIX signal; it touches no
-    // interpreter state, so it runs with the GIL released.
-    vm.allow_threads(|| unsafe { libc::pause() });
+    // SAFETY: pause has no arguments and returns after a handled POSIX signal, which
+    // includes `_x2.interrupt`'s (ADR 0209); it touches no interpreter state, so it runs
+    // with the GIL released.
+    crate::stdlib::release::interruptible(&mut vm.rt, || unsafe { libc::pause() });
     vm.service_poll()?;
     Ok(Value::NONE)
 }
@@ -772,7 +796,7 @@ fn siginterrupt(rt: &mut Rt, _module: Value, args: &[Value]) -> PyResult<Value> 
         current.sa_flags &= !libc::SA_RESTART;
     }
     // SAFETY: current was read from this signal's disposition and only SA_RESTART changed.
-    if unsafe { libc::sigaction(number, &raw const current, std::ptr::null_mut()) } < 0 {
+    if unsafe { os_sigaction(number, &raw const current, std::ptr::null_mut()) } < 0 {
         return Err(error(&mut vm.rt, errno(), None));
     }
     Ok(Value::NONE)

@@ -587,9 +587,14 @@ fn waitid(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     super::records::record(rt, &super::records::WAITID_RESULT, &values)
 }
 
-/// Runs `/bin/sh -c <command>` with an explicit private cwd and/or environment (ADR 0207),
-/// returning the raw wait status (or `-1` if spawning fails), matching `libc::system`.
-fn system_private(
+/// Runs `/bin/sh -c <command>` with `posix_spawn`, in the private cwd and environment of the
+/// interpreter (ADR 0207), returning the raw wait status (or `-1` if spawning fails), matching
+/// `libc::system`.
+///
+/// On a thread `_x2.interrupt` can target the shell leads its own process group and the wait
+/// is interruptible: an interrupt kills the group, reaps the shell and raises
+/// `KeyboardInterrupt` (ADR 0209).
+fn system_spawned(
     rt: &mut Rt,
     command: &CStr,
     private_cwd: Option<&CStr>,
@@ -616,65 +621,68 @@ fn system_private(
         .map(|entry| entry.as_ptr().cast_mut())
         .collect();
     envp.push(core::ptr::null_mut());
+    let signal = release::interrupt_signal(rt);
 
-    #[cfg(target_os = "macos")]
-    let pid = {
-        let mut state = super::spawn::SpawnState::new(rt)?;
-        if let Some(dir) = private_cwd {
-            // SAFETY: `state.actions` is initialized and `dir` is NUL-terminated.
-            let err = unsafe {
-                libc::posix_spawn_file_actions_addchdir_np(&raw mut state.actions, dir.as_ptr())
-            };
-            if err != 0 {
-                return Ok(-1);
-            }
-        }
-        // SAFETY: all pointers stay alive until `posix_spawn` returns.
-        let inputs = unsafe {
-            release::Detached::new((
-                &raw const state.actions,
-                &raw const state.attributes,
-                argv.as_ptr(),
-                envp.as_ptr(),
-            ))
+    let mut state = super::spawn::SpawnState::new(rt)?;
+    if let Some(dir) = private_cwd {
+        // SAFETY: `state.actions` is initialized and `dir` is NUL-terminated.
+        let err = unsafe {
+            libc::posix_spawn_file_actions_addchdir_np(&raw mut state.actions, dir.as_ptr())
         };
-        release::released(rt, || {
-            let (actions, attributes, argv, envp) = inputs.into_inner();
-            let mut pid = 0;
-            // SAFETY: valid spawn inputs; `sh` is a static C string.
-            let err = unsafe {
-                libc::posix_spawn(&raw mut pid, sh.as_ptr(), actions, attributes, argv, envp)
-            };
-            if err == 0 { pid } else { -1 }
-        })
-    };
-
-    #[cfg(not(target_os = "macos"))]
-    let pid = {
-        // SAFETY: child only runs async-signal-safe `chdir` + `execve` + `_exit`.
-        let pid = unsafe { libc::fork() };
-        if pid == 0 {
-            if let Some(dir) = private_cwd {
-                // SAFETY: `dir` is NUL-terminated.
-                if unsafe { libc::chdir(dir.as_ptr()) } != 0 {
-                    // SAFETY: `_exit` in forked child.
-                    unsafe { libc::_exit(127) };
-                }
-            }
-            // SAFETY: null-terminated argv and envp arrays.
-            unsafe {
-                libc::execve(sh.as_ptr(), argv.as_ptr().cast(), envp.as_ptr().cast());
-                libc::_exit(127);
-            }
+        if err != 0 {
+            return Ok(-1);
         }
-        pid
+    }
+    if signal.is_some() {
+        // SAFETY: `state.attributes` is initialized; process group 0 is the child's own pid.
+        let err = unsafe {
+            libc::posix_spawnattr_setpgroup(&raw mut state.attributes, 0);
+            libc::posix_spawnattr_setflags(
+                &raw mut state.attributes,
+                libc::POSIX_SPAWN_SETPGROUP as libc::c_short,
+            )
+        };
+        if err != 0 {
+            return Ok(-1);
+        }
+    }
+    // SAFETY: all pointers stay alive until `posix_spawn` returns.
+    let inputs = unsafe {
+        release::Detached::new((
+            &raw const state.actions,
+            &raw const state.attributes,
+            argv.as_ptr(),
+            envp.as_ptr(),
+        ))
     };
+    let pid = release::released(rt, || {
+        let (actions, attributes, argv, envp) = inputs.into_inner();
+        let mut pid = 0;
+        // SAFETY: valid spawn inputs; `sh` is a static C string.
+        let err = unsafe {
+            libc::posix_spawn(&raw mut pid, sh.as_ptr(), actions, attributes, argv, envp)
+        };
+        if err == 0 { pid } else { -1 }
+    });
+    drop(state);
 
     if pid < 0 {
         return Ok(-1);
     }
-    let waited = if let Some(signal) = release::interrupt_signal(rt) {
-        release::wait_pid_interruptible(rt, pid, 0, &signal)?
+    let waited = if let Some(signal) = signal {
+        match release::wait_pid_interruptible(rt, pid, 0, &signal) {
+            Ok(waited) => waited,
+            Err(raised) => {
+                // SAFETY: the shell leads its own process group, which this call started.
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
+                let mut status = 0;
+                // SAFETY: `status` is writable; the killed shell exits at once.
+                while unsafe { libc::waitpid(pid, &raw mut status, 0) } < 0
+                    && release::errno() == libc::EINTR
+                {}
+                return Err(raised);
+            }
+        }
     } else {
         release::syscall(rt, || {
             let mut status = 0;
@@ -699,8 +707,9 @@ fn system(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value
     audit(rt, "os.system", &[command])?;
     let private_cwd = private_cwd_cstring(rt);
     let private_env = private_env_cstrings(rt);
-    if private_cwd.is_some() || private_env.is_some() {
-        let result = system_private(
+    if private_cwd.is_some() || private_env.is_some() || release::interrupt_signal(rt).is_some()
+    {
+        let result = system_spawned(
             rt,
             &encoded,
             private_cwd.as_deref(),

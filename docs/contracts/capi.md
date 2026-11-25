@@ -583,6 +583,10 @@ mirror::free_object(op)` frees a block whose last reference is gone (Core and W2
 - **OS helpers** (`pyos.rs`): `PyOS_InterruptOccurred`, `PySignal_SetWakeupFd` and
   `PyOS_BeforeFork`/`AfterFork_*` forward to the `_signal`/`posix` hooks
   (`pyos::set_os_hooks`); without hooks they return 0/-1 or do nothing.
+  `PyOS_InterruptOccurred` first consumes a pending `_x2.interrupt` of the calling thread
+  (returning 1); `PyErr_CheckSignals` raises it as `KeyboardInterrupt` (ADR 0209).
+  `PyOS_getsig`/`PyOS_setsig` read and set `SIGURG` through `pal::signal::kick::sigaction`, the
+  disposition x2's kick handler forwards to once installed.
   `PyOS_Readline` follows `Parser/myreadline.c` (re-entry error, thread state released and
   published in `_PyOS_ReadlineTState`, the function pointer only on terminals, a
   `PyMem_Malloc` copy). `pyos::line_editor_installed`/`pyos::read_terminal_line` let
@@ -1268,6 +1272,9 @@ GIL with; "the current thread state").
   the frames below it, C code included, hold no heap value the collector needs (vm.md §13), so no
   running C frame is scanned. C code keeps what it uses meanwhile alive through references it
   owns (counts are roots). **`PyEval_RestoreThread`** takes it back (`VmThread::attach`).
+  On a thread `_x2.interrupt` can target, the release arms the interrupt kick and the
+  restore disarms it: an interrupt meanwhile sends the thread `SIGURG`, so the system call it
+  blocks in fails with `EINTR` (ADR 0209).
   `PyThreadState_Swap` = Save of the old + Restore of the new; `PyEval_AcquireLock`/`ReleaseLock`
   act on the calling thread's own record.
 - **`PyGILState_Ensure`**: attached already → counter + 1, `LOCKED`; the thread's record is

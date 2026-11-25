@@ -422,6 +422,7 @@ fn call_function_pointer(
         } else {
             // CPython releases the GIL around every foreign call but those of `PyDLL`
             // functions; a callback into Python takes it back (`callback::closure_entry`).
+            // `_x2.interrupt` ends a system call the function blocks in (ADR 0209).
             // SAFETY: `raw` is the runtime `with_current` was given, borrowed by nobody else
             // while the body runs.
             let rt = unsafe { &mut *raw };
@@ -429,7 +430,7 @@ fn call_function_pointer(
             // it; every argument pointer refers to Rust-owned storage or to objects the
             // caller's frame keeps alive (objects never move), and `result` holds the result
             // type. Nothing in the call touches the interpreter.
-            crate::stdlib::release::released(rt, move || unsafe { call.run() });
+            crate::stdlib::release::interruptible(rt, move || unsafe { call.run() });
         }
     });
     drop(scope);

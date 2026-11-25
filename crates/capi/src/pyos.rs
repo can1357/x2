@@ -139,11 +139,20 @@ pub unsafe extern "C" fn PyOS_mystrnicmp(
 // Signals and fork
 // ---------------------------------------------------------------------------------------
 
-/// `PyOS_InterruptOccurred`: 1 (clearing the flag) when SIGINT arrived since the last check,
-/// on the interpreter thread; 0 otherwise.
+/// `PyOS_InterruptOccurred`: 1 when an interrupt arrived since the last check; 0 otherwise.
+///
+/// The interrupt is SIGINT on the interpreter thread (its flag cleared), or a pending
+/// `_x2.interrupt` of the calling thread (the request consumed, ADR 0209).
 #[unsafe(no_mangle)]
 pub extern "C" fn PyOS_InterruptOccurred() -> c_int {
-    if crate::attached_thread().is_null() || !crate::runtime::on_interpreter_thread() {
+    if crate::attached_thread().is_null() {
+        return 0;
+    }
+    // SAFETY: the calling thread is attached.
+    if unsafe { crate::vm() }.take_pending_interrupt() {
+        return 1;
+    }
+    if !crate::runtime::on_interpreter_thread() {
         return 0;
     }
     let Some(hooks) = os_hooks() else {
@@ -187,12 +196,15 @@ pub extern "C" fn PyOS_AfterFork() {
 }
 
 /// `PyOS_getsig`: the current handler of `sig`, or `SIG_ERR`.
+///
+/// Both this and `PyOS_setsig` see `SIGURG`'s disposition through
+/// `pal::signal::kick::sigaction` (ADR 0209).
 #[unsafe(no_mangle)]
 pub extern "C" fn PyOS_getsig(sig: c_int) -> libc::sighandler_t {
     // SAFETY: a zeroed sigaction is a valid output buffer.
     let mut context: libc::sigaction = unsafe { core::mem::zeroed() };
     // SAFETY: a null new action only reads the disposition.
-    if unsafe { libc::sigaction(sig, ptr::null(), &raw mut context) } == -1 {
+    if unsafe { pal::signal::kick::sigaction(sig, ptr::null(), &raw mut context) } == -1 {
         return libc::SIG_ERR;
     }
     context.sa_sigaction
@@ -211,7 +223,7 @@ pub extern "C" fn PyOS_setsig(sig: c_int, handler: libc::sighandler_t) -> libc::
     // SAFETY: valid sigaction structures; an invalid signal number reports -1.
     unsafe {
         libc::sigemptyset(&raw mut context.sa_mask);
-        if libc::sigaction(sig, &raw const context, &raw mut old) == -1 {
+        if pal::signal::kick::sigaction(sig, &raw const context, &raw mut old) == -1 {
             return libc::SIG_ERR;
         }
     }

@@ -67,16 +67,32 @@ pub enum StopKind {
 
 /// Shared flag and lazy OS wake-up pipe for a cross-thread stop request (ADR 0194, ADR 0206).
 ///
-/// The signaller calls [`Self::trigger`], which marks the request pending and writes a byte
-/// if the target opened a wake-up pipe. The target checks [`Self::is_pending`] in polls and
-/// [`VmThread::park`], consumes one-shot stops with [`Self::take`] (draining the pipe), and
-/// opens the pipe lazily only before blocking POSIX syscalls ([`Self::wake_fd`]).
+/// The signaller calls [`Self::trigger`], which marks the request pending, writes a byte if
+/// the target opened a wake-up pipe, and signals the target thread if it armed a kick. The
+/// target checks [`Self::is_pending`] in polls and [`VmThread::park`], consumes one-shot
+/// stops with [`Self::take`] (draining the pipe), opens the pipe lazily only before blocking
+/// POSIX syscalls ([`Self::wake_fd`]), and arms a kick ([`Self::arm_kick`]) around blocking
+/// calls that only `EINTR` ends (ADR 0209).
 #[derive(Debug)]
 pub struct StopSignal {
     kind: StopKind,
     pending: AtomicBool,
     #[cfg(all(unix, not(target_os = "emscripten")))]
     pipe: Mutex<Option<[libc::c_int; 2]>>,
+    /// The armed target thread and whether it was signalled since it armed.
+    #[cfg(all(unix, not(target_os = "emscripten")))]
+    kick: Mutex<Kick>,
+}
+
+/// The thread [`StopSignal::trigger`] signals with `pal::signal::kick::SIGNAL` (ADR 0209).
+#[cfg(all(unix, not(target_os = "emscripten")))]
+#[derive(Debug)]
+struct Kick {
+    /// Set while the target blocks where `EINTR` ends the wait; it disarms under the lock
+    /// before its thread can end, so a held lock keeps the handle valid.
+    target: Option<pal::signal::kick::Target>,
+    /// A signal went to `target` since it armed.
+    sent: bool,
 }
 
 impl StopSignal {
@@ -88,6 +104,11 @@ impl StopSignal {
             pending: AtomicBool::new(false),
             #[cfg(all(unix, not(target_os = "emscripten")))]
             pipe: Mutex::new(None),
+            #[cfg(all(unix, not(target_os = "emscripten")))]
+            kick: Mutex::new(Kick {
+                target: None,
+                sent: false,
+            }),
         }
     }
 
@@ -103,14 +124,21 @@ impl StopSignal {
         self.pending.load(Ordering::Acquire)
     }
 
-    /// Marks the stop request pending and wakes any blocking POSIX syscall watching its pipe.
-    pub fn trigger(&self) {
+    /// Marks the stop request pending, wakes any blocking POSIX syscall watching its pipe and
+    /// signals an armed target, again about every 50 ms while it stays armed and the stop
+    /// pending (ADR 0209).
+    pub fn trigger(self: &Arc<Self>) {
         #[cfg(all(unix, not(target_os = "emscripten")))]
         {
-            let guard = self.pipe.lock().unwrap_or_else(PoisonError::into_inner);
-            self.pending.store(true, Ordering::Release);
-            if let Some([_, write_fd]) = *guard {
-                write_wake_byte(write_fd);
+            {
+                let guard = self.pipe.lock().unwrap_or_else(PoisonError::into_inner);
+                self.pending.store(true, Ordering::Release);
+                if let Some([_, write_fd]) = *guard {
+                    write_wake_byte(write_fd);
+                }
+            }
+            if self.kick() {
+                kicker::watch(self);
             }
         }
         #[cfg(not(all(unix, not(target_os = "emscripten"))))]
@@ -160,6 +188,42 @@ impl StopSignal {
         Some(pair[0])
     }
 
+    /// Lets [`Self::trigger`] signal the calling thread until [`Self::disarm_kick`], so a
+    /// blocking system call it makes fails with `EINTR` (ADR 0209). A stop already pending is
+    /// signalled from the next resend.
+    #[cfg(all(unix, not(target_os = "emscripten")))]
+    pub fn arm_kick(self: &Arc<Self>) {
+        self.kick.lock().unwrap_or_else(PoisonError::into_inner).target =
+            Some(pal::signal::kick::Target::current());
+        if self.is_pending() {
+            kicker::watch(self);
+        }
+    }
+
+    /// Ends [`Self::arm_kick`]; called by the armed thread.
+    #[cfg(all(unix, not(target_os = "emscripten")))]
+    pub fn disarm_kick(&self) {
+        let mut kick = self.kick.lock().unwrap_or_else(PoisonError::into_inner);
+        kick.target = None;
+        if replace(&mut kick.sent, false) {
+            pal::signal::kick::forget_current();
+        }
+    }
+
+    /// Signals the armed target, if any; whether there was one.
+    #[cfg(all(unix, not(target_os = "emscripten")))]
+    fn kick(&self) -> bool {
+        let mut kick = self.kick.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(target) = kick.target else {
+            return false;
+        };
+        // SAFETY: the target disarms under this lock before its thread can end.
+        if unsafe { pal::signal::kick::send(target) } {
+            kick.sent = true;
+        }
+        true
+    }
+
     /// Drains any unread wake bytes when no stop is pending.
     #[cfg(all(unix, not(target_os = "emscripten")))]
     pub fn drain_if_idle(&self) {
@@ -183,6 +247,112 @@ impl Drop for StopSignal {
                 libc::close(read_fd);
                 libc::close(write_fd);
             }
+        }
+    }
+}
+
+/// Resends the kicks of pending stops whose targets stay armed (ADR 0209), from one thread
+/// started on first use.
+#[cfg(all(unix, not(target_os = "emscripten")))]
+mod kicker {
+    use core::ptr::null_mut;
+    use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use core::time::Duration;
+    use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
+    use std::thread;
+
+    use super::StopSignal;
+
+    /// How often a pending stop signals its armed target again: a signal that arrives just
+    /// before the target blocks does not end the wait.
+    const INTERVAL: Duration = Duration::from_millis(50);
+
+    struct Kicker {
+        /// Triggered stops that had an armed target when last signalled.
+        watched: Mutex<Vec<Arc<StopSignal>>>,
+        /// Notified when `watched` stops being empty.
+        more: Condvar,
+        /// The kicker thread started; without it only each trigger's first signal goes out.
+        running: AtomicBool,
+    }
+
+    /// The process's kicker; null before first use and in a forked child, whose kicker
+    /// thread did not survive the fork.
+    static KICKER: AtomicPtr<Kicker> = AtomicPtr::new(null_mut());
+
+    /// Resends `stop`'s kick from the kicker thread until it is consumed or disarmed.
+    pub(super) fn watch(stop: &Arc<StopSignal>) {
+        let kicker = kicker();
+        if !kicker.running.load(Ordering::Acquire) {
+            return;
+        }
+        let mut watched = kicker.watched.lock().unwrap_or_else(PoisonError::into_inner);
+        if watched.iter().any(|known| Arc::ptr_eq(known, stop)) {
+            return;
+        }
+        watched.push(Arc::clone(stop));
+        if watched.len() == 1 {
+            kicker.more.notify_one();
+        }
+    }
+
+    fn kicker() -> &'static Kicker {
+        let current = KICKER.load(Ordering::Acquire);
+        if !current.is_null() {
+            // SAFETY: published kickers are never freed.
+            return unsafe { &*current };
+        }
+        static AT_FORK: Once = Once::new();
+        AT_FORK.call_once(|| {
+            // SAFETY: registers a handler that only stores an atomic.
+            unsafe { libc::pthread_atfork(None, None, Some(forget)) };
+        });
+        let fresh = Box::into_raw(Box::new(Kicker {
+            watched: Mutex::new(Vec::new()),
+            more: Condvar::new(),
+            running: AtomicBool::new(true),
+        }));
+        match KICKER.compare_exchange(null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                // SAFETY: published above and never freed: the kicker thread runs forever.
+                let kicker: &'static Kicker = unsafe { &*fresh };
+                let started = thread::Builder::new()
+                    .name("x2-interrupt-kick".into())
+                    .spawn(move || run(kicker));
+                if started.is_err() {
+                    kicker.running.store(false, Ordering::Release);
+                }
+                kicker
+            }
+            Err(existing) => {
+                // SAFETY: `fresh` was never published.
+                drop(unsafe { Box::from_raw(fresh) });
+                // SAFETY: published kickers are never freed.
+                unsafe { &*existing }
+            }
+        }
+    }
+
+    /// `pthread_atfork` child handler: the next [`watch`] starts a new kicker.
+    extern "C" fn forget() {
+        KICKER.store(null_mut(), Ordering::Relaxed);
+    }
+
+    fn run(kicker: &'static Kicker) {
+        let mut watched = kicker.watched.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            while watched.is_empty() {
+                watched = kicker
+                    .more
+                    .wait(watched)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            watched = kicker
+                .more
+                .wait_timeout(watched, INTERVAL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            watched.retain(|stop| stop.is_pending() && stop.kick());
         }
     }
 }

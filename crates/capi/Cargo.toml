@@ -11,6 +11,7 @@ gc.workspace = true
 libc.workspace = true
 num-bigint.workspace = true
 objects.workspace = true
+pal.workspace = true
 unicode.workspace = true
 vm.workspace = true
 

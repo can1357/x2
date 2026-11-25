@@ -1950,6 +1950,50 @@ impl VmThread {
             .or_else(|| self.local.stop[StopKind::SystemExit as usize].clone())
     }
 
+    /// Lets `_x2.interrupt` signal this OS thread until [`Self::disarm_interrupt_kick`], so a
+    /// blocking system call it makes with the GIL released fails with `EINTR` (ADR 0209).
+    /// Does nothing on threads `_x2.interrupt` cannot target.
+    pub fn arm_interrupt_kick(&self) {
+        let Some(stop) = &self.local.stop[StopKind::KeyboardInterrupt as usize] else {
+            return;
+        };
+        #[cfg(all(unix, not(target_os = "emscripten")))]
+        stop.arm_kick();
+        #[cfg(not(all(unix, not(target_os = "emscripten"))))]
+        let _ = stop;
+    }
+
+    /// Ends [`Self::arm_interrupt_kick`].
+    pub fn disarm_interrupt_kick(&self) {
+        let Some(stop) = &self.local.stop[StopKind::KeyboardInterrupt as usize] else {
+            return;
+        };
+        #[cfg(all(unix, not(target_os = "emscripten")))]
+        stop.disarm_kick();
+        #[cfg(not(all(unix, not(target_os = "emscripten"))))]
+        let _ = stop;
+    }
+
+    /// Whether `_x2.interrupt` requested `KeyboardInterrupt` on this thread and the request
+    /// was not delivered yet (ADR 0206).
+    pub fn has_pending_interrupt(&self) -> bool {
+        self.local.stop[StopKind::KeyboardInterrupt as usize]
+            .as_ref()
+            .is_some_and(|stop| stop.is_pending())
+    }
+
+    /// Consumes a pending [`Self::has_pending_interrupt`] request without raising it; whether
+    /// there was one (`PyOS_InterruptOccurred`, ADR 0209).
+    pub fn take_pending_interrupt(&mut self) -> bool {
+        let taken = self.local.stop[StopKind::KeyboardInterrupt as usize]
+            .as_ref()
+            .is_some_and(|stop| stop.take());
+        if taken && self.local.async_exc.is_none() && !self.has_pending_stop() {
+            self.rt.th.clear_poll(Thread::POLL_ASYNC_EXC);
+        }
+        taken
+    }
+
     /// This interpreter's private working directory (`bytes` object), or `None` when it uses
     /// the process cwd (ADR 0207).
     pub fn private_cwd(&self) -> Option<Gc<objects::bytes::Bytes>> {

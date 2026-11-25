@@ -531,11 +531,16 @@ fn lockf(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Value>
         ],
     )?;
     // CPython releases the GIL (`F_LOCK` may wait for another process or thread) and does
-    // not retry `EINTR`.
-    let result = release::released(rt, || {
+    // not retry `EINTR`; its `OSError` runs the signal handlers first, which also raises a
+    // pending `_x2.interrupt` (ADR 0209).
+    let result = release::interruptible(rt, || {
         // SAFETY: scalar arguments.
         release::check(unsafe { libc::lockf(descriptor, command, length) })
     });
+    if result == Err(libc::EINTR) {
+        // SAFETY: native entry points receive the executing thread's linked runtime.
+        unsafe { VmThread::from_rt(rt) }.service_poll()?;
+    }
     super::descriptors::released_status(rt, result, Value::NONE, Value::NONE)
 }
 

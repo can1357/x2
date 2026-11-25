@@ -1,8 +1,10 @@
-//! `_x2.interrupt(id, /)` through the `x2` CLI with the tracing JIT enabled (ADR 0206).
+//! `_x2.interrupt(id, /)` through the `x2` CLI with the tracing JIT enabled (ADR 0206,
+//! ADR 0209).
 //!
 //! Covers every acceptance scenario under `--jit=on --jit-hotloop=4`, verifying that hot
-//! compiled loops and blocking natives raise `KeyboardInterrupt` within 200 ms and leave the
-//! subinterpreter reusable.
+//! compiled loops and blocking natives (file locks and `os.system` included) raise
+//! `KeyboardInterrupt` within 200 ms (300 ms for `os.system`) and leave the subinterpreter
+//! reusable.
 
 #![cfg(all(unix, not(target_os = "emscripten")))]
 
@@ -15,6 +17,10 @@ import _interpreters
 import _jit
 import _x2
 import concurrent.interpreters as ci
+import os
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 
@@ -110,6 +116,66 @@ import subprocess
 ready.put("go")
 subprocess.run(['sleep', '60'])
 """, limit_ms=600.0)
+
+# Locks held by another process: `flock` and `lockf` wait in system calls only a signal ends.
+# BSD lets `flock` and `fcntl` locks of one file conflict, so each kind has its own file.
+with tempfile.TemporaryDirectory() as scratch:
+    flock_path = os.path.join(scratch, "flock")
+    lockf_path = os.path.join(scratch, "lockf")
+    holder = subprocess.Popen(
+        [sys.executable, "-c", """
+import fcntl, sys, time
+a = open(sys.argv[1], 'w')
+fcntl.flock(a, fcntl.LOCK_EX)
+b = open(sys.argv[2], 'w')
+fcntl.lockf(b, fcntl.LOCK_EX)
+print('locked', flush=True)
+time.sleep(60)
+""", flock_path, lockf_path],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert holder.stdout.readline() == b"locked\n"
+        interp.prepare_main(flock_path=flock_path, lockf_path=lockf_path)
+        for path, call in (
+            ("flock_path", "fcntl.flock(f, fcntl.LOCK_EX)"),
+            ("lockf_path", "fcntl.lockf(f, fcntl.LOCK_EX)"),
+            ("lockf_path", "os.lockf(f.fileno(), os.F_LOCK, 0)"),
+        ):
+            check(call, f"""
+import fcntl, os
+f = open({path}, 'w')
+try:
+    ready.put("go")
+    {call}
+finally:
+    f.close()
+""")
+    finally:
+        holder.kill()
+        holder.wait()
+
+    # `os.system` keeps its status encoding and kills the shell's process group when
+    # interrupted.
+    interp.exec("import os\nassert os.system('exit 3') == 3 << 8")
+    pid_path = os.path.join(scratch, "pid")
+    interp.prepare_main(pid_path=pid_path)
+    check("os_system", """
+import os
+ready.put("go")
+os.system(f"sleep 60 & echo $! > {pid_path}; wait")
+""", wait_ready_sleep=0.2, limit_ms=300.0)
+    with open(pid_path) as f:
+        sleeper = int(f.read())
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(sleeper, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError("os.system's sleep survived the interrupt")
 
 interp.close()
 print("OK")

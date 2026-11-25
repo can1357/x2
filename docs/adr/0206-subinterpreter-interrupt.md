@@ -76,14 +76,17 @@ reads/writes, and `_interpqueues`/`_interpchannels`).
        between `VmThread::park` sleeps (1–20 ms backoff, woken immediately via `WaitWord`).
      - `_interpchannels`' blocking `send` already services polls between 20 ms condition
        variable slices and checks polls before enqueueing.
-   - **Why a wake pipe instead of `pthread_kill`:** avoids colliding with user signal handlers
-     (`signal.getsignal`, `faulthandler`, crash handler), avoids signal-before-syscall races,
-     and never sends spurious `EINTR` into C extensions running with the GIL released.
+   - **Why a wake pipe for these natives:** they wait in `poll`/`kevent` already, so a
+     descriptor wakes them without signals. Calls that only a signal ends (C code with the GIL
+     released, `fcntl.flock`/`lockf`, `os.system`) are ended by ADR 0209's thread-directed
+     `SIGURG` kicks, which swallow x2's own deliveries, resend against signal-before-syscall
+     races and go only to threads that armed them.
 
-5. **C extensions with the GIL released.**
-   - Code running inside a C extension with the GIL released is not interrupted until it
-     returns to a VM poll (or calls a Python API that checks polls). This avoids delivering
-     unexpected `EINTR` to third-party C code.
+5. **C extensions with the GIL released** (amended by ADR 0209).
+   - A system call that C code blocks in with the GIL released fails with `EINTR` when the
+     thread is interrupted (ADR 0209), and `PyErr_CheckSignals` in the extension's retry loop
+     raises the `KeyboardInterrupt`. CPU-bound C code, and C code that retries `EINTR` without
+     calling `PyErr_CheckSignals`, runs until it returns to a VM poll.
 
 ## Consequences
 

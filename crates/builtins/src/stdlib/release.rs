@@ -38,11 +38,26 @@ pub fn released<R: Send>(rt: &mut Rt, blocking: impl FnOnce() -> R + Send) -> R 
     unsafe { VmThread::from_rt(rt) }.allow_threads(blocking)
 }
 
+/// [`released`], with the thread's `_x2.interrupt` kick armed meanwhile (ADR 0209).
+///
+/// An interrupt makes the system call `blocking` waits in fail with `EINTR`, which the caller
+/// answers with [`VmThread::service_poll`] (it raises the `KeyboardInterrupt`). On threads
+/// `_x2.interrupt` cannot target it is [`released`].
+pub fn interruptible<R: Send>(rt: &mut Rt, blocking: impl FnOnce() -> R + Send) -> R {
+    // SAFETY: native entry points receive the executing thread's linked runtime.
+    let vm = unsafe { VmThread::from_rt(rt) };
+    vm.arm_interrupt_kick();
+    let result = vm.allow_threads(blocking);
+    vm.disarm_interrupt_kick();
+    result
+}
+
 /// Runs the system call wrapper `call` with the GIL released until it ends with anything but
 /// `EINTR` (PEP 475).
 ///
 /// After each `EINTR` the GIL is taken back and the poll bits are serviced,
-/// so the main thread runs the due Python signal handlers, whose exception ends the call.
+/// so the main thread runs the due Python signal handlers, whose exception ends the call, and
+/// a pending `_x2.interrupt` raises `KeyboardInterrupt` ([`interruptible`]).
 /// `call` returns the failing `errno` (read inside the closure, see [`errno`]); it obeys the
 /// rules of [`released`].
 pub fn syscall<T: Send>(
@@ -50,7 +65,7 @@ pub fn syscall<T: Send>(
     mut call: impl FnMut() -> Result<T, c_int> + Send,
 ) -> PyResult<Result<T, c_int>> {
     loop {
-        match released(rt, &mut call) {
+        match interruptible(rt, &mut call) {
             // SAFETY: native entry points receive the executing thread's linked runtime.
             Err(libc::EINTR) => unsafe { VmThread::from_rt(rt) }.service_poll()?,
             done => return Ok(done),

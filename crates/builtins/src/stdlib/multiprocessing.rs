@@ -236,7 +236,7 @@ fn timed_wait(
     semaphore: &mut Semaphore,
     deadline: &libc::timespec,
 ) -> PyResult<c_int> {
-    Ok(release::released(rt, || {
+    Ok(release::interruptible(rt, || {
         let handle = *semaphore.get_mut();
         // SAFETY: a live semaphore handle and a valid deadline.
         let result = unsafe { libc::sem_timedwait(handle, deadline) };
@@ -355,10 +355,11 @@ fn acquire_lock(rt: &mut Rt, lock: &SemLock, blocking: bool, timeout: Value) -> 
         // SAFETY: see `Semaphore`.
         let mut semaphore = unsafe { Detached::new(lock.handle) };
         // The waits run with the GIL released; an interrupted one runs the signal handlers
-        // with the GIL and resumes (PEP 475), as in CPython.
+        // with the GIL and resumes (PEP 475), as in CPython; `_x2.interrupt` interrupts them
+        // too (ADR 0209).
         failure = loop {
             let number = match &until {
-                None => release::released(rt, || {
+                None => release::interruptible(rt, || {
                     let handle = *semaphore.get_mut();
                     // SAFETY: a live semaphore handle.
                     if unsafe { libc::sem_wait(handle) } == 0 {

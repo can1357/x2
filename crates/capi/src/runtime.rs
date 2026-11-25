@@ -1333,6 +1333,10 @@ fn save_thread(caller_tag: usize, classify: impl Fn() -> crate::binding::CodeKin
         }
         detach_record(record);
         let vm = crate::vm();
+        // C code may block in a system call: `_x2.interrupt` ends it with `EINTR`, and the
+        // extension's retry loop raises `KeyboardInterrupt` from `PyErr_CheckSignals`
+        // (ADR 0209).
+        vm.arm_interrupt_kick();
         let floor = vm.driver_native_sp().addr();
         let (pinned, candidate_binding) = match kind {
             CodeKind::Promoted => (vm.gil().pin_joined(), null_mut()),
@@ -1415,6 +1419,7 @@ pub unsafe extern "C" fn PyEval_RestoreThread(tstate: *mut PyThreadState) {
         }
         if let Some((vm, detached)) = (*record).detached.take() {
             VmThread::attach(vm, detached);
+            (*vm).disarm_interrupt_kick();
             if (*record).pinned {
                 (*record).pinned = false;
                 (*vm).gil().unpin_joined();

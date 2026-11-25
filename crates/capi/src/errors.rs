@@ -1682,12 +1682,18 @@ pub unsafe extern "C" fn PyErr_DisplayException(exception: *mut PyObject) {
 /// `PyErr_CheckSignals`: runs pending signal handlers (and the other safe-point work the
 /// evaluation loop does); -1 with the exception a handler raised.
 ///
+/// On a thread with a pending `_x2.interrupt` that is `KeyboardInterrupt`, the request
+/// consumed (ADR 0209).
+///
 /// # Safety
 /// Exported-function contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyErr_CheckSignals() -> c_int {
     // SAFETY: exported-function contract.
     let vm = unsafe { crate::vm() };
+    if vm.has_pending_interrupt() {
+        vm.rt.thread().request_poll(abi::Thread::POLL_ASYNC_EXC);
+    }
     mirror::ret_int(vm.service_poll())
 }
 

@@ -1,4 +1,7 @@
-//! What a fatal-signal handler needs to know about how its signal arrived.
+//! What a fatal-signal handler needs to know about how its signal arrived, and the signal
+//! that wakes one blocked thread ([`kick`]).
+
+pub mod kick;
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};

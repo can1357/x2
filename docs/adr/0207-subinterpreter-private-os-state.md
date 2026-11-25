@@ -77,8 +77,9 @@ libc cwd or `environ` and without interfering with main or sibling subinterprete
      `posix_spawn_file_actions_addchdir_np(PRIVATE_CWD)` before user `file_actions` so both
      relative `POSIX_SPAWN_OPEN` actions and the child use `PRIVATE_CWD`, and resolve relative
      executables and `posix_spawnp` `PATH` lookups against `PRIVATE_CWD`/`PRIVATE_ENV`.
-   - `os.system` spawns `/bin/sh -c <command>` with `PRIVATE_CWD` and `PRIVATE_ENV` instead of
-     calling `libc::system`.
+   - `os.system` spawns `/bin/sh -c <command>` with `posix_spawn` in `PRIVATE_CWD` with
+     `PRIVATE_ENV` instead of calling `libc::system` (ADR 0209 made this path `posix_spawn` on
+     every platform and also takes it on interruptible threads).
    - `os.execv` / `os.execve` (where `allow_exec` permits them) resolve the executable path
      against `PRIVATE_CWD`, pass `PRIVATE_ENV` for `execv`, and switch to `PRIVATE_CWD` only
      around an executable target (restoring on failure).
