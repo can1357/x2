@@ -24,6 +24,7 @@ use crate::generator::AnyGen;
 use crate::state::VmThread;
 
 static ENUM_TYPE: TypeKey = TypeKey::new("JsForInIterator");
+static EMPTY_ENUM: StateKey = StateKey::new("js.emptyForInIterator");
 static BIND_TYPE: TypeKey = TypeKey::new("JsArrayBindingIterator");
 static DESCRIBED_ITERATOR_TYPE: TypeKey = TypeKey::new("JsIteratorProperty");
 static DEFAULT_ITERATOR: StateKey = StateKey::new("js.defaultIterator");
@@ -1086,6 +1087,43 @@ pub fn for_in_iterator(rt: &mut Rt, source: Value) -> Option<PyResult<Value>> {
 
 fn enumerate(rt: &mut Rt, source: Value) -> PyResult<Value> {
     let ty = registered(rt, &ENUM_TYPE)?;
+    if let Some(map) = Gc::<Dict>::exact(source)
+        && dict::metadata(map).is_none()
+        && let Some(base) = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY))
+        && source != base.value(rt)
+        && !rt.heap().alloc_observed()
+        && state_rt(rt, &OBJECT_KEYS_VERSION) == int_value(i64::from(base.keys_version.get()))
+    {
+        // An exact dictionary without metadata inherits the default prototype, whose
+        // unchanged keys are all non-enumerable. No layer of this walk can run JS.
+        let empty = dict::len(map) == 0;
+        if empty {
+            let cached = state_rt(rt, &EMPTY_ENUM);
+            if cached.is_obj() { return Ok(cached); }
+        }
+        let keys = if empty {
+            Some(Value::NONE)
+        } else {
+            dict::ordered_literal_keys(map).and_then(|_| dict::inline_key_owner(map))
+        };
+        if let Some(keys) = keys {
+            let state = instance::new(rt, ty)?;
+            // SAFETY: ENUM_TYPE is our seven-field instance type. The empty cursor
+            // never advances or consults a source; sharing it retains no guest object.
+            unsafe {
+                let source = if empty { Value::NONE } else { source };
+                instance::set_field_unchecked(rt, state, ENUM_SOURCE, source);
+                instance::set_field_unchecked(rt, state, ENUM_STORAGE, source);
+                instance::set_field_unchecked(rt, state, ENUM_KEYS, keys);
+                instance::set_immediate_field_unchecked(state, ENUM_SEEN, Value::NONE);
+                instance::set_immediate_field_unchecked(state, ENUM_INDEX, int_value(0));
+                instance::set_immediate_field_unchecked(state, ENUM_DEPTH, int_value(0));
+                instance::set_immediate_field_unchecked(state, ENUM_HAS_PROTO, Value::FALSE);
+            }
+            if empty { vm_of(rt).set_state(&EMPTY_ENUM, state); }
+            return Ok(state);
+        }
+    }
     let state = instance::new(rt, ty)?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, state);
@@ -1128,8 +1166,7 @@ fn start_layer(rt: &mut Rt, state: Value, source: Value) -> PyResult<()> {
     instance::set_field(rt, state, ENUM_HAS_PROTO, Value::from_bool(!prototype.is_none()));
     let keys = if let Some(storage) = Gc::<Dict>::downcast(storage) {
         if let Some(owner) = dict::inline_key_owner(storage)
-            && let Some(table) = dict::frozen_storage(owner)
-            && keys_already_ordered(table)
+            && dict::ordered_literal_keys(storage).is_some()
         {
             owner
         } else {
@@ -1227,22 +1264,6 @@ fn index_key(key: Value) -> Option<u32> {
         value = value.checked_mul(10)?.checked_add(digit)?;
     }
     (string::len(text) != 0 && value != u32::MAX).then_some(value)
-}
-
-fn keys_already_ordered(storage: Gc<Dict>) -> bool {
-    let mut cursor = 0;
-    let mut last = Some(0);
-    while let Some((key, _)) = dict::next_item(storage, &mut cursor) {
-        if let Some(index) = index_key(key) {
-            if last.is_none_or(|last| index < last) {
-                return false;
-            }
-            last = Some(index);
-        } else {
-            last = None;
-        }
-    }
-    true
 }
 
 fn snapshot_keys(rt: &mut Rt, state: Value, source: Value, storage: Gc<Dict>) -> PyResult<Value> {
@@ -1451,7 +1472,8 @@ pub fn for_in_key_available(rt: &Rt, state: Value) -> bool { for_in_key(rt, stat
 /// Advances exactly one current dictionary key; every refusal leaves the state intact.
 pub fn next_for_in_key(rt: &Rt, state: Value) -> Option<Value> {
     let (value, next) = for_in_key(rt, state)?;
-    instance::set_field(rt, state, ENUM_INDEX, int_value(next as i64));
+    // SAFETY: for_in_key proved the exact iterator type and its index field.
+    unsafe { instance::set_immediate_field_unchecked(state, ENUM_INDEX, int_value(next as i64)) };
     Some(value)
 }
 
@@ -1481,7 +1503,8 @@ pub fn for_in_end(rt: &Rt, state: Value) -> Option<usize> {
 /// state remains unchanged for the interpreter's normal step.
 pub fn finish_for_in(rt: &Rt, state: Value) -> bool {
     let Some(index) = for_in_end(rt, state) else { return false };
-    instance::set_field(rt, state, ENUM_INDEX, int_value(index as i64));
+    // SAFETY: for_in_end proved the exact iterator type and its index field.
+    unsafe { instance::set_immediate_field_unchecked(state, ENUM_INDEX, int_value(index as i64)) };
     true
 }
 

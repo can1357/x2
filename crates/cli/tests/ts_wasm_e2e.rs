@@ -1752,6 +1752,11 @@ for (const key in moving) {
     if (key === "a") { delete moving.b; moving.d = 0; }
 }
 check(visited.join() === "a,c", "for-in skips deletions and additions");
+function keysOfEmpty() { let out = ""; for (const k in {}) out += k; return out; }
+check(keysOfEmpty() === "" && keysOfEmpty() === "", "empty snapshot");
+Object.prototype.inheritedByEmpty = 1;
+try { check(keysOfEmpty() === "inheritedByEmpty", "empty snapshot cannot hide inherited key"); }
+finally { delete Object.prototype.inheritedByEmpty; }
 const inherited = Object.create({hidden: 1, duplicate: 2});
 inherited.first = 1;
 inherited.hidden = 2;

@@ -94,6 +94,10 @@ bounded per-store-site cache retains the last added key/transition for literal s
 key identity, source shape, prefix identities and actual spare capacity are still checked.
 `Object.assign` may seed an empty ordinary target only when the source layout and the
 current root prototype version also prove no inherited setter or read-only property.
+`for … in` can use the same immutable key-order proof on an exact ordinary
+dictionary with no metadata and an unchanged, non-enumerable root prototype.
+The iterator still checks candidate ownership after mutations. An empty walk
+may share an exhausted internal cursor; it never retains the source.
 A traced JS own-property store may canonicalize a fresh computed string on insertion,
 just like its interpreter counterpart; a Python store must retain the original key.
 

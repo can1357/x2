@@ -1768,6 +1768,12 @@ loop over an array without holes for as long as the operation needs no call, wit
 boxing the sums of `+` over immediate ints, and hand the exact index and accumulator to the
 calling loop at the first element that does.
 
+For a prepared comparator consisting only of `return a.f - b.f` (or reversed
+operands), native timsort can compare two own numeric data values directly.
+The reads must require no getter, proxy trap, inherited lookup or coercion,
+neither number may be NaN, and tracing must be inactive. Otherwise timsort
+invokes that comparison normally, in the same order, on the original operands.
+
 Array, Map, Set, String and RegExp string iterator instances inherit from distinct
 mutable ECMAScript prototype objects. Typed and ordinary array iterators share
 `%ArrayIteratorPrototype%`. When acquiring a public iterator record, a fast native

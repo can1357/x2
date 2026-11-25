@@ -28,6 +28,8 @@ struct Binop {
     kind: u32,
     left: u8,
     right: u8,
+    /// `a.field - b.field` compares own numeric data only; every other read enters JS.
+    field: Option<Value>,
 }
 
 impl Binop {
@@ -56,7 +58,20 @@ impl Binop {
         {
             return None;
         }
-        let [enter, op, kind, ret] = code.short_body()?;
+        let (enter, op, kind, ret, left, right, field) = if let Some([enter, op, kind, ret]) = code.short_body() {
+            (enter, op, kind, ret, op.b(), op.c(), None)
+        } else {
+            let [enter, x, y, op, kind, ret] = code.short_body()?;
+            if !code.is_prepared() || kind.bits() != JS_OP_SUB
+                || x.op() != Some(Op::JS_GET_PROP) || y.op() != Some(Op::JS_GET_PROP)
+                || x.a() == y.b() || x.a() == y.a() || op.b() != x.a() || op.c() != y.a()
+            {
+                return None;
+            }
+            let field = code.attr_name(x.c());
+            if field != code.attr_name(y.c()) { return None; }
+            (enter, op, kind, ret, x.b(), y.b(), Some(field))
+        };
         if enter.op() != Some(Op::ENTER)
             || op.op() != Some(Op::JS_BINOP)
             || ret.op() != Some(Op::RETURN)
@@ -64,11 +79,11 @@ impl Binop {
         {
             return None;
         }
-        let (left, right) = (op.b().checked_sub(first)?, op.c().checked_sub(first)?);
+        let (left, right) = (left.checked_sub(first)?, right.checked_sub(first)?);
         if left > 1 || right > 1 {
             return None;
         }
-        Some(Self { kind: kind.bits(), left: left as u8, right: right as u8 })
+        Some(Self { kind: kind.bits(), left: left as u8, right: right as u8, field })
     }
 
     /// The operands for the parameters `(a, b)`.
@@ -140,7 +155,7 @@ impl Callback {
     /// A native loop can evaluate this whole callback without entering a guest
     /// frame. Keep those loops on their native fast path.
     pub(super) const fn has_binary_fast_path(&self) -> bool {
-        self.binop.is_some()
+        matches!(self.binop, Some(Binop { field: None, .. }))
     }
 
     /// `callback(...args)`.
@@ -156,7 +171,7 @@ impl Callback {
     /// (`sys.settrace`) must see the callback's lines.
     #[inline(always)]
     fn binop(&self, rt: &mut Rt) -> Option<Binop> {
-        self.binop.filter(|_| !vm_of(rt).local.trace.active())
+        self.binop.filter(|op| op.field.is_none() && !vm_of(rt).local.trace.active())
     }
 
     /// `callback(acc, value, index, array)` for `reduce`/`reduceRight`.
@@ -192,6 +207,19 @@ impl Callback {
     /// What the callback or the conversion of its result raises.
     #[inline]
     fn negative(&self, rt: &mut Rt, x: Value, y: Value) -> PyResult<bool> {
+        if let Some(binop @ Binop { field: Some(key), .. }) = self.binop
+            && !vm_of(rt).local.trace.active()
+        {
+            let (a, b) = binop.operands(x, y);
+            // Speculative reads have no effects. A getter, inherited field, proxy,
+            // coercion or NaN repeats neither a visible Get nor a conversion.
+            if let Some(a) = super::lazy_globals::own_data(rt, a, key).and_then(number_of)
+                && let Some(b) = super::lazy_globals::own_data(rt, b, key).and_then(number_of)
+                && let Some(order) = a.partial_cmp(&b)
+            {
+                return Ok(order.is_lt());
+            }
+        }
         if let Some(binop) = self.binop(rt)
             && binop.kind == JS_OP_SUB
         {
