@@ -6,8 +6,9 @@ Fetches the published results (https://programming-language-benchmarks.vercel.ap
 problems ``micro_plb`` pins, at the same first timing input, and measures x2's speedup over
 CPython twice:
 
-* harness: ``micro.py``'s warm-worker elapsed eval time against the pinned oracle. This includes
-  waits for child processes but excludes interpreter startup.
+* harness: ``micro.py``'s warm-worker elapsed eval time (``--metric=wall`` whatever its default:
+  the estimates scale published wall-clock times) against the pinned oracle. This includes waits
+  for child processes but excludes interpreter startup.
 * end to end: best wall time of fresh processes against a local CPython of the published minor
   version. Like PLB's own timing, this includes startup, imports, child processes and teardown.
 
@@ -233,7 +234,7 @@ def main() -> int:
     oracle_impl, x2 = bench.make_impls(f"oracle,{args.impl}", args.x2)
 
     try:
-        board = micro.measure_table([oracle_impl, x2], programs, runs, "wall", args.timeout)
+        board = micro.measure_table([oracle_impl, x2], programs, runs, metric="wall", timeout=args.timeout)
         harness = {row.program.name: board.ratio(row, 1) for row in board.rows}
         failures = list(board.problems)
         print(f"\nend to end: best wall time of {runs} fresh processes, CPython {version.rsplit('.', 1)[0]} "

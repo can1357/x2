@@ -2,7 +2,7 @@
 own VM stack profile for each program and implementation, and a short report of where the time went.
 
 Usage: profile.py [NAME|PATH ...] [--lang py,js,ts] [--plb | --ben [--scale F]] [--impls oracle,x2]
-                  [--x2 PATH] [--out DIR] [--what samply,asm,bc,ir,trace,cpu,steps] [--rate HZ]
+                  [--x2 PATH] [--out DIR] [--what samply,count,asm,bc,ir,trace,cpu,steps] [--rate HZ]
                   [--iterations N] [--steps N] [--warmup S] [--top N] [--timeout S]
 
 Programs are chosen as ``micro.py`` chooses them (snippet or kernel names, paths, ``--lang``,
@@ -14,12 +14,19 @@ every x2 implementation in ``--impls`` (default ``oracle,x2``: x2's default tier
   output and samply's messages go to ``<program>.<impl>.out.txt``. ``--jit-perf`` names trace and
   baseline frames by their listing titles and maps their code to the notes of listing files
   (``/tmp/jit-<pid>.dump`` and ``/tmp/x2-jit-<pid>/``, kept for the assembly view and the report);
+* ``x2 <impl flags> FILE ARGS`` with no profiler flag (``--what=count``), counted: the
+  instructions it retired (``counters.py``: the whole task's, kernel included, on macOS; user mode
+  on Linux). samply samples by time and cannot sample by instructions, and on macOS it suspends
+  the threads it samples, so the profile's totals move from run to run; this count does not, to a
+  fraction of a percent. The report scales the profile's split by it, so builds compare from one
+  profile run each: ``--iterations`` and ``--rate`` only add samples to the split, not precision
+  to the total;
 * ``x2 <impl flags> --jit-dump=asm,bc,ir,trace FILE ARGS`` once more, stdout (listings and the
   program's output) into ``<program>.<impl>.listing.txt`` and stderr (``[jit]`` events) into
   ``<program>.<impl>.trace.txt``. Trace numbers match the profile's frames: recording decisions
   are deterministic. Implementations without a JIT tier (``nojit``, ``match``, ``threaded``) skip
   this run;
-* ``x2 <impl flags> --cpu-prof --cpu-prof-md FILE ARGS`` a third time, its files moved from the
+* ``x2 <impl flags> --cpu-prof --cpu-prof-md FILE ARGS`` once more, its files moved from the
   program's working directory to ``<program>.<impl>.cpuprofile`` (Chrome DevTools) and
   ``.cpu.md``. Its sampler reads the VM's stack at safepoints, which makes traces leave at their
   polls, so it neither shares the other runs nor sees inside native code;
@@ -30,11 +37,15 @@ every x2 implementation in ``--impls`` (default ``oracle,x2``: x2's default tier
   source lines where available, and JIT listing notes. The program must outlast warm-up.
 
 The ``oracle`` implementation profiles the reference instead, CPython with ``-X perf`` or node with
-``--perf-basic-prof``, so that their profiles name Python functions and JavaScript functions.
+``--perf-basic-prof``, so that their profiles name Python functions and JavaScript functions; its
+count run has no profiler flag either. Instructions compare implementations only as a proxy: one
+implementation's instruction need not cost what another's does.
 
-The report gives, per program and implementation, the CPU time each part of x2 took (JIT trace
-code, baseline code, helpers called from JIT code, garbage collection, the ``--jit-perf`` hooks
-themselves, the JIT compiler, the frontend, the interpreter), the hottest frames by self CPU time,
+The report gives, per program and implementation, the counted instructions, the CPU time each part
+of x2 took (JIT trace code, baseline code, helpers called from JIT code, garbage collection, the
+``--jit-perf`` hooks themselves, the JIT compiler, the frontend, the interpreter) with each part's
+estimated instructions (its share of the samples outside the hooks, which the plain run does not
+run, times the count), the hottest frames by self CPU time,
 the hottest JIT frames with, under each, its hottest instructions (the IR instruction or, in
 baseline code, the bytecode instruction its listing notes there, the source line, and the native
 code it calls: a sample below a JIT frame goes to the call instruction of its return address), the
@@ -66,6 +77,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -73,13 +85,14 @@ from pathlib import Path
 from typing import NamedTuple
 
 import bench
+import counters
 import micro
 import micro_plb
 import oracle
 import profile_native
 from micro_worker import RUNTIMES, Program, reference
 
-WHAT = ("samply", "asm", "bc", "ir", "trace", "cpu", "steps")
+WHAT = ("samply", "count", "asm", "bc", "ir", "trace", "cpu", "steps")
 # Single-stepping ends the target early and needs it to outlast warm-up: only on request.
 DEFAULT_WHAT = WHAT[:-1]
 DUMPS = ("asm", "bc", "ir", "trace")
@@ -157,6 +170,7 @@ class Run:
     impl: bench.Impl
     stem: Path
     problems: list[str] = field(default_factory=list)
+    instructions: int | None = None  # retired by the count run
 
     @property
     def profile(self) -> Path:
@@ -199,36 +213,44 @@ class Run:
         """Whether the implementation has a JIT tier whose listings and events mean something."""
         return not self.impl.is_oracle and not {"--jit=off", "--baseline=off"} <= set(self.impl.flags)
 
-    def interpreter(self) -> list[str]:
+    def interpreter(self, profiled: bool = True) -> list[str]:
         """The command before the program's own arguments: x2 with the implementation's flags, or
-        the reference interpreter with its profiler flags."""
+        the reference interpreter, with its profiler flags when ``profiled``."""
         if not self.impl.is_oracle:
             return list(self.impl.cmd)
         name = reference(self.program.lang, "node")
+        flags = REFERENCE_FLAGS[name] if profiled else []
         if name == "node":
             if (node := RUNTIMES[name].executable) is None:
                 oracle.die("node is not on PATH")
-            return [node, *REFERENCE_FLAGS[name]]
-        return [*self.impl.cmd, *REFERENCE_FLAGS[name]]
+            return [node, *flags]
+        return [*self.impl.cmd, *flags]
 
 
-def execute(label: str, cmd: list[str], run: Run, stdout: Path, stderr: Path | None, timeout: float) -> None:
+def execute(label: str, cmd: list[str], run: Run, stdout: Path, stderr: Path | None, timeout: float,
+            counted: bool = False) -> int | None:
     """Run ``cmd`` as ``run``'s program would run, its output in ``stdout`` and ``stderr`` (both in
     ``stdout`` when that is None); a failure or timeout becomes one of ``run``'s problems, named
-    by ``label``."""
+    by ``label``. ``counted`` counts the run's instructions and returns them when it succeeds."""
     argv, extra = run.program.fresh_process(run.impl)
     env = {**bench.bench_env(run.impl), **extra}
+    start = counters.launch if counted else subprocess.Popen
     with open(stdout, "wb") as out, open(stderr or os.devnull, "wb") as err:
-        proc = subprocess.Popen([*cmd, *argv], cwd=run.program.cwd, env=env, stdin=subprocess.DEVNULL,
-                                stdout=out, stderr=err if stderr else subprocess.STDOUT,
-                                start_new_session=True)
+        proc = start([*cmd, *argv], cwd=run.program.cwd, env=env, stdin=subprocess.DEVNULL,
+                     stdout=out, stderr=err if stderr else subprocess.STDOUT, start_new_session=True)
         try:
-            status = proc.wait(timeout=timeout)
+            if counted:
+                if not exited(proc, timeout):
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                instructions = counters.reap(proc).instructions
+                status = proc.returncode
+            else:
+                instructions, status = None, proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
             run.problems.append(f"{label}: timed out after {timeout:g}s")
-            return
+            return None
         except BaseException:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
@@ -237,6 +259,30 @@ def execute(label: str, cmd: list[str], run: Run, stdout: Path, stderr: Path | N
         lines = (stderr or stdout).read_text(errors="replace").splitlines()
         tail = "\n".join(line for line in lines[-200:] if not line.startswith("[jit] "))[-600:].strip()
         run.problems.append(f"{label}: exit {status}: {tail}")
+        return None
+    return instructions
+
+
+def exited(proc: subprocess.Popen, timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for ``proc`` to exit, leaving it unreaped for ``counters.reap``."""
+    deadline, delay = time.monotonic() + timeout, 0.0005
+    while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:
+        if (left := deadline - time.monotonic()) <= 0:
+            return False
+        time.sleep(min(delay, left))
+        delay = min(2 * delay, 0.05)
+    return True
+
+
+def count_run(run: Run, timeout: float) -> None:
+    """Count the instructions of one plain run of ``run``'s program: no profiler flag, nothing
+    sampling it."""
+    if reason := counters.unavailable():
+        run.problems.append(f"count run: {reason}")
+        return
+    log = run.stem.with_name(f"{run.stem.name}.count.txt")
+    run.instructions = execute("count run", run.interpreter(profiled=False), run, log, None, timeout, counted=True)
+    log.unlink()
 
 
 class Spot(NamedTuple):
@@ -851,19 +897,26 @@ def report_steps(run: Run, top: int) -> list[str]:
 
 
 def report(run: Run, what: set[str], top: int) -> None:
-    """Print ``run``'s summary: problems, CPU split, hottest frames, the program's hottest functions,
-    the stepped instructions, JIT events, artifacts."""
+    """Print ``run``'s summary: problems, instruction count, CPU split, hottest frames, the
+    program's hottest functions, the stepped instructions, JIT events, artifacts."""
     label = run.impl.label if not run.impl.is_oracle else reference(run.program.lang, "node")
     print(f"\n== {run.program.name} [{run.impl.name}: {label}]")
     for problem in run.problems:
         print("  error    " + problem.replace("\n", "\n           "))
+    if run.instructions is not None:
+        print(f"  count    {counters.human(run.instructions)} instructions (one plain run)")
     profile = analyze(run) if "samply" in what and run.profile.is_file() else None
     if profile is not None:
         print(f"  cpu      {profile.total / 1e6:.3f} s in {profile.samples} samples")
         if not run.impl.is_oracle:
             split = [(bucket, profile.buckets[bucket]) for bucket in BUCKETS if profile.buckets[bucket]]
-            print("  split    " + " · ".join(f"{bucket} {percent(time, profile.total).strip()}"
-                                             for bucket, time in split))
+            # The plain run has no profiler hooks: the other buckets share its count.
+            counted = profile.total - profile.buckets["profiler hooks"]
+            scale = run.instructions / counted if run.instructions is not None and counted else None
+            print("  split    " + " · ".join(
+                f"{bucket} {percent(time, profile.total).strip()}"
+                + (f" ≈{counters.human(time * scale)}" if scale and bucket != "profiler hooks" else "")
+                for bucket, time in split))
         # x2's buckets only: the reference's leaves are merged across them.
         leaves = profile.leaves
         if run.impl.is_oracle:
@@ -937,15 +990,17 @@ def steps_run(run: Run, warmup: float, count: int, timeout: float) -> None:
 
 
 def profile_run(run: Run, args: argparse.Namespace, what: set[str], samply: str) -> None:
-    """Record ``run``'s profile, then its listings and JIT events, then its VM stack samples, then
-    its single steps, as ``what`` asks and with ``args``' rate, iterations, warm-up, steps and
-    timeout."""
+    """Record ``run``'s profile, then count a plain run, then its listings and JIT events, then its
+    VM stack samples, then its single steps, as ``what`` asks and with ``args``' rate, iterations,
+    warm-up, steps and timeout."""
     if "samply" in what:
         perf = [] if run.impl.is_oracle else ["--jit-perf"]
         cmd = [samply, "record", "--save-only", "--no-open", "--unstable-presymbolicate",
                "--rate", str(args.rate), "--iteration-count", str(args.iterations), "-o", str(run.profile), "--",
                *run.interpreter(), *perf]
         execute("profile run", cmd, run, run.output, None, args.timeout * args.iterations)
+    if "count" in what:
+        count_run(run, args.timeout)
     dumps = [kind for kind in DUMPS if kind in what]
     if run.jitted and dumps:
         cmd = [*run.interpreter(), f"--jit-dump={','.join(dumps)}"]
@@ -968,9 +1023,11 @@ def main() -> int:
     parser.add_argument("--out", type=Path, help="output directory (default target/profile/<time>)")
     parser.add_argument("--what", default=",".join(DEFAULT_WHAT),
                         help=f"comma list of outputs, from {', '.join(WHAT)} (default all but steps)")
-    parser.add_argument("--rate", type=int, default=4000, help="samples per second (default 4000)")
+    parser.add_argument("--rate", type=int, default=4000,
+                        help="samples per second (default 4000); more samples refine the split, not the count")
     parser.add_argument("--iterations", type=int, default=1,
-                        help="profile this many runs of each program into one profile (default 1)")
+                        help="profile this many runs of each program into one profile (default 1); "
+                             "more samples refine the split, not the count")
     parser.add_argument("--steps", type=int, default=4000,
                         help="instructions captured by --what=steps (default 4000)")
     parser.add_argument("--warmup", type=float, default=1.0,

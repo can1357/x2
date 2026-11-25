@@ -1,4 +1,17 @@
-"""Drive persistent interpreters for micro-benchmark implementations."""
+"""Drive persistent interpreters for micro-benchmark implementations.
+
+The parent sends each request (JSON metadata, then the source bytes) over a socket. Under a clock
+(``cpu``, ``wall``) the child replies with two nanosecond durations it measured: compilation and
+execution. Counting ``instructions``, the parent reads the child's counter (``counters.Live``) at
+three boundaries the child signals: a byte before compiling and a byte after it, at each of which
+the child blocks until the parent acknowledges with a byte, then the reply (two zeros) once
+execution has finished and its output is flushed. Compilation is the count between the first two
+reads, execution the count between the last two. Each phase also carries a fixed overhead: one
+handshake (the signal's write returning, the acknowledgement's read blocking; on macOS the
+kernel's syscalls and context switches too) and the worker's own bookkeeping. An empty program
+reads about 50k instructions per phase on macOS and 20k to 50k on Linux: noise against a
+snippet's execution (hundreds of millions), a visible share of a small program's compilation.
+"""
 
 import json
 import os
@@ -16,11 +29,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import bench
+import counters
 import oracle
 
 CHILD = Path(__file__).resolve().with_name("micro_worker_child.py")
 JS_CHILD = CHILD.with_name("micro_worker_child.cjs")
-TIMINGS = struct.Struct("!QQ")  # parse+compile ns, exec ns; only successful runs reply
+TIMINGS = struct.Struct("!QQ")  # parse+compile ns, exec ns (zeros when counting); only successful runs reply
+ACK = b"\0"  # a phase boundary signalled by the child, and the parent's acknowledgement
 # Languages by the suffixes x2 compiles as each (`vm::program::is_ts_or_js_file`), the first one
 # naming snippet files; a program with any other suffix is Python.
 LANGS = {"py": (".py",), "js": (".js", ".mjs", ".cjs"), "ts": (".ts", ".mts", ".cts")}
@@ -101,10 +116,11 @@ class Program:
 
 @dataclass(frozen=True)
 class Sample:
-    """One successful execution, with phase durations and raw stdout for oracle validation."""
+    """One successful execution, with the cost of each phase in the worker's metric (nanoseconds
+    or instructions) and raw stdout for oracle validation."""
 
-    parse_ns: int
-    eval_ns: int
+    parse_cost: int
+    eval_cost: int
     stdout: bytes
 
 
@@ -152,8 +168,8 @@ class Worker:
         self.resources.close()
 
     def sample(self, program: Program, source: bytes, timeout: float) -> Sample:
-        """Start a new interpreter for each isolated check or timed run, outside the clocks; a
-        self-timing program's reported duration replaces its execution time."""
+        """Start a new interpreter for each isolated check or measured run, outside the measured
+        phases; a self-timing program's reported duration replaces its execution time."""
         if program.fresh_worker:
             with _Process(self.command, self.env, self.metric) as fresh:
                 got = fresh.sample(program, source, timeout)
@@ -164,17 +180,19 @@ class Worker:
         if program.timing is None:
             return got
         eval_ns, stdout = program.timing(got.stdout)
-        return Sample(got.parse_ns, eval_ns, stdout)
+        return Sample(got.parse_cost, eval_ns, stdout)
 
 
 class _Process:
-    """One live benchmark interpreter and its control and output descriptors."""
+    """One live benchmark interpreter, its control and output descriptors, and when counting
+    instructions its counter."""
 
     def __init__(self, command: list[str], env: dict[str, str], metric: str) -> None:
         self.command = command
         self.env = env
         self.metric = metric
         self.resources = ExitStack()
+        self.counter: counters.Live | None = None
 
     def __enter__(self) -> "_Process":
         try:
@@ -190,6 +208,8 @@ class _Process:
                                              stdin=subprocess.DEVNULL, stdout=self.stdout, stderr=self.stderr,
                                              pass_fds=(fd,), start_new_session=True)
                 self.resources.callback(self._stop)
+                if self.metric == "instructions":
+                    self.counter = self.resources.enter_context(counters.Live(self.proc.pid))
         except OSError as exc:
             self.resources.close()
             raise WorkerError("worker error", f"cannot start worker: {exc}") from exc
@@ -216,6 +236,16 @@ class _Process:
                 raise TimeoutError
             return left
 
+        def receive(size: int) -> bytes:
+            data = bytearray()
+            while len(data) < size:
+                self.control.settimeout(remaining())
+                chunk = self.control.recv(size - len(data))
+                if not chunk:
+                    raise EOFError
+                data.extend(chunk)
+            return bytes(data)
+
         try:
             metadata = json.dumps({"path": str(program.path.resolve()), "args": program.args,
                                    "cwd": str(program.cwd.resolve()), "env": program.env,
@@ -225,14 +255,16 @@ class _Process:
             self.control.sendall(len(metadata).to_bytes(8, "big") + metadata)
             self.control.settimeout(remaining())
             self.control.sendall(len(source).to_bytes(8, "big") + source)
-            reply = bytearray()
-            while len(reply) < TIMINGS.size:
-                self.control.settimeout(remaining())
-                chunk = self.control.recv(TIMINGS.size - len(reply))
-                if not chunk:
-                    raise EOFError
-                reply.extend(chunk)
-            return TIMINGS.unpack(reply)
+            if self.counter is None:
+                return TIMINGS.unpack(receive(TIMINGS.size))
+            counts = []
+            for _ in range(2):  # before and after compiling, the child blocked on our ACK
+                receive(len(ACK))
+                counts.append(self.counter.read())
+                self.control.sendall(ACK)
+            receive(TIMINGS.size)
+            finished = self.counter.read()
+            return counts[1] - counts[0], finished - counts[1]
         except (EOFError, ConnectionError):
             status = self.proc.wait(timeout=remaining())
             self.stderr.seek(max(0, os.fstat(self.stderr.fileno()).st_size - 1000))
@@ -243,14 +275,14 @@ class _Process:
     def sample(self, program: Program, source: bytes, timeout: float) -> Sample:
         """Run a source once, bounding execution and the protocol exchange."""
         try:
-            parse_ns, eval_ns = self._exchange(program, source, time.monotonic() + timeout)
+            parse_cost, eval_cost = self._exchange(program, source, time.monotonic() + timeout)
             self.stdout.seek(0)
             output = self.stdout.read(os.fstat(self.stdout.fileno()).st_size)
             # The child flushed both streams before replying and is awaiting its next command.
             for stream in (self.stdout, self.stderr):
                 stream.seek(0)
                 stream.truncate()
-            return Sample(parse_ns, eval_ns, output)
+            return Sample(parse_cost, eval_cost, output)
         except (TimeoutError, subprocess.TimeoutExpired):
             self.resources.close()
             raise WorkerError("timeout", f"worker timed out after {timeout:g}s") from None

@@ -12,6 +12,11 @@
 // cache), so compiling the same text again costs a lookup, not a parse. Each request therefore
 // appends a comment naming the request after stripping types (Bun's transpiler drops comments),
 // and every timed compilation parses and compiles the program as the first one did.
+//
+// Counting instructions, the parent reads this process's counter instead: `mark` writes a byte
+// before and after compilation and blocks until the parent, having read the counter, writes one
+// back; execution ends at the reply. Each phase carries the fixed tail and head of one handshake
+// (`writeSync` returning, `readSync` blocking).
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -23,9 +28,21 @@ const fd = Number(descriptor);
 const WRAPPER = ["exports", "require", "module", "__filename", "__dirname"];
 const transpiler = typeof Bun === "undefined" ? null : new Bun.Transpiler({ loader: "ts" });
 const stripTypes = transpiler === null ? stripTypeScriptTypes : (text) => transpiler.transformSync(text);
-const clock = metric === "cpu"
-  ? () => { const { user, system } = process.cpuUsage(); return BigInt(user + system) * 1000n; }
-  : () => process.hrtime.bigint();
+const counting = metric === "instructions";
+const clock = counting
+  ? () => 0n
+  : metric === "cpu"
+    ? () => { const { user, system } = process.cpuUsage(); return BigInt(user + system) * 1000n; }
+    : () => process.hrtime.bigint();
+const ack = Buffer.alloc(1);
+
+/** A compilation boundary: the clock, or when counting a handshake with the parent. */
+function mark() {
+  if (!counting) return clock();
+  fs.writeSync(fd, ack);
+  if (fs.readSync(fd, ack, 0, 1, null) !== 1) throw new Error("benchmark parent went away");
+  return 0n;
+}
 
 /** Up to `size` bytes from the control FD; fewer only at end of file. */
 function read(size) {
@@ -69,10 +86,10 @@ function serve() {
   process.argv = [runtime, file, ...args];
   const text = source.toString("utf8");
   const marker = `\n// micro_worker request ${++requests}\n`;
-  const start = clock();
+  const start = mark();
   const script = (/\.[cm]?ts$/i.test(file) ? stripTypes(text) : text) + marker;
   const body = vm.compileFunction(script, WRAPPER, { filename: file });
-  const compiled = clock();
+  const compiled = mark();
   running = [start, compiled];
   const module = { exports: {} };
   body.call(module.exports, module.exports, createRequire(file), module, file, path.dirname(file));

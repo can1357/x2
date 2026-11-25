@@ -1,8 +1,9 @@
-"""Benchmark kernels: check results against the oracle, then measure time and peak RSS.
+"""Benchmark kernels: check results against the oracle, then measure their cost and peak RSS.
 
-Usage: bench.py [KERNEL ...] [--impls oracle,match,threaded] [--x2 PATH] [--runs N]
+Usage: bench.py [KERNEL ...] [--impls oracle,match,threaded] [--x2 PATH]
+                [--metric instructions|cpu|wall] [--runs N]
                 [--timeout S] [--tag TAG] [--no-record] [--baseline-tag TAG]
-                [--require-faster K,K|all] [--require-under K=SECONDS ...] [--require-geomean X]
+                [--require-faster K,K|all] [--require-under K=LIMIT ...] [--require-geomean X]
                 [--no-quicken] [--deopt-stress] [--deopt-seed N]
                 [--cache-stats] [--require-hit-rate KIND=RATE ...] [--gc-stats]
                 [--no-hot] [--require-rss-at-most-oracle K,K|all]
@@ -19,10 +20,18 @@ interpreter alone), ``match`` and ``threaded`` (the interpreter alone with ``--d
 ``--x2-no-hot`` (default ``target/no-hot/release/x2``), built without hot counters
 (``--cfg x2_no_hot`` in ``RUSTFLAGS``, ``CARGO_TARGET_DIR=target/no-hot``; see
 ``bench/README.md``), run as the interpreter alone. Every implementation must print
-exactly the oracle's stdout first; then each runs ``--runs`` times, interleaved,
-and the best wall time and the largest peak RSS are kept; every timed run must
-also print the oracle's stdout with exit status 0. The x2 binaries' paths and
-build times head the output; when one changes on disk during the run, timing
+exactly the oracle's stdout first (a run that also warms every cache); then each runs
+``--runs`` times, interleaved, and the best value of ``--metric`` and the largest peak
+RSS are kept; every measured run must also print the oracle's stdout with exit status 0.
+``--metric`` is ``instructions`` (default: instructions retired, counted by ``counters``;
+one run reproduces within a fraction of a percent, so ``--runs`` defaults to 1), ``cpu``
+(user + system time) or ``wall`` (``--runs`` defaults to 5 for both, and runs start as
+before, uncounted). Every measured run yields wall and CPU time, and instructions under
+``instructions``; the best of each is recorded. Dies when the metric is ``instructions``
+and counters do not work. The table, speedups, geomeans and
+every ``--require-*`` threshold but the RSS one compare the chosen metric (gates pass
+``--metric=wall``: their thresholds are seconds and wall-clock speedups). The x2 binaries'
+paths and build times head the output; when one changes on disk during the run, measuring
 stops, nothing is recorded and the exit status is 1. One JSON line per
 measurement is appended to ``bench/history.jsonl``. Thresholds apply to every
 x2 implementation measured and compare with the oracle measured in the same run.
@@ -49,13 +58,16 @@ every x2 implementation, a twin with ``FLAG`` appended (recorded with its flags)
 speed is at least ``1 - X`` times its twin's. ``--require-geomean-within=IMPL:X``
 asserts that every other x2 implementation's geometric-mean speed is at least
 ``1 - X`` times IMPL's, over the kernels both measured (Gate 9:
-``--impls=nojit,x2-no-hot --require-geomean-within=x2-no-hot:0.02`` bounds what the
+``--impls=nojit,x2-no-hot --metric=wall --require-geomean-within=x2-no-hot:0.02`` bounds what the
 hot counters cost; ``--no-hot`` cannot, since it only stops counters from tripping).
 ``--require-speedup-over=IMPL:X:KERNELS`` asserts that every other x2 implementation is at
 least X times faster than IMPL on each listed kernel (or ``all``), and
-``--require-kernel-within=IMPL:FRACTION`` that every other x2 implementation takes at most
-``1 + FRACTION`` times IMPL's time on every kernel (Gate 13: ``--impls=nojit,jit
+``--require-kernel-within=IMPL:FRACTION`` that every other x2 implementation costs at most
+``1 + FRACTION`` times IMPL's on every kernel (Gate 13: ``--impls=nojit,jit --metric=wall
 --require-speedup-over=nojit:2:count_loop,nbody,... --require-kernel-within=nojit:0.02``).
+``--require-under=KERNEL=LIMIT`` takes seconds, or with ``instructions`` a count (``400M``).
+``--baseline-tag`` compares with the tagged run's recorded value of the same metric and fails
+when that run did not record it (lines from before ``--metric`` hold only ``seconds``).
 """
 
 import argparse
@@ -74,6 +86,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import cachestats
+import counters
 import gcstats
 import oracle
 from run import deopt_seed
@@ -92,6 +105,8 @@ IMPLS = {"oracle": [], "x2": [], "default": [], "nojit": INTERP,
 NO_HOT = "x2-no-hot"
 MAX_LINES = 3
 SIZE_RANGE = (0.4, 1.0)
+# ``--metric`` choices and the history field holding each one's value (``seconds`` is wall time).
+METRICS = {"instructions": "instructions", "cpu": "cpu_seconds", "wall": "seconds"}
 
 
 @dataclass
@@ -101,7 +116,10 @@ class Impl:
     name: str
     cmd: list[str]
     flags: list[str]
-    seconds: dict[str, float] = field(default_factory=dict)
+    cost: dict[str, float] = field(default_factory=dict)  # per kernel: the best value of ``--metric``
+    wall: dict[str, float] = field(default_factory=dict)  # per kernel: the best wall time
+    cpu: dict[str, float] = field(default_factory=dict)  # per kernel: the least CPU time
+    instructions: dict[str, int] = field(default_factory=dict)  # per kernel, when counted: the fewest
     rss: dict[str, int] = field(default_factory=dict)
     stats: cachestats.Totals = field(default_factory=dict)
     gc: dict[str, dict[str, int | list[int]]] = field(default_factory=dict)
@@ -142,6 +160,11 @@ class Measurement:
     cpu: float
     rss: int
     timed_out: bool
+    instructions: int | None = None
+
+    def value(self, metric: str) -> float:
+        """This run's value of ``metric`` (a ``METRICS`` key)."""
+        return {"instructions": self.instructions, "cpu": self.cpu, "wall": self.seconds}[metric]
 
 
 class BinaryWatch:
@@ -191,18 +214,22 @@ def bench_env(impl: "Impl") -> dict[str, str]:
 
 
 def measure(cmd: list[str], timeout: float, env: dict[str, str] | None = None,
-            cwd: Path = oracle.ROOT) -> Measurement:
-    """Run ``cmd`` once in ``cwd``, reporting wall time, the child's CPU time (user + system) and its peak resident set size in bytes."""
+            cwd: Path = oracle.ROOT, count: bool = False) -> Measurement:
+    """Run ``cmd`` once in ``cwd``, reporting wall time, the child's CPU time (user + system), its peak
+    resident set size in bytes and, with ``count``, the instructions it retired (see ``counters``)."""
     linux = sys.platform == "linux"
     if linux and not os.access(GNU_TIME, os.X_OK):
         oracle.die(f"{GNU_TIME} (GNU time) is needed to measure peak RSS on Linux; install the `time` package")
     with tempfile.TemporaryFile() as stderr, tempfile.NamedTemporaryFile("r") as report:
         launcher = [str(GNU_TIME), "--format=%M", f"--output={report.name}"] if linux else []
+        popen = {"cwd": cwd, "env": env or oracle.child_env(), "stdout": subprocess.PIPE, "stderr": stderr,
+                 "start_new_session": linux}
         start = time.perf_counter()
-        # On Linux the run is GNU time's child: a session of its own lets a timeout kill both.
-        proc = subprocess.Popen([*launcher, *cmd], cwd=cwd, env=env or oracle.child_env(),
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr,
-                                start_new_session=linux)
+        # On Linux the run is GNU time's child: a session of its own lets a timeout kill both. Counted,
+        # GNU time is the process counted from its exec, and the count includes its own few
+        # instructions besides its child's: a constant, the same for every implementation.
+        proc = (counters.launch([*launcher, *cmd], **popen) if count
+                else subprocess.Popen([*launcher, *cmd], stdin=subprocess.DEVNULL, **popen))
         def kill_session() -> None:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -211,10 +238,15 @@ def measure(cmd: list[str], timeout: float, env: dict[str, str] | None = None,
         killer.start()
         assert proc.stdout is not None
         stdout = proc.stdout.read()
-        _, status, usage = os.wait4(proc.pid, 0)
+        if count:
+            reaped = counters.reap(proc)
+            usage, instructions = reaped.usage, reaped.instructions
+        else:
+            _, status, usage = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            instructions = None
         seconds = time.perf_counter() - start
         killer.cancel()
-        proc.returncode = os.waitstatus_to_exitcode(status)
         proc.stdout.close()
         stderr.seek(0)
         errors = stderr.read()
@@ -228,7 +260,7 @@ def measure(cmd: list[str], timeout: float, env: dict[str, str] | None = None,
             if lines and lines[0].startswith("Command terminated by signal "):
                 proc.returncode = -int(lines[0].rsplit(" ", 1)[1])
     return Measurement(stdout, errors, proc.returncode, seconds, usage.ru_utime + usage.ru_stime, rss,
-                       timed_out=seconds >= timeout)
+                       timed_out=seconds >= timeout, instructions=instructions)
 
 
 def make_impls(spec: str, x2_arg: str, x2_flags: tuple[str, ...] = (),
@@ -381,13 +413,15 @@ def mismatch(shown: str, impl: Impl, got: Measurement, want: Measurement) -> str
 
 
 def time_kernel(path: Path, impls: list[Impl], runs: int, timeout: float, want: Measurement,
-                watch: BinaryWatch) -> list[str]:
-    """Best-of-``runs`` wall time and peak RSS per implementation, runs interleaved across implementations.
+                watch: BinaryWatch, metric: str, count: bool) -> list[str]:
+    """Best-of-``runs`` value of ``metric``, wall time, CPU time, instructions (with ``count``) and
+    peak RSS per implementation, runs interleaved across implementations.
 
-    One untimed run per implementation comes first, so no timed run pays for filling a cold
-    code cache (x2's is keyed to the binary and starts empty after every build). A timed run
+    One unmeasured run per implementation comes first, so no measured run pays for filling a cold
+    code cache (x2's is keyed to the binary and starts empty after every build) or, on macOS,
+    for the page faults whose kernel instructions a cold run's count includes. A measured run
     must exit 0 with the oracle's stdout ``want`` to count; when an x2 binary changes on disk
-    timing stops with that problem.
+    measuring stops with that problem.
     """
     problems = []
     name = path.stem
@@ -395,7 +429,7 @@ def time_kernel(path: Path, impls: list[Impl], runs: int, timeout: float, want: 
         measure([*impl.cmd, str(path)], timeout, bench_env(impl))
     for _ in range(runs):
         for impl in impls:
-            got = measure([*impl.cmd, str(path)], timeout, bench_env(impl))
+            got = measure([*impl.cmd, str(path)], timeout, bench_env(impl), count=count)
             if swapped := watch.changed():
                 return [*problems, swapped]
             if got.exit != 0 or got.timed_out:
@@ -404,7 +438,11 @@ def time_kernel(path: Path, impls: list[Impl], runs: int, timeout: float, want: 
             if got.stdout != want.stdout:
                 problems.append("a timed run: " + mismatch(oracle.rel(path), impl, got, want))
                 continue
-            impl.seconds[name] = min(impl.seconds.get(name, math.inf), got.seconds)
+            impl.cost[name] = min(impl.cost.get(name, math.inf), got.value(metric))
+            impl.wall[name] = min(impl.wall.get(name, math.inf), got.seconds)
+            impl.cpu[name] = min(impl.cpu.get(name, math.inf), got.cpu)
+            if got.instructions is not None:
+                impl.instructions[name] = min(impl.instructions.get(name, got.instructions), got.instructions)
             impl.rss[name] = max(impl.rss.get(name, 0), got.rss)
     return problems
 
@@ -414,16 +452,22 @@ def geomean(values: list[float]) -> float:
     return math.exp(sum(math.log(v) for v in values) / len(values)) if values else math.nan
 
 
-def baseline(tag: str) -> dict[tuple[str, tuple[str, ...], str], float]:
-    """Seconds per (impl, flags, kernel) from the latest history run carrying ``tag``."""
+def baseline(tag: str, metric: str) -> tuple[dict[tuple[str, tuple[str, ...], str], float], str | None]:
+    """The value of ``metric`` per (impl, flags, kernel) from the latest history run carrying ``tag``,
+    or a problem when that run did not record it (lines older than ``--metric`` hold ``seconds`` only)."""
     if not HISTORY.exists():
-        return {}
+        return {}, None
     records = [json.loads(line) for line in HISTORY.read_text(encoding="utf-8").splitlines() if line.strip()]
     tagged = [record for record in records if record.get("tag") == tag]
     if not tagged:
-        return {}
+        return {}, None
     run = tagged[-1]["run"]
-    return {(r["impl"], tuple(r["flags"]), r["kernel"]): r["seconds"] for r in tagged if r["run"] == run}
+    key = METRICS[metric]
+    lines = [r for r in tagged if r["run"] == run]
+    if any(r.get(key) is None for r in lines):
+        return {}, (f"the latest `{tag}` run in bench/history.jsonl ({run}) did not record `{key}`, "
+                    f"so it cannot be compared by {metric}; pass --metric=wall")
+    return {(r["impl"], tuple(r["flags"]), r["kernel"]): r[key] for r in lines}, None
 
 
 def main() -> int:
@@ -433,14 +477,18 @@ def main() -> int:
     parser.add_argument("kernels", nargs="*", help="kernel names (default: all of bench/*.py)")
     parser.add_argument("--impls", default="oracle,match,threaded", help=f"comma list of {', '.join(IMPLS)}")
     parser.add_argument("--x2", default="target/release/x2")
-    parser.add_argument("--runs", type=int, default=5, help="timed runs per implementation (best is kept)")
+    parser.add_argument("--metric", choices=METRICS, default="instructions",
+                        help="what a run costs: instructions retired (default), CPU time or wall time")
+    parser.add_argument("--runs", type=int,
+                        help="measured runs per implementation, best kept (default 1 with instructions, else 5)")
     parser.add_argument("--timeout", type=float, default=300.0)
     parser.add_argument("--tag", help="label stored with each history line (e.g. gate5)")
     parser.add_argument("--no-record", action="store_true", help="do not append to bench/history.jsonl")
     parser.add_argument("--baseline-tag", help="report geometric-mean speedup over the latest run with this tag")
     parser.add_argument("--require-faster", default="", help="kernels (or `all`) where x2 must be at least as fast as the oracle")
-    parser.add_argument("--require-under", action="append", default=[], metavar="KERNEL=SECONDS",
-                        help="x2 must finish KERNEL within SECONDS (best run)")
+    parser.add_argument("--require-under", action="append", default=[], metavar="KERNEL=LIMIT",
+                        help="x2's best run of KERNEL is at most LIMIT: seconds, or with "
+                             "--metric=instructions a count such as 400M")
     parser.add_argument("--require-geomean", type=float, help="minimum geometric-mean speedup of x2 over the oracle")
     parser.add_argument("--no-quicken", action="store_true", help="pass --no-quicken to x2")
     parser.add_argument("--deopt-stress", action="store_true", help="pass --deopt-stress to x2")
@@ -471,6 +519,9 @@ def main() -> int:
     parser.add_argument("--require-kernel-within", metavar="IMPL:FRACTION",
                         help="every other x2 implementation takes at most (1 + FRACTION) x IMPL's time on every kernel")
     args = parser.parse_args()
+    if args.runs is None:
+        args.runs = 1 if args.metric == "instructions" else 5
+    args.runs = max(1, args.runs)
 
     x2_flags = tuple(flag for flag in ("--no-quicken", "--deopt-stress", "--gc-stress", "--gc-verify", "--no-hot")
                       if getattr(args, flag[2:].replace("-", "_")))
@@ -501,6 +552,11 @@ def main() -> int:
         labels = ", ".join(impl.label for impl in impls if not impl.is_oracle)
         print(f"check-only: {len(paths)} kernels, {labels}: {len(problems)} mismatches")
         return 1 if problems else 0
+    # Only the instructions metric counts: wall and cpu runs keep the plain launch (no counting
+    # shim), so their times stay comparable with gate thresholds and earlier history.
+    count = args.metric == "instructions"
+    if count and (missing := counters.unavailable()):
+        oracle.die(f"{missing}; pass --metric=wall to time the kernels instead")
     watch = BinaryWatch(impls)
     for line in watch.header():
         print(line)
@@ -509,7 +565,7 @@ def main() -> int:
         found, want = check_outputs(path, impls, args.timeout)
         problems += found
         if not found:
-            problems += time_kernel(path, impls, max(1, args.runs), args.timeout, want, watch)
+            problems += time_kernel(path, impls, args.runs, args.timeout, want, watch, args.metric, count)
             if swapped := watch.changed():
                 print(f"error: {swapped}")
                 return 1
@@ -526,7 +582,7 @@ def main() -> int:
         problems += within_problems(impls, *within)
     problems += speedup_problems(impls, paths, args.require_speedup_over)
     if args.require_kernel_within is not None:
-        problems += kernel_within_problems(impls, args.require_kernel_within)
+        problems += kernel_within_problems(impls, args.require_kernel_within, args.metric)
     if stats:
         for impl in impls:
             if not impl.is_oracle:
@@ -551,13 +607,15 @@ def record(impls: list[Impl], args: argparse.Namespace) -> None:
     commit = git_commit()
     lines = []
     for impl in impls:
-        for kernel, seconds in impl.seconds.items():
+        for kernel in impl.cost:
             lines.append(json.dumps({
                 "date": now.isoformat(timespec="seconds"), "run": run, "commit": commit, "tag": args.tag,
                 "impl": impl.history_name,
                 "version": oracle.pin() if impl.is_oracle else None,
-                "flags": impl.flags, "kernel": kernel, "seconds": round(seconds, 6),
-                "rss_bytes": impl.rss[kernel], "runs": max(1, args.runs),
+                "flags": impl.flags, "kernel": kernel, "metric": args.metric,
+                "instructions": impl.instructions.get(kernel), "seconds": round(impl.wall[kernel], 6),
+                "cpu_seconds": round(impl.cpu[kernel], 6),
+                "rss_bytes": impl.rss[kernel], "runs": args.runs,
                 "gc": impl.gc.get(kernel),
             }, separators=(",", ":")))
     if lines:
@@ -566,39 +624,53 @@ def record(impls: list[Impl], args: argparse.Namespace) -> None:
         print(f"recorded {len(lines)} measurements in {oracle.rel(HISTORY)} as run {run}")
 
 
+def show(metric: str, value: float) -> str:
+    """A value of ``metric`` for messages: an instruction count (``412.3M``) or seconds (``0.210s``)."""
+    return counters.human(value) if metric == "instructions" else f"{value:.3f}s"
+
+
 def table(impls: list[Impl], paths: list[Path], args: argparse.Namespace) -> list[str]:
-    """Print times, RSS, speedups and the baseline comparison; returns problems."""
+    """Print each kernel's cost by ``--metric`` (with wall time beside it when the metric is not
+    wall), RSS, speedups and the baseline comparison; returns problems."""
     oracle_impl = next((impl for impl in impls if impl.is_oracle), None)
-    print(f"{'kernel':20}" + "".join(f"{impl.label:>36}" for impl in impls))
+    metric = args.metric
+    width = 36 if metric == "wall" else 46
+    noun = {"instructions": "instructions retired", "cpu": "CPU time", "wall": "wall time"}[metric]
+    print(f"metric: {noun}, best of {args.runs} run{'s' if args.runs > 1 else ''}; ratios compare {noun}")
+    print(f"{'kernel':20}" + "".join(f"{impl.label:>{width}}" for impl in impls))
     for path in paths:
         kernel = path.stem
         cells = []
         for impl in impls:
-            if kernel not in impl.seconds:
-                cells.append(f"{'-':>36}")
+            if kernel not in impl.cost:
+                cells.append(f"{'-':>{width}}")
                 continue
             speed = ""
-            if oracle_impl and not impl.is_oracle and kernel in oracle_impl.seconds:
-                speed = f" x{oracle_impl.seconds[kernel] / impl.seconds[kernel]:.2f}"
-            cells.append(f"{impl.seconds[kernel]:9.3f}s {impl.rss[kernel] / (1 << 20):7.1f}MiB{speed:>7}".rjust(36))
+            if oracle_impl and not impl.is_oracle and kernel in oracle_impl.cost:
+                speed = f" x{oracle_impl.cost[kernel] / impl.cost[kernel]:.2f}"
+            wall = "" if metric == "wall" else f" {impl.wall[kernel]:6.3f}s"
+            cells.append(f"{show(metric, impl.cost[kernel]):>10}{wall} {impl.rss[kernel] / (1 << 20):7.1f}MiB"
+                         f"{speed:>7}".rjust(width))
         print(f"{kernel:20}" + "".join(cells))
-        if oracle_impl and kernel in oracle_impl.seconds and not (
-                SIZE_RANGE[0] <= oracle_impl.seconds[kernel] <= SIZE_RANGE[1]):
-            print(f"  note: {kernel} takes {oracle_impl.seconds[kernel]:.3f}s under CPython; "
+        if oracle_impl and kernel in oracle_impl.wall and not (
+                SIZE_RANGE[0] <= oracle_impl.wall[kernel] <= SIZE_RANGE[1]):
+            print(f"  note: {kernel} takes {oracle_impl.wall[kernel]:.3f}s under CPython; "
                   f"kernels are sized for {SIZE_RANGE[0]}-{SIZE_RANGE[1]}s")
     if oracle_impl:
         for impl in impls:
             if not impl.is_oracle:
-                common = [k for k in impl.seconds if k in oracle_impl.seconds]
-                mean = geomean([oracle_impl.seconds[k] / impl.seconds[k] for k in common])
+                common = [k for k in impl.cost if k in oracle_impl.cost]
+                mean = geomean([oracle_impl.cost[k] / impl.cost[k] for k in common])
                 print(f"geomean speedup of {impl.label} over cpython: x{mean:.3f} ({len(common)} kernels)")
     if not args.baseline_tag:
         return []
-    base = baseline(args.baseline_tag)
+    base, unusable = baseline(args.baseline_tag, metric)
+    if unusable:
+        return [unusable]
     problems = []
     for impl in impls:
         key = impl.history_name
-        ratios = [base[(key, tuple(impl.flags), k)] / s for k, s in impl.seconds.items()
+        ratios = [base[(key, tuple(impl.flags), k)] / s for k, s in impl.cost.items()
                   if (key, tuple(impl.flags), k) in base]
         if not ratios:
             problems.append(f"no `{args.baseline_tag}` baseline in bench/history.jsonl for {impl.label}")
@@ -616,13 +688,15 @@ def check_thresholds(impls: list[Impl], paths: list[Path], args: argparse.Namesp
     selected = {path.stem for path in paths}
     faster = selected if args.require_faster == "all" else {
         name.strip() for name in args.require_faster.split(",") if name.strip()}
+    metric = args.metric
     limits = {}
     for item in args.require_under:
-        kernel, _, seconds = item.partition("=")
+        kernel, _, limit = item.partition("=")
+        scale = {"k": 1e3, "M": 1e6, "G": 1e9}.get(limit[-1:], 1) if metric == "instructions" else 1
         try:
-            limits[kernel] = float(seconds)
+            limits[kernel] = float(limit[:-1] if scale != 1 else limit) * scale
         except ValueError:
-            problems.append(f"--require-under wants KERNEL=SECONDS, got {item!r}")
+            problems.append(f"--require-under wants KERNEL=LIMIT, got {item!r}")
     for kernel in sorted((faster | limits.keys()) - selected):
         problems.append(f"threshold names kernel {kernel!r}, which was not run")
     lean = selected if args.require_rss_at_most_oracle == "all" else {
@@ -638,19 +712,20 @@ def check_thresholds(impls: list[Impl], paths: list[Path], args: argparse.Namesp
                 problems.append(f"{kernel} [{impl.label}]: peak RSS {mine / (1 << 20):.1f}MiB exceeds "
                                 f"cpython's {theirs / (1 << 20):.1f}MiB")
         for kernel in sorted(faster & selected):
-            mine, theirs = impl.seconds.get(kernel), oracle_impl.seconds.get(kernel) if oracle_impl else None
+            mine, theirs = impl.cost.get(kernel), oracle_impl.cost.get(kernel) if oracle_impl else None
             if mine is None or theirs is None:
                 problems.append(f"{kernel} [{impl.label}]: no measurement to compare")
             elif mine > theirs:
-                problems.append(f"{kernel} [{impl.label}]: {mine:.3f}s is slower than cpython's {theirs:.3f}s")
+                problems.append(f"{kernel} [{impl.label}]: {show(metric, mine)} exceeds cpython's "
+                                f"{show(metric, theirs)}")
         for kernel, limit in sorted(limits.items()):
-            mine = impl.seconds.get(kernel)
+            mine = impl.cost.get(kernel)
             if kernel in selected and (mine is None or mine > limit):
-                shown = "no measurement" if mine is None else f"{mine:.3f}s"
-                problems.append(f"{kernel} [{impl.label}]: {shown}, required at most {limit:g}s")
+                shown = "no measurement" if mine is None else show(metric, mine)
+                problems.append(f"{kernel} [{impl.label}]: {shown}, required at most {show(metric, limit)}")
         if args.require_geomean is not None and oracle_impl:
-            common = [k for k in impl.seconds if k in oracle_impl.seconds]
-            mean = geomean([oracle_impl.seconds[k] / impl.seconds[k] for k in common])
+            common = [k for k in impl.cost if k in oracle_impl.cost]
+            mean = geomean([oracle_impl.cost[k] / impl.cost[k] for k in common])
             if not common or len(common) < len(selected) or not mean >= args.require_geomean:
                 problems.append(f"[{impl.label}]: geomean speedup x{mean:.3f} over {len(common)}/{len(selected)} "
                                 f"kernels, required x{args.require_geomean:g} over all")
@@ -661,11 +736,11 @@ def variant_problems(twins: list[tuple[Impl, Impl]], cost: float | None) -> list
     """Print each x2 implementation's geomean speed relative to its ``--variant`` twin; check ``cost``."""
     problems = []
     for impl, twin in twins:
-        common = [k for k in impl.seconds if k in twin.seconds]
+        common = [k for k in impl.cost if k in twin.cost]
         if not common:
             problems.append(f"[{impl.label}] vs [{twin.label}]: no common measurements")
             continue
-        ratio = geomean([twin.seconds[k] / impl.seconds[k] for k in common])
+        ratio = geomean([twin.cost[k] / impl.cost[k] for k in common])
         print(f"geomean speed of {impl.label} relative to {twin.label}: x{ratio:.4f} ({len(common)} kernels)")
         if cost is not None and not ratio >= 1.0 - cost:
             problems.append(f"[{impl.label}]: x{ratio:.4f} of [{twin.label}]'s speed, "
@@ -700,11 +775,11 @@ def within_problems(impls: list[Impl], reference: Impl, cost: float) -> list[str
     for impl in impls:
         if impl is reference or impl.is_oracle:
             continue
-        common = [k for k in impl.seconds if k in reference.seconds]
+        common = [k for k in impl.cost if k in reference.cost]
         if not common:
             problems.append(f"[{impl.label}] vs [{reference.label}]: no common measurements")
             continue
-        ratio = geomean([reference.seconds[k] / impl.seconds[k] for k in common])
+        ratio = geomean([reference.cost[k] / impl.cost[k] for k in common])
         print(f"geomean speed of {impl.label} relative to {reference.label}: x{ratio:.4f} ({len(common)} kernels)")
         if not ratio >= 1.0 - cost:
             problems.append(f"[{impl.label}]: x{ratio:.4f} of [{reference.label}]'s speed, "
@@ -742,7 +817,7 @@ def speedup_problems(impls: list[Impl], paths: list[Path], specs: list[str]) -> 
             if impl is reference or impl.is_oracle:
                 continue
             for kernel in sorted(wanted & selected):
-                base, mine = reference.seconds.get(kernel), impl.seconds.get(kernel)
+                base, mine = reference.cost.get(kernel), impl.cost.get(kernel)
                 if base is None or mine is None:
                     problems.append(f"{kernel} [{impl.label}]: no measurement to compare with {reference.label}")
                     continue
@@ -754,9 +829,9 @@ def speedup_problems(impls: list[Impl], paths: list[Path], specs: list[str]) -> 
     return problems
 
 
-def kernel_within_problems(impls: list[Impl], spec: str) -> list[str]:
-    """Check ``--require-kernel-within=IMPL:FRACTION``: no kernel of another x2 implementation is
-    more than FRACTION slower than IMPL's."""
+def kernel_within_problems(impls: list[Impl], spec: str, metric: str) -> list[str]:
+    """Check ``--require-kernel-within=IMPL:FRACTION``: no kernel of another x2 implementation
+    costs more than ``1 + FRACTION`` times IMPL's by ``metric``."""
     name, _, fraction = spec.partition(":")
     try:
         cost = float(fraction)
@@ -767,13 +842,13 @@ def kernel_within_problems(impls: list[Impl], spec: str) -> list[str]:
     for impl in impls:
         if impl is reference or impl.is_oracle:
             continue
-        for kernel, base in sorted(reference.seconds.items()):
-            mine = impl.seconds.get(kernel)
+        for kernel, base in sorted(reference.cost.items()):
+            mine = impl.cost.get(kernel)
             if mine is None:
                 problems.append(f"{kernel} [{impl.label}]: no measurement to compare with {reference.label}")
             elif mine > base * (1.0 + cost):
-                problems.append(f"{kernel} [{impl.label}]: {mine:.3f}s is more than {cost:.0%} slower than "
-                                f"[{reference.label}]'s {base:.3f}s")
+                problems.append(f"{kernel} [{impl.label}]: {show(metric, mine)} is more than {cost:.0%} above "
+                                f"[{reference.label}]'s {show(metric, base)}")
     return problems
 
 

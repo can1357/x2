@@ -43,14 +43,14 @@ const USAGE: &str = "usage: cargo x <command> [args]
   capi-test [name ...] [flags]    C API test extensions: x2 vs oracle (--mode=M --gc-stress --gc-verify --driver D --keep-going)
   capi-sync [--check|--record|--force]  rebuild/check capi/include from the oracle + capi/PATCHES, regenerate C API export lists
   fuzz [flags]                    differential random programs; --count N --seed S --level 1-6
-  bench [kernel ...] [flags]      check and time bench/ kernels; appends to bench/history.jsonl
+  bench [kernel ...] [flags]      check and measure bench/ kernels (instructions by default); appends to bench/history.jsonl
   micro [name|path ...] [flags]   live table of x2 against the oracle on bench/micro/ snippets (or any
-                                  programs) with start-up-corrected multipliers; records nothing
+                                  programs) by instructions retired (or --metric=wall|cpu); records nothing
   plb [problem[/variant] ...] [flags]  estimated Programming Language Benchmarks standing of x2
                                   against V8 and LuaJIT, from published results; records nothing
-  profile [name|path ...] [flags] samply profile, JIT listings and `[jit]` events of programs chosen
-                                  as micro chooses them, with a hottest-frames report; files in
-                                  target/profile/<time>/
+  profile [name|path ...] [flags] samply profile, instruction count, JIT listings and `[jit]` events of
+                                  programs chosen as micro chooses them, with a hottest-frames report;
+                                  files in target/profile/<time>/
   ops [op ...] [flags]            instructions (or --metric=cpu CPU time) per JavaScript operation in
                                   each x2 tier against bun or node in the matching mode; records nothing
   asm <crate> <symbol-substring> [--target TRIPLE]

@@ -7,12 +7,14 @@ Each OP (default: all of ``OPS``; a name selects every op it is a prefix of) is 
 of N2 iterations in a fresh process. (count(N2) - count(N1)) / (N2 - N1) is the cost of one
 iteration, the loop's own increment and compare included; start-up and JIT compilation cancel.
 
-``--metric=instructions`` (the default) counts user-mode instructions retired: ``/usr/bin/time
--l`` on macOS, ``perf stat`` on Linux. They barely depend on machine load, so builds compare on a
-busy machine; each cell is the smaller of two measurements, since JIT and GC timing still move
-them by a few instructions. They do not see how fast the instructions run (cache misses, long
-dependency chains, divisions): ``--metric=cpu`` measures the process's user plus system CPU time
-instead (``wait4``, microsecond resolution), in nanoseconds per iteration. A first pair at the
+``--metric=instructions`` (the default) counts instructions retired (``counters.py``: the whole
+task's, kernel included, from ``proc_pid_rusage`` on macOS; user-mode ``instructions:u`` from
+``perf_event_open`` on Linux). They barely depend on machine load, so builds compare on a busy
+machine; each cell is the smaller of two measurements, since JIT and GC timing still move them by
+a few instructions. Across implementations a count is a proxy: an instruction of one costs no
+more than one of another only on average. Counts do not see how fast the instructions run (cache
+misses, long dependency chains, divisions): ``--metric=cpu`` measures the process's user plus
+system CPU time instead (``wait4``, microsecond resolution), in nanoseconds per iteration. A first pair at the
 default sizes estimates every implementation's cost; N2 then grows until the difference costs
 about ``--seconds`` (default 0.3) of CPU in the fastest implementation of the tier and at most
 four times that in the slowest, and each cell is the median of ``--repeat`` (default 5) pairs.
@@ -32,10 +34,13 @@ import re
 import shutil
 import statistics
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
+import counters
+
+# Whether instructions can be counted here; CPU time is measured either way.
+COUNTING = counters.unavailable() is None
 N1, N2 = 200_000, 1_200_000
 # The most iterations a CPU-time run sizes a loop to, and the least nanoseconds per iteration it
 # assumes (a cycle at 4 GHz), so a near-free op does not size its loop past what runs in seconds.
@@ -125,24 +130,25 @@ def source(op, n):
 
 
 def count(cmd, env, metric):
-    """`cmd`'s cost in `metric` (user-mode instructions retired, or user plus system CPU
-    nanoseconds) and its stdout, or (None, output) when it failed."""
-    env = {**os.environ, **(env or {})}
-    if metric == "cpu":
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, text=True)
+    """`cmd`'s cost in `metric` (instructions retired, or user plus system CPU nanoseconds) and
+    its stdout, or (None, output) when it failed. Both come from one counted run; CPU time needs
+    no counter, so without one it comes from a plain run."""
+    popen = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL, "env": {**os.environ, **(env or {})},
+             "text": True}
+    if metric == "cpu" and not COUNTING:
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, **popen)
         out = p.stdout.read()
         _, status, usage = os.wait4(p.pid, 0)
         p.returncode = os.waitstatus_to_exitcode(status)
-        return ((usage.ru_utime + usage.ru_stime) * 1e9 if p.returncode == 0 else None), out
-    if sys.platform == "darwin":
-        p = subprocess.run(["/usr/bin/time", "-l", *cmd], capture_output=True, text=True, env=env)
-        m = re.search(r"(\d+)\s+instructions retired", p.stderr)
+        instructions = None
     else:
-        with tempfile.NamedTemporaryFile("r", suffix=".perf") as stat:
-            p = subprocess.run(["perf", "stat", "-x,", "-e", "instructions:u", "-o", stat.name, *cmd],
-                               capture_output=True, text=True, env=env)
-            m = re.search(r"^(\d+),[^\n]*instructions", stat.read(), re.M)
-    return (int(m.group(1)) if m and p.returncode == 0 else None), p.stdout
+        p = counters.launch(cmd, **popen)
+        out = p.stdout.read()
+        reaped = counters.reap(p)
+        usage, instructions = reaped.usage, reaped.instructions
+    if p.returncode:
+        return None, out
+    return ((usage.ru_utime + usage.ru_stime) * 1e9 if metric == "cpu" else instructions), out
 
 
 def label(path):
@@ -197,6 +203,8 @@ def main():
                         help="cpu: CPU seconds the fastest implementation spends in the measured difference")
     parser.add_argument("--repeat", type=int, default=5, help="cpu: pairs per cell (the median is shown)")
     args = parser.parse_args()
+    if args.metric == "instructions" and (reason := counters.unavailable()):
+        parser.error(f"{reason}; --metric=cpu measures CPU time instead")
     builds = args.x2 or ["target/release/x2"]
     tiers = args.tiers.split(",")
     if unknown := [t for t in tiers if t not in TIERS]:

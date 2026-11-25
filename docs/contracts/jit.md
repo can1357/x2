@@ -86,7 +86,7 @@ build's:
 
 ```sh
 RUSTFLAGS="--cfg x2_no_hot" CARGO_TARGET_DIR=target/no-hot cargo build --release -p cli
-cargo x bench --impls=x2,x2-no-hot --tag=gate9 --runs=10 --require-geomean-within=x2-no-hot:0.02
+cargo x bench --impls=x2,x2-no-hot --tag=gate9 --metric=wall --runs=10 --require-geomean-within=x2-no-hot:0.02
 ```
 
 `bench.py` prints `geomean speed of x2 relative to x2-no-hot: xR` and the per-kernel times
@@ -328,7 +328,7 @@ cargo test -p vm --test hot --test record                 # counters and recorde
 cargo x corpus --step-reenter --driver=threaded           # §2.10 item 2 still green (interp mode)
 cargo x corpus --step-reenter --driver=match
 RUSTFLAGS="--cfg x2_no_hot" CARGO_TARGET_DIR=target/no-hot cargo build --release -p cli
-cargo x bench --impls=nojit,x2-no-hot --tag=gate9 --runs=10 \
+cargo x bench --impls=nojit,x2-no-hot --tag=gate9 --metric=wall --runs=10 \
   --require-geomean-within=x2-no-hot:0.02               # counter cost <= 2 %
 cargo x gate 9                                            # all of the above, plus the sections check
 ```

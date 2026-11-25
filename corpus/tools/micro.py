@@ -1,7 +1,8 @@
 """Live table of micro-benchmarks: x2 against the pinned CPython and node (or bun), filled in as results arrive.
 
 Usage: micro.py [NAME|PATH ...] [--lang py,js,ts] [--js node|bun] [--plb | --ben [--scale F]]
-                [--impls oracle,static,turbo] [--x2 PATH] [--runs N | --fast] [--metric cpu|wall]
+                [--impls oracle,static,turbo] [--x2 PATH] [--runs N | --fast]
+                [--metric instructions|cpu|wall]
                 [--timeout S]
 
 ``--lang`` (default ``py``) picks the languages: ``py`` (``.py``), ``js`` (``.js``) and ``ts``
@@ -18,6 +19,8 @@ With ``--ben``, run the Python data structure suite of https://ben-chmarks.com/g
 of operations, and those rows report that duration instead of the execution time. Each check
 and sample runs its case twice in a fresh process, a discarded warm-up and then the timed
 repetition, as the site runs each case; ``--runs`` defaults to the site's 2 timed repetitions.
+A reported duration has no instruction count, so ``--ben`` takes ``--metric=wall`` (its default)
+or ``--metric=cpu``.
 
 The oracle column runs Python under the pinned CPython and JavaScript and TypeScript under
 ``node`` from PATH, as ``node FILE`` would: a CommonJS module, TypeScript with its types
@@ -33,17 +36,26 @@ by language and named with its suffix (``call.py``, ``call.js``), and each langu
 ``frontend`` and ``geomean`` rows: a summary never mixes two references.
 
 One worker per implementation receives each program’s source bytes. After a correctness
-check, the workers take turns compiling and executing the source ``--runs`` more times (one with
-``--fast``: quicker, less precise), each time in a fresh ``__main__`` namespace (a fresh module
-function under node). Each worker times compilation (parse + bytecode compilation of the source
-in memory: no file read, no code cache, and under node a text V8's compilation cache has not seen,
-so every sample parses afresh, inner functions lazily as V8 does) and execution separately;
-node's execution lasts until its event loop drains. Each program row shows its best execution
-time. The ``frontend`` row sums the best compilation times across programs; its multiplier compares
-those totals. The geometric mean compares execution alone. Both phases use elapsed time for
-``--plb`` (including waits for child processes) and ``--ben`` (like its drivers' clock),
-otherwise process CPU time, unless overridden by ``--metric``. Neither clock includes
-interpreter startup or worker IPC.
+check, the workers take turns compiling and executing the source ``--runs`` more times, each time
+in a fresh ``__main__`` namespace (a fresh module function under node). Each worker measures
+compilation (parse + bytecode compilation of the source in memory: no file read, no code cache,
+and under node a text V8's compilation cache has not seen, so every sample parses afresh, inner
+functions lazily as V8 does) and execution separately; node's execution lasts until its event
+loop drains. Each program row shows its least execution cost. The ``frontend`` row sums the least
+compilation costs across programs; its multiplier compares those totals. The geometric mean
+compares execution alone.
+
+``--metric`` picks the cost. ``instructions`` (the default for local programs) counts the
+instructions the worker process retires in each phase (``counters.Live``, read at handshakes
+``micro_worker`` describes): every thread, user and kernel mode on macOS; user mode on Linux.
+One counted run reproduces to a fraction of a percent, so ``--runs`` defaults to 1, and
+``--fast`` counts the check run itself (cold: quicker, less precise). Instructions say nothing
+of how fast they run, and one runtime's instruction is not another's work, so the ``×`` against
+CPython or node is a proxy. Clocks: ``wall`` (elapsed time; the default for ``--plb``, whose rows
+wait for child processes a worker's counter does not see, and ``--ben``, like its drivers' clock)
+and ``cpu`` (worker process CPU time) keep the best of ``--runs`` (default 7; one timed run after
+the check with ``--fast``). No metric includes interpreter startup or worker IPC beyond a fixed
+handshake.
 
 Every sample must succeed and print exactly the checking oracle's stdout. Workers persist across
 programs, so imports may already be warm. PLB's HTTP server and ``--ben`` are the exceptions:
@@ -71,6 +83,7 @@ from datetime import datetime
 from pathlib import Path
 
 import bench
+import counters
 import oracle
 from micro_worker import LANGS, RUNTIMES, Program, Sample, Worker, WorkerError, reference
 
@@ -109,17 +122,17 @@ class Style:
 class Cell:
     """One program under one implementation."""
 
-    parse_ns: int | None = None
-    eval_ns: int | None = None
+    parse_cost: int | None = None
+    eval_cost: int | None = None
     runs: int = 0
     error: str | None = None
 
     def record(self, sample: Sample) -> None:
-        """Keep independent best times, not the validated output of each run."""
-        if self.parse_ns is None or sample.parse_ns < self.parse_ns:
-            self.parse_ns = sample.parse_ns
-        if self.eval_ns is None or sample.eval_ns < self.eval_ns:
-            self.eval_ns = sample.eval_ns
+        """Keep the independent least cost of each phase, not the validated output of each run."""
+        if self.parse_cost is None or sample.parse_cost < self.parse_cost:
+            self.parse_cost = sample.parse_cost
+        if self.eval_cost is None or sample.eval_cost < self.eval_cost:
+            self.eval_cost = sample.eval_cost
         self.runs += 1
 
 
@@ -145,7 +158,7 @@ class Board:
     impls: list[bench.Impl]
     oracle_modes: tuple[bool, ...]
     rows: list[Row]
-    runs: int
+    runs: int  # measured runs after each check; 0 measures the check run itself
     metric: str
     x2: Path
     js: str
@@ -193,12 +206,16 @@ class Board:
         self.problems.append(problem)
 
     def ratio(self, row: Row, column: int) -> float | None:
-        """The reference's best evaluation time divided by x2's, if both are nonzero."""
+        """The reference's best evaluation cost divided by x2's, if both are nonzero."""
         base = row.cells[self.reference_column(row.program.lang, column)]
         mine = row.cells[column]
-        if base.error or mine.error or not base.eval_ns or not mine.eval_ns:
+        if base.error or mine.error or not base.eval_cost or not mine.eval_cost:
             return None
-        return base.eval_ns / mine.eval_ns
+        return base.eval_cost / mine.eval_cost
+
+    def amount(self, cost: int) -> str:
+        """A cost in the table's metric: an instruction count or a duration."""
+        return counters.human(cost) if self.metric == "instructions" else duration(cost)
 
     def summary(self, title: str, lang: str) -> str:
         """A summary row's name: ``frontend``, or ``frontend js`` when the table holds several languages."""
@@ -250,12 +267,19 @@ class Board:
         """Title, legend, top border, column titles and the rule below them."""
         s = self.style
         when = self.built.strftime("%H:%M" if self.built.date() == datetime.now().date() else "%Y-%m-%d %H:%M")
-        metric = "process CPU time (excludes child processes)" if self.metric == "cpu" else "wall time"
+        if self.metric == "instructions":
+            runs = ("1 run, the check" if not self.runs else "1 run" if self.runs == 1
+                    else f"fewest of {self.runs} runs")
+            metric = f"instructions retired (excludes child processes), {runs}"
+        else:
+            what = "process CPU time (excludes child processes)" if self.metric == "cpu" else "wall time"
+            metric = f"{what}, best of {self.runs}"
         title = s(f" x2 vs {self.versus}", BOLD) + s(
-            f" · {metric}, best of {self.runs} · {oracle.rel(self.x2)} built {when}", DIM)
+            f" · {metric} · {oracle.rel(self.x2)} built {when}", DIM)
         references = "/".join(self.references)
         measured = "reported timed region" if any(row.program.timing for row in self.rows) else "eval"
-        legend = s(f" programs = {measured} · frontend = Σ best parse+compile · × = {references} ÷ x2", DIM)
+        best = "" if self.runs <= 1 else "best "
+        legend = s(f" programs = {measured} · frontend = Σ {best}parse+compile · × = {references} ÷ x2", DIM)
         reference = self.references[0] if len(self.references) == 1 else "reference"
         if self.first_x2 == 2:
             legend += s(" · JS/TS: jitless / JIT; interpreter-only × uses jitless", DIM)
@@ -283,7 +307,7 @@ class Board:
         return self.join([name, reference, *comparisons, progress])
 
     def row_line(self, row: Row, frame: int) -> str:
-        """One program's best evaluation time on each runtime."""
+        """One program's best evaluation cost on each runtime."""
         name = row.program.name.ljust(self.name_width)
         if not row.done:
             name = self.style(name, BOLD if row.active is not None else DIM)
@@ -292,14 +316,14 @@ class Board:
         return self.result_line(name, timings, ratios, self.progress(row), final=row.done)
 
     def time_cell(self, row: Row, column: int, frame: int) -> str:
-        """Best evaluation time; a spinner marks the active implementation."""
+        """Best evaluation cost; a spinner marks the active implementation."""
         s, cell = self.style, row.cells[column]
         if cell.error:
             return s(f"✗ {cell.error}"[:TIME_WIDTH].rjust(TIME_WIDTH), RED)
-        if cell.eval_ns is None:
+        if cell.eval_cost is None:
             text = "check" if row.active == column and not row.checked else "·"
         else:
-            text = duration(cell.eval_ns)
+            text = self.amount(cell.eval_cost)
         if row.active == column and len(text) < TIME_WIDTH:
             return s(SPINNER[frame % len(SPINNER)], CYAN) + s(text.rjust(TIME_WIDTH - 1), DIM)
         text = text.rjust(TIME_WIDTH)
@@ -334,7 +358,7 @@ class Board:
             return s("check".ljust(PROGRESS_WIDTH), CYAN)
         runs = min((cell.runs for i, cell in enumerate(row.cells)
                     if not cell.error and self.applies(row.program.lang, i)), default=0)
-        filled = round(runs / self.runs * PROGRESS_WIDTH)
+        filled = round(runs / max(1, self.runs) * PROGRESS_WIDTH)
         return s("▰" * filled, CYAN) + s("▱" * (PROGRESS_WIDTH - filled), DIM)
 
     def foot(self) -> list[str]:
@@ -349,7 +373,7 @@ class Board:
         return [*frontends, self.rule("├", "┼", "┤"), *geomeans, self.rule("└", "┴", "┘"), self.status(finished)]
 
     def frontend_line(self, rows: list[Row], name: str) -> str:
-        """Best compilation times of the finished ``rows``, summed per implementation."""
+        """Best compilation costs of the finished ``rows``, summed per implementation."""
         s = self.style
         finished = [row for row in rows if row.done]
         lang = rows[0].program.lang
@@ -358,11 +382,11 @@ class Board:
             total = None
             if not finished or not self.applies(lang, i):
                 text = s("·".rjust(TIME_WIDTH), DIM)
-            elif failed := sum(bool(row.cells[i].error) or row.cells[i].parse_ns is None for row in finished):
+            elif failed := sum(bool(row.cells[i].error) or row.cells[i].parse_cost is None for row in finished):
                 text = s(f"{failed} failed".rjust(TIME_WIDTH), RED)
             else:
-                total = sum(row.cells[i].parse_ns for row in finished)
-                text = duration(total).rjust(TIME_WIDTH)
+                total = sum(row.cells[i].parse_cost for row in finished)
+                text = self.amount(total).rjust(TIME_WIDTH)
             times.append(text)
             totals.append(total)
         ratios = []
@@ -392,7 +416,7 @@ class Board:
         load, cpus = os.getloadavg()[0], os.cpu_count() or 1
         text = s(f" {finished}/{len(self.rows)} programs · {clock(time.monotonic() - self.started)}"
                  f" · load {load:.1f} on {cpus} CPUs", DIM)
-        if load > cpus / 2:
+        if load > cpus / 2 and self.metric != "instructions":
             text += s("  busy machine: repeat before comparing close results", YELLOW)
         return text
 
@@ -601,10 +625,10 @@ def measure_row(board: Board, row: Row, workers: dict[tuple[int, str], Worker | 
                 with board.lock:
                     if expected is None:
                         expected = got.stdout
-                    elif got.stdout != expected:
+                    if got.stdout != expected:
                         board.fail(row, column, "differs", f"{program.name} [{who}]: "
                                    f"printed {got.stdout[:200]!r}, expected {expected[:200]!r}")
-                    elif lap:
+                    elif lap or not board.runs:
                         cell.record(got)
             if expected is None:  # Without a successful oracle check no sample can be validated.
                 with board.lock:
@@ -644,9 +668,10 @@ def run(board: Board, display: Display, timeout: float) -> None:
 
 def measure_table(impls: list[bench.Impl], programs: list[Program], runs: int, metric: str,
                   timeout: float, js: str = "node") -> Board:
-    """Measure ``programs`` under ``impls`` (oracle first) while drawing the table, JavaScript and
-    TypeScript against the ``js`` runtime; returns the finished board. ``plb_standing.py`` reuses
-    it for its harness ratios."""
+    """Measure ``programs`` under ``impls`` (oracle first) by ``metric`` (``instructions``, ``cpu`` or
+    ``wall``) over ``runs`` runs after each check (0: the check run is measured) while drawing the
+    table, JavaScript and TypeScript against the ``js`` runtime; returns the finished board.
+    ``plb_standing.py`` reuses it for its harness ratios."""
     x2 = Path(next(impl.cmd[0] for impl in impls if not impl.is_oracle))
     tty = sys.stdout.isatty()
     terminal = shutil.get_terminal_size()
@@ -655,7 +680,7 @@ def measure_table(impls: list[bench.Impl], programs: list[Program], runs: int, m
         oracle_modes = tuple(sorted({impl.interpreter_only for impl in impls if not impl.is_oracle}))
     columns = [*[impls[0]] * len(oracle_modes), *(impl for impl in impls if not impl.is_oracle)]
     rows = [Row(program, [Cell() for _ in columns]) for program in programs]
-    board = Board(columns, oracle_modes, rows, max(1, runs), metric, x2, js,
+    board = Board(columns, oracle_modes, rows, max(0, runs), metric, x2, js,
                   Style(tty and "NO_COLOR" not in os.environ))
     if tty:
         board.fit(terminal.columns - 1)
@@ -721,25 +746,36 @@ def main() -> int:
     parser.add_argument("--x2", default="target/release/x2")
     rounds = parser.add_mutually_exclusive_group()
     rounds.add_argument("--runs", type=int,
-                        help="timed runs per implementation (best is kept; default 7, 2 with --ben)")
+                        help="measured runs per implementation after the check (the least cost is kept; "
+                             "default 1 counting instructions, 7 timing, 2 with --ben)")
     rounds.add_argument("--fast", action="store_true",
-                        help="one timed run after the check, as --runs=1: quicker, less precise")
-    parser.add_argument("--metric", choices=("cpu", "wall"),
-                        help="wall: elapsed time (default for --plb and --ben); cpu: worker process CPU time "
-                             "(default otherwise)")
+                        help="quicker, less precise: counting instructions, the check run is the measured "
+                             "one (cold); timing, one timed run after the check, as --runs=1")
+    parser.add_argument("--metric", choices=("instructions", "cpu", "wall"),
+                        help="instructions: retired by the worker process (default for local programs); "
+                             "wall: elapsed time (default for --plb and --ben); cpu: worker process CPU time")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds allowed per run")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be positive and finite")
+    metric = args.metric or ("wall" if args.plb or args.ben else "instructions")
+    if metric == "instructions":
+        if args.ben:
+            parser.error("--ben rows report their drivers' timed region, which has no instruction "
+                         "count: use --metric=wall or --metric=cpu")
+        if reason := counters.unavailable():
+            oracle.die(f"{reason}; pass --metric=wall to time with the clock instead")
+        runs = 0 if args.fast else 1 if args.runs is None else max(1, args.runs)
+    else:
+        runs = 1 if args.fast else args.runs
+        if runs is None:
+            runs = 2 if args.ben else 7
+        runs = max(1, runs)
     programs = selected_programs(parser, args)
     impls = sorted(bench.make_impls(args.impls, args.x2), key=lambda impl: not impl.is_oracle)
     if not impls[0].is_oracle or impls[-1].is_oracle:
         oracle.die("--impls needs the oracle and at least one x2 implementation: multipliers compare them")
     try:
-        metric = args.metric or ("wall" if args.plb or args.ben else "cpu")
-        runs = 1 if args.fast else args.runs
-        if runs is None:
-            runs = 2 if args.ben else 7
         board = measure_table(impls, programs, runs, metric, args.timeout, args.js)
     except KeyboardInterrupt:
         return 130

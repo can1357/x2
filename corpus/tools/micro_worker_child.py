@@ -7,6 +7,12 @@ also runs the event loop until idle and raises ``SystemExit`` for a nonzero exit
 The timed compilation is the front end alone, from the source bytes in memory: ``compile`` for
 Python, ``TsFileLoader.source_to_code`` for JavaScript and TypeScript. Neither reads the file
 nor probes or writes a code cache (``.pyc``), so the result does not depend on the cache's state.
+
+Counting instructions, the parent reads this process's counter instead: at the start and the end
+of compilation the worker writes a byte to the control socket and blocks until the parent, having
+read the counter, writes one back (``handshake``); execution ends at the reply, after the output
+is flushed. Between two reads the worker runs one phase plus the fixed tail and head of a
+handshake (``os.write`` returning, ``os.read`` blocking).
 """
 
 import builtins
@@ -36,8 +42,10 @@ def ts_runtime():
     return type(spec.loader), module.__builtins__, run_js_main
 
 
-def measure(source, path, clock, ts):
-    """Time compilation and execution in a fresh script namespace using the requested clock.
+def measure(source, path, clock, mark, ts):
+    """Time compilation and execution in a fresh script namespace using the requested clock;
+    ``mark`` starts and ends compilation (``clock``, or a ``handshake`` when counting, with a
+    ``clock`` that reads 0).
 
     ``ts`` is ``ts_runtime()`` for a JavaScript or TypeScript program, whose loader compiles
     ``source`` (the contents of the file at ``path``) without reading the file or its code
@@ -54,12 +62,12 @@ def measure(source, path, clock, ts):
     sys.modules["__main__"] = main
     namespace = main.__dict__
 
-    start = clock()
+    start = mark()
     if ts:
         code = main.__loader__.source_to_code(source, path)
     else:
         code = compile(source, path, "exec", dont_inherit=True)
-    compiled = clock()
+    compiled = mark()
     try:
         try:
             if ts:
@@ -75,11 +83,25 @@ def measure(source, path, clock, ts):
 
 
 def serve():
-    """Read framed programs and return two nanosecond counters per request."""
+    """Read framed programs and return two nanosecond counters per request (zeros when counting
+    instructions, whose phase boundaries are handshakes)."""
     _, descriptor, metric = sys.argv
     fd = int(descriptor)
     posix.set_inheritable(fd, False)
-    clock = time.process_time_ns if metric == "cpu" else time.perf_counter_ns
+    write, read = os.write, os.read
+
+    def handshake():
+        """Signal a phase boundary and wait until the parent has read the counter."""
+        write(fd, b"\0")
+        if not read(fd, 1):
+            raise EOFError("benchmark parent went away")
+        return 0
+
+    if metric == "instructions":
+        clock, mark = int, handshake
+    else:
+        clock = time.process_time_ns if metric == "cpu" else time.perf_counter_ns
+        mark = clock
     base_path = sys.path.copy()
     environ = os.environ
     base_env = environ.copy()
@@ -132,7 +154,7 @@ def serve():
                     runtime = ts
                 else:
                     runtime = None
-                parse_ns, eval_ns = measure(source, path, clock, runtime)
+                parse_ns, eval_ns = measure(source, path, clock, mark, runtime)
                 sys.modules["__main__"] = worker_main
                 # Flush real output descriptors even if the program replaced sys.stdout/stderr.
                 for stream in (*stdio[1:], sys.stdout, sys.stderr):
