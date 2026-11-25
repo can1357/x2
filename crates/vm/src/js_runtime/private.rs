@@ -1,6 +1,7 @@
 //! Class private elements. A lexical brand maps receiver identities to fields or descriptors;
 //! neither ordinary property lookup nor Proxy traps participate in this protocol.
 
+use core::cell::Cell;
 use abi::Value;
 use compiler::opflags::JsPrivateOp;
 use gc::Tracer;
@@ -16,7 +17,13 @@ static BRAND_TYPE: TypeKey = TypeKey::new("js.PrivateBrand");
 struct Brand {
     key_name: Value,
     entries: Value,
+    // A lexical name has one declaration kind across all receivers. Only an
+    // accessor needs a descriptor; method entries can store the live function.
+    kind: Cell<Option<Kind>>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind { Field, Method, Accessor }
 
 // SAFETY: all outgoing references are traced. The map itself has weak keys.
 unsafe impl NativeObject for Brand {
@@ -27,21 +34,13 @@ unsafe impl NativeObject for Brand {
 }
 
 #[derive(Clone, Copy)]
-enum Descriptor {
-    Method(Value),
-    Accessor { get: Value, set: Value },
-}
+struct Accessor { get: Value, set: Value }
 
 // SAFETY: all outgoing references are traced.
-unsafe impl NativeObject for Descriptor {
+unsafe impl NativeObject for Accessor {
     fn trace(&self, tracer: &mut Tracer) {
-        match *self {
-            Self::Method(method) => tracer.value(method),
-            Self::Accessor { get, set } => {
-                tracer.value(get);
-                tracer.value(set);
-            }
-        }
+        tracer.value(self.get);
+        tracer.value(self.set);
     }
 }
 
@@ -81,12 +80,7 @@ pub fn trace_read(op: i64, obj: Value, token: Value) -> Option<Value> {
     let brand = native::get::<Brand>(&token)?;
     let current = weak_collections::trusted_get(brand.entries, obj);
     if matches!(op, JsPrivateOp::Has) { return Some(Value::from_bool(current.is_some())); }
-    let raw = current?;
-    match native::get::<Descriptor>(&raw) {
-        Some(Descriptor::Method(method)) => Some(*method),
-        Some(Descriptor::Accessor { .. }) => None,
-        None => Some(raw),
-    }
+    if brand.kind.get() == Some(Kind::Accessor) { None } else { current }
 }
 
 fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -97,7 +91,7 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if matches!(op, JsPrivateOp::Name) {
         let ty = registered(rt, &BRAND_TYPE)?;
         let entries = weak_collections::new_map(rt)?;
-        return native::alloc(rt, ty, Brand { key_name: obj, entries });
+        return native::alloc(rt, ty, Brand { key_name: obj, entries, kind: Cell::new(None) });
     }
     if !is_js_object(obj) {
         return Err(type_error(rt, "Private members require an object receiver"));
@@ -107,43 +101,55 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         .ok_or_else(|| rt.raise(Exc::SystemError, "invalid private brand"))?;
     let current = weak_collections::get(rt, brand.entries, obj)?;
     let value = args.get(3).copied().unwrap_or(Value::UNDEFINED);
-    let descriptor = current.and_then(|value| native::get::<Descriptor>(&value).copied());
+    let defining = match op {
+        JsPrivateOp::Field => Some(Kind::Field),
+        JsPrivateOp::Method => Some(Kind::Method),
+        JsPrivateOp::Getter | JsPrivateOp::Setter => Some(Kind::Accessor),
+        _ => None,
+    };
+    if let Some(kind) = defining {
+        match brand.kind.get() {
+            None => brand.kind.set(Some(kind)),
+            Some(old) if old != kind => return Err(member_error(rt, brand, "has incompatible declarations")),
+            Some(_) => {}
+        }
+    }
+    let descriptor = if brand.kind.get() == Some(Kind::Accessor) {
+        current.and_then(|value| native::get::<Accessor>(&value).copied())
+    } else { None };
     match op {
         JsPrivateOp::Has => Ok(Value::from_bool(current.is_some())),
         JsPrivateOp::Get => match descriptor {
-            Some(Descriptor::Method(method)) => Ok(method),
-            Some(Descriptor::Accessor { get, .. }) if !get.is_undefined() => call_this(rt, get, obj, &[]),
-            Some(Descriptor::Accessor { .. }) => Err(member_error(rt, brand, "has no getter")),
+            Some(Accessor { get, .. }) if !get.is_undefined() => call_this(rt, get, obj, &[]),
+            Some(Accessor { .. }) => Err(member_error(rt, brand, "has no getter")),
             None => current.ok_or_else(|| member_error(rt, brand, "is not declared on this object")),
         },
         JsPrivateOp::Set => {
             match descriptor {
-                Some(Descriptor::Method(_)) => return Err(member_error(rt, brand, "is a read-only method")),
-                Some(Descriptor::Accessor { set, .. }) if !set.is_undefined() => {
+                None if current.is_some() && brand.kind.get() == Some(Kind::Method) =>
+                    return Err(member_error(rt, brand, "is a read-only method")),
+                Some(Accessor { set, .. }) if !set.is_undefined() => {
                     call_this(rt, set, obj, &[value])?;
                 }
-                Some(Descriptor::Accessor { .. }) => return Err(member_error(rt, brand, "has no setter")),
+                Some(Accessor { .. }) => return Err(member_error(rt, brand, "has no setter")),
                 None if current.is_none() => return Err(member_error(rt, brand, "is not declared on this object")),
                 None => weak_collections::put(rt, brand.entries, obj, value)?,
             }
             Ok(value)
         }
-        JsPrivateOp::Field if current.is_none() => {
+        JsPrivateOp::Field | JsPrivateOp::Method if current.is_none() => {
             weak_collections::put(rt, brand.entries, obj, value)?;
             Ok(Value::UNDEFINED)
         }
-        JsPrivateOp::Method if current.is_none() => {
-            define_descriptor(rt, brand, obj, Descriptor::Method(value))
-        }
         JsPrivateOp::Getter | JsPrivateOp::Setter => {
             let (get, set) = match descriptor {
-                Some(Descriptor::Accessor { get, set }) => (get, set),
+                Some(Accessor { get, set }) => (get, set),
                 None if current.is_none() => (Value::UNDEFINED, Value::UNDEFINED),
                 _ => return Err(member_error(rt, brand, "is already declared on this object")),
             };
             let descriptor = match op {
-                JsPrivateOp::Getter if get.is_undefined() => Descriptor::Accessor { get: value, set },
-                JsPrivateOp::Setter if set.is_undefined() => Descriptor::Accessor { get, set: value },
+                JsPrivateOp::Getter if get.is_undefined() => Accessor { get: value, set },
+                JsPrivateOp::Setter if set.is_undefined() => Accessor { get, set: value },
                 _ => return Err(member_error(rt, brand, "is already declared on this object")),
             };
             define_descriptor(rt, brand, obj, descriptor)
@@ -152,7 +158,7 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
 }
 
-fn define_descriptor(rt: &mut Rt, brand: &Brand, obj: Value, data: Descriptor) -> PyResult<Value> {
+fn define_descriptor(rt: &mut Rt, brand: &Brand, obj: Value, data: Accessor) -> PyResult<Value> {
     let ty = registered(rt, &BRAND_TYPE)?;
     abi::rooted(rt, 1, |rt, roots| {
         let descriptor = native::alloc(rt, ty, data)?;

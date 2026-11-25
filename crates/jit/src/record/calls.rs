@@ -1082,8 +1082,8 @@ fn bind_defaults(
     fill_defaults(rec, function, window, given, fill)
 }
 
-/// A function- or int-valued private data field of the brand's sole current
-/// receiver. Keep the table, not its weak key or field value, in trace roots.
+/// A private method or function-/int-valued field of a singleton brand.
+/// Keep the table, not its weak key or value, in trace roots.
 fn inline_private_slot(
     rec: &mut Recorder, receiver: Value, object: IrRef, token: Value, brand: IrRef,
 ) -> RecResult<Option<IrRef>> {

@@ -1766,9 +1766,11 @@ Proxies, complex binders and instrumented calls retain the language's `call_this
 A lexical private brand uses the weak identity table's inline key/value pair for
 its first receiver. It is an ephemeron entry, not a strong cache: the table marks its
 value only while the key lives, and sweep clears both words when the key dies. A trace
-can read an int or a function from a lone inline data field by guarding the brand and
+can read an int or a function from a lone inline entry by guarding the brand and
 the live nonvacant key, then checking the current value's tag. It does not pin the
-receiver or the captured field value. Accessors and methods keep their descriptor path.
+receiver or the captured value. A private name has one declaration kind across all
+receivers. For methods the brand enforces read-only assignment and stores the function
+directly, just as a field stores its value. Only accessors need per-receiver descriptors.
 
 **Call shapes** (`calls.rs`). How each call becomes a frame or a call:
 
