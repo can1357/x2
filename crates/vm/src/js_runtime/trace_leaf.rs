@@ -20,6 +20,7 @@ pub enum JsLeaf {
     Cos,
     Floor,
     Ceil,
+    Round,
     Abs,
     Min,
     Max,
@@ -94,6 +95,7 @@ impl JsLeaf {
                 "cos" => Cos,
                 "floor" => Floor,
                 "ceil" => Ceil,
+                "round" => Round,
                 "abs" => Abs,
                 "min" => Min,
                 "max" => Max,
@@ -262,7 +264,7 @@ impl JsLeaf {
     pub fn accepts(self, rt: &Rt, receiver: Value, a0: Value, a1: Value) -> bool {
         use JsLeaf::*;
         match self {
-            Sqrt | Sin | Cos | Floor | Ceil | Abs | Clz32 | Trunc | Fround => plain(a0),
+            Sqrt | Sin | Cos | Floor | Ceil | Round | Abs | Clz32 | Trunc | Fround => plain(a0),
             Imul => plain(a0) && plain(a1),
             ArrayPush => receiver.is_list(),
             ArrayPop => dense_list(receiver).is_some(),
@@ -340,6 +342,7 @@ impl JsLeaf {
             Cos => globals::math_cos(rt, Value::NONE, &args),
             Floor => globals::math_floor(rt, Value::NONE, &args),
             Ceil => globals::math_ceil(rt, Value::NONE, &args),
+            Round => globals::math_round(rt, Value::NONE, &args),
             Abs => globals::math_abs(rt, Value::NONE, &args),
             Imul => objects::descr::call_def(rt, &globals::imul::JS, Value::NONE, &args)
                 .expect("imul takes every JS call window"),
@@ -385,6 +388,7 @@ impl JsLeaf {
         match self {
             Floor => super::number_value(a0.floor()),
             Ceil => super::number_value(a0.ceil()),
+            Round => super::number_value(globals::js_round(a0)),
             Trunc => super::number_value(a0.trunc()),
             Fround => Value::from_f64(f64::from(a0 as f32)),
             _ => unreachable!("typed numeric JS leaf"),

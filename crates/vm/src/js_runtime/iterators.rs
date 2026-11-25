@@ -467,11 +467,28 @@ static JS_CLOSE_ITERATOR: MethodDef = MethodDef::method(
         max: 3,
         f: js_close_iterator,
     },
-);
+).with_trace(trace_close_iterator);
+
+fn trace_close_iterator(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[iterator, _, mode] = args else { return None; };
+    if !names.is_none() || mode != Value::FALSE || !super::protos::is_array_iterator(rt, iterator) {
+        return None;
+    }
+    if instance::field(rt, iterator, super::protos::ARRAY_ITER_SOURCE).is_none()
+        || (super::native_expando_storage(rt, iterator).is_none()
+            && super::control::array_iterator_close_keys(rt).is_some())
+    {
+        return Some(Ok(Value::UNDEFINED));
+    }
+    None
+}
 
 /// `JsCloseIterator(iterator, pending, async)`: `undefined` once closed (or with nothing to
 /// close or await), else, async, the promise to await.
 fn js_close_iterator(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(result) = trace_close_iterator(rt, Value::NONE, args, Value::NONE) {
+        return result;
+    }
     let vm = vm_of(rt);
     let iterator = args[0];
     let pending = !args[1].is_undefined() && !is_return_signal(&vm.rt, args[1]);

@@ -619,6 +619,12 @@ now; a loop that runs past 4056 passes during an import is traced.
   non-global dict and its default root prototype also lacks the key. Both
   absences are guarded; a probe needing Python comparison is not a miss.
   Other lookups use the interpreter step or exit before the instruction.
+  A root-frame side starting at a `JS_GET_PROP_CACHED` whose live PIC hits, and any
+  `JS_GET_PROP_CACHED` no specialized lowering accepts, call the site's PIC data/absence
+  action (`js_property_ic`) without caching its result; an untrained site, getter or proxy
+  exits. A `JS_GET_ELEM` with a non-`@@iterator` symbol key on an exact dict with a
+  certified data table reads the recorded entry index (`js_symbol_slot`), exiting when the
+  entry moved or the table lost its certificate.
   A method hit still guards the callee and its receiver convention. At a saturated
   `RETURN`, the interpreter returns normally instead of arming more callers. Exits inside
   inlined generator bodies keep their separate consumer-start policy above. Entry traces: once
@@ -1788,6 +1794,9 @@ raw generator) whose once-read `next` is the pristine `Generator.prototype.next`
 generator object resumes that generator directly: it skips the fresh `{ value, done }`
 result, whose own data properties no code can observe before the step reads them. A later
 patch of `next` does not reach the record; early exit still reads and calls the live `return`.
+Stepping a captured array values iterator guards only that its list has no hole
+(`JS_HOLES`): named properties, a prototype override and write restrictions on the array
+leave its own element reads unchanged.
 For a direct `map.keys().next()` or corresponding Set call, the named-property cache and
 trace guard the iterator's exact class, no own-property or prototype override, and the
 prototype's keys. An ordinary overwrite preserves the slot: its live function must

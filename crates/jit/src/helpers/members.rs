@@ -24,6 +24,10 @@ super::js_helpers!(members;
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_LIST)),
     /// Reads own data on a dict with uncacheable descriptor metadata; declines an accessor.
     JS_OWN_DATA => ("js_own_data", own_data, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
+    /// Live named-property PIC action. Untrained sites and accessor calls decline.
+    JS_PROPERTY_IC => ("js_property_ic", property_ic, &[TH, ArgKind::Ptr, VL], IrType::VAL, Effects::LOAD),
+    /// Own data stored under a JS symbol in a certified ordinary data table.
+    JS_SYMBOL_SLOT => ("js_symbol_slot", symbol_slot, &[TH, VL, VL, ArgKind::I64], IrType::VAL, Effects::LOAD),
     /// Callback-free `instanceof` on an exact function, or `MISSING` before any lookup effects.
     JS_FUNCTION_INSTANCEOF => ("js_function_instanceof", function_instanceof, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
     /// Current length of a TypedArray; its buffer may detach or resize.
@@ -119,6 +123,26 @@ unsafe extern "C" fn list_set(th: *mut Thread, items: Value, index: i64, item: V
 unsafe extern "C" fn own_data(th: *mut Thread, object: Value, key: Value) -> u64 {
     // SAFETY: the running thread and boxed arguments are live throughout this leaf call.
     js_runtime::own_data(unsafe { runtime(th) }, object, key).unwrap_or(Value::MISSING).to_bits()
+}
+
+unsafe extern "C" fn property_ic(th: *mut Thread, site: *const vm::code::AttrCache, object: Value) -> u64 {
+    // SAFETY: the trace roots the code owning this site; the probe runs no guest code.
+    let (rt, site) = unsafe { (runtime(th), &*site) };
+    vm::jit_api::js_cache::get_prop_hit(rt, site, object).unwrap_or(Value::MISSING).to_bits()
+}
+
+unsafe extern "C" fn symbol_slot(th: *mut Thread, object: Value, key: Value, index: usize) -> u64 {
+    let Some(map) = Gc::<objects::dict::Dict>::exact(object) else { return Value::MISSING.to_bits() };
+    // A projected layout contains only data symbols after the string prefix;
+    // the ordinary-table certificate likewise excludes accessors and foreign keys.
+    // SAFETY: the trace owns the live thread throughout this callback-free probe.
+    if !js_runtime::symbol_data_table(unsafe { runtime(th) }, map) {
+        return Value::MISSING.to_bits();
+    }
+    let mut pos = index;
+    objects::dict::next_item(map, &mut pos).filter(|(k, v)| *k == key && pos == index + 1
+        && !objects::runtime::is_lazy_import(*v))
+        .map_or(Value::MISSING, |(_, v)| v).to_bits()
 }
 
 unsafe extern "C" fn function_instanceof(th: *mut Thread, value: Value, ctor: Value) -> u64 {

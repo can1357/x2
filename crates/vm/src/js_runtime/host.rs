@@ -2163,7 +2163,7 @@ static LOOP_FUNCTIONS: &[MethodDef] = &[
     function("setTickInitHook", set_tick_init_hook),
     function("callSoon", set_immediate),
     function("callLater", call_later),
-    function("now", now),
+    function("now", now).with_trace(trace_now),
     function("holdWork", hold_work),
     function("releaseWork", release_work),
     function("runMicrotasks", run_microtasks),
@@ -2403,6 +2403,10 @@ fn set_tick_init_hook(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> 
 }
 
 /// `now()`: monotonic milliseconds since the runtime started.
+fn trace_now(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    names.is_none().then(|| now(rt, this, args))
+}
+
 fn now(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
     Ok(Value::from_f64(EPOCH.elapsed().as_secs_f64() * 1000.0))
 }

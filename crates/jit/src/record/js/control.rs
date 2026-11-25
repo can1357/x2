@@ -103,7 +103,8 @@ pub(in crate::record) fn record(
             Plan::RestOfList
         }
         (JsControlOp::BindRest, Some(_), Some(index))
-            if index >= 0 && iterator.is_some_and(|it| live_values(rt, it)) =>
+            if index >= 0 && iterator.is_some_and(|it| live_values(rt, it)
+                && dense(Gc::<List>::exact(instance::field(rt, it, ARRAY_ITER_SOURCE)))) =>
         {
             Plan::RestOfIterator
         }
@@ -374,7 +375,7 @@ fn array_iterator(rt: &objects::Rt, value: Value) -> Option<Value> {
 }
 
 /// Whether the array iterator `it` steps without user code now: a value iterator that is
-/// exhausted, or whose list has no holes, own properties or locks.
+/// exhausted, or whose list has no holes.
 fn steppable(rt: &objects::Rt, it: Value) -> bool {
     instance::field(rt, it, ARRAY_ITER_SOURCE).is_none() && is_values(rt, it) || live_values(rt, it)
 }
@@ -383,7 +384,8 @@ fn steppable(rt: &objects::Rt, it: Value) -> bool {
 fn live_values(rt: &objects::Rt, it: Value) -> bool {
     let source = instance::field(rt, it, ARRAY_ITER_SOURCE);
     let index = instance::field(rt, it, ARRAY_ITER_INDEX);
-    is_values(rt, it) && dense(Gc::<List>::exact(source)) && index.is_int() && index.as_int() >= 0
+    is_values(rt, it) && Gc::<List>::exact(source).is_some_and(|list| !list::has_holes(list))
+        && index.is_int() && index.as_int() >= 0
 }
 
 /// Whether the [`live_values`] iterator `it` has no element left: its next step ends it.
@@ -550,7 +552,10 @@ fn step(rec: &mut Recorder, it: IrRef, observed: Value) -> RecResult<Option<IrRe
         return Ok(None);
     }
     rec.guard(IrOp::ABC, len, position)?;
-    access::guard_dense_list(rec, list)?;
+    // Acquisition already captured the values iterator. A frozen list or one with
+    // named properties still reads its own elements, even with a custom prototype.
+    // Only a hole sends lookup_array_index through descriptors or the prototype.
+    access::guard_dense_elements(rec, list)?;
     let one = rec.kint(1)?;
     let next = rec.emit(IrOp::ADDOV, IrType::INT.guarded(), index.0, one.0)?;
     let items_ref = rec.emit(IrOp::FLOAD, IrType::PTR, list.0, Field::ListItems as u16)?;

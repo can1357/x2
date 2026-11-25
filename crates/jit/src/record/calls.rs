@@ -946,6 +946,24 @@ fn trace_call(
     } else {
         return Ok(false);
     };
+    // With four arguments, use the no-receiver/no-keywords ABI: thread, static
+    // body, and the four values exactly fill the six portable argument slots.
+    if slots.len() == 4 && names.is_none()
+        && let Some(NativeEntry::Bound { def, bound }) = descr::native_entry(callee)
+        && bound.is_none() && let Some(body) = def.trace.as_ref()
+        && site_allows_native(rec) && !trace_declines(rec, callee, &slots, names)
+    {
+        guard_target(rec, callee_slot, callee, def)?;
+        let mut args = [IrRef::NONE; 5];
+        args[0] = access::kptr(rec, core::ptr::from_ref(body).addr())?;
+        for (arg, slot) in args[1..].iter_mut().zip(slots) {
+            *arg = value_ref(rec, slot)?;
+        }
+        let result = helpers::call(rec, helpers::natives::JS_NATIVE_FOUR, &args)?;
+        rec.guard_accepted(result)?;
+        rec.set(insn.a, result);
+        return Ok(true);
+    }
     if slots.len() > 3 || !site_allows_native(rec) || trace_declines(rec, callee, &slots, names) {
         return Ok(false);
     }

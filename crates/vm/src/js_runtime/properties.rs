@@ -650,6 +650,26 @@ fn metadata_entries_all(rt: &Rt, target: Gc<Dict>, accept: impl Fn(u32) -> bool)
     true
 }
 
+/// Whether `target`'s descriptor table describes only data properties and leaves the
+/// undescribed entries enumerable. Each described non-enumerable key goes to `hidden`,
+/// which may refuse. Runs no callbacks and does not allocate.
+pub(super) fn enumerable_data(target: Gc<Dict>, mut hidden_key: impl FnMut(Value) -> bool) -> bool {
+    let Some(data) = dict::metadata(target) else { return true };
+    let mut cursor = 0;
+    while let Some((key, info)) = dict::next_item(data, &mut cursor) {
+        if key == PROTOTYPE || key == NOT_EXTENSIBLE {
+            continue;
+        }
+        if key == hidden() || !info.is_int() || info.as_int() as u32 & ACCESSOR != 0 {
+            return false;
+        }
+        if info.as_int() as u32 & ENUMERABLE == 0 && !hidden_key(key) {
+            return false;
+        }
+    }
+    true
+}
+
 /// The attributes of a plain entry of `target`.
 fn plain_flags(rt: &Rt, target: Gc<Dict>) -> u32 {
     match dict::metadata(target) {

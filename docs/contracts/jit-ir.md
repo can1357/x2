@@ -1641,7 +1641,16 @@ non-str item raises its `TypeError`) and `print` for one exact ASCII str written
 `sys.stdout` or to a `file=` argument, each with its probe (`print`'s includes the room left
 in the text layer's pending buffer, so the write that must flush is recorded as `CALLG`).
 `TRACE_NATIVE` handles up to three arguments, including keyword values and an unbound
-method's receiver. A refusal replays the call with the interpreter's original arguments.
+method's receiver. For four positional arguments and no keywords or bound receiver,
+`js_native_four` guards the callee's identity and definition and calls its static checked body with the four
+values. Either entry declines before effects and replays the interpreter's original call.
+Object literal spread, rest and data definition accept ordinary callback-free properties:
+data-only sources, frozen or with described non-enumerable keys (skipped), copy their string
+keys and then their symbols in insertion order; the interpreter's spread and rest share that
+kernel. Private data declarations and field writes retain their weak table's GC barrier.
+`WeakMap` `get`/`has`, `WeakSet` `has`, the event loop's `now` and the close of an array
+iterator without a `return` method also have checked bodies. Accessors, index keys, key coercions and incompatible brands keep the interpreter's
+semantics.
 Native-backed subclasses use type-version guards and look up the current instance
 namespace by name; method traces guard that no instance value shadows the descriptor.
 An uncontended native lock returns its cached bound exit and `True` to the `WITH_ENTER`

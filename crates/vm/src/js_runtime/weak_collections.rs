@@ -327,9 +327,9 @@ fn for_each_item(
 static WEAK_MAP_METHODS: &[MethodDef] = &[
     MethodDef::static_method("__new__", NativeFn::Keywords(weak_new)),
     MethodDef::method("__init__", NativeFn::JsOneArg(weak_map_init)),
-    MethodDef::method("get", NativeFn::JsOneArg(weak_map_get)),
+    MethodDef::method("get", NativeFn::JsOneArg(weak_map_get)).with_trace(trace_map_get),
     MethodDef::method("set", NativeFn::JsTwoArgs(weak_map_set)),
-    MethodDef::method("has", NativeFn::JsOneArg(weak_map_has)),
+    MethodDef::method("has", NativeFn::JsOneArg(weak_map_has)).with_trace(trace_map_has),
     MethodDef::method("delete", NativeFn::JsOneArg(weak_map_delete)),
 ];
 
@@ -337,7 +337,7 @@ static WEAK_SET_METHODS: &[MethodDef] = &[
     MethodDef::static_method("__new__", NativeFn::Keywords(weak_new)),
     MethodDef::method("__init__", NativeFn::JsOneArg(weak_set_init)),
     MethodDef::method("add", NativeFn::JsOneArg(weak_set_add)),
-    MethodDef::method("has", NativeFn::JsOneArg(weak_set_has)),
+    MethodDef::method("has", NativeFn::JsOneArg(weak_set_has)).with_trace(trace_set_has),
     MethodDef::method("delete", NativeFn::JsOneArg(weak_set_delete)),
 ];
 
@@ -361,6 +361,29 @@ fn weak_map_store(rt: &mut Rt, target: Value, key: Value, value: Value) -> PyRes
         return Err(type_error(rt, "Invalid value used as weak map key"));
     }
     put(rt, target, key, value)
+}
+
+/// A checked trace probe of the receiver's live table: the entry of the one argument.
+/// Any other receiver declines to the method's `TypeError`. Allocates nothing and runs
+/// no guest code.
+fn trace_probe(rt: &Rt, this: Value, args: &[Value], names: Value, set: bool) -> Option<Option<Value>> {
+    let &[key] = args else { return None };
+    let class = if set { &JS_WEAK_SET_TYPE } else { &JS_WEAK_MAP_TYPE };
+    if !names.is_none() || !is_js_instance(rt, this, class) { return None; }
+    let table = instance::field(rt, this, STORAGE);
+    Some(native::get::<WeakTable>(&table)?.get(key))
+}
+
+fn trace_map_get(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    trace_probe(rt, this, args, names, false).map(|entry| Ok(entry.unwrap_or(Value::UNDEFINED)))
+}
+
+fn trace_map_has(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    trace_probe(rt, this, args, names, false).map(|entry| Ok(Value::from_bool(entry.is_some())))
+}
+
+fn trace_set_has(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    trace_probe(rt, this, args, names, true).map(|entry| Ok(Value::from_bool(entry.is_some())))
 }
 
 fn weak_map_get(rt: &mut Rt, this: Value, key: Value) -> PyResult<Value> {

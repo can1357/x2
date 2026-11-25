@@ -63,7 +63,7 @@ pub(super) fn install(rt: &mut Rt) -> PyResult<()> {
 pub(super) static PRIVATE: MethodDef = MethodDef::method(
     "js_private",
     NativeFn::Positional { min: 2, max: 4, f: dispatch },
-);
+).with_trace(trace_write);
 
 /// A private brand with one receiver can read its inline ephemeron slot directly.
 pub fn trace_slot(obj: Value, token: Value) -> Option<(Value, i64, Value)> {
@@ -81,6 +81,27 @@ pub fn trace_read(op: i64, obj: Value, token: Value) -> Option<Value> {
     let current = weak_collections::trusted_get(brand.entries, obj);
     if matches!(op, JsPrivateOp::Has) { return Some(Value::from_bool(current.is_some())); }
     if brand.kind.get() == Some(Kind::Accessor) { None } else { current }
+}
+
+/// Field writes and first declarations only; never invoke an accessor or
+/// report a brand error through the trace. `put` supplies the ephemeron barrier.
+fn trace_write(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[selector, object, token, value] = args else { return None };
+    if !names.is_none() || !selector.is_int() || !is_js_object(object) { return None; }
+    let op = JsPrivateOp::from_i64(selector.as_int())?;
+    let brand = native::get::<Brand>(&token)?;
+    let present = weak_collections::trusted_get(brand.entries, object).is_some();
+    let result = match op {
+        JsPrivateOp::Set if present && brand.kind.get() == Some(Kind::Field) => value,
+        JsPrivateOp::Field | JsPrivateOp::Method if !present => {
+            let kind = if matches!(op, JsPrivateOp::Field) { Kind::Field } else { Kind::Method };
+            if brand.kind.get().is_some_and(|old| old != kind) { return None; }
+            brand.kind.set(Some(kind));
+            Value::UNDEFINED
+        }
+        _ => return None,
+    };
+    Some(weak_collections::put(rt, brand.entries, object, value).map(|()| result))
 }
 
 fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

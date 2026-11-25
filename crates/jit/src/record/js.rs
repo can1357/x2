@@ -255,6 +255,12 @@ fn flags(field: usize) -> u32 {
 
 /// Records a `JavaScript` instruction before it runs.
 pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if insn.op == Op::JS_GET_ELEM && plain_symbol_read(rec, insn)? { return Ok(()); }
+    if rec.side && rec.depth() == 0 && rec.start.pc == rec.code.at(rec.pc)
+        && insn.form == Op::JS_GET_PROP_CACHED && cached_property_read(rec, insn)?
+    {
+        return Ok(());
+    }
     if rec.side && matches!(insn.op, Op::JS_GET_PROP | Op::JS_GET_ELEM | Op::JS_LOAD_METHOD)
         && rec.start.pc == rec.code.at(rec.pc)
         && let Some(map) = js_runtime::exact_js_dict(access::runtime(rec), rec.value(insn.b))
@@ -2208,6 +2214,46 @@ fn polymorphic_read(rec: &mut Recorder, insn: &Insn, map: Gc<Dict>) -> RecResult
     Ok(())
 }
 
+/// The live property IC already contains the polymorphic data/absence plan. Leave
+/// untrained, getter and proxy sites to their normal lowering. Never cache its result.
+fn cached_property_read(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+    let code = rec.code();
+    let Some(site) = code.attr_sites().get(insn.c) else { return Ok(false) };
+    if vm::jit_api::js_cache::get_prop_hit(access::runtime(rec), site, rec.value(insn.b)).is_none() {
+        return Ok(false);
+    }
+    rec.kobj(code.value(access::runtime(rec)))?;
+    let site = access::kptr(rec, core::ptr::from_ref(site).addr())?;
+    let receiver = access::value_ref(rec, insn.b)?;
+    let value = helpers::call(rec, members::JS_PROPERTY_IC, &[site, receiver])?;
+    rec.guard_accepted(value)?;
+    rec.set(insn.a, value);
+    Ok(true)
+}
+
+fn plain_symbol_read(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+    let rt = access::runtime(rec);
+    let key = rec.value(insn.c);
+    let Some(map) = Gc::<Dict>::exact(rec.value(insn.b)) else { return Ok(false) };
+    if !js_runtime::ordinary_symbol_key(rt, key) || !js_runtime::symbol_data_table(rt, map) {
+        return Ok(false);
+    }
+    let mut cursor = 0;
+    while let Some((candidate, _)) = dict::next_item(map, &mut cursor) {
+        if candidate == key {
+            let actual = access::value_ref(rec, insn.c)?;
+            super::calls::guard_identity(rec, actual, key)?;
+            let object = access::value_ref(rec, insn.b)?;
+            let index = rec.ki64((cursor - 1) as i64)?;
+            let value = helpers::call(rec, members::JS_SYMBOL_SLOT, &[object, actual, index])?;
+            rec.guard_accepted(value)?;
+            rec.set(insn.a, value);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `JS_GET_PROP`: `R[A] = R[B].name`.
 fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if super::iter_first::consume(rec, insn)? { return Ok(()); }
@@ -2243,6 +2289,9 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return Ok(());
     }
     if js_uses_py_attr(rec, object) && access::js_load_attr(rec, insn, object)? {
+        return Ok(());
+    }
+    if insn.form == Op::JS_GET_PROP_CACHED && cached_property_read(rec, insn)? {
         return Ok(());
     }
     generic::callg(rec, insn)

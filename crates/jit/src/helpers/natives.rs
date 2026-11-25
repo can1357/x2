@@ -8,7 +8,19 @@ use vm::js_runtime::{JsLeaf, js_to_number};
 
 use super::{ALLOC_RAISE, ANYTHING, ArgKind, Effects, IrType, TH, VL, runtime, tool_active};
 
+unsafe extern "C" fn native_four(th: *mut Thread, body: *const objects::typeobj::TraceFn,
+    a: Value, b: Value, c: Value, d: Value) -> u64 {
+    // SAFETY: the recorder guards the exact callee, whose definition is static.
+    let (rt, body) = unsafe { (runtime(th), *body) };
+    if tool_active(rt) { return Value::MISSING.to_bits(); }
+    body(rt, Value::NONE, &[a, b, c, d], Value::NONE).map_or(Value::MISSING.to_bits(), to_abi)
+}
+
 super::js_helpers!(natives;
+    /// A guarded standalone definition's checked body, four positional values and no receiver;
+    /// like `trace_native`, the body runs no guest code.
+    JS_NATIVE_FOUR => ("js_native_four", native_four, &[TH, ArgKind::Ptr, VL, VL, VL, VL], IrType::VAL,
+        ALLOC_RAISE.with(Effects::STORE)),
     /// Callback-free deep equality on live data; UNBOUND replays an observable comparison.
     JS_DEEP_EQUALS => ("js_deep_equals", deep_equals, &[TH, VL, VL, VL], IrType::VAL, Effects::LOAD),
     /// Dense singleton with an unobservable default species.
@@ -29,7 +41,7 @@ super::js_helpers!(natives;
         &[ArgKind::Ptr, ArgKind::I64, ArgKind::I64, ArgKind::I64, ArgKind::I64], IrType::BOOL, Effects::PURE),
     /// Exact string has no candidate start for this immutable, already compiled program.
     JS_REGEXP_SPLIT_MISS => ("js_regexp_split_miss", regexp_split_miss, &[VL, ArgKind::Ptr], IrType::I64, Effects::PURE),
-    /// Floor, ceiling, truncation and fround on checked number arguments.
+    /// Floor, ceiling, rounding, truncation and fround on checked number arguments.
     JS_NUMERIC_LEAF => ("js_numeric_leaf", numeric, &[ArgKind::I64, ArgKind::F64], IrType::VAL, Effects::PURE),
     /// A double Math.min/Math.max reduction step, preserving NaN and signed zero.
     JS_EXTREME_STEP => ("js_extreme_step", extreme_step, &[ArgKind::I64, ArgKind::F64, ArgKind::F64],

@@ -192,6 +192,17 @@ pub fn native_expando_cacheable_key(rt: &Rt, object: Value, key: Value) -> bool 
 pub use objects::dict::learn_plain_table;
 pub use lazy_globals::own_data;
 pub use symbols::inline_symbol_slot;
+
+/// Whether an exact JS dictionary's symbol entries can be read as raw data: a
+/// projected string/symbol layout or a materialized table certified by the VM.
+pub fn symbol_data_table(rt: &Rt, map: Gc<Dict>) -> bool {
+    map.shape.strings() != 0 && map.shape.get() == 0 || dict::learn_plain_table(rt, map)
+}
+
+/// Ordinary symbol keys exclude `@@iterator`, which built-in prototypes may store virtually.
+pub fn ordinary_symbol_key(rt: &Rt, key: Value) -> bool {
+    symbols::is_symbol(rt, key) && !control::is_iterator_key(rt, key)
+}
 pub use napi_hooks::{NapiHooks, addons_disabled, napi_hooks, set_addons_disabled, set_napi_hooks};
 pub(crate) use resolve::enable_stream_iter;
 pub(crate) use class_prototype::{getter_function, mark_class, ordinary_getter, super_get};
@@ -1021,7 +1032,7 @@ static JS_UNWRAP_EXC: MethodDef = MethodDef::method("_js_unwrap_exc", NativeFn::
 static JS_OBJECT_REST: MethodDef = MethodDef::method(
     "_js_object_rest",
     NativeFn::Positional { min: 2, max: 2, f: js_object_rest },
-);
+).with_trace(object_literal::trace_rest);
 static JS_IMPORT: MethodDef = MethodDef::method(
     "_js_import",
     NativeFn::Positional { min: 1, max: 4, f: js_import },
@@ -1607,6 +1618,9 @@ fn js_unwrap_exc(rt: &mut Rt, _: Value, exc: Value) -> PyResult<Value> {
 
 /// `{ a, ...rest } = obj`: the own keys of `obj` not named in `excluded`, as a fresh dict.
 fn js_object_rest(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if let Some(result) = object_literal::trace_rest(rt, Value::NONE, args, Value::NONE) {
+        return result;
+    }
     let (source, excluded) = (args[0], args[1]);
     if source.is_none() || source.is_undefined() {
         return Err(type_error(rt, "Cannot destructure null or undefined"));

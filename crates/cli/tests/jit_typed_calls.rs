@@ -75,6 +75,19 @@ fn calls(block: &str, name: &str) -> bool {
 }
 
 #[test]
+fn checked_literal_calls_preserve_observable_properties_and_brands() {
+    let program = data!("jit_checked_literals.js");
+    // Bun 1.4.4's output: frozen and described sources, symbols after strings,
+    // non-enumerable keys skipped, deletes, weak probes, Math.round's -0 and closes.
+    let expected = "850 5625 51 7 skip,b\n\
+        q,r|first,q,r,last|a,c|-;z,x,Symbol(tag)|first,z,y,x,last,Symbol(tag)|a,c|3; 750 150 300";
+    for flags in TIERS {
+        let (out, _) = run(flags, &[], program);
+        assert_eq!(out.trim(), expected, "under {flags:?}");
+    }
+}
+
+#[test]
 fn math_and_atomics_pilots_match_bun_in_every_tier() {
     let output = same_everywhere(data!("jit_typed_math.js"));
     assert_eq!(output, include_str!("data/jit_typed_math.out"));

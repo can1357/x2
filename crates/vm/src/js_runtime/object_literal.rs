@@ -17,11 +17,11 @@ use crate::function::{self, Function, FunctionField};
 pub(super) static SPREAD: MethodDef = MethodDef::method(
     "_js_object_spread",
     NativeFn::Positional { min: 2, max: 2, f: spread },
-);
+).with_trace(trace_spread);
 pub(super) static DEFINE: MethodDef = MethodDef::method(
     "_js_object_define",
     NativeFn::Positional { min: 4, max: 4, f: define },
-);
+).with_trace(trace_define);
 pub(super) static WITH_PROTO: MethodDef = MethodDef::method(
     "_js_object_with_proto",
     NativeFn::Positional { min: 2, max: 2, f: with_proto },
@@ -148,24 +148,8 @@ fn spread(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 pub(super) fn spread_dict(rt: &mut Rt, target: Gc<Dict>, source: Value, storage: Gc<Dict>) -> PyResult<()> {
     // Ordinary string-keyed dictionaries without descriptors have neither a callback, a
     // hidden key, nor a reordering step.
-    if dict::metadata(storage).is_none() && dict::metadata(target).is_none()
-        && dict::has_only_exact_str_keys(&target) && dict::watchers(target) == 0
-        && !rt.heap().alloc_observed() && storage != target
-    {
-        let ordered = dict::ordered_literal_keys(storage).is_some() || {
-            let mut cursor = 0;
-            core::iter::from_fn(|| dict::next_item(storage, &mut cursor)).all(|(key, value)| {
-                key.is_str() && array_index(key).is_none() && !is_lazy_import(value)
-            })
-        };
-        if ordered {
-            if dict::seed_literal_spread(rt, target, storage)? { return Ok(()); }
-            let mut cursor = 0;
-            while let Some((key, value)) = dict::next_item(storage, &mut cursor) {
-                create_data(rt, target, key, value)?;
-            }
-            return Ok(());
-        }
+    if let Some(result) = spread_plain(rt, target, storage) {
+        return result;
     }
     rooted(rt, 1, |rt, roots| {
         visit_dict_keys(rt, storage, true, |rt, original, key| {
@@ -179,6 +163,105 @@ pub(super) fn spread_dict(rt: &mut Rt, target: Gc<Dict>, source: Value, storage:
             create_data(rt, target, key, value)
         })
     })
+}
+
+/// Described non-enumerable keys a raw copy skips; more decline to the generic path.
+const MAX_HIDDEN: usize = 8;
+
+/// A dict whose raw entries, strings before symbols, are precisely CopyDataProperties'
+/// enumerable own keys once [`Plain::hidden`] are skipped: no index key (those enumerate
+/// first), accessor, virtual `@@iterator` or lazy import (each needs an observable read).
+struct Plain {
+    hidden: [Value; MAX_HIDDEN],
+    hidden_len: usize,
+    symbols: bool,
+}
+
+impl Plain {
+    fn copies(&self, key: Value, excluded: &[Value]) -> bool {
+        !self.hidden[..self.hidden_len].iter().chain(excluded).any(|&skip| super::js_strict_eq(key, skip))
+    }
+}
+
+fn plain_source(rt: &Rt, source: Gc<Dict>) -> Option<Plain> {
+    let mut plain = Plain { hidden: [Value::NONE; MAX_HIDDEN], hidden_len: 0, symbols: false };
+    if dict::metadata(source).is_none() && dict::ordered_literal_keys(source).is_some() {
+        return Some(plain);
+    }
+    let described = properties::enumerable_data(source, |key| {
+        let Some(slot) = plain.hidden.get_mut(plain.hidden_len) else { return false };
+        *slot = key;
+        plain.hidden_len += 1;
+        true
+    });
+    if !described { return None; }
+    let mut cursor = 0;
+    while let Some((key, value)) = dict::next_item(source, &mut cursor) {
+        if is_lazy_import(value) { return None; }
+        if key.is_str() {
+            if array_index(key).is_some() { return None; }
+        } else if super::ordinary_symbol_key(rt, key) {
+            plain.symbols = true;
+        } else {
+            return None;
+        }
+    }
+    Some(plain)
+}
+
+/// Copies a [`plain_source`] view into `target` without reading through descriptors.
+fn copy_plain(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, plain: &Plain, excluded: &[Value]) -> PyResult<()> {
+    for symbols in [false, true] {
+        if symbols && !plain.symbols { break; }
+        let mut cursor = 0;
+        while let Some((key, value)) = dict::next_item(source, &mut cursor) {
+            if key.is_str() != symbols && plain.copies(key, excluded) {
+                create_data(rt, target, key, value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn spread_plain(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> Option<PyResult<()>> {
+    if rt.heap().alloc_observed() || target == source || dict::metadata(target).is_some()
+        || !dict::has_only_exact_str_keys(&target) || dict::watchers(target) != 0
+    { return None; }
+    let plain = plain_source(rt, source)?;
+    Some((|| {
+        let raw = dict::metadata(source).is_none() && !plain.symbols;
+        if !(raw && dict::seed_literal_spread(rt, target, source)?) {
+            copy_plain(rt, target, source, &plain, &[])?;
+        }
+        Ok(())
+    })())
+}
+
+fn trace_spread(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[object, source] = args else { return None };
+    if !names.is_none() { return None; }
+    let target = Gc::<Dict>::exact(object)?;
+    if source.is_none() || source.is_undefined() { return Some(Ok(object)); }
+    spread_plain(rt, target, Gc::<Dict>::exact(source)?).map(|r| r.map(|()| object))
+}
+
+/// The compiler has already prepared the exclusion tuple. String and symbol entries
+/// need no ToPropertyKey callbacks, and a plain source needs no getters. All
+/// other states decline before allocating the result.
+pub(super) fn trace_rest(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[source, excluded] = args else { return None };
+    if !names.is_none() || rt.heap().alloc_observed() { return None; }
+    let source = Gc::<Dict>::exact(source)?;
+    let excluded = Gc::<objects::tuple::Tuple>::exact(excluded)?;
+    let excluded = objects::tuple::as_slice(&excluded);
+    if !excluded.iter().all(|&key| key.is_str() || super::symbols::is_symbol_value(key)) { return None; }
+    let plain = plain_source(rt, source)?;
+    Some(rooted(rt, 1, |rt, roots| {
+        let out = dict::with_capacity(rt, dict::len(source).saturating_sub(excluded.len()))?;
+        roots.set(0, out.value(rt));
+        copy_plain(rt, out, source, &plain, excluded)?;
+        Ok(out.value(rt))
+    }))
 }
 
 /// The source layout fixes every name; the root prototype's keys version also
@@ -274,6 +357,18 @@ fn define(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         roots.set(0, key);
         define_property(rt, object, key, value, flags)
     })
+}
+
+fn trace_define(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let &[object, key, value, flags] = args else { return None };
+    if !names.is_none() || !key.is_str() || flags != Value::int(0)? || rt.heap().alloc_observed() {
+        return None;
+    }
+    let target = Gc::<Dict>::exact(object)?;
+    if dict::metadata(target).is_some() || !dict::has_only_exact_str_keys(&target) || dict::watchers(target) != 0 {
+        return None;
+    }
+    Some(create_data(rt, target, key, value).map(|()| object))
 }
 
 fn define_property(rt: &mut Rt, object: Value, key: Value, value: Value, flags: i64) -> PyResult<Value> {

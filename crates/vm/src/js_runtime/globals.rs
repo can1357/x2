@@ -769,7 +769,7 @@ pub(super) fn math_floor(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
 pub(super) fn math_ceil(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     rounding(rt, args, f64::ceil)
 }
-fn math_round(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+pub(super) fn math_round(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     rounding(rt, args, js_round)
 }
 /// `Math.round` of a double: half-way cases round up, and a negative result of zero is `-0`.

@@ -537,7 +537,7 @@ fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResul
                 _ => unreachable!(),
             }
         }
-        Floor | Ceil | Trunc if value.is_int() => rec.get(first)?,
+        Floor | Ceil | Round | Trunc if value.is_int() => rec.get(first)?,
         Floor | Ceil | Trunc
             if value.is_float() && leaf.run_numeric(value.as_f64()).is_int() =>
         {
@@ -570,7 +570,7 @@ fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResul
             rec.guard(IrOp::NE, int, lowest)?;
             int
         }
-        Floor | Ceil | Trunc | Fround if is_number(value) => {
+        Floor | Ceil | Round | Trunc | Fround if is_number(value) => {
             let x = rec.get(first)?;
             let x = as_float(rec, x)?;
             let selector = rec.ki64(leaf as i64)?;
