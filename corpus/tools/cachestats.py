@@ -1,10 +1,13 @@
 """``x2 --cache-stats`` output: parse the per-site-kind lines x2 prints to stderr at exit, and sum them.
 
-Format (docs/contracts/caches.md §5), one line per site kind, each starting with ``cache-stats ``::
+Format (docs/contracts/caches.md §5), one line per site kind, then one per opcode the interpreter
+executed, each starting with ``cache-stats ``::
 
     cache-stats kind=<attr|global|call|item|iter> specialised=<int> failed=<int> hits=<int> misses=<int> despecialised=<int> disabled=<int> hit_rate=<float|nan>
+    cache-stats op=<NAME> executions=<int>
 
-``hit_rate`` is informational; totals recompute it from ``hits`` and ``misses``.
+``hit_rate`` is informational; totals recompute it from ``hits`` and ``misses``. Opcode lines are
+checked, not summed.
 These lines are never part of the compared program output: stdout is untouched
 and the uncaught-exception detection skips them.
 """
@@ -15,6 +18,7 @@ PREFIX = "cache-stats "
 COUNTERS = ("specialised", "failed", "hits", "misses", "despecialised", "disabled")
 KINDS = ("attr", "global", "call", "item", "iter")
 LINE = re.compile(r"cache-stats kind=(\w+)((?: \w+=\S+)*)")
+OP_LINE = re.compile(r"cache-stats op=\w+ executions=\d+")
 
 Totals = dict[str, dict[str, int]]
 
@@ -32,7 +36,7 @@ def parse(stderr: bytes) -> Totals:
     """Counters per site kind from one run's stderr; raises StatsError on a malformed stats line."""
     totals: Totals = {}
     for line in stderr.decode("utf-8", "replace").splitlines():
-        if not is_stats_line(line):
+        if not is_stats_line(line) or OP_LINE.fullmatch(line.rstrip()):
             continue
         found = LINE.fullmatch(line.rstrip())
         if found is None:

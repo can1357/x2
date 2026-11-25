@@ -476,7 +476,10 @@ hex, up to 64 bits), `--cache-stats`; the corpus runner passes them through (`X2
   stderr, after `atexit` callbacks and the final flush, exactly one line per site kind:
   `cache-stats kind=<attr|global|call|item|iter> specialised=N failed=N hits=N misses=N
   despecialised=N disabled=N hit_rate=R` (decimal integers; `hits` = executions of the kind's
-  quickened forms − `misses`; `R` a percentage with one decimal, or `-`). Tests read the same
+  quickened forms − `misses`; `R` a percentage with one decimal, or `-`), then one line per
+  opcode byte the counting driver executed, in byte order: `cache-stats op=NAME executions=N`
+  (a wide instruction counts its prefix and its core opcode; baseline and trace code count
+  nothing). Tests read the same
   counters: `vm.cache_stats() -> Option<&quicken::CacheStats>`, `stats.kinds[SiteKind::K as
   usize]` (`specialised failed misses despecialised disabled`),
   `stats.quickened_executions(SiteKind::K)`.

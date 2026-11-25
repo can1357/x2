@@ -20,8 +20,9 @@ shared conditional branch per opcode that the branch predictor has to serve for 
 
 Measured on `target/x2-1912 --jit=off` (Apple M4 Max). The sample profiles came from `sample`, run
 on a copy of each kernel that calls `main()` 12 times. The dynamic opcode counts came from
-`--cache-stats`, whose counting table counts every executed opcode byte (read from
-`CacheStats::executions` with lldb). The scripts are in `target/scratch/Baseline/`.
+`--cache-stats`, whose counting table counts every executed opcode byte (then read from
+`CacheStats::executions` with lldb; the report now prints them as `cache-stats op=` lines). The
+scripts are in `target/scratch/Baseline/`.
 
 | kernel | bytecodes/run | CPU s | ns/bytecode | handler self time | runtime (objects, gc, helpers) |
 |---|---|---|---|---|---|

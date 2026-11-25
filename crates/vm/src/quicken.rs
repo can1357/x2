@@ -14,7 +14,7 @@
 
 pub mod plans;
 
-use core::fmt::Write;
+use core::fmt::{NumBuffer, Write};
 
 use abi::{Ins, JIT_OPCODES, Op, Thread};
 
@@ -145,7 +145,8 @@ impl CacheStats {
 
     /// The report printed at exit (the harness parses it): one line per kind,
     /// `cache-stats kind=K specialised=N failed=N hits=N misses=N despecialised=N disabled=N
-    /// hit_rate=R` (`R` a percentage with one decimal, or `-` without quickened executions);
+    /// hit_rate=R` (`R` a percentage with one decimal, or `-` without quickened executions),
+    /// then one line per executed opcode in byte order, `cache-stats op=NAME executions=N`;
     /// a debug build appends the [`plans::report`] lines.
     pub fn report(&self) -> String {
         let mut text = String::new();
@@ -169,6 +170,18 @@ impl CacheStats {
             } else {
                 writeln!(text, "-")
             };
+        }
+        let mut digits = NumBuffer::new();
+        for (byte, &count) in (0..=u8::MAX).zip(&self.executions) {
+            if let Some(op) = Op::from_u8(byte)
+                && count != 0
+            {
+                text.push_str("cache-stats op=");
+                text.push_str(op.name());
+                text.push_str(" executions=");
+                text.push_str(count.format_into(&mut digits));
+                text.push('\n');
+            }
         }
         text.push_str(&plans::report(&self.executions));
         text
