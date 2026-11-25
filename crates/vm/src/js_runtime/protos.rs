@@ -1041,7 +1041,7 @@ fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                             out
                         }
                     };
-                    list::append(rt, out, roots[0])?;
+                    callback_arrays::append_result(rt, out, roots[0])?;
                 }
             }
         }

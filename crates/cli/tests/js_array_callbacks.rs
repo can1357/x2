@@ -253,6 +253,26 @@ fn map_kernels_distinguish_caller_pc_and_callback_code_but_use_live_captures() {
 }
 
 #[test]
+fn filter_appends_accepted_values_without_recording_growth_in_the_loop() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/filter_result.js");
+    for (trace, flags) in [
+        (false, &["--jit=off", "--baseline=off"][..]),
+        (true, &["--jit=on", "--baseline=off", "--jit-hotloop=4", "--jit-dump=trace,asm"][..]),
+    ] {
+        let output = Command::new(support::x2()).args(flags).arg(script).output().expect("run x2");
+        assert!(output.status.success(), "{flags:?}: {}", String::from_utf8_lossy(&output.stderr));
+        if trace {
+            let listing = String::from_utf8_lossy(&output.stdout);
+            assert!(listing.split("=== trace ").any(|block| {
+                block.lines().next().is_some_and(|header| header.contains(" loop at filter ") && header.contains("internal:callback-array"))
+                    && block.contains(" LOOP") && block.contains(" ASTORE ")
+                    && block.contains("list.cap") && !block.contains("call:list_append") && !block.contains(":appendResult")
+            }), "no closed filter loop with an in-capacity append");
+        }
+    }
+}
+
+#[test]
 fn filter_count_survives_a_guard_after_the_loop_register_shuffle() {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/filter_counter_exit.js");
     let output = Command::new(support::x2()).arg("--jit=on").arg(script).output().expect("run x2");

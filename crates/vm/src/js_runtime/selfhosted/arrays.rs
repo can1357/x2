@@ -6,7 +6,7 @@ use objects::list::{self, List};
 use objects::{Gc, MethodDef, NativeSig, PyResult, Rt};
 
 use super::{CallbackKernel, SelectedKernel, kernel_native};
-use crate::js_runtime::native_entry::{V3, positional, value_entry, value_sig};
+use crate::js_runtime::native_entry::{V2, V3, positional, value_entry, value_sig};
 use crate::js_runtime::ops_helpers::{MAX_ARRAY_LENGTH, resize_list, set_index};
 use crate::js_runtime::{arg, int_value, type_error};
 use crate::registry::StateKey;
@@ -23,6 +23,29 @@ static DEFINE_SIG: NativeSig = value_sig(define_entry as *const (), V3);
 static DEFINE_DEF: MethodDef = positional("defineResultIndex", 3, define)
     .with_sig(&DEFINE_SIG).as_intrinsic(objects::Intrinsic::JsDefineResultIndex);
 value_entry!(define_entry, define, out, index, value);
+
+static APPEND: StateKey = StateKey::new("js.array_kernel_append");
+static APPEND_SIG: NativeSig = value_sig(append_entry as *const (), V2);
+static APPEND_DEF: MethodDef = positional("appendResult", 2, append)
+    .with_sig(&APPEND_SIG).as_intrinsic(objects::Intrinsic::JsAppendResult);
+value_entry!(append_entry, append, out, value);
+
+fn append(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let [array, value] = *args else { return Err(type_error(rt, "Invalid result append arguments")); };
+    let Some(out) = Gc::<List>::exact(array) else { return Err(type_error(rt, "Invalid result array")); };
+    append_result(rt, out, value)?;
+    Ok(Value::UNDEFINED)
+}
+
+/// Both filter drivers create at most one own element per visited index, so the
+/// captured source length bounds the result. Only grow after a positive decision.
+#[inline]
+pub(in crate::js_runtime) fn append_result(rt: &mut Rt, out: Gc<List>, value: Value) -> PyResult<()> {
+    if list::len(out) == list::capacity(out) {
+        list::reserve_js_push(rt, out, 1)?;
+    }
+    list::append(rt, out, value)
+}
 
 fn define(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let [array, index, value] = *args else { return Err(type_error(rt, "Invalid result index arguments")); };
@@ -43,7 +66,8 @@ fn select(rt: &mut Rt, args: &[Value], len: usize, kernel: &'static CallbackKern
 
 pub(in crate::js_runtime) fn collect(rt: &mut Rt, args: &[Value], len: usize, filter: bool) -> PyResult<Option<Value>> {
     let Some(kernel) = select(rt, args, len, if filter { &FILTER } else { &MAP })? else { return Ok(None); };
-    let put = kernel_native(rt, &DEFINE, &DEFINE_DEF)?;
+    let (key, def) = if filter { (&APPEND, &APPEND_DEF) } else { (&DEFINE, &DEFINE_DEF) };
+    let put = kernel_native(rt, key, def)?;
     let out = list::with_capacity(rt, if filter { 0 } else { len })?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, out.value(rt));

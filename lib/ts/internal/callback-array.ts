@@ -11,12 +11,11 @@ export function map(source: ArrayValue[], length: number, cb: Visitor, out: Arra
     }
 }
 
-export function filter(source: ArrayValue[], length: number, cb: Visitor, out: ArrayValue[], put: DefineIndex): void {
-    let to = 0;
+export function filter(source: ArrayValue[], length: number, cb: Visitor, out: ArrayValue[], append: (out: ArrayValue[], value: ArrayValue) => void): void {
     for (let i = 0; i < length; ++i) {
         if (!(i in source)) continue;
         const value = source[i];
-        if (cb(value, i, source)) put(out, to++, value);
+        if (cb(value, i, source)) append(out, value);
     }
 }
 

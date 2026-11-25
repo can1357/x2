@@ -1693,6 +1693,14 @@ use separate kernels. The selector keeps short, observed, exotic and explicit-`t
 calls on the native path. The callback factory, caller, and prototype methods are not
 special-cased by name in the recorder.
 
+The default-species filter writer appends the value captured before the predicate
+to a private dense array; its length is the sole output cursor. Only accepted
+values grow the backing. The trace guards spare capacity before storing the slot,
+publishing the new length and issuing the usual list barrier, even if the writer
+grew during recording. A miss resumes at the writer, not the predicate; a growth
+side trace may call the allocating writer. Neither the guard nor the store depends
+on the identity of a previous invocation's result.
+
 A callback whose whole body is `return x OP y` over its two parameters is classified
 before that selection, from its instructions even when it has never run (a function still
 held as source is classified once a call has compiled it), and stays native while no

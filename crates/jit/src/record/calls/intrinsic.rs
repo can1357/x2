@@ -64,6 +64,7 @@ pub(super) fn record(
         StringRepeat => repeat,
         ArrayAt | TypedArrayAt | IsArray => array,
         JsDefineResultIndex => define_result_index,
+        JsAppendResult => append_result,
         TypedArrayFill => typed_fill,
         JsHasOwn | JsHasOwnProperty | JsObjectKeys | JsOwnKeys | JsOwnSymbols | JsOwnDescriptor => property,
         IsFinite | IsNan => float_predicate,
@@ -170,7 +171,24 @@ fn typed_fill(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usize>
     Ok(Some(this))
 }
 
-/// `put(out, i, value)` of the private traversal kernels. On the dense path `i`
+/// A filter traverses many inputs into one dense result. Record its amortized
+/// fast path even when the recording iteration happens to grow the backing.
+/// Both executions append exactly once; the capacity guard precedes the store
+/// and resumes at the writer call, *after* the guest predicate. A side trace
+/// starting there on a full result takes the real, allocating native.
+fn append_result(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {
+    let Some(list) = Gc::<List>::exact(first.value(rec)) else { return Ok(None); };
+    if args.len() != 1 || (rec.side && rec.count == 1 && list::len(list) == list::capacity(list)) {
+        return Ok(None);
+    }
+    let items = first.get(rec)?;
+    if rec.ty(items) != IrType::LIST { return Ok(None); }
+    let item = access::value_ref(rec, args.start)?;
+    access::append_with_room(rec, items, item)?;
+    rec.kval(Value::UNDEFINED).map(Some)
+}
+
+/// `put(out, i, value)` of the private map kernel. On the dense path `i`
 /// is the next result slot, so this is an ordinary traceable append, not a
 /// native call clobbering the callback's loop invariants. A gap (a deleted or
 /// inherited source index), a sparse write or another index uses the full

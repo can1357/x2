@@ -4247,13 +4247,20 @@ pub(super) fn list_append(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// the next slot, unlike overwriting an existing slot, requires no bitmap update.
 pub(super) fn append(rec: &mut Recorder, list: Value, items: IrRef, item: IrRef) -> RecResult<()> {
     let room = Gc::<List>::exact(list).is_some_and(|list| list::len(list) < list::capacity(list));
-    let length = seq_len(rec, Seq::List, items)?;
-    let capacity = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListCap as u16)?;
     if !room {
+        let length = seq_len(rec, Seq::List, items)?;
+        let capacity = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListCap as u16)?;
         rec.guard(IrOp::EQ, length, capacity)?;
         helpers::call(rec, helpers::LIST_APPEND, &[items, item])?;
         return Ok(());
     }
+    append_with_room(rec, items, item)
+}
+
+/// Guard and consume one spare slot, before any mutation on a capacity miss.
+pub(super) fn append_with_room(rec: &mut Recorder, items: IrRef, item: IrRef) -> RecResult<()> {
+    let length = seq_len(rec, Seq::List, items)?;
+    let capacity = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListCap as u16)?;
     rec.guard(IrOp::ULT, length, capacity)?;
     let storage = seq_items(rec, Seq::List, items)?;
     let at = aref(rec, storage, length)?;

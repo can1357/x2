@@ -1,5 +1,5 @@
-// At the row-layout change the filter trace must restore both the source cursor and
-// the number of accepted rows. They stop advancing together when IDs start repeating.
+// At the row-layout change the filter trace must resume at the correct input;
+// the result length stops following the input cursor when IDs start repeating.
 class Catalog {
     #seen = new Set();
     unique(rows) {
