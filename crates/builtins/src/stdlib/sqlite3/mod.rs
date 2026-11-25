@@ -578,10 +578,26 @@ fn adapt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     microprotocols::adapt(rt, args[0], protocol, alternative)
 }
 
-static FUNCTIONS: [MethodDef; 9] = [
-    MethodDef::method("_bun_prepare", NativeFn::Positional { min: 2, max: 2, f: statement::bun_prepare }),
-    MethodDef::method("_bun_execute", NativeFn::Positional { min: 3, max: 3, f: cursor::bun_execute }),
-    MethodDef::method("_bun_finalize", NativeFn::OneArg(statement::bun_finalize)),
+/// Statement operations used by `bun:sqlite` but not exported by CPython's `_sqlite3`.
+pub(super) fn init_bun(vm: &mut VmThread) -> PyResult<Value> {
+    vm.rt.import_module("_sqlite3")?;
+    // Import hooks can substitute a module without initializing our native types.
+    if vm.state(&LRU_CACHE).is_unbound() {
+        return Err(vm.rt.raise(Exc::ImportError, "bun:sqlite requires the native _sqlite3 module"));
+    }
+    let module = crate::module::new(vm, "_x2_sqlite3")?;
+    static METHODS: &[MethodDef] = &[
+        MethodDef::method("prepare", NativeFn::Positional { min: 2, max: 2, f: statement::bun_prepare }),
+        MethodDef::method("execute", NativeFn::Positional { min: 3, max: 3, f: cursor::bun_execute }),
+        MethodDef::method("finalize", NativeFn::OneArg(statement::bun_finalize)),
+    ];
+    for method in METHODS {
+        crate::module::native(&mut vm.rt, module, method)?;
+    }
+    Ok(module)
+}
+
+static FUNCTIONS: [MethodDef; 6] = [
     MethodDef::method(
         "adapt",
         NativeFn::Positional {

@@ -199,7 +199,10 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "_zstd", zstd::init);
     register_native(vm, "_csv", csv::init);
     #[cfg(not(target_os = "emscripten"))]
-    register_native(vm, "_sqlite3", sqlite3::init);
+    {
+        register_native(vm, "_sqlite3", sqlite3::init);
+        register_native(vm, "_x2_sqlite3", sqlite3::init_bun);
+    }
     #[cfg(not(target_os = "emscripten"))]
     register_native(vm, "_lzma", lzma::init);
     #[cfg(not(target_os = "emscripten"))]

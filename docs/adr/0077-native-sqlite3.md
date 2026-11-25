@@ -32,6 +32,8 @@ API. The options were:
   in the same order and keep the same exception hierarchy, error-code mapping
   (`sqlite_errorcode`/`sqlite_errorname`), messages, docstrings (copied from the clinic
   headers) and constant tables.
+  The extra prepared-statement operations for `bun:sqlite` live in `_x2_sqlite3`,
+  not in the CPython-compatible `_sqlite3` namespace.
 - Callbacks into Python: user functions, aggregates, window functions, collations, and the
   authorizer, progress and trace callbacks.
   - **Finding the runtime.** SQLite runs them from inside `sqlite3_prepare_v2`, `sqlite3_step`,

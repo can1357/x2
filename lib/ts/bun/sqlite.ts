@@ -1,6 +1,7 @@
 // bun:sqlite — synchronous SQLite connections using x2's _sqlite3. SQLite's own
 // compiler, not a JS SQL scanner, supplies statement boundaries and bind indexes.
 import * as sqlite from "py:_sqlite3";
+import * as statements from "py:_x2_sqlite3";
 import * as py from "py:builtins";
 import { callKw } from "internal:py";
 import { pathToFileURL } from "node:url";
@@ -131,7 +132,7 @@ export class Statement<Row = Record<string, unknown>, Params extends Native[] = 
         if (args.length && this.#names.length) this.#bound = bind(this.#names, args, this.#connection.strict);
         const cursor = this.#connection.db.cursor();
         try {
-            sqlite._bun_execute(cursor, this.#stmt, this.#bound);
+            statements.execute(cursor, this.#stmt, this.#bound);
             if (cursor.description !== null) {
                 // SQLite can recompile SELECT * after an ALTER TABLE.
                 this.#columns = py.list(cursor.description).map((entry: Native) => entry[0]);
@@ -179,7 +180,7 @@ export class Statement<Row = Record<string, unknown>, Params extends Native[] = 
     }
     finalize(): void {
         if (this.#stmt !== null) {
-            if (this.#connection.db) sqlite._bun_finalize(this.#stmt);
+            if (this.#connection.db) statements.finalize(this.#stmt);
             this.#stmt = null;
             this.#bound = [];
         }
@@ -225,7 +226,7 @@ export class Database {
     get inTransaction(): boolean { return this.#db().in_transaction; }
     #compile(sql: string): Prepared | null {
         if (typeof sql !== "string") throw new TypeError("Expected a SQL string");
-        try { return sqlite._bun_prepare(this.#db(), sql); } catch (e) { failed(e); }
+        try { return statements.prepare(this.#db(), sql); } catch (e) { failed(e); }
     }
     prepare<Row = Record<string, unknown>, Params extends Native[] = Native[]>(sql: string, ...bindings: Native[]): Statement<Row, Params> {
         const compiled = this.#compile(sql);
