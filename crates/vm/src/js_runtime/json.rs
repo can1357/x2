@@ -195,7 +195,9 @@ impl<'a> Compact<'a> {
             for (i, &item) in unsafe { list::items_slice(&list) }.iter().enumerate() {
                 if i != 0 { out.byte(b','); }
                 if PRETTY { self.newline(out, self.stack.len()); }
-                if !self.emit::<PRETTY>(rt, out, item) { return false; }
+                if item.is_undefined() {
+                    out.ascii(b"null");
+                } else if !self.emit::<PRETTY>(rt, out, item) { return false; }
             }
             if PRETTY && list::len(list) != 0 { self.newline(out, self.stack.len() - 1); }
             out.byte(b']');
@@ -204,6 +206,9 @@ impl<'a> Compact<'a> {
             let owner = dict::inline_key_owner(d);
             let vetted = owner.is_some_and(|owner| self.templates[Self::template_slot(owner)] == owner);
             if !vetted && dict::lookup_fast(rt, d, self.hook) != Some(None) { return false; }
+            // Static literals remember their JS key order on the immutable
+            // template. Reuse that proof even on the first visit in this call.
+            let ordered = vetted || dict::ordered_literal_keys(d).is_some();
             out.byte(b'{');
             let mut cursor = 0;
             let mut last = None;
@@ -211,12 +216,13 @@ impl<'a> Compact<'a> {
             let mut wrote = false;
             while let Some((key, item)) = dict::next_item(d, &mut cursor) {
                 let Some(text) = Gc::<Str>::exact(key) else { return false };
-                if !vetted {
+                if !ordered {
                     if let Some(i) = super::canonical_index(key).filter(|&i| i < u32::MAX as usize) {
                         if strings || last.is_some_and(|prev| prev > i) { return false; }
                         last = Some(i);
                     } else { strings = true; }
                 }
+                if item.is_undefined() { continue; }
                 if wrote { out.byte(b','); }
                 wrote = true;
                 if PRETTY { self.newline(out, self.stack.len()); }
@@ -551,7 +557,7 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 // ---------------------------------------------------------------------------------------
 
 /// Small objects are buffered in inline root slots before their final layout is known.
-const FIELDS: usize = 7;
+const FIELDS: usize = 8;
 const SHAPES: usize = 16;
 const CACHE: usize = KEY_SLOTS + SHAPES * (FIELDS + 2);
 // Short enum-like values recur throughout large JSON arrays. Keep two candidates
@@ -843,7 +849,7 @@ impl<'a> Parser<'a> {
             self.at += 1;
             return dict::new(rt);
         }
-        abi::rooted(rt, 2 * FIELDS + 2, |rt, fields| {
+        abi::rooted(rt, 2 * FIELDS, |rt, fields| {
             self.members::<FIELDS>(rt, depth, fields, 0, token)
         })
     }
@@ -852,54 +858,61 @@ impl<'a> Parser<'a> {
         &mut self, rt: &mut Rt, depth: usize, fields: &mut abi::RootSlots<'_>,
         mut count: usize, mut token: Option<u8>,
     ) -> PyResult<Value> {
-        let mut overflow = None;
         loop {
             if token != Some(b'"') { return Err(self.error(rt)); }
             let key = self.string(rt, true)?;
-            fields.set(2 * N, key);
+            fields.set(count, key);
             if self.token() != Some(b':') { return Err(self.error(rt)); }
             self.at += 1;
-            let item = self.value(rt, depth + 1)?;
-            fields.set(2 * N + 1, item);
-            if overflow.is_none() && count == N {
-                let d = dict::with_capacity(rt, count + 1)?;
-                let out = d.value(rt);
-                abi::rooted(rt, 1, |rt, root| -> PyResult<()> {
-                    root.set(0, out);
-                    for i in 0..count { dict::setitem(rt, d, fields[i], fields[N + i])?; }
-                    Ok(())
-                })?;
-                overflow = Some(d);
-                fields.set(0, out);
-            }
-            if let Some(d) = overflow {
-                dict::setitem(rt, d, key, item)?;
-            } else {
-                fields.set(count, key);
-                fields.set(N + count, item);
-                count += 1;
-            }
+            fields.set(N + count, self.value(rt, depth + 1)?);
+            count += 1;
             match self.token() {
                 Some(b'}') => { self.at += 1; break; }
-                Some(b',') => {
-                    self.at += 1;
-                    token = self.token();
-                    if N == FIELDS && count == FIELDS && !self.values.is_empty() {
-                        return try_rooted(rt, 2 * WIDE_FIELDS + 2, |rt, wide| {
-                            wide.copy_from_slice(0, &fields[..count]);
-                            wide.copy_from_slice(WIDE_FIELDS, &fields[N..N + count]);
-                            self.members::<WIDE_FIELDS>(rt, depth, wide, count, token)
-                        });
-                    }
-                }
+                Some(b',') => { self.at += 1; token = self.token(); }
                 _ => return Err(self.error(rt)),
             }
+            if count == N {
+                if N == FIELDS && !self.values.is_empty() {
+                    return try_rooted(rt, 2 * WIDE_FIELDS + 1, |rt, wide| {
+                        wide.copy_from_slice(0, &fields[..count]);
+                        wide.copy_from_slice(WIDE_FIELDS, &fields[N..N + count]);
+                        self.members::<WIDE_FIELDS>(rt, depth, wide, count, token)
+                    });
+                }
+                return self.spill_object(rt, depth, &fields[..N], &fields[N..2 * N], token);
+            }
         }
-        if let Some(d) = overflow { return Ok(d.value(rt)); }
         if N == WIDE_FIELDS {
             return self.wide_object(rt, fields, count);
         }
         self.small_object(rt, fields, count)
+    }
+
+    /// Only an object whose fields no longer fit the native root window needs
+    /// extra slots for its destination and pending key/value.
+    fn spill_object(
+        &mut self, rt: &mut Rt, depth: usize, keys: &[Value], values: &[Value], mut token: Option<u8>,
+    ) -> PyResult<Value> {
+        let out = dict::with_capacity(rt, keys.len() + 1)?;
+        abi::rooted(rt, 3, |rt, roots| {
+            roots.set(0, out.value(rt));
+            for (&key, &value) in keys.iter().zip(values) { dict::setitem(rt, out, key, value)?; }
+            loop {
+                if token != Some(b'"') { return Err(self.error(rt)); }
+                let key = self.string(rt, true)?;
+                roots.set(1, key);
+                if self.token() != Some(b':') { return Err(self.error(rt)); }
+                self.at += 1;
+                let item = self.value(rt, depth + 1)?;
+                roots.set(2, item);
+                dict::setitem(rt, out, key, item)?;
+                match self.token() {
+                    Some(b'}') => { self.at += 1; return Ok(roots[0]); }
+                    Some(b',') => { self.at += 1; token = self.token(); }
+                    _ => return Err(self.error(rt)),
+                }
+            }
+        })
     }
 
     fn small_object(&mut self, rt: &mut Rt, fields: &mut abi::RootSlots<'_>, count: usize) -> PyResult<Value> {
@@ -916,13 +929,15 @@ impl<'a> Parser<'a> {
             // A duplicate overwrites its first occurrence rather than adding a field.
             if keys.iter().enumerate().any(|(i, k)| keys[..i].iter().any(|p| string::eq(Gc::exact(*p).unwrap(), Gc::exact(*k).unwrap()))) {
                 let out = dict::new(rt)?;
-                fields.set(2 * FIELDS + 1, out);
-                for i in 0..count { dict::setitem(rt, Gc::exact(out).unwrap(), fields[i], fields[FIELDS + i])?; }
-                return Ok(out);
+                return abi::rooted(rt, 1, |rt, root| {
+                    root.set(0, out);
+                    for i in 0..count { dict::setitem(rt, Gc::exact(out).unwrap(), fields[i], fields[FIELDS + i])?; }
+                    Ok(out)
+                });
             }
             let template = dict::literal_template(rt, keys.iter().copied())?;
             if keys.iter().any(|k| string::len(Gc::exact(*k).unwrap()) > json::KEY_CACHED) {
-                fields.set(2 * FIELDS + 1, template);
+                fields.set(0, template);
                 return dict::from_literal_template(rt, Gc::downcast(template).unwrap(), &fields[FIELDS..FIELDS + count]);
             }
             let (slot, older) = (window(pair), window(pair | 1));

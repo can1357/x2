@@ -62,4 +62,11 @@ for (const gap of ["é", "\0x", "123456789😀", "\ud800"]) {
     data.b = {toJSON() { calls++; return {c: 1}; }};
     if (JSON.stringify(data, null, gap) !== expected || calls !== 1) throw new Error("indent fallback");
 }
+// A missing value in a dense array becomes null; an undefined property is
+// omitted without leaving a comma or indentation, even across repeated layouts.
+for (const gap of [undefined, 2]) {
+    const values = [{a: undefined, b: 1}, {a: 2, b: undefined}, {a: undefined, b: undefined}, undefined];
+    if (JSON.stringify(values, null, gap) !== JSON.stringify(values, (_, x) => x, gap))
+        throw new Error("undefined array element or object property");
+}
 console.log(out.join("\n"));

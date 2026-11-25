@@ -167,6 +167,16 @@ console.log("hot", acc);
     check(matches.next().done, "exhaustion is sticky");
   } finally { RegExp.prototype.exec = original; }
 
+  for (const [text, separator, limit, expected] of [
+    ["/a.:", /[/.:]/y, undefined, ["", "a", "", ""]],
+    ["AbÄa", /[äa]/iu, 3, ["", "b", ""]],
+    ["a--", /(-)/, 4, ["a", "-", "", "-"]],
+    ["a.b", /[.:](x){0}/, undefined, ["a", undefined, "b"]],
+    ["a.b", /[.:]/, 0, []],
+    ["", /[.:]/, 1, [""]],
+  ]) {
+    check(JSON.stringify(text.split(separator, limit)) === JSON.stringify(expected), "class split: " + text);
+  }
   for (const [pattern, indices] of [[/(?:)/gu, [0, 2, 3]], [/(?:)/g, [0, 1, 2, 3]]]) {
     const empty = "\u{1f600}x".matchAll(pattern);
     for (const index of indices) check(empty.next().value.index === index, "AdvanceStringIndex at " + index);

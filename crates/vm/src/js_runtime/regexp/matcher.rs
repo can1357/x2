@@ -112,6 +112,16 @@ pub(super) fn compile(pattern: Pattern, mode: Mode, unicode: bool, sets: bool) -
 }
 
 impl Program {
+    /// Unlike a general start-byte filter, a single atom consumes exactly one
+    /// matching byte, with no assertions or captures to confirm.
+    pub(super) fn latin1_separator(&self) -> Option<&[u64; 4]> {
+        let Engine::Regular(re) = &self.engine else { return None };
+        match re.hir().root {
+            regex::hir::Expr::Atom(_) if self.captures == 0 => re.analysis().start_bytes.as_ref(),
+            _ => None,
+        }
+    }
+
     pub(super) fn greedy_latin1_run_mask(&self) -> Option<&[u64; 4]> {
         match &self.engine {
             Engine::Regular(re) => re.greedy_latin1_run_mask(),

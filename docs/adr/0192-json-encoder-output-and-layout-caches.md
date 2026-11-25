@@ -39,6 +39,9 @@ built every object with `dict::with_capacity` and one `setitem` (hash and probe)
   literals it has vetted (string keys in property order, no `toJSON`). A dict whose owner is
   vetted skips the `toJSON` probe and the index checks: an inline dict's keys are exactly
   its owner's.
+  Ordinary undefined-valued properties are skipped and dense undefined array items write
+  `null` without leaving the compact writer. A literal's persistent key-order proof is
+  usable even before its owner has been seen in the current traversal.
   Indented output specializes the same traversal at entry (no per-item indentation checks
   in compact output) and grows one newline-plus-indent prefix with
   nesting depth. If a hook, non-ordinary object or key order needs the general writer, the
@@ -56,7 +59,8 @@ built every object with `dict::with_capacity` and one `setitem` (hash and probe)
   and offsets. Literals containing that byte recover their original code points; the rest
   reuse the Latin-1 string and key paths.
 - For a large JS input the parser also has a bounded, parse-local cache of short
-  unescaped string values. Moderately wide objects (8–64 fields) use a template after a
+  unescaped string values. Eight key/value pairs fit the scanner's sixteen inline root slots;
+  moderately wide objects (9–64 fields) use a template after a
   repeated fingerprint and a complete ordered-key check. A duplicate or oversized object
   keeps ordinary insertion semantics. New rows have independent value storage, and none
   of the parse-local strings or layout witnesses are retained by the scanner afterward.

@@ -1599,6 +1599,22 @@ pub fn regexp_split(rt: &mut Rt, re: Value, subject: Value, limit: usize) -> PyR
     let (program, flags) = compiled(rt, re)?;
     with_subject(rt, subject, flags.full_unicode(), |rt, subject, units| {
         if limit == 0 { return list::from_slice(rt, &[]); }
+        if let (Some(bytes), Some(mask)) = (units.as_bytes(), program.latin1_separator()) {
+            let member = |b: &u8| mask[usize::from(*b >> 6)] & (1 << (*b & 63)) != 0;
+            let Some(first) = bytes.iter().position(member) else {
+                return list::from_slice(rt, &[subject]);
+            };
+            let out = list::with_capacity(rt, limit.min(4))?;
+            return rooted(rt, 1, |rt, roots| {
+                roots.set(0, out.value(rt));
+                let pieces = core::iter::once(&bytes[..first]).chain(bytes[first + 1..].split(member));
+                for piece in pieces.take(limit) {
+                    let value = string::from_latin1(rt, piece)?;
+                    list::append(rt, out, value)?;
+                }
+                Ok(roots[0])
+            });
+        }
         let size = units.len();
         if size == 0 && matcher::exec(&program, units, 0, true).is_some() {
             return list::from_slice(rt, &[]);
