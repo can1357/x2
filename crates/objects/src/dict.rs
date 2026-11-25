@@ -2225,9 +2225,22 @@ pub fn probe_first_str(_rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Va
 /// Dummies and different hashes cannot match; equal hashes on non-identical keys require
 /// Python equality, so the trace does not specialise in that case.
 pub fn identity_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Option<Value>)> {
-    if !dict.has_embedded_table() {
+    if !dict.has_embedded_table() { return None; }
+    physical_probe_layout(dict, key)
+}
+
+/// A read-only probe on a certified detached JS dictionary. The recorder must
+/// load table members through the guarded live descriptor, not the compact
+/// object's inline tail.
+pub fn detached_named_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Option<Value>)> {
+    if !dict.shape.plain_table() || dict.mode.get() & MODE_DETACHED == 0 || !key.is_str() {
         return None;
     }
+    dict.detached_table()?;
+    physical_probe_layout(dict, key)
+}
+
+fn physical_probe_layout(dict: Gc<Dict>, key: Value) -> Option<(u8, usize, Option<Value>)> {
     let hash = if key.is_bigint() && int::to_i64(key)? != i64::MIN {
         int::hash(key)
     } else if key.is_str() || key.is_int() && key.as_int() != -1 {

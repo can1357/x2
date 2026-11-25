@@ -2925,7 +2925,7 @@ fn dict_probe(
     forbidden: u8,
     kind: DictProbeKind,
 ) -> RecResult<Option<DictProbe>> {
-    emit_dict_probe(rec, dict, receiver, key, forbidden, kind, |rec| match slot {
+    emit_dict_probe(rec, dict, receiver, key, forbidden, kind, false, |rec| match slot {
         Some(slot) if key.is_bigint() => rec.get_val(slot),
         Some(slot) => rec.get(slot),
         None => rec.constant(key),
@@ -2942,6 +2942,7 @@ fn emit_dict_probe(
     key: Value,
     forbidden: u8,
     kind: DictProbeKind,
+    detached_read: bool,
     key_ref: impl FnOnce(&mut Recorder) -> RecResult<IrRef>,
 ) -> RecResult<Option<DictProbe>> {
     let compact_miss = kind == DictProbeKind::Absent && dict.shape.get() != 0;
@@ -2950,7 +2951,9 @@ fn emit_dict_probe(
     } else {
         dict
     };
-    let Some((mode, slots, previous)) = dict::identity_probe_layout(table, key) else {
+    let shape = if detached_read { dict::detached_named_probe_layout(table, key) }
+        else { dict::identity_probe_layout(table, key) };
+    let Some((mode, slots, previous)) = shape else {
         return Ok(None);
     };
     if mode & forbidden != 0 || previous.is_none() != (kind == DictProbeKind::Absent) {
@@ -3009,12 +3012,22 @@ fn emit_dict_probe(
         rec.guard(IrOp::EQ, loaded_mode, expected_mode)?;
         receiver
     };
-    let slots = rec.emit(
-        IrOp::FLOAD,
-        IrType::I64,
-        receiver.0,
-        Field::DictSlots as u16,
-    )?;
+    let detached = if detached_read {
+        let tail = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::DictLiteralOwner as u16)?;
+        let table = js_probe_load(rec, tail, 0, IrType::PTR)?;
+        let null = kptr(rec, 0)?;
+        rec.guard(IrOp::NE, table, null)?;
+        Some(table)
+    } else { None };
+    let member = |rec: &mut Recorder, field: Field| {
+        let ty = field.kind().ir_type();
+        if let Some(table) = detached {
+            js_probe_load(rec, table, i64::from(field.offset()) - size_of::<Dict>() as i64, ty)
+        } else {
+            rec.emit(IrOp::FLOAD, ty, receiver.0, field as u16)
+        }
+    };
+    let slots = member(rec, Field::DictSlots)?;
     let (lower, upper) = layout.slot_bounds();
     let upper = ki64(rec, upper)?;
     rec.guard(IrOp::ULE, slots, upper)?;
@@ -3032,18 +3045,8 @@ fn emit_dict_probe(
         rec.boxed(key_ref)?
     };
     let flags = ir_ok(rec.ir().k32(IrType::U32, layout.bits()))?;
-    let entries = rec.emit(
-        IrOp::FLOAD,
-        IrType::PTR,
-        receiver.0,
-        Field::DictEntries as u16,
-    )?;
-    let indices = rec.emit(
-        IrOp::FLOAD,
-        IrType::PTR,
-        receiver.0,
-        Field::DictIndices as u16,
-    )?;
+    let entries = member(rec, Field::DictEntries)?;
+    let indices = member(rec, Field::DictIndices)?;
     let args = rec.emit(IrOp::CARG, IrType::NIL, indices.0, boxed.0)?;
     let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, hash.0)?;
     let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, mask.0)?;
@@ -3468,7 +3471,25 @@ pub(super) fn predicted_named_entry(
         return Ok(None);
     };
     let receiver = guard_dict(rec, insn.b, map)?;
+    // The immutable name at this live slot can witness its spelling even when
+    // the source and the bytecode refer to distinct equal string objects.
+    // SAFETY: `index` was freshly resolved and no guest code ran.
+    let physical_key = unsafe { dict::key_at(map, index) };
     guard_plain_table(rec, receiver)?;
+    if !receiver.is_const() && dict::plain_layout(map) == 0 && !map.has_embedded_table()
+        && let Some(probe) = emit_dict_probe(rec, map, receiver, physical_key, 0,
+            DictProbeKind::Entry, true, |rec| rec.constant(physical_key))?
+    {
+        // A materialized dictionary without a reusable layout id has no slot
+        // witness across receivers. Follow its actual perturb buckets instead
+        // of taking a side exit for each different ordinal; an ambiguous equal
+        // hash still replays normal JS lookup.
+        let first = dict_entry_word(rec, probe.index, probe.layout)?;
+        let offset = ki64(rec, 1 + i64::from(probe.layout.general))?;
+        let word = rec.emit(IrOp::ADD, IrType::I64, first.0, offset.0)?;
+        let at = aref(rec, probe.entries, word)?;
+        return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0).map(Some);
+    }
     if !receiver.is_const()
         && (!specialize_dict_layout(rec, receiver, map)
             || rec.code().attr_sites().get(insn.c).is_some_and(|site|
@@ -3483,8 +3504,6 @@ pub(super) fn predicted_named_entry(
         rec.guard(IrOp::NE, value, missing)?;
         return Ok(Some(value));
     }
-    // SAFETY: the index was freshly resolved on this unchanged, live dict.
-    let physical_key = unsafe { dict::key_at(map, index) };
     let mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
     let flags = dict::MODE_DETACHED | dict::MODE_GENERAL;
     let mask = ir_ok(rec.ir().k32(IrType::U8, u32::from(flags)))?;
@@ -4408,7 +4427,7 @@ pub(super) fn membership(
         && let Some(dict) = Gc::<Dict>::exact(value)
     {
         let kind = if found { DictProbeKind::Entry } else { DictProbeKind::Absent };
-        if emit_dict_probe(rec, dict, container, key, 0, kind, |_| Ok(item))?.is_some() {
+        if emit_dict_probe(rec, dict, container, key, 0, kind, false, |_| Ok(item))?.is_some() {
             return Ok(());
         }
     }

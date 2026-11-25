@@ -1671,6 +1671,12 @@ exact spelling. When the named site's PIC has seen another physical index, or a
 side trace starts at this read, a nonconstant receiver instead probes the current
 certified table with `dict_get`. The result stays boxed until consumed; changing
 the slot or storing a different value type is not itself a property guard exit.
+A detached certified receiver without a shared named-layout id instead probes the
+live table from the root trace (`DPROBE` with the recorded immutable spelling).
+The mode, non-null descriptor and index width are checked before following the
+perturb chain. Only an identity hit succeeds; a same-hash different key, a missing
+entry, or a descriptor mutation replays ordinary lookup. Changing an entry's ordinal
+does not leave the trace. Mutation lowerings still require their original layouts.
 No certificate or guessed index proves absence: a miss needs an
 actual probe (or a guarded string layout), then a guarded prototype walk. A receiver
 with string descriptors, user-comparable keys or a custom prototype cannot enter

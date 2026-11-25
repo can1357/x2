@@ -4655,13 +4655,21 @@ function sum(rows) {
     for (let i = 0; i < 2048; i++) total += rows[i & 1].field;
     return total;
 }
-console.log(sum([makeRow(1), makeRow(9)]));
+const rows = [makeRow(1), makeRow(9)];
+console.log(sum(rows));
+delete rows[0].field;
+let reads = 0;
+Object.setPrototypeOf(rows[0], {get field() { reads++; return 3; }});
+if (sum(rows) !== 12288 || reads !== 1024) throw Error("inherited getter after deletion");
+Object.defineProperty(rows[0], "field", {value: 5, enumerable: true});
+if (sum(rows) !== 14336 || reads !== 1024) throw Error("own value after reinsertion");
 "#);
     let (ir, events) = run_ok(
         &["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace"], &script,
     );
     assert!(ir.lines().any(|line| line == "10240"), "{ir}");
-    assert!(ir.contains("call:dict_get"), "expected a live-table probe for .field:\n{events}\n{ir}");
+    let body = assert_member_trace(&ir, &events, "sum");
+    assert!(body.contains(" DPROBE "), "expected a direct detached-table probe for .field:\n{body}");
 }
 
 const TYPED_ARRAY_TRACES: &str = r#"
