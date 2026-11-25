@@ -239,13 +239,11 @@ pub fn compile_module(
     let mut func_sizes = Vec::with_capacity(module.funcs.len());
     let mut fixups = Vec::new();
     let num_imported = module.num_imported_funcs();
-    // An open call graph can let host or foreign code grow a non-fixed memory.
-    let may_grow_memory = module.memory_type(0).is_some_and(|ty| {
-        ty.limits.max != Some(ty.limits.min)
-            && (num_imported != 0 || module.bodies.iter().any(|body| {
-                body.ops.iter().any(|op| matches!(op, Op::MemoryGrow(_) | Op::CallIndirect { .. }))
-            }))
-    });
+    // An open call graph can reach host callbacks that replace even fixed-size memory.
+    let wasm_call_may_change_memory = module.memory_type(0).is_some()
+        && (num_imported != 0 || module.bodies.iter().any(|body| {
+            body.ops.iter().any(|op| matches!(op, Op::MemoryGrow(_) | Op::CallIndirect { .. }))
+        }));
     let mut vs = VStack::new(TargetArch::Arm64, FrameLayout::new(0, 0, false, 0, 0)?);
 
     for (i, &type_idx) in module.funcs.iter().enumerate() {
@@ -259,7 +257,7 @@ pub fn compile_module(
         let vf = validated.funcs.get(i).ok_or_else(|| mismatch("validation summary"))?;
         let body = module.bodies.get(i).ok_or_else(|| mismatch("function body"))?;
         let ty = module.types.get(type_idx as usize).ok_or_else(|| mismatch("function type"))?;
-        FuncCompiler::run(module, &mut buf, &mut vs, ty, vf, &body.ops, may_grow_memory).map_err(|error| match error {
+        FuncCompiler::run(module, &mut buf, &mut vs, ty, vf, &body.ops, wasm_call_may_change_memory).map_err(|error| match error {
             CompileError::Unsupported { func: None, message } => CompileError::Unsupported { func, message },
             error => error,
         })?;
@@ -309,11 +307,12 @@ fn emit_trampoline(buf: &mut Arm64Buf, ty: &FuncType) -> CResult {
     ldst(buf, IntMem::StrX, args, Gpr::FP, -8)?;
     for (i, (&loc, &pty)) in locs.iter().zip(ty.params.iter()).enumerate() {
         let off = 8 * i as i64;
+        let int_load = if width(pty) == Width::W { IntMem::LdrW } else { IntMem::LdrX };
         match loc {
-            ArgLoc::Gpr(n) => ldst(buf, IntMem::LdrX, x(n), args, off)?,
+            ArgLoc::Gpr(n) => ldst(buf, int_load, x(n), args, off)?,
             ArgLoc::Fpr(n) => ldst_fp(buf, FpMem::Ldr, d(n), args, off, pty == ValType::F32)?,
             ArgLoc::Stack(k) => {
-                ldst(buf, IntMem::LdrX, SCRATCH0, args, off)?;
+                ldst(buf, int_load, SCRATCH0, args, off)?;
                 ldst(buf, IntMem::StrX, SCRATCH0, Gpr::SP, 8 * i64::from(k))?;
             }
         }
@@ -484,8 +483,7 @@ struct FuncCompiler<'a, 'b> {
     deferred_shift: Option<DeferredShift>,
     /// Read-only incoming parameter homes in a leaf that needs no native frame.
     leaf_params: Option<Vec<ArgLoc>>,
-    min_mem_bytes: u64,
-    may_grow_memory: bool,
+    wasm_call_may_change_memory: bool,
 }
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
@@ -496,7 +494,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         ty: &'a FuncType,
         vf: &'a ValidatedFunc,
         ops: &'a [Op],
-        may_grow_memory: bool,
+        wasm_call_may_change_memory: bool,
     ) -> CResult {
         let needs = scan_calls(module, ops)?;
         let has_ret_buf = !fits_in_regs(&ty.results);
@@ -553,8 +551,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             save_slot,
             deferred_shift: None,
             leaf_params,
-            min_mem_bytes: module.memory_type(0).map_or(0, |ty| u64::from(ty.limits.min) << 16),
-            may_grow_memory,
+            wasm_call_may_change_memory,
         };
         fc.prologue(&ty.params)?;
         while fc.pc < ops.len() {
@@ -1215,7 +1212,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         if let Some(locs) = ret_locs(self.results) {
             let mut gprs = Vec::new();
             let mut fprs = Vec::new();
-            for (loc, slot) in locs.iter().zip(slots) {
+            for (loc, mut slot) in locs.iter().zip(slots) {
+                // A frameless parameter is also a potential source in the return shuffle.
+                if let ValLoc::Local(idx) = slot.loc {
+                    slot.loc = match self.local_home(idx) {
+                        LocalHome::Gpr(r) => ValLoc::Gpr(r),
+                        LocalHome::Fpr(r) => ValLoc::Fpr(r),
+                        LocalHome::Stack(off) => ValLoc::Stack(off),
+                    };
+                }
                 match *loc {
                     ArgLoc::Gpr(_) => gprs.push(slot),
                     _ => fprs.push(slot),
@@ -1660,7 +1665,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn call_host(&mut self, ty: &FuncType, base: usize) -> CResult {
         self.out_buf_addr(x(2))?;
         call_helper(self.buf, OFF_HELPER_CALL_HOST)?;
-        self.reload_mem_after_call()?;
+        reload_mem(self.buf)?;
         match ty.results.as_ref() {
             [ty] => {
                 let out = ValLoc::Stack(self.layout.out_ret_buf_offset());
@@ -1674,8 +1679,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
     }
 
-    fn reload_mem_after_call(&mut self) -> CResult {
-        if self.may_grow_memory {
+    fn reload_mem_after_wasm_call(&mut self) -> CResult {
+        if self.wasm_call_may_change_memory {
             reload_mem(self.buf)?;
         }
         Ok(())
@@ -1701,7 +1706,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         match target {
             CallTarget::Defined(def) => {
                 self.buf.bl_func(def);
-                self.reload_mem_after_call()?;
+                self.reload_mem_after_wasm_call()?;
             }
             CallTarget::Import(import) => {
                 let host = self.buf.new_label();
@@ -1755,7 +1760,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.e(enc::cmp(Width::X, x(11), VMCTX, Shift::Lsl, 0))?;
                 self.buf.b_cond(Cond::Ne, foreign)?;
                 self.e(enc::branch_reg(BranchReg::Blr, x(12)))?;
-                self.reload_mem_after_call()?;
+                self.reload_mem_after_wasm_call()?;
                 self.buf.b(wasm_done)?;
                 self.buf.bind_label(foreign);
                 self.call_foreign_wasm()?;
@@ -1818,9 +1823,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
         call_helper(self.buf, off)?;
         if off == OFF_HELPER_MEMORY_GROW {
-            self.reload_mem_after_call()?;
+            reload_mem(self.buf)?;
         }
         if let Some(ty) = result {
+            if ty == ValType::I32 {
+                // C defines only the low 32 bits of an i32 result.
+                self.e(enc::mov(Width::W, x(0), x(0)))?;
+            }
             self.push_at(ty, ValLoc::Gpr(0))?;
         }
         Ok(())
@@ -1914,8 +1923,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 _ => c & u64::from(w.bits() - 1) == 0,
             };
             if identity {
-                self.vs.push(ty, lhs.loc);
-                return Ok(());
+                return self.push_survivor(lhs);
             }
             if c == 0 && matches!(op, IntBin::Mul | IntBin::And) {
                 self.vs.release_loc(lhs.loc);
@@ -2469,13 +2477,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn mem_addr(&mut self, addr: StackSlot, offset: u32, size: u32) -> CResult<(Addr, Option<u8>)> {
         if let Some(bits) = addr.loc.const_bits() {
             let ea = u64::from(bits as u32) + u64::from(offset);
-            let end = ea + u64::from(size);
-            if end > self.min_mem_bytes {
-                self.buf.load_imm64(SCRATCH1, end)?;
-                self.e(enc::cmp(Width::X, SCRATCH1, MEM_SIZE, Shift::Lsl, 0))?;
-                let oob = self.trap(TrapCode::MemoryOutOfBounds);
-                self.buf.b_cond(Cond::Hi, oob)?;
-            }
+            // Until the host API guarantees a lifetime minimum, even addresses below the
+            // declared minimum need a check: the embedder can replace the backing memory.
+            self.buf.load_imm64(SCRATCH1, ea + u64::from(size))?;
+            self.e(enc::cmp(Width::X, SCRATCH1, MEM_SIZE, Shift::Lsl, 0))?;
+            let oob = self.trap(TrapCode::MemoryOutOfBounds);
+            self.buf.b_cond(Cond::Hi, oob)?;
             return Ok((mem_off(self.buf, MEM_BASE, ea as i64, size)?, None));
         }
 
@@ -2667,6 +2674,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         Ok(())
     }
 
+    /// A discarded operand's frame slot cannot become the home of a lower stack value.
+    fn push_survivor(&mut self, slot: StackSlot) -> CResult {
+        let loc = if let ValLoc::Stack(off) = slot.loc
+            && off != self.layout.stack_slot_offset(self.vs.len())
+        {
+            if slot.ty.is_float() {
+                ValLoc::Fpr(self.into_fpr(slot)?)
+            } else {
+                ValLoc::Gpr(self.into_gpr(slot)?)
+            }
+        } else {
+            slot.loc
+        };
+        self.vs.push(slot.ty, loc);
+        Ok(())
+    }
+
     fn select(&mut self) -> CResult {
         let cond = self.pop()?;
         if let Some(bits) = cond.loc.const_bits() {
@@ -2674,8 +2698,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             let a = self.pop()?;
             let (keep, discard) = if bits as u32 != 0 { (a, b) } else { (b, a) };
             self.vs.release_loc(discard.loc);
-            self.vs.push(keep.ty, keep.loc);
-            return Ok(());
+            return self.push_survivor(keep);
         }
         let (c, own) = self.read_gpr(cond, SCRATCH0)?;
         self.e(enc::cmp_imm(Width::W, c, 0, false))?;
