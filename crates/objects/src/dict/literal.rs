@@ -523,6 +523,26 @@ pub fn seed_literal_spread(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> P
     Ok(true)
 }
 
+/// Seed the empty `target` of a spread or rest copy with the entries of an already
+/// validated `source` that `keep` accepts (a source whose descriptors hide some keys, or
+/// that has no literal layout to share), in source order, when they do not fit the
+/// target's inline literal tail: [`seed_literal_spread`]'s sized-table route, minus the
+/// skipped keys. `keep` accepts only exact strings; `kept` bounds how many it accepts and
+/// is exact when `target` is an inline literal. Declines before any change when the target
+/// is not empty or the kept entries fit an inline literal (whose layout the per-key
+/// transitions keep).
+pub fn seed_spread_entries(
+    rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, kept: usize, keep: impl Fn(Value) -> bool,
+) -> PyResult<bool> {
+    if target == source || target.used() != 0
+        || (target.mode.get() == MODE_INLINE && (target.shape.get() == 0 || kept <= target.header().aux() as usize))
+    {
+        return Ok(false);
+    }
+    super::methods::copy_kept(rt, target, source, kept, keep)?;
+    Ok(true)
+}
+
 /// JS own-property assignment after resolving prototypes/accessors. JS may canonicalize
 /// a newly added property name; Python never interns or substitutes a key.
 pub fn set_js_property(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {

@@ -940,3 +940,27 @@ console.log(has(0, [1]), has(1, [1, , 3]), has("length", [1]), has(Symbol.iterat
 console.log(at("abc", 3), at("abc", -1), at("abc", -0), at("abc", "1"), at("a\u20acb", 1), at("\xe9t\xe9", 0));
 "#, "45188 297 298 299\n297 true true true\ninherited true false\nundefined false\ntrue false undefined 5\n1 true\nTypeError\n1\nfalse true false false\nTypeError\nTypeError\nTypeError\ntrue false true true\nundefined undefined a b € é\n");
 }
+
+/// Copies of rows that carry descriptors (a non-enumerable symbol memo tag, frozen, sealed,
+/// hidden string keys, getters, index keys) through object spread and rest, small and past
+/// the inline literal capacity: hidden keys stay behind, copies are ordinary objects.
+#[test]
+fn spread_and_rest_copy_descriptor_rows() {
+    check(
+        "descriptor_spread",
+        include_str!("data/js_descriptor_copies/spread.js"),
+        include_str!("data/js_descriptor_copies/spread.out"),
+    );
+}
+
+/// `JSON.stringify` of rows and arrays with descriptors or expandos that change nothing
+/// serialized, beside the ones that do (own or inherited `toJSON`, accessors, hidden string
+/// keys), and `JSON.parse` of a document wider than the key cache.
+#[test]
+fn json_skips_inert_descriptors() {
+    check(
+        "descriptor_json",
+        include_str!("data/js_descriptor_copies/json.js"),
+        include_str!("data/js_descriptor_copies/json.out"),
+    );
+}

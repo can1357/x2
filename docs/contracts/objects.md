@@ -94,7 +94,12 @@ A JS string-key insertion that outgrows a small literal trains that allocation t
 to reserve up to eight inline words on subsequent allocations. Transition guards use
 the receiver's actual capacity, including on compiled allocations. A data-only first
 spread into an empty literal can reuse the source's compact template with private value
-words; beyond inline capacity it seeds the destination's hash table in one copy. Neither
+words; beyond inline capacity it seeds the destination's hash table in one copy. A source
+whose descriptors hide nothing (frozen, sealed) counts as data-only. A source with hidden
+keys (a non-enumerable symbol memo tag) or without a shareable layout (a rest result), and
+a rest copy itself, likewise fill a destination that cannot stay an inline literal with one
+sized table of the copied string entries, skipping the hidden or excluded keys; a visible
+symbol keeps the per-key path. Neither
 path changes own-key order or the behavior of getters and symbol descriptors. Templates
 memoize whether their immutable string keys already have JS enumeration order. A
 bounded per-store-site cache retains the last added key/transition for literal suffixes;

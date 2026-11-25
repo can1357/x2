@@ -175,17 +175,31 @@ struct Plain {
     hidden: [Value; MAX_HIDDEN],
     hidden_len: usize,
     symbols: bool,
+    /// Some symbol key is not hidden: a copy must carry it after the strings.
+    visible_symbols: bool,
+    /// String keys, hidden ones included.
+    strings: usize,
 }
 
 impl Plain {
     fn copies(&self, key: Value, excluded: &[Value]) -> bool {
-        !self.hidden[..self.hidden_len].iter().chain(excluded).any(|&skip| super::js_strict_eq(key, skip))
+        // Symbols match by identity alone; only two strings need comparing by content.
+        !self.hidden[..self.hidden_len].iter().chain(excluded)
+            .any(|&skip| skip == key || (skip.is_str() && key.is_str() && super::js_strict_eq(key, skip)))
+    }
+
+    /// The exact count of string keys a spread copies.
+    fn copied_strings(&self) -> usize {
+        self.strings - self.hidden[..self.hidden_len].iter().filter(|key| key.is_str()).count()
     }
 }
 
 fn plain_source(rt: &Rt, source: Gc<Dict>) -> Option<Plain> {
-    let mut plain = Plain { hidden: [Value::NONE; MAX_HIDDEN], hidden_len: 0, symbols: false };
+    let mut plain = Plain {
+        hidden: [Value::NONE; MAX_HIDDEN], hidden_len: 0, symbols: false, visible_symbols: false, strings: 0,
+    };
     if dict::metadata(source).is_none() && dict::ordered_literal_keys(source).is_some() {
+        plain.strings = dict::len(source);
         return Some(plain);
     }
     let described = properties::enumerable_data(source, |key| {
@@ -200,8 +214,10 @@ fn plain_source(rt: &Rt, source: Gc<Dict>) -> Option<Plain> {
         if is_lazy_import(value) { return None; }
         if key.is_str() {
             if array_index(key).is_some() { return None; }
+            plain.strings += 1;
         } else if super::ordinary_symbol_key(rt, key) {
             plain.symbols = true;
+            plain.visible_symbols |= !plain.hidden[..plain.hidden_len].contains(&key);
         } else {
             return None;
         }
@@ -229,11 +245,21 @@ fn spread_plain(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> Option<PyRes
     { return None; }
     let plain = plain_source(rt, source)?;
     Some((|| {
-        let raw = dict::metadata(source).is_none() && !plain.symbols;
-        if !(raw && dict::seed_literal_spread(rt, target, source)?) {
-            copy_plain(rt, target, source, &plain, &[])?;
+        // Descriptors that hide nothing (a frozen or sealed row) leave the raw entries exact.
+        let raw = plain.hidden_len == 0 && !plain.symbols;
+        if raw && dict::seed_literal_spread(rt, target, source)? {
+            return Ok(());
         }
-        Ok(())
+        // Memo-tagged or frozen rows (descriptors, hidden keys) and rest results (no shared
+        // layout): one sized table instead of a transition or rehash per key.
+        if !plain.visible_symbols
+            && dict::seed_spread_entries(rt, target, source, plain.copied_strings(), |key| {
+                key.is_str() && plain.copies(key, &[])
+            })?
+        {
+            return Ok(());
+        }
+        copy_plain(rt, target, source, &plain, &[])
     })())
 }
 
@@ -257,9 +283,15 @@ pub(super) fn trace_rest(rt: &mut Rt, _: Value, args: &[Value], names: Value) ->
     if !excluded.iter().all(|&key| key.is_str() || super::symbols::is_symbol_value(key)) { return None; }
     let plain = plain_source(rt, source)?;
     Some(rooted(rt, 1, |rt, roots| {
-        let out = dict::with_capacity(rt, dict::len(source).saturating_sub(excluded.len()))?;
+        // Sized as the seeding below sizes it, so that rebuild reuses this table.
+        let capacity = if plain.visible_symbols { dict::len(source).saturating_sub(excluded.len()) } else { plain.strings };
+        let out = dict::with_capacity(rt, capacity)?;
         roots.set(0, out.value(rt));
-        copy_plain(rt, out, source, &plain, excluded)?;
+        let seeded = !plain.visible_symbols
+            && dict::seed_spread_entries(rt, out, source, plain.strings, |key| key.is_str() && plain.copies(key, excluded))?;
+        if !seeded {
+            copy_plain(rt, out, source, &plain, excluded)?;
+        }
         Ok(out.value(rt))
     }))
 }

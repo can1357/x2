@@ -315,6 +315,26 @@ fn copy_entries(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, mode: CopyMode)
     Ok(())
 }
 
+/// Fills the empty `target` with the `kept` exact-string entries of `source` that `keep`
+/// accepts, in source order: one table sized for them and dense appends, without a probe
+/// or rehash per key.
+pub(super) fn copy_kept(
+    rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, kept: usize, keep: impl Fn(Value) -> bool,
+) -> PyResult<()> {
+    let mut slots = 8_usize;
+    while slots / 3 * 2 + slots % 3 * 2 / 3 < kept {
+        slots *= 2;
+    }
+    rebuild(rt, target, slots, EntryKind::Strings)?;
+    for index in 0..source.entries_len() {
+        let entry = source.entry(rt, index);
+        if !entry.key.is_missing() && keep(entry.key) {
+            append_unique(rt, target, entry);
+        }
+    }
+    Ok(())
+}
+
 fn append_unique(rt: &mut Rt, target: Gc<Dict>, entry: Entry) {
     notify(rt, target, DictEvent::Added, entry.key, entry.value);
     let slot = target.free_bucket(entry.hash);

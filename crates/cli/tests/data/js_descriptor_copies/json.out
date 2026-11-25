@@ -1,0 +1,48 @@
+named+sym array [1,"two",{"x":3}]
+own toJSON array "own toJSON"
+accessor toJSON array "getter toJSON"
+proto override array "proto toJSON"
+frozen array [1,{"y":2}]
+accessor element [1,"elem getter",3]
+hidden named array [[1,2],[1,2]]
+readonly element [30,4]
+memo-tagged object {"a":1,"b":[1,2],"d":"x"}
+enumerable symbol object {"a":1,"z":3}
+non-enumerable string key {"a":1,"b":2,"c":3}
+getter object {"a":1,"g":"got","b":2}
+frozen object {"cls":"openai","fam":"gpt","rev":{"n":5}}
+proto override object "proto toJSON obj"
+null proto object {"a":1}
+non-extensible {"a":1,"b":[2]}
+sealed with index keys {"1":"one","2":"two","k":"v"}
+symbol accessor {"a":1}
+tagged rows [{"id":"m0","n":0,"input":["text"],"cost":{"i":0}},{"id":"m1","n":1,"input":["text"],"cost":{"i":0.3333333333333333}},{"id":"m2","n":2,"input":["text"],"cost":{"i":0.6666666666666666}},{"id":"m3","n":3,"input":["text"],"cost":{"i":1}},{"id":"m4","n":4,"input":["text"],"cost":{"i":1.3333333333333333}},{"id":"m5","n":5,"input":["text"],"cost":{"i":1.6666666666666667}},{"id":"m6","n":6,"input":["text"],"cost":{"i":2}},{"id":"m7","n":7,"input":["text"],"cost":{"i":2.3333333333333335}},{"id":"m8","n":8,"input":["text"],"cost":{"i":2.6666666666666665}},{"id":"m9","n":9,"input":["text"],"cost":{"i":3}},{"id":"m10","n":10,"input":["text"],"cost":{"i":3.3333333333333335}},{"id":"m11","n":11,"input":["text"],"cost":{"i":3.6666666666666665}},{"id":"m12","n":12,"input":["text"],"cost":{"i":4}},{"id":"m13","n":13,"input":["text"],"cost":{"i":4.333333333333333}},{"id":"m14","n":14,"input":["text"],"cost":{"i":4.666666666666667}},{"id":"m15","n":15,"input":["text"],"cost":{"i":5}},{"id":"m16","n":16,"input":["text"],"cost":{"i":5.333333333333333}},{"id":"m17","n":17,"input":["text"],"cost":{"i":5.666666666666667}},{"id":"m18","n":18,"input":["text"],"cost":{"i":6}},{"id":"m19","n":19,"input":["text"],"cost":{"i":6.333333333333333}},{"id":"m20","n":20,"input":["text"],"cost":{"i":6.666666666666667}},{"id":"m21","n":21,"input":["text"],"cost":{"i":7}},{"id":"m22","n":22,"input":["text"],"cost":{"i":7.333333333333333}},{"id":"m23","n":23,"input":["text"],"cost":{"i":7.666666666666667}},{"id":"m24","n":24,"input":["text"],"cost":{"i":8}},{"id":"m25","n":25,"input":["text"],"cost":{"i":8.333333333333334}},{"id":"m26","n":26,"input":["text"],"cost":{"i":8.666666666666666}},{"id":"m27","n":27,"input":["text"],"cost":{"i":9}},{"id":"m28","n":28,"input":["text"],"cost":{"i":9.333333333333334}},{"id":"m29","n":29,"input":["text"],"cost":{"i":9.666666666666666}},{"id":"m30","n":30,"input":["text"],"cost":{"i":10}},{"id":"m31","n":31,"input":["text"],"cost":{"i":10.333333333333334}},{"id":"m32","n":32,"input":["text"],"cost":{"i":10.666666666666666}},{"id":"m33","n":33,"input":["text"],"cost":{"i":11}},{"id":"m34","n":34,"input":["text"],"cost":{"i":11.333333333333334}},{"id":"m35","n":35,"input":["text"],"cost":{"i":11.666666666666666}},{"id":"m36","n":36,"input":["text"],"cost":{"i":12}},{"id":"m37","n":37,"input":["text"],"cost":{"i":12.333333333333334}},{"id":"m38","n":38,"input":["text"],"cost":{"i":12.666666666666666}},{"id":"m39","n":39,"input":["text"],"cost":{"i":13}},{"id":"m40","n":40,"input":["text"],"cost":{"i":13.333333333333334}},{"id":"m41","n":41,"input":["text"],"cost":{"i":13.666666666666666}},{"id":"m42","n":42,"input":["text"],"cost":{"i":14}},{"id":"m43","n":43,"input":["text"],"cost":{"i":14.333333333333334}},{"id":"m44","n":44,"input":["text"],"cost":{"i":14.666666666666666}},{"id":"m45","n":45,"input":["text"],"cost":{"i":15}},{"id":"m46","n":46,"input":["text"],"cost":{"i":15.333333333333334}},{"id":"m47","n":47,"input":["text"],"cost":{"i":15.666666666666666}},{"id":"m48","n":48,"input":["text"],"cost":{"i":16}},{"id":"m49","n":49,"input":["text"],"cost":{"i":16.333333333333332}}]
+pretty tagged [
+  {
+    "a": 1,
+    "b": [
+      1,
+      2
+    ],
+    "d": "x"
+  },
+  [
+    1,
+    "two",
+    {
+      "x": 3
+    }
+  ],
+  {
+    "cls": "openai",
+    "fam": "gpt",
+    "rev": {
+      "n": 5
+    }
+  }
+]
+replacer fn {"a":10,"b":[1,2],"d":"x"}
+allowlist {"a":1,"hidden":5,"c":3}
+lone surrogates {"\ud800k":"x\udc00y","ok":"é"}
+parse roundtrip true 30 47
+parse dup {"a":{"b":3,"a":2},"c":[{"k":1},{"k":2,"j":3}],"A":"😀"}
