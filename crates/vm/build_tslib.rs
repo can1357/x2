@@ -69,10 +69,7 @@ fn write_table(out: &Path, modules: &[(String, PathBuf)]) -> Result<(), Box<dyn 
         let unit = ts::compile_module(&source, name, &ts::JsxOptions::default())
             .map_err(|error| format!("{}:{}:{}: {}", path.display(), error.line, error.column, error.message))?;
         let file = format!("tslib-{index}.x2c");
-        let bytes = compiler::cache::encode(&unit);
-        // Verify the exact bytes the runtime loads from the executable: release builds of
-        // `ts::compile_module` leave the verifier to the code that persists their units.
-        compiler::cache::decode(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+        let bytes = compiler::cache::encode_embedded(&unit).map_err(|error| format!("{}: {error}", path.display()))?;
         fs::write(out.join(&file), bytes)?;
         writeln!(table, "    ({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/\", {file:?}))),")?;
     }

@@ -13,7 +13,7 @@
 import { registerHostCloner } from "internal:clone";
 import { codedError } from "internal:errors";
 import * as natives from "internal:modules";
-import { canonicalMimeType, isCanonicalMimeType, isKnownMimeType } from "internal:mime-types";
+import type * as MimeTypes from "internal:mime-types";
 import {
 	type Dynamic,
 	concatBytes,
@@ -31,6 +31,13 @@ import type * as Readable from "internal:webstreams/readable";
 // ---------------------------------------------------------------------------------------
 // Stores.
 // ---------------------------------------------------------------------------------------
+
+// `node:buffer` exposes Blob eagerly, but an untyped Blob needs none of Bun's MIME
+// registry. Keep the module's canonical exports, including its one lazy known-names set.
+let mimeTypes: typeof MimeTypes | undefined;
+function mime(): typeof MimeTypes {
+	return mimeTypes ??= natives.builtin("internal:mime-types");
+}
 
 /** Immutable byte storage behind blob parts. */
 export interface BlobStore {
@@ -96,7 +103,7 @@ export class BlobInternal {
 	isFile = false;
 	object!: Blob;
 
-	constructor(parts: Part[], size: number, type: string, typeKnown = type !== "" && (isKnownMimeType(type) || isCanonicalMimeType(type))) {
+	constructor(parts: Part[], size: number, type: string, typeKnown = type !== "" && (mime().isKnownMimeType(type) || mime().isCanonicalMimeType(type))) {
 		this.parts = parts;
 		this.rawSize = size;
 		this.type = type;
@@ -150,9 +157,11 @@ export function blobTypeOf(value: unknown): { type: string; known: boolean } {
 		const unit = value.charCodeAt(i);
 		if (unit < 0x20 || unit > 0x7e) return { type: "", known: false };
 	}
-	const canonical = canonicalMimeType(value);
+	if (value === "") return { type: "", known: false };
+	const types = mime();
+	const canonical = types.canonicalMimeType(value);
 	if (canonical !== undefined) return { type: canonical, known: true };
-	return { type: value.toLowerCase(), known: value !== "" && isKnownMimeType(value) };
+	return { type: value.toLowerCase(), known: types.isKnownMimeType(value) };
 }
 
 /** Appends the parts of a `blobParts` sequence element, merging adjacent bytes. */

@@ -2677,15 +2677,25 @@ fn blob_string(rt: &mut Rt, blob: &Blob, strings: Gc<Tuple>, id: u32) -> PyResul
 
 /// The str object of a blob's string, interned when the blob says so.
 fn cached_str(rt: &mut Rt, text: CachedStr<'_>) -> PyResult<Value> {
-    let value = if let Some(utf8) = text.as_str() {
-        string::from_str(rt, utf8)?
+    if let Some(utf8) = text.as_str() {
+        if text.kind() == compiler::cache::StrKind::Ascii {
+            // SAFETY: the cache reader validated this string kind (at build time for embedded images).
+            return unsafe {
+                if text.interned() {
+                    intern::intern_ascii(rt, utf8.as_bytes())
+                } else {
+                    string::from_ascii_unchecked(rt, utf8.as_bytes())
+                }
+            };
+        }
+        return if text.interned() { intern::intern_str(rt, utf8) } else { string::from_str(rt, utf8) };
+    }
+    let points: Vec<u32> = text.to_py_string().as_py_str().code_points().collect();
+    let value = string::from_code_points(rt, &points)?;
+    if text.interned() {
+        intern::intern(rt, Gc::<Str>::exact(value).expect("str constant"))
     } else {
-        let points: Vec<u32> = text.to_py_string().as_py_str().code_points().collect();
-        string::from_code_points(rt, &points)?
-    };
-    match Gc::<Str>::exact(value) {
-        Some(string) if text.interned() => intern::intern(rt, string),
-        _ => Ok(value),
+        Ok(value)
     }
 }
 

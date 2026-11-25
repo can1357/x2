@@ -922,8 +922,8 @@ pub(crate) fn run_glue(
     let exec = dict::lookup(&mut vm.rt, builtins, key)?
         .ok_or_else(|| vm.rt.raise(Exc::RuntimeError, "builtins.exec is missing"))?;
     let code = if crate::scope::can_use_frozen_glue(vm, compile, exec) {
-        let blob = compiler::cache::Blob::from_static(glue.bytecode)
-            .map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
+        // SAFETY: frozen_glue! only includes the verified images written by build_interp_glue.
+        let blob = unsafe { compiler::cache::Blob::from_embedded(glue.bytecode) };
         vm.load_blob(blob)?.value(&vm.rt)
     } else {
         // Preserve compile's audit event, inherited flags and any replacements of either

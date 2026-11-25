@@ -482,6 +482,23 @@ impl fmt::Display for ArgTypeName {
 #[derive(Clone, Copy, Debug)]
 pub struct TypeName(Gc<Type>);
 
+impl TypeName {
+    /// Reads the display spelling without allocating for builtins and ASCII names.
+    pub(crate) fn with_str<R>(self, f: impl FnOnce(&str) -> R) -> R {
+        if let Some(builtin) = self.0.builtin.get() {
+            return f(builtin.spec().name);
+        }
+        if let Some(name) = Gc::<Str>::downcast(self.0.name.get())
+            && crate::string::is_ascii(name)
+            && let Some(units) = name.narrow()
+        {
+            // SAFETY: a string marked ASCII contains only ASCII code points.
+            return f(unsafe { core::str::from_utf8_unchecked(units) });
+        }
+        f(&self.to_string())
+    }
+}
+
 impl fmt::Display for TypeName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(builtin) = self.0.builtin.get() {

@@ -405,15 +405,22 @@ fn alloc_bytes(rt: &mut Rt, ty: Gc<Type>, data: &[u8]) -> PyResult<Value> {
 
 /// Creates an exact bytes object, reusing the empty and single-byte caches.
 pub fn from_bytes(rt: &mut Rt, data: &[u8]) -> PyResult<Value> {
-    let cached = match data {
-        [] => rt.shared.get_mut().consts.empty_bytes,
-        [b] => rt.shared.get_mut().consts.single_bytes[usize::from(*b)],
-        _ => Value::UNBOUND,
-    };
-    if !cached.is_unbound() {
-        return Ok(cached);
+    match data {
+        [] if !rt.shared().consts.empty_bytes.is_unbound() => Ok(rt.shared().consts.empty_bytes),
+        &[byte] => {
+            let index = usize::from(byte);
+            let existing = rt.shared().consts.single_bytes[index];
+            if !existing.is_unbound() {
+                return Ok(existing);
+            }
+            let value = alloc_bytes(rt, rt.ty(BuiltinType::Bytes), data)?;
+            // The allocation can have run an observer that requested the same singleton.
+            let slot = &mut rt.shared_mut().consts.single_bytes[index];
+            if slot.is_unbound() { *slot = value; }
+            Ok(*slot)
+        }
+        _ => alloc_bytes(rt, rt.ty(BuiltinType::Bytes), data),
     }
-    alloc_bytes(rt, rt.ty(BuiltinType::Bytes), data)
 }
 
 /// Builds exact bytes of at most `capacity` bytes read straight into their payload.
@@ -810,10 +817,6 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
     rt.set_builtin_methods(BuiltinType::Bytes, BYTES_METHODS);
     rt.set_builtin_methods(BuiltinType::ByteArray, ARRAY_METHODS);
     rt.shared.get_mut().consts.empty_bytes = alloc_bytes(rt, rt.ty(BuiltinType::Bytes), &[])?;
-    for b in 0..=255_u8 {
-        rt.shared.get_mut().consts.single_bytes[usize::from(b)] =
-            alloc_bytes(rt, rt.ty(BuiltinType::Bytes), &[b])?;
-    }
     Ok(())
 }
 

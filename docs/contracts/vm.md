@@ -1365,6 +1365,12 @@ loads the root and defers the nested units against the owned, position-independe
 Each table string becomes one str on demand (interned when flagged), shared by every unit
 of the blob; `code::load(unit)` encodes and loads the same way.
 
+Executable-embedded TS library and frozen Python modules use a separate image: the verified
+ordinary blob followed by its build-time unit index and the index offset. The runtime borrows
+both directly from the executable. This does not apply to any filesystem cache, audit fallback,
+or `X2_TS_LIB` override. ASCII strings marked interned probe the runtime's weak table before
+allocating. `Blob` and `Buffer` do not require the bundled MIME database until a MIME type is used.
+
 Frozen-module precedence: on the untouched meta path the modules CPython freezes load from
 the standard library before `sys.path` is searched, so a `site.py` or `os.py` beside a script
 does not shadow them.

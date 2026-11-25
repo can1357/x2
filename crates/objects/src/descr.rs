@@ -375,8 +375,7 @@ pub fn from_method_def(rt: &mut Rt, owner: Gc<Type>, def: &'static MethodDef) ->
                 return Ok(accessor);
             }
             let name = string::from_str(rt, def.name)?;
-            let doc = def_doc(rt, def, Some(owner), Value::NONE)?;
-            member::new_accessor_member(rt, owner, name, accessor, doc)
+            member::new_accessor_member(rt, owner, name, accessor)
         }
         MethodKind::NoneValue => Ok(Value::NONE),
     }
@@ -1159,12 +1158,11 @@ fn core_doc(
         // any other type keeps its definitions' own docs, `None` included. A covered type
         // that defines a method CPython inherits reports the inherited entry, as CPython's
         // lookup finds it.
-        let name = owner.display_name().to_string();
-        if typeops::type_doc(&name).is_none() {
+        if owner.display_name().with_str(typeops::type_doc).is_none() {
             return Ok(None);
         }
         return Ok(mro::mro_types(owner)
-            .find_map(|ty| typeops::attribute_doc(&ty.display_name().to_string(), def.name)));
+            .find_map(|ty| ty.display_name().with_str(|name| typeops::attribute_doc(name, def.name))));
     }
     if bound.is_unbound() || rt.type_of(bound).layout().kind != Some(ObjKind::Module) {
         return Ok(None);

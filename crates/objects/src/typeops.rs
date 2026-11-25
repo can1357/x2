@@ -159,11 +159,7 @@ pub fn new_static_type(
     ty.base.set(Some(mro::ready_best_base(rt, bases_tuple)?));
     rt.barrier(ty);
     // The spec's strings may be borrowed (C API types built from C strings): copy them.
-    let qualname = string::from_str(rt, spec.name)?;
-    let qualname = intern::intern(
-        rt,
-        Gc::<Str>::downcast(qualname).expect("string::from_str returns a str"),
-    )?;
+    let qualname = intern::intern_str(rt, spec.name)?;
     let name = if spec.module == "builtins" {
         qualname
     } else {

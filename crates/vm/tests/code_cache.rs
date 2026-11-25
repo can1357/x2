@@ -108,6 +108,18 @@ class C:
 }
 
 #[test]
+fn embedded_bootstrap_agrees_with_the_checked_blob() {
+    let image = include_bytes!(concat!(env!("OUT_DIR"), "/_bootstrap_external.x2c"));
+    // SAFETY: build_frozen verified and indexed the embedded image.
+    let embedded = unsafe { compiler::cache::Blob::from_embedded(image) };
+    let unit = decode(embedded.bytes()).expect("checked ordinary blob prefix");
+    assert!(!unit.children.is_empty());
+    assert_eq!(compiler::cache::encode_embedded(&unit).unwrap(), image.as_slice());
+    // Reconstructs and verifies the tree using the borrowed unit offsets, not a fresh index.
+    embedded.verify().expect("preindexed nested units");
+}
+
+#[test]
 fn truncated_blobs_are_rejected() {
     let blob = sample_blob();
     for len in 0..blob.len() {

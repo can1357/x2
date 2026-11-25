@@ -6,7 +6,6 @@ use crate::layout::Gc;
 use crate::typeobj::{Type, TypeFlags};
 
 use super::builtin_docs::{self, TypeEntry};
-use super::metatype::{doc_without_signature, text_signature};
 
 /// A native type's documentation.
 #[derive(Clone, Copy, Debug)]
@@ -26,13 +25,9 @@ pub fn native_type_doc(ty: Gc<Type>) -> Option<TypeDoc> {
     if ty.has_flags(TypeFlags::HEAP_TYPE) {
         return None;
     }
-    let name = ty.display_name().to_string();
-    let Some(TypeEntry::Documented(raw)) = builtin_docs::type_doc(&name) else {
-        return None;
-    };
-    let doc = doc_without_signature(&name, raw);
-    Some(TypeDoc {
-        doc: (!doc.is_empty()).then_some(doc),
-        signature: text_signature(&name, raw),
+    ty.display_name().with_str(|name| {
+        let TypeEntry::Documented(raw) = builtin_docs::type_doc(name)? else { return None };
+        let (signature, doc) = super::metatype::split_signature(name, raw);
+        Some(TypeDoc { doc: (!doc.is_empty()).then_some(doc), signature })
     })
 }

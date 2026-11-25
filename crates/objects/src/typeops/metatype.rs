@@ -659,13 +659,15 @@ pub fn text_signature<'a>(name: &str, doc: &'a str) -> Option<&'a str> {
 /// `__text_signature__` shows (CPython's `_PyType_GetDocFromInternalDoc`); the whole text
 /// when it has no such header.
 pub fn doc_without_signature<'a>(name: &str, doc: &'a str) -> &'a str {
+    split_signature(name, doc).1
+}
+
+pub(super) fn split_signature<'a>(name: &str, doc: &'a str) -> (Option<&'a str>, &'a str) {
     let Some(signature) = text_signature(name, doc) else {
-        return doc;
+        return (None, doc);
     };
     let short = name.rsplit('.').next().unwrap_or(name);
-    doc[short.len() + signature.len()..]
-        .strip_prefix("\n--\n\n")
-        .unwrap_or(doc)
+    (Some(signature), &doc[short.len() + signature.len() + "\n--\n\n".len()..])
 }
 
 /// `cls.__text_signature__`.

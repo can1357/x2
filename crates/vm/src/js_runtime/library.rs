@@ -97,9 +97,8 @@ fn instantiate(
     let code = if let Some(path) = override_path {
         import::compile_ts_file(vm, &path, specifier)?
     } else {
-        let blob = Blob::from_static(LIBRARY[index].1).map_err(|error| {
-            vm.rt.raise(Exc::SystemError, format_args!("{specifier}: invalid embedded code: {error}"))
-        })?;
+        // SAFETY: the table contains only build_tslib's verified, embedded images.
+        let blob = unsafe { Blob::from_embedded(LIBRARY[index].1) };
         vm.load_blob(blob)?
     };
     if !overrides {

@@ -1218,8 +1218,8 @@ fn load_frozen(vm: &mut VmThread, index: usize) -> PyResult<Value> {
         ),
     };
     let code = if STDLIB.frozen_bootstrap && !vm.has_audit_callbacks() {
-        let blob = compiler::cache::Blob::from_static(bytes)
-            .map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
+        // SAFETY: these are build_frozen's embedded images, never filesystem data.
+        let blob = unsafe { compiler::cache::Blob::from_embedded(bytes) };
         vm.load_blob(blob)?
     } else {
         // A standard library whose bootstrap may differ from the blob's sources is
@@ -2907,8 +2907,8 @@ fn execute_source(vm: &mut VmThread, object: Value, path: &Path) -> PyResult<()>
         && !vm.has_audit_callbacks()
     {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/linecache.x2c"));
-        let blob = compiler::cache::Blob::from_static(bytes)
-            .map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
+        // SAFETY: these are build_frozen's embedded images, never filesystem data.
+        let blob = unsafe { compiler::cache::Blob::from_embedded(bytes) };
         let code = vm.load_blob(blob)?;
         return execute_code(vm, object, code);
     }

@@ -53,9 +53,7 @@ fn build_interp_glue() {
             frontend::parse::take_named_escape().is_none(),
             "{filename}: named Unicode escapes require a run-time import"
         );
-        let bytes = compiler::cache::encode(&unit);
-        // Verify the exact bytes that the runtime will load directly from the executable.
-        compiler::cache::decode(&bytes).unwrap_or_else(|error| panic!("{filename}: {error}"));
+        let bytes = compiler::cache::encode_embedded(&unit).unwrap_or_else(|error| panic!("{filename}: {error}"));
         std::fs::write(out.join(format!("{name}.x2c")), bytes)
             .unwrap_or_else(|error| panic!("{filename}: {error}"));
     }

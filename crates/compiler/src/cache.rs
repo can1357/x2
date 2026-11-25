@@ -34,9 +34,8 @@ use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::LazyLock;
 
-use abi::{Ins, Op};
+use abi::Ins;
 use frontend::ast::PyString;
 use frontend::hash::FastMap;
 
@@ -123,24 +122,13 @@ pub const fn fnv1a64(bytes: &[u8]) -> u64 {
 
 /// The blob magic, a hash of everything that decides the emitted bytecode.
 ///
-/// It covers [`FORMAT_VERSION`], every opcode's byte, mnemonic, operand layout and canonical
-/// opcode, and `X2_CODEGEN_HASH` (the build script's hash of this crate's, the front end's,
-/// `abi`'s and `unicode`'s sources): any edit to that code changes it.
-pub fn magic() -> u64 {
-    *MAGIC
+/// `X2_CODEGEN_HASH` covers the compiler, frontend, Unicode tables and the entire ABI
+/// source, including the opcode bytes, operands and canonical forms. Formatting the opcode
+/// table at process startup adds no separate compatibility information.
+pub const fn magic() -> u64 {
+    const MAGIC: u64 = fnv1a(fnv1a(FNV_BASIS, &FORMAT_VERSION.to_le_bytes()), env!("X2_CODEGEN_HASH").as_bytes());
+    MAGIC
 }
-
-/// [`magic`], computed once.
-static MAGIC: LazyLock<u64> = LazyLock::new(|| {
-    let mut hash = fnv1a(FNV_BASIS, &FORMAT_VERSION.to_le_bytes());
-    hash = fnv1a(hash, env!("X2_CODEGEN_HASH").as_bytes());
-    for &op in Op::ALL {
-        hash = fnv1a(hash, &[op as u8, op.canonical() as u8]);
-        hash = fnv1a(hash, op.name().as_bytes());
-        hash = fnv1a(hash, format!("{:?}", op.info()).as_bytes());
-    }
-    hash
-});
 
 /// Serialises `unit` (and its children) into a blob [`decode`] and [`Blob::new`] accept.
 pub fn encode(unit: &CodeUnit) -> Vec<u8> {
@@ -206,6 +194,19 @@ pub fn decode_unverified(bytes: &[u8]) -> Result<CodeUnit, CacheError> {
         .to_unit(&strings)
 }
 
+/// Builds a verified, preindexed image for `include_bytes!`. The prefix is a regular cache
+/// blob; only executable-embedded data carries this private trailer of little-endian unit
+/// offsets and the byte offset of the trailer. Disk caches still take the strict reader.
+pub fn encode_embedded(unit: &CodeUnit) -> Result<Vec<u8>, CacheError> {
+    let blob = Blob::new(encode(unit))?;
+    blob.verify()?;
+    let Cow::Owned(mut bytes) = blob.bytes else { unreachable!("owned build-time blob") };
+    let end = u32::try_from(bytes.len()).expect("checked by the index");
+    bytes.extend_from_slice(blob.index.units.as_flattened());
+    bytes.extend_from_slice(&end.to_le_bytes());
+    Ok(bytes)
+}
+
 /// A blob checked by the strict parse and indexed for loading in place.
 ///
 /// Building it checks everything [`decode_unverified`] checks (it is that parse) but copies
@@ -228,12 +229,27 @@ impl Blob {
         Self::index(Cow::Owned(bytes))
     }
 
-    /// Checks and indexes an immutable blob verified before being embedded in the executable.
+    /// Opens an immutable image that was verified and indexed while building the executable.
     ///
-    /// # Errors
-    /// As [`decode_unverified`].
-    pub fn from_static(bytes: &'static [u8]) -> Result<Self, CacheError> {
-        Self::index(Cow::Borrowed(bytes))
+    /// # Safety
+    /// `image` must be the unchanged result of this build's [`encode_embedded`]. In particular,
+    /// every string marked UTF-8 must actually be UTF-8. Never use for files or overrides.
+    pub unsafe fn from_embedded(image: &'static [u8]) -> Self {
+        let (image, end) = image.split_last_chunk::<4>().expect("embedded image trailer");
+        let (bytes, offsets) = image.split_at(u32::from_le_bytes(*end) as usize);
+        let (units, rest) = offsets.as_chunks::<8>();
+        debug_assert!(rest.is_empty() && !units.is_empty());
+        // TAG, magic, u32 string count, then the kind bytes and u32 end offsets.
+        let kinds_at = TAG.len() + 8 + 4;
+        let strings = u32::from_le_bytes(bytes[TAG.len() + 8..kinds_at].try_into().expect("count")) as usize;
+        let ends_at = kinds_at + strings;
+        Self {
+            bytes: Cow::Borrowed(bytes),
+            index: Index {
+                strings, kinds_at, ends_at, text_at: ends_at + strings * 4,
+                units: Cow::Borrowed(units),
+            },
+        }
     }
 
     /// Verifies the indexed unit and all its descendants before execution of untrusted bytes.
@@ -1084,13 +1100,6 @@ struct Header {
     children: Span,
 }
 
-/// The two positions that locate one unit and its contiguous range of child indices.
-#[derive(Clone, Copy, Debug, Default)]
-struct UnitOffset {
-    start: u32,
-    children: u32,
-}
-
 /// The blob's string table and a compact index of units, with the root first.
 #[derive(Debug)]
 struct Index {
@@ -1102,8 +1111,9 @@ struct Index {
     ends_at: usize,
     /// Offset of their bytes.
     text_at: usize,
-    /// Every unit.
-    units: Vec<UnitOffset>,
+    /// `(start, first_child)` in little-endian bytes, borrowable directly from an
+    /// embedded image without alignment requirements, relocations or a per-process copy.
+    units: Cow<'static, [[u8; 8]]>,
 }
 
 impl Index {
@@ -1143,14 +1153,9 @@ impl Index {
             }
             start = end;
         }
-        let mut index = Self {
-            strings,
-            kinds_at,
-            ends_at,
-            text_at,
-            units: vec![UnitOffset::default()],
-        };
-        index.unit(&mut input, 0, 0)?;
+        let mut units = vec![[0; 8]];
+        Self::index_unit(&mut input, strings, &mut units, 0, 0)?;
+        let index = Self { strings, kinds_at, ends_at, text_at, units: Cow::Owned(units) };
         if input.at != bytes.len() {
             return Err(invalid("trailing bytes"));
         }
@@ -1178,9 +1183,10 @@ impl Index {
     }
 
     /// Parses the unit at `input` into header `slot`, then its children.
-    fn unit(
-        &mut self,
+    fn index_unit(
         input: &mut Reader<'_>,
+        strings: usize,
+        units: &mut Vec<[u8; 8]>,
         slot: usize,
         depth: usize,
     ) -> Result<(), CacheError> {
@@ -1190,9 +1196,8 @@ impl Index {
         // Every unit consumes at least MIN_UNIT_BYTES, so a u32 byte range also bounds
         // the unit indices.
         let start = input.at as u32;
-        let children = self.units.len() as u32;
+        let children = units.len() as u32;
         let header = input.header(children)?;
-        let strings = self.strings;
         if [header.name, header.qualname, header.filename]
             .iter()
             .any(|&id| id as usize >= strings)
@@ -1240,24 +1245,25 @@ impl Index {
         if !in_consts(header.docstring) || !calls.all(in_consts) {
             return Err(invalid("bad constant index"));
         }
-        self.units[slot] = UnitOffset { start, children };
+        units[slot][..4].copy_from_slice(&start.to_le_bytes());
+        units[slot][4..].copy_from_slice(&children.to_le_bytes());
         let first = children as usize;
-        self.units
-            .resize(first + header.children.len, UnitOffset::default());
+        units.resize(first + header.children.len, [0; 8]);
         for child in 0..header.children.len {
-            self.unit(input, first + child, depth + 1)?;
+            Self::index_unit(input, strings, units, first + child, depth + 1)?;
         }
         Ok(())
     }
 
     /// Decodes a fixed header without revalidating its tables, constants or children.
     fn view<'a>(&'a self, bytes: &'a [u8], unit: u32) -> Option<UnitView<'a>> {
-        let offset = self.units.get(unit as usize)?;
+        let (start, children) = self.units.get(unit as usize)?.split_at(4);
         let mut input = Reader {
             bytes,
-            at: offset.start as usize,
+            at: u32::from_le_bytes(start.try_into().expect("start")) as usize,
         };
-        let header = input.header(offset.children).expect("indexed unit framing");
+        let children = u32::from_le_bytes(children.try_into().expect("first child"));
+        let header = input.header(children).expect("indexed unit framing");
         Some(UnitView {
             bytes,
             index: self,

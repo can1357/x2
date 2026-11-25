@@ -235,7 +235,6 @@ fn build_frozen(path: &Path, filename: &str, output: &Path) {
         frontend::parse::take_named_escape().is_none(),
         "{filename}: named Unicode escapes require a run-time import"
     );
-    let bytes = compiler::cache::encode(&unit);
-    compiler::cache::decode(&bytes).unwrap_or_else(|error| panic!("{filename}: {error}"));
+    let bytes = compiler::cache::encode_embedded(&unit).unwrap_or_else(|error| panic!("{filename}: {error}"));
     std::fs::write(output, bytes).unwrap_or_else(|error| panic!("{filename}: {error}"));
 }

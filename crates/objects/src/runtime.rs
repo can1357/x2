@@ -154,7 +154,7 @@ pub struct Singletons {
     pub empty_tuple: Value,
     /// One-character strings for U+0000..=U+00FF (set by `string::init`).
     pub latin1_chars: [Value; 256],
-    /// One-byte `bytes` objects (set by `bytes::init`).
+    /// One-byte `bytes` objects, filled on demand by `bytes::from_bytes`.
     pub single_bytes: [Value; 256],
     /// The shared JS BigInts from [`crate::int::SMALL_JS_BIGINT_MIN`] up, each created on
     /// first use.

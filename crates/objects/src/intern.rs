@@ -197,23 +197,37 @@ pub fn intern_static(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
 /// Interns UTF-8 text, looking up ASCII spellings before allocating a string.
 pub fn intern_str(rt: &mut Rt, spelling: &str) -> PyResult<Value> {
     if spelling.is_ascii() {
-        let bytes = spelling.as_bytes();
-        let hash = crate::hashing::hash_bytes(rt, bytes);
-        let found = rt.shared().interned.find(hash, |value| {
-            let text = Gc::<Str>::downcast(value).expect("interned string");
-            string::narrow_units(&text).map_or_else(
-                || string::code_points(text).eq(bytes.iter().copied().map(u32::from)),
-                |units| units == bytes,
-            )
-        });
-        if let Some(value) = found {
-            return Ok(value);
-        }
-        let value = string::from_str(rt, spelling)?;
-        return insert(rt, Gc::downcast(value).expect("string constructor"), hash);
+        // SAFETY: checked above.
+        return unsafe { intern_ascii(rt, spelling.as_bytes()) };
     }
     let value = string::from_str(rt, spelling)?;
     intern(rt, Gc::downcast(value).expect("string constructor"))
+}
+
+/// Intern validated ASCII without constructing an intermediate string on a hit.
+///
+/// # Safety
+/// Every byte in `bytes` must be ASCII.
+pub unsafe fn intern_ascii(rt: &mut Rt, bytes: &[u8]) -> PyResult<Value> {
+    let hash = crate::hashing::hash_bytes(rt, bytes);
+    let matches = |value| {
+        let text = Gc::<Str>::downcast(value).expect("interned string");
+        string::narrow_units(&text).map_or_else(
+            || string::code_points(text).eq(bytes.iter().copied().map(u32::from)),
+            |units| units == bytes,
+        )
+    };
+    if let Some(value) = rt.shared().interned.find(hash, matches) {
+        return Ok(value);
+    }
+    let observed = rt.heap().alloc_observed();
+    // SAFETY: caller contract.
+    let value = unsafe { string::from_ascii_unchecked(rt, bytes) }?;
+    // An allocation observer can have interned this spelling while creating the str.
+    if observed && let Some(other) = rt.shared().interned.find(hash, matches) {
+        return Ok(other);
+    }
+    insert(rt, Gc::downcast(value).expect("string constructor"), hash)
 }
 
 /// Look up the canonical spelling without inserting/allocating (e.g. for a bounded

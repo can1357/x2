@@ -83,7 +83,7 @@ pub struct Singletons {                 // every field starts as Value::UNBOUND
     pub empty_bytes: Value,             // set by bytes::init
     pub empty_tuple: Value,             // set by tuple::init
     pub latin1_chars: [Value; 256],     // one-character strs U+0000..U+00FF, string::init
-    pub single_bytes: [Value; 256],     // one-byte bytes, bytes::init
+    pub single_bytes: [Value; 256],     // one-byte bytes, populated on first use
     pub small_int_strs: [Value; 1014],  // decimal strs of 10..=1023, each made on first use by string::from_i64
     pub memory_error: Value,            // preallocated MemoryError instance, exceptions::init
 }
@@ -705,7 +705,7 @@ messages.
 | Entry point | Semantics |
 |---|---|
 | `string::Str` | `HeapObject` for `ObjKind::Str` (PLAN §2.4 layout). `impl fmt::Display for Str` writes the code points (lone surrogates as U+FFFD). |
-| `string::init(rt)`, `bytes::init(rt)` | §5.3. Registers `Str`, `Bytes`, `ByteArray`; sets `consts.empty_str`, `latin1_chars`, `empty_bytes`, `single_bytes`. |
+| `string::init(rt)`, `bytes::init(rt)` | §5.3. Registers `Str`, `Bytes`, `ByteArray`; sets `consts.empty_str`, `latin1_chars`, `empty_bytes`; `single_bytes` fills on demand. |
 | `string::from_str(rt, &str) -> PyResult<Value>` | New exact `str` from UTF-8, canonical width. |
 | `unsafe string::from_ascii_unchecked(rt, &[u8]) -> PyResult<Value>` | New exact ASCII `str` without scanning the bytes; the caller guarantees ASCII (`json::Text::finish`). |
 | `string::json_plain(Gc<Str>) -> bool` | Every code point is printable ASCII other than `"` and `\`, so JSON encoders copy it between quotes unchanged. Computed once and remembered in two `state` bits (128, 256) that compiled code never tests; the content of a published `str` never changes. |

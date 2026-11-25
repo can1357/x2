@@ -187,10 +187,11 @@ pub fn new_accessor_member(
     owner: Gc<Type>,
     name: Value,
     accessor: Value,
-    doc: Value,
 ) -> PyResult<Value> {
+    // member_doc reads this accessor's live native definition, including foreign docs
+    // that can change. An eager copy would be allocated and retained but never returned.
     let mode = Value::int(MODE_ACCESSOR).expect("small int");
-    alloc_member(rt, owner, name, 0, doc, (mode, accessor))
+    alloc_member(rt, owner, name, 0, Value::UNBOUND, (mode, accessor))
 }
 
 /// The owner class and field index of a `__slots__` member descriptor; `None` for anything
