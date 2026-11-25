@@ -3170,6 +3170,13 @@ pub(super) fn item_barrier(rec: &mut Recorder, owner: IrRef, index: IrRef, value
     if crate::opt::mem::immediate_value(ir, value) {
         return Ok(());
     }
+    // A dict subclass (including JS constructor receivers) is guarded by
+    // class version but tagged OBJ. ABAR selects its range helper from the
+    // exact owner tag; use the whole-owner barrier for this representation.
+    if ir.ty(owner).base() == IrType::OBJ {
+        rec.emit(IrOp::OBAR, IrType::NIL, owner.0, 0)?;
+        return Ok(());
+    }
     let dynamic = ir.ty(value).base() == IrType::VAL
         && !value.is_const()
         && (ir.op(value) != IrOp::BOX || ir.ty(value).is_phi());

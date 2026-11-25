@@ -6259,8 +6259,28 @@ impl Recorder {
         // SAFETY: the loop frame is live and has `framesize` slots.
         self.exit_slots = unsafe { frame_slots(self.frame_base, self.code.framesize()) };
         self.pc = self.header;
-        self.take_snapshot(self.header, 0)?;
+        let back = self.take_snapshot(self.header, 0)?;
         self.needsnap = false;
+        // Unrolling fills the first CALLG's unchanged slots from the backedge map.
+        // The pre-roll may have computed wide values *after* that step. Box the
+        // live ones under the original backedge snapshot, before copying the loop.
+        if self.ir.chain(IrOp::CALLG) != IrRef::NONE_OPERAND
+            && !self.ir.snap_entries(back).iter().any(|entry| entry.is_frame())
+        {
+            let mut changed = false;
+            for i in 0..self.ir.snap_entries(back).len() {
+                let entry = self.ir.snap_entries(back)[i];
+                if self.ir.ty(entry.value()).base() == IrType::I64 {
+                    let boxed = access::box_wide(self, entry.value())?;
+                    self.put(entry.slot() as usize, boxed);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.take_snapshot(self.header, 0)?;
+                self.needsnap = false;
+            }
+        }
         // Dead code goes before the loop optimisation copies it (LuaJIT runs `lj_opt_dce`
         // first too).
         self.finish_arithmetic();

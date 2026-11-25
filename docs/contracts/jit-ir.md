@@ -160,7 +160,8 @@ and memory rule that reads `int` operands stays sound without change.
      after every other entry like sunk materialisation. The reference interpreter reports such
      an entry as `SlotValue { big: true, bits: raw }`.
    - **`CALLG` snapshots never hold an `i64`** (verifier): box first with `box_wide`, since the
-     step writes the frame back as `Value`s.
+     step writes the frame back as `Value`s. On closing a loop containing a `CALLG`, box wide
+     backedge slots before unrolling: its copied step inherits unchanged slots from the backedge.
 3. **`val` fallback for ints beyond 64 bits**: the helper `num_arith(th, a, b, op) -> val`
    (`ALLOC RAISE`) on boxed operands. `UNBOX int` (guarded) narrows back when an immediate is
    needed. `UNBOX` of a constant big int folds to a failing guard, never to garbage.
@@ -327,7 +328,7 @@ set), **M** guard bit mandatory.
 | 74 | `CALLS` | ref | lit | S | per CallInfo | helper with stores or Python (Phase 13: no Python) |
 | 75 | `CALLG` | ref | — | S | nil | run one interpreter instruction (op1 `K32` word offset of its pc, depth 0); writes back the current snapshot first (§5.5) |
 | 76 | `NEWITER` | ref | lit | A M | obj | guard: new exact iterator over list/tuple op1 at index 0 (op2: 0 list, 1 tuple), or an exhausted `range_iterator` of step 1 (op2 2, op1 the `KOBJ` of the `range_iterator` type; the stores after it set `rangeit.current` and `rangeit.remaining`, ADR 0161); sinkable, §5.6; unsunk: the `new_iter` helper (on the sequence, or on the type for kind 2) + `NE MISSING`, §6.2 |
-| 79 | `ABAR` | ref | ref | S | nil | indexed write barrier on exact list/dict op1; op2 is an `i64` physical entry index, or `CARG(index, boxed_value)` to skip immediates |
+| 79 | `ABAR` | ref | ref | S | nil | indexed write barrier on exact list/dict op1; op2 is an `i64` physical entry index, or `CARG(index, boxed_value)` to skip immediates. Dict subclasses tagged `obj` use the whole-owner `OBAR`. |
 | 80 | `DPROBE` | ref | ref | L M | i64 | identity probe of dict entries op1; op2 chains indices, boxed key, hash, mask and layout; guards a hit (entry index or bucket) or absence (EMPTY; §3.6) |
 | 81 | `NEWFUNC` | ref | — | A M | func | guard: a new function object, `make_function` with the five arguments of the `CARG` chain op1 (code `KOBJ`, spec `i64`, parent `func`/`val`, window `w0`, `w1`); sinkable (§5.6): only snapshots and the loads `opt::mem` forwards (`func.code` is the code's address, `func.globals`/`func.builtins` the parent's) may use it; its arguments stay real values, which an exit materialising it passes to `make_function` (`SunkKind::Function`). Unsunk: the `new_function` helper (`MISSING` with no exception pending on allocation failure) |
 | 82 | `MULERR` | ref | ref | N C | flt | the rounding error of the `flt` product `a * b`, exactly: `fma(a, b, -(a * b))` (finite whenever the product neither overflows nor is subnormal). Emitted only when `target::fused_multiply()` holds: x86-64 assembles `movaps d, a; mulsd d, b; vfmsub231sd d, a, b` and needs FMA3 (`AsmError::Unsupported` without), AArch64 `fmul d, a, b; fnmsub d, a, b, d`; both operands stay in registers other than the destination |

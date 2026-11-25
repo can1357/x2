@@ -81,12 +81,13 @@ pub fn verify(buf: &IrBuf, calls: Option<&[CallInfo]>) -> Result<(), VerifyError
             .check_ins(r, loop_ref)
             .map_err(fail(Location::Ins(r)))?;
     }
+    let mut deferred = false;
     for n in 0..buf.snaps().len() as u32 {
-        checker.check_snap(n).map_err(fail(Location::Snap(n)))?;
+        deferred |= checker.check_snap(n).map_err(fail(Location::Snap(n)))?;
     }
-    checker
-        .check_deferred_stores()
-        .map_err(fail(Location::Trace))?;
+    if deferred {
+        checker.check_deferred_stores().map_err(fail(Location::Trace))?;
+    }
     if cfg!(debug_assertions) {
         checker.check_frame_slots().map_err(fail(Location::Trace))?;
         checker
@@ -724,8 +725,10 @@ impl Checker<'_> {
                 format!("{} cannot be a guard", op.name())
             })?;
             // (A sunk allocation runs no code: an inheriting side trace's first copy, §5.11.)
-            let covered =
-                self.buf.snapshot_at(r).is_some() || crate::ir::sunk::is_sunk(self.buf, r);
+            // Snapshots are ordered (checked by check_snap). For coverage alone
+            // the first one suffices; no need to search for the active snapshot.
+            let covered = self.buf.snaps().first().is_some_and(|snap| snap.ins <= r)
+                || crate::ir::sunk::is_sunk(self.buf, r);
             ensure(covered, || "guard without a snapshot".to_owned())?;
         } else {
             ensure(!guard_required, || {
@@ -1310,22 +1313,19 @@ impl Checker<'_> {
                 .is_none_or(|ty| ty == info.ret),
             || format!("{} reads its C result as another type", info.name),
         )?;
-        // Floating-point arguments are `flt` refs (an `F32` is rounded by the backend).
-        let mut refs = Vec::with_capacity(args);
+        // CARG links run from the last argument to the first. Walk the
+        // signature backwards rather than allocating and reversing its refs.
         let mut cursor = ins.ref1();
-        while cursor.0 != 0 && !cursor.is_const() && self.buf.op(cursor) == IrOp::CARG {
-            let cell = self.buf.ins(cursor);
-            refs.push(cell.ref2());
-            cursor = cell.ref1();
-        }
-        if cursor.0 != 0 {
-            refs.push(cursor);
-        }
-        refs.reverse();
-        let kinds = info.args.iter().filter(|kind| **kind != ArgKind::Thread);
-        for (kind, arg) in kinds.zip(&refs) {
-            ensure(!kind.is_fp() || self.buf.ty(*arg).base() == IrType::FLT, || {
-                format!("{} takes a flt argument, got {}", info.name, self.buf.ty(*arg).name())
+        for kind in info.args.iter().rev().filter(|kind| **kind != ArgKind::Thread) {
+            let arg = if !cursor.is_const() && self.buf.op(cursor) == IrOp::CARG {
+                let cell = self.buf.ins(cursor);
+                cursor = cell.ref1();
+                cell.ref2()
+            } else {
+                cursor
+            };
+            ensure(!kind.is_fp() || self.buf.ty(arg).base() == IrType::FLT, || {
+                format!("{} takes a flt argument, got {}", info.name, self.buf.ty(arg).name())
             })?;
         }
         if info.effects.contains(Effects::RAISE) {
@@ -1337,8 +1337,8 @@ impl Checker<'_> {
         Ok(())
     }
 
-    /// One snapshot.
-    fn check_snap(&self, n: u32) -> Res {
+    /// Checks one snapshot and reports whether it has any deferred stores.
+    fn check_snap(&self, n: u32) -> Result<bool, String> {
         let snaps = self.buf.snaps();
         let snap = snaps[n as usize];
         ensure(
@@ -1438,7 +1438,8 @@ impl Checker<'_> {
         }
         ensure(frames == u32::from(snap.depth), || {
             format!("depth {} but {frames} frame markers", snap.depth)
-        })
+        })?;
+        Ok(!stores.is_empty())
     }
 
     /// A deferred store of a snapshot covering instructions from `ins`: its object and value

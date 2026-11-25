@@ -110,6 +110,27 @@ fn polymorphic_reads_bound_side_traces() {
     }
 }
 
+/// An own-property overwrite on a JS constructor's dict-subclass receiver needs
+/// a whole-owner barrier, not the indexed barrier for an exact dict.
+#[test]
+fn js_constructor_barrier_accepts_a_dict_subclass() {
+    let program = data!("jit_shape_constructor_barrier.js");
+    let (out, log) = run(&["--jit=on", "--hot-func=10", "--jit-hotloop=60000", "--jit-dump=trace"], program);
+    assert_eq!(out, "1536\n");
+    assert!(!log.contains("invalid IR:"), "{log}");
+    assert!(log.lines().any(|line| line.contains("Entry at Thing pc 0")), "{log}");
+}
+
+/// The first generic step of the copied iteration inherits a wide backedge value.
+#[test]
+fn callg_inherits_a_boxed_wide_loop_slot() {
+    let program = data!("jit_shape_callg_wide.py");
+    let (out, log) = run(&["--jit=on", "--baseline=off", "--jit-hotloop=3", "--jit-dump=trace"], program);
+    assert_eq!(out, "35184372088832\n");
+    assert!(!log.contains("invalid IR:"), "{log}");
+    assert!(log.lines().any(|line| line.contains("install trace") && line.contains(": loop at pc ")), "{log}");
+}
+
 /// The lines retiring a trace because a loop-carried slot changed type.
 fn retyped(log: &str) -> Vec<&str> {
     log.lines()
