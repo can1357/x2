@@ -55,6 +55,11 @@ impl Prefix {
 }
 
 impl Str {
+    /// Byte offset, relative to the prefix descriptor, of its immutable backing pointer.
+    pub const PREFIX_BACKING_OFFSET: usize = core::mem::offset_of!(Prefix, backing);
+    /// Byte offset in that backing at which the canonical code points begin.
+    pub const BACKING_UNITS_OFFSET: usize = size_of::<Backing>();
+
     #[inline]
     pub(super) fn prefix(&self) -> &Prefix {
         debug_assert!(!self.has_inline_units());
@@ -64,15 +69,15 @@ impl Str {
 }
 
 /// Append to the tail of `left` if still available. Otherwise copy both inputs to new
-/// storage with room for geometric growth. `right` can be `left` or a shared prefix: in
-/// the tail-reuse case all initialized source ranges end at or before the destination.
+/// storage with room for geometric growth. `fill` copies from live inputs, which can
+/// include `left` or a shared prefix: their ranges end at or before a reused tail.
 #[inline]
 pub(super) fn append(
     rt: &mut Rt,
     left: Gc<Str>,
-    right: Gc<Str>,
     length: usize,
     maximum: u32,
+    fill: impl FnOnce(Gc<Str>, usize),
 ) -> PyResult<Value> {
     let width = super::width_for(maximum);
     storage_size(rt, length, width)?;
@@ -132,7 +137,7 @@ pub(super) fn append(
     if previous.is_none() {
         copy_into(result, 0, left);
     }
-    copy_into(result, len(left), right);
+    fill(result, len(left));
     // SAFETY: only bytes beyond any previously published prefix were written. The new
     // string is nonempty. Finish its inline byte from the actual (possibly widened) units.
     unsafe {

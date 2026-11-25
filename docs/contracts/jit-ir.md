@@ -1536,6 +1536,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 58 `EXC_SET` | `exc_set` | `(th, value)` | val | STORE | `EXC_LEAVE`: `set_top_handled(value)`; `None` |
 | 59 `RAISE_CAUGHT` | `raise_caught` | `(th, exception, function, pc)` | val | ALLOC LOAD STORE | an exception raised natively in the loop frame (running `function`, at word offset `pc`, an immediate int) taken to the handler covering it (`vm::unwind::raise_caught`: implicit chaining, the frame's traceback entry with its frame object): the exception for `exc_dst`, or `UNBOUND` while tracing is active (nothing done); never raises |
 | 60 `RAISED_BY` | `raised_by` | `(th, kind i64, a, b)` | val | ALLOC LOAD STORE | the exception an operation the recorder proved raising raises (0: `a[b]`, 1: `a(b)` of a native callee), materialised and taken out of the runtime (`access::raise_natively`); `UNBOUND` when it did not raise |
+| `natives::JS_CONCAT2/3/4` | `js_concat2`, `js_concat3`, `js_concat4` | `(th, str, str[, str[, str]])` | val | ALLOC RAISE | Join exact, type-guarded JS strings as UTF-16. Native-stack input references stay rooted through allocation; no boxed operand window or type-decline check. A pair of adjacent lone surrogate halves joins even across empty pieces. |
 | 61 `STR_BUILD` | `str_build` | `(th, n i64, p0, p1, p2, p3)` | val | ALLOC RAISE | `p0 + … + p(n-1)` of 2–4 exact strs in one allocation: a fused `+` chain (`access::str_concat_at`) or `BUILD_STR`'s pieces, both with one identity rule (one non-empty part is that part, an empty result the shared empty str); `UNBOUND` when a part is not an exact str |
 | 62 `STR_JOIN_ITEMS` | `str_join_items` | `(th, sep, n i64, i0, i1, i2)` | val | ALLOC RAISE | `sep.join(t)` of a tuple `t` the trace built (`access::tuple_items`), its 1–3 exact-str items passed directly so the tuple sinks; `UNBOUND` otherwise |
 | 63 `RAISE_THROUGH` | `raise_through` | `(th, exception, shape, locals)` | val | ALLOC LOAD STORE | a `raise` in inlined frames into the loop frame's handler (`vm::unwind::raise_through_shared`; `shape` the constant `(f1, pc1, …, loop_pc)`, `locals` each inlined frame's `nlocals` values, preceded by its live function if `fi` is `None`): the exception for `exc_dst`, `UNBOUND` otherwise; never raises |
@@ -1813,6 +1814,19 @@ become `STR_EQ_SLICE`, and `len(s[a:b])` becomes the clamped bounds' difference 
 followed by `===`/`!==`/`==`/`!=` or `.length` fuse the same way, the latter behind the
 width guard of `.length` (no astral code points).
 
+A `String.prototype.slice` `CALL_METHOD d, receiver, 0..2` followed immediately
+by `JS_BINOP result, prefix, d, ADD` (or the constant-left form) can instead
+emit `natives::JS_APPEND_SLICE(prefix: str, receiver: str, start: i64, end: i64)`
+(`ALLOC`, returns `val`). `d` must be a temporary that dies at the addition;
+a live slice, non-string prefix, coercive receiver or bounds keep both operations.
+Method lookup, callee identity and native definition guards remain before the
+group. The replacement guards both strings, int/undefined bounds, and the
+volatile allocation-observer flag before allocation. Its guarded `UNBOX str`
+rejects `MISSING` (active call instrumentation or allocation failure) and resumes
+at the original call with the original operands. Signed ranges clamp in UTF-16;
+a split pair, a boundary pair, or a slice narrower than its source has the same
+stored code points and width as the two ordinary operations.
+
 `len(s.encode())` and `len(s.encode("utf-8"))` (`string::builtin_utf8`: no registry or
 error-handler lookup in any mode) of an exact str become `STR_UTF8_LEN` behind a `GE 0` guard;
 a surrogate exits before the encode, which raises `UnicodeEncodeError`. Other codecs and an
@@ -1836,18 +1850,21 @@ returns control to the language implementation, including its coercions and exce
 
 | Operation | Trace case |
 |---|---|
+| JS `startsWith`/`endsWith` with an integer position | A wide or dynamic affix uses one pure UTF-16 comparison of guarded primitive strings. Position clamping and matching a lone surrogate half follow the ordinary string kernel. |
 | `startswith`/`startsWith`, `endswith`/`endsWith` | For inline Latin-1 strings, compare a guarded constant affix of up to eight bytes with at most two bounded loads. A dynamic JS prefix can fail on its first unequal byte, guarding both strings nonempty and inline. Python uses slice bounds; JavaScript clamps UTF-16 positions. |
 | `find`/`indexOf` | Scan a bounded Latin-1 range for one byte. Exact-string JS `indexOf` without a position can return `-1` behind two guards: the text has only BMP units, and the needle has more code points than the text has units. Otherwise a dynamic needle uses the pure UTF-16 search helper, including surrogate halves and empty needles, without the JS call binder. |
+| JS `includes(needle, pos?)` | With primitive strings and an integer or absent/undefined position, `js_str_includes` is pure. A nonempty Latin-1 needle can be searched in the stored units at all widths; only `indexOf` translates the hit to a UTF-16 offset. Other needles can match half of an astral character. Object needles keep `IsRegExp` and coercions in order. |
+| JS `slice(start?, end?)` | With a primitive receiver and integer or absent/undefined bounds, `js_str_slice` is an allocating call with published roots, not a coercive JS leaf. It resolves relative bounds against the UTF-16 length once, preserving lone surrogate cuts. Only a proven dying slice may be elided: a slice held across a `RegExp.test` and a branch remains a real string on either exit. |
 | `chr`, `fromCharCode`, `fromCodePoint` | One immediate integer in `0..256` indexes the runtime character cache. Wider and variadic calls retain their distinct contracts. |
 | `ord(s[i])`, `codePointAt(i)`, string `.at(i)` | An in-range Latin-1 index reads a byte or its cached character. JavaScript must not treat surrogate halves as independent code points in `codePointAt`. |
-| JS `charCodeAt(i)` | An integer index into inline Latin-1 or BMP storage reads the unit directly on a recorded hit. Otherwise `js_utf16_unit` is pure: exact string and `i64` index in, `i64` unit or `-1` out, with no allocation, coercion or JS callback. Guarding that result yields the unit or `NaN`. A non-integer argument retains JS conversion, and replacing the method invalidates the call guard. |
+| JS `charCodeAt(i)` and string `.length` | An exact string with a known simple UTF-16 layout guards `str.utf16_back` against the unknown sentinel. Its unit length is its point count plus one if the word is nonzero. A BMP hit before or after the unique astral uses the same bounds-checked load across inline widths; a Latin-1 halfword load includes at most its terminator and masks off its high byte. Prefix loads respect the backing's initialized extent. Both surrogate halves and out-of-bounds `NaN` have separate guards. Multiple astrals and unknown layouts use pure `js_utf16_unit` / `js_utf16_len`, with no allocation, coercion or JS callback. A non-integer argument retains JS conversion, and replacing the method invalidates the call guard. |
 | JS `charAt(i)`, `at(i)` (`JsLeaf::StringCharAt`/`StringAt`, `record/calls/js_leaf.rs`) | An immediate index in range of an inline Latin-1 string loads the cached character with the `s[i]` proof, so `s.charAt(i) === "c"` makes no call. A recorded miss on a string of width at most 2 guards the miss (`at` adds a negative index to the length) and yields `""` or `undefined`. A missing or non-integer index and wider strings call `JS_LEAF`. |
 | Array `includes`, `indexOf`, `lastIndexOf` | The baseline native site and trace guard the selected builtin. Read ordinary dense slots without callbacks, comparing numeric representations including signed zero (NaN matches only for `includes`). For integer needles on short, stable arrays, guarding length and every slot permits a packed lookup instead of a scan. Omitted and explicit `undefined` starting positions are distinct for `lastIndexOf`. Holes, accessors and observable coercions take the original call. |
 | Array `shift`, `unshift` | Short fixed-length dense shifts move slot words directly in IR and publish the new length before the next bytecode. Otherwise move the overlap once; the items pointer stays at the GC buffer base. Compiled unshift requires spare capacity, ordinary writable elements and a prototype chain without indexed properties. A declined operation has not yet written anything. |
 | `substr(start, length)` | Immediate bounds on Latin-1/BMP strings normalize to a code-point range for the substring kernel. Wider strings keep UTF-16 slicing. |
 | `atob`, `btoa` | Primitive Latin-1 strings go directly to the allocating web base64 kernels. Decoding uses the forgiving web alphabet, padding and whitespace rules; errors remain `InvalidCharacterError`. |
 | Array and typed-array `.at(i)` | Reuse indexed loads after normalizing an in-range integer against length. Arrays guard dense storage; fixed-length numeric typed arrays also guard class, flags and live backing. Holes may need inherited reads, and detached views may throw. |
-| `new TypedArrayKind(length)` | `js_new_typed_array` checks the live registered constructor and a callback-free primitive length, then allocates a fresh buffer and view through the VM. Invalid lengths, allocation failure, objects and other constructors replay at the call site; no user coercion is repeated. |
+| `new TypedArrayKind(length)` | `js_new_typed_array` checks the live registered constructor and a callback-free primitive length, then allocates a fresh buffer and view through the VM. The buffer is a real object even before `.buffer` is read. Resizable/growable buffers reserve their `maxByteLength` in the backing cell; the wrapper stores no duplicate capacity. Invalid lengths, allocation failure, objects and other constructors replay at the call site; no user coercion is repeated. |
 | Typed-array `.fill(value, start?, end?)` | For integral Number operands `js_typed_fill` resolves bounds against the live writable Number view and writes its element bytes, returning the original receiver. The store invalidates aliased reads. Detached, out-of-bounds and immutable views decline before writing. |
 | `Array.isArray`, `isinstance(x, list)` | The exact array tag proves the JS brand. List-backed `arguments` and proxies keep runtime brand checks. Python uses the `isinstance` class/MRO guards. |
 | `is_integer`, `isInteger`, `isSafeInteger` | Immediate integers are integral and safe. Floats compare with their truncation and a finite or safe magnitude bound. JS nonnumbers return false without coercion. |
@@ -2002,9 +2019,27 @@ typed entry: e.g. a primitive string split can fuse with the following join, whi
 RegExp separator falls through to the typed callback-capable split. Bytecode-window
 fusions require the original direct call, not an inner target of `Function.prototype.call`.
 
+A non-global, non-sticky `RegExp.test` with an already compiled single-range
+predicate uses a pure boolean scan. The call guards the selected `test`, the
+receiver's exact class and version (intrinsic `exec`), its empty instance dict,
+its compiled payload identity, an integer `lastIndex` field and a string subject.
+A changed program, property lookup or observable coercion exits before the
+test. No `Symbol.split`/`replace` protocol proof is used. ASCII and storage
+width give upper bounds on every unit; wider storage alone is not proof that
+the input contains a wide character.
+
 A dynamic key hitting a data property of a prototype with unrelated accessors (such as
 `Object.prototype.__proto__`) guards the key's contents and that prototype's descriptor
 version. Reads still load the live value; misses continue to use dynamic presence guards.
+
+For a computed string **store** on a metadata-free exact dict, inherited writable data
+and an inherited miss both allow the same own write. The default prototype's keys version
+pins its exceptional descriptors (accessors and non-writable data). With no exceptional
+string name there is no prototype probe. With one, a different string length proves
+inequality; equal lengths require a content comparison, not an identity comparison.
+Several exceptions retain the prototype absence probe. Guards precede the own write, so
+an intercepted name exits before invoking a setter or throwing. The ordinary dictionary
+store preserves the original equal key, insertion order, growth errors and GC barriers.
 
 **Arguments** (`ArgKind`). `Value` → `Val`; `F64` → `F64`; `F32` → `F32` (a `flt` ref, rounded
 by the backend into the single-precision argument register: `fcvt sN, dM` / `cvtsd2ss`);

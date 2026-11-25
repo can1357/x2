@@ -763,6 +763,30 @@ fn key_versions_come_from_the_counter_only_when_a_cache_asks() {
 }
 
 #[test]
+fn failed_string_table_growth_leaves_existing_entries_writable() {
+    let mut runtime = TestRuntime::new();
+    abi::rooted(&mut *runtime.rt, 3, |rt, roots| {
+        roots.set(0, new(rt).unwrap());
+        roots.set(1, intern::intern_static(rt, "before_growth").unwrap());
+        roots.set(2, intern::intern_static(rt, "after_growth").unwrap());
+        let map = Gc::<Dict>::exact(roots[0]).unwrap();
+        super::set_fast(rt, map, roots[1], i(1)).unwrap().unwrap();
+        // Drive the same buffer allocation as a full-table string insert, with a
+        // deterministically unrepresentable capacity rather than exhausting RAM.
+        let slots = 1usize << (usize::BITS - 1);
+        assert!(super::rebuild(rt, map, slots, super::EntryKind::Strings).is_err());
+        assert!(rt.catch(Exc::MemoryError));
+        assert_eq!(super::lookup_fast(rt, map, roots[1]), Some(Some(i(1))));
+        assert_eq!(super::lookup_fast(rt, map, roots[2]), Some(None));
+        super::set_fast(rt, map, roots[2], i(2)).unwrap().unwrap();
+        let mut cursor = 0;
+        assert_eq!(super::next_item(map, &mut cursor), Some((roots[1], i(1))));
+        assert_eq!(super::next_item(map, &mut cursor), Some((roots[2], i(2))));
+        assert_eq!(super::next_item(map, &mut cursor), None);
+    });
+}
+
+#[test]
 fn exhausted_key_version_counter_never_reuses_tags_or_issues_cache_poison() {
     let mut runtime = TestRuntime::new();
     let rt = &mut *runtime.rt;

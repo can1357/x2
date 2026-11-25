@@ -3,7 +3,7 @@ import * as icu from "internal:icu";
 
 function text(value: unknown): string {
 	if (typeof value === "symbol") throw new TypeError("Cannot convert a symbol to a string");
-	return String(value);
+	return typeof value === "string" ? value : String(value);
 }
 
 /** Bun's option reader accepts inherited options, but not properties added to Object.prototype. */
@@ -23,6 +23,8 @@ export function stringWidth(input?: unknown, options?: unknown): number {
 	if (options == null || (typeof options !== "object" && typeof options !== "function")) {
 		return icu.displayWidth(str, false, false, false);
 	}
+	const direct = icu.tryDisplayWidth(str, options);
+	if (direct !== undefined) return direct;
 	const countAnsi = option(options, "countAnsiEscapeCodes", false);
 	const wide = !option(options, "ambiguousIsNarrow", true);
 	return icu.displayWidth(str, countAnsi, wide, option(options, "perCodePoint", false));

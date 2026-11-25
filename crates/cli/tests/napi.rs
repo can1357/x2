@@ -44,6 +44,22 @@ static napi_value add(napi_env env, napi_callback_info info) {
     return result;
 }
 
+static napi_value nested_handles(napi_env env, napi_callback_info info) {
+    napi_value fn, receiver, inner, escaped, discarded;
+    args1(env, info, &fn);
+    CHECK(napi_get_global(env, &receiver));
+    napi_escapable_handle_scope scope;
+    CHECK(napi_open_escapable_handle_scope(env, &scope));
+    // Force a chunk rollover. The escaped object lives in the parent mark,
+    // even after the child closes and a nested call collects.
+    for (int i = 0; i < 1200; ++i) CHECK(napi_create_object(env, &inner));
+    CHECK(napi_set_named_property(env, inner, "saved", fn));
+    CHECK(napi_escape_handle(env, scope, inner, &escaped));
+    CHECK(napi_close_escapable_handle_scope(env, scope));
+    CHECK(napi_call_function(env, receiver, fn, 0, NULL, &discarded));
+    return escaped;
+}
+
 static napi_value this_and_target(napi_env env, napi_callback_info info) {
     napi_value self, target, result, is_new;
     CHECK(napi_get_cb_info(env, info, NULL, NULL, &self, NULL));
@@ -363,6 +379,7 @@ static napi_value Init(napi_env env, napi_value exports) {
     CHECK(napi_define_class(env, "Counter", NAPI_AUTO_LENGTH, counter_new, NULL, 2, counter_props, &counter));
     napi_property_descriptor props[] = {
         {"add", NULL, add, NULL, NULL, NULL, napi_enumerable, NULL},
+        {"nestedHandles", NULL, nested_handles, NULL, NULL, NULL, napi_enumerable, NULL},
         {"thisAndTarget", NULL, this_and_target, NULL, NULL, NULL, napi_enumerable, NULL},
         {"throwError", NULL, throw_error, NULL, NULL, NULL, napi_enumerable, NULL},
         {"callCatching", NULL, call_catching, NULL, NULL, NULL, napi_enumerable, NULL},
@@ -413,6 +430,8 @@ let total = 0;
 for (let i = 0; i < 3000; i++) total = addon.add(total, 1);
 assert(total === 3000, "hot calls into C: " + total);
 
+const nested = () => { addon.add(1, 2); Bun.gc(true); };
+assert(addon.nestedHandles(nested).saved === nested, "parent handle after nested scope/collection");
 const plain = addon.thisAndTarget.call("receiver");
 assert(plain.isNew === false, "a plain call has no new.target");
 const made = new addon.thisAndTarget();
@@ -425,6 +444,12 @@ try {
     assert(error instanceof RangeError && error.message === "bad range" && error.code === "E_CODE", "thrown RangeError " + error);
 }
 assert(addon.callCatching(() => { throw new Error("from js"); }) === "from js", "exceptions caught in C");
+let catches = 0;
+for (let i = 0; i < 120; ++i) {
+    const message = addon.callCatching(() => { catches++; throw new Error("nested " + i); });
+    assert(message === "nested " + i, "hot callback's exception and receiver");
+}
+assert(catches === 120, "callbacks must not replay");
 
 const [utf16, latin1] = addon.strings("h\u00e9\u{1F600}");
 assert(utf16 === "h\u00e9\u{1F600}" && latin1 === "caf\u00e9", "strings " + utf16 + " " + latin1);

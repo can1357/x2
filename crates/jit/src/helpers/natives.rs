@@ -11,6 +11,8 @@ use super::{ALLOC_RAISE, ANYTHING, ArgKind, Effects, IrType, TH, VL, runtime, to
 super::js_helpers!(natives;
     /// Callback-free deep equality on live data; UNBOUND replays an observable comparison.
     JS_DEEP_EQUALS => ("js_deep_equals", deep_equals, &[TH, VL, VL, VL], IrType::VAL, Effects::LOAD),
+    /// Dense singleton with an unobservable default species.
+    JS_CAN_SINGLE_FILTER => ("js_can_single_filter", single_filter, &[TH, VL], IrType::I64, Effects::LOAD),
     /// Fixed-arity math, string, and read-only array/object operations.
     JS_LEAF => ("js_leaf", fixed, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
     /// A non-global literal match on an exact string; only the result is allocated.
@@ -20,6 +22,11 @@ super::js_helpers!(natives;
     /// Intrinsic RegExp replacement may write `lastIndex`; a declined call changes nothing.
     JS_REGEXP_REPLACE => ("js_regexp_replace", regexp_replace, &[TH, VL, VL, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE)),
+    /// Pure membership scans after guarding an intrinsic `RegExp.test` and its payload.
+    JS_REGEXP_RANGE_SEARCH => ("js_regexp_range_search", regexp_range_search,
+        &[ArgKind::Ptr, ArgKind::I64, ArgKind::I64], IrType::BOOL, Effects::PURE),
+    JS_REGEXP_RANGE_WHOLE => ("js_regexp_range_whole", regexp_range_whole,
+        &[ArgKind::Ptr, ArgKind::I64, ArgKind::I64, ArgKind::I64, ArgKind::I64], IrType::BOOL, Effects::PURE),
     /// Exact string has no candidate start for this immutable, already compiled program.
     JS_REGEXP_SPLIT_MISS => ("js_regexp_split_miss", regexp_split_miss, &[VL, ArgKind::Ptr], IrType::I64, Effects::PURE),
     /// Floor, ceiling, truncation and fround on checked number arguments.
@@ -35,6 +42,9 @@ super::js_helpers!(natives;
         IrType::VAL, Effects::STORE.with(Effects::STORE_LIST)),
     /// Exact array pop, including an empty array's `undefined` result.
     JS_ARRAY_POP => ("js_array_pop", pop, &[TH, VL], IrType::VAL, Effects::STORE.with(Effects::STORE_LIST)),
+    /// Exact string startsWith/endsWith with a primitive integer UTF-16 position.
+    JS_STR_AFFIX_AT => ("js_str_affix_at", str_affix_at, &[ArgKind::Ptr, ArgKind::Ptr, ArgKind::I64, ArgKind::I64],
+        IrType::VAL, Effects::PURE),
     /// Map.get/has and Set.has on a receiver table the trace guarded,
     /// probing the private SameValueZero table without callbacks.
     JS_TABLE_READ => ("js_table_read", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, Effects::LOAD),
@@ -81,6 +91,10 @@ super::js_helpers!(natives;
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_LIST)),
     /// ToNumber of a checked primitive, or an exception (an overflowing Python bigint).
     JS_PRIMITIVE_NUMBER => ("js_primitive_number", primitive_number, &[TH, VL], IrType::VAL, ALLOC_RAISE),
+    /// Append a signed UTF-16 slice without materializing it. A tool or allocation failure
+    /// returns MISSING: no observable call or store has run, and the two bytecodes retry.
+    JS_APPEND_SLICE => ("js_append_slice", append_slice,
+        &[TH, ArgKind::Ptr, ArgKind::Ptr, ArgKind::I64, ArgKind::I64], IrType::VAL, Effects::ALLOC),
     /// Copy a normalized code-point range (also a UTF-16 range for a BMP source).
     JS_SUBSTR => ("js_substr", substring, &[TH, VL, ArgKind::I64, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
     /// Find one Latin-1 unit within a guarded inline string's interval, or -1 on a miss.
@@ -101,7 +115,38 @@ super::js_helpers!(natives;
     /// UTF-16 offsets may fall between the halves of a surrogate pair.
     JS_STR_INDEX_OF => ("js_str_index_of", str_index_of, &[ArgKind::Ptr, ArgKind::Ptr, ArgKind::I64],
         IrType::I64, Effects::PURE),
+    /// Pure UTF-16 membership, with no need to compute the offset of a match.
+    JS_STR_INCLUDES => ("js_str_includes", str_includes, &[ArgKind::Ptr, ArgKind::Ptr, ArgKind::I64],
+        IrType::VAL, Effects::PURE),
+    /// UTF-16 slice of a rooted primitive with signed relative bounds (without coercion).
+    JS_STR_SLICE => ("js_str_slice", str_slice, &[TH, ArgKind::Ptr, ArgKind::I64, ArgKind::I64],
+        IrType::VAL, ALLOC_RAISE),
+    /// Built from exactly two, three or four trace-guarded strings. No coercion or decline.
+    JS_CONCAT2 => ("js_concat2", concat2, &[TH, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
+    JS_CONCAT3 => ("js_concat3", concat3, &[TH, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
+    JS_CONCAT4 => ("js_concat4", concat4, &[TH, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
 );
+
+/// # Safety
+/// The trace published `th`; the typed arguments are live strings.
+unsafe extern "C" fn concat2(th: *mut Thread, a: Gc<objects::string::Str>, b: Gc<objects::string::Str>) -> u64 {
+    // SAFETY: caller contract.
+    to_abi(objects::string::concat_utf16(unsafe { runtime(th) }, a, b))
+}
+
+/// # Safety
+/// As for [`concat2`].
+unsafe extern "C" fn concat3(th: *mut Thread, a: Gc<objects::string::Str>, b: Gc<objects::string::Str>, c: Gc<objects::string::Str>) -> u64 {
+    // SAFETY: caller contract.
+    to_abi(objects::format::js_template(unsafe { runtime(th) }, [a, b, c]))
+}
+
+/// # Safety
+/// As for [`concat2`].
+unsafe extern "C" fn concat4(th: *mut Thread, a: Gc<objects::string::Str>, b: Gc<objects::string::Str>, c: Gc<objects::string::Str>, d: Gc<objects::string::Str>) -> u64 {
+    // SAFETY: caller contract.
+    to_abi(objects::format::js_template(unsafe { runtime(th) }, [a, b, c, d]))
+}
 
 /// [`JS_RECEIVER_CALL`].
 ///
@@ -128,10 +173,31 @@ unsafe extern "C" fn receiver_call(
     to_abi(objects::call::call(rt, callee, &args[..=count], Value::NONE))
 }
 
+/// # Safety
+/// The trace published `th`, typed both strings, and guarded against allocation observers.
+unsafe extern "C" fn append_slice(
+    th: *mut Thread, left: Gc<objects::string::Str>, text: Gc<objects::string::Str>, start: i64, end: i64,
+) -> u64 {
+    // SAFETY: caller contract; both inputs stay native roots across allocation.
+    let rt = unsafe { runtime(th) };
+    if tool_active(rt) { return Value::MISSING.to_bits(); }
+    match objects::string::append_utf16_substring(rt, left, text, start, end) {
+        Ok(joined) => joined.to_bits(),
+        Err(_) => {
+            rt.clear_exception();
+            Value::MISSING.to_bits()
+        }
+    }
+}
+
 unsafe extern "C" fn deep_equals(th: *mut Thread, a: Value, b: Value, strict: Value) -> u64 {
     // SAFETY: the running trace owns the thread and holds the operands live.
     vm::js_runtime::try_deep_equals(unsafe { runtime(th) }, a, b, strict)
         .map_or(Value::UNBOUND, Value::from_bool).to_bits()
+}
+
+unsafe extern "C" fn single_filter(th: *mut Thread, receiver: Value) -> i64 {
+    i64::from(vm::js_runtime::can_trace_single_filter(unsafe { runtime(th) }, receiver))
 }
 
 unsafe extern "C" fn regexp_replace(th: *mut Thread, subject: Value, pattern: Value, replacement: Value) -> u64 {
@@ -147,6 +213,14 @@ unsafe extern "C" fn literal_match(th: *mut Thread, program: Value, subject: Gc<
 unsafe extern "C" fn literal_delete(th: *mut Thread, program: Value, subject: Gc<objects::string::Str>) -> u64 {
     // SAFETY: the trace owns `th`, roots the private program and holds the string live.
     to_abi(unsafe { vm::js_runtime::regexp_fresh_delete(runtime(th), program, subject) })
+}
+
+extern "C" fn regexp_range_search(text: Gc<objects::string::Str>, lo: u32, hi: u32) -> u64 {
+    u64::from(vm::js_runtime::RangePredicate { lo, hi, repeat: None }.test(text))
+}
+
+extern "C" fn regexp_range_whole(text: Gc<objects::string::Str>, lo: u32, hi: u32, min: u32, max: u32) -> u64 {
+    u64::from(vm::js_runtime::RangePredicate { lo, hi, repeat: Some((min, max)) }.test(text))
 }
 
 extern "C" fn regexp_split_miss(program: Value, subject: Gc<objects::string::Str>) -> i64 {
@@ -228,6 +302,21 @@ unsafe extern "C" fn table_iter_entry(iterator: Value, pick: i64) -> usize {
 extern "C" fn str_index_of(text: Gc<objects::string::Str>, pattern: Gc<objects::string::Str>, pos: i64) -> i64 {
     objects::string::utf16_find::<false>(text, pattern, pos.max(0) as usize)
         .map_or(-1, |i| i as i64)
+}
+
+extern "C" fn str_includes(text: Gc<objects::string::Str>, pattern: Gc<objects::string::Str>, pos: i64) -> u64 {
+    Value::from_bool(objects::string::utf16_contains(text, pattern, pos.max(0) as usize)).to_bits()
+}
+
+unsafe extern "C" fn str_slice(th: *mut Thread, text: Gc<objects::string::Str>, start: i64, end: i64) -> u64 {
+    // SAFETY: the allocating call publishes its state; the trace guards the string and bounds.
+    to_abi(objects::string::utf16_slice(unsafe { runtime(th) }, text, start, end))
+}
+
+/// [`JS_STR_AFFIX_AT`]. The kernel clamps the positive position at the end.
+extern "C" fn str_affix_at(text: Gc<objects::string::Str>, needle: Gc<objects::string::Str>, pos: i64, suffix: i64) -> u64 {
+    let pos = usize::try_from(pos.max(0)).unwrap_or(usize::MAX);
+    Value::from_bool(objects::string::utf16_affix(text, needle, pos, suffix != 0)).to_bits()
 }
 
 /// [`JS_STR_AFFIX`]. Strs are immutable: no runtime access.

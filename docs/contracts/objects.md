@@ -10,7 +10,7 @@ Each starts with `GcHeader`. Details and pitfalls are in the reports named.
 
 | Object | Layout | Source |
 |---|---|---|
-| `Str` | `hash: i64` (-1 = unknown), `len` in code points, `state` (unit width and flags). Ordinary strings keep their canonical units and zero terminator inline. Concatenation may share append storage across immutable prefixes; C exports retain a stable, zero-terminated view of the individual prefix. A four-byte string ends with a 16-byte `UTF-16` index at an 8-byte boundary after its terminator or prefix (its astral count, first astral position and a lookup cursor, `string::utf16`). | 02 §4.1 |
+| `Str` | `hash: i64` (-1 = unknown), `len` in code points, `state` (unit width and flags), `utf16_back: u32` (0 for all BMP; otherwise the distance from the end to the only astral; `u32::MAX` if unknown or not representable). Counting a four-byte string publishes this immutable simple-layout fact when available, without a second scan. Ordinary strings keep their canonical units and zero terminator inline. Concatenation may share append storage across immutable prefixes; C exports retain a stable, zero-terminated view of the individual prefix. A four-byte string ends with a 16-byte `UTF-16` index at an 8-byte boundary after its terminator or prefix (its astral count, first astral position and a lookup cursor, `string::utf16`). | 02 §4.1 |
 | `Bytes` | `hash`, `len`, inline payload | 02 §4.1 |
 | `BigInt` | `aux` 0: inline `i128`; `aux` 1: `num-bigint` with external digits; otherwise a signed limb count with up to sixteen inline `u64` limbs (the slot may hold more limbs than the count). Python `int` and JavaScript BigInt share this storage, not an arithmetic type: the JS primitive carries its own type in the header and always uses the `Obj` value tag. | 01 §4.6 |
 | `List` | `len`, `cap`, `items: *mut Value` | 03 §4.3 |
@@ -23,11 +23,25 @@ Each starts with `GcHeader`. Details and pitfalls are in the reports named.
 | `Cell` | one `Value` (may be Unbound). Closures never point into frames. | 04 §4.5 |
 | `Code` | §2.6 | 08 §4.6 |
 
+A JS `+` of two proven strings uses the ordinary JS concatenation path, so
+repeated appends can share immutable prefix storage. Short templates with
+three or four proven strings keep the typed inputs in native roots and compute
+the final width and length before allocating a result. A sole nonempty part
+still returns that part, and UTF-16 pairing is checked between nonempty parts.
+
+`Bun.stringWidth` can read the current data properties of a small, descriptor-free
+literal options object without visiting its default `Object.prototype`. Inherited
+options, accessors and proxies instead take the ordered JS option lookup, reading
+`countAnsiEscapeCodes`, `ambiguousIsNarrow`, then `perCodePoint`.
+
 String builders can widen complete canonical unit runs directly into the final
 payload. JavaScript operations still use UTF-16 distances, not storage indices.
 A Latin-1 needle cannot match a surrogate half, so it can search a wide payload
 by code point and translate only the match back to units. Aligned slices copy
 code points directly unless the slice must decode a pair of stored surrogates.
+Display width can sum fixed-width runs of printable independent scalars
+without constructing grapheme state. Any escape, joiner, or possible multi-unit
+cluster outside the fast subset is measured by the full width algorithm.
 Node-API UTF-16 and Latin-1 copies write directly into the caller's buffer;
 their bounds and return counts are in UTF-16 units, even when a buffer ends
 between an astral character's two halves.

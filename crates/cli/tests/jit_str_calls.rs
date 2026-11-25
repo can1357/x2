@@ -77,6 +77,29 @@ fn javascript_regexp_replace_traces_with_last_index_and_protocol_guards() {
     assert!(listing.contains("call:js_literal_delete"), "fresh class-run deletion not lowered:\n{listing}\n{log}");
 }
 
+#[test]
+fn javascript_regexp_range_tests_guard_exec_program_and_last_index() {
+    let program = data!("jit_regexp_range.js");
+    same_everywhere(program, "regexp range ok\n");
+    let (ir, log) = run(&["--jit=on", "--baseline=off", "--jit-hotloop=3", "--jit-dump=ir,trace"], program);
+    for helper in ["js_regexp_range_search", "js_regexp_range_whole"] {
+        assert!(ir.contains(helper), "missing {helper}:\n{ir}\n{log}");
+    }
+}
+
+#[test]
+fn javascript_dying_slice_appends_directly() {
+    let program = data!("jit_slice_append.js");
+    same_everywhere(program, "slice append ok\n");
+    let (listing, log) = ir_listing(program);
+    let fused = listing.split("[jit] ir").any(|trace| {
+        trace.contains("call:js_append_slice")
+            && !trace.contains("call:js_str_slice")
+            && !trace.contains("call:js_concat2")
+    });
+    assert!(fused, "missing standalone fused append trace:\n{listing}\n{log}");
+}
+
 /// `sep.join(s.split(old))` becomes one `str_split_join` and `len(s.encode(...))` one
 /// `str_utf8_len`: no native method call (split, join or encode) and no generic step.
 #[test]

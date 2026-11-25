@@ -142,7 +142,7 @@ fn construct_new(rt: &mut Rt, class: Value, args: &[Value], shared: bool) -> PyR
     let class = Gc::<Type>::downcast(class).ok_or_else(|| type_error(rt, "ArrayBuffer.__new__ expects a class"))?;
     let key = if shared { &JS_SHARED_ARRAY_BUFFER_TYPE } else { &JS_ARRAY_BUFFER_TYPE };
     if registered(rt, key)? != class {
-        return new_array_buffer(rt, class, BackingCell::empty(), 0, BUFFER_PENDING | family_flags(shared, false), Value::UNDEFINED);
+        return new_array_buffer(rt, class, BackingCell::empty(), BUFFER_PENDING | family_flags(shared, false), Value::UNDEFINED);
     }
     let (length, max) = constructor_args(rt, args)?;
     owned_buffer(rt, shared, length, max).map(|(value, _)| value)
@@ -158,11 +158,9 @@ fn buffer_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         return Ok(Value::NONE);
     }
     let (length, max) = constructor_args(rt, args)?;
-    let capacity = max.unwrap_or(length);
     let cell = new_cell(buffer.is_shared(), length, max)
         .ok_or_else(|| range_error(rt, "Array buffer allocation failed"))?;
     buffer.cell.replace(cell);
-    buffer.max_byte_length.set(capacity);
     buffer.flags.set(family_flags(buffer.is_shared(), max.is_some()));
     native::sync_external::<JsArrayBuffer>(rt, &this);
     Ok(Value::NONE)
@@ -184,7 +182,7 @@ fn max_byte_length(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let max = if cell.is_detached() {
         0
     } else if buffer.has(BUFFER_RESIZABLE) {
-        buffer.max_byte_length.get()
+        cell.capacity()
     } else {
         cell.byte_len()
     };
@@ -213,7 +211,7 @@ fn shared_byte_length(rt: &mut Rt, this: Value) -> PyResult<Value> {
 
 fn shared_max_byte_length(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let buffer = shared_receiver(rt, &this, "maxByteLength")?;
-    let max = if buffer.has(BUFFER_RESIZABLE) { buffer.max_byte_length.get() } else { buffer.byte_len() };
+    let max = if buffer.has(BUFFER_RESIZABLE) { buffer.cell.get().capacity() } else { buffer.byte_len() };
     Ok(int_value(max as i64))
 }
 
@@ -232,7 +230,7 @@ fn grow(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     }
     let length = to_index(rt, arg(args, 0), "length")?;
     let cell = buffer.cell.get();
-    let grown = length <= buffer.max_byte_length.get() && cell.shared_store().is_some_and(|store| store.grow(length));
+    let grown = cell.shared_store().is_some_and(|store| store.grow(length));
     if !grown {
         return Err(range_error(rt, "SharedArrayBuffer.prototype.grow: Invalid length parameter"));
     }
@@ -252,7 +250,7 @@ fn resize(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     if cell.is_detached() {
         return Err(type_error(rt, "Cannot perform ArrayBuffer.prototype.resize on a detached ArrayBuffer"));
     }
-    if length > buffer.max_byte_length.get() || length > cell.capacity() {
+    if length > cell.capacity() {
         return Err(range_error(rt, "ArrayBuffer.prototype.resize: Invalid length parameter"));
     }
     let old = cell.byte_len();
@@ -381,7 +379,7 @@ fn slice_to_immutable(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Valu
     // bytes and is distinct from it.
     unsafe { ptr::copy_nonoverlapping(data.add(first), storage.cast::<u8>(), count) };
     let class = registered(rt, &JS_ARRAY_BUFFER_TYPE)?;
-    new_array_buffer(rt, class, BackingCell::owning(storage, count), count, BUFFER_READONLY, Value::UNDEFINED)
+    new_array_buffer(rt, class, BackingCell::owning(storage, count), BUFFER_READONLY, Value::UNDEFINED)
 }
 
 /// What a transfer makes of the new buffer.
@@ -432,7 +430,7 @@ fn transfer_buffer(rt: &mut Rt, this: Value, length: Value, mode: Transfer, meth
     let old_length = cell.byte_len();
     let new_length = requested.unwrap_or(old_length);
     let resizable = mode == Transfer::Preserve && buffer.has(BUFFER_RESIZABLE);
-    let capacity = if resizable { buffer.max_byte_length.get() } else { new_length };
+    let capacity = if resizable { cell.capacity() } else { new_length };
     if new_length > capacity {
         return Err(range_error(rt, "Invalid array buffer length"));
     }
@@ -470,7 +468,7 @@ fn transfer_buffer(rt: &mut Rt, this: Value, length: Value, mode: Transfer, meth
         _ if resizable => BUFFER_RESIZABLE,
         _ => 0,
     };
-    new_array_buffer(rt, class, BackingCell::owning(storage, new_length), capacity, flags, Value::UNDEFINED)
+    new_array_buffer(rt, class, BackingCell::owning(storage, new_length), flags, Value::UNDEFINED)
 }
 
 /// `ArrayBuffer.isView(arg)`.

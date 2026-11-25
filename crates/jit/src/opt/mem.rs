@@ -271,6 +271,7 @@ pub fn lifetime(buf: &IrBuf, ins: IrIns, loc: Loc) -> Life {
             | Field::DictShape
             | Field::StrHash
             | Field::StrState
+            | Field::StrUtf16Back
             | Field::FuncKbase
             | Field::FuncEntry
             | Field::FuncCode

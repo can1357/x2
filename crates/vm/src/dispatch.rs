@@ -582,7 +582,8 @@ unsafe extern "rust-preserve-none" fn recording_anchor(
                 jit_api::engine(th).and_then(|engine| engine.saved_byte(pc.wrapping_sub(1)))
         {
             st.ins = with_byte(ins, saved);
-            let ctl = generic_by_byte(&mut st, saved);
+            let o = Narrow::of(&st);
+            let ctl = record::enter_recorded_method(&mut st, o).unwrap_or_else(|| generic_by_byte(&mut st, saved));
             record::after(&st, ctl);
             if let Ctl::Exit(word) = settle(&mut st, ctl) {
                 return word;
@@ -1120,7 +1121,7 @@ macro_rules! recording_handler {
                         pc, base, kbase, dispatch, th, ins,
                     )
                 }
-                let ctl = $body(&mut st, o);
+                let ctl = record::enter_recorded_method(&mut st, o).unwrap_or_else(|| $body(&mut st, o));
                 if ctl == Ctl::Next {
                     // Complete: `record::after` may allocate with the frame at the next
                     // instruction (the registers this one wrote are live there). A raise or an
@@ -1679,7 +1680,8 @@ macro_rules! drivers {
                     st.pc = start;
                     return Ctl::Next;
                 }
-                let ctl = generic_by_byte(st, st.ins.op_byte());
+                let o = Narrow::of(st);
+                let ctl = record::enter_recorded_method(st, o).unwrap_or_else(|| generic_by_byte(st, st.ins.op_byte()));
                 record::after(st, ctl);
                 settle(st, ctl)
             }

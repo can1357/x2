@@ -745,7 +745,7 @@ const INSTANCE_FIELDS: u32 = 1;
 
 /// The inline capacity of `object` when it is an `Instance` whose type's layout has trailing
 /// field `field`.
-fn instance_fields(rt: &Rt, object: Value, field: u32) -> Option<u32> {
+pub(super) fn instance_fields(rt: &Rt, object: Value, field: u32) -> Option<u32> {
     Gc::<Instance>::downcast(object)?;
     if field >= instance::trailing_fields(rt.type_of(object).layout()) as u32 {
         return None;
@@ -781,7 +781,7 @@ fn no_dict(rt: &Rt, object: Value, field: u32) -> Option<u32> {
 /// The address of trailing field `field` of the instance `object` (a heap ref) whose inline
 /// capacity was `capacity` at recording: the capacity guarded (it fixes where the fields
 /// start, `16 + 8 * capacity`), then `IREF obj, capacity + field`.
-fn field_ref(rec: &mut Recorder, object: IrRef, capacity: u32, field: u32) -> RecResult<IrRef> {
+pub(super) fn field_ref(rec: &mut Recorder, object: IrRef, capacity: u32, field: u32) -> RecResult<IrRef> {
     // An `Instance`'s inline capacity (bits 0..8 of `hdr.aux`) is fixed for its lifetime, so
     // a rooted `KOBJ` constant never needs a runtime capacity check.
     if !(object.is_const() && rec.ir().op(object) == IrOp::KOBJ) {
@@ -3723,35 +3723,48 @@ pub(super) fn dict_versioned_get(
 /// intercepts adding the own property `key` (slot `key_slot` when dynamic). Attaching
 /// metadata changes its keys version. `false` when the prototype is not cacheable.
 fn guard_plain_proto(rec: &mut Recorder, proto: Value, key: Value, key_slot: Option<usize>) -> RecResult<bool> {
-    let rt = runtime(rec);
-    let Some(map) = Gc::<Dict>::exact(proto) else {
+    let Some(map) = Gc::<Dict>::exact(proto) else { return Ok(false); };
+    let version = dict::keys_version(runtime_mut(rec), map);
+    if version == 0 { return Ok(false); }
+    // This is the default Object.prototype, the end of the prototype chain.
+    // Writable inherited data does not intercept a store. Only exceptional
+    // descriptor names matter, and only strings can equal this guarded key.
+    let exception = if key_slot.is_some() {
+        vm::js_runtime::named_write_exception(map)
+    } else if dict::metadata(map).is_none()
+        || vm::js_runtime::descriptor_table(runtime(rec), map, Some(key)).is_some()
+    {
+        Some(None)
+    } else {
         return Ok(false);
     };
-    // Attributes that leave every property writable data (a builtin prototype's
-    // non-enumerable methods) intercept no store; any metadata change changes the guarded
-    // keys version. Otherwise (an intrinsic accessor, `Object.prototype.__proto__`) only the
-    // stored key must not be an accessor or read-only: a constant key is checked now, a
-    // dynamic one at run time by its absence from the prototype.
-    let plain = vm::js_runtime::plain_writable(rt, map);
-    if !plain
-        && !match key_slot {
-            None => matches!(vm::js_runtime::descriptor_table(rt, map, Some(key)), Some((_, None))),
-            Some(_) => matches!(vm::js_runtime::descriptor_table(rt, map, None), Some((_, None))),
-        }
-    {
-        return Ok(false);
-    }
-    let version = dict::keys_version(runtime_mut(rec), map);
-    if version == 0 {
-        return Ok(false);
-    }
     let constant = rec.kobj(proto)?;
     guard_keys_version(rec, constant, Some(map), version)?;
-    if !plain && let Some(slot) = key_slot {
-        let key = value_ref(rec, slot)?;
-        let found = helpers::call(rec, helpers::DICT_LOOKUP, &[constant, key])?;
-        let missing = kval(rec, Value::MISSING)?;
-        rec.guard(IrOp::EQ, found, missing)?;
+    if let Some(slot) = key_slot {
+        let name = rec.get(slot)?;
+        match exception {
+            Some(None) => {}
+            Some(Some(exception)) => {
+                let text = Gc::<Str>::exact(key).expect("exact string store");
+                if objects::string::len(text) != objects::string::len(exception) {
+                    let len = rec.emit(IrOp::FLOAD, IrType::I64, name.0, Field::StrLength as u16)?;
+                    let intercepted = ki64(rec, objects::string::len(exception) as i64)?;
+                    rec.guard(IrOp::NE, len, intercepted)?;
+                } else {
+                    if objects::string::eq(text, exception) { return Ok(false); }
+                    let spelling = exception.value(runtime(rec));
+                    let other = rec.kobj(spelling)?;
+                    let [lhs, rhs] = str_equal(rec, (name, key), (other, spelling))?;
+                    rec.guard(IrOp::NE, lhs, rhs)?;
+                }
+            }
+            None => {
+                if dict::lookup_fast(runtime(rec), map, key) != Some(None) { return Ok(false); }
+                let found = helpers::call(rec, helpers::DICT_LOOKUP, &[constant, name])?;
+                let missing = kval(rec, Value::MISSING)?;
+                rec.guard(IrOp::EQ, found, missing)?;
+            }
+        }
     }
     Ok(true)
 }
@@ -4964,6 +4977,16 @@ fn str_plan(rec: &mut Recorder, items: &[Value], args: &[IrRef]) -> RecResult<Ir
 /// `str_build` of the 2 to 4 typed `str` refs `parts`, its `UNBOUND` guard and the result
 /// typed `str`.
 fn str_build(rec: &mut Recorder, parts: &[IrRef]) -> RecResult<IrRef> {
+    if rec.code().has_flags(CodeFlags::JS) && parts.iter().all(|&r| rec.ty(r).base() == IrType::STR) {
+        let helper = match parts.len() {
+            2 => helpers::natives::JS_CONCAT2,
+            3 => helpers::natives::JS_CONCAT3,
+            4 => helpers::natives::JS_CONCAT4,
+            _ => return Err(Abort("invalid string build arity")),
+        };
+        let result = helpers::call(rec, helper, parts)?;
+        return rec.emit(IrOp::UNBOX, IrType::STR.guarded(), result.0, 0);
+    }
     let none = kval(rec, Value::NONE)?;
     let mut refs = [none; 4];
     for (target, &part) in refs.iter_mut().zip(parts) {

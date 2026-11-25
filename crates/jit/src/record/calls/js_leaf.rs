@@ -135,8 +135,41 @@ pub(super) fn record(
         rec.set(insn.a, result);
         return Ok(true);
     }
+    if leaf == JsLeaf::StringSplit && args.len() == 1
+        // A following .length or .join has its own allocation-free fusion.
+        && crate::record::decode(rec.code(), insn.next).is_some_and(|next| {
+            next.b != insn.a || !matches!(next.op, abi::Op::JS_GET_PROP | abi::Op::JS_LOAD_METHOD)
+        })
+        && let (Some(slot), Some(source), Some(separator)) = (
+            recv_slot, Gc::<Str>::exact(receiver), Gc::<Str>::exact(rec.value(args.start)),
+        )
+        && string::len(separator) != 0 && !runtime(rec).heap().alloc_observed()
+        && string::utf16_find::<false>(source, separator, 0).is_none()
+        && let Some(protos) = vm::js_runtime::string_split_prototypes(runtime(rec))
+    {
+        let s = rec.get(slot)?;
+        let needle = rec.get(args.start)?;
+        let s = access::slice_typed(rec, s, IrType::STR)?;
+        let needle = access::slice_typed(rec, needle, IrType::STR)?;
+        // Nonempty and absent is proved by indexOf == -1 (empty always hits).
+        // On a hit retry split, including captures, limits and any overrides.
+        for proto in protos {
+            let object = rec.kobj(proto.value(runtime(rec)))?;
+            access::guard_keys_version(rec, object, Some(proto), proto.keys_version.get())?;
+        }
+        helpers::guard_unobserved_allocs(rec)?;
+        let zero = rec.ki64(0)?;
+        let at = helpers::call(rec, natives::JS_STR_INDEX_OF, &[s, needle, zero])?;
+        let missing = rec.ki64(-1)?;
+        rec.guard(IrOp::EQ, at, missing)?;
+        let only = access::new_list(rec, &[s])?;
+        rec.set(insn.a, only);
+        return Ok(true);
+    }
     let result = if leaf == JsLeaf::ReflectGet {
         let Some(result) = crate::record::js::reflect_get(rec, args.start, args.start + 1)? else { return Ok(false); };
+        result
+    } else if let Some(result) = string_range_leaf(rec, insn, leaf, recv_slot, args.clone())? {
         result
     } else if let Some(result) = inline_math(rec, leaf, args.clone())? {
         result
@@ -178,7 +211,6 @@ pub(super) fn record(
             if can_count { crate::record::split_count::js_producer(rec, insn, this, a0); }
             if can_count { crate::record::split_join::js_producer(rec, insn, this, a0)?; }
             crate::record::case_eq::js_producer(rec, insn, leaf, this);
-            crate::record::slice_use::js_producer(rec, insn, leaf, this, [a0, a1]);
             // A candidate registered above rolls back whatever is recorded from here on.
             match join::js_case(rec, leaf, this)? {
                 Some(result) => result,
@@ -250,6 +282,41 @@ fn fresh_regexp(rec: &mut Recorder, text_slot: usize, args: Range<usize>, delete
         rec.guard(IrOp::NE, result, unbound)?;
     }
     Ok(Some(result))
+}
+
+/// These string calls need neither the general JS argument window nor a replay
+/// check in the helper. Guard *before* the allocation/search; object coercions
+/// and noninteger positions keep the ordinary call.
+fn string_range_leaf(
+    rec: &mut Recorder, insn: &Insn, leaf: JsLeaf, recv_slot: Option<usize>, args: Range<usize>,
+) -> RecResult<Option<IrRef>> {
+    if !matches!(leaf, JsLeaf::StringSlice | JsLeaf::StringIncludes) { return Ok(None); }
+    let Some(slot) = recv_slot else { return Ok(None) };
+    let includes = leaf == JsLeaf::StringIncludes;
+    let mut bounds = args.clone();
+    if includes && bounds.next().is_none_or(|slot| !rec.value(slot).is_str()) { return Ok(None); }
+    if !bounds.all(|slot| rec.value(slot).is_int() || rec.value(slot).is_undefined()) {
+        return Ok(None);
+    }
+    let source = rec.get(slot)?;
+    let [first, second] = operands(rec, args.clone())?;
+    if !includes {
+        crate::record::slice_use::js_producer(rec, insn, leaf, source, [first, second]);
+    }
+    let source = access::slice_typed(rec, source, IrType::STR)?;
+    let bound = |rec: &mut Recorder, index: usize, operand: IrRef, default: i64| -> RecResult<IrRef> {
+        let observed = args.clone().nth(index).map_or(Value::UNDEFINED, |slot| rec.value(slot));
+        crate::record::slice_use::js_bound(rec, (operand, observed), default)
+    };
+    if includes {
+        let needle = access::slice_typed(rec, first, IrType::STR)?;
+        let pos = bound(rec, 1, second, 0)?;
+        helpers::call(rec, natives::JS_STR_INCLUDES, &[source, needle, pos]).map(Some)
+    } else {
+        let start = bound(rec, 0, first, 0)?;
+        let end = bound(rec, 1, second, i64::MAX)?;
+        helpers::call(rec, natives::JS_STR_SLICE, &[source, start, end]).map(Some)
+    }
 }
 
 /// A collection leaf on the exact `Map`/`Set` `receiver` (in slot `recv_slot`, or bound), run
@@ -540,6 +607,40 @@ fn inline_receiver(
     receiver: Value,
     args: Range<usize>,
 ) -> RecResult<Option<IrRef>> {
+    if leaf == JsLeaf::RegExpTest && args.len() == 1
+        && let Some(plan) = vm::js_runtime::regexp_test_plan(runtime(rec), receiver)
+        && let Some(capacity) = access::instance_fields(runtime(rec), receiver, plan.index_field)
+    {
+        let object = access::receiver_object(rec, (recv_slot, receiver))?;
+        let version = runtime(rec).type_of(receiver).version.get();
+        helpers::guard_unobserved_allocs(rec)?;
+        // The class/version fixes the intrinsic `exec` lookup. Unlike split or
+        // replace, `test` need not prove the absence of any symbol protocols.
+        access::guard_shape(rec, object, receiver, version)?;
+        for (field, expected) in plan.exact_fields {
+            let at = access::field_ref(rec, object, capacity, field)?;
+            let live = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+            let expected = rec.constant(expected)?;
+            let expected = rec.boxed(expected)?;
+            rec.guard(IrOp::EQ, live, expected)?;
+        }
+        // ToLength(Get(re, "lastIndex")) is observable even for /x/. Allow
+        // changes between integers, never a valueOf hook or a materialized dict.
+        let at = access::field_ref(rec, object, capacity, plan.index_field)?;
+        let index = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
+        rec.emit(IrOp::UNBOX, IrType::INT.guarded(), index.0, 0)?;
+        let text = rec.get(args.start)?;
+        let text = access::slice_typed(rec, text, IrType::STR)?;
+        let lo = rec.ki64(i64::from(plan.predicate.lo))?;
+        let hi = rec.ki64(i64::from(plan.predicate.hi))?;
+        return if let Some((min, max)) = plan.predicate.repeat {
+            let min = rec.ki64(i64::from(min))?;
+            let max = rec.ki64(i64::from(max))?;
+            helpers::call(rec, natives::JS_REGEXP_RANGE_WHOLE, &[text, lo, hi, min, max]).map(Some)
+        } else {
+            helpers::call(rec, natives::JS_REGEXP_RANGE_SEARCH, &[text, lo, hi]).map(Some)
+        };
+    }
     if matches!(leaf, JsLeaf::MapGet | JsLeaf::MapHas | JsLeaf::MapSet | JsLeaf::SetHas
         | JsLeaf::SetAdd | JsLeaf::MapDelete | JsLeaf::SetDelete) {
         let mut args = args;
@@ -784,9 +885,9 @@ fn char_at(
     }
 }
 
-/// A direct unit load for inline BMP storage; `codePointAt` shares it only for Latin-1,
-/// where no surrogate pair can start. Other integer `charCodeAt` reads use a pure UTF-16
-/// lookup, not the allocating/coercive JS call path.
+/// Integer `charCodeAt` uses a layout-polymorphic unit load or the pure UTF-16
+/// lookup. `codePointAt` shares only the Latin-1 load: adjacent surrogates there
+/// cannot form a pair.
 fn char_code_at(
     rec: &mut Recorder,
     leaf: JsLeaf,
@@ -816,6 +917,11 @@ fn char_code_at(
         return Ok(None);
     }
     let source = join::contents(rec, source);
+    if leaf == JsLeaf::StringCharCodeAt && !(source.is_const() && inline)
+        && let Some(unit) = js::utf16::unit(rec, source, index, text, position)?
+    {
+        return Ok(Some(unit));
+    }
     if !inline {
         let index = access::widen(rec, index)?;
         let unit = helpers::call(rec, helpers::members::JS_UTF16_UNIT, &[source, index])?;

@@ -1766,6 +1766,14 @@ still defines its own element without consulting inherited setters. A hole/gap,
 capacity exit or malformed index resumes at the writer with the computed value:
 the callback is not repeated.
 
+A dense singleton `filter` with ordinary species can use the trusted `filterOne`
+guest body inside another recording. The call still guards the resolved native,
+the actual receiver and the callback's code. Only the recording driver substitutes
+the prepared guest function in the original method window; other calls continue
+through the public native. The predicate runs normally, including its reads,
+writes and abrupt completion. On an interior exit the ordinary frame and original
+element recover the exact remaining work even if the predicate changed the array.
+
 After two trial invocations the runtime looks for a live closed kernel loop containing
 an inlined frame for the callback; a bridge or an unrelated loop does not count.
 Existing slow/fast trace-entry counters detect repeated returns to the dispatcher.

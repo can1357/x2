@@ -5,6 +5,14 @@ type ArrayValue = any;
 type Visitor = (value: ArrayValue, index: number, source: ArrayValue[]) => ArrayValue;
 type DefineIndex = (result: ArrayValue[], index: number, value: ArrayValue) => void;
 
+// The native method and trace guard already validated a singleton with an own
+// data element, default species and no thisArg. The bytecode frame preserves
+// `value` if the callback mutates its source; a side exit never replays it.
+export function filterOne(source: ArrayValue[], cb: Visitor): ArrayValue[] {
+    const value = source[0];
+    return cb(value, 0, source) ? [value] : [];
+}
+
 export function map(source: ArrayValue[], length: number, cb: Visitor, out: ArrayValue[], put: DefineIndex): void {
     for (let i = 0; i < length; ++i) {
         if (i in source) put(out, i, cb(source[i], i, source));

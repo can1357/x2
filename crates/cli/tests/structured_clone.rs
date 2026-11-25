@@ -135,6 +135,13 @@ const tracking = structuredClone(new Uint8Array(growable));
 assert(tracking.buffer.resizable && tracking.buffer.maxByteLength === 12, "resizable buffer");
 tracking.buffer.resize(8);
 assert(tracking.length === 8, "length-tracking view");
+const movedTracking = structuredClone(tracking, { transfer: [tracking.buffer] });
+assert(tracking.length === 0 && tracking.buffer.maxByteLength === 0, "resizable transfer detached the source");
+assert(movedTracking.length === 8 && movedTracking.buffer.maxByteLength === 12, "transfer keeps reserved capacity");
+movedTracking.buffer.resize(12);
+assert(movedTracking.length === 12, "transferred view tracks growth up to the original maximum");
+const fixed = movedTracking.buffer.transferToFixedLength(2);
+assert(!fixed.resizable && fixed.byteLength === 2 && fixed.maxByteLength === 2, "fixed transfer drops reserved capacity");
 
 // Uncloneable values.
 throwsClone(() => structuredClone(() => 1), "function");

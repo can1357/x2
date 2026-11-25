@@ -1441,6 +1441,10 @@ use only the fields above.
 aligned `T` inline in the shared `ObjKind::Native` family. `native::get<T>(&Value) -> Option<&T>`
 checks both the storage family and Rust payload type, borrowing the caller's rooted value.
 `native::layout(fields)` supports trailing slots and dictionaries on Python subclasses.
+The per-payload operations table holds the content size and alignment. The object stores only
+its GC header, operations pointer and current external-byte charge; ordinarily aligned payloads
+follow directly. For a more strictly aligned payload the reserved content includes alignment
+slack, so the trailing fields start at the same offset for every instance of that payload type.
 The unsafe `NativeObject` trait traces all payload GC edges and permits destruction of only
 owned Rust/native resources: no Python, allocation, or dereferencing another GC object during
 sweep. Constructor rooting includes edges stored inside Rust containers; it allocates nothing

@@ -17,6 +17,7 @@ mod charset;
 mod jit;
 mod matcher;
 mod predicate;
+pub use predicate::Predicate as RangePredicate;
 mod syntax;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -905,6 +906,24 @@ pub(super) fn trace_readable(rt: &Rt, re: Value, protocol: bool) -> bool {
     } else {
         objects::attrs::existing_dict(rt, re).is_none() && intrinsic_exec_version(rt, re)
     }
+}
+
+/// Physical field guards and immutable operands for a range-only `RegExp.test`.
+pub struct RegExpTestPlan {
+    /// Empty instance dictionary, then the compiled program to pin.
+    pub exact_fields: [(u32, Value); 2],
+    /// This field must still hold an immediate integer, even for non-global tests.
+    pub index_field: u32,
+    /// Immutable single-range program proved by the payload identity.
+    pub predicate: RangePredicate,
+}
+
+/// Do not initialize a pending program or perform an observable `exec` lookup to record.
+pub fn test_plan(rt: &Rt, re: Value) -> Option<RegExpTestPlan> {
+    if !trace_readable(rt, re, false) { return None; }
+    let payload = instance::field(rt, re, PROGRAM);
+    let predicate = native::get::<Compiled>(&payload)?.program.get()?.predicate?;
+    Some(RegExpTestPlan { exact_fields: [(DICT, Value::UNBOUND), (PROGRAM, payload)], index_field: LAST_INDEX, predicate })
 }
 
 fn cached_protocol(rt: &Rt, re: Value) -> bool {

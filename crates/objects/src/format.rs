@@ -166,19 +166,30 @@ pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
 /// An untagged JS template joins UTF-16, not code points. Check the boundary of
 /// each nonempty part while measuring the output, rather than scanning it twice.
 pub fn build_js_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
-    // Resolve each piece's Latin-1 payload just once, before allocating.
-    // The general path also handles empty parts, subclasses and surrogate boundaries.
-    let small = match values {
-        [_, _] => narrow_template(rt, values.first_chunk::<2>().expect("matched two parts")),
-        [_, _, _] => narrow_template(rt, values.first_chunk::<3>().expect("matched three parts")),
-        [_, _, _, _] => narrow_template(rt, values.first_chunk::<4>().expect("matched four parts")),
-        [_, _, _, _, _] => narrow_template(rt, values.first_chunk::<5>().expect("matched five parts")),
-        [_, _, _, _, _, _] => narrow_template(rt, values.first_chunk::<6>().expect("matched six parts")),
-        [_, _, _, _, _, _, _] => narrow_template(rt, values.first_chunk::<7>().expect("matched seven parts")),
-        [_, _, _, _, _, _, _, _] => narrow_template(rt, values.first_chunk::<8>().expect("matched eight parts")),
-        _ => None,
-    };
-    small.unwrap_or_else(|| build_parts::<true>(rt, values))
+    match values {
+        [a, b] => if let (Some(a), Some(b)) = (Gc::<Str>::exact(*a), Gc::<Str>::exact(*b)) {
+            return string::concat_utf16(rt, a, b);
+        },
+        [a, b, c] => if let (Some(a), Some(b), Some(c)) = (Gc::<Str>::exact(*a), Gc::<Str>::exact(*b), Gc::<Str>::exact(*c)) {
+            return js_template(rt, [a, b, c]);
+        },
+        [a, b, c, d] => if let (Some(a), Some(b), Some(c), Some(d)) = (
+            Gc::<Str>::exact(*a), Gc::<Str>::exact(*b), Gc::<Str>::exact(*c), Gc::<Str>::exact(*d),
+        ) {
+            return js_template(rt, [a, b, c, d]);
+        },
+        _ => {
+            let narrow = match values {
+                [_, _, _, _, _] => narrow_template(rt, values.first_chunk::<5>().expect("matched five parts")),
+                [_, _, _, _, _, _] => narrow_template(rt, values.first_chunk::<6>().expect("matched six parts")),
+                [_, _, _, _, _, _, _] => narrow_template(rt, values.first_chunk::<7>().expect("matched seven parts")),
+                [_, _, _, _, _, _, _, _] => narrow_template(rt, values.first_chunk::<8>().expect("matched eight parts")),
+                _ => None,
+            };
+            if let Some(result) = narrow { return result; }
+        }
+    }
+    build_parts::<true>(rt, values)
 }
 
 /// Joining nonempty one-byte strings needs neither widening nor surrogate checks.
@@ -209,6 +220,38 @@ fn narrow_template<const N: usize>(rt: &mut Rt, values: &[Value; N]) -> Option<P
         }
         output.value(rt)
     }))
+}
+
+/// An untagged template made from an already-typed, native-stack window of
+/// strings. The first pass checks boundaries only when needed; the second
+/// copies from the same typed references. No second type check or root list.
+pub fn js_template<const N: usize>(rt: &mut Rt, texts: [Gc<Str>; N]) -> PyResult<Value> {
+    let mut length = 0usize;
+    let mut maximum = 0;
+    let mut last = None;
+    let mut filled = 0;
+    for &text in &texts {
+        let n = string::len(text);
+        if n == 0 { continue; }
+        if last.is_some_and(|prev| string::joins_surrogates(prev, text)) {
+            let values = texts.map(|s| s.value(rt));
+            return string::concat_utf16_parts(rt, &values);
+        }
+        length = length.checked_add(n).filter(|n| isize::try_from(*n).is_ok())
+            .ok_or_else(|| rt.raise(Exc::OverflowError, "join() result is too long for a Python string"))?;
+        maximum = maximum.max(string::maximum_for(text));
+        filled += 1;
+        last = Some(text);
+    }
+    let Some(last) = last else { return Ok(rt.shared.get().consts.empty_str) };
+    if filled == 1 { return string::exact(rt, last); }
+    let output = string::unfilled_allocation(rt, length, maximum)?;
+    let mut at = 0;
+    for text in texts {
+        string::copy_into(output, at, text);
+        at += string::len(text);
+    }
+    Ok(output.value(rt))
 }
 
 #[inline]

@@ -85,9 +85,25 @@ pub(crate) fn record_type(
     Ok(ty)
 }
 
-// Receives the JS receiver and an arguments array from `makeFunction`'s wrapper and runs C
-// code: no fast-call signature (it runs arbitrary callbacks).
-static TRAMPOLINE: MethodDef = MethodDef::method("napiCall", NativeFn::Positional { min: 3, max: 3, f: trampoline });
+// The C callback may allocate, throw and reenter the VM. CALLBACKS makes a
+// root trace publish its frame; inlined callers keep the interpreter path.
+static TRAMPOLINE: MethodDef = MethodDef::method("napiCall", NativeFn::Positional { min: 3, max: 3, f: trampoline })
+    .with_sig(&objects::NativeSig {
+        entry: trampoline_entry as *const (),
+        thread: true,
+        args: &[objects::SigArg::Value; 3],
+        ret: objects::SigRet::Value,
+        effects: objects::SigEffects::CALLBACKS.union(objects::SigEffects::THROWS),
+    });
+
+/// # Safety
+/// `th` is the running thread with the callback-visible frame published. The
+/// arguments are live JS values, validated by the ordinary trampoline.
+unsafe extern "C" fn trampoline_entry(th: *mut abi::Thread, record: Value, this: Value, list: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    objects::to_abi(trampoline(rt, Value::NONE, &[record, this, list]))
+}
 
 /// `napiCall(record, this, args)`: runs the C callback of `record`.
 fn trampoline(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

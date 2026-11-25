@@ -3,6 +3,7 @@
 //! In particular, SGR changes may occur *inside* a grapheme; skipping them must not flush it.
 
 use abi::Value;
+use objects::dict::{self, Dict};
 use objects::string::{self, Str};
 use objects::{Gc, MethodDef, PyResult, Rt};
 use unicode::{Category, GraphemeClusterBreak as Break, IndicConjunctBreak as Indic};
@@ -12,6 +13,7 @@ use crate::js_runtime::int_value;
 
 pub(super) static FUNCTIONS: &[MethodDef] = natives! {
     "displayWidth" => display_width(input, count_ansi, ambiguous_wide, per_code_point);
+    "tryDisplayWidth" => try_display_width(input, options): objects::SigEffects::READS;
     "stripANSI" => strip_ansi(input);
 };
 
@@ -196,10 +198,68 @@ fn cluster_width(mut points: impl Iterator<Item = u32>, wide: bool) -> usize {
     width
 }
 
+/// Width of a string of printable, independent scalars. The fast path never
+/// breaks a possible cluster: one nonordinary scalar sends the *whole* input
+/// to the grapheme/escape machine. No string or runtime objects are cached.
+fn simple_columns<U: Copy + Into<u32>>(units: &[U], wide: bool, per_point: bool) -> Option<usize> {
+    use core::cell::Cell;
+    const SLOTS: usize = 64;
+    const COMPLEX: u8 = u8::MAX;
+    thread_local! {
+        // Unicode and ICU properties are immutable for the process. Cache
+        // repeated non-ASCII scalars, not arbitrary text or user objects.
+        static SCALARS: [Cell<(u32, u8)>; SLOTS] = const { [const { Cell::new((0, 0)) }; SLOTS] };
+    }
+    let non_ascii = |cp: u32| {
+        // C1 introducers may change the ANSI state. Leave controls, lone UTF-16
+        // halves and per-cluster overrides to the normal implementation.
+        if cp < 0xa0 || (0xd800..=0xdfff).contains(&cp) { return None; }
+        let key = cp << 2 | u32::from(wide) << 1 | u32::from(per_point);
+        let width = SCALARS.with(|slots| {
+            let slot = &slots[(cp ^ (cp >> 6)) as usize & (SLOTS - 1)];
+            let (old, width) = slot.get();
+            if old == key { return width; }
+            let width = if per_point {
+                node_width(cp, wide) as u8
+            } else if class(cp) == Break::Other
+                && (cp < 0x300 || unicode::indic_conjunct_break(cp) != Indic::Linker)
+                && !is_flag(cp) && cp != 0x20e3
+            {
+                scalar_width(cp, wide) as u8
+            } else {
+                COMPLEX
+            };
+            slot.set((key, width));
+            width
+        });
+        (width != COMPLEX).then_some(usize::from(width))
+    };
+    let mut result = 0;
+    let (blocks, tail) = units.as_chunks::<8>();
+    for block in blocks {
+        // Non-short-circuit reduction permits packed comparisons and one
+        // branch per group of eight ASCII units, even in a four-byte string.
+        if block.iter().fold(true, |ok, &u| ok & (u.into().wrapping_sub(32) < 95)) {
+            result += 8;
+            continue;
+        }
+        for &u in block {
+            let cp = u.into();
+            result += if cp.wrapping_sub(32) < 95 { 1 } else { non_ascii(cp)? };
+        }
+    }
+    for &u in tail {
+        let cp = u.into();
+        result += if cp.wrapping_sub(32) < 95 { 1 } else { non_ascii(cp)? };
+    }
+    Some(result)
+}
+
 /// Fixed-width input. Plain text from a caller that already stripped escapes
 /// need not drive the ANSI state machine again. Check all the introducers,
 /// including C1 OSC, DCS, APC, SOS and PM, not only ESC.
 fn wide_width<U: Copy + Into<u32>>(units: &[U], count_ansi: bool, wide: bool, per_point: bool) -> usize {
+    if let Some(width) = simple_columns(units, wide, per_point) { return width; }
     fn measure(points: impl Iterator<Item = u32>, wide: bool, per_point: bool) -> usize {
         if per_point { points.map(|cp| node_width(cp, wide)).sum() }
         else { cluster_width(points.filter(|&cp| !(0xd800..=0xdfff).contains(&cp)), wide) }
@@ -217,6 +277,41 @@ fn display_width(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let count_ansi = flag(arg(args, 1));
     let wide = flag(arg(args, 2));
     let per_code_point = flag(arg(args, 3));
+    Ok(width_of(s, count_ansi, wide, per_code_point))
+}
+
+/// Fast read of a small ordinary literal options bag. A metadata-bearing
+/// receiver, inherited options, proxies or Python mappings use the wrapper's
+/// ordered, observable option lookup instead. No user code or allocation here.
+fn try_display_width(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(text) = Gc::<Str>::exact(arg(args, 0)) else { return Ok(Value::UNDEFINED) };
+    let options = arg(args, 1);
+    let Some(map) = Gc::<Dict>::exact(options) else { return Ok(Value::UNDEFINED) };
+    if dict::inline_key_owner(map).is_none() || dict::metadata(map).is_some()
+        || !dict::has_only_exact_str_keys(&map) || dict::len(map) > 8
+        || options == crate::js_runtime::state_rt(rt, &crate::js_runtime::JS_OBJECT_PROTO_KEY)
+    {
+        return Ok(Value::UNDEFINED);
+    }
+    let (mut ansi, mut narrow, mut per_point) = (false, true, false);
+    let mut cursor = 0;
+    while let Some((k, v)) = dict::next_item(map, &mut cursor) {
+        let Some(key) = Gc::<Str>::exact(k) else { return Ok(Value::UNDEFINED) };
+        let slot = match string::narrow_units(&key) {
+            Some(b"countAnsiEscapeCodes") => &mut ansi,
+            Some(b"ambiguousIsNarrow") => &mut narrow,
+            Some(b"perCodePoint") => &mut per_point,
+            _ => continue,
+        };
+        if rt.is_lazy_import(v) { return Ok(Value::UNDEFINED); }
+        if !(v.is_undefined() || v.is_none() || Gc::<Str>::exact(v).is_some_and(|s| string::len(s) == 0)) {
+            *slot = crate::js_runtime::ops_helpers::js_truthy(v);
+        }
+    }
+    Ok(width_of(text, ansi, !narrow, per_point))
+}
+
+fn width_of(s: Gc<Str>, count_ansi: bool, wide: bool, per_code_point: bool) -> Value {
     let width = if let Some(bytes) = string::narrow_units(&s) {
         // Latin-1 never needs clustering. This covers complete ASCII/ANSI prompt frames
         // without allocating, using a break iterator, or looking up Unicode properties.
@@ -231,5 +326,5 @@ fn display_width(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     } else {
         wide_width(string::ucs4_units(&s).expect("wide string"), count_ansi, wide, per_code_point)
     };
-    Ok(int_value(width as i64))
+    int_value(width as i64)
 }

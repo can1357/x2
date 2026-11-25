@@ -407,6 +407,35 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         let given = insn.c + usize::from(!no_self);
         return inline_python(rec, insn, callee_slot, callee, window, given, !no_self);
     }
+    if insn.c == 1 && insn.next == insn.pc + 2 && receiver.is_list()
+        && let Some(def) = descr::native_def(callee)
+        && let Some(body) = vm::js_runtime::single_filter_body(runtime(rec), def, receiver)
+        && let Some(callback) = Gc::<Function>::exact(rec.value(insn.b + 1))
+        && callback.code().has_flags(CodeFlags::JS) && !callback.code().is_resumable()
+        && (!callback.code().has_flags(CodeFlags::METHOD) || callback.code().has_flags(CodeFlags::JS_THIS))
+    {
+        guard_target(rec, callee_slot, callee, def)?;
+        let arg = rec.get(insn.b + 1)?;
+        if rec.ty(arg) != IrType::FUNC { return Err(Abort("untyped filter callback")); }
+        let observed = callback.code().value(runtime(rec));
+        let k = rec.kobj(observed)?;
+        if super::fresh_function::Recipe::of(rec.ir(), arg).is_none_or(|recipe| recipe.code != k) {
+            let code = rec.emit(IrOp::FLOAD, IrType::PTR, arg.0, Field::FuncCode as u16)?;
+            let expected = access::kptr(rec, callback.code().as_ptr().addr())?;
+            rec.guard(IrOp::EQ, code, expected)?;
+        }
+        let array = value_ref(rec, insn.b)?;
+        let ok = helpers::call(rec, helpers::natives::JS_CAN_SINGLE_FILTER, &[array])?;
+        let one = rec.ki64(1)?;
+        rec.guard(IrOp::EQ, ok, one)?;
+        let start = rec.code().at(insn.pc);
+        rec.push_frame(body, insn.b, 2)?;
+        // The recording driver will now execute precisely the implementation
+        // we entered, using the original method's already populated window.
+        // SAFETY: this is the recorder for the thread's current instruction.
+        unsafe { vm::VmThread::from_thread_ref(rec.st.th) }.jit_local.recorded_method.set(Some((start.addr(), body)));
+        return Ok(());
+    }
     let window = insn.b + usize::from(receiver.is_no_self())..insn.b + 1 + insn.c;
     if native_call(rec, insn, callee_slot, callee, window)? {
         return Ok(());

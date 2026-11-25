@@ -200,9 +200,26 @@ pub(in crate::record) fn record(
             it
         }
         Plan::Switch(slot) => {
-            let value = access::value_ref(rec, object)?;
             let keys = rec.get(slot)?;
-            helpers::call(rec, helpers::members::JS_SWITCH, &[value, keys])?
+            let known = if keys.is_const() && observed.is_int() {
+                let table = Gc::<objects::tuple::Tuple>::exact(rec.value(slot)).expect("switch table");
+                let ordinal = js_runtime::switch_lookup(observed, table).as_int();
+                if ordinal >= 0 {
+                    let key = rec.get(object)?;
+                    (rec.ty(key).base() == IrType::INT).then_some((key, ordinal))
+                } else { None }
+            } else { None };
+            if let Some((key, ordinal)) = known {
+                // This exact Number always selects the same case in the compiler's
+                // immutable table. A different Number retries the complete switch,
+                // including -0/+0 equality; don't speculate on the default arm.
+                let expected = rec.kint(observed.as_int())?;
+                rec.guard(IrOp::EQ, key, expected)?;
+                rec.kint(ordinal)?
+            } else {
+                let value = access::value_ref(rec, object)?;
+                helpers::call(rec, helpers::members::JS_SWITCH, &[value, keys])?
+            }
         }
         Plan::Intact => {
             array_proto_keys(rec, true)?;

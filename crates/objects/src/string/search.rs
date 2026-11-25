@@ -102,7 +102,19 @@ pub(super) fn find_range(
 pub(super) fn find_bytes(haystack: &[u8], pattern: &[u8]) -> Option<usize> {
     match pattern {
         [] => Some(0),
-        [unit] => memchr::memchr(*unit, haystack),
+        [unit] => {
+            // Resumed searches often match at the first byte. For a near hit
+            // find the first zero lane of a single word rather than setting
+            // up a vector search; the remainder still uses memchr.
+            if haystack.first() == Some(unit) { return Some(0); }
+            let Some(word) = haystack.first_chunk::<8>() else {
+                return haystack.iter().position(|x| x == unit);
+            };
+            let diff = u64::from_le_bytes(*word) ^ u64::from_le_bytes([*unit; 8]);
+            let hits = diff.wrapping_sub(0x0101_0101_0101_0101) & !diff & 0x8080_8080_8080_8080;
+            if hits != 0 { return Some((hits.trailing_zeros() / 8) as usize); }
+            memchr::memchr(*unit, &haystack[8..]).map(|at| 8 + at)
+        }
         _ if pattern.len() > haystack.len() => None,
         _ if haystack.len() < 64 => short_find(haystack, pattern),
         _ => memmem::find(haystack, pattern),
@@ -304,9 +316,8 @@ fn short_find(hay: &[u8], needle: &[u8]) -> Option<usize> {
         // SAFETY: at is in 0..count: a full needle fits.
         unsafe { equal_bytes(hay.as_ptr().add(at), needle.as_ptr(), needle.len()) }
     };
-    if count == 1 {
-        return matches(0).then_some(0);
-    }
+    if hay.first() == Some(&first) && matches(0) { return Some(0); }
+    if count == 1 { return None; }
     #[cfg(any(
         all(target_arch = "aarch64", target_feature = "neon"),
         all(target_arch = "x86_64", target_feature = "sse2"),
@@ -828,6 +839,7 @@ mod tests {
                 for from in 0..=hay.len() {
                     let expected = hay[from..].windows(width).position(|w| w == needle);
                     assert_eq!(short_find(&hay[from..], needle), expected);
+                    assert_eq!(super::find_bytes(&hay[from..], needle), expected);
                 }
             }
         }

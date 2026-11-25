@@ -16,9 +16,13 @@ unsafe impl NativeObject for GrowingBuffer {
     }
 }
 #[repr(align(64))]
-struct Other(u64);
-// SAFETY: no references, owned buffers, or destructor effects.
-unsafe impl NativeObject for Other {}
+struct Other(RefCell<Vec<u8>>);
+// SAFETY: no GC edges; dropping only frees the owned Vec.
+unsafe impl NativeObject for Other {
+    fn external_bytes(&self) -> usize {
+        self.0.borrow().capacity()
+    }
+}
 
 #[test]
 fn external_growth_and_shrinkage_are_reported_without_allocating_or_collecting() {
@@ -27,7 +31,7 @@ fn external_growth_and_shrinkage_are_reported_without_allocating_or_collecting()
         name: "GrowingNativeBuffer",
         module: "tests",
         doc: None,
-        layout: native::layout(0),
+        layout: native::layout(1),
         flags: TypeFlags::NONE,
         methods: &[],
     };
@@ -85,10 +89,24 @@ fn external_growth_and_shrinkage_are_reported_without_allocating_or_collecting()
         baseline.objects_allocated
     );
 
-    let result = native::alloc(&mut runtime, ty, Other(123));
+    // SAFETY: Other owns bytes but has no GC edges, inline or otherwise.
+    let result = unsafe { native::alloc_direct(&mut runtime, ty, Other(RefCell::new(vec![123; 11]))) };
     let aligned = runtime.ok(result);
     // SAFETY: the allocation above stored an initialized Other with its required alignment.
     let payload = unsafe { native::get_unchecked::<Other>(&aligned) };
     assert!(core::ptr::eq(payload, native::get::<Other>(&aligned).unwrap()));
-    assert_eq!(payload.0, 123);
+    assert_eq!(core::ptr::from_ref(payload).addr() % 64, 0);
+    assert_eq!(payload.0.borrow()[0], 123);
+    let fields = runtime.fields(aligned).expect("native trailing slot");
+    fields.set(&runtime, 0, owner);
+    assert_eq!(fields.get(0), owner);
+    let start = core::ptr::from_ref(payload).cast::<u8>();
+    assert!(native::holder(&aligned, start, size_of::<Other>()).is_some());
+    assert!(native::holder(&aligned, start.wrapping_add(size_of::<Other>()), 1).is_none());
+    let before = runtime.heap().stats().external_bytes;
+    let capacity = payload.0.borrow().capacity();
+    *payload.0.borrow_mut() = Vec::new();
+    assert!(native::sync_external::<Other>(&mut runtime, &aligned));
+    assert_eq!(runtime.heap().stats().external_bytes, before - capacity);
+    assert_eq!(fields.get(0), owner);
 }

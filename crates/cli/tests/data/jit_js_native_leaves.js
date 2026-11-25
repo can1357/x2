@@ -129,10 +129,36 @@ function integerUnits(text, start) {
     }
     return sum;
 }
-check(integerUnits("a😀b", 0) === 32 * (97 + 0xd83d + 0xde00 + 98), "UTF16 units of astral text");
 check(integerUnits("😀bc💩", 2) === 32 * (98 + 99 + 0xd83d + 0xdca9), "several astrals");
+check(integerUnits("a😀b", 0) === 32 * (97 + 0xd83d + 0xde00 + 98), "UTF16 units of astral text");
 check(integerUnits("\ud800Āz", -1) === 32 * (-1 + 0xd800 + 0x100 + 122), "negative and lone surrogate");
 check(integerUnits("x", 0) === 32 * (120 - 3), "Latin-1 and past-end units");
+// Dynamic bounds and a varying width/astral position at one loop header.
+function scanUnits(text, at, lo, hi) {
+    while (at < text.length) {
+        const code = text.charCodeAt(at);
+        if (code < lo || code > hi) break;
+        ++at;
+    }
+    return at;
+}
+const run = "0123456789".repeat(12);
+for (const marker of ["!", "Ā", "😀", "\ud800"]) {
+    const before = run + marker;
+    const after = marker + run;
+    check(scanUnits(before, 0, 48, 57) === run.length, "stop before marker");
+    check(scanUnits(after, marker.length, 48, 57) === after.length, "to end after marker");
+    check(scanUnits(after, marker.length, 48, 51) === marker.length + 4, "changed interval");
+}
+// Each surrogate half is a unit, including immediately before an adjacent astral.
+check(scanUnits("😀😀x", 1, 0xdc00, 0xdfff) === 2, "low surrogate");
+check(scanUnits("x😀", 1, 0xd800, 0xdbff) === 2, "high surrogate at end");
+let prefix = "Ā" + run;
+prefix += "8";
+const extended = prefix + "x";
+check(scanUnits(prefix, 1, 48, 57) === prefix.length, "stable prefix boundary");
+check(scanUnits(extended, 1, 48, 57) === prefix.length, "extended backing");
+
 function splitLengths(text, separator) {
     let sum = 0;
     for (let i = 0; i < 100; i++) {
@@ -146,6 +172,16 @@ check(splitLengths("😀ß", "") === 1400, "astral code units and expanded case"
 check(splitLengths("", "") === 100, "empty subject and empty separator");
 check(splitLengths("", undefined) === 300, "absent separator");
 check(splitLengths("a-a", /(-)/) === 1300, "regexp captures are split pieces");
+// A primitive split can yield a fresh singleton, but a delimiter that appears
+// later changes the number and contents of the pieces.
+function splitItems(s, sep) {
+    const a = s.split(sep);
+    return a.push("mutated") - 1;
+}
+let pieces = 0;
+for (let i = 0; i < 250; ++i) pieces += splitItems(i < 200 ? "a😀b" : "a b", " ");
+check(pieces === 300 && splitItems("a😀b", "") === 4, "fresh primitive split across guarded misses and hits");
+
 function splitLiteral(s) {
     let total = 0;
     for (let i = 0; i < 100; i++) {
@@ -161,6 +197,14 @@ Object.defineProperty(RegExp.prototype, Symbol.split, {configurable: true, value
 check(splitLiteral("xx") === 200, "a split miss must honor a replaced matcher");
 if (savedSplit) Object.defineProperty(RegExp.prototype, Symbol.split, savedSplit);
 else delete RegExp.prototype[Symbol.split];
+const unitDescriptor = Object.getOwnPropertyDescriptor(String.prototype, "charCodeAt");
+let reads = 0;
+Object.defineProperty(String.prototype, "charCodeAt", { configurable: true, get() {
+    ++reads;
+    return () => reads < 4 ? 10 : 12;
+} });
+check(scanUnits(run, 0, 10, 11) === 3 && reads === 4, "observe each overridden lookup exactly once");
+Object.defineProperty(String.prototype, "charCodeAt", unitDescriptor);
 const charCodeAt = String.prototype.charCodeAt;
 String.prototype.charCodeAt = () => 7;
 check(strings(20, "a😀b") === 0, "string prototype mutation");

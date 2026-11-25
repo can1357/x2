@@ -127,6 +127,24 @@ pub(super) fn lower(
             return access::narrow(rec, index).map(Some);
         }
     }
+    if js && !find && args.len() == 1 && first.value(rec).is_str() && pattern.is_str() {
+        let pattern_ref = rec.get(arg)?;
+        // Keep inline short-constant compares on Latin-1. Dynamic affixes
+        // or wide strings with an integer position need no JS coercion,
+        // RegExp hook lookup or receiver-call trampoline.
+        if !pattern_ref.is_const() || inline_latin1(first.value(rec)).is_none()
+            || inline_latin1(pattern).is_none_or(|s| string::len(s) > 8)
+        {
+            let source = first.get(rec)?;
+            let source = access::slice_typed(rec, source, IrType::STR)?;
+            let needle = access::slice_typed(rec, pattern_ref, IrType::STR)?;
+            let pos = rec.get(args.start)?;
+            if rec.ty(pos).base() != IrType::INT { return Ok(None); }
+            let pos = access::widen(rec, pos)?;
+            let suffix = rec.ki64(i64::from(suffix))?;
+            return helpers::call(rec, natives::JS_STR_AFFIX_AT, &[source, needle, pos, suffix]).map(Some);
+        }
+    }
     if js && !find && args.is_empty() && first.value(rec).is_str() && pattern.is_str() {
         // Only a constant short Latin-1 affix is compared inline; a needle the trace computes
         // (a fresh prefix per outer iteration) would fail the identity guard below.

@@ -2220,6 +2220,10 @@ pub fn js_set_elem_slow(vm: &mut VmThread, obj: Value, key: Value, val: Value) -
 
 /// [`js_set_elem_slow`] on a runtime.
 pub fn set_elem(rt: &mut Rt, obj: Value, key: Value, val: Value) -> PyResult<()> {
+    // The exact tags exclude exotic receivers and ToPropertyKey callbacks.
+    if key.is_str() && let Some(target) = Gc::<Dict>::exact(obj) {
+        return properties::set(rt, target, key, val);
+    }
     if super::proxy::is_proxy(rt, obj) {
         return set_proxy_prop(rt, obj, key, val);
     }

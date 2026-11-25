@@ -279,6 +279,44 @@ fn filter_count_survives_a_guard_after_the_loop_register_shuffle() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// A singleton filter runs the guest predicate, with ordinary callback
+/// arguments and `this`, inside the caller's trace. Guards precede side effects.
+#[test]
+fn singleton_filter_records_arbitrary_predicates_without_replay() {
+    let dir = std::env::temp_dir().join(format!("x2_single_filter_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let scratch = Scratch(dir);
+    let script = scratch.0.join("single.js");
+    std::fs::write(&script, r#"
+let calls = 0, original;
+function select(items, wanted) {
+    return items.filter((item, i, src) => {
+        if (src !== items || i !== 0) throw new Error("callback args");
+        calls++;
+        if (wanted === 77) { delete src[0]; return true; }
+        if (wanted === 88) throw 88;
+        return item.id === wanted;
+    });
+}
+const rows = [{id: 2}];
+for (let i=0; i<160; i++) if (select(rows, i & 2).length !== ((i & 2) ? 1 : 0)) throw Error("out");
+try { select(rows, 88); throw Error("expected throw"); } catch(e) { if(e!==88) throw e; }
+original = rows[0];
+if (select(rows, 77)[0] !== original || calls !== 162 || 0 in rows) throw Error("callback replay");
+let getters=0;
+Object.defineProperty(rows, 0, {get(){getters++;return original;}});
+if(select(rows, 2)[0] !== original || getters!==1 || calls!==163) throw Error("accessor");
+console.log("single ok");
+"#).unwrap();
+    let out = Command::new(support::x2())
+        .args(["--jit=on", "--baseline=off", "--jit-hotloop=4", "--jit-dump=ir"]).arg(&script).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.lines().any(|line| line == "single ok"));
+    assert!(stdout.contains("call:js_can_single_filter"), "no guest singleton implementation:\n{stdout}");
+}
+
 #[test]
 fn array_sort_and_callbacks_match_node() {
     let dir = std::env::temp_dir().join(format!("x2_js_array_callbacks_{}", std::process::id()));

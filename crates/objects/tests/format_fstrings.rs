@@ -210,6 +210,10 @@ fn small_js_templates_keep_canonical_width_and_join_surrogates_across_empty_part
         assert_eq!(format::build_js_str(rt, &[empty, roots[1], empty]).unwrap(), roots[1]);
         let pair = format::build_js_str(rt, &[roots[2], empty, roots[3]]).expect("surrogate pair");
         assert!(string::code_points(Gc::<Str>::exact(pair).unwrap()).eq([0x1f680]));
+        let row = format::build_js_str(rt, &[roots[0], roots[2], roots[3], roots[1]]).expect("mixed template");
+        assert!(string::code_points(Gc::<Str>::exact(row).unwrap()).eq([65, 0x1f680, 0xe9]));
+        let lone = format::build_js_str(rt, &[empty, roots[2], roots[0], roots[3]]).expect("unpaired");
+        assert!(string::code_points(Gc::<Str>::exact(lone).unwrap()).eq([0xd83d, 65, 0xde80]));
     });
 }
 

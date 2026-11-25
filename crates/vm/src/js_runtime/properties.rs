@@ -199,6 +199,11 @@ impl Property {
 /// reenter JS. Also retire a proof learned during that callback, after publication.
 pub(super) fn metadata_set(rt: &mut Rt, target: Gc<Dict>, data: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
     let result = dict::setitem(rt, data, key, value);
+    if key.is_str() && target.keys_version.get() != 0 && result.is_ok() {
+        // Even a proof recorded after the pre-write invalidation, but before
+        // publication of a newly allocated descriptor, must miss.
+        dict::invalidate_keys_version(rt, target);
+    }
     target.shape.forget_plain_table();
     result
 }
@@ -391,13 +396,34 @@ pub(super) fn descriptor_table(
     // configurability differ) changes nothing a read or a store sees; changing any entry
     // changes the dict's keys version, which the caller guards with the table's.
     if let Some(key) = key
-        && dict::lookup_fast(rt, data, key)?.is_some_and(|info| {
-            !info.is_int() || info.as_int() as u32 & (WRITABLE | ACCESSOR) != WRITABLE
-        })
+        && dict::lookup_fast(rt, data, key)?.is_some_and(|info| !writable_info(info))
     {
         return None;
     }
     Some((data, proto))
+}
+
+/// An attribute entry proving an ordinary writable data property.
+fn writable_info(info: Value) -> bool {
+    info.is_int() && info.as_int() as u32 & (WRITABLE | ACCESSOR) == WRITABLE
+}
+
+/// String names on a prototype that can intercept a store: none or a single
+/// spelling, or `None` if a table probe is needed. For a recorder holding the
+/// prototype's keys version, not for scanning at every write. Symbols and the
+/// private metadata keys cannot equal a JS string.
+pub fn named_write_exception(target: Gc<Dict>) -> Option<Option<Gc<Str>>> {
+    let mut exception = None;
+    if let Some(data) = dict::metadata(target) {
+        let mut cursor = 0;
+        while let Some((key, info)) = dict::next_item(data, &mut cursor) {
+            if let Some(text) = Gc::<Str>::exact(key) && !writable_info(info) {
+                if exception.is_some() { return None; }
+                exception = Some(text);
+            }
+        }
+    }
+    Some(exception)
 }
 
 pub(super) fn extensible(rt: &Rt, object: Gc<Dict>) -> bool {
@@ -1224,6 +1250,20 @@ pub(super) fn assign(rt: &mut Rt, target: Gc<Dict>, key: Value, value: Value) ->
     let receiver = target.value(rt);
     if !is_js_dict(rt, receiver) {
         dict::setitem(rt, target, key, value)?;
+        return Ok(Ok(()));
+    }
+    // An exact dict without metadata is extensible, has only writable own data,
+    // and inherits directly from Object.prototype (itself the end of the chain).
+    // If the root has no intercepting descriptor for this name, hit and miss
+    // have the same action. Let the actual store do the only receiver probe.
+    if receiver.is_dict() && key.is_str() && dict::metadata(target).is_none()
+        && dict::has_only_exact_str_keys(&target) && dict::watchers(target) == 0
+        && let Some(proto) = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY))
+        && dict::has_only_exact_str_keys(&proto)
+        && dict::metadata(proto).is_none_or(|data|
+            dict::lookup_fast(rt, data, key).is_some_and(|info| info.is_none_or(writable_info)))
+    {
+        dict::set_js_property(rt, target, key, value)?;
         return Ok(Ok(()));
     }
     // An own entry without metadata is a plain writable data property.

@@ -685,6 +685,26 @@ pub unsafe fn before(st: &St) -> bool {
     })
 }
 
+/// Run the recorder-selected guest implementation of a native method, with
+/// the receiver and arguments already in the call window. Inside a callback,
+/// deoptimization resumes in this real frame; it never replays the callback.
+///
+/// # Safety
+/// The pre-step recorded this instruction; `o` addresses its live call window.
+#[inline]
+pub(crate) unsafe fn enter_recorded_method(st: &mut St, o: impl crate::operand::Operands) -> Option<Ctl> {
+    // SAFETY: `st` belongs to the running thread.
+    let vm = unsafe { VmThread::from_thread_ref(st.th) };
+    let (start, body) = vm.jit_local.recorded_method.take()?;
+    if start != st.pc.wrapping_sub(1).addr() { return None; }
+    // SAFETY: the recorder requested a narrow CALL_METHOD at precisely this
+    // address. The X word precedes the callee's return address.
+    unsafe {
+        st.fetch();
+        Some(crate::frame::enter_py(st, o, o.a(), o.b(), o.c() + 1, body))
+    }
+}
+
 /// The recording dispatch state's step after an instruction: [`RecordSink::after`] of the
 /// active sink.
 ///

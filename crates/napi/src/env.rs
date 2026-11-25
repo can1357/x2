@@ -340,7 +340,8 @@ pub(crate) use value;
 /// Slots per arena chunk (a call with more arguments gets a chunk of its own size).
 const CHUNK: usize = 1024;
 
-/// A boxed run of handle slots, rooted for the life of the thread state.
+/// A boxed run of handle slots. The node stays linked for the life of the
+/// thread state; only the initialized, live prefix is published to the GC.
 struct Chunk {
     slots: Box<[Value]>,
     range: RootRange,
@@ -377,7 +378,7 @@ impl Handles {
                     slots: vec![Value::UNDEFINED; CHUNK.max(count)].into_boxed_slice(),
                     range: RootRange::new(ptr::null(), 0),
                 });
-                chunk.range.set(chunk.slots.as_ptr(), chunk.slots.len());
+                chunk.range.set(chunk.slots.as_ptr(), 0);
                 // SAFETY: the boxed chunk and its slots never move; unlinked at teardown.
                 unsafe { rt.th.link_roots(&raw mut chunk.range) };
                 self.chunks.push(chunk);
@@ -393,21 +394,36 @@ impl Handles {
     /// A slot holding `value`.
     pub(crate) fn push(&mut self, rt: &mut Rt, value: Value) -> napi_value {
         self.reserve(rt, 1);
-        let slot = &raw mut self.chunks[self.chunk].slots[self.index];
+        let chunk = &mut self.chunks[self.chunk];
+        chunk.slots[self.index] = value;
+        let slot = &raw mut chunk.slots[self.index];
         self.index += 1;
-        // SAFETY: the slot is in bounds and rooted.
-        unsafe { slot.write(value) };
+        chunk.range.set(chunk.slots.as_ptr(), self.index);
         slot
     }
 
-    /// Contiguous slots holding `values`; the first one's address.
-    pub(crate) fn push_all(&mut self, rt: &mut Rt, values: &[Value]) -> napi_value {
-        self.reserve(rt, values.len().max(1));
+    /// Install a callback's entire argument window with one reservation and
+    /// one root-prefix update. No operation between the writes can collect.
+    fn callback_info(
+        &mut self, rt: &mut Rt, this: Value, args: &[Value], new_target: Option<Value>, data: *mut c_void,
+    ) -> CallbackInfo {
+        let count = 1 + args.len() + usize::from(new_target.is_some());
+        self.reserve(rt, count);
         let chunk = &mut self.chunks[self.chunk];
-        chunk.slots[self.index..self.index + values.len()].copy_from_slice(values);
-        let first = &raw mut chunk.slots[self.index];
-        self.index += values.len();
-        first
+        let window = &mut chunk.slots[self.index..self.index + count];
+        window[0] = this;
+        window[1..1 + args.len()].copy_from_slice(args);
+        let this = window.as_mut_ptr();
+        let new_target = if let Some(target) = new_target {
+            window[1 + args.len()] = target;
+            &raw mut window[1 + args.len()]
+        } else { null_mut() };
+        // SAFETY: at least the receiver exists. For argc == 0 the one-past
+        // argv is not read, even if the addon requests padding with undefined.
+        let argv = unsafe { this.add(1) };
+        self.index += count;
+        chunk.range.set(chunk.slots.as_ptr(), self.index);
+        CallbackInfo { this, argv, argc: args.len(), new_target, data }
     }
 
     /// Opens a scope; its id (depth, from 1).
@@ -422,19 +438,17 @@ impl Handles {
         self.scopes.len()
     }
 
-    /// Closes the innermost scope, clearing its slots.
+    /// Closes the innermost scope, unpublishing its slots.
     pub(crate) fn close(&mut self) {
         let Some(Scope { chunk, index, .. }) = self.scopes.pop() else { return };
-        let (mut c, mut i) = (chunk, index);
-        while c < self.chunk || (c == self.chunk && i < self.index) {
-            if i == self.chunks[c].slots.len() {
-                c += 1;
-                i = 0;
-                continue;
-            }
-            self.chunks[c].slots[i] = Value::UNDEFINED;
-            i += 1;
+        if let Some(first) = self.chunks.get_mut(chunk) {
+            first.range.set(first.slots.as_ptr(), index);
         }
+        for c in chunk + 1..=self.chunk {
+            let dead = &mut self.chunks[c];
+            dead.range.set(dead.slots.as_ptr(), 0);
+        }
+        // Dead slots are neither scanned nor issued until overwritten.
         self.chunk = chunk;
         self.index = index;
     }
@@ -651,10 +665,7 @@ pub(crate) fn invoke(
 ) -> PyResult<Value> {
     let scope = HandleScope::open(env);
     let thread = env.thread();
-    let this = thread.handles.push(env.rt(), this);
-    let argv = thread.handles.push_all(env.rt(), args);
-    let new_target = new_target.map_or(null_mut(), |target| thread.handles.push(env.rt(), target));
-    let mut info = CallbackInfo { this, argv, argc: args.len(), new_target, data };
+    let mut info = thread.handles.callback_info(env.rt(), this, args, new_target, data);
     thread.work.depth += 1;
     // SAFETY: the addon's callback, with a live env and info.
     let result = unsafe { cb(env, &raw mut info) };

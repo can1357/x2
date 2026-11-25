@@ -1154,6 +1154,7 @@ impl Probe {
 enum Location {
     Found { slot: usize, entry: usize },
     Vacant(usize),
+    /// Known absent with no reusable bucket (unallocated or shared immutable keys).
     Empty,
 }
 
@@ -1777,24 +1778,38 @@ fn str_entry(dict: Gc<Dict>, key: Gc<Str>) -> Option<usize> {
 /// The cached-hash half of `str_entry`. Read only keys, even for inline literals.
 #[inline]
 fn str_entry_hashed(dict: Gc<Dict>, key: Gc<Str>, hash: i64) -> Option<usize> {
+    match locate_str(dict, key, hash) {
+        Location::Found { entry, .. } => Some(entry),
+        _ => None,
+    }
+}
+
+/// Probe a string without general hash/equality dispatch. The entry and the
+/// first reusable bucket both come from this walk. In lookup-only callers the
+/// vacant bucket is dead. In a mixed table this is only a spelling lookup;
+/// mapping stores must still honor arbitrary stored keys' equality there.
+#[inline(always)]
+fn locate_str(dict: Gc<Dict>, key: Gc<Str>, hash: i64) -> Location {
     let slots = dict.slots();
     if slots == 0 {
-        return None;
+        return Location::Empty;
     }
     let table = TableView::of(&dict);
     let mut probe = Probe::new(hash, slots);
+    let mut vacancy = None;
     loop {
         let index = table.bucket(probe.slot);
         if index == EMPTY {
-            return None;
+            return Location::Vacant(vacancy.unwrap_or(probe.slot));
         }
-        if index != DUMMY
-            && let Some(candidate) = Gc::<Str>::downcast(table.key(index))
+        if index == DUMMY {
+            vacancy.get_or_insert(probe.slot);
+        } else if let Some(candidate) = Gc::<Str>::downcast(table.key(index))
             && (candidate == key
                 || (string::cached_hash(candidate).is_none_or(|cached| cached == hash)
                     && string::eq(candidate, key)))
         {
-            return Some(index);
+            return Location::Found { slot: probe.slot, entry: index };
         }
         probe.advance();
     }
@@ -2367,7 +2382,7 @@ pub fn setdefault(rt: &mut Rt, dict: Gc<Dict>, key: Value, default: Value) -> Py
 /// result otherwise (an insertion may grow the table and fail with `MemoryError`). Keeps
 /// the original equal key and insertion position, as [`setitem`] does.
 pub fn set_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option<PyResult<()>> {
-    if let Some(result) = store_shaped::<false>(rt, dict, key, value) {
+    if let Some(result) = store_string::<false>(rt, dict, key, value) {
         return Some(result);
     }
     let hash = fast_key_hash(rt, key)?;
@@ -2375,11 +2390,12 @@ pub fn set_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option
     Some(store_at(rt, dict, key, value, hash, location))
 }
 
-fn store_shaped<const JS: bool>(
+fn store_string<const JS: bool>(
     rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value,
 ) -> Option<PyResult<()>> {
+    let text = Gc::<Str>::exact(key)?;
     let shape = dict.shape.strings();
-    if shape != 0 && let Some(text) = Gc::<Str>::exact(key) {
+    if shape != 0 {
         if let Some(index) = literal::shape_index(rt, dict, shape, text) {
             // Only mutable, unwatched receivers have a shape; retain the normal write barrier
             // and lazy-import invalidation without looking up the entry a second time.
@@ -2391,8 +2407,18 @@ fn store_shaped<const JS: bool>(
             Err(error) => return Some(Err(error)),
             Ok(false) => {}
         }
+        if dict.inline() && dict.shape.strings() == shape {
+            // Even if learning the transition allocated, the still-live shape
+            // proves absence. Shared keys have no append credits: only the
+            // rebuilt private table needs a vacancy, not the old template.
+            let hash = string::hash(rt, text);
+            return Some(insert_absent(rt, dict, key, value, hash, Location::Empty));
+        }
     }
-    None
+    if dict.general() { return None; }
+    let hash = string::hash(rt, text);
+    let location = locate_str(dict, text, hash);
+    Some(store_at(rt, dict, key, value, hash, location))
 }
 
 /// Inserts `default` only when absent, with the same no-callback probe as [`set_fast`].
@@ -2523,7 +2549,7 @@ pub fn setitem(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResul
 }
 
 fn setitem_mode<const JS: bool>(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
-    if let Some(result) = store_shaped::<JS>(rt, dict, key, value) {
+    if let Some(result) = store_string::<JS>(rt, dict, key, value) {
         return result;
     }
     let hash = container_hash(rt, key, key_context(dict))?;

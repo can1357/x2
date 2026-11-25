@@ -56,6 +56,7 @@ use crate::record::{generic, join};
 pub(super) mod control;
 pub(super) mod bigint;
 mod typed;
+pub(super) mod utf16;
 pub(super) use typed::typed_array_at;
 
 /// An operand: a constant (`K` operand) or a register.
@@ -393,12 +394,13 @@ pub(super) const fn branch_cmp_op(flags: u32) -> u32 {
 
 /// `JS_BINOP` / `JS_BINOP_K`: `R[A] = R[B] op Y`, the operator in X.
 fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    let op = binop_op(insn);
+    if op == JS_OP_ADD && super::slice_use::consume_append(rec, insn)? { return Ok(()); }
     if let Some(scratch) = super::case_eq::fused_compare(rec, insn)? {
         rec.scratch = scratch;
         rec.pending = Pending::Js;
         return Ok(());
     }
-    let op = binop_op(insn);
     let x = Operand::reg(insn.b);
     let y = if insn.op == Op::JS_BINOP_K {
         Operand::konst(rec, insn.c)?
@@ -1744,10 +1746,9 @@ fn dict_set(rec: &mut Recorder, insn: &Insn, key: Operand) -> RecResult<bool> {
         }
         None
     } else {
-        // An exact dict without metadata inherits from `Object.prototype`; adding paths
-        // pin that prototype descriptor-free.
-        let proto = js_runtime::object_proto(vm(rec));
-        (object != proto).then_some(proto)
+        // Guard the default prototype even when recording on the root itself:
+        // a different exact receiver can reach the same trace.
+        Some(js_runtime::object_proto(vm(rec)))
     };
     access::dict_own_set(rec, insn, insn.b, map, key.value(rec), key.key_slot(), inherited)?;
     Ok(true)
@@ -2009,18 +2010,11 @@ fn str_len(rec: &mut Recorder, source: IrRef, text: Gc<Str>) -> RecResult<IrRef>
     if let Some(known) = join::known_text(rec, source) {
         return rec.ki64(string::utf16_len(known) as i64);
     }
-    if string::unit_width(text) > 2 || super::format_length::is_js_plan(rec.ir(), source) {
+    if text.utf16_back().is_none() || super::format_length::is_js_plan(rec.ir(), source) {
         return helpers::call(rec, members::JS_UTF16_LEN, &[source]);
     }
-    // BMP-only width classes store one code point per UTF-16 code unit.
     let src = join::contents(rec, source);
-    let state = rec.emit(IrOp::FLOAD, IrType::U32, src.0, Field::StrState as u16)?;
-    let state = conv(rec, state, IrType::U32, IrType::I64)?;
-    let mask = rec.ki64(7)?;
-    let width = rec.emit(IrOp::BAND, IrType::I64, state.0, mask.0)?;
-    let two = rec.ki64(2)?;
-    rec.guard(IrOp::LE, width, two)?;
-    rec.emit(IrOp::FLOAD, IrType::I64, src.0, Field::StrLength as u16)
+    utf16::length(rec, src)
 }
 
 /// The index, or a negative value for a non-index. Before using it, guard nonnegativity

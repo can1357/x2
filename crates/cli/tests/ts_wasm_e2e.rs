@@ -3913,6 +3913,97 @@ console.log("named slots ok");
 }
 
 #[test]
+fn js_dynamic_named_stores_guard_interceptors_before_publication() {
+    let scratch = Scratch::new("js_dynamic_store");
+    let script = scratch.write("stores.js", r#"
+function stores(target, keys, value) {
+    for (let i = 0; i < keys.length; i++) target[keys[i]] = value;
+}
+function check(ok) { if (!ok) throw Error("bad store"); }
+const keys = [];
+for (let i = 0; i < 512; i++) keys.push("dynamic-name-" + i);
+const result = {};
+const payload = [17];
+stores(result, keys, payload);
+check(Object.keys(result).join() === keys.join());
+check(result[keys[511]] === payload);
+delete result[keys[1]];
+stores(result, ["dynamic-name-" + Number("1"), keys[511]], 31);
+check(Object.keys(result).pop() === keys[1] && result[keys[511]] === 31);
+
+// Same length as the intrinsic accessor, neither identity nor content equal.
+const names = Array(64).fill("abcdefghi");
+const child = {};
+const proto = {viaProto: true};
+names.push(["__pr", "oto__"].join(""));
+stores(child, names, proto);
+check(Object.getPrototypeOf(child) === proto && child.abcdefghi === proto);
+check(!Object.hasOwn(child, "__proto__"));
+
+// Invalidate the proof after warmup. A shadowed own property still wins.
+let sets = 0, gets = 0;
+const shadow = {dynamicIntercept: 0};
+Object.defineProperty(Object.prototype, "dynamicIntercept", {
+    configurable: true,
+    set(value) { sets++; this.written = value; },
+    get() { gets++; return -1; },
+});
+stores(result, ["dynamicIntercept"], payload);
+stores(shadow, ["dynamicIntercept"], 12);
+check(sets === 1 && gets === 0 && result.written === payload && shadow.dynamicIntercept === 12);
+check(!Object.hasOwn(result, "dynamicIntercept"));
+Object.defineProperty(Object.prototype, "dynamicIntercept", {value: 2, writable: false});
+let threw = false;
+try { stores(result, ["dynamicIntercept"], 13); } catch (e) { threw = e instanceof TypeError; }
+check(threw && !Object.hasOwn(result, "dynamicIntercept"));
+delete Object.prototype.dynamicIntercept;
+
+// A key conversion can install an own setter; neither conversion nor setter
+// may be replayed. A symbol of the same description stays a distinct key.
+const sym = Symbol("dynamic-name-0");
+let conversions = 0;
+const coercion = {get [Symbol.toPrimitive]() {
+    gets++;
+    return () => {
+        conversions++;
+        Object.defineProperty(result, keys[0], {configurable: true, set() { sets++; }});
+        return keys[0];
+    };
+}};
+stores(result, [coercion, sym], 42);
+check(conversions === 1 && sets === 2 && gets === 1 && result[sym] === 42);
+Object.preventExtensions(shadow);
+threw = false;
+try { stores(shadow, ["newName"], 1); } catch (e) { threw = e instanceof TypeError; }
+check(threw && !Object.hasOwn(shadow, "newName"));
+let traps = 0;
+const proxy = new Proxy({}, {set(_, key, value, receiver) {
+    traps++; check(key === keys[0] && value === payload && receiver === through); return true;
+}});
+let through = proxy;
+stores(through, [keys[0]], payload);
+through = Object.create(proxy);
+stores(through, [keys[0]], payload);
+check(traps === 2 && !Object.hasOwn(through, keys[0]));
+console.log("stores ok");
+"#);
+    for flags in [
+        &["--jit=off", "--baseline=off"][..],
+        &["--jit=on", "--baseline=off", "--jit-hotloop=4", "--deopt-stress", "--gc-verify"],
+    ] {
+        assert_eq!(run_ok(flags, &script).0, "stores ok\n");
+    }
+    let (listing, events) = run_ok(&["--jit=on", "--baseline=off", "--jit-hotloop=4", "--jit-dump=ir,trace"], &script);
+    let fast_insert = events.lines().filter_map(|line| {
+        let (id, name) = line.strip_prefix("[jit] summary trace ")?.split_once(" Loop")?;
+        if !name.contains(" at stores pc ") { return None; }
+        let header = format!("trace {id} start ");
+        listing.split("[jit] ir\n").find(|ir| ir.starts_with(&header))
+    }).any(|ir| ir.contains("call:dict_set") && !ir.contains("call:dict_lookup"));
+    assert!(fast_insert, "no single-probe named insertion loop:\n{events}");
+}
+
+#[test]
 fn js_dict_property_loops_keep_typed_phis_and_handle_identical_alias_and_gc() {
     let s = Scratch::new("js_dict_props");
     let script = s.write("dict_props.ts", DICT_PROP_LOOPS);

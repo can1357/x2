@@ -1,4 +1,4 @@
-//! A str slice whose only use is an equality or its length, without building the slice:
+//! A str slice whose only use is an equality, its length or a JS append, without building the slice:
 //! `s[a:b] == t` and `len(s[a:b])` in Python, `s.slice(a, b) === t`,
 //! `s.substring(a, b) === t` and their `.length` in `JavaScript` (SpiderMonkey's
 //! `MCompare::tryFoldStringSubstring`, PyPy's `streq_slice_*` and
@@ -25,10 +25,12 @@
 //! CALL_METHOD d, s, n          ; s.slice(a, b) / s.substring(a, b), n <= 2 int or absent
 //!                              ; arguments, s a string of at most two-byte units
 //! <JS equality of d and t> | JS_GET_PROP x, d, "length"
+//! JS_BINOP x, t, d, ADD       ; `slice` only; t and s exact strings of any width
 //! ```
 
 use abi::{Op, Value};
 use compiler::CodeFlags;
+use compiler::opflags::{JS_BINOP_K_LEFT, JS_OP_ADD};
 use objects::descr::{self, NativeEntry};
 use objects::list;
 use objects::string::{self, Str};
@@ -51,12 +53,16 @@ enum Use {
     Len { callee: usize },
     /// `JavaScript` `.length`.
     Length,
+    /// `prefix + s.slice(start, end)`, with no other use of the slice.
+    Append { prefix: Operand },
 }
 
-/// A possible fused slice use in the loop frame.
+/// A possible fused slice use. An append can also start inside a plain inlined frame.
 pub(super) struct Candidate {
     /// The producer, after the reads of its operands.
     group: Group,
+    code: Gc<vm::code::Code>,
+    base: usize,
     /// [`helpers::STR_SLICE_PY`], [`helpers::STR_SLICE_JS`] or [`helpers::STR_SUBSTRING_JS`].
     kind: i64,
     /// The sliced str.
@@ -139,6 +145,8 @@ fn register(
             slots: rec.slots.clone(),
             pc: insn.pc,
         },
+        code: rec.code(),
+        base: rec.baseslot,
         kind,
         text: text.0,
         bounds,
@@ -155,8 +163,11 @@ fn register(
 
 /// Whether the recording may register a group now.
 fn eligible(rec: &Recorder) -> bool {
-    rec.frames.is_empty()
-        && rec.elided.is_none()
+    rec.frames.is_empty() && unobserved(rec)
+}
+
+fn unobserved(rec: &Recorder) -> bool {
+    rec.elided.is_none()
         && rec.snap_override.is_none()
         && !runtime(rec).heap().alloc_observed()
 }
@@ -248,20 +259,35 @@ fn js_text(value: Value) -> Option<Gc<Str>> {
 
 /// A `slice` leaf call on a string (`this`, arguments `args`), its callee guarded.
 pub(super) fn js_producer(rec: &mut Recorder, insn: &Insn, leaf: JsLeaf, this: IrRef, args: [IrRef; 2]) {
-    if leaf != JsLeaf::StringSlice || !eligible(rec) {
+    if leaf != JsLeaf::StringSlice || !unobserved(rec)
+        || (!rec.frames.is_empty() && (rec.run.is_some()
+            || rec.frames.iter().any(|frame| !frame.plain_return() || frame.generator.is_some())))
+    {
         return;
     }
-    let (Some(text), Some(values)) = (js_text(rec.value(insn.b)), js_arguments(rec, insn)) else {
-        return;
-    };
-    let Some(consumer) = decode(rec.code(), insn.next) else {
-        return;
-    };
-    let Some(found) = use_of(rec, &consumer, insn.a, &[insn.a], insn.pc) else {
-        return;
-    };
+    let Some(values) = js_arguments(rec, insn) else { return };
+    let Some(text) = Gc::<Str>::exact(rec.value(insn.b)) else { return };
+    let Some(consumer) = decode(rec.code(), insn.next) else { return };
+    let found = append_use(rec, &consumer, insn.a).or_else(|| {
+        if !rec.frames.is_empty() || string::unit_width(text) > 2 { return None; }
+        use_of(rec, &consumer, insn.a, &[insn.a], insn.pc)
+    });
+    let Some(found) = found else { return };
     let bounds = [(args[0], values[0]), (args[1], values[1])];
     register(rec, insn, helpers::STR_SLICE_JS, (this, text), bounds, insn.a, (found, consumer.pc, 1), None);
+}
+
+/// Only an immediate `prefix + slice` of a dying temporary: no intervening operation,
+/// operand evaluation, or alias read. A constant on the right is *not* this shape.
+fn append_use(rec: &Recorder, add: &Insn, result: usize) -> Option<Use> {
+    let prefix = match add.op {
+        Op::JS_BINOP if add.x == JS_OP_ADD && add.c == result && add.b != result => Operand::Reg(add.b),
+        Op::JS_BINOP_K if add.x == (JS_OP_ADD | JS_BINOP_K_LEFT) && add.b == result => {
+            Operand::Const(*rec.code().consts().get(add.c)?)
+        }
+        _ => return None,
+    };
+    writes_die(rec, add, Some(add.a), None, &[result]).then_some(Use::Append { prefix })
 }
 
 /// `String.prototype.substring` called as a method on a string: no lowering of its own (a
@@ -307,7 +333,8 @@ fn take(rec: &mut Recorder, insn: &Insn) -> Option<Candidate> {
         return None;
     }
     let plan = rec.slice_use.take()?;
-    (rec.frames.is_empty() && rec.count == plan.count && rec.callgs == plan.callgs).then_some(plan)
+    (rec.code() == plan.code && rec.baseslot == plan.base
+        && rec.count == plan.count && rec.callgs == plan.callgs).then_some(plan)
 }
 
 /// Rolls the group back and records what every fused use needs first: the allocation
@@ -357,6 +384,54 @@ pub(super) fn consume_equality(rec: &mut Recorder, insn: &Insn) -> RecResult<Opt
     rec.pc = insn.pc;
     rec.needsnap = true;
     Ok(Some(known(equal != negated)))
+}
+
+/// Replace the already guarded `String.prototype.slice` call and its consuming `+`.
+/// On a refusal the snapshot contains the original method and arguments, not the
+/// speculative string. No replay of evaluation of the operands or property lookup.
+pub(super) fn consume_append(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+    let Some(plan) = take(rec, insn) else { return Ok(false) };
+    let Use::Append { prefix } = plan.consumer else { return Ok(false) };
+    let value = match prefix {
+        Operand::Reg(slot) => rec.value(slot),
+        Operand::Const(value) => value,
+    };
+    if Gc::<Str>::exact(value).is_none() { return Ok(false); }
+    restart(rec, plan.group);
+    helpers::guard_unobserved_allocs(rec)?;
+    let source = slice_typed(rec, plan.text, IrType::STR)?;
+    let left = match prefix {
+        Operand::Reg(slot) => rec.get(slot)?,
+        Operand::Const(value) => rec.constant(value)?,
+    };
+    let left = slice_typed(rec, left, IrType::STR)?;
+    let start = js_bound(rec, plan.bounds[0], 0)?;
+    let end = js_bound(rec, plan.bounds[1], i64::MAX)?;
+    let joined = helpers::call(rec, helpers::natives::JS_APPEND_SLICE, &[left, source, start, end])?;
+    // A tool becoming active or an allocation failure returns MISSING. Retry the two
+    // original instructions so events/errors have their original bytecode location.
+    let result = rec.emit(IrOp::UNBOX, IrType::STR.guarded(), joined.0, 0)?;
+    rec.pc = insn.pc;
+    rec.needsnap = true;
+    rec.set(insn.a, result);
+    Ok(true)
+}
+
+/// Integer/default operand of a primitive JS string range call. Guard the live
+/// value first: `undefined` means the default, not a conversion to Number.
+pub(super) fn js_bound(rec: &mut Recorder, (part, observed): (IrRef, Value), default: i64) -> RecResult<IrRef> {
+    if observed.is_int() {
+        let int = slice_typed(rec, part, IrType::INT)?;
+        widen(rec, int)
+    } else {
+        debug_assert!(observed.is_undefined());
+        if rec.ir().const_bits(part) != Some(Value::UNDEFINED.to_bits()) {
+            let value = rec.boxed(part)?;
+            let undefined = rec.kval(Value::UNDEFINED)?;
+            rec.guard(IrOp::EQ, value, undefined)?;
+        }
+        rec.ki64(default)
+    }
 }
 
 /// `CALL A, B, 1` of builtin `len` (in `callee_slot`) on a registered Python slice: the

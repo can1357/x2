@@ -132,6 +132,9 @@ pub struct JitLocal {
     /// current driver activation started (`frame::run_nested`): more now means a trace was
     /// entered in this activation and still runs.
     pub floor_running: Cell<u32>,
+    /// One recorder-selected implementation for the next narrow CALL_METHOD.
+    /// The function is rooted by the internal builtin registry.
+    pub recorded_method: Cell<Option<(usize, Value)>>,
 }
 
 impl JitLocal {
@@ -153,6 +156,7 @@ impl JitLocal {
             parked_trace_overflow: RefCell::new(Vec::new()),
             parked_baseline: Cell::new(0),
             floor_running: Cell::new(0),
+            recorded_method: Cell::new(None),
         }
     }
 }

@@ -467,7 +467,7 @@ impl Drop for CellRc {
 // ArrayBuffer payload.
 // ---------------------------------------------------------------------------------------
 
-/// `JsArrayBuffer` flag: `resize` is allowed up to `max_byte_length`.
+/// `JsArrayBuffer` flag: the cell reserves exactly `maxByteLength` bytes for resize/grow.
 const BUFFER_RESIZABLE: u8 = 1;
 /// `JsArrayBuffer` flag: immutable to JS (`transferToImmutable`, `sliceToImmutable`, or a
 /// readonly Python export): views refuse writes, and the buffer cannot detach or resize.
@@ -483,8 +483,6 @@ const BUFFER_SHARED: u8 = 16;
 /// The payload of a JS `ArrayBuffer`.
 pub struct JsArrayBuffer {
     cell: CellRc,
-    /// `maxByteLength`: the owned capacity of a resizable buffer, else the byte length.
-    max_byte_length: Cell<usize>,
     flags: Cell<u8>,
     /// What keeps external storage alive: the private `memoryview` of a Python exporter, or
     /// the owner given to [`array_buffer_from_cell`]; `undefined` for owned storage.
@@ -571,7 +569,7 @@ pub fn builtin_array_buffer<'a>(rt: &Rt, value: &'a Value) -> Option<&'a JsArray
 }
 
 /// Allocates an `ArrayBuffer` of class `class` over `cell`.
-fn new_array_buffer(rt: &mut Rt, class: Gc<Type>, cell: Rc<BackingCell>, max: usize, flags: u8, owner: Value) -> PyResult<Value> {
+fn new_array_buffer(rt: &mut Rt, class: Gc<Type>, cell: Rc<BackingCell>, flags: u8, owner: Value) -> PyResult<Value> {
     // A host may wrap even an originally VM-owned cell. All its aliases (including
     // previously constructed views) must agree that its bytes are no longer private.
     if flags & BUFFER_FOREIGN != 0 && !cell.is_detached() {
@@ -579,7 +577,6 @@ fn new_array_buffer(rt: &mut Rt, class: Gc<Type>, cell: Rc<BackingCell>, max: us
     }
     let buffer = JsArrayBuffer {
         cell: CellRc::new(cell),
-        max_byte_length: Cell::new(max),
         flags: Cell::new(flags),
         owner: Cell::new(owner),
         expandos: Cell::new(Value::UNDEFINED),
@@ -603,11 +600,10 @@ fn owned_buffer(rt: &mut Rt, shared: bool, len: usize, max: Option<usize>) -> Py
 /// As `owned_buffer`, declining without an exception if the byte allocation fails. A trace
 /// can then replay construction at its original call site (including inlined frames).
 fn try_owned_buffer(rt: &mut Rt, shared: bool, len: usize, max: Option<usize>) -> PyResult<Option<(Value, Rc<BackingCell>)>> {
-    let capacity = max.unwrap_or(len);
     let Some(cell) = new_cell(shared, len, max) else { return Ok(None) };
     let class = registered(rt, if shared { &JS_SHARED_ARRAY_BUFFER_TYPE } else { &JS_ARRAY_BUFFER_TYPE })?;
     let flags = (if max.is_some() { BUFFER_RESIZABLE } else { 0 }) | if shared { BUFFER_SHARED } else { 0 };
-    let value = new_array_buffer(rt, class, Rc::clone(&cell), capacity, flags, Value::UNDEFINED)?;
+    let value = new_array_buffer(rt, class, Rc::clone(&cell), flags, Value::UNDEFINED)?;
     Ok(Some((value, cell)))
 }
 
@@ -638,8 +634,7 @@ pub(crate) fn shared_buffer_from_store(rt: &mut Rt, store: Arc<SharedStore>) -> 
     let class = registered(rt, &JS_SHARED_ARRAY_BUFFER_TYPE)?;
     let max = store.max();
     let flags = BUFFER_SHARED | if max.is_some() { BUFFER_RESIZABLE } else { 0 };
-    let capacity = store.capacity();
-    new_array_buffer(rt, class, BackingCell::shared(store), capacity, flags, Value::UNDEFINED)
+    new_array_buffer(rt, class, BackingCell::shared(store), flags, Value::UNDEFINED)
 }
 
 /// The storage of a transferred `ArrayBuffer`, detached from its interpreter: what crosses
@@ -677,12 +672,10 @@ pub(crate) fn move_array_buffer(rt: &mut Rt, value: Value) -> PyResult<MovedBuff
 /// # Errors
 /// Raises when the JS runtime is not installed; propagates allocation failures.
 pub(crate) fn array_buffer_from_moved(rt: &mut Rt, moved: MovedBuffer) -> PyResult<Value> {
-    let capacity = moved.storage.len();
     let cell = BackingCell::owning(Box::into_raw(moved.storage), moved.len);
     let class = registered(rt, &JS_ARRAY_BUFFER_TYPE)?;
     let flags = if moved.resizable { BUFFER_RESIZABLE } else { 0 };
-    let max = if moved.resizable { capacity } else { moved.len };
-    new_array_buffer(rt, class, cell, max, flags, Value::UNDEFINED)
+    new_array_buffer(rt, class, cell, flags, Value::UNDEFINED)
 }
 
 /// An owned `ArrayBuffer` taking `bytes`' allocation (no copy beyond a possible shrink).
@@ -690,7 +683,7 @@ fn array_buffer_from_vec(rt: &mut Rt, bytes: Vec<u8>) -> PyResult<(Value, Rc<Bac
     let len = bytes.len();
     let cell = BackingCell::owning(Box::into_raw(bytes.into_boxed_slice()), len);
     let class = registered(rt, &JS_ARRAY_BUFFER_TYPE)?;
-    let value = new_array_buffer(rt, class, Rc::clone(&cell), len, 0, Value::UNDEFINED)?;
+    let value = new_array_buffer(rt, class, Rc::clone(&cell), 0, Value::UNDEFINED)?;
     Ok((value, cell))
 }
 
@@ -703,8 +696,7 @@ fn array_buffer_from_vec(rt: &mut Rt, bytes: Vec<u8>) -> PyResult<(Value, Rc<Bac
 /// Raises when the JS runtime is not installed; propagates allocation failures.
 pub fn array_buffer_from_cell(rt: &mut Rt, cell: Rc<BackingCell>, owner: Value) -> PyResult<Value> {
     let class = registered(rt, &JS_ARRAY_BUFFER_TYPE)?;
-    let len = cell.byte_len();
-    new_array_buffer(rt, class, cell, len, BUFFER_FOREIGN, owner)
+    new_array_buffer(rt, class, cell, BUFFER_FOREIGN, owner)
 }
 
 /// A `SharedArrayBuffer` over a cell another owner manages (Node-API's
@@ -714,8 +706,7 @@ pub fn array_buffer_from_cell(rt: &mut Rt, cell: Rc<BackingCell>, owner: Value) 
 /// Raises when the JS runtime is not installed; propagates allocation failures.
 pub fn shared_array_buffer_from_cell(rt: &mut Rt, cell: Rc<BackingCell>, owner: Value) -> PyResult<Value> {
     let class = registered(rt, &JS_SHARED_ARRAY_BUFFER_TYPE)?;
-    let len = cell.byte_len();
-    new_array_buffer(rt, class, cell, len, BUFFER_FOREIGN | BUFFER_SHARED, owner)
+    new_array_buffer(rt, class, cell, BUFFER_FOREIGN | BUFFER_SHARED, owner)
 }
 
 /// `ArrayBuffer.fromBuffer(obj)`: an `ArrayBuffer` over any C-contiguous Python buffer
@@ -741,7 +732,7 @@ pub fn array_buffer_from_python(rt: &mut Rt, exporter: Value) -> PyResult<Value>
     let cell = Rc::new(unsafe { BackingCell::external(data, len, None) });
     let class = registered(rt, &JS_ARRAY_BUFFER_TYPE)?;
     let flags = if readonly { BUFFER_READONLY } else { 0 };
-    new_array_buffer(rt, class, cell, len, flags, view)
+    new_array_buffer(rt, class, cell, flags, view)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1217,7 +1208,7 @@ pub(crate) fn clone_array_buffer(rt: &mut Rt, value: Value) -> PyResult<Option<V
     let Some((_, length)) = source.cell.get().live_span() else {
         return Ok(None);
     };
-    let max = source.has(BUFFER_RESIZABLE).then(|| source.max_byte_length.get());
+    let max = source.has(BUFFER_RESIZABLE).then(|| source.cell.get().capacity());
     let readonly = source.is_readonly();
     let (copy, cell) = owned_buffer(rt, source.is_shared(), length, max)?;
     let source = array_buffer(&value).expect("checked ArrayBuffer");
@@ -1241,7 +1232,7 @@ pub(crate) fn with_buffer_bytes<R>(value: &Value, body: impl FnOnce(&[u8], Optio
     let cell = buffer.cell.get();
     cell.sync_shared();
     let (data, length) = cell.live_span()?;
-    let max = buffer.has(BUFFER_RESIZABLE).then(|| buffer.max_byte_length.get());
+    let max = buffer.has(BUFFER_RESIZABLE).then(|| cell.capacity());
     // SAFETY: the span is live, and `body` gets no runtime to run guest code with, so nothing
     // detaches, shrinks or frees the storage meanwhile.
     Some(body(unsafe { core::slice::from_raw_parts(data, length) }, max))

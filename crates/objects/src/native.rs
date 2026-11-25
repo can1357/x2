@@ -9,7 +9,7 @@ use core::ptr::{self, NonNull};
 use abi::{GcHeader, ObjKind, RootRange, Value};
 use gc::{EphemeronOps, Liveness, Tracer};
 
-use crate::{ErrArg, Exc, Gc, HeapObject, InstanceLayout, PyResult, Rt, Type};
+use crate::{Gc, HeapObject, InstanceLayout, PyResult, Rt, Type};
 
 /// A native payload whose Python references and resource destruction obey the collector.
 ///
@@ -48,8 +48,11 @@ pub unsafe trait NativeObject: 'static {
 
 struct Operations {
     type_id: TypeId,
-    trace: unsafe fn(*const u8, &mut Tracer),
-    release: unsafe fn(*mut u8),
+    /// Bytes reserved before trailing fields, the same for every instance of T.
+    content_size: usize,
+    payload_align: usize,
+    trace: unsafe fn(NonNull<GcHeader>, &mut Tracer),
+    release: unsafe fn(NonNull<GcHeader>),
     /// The collector's weak-key operations of a [`NativeObject::WEAK_KEYS`] payload.
     weak_keys: Option<&'static EphemeronOps>,
 }
@@ -64,19 +67,32 @@ impl<T: NativeObject> For<T> {
 
     const OPERATIONS: Operations = Operations {
         type_id: TypeId::of::<T>(),
+        content_size: size_of::<Native>() + size_of::<T>() + alignment_slack(align_of::<T>()),
+        payload_align: align_of::<T>(),
         trace: trace_payload::<T>,
         release: release_payload::<T>,
         weak_keys: if T::WEAK_KEYS { Some(&Self::EPHEMERONS) } else { None },
     };
 }
 
+/// A Native base and its end are aligned to `align_of::<Native>()`. Only a more
+/// strictly aligned payload needs room to adjust its start inside the allocation.
+const fn alignment_slack(align: usize) -> usize {
+    align.saturating_sub(align_of::<Native>())
+}
+
+#[inline]
+fn payload_at(base: *mut Native, align: usize) -> *mut u8 {
+    let start = base.wrapping_add(1).cast::<u8>();
+    if align <= align_of::<Native>() { start } else { start.wrapping_add(start.align_offset(align)) }
+}
+
 /// The payload of the native object `object`.
 ///
 /// # Safety
 /// `object` is a live `Native` whose published operations belong to its payload type.
-unsafe fn payload_of<T>(object: NonNull<GcHeader>) -> *const T {
-    // SAFETY: caller contract; the header is the first field of `Native`.
-    unsafe { object.cast::<Native>().as_ref() }.payload().cast::<T>()
+unsafe fn payload_of<T>(object: NonNull<GcHeader>) -> *mut T {
+    payload_at(object.cast::<Native>().as_ptr(), align_of::<T>()).cast()
 }
 
 unsafe fn trace_live_entries<T: NativeObject>(
@@ -94,14 +110,14 @@ unsafe fn sweep_dead_entries<T: NativeObject>(object: NonNull<GcHeader>, livenes
     unsafe { &*payload_of::<T>(object) }.sweep_dead_entries(liveness);
 }
 
-unsafe fn trace_payload<T: NativeObject>(payload: *const u8, tracer: &mut Tracer) {
+unsafe fn trace_payload<T: NativeObject>(object: NonNull<GcHeader>, tracer: &mut Tracer) {
     // SAFETY: the operation table belongs to the fully initialized inline T.
-    unsafe { &*payload.cast::<T>() }.trace(tracer);
+    unsafe { &*payload_of::<T>(object) }.trace(tracer);
 }
 
-unsafe fn release_payload<T: NativeObject>(payload: *mut u8) {
+unsafe fn release_payload<T: NativeObject>(object: NonNull<GcHeader>) {
     // SAFETY: the collector drops this initialized inline T exactly once.
-    unsafe { ptr::drop_in_place(payload.cast::<T>()) };
+    unsafe { ptr::drop_in_place(payload_of::<T>(object)) };
 }
 
 /// Shared header for every native payload; the first payload word points to static operations.
@@ -109,8 +125,6 @@ unsafe fn release_payload<T: NativeObject>(payload: *mut u8) {
 pub struct Native {
     header: GcHeader,
     operations: Cell<*const Operations>,
-    payload_offset: Cell<usize>,
-    content_size: Cell<usize>,
     external: Cell<usize>,
 }
 
@@ -120,14 +134,6 @@ impl Native {
     pub fn payload_type(&self) -> Option<TypeId> {
         // SAFETY: a non-null operations pointer names the initialized payload's static table.
         unsafe { self.operations.get().as_ref() }.map(|ops| ops.type_id)
-    }
-
-    #[inline]
-    const fn payload(&self) -> *mut u8 {
-        ptr::from_ref(self)
-            .cast_mut()
-            .cast::<u8>()
-            .wrapping_add(self.payload_offset.get())
     }
 }
 
@@ -141,7 +147,7 @@ unsafe impl HeapObject for Native {
         let operations = self.operations.get();
         if !operations.is_null() {
             // SAFETY: a non-null operations table identifies an initialized inline payload.
-            unsafe { ((*operations).trace)(self.payload(), tracer) };
+            unsafe { ((*operations).trace)(NonNull::from(&self.header), tracer) };
             // SAFETY: as above; the table is static.
             if let Some(ops) = unsafe { (*operations).weak_keys } {
                 tracer.ephemerons(NonNull::from(&self.header), ops);
@@ -150,14 +156,15 @@ unsafe impl HeapObject for Native {
     }
 
     fn size(&self) -> usize {
-        self.content_size.get().max(size_of::<Self>())
+        // SAFETY: a non-null operations pointer is the initialized payload's static table.
+        unsafe { self.operations.get().as_ref() }.map_or(size_of::<Self>(), |ops| ops.content_size)
     }
 
     unsafe fn release(&self) -> usize {
         let operations = self.operations.get();
         if !operations.is_null() {
             // SAFETY: the collector calls this once; NativeObject's destructor contract applies.
-            unsafe { ((*operations).release)(self.payload()) };
+            unsafe { ((*operations).release)(NonNull::from(&self.header)) };
         }
         self.external.get()
     }
@@ -244,45 +251,27 @@ pub unsafe fn alloc_direct<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T)
 /// type that only [`alloc`] of `T` instantiates. The borrow cannot outlive the rooted `value`.
 #[inline(always)]
 pub unsafe fn get_unchecked<T: NativeObject>(value: &Value) -> &T {
-    if const { align_of::<T>() <= align_of::<Native>() } {
-        // SAFETY: Native's size is a multiple of its alignment, so alloc_payload
-        // needs no padding before this T. The caller guarantees a live Native
-        // with an initialized T, and keeps its Value rooted for this borrow.
-        return unsafe { &*value.as_ptr::<Native>().add(1).cast::<T>() };
-    }
-    // SAFETY: caller contract; a heap value's address is its header, never null.
-    unsafe { &*payload_of::<T>(NonNull::new_unchecked(value.as_ptr::<GcHeader>())) }
+    // SAFETY: the caller guarantees a live Native holding an initialized T. The
+    // payload follows Native directly unless T needs stricter alignment.
+    unsafe { &*payload_at(value.as_ptr::<Native>(), align_of::<T>()).cast::<T>() }
 }
 
 /// The allocation and publication step of [`alloc`], called only while `value`'s edges are
 /// rooted there.
 #[inline]
 fn alloc_payload<T: NativeObject>(rt: &mut Rt, ty: Gc<Type>, value: T) -> PyResult<Value> {
-    let Some(size) = size_of::<Native>()
-        .checked_add(align_of::<T>() - 1)
-        .and_then(|size| size.checked_add(size_of::<T>()))
-    else {
-        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
-    };
-    // SAFETY: the four `Native` fields are cleared below and the payload written before
-    // anything can allocate; until then only this frame refers to the object.
-    let object = unsafe { rt.alloc_uninit::<Native>(ty, size)? };
-    let base = object.as_ptr().cast::<u8>();
-    // SAFETY: the content holds the whole `Native`; zero is a valid value of its cells.
-    unsafe {
-        base.add(size_of::<GcHeader>())
-            .write_bytes(0, size_of::<Native>() - size_of::<GcHeader>());
-    }
-    let address = base.addr() + size_of::<Native>();
-    let offset = address.next_multiple_of(align_of::<T>()) - base.addr();
-    object.content_size.set(size);
-    object.payload_offset.set(offset);
     let external = value.external_bytes();
-    // SAFETY: allocation includes enough alignment padding and space for T, and its
-    // trailing fields start after the full content size, not inside the payload.
-    unsafe { base.add(offset).cast::<T>().write(value) };
-    object.operations.set(&For::<T>::OPERATIONS);
-    object.external.set(external);
+    // SAFETY: only this frame refers to the object until all its fields are initialized
+    // below. No allocating operation intervenes.
+    let object = unsafe { rt.alloc_uninit::<Native>(ty, For::<T>::OPERATIONS.content_size)? };
+    let base = object.as_ptr();
+    // SAFETY: the allocation includes Native and enough room for an aligned T. Write
+    // through raw pointers until every field is initialized, publishing the table last.
+    unsafe {
+        payload_at(base, align_of::<T>()).cast::<T>().write(value);
+        (&raw mut (*base).external).write(Cell::new(external));
+        (&raw mut (*base).operations).write(Cell::new(&For::<T>::OPERATIONS));
+    }
     rt.barrier(object);
     if external != 0 {
         rt.heap_mut().note_external_alloc(external);
@@ -299,21 +288,20 @@ fn typed<T: NativeObject>(value: &Value) -> Option<Gc<Native>> {
 ///
 /// The borrow is tied to the caller's rooted Value, as with tuple/bytes borrowed views.
 pub fn get<T: NativeObject>(value: &Value) -> Option<&T> {
-    let object = typed::<T>(value)?;
-    // SAFETY: type identity matched and payload_offset accounts for T's alignment; the
-    // returned borrow cannot outlive the caller's rooted Value.
-    Some(unsafe { &*object.payload().cast::<T>() })
+    typed::<T>(value)?;
+    // SAFETY: the storage family and payload type matched above.
+    Some(unsafe { get_unchecked::<T>(value) })
 }
 
 /// The object of `owner` when its initialized payload holds the `len` bytes at `field`, for a
 /// store into that field to name the owner its write barrier needs (`vm::binding::Slot`).
 pub fn holder(owner: &Value, field: *const u8, len: usize) -> Option<NonNull<GcHeader>> {
     let object = Gc::<Native>::downcast(*owner)?;
-    if object.operations.get().is_null() {
-        return None;
-    }
-    let start = object.payload().addr();
-    let end = object.as_ptr().addr().checked_add(object.content_size.get())?;
+    // SAFETY: a non-null table describes the initialized payload.
+    let ops = unsafe { object.operations.get().as_ref() }?;
+    let start = payload_at(object.as_ptr(), ops.payload_align).addr();
+    let size = ops.content_size - size_of::<Native>() - alignment_slack(ops.payload_align);
+    let end = start.checked_add(size)?;
     let address = field.addr();
     (address >= start && address.checked_add(len)? <= end).then(|| NonNull::from(&object.header))
 }
@@ -329,7 +317,7 @@ pub fn sync_external<T: NativeObject>(rt: &mut Rt, owner: &Value) -> bool {
         return false;
     };
     // SAFETY: typed matched T, and NativeObject's size query cannot allocate or run Python.
-    let current = unsafe { &*object.payload().cast::<T>() }.external_bytes();
+    let current = unsafe { get_unchecked::<T>(owner) }.external_bytes();
     let previous = object.external.get();
     if current == previous {
         return true;

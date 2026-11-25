@@ -9,7 +9,7 @@
 //! translate arithmetically. Other lookups scan from the cursor or start, whichever is nearer.
 //! Walking forwards or backwards costs O(1) per step; random access is O(n) in the worst case.
 
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use xutf::{Utf16, Utf32, unit_offset};
 
@@ -39,6 +39,17 @@ impl Utf16Index {
     }
 }
 
+/// Half-open range for ECMAScript `slice` after integer conversion. Absent bounds
+/// are passed as zero and `i64::MAX`; a reversed interval is empty, not swapped.
+fn slice_bounds(size: usize, start: i64, end: i64) -> (usize, usize) {
+    let clamp = |bound: i64| {
+        let magnitude = usize::try_from(bound.unsigned_abs()).unwrap_or(usize::MAX);
+        if bound < 0 { size.saturating_sub(magnitude) } else { magnitude.min(size) }
+    };
+    let lo = clamp(start);
+    (lo, clamp(end).max(lo))
+}
+
 /// Each stored code point contributes one UTF-16 unit, plus one if it is outside the BMP.
 #[inline]
 fn count_astral(units: &[u32]) -> usize {
@@ -46,13 +57,19 @@ fn count_astral(units: &[u32]) -> usize {
 }
 
 /// The astral code points of `units`, counted once into `index`.
-pub(super) fn astral_count(units: &[u32], index: &Utf16Index) -> usize {
+pub(super) fn astral_count(units: &[u32], index: &Utf16Index, back: &AtomicU32) -> usize {
     let known = index.astral.load(Relaxed) as u32;
     if known != 0 {
         return known as usize - 1;
     }
     let first = units.iter().position(|&cp| cp > 0xffff);
     let count = first.map_or(0, |at| 1 + count_astral(&units[at + 1..]));
+    if count <= 1 {
+        let distance = first.map_or(0, |at| units.len() - at);
+        if let Ok(distance) = u32::try_from(distance) {
+            back.store(distance, Relaxed);
+        }
+    }
     if let Ok(stored) = u32::try_from(count + 1) {
         let position = u32::try_from(first.unwrap_or(0)).unwrap_or(u32::MAX);
         index.astral.store(u64::from(position) << 32 | u64::from(stored), Relaxed);
@@ -184,11 +201,26 @@ impl Cursor {
     }
 }
 
+/// ECMAScript `slice` after integer conversion. `i64::MAX` as the end selects
+/// the rest of the string. No need to query the four-byte length a second time
+/// when positioning the cut.
+pub fn slice(rt: &mut crate::Rt, text: Gc<Str>, start: i64, end: i64) -> crate::PyResult<abi::Value> {
+    let size = super::utf16_len(text);
+    let (lo, hi) = slice_bounds(size, start, end);
+    substring_at(rt, text, lo, hi, size)
+}
+
 /// Slice by UTF-16 offsets, including either half of a surrogate pair. A four-byte
 /// partial range decodes only the requested units, never the rest of the subject.
 pub fn substring(rt: &mut crate::Rt, text: Gc<Str>, start: usize, end: usize) -> crate::PyResult<abi::Value> {
     let size = super::utf16_len(text);
     assert!(start <= end && end <= size);
+    substring_at(rt, text, start, end, size)
+}
+
+fn substring_at(
+    rt: &mut crate::Rt, text: Gc<Str>, start: usize, end: usize, size: usize,
+) -> crate::PyResult<abi::Value> {
     if text.width() <= 2 {
         return super::substring(rt, text, start, end);
     }
@@ -199,24 +231,92 @@ pub fn substring(rt: &mut crate::Rt, text: Gc<Str>, start: usize, end: usize) ->
         let hi = Cursor::at(text, end);
         if !hi.low {
             let points = &text.ucs4().expect("four-byte string")[lo.at..hi.at];
-            let maximum = *points.iter().max().expect("nonempty range");
-            // JS-native text already holds each valid pair as a single scalar.
-            // Python interop can supply adjacent lone halves; those must still
-            // be decoded as a pair, as in the split-boundary fallback below.
-            if maximum < 0xd800 || !points.windows(2).any(|p|
-                super::is_high_surrogate(p[0]) && super::is_low_surrogate(p[1]))
-            {
+            if let Some(maximum) = wide_run_max(points) {
                 let result = super::from_known(rt, points, maximum);
                 core::hint::black_box(text);
                 return result;
             }
         }
     }
-    let units = || {
-        let mut cursor = lo;
-        (start..end).map(move |_| cursor.step::<false>().expect("slice in bounds"))
+    from_units(rt, || lo.units(end - start))
+}
+
+/// A proper, point-aligned UCS-4 substring can be copied directly unless its UTF-16
+/// decoding combines adjacent surrogate halves supplied by Python interop.
+fn wide_run_max(points: &[u32]) -> Option<u32> {
+    let maximum = *points.iter().max()?;
+    (maximum < 0xd800 || !points.windows(2).any(|p|
+        super::is_high_surrogate(p[0]) && super::is_low_surrogate(p[1])))
+        .then_some(maximum)
+}
+
+/// `left + text.slice(start, end)` on primitive strings and signed integer bounds.
+/// Copy just the selected run into the final storage; a wide source does not force
+/// the result to be wide. The growing-left case uses the ordinary append buffer.
+pub(super) fn append_substring(
+    rt: &mut crate::Rt, left: Gc<Str>, text: Gc<Str>, start: i64, end: i64,
+) -> crate::PyResult<abi::Value> {
+    let size = super::utf16_len(text);
+    let (start, end) = slice_bounds(size, start, end);
+    if start == end { return super::exact(rt, left); }
+    if super::len(left) == 0 {
+        return if text.width() <= 2 { super::substring(rt, text, start, end) }
+            else { substring(rt, text, start, end) };
+    }
+    let lo = Cursor::at(text, start);
+    let full = start == 0 && end == size;
+    let hi = if end == size { Cursor { text, at: super::len(text), low: false } }
+        else { Cursor::at(text, end) };
+
+    // concat_utf16 decodes both entire operands only if their boundary joins. This
+    // distinction matters for interop strings containing two *stored* surrogate halves.
+    if left.width() != 1 && text.width() != 1
+        && super::is_high_surrogate(left.point(super::len(left) - 1))
+        && (lo.low || super::is_low_surrogate(text.point(lo.at)))
+    {
+        let prefix = Cursor::at(left, 0);
+        let prefix_units = super::utf16_len(left);
+        return from_units(rt, || prefix.units(prefix_units).chain(lo.units(end - start)));
+    }
+    if full { return super::concat(rt, left, text); }
+
+    let left_max = super::maximum_for(left);
+    let (a, b) = (lo.at, hi.at);
+    let maximum = if let Some(bytes) = text.narrow() {
+        if left_max >= 255 || super::is_ascii(text) || bytes[a..b].is_ascii() { 127 } else { 255 }
+    } else if let Some(units) = text.ucs2() {
+        if left_max >= 65535 { 65535 }
+        else { u32::from(*units[a..b].iter().max().expect("nonempty BMP slice")) }
+    } else {
+        let points = &text.ucs4().expect("wide string")[a..b];
+        let direct = if lo.low || hi.low { None } else { wide_run_max(points) };
+        let Some(maximum) = direct else {
+            // A proper four-byte slice decodes split endpoints and adjacent Python
+            // surrogate halves. The left operand stays byte-for-byte unchanged.
+            let points = || decoded(lo.units(end - start));
+            let (count, maximum) = points().fold((0, 0), |(n, m), cp| (n + 1, m.max(cp)));
+            return super::concat_tail(rt, left, count, maximum, |result, at| {
+                for (i, cp) in points().enumerate() { super::write_point(result, at + i, cp); }
+            });
+        };
+        maximum
     };
-    from_units(rt, units)
+    super::concat_tail(rt, left, b - a, maximum, |result, at| {
+        super::copy_range(result, at, text, a, b);
+    })
+}
+
+impl Cursor {
+    fn units(mut self, count: usize) -> impl Iterator<Item = u16> {
+        (0..count).map(move |_| self.step::<false>().expect("slice in bounds"))
+    }
+}
+
+fn decoded(units: impl Iterator<Item = u16>) -> impl Iterator<Item = u32> {
+    char::decode_utf16(units).map(|result| match result {
+        Ok(ch) => u32::from(ch),
+        Err(lone) => u32::from(lone.unpaired_surrogate()),
+    })
 }
 
 /// Decode a repeatable sequence with no intermediate code-point buffer. Lone
@@ -224,10 +324,7 @@ pub fn substring(rt: &mut crate::Rt, text: Gc<Str>, start: usize, end: usize) ->
 pub fn from_units<I: Iterator<Item = u16>>(
     rt: &mut crate::Rt, units: impl Fn() -> I,
 ) -> crate::PyResult<abi::Value> {
-    let points = || char::decode_utf16(units()).map(|result| match result {
-        Ok(ch) => u32::from(ch),
-        Err(lone) => u32::from(lone.unpaired_surrogate()),
-    });
+    let points = || decoded(units());
     let (count, maximum) = points().fold((0, 0), |(n, m), cp| (n + 1, m.max(cp)));
     super::from_sized_code_points(rt, count, maximum, points())
 }
@@ -272,6 +369,9 @@ pub fn affix(text: Gc<Str>, pattern: Gc<Str>, pos: usize, suffix: bool) -> bool 
 pub fn find<const BACK: bool>(
     text: Gc<Str>, pattern: Gc<Str>, pos: usize,
 ) -> Option<usize> {
+    if !BACK && let Some(bytes @ [_, ..]) = pattern.narrow() {
+        return find_latin1::<true>(text, pattern, bytes, pos);
+    }
     if !BACK && text.width() <= 2 {
         let len = super::len(text);
         let start = pos.min(len);
@@ -280,11 +380,69 @@ pub fn find<const BACK: bool>(
         if super::len(pattern) > len - start {
             return None;
         }
-        if let (Some(hay), Some(needle)) = (text.narrow(), pattern.narrow()) {
-            return super::search::find_bytes(&hay[start..], needle).map(|n| start + n);
-        }
     }
     find_units::<BACK>(text, pattern, pos)
+}
+
+/// Whether a UTF-16 match starts at or after `pos`. For a Latin-1 pattern the
+/// raw hit is conclusive: unlike `indexOf`, no hit offset needs translating.
+pub fn contains(text: Gc<Str>, pattern: Gc<Str>, pos: usize) -> bool {
+    if let Some(bytes) = pattern.narrow() {
+        return bytes.is_empty() || find_latin1::<false>(text, pattern, bytes, pos).is_some();
+    }
+    find_units::<false>(text, pattern, pos).is_some()
+}
+
+/// Search a nonempty Latin-1 pattern in the stored units. Such a pattern can
+/// never start inside, or consume part of, a surrogate pair. Only index-returning
+/// callers need a UTF-16 offset; even those need no full-string length query.
+#[inline]
+fn find_latin1<const OFFSET: bool>(
+    text: Gc<Str>, pattern: Gc<Str>, bytes: &[u8], pos: usize,
+) -> Option<usize> {
+    if let Some(hay) = text.narrow() {
+        return super::search::find_bytes(hay.get(pos..)?, bytes).map(|hit| pos + hit);
+    }
+    if let Some(hay) = text.ucs2() {
+        if let [unit] = bytes {
+            return wide_unit(hay.get(pos..)?, u16::from(*unit)).map(|at| pos + at);
+        }
+        return super::search::find_range(text, pattern, pos, hay.len(), super::search::Direction::Forward);
+    }
+    let (points, index) = text.utf16()?;
+    let (at, low) = if pos == 0 { (0, false) } else { locate(points, index, pos)? };
+    let start = at + usize::from(low);
+    let hit = if let [unit] = bytes {
+        start + wide_unit(&points[start..], u32::from(*unit))?
+    } else {
+        super::search::find_range(text, pattern, start, points.len(), super::search::Direction::Forward)?
+    };
+    if !OFFSET { return Some(hit); }
+    let known = index.astral.load(Relaxed);
+    let first = (known >> 32) as usize;
+    // The first astral position can be saturated for a very large string. In
+    // that case it still proves the prefix, but cannot locate the low half.
+    if known as u32 != 0 && (known as u32 == 1 || hit <= first) {
+        return Some(hit);
+    }
+    if known as u32 == 2 && first != u32::MAX as usize {
+        return Some(hit + 1);
+    }
+    Some(pos - usize::from(low) + (hit - at) + count_astral(&points[at..hit]))
+}
+
+/// A one-unit pattern needs neither widening a pattern buffer nor constructing
+/// a substring finder. `contains` checks whole chunks; only the matching chunk
+/// and the short tail need an exact position.
+#[inline]
+fn wide_unit<T: PartialEq>(hay: &[T], unit: T) -> Option<usize> {
+    let (chunks, tail) = hay.as_chunks::<16>();
+    let (base, rest) = if let Some(i) = chunks.iter().position(|chunk| chunk.contains(&unit)) {
+        (i * 16, chunks[i].as_slice())
+    } else {
+        (chunks.len() * 16, tail)
+    };
+    rest.iter().position(|x| *x == unit).map(|i| base + i)
 }
 
 // Keep the transcoding cursor loop out of the inline narrow dispatch.
@@ -303,17 +461,13 @@ fn find_units<const BACK: bool>(text: Gc<Str>, pattern: Gc<Str>, pos: usize) -> 
     }
     if !BACK && pos > last { return None; }
     let mut start = pos.min(last);
-    if pattern.width() == 1 && let Some((points, index)) = text.utf16() {
+    if BACK && pattern.width() == 1 && let Some((points, index)) = text.utf16() {
         // A Latin-1 needle never matches either half of an astral character.
         // Search canonical units and convert the hit back to UTF-16 only once.
         let (at, low) = locate(points, index, start)?;
         let offset = start - usize::from(low);
-        let (lo, hi, direction) = if BACK {
-            (0, at.saturating_add(n).min(points.len()), super::search::Direction::Reverse)
-        } else {
-            (at + usize::from(low), points.len(), super::search::Direction::Forward)
-        };
-        let hit = super::search::find_range(text, pattern, lo, hi, direction)?;
+        let end = at.saturating_add(n).min(points.len());
+        let hit = super::search::find_range(text, pattern, 0, end, super::search::Direction::Reverse)?;
         return Some(if hit >= at {
             offset + (hit - at) + count_astral(&points[at..hit])
         } else {
@@ -339,7 +493,7 @@ fn find_units<const BACK: bool>(text: Gc<Str>, pattern: Gc<Str>, pos: usize) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Utf16Index, astral_count, locate};
+    use super::{AtomicU32, Relaxed, Str, Utf16Index, astral_count, locate};
 
     /// The `UTF-16` unit at `offset` from [`locate`], as `charCodeAt` computes it.
     fn unit(units: &[u32], index: &Utf16Index, offset: usize) -> Option<u16> {
@@ -368,7 +522,7 @@ mod tests {
             );
         }
         assert_eq!(
-            units.len() + astral_count(&units, &index),
+            units.len() + astral_count(&units, &index, &AtomicU32::new(Str::UTF16_COMPLEX)),
             expected.len(),
             "{text:?}"
         );
@@ -415,7 +569,9 @@ mod tests {
             if extra == 0xffff { expected.push(0xffff); } else { expected.extend([0xd800, 0xdc00]); }
             expected.push(0xdfff);
             let index = Utf16Index::new();
-            assert_eq!(units.len() + astral_count(&units, &index), expected.len());
+            let back = AtomicU32::new(Str::UTF16_COMPLEX);
+            assert_eq!(units.len() + astral_count(&units, &index, &back), expected.len());
+            assert_eq!(back.load(Relaxed), if extra == 0xffff { 4 } else { Str::UTF16_COMPLEX });
             for at in (0..=expected.len()).rev().chain(0..=expected.len()) {
                 assert_eq!(unit(&units, &index, at), expected.get(at).copied());
             }
@@ -426,7 +582,9 @@ mod tests {
     fn counted_text_without_astral_code_points_maps_offsets_directly() {
         let units = [0x41, 0xFFFF, 0xD800];
         let index = Utf16Index::new();
-        assert_eq!(astral_count(&units, &index), 0);
+        let back = AtomicU32::new(Str::UTF16_COMPLEX);
+        assert_eq!(astral_count(&units, &index, &back), 0);
+        assert_eq!(back.load(Relaxed), 0);
         assert_eq!(locate(&units, &index, 2), Some((2, false)));
         assert_eq!(locate(&units, &index, 3), None);
     }

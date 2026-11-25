@@ -241,6 +241,10 @@ fn javascript_native_leaves_trace() {
     assert!(listing.split("=== trace ").any(|block| block.contains(" at integerUnits ")
         && block.contains("call:js_utf16_unit") && !block.contains("call:js_leaf")),
         "four-byte integer charCodeAt still takes the coercive call path");
+    assert!(listing.split("=== trace ").any(|block| block.contains(" at scanUnits ")
+        && block.contains("str.utf16_back") && block.contains("u16 XLOAD")
+        && !block.contains("call:js_utf16_unit") && !block.contains("call:js_utf16_len")),
+        "missing layout-polymorphic length and unit load in the range loop");
     for helper in [
         "js_leaf",
         "js_numeric_leaf",

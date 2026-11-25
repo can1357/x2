@@ -12,6 +12,29 @@ use crate::js_runtime::{arg, int_value, type_error};
 use crate::registry::StateKey;
 
 const MODULE: &str = "internal:callback-array";
+static FILTER_ONE: StateKey = StateKey::new("js.array_kernel_filter_one");
+
+/// Prepare on reuse outside the recorder, which must not run guest code just
+/// to discover a builtin's implementation.
+pub(in crate::js_runtime) fn warm_filter_one(rt: &mut Rt) -> PyResult<()> {
+    let state = super::state_rt(rt, &FILTER_ONE);
+    if state.is_unbound() {
+        super::vm_of(rt).set_state(&FILTER_ONE, Value::TRUE);
+        return Ok(());
+    }
+    let module = super::library::intrinsic(super::vm_of(rt), MODULE)?;
+    let key = super::name(rt, "filterOne")?;
+    let body = objects::attribute::getattr(rt, module, key)?;
+    let function = Gc::<crate::function::Function>::exact(body).expect("trusted filter body");
+    crate::function::prepare(super::vm_of(rt), function)?;
+    super::vm_of(rt).set_state(&FILTER_ONE, body);
+    Ok(())
+}
+
+pub(in crate::js_runtime) fn filter_one(rt: &Rt) -> Option<Value> {
+    let body = super::state_rt(rt, &FILTER_ONE);
+    body.is_func().then_some(body)
+}
 static MAP: CallbackKernel = CallbackKernel::new(MODULE, "map");
 static FILTER: CallbackKernel = CallbackKernel::new(MODULE, "filter");
 static FOR_EACH: CallbackKernel = CallbackKernel::new(MODULE, "forEach");

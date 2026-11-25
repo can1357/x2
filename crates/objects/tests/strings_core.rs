@@ -198,6 +198,38 @@ fn substring_reuses_full_ranges_and_copies_once_with_canonical_width() {
 }
 
 #[test]
+fn utf16_append_matches_materialized_ranges_without_the_extra_object() {
+    let mut runtime = support::Runtime::new();
+    let rt = &mut *runtime;
+    let exact = |v| Gc::<Str>::exact(v).expect("exact string");
+    for points in [
+        &[65, 0, 233, 66][..],
+        &[0x100, 65, 0xd800, 0xdc00, 66],
+        &[0x1f600, 65, 233, 0xd800, 0xdc00, 0x1f680],
+    ] {
+        let source = exact(string::from_code_points(rt, points).expect("source"));
+        let size = string::utf16_len(source);
+        for prefix in [&[][..], &[65], &[0xdc00, 0xd800], &[0xd800, 0xdc00, 0xd800]] {
+            let left = exact(string::from_code_points(rt, prefix).expect("prefix"));
+            for start in 0..=size {
+                for end in start..=size {
+                    let slice = exact(string::utf16_substring(rt, source, start, end).expect("slice"));
+                    let expected = exact(string::concat_utf16(rt, left, slice).expect("concat"));
+                    let before = rt.heap().stats().objects_allocated;
+                    let got = exact(string::append_utf16_substring(rt, left, source, start as i64, end as i64)
+                        .expect("append"));
+                    assert!(rt.heap().stats().objects_allocated - before <= 1, "temporary slice allocated");
+                    assert!(string::eq(got, expected), "prefix={prefix:x?} points={points:x?} range={start}..{end}");
+                    assert_eq!(string::unit_width(got), string::unit_width(expected));
+                    assert_eq!(string::is_ascii(got), string::is_ascii(expected));
+                }
+            }
+        }
+    }
+    runtime.verify_heap();
+}
+
+#[test]
 fn getnewargs_and_sizeof_cover_all_string_representations() {
     let mut runtime = support::Runtime::new();
     let rt = &mut *runtime;

@@ -8,6 +8,7 @@
 //! database. Hashes are cached lazily, and only explicit interning enters the runtime's
 //! weak table. Builtin encoding and all native string methods live in the submodules.
 
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use core::{cell::Cell, cmp::Ordering, fmt, mem::MaybeUninit, ptr, slice};
 
 use abi::{GcHeader, ObjKind, Value};
@@ -32,7 +33,10 @@ pub use fold_eq::{CaseMap, case_eq, latin1_case_eq, slice_eq};
 pub use search::count_range;
 pub use split::{join_parts, split_units, split_word_count};
 
-pub use utf16::{affix as utf16_affix, find as utf16_find, from_units as from_utf16_units, substring as utf16_substring};
+pub use utf16::{
+    affix as utf16_affix, contains as utf16_contains, find as utf16_find,
+    from_units as from_utf16_units, slice as utf16_slice, substring as utf16_substring,
+};
 use utf16::Utf16Index;
 
 const ASCII: u32 = 8;
@@ -60,6 +64,9 @@ pub struct Str {
     hash: Cell<i64>,
     length: Cell<usize>,
     state: Cell<u32>,
+    // Uses the former header padding. Zero for a BMP-only string, otherwise the
+    // distance from the end to its only astral point; MAX if not known/simple.
+    utf16_back: AtomicU32,
 }
 
 // SAFETY: repr(C), header first, all-zero fields valid. The representation bit selects
@@ -86,6 +93,19 @@ impl Str {
     /// Byte offset of the state word (`u32`; bits 0-2 the unit width, 1, 2 or 4), for
     /// compiled code.
     pub const STATE_OFFSET: usize = core::mem::offset_of!(Self, state);
+    /// Byte offset of the simple UTF-16 layout word; see [`Self::utf16_back()`].
+    pub const UTF16_BACK_OFFSET: usize = core::mem::offset_of!(Self, utf16_back);
+    /// A cache miss (also used for multiple astrals and unrepresentable distances).
+    pub const UTF16_COMPLEX: u32 = u32::MAX;
+
+    /// If known, the number of points from the unique astral through the end,
+    /// or zero for all-BMP text. A published non-sentinel value never changes.
+    #[inline]
+    pub fn utf16_back(&self) -> Option<u32> {
+        let back = self.utf16_back.load(Relaxed);
+        (back != Self::UTF16_COMPLEX).then_some(back)
+    }
+
     /// Byte offset of the first byte of the canonical payload (zero for an empty string).
     /// Only inline strings hold their *subsequent* code units here as well.
     pub const DATA_OFFSET: usize = size_of::<Self>();
@@ -299,11 +319,13 @@ pub fn code_point_at(text: Gc<Str>, index: usize) -> u32 {
 /// Number of `UTF-16` code units of `text` (`JavaScript`'s `.length`): its length when every
 /// code point is in the BMP (canonical width 1 or 2), else one more per astral code point,
 /// counted once ([`utf16`]).
+#[inline]
 pub fn utf16_len(text: Gc<Str>) -> usize {
-    match text.utf16() {
-        Some((units, index)) => units.len() + utf16::astral_count(units, index),
-        None => len(text),
+    if let Some(back) = text.utf16_back() {
+        return len(text) + usize::from(back != 0);
     }
+    let (units, index) = text.utf16().expect("uncounted four-byte string");
+    units.len() + utf16::astral_count(units, index, &text.utf16_back)
 }
 
 /// The `UTF-16` code unit at `index` of `text` (`JavaScript`'s `charCodeAt`), splitting astral
@@ -521,6 +543,8 @@ fn init_fields(text: Gc<Str>, length: usize, width: usize, ascii: bool) {
         (&raw mut (*fields).hash).write(Cell::new(-1));
         (&raw mut (*fields).length).write(Cell::new(length));
         (&raw mut (*fields).state).write(Cell::new(state));
+        let back = if width == 4 { Str::UTF16_COMPLEX } else { 0 };
+        (&raw mut (*fields).utf16_back).write(AtomicU32::new(back));
     }
 }
 
@@ -563,39 +587,33 @@ pub(crate) fn copy_into(target: Gc<Str>, start: usize, source: Gc<Str>) {
         // its previous frontier, disjoint even from a source with the same backing.
         unsafe { copy_bytes(from, to.cast_mut().add(start * width), len(source) * width) };
     } else {
-        widen_into(target, start, source, len(source));
+        convert_range(target, start, source, 0, len(source));
     }
 }
 
-/// Copy a narrower source into unpublished storage. Choose the widening conversion
-/// once: lengths, widths and backing pointers do not change during the copy.
-fn widen_into(target: Gc<Str>, start: usize, source: Gc<Str>, count: usize) {
-    #[inline]
-    unsafe fn widen<S: Copy, T: From<S>>(src: *const u8, dst: *mut u8, count: usize) {
-        // SAFETY: the caller supplies disjoint, aligned ranges of count units.
-        let input = unsafe { slice::from_raw_parts(src.cast::<S>(), count) };
-        for (i, &unit) in input.iter().enumerate() {
-            // SAFETY: i < count; this fresh target range has count T slots.
-            unsafe { dst.cast::<T>().add(i).write(T::from(unit)) };
-        }
-    }
-    let src = source.payload();
-    let width = target.width();
-    // SAFETY: callers sized the fresh target or reserved disjoint, unpublished
-    // append space. Both payloads are aligned to the size of their units.
+/// Convert a range into unpublished storage. Dispatch once, not once per code point.
+fn convert_range(target: Gc<Str>, at: usize, source: Gc<Str>, start: usize, count: usize) {
+    // SAFETY: callers reserve count disjoint, aligned units at each offset. For a
+    // narrowing copy the target's canonical maximum bounds every selected point.
     unsafe {
-        let dst = target.payload().cast_mut().add(start * width);
-        match (source.width(), width) {
-            (1, 2) => widen::<u8, u16>(src, dst, count),
-            (1, 4) => widen::<u8, u32>(src, dst, count),
-            (2, 4) => widen::<u16, u32>(src, dst, count),
-            // `copy_prefix_into` can select a narrower target when only its
-            // prefix fits (the full source may contain larger code points).
-            _ => {
-                for (offset, cp) in code_points(source).take(count).enumerate() {
-                    write_point(target, start + offset, cp);
+        let width = target.width();
+        let src = source.payload().add(start * source.width());
+        let dst = target.payload().cast_mut().add(at * width);
+        macro_rules! convert {
+            ($from:ty, $to:ty) => {{
+                for (i, &unit) in slice::from_raw_parts(src.cast::<$from>(), count).iter().enumerate() {
+                    dst.cast::<$to>().add(i).write(unit as $to);
                 }
-            }
+            }};
+        }
+        match (source.width(), width) {
+            (1, 2) => convert!(u8, u16),
+            (1, 4) => convert!(u8, u32),
+            (2, 4) => convert!(u16, u32),
+            (2, 1) => convert!(u16, u8),
+            (4, 2) => convert!(u32, u16),
+            (4, 1) => convert!(u32, u8),
+            _ => unreachable!("unequal canonical widths"),
         }
     }
 }
@@ -1300,8 +1318,8 @@ pub unsafe fn from_latin1_fill(
 fn copy_range(target: Gc<Str>, at: usize, source: Gc<Str>, start: usize, end: usize) {
     debug_assert!(start <= end && end <= len(source) && at + (end - start) <= len(target));
     if target.width() == source.width() {
-        // SAFETY: both ranges lie within their payloads; the target is fresh and distinct
-        // from the immutable source.
+        // SAFETY: both ranges lie within their payloads. A shared backing is written
+        // only beyond its old frontier, disjoint even from a source on that backing.
         unsafe {
             copy_bytes(
                 source.payload().add(start * source.width()),
@@ -1310,9 +1328,7 @@ fn copy_range(target: Gc<Str>, at: usize, source: Gc<Str>, start: usize, end: us
             );
         }
     } else {
-        for index in start..end {
-            write_point(target, at + index - start, source.point(index));
-        }
+        convert_range(target, at, source, start, end - start);
     }
 }
 
@@ -1630,20 +1646,7 @@ pub(crate) fn fill_point(target: Gc<Str>, start: usize, cp: u32, count: usize) {
 /// Copies the first `count` code points of `source` to offset `start` of a fresh,
 /// unpublished string wide enough for them.
 pub(crate) fn copy_prefix_into(target: Gc<Str>, start: usize, source: Gc<Str>, count: usize) {
-    debug_assert!(count <= len(source) && start + count <= len(target));
-    if target.width() == source.width() {
-        // SAFETY: a fresh unpublished target and a distinct immutable source; the range is
-        // within both payloads.
-        unsafe {
-            copy_bytes(
-                source.payload(),
-                target.payload().cast_mut().add(start * target.width()),
-                count * source.width(),
-            );
-        }
-    } else {
-        widen_into(target, start, source, count);
-    }
+    copy_range(target, start, source, 0, count);
 }
 
 /// The code unit at `index` of a width-1 (Latin-1) string: `None` for a wider string,
@@ -1943,6 +1946,17 @@ pub fn concat_utf16(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Valu
     concat_utf16_parts(rt, &parts)
 }
 
+/// JavaScript's `left + text.slice(start, end)` after integer conversion of the bounds,
+/// without a temporary substring. Both strings stay rooted across the allocation, even
+/// when an optimized copy only needs their (possibly out-of-line) payloads afterwards.
+pub fn append_utf16_substring(
+    rt: &mut Rt, left: Gc<Str>, text: Gc<Str>, start: i64, end: i64,
+) -> PyResult<Value> {
+    let result = utf16::append_substring(rt, left, text, start, end);
+    core::hint::black_box((left, text));
+    result
+}
+
 /// Concatenate into a new exact string with known canonical width.
 pub fn concat(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
     if len(left) == 0 {
@@ -1951,18 +1965,28 @@ pub fn concat(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
     if len(right) == 0 {
         return exact(rt, left);
     }
+    concat_tail(rt, left, len(right), maximum_for(right), |result, at| copy_into(result, at, right))
+}
+
+/// Concatenate two nonempty pieces. The right piece need not exist as a string: its
+/// writer fills only the new, disjoint tail, even if its source shares `left`'s backing.
+#[inline]
+fn concat_tail(
+    rt: &mut Rt, left: Gc<Str>, count: usize, maximum: u32,
+    fill: impl FnOnce(Gc<Str>, usize),
+) -> PyResult<Value> {
     let length = len(left)
-        .checked_add(len(right))
+        .checked_add(count)
         .filter(|&length| isize::try_from(length).is_ok())
         .ok_or_else(|| rt.raise(Exc::OverflowError, "strings are too large to concat"))?;
-    let maximum = maximum_for(left).max(maximum_for(right));
-    if left.state.get() & CONCAT != 0 && len(left) >= 64 && len(right) <= len(left) {
-        return accumulate::append(rt, left, right, length, maximum);
+    let maximum = maximum_for(left).max(maximum);
+    if left.state.get() & CONCAT != 0 && len(left) >= 64 && count <= len(left) {
+        return accumulate::append(rt, left, length, maximum, fill);
     }
     let result = unfilled_allocation(rt, length, maximum)?;
     result.state.set(result.state.get() | CONCAT);
     copy_into(result, 0, left);
-    copy_into(result, len(left), right);
+    fill(result, len(left));
     Ok(result.value(rt))
 }
 

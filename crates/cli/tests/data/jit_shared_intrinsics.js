@@ -18,6 +18,17 @@ function search(s, needle, pos) {
 }
 check(search("alphabet", "pha", 0) === 120, "dynamic substring");
 check(search("alphabet", "", 50) === 480, "empty needle clamps past the end");
+function positioned(hay, needle, pos) {
+    let sum = 0;
+    for (let i = 0; i < 60; i++) {
+        if (hay.startsWith(needle, pos)) sum++;
+        if (hay.endsWith(needle, pos + needle.length)) sum++;
+    }
+    return sum;
+}
+check(positioned("a😀tail","\\ude00",2) === 0, "literal backslash");
+check(positioned("a😀tail","\ude00",2) === 120 && positioned("a😀tail","t",3) === 120, "positioned UTF-16 affixes");
+check(positioned("abc","",9000) === 120 && positioned("abc","b",-5) === 0, "affix position clamps");
 check(search("x😀tail", "\\ude00t", -10) === -60, "literal backslash not a surrogate");
 check(search("x😀tail", "\ude00t", -10) === 120, "match may start inside a surrogate pair");
 function searchFromStart(s, needle) {
@@ -29,6 +40,51 @@ check(searchFromStart("Ω", "long") === -60, "no candidate even without inspecti
 check(searchFromStart("xyΩ", "Ω") === 120, "long-needle guard exits when a match fits");
 check(searchFromStart("😀x", "\ude00x") === 60, "astral source exits BMP guard");
 check(searchFromStart("", "") === 0, "empty strings have one candidate boundary");
+// The slice escapes and the search result is live; neither is a one-use fold.
+function cut(s, start, end) {
+    let result;
+    for (let i = 0; i < 50; i++) result = s.slice(start, end);
+    return result;
+}
+function containsText(s, needle, pos) {
+    let result;
+    for (let i = 0; i < 50; i++) result = s.includes(needle, pos);
+    return result;
+}
+check(cut('abΩcd', 1, 4) === 'bΩc', 'escaped BMP slice');
+check(cut('😀A😀', -4, -1) === '\ude00A\ud83d', 'cut inside two pairs');
+check(cut('😀', undefined, undefined) === '😀' && cut('abc', 9, -4) === '', 'slice defaults and clamps');
+let cutOrder = '';
+check(cut('abc', {valueOf() { cutOrder += 's'; return -2; }},
+    {valueOf() { cutOrder += 'e'; return 2; }}) === 'b' && cutOrder === 'se'.repeat(50), 'coercion order');
+for (const [s, needle, pos, at] of [
+    ['Ω'.repeat(31) + 'x', 'x', 3, 31],
+    ['Ω'.repeat(32), 'y', 0, -1],
+    ['😀z😀ab', 'ab', 1, 5],
+    ['😀z😀ab', 'z', 1, 2],
+    ['😀z😀ab', 'z', 3, -1],
+    ['x😀z', '\ude00z', 2, 2],
+    ['x😀z', '', 999, 4],
+    ['😀', 'x', 2 ** 40, -1],
+]) {
+    check(containsText(s, needle, pos) === (at >= 0) && search(s, needle, pos) === at * 60, 'UTF-16 membership: ' + at);
+}
+let searchOrder = '';
+const coerciveNeedle = {
+    get [Symbol.match]() { searchOrder += 'm'; return false; },
+    toString() { searchOrder += 's'; return 'b'; },
+};
+check(containsText('abc', coerciveNeedle, {valueOf() { searchOrder += 'p'; return 1; }})
+    && searchOrder === 'msp'.repeat(50), 'IsRegExp, ToString, position order');
+const savedSlice = String.prototype.slice, savedIncludes = String.prototype.includes;
+try {
+    String.prototype.slice = () => 'replaced';
+    String.prototype.includes = () => false;
+    check(cut('abc', 0, 1) === 'replaced' && !containsText('abc', 'a', 0), 'rebound range methods');
+} finally {
+    String.prototype.slice = savedSlice;
+    String.prototype.includes = savedIncludes;
+}
 let invoked = 0;
 check('abcd'.substr({valueOf() { invoked++; return -2; }}) === 'cd' && invoked === 1, 'substr coercion');
 try { 'abc'.startsWith(/a/); throw new Error('accepted RegExp'); } catch (e) { check(e instanceof TypeError, 'RegExp'); }

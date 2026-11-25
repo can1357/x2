@@ -257,16 +257,16 @@ fields! {
     /// First value in a compact dict's trailing array (`FREF` only, under a layout guard).
     71 DictInlineValues "dict.inline_values" 32 Val true,
     /// A typed array's `BackingCell` (`ViewCore.cell`, the first word of the native payload,
-    /// which follows the 48-byte `Native` header). Fixed once the base constructor ran.
-    72 JsTaCell "jsta.cell" 48 Ptr true,
+    /// which follows the 32-byte `Native` header). Fixed once the base constructor ran.
+    72 JsTaCell "jsta.cell" 32 Ptr true,
     /// The view's byte offset into its buffer.
-    73 JsTaByteOffset "jsta.byte_offset" 56 U64 true,
+    73 JsTaByteOffset "jsta.byte_offset" 40 U64 true,
     /// The element count of a fixed-length view.
-    74 JsTaLength "jsta.length" 64 U64 true,
+    74 JsTaLength "jsta.length" 48 U64 true,
     /// `byte_offset + length * width` of a fixed-length view.
-    75 JsTaByteEnd "jsta.byte_end" 72 U64 true,
+    75 JsTaByteEnd "jsta.byte_end" 56 U64 true,
     /// `VIEW_LENGTH_TRACKING`, `VIEW_READONLY` and `VIEW_PENDING`.
-    76 JsTaFlags "jsta.flags" 81 U8 true,
+    76 JsTaFlags "jsta.flags" 65 U8 true,
     /// The first visible byte of a `BackingCell` (a raw pointer operand): moved or dangling
     /// only by a resize, transfer or detach, all of them calls.
     77 BackingData "backing.data" 0 Ptr false,
@@ -287,14 +287,17 @@ fields! {
     /// The native callable's definition; a library's `close()` can replace it.
     84 NativeDef "native.def" 16 Ptr true,
     /// An exact typed array's JS expando storage (`undefined` until created).
-    85 JsTaExpandos "jsta.expandos" 96 Val false,
+    85 JsTaExpandos "jsta.expandos" 80 Val false,
     /// Native function own JS property table, or undefined.
     86 NativeProperties "native.properties" 48 Val false,
+    /// Simple UTF-16 layout: BMP (0), distance to sole astral from end, or unknown (MAX).
+    87 StrUtf16Back "str.utf16_back" 36 U32 true,
 }
 
 const _: () = {
     use objects::bytes::{ByteArray, Bytes};
 
+    assert!(Field::StrUtf16Back.offset() as usize == objects::string::Str::UTF16_BACK_OFFSET);
     assert!(Field::NativeDef.offset() as usize == objects::descr::NativeFunction::DEF_OFFSET);
     assert!(Field::NativeProperties.offset() as usize == objects::descr::NativeFunction::JS_PROPERTIES_OFFSET);
     assert!(Field::DictShape.offset() as usize == objects::dict::Dict::SHAPE_OFFSET);

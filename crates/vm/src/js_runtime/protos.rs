@@ -163,6 +163,28 @@ fn cached_array_species(rt: &Rt, items: Gc<List>) -> bool {
     Gc::<Type>::downcast(ctor).is_some_and(|ty| ty.version.get() == guard.class_version)
 }
 
+/// Check *without* consulting guest properties. On a failed guard the whole
+/// builtin, including species and callback validation, runs as normal.
+pub fn can_trace_single_filter(rt: &Rt, array: Value) -> bool {
+    // SAFETY: this is a JS builtin on the active interpreter thread.
+    let vm = unsafe { VmThread::from_rt_ref(rt) };
+    Gc::<List>::exact(array).is_some_and(|items|
+        list::len(items) == 1 && list::has_own_index(items, 0) && cached_array_species(rt, items))
+        && !rt.heap().alloc_observed() && !vm.tracing_active()
+        && !crate::cpu_profile::active() && !vm.config().step_reenter && !vm.config().cache_stats
+        && matches!(vm.config().record, crate::state::Record::Off)
+        // SAFETY: the registered thread state is live under the GIL.
+        && !unsafe { vm.thread_state().as_ref() }.is_some_and(|s| s.stack_sampler.is_some())
+        && rt.th.pending_poll() & abi::Thread::TRACE_POLL_BITS == 0
+        && rt.th.depth.saturating_add(2) < rt.th.recursion_limit()
+}
+
+pub fn single_filter_body(rt: &Rt, def: &MethodDef, array: Value) -> Option<Value> {
+    if def.name != "filter" || !ARRAY_METHODS.as_ptr_range().contains(&core::ptr::from_ref(def))
+        || !can_trace_single_filter(rt, array) { return None; }
+    callback_arrays::filter_one(rt)
+}
+
 /// Whether `ArraySpeciesCreate(items, n)` is `ArrayCreate(n)`: `items` has no own
 /// `constructor`, and the inherited one is absent or is `Array` with its intrinsic
 /// species getter. No guest getter runs during this proof: otherwise the generic
@@ -1021,6 +1043,11 @@ fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     let callback = iteration_callback(rt, args)?;
     if len == 1 {
+        if args.len() == 2 && args[1].is_func() && vm_of(rt).config().jit
+            && callback_arrays::filter_one(rt).is_none() && can_trace_single_filter(rt, args[0])
+        {
+            callback_arrays::warm_filter_one(rt)?;
+        }
         let Some(value) = indexed_item(rt, items, 0)? else { return list::from_slice(rt, &[]); };
         return abi::rooted(rt, 1, |rt, root| {
             root.set(0, value); // The callback may remove its argument from the receiver.
@@ -1601,9 +1628,15 @@ pub(super) fn string_code_point_at(rt: &mut Rt, _: Value, args: &[Value]) -> PyR
 
 pub(super) fn string_slice(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = this_str(rt, args)?;
+    let (start, end) = (arg(args, 1), arg(args, 2));
+    if (start.is_int() || start.is_undefined()) && (end.is_int() || end.is_undefined()) {
+        return string::utf16_slice(rt, text,
+            if start.is_int() { start.as_int() } else { 0 },
+            if end.is_int() { end.as_int() } else { i64::MAX });
+    }
     let len = string::utf16_len(text);
-    let start = relative(rt, arg(args, 1), len, 0)?;
-    let end = relative(rt, arg(args, 2), len, len)?;
+    let start = relative(rt, start, len, 0)?;
+    let end = relative(rt, end, len, len)?;
     string::utf16_substring(rt, text, start, end.max(start))
 }
 
@@ -1663,15 +1696,19 @@ pub fn has_affix(text: Gc<Str>, needle: Gc<Str>, suffix: bool) -> bool {
 enum Search { Includes, Starts, Ends }
 
 fn search_predicate(rt: &mut Rt, args: &[Value], mode: Search) -> PyResult<Value> {
-    // Exact string primitives neither coerce nor consult @@match. Keep the
-    // position-taking and general object protocols below, in specification order.
-    if arg(args, 2).is_undefined()
+    // String primitives neither coerce nor consult @@match. The kernels clamp
+    // integer positions, including an empty pattern past the end. Other values
+    // keep the general protocols below, in specification order.
+    let position = arg(args, 2);
+    if (position.is_undefined() || position.is_int())
         && let Some(text) = Gc::<Str>::exact(arg(args, 0))
         && let Some(needle) = Gc::<Str>::exact(arg(args, 1))
     {
+        let pos = if position.is_int() { position.as_int().max(0) as usize }
+            else if matches!(mode, Search::Ends) { string::utf16_len(text) } else { 0 };
         return Ok(Value::from_bool(match mode {
-            Search::Starts | Search::Ends => has_affix(text, needle, matches!(mode, Search::Ends)),
-            Search::Includes => string::utf16_find::<false>(text, needle, 0).is_some(),
+            Search::Starts | Search::Ends => string::utf16_affix(text, needle, pos, matches!(mode, Search::Ends)),
+            Search::Includes => string::utf16_contains(text, needle, pos),
         }));
     }
     let text = this_str(rt, args)?;
@@ -1683,7 +1720,7 @@ fn search_predicate(rt: &mut Rt, args: &[Value], mode: Search) -> PyResult<Value
     let len = string::utf16_len(text);
     let pos = clamped(rt, arg(args, 2), len, if matches!(mode, Search::Ends) { len } else { 0 })?;
     let result = match mode {
-        Search::Includes => string::utf16_find::<false>(text, needle, pos).is_some(),
+        Search::Includes => string::utf16_contains(text, needle, pos),
         Search::Starts => string::utf16_affix(text, needle, pos, false),
         Search::Ends => string::utf16_affix(text, needle, pos, true),
     };
@@ -1693,6 +1730,26 @@ fn search_predicate(rt: &mut Rt, args: &[Value], mode: Search) -> PyResult<Value
 pub(super) fn string_includes(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> { search_predicate(rt, args, Search::Includes) }
 fn string_starts_with(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> { search_predicate(rt, args, Search::Starts) }
 fn string_ends_with(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> { search_predicate(rt, args, Search::Ends) }
+
+/// The two ordinary prototype dictionaries a trace may guard for a primitive
+/// `split` separator with no `@@split` method. Decline nonstandard chains or
+/// unversioned dictionaries. Symbols are exact identity keys.
+pub fn string_split_prototypes(rt: &Rt) -> Option<[Gc<Dict>; 2]> {
+    let string = Gc::<Dict>::exact(super::state_rt(rt, &JS_STRING_PROTO_KEY))?;
+    let object = Gc::<Dict>::exact(super::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+    if super::properties::prototype_or_default(rt, string) != object.value(rt) {
+        return None;
+    }
+    let key = super::symbols::matcher(rt, Matcher::Split);
+    for proto in [string, object] {
+        if matches!(proto.keys_version.get(), 0 | dict::KEYS_UNCACHEABLE) { return None; }
+        let mut cursor = 0;
+        while let Some((k, _)) = dict::next_item(proto, &mut cursor) {
+            if k == key { return None; }
+        }
+    }
+    Some([string, object])
+}
 
 pub(super) fn string_split(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if let Some(result) = delegate_to_matcher(rt, args, Matcher::Split, "split", &[arg(args, 2)])? {

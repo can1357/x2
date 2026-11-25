@@ -19,7 +19,8 @@ x2's JS values live on a precise, tracing, non-moving collector, its JS runtime 
    `internal:napi`. The runtime reaches the crate through `vm::js_runtime::NapiHooks`,
    registered by `napi::install()`; `bun:ffi` uses the same table.
 2. **Handles are arena slots.** A `napi_value` points at a slot of a per-thread arena of boxed
-   chunks, each a root range; handle scopes are arena marks, cleared when closed; escapable
+   chunks, each with a root range over its live prefix. Closing a scope restores its
+   parent mark and shortens the ranges without tracing or clearing dead slots; escapable
    scopes reserve their slot in the parent first, as V8 does. Every call into C opens a scope.
 3. **Statuses and exceptions follow Node.** Each function records its status for
    `napi_get_last_error_info`; a JS throw under a call becomes the env's pending exception,

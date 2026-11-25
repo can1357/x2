@@ -137,7 +137,7 @@ pub use class_prototype::{
 };
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors};
 pub(crate) use class_prototype::instance_lookup_misses;
-pub use properties::{is_accessor, own_string_storage, plain_writable, raw_readable, small_string_keys};
+pub use properties::{is_accessor, named_write_exception, own_string_storage, plain_writable, raw_readable, small_string_keys};
 
 /// Whether the receiver keeps ordinary JS properties beside a native payload.
 #[inline]
@@ -181,7 +181,11 @@ pub(crate) use class_prototype::{getter_function, mark_class, ordinary_getter, s
 pub(crate) use ops_helpers::is_primitive;
 
 pub use trace_leaf::{IteratorPick, JsLeaf, plain as js_leaf_primitive};
-pub use regexp::{split_miss as regexp_split_miss, split_miss_plan as regexp_split_miss_plan};
+pub use regexp::{
+    RangePredicate, RegExpTestPlan, split_miss as regexp_split_miss, split_miss_plan as regexp_split_miss_plan,
+    test_plan as regexp_test_plan,
+};
+pub use protos::string_split_prototypes;
 pub use deep_equals::try_deep_equals;
 pub use iterators::{collection_next_def, collection_next_slot, has_native_iterator_prototype};
 pub use private::{trace_read as private_read, trace_slot as private_slot};
@@ -194,6 +198,7 @@ pub use control::{
     for_in_key_available, native_binding, next_for_in_key, plain_for_in_source, switch_lookup,
 };
 pub(crate) use protos::ArraySpeciesGuard;
+pub use protos::{can_trace_single_filter, single_filter_body};
 pub use protos::{
     has_affix as js_has_affix, ARRAY_ITER_INDEX, ARRAY_ITER_KIND, ARRAY_ITER_SOURCE, ARRAY_ITER_VALUES, array_iterator_type, repeat_text,
 };

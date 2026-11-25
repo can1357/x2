@@ -560,6 +560,11 @@ pub fn switch_lookup(value: Value, keys: Gc<Tuple>) -> Value {
     let Some(rank) = switch_rank(value) else { return miss() };
     let keys = tuple::as_slice(&keys);
     let ordinal = keys.binary_search_by(|&key| {
+        // A pair of immediate numbers is exact and has the same rank. Avoid
+        // converting both to a double and checking their ranks at every probe.
+        if key.is_int() && value.is_int() {
+            return key.as_int().cmp(&value.as_int());
+        }
         let order = switch_rank(key).cmp(&Some(rank));
         if order != Ordering::Equal {
             return order;
