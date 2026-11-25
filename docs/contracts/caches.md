@@ -289,6 +289,14 @@ PIC available, including its other ways; poison and failures retire the shortcut
 At a specialized `JS_GET_ELEM` site, `ItemCache.aux == 1` means its only way is
 an exact-array element load (nonnegative immediate index, in bounds and not a
 hole). This is a separate site from a Python subscript or slice-fusion site.
+A read of a computed string key an ordinary exact object lacks can instead train
+`Plan::AbsentElement`, shared by changing keys and receiver layouts: a string projection,
+plain-table certificate or metadata-free cacheable exact-string table proves that an own hit is
+data, and own absence alone never returns `undefined`. A metadata-free nonglobal receiver and a
+guarded terminal `Object.prototype`, probed for the current key, must exclude any inherited
+behavior; the way then answers `undefined`, or the own entry the key has since gained. Stores
+keep the generic writer, whose insertion costs no more than a cached one would; traces retain
+their own dynamic key/prototype guards.
 A specialized `JS_SET_ELEM` site keeps the same marks for its stores: `aux == 1` runs the
 exact-array store (`js_cache::list_store`, which checks the array itself) without scanning the
 PIC, and `aux == 3` stores into the only `Plan::Dict` way's guarded dict at the entry whose key

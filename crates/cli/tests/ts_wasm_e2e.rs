@@ -5136,10 +5136,33 @@ const proxy = new Proxy({x: 1}, {
 });
 if (update(proxy, ["x", "x"], 16) !== 136 || gets !== 16 || sets !== 16 || has !== 16)
     throw Error("proxy traps were skipped or repeated");
+// These sites warm on *absent* keys. Adding an accessor later must make both
+// the negative read and ordinary insertion decline, even on a fresh receiver.
+function create(o, k, v) { o[k] = v; }
+function read(o, k) { return o[k]; }
+for (let i = 0; i < 100; ++i) {
+    const fresh = {};
+    if (read(fresh, "keyedTrap") !== undefined) throw Error("expected absent");
+    create(fresh, "keyedTrap", i);
+    if (fresh.keyedTrap !== i) throw Error("expected own data");
+}
+const fresh = {};
+let intercepted = 0;
+Object.defineProperty(Object.prototype, "keyedTrap", {
+    configurable: true, get() { return 97; }, set(v) { intercepted += v; }
+});
+create(fresh, "keyedTrap", 3);
+if (intercepted !== 3 || Object.hasOwn(fresh, "keyedTrap") || read(fresh, "keyedTrap") !== 97)
+    throw Error("stale prototype guard");
+delete Object.prototype.keyedTrap;
 console.log("keyed objects ok");
 "#);
     let (ir, events) = run_ok(&["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace"], &script);
     assert!(ir.lines().any(|line| line == "keyed objects ok"), "{ir}");
+    for tier in ["--baseline=off", "--baseline=always"] {
+        let (out, _) = run_ok(&["--jit=off", tier], &script);
+        assert_eq!(out.trim(), "keyed objects ok");
+    }
     for function in ["update", "present"] {
         let body = assert_member_trace(&ir, &events, function);
         assert!(body.contains(" DPROBE ") && !["call:dict_get", "call:js_dict_set", "call:dict_lookup"]

@@ -172,6 +172,11 @@ pub(super) enum Plan {
     ArrayIndex,
     // `text[i]` of a string without astral code points: a shared one-character string.
     StringIndex,
+    // A read of a computed string key absent from an ordinary exact object whose chain ends
+    // at the guarded `Object.prototype`, where the key was absent too: `undefined`, or the
+    // own data entry the key has since gained. The way follows the current key; no operand,
+    // receiver or entry position is retained.
+    AbsentElement { root: DictGuard },
     Symbol { version: u32, index: u32 },
 }
 
@@ -500,6 +505,47 @@ fn data_entry(rt: &mut Rt, object: Value, map: Gc<Dict>, key: Value, read: bool)
     Some(Plan::Dict { guard, index, proto_type })
 }
 
+/// A read of a computed string key absent from an ordinary exact object: the way answers
+/// `undefined` as long as the key stays absent from the guarded terminal `Object.prototype`
+/// and nothing else can synthesize it. Stores keep the generic writer: its insertion is
+/// already as cheap as a cached one would be.
+fn absent_element(rt: &mut Rt, object: Value, map: Gc<Dict>, key: Value, read: bool) -> Option<Plan> {
+    if !read || !object.is_dict() || !key.is_str() || !plain_elements(map) || string_slot(rt, map, key).is_some() {
+        return None;
+    }
+    let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+    let root = absent_guard(rt, proto)?;
+    root_misses(rt, map, key, root, false).then_some(Plan::AbsentElement { root })
+}
+
+/// A live certificate for raw *string* data entries. An all-string mutable table also
+/// qualifies without paying to certify each fresh object or depending on its insertion order.
+#[inline(always)]
+fn plain_elements(map: Gc<Dict>) -> bool {
+    map.shape.strings() != 0 || map.shape.plain_table()
+        || (dict::has_only_exact_str_keys(&map) && map.keys_version.get() != dict::KEYS_UNCACHEABLE
+            && dict::metadata(map).is_none())
+}
+
+/// The receiver inherits directly from Object.prototype, and this actual key is absent
+/// there. Only then are a raw own miss and an ordinary insertion equivalent to JS lookup.
+#[inline(always)]
+fn root_misses(rt: &Rt, map: Gc<Dict>, key: Value, root: DictGuard, leaf: bool) -> bool {
+    let Some(proto) = default_root(rt, map, root) else { return false };
+    if leaf { dict::probe_first(rt, proto, key) == Some(None) } else { dict::find_fast(rt, proto, key) == Some(None) }
+}
+
+/// `Object.prototype` when `guard` still matches it and `map`, metadata-free and not the
+/// global object, inherits from it by default.
+#[inline(always)]
+fn default_root(rt: &Rt, map: Gc<Dict>, guard: DictGuard) -> Option<Gc<Dict>> {
+    if dict::metadata(map).is_some() || map.value(rt) == js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY) {
+        return None;
+    }
+    let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+    guard.matches(proto).then_some(proto)
+}
+
 fn js_dict_guard(rt: &mut Rt, map: Gc<Dict>) -> Option<DictGuard> {
     // Only JS treats descriptor metadata as an override of raw dictionary access. Mere
     // attributes (a builtin prototype's non-enumerable methods) override no read, and any
@@ -807,7 +853,10 @@ pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value, read: bool) -> 
         if read && object.is_dict() && key.is_str() && map.shape.strings() == 0 {
             dict::learn_plain_table(rt, map);
         }
-        return data_entry(rt, object, map, key, read);
+        if let Some(plan) = data_entry(rt, object, map, key, read) {
+            return Some(plan);
+        }
+        return absent_element(rt, object, map, key, read);
     }
     if js_runtime::native_expando_receiver(rt, object) {
         let map = js_runtime::native_expando_storage(rt, object);
@@ -1814,6 +1863,14 @@ fn elem_ways(rt: &Rt, site: &ItemCache, object: Value, key: Value, leaf: bool) -
             }
         }
         Plan::Dict { guard, index, proto_type } => dict_elem(guard, index, proto_type, object, key, leaf),
+        Plan::AbsentElement { root } => {
+            let map = Gc::<Dict>::exact(object)?;
+            if !key.is_str() || !plain_elements(map) {
+                return None;
+            }
+            let found = if leaf { dict::probe_first_str(rt, map, key) } else { dict::lookup_fast(rt, map, key) }?;
+            found.or_else(|| root_misses(rt, map, key, root, leaf).then_some(Value::UNDEFINED))
+        }
         _ => None,
     })
 }
