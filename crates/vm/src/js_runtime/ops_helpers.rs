@@ -748,6 +748,38 @@ pub fn js_pow(x: f64, y: f64) -> f64 {
     if y.is_nan() || (x.abs() == 1.0 && y.is_infinite()) {
         return f64::NAN;
     }
+    // Rounded as JavaScriptCore's `operationMathPow` rounds (Bun's results): `±0.5` through
+    // a square root, an integer exponent in `0..=1000` by repeated squaring, the rest by
+    // `pow`. The square roots special-case the zeros and infinities `sqrt` gets wrong.
+    if y == 0.5 {
+        return if x == 0.0 {
+            0.0
+        } else if x.abs() == f64::INFINITY {
+            f64::INFINITY
+        } else {
+            x.sqrt()
+        };
+    }
+    if y == -0.5 {
+        return if x == 0.0 {
+            f64::INFINITY
+        } else if x.abs() == f64::INFINITY {
+            0.0
+        } else {
+            1.0 / x.sqrt()
+        };
+    }
+    if (0.0..=1000.0).contains(&y) && y.trunc() == y {
+        let (mut exponent, mut base, mut power) = (y as u32, x, 1.0);
+        while exponent != 0 {
+            if exponent & 1 != 0 {
+                power *= base;
+            }
+            base *= base;
+            exponent >>= 1;
+        }
+        return power;
+    }
     x.powf(y)
 }
 

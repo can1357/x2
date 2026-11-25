@@ -751,16 +751,8 @@ extern "C" fn js_fmod(a: f64, b: f64) -> f64 {
 
 /// [`JS_POW`].
 extern "C" fn js_pow(a: f64, b: f64) -> f64 {
-    let power = if b.is_nan() {
-        f64::NAN
-    } else if b == 0.0 {
-        1.0
-    } else if a.abs() == 1.0 && b.is_infinite() {
-        f64::NAN
-    } else {
-        a.powf(b)
-    };
-    Value::from_f64(power).as_f64()
+    // The interpreter's `**`, so every tier rounds alike.
+    Value::from_f64(vm::js_runtime::js_pow(a, b)).as_f64()
 }
 
 /// [`JS_TO_STRING`].

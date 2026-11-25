@@ -132,7 +132,7 @@ pub(crate) use open_class::build as build_open_class;
 pub use ops_helpers::{
     canonical_index, has_instance_override, instance_of_function_fast, instance_of_type, set_index,
     js_abstract_eq, js_binop_slow, js_compare_lt, js_get_elem_slow, js_get_prop_slow,
-    js_load_method_slow, js_set_elem_slow, js_strict_eq, js_to_int32,
+    js_load_method_slow, js_pow, js_set_elem_slow, js_strict_eq, js_to_int32,
     js_to_int32_f64, js_to_number, js_to_string, js_to_uint32, js_truthy, js_typeof, typeof_spelling,
     js_unary_slow, uses_python_methods,
 };
