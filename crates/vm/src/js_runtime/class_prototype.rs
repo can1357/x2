@@ -1010,7 +1010,7 @@ fn class_length(rt: &mut Rt, class: Gc<Type>) -> PyResult<Value> {
         return Ok(int_value(0));
     };
     let code = function.code();
-    if let Some((length, _)) = crate::code::js_function_metadata(super::vm_of(rt), code)? {
+    if let Some(length) = crate::code::js_function_length(super::vm_of(rt), code)? {
         return Ok(int_value(i64::from(length)));
     }
     let hidden = usize::from(code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD));

@@ -68,6 +68,10 @@ displaced insertion; until then, the mode byte proves deletion can always leave 
 empty bucket. Marked buckets retain their dummy flag until rebuild. A raw table clone
 copies initialized flags with the indices. Append credits and insertion-order cursors
 are independent of the flags.
+Materializing compact values or widening string entries for the first general key
+does not by itself double the bucket count: an existing bucket count that can
+hold the live entries plus the insertion is sufficient. Full tables retain the
+ordinary amortized growth policy.
 
 A compact literal's first JS symbol property detaches its ordered key/probe table, not
 its string values. The table holds **all** keys in Python insertion order and the

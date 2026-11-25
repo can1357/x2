@@ -104,6 +104,37 @@ fn literal(rt: &mut Rt, template: Gc<FrozenDict>, values: &[Value]) -> Gc<Dict> 
 }
 
 #[test]
+fn materializing_or_widening_with_room_does_not_double_the_bucket_array() {
+    let mut runtime = TestRuntime::new();
+    abi::rooted(&mut *runtime.rt, 6, |rt, roots| {
+        for (slot, name) in ["one", "two", "three", "four"].into_iter().enumerate() {
+            roots.set(slot, intern::intern_static(rt, name).unwrap());
+        }
+        let owner = template(rt, &roots[..4]);
+        roots.set(4, owner.value(rt));
+        for compact in [false, true] {
+            let map = if compact {
+                literal(rt, owner, &[i(0), i(1), i(2), i(3)])
+            } else {
+                let m = Gc::<Dict>::exact(new(rt).unwrap()).unwrap();
+                roots.set(5, m.value(rt));
+                for n in 0..4 { setitem(rt, m, roots[n], i(n as i64)).unwrap(); }
+                m
+            };
+            roots.set(5, map.value(rt));
+            let before = map.slots();
+            setitem(rt, map, i(4), i(44)).unwrap();
+            assert_eq!(map.slots(), before);
+            assert_eq!(lookup(rt, map, roots[3]).unwrap(), Some(i(3)));
+            assert_eq!(lookup(rt, map, i(4)).unwrap(), Some(i(44)));
+            // The next insertion really does exhaust this table.
+            setitem(rt, map, i(5), i(55)).unwrap();
+            assert!(map.slots() > before);
+        }
+    });
+}
+
+#[test]
 fn repeated_plain_layouts_share_string_positions_not_watch_masks_or_values() {
     let mut runtime = TestRuntime::new();
     abi::rooted(&mut *runtime.rt, 5, |rt, roots| {

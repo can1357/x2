@@ -2745,7 +2745,14 @@ fn insert_slot(
     Ok(if dict.usable() == 0 || general != dict.general() {
         // Deleted entries and popitem do not restore append credits. Rebuilding only when
         // those credits run out preserves CPython's observable iterator cursor positions.
-        let slots = growth_slots(rt, dict.used())?;
+        let used = dict.used();
+        let mut slots = growth_slots(rt, used)?;
+        // A compact literal has no *private* append credits, and the first non-string
+        // key must widen string entries. Neither means the bucket array is full.
+        // Preserve its size if it still has room for the new key after compaction.
+        if (dict.inline() || general != dict.general()) && used < entry_capacity(dict.slots()) {
+            slots = slots.min(dict.slots());
+        }
         let kind = if general {
             EntryKind::General
         } else {

@@ -420,7 +420,7 @@ const fn python_binop(op: u32) -> Option<BinOp> {
 /// body (classes, natives, Python callables and functions compiled without source).
 pub fn function_text(rt: &mut Rt, func: Value) -> PyResult<Value> {
     if let Some(function) = Gc::<crate::function::Function>::exact(func)
-        && let Some((_, source)) = crate::code::js_function_metadata(super::vm_of(rt), function.code())?
+        && let Some(source) = crate::code::js_function_source(super::vm_of(rt), function.code())?
         && source.is_str()
     {
         return Ok(source);
@@ -1687,7 +1687,7 @@ fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<V
         let python = !func.code().has_flags(compiler::CodeFlags::JS);
         if python && str_is(t, "length") {
             let code = func.code();
-            if let Some((length, _)) = crate::code::js_function_metadata(super::vm_of(rt), code)? {
+            if let Some(length) = crate::code::js_function_length(super::vm_of(rt), code)? {
                 return Ok(int_value(i64::from(length)));
             }
             let hidden_this = usize::from(

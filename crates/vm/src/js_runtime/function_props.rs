@@ -85,7 +85,7 @@ fn builtin_value(rt: &mut Rt, function: Gc<Function>, which: Builtin) -> PyResul
     match which {
         Builtin::Length => {
             let code = function.code();
-            if let Some((length, _)) = crate::code::js_function_metadata(super::vm_of(rt), code)? {
+            if let Some(length) = crate::code::js_function_length(super::vm_of(rt), code)? {
                 return Ok(int_value(i64::from(length)));
             }
             let hidden = usize::from(code.has_flags(CodeFlags::JS_THIS) || code.has_flags(CodeFlags::METHOD));

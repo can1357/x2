@@ -892,6 +892,17 @@ callback that has never run through it; nothing else may use it to avoid `prepar
 marked string is interned, including `co_name`; `co_qualname` equal to that name and
 `co_filename` for sibling units share their respective string objects.
 
+**JS source text stays in the blob.** A JS function's metadata record ends its pool
+(`length`, source text, optional entry pairs, the record tuple). Preparing a blob unit
+leaves the source text out of `K` (`undefined` there and in the record) and keeps a strong
+reference to the blob in the prepared code instead (`code.replace()` copies share it);
+`code::js_function_source` builds the str from the blob string when
+`Function.prototype.toString` asks, identical to what preparing would have built, and
+`to_unit` (marshal) restores the constant. `code::js_function_length` never builds it.
+`co_consts` shows `undefined` for that entry. The blob is kept anyway while any unit of it
+is deferred; most module blobs are (omp at its prompt: 0.8 of 88 MB of blobs had been
+freed). Units loaded without a blob keep the source as an ordinary constant.
+
 **Lazy execution state** (ADR 0037). Of the code objects a program loads, most never run
 (measured on CPython 3.14.6 importing `site` and eight common modules: 2,049 code objects,
 421 executed). When `prepare` or `replace` builds the block, it writes

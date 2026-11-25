@@ -709,7 +709,9 @@ pub struct Code {
     /// A strong reference to the blob or the compiled tree; `blob_unit` selects the type.
     pending: Cell<*const ()>,
     /// Element pointer into the backing tree while `pending` is tagged `PENDING_UNIT`
-    /// (`*const CodeUnit`) or `LAZY_JS_UNIT` (`*const ts::LazyJsUnit`).
+    /// (`*const CodeUnit`) or `LAZY_JS_UNIT` (`*const ts::LazyJsUnit`). On a prepared blob
+    /// unit, null or a strong `BlobImage` reference holding the JS source text that
+    /// `prepare_blob` left out of `K` ([`Code::kept_source`]).
     pending_data: Cell<*const ()>,
 }
 
@@ -866,6 +868,7 @@ unsafe impl HeapObject for Code {
 
     unsafe fn release(&self) -> usize {
         self.release_pending();
+        self.release_source_blob();
         let poly: usize = self
             .sites_table(&self.attr)
             .iter()
@@ -1059,6 +1062,56 @@ impl Code {
             _owner: owner,
             unit,
         })
+    }
+
+    /// The blob of a prepared blob unit whose JS source text stayed in it.
+    fn source_blob(&self) -> Option<&BlobImage> {
+        if !self.is_prepared() || self.blob_unit.get() >= LAZY_JS_UNIT {
+            return None;
+        }
+        // SAFETY: on a prepared blob unit `pending_data` is null or owns a strong reference.
+        unsafe { self.pending_data.get().cast::<BlobImage>().as_ref() }
+    }
+
+    /// Keeps `blob` for [`Self::kept_source`]; the first record stays.
+    fn keep_source_blob(&self, blob: &Arc<BlobImage>) {
+        if self.is_prepared() && self.blob_unit.get() < LAZY_JS_UNIT && self.pending_data.get().is_null() {
+            self.pending_data.set(Arc::into_raw(Arc::clone(blob)).cast());
+        }
+    }
+
+    fn release_source_blob(&self) {
+        if self.blob_unit.get() < LAZY_JS_UNIT {
+            let blob = self.pending_data.replace(null());
+            if !blob.is_null() {
+                // SAFETY: `keep_source_blob` published exactly one strong reference here.
+                drop(unsafe { Arc::from_raw(blob.cast::<BlobImage>()) });
+            }
+        }
+    }
+
+    /// The `K` index, blob and string ID of the `Function.prototype.toString` text that
+    /// `prepare_blob` left in the blob (`K` holds `undefined` there), if any.
+    pub(crate) fn kept_source(&self) -> Option<(usize, Arc<BlobImage>, u32)> {
+        let blob = self.source_blob()?;
+        let unit = blob.unit(self.blob_unit.get())?;
+        let Some(Ok(ConstView::Tuple(mut items))) = unit.constants().last() else {
+            return None;
+        };
+        let at = items.nth(1)?.index();
+        if !self.consts().get(at)?.is_undefined() {
+            return None;
+        }
+        let Some(Ok(ConstView::Str(id))) = unit.constants().nth(at) else {
+            return None;
+        };
+        let ptr = core::ptr::from_ref(blob);
+        // SAFETY: `pending_data` owns a strong reference to this blob under the GIL.
+        let blob = unsafe {
+            Arc::increment_strong_count(ptr);
+            Arc::from_raw(ptr)
+        };
+        Some((at, blob, id))
     }
 
     fn release_pending(&self) {
@@ -2924,14 +2977,45 @@ fn prepare_blob(
             unsafe { tuple::set_initial_item(&vm.rt, names, index, name) };
         }
         let mut intrinsics = Vec::new();
+        // A JS function's source text (`Function.prototype.toString`) stays in the blob,
+        // which already holds it, instead of becoming a str per prepared function. Its
+        // metadata entries end the pool: length, source, optional entry pairs (bytes), the
+        // record tuple. `K` holds `undefined` for it once the record confirms the entry.
+        let metadata = unit.flags().contains(CodeFlags::JS | CodeFlags::JS_FUNCTION_METADATA);
+        let count = unit.consts_len();
+        let mut source = None;
+        let mut kept = false;
         for (index, constant) in unit.constants().enumerate() {
             let constant =
                 constant.map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
             if let ConstView::Intrinsic(intrinsic) = constant {
                 intrinsics.push((index, intrinsic));
             }
-            let value = constant_value(vm, blob, unit, code.filename(), strings, names, &roots[3..], constant)?;
+            if let Some((at, id)) = source {
+                kept = index + 1 == count
+                    && matches!(&constant, ConstView::Tuple(items)
+                        if items.clone().nth(1).is_some_and(|item| item.index() == at));
+                if !kept && !matches!(constant, ConstView::Bytes(_)) {
+                    roots.set(at + 3, blob_string(&mut vm.rt, blob, strings, id)?);
+                    source = None;
+                }
+            }
+            let value = match constant {
+                ConstView::Str(id) if metadata && source.is_none() && index + 3 >= count => {
+                    source = Some((index, id));
+                    Value::UNDEFINED
+                }
+                constant => {
+                    constant_value(vm, blob, unit, code.filename(), strings, names, &roots[3..], constant)?
+                }
+            };
             roots.set(index + 3, value);
+        }
+        if let Some((at, id)) = source
+            && !kept
+        {
+            let text = blob_string(&mut vm.rt, blob, strings, id)?;
+            roots.set(at + 3, text);
         }
         if code.is_prepared() {
             return Ok(());
@@ -2949,6 +3033,9 @@ fn prepare_blob(
         code.set_intrinsic_constants(intrinsics.into_boxed_slice());
         code.stand_in.set_immediate(Value::UNBOUND);
         code.release_pending();
+        if kept {
+            code.keep_source_blob(blob);
+        }
         Ok(())
     })
     .map_err(|_| vm.rt.raise(Exc::MemoryError, ErrArg::Empty))?
@@ -2977,33 +3064,48 @@ pub fn prepare_tree(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
     })
 }
 
-/// Reads a JS function's formal length and original source from its internal constant record.
-pub(crate) fn js_function_metadata(
-    vm: &mut VmThread,
-    code: Gc<Code>,
-) -> PyResult<Option<(u32, Value)>> {
+/// A JS function's formal `length` from its metadata record, without making its source
+/// text a str; `None` for code without the record.
+pub(crate) fn js_function_length(vm: &mut VmThread, code: Gc<Code>) -> PyResult<Option<u32>> {
+    if let Some(lazy) = code.pin_lazy_js() {
+        return Ok(code.has_flags(CodeFlags::JS | CodeFlags::JS_FUNCTION_METADATA).then(|| lazy.unit().js_length));
+    }
+    let Some([length, _]) = js_function_record(vm, code)? else { return Ok(None) };
+    Ok(u32::try_from(length.as_int()).ok())
+}
+
+/// The source text `Function.prototype.toString` shows for a JS function compiled from
+/// source (`None` if not one), or `None` (the value) for one without source text. A text
+/// that stayed in its blob ([`prepare_blob`]) is made into a str here.
+pub(crate) fn js_function_source(vm: &mut VmThread, code: Gc<Code>) -> PyResult<Option<Value>> {
+    if let Some(lazy) = code.pin_lazy_js() {
+        if !code.has_flags(CodeFlags::JS | CodeFlags::JS_FUNCTION_METADATA) {
+            return Ok(None);
+        }
+        let text = lazy.unit().source_slice();
+        return Ok(Some(if text.is_empty() { Value::NONE } else { string::from_str(&mut vm.rt, text)? }));
+    }
+    let Some([_, source]) = js_function_record(vm, code)? else { return Ok(None) };
+    if source.is_undefined()
+        && let Some((_, blob, id)) = code.kept_source()
+    {
+        let text = blob.string_at(id).expect("verified string index");
+        return cached_str(&mut vm.rt, text).map(Some);
+    }
+    Ok(Some(source))
+}
+
+/// The `(length, source)` entries of a prepared JS function's metadata record.
+fn js_function_record(vm: &mut VmThread, code: Gc<Code>) -> PyResult<Option<[Value; 2]>> {
     if !code.has_flags(CodeFlags::JS | CodeFlags::JS_FUNCTION_METADATA) {
         return Ok(None);
-    }
-    if let Some(lazy) = code.pin_lazy_js() {
-        let unit = lazy.unit();
-        let text = unit.source_slice();
-        let source = if text.is_empty() {
-            Value::NONE
-        } else {
-            string::from_str(&mut vm.rt, text)?
-        };
-        return Ok(Some((unit.js_length, source)));
     }
     prepare(vm, code)?;
     let Some(record) = code.consts().last().copied().and_then(Gc::<Tuple>::exact) else {
         return Ok(None);
     };
     let &[length, source, ..] = tuple::as_slice(&record) else { return Ok(None) };
-    if !length.is_int() {
-        return Ok(None);
-    }
-    Ok(u32::try_from(length.as_int()).ok().map(|length| (length, source)))
+    Ok(length.is_int().then_some([length, source]))
 }
 
 /// The docstring `MAKE_FUNCTION` exposes without preparing a normal function body.
@@ -4078,6 +4180,10 @@ pub fn replace(vm: &mut VmThread, code: Gc<Code>, changes: &CodeReplace) -> PyRe
     };
     let rt = &mut vm.rt;
     build_block(rt, copy, &parts, counters)?;
+    if let Some((_, blob, _)) = code.kept_source() {
+        copy.blob_unit.set(code.blob_unit.get());
+        copy.keep_source_blob(&blob);
+    }
     copy.set_intrinsic_constants(code.intrinsic_constants().into());
     if let Some(order) = code.wire_cellvars() {
         let _ = copy.analyses().wire_cellvars.set(order.into());

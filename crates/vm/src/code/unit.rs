@@ -51,9 +51,13 @@ pub fn to_unit(vm: &VmThread, code: Gc<Code>) -> Option<CodeUnit> {
         names,
         children: Vec::new(),
     };
-    let pool = (0..consts.len())
+    let mut pool = (0..consts.len())
         .map(|index| builder.constant(index))
         .collect::<Option<Vec<_>>>()?;
+    // A JS function's source text that stayed in its blob is `undefined` in `K`.
+    if let Some((at, blob, id)) = code.kept_source() {
+        pool[at] = Constant::Str(blob.string_at(id)?.to_py_string());
+    }
     let Builder {
         names, children, ..
     } = builder;

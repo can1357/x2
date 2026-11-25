@@ -820,6 +820,49 @@ await child();"#, original.to_str().unwrap());
     assert!(ts_cache_hit(&rejected, &cjs).is_none());
 }
 
+/// A cached function's `Function.prototype.toString` text stays in its blob until asked
+/// for; it must come back byte-identical (Latin-1, BMP and astral spellings), before and
+/// after the function first runs, and `length` must not need it.
+#[test]
+fn typescript_file_cache_function_source_text_is_identical() {
+    let scratch = Scratch::new("ts_cache_source_text");
+    let cache = scratch.dir.join("cache");
+    let source = scratch.write("entry.ts", r#"
+function café(x: number, y = 2): string { return "é—" + x + y; }
+const arrow = (s: string) => `😀 ${s}`;
+class Grüße<T> {
+    #mark = "—";
+    constructor(public value: T) {}
+    greet(): string { return "Grüße 😀 " + this.#mark; }
+    static make() { return new Grüße(1); }
+}
+async function* letters() { yield "ß"; }
+function plain() { return 1; }
+const before = [plain.toString(), letters.toString()];
+console.log(café(1), arrow("a"), new Grüße(3).greet(), Grüße.make().value);
+for (const f of [café, arrow, Grüße, Grüße.prototype.greet, Grüße.make, letters, plain]) {
+    console.log(f.length, JSON.stringify(Function.prototype.toString.call(f)));
+}
+console.log(JSON.stringify(before));
+"#);
+    let expected = r#"é—12 😀 a Grüße 😀 — 1
+1 "function café(x, y = 2){\nreturn ((\"é—\" + x) + y);\n}"
+1 "(s) => `😀 ${s}`"
+1 "class Grüße { }"
+0 "greet(){\nreturn (\"Grüße 😀 \" + this.#mark);\n}"
+0 "make(){\nreturn new (Grüße)(1);\n}"
+0 "async function* letters(){\n(yield \"ß\");\n}"
+0 "function plain(){\nreturn 1;\n}"
+["function plain(){\nreturn 1;\n}","async function* letters(){\n(yield \"ß\");\n}"]
+"#;
+    for hit in [false, true] {
+        let run = run_cached_ts(&source, &cache);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(ts_cache_hit(&run, &source).is_some(), hit);
+        assert_eq!(String::from_utf8(run.stdout).unwrap(), expected);
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn node_fs_native_realpath_resolves_links_before_parent_components() {
