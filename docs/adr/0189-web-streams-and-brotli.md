@@ -28,6 +28,11 @@
   the spec's abstract operations work on the records. `Request`, `node:stream/web` and
   `Bun.readableStreamTo*` use the exported operations (`readAllBytes`, `extractBody`,
   `cloneBody`, …) unchanged.
+- **Network response bodies.** Until read, a fetch response stays in the paused HTTP
+  `IncomingMessage`. Exposing `.body` or cloning installs its demand-driven web stream.
+  Otherwise the first whole-body consumer collects the wire chunks and runs the same native
+  content decoders on the joined bytes, without a stream or per-chunk transfer copies.
+  The exchange delivers end and abort to either representation, including a late reader.
 - **Blob storage.** A blob is a list of `(store, offset, length)` parts. Stores are immutable;
   `BytesStore` holds memory, and the `BlobStore` interface (`size`, `readSync`, `read`, and the
   optional BunFile operations `exists`/`stat`/`write`/`writer`/`unlink`) is what a file-backed

@@ -7,7 +7,6 @@
 
 import { codedError } from "internal:errors";
 import * as brotli from "internal:brotli";
-import * as zlibpy from "py:zlib";
 import * as builtins from "py:builtins";
 import {
 	type TransformControllerInternal,
@@ -18,7 +17,7 @@ import {
 import { bufferSourceError } from "internal:webstreams/encoding";
 import { type Dynamic, defineInspect, invalidThis, isAnyArrayBuffer, utf8, viewBytes, webidl } from "internal:webstreams/util";
 
-type Format = "deflate" | "deflate-raw" | "gzip" | "brotli" | "zstd";
+export type Format = "deflate" | "deflate-raw" | "gzip" | "brotli" | "zstd";
 
 /** Turns input bytes into output chunks; `finish` flushes the end of the stream. */
 interface Coder {
@@ -61,7 +60,7 @@ function joinOutputs(a: Uint8Array | null, b: Uint8Array | null): Uint8Array | n
 }
 
 function deflateCoder(format: Format): Coder {
-	const compressor = zlibpy.compressobj(-1, 8, windowBits(format));
+	const compressor = builtins.__import__("zlib").compressobj(-1, 8, windowBits(format));
 	return {
 		push: (input) => fromPython(compressor.compress(input)),
 		finish: () => fromPython(compressor.flush()),
@@ -70,6 +69,7 @@ function deflateCoder(format: Format): Coder {
 
 function inflateCoder(format: Format): Coder {
 	const gzip = format === "gzip";
+	const zlibpy = builtins.__import__("zlib");
 	let decompressor: Dynamic = zlibpy.decompressobj(windowBits(format));
 	let ended = false;
 	const run = (input: Uint8Array): Uint8Array | null => {
@@ -240,6 +240,13 @@ function createCoder(format: Format, decompress: boolean): Coder {
 	if (format === "brotli") return decompress ? brotliDecoder() : brotliEncoder();
 	if (format === "zstd") return decompress ? zstdDecoder() : zstdEncoder();
 	return decompress ? inflateCoder(format) : deflateCoder(format);
+}
+
+/** Decode a complete fetch body with the same native decoder and end checks as the stream. */
+export function decompressBytes(format: Format, bytes: Uint8Array): Uint8Array {
+	const decoder = createCoder(format, true);
+	const output = decoder.push(bytes);
+	return joinOutputs(output, decoder.finish()) ?? new Uint8Array(0);
 }
 
 /** The bytes of a written chunk: buffer sources as they are, strings as UTF-8. */

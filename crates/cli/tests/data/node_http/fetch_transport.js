@@ -29,6 +29,18 @@ async function main() {
 			break;
 		}
 		case '/gzip': res.writeHead(200, { 'Content-Encoding': 'gzip' }); res.end(require('node:zlib').gzipSync('compressed')); break;
+		case '/stacked': {
+			const { gzipSync, deflateSync } = require('node:zlib');
+			res.writeHead(200, { 'Content-Encoding': 'x-gzip, deflate' });
+			res.end(deflateSync(Buffer.concat([gzipSync('first'), gzipSync('second')])));
+			break;
+		}
+		case '/invalid': res.writeHead(200, { 'Content-Encoding': 'gzip' }); res.end('broken'); break;
+		case '/form':
+			res.writeHead(200, { 'Content-Type': 'multipart/form-data; boundary=parts' });
+			res.end('--parts\r\nContent-Disposition: form-data; name="data"; filename="example"\r\n\r\nabc\r\n--parts--\r\n');
+			break;
+		case '/pending': res.write('partial'); break;
 		case '/same': res.writeHead(307, { Location: '/echo' }); res.end(); break;
 		case '/cross': res.writeHead(302, { Location: `http://${otherHost}/landed` }); res.end(); break;
 		case '/headers': waitingHeaders.resolve(); break;
@@ -49,6 +61,18 @@ async function main() {
 		assert.deepEqual(get.headers.getSetCookie(), ['a=1', 'b=2']);
 		assert.equal(await get.text(), 'hello');
 		assert.equal(await (await fetch(base + '/gzip')).text(), 'compressed');
+		assert.equal(await (await fetch(base + '/stacked')).text(), 'firstsecond');
+		await assert.rejects((await fetch(base + '/invalid')).text(), TypeError);
+		const original = await fetch(base + '/gzip');
+		const copy = original.clone();
+		assert.deepEqual(await Promise.all([original.text(), copy.text()]), ['compressed', 'compressed']);
+		const bytes = await (await fetch(base)).bytes();
+		assert.equal(bytes.buffer.byteLength, bytes.byteLength); // never expose the parser slab
+		const file = (await (await fetch(base + '/form')).formData()).get('data');
+		const fileBytes = await file.bytes();
+		assert.equal(fileBytes.buffer.byteLength, 3);
+		fileBytes[0] = 0;
+		assert.equal(await file.text(), 'abc');
 		await assert.rejects(fetch(base, { method: 'GET', body: 'not empty' }));
 		const req = new Request(base + '/same', { method: 'POST', headers: { 'content-type': 'text/example' }, body: 'data' });
 		const post = await fetch(req);
@@ -88,6 +112,18 @@ async function main() {
 		after.abort(reason);
 		await assert.rejects(next, error => error === reason);
 		await droppedStream.promise;
+		for (const delayed of [false, true]) {
+			const ac = new AbortController();
+			const res = await fetch(base + '/pending', { signal: ac.signal });
+			if (delayed) ac.abort(reason);
+			const pending = res.text();
+			assert.equal(res.bodyUsed, true);
+			assert.equal(res.body.locked, true);
+			assert.throws(() => res.clone(), TypeError);
+			if (!delayed) ac.abort(reason);
+			await assert.rejects(pending, error => error === reason);
+			await assert.rejects(res.arrayBuffer(), TypeError);
+		}
 		const canceled = await fetch(base + '/cancel');
 		await canceled.body.cancel();
 		await droppedCancel.promise;

@@ -1,10 +1,11 @@
 // Fetch over the same HTTP parser, socket reactor and verified TLS client as node:http(s).
 import { codedError } from "internal:errors";
-import { extractBody } from "internal:fetch/body";
+import { BodyInternal } from "internal:fetch/body";
 import { requestBodyKind, requestBodyLength, requestBodyReplay, requestForFetch } from "internal:fetch/request";
 import { Response, responseInternal } from "internal:fetch/response";
-import { ReadableStream, type ReadableByteStreamController } from "internal:webstreams/readable";
-import { type Dynamic } from "internal:webstreams/util";
+import { type Format, decompressBytes } from "internal:webstreams/compression";
+import { ReadableStream, type ReadableByteStreamController, readableInternal } from "internal:webstreams/readable";
+import { type Dynamic, concatBytes } from "internal:webstreams/util";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
@@ -39,15 +40,19 @@ function tlsOptions(input: Dynamic): Dynamic {
 	return options;
 }
 
-function decode(stream: ReadableStream, encoding: string | null): ReadableStream {
-	if (encoding === null) return stream;
-	const formats = encoding.toLowerCase().split(",").map(s => s.trim());
-	if (!formats.every(s => s === "gzip" || s === "x-gzip" || s === "deflate" || s === "br" || s === "zstd")) return stream;
-	for (let i = formats.length - 1; i >= 0; i--) {
-		const fmt = formats[i];
-		stream = stream.pipeThrough(new DecompressionStream(fmt === "br" ? "brotli" : fmt === "x-gzip" ? "gzip" : fmt));
+/** Supported content codings in decoding order. One unknown coding disables the entire chain. */
+function decodeFormats(encoding: string | null): Format[] | null {
+	if (encoding === null) return null;
+	const tokens = encoding.toLowerCase().split(",");
+	const formats: Format[] = [];
+	for (let i = tokens.length - 1; i >= 0; i--) {
+		const token = tokens[i].trim();
+		if (token === "br") formats.push("brotli");
+		else if (token === "x-gzip") formats.push("gzip");
+		else if (token === "gzip" || token === "deflate" || token === "zstd") formats.push(token);
+		else return null;
 	}
-	return stream;
+	return formats;
 }
 
 /** One HTTP exchange. Keep the signal connected after headers: abort must error pending body reads as well. */
@@ -56,7 +61,9 @@ function exchange(url: URL, options: Dynamic, body: Dynamic, signal: Dynamic, re
 	const out = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, options);
 	let reader: Dynamic;
 	let wakeDrain: (() => void) | undefined;
-	let controller: ReadableByteStreamController | undefined;
+	type Sink = { close(): void; error(reason: unknown): void };
+	let sink: Sink | undefined;
+	let stopReason: unknown;
 	let received = false;
 	let stopped = false;
 	let responseEnded = false;
@@ -76,7 +83,9 @@ function exchange(url: URL, options: Dynamic, body: Dynamic, signal: Dynamic, re
 		if (stopped) return;
 		stopped = true;
 		cleanup();
-		controller?.error(reason);
+		stopReason = reason;
+		sink?.error(reason);
+		sink = undefined;
 		stopUpload(reason);
 		out.destroy();
 		reject(reason);
@@ -84,16 +93,25 @@ function exchange(url: URL, options: Dynamic, body: Dynamic, signal: Dynamic, re
 	function abort(): void { stop(signal.reason); }
 	function networkError(cause: unknown): void { stop(new TypeError("fetch failed", { cause })); }
 
+	// Headers can precede a consumer by arbitrarily long. Replay any terminal event to it.
+	function attach(target: Sink): boolean {
+		if (stopped) target.error(stopReason);
+		else if (responseEnded) target.close();
+		else {
+			sink = target;
+			return true;
+		}
+		return false;
+	}
+
 	function response(incoming: IncomingMessage): void {
 		received = true;
 		incoming.on("error", networkError);
 		incoming.once("end", () => {
 			responseEnded = true;
 			cleanup();
-			if (!stopped && controller) {
-				controller.close();
-				controller.byobRequest?.respond(0);
-			}
+			sink?.close();
+			sink = undefined;
 		});
 		const status = incoming.statusCode as number;
 		const result = new Response();
@@ -107,22 +125,67 @@ function exchange(url: URL, options: Dynamic, body: Dynamic, signal: Dynamic, re
 		if (options.method === "HEAD" || status === 204 || status === 205 || status === 304) {
 			incoming.resume();
 		} else {
-			// Pause before installing 'data': demand resumes exactly one chunk at a time. The
-			// Node parser backs off its socket when IncomingMessage reaches its high-water mark.
+			// Until a consumer chooses a representation, IncomingMessage's own high-water mark
+			// bounds buffering. Never attach a flowing data listener merely to resolve headers.
 			incoming.pause();
-			let stream = new ReadableStream({
-				type: "bytes",
-				start(c: ReadableByteStreamController) { controller = c; },
-				pull() { incoming.resume(); },
-				cancel(reason: unknown) { stop(reason); },
-			});
-			incoming.on("data", (chunk: Uint8Array) => {
-				incoming.pause();
-				// Byte controllers transfer the buffer; never detach the HTTP parser's shared slab.
-				if (!stopped) controller!.enqueue(new Uint8Array(chunk));
-			});
-			if (decompress) stream = decode(stream, record.headerList.get("content-encoding"));
-			record.body = extractBody(stream);
+			const formats = decompress ? decodeFormats(record.headerList.get("content-encoding")) : null;
+			record.body = new BodyInternal({
+				kind: "network",
+				openStream() {
+					let stream = new ReadableStream({
+						type: "bytes",
+						start(controller: ReadableByteStreamController) {
+							if (!attach({
+								close() { controller.close(); controller.byobRequest?.respond(0); },
+								error(reason) { controller.error(reason); },
+							})) return;
+							incoming.on("data", (chunk: Uint8Array) => {
+								incoming.pause();
+								// A byte controller transfers its input; never detach the parser's slab.
+								if (!stopped) controller.enqueue(new Uint8Array(chunk));
+							});
+						},
+						pull() { incoming.resume(); },
+						cancel(reason: unknown) { stop(reason); },
+					});
+					if (formats) for (const format of formats) stream = stream.pipeThrough(new DecompressionStream(format));
+					return readableInternal(stream)!;
+				},
+				read() {
+					const chunks: Uint8Array[] = [];
+					let size = 0;
+					function collect(chunk: Uint8Array): void {
+						chunks.push(chunk);
+						size += chunk.byteLength;
+					}
+					const done = Promise.withResolvers<{ bytes: Uint8Array; shared: boolean }>();
+					if (attach({
+						close() {
+							incoming.off("data", collect);
+							try {
+								if (formats === null && chunks.length === 1) {
+									// .text() can decode the slab directly. Give Body a plain byte view:
+									// Buffer.slice() would alias the slab in .bytes() or a FormData file.
+									const chunk = chunks[0];
+									done.resolve({ bytes: new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength), shared: true });
+								} else {
+									let bytes = concatBytes(chunks, size, true);
+									if (formats) for (const format of formats) bytes = decompressBytes(format, bytes);
+									done.resolve({ bytes, shared: false });
+								}
+							} catch (error) { done.reject(error); }
+						},
+						error(reason) {
+							incoming.off("data", collect);
+							done.reject(reason);
+						},
+					})) {
+						incoming.on("data", collect);
+						incoming.resume();
+					}
+					return done.promise;
+				},
+			}, null, null, null);
 		}
 		resolve(result);
 	}

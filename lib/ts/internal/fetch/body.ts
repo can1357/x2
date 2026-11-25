@@ -34,11 +34,12 @@ type Source =
 	| { kind: "text"; text: string }
 	| { kind: "bytes"; bytes: Uint8Array }
 	| { kind: "blob"; blob: BlobInternal }
+	| { kind: "network"; openStream(): ReadableStreamInternal; read(): Promise<Consumed> }
 	| { kind: "stream" };
 
 export class BodyInternal {
 	source: Source;
-	/** The `body` stream, once created (always set for stream sources). */
+	/** The `body` stream, once created. A consumed network source need not have one. */
 	stream: ReadableStreamInternal | null;
 	/** Whether a consumer read the source without a stream. */
 	used = false;
@@ -138,7 +139,10 @@ export function bodyStream(body: BodyInternal): ReadableStreamInternal {
 	else if (source.kind === "text") stream = bytesStream(utf8(source.text));
 	else if (source.kind === "bytes") stream = bytesStream(source.bytes);
 	else if (source.kind === "blob") stream = blobStream(source.blob);
-	else throw new Error("stream body without a stream");
+	else if (source.kind === "network") {
+		stream = source.openStream();
+		body.source = { kind: "stream" };
+	} else throw new Error("stream body without a stream");
 	body.stream = stream;
 	return stream;
 }
@@ -182,6 +186,10 @@ function consumeBody(body: BodyInternal | null): Promise<Consumed> {
 	if (source.kind === "text") return Promise.resolve({ text: source.text });
 	if (source.kind === "bytes") return Promise.resolve({ bytes: source.bytes, shared: true });
 	if (source.kind === "blob") return blobBytes(source.blob).then((bytes) => ({ bytes, shared: true }));
+	if (source.kind === "network") {
+		body.source = { kind: "stream" }; // Do not retain the exchange after this one-shot read.
+		return source.read();
+	}
 	return Promise.reject(new Error("stream body without a stream"));
 }
 
@@ -239,8 +247,8 @@ export function bodyTextStream(body: BodyInternal | null): ReadableStreamInterna
 export function cloneBody(body: BodyInternal | null): BodyInternal | null {
 	if (body === null) return null;
 	if (unusable(body)) throw codedError("ERR_BODY_ALREADY_USED", "Body is disturbed or locked", TypeError);
-	if (body.stream === null) return new BodyInternal(body.source, null, body.type, body.headerType);
-	const [first, second] = readableStreamTee(body.stream, false);
+	if (body.stream === null && body.source.kind !== "network") return new BodyInternal(body.source, null, body.type, body.headerType);
+	const [first, second] = readableStreamTee(bodyStream(body), false);
 	body.stream = first;
 	return new BodyInternal({ kind: "stream" }, second, body.type, body.headerType);
 }
