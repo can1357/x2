@@ -58,7 +58,7 @@ pub(super) fn record(
         PyStartsWith | PyEndsWith | PyFind | JsStartsWith | JsEndsWith | JsIndexOf => text::lower,
         IntIsInteger | FloatIsInteger | NumberIsInteger | NumberIsSafeInteger => integer::lower,
         ByteCharacter | StringAt => character::lower,
-        BitLength => bits::lower,
+        BitLength | BitCount => bits::lower,
         Atob | Btoa => base64::lower,
         Substr => substring::lower,
         StringRepeat => repeat,
@@ -79,7 +79,7 @@ pub(super) fn record(
             (def, Input::Slot(slot), Some(actual))
         }
         NativeEntry::Bound { def, bound } => {
-            let first = if matches!(kind, PyStartsWith | PyEndsWith | PyFind | IntIsInteger | FloatIsInteger | BitLength | TypedArrayAt | TypedArrayFill) {
+            let first = if matches!(kind, PyStartsWith | PyEndsWith | PyFind | IntIsInteger | FloatIsInteger | BitLength | BitCount | TypedArrayAt | TypedArrayFill) {
                 Input::Bound(bound)
             } else if let Some(slot) = args.next() {
                 Input::Slot(slot)

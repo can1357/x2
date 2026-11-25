@@ -538,6 +538,7 @@ impl Backend for Arm64<'_> {
             IrOp::BAND | IrOp::BOR | IrOp::BXOR => bitop(cx, r, ins),
             IrOp::BNOT => bnot(cx, r, ins),
             IrOp::CLZ | IrOp::CTZ => count_zeros(cx, r, ins),
+            IrOp::POPCNT => popcount(cx, r, ins),
             IrOp::BSHL | IrOp::BSHR | IrOp::BSAR => raw_shift(cx, r, ins),
             IrOp::PSHL => python_shl(cx, r, ins),
             IrOp::PSAR => python_sar(cx, r, ins),
@@ -1652,6 +1653,17 @@ fn count_zeros(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError
     } else {
         cx.be.emit(enc::data_reg1(enc::DataReg1::Clz, w, gpr(dst), gpr(src)))
     }
+}
+/// `popcnt`: the number of set bits, via the byte-wise `cnt`/`addv` on a scratch vector.
+fn popcount(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, GPRS)?;
+    let src = hint_alloc(cx, ins.ref1(), dst, GPRS)?;
+    let tmp = fpr(cx.scratch(FPRS)?);
+    // Emitted backwards (the emitter fills the buffer in reverse): `fmov_to_gpr` runs last.
+    cx.be.emit(enc::fmov_to_gpr(gpr(dst), tmp))?;
+    cx.be.emit(Ok(enc::addv_8b(tmp, tmp)))?;
+    cx.be.emit(Ok(enc::cnt_8b(tmp, tmp)))?;
+    cx.be.emit(enc::fmov_from_gpr(tmp, gpr(src)))
 }
 
 /// `~a`: an int flips the payload bits only; raw values flip every bit.

@@ -1237,6 +1237,7 @@ impl Machine<'_> {
             IrOp::CLZ => Some(u64::from(a.leading_zeros())),
             IrOp::CTZ if b == 32 => Some(u64::from((a as u32).trailing_zeros())),
             IrOp::CTZ => Some(u64::from(a.trailing_zeros())),
+            IrOp::POPCNT => Some(u64::from(a.count_ones())),
             IrOp::BSHL => Some(normalize(t, a << (b & 63))),
             IrOp::BSHR => Some(normalize(t, a >> (b & 63))),
             IrOp::BSAR => Some(normalize(t, ((a as i64) >> (b & 63)) as u64)),

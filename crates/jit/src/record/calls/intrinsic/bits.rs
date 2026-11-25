@@ -1,4 +1,5 @@
-//! Integer bit length for immediate Python ints. Wide magnitudes remain the builtin's job.
+//! `int.bit_length`/`int.bit_count` for immediate Python ints. Wide magnitudes remain the
+//! builtin's job.
 
 use core::ops::Range;
 
@@ -31,14 +32,26 @@ pub(super) fn lower(
     first: Input,
     args: Range<usize>,
 ) -> RecResult<Option<IrRef>> {
-    if kind != Intrinsic::BitLength || !args.is_empty() || !first.value(rec).is_int() {
+    if !matches!(kind, Intrinsic::BitLength | Intrinsic::BitCount)
+        || !args.is_empty()
+        || !first.value(rec).is_int()
+    {
         return Ok(None);
     }
     let x = first.get(rec)?;
     if rec.ty(x) != IrType::INT {
         return Ok(None);
     }
-    let length = if let Some(source) = isolated_low_bit(rec, x) {
+    // `bit_count` needs the population-count instruction; without it the builtin runs.
+    if kind == Intrinsic::BitCount && !crate::target::popcnt() {
+        return Ok(None);
+    }
+    let length = if kind == Intrinsic::BitCount {
+        // The count of the absolute magnitude: the immediate fits 47 bits, so `i64` is exact.
+        let wide = access::widen(rec, x)?;
+        let magnitude = rec.emit(IrOp::ABS, IrType::I64, wide.0, 0)?;
+        rec.emit(IrOp::POPCNT, IrType::I64, magnitude.0, 64)?
+    } else if let Some(source) = isolated_low_bit(rec, x) {
         // The immediate widened to i64 has at most 46 trailing zeros unless zero. Shifting
         // adds one to that count. For zero, CTZ returns 64 and the mask maps it to zero.
         let wide = access::widen(rec, source)?;

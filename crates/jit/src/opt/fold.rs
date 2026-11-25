@@ -165,7 +165,7 @@ fold_rules! {
     (ADD | SUB | MUL | DIV | MIN | MAX | MULERR, KFLT, KFLT) => kfold;
     (NEG | ABS | FPMATH | CONV | BOX, KFLT, any) => kfold;
     (ADD | SUB | MUL | UMULH | BAND | BOR | BXOR | BSHL | BSHR | BSAR | MIN | MAX, KI64, KI64) => kfold;
-    (NEG | ABS | BNOT | CLZ | CTZ | CONV, KI64, any) => kfold;
+    (NEG | ABS | BNOT | CLZ | CTZ | POPCNT | CONV, KI64, any) => kfold;
     (ADD | SUB | BAND | BOR | BXOR, K32, K32) => kfold;
     (CONV, K32, any) => kfold;
     (ADD | SUB | BSHL | BSHR, KPTR, KI64) => kfold;
@@ -1341,7 +1341,6 @@ fn simplify_mod_k(cx: &mut Fold<'_>) -> Fx {
             cx.set(IrOp::BAND, cx.ins.op1, mask.0)
         }
         ..=-2 => lower_divmod(cx, k),
-        _ => Fx::Next,
     }
 }
 

@@ -13,3 +13,14 @@ pub fn fused_multiply() -> bool {
         isa::x64::CpuFeatures::detect().fma3().is_some()
     }
 }
+
+/// Whether the host's backend assembles `POPCNT`: always on `AArch64` (`cnt`/`addv`), with the
+/// x86-64 `POPCNT` feature otherwise.
+#[must_use]
+pub fn popcnt() -> bool {
+    if cfg!(target_arch = "aarch64") {
+        true
+    } else {
+        isa::x64::CpuFeatures::detect().popcnt().is_some()
+    }
+}

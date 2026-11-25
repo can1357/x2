@@ -719,7 +719,8 @@ pub(super) static INT_METHODS: &[MethodDef] = &[
     ),
     MethodDef::method("bit_length", NativeFn::NoArgs(bit_length))
         .as_intrinsic(crate::Intrinsic::BitLength),
-    MethodDef::method("bit_count", NativeFn::NoArgs(bit_count)),
+    MethodDef::method("bit_count", NativeFn::NoArgs(bit_count))
+        .as_intrinsic(crate::Intrinsic::BitCount),
     MethodDef::method("as_integer_ratio", NativeFn::NoArgs(ratio)),
     MethodDef::method("is_integer", NativeFn::NoArgs(is_integer))
         .as_intrinsic(crate::Intrinsic::IntIsInteger),

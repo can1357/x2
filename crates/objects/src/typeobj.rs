@@ -786,6 +786,8 @@ pub enum Intrinsic {
     NumberIsSafeInteger,
     /// `int.bit_length` of the absolute magnitude, including zero.
     BitLength,
+    /// `int.bit_count` (the population count) of the absolute magnitude, including zero.
+    BitCount,
     /// JavaScript `atob` on an exact binary string.
     Atob,
     /// JavaScript `btoa` on an exact binary string.

@@ -231,6 +231,8 @@ macro_rules! for_each_irop {
             /// A fresh empty closure cell of the builtin class op1. `cell.contents` stores
             /// initialize and update it; a failed allocation retries its original bytecode.
             96 NEWCELL [Alloc, Ref, No, M, SINK, GC],
+            /// Population count of the set bits of an `i64` (op2 is 64).
+            97 POPCNT [Pure, Ref, Lit],
         }
     };
 }

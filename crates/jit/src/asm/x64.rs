@@ -61,7 +61,7 @@ use crate::ir::types::box_bits;
 use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType, RetAbi};
 use crate::record::FRAME_CONT;
 use crate::target::x64 as target;
-use isa::x64::{Bmi1, Bmi2, CpuFeatures, Fma, Lzcnt, Sse41};
+use isa::x64::{Bmi1, Bmi2, CpuFeatures, Fma, Lzcnt, Popcnt, Sse41};
 
 use super::arm64::{
     fusable_i32_source, fusable_rotate, fusable_u32_source, fusable_value, implied_by_next_abc,
@@ -152,6 +152,8 @@ pub struct X64<'a> {
     bmi1: Option<Bmi1>,
     /// LZCNT is gated separately from BMI1.
     lzcnt: Option<Lzcnt>,
+    /// POPCNT for `int.bit_count`.
+    popcnt: Option<Popcnt>,
     /// BMI2 for variable raw shifts.
     bmi2: Option<Bmi2>,
     /// Buffer offset of the next free undo island entry ([`ISLAND_ENTRY`] bytes each).
@@ -216,6 +218,7 @@ impl<'a> X64<'a> {
             fma: features.fma3(),
             bmi1: features.bmi1(),
             lzcnt: features.lzcnt(),
+            popcnt: features.popcnt(),
             bmi2: features.bmi2(),
             island: 0,
             island_end: 0,
@@ -410,6 +413,7 @@ impl Backend for X64<'_> {
             IrOp::BAND | IrOp::BOR | IrOp::BXOR => bitop(cx, r, ins),
             IrOp::BNOT => bnot(cx, r, ins),
             IrOp::CLZ | IrOp::CTZ => count_zeros(cx, r, ins),
+            IrOp::POPCNT => popcount(cx, r, ins),
             IrOp::BSHL | IrOp::BSHR | IrOp::BSAR => raw_shift(cx, r, ins),
             IrOp::PSHL | IrOp::PSAR => python_shift(cx, r, ins),
             IrOp::FLOORDIV | IrOp::MOD => floordiv_mod(cx, r, ins),
@@ -1756,6 +1760,14 @@ fn count_zeros(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError
         cx.be.e.mov_ri32(dst, bits);
         cx.be.e.bsf(w, TMP, src);
     }
+    Ok(())
+}
+/// `popcnt`: the number of set bits, from the `POPCNT` feature.
+fn popcount(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let cap = cx.be.popcnt.ok_or(AsmError::Unsupported(IrOp::POPCNT))?;
+    let dst = gpr(cx.dest(r, GPRS)?);
+    let src = gpr(cx.alloc1(ins.ref1(), GPRS)?);
+    cx.be.e.popcnt_rr(cap, Width::W64, dst, src);
     Ok(())
 }
 

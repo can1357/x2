@@ -772,6 +772,10 @@ impl Checker<'_> {
                 t == IrType::I64 && a == IrType::I64 && matches!(ins.op2, 32 | 64),
                 || format!("{name} needs an i64 and width 32 or 64"),
             ),
+            IrOp::POPCNT => ensure(
+                t == IrType::I64 && a == IrType::I64 && ins.op2 == 64,
+                || format!("{name} needs an i64"),
+            ),
             IrOp::DIV | IrOp::MULERR | IrOp::FSQRT2 => same(t == IrType::FLT),
             IrOp::FDIV2 => {
                 let pair = |arg: IrRef| {
