@@ -40,7 +40,7 @@ use abi::{Ctl, Op, St, Thread, Value};
 use compiler::opflags::{
     JS_BINOP_K_LEFT, JS_BR_CMP_CONST, JS_BR_CMP_CONST_LEFT, JS_BR_CMP_MAX, JS_BR_CMP_SENSE_BIT,
     JS_OP_ADD, JS_OP_AEQ, JS_OP_ANE, JS_OP_BITAND, JS_OP_BITOR, JS_OP_BITXOR, JS_OP_DIV, JS_OP_GE,
-    JS_OP_GT, JS_OP_LE, JS_OP_LT, JS_OP_MOD, JS_OP_MUL, JS_OP_PREPARE_KEY, JS_OP_SEQ, JS_OP_SHL,
+    JS_OP_GT, JS_OP_IN, JS_OP_LE, JS_OP_LT, JS_OP_MOD, JS_OP_MUL, JS_OP_PREPARE_KEY, JS_OP_SEQ, JS_OP_SHL,
     JS_OP_SHR, JS_OP_SNE, JS_OP_SUB, JS_OP_USHR, JS_UNARY_BITNOT, JS_UNARY_BOOL, JS_UNARY_DEC,
     JS_UNARY_INC, JS_UNARY_NEG, JS_UNARY_NOT, JS_UNARY_POS, JS_UNARY_TONUMERIC, JS_UNARY_TOSTRING,
 };
@@ -484,7 +484,7 @@ unsafe fn train_attr(
         // SAFETY: the published frame roots the code and operands.
         unsafe { js_cache::install(&mut vm.rt, owner, form, state, storage, plan) };
         // SAFETY: the live site; a failed or poisoned attempt clears its mirror.
-        unsafe { js_cache::mirror_first_way(&mut *site, form) };
+        unsafe { js_cache::mirror_first_way(&mut *site, form, object) };
         #[cfg(not(target_family = "wasm"))]
         if form == Op::JS_LOAD_METHOD_CACHED {
             // SAFETY: slow! published this load's first word in the owner's execution copy.
@@ -667,6 +667,16 @@ pub unsafe fn JS_BINOP(st: &mut St, o: impl Operands) -> Ctl {
         }
         // SAFETY: handler-body contract. Key preparation has no numeric cache action.
         return unsafe { binop_into(st, o, op, x, y) };
+    }
+    // `key in object` on a plain object: the fast variant finds an own interned key, the
+    // generic one also looks it up there and in `Object.prototype` before the general walk.
+    if op == JS_OP_IN
+        // SAFETY: the running runtime, read only.
+        && let Some(found) = js_cache::has_property(unsafe { Rt::from_thread_ref(st.th) }, x, y, o.fast())
+    {
+        // SAFETY: A is a verified destination.
+        unsafe { st.w(o.a(), Value::from_bool(found)) };
+        return Ctl::Next;
     }
     if js_cache::numeric_operator(op) {
         // SAFETY: verified numeric selector with a binary site from the loader.

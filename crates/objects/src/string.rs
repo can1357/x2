@@ -139,6 +139,7 @@ impl Str {
         }
     }
 
+    #[inline(always)]
     fn point(&self, index: usize) -> u32 {
         debug_assert!(index < self.length.get());
         // SAFETY: the payload is aligned for its width; `index` is initialized and in bounds.

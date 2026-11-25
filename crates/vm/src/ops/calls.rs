@@ -30,7 +30,7 @@ use crate::code::{self, CallCache, Code, call_site, global_site, running_code};
 use crate::frame;
 use crate::function::{self, Function, FunctionField, NO_FAST_ARITY, frame_function};
 use crate::generator::{self, AnyGen, GenKind, GenState};
-use crate::js_runtime::{self, JsNewPlan, CollectionMethod, MethodLeaf};
+use crate::js_runtime::{self, JsNewPlan, CollectionMethod, MathLeaf, MethodLeaf};
 use crate::operand::Operands;
 use crate::quicken;
 use crate::slow::{branch, generic, recursion_error, slow, slow_opt};
@@ -364,6 +364,9 @@ const LEAF_SET_ADD: u32 = LEAF_COLLECTION + CollectionMethod::Add as u32;
 /// The leaf of `list.append`.
 const LEAF_LIST_APPEND: u32 = LEAF_SET_ADD + 1;
 const _: () = assert!(LEAF_LIST_APPEND << LEAF_SHIFT <= LEAF_MASK);
+/// The `perm` byte where a `NO_SELF` site (its `aux` exactly [`AUX_NO_SELF`]) keeps its
+/// [`MathLeaf`] id, 0 for none; `perm[0]` is the native entry's ABI.
+const MATH_LEAF_PERM: usize = 1;
 
 /// The canonical positional call of the exact `JsNew` intrinsic. Samples the real constructor,
 /// not the intrinsic; only its identity and version (and a class's metatype) validate that plan.
@@ -934,12 +937,16 @@ fn plan_call(
             // A builtin function reached through a module or class attribute (`math.sin(x)`):
             // a typed window reads the live definition; it must not cache a boxed body.
             Some(NativeEntry::Bound { def, bound }) if long_lived_receiver(bound) => {
-                Some(
-                    typed_window_plan(Op::CALL_METHOD_NATIVE, AUX_NO_SELF, callee, def, bound)
-                        .unwrap_or_else(|| {
-                            native_method_plan(1, AUX_NO_SELF, callee, def, bound, nargs)
-                        }),
-                )
+                if let Some(plan) = typed_window_plan(Op::CALL_METHOD_NATIVE, AUX_NO_SELF, callee, def, bound) {
+                    return Some(plan);
+                }
+                let mut plan = native_method_plan(1, AUX_NO_SELF, callee, def, bound, nargs);
+                // `Math.floor(x)`: the leaf answers number arguments in place of the call.
+                if let Some(leaf) = MathLeaf::plan(def, nargs) {
+                    plan.perm[MATH_LEAF_PERM] = leaf as u8;
+                    plan.form = Op::CALL_METHOD_LEAF;
+                }
+                Some(plan)
             }
             _ => None,
         },
@@ -2148,9 +2155,29 @@ unsafe fn call_method_leaf(st: &mut St, o: impl Operands) -> Ctl {
     // reads these two words of the record besides `aux`.
     let (callee, receiver, cached, version) =
         unsafe { (st.r(o.b() - 2), st.r(o.b()), (*site).cached, (*site).version) };
-    // Every leaf's receiver is a heap object; the empty receiver slot is none.
-    if callee != cached || !receiver.is_heap() {
+    if callee != cached {
         return Ctl::Exit(crate::slow::BAIL);
+    }
+    // Every leaf's receiver is a heap object, except a `Math` function's: its window has
+    // the empty receiver slot, and the callee's identity and the validity word are its
+    // guards, as for `CALL_METHOD_NATIVE`.
+    if !receiver.is_heap() {
+        if !receiver.is_no_self() || aux != AUX_NO_SELF || version == quicken::POISON {
+            return Ctl::Exit(crate::slow::BAIL);
+        }
+        // SAFETY: the window is verified and the record's spare byte names the leaf; a
+        // missing JS argument is undefined.
+        let value = unsafe {
+            MathLeaf::from_id((*site).perm[MATH_LEAF_PERM])
+                .and_then(|math| math.run(method_arg(st, o, 1), method_arg(st, o, 2)))
+        };
+        let Some(value) = value else {
+            return Ctl::Exit(crate::slow::BAIL);
+        };
+        quicken::plans::taken(Op::CALL_METHOD_NATIVE, "math_leaf");
+        // SAFETY: A is a verified register.
+        unsafe { st.w(o.a(), value) };
+        return Ctl::Next;
     }
     // SAFETY: `st.th` is the running runtime; the guard reads the receiver's type only.
     let rt = unsafe { Rt::from_thread_ref(st.th) };

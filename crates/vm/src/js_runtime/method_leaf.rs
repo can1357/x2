@@ -11,7 +11,8 @@
 //! [`MethodLeaf::run_leaf`] can answer without a call makes the site a `CALL_METHOD_LEAF`,
 //! whose fast variant is that leaf alone; the others run through [`MethodLeaf::run`] in
 //! `CALL_METHOD_NATIVE`, which may scan and move items. `Map` and `Set` have theirs in
-//! [`super::CollectionMethod`].
+//! [`super::CollectionMethod`]. The `Math` functions called with no receiver
+//! (`Math.floor(x)`) have theirs in [`MathLeaf`].
 
 use abi::Value;
 use gc::Heap;
@@ -20,6 +21,7 @@ use objects::string::{self, Str};
 use objects::typeobj::Type;
 use objects::{BuiltinType, Gc, MethodDef, Rt};
 
+use super::globals::{self, extreme_step};
 use super::ops_helpers::{MAX_ARRAY_LENGTH, js_strict_eq, same_value_zero};
 use super::{int_value, protos};
 
@@ -204,6 +206,154 @@ impl MethodLeaf {
             }
         }
     }
+}
+
+/// A `Math` function the interpreter answers inside a `CALL_METHOD_LEAF` whose window has no
+/// receiver (`Math.floor(x)`, `Math.max(a, b)`), when every argument is a number. The
+/// discriminant is the id the call site keeps in its spare `perm[1]` byte; 0 is no leaf.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum MathLeaf {
+    /// `Math.floor(x)`.
+    Floor = 1,
+    /// `Math.ceil(x)`.
+    Ceil,
+    /// `Math.round(x)`.
+    Round,
+    /// `Math.trunc(x)`.
+    Trunc,
+    /// `Math.abs(x)`.
+    Abs,
+    /// `Math.sqrt(x)`.
+    Sqrt,
+    /// `Math.min(x, y)`.
+    Min,
+    /// `Math.max(x, y)`.
+    Max,
+}
+
+impl MathLeaf {
+    /// The leaf of the `Math` function `def` called with `nargs` arguments. Pure.
+    pub(crate) fn plan(def: &'static MethodDef, nargs: usize) -> Option<Self> {
+        if !globals::MATH_FUNCTIONS.as_ptr_range().contains(&core::ptr::from_ref(def)) {
+            return None;
+        }
+        Some(match (def.name, nargs) {
+            ("floor", 1) => Self::Floor,
+            ("ceil", 1) => Self::Ceil,
+            ("round", 1) => Self::Round,
+            ("trunc", 1) => Self::Trunc,
+            ("abs", 1) => Self::Abs,
+            ("sqrt", 1) => Self::Sqrt,
+            ("min", 2) => Self::Min,
+            ("max", 2) => Self::Max,
+            _ => return None,
+        })
+    }
+
+    /// The leaf a call site's id names.
+    pub(crate) const fn from_id(id: u8) -> Option<Self> {
+        Some(match id {
+            1 => Self::Floor,
+            2 => Self::Ceil,
+            3 => Self::Round,
+            4 => Self::Trunc,
+            5 => Self::Abs,
+            6 => Self::Sqrt,
+            7 => Self::Min,
+            8 => Self::Max,
+            _ => return None,
+        })
+    }
+
+    /// The function's result for the arguments `x` and `y` (`y` unused by the one-argument
+    /// functions), as its native body computes it. `None` declines with nothing done: an
+    /// argument is no number, so its conversion could run code or raise.
+    #[inline(always)]
+    pub(crate) fn run(self, x: Value, y: Value) -> Option<Value> {
+        let number = |value: Value| {
+            if value.is_int() {
+                Some(value.as_int() as f64)
+            } else if value.is_float() {
+                Some(value.as_f64())
+            } else {
+                None
+            }
+        };
+        match self {
+            Self::Floor | Self::Ceil | Self::Round | Self::Trunc => {
+                if x.is_int() {
+                    return Some(x);
+                }
+                let x = number(x)?;
+                Some(integral_value(match self {
+                    Self::Floor => integral(x, Toward::Down),
+                    Self::Ceil => integral(x, Toward::Up),
+                    Self::Round => round(x),
+                    _ => integral(x, Toward::Zero),
+                }))
+            }
+            Self::Abs if x.is_int() => Some(int_value(x.as_int().abs())),
+            Self::Abs => Some(Value::from_f64(number(x)?.abs())),
+            Self::Sqrt => Some(Value::from_f64(number(x)?.sqrt())),
+            Self::Min | Self::Max => {
+                let max = self == Self::Max;
+                if x.is_int() && y.is_int() {
+                    let (a, b) = (x.as_int(), y.as_int());
+                    return Some(int_value(if max { a.max(b) } else { a.min(b) }));
+                }
+                let first = extreme_step(if max { f64::NEG_INFINITY } else { f64::INFINITY }, number(x)?, max);
+                Some(Value::from_f64(extreme_step(first, number(y)?, max)))
+            }
+        }
+    }
+}
+
+/// Where [`integral`] rounds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Toward {
+    Down,
+    Up,
+    Zero,
+}
+
+/// `x.floor()`, `x.ceil()` or `x.trunc()` without a call: x86-64's baseline has no rounding
+/// instruction, and a libm call would give the leaf handler a frame. A magnitude of 2^52
+/// or more, an infinity and NaN are integral already; a zero result keeps `x`'s sign.
+#[inline(always)]
+fn integral(x: f64, toward: Toward) -> f64 {
+    if !(x.abs() < 4_503_599_627_370_496.0) {
+        return x;
+    }
+    let truncated = x as i64 as f64;
+    let rounded = match toward {
+        Toward::Down if truncated > x => truncated - 1.0,
+        Toward::Up if truncated < x => truncated + 1.0,
+        _ => truncated,
+    };
+    if rounded == 0.0 { 0.0_f64.copysign(x) } else { rounded }
+}
+
+/// [`globals::js_round`] without a call ([`integral`]).
+#[inline(always)]
+fn round(x: f64) -> f64 {
+    if !(x.abs() < 4_503_599_627_370_496.0) || integral(x, Toward::Zero) == x {
+        return x;
+    }
+    let rounded = integral(x + 0.5, Toward::Down);
+    if rounded == 0.0 && x < 0.0 { -0.0 } else { rounded }
+}
+
+/// [`super::number_value`] of an integral double, an infinity or NaN, without its fraction
+/// test.
+#[inline(always)]
+fn integral_value(f: f64) -> Value {
+    if f.abs() < 70_368_744_177_664.0 && !(f == 0.0 && f.is_sign_negative())
+        && let Some(value) = Value::int(f as i64)
+    {
+        return value;
+    }
+    Value::from_f64(f)
 }
 
 /// An array length or index as a JS number.

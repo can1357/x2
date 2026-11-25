@@ -157,6 +157,8 @@ pub(super) enum Plan {
     ArrayLength,
     StringLength,
     ArrayIndex,
+    // `text[i]` of a string without astral code points: a shared one-character string.
+    StringIndex,
     Symbol { version: u32, index: u32 },
 }
 
@@ -716,6 +718,9 @@ pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value, read: bool) -> 
     {
         return Some(Plan::ArrayIndex);
     }
+    if read && string_char(rt, object, key).is_some() {
+        return Some(Plan::StringIndex);
+    }
     if let Some(map) = Gc::<Dict>::downcast(object) {
         if read && object.is_dict() && key.is_str() && map.shape.strings() == 0 {
             dict::learn_plain_table(rt, map);
@@ -917,6 +922,14 @@ fn method_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<(Valu
         }
         _ => prop_value(rt, plan, object, leaf)?,
     };
+    staged_method(rt, callable, object)
+}
+
+/// The callable a method load found on `object` and the receiver its call takes: `object`
+/// when the callable binds `this`, else `NO_SELF`. `None` for an exotic callable, whose
+/// call the generic path stages.
+#[inline(always)]
+fn staged_method(rt: &Rt, callable: Value, object: Value) -> Option<(Value, Value)> {
     if js_runtime::proxy::is_proxy(rt, callable) {
         return None;
     }
@@ -940,14 +953,20 @@ fn active_attr_cache(site: &AttrCache) -> Option<&JsCache> {
 /// the two guards is nonzero:
 /// - `type_version`: an inline instance value at `index` (loads and stores), or for a
 ///   method load the method `cached`, whose shadow field is `index` (`u32::MAX`: none);
-/// - `aux_version`: an exact dict's slot at `index` (a string layout or `PLAIN_TABLE`).
+/// - `aux_version`: an exact dict's slot at `index` (a string layout or `PLAIN_TABLE`), for
+///   a method load too when `type_addr` is zero. A method load whose `type_addr` is
+///   nonzero holds there the address of the method's value slot in a dict guarded by its
+///   keys version, `aux_version` ([`Holder`]): `index` is the holder's kind and `cached`
+///   the holder when it is a builtin prototype (traced, as `type_version` is zero).
 ///
+/// `object` is the receiver the site just trained on: an own holder is found through it.
 /// `cached` is untraced while `type_version` is nonzero (`Code::trace`): it is read only
 /// after that version matched a live receiver, whose type keeps the method alive. The two
 /// are therefore written and cleared together, and a cleared site holds `NONE`.
-pub(super) fn mirror_first_way(site: &mut AttrCache, form: Op) {
+pub(super) fn mirror_first_way(site: &mut AttrCache, form: Op, object: Value) {
     let plan = active_attr_cache(site).and_then(|cache| cache.plans().first()).copied();
     let (mut version, mut guard, mut slot, mut cached) = (0, 0, 0, Value::NONE);
+    let mut holder = None;
     match (form, plan) {
         (Op::JS_GET_PROP_CACHED | Op::JS_SET_PROP_CACHED, Some(Plan::Inline { version: v, index, .. })) => {
             (version, slot) = (v, index);
@@ -955,11 +974,30 @@ pub(super) fn mirror_first_way(site: &mut AttrCache, form: Op) {
         (Op::JS_LOAD_METHOD_CACHED, Some(Plan::Method { version: v, function, shadow, .. })) => {
             (version, slot, cached) = (v, shadow_field(shadow), function);
         }
-        (Op::JS_GET_PROP_CACHED, Some(Plan::PlainEntry { index, .. })) => {
+        (Op::JS_LOAD_METHOD_CACHED, Some(Plan::Dict { guard: DictGuard::Keys(keys), index, proto_type: 0 })) => {
+            // Keys versions are unique: the receiver that has it is the dict trained on.
+            holder = Gc::<Dict>::exact(object)
+                .filter(|map| map.keys_version.get() == keys)
+                .map(|map| (Holder::Own, map, Value::NONE, keys, index));
+        }
+        (
+            Op::JS_LOAD_METHOD_CACHED,
+            Some(Plan::Prototype {
+                start: start @ (ProtoStart::Array | ProtoStart::String),
+                prior: None,
+                owner: Prototype { owner, guard: DictGuard::Keys(keys), index },
+            }),
+        ) => {
+            let kind = if start == ProtoStart::Array { Holder::Array } else { Holder::String };
+            holder = Gc::<Dict>::exact(owner)
+                .filter(|map| map.keys_version.get() == keys)
+                .map(|map| (kind, map, owner, keys, index));
+        }
+        (Op::JS_GET_PROP_CACHED | Op::JS_LOAD_METHOD_CACHED, Some(Plan::PlainEntry { index, .. })) => {
             (guard, slot) = (u32::from(dict::DictShape::PLAIN_TABLE), index);
         }
         (
-            Op::JS_GET_PROP_CACHED,
+            Op::JS_GET_PROP_CACHED | Op::JS_LOAD_METHOD_CACHED,
             Some(Plan::Dict { guard: DictGuard::StringSlots(shape) | DictGuard::Shape(shape), index, proto_type: 0 }),
         )
         | (
@@ -972,10 +1010,58 @@ pub(super) fn mirror_first_way(site: &mut AttrCache, form: Op) {
     if version == 0 {
         cached = Value::NONE;
     }
+    let mut value_slot = 0;
+    if let Some((kind, map, prototype, keys, index)) = holder {
+        // SAFETY: the plan resolved `index` on this dict, whose keys version still matches.
+        value_slot = unsafe { dict::value_slot(map, index) }.expose_provenance();
+        (guard, slot, cached) = (keys, kind as u32, prototype);
+    }
     site.type_version = version;
     site.aux_version = guard;
     site.index = slot;
     site.cached = cached;
+    if form == Op::JS_LOAD_METHOD_CACHED {
+        site.type_addr = value_slot;
+    }
+}
+
+/// Where a mirrored method load finds the dict holding the method; the site's `index`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum Holder {
+    /// The receiver itself, an exact dict (`Math.floor`).
+    Own = 0,
+    /// `Array.prototype`, for an exact array without own properties.
+    Array = 1,
+    /// `String.prototype`, for a string.
+    String = 2,
+}
+
+/// The method of a mirrored holder way ([`mirror_first_way`]) on `object`: the dict the
+/// site's kind names must still have the mirrored keys version, which pins the value slot.
+#[inline(always)]
+fn holder_method(site: &AttrCache, object: Value, keys: u32) -> Option<Value> {
+    const OWN: u32 = Holder::Own as u32;
+    const ARRAY: u32 = Holder::Array as u32;
+    let map = match site.index {
+        OWN => Gc::<Dict>::exact(object)?,
+        ARRAY => {
+            // An array's own properties or `[[Prototype]]` override precede the prototype.
+            if Gc::<List>::exact(object)?.header().aux() & list::JS_PROPERTIES != 0 {
+                return None;
+            }
+            Gc::<Dict>::exact(site.cached)?
+        }
+        _ => {
+            if !object.is_str() {
+                return None;
+            }
+            Gc::<Dict>::exact(site.cached)?
+        }
+    };
+    // SAFETY: a matching keys version keeps the mirrored slot that entry's live value
+    // (`dict::value_slot`).
+    (map.keys_version.get() == keys).then(|| unsafe { core::ptr::with_exposed_provenance::<Value>(site.type_addr).read() })
 }
 
 /// `AttrCache::index` of a mirrored method whose receivers have no `__dict__` to shadow it.
@@ -990,13 +1076,27 @@ const fn shadow_field(shadow: ShadowCheck) -> u32 {
     }
 }
 
+/// `ItemCache::aux` of a JS element load whose only way is [`Plan::ArrayIndex`].
+const ELEM_ARRAY: u32 = 1;
+/// `ItemCache::aux` of a JS element load whose only way is [`Plan::StringIndex`].
+const ELEM_STRING: u32 = 2;
+/// `ItemCache::aux` of a JS element load whose only way is a [`Plan::Dict`] guarded by a
+/// string layout.
+const ELEM_DICT: u32 = 3;
+
+/// Records in `ItemCache::aux` whether a JS element load's only way is an array or string
+/// index or a dict entry, which the fast variant then serves without scanning the plans.
 pub(super) fn set_element_shortcut(site: &mut ItemCache) {
-    site.aux = u32::from(
-        active(site.state, site.js).is_some_and(|ptr| {
-            // SAFETY: attached action buffer of the active item site.
-            matches!(unsafe { &*ptr }.plans(), [Plan::ArrayIndex])
-        })
-    );
+    let plans = active(site.state, site.js).map(|ptr| {
+        // SAFETY: attached action buffer of the active item site.
+        unsafe { &*ptr }.plans()
+    });
+    site.aux = match plans {
+        Some([Plan::ArrayIndex]) => ELEM_ARRAY,
+        Some([Plan::StringIndex]) => ELEM_STRING,
+        Some([Plan::Dict { guard: DictGuard::Shape(_) | DictGuard::StringSlots(_), .. }]) => ELEM_DICT,
+        _ => 0,
+    };
 }
 
 #[inline(always)]
@@ -1132,6 +1232,19 @@ pub(super) fn load_method_mono(rt: &Rt, site: &AttrCache, object: Value) -> Opti
         {
             return Some((function, object));
         }
+    }
+    let guard = site.aux_version;
+    if guard != 0 {
+        // The mirrored first way; the generic variant tries the others.
+        if site.state.counter != SPECIALISED {
+            return None;
+        }
+        let callable = if site.type_addr != 0 {
+            holder_method(site, object, guard)?
+        } else {
+            load_shortcut(site, object)?
+        };
+        return staged_method(rt, callable, object);
     }
     method_value(rt, first_plan(site)?, object, true)
 }
@@ -1332,6 +1445,43 @@ fn array_index(key: Value) -> Option<usize> {
     key.is_int().then(|| usize::try_from(key.as_int()).ok()).flatten()
 }
 
+/// `text[index]` without allocating: the shared one-character string at a code unit of a
+/// string without astral code points (whose UTF-16 offsets are its code point indices).
+/// `None` for a wider character, an index past the end and any other operand.
+#[inline(always)]
+fn string_char(rt: &Rt, object: Value, key: Value) -> Option<Value> {
+    let text = Gc::<Str>::exact(object)?;
+    if string::ucs4_units(&text).is_some() {
+        return None;
+    }
+    string::char_at(rt, text, array_index(key)?)
+}
+
+/// `key in object` for an exact dict with no property metadata (so no accessor and the
+/// default `[[Prototype]]`, `Object.prototype`) and a string key, without running
+/// anything. The `leaf` form only finds an own key by identity ([`dict::get_identical`]);
+/// the other also looks the key up in the dict and then in `Object.prototype`, whose
+/// `[[Prototype]]` is `null`. `None` leaves the operator to `has_property`.
+#[inline(always)]
+pub(super) fn has_property(rt: &Rt, key: Value, object: Value, leaf: bool) -> Option<bool> {
+    let map = Gc::<Dict>::exact(object)?;
+    if !key.is_str() || dict::metadata(map).is_some() {
+        return None;
+    }
+    if dict::get_identical(map, key, 0).is_some() {
+        return Some(true);
+    }
+    // The global object can also have names not loaded yet (`lazy_globals::pending`).
+    if leaf || object == js_runtime::state_rt(rt, &js_runtime::JS_BUILTINS_KEY) {
+        return None;
+    }
+    if dict::find_fast(rt, map, key)?.is_some() {
+        return Some(true);
+    }
+    let proto = Gc::<Dict>::exact(js_runtime::state_rt(rt, &JS_OBJECT_PROTO_KEY))?;
+    Some(dict::find_fast(rt, proto, key)?.is_some())
+}
+
 /// Arrays with a hole may inherit a value from a prototype rather than the raw list slot.
 #[inline(always)]
 pub(super) fn array_load(list: Gc<List>, index: usize) -> Option<Value> {
@@ -1399,13 +1549,45 @@ pub fn get_elem_hit(rt: &Rt, site: &ItemCache, object: Value, key: Value) -> Opt
 
 #[inline(always)]
 pub(super) fn get_elem(rt: &Rt, site: &ItemCache, object: Value, key: Value, leaf: bool) -> Option<Value> {
-    if site.aux == 1 && site.state.counter == SPECIALISED {
+    if site.aux == ELEM_ARRAY && site.state.counter == SPECIALISED {
         return array_load(Gc::<List>::exact(object)?, array_index(key)?);
     }
+    if site.aux == ELEM_STRING && site.state.counter == SPECIALISED {
+        return string_char(rt, object, key);
+    }
+    if site.aux == ELEM_DICT
+        && site.state.counter == SPECIALISED
+        && let Some(&Plan::Dict { guard, index, proto_type }) = first_item_plan(site)
+    {
+        // The fast variant only finds the key by identity: it calls nothing.
+        if !leaf {
+            return dict_elem(guard, index, proto_type, object, key, false);
+        }
+        let map = dict_plan(object, guard, proto_type)?;
+        if !key.is_str() {
+            return None;
+        }
+        return dict::get_identical(map, key, index);
+    }
+    // The shortcuts above stay call-free; a fast variant scans the PIC out of line, so that
+    // the calls some ways make give those paths alone a frame.
+    if leaf { elem_ways_leaf(rt, site, object, key) } else { elem_ways(rt, site, object, key, false) }
+}
+
+/// [`elem_ways`] for a fast variant, out of line.
+#[inline(never)]
+fn elem_ways_leaf(rt: &Rt, site: &ItemCache, object: Value, key: Value) -> Option<Value> {
+    elem_ways(rt, site, object, key, true)
+}
+
+/// The value of the first of an active item site's ways that serves `object[key]`.
+#[inline(always)]
+fn elem_ways(rt: &Rt, site: &ItemCache, object: Value, key: Value, leaf: bool) -> Option<Value> {
     // SAFETY: only a live site buffer can be published as active, rooted by the running code.
     let cache = unsafe { &*active(site.state, site.js)? };
     cache.plans().iter().find_map(|&plan| match plan {
         Plan::ArrayIndex => array_load(Gc::<List>::exact(object)?, array_index(key)?),
+        Plan::StringIndex => string_char(rt, object, key),
         Plan::NativeEntry { version, keys, index, name: None } => {
             native_element(rt, object, key, version, keys, index, leaf).map(|(_, value)| value)
         }
@@ -1431,19 +1613,45 @@ pub(super) fn get_elem(rt: &Rt, site: &ItemCache, object: Value, key: Value, lea
         Plan::Symbol { version, index } if symbol_matches(object, key, version, index) => {
             instance::inline_value(object, index + 1)
         }
-        Plan::Dict { guard, index, proto_type } => {
-            let map = dict_plan(object, guard, proto_type)?;
-            // SAFETY: the guard pins the entry and the current key compares equal to its key.
-            if guarded_elem_key(map, index, key, leaf) {
-                return Some(unsafe { guard.value_at(map, index) });
-            }
-            // Different name at a computed site. On a literal's complete string
-            // projection this is a lookup, not a miss that should disable the site.
-            (map.shape.strings() != 0 || map.shape.plain_table())
-                .then(|| dict::get_str(map, Gc::<Str>::exact(key)?)).flatten()
-        }
+        Plan::Dict { guard, index, proto_type } => dict_elem(guard, index, proto_type, object, key, leaf),
         _ => None,
     })
+}
+
+/// The first way of an active item site, without a slice.
+#[inline(always)]
+fn first_item_plan(site: &ItemCache) -> Option<&Plan> {
+    // SAFETY: only a live site buffer can be published as active, rooted by the running code.
+    let cache = unsafe { &*active(site.state, site.js)? };
+    (cache.len() != 0).then_some(&cache.plans[0])
+}
+
+/// A [`Plan::Dict`] element load: the entry of a computed key on a dict its guard matches.
+/// The `leaf` form calls nothing: a name it finds neither by identity nor at the trained
+/// entry is left to the generic variant's string lookup.
+#[inline(always)]
+fn dict_elem(guard: DictGuard, index: u32, proto_type: usize, object: Value, key: Value, leaf: bool) -> Option<Value> {
+    let map = dict_plan(object, guard, proto_type)?;
+    // On a literal's complete string projection or a certified plain table every string
+    // key is a data property: a different name at a computed site is a lookup, not a miss
+    // that should disable the site.
+    let named = map.shape.strings() != 0 || map.shape.plain_table();
+    // A computed site sees several names of one object (`o[keys[i]]`): find an interned
+    // one by identity before comparing strings, which the leaf form leaves to the generic
+    // variant.
+    if named && key.is_str() {
+        if let Some(value) = dict::get_identical(map, key, index) {
+            return Some(value);
+        }
+        if leaf {
+            return None;
+        }
+    }
+    // SAFETY: the guard pins the entry and the current key compares equal to its key.
+    if guarded_elem_key(map, index, key, leaf) {
+        return Some(unsafe { guard.value_at(map, index) });
+    }
+    (named && !leaf).then(|| dict::get_str(map, Gc::<Str>::exact(key)?)).flatten()
 }
 
 /// A guarded element store (with all required GC barriers); a miss has no effects.

@@ -1907,6 +1907,52 @@ pub fn plain_entry(dict: Gc<Dict>, index: u32, name: Value) -> Option<Value> {
     Some(unsafe { pair.add(1).read() })
 }
 
+/// The most entries [`get_identical`] scans.
+pub const IDENTITY_SCAN: usize = 8;
+
+/// The value of the entry whose key is `key` itself in a literal's dict or a certified
+/// plain table: entry `hint` first, then, in a dict of at most [`IDENTITY_SCAN`] entries,
+/// every entry. No hash and no comparison, so `None` says only that no key is that very
+/// object (an equal key in another object is not looked for); interned names and the keys
+/// `Object.keys` hands out hit. Any other dict gives `None`. Never calls anything.
+#[inline(always)]
+pub fn get_identical(dict: Gc<Dict>, key: Value, hint: u32) -> Option<Value> {
+    let inline = dict.inline();
+    // The first key word and the words per entry: a literal's keys are the template's
+    // dense two-word entries and its values ours; a materialized table's key and value
+    // are the last two words of either entry format.
+    let (keys, words, count) = if inline {
+        let table = dict.key_table().embedded();
+        (table.entries.get(), 2, table.entries_len.get())
+    } else if dict.shape.plain_table() {
+        let table = dict.private_table()?;
+        let words = 2 + usize::from(dict.general());
+        (table.entries.get().wrapping_add(words - 2), words, table.entries_len.get())
+    } else {
+        return None;
+    };
+    // SAFETY: callers pass `index < count`, an initialized entry of the table read above.
+    let key_at = |index: usize| unsafe { keys.add(index * words).read() };
+    // SAFETY: as for `key_at`; an inline receiver holds that entry's value word at the
+    // same index.
+    let value_at = |index: usize| unsafe {
+        if inline { dict.inline_values().add(index).read() } else { keys.add(index * words + 1).read() }
+    };
+    let hint = hint as usize;
+    if hint < count && key_at(hint) == key {
+        return Some(value_at(hint));
+    }
+    if count > IDENTITY_SCAN {
+        return None;
+    }
+    for index in 0..count {
+        if key_at(index) == key {
+            return Some(value_at(index));
+        }
+    }
+    None
+}
+
 /// Probes an exact string without Python calls or allocation.
 pub fn get_str(dict: Gc<Dict>, key: Gc<Str>) -> Option<Value> {
     str_entry(dict, key).map(|index| entry_value(dict, index))

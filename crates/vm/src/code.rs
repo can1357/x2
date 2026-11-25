@@ -290,17 +290,20 @@ pub struct AttrCache {
     pub state: SiteState,
     /// Guard: the receiver's type version (0 never matches).
     pub type_version: u32,
-    /// Inline-value index, field index, `NoDict` field (`u32::MAX`: none), or module entry
-    /// index, by form.
+    /// Inline-value index, field index, `NoDict` field (`u32::MAX`: none), module entry
+    /// index, or on a JS method site with a holder guard the holder's kind, by form.
     pub index: u32,
     /// A second version: a user descriptor class's, a class's (`LOAD_ATTR_CLASS`), or a
     /// module namespace's `keys_version`.
     /// Field plans (`LOAD_ATTR_SLOT`, `STORE_ATTR_SLOT`):
     /// 1 for an `Instance`-family receiver (unchecked field access), 0 otherwise.
-    /// On a JS named-load site, zero or the first way's string-slot/PLAIN_TABLE guard.
+    /// On a JS named-load site, zero or the first way's string-slot/PLAIN_TABLE guard; on a
+    /// JS method site the same, or with a nonzero `type_addr` the keys version of the dict
+    /// holding the first way's method (`js_cache::mirror_first_way`).
     pub aux_version: u32,
-    /// The method function or class attribute value; `None` when empty. Untraced while
-    /// `type_version` guards it (read only after the guard matched the live receiver).
+    /// The method function or class attribute value, or the builtin prototype holding a JS
+    /// method site's method; `None` when empty. Untraced while `type_version` guards it
+    /// (read only after the guard matched the live receiver).
     pub cached: Value,
     /// The opcode byte of the last monomorphic plan written here (0: none), so a later
     /// specialisation for another type can keep it as a `LOAD_ATTR_POLY` entry.
@@ -311,6 +314,8 @@ pub struct AttrCache {
     pub(crate) method_call_span: u8,
     /// The address of the receiver type the last load plan was written for (compared, never
     /// dereferenced: a re-specialisation for the same type replaces its entry, ADR 0018).
+    /// On a JS method site with a holder guard (`aux_version`): the address of the method's
+    /// value slot in the holder, read only while that guard matches.
     pub type_addr: usize,
     /// `LOAD_ATTR_POLY`'s entries, allocated at the site's first polymorphic specialisation
     /// and released with the code; null before.
@@ -461,7 +466,8 @@ pub struct ItemCache {
     /// that slice register is dead after the subscript (memoised by the slice fusion in
     /// `ops::data::containers`; 0 until decided). On a constant-key site with a dict
     /// guard this is the guarded entry index. The verifier assigns each site to one PC.
-    /// On a JS element load, 1 denotes a monomorphic exact-array index plan.
+    /// On a JS element load, 1 denotes a monomorphic exact-array index plan, 2 a
+    /// monomorphic string index plan and 3 a monomorphic dict entry plan.
     pub aux: u32,
     /// Constant-string subscript guard. Holds no GC references.
     pub(crate) dict: Option<DictGuard>,

@@ -770,13 +770,16 @@ pub(super) fn math_ceil(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
     rounding(rt, args, f64::ceil)
 }
 fn math_round(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    rounding(rt, args, |x| {
-        if !x.is_finite() || x.fract() == 0.0 {
-            return x;
-        }
-        let rounded = (x + 0.5).floor();
-        if rounded == 0.0 && x < 0.0 { -0.0 } else { rounded }
-    })
+    rounding(rt, args, js_round)
+}
+/// `Math.round` of a double: half-way cases round up, and a negative result of zero is `-0`.
+#[inline]
+pub(super) fn js_round(x: f64) -> f64 {
+    if !x.is_finite() || x.fract() == 0.0 {
+        return x;
+    }
+    let rounded = (x + 0.5).floor();
+    if rounded == 0.0 && x < 0.0 { -0.0 } else { rounded }
 }
 pub(super) fn math_trunc(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     rounding(rt, args, f64::trunc)
@@ -810,6 +813,7 @@ fn extreme(rt: &mut Rt, args: &[Value], max: bool) -> PyResult<Value> {
     Ok(Value::from_f64(best))
 }
 /// One double reduction step, including NaN propagation and the signed-zero tie break.
+#[inline]
 pub(super) fn extreme_step(best: f64, x: f64, max: bool) -> f64 {
     if x.is_nan() {
         return f64::NAN;

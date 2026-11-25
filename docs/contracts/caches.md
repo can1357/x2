@@ -220,15 +220,28 @@ poisoned attempt clears all four fields.
 | nonzero | `JS_GET_PROP`, `JS_SET_PROP` | First way `Plan::Inline`: a receiver whose type has this version is an `Instance` with the name at inline value `index` (bounds, unset slot and, for a store, the barrier are still checked). |
 | nonzero | `JS_LOAD_METHOD` | First way `Plan::Method`: for such a receiver the method is `cached`, staged with the receiver, when trailing field `index` (the `__dict__`) is unset; `index == u32::MAX` means the type has none to check. |
 
+A `JS_LOAD_METHOD` site whose first way reads an own entry of an exact dict by string
+layout or plain table mirrors it in `aux_version` and `index` exactly as a `JS_GET_PROP`
+site does (below), with `type_addr` zero. One whose first way reads a dict guarded by its
+keys version mirrors it with `type_version` zero: `aux_version` is that keys version,
+`index` the holder kind and `type_addr` the address of the method's value slot
+(`dict::value_slot`, valid while the keys version matches). Kind 0 is the receiver itself,
+an exact dict (`Plan::Dict`); kinds 1 and 2 are `Array.prototype` for an exact array
+without own properties and `String.prototype` for a string (`Plan::Prototype` without a
+prior), whose dict is then `cached` (traced, as `type_version` is zero). A hit reads the
+value after its guard matched and stages the callable as the PIC way would; a miss leaves
+the PIC to the generic variant.
+
 `cached` follows the rule of Python's method plans (§ "GC" below): `Code::trace` skips it
 while `type_version` is nonzero, and it is read only after that version matched a live
 receiver, whose type keeps the method alive. The two fields are written and cleared
 together. A type version is never reused, so a mirror left on a site that later
 de-specialised states nothing false; the interpreter reads it only in the quickened
-handlers and re-writes it at the next training attempt. `form`, `type_addr` and `poly` stay
-zero on JS sites: the trace recorder's Python site-plan path (`form == LOAD_ATTR_DICT` and
-friends) must not see these mirrors. The baseline tier takes instance plans from
-`js_cache::instance_hint` (the PIC), not from these fields.
+handlers and re-writes it at the next training attempt. `form` and `poly` stay zero on JS
+sites, and `type_addr` except for a method holder's slot: the trace recorder's Python
+site-plan path (`form == LOAD_ATTR_DICT` and friends) must not see these mirrors. The
+baseline tier takes instance plans from `js_cache::instance_hint` (the PIC), not from these
+fields.
 
 A site whose first way is mirrored by `type_version` and that sees other classes keeps
 their ways in the PIC; the fast variants scan its at most `POLY_WAYS` plans for the
@@ -237,8 +250,9 @@ receiver's type version before leaving the instruction to the generic variant.
 `aux_version` mirrors a dict way with `state.counter == SPECIALISED`: on a `JS_GET_PROP`
 site as below, on a `JS_SET_PROP` site only the string-layout row (first way `Plan::Dict`
 with a `StringSlots` guard: the store overwrites the entry at `index` when the barrier
-would do nothing and the value is no lazy import). `aux_version` is **not** a dictionary
-keys version:
+would do nothing and the value is no lazy import). Here `aux_version` is **not** a
+dictionary keys version (on a `JS_LOAD_METHOD` site with a nonzero `type_addr` it is,
+above):
 
 | `aux_version` | Guard required before reading `index` |
 |---|---|
@@ -252,6 +266,19 @@ PIC available, including its other ways; poison and failures retire the shortcut
 At a specialized `JS_GET_ELEM` site, `ItemCache.aux == 1` means its only way is
 an exact-array element load (nonnegative immediate index, in bounds and not a
 hole). This is a separate site from a Python subscript or slice-fusion site.
+A `Plan::StringIndex` way reads `text[i]` of a string without astral code points as the
+shared one-character string (`string::char_at`), which exists for Latin-1 units only;
+`ItemCache.aux == 2` marks a site whose only way it is, and `aux == 3` one whose only way
+is a `Plan::Dict`, read without scanning the PIC. A
+`Plan::Dict` way on a literal's string projection or a certified plain table first finds
+a computed string key by identity (`dict::get_identical`: the trained entry, then every
+entry of a dict of at most `dict::IDENTITY_SCAN`), which is all the fast variant does;
+the generic variant then compares the trained entry's key and looks the string up
+(`dict::get_str`).
+`JS_BINOP` with `in` answers `key in object` for an exact dict without property metadata
+and a string key in place (`js_cache::has_property`): the fast variant finds an own key by
+identity; the generic variant also looks it up there and in `Object.prototype`. The global
+object and every other receiver take `has_property`.
 JS array element paths accept only canonical index names from `0` through
 `4294967294` (numeric `-0` names `"0"`). Other numeric keys, including
 negative integers, use ordinary string-property lookup and assignment.
@@ -434,7 +461,11 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
   and `charCodeAt` on one-byte text. Its fast variant is that leaf alone and keeps no frame; a
   decline or guard miss bails to the `CALL_METHOD_NATIVE` fast handler on the same site (the
   generic variant elsewhere). Scanning leaves (`shift`, `includes`, `indexOf`, string searches)
-  stay `CALL_METHOD_NATIVE` hits (`js_runtime::MethodLeaf::run`).
+  stay `CALL_METHOD_NATIVE` hits (`js_runtime::MethodLeaf::run`). A `NO_SELF` plan (`aux`
+  exactly `AUX_NO_SELF`) of `Math.floor`, `ceil`, `round`, `trunc`, `abs`, `sqrt` with one
+  argument or `Math.min`/`max` with two is a `CALL_METHOD_LEAF` too: `perm[1]` names its
+  `js_runtime::MathLeaf`, guarded by the callee's identity and the validity word, and
+  answered in place for number arguments; any other argument bails to the native body.
 - `CALL_METHOD_NATIVE` with the `ASYNC_NEXT` flag (a JS async generator's `next(v?)`, ADR
   0196), in the generic variant: on an idle wrapper (no request pending, not started or
   suspended at a `yield`) and with no recording, tracing or monitoring active, the request's

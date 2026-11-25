@@ -43,9 +43,10 @@ data static and a keys-guarded dict entry; a store also serves a plain-table ent
 keys-guarded dict entry. Every other way (namespace instances, native objects, getters,
 add-property transitions, a watched owner taking a heap value) and every miss bails to the
 generic variant before any effect; that variant tries all ways and only then counts a
-miss. `JS_LOAD_METHOD_CACHED` reads the mirrored method first but is not a leaf: prototype
-and native-receiver ways call out and stay in the fast variant so the call that follows
-can be staged.
+miss. `JS_LOAD_METHOD_CACHED` reads the mirrored method first (a type's method, or the
+value slot of a keys-guarded holder: the receiver dict, `Array.prototype` or
+`String.prototype`) but is not a leaf: other prototype and native-receiver ways call out
+and stay in the fast variant so the call that follows can be staged.
 
 A fast variant is a leaf only while every function it reaches is inlined, and with
 separate codegen units the optimizer inlines a function without an inline attribute in
