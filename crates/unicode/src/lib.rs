@@ -309,10 +309,12 @@ pub fn category(cp: u32) -> Category {
 }
 
 /// Calls `visit(first, last)` for consecutive runs of code points that share one property
-/// record, in code-point order, covering `0..=0x10_FFFF`. Every record property of a run's
-/// members (category, bidi class, the `str` predicates, case flags) equals that of `first`.
-/// Walks the shared 256-code-point blocks, so whole-range property tables need not look up
-/// every code point. Runs are not always maximal: code points below 128 are runs of their own.
+/// record, in code-point order, covering `0..=0x10_FFFF`.
+///
+/// Every record property of a run's members (category, bidi class, the `str` predicates, case
+/// flags) equals that of `first`. Walks the shared 256-code-point blocks, so whole-range
+/// property tables need not look up every code point. Runs are not always maximal: code points
+/// below 128 are runs of their own.
 pub fn record_runs(mut visit: impl FnMut(u32, u32)) {
     // The ASCII fast path of `record` reads its own table.
     for cp in 0..128 {

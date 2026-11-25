@@ -24,9 +24,10 @@ pub enum TraceMode {
     Verify,
 }
 
-/// How a weak-key table (a JavaScript `WeakMap`) takes part in a collection. Each of its
-/// values is reachable through the table only while the value's key is live by some other
-/// path (an ephemeron); the table never keeps a key alive.
+/// How a weak-key table (a JavaScript `WeakMap`) takes part in a collection.
+///
+/// Each of its values is reachable through the table only while the value's key is live by
+/// some other path (an ephemeron); the table never keeps a key alive.
 ///
 /// A trace function reports such a table with [`Tracer::ephemerons`] and leaves its keys
 /// and values out. Once marking has drained, the collector calls `trace` on every table
@@ -173,12 +174,12 @@ impl Tracer {
         }
     }
 
-    pub(crate) fn begin_shared_owner_dedup(&mut self) {
+    pub(crate) const fn begin_shared_owner_dedup(&mut self) {
         self.shared_owner = None;
         self.dedup_shared_owners = true;
     }
 
-    pub(crate) fn end_shared_owner_dedup(&mut self) {
+    pub(crate) const fn end_shared_owner_dedup(&mut self) {
         self.dedup_shared_owners = false;
         self.shared_owner = None;
     }

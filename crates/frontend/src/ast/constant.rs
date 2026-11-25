@@ -179,7 +179,7 @@ pub struct PyString {
 
 impl PyString {
     /// Takes ownership of UTF-8 source text without copying its bytes.
-    pub fn from_utf8(text: String) -> Self {
+    pub const fn from_utf8(text: String) -> Self {
         Self { bytes: text.into_bytes() }
     }
 

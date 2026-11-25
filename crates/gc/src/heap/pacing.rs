@@ -48,7 +48,7 @@ impl Nursery {
     /// Track actual old-space growth from every automatic minor, even if external
     /// allocations helped trigger it. Such an interval cannot train the byte-rate
     /// heuristic, but the next major's old deaths still include these promotions.
-    pub(super) fn note_promotions(&mut self, promoted: usize) {
+    pub(super) const fn note_promotions(&mut self, promoted: usize) {
         self.promoted_since_major = self.promoted_since_major.saturating_add(promoted);
     }
 

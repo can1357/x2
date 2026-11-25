@@ -324,7 +324,7 @@ impl CompiledRegex {
     /// of a consuming atom. Valid for Latin-1 subjects, including folded and
     /// negated classes. Unlike a start-byte prefilter, this describes the whole
     /// match, so global deletion can compact the surviving bytes without spans.
-    pub fn greedy_latin1_run_mask(&self) -> Option<&[u64; 4]> {
+    pub const fn greedy_latin1_run_mask(&self) -> Option<&[u64; 4]> {
         if matches!(self.hir.root, hir::Expr::RepeatAtom { min: 1, max: u32::MAX, greedy: true, .. }) {
             self.analysis.start_bytes.as_ref()
         } else { None }

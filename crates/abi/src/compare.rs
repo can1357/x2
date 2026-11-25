@@ -208,7 +208,7 @@ impl CmpFlags {
     /// Arranges a register and its counterpart (another register or a pool operand)
     /// in Python source order, without reflecting the comparison operator.
     #[inline(always)]
-    pub fn operands<T>(self, register: T, second: T) -> (T, T) {
+    pub const fn operands<T>(self, register: T, second: T) -> (T, T) {
         if self.constant_left {
             (second, register)
         } else {

@@ -1,6 +1,6 @@
 //! Executable storage for immutable backtracking and DFA kernels.
 //!
-//! Apple silicon can publish sub-page kernels because its MAP_JIT write windows are
+//! Apple silicon can publish sub-page kernels because its `MAP_JIT` write windows are
 //! thread-local. On hosts where protection applies to a whole page for all threads,
 //! each kernel needs its own mapping to avoid taking execute access away from readers.
 
@@ -69,9 +69,11 @@ mod storage {
             }
             Ok((owner, 0))
         })?;
-        // SAFETY: the bump cursor reserved this disjoint range. The permission
-        // change affects only this thread; the window calls no generated code.
+        // SAFETY: the bump cursor reserved `[offset, offset + size)` inside `owner`'s mapping.
         let base = unsafe { owner.base.add(offset) };
+        // SAFETY: that range is this thread's unpublished reservation, so nothing reads or
+        // executes it yet; the write window affects only this thread, which calls no
+        // generated code inside it, and the flush covers exactly the bytes just copied.
         unsafe {
             memory::slab::protect(owner.base, owner.len, true)?;
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), base.as_ptr(), bytes.len());

@@ -30,7 +30,7 @@ struct Member {
 }
 
 impl Member {
-    fn parse(function: &mut ImplItemFn, ty: &Type, options: Options, role: Option<Role>, policy: Policy) -> syn::Result<Self> {
+    fn parse(function: &ImplItemFn, ty: &Type, options: Options, role: Option<Role>, policy: Policy) -> syn::Result<Self> {
         let sig = &function.sig;
         let fail = |message: &str| Err(Error::new_spanned(sig, message));
         let params = Params::parse(sig, true)?;
@@ -190,10 +190,10 @@ pub fn methods(options: Options, mut item: ItemImpl) -> syn::Result<TokenStream>
                 }
             }
         };
-        if !member.on_class {
-            prototype.push(defined);
-        } else {
+        if member.on_class {
             statics.push(defined);
+        } else {
+            prototype.push(defined);
         }
     }
     for setter in members.iter().filter(|member| member.role == Role::Setter) {
