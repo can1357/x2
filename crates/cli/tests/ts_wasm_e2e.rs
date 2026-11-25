@@ -5200,6 +5200,25 @@ console.log("new fill ok");
 }
 
 #[test]
+fn js_buffer_alloc_uses_typed_array_trace() {
+    let s = Scratch::new("buffer_alloc_trace");
+    let script = s.write("buffer_alloc.js", format!("{CHECK}{}", r#"
+import { Buffer } from 'node:buffer';
+function allocate() {
+    let b;
+    for (let i = 0; i < 300; i++) b = Buffer.alloc(8);
+    return b;
+}
+const b = allocate();
+check(Object.getPrototypeOf(b) === Buffer.prototype && b.length === 8 && b[7] === 0, 'Buffer.alloc');
+console.log('buffer alloc ok');
+"#));
+    let (listing, _) = run_ok(&["--jit=on", "--baseline=off", "--jit-hotloop=4", "--jit-dump=ir", "--gc-verify"], &script);
+    assert!(listing.lines().any(|line| line == "buffer alloc ok"));
+    assert!(listing.contains("call:js_new_typed_array"), "no native Buffer allocation:\n{listing}");
+}
+
+#[test]
 fn typescript_wasm_python_triad() {
     let s = Scratch::new("triad");
     s.write("triad.wasm", triad_module());

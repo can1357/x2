@@ -94,6 +94,7 @@ fn instantiate(
         let path = root.join(package).join(format!("{suffix}.ts"));
         path.is_file().then_some(path)
     });
+    let embedded_buffer = specifier == "node:buffer" && override_path.is_none();
     let code = if let Some(path) = override_path {
         import::compile_ts_file(vm, &path, specifier)?
     } else {
@@ -128,6 +129,15 @@ fn instantiate(
         if let Err(raised) = result {
             if let Some(cache) = cache { let _ = dict::remove_fast(&mut vm.rt, cache, key); }
             return Err(raised);
+        }
+        if embedded_buffer {
+            let buffer = super::modules::export_of(&mut vm.rt, value, "Buffer")?;
+            if let Some(class) = Gc::<objects::typeobj::Type>::downcast(buffer)
+                && class.base.get() == super::type_rt(&vm.rt, &super::buffers::JS_TYPED_ARRAY_KINDS[super::buffers::ElemKind::U8 as usize])
+                && class.base.get().is_some()
+            {
+                vm.register_type(&super::buffers::NODE_BUFFER, class);
+            }
         }
         Ok((value, code))
     })

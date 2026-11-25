@@ -3,7 +3,7 @@
 
 use core::cmp::Ordering;
 
-use super::codecs::{base64_encode, complete_prefix};
+use super::codecs::{base64_variant, complete_prefix};
 use super::element::{self, ElemKind, clamp_relative, parse_bigint64};
 use super::typed_array::{copy_converted, default_order, merge_sort};
 use super::{BackingCell, alloc_zeroed, realloc_storage};
@@ -205,12 +205,12 @@ fn merge_sort_is_stable_and_survives_inconsistent_comparators() {
 
 #[test]
 fn codec_helpers() {
-    assert_eq!(base64_encode(b"", false), "");
-    assert_eq!(base64_encode(b"f", false), "Zg==");
-    assert_eq!(base64_encode(b"fo", false), "Zm8=");
-    assert_eq!(base64_encode(b"foobar", false), "Zm9vYmFy");
-    assert_eq!(base64_encode(&[0xFB, 0xFF], false), "+/8=");
-    assert_eq!(base64_encode(&[0xFB, 0xFF], true), "-_8");
+    assert_eq!(base64_variant(false, true).encode_to_string(b""), "");
+    assert_eq!(base64_variant(false, true).encode_to_string(b"f"), "Zg==");
+    assert_eq!(base64_variant(false, true).encode_to_string(b"fo"), "Zm8=");
+    assert_eq!(base64_variant(false, true).encode_to_string(b"foobar"), "Zm9vYmFy");
+    assert_eq!(base64_variant(false, true).encode_to_string(&[0xFB, 0xFF]), "+/8=");
+    assert_eq!(base64_variant(true, false).encode_to_string(&[0xFB, 0xFF]), "-_8");
     assert_eq!(complete_prefix(b"abc"), 3);
     assert_eq!(complete_prefix(&[b'a', 0xE2, 0x82]), 1);
     assert_eq!(complete_prefix(&[0xE2, 0x82, 0xAC]), 3);

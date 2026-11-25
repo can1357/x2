@@ -1955,7 +1955,7 @@ fn js_new(
     let ctor = rec.value(insn.b);
     let rt = runtime(rec);
     if let Some(class) = Gc::<Type>::downcast(ctor)
-        && let Some(kind) = js_runtime::buffers::exact_kind_of_class(rt, class)
+        && let Some(kind) = js_runtime::buffers::native_constructor_kind(rt, class)
         && (insn.c == 1 || js_runtime::buffers::trace_length_input(rec.value(insn.b + 1)))
     {
         let intrinsic_ref = value_ref(rec, callee_slot)?;

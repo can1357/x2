@@ -357,7 +357,7 @@ fn typed_array_new(rt: &mut Rt, class: Value, _: &[Value]) -> PyResult<Value> {
 
 /// `new Kind(…)` for exactly a builtin constructor `class`: the whole construction.
 pub(super) fn construct_builtin(rt: &mut Rt, class: Gc<Type>, args: &[Value]) -> PyResult<Option<Value>> {
-    let Some(kind) = exact_kind_of_class(rt, class) else {
+    let Some(kind) = super::native_constructor_kind(rt, class) else {
         return Ok(None);
     };
     let plan = construct(rt, kind, args)?;
@@ -415,8 +415,12 @@ pub fn trace_length_input(value: Value) -> bool {
 /// # Errors
 /// GC allocation failure.
 pub fn trace_new_length(rt: &mut Rt, kind: ElemKind, ctor: Value, first: Value) -> PyResult<Value> {
-    let Some(class) = type_rt(rt, &JS_TYPED_ARRAY_KINDS[kind as usize]) else { return Ok(Value::MISSING) };
-    if ctor != class.value(rt) || class.base.get() != type_rt(rt, &JS_TYPED_ARRAY_TYPE) || !trace_length_input(first) {
+    let Some(class) = Gc::<Type>::downcast(ctor) else { return Ok(Value::MISSING) };
+    let builtin = type_rt(rt, &JS_TYPED_ARRAY_KINDS[kind as usize]);
+    let is_builtin = builtin == Some(class) && class.base.get() == type_rt(rt, &JS_TYPED_ARRAY_TYPE);
+    let is_buffer = !is_builtin && kind == ElemKind::U8 && type_rt(rt, &super::NODE_BUFFER) == Some(class)
+        && class.base.get() == builtin;
+    if !(is_builtin || is_buffer) || !trace_length_input(first) {
         return Ok(Value::MISSING);
     }
     let Some(length) = element::checked_index(rt, first)? else { return Ok(Value::MISSING) };

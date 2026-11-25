@@ -78,6 +78,9 @@ pub use typed_array::{fill_int_range, trace_length_input, trace_new_length};
 pub(crate) use typed_array::install_symbols as install_typed_array_symbols;
 use crate::registry::TypeKey;
 
+/// The exact embedded `node:buffer` forwarding subclass, not its user subclasses.
+pub(super) static NODE_BUFFER: TypeKey = TypeKey::new("node:buffer.Buffer");
+
 /// `ArrayBuffer`.
 pub static JS_ARRAY_BUFFER_TYPE: TypeKey = TypeKey::new("ArrayBuffer");
 /// `SharedArrayBuffer`: the same payload as `ArrayBuffer`, flagged [`BUFFER_SHARED`].
@@ -1348,4 +1351,14 @@ pub fn exact_kind_of_class(rt: &Rt, class: Gc<Type>) -> Option<ElemKind> {
     ElemKind::ALL
         .into_iter()
         .find(|&kind| type_rt(rt, &JS_TYPED_ARRAY_KINDS[kind as usize]) == Some(class))
+}
+
+/// Element kind for constructors implemented by the native typed-array allocation path.
+/// Ordinary subclasses must run their own constructor body, even with a builtin parent.
+pub fn native_constructor_kind(rt: &Rt, class: Gc<Type>) -> Option<ElemKind> {
+    exact_kind_of_class(rt, class).or_else(|| {
+        (type_rt(rt, &NODE_BUFFER) == Some(class)
+            && class.base.get() == type_rt(rt, &JS_TYPED_ARRAY_KINDS[ElemKind::U8 as usize]))
+            .then_some(ElemKind::U8)
+    })
 }

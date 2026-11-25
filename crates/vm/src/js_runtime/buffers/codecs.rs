@@ -56,6 +56,7 @@ const fn function(name: &'static str, f: fn(&mut Rt, Value, &[Value]) -> PyResul
 
 static FUNCTIONS: &[MethodDef] = &[
     function("encodeUtf8", encode_utf8),
+    function("encodeUtf8Buffer", encode_utf8_buffer),
     function("encodeUtf8Into", encode_utf8_into),
     function("decodeUtf8", decode_utf8),
     function("utf8CompleteLength", utf8_complete_length),
@@ -141,9 +142,13 @@ pub(crate) fn with_target<R>(rt: &mut Rt, value: Value, body: impl FnOnce(&mut [
 
 /// A `Uint8Array` that takes over `bytes`' allocation.
 pub(crate) fn uint8_from_vec(rt: &mut Rt, bytes: Vec<u8>) -> PyResult<Value> {
+    let class = kind_class(rt, ElemKind::U8)?;
+    uint8_of_class(rt, class, bytes)
+}
+
+fn uint8_of_class(rt: &mut Rt, class: Gc<objects::typeobj::Type>, bytes: Vec<u8>) -> PyResult<Value> {
     let length = bytes.len();
     let (buffer, cell) = array_buffer_from_vec(rt, bytes)?;
-    let class = kind_class(rt, ElemKind::U8)?;
     let plan = ViewPlan { buffer, cell, byte_offset: 0, length: Some(length), readonly: false };
     native::alloc(rt, class, JsTypedArray::with_core(ViewCore::new(ElemKind::U8 as u8, 0, plan)))
 }
@@ -220,6 +225,23 @@ fn encode_utf8(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = text_arg(rt, args, 0)?;
     let bytes = utf8_of(rt, text)?;
     uint8_from_vec(rt, bytes)
+}
+
+fn encode_utf8_buffer(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let text = text_arg(rt, args, 0)?;
+    let ctor = arg(args, 1);
+    let bytes = utf8_of(rt, text)?;
+    if let Some(class) = super::type_rt(rt, &super::NODE_BUFFER)
+        && ctor == class.value(rt)
+        && class.base.get() == super::type_rt(rt, &super::JS_TYPED_ARRAY_KINDS[ElemKind::U8 as usize])
+    {
+        return uint8_of_class(rt, class, bytes);
+    }
+    let (buffer, _) = array_buffer_from_vec(rt, bytes)?;
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, buffer);
+        crate::js_runtime::construct(rt, ctor, &[buffer])
+    })
 }
 
 fn encode_utf8_into(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -425,51 +447,29 @@ fn decode_utf16be(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 // Base64 and hex.
 // ---------------------------------------------------------------------------------------
 
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const BASE64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-/// Base64 of `bytes`: padded standard, or unpadded URL-safe.
-pub(in crate::js_runtime) fn base64_encode(bytes: &[u8], url: bool) -> String {
-    encode_base64_alphabet(bytes, url, !url)
-}
-
-/// Base64 of `bytes` in the standard or URL-safe alphabet, with or without `=` padding.
-fn encode_base64_alphabet(bytes: &[u8], url: bool, pad: bool) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    encode_base64_to(bytes, url, pad, |byte| out.push(char::from(byte)));
-    out
-}
-
-/// Padded standard base64 straight into the result string, without a host string or copy.
-pub(in crate::js_runtime) fn base64_text(rt: &mut Rt, bytes: &[u8]) -> PyResult<Value> {
-    let len = bytes.len().div_ceil(3) * 4;
-    // SAFETY: every group emits four ASCII alphabet or padding bytes, including a partial
-    // final group. The input slice keeps its rooted, non-moving backing for the whole call.
-    unsafe {
-        string::from_latin1_fill(rt, len, |units| {
-            let mut slots = units.iter_mut();
-            encode_base64_to(bytes, false, true, |byte| {
-                slots.next().expect("base64 output size").write(byte);
-            });
-            true
-        })
+pub(super) fn base64_variant(url: bool, pad: bool) -> &'static base64_simd::Base64 {
+    match (url, pad) {
+        (false, true) => &base64_simd::STANDARD,
+        (false, false) => &base64_simd::STANDARD_NO_PAD,
+        (true, true) => &base64_simd::URL_SAFE,
+        (true, false) => &base64_simd::URL_SAFE_NO_PAD,
     }
 }
 
-fn encode_base64_to(bytes: &[u8], url: bool, pad: bool, mut emit: impl FnMut(u8)) {
-    let alphabet = if url { BASE64_URL } else { BASE64 };
-    for chunk in bytes.chunks(3) {
-        let group = (u32::from(chunk[0]) << 16)
-            | (u32::from(chunk.get(1).copied().unwrap_or(0)) << 8)
-            | u32::from(chunk.get(2).copied().unwrap_or(0));
-        let digits = chunk.len() + 1;
-        for position in 0..4 {
-            if position < digits {
-                emit(alphabet[((group >> (18 - 6 * position)) & 63) as usize]);
-            } else if pad {
-                emit(b'=');
-            }
-        }
+/// Padded standard base64 straight into the result string.
+pub(in crate::js_runtime) fn base64_text(rt: &mut Rt, bytes: &[u8]) -> PyResult<Value> {
+    base64_string(rt, bytes, false, true)
+}
+
+fn base64_string(rt: &mut Rt, bytes: &[u8], url: bool, pad: bool) -> PyResult<Value> {
+    let codec = base64_variant(url, pad);
+    // SAFETY: encode initializes exactly encoded_length bytes, all ASCII. The source's
+    // owner stays rooted across the result allocation and no guest code runs here.
+    unsafe {
+        string::from_latin1_fill(rt, codec.encoded_length(bytes.len()), |units| {
+            let _ = codec.encode(bytes, base64_simd::Out::from_uninit_slice(units));
+            true
+        })
     }
 }
 
@@ -514,8 +514,7 @@ fn encode_base64(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let url = js_truthy(arg(args, 3));
     with_source(rt, arg(args, 0), |rt, bytes| {
         let (start, end) = range.clamp(bytes.len());
-        let text = base64_encode(&bytes[start..end], url);
-        string::from_latin1(rt, text.as_bytes())
+        base64_string(rt, &bytes[start..end], url, !url)
     })
 }
 
@@ -1000,8 +999,7 @@ fn to_base64(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
         return Err(type_error(rt, "Cannot perform Uint8Array.prototype.toBase64 on a detached ArrayBuffer"));
     };
     // SAFETY: the live span; no guest code runs while the slice exists.
-    let text = encode_base64_alphabet(unsafe { slice::from_raw_parts(data, length) }, url, !omit_padding);
-    string::from_latin1(rt, text.as_bytes())
+    base64_string(rt, unsafe { slice::from_raw_parts(data, length) }, url, !omit_padding)
 }
 
 fn to_hex(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {

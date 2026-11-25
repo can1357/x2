@@ -90,13 +90,17 @@ function allocationSize(size: number): number {
 }
 
 export class Buffer extends Uint8Array {
+    // The VM constructs this exact forwarding class as a native Uint8Array. Subclasses
+    // still execute this constructor through super(), including when the library is overridden.
     constructor(value: unknown = 0, offset?: number, length?: number) {
         super(value, offset, length);
     }
 
     static from(value: unknown, offsetOrEncoding?: number | string, length?: number): Buffer {
         if (typeof value === "string") {
-            const bytes = encode(value, encoding(typeof offsetOrEncoding === "string" ? offsetOrEncoding : undefined));
+            const enc = typeof offsetOrEncoding === "string" ? encoding(offsetOrEncoding) : "utf8";
+            if (enc === "utf8") return codec.encodeUtf8Buffer(value, Buffer);
+            const bytes = encode(value, enc);
             return new Buffer(bytes.buffer, bytes.byteOffset, bytes.length);
         }
         if (value === null || value === undefined || typeof value === "number" || typeof value === "boolean") {
@@ -106,7 +110,7 @@ export class Buffer extends Uint8Array {
     }
 
     static alloc(size: number, fill?: number | string | Uint8Array, enc?: string): Buffer {
-        const buffer = new Buffer(allocationSize(size));
+        const buffer = new Buffer(typeof size === "number" && size >>> 0 === size ? size : allocationSize(size));
         if (fill === undefined) return buffer;
         if (typeof fill === "number") {
             buffer.fill(fill);
@@ -167,6 +171,8 @@ export class Buffer extends Uint8Array {
     }
 
     toString(enc?: string, start = 0, end = this.length): string {
+        if (enc === undefined) return codec.decodeUtf8(this, start, end);
+        if (enc === "base64") return codec.encodeBase64(this, start, end);
         switch (encoding(enc)) {
             case "utf8": return codec.decodeUtf8(this, start, end);
             case "utf16le": return codec.decodeUtf16le(this, start, end);
