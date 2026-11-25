@@ -639,10 +639,10 @@ pub(super) fn pre_close(rt: &mut Rt, server: Value) -> PyResult<()> {
     clear_interval(rt, interval)
 }
 
-/// `clearInterval(timer)`.
+/// `clearInterval(timer)` of the runtime's own timers, which schedule the connection checks.
 fn clear_interval(rt: &mut Rt, timer: Value) -> PyResult<()> {
     if js_truthy(timer) {
-        crate::js_runtime::node::call_export(rt, "node:timers", "clearInterval", &[timer])?;
+        crate::js_runtime::host::clear_timer_handle(rt, timer)?;
     }
     Ok(())
 }
@@ -1123,7 +1123,15 @@ fn setup_tracking(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     clear_interval(rt, interval)?;
     let check = bound(rt, Closure::CheckConnections, server, Value::UNDEFINED, Value::UNDEFINED)?;
     let every = prop(rt, server, &CHECKING_INTERVAL_FIELD)?;
-    let timer = crate::js_runtime::node::call_export(rt, "node:timers", "setInterval", &[check, every])?;
+    // `setInterval(check, every)` on the event loop's own timers (`internal:loop`'s
+    // `callLater`, as `node:net`'s socket timeouts), like Bun's native server: loading
+    // `node:timers` would load the fake-timer module and replace the global timers.
+    let call_later = {
+        let module = crate::js_runtime::host::loop_module(vm_of(rt))?;
+        let key = crate::js_runtime::name(rt, "callLater")?;
+        super::super::get(rt, module, key)?
+    };
+    let timer = call_this(rt, call_later, Value::UNDEFINED, &[every, check, Value::TRUE])?;
     let timer = invoke(rt, timer, &UNREF, &[])?;
     put(rt, server, &CHECKING_INTERVAL, timer)?;
     Ok(Value::UNDEFINED)

@@ -4,7 +4,8 @@
 //! listeners ([`super::Bound`] records in place of `installListeners`' closures).
 
 use abi::Value;
-use objects::{PyResult, Rt};
+use objects::string::{self, Str};
+use objects::{Gc, PyResult, Rt};
 
 use super::{
     CLOSE, Closure, DESTROY, DESTROYED, ERROR, HTTP_MESSAGE, Key, Receiver, TIMEOUT, WRITABLE, absent, bound,
@@ -450,12 +451,38 @@ fn normalize_server_name(rt: &mut Rt, options: Value, req: Value) -> PyResult<()
     let host = prop(rt, options, &HOST)?;
     let header = new_str(rt, "host")?;
     let header = invoke(rt, req, &GET_HEADER, &[header])?;
-    let name = if js_truthy(header) {
-        super::helper(rt, "serverName", &[host, header])?
-    } else {
-        super::helper(rt, "serverName", &[host, Value::UNDEFINED])?
-    };
+    let name = server_name(rt, host, header)?;
     put(rt, options, &SERVERNAME, name)
+}
+
+/// Node's `calculateServerName`: the `Host` header's host part (without brackets or port)
+/// or else `host`, and `''` for an IP address. A header that is not an ASCII string goes to
+/// the `internal:http` helper, which rejects a non-string and slices UTF-16 text.
+fn server_name(rt: &mut Rt, host: Value, header: Value) -> PyResult<Value> {
+    let name = if js_truthy(header) {
+        let Some(text) = Gc::<Str>::exact(header).filter(|&text| string::is_ascii(text)) else {
+            return super::helper(rt, "serverName", &[host, header]);
+        };
+        let bytes = string::narrow_units(&text).unwrap_or_default();
+        let part = match bytes.first() {
+            Some(b'[') => bytes.iter().position(|&b| b == b']').map_or(bytes, |end| &bytes[1..end]),
+            _ => bytes.split(|&b| b == b':').next().unwrap_or_default(),
+        };
+        if part.len() == bytes.len() {
+            header
+        } else {
+            // Copied out of the string before the allocation.
+            let part = String::from_utf8_lossy(part).into_owned();
+            new_str(rt, &part)?
+        }
+    } else {
+        host
+    };
+    if crate::js_runtime::node::net::family_of_value(rt, name)? == 0 {
+        Ok(name)
+    } else {
+        new_str(rt, "")
+    }
 }
 
 /// Node's `createSocket(req, options, cb)`.

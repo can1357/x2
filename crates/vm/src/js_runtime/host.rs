@@ -2324,6 +2324,15 @@ fn set_immediate(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     new_immediate(vm_of(rt), callback, args.get(1..).unwrap_or(&[]))
 }
 
+/// `clearInterval(target)` for natives that scheduled `target` with `callLater` (`node:http`'s
+/// connection checks), whatever the global `clearInterval` is now.
+///
+/// # Errors
+/// As `clearInterval`.
+pub(super) fn clear_timer_handle(rt: &mut Rt, target: Value) -> PyResult<()> {
+    clear_timer(rt, Value::UNDEFINED, &[target]).map(drop)
+}
+
 /// `clearTimeout`/`clearInterval`/`clearImmediate`: a handle, or a timeout's numeric id.
 fn clear_timer(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let target = arg(args, 0);

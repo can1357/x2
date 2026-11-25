@@ -623,8 +623,9 @@ fn is_ipv6(input: &str) -> bool {
     address.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
-/// The text of `value` (`${value}`) as an IP family: 0, 4 or 6.
-fn family_of_value(rt: &mut Rt, value: Value) -> PyResult<u8> {
+/// The text of `value` (`${value}`) as an IP family: 0, 4 or 6. `isIP` and `node:http`'s
+/// server-name check use it.
+pub(super) fn family_of_value(rt: &mut Rt, value: Value) -> PyResult<u8> {
     let shown = match Gc::<Str>::exact(value) {
         Some(text) => rust_text(text),
         None => {
