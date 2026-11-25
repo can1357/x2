@@ -1,7 +1,9 @@
 //! Overflow-check narrowing (after LuaJIT's induction-variable narrowing, jit-study.md §1.6).
 //!
 //! An `ADDOV`/`SUBOV`/`MULOV` whose result provably stays in the immediate int range becomes a
-//! plain `ADD`/`SUB`/`MUL`. Local operand bounds come from literals and nonnegative bit masks.
+//! plain `ADD`/`SUB`/`MUL`. A forward pass tracks intervals through bounded integer operations
+//! and signed guards against constants. It also makes `NEG`/`ABS` unchecked when the input
+//! cannot be `INT_MIN`.
 //!
 //! For a constant delta, a guard on `x` against an int bound `n` can also prove safety if it
 //! holds whenever the instruction runs: `x < n` gives `x + 1 <= n <= INT_MAX` (and `x + k` for
@@ -39,12 +41,9 @@ struct Bound {
     upper: bool,
 }
 
-/// The bounds an int compare guard establishes (each guard gives one upper and one lower).
+/// The bounds a signed integer guard establishes (one upper and one lower).
 fn bounds_of(buf: &IrBuf, at: IrRef) -> Option<[Bound; 2]> {
     let ins = buf.ins(at);
-    if !ins.t.is_guard() || buf.ty(ins.ref1()).base() != IrType::INT {
-        return None;
-    }
     let (a, b) = (ins.ref1(), ins.ref2());
     let (low, high, strict) = match ins.op() {
         IrOp::LT => (a, b, true),
@@ -53,6 +52,10 @@ fn bounds_of(buf: &IrBuf, at: IrRef) -> Option<[Bound; 2]> {
         IrOp::GE => (b, a, false),
         _ => return None,
     };
+    let t = buf.ty(a).base();
+    if !ins.t.is_guard() || !matches!(t, IrType::INT | IrType::I64) || buf.ty(b).base() != t {
+        return None;
+    }
     let bound = |x: IrRef, n: IrRef, upper: bool| Bound {
         at,
         x,
@@ -136,19 +139,22 @@ fn proven(
     })
 }
 
-/// Whether `x + delta` at `r` raises a counter in the loop body that a [`CounterBound`] keeps
-/// in range: `x` is the counter's pre-roll value (the body reads it as the previous
-/// iteration's) and `0 < delta <= step`.
+/// Whether `x + delta` at `r` moves a loop counter in its bounded direction by at most its
+/// step. The body reads `x` as the previous iteration's value.
 fn counted(buf: &IrBuf, loop_ref: Option<IrRef>, r: IrRef, x: IrRef, delta: i64) -> bool {
     loop_ref.is_some_and(|l| r > l)
         && buf
             .counter_bounds()
             .iter()
-            .any(|bound| bound.carried == x && 0 < delta && delta <= bound.step)
+            .any(|bound| {
+                bound.carried == x
+                    && delta.signum() == bound.step.signum()
+                    && delta.unsigned_abs() <= bound.step.unsigned_abs()
+            })
 }
 
 /// The slot `r` loads at the loop header: an `SLOAD`, or an `UNBOX` of one.
-fn header_slot(buf: &IrBuf, r: IrRef) -> Option<u32> {
+pub(super) fn header_slot(buf: &IrBuf, r: IrRef) -> Option<u32> {
     if r.is_const() {
         return None;
     }
@@ -159,90 +165,105 @@ fn header_slot(buf: &IrBuf, r: IrRef) -> Option<u32> {
     (ins.op() == IrOp::SLOAD).then_some(u32::from(ins.op1))
 }
 
-/// A loop counter of the pre-roll: slot `slot` loaded as `first` at the header and left as
-/// `last = first + step` in the loop snapshot.
+/// An `int` slot loaded as `first` at the header and left as `last = first + step`.
 #[derive(Clone, Copy, Debug)]
-struct Counter {
-    /// The slot.
-    slot: u32,
+pub(super) struct Counter {
     /// Its value at the header.
-    first: IrRef,
+    pub(super) first: IrRef,
     /// Its value at the end of the pre-roll.
-    last: IrRef,
-    /// The positive constant added.
-    step: i64,
+    pub(super) last: IrRef,
+    /// The nonzero signed change per iteration.
+    pub(super) step: i64,
+    /// Whether the update itself prevents wrapping.
+    checked: bool,
 }
 
-/// Bounds the loop counters that have no guard of their own (LuaJIT narrows only `FORL`
-/// counters), before `LOOP` is emitted: the pre-roll `[FIRST, invar)` ends with the loop
-/// snapshot `loopmap`.
+/// Finds counters with strict loop-invariant limits and guards other counters with the same
+/// step against overflow. The pre-roll `[FIRST, invar)` ends with the loop snapshot `loopmap`.
 ///
-/// A counter `i` (slot raised by a constant `k` per iteration) that a strict guard `i < n`
-/// with a loop-invariant `n` bounds in the pre-roll (and so in every body copy) keeps any
-/// other counter `s` raised by the same `k` in range: `s - i = c` stays the value it had at
-/// the header, so in the body `s + k <= (n - 1 + c) + k`. One pre-roll guard `c + n <= MAX -
-/// k + 1` (in `i64`, after the loop snapshot, which its exit restores; never copied into the
-/// body) makes every body `s + k` overflow-free; each is recorded as a [`CounterBound`] for
-/// [`narrow`]. Nothing happens in a pre-roll with a `CALLG` (it may rewrite the frame).
+/// If `i < n` and `s - i = c` stays constant, `s + step <= n - 1 + c + step`. For a
+/// descending counter `i > n`, `s + step >= n + 1 + c + step`. Guard `c + n` accordingly in
+/// `i64`, under the loop snapshot and before `LOOP`, and record the proof for [`narrow`].
+/// A `CALLG` may rewrite the frame, so it rules out both proofs.
 ///
 /// # Errors
 /// The buffer is full.
-pub fn bound_counters(buf: &mut IrBuf, invar: IrRef, loopmap: &[SnapEntry]) -> Result<(), IrError> {
+pub(super) fn bound_counters(
+    buf: &mut IrBuf,
+    invar: IrRef,
+    loopmap: &[SnapEntry],
+) -> Result<Vec<(Counter, IrRef)>, IrError> {
     let pre_roll = || (IrRef::FIRST.0..invar.0).map(IrRef);
     if buf.regsp_mode() || pre_roll().any(|r| buf.op(r) == IrOp::CALLG) {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let entry_of = |slot: u32| {
-        loopmap
-            .iter()
-            .find(|entry| !entry.is_frame() && !entry.is_store() && entry.slot() == slot)
-            .map(|entry| entry.value())
-    };
     let mut counters = Vec::new();
     for entry in loopmap {
         let last = entry.value();
-        let value = !entry.is_frame() && !entry.is_store() && !last.is_const();
-        if !value || last >= invar || buf.ty(last).base() != IrType::INT {
+        if entry.is_frame()
+            || entry.is_store()
+            || last.is_const()
+            || last >= invar
+            || buf.ty(last).base() != IrType::INT
+        {
             continue;
         }
         let ins = buf.ins(last);
-        if !matches!(ins.op(), IrOp::ADDOV | IrOp::ADD) {
-            continue;
-        }
-        let Some(step) = kint(buf, ins.ref2()).filter(|step| *step > 0) else {
+        let (a, b) = (ins.ref1(), ins.ref2());
+        let update = match ins.op() {
+            IrOp::ADDOV | IrOp::ADD => kint(buf, b)
+                .map(|k| (a, k))
+                .or_else(|| kint(buf, a).map(|k| (b, k))),
+            IrOp::SUBOV | IrOp::SUB => kint(buf, b).map(|k| (a, -k)),
+            _ => None,
+        };
+        let Some((first, step)) = update else {
             continue;
         };
-        let first = ins.ref1();
-        if header_slot(buf, first) == Some(entry.slot()) && buf.ty(first).base() == IrType::INT {
+        if step != 0 && header_slot(buf, first) == Some(entry.slot()) {
             counters.push(Counter {
-                slot: entry.slot(),
                 first,
                 last,
                 step,
+                checked: ins.t.is_guard(),
             });
         }
     }
-    // The loop-invariant bounds: constants and slots the loop leaves alone.
-    let fixed =
-        |n: IrRef| n.is_const() || header_slot(buf, n).is_some_and(|slot| entry_of(slot).is_none());
-    let guarded: Vec<(Counter, IrRef)> = pre_roll()
+    if counters.is_empty() {
+        return Ok(Vec::new());
+    }
+    let guarded: Vec<_> = pre_roll()
         .filter_map(|r| bounds_of(buf, r))
         .flatten()
-        .filter(|b| b.upper && b.strict && fixed(b.n))
+        .filter(|b| b.strict && fixed_slot(buf, loopmap, b.n))
         .filter_map(|b| {
-            let counter = counters.iter().find(|c| c.last == b.x)?;
+            let counter = counters.iter().find(|c| c.last == b.x && (c.step > 0) == b.upper)?;
+            if !counter.checked
+                && (!bound_suffices(buf, b, counter.step)
+                    || !pre_roll()
+                        .take_while(|&r| r < counter.last)
+                        .filter_map(|r| bounds_of(buf, r))
+                        .flatten()
+                        .any(|b| {
+                            b.x == counter.first
+                                && (counter.step > 0) == b.upper
+                                && bound_suffices(buf, b, counter.step)
+                        }))
+            {
+                // Both the pre-roll update and each body copy must be monotone.
+                return None;
+            }
             Some((*counter, b.n))
         })
         .collect();
-    for s in &counters {
+    for s in counters.iter().filter(|s| s.checked) {
         let Some(&(i, n)) = guarded
             .iter()
-            .find(|(i, _)| i.slot != s.slot && i.step == s.step)
+            .find(|(i, _)| i.last != s.last && i.step == s.step)
         else {
             continue;
         };
-        if guarded.iter().any(|(g, _)| g.slot == s.slot) {
-            // Guarded itself: the plain rule narrows it.
+        if guarded.iter().any(|(g, _)| g.last == s.last) {
             continue;
         }
         let wide = conv_mode(IrType::INT, IrType::I64);
@@ -254,57 +275,289 @@ pub fn bound_counters(buf: &mut IrBuf, invar: IrRef, loopmap: &[SnapEntry]) -> R
             None => buf.emit(IrOp::CONV, IrType::I64, n.0, wide)?,
         };
         let sum = buf.emit(IrOp::ADD, IrType::I64, c.0, nw.0)?;
-        let limit = buf.ki64(Value::INT_MAX - s.step + 1)?;
-        let guard = buf.emit(IrOp::LE, IrType::NIL.guarded(), sum.0, limit.0)?;
+        let (op, limit) = if s.step > 0 {
+            (IrOp::LE, Value::INT_MAX - s.step + 1)
+        } else {
+            (IrOp::GE, Value::INT_MIN - s.step - 1)
+        };
+        let limit = buf.ki64(limit)?;
+        let guard = buf.emit(op, IrType::NIL.guarded(), sum.0, limit.0)?;
         buf.add_counter_bound(CounterBound {
             carried: s.last,
             step: s.step,
             guard,
         });
     }
-    Ok(())
+    Ok(guarded)
 }
 
-/// Bounds of an `int` operand at `at`. A body use of a pre-roll PHI left operand sees the
-/// carried value, not necessarily the result of its defining instruction.
-fn int_bounds(
-    buf: &IrBuf,
+/// Whether a constant or a load from an unchanged header slot keeps its value.
+pub(super) fn fixed_slot(buf: &IrBuf, loopmap: &[SnapEntry], r: IrRef) -> bool {
+    r.is_const()
+        || header_slot(buf, r).is_some_and(|slot| {
+            !loopmap.iter().any(|e| !e.is_frame() && !e.is_store() && e.slot() == slot)
+        })
+}
+
+/// Whether a pre-roll guard already establishes that one of the given indices is nonnegative.
+pub(super) fn dominated_nonnegative(buf: &IrBuf, invar: IrRef, indices: [IrRef; 3]) -> bool {
+    (IrRef::FIRST.0..invar.0)
+        .map(IrRef)
+        .filter_map(|r| bounds_of(buf, r))
+        .flatten()
+        .any(|b| {
+            !b.upper
+                && indices.contains(&b.x)
+                && integer_constant(buf, b.n).is_some_and(|k| k >= -i64::from(b.strict))
+        })
+}
+
+type Interval = [i64; 2];
+
+const INT_RANGE: Interval = [Value::INT_MIN, Value::INT_MAX];
+const I64_RANGE: Interval = [i64::MIN, i64::MAX];
+
+fn range_of_type(t: IrType) -> Interval {
+    match t {
+        IrType::INT => INT_RANGE,
+        IrType::I32 => [i64::from(i32::MIN), i64::from(i32::MAX)],
+        IrType::U32 => [0, i64::from(u32::MAX)],
+        IrType::U16 => [0, i64::from(u16::MAX)],
+        IrType::U8 => [0, i64::from(u8::MAX)],
+        IrType::BOOL => [0, 1],
+        _ => I64_RANGE,
+    }
+}
+
+fn intersect([a, b]: Interval, [c, d]: Interval) -> Option<Interval> {
+    let (lo, hi) = (a.max(c), b.min(d));
+    (lo <= hi).then_some([lo, hi])
+}
+
+/// An immediate integer constant, in its mathematical rather than register representation.
+pub(super) fn integer_constant(buf: &IrBuf, r: IrRef) -> Option<i64> {
+    match buf.op(r) {
+        IrOp::KINT => kint(buf, r),
+        IrOp::KI64 => Some(buf.payload(r) as i64),
+        _ => None,
+    }
+}
+
+fn interval_of(buf: &IrBuf, intervals: &[Interval], r: IrRef) -> Interval {
+    if r.is_const() {
+        integer_constant(buf, r).map_or_else(|| range_of_type(buf.ty(r).base()), |k| [k; 2])
+    } else {
+        intervals[usize::from(r.ins_number())]
+    }
+}
+
+/// A successful signed guard against a constant refines the bounded value.
+fn guard_interval(buf: &IrBuf, b: Bound, range: Interval) -> Interval {
+    let Some(k) = integer_constant(buf, b.n) else {
+        return range;
+    };
+    let one = i64::from(b.strict);
+    let trim = if b.upper {
+        [i64::MIN, k.saturating_sub(one)]
+    } else {
+        [k.saturating_add(one), i64::MAX]
+    };
+    intersect(range, trim).unwrap_or(range)
+}
+
+/// Mathematical endpoints, before either wrapping or the overflow guard.
+fn arithmetic(op: IrOp, [a, b]: Interval, [c, d]: Interval) -> [i128; 2] {
+    let (a, b, c, d) = (i128::from(a), i128::from(b), i128::from(c), i128::from(d));
+    match op {
+        IrOp::ADD | IrOp::ADDOV => [a + c, b + d],
+        IrOp::SUB | IrOp::SUBOV => [a - d, b - c],
+        _ => {
+            let (ac, ad, bc, bd) = (a * c, a * d, b * c, b * d);
+            [ac.min(ad).min(bc).min(bd), ac.max(ad).max(bc).max(bd)]
+        }
+    }
+}
+
+/// Checked arithmetic only reaches its users on success; plain arithmetic may wrap.
+fn arithmetic_interval([lo, hi]: [i128; 2], range: Interval, checked: bool) -> Interval {
+    let [min, max] = range.map(i128::from);
+    if lo >= min && hi <= max {
+        [lo as i64, hi as i64]
+    } else if checked && lo <= max && hi >= min {
+        [lo.max(min) as i64, hi.min(max) as i64]
+    } else {
+        range
+    }
+}
+
+/// Widths are across all iterations, whereas the interval pass also knows the current
+/// definition and any guards passed at this point in the trace.
+fn range_of_width(t: IrType, w: Width) -> Interval {
+    let range = range_of_type(t);
+    let width = match w {
+        Width::U31 => [0, i64::from(i32::MAX)],
+        Width::I32 => range_of_type(IrType::I32),
+        Width::U32 => range_of_type(IrType::U32),
+        Width::Int47 => INT_RANGE,
+        _ => return range,
+    };
+    intersect(range, width).unwrap_or(range)
+}
+
+fn eval_interval(buf: &IrBuf, intervals: &[Interval], r: IrRef, width: Width) -> Interval {
+    let ins = buf.ins(r);
+    let t = ins.t.base();
+    let range = range_of_width(t, width);
+    if !matches!(t, IrType::INT | IrType::I64) {
+        return range;
+    }
+    let a = || interval_of(buf, intervals, ins.ref1());
+    let b = || interval_of(buf, intervals, ins.ref2());
+    let positive = || integer_constant(buf, ins.ref2()).filter(|&k| k > 0);
+    let derived = match ins.op() {
+        IrOp::CONV
+            if matches!(
+                conv_src(ins.op2).base(),
+                IrType::INT | IrType::I64 | IrType::I32 | IrType::U32
+                    | IrType::U16 | IrType::U8 | IrType::BOOL
+            ) =>
+        {
+            a()
+        }
+        IrOp::CLZ | IrOp::CTZ => [0, i64::from(ins.op2)],
+        IrOp::BAND => [a(), b()]
+            .into_iter()
+            .filter(|&[lo, _]| lo >= 0)
+            .fold(range, |[_, hi], [_, upper]| [0, hi.min(upper)]),
+        IrOp::MOD => positive().map_or(range, |k| [0, k - 1]),
+        IrOp::PSAR => positive().map_or(range, |k| a().map(|x| x >> k.min(63))),
+        IrOp::FLOORDIV => positive().map_or(range, |k| a().map(|x| x.div_euclid(k))),
+        IrOp::MIN => {
+            let ([lo, hi], [bl, bh]) = (a(), b());
+            [lo.min(bl), hi.min(bh)]
+        }
+        IrOp::MAX => {
+            let ([lo, hi], [bl, bh]) = (a(), b());
+            [lo.max(bl), hi.max(bh)]
+        }
+        IrOp::NEG | IrOp::ABS => {
+            let [lo, hi] = a().map(i128::from);
+            let ends = if ins.op() == IrOp::NEG {
+                [-hi, -lo]
+            } else if lo >= 0 {
+                [lo, hi]
+            } else if hi <= 0 {
+                [-hi, -lo]
+            } else {
+                [0, (-lo).max(hi)]
+            };
+            arithmetic_interval(ends, range, t == IrType::INT && ins.t.is_guard())
+        }
+        _ => return range,
+    };
+    intersect(range, derived).unwrap_or(range)
+}
+
+fn narrow_arithmetic(
+    buf: &mut IrBuf,
+    refs: &[IrRef],
+    bounds: &[Bound],
     phis: &[(IrRef, IrRef)],
     loop_ref: Option<IrRef>,
-    at: IrRef,
-    r: IrRef,
-) -> [i64; 2] {
-    if let Some(k) = kint(buf, r) {
-        return [k, k];
-    }
-    let ins = buf.ins(r);
-    if ins.op() == IrOp::BAND
-        && !loop_ref.is_some_and(|l| r < l && at > l && phis.iter().any(|&(left, _)| left == r))
-    {
-        for mask in [ins.ref1(), ins.ref2()] {
-            if let Some(k) = kint(buf, mask).filter(|&k| k >= 0) {
-                return [0, k];
+    widths: &[Width],
+) -> usize {
+    let mut intervals = vec![I64_RANGE; widths.len()];
+    let mut count = 0;
+    let mut guards = bounds.iter().peekable();
+    for &r in refs {
+        let ins = buf.ins(r);
+        let op = ins.op();
+        if Some(r) == loop_ref {
+            for &(left, right) in phis {
+                let i = usize::from(left.ins_number());
+                let t = buf.ty(left).base();
+                if !matches!(t, IrType::INT | IrType::I64) {
+                    continue;
+                }
+                // Join the pre-roll value with every possible back-edge value. The width
+                // is already stable across iterations; guards in the body also hold at
+                // the back edge, but must not refine the pre-roll result itself.
+                let mut back = if right.is_const() {
+                    interval_of(buf, &intervals, right)
+                } else {
+                    range_of_width(t, widths[usize::from(right.ins_number())])
+                };
+                for &b in guards.clone().filter(|b| b.x == right) {
+                    back = guard_interval(buf, b, back);
+                }
+                let [lo, hi] = intervals[i];
+                intervals[i] = [lo.min(back[0]), hi.max(back[1])];
             }
         }
-    }
-    [Value::INT_MIN, Value::INT_MAX]
-}
-
-fn bounds_fit(op: IrOp, [a_min, a_max]: [i64; 2], [b_min, b_max]: [i64; 2]) -> bool {
-    // Int payload bounds leave room for sums and differences in i64, but not products.
-    match op {
-        IrOp::ADDOV => a_min + b_min >= Value::INT_MIN && a_max + b_max <= Value::INT_MAX,
-        IrOp::SUBOV => a_min - b_max >= Value::INT_MIN && a_max - b_min <= Value::INT_MAX,
-        IrOp::MULOV => {
-            let range = i128::from(Value::INT_MIN)..=i128::from(Value::INT_MAX);
-            [a_min, a_max].into_iter().all(|a| {
-                [b_min, b_max]
-                    .into_iter()
-                    .all(|b| range.contains(&(i128::from(a) * i128::from(b))))
-            })
+        while let Some(&b) = guards.next_if(|b| b.at == r) {
+            if !b.x.is_const() {
+                let i = usize::from(b.x.ins_number());
+                intervals[i] = guard_interval(buf, b, intervals[i]);
+            }
         }
-        _ => unreachable!("expected overflow-checking arithmetic"),
+        let i = usize::from(r.ins_number());
+        let t = ins.t.base();
+        let int = t == IrType::INT;
+        let a = ins.ref1();
+        let b = ins.ref2();
+        let mut replacement = None;
+        intervals[i] = match op {
+            IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::ADDOV | IrOp::SUBOV | IrOp::MULOV
+                if int || t == IrType::I64 =>
+            {
+                let plain = match op {
+                    IrOp::ADDOV => Some(IrOp::ADD),
+                    IrOp::SUBOV => Some(IrOp::SUB),
+                    IrOp::MULOV => Some(IrOp::MUL),
+                    _ => None,
+                };
+                let ends = arithmetic(
+                    op,
+                    interval_of(buf, &intervals, a),
+                    interval_of(buf, &intervals, b),
+                );
+                if int && let Some(plain) = plain {
+                    let delta_proof = || {
+                        let step = match op {
+                            IrOp::ADDOV => kint(buf, b)
+                                .map(|k| (a, k))
+                                .or_else(|| kint(buf, a).map(|k| (b, k))),
+                            IrOp::SUBOV => kint(buf, b).map(|k| (a, -k)),
+                            _ => None,
+                        };
+                        step.is_some_and(|(x, delta)| {
+                            proven(buf, bounds, phis, loop_ref, r, x, delta)
+                                || counted(buf, loop_ref, r, x, delta)
+                        })
+                    };
+                    if ends[0] >= i128::from(Value::INT_MIN) && ends[1] <= i128::from(Value::INT_MAX)
+                        || delta_proof()
+                    {
+                        replacement = Some(plain);
+                    }
+                }
+                arithmetic_interval(ends, range_of_type(t), plain.is_some())
+            }
+            IrOp::NEG | IrOp::ABS if int && ins.t.is_guard() => {
+                if interval_of(buf, &intervals, a)[0] > Value::INT_MIN {
+                    replacement = Some(op);
+                }
+                eval_interval(buf, &intervals, r, widths[i])
+            }
+            _ => eval_interval(buf, &intervals, r, widths[i]),
+        };
+        if let Some(op) = replacement && let Some(slot) = buf.ins_mut(r) {
+            slot.o = op as u8;
+            slot.t = slot.t.without(IrType::GUARD);
+            count += 1;
+        }
     }
+    count
 }
 
 /// Narrows provably safe `int` arithmetic and conversions before sinking and assembly;
@@ -326,46 +579,10 @@ pub fn narrow(buf: &mut IrBuf) -> usize {
         .filter(|ins| ins.op() == IrOp::PHI)
         .map(|ins| (ins.ref1(), ins.ref2()))
         .collect();
-    let mut narrowed = Vec::new();
-    for &r in &refs {
-        let ins = buf.ins(r);
-        if ins.t.base() != IrType::INT {
-            continue;
-        }
-        let op = ins.op();
-        let plain = match op {
-            IrOp::ADDOV => IrOp::ADD,
-            IrOp::SUBOV => IrOp::SUB,
-            IrOp::MULOV => IrOp::MUL,
-            _ => continue,
-        };
-        let (a, b) = (ins.ref1(), ins.ref2());
-        let operand_bounds = |x| int_bounds(buf, &phis, loop_ref, r, x);
-        let delta_proof = || {
-            let step = match op {
-                IrOp::ADDOV => kint(buf, b)
-                    .map(|k| (a, k))
-                    .or_else(|| kint(buf, a).map(|k| (b, k))),
-                IrOp::SUBOV => kint(buf, b).map(|k| (a, -k)),
-                _ => None,
-            };
-            step.is_some_and(|(x, delta)| {
-                proven(buf, &bounds, &phis, loop_ref, r, x, delta)
-                    || counted(buf, loop_ref, r, x, delta)
-            })
-        };
-        if bounds_fit(op, operand_bounds(a), operand_bounds(b)) || delta_proof() {
-            narrowed.push((r, plain));
-        }
-    }
-    for &(r, plain) in &narrowed {
-        if let Some(slot) = buf.ins_mut(r) {
-            slot.o = plain as u8;
-            slot.t = slot.t.without(IrType::GUARD);
-        }
-    }
-    let mut changed = !narrowed.is_empty();
-    let count = narrowed.len() + narrow_conv_guards(buf, &refs, &phis, &mut changed);
+    let widths = widths(buf, &refs, &phis);
+    let count = narrow_arithmetic(buf, &refs, &bounds, &phis, loop_ref, &widths);
+    let mut changed = count != 0;
+    let count = count + narrow_conv_guards(buf, &refs, &phis, &widths, &mut changed);
     if changed {
         buf.rebuild_chains();
     }
@@ -548,19 +765,11 @@ fn eval_width(buf: &IrBuf, widths: &[Width], r: IrRef) -> Width {
     }
 }
 
-/// Propagates width facts across instructions and `PHI`s (fixed point) and eliminates
-/// provably redundant `CONV i64.int` range guards as well as redundant `i64 -> i32/u32 -> i64`
-/// sign/zero-extension chains whose input already satisfies that width across the loop.
-fn narrow_conv_guards(
-    buf: &mut IrBuf,
-    refs: &[IrRef],
-    phis: &[(IrRef, IrRef)],
-    changed: &mut bool,
-) -> usize {
+/// Propagates width facts across instructions and `PHI`s to a fixed point.
+fn widths(buf: &IrBuf, refs: &[IrRef], phis: &[(IrRef, IrRef)]) -> Vec<Width> {
     let n = (buf.nins().0 - REF_BIAS) as usize;
     let mut widths = vec![Width::Unknown; n];
-    // Seed non-PHI definitions and iterate until PHI joins stabilize.
-    for _ in 0..8 {
+    loop {
         let mut updated = false;
         for &r in refs {
             let idx = (r.0 - REF_BIAS) as usize;
@@ -589,6 +798,18 @@ fn narrow_conv_guards(
             break;
         }
     }
+    widths
+}
+
+/// Eliminates redundant range guards and sign/zero-extension chains whose input already
+/// satisfies the required width across the loop.
+fn narrow_conv_guards(
+    buf: &mut IrBuf,
+    refs: &[IrRef],
+    phis: &[(IrRef, IrRef)],
+    widths: &[Width],
+    changed: &mut bool,
+) -> usize {
     let mut count = 0;
     for &r in refs {
         let ins = buf.ins(r);
@@ -597,7 +818,7 @@ fn narrow_conv_guards(
         }
         let mode = ins.op2;
         if mode == conv_mode(IrType::I64, IrType::INT) && ins.t.is_guard() {
-            if width_of(buf, &widths, ins.ref1()).fits_int() {
+            if width_of(buf, widths, ins.ref1()).fits_int() {
                 if let Some(slot) = buf.ins_mut(r) {
                     slot.t = slot.t.without(IrType::GUARD);
                     *changed = true;
@@ -627,7 +848,7 @@ fn narrow_conv_guards(
                 continue;
             }
             let x = mid_ins.ref1();
-            let xw = width_of(buf, &widths, x);
+            let xw = width_of(buf, widths, x);
             let redundant = if want_i32 { xw.is_i32() } else { xw.is_u32() };
             if redundant && !x.is_const() {
                 // Only replace uses in the same section if `x` is a PHI operand (in the body,
@@ -919,10 +1140,10 @@ snap 0 ins 0002 pc 0 top 2 depth 0 flags 0 count 0 mcofs 0 [ ]
 snap 1 ins 0008 pc 1 top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0006 1:0007 ]
 ";
         let mut buf = parsed(text);
-        assert_eq!(narrow(&mut buf), 2);
+        assert_eq!(narrow(&mut buf), 3);
         assert_eq!(buf.op(IrRef(REF_BIAS + 4)), IrOp::ADD);
         assert_eq!(buf.op(IrRef(REF_BIAS + 6)), IrOp::SUB);
-        assert_eq!(buf.op(IrRef(REF_BIAS + 7)), IrOp::ADDOV);
+        assert_eq!(buf.op(IrRef(REF_BIAS + 7)), IrOp::ADD);
     }
 
     #[test]
@@ -976,6 +1197,71 @@ snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
     }
 
     #[test]
+    fn bounded_division_bits_and_arithmetic_feed_later_checks() {
+        let mut buf = parsed("trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 256
+k K006 i64 KI64 8
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 i64 CONV 0002 int.i64
+0004 i64 CLZ 0003 #64
+0005 > int CONV 0004 i64.int
+0006 i64 CTZ 0003 #32
+0007 > int CONV 0006 i64.int
+0008 u32 CONV 0003 i64.u32
+0009 int CONV 0008 u32.int
+0010 > int MOD 0002 K004
+0011 > int PSAR 0002 K006
+0012 > int FLOORDIV 0002 K004
+0013 int MIN 0009 0010
+0014 int MAX 0011 0012
+0015 > int ABS 0014
+0016 > int NEG 0002
+0017 int ADD 0005 0007
+0018 > int MULOV 0017 0013
+0019 > int ADDOV 0018 0015
+0020 > int SUBOV 0019 0009
+0021 > int MULOV 0009 0009
+");
+        assert_eq!(narrow(&mut buf), 6);
+        verify(&buf, None).expect("narrowed verifies");
+        let ins = |n| buf.ins(IrRef(REF_BIAS + n));
+        assert!(!ins(15).t.is_guard());
+        assert!(ins(16).t.is_guard());
+        for (n, op) in [(18, IrOp::MUL), (19, IrOp::ADD), (20, IrOp::SUB), (21, IrOp::MULOV)] {
+            assert_eq!(ins(n).op(), op);
+        }
+    }
+
+    #[test]
+    fn only_dominating_signed_guards_exclude_int_min() {
+        let mut buf = parsed(&format!("trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT {}
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > int ABS 0002
+0004 > nil LT K004 0002
+0005 > int NEG 0002
+0006 > int ABS 0002
+", Value::INT_MIN));
+        assert_eq!(narrow(&mut buf), 2);
+        verify(&buf, None).expect("narrowed verifies");
+        assert!(buf.ty(IrRef(REF_BIAS + 3)).is_guard());
+        assert!(!buf.ty(IrRef(REF_BIAS + 5)).is_guard());
+        assert!(!buf.ty(IrRef(REF_BIAS + 6)).is_guard());
+    }
+
+    #[test]
     fn a_pre_roll_mask_does_not_bound_the_carried_value() {
         let text = "trace 1 start 0
 k K001 none KPRI
@@ -1001,6 +1287,33 @@ snap 1 ins 0005 pc 0 top 2 depth 0 flags 0 count 0 mcofs 0 [ 0:0003 1:0004 ]
         let body = buf.ins(IrRef(REF_BIAS + 6));
         assert_eq!(body.op(), IrOp::ADDOV);
         assert!(body.t.is_guard());
+    }
+
+    #[test]
+    fn both_phi_inputs_must_exclude_int_min() {
+        let text = format!("trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT {}
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > + int SLOAD #0 #0x1
+0003 > nil GT 0002 K004
+snap 1 ins 0004 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ 0:0002 ]
+0004 > nil LOOP
+0005 > int ABS 0002
+0006 + int BNOT 0002
+0007 > nil GT 0006 K004
+0008 int PHI 0002 0006
+", Value::INT_MIN);
+        for (back, expected) in [("> nil GT 0006 K004", 1), ("nil NOP", 0)] {
+            let mut buf = parsed(&text.replace("> nil GT 0006 K004", back));
+            assert_eq!(narrow(&mut buf), expected);
+            assert_eq!(buf.ty(IrRef(REF_BIAS + 5)).is_guard(), expected == 0);
+            verify(&buf, None).expect("narrowed verifies");
+        }
     }
 
     /// Memory as aligned words.
@@ -1045,9 +1358,9 @@ snap 2 ins 0006 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 2:0005 ]
 snap 3 ins 0008 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 2:0005 ]
 ";
 
-    /// [`COUNT_PRE_ROLL`] after loop optimisation, and narrowed too; both verified.
-    fn count_loops() -> (IrBuf, IrBuf) {
-        let mut looped = parsed(COUNT_PRE_ROLL);
+    /// The recorded counter trace after loop optimisation, and narrowed too; both verified.
+    fn count_loops(text: &str) -> (IrBuf, IrBuf) {
+        let mut looped = parsed(text);
         let mut opt = crate::opt::Opt::new();
         let result = crate::opt::loop_::optimize(&mut looped, &mut opt);
         result.expect("loops");
@@ -1060,7 +1373,7 @@ snap 3 ins 0008 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 2:0005 ]
 
     #[test]
     fn a_counter_in_step_with_a_bounded_one_is_narrowed_in_the_body() {
-        let (looped, narrowed) = count_loops();
+        let (looped, narrowed) = count_loops(COUNT_PRE_ROLL);
         let text = crate::ir::dump::dump(&narrowed);
         let l = narrowed.chain(IrOp::LOOP);
         // One pre-roll guard on `s - i + n`, then no overflow check left in the body.
@@ -1079,8 +1392,26 @@ snap 3 ins 0008 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0003 2:0005 ]
     }
 
     #[test]
+    fn counters_decreasing_together_lose_their_body_underflow_checks() {
+        let plain = COUNT_PRE_ROLL.replace("ADDOV", "SUBOV").replace("nil LT", "nil GT");
+        let (_, narrowed) = count_loops(&plain);
+        let lp = narrowed.chain(IrOp::LOOP);
+        let [bound] = narrowed.counter_bounds() else {
+            panic!("expected one counter bound\n{}", crate::ir::dump::dump(&narrowed));
+        };
+        assert_eq!(bound.step, -1);
+        assert!(bound.guard < lp && narrowed.op(bound.guard) == IrOp::GE);
+        assert!(
+            narrowed
+                .inst_refs()
+                .filter(|r| *r > lp)
+                .all(|r| narrowed.op(r) != IrOp::SUBOV)
+        );
+    }
+
+    #[test]
     fn narrowed_counters_agree_with_checked_ones() {
-        let (looped, narrowed) = count_loops();
+        let (looped, narrowed) = count_loops(COUNT_PRE_ROLL);
         let config = Config {
             base: 0x1000,
             th: 0x2000,

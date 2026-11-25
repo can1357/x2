@@ -470,6 +470,8 @@ fn arithmetic(rec: &mut Recorder, insn: &Insn, op: u32, x: Operand, y: Operand) 
         JS_OP_MUL => rec.emit(IrOp::MUL, IrType::FLT, fx.0, fy.0),
         // IEEE division: `x / 0` is an infinity or `NaN`, no guard.
         JS_OP_DIV => rec.emit(IrOp::DIV, IrType::FLT, fx.0, fy.0),
+        // Even for constant exponents, powf need not round like MUL or SQRT. A cube
+        // introduces an additional rounding, and a bare sqrt also changes -0 and -infinity.
         _ => helpers::call(rec, helpers::JS_POW, &[fx, fy]),
     }
 }

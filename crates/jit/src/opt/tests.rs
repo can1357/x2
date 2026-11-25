@@ -290,7 +290,65 @@ k K014 i64 KI64 31
 0004 > int PSAR 0002 K010
 0005 i64 CONV 0002 int.i64
 0006 i64 BAND 0005 K012
-0007 > i64 PSAR 0005 K014
+0007 i64 BSAR 0005 K014
+",
+    );
+    check(&input, &expected);
+}
+
+#[test]
+fn constant_python_right_shifts_saturate_and_reassociate() {
+    let consts = "k K004 i64 KI64 70
+k K006 i64 KI64 2
+";
+    let input = trace(
+        consts,
+        "0002 > int SLOAD #0 #0x1
+0003 i64 CONV 0002 int.i64
+0004 > i64 PSAR 0003 K004
+0005 > i64 PSAR 0004 K006
+0006 > int PSAR 0002 K004
+",
+    );
+    let expected = trace(
+        &format!("{consts}k K008 i64 KI64 63\n"),
+        "0002 > int SLOAD #0 #0x1
+0003 i64 CONV 0002 int.i64
+0004 i64 BSAR 0003 K008
+0005 > int PSAR 0002 K004
+",
+    );
+    check(&input, &expected);
+}
+
+#[test]
+fn power_of_two_multipliers_become_shifts() {
+    let consts = "k K004 i64 KI64 16
+k K006 i64 KI64 6
+k K008 i64 KI64 -16
+k K010 i64 KI64 2
+k K012 int KINT 16
+";
+    let input = trace(
+        consts,
+        "0002 > int SLOAD #0 #0x1
+0003 i64 CONV 0002 int.i64
+0004 i64 MUL 0003 K004
+0005 i64 MUL 0003 K006
+0006 i64 MUL 0003 K008
+0007 i64 MUL 0003 K010
+0008 > int MULOV 0002 K012
+",
+    );
+    let expected = trace(
+        &format!("{consts}k K014 i64 KI64 4\n"),
+        "0002 > int SLOAD #0 #0x1
+0003 i64 CONV 0002 int.i64
+0004 i64 BSHL 0003 K014
+0005 i64 MUL 0003 K006
+0006 i64 NEG 0004
+0007 i64 ADD 0003 0003
+0008 > int MULOV 0002 K012
 ",
     );
     check(&input, &expected);
@@ -313,7 +371,7 @@ fn reciprocal_omits_sign_correction_only_for_nonnegative_dividends() {
 }
 
 #[test]
-fn reciprocal_divisors_share_the_floor_quotient() {
+fn constant_divisors_share_the_floor_quotient() {
     for (t, min, max) in [
         (IrType::INT, Value::INT_MIN, Value::INT_MAX),
         (IrType::I64, i64::MIN, i64::MAX),
@@ -329,7 +387,12 @@ fn reciprocal_divisors_share_the_floor_quotient() {
             max - 1,
             max,
         ];
-        for d in divisors {
+        for d in divisors
+            .into_iter()
+            .flat_map(|d| [d, -d])
+            .chain([-2, min])
+        {
+            let magnitude = i128::from(d).abs();
             let mut buf = IrBuf::new(1, 0, 0, 0);
             buf.snapshot(1, 16, 0, 0, &[]).expect("room");
             let (x, k) = if t == IrType::INT {
@@ -365,8 +428,8 @@ fn reciprocal_divisors_share_the_floor_quotient() {
                     .inst_refs()
                     .filter(|&r| folded.op(r) == IrOp::UMULH)
                     .count(),
-                1,
-                "divisor {d}: one multiply-high for // and %",
+                usize::from(!d.unsigned_abs().is_power_of_two()),
+                "divisor {d}: at most one multiply-high for // and %",
             );
             assert!(
                 !folded
@@ -379,30 +442,34 @@ fn reciprocal_divisors_share_the_floor_quotient() {
 
             // Check both signed bounds, the first and last interior multiples, and each
             // side of the origin. `min / d` can round past the signed range when multiplied.
-            let lo = (min.div_euclid(d) + 1) * d;
-            let hi = max.div_euclid(d) * d;
+            let lo = (i128::from(min).div_euclid(magnitude) + 1) * magnitude;
+            let hi = i128::from(max).div_euclid(magnitude) * magnitude;
             let dividends = [
-                min,
-                min + 1,
+                i128::from(min),
+                i128::from(min) + 1,
                 lo - 1,
                 lo,
                 lo + 1,
-                -d - 1,
-                -d,
-                -d + 1,
+                -magnitude - 1,
+                -magnitude,
+                -magnitude + 1,
                 -1,
                 0,
                 1,
-                d - 1,
-                d,
-                d.saturating_add(1),
+                magnitude - 1,
+                magnitude,
+                magnitude + 1,
                 hi - 1,
                 hi,
-                hi.saturating_add(1),
-                max - 1,
-                max,
+                hi + 1,
+                i128::from(max) - 1,
+                i128::from(max),
             ];
-            for x in dividends.into_iter().filter(|x| (min..=max).contains(x)) {
+            for x in dividends
+                .into_iter()
+                .filter_map(|x| i64::try_from(x).ok())
+                .filter(|x| (min..=max).contains(x))
+            {
                 let frame = [if t == IrType::INT {
                     Value::int(x).expect("immediate").to_bits()
                 } else {
@@ -419,10 +486,12 @@ fn reciprocal_divisors_share_the_floor_quotient() {
                     } else {
                         Value::from_bits(slot.bits).as_int()
                     };
+                    let r = x % d;
+                    let adjust = r != 0 && (r < 0) != (d < 0);
                     let expected = if op == IrOp::FLOORDIV {
-                        x.div_euclid(d)
+                        x / d - i64::from(adjust)
                     } else {
-                        x.rem_euclid(d)
+                        r + if adjust { d } else { 0 }
                     };
                     assert_eq!(actual, expected, "{t:?}: {x} {op:?} {d}");
                 }
@@ -586,6 +655,111 @@ k K018 flt KFLT 0xc000000000000000
 }
 
 #[test]
+fn float_sign_and_rounding_folds_preserve_nan_and_signed_zero() {
+    let consts = "k K004 int KINT 0
+k K006 flt KFLT 0xbff0000000000000
+k K008 flt KFLT 0x8000000000000000
+k K010 flt KFLT 0x0
+";
+    let input = trace(
+        consts,
+        "0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 > nil NE 0003 K004
+0005 flt CONV 0002 int.flt
+0006 flt CONV 0003 int.flt
+0007 flt MUL 0005 K006
+0008 flt DIV 0006 K006
+0009 flt MUL 0007 0008
+0010 flt DIV 0007 0008
+0011 flt ADD 0005 0008
+0012 flt SUB 0005 0008
+0013 flt FPMATH 0005 floor
+0014 flt FPMATH 0005 ceil
+0015 flt FPMATH 0005 trunc
+0016 > flt SLOAD #2 #0x1
+0017 flt FPMATH 0016 floor
+0018 flt FPMATH 0017 floor
+0019 flt FPMATH 0016 sqrt
+0020 flt FPMATH 0019 sqrt
+0021 flt MUL 0016 K006
+0022 flt DIV 0016 K006
+0023 flt MIN 0016 K008
+0024 flt MIN 0023 K010
+",
+    );
+    let expected = trace(
+        consts,
+        "0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 > nil NE 0003 K004
+0005 flt CONV 0002 int.flt
+0006 flt CONV 0003 int.flt
+0007 flt NEG 0005
+0008 flt NEG 0006
+0009 flt MUL 0006 0005
+0010 flt DIV 0005 0006
+0011 flt SUB 0005 0006
+0012 flt ADD 0006 0005
+0013 > flt SLOAD #2 #0x1
+0014 flt FPMATH 0013 floor
+0015 flt FPMATH 0013 sqrt
+0016 flt FPMATH 0015 sqrt
+0017 flt MUL 0013 K006
+0018 flt MIN 0013 K008
+",
+    );
+    check(&input, &expected);
+}
+
+#[test]
+fn wrapping_arithmetic_and_bitwise_identities() {
+    let consts = "k K004 i64 KI64 3
+k K006 i64 KI64 5
+k K008 i64 KI64 0
+";
+    let input = trace(
+        consts,
+        "0002 i64 XLOAD 0000 #0x3
+0003 i64 XLOAD 0001 #0x3
+0004 i64 BOR 0002 0003
+0005 i64 BAND 0004 0002
+0006 i64 BAND 0002 0003
+0007 i64 BOR 0006 0003
+0008 i64 SUB 0002 0003
+0009 i64 ADD 0008 0003
+0010 i64 ADD 0002 0003
+0011 i64 SUB 0010 0003
+0012 > nil EQ 0008 K008
+0013 i64 MUL 0002 K004
+0014 i64 MUL 0013 K006
+0015 i64 MIN 0002 K006
+0016 i64 MIN 0015 K004
+0017 i64 MAX 0002 K004
+0018 i64 MAX 0017 K006
+",
+    );
+    let expected = trace(
+        &format!("{consts}k K010 i64 KI64 15\n"),
+        "0002 i64 XLOAD 0000 #0x3
+0003 i64 XLOAD 0001 #0x3
+0004 i64 BOR 0003 0002
+0005 i64 BAND 0003 0002
+0006 i64 SUB 0002 0003
+0007 i64 ADD 0003 0002
+0008 > nil EQ 0003 0002
+0009 i64 MUL 0002 K004
+0010 i64 MUL 0002 K010
+0011 i64 MIN 0002 K006
+0012 i64 MIN 0002 K004
+0013 i64 MAX 0002 K004
+0014 i64 MAX 0002 K006
+",
+    );
+    check(&input, &expected);
+}
+
+#[test]
 fn compares_are_canonical_and_conversions_chain() {
     let consts = "k K004 int KINT 5
 ";
@@ -616,6 +790,93 @@ fn compares_are_canonical_and_conversions_chain() {
 0007 flt CONV 0003 int.flt
 0008 > nil GT 0003 0002
 0009 i64 CONV 0002 int.i64
+",
+    );
+    check(&input, &expected);
+}
+
+#[test]
+fn compares_through_injective_conversions() {
+    let consts = "k K004 flt KFLT 0x4014000000000000
+k K006 flt KFLT 0x4016000000000000
+";
+    let input = trace(
+        consts,
+        "0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 i64 CONV 0002 int.i64
+0005 i64 CONV 0003 int.i64
+0006 > nil ULT 0004 0005
+0007 flt CONV 0002 int.flt
+0008 > nil UGE 0007 K004
+0009 > nil GT K006 0007
+0010 i64 XLOAD 0000 #0x3
+0011 i64 XLOAD 0001 #0x3
+0012 > int CONV 0010 i64.int
+0013 > int CONV 0011 i64.int
+0014 > nil EQ 0012 0013
+0015 > nil GE 0012 0013
+",
+    );
+    let expected = trace(
+        &format!("{consts}k K008 int KINT 5\n"),
+        "0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 i64 CONV 0002 int.i64
+0005 i64 CONV 0003 int.i64
+0006 > nil UGT 0003 0002
+0007 flt CONV 0002 int.flt
+0008 > nil GE 0002 K008
+0009 > nil LT 0007 K006
+0010 i64 XLOAD 0000 #0x3
+0011 i64 XLOAD 0001 #0x3
+0012 > int CONV 0010 i64.int
+0013 > int CONV 0011 i64.int
+0014 > nil EQ 0011 0010
+0015 > nil LE 0013 0012
+",
+    );
+    check(&input, &expected);
+}
+
+#[test]
+fn constant_guards_prove_equality_inequality_and_unsigned_bounds() {
+    let consts = "k K004 int KINT -1
+k K006 int KINT 0
+k K008 int KINT 5
+k K010 int KINT 4
+";
+    let input = trace(
+        consts,
+        "0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 > int SLOAD #2 #0x1
+0005 > nil GT 0002 K010
+0006 > nil NE 0002 K010
+0007 > nil LE 0002 K008
+0008 > nil EQ 0002 K008
+0009 > nil UGT 0003 K010
+0010 > nil UGE 0003 K008
+0011 > nil NE 0003 K006
+0012 > nil GT 0003 K010
+0013 > nil ULT 0003 K004
+0014 > nil ULE 0003 K004
+0015 > nil EQ 0004 K008
+0016 > nil NE 0004 K004
+0017 > nil GE 0004 K008
+",
+    );
+    let expected = trace(
+        consts,
+        "0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 > int SLOAD #2 #0x1
+0005 > nil GT 0002 K010
+0006 > nil LE 0002 K008
+0007 > nil UGT 0003 K010
+0008 > nil GT 0003 K010
+0009 > nil ULT 0003 K004
+0010 > nil EQ 0004 K008
 ",
     );
     check(&input, &expected);
@@ -800,6 +1061,77 @@ k K012 i64 KI64 1
 ",
     );
     check_with(&input, &unoptimised, OptFlags::ALL.without(OptFlags::ABC));
+}
+
+#[test]
+fn bounds_checks_use_bounded_indices_and_dominating_signed_guards() {
+    let consts = "k K004 i64 KI64 256
+k K006 i64 KI64 255
+k K008 i64 KI64 0
+k K010 i64 KI64 8
+k K012 i64 KI64 7
+";
+    let input = trace(
+        consts,
+        "0002 i64 XLOAD 0000 #0x3
+0003 i64 XLOAD 0001 #0x3
+0004 i64 BAND 0002 K006
+0005 > nil ABC K004 0004
+0006 > nil ABC K006 0004
+0007 > i64 MOD 0002 K010
+0008 > nil ABC K010 0007
+0009 > nil ABC K012 0007
+0010 > i64 MOD 0007 K010
+0011 u8 CONV 0002 i64.u8
+0012 i64 CONV 0011 u8.i64
+0013 > nil ABC K004 0012
+0014 > nil ABC K006 0012
+0015 > nil LT 0002 0003
+0016 > nil GE 0002 K008
+0017 > nil ABC 0003 0002
+0018 > nil LT 0002 K010
+0019 > nil ABC K010 0002
+",
+    );
+    let expected = trace(
+        consts,
+        "0002 i64 XLOAD 0000 #0x3
+0003 i64 XLOAD 0001 #0x3
+0004 i64 BAND 0002 K006
+0005 > nil ABC K006 0004
+0006 i64 BAND 0002 K012
+0007 > nil ABC K012 0006
+0008 u8 CONV 0002 i64.u8
+0009 i64 CONV 0008 u8.i64
+0010 > nil ABC K006 0009
+0011 > nil GT 0003 0002
+0012 > nil GE 0002 K008
+0013 > nil LT 0002 K010
+",
+    );
+    check(&input, &expected);
+}
+
+#[test]
+fn an_existing_remainder_supplies_bounds_before_divisor_lowering() {
+    let mut buf = parse(&trace(
+        "k K004 i64 KI64 5\n",
+        "0002 i64 XLOAD 0000 #0x3
+0003 > i64 MOD 0002 K004
+",
+    ))
+    .expect("remainder IR");
+    let index = buf.inst_refs().last().expect("remainder");
+    let d = buf.ins(index).ref2();
+    let mut opt = Opt::new();
+    let nested = opt
+        .emit(&mut buf, IrOp::MOD, IrType::I64.guarded(), index.0, d.0)
+        .expect("nested remainder");
+    assert_eq!(nested, super::Folded::Ref(index));
+    let bounds = opt
+        .emit(&mut buf, IrOp::ABC, IrType::NIL.guarded(), d.0, index.0)
+        .expect("bounds check");
+    assert_eq!(bounds, super::Folded::Drop);
 }
 
 #[test]

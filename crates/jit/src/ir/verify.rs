@@ -675,8 +675,11 @@ impl Checker<'_> {
         let optional_args = op.is_call();
         self.check_operand(info.op1, ins.op1, r, optional_args)?;
         self.check_operand(info.op2, ins.op2, r, false)?;
-        let guard_required = info.guard_required()
-            || (matches!(op, IrOp::NEG | IrOp::ABS) && ins.t.base() == IrType::INT);
+        // An `int` `NEG`/`ABS` needs its guard bit only when the operand can be `INT_MIN`,
+        // whose negated magnitude is not representable. The recorder always sets the bit; the
+        // optimizer clears it only after proving the operand's range excludes `INT_MIN`
+        // (narrow.rs). Every other op still demands the bit through its `M` flag.
+        let guard_required = info.guard_required();
         if ins.t.is_guard() {
             ensure(info.guard_allowed(), || {
                 format!("{} cannot be a guard", op.name())

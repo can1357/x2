@@ -73,7 +73,6 @@ mod properties;
 pub(crate) mod proxy;
 mod type_checks;
 mod regexp;
-pub use regexp::regexp_literal_plan;
 pub mod event_loop;
 mod remote;
 mod protos;

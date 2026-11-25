@@ -76,37 +76,40 @@ pub struct IrBuf {
     pub sample_sites: Vec<SampleSite>,
 }
 
-/// The items a range iterator has left, proved in range once in the pre-roll.
+/// The index bounds of a loop, proved once in the pre-roll.
 ///
 /// See jit-ir.md §11.2: every item a later step yields lies between the lowest and the highest index the
-/// bound checked, so the loop body needs no `ABC len` or `GE 0` check of them.
+/// bound checked, so the loop body needs no `ABC len` or `GE 0` check of them. A counted-loop
+/// induction counter (`iterator` `NONE_OPERAND`) reuses this type for the same purpose.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RangeBound {
-    /// The range iterator.
+    /// The range iterator, or `NONE_OPERAND` for a counted-loop induction counter.
     pub iterator: IrRef,
     /// The sequence length the bound was checked against.
     pub len: IrRef,
-    /// The index key at the bound: the loop's item (its slot's load, or the step's item).
+    /// The index key at the bound: the loop's item (its slot's load, or the step's item) for a
+    /// range iterator, or the counter's first index.
     pub current: IrRef,
     /// Whether the step is positive (later items are larger).
     pub ascending: bool,
-    /// The bound's own instructions: the step and the remaining count as `i64`, `remaining -
-    /// 1`, its product with the step, the last item, descending the item just yielded
-    /// (`current - step`), `GE lowest 0` and `ABC len highest` (`NONE` for one not emitted or
-    /// removed by FOLD). A loop body does not copy them while it keeps `len`.
+    /// The bound's own instructions: for a range iterator, the step and the remaining count as
+    /// `i64`, `remaining - 1`, its product with the step, the last item, descending the item
+    /// just yielded (`current - step`), `GE lowest 0` and `ABC len highest`; for an induction
+    /// counter, its `GE`/`ULE` pre-roll proofs. `NONE` for one not emitted or removed by FOLD.
+    /// A loop body does not copy them while it keeps `len`.
     pub members: [IrRef; 8],
 }
 
-/// A loop counter whose body increments cannot overflow (jit-ir.md §11.5).
+/// A loop counter whose body updates cannot overflow (jit-ir.md §11.5).
 ///
-/// It is the pre-roll's last value `carried` of a slot the loop raises by `step` each iteration, in step with a counter
-/// that a strict upper-bound guard keeps below a loop-invariant bound, under the pre-roll
-/// guard `guard` on their difference.
+/// It is the pre-roll's last value `carried` of a slot the loop raises or lowers by `step` each
+/// iteration, in step with a counter that a strict bound guard keeps beyond a loop-invariant
+/// limit, under the pre-roll guard `guard` on their difference.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CounterBound {
     /// The counter's value at the end of the pre-roll (the left operand of its `PHI`).
     pub carried: IrRef,
-    /// What one iteration adds (a positive constant).
+    /// What one iteration adds (negative when the loop descends).
     pub step: i64,
     /// The pre-roll guard that bounds it.
     pub guard: IrRef,

@@ -6179,6 +6179,7 @@ impl Recorder {
             }
         }
         narrow::narrow(&mut self.ir);
+        dce::dce(&mut self.ir);
         self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {
             sink::sink(&mut self.ir);

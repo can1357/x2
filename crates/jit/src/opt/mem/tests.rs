@@ -993,6 +993,34 @@ fn items_disambiguate_by_index_and_base() {
 }
 
 #[test]
+fn items_disambiguate_after_widening_int_sums() {
+    let mut t = T::new();
+    let list = t.kobj(IrType::LIST, 0x4000);
+    let items = t.emit(IrOp::FLOAD, IrType::PTR, list, Field::ListItems as u16);
+    let int = t.emit(IrOp::SLOAD, IrType::INT.guarded(), IrRef(3), SLOAD_TYPECHECK);
+    let mode = conv_mode(IrType::INT, IrType::I64);
+    let i = t.emit(IrOp::CONV, IrType::I64, int, mode);
+    let ai = t.emit(IrOp::AREF, IrType::PTR, items, i.0);
+    let (one, five, six) = (t.kint(1), t.kint(5), t.kint(6));
+    t.store(IrOp::ASTORE, ai, five);
+
+    for (op, ty) in [
+        (IrOp::ADD, IrType::INT),
+        (IrOp::ADDOV, IrType::INT.guarded()),
+    ] {
+        let next = t.emit(op, ty, int, one.0);
+        let wide = t.emit(IrOp::CONV, IrType::I64, next, mode);
+        let item = t.emit(IrOp::AREF, IrType::PTR, items, wide.0);
+        t.store(IrOp::ASTORE, item, six);
+        assert_eq!(t.load(IrOp::ALOAD, IrType::INT, ai, 0), Some(five));
+    }
+
+    let phi = t.emit(IrOp::ADD, IrType::INT.with(IrType::PHI), int, one.0);
+    let wide = t.emit(IrOp::CONV, IrType::I64, phi, mode);
+    assert_eq!(index_alias(&t.buf, i, wide), Alias::May);
+}
+
+#[test]
 fn fresh_allocations_alias_only_after_escaping() {
     let mut t = T::new();
     let before = t.slot_obj(0);
@@ -1045,6 +1073,35 @@ fn dead_stores() {
     t.call(IrOp::CALLS, IrType::VAL, five, 3);
     assert_eq!(t.fstore(a, Field::CellContents, five), StoreAction::Emit);
     assert_eq!(t.buf.op(third), IrOp::FSTORE);
+}
+
+#[test]
+fn write_back_requires_an_unchanged_location() {
+    let mut t = T::new();
+    let a = t.kobj(IrType::OBJ, 0x1000);
+    let b = t.kobj(IrType::OBJ, 0x2000);
+    let field = Field::CellContents;
+    let read = t.emit(IrOp::FLOAD, IrType::VAL, a, field as u16);
+    let five = t.kint(5);
+    t.fstore(b, field, five);
+    assert_eq!(t.fstore(a, field, read), StoreAction::Drop);
+
+    let maybe_a = t.slot_obj(1);
+    t.fstore(maybe_a, field, five);
+    assert_eq!(t.fstore(a, field, read), StoreAction::Emit);
+}
+
+#[test]
+fn write_back_does_not_cross_collection() {
+    let mut t = T::new();
+    let obj = t.kobj(IrType::OBJ, 0x1000);
+    let field = Field::CellContents;
+    let read = t.emit(IrOp::FLOAD, IrType::VAL, obj, field as u16);
+    let arg = t.ki64(0);
+    t.call(IrOp::CALLN, IrType::I64, arg, 1);
+    assert_eq!(t.fstore(obj, field, read), StoreAction::Drop);
+    t.call(IrOp::CALLA, IrType::VAL, arg, 2);
+    assert_eq!(t.fstore(obj, field, read), StoreAction::Emit);
 }
 
 #[test]

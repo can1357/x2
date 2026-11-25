@@ -63,6 +63,10 @@ use crate::record::FRAME_CONT;
 use crate::target::x64 as target;
 use isa::x64::{Bmi1, Bmi2, CpuFeatures, Fma, Lzcnt, Sse41};
 
+use super::arm64::{
+    fusable_i32_source, fusable_rotate, fusable_u32_source, fusable_value, implied_by_next_abc,
+};
+
 /// The scratch GPR.
 const TMP: Gpr = Gpr::R11;
 /// The scratch XMM register.
@@ -136,6 +140,8 @@ pub struct X64<'a> {
     loop_slot: Option<(Fixup, usize)>,
     /// The inverted last guard of the loop body, pointed at the loop start by `loop_fixup`.
     inverted: Option<Fixup>,
+    /// The next instruction must set ZF for an adjacent equality guard.
+    reuse_zero_flags: bool,
     /// The up-recursion link's branch to the trace's own start, patched by [`assemble_into`].
     self_link: Option<Fixup>,
     /// SSE4.1, when the CPU has it.
@@ -204,6 +210,7 @@ impl<'a> X64<'a> {
             step_exit: 0,
             loop_slot: None,
             inverted: None,
+            reuse_zero_flags: false,
             self_link: None,
             sse41: features.sse41(),
             fma: features.fma3(),
@@ -375,7 +382,7 @@ impl Backend for X64<'_> {
             | IrOp::UGT
             | IrOp::EQ
             | IrOp::NE
-            | IrOp::ABC => compare(cx, ins),
+            | IrOp::ABC => compare(cx, r, ins),
             IrOp::ERRCHK => {
                 let value = cx.alloc1(ins.ref1(), GPRS)?;
                 guard(cx, Cond::E)?;
@@ -446,7 +453,8 @@ impl Backend for X64<'_> {
     fn remat(cx: &mut Asm<'_, Self>, dst: Reg, k: IrRef) {
         let raw = cx.ir.const_raw(k).unwrap_or(0);
         if dst < 32 {
-            cx.be.e.load_imm(gpr(dst), raw, false);
+            // An eviction emitted after the producer can run before its zero guard.
+            cx.be.e.load_imm(gpr(dst), raw, cx.be.reuse_zero_flags);
         } else if raw == 0 {
             cx.be.e.xorps_rr(xmm(dst), xmm(dst));
         } else {
@@ -1346,6 +1354,7 @@ fn int_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> 
     }
     // `lea dst, [a + k]` keeps `a` without a move when no overflow check is needed.
     if !checked
+        && !cx.be.reuse_zero_flags
         && let Some(k) = konst(cx.ir, b).and_then(|k| imm32(if sub { k.wrapping_neg() } else { k }))
         && has_reg(cx.reg(a))
         && cx.reg(a) != dst
@@ -1357,6 +1366,7 @@ fn int_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> 
     // `lea dst, [a + b]` keeps both operands without a move when no overflow check is needed
     // (`mov` + `add` stays where the overflow flag is: `lea` sets no flags).
     if !checked
+        && !cx.be.reuse_zero_flags
         && !sub
         && has_reg(cx.reg(a))
         && has_reg(cx.reg(b))
@@ -1375,6 +1385,7 @@ fn int_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> 
         guard(cx, Cond::O)?;
     }
     alu(cx, if sub { Alu::Sub } else { Alu::Add }, gpr(dst), right);
+    cx.be.reuse_zero_flags = false;
     cx.left(dst, a)
 }
 
@@ -1472,6 +1483,18 @@ fn int_mul(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     });
     if let Some(k) = k {
         let left = cx.alloc1(a, GPRS)?;
+        let scale = match k {
+            3 => Some(Scale::S2),
+            5 => Some(Scale::S4),
+            9 => Some(Scale::S8),
+            _ => None,
+        };
+        if !checked && !ins.t.is_guard() && let Some(scale) = scale {
+            let src = gpr(left);
+            let mem = Mem::indexed(src, src, scale, 0).ok_or(AsmError::BadIr("rsp as an index"))?;
+            cx.be.e.lea(Width::W64, gpr(dst), mem);
+            return Ok(());
+        }
         if checked {
             guard(cx, Cond::O)?;
         }
@@ -1688,6 +1711,13 @@ fn fpmath(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
 
 /// `and`/`or`/`xor`, with an immediate or a fused load.
 fn bitop(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let dst = cx.dest(r, GPRS)?;
+    if !cx.be.reuse_zero_flags
+        && let Some((base, narrow, amount)) = fusable_rotate(cx, ins, false)
+    {
+        let w = if narrow { Width::W32 } else { Width::W64 };
+        return emit_rotate(cx, dst, base, w, amount);
+    }
     let op = match ins.op() {
         IrOp::BAND => Alu::And,
         IrOp::BOR => Alu::Or,
@@ -1697,9 +1727,9 @@ fn bitop(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     if swap_ops(cx, a, b) {
         core::mem::swap(&mut a, &mut b);
     }
-    let dst = cx.dest(r, GPRS)?;
     let right = gpr_src(cx, b, GPRS.without(dst), true)?;
     alu(cx, op, gpr(dst), right);
+    cx.be.reuse_zero_flags = false;
     cx.left(dst, a)
 }
 
@@ -1775,58 +1805,15 @@ fn clamped_shift_regs(cx: &mut Cx<'_, '_>, r: IrRef, count: IrRef) -> Result<(Re
     Ok((dst, right))
 }
 
-/// Returns `x` if `r` is a single-use `CONV i32.i64 (CONV i64.i32 x)`.
-fn fusable_i32_source(cx: &Cx<'_, '_>, r: IrRef) -> Option<IrRef> {
-    if r.is_const() || r <= cx.fuseref || has_reg(cx.reg(r)) || cx.spill(r) != 0 {
-        return None;
-    }
-    let ins = cx.ir.ins(r);
-    if ins.op() != IrOp::CONV
-        || ins.t.is_phi()
-        || ins.op2 != crate::ir::ops::conv_mode(IrType::I32, IrType::I64)
-    {
-        return None;
-    }
-    let mid = ins.ref1();
-    if mid.is_const() || mid <= cx.fuseref || has_reg(cx.reg(mid)) || cx.spill(mid) != 0 {
-        return None;
-    }
-    let mid_ins = cx.ir.ins(mid);
-    if mid_ins.op() == IrOp::CONV
-        && !mid_ins.t.is_phi()
-        && mid_ins.op2 == crate::ir::ops::conv_mode(IrType::I64, IrType::I32)
-        && !mid_ins.ref1().is_const()
-    {
-        return Some(mid_ins.ref1());
-    }
-    None
-}
-
-/// Returns `x` if `r` is a single-use `CONV u32.i64 (CONV i64.u32 x)`.
-fn fusable_u32_source(cx: &Cx<'_, '_>, r: IrRef) -> Option<IrRef> {
-    if r.is_const() || r <= cx.fuseref || has_reg(cx.reg(r)) || cx.spill(r) != 0 {
-        return None;
-    }
-    let ins = cx.ir.ins(r);
-    if ins.op() != IrOp::CONV
-        || ins.t.is_phi()
-        || ins.op2 != crate::ir::ops::conv_mode(IrType::U32, IrType::I64)
-    {
-        return None;
-    }
-    let mid = ins.ref1();
-    if mid.is_const() || mid <= cx.fuseref || has_reg(cx.reg(mid)) || cx.spill(mid) != 0 {
-        return None;
-    }
-    let mid_ins = cx.ir.ins(mid);
-    if mid_ins.op() == IrOp::CONV
-        && !mid_ins.t.is_phi()
-        && mid_ins.op2 == crate::ir::ops::conv_mode(IrType::I64, IrType::U32)
-        && !mid_ins.ref1().is_const()
-    {
-        return Some(mid_ins.ref1());
-    }
-    None
+fn emit_rotate(
+    cx: &mut Cx<'_, '_>,
+    dst: Reg,
+    base: IrRef,
+    w: Width,
+    amount: u32,
+) -> Result<(), AsmError> {
+    cx.be.e.shift_ri(Shift::Ror, w, gpr(dst), amount as u8);
+    cx.left(dst, base)
 }
 
 /// Returns `true` when `r` is provably in `0..=31` (constant `0..=31` or `BAND _, K` with `K <= 31`).
@@ -2234,6 +2221,13 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         }
         (IrType::I64, IrType::I32) => {
             let dst = cx.dest(r, GPRS)?;
+            if !ins.t.is_guard()
+                && let Some(inner) = fusable_value(cx, a)
+                && let Some((base, _, amount)) = fusable_rotate(cx, inner, true)
+            {
+                cx.be.e.movsxd_rr(gpr(dst), gpr(dst));
+                return emit_rotate(cx, dst, base, Width::W32, amount);
+            }
             // Fuse `CONV i64.i32 (BSHL x, k)` for `1 <= k <= 31`: 32-bit `shl dst32, k` +
             // `movsxd dst64, dst32` (when `k` is small, avoids 64-bit REX.W shift if `dst == x`
             // or lets `BSHL` be skipped as dead). Even better: for variable shift `BSHL x, (y & 31)`
@@ -2313,6 +2307,12 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         }
         (IrType::I64, IrType::U32) => {
             let dst = cx.dest(r, GPRS)?;
+            if !ins.t.is_guard()
+                && let Some(inner) = fusable_value(cx, a)
+                && let Some((base, _, amount)) = fusable_rotate(cx, inner, true)
+            {
+                return emit_rotate(cx, dst, base, Width::W32, amount);
+            }
             // Fuse `CONV i64.u32 (BSHL x, c)` (`c in 0..32`) into a native 32-bit left shift
             // (`shl r32, imm` / `shlx r32, r32, r32`), which zero-extends to 64 bits.
             if !a.is_const()
@@ -2522,7 +2522,10 @@ fn canonicalize_double(e: &mut Emitter<'_>, reg: Xmm) -> Result<(), AsmError> {
 
 /// The compare guards and `ABC` (LuaJIT `asm_comp`): `cmp`/`test`/`ucomisd` and a branch to
 /// the exit when the compare fails.
-fn compare(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
+fn compare(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    if implied_by_next_abc(cx, r, ins) {
+        return Ok(());
+    }
     let mut op = ins.op();
     let (mut a, mut b) = (ins.ref1(), ins.ref2());
     if cx.ir.ty(a).is_fp() {
@@ -2570,17 +2573,13 @@ fn compare(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     let unsigned = cx.ir.ty(a).base() == IrType::PTR;
     let fail = int_fail(op, unsigned);
     if konst(cx.ir, b) == Some(0) {
-        let band = cx.ir.ins(a);
-        if a.0 == cx.curins.0 - 1
-            && band.op() == IrOp::BAND
-            && !band.t.is_phi()
-            && !band.t.is_guard()
-            && !cx.used(a)
-        {
+        let producer = cx.ir.ins(a);
+        let adjacent_alu = a.0 == r.0 - 1 && !producer.t.is_phi() && !producer.t.is_guard();
+        if adjacent_alu && producer.op() == IrOp::BAND && !cx.used(a) {
             // TEST has the compare-to-zero flags of AND without destroying either input.
             // Keep a materialized AND if a snapshot or a later instruction reads its value.
-            let left = cx.alloc1(band.ref1(), GPRS)?;
-            let right = gpr_src(cx, band.ref2(), GPRS.without(left), true)?;
+            let left = cx.alloc1(producer.ref1(), GPRS)?;
+            let right = gpr_src(cx, producer.ref2(), GPRS.without(left), true)?;
             let left = gpr(left);
             guard(cx, fail)?;
             match right {
@@ -2589,6 +2588,20 @@ fn compare(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
                 Src::Imm(k) => cx.be.e.test_ri(Width::W64, left, k),
             }
             return Ok(());
+        }
+        if matches!(op, IrOp::EQ | IrOp::NE)
+            && adjacent_alu
+            && matches!(
+                producer.op(),
+                IrOp::ADD | IrOp::SUB | IrOp::BAND | IrOp::BOR | IrOp::BXOR
+            )
+            && fusable_rotate(cx, producer, false).is_none()
+        {
+            // The adjacent ALU instruction supplies ZF. Mark it before allocating, so an
+            // eviction here or while allocating its operands cannot clobber the flags.
+            cx.be.reuse_zero_flags = true;
+            cx.alloc1(a, GPRS)?;
+            return guard(cx, fail);
         }
         let left = cx.alloc1(a, GPRS)?;
         guard(cx, fail)?;

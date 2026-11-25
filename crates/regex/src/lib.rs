@@ -301,31 +301,6 @@ impl CompiledRegex {
     /// match advances one byte; an anchored (sticky) search stops at the first miss.
     /// Capture registers remain private, so native execution can reuse them across matches.
     pub fn for_each_latin1_span(&self, bytes: &[u8], sticky: bool, mut visit: impl FnMut(usize, usize)) {
-        // A whole greedy repetition of a single consuming atom needs neither
-        // capture storage nor a matcher invocation for every run. The byte
-        // projection includes folding and negation; wider inputs never use it.
-        if let hir::Expr::RepeatAtom { min: 1, max: u32::MAX, greedy: true, .. } = self.hir.root
-            && let Some(mask) = self.analysis.start_bytes
-        {
-            let member = |byte: u8| mask[(byte >> 6) as usize] & (1_u64 << (byte & 63)) != 0;
-            let mut at = 0;
-            while at < bytes.len() {
-                if !member(bytes[at]) {
-                    if sticky { break; }
-                    at += 1;
-                    continue;
-                }
-                let start = at;
-                at += 1;
-                while at < bytes.len() && member(bytes[at]) { at += 1; }
-                visit(start, at);
-                // `at` is the first nonmember or the end. Sticky search can't
-                // cross it; an unanchored search need not test it twice.
-                if sticky { break; }
-                at += usize::from(at < bytes.len());
-            }
-            return;
-        }
         if let Some(delimited) = self.analysis.delimited {
             delimited.visit(bytes, sticky, visit);
             return;

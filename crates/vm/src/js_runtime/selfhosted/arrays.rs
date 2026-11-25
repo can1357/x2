@@ -20,8 +20,7 @@ static FIND: CallbackKernel = CallbackKernel::new(MODULE, "find");
 static REDUCE: CallbackKernel = CallbackKernel::new(MODULE, "reduce");
 static DEFINE: StateKey = StateKey::new("js.array_kernel_define");
 static DEFINE_SIG: NativeSig = value_sig(define_entry as *const (), V3);
-static DEFINE_DEF: MethodDef = positional("defineResultIndex", 3, define)
-    .with_sig(&DEFINE_SIG).as_intrinsic(objects::Intrinsic::JsDefineResultIndex);
+static DEFINE_DEF: MethodDef = positional("defineResultIndex", 3, define).with_sig(&DEFINE_SIG);
 value_entry!(define_entry, define, out, index, value);
 
 fn define(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

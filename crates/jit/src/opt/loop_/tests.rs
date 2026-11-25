@@ -926,6 +926,116 @@ fn a_length_the_body_changes_keeps_the_checks() {
     assert!(body_count(&buf, IrOp::ABC) >= 1, "\n{}", dump(&buf));
 }
 
+/// One rotated iteration of `while i < n: item = v[i]; i += 2` (or `i > n; i -= 2`).
+/// Like the recorder, the `ABC` checks the index before the update and the loop test.
+fn counted_index_plain(ascending: bool, nonnegative: bool) -> String {
+    let (step, cmp) = if ascending {
+        ("ADDOV", "LT")
+    } else {
+        ("SUBOV", "GT")
+    };
+    let lower = if nonnegative {
+        "> nil GE 0005 K006"
+    } else {
+        "nil NOP"
+    };
+    trace(
+        "k K004 int KINT 2
+k K006 i64 KI64 0
+k K008 i64 KI64 1
+",
+        &format!("snap 0 ins 0002 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #2 #0x1
+0003 > list SLOAD #1 #0x1
+0004 i64 FLOAD 0003 list.len
+0005 i64 CONV 0002 int.i64
+0006 {lower}
+0007 > nil ABC 0004 0005
+0008 ptr FLOAD 0003 list.items
+0009 ptr AREF 0008 0005
+0010 val ALOAD 0009
+0011 > int UNBOX 0010 #0
+snap 1 ins 0012 pc 5 top 4 depth 0 flags 0 count 0 mcofs 0 [ 3:0011 ]
+0012 > int {step} 0002 K004
+snap 2 ins 0013 pc 6 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0012 3:0011 ]
+0013 > int SLOAD #0 #0x1
+0014 > nil {cmp} 0012 0013
+snap 3 ins 0015 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0012 3:0011 ]
+"),
+    )
+}
+
+#[test]
+fn range_checks_hoist_for_checked_counters_in_both_directions() {
+    for (ascending, nonnegative) in [(true, true), (true, false), (false, true)] {
+        let mut buf = load(&counted_index_plain(ascending, nonnegative));
+        optimize(&mut buf, &mut range_opt()).expect("optimises");
+        verify(&buf, None).expect("loop verifies");
+        assert_eq!(body_count(&buf, IrOp::ABC), 0, "\n{}", dump(&buf));
+        assert_eq!(body_count(&buf, IrOp::GE), 0, "\n{}", dump(&buf));
+        let lp = buf.chain(IrOp::LOOP);
+        let [bound] = buf.range_bounds() else {
+            panic!("expected a range bound\n{}", dump(&buf));
+        };
+        assert_eq!(bound.ascending, ascending);
+        assert_eq!(
+            bound.members[0] == crate::ir::IrRef::NONE_OPERAND,
+            ascending && nonnegative
+        );
+        let guard = if ascending { bound.members[1] } else { bound.members[0] };
+        assert_eq!(buf.op(guard), if ascending { IrOp::ULE } else { IrOp::GE });
+        let snap = buf.snaps()[buf.snapshot_at(guard).expect("guard snapshot") as usize];
+        assert_eq!((snap.pc, snap.nent), (4, 2));
+        assert!(guard < lp);
+    }
+}
+
+#[test]
+fn an_induction_bound_keeps_checks_for_a_changing_length() {
+    let text = counted_index_plain(true, true).replace(
+        "snap 3 ins 0015",
+        "0015 i64 ADD 0004 K008\n0016 ptr FREF 0003 list.len\n0017 nil FSTORE 0016 0015\nsnap 3 ins 0018",
+    );
+    let mut buf = load(&text);
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    verify(&buf, None).expect("loop verifies");
+    assert_eq!(body_count(&buf, IrOp::ABC), 1, "\n{}", dump(&buf));
+    assert!(buf.range_bounds().is_empty());
+}
+
+#[test]
+fn wrapping_updates_keep_their_body_bounds_checks() {
+    for (ascending, checked, wrapping) in [(true, "ADDOV", "ADD"), (false, "SUBOV", "SUB")] {
+        let checked = format!("> int {checked}");
+        let text = counted_index_plain(ascending, true)
+            .replace(checked.as_str(), &format!("int {wrapping}"));
+        let mut buf = load(&text);
+        optimize(&mut buf, &mut range_opt()).expect("optimises");
+        assert_eq!(body_count(&buf, IrOp::ABC), 1, "\n{}", dump(&buf));
+        assert!(buf.range_bounds().is_empty());
+    }
+}
+
+#[test]
+fn an_induction_bound_failure_resumes_at_the_loop_header() {
+    for (ascending, first, limit, next) in [(true, 0, 9, 2), (false, 7, -2, 5)] {
+        let mut buf = load(&counted_index_plain(ascending, true));
+        optimize(&mut buf, &mut range_opt()).expect("optimises");
+        let int = |v| Value::int(v).expect("immediate").to_bits();
+        let list = crate::ir::types::box_bits(crate::ir::IrType::LIST, LIST).expect("box");
+        let mut memory = Memory::frame(&[int(limit), list, int(first), int(0)]);
+        memory.words.insert(LIST + u64::from(Field::ListLen.offset()), 8);
+        memory.words.insert(LIST + u64::from(Field::ListItems.offset()), ITEMS);
+        memory.words.insert(ITEMS + 8 * first as u64, int(42));
+        let Outcome::Exit(exit) = run(&buf, &mut memory, LIMIT) else {
+            panic!("expected an exit");
+        };
+        assert_eq!((exit.kind, exit.pc, exit.iterations), (ExitKind::Guard, 4, 0));
+        memory.restore(&exit);
+        assert_eq!(memory.slots(4), [int(limit), list, int(next), int(42)]);
+    }
+}
+
 /// The frame and memory of a range-bound run: an iterator state, a list of `len` ints.
 fn range_memory(rng: &mut Rng) -> (Vec<u64>, Vec<(u64, u64)>) {
     let int = |v: i64| Value::int(v).expect("immediate").to_bits();

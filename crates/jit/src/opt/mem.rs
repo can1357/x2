@@ -26,7 +26,8 @@
 //! before the access proved different ([`alias_at`]; the recorder guards inlined generators
 //! distinct). Items disambiguate by their base (two
 //! bases loaded from objects that cannot alias, or a list buffer and a tuple's items) and
-//! their index (different constants, or `x + k1` and `x + k2` with `k1 != k2`).
+//! their index (different constants, or `x + k1` and `x + k2` with `k1 != k2`, including
+//! immediate-int sums converted to `i64`).
 //!
 //! # What kills a load
 //!
@@ -48,9 +49,11 @@
 //! # Dead stores
 //!
 //! A store of the value an aliasing earlier store already wrote, with no conflicting store and
-//! no `CALLS`/`CALLG` between, is dropped. A store that overwrites an earlier store to the
-//! same location removes the earlier one when nothing between could observe it: no guard (an
-//! exit reads memory), no load that may alias, no call that may read memory, and no `LOOP`.
+//! no `CALLS`/`CALLG` between, is dropped. A write-back of an unchanged, losslessly loaded
+//! value is dropped too, provided no collection point intervenes. A store that overwrites an
+//! earlier store to the same location removes the earlier one when nothing between could observe
+//! it: no guard (an exit reads memory), no load that may alias, no call that may read memory,
+//! and no `LOOP`.
 //!
 //! Write barriers (`OBAR`) are eliminated by FOLD and CSE (`opt::fold`): an `OBAR` on an
 //! allocation with no collection point since, or after an earlier `OBAR` on the same owner with
@@ -59,7 +62,8 @@
 use super::{MemOpt, StoreAction};
 use crate::helpers::{FEED_FLOAT_SUM, FEED_INT_SUM};
 use crate::ir::field::FieldKind;
-use crate::ir::ops::{UNBOX_INTS, XLOAD_READONLY, XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH};
+use crate::ir::ops::{UNBOX_INTS, XLOAD_READONLY, XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH, conv_mode};
+use crate::ir::types::int_payload;
 use crate::ir::{CallInfo, Effects, Field, IrBuf, IrError, IrIns, IrOp, IrRef, IrType};
 
 /// The result of comparing two memory references.
@@ -535,6 +539,7 @@ fn index_const(buf: &IrBuf, r: IrRef) -> Option<i64> {
 fn index_parts(buf: &IrBuf, r: IrRef) -> (IrRef, i64) {
     let ins = buf.ins(r);
     if ins.op() == IrOp::ADD
+        && !ins.t.is_phi()
         && ins.t.base() == IrType::I64
         && let Some(k) = index_const(buf, ins.ref2())
     {
@@ -542,6 +547,34 @@ fn index_parts(buf: &IrBuf, r: IrRef) -> (IrRef, i64) {
     } else {
         (r, 0)
     }
+}
+
+/// The immediate-int expression converted to an index: its base and constant payload step.
+fn converted_index_parts(buf: &IrBuf, r: IrRef) -> Option<(IrRef, i64)> {
+    let conv = buf.ins(r);
+    if conv.op() != IrOp::CONV
+        || conv.t.is_phi()
+        || conv.op2 != conv_mode(IrType::INT, IrType::I64)
+    {
+        return None;
+    }
+    let src = conv.ref1();
+    let add = buf.ins(src);
+    if !add.t.is_phi()
+        && add.t.base() == IrType::INT
+        && (add.op() == IrOp::ADD || (add.op() == IrOp::ADDOV && add.t.is_guard()))
+    {
+        let (mut base, mut step) = (add.ref1(), add.ref2());
+        if buf.op(base) == IrOp::KINT {
+            std::mem::swap(&mut base, &mut step);
+        }
+        if buf.op(step) == IrOp::KINT
+            && let Some(raw) = buf.const_raw(step)
+        {
+            return Some((base, int_payload(raw)));
+        }
+    }
+    Some((src, 0))
 }
 
 /// Whether two indices are the same.
@@ -554,10 +587,18 @@ fn index_alias(buf: &IrBuf, a: IrRef, b: IrRef) -> Alias {
     }
     let ((xa, ka), (xb, kb)) = (index_parts(buf, a), index_parts(buf, b));
     if xa == xb {
-        if ka == kb { Alias::Must } else { Alias::No }
-    } else {
-        Alias::May
+        return if ka == kb { Alias::Must } else { Alias::No };
     }
+    if let (Some((xa, ka)), Some((xb, kb))) =
+        (converted_index_parts(buf, a), converted_index_parts(buf, b))
+        && xa == xb
+    {
+        // ADD wraps in the 47-bit payload; ADDOV exits rather than wrapping. On the
+        // continuing path, both are additions modulo 2^47. Distinct valid steps
+        // remain distinct, even after AREF scales the widened payload by eight.
+        return if ka == kb { Alias::Must } else { Alias::No };
+    }
+    Alias::May
 }
 
 /// Whether two locations overlap.
@@ -1398,10 +1439,42 @@ pub fn barrier_needed(buf: &IrBuf, obj: IrRef) -> bool {
     false
 }
 
+/// An earlier load whose bits the store would write back unchanged.
+fn write_back_life(buf: &IrBuf, ins: IrIns, loc: Loc, now: IrRef) -> Option<Life> {
+    let value = ins.ref2();
+    if value.is_const() || buf.ty(ins.ref1()).is_phi() {
+        return None;
+    }
+    let load = buf.ins(value);
+    if load.t.is_phi() || load.op().store_of() != Some(ins.op()) || buf.ty(load.ref1()).is_phi() {
+        return None;
+    }
+    let read = load_loc(buf, load)?;
+    let t = load.t.base();
+    let lossless = if reads_value(load, read) {
+        t.is_value() && t != IrType::FLT
+    } else {
+        // A narrow typed view can discard bits of a wider raw load; float loads
+        // can canonicalize NaNs.
+        t.is_raw()
+            && match read {
+                Loc::Field { field, .. } => t.width() == field.kind().width(),
+                Loc::Raw { width, .. } => t.width() == width,
+                _ => false,
+            }
+    };
+    if !lossless || alias_at(buf, loc, read, Some(now)) != Alias::Must {
+        return None;
+    }
+    let life = lifetime(buf, load, read);
+    (life != Life::Volatile).then_some(life)
+}
+
 /// Whether the store `ins` is appended (LuaJIT `lj_opt_dse_ahstore`/`lj_opt_dse_fstore`).
 ///
-/// It is dropped when an aliasing earlier store already wrote the same value; an earlier store to the
-/// same location that nothing could observe becomes a `NOP`. Does nothing in register mode.
+/// It is dropped when an earlier store already wrote the same value, or when it writes back
+/// an unchanged load. An earlier store to the same location that nothing could observe
+/// becomes a `NOP`. Does nothing in register mode.
 pub fn eliminate_store(
     buf: &mut IrBuf,
     calls: &[CallInfo],
@@ -1427,11 +1500,20 @@ pub fn eliminate_store(
     let spared = spared_by(buf, loc);
     let floor = loc.anchor().max(IrRef::TH);
     let now = buf.nins();
+    let mut write_back = write_back_life(buf, ins, loc, now);
     let mut r = now;
     while r.0 > floor.0 + 1 {
         r = IrRef(r.0 - 1);
         let other = buf.ins(r);
         let op = other.op();
+        if let Some(life) = write_back {
+            if r.0 == value {
+                return Ok(StoreAction::Drop);
+            }
+            if op == IrOp::LOOP || op.may_collect() || kills(calls, life, other, spared) {
+                write_back = None;
+            }
+        }
         if op == IrOp::LREV && list_item_memory(buf, loc) {
             return Ok(StoreAction::Emit);
         }
@@ -1442,6 +1524,7 @@ pub fn eliminate_store(
             match alias_at(buf, loc, stored, Some(now)) {
                 Alias::No => {}
                 Alias::May => {
+                    write_back = None;
                     if other.op2 != value {
                         return Ok(StoreAction::Emit);
                     }

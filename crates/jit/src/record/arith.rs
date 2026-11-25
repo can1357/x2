@@ -12,9 +12,9 @@
 //! - `float` or mixed: `CONV int→flt`, then `ADD SUB MUL`, `/` as `NE b, 0.0` + `DIV`, `//` and
 //!   `%` as the guard plus the `FLT_FLOORDIV`/`FLT_MOD` helpers, `**` through `FLT_POW` and an
 //!   unbox of its result (a complex result exits).
-//! - Constant operands give a constant result. Integer `**`, true division of wide
-//!   integers and a float beside an int beyond 64 bits use the exact numeric helper; `@`
-//!   uses generic dispatch.
+//! - Small constant powers of immediate ints use checked multiplication or shift. Other
+//!   integer `**`, true division of wide integers and a float beside an int beyond 64 bits
+//!   use the exact numeric helper; `@` uses generic dispatch.
 //! - `list + list` of exact lists: the `list_concat` helper.
 //! - `str + str` of exact strs: both guarded `str`, then the `str_concat` helper; `str % args`
 //!   that needs no Python ([`helpers::percent_leaf`]): a constant `str_plan` or `str_mod`.
@@ -287,6 +287,60 @@ fn signed_operand(rec: &mut Recorder, arg: IntOperand, dst: usize, wide: bool) -
     let expected = sign(rec, low)?;
     rec.guard(IrOp::EQ, high, expected)?;
     Ok(low)
+}
+
+/// Powers that can stay in the immediate representation.
+#[derive(Debug, PartialEq, Eq)]
+enum IntPower {
+    Zero,
+    Identity,
+    Square,
+    Cube,
+    Shift(i64),
+}
+
+impl IntPower {
+    /// Select a lowering only when it also fits the immediate range at record time.
+    fn select(base: i64, constant_base: bool, exponent: i64) -> Option<Self> {
+        match exponent {
+            0 => Some(Self::Zero),
+            1 => Some(Self::Identity),
+            n if constant_base
+                && base == 2
+                && (2..=i64::from(Value::INT_MAX.ilog2())).contains(&n) =>
+            {
+                Some(Self::Shift(n))
+            }
+            2 | 3 => {
+                // A cube that fits never needs a square outside the immediate range.
+                Value::int(base.checked_pow(exponent as u32)?)?;
+                Some(if exponent == 2 { Self::Square } else { Self::Cube })
+            }
+            _ => None,
+        }
+    }
+
+    /// `x` is already guarded to be an exact immediate int, even for `x ** 0`.
+    fn emit(self, rec: &mut Recorder, x: IrRef) -> RecResult<IrRef> {
+        let guarded = IrType::INT.guarded();
+        match self {
+            Self::Zero => rec.kint(1),
+            Self::Identity => Ok(x),
+            Self::Square | Self::Cube => {
+                let square = rec.emit(IrOp::MULOV, guarded, x.0, x.0)?;
+                if matches!(self, Self::Cube) {
+                    rec.emit(IrOp::MULOV, guarded, square.0, x.0)
+                } else {
+                    Ok(square)
+                }
+            }
+            Self::Shift(n) => {
+                let one = rec.kint(1)?;
+                let count = rec.ki64(n)?;
+                rec.emit(IrOp::PSHL, guarded, one.0, count.0)
+            }
+        }
+    }
 }
 
 fn observed(rec: &Recorder, (constant, slot): IntOperand) -> Value {
@@ -977,6 +1031,26 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             let wide_y = (cy.is_none() && rec.holds_wide(sy))
                 || (wide_operands && vy.is_bigint())
                 || (vx.is_float() && vy.is_bigint() && access::wide_loadable(vy));
+            if binary == BinOp::Pow
+                && vx.is_int()
+                && vy.is_int()
+                && !wide_x
+                && !wide_y
+                && (cy.is_some()
+                    || rec.peek(sy).is_some_and(|y| y.is_const() && rec.ty(y) == IrType::INT))
+                && let Some(power) = IntPower::select(
+                    vx.as_int(),
+                    cx.is_some() || rec.peek(sx).is_some_and(IrRef::is_const),
+                    vy.as_int(),
+                )
+            {
+                let x = operand(rec, cx, sx)?;
+                if rec.ty(x) == IrType::INT {
+                    let value = power.emit(rec, x)?;
+                    rec.set(insn.a, value);
+                    return Ok(());
+                }
+            }
             let big = |v: Value| !v.is_int() && rt.is_exact(v, BuiltinType::Int);
             let integral = |v: Value| v.is_int() || v.is_bool() || big(v);
             let boxed_big = (big(vx) && !wide_x) || (big(vy) && !wide_y);
@@ -1359,9 +1433,9 @@ fn inline_half_power(
 /// correctly rounded power (ADR 0160), [`inline_half_power`] or a pure call of
 /// `helpers::HALF_POW`; else on a base guarded positive, the C library's `pow` (`helpers::POW`,
 /// no exponent test per call), its result guarded finite. There `float.__pow__` computes
-/// exactly that, and every other base (zero, negative, NaN, out of range) or an overflow exits
-/// to the interpreter. Otherwise the `FLT_POW` helper. `base` is the base as the recording met
-/// it.
+/// exactly that; a native multiply or sqrt is not guaranteed to round like C `pow`. Every
+/// other base (zero, negative, NaN, out of range) or an overflow exits to the interpreter.
+/// Otherwise the `FLT_POW` helper. `base` is the base as the recording met it.
 fn flt_pow(rec: &mut Recorder, x: IrRef, y: IrRef, base: Option<f64>) -> RecResult<IrRef> {
     let exponent = rec.ir().const_raw(y).map(f64::from_bits);
     if rec.ty(y) == IrType::FLT
@@ -1425,5 +1499,31 @@ mod tests {
     fn python_arithmetic_opcodes_keep_their_operators() {
         assert_eq!(binop(Op::from_u8(0x70).expect("opcode")), Some(BinOp::Add));
         assert_eq!(binop(Op::from_u8(0xbc).expect("opcode")), Some(BinOp::Or));
+    }
+
+    #[test]
+    fn small_int_powers_fit_the_immediate_result() {
+        assert_eq!(IntPower::select(0, false, 0), Some(IntPower::Zero));
+        assert_eq!(
+            IntPower::select(Value::INT_MIN, false, 1),
+            Some(IntPower::Identity)
+        );
+        assert_eq!(
+            IntPower::select(-(1 << 23) + 1, false, 2),
+            Some(IntPower::Square)
+        );
+        assert_eq!(IntPower::select(-(1 << 23), false, 2), None);
+        assert_eq!(IntPower::select(-41_285, false, 3), Some(IntPower::Cube));
+        assert_eq!(IntPower::select(-41_286, false, 3), None);
+        assert_eq!(IntPower::select(0, false, -1), None);
+    }
+
+    #[test]
+    fn int_power_shift_needs_a_known_base_two_and_fitting_count() {
+        let max = i64::from(Value::INT_MAX.ilog2());
+        assert_eq!(IntPower::select(2, true, max), Some(IntPower::Shift(max)));
+        assert_eq!(IntPower::select(2, true, max + 1), None);
+        assert_eq!(IntPower::select(2, false, max), None);
+        assert_eq!(IntPower::select(3, true, 4), None);
     }
 }

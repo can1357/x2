@@ -10,7 +10,8 @@
 //!    substitution table maps each pre-roll ref to its value in the next iteration) through
 //!    the FOLD/CSE pipeline ([`Opt`]), forming the **loop body**. Instructions whose operands
 //!    do not change are loop-invariant and stay in the pre-roll alone; invariant guards and
-//!    loads CSE against the pre-roll, so they are hoisted out of the loop. Each recorded
+//!    loads CSE against the pre-roll, so they are hoisted out of the loop. Preheader range
+//!    guards also replace the repeated index checks of bounded counters. Each recorded
 //!    snapshot is copied with substituted refs, completed by the loop snapshot's entries for
 //!    the slots it does not list (LuaJIT `loop_subst_snap`); after the first `CALLG` the frame
 //!    in memory is current and nothing is merged.
@@ -42,10 +43,12 @@
 use abi::FRAME_HEADER_SLOTS;
 
 use crate::helpers::UNBOX_WIDE;
+use crate::ir::ops::conv_mode;
 use crate::ir::{
     Field, IrBuf, IrError, IrOp, IrRef, IrType, OpClass, Operand, REF_BIAS, RangeBound, SnapEntry,
     SnapShot,
 };
+use crate::opt::narrow::{self, Counter};
 use crate::opt::{Folded, Opt};
 
 /// Most `PHI`s a loop may have (LuaJIT `LJ_MAX_PHI`).
@@ -387,9 +390,10 @@ fn unroll(
         .map(IrRef)
         .find(|&r| buf.op(r) == IrOp::CALLG);
     let has_callg = first_callg.is_some();
-    let bounds = closed_range_bounds(buf, invar, nsnap, loopmap);
-    // Guards of counters without one of their own, under the loop snapshot (never copied).
-    crate::opt::narrow::bound_counters(buf, invar, loopmap)?;
+    let mut bounds = closed_range_bounds(buf, invar, nsnap, loopmap);
+    // Counter guards run under the loop snapshot, outside the copied iteration.
+    let counters = narrow::bound_counters(buf, invar, loopmap)?;
+    induction_range_bounds(buf, invar, loopmap, &counters, &mut bounds)?;
     if buf.nins() != invar {
         // The preheader guards and the loop body restore the same guest slots, but not
         // from the same machine locations: LOOP shuffles the loop-carried registers.
@@ -805,15 +809,121 @@ fn closed_range_bounds(
         .collect()
 }
 
+/// Whether a recorded length can be reused by the body. Check the substitution too when
+/// copying the `ABC`: memory folding can still choose a different ref.
+fn invariant_length(buf: &IrBuf, invar: IrRef, loopmap: &[SnapEntry], len: IrRef) -> bool {
+    if len.is_const() {
+        return true;
+    }
+    let ins = buf.ins(len);
+    if !narrow::fixed_slot(buf, loopmap, ins.ref1()) {
+        return false;
+    }
+    if ins.op() == IrOp::CONV && ins.op2 == conv_mode(IrType::INT, IrType::I64) {
+        return true;
+    }
+    let Some(field) = Field::from_u16(ins.op2).filter(|_| ins.op() == IrOp::FLOAD) else {
+        return false;
+    };
+    (IrRef::FIRST.0..invar.0).map(IrRef).all(|r| {
+        let ins = buf.ins(r);
+        match ins.op() {
+            IrOp::CALLS | IrOp::XSTORE => false,
+            IrOp::FSTORE => Field::from_u16(buf.ins(ins.ref1()).op2)
+                .is_some_and(|stored| stored.offset() != field.offset()),
+            _ => true,
+        }
+    })
+}
+
+fn int_index(buf: &IrBuf, index: IrRef) -> Option<IrRef> {
+    let ins = buf.ins(index);
+    (ins.op() == IrOp::CONV && ins.op2 == conv_mode(IrType::INT, IrType::I64))
+        .then(|| ins.ref1())
+}
+
+/// Prove `ABC len i` for the copied iterations of a monotone counter. A successful pre-roll
+/// includes the original `ABC` and `last < limit` (or `last > limit` when descending).
+/// In the body, the index is the value from the last successful back edge, not the newly
+/// computed update that might fail its loop condition.
+fn induction_range_bounds(
+    buf: &mut IrBuf,
+    invar: IrRef,
+    loopmap: &[SnapEntry],
+    counters: &[(Counter, IrRef)],
+    bounds: &mut Vec<RangeBound>,
+) -> Result<(), IrError> {
+    if counters.is_empty() {
+        return Ok(());
+    }
+    let wide = conv_mode(IrType::INT, IrType::I64);
+    for r in (IrRef::FIRST.0..invar.0).map(IrRef) {
+        let ins = buf.ins(r);
+        if ins.op() != IrOp::ABC {
+            continue;
+        }
+        let (len, index) = (ins.ref1(), ins.ref2());
+        let Some(first) = int_index(buf, index) else {
+            continue;
+        };
+        let Some(&(counter, limit)) = counters.iter().find(|(c, _)| c.first == first) else {
+            continue;
+        };
+        if bounds.iter().any(|b| b.len == len && b.current == first)
+            || !invariant_length(buf, invar, loopmap, len)
+        {
+            continue;
+        }
+
+        let mut members = [IrRef::NONE_OPERAND; 8];
+        let ascending = counter.step > 0;
+        if ascending {
+            // `last` is the first index in the body. It and every subsequent index is < limit.
+            if !narrow::dominated_nonnegative(buf, invar, [first, counter.last, index]) {
+                let zero = buf.kint(0)?;
+                members[0] = buf.emit(IrOp::GE, IrType::NIL.guarded(), counter.last.0, zero.0)?;
+            }
+            let limit = match narrow::integer_constant(buf, limit) {
+                Some(k) => buf.ki64(k)?,
+                None => buf.emit(IrOp::CONV, IrType::I64, limit.0, wide)?,
+            };
+            members[1] = buf.emit(IrOp::ULE, IrType::NIL.guarded(), limit.0, len.0)?;
+        } else {
+            // The pre-roll checked `first`, the largest index. The strict lower limit must
+            // be >= -1 so that the last indices are still nonnegative.
+            if narrow::integer_constant(buf, limit).is_some_and(|k| k < -1) {
+                continue;
+            }
+            if !limit.is_const() {
+                let minus_one = buf.kint(-1)?;
+                members[0] = buf.emit(IrOp::GE, IrType::NIL.guarded(), limit.0, minus_one.0)?;
+            }
+        }
+
+        let bound = RangeBound {
+            iterator: IrRef::NONE_OPERAND,
+            len,
+            current: first,
+            ascending,
+            members,
+        };
+        // An entirely static descending proof owns no new guard and needs no persistent
+        // metadata. Guarded proofs are rolled back with their preheader instructions.
+        if members.iter().any(|&member| member != IrRef::NONE_OPERAND) {
+            buf.add_range_bound(bound);
+        }
+        bounds.push(bound);
+    }
+    Ok(())
+}
+
 /// Whether the pre-roll instruction `r` needs no copy in the body because of a range bound
 /// whose length the body keeps (jit-ir.md §11.2): one of the bound's own instructions (they
-/// hold for every later step), or an `ABC len i`/`GE i 0` of `i = CONV current` of the step
-/// the bound was taken at, whose body copy checks a later step's index.
+/// hold for every later step), or an `ABC len i`/`GE i 0` of `i = CONV current` whose body
+/// copy checks a later iterator item or counter value.
 fn range_bounded(buf: &IrBuf, bounds: &[RangeBound], state: &Unroll, r: IrRef) -> bool {
     let ins = buf.ins(r);
-    let index_of = |index: IrRef, bound: &RangeBound| {
-        !index.is_const() && buf.op(index) == IrOp::CONV && buf.ins(index).ref1() == bound.current
-    };
+    let index_of = |index: IrRef, bound: &RangeBound| int_index(buf, index) == Some(bound.current);
     bounds.iter().any(|bound| {
         if state.sub(bound.len.0) != bound.len.0 {
             return false;

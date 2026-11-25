@@ -77,9 +77,9 @@ macro_rules! for_each_irop {
             30 MUL [Pure, Ref, Ref, C],
             /// IEEE `a / b` (flt).
             31 DIV [Pure, Ref, Ref],
-            /// `-a`; int requires the guard bit.
+            /// `-a`; an `int` carries the guard bit only when the operand can be `INT_MIN`.
             32 NEG [Pure, Ref, No, W],
-            /// `abs(a)`; int requires the guard bit.
+            /// `abs(a)`; an `int` carries the guard bit only when the operand can be `INT_MIN`.
             33 ABS [Pure, Ref, No, W],
             /// Python `min(a, b)`: `b < a ? b : a`.
             34 MIN [Pure, Ref, Ref],

@@ -752,8 +752,6 @@ pub enum Intrinsic {
     ByteCharacter,
     /// JavaScript `String.prototype.at` (one UTF-16 unit).
     StringAt,
-    /// Trusted map/filter output writer: CreateDataProperty on the result array.
-    JsDefineResultIndex,
     /// JavaScript `Array.prototype.at` on an exact dense array.
     ArrayAt,
     /// `%TypedArray%.prototype.at` on an in-bounds fixed-length numeric view.

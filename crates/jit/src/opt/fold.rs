@@ -19,11 +19,12 @@
 //!
 //! - **int** values are shifted (jit-ir.md §2); constant folding evaluates every op with the
 //!   interpreter's semantics, and an overflow, a zero divisor or a failed conversion of a
-//!   guarded op turns into an always-failing guard (`Fail`). Reassociation is done only for
-//!   wrapping raw arithmetic and bit operations, never across an overflow check.
+//!   guarded op turns into an always-failing guard (`Fail`). Arithmetic reassociation uses
+//!   wrapping raw ops and never removes an overflow check.
 //! - **flt** folding is bit-exact IEEE with `Value::from_f64` canonicalisation; simplifications
 //!   are the ones that hold for every input incl. signed zeros and NaNs (`x * 1.0`, `x - 0.0`,
 //!   `x + -0.0`, `x / 2^k` → `x * 2^-k`, `x * 2.0` → `x + x`), never `x + 0.0` or `x - x`.
+//!   Rewrites changing an operand's sign must not change the sign of a propagated NaN.
 //! - **Address operands stay addresses**: `AREF`/`FREF`/`IREF` are never folded into another
 //!   instruction (`ALOAD`/`ISTORE`/… and the memory optimiser key on them); CSE still merges
 //!   identical ones.
@@ -51,7 +52,9 @@ use crate::ir::ops::{
     FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, UNBOX_INTS, XLOAD_READONLY, XLOAD_VOLATILE, conv_dst,
     conv_mode, conv_src,
 };
-use crate::ir::types::{INT_LOW_MASK, box_bits, canonical_f64, int_payload, int_raw, unbox_bits};
+use crate::ir::types::{
+    INT_LOW_MASK, INT_SHIFT, box_bits, canonical_f64, int_payload, int_raw, unbox_bits,
+};
 use crate::ir::{Field, IrBuf, IrError, IrIns, IrOp, IrRef, IrType, OpClass, Operand, REF_BIAS};
 
 /// Rewrites of one instruction before CSE gives up and appends it.
@@ -172,8 +175,17 @@ fold_rules! {
     (ERRCHK, KVAL, any) => kfold_errchk;
     (ABC, KI64, KI64) => kfold_abc;
 
-    // ── reassociation with constants (raw arithmetic and bit operations only) ───────
+    // ── reassociation with constants ───────────────────────────────────────────────
     (ADD, ADD, KI64) => reassoc_k;
+    (MUL, MUL, KI64) => reassoc_k;
+    (MIN, MIN, KINT) => reassoc_minmax_k;
+    (MIN, MIN, KI64) => reassoc_minmax_k;
+    (MIN, MIN, KFLT) => reassoc_minmax_k;
+    (MAX, MAX, KINT) => reassoc_minmax_k;
+    (MAX, MAX, KI64) => reassoc_minmax_k;
+    (MAX, MAX, KFLT) => reassoc_minmax_k;
+    (MOD, MOD, KINT) => reassoc_mod_k;
+    (MOD, MOD, KI64) => reassoc_mod_k;
     (BAND, BAND, KINT) => reassoc_k;
     (BAND, BAND, KI64) => reassoc_k;
     (BAND, BAND, K32) => reassoc_k;
@@ -192,10 +204,12 @@ fold_rules! {
     (EQ | NE, BOX, KVAL) => eq_box_k;
     (EQ | NE, NEWLIST, NEWLIST) => eq_newlist;
     (LT | GE | LE | GT | ULT | UGE | ULE | UGT | EQ | NE, CONV, CONV) => cmp_conv;
+    (LT | GE | LE | GT | ULT | UGE | ULE | UGT | EQ | NE, CONV, KFLT) => cmp_conv;
 
-    // ── zero tests of a clamp or an exclusive or (one-character str compares) ──────────
+    // ── zero tests of a clamp, an exclusive or or a difference ──────────────────────
     (EQ | NE, MIN, any) => eq_min_zero;
-    (EQ | NE, BXOR, any) => eq_bxor_zero;
+    (EQ | NE, BXOR, any) => eq_difference_zero;
+    (EQ | NE, SUB, any) => eq_difference_zero;
 
     // ── algebraic simplification with a constant operand ───────────────────────────
     (ADDOV | SUBOV, any, KINT) => simplify_addsub_k;
@@ -222,6 +236,7 @@ fold_rules! {
     // ── array bounds checks ─────────────────────────────────────────────────────────
     (ABC, any, KI64) => abc_k;
     (ABC, any, ADD) => abc_fwd;
+    (ABC, any, any) => abc_proven;
     (ABC, any, any) => abc_invar;
     (UGE, any, K32) => uge_k;
     (UGE, any, KI64) => uge_k;
@@ -231,6 +246,15 @@ fold_rules! {
     (BNOT, BNOT, any) => shortcut_left;
     (ABS, NEG, any) => shortcut_abs;
     (ABS, ABS, any) => shortcut_abs;
+    (MUL | DIV, NEG, NEG) => shortcut_muldiv_neg;
+    (ADD | SUB, any, NEG) => shortcut_addsub_neg;
+    (ADD, NEG, any) => shortcut_addsub_neg;
+    (ADD, SUB, any) => shortcut_addsub;
+    (SUB, ADD, any) => shortcut_addsub;
+    (BAND, BOR, any) => shortcut_bit_absorb;
+    (BOR, BAND, any) => shortcut_bit_absorb;
+    (FPMATH, CONV, any) => shortcut_fpmath;
+    (FPMATH, FPMATH, any) => shortcut_fpmath;
     (BAND, BAND, any) => reassoc_dup;
     (BOR, BOR, any) => reassoc_dup;
     (BXOR, BXOR, any) => reassoc_bxor;
@@ -254,8 +278,8 @@ fold_rules! {
     // ── compares and commutative operand order ──────────────────────────────────────
     (LT | GE | LE | GT | ULT | UGE | ULE | UGT | EQ | NE, any, any) => kfold_cmp;
     (LT | GE | LE | GT | ULT | UGE | ULE | UGT, any, any) => comm_comp;
-    (LT | GE | LE | GT, any, any) => implied_signed_guard;
     (EQ | NE, any, any) => comm_equal;
+    (LT | GE | LE | GT | ULT | UGE | ULE | UGT | EQ | NE, any, any) => implied_constant_guard;
     (ADD | MUL | UMULH | ADDOV | MULOV, any, any) => comm_swap;
     (BAND | BOR, any, any) => comm_dup;
     (BXOR, any, any) => comm_bxor;
@@ -913,27 +937,61 @@ fn kfold_cmp(cx: &mut Fold<'_>) -> Fx {
     }
 }
 
-/// `(x o k1) o k2 ==> x o (k1 o k2)` for wrapping `ADD` (i64, ptr) and the bit operations.
+/// `(x o k1) o k2 ==> x o (k1 o k2)` for wrapping `ADD`/`MUL` and the bit operations.
 fn reassoc_k(cx: &mut Fold<'_>) -> Fx {
     let left = cx.left();
     let t = cx.t();
     if cx.is_phi(cx.a()) || left.t.base() != t {
         return Fx::Next;
     }
-    if cx.op() == IrOp::ADD && !(t == IrType::I64 || t == IrType::PTR) {
-        return Fx::Next;
+    match cx.op() {
+        IrOp::ADD if t != IrType::I64 && t != IrType::PTR => return Fx::Next,
+        IrOp::MUL if t != IrType::I64 => return Fx::Next,
+        _ => {}
     }
     let (Some(k1), Some(k2)) = (cx.raw(left.ref2()), cx.raw(cx.b())) else {
         return Fx::Next;
     };
     let (k, kt) = match cx.op() {
         IrOp::ADD => (k1.wrapping_add(k2), IrType::I64),
+        IrOp::MUL => (k1.wrapping_mul(k2), IrType::I64),
         IrOp::BAND => (k1 & k2, t),
         IrOp::BOR => (k1 | k2, t),
         _ => (k1 ^ k2, t),
     };
     cx.kraw(kt, k)
         .map_or(Fx::Next, |k| cx.set(cx.op(), left.op1, k.0))
+}
+
+/// A nested min/max needs only the better constant. For floats, retain the first constant
+/// on ties (including opposite signed zeros), and ignore NaNs as the second operand does.
+fn reassoc_minmax_k(cx: &mut Fold<'_>) -> Fx {
+    let left = cx.left();
+    if cx.is_phi(cx.a()) || left.t.base() != cx.t() {
+        return Fx::Next;
+    }
+    let (Some(k1), Some(k2)) = (cx.raw(left.ref2()), cx.raw(cx.b())) else {
+        return Fx::Next;
+    };
+    let t = cx.t();
+    let test = if cx.op() == IrOp::MIN { IrOp::LT } else { IrOp::GT };
+    let k = if (t == IrType::FLT && f(k1).is_nan()) || eval_cmp(test, t, k2, k1) {
+        cx.b()
+    } else {
+        left.ref2()
+    };
+    cx.set(cx.op(), left.op1, k.0)
+}
+
+/// A successful Python remainder is already between zero and the divisor, excluding the
+/// divisor, so taking the remainder by that same nonzero divisor again is the identity.
+fn reassoc_mod_k(cx: &mut Fold<'_>) -> Fx {
+    let left = cx.left();
+    if !cx.is_phi(cx.a()) && left.op2 == cx.ins.op2 && divisor_k(cx).is_some_and(|k| k != 0) {
+        Fx::Ref(cx.a())
+    } else {
+        Fx::Next
+    }
 }
 
 /// `(x o k1) o k2 ==> x o (k1 + k2)` for raw shifts of `i64`/`ptr`; a combined left or
@@ -1033,8 +1091,8 @@ fn eq_min_zero(cx: &mut Fold<'_>) -> Fx {
     cx.set(cx.op(), min.op1, cx.ins.op2)
 }
 
-/// `a ^ b == 0` is `a == b` (`NE` alike).
-fn eq_bxor_zero(cx: &mut Fold<'_>) -> Fx {
+/// An integer XOR or wrapping difference is zero exactly when the two operands are equal.
+fn eq_difference_zero(cx: &mut Fold<'_>) -> Fx {
     if cx.is_phi(cx.a()) || !int_zero(cx, cx.b()) {
         return Fx::Next;
     }
@@ -1042,22 +1100,55 @@ fn eq_bxor_zero(cx: &mut Fold<'_>) -> Fx {
     cx.set(cx.op(), x.op1, x.op2)
 }
 
-/// A float compare of two ints converted to float is the int compare (the conversions are
-/// exact and never NaN).
+/// Compare through exact, injective conversions. Only the float compare's unordered
+/// variants must change opcode: neither converted int nor an exact int constant is NaN.
 fn cmp_conv(cx: &mut Fold<'_>) -> Fx {
     let (left, right) = (cx.left(), cx.right());
-    let int_flt = conv_mode(IrType::INT, IrType::FLT);
-    if cx.is_phi(cx.a()) || cx.is_phi(cx.b()) || left.op2 != int_flt || right.op2 != int_flt {
+    if cx.is_phi(cx.a()) || cx.is_phi(cx.b()) {
         return Fx::Next;
     }
-    let op = match cx.op() {
-        IrOp::LT | IrOp::ULT => IrOp::LT,
-        IrOp::GE | IrOp::UGE => IrOp::GE,
-        IrOp::LE | IrOp::ULE => IrOp::LE,
-        IrOp::GT | IrOp::UGT => IrOp::GT,
-        op => op,
-    };
-    cx.set(op, left.op1, right.op1)
+    let op = cx.op();
+    match (conv_src(left.op2), conv_dst(left.op2)) {
+        (IrType::INT, IrType::FLT) => {
+            let b = if right.op() == IrOp::KFLT {
+                let Some(bits) = cx.raw(cx.b()) else {
+                    return Fx::Next;
+                };
+                let k = f(bits);
+                let n = k as i64;
+                let Some(b) = int_raw(n)
+                    .filter(|_| n as f64 == k)
+                    .and_then(|raw| cx.kraw(IrType::INT, raw))
+                else {
+                    return Fx::Next;
+                };
+                b.0
+            } else if right.op2 == left.op2 {
+                right.op1
+            } else {
+                return Fx::Next;
+            };
+            let signed = match op {
+                IrOp::ULT => IrOp::LT,
+                IrOp::UGE => IrOp::GE,
+                IrOp::ULE => IrOp::LE,
+                IrOp::UGT => IrOp::GT,
+                op => op,
+            };
+            cx.set(signed, left.op1, b)
+        }
+        (IrType::INT, IrType::I64) if right.op() == IrOp::CONV && right.op2 == left.op2 => {
+            // The shift preserves both signed and unsigned order on representable ints.
+            cx.set(op, left.op1, right.op1)
+        }
+        (IrType::I64, IrType::INT)
+            if right.op() == IrOp::CONV && right.op2 == left.op2
+                && matches!(op, IrOp::EQ | IrOp::NE) =>
+        {
+            cx.set(op, left.op1, right.op1)
+        }
+        _ => Fx::Next,
+    }
 }
 
 /// `x + 0`, `x - 0` (ints and raw), `x + -0.0`, `x - 0.0` (floats) are `x`; a subtraction of a
@@ -1102,7 +1193,8 @@ fn simplify_addsub_k(cx: &mut Fold<'_>) -> Fx {
     negated.map_or(Fx::Next, |negated| cx.set(add, a, negated.0))
 }
 
-/// Multiplications by 0, 1, -1 and 2 (`x * 1.0` and `x * 2.0` for floats).
+/// Multiplications by 0, ±1, 2 and raw signed powers of two; float negation only when
+/// multiplying cannot propagate a NaN with its sign intact.
 fn simplify_mul_k(cx: &mut Fold<'_>) -> Fx {
     let t = cx.t();
     let Some(k) = cx.raw(cx.b()) else {
@@ -1113,6 +1205,8 @@ fn simplify_mul_k(cx: &mut Fold<'_>) -> Fx {
         let x = f(k);
         return if x == 1.0 {
             Fx::Ref(cx.a())
+        } else if x == -1.0 && !cx.is_phi(cx.a()) && non_nan(cx, cx.a()) {
+            cx.set(IrOp::NEG, a, 0)
         } else if x == 2.0 {
             cx.set(IrOp::ADD, a, a)
         } else {
@@ -1129,12 +1223,29 @@ fn simplify_mul_k(cx: &mut Fold<'_>) -> Fx {
         1 => Fx::Ref(cx.a()),
         -1 => cx.set(IrOp::NEG, a, 0),
         2 => cx.set(add, a, a),
+        // Raw shifts and negation wrap just like multiplication. MULOV needs an overflow check.
+        _ if cx.op() == IrOp::MUL && value.unsigned_abs().is_power_of_two() => {
+            let shift = value.trailing_zeros();
+            let Some(count) = cx.ki64(i64::from(shift)) else {
+                return Fx::Next;
+            };
+            if value > 0 || shift == 63 {
+                return cx.set(IrOp::BSHL, a, count.0);
+            }
+            match cx.emit_pure(IrOp::BSHL, t, IrRef(a), count.0) {
+                Ok(left) => cx.set(IrOp::NEG, left.0, 0),
+                Err(error) => {
+                    cx.error = Some(error);
+                    Fx::Next
+                }
+            }
+        }
         _ => Fx::Next,
     }
 }
 
-/// `x / 1.0 ==> x`; `x / 2^k ==> x * 2^-k` when the reciprocal is an exact normal number
-/// (both round the same real value).
+/// `x / 1.0 ==> x`, `x / -1.0 ==> -x` for non-NaNs, and `x / 2^k ==> x * 2^-k` when the
+/// reciprocal is an exact normal number (both round the same real value).
 fn simplify_div_k(cx: &mut Fold<'_>) -> Fx {
     let Some(k) = cx.raw(cx.b()) else {
         return Fx::Next;
@@ -1142,6 +1253,9 @@ fn simplify_div_k(cx: &mut Fold<'_>) -> Fx {
     let x = f(k);
     if x == 1.0 {
         return Fx::Ref(cx.a());
+    }
+    if x == -1.0 && !cx.is_phi(cx.a()) && non_nan(cx, cx.a()) {
+        return cx.set(IrOp::NEG, cx.ins.op1, 0);
     }
     let mantissa = k & 0x000f_ffff_ffff_ffff;
     let exponent = (k >> 52) & 0x7ff;
@@ -1176,8 +1290,8 @@ const fn power_of_two(k: i64) -> Option<u32> {
 
 /// `x // 0` always fails, `x // 1 ==> x`, `x // -1 ==> -x` on `int` (failing on the same
 /// overflow), `x // 2^n ==> x >> n`: Python's shift rounds toward minus infinity like its
-/// floor division, and its count guard never fails for a constant `n >= 1`. Other positive
-/// divisors use a reciprocal multiply.
+/// floor division. Other constant divisors with magnitude at least two use a raw shift or
+/// reciprocal multiply and round down.
 fn simplify_floordiv_k(cx: &mut Fold<'_>) -> Fx {
     let Some(k) = divisor_k(cx) else {
         return Fx::Next;
@@ -1194,6 +1308,7 @@ fn simplify_floordiv_k(cx: &mut Fold<'_>) -> Fx {
             cx.ki64(i64::from(shift))
                 .map_or(Fx::Next, |count| cx.set(IrOp::PSAR, a, count.0))
         }
+        ..=-2 => lower_divmod(cx, k),
         _ => Fx::Next,
     }
 }
@@ -1201,7 +1316,7 @@ fn simplify_floordiv_k(cx: &mut Fold<'_>) -> Fx {
 /// `x % 0` always fails, `x % 1` and `x % -1` are 0, `x % 2^n ==> x & (2^n - 1)`: in two's
 /// complement the low bits are the remainder of the floor division for either sign of `x`
 /// (on a shifted `int` the mask is shifted too, so the tag bits stay clear). The mask cannot
-/// fail, so the guard bit goes. Other positive divisors share the floor-divided quotient.
+/// fail, so the guard bit goes. Other divisors share the floor-divided quotient.
 fn simplify_mod_k(cx: &mut Fold<'_>) -> Fx {
     let Some(k) = divisor_k(cx) else {
         return Fx::Next;
@@ -1225,11 +1340,12 @@ fn simplify_mod_k(cx: &mut Fold<'_>) -> Fx {
             cx.ins.t = cx.ins.t.without(IrType::GUARD);
             cx.set(IrOp::BAND, cx.ins.op1, mask.0)
         }
+        ..=-2 => lower_divmod(cx, k),
         _ => Fx::Next,
     }
 }
 
-/// Lowers division by a positive, non-power-of-two constant. An expansion that runs out of
+/// Lowers division by a constant of magnitude at least two. An expansion that runs out of
 /// space fails the enclosing fold, rather than falling back after emitting a partial result.
 fn lower_divmod(cx: &mut Fold<'_>, d: i64) -> Fx {
     match emit_divmod(cx, d) {
@@ -1242,59 +1358,93 @@ fn lower_divmod(cx: &mut Fold<'_>, d: i64) -> Fx {
 }
 
 /// For `s = floor(log2(d))` and `m = ceil(2**(64+s) / d)`, the reciprocal error at any
-/// `0 <= n < 2**63` is strictly less than `1/d`: `n * (m*d - 2**(64+s)) < 2**(64+s)`.
-/// Therefore `(n*m) >> (64+s)` is exactly `n // d`. For a negative `x`, use `n = ~x` and
-/// complement the quotient to round down. Both operations use the same unboxed quotient so
-/// CSE can share it, independent of their order.
+/// `0 <= n <= 2**63` is strictly less than `1/d`: `n * (m*d - 2**(64+s)) < 2**(64+s)`.
+/// Thus `(n*m) >> (64+s)` is exactly `n // d` for the positive divisor magnitude `d`.
+/// Complement a negative numerator and the resulting quotient to round down. Both operations
+/// use the same unboxed quotient so CSE can share it, independent of their order.
 fn emit_divmod(cx: &mut Fold<'_>, d: i64) -> Result<IrRef, IrError> {
-    use IrOp::{BSAR, BSHR, BXOR, CONV, MUL, SUB, UMULH};
+    use IrOp::{BAND, BNOT, BSAR, BSHR, BXOR, CONV, MUL, NEG, SUB, UMULH};
     let (wide, shifted) = (IrType::I64, IrType::INT);
-
-    let s = d.ilog2();
-    let magic = (1_u128 << (64 + s)).div_ceil(d as u128) as u64;
-    let shift = cx.buf.ki64(i64::from(s))?;
-    let magic = cx.buf.ki64(magic.cast_signed())?;
+    let magnitude = d.unsigned_abs();
+    let s = magnitude.ilog2();
     let int = cx.t() == shifted;
     let mut x = cx.a();
     // JS's integer remainder guards the dividend's sign to preserve negative zero.
-    // That proof (or any equivalent dominating integer guard) also makes the
-    // signed quotient corrections unnecessary.
-    let nonnegative = has_signed_bound(cx, x, cx.t(), IrOp::GE, 0);
+    let nonnegative = d > 0 && has_bound(cx, x, cx.t(), IrOp::GE, 0);
     if int {
         x = cx.emit_pure(CONV, wide, x, conv_mode(shifted, wide))?;
     }
-    let sign = if nonnegative {
-        None
+    let (numerator, sign) = if nonnegative {
+        (x, None)
     } else {
         let shift = cx.buf.ki64(63)?;
-        Some(cx.emit_pure(BSAR, wide, x, shift.0)?)
+        let (numerator, sign_source) = if d > 0 {
+            (x, x)
+        } else {
+            let neg = cx.emit_pure(NEG, wide, x, 0)?;
+            // For a negative divisor the numerator is -x. Only wide MIN wraps on
+            // negation; keep its 2^63 as an unsigned magnitude, not a negative numerator.
+            let sign_source = if int {
+                neg
+            } else {
+                let not_x = cx.emit_pure(BNOT, wide, x, 0)?;
+                cx.emit_pure(BAND, wide, neg, not_x.0)?
+            };
+            (neg, sign_source)
+        };
+        (numerator, Some(cx.emit_pure(BSAR, wide, sign_source, shift.0)?))
     };
-    let n = if let Some(sign) = sign { cx.emit_pure(BXOR, wide, x, sign.0)? } else { x };
-    let hi = cx.emit_pure(UMULH, wide, n, magic.0)?;
+    let n = if let Some(sign) = sign {
+        cx.emit_pure(BXOR, wide, numerator, sign.0)?
+    } else {
+        numerator
+    };
+    let shift = cx.buf.ki64(i64::from(s))?;
+    let hi = if magnitude.is_power_of_two() {
+        n
+    } else {
+        let magic = (1_u128 << (64 + s)).div_ceil(u128::from(magnitude)) as u64;
+        let magic = cx.buf.ki64(magic.cast_signed())?;
+        cx.emit_pure(UMULH, wide, n, magic.0)?
+    };
     let abs_q = cx.emit_pure(BSHR, wide, hi, shift.0)?;
-    let mut result = if let Some(sign) = sign { cx.emit_pure(BXOR, wide, abs_q, sign.0)? } else { abs_q };
+    let mut result = if let Some(sign) = sign {
+        cx.emit_pure(BXOR, wide, abs_q, sign.0)?
+    } else {
+        abs_q
+    };
     if cx.op() == IrOp::MOD {
-        // The product may be below i64::MIN; wrapping both operations yields the
-        // representable remainder in [0, d).
+        // The product can overflow; wrapping both operations yields the exact remainder.
         let divisor = cx.buf.ki64(d)?;
         let product = cx.emit_pure(MUL, wide, result, divisor.0)?;
         result = cx.emit_pure(SUB, wide, x, product.0)?;
     }
     if int {
-        // The quotient lies between x and zero; the remainder is less than the int divisor.
+        // Both results have magnitude below the immediate-int overflow boundary.
         result = cx.emit_pure(CONV, shifted, result, conv_mode(wide, shifted))?;
     }
     Ok(result)
 }
 
-/// Python shifts by a constant: a negative count always fails, a zero count is the identity.
+/// Python shifts by a constant: a negative count always fails and zero is the identity. A
+/// positive right shift on a wide `i64` is a raw arithmetic shift, capped at 63 (for any i64,
+/// `>> 63` equals Python's shift by any larger count).
 fn simplify_pshift_k(cx: &mut Fold<'_>) -> Fx {
-    let Some(k) = cx.raw(cx.b()) else {
+    let Some(k) = cx.raw(cx.b()).map(u64::cast_signed) else {
         return Fx::Next;
     };
-    match (k as i64).signum() {
-        -1 => Fx::Fail,
+    match k {
+        ..0 => Fx::Fail,
         0 => Fx::Ref(cx.a()),
+        // `int` keeps its `PSAR`: the op carries a mandatory guard (the negative-count exit),
+        // so clearing it would produce IR the verifier rejects.
+        _ if cx.op() == IrOp::PSAR && cx.t() == IrType::I64 => {
+            let Some(count) = cx.ki64(k.min(63)) else {
+                return Fx::Next;
+            };
+            cx.ins.t = cx.ins.t.without(IrType::GUARD);
+            cx.set(IrOp::BSAR, cx.ins.op1, count.0)
+        }
         _ => Fx::Next,
     }
 }
@@ -1456,6 +1606,58 @@ fn abc_fwd(cx: &mut Fold<'_>) -> Fx {
     Fx::Next
 }
 
+/// Prove an index is below the unsigned length from its producer or from dominating
+/// signed guards. The latter must prove both nonnegativity and the strict upper bound.
+fn abc_proven(cx: &mut Fold<'_>) -> Fx {
+    if !cx.flags.contains(OptFlags::ABC) {
+        return Fx::Next;
+    }
+    let (len, index) = (cx.a(), cx.b());
+    let limit = cx.raw(len);
+    if let Some(limit) = limit
+        && !cx.is_phi(index)
+    {
+        let ins = cx.right();
+        let bounded = match ins.op() {
+            IrOp::BAND => cx
+                .raw(ins.ref1())
+                .or_else(|| cx.raw(ins.ref2()))
+                .is_some_and(|mask| mask < limit),
+            IrOp::MOD => cx
+                .raw(ins.ref2())
+                .is_some_and(|k| k.cast_signed() > 0 && k <= limit),
+            IrOp::CONV => ins.op2 == conv_mode(IrType::U8, IrType::I64) && limit >= 256,
+            _ => false,
+        };
+        if bounded {
+            return Fx::Drop;
+        }
+    }
+    let wide = IrType::I64;
+    if !has_bound(cx, index, wide, IrOp::GE, 0) {
+        return Fx::Next;
+    }
+    if let Some(limit) = limit {
+        return if has_bound(cx, index, wide, IrOp::LT, limit) {
+            Fx::Drop
+        } else {
+            Fx::Next
+        };
+    }
+    let floor = len.max(index).max(cx.buf.chain(IrOp::LOOP));
+    for (op, a, b) in [(IrOp::LT, index, len), (IrOp::GT, len, index)] {
+        let mut r = cx.buf.chain(op);
+        while r > floor {
+            let old = cx.buf.ins(r);
+            if old.t.is_guard() && old.ref1() == a && old.ref2() == b {
+                return Fx::Drop;
+            }
+            r = IrRef(old.prev);
+        }
+    }
+    Fx::Next
+}
+
 /// An `ABC` in the loop body whose length and index are both loop-invariant (defined before
 /// `LOOP`, not PHI operands) repeats a check the pre-roll already passed.
 fn abc_invar(cx: &mut Fold<'_>) -> Fx {
@@ -1489,6 +1691,79 @@ fn shortcut_abs(cx: &mut Fold<'_>) -> Fx {
         return Fx::Ref(cx.a());
     }
     cx.set(IrOp::ABS, left.op1, 0)
+}
+
+/// Two negations cancel in a product or quotient. Floats need finite operands to avoid
+/// changing propagated NaN signs, and division also needs to rule out `0 / 0`.
+fn shortcut_muldiv_neg(cx: &mut Fold<'_>) -> Fx {
+    if cx.is_phi(cx.a()) || cx.is_phi(cx.b()) {
+        return Fx::Next;
+    }
+    let (a, b) = (cx.left().ref1(), cx.right().ref1());
+    if cx.t() == IrType::FLT
+        && (!finite_float(cx, a) || !finite_float(cx, b)
+            || (cx.op() == IrOp::DIV && !nonzero_float(cx, a) && !nonzero_float(cx, b)))
+    {
+        return Fx::Next;
+    }
+    cx.set(cx.op(), a.0, b.0)
+}
+
+/// Swap addition and subtraction through a negation. A float form needs finite operands
+/// to avoid a propagated or generated NaN; signed zeros follow the same arithmetic.
+fn shortcut_addsub_neg(cx: &mut Fold<'_>) -> Fx {
+    let (a, b) = (cx.a(), cx.b());
+    let (op, x, y) = if cx.right().op() == IrOp::NEG && !cx.is_phi(b) {
+        let op = if cx.op() == IrOp::ADD { IrOp::SUB } else { IrOp::ADD };
+        (op, a, cx.right().ref1())
+    } else if cx.op() == IrOp::ADD && cx.left().op() == IrOp::NEG && !cx.is_phi(a) {
+        (IrOp::SUB, b, cx.left().ref1())
+    } else {
+        return Fx::Next;
+    };
+    if cx.t() == IrType::FLT && !(finite_float(cx, x) && finite_float(cx, y)) {
+        return Fx::Next;
+    }
+    cx.set(op, x.0, y.0)
+}
+
+/// `(x - y) + y` and `(x + y) - y` are `x` under wrapping arithmetic.
+fn shortcut_addsub(cx: &mut Fold<'_>) -> Fx {
+    if cx.t() == IrType::FLT || cx.is_phi(cx.a()) {
+        return Fx::Next;
+    }
+    let left = cx.left();
+    if left.ref2() == cx.b() {
+        Fx::Ref(left.ref1())
+    } else if cx.op() == IrOp::SUB && cx.t() != IrType::PTR && left.ref1() == cx.b() {
+        Fx::Ref(left.ref2())
+    } else {
+        Fx::Next
+    }
+}
+
+/// `(x | y) & x ==> x`, `(x & y) | x ==> x` (likewise for `y`).
+fn shortcut_bit_absorb(cx: &mut Fold<'_>) -> Fx {
+    let left = cx.left();
+    let b = cx.b();
+    if !cx.is_phi(cx.a()) && (left.ref1() == b || left.ref2() == b) {
+        Fx::Ref(b)
+    } else {
+        Fx::Next
+    }
+}
+
+/// Floor, ceil and trunc are idempotent; an exactly converted int already has no fraction.
+fn shortcut_fpmath(cx: &mut Fold<'_>) -> Fx {
+    if !matches!(cx.ins.op2, FPM_FLOOR | FPM_CEIL | FPM_TRUNC) || cx.is_phi(cx.a()) {
+        return Fx::Next;
+    }
+    let left = cx.left();
+    match left.op() {
+        IrOp::CONV if left.op2 == conv_mode(IrType::INT, IrType::FLT) => Fx::Ref(cx.a()),
+        IrOp::FPMATH if left.op2 == cx.ins.op2 => Fx::Ref(cx.a()),
+        _ => Fx::Next,
+    }
 }
 
 /// `(a o b) o a ==> a o b`, `(a o b) o b ==> a o b` for `BAND`/`BOR`.
@@ -1854,11 +2129,29 @@ fn barrier_new(cx: &mut Fold<'_>) -> Fx {
 
 /// Whether `r` is a float that cannot be NaN (a converted integer or a non-NaN constant).
 fn non_nan(cx: &Fold<'_>, r: IrRef) -> bool {
-    if let Some(bits) = cx.raw(r) {
-        return !f(bits).is_nan();
-    }
+    cx.raw(r).map_or_else(|| int_to_float(cx, r), |bits| !f(bits).is_nan())
+}
+
+/// Whether `r` is a conversion of an integer to float.
+fn int_to_float(cx: &Fold<'_>, r: IrRef) -> bool {
     let ins = cx.buf.ins(r);
-    ins.op() == IrOp::CONV && matches!(conv_src(ins.op2).0, 5 | 16)
+    ins.op() == IrOp::CONV && matches!(conv_src(ins.op2), IrType::INT | IrType::I64)
+}
+
+/// Float integer conversions always produce finite numbers, even when the conversion rounds.
+fn finite_float(cx: &Fold<'_>, r: IrRef) -> bool {
+    !cx.is_phi(r) && cx.raw(r).map_or_else(|| int_to_float(cx, r), |bits| f(bits).is_finite())
+}
+
+/// A finite float (`finite_float` already checked it) is nonzero when its source integer
+/// is nonzero, even if the conversion rounded.
+fn nonzero_float(cx: &Fold<'_>, r: IrRef) -> bool {
+    if let Some(bits) = cx.raw(r) {
+        return f(bits) != 0.0;
+    }
+    let x = cx.buf.ins(r).ref1();
+    let t = cx.ty_of(x);
+    implies_constant_cmp(cx, x, t, IrOp::NE, 0)
 }
 
 /// `x <=> x` for a non-float or a non-NaN float has a fixed outcome; otherwise the lower ref
@@ -1880,52 +2173,84 @@ fn comm_comp(cx: &mut Fold<'_>) -> Fx {
     Fx::Next
 }
 
-/// A signed bound on the same SSA value is redundant if an earlier guard in this trace
-/// section enforces an equal or tighter bound. Neither the earlier guard nor its exit moves.
-fn implied_signed_guard(cx: &mut Fold<'_>) -> Fx {
+/// Drop an integer compare proved by an earlier guard in this trace section. Unlike
+/// widening, neither that guard nor its exit moves.
+fn implied_constant_guard(cx: &mut Fold<'_>) -> Fx {
     let (x, k) = (cx.a(), cx.b());
     let t = cx.ty_of(k);
-    if !matches!(t, IrType::INT | IrType::I64 | IrType::I32) || t != cx.ty_of(x) {
+    if !(t == IrType::INT || t.is_raw_int()) || t != cx.ty_of(x) {
         return Fx::Next;
     }
     let Some(raw) = cx.raw(k) else {
         return Fx::Next;
     };
-    if has_signed_bound(cx, x, t, cx.op(), raw) { Fx::Drop } else { Fx::Next }
+    if implies_constant_cmp(cx, x, t, cx.op(), raw) {
+        Fx::Drop
+    } else {
+        Fx::Next
+    }
 }
 
-fn has_signed_bound(cx: &Fold<'_>, x: IrRef, t: IrType, wanted_op: IrOp, raw: u64) -> bool {
-    let upper = matches!(wanted_op, IrOp::LT | IrOp::LE);
-    let (strict, inclusive) = if upper {
-        (IrOp::LT, IrOp::LE)
-    } else {
-        (IrOp::GT, IrOp::GE)
+/// Equality needs coincident lower and upper bounds. Inequality needs either bound to
+/// exclude the candidate; signed and unsigned proofs both work for these tests.
+fn implies_constant_cmp(cx: &Fold<'_>, x: IrRef, t: IrType, op: IrOp, raw: u64) -> bool {
+    let bound = |op| has_bound(cx, x, t, op, raw);
+    match op {
+        IrOp::EQ => (bound(IrOp::GE) && bound(IrOp::LE)) || (bound(IrOp::UGE) && bound(IrOp::ULE)),
+        IrOp::NE => {
+            has_constant_guard(cx, x, t, IrOp::NE, |k| k == raw)
+                || [IrOp::GT, IrOp::LT, IrOp::UGT, IrOp::ULT].into_iter().any(bound)
+        }
+        _ => bound(op),
+    }
+}
+
+/// Whether a same-section guard proves a bound in the desired signed or unsigned order.
+fn has_bound(cx: &Fold<'_>, x: IrRef, t: IrType, wanted_op: IrOp, raw: u64) -> bool {
+    let (strict, inclusive, upper, unsigned) = match wanted_op {
+        IrOp::LT | IrOp::LE => (IrOp::LT, IrOp::LE, true, false),
+        IrOp::GT | IrOp::GE => (IrOp::GT, IrOp::GE, false, false),
+        IrOp::ULT | IrOp::ULE => (IrOp::ULT, IrOp::ULE, true, true),
+        IrOp::UGT | IrOp::UGE => (IrOp::UGT, IrOp::UGE, false, true),
+        _ => unreachable!("not an ordered bound"),
     };
-    // Express each guard as a lower bound on x (or -x for an upper bound).
+    // Express each guard as a lower bound on x (or -x for an upper bound). Strip the
+    // immediate-int tag bits so strict and inclusive forms one payload apart agree.
     let cutoff = |raw: u64, op| {
-        let k = i128::from(if t == IrType::INT {
-            int_payload(raw)
-        } else {
-            raw.cast_signed()
-        });
+        let k = match (t == IrType::INT, unsigned) {
+            (true, true) => i128::from(raw >> INT_SHIFT),
+            (true, false) => i128::from(int_payload(raw)),
+            (false, true) => i128::from(raw),
+            (false, false) => i128::from(raw.cast_signed()),
+        };
         (if upper { -k } else { k }) + i128::from(op == strict)
     };
     let wanted = cutoff(raw, wanted_op);
+    [strict, inclusive, IrOp::EQ]
+        .into_iter()
+        .any(|op| has_constant_guard(cx, x, t, op, |raw| cutoff(raw, op) >= wanted))
+}
+
+/// Whether a dominating constant compare of `x` has a right operand satisfying `matches`.
+fn has_constant_guard(
+    cx: &Fold<'_>,
+    x: IrRef,
+    t: IrType,
+    op: IrOp,
+    matches: impl Fn(u64) -> bool,
+) -> bool {
     let floor = x.max(cx.buf.chain(IrOp::LOOP)).0;
-    for op in [strict, inclusive] {
-        let mut r = cx.buf.chain(op).0;
-        while r > floor {
-            let old = cx.buf.ins(IrRef(r));
-            if old.ref1() == x
-                && old.t.is_guard()
-                && cx.ty_of(old.ref2()) == t
-                && let Some(raw) = cx.raw(old.ref2())
-                && cutoff(raw, op) >= wanted
-            {
-                return true;
-            }
-            r = old.prev;
+    let mut r = cx.buf.chain(op).0;
+    while r > floor {
+        let old = cx.buf.ins(IrRef(r));
+        if old.ref1() == x
+            && old.t.is_guard()
+            && cx.ty_of(old.ref2()) == t
+            && cx.raw(old.ref2()).is_some_and(&matches)
+        {
+            return true;
         }
+        r = old.prev;
     }
     false
 }
