@@ -17,6 +17,7 @@ use vm::code::{CallCache, Code, PolyEntry};
 use vm::function::Function;
 use vm::generator::{GenCore, GenState};
 use vm::jit_api::EntrySlot;
+use vm::jit_api::js_cache::PrototypeMethod;
 
 use super::{Input, Shared, instruction_len, js};
 
@@ -110,6 +111,11 @@ pub(super) const HDR_KIND: i64 = GcHeader::KIND_OFFSET as i64;
 pub(super) const INLINE_VALUES: i64 = GcHeader::SIZE as i64;
 pub(super) const TYPE_VERSION: i64 = offset_of!(Type, version) as i64;
 pub(super) const DICT_KEYS_VERSION: i64 = offset_of!(Dict, keys_version) as i64;
+/// A JS method site's holder-slot word: nonzero while `aux_version` is a keys version
+/// rather than a dict guard (caches.md, "JS site fields").
+pub(super) const ATTR_TYPE_ADDR: i64 = offset_of!(vm::code::AttrCache, type_addr) as i64;
+/// The byte of a native method's definition that says whether it takes the JS receiver.
+pub(super) const DEF_JS_RECEIVER: i64 = offset_of!(objects::MethodDef, js_receiver) as i64;
 pub(super) const DICT_SHAPE: i64 = Dict::SHAPE_OFFSET as i64;
 pub(super) const DICT_VALUES: i64 = Dict::INLINE_VALUES_OFFSET as i64;
 pub(super) const STRING_SHAPE_MASK: u32 = !objects::dict::DictShape::SYMBOL_SUFFIX as u32;
@@ -446,16 +452,23 @@ impl JsArith {
 
 /// Only the sampled fast way is emitted at a warmed site. Other ways and untrained
 /// sites use the cache stub; no guest-visible action is performed by a failed guard.
+/// `Prototype` is a native method of `Array.prototype` or `String.prototype` that a method
+/// load's site mirrors (`vm::jit_api::js_cache::prototype_method_hint`).
 #[derive(Clone, Copy)]
-pub(super) enum InlineJs { Shape(u16, u32), Dense, Table }
+pub(super) enum InlineJs { Shape(u16, u32), Dense, Table, Prototype(PrototypeMethod) }
 
 impl InlineJs {
     pub(super) fn of(input: &Input<'_>, pc: usize, ins: Ins, op: Op) -> Option<Self> {
-        use vm::jit_api::js_cache::{dense_array_hint, string_slot_hint};
+        use vm::jit_api::js_cache::{dense_array_hint, prototype_method_hint, string_slot_hint};
         match op {
             Op::JS_GET_PROP | Op::JS_SET_PROP | Op::JS_LOAD_METHOD => {
                 let site = input.code.attr_sites().get(ins.c())?;
-                if op == Op::JS_GET_PROP && site.aux_version == JS_PLAIN_TABLE
+                if op == Op::JS_LOAD_METHOD && let Some(method) = prototype_method_hint(site) {
+                    return Some(Self::Prototype(method));
+                }
+                // A method site's guard is a dict's only without a holder slot.
+                if (op == Op::JS_GET_PROP || (op == Op::JS_LOAD_METHOD && site.type_addr == 0))
+                    && site.aux_version == JS_PLAIN_TABLE
                     && site.state.counter == vm::quicken::SPECIALISED { return Some(Self::Table); }
                 let (shape, index) = string_slot_hint(site)?;
                 Some(Self::Shape(shape, index))

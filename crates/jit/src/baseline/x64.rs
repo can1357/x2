@@ -255,13 +255,29 @@ impl Asm {
     /// Only an exact compiled function has a method-window convention fixed by these
     /// flags. Other callables take the runtime path, without staging a receiver first.
     fn js_method_window(&mut self, miss: Label) {
+        let (native, store, bound) = (self.label(), self.label(), self.label());
         self.tag(R9, RAX);
         self.cmpi(R9, FUNC_HI);
-        self.jcc(Cond::Ne, miss);
+        self.jcc(Cond::Ne, native);
         self.payload(R9, RAX);
         self.ld(R9, R9, FUNC_CODE);
         self.testm32(R9, vm::code::Code::FLAGS_OFFSET as i64, (compiler::CodeFlags::METHOD | compiler::CodeFlags::JS_THIS).bits());
-        let bound = self.label();
+        self.jmp(store);
+        // A native function takes the receiver when its definition says so; one without a
+        // definition takes the runtime path.
+        self.bind(native);
+        self.cmpi(R9, HEAP_HI);
+        self.jcc(Cond::Ne, miss);
+        self.payload(R9, RAX);
+        self.ldb(R8, R9, HDR_KIND);
+        self.cmpi32(R8, ObjKind::NativeFunction as u32);
+        self.jcc(Cond::Ne, miss);
+        self.ld(R9, R9, NATIVE_DEF);
+        self.test(R9);
+        self.jcc(Cond::E, miss);
+        self.ldb(R8, R9, DEF_JS_RECEIVER);
+        self.test(R8);
+        self.bind(store);
         self.mov(R9, RDX);
         self.jcc(Cond::Ne, bound);
         self.imm(R9, NO_SELF);
@@ -2374,7 +2390,62 @@ impl Compiler<'_, '_> {
                     self.asm.cmpi(RAX, DICT_HI);
                     self.asm.jcc(Cond::Ne, miss);
                     self.asm.payload(R9, RDX);
-                    self.asm.js_shared_load(miss, Some(hit));
+                    if op == Op::JS_LOAD_METHOD {
+                        // The site's guard is a dict's only while it has no holder slot.
+                        self.asm.ld(R8, RSI, JS_SLOT_IC);
+                        self.asm.ld(R10, R8, ATTR_TYPE_ADDR);
+                        self.asm.test(R10);
+                        self.asm.jcc(Cond::Ne, miss);
+                        // The load uses `rcx`, the receiver slot's address that the window
+                        // and the helper both need.
+                        let (window, lost) = (self.asm.label(), self.asm.label());
+                        let receiver = (ins.a() as i64 + 2) * 8;
+                        self.asm.js_shared_load(lost, Some(window));
+                        self.asm.bind(lost);
+                        self.asm.lea(RCX, BASE, receiver);
+                        self.asm.jmp(miss);
+                        self.asm.bind(window);
+                        self.asm.lea(RCX, BASE, receiver);
+                        self.asm.js_method_window(miss);
+                    } else {
+                        self.asm.js_shared_load(miss, Some(hit));
+                    }
+                }
+                InlineJs::Prototype(method) => {
+                    self.asm.tag(RAX, RDX);
+                    self.asm.cmpi(RAX, if method.array { LIST_HI } else { STR_HI });
+                    self.asm.jcc(Cond::Ne, miss);
+                    if method.array {
+                        // An array's own properties or `[[Prototype]]` override precede the
+                        // prototype.
+                        self.asm.payload(R9, RDX);
+                        self.asm.testm32(R9, HDR_AUX, objects::list::JS_PROPERTIES);
+                        self.asm.jcc(Cond::Ne, miss);
+                    }
+                    // The prototype's keys version pins the method's slot.
+                    self.asm.imm(R9, method.holder as u64);
+                    self.asm.cmpm32(R9, DICT_KEYS_VERSION, method.keys);
+                    self.asm.jcc(Cond::Ne, miss);
+                    self.asm.imm(R9, method.slot as u64);
+                    self.asm.ld(RAX, R9, 0);
+                    // A native method of the compiled type and definition, whose definition
+                    // decides the receiver.
+                    self.asm.tag(R9, RAX);
+                    self.asm.cmpi(R9, HEAP_HI);
+                    self.asm.jcc(Cond::Ne, miss);
+                    self.asm.payload(R9, RAX);
+                    self.asm.ld(R8, R9, HDR_TY);
+                    self.asm.cmpi(R8, method.method_type as u64);
+                    self.asm.jcc(Cond::Ne, miss);
+                    self.asm.ld(R8, R9, NATIVE_DEF);
+                    self.asm.cmpi(R8, method.def as u64);
+                    self.asm.jcc(Cond::Ne, miss);
+                    if method.binds {
+                        self.asm.st(RDX, RCX, 0);
+                    } else {
+                        self.asm.imm(R8, NO_SELF);
+                        self.asm.st(R8, RCX, 0);
+                    }
                 }
             }
             self.asm.bind(hit);
@@ -4893,6 +4964,26 @@ impl Compiler<'_, '_> {
             return true;
         }
         let done = self.asm.label();
+        if self.input.exec.get(pc) == Some(&(Op::CALL_METHOD_LEAF as u8)) {
+            // A call-free leaf (an array push or pop, a Map or Set operation, a `Math`
+            // function): it answers in place, publishing nothing; a decline calls the native
+            // body as below.
+            let decline = self.asm.label();
+            self.asm.mov(RDI, TH);
+            self.asm.imm(RSI, site);
+            self.asm.lea(RDX, BASE, window as i64 * 8);
+            self.asm.imm(RCX, count as u64);
+            let leaf: unsafe extern "C" fn(*mut Thread, *const CallCache, *const Value, usize) -> u64 =
+                vm::jit_api::method_leaf_site;
+            self.call_leaf(leaf as *const ());
+            self.asm.cmpi(RAX, UNBOUND);
+            self.asm.jcc(Cond::E, decline);
+            self.asm.st(RAX, BASE, dest as i64 * 8);
+            self.asm.jmp(done);
+            self.asm.bind(decline);
+            // The call clobbered the callee register the typed entry reads.
+            self.asm.ld(R10, BASE, (window as i64 - 2) * 8);
+        }
         let (first, nargs) = if no_self {
             (window + 1, count)
         } else {

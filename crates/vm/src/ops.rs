@@ -154,7 +154,7 @@ pub use calls::{
     CALL_PY_EXACT, CELL_REF,
     CLASS_PY_INIT, DICT_MERGE, LOAD_BUILD_CLASS, MAKE_CELL, MAKE_FUNCTION, NATIVE_FUNCTION,
     NATIVE_ISINSTANCE, NATIVE_JS_CONTROL, NATIVE_JS_NEW_CLASS, NATIVE_LEN, NATIVE_ORD,
-    TRY_COUNT_RANGE_BIT, isinstance_cached, native_cached, native_method_site,
+    TRY_COUNT_RANGE_BIT, isinstance_cached, method_leaf_site, native_cached, native_method_site,
 };
 pub use calls::{AUX_ASYNC_NEXT, marked_async_next};
 pub use control::{BR_FALSE, BR_TRUE, ENTER, JMP, RETURN, RETURN_NONE, WIDE};

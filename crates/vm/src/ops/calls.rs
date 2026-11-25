@@ -2144,81 +2144,116 @@ fn projected_async_next_marker(code: &Code, next: u32, dst: usize) -> Option<u32
 /// Handler-body contract.
 #[inline(always)]
 unsafe fn call_method_leaf(st: &mut St, o: impl Operands) -> Ctl {
-    // SAFETY: the X word names this site's record, which the live code owns.
-    let (site, aux) = unsafe {
+    // SAFETY: the X word names this site's record, which the live code owns; the verified
+    // method window contains callee and receiver slots.
+    let (site, callee, receiver) = unsafe {
         let index = st.fetch().bits() as usize;
-        let site = call_site(st, index);
-        (site, (*site).aux)
+        (call_site(st, index), st.r(o.b() - 2), st.r(o.b()))
     };
-    let leaf = (aux & LEAF_MASK) >> LEAF_SHIFT;
-    // SAFETY: the verified method window contains callee and receiver slots, and a leaf
-    // reads these two words of the record besides `aux`.
-    let (callee, receiver, cached, version) =
-        unsafe { (st.r(o.b() - 2), st.r(o.b()), (*site).cached, (*site).version) };
-    if callee != cached {
+    // SAFETY: `st.th` is the running runtime, read only.
+    let rt = unsafe { Rt::from_thread_ref(st.th) };
+    // SAFETY: the live code owns the record; a missing JS argument is undefined.
+    let hit = unsafe { site_leaf(rt, site, callee, receiver, |offset| method_arg(st, o, offset)) };
+    let Some((value, kind)) = hit else {
         return Ctl::Exit(crate::slow::BAIL);
+    };
+    quicken::plans::taken(Op::CALL_METHOD_NATIVE, kind);
+    // SAFETY: A is a verified register.
+    unsafe { st.w(o.a(), value) };
+    Ctl::Next
+}
+
+/// What the leaf of a [`CALL_METHOD_LEAF`] site answers for `callee` called on `receiver`
+/// with the window's arguments `arg(1)`, `arg(2)` (`undefined` when missing), and the plan
+/// kind the hit counts; `None` where the site would call its native body. The guards are
+/// the site's: the callee's identity, and the receiver's exact type version or, for a
+/// `Math` function, the empty receiver slot and the validity word. Allocates nothing and
+/// calls nothing.
+///
+/// # Safety
+/// `site` is a live call record; the Map/Set leaves rely on its version pinning an exact
+/// Map or Set.
+#[inline(always)]
+unsafe fn site_leaf(
+    rt: &Rt,
+    site: *const CallCache,
+    callee: Value,
+    receiver: Value,
+    arg: impl Fn(usize) -> Value,
+) -> Option<(Value, &'static str)> {
+    // SAFETY: caller contract.
+    let (aux, cached, version) = unsafe { ((*site).aux, (*site).cached, (*site).version) };
+    if callee != cached {
+        return None;
     }
     // Every leaf's receiver is a heap object, except a `Math` function's: its window has
     // the empty receiver slot, and the callee's identity and the validity word are its
     // guards, as for `CALL_METHOD_NATIVE`.
     if !receiver.is_heap() {
         if !receiver.is_no_self() || aux != AUX_NO_SELF || version == quicken::POISON {
-            return Ctl::Exit(crate::slow::BAIL);
+            return None;
         }
-        // SAFETY: the window is verified and the record's spare byte names the leaf; a
-        // missing JS argument is undefined.
-        let value = unsafe {
-            MathLeaf::from_id((*site).perm[MATH_LEAF_PERM])
-                .and_then(|math| math.run(method_arg(st, o, 1), method_arg(st, o, 2)))
-        };
-        let Some(value) = value else {
-            return Ctl::Exit(crate::slow::BAIL);
-        };
-        quicken::plans::taken(Op::CALL_METHOD_NATIVE, "math_leaf");
-        // SAFETY: A is a verified register.
-        unsafe { st.w(o.a(), value) };
-        return Ctl::Next;
+        // SAFETY: caller contract; the record's spare byte names the leaf.
+        let math = MathLeaf::from_id(unsafe { (*site).perm[MATH_LEAF_PERM] })?;
+        return Some((math.run(arg(1), arg(2))?, "math_leaf"));
     }
-    // SAFETY: `st.th` is the running runtime; the guard reads the receiver's type only.
-    let rt = unsafe { Rt::from_thread_ref(st.th) };
     if rt.type_of(receiver).version.get() != version {
-        return Ctl::Exit(crate::slow::BAIL);
+        return None;
     }
-    // SAFETY: the call window is verified; a missing JS argument is undefined, and
-    // `list.append` always has its one.
-    let arg = unsafe { method_arg(st, o, 1) };
+    let leaf = (aux & LEAF_MASK) >> LEAF_SHIFT;
+    // `list.append` always has its one argument.
+    let first = arg(1);
     // SAFETY (the Map/Set arms): the receiver version pins exact Map or Set for these plans.
     let value = match leaf {
         LEAF_LIST_APPEND => match Gc::<List>::exact(receiver) {
             // SAFETY: the store needs no barrier (tested just before).
-            Some(list) if !watched_store(list.header_ptr(), arg) && unsafe { list::append_unwatched(list, arg) } => {
+            Some(list) if !watched_store(list.header_ptr(), first) && unsafe { list::append_unwatched(list, first) } => {
                 Some(Value::NONE)
             }
             _ => None,
         },
-        LEAF_MAP_GET => unsafe { CollectionMethod::Get.run_leaf(rt, receiver, arg, Value::UNDEFINED) },
-        LEAF_MAP_HAS => unsafe { CollectionMethod::Has.run_leaf(rt, receiver, arg, Value::UNDEFINED) },
-        LEAF_SET_ADD => unsafe { CollectionMethod::Add.run_leaf(rt, receiver, arg, Value::UNDEFINED) },
-        LEAF_MAP_SET => unsafe { CollectionMethod::Set.run_leaf(rt, receiver, arg, method_arg(st, o, 2)) },
+        LEAF_MAP_GET => unsafe { CollectionMethod::Get.run_leaf(rt, receiver, first, Value::UNDEFINED) },
+        LEAF_MAP_HAS => unsafe { CollectionMethod::Has.run_leaf(rt, receiver, first, Value::UNDEFINED) },
+        LEAF_SET_ADD => unsafe { CollectionMethod::Add.run_leaf(rt, receiver, first, Value::UNDEFINED) },
+        LEAF_MAP_SET => unsafe { CollectionMethod::Set.run_leaf(rt, receiver, first, arg(2)) },
         _ => match MethodLeaf::from_id(leaf) {
-            Some(method) => method.run_leaf(receiver, arg),
+            Some(method) => method.run_leaf(receiver, first),
             None => None,
         },
-    };
-    let Some(value) = value else {
-        return Ctl::Exit(crate::slow::BAIL);
-    };
-    quicken::plans::taken(
-        Op::CALL_METHOD_NATIVE,
-        match leaf {
-            LEAF_LIST_APPEND => "list_append",
-            LEAF_MAP_GET.. => "map_leaf",
-            _ => "js_leaf",
-        },
-    );
-    // SAFETY: A is a verified register.
-    unsafe { st.w(o.a(), value) };
-    Ctl::Next
+    }?;
+    Some((value, match leaf {
+        LEAF_LIST_APPEND => "list_append",
+        LEAF_MAP_GET.. => "map_leaf",
+        _ => "js_leaf",
+    }))
+}
+
+/// The baseline tier's [`CALL_METHOD_LEAF`] hit: what the site's leaf answers for the call
+/// window whose receiver slot is `window` (the callee two slots below, then `nargs`
+/// arguments), or `UNBOUND` where the site would call its native body, with nothing done.
+/// Allocates nothing and runs no code, so the caller publishes nothing.
+///
+/// # Safety
+/// `site` is the live record of the running code's call site, and `window` its verified
+/// method window in the running frame.
+pub unsafe extern "C" fn method_leaf_site(
+    th: *mut Thread,
+    site: *const CallCache,
+    window: *const Value,
+    nargs: usize,
+) -> u64 {
+    // SAFETY: caller contract: the callee and receiver slots and `nargs` arguments.
+    let (rt, callee, receiver) = unsafe { (Rt::from_thread_ref(&*th), *window.sub(2), *window) };
+    // SAFETY: caller contract; argument `offset` is read only when the window holds it.
+    let arg = |offset: usize| if offset <= nargs { unsafe { *window.add(offset) } } else { Value::UNDEFINED };
+    // SAFETY: caller contract.
+    match unsafe { site_leaf(rt, site, callee, receiver, arg) } {
+        Some((value, kind)) => {
+            quicken::plans::taken(Op::CALL_METHOD_NATIVE, kind);
+            value.to_bits()
+        }
+        None => Value::UNBOUND.to_bits(),
+    }
 }
 
 /// `CALL_METHOD_LEAF`: a [`CALL_METHOD_NATIVE`] site whose plan has a leaf that calls

@@ -1025,6 +1025,62 @@ pub(super) fn mirror_first_way(site: &mut AttrCache, form: Op, object: Value) {
     }
 }
 
+/// A `JS_LOAD_METHOD_CACHED` site whose mirrored first way reads a native method from
+/// `Array.prototype` or `String.prototype` ([`mirror_first_way`]), as the baseline tier
+/// inlines it: a hit needs the receiver kind, the prototype's keys version, and a native
+/// method of the same type and definition in the slot, whose definition decides the
+/// receiver.
+#[derive(Clone, Copy, Debug)]
+pub struct PrototypeMethod {
+    /// Whether the receiver is an exact array without own properties; else a string.
+    pub array: bool,
+    /// The prototype dict's address (a realm root).
+    pub holder: usize,
+    /// The prototype's keys version, which pins `slot`.
+    pub keys: u32,
+    /// The address of the method's value slot in the prototype.
+    pub slot: usize,
+    /// The address of the type of the native method in the slot now.
+    pub method_type: usize,
+    /// The address of that method's definition.
+    pub def: usize,
+    /// Whether that definition takes the receiver ([`objects::MethodDef::js_receiver`]).
+    pub binds: bool,
+}
+
+/// The [`PrototypeMethod`] a site's mirror holds now, if any; for compilers, which guard
+/// every fact it states.
+pub fn prototype_method_hint(site: &AttrCache) -> Option<PrototypeMethod> {
+    if site.type_version != 0 || site.aux_version == 0 || site.type_addr == 0 || site.state.counter != SPECIALISED {
+        return None;
+    }
+    let array = match site.index {
+        index if index == Holder::Array as u32 => true,
+        index if index == Holder::String as u32 => false,
+        _ => return None,
+    };
+    let map = Gc::<Dict>::exact(site.cached)?;
+    if map.keys_version.get() != site.aux_version {
+        return None;
+    }
+    // SAFETY: the holder's keys version still matches, which keeps the mirrored slot that
+    // entry's live value (`dict::value_slot`).
+    let method = unsafe { core::ptr::with_exposed_provenance::<Value>(site.type_addr).read() };
+    if !method.is_obj() {
+        return None;
+    }
+    let def = descr::native_def(method)?;
+    Some(PrototypeMethod {
+        array,
+        holder: map.as_ptr().addr(),
+        keys: site.aux_version,
+        slot: site.type_addr,
+        method_type: Gc::<descr::NativeFunction>::downcast(method)?.ty().as_ptr().addr(),
+        def: core::ptr::from_ref(def).addr(),
+        binds: def.js_receiver,
+    })
+}
+
 /// Where a mirrored method load finds the dict holding the method; the site's `index`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -1364,6 +1420,14 @@ pub(super) fn native_getter_hit(rt: &Rt, site: &AttrCache, object: Value) -> Opt
         }
     }
     None
+}
+
+/// [`load_method_hit`] for the baseline tier's helper, which runs once per load: the
+/// interpreter fast variant's ways first ([`load_method_mono`]: the mirrored method or
+/// holder slot, else the first way), then every way.
+#[inline(always)]
+pub fn load_method_tiered(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Value, Value)> {
+    load_method_mono(rt, site, object).or_else(|| load_method_hit(rt, site, object))
 }
 
 /// Loads the current callable and its receiver through a guarded method plan.

@@ -49,16 +49,18 @@ pub use crate::dispatch::STEP_EXIT;
 pub use crate::dispatch::{RUN_STOP, jit_resume, x2_jit_step};
 /// Guarded JavaScript site actions used by the interpreter and baseline tier.
 pub mod js_cache {
-    pub use crate::ops::js_cache::{dense_array_hint, instance_hint, string_slot_hint, varying_plain_entry};
     pub use crate::ops::js_cache::{
-        get_elem_hit, get_prop_hit, getter_hit, load_method_hit, set_elem_hit, set_prop_hit,
+        PrototypeMethod, dense_array_hint, instance_hint, prototype_method_hint, string_slot_hint, varying_plain_entry,
+    };
+    pub use crate::ops::js_cache::{
+        get_elem_hit, get_prop_hit, getter_hit, load_method_hit, load_method_tiered, set_elem_hit, set_prop_hit,
     };
 }
 pub use crate::ops::js::{fast_binop as js_fast_binop, fast_unary as js_fast_unary};
 pub use crate::ops::{
     AUX_LIST_APPEND, AUX_NO_SELF, CLASS_PY_INIT, NATIVE_FUNCTION, NATIVE_ISINSTANCE,
-    NATIVE_JS_CONTROL, NATIVE_JS_NEW_CLASS, NATIVE_LEN, NATIVE_ORD, isinstance_cached, native_cached,
-    native_method_site,
+    NATIVE_JS_CONTROL, NATIVE_JS_NEW_CLASS, NATIVE_LEN, NATIVE_ORD, isinstance_cached, method_leaf_site,
+    native_cached, native_method_site,
 };
 
 pub use crate::ops::{AUX_ASYNC_NEXT, marked_async_next};

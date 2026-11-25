@@ -241,7 +241,11 @@ handlers and re-writes it at the next training attempt. `form` and `poly` stay z
 sites, and `type_addr` except for a method holder's slot: the trace recorder's Python
 site-plan path (`form == LOAD_ATTR_DICT` and friends) must not see these mirrors. The
 baseline tier takes instance plans from `js_cache::instance_hint` (the PIC), not from these
-fields.
+fields. For a method load it compiles a mirrored `Array.prototype`/`String.prototype`
+holder as constants (`js_cache::prototype_method_hint`: the receiver kind, the prototype's
+keys version, the slot, and the native method's type and definition, whose `js_receiver`
+stages the receiver), and reads a mirrored string-layout or plain-table way at run time as
+for a `JS_GET_PROP` site, after testing that `type_addr` is zero.
 
 A site whose first way is mirrored by `type_version` and that sees other classes keeps
 their ways in the PIC; the fast variants scan its at most `POLY_WAYS` plans for the
@@ -466,6 +470,8 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
   argument or `Math.min`/`max` with two is a `CALL_METHOD_LEAF` too: `perm[1]` names its
   `js_runtime::MathLeaf`, guarded by the callee's identity and the validity word, and
   answered in place for number arguments; any other argument bails to the native body.
+  The baseline tier runs the same leaf through `method_leaf_site` (no frame published);
+  its decline calls the native body as `CALL_METHOD_NATIVE` does.
 - `CALL_METHOD_NATIVE` with the `ASYNC_NEXT` flag (a JS async generator's `next(v?)`, ADR
   0196), in the generic variant: on an idle wrapper (no request pending, not started or
   suspended at a `yield`) and with no recording, tracing or monitoring active, the request's

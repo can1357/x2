@@ -264,15 +264,31 @@ impl Asm {
     /// Only an exact compiled function has a method-window convention fixed by these
     /// flags. Other callables take the runtime path, without staging a receiver first.
     fn js_method_window(&mut self, miss: Label) {
+        let (native, store) = (self.label(), self.label());
         self.tag(X6, X0);
         self.cmp_tag(X6, FUNC_HI);
-        self.b_cond(Cond::Ne, miss);
+        self.b_cond(Cond::Ne, native);
         self.put(a::logical_imm(Logic::And, X, X6, X0, Value::PAYLOAD_MASK));
         self.ldr(X6, X6, FUNC_CODE);
         self.mem(IntMem::LdrW, X6, X6, vm::code::Code::FLAGS_OFFSET as i64);
         self.imm(X16, u64::from((compiler::CodeFlags::METHOD | compiler::CodeFlags::JS_THIS).bits()));
         self.put(a::logical_reg(Logic::And, W, X6, X6, X16, Shift::Lsl, 0));
         self.put(a::cmp_imm(W, X6, 0, false));
+        self.b(Target::Label(store));
+        // A native function takes the receiver when its definition says so; one without a
+        // definition takes the runtime path.
+        self.bind(native);
+        self.cmp_tag(X6, HEAP_HI);
+        self.b_cond(Cond::Ne, miss);
+        self.put(a::logical_imm(Logic::And, X, X6, X0, Value::PAYLOAD_MASK));
+        self.mem(IntMem::Ldrb, X7, X6, HDR_KIND);
+        self.put(a::cmp_imm(W, X7, ObjKind::NativeFunction as u32, false));
+        self.b_cond(Cond::Ne, miss);
+        self.ldr(X6, X6, NATIVE_DEF);
+        self.cbz(false, X, X6, miss);
+        self.mem(IntMem::Ldrb, X6, X6, DEF_JS_RECEIVER);
+        self.put(a::cmp_imm(W, X6, 0, false));
+        self.bind(store);
         self.imm(X7, NO_SELF);
         self.put(a::cond_select(CondSel::Csel, X, X7, X7, X2, Cond::Eq));
         self.str(X7, X3, 0);
@@ -2452,7 +2468,59 @@ impl Compiler<'_, '_> {
                     self.asm.cmp_tag(X6, DICT_HI);
                     self.asm.b_cond(Cond::Ne, miss);
                     self.asm.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
-                    self.asm.js_shared_load(miss, Some(hit));
+                    if op == Op::JS_LOAD_METHOD {
+                        // The site's guard is a dict's only while it has no holder slot.
+                        self.asm.ldr(X8, X1, JS_SLOT_IC);
+                        self.asm.ldr(X6, X8, ATTR_TYPE_ADDR);
+                        self.asm.cbz(true, X, X6, miss);
+                        let window = self.asm.label();
+                        self.asm.js_shared_load(miss, Some(window));
+                        self.asm.bind(window);
+                        self.asm.js_method_window(miss);
+                    } else {
+                        self.asm.js_shared_load(miss, Some(hit));
+                    }
+                }
+                InlineJs::Prototype(method) => {
+                    self.asm.tag(X6, X2);
+                    self.asm.cmp_tag(X6, if method.array { LIST_HI } else { STR_HI });
+                    self.asm.b_cond(Cond::Ne, miss);
+                    if method.array {
+                        // An array's own properties or `[[Prototype]]` override precede the
+                        // prototype.
+                        self.asm.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
+                        self.asm.mem(IntMem::LdrW, X6, X5, HDR_AUX);
+                        self.asm.put(a::tst_imm(W, X6, u64::from(objects::list::JS_PROPERTIES)));
+                        self.asm.b_cond(Cond::Ne, miss);
+                    }
+                    // The prototype's keys version pins the method's slot.
+                    self.asm.imm(X5, method.holder as u64);
+                    self.asm.mem(IntMem::LdrW, X6, X5, DICT_KEYS_VERSION);
+                    self.asm.imm(X16, u64::from(method.keys));
+                    self.asm.put(a::cmp(W, X6, X16, Shift::Lsl, 0));
+                    self.asm.b_cond(Cond::Ne, miss);
+                    self.asm.imm(X5, method.slot as u64);
+                    self.asm.ldr(X0, X5, 0);
+                    // A native method of the compiled type and definition, whose definition
+                    // decides the receiver.
+                    self.asm.tag(X6, X0);
+                    self.asm.cmp_tag(X6, HEAP_HI);
+                    self.asm.b_cond(Cond::Ne, miss);
+                    self.asm.put(a::logical_imm(Logic::And, X, X5, X0, Value::PAYLOAD_MASK));
+                    self.asm.ldr(X6, X5, HDR_TY);
+                    self.asm.imm(X16, method.method_type as u64);
+                    self.asm.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+                    self.asm.b_cond(Cond::Ne, miss);
+                    self.asm.ldr(X6, X5, NATIVE_DEF);
+                    self.asm.imm(X16, method.def as u64);
+                    self.asm.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+                    self.asm.b_cond(Cond::Ne, miss);
+                    if method.binds {
+                        self.asm.str(X2, X3, 0);
+                    } else {
+                        self.asm.imm(X7, NO_SELF);
+                        self.asm.str(X7, X3, 0);
+                    }
                 }
             }
             self.asm.bind(hit);
@@ -4924,6 +4992,27 @@ impl Compiler<'_, '_> {
             return true;
         }
         let done = self.asm.label();
+        if self.input.exec.get(pc) == Some(&(Op::CALL_METHOD_LEAF as u8)) {
+            // A call-free leaf (an array push or pop, a Map or Set operation, a `Math`
+            // function): it answers in place, publishing nothing; a decline calls the native
+            // body as below.
+            let decline = self.asm.label();
+            self.asm.mov(X0, TH);
+            self.asm.imm(X1, site);
+            self.asm.add_const(X2, BASE, window as i64 * 8);
+            self.asm.imm(X3, count as u64);
+            let leaf: unsafe extern "C" fn(*mut Thread, *const CallCache, *const Value, usize) -> u64 =
+                vm::jit_api::method_leaf_site;
+            self.call_leaf(leaf as *const ());
+            self.asm.imm(X16, UNBOUND);
+            self.asm.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+            self.asm.b_cond(Cond::Eq, decline);
+            self.asm.str(X0, BASE, dest as i64 * 8);
+            self.asm.b(Target::Label(done));
+            self.asm.bind(decline);
+            // The call clobbered the callee register the typed entry reads.
+            self.asm.ldr(X11, BASE, (window as i64 - 2) * 8);
+        }
         let (first, nargs) = if no_self {
             (window + 1, count)
         } else {

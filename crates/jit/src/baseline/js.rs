@@ -230,7 +230,7 @@ pub(super) unsafe extern "C" fn load_method(
     // SAFETY: As in get_prop. The caller passes the verified R[A+2] for the receiver.
     let (rt, slot) = unsafe { (Rt::from_thread(th), &*slot) };
     let site = slot.cache();
-    let hit = js_cache::load_method_hit(rt, site, object);
+    let hit = js_cache::load_method_tiered(rt, site, object);
     let result = if let Some((callable, self_value)) = hit {
         Some((callable, self_value))
     } else if matches!(site.state.counter, vm::quicken::SPECIALISED | vm::quicken::DISABLED)
