@@ -149,6 +149,17 @@ pub const ALLOCATABLE_FPRS: RegSet = ALL_FPRS.minus(RESERVED);
 /// Every allocatable register.
 pub const ALLOCATABLE: RegSet = ALLOCATABLE_GPRS.union(ALLOCATABLE_FPRS);
 
+/// Prefer low encodings, then r15 over r14. Leave rbp and r13 until last: a zero
+/// displacement from either still needs a displacement byte. BASE (rbx) is reserved.
+pub(crate) fn preferred_reg(allow: RegSet) -> Option<u8> {
+    let compact = allow.without(Gpr::RBP.code()).without(Gpr::R13.code());
+    compact
+        .without(Gpr::R14.code())
+        .first()
+        .or_else(|| compact.first())
+        .or_else(|| allow.first())
+}
+
 /// Registers a System V call may clobber: `rax rcx rdx rsi rdi r8-r11` and every XMM register.
 pub const CALLER_SAVED: RegSet = RegSet::EMPTY
     .with(Gpr::RAX.code())

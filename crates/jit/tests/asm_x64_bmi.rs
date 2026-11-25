@@ -35,19 +35,23 @@ snap 0 ins 0002 pc 0 top 4 depth 0 flags 0 count 0 mcofs 0 [ ]
 snap 1 ins 0018 pc 1 top 6 depth 0 flags 0 count 0 mcofs 0 [ 0:0013 1:0011 2:0012 3:0010 4:0016 5:0017 ]
 ";
 
+fn decode_range(buf: &[u8], mut pos: usize, end: usize) -> Vec<isa::Text> {
+    let mut code = Vec::new();
+    while pos < end {
+        let d = decode(&buf[pos..end], pos as u64);
+        pos += d.len;
+        code.push(d.text);
+    }
+    code
+}
+
 /// Decode just the machine instructions attributed to IR instruction `n`.
 fn listing(buf: &[u8], marks: &Marks, n: u16) -> Vec<isa::Text> {
     let r = IrRef(REF_BIAS + n);
     let mut end = marks.tail;
-    for &(ir, mut pos) in &marks.ins {
+    for &(ir, pos) in &marks.ins {
         if ir == r {
-            let mut code = Vec::new();
-            while pos < end {
-                let d = decode(&buf[pos..end], pos as u64);
-                pos += d.len;
-                code.push(d.text);
-            }
-            return code;
+            return decode_range(buf, pos, end);
         }
         end = pos;
     }
@@ -89,7 +93,8 @@ fn shifts_bit_counts_and_sparse_alloc_gate_cpu_instructions_independently() {
             marks: true,
             samples: 0,
         };
-        let (assembled, _) = assemble(&mut ir, backend, input).expect("assembles");
+        let (mut assembled, backend) = assemble(&mut ir, backend, input).expect("assembles");
+        backend.finish(&mut assembled).expect("emits cold paths");
         let marks = assembled.marks.expect("instruction ranges");
         let has = |n, op, suffix| {
             listing(&buf, &marks, n)
@@ -110,9 +115,12 @@ fn shifts_bit_counts_and_sparse_alloc_gate_cpu_instructions_independently() {
         assert!(has(12, "sar ", ", cl")); // Python clamped count.
 
         assert!(has(13, "cmp ", ""));
-        assert!(has(13, "jb ", ""));
-        assert!(!has(13, "blsr ", ""));
-        assert!(has(13, "bsf ", ""));
+        assert!(has(13, "jae ", ""));
+        let cold = decode_range(&buf, marks.alloc_cold.expect("allocation cold path"), assembled.start);
+        for (op, enabled) in [("blsr ", bmi1), ("tzcnt ", bmi1), ("bsf ", !bmi1)] {
+            assert!(!has(13, op, ""), "{op}must stay out of the hot path");
+            assert_eq!(cold.iter().any(|s| s.starts_with(op)), enabled, "{op}cold path");
+        }
 
         for (n, legacy, single, enabled) in [
             (14, "bsr ", "lzcnt ", features.lzcnt),

@@ -1309,8 +1309,8 @@ def wsum(n, big):
     );
 }
 
-/// A fast exit block's return becomes a `jmp rel32` to the side trace, relative to the end
-/// of the 5-byte jump, in both directions.
+/// A fast exit block's five-byte `jmp rel32` is retargeted to the side trace, relative to
+/// the end of the jump, in both directions.
 #[test]
 fn fast_tail_patch_jumps_to_the_side_trace() {
     let forward = x64::patch_fast_tail(0x1000, 0x2000).expect("in range");
