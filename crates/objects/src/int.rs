@@ -89,6 +89,7 @@ unsafe impl HeapObject for BigInt {
 }
 
 impl BigInt {
+    #[inline(always)]
     const fn payload(&self) -> *const Self {
         ptr::from_ref(self).wrapping_add(1)
     }

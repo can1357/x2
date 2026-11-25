@@ -103,6 +103,7 @@ impl<T> Copy for Gc<T> {}
 
 impl<T> PartialEq for Gc<T> {
     /// Identity.
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }

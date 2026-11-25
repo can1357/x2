@@ -469,7 +469,9 @@ pub fn typeof_spelling(rt: &Rt, val: Value) -> &'static str {
     }
 }
 
-/// `ToBoolean`.
+/// `ToBoolean`. Always inlined: the interpreter's call-free handler variants test truth
+/// with it (`ops::js`), and a call would give each of them a frame.
+#[inline(always)]
 pub fn js_truthy(val: Value) -> bool {
     if val.is_bool() {
         return val.as_bool();

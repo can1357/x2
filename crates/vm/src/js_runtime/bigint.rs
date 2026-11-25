@@ -31,15 +31,23 @@ static JS_BIGINT_PROTO_KEY: StateKey = StateKey::new("js.BigInt.prototype");
 /// Integer-kernel operand of a JS BigInt. Normalize immediate-range operands: the fast
 /// comparison and machine-word kernels rely on these being unboxed. Larger operands keep
 /// the original (distinctly typed) GC object rooted throughout the operation.
-#[inline]
+#[inline(always)]
 pub(super) fn integer(value: Value) -> Option<Value> {
-    int::js_object(value).map(|object| kernel_operand(value, object.inline()))
+    let object = int::js_object(value)?;
+    Some(kernel_operand(value, object.inline()))
 }
 
 /// [`integer`] of a value known to be a JS BigInt.
-#[inline]
+#[inline(always)]
 fn kernel_operand(value: Value, inline: Option<i128>) -> Value {
-    inline.and_then(|n| i64::try_from(n).ok()).and_then(Value::int).unwrap_or(value)
+    if let Some(wide) = inline
+        && let Ok(word) = i64::try_from(wide)
+        && let Some(small) = Value::int(word)
+    {
+        small
+    } else {
+        value
+    }
 }
 
 fn output(rt: &mut Rt) -> PyResult<int::Output> {
@@ -301,6 +309,7 @@ pub fn js_bigint_compare(op: u32, a: Value, b: Value) -> Option<bool> {
     Some(numeric::compare(x.unwrap_or(a), y.unwrap_or(b), cmp))
 }
 
+#[inline(always)]
 pub(super) fn is_zero(n: Value) -> bool {
     n.is_int() && n.as_int() == 0
 }
