@@ -2,7 +2,7 @@
 
 use std::borrow::Borrow;
 
-use frontend::hash::{IndexTable, hash_of, hash_text};
+use fast_hash::{IndexTable, hash_of, hash_text};
 
 use crate::code::{CodeUnit, ConstIdx, Constant, NameIdx};
 

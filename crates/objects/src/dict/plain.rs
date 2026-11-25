@@ -2,7 +2,7 @@
 //! A symbol or a hole occupies an anonymous position. Such layouts fix named
 //! string slots and absences; they never fix symbol identities or dictionary size.
 
-use std::collections::HashMap;
+use fast_hash::FastMap;
 
 use abi::Value;
 
@@ -19,7 +19,7 @@ struct Layout {
 /// unbounded number of names or consume the entire id space at startup.
 #[derive(Default)]
 pub(super) struct Layouts {
-    layouts: HashMap<u64, Layout>,
+    layouts: FastMap<u64, Layout>,
     candidates: [u64; 32],
     retained_units: usize,
 }

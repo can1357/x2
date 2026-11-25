@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use frontend::ast::{Expr, ExprContext, List, Name, Stmt, StmtId};
-use frontend::hash::FastMap;
+use fast_hash::FastMap;
 use frontend::scope::{ScopeFlags, ScopeId, ScopeKey, ScopeKind, SymbolFlags, SymbolScope};
 
 use super::{Codegen, Dict, R, oparg, unsupported};

@@ -3,7 +3,7 @@
 use std::mem;
 
 use crate::ast::Name;
-use crate::hash::FastSet;
+use fast_hash::FastSet;
 use crate::scope::{Scope, ScopeFlags, ScopeId, ScopeKind, SymbolFlags, SymbolScope};
 use crate::token::Span;
 

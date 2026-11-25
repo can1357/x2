@@ -13,7 +13,7 @@ use crate::ast::{
     Alias, Arg, Arguments, Ast, Constant, Expr, ExprContext, ExprId, Keyword, List, Mod, Name,
     Stmt, StmtId, TypeParam,
 };
-use crate::hash::{FastMap, FastSet};
+use fast_hash::{FastMap, FastSet};
 use crate::scope::{Scope, ScopeFlags, ScopeId, ScopeKey, ScopeKind, SymbolFlags, SymbolTable};
 use crate::token::Span;
 use crate::{SyntaxError, SyntaxErrorKind};

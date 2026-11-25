@@ -243,7 +243,7 @@ fn pair_window(cx: &mut Compiler<'_>, keys: &[Option<ExprId>], values: &[ExprId]
             let Literal::Str(text) = ast.constant(value) else { return None };
             Some(text)
         });
-        let mut seen = frontend::hash::FastSet::default();
+        let mut seen = fast_hash::FastSet::default();
         if literals.clone().all(|name| name.is_some_and(|name| seen.insert(name))) {
             return fixed_pairs(cx, literals.map(Option::unwrap).zip(values.iter().copied()));
         }

@@ -16,7 +16,6 @@
 
 pub mod ast;
 pub mod dump;
-pub mod hash;
 pub mod lex;
 pub mod parse;
 pub mod scope;

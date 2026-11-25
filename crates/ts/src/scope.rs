@@ -41,7 +41,7 @@ use std::cell::RefCell;
 use compiler::Constant;
 
 use frontend::ast::PyString;
-use frontend::hash::FastMap;
+use fast_hash::FastMap;
 
 use crate::ast::{
     ArrayElem, ArrayPatElem, ArrowBody, AssignTarget, BinaryOp, CallArg, ClassMember, ExportDecl,

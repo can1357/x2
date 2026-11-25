@@ -37,7 +37,7 @@ use std::marker::PhantomData;
 
 use abi::Ins;
 use frontend::ast::PyString;
-use frontend::hash::FastMap;
+use fast_hash::FastMap;
 
 use crate::code::{
     CallSite, CellDesc, CellSource, ClassPattern, CodeFlags, CodeUnit, ConstIdx, Constant,

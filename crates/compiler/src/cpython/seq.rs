@@ -2,7 +2,7 @@
 //! CPython pipeline stages hand each other (`Python/instruction_sequence.c`,
 //! `pycore_instruction_sequence.h`, `_PyCompile_CodeUnitMetadata`).
 
-use frontend::hash::FastMap;
+use fast_hash::FastMap;
 
 use super::Const;
 use super::opcode::{Opcode, flag};

@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use frontend::hash::{FastMap, FastSet};
+use fast_hash::{FastMap, FastSet};
 
 /// Conservative membership filter for extension probes. A hit still goes through the OS:
 /// symlink targets need not be in this directory, and spelling, search permission and

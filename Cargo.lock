@@ -183,6 +183,7 @@ name = "compiler"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "fast-hash",
  "frontend",
  "unicode",
 ]
@@ -222,6 +223,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 name = "frontend"
 version = "0.1.0"
 dependencies = [
+ "fast-hash",
  "unicode",
  "xutf",
 ]
@@ -327,6 +329,7 @@ dependencies = [
  "abi",
  "builtins",
  "compiler",
+ "fast-hash",
  "gc",
  "isa",
  "libc",
@@ -579,6 +582,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 name = "regex"
 version = "0.1.0"
 dependencies = [
+ "fast-hash",
  "isa",
  "memchr",
  "pal",
@@ -768,6 +772,7 @@ dependencies = [
  "abi",
  "bumpalo",
  "compiler",
+ "fast-hash",
  "frontend",
 ]
 
@@ -788,6 +793,7 @@ dependencies = [
  "abi",
  "base64-simd",
  "compiler",
+ "fast-hash",
  "frontend",
  "gc",
  "icu",

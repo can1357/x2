@@ -25,7 +25,7 @@ use abi::Op;
 use frontend::ast::{
     Ast, ConstId, Constant as Literal, Expr, ExprId, List, Mod, Mode, Name, Stmt, StmtId,
 };
-use frontend::hash::FastMap;
+use fast_hash::FastMap;
 use frontend::scope::{
     Scope, ScopeFlags, ScopeId, ScopeKey, ScopeKind, SymbolFlags, SymbolScope, SymbolTable,
 };

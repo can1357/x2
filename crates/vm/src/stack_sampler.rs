@@ -14,7 +14,7 @@
 //! blocking wait records one sample when it returns (the bit coalesces), and the sample shows
 //! the next safepoint (typically a loop's back edge) rather than an arbitrary instruction.
 
-use std::collections::HashMap;
+use fast_hash::FastMap;
 use std::io;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -80,8 +80,8 @@ pub(crate) struct StackSampler {
     timer: Option<Timer>,
     interval: Duration,
     samples: Samples,
-    string_ids: HashMap<Arc<str>, u32>,
-    function_ids: HashMap<Function, u32>,
+    string_ids: FastMap<Arc<str>, u32>,
+    function_ids: FastMap<Function, u32>,
     text: String,
 }
 
@@ -103,8 +103,8 @@ pub fn start(vm: &mut VmThread, interval: Option<Duration>) -> io::Result<()> {
             timer: None,
             interval: DEFAULT_INTERVAL,
             samples: Samples::default(),
-            string_ids: HashMap::new(),
-            function_ids: HashMap::new(),
+            string_ids: FastMap::default(),
+            function_ids: FastMap::default(),
             text: String::new(),
         })
     });

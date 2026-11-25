@@ -16,7 +16,7 @@ use compiler::opflags::{
     JS_UNARY_TOSTRING, JS_UNARY_TYPEOF, YIELD_DELEGATED, YIELD_VALUE,
 };
 use compiler::{ConstIdx, Constant, FunctionInputs, FunctionSpec, Int, Intrinsic};
-use frontend::hash::FastMap;
+use fast_hash::FastMap;
 
 use super::{Body, Callee, Cx, FunctionHead, Storage, Val, number_constant, number_key};
 use crate::ast::{

@@ -23,7 +23,7 @@ pub use nodes::{
     UnaryOp, WithItem,
 };
 
-use crate::hash::{IndexTable, hash_text};
+use fast_hash::{IndexTable, hash_text};
 use crate::token::{LineIndex, Position, Span};
 use constant::ConstPool;
 use list::ArenaSizes;

@@ -26,7 +26,7 @@ use abi::Value;
 use compiler::cache::Blob;
 use compiler::{CodeUnit, Options};
 use frontend::ast::Mode;
-use frontend::hash::FastMap;
+use fast_hash::FastMap;
 use frontend::lex::{self, DecodeError, DecodeOptions, SourceKind};
 use frontend::{CompileWarning, SyntaxError, SyntaxErrorKind, parse};
 use objects::string::Str;

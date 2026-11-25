@@ -3,7 +3,6 @@
 use core::cell::Cell;
 use core::mem;
 use core::ptr;
-use std::collections::HashMap;
 
 use abi::Value;
 use fast_hash::FastMap;
@@ -45,7 +44,7 @@ struct ShapeSlot {
 
 #[derive(Default)]
 pub(crate) struct ShapeIds {
-    ids: HashMap<Box<[u32]>, u16>,
+    ids: FastMap<Box<[u32]>, u16>,
     words: usize,
     scratch: Vec<u32>,
     slots: [Cell<ShapeSlot>; 32],

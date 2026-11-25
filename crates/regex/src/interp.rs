@@ -14,7 +14,7 @@
 //! retains failures for the entire search. A join from which a backreference or capture
 //! conditional is reachable is not memoized: its result may depend on capture contents.
 
-use std::collections::HashMap;
+use fast_hash::FastMap;
 
 use crate::analysis::{self, Analysis};
 use crate::charset::{
@@ -560,8 +560,8 @@ impl Program {
             choices: Vec::new(),
             calls: Vec::new(),
             path: Vec::new(),
-            failures: HashMap::new(),
-            contexts: HashMap::new(),
+            failures: FastMap::default(),
+            contexts: FastMap::default(),
             key_buf: Vec::new(),
         };
         let mut at = start;
@@ -691,8 +691,8 @@ struct Vm<'a> {
     path: Vec<Key>,
     // Each page covers 1024 positions; only pages with proven failures are allocated. Never
     // evict a failure during an execution: doing so would void the work bound on long inputs.
-    failures: HashMap<(Pc, usize, usize), Box<[u64; 16]>>,
-    contexts: HashMap<Vec<usize>, usize>,
+    failures: FastMap<(Pc, usize, usize), Box<[u64; 16]>>,
+    contexts: FastMap<Vec<usize>, usize>,
     key_buf: Vec<usize>,
 }
 

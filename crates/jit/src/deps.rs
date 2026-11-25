@@ -28,7 +28,7 @@
 
 use core::cell::RefCell;
 use core::ptr::NonNull;
-use std::collections::{HashMap, HashSet};
+use fast_hash::{FastMap, FastSet};
 
 use abi::{GcHeader, Value};
 use objects::dict::{self, Dict};
@@ -80,9 +80,9 @@ pub struct Deps {
 #[derive(Debug, Default)]
 struct Inner {
     /// Dependent traces (ids, [`PENDING`] for the recording) by object address.
-    dependents: HashMap<usize, Vec<u32>>,
+    dependents: FastMap<usize, Vec<u32>>,
     /// Installed traces invalidated since the last release.
-    invalid: HashSet<u32>,
+    invalid: FastSet<u32>,
     /// The objects the recording depends on.
     pending_objects: Vec<usize>,
     /// Whether one of the recording's dependencies changed (or a flush came).
@@ -90,7 +90,7 @@ struct Inner {
     /// How the recording's entry is closed by an invalidation.
     entry: Entry,
     /// Invalidations caused so far, by object address (kept across flushes).
-    changes: HashMap<usize, u8>,
+    changes: FastMap<usize, u8>,
 }
 
 impl Deps {

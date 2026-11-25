@@ -8,7 +8,7 @@
 use std::ops::{BitOr, BitOrAssign, Index, IndexMut};
 
 use crate::ast::{ExprId, Name, StmtId};
-use crate::hash::FastMap;
+use fast_hash::FastMap;
 
 macro_rules! flag_set {
     (
