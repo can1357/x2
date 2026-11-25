@@ -936,7 +936,7 @@ fn rounds_trace(rounds: usize) -> String {
 
 #[test]
 fn spill_slots_are_recycled_once_their_values_are_dead() {
-    let rounds = 40;
+    let rounds = 44;
     let text = rounds_trace(rounds);
     // Every guard passes: the trace leaves through its last snapshot.
     let pass = [int(1 << 40), int(1), int(2), int(3)];

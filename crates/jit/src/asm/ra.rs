@@ -4,8 +4,8 @@
 //! seen before its definition: a use asks for a register ([`Asm::alloc1`]), which starts the
 //! live range; the definition ([`Asm::dest`]) frees it. Free registers are tracked in
 //! `free`, registers written inside the loop in `modset`, registers held only for snapshots
-//! in `weak`, and loop-carried registers in `phiset`. Eviction considers weighted uses
-//! and restore cost, preferring not to evict a PHI.
+//! in `weak`, and loop-carried registers in `phiset`. Eviction prefers not to evict a PHI,
+//! then the cheapest restore, then the oldest value.
 //!
 //! Evicting a register ([`Asm::evict`]) restores its ref: constants and eligible read-only
 //! frame loads are rematerialised; other values get a spill slot and a reload where the
@@ -348,22 +348,26 @@ impl<B: Backend> Asm<'_, B> {
     }
 
     /// Evicts from `allow` when a register is required and none is free. Prefer any
-    /// non-PHI over a PHI, then the cheapest restore. In a saturated loop even a
-    /// multi-register request may have only PHIs to choose from. `restore` preserves
-    /// their values in spill slots without changing the back-edge register assignment.
+    /// non-PHI over a PHI, then the cheapest restore, then the lowest ref (LuaJIT `ra_evict`).
+    /// In a saturated loop even a multi-register request may have only PHIs to choose from.
+    /// `restore` preserves their values in spill slots without changing the back-edge
+    /// register assignment.
+    ///
+    /// One eviction costs one restore however often the value is used: a constant's
+    /// rematerialisation, or a reload (none for a weak ref) plus, for a value defined in the
+    /// loop and not spilled yet, the store at its definition. A store before the loop runs
+    /// once. Scaling by use counts instead spilled PLB nbody's loop temporaries to keep its
+    /// invariants (45 more spill stores per iteration; 17.3 ms against 16.1).
     pub fn evict(&mut self, allow: RegSet) -> Result<Reg, AsmError> {
         let taken = allow.minus(self.free);
         let reg = taken.iter().min_by_key(|&reg| {
             let r = self.occupant(reg);
-            let uses = self.use_info(r);
             let units = if r.is_const() {
-                uses.remat_cost.max(1)
-            } else if self.weak.contains(reg) {
-                0
+                self.use_info(r).remat_cost.max(1)
             } else {
-                1 + u8::from(self.spill(r) == 0)
+                u8::from(!self.weak.contains(reg)) + u8::from(self.spill(r) == 0 && r > self.loopref)
             };
-            (self.protected(reg), u32::from(units) * u32::from(uses.weight.max(1)))
+            (self.protected(reg), units, r.0)
         }).ok_or(AsmError::BadAllocation)?;
         self.restore(self.occupant(reg))
     }
