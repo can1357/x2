@@ -1,5 +1,130 @@
 # Agent notes
 
+## Profiling and optimisation loops
+
+Start with the existing `target/release/x2`. Warm a small kernel, inspect the code it made,
+change one thing and measure again in the same script. Use Python `_jit` and `_x2` or
+JavaScript `x2:jit` and `x2:code` (camelCase except switch strings). Contract:
+[docs/contracts/jit.md §10.9](docs/contracts/jit.md#109-script-side-introspection-adr-0204)
+and [docs/contracts/builtins.md](docs/contracts/builtins.md#bytecode-assembly-and-counters-adr-0204).
+
+| Old loop | In the script |
+|---|---|
+| Rerun for each `X2_JIT_NO*` setting or rebuild to disable a pass | `_jit.opt("noside", "-fold")`; reverse with `"-noside", "+fold"`. Use `_jit.flush()` between arms: installed traces don't change when options do. |
+| Bisect with `X2_JIT_TRACEMAX` / `X2_JIT_SKIPTRACE` | `_jit.opt("tracemax=40", "skiptrace=17")`. These use the cumulative `_jit.stats()["installed"]`, which a flush doesn't reset. Add that count for relative install numbers; use a fresh process when the exact cold install order matters. |
+| Run `--jit-dump=ir,asm` and extract one trace | Set `_jit.retain("ir,asm")` **before** recording. Find the trace with `_jit.trace_at(fn, pc)` or `_jit.traces_of(fn)`; use `Trace.ir()` (`True` for before loop optimisation), `Trace.render()`, `Trace.info()` and `Trace.exits()`. The last two report e.g. `bytes`, `runs` and each exit's `pc` and `count`. |
+| Filter `[jit]` from `--jit-dump=trace` or `cargo x profile` | Call `_jit.events()` before the run to enable the queue, then drain it; filter `kind`, `code` or `trace` as present. Or `_jit.attach(callback, "abort,install,exit")` to receive events at VM polls. Use `Trace.exits()` for exit counts and resume PCs, not as a sampled profile. |
+| Hand-edit the recorder or optimiser, rebuild and dump the result | `_jit.capture(fn, pc)` trips that loop header (a word offset; omit it for entry). `_jit.captured()` drains the result: `ir` and `plain`, or `abort` on failure. To try an IR edit, capture with a third argument `True` to install too, retain `ir`, then use `Trace.reinstall(text)` on the live root. |
+| Rebuild the compiler to try one bytecode variation | `_x2.dis(fn, file=...)` → edit the listing → `_x2.assemble(text)` and `_x2.function_of(code)`. Or `_x2.patch(fn, {pc: instruction})` for same-word-length canonical edits; it rebinds `fn.__code__`. The new code starts cold. |
+| Run `cargo x ops` or step native code just to count instructions | `_x2.measure(fn, n1, n2)` gives instructions per iteration by subtracting two runs; warm the same tier first. Use `_x2.instructions()` deltas for a custom measurement window. These don't give the executed PC sequence. |
+| Run another process just to select or check the baseline tier | `_jit.compile_baseline(fn)` and `_jit.tier(fn)`; for an interpreter run use `--baseline=off` with `_jit.off(fn)`: under a baseline tier a hot loop is compiled where it runs, and `drop_baseline` only lasts until then. `tier(fn)` describes the next entry, not a loop reached later: check `_jit.trace_at(fn, pc)` for a loop trace or `_jit.tier_here()` inside the measured code. |
+| Use samply or `cargo x profile` to find hot native PCs or helper time | Keep the external sampler; use the in-script APIs above for the follow-up trace experiment. |
+
+**Compare a switch and inspect the resulting trace.**
+
+```sh
+target/release/x2 --jit=on --baseline=off --jit-hotloop=50 - <<'PY'
+import _jit as jit
+
+def body(n):
+    i = total = 0
+    while i < n:
+        total += (i + 0) & 3
+        i += 1
+    return total
+
+jit.opt('noentry', 'nofast', 'noside')
+jit.retain('ir,asm')
+for switch in ('+fold', '-fold'):
+    jit.opt(switch)
+    jit.flush()
+    jit.events()  # enable capture and clear earlier events
+    assert body(4000) == 6000
+    event = next(e for e in jit.events()
+                 if e['kind'] == 'install' and e['code'] is body.__code__)
+    t = jit.trace(event['trace'])
+    print(switch, t.ir(True).count(' ADDOV '), t.info()['bytes'], len(t.exits()))
+    assert t.render().startswith('=== ')
+PY
+```
+
+**Capture and replace a root.** Remove one overflow check only for this bounded workload.
+
+```sh
+target/release/x2 --jit=on --baseline=off --jit-hotloop=50 - <<'PY'
+import _jit as jit
+from _x2 import code_info
+
+def body(n):
+    i = total = 0
+    while i < n:
+        total += (i + 0) & 3
+        i += 1
+    return total
+
+jit.opt('noentry', 'nofast', 'noside')
+jit.retain('ir')
+pc, = code_info(body)['loops']
+jit.capture(body, pc, True)
+assert body(4000) == 6000
+capture = jit.captured()
+t = jit.trace_at(body, pc)
+text = capture['ir']
+edit = text.replace('> int ADDOV', 'int ADD', 1)
+assert edit != text
+new = t.reinstall(edit)
+assert body(4000) == 6000 and new.id != t.id
+print(capture['link'], t.info()['bytes'], new.info()['bytes'], body(4000))
+PY
+```
+
+**Assemble a bytecode variant and count instructions by tier.** Requires an instruction counter.
+
+```sh
+target/release/x2 --jit=on --baseline=on --jit-hotloop=50 - <<'PY'
+import io
+import _jit as jit
+import _x2 as code
+
+def body(n):
+    i = total = 0
+    while i < n:
+        total += i & 3
+        i += 1
+    return total
+
+listing = io.StringIO()
+code.dis(body, file=listing)
+text = listing.getvalue()
+edit = text.replace('IADDVV r2, r2, r3', 'ISUBVV r2, r2, r3')
+assert edit != text
+variant = code.function_of(code.assemble(edit))
+jit.opt('noentry', 'nofast', 'noside')
+jit.off(variant)
+jit.drop_baseline(variant)
+assert body(4000) == 6000 and variant(4000) == -6000
+
+# With a baseline tier a hot loop is compiled where it runs, whatever `tier(fn)` said
+# before the call: an interpreter number needs a `--baseline=off` run with `jit.off(fn)`.
+jit.compile_baseline(variant)
+assert jit.tier(variant) == 'baseline' and jit.baseline(variant) is not None
+print('baseline', round(code.measure(variant, 20000, 100000), 1))
+
+jit.drop_baseline(variant)
+jit.on(variant)
+assert variant(4000) == -6000
+pc, = code.code_info(variant)['loops']
+assert jit.trace_at(variant, pc).kind == 'loop'
+print('loop trace', round(code.measure(variant, 20000, 100000), 1))
+PY
+```
+
+Rebuild for actual Rust changes or build-time switches, not for options the API exposes.
+Side-trace reinstall isn't supported. Edited IR or bytecode can miscompile or crash even
+if it passes the checks. Use the external tools below for sampled profiles, native
+single-step sequences, cross-build or cross-runtime comparisons and anything the API
+doesn't expose.
+
 ## Seeing what the JIT made
 
 Listings and profiler hooks for the tracing JIT and the baseline tier. Full contract:
