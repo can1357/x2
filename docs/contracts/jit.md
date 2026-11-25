@@ -379,7 +379,12 @@ engine calls `VmThread::jit_recording_changed` when its sink appears or disappea
 Without an engine (`--jit=off --baseline=off`; the command line's default is both on,
 `vm::program::TIERS_BY_DEFAULT`) none of this runs: no handler reads the engine,
 and anchor bytes never exist. The threshold of loops is `--jit-hotloop` (default 56) with
-`--jit`; `--jit-stress` makes both thresholds 2. A `--jit-stress` run is reproducible: its coin
+`--jit`. For a JavaScript/TypeScript CLI target running both tiers (`--jit=on --baseline=on`),
+the defaults are 1024 back edges before tracing a loop, 512 calls before installing a baseline
+floor and 12000 calls before recording an entry. A few dozen loop iterations or a few hundred
+calls during startup rarely repay optimizing a new path. Explicit `--jit-hotloop`,
+`--baseline-hotfunc` and `--hot-func` take precedence independently. `--jit-stress` makes both
+trace thresholds 2. A `--jit-stress` run is reproducible: its coin
 uses the engine's seeded generator (`--deopt-seed`, or `X2_JIT_STRESS_SEED`; `--jit-dump=trace`
 prints `stress seed N`); no engine rule reads a clock (§10.5 "Determinism").
 
@@ -568,7 +573,12 @@ now; a loop that runs past 4056 passes during an import is traced.
 - **Side traces** (LuaJIT `trace_hotside`): when an exit of a guard snapshot (at any frame
   depth; no generator record) has fired `hotexit` times and resumes the interpreter at an instruction that is no anchor, the
   engine starts a side recording there (`TraceStart::parent = ParentExit { trace, exit }`,
-  slots handed over in memory). The recorder ends it at the first anchor it reaches (or back at
+  slots handed over in memory). With a baseline floor and outside JIT stress, JavaScript
+  non-tail guards use a minimum `hotexit` of 256: the fast restore block still promotes
+  on the third hit, but cold variants need not pay to optimize and install a side tree.
+  A root entry's initial guard retains the normal threshold so it can train before
+  the entry-mismatch check retires it. Return and loop tails retain their usual link
+  threshold. The recorder ends it at the first anchor it reaches (or back at
   its start) with a final snapshot there. When that anchor has a trace, the side trace links
   to it (`Input::link`: the tail polls before writing the snapshot back into the frame and
   jumping to the trace's entry). A root guard and a side trace can otherwise cycle without

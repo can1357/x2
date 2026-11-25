@@ -594,6 +594,22 @@ fn the_jit_and_the_baseline_tier_are_on_by_default() {
 }
 
 #[test]
+fn tiered_js_warmup_preserves_explicit_thresholds() {
+    if !vm::program::TIERS_BY_DEFAULT {
+        return;
+    }
+    for args in [&["s.ts"][..], &["run", "s.js"], &["-e", "1"]] {
+        let config = invocation(args, &no_environment).config;
+        assert_eq!((config.jit_hotloop, config.hot_func, config.baseline_hotfunc), (1024, 12000, Some(512)));
+    }
+    let config = invocation(
+        &["--jit-hotloop=56", "--hot-func=3000", "--baseline-hotfunc=100", "s.ts"],
+        &no_environment,
+    ).config;
+    assert_eq!((config.jit_hotloop, config.hot_func, config.baseline_hotfunc), (56, 3000, Some(100)));
+}
+
+#[test]
 fn baseline_options_set_the_thread_configuration() {
     let run = invocation(
         &[

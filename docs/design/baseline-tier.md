@@ -349,7 +349,8 @@ tracing or monitoring is active and while a flush is pending.
 
 ### 9.1 Function entry
 
-When a code object's entry counter trips (`--baseline-hotfunc`, default 100; the counter's
+When a code object's entry counter trips (`--baseline-hotfunc`, default 100, or 512 for a
+two-tier JavaScript/TypeScript CLI target per jit.md §10.1; the counter's
 threshold while baseline is on), the engine compiles it and installs `BaselineCode.entry` as the
 code's function-entry anchor: `JENTER` patched over `ENTER` with the existing `patch_anchor`, and
 the slot with `direct` = the baseline direct stub, `enter` = `x2_baseline_enter`, `entry = true`,

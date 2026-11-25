@@ -913,6 +913,8 @@ pub struct Recorder {
     /// The snapshot every guard takes instead of the current state (an inlined consumer's
     /// exits resume before its mark).
     snap_override: Option<SnapParts>,
+    /// Transient snapshot map, reused once its entries have been copied to the IR.
+    snap_entries: Vec<SnapEntry>,
     /// The versions this recording depends on instead of guarding them (`crate::deps`): the
     /// constant, its version field and the version, checked again after every `CALLG` or
     /// `CALLS` ([`Self::recheck_dependencies`]).
@@ -1136,6 +1138,7 @@ impl Recorder {
             deferred_gen: None,
             consumer: None,
             snap_override: None,
+            snap_entries: Vec::new(),
             dependencies: Vec::new(),
             deps_stale: false,
             refused_natives: Rc::default(),
@@ -1675,7 +1678,7 @@ impl Recorder {
             {
                 return Err(Abort("raising helper in a generator body"));
             }
-            let snap = self.snapshot_layout(self.pc, true)?;
+            let snap = self.snapshot_layout(self.pc, true, Vec::new())?;
             self.max_top = self.max_top.max(u32::from(snap.top));
             self.max_frames = self.max_frames.max(self.depth());
             full(
@@ -3292,14 +3295,12 @@ impl Recorder {
                 &snap.entries,
             ));
         }
-        let snap = self.snapshot_parts(pc)?;
-        full(self.ir.snapshot(
-            snap.pc,
-            snap.top,
-            snap.depth,
-            flags | snap.layout,
-            &snap.entries,
-        ))
+        let entries = core::mem::take(&mut self.snap_entries);
+        let mut snap = self.snapshot_layout(pc, false, entries)?;
+        let result = self.ir.snapshot(snap.pc, snap.top, snap.depth, flags | snap.layout, &snap.entries);
+        snap.entries.clear();
+        self.snap_entries = snap.entries;
+        full(result)
     }
 
     /// The snapshot [`Self::take_snapshot`] takes at `pc` of the current frame with the slot
@@ -3342,14 +3343,13 @@ impl Recorder {
 
     /// What [`Self::take_snapshot`] records at `pc`, but its flags.
     fn snapshot_parts(&self, pc: u32) -> RecResult<SnapParts> {
-        self.snapshot_layout(pc, false)
+        self.snapshot_layout(pc, false, Vec::new())
     }
 
     /// [`Self::snapshot_parts`]; `raising` (an `ERRCHK` in a generator body) takes the running
     /// layout without a function frame above the innermost body (ADR 0117), whose raise
     /// unwinds in that body's pushed frame.
-    fn snapshot_layout(&self, pc: u32, raising: bool) -> RecResult<SnapParts> {
-        let mut entries = Vec::new();
+    fn snapshot_layout(&self, pc: u32, raising: bool, mut entries: Vec<SnapEntry>) -> RecResult<SnapParts> {
         let mut highest = 0;
         for level in 0..=self.frames.len() {
             let callee = self.frames.get(level);
@@ -3457,16 +3457,18 @@ impl Recorder {
                 end
             };
             for slot in base..stop.min(self.slots.len()) {
+                let r = self.slots[slot];
+                if r == IrRef::NONE_OPERAND {
+                    continue;
+                }
                 let relative = (slot - base) as u32;
                 let js_fixed = fixed.is_some() && slot - base < level_code.nlocals();
                 if js_fixed && fixed.is_some_and(|(sets, row)| !sets.needs_input(row, relative)) {
                     continue;
                 }
-                let r = self.slots[slot];
-                // (Only the loop frame's slots stay in memory: an inlined frame's, a seeded
-                // one's included, are listed whenever the map has them.)
-                if r == IrRef::NONE_OPERAND
-                    || (level == 0 && self.unmodified(slot, r, js_fixed))
+                // Only the loop frame's slots stay in memory: an inlined frame's, a seeded
+                // one's included, are listed whenever the map has them.
+                if (level == 0 && self.unmodified(slot, r, js_fixed))
                     || (!image && !js_fixed && ret_dst == Some(slot - base))
                 {
                     continue;

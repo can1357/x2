@@ -627,6 +627,10 @@ pub const CALLER_ARM_ENTRIES: u32 = 64;
 /// arrivals at the caller before compiling the continuation and its potential side tree.
 const JS_STITCH_WARMUP: u16 = 256;
 
+/// Guard hits before recording another path through JavaScript code. Its baseline
+/// tier handles cold variants without paying to optimize and install a side tree.
+const JS_GUARD_WARMUP: u32 = 256;
+
 /// Minimum fresh arrivals at a continuation before retrying a stitch that made no progress.
 pub const STITCH_RETRY_ARRIVALS: u16 = 512;
 
@@ -1505,9 +1509,25 @@ impl Engine {
         .then_some(dest.entry)
     }
 
+    fn exit_threshold(&self, trace: &Trace, exitno: u32) -> u32 {
+        // Entry guards are judged after a short window: train their primary
+        // alternative before that window can retire the entry as a mismatch.
+        let entry_guard = trace.parent.is_none() && trace.kind == AnchorKind::Entry && exitno == 0;
+        if self.baseline.is_some()
+            && !self.options.stress
+            && !entry_guard
+            && trace.tail.get() != Some(exitno)
+            && trace.code.has_flags(compiler::CodeFlags::JS)
+        {
+            self.options.hotexit.max(JS_GUARD_WARMUP)
+        } else {
+            self.options.hotexit
+        }
+    }
+
     /// Try each eligible stub once, only after repeat use. Counters live with their trace
     /// so native entries in a retired generation never outlive their storage.
-    fn promote_exit(&self, trace: &Trace, exitno: u32, count: u32) -> bool {
+    fn promote_exit(&self, trace: &Trace, exitno: u32, count: u32, hotexit: u32) -> bool {
         let Some(bit) = 1_u64.checked_shl(exitno) else { return false };
         let pending = trace.pending_fast.get();
         if pending & bit == 0 || trace.linked[exitno as usize].get() != 0 || self.flush_pending.get() {
@@ -1522,7 +1542,7 @@ impl Engine {
             crate::compile::install_fast(area, trace, exitno, &slot.counter).ok()
         }) else { return false };
         slot.tail.set(tail);
-        slot.counter.set(self.options.hotexit.saturating_sub(count).max(1));
+        slot.counter.set(hotexit.saturating_sub(count).max(1));
         if trace.parent.is_some() {
             trace.root().side_bytes.update(|bytes| bytes + len);
         }
@@ -1781,7 +1801,7 @@ impl Engine {
             linked.set(0);
         }
         if !give_up {
-            parent_trace.rearm_exit(parent.exit, self.options.hotexit.max(1));
+            parent_trace.rearm_exit(parent.exit, self.exit_threshold(&parent_trace, parent.exit).max(1));
             self.dump_trace(format_args!(
                 "unlink side trace {} from trace {} exit {} (invalidated)",
                 side.id, parent.trace, parent.exit
@@ -2497,7 +2517,7 @@ impl Engine {
             if let Some(counter) = trace.exit_counts.get(parent.exit as usize) {
                 counter.set(0);
             }
-            trace.rearm_exit(parent.exit, self.options.hotexit.max(1));
+            trace.rearm_exit(parent.exit, self.exit_threshold(trace, parent.exit).max(1));
         }
         if let Some(trace) = &trace {
             self.tally(trace.code, |counters| counters.aborts += 1);
@@ -3309,8 +3329,9 @@ impl Engine {
         // A cold restore that used to be handled entirely in machine code is not a
         // hot return notification. In particular it must not arm a caller's stitch.
         let warming = trace.pending_fast.get() & 1_u64.checked_shl(exitno).unwrap_or(0) != 0;
+        let hotexit = self.exit_threshold(&trace, exitno);
         let promoted = counter.get() == self.options.hotexit.clamp(1, 3)
-            && self.promote_exit(&trace, exitno, counter.get());
+            && self.promote_exit(&trace, exitno, counter.get(), hotexit);
         let mut tail_side = false;
         if tail {
             // The interpreter makes the call the trace stopped at: the word after it is a
@@ -3404,10 +3425,10 @@ impl Engine {
                     && snapshot.generators.is_empty());
         } else if fast_zero {
             // The fast exit block counted the exit hot: re-arm it, and let the exit be hot.
-            counter.set(counter.get().max(self.options.hotexit));
-            trace.rearm_exit(exitno, self.options.hotexit.max(1));
+            counter.set(counter.get().max(hotexit));
+            trace.rearm_exit(exitno, hotexit.max(1));
         }
-        let hot = !tail && counter.get() == self.options.hotexit;
+        let hot = !tail && counter.get() == hotexit;
         {
             let mut stats = self.state.borrow_mut();
             stats.stats.exits += 1;
@@ -3587,7 +3608,7 @@ impl Engine {
             // gets the side trace, so alternating types cannot keep recording.
             self.retrain(&trace, Abort("a loop-carried slot changed type"));
         } else if no_progress {
-            if start_chain && counter.get() >= self.options.hotexit {
+            if start_chain && counter.get() >= hotexit {
                 self.start_side(vm, &trace, exitno, snapshot, resume, true);
             }
             // Once hot, a start that cannot grow a side trace counts down to the same
@@ -3643,7 +3664,7 @@ impl Engine {
             // there would run each iteration through that failure and back. Retired instead:
             // its re-recording reads the slot as a wide int (`i64`) from the start (WideInt
             // `cross`: 4387 M instructions against 1691 M interpreted on x2-w20).
-            let widened = counter.get() >= self.options.hotexit
+            let widened = counter.get() >= hotexit
                 && trace.int_slots.get().is_some_and(|slots| {
                     slots.iter().any(|&slot| {
                         // SAFETY: the exit restored the loop frame at its BASE, whose slots
@@ -3653,14 +3674,14 @@ impl Engine {
                 });
             if widened {
                 self.retire(&trace, Abort("an int slot became a big int"), false);
-            } else if side && counter.get() >= self.options.hotexit {
+            } else if side && counter.get() >= hotexit {
                 self.start_side(vm, &trace, exitno, snapshot, resume, true);
-            } else if exits >= u64::from(self.options.hotexit)
+            } else if exits >= u64::from(hotexit)
                 && exits.saturating_mul(4) >= trace.all_entries().saturating_mul(3)
             {
                 self.retire(&trace, NO_PROGRESS, false);
             }
-        } else if counter.get() >= self.options.hotexit && recordable {
+        } else if counter.get() >= hotexit && recordable {
             // An exit that resumes at a `RETURN` of a recursive call returns into the same
             // code: the code after that call becomes a continuation, the target of a return
             // link from here (fib). Other callers are armed by `Return` tails only: arming
@@ -3710,7 +3731,7 @@ impl Engine {
                     returns && resume == anchor,
                 );
             }
-        } else if counter.get() >= self.options.hotexit && restore_side {
+        } else if counter.get() >= hotexit && restore_side {
             // An exit inside inlined generator bodies resuming at the consumer's `ITER_NEXT`
             // (not the anchor): the side trace starts there, after the restore.
             self.start_side(vm, &trace, exitno, snapshot, resume, true);

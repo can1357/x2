@@ -345,7 +345,7 @@ x2 options:
 --gc-at=N : collect once before heap allocation N (1-based), instead of normal GC pacing
 --js-keep-dead-locals : keep JavaScript locals alive until their function returns
 --thread-stress[=SEED] : hand the GIL over at every safepoint while threads exist
---hot-loop=N / --hot-func=N : loop back-edge / function-entry hot thresholds (defaults 1000 / 3000)
+--hot-loop=N / --hot-func=N : loop back-edge / function-entry hot thresholds (defaults 1000 / 3000; tiered JS entry 12000)
 --no-hot : hot counters never trip
 --record[=FILE] : record one trace per hot loop to stderr or FILE (docs/contracts/jit.md)
 --jit=on|off, --jit-stress : the tracing JIT (on by default; stress declines entries at random)
@@ -486,7 +486,7 @@ pub fn parse_command_line(
     if let Some(command) = parse_bun_command_line(args, env) {
         return command;
     }
-    parse_python_command_line(args, env)
+    parse_python_command_line(args, env, false)
 }
 
 /// Start the bundled test runner with the same profiling and GC options for its workers.
@@ -548,7 +548,7 @@ fn parse_bun_command_line(
     let as_module = |filename: String, source: String, rest: &[String], flags: BunFlags| {
         let mut python = vec!["-c".to_owned(), String::new()];
         python.extend(rest.iter().cloned());
-        let mut command = parse_python_command_line(&python, env)?;
+        let mut command = parse_python_command_line(&python, env, true)?;
         if let Command::Run(invocation) = &mut command {
             invocation.target = Target::JsSource { filename, source };
             flags.apply(invocation);
@@ -558,7 +558,7 @@ fn parse_bun_command_line(
     let as_file = |file_and_args: &[String], flags: BunFlags| {
         let mut python = vec!["--".to_owned()];
         python.extend(file_and_args.iter().cloned());
-        let mut command = parse_python_command_line(&python, env)?;
+        let mut command = parse_python_command_line(&python, env, false)?;
         if let Command::Run(invocation) = &mut command {
             flags.apply(invocation);
         }
@@ -737,6 +737,7 @@ fn js_string_literal(text: &str) -> String {
 fn parse_python_command_line(
     args: &[String],
     env: &dyn Fn(&str) -> Option<String>,
+    js_source: bool,
 ) -> Result<Command, CliError> {
     let mut config = VmConfig {
         jit: TIERS_BY_DEFAULT,
@@ -751,6 +752,7 @@ fn parse_python_command_line(
     let mut profiles = ProfileOptions::default();
     let mut xoptions: Vec<(String, Option<String>)> = Vec::new();
     let mut first_cpu_count = None;
+    let mut warmup = TraceWarmup::default();
     let mut bytes_warning = 0_u8;
     let mut command_warnings = Vec::new();
     let mut version = 0_u8;
@@ -784,7 +786,7 @@ fn parse_python_command_line(
                 }
                 "version" => version = version.saturating_add(1),
                 _ if profiles.take(arg) => {}
-                _ => x2_option(long, arg, &mut config, &mut record_file)?,
+                _ => x2_option(long, arg, &mut config, &mut record_file, &mut warmup)?,
             }
             continue;
         }
@@ -1045,6 +1047,20 @@ fn parse_python_command_line(
     } else {
         (Target::Stdin, Vec::new())
     };
+    // The source language is known only after the runtime options. Keep explicit
+    // thresholds (even those equal to the Python defaults) independent of it.
+    let js = js_source || matches!(&target, Target::Script(file) if is_ts_or_js_file(Path::new(file)));
+    if js && config.jit && config.baseline == Baseline::On {
+        config.jit_hotloop = 1024;
+        config.hot_func = 12000;
+        config.baseline_hotfunc.get_or_insert(512);
+    }
+    if let Some(edges) = warmup.loop_edges {
+        config.jit_hotloop = edges;
+    }
+    if let Some(calls) = warmup.calls {
+        config.hot_func = calls;
+    }
     argv.extend(rest.iter().cloned());
     if argv.is_empty() {
         argv.push(String::new());
@@ -1171,6 +1187,13 @@ pub fn undecodable_command(raw: &[u8]) -> Option<String> {
     ))
 }
 
+/// Explicit thresholds that override the target language's tiered warmup.
+#[derive(Default)]
+struct TraceWarmup {
+    loop_edges: Option<u16>,
+    calls: Option<u16>,
+}
+
 /// Applies one of x2's own long options (`arg` is the option as typed); `--record=FILE`
 /// stores its file in `record_file`.
 fn x2_option(
@@ -1178,6 +1201,7 @@ fn x2_option(
     arg: &str,
     config: &mut VmConfig,
     record_file: &mut Option<String>,
+    warmup: &mut TraceWarmup,
 ) -> Result<(), CliError> {
     let invalid = || CliError::Usage(format!("Invalid value for option: {arg}"));
     match long {
@@ -1239,7 +1263,7 @@ fn x2_option(
             } else if let Some(threshold) = long.strip_prefix("hot-loop=") {
                 config.hot_loop = parse_threshold(threshold).ok_or_else(invalid)?;
             } else if let Some(threshold) = long.strip_prefix("hot-func=") {
-                config.hot_func = parse_threshold(threshold).ok_or_else(invalid)?;
+                warmup.calls = Some(parse_threshold(threshold).ok_or_else(invalid)?);
             } else if let Some(threshold) = long.strip_prefix("baseline-hotfunc=") {
                 config.baseline_hotfunc = Some(parse_threshold(threshold).ok_or_else(invalid)?);
             } else if let Some(mib) = long.strip_prefix("baseline-maxmcode=") {
@@ -1249,7 +1273,7 @@ fn x2_option(
                     .filter(|mib| (1..=128).contains(mib));
                 config.baseline_maxmcode = mib.ok_or_else(invalid)? << 20;
             } else if let Some(threshold) = long.strip_prefix("jit-hotloop=") {
-                config.jit_hotloop = parse_threshold(threshold).ok_or_else(invalid)?;
+                warmup.loop_edges = Some(parse_threshold(threshold).ok_or_else(invalid)?);
             } else if let Some(mib) = long.strip_prefix("jit-maxmcode=") {
                 let mib = mib
                     .parse::<usize>()
