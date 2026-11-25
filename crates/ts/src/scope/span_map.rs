@@ -15,7 +15,7 @@ impl SpanMap {
         (hash ^ (hash >> 16)) as usize & mask
     }
 
-    fn slot(slots: &[(u32, u32)], key: u32) -> usize {
+    const fn slot(slots: &[(u32, u32)], key: u32) -> usize {
         let mask = slots.len() - 1;
         let mut index = Self::bucket(key, mask);
         loop {

@@ -154,7 +154,7 @@ pub struct VarDeclarator<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stmt<'a> {
     /// `{ … }`: a block with its own lexical scope.
-    Block(&'a [Stmt<'a>], Span),
+    Block(&'a [Self], Span),
     /// `var`/`let`/`const` declarations (at least one declarator).
     VarDecl {
         /// The declaring keyword.
@@ -203,7 +203,7 @@ pub enum Stmt<'a> {
         name: &'a str,
         /// The body, types erased; never empty (non-instantiated namespaces are
         /// dropped by the parser).
-        body: &'a [Stmt<'a>],
+        body: &'a [Self],
         /// The whole declaration.
         span: Span,
     },
@@ -229,7 +229,7 @@ pub enum Stmt<'a> {
         /// The label name.
         label: &'a str,
         /// The labelled statement.
-        body: &'a Stmt<'a>,
+        body: &'a Self,
         /// From the label to the end of `body`.
         span: Span,
     },
@@ -238,9 +238,9 @@ pub enum Stmt<'a> {
         /// The condition.
         test: Expr<'a>,
         /// Runs when `test` is truthy.
-        consequent: &'a Stmt<'a>,
+        consequent: &'a Self,
         /// Runs otherwise, if present.
-        alternate: Option<&'a Stmt<'a>>,
+        alternate: Option<&'a Self>,
         /// The whole statement.
         span: Span,
     },
@@ -249,14 +249,14 @@ pub enum Stmt<'a> {
         /// The loop condition, checked before each iteration.
         test: Expr<'a>,
         /// The loop body.
-        body: &'a Stmt<'a>,
+        body: &'a Self,
         /// The whole statement.
         span: Span,
     },
     /// `do body while (test);`
     DoWhile {
         /// The loop body.
-        body: &'a Stmt<'a>,
+        body: &'a Self,
         /// The loop condition, checked after each iteration.
         test: Expr<'a>,
         /// The whole statement.
@@ -274,7 +274,7 @@ pub enum Stmt<'a> {
         /// The update expression, run after each iteration and `continue`.
         update: Option<&'a Expr<'a>>,
         /// The loop body.
-        body: &'a Stmt<'a>,
+        body: &'a Self,
         /// The whole statement.
         span: Span,
     },
@@ -286,7 +286,7 @@ pub enum Stmt<'a> {
         /// The object whose keys are enumerated.
         right: &'a Expr<'a>,
         /// The loop body.
-        body: &'a Stmt<'a>,
+        body: &'a Self,
         /// The whole statement.
         span: Span,
     },
@@ -299,7 +299,7 @@ pub enum Stmt<'a> {
         /// The iterable.
         right: &'a Expr<'a>,
         /// The loop body.
-        body: &'a Stmt<'a>,
+        body: &'a Self,
         /// The whole statement.
         span: Span,
     },
@@ -317,11 +317,11 @@ pub enum Stmt<'a> {
     /// and `finalizer` is present.
     Try {
         /// The protected block.
-        block: &'a [Stmt<'a>],
+        block: &'a [Self],
         /// The `catch` clause.
         handler: Option<CatchClause<'a>>,
         /// The `finally` block.
-        finalizer: Option<&'a [Stmt<'a>]>,
+        finalizer: Option<&'a [Self]>,
         /// The whole statement.
         span: Span,
     },
@@ -707,7 +707,7 @@ pub enum Pattern<'a> {
         props: &'a [ObjectPatProp<'a>],
         /// `...rest`: a new object with the remaining own enumerable properties
         /// (always a name in declarations; any target in assignments).
-        rest: Option<&'a Pattern<'a>>,
+        rest: Option<&'a Self>,
         /// From `{` to `}`.
         span: Span,
     },
@@ -736,8 +736,8 @@ pub enum ArrayPatElem<'a> {
 pub struct ObjectPatProp<'a> {
     /// The property read from the source (never [`PropKey::Private`]).
     pub key: PropKey<'a>,
-    /// The target. Shorthand `{ a }` / `{ a = 1 }` has `key` [`PropKey::Ident`]`("a")`
-    /// and `value` [`Pattern::Ident`]`("a")`.
+    /// The target. Shorthand `{ a }` / `{ a = 1 }` has `key` [`PropKey::Ident`] and `value`
+    /// [`Pattern::Ident`], both naming `a`.
     pub value: Pattern<'a>,
     /// The default value, used when the property is `undefined`.
     pub default: Option<Expr<'a>>,
@@ -804,9 +804,9 @@ pub enum Expr<'a> {
         /// always have `cooked: Some(_)`.
         quasis: &'a [TemplateChunk<'a>],
         /// The substitutions.
-        exprs: &'a [Expr<'a>],
+        exprs: &'a [Self],
         /// The tag function.
-        tag: Option<&'a Expr<'a>>,
+        tag: Option<&'a Self>,
         /// From the tag (or the opening backtick) to the closing backtick.
         span: Span,
     },
@@ -815,7 +815,7 @@ pub enum Expr<'a> {
         /// The operator.
         op: UnaryOp,
         /// The operand.
-        arg: &'a Expr<'a>,
+        arg: &'a Self,
         /// The whole expression.
         span: Span,
     },
@@ -827,7 +827,7 @@ pub enum Expr<'a> {
         /// converted with `ToNumeric`).
         prefix: bool,
         /// The target.
-        arg: &'a Expr<'a>,
+        arg: &'a Self,
         /// The whole expression.
         span: Span,
     },
@@ -836,9 +836,9 @@ pub enum Expr<'a> {
         /// The operator.
         op: BinaryOp,
         /// The left operand, evaluated first.
-        left: &'a Expr<'a>,
+        left: &'a Self,
         /// The right operand.
-        right: &'a Expr<'a>,
+        right: &'a Self,
         /// The whole expression.
         span: Span,
     },
@@ -848,20 +848,20 @@ pub enum Expr<'a> {
         /// The operator.
         op: LogicalOp,
         /// The left operand.
-        left: &'a Expr<'a>,
+        left: &'a Self,
         /// The right operand.
-        right: &'a Expr<'a>,
+        right: &'a Self,
         /// The whole expression.
         span: Span,
     },
     /// `test ? consequent : alternate`.
     Conditional {
         /// The condition.
-        test: &'a Expr<'a>,
+        test: &'a Self,
         /// The value when `test` is truthy.
-        consequent: &'a Expr<'a>,
+        consequent: &'a Self,
         /// The value otherwise.
-        alternate: &'a Expr<'a>,
+        alternate: &'a Self,
         /// The whole expression.
         span: Span,
     },
@@ -874,14 +874,14 @@ pub enum Expr<'a> {
         /// The target. Only [`AssignOp::Assign`] allows [`AssignTarget::Pattern`].
         left: &'a AssignTarget<'a>,
         /// The value.
-        right: &'a Expr<'a>,
+        right: &'a Self,
         /// The whole expression.
         span: Span,
     },
     /// `object.prop`, `object[expr]`, `object.#priv`, and their `?.` forms.
     Member {
         /// The object (may be [`Expr::Super`]).
-        object: &'a Expr<'a>,
+        object: &'a Self,
         /// The property.
         prop: MemberProp<'a>,
         /// Whether `?.` precedes this access (`a?.b`, `a?.[k]`); such a node always
@@ -898,7 +898,7 @@ pub enum Expr<'a> {
     /// is a [`Expr::Sequence`] callee, hence a plain call.
     Call {
         /// The function.
-        callee: &'a Expr<'a>,
+        callee: &'a Self,
         /// The arguments.
         args: &'a [CallArg<'a>],
         /// Whether this is `callee?.(args)`; such a node always lies on the spine of
@@ -910,7 +910,7 @@ pub enum Expr<'a> {
     /// `new callee(args)` (`new C` without parentheses has no arguments).
     New {
         /// The constructor.
-        callee: &'a Expr<'a>,
+        callee: &'a Self,
         /// The arguments.
         args: &'a [CallArg<'a>],
         /// The whole expression.
@@ -935,13 +935,13 @@ pub enum Expr<'a> {
     /// A class expression.
     ClassExpr(ClassExpr<'a>),
     /// `a, b, c` (at least two expressions): evaluates all, yields the last.
-    Sequence(&'a [Expr<'a>], Span),
+    Sequence(&'a [Self], Span),
     /// `await expr` (async functions and module top level).
-    Await(&'a Expr<'a>, Span),
+    Await(&'a Self, Span),
     /// `yield`, `yield expr`, `yield* expr` (generators).
     Yield {
         /// The yielded value; `None` yields `undefined`.
-        arg: Option<&'a Expr<'a>>,
+        arg: Option<&'a Self>,
         /// `yield*`: delegates to the iterable `arg` (always `Some`).
         delegate: bool,
         /// The whole expression.
@@ -958,20 +958,20 @@ pub enum Expr<'a> {
     /// `a?.b.c(d)` is one chain; `(a?.b).c` is a [`Expr::Member`] whose object is an
     /// `OptionalChain`. Only `delete`, a call, or a member access may take an
     /// `OptionalChain` as operand; it is never an assignment target.
-    OptionalChain(&'a Expr<'a>, Span),
+    OptionalChain(&'a Self, Span),
     /// `new.target` (non-arrow functions; arrows resolve it lexically).
     NewTarget(Span),
     /// `import.meta` (modules).
     ImportMeta(Span),
     /// `import(specifier)`: a promise of the module object.
-    ImportCall(&'a Expr<'a>, Option<&'a Expr<'a>>, Span),
+    ImportCall(&'a Self, Option<&'a Self>, Span),
     /// `#name in obj`: whether `obj` has the private member `#name` of the enclosing
     /// class (a `TypeError` when `obj` is not an object).
     PrivateIn {
         /// The private name without `#`.
         name: &'a str,
         /// The object tested.
-        right: &'a Expr<'a>,
+        right: &'a Self,
         /// The whole expression.
         span: Span,
     },
@@ -991,9 +991,9 @@ pub enum ArrayElem<'a> {
 /// One entry of an object literal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ObjectProp<'a> {
-    /// `key: value`, and shorthand `a` (key [`PropKey::Ident`]`("a")`, value
-    /// [`Expr::Ident`]`("a")`). A non-computed `__proto__: value` (not shorthand)
-    /// sets the new object's prototype instead of defining a property.
+    /// `key: value`, and shorthand `a` (key [`PropKey::Ident`] and value [`Expr::Ident`],
+    /// both naming `a`). A non-computed `__proto__: value` (not shorthand) sets the new
+    /// object's prototype instead of defining a property.
     KeyValue {
         /// The property name (never [`PropKey::Private`]).
         key: PropKey<'a>,
@@ -1355,7 +1355,7 @@ impl Pattern<'_> {
 
 impl AssignTarget<'_> {
     /// The target's source span.
-    pub fn span(&self) -> Span {
+    pub const fn span(&self) -> Span {
         match self {
             Self::Ident(_, span) => *span,
             Self::Member(expr) => expr.span(),

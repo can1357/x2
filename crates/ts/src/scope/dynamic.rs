@@ -120,8 +120,9 @@ const fn code_kind(code: char) -> Option<BindKind> {
 }
 
 /// The environment of direct eval `site` as text: one line of flags, then one line per
-/// entry (`cell`, kind, namespace entry, import, visibility, name, tab separated). Entries
-/// with cells come first, in the order of the call's cells.
+/// entry (`cell`, kind, namespace entry, import, visibility, name, tab separated).
+///
+/// Entries with cells come first, in the order of the call's cells.
 pub fn describe(t: &ScopeTable, site: &EvalSite) -> String {
     let mut order: Vec<BindingId> = t.funcs[site.scope].free.clone();
     let cells = order.len();
@@ -169,26 +170,26 @@ pub fn describe(t: &ScopeTable, site: &EvalSite) -> String {
 
 /// Decodes a [`describe`]d environment; `None` for malformed text.
 pub fn parse_outer(text: &str) -> Option<Outer> {
-    fn index(field: &str) -> Option<Option<usize>> {
+    fn index(field: &str) -> Result<Option<usize>, core::num::ParseIntError> {
         if field == "-" {
-            Some(None)
+            Ok(None)
         } else {
-            field.parse().ok().map(Some)
+            field.parse().map(Some)
         }
     }
     let mut lines = text.lines();
     let mut flags = lines.next()?.split('\t');
     let in_function = flags.next()? == "1";
-    let new_target = index(flags.next()?)?;
-    let this = index(flags.next()?)?;
-    let arguments = index(flags.next()?)?;
-    let home = index(flags.next()?)?;
+    let new_target = index(flags.next()?).ok()?;
+    let this = index(flags.next()?).ok()?;
+    let arguments = index(flags.next()?).ok()?;
+    let home = index(flags.next()?).ok()?;
     let mut entries = Vec::new();
     for line in lines {
         let mut fields = line.splitn(6, '\t');
-        let cell = index(fields.next()?)?.map(|cell| cell as u32);
+        let cell = index(fields.next()?).ok()?.map(|cell| cell as u32);
         let kind = code_kind(fields.next()?.chars().next()?)?;
-        let ns = index(fields.next()?)?;
+        let ns = index(fields.next()?).ok()?;
         let import = match fields.next()? {
             "-" => None,
             named => Some(named.strip_prefix('=')?.into()),
@@ -283,7 +284,7 @@ pub fn analyze_eval<'p>(
     let body = analyzer.new_func(FuncKind::Arrow, false, false);
     analyzer.t.funcs[body].keep_all_locals = true;
     let saved = analyzer.enter_func(body, ExportTarget::None);
-    analyzer.function_body(body, &[], FnBody::Stmts(&program.body));
+    analyzer.function_body(body, &[], FnBody::Stmts(program.body));
     analyzer.leave_func(saved);
     analyzer.pop_frame();
 

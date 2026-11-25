@@ -31,8 +31,10 @@ use parser::ParseArena;
 pub const FILENAME: &str = "<eval>";
 
 /// The environment of indirect eval and `Function` code: one cell, holding the global
-/// object as `this`, outside any function (the flags line: inside a function, then the
-/// `new.target`, `this`, `arguments` and home entries).
+/// object as `this`, outside any function.
+///
+/// (The flags line: inside a function, then the `new.target`, `this`, `arguments` and home
+/// entries.)
 pub const GLOBAL_ENVIRONMENT: &str = "0\t-\t0\t-\t-\n0\tt\t-\t-\t0\tthis\n";
 
 /// Where dynamic code runs.
@@ -84,9 +86,10 @@ pub fn compile_script(source: &str, filename: &str) -> Result<(EvalCode, bool), 
 }
 
 /// Compiles the function `CreateDynamicFunction` makes from the parameter text `params`
-/// and the body text `body`: code for the global environment whose completion value is
-/// the function, named `anonymous`, with source text
-/// `function anonymous(<params>\n) {\n<body>\n}`.
+/// and the body text `body`.
+///
+/// Code for the global environment whose completion value is the function, named
+/// `anonymous`, with source text `function anonymous(<params>\n) {\n<body>\n}`.
 ///
 /// Each part must parse alone (as the parameters of a function with an empty body, and as
 /// the body of a function without parameters) so that neither closes the other early.
@@ -179,7 +182,7 @@ struct Completion<'a> {
 }
 
 impl<'a> Completion<'a> {
-    fn span(&mut self, at: Span) -> Span {
+    const fn span(&mut self, at: Span) -> Span {
         let span = Span::new(self.next, self.next, at.line, at.col);
         self.next += 1;
         span
@@ -254,7 +257,7 @@ impl<'a> Completion<'a> {
 
     /// A statement in a single-statement position (`if` branch, loop body).
     fn child(&mut self, stmt: &'a Stmt<'a>) -> &'a Stmt<'a> {
-        if resets(&stmt) {
+        if resets(stmt) {
             let at = stmt.span();
             let reset = self.reset(at);
             let compound = self.compound(*stmt);

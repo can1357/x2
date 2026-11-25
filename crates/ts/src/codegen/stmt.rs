@@ -43,7 +43,7 @@ type ForLeft<'a> = &'a ForEachLeft<'a>;
 
 /// This order is private to the switch table; it never coerces the discriminant.
 /// Keep it in sync with the VM helper's literal order.
-fn switch_rank(key: &Constant) -> Option<u8> {
+const fn switch_rank(key: &Constant) -> Option<u8> {
     Some(match key {
         Constant::Undefined => 0,
         Constant::None => 1,
@@ -406,7 +406,7 @@ impl<'a> Cx<'a> {
             let (span, name, params, body, default) = match stmt {
                 Stmt::FuncDecl(decl) => (
                     decl.span,
-                    &*decl.name,
+                    decl.name,
                     &decl.params,
                     &decl.body,
                     false,
@@ -417,7 +417,7 @@ impl<'a> Cx<'a> {
                     };
                     (
                         decl.span,
-                        &*decl.name,
+                        decl.name,
                         &decl.params,
                         &decl.body,
                         false,
@@ -425,7 +425,7 @@ impl<'a> Cx<'a> {
                 }
                 Stmt::Export(ExportDecl::DefaultFunc(func), _) => (
                     func.span,
-                    func.name.as_deref().unwrap_or("default"),
+                    func.name.unwrap_or("default"),
                     &func.params,
                     &func.body,
                     true,
@@ -473,8 +473,8 @@ impl<'a> Cx<'a> {
                     }
                     requests.push(ModuleRequest {
                         stmt,
-                        source: &*decl.source,
-                        with_type: decl.with_type.as_deref(),
+                        source: decl.source,
+                        with_type: decl.with_type,
                         import_checks: checks,
                         reexport_checks: Vec::new(),
                     });
@@ -484,14 +484,14 @@ impl<'a> Cx<'a> {
                     _,
                 ) => requests.push(ModuleRequest {
                     stmt,
-                    source: &**source,
+                    source,
                     with_type: with_type.as_deref(),
                     import_checks: Vec::new(),
-                    reexport_checks: specifiers.iter().map(|specifier| &*specifier.local).collect(),
+                    reexport_checks: specifiers.iter().map(|specifier| specifier.local).collect(),
                 }),
                 Stmt::Export(ExportDecl::All { source, with_type, .. }, _) => requests.push(ModuleRequest {
                     stmt,
-                    source: &**source,
+                    source,
                     with_type: with_type.as_deref(),
                     import_checks: Vec::new(),
                     reexport_checks: Vec::new(),
@@ -557,20 +557,20 @@ impl<'a> Cx<'a> {
                     }
                 }
                 ExportDecl::Named { decl: None, specifiers, source: None, .. } => {
-                    for specifier in specifiers.iter() {
+                    for specifier in *specifiers {
                         if let Some(&(_, request, name)) =
                             imported.iter().find(|(name, _, _)| *name == &*specifier.local)
                         {
-                            indirect.push((&*specifier.exported, request, name));
-                        } else if module_binding(&specifier.local).is_some() {
-                            local.push(&*specifier.exported);
+                            indirect.push((specifier.exported, request, name));
+                        } else if module_binding(specifier.local).is_some() {
+                            local.push(specifier.exported);
                         }
                     }
                 }
                 ExportDecl::Named { decl: None, specifiers, source: Some(_), .. } => {
                     let request = reexport_requests.next().expect("export from has a request");
-                    for specifier in specifiers.iter() {
-                        indirect.push((&*specifier.exported, request, Some(&*specifier.local)));
+                    for specifier in *specifiers {
+                        indirect.push((specifier.exported, request, Some(specifier.local)));
                     }
                 }
                 ExportDecl::All { alias, .. } => {
@@ -720,10 +720,10 @@ impl<'a> Cx<'a> {
                 let value = self.alloc();
                 let class = ClassRef {
                     span: decl.span,
-                    name: &decl.name,
+                    name: decl.name,
                     source_name: Some(decl.name),
-                    super_class: decl.super_class.as_deref(),
-                    members: &decl.members,
+                    super_class: decl.super_class,
+                    members: decl.members,
                 };
                 self.class_to(class, value);
                 if let Some(binding) = self.t.decls.get(decl.span.start) {
@@ -794,26 +794,24 @@ impl<'a> Cx<'a> {
             self.set_loc(decl.span);
             match (&decl.pat, &decl.init) {
                 (Pattern::Ident(name, span), Some(init)) => {
-                    match self.t.refs.get(span.start) {
-                        Some(binding) => self.assign_binding(binding, init, Some(name)),
-                        None => {
-                            let value = self.alloc();
-                            self.expr_named(init, value, Some(name));
-                            self.store_global(value, name);
-                            self.free_reg(value);
-                        }
+                    if let Some(binding) = self.t.refs.get(span.start) {
+                        self.assign_binding(binding, init, Some(name));
+                    } else {
+                        let value = self.alloc();
+                        self.expr_named(init, value, Some(name));
+                        self.store_global(value, name);
+                        self.free_reg(value);
                     }
                 }
                 (Pattern::Ident(name, span), None) => {
                     if kind != VarKind::Var {
-                        match self.t.refs.get(span.start) {
-                            Some(binding) => self.init_undefined(binding),
-                            None => {
-                                let value = self.alloc();
-                                self.load_undefined(value);
-                                self.store_global(value, name);
-                                self.free_reg(value);
-                            }
+                        if let Some(binding) = self.t.refs.get(span.start) {
+                            self.init_undefined(binding);
+                        } else {
+                            let value = self.alloc();
+                            self.load_undefined(value);
+                            self.store_global(value, name);
+                            self.free_reg(value);
                         }
                     }
                 }
@@ -889,7 +887,7 @@ impl<'a> Cx<'a> {
             .rev()
             .find_map(|(index, block)| match &block.kind {
                 BlockKind::Loop { cont, brk, labels } => {
-                    let named = label.is_none_or(|label| labels.iter().any(|&own| own == label));
+                    let named = label.is_none_or(|label| labels.contains(&label));
                     named.then_some((index, if is_break { *brk } else { *cont }))
                 }
                 BlockKind::Breakable {
@@ -898,7 +896,7 @@ impl<'a> Cx<'a> {
                     switch,
                 } if is_break => {
                     let named =
-                        label.map_or(*switch, |label| labels.iter().any(|&own| own == label));
+                        label.map_or(*switch, |label| labels.contains(&label));
                     named.then_some((index, *brk))
                 }
                 _ => None,
@@ -1526,7 +1524,7 @@ impl<'a> Cx<'a> {
     fn switch_cases(&mut self, value: Reg, cases: &'a [SwitchCase<'a>], span: Span, labels: Vec<&'a str>) {
         self.enter_block(BlockKey::Switch(span.start), &[]);
         for case in cases {
-            self.hoist_functions(&case.body);
+            self.hoist_functions(case.body);
         }
         let targets: Vec<Label> = cases.iter().map(|_| self.e().label()).collect();
         let end = self.label();
@@ -1559,7 +1557,7 @@ impl<'a> Cx<'a> {
         });
         for (case, &target) in cases.iter().zip(&targets) {
             self.bind(target);
-            self.stmts(&case.body);
+            self.stmts(case.body);
         }
         self.pop_block();
         self.bind(end);
@@ -1708,7 +1706,7 @@ impl<'a> Cx<'a> {
         self.set_loc(handler.span);
         let key = BlockKey::Catch(handler.span.start);
         let unwound = self.unwound_by(|cx| cx.lexical_scope(key, |cx| {
-            cx.enter_block(key, &handler.body);
+            cx.enter_block(key, handler.body);
             // Unwrap even without a binding: JS must not catch GeneratorExit,
             // KeyboardInterrupt, SystemExit or an async generator's return signal.
             let value = cx.alloc();
@@ -1717,7 +1715,7 @@ impl<'a> Cx<'a> {
                 cx.bind_pattern(param, value, true);
             }
             cx.free_reg(value);
-            cx.stmts(&handler.body);
+            cx.stmts(handler.body);
         }));
         self.e().pop_handler(region);
         self.pop_block();
@@ -1785,15 +1783,15 @@ impl<'a> Cx<'a> {
                     true
                 }
             };
-            self.set_prop(value, object, &member.name);
+            self.set_prop(value, object, member.name);
             if numeric {
                 let key = self.alloc();
-                self.load_str(key, &member.name);
+                self.load_str(key, member.name);
                 self.set_elem(key, object, value);
                 self.free_reg(key);
             }
             self.free_reg(value);
-            previous = Some(&*member.name);
+            previous = Some(member.name);
         }
         self.free_reg(object);
     }
@@ -1840,14 +1838,14 @@ impl<'a> Cx<'a> {
             }
             ExportDecl::DefaultClass(class) => {
                 let value = self.alloc();
-                let name = class.name.as_deref().unwrap_or("default");
+                let name = class.name.unwrap_or("default");
                 self.class_to(
                     ClassRef {
                         span: class.span,
                         name,
                         source_name: class.name,
-                        super_class: class.super_class.as_deref(),
-                        members: &class.members,
+                        super_class: class.super_class,
+                        members: class.members,
                     },
                     value,
                 );
@@ -1862,7 +1860,7 @@ impl<'a> Cx<'a> {
 }
 
 /// The kind of a `using`/`await using` declaration statement.
-fn using_kind(stmt: &Stmt) -> Option<VarKind> {
+const fn using_kind(stmt: &Stmt) -> Option<VarKind> {
     match stmt {
         Stmt::VarDecl { kind, .. } if kind.is_using() => Some(*kind),
         _ => None,
@@ -1920,10 +1918,10 @@ mod tests {
         let f = find(&root, "f");
         let names: Vec<_> = f.slot_names.iter().map(|&id| f.name(id)).collect();
         assert_eq!(names, [".generator", "this", "a", "rest", "arguments", "local"]);
-        for slot in 1..names.len() {
+        for (slot, name) in names.iter().enumerate().skip(1) {
             assert!(f.cells.iter().any(|cell| {
-                cell.source == compiler::CellSource::Slot(slot as u32) && f.name(cell.name) == names[slot]
-            }), "missing cell for {}", names[slot]);
+                cell.source == compiler::CellSource::Slot(slot as u32) && f.name(cell.name) == *name
+            }), "missing cell for {name}");
         }
     }
 

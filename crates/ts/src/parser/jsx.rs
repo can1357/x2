@@ -84,7 +84,7 @@ pub(super) struct JsxState<'a> {
 impl<'a> JsxState<'a> {
     /// The state for a file with `options` (pragmas applied) whose source is
     /// `source_len` bytes long.
-    pub(super) fn new(
+    pub(super) const fn new(
         arena: &'a ParseArena,
         options: JsxOptions,
         failures: HashMap<u32, CompileError>,
@@ -108,7 +108,7 @@ impl<'a> JsxState<'a> {
     }
 
     /// The reference to `import`, recording its use.
-    fn import(&mut self, import: Import, at: Span) -> Expr<'a> {
+    const fn import(&mut self, import: Import, at: Span) -> Expr<'a> {
         self.used[import as usize] = true;
         Expr::Ident(import.local(), self.synthetic_span(at))
     }
@@ -180,13 +180,13 @@ impl<'a> JsxState<'a> {
             let mut items = BumpVec::with_capacity_in(children.len(), self.arena);
             items.extend(children.into_iter().map(array_elem));
             props.push(ObjectProp::KeyValue {
-                key: PropKey::Str("children".into()),
+                key: PropKey::Str("children"),
                 value: Expr::Array(items.into_bump_slice(), span),
                 span,
             });
         } else if let Some(CallArg::Expr(child)) = children.pop() {
             props.push(ObjectProp::KeyValue {
-                key: PropKey::Str("children".into()),
+                key: PropKey::Str("children"),
                 value: child,
                 span,
             });
@@ -292,18 +292,15 @@ fn member_expr<'a>(arena: &'a ParseArena, parts: &[Box<str>], span: Span) -> Exp
 fn shorthand_key<'a>(arena: &'a ParseArena, expr: &Expr<'a>) -> Option<PropKey<'a>> {
     match expr {
         Expr::Ident(name, _) => Some(PropKey::Str(name)),
-        Expr::Undefined(_) => Some(PropKey::Str("undefined".into())),
+        Expr::Undefined(_) => Some(PropKey::Str("undefined")),
         Expr::Member {
             prop: MemberProp::Ident(name),
             ..
         } => Some(PropKey::Str(name)),
         Expr::Member {
-            prop: MemberProp::Computed(index),
+            prop: MemberProp::Computed(Expr::Str(value, span)),
             ..
-        } => match &**index {
-            Expr::Str(value, span) => Some(string_key(arena, *value, *span)),
-            _ => None,
-        },
+        } => Some(string_key(arena, *value, *span)),
         Expr::OptionalChain(inner, _) => shorthand_key(arena, inner),
         _ => None,
     }
@@ -318,7 +315,7 @@ fn string_key<'a>(arena: &'a ParseArena, value: Literal<'a>, span: Span) -> Prop
 }
 
 /// `value` as a call argument or array element.
-fn array_elem<'a>(child: CallArg<'a>) -> ArrayElem<'a> {
+const fn array_elem(child: CallArg<'_>) -> ArrayElem<'_> {
     match child {
         CallArg::Expr(expr) => ArrayElem::Expr(expr),
         CallArg::Spread(expr) => ArrayElem::Spread(expr),
@@ -451,12 +448,12 @@ impl<'a> Parser<'a> {
         let first = self.jsx_name()?;
         let intrinsic = first.contains(['-', ':'])
             || (!self.at(&TokenKind::Dot) && first.starts_with(|c: char| c.is_ascii_lowercase()));
-        let mut name = String::from(&*first);
+        let mut name = String::from(first);
         if intrinsic {
             let tag = Expr::Str(Literal::text(self.arena.alloc_str(&name)), start);
             return Ok((tag, name));
         }
-        let mut tag = if &*first == "this" {
+        let mut tag = if first == "this" {
             Expr::This(start)
         } else {
             // JSX component names are value reads, including for TS import elision.
@@ -470,7 +467,7 @@ impl<'a> Parser<'a> {
                 return Err(CompileError::at("Unexpected \"-\"", member_span));
             }
             name.push('.');
-            name.push_str(&member);
+            name.push_str(member);
             tag = Expr::Member {
                 object: node(self.arena, tag),
                 prop: MemberProp::Ident(member),
@@ -483,10 +480,10 @@ impl<'a> Parser<'a> {
 
     /// A closing tag's name, spelled as [`Self::parse_jsx_tag`] spells it.
     fn parse_jsx_closing_name(&mut self) -> PResult<String> {
-        let mut name = String::from(&*self.jsx_name()?);
+        let mut name = String::from(self.jsx_name()?);
         while self.eat(&TokenKind::Dot) {
             name.push('.');
-            name.push_str(&self.jsx_name()?);
+            name.push_str(self.jsx_name()?);
         }
         Ok(name)
     }
@@ -499,7 +496,7 @@ impl<'a> Parser<'a> {
                 TokenKind::JsxName(name) => {
                     let name = *name;
                     self.advance();
-                    let is_key = &*name == "key";
+                    let is_key = name == "key";
                     if !self.eat(&TokenKind::Eq) {
                         // Bun drops `<li key>` (with a warning): a key needs a value.
                         if !is_key {
@@ -749,7 +746,7 @@ mod tests {
     #[test]
     fn props() {
         assert_eq!(
-            prod(r#"<div {...{a: 1}} />"#),
+            prod(r"<div {...{a: 1}} />"),
             r#".jsx("div", {"a": 1})"#
         );
         assert_eq!(
@@ -765,9 +762,9 @@ mod tests {
   line' c="a\nb" d="é" />"#),
             r#".jsx("p", {"a": "x&y", "b": "multi\n  line", "c": "a\\nb", "d": "é"})"#
         );
-        assert_eq!(prod("<this.X />"), r#".jsx(this.X, {})"#);
-        assert_eq!(prod("<a.b />"), r#".jsx(a.b, {})"#);
-        assert_eq!(prod("<_x />"), r#".jsx(_x, {})"#);
+        assert_eq!(prod("<this.X />"), r".jsx(this.X, {})");
+        assert_eq!(prod("<a.b />"), r".jsx(a.b, {})");
+        assert_eq!(prod("<_x />"), r".jsx(_x, {})");
     }
 
     #[test]

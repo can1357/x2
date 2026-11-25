@@ -11,7 +11,7 @@ impl Printer<'_> {
     }); }
     fn vars(&mut self, kind: VarKind, decls: &[VarDeclarator<'_>]) {
         self.var_kind(kind);
-        for (i,d) in decls.iter().enumerate() { self.comma(i); self.pattern(&d.pat,false); self.init(&d.init); }
+        for (i,d) in decls.iter().enumerate() { self.comma(i); self.pattern(&d.pat,false); self.init(d.init.as_ref()); }
     }
     fn test(&mut self, expr: &Expr<'_>) { self.put("("); self.expr(expr); self.put(") "); }
     fn stmt(&mut self, stmt: &Stmt<'_>) {
@@ -62,7 +62,8 @@ impl Printer<'_> {
             }
             Stmt::Try { block, handler, finalizer, .. } => { self.put("try "); self.block(block);
                 if let Some(h) = handler { self.put(" catch "); if let Some(p) = &h.param { self.put("("); self.pattern(p,false); self.put(") "); }
-                    self.block(h.body); } if let Some(body) = finalizer { self.put(" finally "); self.block(body); } }
+                    self.block(h.body); }
+                if let Some(body) = finalizer { self.put(" finally "); self.block(body); } }
         }
     }
     fn module_source(&mut self, source: &str, decl: Span) {
@@ -83,11 +84,13 @@ impl Printer<'_> {
                 ImportSpecifier::Default(local) => self.ident(local),
                 ImportSpecifier::Named { imported, local } => {
                     if !named { self.put("{ "); named = true; }
-                    if imported == local { self.ident(local); } else { self.module_name(imported); self.put(" as "); self.ident(local); }
+                    if imported != local { self.module_name(imported); self.put(" as "); }
+                    self.ident(local);
                 }
             }
         }
-        if named { self.put(" }"); } if !d.specifiers.is_empty() { self.put(" from "); }
+        if named { self.put(" }"); }
+        if !d.specifiers.is_empty() { self.put(" from "); }
         self.module_source(d.source,d.span);
     }
     fn export(&mut self, d: &ExportDecl<'_>, span: Span) {

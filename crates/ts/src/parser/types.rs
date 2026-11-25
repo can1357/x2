@@ -54,7 +54,7 @@ const fn can_start_type(kind: &TokenKind) -> bool {
 }
 
 /// Whether `kind` can begin a property name in a type member.
-fn is_member_name_start(kind: &TokenKind) -> bool {
+const fn is_member_name_start(kind: &TokenKind) -> bool {
     kind.identifier_name().is_some()
         || matches!(
             kind,

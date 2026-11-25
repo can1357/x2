@@ -103,68 +103,6 @@ impl Drop for ParseScratch {
     }
 }
 
-#[cfg(test)]
-mod scratch_tests {
-    use super::*;
-
-    #[test]
-    fn scratch_is_reentrant_and_discards_large_arenas() {
-        PARSE_SCRATCH.with(|slot| *slot.borrow_mut() = None);
-        let outer = ParseScratch::new(128);
-        outer.alloc_slice_fill_copy(128, 1u8);
-        let inner = ParseScratch::new(256);
-        inner.alloc_slice_fill_copy(256, 2u8);
-        drop(inner);
-        drop(outer);
-        let reused = ParseScratch::new(0);
-        assert!(reused.allocated_bytes() > 0);
-        reused.alloc_slice_fill_copy(3 * 1024 * 1024, 0u8);
-        drop(reused);
-        PARSE_SCRATCH.with(|slot| assert!(slot.borrow().is_none()));
-        // The largest fresh arena is still kept.
-        drop(ParseScratch::new(usize::MAX));
-        PARSE_SCRATCH.with(|slot| assert!(slot.borrow().is_some()));
-    }
-
-    #[test]
-    fn file_goal_controls_top_level_return() {
-        let jsx = JsxOptions::default();
-        let code = compile_module("return 1;", "entry.js", &jsx).unwrap();
-        assert!(code.flags.contains(compiler::CodeFlags::JS_COMMONJS));
-        let error = compile_module("return 1;\nexport {};", "entry.js", &jsx).err().unwrap();
-        assert_eq!(error.message.as_ref(), "`return` is only valid inside a function");
-        assert_eq!((error.line, error.column), (1, 1));
-    }
-
-    #[test]
-    fn commonjs_wrapper_is_controlled_by_observable_uses() {
-        let jsx = JsxOptions::default();
-        for (source, binds_wrapper) in [
-            ("console.log('hello');", false),
-            ("let require = 1; const module = 2; console.log(require + module);", false),
-            ("function f() { var __filename; return () => this; } f();", false),
-            ("function exports() {} exports();", false),
-            ("(() => () => this)();", true),
-            ("function f() { return __dirname; }", true),
-            ("module.exports = 2;", true),
-            ("exports.foo = 3;", true),
-            ("console.log(__filename);", true),
-            ("require('node:fs');", true),
-            ("function f() { return eval('require'); }", true),
-            ("void import('./other.cjs');", true),
-        ] {
-            let code = compile_module(source, "entry.cjs", &jsx).unwrap();
-            assert!(code.flags.contains(compiler::CodeFlags::JS_COMMONJS));
-            let has_prologue = code.consts.iter().any(|constant| {
-                matches!(constant, compiler::Constant::Str(value)
-                    if value.as_py_str().as_bytes() == b"internal:commonjs")
-            });
-            assert_eq!(has_prologue, binds_wrapper, "{source}");
-        }
-        assert!(compile_module("with ({}) {}", "entry.cjs", &jsx).is_err());
-    }
-}
-
 /// A `TypeScript`/`JavaScript` syntax or compile error at a 1-based line and column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompileError(Box<Diagnostic>);
@@ -254,8 +192,10 @@ impl Dialect {
 }
 
 /// Whether a file named `filename` may contain JSX: a `.tsx`, `.jsx` or `.js` extension in
-/// any ASCII case, the files Bun's `tsx`, `jsx` and `js` loaders take. Elsewhere (`.ts`,
-/// `.mts`, `.cts`, `.mjs`, `.cjs`) `<` keeps its `TypeScript`/`JavaScript` meaning.
+/// any ASCII case, the files Bun's `tsx`, `jsx` and `js` loaders take.
+///
+/// Elsewhere (`.ts`, `.mts`, `.cts`, `.mjs`, `.cjs`) `<` keeps its `TypeScript`/`JavaScript`
+/// meaning.
 #[must_use]
 pub fn parses_jsx(filename: &str) -> bool {
     let extension = filename.rsplit_once('.').map_or("", |(_, extension)| extension);
@@ -315,9 +255,11 @@ impl JsxOptions {
         (!parts.is_empty()).then_some(parts)
     }
 
-    /// Bun's `RUNTIME_MAP`: the runtime a `jsx` compiler option or `@jsxRuntime` pragma
-    /// names (`classic`, `react`, `automatic`, `react-jsx`, `react-jsxdev`), with the
-    /// development mode it implies, if any.
+    /// Bun's `RUNTIME_MAP`.
+    ///
+    /// The runtime a `jsx` compiler option or `@jsxRuntime` pragma names (`classic`, `react`,
+    /// `automatic`, `react-jsx`, `react-jsxdev`), with the development mode it implies, if
+    /// any.
     #[must_use]
     pub fn runtime_named(name: &str) -> Option<(JsxRuntime, Option<bool>)> {
         Some(match name {
@@ -511,8 +453,10 @@ pub struct LazyModule {
 }
 
 /// Compiles a source file as a module, deferring bytecode generation of eligible plain-JS
-/// inner functions until first invocation while running full lex + parse + scope analysis
-/// eagerly so all syntax/early errors, strict mode, hoisting, and captures stay identical.
+/// inner functions until first invocation.
+///
+/// Lexing, parsing and scope analysis still run eagerly, so all syntax/early errors, strict
+/// mode, hoisting, and captures stay identical.
 ///
 /// # Errors
 /// A rejected program.
@@ -713,4 +657,66 @@ fn is_commonjs(
         return Ok(true);
     }
     Ok(!module_syntax)
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    #[test]
+    fn scratch_is_reentrant_and_discards_large_arenas() {
+        PARSE_SCRATCH.with(|slot| *slot.borrow_mut() = None);
+        let outer = ParseScratch::new(128);
+        outer.alloc_slice_fill_copy(128, 1u8);
+        let inner = ParseScratch::new(256);
+        inner.alloc_slice_fill_copy(256, 2u8);
+        drop(inner);
+        drop(outer);
+        let reused = ParseScratch::new(0);
+        assert!(reused.allocated_bytes() > 0);
+        reused.alloc_slice_fill_copy(3 * 1024 * 1024, 0u8);
+        drop(reused);
+        PARSE_SCRATCH.with(|slot| assert!(slot.borrow().is_none()));
+        // The largest fresh arena is still kept.
+        drop(ParseScratch::new(usize::MAX));
+        PARSE_SCRATCH.with(|slot| assert!(slot.borrow().is_some()));
+    }
+
+    #[test]
+    fn file_goal_controls_top_level_return() {
+        let jsx = JsxOptions::default();
+        let code = compile_module("return 1;", "entry.js", &jsx).unwrap();
+        assert!(code.flags.contains(compiler::CodeFlags::JS_COMMONJS));
+        let error = compile_module("return 1;\nexport {};", "entry.js", &jsx).err().unwrap();
+        assert_eq!(error.message.as_ref(), "`return` is only valid inside a function");
+        assert_eq!((error.line, error.column), (1, 1));
+    }
+
+    #[test]
+    fn commonjs_wrapper_is_controlled_by_observable_uses() {
+        let jsx = JsxOptions::default();
+        for (source, binds_wrapper) in [
+            ("console.log('hello');", false),
+            ("let require = 1; const module = 2; console.log(require + module);", false),
+            ("function f() { var __filename; return () => this; } f();", false),
+            ("function exports() {} exports();", false),
+            ("(() => () => this)();", true),
+            ("function f() { return __dirname; }", true),
+            ("module.exports = 2;", true),
+            ("exports.foo = 3;", true),
+            ("console.log(__filename);", true),
+            ("require('node:fs');", true),
+            ("function f() { return eval('require'); }", true),
+            ("void import('./other.cjs');", true),
+        ] {
+            let code = compile_module(source, "entry.cjs", &jsx).unwrap();
+            assert!(code.flags.contains(compiler::CodeFlags::JS_COMMONJS));
+            let has_prologue = code.consts.iter().any(|constant| {
+                matches!(constant, compiler::Constant::Str(value)
+                    if value.as_py_str().as_bytes() == b"internal:commonjs")
+            });
+            assert_eq!(has_prologue, binds_wrapper, "{source}");
+        }
+        assert!(compile_module("with ({}) {}", "entry.cjs", &jsx).is_err());
+    }
 }

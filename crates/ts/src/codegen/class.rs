@@ -52,10 +52,10 @@ impl<'a> Cx<'a> {
     pub(crate) fn class_expr_to(&mut self, class: &'a ClassExpr<'a>, dst: Reg, name: &'a str) {
         let class = ClassRef {
             span: class.span,
-            name: class.name.as_deref().unwrap_or(name),
+            name: class.name.unwrap_or(name),
             source_name: class.name,
-            super_class: class.super_class.as_deref(),
-            members: &class.members,
+            super_class: class.super_class,
+            members: class.members,
         };
         self.class_to(class, dst);
     }
@@ -88,7 +88,7 @@ impl<'a> Cx<'a> {
         let site = self.e().global_site("__build_class__");
         self.e().ad(Op::LOAD_BUILD_CLASS, callee, site);
         let body = self.regs().call_arg(&mut window);
-        self.make_function(info.body, class.name, Body::ClassBody(class), body, class.span);
+        self.make_function(info.body, class.name, Body::Class(class), body, class.span);
         let name = self.regs().call_arg(&mut window);
         self.load_str(name, class.name);
         if let Some(base) = base {
@@ -439,7 +439,7 @@ impl<'a> Cx<'a> {
         let Some(this) = self.t.this_of(self.func()) else {
             return;
         };
-        let mut properties = params.iter().filter_map(|param| param.prop_assign.as_deref());
+        let mut properties = params.iter().filter_map(|param| param.prop_assign);
         if let Some(first) = properties.next() {
             let undefined = self.alloc();
             self.load_undefined(undefined);
@@ -618,12 +618,11 @@ impl<'a> Cx<'a> {
     /// Loads the class `super` looks past into `R[class]` and the receiver (`initial`, else
     /// `this`) into `R[object]`.
     fn super_operands(&mut self, class: Reg, object: Reg, span: Span, initial: Option<Reg>) {
-        match self.classes.last().copied() {
-            Some(binding) => self.load_binding_to(binding, class),
-            None => {
-                self.fail("'super' keyword unexpected here", span);
-                self.load_undefined(class);
-            }
+        if let Some(binding) = self.classes.last().copied() {
+            self.load_binding_to(binding, class);
+        } else {
+            self.fail("'super' keyword unexpected here", span);
+            self.load_undefined(class);
         }
         self.super_receiver(object, initial);
     }

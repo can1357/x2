@@ -37,17 +37,14 @@ impl<'a> Cx<'a> {
         self.load_str(block, &descriptor);
         for (index, &binding) in free.iter().enumerate() {
             let slot = block.offset(index as u32 + 1);
-            match self.cell_of(binding) {
-                Some(cell) => {
-                    self.e().ad(Op::CELL_REF, slot, cell);
-                }
-                None => {
-                    let name = &t.bindings[binding].name;
-                    self.fail(
-                        format!("internal error: no cell for `{name}` at a direct eval"),
-                        *span,
-                    );
-                }
+            if let Some(cell) = self.cell_of(binding) {
+                self.e().ad(Op::CELL_REF, slot, cell);
+            } else {
+                let name = &t.bindings[binding].name;
+                self.fail(
+                    format!("internal error: no cell for `{name}` at a direct eval"),
+                    *span,
+                );
             }
         }
         self.e().abc(Op::BUILD_TUPLE, env, block, Count(count));
@@ -67,7 +64,7 @@ impl<'a> Cx<'a> {
 /// `table`, parsed from `source`) to its code unit, named `<eval>`. `home` is the home
 /// object `super` uses. `strict` is the eval code's own strictness, read from the directive
 /// prologue before the completion rewrite wrapped it in a store.
-pub(crate) fn compile_eval_unit(
+pub fn compile_eval_unit(
     body: &[Stmt],
     table: &ScopeTable,
     func: FuncId,

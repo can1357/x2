@@ -609,7 +609,7 @@ impl<'a> TokenKind<'a> {
     }
 
     /// The name of an [`TokenKind::Ident`] token (contextual keywords included).
-    pub fn as_ident(&self) -> Option<&'a str> {
+    pub const fn as_ident(&self) -> Option<&'a str> {
         match self {
             Self::Ident(name) => Some(name),
             _ => None,
@@ -625,7 +625,7 @@ impl<'a> TokenKind<'a> {
     /// The text of the token as an `IdentifierName`: identifiers and reserved words
     /// alike. Property names (`obj.default`, `{ class: 1 }`), import/export
     /// specifier names and class member names accept either.
-    pub fn identifier_name(&self) -> Option<&'a str> {
+    pub const fn identifier_name(&self) -> Option<&'a str> {
         match self {
             Self::Ident(name) => Some(name),
             _ => self.keyword_str(),

@@ -34,6 +34,7 @@ fn node<T: Copy>(arena: &ParseArena, value: T) -> &T {
 
 /// Parses a whole source file into a [`Program`]: every `TypeScript` type construct is
 /// erased in [`Dialect::TypeScript`] and rejected in [`Dialect::JavaScript`].
+///
 /// Both ECMAScript parse goals reject a `return` outside a function.
 pub fn parse<'a>(source: &'a str, arena: &'a ParseArena, mode: Mode, dialect: Dialect) -> Result<Program<'a>, CompileError> {
     parse_with_jsx(source, arena, mode, dialect, None)
@@ -369,7 +370,7 @@ impl<'a> Parser<'a> {
     }
 
     /// The current token's kind.
-    fn peek(&self) -> &TokenKind<'a> {
+    const fn peek(&self) -> &TokenKind<'a> {
         &self.current().kind
     }
 
@@ -379,7 +380,7 @@ impl<'a> Parser<'a> {
     }
 
     /// The current token's span.
-    fn span(&self) -> Span {
+    const fn span(&self) -> Span {
         self.current().span
     }
 
@@ -391,7 +392,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether a line break precedes the current token.
-    fn newline_before(&self) -> bool {
+    const fn newline_before(&self) -> bool {
         self.current().has_newline_before
     }
 
@@ -412,7 +413,7 @@ impl<'a> Parser<'a> {
         self.set_pos((self.pos + count).min(self.tokens.len() - 1));
     }
 
-    fn set_pos(&mut self, pos: usize) {
+    const fn set_pos(&mut self, pos: usize) {
         self.current = &self.tokens[pos];
         self.pos = pos;
     }
@@ -741,7 +742,7 @@ mod tests {
         let Expr::Call { callee, args, .. } = expr(&arena, "f<number>(1);") else {
             panic!("expected a call");
         };
-        assert_eq!(name(&callee), "f");
+        assert_eq!(name(callee), "f");
         assert_eq!(args.len(), 1);
 
         let Expr::Binary {
@@ -889,7 +890,7 @@ mod tests {
         else {
             panic!("expected `**`");
         };
-        assert_eq!(name(&left), "b");
+        assert_eq!(name(left), "b");
         assert!(matches!(*right, Expr::Binary { op: BinaryOp::Pow, .. }));
         assert!(matches!(
             expr(&arena, "1 + b satisfies number ** 2 - 1;"),
@@ -913,7 +914,7 @@ mod tests {
         else {
             panic!("expected `?:`");
         };
-        assert_eq!(name(&consequent), "y");
+        assert_eq!(name(consequent), "y");
         assert!(matches!(*alternate, Expr::Arrow { .. }));
         let Expr::Conditional { consequent, .. } = expr(&arena, "t ? (n: number): number => n * 2 : null;") else {
             panic!("expected `?:`");
@@ -932,7 +933,7 @@ mod tests {
         let Expr::Conditional { consequent, .. } = expr(&arena, "t ? (a) : (b);") else {
             panic!("expected `?:`");
         };
-        assert_eq!(name(&consequent), "a");
+        assert_eq!(name(consequent), "a");
     }
 
     #[test]
@@ -1060,7 +1061,7 @@ mod tests {
     #[test]
     fn type_declarations_are_erased() {
         let arena = ParseArena::new();
-        let source = r#"
+        let source = r"
             interface I<T> extends J { a?: T; readonly b: number; [k: string]: unknown; m?(): void; new (x: number): I<T>; <U>(u: U): U }
             type A<in out T, const U = T> = T | U;
             type M<T> = { +readonly [K in keyof T as `get${Capitalize<string & K>}`]+?: () => T[K] };
@@ -1086,7 +1087,7 @@ mod tests {
             import { type Y } from './y';
             import type Z from './z';
             export as namespace UMD;
-        "#;
+        ";
         assert!(body(&arena, source).is_empty());
         fails("declare function f() {}");
     }
@@ -1206,8 +1207,8 @@ mod tests {
                 _ => None,
             })
             .expect("constructor");
-        assert_eq!(constructor[0].prop_assign.as_deref(), Some("side"));
-        assert_eq!(constructor[1].prop_assign.as_deref(), Some("y"));
+        assert_eq!(constructor[0].prop_assign, Some("side"));
+        assert_eq!(constructor[1].prop_assign, Some("y"));
         assert!(square
             .members
             .iter()
@@ -1393,7 +1394,7 @@ mod tests {
         let Stmt::FuncDecl(func) = &stmts[14] else {
             panic!("expected a function");
         };
-        assert!(matches!(&func.body[..], [Stmt::Expr(Expr::Await(..), _), Stmt::Expr(Expr::Ident(..), _)]));
+        assert!(matches!(func.body, [Stmt::Expr(Expr::Await(..), _), Stmt::Expr(Expr::Ident(..), _)]));
         assert!(parse("function f() { using x = r(); } { using y = r(); } for (using z of zs) {}", &arena, Mode::Script, Dialect::TypeScript).is_ok());
         assert!(parse("let using = 1; using + 1;", &arena, Mode::Script, Dialect::TypeScript).is_ok());
         assert!(parse("using x = null;", &arena, Mode::Script, Dialect::TypeScript).is_err());
@@ -1571,7 +1572,7 @@ mod tests {
         // Never type arguments in JavaScript: `(f < g) > (h)`.
         let js = javascript(&arena, "f < g > (h);", Mode::Module).expect("comparisons");
         assert!(matches!(
-            &js[..],
+            js,
             [Stmt::Expr(Expr::Binary { op: BinaryOp::Gt, left, .. }, _)]
                 if matches!(&**left, Expr::Binary { op: BinaryOp::Lt, .. })
         ));

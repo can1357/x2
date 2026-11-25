@@ -90,7 +90,9 @@ impl Printer<'_> {
                 match prop {
                     MemberProp::Computed(e) => { self.put("["); self.expr(e); self.put("]"); }
                     MemberProp::Private(n) | MemberProp::Ident(n) => {
-                        if !*optional { self.put("."); } if matches!(prop, MemberProp::Private(_)) { self.put("#"); } self.put(n);
+                        if !*optional { self.put("."); }
+                        if matches!(prop, MemberProp::Private(_)) { self.put("#"); }
+                        self.put(n);
                     }
                 }
             }
@@ -119,7 +121,7 @@ impl Printer<'_> {
     }
 }
 
-fn binary(op: BinaryOp) -> &'static str {
+const fn binary(op: BinaryOp) -> &'static str {
     match op { BinaryOp::Add => "+", BinaryOp::Sub => "-", BinaryOp::Mul => "*", BinaryOp::Div => "/",
         BinaryOp::Mod => "%", BinaryOp::Pow => "**", BinaryOp::BitAnd => "&", BinaryOp::BitOr => "|",
         BinaryOp::BitXor => "^", BinaryOp::Shl => "<<", BinaryOp::Shr => ">>", BinaryOp::UShr => ">>>",
@@ -127,6 +129,6 @@ fn binary(op: BinaryOp) -> &'static str {
         BinaryOp::Lt => "<", BinaryOp::Le => "<=", BinaryOp::Gt => ">", BinaryOp::Ge => ">=",
         BinaryOp::In => "in", BinaryOp::Instanceof => "instanceof" }
 }
-fn logical(op: LogicalOp) -> &'static str {
+const fn logical(op: LogicalOp) -> &'static str {
     match op { LogicalOp::And => "&&", LogicalOp::Or => "||", LogicalOp::Nullish => "??" }
 }

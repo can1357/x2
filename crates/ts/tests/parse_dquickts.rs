@@ -540,7 +540,7 @@ fn regex_literals_versus_division() {
     )
     .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(program.body.len(), 3, "the `declare` statement is erased");
-    let Expr::Regex { pattern, flags, .. } = first_init(&program.body, 0) else {
+    let Expr::Regex { pattern, flags, .. } = first_init(program.body, 0) else {
         panic!("expected a regex literal");
     };
     assert_eq!(*pattern, "ab+c\\/d[/]");
@@ -549,13 +549,13 @@ fn regex_literals_versus_division() {
         op: BinaryOp::Div,
         left,
         ..
-    } = first_init(&program.body, 1)
+    } = first_init(program.body, 1)
     else {
         panic!("expected a division");
     };
     assert!(matches!(**left, Expr::Binary { op: BinaryOp::Div, .. }));
     assert!(matches!(
-        first_init(&program.body, 2),
+        first_init(program.body, 2),
         Expr::Binary { op: BinaryOp::Div, .. }
     ));
 }
@@ -564,7 +564,7 @@ fn regex_literals_versus_division() {
 fn initialized_private_primitive_reads_avoid_module_cells_and_globals() {
     let unit = compile_verified(
         "consts.ts",
-        r#"
+        r"
 let caught = false;
 try { tooLate(); } catch { caught = true; }
 const delayed = 17;
@@ -572,7 +572,7 @@ function tooLate() { return delayed; }
 const ready = 19;
 export const afterInit = (n: number) => n + ready;
 export const early = tooLate;
-"#,
+",
     );
     let all = units(&unit);
     let after = all.iter().find(|code| &*code.name == "afterInit").unwrap();

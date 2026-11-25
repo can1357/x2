@@ -41,7 +41,7 @@ pub enum Item<'a> {
 
 /// The property part of a member access.
 #[derive(Clone, Debug)]
-pub(crate) enum Key<'a> {
+pub enum Key<'a> {
     /// A static name (`#x` for a private name).
     Name(Cow<'a, str>),
     /// A computed key in a register.
@@ -58,7 +58,7 @@ struct StaticObject<'a> {
     values: Vec<(&'a ObjectProp<'a>, usize)>,
 }
 
-impl<'a> StaticObject<'a> {
+impl StaticObject<'_> {
     fn slot(&mut self, key: (ConstIdx, u32)) -> usize {
         *self.slots.entry(key.0).or_insert_with(|| {
             let slot = self.keys.len();
@@ -249,26 +249,6 @@ fn bigint_constant(text: &str) -> Constant {
     Constant::BigInt(Int::Big { negative: false, magnitude: limbs.into_boxed_slice() })
 }
 
-#[cfg(test)]
-mod bigint_tests {
-    use super::{Constant, Int, bigint_constant};
-
-    #[test]
-    fn radices_agree_across_limb_and_signed_boundaries() {
-        let wide = Constant::BigInt(Int::Big { negative: false, magnitude: Box::new([1, 0, 1]) });
-        for text in ["18446744073709551617", "0X10000000000000001", "0o2000000000000000000001"] {
-            assert_eq!(bigint_constant(text), wide, "{text}");
-        }
-        assert_eq!(bigint_constant(&format!("0b1{}1", "0".repeat(63))), wide);
-        assert_eq!(bigint_constant("0x7FFFFFFFFFFFFFFF"), Constant::BigInt(Int::Small(i64::MAX)));
-        assert_eq!(bigint_constant("0X0000"), Constant::BigInt(Int::Small(0)));
-        assert_eq!(bigint_constant("9223372036854775808"), Constant::BigInt(Int::Big {
-            negative: false,
-            magnitude: Box::new([0, 1 << 31]),
-        }));
-    }
-}
-
 impl<'a> Cx<'a> {
     // ── entry points ───────────────────────────────────────────────────────────
 
@@ -334,7 +314,7 @@ impl<'a> Cx<'a> {
                 op, prefix, arg, ..
             } => self.update(*op, *prefix, arg, None),
             Expr::Sequence(exprs, _) => {
-                for expr in exprs.iter() {
+                for expr in *exprs {
                     self.expr_discard(expr);
                 }
             }
@@ -477,12 +457,12 @@ impl<'a> Cx<'a> {
                 self.e().set_location(location);
             }
             Expr::FuncExpr(func) => {
-                let name = func.name.as_deref().unwrap_or("");
+                let name = func.name.unwrap_or("");
                 self.func_expr_to(func, dst, name);
             }
             Expr::Arrow { .. } => self.arrow_to(expr, dst, ""),
             Expr::ClassExpr(class) => {
-                let name = class.name.as_deref().unwrap_or("");
+                let name = class.name.unwrap_or("");
                 self.class_expr_to(class, dst, name);
             }
             Expr::Sequence(exprs, _) => {
@@ -711,7 +691,7 @@ impl<'a> Cx<'a> {
             && !matches!(self.storage(binding), Storage::Slot(slot) if self.unit().emit.is_bound(slot))
     }
 
-    /// PutValue checks a private lexical binding is initialized after evaluating the RHS.
+    /// `PutValue` checks a private lexical binding is initialized after evaluating the RHS.
     fn check_tdz_write(&mut self, binding: BindingId) {
         if self.needs_tdz_write_check(binding) {
             let previous = self.load_binding(binding);
@@ -963,13 +943,12 @@ impl<'a> Cx<'a> {
     /// The property operations coerce the raw key independently on each read and write.
     fn member_target(&mut self, object: &'a Expr<'a>, prop: &'a MemberProp<'a>, span: Span) -> (Val, Key<'a>) {
         let object = if matches!(object, Expr::Super(_)) {
-            match self.t.this_of(self.func()) {
-                Some(binding) => self.load_binding(binding),
-                None => {
-                    let dst = self.alloc();
-                    self.load_undefined(dst);
-                    Val::temp(dst)
-                }
+            if let Some(binding) = self.t.this_of(self.func()) {
+                self.load_binding(binding)
+            } else {
+                let dst = self.alloc();
+                self.load_undefined(dst);
+                Val::temp(dst)
             }
         } else if let MemberProp::Computed(key) = prop {
             self.expr_before(object, key)
@@ -1136,12 +1115,11 @@ impl<'a> Cx<'a> {
             }
             AssignTarget::Pattern(pat) if dst.is_none() && self.bind_literal(pat, right, false) => {}
             AssignTarget::Pattern(pat) => {
-                let value = match dst {
-                    Some(dst) => Val::slot(dst),
-                    None => {
-                        let reg = self.alloc();
-                        Val::temp(reg)
-                    }
+                let value = if let Some(dst) = dst {
+                    Val::slot(dst)
+                } else {
+                    let reg = self.alloc();
+                    Val::temp(reg)
                 };
                 self.expr_to(right, value.reg);
                 self.bind_pattern(pat, value.reg, false);
@@ -1331,7 +1309,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// A direct binding skips IteratorClose. Besides checking for `return` at acquisition,
+    /// A direct binding skips `IteratorClose`. Besides checking for `return` at acquisition,
     /// prove that no store/default/nested pattern can install it before the close.
     fn direct_pattern(&mut self, elems: &[Option<ArrayPatElem<'a>>], decl: bool) -> bool {
         elems.iter().flatten().all(|elem| {
@@ -1585,25 +1563,22 @@ impl<'a> Cx<'a> {
         if let Some(rest) = rest {
             let args = self.regs().reserve(2);
             self.e().ad(Op::MOVE, args, value);
-            match excluded {
-                Some(list) => {
-                    let tuple = self.alloc();
-                    self.e().ad(
-                        Op::LOAD_COMMON_CONST,
-                        tuple,
-                        Flags(CommonConst::Tuple as u32),
-                    );
-                    self.call_with(Callee::Reg(tuple), &[list], args.offset(1));
-                    self.free_reg(tuple);
-                }
-                None => {
-                    let keys: Box<[compiler::ConstIdx]> = props
-                        .iter()
-                        .filter_map(|prop| static_key(&prop.key))
-                        .map(|name| self.str_const(&name))
-                        .collect();
-                    self.load_const(args.offset(1), Constant::Tuple(keys));
-                }
+            if let Some(list) = excluded {
+                let tuple = self.alloc();
+                self.e().ad(
+                    Op::LOAD_COMMON_CONST,
+                    tuple,
+                    Flags(CommonConst::Tuple as u32),
+                );
+                self.call_with(Callee::Reg(tuple), &[list], args.offset(1));
+                self.free_reg(tuple);
+            } else {
+                let keys: Box<[compiler::ConstIdx]> = props
+                    .iter()
+                    .filter_map(|prop| static_key(&prop.key))
+                    .map(|name| self.str_const(&name))
+                    .collect();
+                self.load_const(args.offset(1), Constant::Tuple(keys));
             }
             let result = self.alloc();
             self.call_with(
@@ -1674,7 +1649,7 @@ impl<'a> Cx<'a> {
     }
 
     fn spread_list(&mut self, target: Reg, expr: &'a Expr<'a>) {
-        fn short<'a>(expr: &'a Expr<'a>) -> Option<&'a [ArrayElem<'a>]> {
+        const fn short<'a>(expr: &'a Expr<'a>) -> Option<&'a [ArrayElem<'a>]> {
             match expr {
                 Expr::Array(items, _) if matches!(*items, [] | [ArrayElem::Expr(_)]) => Some(items),
                 _ => None,
@@ -1854,7 +1829,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Plain named data properties copy in evaluation order: no getters, prototype
-    /// setter, computed keys, or integer indices that OwnPropertyKeys could reorder.
+    /// setter, computed keys, or integer indices that `OwnPropertyKeys` could reorder.
     fn simple_spread(expr: &'a Expr<'a>) -> Option<&'a [ObjectProp<'a>]> {
         let Expr::Object(props, _) = expr else { return None };
         props.iter().all(|prop| matches!(prop,
@@ -1930,12 +1905,11 @@ impl<'a> Cx<'a> {
         // key, one after a spread or a `__proto__` setter, a method or an accessor) is
         // defined the same way.
         let args = self.regs().reserve(2);
-        let key = match computed {
-            Some(key) => key,
-            None => {
-                self.load_str(args, name.as_deref().unwrap_or_default());
-                args
-            }
+        let key = if let Some(key) = computed {
+            key
+        } else {
+            self.load_str(args, name.as_deref().unwrap_or_default());
+            args
         };
         self.load_int(args.offset(1), kind);
         self.call_with(
@@ -2019,14 +1993,13 @@ impl<'a> Cx<'a> {
             .map(|chunk| {
                 let cooked = chunk
                     .cooked
-                    .clone()
                     .map_or(Constant::Undefined, |text| Constant::Str(text.to_py_string()));
                 self.e().constant(cooked)
             })
             .collect();
         let raw: Box<[_]> = quasis
             .iter()
-            .map(|chunk| self.str_const(&chunk.raw))
+            .map(|chunk| self.str_const(chunk.raw))
             .collect();
         let tuples = self.regs().reserve(2);
         self.load_const(tuples, Constant::Tuple(cooked));
@@ -2221,7 +2194,7 @@ impl<'a> Cx<'a> {
     }
 
     /// The first two slots contain the resolved function and receiver. With a
-    /// spread, pass its expanded list as a third argument, not a CALL_EX pack.
+    /// spread, pass its expanded list as a third argument, not a `CALL_EX` pack.
     /// Neither form reads the function's public `call` or `apply`.
     pub(crate) fn finish_this_call(&mut self, mut window: CallWindow, items: &[Item<'a>], dst: Reg) {
         let intrinsic = if items.iter().any(|item| matches!(item, Item::Spread(_))) {
@@ -2377,17 +2350,14 @@ impl<'a> Cx<'a> {
         let mut cells = 0;
         for &binding in &t.funcs[func].free {
             let slot = self.alloc();
-            match self.cell_of(binding) {
-                Some(cell) => {
-                    self.e().ad(Op::CELL_REF, slot, cell);
-                }
-                None => {
-                    let name = &t.bindings[binding].name;
-                    self.fail(
-                        format!("internal error: no cell for `{name}`"),
-                        Span::default(),
-                    );
-                }
+            if let Some(cell) = self.cell_of(binding) {
+                self.e().ad(Op::CELL_REF, slot, cell);
+            } else {
+                let name = &t.bindings[binding].name;
+                self.fail(
+                    format!("internal error: no cell for `{name}`"),
+                    Span::default(),
+                );
             }
             cells += 1;
         }
@@ -2417,8 +2387,8 @@ impl<'a> Cx<'a> {
             name,
             Body::Function {
                 head: FunctionHead::Function(func.name),
-                params: &func.params,
-                body: &func.body,
+                params: func.params,
+                body: func.body,
             },
             dst,
             func.span,
@@ -2601,13 +2571,12 @@ impl<'a> Cx<'a> {
             self.yield_star(arg, dst);
             return;
         }
-        let value = match arg {
-            Some(arg) => self.expr(arg),
-            None => {
-                let reg = self.alloc();
-                self.load_undefined(reg);
-                Val::temp(reg)
-            }
+        let value = if let Some(arg) = arg {
+            self.expr(arg)
+        } else {
+            let reg = self.alloc();
+            self.load_undefined(reg);
+            Val::temp(reg)
         };
         self.free(value);
         // An async generator's `yield v` is `yield await v`.
@@ -2633,6 +2602,26 @@ pub const fn prop_name<'a>(key: &PropKey<'a>) -> Option<&'a str> {
     match key {
         PropKey::Ident(name) | PropKey::Str(name) => Some(name),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod bigint_tests {
+    use super::{Constant, Int, bigint_constant};
+
+    #[test]
+    fn radices_agree_across_limb_and_signed_boundaries() {
+        let wide = Constant::BigInt(Int::Big { negative: false, magnitude: Box::new([1, 0, 1]) });
+        for text in ["18446744073709551617", "0X10000000000000001", "0o2000000000000000000001"] {
+            assert_eq!(bigint_constant(text), wide, "{text}");
+        }
+        assert_eq!(bigint_constant(&format!("0b1{}1", "0".repeat(63))), wide);
+        assert_eq!(bigint_constant("0x7FFFFFFFFFFFFFFF"), Constant::BigInt(Int::Small(i64::MAX)));
+        assert_eq!(bigint_constant("0X0000"), Constant::BigInt(Int::Small(0)));
+        assert_eq!(bigint_constant("9223372036854775808"), Constant::BigInt(Int::Big {
+            negative: false,
+            magnitude: Box::new([0, 1 << 31]),
+        }));
     }
 }
 

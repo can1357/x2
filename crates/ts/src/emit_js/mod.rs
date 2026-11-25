@@ -159,7 +159,7 @@ impl Printer<'_> {
                     match el {
                         None => (),
                         Some(ArrayPatElem::Rest(p)) => { self.put("..."); self.pattern(p, target); }
-                        Some(ArrayPatElem::Elem { pat, default }) => { self.pattern(pat, target); self.init(default); }
+                        Some(ArrayPatElem::Elem { pat, default }) => { self.pattern(pat, target); self.init(default.as_ref()); }
                     }
                 }
                 if matches!(elems.last(), Some(None)) { self.put(","); }
@@ -168,18 +168,18 @@ impl Printer<'_> {
             Pattern::Object { props, rest, .. } => {
                 self.put("{");
                 for (i, p) in props.iter().enumerate() {
-                    self.comma(i); self.key(&p.key); self.put(": "); self.pattern(&p.value, target); self.init(&p.default);
+                    self.comma(i); self.key(&p.key); self.put(": "); self.pattern(&p.value, target); self.init(p.default.as_ref());
                 }
                 if let Some(rest) = rest { self.comma(props.len()); self.put("..."); self.pattern(rest, target); }
                 self.put("}");
             }
         }
     }
-    fn init(&mut self, expr: &Option<Expr<'_>>) { if let Some(e) = expr { self.put(" = "); self.expr(e); } }
+    fn init(&mut self, expr: Option<&Expr<'_>>) { if let Some(e) = expr { self.put(" = "); self.expr(e); } }
     fn params(&mut self, params: &[Param<'_>]) {
         self.put("(");
         for (i,p) in params.iter().enumerate() {
-            self.comma(i); if p.is_rest { self.put("..."); } self.pattern(&p.pat, false); self.init(&p.default);
+            self.comma(i); if p.is_rest { self.put("..."); } self.pattern(&p.pat, false); self.init(p.default.as_ref());
         }
         self.put(")");
     }
@@ -222,7 +222,7 @@ impl Printer<'_> {
                     if *is_static { self.put("static "); } self.method(key,*kind,*is_async,*is_generator,params,body);
                 }
                 ClassMember::Field { key, is_static, value, .. } => {
-                    if *is_static { self.put("static "); } self.key(key); self.init(value); self.put(";");
+                    if *is_static { self.put("static "); } self.key(key); self.init(value.as_ref()); self.put(";");
                 }
                 ClassMember::StaticBlock(body, _) => { self.put("static "); self.block(body); }
             }

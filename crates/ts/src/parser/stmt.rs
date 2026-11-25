@@ -62,7 +62,7 @@ fn is_declarable(kind: &TokenKind) -> bool {
 }
 
 /// Whether `kind` can start a class member name (after a modifier).
-fn is_class_member_start(kind: &TokenKind) -> bool {
+const fn is_class_member_start(kind: &TokenKind) -> bool {
     kind.identifier_name().is_some()
         || matches!(
             kind,
@@ -387,7 +387,7 @@ impl<'a> Parser<'a> {
             let decls = self.with_in(false, |p| p.parse_declarators(kind, true))?;
             let decl_span = self.finish(decl_start);
             if kind.is_using() {
-                Self::check_using_declarators(&decls)?;
+                Self::check_using_declarators(decls)?;
                 if self.at(&TokenKind::In) {
                     return Err(self.error_here("a `using` declaration cannot be the variable of a for-in loop"));
                 }
@@ -734,7 +734,7 @@ impl<'a> Parser<'a> {
         }
         self.advance();
         let decls = self.parse_declarators(kind, false)?;
-        Self::check_using_declarators(&decls)?;
+        Self::check_using_declarators(decls)?;
         self.expect_semi()?;
         Ok(Stmt::VarDecl {
             kind,
@@ -1246,7 +1246,7 @@ impl<'a> Parser<'a> {
         };
         let names = match self.parse_declare()? {
             Some(Stmt::VarDecl { decls, .. }) => decls
-                .into_iter()
+                .iter()
                 .map(|decl| match decl.pat {
                     Pattern::Ident(name, span) => Ok((name, span)),
                     _ => Err(CompileError::at(
@@ -1317,7 +1317,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(&TokenKind::Colon)?;
             let (value, _) = self.string_name()?;
-            if &*key == "type" {
+            if key == "type" {
                 with_type = Some(value);
             }
             seen.push(key);
@@ -1358,12 +1358,13 @@ impl<'a> Parser<'a> {
         let mut specifiers = BumpVec::new_in(self.arena);
         let mut elided = false;
         if !matches!(self.peek(), TokenKind::Str(_)) {
-            let mut needs_clause = true;
-            if self.is_binding_ident(self.peek()) {
+            let needs_clause = if self.is_binding_ident(self.peek()) {
                 let (local, _) = self.binding_ident()?;
                 specifiers.push(ImportSpecifier::Default(local));
-                needs_clause = self.eat(&TokenKind::Comma);
-            }
+                self.eat(&TokenKind::Comma)
+            } else {
+                true
+            };
             if needs_clause {
                 if self.eat(&TokenKind::Star) {
                     self.expect_ident("as")?;
@@ -1405,7 +1406,7 @@ impl<'a> Parser<'a> {
             let (imported, imported_span, is_string) = self.module_export_name()?;
             let local = if self.eat_ident("as") {
                 self.binding_ident()?.0
-            } else if is_string || TokenKind::keyword_from_str(&imported).is_some() {
+            } else if is_string || TokenKind::keyword_from_str(imported).is_some() {
                 return Err(CompileError::at(
                     format!("`{imported}` must be renamed with `as`"),
                     imported_span,

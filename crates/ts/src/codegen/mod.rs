@@ -111,7 +111,7 @@ fn compile_with(
     let unit = cx.compile_unit(
         scope::MODULE,
         "<module>",
-        Body::Module(&program.body),
+        Body::Module(program.body),
         Span::new(0, 0, 1, 1),
     );
     match cx.error {
@@ -155,7 +155,7 @@ pub(crate) fn compile_analyzed_lazy(
     let unit = cx.compile_unit(
         scope::MODULE,
         "<module>",
-        Body::Module(&program.body),
+        Body::Module(program.body),
         Span::new(0, 0, 1, 1),
     );
     match cx.error {
@@ -292,7 +292,7 @@ pub(crate) enum Body<'a> {
         explicit: Option<(&'a [Param<'a>], &'a [Stmt<'a>])>,
     },
     /// A class body run by `__build_class__`.
-    ClassBody(ClassRef<'a>),
+    Class(ClassRef<'a>),
     /// A class's static field initializers and static blocks.
     StaticInit(ClassRef<'a>),
     /// A namespace body.
@@ -476,7 +476,7 @@ fn js_length(body: Body<'_>) -> u32 {
         } => params,
         Body::Ctor { explicit: None, .. }
         | Body::Module(_)
-        | Body::ClassBody(_)
+        | Body::Class(_)
         | Body::StaticInit(_)
         | Body::Namespace(_) => return 0,
     };
@@ -519,7 +519,7 @@ fn body_has_use_strict(source: &str, body: Body<'_>) -> bool {
         } => has_use_strict(source, stmts),
         Body::Ctor { explicit: None, .. }
         | Body::Arrow { .. }
-        | Body::ClassBody(_)
+        | Body::Class(_)
         | Body::StaticInit(_)
         | Body::Namespace(_) => false,
     }
@@ -540,8 +540,8 @@ pub(crate) fn number_key(value: f64) -> String {
     let scientific = format!("{:e}", value.abs());
     let (mantissa, exponent) = scientific
         .split_once('e')
-        .expect("`{:e}` always has an exponent");
-    let exponent: i32 = exponent.parse().expect("`{:e}` exponents are integers");
+        .expect("scientific notation always has an exponent");
+    let exponent: i32 = exponent.parse().expect("scientific exponents are integers");
     let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
     let k = digits.len() as i32;
     let n = exponent + 1;
@@ -567,11 +567,11 @@ pub(crate) fn number_key(value: f64) -> String {
 impl<'a> Cx<'a> {
     // ── access ─────────────────────────────────────────────────────────────────
 
-    pub(crate) fn u(&mut self) -> &mut Unit<'a> {
+    pub(crate) const fn u(&mut self) -> &mut Unit<'a> {
         self.active.as_mut().expect("a unit is being built")
     }
 
-    pub(crate) fn unit(&self) -> &Unit<'a> {
+    pub(crate) const fn unit(&self) -> &Unit<'a> {
         self.active.as_ref().expect("a unit is being built")
     }
 
@@ -579,11 +579,11 @@ impl<'a> Cx<'a> {
         &mut self.u().emit
     }
 
-    pub(crate) fn regs(&mut self) -> &mut Registers {
+    pub(crate) const fn regs(&mut self) -> &mut Registers {
         &mut self.u().regs
     }
 
-    pub(crate) fn func(&self) -> FuncId {
+    pub(crate) const fn func(&self) -> FuncId {
         self.unit().func
     }
 
@@ -1386,7 +1386,7 @@ impl<'a> Cx<'a> {
         let span = match body {
             Body::Function { .. } | Body::Arrow { .. } => span,
             Body::Ctor { class, .. } => class.span,
-            Body::Module(_) | Body::ClassBody(_) | Body::StaticInit(_) | Body::Namespace(_) => {
+            Body::Module(_) | Body::Class(_) | Body::StaticInit(_) | Body::Namespace(_) => {
                 return None;
             }
         };
@@ -1465,7 +1465,7 @@ impl<'a> Cx<'a> {
                 self.free(value);
             }
             Body::Ctor { class, explicit } => self.ctor_body(func, class, explicit),
-            Body::ClassBody(class) => self.class_body(class),
+            Body::Class(class) => self.class_body(class),
             Body::StaticInit(class) => self.static_init_body(class),
         }
     }
@@ -1554,15 +1554,17 @@ impl<'a> Cx<'a> {
         self.load_str(args, specifier);
         self.load_const(args.offset(1), Constant::Filename);
         let regs = [args, args.offset(1), args.offset(2), args.offset(3)];
-        let mut count = 2;
-        if awaits || with_type.is_some() {
+        let count = if awaits || with_type.is_some() {
             self.e().ad(Op::LOAD_BOOL, args.offset(2), Flags(u32::from(awaits)));
-            count = 3;
-        }
-        if let Some(with_type) = with_type {
-            self.load_str(args.offset(3), with_type);
-            count = 4;
-        }
+            if let Some(with_type) = with_type {
+                self.load_str(args.offset(3), with_type);
+                4
+            } else {
+                3
+            }
+        } else {
+            2
+        };
         self.call_with(Callee::Intrinsic(Intrinsic::JsImport), &regs[..count], target);
         self.regs().release_to(args);
         if awaits {

@@ -285,7 +285,7 @@ fn is_id_start(c: char) -> bool {
 ///
 /// Non-ASCII characters other than white space are accepted, which covers the
 /// combining marks and connector punctuation `ID_Continue` adds to letters.
-fn is_id_part(c: char) -> bool {
+const fn is_id_part(c: char) -> bool {
     c == '$'
         || c == '_'
         || c.is_ascii_alphanumeric()
@@ -363,7 +363,7 @@ fn power_of_two_radix_value(digits: &[u8], radix: u32) -> f64 {
             continue;
         }
         let digit = char::from(byte).to_digit(radix).unwrap_or(0);
-        let width = if bits == 0 { u32::BITS - digit.leading_zeros() } else { bits_per_digit };
+        let width = if bits == 0 { digit.bit_width() } else { bits_per_digit };
         let take = width.min(64 - bits);
         let remaining = width - take;
         mantissa = (mantissa << take) | u64::from(digit >> remaining);
@@ -442,8 +442,8 @@ fn skip_trivia_at(src: &str, mut at: usize) -> usize {
             at += c.len_utf8();
         } else if rest.starts_with("//") {
             at += rest.find(is_line_terminator).unwrap_or(rest.len());
-        } else if rest.starts_with("/*") {
-            match rest[2..].find("*/") {
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            match body.find("*/") {
                 Some(end) => at += end + 4,
                 None => return src.len(),
             }
@@ -726,7 +726,8 @@ impl<'a> Lexer<'a> {
     #[inline(always)]
     fn scan_next(&mut self, byte: u8, start: Mark) -> Result<(), CompileError> {
         if byte == b'<' && self.jsx && self.regex_allowed() && !self.rest().starts_with("<!--") {
-            return self.scan_jsx_or_less_than(start);
+            self.scan_jsx_or_less_than(start);
+            return Ok(());
         }
         let kind = self.scan_token(byte, start)?;
         self.push(kind, start);
@@ -1121,7 +1122,7 @@ impl<'a> Lexer<'a> {
                 if b1 == b'!' && self.rest().starts_with("<!--") {
                     return Err(self.error("HTML-like comments are not allowed", start));
                 }
-                self.scan_less_than(b1)
+                Ok(self.scan_less_than(b1))
             }
             b'>' => {
                 self.bump_ascii(1);
@@ -1243,7 +1244,7 @@ impl<'a> Lexer<'a> {
     }
 
     #[inline]
-    fn scan_less_than(&mut self, b1: u8) -> Result<TokenKind<'a>, CompileError> {
+    fn scan_less_than(&mut self, b1: u8) -> TokenKind<'a> {
         use TokenKind::*;
         let (kind, len) = match b1 {
             b'<' if self.byte_at(2) == b'=' => (ShlEq, 3),
@@ -1252,7 +1253,7 @@ impl<'a> Lexer<'a> {
             _ => (Lt, 1),
         };
         self.bump_ascii(len);
-        Ok(kind)
+        kind
     }
 
     /// Whether a `/` here starts a regular expression rather than a division (and, in a
@@ -1300,7 +1301,7 @@ impl<'a> Lexer<'a> {
 
 }
 
-fn punctuator(c: u8, b1: u8, b2: u8) -> Option<(TokenKind<'static>, usize)> {
+const fn punctuator(c: u8, b1: u8, b2: u8) -> Option<(TokenKind<'static>, usize)> {
     use TokenKind::*;
     Some(match c {
             b'(' => (LParen, 1),
@@ -1378,7 +1379,7 @@ fn punctuator(c: u8, b1: u8, b2: u8) -> Option<(TokenKind<'static>, usize)> {
     })
 }
 
-/// End of the ASCII prefix of an identifier whose first byte is IdentifierStart.
+/// End of the ASCII prefix of an identifier whose first byte is `IdentifierStart`.
 fn ascii_identifier_end(bytes: &[u8], start: usize) -> usize {
     let mut pos = start + 1;
     while let Some(&byte) = bytes.get(pos) {
@@ -1856,15 +1857,15 @@ impl<'a> Lexer<'a> {
     /// At a `<` where an expression may start: lexes the JSX element starting there, or a
     /// plain `<` for a `TypeScript` generic arrow function or when no element lexes there
     /// (remembering why, see [`Lexed::jsx_failures`]).
-    fn scan_jsx_or_less_than(&mut self, start: Mark) -> Result<(), CompileError> {
+    fn scan_jsx_or_less_than(&mut self, start: Mark) {
         let offset = start.pos as u32;
         let already_failed = !self.jsx_failures.is_empty() && self.jsx_failures.contains_key(&offset);
-        if !(self.typescript && self.is_ts_arrow_fn_jsx()) && !already_failed {
+        if !((self.typescript && self.is_ts_arrow_fn_jsx()) || already_failed) {
             let saved = self.save();
             match self.scan_jsx_element(start) {
                 Ok(()) => {
                     self.jsx_element_end = Some(self.tokens.len() - 1);
-                    return Ok(());
+                    return;
                 }
                 Err(error) => {
                     self.restore(saved);
@@ -1880,9 +1881,8 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-        let kind = self.scan_less_than(self.byte_at(1))?;
+        let kind = self.scan_less_than(self.byte_at(1));
         self.push(kind, start);
-        Ok(())
     }
 
     /// Bun's `isTSArrowFnJSX` at a `<` in a `.tsx` file: whether `<T,`, `<T =` or
@@ -2252,13 +2252,13 @@ mod tests {
     }
 
     fn ident(name: &str) -> TokenKind<'_> {
-        Ident(name.into())
+        Ident(name)
     }
 
     fn chunk<'a>(cooked: &'a str, raw: &'a str) -> TemplateChunk<'a> {
         TemplateChunk {
             cooked: Some(py(cooked)),
-            raw: raw.into(),
+            raw,
         }
     }
 
@@ -2318,10 +2318,10 @@ mod tests {
         assert_eq!(
             kinds("123n 0xFF_FFn 0n 0b1n"),
             vec![
-                BigInt("123".into()),
-                BigInt("0xFFFF".into()),
-                BigInt("0".into()),
-                BigInt("0b1".into()),
+                BigInt("123"),
+                BigInt("0xFFFF"),
+                BigInt("0"),
+                BigInt("0b1"),
                 Eof
             ]
         );
@@ -2439,7 +2439,7 @@ cont""#),
             vec![
                 TemplateNoSub(&TemplateChunk {
                     cooked: None,
-                    raw: r"\unicode".into()
+                    raw: r"\unicode"
                 }),
                 Eof
             ]
@@ -2511,7 +2511,7 @@ cont""#),
         );
         let tokens = lex("a >>>= b").unwrap();
         assert_eq!(
-            tokens.iter().map(|t| t.kind.clone()).collect::<Vec<_>>(),
+            tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
             vec![ident("a"), Gt, Gt, Gt, Eq, ident("b"), Eof]
         );
         assert_eq!(
@@ -2564,7 +2564,7 @@ cont""#),
                 ident("_y"),
                 ident("café"),
                 ident("ab"),
-                PrivateIdent("priv".into()),
+                PrivateIdent("priv"),
                 Class,
                 ident("of"),
                 Eof
@@ -2646,7 +2646,7 @@ cont""#),
     }
 
     fn name(value: &str) -> TokenKind<'_> {
-        JsxName(value.into())
+        JsxName(value)
     }
 
     #[test]
@@ -2699,15 +2699,15 @@ cont""#),
                 name("d"),
                 Eq,
                 LBrace,
-                TemplateHead(&TemplateChunk { cooked: Some(Literal::text("")), raw: "".into() }),
+                TemplateHead(&TemplateChunk { cooked: Some(Literal::text("")), raw: "" }),
                 Int(1),
-                TemplateTail(&TemplateChunk { cooked: Some(Literal::text("")), raw: "".into() }),
+                TemplateTail(&TemplateChunk { cooked: Some(Literal::text("")), raw: "" }),
                 RBrace,
                 Gt,
                 LBrace,
                 TemplateNoSub(&TemplateChunk {
                     cooked: Some(Literal::text("}")),
-                    raw: "}".into()
+                    raw: "}"
                 }),
                 RBrace,
                 JsxTagStart,

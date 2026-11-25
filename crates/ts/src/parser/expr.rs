@@ -7,6 +7,8 @@
 //! `=` shows up. Arrow functions are recognized by speculatively parsing an arrow
 //! head (`<T>(params): R =>`) and rewinding when it is not one.
 
+use core::fmt::Write as _;
+
 use super::types::is_start_of_expression;
 use super::{BumpVec, PResult, ParseArena, Parser, node, skip_balanced};
 use crate::ast::*;
@@ -31,7 +33,7 @@ enum BinOp {
 const PARAM_PROPERTY_MODIFIERS: [&str; 5] = ["public", "private", "protected", "readonly", "override"];
 
 /// An identifier reference, with `undefined` lowered to [`Expr::Undefined`].
-pub(super) fn ident_expr<'a>(name: &'a str, span: Span) -> Expr<'a> {
+pub(super) fn ident_expr(name: &str, span: Span) -> Expr<'_> {
     if name == "undefined" {
         Expr::Undefined(span)
     } else {
@@ -40,7 +42,7 @@ pub(super) fn ident_expr<'a>(name: &'a str, span: Span) -> Expr<'a> {
 }
 
 /// Whether `kind` can begin a property name (after `get`, `set`, `async`, `*`).
-fn is_prop_name_start(kind: &TokenKind) -> bool {
+const fn is_prop_name_start(kind: &TokenKind) -> bool {
     kind.identifier_name().is_some()
         || matches!(
             kind,
@@ -83,13 +85,13 @@ fn bigint_to_decimal(text: &str) -> String {
         out.push_str(&first.to_string());
     }
     for limb in iter {
-        out.push_str(&format!("{limb:09}"));
+        let _ = write!(out, "{limb:09}");
     }
     out
 }
 
 /// Whether `expr` starts exactly at `first`, i.e. is not wrapped in parentheses.
-const fn is_bare<'a>(expr: &Expr<'a>, first: Span) -> bool {
+const fn is_bare(expr: &Expr<'_>, first: Span) -> bool {
     expr.span().start == first.start
 }
 
@@ -184,7 +186,7 @@ fn target_with_default<'a>(arena: &'a ParseArena, expr: Expr<'a>) -> PResult<(Pa
     }
 }
 
-fn assign_target_into_pattern<'a>(target: AssignTarget<'a>) -> Pattern<'a> {
+const fn assign_target_into_pattern(target: AssignTarget<'_>) -> Pattern<'_> {
     match target {
         AssignTarget::Ident(name, span) => Pattern::Ident(name, span),
         AssignTarget::Member(expr) => {
@@ -211,7 +213,7 @@ fn to_assign_target<'a>(arena: &'a ParseArena, expr: Expr<'a>, op: AssignOp) -> 
 }
 
 /// Rejects an operand of `++`/`--` that is not a name or member.
-fn check_update_target<'a>(expr: &Expr<'a>) -> PResult<()> {
+fn check_update_target(expr: &Expr<'_>) -> PResult<()> {
     match expr {
         Expr::Ident(..)
         | Expr::Member {
@@ -940,7 +942,7 @@ impl<'a> Parser<'a> {
         let expr = match self.peek() {
             TokenKind::Int(value) => Expr::Int(*value, span),
             TokenKind::Float(value) => Expr::Float(*value, span),
-            TokenKind::BigInt(digits) => Expr::BigInt(*digits, span),
+            TokenKind::BigInt(digits) => Expr::BigInt(digits, span),
             TokenKind::Str(value) => Expr::Str(*value, span),
             TokenKind::Regex(regex) => Expr::Regex {
                 pattern: regex.pattern,
@@ -955,7 +957,7 @@ impl<'a> Parser<'a> {
                 if *name == "async" && matches!(self.peek_nth(1), TokenKind::Function) && !self.nth_newline(1) {
                     return None;
                 }
-                let expr = ident_expr(*name, span);
+                let expr = ident_expr(name, span);
                 self.note_value_ref(self.pos);
                 expr
             }
@@ -1228,7 +1230,7 @@ impl<'a> Parser<'a> {
                 if !self.in_class {
                     return Err(self.error_here("private names are only valid inside a class body"));
                 }
-                PropKey::Private(*name)
+                PropKey::Private(name)
             }
             kind => match kind.identifier_name() {
                 Some(name) => PropKey::Ident(name),
@@ -1522,7 +1524,7 @@ impl<'a> Parser<'a> {
 
 /// The span of a call or `new` whose position is reported at `divot` (a method's name, a
 /// constructor's callee): from `divot` to the end of `span`.
-fn call_span(span: Span, divot: Option<Span>) -> Span {
+const fn call_span(span: Span, divot: Option<Span>) -> Span {
     match divot {
         Some(divot) if divot.start >= span.start => Span {
             start: divot.start,
