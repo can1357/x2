@@ -2080,7 +2080,7 @@ fn indexed_read(
                 return Ok(Some(found));
             }
         } else {
-            access::guard_dense_list(rec, receiver)?;
+            access::guard_dense_elements(rec, receiver)?;
             let len = list_len(rec, receiver)?;
             if index < list::len(items) {
                 let at = list_item(rec, receiver, len, index_ref)?;

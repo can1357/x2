@@ -84,6 +84,17 @@ function arrays(a, i) {
     return [item, brand].join('|');
 }
 check(arrays([1, 2, 3], -1) === '3|true' && arrays([], -1) === '|true', 'dense at');
+const indexed = [3];
+indexed[Symbol('catalog index')] = new Map();
+function sumIndexed(a) {
+    let result = 0;
+    for (let i = 0; i < 64; ++i) result += a[0] + a.at(0);
+    return result;
+}
+check(sumIndexed(indexed) === 384, 'own data with named property');
+let visits = 0;
+Object.defineProperty(indexed, '0', { get() { visits++; return 5; } });
+check(sumIndexed(indexed) === 640 && visits === 128, 'indexed getter after dense reads');
 check(arrays(new Int16Array([-3, 7]), -2) === '-3|false', 'typed at');
 let holes = new Array(2);
 Array.prototype[1] = 42;

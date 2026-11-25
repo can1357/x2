@@ -52,9 +52,9 @@ pub struct List {
     inline: Cell<u32>,
 }
 
-/// Type-local header flags. No pointer bits live in this word. Any set bit makes compiled
-/// dense-array paths (which require a zero word) take the generic route.
-const JS_HOLES: u32 = 1;
+/// Some indices below `len` are absent. An in-bounds JS read needs to test only this
+/// bit: named properties and element writability do not affect present data elements.
+pub const JS_HOLES: u32 = 1;
 /// The backing holds the JS own-properties slot after the items: own named properties or a
 /// `[[Prototype]]` other than `Array.prototype` may then shadow the prototype's members.
 pub const JS_PROPERTIES: u32 = 2;

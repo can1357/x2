@@ -188,7 +188,7 @@ fn array(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Range<usize>) 
         return crate::record::js::typed_array_at(rec, value, receiver, args.into_iter().next());
     }
     let Some(list) = Gc::<List>::exact(value) else { return Ok(None) };
-    if list.header().aux() != 0 { return Ok(None) }
+    if list::has_holes(list) { return Ok(None) }
     let index = if let Some(slot) = args.into_iter().next() {
         let v = rec.value(slot);
         if !v.is_int() { return Ok(None) }

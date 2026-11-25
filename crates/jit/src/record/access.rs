@@ -2013,12 +2013,21 @@ fn seq_len(rec: &mut Recorder, seq: Seq, object: IrRef) -> RecResult<IrRef> {
     rec.emit(IrOp::FLOAD, IrType::I64, object.0, field as u16)
 }
 
-/// Raw list mutations and JS own-index reads assume no holes. This guard must be
-/// repeated after calls that can change the presence bitmap, even at unchanged length.
+/// An ordinary array with no holes, property overrides or write restrictions.
 pub(super) fn guard_dense_list(rec: &mut Recorder, list: IrRef) -> RecResult<()> {
     let aux = rec.emit(IrOp::FLOAD, IrType::U32, list.0, Field::HdrAux as u16)?;
     let zero = k32(rec, 0)?;
     rec.guard(IrOp::EQ, aux, zero)
+}
+
+/// All in-bounds reads find own data elements. An indexed accessor leaves a hole;
+/// named properties, a prototype override and write restrictions alone do not.
+pub(super) fn guard_dense_elements(rec: &mut Recorder, list: IrRef) -> RecResult<()> {
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, list.0, Field::HdrAux as u16)?;
+    let mask = k32(rec, list::JS_HOLES)?;
+    let holes = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+    let zero = k32(rec, 0)?;
+    rec.guard(IrOp::EQ, holes, zero)
 }
 
 /// The address of the first item of the sequence `object` (`ptr`).
@@ -2048,7 +2057,7 @@ fn item_ref(
 /// `Array.prototype.at`: reuse the sequence index proof, but first exclude holes whose
 /// prototype lookup could call guest code.
 pub(super) fn dense_list_item(rec: &mut Recorder, items: IrRef, key: Key, len: usize) -> RecResult<IrRef> {
-    guard_dense_list(rec, items)?;
+    guard_dense_elements(rec, items)?;
     let (at, _) = item_ref(rec, Seq::List, items, key, len)?;
     rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)
 }
