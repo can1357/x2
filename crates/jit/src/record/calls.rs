@@ -436,6 +436,9 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         unsafe { vm::VmThread::from_thread_ref(rec.st.th) }.jit_local.recorded_method.set(Some((start.addr(), body)));
         return Ok(());
     }
+    if error_init(rec, insn, callee_slot, callee, receiver)? {
+        return Ok(());
+    }
     let window = insn.b + usize::from(receiver.is_no_self())..insn.b + 1 + insn.c;
     if native_call(rec, insn, callee_slot, callee, window)? {
         return Ok(());
@@ -2037,6 +2040,12 @@ fn js_new(
     {
         return Ok(false);
     }
+    // A class extending `Error` allocates through its exception allocator, which keeps
+    // every argument (at most three here).
+    let exception = matches!(plan, JsNewPlan::Class(class, _) if class.layout().kind == Some(abi::ObjKind::Exception));
+    if exception && insn.c > 4 {
+        return Ok(false);
+    }
     let (function, takes_receiver) = plan.body();
     let intrinsic_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, intrinsic_ref, intrinsic)?;
@@ -2050,7 +2059,11 @@ fn js_new(
     let receiver = match plan {
         JsNewPlan::Class(class, _) => {
             let class_ref = guard_constructor_class(rec, class)?;
-            allocate_class_instance(rec, class, class_ref)?
+            if exception {
+                allocate_exception(rec, class_ref, insn.b + 1..insn.b + insn.c)?
+            } else {
+                allocate_class_instance(rec, class, class_ref)?
+            }
         }
         JsNewPlan::Function(_) => {
             let ctor_ref = rec.boxed(ctor_ref)?;
@@ -2071,6 +2084,38 @@ fn js_new(
         rec.set(window + index, undefined);
     }
     rec.push_js_new_frame(function, function_ref, window, arity, receiver)?;
+    Ok(true)
+}
+
+/// `super(message?)` of a class extending `Error`: `CALL_METHOD_NATIVE` of `Error`'s
+/// initializer on the receiver with at most a message whose conversion runs no code. The
+/// callee's identity and definition guarded, one call of the leaf
+/// ([`helpers::constructors::JS_INIT_ERROR`]) with the virtual frames' locations, which
+/// the captured stack starts with; its decline leaves the trace before any effect.
+/// `false`, with nothing emitted, otherwise.
+fn error_init(rec: &mut Recorder, insn: &Insn, callee_slot: usize, callee: Value, receiver: Value) -> RecResult<bool> {
+    if insn.form != Op::CALL_METHOD_NATIVE
+        || insn.c > 1
+        || receiver.is_no_self()
+        || !vm::js_runtime::is_error_init(runtime(rec), callee)
+        || (insn.c == 1 && !vm::js_runtime::trace_error_message(rec.value(insn.b + 1)))
+    {
+        return Ok(false);
+    }
+    let Some(def) = descr::native_def(callee) else { return Ok(false) };
+    guard_target(rec, callee_slot, callee, def)?;
+    let this = value_ref(rec, insn.b)?;
+    let this = rec.boxed(this)?;
+    let message = if insn.c == 1 {
+        let message = value_ref(rec, insn.b + 1)?;
+        rec.boxed(message)?
+    } else {
+        kval(rec, Value::UNDEFINED)?
+    };
+    let inline = rec.inline_stack_locations(insn.pc)?;
+    let result = helpers::call(rec, helpers::constructors::JS_INIT_ERROR, &[this, message, inline])?;
+    rec.guard_accepted(result)?;
+    rec.set(insn.a, result);
     Ok(true)
 }
 
@@ -2303,6 +2348,21 @@ fn allocate_class_instance(
         rec.emit(IrOp::USE, IrType::NIL, instance.0, 0)?;
     }
     access::note_instance_shape(rec, class, class_ref);
+    Ok(instance)
+}
+
+/// The receiver of a JS class extending `Error` (`class_ref`, guarded) for the arguments in
+/// `args` (at most three): its exception allocator's instance holding them
+/// ([`helpers::constructors::JS_NEW_EXCEPTION`]).
+fn allocate_exception(rec: &mut Recorder, class_ref: IrRef, args: Range<usize>) -> RecResult<IrRef> {
+    let args = window_refs(rec, args)?;
+    let missing = kval(rec, Value::MISSING)?;
+    let mut window = [missing; 3];
+    window[..args.len()].copy_from_slice(&args);
+    let [a0, a1, a2] = window;
+    let count = ki64(rec, i64::try_from(args.len()).unwrap_or(0))?;
+    let instance = helpers::call(rec, helpers::constructors::JS_NEW_EXCEPTION, &[class_ref, count, a0, a1, a2])?;
+    rec.guard_accepted(instance)?;
     Ok(instance)
 }
 

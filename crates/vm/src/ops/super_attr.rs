@@ -105,8 +105,17 @@ unsafe extern "C" fn super_attr(
         ((*site).name, warm)
     };
     let method = !receiver.is_null();
+    let python = flags & SUPER_JS == 0;
+    if method && python {
+        // SAFETY: the record belongs to this instruction (above).
+        if let Some(value) = unsafe { cached_method(rt, &*site, operands) } {
+            // SAFETY: caller contract: the verified F6 receiver slot.
+            unsafe { receiver.write(operands[2]) };
+            return value.to_bits();
+        }
+    }
     let found = match Gc::<Type>::downcast(operands[1]) {
-        Some(class) if flags & SUPER_JS != 0 => js_lookup(rt, class, operands[2], name, method),
+        Some(class) if !python => js_lookup(rt, class, operands[2], name, method),
         _ => lookup(rt, operands, name, flags & SUPER_TWO_ARGS != 0, warm, method),
     };
     match found {
@@ -114,10 +123,50 @@ unsafe extern "C" fn super_attr(
             if method {
                 // SAFETY: caller contract: the verified F6 receiver slot.
                 unsafe { receiver.write(self_value) };
+                if python && self_value == operands[2] {
+                    // SAFETY: as above; nothing ran since that borrow ended.
+                    unsafe { remember_method(rt, &mut *site, operands, value) };
+                }
             }
             value.to_bits()
         }
         Err(_) => Value::ERR.to_bits(),
+    }
+}
+
+/// The method a `LOAD_SUPER_METHOD` site (Python's lookup) remembered for the staged
+/// `[super, class, object]`: the builtin `super`, and an object that is no class whose type
+/// has the remembered version, a subtype of the class with the remembered version. Those two
+/// versions fix the instance check and the MRO the lookup walks, so the method it found
+/// (paired with the object) is still the answer; it stays alive in the namespace of a class
+/// of that MRO while the object's type keeps its version (`Code::trace` holds it weakly).
+fn cached_method(rt: &Rt, site: &AttrCache, [callable, class, object]: [Value; 3]) -> Option<Value> {
+    let version = site.type_version;
+    (version != 0
+        && object.is_obj()
+        && Gc::<Type>::downcast(object).is_none()
+        && rt.type_of(object).version.get() == version
+        && Gc::<Type>::downcast(class).is_some_and(|class| class.version.get() == site.aux_version)
+        && callable == rt.ty(BuiltinType::Super).value(rt))
+    .then_some(site.cached)
+}
+
+/// Remembers `value`, which the lookup paired with the object, for [`cached_method`] when
+/// the object's own type (no `__class__` stand-in) passed the instance check.
+fn remember_method(rt: &Rt, site: &mut AttrCache, [callable, class, object]: [Value; 3], value: Value) {
+    let Some(class) = Gc::<Type>::downcast(class) else { return };
+    let object_type = rt.type_of(object);
+    let (version, class_version) = (object_type.version.get(), class.version.get());
+    if version != 0
+        && class_version != 0
+        && object.is_obj()
+        && Gc::<Type>::downcast(object).is_none()
+        && callable == rt.ty(BuiltinType::Super).value(rt)
+        && objects::mro::is_subtype(object_type, class)
+    {
+        site.type_version = version;
+        site.aux_version = class_version;
+        site.cached = value;
     }
 }
 

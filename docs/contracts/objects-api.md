@@ -1866,7 +1866,10 @@ pub fn check_init_result(rt: &mut Rt, result: Value) -> PyResult<()>;
   `__call__`). Versions are never 0 or `u32::MAX` in a plan.
 - **Pre-step** `allocate_instance(rt, ty, args, kwnames)`: `object.__new__(ty, *args, **kwargs)`
   with CPython's argument rule (excess arguments are an error only when `__init__` is
-  `object.__init__`), returning the new instance (with the class's inline capacity, §15.1). For
+  `object.__init__`), returning the new instance (with the class's inline capacity, §15.1).
+  An exception class whose `__new__` only allocates (`exceptions::new_allocates`), called
+  without keywords, gets that allocator's instance holding `args` instead (JS classes
+  extending `Error` construct this way; `class_call_plan` itself never accepts them). For
   `PythonInit` the handler then pushes `init` as a `CONT_INIT` frame with arguments
   `(instance, *args)` (keywords through the binder) and keeps `instance` in a slot the caller
   owns until the frame returns.

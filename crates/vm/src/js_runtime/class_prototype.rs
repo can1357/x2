@@ -103,7 +103,8 @@ pub fn reflected_instance_storage(rt: &Rt, object: Value) -> Option<Gc<Dict>> {
 /// These receivers cannot use a type-only Python attribute cache: an own JS getter
 /// or read-only field can shadow the raw value in the instance dictionary.
 pub fn uses_instance_descriptors(rt: &Rt, obj: Value) -> bool {
-    obj.is_obj() && state_bits(rt, rt.type_of(obj)) & INSTANCE_DESCRIPTORS != 0
+    // Only an ordinary instance's class gets the bit (`materialize_instance`).
+    Gc::<instance::Instance>::downcast(obj).is_some() && state_bits(rt, rt.type_of(obj)) & INSTANCE_DESCRIPTORS != 0
 }
 
 pub(super) fn descriptor_storage(rt: &Rt, obj: Value) -> Option<Gc<Dict>> {

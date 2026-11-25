@@ -16,6 +16,7 @@ use crate::registry::BuiltinType;
 use crate::runtime::Rt;
 use crate::slots;
 use crate::string::{self, Str};
+use crate::tuple::{self, Tuple};
 use crate::typeobj::{MethodDef, NativeFn, Type, TypeFlags};
 use crate::typeops::{Text, attribute_key, keyword_count};
 use crate::{attribute, instance};
@@ -147,11 +148,31 @@ fn super_init(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyRes
 }
 
 /// The class attribute `name` found after `this_class` in `obj_type`'s MRO (CPython's
-/// `_super_lookup_descr`).
-fn lookup_after(this_class: Gc<Type>, obj_type: Gc<Type>, name: Gc<Str>) -> Option<Value> {
+/// `_super_lookup_descr`). When that is the class's own MRO and its tail is exactly its
+/// sole base's MRO (single inheritance), the base's cached lookup answers.
+fn lookup_after(rt: &Rt, this_class: Gc<Type>, obj_type: Gc<Type>, name: Gc<Str>) -> Option<Value> {
+    if obj_type == this_class
+        && let Some(base) = sole_base_tail(rt, this_class)
+    {
+        return mro::lookup_cached(rt, base, name);
+    }
     let mut classes = mro::mro_types(obj_type).skip_while(|&class| class != this_class);
     classes.next()?;
     classes.find_map(|class| mro::own_attribute(class, name))
+}
+
+/// The sole base of `class` when `class`'s `__mro__` is that base's `__mro__` after
+/// `class` itself.
+fn sole_base_tail(rt: &Rt, class: Gc<Type>) -> Option<Gc<Type>> {
+    let bases = Gc::<Tuple>::downcast(class.bases.get())?;
+    if tuple::len(bases) != 1 {
+        return None;
+    }
+    let base = Gc::<Type>::downcast(tuple::item(bases, 0))?;
+    let own = Gc::<Tuple>::downcast(class.mro.get())?;
+    let inherited = Gc::<Tuple>::downcast(base.mro.get())?;
+    let own = tuple::as_slice(&own);
+    (own.first() == Some(&class.value(rt)) && own[1..] == *tuple::as_slice(&inherited)).then_some(base)
 }
 
 /// Looks up `name` as `super(this_class, obj).name` does, without the `super` object.
@@ -175,7 +196,7 @@ pub fn super_lookup(
 ) -> PyResult<(Value, Value)> {
     let obj_type = super_check(rt, this_class, obj)?;
     let owner = obj_type.value(rt);
-    if let Some(found) = lookup_after(this_class, obj_type, name) {
+    if let Some(found) = lookup_after(rt, this_class, obj_type, name) {
         let instance = (obj != owner).then_some(obj);
         let takes_this = super::native_def(found).is_some_and(|def| def.js_receiver);
         if method && instance.is_some() && (takes_this || rt.has_type_flags(found, TypeFlags::METHOD_DESCRIPTOR)) {
@@ -209,7 +230,7 @@ fn super_getattribute(rt: &mut Rt, this: Value, name: Value) -> PyResult<Value> 
             Gc::<Type>::downcast(this_class),
             Gc::<Type>::downcast(obj_type),
         )
-        && let Some(found) = lookup_after(this_class, obj_type, key)
+        && let Some(found) = lookup_after(rt, this_class, obj_type, key)
     {
         let owner = obj_type.value(rt);
         let instance = field(this, SELF).filter(|&obj| obj != owner);

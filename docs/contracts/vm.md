@@ -753,6 +753,16 @@ class`, for an object that keeps no prototype of its own, is remembered by the t
 (`js_instance_answers`) and read only under the class's `js_instance_targets` proof that no
 `Symbol.hasInstance` method applies. Errors captured from the same frames share one frames
 tuple (state key `js.Error.lastStack`): it is immutable and no JS property names it.
+A JS class extending `Error` takes the class construct path (`JsNewPlan::Class`): its
+receiver comes from the ordinary exception allocator (`typeops::allocate_instance`), and
+`super(message)` reaching `Error`'s initializer on that fresh instance gives it the same
+prepared own properties as `new Error(message)` (`init_fresh_error`). A store adding a plain
+own property to such an error (`this.name = …`; `js_runtime::js_set_prop_slow` first, the
+native-expando store too) skips the general `OrdinarySet` walk once a walk of the class's
+prototype chain proved that `key` meets no accessor, read-only property, proxy or exotic
+there: the proof (state key `js.Error.storeProofs`, at most eight) holds the key, the
+class version (which pins every class prototype view on the chain) and each dict on the
+chain with its keys version.
 
 **JavaScript string conversion and padding in the interpreter.** A template literal converts
 each part that is not statically a string with `JS_UNARY` `TOSTRING` (an immediate int through

@@ -315,7 +315,13 @@ first exhausted one, keeping earlier advances and writing no targets.
 **`LOAD_SUPER_ATTR`/`LOAD_SUPER_METHOD` sites** (canonical, never quickened) use their
 `AttrCache` for the immutable name and `index` as a ran-before flag (0 until the first execution,
 then 1): the first execution with a `None` object takes CPython's generic path (codegen.md).
-Nothing else reads or writes these records; `--no-quicken` does not change the flag.
+A `LOAD_SUPER_METHOD` with Python's lookup (no `SUPER_JS`) whose lookup paired the method
+with the object also remembers it: `type_version` the version of the object's own type (a
+subtype of the class, so no `__class__` stand-in decided the check), `aux_version` the
+class's version, `cached` the method, held weakly like a load plan's (`Code::trace`); a
+later execution staging the builtin `super`, a class of that version and an object (no
+class) whose type has that version reuses it without the lookup. Nothing else reads or writes
+these records; `--no-quicken` does not change the flag or the remembered method.
 
 **Canonical `ITER_NEXT` and Python `__next__`.** Once a site is `DISABLED` (always under
 `--no-quicken`), the canonical body first offers the iterator to `dunder::start_next`, which runs a

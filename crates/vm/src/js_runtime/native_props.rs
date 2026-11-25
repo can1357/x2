@@ -246,6 +246,9 @@ fn is_default_key(key: Value) -> bool {
 /// non-extensible function) and propagates setter errors.
 pub(super) fn set(rt: &mut Rt, function: Value, key: Value, value: Value) -> PyResult<bool> {
     if super::native_expando::accepts(rt, function) {
+        if super::globals::add_error_property(rt, function, key, value)? {
+            return Ok(true);
+        }
         // OrdinarySet follows the object's actual prototype and runs an inherited
         // setter with the JS object (not its backing dictionary) as receiver.
         if !super::proxy::set(rt, function, key, value, function)? {
@@ -324,12 +327,7 @@ fn assign(rt: &mut Rt, function: Value, key: Value, value: Value) -> PyResult<Ou
 pub(super) fn inherited_host_set(
     rt: &mut Rt, object: Value, key: Value, value: Value, receiver: Value,
 ) -> Option<PyResult<bool>> {
-    let class = rt.type_of(object);
-    if !class.js_native_expando.get() || super::class_prototype::has_view(class) { return None; }
-    let name = Gc::<Str>::exact(key)?;
-    let descriptor = objects::mro::mro_types(class)
-        .take_while(|base| base.js_native_expando.get())
-        .find_map(|base| objects::mro::own_attribute(base, name))?;
+    let descriptor = host_member(rt, object, key)?;
     match descr::native_def(descriptor)?.kind {
         MethodKind::Getter(_) => Some(Ok(false)),
         MethodKind::GetSet(..) | MethodKind::ForeignGetSet(..) => {
@@ -337,6 +335,25 @@ pub(super) fn inherited_host_set(
         }
         _ => None,
     }
+}
+
+/// Whether [`inherited_host_set`] intercepts a store of `key` into `object`: a native
+/// getter or accessor of `key` on its native type.
+pub(super) fn inherited_host_member(rt: &Rt, object: Value, key: Value) -> bool {
+    host_member(rt, object, key).and_then(descr::native_def).is_some_and(|def| {
+        matches!(def.kind, MethodKind::Getter(_) | MethodKind::GetSet(..) | MethodKind::ForeignGetSet(..))
+    })
+}
+
+/// The member `key` of the native types of `object` (one without an ES prototype view)
+/// that [`inherited_host_set`] consults.
+fn host_member(rt: &Rt, object: Value, key: Value) -> Option<Value> {
+    let class = rt.type_of(object);
+    if !class.js_native_expando.get() || super::class_prototype::has_view(class) { return None; }
+    let name = Gc::<Str>::exact(key)?;
+    objects::mro::mro_types(class)
+        .take_while(|base| base.js_native_expando.get())
+        .find_map(|base| objects::mro::own_attribute(base, name))
 }
 
 /// `[[Delete]]` of an ordinary property of a native builtin. Reflect.deleteProperty

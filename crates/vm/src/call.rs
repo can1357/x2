@@ -446,7 +446,7 @@ pub(crate) unsafe fn js_new_from_frame(
     let instance = match plan {
         JsNewPlan::Class(class, _) => {
             let class = Value::heap(Kind::Obj, class.as_ptr());
-            slow!(st, o, allocate_class(st.th, class, args, nargs, Value::NONE))
+            slow!(st, o, allocate_js_class(st.th, class, args, nargs))
         }
         JsNewPlan::Function(_) => slow!(st, o, allocate_js_receiver(st.th, proto)),
     };
@@ -599,6 +599,26 @@ unsafe extern "C" fn allocate_class(
     to_abi(objects::typeops::allocate_instance(
         rt, class, args, kwnames,
     ))
+}
+
+/// The receiver of a JS class plan: for a class extending `Error`, whose plan proved that
+/// its exception allocator only allocates (`js_runtime::js_new_plan`, kept by the class
+/// version), that allocator's instance directly; else [`allocate_class`]'s.
+///
+/// # Safety
+/// As [`allocate_class`], for a current `JsNewPlan::Class` of `class`.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn allocate_js_class(th: *mut Thread, class: Value, args: *const Value, nargs: usize) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    let class = Gc::<Type>::downcast(class).expect("class plan");
+    // SAFETY: the verified window contains nargs rooted values.
+    let args = unsafe { slice::from_raw_parts(args, nargs) };
+    if class.layout().kind == Some(abi::ObjKind::Exception) {
+        return to_abi(objects::exceptions::construct_allocating(rt, class, args));
+    }
+    to_abi(objects::typeops::allocate_instance(rt, class, args, Value::NONE))
 }
 
 /// Prepares init with the existing argument binder, without entering a nested driver.

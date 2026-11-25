@@ -444,6 +444,27 @@ pub(crate) fn construct_direct(rt: &mut Rt, ty: Gc<Type>, args: &[Value]) -> PyR
     allocate(rt, ty, args).map(|instance| instance.value(rt))
 }
 
+/// Stores the tuple of `args` as the `args` of `exception`, as `BaseException.__init__` does.
+///
+/// No `args` descriptor is looked up, and a current tuple holding exactly these values (the
+/// same objects) is kept; `false`, nothing stored, when `exception` is no exception
+/// instance. The caller roots `exception` and `args`.
+///
+/// # Errors
+/// `MemoryError` when the tuple cannot be allocated.
+pub fn store_args(rt: &mut Rt, exception: Value, args: &[Value]) -> PyResult<bool> {
+    let Some(instance) = Gc::<Exception>::downcast(exception) else {
+        return Ok(false);
+    };
+    if Gc::<Tuple>::exact(instance.args.get()).is_some_and(|current| tuple::as_slice(&current) == args) {
+        return Ok(true);
+    }
+    let args = tuple::from_slice(rt, args)?;
+    let instance = receiver(exception);
+    instance.args.set(rt, instance, args);
+    Ok(true)
+}
+
 fn base_new(rt: &mut Rt, class: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
     constructors::new_for_type(rt, class, args, kwnames, BuiltinType::BaseException)
 }

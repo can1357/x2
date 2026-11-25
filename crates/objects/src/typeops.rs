@@ -705,14 +705,23 @@ pub fn class_call_plan(rt: &Rt, ty: Gc<Type>) -> ClassCallPlan {
     }
 }
 
-/// The pre-step of a class call (objects-api §16.3): `object.__new__(ty, *args, **kwargs)`,
-/// with its rules for excess arguments, returning the new instance. Runs no Python code.
+/// The pre-step of a class call (objects-api §16.3), returning the new instance.
+///
+/// That is `object.__new__(ty, *args, **kwargs)`, with its rules for excess arguments; for an
+/// exception class whose `__new__` only allocates ([`exceptions::new_allocates`]) and no
+/// keywords, that allocator's instance holding `args`. Runs no Python code.
 pub fn allocate_instance(
     rt: &mut Rt,
     ty: Gc<Type>,
     args: &[Value],
     kwnames: Value,
 ) -> PyResult<Value> {
+    if ty.layout().kind == Some(ObjKind::Exception)
+        && (kwnames.is_none() || Gc::<Tuple>::downcast(kwnames).is_some_and(|names| tuple::len(names) == 0))
+        && exceptions::new_allocates(rt, ty)
+    {
+        return exceptions::construct_allocating(rt, ty, args);
+    }
     let class = ty.value(rt);
     object::object_new(rt, class, args, kwnames)
 }

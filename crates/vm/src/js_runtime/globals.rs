@@ -2061,6 +2061,9 @@ static SITE_SLOT: super::StateKey = super::StateKey::new("js.Error.siteSlot");
 // object, not a string, so this is a general dict layout (not a JS literal shape).
 static ERROR_OWN_KEYS: super::StateKey = super::StateKey::new("js.Error.ownKeys");
 static ERROR_MESSAGE_FLAGS: super::StateKey = super::StateKey::new("js.Error.messageFlags");
+/// The literal shape (as an int) of the descriptor table [`ERROR_MESSAGE_FLAGS`] makes:
+/// exactly `message`'s attributes.
+static ERROR_MESSAGE_SHAPE: super::StateKey = super::StateKey::new("js.Error.messageShape");
 
 fn init_error_layouts(rt: &mut Rt) -> PyResult<()> {
     let message = name(rt, "message")?;
@@ -2074,6 +2077,10 @@ fn init_error_layouts(rt: &mut Rt) -> PyResult<()> {
         super::vm_of(rt).set_state(&ERROR_OWN_KEYS, own);
         let metadata = dict::literal_template(rt, [message].into_iter())?;
         super::vm_of(rt).set_state(&ERROR_MESSAGE_FLAGS, metadata);
+        let template = Gc::<dict::FrozenDict>::downcast(metadata).expect("Error descriptor template");
+        let sample = dict::from_literal_template(rt, template, &[Value::NONE])?;
+        let shape = Gc::<Dict>::exact(sample).expect("fresh dict").shape.get();
+        super::vm_of(rt).set_state(&ERROR_MESSAGE_SHAPE, int_value(i64::from(shape)));
         Ok(())
     })
 }
@@ -2095,7 +2102,9 @@ pub(super) fn is_stack_slot_primary(rt: &Rt, key: Value) -> bool {
 
 /// Whether `key` names one of the own properties a captured stack shows.
 pub(super) fn is_stack_key(key: Value) -> bool {
-    Gc::<Str>::exact(key).is_some_and(|text| STACK_KEYS.iter().any(|name| super::str_is(text, name)))
+    Gc::<Str>::exact(key).is_some_and(|text| {
+        string::narrow_units(&text).is_some_and(|units| STACK_KEYS.iter().any(|name| units == name.as_bytes()))
+    })
 }
 
 fn slot_value(rt: &mut Rt, storage: Gc<Dict>, slot: &'static super::StateKey) -> PyResult<Option<Value>> {
@@ -2481,6 +2490,9 @@ fn error_init(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 fn init_error(rt: &mut Rt, this: Value, args: &[Value], inline: &[Value]) -> PyResult<Value> {
+    if init_fresh_error(rt, this, args, inline)? {
+        return Ok(Value::NONE);
+    }
     let message = match arg(args, 0) {
         v if v.is_undefined() => new_str(rt, "")?,
         v => js_to_string(rt, v)?,
@@ -2639,7 +2651,7 @@ pub unsafe fn trace_new_error(rt: &mut Rt, class: Gc<Type>, message: Value, inli
     }
     let Some(limit) = plain_stack_limit(rt)? else { return Ok(Value::MISSING) };
     let inline = Gc::<Tuple>::exact(inline).expect("recorded virtual frame locations");
-    abi::rooted(rt, 5, |rt, roots| {
+    abi::rooted(rt, 3, |rt, roots| {
         let has_message = !message.is_undefined();
         let text = if has_message { js_to_string(rt, message)? } else { rt.shared().consts.empty_str };
         roots.set(0, text);
@@ -2648,32 +2660,281 @@ pub unsafe fn trace_new_error(rt: &mut Rt, class: Gc<Type>, message: Value, inli
         roots.set(1, instance);
         let frames = with_stack_snapshot_limit(rt, limit, Value::UNDEFINED, tuple::as_slice(&inline), captured_frames)?;
         roots.set(2, frames);
-        if has_message {
-            let keys = dict::frozen_storage(state_rt(rt, &ERROR_OWN_KEYS)).expect("Error key table");
-            let own = dict::copy(rt, keys)?;
-            roots.set(3, own);
-            let storage = Gc::<Dict>::exact(own).expect("fresh dict");
-            // SAFETY: a private copy of the dense immutable table from init_error_layouts:
-            // entry 0 is message, entry 1 the captured stack. No observer runs or sees it.
-            unsafe {
-                dict::set_value_at(rt, storage, 0, text);
-                dict::set_value_at(rt, storage, 1, frames);
-            }
-            let template = Gc::<dict::FrozenDict>::downcast(state_rt(rt, &ERROR_MESSAGE_FLAGS))
-                .expect("Error descriptor template");
-            let flags = int_value(i64::from(properties::CONFIGURABLE | properties::WRITABLE));
-            let data = dict::from_literal_template(rt, template, &[flags])?;
-            roots.set(4, data);
-            let data = Gc::<Dict>::exact(data).expect("fresh dict");
-            dict::set_metadata(rt, storage, data)?;
-            objects::instance::set_field(rt, instance, u32::from(class.layout().dict_field), own);
-        } else {
-            // No own `message` or descriptor metadata for new Error(undefined).
-            let storage = attrs::instance_dict(rt, instance)?.expect("Error has an instance dict");
-            let captured = state_rt(rt, &STACK_SLOT);
-            dict::setitem(rt, storage, captured, frames)?;
-        }
+        fill_fresh_error(rt, instance, has_message.then_some(text), frames)?;
         Ok(instance)
+    })
+}
+
+/// Gives `instance`, an error without an instance dict yet, the own properties `Error`'s
+/// initializer gives it: `message` (`text`, when given; non-enumerable) and the captured
+/// `frames` under the stack slot, built from the prepared key layout. The caller roots all
+/// three.
+fn fill_fresh_error(rt: &mut Rt, instance: Value, text: Option<Value>, frames: Value) -> PyResult<()> {
+    let Some(text) = text else {
+        // No own `message` or descriptor metadata for new Error(undefined).
+        let storage = attrs::instance_dict(rt, instance)?.expect("Error has an instance dict");
+        let captured = state_rt(rt, &STACK_SLOT);
+        return dict::setitem(rt, storage, captured, frames);
+    };
+    abi::rooted(rt, 2, |rt, roots| {
+        let keys = dict::frozen_storage(state_rt(rt, &ERROR_OWN_KEYS)).expect("Error key table");
+        let own = dict::copy(rt, keys)?;
+        roots.set(0, own);
+        let storage = Gc::<Dict>::exact(own).expect("fresh dict");
+        // SAFETY: a private copy of the dense immutable table from init_error_layouts:
+        // entry 0 is message, entry 1 the captured stack. No observer runs or sees it.
+        unsafe {
+            dict::set_value_at(rt, storage, 0, text);
+            dict::set_value_at(rt, storage, 1, frames);
+        }
+        let template = Gc::<dict::FrozenDict>::downcast(state_rt(rt, &ERROR_MESSAGE_FLAGS))
+            .expect("Error descriptor template");
+        let flags = int_value(i64::from(properties::CONFIGURABLE | properties::WRITABLE));
+        let data = dict::from_literal_template(rt, template, &[flags])?;
+        roots.set(1, data);
+        let data = Gc::<Dict>::exact(data).expect("fresh dict");
+        dict::set_metadata(rt, storage, data)?;
+        let field = u32::from(rt.type_of(instance).layout().dict_field);
+        objects::instance::set_field(rt, instance, field, own);
+        Ok(())
+    })
+}
+
+/// [`init_error`] of a fresh instance, as `super(message)` in a class extending `Error`
+/// meets it: no instance dict yet, an `args` that is `BaseException`'s, a message whose
+/// conversion runs no code, no options object and a plain `Error.stackTraceLimit`. The
+/// instance then gets what [`trace_new_error`] gives a new `Error`. `false`, nothing done,
+/// leaves the initialization to the general path.
+fn init_fresh_error(rt: &mut Rt, this: Value, args: &[Value], inline: &[Value]) -> PyResult<bool> {
+    let message = arg(args, 0);
+    if !this.is_obj() || Gc::<Dict>::downcast(arg(args, 1)).is_some() || !trace_error_message(message) {
+        return Ok(false);
+    }
+    let class = rt.type_of(this);
+    let layout = class.layout();
+    if layout.kind != Some(abi::ObjKind::Exception) || !layout.has_dict() || attrs::existing_dict(rt, this).is_some() {
+        return Ok(false);
+    }
+    let args_key = Gc::<Str>::exact(rt.name(objects::Name::Args)).expect("interned name");
+    let base = rt.ty(BuiltinType::BaseException);
+    if mro::lookup_cached(rt, class, args_key) != mro::lookup_cached(rt, base, args_key) {
+        return Ok(false);
+    }
+    let Some(limit) = plain_stack_limit(rt)? else { return Ok(false) };
+    abi::rooted(rt, 3, |rt, roots| {
+        roots.set(0, this);
+        let has_message = !message.is_undefined();
+        let text = if has_message { js_to_string(rt, message)? } else { rt.shared().consts.empty_str };
+        roots.set(1, text);
+        objects::exceptions::store_args(rt, this, &[text])?;
+        let frames = with_stack_snapshot_limit(rt, limit, Value::UNDEFINED, inline, captured_frames)?;
+        roots.set(2, frames);
+        fill_fresh_error(rt, this, has_message.then_some(text), frames)?;
+        Ok(true)
+    })
+}
+
+/// Whether `callee` is `Error`'s native initializer, which `super(message)` of a class
+/// extending `Error` calls.
+pub fn is_error_init(rt: &Rt, callee: Value) -> bool {
+    objects::descr::native_def(callee).is_some_and(|def| def.name == "__init__")
+        && Gc::<objects::descr::NativeFunction>::downcast(callee).and_then(|f| f.owner()) == type_rt(rt, &JS_ERROR_TYPE)
+}
+
+/// Trace leaf for `super(message?)` reaching `Error`'s initializer ([`is_error_init`]).
+///
+/// On a fresh instance `this` of a class extending `Error` it does what
+/// [`init_fresh_error`] does, with `inline` (the recorded virtual frames, innermost first)
+/// before the physical frames of its stack. `MISSING`, nothing done, for every case that
+/// function declines and under an allocation observer.
+///
+/// # Errors
+/// Allocation failures.
+pub fn trace_init_error(rt: &mut Rt, this: Value, message: Value, inline: Value) -> PyResult<Value> {
+    if rt.heap().alloc_observed() {
+        return Ok(Value::MISSING);
+    }
+    let inline = Gc::<Tuple>::exact(inline).expect("recorded virtual frame locations");
+    Ok(if init_fresh_error(rt, this, &[message], tuple::as_slice(&inline))? { Value::NONE } else { Value::MISSING })
+}
+
+/// Whether a store of `key` into `object` may take [`trace_add_error_property`]: an
+/// instance of a class extending `Error` without own `key` now, and a string key that names
+/// no stack property.
+pub fn error_store_candidate(rt: &Rt, object: Value, key: Value) -> bool {
+    object.is_obj()
+        && Gc::<Str>::exact(key).is_some()
+        && !is_stack_key(key)
+        && rt.has_type_flags(object, TypeFlags::BASE_EXC_SUBCLASS)
+        && rt.type_of(object).js_native_expando.get()
+        && attrs::existing_dict(rt, object).is_some_and(|storage| dict::lookup_fast(rt, storage, key) == Some(None))
+}
+
+/// Trace leaf for `error.key = value` ([`add_error_property`]): `None` once stored,
+/// `MISSING`, nothing stored, when that path declines.
+///
+/// # Errors
+/// Allocation failures.
+pub fn trace_add_error_property(rt: &mut Rt, object: Value, key: Value, value: Value) -> PyResult<Value> {
+    if rt.heap().alloc_observed() {
+        return Ok(Value::MISSING);
+    }
+    Ok(if add_error_property(rt, object, key, value)? { Value::NONE } else { Value::MISSING })
+}
+
+/// Proven chains of [`add_error_property`]: a list of at most [`STORE_PROOFS`] tuples
+/// `(key, class version, dict, keys version, dict, keys version, …)`, each saying that a
+/// store of `key` into an instance of the class with that version, lacking own `key`, adds
+/// a plain own data property while those dicts on its prototype chain keep their keys
+/// versions. The proofs keep the key and the dicts alive; nothing else writes them.
+static ERROR_STORE_PROOFS: super::StateKey = super::StateKey::new("js.Error.storeProofs");
+/// The most proofs [`ERROR_STORE_PROOFS`] keeps.
+const STORE_PROOFS: usize = 8;
+/// The longest proof: the key, the class version and up to four dicts with their keys
+/// versions; a chain through more dicts is left to the general path.
+const PROOF_LEN: usize = 10;
+
+/// `error.key = value` (`OrdinarySet`) adding a plain own property to an error.
+///
+/// On an instance of a class extending `Error` without own `key`, when its prototype chain
+/// lacks `key` or holds it as a writable data property, `CreateDataProperty` appends an own
+/// enumerable, writable, configurable data property.
+/// `false`, nothing done, leaves the store to the general path: another receiver or key, an
+/// own (or virtual stack) property, a non-extensible error, or a chain with an accessor, a
+/// read-only `key`, a proxy or another exotic object on it.
+///
+/// # Errors
+/// Allocation failures; a chain walk's errors (only on the first store of a key).
+pub(super) fn add_error_property(rt: &mut Rt, object: Value, key: Value, value: Value) -> PyResult<bool> {
+    if !object.is_obj() || !rt.has_type_flags(object, TypeFlags::BASE_EXC_SUBCLASS) {
+        return Ok(false);
+    }
+    let class = rt.type_of(object);
+    if !class.js_native_expando.get()
+        || class.version.get() == 0
+        || class.ty() != rt.ty(BuiltinType::Type)
+        || Gc::<Str>::exact(key).is_none()
+        || is_stack_key(key)
+    {
+        return Ok(false);
+    }
+    let Some(storage) = attrs::existing_dict(rt, object) else { return Ok(false) };
+    if Gc::<Dict>::exact(storage.value(rt)).is_none() || has_own_key(rt, storage, key)? {
+        return Ok(false);
+    }
+    // The descriptor table a fresh error's `message` got from its template holds nothing
+    // else: the error is extensible, a new key takes the default attributes and no stale
+    // attributes of `key` exist.
+    let template_metadata = dict::metadata(storage).is_none_or(|data| {
+        let shape = data.shape.get();
+        shape != 0 && int_value(i64::from(shape)) == state_rt(rt, &ERROR_MESSAGE_SHAPE)
+    });
+    if !template_metadata && !properties::extensible(rt, storage) || !store_proven(rt, object, class, key)? {
+        return Ok(false);
+    }
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, object);
+        if template_metadata {
+            properties::store_js(rt, storage, key, value)?;
+        } else {
+            properties::save(rt, storage, key, properties::Property::data(value, true, true, true))?;
+        }
+        Ok(true)
+    })
+}
+
+/// Whether the error storage `storage` has the string key `key`.
+fn has_own_key(rt: &mut Rt, storage: Gc<Dict>, key: Value) -> PyResult<bool> {
+    match dict::find_fast(rt, storage, key) {
+        Some(found) => Ok(found.is_some()),
+        None => Ok(dict::lookup(rt, storage, key)?.is_some()),
+    }
+}
+
+/// Whether [`ERROR_STORE_PROOFS`] holds, or a walk of the chain now proves, that storing
+/// `key` into `object` (an instance of `class` without own `key`) adds a plain property.
+fn store_proven(rt: &mut Rt, object: Value, class: Gc<Type>, key: Value) -> PyResult<bool> {
+    let version = int_value(i64::from(class.version.get()));
+    let proofs = Gc::<List>::exact(state_rt(rt, &ERROR_STORE_PROOFS));
+    if let Some(proofs) = proofs {
+        for index in 0..list::len(proofs) {
+            let Some(proof) = list::item_at(proofs, index).and_then(Gc::<Tuple>::exact) else { continue };
+            let [stored, stored_version, guards @ ..] = tuple::as_slice(&proof) else { continue };
+            if *stored != key || *stored_version != version {
+                continue;
+            }
+            let held = guards.as_chunks::<2>().0.iter().all(|&[link, keys]| {
+                Gc::<Dict>::exact(link).is_some_and(|map| int_value(i64::from(dict::keys_version(rt, map))) == keys)
+            });
+            if held {
+                return Ok(true);
+            }
+        }
+    }
+    let Some(proof) = store_proof(rt, object, class, key, version)? else { return Ok(false) };
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, proof);
+        let proofs = if let Some(proofs) = Gc::<List>::exact(state_rt(rt, &ERROR_STORE_PROOFS)) {
+            proofs
+        } else {
+            let created = list::with_capacity(rt, STORE_PROOFS)?;
+            let value = created.value(rt);
+            super::vm_of(rt).set_state(&ERROR_STORE_PROOFS, value);
+            created
+        };
+        if list::len(proofs) < STORE_PROOFS {
+            list::append(rt, proofs, roots[0])?;
+        } else {
+            let slot = class.version.get() as usize % STORE_PROOFS;
+            // SAFETY: `slot` is below the list's length, checked just above.
+            unsafe { list::set_item_unchecked(rt, proofs, slot, roots[0]) };
+        }
+        Ok(true)
+    })
+}
+
+/// Walks the prototype chain of `object` (an instance of `class`, at `version`) for `key`
+/// as `OrdinarySet` does: the proof tuple of [`ERROR_STORE_PROOFS`] when the walk ends
+/// without `key` or at a writable data `key`, passing only class prototype views of
+/// `class`'s bases (which `class`'s version pins) and exact dicts with a keys version.
+fn store_proof(rt: &mut Rt, object: Value, class: Gc<Type>, key: Value, version: Value) -> PyResult<Option<Value>> {
+    if super::native_props::inherited_host_member(rt, object, key) {
+        return Ok(None);
+    }
+    abi::rooted(rt, PROOF_LEN + 1, |rt, roots| {
+        roots.set(0, key);
+        roots.set(1, version);
+        roots.set(PROOF_LEN, object);
+        let mut len = 2;
+        let mut link = proxy::get_prototype_of(rt, object)?;
+        for _ in 0..super::ops_helpers::MAX_CHAIN {
+            if !super::is_js_object(link) {
+                return tuple::from_slice(rt, &roots[..len]).map(Some);
+            }
+            if let Some(owner) = super::class_prototype::view_owner(link) {
+                if !mro::is_subtype(class, owner) {
+                    return Ok(None);
+                }
+            } else if let Some(map) = Gc::<Dict>::exact(link) {
+                let keys = dict::keys_version(rt, map);
+                if keys == 0 || len == PROOF_LEN {
+                    return Ok(None);
+                }
+                roots.set(len, link);
+                roots.set(len + 1, int_value(i64::from(keys)));
+                len += 2;
+            } else {
+                return Ok(None);
+            }
+            if let Some(property) = properties::reflect_own(rt, link, key)? {
+                if property.accessor() || !property.writable() {
+                    return Ok(None);
+                }
+                return tuple::from_slice(rt, &roots[..len]).map(Some);
+            }
+            link = proxy::get_prototype_of(rt, link)?;
+        }
+        Ok(None)
     })
 }
 

@@ -2229,6 +2229,20 @@ fn set_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if js_uses_py_attr(rec, object) && access::js_store_attr(rec, insn, object)? {
         return Ok(());
     }
+    if let Some((name, _)) = attr_name(rec, insn)
+        && js_runtime::error_store_candidate(access::runtime(rec), object, name)
+    {
+        // A store adding a plain own property to an error (`this.name = …` in a class
+        // extending `Error`); the leaf declines before any effect otherwise.
+        let receiver = rec.get(insn.b)?;
+        let receiver = rec.boxed(receiver)?;
+        let value = rec.get(insn.a)?;
+        let value = rec.boxed(value)?;
+        let key = rec.kobj(name)?;
+        let done = helpers::call(rec, helpers::constructors::JS_ADD_ERROR_PROPERTY, &[receiver, key, value])?;
+        rec.guard_accepted(done)?;
+        return Ok(());
+    }
     generic::callg(rec, insn)
 }
 

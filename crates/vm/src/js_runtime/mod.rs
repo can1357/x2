@@ -40,8 +40,8 @@ mod function_props;
 mod globals;
 pub(crate) use globals::{new_plain_error, string_conversion};
 pub use globals::{
-    builtin_string_conversion, exact_error_constructor, trace_error_constructor, trace_error_droppable,
-    trace_error_message, trace_new_error,
+    builtin_string_conversion, error_store_candidate, exact_error_constructor, is_error_init, trace_add_error_property,
+    trace_error_constructor, trace_error_droppable, trace_error_message, trace_init_error, trace_new_error,
 };
 mod host;
 mod host_asyncio;
@@ -129,7 +129,7 @@ pub(crate) use open_class::build as build_open_class;
 pub use ops_helpers::{
     canonical_index, has_instance_override, instance_of_function_fast, instance_of_type, set_index,
     js_abstract_eq, js_binop_slow, js_compare_lt, js_get_elem_slow, js_get_prop_slow,
-    js_load_method_slow, js_set_elem_slow, js_set_prop_slow, js_strict_eq, js_to_int32,
+    js_load_method_slow, js_set_elem_slow, js_strict_eq, js_to_int32,
     js_to_int32_f64, js_to_number, js_to_string, js_to_uint32, js_truthy, js_typeof, typeof_spelling,
     js_unary_slow, uses_python_methods,
 };
@@ -141,6 +141,21 @@ pub use class_prototype::{
 pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors};
 pub(crate) use class_prototype::instance_lookup_misses;
 pub use properties::{is_accessor, named_write_exception, own_string_storage, plain_writable, raw_readable, small_string_keys};
+
+/// `obj.name = val` ([`ops_helpers::js_set_prop_slow`]).
+///
+/// A store adding a plain own property to an error (`this.name = …` in a class extending
+/// `Error`) skips the general store's dispatch ([`globals::add_error_property`], which that
+/// dispatch reaches too).
+///
+/// # Errors
+/// `TypeError` on `undefined`/`null`; propagates store errors.
+pub fn js_set_prop_slow(vm: &mut VmThread, obj: Value, name: Value, val: Value) -> PyResult<()> {
+    if globals::add_error_property(&mut vm.rt, obj, name, val)? {
+        return Ok(());
+    }
+    ops_helpers::js_set_prop_slow(vm, obj, name, val)
+}
 
 /// Whether the receiver keeps ordinary JS properties beside a native payload.
 #[inline]
@@ -1169,19 +1184,41 @@ fn js_class_new_plan(rt: &Rt, class: Gc<Type>) -> Option<JsNewPlan> {
     if !default_allocation(rt, class) {
         return None;
     }
-    let typeops::ClassCallPlan::PythonInit { init, .. } = typeops::class_call_plan(rt, class) else {
-        return None;
+    let init = if class.layout().kind == Some(abi::ObjKind::Exception) {
+        // A class extending `Error`: `class_call_plan` refuses its exception allocator, which
+        // `default_allocation` accepted; the rest of a `PythonInit` plan's conditions hold.
+        if class.version.get() == 0
+            || class.ty().version.get() == 0
+            || !typeops::uses_default_type_call(rt, class)
+            || class.has_flags(TypeFlags::ABSTRACT)
+            || typeops::instantiation_disallowed(rt, class)
+        {
+            return None;
+        }
+        class.slot(Slot::Init)?
+    } else {
+        let typeops::ClassCallPlan::PythonInit { init, .. } = typeops::class_call_plan(rt, class) else {
+            return None;
+        };
+        init
     };
     let init = Gc::<Function>::exact(init)?;
     init.code().has_flags(CodeFlags::JS).then_some(JsNewPlan::Class(class, init))
 }
 
-/// Whether `new class(...)` allocates with the builtin `object.__new__` under the exact
-/// `type` metaclass, so only the class's initializer remains to run.
+/// Whether `new class(...)` allocates with the builtin `object.__new__` (or, for a class
+/// extending `Error`, an ordinary exception `__new__` that only allocates) under the exact
+/// `type` metaclass, so only the class's initializer remains to run
+/// (`typeops::allocate_instance` allocates either).
 fn default_allocation(rt: &Rt, class: Gc<Type>) -> bool {
     class.ty() == rt.ty(BuiltinType::Type)
-        && class.layout().kind == Some(abi::ObjKind::Instance)
-        && mro::lookup_name(rt, class, Name::New) == rt.ty(BuiltinType::Object).slot(Slot::New)
+        && match class.layout().kind {
+            Some(abi::ObjKind::Instance) => {
+                mro::lookup_name(rt, class, Name::New) == rt.ty(BuiltinType::Object).slot(Slot::New)
+            }
+            Some(abi::ObjKind::Exception) => objects::exceptions::new_allocates(rt, class),
+            _ => false,
+        }
         && !mro::lookup_name(rt, class.ty(), Name::New)
             .is_some_and(|new| objects::slots::is_data_descriptor(rt, new))
 }

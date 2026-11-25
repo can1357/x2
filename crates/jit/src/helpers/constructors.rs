@@ -14,6 +14,18 @@ super::js_helpers!(constructors;
     JS_NEW_ERROR => ("js_new_error", new_error, &[TH, ArgKind::Ptr, VL, VL], IrType::VAL, Effects::ALLOC),
     /// Exact registered typed array, fresh zeroed backing, callback-free primitive length.
     JS_NEW_TYPED_ARRAY => ("js_new_typed_array", new_typed_array, &[TH, ArgKind::I64, VL, VL], IrType::VAL, Effects::ALLOC),
+    /// The receiver of a JS class extending `Error`: its exception allocator's instance
+    /// holding the (at most three) arguments.
+    JS_NEW_EXCEPTION => ("js_new_exception", new_exception, &[TH, ArgKind::Ptr, ArgKind::I64, VL, VL, VL],
+        IrType::VAL, Effects::ALLOC),
+    /// `super(message?)` reaching `Error`'s initializer on a fresh instance, with an explicit
+    /// virtual-frame stack prefix; `MISSING` when it declines.
+    JS_INIT_ERROR => ("js_init_error", init_error, &[TH, VL, VL, VL], IrType::VAL,
+        Effects::ALLOC.with(Effects::STORE).with(Effects::LOAD)),
+    /// `error.key = value` adding a plain own property to an instance of a class extending
+    /// `Error`; `MISSING`, nothing stored, when it declines.
+    JS_ADD_ERROR_PROPERTY => ("js_add_error_property", add_error_property, &[TH, VL, VL, VL], IrType::VAL,
+        Effects::ALLOC.with(Effects::STORE).with(Effects::LOAD)),
     /// An object constructor result replaces the allocated receiver; any primitive does not.
     JS_NEW_RESULT => ("js_new_result", new_result, &[VL, VL], IrType::VAL, Effects::PURE),
 );
@@ -40,6 +52,37 @@ unsafe extern "C" fn new_typed_array(th: *mut Thread, kind: i64, ctor: Value, le
     // SAFETY: this allocating helper publishes its caller.
     let rt = unsafe { runtime(th) };
     let result = trace_new_length(rt, kind, ctor, length);
+    allocated(rt, result)
+}
+
+/// # Safety
+/// `th` is published at the call site; the recorder guarded `class`'s identity and versions
+/// with an exception allocator that only allocates (`objects::exceptions::new_allocates`).
+unsafe extern "C" fn new_exception(th: *mut Thread, class: Gc<Type>, count: i64, a0: Value, a1: Value, a2: Value) -> u64 {
+    // SAFETY: this allocating helper publishes its caller.
+    let rt = unsafe { runtime(th) };
+    let args = [a0, a1, a2];
+    let count = usize::try_from(count).unwrap_or(0).min(args.len());
+    let result = objects::exceptions::construct_allocating(rt, class, &args[..count]);
+    allocated(rt, result)
+}
+
+/// # Safety
+/// `th` is published at the call site; the arguments and the recorded locations are trace
+/// roots.
+unsafe extern "C" fn init_error(th: *mut Thread, this: Value, message: Value, inline: Value) -> u64 {
+    // SAFETY: this allocating helper publishes its caller.
+    let rt = unsafe { runtime(th) };
+    let result = vm::js_runtime::trace_init_error(rt, this, message, inline);
+    allocated(rt, result)
+}
+
+/// # Safety
+/// `th` is published at the call site; the arguments are trace roots.
+unsafe extern "C" fn add_error_property(th: *mut Thread, object: Value, key: Value, value: Value) -> u64 {
+    // SAFETY: this allocating helper publishes its caller.
+    let rt = unsafe { runtime(th) };
+    let result = vm::js_runtime::trace_add_error_property(rt, object, key, value);
     allocated(rt, result)
 }
 

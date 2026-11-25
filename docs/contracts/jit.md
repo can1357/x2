@@ -1607,7 +1607,14 @@ caught-raise path, including its traceback and implicit chaining, unless the thr
 (below). Outside a trace `new` of such a class with at most a primitive message builds the
 same instance through the same constructor (`js_runtime::globals::new_plain_error`; vm.md §8
 "JavaScript errors in the interpreter"). Its descriptor table is a literal of one entry,
-which deleting `message` empties in place (`objects::dict::set_metadata`).
+which deleting `message` empties in place (`objects::dict::set_metadata`). `new C(…)` of a
+JS class extending `Error` inlines `C`'s constructor like any class plan, its receiver from
+the exception allocator (`js_new_exception`, at most three arguments); `super(message)`
+reaching `Error`'s initializer is the leaf `js_init_error` (the same prepared properties,
+the virtual frames' locations first in the captured stack), and a store adding a plain own
+property to the error (`this.name = …`) the leaf `js_add_error_property`. Both decline with
+nothing done (an existing instance dict or own key, an object message, a chain the
+interpreter's store proof does not cover; vm.md §8 "JavaScript errors in the interpreter").
 
 **Elided exceptions** (`X2_JIT_NOELIDE` turns them off). A raise caught by a loop-frame
 handler needs no exception object, traceback, chaining or handled-exception swap when nothing
