@@ -39,6 +39,8 @@ pub use utf16::{
 };
 use utf16::Utf16Index;
 
+// The width bits of a string wider than one byte per code unit (`state & 7` is 2 or 4).
+const WIDE: u32 = 6;
 const ASCII: u32 = 8;
 const INTERNED: u32 = 16;
 // Mark a binary concatenation so a repeatedly growing left operand can switch storage;
@@ -1092,32 +1094,11 @@ pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
             return Ok(shared);
         }
     }
-    let digits = magnitude.checked_ilog10().map_or(1, |log| log as usize + 1);
-    let length = digits + usize::from(value < 0);
+    let length = decimal_count(magnitude) + usize::from(value < 0);
     let text = unfilled_allocation(rt, length, 127)?;
     // SAFETY: the fresh, unpublished width-1 payload holds `length` units.
-    let units = unsafe { slice::from_raw_parts_mut(text.payload().cast_mut(), length) };
-    let pairs = &crate::int::DIGIT_PAIRS;
-    let mut at = length;
-    let mut rest = magnitude;
-    while rest >= 100 {
-        let pair = (rest % 100) as usize * 2;
-        rest /= 100;
-        at -= 2;
-        units[at] = pairs[pair];
-        units[at + 1] = pairs[pair + 1];
-    }
-    if rest >= 10 {
-        let pair = rest as usize * 2;
-        units[at - 2] = pairs[pair];
-        units[at - 1] = pairs[pair + 1];
-    } else {
-        units[at - 1] = b'0' + rest as u8;
-    }
-    if value < 0 {
-        units[0] = b'-';
-    }
-    let result = text.value(rt);
+    unsafe { write_decimal(text.payload().cast_mut(), length, magnitude, value < 0) };
+    let result = fresh_value(text);
     if let Some(index) = cached {
         rt.shared.get_mut().consts.small_int_strs[index] = result;
     }
@@ -1985,7 +1966,197 @@ pub fn concat(rt: &mut Rt, left: Gc<Str>, right: Gc<Str>) -> PyResult<Value> {
     if len(right) == 0 {
         return exact(rt, left);
     }
+    if !appends_in_place(left, len(right))
+        && let Some(joined) = narrow_join(rt, [left, right])
+    {
+        return joined.map(|result| {
+            result.state.set(result.state.get() | CONCAT);
+            fresh_value(result)
+        });
+    }
     concat_tail(rt, left, len(right), maximum_for(right), |result, at| copy_into(result, at, right))
+}
+
+/// The concatenation of `N` nonempty inline width-1 strings, as an exact `str`.
+///
+/// One allocation for JS template literals. A width-1 string holds no surrogate, so this is
+/// also the UTF-16 join. `None`, with nothing done, when a part is empty, wider than one byte
+/// per code unit or an accumulation prefix: the general join handles it.
+#[inline]
+pub fn join_narrow<const N: usize>(rt: &mut Rt, texts: [Gc<Str>; N]) -> Option<PyResult<Value>> {
+    narrow_join(rt, texts).map(|joined| joined.map(fresh_value))
+}
+
+/// [`join_narrow`] before the result is published: [`concat`] marks it a concatenation.
+/// No width dispatch per part: each copy is one inline byte copy.
+#[inline(always)]
+fn narrow_join<const N: usize>(rt: &mut Rt, texts: [Gc<Str>; N]) -> Option<PyResult<Gc<Str>>> {
+    let mut length = 0_usize;
+    let mut ascii = ASCII;
+    for text in texts {
+        let state = text.state.get();
+        if len(text) == 0 || state & (WIDE | Str::PREFIX_FLAG) != 0 {
+            return None;
+        }
+        length = length.checked_add(len(text)).filter(|&length| isize::try_from(length).is_ok())?;
+        ascii &= state;
+    }
+    let result = match unfilled_with_width(rt, length, 1, ascii != 0) {
+        Ok(result) => result,
+        Err(error) => return Some(Err(error)),
+    };
+    let to = result.tail().cast_mut();
+    let mut at = 0;
+    for text in texts {
+        // SAFETY: the fresh inline width-1 payload holds `length` units, the sum of these
+        // inline width-1 parts' lengths; each lands after the previous ones.
+        unsafe { copy_bytes(text.tail(), to.add(at), len(text)) };
+        at += len(text);
+    }
+    Some(Ok(result))
+}
+
+/// JavaScript's `text + spelling`, or `spelling + text` when `spelling_first`.
+///
+/// A primitive's ASCII `ToString` spelling (a number's, `true`, `undefined`, …) is joined to
+/// `text` in one allocation, without first making the spelling a string. ASCII never
+/// completes a surrogate pair, so this is [`concat_utf16`] of the two. The JS `+` slow path
+/// calls it (`"x=" + 0.5`).
+///
+/// # Errors
+/// As [`concat`].
+pub fn concat_ascii(rt: &mut Rt, text: Gc<Str>, spelling: &[u8], spelling_first: bool) -> PyResult<Value> {
+    debug_assert!(spelling.is_ascii());
+    if len(text) == 0 {
+        // SAFETY: the spelling is ASCII.
+        return unsafe { from_ascii_unchecked(rt, spelling) };
+    }
+    if spelling.is_empty() {
+        return exact(rt, text);
+    }
+    concat_written(rt, text, spelling.len(), spelling_first, |result, at| write_ascii(result, at, spelling))
+}
+
+/// JavaScript's `text + value` of an integer, or `value + text` when `digits_first`.
+///
+/// The digits are counted, then written two per division straight into the joined string
+/// (no intermediate string, scratch buffer or copy). The JS `+` slow path and the JIT's
+/// `str + int` helper call it.
+///
+/// # Errors
+/// As [`concat`].
+pub fn concat_i64(rt: &mut Rt, text: Gc<Str>, value: i64, digits_first: bool) -> PyResult<Value> {
+    if len(text) == 0 {
+        return from_i64(rt, value);
+    }
+    let magnitude = value.unsigned_abs();
+    let count = decimal_count(magnitude) + usize::from(value < 0);
+    concat_written(rt, text, count, digits_first, |result, at| {
+        if result.width() == 1 {
+            // SAFETY: `count` fresh units at `at` in the unpublished width-1 result.
+            unsafe { write_decimal(result.payload().cast_mut().add(at), count, magnitude, value < 0) };
+        } else {
+            let mut buffer = [0; 20];
+            write_ascii(result, at, crate::int::decimal_ascii(value, &mut buffer));
+        }
+    })
+}
+
+/// `text` and `count` ASCII units that `write` fills at the offset it is given, joined in one
+/// allocation: after `text` (appending to an accumulated concatenation in place, as
+/// [`concat`] does) or, when `written_first`, before it. `text` is nonempty, `count` nonzero.
+#[inline(always)]
+fn concat_written(
+    rt: &mut Rt, text: Gc<Str>, count: usize, written_first: bool, write: impl FnOnce(Gc<Str>, usize),
+) -> PyResult<Value> {
+    if !written_first && appends_in_place(text, count) {
+        return concat_tail(rt, text, count, 127, write);
+    }
+    let length = joined_length(rt, len(text), count)?;
+    let result = unfilled_allocation(rt, length, maximum_for(text))?;
+    result.state.set(result.state.get() | CONCAT);
+    if written_first {
+        write(result, 0);
+        copy_into(result, count, text);
+    } else {
+        copy_into(result, 0, text);
+        write(result, len(text));
+    }
+    Ok(fresh_value(result))
+}
+
+/// The length of a concatenation of `left` and `right` code points, or `OverflowError`.
+#[inline(always)]
+fn joined_length(rt: &mut Rt, left: usize, right: usize) -> PyResult<usize> {
+    left.checked_add(right)
+        .filter(|&length| isize::try_from(length).is_ok())
+        .ok_or_else(|| rt.raise(Exc::OverflowError, "strings are too large to concat"))
+}
+
+/// Whether appending `count` code points to `left` extends its accumulation buffer in
+/// place ([`accumulate::append`]) rather than copying it into a new string: `left` is a
+/// concatenation result of at least 64 code points, and the tail is no longer than it.
+#[inline(always)]
+fn appends_in_place(left: Gc<Str>, count: usize) -> bool {
+    left.state.get() & CONCAT != 0 && len(left) >= 64 && count <= len(left)
+}
+
+/// The value of `text`, a string allocated just now as an exact `str` (so its tag is
+/// known without comparing its type with the runtime's `str`).
+#[inline(always)]
+fn fresh_value(text: Gc<Str>) -> Value {
+    Value::heap(abi::Kind::Str, text.as_ptr())
+}
+
+/// The number of decimal digits of `magnitude`: its bit length scaled by log10(2) (1233/4096)
+/// is the count or one more than it, and one compare against a power of ten decides, where
+/// `ilog10` takes a chain of compares and divisions.
+#[inline(always)]
+fn decimal_count(magnitude: u64) -> usize {
+    const POWERS: [u64; 20] = {
+        let mut table = [1_u64; 20];
+        let mut at = 1;
+        while at < table.len() {
+            table[at] = table[at - 1] * 10;
+            at += 1;
+        }
+        table
+    };
+    // Zero has the one digit of one; setting the low bit moves no value across a power of ten.
+    let magnitude = magnitude | 1;
+    let bits = magnitude.bit_width();
+    let guess = (bits * 1233) >> 12;
+    guess as usize + 1 - usize::from(magnitude < POWERS[guess as usize])
+}
+
+/// Writes `magnitude` in decimal, after a `-` when `negative`, as the `count` bytes at `dst`
+/// (`count` is [`decimal_count`] plus the sign): two digits per division, from the end.
+///
+/// # Safety
+/// `dst` is writable for `count` bytes, and `count` is exactly the spelling's length.
+#[inline(always)]
+const unsafe fn write_decimal(dst: *mut u8, count: usize, magnitude: u64, negative: bool) {
+    let pairs = crate::int::DIGIT_PAIRS.as_ptr();
+    let mut rest = magnitude;
+    // SAFETY: the caller's contract: every write lands in `dst[..count]`, the digits from
+    // the end and the sign at the start; a pair index is below 200.
+    unsafe {
+        let mut end = dst.add(count);
+        while rest >= 100 {
+            let pair = (rest % 100) as usize * 2;
+            rest /= 100;
+            end = end.sub(2);
+            ptr::copy_nonoverlapping(pairs.add(pair), end, 2);
+        }
+        if rest >= 10 {
+            ptr::copy_nonoverlapping(pairs.add(rest as usize * 2), end.sub(2), 2);
+        } else {
+            end.sub(1).write(b'0' + rest as u8);
+        }
+        if negative {
+            dst.write(b'-');
+        }
+    }
 }
 
 /// Concatenate two nonempty pieces. The right piece need not exist as a string: its
@@ -1995,19 +2166,16 @@ fn concat_tail(
     rt: &mut Rt, left: Gc<Str>, count: usize, maximum: u32,
     fill: impl FnOnce(Gc<Str>, usize),
 ) -> PyResult<Value> {
-    let length = len(left)
-        .checked_add(count)
-        .filter(|&length| isize::try_from(length).is_ok())
-        .ok_or_else(|| rt.raise(Exc::OverflowError, "strings are too large to concat"))?;
+    let length = joined_length(rt, len(left), count)?;
     let maximum = maximum_for(left).max(maximum);
-    if left.state.get() & CONCAT != 0 && len(left) >= 64 && count <= len(left) {
+    if appends_in_place(left, count) {
         return accumulate::append(rt, left, length, maximum, fill);
     }
     let result = unfilled_allocation(rt, length, maximum)?;
     result.state.set(result.state.get() | CONCAT);
     copy_into(result, 0, left);
     fill(result, len(left));
-    Ok(result.value(rt))
+    Ok(fresh_value(result))
 }
 
 /// Get a character or a slice, using the shared slice resolver.
@@ -2247,7 +2415,27 @@ pub fn new_zeroed_with_type(
 
 #[cfg(test)]
 mod tests {
-    use super::tail_word;
+    use super::{decimal_count, tail_word, write_decimal};
+
+    #[test]
+    fn decimal_digits_match_the_standard_formatter_at_every_power_of_ten() {
+        let mut values = vec![0, 1, 9, i64::MAX, i64::MIN, i64::MIN + 1];
+        let mut power = 1_i64;
+        while let Some(next) = power.checked_mul(10) {
+            values.extend([power - 1, power, power + 1, next - 1]);
+            power = next;
+        }
+        for value in values.iter().flat_map(|&v| [v, v.wrapping_neg()]) {
+            let expected = value.to_string();
+            let magnitude = value.unsigned_abs();
+            let count = decimal_count(magnitude) + usize::from(value < 0);
+            assert_eq!(count, expected.len(), "{value}");
+            let mut bytes = [0_u8; 20];
+            // SAFETY: `count` is the spelling's length, at most 20 bytes.
+            unsafe { write_decimal(bytes.as_mut_ptr(), count, magnitude, value < 0) };
+            assert_eq!(&bytes[..count], expected.as_bytes(), "{value}");
+        }
+    }
 
     #[test]
     fn tail_word_matches_a_byte_loop_for_every_tail_length() {

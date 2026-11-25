@@ -137,6 +137,11 @@ super::js_helpers!(natives;
     JS_CONCAT2 => ("js_concat2", concat2, &[TH, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
     JS_CONCAT3 => ("js_concat3", concat3, &[TH, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
     JS_CONCAT4 => ("js_concat4", concat4, &[TH, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
+    /// A trace-guarded string and an immediate int's digits (`"id" + i`; `i + "px"` when the
+    /// flag is nonzero), joined in one allocation.
+    JS_CONCAT_INT => ("js_concat_int", concat_int, &[TH, ArgKind::Ptr, ArgKind::I64, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
+    /// As [`JS_CONCAT_INT`] for a double: its shortest round-trip spelling.
+    JS_CONCAT_FLOAT => ("js_concat_float", concat_float, &[TH, ArgKind::Ptr, ArgKind::F64, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
 );
 
 /// # Safety
@@ -144,6 +149,20 @@ super::js_helpers!(natives;
 unsafe extern "C" fn concat2(th: *mut Thread, a: Gc<objects::string::Str>, b: Gc<objects::string::Str>) -> u64 {
     // SAFETY: caller contract.
     to_abi(objects::string::concat_utf16(unsafe { runtime(th) }, a, b))
+}
+
+/// # Safety
+/// As for [`concat2`]; `value` is an immediate int's payload.
+unsafe extern "C" fn concat_int(th: *mut Thread, text: Gc<objects::string::Str>, value: i64, digits_first: i64) -> u64 {
+    // SAFETY: caller contract.
+    to_abi(objects::string::concat_i64(unsafe { runtime(th) }, text, value, digits_first != 0))
+}
+
+/// # Safety
+/// As for [`concat2`].
+unsafe extern "C" fn concat_float(th: *mut Thread, text: Gc<objects::string::Str>, value: f64, number_first: i64) -> u64 {
+    // SAFETY: caller contract.
+    to_abi(vm::js_runtime::js_concat_number(unsafe { runtime(th) }, text, value, number_first != 0))
 }
 
 /// # Safety

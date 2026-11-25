@@ -136,6 +136,7 @@ pub use ops_helpers::{
     js_to_int32_f64, js_to_number, js_to_string, js_to_uint32, js_truthy, js_typeof, typeof_spelling,
     js_unary_slow, uses_python_methods,
 };
+pub use ops_helpers::{js_concat_number, js_concat_primitive};
 
 pub use bigint::js_bigint_compare;
 pub use class_prototype::{

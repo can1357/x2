@@ -673,6 +673,11 @@ pub fn js_binop_slow(vm: &mut VmThread, op: u32, a: Value, b: Value) -> PyResult
 
 /// [`js_binop_slow`] on a runtime.
 pub fn binop(rt: &mut Rt, op: u32, a: Value, b: Value) -> PyResult<Value> {
+    if op == JS_OP_ADD
+        && let Some(joined) = js_concat_primitive(rt, a, b)
+    {
+        return joined;
+    }
     // BigInt operands are primitives: they go straight to the integer kernels, without the
     // `ToPrimitive` and coercion layers below (what the traces' `js_bigint_*` helpers call).
     if op <= JS_OP_USHR {
@@ -724,6 +729,50 @@ pub fn binop(rt: &mut Rt, op: u32, a: Value, b: Value) -> PyResult<Value> {
         JS_OP_PREPARE_KEY => prepare_property_key(rt, a, b),
         _ => Err(rt.raise(Exc::SystemError, format_args!("bad JS_BINOP operator {op}"))),
     }
+}
+
+/// `a + b` of an exact string and a string, number, boolean, `null` or `undefined`.
+///
+/// Those are their own `ToPrimitive`, and their `ToString` runs no code, so the join is one
+/// allocation ([`string::concat_ascii`]: a number's digits never become a string of their
+/// own). `None` for any other pair (objects, symbols, `BigInt`s), which [`add`] converts.
+/// The `+` slow paths of every tier try it first.
+pub fn js_concat_primitive(rt: &mut Rt, a: Value, b: Value) -> Option<PyResult<Value>> {
+    let (text, other, text_first) = match Gc::<Str>::exact(a) {
+        Some(text) => (text, b, true),
+        None => (Gc::<Str>::exact(b)?, a, false),
+    };
+    if let Some(other_text) = Gc::<Str>::exact(other) {
+        let (left, right) = if text_first { (text, other_text) } else { (other_text, text) };
+        return Some(string::concat_utf16(rt, left, right));
+    }
+    if other.is_int() {
+        return Some(string::concat_i64(rt, text, other.as_int(), !text_first));
+    }
+    if other.is_float() {
+        return Some(js_concat_number(rt, text, other.as_f64(), !text_first));
+    }
+    let spelling = if other.is_undefined() {
+        "undefined"
+    } else if other.is_none() {
+        "null"
+    } else if other.is_bool() {
+        if other.as_bool() { "true" } else { "false" }
+    } else {
+        return None;
+    };
+    Some(string::concat_ascii(rt, text, spelling.as_bytes(), !text_first))
+}
+
+/// JavaScript's `text + f` (`f + text` when `number_first`): `Number::toString(10)` of `f`
+/// formatted on the stack and joined to `text` in one allocation. [`js_concat_primitive`]
+/// and the JIT's `str + float` helper call it.
+///
+/// # Errors
+/// Only allocation failures.
+pub fn js_concat_number(rt: &mut Rt, text: Gc<Str>, f: f64, number_first: bool) -> PyResult<Value> {
+    let mut digits = [0; 64];
+    string::concat_ascii(rt, text, number_text(f, &mut digits).as_bytes(), number_first)
 }
 
 /// `a + b`.

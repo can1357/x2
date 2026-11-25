@@ -699,6 +699,12 @@ Where the implementation (crates/jit/src/baseline/) refines the design above:
   access. A `JS_LOAD_METHOD` class-method plan checks the version and instance shadow
   before staging the function and receiver. Other JS PIC actions keep their JS lookup
   paths; a cold miss reexecutes the original opcode without having changed a slot.
+- **JS `+` with a string and `ToString` of an int.** The `JS_BINOP`/`JS_BINOP_K` `+`
+  template's cold path, when either operand is an exact string, calls `js::concat`
+  (`js_runtime::js_concat_primitive`) with the instruction published; it returns `MISSING`
+  before anything ran for an operand that needs `ToPrimitive`, which takes the generic
+  step. `JS_UNARY` `TOSTRING` of an immediate int calls `js::int_to_string`
+  (`string::from_i64`) the same way instead of the generic step.
 - **Execution bytes through anchors.** The compiler reads each instruction's quickened form
   from a snapshot of the execution copy in which an anchor byte is replaced by the saved byte
   the engine keeps (`exec_bytes`); before, a recompilation compiled anchored loop headers

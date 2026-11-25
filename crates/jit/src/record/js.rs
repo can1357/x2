@@ -436,6 +436,15 @@ fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             rec.set(insn.a, joined);
             Ok(())
         }
+        JS_OP_ADD if (exact_str(vx) && number(vy)) || (number(vx) && exact_str(vy)) => {
+            match concat_number(rec, x, y, exact_str(vx))? {
+                Some(joined) => {
+                    rec.set(insn.a, joined);
+                    Ok(())
+                }
+                None => generic::callg(rec, insn),
+            }
+        }
         JS_OP_ADD..=JS_OP_POW if number(vx) && number(vy) => {
             let r = arithmetic(rec, insn, op, x, y)?;
             rec.set(insn.a, r);
@@ -458,6 +467,30 @@ fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         },
         _ => generic::callg(rec, insn),
     }
+}
+
+/// `x + y` of an exact str and a number (`text_first` when the str is `x`): an `int` through
+/// the `js_concat_int` native, which writes the digits straight into the joined string, a
+/// `flt` through `js_concat_float`; the result typed `str`. `None`, for the generic step,
+/// unless the loaded number is typed `int` or `flt` and the str `str`.
+fn concat_number(rec: &mut Recorder, x: Operand, y: Operand, text_first: bool) -> RecResult<Option<IrRef>> {
+    let (text, number) = if text_first { (x, y) } else { (y, x) };
+    if number.wide(rec) {
+        return Ok(None);
+    }
+    let number = number.load(rec)?;
+    let text = text.load(rec)?;
+    if rec.ty(text).base() != IrType::STR {
+        return Ok(None);
+    }
+    let (helper, number) = match rec.ty(number).base() {
+        IrType::INT => (helpers::natives::JS_CONCAT_INT, access::widen(rec, number)?),
+        IrType::FLT => (helpers::natives::JS_CONCAT_FLOAT, number),
+        _ => return Ok(None),
+    };
+    let number_first = rec.ki64(i64::from(!text_first))?;
+    let joined = helpers::call(rec, helper, &[text, number, number_first])?;
+    rec.emit(IrOp::UNBOX, IrType::STR.guarded(), joined.0, 0).map(Some)
 }
 
 /// `x op y` for `+ - * / % **` on numbers. Floats, including wide JS integers, keep their

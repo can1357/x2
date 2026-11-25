@@ -383,6 +383,23 @@ unsafe extern "C" fn binop_slow(th: *mut Thread, op: u32, x: Value, y: Value) ->
     to_abi(js_runtime::js_binop_slow(vm, op, x, y))
 }
 
+/// Slow path of `+` with a string operand: a string or primitive joined in one allocation
+/// ([`js_runtime::js_concat_primitive`]) without the general operator's dispatch, else
+/// [`binop_slow`]'s conversions.
+///
+/// # Safety
+/// As [`binop_slow`].
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn concat_slow(th: *mut Thread, x: Value, y: Value) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    match js_runtime::js_concat_primitive(&mut vm.rt, x, y) {
+        Some(joined) => to_abi(joined),
+        None => to_abi(js_runtime::js_binop_slow(vm, JS_OP_ADD, x, y)),
+    }
+}
+
 /// Slow path of `JS_UNARY`.
 ///
 /// # Safety
@@ -650,7 +667,11 @@ unsafe extern "C" fn set_elem_slow(
 /// Handler-body contract.
 #[inline(always)]
 unsafe fn binop_into(st: &mut St, o: impl Operands, op: u32, x: Value, y: Value) -> Ctl {
-    let value = if let Some(value) = handler_binop(o, op, x, y) {
+    // `+` with a string never takes a numeric path: the generic variant (where a fast one
+    // that declined continues) tests for it first.
+    let value = if !o.fast() && op == JS_OP_ADD && (x.is_str() || y.is_str()) {
+        slow!(st, o, concat_slow(st.th, x, y))
+    } else if let Some(value) = handler_binop(o, op, x, y) {
         value
     } else {
         slow!(st, o, binop_slow(st.th, op, x, y))

@@ -2292,7 +2292,11 @@ impl Compiler<'_, '_> {
                 self.asm.jcc(Cond::E, slow);
             }
             JsArith::Add | JsArith::Sub | JsArith::Mul | JsArith::Div => {
-                let slow = self.slow(pc, len);
+                let slow = if op == JsArith::Add {
+                    self.concat_slow(pc, len, dest, (left, right))
+                } else {
+                    self.slow(pc, len)
+                };
                 let number = self.asm.label();
                 let store = self.asm.label();
                 if op != JsArith::Div {
@@ -2424,6 +2428,35 @@ impl Compiler<'_, '_> {
         true
     }
 
+    /// The slow path of JS `+` (out of line): a string operand joins the other through
+    /// [`js::concat`] with the instruction published, storing `R[dest]`; operands it
+    /// declines (no string, or an object to convert) take the generic step.
+    fn concat_slow(&mut self, pc: usize, len: usize, dest: usize, (left, right): (Operand, Operand)) -> Label {
+        let slow = self.slow(pc, len);
+        let (label, call) = (self.asm.label(), self.asm.label());
+        let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+        self.asm.bind(label);
+        let loaded = self.load(RSI, left) && self.load(RDX, right);
+        debug_assert!(loaded, "js_arith loaded both operands");
+        self.asm.tag(RCX, RSI);
+        self.asm.cmpi(RCX, STR_HI);
+        self.asm.jcc(Cond::E, call);
+        self.asm.tag(RCX, RDX);
+        self.asm.cmpi(RCX, STR_HI);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.bind(call);
+        self.publish(pc);
+        self.asm.mov(RDI, TH);
+        let helper: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = js::concat;
+        self.call_leaf(helper as *const ());
+        self.asm.cmpi(RAX, Value::MISSING.to_bits());
+        self.asm.jcc(Cond::E, slow);
+        self.finish_call(pc, len, Some(dest), true);
+        self.asm.jmp(self.pcs[pc + len]);
+        self.asm.section = section;
+        label
+    }
+
     fn bool_result(&mut self, dest: usize, emit: impl FnOnce(&mut Self, Label, Label)) {
         let (yes, no, store) = (self.asm.label(), self.asm.label(), self.asm.label());
         emit(self, yes, no);
@@ -2478,11 +2511,21 @@ impl Compiler<'_, '_> {
                 return true;
             }
             let leaf = if op == compiler::opflags::JS_UNARY_TOSTRING {
-                let slow = self.slow(pc, len);
+                // A string is itself; an int's digits are a published call; the rest take
+                // the generic step.
+                let (slow, digits) = (self.slow(pc, len), self.asm.label());
                 self.asm.tag(RDX, RAX);
                 self.asm.cmpi(RDX, STR_HI);
-                self.asm.jcc(Cond::Ne, slow);
+                self.asm.jcc(Cond::Ne, digits);
                 self.asm.st(RAX, BASE, ins.a() as i64 * 8);
+                let section = core::mem::replace(&mut self.asm.section, Section::Cold);
+                self.asm.bind(digits);
+                self.asm.cmpi(RDX, INT_HI);
+                self.asm.jcc(Cond::Ne, slow);
+                let helper: unsafe extern "C" fn(*mut Thread, Value) -> u64 = js::int_to_string;
+                self.call_published(pc, len, helper as usize, &[Arg::Reg(RAX)], Some(ins.a()), true);
+                self.asm.jmp(self.pcs[pc + len]);
+                self.asm.section = section;
                 return true;
             } else if let Some(leaf) = js::unary(op) {
                 leaf

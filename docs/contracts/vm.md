@@ -774,10 +774,23 @@ there: the proof (state key `js.Error.storeProofs`, at most eight) holds the key
 class version (which pins every class prototype view on the chain) and each dict on the
 chain with its keys version.
 
+**JavaScript `+` with a string.** When `+` has a string operand and the numeric fast path
+declines, the handlers call `concat_slow` (`ops::js`), whose
+`js_runtime::js_concat_primitive` joins an exact string with an exact string
+(`string::concat_utf16`), an immediate int (`string::concat_i64`: the digits written into
+the joined string, no intermediate string), a float (its shortest round-trip spelling
+formatted on the stack), a boolean, `null` or `undefined` (`string::concat_ascii`) in one
+allocation; any other operand (objects, symbols, BigInts) declines before anything runs to
+`js_binop_slow`'s `ToPrimitive` path. The baseline tier calls the same function from its
+`+` template's cold path with the instruction published, and the tracing JIT lowers
+`str + int` and `str + float` to `js_concat_int`/`js_concat_float` (jit-ir.md).
+
 **JavaScript string conversion and padding in the interpreter.** A template literal converts
 each part that is not statically a string with `JS_UNARY` `TOSTRING` (an immediate int through
 `string::from_i64`, which writes the digits into the one allocation) and joins two or more
-parts with `BUILD_STR`, whose JS body is `format::build_js_str` (objects-api.md): two to
+parts with `BUILD_STR`, whose JS body is `format::build_js_str` (objects-api.md): three or
+four nonempty inline Latin-1 parts take `string::join_narrow` (one allocation, one byte copy
+per part), two to
 eight nonempty Latin-1 parts are copied in one pass, any other shape takes the general join
 with its surrogate pairing. `String(x)` at a `CALL_BUILTIN_TYPE` site calls
 `js_runtime::string_conversion` (caches.md "Call forms"): the conversion alone, a symbol's

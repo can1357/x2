@@ -379,6 +379,31 @@ pub(super) extern "C" fn remainder(left: Value, right: Value) -> u64 {
     js_fast_binop(compiler::opflags::JS_OP_MOD, left, right).map_or(MISS, Value::to_bits)
 }
 
+/// The slow path of JS `+` with a string operand: a string joined with a string or another
+/// primitive ([`vm::js_runtime::js_concat_primitive`]: no user code, one allocation), or
+/// `MISSING` before anything ran for an operand that needs `ToPrimitive`; `ERR` when the
+/// allocation raised. The caller has the instruction published.
+///
+/// # Safety
+/// `th` is the running thread; the operands are live values.
+pub(super) unsafe extern "C" fn concat(th: *mut Thread, left: Value, right: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    vm::js_runtime::js_concat_primitive(rt, left, right).map_or(Value::MISSING.to_bits(), objects::to_abi)
+}
+
+/// `ToString` of an immediate int (`JS_UNARY` with `TOSTRING`: a template literal's `${i}`):
+/// its digits written straight into a new string; `ERR` when the allocation raised. The
+/// caller has the instruction published.
+///
+/// # Safety
+/// `th` is the running thread; `value` is an immediate int.
+pub(super) unsafe extern "C" fn int_to_string(th: *mut Thread, value: Value) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    objects::to_abi(objects::string::from_i64(rt, value.as_int()))
+}
+
 /// The shared primitive case of boxed JS `ToBoolean`, including floats and `0n`.
 pub(super) extern "C" fn truthy(value: Value) -> u64 {
     u64::from(vm::js_runtime::js_truthy(value))

@@ -714,7 +714,9 @@ messages.
 | `string::eq(Gc<Str>, Gc<Str>) -> bool`, `string::compare(Gc<Str>, Gc<Str>) -> Ordering` | Content equality and code-point order. |
 | `string::repr(rt, Gc<Str>)`, `string::ascii_escape(rt, Gc<Str>)` | `repr(s)`; `ascii`'s escaping of a repr text. |
 | `string::format(rt, Gc<Str>, spec: Gc<Str>)` | `format(s, spec)`, spec non-empty. |
-| `string::concat(rt, Gc<Str>, Gc<Str>)` | `a + b`. |
+| `string::concat(rt, Gc<Str>, Gc<Str>)` | `a + b`; two inline width-1 strings are joined without width dispatch. |
+| `string::concat_ascii(rt, Gc<Str>, &[u8], spelling_first)`, `string::concat_i64(rt, Gc<Str>, i64, digits_first)` | JS `text + spelling` (or `spelling + text`) of an ASCII spelling or an integer's digits, written into the one joined allocation. |
+| `string::join_narrow(rt, [Gc<Str>; N]) -> Option<PyResult<Value>>` | `N` nonempty inline width-1 strings joined in one allocation; `None` (nothing done) for any other part. |
 | `string::getitem(rt, Gc<Str>, key)` | Index (via `number::index_isize`) or `slice`; `string index out of range`, `string indices must be integers, not 'X'`. |
 | `string::contains(rt, Gc<Str>, item) -> PyResult<bool>` | `'in <string>' requires string as left operand, not X`. |
 | `string::iter(rt, Gc<Str>)` | A `str_ascii_iterator`/`str_iterator` built with `seqiter::new`. |
