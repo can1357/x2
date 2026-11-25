@@ -5,7 +5,8 @@
 //!   with all its ancestors, root first; each one's own `tsconfig.json` (else `jsconfig.json`)
 //!   is loaded, and a directory's enclosing config is its own or its parent's. Configs are
 //!   never merged across directories: the nearest one wins, even when it is empty or not
-//!   valid JSONC (then nothing applies). Results are cached for the life of the process.
+//!   valid JSONC (then nothing applies). A resolution miss rechecks enclosing directories;
+//!   already parsed config files retain their process lifetime.
 //! - **Parsing.** JSONC as Bun's tsconfig parser accepts it: comments, trailing commas,
 //!   single-quoted strings, JavaScript number literals, anything after the root value. The
 //!   first `extends`, `compilerOptions` and option key wins; in `paths` a repeated pattern
@@ -92,17 +93,17 @@ pub(super) fn visit_file(path: &Path) {
     let Some(dir) = path.parent() else { return };
     let name = dir.to_string_lossy();
     if dir.is_absolute() {
-        // The process-wide cache never invalidates. Repeated loads from the same directory
+        // A resolution retry revisits its importer separately. Repeated loads from the same directory
         // have no additional side effects, so they need not lock it again.
         LAST_VISITED_DIR.with(|last| {
             let mut last = last.borrow_mut();
             if last.as_str() != name.as_ref() {
-                enclosing(&name);
+                enclosing(&mut Probes::default(), &name);
                 name.as_ref().clone_into(&mut last);
             }
         });
     } else {
-        enclosing(&name);
+        enclosing(&mut Probes::default(), &name);
     }
 }
 
@@ -141,7 +142,7 @@ fn module_jsx() -> &'static ModuleJsx {
             ["tsconfig.json", "jsconfig.json"]
                 .iter()
                 .map(|name| join(&cwd, name))
-                .find(|path| Path::new(path).is_file())
+                .find(|path| Probes::default().is_file(path))
                 .and_then(|file| cache.load(&file))
         };
         let mut options = ts::JsxOptions::default();
@@ -234,7 +235,7 @@ extern "C" fn set_diagnostics_typed(enabled: bool) {
 /// (the shared resolver's tsconfig step, [`super::resolve`]). Visits `dir` either way (see
 /// the module docs).
 pub(super) fn resolve_in(fs: &mut Probes, dir: &str, spec: &str, kind: Kind) -> Option<String> {
-    let config = enclosing(dir);
+    let config = enclosing(fs, dir);
     if is_relative(spec) || spec.is_empty() || is_builtin(spec) {
         return None;
     }
@@ -289,14 +290,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The enclosing config of the directory `dir`, visiting it and its ancestors.
-fn enclosing(dir: &str) -> Option<Arc<TsConfig>> {
+fn enclosing(fs: &mut Probes, dir: &str) -> Option<Arc<TsConfig>> {
     let mut guard = lock(&CACHE);
     let cache = guard.get_or_insert_with(|| Cache { dirs: HashMap::new(), files: HashMap::new() });
-    if let Some(found) = cache.dirs.get(dir) {
+    if !fs.refreshing() && let Some(found) = cache.dirs.get(dir) {
         return found.clone();
     }
-    let canonical = fs::canonicalize(dir).map_or_else(|_| absolute(dir), |path| path.to_string_lossy().into_owned());
-    let found = cache.enclosing_canonical(&canonical);
+    let canonical = fs.canonical_dir(dir).unwrap_or_else(|| absolute(dir));
+    let found = cache.enclosing_canonical(fs, &canonical);
     cache.dirs.insert(dir.to_owned(), found.clone());
     found
 }
@@ -304,12 +305,12 @@ fn enclosing(dir: &str) -> Option<Arc<TsConfig>> {
 impl Cache {
     /// The enclosing config of the canonical directory `dir`: the uncached ancestors are
     /// visited root first, as Bun builds a directory's info after its parent's.
-    fn enclosing_canonical(&mut self, dir: &str) -> Option<Arc<TsConfig>> {
+    fn enclosing_canonical(&mut self, fs: &mut Probes, dir: &str) -> Option<Arc<TsConfig>> {
         let mut pending = Vec::new();
         let mut inherited = None;
         let mut current = dir.to_owned();
         loop {
-            if let Some(found) = self.dirs.get(&current) {
+            if !fs.refreshing() && let Some(found) = self.dirs.get(&current) {
                 inherited = found.clone();
                 break;
             }
@@ -321,7 +322,7 @@ impl Cache {
             }
         }
         for dir in pending.into_iter().rev() {
-            let own = ["tsconfig.json", "jsconfig.json"].iter().map(|name| join(&dir, name)).find(|path| Path::new(path).is_file());
+            let own = ["tsconfig.json", "jsconfig.json"].iter().map(|name| join(&dir, name)).find(|path| fs.is_file(path));
             if let Some(file) = own {
                 inherited = self.load(&file).map(Arc::new);
             }
@@ -814,7 +815,8 @@ fn load_from_main_field(fs: &mut Probes, dir: &str, field: &str, extensions: &[&
 
 /// The non-empty string main fields of `dir/package.json`.
 fn main_fields(fs: &mut Probes, dir: &str) -> Vec<(&'static str, String)> {
-    let Some(bytes) = fs.manifest(dir) else { return Vec::new() };
+    let directory = fs.directory(dir);
+    let Some(bytes) = directory.manifest(dir) else { return Vec::new() };
     let text = String::from_utf8_lossy(bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let Some(root) = parse_jsonc(text, false, &mut Vec::new()) else {

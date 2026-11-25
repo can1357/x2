@@ -541,31 +541,32 @@ fs node:fs
 "##);
 }
 
-/// Filesystem probes belong to a resolution, not to the module registry. In particular,
-/// a successful lower-priority match must not hide a newly viable higher-priority one.
+/// Successful picks stick like Node's path cache. Bun-style directory busting on a miss
+/// still discovers new files, directories and packages in an already-running process.
 #[test]
-#[cfg(unix)]
-fn resolution_probes_are_request_local() {
+fn resolution_snapshots_retry_misses() {
     let scratch = Scratch::new("resolution_requests");
-    scratch.write("tsconfig.json", r#"{"compilerOptions":{"paths":{"lib-pick":["./lib/pick"]}}}"#);
+    scratch.write("bunfig.toml", "[install]\nauto = \"disable\"\n");
     scratch.write("lib/pick.js", "");
-    scratch.symlink("target.ts", "lib/pick.tsx");
-    scratch.write("node_modules/local/index.js", "");
-    scratch.write("node_modules/local/other.js", "");
-    scratch.write("node_modules/local/package.json", "{");
     scratch.write("main.mjs", r#"
-import { writeFileSync, unlinkSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 const show = (spec) => console.log(Bun.resolveSync(spec, import.meta.dir).slice(import.meta.dir.length + 1));
 show("./lib/pick");
-writeFileSync("target.ts", "");
-show("lib-pick");
-unlinkSync("target.ts");
+writeFileSync("lib/pick.tsx", "");
 show("./lib/pick");
-show("local");
-writeFileSync("node_modules/local/package.json", '{"main":"other.js"}');
-show("local");
+for (const spec of ["./lib/new", "new-package", "mapped"]) {
+  try { show(spec); } catch { console.log("missing", spec); }
+}
+writeFileSync("lib/new.ts", "export default 42");
+console.log((await import("./lib/new")).default);
+mkdirSync("node_modules/new-package", { recursive: true });
+writeFileSync("node_modules/new-package/package.json", '{"main":"answer.js"}');
+writeFileSync("node_modules/new-package/answer.js", "");
+show("new-package");
+writeFileSync("tsconfig.json", '{"compilerOptions":{"paths":{"mapped":["./lib/new"]}}}');
+show("mapped");
 "#);
-    expect(&scratch, "main.mjs", "lib/pick.js\ntarget.ts\nlib/pick.js\nnode_modules/local/index.js\nnode_modules/local/other.js\n");
+    expect(&scratch, "main.mjs", "lib/pick.js\nlib/pick.js\nmissing ./lib/new\nmissing new-package\nmissing mapped\n42\nnode_modules/new-package/answer.js\nlib/new.ts\n");
 }
 
 /// Import attributes and loaders: JSON, JSONC, TOML, text and file modules, `bunfig.toml` `[loader]` mappings, `import()` with `{ with: { type } }`, and `require` of data files.

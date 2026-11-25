@@ -1,33 +1,62 @@
-//! Module-resolution probes. Exact hits use the kernel directly. For an extension family,
-//! skip absent siblings using a process-wide, stamp-validated directory listing.
+//! Bun-style process-wide module-resolution directory snapshots. A failed resolution gets
+//! one new pass that replaces each snapshot it uses. Hits never poll directory timestamps.
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use fast_hash::{FastMap, FastSet};
+use super::resolve::Package;
 
-/// Conservative membership filter for extension probes. A hit still goes through the OS:
-/// symlink targets need not be in this directory, and spelling, search permission and
-/// file type belong to the kernel. Keep fresh/ambiguous directories on the direct path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind { File, Dir, Other, Probe }
+
+/// Exact names have the type returned by readdir. A folded spelling is only a hint to
+/// consult the OS: case-sensitive volumes can contain both `a.ts` and `A.ts`. Likewise
+/// only the kernel knows Unicode normalization rules, symlink targets and unlisted aliases.
 struct Listing {
-    stamp: [i64; 6],
-    names: Option<FastSet<u64>>,
+    names: FastMap<Box<[u8]>, Kind>,
+    trust_absence: bool,
 }
 
-fn directory_stamp(dir: &str) -> Option<[i64; 6]> {
-    let m = fs::metadata(dir).ok()?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    // A coarse filesystem can still timestamp a second mutation in its current tick.
-    (m.is_dir() && m.ctime() >= 0 && (m.ctime() as u64) < now).then_some([
-        m.dev() as i64, m.ino() as i64, m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(),
-    ])
-}
+impl Listing {
+    fn read(dir: &str) -> Option<Self> {
+        // A directory can allow listing but deny traversal. Opening '/.' requires search
+        // permission on dir itself, just as looking up a child does.
+        let entries = match fs::read_dir(format!("{dir}/.")) {
+            Ok(entries) => entries,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+                return Some(Self { names: FastMap::default(), trust_absence: true });
+            }
+            Err(_) => return None,
+        };
+        let mut names = FastMap::default();
+        let mut trust_absence = enumerable(dir);
+        for entry in entries {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let name = name.as_encoded_bytes();
+            if !name.is_ascii() { trust_absence = false; }
+            if name.iter().any(u8::is_ascii_uppercase) {
+                names.entry(name.to_ascii_lowercase().into_boxed_slice()).or_insert(Kind::Probe);
+            }
+            let kind = match entry.file_type() {
+                Ok(t) if t.is_file() => Kind::File,
+                Ok(t) if t.is_dir() => Kind::Dir,
+                Ok(t) if !t.is_symlink() => Kind::Other,
+                _ => Kind::Probe,
+            };
+            names.insert(name.into(), kind);
+        }
+        Some(Self { names, trust_absence })
+    }
 
-// Fold ASCII only. A collision gives an extra kernel lookup, never a wrong match.
-fn folded(mut hash: u64, bytes: &[u8]) -> u64 {
-    for b in bytes { hash = (hash ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x100000001b3); }
-    hash
+    fn entry(&self, name: &str) -> Kind {
+        let bytes = name.as_bytes();
+        if let Some(&kind) = self.names.get(bytes) { return kind; }
+        if !self.trust_absence || !bytes.is_ascii() ||
+            (bytes.iter().any(u8::is_ascii_uppercase) && self.names.contains_key(bytes.to_ascii_lowercase().as_slice())) {
+            Kind::Probe
+        } else { Kind::Other }
+    }
 }
 
 // A user-space/network filesystem may resolve aliases it never returns in readdir
@@ -55,142 +84,148 @@ fn enumerable(dir: &str) -> bool {
     false
 }
 
-impl Listing {
-    const SEED: u64 = 0xcbf29ce484222325;
+pub(super) struct Directory {
+    entries: OnceLock<Option<Listing>>,
+    canonical: OnceLock<Option<Box<str>>>,
+    manifest: OnceLock<Option<Box<[u8]>>>,
+    pub(super) package: OnceLock<Option<Arc<Package>>>,
+}
 
-    fn names(dir: &str) -> Option<FastSet<u64>> {
-        let mut names = FastSet::default();
-        for (i, entry) in fs::read_dir(dir).ok()?.enumerate() {
-            let name = entry.ok()?.file_name();
-            let bytes = name.as_encoded_bytes();
-            // Non-ASCII normalization and case folding are filesystem-specific.
-            if i >= 4096 || !bytes.is_ascii() { return None; }
-            names.insert(folded(Self::SEED, bytes));
-        }
-        Some(names)
+impl Directory {
+    fn new() -> Self {
+        Self { entries: OnceLock::new(), canonical: OnceLock::new(), manifest: OnceLock::new(), package: OnceLock::new() }
     }
 
-    fn get(dir: &str) -> Option<Arc<Self>> {
-        static DIRECTORIES: LazyLock<Mutex<FastMap<Box<str>, Arc<Listing>>>> =
-            LazyLock::new(|| Mutex::new(FastMap::default()));
-        let stamp = directory_stamp(dir)?;
-        let lock = || DIRECTORIES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(found) = lock().get(dir).filter(|cached| cached.stamp == stamp) {
-            return Some(Arc::clone(found));
+    fn entry(&self, dir: &str, name: &str) -> Kind {
+        self.entries.get_or_init(|| Listing::read(dir)).as_ref().map_or(Kind::Probe, |list| list.entry(name))
+    }
+
+    fn canonical(&self, dir: &str) -> Option<&str> {
+        self.canonical.get_or_init(|| canonical_existing(dir).map(String::into_boxed_str)).as_deref()
+    }
+
+    pub(super) fn manifest(&self, dir: &str) -> Option<&[u8]> {
+        self.manifest.get_or_init(|| {
+            if matches!(self.entry(dir, "package.json"), Kind::Other | Kind::Dir) { return None; }
+            fs::read(std::path::Path::new(dir).join("package.json")).ok().map(Vec::into_boxed_slice)
+        }).as_deref()
+    }
+
+    fn file(&self, path: &str, dir: &str, name: &str) -> Option<String> {
+        match self.entry(dir, name) {
+            Kind::File => {
+                let parent = self.canonical(dir)?;
+                Some(if parent == dir { path.to_owned() } else { format!("{}/{name}", parent.trim_end_matches('/')) })
+            }
+            Kind::Probe => direct_file(path),
+            _ => None,
         }
-        let names = enumerable(dir).then(|| Self::names(dir)).flatten();
-        if directory_stamp(dir)? != stamp { return None; }
-        let listing = Arc::new(Self { stamp, names });
-        let mut dirs = lock();
-        if dirs.len() >= 512 { dirs.clear(); }
-        dirs.insert(dir.into(), Arc::clone(&listing));
-        Some(listing)
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    File,
-    Dir,
-    Other,
-}
+static DIRECTORIES: LazyLock<Mutex<FastMap<Box<str>, Arc<Directory>>>> =
+    LazyLock::new(|| Mutex::new(FastMap::default()));
 
-/// The filesystem answers used by one resolution. Empty maps don't allocate.
 #[derive(Default)]
 pub(super) struct Probes {
-    stats: FastMap<Box<str>, Kind>,
-    /// Missing, unreadable and malformed manifests must not cause extra opens when a
-    /// tsconfig candidate and ordinary package resolution visit the same directory.
-    manifests: FastMap<Box<str>, Option<Vec<u8>>>,
+    /// During the retry only, replace stale directories on first visit. A normal hit
+    /// allocates no tracking set, and a miss doesn't flush unrelated directories.
+    refreshed: Option<FastSet<Box<str>>>,
 }
 
 impl Probes {
-    pub(super) fn manifest(&mut self, dir: &str) -> Option<&[u8]> {
-        if !self.manifests.contains_key(dir) {
-            let contents = fs::read(std::path::Path::new(dir).join("package.json")).ok();
-            self.manifests.insert(dir.into(), contents);
-        }
-        self.manifests.get(dir)?.as_deref()
+    pub(super) fn retry() -> Self { Self { refreshed: Some(FastSet::default()) } }
+
+    pub(super) fn refreshing(&self) -> bool { self.refreshed.is_some() }
+
+    pub(super) fn directory(&mut self, dir: &str) -> Arc<Directory> {
+        // Relative NODE_PATH entries depend on the current working directory.
+        if !dir.starts_with('/') { return Arc::new(Directory::new()); }
+        let refresh = self.refreshed.as_mut().is_some_and(|dirs| !dirs.contains(dir) && dirs.insert(dir.into()));
+        let mut dirs = DIRECTORIES.lock().unwrap_or_else(|e| e.into_inner());
+        if !refresh && let Some(cached) = dirs.get(dir) { return cached.clone(); }
+        let directory = Arc::new(Directory::new());
+        dirs.insert(dir.into(), directory.clone());
+        directory
     }
 
-    /// Try each extension of `base + stem`. The second piece is `/index` for directory
-    /// probes; accepting it separately lets the whole family use one filename buffer.
-    pub(super) fn extensions(&mut self, base: &str, stem: &str, extensions: &[&str]) -> Option<String> {
-        if extensions.is_empty() {
-            return None;
-        }
-        let mut candidate = String::with_capacity(base.len() + stem.len() + 5);
-        candidate.push_str(base);
-        candidate.push_str(stem);
-        let len = candidate.len();
-        let split = candidate.rfind('/');
-        let listing = split.and_then(|slash| Listing::get(&candidate[..slash.max(1)]));
-        let filter = split.zip(listing.as_deref()).and_then(|(slash, listing)| {
-            let base = &candidate.as_bytes()[slash + 1..];
-            base.is_ascii().then(|| (listing.names.as_ref(), folded(Listing::SEED, base)))
-        });
-        for extension in extensions {
-            if let Some((Some(names), hash)) = filter
-                && !names.contains(&folded(hash, extension.as_bytes())) { continue; }
-            candidate.truncate(len);
-            candidate.push_str(extension);
-            if let Some(found) = self.file(&candidate) {
-                return Some(found);
-            }
-        }
-        None
+    pub(super) fn canonical_dir(&mut self, dir: &str) -> Option<String> {
+        self.directory(dir).canonical(dir).map(str::to_owned)
     }
 
-    /// A candidate's canonical filename. On Darwin the same lookup reports its type
-    /// and, for an already canonical path, confirms its spelling.
     pub(super) fn file(&mut self, path: &str) -> Option<String> {
-        if let Some(&kind) = self.stats.get(path) {
-            return (kind == Kind::File).then(|| canonical(path));
-        }
-        #[cfg(target_os = "macos")]
-        if let Some((kind, same)) = type_and_spelling(path.as_bytes()) {
-            self.remember(path, kind);
-            return (kind == Kind::File).then(|| if same { path.to_owned() } else { realpath(path) });
-        }
-        (self.kind(path) == Kind::File).then(|| realpath(path))
+        let Some((dir, name)) = split(path) else { return direct_file(path) };
+        self.directory(dir).file(path, dir, name)
     }
 
     pub(super) fn is_dir(&mut self, path: &str) -> bool {
         self.kind(path) == Kind::Dir
     }
 
+    pub(super) fn is_file(&mut self, path: &str) -> bool {
+        self.kind(path) == Kind::File
+    }
+
     fn kind(&mut self, path: &str) -> Kind {
-        if let Some(&kind) = self.stats.get(path) {
-            return kind;
+        if let Some((dir, name)) = split(path) {
+            let kind = self.directory(dir).entry(dir, name);
+            if kind != Kind::Probe { return kind; }
         }
-        let kind = match fs::metadata(path) {
+        match fs::metadata(path) {
             Ok(meta) if meta.is_file() => Kind::File,
             Ok(meta) if meta.is_dir() => Kind::Dir,
             _ => Kind::Other,
-        };
-        self.remember(path, kind);
-        kind
+        }
     }
 
-    fn remember(&mut self, path: &str, kind: Kind) {
-        // An exact file ends the simple-import path: don't allocate a map or copy its name.
-        if kind != Kind::File || !self.stats.is_empty() {
-            self.stats.insert(path.into(), kind);
+    /// Batch all probes of an extension family against the same directory snapshot.
+    pub(super) fn extensions(&mut self, base: &str, stem: &str, extensions: &[&str]) -> Option<String> {
+        if extensions.is_empty() { return None; }
+        let mut path = String::with_capacity(base.len() + stem.len() + 5);
+        path.push_str(base);
+        path.push_str(stem);
+        let len = path.len();
+        let slash = path.rfind('/');
+        let listing = slash.map(|i| self.directory(&path[..i.max(1)]));
+        for ext in extensions {
+            path.truncate(len);
+            path.push_str(ext);
+            let found = match (slash, &listing) {
+                (Some(i), Some(listing)) => listing.file(&path, &path[..i.max(1)], &path[i+1..]),
+                _ => direct_file(&path),
+            };
+            if found.is_some() { return found; }
         }
+        None
     }
 }
 
-/// `path` with symbolic links resolved, or itself when that fails.
-pub(crate) fn canonical(path: &str) -> String {
+fn split(path: &str) -> Option<(&str, &str)> {
+    let i = path.rfind('/')?;
+    let name = &path[i+1..];
+    (!matches!(name, "" | "." | "..")).then(|| (&path[..i.max(1)], name))
+}
+
+fn direct_file(path: &str) -> Option<String> {
     #[cfg(target_os = "macos")]
-    if matches!(type_and_spelling(path.as_bytes()), Some((_, true))) {
-        return path.to_owned();
+    if let Some((kind, same)) = type_and_spelling(path.as_bytes()) {
+        return (kind == Kind::File).then(|| if same { path.to_owned() } else { realpath(path) });
     }
-    realpath(path)
+    fs::metadata(path).ok()?.is_file().then(|| realpath(path))
+}
+
+pub(crate) fn canonical(path: &str) -> String {
+    Probes::default().file(path).or_else(|| canonical_existing(path)).unwrap_or_else(|| path.to_owned())
+}
+
+fn canonical_existing(path: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if matches!(type_and_spelling(path.as_bytes()), Some((_, true))) { return Some(path.to_owned()); }
+    fs::canonicalize(path).ok().map(|p| p.to_string_lossy().into_owned())
 }
 
 fn realpath(path: &str) -> String {
-    fs::canonicalize(path).map_or_else(|_| path.to_owned(), |real| real.to_string_lossy().into_owned())
+    fs::canonicalize(path).map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned())
 }
 
 /// Darwin's `realpath` walks every path component even for the ordinary absolute paths
@@ -253,16 +288,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suffix_filter_never_rejects_ascii_case_aliases_or_dangling_links() {
+    fn alias_and_symlink_probes_use_the_kernel_spelling_and_type() {
         let dir = std::env::temp_dir().join(format!("x2-probe-listing-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("Entry.TS"), []).unwrap();
         std::os::unix::fs::symlink("not-created", dir.join("pick.tsx")).unwrap();
-        let names = Listing::names(dir.to_str().unwrap()).unwrap();
-        assert!(names.contains(&folded(folded(Listing::SEED, b"entry"), b".ts")));
-        assert!(names.contains(&folded(Listing::SEED, b"pick.tsx")));
         fs::write(dir.join("café.ts"), []).unwrap();
-        assert!(Listing::names(dir.to_str().unwrap()).is_none());
+        let mut probes = Probes::default();
+        for name in ["Entry.TS", "entry.ts", "eNtRy.ts", "pick.tsx", "cafe\u{301}.ts"] {
+            let path = dir.join(name);
+            assert_eq!(probes.file(path.to_str().unwrap()), fs::canonicalize(path).ok().map(|p| p.to_string_lossy().into_owned()));
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

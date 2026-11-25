@@ -97,12 +97,15 @@ index are shared: each load still binds its own code tree, filename, strings and
 
 ### JS/TS lookup before the code cache
 
-Exact filename lookups still go straight to the OS. Extension probes share a bounded
-process-wide directory listing, checked against its directory identity, mtime and ctime
-on each extension search. Do not share a listing from the current ctime tick. The listing
-can only skip absent ASCII names: possible matches, including casing aliases and symlinks,
-are resolved individually by the OS in the original order. Unreadable, very large or
-non-ASCII listings take the direct path. Manifest contents are not cached by this filter.
+As in Bun's directory-entry resolver, each searched directory has a process-wide snapshot
+of entry names and types, its canonical path and package manifest. An exact regular file
+in a searchable directory needs no individual stat or realpath. Symlinks and possible
+case, Unicode or unlisted filesystem aliases still go to the OS for type and canonical
+spelling. A failed lookup retries once, replacing the snapshots it searches and rechecking
+the enclosing tsconfig. This finds modules created after startup without polling timestamps
+on hits. Successfully resolved filenames stick by importer directory, request kind and
+specifier (Node's `Module._pathCache` precedent): adding a higher-priority extension,
+retargeting a symlink or deleting a file does not change a previously successful pick.
 
 ## Evidence
 

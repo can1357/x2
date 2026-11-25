@@ -29,12 +29,12 @@
 //!
 //! Every file result is canonical (symlinks resolved), which is what makes a workspace
 //! package linked into `node_modules` one module. `package.json` files are parsed once per
-//! process. Missing manifests and file metadata are shared only within a
-//! resolution, including its tsconfig and install-cache candidates. Later requests see
-//! created or removed candidates without flushing unrelated caches or retrying a search.
+//! directory snapshot. As in Bun, a miss retries once with fresh snapshots of the directories
+//! searched. Successful filesystem resolutions stick for the process, like Node’s path cache.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use fast_hash::FastMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::dirs::Probes;
@@ -383,15 +383,36 @@ pub(crate) fn resolve(specifier: &str, dir: impl FnOnce() -> String, kind: Kind)
     if specifier.starts_with("data:") {
         return Err(Failure::InvalidUrl("Cannot resolve invalid data URL"));
     }
-    if let Some(rest) = specifier.strip_prefix("file://") {
-        let path = normalize(&file_url_path(rest).ok_or(Failure::InvalidUrl("Cannot resolve invalid file URL"))?);
-        return load_as_file_or_directory(&mut Probes::default(), &path, kind).map(Resolved::File).ok_or(Failure::ModuleNotFound);
+    // File URLs are independent of the importer and must not evaluate the cwd callback.
+    let dir = if specifier.starts_with("file://") { String::new() } else { dir() };
+    // Do not allocate key strings for a hit. The two request kinds can select different
+    // exports or different extensions for the same importer and specifier.
+    type Requests = [FastMap<Box<str>, Resolved>; 2];
+    static PATHS: LazyLock<Mutex<FastMap<Box<str>, Requests>>> = LazyLock::new(Mutex::default);
+    if let Some(resolved) = lock(&PATHS).get(dir.as_str()).and_then(|cache| cache[kind as usize].get(specifier)) {
+        return Ok(resolved.clone());
     }
-    resolve_from(&mut Probes::default(), specifier, &dir(), kind)
+    let mut found = resolve_from(&mut Probes::default(), specifier, &dir, kind);
+    if matches!(found, Err(Failure::ModuleNotFound | Failure::PackageNotFound(_))) {
+        found = resolve_from(&mut Probes::retry(), specifier, &dir, kind);
+    }
+    if let Ok(resolved @ Resolved::File(_)) = &found {
+        let mut paths = lock(&PATHS);
+        let requests = match paths.get_mut(dir.as_str()) {
+            Some(cached) => cached,
+            None => paths.entry(dir.into_boxed_str()).or_default(),
+        };
+        requests[kind as usize].insert(specifier.into(), resolved.clone());
+    }
+    found
 }
 
 /// [`resolve`] of a specifier resolved against the absolute directory `dir`.
 fn resolve_from(pass: &mut Probes, specifier: &str, dir: &str, kind: Kind) -> Result<Resolved, Failure> {
+    if let Some(rest) = specifier.strip_prefix("file://") {
+        let path = normalize(&file_url_path(rest).ok_or(Failure::InvalidUrl("Cannot resolve invalid file URL"))?);
+        return load_as_file_or_directory(pass, &path, kind).map(Resolved::File).ok_or(Failure::ModuleNotFound);
+    }
     if specifier.starts_with('/') {
         if let Some(found) = super::tsconfig::resolve_in(pass, dir, specifier, tsconfig_kind(kind)) {
             return Ok(Resolved::File(found));
@@ -848,19 +869,18 @@ pub(crate) struct Package {
     main_fields: Vec<(String, String)>,
 }
 
-/// Successfully parsed `package.json` files by directory.
-static PACKAGES: Mutex<Option<HashMap<String, Arc<Package>>>> = Mutex::new(None);
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The `package.json` of the directory `dir`, parsed once per process.
+/// Includes negative lookups: retrying a miss replaces the containing snapshot.
 fn package_json(pass: &mut Probes, dir: &str) -> Option<Arc<Package>> {
-    if let Some(cached) = lock(&PACKAGES).as_ref().and_then(|packages| packages.get(dir)) {
-        return Some(cached.clone());
-    }
-    let parsed = Json::parse(std::str::from_utf8(pass.manifest(dir)?).ok()?)
+    let directory = pass.directory(dir);
+    directory.package.get_or_init(|| parse_package(directory.manifest(dir)?)).clone()
+}
+
+fn parse_package(bytes: &[u8]) -> Option<Arc<Package>> {
+    Json::parse(std::str::from_utf8(bytes).ok()?)
         .map(|json| {
             let text = |key: &str| match json.get(key) {
                 Some(Json::String(value)) => Some(value.clone()),
@@ -887,11 +907,7 @@ fn package_json(pass: &mut Probes, dir: &str) -> Option<Arc<Package>> {
                     .filter_map(|&key| text(key).map(|value| (key.to_owned(), value)))
                     .collect(),
             })
-        });
-    if let Some(package) = &parsed {
-        lock(&PACKAGES).get_or_insert_with(HashMap::new).insert(dir.to_owned(), package.clone());
-    }
-    parsed
+        })
 }
 
 /// The nearest directory at or above `dir` with a `package.json`, and that file.
