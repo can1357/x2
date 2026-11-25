@@ -164,6 +164,7 @@ impl Str {
     }
 
     /// Borrows the payload when it consists of one-byte code units.
+    #[inline(always)]
     pub(crate) fn narrow(&self) -> Option<&[u8]> {
         if self.width() != 1 {
             return None;

@@ -422,6 +422,13 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
   list with spare capacity appends inline (`list::append_unwatched`, a leaf); a full or
   watched list grows through `list::append` in the generic variant, without the descriptor's
   entry decoding. Other descriptors bail at once (their hits call the body).
+- `CALL_METHOD_LEAF` (fb): a `CALL_METHOD_NATIVE` plan whose `aux` leaf field (bits 19-24) names
+  a leaf that calls nothing: `list.append` into spare capacity, `Map` get/set/has and `Set`
+  add/has on a key that needs no conversion (an insert fills spare capacity), array `push`/`pop`
+  and `charCodeAt` on one-byte text. Its fast variant is that leaf alone and keeps no frame; a
+  decline or guard miss bails to the `CALL_METHOD_NATIVE` fast handler on the same site (the
+  generic variant elsewhere). Scanning leaves (`shift`, `includes`, `indexOf`, string searches)
+  stay `CALL_METHOD_NATIVE` hits (`js_runtime::MethodLeaf::run`).
 - `CALL_METHOD_NATIVE` with the `ASYNC_NEXT` flag (a JS async generator's `next(v?)`, ADR
   0196), in the generic variant: on an idle wrapper (no request pending, not started or
   suspended at a `yield`) and with no recording, tracing or monitoring active, the request's

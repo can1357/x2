@@ -267,6 +267,8 @@ pub(crate) enum CollectionMethod {
     Set,
     Has,
     Delete,
+    /// `Set.prototype.add`.
+    Add,
 }
 
 impl CollectionMethod {
@@ -287,7 +289,51 @@ impl CollectionMethod {
             "set" => Some(Self::Set),
             "has" => Some(Self::Has),
             "delete" => Some(Self::Delete),
+            "add" => Some(Self::Add),
             _ => None,
+        }
+    }
+
+    /// [`Self::run`] where nothing has to be called, for the interpreter's fast variant:
+    /// a key that needs no normalizing, hashing or comparison of contents
+    /// ([`Key::leaf`]), and a store that replaces a value or fills spare capacity. `None`
+    /// leaves the operation, with nothing changed, for [`Self::run`].
+    ///
+    /// # Safety
+    /// As [`Self::run`].
+    #[inline(always)]
+    pub(crate) unsafe fn run_leaf(self, rt: &Rt, receiver: Value, key: Value, value: Value) -> Option<Value> {
+        // SAFETY: as in `run`.
+        let storage = unsafe { instance::field_unchecked(receiver, STORAGE) };
+        if storage.is_unbound() {
+            return None;
+        }
+        let key = Key::leaf(key)?;
+        // SAFETY: as in `run`.
+        let table = unsafe { guarded(&storage) };
+        match self {
+            Self::Get => match table.get_leaf(key) {
+                Some(Some(value)) => Some(value),
+                Some(None) => Some(Value::UNDEFINED),
+                None => None,
+            },
+            Self::Has => match table.has_leaf(key) {
+                Some(found) => Some(Value::from_bool(found)),
+                None => None,
+            },
+            Self::Set | Self::Add => {
+                let value = if matches!(self, Self::Add) { key.value() } else { value };
+                if key.value().is_heap() || value.is_heap() {
+                    let owner = object_of(storage)?;
+                    // SAFETY: the initialized table is rooted by the live receiver.
+                    if unsafe { gc::Heap::needs_barrier(owner) } {
+                        return None;
+                    }
+                }
+                // SAFETY: no barrier is needed, tested just above with nothing run since.
+                if unsafe { table.set_leaf(rt, key, value) } { Some(receiver) } else { None }
+            }
+            Self::Delete => None,
         }
     }
 
@@ -314,7 +360,8 @@ impl CollectionMethod {
         let table = unsafe { guarded(&storage) };
         match self {
             Self::Get => Some(table.get(rt, key).unwrap_or(Value::UNDEFINED)),
-            Self::Set => {
+            Self::Set | Self::Add => {
+                let value = if matches!(self, Self::Add) { key.value() } else { value };
                 if value.is_heap() {
                     let owner = object_of(storage)?;
                     // SAFETY: the initialized table is rooted by the live receiver.

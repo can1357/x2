@@ -714,7 +714,10 @@ unsafe fn stage_cached_method_call(st: &mut St, next: &mut Ins, dispatch: *const
     let call_pc = st.pc.wrapping_sub(1).wrapping_add(usize::from(span) - 1);
     // SAFETY: the site's span proves call_pc lies in the execution copy.
     let byte = unsafe { (*call_pc).op_byte() };
-    if byte != Op::CALL_METHOD_NATIVE as u8 && byte != Op::CALL_METHOD_PY_EXACT as u8 {
+    if byte != Op::CALL_METHOD_NATIVE as u8
+        && byte != Op::CALL_METHOD_LEAF as u8
+        && byte != Op::CALL_METHOD_PY_EXACT as u8
+    {
         return false; // Cold, de-specialised, or a trace anchor.
     }
     // SAFETY: dispatch and THREADED contain every byte's entry.
@@ -780,7 +783,7 @@ fn cached_method_stages_only_until_the_first_observed_boundary() {
         let ready = unsafe { stage_cached_method_call(&mut st, &mut next, table.as_ptr(), span) };
         (ready, next.op_byte(), regs[7], regs[8])
     };
-    for form in [Op::CALL_METHOD_NATIVE, Op::CALL_METHOD_PY_EXACT] {
+    for form in [Op::CALL_METHOD_NATIVE, Op::CALL_METHOD_LEAF, Op::CALL_METHOD_PY_EXACT] {
         assert_eq!(try_tail(form, None, None), (true, form as u8, Value::FALSE, Value::TRUE));
         assert_eq!(try_tail(form, Some(2), None), (false, JLOOP, Value::FALSE, Value::NONE));
         assert_eq!(try_tail(form, None, Some(Op::LOAD_CONST)),
@@ -803,6 +806,9 @@ macro_rules! fuse_threaded_successor {
             // Direct transfers into the existing guarded call bodies. They see the real
             // call PC, X word and rooted window. A call guard miss bails at the call,
             // never at the method load, and ENTER/return/raise still use normal dispatch.
+            if $next.op_byte() == Op::CALL_METHOD_LEAF as u8 {
+                become threaded::CALL_METHOD_LEAF($st.pc, $st.base, $st.kbase, $dispatch, $st.th, $next)
+            }
             if $next.op_byte() == Op::CALL_METHOD_NATIVE as u8 {
                 become threaded::CALL_METHOD_NATIVE($st.pc, $st.base, $st.kbase, $dispatch, $st.th, $next)
             }
@@ -843,11 +849,35 @@ macro_rules! fuse_threaded_successor {
     ($other:ident, $($arg:ident),+) => {};
 }
 
+/// Where a fast threaded handler's bail continues: the opcode's generic variant, except for
+/// `CALL_METHOD_LEAF`. Its fast variant is only the site's call-free leaf, so that a leaf
+/// hit sets up no frame; what the leaf declines is a `CALL_METHOD_NATIVE` on the same site,
+/// whose fast handler takes over and bails to its own generic variant in turn.
+#[cfg(not(target_family = "wasm"))]
+macro_rules! bail_target {
+    (CALL_METHOD_LEAF) => {
+        CALL_METHOD_NATIVE
+    };
+    ($name:ident) => {
+        generic::$name
+    };
+}
+
 /// One fast threaded handler (D8): the body's fast variant, then `become` the next handler;
-/// bails, raises and pending polls leave by tail call to their out-of-line continuations.
+/// bails, raises and pending polls leave by tail call to their out-of-line continuations
+/// (a bail to [`bail_target`]).
 #[cfg(not(target_family = "wasm"))]
 macro_rules! threaded_handler {
+    // Out of line: `CALL_METHOD_LEAF`'s bail and the method-load fusion transfer to this
+    // handler, and a copy inlined there would give those handlers its frame.
+    (CALL_METHOD_NATIVE, $body:path) => {
+        threaded_handler!(@def [#[inline(never)]] CALL_METHOD_NATIVE, $body);
+    };
     ($name:ident, $body:path) => {
+        threaded_handler!(@def [] $name, $body);
+    };
+    (@def [$(#[$attr:meta])*] $name:ident, $body:path) => {
+        $(#[$attr])*
         pub unsafe extern "rust-preserve-none" fn $name(
             pc: *const Ins,
             base: *mut Value,
@@ -877,7 +907,7 @@ macro_rules! threaded_handler {
                             st.pc, st.base, st.kbase, dispatch, st.th, next,
                         )
                     }
-                    Ctl::Exit(BAIL) => become generic::$name(pc, base, kbase, dispatch, th, ins),
+                    Ctl::Exit(BAIL) => become bail_target!($name)(pc, base, kbase, dispatch, th, ins),
                     Ctl::Exit(POLL_AFTER) => {
                         become poll_then_next(st.pc, st.base, st.kbase, dispatch, st.th, st.ins)
                     }
@@ -894,6 +924,9 @@ macro_rules! threaded_handler {
 /// bail, so it may have a stack frame.
 #[cfg(not(target_family = "wasm"))]
 macro_rules! generic_handler {
+    // Its bail is `CALL_METHOD_NATIVE`'s fast handler ([`bail_target`]), which has this
+    // body's generic variant behind it.
+    (CALL_METHOD_LEAF, $body:path) => {};
     ($name:ident, $body:path) => {
         #[cold]
         pub unsafe extern "rust-preserve-none" fn $name(

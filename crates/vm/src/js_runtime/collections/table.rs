@@ -78,6 +78,26 @@ impl Key {
         })
     }
 
+    /// [`Key::fast`] where it calls nothing: an immediate that is no float, a string whose
+    /// hash is cached, or another heap value that is no integer. `None` for the rest (a
+    /// float or integer object to normalize, a string to hash).
+    #[inline(always)]
+    pub(super) fn leaf(value: Value) -> Option<Self> {
+        if value.is_int() {
+            return Some(Self::mix(value, value.as_int() as u64));
+        }
+        if let Some(text) = Gc::<Str>::exact(value) {
+            return match string::cached_hash(text) {
+                Some(hash) => Some(Self { value, hash: hash as u64 }),
+                None => None,
+            };
+        }
+        if value.is_float() || value.is_bigint() || int::js_object(value).is_some() {
+            return None;
+        }
+        Some(Self::mix(value, value.to_bits()))
+    }
+
     /// A normalized key with its hash.
     #[inline]
     fn hashed(rt: &Rt, value: Value) -> Self {
@@ -451,6 +471,112 @@ impl Table {
     #[inline]
     pub(super) fn has(&self, rt: &Rt, key: Key) -> bool {
         self.find(rt, key).is_some()
+    }
+
+    /// The entry of a [`Key::leaf`] key, or the empty slot that ends its probe (0 in a table
+    /// without an index), found without a call and without touching the hint. `None` when
+    /// only a comparison that calls can tell: a string key met another string with its
+    /// hash that is too long to compare here ([`string::eq_short`]).
+    #[inline(always)]
+    fn peek(&self, key: Key) -> Option<Result<&Entry, usize>> {
+        // SAFETY: as in `probe`.
+        let (slots, entries) = unsafe { (&*self.slots.as_ptr(), &*self.entries.as_ptr()) };
+        let Some(mask) = slots.len().checked_sub(1) else {
+            return Some(Err(0));
+        };
+        let text = Gc::<Str>::exact(key.value);
+        let mut slot = home(key.hash, mask);
+        loop {
+            // SAFETY: as in `probe`.
+            let pos = unsafe { *slots.get_unchecked(slot) };
+            if pos == EMPTY {
+                return Some(Err(slot));
+            }
+            // SAFETY: as in `probe`.
+            let entry = unsafe { entries.get_unchecked(pos as usize) };
+            if entry.hash == key.hash {
+                // An indexed hole's flipped hash and UNBOUND key match no guest key.
+                if entry.key.to_bits() == key.value.to_bits() {
+                    return Some(Ok(entry));
+                }
+                // Only two strings are the same key without being the same object.
+                if let Some(text) = text
+                    && let Some(stored) = Gc::<Str>::exact(entry.key)
+                {
+                    match string::eq_short(text, stored) {
+                        Some(true) => return Some(Ok(entry)),
+                        Some(false) => {}
+                        None => return None,
+                    }
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// [`Self::get`] of a [`Key::leaf`] key without a call; the outer `None` when
+    /// [`Self::peek`] cannot tell.
+    #[inline(always)]
+    pub(super) fn get_leaf(&self, key: Key) -> Option<Option<Value>> {
+        match self.peek(key) {
+            Some(Ok(entry)) => Some(Some(entry.value.get())),
+            Some(Err(_)) => Some(None),
+            None => None,
+        }
+    }
+
+    /// [`Self::has`] of a [`Key::leaf`] key without a call; `None` when [`Self::peek`]
+    /// cannot tell.
+    #[inline(always)]
+    pub(super) fn has_leaf(&self, key: Key) -> Option<bool> {
+        match self.peek(key) {
+            Some(found) => Some(found.is_ok()),
+            None => None,
+        }
+    }
+
+    /// [`Self::set`] of a [`Key::leaf`] key where it calls nothing: the value of an existing
+    /// entry is replaced, a new entry goes into spare capacity. `false` leaves the table
+    /// unchanged for [`Self::set`]: [`Self::peek`] cannot tell, or the append needs what
+    /// [`Self::append`] does out of line (a larger index or entry buffer, a reusable hole,
+    /// the cursor index).
+    ///
+    /// # Safety
+    /// The store needs no barrier: neither `key` nor `value` is a heap reference, or the
+    /// owner's header lacks `WATCH`, with nothing run since that test.
+    #[inline(always)]
+    pub(super) unsafe fn set_leaf(&self, rt: &Rt, key: Key, value: Value) -> bool {
+        let slot = match self.peek(key) {
+            Some(Ok(entry)) => {
+                entry.value.set(value);
+                return true;
+            }
+            Some(Err(slot)) => slot,
+            None => return false,
+        };
+        // SAFETY: as in `probe`; `peek`'s borrows ended with its result, and nothing runs
+        // between here and the last store.
+        let (slots, entries, cursor_index) =
+            unsafe { (&mut *self.slots.as_ptr(), &mut *self.entries.as_ptr(), &*self.live_index.as_ptr()) };
+        let live = self.live.get() + 1;
+        let pos = entries.len();
+        if live * 2 > slots.len() || self.indexed_holes.get() != 0 || pos >= EMPTY as usize || cursor_index.is_some() {
+            return false;
+        }
+        let Some(spare) = entries.spare_capacity_mut().first_mut() else {
+            return false;
+        };
+        let seq = self.next_seq.get();
+        spare.write(Entry { key: key.value, value: Cell::new(value), hash: key.hash, seq });
+        // SAFETY: the entry at `pos` was written just above, inside the capacity.
+        unsafe { entries.set_len(pos + 1) };
+        self.next_seq.set(seq + 1);
+        // SAFETY: `peek` gave an empty slot of this index, which is not empty (`live * 2`
+        // exceeds a length of zero).
+        unsafe { *slots.get_unchecked_mut(slot) = pos as u32 };
+        self.remember(rt, key.value, slot, pos as u32);
+        self.live.set(live);
+        true
     }
 
     /// Compare insertion-ordered entries without materializing JS iterators. Probe by

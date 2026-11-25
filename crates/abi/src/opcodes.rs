@@ -27,7 +27,8 @@
 //! f6        CMP_K: value-producing Python comparison with a constant operand
 //! f7-f8     quickened JavaScript immediate add/subtract
 //! f9-fa     quickened in-place add/subtract with a constant integer one
-//! fb-ff     reserved for instrumentation
+//! fb        CALL_METHOD_LEAF: quickened native method call whose hit calls nothing
+//! fc-ff     reserved for instrumentation
 //! ```
 //!
 //! Every number not in the table is reserved and invalid; the verifier rejects it.
@@ -41,7 +42,7 @@ pub const JLOOP: u8 = 0xe0;
 /// Anchor byte of a compiled function entry (JIT): patched over `ENTER`.
 pub const JENTER: u8 = 0xe1;
 /// Remaining opcode bytes reserved for instrumentation; no [`Op`] uses them.
-pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8> = 0xfb..=0xff;
+pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8> = 0xfc..=0xff;
 
 /// `JS_BR_CMP` C bit 4: `B` is an index into `K` instead of a register.
 pub const JS_BR_CMP_CONST: u32 = 1 << 4;
@@ -179,6 +180,7 @@ pub enum CommonConst {
 
 impl CommonConst {
     /// The constant with id `id`, or `None` when the id is out of range.
+    #[inline(always)]
     pub const fn from_u8(id: u8) -> Option<Self> {
         match id {
             0 => Some(Self::AssertionError),
@@ -750,6 +752,11 @@ macro_rules! for_each_op {
             0xf9 IADDVK_ONE [ABC(W, R, K) => IADDVK],
             /// In-place subtraction with immutable K[C] known to be exactly integer one.
             0xfa ISUBVK_ONE [ABC(W, R, K) => ISUBVK],
+            /// Quickened `CALL_METHOD`: a `CALL_METHOD_NATIVE` site whose builtin method has a
+            /// leaf that calls nothing (`list.append`, a Map or Set lookup or store, an array
+            /// push or pop, a code unit read). The fast variant is that leaf alone; what it
+            /// declines runs as `CALL_METHOD_NATIVE` on the same site.
+            0xfb CALL_METHOD_LEAF [ABC(W, METHOD_ARGS, CNT) + I_CALL => CALL_METHOD],
         }
     };
 }
@@ -917,9 +924,9 @@ mod tests {
 
     #[test]
     fn table_has_every_opcode_of_the_plan() {
-        // Every byte below e0, six JS quickened forms, the canonical CMP_K, and the four
-        // quickened integer add/subtract forms at f7-fa.
-        assert_eq!(Op::ALL.len(), 0xe0 + 6 + 1 + 4);
+        // Every byte below e0, six JS quickened forms, the canonical CMP_K, the four
+        // quickened integer add/subtract forms at f7-fa, and the leaf method call at fb.
+        assert_eq!(Op::ALL.len(), 0xe0 + 6 + 1 + 4 + 1);
         for (byte, op) in [
             (0x7d, Op::JS_BINOP),
             (0x7e, Op::JS_BINOP_K),
@@ -1024,7 +1031,7 @@ mod tests {
                 op.is_quickened(),
                 (0xbe..=0xdf).contains(&(op as u8))
                     || (0xf0..=0xf5).contains(&(op as u8))
-                    || (0xf7..=0xfa).contains(&(op as u8))
+                    || (0xf7..=0xfb).contains(&(op as u8))
                     || op == Op::STORE_ATTR_POLY,
                 "{op:?}"
             );
@@ -1037,6 +1044,7 @@ mod tests {
         assert_eq!(Op::LOAD_GLOBAL_CACHED.canonical(), Op::LOAD_GLOBAL);
         assert_eq!(Op::CALL_METHOD_PY_EXACT.canonical(), Op::CALL_METHOD);
         assert_eq!(Op::CALL_METHOD_NATIVE.canonical(), Op::CALL_METHOD);
+        assert_eq!(Op::CALL_METHOD_LEAF.canonical(), Op::CALL_METHOD);
         assert_eq!(Op::ITER_NEXT_RANGE.canonical(), Op::ITER_NEXT);
         assert_eq!(Op::ITER_NEXT_GEN.canonical(), Op::ITER_NEXT);
         assert_eq!(Op::ITER_NEXT_STR.canonical(), Op::ITER_NEXT);

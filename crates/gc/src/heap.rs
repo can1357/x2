@@ -1722,6 +1722,7 @@ impl Heap {
     }
 
     /// Completed collections, without inspecting any allocation cursors.
+    #[inline(always)]
     pub const fn collection_count(&self) -> u64 {
         self.stats.collections
     }
@@ -1773,6 +1774,7 @@ impl Heap {
 }
 
 /// The `gc` byte of `object`'s header.
+#[inline(always)]
 const fn gc_byte(object: NonNull<GcHeader>) -> *mut u8 {
     object
         .cast::<u8>()

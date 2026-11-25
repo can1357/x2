@@ -45,6 +45,8 @@ pub use globals::{
 };
 mod host;
 mod host_asyncio;
+mod method_leaf;
+pub(crate) use method_leaf::MethodLeaf;
 pub(crate) mod intl;
 pub(crate) mod iterators;
 mod json;

@@ -446,6 +446,20 @@ pub fn item_at(list: Gc<List>, index: usize) -> Option<Value> {
     Some(unsafe { list.items.get().add(index).read() })
 }
 
+/// Removes and returns the last item of a list that has no JS holes, keeping the storage;
+/// `None` for an empty list. Calls nothing: with no hole map there is nothing to update but
+/// the length (the interpreter's `Array.prototype.pop` leaf).
+#[inline(always)]
+pub fn pop_dense(list: Gc<List>) -> Option<Value> {
+    debug_assert!(!has_holes(list), "pop_dense on a list with holes");
+    let last = len(list).checked_sub(1)?;
+    // SAFETY: `last` is below the initialised length.
+    let value = unsafe { list.items.get().add(last).read() };
+    list.len.set(last);
+    changed(list);
+    Some(value)
+}
+
 /// Drops the items from `length` on, keeping the storage (`del list[length:]` without
 /// Python); a list no longer than `length` is left as it is.
 pub fn truncate(list: Gc<List>, length: usize) {
@@ -541,6 +555,7 @@ pub unsafe fn append_unwatched(list: Gc<List>, value: Value) -> bool {
     true
 }
 
+#[inline(always)]
 fn changed(list: Gc<List>) {
     if list.sorting.get() {
         list.modified.set(true);

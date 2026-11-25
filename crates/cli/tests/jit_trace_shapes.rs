@@ -848,3 +848,23 @@ fn a_warm_property_site_rechecks_what_it_cached() {
         assert_eq!(stdout, expected, "under {flags:?}");
     }
 }
+
+/// Builtin methods the interpreter answers inside the call instruction (array push and pop,
+/// `charCodeAt`, Map and Set lookups and stores, scans) on receivers and arguments that take
+/// the leaf and on ones that must not; the expected output is node's.
+#[test]
+fn javascript_method_leaves_answer_as_the_native_bodies_do() {
+    let program = data!("jit_shape_js_method_leaves.js");
+    let expected = include_str!("data/jit_shape_js_method_leaves.js.out");
+    same_everywhere(program, expected);
+    for flags in [
+        &["--jit=off", "--baseline=always"][..],
+        &["--jit=on", "--baseline=off", "--jit-stress"],
+        &["--jit=off", "--baseline=off", "--deopt-stress"],
+        &["--jit=off", "--baseline=off", "--driver=match"],
+        &["--jit=off", "--baseline=off", "--gc-stress"],
+    ] {
+        let (stdout, _) = run(flags, program);
+        assert_eq!(stdout, expected, "under {flags:?}");
+    }
+}

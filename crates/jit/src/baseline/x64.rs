@@ -1372,7 +1372,9 @@ impl Compiler<'_, '_> {
             Op::MAKE_FUNCTION => self.make_function(pc, len, ins),
             Op::LOAD_GLOBAL_CACHED => self.load_global(pc, len, ins),
             Op::CALL | Op::CALL_PY_EXACT if !self.input.deopt => self.call(pc, len, ins, false),
-            Op::CALL_METHOD_NATIVE if !self.input.deopt => self.call_native_method(pc, len, ins),
+            Op::CALL_METHOD_NATIVE | Op::CALL_METHOD_LEAF if !self.input.deopt => {
+                self.call_native_method(pc, len, ins)
+            }
             Op::CALL_NATIVE if !self.input.deopt => self.call_native(pc, len, ins),
             Op::CALL_METHOD | Op::CALL_METHOD_PY_EXACT if !self.input.deopt => {
                 self.call(pc, len, ins, true)

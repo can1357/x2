@@ -287,7 +287,7 @@ Variants are spelled as mnemonics (`Op::LOAD_CONST`, `Op::ADDVV`); `Debug` print
 | `pub const fn x_words(self) -> usize` | 0 or 1. |
 | `pub const fn words(self) -> usize` | `1 + x_words()`, without `WIDE`. |
 | `pub const JIT_OPCODES: RangeInclusive<u8>` | `0xe0..=0xef`, reserved for JIT entry forms |
-| `pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8>` | `0xfb..=0xff`, reserved for instrumentation |
+| `pub const INSTRUMENTATION_OPCODES: RangeInclusive<u8>` | `0xfc..=0xff`, reserved for instrumentation |
 
 ```rust
 pub struct OpInfo { pub operands: Operands, pub x: Option<Role> }
@@ -344,7 +344,8 @@ The `BR_CMP_*` C field is a [`CmpFlags`](#55-br_cmp-comparison-flags) byte; see 
 be-df     quickened, runtime only; same layout as canonical (cf, de, df: docs/contracts/caches.md §3; be-ce: vm); bd spare
 e0-ef     JIT_OPCODES (reserved)       f0-f5  JS quickened forms
 f6        CMP_K (value comparison)      f7-f8  JS_BINOP_INT_ADD/SUB
-f9-fa     IADDVK_ONE/ISUBVK_ONE         fb-ff  INSTRUMENTATION_OPCODES (reserved)
+f9-fa     IADDVK_ONE/ISUBVK_ONE         fb     CALL_METHOD_LEAF
+fc-ff     INSTRUMENTATION_OPCODES (reserved)
 ```
 
 Every byte not in §5.3 is reserved and rejected. Quickening rewrites only the opcode byte, and only within a family (`op.canonical()`).

@@ -30,7 +30,7 @@ use crate::code::{self, CallCache, Code, call_site, global_site, running_code};
 use crate::frame;
 use crate::function::{self, Function, FunctionField, NO_FAST_ARITY, frame_function};
 use crate::generator::{self, AnyGen, GenKind, GenState};
-use crate::js_runtime::{self, JsNewPlan, CollectionMethod};
+use crate::js_runtime::{self, JsNewPlan, CollectionMethod, MethodLeaf};
 use crate::operand::Operands;
 use crate::quicken;
 use crate::slow::{branch, generic, recursion_error, slow, slow_opt};
@@ -295,7 +295,21 @@ const AUX_MAP_GET: u32 = (CollectionMethod::Get as u32) << MAP_METHOD_SHIFT;
 const AUX_MAP_SET: u32 = (CollectionMethod::Set as u32) << MAP_METHOD_SHIFT;
 const AUX_MAP_HAS: u32 = (CollectionMethod::Has as u32) << MAP_METHOD_SHIFT;
 const AUX_MAP_DELETE: u32 = (CollectionMethod::Delete as u32) << MAP_METHOD_SHIFT;
+const AUX_MAP_ADD: u32 = (CollectionMethod::Add as u32) << MAP_METHOD_SHIFT;
 const AUX_MAP_MASK: u32 = 7 << MAP_METHOD_SHIFT;
+
+/// The Map/Set operation a `CALL_METHOD_NATIVE` site's `aux` names.
+#[inline(always)]
+const fn collection_method(aux: u32) -> Option<CollectionMethod> {
+    match aux & AUX_MAP_MASK {
+        AUX_MAP_GET => Some(CollectionMethod::Get),
+        AUX_MAP_SET => Some(CollectionMethod::Set),
+        AUX_MAP_HAS => Some(CollectionMethod::Has),
+        AUX_MAP_DELETE => Some(CollectionMethod::Delete),
+        AUX_MAP_ADD => Some(CollectionMethod::Add),
+        _ => None,
+    }
+}
 
 /// The site's canonical successor is the ordinary jump over a verified private await.
 const AUX_PROJECTED_NEXT: u32 = 1 << 17;
@@ -304,6 +318,24 @@ const AUX_PROJECTED_NEXT: u32 = 1 << 17;
 /// `EventEmitter.prototype.emit`, whose listener runs as a frame of this driver
 /// ([`crate::emit`]); the site's spare `perm` bytes keep the receivers' `_events` slot.
 const AUX_EMIT: u32 = 1 << 18;
+
+/// `CALL_METHOD_NATIVE` `aux` field beside the window: the site's leaf, 0 for none. Up to
+/// [`LEAF_COLLECTION`] it is the id of a builtin JS method called on a receiver of the
+/// exact builtin type ([`MethodLeaf`]); the Map/Set operations and `list.append` follow
+/// without a gap. A site whose leaf calls nothing is a `CALL_METHOD_LEAF`, which runs it
+/// in place of the call ([`call_method_leaf`]). The flags above stay what
+/// `CALL_METHOD_NATIVE` and the compiled tiers read.
+const LEAF_SHIFT: u32 = 19;
+const LEAF_MASK: u32 = 0x3f << LEAF_SHIFT;
+/// The leaf of a Map/Set operation is this plus its [`CollectionMethod`] number.
+const LEAF_COLLECTION: u32 = MethodLeaf::END - 1;
+const LEAF_MAP_GET: u32 = LEAF_COLLECTION + CollectionMethod::Get as u32;
+const LEAF_MAP_SET: u32 = LEAF_COLLECTION + CollectionMethod::Set as u32;
+const LEAF_MAP_HAS: u32 = LEAF_COLLECTION + CollectionMethod::Has as u32;
+const LEAF_SET_ADD: u32 = LEAF_COLLECTION + CollectionMethod::Add as u32;
+/// The leaf of `list.append`.
+const LEAF_LIST_APPEND: u32 = LEAF_SET_ADD + 1;
+const _: () = assert!(LEAF_LIST_APPEND << LEAF_SHIFT <= LEAF_MASK);
 
 /// The canonical positional call of the exact `JsNew` intrinsic. Samples the real constructor,
 /// not the intrinsic; only its identity and version (and a class's metatype) validate that plan.
@@ -794,7 +826,7 @@ fn variant(plan: &Plan) -> &'static str {
             NATIVE_JS_CONTROL => "js_control",
             _ => "?",
         },
-        Op::CALL_METHOD_NATIVE => {
+        Op::CALL_METHOD_NATIVE | Op::CALL_METHOD_LEAF => {
             if plan.aux & AUX_LIST_APPEND != 0 {
                 "list_append"
             } else if plan.aux & AUX_GENERATOR_STEP != 0 {
@@ -803,6 +835,8 @@ fn variant(plan: &Plan) -> &'static str {
                 "async_next"
             } else if plan.aux & AUX_MAP_MASK != 0 {
                 "map_leaf"
+            } else if plan.aux & LEAF_MASK != 0 {
+                "js_leaf"
             } else if plan.aux & AUX_EMIT != 0 {
                 "emit"
             } else if plan.aux == AUX_NO_SELF {
@@ -899,6 +933,12 @@ fn plan_call(
                             plan.aux |= AUX_EMIT;
                             crate::emit::site_init(&mut plan.perm);
                         }
+                        if let Some(leaf) = MethodLeaf::plan(rt, receiver_type, def, nargs) {
+                            plan.aux |= (leaf as u32) << LEAF_SHIFT;
+                            if leaf.calls_nothing() {
+                                plan.form = Op::CALL_METHOD_LEAF;
+                            }
+                        }
                         plan
                     });
                 }
@@ -907,7 +947,7 @@ fn plan_call(
             // `list.append(x)` gets the leaf append of `CALL_METHOD_NATIVE` (see there); a
             // `SelfArg` window's `nargs` counts the receiver.
             let leaf = if list::is_append(def, defining) && nargs == 2 {
-                AUX_LIST_APPEND
+                AUX_LIST_APPEND | LEAF_LIST_APPEND << LEAF_SHIFT
             } else if nargs == 2
                 && def.name == "join"
                 && defining.builtin.get() == Some(BuiltinType::Str)
@@ -923,14 +963,22 @@ fn plan_call(
             } else if receiver_type == defining
                 && let Some(method) = CollectionMethod::plan(rt, receiver_type, def)
             {
-                (method as u32) << MAP_METHOD_SHIFT
+                // A removal has no call-free form: its site keeps the generic variant's leaf.
+                let leaf = if matches!(method, CollectionMethod::Delete) { 0 } else { LEAF_COLLECTION + method as u32 };
+                (method as u32) << MAP_METHOD_SHIFT | leaf << LEAF_SHIFT
             } else {
                 0
             };
             // A method descriptor on a receiver of this exact type (its version is unique to
             // it): the hit calls the definition's body without receiver checks.
             (descr::receiver_fits(receiver_type, defining) && version != 0).then(|| {
-                native_method_plan(version, window as u32 | leaf, callee, def, Value::NO_SELF, nargs - 1)
+                let mut plan =
+                    native_method_plan(version, window as u32 | leaf, callee, def, Value::NO_SELF, nargs - 1);
+                // `list.append` and the Map/Set operations that have a call-free form.
+                if leaf & LEAF_MASK != 0 {
+                    plan.form = Op::CALL_METHOD_LEAF;
+                }
+                plan
             })
         }
     }
@@ -2042,6 +2090,88 @@ fn projected_async_next_marker(code: &Code, next: u32, dst: usize) -> Option<u32
     (a == dst && c == compiler::opflags::YIELD_JS_AWAIT as usize).then_some(marked as u32)
 }
 
+/// The fast variant of [`CALL_METHOD_LEAF`]: the hits that call nothing (D8), so the
+/// handler keeps no frame. `list.append` into spare capacity, a Map/Set operation on a key
+/// that needs no conversion ([`CollectionMethod::run_leaf`]) and a JS method leaf
+/// ([`MethodLeaf::run_leaf`]) run on the live window. Every other site, a leaf's decline
+/// and a miss bail with nothing changed, and the instruction runs again as
+/// [`CALL_METHOD_NATIVE`].
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+unsafe fn call_method_leaf(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: the X word names this site's record, which the live code owns.
+    let (site, aux) = unsafe {
+        let index = st.fetch().bits() as usize;
+        let site = call_site(st, index);
+        (site, (*site).aux)
+    };
+    let leaf = (aux & LEAF_MASK) >> LEAF_SHIFT;
+    // SAFETY: the verified method window contains callee and receiver slots, and a leaf
+    // reads these two words of the record besides `aux`.
+    let (callee, receiver, cached, version) =
+        unsafe { (st.r(o.b() - 2), st.r(o.b()), (*site).cached, (*site).version) };
+    // Every leaf's receiver is a heap object; the empty receiver slot is none.
+    if callee != cached || !receiver.is_heap() {
+        return Ctl::Exit(crate::slow::BAIL);
+    }
+    // SAFETY: `st.th` is the running runtime; the guard reads the receiver's type only.
+    let rt = unsafe { Rt::from_thread_ref(st.th) };
+    if rt.type_of(receiver).version.get() != version {
+        return Ctl::Exit(crate::slow::BAIL);
+    }
+    // SAFETY: the call window is verified; a missing JS argument is undefined, and
+    // `list.append` always has its one.
+    let arg = unsafe { method_arg(st, o, 1) };
+    // SAFETY (the Map/Set arms): the receiver version pins exact Map or Set for these plans.
+    let value = match leaf {
+        LEAF_LIST_APPEND => match Gc::<List>::exact(receiver) {
+            // SAFETY: the store needs no barrier (tested just before).
+            Some(list) if !watched_store(list.header_ptr(), arg) && unsafe { list::append_unwatched(list, arg) } => {
+                Some(Value::NONE)
+            }
+            _ => None,
+        },
+        LEAF_MAP_GET => unsafe { CollectionMethod::Get.run_leaf(rt, receiver, arg, Value::UNDEFINED) },
+        LEAF_MAP_HAS => unsafe { CollectionMethod::Has.run_leaf(rt, receiver, arg, Value::UNDEFINED) },
+        LEAF_SET_ADD => unsafe { CollectionMethod::Add.run_leaf(rt, receiver, arg, Value::UNDEFINED) },
+        LEAF_MAP_SET => unsafe { CollectionMethod::Set.run_leaf(rt, receiver, arg, method_arg(st, o, 2)) },
+        _ => match MethodLeaf::from_id(leaf) {
+            Some(method) => method.run_leaf(receiver, arg),
+            None => None,
+        },
+    };
+    let Some(value) = value else {
+        return Ctl::Exit(crate::slow::BAIL);
+    };
+    quicken::plans::taken(
+        Op::CALL_METHOD_NATIVE,
+        match leaf {
+            LEAF_LIST_APPEND => "list_append",
+            LEAF_MAP_GET.. => "map_leaf",
+            _ => "js_leaf",
+        },
+    );
+    // SAFETY: A is a verified register.
+    unsafe { st.w(o.a(), value) };
+    Ctl::Next
+}
+
+/// `CALL_METHOD_LEAF`: a [`CALL_METHOD_NATIVE`] site whose plan has a leaf that calls
+/// nothing ([`LEAF_MASK`]). The fast variant is that leaf alone ([`call_method_leaf`]), so
+/// a hit keeps no frame. Its bail continues as `CALL_METHOD_NATIVE` on the same site and
+/// record: in the threaded driver in that handler's fast variant (`dispatch::bail_target`),
+/// elsewhere in the generic one.
+///
+/// # Safety
+/// Handler-body contract.
+#[inline(always)]
+pub unsafe fn CALL_METHOD_LEAF(st: &mut St, o: impl Operands) -> Ctl {
+    // SAFETY: handler-body contract.
+    unsafe { if o.fast() { call_method_leaf(st, o) } else { CALL_METHOD_NATIVE(st, o) } }
+}
+
 /// `CALL_METHOD_NATIVE`: a method descriptor (`list.append`, `str.join`, `dict.get`, …) called
 /// on a receiver whose exact type has the recorded version. Leaf operations can use the
 /// live window directly; other hits publish the frame before calling the cached body.
@@ -2084,15 +2214,8 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
                     return ctl;
                 }
             }
-            let map = match aux & AUX_MAP_MASK {
-                AUX_MAP_GET => Some(CollectionMethod::Get),
-                AUX_MAP_SET => Some(CollectionMethod::Set),
-                AUX_MAP_HAS => Some(CollectionMethod::Has),
-                AUX_MAP_DELETE => Some(CollectionMethod::Delete),
-                _ => None,
-            };
             if o.fast()
-                && let Some(method) = map
+                && let Some(method) = collection_method(aux)
             {
                 // SAFETY: the call window is verified, and the receiver version pins
                 // exact Map or Set for these plans. Missing JS arguments are undefined.
@@ -2152,6 +2275,21 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
                 // SAFETY: A is a verified register; a failed append never reaches it.
                 unsafe { st.w(o.a(), Value::NONE) };
                 return Ctl::Next;
+            }
+            if o.fast()
+                && let Some(leaf) = MethodLeaf::from_id((aux & LEAF_MASK) >> LEAF_SHIFT)
+            {
+                // SAFETY: the call window is verified; a missing JS argument is undefined.
+                let (rt, arg) = unsafe { (Rt::from_thread_ref(st.th), method_arg(st, o, 1)) };
+                if let Some(value) = leaf.run(rt, receiver, arg) {
+                    quicken::plans::taken(Op::CALL_METHOD_NATIVE, "js_leaf");
+                    // SAFETY: A is a verified register.
+                    unsafe { st.w(o.a(), value) };
+                    return Ctl::Next;
+                }
+                // A leaf decline has no visible effects: the generic variant calls the
+                // native body, with the frame published.
+                generic!(st, o);
             }
             if cache.aux & AUX_STR_JOIN != 0
                 // SAFETY: the verified method window and X word are as in CALL_METHOD.

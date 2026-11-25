@@ -26,7 +26,7 @@ Rules:
 On a successful narrow `JS_LOAD_METHOD_CACHED`, plain threaded dispatch may
 stage the following non-raising argument loads (`MOVE`, `LOAD_CONST`,
 `LOAD_SMALLINT`, `LOAD_BOOL`, `LOAD_NONE`) and transfer directly to a matching
-`CALL_METHOD_NATIVE` or `CALL_METHOD_PY_EXACT`. The load still happens before
+`CALL_METHOD_NATIVE`, `CALL_METHOD_LEAF` or `CALL_METHOD_PY_EXACT`. The load still happens before
 the arguments, and the call sees the real receiver, callable, verified
 argument window, and call PC. The stage walk stops **before** an anchored
 instruction or a dispatch entry that is not the plain threaded entry. Code
@@ -88,3 +88,7 @@ Measured anchors on the dev machine (Apple M4 Max), loop `s = 0; i = 0; while i 
 | `blueprint/proto.rs`, threaded driver | 1.8–2.2 |
 
 The prototype has no polls, no generic fallbacks and no real compare protocol, so treat it as a floor. On this loop the two drivers are within noise of each other; the 2× threaded advantage in report 05 came from a loop with no memory traffic. The default driver is chosen by benchmark at the Phase 5 gate.
+
+`CALL_METHOD_LEAF` is the one fast handler whose bail does not go to its own generic
+variant: it continues in the `CALL_METHOD_NATIVE` fast handler (`bail_target!`), which is kept
+out of line so the leaf handler has no frame.
