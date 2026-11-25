@@ -2319,33 +2319,65 @@ fn with_stack_snapshot_limit(
     if !skip_through.is_undefined() && !frames.any(|frame| frame.function.value(&vm.rt) == skip_through) {
         return finish(rt, &[]);
     }
-    let physical = frames.map(|frame| {
-        [frame.function.code().value(&vm.rt), int_value(i64::from(frame.offset()))]
-    });
-    let mut target = job.map(|(_, target)| target);
-    let callers = core::iter::from_fn(|| {
-        let (driver, frame) = super::asyncfn::stack_awaiter(&vm.rt, target?)?;
-        target = Some(driver);
-        let pc = int_value(!i64::from(frame.yield_pc()));
-        Some([frame.func().code().value(&vm.rt), pc])
-    });
-    let mut pairs = inline.chunks_exact(2).map(|pair| [pair[0], pair[1]]).chain(physical).chain(callers)
-        .filter(|pair| Gc::<crate::code::Code>::downcast(pair[0]).is_none_or(|code|
-            !code.jit_policy().contains(crate::code::JitPolicy::NATIVE_BUILTIN)))
-        .take(limit);
-    let mut slots = [Value::NONE; 20];
-    let mut used = 0;
-    for pair in pairs.by_ref().take(slots.len() / 2) {
-        slots[used..used + 2].copy_from_slice(&pair);
-        used += 2;
+    // A self-hosted builtin's frame is no JS caller.
+    let builtin = |code: Gc<crate::code::Code>| code.jit_policy().contains(crate::code::JitPolicy::NATIVE_BUILTIN);
+    let mut pairs = StackPairs { slots: [Value::NONE; 20], spill: Vec::new(), used: 0, wanted: limit };
+    'walk: {
+        if limit == 0 {
+            break 'walk;
+        }
+        for pair in inline.chunks_exact(2) {
+            if !Gc::<crate::code::Code>::downcast(pair[0]).is_some_and(builtin) && pairs.push(pair[0], pair[1]) {
+                break 'walk;
+            }
+        }
+        for frame in frames {
+            let code = frame.function.code();
+            if !builtin(code) && pairs.push(code.value(&vm.rt), int_value(i64::from(frame.offset()))) {
+                break 'walk;
+            }
+        }
+        let mut target = job.map(|(_, target)| target);
+        while let Some((driver, frame)) = target.and_then(|target| super::asyncfn::stack_awaiter(&vm.rt, target)) {
+            target = Some(driver);
+            let code = frame.func().code();
+            if !builtin(code) && pairs.push(code.value(&vm.rt), int_value(!i64::from(frame.yield_pc()))) {
+                break 'walk;
+            }
+        }
     }
-    if let Some(extra) = pairs.next() {
-        let mut all = slots.to_vec();
-        all.extend(extra);
-        all.extend(pairs.flatten());
-        return finish(rt, &all);
+    finish(rt, pairs.as_slice())
+}
+
+/// The (code, offset) pairs [`with_stack_snapshot_limit`] collects: the default ten in
+/// place, those of a larger limit in a vector.
+struct StackPairs {
+    slots: [Value; 20],
+    spill: Vec<Value>,
+    used: usize,
+    /// Pairs still to collect before the limit is reached.
+    wanted: usize,
+}
+
+impl StackPairs {
+    /// Adds one pair; `true` when it was the last one wanted.
+    fn push(&mut self, code: Value, offset: Value) -> bool {
+        if let Some(pair) = self.slots.get_mut(self.used..).and_then(<[Value]>::first_chunk_mut) {
+            *pair = [code, offset];
+        } else {
+            if self.spill.is_empty() {
+                self.spill.extend_from_slice(&self.slots);
+            }
+            self.spill.extend([code, offset]);
+        }
+        self.used += 2;
+        self.wanted -= 1;
+        self.wanted == 0
     }
-    finish(rt, &slots[..used])
+
+    fn as_slice(&self) -> &[Value] {
+        if self.spill.is_empty() { &self.slots[..self.used] } else { &self.spill }
+    }
 }
 
 fn format_stack(rt: &mut Rt, heading: Value, frames: &[Value]) -> PyResult<Value> {
@@ -2510,12 +2542,62 @@ pub fn trace_error_constructor(rt: &Rt, ctor: Value) -> Option<Gc<Type>> {
 
 /// Read the limit once without invoking an accessor. A trace declines any other
 /// representation before constructing the error, so replay cannot duplicate a getter.
+/// The number is remembered with the version of `Error`, which any store to the class
+/// changes.
 fn plain_stack_limit(rt: &mut Rt) -> PyResult<Option<usize>> {
     let Some(error) = type_rt(rt, &JS_ERROR_TYPE) else {
         return Ok(None);
     };
+    let version = error.version.get();
+    let (read_at, limit) = super::vm_of(rt).interpreter().js_stack_limit.get();
+    if version != 0 && read_at == version {
+        return Ok(Some(limit));
+    }
     let key = Gc::<Str>::exact(name(rt, "stackTraceLimit")?).expect("interned name");
-    Ok(dict::get_str(type_namespace(error), key).and_then(number_of).map(|n| n.max(0.0) as usize))
+    let limit = dict::get_str(type_namespace(error), key).and_then(number_of).map(|n| n.max(0.0) as usize);
+    if let Some(limit) = limit
+        && version != 0
+    {
+        super::vm_of(rt).interpreter().js_stack_limit.set((version, limit));
+    }
+    Ok(limit)
+}
+
+/// Whether [`trace_error_constructor`] accepts `class`, remembered by the class's version
+/// (its slots and those of its bases decide): an interpreted `new` asks at every
+/// construction.
+fn plain_error_class(rt: &mut Rt, class: Gc<Type>) -> bool {
+    let version = class.version.get();
+    let seen = &super::vm_of(rt).interpreter().js_error_classes;
+    if version != 0
+        && let Some((_, accepted)) = seen.iter().map(|seen| seen.get()).find(|&(seen, _)| seen == version)
+    {
+        return accepted;
+    }
+    let accepted = trace_error_constructor(rt, class.value(rt)).is_some();
+    if version != 0 {
+        let seen = &super::vm_of(rt).interpreter().js_error_classes;
+        // A version never comes back: an entry of a changed class is only ever replaced.
+        let slot = seen.iter().position(|seen| seen.get().0 == 0).unwrap_or(version as usize % seen.len());
+        seen[slot].set((version, accepted));
+    }
+    accepted
+}
+
+/// The frames tuple of the last error [`trace_new_error`] built; see [`captured_frames`].
+static LAST_STACK: super::StateKey = super::StateKey::new("js.Error.lastStack");
+
+/// The tuple an error keeps under [`STACK_SLOT`] for `frames`: the last one captured
+/// again when `frames` repeats it, as the errors of a loop do. A tuple is immutable and no
+/// JS code can reach this one, so errors may share it.
+fn captured_frames(rt: &mut Rt, frames: &[Value]) -> PyResult<Value> {
+    let last = state_rt(rt, &LAST_STACK);
+    if Gc::<Tuple>::exact(last).is_some_and(|last| tuple::as_slice(&last) == frames) {
+        return Ok(last);
+    }
+    let captured = tuple::from_slice(rt, frames)?;
+    super::vm_of(rt).set_state(&LAST_STACK, captured);
+    Ok(captured)
 }
 
 /// Whether a trace may leave out the `new` of `class` (accepted by
@@ -2556,7 +2638,7 @@ pub unsafe fn trace_new_error(rt: &mut Rt, class: Gc<Type>, message: Value, inli
         // The initializer would replace the allocator's args by exactly this tuple.
         let instance = objects::exceptions::construct_allocating(rt, class, &[text])?;
         roots.set(1, instance);
-        let frames = with_stack_snapshot_limit(rt, limit, Value::UNDEFINED, tuple::as_slice(&inline), tuple::from_slice)?;
+        let frames = with_stack_snapshot_limit(rt, limit, Value::UNDEFINED, tuple::as_slice(&inline), captured_frames)?;
         roots.set(2, frames);
         if has_message {
             let keys = dict::frozen_storage(state_rt(rt, &ERROR_OWN_KEYS)).expect("Error key table");
@@ -2589,17 +2671,21 @@ pub unsafe fn trace_new_error(rt: &mut Rt, class: Gc<Type>, message: Value, inli
 
 /// `new class(message?)` outside a trace, for an exact Error class and a message whose
 /// conversion runs no code: the instance [`trace_new_error`] builds from the prepared key
-/// layout. `None` leaves the construction to the class's `__new__` and `__init__`: another
-/// class, an options argument, an object message, an allocation observer, or a stack limit
-/// that is not a plain number.
-pub(super) fn new_plain_error(rt: &mut Rt, class: Gc<Type>, args: &[Value]) -> PyResult<Option<Value>> {
+/// layout. The interpreter's `new` asks here before anything else for an exception class
+/// (`ops::calls`), and `js_new` for every other caller. `None` leaves the construction to
+/// the class's `__new__` and `__init__`: another class, an options argument, an object
+/// message, an allocation observer, or a stack limit that is not a plain number.
+pub(crate) fn new_plain_error(rt: &mut Rt, class: Gc<Type>, args: &[Value]) -> PyResult<Option<Value>> {
     let message = arg(args, 0);
-    if args.len() > 1 || !class.has_flags(TypeFlags::BASE_EXC_SUBCLASS) || !trace_error_message(message) {
+    if args.len() > 1
+        || !class.has_flags(TypeFlags::BASE_EXC_SUBCLASS)
+        || !trace_error_message(message)
+        || !plain_error_class(rt, class)
+    {
         return Ok(None);
     }
-    let Some(class) = trace_error_constructor(rt, class.value(rt)) else { return Ok(None) };
     let inline = rt.shared().consts.empty_tuple;
-    // SAFETY: `trace_error_constructor` accepted the class just now, and nothing ran since.
+    // SAFETY: `trace_error_constructor` accepted the class at its current version.
     let error = unsafe { trace_new_error(rt, class, message, inline) }?;
     Ok((!error.is_missing()).then_some(error))
 }

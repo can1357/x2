@@ -1569,7 +1569,9 @@ happens on the first read. An allocation observer, callback-taking coercion, or 
 stack limit declines the helper before observable work. Throwing the result uses the ordinary
 caught-raise path, including its traceback and implicit chaining, unless the throw is elided
 (below). Outside a trace `new` of such a class with at most a primitive message builds the
-same instance through the same constructor (`js_runtime::globals::new_plain_error`).
+same instance through the same constructor (`js_runtime::globals::new_plain_error`; vm.md §8
+"JavaScript errors in the interpreter"). Its descriptor table is a literal of one entry,
+which deleting `message` empties in place (`objects::dict::set_metadata`).
 
 **Elided exceptions** (`X2_JIT_NOELIDE` turns them off). A raise caught by a loop-frame
 handler needs no exception object, traceback, chaining or handled-exception swap when nothing

@@ -514,6 +514,18 @@ pub struct Interpreter {
     /// Weak class-prototype values for ordinary `instanceof`, guarded by the unique
     /// live class version and the keys versions of Function.prototype and Object.prototype.
     pub(crate) js_instance_targets: [Cell<Option<((u32, u32, u32), Value)>>; 4],
+    /// `value instanceof class` answers that the two types alone decide, as (class version,
+    /// version of the value's type, answer). An entry is read only under the class's
+    /// [`Self::js_instance_targets`] proof.
+    pub(crate) js_instance_answers: [Cell<(u32, u32, bool)>; 4],
+    /// Versions of the exception types a JS `catch` clause receives as they are: neither a
+    /// wrapped thrown value nor an exception JS code must let through.
+    pub(crate) js_caught_types: [Cell<u32>; 4],
+    /// Versions of the exception classes `new` was asked to build, each with whether it only
+    /// fills the prepared key layout (`js_runtime::new_plain_error`).
+    pub(crate) js_error_classes: [Cell<(u32, bool)>; 8],
+    /// `Error.stackTraceLimit` as a plain number, with the version of `Error` it was read at.
+    pub(crate) js_stack_limit: Cell<(u32, usize)>,
     /// `--cache-stats` counters.
     cache_stats: Option<Box<CacheStats>>,
     /// The collector's view of this state.
@@ -643,6 +655,10 @@ impl Interpreter {
             js_array_binding: Cell::default(),
             js_array_species: Cell::default(),
             js_instance_targets: [const { Cell::new(None) }; 4],
+            js_instance_answers: [const { Cell::new((0, 0, false)) }; 4],
+            js_caught_types: [const { Cell::new(0) }; 4],
+            js_error_classes: [const { Cell::new((0, false)) }; 8],
+            js_stack_limit: Cell::new((0, 0)),
             cache_stats: config.cache_stats.then(Box::default),
             config,
             builtins: Value::NONE,

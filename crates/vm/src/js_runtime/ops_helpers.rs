@@ -973,7 +973,23 @@ pub(super) fn instance_of(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<bo
     if is_primitive(ctor) || symbols::is_symbol(rt, ctor) {
         return Err(type_error(rt, "Right hand side of instanceof is not an object"));
     }
-    let ordinary = Gc::<Type>::downcast(ctor).and_then(|class| ordinary_instance_target(rt, ctor, class));
+    let class = Gc::<Type>::downcast(ctor);
+    let ordinary = class.and_then(|class| ordinary_instance_target(rt, ctor, class));
+    // Without a `Symbol.hasInstance` method, the two types decide for an object that keeps
+    // no prototype of its own ([`instance_of_type`]); their versions name them as they are.
+    let decided = match (class, ordinary) {
+        (Some(class), Some(_)) if value.is_obj() => {
+            Some((class.version.get(), rt.type_of(value).version.get())).filter(|&(_, actual)| actual != 0)
+        }
+        _ => None,
+    };
+    if let Some((version, actual)) = decided {
+        let answers = &super::vm_of(rt).interpreter().js_instance_answers;
+        let (seen, seen_actual, answer) = answers[(version ^ actual) as usize % answers.len()].get();
+        if (seen, seen_actual) == (version, actual) {
+            return Ok(answer);
+        }
+    }
     if let Some(target) = ordinary && !target.is_unbound() {
         if let Some(map) = Gc::<Dict>::exact(value) && dict::metadata(map).is_none() {
             let proto = state_rt(rt, &JS_OBJECT_PROTO_KEY);
@@ -985,8 +1001,12 @@ pub(super) fn instance_of(rt: &mut Rt, value: Value, ctor: Value) -> PyResult<bo
     if ordinary.is_none() && let Some(result) = has_instance_hook(rt, value, ctor)? {
         return Ok(result);
     }
-    if let Some(ty) = Gc::<Type>::downcast(ctor) {
+    if let Some(ty) = class {
         if let Some(answer) = instance_of_type(rt, value, ty) {
+            if let Some((version, actual)) = decided {
+                let answers = &super::vm_of(rt).interpreter().js_instance_answers;
+                answers[(version ^ actual) as usize % answers.len()].set((version, actual, answer));
+            }
             return Ok(answer);
         }
         // A value whose `[[Prototype]]` is its own state, or whose class's prototype chain

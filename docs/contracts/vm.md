@@ -731,6 +731,21 @@ construct takes the generic `JsNew` call; class plans need no offer. The trace r
 aborts at `JsControl(NewTarget, …)` (an inlined frame has no construct); the baseline tier runs
 the call as a generic step with the frame published.
 
+**JavaScript errors in the interpreter.** `new` of an exception class first asks
+`js_runtime::new_plain_error` (`ops::calls::js_new_call`): an exact Error class given at most
+a primitive message is built from the prepared key layout without a call (jit.md §11
+"Constructing JavaScript errors"); anything else is declined with nothing done and takes the
+construct paths above. Type versions, each naming one class in one state, key what the
+interpreter remembers between two such operations, in `Interpreter` cells: whether a class
+takes that path (`js_error_classes`), `Error.stackTraceLimit` as a plain number
+(`js_stack_limit`, by the version of `Error`, which any store to the class changes), and the
+exception types a `catch` clause receives as they are (`js_caught_types`, for `JsUnwrapExc`:
+neither a wrapped thrown value nor an exception JS code must let through). `value instanceof
+class`, for an object that keeps no prototype of its own, is remembered by the two versions
+(`js_instance_answers`) and read only under the class's `js_instance_targets` proof that no
+`Symbol.hasInstance` method applies. Errors captured from the same frames share one frames
+tuple (state key `js.Error.lastStack`): it is immutable and no JS property names it.
+
 ## 9. The unwinder (`unwind`)
 
 `unsafe fn unwind(st: &mut St) -> Ctl` (drivers call it) and `unsafe fn reraise(st: &mut St, o:

@@ -38,6 +38,7 @@ pub(crate) mod function_base;
 mod fs_native;
 mod function_props;
 mod globals;
+pub(crate) use globals::new_plain_error;
 pub use globals::{
     builtin_string_conversion, exact_error_constructor, trace_error_constructor, trace_error_droppable,
     trace_error_message, trace_new_error,
@@ -1540,11 +1541,20 @@ pub(crate) fn wrap_thrown_value(rt: &mut Rt, val: Value) -> PyResult<Value> {
 
 /// `catch (e)`: the raw thrown value of a `JsThrownValue`, else the exception itself.
 fn js_unwrap_exc(rt: &mut Rt, _: Value, exc: Value) -> PyResult<Value> {
+    // The exception's type alone decides both tests, and a version names one type as it is.
+    let version = if exc.is_heap() { rt.type_of(exc).version.get() } else { 0 };
+    if version != 0 && vm_of(rt).interpreter().js_caught_types.iter().any(|seen| seen.get() == version) {
+        return Ok(exc);
+    }
     if asyncfn::is_uncatchable(rt, exc) {
         return Err(vm_of(rt).raise_propagating(exc));
     }
     if is_js_instance(rt, exc, &JS_THROWN_VALUE_TYPE) {
         return thrown_value(rt, exc);
+    }
+    if version != 0 {
+        let seen = &vm_of(rt).interpreter().js_caught_types;
+        seen[version as usize % seen.len()].set(version);
     }
     Ok(exc)
 }

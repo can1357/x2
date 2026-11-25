@@ -15,6 +15,8 @@
 //! the trace, without hot exits or start chains at the `new`. The `jit_shape_js_throw*.js`
 //! programs (outputs from node) throw errors their `catch` clause cannot observe, which the
 //! trace neither builds nor raises, and errors it observes after all.
+//! `jit_shape_js_error_versions.js` (output from node) builds, throws, catches and tests
+//! errors by class while the classes, the stack limit and `Symbol.hasInstance` change.
 //! The `jit_shape_js_const*.js` programs (outputs from node) read module `const`s from
 //! hoisted functions: folded when nothing can run before their initializer, real bindings
 //! with their dead zone otherwise. `jit_shape_js_fused_compare.js` (output from node) drives
@@ -601,6 +603,19 @@ fn a_clause_found_observing_is_recorded_without_the_elision() {
     assert!(
         log.contains("[jit] install trace 1: loop at pc "),
         "the loop was not recorded again:\n{log}"
+    );
+}
+
+/// What the interpreter remembers about error classes by their versions (which `new` only
+/// fills the prepared layout, the stack limit, which thrown types a clause takes as they
+/// are, `instanceof` answers) follows every change a program makes to them, and errors
+/// built from one stack and one layout stay independent: a deleted or redefined `message`,
+/// a replaced `stack` and a late `Symbol.hasInstance` show on that error or class alone.
+#[test]
+fn remembered_error_classes_follow_their_changes() {
+    same_everywhere(
+        data!("jit_shape_js_error_versions.js"),
+        include_str!("data/jit_shape_js_error_versions.js.out"),
     );
 }
 

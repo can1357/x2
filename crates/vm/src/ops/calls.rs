@@ -19,7 +19,7 @@ use objects::tuple::{self, Tuple};
 use objects::typeops::DirectConstruct;
 use objects::{
     BuiltinType, Exc, Gc, Intrinsic, MethodDef, MethodKind, Name, NativeFn, PyResult, Rt, Slot,
-    Type, attribute, container, repr, to_abi, typeops, unit_to_abi,
+    Type, TypeFlags, attribute, container, lookup_to_abi, repr, to_abi, typeops, unit_to_abi,
 };
 
 use super::items_cached::watched_store;
@@ -33,7 +33,7 @@ use crate::generator::{self, AnyGen, GenKind, GenState};
 use crate::js_runtime::{self, JsNewPlan, CollectionMethod};
 use crate::operand::Operands;
 use crate::quicken;
-use crate::slow::{branch, generic, recursion_error, slow};
+use crate::slow::{branch, generic, recursion_error, slow, slow_opt};
 use crate::state::VmThread;
 
 /// `TRY_COUNT_RANGE_BIT`: only an actual builtin `len` and an exact, bounded range can bypass
@@ -316,8 +316,18 @@ unsafe fn js_new_call(
     site: *mut CallCache,
 ) -> Ctl {
     // SAFETY: verified/active window and thread. Tracing sees the native call as usual.
-    let (vm, ctor) = unsafe { (VmThread::from_thread_ref(st.th), st.r(o.b())) };
-    if !vm.tracing_active() {
+    let (tracing, ctor) = unsafe { (VmThread::from_thread_ref(st.th).tracing_active(), st.r(o.b())) };
+    if !tracing && Gc::<Type>::downcast(ctor).is_some_and(|class| class.has_flags(TypeFlags::BASE_EXC_SUBCLASS)) {
+        let (args, nargs) = (st.base.wrapping_add(o.b() + 1), o.c() - 1);
+        if let Some(error) = slow_opt!(st, o, js_new_error(st.th, ctor, args, nargs)) {
+            // SAFETY: A is a register; a declined or failed construction never writes it.
+            unsafe { st.w(o.a(), error) };
+            return Ctl::Next;
+        }
+    }
+    // SAFETY: the running thread, borrowed after the construction above gave its runtime back.
+    let vm = unsafe { VmThread::from_thread_ref(st.th) };
+    if !tracing {
         let plan = js_runtime::js_new_plan(&vm.rt, ctor);
         // A class whose initializer is a native taking `this` (an open class's).
         let native = Gc::<Type>::downcast(ctor)
@@ -400,6 +410,22 @@ unsafe extern "C" fn js_new_native(
     let (rt, args) = unsafe { (Rt::from_thread(th), slice::from_raw_parts(args, nargs)) };
     let class = Gc::<Type>::downcast(class).expect("a class plan");
     to_abi(js_runtime::js_new_native(rt, class, init, args))
+}
+
+/// [`js_new_call`]'s construction of an exact Error class from at most a primitive message
+/// (`js_runtime::new_plain_error`), which captures the stack of the published frames.
+/// `MISSING` leaves the call to the class, nothing done.
+///
+/// # Safety
+/// `th` is published by `slow!`; `args` points at `nargs` rooted values of the call window,
+/// which also roots the exception class `class`.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn js_new_error(th: *mut Thread, class: Value, args: *const Value, nargs: usize) -> u64 {
+    // SAFETY: caller contract.
+    let (rt, args) = unsafe { (Rt::from_thread(th), slice::from_raw_parts(args, nargs)) };
+    let class = Gc::<Type>::downcast(class).expect("an exception class");
+    lookup_to_abi(js_runtime::new_plain_error(rt, class, args))
 }
 
 /// The live prototype for receiver allocation, or a pure decline.
