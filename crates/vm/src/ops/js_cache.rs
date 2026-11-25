@@ -1617,6 +1617,18 @@ pub fn instance_hint(site: &AttrCache) -> Option<LoadPlan> {
     }
 }
 
+/// Has this named site found the property at another physical index? Consult both the
+/// PIC and the layouts it learned on misses without installing another PIC way. This
+/// is recording feedback, not a layout guard; an untrained site is not polymorphic yet.
+pub fn varying_plain_entry(site: &AttrCache, index: u32) -> bool {
+    let Some(cache) = active_attr_cache(site) else { return false };
+    cache.plans().iter().any(|plan| matches!(plan, Plan::PlainEntry { index: other, .. } if *other != index))
+        || cache.named.iter().any(|&slot| {
+            let other = slot as u8;
+            slot != 0 && other != u8::MAX && u32::from(other) != index
+        })
+}
+
 /// An immutable string layout and inline offset for a warmed named-access template.
 /// The generated guard must check an exact Dict and its live string shape before use.
 pub fn string_slot_hint(site: &AttrCache) -> Option<(u16, u32)> {

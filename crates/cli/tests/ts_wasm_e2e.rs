@@ -4620,6 +4620,33 @@ fn js_member_traces_guard_prototype_mutation_and_numeric_indices() {
     }
 }
 
+#[test]
+fn js_named_field_trace_probes_across_materialized_offsets() {
+    let s = Scratch::new("js_moving_field");
+    let script = s.write("moving_field.js", r#"
+function makeRow(at) {
+    const row = {};
+    for (let i = 0; i < 20; i++) {
+        if (i === at) row.field = at;
+        row["key" + i] = i;
+    }
+    Object.defineProperty(row, Symbol(), {value: 1});
+    return row;
+}
+function sum(rows) {
+    let total = 0;
+    for (let i = 0; i < 2048; i++) total += rows[i & 1].field;
+    return total;
+}
+console.log(sum([makeRow(1), makeRow(9)]));
+"#);
+    let (ir, events) = run_ok(
+        &["--baseline=off", "--jit=on", "--jit-hotloop=4", "--jit-dump=ir,trace"], &script,
+    );
+    assert!(ir.lines().any(|line| line == "10240"), "{ir}");
+    assert!(ir.contains("call:dict_get"), "expected a live-table probe for .field:\n{events}\n{ir}");
+}
+
 const TYPED_ARRAY_TRACES: &str = r#"
 function hotTyped(items: any, idx: number, oob: number, v: number, n: number): number {
     let sum = 0;

@@ -91,6 +91,10 @@ for (let i = 0; i < 256; i++) {
     const item = i % 2 ? a : b;
     write(item, i); if (read(item) !== i || missing(item) !== undefined) throw Error("wrong entry");
 }
+for (const value of [null, undefined, "moved", false, 3.5]) {
+    write(b, value);
+    if (read(b) !== value || read(a) !== 255) throw Error("wrong live value");
+}
 delete b.target; b.other = 17; b.target = 19;
 console.log(read(a), read(b), b.a, b.other, b[tag]);
 Object.defineProperty(a, "target", {get(){return 71}, set(n){this.saved = n}, configurable:true});
@@ -99,7 +103,16 @@ Object.setPrototypeOf(b, {optional: 23}); console.log(missing(a), missing(b));
 Object.defineProperty(b, "target", {value: 42, writable: false});
 try { write(b, 12); } catch {}
 console.log(read(b));
-"#, "255 19 99 17 11\n71 31 19\nundefined 23\n42\n");
+const error = {}, traps = [];
+delete b.target;
+Object.setPrototypeOf(b, { get target() { traps.push("inherited"); throw error; } });
+const proxy = new Proxy(a, { get(o, k) { traps.push(k); throw error; } });
+for (const receiver of [b, proxy]) {
+    try { read(receiver); throw Error("expected an abrupt completion"); }
+    catch (e) { if (e !== error) throw e; }
+}
+console.log(traps.join(","));
+"#, "255 19 99 17 11\n71 31 19\nundefined 23\n42\ninherited,target\n");
 }
 
 #[test]

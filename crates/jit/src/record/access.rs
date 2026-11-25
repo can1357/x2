@@ -3447,7 +3447,7 @@ fn dict_entry_load(rec: &mut Recorder, at: IrRef, observed: Value) -> RecResult<
 /// keys version. The certificate excludes string descriptors and user key comparisons;
 /// it does not imply presence, order, storage kind, or a stable entry buffer.
 pub(super) fn predicted_named_entry(
-    rec: &mut Recorder, slot: usize, map: Gc<Dict>, name: Value,
+    rec: &mut Recorder, insn: &Insn, map: Gc<Dict>, name: Value,
 ) -> RecResult<Option<IrRef>> {
     let Some(text) = Gc::<Str>::exact(name) else { return Ok(None); };
     if !vm::js_runtime::learn_plain_table(runtime(rec), map)
@@ -3458,10 +3458,24 @@ pub(super) fn predicted_named_entry(
     let Some((index, value_word, observed)) = dict::str_entry_slot(runtime(rec), map, text) else {
         return Ok(None);
     };
+    let receiver = guard_dict(rec, insn.b, map)?;
+    guard_plain_table(rec, receiver)?;
+    if !receiver.is_const()
+        && (!specialize_dict_layout(rec, receiver, map)
+            || rec.code().attr_sites().get(insn.c).is_some_and(|site|
+                vm::jit_api::js_cache::varying_plain_entry(site, index)))
+    {
+        // A different ordinal is not a JS control-flow branch. Resolve it against the
+        // live table (including its shared string-layout cache). Leave the result
+        // boxed: a changed value tag belongs to the consumer, not the property guard.
+        let key = rec.kobj(name)?;
+        let value = helpers::call(rec, helpers::DICT_GET, &[receiver, key])?;
+        let missing = rec.kval(Value::MISSING)?;
+        rec.guard(IrOp::NE, value, missing)?;
+        return Ok(Some(value));
+    }
     // SAFETY: the index was freshly resolved on this unchanged, live dict.
     let physical_key = unsafe { dict::key_at(map, index) };
-    let receiver = guard_dict(rec, slot, map)?;
-    guard_plain_table(rec, receiver)?;
     let mode = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictMode as u16)?;
     let flags = dict::MODE_DETACHED | dict::MODE_GENERAL;
     let mask = ir_ok(rec.ir().k32(IrType::U8, u32::from(flags)))?;

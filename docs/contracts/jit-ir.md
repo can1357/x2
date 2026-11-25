@@ -1639,7 +1639,11 @@ instead of hashing or pinning one receiver. Guard the plain-table certificate, a
 cacheable keys word, entry stride and embedded/detached layout; check the live entry
 limit and key before loading its value. A detached descriptor must be non-null. A
 non-interned inline Latin-1 key of up to eight bytes can match by length, width and
-exact spelling. No certificate or guessed index proves absence: a miss needs an
+exact spelling. When the named site's PIC has seen another physical index, or a
+side trace starts at this read, a nonconstant receiver instead probes the current
+certified table with `dict_get`. The result stays boxed until consumed; changing
+the slot or storing a different value type is not itself a property guard exit.
+No certificate or guessed index proves absence: a miss needs an
 actual probe (or a guarded string layout), then a guarded prototype walk. A receiver
 with string descriptors, user-comparable keys or a custom prototype cannot enter
 the materialized-table path.

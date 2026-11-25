@@ -1584,6 +1584,18 @@ fn chain_property(
     Ok(None)
 }
 
+/// At a fixed-name bytecode site the property IC can inform the trace's choice
+/// between a predicted entry and a probe. Computed keys have no such site.
+fn named_site_property(rec: &mut Recorder, insn: &Insn, name: Value, text: Gc<Str>) -> RecResult<Option<IrRef>> {
+    if let Some(map) = Gc::<Dict>::exact(rec.value(insn.b))
+        && map.shape.strings() == 0
+        && let Some(value) = access::predicted_named_entry(rec, insn, map, name)?
+    {
+        return Ok(Some(value));
+    }
+    named_property(rec, insn.b, Operand::name(name), text)
+}
+
 fn named_property(
     rec: &mut Recorder,
     slot: usize,
@@ -1611,13 +1623,6 @@ fn named_property(
         let version = class.version.get();
         crate::deps::guard_version(rec, object, ctor, Field::TypeVersion, version, version)?;
         return rec.constant(value).map(Some);
-    }
-    if let Some(name) = key.constant
-        && let Some(map) = Gc::<Dict>::exact(object)
-        && map.shape.strings() == 0
-        && let Some(value) = access::predicted_named_entry(rec, slot, map, name)?
-    {
-        return Ok(Some(value));
     }
     if let Some(map) = projected_own_slot(rec, object, key) {
         return access::dict_own_get(rec, slot, map, key.value(rec), None).map(Some);
@@ -2132,8 +2137,7 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     };
     if access::js_class_static(rec, insn, text, false)? { return Ok(()); }
     if access::native_own_entry(rec, insn, name, false)? { return Ok(()); }
-    let key = Operand::name(name);
-    if let Some(value) = named_property(rec, insn.b, key, text)? {
+    if let Some(value) = named_site_property(rec, insn, name, text)? {
         rec.set(insn.a, value);
         return Ok(());
     }
@@ -2339,7 +2343,7 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         && Gc::<Function>::exact(observed).is_some()
         // Other properties on this receiver may be accessors. Only this name's
         // descriptor matters; named_property checks the live data slot on a hit.
-        && let Some(value) = named_property(rec, insn.b, key, text)?
+        && let Some(value) = named_site_property(rec, insn, name, text)?
     {
         Some(Some((observed, value)))
     } else if let Some(proto) = primitive_proto(rec, object) {
