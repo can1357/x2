@@ -324,6 +324,43 @@ pub(crate) fn call_method(rt: &mut Rt, obj: Value, key: Value, args: &[Value]) -
     call_this(rt, method, obj, args)
 }
 
+/// The function definition an open class gives the prototype key `key`: what a native
+/// compares a looked-up method with before running its Rust body directly.
+fn member(class: &'static crate::binding::OpenClass, key: &str) -> &'static MethodDef {
+    class.prototype.iter().find_map(|member| match member.kind {
+        crate::binding::MemberKind::Method { def, .. } if member.key == key => Some(def),
+        _ => None,
+    }).expect("the open class declares this method")
+}
+
+/// `object.emit(event, ...args)` for native socket, stream and HTTP callbacks.
+pub(crate) fn emit_value(rt: &mut Rt, obj: Value, event: Value, args: &[Value]) -> PyResult<Value> {
+    static EMIT: Key = Key::name("emit");
+    static DEF: std::sync::LazyLock<&MethodDef> =
+        std::sync::LazyLock::new(|| member(events::EventEmitter::JS, "emit"));
+    let key = EMIT.get(rt)?;
+    let (method, descriptor) = ic::method(rt, obj, key)?;
+    // The open class installs a native function with no bound receiver. In
+    // particular a getter or JS bound replacement must still run normally.
+    if matches!(objects::descr::native_entry(method),
+        Some(objects::descr::NativeEntry::Bound { def, bound }) if bound.is_none() && core::ptr::eq(def, *DEF))
+    {
+        return events::emit(rt, obj, event, args).map(Value::from_bool);
+    }
+    if !descriptor && !is_callable(rt, method) {
+        return Err(not_a_function(rt, key));
+    }
+    abi::rooted(rt, args.len() + 1, |rt, all| {
+        all.set(0, event);
+        all.copy_from_slice(1, args);
+        if descriptor {
+            objects::call::call_with_self(rt, method, obj, all, Value::NONE)
+        } else {
+            call_this(rt, method, obj, all)
+        }
+    })
+}
+
 /// `TypeError: <key> is not a function`.
 #[cold]
 pub(crate) fn not_a_function(rt: &mut Rt, key: Value) -> Raised {
@@ -374,6 +411,33 @@ pub(crate) fn node_error(rt: &mut Rt, name: &'static str, args: &[Value]) -> PyR
 #[cold]
 pub(crate) fn validate(rt: &mut Rt, name: &'static str, args: &[Value]) -> PyResult<()> {
     call_export(rt, "internal:validators", name, args).map(drop)
+}
+
+/// A fresh ordinary object literal with fixed, ordered field names. Writable
+/// exposes buffered entries to guest code, so share the keys, never the values.
+pub(super) fn literal<const N: usize>(
+    rt: &mut Rt, site: &'static StateKey, names: [&'static str; N], values: [Value; N],
+) -> PyResult<Value> {
+    let template = Gc::<dict::FrozenDict>::downcast(state_rt(rt, site));
+    if let Some(template) = template
+        && let Some(value) = dict::try_from_literal_template(rt, template, &values)
+    {
+        return Ok(value);
+    }
+    abi::rooted(rt, N, |rt, roots| {
+        roots.copy_from_slice(0, &values);
+        let template = match template {
+            Some(template) => template,
+            None => {
+                let mut keys = [Value::UNBOUND; N];
+                for (key, name) in keys.iter_mut().zip(names) { *key = super::name(rt, name)?; }
+                let template = dict::literal_template(rt, keys.into_iter())?;
+                vm_of(rt).set_state(site, template);
+                Gc::downcast(template).expect("literal keys")
+            }
+        };
+        dict::from_literal_template(rt, template, roots)
+    })
 }
 
 /// A plain object (`{}`) with `Object.prototype`.

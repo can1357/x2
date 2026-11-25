@@ -892,7 +892,7 @@ pub(super) fn js_symbol(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     guard_shape(rec, receiver, object, version)?;
     let instance = Gc::<Instance>::downcast(object).expect("an inline symbol pair belongs to an instance");
     let slot = inline_slot(rec, receiver, instance, index + 1)?;
-    // Anonymous symbol pairs occupy the first 64 slots.
+    // Anonymous symbol pair indices fit in IREF's slot immediate.
     let at = rec.emit(IrOp::IREF, IrType::PTR, receiver.0, index as u16)?;
     let key = rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?;
     let Some(expected) = heap_ref(rec, insn.c)? else { return Ok(false) };

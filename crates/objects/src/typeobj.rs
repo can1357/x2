@@ -299,7 +299,7 @@ pub struct Type {
     /// Positions of anonymous JS symbol pairs among the shared string slots. A set bit
     /// reserves that slot for an instance's own symbol key and the next for its value.
     /// Holds no GC edges; owned by `crate::attrs`.
-    pub(crate) shared_symbol_slots: Cell<u64>,
+    pub(crate) shared_symbol_slots: Cell<u128>,
     /// The native `__next__` body of exact instances of this type, for interpreters that
     /// advance a native iterator without a call (objects-api §17.3).
     ///

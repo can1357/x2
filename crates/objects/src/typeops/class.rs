@@ -574,8 +574,8 @@ fn init_subclass(rt: &mut Rt, ty: Gc<Type>, kwargs: &[Value], kwnames: Value) ->
 const MAX_INLINE_VALUES: usize = 30;
 /// A JS class with no statically named fields reserves room for computed keys.
 const JS_DYNAMIC_INLINE_VALUES: usize = 16;
-/// The symbol pair positions in `Type` fit in one word.
-const MAX_JS_INLINE_VALUES: usize = u64::BITS as usize;
+/// Each possible inline pair position has one bit in `Type::shared_symbol_slots`.
+const MAX_JS_INLINE_VALUES: usize = u128::BITS as usize;
 /// Inline slots of a class whose `__static_attributes__` and dataclass fields name nothing.
 const DEFAULT_INLINE_VALUES: usize = 4;
 

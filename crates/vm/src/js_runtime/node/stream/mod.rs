@@ -31,8 +31,8 @@ use abi::Value;
 use objects::list::{self, List};
 use objects::{Gc, MethodDef, NativeFn, PyResult, Rt, descr};
 
-use super::{Key, call_method, get, is_native, is_nullish, set};
-use crate::binding::{Member, MemberKind, OpenClass, Slot, This, native};
+use super::{Key, call_method, get, is_native, is_nullish, member, set};
+use crate::binding::{OpenClass, Slot, This, native};
 use crate::js_runtime::{call_this, is_callable, state_rt, vm_of};
 use crate::registry::StateKey;
 use crate::state::VmThread;
@@ -56,7 +56,6 @@ const CONSTRUCTED: u32 = 1 << 8;
 static READABLE_STATE: Key = Key::name("_readableState");
 static WRITABLE_STATE: Key = Key::name("_writableState");
 static EVENTS: Key = Key::name("_events");
-static EMIT: Key = Key::name("emit");
 static ON: Key = Key::name("on");
 static ONCE: Key = Key::name("once");
 static REMOVE_LISTENER: Key = Key::name("removeListener");
@@ -149,24 +148,6 @@ impl Native {
     }
 }
 
-/// The function definition an open class gives the prototype key `key`: what a native
-/// compares a looked-up method with before running its Rust body directly.
-fn member(class: &'static OpenClass, key: &str) -> &'static MethodDef {
-    class
-        .prototype
-        .iter()
-        .find_map(|member: &'static Member| match member.kind {
-            MemberKind::Method { def, .. } if member.key == key => Some(def),
-            _ => None,
-        })
-        .expect("the open class declares this method")
-}
-
-/// `EventEmitter.prototype.emit`'s definition.
-fn emit_def() -> &'static MethodDef {
-    static DEF: std::sync::LazyLock<&'static MethodDef> = std::sync::LazyLock::new(|| member(super::events::EventEmitter::JS, "emit"));
-    *DEF
-}
 
 /// `stream.emit(event, ...args)`, running the native `emit` directly when the stream has it.
 ///
@@ -182,19 +163,7 @@ pub(super) fn emit(rt: &mut Rt, stream: Value, event: &'static Key, args: &[Valu
 /// # Errors
 /// What `emit` or a listener throws.
 pub(super) fn emit_value(rt: &mut Rt, stream: Value, event: Value, args: &[Value]) -> PyResult<()> {
-    let key = EMIT.get(rt)?;
-    let method = get(rt, stream, key)?;
-    if is_native(method, emit_def()) {
-        return super::events::emit(rt, stream, event, args).map(drop);
-    }
-    if !is_callable(rt, method) {
-        return Err(super::not_a_function(rt, key));
-    }
-    abi::rooted(rt, args.len() + 1, |rt, all| {
-        all.set(0, event);
-        all.copy_from_slice(1, args);
-        call_this(rt, method, stream, all).map(drop)
-    })
+    super::emit_value(rt, stream, event, args).map(drop)
 }
 
 /// `obj[key]` for a static key.

@@ -43,7 +43,6 @@ use crate::js_runtime::{arg, call_this, int_value, js_to_string, new_str, state_
 use crate::registry::StateKey;
 use crate::state::VmThread;
 
-static EMIT: Key = Key::name("emit");
 static ON: Key = Key::name("on");
 static ONCE: Key = Key::name("once");
 static REMOVE_LISTENER: Key = Key::name("removeListener");
@@ -200,11 +199,8 @@ fn stop_perf(rt: &mut Rt, target: Value, key: &'static Key, maker: &'static str,
 /// # Errors
 /// What the listeners throw.
 fn emit(rt: &mut Rt, target: Value, event: &'static Key, args: &[Value]) -> PyResult<bool> {
-    let mut all = [Value::UNDEFINED; 5];
-    all[0] = event.get(rt)?;
-    all[1..=args.len()].copy_from_slice(args);
-    let key = EMIT.get(rt)?;
-    call_method(rt, target, key, &all[..=args.len()]).map(crate::js_runtime::js_truthy)
+    let event = event.get(rt)?;
+    super::emit_value(rt, target, event, args).map(crate::js_runtime::js_truthy)
 }
 
 /// `target.listenerCount(event)`.

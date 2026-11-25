@@ -24,6 +24,7 @@
 use core::cell::Cell;
 use core::ffi::{c_char, c_int};
 use core::mem;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
@@ -283,16 +284,13 @@ pub(super) fn connect_tcp(sock: *mut Socket, ip: &str, port: u16) -> c_int {
         return filled;
     }
     let req = new_record::<uv::uv_connect_t>();
-    // SAFETY: an exclusively owned request; the callback takes the box back.
-    unsafe { (*req).data = Box::into_raw(Box::new(ConnectData { sock })).cast() };
+    // SAFETY: libuv finishes this request before freeing its stream.
+    unsafe { (*req).data = sock.cast() };
     // SAFETY: a live record, address and request; on success libuv owns `req` until `on_connect`.
     let status = unsafe { uv::uv_tcp_connect(req, (&raw mut (*sock).handle).cast::<uv::uv_tcp_t>(), (&raw const storage).cast::<uv::sockaddr>(), Some(on_connect)) };
     if status < 0 {
-        // SAFETY: libuv refused the request; both boxes are still exclusively ours.
-        unsafe {
-            drop(Box::from_raw((*req).data.cast::<ConnectData>()));
-            drop(Box::from_raw(req));
-        }
+        // SAFETY: libuv refused the request; no callback owns it.
+        unsafe { drop(Box::from_raw(req)) };
         return status;
     }
     0
@@ -303,8 +301,8 @@ pub(super) fn connect_tcp(sock: *mut Socket, ip: &str, port: u16) -> c_int {
 pub(super) fn connect_pipe(sock: *mut Socket, path: &str) -> c_int {
     let Some(text) = CString::new(path).ok() else { return libc::EINVAL };
     let req = new_record::<uv::uv_connect_t>();
-    // SAFETY: an exclusively owned request; the callback takes the box back.
-    unsafe { (*req).data = Box::into_raw(Box::new(ConnectData { sock })).cast() };
+    // SAFETY: libuv finishes this request before freeing its stream.
+    unsafe { (*req).data = sock.cast() };
     // `uv_pipe_connect` has no immediate result; a failure arrives at `on_connect`.
     // SAFETY: a live record, request and string.
     unsafe { uv::uv_pipe_connect(req, &raw mut (*sock).handle, text.as_ptr(), Some(on_connect)) };
@@ -336,42 +334,78 @@ pub(super) fn read_stop(sock: *mut Socket) {
     unsafe { uv::uv_read_stop(stream(sock)) };
 }
 
-/// Queues all of `bytes` for writing on `sock` (`uv_write`); the completion arrives as
-/// [`Event::Written`]. 0 or an errno.
-pub(super) fn write(sock: *mut Socket, bytes: &[u8]) -> c_int {
-    let owned: Box<[u8]> = bytes.into();
-    let req = new_record::<uv::uv_write_t>();
-    // SAFETY: the buffer is owned until the callback takes it back.
-    let buf = unsafe { uv::uv_buf_init(owned.as_ptr().cast_mut().cast::<c_char>(), owned.len() as u32) };
-    // SAFETY: an exclusively owned request; the callback takes the box back.
-    unsafe { (*req).data = Box::into_raw(Box::new(WriteData { sock, bytes: owned })).cast() };
-    // SAFETY: a live record, buffer and request; on success libuv owns `req` until `on_write`.
-    let status = unsafe { uv::uv_write(req, stream(sock), &buf, 1, Some(on_write)) };
-    if status < 0 {
-        // SAFETY: libuv refused the write; both boxes are still exclusively ours.
-        unsafe {
-            drop(Box::from_raw((*req).data.cast::<WriteData>()));
-            drop(Box::from_raw(req));
-        }
-        return status;
+/// The immediate part of a stream write and whether the rest was submitted to
+/// libuv. A synchronous write generates no `Written` event.
+pub(super) struct WriteResult {
+    pub written: usize,
+    pub pending: Result<usize, c_int>,
+}
+
+/// Try the caller's bytes directly, without taking ownership across user code.
+pub(super) fn write(sock: *mut Socket, bytes: Cow<'_, [u8]>) -> WriteResult {
+    if bytes.is_empty() {
+        return WriteResult { written: 0, pending: Ok(0) };
     }
-    0
+    // uv_try_write returns a (signed) int count. A short write must not
+    // submit the same prefix a second time. libuv declines if a prior write
+    // is queued, so this never bypasses it.
+    let first = bytes.len().min(c_int::MAX as usize);
+    // SAFETY: the live span is borrowed only for this synchronous libuv call.
+    let took = unsafe {
+        let buf = uv::uv_buf_init(bytes.as_ptr().cast_mut().cast(), first as u32);
+        uv::uv_try_write(stream(sock), &buf, 1)
+    };
+    let written = match took {
+        n if n >= 0 => n as usize,
+        uv::uv_errno_t_UV_EAGAIN | uv::uv_errno_t_UV_ENOSYS => 0,
+        error => return WriteResult { written: 0, pending: Err(error) },
+    };
+    let pending = bytes.len() - written;
+    if pending == 0 {
+        return WriteResult { written, pending: Ok(0) };
+    }
+    let (bytes, start) = match bytes {
+        Cow::Borrowed(b) => (b[written..].to_vec(), 0),
+        Cow::Owned(b) => (b, written),
+    };
+    let request = Box::new(WriteData {
+        // SAFETY: the request is initialized by uv_write.
+        req: unsafe { mem::zeroed() },
+        bytes, sock,
+    });
+    // The boxed allocation stays at this address until completion or refusal.
+    let request = Box::into_raw(request);
+    // SAFETY: request is live; uv_write copies the descriptors but borrows their
+    // payload, which remains in request.bytes. Immediately on error we reclaim it.
+    let status = unsafe {
+        let rest = &(&(*request).bytes)[start..];
+        let buf = |part: &[u8]| uv::uv_buf_init(part.as_ptr().cast_mut().cast(), part.len() as u32);
+        if rest.len() <= u32::MAX as usize {
+            uv::uv_write(&raw mut (*request).req, stream(sock), &buf(rest), 1, Some(on_write))
+        } else {
+            let bufs: Vec<_> = rest.chunks(u32::MAX as usize).map(buf).collect();
+            uv::uv_write(&raw mut (*request).req, stream(sock), bufs.as_ptr(), bufs.len() as u32, Some(on_write))
+        }
+    };
+    if status < 0 {
+        // SAFETY: no callback will run for a refused request.
+        unsafe { drop(Box::from_raw(request)) };
+        return WriteResult { written, pending: Err(status) };
+    }
+    WriteResult { written, pending: Ok(pending) }
 }
 
 /// Shuts down the sending side of `sock` (`uv_shutdown`); its completion arrives as
 /// [`Event::ShutDown`]. 0 or an errno.
 pub(super) fn shutdown(sock: *mut Socket) -> c_int {
     let req = new_record::<uv::uv_shutdown_t>();
-    // SAFETY: an exclusively owned request; the callback takes the box back.
-    unsafe { (*req).data = Box::into_raw(Box::new(ShutdownData { sock })).cast() };
+    // SAFETY: libuv finishes this request before freeing its stream.
+    unsafe { (*req).data = sock.cast() };
     // SAFETY: a live, connected record and request.
     let status = unsafe { uv::uv_shutdown(req, stream(sock), Some(on_shutdown)) };
     if status < 0 {
-        // SAFETY: libuv refused the shutdown; the box is still exclusively ours.
-        unsafe {
-            drop(Box::from_raw((*req).data.cast::<ShutdownData>()));
-            drop(Box::from_raw(req));
-        }
+        // SAFETY: libuv refused the shutdown; no callback owns the request.
+        unsafe { drop(Box::from_raw(req)) };
         return status;
     }
     0
@@ -561,50 +595,34 @@ pub(super) fn socket_type(fd: c_int) -> c_int {
 // libuv callbacks: each queues one event for the owner's next dispatch (owner thread only).
 // ---------------------------------------------------------------------------------------
 
-/// A `uv_connect_t` payload: the stream the connect settles.
-struct ConnectData {
-    sock: *mut Socket,
-}
-
-/// A `uv_write_t` payload: the stream and the bytes libuv may not have taken yet.
+/// The request is first so the completion callback can reclaim this entire allocation.
+#[repr(C)]
 struct WriteData {
+    req: uv::uv_write_t,
     sock: *mut Socket,
-    bytes: Box<[u8]>,
-}
-
-/// A `uv_shutdown_t` payload.
-struct ShutdownData {
-    sock: *mut Socket,
+    bytes: Vec<u8>,
 }
 
 /// libuv's connect callback: notes the settlement.
 unsafe extern "C" fn on_connect(req: *mut uv::uv_connect_t, status: c_int) {
     // SAFETY: libuv returns the request it was given, exactly once.
-    let data = unsafe { Box::from_raw((*req).data.cast::<ConnectData>()) };
-    // SAFETY: as above.
-    unsafe { drop(Box::from_raw(req)) };
-    push_event(data.sock, Event::Connected(status));
+    let req = unsafe { Box::from_raw(req) };
+    push_event(req.data.cast(), Event::Connected(status));
 }
 
 /// libuv's write callback: notes the completion and frees the bytes.
 unsafe extern "C" fn on_write(req: *mut uv::uv_write_t, status: c_int) {
-    // SAFETY: libuv returns the request it was given, exactly once.
+    // SAFETY: req is the first field of the live WriteData libuv returns exactly once.
     let written = unsafe { uv::uv_write_nwritten(req) };
-    // SAFETY: as above.
-    let data = unsafe { Box::from_raw((*req).data.cast::<WriteData>()) };
-    // SAFETY: as above.
-    unsafe { drop(Box::from_raw(req)) };
-    drop(data.bytes);
+    let data = unsafe { Box::from_raw(req.cast::<WriteData>()) };
     push_event(data.sock, Event::Written { written, status });
 }
 
 /// libuv's shutdown callback: notes the completion.
 unsafe extern "C" fn on_shutdown(req: *mut uv::uv_shutdown_t, status: c_int) {
     // SAFETY: libuv returns the request it was given, exactly once.
-    let data = unsafe { Box::from_raw((*req).data.cast::<ShutdownData>()) };
-    // SAFETY: as above.
-    unsafe { drop(Box::from_raw(req)) };
-    push_event(data.sock, Event::ShutDown(status));
+    let req = unsafe { Box::from_raw(req) };
+    push_event(req.data.cast(), Event::ShutDown(status));
 }
 
 /// libuv's alloc callback: lends libuv the `onread` buffer, or one pooled read buffer.

@@ -777,9 +777,8 @@ impl Writable {
             let method = text(rt, "_write()")?;
             return Err(throw_stream_error(rt, "errNotImplemented", &[method]));
         }
-        let entry = super::super::new_object(rt)?;
-        put(rt, entry, &CHUNK, chunk)?;
-        put(rt, entry, &ENCODING, encoding)?;
+        static ENTRY: crate::registry::StateKey = crate::registry::StateKey::new("js.node.writable.singleWritevEntry");
+        let entry = super::super::literal(rt, &ENTRY, ["chunk", "encoding"], [chunk, encoding])?;
         let entries = objects::list::from_slice(rt, &[entry])?;
         call(rt, stream, &WRITEV_METHOD, &[entries, callback]).map(drop)
     }
@@ -1103,10 +1102,8 @@ fn write_or_buffer(rt: &mut Rt, stream: Value, sv: Value, state: &WritableState,
             let fresh = objects::list::from_slice(rt, &[])?;
             state.buffered.set(rt, This::new(sv), fresh);
         }
-        let entry = super::super::new_object(rt)?;
-        put(rt, entry, &CHUNK, chunk)?;
-        put(rt, entry, &ENCODING, encoding)?;
-        put(rt, entry, &CALLBACK, callback)?;
+        static ENTRY: crate::registry::StateKey = crate::registry::StateKey::new("js.node.writable.bufferedEntry");
+        let entry = super::super::literal(rt, &ENTRY, ["chunk", "encoding", "callback"], [chunk, encoding, callback])?;
         array_push(rt, state.buffered.get(), entry)?;
         if state.has(ALL_BUFFERS) && !str_is(encoding, "buffer") {
             state.off(ALL_BUFFERS);

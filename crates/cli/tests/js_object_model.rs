@@ -262,6 +262,19 @@ console.log(step(second, b), saved, first[a]);
 "#, "100 110 undefined undefined\n3 8 100\n");
 }
 
+#[test]
+fn symbol_pair_beyond_a_machine_word_survives_materialization() {
+    let fields: String = (0..64).map(|i| format!("p{i} = {i};")).collect();
+    let source = format!(
+        "const a=Symbol(), b=Symbol(); class Wide {{ {fields} [a]=7; }}\n\
+         const x=new Wide(), y=new Wide(); delete y[a]; y[b]=9;\n\
+         for (let i=0;i<100;i++) {{ x[a]++; y[b]++; }}\n\
+         Object.defineProperty(x,'p0',{{ get() {{ return 21; }} }});\n\
+         console.log(x[a],y[b],x[b],y[a],x.p0,x.p63,Object.getOwnPropertySymbols(x)[0]===a);"
+    );
+    check("wide_symbol_slot", &source, "107 109 undefined undefined 21 63 true\n");
+}
+
 /// A warmed inherited getter runs once per read, including a throwing read; an own
 /// descriptor and a reparented prototype each supersede the cached getter.
 #[test]

@@ -82,6 +82,9 @@ function.
      in property order.
    - Open classes declare the own properties their initializers create, symbol-keyed ones
      as `"[description]"`, so instances keep them inline instead of materializing a dict.
+     A JS class can reserve up to 128 slots: a named field needs one, an anonymous
+     symbol pair two. Pair positions belong to the class, but keys remain per instance.
+     Python classes retain their 30-slot bound.
 5. **Modules.** `node:events`, `node:stream`, `node:net` and `node:http` remain thin TS
    modules that re-export the native classes from `internal:node`. Helpers built from
    promises and async generators stay in TS over the native classes: `events.once`/`on`,

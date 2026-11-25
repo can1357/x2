@@ -612,9 +612,8 @@ pub(super) fn send(rt: &mut Rt, this: Value, data: Value, encoding: Value, callb
                 data = super::concat(rt, header, data)?;
             } else {
                 let output = prop(rt, this, &OUTPUT_DATA)?;
-                let entry = output_entry(rt, header, Value::UNDEFINED, Value::NONE)?;
-                let latin1 = new_str(rt, "latin1")?;
-                put(rt, entry, &ENCODING, latin1)?;
+                let latin1 = crate::js_runtime::name(rt, "latin1")?;
+                let entry = output_entry(rt, header, latin1, Value::NONE)?;
                 static UNSHIFT: Key = Key::name("unshift");
                 invoke(rt, output, &UNSHIFT, &[entry])?;
                 let header_length = prop(rt, header, &LENGTH)?;
@@ -628,28 +627,25 @@ pub(super) fn send(rt: &mut Rt, this: Value, data: Value, encoding: Value, callb
         }
     }
     let write_raw = prop(rt, this, &WRITE_RAW)?;
-    if is_native_write_raw(rt, write_raw)? {
+    if is_native_write_raw(write_raw) {
         return self::write_raw(rt, this, data, encoding, callback, length);
     }
     call_this(rt, write_raw, this, &[data, encoding, callback, length]).map(js_truthy)
 }
 
 /// Whether `function` is `OutgoingMessage.prototype._writeRaw`.
-fn is_native_write_raw(rt: &mut Rt, function: Value) -> PyResult<bool> {
-    let class = OutgoingMessage::JS.install(vm_of(rt))?;
-    let prototype_key = rt.name(objects::Name::Prototype);
-    let prototype = get(rt, class, prototype_key)?;
-    let native = prop(rt, prototype, &WRITE_RAW)?;
-    Ok(native == function)
+fn is_native_write_raw(function: Value) -> bool {
+    static DEF: std::sync::LazyLock<&objects::MethodDef> = std::sync::LazyLock::new(|| {
+        super::super::member(OutgoingMessage::JS, "_writeRaw")
+    });
+    matches!(objects::descr::native_entry(function),
+        Some(objects::descr::NativeEntry::Bound { def, bound }) if bound.is_none() && core::ptr::eq(def, *DEF))
 }
 
 /// `{ data, encoding, callback }`.
 fn output_entry(rt: &mut Rt, data: Value, encoding: Value, callback: Value) -> PyResult<Value> {
-    let entry = super::super::new_object(rt)?;
-    put(rt, entry, &DATA_FIELD, data)?;
-    put(rt, entry, &ENCODING, encoding)?;
-    put(rt, entry, &CALLBACK, callback)?;
-    Ok(entry)
+    static ENTRY: crate::registry::StateKey = crate::registry::StateKey::new("js.node.http.outputEntry");
+    super::super::literal(rt, &ENTRY, ["data", "encoding", "callback"], [data, encoding, callback])
 }
 
 /// Node's `_writeRaw`.

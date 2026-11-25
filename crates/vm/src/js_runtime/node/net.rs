@@ -122,7 +122,6 @@ static PAUSE_ON_CONNECT: Key = Key::name("pauseOnConnect");
 static CHUNK: Key = Key::name("chunk");
 static ENCODING: Key = Key::name("encoding");
 // Methods and events.
-static EMIT: Key = Key::name("emit");
 static ON: Key = Key::name("on");
 static ONCE: Key = Key::name("once");
 static OFF: Key = Key::name("off");
@@ -250,10 +249,7 @@ fn invoke(rt: &mut Rt, obj: Value, key: &'static Key, args: &[Value]) -> PyResul
 /// `obj.emit(event, ...args)`.
 fn emit(rt: &mut Rt, obj: Value, event: &'static Key, args: &[Value]) -> PyResult<Value> {
     let event = event.get(rt)?;
-    let mut all = Vec::with_capacity(args.len() + 1);
-    all.push(event);
-    all.extend_from_slice(args);
-    invoke(rt, obj, &EMIT, &all)
+    super::emit_value(rt, obj, event, args)
 }
 
 /// `obj.once(event, listener)`.
@@ -1359,13 +1355,6 @@ fn payload(rt: &mut Rt, chunk: Value, encoding: Value) -> PyResult<Payload> {
     invoke(rt, buffer, &FROM, &[chunk, encoding]).map(Payload::Direct)
 }
 
-/// The byte length of a direct payload.
-fn byte_size(rt: &mut Rt, data: Value) -> PyResult<usize> {
-    if let Some(text) = Gc::<Str>::exact(data) {
-        return Ok(string::narrow_units(&text).map_or(0, <[u8]>::len));
-    }
-    buffers::with_source(rt, data, |_, bytes| Ok(bytes.len()))
-}
 
 /// Appends the bytes of a direct payload to `out`.
 fn append_bytes(rt: &mut Rt, data: Value, out: &mut Vec<u8>) -> PyResult<()> {
@@ -1403,40 +1392,39 @@ fn gather(rt: &mut Rt, data: Value) -> PyResult<Payload> {
 /// Queues all of `payload` for writing on `handle` (`uv_write`); `callback` runs when libuv
 /// has taken every byte, or with the error when it fails.
 fn dispatch_write(rt: &mut Rt, hv: Value, handle: &Handle, payload: Payload, callback: Value) -> PyResult<()> {
-    let total = match &payload {
-        Payload::Direct(data) => byte_size(rt, *data)?,
-        Payload::Owned(bytes) => bytes.len(),
-    };
-    if total == 0 {
-        return call_this(rt, callback, Value::UNDEFINED, &[]).map(drop);
-    }
-    let mut owned = match payload {
-        Payload::Owned(bytes) => bytes,
-        Payload::Direct(data) => {
-            let mut bytes = Vec::with_capacity(total);
-            append_bytes(rt, data, &mut bytes)?;
-            bytes
-        }
-    };
-    let status = {
+    use std::borrow::Cow;
+    // A buffer export can reenter: fetch the live socket inside its borrow,
+    // and do not run the callback until that borrow is gone.
+    let write = |bytes: Cow<'_, [u8]>| {
         let sock = handle.socket();
         if sock.is_null() {
-            -libc::EBADF
-        } else {
-            net_native::write(sock, &owned)
+            return net_native::WriteResult { written: 0, pending: Err(-libc::EBADF) };
         }
+        net_native::write(sock, bytes)
     };
-    if status < 0 {
-        owned.clear();
-        let errno = c_int::try_from(-status).unwrap_or(libc::EIO);
-        let error = errno_exception(rt, errno, "write")?;
-        return call_this(rt, callback, Value::UNDEFINED, &[error]).map(drop);
+    let result = match payload {
+        Payload::Owned(bytes) => write(Cow::Owned(bytes)),
+        Payload::Direct(data) => match Gc::<Str>::exact(data) {
+            Some(text) => write(Cow::Borrowed(string::narrow_units(&text).expect("direct string payload"))),
+            None => buffers::with_source(rt, data, |_, bytes| Ok(write(Cow::Borrowed(bytes))))?,
+        },
+    };
+    handle.bytes_written.set(handle.bytes_written.get() + result.written as f64);
+    match result.pending {
+        // This is _write's callback, not the public write callback. Writable's
+        // SYNC branch defers public callbacks and drain in their normal order.
+        Ok(0) => call_this(rt, callback, Value::UNDEFINED, &[]).map(drop),
+        Ok(queued) => {
+            handle.queued.set(queued);
+            handle.write_cb.set(rt, This::new(hv), callback);
+            Ok(())
+        }
+        Err(status) => {
+            let errno = c_int::try_from(-status).unwrap_or(libc::EIO);
+            let error = errno_exception(rt, errno, "write")?;
+            call_this(rt, callback, Value::UNDEFINED, &[error]).map(drop)
+        }
     }
-    drop(owned);
-    handle.queued.set(total);
-    let owner = This::new(hv);
-    handle.write_cb.set(rt, owner, callback);
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1456,7 +1444,12 @@ pub(crate) struct Socket;
     open,
     module = "net",
     base = duplex,
-    fields = ["connecting", "_hadError", "_parent", "_host", "_closeAfterHandlingError", "_pendingData", "_pendingEncoding", "server", "_server", "_sockname"]
+    fields = [
+        "connecting", "_hadError", "_parent", "_host", "_closeAfterHandlingError", "_pendingData",
+        "_pendingEncoding", "server", "_server", "_sockname", "_peername", "timeout",
+        "autoSelectFamilyAttemptedAddresses", "[kHandle]", "[timeout]", "[kSetNoDelay]",
+        "[kSetKeepAlive]", "[kSetKeepAliveInitialDelay]", "[kSetTOS]", "[kBytesRead]", "[kBytesWritten]",
+    ]
 )]
 impl Socket {
     /// `new net.Socket(options)`, `net.Socket.call(this, options)`; a plain call constructs.
@@ -1925,13 +1918,11 @@ impl Socket {
         assign(rt, this.value(), &K_HANDLE, value)
     }
 
-    /// `Duplex.prototype.write`, sending at once when nothing is queued.
+    /// `Duplex.prototype.write`: keep validation, backpressure and callback
+    /// scheduling in Writable even when libuv can send the entire chunk now.
     #[native(hidden)]
     fn write(this: This, rt: &mut Rt, chunk: Value, encoding: Value, callback: Value) -> PyResult<Value> {
         let socket = this.value();
-        if let Some(done) = write_now(rt, socket, chunk, encoding, callback)? {
-            return Ok(done);
-        }
         let write = state(rt, &DUPLEX_WRITE);
         call_this(rt, write, socket, &[chunk, encoding, callback])
     }
@@ -2292,15 +2283,6 @@ fn write_generic(rt: &mut Rt, socket: Value, writev: bool, data: Value, encoding
     Ok(Value::UNDEFINED)
 }
 
-/// The fast path of `write`: with nothing queued anywhere, a small chunk goes straight to
-/// the kernel and its callback follows on the next tick, as the stream's own sync write
-/// would. `None` when the stream's `write` must run.
-fn write_now(rt: &mut Rt, socket: Value, chunk: Value, encoding: Value, callback: Value) -> PyResult<Option<Value>> {
-    // Every write goes through libuv (`uv_write`), whose completion is asynchronous, so the
-    // synchronous fast path is gone; the stream's own `write` queues it.
-    let _ = (rt, socket, chunk, encoding, callback);
-    Ok(None)
-}
 
 /// Node's `Socket.prototype._destroy`.
 fn destroy_socket(rt: &mut Rt, socket: Value, exception: Value, callback: Value) -> PyResult<()> {

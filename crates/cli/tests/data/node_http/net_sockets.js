@@ -30,8 +30,15 @@ async function tcp() {
 		socket.on("connect", () => {
 			events.push("connect");
 			console.log("connected", socket.readyState, socket.remoteAddress, socket.remotePort === port, socket.remoteFamily, socket.localAddress, socket.address().family);
-			socket.write("hello ");
-			socket.write(Buffer.from("world"));
+			let returned = false;
+			let sequence = 0;
+			socket.write("hello ", err => {
+				if (err || !returned || sequence++ !== 0) throw Error("early or out-of-order write callback");
+			});
+			socket.write(Buffer.from("world"), err => {
+				if (err || !returned || sequence++ !== 1) throw Error("early or out-of-order write callback");
+			});
+			returned = true;
 			socket.end();
 		});
 		socket.on("ready", () => events.push("ready"));

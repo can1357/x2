@@ -642,7 +642,7 @@ pub fn try_store_inline_symbol(
         used + available.trailing_zeros() as usize
     } else {
         let index = next_inline_index(ty, shared_keys(ty));
-        if index + 1 >= instance.limit().min(u64::BITS as usize) {
+        if index + 1 >= instance.limit().min(u128::BITS as usize) {
             return Ok(false);
         }
         // No Python code runs here. If invalidation fails, no pair has been reserved.

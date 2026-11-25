@@ -60,7 +60,10 @@ CPU in 1000 ms of wall time, and never delivered the callback.
    (`spawn_native`): stdio and IPC pipes are `uv_pipe_t`s, the exit arrives through the
    process's own exit callback, and `spawnSync` runs `uv_spawn` on a private loop to completion
    (no JS runs while it waits). `node:net` streams are `uv_tcp_t`/`uv_pipe_t` with
-   `uv_read_start`/`uv_write`/`uv_shutdown` (`net_native`). A worker port's wake-up is a
+   `uv_read_start`/`uv_try_write`/`uv_write`/`uv_shutdown` (`net_native`). A socket
+   write completed by `uv_try_write` uses Writable's synchronous `_write` completion;
+   its public callbacks still follow Writable's next-tick rules. Short or blocked
+   writes retain only the unsubmitted range for `uv_write`. A worker port's wake-up is a
    `uv_async_t` watch (`reactor::watch_signal`). The reactor keeps only descriptor watches
    (`uv_poll_t`, for terminals, raw descriptors and inherited channels) and async watches; the
    private kqueue/pidfd poller is gone.
