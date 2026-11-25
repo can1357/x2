@@ -44,4 +44,22 @@ const nums = [0, -0, 1e-7, 1e-6, 1.25e-6, 1e20, -1e20, 1e21, 5e-324, 1.797693134
 out.push(JSON.stringify([nums, nums, nums]));
 out.push(JSON.stringify(Array.from({ length: 300 }, (_, i) => i * 0.37)).slice(0, 120));
 out.push(JSON.stringify({ k: [1, "x", null, true, false, [], {}] }, null, 2));
+// Wide source units whose low byte is JSON syntax must neither end a string nor start a token.
+for (const wide of ["\u0122\u015c\u0100", "\u{10022}\u{1005c}"]) {
+    const doc = '{"' + wide + '":["ÿ","' + wide + '\\nÿ","repeat","repeat",12.5]}';
+    const row = JSON.parse(doc + " ".repeat(2048));
+    if (row[wide][0] !== "ÿ" || row[wide][1] !== wide + "\nÿ" || row[wide][4] !== 12.5)
+        throw new Error("wide JSON string or number");
+    try { JSON.parse("[" + wide + "]"); throw new Error("accepted non-ASCII token"); }
+    catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+}
+// The general writer must see the same gaps and invoke hooks exactly once after bailing out.
+for (const gap of ["é", "\0x", "123456789😀", "\ud800"]) {
+    const data = {a: [[], {}], b: {c: 1}};
+    const expected = JSON.stringify(data, (k, v) => v, gap);
+    if (JSON.stringify(data, null, gap) !== expected) throw new Error("compact indent");
+    let calls = 0;
+    data.b = {toJSON() { calls++; return {c: 1}; }};
+    if (JSON.stringify(data, null, gap) !== expected || calls !== 1) throw new Error("indent fallback");
+}
 console.log(out.join("\n"));

@@ -2,6 +2,7 @@
 //! scanner behind `Bun.JSONL`.
 
 use core::cell::Cell;
+use std::borrow::Cow;
 
 use abi::Value;
 use objects::dict::{self, Dict};
@@ -114,10 +115,13 @@ fn primitive(out: &mut Text, value: Value) -> bool {
 /// Literal templates [`Compact`] has vetted in this traversal.
 const TEMPLATES: usize = 16;
 
-/// Compact encoding with no observable property accesses: ordinary dense arrays,
+/// Encoding with no observable property accesses: ordinary dense arrays,
 /// ordinary data dictionaries, and primitive leaves. No VM safepoint or user code
 /// is allowed during this traversal, so prototype checks stay valid throughout.
-struct Compact {
+struct Compact<'a> {
+    gap: &'a str,
+    /// Newline followed by the gap repeated to the deepest indent written so far.
+    indent: String,
     numbers: json::NumberSpellings,
     hook: Value,
     arrays: bool,
@@ -132,8 +136,8 @@ struct Compact {
     templates: [Value; TEMPLATES],
 }
 
-impl Compact {
-    fn new(rt: &mut Rt) -> PyResult<Self> {
+impl<'a> Compact<'a> {
+    fn new(rt: &mut Rt, gap: &'a str) -> PyResult<Self> {
         let hook = name(rt, "toJSON")?;
         let object = super::state_rt(rt, &super::JS_OBJECT_PROTO_KEY);
         let array = super::state_rt(rt, &super::JS_ARRAY_PROTO_KEY);
@@ -144,6 +148,8 @@ impl Compact {
             absent(d) && (parent.is_none() || (parent == object && objects))
         });
         Ok(Self {
+            gap,
+            indent: String::new(),
             hook,
             arrays,
             objects,
@@ -153,11 +159,18 @@ impl Compact {
         })
     }
 
+    fn newline(&mut self, out: &mut Text, depth: usize) {
+        let len = 1 + depth * self.gap.len();
+        if self.indent.is_empty() { self.indent.push('\n'); }
+        while self.indent.len() < len { self.indent.push_str(self.gap); }
+        out.push_str(&self.indent[..len]);
+    }
+
     const fn template_slot(owner: Value) -> usize {
         (owner.addr() >> 4) % TEMPLATES
     }
 
-    fn emit(&mut self, rt: &Rt, out: &mut Text, value: Value) -> bool {
+    fn emit<const PRETTY: bool>(&mut self, rt: &Rt, out: &mut Text, value: Value) -> bool {
         if value.is_float() {
             let f = value.as_f64();
             if !f.is_finite() {
@@ -181,8 +194,10 @@ impl Compact {
             // SAFETY: compact encoding neither calls user code nor mutates any object.
             for (i, &item) in unsafe { list::items_slice(&list) }.iter().enumerate() {
                 if i != 0 { out.byte(b','); }
-                if !self.emit(rt, out, item) { return false; }
+                if PRETTY { self.newline(out, self.stack.len()); }
+                if !self.emit::<PRETTY>(rt, out, item) { return false; }
             }
+            if PRETTY && list::len(list) != 0 { self.newline(out, self.stack.len() - 1); }
             out.byte(b']');
         } else if let Some(d) = Gc::<Dict>::exact(value) {
             if !self.objects || dict::metadata(d).is_some() { return false; }
@@ -204,10 +219,13 @@ impl Compact {
                 }
                 if wrote { out.byte(b','); }
                 wrote = true;
+                if PRETTY { self.newline(out, self.stack.len()); }
                 quote_into(out, text);
                 out.byte(b':');
-                if !self.emit(rt, out, item) { return false; }
+                if PRETTY { out.byte(b' '); }
+                if !self.emit::<PRETTY>(rt, out, item) { return false; }
             }
+            if PRETTY && wrote { self.newline(out, self.stack.len() - 1); }
             out.byte(b'}');
             if let Some(owner) = owner.filter(|_| !vetted) {
                 self.templates[Self::template_slot(owner)] = owner;
@@ -405,7 +423,8 @@ fn raw_json(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, source);
         let cache = scanner_cache(rt)?;
-        let mut parser = Parser { text, narrow: string::narrow_units(&text), at: 0, end: len, cache, values: &[] };
+        let bytes = syntax_bytes(&text, 0, len);
+        let mut parser = Parser::new(text, &bytes, 0, cache, &[]);
         parser.value(rt, 0)?;
         if parser.at != len {
             return Err(parser.error(rt));
@@ -498,30 +517,32 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         };
         let value = arg(args, 0);
         let mut out = Text::default();
-        if replacer.is_undefined() && allow.is_none() && gap.is_empty() {
-            if Compact::new(rt)?.emit(rt, &mut out, value) { return out.finish(rt); }
+        let emitted = if replacer.is_undefined() && allow.is_none() {
+            let mut fast = Compact::new(rt, &gap)?;
+            if gap.is_empty() { fast.emit::<false>(rt, &mut out, value) }
+            else { fast.emit::<true>(rt, &mut out, value) }
+        } else { false };
+        if !emitted {
             out.clear();
+            let mut writer = Writer { stack: Vec::new(), gap, replacer, allow };
+            let holder = dict::new(rt)?;
+            roots.set(0, holder);
+            let empty = new_str(rt, "")?;
+            dict::setitem(rt, Gc::<Dict>::exact(holder).expect("fresh dict"), empty, value)?;
+            if !writer.value(rt, &mut out, holder, empty, value, "")? { return Ok(Value::UNDEFINED); }
         }
-        let mut writer = Writer { stack: Vec::new(), gap, replacer, allow };
-        let holder = dict::new(rt)?;
-        roots.set(0, holder);
-        let empty = new_str(rt, "")?;
-        dict::setitem(rt, Gc::<Dict>::exact(holder).expect("fresh dict"), empty, value)?;
-        if writer.value(rt, &mut out, holder, empty, value, "")? {
-            if encoded_gap {
-                let mut chars = out.as_str().chars();
-                let mut points = Vec::new();
-                while let Some(c) = chars.next() {
-                    points.push(if c == '\0' {
-                        let code = u32::from(chars.next().expect("indent escape"));
-                        if code == 0 { 0 } else { 0xd800 + code - 1 }
-                    } else { u32::from(c) });
-                }
-                return string::from_code_points(rt, &points);
+        if encoded_gap {
+            let mut chars = out.as_str().chars();
+            let mut points = Vec::new();
+            while let Some(c) = chars.next() {
+                points.push(if c == '\0' {
+                    let code = u32::from(chars.next().expect("indent escape"));
+                    if code == 0 { 0 } else { 0xd800 + code - 1 }
+                } else { u32::from(c) });
             }
-            return out.finish(rt);
+            return string::from_code_points(rt, &points);
         }
-        Ok(Value::UNDEFINED)
+        out.finish(rt)
     })
 }
 
@@ -554,17 +575,36 @@ fn scanner_cache(rt: &mut Rt) -> PyResult<Gc<List>> {
     Ok(Gc::exact(cache).unwrap())
 }
 
-/// A scanner over the code points `..end` of `text` (`narrow`: its Latin-1 units, cut there).
+/// One syntax byte per source code point. All JSON grammar characters are ASCII:
+/// saturating wide units at 0xff preserves token boundaries without mistaking a
+/// non-ASCII point's low byte for syntax. Only a literal containing 0xff in a
+/// projected window needs the original units. Latin-1 windows are borrowed.
+fn syntax_bytes(text: &Gc<Str>, start: usize, end: usize) -> Cow<'_, [u8]> {
+    if let Some(units) = string::narrow_units(text) {
+        Cow::Borrowed(&units[start..end])
+    } else if let Some(units) = string::ucs2_units(text) {
+        Cow::Owned(units[start..end].iter().map(|&c| c.min(255) as u8).collect())
+    } else {
+        let units = string::ucs4_units(text).expect("wide string");
+        Cow::Owned(units[start..end].iter().map(|&c| c.min(255) as u8).collect())
+    }
+}
+
+/// The cursor is relative to the start of this JSON/JSONL window.
 struct Parser<'a> {
     text: Gc<Str>,
-    narrow: Option<&'a [u8]>,
+    bytes: &'a [u8],
+    projected: bool,
+    start: usize,
     at: usize,
-    end: usize,
     values: &'a [Cell<Value>],
     cache: Gc<List>,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(text: Gc<Str>, bytes: &'a Cow<'_, [u8]>, start: usize, cache: Gc<List>, values: &'a [Cell<Value>]) -> Self {
+        Self { text, bytes, projected: matches!(bytes, Cow::Owned(_)), start, at: 0, cache, values }
+    }
     fn cached(&self, i: usize) -> Value { list::item_at(self.cache, i).unwrap() }
 
     fn remember(&self, rt: &Rt, i: usize, value: Value) {
@@ -575,32 +615,25 @@ impl Parser<'_> {
 
     #[inline]
     fn byte(&self, at: usize) -> Option<u8> {
-        match self.narrow {
-            Some(bytes) => bytes.get(at).copied(),
-            None => (at < self.end).then(|| string::code_point_at(self.text, at).min(255) as u8),
-        }
+        self.bytes.get(at).copied()
     }
 
     /// Skip exactly the JSON whitespace and return the first byte of the token.
     #[inline]
     fn token(&mut self) -> Option<u8> {
-        if let Some(bytes) = self.narrow {
-            let c = *bytes.get(self.at)?;
-            if !json::is_whitespace(u32::from(c)) { return Some(c); }
-            self.at = json::skip_whitespace_run(bytes, self.at + 1);
-            return bytes.get(self.at).copied();
-        }
-        while let Some(c) = self.byte(self.at) {
-            if !json::is_whitespace(u32::from(c)) { return Some(c); }
-            self.at += 1;
-        }
-        None
+        let c = self.byte(self.at)?;
+        if !json::is_whitespace(u32::from(c)) { return Some(c); }
+        self.at = json::skip_whitespace_run(self.bytes, self.at + 1);
+        self.byte(self.at)
     }
 
     /// A `SyntaxError` at the cursor.
     fn error(&self, rt: &mut Rt) -> objects::Raised {
         match self.byte(self.at) {
-            Some(_) => syntax_error(rt, format_args!("Unexpected token '{}', in JSON at position {}", char::from_u32(string::code_point_at(self.text, self.at)).unwrap_or('\u{fffd}'), self.at)),
+            Some(_) => {
+                let at = self.start + self.at;
+                syntax_error(rt, format_args!("Unexpected token '{}', in JSON at position {at}", char::from_u32(string::code_point_at(self.text, at)).unwrap_or('\u{fffd}')))
+            }
             None => syntax_error(rt, "Unexpected end of JSON input"),
         }
     }
@@ -640,14 +673,7 @@ impl Parser<'_> {
 
     /// Parses a number.
     fn number(&mut self, rt: &mut Rt) -> PyResult<Value> {
-        let start = self.at;
-        let wide;
-        let bytes = if let Some(bytes) = self.narrow {
-            &bytes[start..]
-        } else {
-            wide = (start..self.end).map_while(|i| self.byte(i).filter(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))).collect::<Vec<_>>();
-            &wide
-        };
+        let bytes = &self.bytes[self.at..];
         let token = json::number::scan(bytes, 0).ok_or_else(|| self.error(rt))?;
         self.at += token.end;
         // SAFETY: scan consumes only ASCII number grammar characters.
@@ -672,8 +698,12 @@ impl Parser<'_> {
     /// Parses a string literal.
     fn string(&mut self, rt: &mut Rt, key: bool) -> PyResult<Value> {
         self.at += 1;
-        if let Some(body) = self.narrow.and_then(|b| json::plain_body(b, self.at, true)) {
+        if let Some(body) = json::plain_body(self.bytes, self.at, true) {
+            let start = self.at;
             self.at += body.len() + 1;
+            if self.projected && body.contains(&0xff) {
+                return string::substring(rt, self.text, self.start + start, self.start + self.at - 1);
+            }
             if key && body.len() <= json::KEY_CACHED {
                 let slot = json::key_slot(body);
                 for i in [slot, slot ^ 1] {
@@ -752,7 +782,9 @@ impl Parser<'_> {
                     self.at -= 1;
                     return Err(self.error(rt));
                 }
-                _ => points.push(string::code_point_at(self.text, self.at - 1)),
+                _ => points.push(if self.projected && c == 0xff {
+                    string::code_point_at(self.text, self.start + self.at - 1)
+                } else { u32::from(c) }),
             }
         }
         objects::string::from_code_points(rt, &points)
@@ -987,11 +1019,12 @@ fn revive_value(rt: &mut Rt, reviver: Value, holder: Value, key: Value, value: V
 fn parse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let source = js_to_string(rt, arg(args, 0))?;
     let text = Gc::<Str>::downcast(source).expect("ToString returns a string");
-    let narrow = string::narrow_units(&text);
-    let value = try_rooted(rt, 1 + narrow.map_or(0, |b| parse_slots(b.len())), |rt, root| {
+    let end = string::len(text);
+    let value = try_rooted(rt, 1 + parse_slots(end), |rt, root| {
         root.set(0, source);
         let cache = scanner_cache(rt)?;
-        let mut parser = Parser { text, narrow, at: 0, end: string::len(text), cache, values: &root.cells()[1..] };
+        let bytes = syntax_bytes(&text, 0, end);
+        let mut parser = Parser::new(text, &bytes, 0, cache, &root.cells()[1..]);
         let value = parser.value(rt, 0)?;
         if parser.token().is_some() { return Err(parser.error(rt)); }
         Ok(value)
@@ -1070,16 +1103,17 @@ fn parse_chunk(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     let [start, end] = offsets;
     let end = end.max(start);
-    let narrow = string::narrow_units(&text).map(|units| &units[..end]);
-    try_rooted(rt, 1 + narrow.map_or(0, |_| parse_slots(end - start)), |rt, root| {
+    let length = end - start;
+    try_rooted(rt, 1 + parse_slots(length), |rt, root| {
         let values = list::with_capacity(rt, 0)?;
         root.set(0, values.value(rt));
         let cache = scanner_cache(rt)?;
-        let mut parser = Parser { text, narrow, at: start, end, cache, values: &root.cells()[1..] };
+        let bytes = syntax_bytes(&text, start, end);
+        let mut parser = Parser::new(text, &bytes, start, cache, &root.cells()[1..]);
         let mut read = start;
         let state = loop {
             // The next value must begin a line of its own, except the first.
-            let mut fresh = parser.at == start;
+            let mut fresh = parser.at == 0;
             while let Some(c) = parser.byte(parser.at).filter(|&c| json::is_whitespace(u32::from(c))) {
                 fresh |= c == b'\n';
                 parser.at += 1;
@@ -1093,13 +1127,13 @@ fn parse_chunk(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             match parser.value(rt, 0) {
                 Ok(value) => {
                     list::append(rt, values, value)?;
-                    read = parser.at;
+                    read = start + parser.at;
                 }
                 Err(raised) => {
                     if !catch_syntax_error(rt) {
                         return Err(raised);
                     }
-                    break if parser.at >= end { PARTIAL } else { MALFORMED };
+                    break if parser.at >= length { PARTIAL } else { MALFORMED };
                 }
             }
         };

@@ -39,6 +39,10 @@ built every object with `dict::with_capacity` and one `setitem` (hash and probe)
   literals it has vetted (string keys in property order, no `toJSON`). A dict whose owner is
   vetted skips the `toJSON` probe and the index checks: an inline dict's keys are exactly
   its owner's.
+  Indented output specializes the same traversal at entry (no per-item indentation checks
+  in compact output) and grows one newline-plus-indent prefix with
+  nesting depth. If a hook, non-ordinary object or key order needs the general writer, the
+  speculative bytes are discarded before any observable access.
 - `JSON.parse` and Python's scanner keep object layouts in pairs of windows chosen by a hash
   of the key identities (the key cache hands out one string per spelling; the heap never
   moves objects), newest first. Python's scanner now builds objects of up to 8 members whose
@@ -47,7 +51,11 @@ built every object with `dict::with_capacity` and one `setitem` (hash and probe)
   cache keep the `setitem` path with its first-position, last-value rule.
   A short Latin-1 key missing from the JS scanner's spelling cache reuses a live interned
   property name when one exists; arbitrary JSON spellings do not enter the intern table.
-- For a large Latin-1 JS input the parser also has a bounded, parse-local cache of short
+- JS JSON scanners borrow Latin-1 input. For UCS-2/UCS-4 they project just the requested
+  window to one byte per code point, saturating at `0xff`. This preserves all grammar bytes
+  and offsets. Literals containing that byte recover their original code points; the rest
+  reuse the Latin-1 string and key paths.
+- For a large JS input the parser also has a bounded, parse-local cache of short
   unescaped string values. Moderately wide objects (8–64 fields) use a template after a
   repeated fingerprint and a complete ordered-key check. A duplicate or oversized object
   keeps ordinary insertion semantics. New rows have independent value storage, and none
