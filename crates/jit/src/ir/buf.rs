@@ -723,6 +723,26 @@ impl IrBuf {
         Ok(number)
     }
 
+    /// Add a second copy directly after `n`, with an independent writable map.
+    /// A pass inserting guards at a snapshot boundary can move the copy to the
+    /// old instruction and leave the original on the new guards.
+    pub(crate) fn duplicate_snapshot(&mut self, n: u32) -> Result<(), IrError> {
+        let n = n as usize;
+        let mut copy = self.snaps[n];
+        let words = usize::from(copy.nent);
+        let start = copy.mapofs as usize;
+        let end = start + words;
+        u32::try_from(self.snapmap.len() + words).map_err(|_| IrError::SnapshotTooLarge)?;
+        self.snapmap.extend_from_within(start..end);
+        self.snapmap[end..].rotate_right(words);
+        copy.mapofs += u32::from(copy.nent);
+        for later in &mut self.snaps[n + 1..] {
+            later.mapofs += u32::from(copy.nent);
+        }
+        self.snaps.insert(n + 1, copy);
+        Ok(())
+    }
+
     /// Redirect each inclusive range's guards to its first snapshot, keeping
     /// snapshot numbers, instruction boundaries and independent writable maps.
     /// The caller proved the region replayable. Ranges are sorted and disjoint.

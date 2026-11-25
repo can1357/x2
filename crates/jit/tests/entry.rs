@@ -355,6 +355,29 @@ fn recording_config(driver: Driver) -> VmConfig {
     }
 }
 
+#[test]
+fn product_guard_restores_the_loop_counter_after_the_phi_shuffle() {
+    deep(|| {
+        // The conversion keeps i live across a call; the product's overflow
+        // guards are hoisted before LOOP. Return from a body guard after
+        // several back edges, where i is no longer in its preheader register.
+        let source = "\
+def f(n):
+    i = 0
+    while i < n:
+        product = i * 7
+        x = str(product)
+        if product == 497:
+            return i
+        i += 1
+    return -1
+";
+        let mut fixture = Fixture::with_builtins(recording_config(Driver::Threaded), source);
+        assert_eq!(fixture.f(200), 71);
+        assert!(fixture.engine().stats().entries > 0, "the loop trace ran");
+    });
+}
+
 /// The pending exception as `Debug` text.
 fn pending(vm: &mut VmThread) -> String {
     format!("{:?}", vm.rt.take_exception())

@@ -2712,5 +2712,7 @@ guard of a JS product is independent and remains in place. If the same index add
 invariant array length, `first >= 0 && uint64(n) <= length` also covers its body `ABC`s.
 
 This versioning requires a checked product to eliminate and caps pre-header instructions.
-New guards restore the completed pre-roll's loop-header snapshot on failure; they neither
-replay its effects nor materialize values from iterations that did not execute.
+New guards restore the completed pre-roll's loop-header state on failure; they neither
+replay its effects nor materialize values from iterations that did not execute. The predicates
+and `LOOP` have separate snapshots of this state because the PHI shuffle can change the
+machine locations of the loop-carried values.

@@ -6135,7 +6135,6 @@ impl Recorder {
         self.finish_arithmetic();
         let mut plain = self.ir.clone();
         full(plain.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0))?;
-        let loop_snap = u32::try_from(self.ir.snaps().len() - 1).ok();
         // SAFETY: the recording's thread is paused at the loop header; its runtime (and its
         // heap) stays at its final address for every trace compiled against it.
         let observed =
@@ -6155,7 +6154,6 @@ impl Recorder {
             .collect();
         match loop_::optimize_watching(&mut self.ir, &mut self.opt, &watch) {
             Ok(()) => {
-                self.body_snap = loop_snap;
                 self.link = Link::Loop;
             }
             Err(LoopError::Full) => return Err(Abort("trace too long")),
@@ -6179,6 +6177,9 @@ impl Recorder {
             }
         }
         narrow::narrow(&mut self.ir);
+        if self.link == Link::Loop {
+            self.body_snap = self.ir.snapshot_at(self.ir.chain(IrOp::LOOP));
+        }
         dce::dce(&mut self.ir);
         self.pair_operations();
         if sink::ENABLED && !self.knobs.nosink {

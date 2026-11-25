@@ -133,7 +133,13 @@ fn apply(buf: &mut IrBuf, header: Header, replacements: &[(IrRef, IrOp)]) -> Opt
         }
         code.push(ins);
     }
+    // The endpoint guards execute before the PHI register shuffle. Keep their
+    // exit separate from LOOP's, even though both restore the same guest slots.
+    let snap = buf.snapshot_at(header.at)?;
+    buf.duplicate_snapshot(snap).ok()?;
+    // The checked instruction count above guarantees that the reordered code fits.
     buf.reorder(code, &map).ok()?;
+    buf.snap_mut(snap + 1)?.ins = IrRef(move_ref(header.at.0));
     Some(replacements.len())
 }
 
