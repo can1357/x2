@@ -390,6 +390,13 @@ fn unroll(
     let bounds = closed_range_bounds(buf, invar, nsnap, loopmap);
     // Guards of counters without one of their own, under the loop snapshot (never copied).
     crate::opt::narrow::bound_counters(buf, invar, loopmap)?;
+    if buf.nins() != invar {
+        // The preheader guards and the loop body restore the same guest slots, but not
+        // from the same machine locations: LOOP shuffles the loop-carried registers.
+        // Give the body its own exit before that shuffle can introduce a RENAME.
+        let header = buf.snaps()[nsnap - 1];
+        buf.snapshot(header.pc, header.topslot, header.depth, header.flags, loopmap)?;
+    }
     buf.emit(IrOp::LOOP, IrType::NIL.guarded(), 0, 0)?;
     let mut after_callg = false;
     // Pre-roll `unbox_wide` calls whose body copy is the loop-carried `i64` ([`wide_forward`]).

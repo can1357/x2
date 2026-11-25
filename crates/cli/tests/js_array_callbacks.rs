@@ -245,6 +245,13 @@ fn map_kernels_distinguish_caller_pc_and_callback_code_but_use_live_captures() {
 }
 
 #[test]
+fn filter_count_survives_a_guard_after_the_loop_register_shuffle() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/filter_counter_exit.js");
+    let output = Command::new(support::x2()).arg("--jit=on").arg(script).output().expect("run x2");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
 fn array_sort_and_callbacks_match_node() {
     let dir = std::env::temp_dir().join(format!("x2_js_array_callbacks_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

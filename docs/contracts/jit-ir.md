@@ -2636,6 +2636,8 @@ after the loop snapshot, `opt::loop_` calls `bound_counters` on the pre-roll:
   `CONV s0`, `CONV i0`, `c = s0 - i0`, `c + n` and the guard `LE (c + n) (INT_MAX - k + 1)`,
   covered by the loop snapshot and never copied into the body, and records a
   `CounterBound { carried: s', step: k, guard }` (`IrBuf::counter_bounds`).
+  When bounds were emitted, `LOOP` opens a separate snapshot of the same guest state:
+  preheader guards exit before the PHI register shuffle, body guards after it.
 
 A pre-roll with a `CALLG` gets none. `narrow` then narrows a body `ADDOV s', d` with
 `0 < d <= k`.
