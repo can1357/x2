@@ -346,12 +346,55 @@ static CONSOLE_FUNCTIONS: &[MethodDef] = &[
     function("table", console_table),
 ];
 
+/// `sys.<key>`: the module's own entry when `sys` is a plain module (whose type defines no
+/// such attribute, so its namespace decides), else the full attribute protocol.
+fn sys_stream(rt: &mut Rt, sys: Value, key: Value) -> PyResult<Option<Value>> {
+    if rt.is_exact(sys, BuiltinType::Module)
+        && let Some(module) = Gc::<crate::module::Module>::downcast(sys)
+        && let Some(name) = Gc::<Str>::exact(key)
+        && let Some(found) = dict::get_str(crate::module::namespace(module), name)
+        && !crate::import::is_lazy(found)
+    {
+        return Ok(Some(found));
+    }
+    attribute::getattr_opt(rt, sys, key)
+}
+
+/// The method descriptor `target.<key>` would bind, for a receiver whose own `__dict__`
+/// does not shadow it (a text stream whose dict holds `mode`): its type reads attributes
+/// generically and its MRO gives a builtin method, which the call runs with `target` as
+/// `self` instead of binding it. `None` sends the caller to the attribute protocol.
+fn unshadowed_method(rt: &Rt, target: Value, key: Value) -> Option<Value> {
+    let name = Gc::<Str>::exact(key)?;
+    let ty = rt.type_of(target);
+    if ty.has_flags(TypeFlags::CUSTOM_GETATTRIBUTE)
+        || ty.has_flags(TypeFlags::HAS_GETATTR)
+        || !attribute::uses_generic_getattribute(rt, ty)
+        || attrs::key_index(ty, name).is_some()
+    {
+        return None;
+    }
+    let found = mro::lookup_cached(rt, ty, name)?;
+    let kind = rt.type_of(found);
+    if kind.has_flags(TypeFlags::HEAP_TYPE)
+        || !kind.has_flags(TypeFlags::IMMUTABLE)
+        || !rt.has_type_flags(found, TypeFlags::METHOD_DESCRIPTOR)
+        || objects::slots::is_data_descriptor(rt, found)
+    {
+        return None;
+    }
+    match attrs::existing_dict(rt, target) {
+        Some(own) => matches!(dict::lookup_fast(rt, own, key), Some(None)).then_some(found),
+        None => Some(found),
+    }
+}
+
 /// Writes `text` to `sys.<stream>`.
 fn write_stream(rt: &mut Rt, fd: i64, text: impl FnOnce(&mut Rt) -> PyResult<Value>) -> PyResult<()> {
     let sys = super::vm_of(rt).interpreter().sys_module();
     let names = Gc::<Tuple>::exact(state_rt(rt, &CONSOLE_NAMES)).expect("console names installed");
     let key = tuple::item(names, usize::from(fd == STDERR));
-    let Some(target) = attribute::getattr_opt(rt, sys, key)? else {
+    let Some(target) = sys_stream(rt, sys, key)? else {
         return Ok(());
     };
     if target.is_none() {
@@ -360,13 +403,9 @@ fn write_stream(rt: &mut Rt, fd: i64, text: impl FnOnce(&mut Rt) -> PyResult<Val
     let write_key = tuple::item(names, 2);
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, target);
-        let (write, has_receiver) = match attrs::probe_method(rt, target, write_key)? {
-            attrs::MethodPlan::Method { type_version, function, shadow }
-                if attrs::method_hit(rt, target, type_version, shadow) =>
-            {
-                (function, true)
-            }
-            _ => (attribute::getattr(rt, target, write_key)?, false),
+        let (write, has_receiver) = match unshadowed_method(rt, target, write_key) {
+            Some(function) => (function, true),
+            None => (attribute::getattr(rt, target, write_key)?, false),
         };
         roots.set(1, write);
         let text = text(rt)?;
