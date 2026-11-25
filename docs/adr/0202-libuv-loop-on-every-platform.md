@@ -31,7 +31,9 @@ CPU in 1000 ms of wall time, and never delivered the callback.
    due libuv timers, closing handles — so callbacks that run JS (Node-API's) run with the GIL
    held. Callers of the loop's own primitives keep their order: due JS timers, then `run_io`
    (one loop turn, a checkpoint for what it queued, then the reactor's ready callbacks), then
-   the immediates.
+   the immediates. When a JS immediate is queued, no wait is needed; the poll phase can
+   skip `uv_run` if libuv has no live work and its only user-visible handle is the host's
+   no-op wake handle. Even an unreferenced addon handle disables this shortcut.
 3. **Waiting.** A host with nothing to do blocks with the GIL released until its own next
    deadline or the loop's (`Loop::deadline`: `uv_backend_timeout`, which is 0 while callbacks
    wait to run or registrations have not reached the kernel yet), reading no event, so the next

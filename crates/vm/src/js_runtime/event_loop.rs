@@ -67,6 +67,27 @@ impl Loop {
         self.raw.as_ptr()
     }
 
+    /// With a JS immediate already queued, the host cannot sleep. Its own wake callback
+    /// is empty, so draining that handle alone can wait until a turn that might sleep.
+    /// `uv_loop_alive` excludes unreferenced handles: an addon can register one directly
+    /// on the default loop, so consult libuv's handle list, not the host's reference count.
+    pub(in crate::js_runtime) fn wake_only(self) -> bool {
+        if self.alive() {
+            return false;
+        }
+        unsafe extern "C" fn visit(handle: *mut uv::uv_handle_t, arg: *mut core::ffi::c_void) {
+            // SAFETY: uv_walk calls synchronously with the local pointer passed below.
+            let wake = unsafe { &mut *arg.cast::<*mut uv::uv_handle_t>() };
+            if handle != *wake {
+                *wake = null_mut();
+            }
+        }
+        let mut wake = self.wake.as_ptr().cast::<uv::uv_handle_t>();
+        // SAFETY: the owner thread's loop; the callback only inspects handle identities.
+        unsafe { uv::uv_walk(self.as_ptr(), Some(visit), (&raw mut wake).cast()) };
+        !wake.is_null()
+    }
+
     /// One turn without blocking: pending callbacks, ready descriptors, finished work, async
     /// sends, due libuv timers, closing handles. Never re-entered (`uv_run` is not reentrant;
     /// the host guards).

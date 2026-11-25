@@ -481,9 +481,16 @@ function makeGarbage() {
     await new Promise(resolve => addon.fromThread(value => { fromThread.push(value); if (value === 3) resolve(); }));
     assert(fromThread.join() === "1,2,3", "thread-safe function calls in order " + fromThread);
     // libuv polls an unreferenced handle's events while the host is alive for its own reasons.
-    const keepAlive = setTimeout(() => {}, 10000);
+    const timer = setTimeout(() => {}, 10000);
+    const sleeping = await new Promise(resolve => addon.unrefFromThread(resolve));
+    clearTimeout(timer);
+    assert(sleeping === 7, "an unreferenced thread-safe function wakes the host " + sleeping);
+    // Every poll phase has an immediate waiting; it must not skip this unreferenced handle.
+    let keepAlive;
+    function repeat() { keepAlive = setImmediate(repeat); }
+    repeat();
     const fromUnref = await new Promise(resolve => addon.unrefFromThread(resolve));
-    clearTimeout(keepAlive);
+    clearImmediate(keepAlive);
     assert(fromUnref === 7, "an unreferenced thread-safe function delivers its call " + fromUnref);
     await new Promise(resolve => addon.uvTimeout(resolve));
     makeGarbage();

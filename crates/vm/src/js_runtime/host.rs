@@ -715,9 +715,11 @@ pub(super) fn run_io(vm: &mut VmThread, hv: Value) -> PyResult<()> {
     if let Some(event_loop) = existing_loop(h)
         && !h.polling.get()
     {
-        h.polling.set(true);
-        event_loop.run();
-        host_ref(&hv).polling.set(false);
+        if h.immediates.borrow().is_empty() || !event_loop.wake_only() {
+            h.polling.set(true);
+            event_loop.run();
+            host_ref(&hv).polling.set(false);
+        }
         checkpoint(vm)?;
     }
     super::reactor::dispatch(vm, hv).map(drop)?;
