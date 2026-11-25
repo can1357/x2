@@ -79,6 +79,16 @@ pub(super) const SITE_VERSION: i64 = offset_of!(CallCache, version) as i64;
 pub(super) const SITE_AUX: i64 = offset_of!(CallCache, aux) as i64;
 pub(super) const SITE_CLASS_VERSION: i64 = offset_of!(CallCache, class_version) as i64;
 pub(super) const SITE_INIT: i64 = offset_of!(CallCache, init) as i64;
+/// The `Math` leaf id byte of a `NO_SELF` call site, which a compiled `Math` leaf guards.
+pub(super) const SITE_MATH_LEAF: i64 = vm::jit_api::MATH_LEAF_OFFSET as i64;
+/// The `Value` bits of `NaN` as a leaf answers it (`charCodeAt` out of range, `Math.max`
+/// of a NaN).
+pub(super) const NAN: u64 = Value::from_f64(f64::NAN).to_bits();
+/// The list header flags a compiled `push` (locked) or `pop` (locked or holey) declines on.
+pub(super) const LIST_JS_LOCKED: u32 = objects::list::JS_LOCKED;
+pub(super) const LIST_JS_HOLES: u32 = objects::list::JS_HOLES;
+/// The `Str` state bits of a width above one byte (bits 0-2 hold 0 or 1 for one-byte text).
+pub(super) const STR_WIDE: u32 = 6;
 pub(super) const SHARED_QUICK: i64 = offset_of!(Shared, quick) as i64;
 pub(super) const SHARED_ENTRIES: i64 = offset_of!(Shared, entries) as i64;
 pub(super) const SHARED_EXITS: i64 = offset_of!(Shared, exits) as i64;

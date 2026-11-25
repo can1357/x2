@@ -20,6 +20,7 @@ use objects::descr::BoundMethod;
 use objects::string::Str;
 use vm::code::CallCache;
 use vm::cpu_profile::Charge;
+use vm::jit_api::CompiledLeaf;
 
 use super::plan::*;
 use super::{
@@ -5149,6 +5150,7 @@ impl Compiler<'_, '_> {
             return false;
         };
         let (aux, cached) = (site.aux, site.cached);
+        let compiled = vm::jit_api::compiled_method_leaf(site).filter(|leaf| leaf.arity() == count);
         let append = aux & vm::jit_api::AUX_LIST_APPEND != 0;
         if append && count != 1 { return false; }
         let projected = if aux & vm::jit_api::AUX_ASYNC_NEXT != 0 {
@@ -5164,8 +5166,12 @@ impl Compiler<'_, '_> {
         self.asm.put(a::cmp(X, X10, X11, Shift::Lsl, 0));
         self.asm.b_cond(Cond::Ne, slow);
         self.asm.mem(IntMem::LdrW, X12, X9, SITE_AUX);
-        self.asm.imm(X16, u64::from(aux));
-        self.asm.put(a::cmp(W, X12, X16, Shift::Lsl, 0));
+        if aux < 1 << 12 {
+            self.asm.put(a::cmp_imm(W, X12, aux, false));
+        } else {
+            self.asm.imm(X16, u64::from(aux));
+            self.asm.put(a::cmp(W, X12, X16, Shift::Lsl, 0));
+        }
         self.asm.b_cond(Cond::Ne, slow);
         if append {
             self.asm.ldr(X0, BASE, window as i64 * 8);
@@ -5182,8 +5188,8 @@ impl Compiler<'_, '_> {
             self.asm.put(a::cmp(X, X12, X16, Shift::Lsl, 0));
             self.asm.b_cond(Cond::Ne, slow);
             self.asm.mem(IntMem::LdrW, X12, X9, SITE_VERSION);
-            self.asm.imm(X16, u64::from(vm::quicken::POISON));
-            self.asm.put(a::cmp(W, X12, X16, Shift::Lsl, 0));
+            const _: () = assert!(vm::quicken::POISON == u32::MAX, "`cmn #1` tests for it");
+            self.asm.put(a::cmn_imm(W, X12, 1, false));
             self.asm.b_cond(Cond::Eq, slow);
         } else {
             if !self.heap_version(window, slow, true) {
@@ -5223,8 +5229,14 @@ impl Compiler<'_, '_> {
         if self.input.exec.get(pc) == Some(&(Op::CALL_METHOD_LEAF as u8)) {
             // A call-free leaf (an array push or pop, a Map or Set operation, a `Math`
             // function): it answers in place, publishing nothing; a decline calls the native
-            // body as below.
+            // body as below. The common ones are machine code here ([`Self::method_leaf`]),
+            // which declines to the Rust leaf.
             let decline = self.asm.label();
+            if let Some(leaf) = compiled {
+                let rust = self.asm.label();
+                self.method_leaf(leaf, window, dest, rust, done);
+                self.asm.bind(rust);
+            }
             self.asm.mov(X0, TH);
             self.asm.imm(X1, site);
             self.asm.add_const(X2, BASE, window as i64 * 8);
@@ -5286,6 +5298,218 @@ impl Compiler<'_, '_> {
         self.asm.b(Target::Label(self.to_continue));
         self.asm.section = section;
         true
+    }
+
+    /// The `CALL_METHOD_LEAF` leaf `leaf` as machine code, after [`Self::call_native_method`]'s
+    /// guards (site in `x9`; for a receiver leaf, the receiver in `x0`, its tag in `x1` and
+    /// address in `x2`): the answer to `R[dest]`, then `done`. Whatever the Rust leaf
+    /// (`MethodLeaf::run_leaf`, `MathLeaf::run`) would decline, and the cases it answers that
+    /// this code leaves to it, go to `rust`, with nothing changed.
+    fn method_leaf(&mut self, leaf: CompiledLeaf, window: usize, dest: usize, rust: Label, done: Label) {
+        let (arg, dest) = ((window as i64 + 1) * 8, dest as i64 * 8);
+        if let Some(id) = leaf.math_id() {
+            self.asm.mem(IntMem::Ldrb, X12, X9, SITE_MATH_LEAF);
+            self.asm.put(a::cmp_imm(W, X12, u32::from(id), false));
+            self.asm.b_cond(Cond::Ne, rust);
+            self.asm.ldr(X0, BASE, arg);
+            self.asm.tag(X1, X0);
+        }
+        let section = self.asm.section;
+        match leaf {
+            CompiledLeaf::ArrayPush => {
+                // `JS_LOCKED`, growth, a length past 2^32 - 2 and a store that needs the
+                // barrier decline; a sorting list too (its writes mark it modified).
+                self.asm.cmp_tag(X1, LIST_HI);
+                self.asm.b_cond(Cond::Ne, rust);
+                self.asm.mem(IntMem::LdrW, X5, X2, HDR_AUX);
+                self.asm.tbz(true, X5, LIST_JS_LOCKED.trailing_zeros(), rust);
+                self.asm.mem(IntMem::Ldrb, X5, X2, LIST_SORTING);
+                self.asm.cbz(true, W, X5, rust);
+                self.asm.ldr(X4, X2, LIST_LEN);
+                self.asm.ldr(X5, X2, LIST_CAP);
+                self.asm.put(a::cmp(X, X4, X5, Shift::Lsl, 0));
+                self.asm.b_cond(Cond::Hs, rust);
+                self.asm.put(a::add_imm(AddSub::Add, X, X6, X4, 1, false));
+                self.asm.put(a::shift_imm(Shift::Lsr, X, X5, X6, 32));
+                self.asm.cbz(true, X, X5, rust);
+                self.asm.ldr(X7, BASE, arg);
+                self.asm.guard_element_store(X2, X7, rust);
+                self.asm.ldr(X8, X2, LIST_ITEMS);
+                self.asm.put(a::ldst(IntMem::StrX, X7, Addr::Index(X8, X4, IndexExt::Lsl, true)));
+                self.asm.str(X6, X2, LIST_LEN);
+                self.asm.box_native_int(X6);
+            }
+            CompiledLeaf::ArrayPop => {
+                let empty = self.asm.label();
+                self.asm.cmp_tag(X1, LIST_HI);
+                self.asm.b_cond(Cond::Ne, rust);
+                self.asm.mem(IntMem::LdrW, X5, X2, HDR_AUX);
+                self.asm.tbz(true, X5, LIST_JS_LOCKED.trailing_zeros(), rust);
+                self.asm.tbz(true, X5, LIST_JS_HOLES.trailing_zeros(), rust);
+                self.asm.mem(IntMem::Ldrb, X5, X2, LIST_SORTING);
+                self.asm.cbz(true, W, X5, rust);
+                self.asm.ldr(X4, X2, LIST_LEN);
+                self.asm.cbz(false, X, X4, empty);
+                self.asm.put(a::add_imm(AddSub::Sub, X, X4, X4, 1, false));
+                self.asm.ldr(X8, X2, LIST_ITEMS);
+                self.asm.put(a::ldst(IntMem::LdrX, X6, Addr::Index(X8, X4, IndexExt::Lsl, true)));
+                self.asm.str(X4, X2, LIST_LEN);
+                self.asm.section = Section::Cold;
+                self.asm.bind(empty);
+                self.asm.imm(X6, UNDEFINED);
+                self.asm.str(X6, BASE, dest);
+                self.asm.b(Target::Label(done));
+                self.asm.section = section;
+            }
+            CompiledLeaf::StringCharCodeAt => {
+                // Inline one-byte text and an immediate int index; out of range is NaN.
+                let nan = self.asm.label();
+                self.asm.cmp_tag(X1, STR_HI);
+                self.asm.b_cond(Cond::Ne, rust);
+                self.asm.ldr(X7, BASE, arg);
+                self.asm.tag(X5, X7);
+                self.asm.cmp_tag(X5, INT_HI);
+                self.asm.b_cond(Cond::Ne, rust);
+                self.asm.mem(IntMem::LdrW, X5, X2, STR_STATE);
+                self.asm.put(a::tst_imm(W, X5, u64::from(STR_WIDE)));
+                self.asm.b_cond(Cond::Ne, rust);
+                self.asm.tbz(true, X5, Str::PREFIX_FLAG.trailing_zeros(), rust);
+                self.asm.sext(X6, X7);
+                self.asm.ldr(X4, X2, STR_LENGTH);
+                self.asm.put(a::cmp(X, X6, X4, Shift::Lsl, 0));
+                self.asm.b_cond(Cond::Hs, nan);
+                self.asm.add_const(X8, X2, STR_DATA);
+                self.asm.put(a::ldst(IntMem::Ldrb, X6, Addr::Index(X8, X6, IndexExt::Lsl, false)));
+                self.asm.box_native_int(X6);
+                self.asm.section = Section::Cold;
+                self.asm.bind(nan);
+                self.asm.imm(X6, NAN);
+                self.asm.str(X6, BASE, dest);
+                self.asm.b(Target::Label(done));
+                self.asm.section = section;
+            }
+            CompiledLeaf::Floor | CompiledLeaf::Ceil | CompiledLeaf::Trunc | CompiledLeaf::Round => {
+                // An int is its own answer; a float rounds, then boxes as `integral_value`
+                // does: an int below 2^46 in magnitude unless -0, else the double.
+                let (int, float, zero, boxed) =
+                    (self.asm.label(), self.asm.label(), self.asm.label(), self.asm.label());
+                self.asm.cmp_tag(X1, INT_HI);
+                self.asm.b_cond(Cond::Eq, int);
+                self.asm.b_cond(Cond::Hi, rust);
+                self.asm.put(a::fmov_from_gpr(D0, X0));
+                if leaf == CompiledLeaf::Round {
+                    // `x` when integral (an infinity too), else `floor(x)`, plus one when the
+                    // (exact) fraction is at least 0.5, with `x`'s sign or-ed in: that turns
+                    // the +0 of an `x` in [-0.5, 0) into -0 and leaves every other answer
+                    // (negative or NaN when `x` is) as it was.
+                    self.asm.put(Ok(a::fp1(a::Fp1::Frintm, D1, D0)));
+                    self.asm.put(Ok(a::fp2(a::Fp2::Fsub, D2, D0, D1)));
+                    self.asm.put(a::fmov_imm(D16, 0.5_f64.to_bits()));
+                    self.asm.put(Ok(a::fcmp(false, D2, Some(D16))));
+                    self.asm.put(a::fmov_imm(D16, 1.0_f64.to_bits()));
+                    self.asm.put(Ok(a::fp2(a::Fp2::Fadd, D2, D1, D16)));
+                    self.asm.put(Ok(a::fcsel(D1, D2, D1, Cond::Ge)));
+                    self.asm.put(a::fmov_to_gpr(X6, D1));
+                    self.asm.put(a::shift_imm(Shift::Lsr, X, X7, X0, 63));
+                    self.asm.put(a::logical_reg(Logic::Orr, X, X6, X6, X7, Shift::Lsl, 63));
+                    self.asm.put(a::fmov_from_gpr(D1, X6));
+                    self.asm.put(Ok(a::fp1(a::Fp1::Frintz, D2, D0)));
+                    self.asm.put(Ok(a::fcmp(false, D2, Some(D0))));
+                    self.asm.put(Ok(a::fcsel(D0, D0, D1, Cond::Eq)));
+                } else {
+                    let op = match leaf {
+                        CompiledLeaf::Floor => a::Fp1::Frintm,
+                        CompiledLeaf::Ceil => a::Fp1::Frintp,
+                        _ => a::Fp1::Frintz,
+                    };
+                    self.asm.put(Ok(a::fp1(op, D0, D0)));
+                }
+                // NaN converts to 0 and an infinity saturates; |i| < 2^46 (`cneg` keeps
+                // i64::MIN negative) is exact.
+                self.asm.put(a::fp_to_int(FpInt::Fcvtzs, X, X6, D0));
+                self.asm.cbz(false, X, X6, zero);
+                self.asm.put(a::cmp_imm(X, X6, 0, false));
+                self.asm.put(a::cond_select(CondSel::Csneg, X, X7, X6, X6, Cond::Ge));
+                self.asm.put(a::tst_imm(X, X7, !((1_u64 << 46) - 1)));
+                self.asm.b_cond(Cond::Ne, float);
+                self.asm.bind(boxed);
+                self.asm.box_native_int(X6);
+                self.asm.str(X6, BASE, dest);
+                self.asm.b(Target::Label(done));
+                self.asm.bind(int);
+                self.asm.str(X0, BASE, dest);
+                self.asm.b(Target::Label(done));
+                self.asm.section = Section::Cold;
+                // A zero is the int 0 only as +0; -0 and NaN stay doubles.
+                self.asm.bind(zero);
+                self.asm.put(a::fmov_to_gpr(X6, D0));
+                self.asm.cbz(false, X, X6, boxed);
+                self.asm.str(X6, BASE, dest);
+                self.asm.b(Target::Label(done));
+                self.asm.bind(float);
+                self.asm.put(a::fmov_to_gpr(X6, D0));
+                self.asm.str(X6, BASE, dest);
+                self.asm.b(Target::Label(done));
+                self.asm.section = section;
+                return;
+            }
+            CompiledLeaf::Abs => {
+                // An int's magnitude (2^46 does not fit: the Rust leaf boxes it); a double
+                // with its sign bit cleared (NaN becomes the positive canonical NaN).
+                let double = self.asm.label();
+                self.asm.cmp_tag(X1, INT_HI);
+                self.asm.b_cond(Cond::Ne, double);
+                self.asm.sext(X6, X0);
+                self.asm.put(a::cmp_imm(X, X6, 0, false));
+                self.asm.put(a::cond_select(CondSel::Csneg, X, X6, X6, X6, Cond::Ge));
+                self.asm.tbz(true, X6, 46, rust);
+                self.asm.box_native_int(X6);
+                self.asm.str(X6, BASE, dest);
+                self.asm.b(Target::Label(done));
+                self.asm.bind(double);
+                self.asm.b_cond(Cond::Hi, rust);
+                self.asm.put(a::logical_imm(Logic::And, X, X6, X0, !(1_u64 << 63)));
+            }
+            CompiledLeaf::Sqrt => {
+                self.load_double(X0, X1, D0, rust);
+                self.asm.put(Ok(a::fp1(a::Fp1::Fsqrt, D0, D0)));
+                self.asm.put(a::fmov_to_gpr(X6, D0));
+            }
+            CompiledLeaf::Min | CompiledLeaf::Max => {
+                // Two ints: the lesser or greater one. Else two numbers as doubles: NaN if
+                // either is (the positive canonical one), else `fmin`/`fmax` (-0 < +0).
+                let max = leaf == CompiledLeaf::Max;
+                let (mixed, nan) = (self.asm.label(), self.asm.label());
+                self.asm.ldr(X3, BASE, arg + 8);
+                self.asm.tag(X4, X3);
+                self.asm.cmp_tag(X1, INT_HI);
+                self.asm.and_cmp_tag(X4, INT_HI);
+                self.asm.b_cond(Cond::Ne, mixed);
+                self.asm.sext(X5, X0);
+                self.asm.sext(X6, X3);
+                self.asm.put(a::cmp(X, X5, X6, Shift::Lsl, 0));
+                let pick = if max { Cond::Gt } else { Cond::Lt };
+                self.asm.put(a::cond_select(CondSel::Csel, X, X6, X0, X3, pick));
+                self.asm.str(X6, BASE, dest);
+                self.asm.b(Target::Label(done));
+                self.asm.bind(mixed);
+                self.load_double(X0, X1, D0, rust);
+                self.load_double(X3, X4, D1, rust);
+                self.asm.put(Ok(a::fcmp(false, D0, Some(D1))));
+                self.asm.b_cond(Cond::Vs, nan);
+                let op = if max { a::Fp2::Fmax } else { a::Fp2::Fmin };
+                self.asm.put(Ok(a::fp2(op, D0, D0, D1)));
+                self.asm.put(a::fmov_to_gpr(X6, D0));
+                self.asm.section = Section::Cold;
+                self.asm.bind(nan);
+                self.asm.imm(X6, NAN);
+                self.asm.str(X6, BASE, dest);
+                self.asm.b(Target::Label(done));
+                self.asm.section = section;
+            }
+        }
+        self.asm.str(X6, BASE, dest);
+        self.asm.b(Target::Label(done));
     }
 
     /// Branches to `slow` unless the execution copy still holds the opcode byte the code at

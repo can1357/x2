@@ -65,6 +65,8 @@ pub use crate::ops::{
 };
 
 pub use crate::ops::{AUX_ASYNC_NEXT, marked_async_next};
+pub use crate::ops::{MATH_LEAF_OFFSET, compiled_method_leaf};
+pub use crate::js_runtime::CompiledLeaf;
 
 /// The quick-run dispatch table (`dispatch::QUICK_RUN`, the baseline tier's generic runs).
 ///

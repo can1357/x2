@@ -2335,6 +2335,27 @@ pub unsafe extern "C" fn method_leaf_site(
     }
 }
 
+/// The byte offset in a [`CallCache`] of the [`MathLeaf`] id of a `NO_SELF` site, which the
+/// baseline tier's compiled `Math` leaves guard ([`compiled_method_leaf`]).
+pub const MATH_LEAF_OFFSET: usize = core::mem::offset_of!(CallCache, perm) + MATH_LEAF_PERM;
+
+/// The leaf of the [`CALL_METHOD_LEAF`] site `site` that the baseline tier compiles to machine
+/// code in place of calling [`method_leaf_site`], or `None`.
+///
+/// The compiled code guards what
+/// this read: the site's `aux` word (which holds a receiver leaf's id) and, for a `Math` leaf,
+/// its id byte at [`MATH_LEAF_OFFSET`]. Called at compile time; pure.
+pub fn compiled_method_leaf(site: &CallCache) -> Option<js_runtime::CompiledLeaf> {
+    if site.aux == AUX_NO_SELF {
+        return MathLeaf::from_id(site.perm[MATH_LEAF_PERM]).map(js_runtime::CompiledLeaf::of_math);
+    }
+    let leaf = (site.aux & LEAF_MASK) >> LEAF_SHIFT;
+    if leaf >= LEAF_COLLECTION || site.aux & (AUX_LIST_APPEND | AUX_EMIT) != 0 {
+        return None;
+    }
+    js_runtime::CompiledLeaf::of_method(MethodLeaf::from_id(leaf)?)
+}
+
 /// `CALL_METHOD_LEAF`: a [`CALL_METHOD_NATIVE`] site whose plan has a leaf that calls
 /// nothing ([`LEAF_MASK`]). The fast variant is that leaf alone ([`call_method_leaf`]), so
 /// a hit keeps no frame. Its bail continues as `CALL_METHOD_NATIVE` on the same site and

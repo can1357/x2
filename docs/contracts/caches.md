@@ -488,7 +488,12 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
   `js_runtime::MathLeaf`, guarded by the callee's identity and the validity word, and
   answered in place for number arguments; any other argument bails to the native body.
   The baseline tier runs the same leaf through `method_leaf_site` (no frame published);
-  its decline calls the native body as `CALL_METHOD_NATIVE` does.
+  its decline calls the native body as `CALL_METHOD_NATIVE` does. Array `push`/`pop`,
+  `charCodeAt` and the `Math` leaves it emits as machine code first (`ops::compiled_method_leaf`
+  picks them; the code guards the `aux` word and, for `Math`, the `perm[1]` byte at
+  `MATH_LEAF_OFFSET`), with the Rust leaf's exact answers; what that code leaves out (a
+  sorting list, a prefix-buffer string, an int `Math.abs(-2^46)`, a non-number argument;
+  on x86-64 without SSE4.1 the rounding functions) goes to `method_leaf_site`.
 - `CALL_METHOD_NATIVE` with the `ASYNC_NEXT` flag (a JS async generator's `next(v?)`, ADR
   0196), in the generic variant: on an idle wrapper (no request pending, not started or
   suspended at a `yield`) and with no recording, tracing or monitoring active, the request's

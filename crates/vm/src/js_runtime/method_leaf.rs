@@ -309,6 +309,92 @@ impl MathLeaf {
     }
 }
 
+/// A `CALL_METHOD_LEAF` leaf the baseline tier emits as machine code at the call site.
+///
+/// The code (`jit::baseline`'s `method_leaf`) has exactly the semantics of [`MethodLeaf::run_leaf`]
+/// and [`MathLeaf::run`]: whatever those decline, the machine code declines too, to
+/// `ops::method_leaf_site` and then the native body. `ops::compiled_method_leaf` decodes it
+/// from a call site record.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CompiledLeaf {
+    /// `array.push(value)` into spare capacity of an unlocked array.
+    ArrayPush,
+    /// `array.pop()` of an array without holes or locks.
+    ArrayPop,
+    /// `string.charCodeAt(index)` of inline one-byte text with an immediate int index.
+    StringCharCodeAt,
+    /// `Math.floor(x)`.
+    Floor,
+    /// `Math.ceil(x)`.
+    Ceil,
+    /// `Math.round(x)`.
+    Round,
+    /// `Math.trunc(x)`.
+    Trunc,
+    /// `Math.abs(x)`.
+    Abs,
+    /// `Math.sqrt(x)`.
+    Sqrt,
+    /// `Math.min(x, y)`.
+    Min,
+    /// `Math.max(x, y)`.
+    Max,
+}
+
+impl CompiledLeaf {
+    /// The compiled form of the receiver leaf `leaf`; `None` for the leaves that scan.
+    pub(crate) const fn of_method(leaf: MethodLeaf) -> Option<Self> {
+        Some(match leaf {
+            MethodLeaf::ArrayPush => Self::ArrayPush,
+            MethodLeaf::ArrayPop => Self::ArrayPop,
+            MethodLeaf::StringCharCodeAt => Self::StringCharCodeAt,
+            _ => return None,
+        })
+    }
+
+    /// The compiled form of the `Math` leaf `leaf`.
+    pub(crate) const fn of_math(leaf: MathLeaf) -> Self {
+        match leaf {
+            MathLeaf::Floor => Self::Floor,
+            MathLeaf::Ceil => Self::Ceil,
+            MathLeaf::Round => Self::Round,
+            MathLeaf::Trunc => Self::Trunc,
+            MathLeaf::Abs => Self::Abs,
+            MathLeaf::Sqrt => Self::Sqrt,
+            MathLeaf::Min => Self::Min,
+            MathLeaf::Max => Self::Max,
+        }
+    }
+
+    /// The `Math` leaf id a `NO_SELF` site keeps in its spare `perm` byte
+    /// (`ops::MATH_LEAF_OFFSET`), which the compiled code guards; `None` for a receiver leaf,
+    /// whose id is part of the guarded `aux` word.
+    #[must_use]
+    pub const fn math_id(self) -> Option<u8> {
+        Some(match self {
+            Self::ArrayPush | Self::ArrayPop | Self::StringCharCodeAt => return None,
+            Self::Floor => MathLeaf::Floor as u8,
+            Self::Ceil => MathLeaf::Ceil as u8,
+            Self::Round => MathLeaf::Round as u8,
+            Self::Trunc => MathLeaf::Trunc as u8,
+            Self::Abs => MathLeaf::Abs as u8,
+            Self::Sqrt => MathLeaf::Sqrt as u8,
+            Self::Min => MathLeaf::Min as u8,
+            Self::Max => MathLeaf::Max as u8,
+        })
+    }
+
+    /// The call's argument count, the receiver not counted.
+    #[must_use]
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::ArrayPop => 0,
+            Self::Min | Self::Max => 2,
+            _ => 1,
+        }
+    }
+}
+
 /// Where [`integral`] rounds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Toward {

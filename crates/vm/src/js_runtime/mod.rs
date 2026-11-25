@@ -47,6 +47,7 @@ mod host;
 mod host_asyncio;
 mod method_leaf;
 pub(crate) use method_leaf::{MathLeaf, MethodLeaf};
+pub use method_leaf::CompiledLeaf;
 pub(crate) mod intl;
 pub(crate) mod iterators;
 mod json;

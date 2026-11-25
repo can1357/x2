@@ -157,6 +157,7 @@ pub use calls::{
     TRY_COUNT_RANGE_BIT, isinstance_cached, method_leaf_site, native_cached, native_method_site,
 };
 pub use calls::{AUX_ASYNC_NEXT, marked_async_next};
+pub use calls::{MATH_LEAF_OFFSET, compiled_method_leaf};
 pub use control::{BR_FALSE, BR_TRUE, ENTER, JMP, RETURN, RETURN_NONE, WIDE};
 pub use coro::{
     AITER_NEXT, ASYNC_WITH_ENTER, ASYNC_WITH_EXIT, GET_AITER, GET_AWAITABLE, RESUME, SEND, YIELD,
