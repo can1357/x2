@@ -66,6 +66,25 @@ struct BarrierCall {
     value: Option<Reg>,
 }
 
+impl BarrierCall {
+    /// Emits the backwards parallel move for `(thread, owner[, entry])`.
+    fn arguments<B: Backend>(&self, tmp: Reg, mut mov: impl FnMut(Reg, Reg)) {
+        let (owner, index) = (B::ARG_GPR[1], B::ARG_GPR[2]);
+        mov(B::ARG_GPR[0], B::TH);
+        if let Some(src) = self.index
+            && src != index
+        {
+            mov(index, if src == owner { tmp } else { src });
+        }
+        if self.owner != owner {
+            mov(owner, self.owner);
+        }
+        if self.index == Some(owner) {
+            mov(tmp, owner);
+        }
+    }
+}
+
 /// Why a trace could not be assembled (LuaJIT `LJ_TRERR_*` of the assembler).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum AsmError {
@@ -210,6 +229,24 @@ pub trait Backend: Sized {
     fn defers_snapshot(_cx: &Asm<'_, Self>, _r: IrRef) -> bool {
         false
     }
+    /// True when the backend's deferred cold path for `op` saves and restores its
+    /// caller-saved registers, so `setup_regsp` must not poison `Self::SCRATCH` for it.
+    fn cold_preserves_scratch(_op: IrOp) -> bool {
+        false
+    }
+    /// The preferred free register in a class.
+    fn pick_register(allow: RegSet) -> Option<Reg> {
+        allow.top()
+    }
+    /// Estimated cost of materializing a constant, in instructions.
+    fn remat_cost(_ir: &IrBuf, _r: IrRef) -> u8 {
+        1
+    }
+    /// Rematerialises an evicted read-only `SLOAD` into `dst`; `Ok(false)` means the
+    /// allocator must spill normally.
+    fn reload_sload(_cx: &mut Asm<'_, Self>, _dst: Reg, _ins: IrIns) -> Result<bool, AsmError> {
+        Ok(false)
+    }
     /// True when the backend benefits from pre-interning repeated inline-allocation cursor
     /// and header constants so the register allocator keeps them across allocations.
     const HOIST_ALLOC_CONSTS: bool = false;
@@ -331,9 +368,9 @@ pub struct Assembled {
 /// machine code with the IR it came from ([`Input::marks`]).
 #[derive(Clone, Debug, Default)]
 pub struct Marks {
-    /// Buffer offset of the out-of-line allocation paths, if any.
+    /// Buffer offset of the out-of-line cold paths, if any.
     pub alloc_cold: Option<usize>,
-    /// Buffer offset of the far exit-handler address, if emitted after the code.
+    /// Buffer offset of the first literal after the exit stubs, if any.
     pub handler_literal: Option<usize>,
     /// The code after the last instruction: the loop's back branch or the tail exit or link,
     /// then the exit handler call (up to the exit stubs).
@@ -342,6 +379,19 @@ pub struct Marks {
     /// last instruction first). An instruction's code runs up to the next start above it; the
     /// code below the first instruction's is the trace head.
     pub ins: Vec<(IrRef, usize)>,
+}
+
+/// Per-ref data for the spill heuristic.
+#[derive(Clone, Copy, Default)]
+struct UseInfo {
+    weight: u16,
+    remat_cost: u8,
+    flags: u8,
+}
+
+impl UseInfo {
+    const CROSSES_CALL: u8 = 1;
+    const SNAPSHOT: u8 = 2;
 }
 
 /// The state of one assembly.
@@ -361,7 +411,14 @@ pub struct Asm<'a, B: Backend> {
     /// Registers of loop-carried values.
     pub(crate) phiset: RegSet,
     /// The ref occupying each register.
-    pub(crate) cost: [u16; 64],
+    pub(crate) occupants: [u16; 64],
+    /// Use weights and allocation flags indexed by ref minus `first_ref`.
+    uses: Vec<UseInfo>,
+    first_ref: u16,
+    /// Original IR positions of unconditional clobbers, in forward order.
+    clobbers: Vec<IrRef>,
+    /// Runtime boundaries that may invalidate frame-slot rematerialization.
+    runtime_calls: Vec<IrRef>,
     /// The left (pre-roll) PHI operand of each PHI register.
     pub(crate) phireg: [IrRef; 64],
     /// Register hints by ref.
@@ -596,14 +653,50 @@ fn initialized_obj_prefix(ir: &IrBuf, object: IrRef, bound: u16) -> u16 {
     (!written).trailing_zeros().min(u32::from(bound)) as u16
 }
 
+/// Both BigInt payload words are written before anything can observe the object.
+fn initializes_bigint_payload(ir: &IrBuf, object: IrRef) -> bool {
+    use crate::ir::{Field, OpClass};
+
+    let mut written = 0;
+    for at in object.0 + 1..ir.nins().0 {
+        let ins = ir.ins(IrRef(at));
+        let op = ins.op();
+        if ins.t.is_guard() || op.is_call_point() {
+            break;
+        }
+        match op {
+            IrOp::NOP => {}
+            IrOp::FREF if ins.ref1() == object
+                && matches!(Field::from_u16(ins.op2), Some(Field::IntLow | Field::IntHigh)) => {}
+            IrOp::FSTORE if !(ir.sink_tags && matches!(ins.r(), RID_SINK | RID_SUNK)) => {
+                let field = ir.ins(ins.ref1());
+                if field.op() != IrOp::FREF || field.ref1() != object {
+                    break;
+                }
+                written |= match Field::from_u16(field.op2) {
+                    Some(Field::IntLow) => 1,
+                    Some(Field::IntHigh) => 2,
+                    _ => break,
+                };
+                if written == 3 {
+                    return true;
+                }
+            }
+            op if op.info().class == OpClass::Pure => {}
+            _ => break,
+        }
+    }
+    false
+}
+
 /// The inline plan of `ins` (jit-ir.md §3.6) when the runtime's allocation data `alloc` is
 /// known and the object fits a small size class: a `NEWTUPLE` of 1 or more items (length,
 /// `None` items), a `NEWCOMPACTDICT` with a prepared literal template and inline values,
 /// a `NEWLIST` of at most `INLINE_MAX` items (the struct `list::fresh_layout`
 /// describes, inline `None` items), or a `NEWOBJ` of an `Instance`-family class without a
 /// finalizer (the header's inline counts, `None` in the bound slots, `UNBOUND` trailing
-/// fields, as `alloc_object` makes it), or a `NEWBIGINT` (an inline integer of 0, from the
-/// unreleased cursor). `None`: the helper only.
+/// fields, as `alloc_object` makes it), or a `NEWBIGINT` (from the unreleased cursor).
+/// `None`: the helper only.
 ///
 /// A class's finalizer flag can only appear with a namespace change, which bumps the
 /// `type.version` the recorder guards before every `NEWOBJ` (`record::calls::class_call`).
@@ -631,13 +724,22 @@ pub(crate) fn inline_alloc_plan(
         IrOp::NEWLIST => {
             let count = ins.op1;
             let fresh = objects::list::fresh_layout(usize::from(count))?;
+            let mut runs = 0;
             for (index, &word) in fresh.words.iter().enumerate() {
-                payload[index] = PayloadRun {
-                    relative: fresh.items_word == Some(index),
-                    ..PayloadRun::words(abi::GcHeader::SIZE + 8 * index, 1, word)
-                };
+                let relative = fresh.items_word == Some(index);
+                if runs != 0 && !relative && !payload[runs - 1].relative
+                    && payload[runs - 1].word == word
+                {
+                    payload[runs - 1].count += 1;
+                } else {
+                    payload[runs] = PayloadRun {
+                        relative,
+                        ..PayloadRun::words(abi::GcHeader::SIZE + 8 * index, 1, word)
+                    };
+                    runs += 1;
+                }
             }
-            payload[objects::list::LIST_WORDS] = PayloadRun::words(fresh.items_offset, count, none);
+            payload[runs] = PayloadRun::words(fresh.items_offset, count, none);
             (abi::ObjKind::List, alloc.list_type, fresh.size, 0)
         }
         IrOp::NEWCOMPACTDICT => {
@@ -683,7 +785,9 @@ pub(crate) fn inline_alloc_plan(
         // A heap integer holding 0 inline (`aux` 0), as `int::Output::word` makes it; the
         // payload stores follow.
         IrOp::NEWBIGINT if ir.op(ins.ref1()) == IrOp::KOBJ => {
-            payload[0] = PayloadRun::words(objects::int::INLINE_PAYLOAD_OFFSET, 2, 0);
+            if !initializes_bigint_payload(ir, r) {
+                payload[0] = PayloadRun::words(objects::int::INLINE_PAYLOAD_OFFSET, 2, 0);
+            }
             (abi::ObjKind::BigInt, ir.payload(ins.ref1()), objects::int::INLINE_SIZE, 0)
         }
         IrOp::NEWOBJ if ir.op(ins.ref1()) == IrOp::KOBJ => {
@@ -820,6 +924,7 @@ pub fn assemble<B: Backend>(
         .max().unwrap_or(0);
     let window = pairs.checked_mul(2).filter(|&n| n <= u16::from(MAX_SPILL))
         .ok_or(AsmError::SpillOverflow)?;
+    let first_ref = ir.nk().0;
     let mut cx = Asm {
         ir,
         be,
@@ -828,7 +933,11 @@ pub fn assemble<B: Backend>(
         modset: RegSet::EMPTY,
         weak: RegSet::EMPTY,
         phiset: RegSet::EMPTY,
-        cost: [0; 64],
+        occupants: [0; 64],
+        uses: vec![UseInfo::default(); usize::from(orignins.0 - first_ref)],
+        first_ref,
+        clobbers: Vec::new(),
+        runtime_calls: Vec::new(),
         phireg: [IrRef(0); 64],
         hints: vec![RID_NONE; 0x1_0000],
         next_spill: 1 + window,
@@ -1006,10 +1115,21 @@ impl<B: Backend> Asm<'_, B> {
         Ok(())
     }
 
-    /// Clears registers and spill slots, sets hints (LuaJIT `asm_setup_regsp`).
+    fn use_info(&self, r: IrRef) -> UseInfo {
+        self.uses[usize::from(r.0 - self.first_ref)]
+    }
+
+    fn use_info_mut(&mut self, r: IrRef) -> &mut UseInfo {
+        &mut self.uses[usize::from(r.0 - self.first_ref)]
+    }
+
+    /// Clears registers and spill slots, and computes hints and weighted use counts
+    /// (LuaJIT `asm_setup_regsp`).
     fn setup_regsp(&mut self) {
         let sink = self.ir.sink_tags;
         for k in self.ir.const_refs() {
+            let cost = B::remat_cost(self.ir, k);
+            self.use_info_mut(k).remat_cost = cost;
             if let Some(ins) = self.ir.ins_mut(k) {
                 ins.set_regsp(RID_NONE, 0);
             }
@@ -1020,6 +1140,7 @@ impl<B: Backend> Asm<'_, B> {
             }
         }
         let mut inloop = false;
+        let mut last_clobber = IrRef(0);
         let mut r = IrRef::FIRST;
         while r < self.orignins {
             let ins = self.ir.ins(r);
@@ -1034,6 +1155,28 @@ impl<B: Backend> Asm<'_, B> {
                 slot.set_regsp(RID_NONE, 0);
             }
             let op = ins.op();
+            let info = op.info();
+            for (mode, arg) in [(info.op1, ins.ref1()), (info.op2, ins.ref2())] {
+                if mode == crate::ir::Operand::Ref && arg.0 >= self.first_ref && arg < self.orignins {
+                    let uses = self.use_info_mut(arg);
+                    uses.weight = uses.weight.saturating_add(if inloop { 4 } else { 1 });
+                    if !arg.is_const() && arg < last_clobber {
+                        uses.flags |= UseInfo::CROSSES_CALL;
+                    }
+                }
+            }
+            if op.may_collect() {
+                self.runtime_calls.push(r);
+            }
+            if op.is_call() || op.may_collect() {
+                if op.is_call()
+                    || !B::cold_preserves_scratch(op)
+                    || inline_alloc_plan(self.input.alloc, self.ir, r).is_none()
+                {
+                    self.clobbers.push(r);
+                    last_clobber = r;
+                }
+            }
             match op {
                 IrOp::LOOP => inloop = true,
                 op if op.is_call() => {
@@ -1042,16 +1185,13 @@ impl<B: Backend> Asm<'_, B> {
                         self.modset = self.modset.union(B::SCRATCH);
                     }
                 }
-                // A conditional call saves only the registers live at it: a loop invariant
-                // used before it in the body must not sit in a register it clobbers.
                 op if op.may_collect() || matches!(op, IrOp::OBAR | IrOp::ABAR | IrOp::PROF) => {
-                    if inloop {
+                    if inloop && !B::cold_preserves_scratch(op) {
                         self.modset = self.modset.union(B::SCRATCH);
                     }
                 }
                 _ => {
                     // Propagate hints across likely `op reg, imm`.
-                    let info = op.info();
                     if matches!(info.class, crate::ir::OpClass::Pure)
                         && matches!(info.op2, crate::ir::Operand::Ref)
                         && ins.ref2().is_const()
@@ -1074,7 +1214,7 @@ impl<B: Backend> Asm<'_, B> {
         let owner = self.alloc1(ins.ref1(), B::GPR)?;
         let mut index = None;
         let mut value = None;
-        let (id, name) = if ins.op() == IrOp::ABAR {
+        if ins.op() == IrOp::ABAR {
             let slot = ins.ref2();
             let mut allow = B::GPR.without(owner);
             let entry = if self.ir.op(slot) == IrOp::CARG {
@@ -1087,21 +1227,8 @@ impl<B: Backend> Asm<'_, B> {
                 slot
             };
             index = Some(self.alloc1(entry, allow)?);
-            match self.ir.ty(ins.ref1()).base() {
-                IrType::LIST => (crate::helpers::LIST_BARRIER, "list_barrier"),
-                IrType::DICT => (crate::helpers::DICT_BARRIER, "dict_barrier"),
-                _ => return Err(AsmError::BadIr("ABAR owner is not a list or dict")),
-            }
-        } else {
-            (crate::helpers::BARRIER, "barrier")
-        };
-        let addr = self
-            .input
-            .calls
-            .get(usize::from(id.0))
-            .filter(|info| info.name == name)
-            .ok_or(AsmError::BadIr("no barrier helper in the call table"))?
-            .addr;
+        }
+        let addr = self.barrier_helper(ins)?;
         Ok(BarrierCall {
             addr,
             owner,
@@ -1110,22 +1237,29 @@ impl<B: Backend> Asm<'_, B> {
         })
     }
 
+    /// The noncollecting helper used by this barrier, without allocating its operands.
+    fn barrier_helper(&self, ins: IrIns) -> Result<usize, AsmError> {
+        let (id, name) = if ins.op() == IrOp::ABAR {
+            match self.ir.ty(ins.ref1()).base() {
+                IrType::LIST => (crate::helpers::LIST_BARRIER, "list_barrier"),
+                IrType::DICT => (crate::helpers::DICT_BARRIER, "dict_barrier"),
+                _ => return Err(AsmError::BadIr("ABAR owner is not a list or dict")),
+            }
+        } else {
+            (crate::helpers::BARRIER, "barrier")
+        };
+        self.input
+            .calls
+            .get(usize::from(id.0))
+            .filter(|info| info.name == name)
+            .map(|info| info.addr)
+            .ok_or(AsmError::BadIr("no barrier helper in the call table"))
+    }
+
     /// Set up `(thread, owner[, entry])` in parallel, without allocating registers in the
     /// conditional block. Only the entry can have to survive the move to the owner's slot.
     fn barrier_arguments(&mut self, call: &BarrierCall, tmp: Reg) {
-        let (owner, index) = (B::ARG_GPR[1], B::ARG_GPR[2]);
-        B::mov(self, B::ARG_GPR[0], B::TH);
-        if let Some(src) = call.index
-            && src != index
-        {
-            B::mov(self, index, if src == owner { tmp } else { src });
-        }
-        if call.owner != owner {
-            B::mov(self, owner, call.owner);
-        }
-        if call.index == Some(owner) {
-            B::mov(self, tmp, owner);
-        }
+        call.arguments::<B>(tmp, |dst, src| B::mov(self, dst, src));
     }
 
     /// The IR arguments of the call at `r` in order: op1 is no argument (`0`), one ref, or a
@@ -1305,6 +1439,17 @@ impl<B: Backend> Asm<'_, B> {
     ) -> Result<(), AsmError> {
         let mut next = args.iter();
         let only_fp = kinds.iter().all(|kind| kind.is_fp());
+        let prev = self.clobbers.partition_point(|&call| call < self.curins);
+        let prev_call = prev.checked_sub(1).map(|i| self.clobbers[i]);
+        // A CARG cell may be shared and occurs before the instruction that consumes it.
+        // Check actual argument uses for calls between their definition and this call.
+        if let Some(call) = prev_call {
+            for &arg in args {
+                if arg >= IrRef::FIRST && arg < call {
+                    self.use_info_mut(arg).flags |= UseInfo::CROSSES_CALL;
+                }
+            }
+        }
         for (index, kind) in kinds.iter().enumerate() {
             let reg = targets[index];
             self.excluded = targets[index + 1..]

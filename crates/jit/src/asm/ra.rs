@@ -4,16 +4,16 @@
 //! seen before its definition: a use asks for a register ([`Asm::alloc1`]), which starts the
 //! live range; the definition ([`Asm::dest`]) frees it. Free registers are tracked in
 //! `free`, registers written inside the loop in `modset`, registers held only for snapshots
-//! in `weak`, loop-carried registers in `phiset`; `cost[reg]` names the ref occupying `reg`
-//! (lowest ref evicted first: constants, which rematerialise, then the oldest values).
+//! in `weak`, and loop-carried registers in `phiset`. Eviction considers weighted uses
+//! and restore cost, preferring not to evict a PHI.
 //!
-//! Evicting a register ([`Asm::evict`]) restores its ref: a constant is reloaded at that
-//! point (*rematerialised*); any other value gets a spill slot, a reload is emitted where the
-//! register is taken over, and its definition stores it to the slot ([`Asm::dest`]). Weak
+//! Evicting a register ([`Asm::evict`]) restores its ref: constants and eligible read-only
+//! frame loads are rematerialised; other values get a spill slot and a reload where the
+//! register is taken over. Their definitions store them to the slot ([`Asm::dest`]). Weak
 //! (snapshot-only) refs get no reload: the exit reads the spill slot.
 
-use crate::asm::{Asm, AsmError, Backend};
-use crate::ir::ops::{SLOAD_INHERIT, SLOAD_PARENT};
+use crate::asm::{Asm, AsmError, Backend, UseInfo};
+use crate::ir::ops::{SLOAD_INHERIT, SLOAD_PARENT, SLOAD_READONLY};
 use crate::ir::{IrOp, IrRef, IrType, RID_NONE};
 
 /// A register number in the contract numbering (jit-ir.md §7.1): 0-31 GPRs, 32-63 FPRs;
@@ -204,7 +204,7 @@ impl<B: Backend> Asm<'_, B> {
 
     /// The ref occupying `reg` (meaningful when `reg` is not free).
     pub fn occupant(&self, reg: Reg) -> IrRef {
-        IrRef(self.cost[usize::from(reg & 63)])
+        IrRef(self.occupants[usize::from(reg & 63)])
     }
 
     /// True when `reg` is free.
@@ -304,51 +304,69 @@ impl<B: Backend> Asm<'_, B> {
         self.free_spills.push((slot, r.0));
     }
 
-    /// Frees the register of `r`: a constant is rematerialised, any other value gets a spill
-    /// slot and (unless only a snapshot holds it) a reload here (LuaJIT `ra_restore`).
+    /// Frees the register of `r`: rematerialises it if safe, otherwise assigns it a spill
+    /// slot and (unless only a snapshot holds it) reloads it here (LuaJIT `ra_restore`).
     pub(crate) fn restore(&mut self, r: IrRef) -> Result<Reg, AsmError> {
         if r.is_const() {
             return Ok(self.rematk(r));
         }
-        let slot = self.spill_slot(r)?;
         let reg = self.reg(r);
+        let ins = self.ir.ins(r);
+        let remat = ins.op() == IrOp::SLOAD
+            && ins.op2 & (SLOAD_READONLY | SLOAD_PARENT | SLOAD_INHERIT) == SLOAD_READONLY
+            && !ins.t.is_phi() && !self.phiset.contains(reg)
+            && ins.s() == 0 && self.use_info(r).flags & UseInfo::SNAPSHOT == 0
+            && self.frame_slot_stable(r)
+            && B::reload_sload(self, reg, ins)?;
+        let slot = if remat { 0 } else { self.spill_slot(r)? };
         self.set_hint(r, reg);
         self.release(reg);
         self.set_reg(r, RID_NONE);
         if !self.weak.contains(reg) {
             self.modified(reg);
-            B::spill_load(self, reg, slot);
+            if !remat {
+                B::spill_load(self, reg, slot);
+            }
         }
         Ok(reg)
     }
 
+    /// A collecting call can clear dead VM slots. For an invariant, include points
+    /// after the restore too: the loop may have run them on previous iterations.
+    fn frame_slot_stable(&self, r: IrRef) -> bool {
+        let end = if r < self.loopref && self.curins >= self.loopref {
+            self.orignins
+        } else {
+            self.curins
+        };
+        let calls = self.runtime_calls.partition_point(|&call| call <= end);
+        calls == 0 || self.runtime_calls[calls - 1] <= r
+    }
+
     /// Evicts the cheapest register of `allow` (one register class, every member taken),
-    /// preferring weak refs over strong non-constant ones (LuaJIT `ra_evict`).
+    /// preferring non-PHIs and then lower weighted restore cost (LuaJIT `ra_evict`).
     pub fn evict(&mut self, allow: RegSet) -> Result<Reg, AsmError> {
         let taken = allow.minus(self.free);
-        let mut best: Option<Reg> = None;
-        for reg in taken.iter() {
-            if best.is_none_or(|b| self.cost[usize::from(reg)] < self.cost[usize::from(b)]) {
-                best = Some(reg);
-            }
-        }
-        let Some(mut reg) = best else {
-            return Err(AsmError::BadAllocation);
-        };
-        let weak = self.weak.intersect(taken);
-        if !self.occupant(reg).is_const()
-            && !self.weak.contains(reg)
-            && let Some(weak_reg) = weak.bot()
-        {
-            reg = weak_reg;
-        }
+        let reg = taken.iter().min_by_key(|&reg| {
+            let r = self.occupant(reg);
+            let uses = self.use_info(r);
+            let protected = self.phiset.contains(reg) || self.ir.ty(r).is_phi();
+            let units = if r.is_const() {
+                uses.remat_cost.max(1)
+            } else if self.weak.contains(reg) {
+                0
+            } else {
+                1 + u8::from(self.spill(r) == 0)
+            };
+            (protected, u32::from(units) * u32::from(uses.weight.max(1)))
+        }).ok_or(AsmError::BadAllocation)?;
         self.restore(self.occupant(reg))
     }
 
     /// A free register of `allow`, evicting one if none is free (LuaJIT `ra_pick`).
     pub fn pick(&mut self, allow: RegSet) -> Result<Reg, AsmError> {
         let allow = allow.minus(self.excluded);
-        match self.free.intersect(allow).top() {
+        match B::pick_register(self.free.intersect(allow)) {
             Some(reg) => Ok(reg),
             None => self.evict(allow),
         }
@@ -389,21 +407,23 @@ impl<B: Backend> Asm<'_, B> {
     // ── allocation ──────────────────────────────────────────────────────────────────
 
     /// Gives `r`, which has no register, one of `allow` (LuaJIT `ra_allocref`): its hint when
-    /// free (or held by a constant, which is cheaper to reload than to miss the hint), an
-    /// unmodified register for loop invariants, a callee-saved one otherwise, else an evicted
-    /// one.
+    /// free (or held by a one-instruction constant), an unmodified register for loop
+    /// invariants, or a register suited to the value's call lifetime. Evicts a register when
+    /// none are free.
     pub fn alloc_ref(&mut self, r: IrRef, allow: RegSet) -> Result<Reg, AsmError> {
         let allow = allow.minus(self.excluded);
         let pick = self.free.intersect(allow);
+        let crosses_call = self.use_info(r).flags & UseInfo::CROSSES_CALL != 0;
         let reg = if pick.is_empty() {
             self.evict(allow)?
         } else {
-            let hinted = match self.hint(r) {
+            let hinted = match self.hint(r).filter(|&hint| !crosses_call || !B::SCRATCH.contains(hint)) {
                 Some(hint) if pick.contains(hint) => Some(hint),
                 Some(hint)
                     if allow.contains(hint)
                         && !self.is_free(hint)
-                        && self.occupant(hint).is_const() =>
+                        && self.occupant(hint).is_const()
+                        && self.use_info(self.occupant(hint)).remat_cost <= 1 =>
                 {
                     Some(self.rematk(self.occupant(hint)))
                 }
@@ -421,16 +441,16 @@ impl<B: Backend> Asm<'_, B> {
                     pick.bot().unwrap_or_default()
                 }
                 None => {
-                    let saved = pick.minus(B::SCRATCH);
-                    let pick = if saved.is_empty() { pick } else { saved };
-                    pick.top().unwrap_or_default()
+                    let prefer = if crosses_call { pick.minus(B::SCRATCH) } else { pick.intersect(B::SCRATCH) };
+                    B::pick_register(if prefer.is_empty() { pick } else { prefer })
+                        .ok_or(AsmError::BadAllocation)?
                 }
             }
         };
         self.set_reg(r, reg);
         self.free = self.free.without(reg);
         self.weak = self.weak.without(reg);
-        self.cost[usize::from(reg)] = r.0;
+        self.occupants[usize::from(reg)] = r.0;
         Ok(reg)
     }
 
@@ -467,8 +487,8 @@ impl<B: Backend> Asm<'_, B> {
     /// `ra_rename`).
     pub(crate) fn rename(&mut self, down: Reg, up: Reg) -> Result<(), AsmError> {
         let r = self.occupant(down);
-        self.cost[usize::from(up)] = r.0;
-        self.cost[usize::from(down)] = 0;
+        self.occupants[usize::from(up)] = r.0;
+        self.occupants[usize::from(down)] = 0;
         self.set_reg(r, up);
         self.release(down);
         self.modified(down);
@@ -521,8 +541,9 @@ impl<B: Backend> Asm<'_, B> {
     }
 
     /// Puts the value of `lref` into `dest` for the instruction being emitted (LuaJIT
-    /// `ra_leftov`): a constant is loaded straight into `dest`; any other value gets `dest`
-    /// as hint, and a move is emitted when it ends up elsewhere (a rename into a PHI register).
+    /// `ra_leftov`): a constant is loaded straight into `dest`; another value gets `dest`
+    /// as hint unless this would put it in a caller-saved register across an earlier call.
+    /// A move is emitted when it ends up elsewhere (a rename into a PHI register).
     pub fn left(&mut self, dest: Reg, lref: IrRef) -> Result<(), AsmError> {
         if lref.is_const() && !has_reg(self.reg(lref)) {
             B::remat(self, dest, lref);
@@ -530,7 +551,9 @@ impl<B: Backend> Asm<'_, B> {
         }
         let mut left = self.reg(lref);
         if !has_reg(left) {
-            self.set_hint(lref, dest);
+            if !(B::SCRATCH.contains(dest) && self.use_info(lref).flags & UseInfo::CROSSES_CALL != 0) {
+                self.set_hint(lref, dest);
+            }
             left = self.alloc_ref(lref, self.class(lref))?;
         }
         self.weak = self.weak.without(left);

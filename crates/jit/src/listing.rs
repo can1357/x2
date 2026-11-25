@@ -133,7 +133,7 @@ impl Listing {
             notes.push(region(0, "fast exit blocks"));
         }
         if let Some(cold) = marks.alloc_cold {
-            notes.push(region(at(cold), "allocation slow paths"));
+            notes.push(region(at(cold), "cold paths"));
         }
         notes.push(region(at(layout.entry), "body"));
         // An instruction's code starts at its mark; one without code sits right before the

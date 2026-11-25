@@ -9,7 +9,7 @@
 
 use abi::Value;
 
-use crate::asm::{Asm, AsmError, Backend, has_reg};
+use crate::asm::{Asm, AsmError, Backend, UseInfo, has_reg};
 use crate::ir::sunk::SunkTarget;
 use crate::ir::types::box_bits;
 use crate::ir::{FrameData, IrBuf, IrOp, IrRef, IrType, RID_SINK, RID_SUNK, SnapEntry};
@@ -193,6 +193,9 @@ impl<B: Backend> Asm<'_, B> {
         if sunk && self.snaprefs.contains(&r) {
             return Ok(());
         }
+        // An already processed exit may read this register later in program order.
+        // Restoring it without a spill would lose the exit's final location.
+        self.use_info_mut(r).flags |= UseInfo::SNAPSHOT;
         self.snaprefs.push(r);
         if self.used(r) {
             return Ok(());
