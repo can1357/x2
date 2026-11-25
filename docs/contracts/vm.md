@@ -1379,7 +1379,7 @@ it; `source::code_cache_stats(vm) -> CodeCacheStats { hits, misses, writes }`.
 
 For a TS/JS file, `source::compile_ts_module` first tries an absolute-path index guarded
 by compiler recipe and regular-file identity (`dev`, `ino`, size, nanosecond `mtime` and
-`ctime`). An index hit costs no source hashing. On a miss only, the raw source bytes and
+`ctime`). A packed index hit costs one positioned read and one object open, with no source hashing. On a miss only, the raw source bytes and
 recipe select a SHA-256 content object shared by different checkouts of the same program.
 The recipe includes the bytecode and TS codegen fingerprints, loader extension and JSX
 options. The object is verified before writing and checksummed before loading; the loader

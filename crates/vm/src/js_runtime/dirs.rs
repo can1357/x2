@@ -1,10 +1,92 @@
-//! Filesystem probes shared by the candidates of one module resolution. Probe exact names
-//! in precedence order, including extension candidates. A resolution tries only a handful
-//! of siblings; enumerating their whole directory on every import costs more than the stats.
-//! The OS handles case, normalization, permissions and symlinks. No answers survive the request.
+//! Module-resolution probes. Exact hits use the kernel directly. For an extension family,
+//! skip absent siblings using a process-wide, stamp-validated directory listing.
 
 use std::fs;
-use frontend::hash::FastMap;
+use std::os::unix::fs::MetadataExt;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use frontend::hash::{FastMap, FastSet};
+
+/// Conservative membership filter for extension probes. A hit still goes through the OS:
+/// symlink targets need not be in this directory, and spelling, search permission and
+/// file type belong to the kernel. Keep fresh/ambiguous directories on the direct path.
+struct Listing {
+    stamp: [i64; 6],
+    names: Option<FastSet<u64>>,
+}
+
+fn directory_stamp(dir: &str) -> Option<[i64; 6]> {
+    let m = fs::metadata(dir).ok()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    // A coarse filesystem can still timestamp a second mutation in its current tick.
+    (m.is_dir() && m.ctime() >= 0 && (m.ctime() as u64) < now).then_some([
+        m.dev() as i64, m.ino() as i64, m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(),
+    ])
+}
+
+// Fold ASCII only. A collision gives an extra kernel lookup, never a wrong match.
+fn folded(mut hash: u64, bytes: &[u8]) -> u64 {
+    for b in bytes { hash = (hash ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x100000001b3); }
+    hash
+}
+
+// A user-space/network filesystem may resolve aliases it never returns in readdir
+// (e.g. DOS short names). Do not use a negative listing on such a filesystem.
+fn enumerable(dir: &str) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let Ok(path) = std::ffi::CString::new(dir) else { return false };
+        let mut out = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: the path is terminated and a successful statfs initializes `out`.
+        let stat = unsafe {
+            if libc::statfs(path.as_ptr(), out.as_mut_ptr()) != 0 { return false; }
+            out.assume_init()
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let name = stat.f_fstypename.map(|c| c as u8);
+            return name.starts_with(b"apfs\0") || name.starts_with(b"hfs\0");
+        }
+        #[cfg(target_os = "linux")]
+        return matches!(stat.f_type as libc::c_long, libc::EXT4_SUPER_MAGIC | libc::XFS_SUPER_MAGIC
+            | libc::BTRFS_SUPER_MAGIC | libc::TMPFS_MAGIC);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    false
+}
+
+impl Listing {
+    const SEED: u64 = 0xcbf29ce484222325;
+
+    fn names(dir: &str) -> Option<FastSet<u64>> {
+        let mut names = FastSet::default();
+        for (i, entry) in fs::read_dir(dir).ok()?.enumerate() {
+            let name = entry.ok()?.file_name();
+            let bytes = name.as_encoded_bytes();
+            // Non-ASCII normalization and case folding are filesystem-specific.
+            if i >= 4096 || !bytes.is_ascii() { return None; }
+            names.insert(folded(Self::SEED, bytes));
+        }
+        Some(names)
+    }
+
+    fn get(dir: &str) -> Option<Arc<Self>> {
+        static DIRECTORIES: LazyLock<Mutex<FastMap<Box<str>, Arc<Listing>>>> =
+            LazyLock::new(|| Mutex::new(FastMap::default()));
+        let stamp = directory_stamp(dir)?;
+        let lock = || DIRECTORIES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = lock().get(dir).filter(|cached| cached.stamp == stamp) {
+            return Some(Arc::clone(found));
+        }
+        let names = enumerable(dir).then(|| Self::names(dir)).flatten();
+        if directory_stamp(dir)? != stamp { return None; }
+        let listing = Arc::new(Self { stamp, names });
+        let mut dirs = lock();
+        if dirs.len() >= 512 { dirs.clear(); }
+        dirs.insert(dir.into(), Arc::clone(&listing));
+        Some(listing)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -41,7 +123,15 @@ impl Probes {
         candidate.push_str(base);
         candidate.push_str(stem);
         let len = candidate.len();
+        let split = candidate.rfind('/');
+        let listing = split.and_then(|slash| Listing::get(&candidate[..slash.max(1)]));
+        let filter = split.zip(listing.as_deref()).and_then(|(slash, listing)| {
+            let base = &candidate.as_bytes()[slash + 1..];
+            base.is_ascii().then(|| (listing.names.as_ref(), folded(Listing::SEED, base)))
+        });
         for extension in extensions {
+            if let Some((Some(names), hash)) = filter
+                && !names.contains(&folded(hash, extension.as_bytes())) { continue; }
             candidate.truncate(len);
             candidate.push_str(extension);
             if let Some(found) = self.file(&candidate) {
@@ -155,5 +245,24 @@ fn type_and_spelling(path: &[u8]) -> Option<(Kind, bool)> {
             && (*buf).reference.attr_length as usize == path.len() + 1
             && core::slice::from_raw_parts((&raw const (*buf).text).cast::<u8>(), path.len() + 1) == &name[..=path.len()];
         Some((kind, same))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suffix_filter_never_rejects_ascii_case_aliases_or_dangling_links() {
+        let dir = std::env::temp_dir().join(format!("x2-probe-listing-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Entry.TS"), []).unwrap();
+        std::os::unix::fs::symlink("not-created", dir.join("pick.tsx")).unwrap();
+        let names = Listing::names(dir.to_str().unwrap()).unwrap();
+        assert!(names.contains(&folded(folded(Listing::SEED, b"entry"), b".ts")));
+        assert!(names.contains(&folded(Listing::SEED, b"pick.tsx")));
+        fs::write(dir.join("café.ts"), []).unwrap();
+        assert!(Listing::names(dir.to_str().unwrap()).is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

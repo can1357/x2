@@ -40,7 +40,7 @@ verifier took 7.8%, encode + decode 7.7%.
 ### JS/TS files: content objects and a path index
 
 A second checkout or node_modules copy should not have to compile the same source again.
-The JS/TS store has two independently atomically replaced files:
+The JS/TS store has immutable, atomically published objects and a packed path index:
 
 - `o<SHA-256(recipe || source bytes)>` is a path-independent bytecode blob, its 32-byte
   ID and its blob checksum. The fixed-size recipe is itself SHA-256 over the bytecode
@@ -48,14 +48,19 @@ The JS/TS store has two independently atomically replaced files:
   forced CommonJS depend on it), and JSX options for loaders that accept JSX. On a
   content hit the blob checksum, ID and strict decoder must all agree. On a true miss
   the compiler verifies the unit before the store writes it.
-- `p<hash of absolute path>` is a 128-byte index record: the recipe, device, inode,
+- `index-v1` contains up to 65,536 directly addressed 128-byte records. The low 16 bits
+  of the absolute path hash select a candidate. A record contains the recipe, device, inode,
   size, mtime and ctime (seconds and nanoseconds), content ID and index checksum. An
   index hit does **not** read or hash imported source. A stat mismatch reads the file
   once, hashes its bytes, and tries the object before compiling. `x2 FILE` can use
   the bytes and fd stamp from its already-required `.pyc` carrier check. Publication
   requires a regular file's stat to match across the read, and the recorded ctime
   second to have passed before the read (no metadata-only shortcut for a source still
-  writable within its filesystem's timestamp tick). Synthetic `-e` input never gets
+  writable within its filesystem's timestamp tick). Each VM thread retains one index descriptor for its current cache root: a warm load
+  needs one positioned index read, then one open of the object. Hash collisions evict
+  hints, not objects; short or torn records fail validation. Positioned I/O also makes
+  external truncation an ordinary miss rather than a mapped-file fault.
+  Synthetic `-e` input never gets
   a path index. Old path-specific TS `.pyc` entries are ignored; Python is unchanged.
 
 The root is `<per-user code cache>/<format magic>/ts`, or exclusively
@@ -92,11 +97,12 @@ index are shared: each load still binds its own code tree, filename, strings and
 
 ### JS/TS lookup before the code cache
 
-For extensionless imports, probe candidate paths in extension order without listing their
-parent directory. The resolver's metadata and manifest answers are local to a request:
-files created by the program, including higher-priority candidates, are visible to the next
-resolution. In the first two seconds of a warm `omp` TUI startup, directory enumeration
-alone accounted for 244 ms of main-thread CPU despite more than 2,000 TS cache hits.
+Exact filename lookups still go straight to the OS. Extension probes share a bounded
+process-wide directory listing, checked against its directory identity, mtime and ctime
+on each extension search. Do not share a listing from the current ctime tick. The listing
+can only skip absent ASCII names: possible matches, including casing aliases and symlinks,
+are resolved individually by the OS in the original order. Unreadable, very large or
+non-ASCII listings take the direct path. Manifest contents are not cached by this filter.
 
 ## Evidence
 

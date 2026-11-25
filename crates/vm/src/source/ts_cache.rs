@@ -1,11 +1,12 @@
-//! The TS/JS store: a small per-path index and shared, relocatable, verified blobs (ADR 0195).
+//! The TS/JS store: a packed path index and shared, relocatable, verified blobs (ADR 0195).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -112,16 +113,60 @@ fn entry_path(root: &Path, prefix: u8, key: &[u8]) -> PathBuf {
     root.join(std::str::from_utf8(name).expect("ASCII hex"))
 }
 
-/// Small fixed-size index; its filename hash only selects a candidate. The full stat and
-/// compiler identity plus a checksum guard its object ID. Separate index/object renames are
-/// safe: publish the object first, and a missing or damaged target is just a miss.
+/// One sparse, bounded index per cache root. The path hash selects a 128-byte slot;
+/// neither a hash collision nor a torn concurrent write identifies a blob: the complete
+/// recipe, file identity, and record checksum still have to match. Use positioned reads,
+/// not mmap: truncating a mapped file behind another process can deliver SIGBUS.
 struct Index {
-    path: PathBuf,
-    header: [u8; 88], // compiler recipe, then seven little-endian stat fields
+    offset: u64,
+    header: [u8; 88],
+}
+
+struct IndexFile {
+    root: PathBuf,
+    file: File,
+    writable: bool,
+}
+
+impl IndexFile {
+    const MAGIC: &[u8; 8] = b"X2tsidx1";
+
+    fn open(root: &Path, writable: bool) -> Option<Self> {
+        let path = root.join("index-v1");
+        let mut options = File::options();
+        options.read(true).write(writable).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = match options.open(&path) {
+            Ok(file) => file,
+            Err(err) if writable && err.kind() == io::ErrorKind::NotFound => {
+                // Object publication has already created the directory. Never follow or
+                // overwrite an unrelated file placed at the index name.
+                let file = options.create_new(true).mode(0o600).open(path).ok()?;
+                file.write_all_at(Self::MAGIC, 0).ok()?;
+                file
+            }
+            _ => return None,
+        };
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 { return None; }
+        let mut magic = [0; 8];
+        file.read_exact_at(&mut magic, 0).ok()?;
+        (magic == *Self::MAGIC).then(|| Self { root: root.into(), file, writable })
+    }
+
+    /// Keep only the current root, even when a program repeatedly changes pycache_prefix.
+    fn with<T>(root: &Path, writable: bool, f: impl FnOnce(&File) -> T) -> Option<T> {
+        thread_local! { static CURRENT: RefCell<Option<IndexFile>> = const { RefCell::new(None) }; }
+        CURRENT.with_borrow_mut(|current| {
+            if !current.as_ref().is_some_and(|index| index.root == root && (!writable || index.writable)) {
+                *current = Self::open(root, writable);
+            }
+            Some(f(&current.as_ref()?.file))
+        })
+    }
 }
 
 impl Index {
-    fn new(root: &Path, path: &Path, recipe: &Digest, stamp: Stamp) -> Option<Self> {
+    fn new(path: &Path, recipe: &Digest, stamp: Stamp) -> Option<Self> {
         let absolute;
         let path = if path.is_absolute() { path } else {
             absolute = std::path::absolute(path).ok()?;
@@ -133,23 +178,23 @@ impl Index {
         for (field, value) in header[32..].as_chunks_mut::<8>().0.iter_mut().zip(stamp.0) {
             *field = value.to_le_bytes();
         }
-        Some(Self { path: entry_path(root, b'p', &hash.to_be_bytes()), header })
+        Some(Self { offset: (1 + (hash & 0xffff)) * 128, header })
     }
 
-    fn read(&self) -> Option<Digest> {
+    fn read(&self, root: &Path) -> Option<Digest> {
         let mut bytes = [0; 128];
-        File::open(&self.path).ok()?.read_exact(&mut bytes).ok()?;
+        IndexFile::with(root, false, |file| file.read_exact_at(&mut bytes, self.offset))?.ok()?;
         (bytes[..88] == self.header && bytes[120..] == cache::checksum(&bytes[..120]).to_le_bytes())
             .then(|| bytes[88..120].try_into().expect("digest"))
     }
 
-    fn write(&self, id: &Digest) {
+    fn write(&self, root: &Path, id: &Digest) {
         let mut bytes = [0; 128];
         bytes[..88].copy_from_slice(&self.header);
         bytes[88..120].copy_from_slice(id);
         let sum = cache::checksum(&bytes[..120]);
         bytes[120..].copy_from_slice(&sum.to_le_bytes());
-        let _ = write_atomically(&self.path, &bytes);
+        let _ = IndexFile::with(root, true, |file| file.write_all_at(&bytes, self.offset));
     }
 }
 
@@ -292,8 +337,8 @@ pub(crate) fn compile_ts_module(
     let recipe = recipe(filename, variant);
     let metadata = if source.is_none() { fs::metadata(path).ok() } else { None };
     let stamp = source.as_ref().and_then(|input| input.stamp).or_else(|| metadata.as_ref().and_then(Stamp::of));
-    let index = stamp.and_then(|stamp| Index::new(&root, path, &recipe, stamp));
-    let indexed_id = index.as_ref().and_then(Index::read);
+    let index = stamp.and_then(|stamp| Index::new(path, &recipe, stamp));
+    let indexed_id = index.as_ref().and_then(|index| index.read(&root));
     if let Some(id) = indexed_id {
         let object = entry_path(&root, b'o', &id);
         if let Some(blob) = read_object(&object, &id) { return load_hit(vm, blob, &object, path, filename); }
@@ -309,7 +354,7 @@ pub(crate) fn compile_ts_module(
     let object = entry_path(&root, b'o', &id);
     // If the index pointed to this ID, its object already failed validation or was missing.
     if indexed_id != Some(id) && let Some(blob) = read_object(&object, &id) {
-        if let Some(index) = &index && may_write_bytecode(vm) { index.write(&id); }
+        if let Some(index) = &index && may_write_bytecode(vm) { index.write(&root, &id); }
         return load_hit(vm, blob, &object, path, filename);
     }
     bump(vm, &CACHE_MISSES);
@@ -327,7 +372,7 @@ pub(crate) fn compile_ts_module(
     let published = write_atomically(&object, &bytes);
     if published.is_some() {
         if let Some(user) = fresh { prune_user_cache(user); }
-        if let Some(index) = index { index.write(&id); }
+        if let Some(index) = index { index.write(&root, &id); }
         bump(vm, &CACHE_WRITES);
         if verbose { eprintln!("# created '{}'", object.display()); }
     }
@@ -345,6 +390,30 @@ pub(crate) fn compile_ts_module(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_index_checks_collisions_damage_and_cache_root() {
+        let dir = std::env::temp_dir().join(format!("x2-packed-index-{}", std::process::id()));
+        let a = dir.join("a");
+        let b = dir.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let one = Index { offset: 128, header: [7; 88] };
+        let two = Index { offset: 128, header: [8; 88] };
+        let id = [5; 32];
+        one.write(&a, &id);
+        assert_eq!(one.read(&a), Some(id));
+        assert!(one.read(&b).is_none());
+        assert!(two.read(&a).is_none());
+        two.write(&a, &id);
+        assert!(one.read(&a).is_none());
+        let file = File::options().write(true).open(a.join("index-v1")).unwrap();
+        file.write_all_at(&[0; 32], two.offset + 88).unwrap();
+        assert!(two.read(&a).is_none());
+        file.set_len(8).unwrap();
+        assert!(two.read(&a).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn live_images_are_scoped_to_the_object_and_die_with_the_last_owner() {
