@@ -2020,8 +2020,15 @@ pub fn repeat_text(rt: &mut Rt, text: Gc<Str>, count: usize) -> PyResult<Value> 
     string::repeat_utf16(rt, text, count)
 }
 
+/// The longest string `padStart`/`padEnd` make, in UTF-16 units: V8's `String::kMaxLength`.
+const PAD_LIMIT: usize = (1 << 29) - 24;
+
 /// `padStart`/`padEnd`.
 fn pad(rt: &mut Rt, args: &[Value], at_start: bool) -> PyResult<Value> {
+    if args[0].is_none() || args[0].is_undefined() {
+        let method = if at_start { "padStart" } else { "padEnd" };
+        return Err(type_error(rt, format_args!("String.prototype.{method} called on null or undefined")));
+    }
     let text = this_str(rt, args)?;
     let current = string::utf16_len(text);
     let target = match arg(args, 1) {
@@ -2032,18 +2039,20 @@ fn pad(rt: &mut Rt, args: &[Value], at_start: bool) -> PyResult<Value> {
     let filler = arg(args, 2);
     if filler.is_undefined() {
         // The default filler is one space: no string to make or look up for Latin-1 text.
-        if target > 1 << 29 { return Err(range_error(rt, "Invalid string length")); }
-        if let Some(bytes) = string::narrow_units(&text) {
-            return string::padded_latin1(rt, bytes, b" ", target - current, at_start);
+        if target > PAD_LIMIT { return Err(range_error(rt, "Invalid string length")); }
+        if let Some(padded) = string::padded_latin1(rt, text, b" ", target - current, at_start) {
+            return padded;
         }
     }
     let fill = if filler.is_undefined() { super::name(rt, " ")? } else { js_to_string(rt, filler)? };
     let fill = Gc::<Str>::exact(fill).expect("ToString returns a string");
     if string::len(fill) == 0 { return Ok(text.value(rt)); }
-    if target > 1 << 29 { return Err(range_error(rt, "Invalid string length")); }
+    if target > PAD_LIMIT { return Err(range_error(rt, "Invalid string length")); }
     let missing = target - current;
-    if let (Some(bytes), Some(pattern)) = (string::narrow_units(&text), string::narrow_units(&fill)) {
-        return string::padded_latin1(rt, bytes, pattern, missing, at_start);
+    if let Some(pattern) = string::narrow_units(&fill)
+        && let Some(padded) = string::padded_latin1(rt, text, pattern, missing, at_start)
+    {
+        return padded;
     }
     let units = utf16_units(text);
     let filler = utf16_units(fill);

@@ -518,6 +518,11 @@ struct JsPiece {
     fill: u32,
 }
 
+/// The length of an immediate int's decimal text, its sign included.
+fn int_units(number: i64) -> usize {
+    number.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1 + usize::from(number < 0)
+}
+
 struct JsPieces<'a> {
     items: slice::Iter<'a, Value>,
     values: slice::Iter<'a, Value>,
@@ -528,8 +533,10 @@ impl<'a> JsPieces<'a> {
         Self { items: items.iter(), values: values.iter() }
     }
 
-    fn piece(&mut self, item: Value) -> Option<JsPiece> {
-        let (value, width, fill, at_start) = if item.is_none() {
+    /// The operand of `item` with its field width, fill and whether the fill comes first.
+    #[inline]
+    fn operand(&mut self, item: Value) -> Option<(Value, usize, u32, bool)> {
+        Some(if item.is_none() {
             (*self.values.next()?, 0, 0, false)
         } else if item.is_int() {
             let low = *self.items.next()?;
@@ -547,11 +554,27 @@ impl<'a> JsPieces<'a> {
             (value, width, fill, at_start)
         } else {
             (item, 0, 0, false)
+        })
+    }
+
+    /// The UTF-16 length of `item`'s piece, the `units` of [`Self::piece`], without laying
+    /// the piece out.
+    #[inline]
+    fn units(&mut self, item: Value) -> Option<usize> {
+        let (value, width, ..) = self.operand(item)?;
+        let units = if item.is_int() && value.is_int() {
+            int_units(value.as_int())
+        } else {
+            string::utf16_len(Gc::<Str>::exact(value)?)
         };
+        Some(units.max(width))
+    }
+
+    fn piece(&mut self, item: Value) -> Option<JsPiece> {
+        let (value, width, fill, at_start) = self.operand(item)?;
         let (field, count, units) = if item.is_int() && value.is_int() {
             let number = value.as_int();
-            let count = number.unsigned_abs().checked_ilog10().unwrap_or(0) as usize
-                + 1 + usize::from(number < 0);
+            let count = int_units(number);
             (JsField::Int(number), count, count)
         } else {
             let text = Gc::<Str>::exact(value)?;
@@ -848,8 +871,9 @@ pub const fn length_kind(word: u64) -> Option<Kind> {
 pub fn plan_length(rt: &Rt, items: &[Value], values: &[Value]) -> Option<usize> {
     if let Some((&Value::UNDEFINED, items)) = items.split_first() {
         let mut length = 0_usize;
-        for piece in JsPieces::new(items, values) {
-            length = length.checked_add(piece?.units)?;
+        let mut pieces = JsPieces::new(items, values);
+        while let Some(&item) = pieces.items.next() {
+            length = length.checked_add(pieces.units(item)?)?;
         }
         return (length <= Value::INT_MAX as usize).then_some(length);
     }

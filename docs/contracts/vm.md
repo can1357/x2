@@ -746,6 +746,25 @@ class`, for an object that keeps no prototype of its own, is remembered by the t
 `Symbol.hasInstance` method applies. Errors captured from the same frames share one frames
 tuple (state key `js.Error.lastStack`): it is immutable and no JS property names it.
 
+**JavaScript string conversion and padding in the interpreter.** A template literal converts
+each part that is not statically a string with `JS_UNARY` `TOSTRING` (an immediate int through
+`string::from_i64`, which writes the digits into the one allocation) and joins two or more
+parts with `BUILD_STR`, whose JS body is `format::build_js_str` (objects-api.md): two to
+eight nonempty Latin-1 parts are copied in one pass, any other shape takes the general join
+with its surrogate pairing. `String(x)` at a `CALL_BUILTIN_TYPE` site calls
+`js_runtime::string_conversion` (caches.md "Call forms"): the conversion alone, a symbol's
+description included, under the site's callee and version guards; `new String(x)`,
+`super(…)` of a subclass and every other way to reach the constructor keep the class call.
+`padStart`/`padEnd` (`js_runtime::protos::pad`) return the receiver's string when the target length
+does not exceed its UTF-16 length or the filler is empty, in that order, and otherwise raise
+`RangeError: Invalid string length` above V8's `String::kMaxLength` (2^29 − 24 units)
+before anything is built; a `null` or `undefined` receiver raises `TypeError` naming the
+method. A Latin-1 receiver and filler are padded by `string::padded_latin1`, which reads the
+receiver's ASCII flag instead of scanning its text. The length of a trace's JS template plan
+(`format::plan_length`, jit-ir.md `STR_PLAN`) is the UTF-16 length of the string
+`format::build_plan` makes from the same plan and operands, measured without laying the
+pieces out.
+
 ## 9. The unwinder (`unwind`)
 
 `unsafe fn unwind(st: &mut St) -> Ctl` (drivers call it) and `unsafe fn reraise(st: &mut St, o:

@@ -38,7 +38,7 @@ pub(crate) mod function_base;
 mod fs_native;
 mod function_props;
 mod globals;
-pub(crate) use globals::new_plain_error;
+pub(crate) use globals::{new_plain_error, string_conversion};
 pub use globals::{
     builtin_string_conversion, exact_error_constructor, trace_error_constructor, trace_error_droppable,
     trace_error_message, trace_new_error,

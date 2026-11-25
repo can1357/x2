@@ -171,6 +171,11 @@ pub fn build_js_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
     let small = match values {
         [_, _] => narrow_template(rt, values.first_chunk::<2>().expect("matched two parts")),
         [_, _, _] => narrow_template(rt, values.first_chunk::<3>().expect("matched three parts")),
+        [_, _, _, _] => narrow_template(rt, values.first_chunk::<4>().expect("matched four parts")),
+        [_, _, _, _, _] => narrow_template(rt, values.first_chunk::<5>().expect("matched five parts")),
+        [_, _, _, _, _, _] => narrow_template(rt, values.first_chunk::<6>().expect("matched six parts")),
+        [_, _, _, _, _, _, _] => narrow_template(rt, values.first_chunk::<7>().expect("matched seven parts")),
+        [_, _, _, _, _, _, _, _] => narrow_template(rt, values.first_chunk::<8>().expect("matched eight parts")),
         _ => None,
     };
     small.unwrap_or_else(|| build_parts::<true>(rt, values))

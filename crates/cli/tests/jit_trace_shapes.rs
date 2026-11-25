@@ -22,6 +22,8 @@
 //! with their dead zone otherwise. `jit_shape_js_fused_compare.js` (output from node) drives
 //! the compare-and-branch the interpreter runs inside the preceding instruction across the
 //! immediate-int range, NaN, a dead zone, polled back edges and compiled loop headers.
+//! `jit_shape_js_template_parts.js` (output from node) converts and pads every kind of
+//! template part, `String(x)` argument and `padStart`/`padEnd` operand, cold and compiled.
 
 use std::process::Command;
 
@@ -784,4 +786,24 @@ fn a_compare_run_inside_the_instruction_before_it_keeps_every_edge() {
     let (_, log) = run(&["--jit=on", "--baseline=off", "--jit-hotloop=3", "--jit-dump=trace"], program);
     let headers = log.lines().filter(|line| line.contains(" Loop at header pc ")).count();
     assert!(headers >= 3, "the compares at loop headers were not compiled:\n{log}");
+}
+
+/// Template literals of one to twenty parts, `String(x)` and `padStart`/`padEnd` over ints of
+/// every digit count and both ends of the immediate range, floats, BigInts, symbols, objects
+/// with conversion methods (the order and count of their calls, what they throw), Latin-1,
+/// two-byte, astral and lone-surrogate text, a shadowed, reassigned and subclassed `String`,
+/// a replaced `padStart` and pad lengths past the longest string: cold, and in loops whose
+/// part kinds change under the compiled code. The traces still join hot templates by a plan
+/// and measure the ones only their length is taken of, so the loops reach those helpers.
+#[test]
+fn javascript_template_parts_convert_and_pad_as_node_does() {
+    let program = data!("jit_shape_js_template_parts.js");
+    let expected = include_str!("data/jit_shape_js_template_parts.js.out");
+    same_everywhere(program, expected);
+    let (stdout, _) = run(&["--jit=off", "--baseline=always"], program);
+    assert_eq!(stdout, expected, "under the baseline tier alone");
+    let listing = ir_listing(program);
+    for helper in ["call:js_plan_length", "call:str_plan", "call:str_build"] {
+        assert!(listing.contains(helper), "no {helper} in the traces");
+    }
 }

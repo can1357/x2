@@ -1020,7 +1020,13 @@ fn plan_plain(rt: &Rt, callee: Value, nargs: usize) -> Option<Plan> {
             {
                 return None;
             }
-            let construct = typeops::direct_construct(rt, class);
+            let construct = typeops::direct_construct(rt, class).map(|construct| {
+                if js_runtime::builtin_string_conversion(rt, class) {
+                    js_runtime::string_conversion as DirectConstruct
+                } else {
+                    construct
+                }
+            });
             // `type(x)` is answered inline (`construct` stays `None`); `type(name, bases,
             // ns)` and every other shape of `type` keep the generic class call.
             let type_of = class == rt.ty(BuiltinType::Type) && nargs == 1;

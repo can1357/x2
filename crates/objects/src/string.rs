@@ -1054,11 +1054,13 @@ pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
         let pair = (rest % 100) as usize * 2;
         rest /= 100;
         at -= 2;
-        units[at..at + 2].copy_from_slice(&pairs[pair..pair + 2]);
+        units[at] = pairs[pair];
+        units[at + 1] = pairs[pair + 1];
     }
     if rest >= 10 {
         let pair = rest as usize * 2;
-        units[at - 2..at].copy_from_slice(&pairs[pair..pair + 2]);
+        units[at - 2] = pairs[pair];
+        units[at - 1] = pairs[pair + 1];
     } else {
         units[at - 1] = b'0' + rest as u8;
     }
@@ -1072,12 +1074,25 @@ pub fn from_i64(rt: &mut Rt, value: i64) -> PyResult<Value> {
     Ok(result)
 }
 
-/// Pad Latin-1 text with a possibly truncated repetition of a nonempty pattern.
-pub fn padded_latin1(rt: &mut Rt, bytes: &[u8], pattern: &[u8], missing: usize, at_start: bool) -> PyResult<Value> {
+/// Pad Latin-1 `text` with a possibly truncated repetition of a nonempty Latin-1 pattern;
+/// `None` when `text` is wider. The caller keeps `text` rooted.
+pub fn padded_latin1(
+    rt: &mut Rt,
+    text: Gc<Str>,
+    pattern: &[u8],
+    missing: usize,
+    at_start: bool,
+) -> Option<PyResult<Value>> {
     assert!(!pattern.is_empty());
-    let length = bytes.len().checked_add(missing).ok_or_else(|| rt.raise(Exc::MemoryError, "string too long"))?;
-    let maximum = if bytes.is_ascii() && pattern[..pattern.len().min(missing)].is_ascii() { 127 } else { 255 };
-    let result = unfilled_allocation(rt, length, maximum)?;
+    let bytes = text.narrow()?;
+    let Some(length) = bytes.len().checked_add(missing) else {
+        return Some(Err(rt.raise(Exc::MemoryError, "string too long")));
+    };
+    let maximum = if is_ascii(text) && pattern[..pattern.len().min(missing)].is_ascii() { 127 } else { 255 };
+    let result = match unfilled_allocation(rt, length, maximum) {
+        Ok(result) => result,
+        Err(raised) => return Some(Err(raised)),
+    };
     write_latin1(result, if at_start { missing } else { 0 }, bytes);
     let start = if at_start { 0 } else { bytes.len() };
     if pattern.len() == 1 {
@@ -1087,7 +1102,7 @@ pub fn padded_latin1(rt: &mut Rt, bytes: &[u8], pattern: &[u8], missing: usize, 
             write_latin1(result, start + offset, &pattern[..pattern.len().min(missing - offset)]);
         }
     }
-    Ok(result.value(rt))
+    Some(Ok(result.value(rt)))
 }
 
 fn receiver(value: Value) -> Gc<Str> {

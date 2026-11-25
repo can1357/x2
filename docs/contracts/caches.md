@@ -354,7 +354,10 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
 - *`CALL_BUILTIN_TYPE`*: `cached` = the class, `version` = its metatype's version,
   `class_version` = its version, `construct` = `typeops::direct_construct(rt, class)` (the
   whole positional `type.__call__` of a class whose `__new__`/`__init__` are native defs;
-  objects-api.md), or `None` for `type(x)` with one argument, answered inline. The hit calls
+  objects-api.md), or `None` for `type(x)` with one argument, answered inline. The intrinsic
+  JS `String` class (`js_runtime::builtin_string_conversion`) takes
+  `js_runtime::string_conversion` instead: `String(x)` gives a primitive string, never an
+  instance, so the conversion is the whole call. The hit calls
   `construct(rt, class, window)` through `slow!`; any class or metaclass change (an
   `__init__` assigned later) changes a version and misses.
 - `CALL_NATIVE` keeps builtin functions (identity; `descr::call_def` with one arity check,

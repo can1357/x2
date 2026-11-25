@@ -76,6 +76,13 @@ pub fn builtin_string_conversion(rt: &Rt, class: Gc<Type>) -> bool {
             .is_some_and(|def| core::ptr::eq(def, &STRING_STATICS[0]))
 }
 
+/// `String(...)` on the intrinsic class as a [`typeops::DirectConstruct`], for a call site
+/// that guards what [`builtin_string_conversion`] tested. The result is a primitive string,
+/// never an instance of the class, so no `__init__` step follows the conversion.
+pub fn string_conversion(rt: &mut Rt, _: Gc<Type>, args: &[Value]) -> PyResult<Value> {
+    string_of(rt, args, false)
+}
+
 /// Whether `ctor` is the JS `Object` class.
 pub fn is_object_ctor(rt: &Rt, ctor: Value) -> bool {
     type_rt(rt, &JS_OBJECT_CTOR).is_some_and(|ty| ty.value(rt) == ctor)
