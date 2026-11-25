@@ -589,6 +589,9 @@ pub(super) fn init_bun(vm: &mut VmThread) -> PyResult<Value> {
     static METHODS: &[MethodDef] = &[
         MethodDef::method("prepare", NativeFn::Positional { min: 2, max: 2, f: statement::bun_prepare }),
         MethodDef::method("execute", NativeFn::Positional { min: 3, max: 3, f: cursor::bun_execute }),
+        MethodDef::method("columns", NativeFn::OneArg(statement::bun_columns)),
+        MethodDef::method("query", NativeFn::Positional { min: 5, max: 5, f: cursor::bun_query }),
+        MethodDef::method("next_row", NativeFn::Positional { min: 2, max: 2, f: cursor::bun_next }),
         MethodDef::method("finalize", NativeFn::OneArg(statement::bun_finalize)),
     ];
     for method in METHODS {

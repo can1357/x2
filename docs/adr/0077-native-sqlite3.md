@@ -33,7 +33,12 @@ API. The options were:
   (`sqlite_errorcode`/`sqlite_errorname`), messages, docstrings (copied from the clinic
   headers) and constant tables.
   The extra prepared-statement operations for `bun:sqlite` live in `_x2_sqlite3`,
-  not in the CPython-compatible `_sqlite3` namespace.
+  not in the CPython-compatible `_sqlite3` namespace. Eager Bun calls reuse a cursor,
+  releasing its statement even after a partial read or error; a streaming iterator owns
+  its cursor across yields. SQLite's reprepare counter invalidates cached column names
+  and the row-object template after automatic schema changes. The bridge reads SQLite
+  storage classes into JS values directly (including safe integers and owned blob views),
+  without changing DB-API row factories or conversions.
 - Callbacks into Python: user functions, aggregates, window functions, collations, and the
   authorizer, progress and trace callbacks.
   - **Finding the runtime.** SQLite runs them from inside `sqlite3_prepare_v2`, `sqlite3_step`,

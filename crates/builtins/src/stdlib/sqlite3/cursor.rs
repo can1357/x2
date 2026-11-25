@@ -879,7 +879,9 @@ fn execute_locked(
             // A collation callback failed during the step.
             return Err(Failure::Raised);
         }
-        if build_row_cast_map(rt, this, conn, st).is_err() {
+        if indexed {
+            statement::refresh_columns(rt, stmt)?;
+        } else if build_row_cast_map(rt, this, conn, st).is_err() {
             format_from_cause(
                 rt,
                 DbError::OperationalError,
@@ -889,7 +891,7 @@ fn execute_locked(
         }
         // SAFETY: a prepared statement.
         let columns = unsafe { ffi::sqlite3_column_count(st) };
-        if cur.description.get().is_none() && columns > 0 {
+        if !indexed && cur.description.get().is_none() && columns > 0 {
             let description = rooted(rt, columns as usize, |rt, slots| {
                 for (index, slot) in slots.cells().iter().enumerate() {
                     // SAFETY: a valid column; the name stays valid until the statement changes.
@@ -1082,6 +1084,104 @@ pub(super) fn bun_execute(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
     query_execute(rt, args[0], false, args[1], Some(args[2]))
 }
 
+/// The JS result representation depends on the SQLite storage class, not on whether
+/// a Python number happens to fit in the VM's immediate int range.
+fn bun_int(rt: &mut Rt, n: i64, safe: bool) -> PyResult<Value> {
+    if safe {
+        let int = int::from_i64(rt, n)?;
+        vm::js_runtime::napi_api::bigint(rt, int)
+    } else {
+        Ok(vm::js_runtime::napi_api::integer(n))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BunRow { safe: bool, values: bool }
+
+impl BunRow {
+    fn read(self, rt: &mut Rt, this: Value, columns: &Columns<'_>) -> PyResult<Value> {
+        let stmt = cursor(&this).statement.get();
+        let st = handle_of(&stmt);
+        let owner = owner_of(this);
+        let db = connection::connection(&owner).db();
+        rooted(rt, columns.count() as usize, |rt, values| {
+            for (i, slot) in values.cells().iter().enumerate() {
+                let i = i as c_int;
+                slot.set(match columns.kind(i) {
+                    ffi::SQLITE_NULL => Value::NONE,
+                    ffi::SQLITE_INTEGER => bun_int(rt, columns.int64(i), self.safe)?,
+                    ffi::SQLITE_FLOAT => Value::from_f64(columns.double(i)),
+                    kind => {
+                        let text = kind == ffi::SQLITE_TEXT;
+                        let ptr = if text { columns.text(i) } else { columns.blob(i).cast() };
+                        // SAFETY: the cursor owns the live row or a sqlite3_value_dup copy.
+                        if ptr.is_null() && unsafe { ffi::sqlite3_errcode(db) } == ffi::SQLITE_NOMEM {
+                            return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
+                        }
+                        let data = unsafe { raw_bytes(ptr, columns.bytes(i)) };
+                        if text {
+                            match str_from_utf8(rt, data) {
+                                Err(_) if rt.pending_matches(Exc::UnicodeDecodeError) => {
+                                    rt.clear_exception();
+                                    return Err(undecodable_text(rt, st, i, ptr));
+                                }
+                                result => result?,
+                            }
+                        } else {
+                            vm::js_runtime::buffers::uint8_from_vec(rt, data.to_vec())?
+                        }
+                    }
+                });
+            }
+            if self.values { list::from_slice(rt, values) }
+            else { statement::row_object(rt, stmt, values) }
+        })
+    }
+}
+
+/// Eager executions borrow a reusable cursor. Release its statement and locks before
+/// returning (including on conversion errors or after reading only the first row).
+pub(super) fn bun_query(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    if !args[3].is_int() || !(0..=3).contains(&args[3].as_int()) {
+        return Err(rt.raise(Exc::ValueError, "invalid SQLite result mode"));
+    }
+    let mode = args[3].as_int();
+    let cursor_value = bun_execute(rt, this, &args[..3])?;
+    let cur = cursor(&cursor_value);
+    let safe = args[4] == Value::TRUE;
+    let projection = Some(BunRow { safe, values: mode == 2 });
+    let result = (|| match mode {
+        0 => Ok(iternext_as(rt, cursor_value, projection)?.unwrap_or(Value::NONE)),
+        1 | 2 => rooted(rt, 1, |rt, root| {
+            let rows = list::with_capacity(rt, 0)?;
+            root.set(0, rows.value(rt));
+            while let Some(row) = iternext_as(rt, cursor_value, projection)? {
+                list::append(rt, rows, row)?;
+            }
+            Ok(root[0])
+        }),
+        _ => {
+            let n = int::to_i64(cur.lastrowid.get()).expect("SQLite rowid is an i64");
+            bun_int(rt, n, safe)
+        }
+    })();
+    let stmt = cur.statement.get();
+    if !stmt.is_none() {
+        let code = statement::reset(stmt);
+        set_statement(rt, cursor_value, Value::NONE);
+        if code != ffi::SQLITE_OK && result.is_ok() { return Err(cannot_reset(rt, false)); }
+    }
+    result
+}
+
+pub(super) fn bun_next(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    if !instance_of(rt, args[0], &super::CURSOR_TYPE) {
+        return Err(rt.raise(Exc::TypeError, "expected a SQLite cursor"));
+    }
+    let projection = Some(BunRow { safe: args[1] == Value::TRUE, values: false });
+    Ok(iternext_as(rt, args[0], projection)?.unwrap_or(Value::NONE))
+}
+
 /// Checks the `sql: unicode` argument of `execute`/`executemany`.
 fn sql_argument(rt: &mut Rt, function: &str, sql: Value) -> PyResult<()> {
     if rt.has_type_flags(sql, TypeFlags::STR_SUBCLASS) {
@@ -1180,6 +1280,10 @@ fn executescript(rt: &mut Rt, this: Value, script: Value) -> PyResult<Value> {
 
 /// `pysqlite_cursor_iternext`: the next row, or `None` when exhausted.
 fn iternext(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
+    iternext_as(rt, this, None)
+}
+
+fn iternext_as(rt: &mut Rt, this: Value, projection: Option<BunRow>) -> PyResult<Option<Value>> {
     check_cursor(rt, this)?;
     let cur = cursor(&this);
     let stmt = cur.statement.get();
@@ -1193,18 +1297,26 @@ fn iternext(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     });
     // GH-80254: prevent recursive use of cursors.
     cur.locked.set(true);
-    let row = match &saved {
-        Some((row, ..)) => fetch_one_row(rt, this, &Columns::Saved(row)),
-        None => fetch_one_row(rt, this, &Columns::Live(st)),
+    let columns = match &saved {
+        Some((row, ..)) => Columns::Saved(row),
+        None => Columns::Live(st),
     };
-    cur.locked.set(false);
-    let row = row?;
-    // The result has not yet been published in the bytecode call's destination. Stepping
-    // the next row releases the GIL; callbacks or another thread may collect meanwhile.
-    rooted(rt, 1, |rt, roots| {
+    let row = match projection {
+        Some(projection) => projection.read(rt, this, &columns),
+        None => fetch_one_row(rt, this, &columns),
+    };
+    // Preserve DB-API's callback behavior. Bun reuses this cursor, so also keep it
+    // locked while stepping: a callback must not restart the suspended execution.
+    if projection.is_none() {
+        cur.locked.set(false);
+    }
+    let result = row.and_then(|row| rooted(rt, 1, |rt, roots| {
+        // The step can release the GIL and collect before the caller sees this row.
         roots.set(0, row);
         finish_row(rt, this, stmt, st, saved, row)
-    })
+    }));
+    cur.locked.set(false);
+    result
 }
 
 fn finish_row(

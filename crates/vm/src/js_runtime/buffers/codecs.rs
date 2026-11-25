@@ -141,7 +141,7 @@ pub(crate) fn with_target<R>(rt: &mut Rt, value: Value, body: impl FnOnce(&mut [
 }
 
 /// A `Uint8Array` that takes over `bytes`' allocation.
-pub(crate) fn uint8_from_vec(rt: &mut Rt, bytes: Vec<u8>) -> PyResult<Value> {
+pub fn uint8_from_vec(rt: &mut Rt, bytes: Vec<u8>) -> PyResult<Value> {
     let class = kind_class(rt, ElemKind::U8)?;
     uint8_of_class(rt, class, bytes)
 }

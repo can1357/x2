@@ -6,7 +6,7 @@ use core::ptr;
 use std::rc::Rc;
 
 use abi::Value;
-use objects::{MethodDef, PyResult, Rt, native};
+use objects::{Exc, Gc, MethodDef, PyResult, Rt, dict, native, tuple};
 
 use super::connection;
 use super::ffi::{self, Stmt};
@@ -66,6 +66,9 @@ impl Drop for Prepared {
 pub(super) struct Statement {
     /// The prepared statement.
     prepared: Rc<Prepared>,
+    // Only bun:sqlite sets these. Column names are immutable even to Python callers.
+    columns: Cell<Value>,
+    template: Cell<Value>,
     /// Whether the statement is `INSERT`, `UPDATE`, `DELETE` or `REPLACE`.
     pub(super) is_dml: bool,
 }
@@ -82,8 +85,13 @@ impl Statement {
     }
 }
 
-// SAFETY: no GC references; destruction finalizes only the owned statement.
-unsafe impl native::NativeObject for Statement {}
+// SAFETY: both managed edges are traced; destruction only finalizes the owned statement.
+unsafe impl native::NativeObject for Statement {
+    fn trace(&self, tracer: &mut gc::Tracer) {
+        tracer.value(self.columns.get());
+        tracer.value(self.template.get());
+    }
+}
 
 /// The `Statement` payload of `value`.
 pub(super) fn statement(value: &Value) -> Option<&Statement> {
@@ -201,6 +209,8 @@ fn allocate(rt: &mut Rt, owner: Value, st: *mut Stmt, text: &[u8]) -> PyResult<V
     let payload = Statement {
         prepared,
         is_dml: is_dml(text),
+        columns: Cell::new(Value::NONE),
+        template: Cell::new(Value::UNBOUND),
     };
     let ty = registered(rt, &STATEMENT_TYPE);
     native::alloc(rt, ty, payload)
@@ -233,7 +243,7 @@ pub(super) fn bun_prepare(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
     if st.is_null() {
         return Ok(Value::NONE);
     }
-    abi::rooted(rt, 5, |rt, fields| {
+    abi::rooted(rt, 4, |rt, fields| {
         fields.set(0, allocate(rt, owner, st, &text[..consumed])?);
         fields.set(1, super::str_from_utf8(rt, &text[consumed..text.len() - 1])?);
         // SAFETY: the rooted statement owns `st`; names live until it changes.
@@ -245,17 +255,77 @@ pub(super) fn bun_prepare(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Val
                 }
                 objects::list::from_slice(rt, names)
             })?);
-            let count = ffi::sqlite3_column_count(st);
-            fields.set(3, abi::rooted(rt, count as usize, |rt, names| {
-                for i in 0..count {
-                    names.set(i as usize, super::str_or_none(rt, ffi::sqlite3_column_name(st, i))?);
-                }
-                objects::list::from_slice(rt, names)
-            })?);
-            fields.set(4, Value::from_bool(ffi::sqlite3_stmt_readonly(st) != 0));
+            refresh_columns(rt, fields[0])?;
+            fields.set(3, Value::from_bool(ffi::sqlite3_stmt_readonly(st) != 0));
         }
         objects::list::from_slice(rt, fields)
     })
+}
+
+/// Prepare-v2 may replace the SQLite bytecode (and column names, including on an
+/// empty SELECT) on the first step. Leave the cached layout alone on ordinary resets.
+pub(super) fn refresh_columns(rt: &mut Rt, owner: Value) -> PyResult<()> {
+    let stmt = statement(&owner).expect("prepared statement");
+    let st = stmt.handle();
+    const REPREPARE: i32 = 5; // SQLITE_STMTSTATUS_REPREPARE
+    // SAFETY: called at prepare or after a successful step, with a live statement.
+    if !stmt.columns.get().is_none() && unsafe { ffi::sqlite3_stmt_status(st, REPREPARE, 0) } == 0 {
+        return Ok(());
+    }
+    let count = unsafe { ffi::sqlite3_column_count(st) } as usize;
+    if let Some(names) = Gc::<tuple::Tuple>::exact(stmt.columns.get())
+        && tuple::len(names) == count
+        && tuple::as_slice(&names).iter().enumerate().all(|(i, &key)| {
+            // A parameter-sensitive query plan may be recompiled on every execution
+            // without changing any column. Compare spellings, not SQLite's pointers.
+            let ptr = unsafe { ffi::sqlite3_column_name(st, i as i32) };
+            !ptr.is_null() && unsafe { core::ffi::CStr::from_ptr(ptr) }.to_str().is_ok_and(|name| {
+                objects::string::code_points(Gc::exact(key).expect("column name"))
+                    .eq(name.chars().map(u32::from))
+            })
+        })
+    {
+        unsafe { ffi::sqlite3_stmt_status(st, REPREPARE, 1) };
+        return Ok(());
+    }
+    let names = abi::rooted(rt, count, |rt, names| {
+        for i in 0..count {
+            let ptr = unsafe { ffi::sqlite3_column_name(st, i as i32) };
+            if ptr.is_null() { return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty)); }
+            names.set(i, unsafe { super::str_or_none(rt, ptr) }?);
+        }
+        tuple::from_slice(rt, names)
+    })?;
+    super::store(rt, owner, &stmt.columns, names);
+    stmt.template.set(Value::UNBOUND);
+    unsafe { ffi::sqlite3_stmt_status(st, REPREPARE, 1) };
+    Ok(())
+}
+
+pub(super) fn bun_columns(rt: &mut Rt, _: Value, owner: Value) -> PyResult<Value> {
+    statement(&owner).map(|stmt| stmt.columns.get())
+        .filter(|names| !names.is_none())
+        .ok_or_else(|| rt.raise(Exc::TypeError, "expected a Bun SQLite statement"))
+}
+
+/// No per-row property definitions. A duplicate alias cannot use a dense template:
+/// insert in column order so its final occurrence wins without changing key order.
+pub(super) fn row_object(rt: &mut Rt, owner: Value, values: &[Value]) -> PyResult<Value> {
+    let stmt = statement(&owner).expect("prepared statement");
+    let names = Gc::<tuple::Tuple>::exact(stmt.columns.get())
+        .ok_or_else(|| rt.raise(Exc::TypeError, "expected Bun column metadata"))?;
+    let keys = tuple::as_slice(&names);
+    if keys.len() != values.len() { return Err(rt.raise(Exc::ValueError, "SQLite row layout changed")); }
+    if stmt.template.get().is_unbound() {
+        let template = dict::try_literal_template(rt, keys.iter().copied())?.unwrap_or(Value::NONE);
+        super::store(rt, owner, &stmt.template, template);
+    }
+    if let Some(template) = Gc::downcast(stmt.template.get()) {
+        return dict::from_literal_template(rt, template, values);
+    }
+    let row = dict::with_capacity(rt, keys.len())?;
+    for (&key, &value) in keys.iter().zip(values) { dict::setitem(rt, row, key, value)?; }
+    Ok(row.value(rt))
 }
 
 /// Finalize a statement not currently owned by a cursor.

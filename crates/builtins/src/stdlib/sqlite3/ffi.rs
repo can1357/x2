@@ -267,6 +267,7 @@ crate::stdlib::system_library::system_functions! {
     pub(super) fn sqlite3_finalize(statement: *mut Stmt) -> c_int;
     pub(super) fn sqlite3_db_handle(statement: *mut Stmt) -> *mut Db;
     pub(super) fn sqlite3_stmt_readonly(statement: *mut Stmt) -> c_int;
+    pub(super) fn sqlite3_stmt_status(statement: *mut Stmt, op: c_int, reset: c_int) -> c_int;
     pub(super) fn sqlite3_stmt_busy(statement: *mut Stmt) -> c_int;
     pub(super) fn sqlite3_expanded_sql(statement: *mut Stmt) -> *mut c_char;
     pub(super) fn sqlite3_bind_parameter_count(statement: *mut Stmt) -> c_int;

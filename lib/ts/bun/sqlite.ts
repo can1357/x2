@@ -10,7 +10,7 @@ import { Buffer } from "node:buffer";
 // The Python connection, statement and cursor have interpreter-owned lifetimes.
 type Native = any;
 type OpenOptions = { readonly?: boolean; readwrite?: boolean; create?: boolean; strict?: boolean; safeIntegers?: boolean };
-type Prepared = [Native, string, (string | null)[], string[], boolean];
+type Prepared = [Native, string, (string | null)[], boolean];
 
 export const constants = {
     SQLITE_OPEN_READONLY: 1, SQLITE_OPEN_READWRITE: 2, SQLITE_OPEN_CREATE: 4,
@@ -69,12 +69,6 @@ function parameter(value: Native): Native {
     throw new TypeError("Binding expected string, TypedArray, boolean, number, bigint or null");
 }
 
-function readValue(v: Native, safe: boolean): Native {
-    if (py.isinstance(v, py.bytes)) return new Uint8Array(Buffer.from(v));
-    if (py.isinstance(v, py.int)) return safe ? BigInt(py.str(v)) : Number(v);
-    return v;
-}
-
 function bind(names: (string | null)[], args: Native[], strict: boolean): Native[] {
     const first = args[0];
     if (first !== null && typeof first === "object" && !Array.isArray(first) && !blob(first)) {
@@ -91,7 +85,9 @@ function bind(names: (string | null)[], args: Native[], strict: boolean): Native
     }
     const values = Array.isArray(first) ? first : args;
     if (values.length !== names.length) throw new Error(`SQLite query expected ${names.length} values, received ${values.length}`);
-    return values.map(parameter);
+    if (values !== args) return values.map(parameter); // Do not retain or modify the caller's array.
+    for (let i = 0; i < args.length; i++) args[i] = parameter(args[i]);
+    return args;
 }
 
 type Connection = { db: Native; strict: boolean; safe: boolean };
@@ -101,7 +97,8 @@ export class Statement<Row = Record<string, unknown>, Params extends Native[] = 
     #stmt: Native;
     #names: (string | null)[];
     #bound: Native[];
-    #columns: string[];
+    #cursor: Native = null;
+    #finalized = false;
     #readonly: boolean;
     #safe: boolean;
 
@@ -109,79 +106,60 @@ export class Statement<Row = Record<string, unknown>, Params extends Native[] = 
         this.#connection = connection;
         this.#stmt = compiled[0];
         this.#names = compiled[2];
-        this.#columns = compiled[3];
-        this.#readonly = compiled[4];
+        this.#readonly = compiled[3];
         this.#safe = connection.safe;
         this.#bound = args.length ? bind(this.#names, args, connection.strict) : Array(this.#names.length).fill(null);
     }
 
-    get isFinalized(): boolean { return this.#stmt === null; }
+    get isFinalized(): boolean { return this.#finalized; }
     get paramsCount(): number { return this.#names.length; }
-    get columnNames(): string[] { return this.#columns.slice(); }
+    get columnNames(): string[] { return py.list(statements.columns(this.#stmt)); }
     get readonly(): boolean { return this.#readonly; }
-    get reader(): boolean { return this.#columns.length !== 0; }
+    get reader(): boolean { return py.len(statements.columns(this.#stmt)) !== 0; }
     safeIntegers(value?: boolean): this | boolean {
         if (value === undefined) return this.#safe;
         this.#safe = value;
         return this;
     }
 
-    #start(args: Native[]): Native {
-        if (this.#stmt === null) throw new Error("Statement has finalized");
+    #bind(args: Native[]): void {
+        if (this.#finalized) throw new Error("Statement has finalized");
         if (!this.#connection.db) throw new RangeError("Cannot use a closed database");
         if (args.length && this.#names.length) this.#bound = bind(this.#names, args, this.#connection.strict);
+    }
+
+    #query(args: Native[], mode: number): Native {
+        this.#bind(args);
+        try {
+            this.#cursor ??= this.#connection.db.cursor();
+            return statements.query(this.#cursor, this.#stmt, this.#bound, mode, this.#safe);
+        } catch (e) { failed(e); }
+    }
+    get(...args: Params): Row | null { return this.#query(args, 0); }
+    all(...args: Params): Row[] { return this.#query(args, 1); }
+    values(...args: Params): Native[][] { return this.#query(args, 2); }
+    *iterate(...args: Params): IterableIterator<Row> {
+        this.#bind(args);
+        // An iterator owns its cursor across yields. If abandoned, its cursor can be
+        // collected and release the read lock even while the Statement remains live.
         const cursor = this.#connection.db.cursor();
         try {
             statements.execute(cursor, this.#stmt, this.#bound);
-            if (cursor.description !== null) {
-                // SQLite can recompile SELECT * after an ALTER TABLE.
-                this.#columns = py.list(cursor.description).map((entry: Native) => entry[0]);
-            }
-            return cursor;
-        } catch (e) { cursor.close(); failed(e); }
-    }
-
-    #row(row: Native): Row {
-        const object: Native = {};
-        for (let i = 0; i < this.#columns.length; i++) {
-            Object.defineProperty(object, this.#columns[i], { value: readValue(row[i], this.#safe), enumerable: true, writable: true, configurable: true });
-        }
-        return object;
-    }
-
-    get(...args: Params): Row | null {
-        const cursor = this.#start(args);
-        try { const row = cursor.fetchone(); return row === null ? null : this.#row(row); }
-        catch (e) { failed(e); } finally { cursor.close(); }
-    }
-    all(...args: Params): Row[] {
-        const cursor = this.#start(args);
-        try { return cursor.fetchall().map((row: Native) => this.#row(row)); }
-        catch (e) { failed(e); } finally { cursor.close(); }
-    }
-    values(...args: Params): Native[][] {
-        const cursor = this.#start(args);
-        try { return cursor.fetchall().map((row: Native) => py.list(row).map((v: Native) => readValue(v, this.#safe))); }
-        catch (e) { failed(e); } finally { cursor.close(); }
-    }
-    *iterate(...args: Params): IterableIterator<Row> {
-        const cursor = this.#start(args);
-        try {
-            for (;;) { const row = cursor.fetchone(); if (row === null) return; yield this.#row(row); }
+            for (;;) { const row = statements.next_row(cursor, this.#safe); if (row === null) return; yield row; }
         } catch (e) { failed(e); } finally { cursor.close(); }
     }
     run(...args: Params): { changes: number; lastInsertRowid: bigint | number } {
         const db = this.#connection.db;
         if (!db) throw new RangeError("Cannot use a closed database");
         const before: number = db.total_changes;
-        const cursor = this.#start(args);
-        try { return { changes: db.total_changes - before, lastInsertRowid: readValue(cursor.lastrowid, this.#safe) }; }
-        finally { cursor.close(); }
+        const lastInsertRowid = this.#query(args, 3);
+        return { changes: db.total_changes - before, lastInsertRowid };
     }
     finalize(): void {
-        if (this.#stmt !== null) {
+        if (!this.#finalized) {
             if (this.#connection.db) statements.finalize(this.#stmt);
-            this.#stmt = null;
+            this.#finalized = true;
+            this.#cursor = null;
             this.#bound = [];
         }
     }
