@@ -23,6 +23,7 @@ use core::cell::Cell;
 use std::rc::Rc;
 
 use abi::{FRAME_HEADER_SLOTS, Kind, Value};
+use gc::{CollectionKind, Roots};
 use objects::Gc;
 use vm::code::Code;
 use vm::function::Function;
@@ -511,7 +512,9 @@ pub struct Trace {
     /// Exits taken, by exit number.
     pub exit_counts: Vec<Cell<u32>>,
     /// Heap values the machine code embeds (rooted).
-    pub roots: Box<[Value]>,
+    roots: Box<[Value]>,
+    /// A minor has reported the immutable constants: every heap value in `roots` is old.
+    constants_promoted: Cell<bool>,
     /// The sites its `PROF` instructions sample (`--cpu-prof`); the code holds their addresses.
     pub samples: Box<[SampleSite]>,
     /// The highest slot extent of any snapshot or inlined frame, relative to the loop BASE:
@@ -681,6 +684,7 @@ impl Trace {
             side_aborts: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
             snapshots: placed.snapshots,
             roots: placed.roots.into_boxed_slice(),
+            constants_promoted: Cell::new(false),
             samples: placed.samples,
             max_top: Cell::new(max_top),
             max_frames: Cell::new(max_frames),
@@ -709,6 +713,25 @@ impl Trace {
             work: core::cell::OnceCell::new(),
             generation: Rc::default(),
         }
+    }
+
+    /// Heap constants embedded in the installed machine code.
+    pub fn roots(&self) -> &[Value] {
+        &self.roots
+    }
+
+    /// Reports strongly held constants. A minor promotes all ordinary objects it reaches
+    /// from roots; the constants are immutable language values, never resizable GC buffers.
+    /// Later minors need only the ordinary barriers on writes to those old objects. Majors
+    /// (including their final rescan and verifier reports) always walk the whole slice.
+    pub(crate) fn report_constants(&self, roots: &mut Roots<'_>) {
+        if roots.kind() == CollectionKind::Minor {
+            if self.constants_promoted.get() {
+                return;
+            }
+            self.constants_promoted.set(true);
+        }
+        roots.values(&self.roots);
     }
 
     /// Raises the extent an entry checks to cover `top` slots and `frames` inlined frames

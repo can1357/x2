@@ -1352,13 +1352,13 @@ impl Heap {
     /// objects were marked; true when it is empty. In a minor collection old objects are
     /// skipped. Young objects get `OLD | WATCH` unless first reached by the rescue walk.
     ///
-    /// The age test and mark share one lookup. Consecutive objects of one type (a tree's
-    /// nodes, a list's items) push that type once: the first push is still on the stack or already
-    /// marked, and marks hold for the whole collection, so another push would only be popped
-    /// and found marked (or old) again.
+    /// The age test and mark share one lookup. For each storage family, remember the
+    /// last actual type pushed in this walk. A mixed graph of lists, strings and dicts
+    /// then pushes their builtin types just once each; a subclass has its own pointer.
+    /// The earlier edge is pending or marked until the walk drains.
     fn mark(&mut self, tracer: &mut Tracer, walk: Mark, budget: usize) -> bool {
         let mut marked = 0;
-        let mut last_type = ptr::null_mut();
+        let mut last_types = [ptr::null_mut(); 32];
         tracer.begin_shared_owner_dedup();
         while marked < budget {
             let Some(object) = tracer.pop() else {
@@ -1381,10 +1381,13 @@ impl Heap {
                 }
             }
             // SAFETY: allocated objects start with a header written at allocation.
-            let ty = unsafe { object.as_ref() }.ty();
-            if ty != last_type {
+            let header = unsafe { object.as_ref() };
+            let ty = header.ty();
+            let slot = header.kind() as usize & (last_types.len() - 1);
+            let last = &mut last_types[slot];
+            if ty != *last {
                 tracer.object(ty);
-                last_type = ty;
+                *last = ty;
             }
             self.trace_fields(object, tracer);
         }

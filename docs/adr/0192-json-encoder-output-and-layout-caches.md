@@ -45,6 +45,13 @@ built every object with `dict::with_capacity` and one `setitem` (hash and probe)
   keys the key cache holds from a cached literal template (`dict::from_literal_template`),
   as compiled dict displays are built; repeated keys, wider objects and keys outside the key
   cache keep the `setitem` path with its first-position, last-value rule.
+  A short Latin-1 key missing from the JS scanner's spelling cache reuses a live interned
+  property name when one exists; arbitrary JSON spellings do not enter the intern table.
+- For a large Latin-1 JS input the parser also has a bounded, parse-local cache of short
+  unescaped string values. Moderately wide objects (8–64 fields) use a template after a
+  repeated fingerprint and a complete ordered-key check. A duplicate or oversized object
+  keeps ordinary insertion semantics. New rows have independent value storage, and none
+  of the parse-local strings or layout witnesses are retained by the scanner afterward.
 - md5 stays the in-tree implementation: measured at 845 MB/s against CommonCrypto's 820 and
   node's (OpenSSL) 875, and json-serde's md5 phase takes 3.77 ms in both x2 and node.
 

@@ -1,11 +1,14 @@
 //! `JSON.parse`, `JSON.stringify` and `JSON.rawJSON`/`JSON.isRawJSON`, and the JSON Lines
 //! scanner behind `Bun.JSONL`.
 
+use core::cell::Cell;
+
 use abi::Value;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::string::{self, Str};
 use objects::json::{self, KEY_SLOTS, Text};
+use objects::runtime::try_rooted;
 use objects::tuple::{self, Tuple};
 use objects::{Exc, Gc, MethodDef, NativeFn, PyResult, Rt, mro};
 use xutf::{Utf16, Utf32, transcoded_len, unit_offset};
@@ -402,7 +405,7 @@ fn raw_json(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, source);
         let cache = scanner_cache(rt)?;
-        let mut parser = Parser { text, narrow: string::narrow_units(&text), at: 0, end: len, cache };
+        let mut parser = Parser { text, narrow: string::narrow_units(&text), at: 0, end: len, cache, values: &[] };
         parser.value(rt, 0)?;
         if parser.at != len {
             return Err(parser.error(rt));
@@ -530,6 +533,15 @@ fn stringify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 const FIELDS: usize = 7;
 const SHAPES: usize = 16;
 const CACHE: usize = KEY_SLOTS + SHAPES * (FIELDS + 2);
+// Short enum-like values recur throughout large JSON arrays. Keep two candidates
+// per set, in registered scratch slots owned by this parse, never by the runtime.
+const VALUE_SLOTS: usize = 256;
+const WIDE_FIELDS: usize = 64;
+const WIDE_SETS: usize = 32;
+const _: () = assert!(VALUE_SLOTS.is_power_of_two() && WIDE_SETS.is_power_of_two());
+const fn parse_slots(length: usize) -> usize {
+    if length >= 2048 { VALUE_SLOTS + 2 * WIDE_SETS } else { 0 }
+}
 static PARSE_CACHE: StateKey = StateKey::new("js.JSON scanner cache");
 
 /// The scanner's key and shape cache, created on first use.
@@ -548,6 +560,7 @@ struct Parser<'a> {
     narrow: Option<&'a [u8]>,
     at: usize,
     end: usize,
+    values: &'a [Cell<Value>],
     cache: Gc<List>,
 }
 
@@ -667,8 +680,24 @@ impl Parser<'_> {
                     let value = self.cached(i);
                     if Gc::<Str>::exact(value).is_some_and(|s| string::narrow_units(&s) == Some(body)) { return Ok(value); }
                 }
-                let value = string::from_latin1(rt, body)?;
+                let value = string::from_latin1_key(rt, body)?;
                 self.remember(rt, if self.cached(slot ^ 1).is_none() { slot ^ 1 } else { slot }, value);
+                return Ok(value);
+            }
+            if !key && !self.values.is_empty() && (2..=32).contains(&body.len()) {
+                let last = body.len() - 1;
+                let hash = ((usize::from(body[0]) ^ body.len()) * 7919)
+                    ^ (usize::from(body[last]) * 7333) ^ usize::from(body[body.len() / 2]);
+                let slot = hash & (VALUE_SLOTS - 2);
+                for i in [slot, slot + 1] {
+                    let value = self.values[i].get();
+                    if Gc::<Str>::exact(value).is_some_and(|s| string::narrow_units(&s) == Some(body)) {
+                        return Ok(value);
+                    }
+                }
+                let value = string::from_latin1(rt, body)?;
+                self.values[slot + 1].set(self.values[slot].get());
+                self.values[slot].set(value);
                 return Ok(value);
             }
             return string::from_latin1(rt, body);
@@ -777,78 +806,137 @@ impl Parser<'_> {
 
     fn object(&mut self, rt: &mut Rt, depth: usize) -> PyResult<Value> {
         self.at += 1;
-        let mut token = self.token();
+        let token = self.token();
         if token == Some(b'}') {
             self.at += 1;
             return dict::new(rt);
         }
         abi::rooted(rt, 2 * FIELDS + 2, |rt, fields| {
-            let mut count = 0;
-            let mut overflow = None;
-            loop {
-                if token != Some(b'"') { return Err(self.error(rt)); }
-                let key = self.string(rt, true)?;
-                fields.set(2 * FIELDS, key);
-                if self.token() != Some(b':') { return Err(self.error(rt)); }
-                self.at += 1;
-                let item = self.value(rt, depth + 1)?;
-                fields.set(2 * FIELDS + 1, item);
-                if overflow.is_none() && count == FIELDS {
-                    let out = dict::new(rt)?;
-                    let d = Gc::<Dict>::exact(out).unwrap();
-                    abi::rooted(rt, 1, |rt, root| -> PyResult<()> {
-                        root.set(0, out);
-                        for i in 0..count { dict::setitem(rt, d, fields[i], fields[FIELDS + i])?; }
-                        Ok(())
-                    })?;
-                    overflow = Some(d);
-                    fields.set(0, out);
-                }
-                if let Some(d) = overflow {
-                    dict::setitem(rt, d, key, item)?;
-                } else {
-                    fields.set(count, key);
-                    fields.set(FIELDS + count, item);
-                    count += 1;
-                }
-                match self.token() {
-                    Some(b'}') => { self.at += 1; break; }
-                    Some(b',') => { self.at += 1; token = self.token(); }
-                    _ => return Err(self.error(rt)),
-                }
-            }
-            if let Some(d) = overflow { return Ok(d.value(rt)); }
-            let keys = &fields[..count];
-            // The key cache hands out one string per spelling, so the key identities name
-            // the layout. A pair of windows holds it: its newest layout first.
-            let hash = keys.iter().fold(count as u64, |h, k| (h ^ k.addr() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            let pair = (hash >> (64 - SHAPES.trailing_zeros())) as usize & !1;
-            let window = |shape: usize| KEY_SLOTS + shape * (FIELDS + 2);
-            let holds = |slot: usize| self.cached(slot + FIELDS + 1) == int_value(count as i64) && keys.iter().enumerate().all(|(i, k)| self.cached(slot + i) == *k);
-            let slot = if let Some(slot) = [window(pair), window(pair | 1)].into_iter().find(|&slot| holds(slot)) {
-                slot
-            } else {
-                // A duplicate overwrites its first occurrence rather than adding a field.
-                if keys.iter().enumerate().any(|(i, k)| keys[..i].iter().any(|p| string::eq(Gc::exact(*p).unwrap(), Gc::exact(*k).unwrap()))) {
-                    let out = dict::new(rt)?;
-                    fields.set(2 * FIELDS + 1, out);
-                    for i in 0..count { dict::setitem(rt, Gc::exact(out).unwrap(), fields[i], fields[FIELDS + i])?; }
-                    return Ok(out);
-                }
-                let template = dict::literal_template(rt, keys.iter().copied())?;
-                if keys.iter().any(|k| string::len(Gc::exact(*k).unwrap()) > json::KEY_CACHED) {
-                    fields.set(2 * FIELDS + 1, template);
-                    return dict::from_literal_template(rt, Gc::downcast(template).unwrap(), &fields[FIELDS..FIELDS + count]);
-                }
-                let (slot, older) = (window(pair), window(pair | 1));
-                for i in 0..FIELDS + 2 { self.remember(rt, older + i, self.cached(slot + i)); }
-                for (i, &k) in keys.iter().enumerate() { self.remember(rt, slot + i, k); }
-                self.remember(rt, slot + FIELDS, template);
-                self.remember(rt, slot + FIELDS + 1, int_value(count as i64));
-                slot
-            };
-            dict::from_literal_template(rt, Gc::downcast(self.cached(slot + FIELDS)).unwrap(), &fields[FIELDS..FIELDS + count])
+            self.members::<FIELDS>(rt, depth, fields, 0, token)
         })
+    }
+
+    fn members<const N: usize>(
+        &mut self, rt: &mut Rt, depth: usize, fields: &mut abi::RootSlots<'_>,
+        mut count: usize, mut token: Option<u8>,
+    ) -> PyResult<Value> {
+        let mut overflow = None;
+        loop {
+            if token != Some(b'"') { return Err(self.error(rt)); }
+            let key = self.string(rt, true)?;
+            fields.set(2 * N, key);
+            if self.token() != Some(b':') { return Err(self.error(rt)); }
+            self.at += 1;
+            let item = self.value(rt, depth + 1)?;
+            fields.set(2 * N + 1, item);
+            if overflow.is_none() && count == N {
+                let d = dict::with_capacity(rt, count + 1)?;
+                let out = d.value(rt);
+                abi::rooted(rt, 1, |rt, root| -> PyResult<()> {
+                    root.set(0, out);
+                    for i in 0..count { dict::setitem(rt, d, fields[i], fields[N + i])?; }
+                    Ok(())
+                })?;
+                overflow = Some(d);
+                fields.set(0, out);
+            }
+            if let Some(d) = overflow {
+                dict::setitem(rt, d, key, item)?;
+            } else {
+                fields.set(count, key);
+                fields.set(N + count, item);
+                count += 1;
+            }
+            match self.token() {
+                Some(b'}') => { self.at += 1; break; }
+                Some(b',') => {
+                    self.at += 1;
+                    token = self.token();
+                    if N == FIELDS && count == FIELDS && !self.values.is_empty() {
+                        return try_rooted(rt, 2 * WIDE_FIELDS + 2, |rt, wide| {
+                            wide.copy_from_slice(0, &fields[..count]);
+                            wide.copy_from_slice(WIDE_FIELDS, &fields[N..N + count]);
+                            self.members::<WIDE_FIELDS>(rt, depth, wide, count, token)
+                        });
+                    }
+                }
+                _ => return Err(self.error(rt)),
+            }
+        }
+        if let Some(d) = overflow { return Ok(d.value(rt)); }
+        if N == WIDE_FIELDS {
+            return self.wide_object(rt, fields, count);
+        }
+        self.small_object(rt, fields, count)
+    }
+
+    fn small_object(&mut self, rt: &mut Rt, fields: &mut abi::RootSlots<'_>, count: usize) -> PyResult<Value> {
+        let keys = &fields[..count];
+        // The key cache hands out one string per spelling, so the key identities name
+        // the layout. A pair of windows holds it: its newest layout first.
+        let hash = keys.iter().fold(count as u64, |h, k| (h ^ k.addr() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let pair = (hash >> (64 - SHAPES.trailing_zeros())) as usize & !1;
+        let window = |shape: usize| KEY_SLOTS + shape * (FIELDS + 2);
+        let holds = |slot: usize| self.cached(slot + FIELDS + 1) == int_value(count as i64) && keys.iter().enumerate().all(|(i, k)| self.cached(slot + i) == *k);
+        let slot = if let Some(slot) = [window(pair), window(pair | 1)].into_iter().find(|&slot| holds(slot)) {
+            slot
+        } else {
+            // A duplicate overwrites its first occurrence rather than adding a field.
+            if keys.iter().enumerate().any(|(i, k)| keys[..i].iter().any(|p| string::eq(Gc::exact(*p).unwrap(), Gc::exact(*k).unwrap()))) {
+                let out = dict::new(rt)?;
+                fields.set(2 * FIELDS + 1, out);
+                for i in 0..count { dict::setitem(rt, Gc::exact(out).unwrap(), fields[i], fields[FIELDS + i])?; }
+                return Ok(out);
+            }
+            let template = dict::literal_template(rt, keys.iter().copied())?;
+            if keys.iter().any(|k| string::len(Gc::exact(*k).unwrap()) > json::KEY_CACHED) {
+                fields.set(2 * FIELDS + 1, template);
+                return dict::from_literal_template(rt, Gc::downcast(template).unwrap(), &fields[FIELDS..FIELDS + count]);
+            }
+            let (slot, older) = (window(pair), window(pair | 1));
+            for i in 0..FIELDS + 2 { self.remember(rt, older + i, self.cached(slot + i)); }
+            for (i, &k) in keys.iter().enumerate() { self.remember(rt, slot + i, k); }
+            self.remember(rt, slot + FIELDS, template);
+            self.remember(rt, slot + FIELDS + 1, int_value(count as i64));
+            slot
+        };
+        dict::from_literal_template(rt, Gc::downcast(self.cached(slot + FIELDS)).unwrap(), &fields[FIELDS..FIELDS + count])
+    }
+
+    /// Admit a wider shape only after seeing the same fingerprint twice in this
+    /// document. The fingerprint only chooses candidates; the immutable owner's
+    /// complete key order proves a hit. Neither keys nor values escape the parse
+    /// through this cache.
+    fn wide_object(&mut self, rt: &mut Rt, fields: &mut abi::RootSlots<'_>, count: usize) -> PyResult<Value> {
+        let keys = &fields[..count];
+        let fingerprint = keys.iter().try_fold(count as u64, |h, &key| {
+            let text = Gc::<Str>::exact(key)?;
+            (string::len(text) <= json::KEY_CACHED).then(|| h.rotate_left(11) ^ string::hash(rt, text) as u64)
+        });
+        if let Some(hash) = fingerprint {
+            let pair = VALUE_SLOTS + 2 * ((hash as usize) & (WIDE_SETS - 1));
+            let cached = self.values[pair].get();
+            if let Some(table) = dict::frozen_storage(cached)
+                && dict::len(table) == count
+                && keys.iter().enumerate().all(|(i, &key)| {
+                    // SAFETY: this frozen template has `count` dense exact-string entries.
+                    let known = unsafe { dict::key_at(table, i as u32) };
+                    known == key || string::eq(Gc::exact(known).unwrap(), Gc::exact(key).unwrap())
+                })
+            {
+                return dict::from_literal_template(rt, Gc::downcast(cached).unwrap(), &fields[WIDE_FIELDS..WIDE_FIELDS + count]);
+            }
+            let witness = int_value((hash & ((1 << 46) - 1)) as i64);
+            let former = self.values[pair + 1].replace(witness);
+            if former == witness && let Some(template) = dict::try_literal_template(rt, keys.iter().copied())? {
+                self.values[pair].set(template);
+                return dict::from_literal_template(rt, Gc::downcast(template).unwrap(), &fields[WIDE_FIELDS..WIDE_FIELDS + count]);
+            }
+        }
+        let out = dict::with_capacity(rt, count)?;
+        fields.set(2 * WIDE_FIELDS, out.value(rt));
+        for i in 0..count { dict::setitem(rt, out, fields[i], fields[WIDE_FIELDS + i])?; }
+        Ok(out.value(rt))
     }
 }
 
@@ -899,10 +987,11 @@ fn revive_value(rt: &mut Rt, reviver: Value, holder: Value, key: Value, value: V
 fn parse(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let source = js_to_string(rt, arg(args, 0))?;
     let text = Gc::<Str>::downcast(source).expect("ToString returns a string");
-    let value = abi::rooted(rt, 1, |rt, root| {
+    let narrow = string::narrow_units(&text);
+    let value = try_rooted(rt, 1 + narrow.map_or(0, |b| parse_slots(b.len())), |rt, root| {
         root.set(0, source);
         let cache = scanner_cache(rt)?;
-        let mut parser = Parser { text, narrow: string::narrow_units(&text), at: 0, end: string::len(text), cache };
+        let mut parser = Parser { text, narrow, at: 0, end: string::len(text), cache, values: &root.cells()[1..] };
         let value = parser.value(rt, 0)?;
         if parser.token().is_some() { return Err(parser.error(rt)); }
         Ok(value)
@@ -981,11 +1070,12 @@ fn parse_chunk(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     let [start, end] = offsets;
     let end = end.max(start);
-    abi::rooted(rt, 1, |rt, root| {
+    let narrow = string::narrow_units(&text).map(|units| &units[..end]);
+    try_rooted(rt, 1 + narrow.map_or(0, |_| parse_slots(end - start)), |rt, root| {
         let values = list::with_capacity(rt, 0)?;
         root.set(0, values.value(rt));
         let cache = scanner_cache(rt)?;
-        let mut parser = Parser { text, narrow: string::narrow_units(&text).map(|units| &units[..end]), at: start, end, cache };
+        let mut parser = Parser { text, narrow, at: start, end, cache, values: &root.cells()[1..] };
         let mut read = start;
         let state = loop {
             // The next value must begin a line of its own, except the first.

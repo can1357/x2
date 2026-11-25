@@ -6,6 +6,15 @@ console.log("keys", deepEquals(a, { [token]: [NaN, -0], x: 1 }, true), deepEqual
 console.log("missing", deepEquals({ x: 1 }, { y: undefined, x: 1 }), deepEquals({ x: 1 }, { y: undefined, x: 1 }, true));
 console.log("holes", deepEquals([, 1], [undefined, 1]), deepEquals([, 1], [undefined, 1], true), deepEquals([1], [1, , undefined]), deepEquals([1], [1, , 2]));
 
+// Hidden data symbols are not enumerated, but a loose lookup of the other
+// side's enumerable symbol still finds one. Bun's two directions differ.
+const hidden = Object.defineProperty({ v: 1 }, token, { value: 2 });
+const visible = { v: 1, [token]: 2 };
+if (!deepEquals(hidden, { v: 1 }, true) || deepEquals(hidden, visible)
+    || !deepEquals(visible, hidden) || deepEquals(visible, hidden, true)) {
+    throw new Error("hidden symbol enumeration");
+}
+
 const left = { next: null }, right = { next: null };
 left.next = left;
 right.next = right;

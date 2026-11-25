@@ -1026,7 +1026,7 @@ impl<'a> UnitView<'a> {
 #[derive(Clone, Debug)]
 pub struct Constants<'a> {
     /// At the next constant.
-    input: Reader<'a>,
+    input: Reader<'a, true>,
     /// What they may refer to.
     context: Context,
     /// The next constant's index.
@@ -1258,7 +1258,7 @@ impl Index {
     /// Decodes a fixed header without revalidating its tables, constants or children.
     fn view<'a>(&'a self, bytes: &'a [u8], unit: u32) -> Option<UnitView<'a>> {
         let (start, children) = self.units.get(unit as usize)?.split_at(4);
-        let mut input = Reader {
+        let mut input = Reader::<true> {
             bytes,
             at: u32::from_le_bytes(start.try_into().expect("start")) as usize,
         };
@@ -1622,14 +1622,16 @@ const FUNCTION_INPUT_BITS: u32 = FunctionInputs::DEFAULTS.bits()
     | FunctionInputs::ANNOTATE.bits()
     | FunctionInputs::TYPE_PARAMS.bits();
 
-/// Decoder state over untrusted bytes.
+/// `INDEXED` readers only revisit an immutable unit after the strict indexer has checked
+/// every table extent and reference (at build time for an embedded image). In particular
+/// constructing a view doesn't need to scan index arrays to prove their bounds again.
 #[derive(Clone, Debug)]
-struct Reader<'a> {
+struct Reader<'a, const INDEXED: bool = false> {
     bytes: &'a [u8],
     at: usize,
 }
 
-impl<'a> Reader<'a> {
+impl<'a, const INDEXED: bool> Reader<'a, INDEXED> {
     fn take(&mut self, len: usize) -> Result<&'a [u8], CacheError> {
         let end = self
             .at
@@ -1671,12 +1673,12 @@ impl<'a> Reader<'a> {
     }
 
     /// A count of items at least `item_size` bytes each, checked against the bytes left.
+    #[inline]
     fn count(&mut self, item_size: usize) -> Result<usize, CacheError> {
         let count = self.u32()? as usize;
-        let left = self.bytes.len() - self.at;
-        if count
+        if !INDEXED && count
             .checked_mul(item_size)
-            .is_none_or(|needed| needed > left)
+            .is_none_or(|needed| needed > self.bytes.len() - self.at)
         {
             return Err(invalid("count exceeds the blob"));
         }
@@ -1691,7 +1693,7 @@ impl<'a> Reader<'a> {
     /// A string-table index below `strings`.
     fn string(&mut self, strings: usize) -> Result<u32, CacheError> {
         let index = self.u32()?;
-        if index as usize >= strings {
+        if !INDEXED && index as usize >= strings {
             return Err(invalid("bad string index"));
         }
         Ok(index)
@@ -1766,10 +1768,12 @@ impl<'a> Reader<'a> {
     }
 
     /// A table of records of `size` bytes: its count, then the records.
+    #[inline]
     fn span(&mut self, size: usize) -> Result<Span, CacheError> {
         let len = self.count(size)?;
         let at = self.at;
-        self.take(len * size)?;
+        // `count` checked the extent here or when indexing these same immutable bytes.
+        self.at += len * size;
         Ok(Span { at, len })
     }
 
@@ -1788,7 +1792,7 @@ impl<'a> Reader<'a> {
     /// Indices of constants before constant `index`.
     fn earlier(&mut self, index: usize) -> Result<Records<'a, ConstIdx, 4>, CacheError> {
         let items = self.records()?;
-        if below(items.clone(), index, ConstIdx::index) {
+        if INDEXED || below(items.clone(), index, ConstIdx::index) {
             Ok(items)
         } else {
             Err(invalid("bad constant index"))
@@ -1798,7 +1802,7 @@ impl<'a> Reader<'a> {
     /// Indices of the unit's names.
     fn names(&mut self, context: Context) -> Result<Records<'a, NameIdx, 4>, CacheError> {
         let names = self.records()?;
-        if below(names.clone(), context.names, NameIdx::index) {
+        if INDEXED || below(names.clone(), context.names, NameIdx::index) {
             Ok(names)
         } else {
             Err(invalid("bad name index"))
@@ -1829,7 +1833,7 @@ impl<'a> Reader<'a> {
             11 => {
                 let mut part = || {
                     let part = self.u32()?;
-                    if part as usize >= index {
+                    if !INDEXED && part as usize >= index {
                         return Err(invalid("bad constant index"));
                     }
                     Ok(ConstIdx::new(part))
@@ -1842,14 +1846,14 @@ impl<'a> Reader<'a> {
             }
             12 => {
                 let child = self.u32()?;
-                if child as usize >= context.children {
+                if !INDEXED && child as usize >= context.children {
                     return Err(invalid("bad child index"));
                 }
                 ConstView::Code(child)
             }
             13 => {
                 let inputs = self.u32()?;
-                if inputs & !FUNCTION_INPUT_BITS != 0 {
+                if !INDEXED && inputs & !FUNCTION_INPUT_BITS != 0 {
                     return Err(invalid("bad function inputs"));
                 }
                 ConstView::Function(FunctionSpec {

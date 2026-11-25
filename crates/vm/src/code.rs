@@ -110,6 +110,7 @@ use crate::hot;
 use crate::jit_api::EntrySlot;
 use crate::quicken::{COLD, DISABLED};
 use crate::scratch::rooted;
+use crate::source::BlobImage;
 use crate::state::{Quicken, VmThread};
 
 /// `co_flags` bit `types.coroutine` sets at run time (CPython's `CO_ITERABLE_COROUTINE`).
@@ -982,12 +983,12 @@ impl Code {
     }
 
     /// Pins the backing blob over an allocation or reentrant call.
-    fn pending_blob(&self) -> Option<Arc<Blob>> {
+    fn pending_blob(&self) -> Option<Arc<BlobImage>> {
         let ptr = self.pending.get();
         if ptr.is_null() || self.blob_unit.get() >= LAZY_JS_UNIT {
             return None;
         }
-        let ptr = ptr.cast::<Blob>();
+        let ptr = ptr.cast::<BlobImage>();
         // SAFETY: `pending` still owns a strong reference; the GIL serializes updates.
         unsafe {
             Arc::increment_strong_count(ptr);
@@ -1055,7 +1056,7 @@ impl Code {
                 }
                 _ => {
                     // SAFETY: exactly one strong reference was published in this field.
-                    drop(unsafe { Arc::from_raw(pending.cast::<Blob>()) });
+                    drop(unsafe { Arc::from_raw(pending.cast::<BlobImage>()) });
                 }
             }
         }
@@ -1076,7 +1077,7 @@ impl Code {
             return None;
         }
         // SAFETY: a non-null pointer after the unit/lazy cases above points to the owned blob.
-        if let Some(blob) = unsafe { self.pending.get().cast::<Blob>().as_ref() } {
+        if let Some(blob) = unsafe { self.pending.get().cast::<BlobImage>().as_ref() } {
             let mut words = blob.unit(self.blob_unit.get()).expect("indexed code unit").code();
             return (words.len() == N).then(|| core::array::from_fn(|_| words.next().expect("counted word")));
         }
@@ -1099,7 +1100,7 @@ impl Code {
             return lazy.captures.len();
         }
         // SAFETY: a non-null pointer after the unit/lazy cases above points to the owned blob.
-        if let Some(blob) = unsafe { pending.cast::<Blob>().as_ref() } {
+        if let Some(blob) = unsafe { pending.cast::<BlobImage>().as_ref() } {
             blob.unit(self.blob_unit.get())
                 .expect("indexed code unit")
                 .cells()
@@ -1136,7 +1137,7 @@ impl Code {
         }
         // SAFETY: the remaining pending representation owns a Blob, as in free_count.
         // This lookup cannot allocate or run code while borrowing it.
-        let blob = unsafe { self.pending.get().cast::<Blob>().as_ref() }.expect("pending blob");
+        let blob = unsafe { self.pending.get().cast::<BlobImage>().as_ref() }.expect("pending blob");
         let unit = blob.unit(self.blob_unit.get()).expect("indexed code unit");
         unit.code().len() <= 64 && unit.loops().len() == 0 && unit.exceptions().len() == 0
     }
@@ -1150,7 +1151,7 @@ impl Code {
         if self.pending_lazy_js().is_some() { return true; }
         // SAFETY: as in frame_bound_for_callback: a pending serialized unit
         // retains this Blob. Reading its call-site table does not execute code.
-        let blob = unsafe { self.pending.get().cast::<Blob>().as_ref() }.expect("pending blob");
+        let blob = unsafe { self.pending.get().cast::<BlobImage>().as_ref() }.expect("pending blob");
         blob.unit(self.blob_unit.get()).expect("indexed code unit").call_kwnames().len() != 0
     }
 
@@ -1731,6 +1732,22 @@ impl Code {
         let start = self.words.get().addr();
         let offset = pc.addr().checked_sub(start)? / size_of::<Ins>();
         (offset < self.canon_len()).then(|| self.live_top(offset as u32))
+    }
+
+    /// The live top for a stack scan, which will also ask for the precise collector row.
+    /// When neither map exists, project them both from one solve. Other users of either
+    /// map alone still pay only for the one they need.
+    pub(crate) fn collector_live_top_at(&self, pc: *const Ins) -> Option<usize> {
+        let offset = self.offset_of(pc)?;
+        if self.live_tops_narrow.len.get() == 0 {
+            let analyses = self.analyses();
+            if analyses.tops.get().is_none() && analyses.collector.get().is_none() {
+                let (sets, tops) = compiler::collector_sets_and_tops(&CodeLive(self));
+                let _ = analyses.collector.set(sets);
+                let _ = analyses.tops.set(tops);
+            }
+        }
+        Some(self.live_top(offset))
     }
 
     /// The collector set's temporaries of the instruction starting at code pointer `pc` (bit
@@ -2620,12 +2637,11 @@ fn unit_constant(
 
 /// Loads the root unit and defers the tables of its child code objects.
 pub fn load_blob(vm: &mut VmThread, blob: Blob) -> PyResult<Gc<Code>> {
-    load_named_blob(vm, blob, None)
+    load_named_blob(vm, BlobImage::private(blob), None)
 }
 
 /// Loads a blob, binding the filename of a relocatable JS module to its actual path.
-pub(crate) fn load_named_blob(vm: &mut VmThread, blob: Blob, filename: Option<&str>) -> PyResult<Gc<Code>> {
-    let blob = Arc::new(blob);
+pub(crate) fn load_named_blob(vm: &mut VmThread, blob: Arc<BlobImage>, filename: Option<&str>) -> PyResult<Gc<Code>> {
     rooted(vm, 2, |vm, slots| {
         let strings = tuple::new_private_table(&mut vm.rt, blob.string_count())?;
         slots.set(0, strings.value(&vm.rt));
@@ -2633,9 +2649,10 @@ pub(crate) fn load_named_blob(vm: &mut VmThread, blob: Blob, filename: Option<&s
             Some(name) => string::from_str(&mut vm.rt, name)?,
             None => Value::UNBOUND,
         };
-        let code = new_pending(vm, &blob, &blob.root(), strings, filename)?;
+        let unit = blob.root();
+        let code = new_pending(vm, &blob, &unit, strings, filename)?;
         slots.set(1, code.value(&vm.rt));
-        prepare(vm, code)?;
+        prepare_blob(vm, code, &blob, &unit, strings)?;
         Ok(code)
     })
 }
@@ -2643,7 +2660,7 @@ pub(crate) fn load_named_blob(vm: &mut VmThread, blob: Blob, filename: Option<&s
 /// Makes a shell with frame shape and independently readable name, qualname and filename.
 fn new_pending(
     vm: &mut VmThread,
-    blob: &Arc<Blob>,
+    blob: &Arc<BlobImage>,
     unit: &UnitView<'_>,
     strings: Gc<Tuple>,
     filename: Value,
@@ -2750,6 +2767,18 @@ pub fn prepare(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
     };
     let unit = blob.unit(code.blob_unit.get()).expect("indexed code unit");
     let strings = Gc::<Tuple>::exact(code.stand_in.get()).expect("private string table");
+    prepare_blob(vm, code, &blob, &unit, strings)
+}
+
+/// The root loader already has the view it used to make the shell; only a deferred unit
+/// needs to look it up again. The caller's `Arc` keeps the view valid across reentrancy.
+fn prepare_blob(
+    vm: &mut VmThread,
+    code: Gc<Code>,
+    blob: &Arc<BlobImage>,
+    unit: &UnitView<'_>,
+    strings: Gc<Tuple>,
+) -> PyResult<()> {
     // Stage the names and constants in rooted storage; `code` keeps its deferred state
     // until all allocations and any reentrant work are finished.
     abi::try_rooted(vm, 3 + unit.consts_len(), |vm, roots| {
@@ -2758,7 +2787,7 @@ pub fn prepare(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
         let names = tuple::new_uninitialized(&mut vm.rt, unit.names().len())?;
         roots.set(2, names.value(&vm.rt));
         for (index, id) in unit.names().enumerate() {
-            let name = blob_string(&mut vm.rt, &blob, strings, id)?;
+            let name = blob_string(&mut vm.rt, blob, strings, id)?;
             // SAFETY: the names tuple is private until it is published below.
             unsafe { tuple::set_initial_item(&vm.rt, names, index, name) };
         }
@@ -2769,7 +2798,7 @@ pub fn prepare(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
             if let ConstView::Intrinsic(intrinsic) = constant {
                 intrinsics.push((index, intrinsic));
             }
-            let value = constant_value(vm, &blob, &unit, code.filename(), strings, names, &roots[3..], constant)?;
+            let value = constant_value(vm, blob, unit, code.filename(), strings, names, &roots[3..], constant)?;
             roots.set(index + 3, value);
         }
         if code.is_prepared() {
@@ -2783,7 +2812,7 @@ pub fn prepare(vm: &mut VmThread, code: Gc<Code>) -> PyResult<()> {
                 }
             }
         }
-        prepare_block(vm, code, &unit, &roots[3..])?;
+        prepare_block(vm, code, unit, &roots[3..])?;
         code.names.set(&vm.rt, code, roots[2]);
         code.set_intrinsic_constants(intrinsics.into_boxed_slice());
         code.stand_in.set_immediate(Value::UNBOUND);
@@ -3589,7 +3618,7 @@ pub unsafe extern "C" fn materialise_entry(th: *mut Thread) -> u64 {
 /// are already in the K block.
 fn constant_value(
     vm: &mut VmThread,
-    blob: &Arc<Blob>,
+    blob: &Arc<BlobImage>,
     unit: &UnitView<'_>,
     filename: Value,
     strings: Gc<Tuple>,

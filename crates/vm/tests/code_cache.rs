@@ -184,6 +184,28 @@ fn oversized_frames_are_rejected() {
 }
 
 #[test]
+fn indexing_rejects_a_forward_reference_in_a_deferred_unit() {
+    use compiler::cache::Blob;
+    use compiler::{ConstIdx, Constant};
+
+    let mut root = decode(&sample_blob()).unwrap();
+    let mut leaf = &mut root;
+    while !leaf.children.is_empty() {
+        leaf = leaf.children.last_mut().unwrap();
+    }
+    leaf.consts.push(Constant::None);
+    let index = u32::try_from(leaf.consts.len()).unwrap();
+    leaf.consts.push(Constant::Tuple(Box::new([ConstIdx::new(index - 1)])));
+    let mut bytes = encode(&root);
+    assert!(Blob::new(bytes.clone()).is_ok());
+
+    // This last leaf's final constant ends the blob. Its element must refer to an
+    // earlier constant, even if the VM never materializes the leaf.
+    bytes.last_chunk_mut::<4>().unwrap().copy_from_slice(&index.to_le_bytes());
+    assert!(Blob::new(bytes).is_err());
+}
+
+#[test]
 fn huge_counts_are_rejected_before_allocating() {
     let blob = sample_blob();
     // The name length right after the header claims 4 GiB.

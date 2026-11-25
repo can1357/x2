@@ -1628,6 +1628,7 @@ impl<'a> Parser<'a> {
         let mut specifiers = BumpVec::new_in(self.arena);
         let mut local_refs = Vec::new();
         let mut string_local = None;
+        let empty_clause = self.at(&TokenKind::RBrace);
         while !self.at(&TokenKind::RBrace) {
             let spec_start = self.span();
             let is_type = self.at_ident("type") && self.is_specifier_type_modifier();
@@ -1675,8 +1676,9 @@ impl<'a> Parser<'a> {
         }
         let with_type = if source.is_some() { self.parse_import_attributes()? } else { None };
         self.expect_semi()?;
-        // `export {}` exports nothing, but `export {} from "m"` still loads `m`.
-        if type_only || (specifiers.is_empty() && source.is_none()) {
+        // Only a syntactically empty `export {} from "m"` loads `m` for effects.
+        // An all-type re-export has no runtime request at all.
+        if type_only || (specifiers.is_empty() && (!empty_clause || source.is_none())) {
             return Ok(None);
         }
         Ok(Some(Stmt::Export(

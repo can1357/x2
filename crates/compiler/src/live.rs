@@ -536,6 +536,15 @@ impl TempSets {
 /// an operand or edge does not fit the frame (the verifier reports those).
 pub fn live_tops<C: LiveCode + ?Sized>(code: &C) -> Option<Vec<u16>> {
     let (instructions, graph, live) = solve(code)?;
+    top_table(code, &instructions, &graph, &live)
+}
+
+fn top_table<C: LiveCode + ?Sized>(
+    code: &C,
+    instructions: &[Instruction],
+    graph: &Graph,
+    live: &TempSets,
+) -> Option<Vec<u16>> {
     let mut tops = vec![0; code.words().len()];
     for (index, ins) in instructions.iter().enumerate() {
         let top = live
@@ -710,7 +719,30 @@ pub fn live_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
 /// `FrameRet`); the callee `B-2` and the rest of the header stay. Fixed slots are always
 /// members. `None` exactly when [`live_sets`] is.
 pub fn collector_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
-    let (instructions, graph, mut live) = solve(code)?;
+    let (instructions, graph, live) = solve(code)?;
+    collector_rows(code, &instructions, &graph, live)
+}
+
+/// Computes both maps a stack scan needs when the loaded unit has no live-top table.
+/// They share the graph and its solved rows; compute the tops before modifying the rows
+/// for collection. The projections can fail independently (e.g. an invalid loop header
+/// prevents constructing sets but not tops).
+pub fn collector_sets_and_tops<C: LiveCode + ?Sized>(
+    code: &C,
+) -> (Option<LiveSets>, Option<Vec<u16>>) {
+    let Some((instructions, graph, live)) = solve(code) else {
+        return (None, None);
+    };
+    let tops = top_table(code, &instructions, &graph, &live);
+    (collector_rows(code, &instructions, &graph, live), tops)
+}
+
+fn collector_rows<C: LiveCode + ?Sized>(
+    code: &C,
+    instructions: &[Instruction],
+    graph: &Graph,
+    mut live: TempSets,
+) -> Option<LiveSets> {
     for (index, ins) in instructions.iter().enumerate() {
         let effects = &graph.effects[index];
         let base = live.base;
@@ -882,7 +914,7 @@ pub fn origins<C: LiveCode + ?Sized>(code: &C) -> Option<Origins> {
 mod tests {
     use abi::{Ins, Op};
 
-    use super::{Origin, collector_sets, live_sets, live_tops, origins};
+    use super::{Origin, collector_sets, collector_sets_and_tops, live_sets, live_tops, origins};
     use crate::code::{CodeFlags, CodeUnit, ExceptionEntry, Location, PositionEntry, Sites};
 
     fn unit(nlocals: u32, framesize: u32, code: Vec<Ins>) -> CodeUnit {
@@ -1138,6 +1170,30 @@ mod tests {
             let top = u32::from(tops[sets.pc(row) as usize]);
             assert!(sets.top(row) <= top, "row {row} within its live top");
         }
+    }
+
+    #[test]
+    fn combined_stack_maps_keep_the_top_of_a_call_with_a_dead_high_result() {
+        let mut code = unit(
+            1,
+            8,
+            vec![
+                Ins::ad(Op::ENTER, 0, 0),
+                Ins::ad(Op::LOAD_NONE, 4, 0),
+                Ins::abc(Op::CALL, 7, 6, 0),
+                Ins::x(0),
+                Ins::ad(Op::RETURN, 7, 0),
+            ],
+        );
+        let (sets, tops) = collector_sets_and_tops(&code);
+        let sets = sets.expect("valid code");
+        let tops = tops.expect("valid tops");
+        // Both words of the call cover r7, but it is not a GC root during the call.
+        assert_eq!(&tops[2..4], &[8, 8]);
+        assert_eq!(sets.top(sets.index_of(2).expect("call")), 6);
+
+        code.loops.push(3); // X word, not an instruction start.
+        assert_eq!(collector_sets_and_tops(&code), (None, Some(tops)));
     }
 
     #[test]

@@ -239,7 +239,7 @@ pub(super) fn resolve_in(fs: &mut Probes, dir: &str, spec: &str, kind: Kind) -> 
         return None;
     }
     let config = config?;
-    let found = if spec.starts_with('/') {
+    if spec.starts_with('/') {
         if config.paths.is_empty() {
             return None;
         }
@@ -251,8 +251,7 @@ pub(super) fn resolve_in(fs: &mut Probes, dir: &str, spec: &str, kind: Kind) -> 
                 .then(|| load_as_file_or_directory(fs, &join(&config.base_url, spec), kind))
                 .flatten()
         })
-    }?;
-    Some(fs::canonicalize(&found).map_or(found, |path| path.to_string_lossy().into_owned()))
+    }
 }
 
 /// `./x`, `../x`, `.` and `..`: never a config's business.
@@ -782,8 +781,8 @@ fn load_as_file_or_directory(fs: &mut Probes, path: &str, kind: Kind) -> Option<
 /// `load_as_file`: `path` itself, with each extension, then TypeScript's rewrites of a
 /// JavaScript extension.
 fn load_as_file(fs: &mut Probes, path: &str, extensions: &[&str]) -> Option<String> {
-    if fs.is_file(path) {
-        return Some(path.to_owned());
+    if let Some(found) = fs.file(path) {
+        return Some(found);
     }
     if let Some(found) = fs.extensions(path, "", extensions) {
         return Some(found);

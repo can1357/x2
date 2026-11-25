@@ -5052,7 +5052,7 @@ impl JitEngine for Engine {
                 roots.object(code.as_ptr());
             }
             if !weak {
-                roots.values(&trace.roots);
+                trace.report_constants(roots);
             }
             roots.label(|_| format!("JIT trace {}'s code object or constants", trace.id));
         }
@@ -5077,7 +5077,7 @@ impl JitEngine for Engine {
             if let Some(code) = trace.tail_code.get() {
                 roots.object(code.as_ptr());
             }
-            roots.values(&trace.roots);
+            trace.report_constants(roots);
             roots.label(|_| format!("retired JIT trace {}'s code object or constants", trace.id));
         }
         if let Some(compiler) = self.compiler.get() {
@@ -5108,7 +5108,7 @@ impl JitEngine for Engine {
             state
                 .traces
                 .values()
-                .any(|trace| trace.roots.iter().any(|&value| !liveness.is_live(value)))
+                .any(|trace| trace.roots().iter().any(|&value| !liveness.is_live(value)))
         };
         if dead {
             // `report_roots` held the constants weakly, so no trace runs: the code is freed

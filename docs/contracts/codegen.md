@@ -115,7 +115,9 @@ prefix, core word and X word all carry the same value), written `top(pc)`: the n
 leading frame registers `R[0 .. top)` that may hold a live value while that instruction
 executes. The collector scans only those; registers at or above it are dead there.
 `compiler::live_tops(&CodeUnit)` computes it (the emitter fills every compiled unit); an empty
-table (hand-built units only) means `top = framesize` everywhere.
+table is computed on first use by the VM, with `framesize` as the fallback if it cannot
+analyze the code. When a stack scan is the first user of both tops and precise collector
+sets, it derives both from the same backward fixed point.
 
 Guarantees, for every instruction (violating one is a lost object):
 

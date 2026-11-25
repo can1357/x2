@@ -619,6 +619,7 @@ fn carried_slots(ir: &IrBuf, framesize: usize) -> Box<[crate::trace::CarriedSlot
 
 /// The most exits a trace may have to get fast exit blocks.
 pub const FAST_EXITS_MAX: usize = 64;
+const _: () = assert!(FAST_EXITS_MAX <= u64::BITS as usize);
 
 /// The weight of a helper call in [`recorded_work`], in IR instructions beyond its own: the
 /// helper's typical cost, which the interpreter pays as much as the trace.
@@ -779,7 +780,9 @@ fn assemble(
             .iter()
             .enumerate()
             .filter(|&(exitno, snapshot)| {
-                snapshot.kind == ExitKind::Guard
+                // A removed or fused guard can leave a snapshot with no incoming branch.
+                // Keep its numbered stub, not an entire unreachable restore block.
+                assembled.referenced_exits & (1_u64 << exitno) != 0 && snapshot.kind == ExitKind::Guard
                     // Sunk objects are materialised by the block's unsink call (as a side
                     // trace's head does), but not inside inlined frames, and not as a
                     // generator marker's object or image slot.

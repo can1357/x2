@@ -86,6 +86,7 @@ pub struct Arm64<'a> {
     cssc: Option<enc::Cssc>,
     /// Buffer offset of exit stub 0.
     stubs: usize,
+    referenced_exits: u64,
     /// The step exit's number (the number of snapshots).
     step_exit: u32,
     /// Buffer offset of the reserved back branch of a loop.
@@ -176,6 +177,7 @@ impl<'a> Arm64<'a> {
             handler,
             cssc: features.cssc(),
             stubs: 0,
+            referenced_exits: 0,
             step_exit: 0,
             loop_slot: None,
             inverted: None,
@@ -259,7 +261,8 @@ impl<'a> Arm64<'a> {
     }
 
     /// The address of exit stub `exitno`.
-    const fn stub_addr(&self, exitno: u32) -> u64 {
+    fn stub_addr(&mut self, exitno: u32) -> u64 {
+        self.referenced_exits |= 1_u64.checked_shl(exitno).unwrap_or(0);
         self.e.addr_of(self.stubs).wrapping_add(4 * exitno as u64)
     }
 
@@ -389,6 +392,8 @@ fn konst(ir: &IrBuf, r: IrRef) -> Option<u64> {
 }
 
 impl Backend for Arm64<'_> {
+    fn referenced_exits(&self) -> u64 { self.referenced_exits }
+
     const GPR: RegSet = GPRS;
     const FPR: RegSet = FPRS;
     const SCRATCH: RegSet = SCRATCH;
@@ -3774,7 +3779,7 @@ fn alloc(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         let pc = cx.input.code_addr.wrapping_add(4 * u64::from(cx.publish_pc(r)));
         let object = gpr(object_reg);
         let join = cx.be.e.addr();
-        let exit = ins.t.is_guard().then_some(cx.be.stub_addr(cx.snapno));
+        let exit = ins.t.is_guard().then(|| cx.be.stub_addr(cx.snapno));
         let (branch, init) = inline_alloc(cx, &plan, object, &regs, cursor, image)?;
         cx.be.cold_allocs.push(ColdAlloc {
             plan,

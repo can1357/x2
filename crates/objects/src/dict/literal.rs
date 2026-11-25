@@ -150,8 +150,13 @@ pub fn literal_template(
     rt: &mut Rt,
     names: impl ExactSizeIterator<Item = Value>,
 ) -> PyResult<Value> {
-    make_template(rt, names.map(|key| (key, Value::NONE)))?
-        .ok_or_else(|| rt.raise(Exc::SystemError, "invalid object literal keys"))
+    try_literal_template(rt, names)?.ok_or_else(|| rt.raise(Exc::SystemError, "invalid object literal keys"))
+}
+
+/// As [`literal_template`], but returns `None` for duplicate or non-string keys.
+/// A parser can then perform ordinary last-value-wins insertion.
+pub fn try_literal_template(rt: &mut Rt, names: impl ExactSizeIterator<Item = Value>) -> PyResult<Option<Value>> {
+    make_template(rt, names.map(|key| (key, Value::NONE)))
 }
 
 /// `metadata` is never copied to an instance. Compiled displays keep the original K

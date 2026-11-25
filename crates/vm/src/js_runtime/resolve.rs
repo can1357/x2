@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::dirs::{Probes, canonical};
+use super::dirs::Probes;
 use super::library;
 
 mod cache;
@@ -676,8 +676,8 @@ fn finish_target(pass: &mut Probes, path: &str, exactness: Exactness, kind: Kind
     if path.ends_with('/') {
         return (exactness == Exactness::Inexact).then(|| load_as_directory(pass, &path, kind)).flatten();
     }
-    if pass.is_file(&path) {
-        return Some(canonical(&path));
+    if let Some(found) = pass.file(&path) {
+        return Some(found);
     }
     match exactness {
         Exactness::Exact => load_rewritten(pass, &path),
@@ -766,10 +766,7 @@ fn load_as_file_or_directory(pass: &mut Probes, path: &str, kind: Kind) -> Optio
 
 /// `path` as is, with each of `extensions`, then TypeScript's rewrites of its extension.
 fn load_as_file(pass: &mut Probes, path: &str, extensions: &[&str]) -> Option<String> {
-    if pass.is_file(path) {
-        return Some(canonical(path));
-    }
-    pass.extensions(path, "", extensions).map(|found| canonical(&found)).or_else(|| load_rewritten(pass, path))
+    pass.file(path).or_else(|| pass.extensions(path, "", extensions)).or_else(|| load_rewritten(pass, path))
 }
 
 /// TypeScript's `./foo.js` → `./foo.ts` (esbuild's `rewrittenFileExtensions`, plus Bun's
@@ -786,13 +783,13 @@ fn load_rewritten(pass: &mut Probes, path: &str) -> Option<String> {
         _ => &[],
     };
     let stem = &path[..path.len() - extension.len()];
-    pass.extensions(stem, "", rewrites).map(|found| canonical(&found))
+    pass.extensions(stem, "", rewrites)
 }
 
 /// x2's Python modules by path: `<path>.py`, then the package `<path>/__init__.py`.
 fn load_python(pass: &mut Probes, path: &str) -> Option<String> {
     let path = path.trim_end_matches('/');
-    [format!("{path}.py"), format!("{path}/__init__.py")].into_iter().find(|candidate| pass.is_file(candidate)).map(|found| canonical(&found))
+    pass.file(&format!("{path}.py")).or_else(|| pass.file(&format!("{path}/__init__.py")))
 }
 
 /// A directory: its `package.json` main fields, then its `index` file.
@@ -824,7 +821,7 @@ fn load_as_directory(pass: &mut Probes, dir: &str, kind: Kind) -> Option<String>
 
 /// `index` with each extension in `dir`.
 fn load_index(pass: &mut Probes, dir: &str, extensions: &[&str]) -> Option<String> {
-    pass.extensions(dir.trim_end_matches('/'), "/index", extensions).map(|found| canonical(&found))
+    pass.extensions(dir.trim_end_matches('/'), "/index", extensions)
 }
 
 /// The file a main field's value names, relative to the package directory.

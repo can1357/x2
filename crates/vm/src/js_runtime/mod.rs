@@ -1658,9 +1658,12 @@ fn js_import(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 /// `type` attribute `args[3]` ([`loader::import`]): a JS module's namespace object, or a
 /// Python module.
 fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
-    let Some(spec) = Gc::<Str>::exact(args[0]).map(rust_text) else {
+    let Some(spec) = Gc::<Str>::exact(args[0]) else {
         return Err(type_error(rt, "module specifier must be a string"));
     };
+    // The native call window (explicit roots for dynamic coercions) keeps the immutable
+    // request strings alive throughout module evaluation.
+    let spec = borrowed_rust_text(&spec);
     if let Some(mocked) = mock_module::intercept(rt, &spec, args)? {
         return Ok(mocked);
     }
@@ -1741,7 +1744,7 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(target_os = "emscripten")]
     if matches!(
-        spec.as_str(),
+        spec.as_ref(),
         "internal:spawn" | "internal:runtime" | "internal:net" | "internal:worker" | "internal:ffi"
     ) {
         return Err(rt.raise(
@@ -1761,14 +1764,16 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     if spec == "internal:binding" {
         return modules::binding(vm_of(rt), arg(args, 1), arg(args, 2));
     }
-    let from = Gc::<Str>::exact(arg(args, 1)).map_or_default(rust_text);
-    let with_type = Gc::<Str>::exact(arg(args, 3)).map(rust_text);
+    let from = Gc::<Str>::exact(arg(args, 1));
+    let from = from.as_ref().map_or_default(borrowed_rust_text);
+    let with_type = Gc::<Str>::exact(arg(args, 3));
+    let with_type = with_type.as_ref().map(borrowed_rust_text);
     loader::import(vm_of(rt), &spec, &from, with_type.as_deref())
 }
 
 /// Loads (or finds in `sys.modules`) the module at `path`, keyed by its path text.
 fn load_path(vm: &mut VmThread, path: &Path) -> PyResult<Value> {
-    let key_text = path.to_string_lossy().into_owned();
+    let key_text = path.to_string_lossy();
     let key = new_str(&mut vm.rt, &key_text)?;
     if let Some(modules) = Gc::<Dict>::downcast(vm.modules())
         && let Some(module) = dict::lookup(&mut vm.rt, modules, key)?

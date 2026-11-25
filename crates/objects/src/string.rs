@@ -1000,6 +1000,18 @@ pub fn from_latin1(rt: &mut Rt, units: &[u8]) -> PyResult<Value> {
     Ok(text.value(rt))
 }
 
+/// A Latin-1 dictionary key. Reuse a live interned spelling (e.g. a bytecode
+/// property name); otherwise cache the hash the next dictionary probe will need.
+pub fn from_latin1_key(rt: &mut Rt, units: &[u8]) -> PyResult<Value> {
+    let hash = crate::hashing::hash_bytes(rt, units);
+    if let Some(key) = crate::intern::find_latin1(rt, units, hash) {
+        return Ok(key);
+    }
+    let value = from_latin1(rt, units)?;
+    Gc::<Str>::exact(value).expect("Latin-1 string").hash.set(hash);
+    Ok(value)
+}
+
 /// Construct an exact string from bytes the caller knows to be ASCII, without scanning them.
 ///
 /// # Safety

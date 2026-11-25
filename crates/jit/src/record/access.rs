@@ -3529,7 +3529,12 @@ pub(super) fn predicted_named_entry(
     // SAFETY: `index` was freshly resolved and no guest code ran.
     let physical_key = unsafe { dict::key_at(map, index) };
     guard_plain_table(rec, receiver)?;
-    if !receiver.is_const() && dict::plain_layout(map) == 0 && !map.has_embedded_table()
+    // At a side entry this named load has already failed a specialization. A
+    // detached identity probe still specializes on the stored spelling and entry
+    // format; repeating it here grows a chain at this very instruction. Use the
+    // existing live-table fallback below for that case, not another guessed probe.
+    let specialize = specialize_dict_layout(rec, receiver, map);
+    if specialize && !receiver.is_const() && dict::plain_layout(map) == 0 && !map.has_embedded_table()
         && let Some(probe) = emit_dict_probe(rec, map, receiver, physical_key, 0,
             DictProbeKind::Entry, true, |rec| rec.constant(physical_key))?
     {
@@ -3544,7 +3549,7 @@ pub(super) fn predicted_named_entry(
         return rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0).map(Some);
     }
     if !receiver.is_const()
-        && (!specialize_dict_layout(rec, receiver, map)
+        && (!specialize
             || rec.code().attr_sites().get(insn.c).is_some_and(|site|
                 vm::jit_api::js_cache::varying_plain_entry(site, index)))
     {

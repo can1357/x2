@@ -9,12 +9,26 @@ use objects::runtime::is_lazy_import;
 use objects::string::Str;
 use objects::{Gc, Rt};
 
-use crate::js_runtime::{JS_BUILTINS_KEY, control, ops_helpers, state_rt, symbols};
+use crate::js_runtime::{JS_BUILTINS_KEY, control, ops_helpers, properties, state_rt, symbols};
 
 
-/// Validate without coercion, returning whether a symbol pass is needed. Python dict
-/// keys need not be JS property keys; enumeration might call their conversion hooks.
-fn validate(dict: Gc<Dict>) -> Option<bool> {
+/// Validate without coercion and count the enumerable entries. A Python dict key
+/// need not be a JS property key; enumerating it could call a conversion hook.
+fn validate(dict: Gc<Dict>) -> Option<Record> {
+    // A metadata entry must only hide an own symbol's data value. In particular
+    // decline prototype overrides, accessors and the hidden-builtin marker.
+    let hidden = dict::metadata(dict);
+    if let Some(meta) = hidden {
+        let mut cursor = 0;
+        while let Some((key, flags)) = dict::next_item(meta, &mut cursor) {
+            if !symbols::is_symbol_value(key) || !flags.is_int()
+                || flags.as_int() as u32 & (properties::ENUMERABLE | properties::ACCESSOR) != 0
+            {
+                return None;
+            }
+        }
+    }
+    let mut count = dict::len(dict);
     let mut cursor = 0;
     let mut has_symbols = false;
     while let Some((key, value)) = dict::next_item(dict, &mut cursor) {
@@ -26,12 +40,16 @@ fn validate(dict: Gc<Dict>) -> Option<bool> {
                 return None;
             }
         } else if symbols::is_symbol_value(key) {
-            has_symbols = true;
+            if hidden.is_some_and(|meta| lookup(meta, key).is_some()) {
+                count -= 1;
+            } else {
+                has_symbols = true;
+            }
         } else {
             return None;
         }
     }
-    Some(has_symbols)
+    Some(Record { dict, hidden, count, has_symbols })
 }
 
 /// Both sets of keys were validated, so strings compare by content and symbols by
@@ -49,10 +67,34 @@ fn lookup(dict: Gc<Dict>, key: Value) -> Option<Value> {
     None
 }
 
-fn keys_present(source: Gc<Dict>, target: Gc<Dict>, strict: bool) -> bool {
+#[derive(Clone, Copy)]
+struct Record {
+    dict: Gc<Dict>,
+    hidden: Option<Gc<Dict>>,
+    count: usize,
+    has_symbols: bool,
+}
+
+impl Record {
+    fn enumerable(self, key: Value) -> bool {
+        key.is_str() || self.hidden.is_none_or(|meta| lookup(meta, key).is_none())
+    }
+
+    fn next(self, cursor: &mut usize) -> Option<(Value, Value)> {
+        while let Some((k, v)) = dict::next_item(self.dict, cursor) {
+            if self.enumerable(k) { return Some((k, v)); }
+        }
+        None
+    }
+}
+
+fn keys_present(source: Record, target: Record, strict: bool, limit: usize) -> bool {
     let mut cursor = 0;
-    while let Some((key, value)) = dict::next_item(source, &mut cursor) {
-        if (strict || !value.is_undefined()) && lookup(target, key).is_none() {
+    let mut required = 0;
+    while let Some((key, value)) = source.next(&mut cursor) {
+        if !strict && value.is_undefined() { continue; }
+        required += 1;
+        if required > limit || lookup(target.dict, key).is_none() || strict && !target.enumerable(key) {
             return false;
         }
     }
@@ -96,39 +138,57 @@ pub(super) fn compare(
     }
 
     let global = state_rt(rt, &JS_BUILTINS_KEY);
-    if a == global || b == global || dict::metadata(left).is_some() || dict::metadata(right).is_some()
+    if a == global || b == global
         || control::prototype_iterator_slot(rt, left).is_some()
         || control::prototype_iterator_slot(rt, right).is_some()
     {
-        // Descriptors, prototype overrides, lazily exposed globals, and the synthetic
-        // @@iterator of builtin prototypes do not reduce to raw entries.
+        // Lazily exposed globals and a builtin's synthetic @@iterator are not raw entries.
         return None;
     }
     // Both objects have the same intrinsic class. Bun's strict plain-object path
     // does not read guest-visible `Object.prototype.constructor` or `Object.name`.
-    let symbols = validate(left)?;
-    validate(right)?;
-    if strict && dict::len(left) != dict::len(right) {
+    let left = validate(left)?;
+    let right = validate(right)?;
+    if strict && left.count != right.count {
         return Some(false);
+    }
+    // Data records constructed from the same schema usually have the same ordered
+    // string keys, even when they aren't compact literals. Two lockstep walks then
+    // replace the per-field hash lookups. Prove all names first, before any child.
+    if left.count == right.count && !left.has_symbols && !right.has_symbols {
+        let (mut a, mut b) = (0, 0);
+        let same_keys = (0..left.count).all(|_| {
+            let (x, _) = left.next(&mut a).expect("validated key count");
+            let (y, _) = right.next(&mut b).expect("validated key count");
+            x == y || objects::string::eq(Gc::<Str>::exact(x).expect("string key"), Gc::<Str>::exact(y).expect("string key"))
+        });
+        if same_keys {
+            let (mut a, mut b) = (0, 0);
+            while let Some((_, x)) = left.next(&mut a) {
+                let (_, y) = right.next(&mut b).expect("matching keys");
+                if x != y && !child(x, y)? { return Some(false); }
+            }
+            return Some(true);
+        }
     }
     // The TS comparator checks *all* required keys in both directions before
     // comparing any children. Equal cardinalities plus inclusion suffice in strict
     // mode; loose mode ignores an extra undefined on either side, but not null.
-    if !keys_present(left, right, strict) || !strict && !keys_present(right, left, false) {
+    if !keys_present(left, right, strict, usize::MAX) || !strict && !keys_present(right, left, false, left.count) {
         return Some(false);
     }
     // Object.keys order, then Object.getOwnPropertySymbols order, irrespective of
     // interleaving in the backing table. No materialized pairs or key snapshots.
     for symbol_pass in [false, true] {
-        if symbol_pass && !symbols {
+        if symbol_pass && !left.has_symbols {
             break;
         }
         let mut cursor = 0;
-        while let Some((key, x)) = dict::next_item(left, &mut cursor) {
+        while let Some((key, x)) = left.next(&mut cursor) {
             if key.is_str() == symbol_pass {
                 continue;
             }
-            if let Some(y) = lookup(right, key) && !child(x, y)? {
+            if let Some(y) = lookup(right.dict, key) && x != y && !child(x, y)? {
                 return Some(false);
             }
         }

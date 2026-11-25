@@ -138,6 +138,7 @@ pub struct X64<'a> {
     handler: u64,
     /// Buffer offset of exit stub 0.
     stubs: usize,
+    referenced_exits: u64,
     /// The step exit's number (the number of snapshots).
     step_exit: u32,
     /// The reserved back branch of a loop (`jmp rel32`) and its buffer offset.
@@ -225,6 +226,7 @@ impl<'a> X64<'a> {
             trace_id,
             handler,
             stubs: 0,
+            referenced_exits: 0,
             step_exit: 0,
             loop_slot: None,
             inverted: None,
@@ -253,7 +255,8 @@ impl<'a> X64<'a> {
     }
 
     /// The address of exit stub `exitno`.
-    const fn stub_addr(&self, exitno: u32) -> u64 {
+    fn stub_addr(&mut self, exitno: u32) -> u64 {
+        self.referenced_exits |= 1_u64.checked_shl(exitno).unwrap_or(0);
         self.e
             .addr_of(self.stubs)
             .wrapping_add(target::EXIT_STUB_BYTES as u64 * exitno as u64)
@@ -354,6 +357,8 @@ fn konst(ir: &IrBuf, r: IrRef) -> Option<u64> {
 }
 
 impl Backend for X64<'_> {
+    fn referenced_exits(&self) -> u64 { self.referenced_exits }
+
     const GPR: RegSet = RegSet(target::ALLOCATABLE_GPRS.0);
     const FPR: RegSet = RegSet(target::ALLOCATABLE_FPRS.0);
     const SCRATCH: RegSet = RegSet(target::SCRATCH.0);

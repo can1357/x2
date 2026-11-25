@@ -1,9 +1,13 @@
 //! The TS/JS store: a small per-path index and shared, relocatable, verified blobs (ADR 0195).
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use compiler::CodeUnit;
@@ -82,25 +86,30 @@ fn recipe(filename: &str, variant: &[u8]) -> Digest {
         extension.as_bytes(), variant])
 }
 
-fn directory(vm: &mut VmThread, path: &Path) -> Option<PathBuf> {
+fn directory(vm: &mut VmThread, path: &Path) -> Option<Cow<'static, Path>> {
+    static USER_TS: LazyLock<Option<PathBuf>> = LazyLock::new(|| USER_CACHE.as_deref().map(|root| root.join("ts")));
     if !*CACHE_ENABLED { return None; }
     let format = || format!("{:016x}", cache::magic());
-    Some(if let Some(prefix) = pycache_prefix(vm) {
-        prefix.join(".x2-ts").join(format())
-    } else if let Some(user) = USER_CACHE.as_deref() {
-        user.join("ts")
+    let root = if let Some(prefix) = pycache_prefix(vm) {
+        Cow::Owned(prefix.join(".x2-ts").join(format()))
+    } else if let Some(user) = USER_TS.as_deref() {
+        Cow::Borrowed(user)
     } else {
-        path.parent()?.join("__pycache__").join(".x2-ts").join(format())
-    })
+        Cow::Owned(path.parent()?.join("__pycache__").join(".x2-ts").join(format()))
+    };
+    // A relative cache must follow chdir, not share a registry namespace across directories.
+    if root.is_absolute() { Some(root) } else { std::path::absolute(root.as_ref()).ok().map(Cow::Owned) }
 }
 
-fn object_path(root: &Path, id: &Digest) -> PathBuf {
+fn entry_path(root: &Path, prefix: u8, key: &[u8]) -> PathBuf {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut name = [b'o'; 65];
-    for (chunk, &byte) in name[1..].as_chunks_mut::<2>().0.iter_mut().zip(id) {
+    // Both names use big-endian hex: a 64-bit path hash or a 256-bit object digest.
+    let mut buf = [prefix; 65];
+    let name = &mut buf[..1 + key.len() * 2];
+    for (chunk, &byte) in name[1..].as_chunks_mut::<2>().0.iter_mut().zip(key) {
         *chunk = [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]];
     }
-    root.join(std::str::from_utf8(&name).expect("ASCII hex"))
+    root.join(std::str::from_utf8(name).expect("ASCII hex"))
 }
 
 /// Small fixed-size index; its filename hash only selects a candidate. The full stat and
@@ -124,7 +133,7 @@ impl Index {
         for (field, value) in header[32..].as_chunks_mut::<8>().0.iter_mut().zip(stamp.0) {
             *field = value.to_le_bytes();
         }
-        Some(Self { path: root.join(format!("p{hash:016x}")), header })
+        Some(Self { path: entry_path(root, b'p', &hash.to_be_bytes()), header })
     }
 
     fn read(&self) -> Option<Digest> {
@@ -140,20 +149,124 @@ impl Index {
         bytes[88..120].copy_from_slice(id);
         let sum = cache::checksum(&bytes[..120]);
         bytes[120..].copy_from_slice(&sum.to_le_bytes());
-        write_atomically(&self.path, &bytes);
+        let _ = write_atomically(&self.path, &bytes);
     }
 }
 
-fn read_object(path: &Path, id: &Digest) -> Option<Blob> {
-    let mut bytes = fs::read(path).ok()?;
-    let end = bytes.len().checked_sub(40)?;
+/// Immutable bytes and unit index shared by deferred code shells. Only TS store images
+/// have a registry key; ordinary .pyc and embedded loads have the same ownership without it.
+pub(crate) struct BlobImage {
+    blob: Blob,
+    object: Option<Arc<Path>>,
+}
+
+impl std::ops::Deref for BlobImage {
+    type Target = Blob;
+
+    fn deref(&self) -> &Blob {
+        &self.blob
+    }
+}
+
+// The path includes both the chosen cache root and the full digest. A digest alone would
+// let a blob read under a user-selected prefix supply code for a different prefix: a disk
+// object's trailer identifies its source, but does not authenticate its code.
+type LiveImages = HashMap<Arc<Path>, (Stamp, Weak<BlobImage>)>;
+static LIVE: LazyLock<Mutex<LiveImages>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+impl BlobImage {
+    pub(crate) fn private(blob: Blob) -> Arc<Self> {
+        Arc::new(Self { blob, object: None })
+    }
+
+    fn lookup(path: &Path, stamp: Stamp) -> Option<Arc<Self>> {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let (seen, weak) = live.get(path)?;
+        if *seen == stamp { weak.upgrade() } else { None }
+    }
+
+    fn publish(path: &Path, stamp: Stamp, blob: Blob, from_disk: bool) -> Arc<Self> {
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        // Concurrent readers of the same snapshot converge. A compile always executes
+        // its own output, even if another process raced our cache publication.
+        if from_disk && let Some((seen, weak)) = live.get(path)
+            && *seen == stamp && let Some(other) = weak.upgrade()
+        {
+            return other;
+        }
+        let path = Arc::<Path>::from(path);
+        let image = Arc::new(Self { blob, object: Some(Arc::clone(&path)) });
+        live.insert(path, (stamp, Arc::downgrade(&image)));
+        image
+    }
+}
+
+impl Drop for BlobImage {
+    fn drop(&mut self) {
+        let Some(path) = self.object.as_deref() else { return; };
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        // A racing publisher can already have replaced this registration.
+        if live.get(path).is_some_and(|(_, weak)| std::ptr::eq(weak.as_ptr(), self)) {
+            live.remove(path);
+            if live.capacity() > 32 && live.len() < live.capacity() / 4 {
+                live.shrink_to_fit();
+            }
+        }
+    }
+}
+
+fn read_object(path: &Path, id: &Digest) -> Option<Arc<BlobImage>> {
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    let stamp = Stamp::of(&metadata);
+    if let Some(stamp) = stamp && let Some(image) = BlobImage::lookup(path, stamp) {
+        return Some(image);
+    }
+    // Record this before reading. On a warm object even a coarse filesystem
+    // cannot give a concurrent in-place write this earlier ctime tick. Publishing
+    // under the observed stamp is then safe: a changed file won't hit that key.
+    let past_tick = stamp.is_some_and(Stamp::past_write_tick);
+    let size = usize::try_from(metadata.len()).ok()?;
+    let end = size.checked_sub(40)?;
+    u32::try_from(end).ok()?; // Blob offsets are u32s.
+    // Read the complete regular-file extent plus room to detect growth in the same
+    // syscall. fs::read reserves exactly the stat size, then makes another read at EOF.
+    let limit = size.checked_add(1)?;
+    let mut bytes = Vec::<u8>::new();
+    bytes.try_reserve_exact(limit).ok()?;
+    loop {
+        let at = bytes.len();
+        let request = (limit - at).min(libc::c_int::MAX as usize);
+        // SAFETY: the fd stays open and `request` fits the vector's spare capacity.
+        let n = unsafe { libc::read(file.as_raw_fd(), bytes.spare_capacity_mut().as_mut_ptr().cast(), request) };
+        if n < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted { continue; }
+            return None;
+        }
+        if n == 0 {
+            if at != size { return None; }
+            break;
+        }
+        let n = n as usize;
+        // SAFETY: read initialized these n <= request bytes.
+        unsafe { bytes.set_len(at + n) };
+        if bytes.len() > size { return None; }
+        if bytes.len() == size && n < request { break; }
+    }
     let (data, trailer) = bytes.split_at(end);
     if trailer[..32] != *id || trailer[32..] != cache::checksum(data).to_le_bytes() { return None; }
     bytes.truncate(end);
-    Blob::new(bytes).ok()
+    let blob = Blob::new(bytes).ok()?;
+    Some(if let Some(stamp) = stamp
+        && (past_tick || file.metadata().ok().as_ref().and_then(Stamp::of) == Some(stamp))
+    {
+        BlobImage::publish(path, stamp, blob, true)
+    } else {
+        BlobImage::private(blob)
+    })
 }
 
-fn load_hit(vm: &mut VmThread, blob: Blob, object: &Path, path: &Path, filename: &str) -> PyResult<Gc<Code>> {
+fn load_hit(vm: &mut VmThread, blob: Arc<BlobImage>, object: &Path, path: &Path, filename: &str) -> PyResult<Gc<Code>> {
     bump(vm, &CACHE_HITS);
     if crate::program::flags(vm).verbose > 0 {
         eprintln!("# {} matches {}", object.display(), path.display());
@@ -180,8 +293,9 @@ pub(crate) fn compile_ts_module(
     let metadata = if source.is_none() { fs::metadata(path).ok() } else { None };
     let stamp = source.as_ref().and_then(|input| input.stamp).or_else(|| metadata.as_ref().and_then(Stamp::of));
     let index = stamp.and_then(|stamp| Index::new(&root, path, &recipe, stamp));
-    if let Some(id) = index.as_ref().and_then(Index::read) {
-        let object = object_path(&root, &id);
+    let indexed_id = index.as_ref().and_then(Index::read);
+    if let Some(id) = indexed_id {
+        let object = entry_path(&root, b'o', &id);
         if let Some(blob) = read_object(&object, &id) { return load_hit(vm, blob, &object, path, filename); }
     }
 
@@ -192,8 +306,9 @@ pub(crate) fn compile_ts_module(
     };
     let index = index.filter(|_| input.stamp.is_some());
     let id = digest(&[&recipe, &input.bytes]);
-    let object = object_path(&root, &id);
-    if let Some(blob) = read_object(&object, &id) {
+    let object = entry_path(&root, b'o', &id);
+    // If the index pointed to this ID, its object already failed validation or was missing.
+    if indexed_id != Some(id) && let Some(blob) = read_object(&object, &id) {
         if let Some(index) = &index && may_write_bytecode(vm) { index.write(&id); }
         return load_hit(vm, blob, &object, path, filename);
     }
@@ -209,7 +324,8 @@ pub(crate) fn compile_ts_module(
     bytes.extend_from_slice(&id);
     bytes.extend_from_slice(&sum.to_le_bytes());
     let fresh = USER_CACHE.as_deref().filter(|user| root.parent() == Some(*user) && !user.is_dir());
-    if write_atomically(&object, &bytes) {
+    let published = write_atomically(&object, &bytes);
+    if published.is_some() {
         if let Some(user) = fresh { prune_user_cache(user); }
         if let Some(index) = index { index.write(&id); }
         bump(vm, &CACHE_WRITES);
@@ -217,5 +333,58 @@ pub(crate) fn compile_ts_module(
     }
     bytes.truncate(end);
     let blob = Blob::new(bytes).map_err(|error| vm.rt.raise(Exc::SystemError, format_args!("{error}")))?;
-    code::load_named_blob(vm, blob, Some(filename))
+    let stamp = published.and_then(|file| file.metadata().ok()).as_ref().and_then(Stamp::of);
+    let image = if let Some(stamp) = stamp {
+        BlobImage::publish(&object, stamp, blob, false)
+    } else {
+        BlobImage::private(blob)
+    };
+    code::load_named_blob(vm, image, Some(filename))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_images_are_scoped_to_the_object_and_die_with_the_last_owner() {
+        let dir = std::env::temp_dir().join(format!("x2-live-image-{}-{}",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let a = dir.join("a");
+        let b = dir.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let id = digest(&[b"live-image"]);
+        let a = entry_path(&a, b'o', &id);
+        let b = entry_path(&b, b'o', &id);
+        let embedded = include_bytes!(concat!(env!("OUT_DIR"), "/_bootstrap_external.x2c"));
+        // SAFETY: this executable's build indexed this image.
+        let blob = unsafe { Blob::from_embedded(embedded) };
+        let mut object = blob.bytes().to_vec();
+        let sum = cache::checksum(&object);
+        object.extend_from_slice(&id);
+        object.extend_from_slice(&sum.to_le_bytes());
+        fs::write(&a, &object).unwrap();
+        fs::hard_link(&a, &b).unwrap(); // even file identity and digest match across roots
+
+        let first = read_object(&a, &id).unwrap();
+        assert!(Arc::ptr_eq(&first, &read_object(&a, &id).unwrap()));
+        assert!(!Arc::ptr_eq(&first, &read_object(&b, &id).unwrap()));
+
+        let replacement = dir.join("replacement");
+        fs::write(&replacement, b"broken").unwrap();
+        fs::rename(&replacement, &a).unwrap();
+        assert!(read_object(&a, &id).is_none());
+        fs::write(&replacement, object).unwrap();
+        fs::rename(&replacement, &a).unwrap();
+        let second = read_object(&a, &id).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        drop(first);
+        assert!(Arc::ptr_eq(&second, &read_object(&a, &id).unwrap()));
+        let weak = Arc::downgrade(&second);
+        drop(second);
+        assert!(weak.upgrade().is_none());
+        assert!(!LIVE.lock().unwrap().contains_key(a.as_path()));
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

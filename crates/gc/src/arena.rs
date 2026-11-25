@@ -343,7 +343,7 @@ impl Arena {
         }
         let marks = self.at_mut(MARKS, word);
         let unmarked = *marks & bit == 0;
-        *marks |= bit;
+        if unmarked { *marks |= bit; }
         if walk == Mark::Minor {
             *self.at_mut(OLD, word) |= bit;
         }

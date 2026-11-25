@@ -73,10 +73,13 @@ test("async setup registers a file onLoad after suspension; a declining onResolv
 	let resolved = false;
 	await plugin({ name: "file-loader", async setup(build) {
 		await Promise.resolve();
-		build.onResolve({ filter: /^\.\/fixtures\/plugin-file\.mjs$/ }, () => { resolved = true; });
-		build.onLoad({ namespace: "file", filter: /\/fixtures\/plugin-file\.mjs$/ }, ({ path }) => {
-			expect(path.startsWith("/")).toBe(true);
-			return { contents: "export const source = 'plugin';", loader: "js" };
+		build.onResolve({ filter: /^\.\/fixtures\/plugin-file\.mjs$/ }, () => {
+			resolved = true;
+			// The first file loader becomes eligible during this very resolution.
+			build.onLoad({ namespace: "file", filter: /\/fixtures\/plugin-file\.mjs$/ }, ({ path }) => {
+				expect(path.startsWith("/")).toBe(true);
+				return { contents: "export const source = 'plugin';", loader: "js" };
+			});
 		});
 	} });
 	expect((await import(relative)).source).toBe("plugin");

@@ -365,7 +365,9 @@ version guards hold nothing: `report_roots` leaves them out while no trace runs 
 under way, and `sweep_weak` flushes every trace when one of them died (the code is freed at
 once: nothing runs it), so an explicit `gc.collect()` sees no JIT-private strong roots. Automatic
 collections report them strongly (a flush there could cost an allocating program its traces
-again and again). After
+again and again). Once a minor has promoted a trace's embedded constants, later minors need
+not revisit that immutable slice. Majors still report strong constants both at the start and
+at the final rescan, including traces installed mid-cycle. After
 `WEAK_FLUSH_MAX` (32) such flushes, constants are held strongly for the rest of the run, so a
 program whose traced objects keep dying keeps its traces. The code objects traces start in
 stay strong.
@@ -690,8 +692,9 @@ now; a loop that runs past 4056 passes during an import is traced.
   short-run limit; `X2_JIT_TRACEMAX=N` / `X2_JIT_SIDEMAX=N` refuse installs after the first `N`
   traces / side traces (bisection); `X2_JIT_SKIPTRACE=N` refuses only the `N`th install (counted the same way);
   `X2_JIT_FASTMAX=N` gives no fast exit blocks to traces whose
-  id is above `N` (a trace with more than `FAST_EXITS_MAX` (64) exits never gets them: most of
-  its exits stay cold or grow side traces, and the blocks only grow the code); `X2_JIT_CALLGMAX=P` sets the recorder's quality gate (a trace with more than
+  id is above `N`. A snapshot with no referenced exit stub (e.g. its guard was folded away)
+  needs no fast block. A trace with more than `FAST_EXITS_MAX` (64) exits never gets them: most of
+  its exits stay cold or grow side traces, and the blocks only grow the code. `X2_JIT_CALLGMAX=P` sets the recorder's quality gate (a trace with more than
   `P` percent (default 50) of its recorded instructions run as `CALLG` steps, each step weighted
   as 4 instructions, is not installed: `mostly fallback`; a side or stitch trace only when it
   is nothing but `CALLG` steps).

@@ -73,6 +73,23 @@ actual filename to the root and deferred children at materialization. Thus relat
 stack traces, and introspection see this checkout, while a user literal equal to the old
 path is still the original literal. Normal marshal and embedded blobs keep their filenames.
 
+A warm object read reserves its stat extent plus one byte, so the usual read collects
+the body and trailer and checks the end without an extra EOF syscall. The reader still
+checks the ID, checksum, and strict blob framing. The root loader reuses the decoded
+unit header for its shell and its tables; children still defer table materialization.
+Views into the resulting immutable blob reuse the indexer's extent and reference
+checks rather than rescanning constant and keyword-name references while building tuples.
+
+A process shares an already validated, immutable image while deferred code shells still
+own it. The weak registry is keyed by the selected store's absolute object path (including
+its digest). A lookup opens the selected object and matches its file identity and timestamps;
+it does not reread or decode unchanged bytes. A warm object needs one `fstat`: the image
+is registered under that stamp, which a subsequent write cannot retain once the ctime
+tick has passed. A newly written object's stamp is checked again after reading. A different prefix or replaced
+object cannot supply an image just because its trailer claims the same source digest.
+Dropping the last owner removes that image's registration. Only bytecode bytes and their
+index are shared: each load still binds its own code tree, filename, strings and globals.
+
 ### JS/TS lookup before the code cache
 
 For extensionless imports, probe candidate paths in extension order without listing their

@@ -603,6 +603,15 @@ fn typescript_file_cache_reuses_and_invalidates_the_compiled_source() {
     assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
     assert_eq!(second.stdout, b"first\n");
     let object = ts_cache_hit(&second, &source).expect("cached entry");
+    // An otherwise intact, checksummed image must end at its trailer.
+    {
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&object).unwrap().write_all(&[0]).unwrap();
+    }
+    let extended = invoke();
+    assert_eq!(extended.stdout, b"first\n");
+    assert!(ts_cache_hit(&extended, &source).is_none());
+
     std::fs::write(&object, b"truncated object").expect("corrupt cache");
     let repaired = invoke();
     assert_eq!(repaired.stdout, b"first\n");
@@ -615,6 +624,25 @@ fn typescript_file_cache_reuses_and_invalidates_the_compiled_source() {
     assert!(changed.status.success(), "{}", String::from_utf8_lossy(&changed.stderr));
     assert_eq!(changed.stdout, b"other\n");
     assert!(ts_cache_hit(&changed, &source).is_none());
+}
+
+#[test]
+fn typescript_file_cache_live_copies_bind_separate_code_and_globals() {
+    let scratch = Scratch::new("ts_live_copies");
+    let source = "let n = 0; export function next() { return ++n; }\n\
+                  export function where() { return import.meta.path; }";
+    let a = scratch.write("a.ts", source);
+    let b = scratch.write("b.ts", source);
+    let main = scratch.write("main.ts", r#"
+const a = await import("./a.ts");
+const b = await import("./b.ts");
+console.log(a.next(), a.next(), b.next(), a.where(), b.where());
+"#);
+    let run = run_cached_ts(&main, &scratch.dir.join("cache"));
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(ts_cache_hit(&run, &b).is_some());
+    assert_eq!(String::from_utf8(run.stdout).unwrap(),
+        format!("1 2 1 {} {}\n", a.canonicalize().unwrap().display(), b.canonicalize().unwrap().display()));
 }
 
 #[test]

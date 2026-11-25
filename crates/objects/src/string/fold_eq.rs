@@ -48,14 +48,25 @@ const fn convert_unit(unit: u8, map: CaseMap) -> Option<u32> {
 
 /// `map(a) == map(b)` (`both`), else `map(a) == b`, for two Latin-1 strs, unit by unit and
 /// without allocating. Python's and JavaScript's conversions agree on Latin-1. `None` when
-/// either str is wider or an expanding unit decides the answer.
+/// either str is wider (unless its conversion is known unchanged) or an expanding
+/// unit decides the answer.
 pub fn latin1_case_eq(a: Gc<Str>, b: Gc<Str>, map: CaseMap, both: bool) -> Option<bool> {
+    // The normal case conversions cache this proof on immutable strings. Catalog
+    // names (and other already-normalized keys) need only an ordinary equality.
+    let unchanged = match map {
+        CaseMap::Lower => super::LOWER_UNCHANGED,
+        CaseMap::Upper => super::UPPER_UNCHANGED,
+        CaseMap::Fold => 0,
+    };
+    if a.state.get() & unchanged != 0 && (!both || b.state.get() & unchanged != 0) {
+        return Some(eq(a, b));
+    }
     let (left, right) = (a.narrow()?, b.narrow()?);
     let right_unit = |unit: u8| if both { convert_unit(unit, map) } else { Some(u32::from(unit)) };
     if left.len() != right.len() {
-        // One-to-one conversions keep the lengths apart.
-        let expands = |units: &[u8]| units.iter().any(|&unit| convert_unit(unit, map).is_none());
-        return (!expands(left) && !(both && expands(right))).then_some(false);
+        // Lowercase never expands a Latin-1 unit; only sharp S can expand in the
+        // other maps. A one-to-one conversion leaves the lengths apart.
+        return (map == CaseMap::Lower || !left.contains(&0xdf) && (!both || !right.contains(&0xdf))).then_some(false);
     }
     for (&x, &y) in left.iter().zip(right) {
         // Every earlier unit converted to one code point: a difference here is a

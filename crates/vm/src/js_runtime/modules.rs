@@ -356,7 +356,7 @@ pub(super) fn prologue(vm: &mut VmThread, meta: Value) -> PyResult<Value> {
         }
         set(rt, record, &data.stars, stars);
         set(rt, record, &data.requests, requests);
-        let count = tuple_items(requests).len();
+        let count = Gc::<Tuple>::downcast(requests).map_or(0, tuple::len);
         let linked = list::with_capacity(rt, count)?;
         roots.set(1, linked.value(rt));
         for _ in 0..count {
@@ -403,8 +403,13 @@ pub(super) fn link(vm: &mut VmThread, module: Value, index: Value) -> PyResult<V
         return Err(type_error(rt, "module request out of range"));
     }
     list::setitem(rt, linked, int_value(index as i64), module)?;
-    let Some(request) = tuple_items(data.requests.get()).get(index).copied() else { return Ok(Value::UNDEFINED) };
-    let [specifier, _, imports, reexports] = tuple_items(request)[..] else { return Ok(Value::UNDEFINED) };
+    // A module with N requests runs this intrinsic N times. Index its immutable
+    // compiler table in place rather than copying all N entries on every link.
+    let request = Gc::<Tuple>::downcast(data.requests.get())
+        .and_then(|requests| tuple::item_at(requests, index))
+        .and_then(Gc::<Tuple>::downcast);
+    let Some(request) = request else { return Ok(Value::UNDEFINED) };
+    let [specifier, _, imports, reexports] = *tuple::as_slice(&request) else { return Ok(Value::UNDEFINED) };
     if !is_namespace(module) {
         return Ok(Value::UNDEFINED);
     }

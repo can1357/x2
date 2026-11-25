@@ -14,6 +14,26 @@
 //! stays exact and exits there, and yields [`Folded::Fail`] (LuaJIT aborts the recording with
 //! `LJ_TRERR_GFAIL` at that point; [`Opt::failed`] remembers the first one).
 
+/// Compact opcode lists at compile time: the optimiser visits only matching chain heads.
+macro_rules! opcodes_where {
+    ($op:ident => $predicate:expr) => {{
+        const SELECTED: ([IrOp; IrOp::COUNT], usize) = {
+            let mut ops = IrOp::ALL;
+            let (mut i, mut n) = (0, 0);
+            while i < IrOp::COUNT {
+                let $op = ops[i];
+                if $predicate {
+                    ops[n] = $op;
+                    n += 1;
+                }
+                i += 1;
+            }
+            (ops, n)
+        };
+        SELECTED.0.split_at(SELECTED.1).0
+    }};
+}
+
 pub(crate) mod bigint;
 pub mod dce;
 pub mod defer;
@@ -26,6 +46,12 @@ pub mod pair;
 pub mod sink;
 
 use crate::ir::{IrBuf, IrError, IrIns, IrOp, IrRef, IrType};
+
+/// The most recent instruction with one of the opcodes `ops` (0 when none).
+#[inline]
+fn last_of(buf: &IrBuf, ops: &[IrOp]) -> u16 {
+    ops.iter().map(|op| buf.chain(*op).0).max().unwrap_or(0)
+}
 
 /// Which passes run (each a bit).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]

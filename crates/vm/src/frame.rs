@@ -186,7 +186,7 @@ pub unsafe fn report_stack(th: *mut Thread, roots: &mut Roots<'_>, margin: usize
             )
         });
         let code = function.code();
-        let known = code.live_top_at(pc);
+        let known = code.collector_live_top_at(pc);
         let live = known.unwrap_or_else(|| {
             // SAFETY: the header words exist.
             let info = FrameInfo::from_value(unsafe { header(base, INFO_SLOT) });

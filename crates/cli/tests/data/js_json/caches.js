@@ -8,6 +8,19 @@ for (let round = 0; round < 3; round++)
       docs.push(JSON.parse("{" + keys.map((k, i) => `"${k}": ${i * round}`).join(",") + "}"));
     }
 out.push(docs.length, JSON.stringify(docs[0]), JSON.stringify(docs[docs.length - 1]));
+// Repeated wider shapes get independent mutable rows. A duplicate overwrites
+// its value without moving its key, including after crossing the buffer limit.
+for (const width of [7, 8, 64, 65]) {
+    const parts = Array.from({length: width}, (_, i) => `"k${i}":"repeat"`);
+    const body = "{" + parts.join(",") + "}";
+    const duplicate = "{" + parts.join(",") + ',"k1":3}';
+    const rows = JSON.parse("[" + [body, body, body, duplicate, duplicate, body].join(",") + "]" + " ".repeat(2048));
+    rows[0].k0 = 1;
+    if (rows[1].k0 !== "repeat" || rows[5].k1 !== "repeat" ||
+        rows[4].k1 !== 3 || Object.keys(rows[3]).join() !== parts.map((_, i) => `k${i}`).join()) {
+        throw new Error(`wide JSON row ${width}`);
+    }
+}
 const geo = '{"type":"Feature","properties":{"name":"x"},"geometry":{"type":"Polygon","coordinates":[[1.5,2]]}}';
 const many = Array.from({ length: 4 }, () => JSON.parse(geo));
 out.push(JSON.stringify(many) === "[" + Array(4).fill(geo).join(",") + "]");

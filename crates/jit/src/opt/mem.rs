@@ -1114,6 +1114,11 @@ pub fn alias_blockers(buf: &IrBuf, calls: &[CallInfo], ins: IrIns) -> Vec<(IrRef
     Vec::new()
 }
 
+// Outside thread fields (which calls and allocations publish), these are the only operations
+// forward_load must inspect apart from the previous loads of the same opcode.
+const MEMORY_WRITES: &[IrOp] =
+    opcodes_where!(op => op.is_memory_store() || matches!(op, IrOp::CALLS | IrOp::CALLG | IrOp::LREV));
+
 /// The value of the load `ins` known from an earlier access to the same location, or `None`.
 ///
 /// The earlier store or load must have nothing between it and `ins` that may write the location
@@ -1156,10 +1161,25 @@ pub fn forward_load(
             _ => {}
         }
     }
-    let spared = spared_by(buf, loc);
     let floor = loc.anchor().max(IrRef::TH);
     let now = buf.nins();
     let mut r = now;
+    if life != Life::Thread {
+        let write = IrRef(super::last_of(buf, MEMORY_WRITES));
+        let limit = floor.max(write);
+        let mut load = buf.chain(ins.op());
+        while load > limit {
+            let other = buf.ins(load);
+            if other.op1 == ins.op1 && other.op2 == ins.op2 {
+                return adapt(buf, ins, value_memory, load);
+            }
+            load = IrRef(other.prev);
+        }
+        // Nothing after `write` could change the value. Include `write` itself in the
+        // original backwards walk: even a may-alias store can change its outcome.
+        r = IrRef(write.0 + 1);
+    }
+    let mut spared = None;
     // The value every store met so far that may write the location wrote: the search goes
     // on only for a store that does write it and wrote that same value (whichever of them
     // was the last, the memory holds it).
@@ -1198,7 +1218,9 @@ pub fn forward_load(
                 return Ok(None);
             }
             return adapt(buf, ins, value_memory, r);
-        } else if op.is_call_point() && kills(calls, life, other, spared) {
+        } else if op.is_call_point()
+            && kills(calls, life, other, *spared.get_or_insert_with(|| spared_by(buf, loc)))
+        {
             return Ok(None);
         }
     }

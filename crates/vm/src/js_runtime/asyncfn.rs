@@ -1149,8 +1149,13 @@ pub(super) fn import_awaitable(vm: &mut VmThread, request: [Value; 3]) -> PyResu
 fn js_import_async(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let vm = vm_of(rt);
     let target = promise::new_promise(vm)?;
-    let loaded = import_options_type(vm, arg(args, 2)).and_then(|with_type| {
+    let loaded = crate::scratch::rooted(vm, 2, |vm, roots| {
+        // Unlike a static import's native arguments, these can be fresh strings from
+        // an option getter or toString. Keep both alive while the resolver borrows them.
+        let with_type = import_options_type(vm, arg(args, 2))?;
+        roots.set(0, with_type);
         let specifier = super::js_to_string(&mut vm.rt, args[0])?;
+        roots.set(1, specifier);
         let request = [specifier, arg(args, 1), Value::UNDEFINED, with_type];
         host::load_deferring_evaluation(vm, |vm| super::import_specifier(&mut vm.rt, &request))
     });

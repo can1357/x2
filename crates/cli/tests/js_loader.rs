@@ -326,8 +326,13 @@ fn require_builtins_and_imported_files() {
     let scratch = Scratch::new("require_builtins_and_imported_files");
     scratch.write("data.json", "{\"name\":\"data\"}\n");
     scratch.write("data.toml", "title = \"t\"\n");
-    scratch.write("types.ts", "export type T = number;\n");
+    scratch.write("types.ts", "throw new Error('type-only dependency ran'); export type T = number;\n");
+    scratch.write("effect.ts", "console.log('empty re-export');\n");
+    scratch.write("mixed.ts", "console.log('mixed re-export'); export type T = number; export const n = 1;\n");
     scratch.write("typeonly.ts", r##"import type { T } from "./types.ts";
+export { type T as Renamed } from "./types.ts";
+export {} from "./effect.ts";
+export { type T as Mixed, n as value } from "./mixed.ts";
 const n: T = 1;
 console.log("typeonly.ts", typeof module, n);
 export type { T };
@@ -351,6 +356,8 @@ bun:fs ResolveMessage MODULE_NOT_FOUND
 node:nope ResolveMessage ERR_UNKNOWN_BUILTIN_MODULE
 true ["default","name"]
 true
+empty re-export
+mixed re-export
 typeonly.ts undefined 1
 "##);
 }

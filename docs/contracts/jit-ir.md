@@ -31,6 +31,8 @@ entry bytes `JLOOP = 0xe0`, `JENTER = 0xe1`.
   instruction slot at ref `r` and the 64-bit payload in the slot *below* it (`r - 1`, read as a
   raw `u64`). `KPRI` and `K32` take one slot (`K32` keeps its 32 bits in `op1 | op2 << 16`).
   Constants are interned: equal (op, type, payload) yields the same ref.
+  The verifier marks instruction slots in a bitmap as it checks the constants. Operand and
+  snapshot checks can then reject a payload or absent slot without rescanning the constants.
 - **CSE chains.** `prev` links each instruction to the previous instruction with the same
   opcode (`chain[op]` heads the list), as LuaJIT. After assembly `prev` is reused as
   `r: u8` (low byte, register or marker) and `s: u8` (high byte, spill slot): `r` is `0..=63`
@@ -2466,6 +2468,11 @@ Stores, allocations, `CALLA`/`CALLS`/`CALLG` and structural instructions are alw
 | store deferral (`opt::defer`) | `defer_stores(&mut buf) -> usize` | after sinking, before assembly (§5.10) |
 
 ### 11.1 Alias rules and their proof obligations (`opt::mem`)
+
+For a non-thread load, forwarding searches the suffix after the last scalar store, `LREV`,
+`CALLS` or `CALLG` using only the load's opcode chain. Nothing else in that suffix can change
+the location. At and before that boundary the full alias and call-effect checks still apply;
+thread fields use those checks throughout, since even a non-storing call may publish them.
 
 `opt::mem::alias_at(buf, a, b, at)` answers for the two locations as the instruction at `at`
 sees them; `alias` is the same without position facts (`at = None`). A `No` lets a load at

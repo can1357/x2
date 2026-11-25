@@ -16,7 +16,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,7 +39,7 @@ use crate::code::{self, Code};
 use crate::{StateKey, VmThread, import};
 
 mod ts_cache;
-pub(crate) use ts_cache::{TsInput, compile_ts_module};
+pub(crate) use ts_cache::{BlobImage, TsInput, compile_ts_module};
 
 /// Decodes source using the interpreter's codec registry and the entry point's policy.
 pub fn decode(
@@ -1670,7 +1670,7 @@ impl CacheEntry {
                 let user = USER_CACHE.as_deref();
                 let fresh =
                     user.is_some_and(|user| location.parent() == Some(user) && !user.is_dir());
-                let written = write_atomically(location, &bytes);
+                let written = write_atomically(location, &bytes).is_some();
                 if written
                     && fresh
                     && let Some(user) = user
@@ -1721,12 +1721,11 @@ fn may_write_bytecode(vm: &mut VmThread) -> bool {
 }
 
 /// Writes `bytes` to `target` through a temporary file in the same directory and a rename;
-/// creates the directory (`__pycache__` only one level deep). Failures leave nothing behind.
-fn write_atomically(target: &Path, bytes: &[u8]) -> bool {
+/// creates the directory (`__pycache__` only one level deep). Returns the published file
+/// so its caller can identify that inode without reopening a possibly replaced path.
+fn write_atomically(target: &Path, bytes: &[u8]) -> Option<File> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let Some(directory) = target.parent() else {
-        return false;
-    };
+    let directory = target.parent()?;
     let created = if directory
         .file_name()
         .is_some_and(|name| name == "__pycache__")
@@ -1738,11 +1737,9 @@ fn write_atomically(target: &Path, bytes: &[u8]) -> bool {
     } else {
         fs::create_dir_all(directory).is_ok()
     };
-    let Some(name) = target.file_name() else {
-        return false;
-    };
+    let name = target.file_name()?;
     if !created {
-        return false;
+        return None;
     }
     let temporary = directory.join(format!(
         ".{}.{}.{}.tmp",
@@ -1750,9 +1747,13 @@ fn write_atomically(target: &Path, bytes: &[u8]) -> bool {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    if fs::write(&temporary, bytes).is_ok() && fs::rename(&temporary, target).is_ok() {
-        return true;
+    let result = File::create(&temporary).and_then(|mut file| {
+        file.write_all(bytes)?;
+        fs::rename(&temporary, target)?;
+        Ok(file)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-    let _ = fs::remove_file(&temporary);
-    false
+    result.ok()
 }

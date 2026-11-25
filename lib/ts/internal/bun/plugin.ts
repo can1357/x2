@@ -15,12 +15,18 @@ type Receipt = { loader: string; contents?: string | ArrayBufferView; exports?: 
 const resolvers: HookMap = new Map();
 const loaders: HookMap = new Map();
 const modules = new Map<string, Callback>();
-let enabled = false;
+// -1 before registration and after clearAll; otherwise the published file capabilities.
+let installed = -1;
 
 function enable(id?: string): void {
 	// Supplying an ID also evicts an already loaded instance of builder.module(id).
-	if (!enabled || id !== undefined) enablePlugins(resolveHook, loadHook, id);
-	enabled = true;
+	// A named-namespace loader must not send every ordinary disk file through loadHook.
+	// Factories can claim ordinary IDs before either namespace's filter list.
+	const fileHooks = modules.size ? 3 : (resolvers.has("file") ? 1 : 0) | (loaders.has("file") ? 2 : 0);
+	if (fileHooks !== installed || id !== undefined) {
+		enablePlugins(resolveHook, loadHook, id, fileHooks);
+		installed = fileHooks;
+	}
 }
 
 function object(value: unknown): boolean {
@@ -87,8 +93,8 @@ function clearAll(): void {
 	resolvers.clear();
 	loaders.clear();
 	modules.clear();
-	if (enabled) enablePlugins();
-	enabled = false;
+	if (installed !== -1) enablePlugins();
+	installed = -1;
 }
 Object.defineProperty(plugin, "clearAll", { value: clearAll, enumerable: true, writable: true });
 

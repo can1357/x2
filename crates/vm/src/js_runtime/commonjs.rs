@@ -63,7 +63,7 @@ static NATIVE_FUNCTIONS: &[MethodDef] = &[
     // JavaScript (`internal:resolve-message`).
     MethodDef::method("resolve", NativeFn::Positional { min: 2, max: 3, f: loader::native_resolve }),
     MethodDef::method("resolveRequire", NativeFn::Positional { min: 3, max: 3, f: loader::native_resolve_require }),
-    MethodDef::method("enablePlugins", NativeFn::Positional { min: 0, max: 3, f: super::plugins::enable }),
+    MethodDef::method("enablePlugins", NativeFn::Positional { min: 0, max: 4, f: super::plugins::enable }),
     // No `NativeSig`: as `resolve`.
     MethodDef::method("resolveSync", NativeFn::Positional { min: 0, max: 2, f: loader::native_resolve_sync }),
     // No `NativeSig`: throws a `ResolveMessage` built by running JavaScript.
@@ -234,7 +234,7 @@ pub(super) fn bind(vm: &mut VmThread, filename: Value) -> PyResult<Value> {
 
 /// The natives of `internal:modules`: `run(filename)`, `builtin(name)`, the shared
 /// resolver's `resolveRequire(request, referrer, load)` (the canonical ID, `null`, or a loaded
-/// plugin's exports), `enablePlugins(resolveHook, loadHook, id?)` (installs runtime plugin
+/// plugin's exports), `enablePlugins(resolveHook, loadHook, id, fileHooks)` (installs runtime plugin
 /// callbacks), `resolveSync(specifier, from)` and `notFound(request, referrer, requireStack)`
 /// ([`loader`]), `loader(filename)` and `loadData(filename, loader)` (a file's Bun loader and
 /// a data file's value), `builtinModules()` and `isBuiltin(name)` (Bun's builtin names),

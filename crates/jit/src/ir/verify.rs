@@ -57,16 +57,24 @@ fn ensure(ok: bool, message: impl FnOnce() -> String) -> Res {
 /// Checks `buf`; with `calls`, call ids, argument counts, effects and result types are checked
 /// against the call table too.
 pub fn verify(buf: &IrBuf, calls: Option<&[CallInfo]>) -> Result<(), VerifyError> {
-    let consts = buf.const_refs();
-    let fail = |location| move |message| VerifyError { location, message };
-    for &r in &consts {
-        check_const(buf, r).map_err(fail(Location::Const(r)))?;
-    }
-    let checker = Checker {
-        buf,
-        consts: &consts,
-        calls,
+    // Only the first slot of a two-slot constant may be referenced. Build that index while
+    // checking the constants; both operands and snapshot entries query it throughout the trace.
+    let words = usize::from(REF_BIAS - buf.nk().0).div_ceil(64);
+    let mut inline = [0_u64; 4];
+    let mut large;
+    let consts = if words <= inline.len() {
+        &mut inline[..words]
+    } else {
+        large = vec![0_u64; words];
+        large.as_mut_slice()
     };
+    let fail = |location| move |message| VerifyError { location, message };
+    for r in buf.iter_consts() {
+        check_const(buf, r).map_err(fail(Location::Const(r)))?;
+        let slot = constant_index(r);
+        consts[slot / 64] |= 1_u64 << (slot % 64);
+    }
+    let checker = Checker { buf, consts, calls };
     let loop_ref = checker.find_loop().map_err(fail(Location::Trace))?;
     for r in buf.inst_refs() {
         checker
@@ -275,10 +283,15 @@ const fn is_ordered(t: IrType) -> bool {
 struct Checker<'a> {
     /// The trace.
     buf: &'a IrBuf,
-    /// Constant instruction slots.
-    consts: &'a [IrRef],
+    /// One bit per valid constant instruction start, indexed downwards from the bias.
+    consts: &'a [u64],
     /// The call table, when given.
     calls: Option<&'a [CallInfo]>,
+}
+
+/// Zero-based slot in the constant area. Called only for refs below the bias.
+fn constant_index(r: IrRef) -> usize {
+    usize::from(r.const_number() - 1)
 }
 
 impl Checker<'_> {
@@ -635,10 +648,17 @@ impl Checker<'_> {
         self.buf.ty(IrRef(r)).base()
     }
 
+    fn has_constant(&self, r: IrRef) -> bool {
+        let slot = constant_index(r);
+        self.consts
+            .get(slot / 64)
+            .is_some_and(|word| word & (1_u64 << (slot % 64)) != 0)
+    }
+
     /// A valid reference operand of the instruction at `at`.
     fn check_ref(&self, value: u16, at: IrRef) -> Res {
         if value < REF_BIAS {
-            ensure(self.consts.contains(&IrRef(value)), || {
+            ensure(self.has_constant(IrRef(value)), || {
                 format!("operand {value:#06x} is not a constant")
             })
         } else {
@@ -1408,7 +1428,7 @@ impl Checker<'_> {
         let (object, value) = (entry.store_object(), entry.value());
         for r in [object, value] {
             if r.is_const() {
-                ensure(self.consts.contains(&r), || {
+                ensure(self.has_constant(r), || {
                     "deferred store of no constant".to_owned()
                 })?;
             } else {
@@ -1469,7 +1489,7 @@ impl Checker<'_> {
     /// heap-typed constant or an instruction before the snapshot (jit-ir.md §5.8).
     fn check_gen_marker(&self, value: IrRef, ins: IrRef) -> Res {
         if value.is_const() {
-            ensure(self.consts.contains(&value), || {
+            ensure(self.has_constant(value), || {
                 "generator marker is not a constant".to_owned()
             })?;
         } else {
@@ -1490,7 +1510,7 @@ impl Checker<'_> {
     fn check_snap_value(&self, entry: SnapEntry, ins: IrRef, topslot: Option<u16>) -> Res {
         let value = entry.value();
         if value.is_const() {
-            ensure(self.consts.contains(&value), || {
+            ensure(self.has_constant(value), || {
                 "entry is not a constant".to_owned()
             })?;
         } else {
@@ -1959,6 +1979,21 @@ snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]\n\
         buf.kint(abi::Value::INT_MAX + 1).expect("room");
         let error = verify(&buf, None).expect_err("out of range");
         assert!(error.to_string().contains("KINT"));
+    }
+
+    #[test]
+    fn constant_references_must_name_headers_not_payloads() {
+        for count in [1, 130] {
+            let mut buf = IrBuf::new(1, 0, 0, 0);
+            let mut k = IrRef::NONE;
+            for value in 0..count {
+                k = buf.kint(value).unwrap();
+            }
+            let use_ = buf.emit(IrOp::USE, IrType::NIL, k.0, 0).unwrap();
+            assert_eq!(verify(&buf, None), Ok(()));
+            buf.ins_mut(use_).unwrap().op1 = k.0 - 1;
+            assert!(verify(&buf, None).unwrap_err().message.contains("not a constant"));
+        }
     }
 
     #[test]

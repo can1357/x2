@@ -159,6 +159,9 @@ pub trait Backend: Sized {
     /// Floating-point argument registers, in order.
     const ARG_FPR: &'static [Reg];
 
+    /// A conservative bitmap of the first 64 exit stubs referenced by the emitted code.
+    fn referenced_exits(&self) -> u64 { u64::MAX }
+
     /// The current position: the buffer offset of the most recently emitted code.
     fn pos(&self) -> usize;
     /// True once the code is within the red zone of the buffer's start, or the buffer has
@@ -374,6 +377,8 @@ pub struct Assembled {
     pub loop_start: Option<usize>,
     /// The runtime snapshot of every exit, by exit number.
     pub snapshots: Vec<ExitSnapshot>,
+    /// Bits of the first 64 stubs that may be reached, for fast exit block generation.
+    pub referenced_exits: u64,
     /// Every heap object the code or the snapshots embed (the trace roots them).
     pub roots: Vec<Value>,
     /// Where the code of each part starts, with [`Input::marks`].
@@ -1095,10 +1100,12 @@ pub fn assemble<B: Backend>(
         code_start: start,
         loop_start,
         snapshots,
+        referenced_exits: 0,
         roots,
         marks,
     };
     cx.be.finish(&mut assembled)?;
+    assembled.referenced_exits = cx.be.referenced_exits();
     Ok((assembled, cx.be))
 }
 

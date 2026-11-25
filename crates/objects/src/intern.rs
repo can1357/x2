@@ -210,24 +210,29 @@ pub fn intern_str(rt: &mut Rt, spelling: &str) -> PyResult<Value> {
 /// Every byte in `bytes` must be ASCII.
 pub unsafe fn intern_ascii(rt: &mut Rt, bytes: &[u8]) -> PyResult<Value> {
     let hash = crate::hashing::hash_bytes(rt, bytes);
-    let matches = |value| {
-        let text = Gc::<Str>::downcast(value).expect("interned string");
-        string::narrow_units(&text).map_or_else(
-            || string::code_points(text).eq(bytes.iter().copied().map(u32::from)),
-            |units| units == bytes,
-        )
-    };
-    if let Some(value) = rt.shared().interned.find(hash, matches) {
+    if let Some(value) = find_latin1(rt, bytes, hash) {
         return Ok(value);
     }
     let observed = rt.heap().alloc_observed();
     // SAFETY: caller contract.
     let value = unsafe { string::from_ascii_unchecked(rt, bytes) }?;
     // An allocation observer can have interned this spelling while creating the str.
-    if observed && let Some(other) = rt.shared().interned.find(hash, matches) {
+    if observed && let Some(other) = find_latin1(rt, bytes, hash) {
         return Ok(other);
     }
     insert(rt, Gc::downcast(value).expect("string constructor"), hash)
+}
+
+/// Looks up already-interned Latin-1 units using their keyed hash. No allocation,
+/// interning or guest code; an arbitrary input spelling need not enter the table.
+pub(crate) fn find_latin1(rt: &Rt, bytes: &[u8], hash: i64) -> Option<Value> {
+    rt.shared().interned.find(hash, |value| {
+        let text = Gc::<Str>::downcast(value).expect("interned string");
+        string::narrow_units(&text).map_or_else(
+            || string::code_points(text).eq(bytes.iter().copied().map(u32::from)),
+            |units| units == bytes,
+        )
+    })
 }
 
 /// Look up the canonical spelling without inserting/allocating (e.g. for a bounded

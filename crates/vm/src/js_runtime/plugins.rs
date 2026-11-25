@@ -19,17 +19,24 @@ use crate::state::VmThread;
 static RESOLVE: StateKey = StateKey::new("js.plugin.resolve");
 static LOAD: StateKey = StateKey::new("js.plugin.load");
 static MODULES: StateKey = StateKey::new("js.plugin.modules");
+/// Which file-namespace dispatches can succeed. Updated at registration, not from paths
+/// or filesystem state: a new hook/factory is effective even within another callback.
+static FILE_HOOKS: StateKey = StateKey::new("js.plugin.file_hooks");
+const FILE_RESOLVE: i64 = 1;
+const FILE_LOAD: i64 = 2;
 
 pub(super) fn enabled(vm: &VmThread) -> bool { !vm.state(&RESOLVE).is_unbound() }
 
 pub(super) fn enable(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let vm = vm_of(rt);
     if args.is_empty() {
-        for key in [&RESOLVE, &LOAD, &MODULES] { vm.set_state(key, Value::UNBOUND); }
+        for key in [&RESOLVE, &LOAD, &MODULES, &FILE_HOOKS] { vm.set_state(key, Value::UNBOUND); }
         return Ok(Value::UNDEFINED);
     }
-    if args.len() < 2 || !super::is_callable(&vm.rt, args[0]) || !super::is_callable(&vm.rt, args[1]) {
-        return Err(type_error(&mut vm.rt, "enablePlugins requires resolve and load functions"));
+    if args.len() != 4 || !super::is_callable(&vm.rt, args[0]) || !super::is_callable(&vm.rt, args[1])
+        || !args[3].is_int()
+    {
+        return Err(type_error(&mut vm.rt, "enablePlugins requires resolve and load functions and file hook flags"));
     }
     if let Some(cache) = Gc::<Dict>::exact(vm.state(&MODULES)) {
         if let Some(&id) = args.get(2).filter(|id| id.is_str()) {
@@ -41,6 +48,7 @@ pub(super) fn enable(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     vm.set_state(&RESOLVE, args[0]);
     vm.set_state(&LOAD, args[1]);
+    vm.set_state(&FILE_HOOKS, args[3]);
     Ok(Value::UNDEFINED)
 }
 
@@ -59,6 +67,17 @@ fn field(rt: &mut Rt, object: Value, key: &'static str) -> PyResult<Value> {
 }
 
 pub(super) fn resolve(vm: &mut VmThread, specifier: &str, from: &str) -> PyResult<Option<(String, String)>> {
+    if !specifier.contains(':') {
+        // Without a prefix only the file group or a registered factory can resolve it.
+        // Bun also skips extensionless relative imports (the last dot is followed by
+        // '/'), and a factory ID cannot start with '.'. Leave dotted paths and namespace
+        // prefixes to the full eligibility check, including file: URL decoding.
+        if vm.state(&FILE_HOOKS).as_int() & FILE_RESOLVE == 0
+            || (specifier.starts_with('.') && specifier.rsplit_once('.').is_some_and(|(_, suffix)| suffix.starts_with('/')))
+        {
+            return Ok(None);
+        }
+    }
     let hook = vm.state(&RESOLVE);
     abi::rooted(&mut vm.rt, 2, |rt, roots| {
         let specifier = new_str(rt, specifier)?;
@@ -91,6 +110,9 @@ fn set(rt: &mut Rt, entry: Gc<List>, index: usize, value: Value) -> PyResult<()>
 
 pub(super) fn load(vm: &mut VmThread, namespace: &str, path: &str, require: bool) -> PyResult<Option<Value>> {
     let Some(cache) = Gc::<Dict>::exact(vm.state(&MODULES)) else { return Ok(None) };
+    if namespace == "file" && vm.state(&FILE_HOOKS).as_int() & FILE_LOAD == 0 {
+        return Ok(None);
+    }
     let hook = vm.state(&LOAD);
     crate::scratch::rooted(vm, 6, |vm, roots| {
         let path_value = new_str(&mut vm.rt, path)?;

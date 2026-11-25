@@ -47,7 +47,7 @@ use std::sync::LazyLock;
 
 use abi::Value;
 
-use super::{Folded, MemOpt, OptFlags, StoreAction};
+use super::{Folded, MemOpt, OptFlags, StoreAction, last_of};
 use crate::ir::ops::{
     FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, UNBOX_INTS, XLOAD_READONLY, XLOAD_VOLATILE, conv_dst,
     conv_mode, conv_src,
@@ -503,10 +503,16 @@ fn finish(
     {
         return Ok(Folded::Drop);
     }
+    // Neither forwarding nor CSE may replace a volatile read.
+    if op == IrOp::POLL
+        || (op == IrOp::XLOAD && ins.op2 & XLOAD_VOLATILE != 0)
+        || (op == IrOp::FLOAD && ins.op2 == Field::ThPoll as u16)
+    {
+        return append(buf, ins).map(Folded::Ref);
+    }
     if class == OpClass::Load
         && op != IrOp::SLOAD
         && flags.contains(OptFlags::FWD)
-        && cse_floor(buf, ins).is_some()
         && let Some(mem) = mem
         && let Some(r) = mem.load(buf, ins)?
     {
@@ -538,8 +544,7 @@ fn finish(
     ) || op == IrOp::OBAR;
     if cse_able
         && flags.contains(OptFlags::CSE)
-        && let Some(floor) = cse_floor(buf, ins)
-        && let Some(r) = cse_find(buf, ins, floor)
+        && let Some(r) = cse_find(buf, ins, cse_floor(buf, ins))
     {
         // An earlier identical barrier or guard covers this one; every other instruction
         // (`CARG` included, nil-typed but referenced by its call) yields the earlier ref.
@@ -552,48 +557,19 @@ fn finish(
     append(buf, ins).map(Folded::Ref)
 }
 
-/// Compact opcode lists at compile time: FOLD visits only matching chain heads per load.
-macro_rules! opcodes_where {
-    ($op:ident => $predicate:expr) => {{
-        const SELECTED: ([IrOp; IrOp::COUNT], usize) = {
-            let mut ops = IrOp::ALL;
-            let (mut i, mut n) = (0, 0);
-            while i < IrOp::COUNT {
-                let $op = ops[i];
-                if $predicate {
-                    ops[n] = $op;
-                    n += 1;
-                }
-                i += 1;
-            }
-            (ops, n)
-        };
-        SELECTED.0.split_at(SELECTED.1).0
-    }};
-}
-
 const COLLECTING: &[IrOp] = opcodes_where!(op => op.may_collect());
 const CLOBBERS: &[IrOp] =
     opcodes_where!(op => op.may_collect() || op.is_memory_store() || matches!(op, IrOp::LREV));
-
-/// The most recent instruction with one of the opcodes `ops` (0 when none).
-fn last_of(buf: &IrBuf, ops: &[IrOp]) -> u16 {
-    ops.iter().map(|op| buf.chain(*op).0).max().unwrap_or(0)
-}
 
 /// A write barrier cannot cover a later iteration or survive a collection.
 fn last_gc_step(buf: &IrBuf) -> u16 {
     buf.chain(IrOp::LOOP).0.max(last_of(buf, COLLECTING))
 }
 
-/// The lowest ref an earlier copy of `ins` may have to replace it, or `None` when `ins` is
-/// never CSE'd (module docs).
-fn cse_floor(buf: &IrBuf, ins: IrIns) -> Option<u16> {
+/// The lowest ref an earlier copy of nonvolatile `ins` may have to replace it (module docs).
+fn cse_floor(buf: &IrBuf, ins: IrIns) -> u16 {
     let readonly_field = || Field::from_u16(ins.op2).is_some_and(Field::readonly);
-    Some(match ins.op() {
-        IrOp::POLL => return None,
-        IrOp::XLOAD if ins.op2 & XLOAD_VOLATILE != 0 => return None,
-        IrOp::FLOAD if ins.op2 == Field::ThPoll as u16 => return None,
+    match ins.op() {
         IrOp::SLOAD => last_of(buf, &[IrOp::CALLG, IrOp::CALLS]),
         IrOp::FLOAD if readonly_field() => last_of(buf, COLLECTING),
         IrOp::XLOAD if ins.op2 & XLOAD_READONLY != 0 => last_of(buf, COLLECTING),
@@ -607,7 +583,7 @@ fn cse_floor(buf: &IrBuf, ins: IrIns) -> Option<u16> {
         IrOp::OBAR => last_gc_step(buf),
         IrOp::CARG => buf.chain(IrOp::LOOP).0,
         _ => 0,
-    })
+    }
 }
 
 /// An earlier instruction identical to `ins` (opcode, operands, base type) above both

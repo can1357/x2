@@ -223,6 +223,11 @@ omp cannot load without these:
 - **ESM semantics.** Live bindings. x2 currently copies values for re-exports and `export … from`.
   Cyclic module graphs, ESM/CJS interop as Bun does it (`require` of ESM, `module.exports` ↔
   `default`), and dynamic `import()`.
+- **Type-only requests.** `export { type T } from "m"` has no runtime dependency;
+  `export {} from "m"` still evaluates `m`, and a mixed re-export links its value names.
+- **Runtime plugins.** File dispatch starts when a file-namespace hook or virtual factory
+  can use it. Named-namespace hooks alone do not intercept disk files. Registration and
+  `clearAll()` take effect immediately; no resolution answers are cached.
 - **Resolution.**
   - `node_modules` with the hoisted linker, workspaces, `package.json` `exports`/`imports`
     with the `bun` condition.
@@ -323,8 +328,10 @@ are not interchangeable.
 `Bun.deepEquals` and the named `deepEquals` export are the same native function. A named
 import binds to the native module so it sees replacements without resolving the re-export
 on every call. The comparator walks
-plain data, cycles, Map/Set entries and private binary views directly; comparisons that
-need JS property access or Python equality use the shared semantic comparator. `bun:test`
+plain data, cycles, Map/Set entries and private binary views directly. Non-enumerable
+symbol data properties of an ordinary record are skipped in enumeration, but still answer
+a loose lookup from a visible symbol on the other side. Comparisons that need JS property
+access or Python equality use the shared semantic comparator. `bun:test`
 still interprets asymmetric matchers. Run `target/release/x2 bench/bun_deep_equals.js`
 to time equal and late-unequal pairs without including object construction.
 
