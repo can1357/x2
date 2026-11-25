@@ -59,8 +59,8 @@ fn has_mnemonic(text: &str, mnemonic: &str) -> bool {
     has(text, |insn| insn.split_whitespace().next() == Some(mnemonic))
 }
 
-/// No undecodable bytes; every function keeps an `rbp` frame and returns; every trampoline
-/// returns.
+/// No undecodable bytes. The functions in these fixtures reserve frame slots and return;
+/// every trampoline returns too.
 fn check_well_formed(text: &str, features: CpuFeatures) {
     let unknown: Vec<&str> = text.lines().filter(|line| line.contains(".byte")).collect();
     assert!(

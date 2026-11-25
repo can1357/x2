@@ -457,7 +457,7 @@ struct FuncValidator<'c, 'm> {
     scratch: Vec<Operand>,
     /// Highest `vals.len()` seen in the current body.
     max_depth: usize,
-    /// Whether the current body calls (directly, indirectly, or through a runtime helper).
+    /// Whether the body must be assumed to make a call for frame-elision purposes.
     has_calls: bool,
 }
 
@@ -941,7 +941,10 @@ impl<'c, 'm> FuncValidator<'c, 'm> {
                 Some(false) => {
                     return Err(format!("undeclared function reference {func}").into());
                 }
-                Some(true) => self.push_val(FuncRef),
+                Some(true) => {
+                    self.has_calls = true;
+                    self.push_val(FuncRef);
+                }
             },
 
             // ── Parametric ───────────────────────────────────────────────────
@@ -977,10 +980,12 @@ impl<'c, 'm> FuncValidator<'c, 'm> {
             // ── Table ────────────────────────────────────────────────────────
             Op::TableGet(idx) => {
                 let elem = self.table(*idx)?.elem;
+                self.has_calls = true;
                 self.unop(I32, elem)?;
             }
             Op::TableSet(idx) => {
                 let elem = self.table(*idx)?.elem;
+                self.has_calls = true;
                 self.pop_expect(elem)?;
                 self.pop_expect(I32)?;
             }
@@ -1117,7 +1122,12 @@ impl<'c, 'm> FuncValidator<'c, 'm> {
             }
 
             // ── Arithmetic ───────────────────────────────────────────────────
-            Op::I32Clz | Op::I32Ctz | Op::I32Popcnt => self.unop(I32, I32)?,
+            Op::I32Clz | Op::I32Ctz => self.unop(I32, I32)?,
+            Op::I32Popcnt => {
+                // The x86-64 baseline can call a helper without POPCNT support.
+                self.has_calls = true;
+                self.unop(I32, I32)?;
+            }
             Op::I32Add
             | Op::I32Sub
             | Op::I32Mul
@@ -1133,7 +1143,11 @@ impl<'c, 'm> FuncValidator<'c, 'm> {
             | Op::I32ShrU
             | Op::I32Rotl
             | Op::I32Rotr => self.binop(I32, I32)?,
-            Op::I64Clz | Op::I64Ctz | Op::I64Popcnt => self.unop(I64, I64)?,
+            Op::I64Clz | Op::I64Ctz => self.unop(I64, I64)?,
+            Op::I64Popcnt => {
+                self.has_calls = true;
+                self.unop(I64, I64)?;
+            }
             Op::I64Add
             | Op::I64Sub
             | Op::I64Mul
@@ -1149,13 +1163,12 @@ impl<'c, 'm> FuncValidator<'c, 'm> {
             | Op::I64ShrU
             | Op::I64Rotl
             | Op::I64Rotr => self.binop(I64, I64)?,
-            Op::F32Abs
-            | Op::F32Neg
-            | Op::F32Ceil
-            | Op::F32Floor
-            | Op::F32Trunc
-            | Op::F32Nearest
-            | Op::F32Sqrt => self.unop(F32, F32)?,
+            Op::F32Abs | Op::F32Neg | Op::F32Sqrt => self.unop(F32, F32)?,
+            Op::F32Ceil | Op::F32Floor | Op::F32Trunc | Op::F32Nearest => {
+                // The x86-64 baseline can call a helper without SSE4.1 support.
+                self.has_calls = true;
+                self.unop(F32, F32)?;
+            }
             Op::F32Add
             | Op::F32Sub
             | Op::F32Mul
@@ -1163,13 +1176,11 @@ impl<'c, 'm> FuncValidator<'c, 'm> {
             | Op::F32Min
             | Op::F32Max
             | Op::F32Copysign => self.binop(F32, F32)?,
-            Op::F64Abs
-            | Op::F64Neg
-            | Op::F64Ceil
-            | Op::F64Floor
-            | Op::F64Trunc
-            | Op::F64Nearest
-            | Op::F64Sqrt => self.unop(F64, F64)?,
+            Op::F64Abs | Op::F64Neg | Op::F64Sqrt => self.unop(F64, F64)?,
+            Op::F64Ceil | Op::F64Floor | Op::F64Trunc | Op::F64Nearest => {
+                self.has_calls = true;
+                self.unop(F64, F64)?;
+            }
             Op::F64Add
             | Op::F64Sub
             | Op::F64Mul

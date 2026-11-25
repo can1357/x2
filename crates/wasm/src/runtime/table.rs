@@ -81,7 +81,7 @@ impl Table {
         self.max
     }
 
-    /// The live view AOT code reads (`call_indirect`, `table.size`).
+    /// The live view AOT code reads (`call_indirect`, `table.size`, and private `table.get`).
     ///
     /// The pointer stays valid for the table's lifetime; AOT code only reads through it and
     /// every write goes through this type's methods.

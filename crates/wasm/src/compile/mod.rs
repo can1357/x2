@@ -16,7 +16,19 @@ use core::fmt::Write as _;
 
 use isa::Decoded;
 
-use crate::types::{ArchFeatures, CompileError, CompiledArtifact, Module, TargetArch, ValidatedModule};
+use crate::types::{
+    ArchFeatures, CompileError, CompiledArtifact, ExportKind, Module, TargetArch, ValidatedModule,
+};
+
+/// Whether the validated table index denotes a defined, unexported table. Its descriptor
+/// can be read inline at each access: no embedder borrow or other instance can mutate it.
+fn is_private_table(module: &Module, table_idx: u32) -> bool {
+    table_idx as usize >= module.num_imported_tables()
+        && !module
+            .exports
+            .iter()
+            .any(|export| export.kind == ExportKind::Table && export.index == table_idx)
+}
 
 /// Compiles `module` for `arch` using the extensions in `features`.
 ///

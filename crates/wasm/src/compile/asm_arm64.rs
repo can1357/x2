@@ -321,11 +321,16 @@ impl Arm64Buf {
         self.ldr_literal_fp(rd, label)
     }
 
-    /// Sets the single register `rd` to the bit pattern `bits` (`movi` for 0, else `w16` +
-    /// `fmov sd, w16`: one to three instructions, never out of range). Clobbers `x16`.
+    /// Sets the single register `rd` to the bit pattern `bits` (`movi` for 0, immediate
+    /// `fmov` when encodable, otherwise a bit copy from `w16`). May clobber `x16`.
     pub fn load_f32_const(&mut self, rd: Fpr, bits: u32) -> Result<(), CompileError> {
         if bits == 0 {
             return self.emit_res(enc::movi(rd, 0));
+        }
+        // The single form shares the double form's imm8; only the `ftype` bit differs.
+        if let Ok(word) = enc::fmov_imm(rd, f64::from(f32::from_bits(bits)).to_bits()) {
+            self.emit(word & !(1 << 22));
+            return Ok(());
         }
         self.load_imm64(SCRATCH0, u64::from(bits))?;
         self.emit_res(enc::fmov_s_from_gpr(rd, SCRATCH0))
@@ -394,6 +399,97 @@ impl Arm64Buf {
     fn bound(&self, label: Label) -> Result<usize, CompileError> {
         self.label_pos_words(label)
             .ok_or_else(|| self.internal(&format!("label {} used but never bound", label.0)))
+    }
+
+    /// Rotate counted loops before the caller records the function's executable length.
+    pub fn rotate_compare_tests(&mut self) {
+        let mut rotations = Vec::new();
+        for fixup in &self.fixups {
+            if !matches!(fixup.kind, FixupKind::Branch) || self.words[fixup.at] >> 26 != 0b000101 {
+                continue;
+            }
+            let Some(head) = self.label_pos_words(fixup.label) else { continue };
+            if head + 1 >= fixup.at {
+                continue;
+            }
+            let cmp = self.words[head];
+            // CMP/CMN are flag-setting ADD/SUB with Rd = ZR (shifted GPR or immediate).
+            if cmp & 0x3f20_001f != 0x2b00_001f && cmp & 0x3f80_001f != 0x3100_001f {
+                continue;
+            }
+            let branch = self.words[head + 1];
+            if branch & 0xff00_0010 != 0x5400_0000 || branch & 0xf >= 14 {
+                continue;
+            }
+            let Ok(i) = self.fixups.binary_search_by_key(&(head + 1), |f| f.at) else { continue };
+            let exit = self.fixups[i];
+            if !matches!(exit.kind, FixupKind::Branch)
+                || self.label_pos_words(exit.label) != Some(fixup.at + 1)
+            {
+                continue;
+            }
+            rotations.push((fixup.at, head, cmp, branch ^ 1));
+        }
+        if rotations.is_empty() {
+            return;
+        }
+
+        let mut bound: Vec<_> = self.labels.iter().flatten().copied().collect();
+        bound.sort_unstable();
+        rotations.retain(|&(_, head, _, _)| bound.binary_search(&(head + 1)).is_err());
+        if rotations.is_empty() {
+            return;
+        }
+
+        let shift_word = |at| at + rotations.partition_point(|&(pos, ..)| pos <= at);
+        let shift_label = |at| at + rotations.partition_point(|&(pos, ..)| pos < at);
+        let new_end = self.words.len() + rotations.len();
+        // Unbound references here are jump tables or literals. Include the pool's alignment
+        // word in the upper bound, and skip the optimization if insertion might overflow.
+        let upper = new_end + self.pool.len() * 2 + 1
+            + self.jump_tables.iter().map(|t| t.targets.len()).sum::<usize>();
+        for fixup in &self.fixups {
+            let at = shift_word(fixup.at);
+            if let Some(target) = self.label_pos_words(fixup.label) {
+                let delta = (shift_label(target) as i64 - at as i64) * 4;
+                if self.patched(*fixup, delta).is_err() {
+                    return;
+                }
+            } else if !matches!(fixup.kind, FixupKind::Branch)
+                && ((upper - at) as i64) * 4 >= enc::BCOND_RANGE
+            {
+                return;
+            }
+        }
+        for &(at, head, _, branch) in &rotations {
+            let delta = (shift_label(head + 2) as i64 - shift_word(at) as i64) * 4;
+            if enc::with_branch_offset(branch, delta).is_err() {
+                return;
+            }
+        }
+
+        for label in self.labels.iter_mut().flatten() {
+            *label = shift_label(*label);
+        }
+        for (at, _) in &mut self.call_fixups {
+            *at = shift_word(*at);
+        }
+        for fixup in &mut self.fixups {
+            if let Ok(i) = rotations.binary_search_by_key(&fixup.at, |&(at, ..)| at) {
+                let target = shift_label(rotations[i].1 + 2);
+                fixup.label = Label(u32::try_from(self.labels.len()).expect("too many labels"));
+                self.labels.push(Some(target));
+            }
+            fixup.at = shift_word(fixup.at);
+        }
+        let mut end = self.words.len();
+        self.words.resize(new_end, 0);
+        for (i, &(at, _, cmp, branch)) in rotations.iter().enumerate().rev() {
+            self.words.copy_within(at..end, at + i + 1);
+            self.words[at + i] = cmp;
+            self.words[at + i + 1] = branch;
+            end = at;
+        }
     }
 
     /// Move a loop-header register test to the back edge when its exit is the back edge's
@@ -644,10 +740,10 @@ mod tests {
         buf.load_imm64(x(9), u64::MAX).unwrap();
         buf.load_imm64(x(10), 0x1234_5678_9abc_def0).unwrap();
         let words = buf.words().to_vec();
-        assert_eq!(words.len(), 1 + 2 + 1 + 4);
+        assert_eq!(words.len(), 1 + 1 + 1 + 4);
         assert!(decode(words[0], 0).text.starts_with("movi d7"));
-        assert_eq!(decode(words[2], 0).text, "fmov s8, w16");
-        assert_eq!(decode(words[3], 0).text, "mov x9, #18446744073709551615");
+        assert_eq!(words[1], 0x1e2f_1008, "fmov s8, #1.5");
+        assert_eq!(decode(words[2], 0).text, "mov x9, #18446744073709551615");
         let (code, _) = buf.finish_function().unwrap();
         assert_eq!(code.len(), 32);
     }

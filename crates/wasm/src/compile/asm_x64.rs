@@ -44,6 +44,24 @@ struct X64Fixup {
     label: Label,
 }
 
+/// A loop-header TEST/CMP immediately followed by a conditional exit.
+#[derive(Clone, Copy, Debug)]
+struct LoopTest {
+    head: usize,
+    branch: usize,
+    body: usize,
+    cond: Cond,
+    exit: Label,
+}
+
+/// The emitted back jump at the current end of the buffer, if it has a simple header.
+#[derive(Clone, Copy, Debug)]
+struct LoopBackEdge {
+    at: usize,
+    end: usize,
+    test: LoopTest,
+}
+
 /// A `br_table` jump table: 32-bit signed byte offsets from `label` to each target.
 #[derive(Clone, Debug)]
 struct X64JumpTable {
@@ -51,31 +69,19 @@ struct X64JumpTable {
     targets: Box<[Label]>,
 }
 
-/// One encoded instruction: `bytes[start..]`.
-struct Encoded {
-    bytes: [u8; SCRATCH_BYTES],
-    start: usize,
-}
-
-impl Encoded {
-    fn code(&self) -> &[u8] {
-        &self.bytes[self.start..]
-    }
-}
-
 /// Runs `f` on an emitter whose next instruction ends at execution address `end`, returning
-/// what `f` returned and the bytes it placed.
-///
-/// # Panics
-/// When the code `f` emits does not fit the scratch buffer.
-fn encode<R>(end: u64, f: impl FnOnce(&mut Emitter<'_>) -> R) -> (R, Encoded) {
-    let mut bytes = [0u8; SCRATCH_BYTES];
-    let mut emitter = Emitter::new(&mut bytes, end.wrapping_sub(SCRATCH_BYTES as u64));
+/// what `f` returned and the start of the bytes it placed in the reusable scratch buffer.
+fn encode<R>(
+    scratch: &mut [u8; SCRATCH_BYTES],
+    end: u64,
+    f: impl FnOnce(&mut Emitter<'_>) -> R,
+) -> (R, usize) {
+    let mut emitter = Emitter::new(scratch, end.wrapping_sub(SCRATCH_BYTES as u64));
     let value = f(&mut emitter);
     let start = emitter
         .finish()
         .expect("x64 instruction exceeds the scratch buffer");
-    (value, Encoded { bytes, start })
+    (value, start)
 }
 
 /// The 64-bit pattern holding `bits` in both 32-bit halves.
@@ -87,9 +93,17 @@ const fn splat32(bits: u32) -> u64 {
 #[derive(Clone, Debug, Default)]
 pub struct X64Buf {
     bytes: Vec<u8>,
+    scratch: [u8; SCRATCH_BYTES],
     /// Byte offset of each bound label.
     labels: Vec<Option<usize>>,
     fixups: Vec<X64Fixup>,
+    loop_head: Option<usize>,
+    /// End of a copyable TEST/CMP emitted at `loop_head`.
+    loop_test_end: Option<usize>,
+    loop_tests: Vec<LoopTest>,
+    loop_back_edge: Option<LoopBackEdge>,
+    /// Labels bound consecutively at the same tail position.
+    tail_labels: Vec<Label>,
     pool: Vec<(Label, u64)>,
     pool_index: HashMap<u64, Label>,
     jump_tables: Vec<X64JumpTable>,
@@ -143,7 +157,59 @@ impl X64Buf {
     /// Binds `label` to the current position.
     pub fn bind_label(&mut self, label: Label) {
         debug_assert!(self.labels[label.index()].is_none(), "label bound twice");
+        let pos = self.bytes.len();
+        if self.tail_labels.first().and_then(|&l| self.label_pos(l)) != Some(pos) {
+            self.tail_labels.clear();
+        }
+        if let Some(edge) = self.loop_back_edge
+            && edge.end == pos && edge.test.exit == label
+        {
+            if self.rotate_loop(edge) {
+                for &alias in &self.tail_labels {
+                    self.labels[alias.index()] = Some(self.bytes.len());
+                }
+                if self.loop_head == Some(pos) {
+                    self.loop_head = Some(self.bytes.len());
+                }
+            }
+            self.loop_back_edge = None;
+        }
         self.labels[label.index()] = Some(self.bytes.len());
+        self.tail_labels.push(label);
+    }
+
+    /// Binds the start of a loop. If a test starts at this position, it may be rotated.
+    pub fn bind_loop_header(&mut self, label: Label) {
+        self.bind_label(label);
+        self.loop_head = Some(self.bytes.len());
+        self.loop_test_end = None;
+    }
+
+    /// Marks a TEST/CMP with non-PC-relative operands, whose bytes are safe to copy.
+    pub fn mark_test(&mut self, start: usize) {
+        if self.loop_head == Some(start) {
+            self.loop_test_end = Some(self.bytes.len());
+        }
+    }
+
+    /// Leave the entry test in place and replace the back jump with a copy of the test
+    /// and an inverted branch to the body. The loop exit is the back edge's fallthrough.
+    fn rotate_loop(&mut self, edge: LoopBackEdge) -> bool {
+        let LoopTest { head, branch, body, cond, .. } = edge.test;
+        let jcc = edge.at + (branch - head);
+        let short = i8::try_from(body as i64 - (jcc as i64 + 2));
+        let near = i32::try_from(body as i64 - (jcc as i64 + 6));
+        if short.is_err() && near.is_err() {
+            return false;
+        }
+        self.bytes.truncate(edge.at);
+        self.bytes.extend_from_within(head..branch);
+        if let Ok(rel) = short {
+            self.emit(|e| e.jcc_rel8(cond.invert(), rel));
+        } else {
+            self.emit(|e| e.jcc_rel32(cond.invert(), near.unwrap()));
+        }
+        true
     }
 
     /// The byte offset `label` is bound to, if bound.
@@ -173,8 +239,8 @@ impl X64Buf {
     /// # Panics
     /// When the encoded bytes exceed the 32-byte scratch buffer.
     pub fn emit(&mut self, f: impl FnOnce(&mut Emitter<'_>)) {
-        let ((), encoded) = encode(0, f);
-        self.bytes.extend_from_slice(encoded.code());
+        let ((), start) = encode(&mut self.scratch, 0, f);
+        self.bytes.extend_from_slice(&self.scratch[start..]);
     }
 
     /// Appends raw bytes.
@@ -189,19 +255,19 @@ impl X64Buf {
         end: usize,
         f: impl FnOnce(&mut Emitter<'_>) -> Result<(), EmitError>,
     ) -> Result<(), CompileError> {
-        let (res, encoded) = encode(end as u64, f);
+        let (res, start) = encode(&mut self.scratch, end as u64, f);
         res.map_err(|error| self.emit_error(error))?;
-        debug_assert_eq!(self.bytes.len() + encoded.code().len(), end);
-        self.bytes.extend_from_slice(encoded.code());
+        let code = &self.scratch[start..];
+        debug_assert_eq!(self.bytes.len() + code.len(), end);
+        self.bytes.extend_from_slice(code);
         Ok(())
     }
 
     /// Appends a `rel32` branch encoded by `f` and records its fixup to `label`.
     fn emit_rel32(&mut self, label: Label, f: impl FnOnce(&mut Emitter<'_>) -> Fixup) {
-        let (fixup, encoded) = encode(0, f);
-        let start = self.bytes.len();
-        let field = start + (fixup.field() - encoded.start);
-        self.bytes.extend_from_slice(encoded.code());
+        let (fixup, start) = encode(&mut self.scratch, 0, f);
+        let field = self.bytes.len() + (fixup.field() - start);
+        self.bytes.extend_from_slice(&self.scratch[start..]);
         self.fixups.push(X64Fixup {
             field,
             end: field + 4,
@@ -215,16 +281,25 @@ impl X64Buf {
     /// `jmp label`: `rel8` when the label is bound and in reach, else `rel32`.
     pub fn jmp(&mut self, label: Label) -> Result<(), CompileError> {
         let start = self.bytes.len();
-        match self.label_pos(label) {
+        let target = self.label_pos(label);
+        match target {
             Some(target) if i8::try_from(target as i64 - (start as i64 + 2)).is_ok() => {
-                self.emit_ending_at(start + 2, |e| e.jmp(target as u64))
+                self.emit_ending_at(start + 2, |e| e.jmp(target as u64))?;
             }
-            Some(target) => self.emit_ending_at(start + 5, |e| e.jmp32(target as u64)),
-            None => {
-                self.emit_rel32(label, |e| e.jmp32_fixup());
-                Ok(())
-            }
+            Some(target) => self.emit_ending_at(start + 5, |e| e.jmp32(target as u64))?,
+            None => self.emit_rel32(label, |e| e.jmp32_fixup()),
         }
+        if let Some(head) = target
+            && let Ok(i) = self.loop_tests.binary_search_by_key(&head, |t| t.head)
+            && self.loop_tests[i].body < start
+        {
+            self.loop_back_edge = Some(LoopBackEdge {
+                at: start,
+                end: self.bytes.len(),
+                test: self.loop_tests[i],
+            });
+        }
+        Ok(())
     }
 
     /// `jcc label`: `rel8` when the label is bound and in reach, else `rel32`.
@@ -237,6 +312,17 @@ impl X64Buf {
             Some(target) => self.emit_ending_at(start + 6, |e| e.jcc32(cond, target as u64)),
             None => {
                 self.emit_rel32(label, |e| e.jcc32_fixup(cond));
+                if self.loop_test_end == Some(start)
+                    && let Some(head) = self.loop_head
+                {
+                    self.loop_tests.push(LoopTest {
+                        head,
+                        branch: start,
+                        body: self.bytes.len(),
+                        cond,
+                        exit: label,
+                    });
+                }
                 Ok(())
             }
         }
@@ -251,39 +337,35 @@ impl X64Buf {
     /// [`patch_module_calls`].
     pub fn call_func(&mut self, defined_func_idx: u32) {
         let at = self.bytes.len();
-        let (_, encoded) = encode(0, |e| e.call_fixup());
-        self.bytes.extend_from_slice(encoded.code());
+        self.emit(|e| {
+            e.call_fixup();
+        });
         self.call_fixups.push((at, defined_func_idx));
     }
 
     // ---------------------------------------------------------------------------------------
     // RIP-relative operands.
 
-    /// Appends the instruction `f` encodes with a `[rip + disp32]` operand addressing
-    /// `label` (an instruction with a trailing immediate is fine: the displacement is made
-    /// relative to the end of the instruction).
-    ///
-    /// `f` runs twice (with two placeholder displacements, to locate the field).
-    ///
-    /// # Panics
-    /// When `f` does not use the memory operand.
-    pub fn emit_rip(&mut self, label: Label, f: impl Fn(&mut Emitter<'_>, Mem)) {
-        let ((), zero) = encode(0, |e| f(e, Mem::rip(0)));
-        let ((), ones) = encode(0, |e| f(e, Mem::rip(-1)));
-        let (zero, ones) = (zero.code(), ones.code());
-        debug_assert_eq!(zero.len(), ones.len());
-        let field = zero
-            .iter()
-            .zip(ones)
-            .position(|(a, b)| a != b)
-            .expect("instruction has no [rip + disp32] operand");
-        let start = self.bytes.len();
-        self.bytes.extend_from_slice(zero);
-        self.fixups.push(X64Fixup {
-            field: start + field,
-            end: start + zero.len(),
-            label,
-        });
+    /// Appends the instruction `f` encodes with a final `[rip + disp32]` field addressing
+    /// `label`. `f` must emit exactly one instruction and no trailing immediate.
+    pub fn emit_rip(&mut self, label: Label, f: impl FnOnce(&mut Emitter<'_>, Mem)) {
+        self.emit_rip_tail(label, 0, f);
+    }
+
+    /// Same as `emit_rip` when a known number of immediate bytes follows the displacement.
+    fn emit_rip_tail(
+        &mut self,
+        label: Label,
+        trailing: usize,
+        f: impl FnOnce(&mut Emitter<'_>, Mem),
+    ) {
+        let ((), start) = encode(&mut self.scratch, 0, |e| f(e, Mem::rip(0)));
+        let code = &self.scratch[start..];
+        let end = self.bytes.len() + code.len();
+        let field = end - trailing - 4;
+        debug_assert_eq!(self.scratch[SCRATCH_BYTES - trailing - 4..SCRATCH_BYTES - trailing], [0; 4]);
+        self.bytes.extend_from_slice(code);
+        self.fixups.push(X64Fixup { field, end, label });
     }
 
     /// `lea dst, [rip + label]`.
@@ -414,6 +496,11 @@ impl X64Buf {
         let calls = core::mem::take(&mut self.call_fixups);
         let bytes = core::mem::take(&mut self.bytes);
         self.labels.clear();
+        self.loop_head = None;
+        self.loop_test_end = None;
+        self.loop_tests.clear();
+        self.loop_back_edge = None;
+        self.tail_labels.clear();
         self.pool_index.clear();
         Ok((bytes, calls))
     }
@@ -569,7 +656,7 @@ mod tests {
     fn rip_operand_with_trailing_immediate() {
         let mut buf = X64Buf::new();
         let data = buf.new_label();
-        buf.emit_rip(data, |e, mem| e.alu_mi(Alu::Cmp, Width::W32, mem, 5));
+        buf.emit_rip_tail(data, 1, |e, mem| e.alu_mi(Alu::Cmp, Width::W32, mem, 5));
         buf.lea_rip_label(Gpr::RAX, data);
         buf.emit(|e| e.ret());
         buf.bind_label(data);

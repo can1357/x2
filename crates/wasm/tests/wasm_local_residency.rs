@@ -178,24 +178,32 @@ fn xorshift_x64_loop_keeps_locals_in_registers_and_fuses_branch() {
     );
     let insns = func0_insns(&listing);
 
-    // Find the backward loop `jmp` (negative or lower target).
-    let (back_idx, back_off) = insns
+    let (back_idx, back_delta) = insns
         .iter()
         .enumerate()
-        .rev()
-        .find(|(_, (_, text))| text.starts_with("jmp "))
-        .map(|(i, (off, _))| (i, *off))
-        .unwrap_or_else(|| panic!("expected backward loop jmp in x64 listing:\n{listing}"));
-    // Find `test` right before the loop's exit `je` (the loop header).
-    let header_idx = insns[..back_idx]
-        .iter()
-        .rposition(|(_, text)| text.starts_with("test "))
-        .unwrap_or_else(|| panic!("expected loop header `test` in x64 listing:\n{listing}"));
-    let loop_body: Vec<&str> = insns[header_idx..=back_idx]
+        .find_map(|(i, (_, text))| {
+            let delta = text.strip_prefix("jne ")?.parse::<isize>().ok()?;
+            (delta < 0).then_some((i, delta))
+        })
+        .unwrap_or_else(|| panic!("expected backward loop jne in x64 listing:\n{listing}"));
+    let exit_off = insns[back_idx + 1].0;
+    let body_off = exit_off.checked_add_signed(back_delta).unwrap();
+    let body_idx = insns.iter().position(|(off, _)| *off == body_off).unwrap();
+    assert!(body_idx >= 2 && body_idx < back_idx);
+    let (entry_off, entry) = &insns[body_idx - 1];
+    let entry_delta = entry.strip_prefix("je ").and_then(|arg| arg.parse::<usize>().ok());
+    assert_eq!(entry_delta, Some(exit_off - body_off), "entry test at {entry_off:#x}:\n{listing}");
+    let entry_test = &insns[body_idx - 2].1;
+    assert!(entry_test.starts_with("test "), "missing entry test:\n{listing}");
+    assert_eq!(insns[back_idx - 1].1, *entry_test, "back edge must repeat the entry test");
+    let loop_body: Vec<&str> = insns[body_idx..=back_idx]
         .iter()
         .map(|(_, text)| text.as_str())
         .collect();
-    assert!(back_off > insns[header_idx].0);
+    assert!(
+        !loop_body[..loop_body.len() - 1].iter().any(|i| i.starts_with('j')),
+        "unexpected second branch inside the hot loop:\n{loop_body:#?}"
+    );
 
     for insn in &loop_body {
         assert!(

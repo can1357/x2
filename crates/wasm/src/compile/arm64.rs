@@ -3,8 +3,9 @@
 //!
 //! Register conventions (see the plan's section 6.2): `x19` holds the `VmCtx`, `x20`/`x21`
 //! cache the base and byte size of memory 0, `x16`/`x17` and `d30`/`d31` are scratch, `x18` is
-//! never touched, and `x30` doubles as a short-lived scratch inside bodies (the link register
-//! is saved in the frame by the prologue). Operand values live in `x0`-`x15` / `d0`-`d29`.
+//! never touched, and `x30` doubles as a short-lived scratch in framed bodies. Operand
+//! registers are `x0`–`x15`, `d0`–`d7` and `d16`–`d29`; hot locals can use `x22`–`x28`
+//! and `d8`–`d15`.
 //!
 //! Internal calling convention: integer and reference parameters in `x0`-`x7`, float
 //! parameters in `d0`-`d7` (each class counted separately), the rest in order on the stack at
@@ -37,11 +38,11 @@ use crate::runtime::vmctx::{
     OFF_HELPER_TABLE_GET, OFF_HELPER_TABLE_GROW, OFF_HELPER_TABLE_INIT, OFF_HELPER_TABLE_SET,
     OFF_HELPER_TRAP, OFF_HELPERS, OFF_IMPORT_CALLEE_CTX, OFF_IMPORT_CODE_PTR, OFF_IMPORT_IS_HOST,
     OFF_IMPORTED_FUNCS, OFF_MEM_BASE, OFF_STACK_LIMIT, OFF_TABLE_DESC_BASE, OFF_TABLE_DESC_LEN,
-    OFF_TABLE_ENTRY_CODE_PTR, OFF_TABLE_ENTRY_IS_HOST, OFF_TABLE_ENTRY_TYPE_ID,
+    OFF_TABLE_ENTRY_CODE_PTR, OFF_TABLE_ENTRY_EXTERN_VAL, OFF_TABLE_ENTRY_IS_HOST, OFF_TABLE_ENTRY_TYPE_ID,
     OFF_TABLE_ENTRY_VMCTX, OFF_TABLES, OFF_TYPE_IDS, TABLE_DESC_SIZE, TABLE_ENTRY_SHIFT,
 };
 use crate::types::{
-    ArchFeatures, CompileError, CompiledArtifact, FuncType, MemArg, Module, Op, TargetArch,
+    ArchFeatures, CompileError, CompiledArtifact, FuncType, InitExpr, MemArg, Module, Op, TargetArch,
     TrapCode, ValType, ValidatedFunc, ValidatedModule,
 };
 
@@ -145,6 +146,9 @@ fn ret_locs(results: &[ValType]) -> Option<Vec<ArgLoc>> {
 /// `rd = rn + imm` (any 64-bit `imm`); `rn` may be `sp`. The fallback materialises `imm` in
 /// `rd` (or `x16` when `rd == rn`).
 fn add_const(buf: &mut Arm64Buf, rd: Gpr, rn: Gpr, imm: i64) -> CResult {
+    if imm == 0 && rd == rn {
+        return Ok(());
+    }
     let (op, mag) = if imm < 0 {
         (AddSub::Sub, imm.unsigned_abs())
     } else {
@@ -235,6 +239,13 @@ pub fn compile_module(
     let mut func_sizes = Vec::with_capacity(module.funcs.len());
     let mut fixups = Vec::new();
     let num_imported = module.num_imported_funcs();
+    // An open call graph can let host or foreign code grow a non-fixed memory.
+    let may_grow_memory = module.memory_type(0).is_some_and(|ty| {
+        ty.limits.max != Some(ty.limits.min)
+            && (num_imported != 0 || module.bodies.iter().any(|body| {
+                body.ops.iter().any(|op| matches!(op, Op::MemoryGrow(_) | Op::CallIndirect { .. }))
+            }))
+    });
     let mut vs = VStack::new(TargetArch::Arm64, FrameLayout::new(0, 0, false, 0, 0)?);
 
     for (i, &type_idx) in module.funcs.iter().enumerate() {
@@ -248,10 +259,11 @@ pub fn compile_module(
         let vf = validated.funcs.get(i).ok_or_else(|| mismatch("validation summary"))?;
         let body = module.bodies.get(i).ok_or_else(|| mismatch("function body"))?;
         let ty = module.types.get(type_idx as usize).ok_or_else(|| mismatch("function type"))?;
-        FuncCompiler::run(module, &mut buf, &mut vs, ty, vf, &body.ops).map_err(|error| match error {
+        FuncCompiler::run(module, &mut buf, &mut vs, ty, vf, &body.ops, may_grow_memory).map_err(|error| match error {
             CompileError::Unsupported { func: None, message } => CompileError::Unsupported { func, message },
             error => error,
         })?;
+        buf.rotate_compare_tests();
         let code_len = buf.pos_bytes();
         let (bytes, calls) = buf.finish_function()?;
         let at = code.len();
@@ -284,8 +296,9 @@ pub fn compile_module(
 fn emit_trampoline(buf: &mut Arm64Buf, ty: &FuncType) -> CResult {
     let (locs, n_stack) = arg_locs(&ty.params);
     let rets = ret_locs(&ty.results);
+    let ret_buf = rets.is_none();
     let slot_count = ty.params.len().max(ty.results.len());
-    let ret_words = if rets.is_none() { ty.results.len() as u64 } else { 0 };
+    let ret_words = if ret_buf { ty.results.len() as u64 } else { 0 };
     let out_base = 8 * u64::from(n_stack);
     let frame = (8 + out_base + 8 * ret_words).next_multiple_of(16);
     let args = x(9);
@@ -305,7 +318,7 @@ fn emit_trampoline(buf: &mut Arm64Buf, ty: &FuncType) -> CResult {
             }
         }
     }
-    if rets.is_none() {
+    if ret_buf {
         add_const(buf, RET_BUF, Gpr::SP, out_base as i64)?;
     }
     ldst(buf, IntMem::LdrX, SCRATCH0, args, 8 * slot_count as i64)?;
@@ -407,8 +420,10 @@ fn scan_calls(module: &Module, ops: &[Op]) -> CResult<CallNeeds> {
     let num_imported = module.num_imported_funcs();
     let mut needs = CallNeeds::default();
     let mut consider = |ty: &FuncType, foreign: bool| {
-        let (_, stack) = arg_locs(&ty.params);
-        needs.stack_args = needs.stack_args.max(stack);
+        let floats = ty.params.iter().filter(|ty| ty.is_float()).count();
+        let ints = ty.params.len() - floats;
+        let stack = floats.saturating_sub(8) + ints.saturating_sub(8);
+        needs.stack_args = needs.stack_args.max(stack as u32);
         if !fits_in_regs(&ty.results) {
             needs.buf_words = needs.buf_words.max(ty.results.len() as u32);
         }
@@ -467,6 +482,10 @@ struct FuncCompiler<'a, 'b> {
     /// `fp`-relative slot saving `x19` around cross-instance calls.
     save_slot: i32,
     deferred_shift: Option<DeferredShift>,
+    /// Read-only incoming parameter homes in a leaf that needs no native frame.
+    leaf_params: Option<Vec<ArgLoc>>,
+    min_mem_bytes: u64,
+    may_grow_memory: bool,
 }
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
@@ -477,11 +496,36 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         ty: &'a FuncType,
         vf: &'a ValidatedFunc,
         ops: &'a [Op],
+        may_grow_memory: bool,
     ) -> CResult {
         let needs = scan_calls(module, ops)?;
         let has_ret_buf = !fits_in_regs(&ty.results);
         let buf_words = needs.buf_words + u32::from(needs.save_vmctx);
-        let locals = LocalPlan::build(TargetArch::Arm64, &vf.local_types, ops);
+        let leaf_params = if !vf.has_calls
+            && needs.stack_args == 0
+            && buf_words == 0
+            && !has_ret_buf
+            && vf.total_locals as usize == ty.params.len()
+            && (vf.max_stack_depth == 0 || !ops.iter().any(|op| matches!(op,
+                Op::LocalSet(_) | Op::LocalTee(_) | Op::Block(_) | Op::Loop(_) | Op::If(_)
+                | Op::Br(_) | Op::BrIf(_) | Op::BrTable { .. } | Op::Return
+            )))
+        {
+            let (params, stack_args) = arg_locs(&ty.params);
+            let floats = ty.params.iter().filter(|ty| ty.is_float()).count();
+            let gprs = ty.params.len() - floats;
+            // Without control-flow spills, each stack value owns at most one register.
+            // Leave room for the emitter's transient destinations as well.
+            let needed = vf.max_stack_depth as usize + 2;
+            (stack_args == 0 && gprs + needed <= 16 && floats + needed <= 22).then_some(params)
+        } else {
+            None
+        };
+        let locals = if leaf_params.is_some() {
+            LocalPlan::default()
+        } else {
+            LocalPlan::build(TargetArch::Arm64, &vf.local_types, ops)
+        };
         let layout = FrameLayout::with_saved_area(
             vf.total_locals,
             vf.max_stack_depth,
@@ -508,6 +552,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             dead_depth: 0,
             save_slot,
             deferred_shift: None,
+            leaf_params,
+            min_mem_bytes: module.memory_type(0).map_or(0, |ty| u64::from(ty.limits.min) << 16),
+            may_grow_memory,
         };
         fc.prologue(&ty.params)?;
         while fc.pc < ops.len() {
@@ -566,6 +613,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     fn trap_stubs(&mut self) -> CResult {
+        // This call never returns, including in frameless leaves: TrapBuf restores the
+        // entry SP, FP and LR directly instead of unwinding the current activation.
         for (code, label) in core::mem::take(&mut self.traps) {
             self.buf.bind_label(label);
             self.buf.load_imm64(x(0), u64::from(code.to_u32()))?;
@@ -580,6 +629,35 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     // Prologue.
 
     fn prologue(&mut self, params: &'a [ValType]) -> CResult {
+        if let Some(locs) = &self.leaf_params {
+            let regs = self.vs.regs_mut();
+            for &loc in locs {
+                let taken = match loc {
+                    ArgLoc::Gpr(r) => regs.take_specific_gpr(r, None),
+                    ArgLoc::Fpr(r) => regs.take_specific_fpr(r, None),
+                    ArgLoc::Stack(_) => false,
+                };
+                debug_assert!(taken);
+            }
+        } else {
+            self.prologue_frame(params)?;
+        }
+        let start_label = self.buf.new_label();
+        let end_label = self.buf.new_label();
+        self.vs.push_control(ControlFrame {
+            kind: CtrlKind::Function,
+            stack_height: 0,
+            params: Box::new([]),
+            results: self.results.into(),
+            start_label,
+            end_label,
+            else_label: None,
+            unreachable: false,
+        });
+        Ok(())
+    }
+
+    fn prologue_frame(&mut self, params: &[ValType]) -> CResult {
         prologue_enter(self.buf)?;
         ldst(self.buf, IntMem::LdrX, SCRATCH0, VMCTX, i64::from(OFF_STACK_LIMIT))?;
         let frame = u64::from(self.layout.total_frame_size());
@@ -593,11 +671,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let overflow = self.trap(TrapCode::StackOverflow);
         self.buf.b_cond(Cond::Lo, overflow)?;
         self.e(enc::add_imm(AddSub::Add, Width::X, Gpr::SP, SCRATCH1, 0, false))?;
-        // Save callee-saved GPRs used for pinned locals before writing any of them.
-        for (k, &reg) in self.locals.saved_gprs().iter().enumerate() {
-            let off = i64::from(FrameLayout::saved_reg_offset(k as u32));
-            ldst(self.buf, IntMem::StrX, x(reg), Gpr::FP, off)?;
-        }
+        self.preserve_locals(false)?;
         if self.layout.has_ret_buf() {
             let off = self.layout.ret_buf_slot_offset();
             ldst(self.buf, IntMem::StrX, RET_BUF, Gpr::FP, off.into())?;
@@ -617,6 +691,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         ldst(self.buf, op, x(dst), Gpr::FP, FrameLayout::in_stack_arg_offset(k).into())?;
                     }
                 },
+                LocalHome::Fpr(dst) => match *loc {
+                    ArgLoc::Fpr(n) => self.buf.emit(enc::fp1(Fp1::Fmov, d(dst), d(n))),
+                    ArgLoc::Gpr(_) => return Err(self.internal("integer parameter pinned to FPR")),
+                    ArgLoc::Stack(k) => {
+                        ldst_fp(self.buf, FpMem::Ldr, d(dst), Gpr::FP, FrameLayout::in_stack_arg_offset(k).into(), false)?;
+                    }
+                },
                 LocalHome::Stack(off) => match *loc {
                     ArgLoc::Gpr(n) => ldst(self.buf, IntMem::StrX, x(n), Gpr::FP, off.into())?,
                     ArgLoc::Fpr(n) => ldst_fp(self.buf, FpMem::Str, d(n), Gpr::FP, off.into(), false)?,
@@ -632,23 +713,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 LocalHome::Gpr(dst) => {
                     self.e(enc::mov(Width::X, x(dst), Gpr::ZR))?;
                 }
+                LocalHome::Fpr(dst) => self.e(enc::movi(d(dst), 0))?,
                 LocalHome::Stack(off) => {
                     ldst(self.buf, IntMem::StrX, Gpr::ZR, Gpr::FP, off.into())?;
                 }
             }
         }
-        let start_label = self.buf.new_label();
-        let end_label = self.buf.new_label();
-        self.vs.push_control(ControlFrame {
-            kind: CtrlKind::Function,
-            stack_height: 0,
-            params: Box::new([]),
-            results: self.results.into(),
-            start_label,
-            end_label,
-            else_label: None,
-            unreachable: false,
-        });
         Ok(())
     }
 
@@ -656,11 +726,51 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     // Value movement.
 
     fn epilogue_restore(&mut self) -> CResult {
-        for (k, &reg) in self.locals.saved_gprs().iter().enumerate() {
-            let off = i64::from(FrameLayout::saved_reg_offset(k as u32));
-            ldst(self.buf, IntMem::LdrX, x(reg), Gpr::FP, off)?;
+        if self.leaf_params.is_some() {
+            return self.e(enc::branch_reg(BranchReg::Ret, Gpr::LR));
         }
+        self.preserve_locals(true)?;
         epilogue(self.buf)
+    }
+
+    /// Save or restore both register banks in adjacent 8-byte slots, separately paired.
+    fn preserve_locals(&mut self, restore: bool) -> CResult {
+        let (int, pair, fp) = if restore {
+            (IntMem::LdrX, PairOp::LdpX, FpMem::Ldr)
+        } else {
+            (IntMem::StrX, PairOp::StpX, FpMem::Str)
+        };
+        let gprs = self.locals.saved_gprs();
+        for (k, regs) in gprs.chunks(2).enumerate() {
+            let k = (k * 2) as u32;
+            if let [hi, lo] = *regs {
+                let addr = PairAddr::Offset(Gpr::FP, FrameLayout::saved_reg_offset(k + 1).into());
+                self.buf.emit_res(enc::ldst_pair(pair, x(lo), x(hi), addr))?;
+            } else {
+                ldst(self.buf, int, x(regs[0]), Gpr::FP, FrameLayout::saved_reg_offset(k).into())?;
+            }
+        }
+        for (k, regs) in self.locals.saved_fprs().chunks(2).enumerate() {
+            let k = (gprs.len() + k * 2) as u32;
+            if let [hi, lo] = *regs {
+                let addr = PairAddr::Offset(Gpr::FP, FrameLayout::saved_reg_offset(k + 1).into());
+                self.buf.emit_res(enc::ldst_pair_fp(fp, d(lo), d(hi), addr))?;
+            } else {
+                ldst_fp(self.buf, fp, d(regs[0]), Gpr::FP, FrameLayout::saved_reg_offset(k).into(), false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn local_home(&self, idx: u32) -> LocalHome {
+        if let Some(locs) = &self.leaf_params {
+            return match locs[idx as usize] {
+                ArgLoc::Gpr(r) => LocalHome::Gpr(r),
+                ArgLoc::Fpr(r) => LocalHome::Fpr(r),
+                ArgLoc::Stack(_) => unreachable!("frameless stack parameter"),
+            };
+        }
+        self.locals.home(&self.layout, idx)
     }
 
     /// Materialises any pending deferred shift into an allocatable GPR and updates its
@@ -691,14 +801,25 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         Ok(())
     }
 
-    /// Returns the deferred shift if it occupies the top virtual stack slot, consuming it.
-    fn take_top_deferred_shift(&mut self) -> Option<DeferredShift> {
-        let top = self.vs.len().checked_sub(1)?;
-        if self.deferred_shift.is_some_and(|ds| ds.slot_idx == top) {
-            self.deferred_shift.take()
-        } else {
-            None
+    /// Consume a pending shift in either operand when its encoding permits the swap.
+    fn take_shift_operand(&mut self, w: Width, allow_lhs: bool, allow_ror: bool) -> CResult<Option<(DeferredShift, StackSlot, bool)>> {
+        let Some(ds) = self.deferred_shift else {
+            return Ok(None);
+        };
+        let top = ds.slot_idx + 1 == self.vs.len();
+        let lhs = ds.slot_idx + 2 == self.vs.len();
+        if ds.width != w || (!allow_ror && ds.shift == Shift::Ror) || !(top || (lhs && allow_lhs)) {
+            return Ok(None);
         }
+        self.deferred_shift = None;
+        if top {
+            self.vs.pop();
+        }
+        let other = self.pop()?;
+        if lhs {
+            self.vs.pop();
+        }
+        Ok(Some((ds, other, lhs)))
     }
 
     /// Drops any deferred shift without emitting code (used when entering unreachable code or
@@ -741,13 +862,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
                 Ok(())
             }
-            ValLoc::Local(idx) => match self.locals.home(&self.layout, idx) {
+            ValLoc::Local(idx) => match self.local_home(idx) {
                 LocalHome::Gpr(r) => {
                     if x(r) != rd {
                         self.e(enc::mov(w, rd, x(r)))?;
                     }
                     Ok(())
                 }
+                LocalHome::Fpr(_) => Err(self.internal("float pinned local used as an integer")),
                 LocalHome::Stack(off) => {
                     let op = if ty == ValType::I32 { IntMem::LdrW } else { IntMem::LdrX };
                     ldst(self.buf, op, rd, Gpr::FP, off.into())
@@ -773,7 +895,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
                 Ok(())
             }
-            ValLoc::Local(idx) => match self.locals.home(&self.layout, idx) {
+            ValLoc::Local(idx) => match self.local_home(idx) {
+                LocalHome::Fpr(r) => self.load_fpr(ValLoc::Fpr(r), rd),
                 LocalHome::Stack(off) => ldst_fp(self.buf, FpMem::Ldr, rd, Gpr::FP, off.into(), false),
                 LocalHome::Gpr(_) => Err(self.internal("integer pinned local used as a float")),
             },
@@ -793,8 +916,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         match loc {
             ValLoc::Gpr(r) => ldst(self.buf, IntMem::StrX, x(r), base, off),
             ValLoc::Fpr(r) => ldst_fp(self.buf, FpMem::Str, d(r), base, off, false),
-            ValLoc::Local(idx) => match self.locals.home(&self.layout, idx) {
+            ValLoc::Local(idx) => match self.local_home(idx) {
                 LocalHome::Gpr(r) => ldst(self.buf, IntMem::StrX, x(r), base, off),
+                LocalHome::Fpr(r) => ldst_fp(self.buf, FpMem::Str, d(r), base, off, false),
                 LocalHome::Stack(src) => {
                     ldst(self.buf, IntMem::LdrX, SCRATCH0, Gpr::FP, src.into())?;
                     ldst(self.buf, IntMem::StrX, SCRATCH0, base, off)
@@ -922,8 +1046,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn read_gpr(&mut self, slot: StackSlot, scratch: Gpr) -> CResult<(Gpr, Option<u8>)> {
         match slot.loc {
             ValLoc::Gpr(r) => Ok((x(r), Some(r))),
-            ValLoc::Local(idx) => match self.locals.home(&self.layout, idx) {
+            ValLoc::Local(idx) => match self.local_home(idx) {
                 LocalHome::Gpr(r) => Ok((x(r), None)),
+                LocalHome::Fpr(_) => Err(self.internal("float pinned local used as an integer")),
                 LocalHome::Stack(off) => {
                     let op = if slot.ty == ValType::I32 { IntMem::LdrW } else { IntMem::LdrX };
                     ldst(self.buf, op, scratch, Gpr::FP, off.into())?;
@@ -934,6 +1059,53 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.load_gpr(slot.loc, slot.ty, scratch)?;
                 Ok((scratch, None))
             }
+        }
+    }
+
+    /// Read a float without copying a pinned local to an allocatable register.
+    fn read_fpr(&mut self, slot: StackSlot, scratch: Fpr) -> CResult<(Fpr, Option<u8>)> {
+        if let ValLoc::Fpr(r) = slot.loc {
+            return Ok((d(r), Some(r)));
+        }
+        if let ValLoc::Local(idx) = slot.loc
+            && let LocalHome::Fpr(r) = self.local_home(idx)
+        {
+            return Ok((d(r), None));
+        }
+        self.load_fpr(slot.loc, scratch)?;
+        Ok((scratch, None))
+    }
+
+    fn float_dest(&mut self, reuse: Option<u8>) -> CResult<(Fpr, Option<u8>)> {
+        if let Some(&Op::LocalSet(idx)) = self.peek_next_op()
+            && let Some(dst) = self.locals.pinned_fpr(idx)
+            && !self.vs.slots().iter().any(|s| s.loc == ValLoc::Local(idx))
+        {
+            self.consume_next_op();
+            return Ok((d(dst), None));
+        }
+        if self.leaf_params.is_some() && let [ty] = self.results && ty.is_float()
+            && self.vs.control_depth() == 1 && matches!(self.peek_next_op(), Some(Op::End))
+        {
+            // At the final result an incoming parameter register can be overwritten.
+            self.vs.regs_mut().take_specific_fpr(0, None);
+            return Ok((d(0), Some(0)));
+        }
+        let dst = match reuse {
+            Some(reg) => reg,
+            None => self.alloc_fpr()?,
+        };
+        Ok((d(dst), Some(dst)))
+    }
+
+    fn finish_float(&mut self, single: bool, dst: Option<u8>, a: Option<u8>, b: Option<u8>) {
+        for reg in [a, b].into_iter().flatten() {
+            if dst != Some(reg) {
+                self.release_fpr(reg);
+            }
+        }
+        if let Some(reg) = dst {
+            self.vs.push(if single { ValType::F32 } else { ValType::F64 }, ValLoc::Fpr(reg));
         }
     }
 
@@ -1020,6 +1192,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.materialize_deferred_shift()?;
         let n = self.results.len();
         let base = self.vs.len() - n;
+        if let [ty] = self.results {
+            let loc = self.vs.slot(base).loc;
+            return if ty.is_float() {
+                self.load_fpr(loc, d(0))
+            } else {
+                self.load_gpr(loc, *ty, x(0))
+            };
+        }
         let slots: Vec<StackSlot> = self.vs.slots()[base..].to_vec();
         if let Some(locs) = ret_locs(self.results) {
             let mut gprs = Vec::new();
@@ -1152,8 +1332,18 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         Ok(())
     }
 
-    fn op_if(&mut self, bt: crate::types::BlockType) -> CResult {
+    fn op_if(&mut self, bt: crate::types::BlockType, flags: Option<Cond>) -> CResult {
         let (params, results) = self.block_types(bt)?;
+        if let Some(cond) = flags {
+            let height = self.vs.len() - params.len();
+            // Stack reconciliation uses only flag-preserving moves and address arithmetic.
+            self.spill_all()?;
+            self.place_at_merge(height, &params)?;
+            let else_label = self.buf.new_label();
+            self.buf.b_cond(cond.invert(), else_label)?;
+            self.push_frame(CtrlKind::If, height, params, results, Some(else_label));
+            return Ok(());
+        }
         let cond = self.pop()?;
         let height = self.vs.len() - params.len();
         let (cond_reg, own) = match cond.loc {
@@ -1173,7 +1363,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             ValLoc::Local(idx) => match self.locals.home(&self.layout, idx) {
                 LocalHome::Gpr(r) => (Some(x(r)), None),
-                LocalHome::Stack(_) => (None, None),
+                LocalHome::Stack(_) | LocalHome::Fpr(_) => (None, None),
             },
             _ => (None, None),
         };
@@ -1332,23 +1522,72 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     // -----------------------------------------------------------------------------------------
     // Calls.
 
-    /// Loads call arguments (already spilled: frame slots or constants) into their places.
-    fn load_args(&mut self, args: &[StackSlot], locs: &[ArgLoc]) -> CResult {
-        for (slot, loc) in args.iter().zip(locs) {
-            match *loc {
+    /// Store stack arguments before register shuffles can overwrite any sources.
+    fn load_args(&mut self, base: usize, locs: &[ArgLoc]) -> CResult {
+        let (mut gprs, mut fprs) = ([None; 8], [None; 8]);
+        for (i, &loc) in locs.iter().enumerate() {
+            let slot = self.vs.slot(base + i);
+            match loc {
                 ArgLoc::Stack(k) => {
-                    let off = i64::from(FrameLayout::out_stack_arg_sp_offset(k));
-                    match slot.loc {
-                        ValLoc::Gpr(r) => ldst(self.buf, IntMem::StrX, x(r), Gpr::SP, off)?,
-                        ValLoc::Fpr(r) => ldst_fp(self.buf, FpMem::Str, d(r), Gpr::SP, off, false)?,
-                        loc => {
-                            self.load_gpr(loc, ValType::I64, SCRATCH0)?;
-                            ldst(self.buf, IntMem::StrX, SCRATCH0, Gpr::SP, off)?;
-                        }
+                    let off = FrameLayout::out_stack_arg_sp_offset(k);
+                    self.store_to(slot.loc, Gpr::SP, off.into())?;
+                }
+                ArgLoc::Gpr(n) => gprs[n as usize] = Some(slot),
+                ArgLoc::Fpr(n) => fprs[n as usize] = Some(slot),
+            }
+        }
+        self.shuffle_args(gprs, false)?;
+        self.shuffle_args(fprs, true)
+    }
+
+    /// Parallel register moves for one argument bank. Each temporary register belongs to
+    /// at most one stack slot, so removing a move releases its single source dependency.
+    fn shuffle_args(&mut self, mut args: [Option<StackSlot>; 8], fp: bool) -> CResult {
+        let source = |loc: ValLoc| if fp { loc.fpr() } else { loc.gpr() };
+        let (mut pending, mut sources) = (0u32, 0u32);
+        for (i, arg) in args.iter().enumerate() {
+            if let Some(slot) = arg
+                && source(slot.loc) != Some(i as u8)
+            {
+                pending |= 1 << i;
+                if let Some(src) = source(slot.loc) {
+                    sources |= 1 << src;
+                }
+            }
+        }
+        while pending != 0 {
+            let ready = pending & !sources;
+            if ready == 0 {
+                let saved = pending.trailing_zeros() as u8;
+                let scratch = if fp {
+                    self.buf.emit(enc::fp1(Fp1::Fmov, FP_SCRATCH0, d(saved)));
+                    ValLoc::Fpr(30)
+                } else {
+                    self.e(enc::mov(Width::X, SCRATCH0, x(saved)))?;
+                    ValLoc::Gpr(16)
+                };
+                for (i, arg) in args.iter_mut().enumerate() {
+                    if pending & (1 << i) != 0
+                        && let Some(slot) = arg
+                        && source(slot.loc) == Some(saved)
+                    {
+                        slot.loc = scratch;
+                        break;
                     }
                 }
-                ArgLoc::Gpr(n) => self.load_gpr(slot.loc, slot.ty, x(n))?,
-                ArgLoc::Fpr(n) => self.load_fpr(slot.loc, d(n))?,
+                sources &= !(1 << saved);
+                continue;
+            }
+            let reg = ready.trailing_zeros() as u8;
+            let slot = args[reg as usize].expect("pending call argument");
+            if fp {
+                self.load_fpr(slot.loc, d(reg))?;
+            } else {
+                self.load_gpr(slot.loc, slot.ty, x(reg))?;
+            }
+            pending &= !(1 << reg);
+            if let Some(src) = source(slot.loc) {
+                sources &= !(1 << src);
             }
         }
         Ok(())
@@ -1377,77 +1616,81 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         Ok(())
     }
 
-    /// Calls the `WebAssembly` function at `x12` with `VmCtx` `x11`, saving and restoring the
-    /// caller's context; results land in the spill slots `base..`.
-    fn call_foreign_wasm(&mut self, ty: &FuncType, args: &[StackSlot], locs: &[ArgLoc], base: usize) -> CResult {
-        self.load_args(args, locs)?;
-        let ret_buf = !fits_in_regs(&ty.results);
-        if ret_buf {
-            self.out_buf_addr(RET_BUF)?;
-        }
+    /// Calls `x12` using the foreign `VmCtx` in `x11`, then restores our context and memory.
+    fn call_foreign_wasm(&mut self) -> CResult {
         let save = i64::from(self.save_slot);
         ldst(self.buf, IntMem::StrX, VMCTX, Gpr::FP, save)?;
         self.e(enc::mov(Width::X, VMCTX, x(11)))?;
         reload_mem(self.buf)?;
         self.e(enc::branch_reg(BranchReg::Blr, x(12)))?;
         ldst(self.buf, IntMem::LdrX, VMCTX, Gpr::FP, save)?;
-        reload_mem(self.buf)?;
-        self.results_to_slots(ty, base, ret_buf)
+        reload_mem(self.buf)
     }
 
-    /// Stores the arguments to the outgoing buffer for a host call.
-    fn store_host_args(&mut self, args: &[StackSlot]) -> CResult {
+    /// Host fallback copies the staged ABI arguments to its uniform outgoing buffer.
+    fn store_host_args(&mut self, locs: &[ArgLoc]) -> CResult {
         let out = i64::from(self.layout.out_ret_buf_offset());
-        for (j, slot) in args.iter().enumerate() {
-            self.store_to(slot.loc, Gpr::FP, out + 8 * j as i64)?;
+        for (j, &loc) in locs.iter().enumerate() {
+            let loc = match loc {
+                ArgLoc::Gpr(r) => ValLoc::Gpr(r),
+                ArgLoc::Fpr(r) => ValLoc::Fpr(r),
+                ArgLoc::Stack(k) => {
+                    let off = FrameLayout::out_stack_arg_sp_offset(k);
+                    ldst(self.buf, IntMem::LdrX, SCRATCH0, Gpr::SP, off.into())?;
+                    ValLoc::Gpr(16)
+                }
+            };
+            self.store_to(loc, Gpr::FP, out + 8 * j as i64)?;
         }
         Ok(())
     }
 
-    /// `call_host(x0, w1, buf)` with `x0`/`w1` set; results land in the spill slots `base..`.
+    /// `call_host(x0, w1, buf)` with `x0`/`w1` set. A single result joins in its ABI register.
     fn call_host(&mut self, ty: &FuncType, base: usize) -> CResult {
         self.out_buf_addr(x(2))?;
         call_helper(self.buf, OFF_HELPER_CALL_HOST)?;
-        reload_mem(self.buf)?;
-        self.results_to_slots(ty, base, true)
+        self.reload_mem_after_call()?;
+        match ty.results.as_ref() {
+            [ty] => {
+                let out = ValLoc::Stack(self.layout.out_ret_buf_offset());
+                if ty.is_float() {
+                    self.load_fpr(out, d(0))
+                } else {
+                    self.load_gpr(out, *ty, x(0))
+                }
+            }
+            _ => self.results_to_slots(ty, base, true),
+        }
+    }
+
+    fn reload_mem_after_call(&mut self) -> CResult {
+        if self.may_grow_memory {
+            reload_mem(self.buf)?;
+        }
+        Ok(())
     }
 
     fn emit_call(&mut self, ty: &'a FuncType, target: CallTarget) -> CResult {
-        self.spill_all()?;
-        let idx_slot = match target {
-            CallTarget::Indirect { .. } => Some(self.pop()?),
-            _ => None,
-        };
-        let base = self.vs.len() - ty.params.len();
-        let args: Vec<StackSlot> = self.vs.slots()[base..].to_vec();
+        self.materialize_deferred_shift()?;
+        let indir = usize::from(matches!(target, CallTarget::Indirect { .. }));
+        let base = self.vs.len() - ty.params.len() - indir;
+        self.spill_range(0..base)?;
+        if indir != 0 {
+            let idx = self.pop()?;
+            // Argument shuffles can overwrite any argument register, but not the saved LR.
+            self.load_gpr(idx.loc, ValType::I32, Gpr::LR)?;
+            self.vs.release_loc(idx.loc);
+        }
         let (locs, _) = arg_locs(&ty.params);
+        self.load_args(base, &locs)?;
+        let ret_buf = !fits_in_regs(&ty.results);
+        if ret_buf {
+            self.out_buf_addr(RET_BUF)?;
+        }
         match target {
             CallTarget::Defined(def) => {
-                self.load_args(&args, &locs)?;
-                let rets = ret_locs(&ty.results);
-                if rets.is_none() {
-                    self.out_buf_addr(RET_BUF)?;
-                }
                 self.buf.bl_func(def);
-                reload_mem(self.buf)?;
-                self.vs.truncate(base);
-                match rets {
-                    Some(rets) => {
-                        for (&loc, &rty) in rets.iter().zip(ty.results.iter()) {
-                            let loc = match loc {
-                                ArgLoc::Gpr(n) => ValLoc::Gpr(n),
-                                ArgLoc::Fpr(n) => ValLoc::Fpr(n),
-                                ArgLoc::Stack(_) => return Err(self.internal("stack result")),
-                            };
-                            self.push_at(rty, loc)?;
-                        }
-                    }
-                    None => {
-                        self.results_to_slots(ty, base, true)?;
-                        self.push_slots(ty, base)?;
-                    }
-                }
-                return Ok(());
+                self.reload_mem_after_call()?;
             }
             CallTarget::Import(import) => {
                 let host = self.buf.new_label();
@@ -1459,19 +1702,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.buf.cbz(true, Width::W, x(14), host)?;
                 ldst(self.buf, IntMem::LdrX, x(12), entry, OFF_IMPORT_CODE_PTR.into())?;
                 ldst(self.buf, IntMem::LdrX, x(11), entry, OFF_IMPORT_CALLEE_CTX.into())?;
-                self.call_foreign_wasm(ty, &args, &locs, base)?;
+                self.call_foreign_wasm()?;
+                if ty.results.len() > 1 {
+                    self.results_to_slots(ty, base, ret_buf)?;
+                }
                 self.buf.b(done)?;
                 self.buf.bind_label(host);
-                self.store_host_args(&args)?;
+                self.store_host_args(&locs)?;
                 self.e(enc::mov(Width::X, x(0), VMCTX))?;
                 ldst(self.buf, IntMem::LdrW, x(1), entry, OFF_IMPORT_CALLEE_CTX.into())?;
                 self.call_host(ty, base)?;
                 self.buf.bind_label(done);
             }
             CallTarget::Indirect { type_idx, table_idx } => {
-                let idx_slot = idx_slot.ok_or_else(|| self.internal("missing call_indirect index"))?;
-                let (idx, entry) = (x(9), x(10));
-                self.load_gpr(idx_slot.loc, ValType::I32, idx)?;
+                let idx = Gpr::LR;
+                let entry = x(10);
                 ldst(self.buf, IntMem::LdrX, entry, VMCTX, OFF_TABLES.into())?;
                 add_const(self.buf, entry, entry, i64::from(table_idx) * TABLE_DESC_SIZE as i64)?;
                 ldst(self.buf, IntMem::LdrW, x(11), entry, OFF_TABLE_DESC_LEN.into())?;
@@ -1490,14 +1735,26 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let mismatch = self.trap(TrapCode::IndirectCallTypeMismatch);
                 self.buf.b_cond(Cond::Ne, mismatch)?;
                 let host = self.buf.new_label();
+                let foreign = self.buf.new_label();
+                let wasm_done = self.buf.new_label();
                 let done = self.buf.new_label();
                 ldst(self.buf, IntMem::LdrW, x(14), entry, OFF_TABLE_ENTRY_IS_HOST.into())?;
                 self.buf.cbz(true, Width::W, x(14), host)?;
                 ldst(self.buf, IntMem::LdrX, x(11), entry, OFF_TABLE_ENTRY_VMCTX.into())?;
-                self.call_foreign_wasm(ty, &args, &locs, base)?;
+                self.e(enc::cmp(Width::X, x(11), VMCTX, Shift::Lsl, 0))?;
+                self.buf.b_cond(Cond::Ne, foreign)?;
+                self.e(enc::branch_reg(BranchReg::Blr, x(12)))?;
+                self.reload_mem_after_call()?;
+                self.buf.b(wasm_done)?;
+                self.buf.bind_label(foreign);
+                self.call_foreign_wasm()?;
+                self.buf.bind_label(wasm_done);
+                if ty.results.len() > 1 {
+                    self.results_to_slots(ty, base, ret_buf)?;
+                }
                 self.buf.b(done)?;
                 self.buf.bind_label(host);
-                self.store_host_args(&args)?;
+                self.store_host_args(&locs)?;
                 ldst(self.buf, IntMem::LdrX, x(0), entry, OFF_TABLE_ENTRY_VMCTX.into())?;
                 self.e(enc::add_imm(AddSub::Sub, Width::W, x(1), x(14), 1, false))?;
                 self.call_host(ty, base)?;
@@ -1505,6 +1762,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
         }
         self.vs.truncate(base);
+        if matches!(target, CallTarget::Defined(_)) {
+            if let Some(rets) = ret_locs(&ty.results) {
+                for (&loc, &ty) in rets.iter().zip(ty.results.iter()) {
+                    let loc = match loc {
+                        ArgLoc::Gpr(n) => ValLoc::Gpr(n),
+                        ArgLoc::Fpr(n) => ValLoc::Fpr(n),
+                        ArgLoc::Stack(_) => return Err(self.internal("stack result")),
+                    };
+                    self.push_at(ty, loc)?;
+                }
+                return Ok(());
+            }
+            self.results_to_slots(ty, base, true)?;
+        } else if let [ty] = ty.results.as_ref() {
+            let loc = if ty.is_float() { ValLoc::Fpr(0) } else { ValLoc::Gpr(0) };
+            return self.push_at(*ty, loc);
+        }
         self.push_slots(ty, base)
     }
 
@@ -1532,7 +1806,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
         }
         call_helper(self.buf, off)?;
-        reload_mem(self.buf)?;
+        if off == OFF_HELPER_MEMORY_GROW {
+            self.reload_mem_after_call()?;
+        }
         if let Some(ty) = result {
             self.push_at(ty, ValLoc::Gpr(0))?;
         }
@@ -1542,19 +1818,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     // -----------------------------------------------------------------------------------------
     // Integer arithmetic.
 
-    /// Whether `next` can fold an immediate shift of width `w` and kind `shift` into its RHS.
-    fn next_accepts_shifted_rhs(&self, w: Width, shift: Shift) -> bool {
-        let Some(next) = self.peek_next_op() else {
-            return false;
+    /// Whether a following operation can fold a shift, directly or across one operand get.
+    fn next_accepts_shift(&self, w: Width, shift: Shift) -> bool {
+        let (next, lhs) = match self.ops.get(self.pc..) {
+            Some([Op::LocalGet(_) | Op::I32Const(_) | Op::I64Const(_), next, ..]) => (next, true),
+            Some([next, ..]) => (next, false),
+            _ => return false,
         };
         let is_ror = matches!(shift, Shift::Ror);
         match (w, next) {
             (Width::W, Op::I32And | Op::I32Or | Op::I32Xor)
             | (Width::X, Op::I64And | Op::I64Or | Op::I64Xor) => true,
+            (Width::W, Op::I32Sub) | (Width::X, Op::I64Sub) => !lhs && !is_ror,
             (
                 Width::W,
                 Op::I32Add
-                | Op::I32Sub
                 | Op::I32Eq
                 | Op::I32Ne
                 | Op::I32LtS
@@ -1569,7 +1847,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             | (
                 Width::X,
                 Op::I64Add
-                | Op::I64Sub
                 | Op::I64Eq
                 | Op::I64Ne
                 | Op::I64LtS
@@ -1587,62 +1864,59 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     fn int_bin(&mut self, w: Width, op: IntBin) -> CResult {
         let ty = int_ty(w);
-        // Check whether RHS is a deferred immediate shift that this op can fuse natively.
-        if let Some(ds) = self.take_top_deferred_shift() {
-            let can_fuse = ds.width == w
-                && match op {
-                    IntBin::And | IntBin::Or | IntBin::Xor => true,
-                    IntBin::Add | IntBin::Sub => !matches!(ds.shift, Shift::Ror),
-                    _ => false,
-                };
-            if can_fuse {
-                let _rhs_placeholder = self.vs.pop();
-                let lhs = self.pop()?;
-                let (rn, own_lhs) = self.read_gpr(lhs, SCRATCH1)?;
-                let pinned_dst = self.take_pinned_set_dest();
-                let (rd, out_gpr) = if let Some(dst) = pinned_dst {
-                    (dst, None)
-                } else if let Some(r) = own_lhs {
-                    (x(r), Some(r))
-                } else if let Some(r) = ds.own_gpr {
-                    (x(r), Some(r))
-                } else {
-                    let r = self.alloc_gpr()?;
-                    (x(r), Some(r))
-                };
-                let word = match op {
-                    IntBin::Add => enc::add_shifted(AddSub::Add, w, rd, rn, ds.src_reg, ds.shift, ds.amount),
-                    IntBin::Sub => enc::add_shifted(AddSub::Sub, w, rd, rn, ds.src_reg, ds.shift, ds.amount),
-                    IntBin::And => enc::logical_reg(Logic::And, w, rd, rn, ds.src_reg, ds.shift, ds.amount),
-                    IntBin::Or => enc::logical_reg(Logic::Orr, w, rd, rn, ds.src_reg, ds.shift, ds.amount),
-                    IntBin::Xor => enc::logical_reg(Logic::Eor, w, rd, rn, ds.src_reg, ds.shift, ds.amount),
-                    _ => unreachable!("guarded by can_fuse"),
-                };
-                self.e(word)?;
-                if let Some(r) = own_lhs
-                    && out_gpr != Some(r)
-                {
-                    self.release_gpr(r);
-                }
-                if let Some(r) = ds.own_gpr
-                    && out_gpr != Some(r)
-                {
-                    self.release_gpr(r);
-                }
-                if let Some(r) = out_gpr {
-                    self.vs.push(ty, ValLoc::Gpr(r));
-                }
-                return Ok(());
-            }
-            // Cannot fuse: restore and materialise cleanly.
-            self.deferred_shift = Some(ds);
-            self.materialize_deferred_shift()?;
+        let logic = matches!(op, IntBin::And | IntBin::Or | IntBin::Xor);
+        let commutative = logic || matches!(op, IntBin::Add | IntBin::Mul);
+        if (logic || matches!(op, IntBin::Add | IntBin::Sub))
+            && let Some((ds, other, _)) = self.take_shift_operand(w, commutative, logic)?
+        {
+            let own = other.loc.gpr();
+            let (rd, out) = self.int_dest(own.or(ds.own_gpr))?;
+            let (rn, _) = self.read_gpr(other, SCRATCH1)?;
+            let word = match op {
+                IntBin::Add => enc::add_shifted(AddSub::Add, w, rd, rn, ds.src_reg, ds.shift, ds.amount),
+                IntBin::Sub => enc::add_shifted(AddSub::Sub, w, rd, rn, ds.src_reg, ds.shift, ds.amount),
+                IntBin::And => enc::logical_reg(Logic::And, w, rd, rn, ds.src_reg, ds.shift, ds.amount),
+                IntBin::Or => enc::logical_reg(Logic::Orr, w, rd, rn, ds.src_reg, ds.shift, ds.amount),
+                IntBin::Xor => enc::logical_reg(Logic::Eor, w, rd, rn, ds.src_reg, ds.shift, ds.amount),
+                _ => unreachable!("non-shifted integer operation"),
+            };
+            self.e(word)?;
+            self.finish_int(ty, out, own, ds.own_gpr);
+            return Ok(());
         }
 
-        let rhs = self.pop()?;
-        let lhs = self.pop()?;
+        let mut rhs = self.pop()?;
+        let mut lhs = self.pop()?;
         if let (Some(a), Some(b)) = (lhs.loc.const_bits(), rhs.loc.const_bits()) {
             self.vs.push(ty, fold_int(w, op, a, b));
+            return Ok(());
+        }
+        if commutative && lhs.loc.is_const() {
+            core::mem::swap(&mut lhs, &mut rhs);
+        }
+        if let Some(c) = rhs.loc.const_bits() {
+            let mask = u64::MAX >> (64 - w.bits());
+            let identity = match op {
+                IntBin::Add | IntBin::Sub | IntBin::Or | IntBin::Xor => c == 0,
+                IntBin::And => c == mask,
+                IntBin::Mul => c == 1,
+                _ => c & u64::from(w.bits() - 1) == 0,
+            };
+            if identity {
+                self.vs.push(ty, lhs.loc);
+                return Ok(());
+            }
+            if c == 0 && matches!(op, IntBin::Mul | IntBin::And) {
+                self.vs.release_loc(lhs.loc);
+                self.vs.push(ty, fold_int(w, op, 0, 0));
+                return Ok(());
+            }
+        }
+        if op == IntBin::And
+            && let Some(mask) = rhs.loc.const_bits()
+            && mask.is_power_of_two()
+            && self.branch_on_mask(lhs, w, mask.trailing_zeros())?
+        {
             return Ok(());
         }
 
@@ -1660,13 +1934,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 _ => None,
             };
             if let Some((shift, amt)) = shift_spec
-                && self.next_accepts_shifted_rhs(w, shift)
+                && self.next_accepts_shift(w, shift)
             {
                 let (src_reg, own_gpr, pinned_local) = match lhs.loc {
                     ValLoc::Gpr(r) => (x(r), Some(r), None),
-                    ValLoc::Local(idx) if self.locals.pinned_gpr(idx).is_some() => {
-                        let r = self.locals.pinned_gpr(idx).unwrap();
-                        (x(r), None, Some(idx))
+                    ValLoc::Local(idx) if matches!(self.local_home(idx), LocalHome::Gpr(_)) => {
+                        let (reg, _) = self.read_gpr(lhs, SCRATCH1)?;
+                        (reg, None, Some(idx))
                     }
                     _ => {
                         let r = self.into_gpr(lhs)?;
@@ -1689,38 +1963,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
         }
 
-        // Choose a read-only LHS register (pinned local or temporary) and write directly into
-        // the next `local.set` pinned register when legal.
-        let pinned_dst = self.take_pinned_set_dest();
-        // Note: if `lhs` was a pinned local and `pinned_dst` is that same pinned local,
-        // `read_gpr` returns its GPR (`own_lhs = None`) and `rd == rn`, which is valid for
-        // all AArch64 3-operand instructions (`sub w23, w23, #1`, `eor w22, w22, w22, lsl #13`,
-        // etc.) and clears the upper 32 bits for `Width::W`.
-        let (rn, own_lhs) = self.read_gpr(lhs, SCRATCH1)?;
-        let (rd, out_gpr) = if let Some(dst) = pinned_dst {
-            (dst, None)
-        } else if let Some(r) = own_lhs {
-            (x(r), Some(r))
+        let own_lhs = lhs.loc.gpr();
+        let (rd, out_gpr) = self.int_dest(own_lhs)?;
+        let (rn, rb, own_rhs) = if let Some(c) = rhs.loc.const_bits() {
+            let (rn, _) = self.read_gpr(lhs, SCRATCH1)?;
+            if self.bin_imm(w, op, rd, rn, c)? {
+                self.finish_int(ty, out_gpr, own_lhs, None);
+                return Ok(());
+            }
+            let (rb, own_rhs) = self.rhs_reg(rhs)?;
+            (rn, rb, own_rhs)
         } else {
-            let r = self.alloc_gpr()?;
-            (x(r), Some(r))
+            let (rb, own_rhs) = self.rhs_reg(rhs)?;
+            let (rn, _) = self.read_gpr(lhs, SCRATCH1)?;
+            (rn, rb, own_rhs)
         };
-
-        if let Some(c) = rhs.loc.const_bits()
-            && self.bin_imm(w, op, rd, rn, c)?
-        {
-            if let Some(r) = own_lhs
-                && out_gpr != Some(r)
-            {
-                self.release_gpr(r);
-            }
-            if let Some(r) = out_gpr {
-                self.vs.push(ty, ValLoc::Gpr(r));
-            }
-            return Ok(());
-        }
-
-        let (rb, own_rhs) = self.rhs_reg(rhs)?;
         let word = match op {
             IntBin::Add => enc::add_shifted(AddSub::Add, w, rd, rn, rb, Shift::Lsl, 0),
             IntBin::Sub => enc::add_shifted(AddSub::Sub, w, rd, rn, rb, Shift::Lsl, 0),
@@ -1738,18 +1995,65 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
         };
         self.e(word)?;
-        if let Some(r) = own_lhs
-            && out_gpr != Some(r)
+        self.finish_int(ty, out_gpr, own_lhs, own_rhs);
+        Ok(())
+    }
+
+    fn int_dest(&mut self, reuse: Option<u8>) -> CResult<(Gpr, Option<u8>)> {
+        if let Some(dst) = self.take_pinned_set_dest() {
+            return Ok((dst, None));
+        }
+        if self.leaf_params.is_some() && let [ty] = self.results && !ty.is_float()
+            && self.vs.control_depth() == 1 && matches!(self.peek_next_op(), Some(Op::End))
         {
-            self.release_gpr(r);
+            self.vs.regs_mut().take_specific_gpr(0, None);
+            return Ok((x(0), Some(0)));
         }
-        if let Some(r) = own_rhs {
-            self.release_gpr(r);
+        let r = match reuse {
+            Some(r) => r,
+            None => self.alloc_gpr()?,
+        };
+        Ok((x(r), Some(r)))
+    }
+
+    fn finish_int(&mut self, ty: ValType, dst: Option<u8>, a: Option<u8>, b: Option<u8>) {
+        for reg in [a, b].into_iter().flatten() {
+            if dst != Some(reg) {
+                self.release_gpr(reg);
+            }
         }
-        if let Some(r) = out_gpr {
+        if let Some(r) = dst {
             self.vs.push(ty, ValLoc::Gpr(r));
         }
-        Ok(())
+    }
+
+    /// Fuse a single-bit `and` test with a nearby backward `br_if`. Forward or distant
+    /// targets retain the normal lowering; TBZ's displacement is only 14 bits.
+    fn branch_on_mask(&mut self, value: StackSlot, w: Width, bit: u32) -> CResult<bool> {
+        let (depth, nonzero, n) = match self.ops.get(self.pc..) {
+            Some([Op::BrIf(depth), ..]) if w == Width::W => (*depth, true, 1),
+            Some([Op::I32Eqz, Op::BrIf(depth), ..]) if w == Width::W => (*depth, false, 2),
+            Some([Op::I64Eqz, Op::BrIf(depth), ..]) if w == Width::X => (*depth, false, 2),
+            Some([Op::I32Const(0), cmp @ (Op::I32Eq | Op::I32Ne), Op::BrIf(depth), ..])
+                if w == Width::W => (*depth, matches!(cmp, Op::I32Ne), 3),
+            Some([Op::I64Const(0), cmp @ (Op::I64Eq | Op::I64Ne), Op::BrIf(depth), ..])
+                if w == Width::X => (*depth, matches!(cmp, Op::I64Ne), 3),
+            _ => return Ok(false),
+        };
+        let Some(target) = self.branch_direct(depth)? else { return Ok(false) };
+        let Some(head) = self.buf.label_pos_words(target) else { return Ok(false) };
+        // Allow for a large frame-offset materialisation before the branch.
+        let back = (self.buf.pos_words() - head + 8) as i64 * 4;
+        if back >= enc::TB_RANGE {
+            return Ok(false);
+        }
+        self.pc += n;
+        let (reg, own) = self.read_gpr(value, SCRATCH0)?;
+        self.buf.tbz(nonzero, reg, bit, target)?;
+        if let Some(r) = own {
+            self.release_gpr(r);
+        }
+        Ok(true)
     }
 
     /// Emits `rd = rn op c` with an immediate form when one exists.
@@ -1757,6 +2061,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let bits = w.bits();
         let c = if w == Width::W { c & 0xffff_ffff } else { c };
         let amount = (c & u64::from(bits - 1)) as u32;
+        let mask = u64::MAX >> (64 - bits);
         let word = match op {
             IntBin::Add | IntBin::Sub => {
                 let v = if w == Width::W { i64::from(c as u32 as i32) } else { c as i64 };
@@ -1767,12 +2072,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             IntBin::And => enc::logical_imm(Logic::And, w, rd, rn, c),
             IntBin::Or => enc::logical_imm(Logic::Orr, w, rd, rn, c),
             IntBin::Xor => enc::logical_imm(Logic::Eor, w, rd, rn, c),
-            IntBin::Shl | IntBin::ShrS | IntBin::ShrU | IntBin::Rotr | IntBin::Rotl if amount == 0 => {
-                if rd != rn {
-                    self.e(enc::mov(w, rd, rn))?;
-                }
-                return Ok(true);
-            }
+            IntBin::Mul if c == mask => enc::neg(w, false, rd, rn, Shift::Lsl, 0),
+            IntBin::Mul if c.is_power_of_two() => enc::shift_imm(Shift::Lsl, w, rd, rn, c.trailing_zeros()),
             IntBin::Shl => enc::shift_imm(Shift::Lsl, w, rd, rn, amount),
             IntBin::ShrS => enc::shift_imm(Shift::Asr, w, rd, rn, amount),
             IntBin::ShrU => enc::shift_imm(Shift::Lsr, w, rd, rn, amount),
@@ -1789,91 +2090,62 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
     }
 
-    fn int_cmp(&mut self, w: Width, cond: Cond) -> CResult {
-        // Fuse a deferred non-Ror immediate shift on RHS into `cmp rn, rm, shift #imm`.
-        let shifted_rhs = if let Some(ds) = self.take_top_deferred_shift() {
-            if ds.width == w && !matches!(ds.shift, Shift::Ror) {
-                let _ = self.vs.pop();
-                Some(ds)
-            } else {
-                self.deferred_shift = Some(ds);
-                self.materialize_deferred_shift()?;
-                None
-            }
-        } else {
-            None
-        };
-
-        let rhs = if shifted_rhs.is_none() { Some(self.pop()?) } else { None };
-        let lhs = self.pop()?;
-
-        // Fuse with an immediately following `br_if` to avoid `cset` + `cbnz`.
-        let fused_br_if = match self.peek_next_op() {
-            Some(&Op::BrIf(depth)) => {
-                self.consume_next_op();
-                Some(depth)
-            }
-            _ => None,
-        };
-
-        // Constant-fold comparisons when both operands are constants and not fused with a shift.
-        if shifted_rhs.is_none()
-            && let (Some(a), Some(b)) = (lhs.loc.const_bits(), rhs.as_ref().and_then(|r| r.loc.const_bits()))
-        {
-            let res = eval_int_cmp(w, cond, a, b);
-            if let Some(depth) = fused_br_if {
-                if res {
-                    self.emit_branch(depth)?;
-                    self.set_unreachable();
-                }
-                return Ok(());
-            }
-            self.vs.push(ValType::I32, ValLoc::ConstI32(i32::from(res)));
-            return Ok(());
-        }
-
-        // For `cmp + br_if` when the branch is not direct (has merge moves or returns),
-        // `emit_branch_on_cond` branches on `cond.invert()` around the moves, so NZCV flags
-        // are read immediately before any move instruction runs.
-        let (rn, own_lhs) = self.read_gpr(lhs, SCRATCH1)?;
-        if let Some(ds) = shifted_rhs {
+    fn int_cmp(&mut self, w: Width, mut cond: Cond) -> CResult {
+        if let Some((ds, other, lhs)) = self.take_shift_operand(w, true, false)? {
+            let (rn, own) = self.read_gpr(other, SCRATCH1)?;
             self.e(enc::cmp(w, rn, ds.src_reg, ds.shift, ds.amount))?;
             if let Some(r) = ds.own_gpr {
                 self.release_gpr(r);
             }
-        } else {
-            let rhs = rhs.unwrap();
-            let imm = rhs
-                .loc
-                .const_bits()
-                .map(|c| if w == Width::W { c & 0xffff_ffff } else { c })
-                .filter(|&c| c <= 0xfff);
-            if let Some(c) = imm {
-                self.e(enc::cmp_imm(w, rn, c as u32, false))?;
-            } else {
-                let (rb, own_rhs) = self.rhs_reg(rhs)?;
-                self.e(enc::cmp(w, rn, rb, Shift::Lsl, 0))?;
-                if let Some(r) = own_rhs {
-                    self.release_gpr(r);
-                }
+            if lhs {
+                cond = reverse_int_cond(cond);
             }
+            return self.finish_compare(cond, own);
         }
 
-        if let Some(depth) = fused_br_if {
-            if let Some(r) = own_lhs {
+        let mut rhs = self.pop()?;
+        let mut lhs = self.pop()?;
+        if let (Some(a), Some(b)) = (lhs.loc.const_bits(), rhs.loc.const_bits()) {
+            self.vs.push(ValType::I32, ValLoc::ConstI32(i32::from(eval_int_cmp(w, cond, a, b))));
+            return Ok(());
+        }
+        if lhs.loc.is_const() {
+            core::mem::swap(&mut lhs, &mut rhs);
+            cond = reverse_int_cond(cond);
+        }
+
+        // Load the primary operand last if a frame load could use x17 for its address.
+        let rhs_imm = rhs.loc.const_bits().map(|c| {
+            if w == Width::W { i64::from(c as i32) } else { c as i64 }
+        });
+        if rhs_imm == Some(0)
+            && matches!(cond, Cond::Eq | Cond::Ne)
+            && let Some(&Op::BrIf(depth)) = self.peek_next_op()
+        {
+            self.consume_next_op();
+            let (reg, own) = self.read_gpr(lhs, SCRATCH0)?;
+            self.emit_branch_on_zero(depth, w, reg, cond == Cond::Ne)?;
+            if let Some(r) = own {
                 self.release_gpr(r);
             }
-            return self.emit_branch_on_cond(depth, cond);
+            return Ok(());
         }
-
-        let dst = if let Some(r) = own_lhs {
-            r
-        } else {
-            self.alloc_gpr()?
-        };
-        self.e(enc::cset(Width::W, x(dst), cond))?;
-        self.vs.push(ValType::I32, ValLoc::Gpr(dst));
-        Ok(())
+        if let Some(value) = rhs_imm {
+            let mag = value.unsigned_abs();
+            if mag <= 0xfff || (mag & 0xfff == 0 && mag >> 12 <= 0xfff) {
+                let (rn, own) = self.read_gpr(lhs, SCRATCH1)?;
+                let op = if value < 0 { AddSub::Adds } else { AddSub::Subs };
+                self.e(enc::add_imm_any(op, w, Gpr::ZR, rn, mag))?;
+                return self.finish_compare(cond, own);
+            }
+        }
+        let (rb, own_rhs) = self.rhs_reg(rhs)?;
+        let (rn, own_lhs) = self.read_gpr(lhs, SCRATCH1)?;
+        self.e(enc::cmp(w, rn, rb, Shift::Lsl, 0))?;
+        if let Some(r) = own_rhs {
+            self.release_gpr(r);
+        }
+        self.finish_compare(cond, own_lhs)
     }
 
     fn int_eqz(&mut self, w: Width) -> CResult {
@@ -1895,8 +2167,27 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
         let (rn, own) = self.read_gpr(slot, SCRATCH0)?;
         self.e(enc::cmp_imm(w, rn, 0, false))?;
-        let dst = if let Some(r) = own { r } else { self.alloc_gpr()? };
-        self.e(enc::cset(Width::W, x(dst), Cond::Eq))?;
+        self.finish_compare(Cond::Eq, own)
+    }
+
+    fn finish_compare(&mut self, cond: Cond, reuse: Option<u8>) -> CResult {
+        let next = self.peek_next_op();
+        if matches!(next, Some(Op::BrIf(_) | Op::If(_) | Op::Select | Op::SelectTyped(_))) {
+            if let Some(r) = reuse {
+                self.release_gpr(r);
+            }
+            return match self.consume_next_op().unwrap() {
+                Op::BrIf(depth) => self.emit_branch_on_cond(*depth, cond),
+                Op::If(bt) => self.op_if(*bt, Some(cond)),
+                Op::Select | Op::SelectTyped(_) => self.select_on_cond(cond),
+                _ => unreachable!("comparison consumer checked above"),
+            };
+        }
+        let dst = match reuse {
+            Some(r) => r,
+            None => self.alloc_gpr()?,
+        };
+        self.e(enc::cset(Width::W, x(dst), cond))?;
         self.vs.push(ValType::I32, ValLoc::Gpr(dst));
         Ok(())
     }
@@ -1912,24 +2203,98 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn int_div(&mut self, w: Width, signed: bool, rem: bool) -> CResult {
         let rhs = self.pop()?;
         let lhs = self.pop()?;
+        let ty = int_ty(w);
+        let mask = u64::MAX >> (64 - w.bits());
+        if let Some(divisor) = rhs.loc.const_bits() {
+            let divisor = divisor & mask;
+            if divisor == 0 {
+                self.vs.release_loc(lhs.loc);
+                let div0 = self.trap(TrapCode::IntDivideByZero);
+                self.set_unreachable();
+                return self.buf.b(div0);
+            }
+            let signed_val = |v: u64| if w == Width::W { i64::from(v as i32) } else { v as i64 };
+            if let Some(a) = lhs.loc.const_bits() {
+                let v = if signed {
+                    let (a, b) = (signed_val(a), signed_val(divisor));
+                    if !rem && b == -1 && a == i64::MIN >> (64 - w.bits()) {
+                        let overflow = self.trap(TrapCode::IntOverflow);
+                        self.set_unreachable();
+                        return self.buf.b(overflow);
+                    }
+                    if rem { a.wrapping_rem(b) as u64 } else { (a / b) as u64 }
+                } else if rem {
+                    (a & mask) % divisor
+                } else {
+                    (a & mask) / divisor
+                };
+                let loc = if w == Width::W { ValLoc::ConstI32(v as i32) } else { ValLoc::ConstI64(v as i64) };
+                self.vs.push(ty, loc);
+                return Ok(());
+            }
+            if divisor == 1 || (signed && divisor == mask) {
+                if rem {
+                    self.vs.release_loc(lhs.loc);
+                    self.vs.push(ty, if w == Width::W { ValLoc::ConstI32(0) } else { ValLoc::ConstI64(0) });
+                } else if divisor == 1 {
+                    self.vs.push(ty, lhs.loc);
+                } else {
+                    let own = lhs.loc.gpr();
+                    let (dst, out) = self.int_dest(own)?;
+                    let (rn, _) = self.read_gpr(lhs, SCRATCH0)?;
+                    self.e(enc::cmp_imm(w, rn, 1, false))?;
+                    let overflow = self.trap(TrapCode::IntOverflow);
+                    self.buf.b_cond(Cond::Vs, overflow)?;
+                    self.e(enc::neg(w, false, dst, rn, Shift::Lsl, 0))?;
+                    self.finish_int(ty, out, own, None);
+                }
+                return Ok(());
+            }
+            let b = signed_val(divisor);
+            let magnitude = if signed { b.unsigned_abs() } else { divisor };
+            if magnitude.is_power_of_two() {
+                let k = magnitude.trailing_zeros();
+                let own = lhs.loc.gpr();
+                let (dst, out) = self.int_dest(own)?;
+                let (rn, _) = self.read_gpr(lhs, SCRATCH0)?;
+                if signed {
+                    // Add (2^k - 1) only to negative inputs, so ASR rounds toward zero.
+                    self.e(enc::shift_imm(Shift::Asr, w, SCRATCH1, rn, w.bits() - 1))?;
+                    self.e(enc::add_shifted(AddSub::Add, w, SCRATCH1, rn, SCRATCH1, Shift::Lsr, w.bits() - k))?;
+                    if rem {
+                        self.e(enc::shift_imm(Shift::Asr, w, SCRATCH1, SCRATCH1, k))?;
+                        self.e(enc::add_shifted(AddSub::Sub, w, dst, rn, SCRATCH1, Shift::Lsl, k))?;
+                    } else {
+                        self.e(enc::shift_imm(Shift::Asr, w, dst, SCRATCH1, k))?;
+                        if b < 0 {
+                            self.e(enc::neg(w, false, dst, dst, Shift::Lsl, 0))?;
+                        }
+                    }
+                } else if rem {
+                    self.e(enc::logical_imm(Logic::And, w, dst, rn, magnitude - 1))?;
+                } else {
+                    self.e(enc::shift_imm(Shift::Lsr, w, dst, rn, k))?;
+                }
+                self.finish_int(ty, out, own, None);
+                return Ok(());
+            }
+        }
+
         let a = self.into_gpr(lhs)?;
         let ra = x(a);
-        let mask = if w == Width::W { 0xffff_ffff } else { u64::MAX };
-        let divisor = rhs.loc.const_bits().map(|c| c & mask);
         let (rb, own) = self.rhs_reg(rhs)?;
-        if divisor.is_none_or(|c| c == 0) {
+        if !rhs.loc.is_const() {
             let div0 = self.trap(TrapCode::IntDivideByZero);
             self.buf.cbz(false, w, rb, div0)?;
-        }
-        if signed && !rem && divisor.is_none_or(|c| c == mask) {
-            let ok = self.buf.new_label();
-            self.e(enc::cmn_imm(w, rb, 1, false))?;
-            self.buf.b_cond(Cond::Ne, ok)?;
-            // `lhs - 1` overflows exactly when `lhs` is the minimum value.
-            self.e(enc::cmp_imm(w, ra, 1, false))?;
-            let overflow = self.trap(TrapCode::IntOverflow);
-            self.buf.b_cond(Cond::Vs, overflow)?;
-            self.buf.bind_label(ok);
+            if signed && !rem {
+                let ok = self.buf.new_label();
+                self.e(enc::cmn_imm(w, rb, 1, false))?;
+                self.buf.b_cond(Cond::Ne, ok)?;
+                self.e(enc::cmp_imm(w, ra, 1, false))?;
+                let overflow = self.trap(TrapCode::IntOverflow);
+                self.buf.b_cond(Cond::Vs, overflow)?;
+                self.buf.bind_label(ok);
+            }
         }
         let op = if signed { DataReg::Sdiv } else { DataReg::Udiv };
         if rem {
@@ -1941,7 +2306,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         if let Some(r) = own {
             self.release_gpr(r);
         }
-        self.vs.push(int_ty(w), ValLoc::Gpr(a));
+        self.vs.push(ty, ValLoc::Gpr(a));
         Ok(())
     }
 
@@ -1963,20 +2328,24 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     // Floats.
 
     fn f_bin(&mut self, single: bool, op: Fp2) -> CResult {
-        let b = self.pop_fpr()?;
-        let a = self.pop_fpr()?;
-        let word = if single { enc::fp2_s(op, d(a), d(a), d(b)) } else { enc::fp2(op, d(a), d(a), d(b)) };
+        let b = self.pop()?;
+        let a = self.pop()?;
+        let (b, own_b) = self.read_fpr(b, FP_SCRATCH1)?;
+        let (a, own_a) = self.read_fpr(a, FP_SCRATCH0)?;
+        let (dst, out) = self.float_dest(own_a.or(own_b))?;
+        let word = if single { enc::fp2_s(op, dst, a, b) } else { enc::fp2(op, dst, a, b) };
         self.buf.emit(word);
-        self.release_fpr(b);
-        self.vs.push(if single { ValType::F32 } else { ValType::F64 }, ValLoc::Fpr(a));
+        self.finish_float(single, out, own_a, own_b);
         Ok(())
     }
 
     fn f_un(&mut self, single: bool, op: Fp1) -> CResult {
-        let a = self.pop_fpr()?;
-        let word = if single { enc::fp1_s(op, d(a), d(a)) } else { enc::fp1(op, d(a), d(a)) };
+        let a = self.pop()?;
+        let (a, own) = self.read_fpr(a, FP_SCRATCH0)?;
+        let (dst, out) = self.float_dest(own)?;
+        let word = if single { enc::fp1_s(op, dst, a) } else { enc::fp1(op, dst, a) };
         self.buf.emit(word);
-        self.vs.push(if single { ValType::F32 } else { ValType::F64 }, ValLoc::Fpr(a));
+        self.finish_float(single, out, own, None);
         Ok(())
     }
 
@@ -1993,16 +2362,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     }
 
     fn f_cmp(&mut self, single: bool, cond: Cond) -> CResult {
-        let b = self.pop_fpr()?;
-        let a = self.pop_fpr()?;
-        let word = if single { enc::fcmp_s(false, d(a), Some(d(b))) } else { enc::fcmp(false, d(a), Some(d(b))) };
+        let b = self.pop()?;
+        let a = self.pop()?;
+        let (b, own_b) = self.read_fpr(b, FP_SCRATCH1)?;
+        let (a, own_a) = self.read_fpr(a, FP_SCRATCH0)?;
+        let word = if single { enc::fcmp_s(false, a, Some(b)) } else { enc::fcmp(false, a, Some(b)) };
         self.buf.emit(word);
-        self.release_fpr(b);
-        self.release_fpr(a);
-        let r = self.alloc_gpr()?;
-        self.e(enc::cset(Width::W, x(r), cond))?;
-        self.vs.push(ValType::I32, ValLoc::Gpr(r));
-        Ok(())
+        for reg in [own_a, own_b].into_iter().flatten() {
+            self.release_fpr(reg);
+        }
+        self.finish_compare(cond, None)
     }
 
     /// Float to integer: trapping when `bounds` is `Some((lo, lo_inclusive, hi))` (valid
@@ -2087,44 +2456,36 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     /// Bounds-checks an access of `size` bytes at the popped `addr` plus `offset` and returns
     /// its address (plus the address register to release).
     fn mem_addr(&mut self, addr: StackSlot, offset: u32, size: u32) -> CResult<(Addr, Option<u8>)> {
-        let oob = self.trap(TrapCode::MemoryOutOfBounds);
-        let offset = u64::from(offset);
         if let Some(bits) = addr.loc.const_bits() {
-            let ea = u64::from(bits as u32) + offset;
-            self.buf.load_imm64(SCRATCH1, ea + u64::from(size))?;
-            self.e(enc::cmp(Width::X, SCRATCH1, MEM_SIZE, Shift::Lsl, 0))?;
-            self.buf.b_cond(Cond::Hi, oob)?;
-            self.buf.load_imm64(SCRATCH1, ea)?;
-            return Ok((Addr::Index(MEM_BASE, SCRATCH1, IndexExt::Lsl, false), None));
+            let ea = u64::from(bits as u32) + u64::from(offset);
+            let end = ea + u64::from(size);
+            if end > self.min_mem_bytes {
+                self.buf.load_imm64(SCRATCH1, end)?;
+                self.e(enc::cmp(Width::X, SCRATCH1, MEM_SIZE, Shift::Lsl, 0))?;
+                let oob = self.trap(TrapCode::MemoryOutOfBounds);
+                self.buf.b_cond(Cond::Hi, oob)?;
+            }
+            return Ok((mem_off(self.buf, MEM_BASE, ea as i64, size)?, None));
         }
-        let (ra, own) = match addr.loc {
-            ValLoc::Gpr(r) => (x(r), Some(r)),
-            ValLoc::Local(idx) if self.locals.pinned_gpr(idx).is_some() => {
-                (x(self.locals.pinned_gpr(idx).unwrap()), None)
-            }
-            _ => {
-                let r = self.into_gpr(addr)?;
-                (x(r), Some(r))
-            }
-        };
-        self.e(enc::mov(Width::W, SCRATCH1, ra))?;
-        add_const(self.buf, SCRATCH1, SCRATCH1, (offset + u64::from(size)) as i64)?;
+
+        let (ra, own) = self.read_gpr(addr, SCRATCH0)?;
+        add_const(self.buf, SCRATCH1, ra, i64::from(offset) + i64::from(size))?;
         self.e(enc::cmp(Width::X, SCRATCH1, MEM_SIZE, Shift::Lsl, 0))?;
+        let oob = self.trap(TrapCode::MemoryOutOfBounds);
         self.buf.b_cond(Cond::Hi, oob)?;
-        if offset == 0 {
+        if offset == 0 && ra != SCRATCH0 {
             return Ok((Addr::Index(MEM_BASE, ra, IndexExt::Uxtw, false), own));
         }
-        self.e(enc::mov(Width::W, SCRATCH1, ra))?;
-        add_const(self.buf, SCRATCH1, SCRATCH1, offset as i64)?;
+        add_const(self.buf, SCRATCH1, SCRATCH1, -i64::from(size))?;
         Ok((Addr::Index(MEM_BASE, SCRATCH1, IndexExt::Lsl, false), own))
     }
 
     fn mem_load(&mut self, memarg: MemArg, size: u32, kind: LoadKind) -> CResult {
         let addr = self.pop()?;
-        let (address, own) = self.mem_addr(addr, memarg.offset, size)?;
         match kind {
             LoadKind::Int(op, ty) => {
                 let r = self.alloc_gpr()?;
+                let (address, own) = self.mem_addr(addr, memarg.offset, size)?;
                 self.e(enc::ldst(op, x(r), address))?;
                 if let Some(a) = own {
                     self.release_gpr(a);
@@ -2133,6 +2494,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
             LoadKind::F32 | LoadKind::F64 => {
                 let f = self.alloc_fpr()?;
+                let (address, own) = self.mem_addr(addr, memarg.offset, size)?;
                 let word = if matches!(kind, LoadKind::F32) {
                     enc::ldst_fp_s(FpMem::Ldr, d(f), address)
                 } else {
@@ -2210,9 +2572,36 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         Ok(ty.val_type)
     }
 
+    /// A private table has no host-held borrow or another instance's stale length.
+    fn table_get(&mut self, table: u32) -> CResult {
+        let ty = self.module.table_type(table).ok_or_else(|| self.internal("table out of range"))?.elem;
+        if !super::is_private_table(self.module, table) {
+            return self.emit_helper(OFF_HELPER_TABLE_GET, 1, &[HArg::Imm(u64::from(table)), HArg::Op(0)], Some(ty));
+        }
+
+        let idx = self.pop()?;
+        let r = self.alloc_gpr()?;
+        let desc = x(r);
+        ldst(self.buf, IntMem::LdrX, desc, VMCTX, OFF_TABLES.into())?;
+        add_const(self.buf, desc, desc, i64::from(table) * TABLE_DESC_SIZE as i64)?;
+        let (idx, own) = self.read_gpr(idx, SCRATCH0)?;
+        ldst(self.buf, IntMem::LdrW, SCRATCH1, desc, OFF_TABLE_DESC_LEN.into())?;
+        self.e(enc::cmp(Width::W, idx, SCRATCH1, Shift::Lsl, 0))?;
+        let oob = self.trap(TrapCode::TableOutOfBounds);
+        self.buf.b_cond(Cond::Hs, oob)?;
+        ldst(self.buf, IntMem::LdrX, desc, desc, OFF_TABLE_DESC_BASE.into())?;
+        self.e(enc::add_shifted(AddSub::Add, Width::X, desc, desc, idx, Shift::Lsl, TABLE_ENTRY_SHIFT))?;
+        ldst(self.buf, IntMem::LdrX, desc, desc, OFF_TABLE_ENTRY_EXTERN_VAL.into())?;
+        if let Some(r) = own {
+            self.release_gpr(r);
+        }
+        self.vs.push(ty, ValLoc::Gpr(r));
+        Ok(())
+    }
+
     fn local_get(&mut self, idx: u32) -> CResult {
         let ty = *self.local_types.get(idx as usize).ok_or_else(|| self.internal("local out of range"))?;
-        if self.locals.pinned_gpr(idx).is_some() {
+        if !matches!(self.local_home(idx), LocalHome::Stack(_)) {
             self.vs.push(ty, ValLoc::Local(idx));
             return Ok(());
         }
@@ -2239,24 +2628,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             if slot.loc == ValLoc::Local(idx) {
                 return Ok(());
             }
-            // Detach any older lazy references to `idx` below the top value.
-            if self.locals.pinned_gpr(idx).is_some() {
-                let top_idx = self.vs.len() - 1;
-                let mut moves = core::mem::take(&mut self.moves);
-                for s in 0..top_idx {
-                    if self.vs.slot(s).loc == ValLoc::Local(idx)
-                        && let Some(mv) = self.vs.spill_slot(s)
-                    {
-                        moves.push(mv);
-                    }
-                }
-                let res = self.flush_moves(&mut moves);
-                self.moves = moves;
-                res?;
+            // The top value is not a reference to `idx`, so only older aliases can move.
+            if !matches!(self.local_home(idx), LocalHome::Stack(_)) {
+                self.detach_local(idx)?;
             }
-            let slot = self.vs.peek(0).ok_or_else(|| self.internal("operand stack underflow"))?;
-            match self.locals.home(&self.layout, idx) {
+            match self.local_home(idx) {
                 LocalHome::Gpr(dst) => self.load_gpr(slot.loc, ty, x(dst))?,
+                LocalHome::Fpr(dst) => self.load_fpr(slot.loc, d(dst))?,
                 LocalHome::Stack(off) => self.store_to(slot.loc, Gpr::FP, off.into())?,
             }
             return Ok(());
@@ -2266,11 +2644,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         if slot.loc == ValLoc::Local(idx) {
             return Ok(());
         }
-        if self.locals.pinned_gpr(idx).is_some() {
+        if !matches!(self.local_home(idx), LocalHome::Stack(_)) {
             self.detach_local(idx)?;
         }
-        match self.locals.home(&self.layout, idx) {
+        match self.local_home(idx) {
             LocalHome::Gpr(dst) => self.load_gpr(slot.loc, ty, x(dst))?,
+            LocalHome::Fpr(dst) => self.load_fpr(slot.loc, d(dst))?,
             LocalHome::Stack(off) => self.store_to(slot.loc, Gpr::FP, off.into())?,
         }
         self.vs.release_loc(slot.loc);
@@ -2287,30 +2666,33 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.vs.push(keep.ty, keep.loc);
             return Ok(());
         }
-        let c = self.into_gpr(cond)?;
+        let (c, own) = self.read_gpr(cond, SCRATCH0)?;
+        self.e(enc::cmp_imm(Width::W, c, 0, false))?;
+        if let Some(r) = own {
+            self.release_gpr(r);
+        }
+        self.select_on_cond(Cond::Ne)
+    }
+
+    fn select_on_cond(&mut self, cond: Cond) -> CResult {
         let b = self.pop()?;
-        let ty = b.ty;
-        if ty.is_float() {
-            let fb = self.into_fpr(b)?;
-            let fa = self.pop_fpr()?;
-            self.e(enc::cmp_imm(Width::W, x(c), 0, false))?;
-            let word = if ty == ValType::F32 {
-                enc::fcsel_s(d(fa), d(fa), d(fb), Cond::Ne)
-            } else {
-                enc::fcsel(d(fa), d(fa), d(fb), Cond::Ne)
-            };
+        let a = self.pop()?;
+        if a.ty.is_float() {
+            let (rb, own_b) = self.read_fpr(b, FP_SCRATCH1)?;
+            let (ra, own_a) = self.read_fpr(a, FP_SCRATCH0)?;
+            let (dst, out) = self.float_dest(own_a.or(own_b))?;
+            let single = a.ty == ValType::F32;
+            let word = if single { enc::fcsel_s(dst, ra, rb, cond) } else { enc::fcsel(dst, ra, rb, cond) };
             self.buf.emit(word);
-            self.release_fpr(fb);
-            self.release_gpr(c);
-            self.vs.push(ty, ValLoc::Fpr(fa));
+            self.finish_float(single, out, own_a, own_b);
         } else {
-            let rb = self.into_gpr(b)?;
-            let ra = self.pop_gpr()?;
-            self.e(enc::cmp_imm(Width::W, x(c), 0, false))?;
-            self.e(enc::cond_select(CondSel::Csel, width(ty), x(ra), x(ra), x(rb), Cond::Ne))?;
-            self.release_gpr(rb);
-            self.release_gpr(c);
-            self.vs.push(ty, ValLoc::Gpr(ra));
+            let own_a = a.loc.gpr();
+            let own_b = b.loc.gpr();
+            let (dst, out) = self.int_dest(own_a.or(own_b))?;
+            let (rb, _) = self.read_gpr(b, SCRATCH0)?;
+            let (ra, _) = self.read_gpr(a, SCRATCH1)?;
+            self.e(enc::cond_select(CondSel::Csel, width(a.ty), dst, ra, rb, cond))?;
+            self.finish_int(a.ty, out, own_a, own_b);
         }
         Ok(())
     }
@@ -2333,7 +2715,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Op::Nop => {}
             Op::Block(bt) => self.op_block(*bt)?,
             Op::Loop(bt) => self.op_loop(*bt)?,
-            Op::If(bt) => self.op_if(*bt)?,
+            Op::If(bt) => self.op_if(*bt, None)?,
             Op::Else => self.op_else()?,
             Op::End => self.op_end()?,
             Op::Br(depth) => {
@@ -2391,6 +2773,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Op::LocalSet(idx) => self.local_set(*idx, false)?,
             Op::LocalTee(idx) => self.local_set(*idx, true)?,
             Op::GlobalGet(idx) => {
+                if let Some(global) = (*idx as usize).checked_sub(self.module.num_imported_globals())
+                    .and_then(|i| self.module.globals.get(i))
+                    && !global.ty.mutable
+                {
+                    let loc = match global.init {
+                        InitExpr::I32Const(v) => Some(ValLoc::ConstI32(v)),
+                        InitExpr::I64Const(v) => Some(ValLoc::ConstI64(v)),
+                        InitExpr::F32Const(bits) => Some(ValLoc::ConstF32(bits)),
+                        InitExpr::F64Const(bits) => Some(ValLoc::ConstF64(bits)),
+                        InitExpr::RefNull(_) => Some(ValLoc::ConstI64(0)),
+                        InitExpr::RefFunc(_) | InitExpr::GlobalGet(_) => None,
+                    };
+                    if let Some(loc) = loc {
+                        self.vs.push(global.ty.val_type, loc);
+                        return Ok(());
+                    }
+                }
                 let ty = self.global_cell(*idx)?;
                 if ty.is_float() {
                     let f = self.alloc_fpr()?;
@@ -2420,10 +2819,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
 
             // ── Table ──
-            Op::TableGet(t) => {
-                let elem = self.module.table_type(*t).ok_or_else(|| self.internal("table out of range"))?.elem;
-                self.emit_helper(OFF_HELPER_TABLE_GET, 1, &[HArg::Imm(u64::from(*t)), HArg::Op(0)], Some(elem))?;
-            }
+            Op::TableGet(t) => self.table_get(*t)?,
             Op::TableSet(t) => {
                 self.emit_helper(OFF_HELPER_TABLE_SET, 2, &[HArg::Imm(u64::from(*t)), HArg::Op(0), HArg::Op(1)], None)?;
             }
@@ -2654,7 +3050,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Op::I32TruncF64S => self.f_to_int(false, W, true, Some((-2_147_483_649.0, false, 2_147_483_648.0)))?,
             Op::I32TruncF64U => self.f_to_int(false, W, false, Some((-1.0, false, 4_294_967_296.0)))?,
             Op::I64ExtendI32S => self.int_unary(I64, |fc, r| fc.e(enc::extend(ExtendOp::Sxtw, X, r, r)))?,
-            Op::I64ExtendI32U => self.int_unary(I64, |fc, r| fc.e(enc::mov(W, r, r)))?,
+            Op::I64ExtendI32U => {
+                let slot = self.pop()?;
+                let loc = if let Some(bits) = slot.loc.const_bits() {
+                    ValLoc::ConstI64(bits as i64)
+                } else {
+                    slot.loc
+                };
+                self.vs.push(I64, loc);
+            }
             Op::I64TruncF32S => {
                 self.f_to_int(true, X, true, Some((-9_223_372_036_854_775_808.0, true, 9_223_372_036_854_775_808.0)))?;
             }
@@ -2704,6 +3108,20 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Op::I64TruncSatF64U => self.f_to_int(false, X, false, None)?,
         }
         Ok(())
+    }
+}
+
+fn reverse_int_cond(cond: Cond) -> Cond {
+    match cond {
+        Cond::Lt => Cond::Gt,
+        Cond::Gt => Cond::Lt,
+        Cond::Le => Cond::Ge,
+        Cond::Ge => Cond::Le,
+        Cond::Lo => Cond::Hi,
+        Cond::Hi => Cond::Lo,
+        Cond::Ls => Cond::Hs,
+        Cond::Hs => Cond::Ls,
+        _ => cond,
     }
 }
 

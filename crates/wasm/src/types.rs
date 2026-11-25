@@ -1572,8 +1572,8 @@ pub struct ValidatedFunc {
     pub total_locals: u32,
     /// Type of every local, parameters first (`local_types.len() == total_locals`).
     pub local_types: Box<[ValType]>,
-    /// Whether the body contains `call`, `call_indirect`, or any instruction lowered to a
-    /// runtime helper call (so it is not a leaf and needs a stack-overflow check).
+    /// True when the body must be assumed to make a call for frame-elision purposes.
+    /// Includes optional runtime helper fallbacks, but not out-of-line trap stubs.
     pub has_calls: bool,
 }
 
