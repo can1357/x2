@@ -205,6 +205,39 @@ it does not and `FAILED` when the program fails.
 To see where one op's instructions go, run its loop under `cargo x profile --what=steps` (below):
 the lap it reports is one or a few iterations, instruction by instruction.
 
+Where x2 stood on 2026-11-25 (x86-64 box, bun 1.4.4, instructions per iteration, x2 / bun in
+the matching mode; `cargo x ops --js=bun`):
+
+| op | interp | baseline | jit | default |
+|---|---|---|---|---|
+| `loop` | 83 / 59 | 24 / 15 | 3 / 14 | 3 / 14 |
+| `call` | 264 / 259 | 107 / 81 | 6 / 16 | 6 / 15 |
+| `int arith` | 313 / 175 | 75 / 56 | 22 / 27 | 22 / 27 |
+| `obj.prop` | 160 / 147 | 51 / 43 | 5 / 21 | 6 / 22 |
+| `new class` | 553 / 600 | 242 / 194 | 5 / 29 | 5 / 26 |
+| `arr.push+pop` | 592 / 588 | 202 / 327 | 12 / 50 | 12 / 50 |
+| `arr.includes` | 547 / 469 | 314 / 319 | 73 / 57 | 74 / 59 |
+| `map.get` | 358 / 349 | 184 / 185 | 5 / 32 | 6 / 30 |
+| `map.delete+set` | 743 / 790 | 455 / 664 | 263 / 489 | 263 / 491 |
+| `str.charCodeAt` | 356 / 331 | 116 / 107 | 24 / 30 | 24 / 30 |
+| `str +` (`"ab" + i`) | 661 / 1248 | 353 / 708 | 266 / 428 | 266 / 430 |
+| `str concat` | 849 / 887 | 357 / 279 | 241 / 88 | 241 / 86 |
+| `obj[key]=` | 340 / 540 | 106 / 114 | 44 / 62 | 51 / 63 |
+| `absent in obj` | 425 / 464 | 142 / 107 | 40 / 58 | 38 / 59 |
+| `Math.floor` | 447 / 360 | 183 / 152 | 17 / 25 | 18 / 27 |
+| `bigint +` | 449 / 530 | 241 / 300 | 12 / 146 | 11 / 146 |
+| `JSON.stringify` | 1539 / 1679 | 1212 / 1225 | 1259 / 1138 | 1260 / 1140 |
+| `JSON.parse` | 2144 / 2164 | 1842 / 1931 | 1889 / 1855 | 1889 / 1855 |
+| `gen for-of` | 405 / 1959 | 405 / 779 | 20 / 160 | 20 / 160 |
+| `throw Error` | 3532 / 3613 | 3262 / 2934 | 2694 / 2684 | 2699 / 2677 |
+| `throw subclass` | 6053 / 4612 | 5317 / 3405 | 4011 / 3057 | 4019 / 3056 |
+
+x2's baseline tier still trails JavaScriptCore's on most single operations: each instruction
+reloads its operands from the frame, and returns go through a shared stub. The JIT tier's
+remaining gaps are data-dependent branches (`arr.includes` on small arrays, where every mismatch
+leaves the trace for a side trace), string concatenation (JavaScriptCore builds ropes) and errors
+(six allocations per `Error`).
+
 ## CPU and heap profiles
 
 ```sh
