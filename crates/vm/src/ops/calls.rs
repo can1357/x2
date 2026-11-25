@@ -85,20 +85,7 @@ pub unsafe fn CALL(st: &mut St, o: impl Operands) -> Ctl {
         // R[B] is the resolved target, B+1 its receiver, then the arguments.
         // Enter a JS function directly in those slots: no bound method or nested
         // native driver. Its usual ENTER/RETURN and trace anchors stay visible.
-        let target = unsafe { st.r(o.b()) };
-        if let Some(function) = Gc::<Function>::exact(target)
-            && let Some((shift, params)) = function.reference_window()
-            && !unsafe { VmThread::from_thread_ref(st.th) }.tracing_active()
-            && st.base.wrapping_add(o.b() + shift + params) <= unsafe { (*st.th).stack_end }
-        {
-            let given = o.c() - shift;
-            // SAFETY: the new window starts inside the verified call window; room
-            // for any missing parameters is checked above. Push before writing, so
-            // even a depth failure leaves the caller's argument slots untouched.
-            let ctl = unsafe { frame::enter_py(st, o, o.a(), o.b() + shift, params, target) };
-            if ctl == Ctl::Next {
-                for i in given..params { unsafe { st.base.add(i).write(Value::UNDEFINED) }; }
-            }
+        if let Some(ctl) = unsafe { enter_js_reference(st, o, o.c()) } {
             return ctl;
         }
         // Keep this intrinsic recognizable even at a site with varying call targets.
@@ -133,6 +120,44 @@ pub unsafe fn CALL(st: &mut St, o: impl Operands) -> Ctl {
         }
     }
     result
+}
+
+/// Enter a linked simple JS function directly in a window `[target, this, ...args]`.
+/// `count` includes the target; a missing `this` or formal parameter binds undefined.
+///
+/// # Safety
+/// The verified call has fetched its X word, and its B window contains `count` values.
+#[inline]
+unsafe fn enter_js_reference(st: &mut St, o: impl Operands, count: usize) -> Option<Ctl> {
+    let target = unsafe { st.r(o.b()) };
+    let function = Gc::<Function>::exact(target)?;
+    let (shift, params) = function.reference_window()?;
+    let shift = shift.min(count);
+    let window = o.b() + shift;
+    if unsafe { VmThread::from_thread_ref(st.th) }.tracing_active()
+        || st.base.wrapping_add(window + params) > unsafe { (*st.th).stack_end }
+    {
+        return None;
+    }
+    let ctl = unsafe { frame::enter_py(st, o, o.a(), window, params, target) };
+    if ctl == Ctl::Next {
+        for i in count - shift..params {
+            unsafe { st.base.add(i).write(Value::UNDEFINED) };
+        }
+    }
+    Some(ctl)
+}
+
+/// The original Function.prototype.call on an exact user function has the same
+/// argument window as an explicit reference call. The resolved native (not its name)
+/// determines whether to bypass it.
+#[inline]
+unsafe fn enter_function_call(st: &mut St, o: impl Operands, callee: Value, target: Value) -> Option<Ctl> {
+    if !target.is_func() || !matches!(descr::native_entry(callee), Some(NativeEntry::Bound { def, .. })
+        if def.intrinsic == Some(Intrinsic::JsFunctionCall)) {
+        return None;
+    }
+    unsafe { enter_js_reference(st, o, 1 + o.c()) }
 }
 
 /// `CALL_KW`: the call site's immutable keyword tuple names the final arguments.
@@ -214,6 +239,9 @@ pub unsafe fn CALL_METHOD(st: &mut St, o: impl Operands) -> Ctl {
             receiver_type,
         )
     };
+    if let Some(ctl) = unsafe { enter_function_call(st, o, callee, st.r(o.b())) } {
+        return ctl;
+    }
     if o.c() <= 1 && js_runtime::is_generator_next(callee)
         && let Some(object) = AnyGen::downcast(unsafe { st.r(o.b()) })
         && object.kind() == GenKind::Generator && object.func().code().has_flags(CodeFlags::JS)
@@ -1428,6 +1456,14 @@ pub unsafe fn CALL_PY_EXACT(st: &mut St, o: impl Operands) -> Ctl {
                 && !code.has_flags(CodeFlags::METHOD | CodeFlags::JS_THIS)
             {
                 quicken::plans::taken(Op::CALL_PY_EXACT, "generator");
+                if code.has_flags(CodeFlags::JS | CodeFlags::COROUTINE)
+                    && o.b() >= abi::FRAME_HEADER_SLOTS
+                {
+                    generic!(st, o);
+                    if let Some(ctl) = unsafe { call::start_js_coroutine(st, o, function) } {
+                        return ctl;
+                    }
+                }
                 let args = st.base.wrapping_add(o.b());
                 let value = slow!(
                     st,
@@ -2188,6 +2224,9 @@ pub unsafe fn CALL_METHOD_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: the live code owns the record.
     let cache = unsafe { *site };
     let aux = cache.aux;
+    if let Some(ctl) = unsafe { enter_function_call(st, o, callee, receiver) } {
+        return ctl;
+    }
     if callee == cache.cached {
         let no_self = receiver.is_no_self();
         let fits = if aux == AUX_NO_SELF {

@@ -1757,7 +1757,7 @@ unsafe fn enter_projected_next_call(
 /// Serves the JS request `next(value)` on the async generator wrapper `this` in the running
 /// driver, as `enqueue` and `drain` do with no request pending: the request's promise is made
 /// and queued, and the raw generator's frame is pushed above the running frame
-/// ([`generator::resume_for_async_next`]); leaving that frame completes the request
+/// ([`generator::resume_for_js_call`]); leaving that frame completes the request
 /// ([`finish_next_in_driver`]) and the call gives the promise.
 ///
 /// `None`, with nothing done but perhaps an allocated promise, unless the generator is idle
@@ -1802,7 +1802,7 @@ pub(crate) unsafe fn next_in_driver<O: Operands>(
     let sent = if current == START { Value::NONE } else { value };
     set_state(&vm.rt, this, EXEC);
     // SAFETY: caller contract; the object is `Created` (sending `None`) or `Suspended`.
-    if unsafe { generator::resume_for_async_next(st, o, object, sent, this, window) } {
+    if unsafe { generator::resume_for_js_call(st, o, object, sent, this, window) } {
         return Some(Ctl::Next);
     }
     // SAFETY: as above; the refused push changed nothing.
@@ -1860,6 +1860,30 @@ pub(crate) fn finish_next_in_driver(
     Ok(target)
 }
 
+/// Complete an in-driver eager async-function entry. The call needs its own
+/// promise even when returning another promise (thenable adoption is observable).
+pub(crate) fn finish_eager_in_driver(vm: &mut VmThread, object: AnyGen, end: StepEnd) -> PyResult<Value> {
+    let rejection = if matches!(end, StepEnd::Raised) {
+        Some(caught_reason(vm, vm.rt.raised())?)
+    } else {
+        None
+    };
+    abi::rooted(vm, 2, |vm, roots| {
+        if let Some(reason) = rejection { roots.set(0, reason); }
+        let driver = promise::new_promise(vm)?;
+        roots.set(1, driver);
+        match end {
+            StepEnd::Returned(value) => promise::resolve(vm, driver, value)?,
+            StepEnd::Raised => promise::reject(vm, driver, roots[0])?,
+            StepEnd::Yielded(value) => {
+                promise::set_driven(&vm.rt, driver, object.value());
+                finish_stepped(vm, driver, object, Ok(Sent::Yielded(value)), false)?;
+            }
+        }
+        Ok(driver)
+    })
+}
+
 /// `end` as the outcome of a resumption from Rust.
 fn sent_of(vm: &VmThread, end: StepEnd) -> PyResult<Sent> {
     match end {
@@ -1900,9 +1924,10 @@ fn finish_stepped(
     driver: Value,
     object: AnyGen,
     result: PyResult<Sent>,
+    from_job: bool,
 ) -> PyResult<()> {
     match after_resumption(vm, object, result, driver) {
-        Ok(Stop::Awaiting(tail)) => serve_tail(vm, tail, true),
+        Ok(Stop::Awaiting(tail)) => serve_tail(vm, tail, from_job),
         Ok(Stop::Outcome(result)) => settle_step(vm, driver, result),
         Err(exception) => step(vm, driver, StepInput::Throw(exception)),
     }
@@ -2103,7 +2128,7 @@ pub(crate) fn job_left(
     if is_js_instance(&vm.rt, driver, &JS_ASYNC_GENERATOR_TYPE) {
         finish_resumed(vm, driver, object, result, true)?;
     } else {
-        finish_stepped(vm, driver, object, result)?;
+        finish_stepped(vm, driver, object, result, true)?;
     }
     Ok(room.and_then(|room| host::pop_job_resumption(vm, room)))
 }

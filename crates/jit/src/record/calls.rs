@@ -2965,6 +2965,19 @@ fn native_call(
     {
         let Some(target_slot) = args.next() else { return Ok(false) };
         let target = rec.value(target_slot);
+        if matches!(insn.form, Op::CALL_METHOD | Op::CALL_METHOD_NATIVE)
+            && target_slot == insn.b
+            && let Some(function) = Gc::<Function>::exact(target)
+            && let Some((shift, _)) = function.reference_window()
+        {
+            // The VM enters the resolved JS function in this same window. Guard
+            // the native as well as the inner function's code: both can change.
+            guard_target(rec, callee_slot, callee, def)?;
+            let actual = rec.get(target_slot)?;
+            let first = (target_slot + shift).min(args.end);
+            inline_js(rec, function, actual, first, JsInputs::Window(args.end - first), shift == 1)?;
+            return Ok(true);
+        }
         let Some(inner @ NativeEntry::Bound { def: target_def, .. }) = descr::native_entry(target) else {
             return Ok(false);
         };

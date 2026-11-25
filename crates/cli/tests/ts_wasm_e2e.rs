@@ -3281,6 +3281,26 @@ console.log('ok');
 }
 
 #[test]
+fn function_call_inlines_the_live_target_and_honors_overrides() {
+    let s = Scratch::new("function_call");
+    let p = s.write("call.js", r#"
+const make = n => function (x, y) { return this.k + n + x + (y === undefined ? 0 : y); };
+function loop(f) {
+    let sum = 0;
+    for (let i = 0; i < 200; ++i) sum += f.call({k:1}, i);
+    return sum;
+}
+const a = make(2), b = make(4);
+if (loop(a) !== 20500 || loop(b) !== 20900) throw Error("target or this");
+a.call = () => 7;
+if (loop(a) !== 1400) throw Error("shadowed call");
+console.log("ok");
+"#);
+    let (out, _) = run_ok(&["--jit=on", "--jit-hotloop=4", "--gc-verify"], &p);
+    assert_eq!(out, "ok\n");
+}
+
+#[test]
 fn js_member_references_call_the_resolved_target_not_its_call_property() {
     let s = Scratch::new("js_reference_call");
     let script = s.write("reference.js", r#"

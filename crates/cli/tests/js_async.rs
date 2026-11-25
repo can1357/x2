@@ -633,6 +633,34 @@ console.log(promises, generators, sum);
     expect(&["--jit=on", "--jit-hotloop=4"], &main, 0, "100000 20000 399980000\n");
 }
 
+#[test]
+fn eager_async_calls_check_the_queue_after_the_body() {
+    let scratch = Scratch::new("eager_call");
+    let script = scratch.write("eager.js", r#"
+let log = [];
+async function child(i) {
+    if (i === 100) queueMicrotask(() => log.push("queued"));
+    if (i === 101) throw "bad";
+    if (i === 102) return {then(resolve) { log.push("adopt"); resolve(17); }};
+    if (i === 103) { await 0; log.push("child"); }
+    return i;
+}
+async function loop() {
+    for (let i = 0; i < 110; i++) {
+        try {
+            const v = await child(i);
+            if (i >= 100 && i <= 103) log.push(v);
+        } catch (e) { log.push(e); }
+    }
+}
+await loop();
+console.log(log.join(","));
+"#);
+    for flags in [&["--jit=on", "--jit-hotloop=4", "--gc-verify"][..], &["--jit=off", "--baseline=off"][..]] {
+        expect(flags, &script, 0, "queued,100,bad,adopt,17,child,103\n");
+    }
+}
+
 /// Native methods of JS runtime objects at hot sites: async generator `next`/`return`/`throw`
 /// (the typed entries in traces and baseline code, with and without an argument, rejecting
 /// bodies included), a call site whose receiver is sometimes a class with its own `next`, and

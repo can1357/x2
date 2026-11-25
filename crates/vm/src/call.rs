@@ -1448,6 +1448,39 @@ unsafe fn bind_generator(
     Ok(object)
 }
 
+/// Eagerly enter a JS coroutine in the current bytecode driver. Its private promise
+/// is first needed on suspension or delivery to the caller, not during its body.
+///
+/// # Safety
+/// This is a generic positional call with X fetched, a linked JS coroutine, exact
+/// positional arity and no receiver binding. Its window has a complete call header.
+pub(crate) unsafe fn start_js_coroutine(
+    st: &mut St, o: impl Operands, function: Gc<Function>,
+) -> Option<Ctl> {
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    if vm.tracing_active() || vm.rt.heap().alloc_observed() || unsafe { crate::record::recording(st) } {
+        return None;
+    }
+    unsafe { crate::slow::publish(st, o) };
+    let args = st.base.wrapping_add(o.b());
+    if function::prepare(vm, function).is_err() {
+        return Some(Ctl::Raise);
+    }
+    let Ok(object) = (unsafe { bind_generator(vm, function, None, args, o.c(), Value::NONE) }) else {
+        return Some(Ctl::Raise);
+    };
+    if unsafe { generator::resume_for_js_call(st, o, object, Value::NONE, object.value(), o.b()) } {
+        return Some(Ctl::Next);
+    }
+    // Stack pressure: use the ordinary checked native entry (and its rejection
+    // semantics), without rebinding the already-created coroutine.
+    let vm = unsafe { VmThread::from_thread(st.th) };
+    Some(match finish_generator(vm, object) {
+        Ok(promise) => { unsafe { st.w(o.a(), promise) }; Ctl::Next }
+        Err(_) => Ctl::Raise,
+    })
+}
+
 /// Creates the generator of an exact resumable function from a quickened call.
 ///
 /// `callee` (a generator, coroutine or async generator function) is called with the `nargs`

@@ -34,7 +34,7 @@
 //!   awaitable's protocol to the awaitable in `SEND`'s B (a plain yield completes the step and
 //!   jumps with the value, a delegated yield falls through, a return raises
 //!   `StopAsyncIteration` at the `SEND`, an exception completes the step: [`asend_unwound`]).
-//! - **A JS `next(v)` request** (`resume_for_async_next`, from the `CALL_METHOD_NATIVE` of
+//! - **A JS `next(v)` request** (`resume_for_js_call`, from the `CALL_METHOD_NATIVE` of
 //!   `wrapper.next(v)`, ADR 0196): the raw
 //!   async generator of an idle JS async generator, with [`INFO_JS_ASYNC_RESUMER`]; its yield,
 //!   `await`, return or escaping exception completes the request
@@ -2268,7 +2268,7 @@ unsafe fn deliver_special(
     }
     if info.flags() & INFO_JS_ASYNC_RESUMER != 0 {
         // SAFETY: caller contract.
-        return unsafe { end_async_next(st, object, info, completion.end(value)) };
+        return unsafe { end_js_call(st, object, info, completion.end(value)) };
     }
     // SAFETY: caller contract.
     unsafe { deliver_join(st, info, completion) }
@@ -3047,7 +3047,7 @@ pub(crate) unsafe fn task_unwound(st: &mut St, info: FrameInfo) -> Option<Ctl> {
 
 /// `FrameInfo` flag of a JS async generator's raw `GEN` frame resumed in the caller's driver
 /// for a JS `next(v)` request: `wrapper.next(v)` (`CALL_METHOD_NATIVE`),
-/// `resume_for_async_next`.
+/// `resume_for_js_call`.
 ///
 /// Its yield, return or escaping exception completes the request
 /// (`js_runtime::asyncfn::finish_next_in_driver`), after which the call gives the request's
@@ -3090,8 +3090,8 @@ pub const JOB_SAVED_SLOTS: usize = 1;
 /// Where a job driver's frame keeps its driver: the word below its header.
 const JOB_DRIVER_SLOT: usize = FRAME_HEADER_SLOTS + 1;
 
-/// Pushes the JS async generator `object` as the `GEN` frame of the running call (a
-/// `CALL_METHOD_NATIVE` with its X word fetched, window `window`, result to
+/// Pushes a JS coroutine (eager function entry) or async generator (a `next`
+/// request) as the `GEN` frame of the running call (X fetched, window `window`, result to
 /// `o.a()`) with [`INFO_JS_ASYNC_RESUMER`], resuming it with `sent`, keeps `wrapper` in the
 /// window's spare header word ([`task_saved_slot`]) and continues there. False, with nothing
 /// done, when the frame does not fit above the running frame or the recursion limit is
@@ -3100,7 +3100,7 @@ const JOB_DRIVER_SLOT: usize = FRAME_HEADER_SLOTS + 1;
 /// # Safety
 /// `st` is a running handler's state at such a call; `object` is `Created` (with `sent`
 /// `None`) or `Suspended`; `window` is at least [`FRAME_HEADER_SLOTS`].
-pub(crate) unsafe fn resume_for_async_next<O: Operands>(
+pub(crate) unsafe fn resume_for_js_call<O: Operands>(
     st: &mut St,
     o: O,
     object: AnyGen,
@@ -3160,7 +3160,7 @@ pub(crate) unsafe fn resume_for_async_next<O: Operands>(
 /// # Safety
 /// `st` is a running handler's (or the unwinder's) state in such a frame, its header intact,
 /// whose `FrameInfo` is `info`.
-unsafe fn end_async_next(st: &mut St, object: AnyGen, info: FrameInfo, end: StepEnd) -> Ctl {
+unsafe fn end_js_call(st: &mut St, object: AnyGen, info: FrameInfo, end: StepEnd) -> Ctl {
     // SAFETY: caller contract: the header is intact; the caller is live, and its call (core
     // word and X word, like a task step's `CALL_EX`) kept the wrapper in the saved register,
     // which the collector reports while the call is suspended.
@@ -3181,12 +3181,35 @@ unsafe fn end_async_next(st: &mut St, object: AnyGen, info: FrameInfo, end: Step
         StepEnd::Yielded(value) | StepEnd::Returned(value) => value,
         StepEnd::Raised => Value::NONE,
     };
+    if object.kind() == GenKind::Coroutine && let StepEnd::Returned(value) = end {
+        // An immediately awaited return whose promise never escapes. The same
+        // register is overwritten by successful await, with no callback, poll or
+        // other job in between. Check *after* the inner body: it could enqueue work.
+        let next = unsafe { *resume };
+        if next.op_byte() == Op::YIELD as u8 && next.c() == YIELD_JS_AWAIT as usize
+            && next.a() == info.ret_dst() && next.b() == info.ret_dst()
+            && crate::js_runtime::is_primitive(value)
+            && unsafe { is_scheduler_owned_async_frame(caller) }
+            && FrameInfo::from_value(unsafe { frame::header(caller, INFO_SLOT) }).flags() & INFO_JOB_RESUMER != 0
+            && unsafe { running(caller) }.kind() == GenKind::Coroutine
+            && !vm.rt.heap().alloc_observed()
+            && !unsafe { crate::record::recording(st) }
+            && crate::js_runtime::asyncfn::can_project_request(vm)
+        {
+            unsafe { caller.add(info.ret_dst()).write(value); st.pc = resume.add(1); }
+            return Ctl::Next;
+        }
+    }
     // The caller now executes its call, whose header words (the saved register among them) a
     // collection clears: the wrapper and the value stay rooted here (rule G1).
     let finished = rooted(vm, 2, |vm, slots| {
         slots.set(0, wrapper);
         slots.set(1, value);
-        crate::js_runtime::asyncfn::finish_next_in_driver(vm, wrapper, object, end)
+        if object.kind() == GenKind::Coroutine {
+            crate::js_runtime::asyncfn::finish_eager_in_driver(vm, object, end)
+        } else {
+            crate::js_runtime::asyncfn::finish_next_in_driver(vm, wrapper, object, end)
+        }
     });
     match finished {
         Ok(promise) => {
@@ -3216,7 +3239,7 @@ pub(crate) unsafe fn async_next_unwound(
         return None;
     }
     // SAFETY: caller contract.
-    Some(unsafe { end_async_next(st, object, info, StepEnd::Raised) })
+    Some(unsafe { end_js_call(st, object, info, StepEnd::Raised) })
 }
 
 /// Runs the microtask that resumes `object` (the suspended coroutine of the driver promise

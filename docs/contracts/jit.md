@@ -1071,6 +1071,16 @@ modelled runs do not pay for entering.
 
 ### 10.8 Projected async-generator results
 
+A quickened positional call can start an exact JS coroutine in the caller's driver.
+Its first suspension sets up the ordinary promise reaction; synchronous throws reject
+the result and returned objects still undergo thenable adoption. The driver need not
+publish a result promise before the call returns. If a primitive return is consumed
+by the immediately following narrow `YIELD JS_AWAIT` with identical input, output and
+call destination, the promise and empty job can both be skipped, but only in the
+scheduler's coroutine job, with pristine promise operations, no pending work, poll
+or observer. The check is made *after* the callee has run. Other cases return a real
+promise and run the original await.
+
 The async driver can deliver a native generator's yielded item without creating an
 iterator-result object. The compiler emits a `YIELD JS_AWAIT_NEXT_ITEM A, B` followed
 by a one-word `JMP slow_unpack`. The ordinary job sends the full iterator result
@@ -1795,6 +1805,10 @@ the same window offset and guards the live target's code. A spread stages the ex
 argument list (without target or receiver) in the third slot for `JsReferenceApply`, which
 routes through `with_list_arguments` and `call_this` without building a positional tuple.
 Proxies, complex binders and instrumented calls retain the language's `call_this` path.
+An explicit `f.call(thisArg, ...args)` with a positional method window uses the
+same binding only after ordinary property lookup resolves the original native
+`Function.prototype.call`. A trace guards that native and its definition as well as
+the target code; an own `call`, a changed prototype method, and a proxy remain observable.
 
 A lexical private brand uses the weak identity table's inline key/value pair for
 its first receiver. It is an ephemeron entry, not a strong cache: the table marks its
