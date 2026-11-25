@@ -39,7 +39,7 @@ use super::{Body, Callee, ClassRef, Cx, FunctionHead, Storage};
 use crate::ast::{
     CallArg, ClassExpr, ClassMember, Expr, MemberProp, MethodKind, Param, PropKey, Span, Stmt,
 };
-use crate::scope::{BindingId, BlockKey, FuncId, FuncKind};
+use crate::scope::{BindingId, BlockKey, FuncId};
 
 /// `LOAD_SUPER_*` X of a member `super.name`: `JavaScript`'s lookup.
 const SUPER_MEMBER: u32 = SUPER_TWO_ARGS | SUPER_JS;

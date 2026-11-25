@@ -31,7 +31,7 @@ use abi::Value;
 use objects::list::{self, List};
 use objects::{Gc, MethodDef, NativeFn, PyResult, Rt, descr};
 
-use super::{Key, call_method, get, is_native, is_nullish, member, set};
+use super::{Key, call_method, get, is_nullish, member, set};
 use crate::binding::{OpenClass, Slot, This, native};
 use crate::js_runtime::{call_this, is_callable, state_rt, vm_of};
 use crate::registry::StateKey;
