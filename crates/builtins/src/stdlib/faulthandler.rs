@@ -1142,6 +1142,7 @@ fn unregister(rt: &mut Rt, _module: Value, signum: Value) -> PyResult<Value> {
 
 /// CPython's `faulthandler_suppress_crash_report`: no core file for a deliberate crash.
 fn suppress_crash_report() {
+    pal::signal::suppress_crash_report();
     let limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

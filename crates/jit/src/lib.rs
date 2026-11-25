@@ -9,6 +9,7 @@
 pub mod asm;
 pub mod baseline;
 pub mod compile;
+pub mod crash;
 pub mod deps;
 pub mod engine;
 pub mod entry;

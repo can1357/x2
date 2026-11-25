@@ -67,6 +67,20 @@ shows in the profile as `write`/`open`.
 declines and guard failures), the `X2_JIT_NO*` triage knobs and `X2_JIT_TRACEMAX` /
 `X2_JIT_SKIPTRACE` bisection (docs/contracts/jit.md §10.5 "Triage knobs").
 
+## When x2 crashes
+
+A fatal signal (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP`, `SIGABRT`, so also a Rust
+panic) prints a report on stderr: the stack with Rust frames, JIT code (named as
+`--jit-dump=asm` names it, with the exit a trace was heading for) and the Python/JavaScript
+frames intertwined, the registers, the machine code around the pc (listing notes when the run
+built listings), the bytecode the innermost guest frame runs. It saves
+`$X2_CRASH_DIR/x2-crash-<pid>.dmp` (a minidump: `minidump-stackwalk --use-local-debuginfo`,
+`lldb -c`) and `x2-crash-<pid>.jit.pb` (every JIT region with its code and disassembly,
+traces, exits, baseline functions: `protoc --decode=x2.crash.Crash -I crates/cli/src/crash
+crash.proto`); `X2_CRASH_DIR` defaults to the temporary directory. `X2_CRASH_HANDLER=0`
+turns it off; `faulthandler.enable()` takes the signals over. Contract:
+docs/adr/0203-crash-handler.md.
+
 ## Running programs by hand
 
 Run anything that may start processes (Bun or Node test files, fixtures, servers, repros of

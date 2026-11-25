@@ -5,8 +5,8 @@
 //! instruction runs again and ends the process. A sent signal re-runs nothing, so it would be
 //! lost, where CPython (no handler) is killed by it. [`install`] puts a forwarder in front of
 //! the runtime's handler: a sent signal ends the process with the default action, a real fault
-//! goes to the handler it replaced. `faulthandler.enable()` installs its own handlers over it
-//! and restores it on `disable()`.
+//! goes to the handler it replaced (`pal::signal::sent` tells them apart).
+//! `faulthandler.enable()` installs its own handlers over it and restores it on `disable()`.
 
 use core::ffi::{c_int, c_void};
 use core::{mem, ptr};
@@ -17,26 +17,6 @@ const SIGNALS: [c_int; 2] = [libc::SIGSEGV, libc::SIGBUS];
 
 /// The handler each forwarded signal had before [`install`].
 static PREVIOUS: [OnceLock<libc::sigaction>; 2] = [OnceLock::new(), OnceLock::new()];
-
-/// Whether `info` marks a signal some process sent rather than a fault.
-///
-/// Faults carry a positive, small code everywhere (`SEGV_MAPERR`, `BUS_ADRALN`, …). Linux
-/// reports a sent signal as `SI_USER` (0) or a negative code (`SI_QUEUE`, `SI_TKILL`, …).
-/// Darwin's `<sys/signal.h>` names `SI_USER` … `SI_MESGQ` 0x10001–0x10005, but its `kill()`
-/// and `raise()` deliver a `SIGSEGV`/`SIGBUS` with a fault code (`SEGV_ACCERR`, `BUS_ADRALN`),
-/// no sender and no address. A null fault address is never a stack-guard hit, so the
-/// default action is also what the runtime's handler would end a real fault there with.
-const fn sent(info: &libc::siginfo_t) -> bool {
-    let code = info.si_code;
-    #[cfg(target_vendor = "apple")]
-    {
-        code <= 0 || matches!(code, 0x10001..=0x10005) || info.si_addr.is_null()
-    }
-    #[cfg(not(target_vendor = "apple"))]
-    {
-        code <= 0
-    }
-}
 
 /// Installs the forwarder for both signals, once per process, over a handler that is neither
 /// the default nor `SIG_IGN` (with those, a sent signal already does what CPython's does).
@@ -71,8 +51,8 @@ extern "C" fn forward(signum: c_int, info: *mut libc::siginfo_t, context: *mut c
         .iter()
         .position(|&number| number == signum)
         .and_then(|index| PREVIOUS[index].get());
-    // SAFETY: the kernel passes a valid `siginfo_t` to an `SA_SIGINFO` handler.
-    let was_sent = sent(unsafe { &*info });
+    // SAFETY: the kernel passes a valid `siginfo_t` and context to an `SA_SIGINFO` handler.
+    let was_sent = unsafe { pal::signal::sent(info, context) };
     let Some(previous) = previous.filter(|_| !was_sent) else {
         // SAFETY: async-signal-safe calls; the signal stays blocked until this handler
         // returns, then the default action ends the process.

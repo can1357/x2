@@ -97,11 +97,11 @@ const _: () = assert!(
 /// entry's driver or the trampoline's saved registers): the words a generic step reloads
 /// after the stepping handler (which preserves only `rsp`). 8 mod 16, so `rsp` is 16-byte
 /// aligned inside an activation.
-const ACTIVATION: i32 = 72;
+pub const ACTIVATION: i32 = 72;
 /// Activation-frame slot of the shared block.
 const F_SHARED: i64 = 0;
 /// Activation-frame slot of the thread's dispatch table (0 in trampoline activations).
-const F_TABLE: i64 = 8;
+pub const F_TABLE: i64 = 8;
 /// Activation-frame slot of TH.
 const F_TH: i64 = 16;
 /// Activation-frame slot of the quick-step table.
@@ -117,7 +117,7 @@ const F_PC: i64 = 56;
 
 /// The callee-saved registers the trampoline saves (an even count keeps the activation
 /// aligned as in a direct entry).
-const SAVED: [Gpr; 6] = [Gpr::RBP, Gpr::RBX, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
+pub const SAVED: [Gpr; 6] = [Gpr::RBP, Gpr::RBX, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
 
 /// A section of a function's code.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

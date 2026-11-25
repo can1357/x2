@@ -1434,8 +1434,11 @@ pub enum Start {
 pub unsafe fn run_nested(vm: &mut VmThread, start: Start, base: *mut Value) -> u64 {
     // The callee-saved registers of every native frame above this one, spilled here, and the
     // floor of the explicit collection's native-stack scan for the nested run.
-    let floor = NativeFloor::capture();
-    let saved_floor = vm.swap_driver_native_sp(floor.address());
+    let floor = DriverFloor {
+        registers: NativeFloor::capture(),
+        outer: vm.driver_native_sp(),
+    };
+    vm.swap_driver_native_sp(floor.registers.address());
     // The traces running as this activation starts (jit.md §10.5 "Nested activations").
     let running = vm.jit_engine_ptr().map_or(0, |engine| {
         // SAFETY: the installed engine lives until this VM drops or replaces it.
@@ -1476,10 +1479,62 @@ pub unsafe fn run_nested(vm: &mut VmThread, start: Start, base: *mut Value) -> u
         (*th).base = caller;
         word
     };
-    vm.swap_driver_native_sp(saved_floor);
+    vm.swap_driver_native_sp(floor.outer);
     vm.jit_local.floor_running.set(saved_running);
     hint::black_box(&floor);
     word
+}
+
+/// The native-stack floor [`run_nested`] publishes for its driver activation
+/// (`VmThread::driver_native_sp` is the address of `registers`), followed by the floor of the
+/// activation it runs inside: the chain [`DriverFloors`] walks.
+#[repr(C)]
+struct DriverFloor {
+    /// The callee-saved registers as the driver's Rust caller held them.
+    registers: NativeFloor,
+    /// The enclosing activation's floor; null for the outermost.
+    outer: *const u8,
+}
+
+/// The native-stack floors of a thread's driver activations, innermost first: one per
+/// [`run_nested`] on its native stack, as many as frames that start an activation
+/// ([`PythonFrame::entered`]), in the same order. A crash report places each activation's
+/// Python frames at the native frame holding its floor.
+#[derive(Debug)]
+pub struct DriverFloors {
+    /// The next floor to yield (null when done).
+    next: *const u8,
+}
+
+impl DriverFloors {
+    /// The floors of the thread `vm` runs on, from its innermost activation.
+    ///
+    /// # Safety
+    /// `vm` is live and its thread is the calling thread (or stopped): the floors lie on that
+    /// thread's native stack, in frames that have not returned.
+    pub const unsafe fn of(vm: *const VmThread) -> Self {
+        // SAFETY: caller contract; reading one word of the live state.
+        let next = unsafe { (*vm).local.driver_native_sp };
+        Self { next }
+    }
+}
+
+impl Iterator for DriverFloors {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        let floor = self.next;
+        if floor.is_null() {
+            return None;
+        }
+        // SAFETY: a published floor is the `registers` field of a live `DriverFloor` (caller
+        // contract of `of`), so `outer` follows it.
+        let outer = unsafe { (*floor.cast::<DriverFloor>()).outer };
+        // Outer activations lie higher on the downward-growing stack: anything else is a
+        // broken chain.
+        self.next = if outer.addr() > floor.addr() { outer } else { core::ptr::null() };
+        Some(floor.addr())
+    }
 }
 
 /// The caller of a frame.
@@ -1566,6 +1621,9 @@ pub struct PythonFrame {
     pub function: Gc<Function>,
     /// The instruction it is executing (the call it is in, for every frame but the innermost).
     pub pc: *const Ins,
+    /// Rust pushed it (an `ENTRY` frame, or a `GEN` frame resumed from Rust): the first frame
+    /// of its driver activation ([`DriverFloors`]).
+    pub entered: bool,
 }
 
 impl PythonFrame {
@@ -1583,7 +1641,29 @@ pub struct PythonFrames<'a> {
     /// The next frame to yield, or `None` when done.
     next: Option<(*mut Value, *const Ins)>,
     /// Ties the walk to an unchanging stack.
-    _vm: &'a VmThread,
+    _vm: core::marker::PhantomData<&'a VmThread>,
+}
+
+impl PythonFrames<'static> {
+    /// Walks the frames of the thread `th` from its published `base` and `pc` without
+    /// borrowing its VM: for a fault handler, or a watchdog reading a thread that may be
+    /// running (the walk is then a racy snapshot, as CPython's faulthandler's).
+    ///
+    /// # Safety
+    /// `th` is a live thread whose published `base` heads a chain of complete frame headers.
+    pub unsafe fn of_thread(th: *const abi::Thread) -> Self {
+        // SAFETY: caller contract; volatile reads of the two published words.
+        let (base, pc) = unsafe {
+            (
+                ptr::read_volatile(&raw const (*th).base),
+                ptr::read_volatile(&raw const (*th).pc),
+            )
+        };
+        Self {
+            next: (!pc.is_null()).then_some((base, pc)),
+            _vm: core::marker::PhantomData,
+        }
+    }
 }
 
 impl Iterator for PythonFrames<'_> {
@@ -1599,8 +1679,16 @@ impl Iterator for PythonFrames<'_> {
             return None;
         };
         // SAFETY: as above.
-        self.next = unsafe { caller_of(base) };
-        Some(PythonFrame { base, function, pc })
+        let (caller, caller_pc, entered) = unsafe { caller_link(base) };
+        // SAFETY: the caller of a live frame is a live frame (or the sentinel).
+        let more = unsafe { header(caller, FUNC_SLOT) }.is_func() && !caller_pc.is_null();
+        self.next = more.then_some((caller, caller_pc));
+        Some(PythonFrame {
+            base,
+            function,
+            pc,
+            entered,
+        })
     }
 }
 
@@ -1617,6 +1705,9 @@ impl VmThread {
         } else {
             Some((th.base, th.pc))
         };
-        PythonFrames { next, _vm: self }
+        PythonFrames {
+            next,
+            _vm: core::marker::PhantomData,
+        }
     }
 }

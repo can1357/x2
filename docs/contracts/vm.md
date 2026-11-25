@@ -1198,6 +1198,10 @@ exception`, or x2's `can't jump out of a 'try' or 'with' block`). Unbound locals
   keyword-name tuple, a class call's fresh instance (kept in `R[B-3]`), an argument array
   built from a bound method and its receiver). Implicit collections (allocation, polls)
   still scan the whole native stack.
+  The word after the snapshot holds the enclosing activation's floor (`frame::DriverFloors`
+  walks the chain, innermost first): one floor per activation, as many as frames Rust pushed
+  (`PythonFrame::entered`), which is how a crash report places each activation's Python
+  frames among the native ones.
   `BytesIO.write` also uses the floor for the full collection of its export check, but only
   before acquiring the source and only with direct-call provenance. `call_slow`, `call_ex`
   and the cached native call helpers certify the immediate published call window, including

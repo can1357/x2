@@ -422,9 +422,7 @@ impl Backend for X64<'_> {
             cx.be.e.jmp32(handler).map_err(asm_error)?;
         } else {
             cx.be.e.data(&handler.to_le_bytes());
-            if let Some(marks) = &mut cx.marks {
-                marks.handler_literal = Some(cx.be.e.pos());
-            }
+            cx.data = Some(cx.be.e.pos());
             cx.be.e.jmp_m(Mem::rip(0));
         }
         cx.be.e.push_i32(cx.be.trace_id as i32);
@@ -1342,8 +1340,8 @@ fn fp_pool(cx: &mut Cx<'_, '_>) {
         cx.be.fp_literals.push((k, addr));
     }
     cx.be.fp_literals.reverse();
-    if e.pos() != end && let Some(marks) = &mut cx.marks {
-        marks.handler_literal = Some(e.pos());
+    if e.pos() != end {
+        cx.data = Some(e.pos());
     }
 }
 

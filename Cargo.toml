@@ -35,6 +35,9 @@ wasm = { path = "crates/wasm" }
 # Pre-approved external crates (PLAN.md §2.1). Anything else needs an ADR.
 libc = "0.2"
 memchr = "2.8"
+# ADR 0203: demangles Rust symbols and unwinds image code by its CFI in crash reports.
+rustc-demangle = "0.1"
+gimli = { version = "0.34", default-features = false, features = ["read"] }
 # ADR 0199: parse runtime package-cache configuration and compare npm package versions.
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 semver = "1"

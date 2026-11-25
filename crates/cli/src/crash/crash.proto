@@ -1,0 +1,289 @@
+// The JIT record of an x2 crash: `x2-crash-<pid>.jit.pb`, written by the crash handler
+// (crates/cli/src/crash.rs) next to the minidump `x2-crash-<pid>.dmp`.
+//
+//   protoc --decode=x2.crash.Crash -I crates/cli/src/crash crash.proto < x2-crash-<pid>.jit.pb
+//
+// Addresses are this process's virtual addresses, as in the minidump. A JIT code region's
+// `machine_code` holds its bytes as they were at the crash.
+
+syntax = "proto3";
+
+package x2.crash;
+
+// One crash of one process.
+message Crash {
+  Process process = 1;
+  Fault fault = 2;
+  // The crashing thread's stack, innermost first: machine-code frames (Rust, C, JIT code)
+  // with the guest frames each driver activation runs placed above the native frame that
+  // entered the driver.
+  repeated Frame frames = 3;
+  // The code the JIT made and what it knows about it; absent when no engine runs.
+  Jit jit = 4;
+}
+
+message Process {
+  uint32 pid = 1;
+  // `CARGO_PKG_VERSION` of the x2 that crashed.
+  string version = 2;
+  // "aarch64" or "x86_64".
+  string arch = 3;
+  // "macos" or "linux".
+  string os = 4;
+  repeated string argv = 5;
+}
+
+message Fault {
+  // "SIGSEGV", "SIGBUS", "SIGILL", "SIGFPE", "SIGTRAP" or "SIGABRT".
+  string signal = 1;
+  int32 number = 2;
+  // `si_code` and its name ("SEGV_MAPERR", ...; empty when it has none).
+  int32 code = 3;
+  string code_name = 4;
+  // `si_addr`: the faulting address of a memory fault.
+  uint64 address = 5;
+  uint64 pc = 6;
+  // The crashing thread's native id (`threading.get_native_id()`) and name.
+  uint64 thread_id = 7;
+  string thread_name = 8;
+  // What the handler concluded beyond the signal: a Rust panic's message and location, or
+  // "stack overflow".
+  string reason = 9;
+  repeated Register registers = 10;
+}
+
+message Register {
+  string name = 1;
+  uint64 value = 2;
+}
+
+message Frame {
+  oneof kind {
+    NativeFrame native = 1;
+    GuestFrame guest = 2;
+  }
+}
+
+message NativeFrame {
+  // The instruction of the innermost frame, the return address of the others.
+  uint64 pc = 1;
+  // The demangled symbol, or for JIT code the title of the region (`trace 3 loop at f
+  // (a.py:2) pc 14`).
+  string symbol = 2;
+  // `pc` minus the symbol's (region's) start.
+  uint64 offset = 3;
+  // The image the pc lies in (empty for JIT code) and its link-time address there.
+  string image = 4;
+  uint64 image_address = 5;
+  // Set for machine code the JIT generated.
+  bool jit = 6;
+}
+
+message GuestFrame {
+  // "python" or "javascript".
+  string language = 1;
+  string function = 2;
+  string file = 3;
+  uint32 line = 4;
+  // The instruction being executed: a word offset in the code object's bytecode.
+  uint32 pc = 5;
+  // The code object's address.
+  uint64 code = 6;
+  // The first frame of its driver activation: Rust code pushed it (`vm::frame::run_nested`).
+  bool entered = 7;
+}
+
+// The JIT's code and what it knows about it (`jit::crash::Snapshot`), taken on the crashing
+// thread.
+message Jit {
+  // A part of the engine's state was being changed when the crash came (an install, a flush,
+  // a baseline compilation): what that part holds (traces, stats or baseline functions) is
+  // missing.
+  bool busy = 1;
+  JitOptions options = 2;
+  // Absent when busy.
+  JitStats stats = 3;
+  // The recording in progress, if any.
+  Recording recording = 4;
+  // The machine code the JIT made, sorted by start, non-overlapping.
+  repeated CodeRegion regions = 5;
+  // The traces of the current machine-code generation and of retired generations still kept
+  // for their running entries, in id order.
+  repeated Trace traces = 6;
+  repeated BaselineFunction baseline = 7;
+  // The disassembly text reached its budget (16 MiB): the regions after the last one with a
+  // `disassembly` have none.
+  bool disassembly_truncated = 8;
+}
+
+// `jit::engine::Options`.
+message JitOptions {
+  // `--jit-stress`.
+  bool stress = 1;
+  // `--jit-dump` bits (`vm::state::JIT_DUMP_*`).
+  uint32 dump = 2;
+  // Exits taken before an exit is hot.
+  uint32 hotexit = 3;
+  // `--jit-maxmcode`: bytes of machine code the trace area may hold.
+  uint64 maxmcode = 4;
+  // The seed of the engine's random numbers.
+  uint64 seed = 5;
+  // The triage switches the environment set, as set: `X2_JIT_NOSIDE`, `X2_JIT_TRACEMAX=5`.
+  repeated string knobs = 6;
+}
+
+// `jit::engine::Stats`: counters of engine events.
+message JitStats {
+  uint64 loop_trips = 1;
+  uint64 entry_trips = 2;
+  uint64 starts = 3;
+  uint64 aborts = 4;
+  uint64 blacklisted = 5;
+  uint64 installed = 6;
+  uint64 entries = 7;
+  uint64 declined = 8;
+  uint64 exits = 9;
+  uint64 step_exits = 10;
+  uint64 hot_exits = 11;
+  uint64 retired = 12;
+  uint64 side_starts = 13;
+  uint64 flushes = 14;
+  uint64 invalidated = 15;
+  uint64 links_moved = 16;
+  uint64 links_cut = 17;
+}
+
+// A code object.
+message Code {
+  // Its address.
+  uint64 address = 1;
+  string qualname = 2;
+  string file = 3;
+  uint32 first_line = 4;
+  // "python" or "javascript".
+  string language = 5;
+}
+
+message Recording {
+  Code code = 1;
+  // Its start: a word offset in the code's bytecode.
+  uint32 pc = 2;
+}
+
+enum RegionKind {
+  REGION_KIND_UNSPECIFIED = 0;
+  // A trace's code: body, exit stubs, data.
+  REGION_TRACE = 1;
+  // The restore block a trace's exit was promoted to.
+  REGION_FAST_EXIT = 2;
+  // A baseline-compiled function.
+  REGION_BASELINE = 3;
+  // Baseline runtime stubs.
+  REGION_RUNTIME = 4;
+}
+
+// A range of machine code the JIT made.
+message CodeRegion {
+  uint64 start = 1;
+  uint64 length = 2;
+  // Its name in `--jit-dump=asm` and `--jit-perf` (`trace 3 loop at f (a.py:2) pc 14`,
+  // `trace 3 fast exit 2 at f (a.py:2) pc 14`, `baseline f (a.py:2)`, `runtime step`).
+  string title = 3;
+  RegionKind kind = 4;
+  // The trace of a REGION_TRACE or REGION_FAST_EXIT, and the exit of a REGION_FAST_EXIT.
+  uint32 trace = 5;
+  uint32 exit = 6;
+  // Its bytes as they were at the crash (a prefix if the rest could not be read).
+  bytes machine_code = 7;
+  // Its annotated disassembly as `--jit-dump=asm` prints it, one line per instruction or note
+  // (a trace installed without `--jit-dump`/`--jit-perf` has no IR or bytecode notes; a
+  // baseline function's source notes lack the line's text).
+  string disassembly = 8;
+}
+
+enum TraceKind {
+  TRACE_KIND_UNSPECIFIED = 0;
+  TRACE_LOOP = 1;
+  TRACE_ENTRY = 2;
+  TRACE_STITCH = 3;
+  // A side trace of an exit of another trace.
+  TRACE_SIDE = 4;
+}
+
+message Trace {
+  uint32 id = 1;
+  TraceKind kind = 2;
+  // The code object it starts in.
+  Code code = 3;
+  // The anchor (a side trace's start): a word offset in `code`.
+  uint32 anchor = 4;
+  // The address `x2_jit_enter` branches to, its first byte and its bytes.
+  uint64 entry = 5;
+  uint64 start = 6;
+  uint64 length = 7;
+  // Offset of exit stub 0 from `start`.
+  uint64 exit_stubs = 8;
+  // A side trace's parent trace and exit.
+  uint32 parent_trace = 9;
+  uint32 parent_exit = 10;
+  uint64 entries = 11;
+  // It belongs to a machine-code generation a flush retired while entries of it ran.
+  bool retired_generation = 12;
+  repeated Exit exits = 13;
+  string title = 14;
+}
+
+enum ExitKind {
+  EXIT_KIND_UNSPECIFIED = 0;
+  // A guard failed: the interpreter resumes at the exit's pc.
+  EXIT_GUARD = 1;
+  // A loop link's poll guard, or another check sharing its tail snapshot.
+  EXIT_LINK_POLL = 2;
+  // After a generic interpreter step (`CALLG`): the state is already in memory.
+  EXIT_SYNC = 3;
+  // A helper raised: the exit unwinds the pending exception from its pc.
+  EXIT_RAISE = 4;
+}
+
+// One exit (snapshot) of a trace.
+message Exit {
+  uint32 number = 1;
+  // Where the interpreter resumes: a word offset in the innermost inlined frame's code (the
+  // trace's code without inlined frames; inside inlined generator bodies, the innermost
+  // generator's).
+  uint32 resume_pc = 2;
+  // The source line of the resume pc (0 inside inlined generator bodies).
+  uint32 line = 3;
+  ExitKind kind = 4;
+  // Times taken.
+  uint32 taken = 5;
+  // The side trace linked to it (0: none).
+  uint32 side_trace = 6;
+  // Inlined frames, outermost first.
+  repeated InlinedFrame frames = 7;
+}
+
+message InlinedFrame {
+  // The callee's code (absent when the snapshot does not name it).
+  Code code = 1;
+  // The caller's resume pc, a word offset in the caller's code.
+  uint32 ret_pc = 2;
+  // The callee's base relative to the trace's frame base, in slots.
+  uint32 base_slot = 3;
+}
+
+// A baseline-compiled function.
+message BaselineFunction {
+  Code code = 1;
+  // The address of the code of word 0 (`ENTER`).
+  uint64 entry = 2;
+  uint64 start = 3;
+  uint64 length = 4;
+  // The code offset (from `start`) of each word of the bytecode's execution copy (0: no
+  // instruction starts there).
+  repeated uint32 map = 5;
+  // A flush retired it while activations of it ran.
+  bool retired = 6;
+  // Bytes of the instructions' section from `start` (the slow paths follow).
+  uint64 hot_length = 7;
+}

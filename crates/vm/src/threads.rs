@@ -223,6 +223,12 @@ impl ThreadState {
         unsafe { &raw const (*self.context.get()).rt.th }
     }
 
+    /// The native stack base (its highest address, exclusive) of the OS thread bound to this
+    /// state; 0 before one is bound. A crash report bounds its frame-pointer walk with it.
+    pub const fn native_stack_base(&self) -> usize {
+        self.stack_base
+    }
+
     /// Native stack floor published when this block released the GIL.
     pub const fn parked_native_floor(&self) -> usize {
         self.park_low

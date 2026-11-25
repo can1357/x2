@@ -45,13 +45,13 @@ use vm::jit_api::{EnterFn, EntrySlot, JitEngine, NOT_ENTERED, STEP_EXIT, x2_jit_
 use crate::mcode::{CODE_ALIGN, McodeArea};
 
 #[cfg(target_arch = "aarch64")]
-mod arm64;
+pub(crate) mod arm64;
 mod js;
 mod plan;
 #[cfg(target_arch = "aarch64")]
 use arm64 as isa;
 #[cfg(target_arch = "x86_64")]
-mod x64;
+pub(crate) mod x64;
 #[cfg(target_arch = "x86_64")]
 use x64 as isa;
 
@@ -172,6 +172,12 @@ pub struct Record {
     pub map: *const u32,
     /// The storage `map` points into.
     map_storage: Box<[u32]>,
+    /// Bytes of machine code from `start`.
+    len: usize,
+    /// Bytes of the instructions' section from `start` (the slow paths follow).
+    hot: usize,
+    /// Offset of the constant pool from `start` (`len` without one).
+    pool: usize,
     /// Baseline JS slot state; allocated only for JS code and retained across recompiles.
     js_sites: Box<[js::Site]>,
     /// The class-call allocation plans, one per call site; retained across recompiles.
@@ -210,6 +216,49 @@ pub struct Record {
     entry_warmup_pending: Cell<bool>,
     /// Slot entries observed at the previous capacity sweep.
     previous_entries: Cell<u64>,
+}
+
+impl Record {
+    /// The code object.
+    pub const fn code(&self) -> Gc<Code> {
+        self.code
+    }
+
+    /// Bytes of machine code from [`Self::start`].
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the record has no machine code (never: a record is made for placed code).
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Bytes of the instructions' section from [`Self::start`]: the slow paths follow.
+    pub const fn hot(&self) -> usize {
+        self.hot
+    }
+
+    /// Offset of the constant pool from [`Self::start`] ([`Self::len`] without one).
+    pub const fn pool(&self) -> usize {
+        self.pool
+    }
+
+    /// Code offset per execution-copy word (0: no instruction starts there).
+    pub fn offsets(&self) -> &[u32] {
+        &self.map_storage
+    }
+}
+
+/// The runtime stubs of the tier's area and the block they lie in.
+#[derive(Clone, Copy, Debug)]
+pub struct RuntimeBlock {
+    /// The stubs.
+    pub stubs: Runtime,
+    /// The address of the block's first byte.
+    pub start: usize,
+    /// Its bytes.
+    pub len: usize,
 }
 
 /// Byte offsets of the [`Record`] fields the machine code reads.
@@ -540,6 +589,8 @@ struct State {
     area: Option<McodeArea>,
     /// The runtime stubs of the area, emitted after it was mapped or flushed.
     runtime: Option<Runtime>,
+    /// The block of `runtime`: its first byte's address and its bytes.
+    runtime_block: (usize, usize),
     /// End of allocatable bodies, below the permanently resident runtime stubs.
     body_end: usize,
     /// Committed space available after a partial eviction; never written while retired activations run.
@@ -1001,6 +1052,7 @@ impl Tier {
             return None;
         }
         let start = self.place(code, &mut assembled, &runtime)?;
+        let (len, hot, pool) = (assembled.bytes.len(), assembled.hot, assembled.pool);
         // The anchor's entry: instruction 1, after `ENTER` (`claim` does `ENTER`'s work).
         let entry = *assembled.map.get(1).filter(|&&offset| offset != 0)?;
         let mcode = start.wrapping_add(entry as usize);
@@ -1034,6 +1086,9 @@ impl Tier {
             nbytes: size_of_val(code.canon()) as u64,
             map: map_storage.as_ptr(),
             map_storage,
+            len,
+            hot,
+            pool,
             js_sites,
             new_plans,
             code,
@@ -1081,6 +1136,7 @@ impl Tier {
         let runtime = offsets.at(base);
         state.body_end = base.addr() & !(CODE_ALIGN - 1);
         state.runtime = Some(runtime);
+        state.runtime_block = (base.addr(), code.len());
         Some(runtime)
     }
 
@@ -1286,6 +1342,9 @@ impl Tier {
             slot.mcode = start.wrapping_add(map.get(offset).copied().unwrap_or(0) as usize);
         }
         record.map_storage = map;
+        record.len = assembled.bytes.len();
+        record.hot = assembled.hot;
+        record.pool = assembled.pool;
         *record.reentry.get_mut() = reentry_points(code.canon(), &assembled.generic);
         *record.generic.get_mut() = assembled.generic.into_boxed_slice();
         record.entry_verdict.set((whole.cost, whole.saving));
@@ -1489,6 +1548,25 @@ impl Tier {
         self.shared
             .running
             .set(self.shared.running.get() - self.parked.take());
+    }
+
+    /// Visits every record, the installed ones (`false`) and those a flush retired while
+    /// activations ran (`true`), and returns the runtime stubs' block if the area has one:
+    /// what a crash report reads (`crate::crash`). `None` without visiting while the state is
+    /// mutably borrowed.
+    pub fn inspect(
+        &self,
+        mut visit: impl FnMut(&Record, bool),
+    ) -> Option<Option<RuntimeBlock>> {
+        let state = self.state.try_borrow().ok()?;
+        for record in state.records.values() {
+            visit(record, false);
+        }
+        for record in &state.retired {
+            visit(record, true);
+        }
+        let (start, len) = state.runtime_block;
+        Some(state.runtime.map(|stubs| RuntimeBlock { stubs, start, len }))
     }
 
     /// Reports the compiled code objects as collector roots (their records point into them).

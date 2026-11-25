@@ -23,7 +23,13 @@ vm.workspace = true
 wasm.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+gc.workspace = true
+objects.workspace = true
 pal.workspace = true
+rustc-demangle.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gimli.workspace = true
 
 [dev-dependencies]
 gc.workspace = true

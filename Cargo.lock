@@ -86,6 +86,7 @@ dependencies = [
  "memchr",
  "num-bigint",
  "objects",
+ "pal",
  "regex 0.1.0",
  "unicode",
  "vm",
@@ -159,11 +160,14 @@ dependencies = [
  "compiler",
  "frontend",
  "gc",
+ "gimli",
  "isa",
  "jit",
  "libc",
  "napi",
+ "objects",
  "pal",
+ "rustc-demangle",
  "ts",
  "vm",
  "wasm",
@@ -247,6 +251,12 @@ dependencies = [
  "libc",
  "r-efi",
 ]
+
+[[package]]
+name = "gimli"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
 
 [[package]]
 name = "glob"
@@ -617,6 +627,12 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustc-hash"

@@ -496,6 +496,19 @@ pub struct Placed {
 pub(crate) struct FastSlot {
     pub counter: Cell<u32>,
     pub tail: Cell<u64>,
+    /// The block's first byte and length, for crash reports (`crate::crash`).
+    pub block: Cell<(usize, usize)>,
+}
+
+/// Where a trace's loop and trailing data lie, as offsets from its first byte: what a
+/// disassembly marks without the trace's listing (`crate::crash`). Set once by `jit::compile`
+/// after installation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CodeLayout {
+    /// The loop's first instruction (`None` without `LOOP`).
+    pub loop_start: Option<usize>,
+    /// The data after the exit stubs (a constant pool, the far exit-handler literal).
+    pub data: Option<usize>,
 }
 
 /// One installed trace.
@@ -623,6 +636,11 @@ pub struct Trace {
     pub work: core::cell::OnceCell<Work>,
     /// The machine-code generation the trace belongs to (set at installation).
     pub generation: Rc<Generation>,
+    /// Where its loop and data lie ([`CodeLayout`]).
+    pub layout: core::cell::OnceCell<CodeLayout>,
+    /// Its listing, kept when the run builds listings ([`crate::Engine::wants_listings`]) for
+    /// crash reports (`crate::crash`).
+    pub(crate) listing: core::cell::OnceCell<crate::listing::Listing>,
 }
 
 /// A frame slot a root loop trace carries around its loop as a recurrence on itself
@@ -746,6 +764,8 @@ impl Trace {
             tail_code: Cell::new(None),
             work: core::cell::OnceCell::new(),
             generation: Rc::default(),
+            layout: core::cell::OnceCell::new(),
+            listing: core::cell::OnceCell::new(),
         }
     }
 

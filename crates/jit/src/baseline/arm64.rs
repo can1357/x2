@@ -1383,9 +1383,9 @@ type HelperFn =
 /// loaded in pairs: the shared block (`x19`) at [`F_SHARED`] with the thread's dispatch
 /// table (`x23`) at +8, TH (`x24`) at [`F_TH`] with the quick-step table (`x26`) at +8,
 /// BASE at [`F_BASE`] with KBASE at +8.
-const ACTIVATION: i64 = 96;
+pub const ACTIVATION: i64 = 96;
 /// Activation-frame slot of the shared block (`x19`; the dispatch table follows).
-const F_SHARED: i64 = 16;
+pub const F_SHARED: i64 = 16;
 /// Activation-frame slot of TH (`x24`; the quick-step table follows).
 const F_TH: i64 = 32;
 /// Activation-frame slot of the interpreter link.
@@ -1458,7 +1458,7 @@ fn pop_activation(asm: &mut Asm) {
 }
 
 /// The callee-saved register pairs the trampoline saves above its frame record.
-const SAVED_PAIRS: [(u8, u8); 5] = [(19, 20), (21, 22), (23, 24), (25, 26), (27, 28)];
+pub const SAVED_PAIRS: [(u8, u8); 5] = [(19, 20), (21, 22), (23, 24), (25, 26), (27, 28)];
 
 /// One function being compiled.
 struct Compiler<'a, 'b> {

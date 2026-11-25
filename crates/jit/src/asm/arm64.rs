@@ -528,8 +528,8 @@ impl Backend for Arm64<'_> {
             cx.be.e.put_u64(addr);
             cx.be.call_literals.push((addr, cx.be.e.addr()));
         }
-        if !(cx.be.const_literals.is_empty() && cx.be.call_literals.is_empty()) && let Some(marks) = &mut cx.marks {
-            marks.handler_literal = Some(cx.be.e.pos());
+        if !(cx.be.const_literals.is_empty() && cx.be.call_literals.is_empty()) {
+            cx.data = Some(cx.be.e.pos());
         }
         let top = cx.be.e.pos();
         let span = 4 * stubs as usize;
@@ -542,9 +542,7 @@ impl Backend for Arm64<'_> {
             cx.be.e.align(8);
             cx.be.e.put_u64(cx.be.handler);
             let literal = cx.be.e.pos();
-            if let Some(marks) = &mut cx.marks {
-                marks.handler_literal = Some(literal);
-            }
+            cx.data = Some(literal);
             let first = literal.checked_sub(span).ok_or(AsmError::McodeFull)?;
             let common = first.checked_sub(20).ok_or(AsmError::McodeFull)?;
             (first, common)

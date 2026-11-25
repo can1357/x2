@@ -401,6 +401,9 @@ pub struct Assembled {
     pub roots: Vec<Value>,
     /// Where the code of each part starts, with [`Input::marks`].
     pub marks: Option<Marks>,
+    /// Buffer offset of the first literal after the exit stubs (a constant pool or the far
+    /// exit-handler literal), if any: the code from there on is data.
+    pub data: Option<usize>,
 }
 
 /// Where the parts of a trace's code start (buffer offsets), for listings that annotate the
@@ -409,8 +412,6 @@ pub struct Assembled {
 pub struct Marks {
     /// Buffer offset of the out-of-line cold paths, if any.
     pub alloc_cold: Option<usize>,
-    /// Buffer offset of the first literal after the exit stubs, if any.
-    pub handler_literal: Option<usize>,
     /// The code after the last instruction: the loop's back branch or the tail exit or link,
     /// then the exit handler call (up to the exit stubs).
     pub tail: usize,
@@ -505,6 +506,8 @@ pub struct Asm<'a, B: Backend> {
     pub(crate) snappos: Vec<usize>,
     /// What [`Assembled::marks`] reports, with [`Input::marks`].
     pub(crate) marks: Option<Marks>,
+    /// What [`Assembled::data`] reports.
+    pub(crate) data: Option<usize>,
     /// Backend-only constant operands for stores and inline allocations.
     hoisted: Hoisted,
 }
@@ -1091,6 +1094,7 @@ pub fn assemble<B: Backend>(
         mcloop: None,
         snappos: vec![0; nsnap],
         marks: input.marks.then(Marks::default),
+        data: None,
         hoisted: Hoisted::default(),
     };
     cx.run(nsnap as u32)?;
@@ -1121,6 +1125,7 @@ pub fn assemble<B: Backend>(
         referenced_exits: 0,
         roots,
         marks,
+        data: cx.data,
     };
     cx.be.finish(&mut assembled)?;
     assembled.referenced_exits = cx.be.referenced_exits();

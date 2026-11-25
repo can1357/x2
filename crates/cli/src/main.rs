@@ -27,6 +27,11 @@
 //!   `--step-reenter`, `--hot-loop=N`, `--hot-func=N`, `--no-hot`, `--record[=FILE]`);
 //!   the exit status is the program's.
 
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+))]
+mod crash;
 mod profile;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
@@ -151,6 +156,11 @@ fn record_build_tree() {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+    ))]
+    crash::install();
     // Keeps the C API symbols extensions resolve at load time alive through LTO.
     std::hint::black_box(&capi::exports::KEEP);
     // Likewise the Node-API and libuv symbols addons resolve (`napi/exports.*`).
@@ -391,6 +401,11 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
     } else {
         profile::start(vm, invocation.profiles);
     }
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+    ))]
+    crash::attach(vm);
     let (status, js_main) = program::run_cli(vm, &invocation.target);
     builtins::stdlib::remote_debugging::stop_listener();
     if js_main {
@@ -401,6 +416,11 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
         };
         program::exit_js_process(i32::from(status));
     }
+    #[cfg(all(
+        any(target_os = "macos", target_os = "linux"),
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+    ))]
+    crash::detach();
     drop(interp);
     if program::unhandled_keyboard_interrupt() {
         return ExitCode::from(program::exit_via_sigint());

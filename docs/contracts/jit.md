@@ -987,7 +987,22 @@ now; a loop that runs past 4056 passes during an import is traced.
   (`exit N`, `-> loop`, a runtime stub, an offset). `--jit-dump=bc` prints a code object's
   bytecode (the `--dump=bc` lines) before its first listing. Titles: `trace N loop|entry|stitch
   at <qualname> (<file>:<line>) pc P`, `trace N side of T/E at ...`, `baseline <qualname>
-  (<file>:<line>)`.
+  (<file>:<line>)`. A trace keeps its listing (`Trace.listing`) once published, for the crash
+  report.
+- **Crash snapshot** (`jit::crash`, [ADR 0203](../adr/0203-crash-handler.md), never read by
+  any decision). The `x2` crash handler takes `Snapshot::take(engine)` on the crashing
+  thread (`try_borrow` only: a part borrowed mid-change is missing and `busy` says so): every
+  region of generated code (trace bodies, promoted fast exits, baseline functions, baseline
+  runtime stubs, current and retired generations) with its `--jit-dump` title, the traces and
+  the engine's options, counters and recording. `find(pc)` maps a pc to its region,
+  `next_exit()` to the exit a trace was heading for (the first branch to an exit stub at or
+  after it), `word()` to the bytecode word baseline code runs; `Region::lines` lists a region
+  as `--jit-dump=asm` does (the retained notes when there are any, else exit and stub names).
+  `Place::caller(sp, fp, lr, innermost, read)` steps the native stack out of JIT code, which
+  has no CFI: from `x2_jit_enter`'s frame (x29 on arm64; on x86-64, where traces allocate
+  `rbp`, the spill base found by decoding forward and counting rsp's changes) to the Rust code
+  that entered it, or past `x2_jit_enter_direct` to the threaded driver, and from a baseline
+  activation to what its trampoline or direct entry returns to (`None` when it cannot tell).
 - **Profiler hooks** (`jit::perf`, `--jit-perf[=jitdump|map]`, never read by any decision).
   `jitdump` (the default) writes `/tmp/jit-<pid>.dump` (Linux jitdump format, native byte
   order, timestamps from `CLOCK_UPTIME_RAW` on macOS and `CLOCK_MONOTONIC` elsewhere, the
@@ -1034,6 +1049,9 @@ parked in traces) match the interpreter.
 
 ```sh
 cargo test -p jit --lib                     # mcode W^X areas, penalties, boxing
+cargo test -p jit --test crash              # crash snapshot: regions, next exit, listing,
+                                            # unwinding trace and baseline frames
+cargo test -p cli --test crash_report       # the crash report, minidump and JIT record
 cargo test -p jit --test entry              # hand-assembled trace: both drivers, exits,
                                             # flush, step-reenter, deopt-stress,
                                             # cache-stats, jit-stress, settrace

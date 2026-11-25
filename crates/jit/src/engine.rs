@@ -1083,15 +1083,42 @@ impl Engine {
         self.options.dump & (JIT_DUMP_ASM | JIT_DUMP_BC) != 0 || crate::perf::enabled()
     }
 
-    /// Publishes the listing of the installed trace `id` ([`crate::listing::publish`]).
-    pub fn publish_listing(&self, id: u32, listing: &crate::listing::Listing) {
+    /// Publishes the listing of the installed trace `id` ([`crate::listing::publish`]) and
+    /// keeps it with the trace (`crate::crash` reads it).
+    pub fn publish_listing(&self, id: u32, listing: crate::listing::Listing) {
         let Some(trace) = self.trace(id) else {
             return;
         };
         // SAFETY: the trace's code was committed at `[start, start + len)` and stays mapped
         // until the area is flushed, which cannot happen during this call.
         let bytes = unsafe { core::slice::from_raw_parts(trace.start, trace.len) };
-        crate::listing::publish(listing, bytes, self.options.dump);
+        crate::listing::publish(&listing, bytes, self.options.dump);
+        let _ = trace.listing.set(listing);
+    }
+
+    /// The installed traces of the current generation in id order and the event counters;
+    /// `None` while the state is mutably borrowed (`crate::crash`, which may run in the middle
+    /// of an install).
+    pub(crate) fn try_traces(&self) -> Option<(Vec<Rc<Trace>>, Stats)> {
+        let state = self.state.try_borrow().ok()?;
+        Some((state.traces.clone(), state.stats))
+    }
+
+    /// The traces of the retired generations still kept for their running entries; `None`
+    /// while those are mutably borrowed (`crate::crash`).
+    pub(crate) fn try_retired_traces(&self) -> Option<Vec<Rc<Trace>>> {
+        let retired = self.retired.try_borrow().ok()?;
+        Some(
+            retired
+                .iter()
+                .flat_map(|generation| generation.traces.iter().cloned())
+                .collect(),
+        )
+    }
+
+    /// The recording in progress: its code object's address and its start pc's address.
+    pub(crate) const fn recording(&self) -> Option<(usize, usize)> {
+        self.recording.get()
     }
 
     /// Ends the marker span of the recording in progress, named `name()`.
@@ -1542,6 +1569,7 @@ impl Engine {
             crate::compile::install_fast(area, trace, exitno, &slot.counter).ok()
         }) else { return false };
         slot.tail.set(tail);
+        slot.block.set((block.addr(), len));
         slot.counter.set(hotexit.saturating_sub(count).max(1));
         if trace.parent.is_some() {
             trace.root().side_bytes.update(|bytes| bytes + len);
@@ -2368,8 +2396,9 @@ impl Engine {
             }
         };
         self.deps.begin(entry);
+        // Exposed: a crash snapshot turns the address back into the code object.
         self.recording
-            .set(Some((start.code.as_ptr().addr(), start.pc.addr())));
+            .set(Some((start.code.as_ptr().expose_provenance(), start.pc.addr())));
     }
 
     /// A recording ended: an install makes its code productive; a give-up of the recording

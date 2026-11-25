@@ -67,8 +67,8 @@ pub(super) fn prepare(cx: &mut Cx<'_, '_>) -> Result<(), AsmError> {
         });
         cx.be.images.push(Init { object: r, last, image: Image { address, words: count } });
     }
-    if !cx.be.images.is_empty() && let Some(marks) = &mut cx.marks {
-        marks.handler_literal = Some(cx.be.e.pos());
+    if !cx.be.images.is_empty() {
+        cx.data = Some(cx.be.e.pos());
     }
     if cx.be.e.is_full() { return Err(AsmError::McodeFull); }
     Ok(())

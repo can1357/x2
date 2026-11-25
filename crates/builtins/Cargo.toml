@@ -21,6 +21,7 @@ xutf.workspace = true
 
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 capi.workspace = true
+pal.workspace = true
 wasm.workspace = true
 
 [target.'cfg(not(target_os = "emscripten"))'.dev-dependencies]

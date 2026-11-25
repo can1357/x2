@@ -3,6 +3,8 @@
 pub mod clock;
 #[cfg_attr(target_os = "emscripten", path = "memory/emscripten.rs")]
 pub mod memory;
+#[cfg(all(unix, not(target_os = "emscripten")))]
+pub mod signal;
 
 /// Ends a Unix process without invoking native exit handlers.
 ///
