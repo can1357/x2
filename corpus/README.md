@@ -323,5 +323,6 @@ for every package in scope, `cargo build`, `cargo test`, `cargo clippy` and
 `cargo check --target x86_64-unknown-linux-gnu` with warnings denied; then the gate's corpus
 matrix (`--strict --require-tiers`, once per driver × mode), T0 kinds, vector regeneration and
 benchmark thresholds; then every earlier gate's steps. A requirement whose tool does not exist yet
-fails with a message naming what is missing. Gate 0 is `cargo test -p abi`, the lint over all
-tiers and `corpus --impl=oracle` at 100%.
+fails with a message naming what is missing. Away from x86-64 Linux, the check needs the cross C
+toolchain and bindgen sysroot PLAN.md §4 names; the sweep looks for them first. Gate 0 is
+`cargo test -p abi`, the lint over all tiers and `corpus --impl=oracle` at 100%.

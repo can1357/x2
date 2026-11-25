@@ -23,6 +23,12 @@ fingerprint = "content"
 # tools/wheels/build.py sets its own. Ignored for non-Apple targets.
 MACOSX_DEPLOYMENT_TARGET = "27.0"
 
+# The x86-64 Linux check of every gate (`cargo check --target x86_64-unknown-linux-gnu`,
+# PLAN.md §4) cross-compiles zydis's C through the cmake crate, which reads this variable for
+# that target only. The file selects the cross compiler and has CMake test it without linking;
+# on x86-64 Linux itself it is a no-op, so the build box builds as before.
+CMAKE_TOOLCHAIN_FILE_x86_64_unknown_linux_gnu = { value = "tools/x86_64-unknown-linux-gnu.cmake", relative = true }
+
 [unstable]
 # Enables `build.fingerprint = "content"` above.
 checksum-freshness = true

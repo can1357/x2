@@ -854,7 +854,67 @@ fn sweep(packages: &[&'static str]) -> Result<(), Failure> {
         &[clippy, selection, deny].concat(),
         Warnings::Deny,
     ))?;
+    cross_c_toolchain()?;
     run(&mut cargo(&[check, selection].concat(), Warnings::Deny))
+}
+
+/// The x86-64 Linux check cross-compiles the C of `icu`, `libuv-sys2` and `zydis` from any other
+/// host with the GNU-prefixed compiler the `cc` crate looks for (unless its `CC_<target>` /
+/// `TARGET_CC` and `CXX_` overrides name another), and bindgen parses libuv's headers for the
+/// target, which takes a Linux sysroot in its clang arguments. Checked up front: cargo reports a
+/// missing tool only after compiling the dependency graph, without saying where it comes from
+/// (PLAN.md §4).
+fn cross_c_toolchain() -> Result<(), Failure> {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Ok(());
+    }
+    let is_set = |names: &[&str]| names.iter().any(|name| env::var_os(name).is_some());
+    let on_path = |tool: &str| {
+        env::var_os("PATH")
+            .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(tool).is_file()))
+    };
+    let compilers = [
+        (
+            "x86_64-linux-gnu-gcc",
+            [
+                "CC_x86_64-unknown-linux-gnu",
+                "CC_x86_64_unknown_linux_gnu",
+                "TARGET_CC",
+            ],
+        ),
+        (
+            "x86_64-linux-gnu-g++",
+            [
+                "CXX_x86_64-unknown-linux-gnu",
+                "CXX_x86_64_unknown_linux_gnu",
+                "TARGET_CXX",
+            ],
+        ),
+    ];
+    for (tool, overrides) in compilers {
+        if is_set(&overrides) || on_path(tool) {
+            continue;
+        }
+        return Err(Failure::new(format!(
+            "the x86-64 Linux check needs `{tool}` on PATH (or `{}` set) to cross-compile the C of \
+             icu, libuv and zydis: install the toolchain PLAN.md §4 names \
+             (`brew install messense/macos-cross-toolchains/x86_64-unknown-linux-gnu`)",
+            overrides[1]
+        )));
+    }
+    let sysroot = [
+        "BINDGEN_EXTRA_CLANG_ARGS_x86_64-unknown-linux-gnu",
+        "BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_linux_gnu",
+        "BINDGEN_EXTRA_CLANG_ARGS",
+    ];
+    if !is_set(&sysroot) {
+        return Err(Failure::new(format!(
+            "the x86-64 Linux check needs `{}` to give bindgen's libclang a Linux sysroot for \
+             libuv's headers: the `~/.cargo/config.toml` line PLAN.md §4 shows",
+            sysroot[1]
+        )));
+    }
+    Ok(())
 }
 
 /// State shared by the steps of one gate run: the `x2` binaries already built.
