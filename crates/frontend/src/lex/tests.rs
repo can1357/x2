@@ -110,6 +110,7 @@ ENDMARKER 6:0-6:0
 }
 
 #[test]
+#[expect(clippy::unicode_not_nfc, reason = "the Kelvin sign is a non-ASCII name that NFKC maps to `K`")]
 fn parser_line_index_matches_the_decoded_source() {
     for (source, ascii) in [
         ("x = (1 + \\\n2)\n# trailing comment\n", true),

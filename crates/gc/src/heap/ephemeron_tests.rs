@@ -123,7 +123,7 @@ fn pair(fixture: &mut Fixture, first: i64, next: Option<usize>) -> usize {
 /// Stores `key → value` (both hidden) in slot `slot` of the table hidden as `table`, with
 /// the barrier a store requires.
 #[inline(never)]
-fn put(fixture: &mut Fixture, table: usize, slot: usize, key: usize, entry: usize) {
+fn put(fixture: &Fixture, table: usize, slot: usize, key: usize, entry: usize) {
     let owner = object(fixture, table);
     let key = value(object(fixture, key));
     let entry = value(object(fixture, entry));
@@ -200,7 +200,7 @@ fn a_value_that_refers_to_its_key_keeps_neither_alive() {
         let table = new_table(&mut fixture);
         let key = pair(&mut fixture, 1, None);
         let entry = pair(&mut fixture, 2, Some(key));
-        put(&mut fixture, table, 0, key, entry);
+        put(&fixture, table, 0, key, entry);
         if minor {
             collect_young(&mut fixture);
         } else {
@@ -219,7 +219,7 @@ fn a_live_key_keeps_its_value_until_it_dies() {
     let table = new_table(&mut fixture);
     let key = pair(&mut fixture, 1, None);
     let entry = pair(&mut fixture, 2, Some(key));
-    put(&mut fixture, table, 0, key, entry);
+    put(&fixture, table, 0, key, entry);
     root(&mut fixture, key);
     collect(&mut fixture);
     assert!(has_entry(&fixture, table, 0));
@@ -245,17 +245,17 @@ fn chains_through_several_tables_settle_to_a_fixed_point() {
     let v2 = pair(&mut fixture, 20, Some(k3));
     let k1 = pair(&mut fixture, 1, None);
     let v1 = pair(&mut fixture, 10, Some(k2));
-    put(&mut fixture, first, 0, k1, v1);
-    put(&mut fixture, second, 0, k2, v2);
-    put(&mut fixture, first, 1, k3, v3);
-    put(&mut fixture, second, 1, k4, v4);
+    put(&fixture, first, 0, k1, v1);
+    put(&fixture, second, 0, k2, v2);
+    put(&fixture, first, 1, k3, v3);
+    put(&fixture, second, 1, k4, v4);
     // A cycle of dead keys through both tables: d1 → w1 → d2 → w2 → d1.
     let d1 = pair(&mut fixture, 5, None);
     let d2 = pair(&mut fixture, 6, None);
     let w2 = pair(&mut fixture, 60, Some(d1));
     let w1 = pair(&mut fixture, 50, Some(d2));
-    put(&mut fixture, second, 2, d1, w1);
-    put(&mut fixture, first, 2, d2, w2);
+    put(&fixture, second, 2, d1, w1);
+    put(&fixture, first, 2, d2, w2);
     root(&mut fixture, k1);
     collect(&mut fixture);
     for (hidden, tag) in [(v1, 10), (v2, 20), (v3, 30), (v4, 40), (k4, 4)] {
@@ -278,14 +278,14 @@ fn an_old_table_settles_the_young_entries_stored_into_it() {
     // A young key and value stored into the old table: the barrier remembers the table.
     let key = pair(&mut fixture, 1, None);
     let entry = pair(&mut fixture, 2, Some(key));
-    put(&mut fixture, table, 0, key, entry);
+    put(&fixture, table, 0, key, entry);
     root(&mut fixture, key);
     collect_young(&mut fixture);
     assert_eq!(first_of(&fixture, entry), int(2));
     assert!(fixture.heap.is_old(unhide(entry)));
     // A young value under the now tenured key: old keys are live in a minor.
     let replaced = pair(&mut fixture, 3, Some(key));
-    put(&mut fixture, table, 0, key, replaced);
+    put(&fixture, table, 0, key, replaced);
     unroot(&mut fixture, key);
     collect_young(&mut fixture);
     assert_eq!(first_of(&fixture, replaced), int(3));
@@ -293,7 +293,7 @@ fn an_old_table_settles_the_young_entries_stored_into_it() {
     // A young key nothing else refers to dies in the next minor, with its value.
     let young_key = pair(&mut fixture, 4, None);
     let young_value = pair(&mut fixture, 5, Some(young_key));
-    put(&mut fixture, table, 1, young_key, young_value);
+    put(&fixture, table, 1, young_key, young_value);
     collect_young(&mut fixture);
     assert!(!alive(&fixture, young_key) && !alive(&fixture, young_value));
     assert!(!has_entry(&fixture, table, 1));
@@ -314,11 +314,11 @@ fn entries_stored_during_marking_slices_settle_in_the_final_phase() {
     assert!(fixture.heap.tracer.ephemeron_table(0).is_some(), "the slices traced the table");
     let key = pair(&mut fixture, 1, None);
     let entry = pair(&mut fixture, 2, Some(key));
-    put(&mut fixture, table, 0, key, entry);
+    put(&fixture, table, 0, key, entry);
     root(&mut fixture, key);
     let dead_key = pair(&mut fixture, 3, None);
     let dead_value = pair(&mut fixture, 4, Some(dead_key));
-    put(&mut fixture, table, 1, dead_key, dead_value);
+    put(&fixture, table, 1, dead_key, dead_value);
     finish_cycle(&mut fixture);
     assert!(!fixture.heap.marking);
     assert_eq!(first_of(&fixture, entry), int(2));
