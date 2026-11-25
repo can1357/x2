@@ -321,6 +321,11 @@ through `Bun.semver` and the named `bun` export. Configuration readers also have
 Python's date/time types, not JS Temporal. These exports do not mark the `bun` namespace
 complete.
 
+`YAML.parse` scans ordinary block mappings and sequences with single-line scalars directly
+into JS objects and arrays. If the whole document does not match, the general YAML grammar
+handles it, including flow collections, aliases, tags, multiline content and diagnostics.
+Both paths use the same native plain-scalar resolver.
+
 `Bun.hash` and `Bun.hash.wyhash` share a seeded native Wyhash implementation with the
 test runner. The offline package cache uses a different, older Wyhash algorithm; the two
 are not interchangeable.

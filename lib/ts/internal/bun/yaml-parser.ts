@@ -25,6 +25,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 */
 
+import { resolveYamlPlain } from "internal:runtime"
+
 const _hasOwnProperty = Object.prototype.hasOwnProperty
 
 const CONTEXT_FLOW_IN = 1
@@ -158,10 +160,9 @@ for (let i = 0; i < 256; i++) {
   simpleEscapeMap[i] = simpleEscapeSequence(i)
 }
 
-function State (input, resolvePlainScalar) {
+function State (input) {
   this.input = input
 
-  this.resolvePlainScalar = resolvePlainScalar
   this.maxDepth = 256
   this.maxTotalMergeKeys = 1024 * 1024
   this.openAnchors = new WeakSet()
@@ -1416,7 +1417,7 @@ function composeNode (state, parentIndent, nodeContext, allowToSeek, allowCompac
   if (indentStatus === 1) {
     while (true) {
       const ch = state.input.charCodeAt(state.position)
-      const propertyState = snapshotState(state)
+      if (ch !== 0x21/* ! */ && ch !== 0x26/* & */) break
 
       // A duplicate property token after a line break can be the first key of
       // a nested block mapping, e.g. `!!map\n  !!str key: value`.
@@ -1426,13 +1427,9 @@ function composeNode (state, parentIndent, nodeContext, allowToSeek, allowCompac
         break
       }
 
-      if (!readTagProperty(state) && !readAnchorProperty(state)) {
-        break
-      }
-
-      if (propertyStart === null) {
-        propertyStart = propertyState
-      }
+      if (propertyStart === null) propertyStart = snapshotState(state)
+      if (ch === 0x21/* ! */) readTagProperty(state)
+      else readAnchorProperty(state)
 
       if (skipSeparationSpace(state, true)) {
         atNewLine = true
@@ -1494,7 +1491,7 @@ function composeNode (state, parentIndent, nodeContext, allowToSeek, allowCompac
         } else if (readPlainScalar(state, flowIndent, CONTEXT_FLOW_IN === nodeContext)) {
           hasContent = true
 
-          state.result = state.resolvePlainScalar(state.result, state.tag)
+          state.result = resolveYamlPlain(state.result, state.tag)
           if (state.tag === null) state.tag = '?'
         }
 
@@ -1608,7 +1605,7 @@ function readDocument (state) {
   }
 }
 
-export function loadDocuments (input, resolvePlainScalar) {
+export function loadDocuments (input) {
 
   if (input.length !== 0) {
     // Add tailing `\n` if not exists
@@ -1623,7 +1620,7 @@ export function loadDocuments (input, resolvePlainScalar) {
     }
   }
 
-  const state = new State(input, resolvePlainScalar)
+  const state = new State(input)
 
   const nullpos = input.indexOf('\0')
 

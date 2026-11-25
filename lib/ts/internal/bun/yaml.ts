@@ -1,24 +1,5 @@
 import { loadDocuments } from "internal:bun/yaml-parser";
-
-// Bun resolves only *plain* scalars. Quoted strings, dates and non-core tags stay strings.
-function resolvePlain(text: string, tag: string | null): unknown {
-	if (tag === null || tag === "!!null") {
-		if (text === "~" || text === "null" || text === "Null" || text === "NULL") return null;
-	}
-	if (tag === null || tag === "!!bool") {
-		if (text === "true" || text === "True" || text === "TRUE") return true;
-		if (text === "false" || text === "False" || text === "FALSE") return false;
-	}
-	if (tag === null || tag === "!!int" || tag === "!!float") {
-		if (/^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(text)) return Number(text);
-		if (/^[+-]?0(?:x[0-9a-fA-F]+|o[0-7]+)$/.test(text)) {
-			return text[0] === "-" ? -Number(text.slice(1)) : Number(text[0] === "+" ? text.slice(1) : text);
-		}
-		if (/^[+-]?\.(?:inf|Inf|INF)$/.test(text)) return text[0] === "-" ? -Infinity : Infinity;
-		if (/^\.(?:nan|NaN|NAN)$/.test(text)) return NaN;
-	}
-	return text;
-}
+import { parseYamlBlocks } from "internal:runtime";
 
 function parse(input: unknown): unknown {
 	let text: string;
@@ -29,7 +10,9 @@ function parse(input: unknown): unknown {
 		if (typeof input === "symbol") throw new TypeError("Cannot convert a symbol to a string");
 		text = String(input);
 	}
-	const docs = loadDocuments(text, resolvePlain);
+	const block = parseYamlBlocks(text);
+	if (block !== undefined) return block;
+	const docs = loadDocuments(text);
 	return docs.length > 1 ? docs : docs.length ? docs[0] : null;
 }
 

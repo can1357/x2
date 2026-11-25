@@ -194,6 +194,8 @@ pub(super) static RUNTIME_FUNCTIONS: &[MethodDef] = &[
     super::deep_equals::METHOD,
     positional("deepEqualsWithStack", 4, super::deep_equals::with_stack),
     super::wyhash::METHOD,
+    super::yaml::PARSE,
+    super::yaml::RESOLVE,
     positional("gc", 1, gc),
     positional("heapSize", 0, heap_size_native).with_sig(&HEAP_SIZE_SIG),
     positional("sleepSync", 1, sleep_sync).with_sig(&SLEEP_SYNC_SIG),
