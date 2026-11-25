@@ -391,8 +391,16 @@ fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
     } else {
         profile::start(vm, invocation.profiles);
     }
-    let status = program::run(vm, &invocation.target);
+    let (status, js_main) = program::run_cli(vm, &invocation.target);
     builtins::stdlib::remote_debugging::stop_listener();
+    if js_main {
+        let status = if program::unhandled_keyboard_interrupt() {
+            program::exit_via_sigint()
+        } else {
+            status
+        };
+        program::exit_js_process(i32::from(status));
+    }
     drop(interp);
     if program::unhandled_keyboard_interrupt() {
         return ExitCode::from(program::exit_via_sigint());

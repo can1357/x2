@@ -1700,7 +1700,7 @@ impl VmThread {
     }
 
     /// Flushes and frees the registered engine, if any.
-    fn drop_jit_engine(&mut self) {
+    pub(crate) fn drop_jit_engine(&mut self) {
         if let Some(engine) = self.shared.get_mut().jit.take() {
             // SAFETY: the pointer came from `Box::into_raw` in `set_jit_engine` and is dropped
             // once, here; nothing else holds it now that the field is cleared.

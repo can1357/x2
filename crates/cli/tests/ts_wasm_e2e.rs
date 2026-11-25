@@ -5430,6 +5430,16 @@ process.exitCode = 3;
 }
 
 #[test]
+fn process_exit_preserves_hooks_but_only_python_mains_finalize_live_objects() {
+    let s = Scratch::new("exit_finalizers");
+    s.write("probe.py", "import atexit\nclass Live:\n    def __del__(self): print('del')\nlive = Live()\natexit.register(lambda: print('atexit', end=''))\n");
+    let js = s.write("main.js", "import 'py:probe'; process.on('exit', () => console.log('exit'));\n");
+    let py = s.write("main.py", "import probe\n");
+    assert_eq!(run_ok(&[], &js).0, "exit\natexit");
+    assert_eq!(run_ok(&[], &py).0, "atexitdel\n");
+}
+
+#[test]
 fn process_exit_emits_exit_and_skips_finally_handlers_and_timers() {
     let s = Scratch::new("cjs_exit");
     let script = s.write(

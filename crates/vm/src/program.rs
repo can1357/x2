@@ -1859,6 +1859,18 @@ pub fn run_file(vm: &mut VmThread, path: &str) -> u8 {
     run(vm, &Target::Script(path.to_owned()))
 }
 
+// Unbound for embedders, false until the CLI actually enters a JS/TS main. A Python
+// main importing JS (or running a JS main through `_x2`) still owns Python shutdown.
+static JS_PROCESS_MAIN: StateKey = StateKey::new("program.js_process_main");
+
+/// Runs a process-owned main. The second result requests immediate process termination
+/// rather than dropping the interpreter after the caller stops its own services.
+pub fn run_cli(vm: &mut VmThread, target: &Target) -> (u8, bool) {
+    vm.set_state(&JS_PROCESS_MAIN, Value::FALSE);
+    let status = run(vm, target);
+    (status, vm.state(&JS_PROCESS_MAIN) == Value::TRUE)
+}
+
 /// Runs `target` on `vm` and returns the process exit status.
 ///
 /// On every exit path the order is (CPython's `Py_FinalizeEx` as far as observable, probed
@@ -1891,7 +1903,13 @@ pub fn run(vm: &mut VmThread, target: &Target) -> u8 {
     vm.gil().set_finalizing();
     vm.write_exit_profiles();
     vm.set_finalizing();
-    vm.finalize_at_exit();
+    if vm.state(&JS_PROCESS_MAIN) != Value::TRUE {
+        vm.finalize_at_exit();
+    } else if vm.config().jit_dump & crate::state::JIT_DUMP_TRACE != 0
+        || vm.config().jit_perf != crate::state::JitPerf::Off
+    {
+        vm.drop_jit_engine();
+    }
     vm.flush_std_streams();
     vm.print_cache_stats();
     vm.print_gc_stats();
@@ -3023,6 +3041,9 @@ fn run_ts_main_code(
     path: &str,
     load: impl FnOnce(&mut VmThread) -> PyResult<Gc<crate::code::Code>>,
 ) -> PyResult<()> {
+    if vm.state(&JS_PROCESS_MAIN) == Value::FALSE {
+        vm.set_state(&JS_PROCESS_MAIN, Value::TRUE);
+    }
     crate::js_runtime::ensure_installed(vm)?;
     let code = load(vm)?;
     let namespace = new_main(vm, MainSource::TypeScript(path))?;
@@ -3363,10 +3384,28 @@ pub fn exit_process(vm: &mut VmThread, status: i32) -> ! {
     }
     vm.run_exit_hooks();
     vm.set_finalizing();
-    vm.finalize_at_exit();
+    if vm.state(&JS_PROCESS_MAIN) != Value::TRUE {
+        vm.finalize_at_exit();
+    }
     vm.flush_std_streams();
     vm.print_cache_stats();
     vm.print_gc_stats();
+    if vm.state(&JS_PROCESS_MAIN) == Value::TRUE {
+        exit_js_process(status);
+    }
+    std::process::exit(status)
+}
+
+/// Ends a process-owned JS main after guest hooks, streams and statistics have finished.
+pub fn exit_js_process(status: i32) -> ! {
+    #[cfg(unix)]
+    // SAFETY: a null argument flushes all open C stdio streams (including C extension
+    // output); guest shutdown is complete and no native exit handlers are required.
+    unsafe {
+        libc::fflush(std::ptr::null_mut());
+        pal::exit_immediately(status as u8)
+    }
+    #[cfg(not(unix))]
     std::process::exit(status)
 }
 

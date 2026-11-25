@@ -1281,7 +1281,10 @@ level) for scripts, imports and loaders.
 
 `program::run(vm, &Target) -> u8` (`run_file` is its `Script` case) keeps the exit order
 above. The CLI writes CPU and heap profiles after exit hooks and thread shutdown, before
-exit finalizers; the bundled Bun test runner writes them before its fast exit. `__main__`'s namespace order
+exit finalizers. For a native CLI JS/TS main, the JS host delivers its exit event, then the CLI
+runs Python exit hooks, writes profiles, flushes standard streams and prints requested statistics.
+It terminates without an exit collection, object finalizers or interpreter drops, even with a C
+extension loaded. Python mains and embedded interpreters retain their shutdown behavior. The bundled Bun test runner writes them before its fast exit. `__main__`'s namespace order
 is CPython's: `__name__ __doc__ __package__ __loader__
 __spec__ __builtins__` (the `builtins` module) then, for a file or stdin, `__file__`
 (`'<stdin>'` for stdin) and `__cached__ = None`; `__loader__` is
