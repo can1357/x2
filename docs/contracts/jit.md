@@ -1740,6 +1740,18 @@ detector, gallops and merges, not just in `sortValues`. Caller and callback tabl
 weak identity keys. A site with more than two live callback codes sends additional
 callbacks through the native driver; one-off medium traversals and large/looping
 callbacks likewise avoid compiling unamortized driver code.
+A leaf driver whose callback itself has call sites waits for one observed traversal:
+its frame size cannot bound its callees' cold initialization. Large call-free callbacks
+remain eligible immediately. On a reused site a fresh single-loop driver counts the
+already observed backedges towards its first root recording; otherwise a callee's
+return can install a stitch inside that loop before its own counter ever trips.
+
+The result writer in `map`/`filter` has its own guarded intrinsic. A contiguous
+result index records the ordinary list append (store, length, barrier), without
+a native call that invalidates unrelated guards at every iteration. The leaf
+still defines its own element without consulting inherited setters. A hole/gap,
+capacity exit or malformed index resumes at the writer with the computed value:
+the callback is not repeated.
 
 After two trial invocations the runtime looks for a live closed kernel loop containing
 an inlined frame for the callback; a bridge or an unrelated loop does not count.

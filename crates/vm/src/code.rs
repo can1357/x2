@@ -1141,6 +1141,19 @@ impl Code {
         unit.code().len() <= 64 && unit.loops().len() == 0 && unit.exceptions().len() == 0
     }
 
+    /// Whether the callback has an ordinary call site, whose transitive work a
+    /// frame-size or bytecode-length estimate cannot bound. Never compile a lazy
+    /// body to make an admission decision.
+    pub(crate) fn callback_has_calls(&self) -> bool {
+        if self.is_prepared() { return self.call_site_count() != 0; }
+        if let Some(unit) = self.pending_unit() { return !unit.sites.call.is_empty(); }
+        if self.pending_lazy_js().is_some() { return true; }
+        // SAFETY: as in frame_bound_for_callback: a pending serialized unit
+        // retains this Blob. Reading its call-site table does not execute code.
+        let blob = unsafe { self.pending.get().cast::<Blob>().as_ref() }.expect("pending blob");
+        blob.unit(self.blob_unit.get()).expect("indexed code unit").call_kwnames().len() != 0
+    }
+
     /// `co_argcount`: positional parameters, positional-only included.
     #[inline]
     pub const fn argcount(&self) -> usize {
