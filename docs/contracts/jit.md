@@ -614,7 +614,11 @@ now; a loop that runs past 4056 passes during an import is traced.
   side starting at a JS dictionary's `JS_GET_PROP`, `JS_GET_ELEM`, or `JS_LOAD_METHOD`
   already took an exit there, so even the first side reads a string-keyed own data
   property without specializing its layout: a plain-dict probe, or a descriptor-aware
-  probe. A miss exits before the instruction; other lookups use the interpreter step.
+  probe. A side recorded on a named or computed miss can return `undefined`
+  without an interpreter step when the receiver is an exact, descriptor-free
+  non-global dict and its default root prototype also lacks the key. Both
+  absences are guarded; a probe needing Python comparison is not a miss.
+  Other lookups use the interpreter step or exit before the instruction.
   A method hit still guards the callee and its receiver convention. At a saturated
   `RETURN`, the interpreter returns normally instead of arming more callers. Exits inside
   inlined generator bodies keep their separate consumer-start policy above. Entry traces: once

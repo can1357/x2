@@ -2152,9 +2152,39 @@ fn polymorphic_read(rec: &mut Recorder, insn: &Insn, map: Gc<Dict>) -> RecResult
         return generic::callg(rec, insn);
     }
     let rt = access::runtime(rec);
-    let observed = if plain { dict::lookup_fast(rt, map, name).flatten() }
-        else { js_runtime::own_data(rt, object, name) };
-    let Some(observed) = observed else { return generic::callg(rec, insn) };
+    let lookup = if plain { dict::lookup_fast(rt, map, name) }
+        else { js_runtime::own_data(rt, object, name).map(Some) };
+    let Some(observed) = lookup else { return generic::callg(rec, insn) };
+    let Some(observed) = observed else {
+        // Misses at optional-field sites are often just as polymorphic as hits.
+        // Never treat DICT_GET's refusal as absence: only DICT_LOOKUP distinguishes
+        // an absent own key from a probe that requires a Python comparison.
+        if !object.is_dict() || insn.op == Op::JS_LOAD_METHOD || js_runtime::is_builtins_dict(vm(rec), object)
+        {
+            return generic::callg(rec, insn);
+        }
+        let proto = js_runtime::object_proto(vm(rec));
+        let Some(root) = Gc::<Dict>::exact(proto) else { return generic::callg(rec, insn) };
+        if dict::lookup_fast(rt, root, name) != Some(None) {
+            return generic::callg(rec, insn);
+        }
+        let receiver = access::guard_dict(rec, insn.b, map)?;
+        access::guard_plain_js_dict(rec, receiver)?;
+        let globals = rec.kobj(vm(rec).state(&js_runtime::JS_BUILTINS_KEY))?;
+        rec.guard(IrOp::NE, receiver, globals)?;
+        let actual_key = key.load(rec)?;
+        let own = helpers::call(rec, helpers::DICT_LOOKUP, &[receiver, actual_key])?;
+        let missing = rec.kval(Value::MISSING)?;
+        rec.guard(IrOp::EQ, own, missing)?;
+        // No metadata on an exact dictionary means no prototype override.
+        // The terminal Object.prototype is rooted. Its own miss must stay true
+        // even if the program installs a getter while this trace is live.
+        let base = rec.kobj(proto)?;
+        guard_dict_presence(rec, base, root, key, false)?;
+        let undefined = rec.kval(Value::UNDEFINED)?;
+        rec.set(insn.a, undefined);
+        return Ok(());
+    };
     let receiver = access::guard_dict(rec, insn.b, map)?;
     let key = key.load(rec)?;
     let lookup = if plain {
