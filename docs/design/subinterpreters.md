@@ -269,9 +269,12 @@ nothing.
 - **Regions** are static C memory with per-interpreter contents, registered with their
   pristine bytes before the first write: every static type object bound by `bind_static`
   (builtins and adopted statics) or readied by `PyType_Ready`, each `PyExc_*` pointer, the
-  `datetime` C API table and kept `timezone` type, and each Argument Clinic `_PyArg_Parser`
-  (its cached keyword tuple). An extension's static type is readied once per interpreter that
-  uses it.
+  `datetime` C API table and kept `timezone` type, each Argument Clinic `_PyArg_Parser`
+  (its cached keyword tuple), and (ADR 0205) the writable static data sections of multi-phase
+  extension images without `Py_MOD_PER_INTERPRETER_GIL_SUPPORTED` promoted when loaded in a
+  non-checking subinterpreter (snapshotted at `dlopen` before `PyInit_*`/`PyModExport_*`;
+  GIL-released calls from promoted images pin the C API lock to the active binding). An
+  extension's static type is readied once per interpreter that uses it.
 - **Loading** (`dynload.rs`): in a subinterpreter, a module known to be single-phase is refused
   at once; otherwise the library is opened, a PEP 793 export hook runs in the subinterpreter,
   and a `PyInit_*` hook runs in the main interpreter (`vm::interpreters::enter_main`, binding

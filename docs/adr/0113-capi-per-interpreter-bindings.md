@@ -119,8 +119,10 @@ interpreters.
 
 `_zoneinfo`, `_decimal`, `_elementtree`, `_ssl`, `_sqlite3` and third-party multi-phase modules
 that support subinterpreters load in subinterpreters; numpy's `_multiarray_umath`
-(`Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED`) is refused with CPython's message, which numpy
-wraps in its own `ImportError`. Interpreters that use the C API do not run in parallel (CPython
+(`Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED`) is refused in checking subinterpreters with
+CPython's message, which numpy wraps in its own `ImportError` (in non-checking subinterpreters,
+ADR 0205 promotes such extensions' writable static data into per-binding regions and pins the
+C API lock while their GIL-released code runs). Interpreters that use the C API do not run in parallel (CPython
 runs them in parallel when the modules declare per-interpreter GIL support). Each bound
 subinterpreter costs its own builtin-type binding (the static type records, the exception
 mirrors) and a copy of the regions. `vm::gil` gains the join; `vm::interpreters` gains entering

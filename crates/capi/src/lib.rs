@@ -31,6 +31,7 @@ pub mod format;
 pub mod gc_hooks;
 pub mod getargs;
 pub(crate) mod globals;
+pub(crate) mod image;
 pub(crate) mod import;
 pub mod long;
 pub mod memoryview;

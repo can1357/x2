@@ -3167,6 +3167,22 @@ impl VmThread {
         }
     }
 
+    /// Like [`Self::detach`], with `forced = true` so a waiting thread takes the GIL (and any
+    /// joined C API lock) before this call returns (ADR 0205 handover).
+    ///
+    /// # Safety
+    /// Same as [`Self::detach`].
+    #[inline(never)]
+    pub unsafe fn detach_forced(vm: *mut Self, floor: usize) -> Detached {
+        // SAFETY: caller contract.
+        let (state, previous, gil) = unsafe { release(vm, floor, true) };
+        Detached {
+            state,
+            previous,
+            gil,
+        }
+    }
+
     /// The second half (`PyEval_RestoreThread`): takes the GIL back for the state that
     /// [`Self::detach`] released and resumes its same context.
     ///

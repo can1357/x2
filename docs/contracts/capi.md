@@ -109,12 +109,18 @@ its `init` call (§3.2). Each module is `pub(crate)` unless another crate needs 
 Every interpreter that calls `capi::init` gets a binding (`binding.rs`, ADR 0113) holding its
 own `CapiState`, runtime-area state and per-interpreter copies of the static C memory that
 holds interpreter-specific contents (*regions*: the static type objects, the `PyExc_*`
-pointers, the `datetime` C API table, the extensions' `_PyArg_Parser`s; registered with
-`binding::region`/`static_type` before
-the first write). From the second binding of the process on, binding joins the interpreter's
-GIL (and the second binding the first one's) to the process's C API lock, so only one
-bound interpreter runs at a time; when the lock passes to another binding, the regions are
-swapped and the globals below are republished. `crate::state()` returns the active binding's
+pointers, the `datetime` C API table, the extensions' `_PyArg_Parser`s, and — per ADR 0205 —
+the writable static data sections of multi-phase extension images promoted in non-checking
+subinterpreters; registered with `binding::region`/`static_type` before the first write or
+promoted from `image.rs`'s `dlopen`-time snapshot). From the second binding of the process on
+(or on the first promoted image), binding joins the interpreter's GIL (and the second binding
+the first one's) to the process's C API lock, so only one bound interpreter runs at a time;
+when the lock passes to another binding, the regions are swapped and the globals below are
+republished. When C code inside a promoted per-binding image releases the GIL
+(`PyEval_SaveThread` / `PyEval_ReleaseThread` / `PyEval_ReleaseLock` / `PyThreadState_Swap`),
+the C API lock is pinned to that binding until restore (`Gil::pin_joined`/`unpin_joined`),
+blocking other bindings from swapping regions while allowing sibling threads of the same
+binding (including `PyGILState_Ensure`). `crate::state()` returns the active binding's
 `CapiState` (Core-owned struct, fields documented in `lib.rs`); `GilShared` values are per
 binding:
 
@@ -1308,6 +1314,7 @@ GIL with; "the current thread state").
 | Fresh strings/bytes are modifiable while C holds the only C reference; capsule destructors and C `bf_releasebuffer` run at the next safe point (an unreleased temporary derived memoryview holds the C export until collected); every str is compact; `CHECK_INTERNED` is 2 only for immortal interned strings; no MBCS/code-page functions | 0070 |
 | `PyTraceMalloc_Track/Untrack` return -2 (no traces) but count the bytes; OBJ debug hook adds no prefix; a second explicit `obj.__del__()` of a GC extension object is a no-op; `PyGC_Collect` notifies `gc.callbacks` asynchronously; `PyUnstable_GC_VisitObjects` skips C blocks that never crossed into Python | 0054 |
 | Interpreters that load extensions share one C API lock (they do not run in parallel); single-phase modules are refused also in legacy subinterpreters; `Py_NewInterpreter*`/`Py_EndInterpreter` keep failing as in 0071 §1; C code without the GIL must not read the binding-filled fields of static types | 0113 |
+| In non-checking subinterpreters (`check_multi_interp_extensions=False` or `_imp._override_multi_interp_extensions_check(-1)`), multi-phase extensions without `Py_MOD_PER_INTERPRETER_GIL_SUPPORTED` get per-binding copies of their writable static data sections (splitting process-global C state even for `Py_MOD_MULTIPLE_INTERPRETERS_SUPPORTED` modules), wait for other bindings' candidate detaches before promotion, and pin the C API lock during GIL-released calls from those images (waiting under pin on another C-API interpreter deadlocks; heap reachable only from a copy leaks without `m_free`, static-constructor heap is shared, TLS is not swapped) | 0205 |
 | `Py_FinalizeEx` does not finalize; `PyCode_NewEmpty`/`PyUnstable_Code_New*` make stand-ins that report the given fields and raise `SystemError` when run; `PyFrame_New` frames start at `f_lasti` 0; `PyRun_AnyFile*` never runs an interactive loop | 0071 |
 | Stable-ABI binaries (`.abi3*.so` and, since ADR 0123, `.abi3t*.so`): modules whose `Py_mod_abi` lacks `PyABIInfo_STABLE` are refused, as are CPython's version-specific `.cpython-315{,t}-*.so`; inline `Py_SIZE` (limited API < 3.15) of a list/bytearray reads the length of its last hand-out or C API change; `PyModuleDef_Init` gives pre-3.14 definitions the static immortal header | 0078, 0123 |
 | C method errors name the descriptor for bound calls; x2 builtins show a synthesized `PyMethodDef` (`METH_VARARGS\|METH_KEYWORDS`, raising entry); C writes to the synthesized definitions of x2 builtins are not reflected; `PyFunction_SetVectorcall` ignored, function watchers never fire; `PyWrapper_New` checks the receiver | 0059 |

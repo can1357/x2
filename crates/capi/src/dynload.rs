@@ -297,11 +297,17 @@ pub fn create_dynamic(vm: &mut VmThread, spec: Value) -> PyResult<Value> {
     let init_name = format!("{init_prefix}_{encoded}");
     let abi = file_abi(&path_text);
     if let Some(symbol) = find_symbol(handle, &export_name) {
+        // Snapshot writable static data before the export hook runs (ADR 0205).
+        // SAFETY: `symbol` came from `dlsym` on a loaded extension handle.
+        let image_base = unsafe { crate::binding::snapshot_image(symbol.cast_const()) };
         // SAFETY: by the PEP 793 convention `PyModExport_<name>` has this signature.
         let hook = unsafe { core::mem::transmute::<*mut c_void, ExportHook>(symbol) };
-        return run_export(&mut vm.rt, hook, spec, name, abi);
+        return run_export(&mut vm.rt, hook, spec, name, abi, image_base);
     }
     if let Some(symbol) = find_symbol(handle, &init_name) {
+        // Snapshot writable static data before `PyInit_*` runs (ADR 0205).
+        // SAFETY: `symbol` came from `dlsym` on a loaded extension handle.
+        let image_base = unsafe { crate::binding::snapshot_image(symbol.cast_const()) };
         // SAFETY: by the C API convention `PyInit_<name>` has this signature.
         let hook = unsafe { core::mem::transmute::<*mut c_void, InitHook>(symbol) };
         let origin = Some(Origin {
@@ -309,7 +315,16 @@ pub fn create_dynamic(vm: &mut VmThread, spec: Value) -> PyResult<Value> {
             text: &path_text,
             abi,
         });
-        return run_init(vm, hook, spec, name, &name_text, origin, non_ascii);
+        return run_init(
+            vm,
+            hook,
+            spec,
+            name,
+            &name_text,
+            origin,
+            non_ascii,
+            image_base,
+        );
     }
     let message = format!(
         "dynamic module does not define module export function ({export_name} or {init_name})"
@@ -468,6 +483,7 @@ fn run_export(
     spec: Value,
     name: Value,
     abi: FileAbi,
+    image_base: Option<usize>,
 ) -> PyResult<Value> {
     // SAFETY: the C API is initialized (create_dynamic called `crate::init`).
     let spec_op = unsafe { mirror::new_ref(rt, spec) };
@@ -496,7 +512,7 @@ fn run_export(
         })
     } else {
         // SAFETY: `slots` is the hook's slot array; `spec_op` is a live reference.
-        let created = unsafe { module::from_slots(rt, slots.cast(), spec_op, abi) };
+        let created = unsafe { module::from_slots(rt, slots.cast(), spec_op, abi, image_base) };
         // SAFETY: a result of an exported function inside the scope.
         unsafe { mirror::from_result(rt, created) }
     };
@@ -528,7 +544,7 @@ pub(crate) fn create_from_initfunc(
     } else if let Some(module) = reload_cached(vm, name, &name_text, None)? {
         return Ok(module);
     }
-    run_init(vm, initfunc, spec, name, &name_text, None, false)
+    run_init(vm, initfunc, spec, name, &name_text, None, false, None)
 }
 
 /// The file an extension module was loaded from: `spec.origin`, its text and the ABI its suffix
@@ -623,6 +639,7 @@ fn create_from_definition(
     def: *mut PyModuleDef,
     spec: Value,
     abi: FileAbi,
+    image_base: Option<usize>,
 ) -> PyResult<Value> {
     // SAFETY: the C API is initialized.
     let spec_op = unsafe { mirror::new_ref(rt, spec) };
@@ -631,7 +648,9 @@ fn create_from_definition(
     }
     let scope = CallScope::enter(rt);
     // SAFETY: `def` is a PyModuleDef (its type says so); `spec_op` is live.
-    let created = unsafe { module::from_def_and_spec(rt, def, spec_op, PYTHON_API_VERSION, abi) };
+    let created = unsafe {
+        module::from_def_and_spec(rt, def, spec_op, PYTHON_API_VERSION, abi, image_base)
+    };
     // SAFETY: a result of an exported function inside the scope.
     let module_value = unsafe { mirror::from_result(rt, created) };
     // SAFETY: `spec_op` is the reference `new_ref` returned.
@@ -685,6 +704,10 @@ fn fix_up_single_phase(
 /// (multi-phase: created from the definition; single-phase: fixed up, cached and put into
 /// `sys.modules`). In a subinterpreter the init function runs in the main interpreter
 /// ([`run_init_in_main`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors CPython's import_run_extension with the snapshotted image base"
+)]
 fn run_init(
     vm: &mut VmThread,
     hook: InitHook,
@@ -693,15 +716,23 @@ fn run_init(
     name_text: &str,
     origin: Option<Origin<'_>>,
     non_ascii: bool,
+    image_base: Option<usize>,
 ) -> PyResult<Value> {
     let abi = origin.as_ref().map_or(FileAbi::Own, |origin| origin.abi);
     if !vm::interpreters::is_main(vm) {
         let path_text = origin.as_ref().map(|origin| origin.text);
-        return run_init_in_main(vm, hook, spec, name_text, path_text, non_ascii, abi);
+        return run_init_in_main(
+            vm, hook, spec, name_text, path_text, non_ascii, abi, image_base,
+        );
     }
     match call_init(vm, hook, name_text, non_ascii)? {
-        Initialized::Definition(def) => create_from_definition(&mut vm.rt, def, spec, abi),
+        Initialized::Definition(def) => {
+            create_from_definition(&mut vm.rt, def, spec, abi, image_base)
+        }
         Initialized::Module(module_value, def) => {
+            if let Some(base) = image_base {
+                crate::binding::mark_image_used(base);
+            }
             let origin = origin.as_ref().map(|origin| (origin.path, origin.text));
             fix_up_single_phase(&mut vm.rt, module_value, def, name_text, origin)?;
             publish(vm, name, module_value)?;
@@ -726,6 +757,10 @@ enum InMain {
 /// CPython's `import_run_extension` from a subinterpreter (ADR 0113 §5): the init function runs
 /// with the main interpreter active, the subinterpreter refuses a single-phase result and
 /// creates a multi-phase module itself.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors CPython's import_run_extension with the snapshotted image base"
+)]
 fn run_init_in_main(
     vm: &mut VmThread,
     hook: InitHook,
@@ -734,6 +769,7 @@ fn run_init_in_main(
     path_text: Option<&str>,
     non_ascii: bool,
     abi: FileAbi,
+    image_base: Option<usize>,
 ) -> PyResult<Value> {
     let name_owned = name_text.to_owned();
     let path_owned = path_text.map(str::to_owned);
@@ -743,7 +779,7 @@ fn run_init_in_main(
     match entered {
         Ok(InMain::Definition(def)) => {
             let def = core::ptr::with_exposed_provenance_mut::<PyModuleDef>(def);
-            create_from_definition(&mut vm.rt, def, spec, abi)
+            create_from_definition(&mut vm.rt, def, spec, abi, image_base)
         }
         Ok(InMain::SinglePhase) => Err(vm::interpreters::refuse_module(&mut vm.rt, name_text)),
         Ok(InMain::Failed) => Err(vm.rt.raise(

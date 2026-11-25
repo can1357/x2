@@ -494,6 +494,17 @@ pub struct Record {
     /// callback from C code that a native function runs without the GIL): the matching
     /// release leaves the GIL to x2's own re-acquisition.
     borrowed: bool,
+    /// This detached thread pinned the C API lock to its binding (ADR 0205) because it
+    /// released the GIL from per-binding image code; undone on the matching restore.
+    pinned: bool,
+    /// Non-null when this detached thread incremented a binding's `candidate_detached` count
+    /// (ADR 0205); undone by `binding::leave_candidate_detach` on the matching restore.
+    candidate_binding: *mut crate::binding::Binding,
+    /// Non-zero caller PC (or sentinel on fallback targets) that initiated the current
+    /// candidate/promoted detach, preserved across `PyGILState_Ensure`/`PyGILState_Release`.
+    detached_caller: usize,
+    /// Saved `detached_caller` across a `PyGILState_Ensure`/`PyGILState_Release` pair.
+    ensure_caller: usize,
 }
 
 /// A thread state of `interp` with the given id, bound to nothing, linked at the head of its
@@ -507,6 +518,10 @@ fn new_record(interp: *mut PyInterpreterState, id: u64, limit: u32) -> *mut Reco
         previous: null_mut(),
         adopted: false,
         borrowed: false,
+        pinned: false,
+        candidate_binding: null_mut(),
+        detached_caller: 0,
+        ensure_caller: 0,
     }));
     // SAFETY: fresh allocation; `interp` is the live interpreter state, changed only by the
     // GIL holder.
@@ -802,25 +817,70 @@ pub extern "C" fn PyThreadState_Get() -> *mut PyThreadState {
     tstate
 }
 
-/// `PyThreadState_Swap`: detaches the current thread state (releasing the GIL) and attaches
-/// `tstate` (taking it); returns the previous one.
-///
-/// # Safety
-/// `tstate` is null or a live thread state.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyThreadState_Swap(tstate: *mut PyThreadState) -> *mut PyThreadState {
+/// `PyThreadState_Swap` helper taking the caller's return address for pin scoping (ADR 0205).
+#[cfg(any(
+    all(target_arch = "aarch64", unix),
+    all(target_arch = "x86_64", unix)
+))]
+unsafe extern "C" fn swap_thread_from_caller(
+    tstate: *mut PyThreadState,
+    caller_pc: usize,
+) -> *mut PyThreadState {
     let old = current();
     if old == tstate {
         return old;
     }
     if !old.is_null() {
-        PyEval_SaveThread();
+        save_thread_from_caller(caller_pc);
     }
     if !tstate.is_null() {
         // SAFETY: caller contract.
         unsafe { PyEval_RestoreThread(tstate) };
     }
     old
+}
+
+/// `PyThreadState_Swap`: detaches the current thread state (releasing the GIL) and attaches
+/// `tstate` (taking it); returns the previous one.
+///
+/// # Safety
+/// `tstate` is null or a live thread state.
+#[cfg_attr(
+    any(all(target_arch = "aarch64", unix), all(target_arch = "x86_64", unix)),
+    unsafe(naked)
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyThreadState_Swap(tstate: *mut PyThreadState) -> *mut PyThreadState {
+    #[cfg(all(target_arch = "aarch64", unix))]
+    core::arch::naked_asm!(
+        "mov x1, x30",
+        "b {inner}",
+        inner = sym swap_thread_from_caller,
+    );
+    #[cfg(all(target_arch = "x86_64", unix))]
+    core::arch::naked_asm!(
+        "mov rsi, [rsp]",
+        "jmp {inner}",
+        inner = sym swap_thread_from_caller,
+    );
+    #[cfg(not(any(
+        all(target_arch = "aarch64", unix),
+        all(target_arch = "x86_64", unix)
+    )))]
+    {
+        let old = current();
+        if old == tstate {
+            return old;
+        }
+        if !old.is_null() {
+            save_thread_fallback();
+        }
+        if !tstate.is_null() {
+            // SAFETY: caller contract.
+            unsafe { PyEval_RestoreThread(tstate) };
+        }
+        old
+    }
 }
 
 /// `PyThreadState_New`: a new thread state of `interp`, bound to an OS thread by its first
@@ -1225,11 +1285,18 @@ pub extern "C" fn Py_EndInterpreter(_tstate: *mut PyThreadState) {
 // The GIL (`docs/design/threads.md` §12.2)
 // ---------------------------------------------------------------------------------------
 
-/// `PyEval_SaveThread`: releases the GIL; returns the thread state to restore. Other threads
-/// run Python (and collect) until `PyEval_RestoreThread`; the calling thread's suspended x2
-/// frames stay roots.
-#[unsafe(no_mangle)]
-pub extern "C" fn PyEval_SaveThread() -> *mut PyThreadState {
+/// Sentinel `detached_caller` value on targets without return-address capture.
+#[cfg(not(any(
+    all(target_arch = "aarch64", unix),
+    all(target_arch = "x86_64", unix)
+)))]
+const FALLBACK_CALLER: usize = usize::MAX;
+
+/// Releases the GIL and detaches the current thread state, tracking candidate detaches and
+/// pinning the C API lock for promoted per-binding images (ADR 0205).
+fn save_thread(caller_tag: usize, classify: impl Fn() -> crate::binding::CodeKind) -> *mut PyThreadState {
+    use crate::binding::CodeKind;
+
     let record = current_record();
     if record.is_null() {
         crate::fatal(&format!("PyEval_SaveThread: {NO_TSTATE}"));
@@ -1237,14 +1304,96 @@ pub extern "C" fn PyEval_SaveThread() -> *mut PyThreadState {
     // SAFETY: the calling thread's attached record; it holds the GIL until `detach` returns,
     // and the record is touched afterwards only by this thread.
     unsafe {
+        let mut kind = classify();
+        if kind == CodeKind::Candidate && crate::binding::is_promoting() {
+            // Another binding is waiting for candidate detaches to drain before promoting an
+            // image; yield the GIL until promotion completes so tight GIL-released loops
+            // cannot starve promotion, then re-classify (promoted images then pin normally).
+            let vm = crate::vm();
+            let floor = vm.driver_native_sp().addr();
+            let vm = ptr::from_mut(vm);
+            detach_record(record);
+            let detached = VmThread::detach(vm, floor);
+            crate::binding::wait_for_promotion();
+            VmThread::attach(vm, detached);
+            attach_record(record);
+            kind = classify();
+        }
+        if kind == CodeKind::Promoted && crate::vm().gil().joined_handover_requested() {
+            // Another binding waited past a switch interval while this binding was pinned:
+            // hand over the C API lock unpinned before starting the next pinned detach
+            // (ADR 0205 §3).
+            let vm = crate::vm();
+            let floor = vm.driver_native_sp().addr();
+            let vm = ptr::from_mut(vm);
+            detach_record(record);
+            let detached = VmThread::detach_forced(vm, floor);
+            VmThread::attach(vm, detached);
+            attach_record(record);
+        }
         detach_record(record);
         let vm = crate::vm();
         let floor = vm.driver_native_sp().addr();
+        let (pinned, candidate_binding) = match kind {
+            CodeKind::Promoted => (vm.gil().pin_joined(), null_mut()),
+            CodeKind::Candidate => (false, crate::binding::enter_candidate_detach()),
+            CodeKind::None => (false, null_mut()),
+        };
         let vm = ptr::from_mut(vm);
         let detached = VmThread::detach(vm, floor);
         (*record).detached = Some((vm, detached));
+        (*record).pinned = pinned;
+        (*record).candidate_binding = candidate_binding;
+        (*record).detached_caller = if kind == CodeKind::None { 0 } else { caller_tag };
     }
     record.cast()
+}
+
+/// `PyEval_SaveThread` helper taking the caller's return address for candidate/pin scoping
+/// (ADR 0205).
+#[cfg(any(
+    all(target_arch = "aarch64", unix),
+    all(target_arch = "x86_64", unix)
+))]
+extern "C" fn save_thread_from_caller(caller_pc: usize) -> *mut PyThreadState {
+    save_thread(caller_pc, || crate::binding::classify_code(caller_pc))
+}
+
+/// Fallback `save_thread` for architectures without return-address capture.
+#[cfg(not(any(
+    all(target_arch = "aarch64", unix),
+    all(target_arch = "x86_64", unix)
+)))]
+fn save_thread_fallback() -> *mut PyThreadState {
+    save_thread(FALLBACK_CALLER, crate::binding::fallback_code_kind)
+}
+
+/// `PyEval_SaveThread`: releases the GIL; returns the thread state to restore. Other threads
+/// run Python (and collect) until `PyEval_RestoreThread`; the calling thread's suspended x2
+/// frames stay roots.
+#[cfg_attr(
+    any(all(target_arch = "aarch64", unix), all(target_arch = "x86_64", unix)),
+    unsafe(naked)
+)]
+#[unsafe(no_mangle)]
+pub extern "C" fn PyEval_SaveThread() -> *mut PyThreadState {
+    #[cfg(all(target_arch = "aarch64", unix))]
+    core::arch::naked_asm!(
+        "mov x0, x30",
+        "b {inner}",
+        inner = sym save_thread_from_caller,
+    );
+    #[cfg(all(target_arch = "x86_64", unix))]
+    core::arch::naked_asm!(
+        "mov rdi, [rsp]",
+        "jmp {inner}",
+        inner = sym save_thread_from_caller,
+    );
+    #[cfg(not(any(
+        all(target_arch = "aarch64", unix),
+        all(target_arch = "x86_64", unix)
+    )))]
+    save_thread_fallback()
 }
 
 /// `PyEval_RestoreThread`: takes the GIL and attaches `tstate`. A state from
@@ -1266,6 +1415,15 @@ pub unsafe extern "C" fn PyEval_RestoreThread(tstate: *mut PyThreadState) {
         }
         if let Some((vm, detached)) = (*record).detached.take() {
             VmThread::attach(vm, detached);
+            if (*record).pinned {
+                (*record).pinned = false;
+                (*vm).gil().unpin_joined();
+            }
+            let candidate = core::mem::replace(&mut (*record).candidate_binding, null_mut());
+            if !candidate.is_null() {
+                crate::binding::leave_candidate_detach(candidate);
+            }
+            (*record).detached_caller = 0;
         } else if (*record).vm_state.is_null() {
             let previous = gil::current_thread_state();
             let adopted = adopt_foreign(state, "PyEval_RestoreThread");
@@ -1292,19 +1450,56 @@ pub unsafe extern "C" fn PyEval_AcquireThread(tstate: *mut PyThreadState) {
     unsafe { PyEval_RestoreThread(tstate) };
 }
 
-/// `PyEval_ReleaseThread`: releases the GIL held by `tstate`.
-///
-/// # Safety
-/// `tstate` is a live thread state.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyEval_ReleaseThread(tstate: *mut PyThreadState) {
+/// `PyEval_ReleaseThread` helper taking the caller's return address for pin scoping (ADR 0205).
+#[cfg(any(
+    all(target_arch = "aarch64", unix),
+    all(target_arch = "x86_64", unix)
+))]
+extern "C" fn release_thread_from_caller(tstate: *mut PyThreadState, caller_pc: usize) {
     if tstate.is_null() {
         crate::fatal("PyEval_ReleaseThread: NULL thread state");
     }
     if current() != tstate {
         crate::fatal("PyEval_ReleaseThread: wrong thread state");
     }
-    PyEval_SaveThread();
+    save_thread_from_caller(caller_pc);
+}
+
+/// `PyEval_ReleaseThread`: releases the GIL held by `tstate`.
+///
+/// # Safety
+/// `tstate` is a live thread state.
+#[cfg_attr(
+    any(all(target_arch = "aarch64", unix), all(target_arch = "x86_64", unix)),
+    unsafe(naked)
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyEval_ReleaseThread(tstate: *mut PyThreadState) {
+    #[cfg(all(target_arch = "aarch64", unix))]
+    core::arch::naked_asm!(
+        "mov x1, x30",
+        "b {inner}",
+        inner = sym release_thread_from_caller,
+    );
+    #[cfg(all(target_arch = "x86_64", unix))]
+    core::arch::naked_asm!(
+        "mov rsi, [rsp]",
+        "jmp {inner}",
+        inner = sym release_thread_from_caller,
+    );
+    #[cfg(not(any(
+        all(target_arch = "aarch64", unix),
+        all(target_arch = "x86_64", unix)
+    )))]
+    {
+        if tstate.is_null() {
+            crate::fatal("PyEval_ReleaseThread: NULL thread state");
+        }
+        if current() != tstate {
+            crate::fatal("PyEval_ReleaseThread: wrong thread state");
+        }
+        save_thread_fallback();
+    }
 }
 
 /// `PyEval_InitThreads`: nothing (the GIL exists from initialization on).
@@ -1333,12 +1528,43 @@ pub extern "C" fn PyEval_AcquireLock() {
     unsafe { PyEval_RestoreThread(record.cast()) };
 }
 
+/// `PyEval_ReleaseLock` helper taking the caller's return address for pin scoping (ADR 0205).
+#[cfg(any(
+    all(target_arch = "aarch64", unix),
+    all(target_arch = "x86_64", unix)
+))]
+extern "C" fn release_lock_from_caller(caller_pc: usize) {
+    if !current_record().is_null() {
+        save_thread_from_caller(caller_pc);
+    }
+}
+
 /// `PyEval_ReleaseLock` (removed from the 3.13 API, kept in the stable ABI): releases the GIL
 /// held by the calling thread.
+#[cfg_attr(
+    any(all(target_arch = "aarch64", unix), all(target_arch = "x86_64", unix)),
+    unsafe(naked)
+)]
 #[unsafe(no_mangle)]
 pub extern "C" fn PyEval_ReleaseLock() {
+    #[cfg(all(target_arch = "aarch64", unix))]
+    core::arch::naked_asm!(
+        "mov x0, x30",
+        "b {inner}",
+        inner = sym release_lock_from_caller,
+    );
+    #[cfg(all(target_arch = "x86_64", unix))]
+    core::arch::naked_asm!(
+        "mov rdi, [rsp]",
+        "jmp {inner}",
+        inner = sym release_lock_from_caller,
+    );
+    #[cfg(not(any(
+        all(target_arch = "aarch64", unix),
+        all(target_arch = "x86_64", unix)
+    )))]
     if !current_record().is_null() {
-        PyEval_SaveThread();
+        save_thread_fallback();
     }
 }
 
@@ -1429,7 +1655,9 @@ unsafe fn ensure_in(state: *mut RuntimeState) -> PyGILState_STATE {
         let record = if own {
             let this = cached_record(vm_state);
             if !this.is_null() && (*this).detached.is_some() {
+                let caller = (*this).detached_caller;
                 PyEval_RestoreThread(this.cast());
+                (*this).ensure_caller = caller;
                 this
             } else {
                 borrow_gil(state, NonNull::new_unchecked(vm_state))
@@ -1481,7 +1709,21 @@ pub extern "C" fn PyGILState_Release(oldstate: PyGILState_STATE) {
             let floor = (*vm_state).parked_native_floor();
             let _x2_takes_it_back = VmThread::detach(ptr::from_mut(crate::vm()), floor);
         } else {
-            PyEval_SaveThread();
+            let caller = core::mem::replace(&mut (*this).ensure_caller, 0);
+            #[cfg(any(
+                all(target_arch = "aarch64", unix),
+                all(target_arch = "x86_64", unix)
+            ))]
+            save_thread_from_caller(caller);
+            #[cfg(not(any(
+                all(target_arch = "aarch64", unix),
+                all(target_arch = "x86_64", unix)
+            )))]
+            if caller != 0 {
+                save_thread_fallback();
+            } else {
+                save_thread(0, || crate::binding::CodeKind::None);
+            }
         }
     }
 }

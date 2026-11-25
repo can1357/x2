@@ -20,7 +20,7 @@
 
 use core::cell::Cell;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 #[cfg(not(target_os = "emscripten"))]
 use std::thread;
@@ -362,6 +362,8 @@ struct GilState {
     locked: bool,
     /// The thread state that took it last (its address).
     holder: usize,
+    /// Binding token of the current/last holder (0 for unjoined GILs).
+    holder_token: usize,
     /// Hand-overs to a different thread so far.
     switches: u64,
     /// Threads waiting to take it.
@@ -372,6 +374,14 @@ struct GilState {
     finalizing: bool,
     /// The main thread's state (its address).
     main: usize,
+    /// Binding token pinning this lock (`pin_count > 0`): only takes with this token may
+    /// acquire while pinned (ADR 0205).
+    pinned_token: usize,
+    /// Active pins held by threads of `pinned_token` detached inside per-binding image code.
+    pin_count: u32,
+    /// A waiter from another binding waited past a switch interval and requested a handover
+    /// (ADR 0205); cleared when another binding acquires or no waiters remain.
+    handover_requested: bool,
 }
 
 /// The lock an interpreter's GIL is joined to ([`Gil::join`]): the C API lock of ADR 0113.
@@ -400,6 +410,9 @@ pub struct Gil {
     eval_breaker: AtomicPtr<AtomicU32>,
     /// The lock this GIL is joined to ([`Self::join`]), or null.
     joined: AtomicPtr<Joined>,
+    /// Lock-free mirror of [`GilState::handover_requested`] so uncontended pinned detaches
+    /// check handover requests without locking the mutex (ADR 0205).
+    handover_pending: AtomicBool,
 }
 
 impl Gil {
@@ -410,17 +423,22 @@ impl Gil {
             state: Mutex::new(GilState {
                 locked: true,
                 holder: main.addr(),
+                holder_token: 0,
                 switches: 0,
                 waiting: 0,
                 switching: 0,
                 finalizing: false,
                 main: main.addr(),
+                pinned_token: 0,
+                pin_count: 0,
+                handover_requested: false,
             }),
             released: Condvar::new(),
             switched: Condvar::new(),
             interval_us: AtomicU64::new(DEFAULT_INTERVAL_US),
             eval_breaker: AtomicPtr::new(null_mut()),
             joined: AtomicPtr::new(null_mut()),
+            handover_pending: AtomicBool::new(false),
         }
     }
 
@@ -431,17 +449,22 @@ impl Gil {
             state: Mutex::new(GilState {
                 locked: false,
                 holder: 0,
+                holder_token: 0,
                 switches: 0,
                 waiting: 0,
                 switching: 0,
                 finalizing: false,
                 main: 0,
+                pinned_token: 0,
+                pin_count: 0,
+                handover_requested: false,
             }),
             released: Condvar::new(),
             switched: Condvar::new(),
             interval_us: AtomicU64::new(DEFAULT_INTERVAL_US),
             eval_breaker: AtomicPtr::new(null_mut()),
             joined: AtomicPtr::new(null_mut()),
+            handover_pending: AtomicBool::new(false),
         }
     }
 
@@ -516,13 +539,95 @@ impl Gil {
         // SAFETY: a join lives until `leave` or the next `join`, which only the holder of this
         // GIL runs: this thread, which holds it now.
         let joined = unsafe { &*joined };
-        joined.lock.take(state);
+        joined.lock.take_for(state, joined.token);
         joined
             .lock
             .eval_breaker
             .store(self.eval_breaker.load(Ordering::Acquire), Ordering::Release);
+        #[cfg(not(target_os = "emscripten"))]
+        if joined.lock.handover_pending.load(Ordering::Acquire) {
+            let guard = joined.lock.lock();
+            if guard.handover_requested && guard.pin_count == 0 {
+                joined.lock.request_drop();
+            }
+        }
         // SAFETY: the joiner's hook, run by the thread that now holds both locks.
         unsafe { (joined.on_take)(joined.token) };
+    }
+
+    /// Whether another binding has requested a handover on the joined C API lock and no pin
+    /// currently prevents yielding (ADR 0205). Fast single atomic load when uncontended.
+    ///
+    /// The caller holds this GIL (and therefore the joined lock if joined).
+    pub fn joined_handover_requested(&self) -> bool {
+        let joined = self.joined.load(Ordering::Acquire);
+        if joined.is_null() {
+            return false;
+        }
+        // SAFETY: caller holds this GIL, so the join stays live.
+        let lock = unsafe { &(*joined).lock };
+        if !lock.handover_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = lock.lock();
+        guard.handover_requested && guard.pin_count == 0 && guard.waiting > 0
+    }
+
+    /// Pins the joined C API lock to this GIL's binding token before releasing the GIL
+    /// (ADR 0205): while pinned, only threads of the same binding may take the joined lock.
+    /// Returns true if a joined lock was pinned.
+    ///
+    /// The caller holds this GIL (and therefore the joined lock if joined).
+    pub fn pin_joined(&self) -> bool {
+        let joined = self.joined.load(Ordering::Acquire);
+        if joined.is_null() {
+            return false;
+        }
+        // SAFETY: caller holds this GIL, so the join stays live.
+        let joined = unsafe { &*joined };
+        joined.lock.pin(joined.token);
+        true
+    }
+
+    /// Undoes one [`Self::pin_joined`] after taking this GIL back.
+    ///
+    /// The caller holds this GIL (and therefore the joined lock if joined).
+    pub fn unpin_joined(&self) {
+        let joined = self.joined.load(Ordering::Acquire);
+        if joined.is_null() {
+            return;
+        }
+        // SAFETY: caller holds this GIL, so the join stays live.
+        let joined = unsafe { &*joined };
+        joined.lock.unpin(joined.token);
+    }
+
+    /// Pins this lock to `token`; caller holds the lock.
+    fn pin(&self, token: usize) {
+        let mut guard = self.lock();
+        debug_assert!(guard.locked);
+        if guard.pin_count == 0 {
+            guard.pinned_token = token;
+        } else {
+            debug_assert_eq!(guard.pinned_token, token);
+        }
+        guard.pin_count += 1;
+    }
+
+    /// Undoes one [`Self::pin`] for `token`; caller holds the lock. If a handover request
+    /// arrived while pinned and no pins remain, re-arms the holder's eval breaker.
+    fn unpin(&self, token: usize) {
+        let mut guard = self.lock();
+        debug_assert!(guard.locked);
+        debug_assert!(guard.pin_count > 0 && guard.pinned_token == token);
+        guard.pin_count -= 1;
+        if guard.pin_count == 0 {
+            guard.pinned_token = 0;
+            #[cfg(not(target_os = "emscripten"))]
+            if guard.handover_requested {
+                self.request_drop();
+            }
+        }
     }
 
     /// Publishes the actual GIL holder's poll word for blocked waiters.
@@ -620,7 +725,13 @@ impl Gil {
     /// CPython's daemon threads do, gh-87135). The caller then installs `state` in the active
     /// block (`VmThread::activate_thread`).
     pub fn take(&self, state: *const ThreadState) {
-        if !self.acquire(state) {
+        self.take_for(state, 0);
+    }
+
+    /// Takes the GIL for `state` on behalf of binding `token` (ADR 0205: while pinned to
+    /// another token, waits until unpinned).
+    pub fn take_for(&self, state: *const ThreadState, token: usize) {
+        if !self.acquire_for(state, token) {
             hang();
         }
         synchronize_instructions();
@@ -632,43 +743,74 @@ impl Gil {
     /// false, without taking it, once the interpreter finalizes and `state` is not its main
     /// thread's.
     fn acquire(&self, state: *const ThreadState) -> bool {
+        self.acquire_for(state, 0)
+    }
+
+    /// The lock half of [`Self::take_for`]: also respects [`GilState::pin_count`].
+    fn acquire_for(&self, state: *const ThreadState, token: usize) -> bool {
         let me = state.addr();
         let mut guard = self.lock();
         if guard.finalizing && me != guard.main {
             return false;
         }
+        let blocked = |g: &GilState| g.locked || (g.pin_count > 0 && g.pinned_token != token);
         #[cfg(target_os = "emscripten")]
-        assert!(!guard.locked, "recursive GIL acquisition on the browser thread");
+        assert!(!blocked(&guard), "recursive GIL acquisition on the browser thread");
         #[cfg(not(target_os = "emscripten"))]
-        if guard.locked {
+        if blocked(&guard) {
             guard.waiting += 1;
+            let mut wait_start = Instant::now();
+            let mut last_switches = guard.switches;
             loop {
-                let switches = guard.switches;
                 let interval = Duration::from_micros(self.interval_us());
-                let (next, timeout) = self
+                let elapsed = wait_start.elapsed();
+                if elapsed >= interval {
+                    if token != 0 && (guard.holder_token != token || guard.pin_count > 0) {
+                        guard.handover_requested = true;
+                        self.handover_pending.store(true, Ordering::Release);
+                        self.request_drop();
+                    } else if guard.switches == last_switches {
+                        self.request_drop();
+                    }
+                    last_switches = guard.switches;
+                    wait_start = Instant::now();
+                }
+                let remaining = interval
+                    .saturating_sub(wait_start.elapsed())
+                    .max(Duration::from_micros(1));
+                let (next, _timeout) = self
                     .released
-                    .wait_timeout(guard, interval)
+                    .wait_timeout(guard, remaining)
                     .unwrap_or_else(PoisonError::into_inner);
                 guard = next;
                 if guard.finalizing && me != guard.main {
                     guard.waiting -= 1;
+                    if guard.waiting == 0 && guard.handover_requested {
+                        guard.handover_requested = false;
+                        self.handover_pending.store(false, Ordering::Release);
+                    }
                     self.notify_switched(&guard);
                     return false;
                 }
-                if !guard.locked {
+                if !blocked(&guard) {
                     break;
-                }
-                if timeout.timed_out() && guard.switches == switches {
-                    self.request_drop();
                 }
             }
             guard.waiting -= 1;
         }
+        let binding_changed = token != 0 && guard.holder_token != token;
         guard.locked = true;
         if guard.holder != me {
             guard.holder = me;
             guard.switches += 1;
             self.notify_switched(&guard);
+        }
+        if token != 0 {
+            guard.holder_token = token;
+        }
+        if guard.handover_requested && (binding_changed || guard.waiting == 0) {
+            guard.handover_requested = false;
+            self.handover_pending.store(false, Ordering::Release);
         }
         true
     }
@@ -702,10 +844,15 @@ impl Gil {
         // critical section where it saw `locked`, before waiting, and uncounts itself only
         // under this mutex after its wait: with `waiting == 0` here, no thread waits or is
         // about to, so no wakeup is lost by skipping the notify (a futex wake syscall).
-        if guard.waiting > 0 {
+        // While pinned (`pin_count > 0`), any waiter on this lock belongs to another binding
+        // that cannot acquire until `pin_count` returns to 0 (same-binding threads serialize on
+        // their own GIL before taking this lock). Skip waking them so they do not spin.
+        if guard.waiting > 0 && guard.pin_count == 0 {
             self.released.notify_one();
         }
-        if forced && guard.waiting > 0 && guard.holder == me {
+        // Never block in forced handover while pinned: the only waiters may belong to other
+        // bindings that cannot acquire until the pinning thread restores and unpins.
+        if forced && guard.pin_count == 0 && guard.waiting > 0 && guard.holder == me {
             guard.switching += 1;
             while guard.waiting > 0 && guard.holder == me && !guard.locked {
                 guard = self
@@ -875,5 +1022,113 @@ mod join_tests {
         assert!(joiner.join().expect("no panic"));
         assert!(!lock.lock().locked);
         assert!(gil.leave().is_some());
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    #[test]
+    fn pin_blocks_other_binding_and_allows_same_binding() {
+        let (a1, a2, b1) = (state(0x10), state(0x11), state(0x20));
+        let capi_lock = Arc::new(Gil::new(a1));
+        let gil_a = Arc::new(Gil::new(a1));
+        gil_a.join(Arc::clone(&capi_lock), 101, ignore);
+        let gil_b = Arc::new(Gil::new(b1));
+        gil_b.release(b1, false);
+        gil_b.join(Arc::clone(&capi_lock), 202, ignore);
+
+        // Thread a1 pins and detaches.
+        assert!(gil_a.pin_joined());
+        gil_a.release(a1, false);
+
+        // Binding B waits on the pinned C API lock.
+        let entered_b = Arc::new(AtomicUsize::new(0));
+        let b_handle = {
+            let (gil_b, entered_b) = (Arc::clone(&gil_b), Arc::clone(&entered_b));
+            thread::spawn(move || {
+                gil_b.take(state(0x20));
+                entered_b.store(1, Ordering::SeqCst);
+                gil_b.release(state(0x20), false);
+            })
+        };
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(entered_b.load(Ordering::SeqCst), 0);
+
+        // Another thread of binding A (a2) takes A's GIL + C API lock and even does a forced
+        // release without deadlocking while B waits on the pinned C API lock.
+        gil_a.take(a2);
+        assert_eq!(entered_b.load(Ordering::SeqCst), 0);
+        gil_a.release(a2, true);
+        assert_eq!(entered_b.load(Ordering::SeqCst), 0);
+
+        // Nested pin by a2, then a1 restores and unpins: B must stay blocked until both unpin.
+        gil_a.take(a2);
+        assert!(gil_a.pin_joined());
+        gil_a.release(a2, false);
+
+        gil_a.take(a1);
+        gil_a.unpin_joined();
+        gil_a.release(a1, false);
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(entered_b.load(Ordering::SeqCst), 0);
+
+        gil_a.take(a2);
+        gil_a.unpin_joined();
+        gil_a.release(a2, false);
+
+        b_handle.join().expect("no panic");
+        assert_eq!(entered_b.load(Ordering::SeqCst), 1);
+
+        gil_a.take(a1);
+        let _ = gil_a.leave();
+        let _ = gil_b.leave();
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    #[test]
+    fn pinned_loop_honours_handover_request() {
+        let (a1, b1) = (state(0x10), state(0x20));
+        let capi_lock = Arc::new(Gil::new(a1));
+        capi_lock.set_interval_us(2_000); // 2 ms switch interval
+        let gil_a = Arc::new(Gil::new(a1));
+        gil_a.join(Arc::clone(&capi_lock), 101, ignore);
+        let gil_b = Arc::new(Gil::new(b1));
+        gil_b.release(b1, false);
+        gil_b.join(Arc::clone(&capi_lock), 202, ignore);
+
+        let b_done = Arc::new(AtomicUsize::new(0));
+        let b_handle = {
+            let (gil_b, b_done) = (Arc::clone(&gil_b), Arc::clone(&b_done));
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(5));
+                gil_b.take(state(0x20));
+                b_done.store(1, Ordering::SeqCst);
+                gil_b.release(state(0x20), false);
+            })
+        };
+
+        // Binding A loops short pinned detaches (200 us each) and honours handover_requested
+        // before pinning, mirroring save_thread's forced handover.
+        let mut handed_over = false;
+        for _ in 0..500 {
+            if gil_a.joined_handover_requested() {
+                gil_a.release(a1, true);
+                gil_a.take(a1);
+                handed_over = true;
+            }
+            assert!(gil_a.pin_joined());
+            gil_a.release(a1, false);
+            thread::sleep(Duration::from_micros(200));
+            gil_a.take(a1);
+            gil_a.unpin_joined();
+            if b_done.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+        }
+
+        b_handle.join().expect("no panic");
+        assert_eq!(b_done.load(Ordering::SeqCst), 1);
+        assert!(handed_over);
+
+        let _ = gil_a.leave();
+        let _ = gil_b.leave();
     }
 }

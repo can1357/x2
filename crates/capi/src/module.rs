@@ -1536,6 +1536,7 @@ unsafe fn from_slots_and_spec(
     spec: *mut PyObject,
     original_def: *mut PyModuleDef,
     abi: FileAbi,
+    image_base: Option<usize>,
 ) -> PyResult<*mut PyObject> {
     // SAFETY: `spec` is a valid object.
     let spec_value = unsafe { mirror::value(rt, spec) }?;
@@ -1694,8 +1695,25 @@ unsafe fn from_slots_and_spec(
         ));
     }
     // SAFETY: the C API runtime is a VmThread's.
-    if !vm::interpreters::allows_extension(unsafe { VmThread::from_rt(rt) }, multiple) {
+    let vm = unsafe { VmThread::from_rt(rt) };
+    if !vm::interpreters::allows_extension(vm, multiple) {
         return Err(vm::interpreters::refuse_module(rt, &name_text));
+    }
+    if let Some(base) = image_base {
+        if multiple != crate::ffi::Py_MOD_PER_INTERPRETER_GIL_SUPPORTED.addr() {
+            if !vm::interpreters::is_main(vm) && !vm::interpreters::checks_extensions(vm) {
+                crate::binding::promote_image(vm, base);
+                if !original_def.is_null() {
+                    // Promoting a fresh image restored its pristine bytes, which reset
+                    // `original_def`'s `ob_type` and `m_index`; re-initialize this binding's copy.
+                    // SAFETY: valid definition (caller contract).
+                    unsafe { PyModuleDef_Init(original_def) };
+                }
+            } else {
+                crate::binding::register_candidate_image(base);
+            }
+        }
+        crate::binding::mark_image_used(base);
     }
     let m = match create {
         Some(create) => {
@@ -1834,7 +1852,7 @@ pub unsafe extern "C" fn PyModule_FromDefAndSpec2(
     // SAFETY: exported-function contract; `def` is a valid definition.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded contract.
-    unsafe { from_def_and_spec(rt, def, spec, module_api_version, FileAbi::Own) }
+    unsafe { from_def_and_spec(rt, def, spec, module_api_version, FileAbi::Own, None) }
 }
 
 /// `PyModule_FromDefAndSpec2` for a definition from a file whose suffix promises `abi`
@@ -1848,6 +1866,7 @@ pub unsafe fn from_def_and_spec(
     spec: *mut PyObject,
     module_api_version: c_int,
     abi: FileAbi,
+    image_base: Option<usize>,
 ) -> *mut PyObject {
     if def.is_null() || spec.is_null() {
         let _ = bad_internal_call(rt, "Objects/moduleobject.c", 666);
@@ -1871,7 +1890,8 @@ pub unsafe fn from_def_and_spec(
         return null_mut();
     }
     // SAFETY: valid definition and spec.
-    unsafe { from_slots_and_spec(rt, core::ptr::null(), spec, def, abi) }.unwrap_or(null_mut())
+    unsafe { from_slots_and_spec(rt, core::ptr::null(), spec, def, abi, image_base) }
+        .unwrap_or(null_mut())
 }
 
 /// `PyModule_FromSlotsAndSpec`: a module from a PEP 793 slot array and a spec (new reference).
@@ -1883,7 +1903,7 @@ pub unsafe extern "C" fn PyModule_FromSlotsAndSpec(
     // SAFETY: exported-function contract.
     let rt = unsafe { crate::rt() };
     // SAFETY: forwarded contract.
-    unsafe { from_slots(rt, slots, spec, FileAbi::Own) }
+    unsafe { from_slots(rt, slots, spec, FileAbi::Own, None) }
 }
 
 /// `PyModule_FromSlotsAndSpec` for slots from a file whose suffix promises `abi` (the import of
@@ -1896,6 +1916,7 @@ pub unsafe fn from_slots(
     slots: *const PySlot,
     spec: *mut PyObject,
     abi: FileAbi,
+    image_base: Option<usize>,
 ) -> *mut PyObject {
     if slots.is_null() {
         let _ = rt.raise(
@@ -1905,7 +1926,8 @@ pub unsafe fn from_slots(
         return null_mut();
     }
     // SAFETY: a valid slot array and spec.
-    unsafe { from_slots_and_spec(rt, slots, spec, null_mut(), abi) }.unwrap_or(null_mut())
+    unsafe { from_slots_and_spec(rt, slots, spec, null_mut(), abi, image_base) }
+        .unwrap_or(null_mut())
 }
 
 /// `run_exec_func`: runs one exec function and checks its result.
