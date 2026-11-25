@@ -480,14 +480,15 @@ fn a_baseline_frame_unwinds_to_the_rust_code_that_entered_it() {
     };
     let seen = probed(config, |_| true);
     let caller = check_common(&seen, 3);
-    // The trampoline is called through the entry slot's pointer, by the engine
-    // (`Tier::enter`) or a driver's fast entry (`run_claimed`, inlined into its callers'
-    // crates, so only the loader can name it).
+    // The trampoline is called through the entry slot's pointer by the driver's fast entry
+    // (`run_claimed`, jit.md §10.7): a baseline slot is published untimed, so `Tier::enter`
+    // never runs here. In the match driver the anchor byte's body, `anchor_enter`,
+    // `fast_enter` and `run_claimed` are all inlined into `dispatch::reserved`, the body of
+    // a byte without an opcode, so that is the symbol the loader names.
     assert_eq!(call_before(caller.pc), Some(Call::Indirect), "{seen:x?}");
     let name = symbol(caller.pc);
     assert!(
-        name.as_ref()
-            .is_none_or(|name| name.contains("run_claimed") || name.contains("4Tier5enter")),
+        name.as_ref().is_none_or(|name| name.contains("8dispatch8reserved")),
         "{name:?}: {seen:x?}"
     );
 }
