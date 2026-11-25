@@ -144,6 +144,67 @@ This section is the Phase 7 contract. Store-path owners (objects, vm, builtins) 
   - `gc.disable()` stops slices as well; an active cycle simply waits.
 - **Frozen objects.** They are old, so minors skip them; majors still trace them as roots. Skipping them in majors too needs a persistent dirty set and is left for later.
 
+#### Thread boundary for marking
+
+Today every walk, including an incremental slice, runs on the collecting mutator
+while it holds the interpreter's GIL. The GIL may belong to a different thread
+at the next collection. A `TraceFn` is **not** a worker-thread callback:
+`objects::cobject::CObject::trace` can call an extension's `tp_traverse` and
+update the C API's cycle state on the interpreter thread. Likewise,
+`objects::native::NativeObject` does not require its payload to be `Send` or
+`Sync`. Moving just the gray stack to a helper does not transfer these rights.
+
+`WATCH` and dirty cards preserve *reachability between safepoints*. They do not
+synchronize memory accesses. For example, `List::trace` uses the length and
+items pointer to form a slice; `list::sort` replaces the pointer and length in
+separate stores and can run its barrier **after** those stores. A concurrent
+reader could combine the old length with the empty backing. Even atomic mark
+bits or a correct final remark cannot make this read safe.
+
+**Design for a parallel major (not implemented).** Keep the mutator stopped
+during each parallel interval. This avoids a second write barrier and preserves
+the present meaning of a successful `needs_barrier` test.
+
+1. The GIL owner publishes the allocation cursors and collects roots on the
+   normal stack boundary. Parked threads contribute their saved state as today;
+   a marker's stack is never a conservative root. The owner keeps the GIL.
+2. Separate *worker-readable* scans from ordinary `KindOps::trace`. Opt in by
+   registration, not by testing a kind number: embedders supply the callbacks.
+   The opt-in must cover the **whole** scan (including type layout, subclass
+   trailing fields, auxiliary buffers and shared owners). It must need no TLS,
+   native hooks or mutable side state, and must permit simultaneous readers.
+   All other callbacks, including native and C payloads, stay on the GIL owner.
+3. Lend a bounded view of published, immovable allocations, not `&Heap`. Never
+   dereference an unvalidated edge. Give each mark word a single writer (route
+   candidates by arena) or an exclusively atomic claim operation. A worker's
+   private stack and any edges in transit are gray. Do not race a header
+   promotion with another object's scan of its owner, type or shared template:
+   defer the `OLD | WATCH` header updates until all readers join, before the
+   mutator can resume. Keep the side age unchanged until major sweep as today.
+   Unsupported scans can return the **unclaimed** owner to the serial gray stack.
+4. Stop issuing work at the fresh-object slice budget. Join and account for all
+   outstanding packets, including a packet whose sender has not yet published
+   its children. Run opaque callbacks without workers accessing the heap. Each
+   claimed object's header type and strong edges must be reported before the
+   next verifier, safepoint or weak processing; only unclaimed work may carry
+   over on the ordinary gray stack. The normal remembered sets, dirty cards and
+   marked-young remark still apply between intervals. Never let a worker retain
+   an address across a pause: e.g. `discard_unpublished_bytes` may remove a gray
+   address and reissue its slot immediately.
+5. On the GIL owner, complete remark and settle ephemerons to a fixed point;
+   preserve the existing weak sweep, finalizer discovery, resurrection and
+   sweep order. The same join rule applies on force, OOM, unwind or teardown.
+   Failed worker startup must leave its packet with the owner. A panic during
+   scanning must not turn a partially scanned claim black: either replay it
+   before resuming, or prevent reuse of the incomplete heap. A worker scoped
+   to a pause cannot be inherited across a guest `fork`; a persistent worker
+   would additionally need a child-side reset before use.
+
+This is parallel *stop-the-world* work, not concurrent marking. Allowing
+mutation while workers run would separately require a publication and
+retirement protocol for resizable storage, uninitialized allocations, and
+every VM/JIT/C writer; changing header or bitmap accesses alone is insufficient.
+
 ### (d) Finalizer and weak-reference queues
 
 - **Registration.** An object that needs work when it dies calls `Heap::register_finalizer(object)`, normally right after allocation. Registration is idempotent: registering again (the class gained `__del__` later, `__class__` was assigned to a class with `__del__`) does nothing, because a side bit per object (next to the mark bits) records it; registering an object already `FINALIZED` does nothing either. Each object is queued at most once in its lifetime. This covers:
