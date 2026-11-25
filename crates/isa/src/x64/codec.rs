@@ -1,7 +1,7 @@
 //! Shared operand packing for the generated x86-64 forms.
 use super::{Base, Gpr, Insn, Mem, Xmm};
 
-/// A register or a memory operand in a ModRM r/m field. The form specifies the memory width.
+/// A register or a memory operand in a `ModRM` r/m field. The form specifies the memory width.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegMem<R> {
     /// Register source or destination.
@@ -95,7 +95,7 @@ impl Address {
     }
 }
 
-/// The offset of a MOV moffs operand. Unlike a ModRM address this may be a full 64 bits.
+/// The offset of a MOV moffs operand. Unlike a `ModRM` address this may be a full 64 bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Moffs {
     offset: u64,

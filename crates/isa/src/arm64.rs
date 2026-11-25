@@ -57,6 +57,7 @@ pub const fn signed_field<const BITS: u32>(value: i32) -> Result<BitValue<BITS>,
 
 /// Encode any generated A64 form with unsigned diagram fields, returning `Result<u32, EmitError>`
 /// in runtime or `const` code.
+///
 /// Checks each field's width, not architectural feature availability, reserved operand combinations
 /// or address alignment. Use the typed convenience functions below for validated byte offsets,
 /// SP/ZR operands and assembler aliases. For signed fields use [`signed_field`] and the [`a64`]
@@ -2167,15 +2168,16 @@ pub const fn fp1(op: Fp1, rd: Fpr, rn: Fpr) -> u32 {
 /// `fcmp dn, dm` (or `fcmp dn, #0.0` when `rm` is `None`); `fcmpe` when `signalling`.
 #[inline]
 pub const fn fcmp(signalling: bool, rn: Fpr, rm: Option<Fpr>) -> u32 {
-    match rm {
-        Some(rm) => form!(simd_dp::floatcmp, (rm.code(), rn.code()), signalling => {
+    if let Some(rm) = rm {
+        form!(simd_dp::floatcmp, (rm.code(), rn.code()), signalling => {
             false => FCMP_D_floatcmp,
             true => FCMPE_D_floatcmp,
-        }),
-        None => form!(simd_dp::floatcmp, (rn.code()), signalling => {
+        })
+    } else {
+        form!(simd_dp::floatcmp, (rn.code()), signalling => {
             false => FCMP_DZ_floatcmp,
             true => FCMPE_DZ_floatcmp,
-        }),
+        })
     }
 }
 
@@ -2362,15 +2364,16 @@ pub const fn fp1_s(op: Fp1, rd: Fpr, rn: Fpr) -> u32 {
 /// `fcmp sn, sm` (or `fcmp sn, #0.0` when `rm` is `None`); `fcmpe` when `signalling`.
 #[inline]
 pub const fn fcmp_s(signalling: bool, rn: Fpr, rm: Option<Fpr>) -> u32 {
-    match rm {
-        Some(rm) => form!(simd_dp::floatcmp, (rm.code(), rn.code()), signalling => {
+    if let Some(rm) = rm {
+        form!(simd_dp::floatcmp, (rm.code(), rn.code()), signalling => {
             false => FCMP_S_floatcmp,
             true => FCMPE_S_floatcmp,
-        }),
-        None => form!(simd_dp::floatcmp, (rn.code()), signalling => {
+        })
+    } else {
+        form!(simd_dp::floatcmp, (rn.code()), signalling => {
             false => FCMP_SZ_floatcmp,
             true => FCMPE_SZ_floatcmp,
-        }),
+        })
     }
 }
 

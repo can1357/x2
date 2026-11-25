@@ -6,7 +6,6 @@ macro_rules! case {
     ($name:ident($($arg:expr),*), $bytes:expr) => {{
         let mut buf = [0; 15];
         let mut emitter = Emitter::new(&mut buf, 0);
-        #[allow(clippy::let_unit_value)]
         let _ = $name(&mut emitter, $($arg),*);
         assert_eq!(emitter.code(), $bytes, "{}", stringify!($name));
         let decoded = crate::x64::decode($bytes, 0);
