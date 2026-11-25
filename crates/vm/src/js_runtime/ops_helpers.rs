@@ -36,12 +36,23 @@ pub(super) const MAX_CHAIN: usize = 10_000;
 // ---------------------------------------------------------------------------------------
 
 /// `ToInt32` of a double.
-pub fn js_to_int32_f64(f: f64) -> i32 {
-    if !f.is_finite() || f == 0.0 {
+#[inline]
+pub const fn js_to_int32_f64(f: f64) -> i32 {
+    // Below 2^63 in magnitude the truncation is an exact `i64` whose low 32 bits are the
+    // result: one conversion, and no `trunc`/`fmod` call to give the operator handlers
+    // that inline this a stack frame. NaN fails the test.
+    if f.abs() < 9_223_372_036_854_775_808.0 {
+        return f as i64 as i32;
+    }
+    // Otherwise the value is `mantissa * 2^shift` with `shift >= 11`: its low 32 bits are
+    // zero from `shift >= 32` on (infinities and NaN included), else the shifted mantissa's.
+    let bits = f.to_bits();
+    let shift = ((bits >> 52) & 0x7ff) as i64 - 1075;
+    if shift >= 32 {
         return 0;
     }
-    let bits = f.trunc().rem_euclid(4_294_967_296.0) as u32;
-    bits as i32
+    let low = (((bits & ((1 << 52) - 1)) | (1 << 52)) << shift) as u32;
+    (if f < 0.0 { low.wrapping_neg() } else { low }) as i32
 }
 
 /// The double of an int or float value, without conversion.

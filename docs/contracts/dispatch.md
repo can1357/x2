@@ -59,13 +59,29 @@ needs an attribute or a call-free body, and the result is checked in the release
 disassembly of every fast variant (no `bl`, no `sub sp`): a rebuild can move a callee out
 of line in a handler the change never touched.
 
-Plain threaded dispatch also runs a following `JS_BR_CMP` inside `JS_UNARY`,
-`JS_BINOP_K` and `LOAD_CELL`, under the same conditions: the next word is an
-unanchored `JS_BR_CMP` and its dispatch entry is the plain threaded one. The
-compare sees its own PC, so its bail, poll and raise continuations are those of
-a separately dispatched `JS_BR_CMP`. The fast variants of these handlers, of
-`JS_BR_CMP` and of `JS_BINOP` are leaves (no frame, no call). They decide the
-numeric operators on immediate ints and floats, and strict equality of identical
+The threaded fast handlers of `JS_UNARY`, `JS_BINOP_K`, `JS_BR_CMP` and
+`JS_BINOP_NUMERIC` run only a hot body (`ops::js::hot`): numbers, no call, no
+other path, so the handler has no frame and nothing to spill around its dispatch.
+Anything else bails before any effect to the opcode's **warm** handler
+(`dispatch::warm`), a threaded handler running the full fast body, whose own bail
+is the generic variant. The hot bodies decide `++`/`--` on an int staying in the
+47-bit immediate range or a float; every operator but `%` on two floats (and `**`,
+`in`, `instanceof`) on two numbers, an int sum leaving the immediate range
+excepted; and the numeric comparisons. `JS_BINOP_NUMERIC`'s hot body tests the
+operand types first and then admits them with one bit test of the site's action
+(`Int`/`IntMul` for two ints, `Float` for two floats, `Number` for any numbers), so
+a hit takes no switch on the action.
+
+Plain threaded dispatch also runs a following `JS_BR_CMP`'s hot body inside
+`JS_UNARY` and `LOAD_CELL`: the next word is an unanchored `JS_BR_CMP` and its
+dispatch entry is the plain threaded one. The compare sees its own PC, so its
+bail (to the warm `JS_BR_CMP`), poll and raise continuations are those of a
+separately dispatched `JS_BR_CMP`. `JS_BINOP_K` does not fuse: the successor test
+and the registers the fused compare holds live cost its hit path more than the
+dispatch they save.
+
+The warm fast variants of these handlers and the fast variant of `JS_BINOP` are
+leaves too (no frame, no call). They also decide strict equality of identical
 words, of pairs with an immediate and of strings of at most 16 bytes; a float
 remainder and a strict comparison of longer strings, heap ints or `BigInt`s bail
 to the generic variant before any effect.
@@ -75,9 +91,13 @@ On two immediate ints:
   overflow flag. A result outside the 47-bit immediate range is a float, made by
   the generic variant (`JS_UNARY`) or the general operator path (`JS_BINOP_K`),
   never by a select on the hit path.
-- `JS_BR_CMP` tests one bit of a constant table indexed by
+- The hot `JS_BR_CMP` compares the operands (ints as their payloads shifted to
+  the top of the word, no sign extension) into less, equal, greater or unordered
+  and tests bit `C & (JS_BR_CMP_MAX | JS_BR_CMP_CONST_LEFT)` of that relation's
+  constant mask, which holds the comparison, the branch sense and the operand
+  order together. The warm one tests one bit of a constant table indexed by
   `(C & JS_BR_CMP_MAX) * 3 + ordering` (`ordering` 0, 1, 2 for less, equal,
-  greater), which holds the comparison and the branch sense together.
+  greater).
 
 Measured anchors on the dev machine (Apple M4 Max), loop `s = 0; i = 0; while i < N: s += 1; i += 1`:
 

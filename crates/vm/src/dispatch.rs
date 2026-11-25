@@ -834,8 +834,28 @@ macro_rules! fuse_threaded_successor {
             }
         }
     };
-    (JS_UNARY, $($arg:ident),+) => { fuse_threaded_successor!(@emit JS_BR_CMP, $($arg),+) };
-    (JS_BINOP_K, $($arg:ident),+) => { fuse_threaded_successor!(@emit JS_BR_CMP, $($arg),+) };
+    // `JS_BR_CMP` after a JS operation: its hot body (two numbers) inline, anything else
+    // continues in its warm handler, the full fast body.
+    (@emit_js_br_cmp $st:ident, $next:ident, $dispatch:ident) => {
+        if $next.op_byte() == Op::JS_BR_CMP as u8
+            && core::ptr::fn_addr_eq((*$dispatch.add(Op::JS_BR_CMP as usize)).0,
+                threaded::JS_BR_CMP as abi::Handler)
+        {
+            $st.ins = $next;
+            let cmp_pc = $st.pc;
+            let operand = Fast::of(&$st);
+            match ops::js::hot::JS_BR_CMP(&mut $st, operand) {
+                Ctl::Next => $next = $st.fetch(),
+                Ctl::Exit(BAIL) => become warm::JS_BR_CMP(cmp_pc, $st.base, $st.kbase,
+                    $dispatch, $st.th, $st.ins),
+                Ctl::Exit(POLL_AFTER) => become poll_then_next($st.pc, $st.base, $st.kbase,
+                    $dispatch, $st.th, $st.ins),
+                Ctl::Exit(word) => return word,
+                Ctl::Raise => become raised($st.pc, $st.base, $st.kbase, $dispatch, $st.th, $st.ins),
+            }
+        }
+    };
+    (JS_UNARY, $($arg:ident),+) => { fuse_threaded_successor!(@emit_js_br_cmp $($arg),+) };
     (@python $st:ident, $next:ident, $dispatch:ident) => {
         match $next.op_byte() {
             x if x == Op::BR_CMP_VK as u8 => { fuse_threaded_successor!(@emit BR_CMP_VK, $st, $next, $dispatch) }
@@ -845,7 +865,7 @@ macro_rules! fuse_threaded_successor {
     };
     (IADDVK_ONE, $($arg:ident),+) => { fuse_threaded_successor!(@python $($arg),+) };
     (ISUBVK_ONE, $($arg:ident),+) => { fuse_threaded_successor!(@python $($arg),+) };
-    (LOAD_CELL, $($arg:ident),+) => { fuse_threaded_successor!(@emit JS_BR_CMP, $($arg),+) };
+    (LOAD_CELL, $($arg:ident),+) => { fuse_threaded_successor!(@emit_js_br_cmp $($arg),+) };
     ($other:ident, $($arg:ident),+) => {};
 }
 
@@ -871,12 +891,27 @@ macro_rules! threaded_handler {
     // Out of line: `CALL_METHOD_LEAF`'s bail and the method-load fusion transfer to this
     // handler, and a copy inlined there would give those handlers its frame.
     (CALL_METHOD_NATIVE, $body:path) => {
-        threaded_handler!(@def [#[inline(never)]] CALL_METHOD_NATIVE, $body);
+        threaded_handler!(@def [#[inline(never)]] CALL_METHOD_NATIVE, $body, [bail_target!(CALL_METHOD_NATIVE)]);
+    };
+    // Hot handlers: only the numeric hot body (`ops::js`), which keeps them frameless; a bail
+    // continues in the warm handler, the full fast body, whose own bail is the generic one.
+    (JS_UNARY, $body:path) => {
+        threaded_handler!(@def [] JS_UNARY, ops::js::hot::JS_UNARY, [warm::JS_UNARY]);
+    };
+    (JS_BINOP_K, $body:path) => {
+        threaded_handler!(@def [] JS_BINOP_K, ops::js::hot::JS_BINOP_K, [warm::JS_BINOP_K]);
+    };
+    (JS_BR_CMP, $body:path) => {
+        threaded_handler!(@def [] JS_BR_CMP, ops::js::hot::JS_BR_CMP, [warm::JS_BR_CMP]);
+    };
+    (JS_BINOP_NUMERIC, $body:path) => {
+        threaded_handler!(@def [] JS_BINOP_NUMERIC, ops::js::hot::JS_BINOP_NUMERIC,
+            [warm::JS_BINOP_NUMERIC]);
     };
     ($name:ident, $body:path) => {
-        threaded_handler!(@def [] $name, $body);
+        threaded_handler!(@def [] $name, $body, [bail_target!($name)]);
     };
-    (@def [$(#[$attr:meta])*] $name:ident, $body:path) => {
+    (@def [$(#[$attr:meta])*] $name:ident, $body:path, [$($bail:tt)+]) => {
         $(#[$attr])*
         pub unsafe extern "rust-preserve-none" fn $name(
             pc: *const Ins,
@@ -907,7 +942,7 @@ macro_rules! threaded_handler {
                             st.pc, st.base, st.kbase, dispatch, st.th, next,
                         )
                     }
-                    Ctl::Exit(BAIL) => become bail_target!($name)(pc, base, kbase, dispatch, th, ins),
+                    Ctl::Exit(BAIL) => become $($bail)+(pc, base, kbase, dispatch, th, ins),
                     Ctl::Exit(POLL_AFTER) => {
                         become poll_then_next(st.pc, st.base, st.kbase, dispatch, st.th, st.ins)
                     }
@@ -1754,6 +1789,20 @@ macro_rules! drivers {
 }
 
 for_each_op!(drivers);
+
+/// Warm handlers (D8) of the opcodes whose threaded fast handler runs only a hot body: the
+/// full fast body, reached by that handler's bail (or a fused successor's), bailing in turn
+/// to the generic variant.
+#[cfg(not(target_family = "wasm"))]
+#[expect(non_snake_case, reason = "handlers are named after their opcodes")]
+mod warm {
+    use super::*;
+
+    threaded_handler!(@def [] JS_UNARY, ops::JS_UNARY, [generic::JS_UNARY]);
+    threaded_handler!(@def [] JS_BINOP_K, ops::JS_BINOP_K, [generic::JS_BINOP_K]);
+    threaded_handler!(@def [] JS_BR_CMP, ops::JS_BR_CMP, [generic::JS_BR_CMP]);
+    threaded_handler!(@def [] JS_BINOP_NUMERIC, ops::JS_BINOP_NUMERIC, [generic::JS_BINOP_NUMERIC]);
+}
 
 /// Runs bytecode from `pc` in the frame at `base` with the thread's driver until a handler
 /// leaves (`Ctl::Exit`): returns the exit word. Re-enters after every [`STEP_EXIT`], so the

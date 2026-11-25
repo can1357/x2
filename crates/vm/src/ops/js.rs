@@ -141,13 +141,22 @@ fn int_binop(op: u32, x: Value, y: Value) -> Option<Value> {
 /// `op` on two numbers at least one of which is a float.
 #[inline(always)]
 fn float_binop(op: u32, a: f64, b: f64) -> Option<Value> {
+    if op == JS_OP_MOD {
+        return Some(Value::from_f64(a % b));
+    }
+    float_binop_no_rem(op, a, b)
+}
+
+/// [`float_binop`] without the remainder, whose `fmod` call would give a handler inlining it
+/// a stack frame: `None` for `%`.
+#[inline(always)]
+fn float_binop_no_rem(op: u32, a: f64, b: f64) -> Option<Value> {
     let int32_of = js_runtime::js_to_int32_f64;
     Some(match op {
         JS_OP_ADD => Value::from_f64(a + b),
         JS_OP_SUB => Value::from_f64(a - b),
         JS_OP_MUL => Value::from_f64(a * b),
         JS_OP_DIV => Value::from_f64(a / b),
-        JS_OP_MOD => Value::from_f64(a % b),
         JS_OP_BITAND => int32(i64::from(int32_of(a) & int32_of(b))),
         JS_OP_BITOR => int32(i64::from(int32_of(a) | int32_of(b))),
         JS_OP_BITXOR => int32(i64::from(int32_of(a) ^ int32_of(b))),
@@ -231,7 +240,7 @@ fn leaf_binop(op: u32, x: Value, y: Value) -> Option<Value> {
         return int_binop(op, x, y);
     }
     if let (Some(a), Some(b)) = (number(x), number(y)) {
-        return if op == JS_OP_MOD { None } else { float_binop(op, a, b) };
+        return float_binop_no_rem(op, a, b);
     }
     match op {
         JS_OP_SEQ | JS_OP_SNE => {
@@ -864,18 +873,28 @@ pub unsafe fn JS_UNARY(st: &mut St, o: impl Operands) -> Ctl {
     // SAFETY: verified input register.
     let value = unsafe { st.r(o.b()) };
     let op = o.c() as u32;
-    if value.is_int() && matches!(op, JS_UNARY_INC | JS_UNARY_DEC) {
-        const UP: Value = Value::int(1).unwrap();
-        const DOWN: Value = Value::int(-1).unwrap();
-        let delta = if op == JS_UNARY_INC { UP } else { DOWN };
-        if let Some(result) = value.int_add(delta) {
+    // `++`/`--` on a number: one range test of the operator, then the operand's tag, ahead of
+    // `fast_unary`'s switch.
+    if op.wrapping_sub(JS_UNARY_INC) <= JS_UNARY_DEC - JS_UNARY_INC {
+        let up = op == JS_UNARY_INC;
+        if value.is_int() {
+            const UP: Value = Value::int(1).unwrap();
+            const DOWN: Value = Value::int(-1).unwrap();
+            if let Some(result) = value.int_add(if up { UP } else { DOWN }) {
+                // SAFETY: verified destination register.
+                unsafe { st.w(o.a(), result) };
+                return Ctl::Next;
+            }
+            // Leaving the immediate range is a branch to the generic variant, never a
+            // select: a conversion on the hit path would sit on the loop counter's
+            // dependency chain.
+            generic!(st, o);
+        } else if value.is_float() {
+            let result = Value::from_f64(value.as_f64() + if up { 1.0 } else { -1.0 });
             // SAFETY: verified destination register.
             unsafe { st.w(o.a(), result) };
             return Ctl::Next;
         }
-        // Leaving the immediate range is a branch to the generic variant, never a select: a
-        // conversion on the hit path would sit on the loop counter's dependency chain.
-        generic!(st, o);
     }
     let result = if let Some(result) = fast_unary(op, value) {
         result
@@ -957,7 +976,8 @@ pub unsafe fn JS_BR_CMP(st: &mut St, o: impl Operands) -> Ctl {
         (value, other)
     };
     if x.is_int() && y.is_int() {
-        let (a, b) = (x.as_int(), y.as_int());
+        // The payloads moved to the top of the word order as the ints do: no sign extension.
+        let (a, b) = ((x.to_bits() << 17) as i64, (y.to_bits() << 17) as i64);
         let ordering = u32::from(a >= b) + u32::from(a > b);
         if INT_BRANCHES >> ((flags & JS_BR_CMP_MAX) * 3 + ordering) & 1 != 0 {
             branch!(st, o, jump);
@@ -976,6 +996,242 @@ pub unsafe fn JS_BR_CMP(st: &mut St, o: impl Operands) -> Ctl {
         branch!(st, o, jump);
     }
     Ctl::Next
+}
+
+// ── hot bodies ──────────────────────────────────────────────────────────────────────
+
+/// The threaded driver's fast handlers of `JS_UNARY`, `JS_BINOP_K`, `JS_BR_CMP` and
+/// `JS_BINOP_NUMERIC` run these bodies: numbers only, no call and no other path, so the
+/// handler keeps no stack frame and no spill. Every other operand returns `BAIL` before any
+/// effect, and the handler passes the instruction to its warm handler, the full fast body
+/// (`crate::dispatch`).
+#[cfg(not(target_family = "wasm"))]
+#[expect(non_snake_case, reason = "hot bodies are named after their opcodes")]
+#[expect(
+    clippy::comparison_chain,
+    reason = "a `match` on `Ordering` compiles to more instructions on these hit paths"
+)]
+pub mod hot {
+    use super::*;
+
+
+    /// The bits of `JS_BR_CMP`'s C that select the outcome for a known relation of its two
+    /// operands: the comparison id, the sense and `JS_BR_CMP_CONST_LEFT`.
+    const HOT_SELECTOR: u32 = JS_BR_CMP_MAX | JS_BR_CMP_CONST_LEFT;
+
+    /// Bit `C & HOT_SELECTOR` of `relation_mask(r)` is set when `JS_BR_CMP` jumps with `R[A]`
+    /// and its other operand in relation `r` (0 less, 1 equal, 2 greater, 3 unordered).
+    /// `JS_BR_CMP_CONST_LEFT` compares the constant first, so its bits use the mirrored relation.
+    const fn relation_mask(relation: u32) -> u64 {
+        let mut mask = 0;
+        let mut selector = 0;
+        while selector <= HOT_SELECTOR {
+            if selector & !HOT_SELECTOR == 0 {
+                let relation = if selector & JS_BR_CMP_CONST_LEFT != 0 && relation != 1 && relation != 3 {
+                    2 - relation
+                } else {
+                    relation
+                };
+                let truth = match JS_OP_SEQ + ((selector & JS_BR_CMP_MAX) >> 1) {
+                    JS_OP_SEQ | JS_OP_AEQ => relation == 1,
+                    JS_OP_SNE | JS_OP_ANE => relation != 1,
+                    JS_OP_LT => relation == 0,
+                    JS_OP_LE => relation <= 1,
+                    JS_OP_GT => relation == 2,
+                    _ => relation == 1 || relation == 2,
+                };
+                if truth == (selector & JS_BR_CMP_SENSE_BIT != 0) {
+                    mask |= 1 << selector;
+                }
+            }
+            selector += 1;
+        }
+        mask
+    }
+
+    /// [`relation_mask`] of each relation.
+    const BR_LESS: u64 = relation_mask(0);
+    /// See [`BR_LESS`].
+    const BR_EQUAL: u64 = relation_mask(1);
+    /// See [`BR_LESS`].
+    const BR_GREATER: u64 = relation_mask(2);
+    /// See [`BR_LESS`].
+    const BR_UNORDERED: u64 = relation_mask(3);
+
+    /// `JS_UNARY`'s hot body: `++`/`--` on an immediate int that stays in range, or on a float.
+    ///
+    /// # Safety
+    /// Handler-body contract, fast variant only.
+    #[inline(always)]
+    pub unsafe fn JS_UNARY(st: &mut St, o: impl Operands) -> Ctl {
+        // SAFETY: verified input register.
+        let value = unsafe { st.r(o.b()) };
+        let op = o.c() as u32;
+        // A copy per direction, each adding a constant.
+        let result = if op == JS_UNARY_INC {
+            step(value, Value::int(1).unwrap(), 1.0)
+        } else if op == JS_UNARY_DEC {
+            step(value, Value::int(-1).unwrap(), -1.0)
+        } else {
+            None
+        };
+        if let Some(result) = result {
+            // SAFETY: verified destination register.
+            unsafe { st.w(o.a(), result) };
+            return Ctl::Next;
+        }
+        Ctl::Exit(crate::slow::BAIL)
+    }
+
+    /// `value + delta` for `++`/`--` on an int staying in the immediate range or on a float.
+    #[inline(always)]
+    fn step(value: Value, delta: Value, float_delta: f64) -> Option<Value> {
+        if value.is_int() {
+            value.int_add(delta)
+        } else if value.is_float() {
+            Some(Value::from_f64(value.as_f64() + float_delta))
+        } else {
+            None
+        }
+    }
+
+    /// `JS_BINOP_K`'s hot body: an operator on two numbers decided without a call (not a float
+    /// remainder, not an int sum leaving the immediate range).
+    ///
+    /// # Safety
+    /// Handler-body contract, fast variant only.
+    #[inline(always)]
+    pub unsafe fn JS_BINOP_K(st: &mut St, o: impl Operands) -> Ctl {
+        // SAFETY: verified operands; the X word exists. It is read, not consumed, so a miss
+        // leaves `st` as the handler received it.
+        let (value, constant, flags) = unsafe { (st.r(o.b()), st.k(o.c()), (*st.pc).bits()) };
+        let op = flags & !JS_BINOP_K_LEFT;
+        // A copy per operand order, so neither selects its operands at run time.
+        let result = if flags & JS_BINOP_K_LEFT == 0 {
+            hot_numbers(op, value, constant)
+        } else {
+            hot_numbers(op, constant, value)
+        };
+        if let Some(result) = result {
+            // SAFETY: consume the X word; A is a verified register.
+            unsafe {
+                st.pc = st.pc.add(1);
+                st.w(o.a(), result);
+            }
+            return Ctl::Next;
+        }
+        Ctl::Exit(crate::slow::BAIL)
+    }
+
+    /// `op` on two numbers without a call: [`int_binop`] on two ints (an int sum checked first),
+    /// else [`float_binop_no_rem`]; `None` for anything else and for an int sum leaving the
+    /// immediate range.
+    #[inline(always)]
+    fn hot_numbers(op: u32, x: Value, y: Value) -> Option<Value> {
+        // One shift per operand gives both tests: ints carry exactly `INT_TAG` above the 47
+        // payload bits, and every float's top 17 bits are below it.
+        const INT_TAG: u64 = Value::TAGGED_MIN >> 47;
+        let (x_tag, y_tag) = (x.to_bits() >> 47, y.to_bits() >> 47);
+        if x_tag == INT_TAG && y_tag == INT_TAG {
+            return if op == JS_OP_ADD { x.int_add(y) } else { int_binop(op, x, y) };
+        }
+        let a = if x_tag < INT_TAG {
+            x.as_f64()
+        } else if x_tag == INT_TAG {
+            x.as_int() as f64
+        } else {
+            return None;
+        };
+        let b = if y_tag < INT_TAG {
+            y.as_f64()
+        } else if y_tag == INT_TAG {
+            y.as_int() as f64
+        } else {
+            return None;
+        };
+        float_binop_no_rem(op, a, b)
+    }
+
+    /// `JS_BINOP_NUMERIC`'s hot body: the site's action on operands that match it, without a
+    /// call (no float remainder) and without leaving the immediate range on an int sum.
+    ///
+    /// # Safety
+    /// Handler-body contract, fast variant only.
+    #[inline(always)]
+    pub unsafe fn JS_BINOP_NUMERIC(st: &mut St, o: impl Operands) -> Ctl {
+        // SAFETY: verified inputs, binary record and X word, which is read, not consumed.
+        let (x, y, site, op) =
+            unsafe { (st.r(o.b()), st.r(o.c()), js_bin_site(st.kbase, o.start()), (*st.pc).bits()) };
+        // The operands' types pick the operation and the action only admits it: a bit test
+        // instead of a switch. An `IntMul` site's operator is `*`.
+        const INTS: u32 = 1 << BinaryAction::IntMul as u32
+            | 1 << BinaryAction::Int as u32
+            | 1 << BinaryAction::Number as u32;
+        const FLOATS: u32 = 1 << BinaryAction::Float as u32 | 1 << BinaryAction::Number as u32;
+        // SAFETY: site was allocated for this instruction.
+        let action = unsafe { (*site).action };
+        let admits = |actions: u32| actions >> action as u32 & 1 != 0;
+        let result = if x.is_int() && y.is_int() {
+            if admits(INTS) { int_binop(op, x, y) } else { None }
+        } else if x.is_float() && y.is_float() {
+            if admits(FLOATS) { float_binop_no_rem(op, x.as_f64(), y.as_f64()) } else { None }
+        } else if action == BinaryAction::Number {
+            hot_numbers(op, x, y)
+        } else {
+            None
+        };
+        if let Some(result) = result {
+            // SAFETY: consume the X word; A is a verified register.
+            unsafe {
+                st.pc = st.pc.add(1);
+                st.w(o.a(), result);
+            }
+            return Ctl::Next;
+        }
+        Ctl::Exit(crate::slow::BAIL)
+    }
+
+    /// `JS_BR_CMP`'s hot body: two numbers, the outcome read from the relation masks.
+    ///
+    /// # Safety
+    /// Handler-body contract, fast variant only.
+    #[inline(always)]
+    pub unsafe fn JS_BR_CMP(st: &mut St, o: impl Operands) -> Ctl {
+        let flags = o.c() as u32;
+        // SAFETY: verified inputs; verification checked B according to the constant flag.
+        let (x, y) = unsafe {
+            (st.r(o.a()), if flags & JS_BR_CMP_CONST != 0 { st.k(o.b()) } else { st.r(o.b()) })
+        };
+        let outcomes = if x.is_int() && y.is_int() {
+            // The payloads moved to the top of the word order as the ints do.
+            let (a, b) = ((x.to_bits() << 17) as i64, (y.to_bits() << 17) as i64);
+            if a < b {
+                BR_LESS
+            } else if a > b {
+                BR_GREATER
+            } else {
+                BR_EQUAL
+            }
+        } else if let (Some(a), Some(b)) = (number(x), number(y)) {
+            if a < b {
+                BR_LESS
+            } else if a > b {
+                BR_GREATER
+            } else if a == b {
+                BR_EQUAL
+            } else {
+                BR_UNORDERED
+            }
+        } else {
+            return Ctl::Exit(crate::slow::BAIL);
+        };
+        // SAFETY: the X word exists.
+        let jump = unsafe { st.fetch().x_displacement() };
+        if outcomes >> (flags & HOT_SELECTOR) & 1 != 0 {
+            branch!(st, o, jump);
+        }
+        Ctl::Next
+    }
 }
 
 /// `JS_GET_PROP A, B, C`: `R[A] = R[B].name` with `name = attr[C]`.
