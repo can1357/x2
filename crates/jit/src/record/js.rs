@@ -255,6 +255,12 @@ fn flags(field: usize) -> u32 {
 
 /// Records a `JavaScript` instruction before it runs.
 pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
+    if rec.side && matches!(insn.op, Op::JS_GET_PROP | Op::JS_GET_ELEM | Op::JS_LOAD_METHOD)
+        && rec.start.pc == rec.code.at(rec.pc)
+        && let Some(map) = js_runtime::exact_js_dict(access::runtime(rec), rec.value(insn.b))
+    {
+        return polymorphic_read(rec, insn, map);
+    }
     match insn.op {
         Op::JS_BINOP | Op::JS_BINOP_K => binop(rec, insn),
         Op::JS_UNARY => unary(rec, insn),
@@ -2126,6 +2132,50 @@ fn typed_receiver(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<I
     let receiver = rec.get(slot)?;
     access::guard_type_is(rec, receiver, access::runtime(rec).type_of(object))?;
     Ok(receiver)
+}
+
+/// An exit at a dictionary read already rejected the parent's specialization.
+/// Resolve the live key instead of pinning a second layout, leaving the other
+/// side available for a different outcome (such as a different method callee).
+fn polymorphic_read(rec: &mut Recorder, insn: &Insn, map: Gc<Dict>) -> RecResult<()> {
+    let object = rec.value(insn.b);
+    let key = if insn.op == Op::JS_GET_ELEM {
+        Operand::reg(insn.c)
+    } else if let Some((name, _)) = attr_name(rec, insn) {
+        Operand::name(name)
+    } else {
+        return generic::callg(rec, insn);
+    };
+    let name = key.value(rec);
+    let plain = dict::metadata(map).is_none();
+    if !exact_str(name) || (object.is_obj() && map.ty().version.get() == 0) {
+        return generic::callg(rec, insn);
+    }
+    let rt = access::runtime(rec);
+    let observed = if plain { dict::lookup_fast(rt, map, name).flatten() }
+        else { js_runtime::own_data(rt, object, name) };
+    let Some(observed) = observed else { return generic::callg(rec, insn) };
+    let receiver = access::guard_dict(rec, insn.b, map)?;
+    let key = key.load(rec)?;
+    let lookup = if plain {
+        access::guard_plain_js_dict(rec, receiver)?;
+        helpers::DICT_GET
+    } else {
+        // A descriptor may change from data to accessor without changing the key.
+        members::JS_OWN_DATA
+    };
+    let value = helpers::call(rec, lookup, &[receiver, key])?;
+    let missing = rec.kval(Value::MISSING)?;
+    rec.guard(IrOp::NE, value, missing)?;
+    if insn.op == Op::JS_LOAD_METHOD {
+        let callee = guard_method_callee(rec, value, observed)?;
+        let second = if js_runtime::binds_receiver(observed) { receiver } else { rec.kval(Value::NO_SELF)? };
+        rec.set(insn.a, callee);
+        rec.set(insn.a + 2, second);
+    } else {
+        rec.set(insn.a, value);
+    }
+    Ok(())
 }
 
 /// `JS_GET_PROP`: `R[A] = R[B].name`.

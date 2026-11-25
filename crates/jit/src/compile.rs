@@ -380,9 +380,7 @@ impl Compiler {
                 .map(|root| (root.anchor, AnchorKind::Loop, false));
             engine.install_side_trace(
                 parent,
-                start.code,
-                start.anchor,
-                start.seed_generators,
+                &start,
                 &mut |reservation, trace_id| {
                     let (placed, looped, listed) = assemble(
                         engine,

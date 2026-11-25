@@ -592,7 +592,16 @@ now; a loop that runs past 4056 passes during an import is traced.
   `link_exit`, come back) and that parent exit is given up, unless the root is retired
   instead (below). A root trace stops growing side traces after `MAX_SIDE` installs
   (100, `maxside`) or once the installed side code reaches 128 KiB. The byte budget
-  also limits compilation in trees with a few large side traces. Entry traces: once
+  also limits compilation in trees with a few large side traces. Within one tree at most
+  two sides install at a resume instruction (including starts inside inlined functions,
+  distinguished by code address). Unlinking a side does not refund the budget. A
+  side starting at a JS dictionary's `JS_GET_PROP`, `JS_GET_ELEM`, or `JS_LOAD_METHOD`
+  already took an exit there, so even the first side reads a string-keyed own data
+  property without specializing its layout: a plain-dict probe, or a descriptor-aware
+  probe. A miss exits before the instruction; other lookups use the interpreter step.
+  A method hit still guards the callee and its receiver convention. At a saturated
+  `RETURN`, the interpreter returns normally instead of arming more callers. Exits inside
+  inlined generator bodies keep their separate consumer-start policy above. Entry traces: once
   `SHORT_RUN_MIN_ENTRIES` (64) entries ran, more than half of them leaving through the entry
   guards (snapshot 0, never a fast exit, so the engine counts it) retires the trace and
   blacklists its anchor.

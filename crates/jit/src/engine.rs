@@ -521,7 +521,10 @@ pub const SEED_GENERATORS: bool = true;
 pub const START_CHAIN_MAX: usize = 4;
 
 /// Side traces one root trace's tree may grow (LuaJIT `maxside`).
-pub const MAX_SIDE: u32 = 100;
+pub const MAX_SIDE: usize = 100;
+
+/// Side traces per resume instruction in one tree.
+const MAX_SITE_SIDES: usize = 2;
 
 /// Machine code a root spends on side traces before it stops recording more exits.
 const MAX_SIDE_BYTES: usize = 128 * 1024;
@@ -2703,17 +2706,15 @@ impl Engine {
 
     /// Installs a side trace of exit `parent` whose machine code `assemble` writes (as for
     /// [`Self::install_trace`], with the parent exit's state stored into the frame by the
-    /// trace's head), and patches the parent's exit to jump into it; its id. `code` and
-    /// `start` are the side trace's code object and starting word offset (the exit's resume
-    /// pc); `seeded`: a side trace inside generator bodies that keeps them virtual (§11 step
-    /// C), linked like any other. A full area aborts without flushing (the parent may be on the
+    /// trace's head), and patches the parent's exit to jump into it; its id. `start` identifies
+    /// the recording and its resume instruction, which can belong to an inlined callee.
+    /// A seeded side inside generator bodies keeps them virtual (§11 step C) and links like
+    /// any other. A full area aborts without flushing (the parent may be on the
     /// native stack) and leaves the flush to the next trip ([`Self::area_full`]).
     pub fn install_side_trace(
         &self,
         parent: ParentExit,
-        code: Gc<Code>,
-        start_pc: u32,
-        seeded: bool,
+        start: &TraceStart,
         assemble: &mut dyn FnMut(&mut Reservation<'_>, u32) -> Result<Placed, Abort>,
     ) -> Result<u32, Abort> {
         if self.flush_pending.get() {
@@ -2739,8 +2740,9 @@ impl Engine {
                     self.area_full.set(true);
                 }
             })?;
+        let start_pc = start.anchor;
         let spec = TraceSpec {
-            code,
+            code: start.code,
             anchor: start_pc,
             kind: AnchorKind::Loop,
         };
@@ -2760,7 +2762,7 @@ impl Engine {
         // the full restore, at the consumer's `ITER_NEXT`. The exit's fast block, which does
         // that restore, jumps into it instead of returning (and never takes the slow path
         // again); without a block, the engine enters it at the root's anchor (`redirect`).
-        let restore_link = !seeded
+        let restore_link = !start.seed_generators
             && parent_trace
                 .snapshots
                 .get(parent.exit as usize)
@@ -2773,7 +2775,7 @@ impl Engine {
         linked.set(id);
         // The tree grew: its root's short-run account starts over.
         let root = self.root_of(&parent_trace);
-        root.sides.update(|sides| sides + 1);
+        root.side_sites.borrow_mut().push(start.pc.addr());
         root.side_bytes.update(|bytes| bytes + len);
         root.runs.set(0);
         root.window.set((0, 0));
@@ -3388,6 +3390,7 @@ impl Engine {
         counter.set(counter.get().saturating_add(1));
         // The tail of a trace without `LOOP` is its normal way out, never a side exit.
         let tail = trace.tail.get() == Some(exitno);
+        let root = self.root_of(&trace);
         let mut tail_side = false;
         if tail {
             // The interpreter makes the call the trace stopped at: the word after it is a
@@ -3431,7 +3434,9 @@ impl Engine {
             // A `Return` tail comes back now and then: each time it arms the continuation of
             // the caller it returns to, and different calls return to different callers. A
             // loop tail too, until its loop has a trace to link to.
-            let rearm = if (trace.returns.get() && !self.options.knobs.noreclink)
+            let grow_return = trace.returns.get() && !self.options.knobs.noreclink
+                && Self::site_sides(&root, trace.code.at(snapshot.pc)) < MAX_SITE_SIDES;
+            let rearm = if grow_return
                 || trace.stitch.get().is_some()
                 || (loop_tail && !linked)
             {
@@ -3445,7 +3450,7 @@ impl Engine {
             {
                 self.arm_stitch(trace.code, cont);
             }
-            if trace.returns.get() && !self.options.knobs.noreclink {
+            if grow_return {
                 // Once the continuation it returns to has a trace, the hot tail grows a side
                 // trace at the `RETURN`: a bare return link into that trace (and, through its
                 // caller guard's exit, into the other callers' continuations), so recursion
@@ -3592,7 +3597,6 @@ impl Engine {
         // exit block (`compile.rs`), so they all come here. A tail exit too: a stitch trace
         // whose path ends where it started (x86-64 `jit_pipeline_throw`: an empty stitch trace
         // at a `YIELD` re-entered itself for good).
-        let root = self.root_of(&trace);
         if snapshot.frames.is_empty() && resume == root.code.at(root.anchor) {
             vm.jit_local.decline_once.set(resume.addr());
         }
@@ -3741,7 +3745,8 @@ impl Engine {
                     .code
                     .canon()
                     .get(snapshot.pc as usize)
-                    .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)));
+                    .is_some_and(|ins| matches!(ins.op(), Some(Op::RETURN | Op::RETURN_NONE)))
+                && Self::site_sides(&root, resume) < MAX_SITE_SIDES;
             // A trace that is a bare return link (it starts at the `RETURN`: a side trace, or a
             // root stitch after a call, which a callee's return link enters) whose caller guard
             // fails returns into another caller: its side trace would be a return link too, into
@@ -4385,6 +4390,12 @@ impl Engine {
         true
     }
 
+    /// Count installs, not attempts or live links. The list is bounded by MAX_SIDE,
+    /// allocated only on roots that actually grow, and discarded with the root.
+    fn site_sides(root: &Trace, pc: *const Ins) -> usize {
+        root.side_sites.borrow().iter().filter(|&&site| site == pc.addr()).count()
+    }
+
     /// Starts recording a side trace of the hot exit `exitno` of `trace`, which resumed the
     /// interpreter at `resume` in the loop frame (LuaJIT `trace_hotside`): unless the exit is
     /// linked or blacklisted already, resumes at another trace's anchor (the interpreter enters
@@ -4423,11 +4434,13 @@ impl Engine {
         {
             return;
         }
-        if let Some(this) = self.trace(trace.id)
-            && {
-                let root = self.root_of(&this);
-                root.sides.get() >= MAX_SIDE || root.side_bytes.get() >= MAX_SIDE_BYTES
-            }
+        let Some(this) = self.trace(trace.id) else { return };
+        let root = self.root_of(&this);
+        // Restored generator exits start at the consumer, not the inner guard. They
+        // have their own chain accounting and retirement below.
+        let siblings = if snapshot.generators.is_empty() { Self::site_sides(&root, resume) } else { 0 };
+        if siblings >= MAX_SITE_SIDES
+            || root.side_sites.borrow().len() >= MAX_SIDE || root.side_bytes.get() >= MAX_SIDE_BYTES
         {
             // A few large branches can use the budget before the trace count does.
             if let Some(aborts) = trace.side_aborts.get(exit) {

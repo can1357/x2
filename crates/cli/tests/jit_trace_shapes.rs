@@ -92,6 +92,24 @@ fn a_retrained_loop_is_recorded_before_its_callees_entries() {
     );
 }
 
+/// Polymorphic own-property reads stop growing layout variants. After an own hit
+/// becomes inherited or an accessor, the same sites still use JS lookup and `this`.
+#[test]
+fn polymorphic_reads_bound_side_traces() {
+    let (stdout, log) = run(
+        &["--jit=on", "--hot-func=3", "--jit-hotloop=60000", "--jit-dump=trace"],
+        data!("jit_shape_js_polymorphic_reads.js"),
+    );
+    assert_eq!(stdout, "110592\n248832 3072\n");
+    for function in ["read", "get", "method"] {
+        let site = format!(" at {function} pc 1:");
+        let count = log.lines().filter(|line| {
+            line.starts_with("[jit] summary trace ") && line.contains(" side of ") && line.contains(&site)
+        }).count();
+        assert!((1..=2).contains(&count), "expected bounded sides for {function}, got {count}:\n{log}");
+    }
+}
+
 /// The lines retiring a trace because a loop-carried slot changed type.
 fn retyped(log: &str) -> Vec<&str> {
     log.lines()

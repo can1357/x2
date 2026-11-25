@@ -19,7 +19,7 @@
 //!
 //! [`ExitState`]: crate::exit::ExitState
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use abi::{FRAME_HEADER_SLOTS, Kind, Value};
@@ -578,8 +578,9 @@ pub struct Trace {
     pub tail: Cell<Option<u32>>,
     /// The guarded destination of a tail link that polls, set once after installation.
     pub link_poll_target: Cell<Option<u32>>,
-    /// Side traces installed in the tree of this root trace.
-    pub sides: Cell<u32>,
+    /// Resume instruction addresses of installed sides in this root's tree (including
+    /// unlinked sides). The address distinguishes equal offsets in different inlinees.
+    pub side_sites: RefCell<Vec<usize>>,
     /// Machine-code bytes installed by those side traces, including exit stubs.
     pub side_bytes: Cell<usize>,
     /// The stitch point a stitch-ended trace's tail leads to: the word after the call the
@@ -703,7 +704,7 @@ impl Trace {
             slot: None,
             tail: Cell::new(None),
             link_poll_target: Cell::new(None),
-            sides: Cell::new(0),
+            side_sites: RefCell::default(),
             side_bytes: Cell::new(0),
             stitch: Cell::new(None),
             returns: Cell::new(false),
