@@ -45,7 +45,9 @@ impl Binop {
             | F::JS_FUNCTION_METADATA
             | F::JS_THIS
             | F::METHOD
-            | F::JS_CONSTRUCTABLE;
+            | F::JS_CONSTRUCTABLE
+            // A GC-root claim about the frame, not about what the body computes.
+            | F::JS_LIVE_LOCALS;
         let first = usize::from(code.has_flags(F::JS_THIS) || code.has_flags(F::METHOD));
         if !code.has_flags(F::JS | F::OPTIMIZED)
             || code.flags() & !allowed.bits() != 0

@@ -818,9 +818,14 @@ fn javascript_template_parts_convert_and_pad_as_node_does() {
     let (stdout, _) = run(&["--jit=off", "--baseline=always"], program);
     assert_eq!(stdout, expected, "under the baseline tier alone");
     let listing = ir_listing(program);
-    for helper in ["call:js_plan_length", "call:str_plan", "call:str_build"] {
+    for helper in ["call:js_plan_length", "call:str_plan"] {
         assert!(listing.contains(helper), "no {helper} in the traces");
     }
+    // Two to four typed parts join through `js_concatN`; other builds through `str_build`.
+    assert!(
+        listing.contains("call:str_build") || listing.contains("call:js_concat"),
+        "no string build in the traces"
+    );
 }
 /// Named loads, stores and method calls whose site is warm on one receiver and then meets
 /// what its cached way must not serve: an accessor or a read-only descriptor put on the
