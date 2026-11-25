@@ -2,7 +2,7 @@
 // Do not edit. Form IDs are one-based; negative IDs refer to decision nodes.
 
 #[derive(Copy, Clone)]
-#[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+#[allow(non_camel_case_types, clippy::upper_case_acronyms, reason = "the operand kinds keep iced-x86's names")]
 pub(super) enum Kind {
     AL, AX, BR64_1, BR64_4, CL, CR_REG,
     DR_REG, DX, EAX, FS, GS, IMM16,

@@ -85,7 +85,7 @@ impl DecodedMemory {
         matches!(self.base, Base::Rip)
     }
 
-    fn new(p: &Prefixes, form: &Form) -> Self {
+    const fn new(p: &Prefixes, form: &Form) -> Self {
         let segment = match p.segment {
             0x26 => Some(Sreg::ES),
             0x2e => Some(Sreg::CS),
@@ -203,7 +203,7 @@ impl Operand {
         matches!(self, Self::Register(_))
     }
 
-    pub(super) fn target(&self, next: u64) -> Option<u64> {
+    pub(super) const fn target(&self, next: u64) -> Option<u64> {
         match self {
             Self::Relative(disp) => Some(next.wrapping_add_signed(*disp)),
             Self::Memory(mem) if mem.is_ip_relative() => {

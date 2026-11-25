@@ -14,7 +14,7 @@ use table::Form;
 struct Cursor<'a>(&'a [u8]);
 
 impl Cursor<'_> {
-    fn peek(&self) -> Option<u8> {
+    const fn peek(&self) -> Option<u8> {
         self.0.first().copied()
     }
 
