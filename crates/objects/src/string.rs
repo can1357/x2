@@ -411,6 +411,23 @@ pub fn len(text: Gc<Str>) -> usize {
     text.length.get()
 }
 
+/// A canonical decimal array index string (`"0"`, `"12"`, not `"01"`).
+pub fn js_array_index(text: Gc<Str>) -> Option<usize> {
+    let length = len(text);
+    if length == 0 || length > 10 {
+        return None;
+    }
+    let mut value = 0_u64;
+    for (position, cp) in code_points(text).enumerate() {
+        let digit = cp.checked_sub(u32::from(b'0')).filter(|d| *d < 10)?;
+        if position == 0 && digit == 0 && length > 1 {
+            return None;
+        }
+        value = value * 10 + u64::from(digit);
+    }
+    (value < u64::from(u32::MAX)).then_some(value as usize)
+}
+
 /// Return whether every code point is ASCII.
 pub fn is_ascii(text: Gc<Str>) -> bool {
     text.state.get() & ASCII != 0

@@ -3773,7 +3773,7 @@ fn guard_plain_proto(rec: &mut Recorder, proto: Value, key: Value, key_slot: Opt
 /// `slot` (`dict`) at the key `key` (an exact `str`): the constant `key`, or slot `key_slot`
 /// guarded `str`. An existing entry is overwritten inline (via shape or keys version for
 /// constant keys, or `DPROBE` for dynamic keys, plus `ASTORE` and the barrier); otherwise
-/// the `dict_set` helper, guarded not `MISSING`. Paths that may add a key first pin
+/// the `js_dict_set` helper, guarded not `MISSING`. Paths that may add a key first pin
 /// `inherited` (the receiver's default prototype, if not already walked) descriptor-free.
 pub(super) fn dict_own_set(
     rec: &mut Recorder,
@@ -3818,7 +3818,7 @@ pub(super) fn dict_own_set(
         Some(key_slot) => value_ref(rec, key_slot)?,
         None => rec.constant(key)?,
     };
-    let result = helpers::call(rec, helpers::DICT_SET, &[receiver, key, value])?;
+    let result = helpers::call(rec, helpers::shapes::JS_DICT_SET, &[receiver, key, value])?;
     let missing = kval(rec, Value::MISSING)?;
     rec.guard(IrOp::NE, result, missing)
 }

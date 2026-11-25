@@ -11,6 +11,10 @@ super::js_helpers!(shapes;
     /// when the receiver's shape, spare capacity or cacheability no longer matches.
     DICT_SHAPE_ADD => ("dict_shape_add", shape_add, &[TH, VL, VL, VL], IrType::I64,
         Effects::STORE.with(Effects::STORE_DICT)),
+    /// The guarded JS own store may canonicalize a new computed string by spelling;
+    /// unlike a Python subscription it need not preserve the supplied key's identity.
+    JS_DICT_SET => ("js_dict_set", super::dict_set::<true>, &[TH, VL, VL, VL], IrType::VAL,
+        super::ALLOC_RAISE_STORE.with(Effects::STORE_DICT)),
     /// Length without exposing a detached dict's metadata as fields on the receiver.
     DICT_LEN => ("dict_len", dict_len, &[VL], IrType::I64, Effects::LOAD),
     /// Read a live entry of a version-guarded dict of any physical representation.

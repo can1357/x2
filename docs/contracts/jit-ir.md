@@ -1487,6 +1487,7 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 4 `FLT_POW` | `flt_pow` | `(th, a: f64, b: f64)` | val | ALLOC RAISE | result `UNBOX`ed to flt with a guard (complex exits) |
 | 5 `SIN`, 6 `COS` | `sin`, `cos` | the C library's `(x: f64)` | flt | pure | `abs(x) < inf` guarded first |
 | 7 `DICT_GET` | `dict_get` | `(th, dict, key)` | val | LOAD | value or `MISSING` (absent, or the key needs Python); a subclass must retain the dict slot behind a type-version guard |
+| JS shapes `JS_DICT_SET` | `js_dict_set` | `(th, dict, key, value)` | val | ALLOC RAISE STORE STORE_DICT | guarded JS own assignment; may take a compact transition by string spelling. `MISSING` before a watcher, lazy value or guest comparison |
 | 8 `DICT_SET` | `dict_set` | `(th, dict, key, value)` | val | ALLOC RAISE STORE STORE_DICT | `None`, `MISSING` (needs Python, a watched dict; nothing stored) or `ERR` |
 | 9 `RANGE_NEW` | `range_new` | `(th, start, stop, step)` | val | ALLOC | three ints (guarded); `MISSING` with nothing pending on failure, guarded `NE MISSING` on the snapshot before the instruction (its exit re-executes it and the interpreter raises), so it is allowed in generator bodies |
 | 10 `NUM_BINARY` | `num_binary` | `(th, a, b, op: u32 = BinOp as u8)` | val | ALLOC RAISE | exact numbers (guarded): never Python |

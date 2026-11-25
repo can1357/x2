@@ -522,6 +522,12 @@ fn incremental_js_shapes_reuse_transitions_and_literal_offsets() {
     assert!(!dynamic.inline());
     assert_eq!(super::next_item(dynamic, &mut 0), Some((equal_x, i(8))));
     assert!(!string::is_interned(Gc::exact(equal_x).unwrap()));
+    // The equivalent traced JS assignment may substitute the canonical property
+    // name and keep precisely the same compact layout as the interpreter.
+    let js = literal(rt, empty, &[]);
+    super::set_js_fast(rt, js, equal_x, i(9)).unwrap().unwrap();
+    assert_eq!(js.shape.get(), x_shape);
+    assert_eq!(super::next_item(js, &mut 0), Some((x, i(9))));
     let watched = literal(rt, empty, &[]);
     super::set_watchers(rt, watched, 1);
     assert!(!super::apply_transition(rt, watched, first, Value::TRUE));

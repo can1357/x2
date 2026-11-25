@@ -523,6 +523,9 @@ pub struct Interpreter {
     /// version of the value's type, answer). An entry is read only under the class's
     /// [`Self::js_instance_targets`] proof.
     pub(crate) js_instance_answers: [Cell<(u32, u32, bool)>; 4],
+    /// Last compact source layout whose keys the given Object.prototype version
+    /// permits assigning as ordinary own properties.
+    pub(crate) js_assign_layout: Cell<(u16, u32)>,
     /// Versions of the exception types a JS `catch` clause receives as they are: neither a
     /// wrapped thrown value nor an exception JS code must let through.
     pub(crate) js_caught_types: [Cell<u32>; 4],
@@ -660,6 +663,7 @@ impl Interpreter {
             js_array_binding: Cell::default(),
             js_array_species: Cell::default(),
             js_front_chain: Cell::default(),
+            js_assign_layout: Cell::default(),
             js_instance_targets: [const { Cell::new(None) }; 4],
             js_instance_answers: [const { Cell::new((0, 0, false)) }; 4],
             js_caught_types: [const { Cell::new(0) }; 4],

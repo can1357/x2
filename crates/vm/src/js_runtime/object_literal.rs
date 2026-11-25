@@ -63,6 +63,17 @@ fn visit_keys<const COERCE: bool>(
     rt: &mut Rt, storage: Gc<Dict>, include_symbol: bool,
     mut visit: impl FnMut(&mut Rt, Value, Value) -> PyResult<()>,
 ) -> PyResult<()> {
+    if let Some(keys) = dict::ordered_literal_keys(storage) {
+        return rooted(rt, 1, |rt, roots| {
+            // The first visit may run a getter that replaces the original template.
+            roots.set(0, keys.value(rt));
+            let mut cursor = 0;
+            while let Some((key, _)) = dict::next_item(keys, &mut cursor) {
+                visit(rt, key, key)?;
+            }
+            Ok(())
+        });
+    }
     let count = dict::len(storage);
     try_rooted(rt, 2 * count, |rt, roots| {
         let mut cursor = 0;
@@ -141,17 +152,15 @@ pub(super) fn spread_dict(rt: &mut Rt, target: Gc<Dict>, source: Value, storage:
         && dict::has_only_exact_str_keys(&target) && dict::watchers(target) == 0
         && !rt.heap().alloc_observed() && storage != target
     {
-        let mut cursor = 0;
-        let mut next = dict::next_item(storage, &mut cursor);
-        while let Some((key, value)) = next {
-            if !key.is_str() || array_index(key).is_some() || is_lazy_import(value) {
-                break;
-            }
-            next = dict::next_item(storage, &mut cursor);
-        }
-        if next.is_none() {
+        let ordered = dict::ordered_literal_keys(storage).is_some() || {
+            let mut cursor = 0;
+            core::iter::from_fn(|| dict::next_item(storage, &mut cursor)).all(|(key, value)| {
+                key.is_str() && array_index(key).is_none() && !is_lazy_import(value)
+            })
+        };
+        if ordered {
             if dict::seed_literal_spread(rt, target, storage)? { return Ok(()); }
-            cursor = 0;
+            let mut cursor = 0;
             while let Some((key, value)) = dict::next_item(storage, &mut cursor) {
                 create_data(rt, target, key, value)?;
             }
@@ -170,6 +179,33 @@ pub(super) fn spread_dict(rt: &mut Rt, target: Gc<Dict>, source: Value, storage:
             create_data(rt, target, key, value)
         })
     })
+}
+
+/// The source layout fixes every name; the root prototype's keys version also
+/// changes on descriptor edits. Together these prove that raw copying into an
+/// empty ordinary target agrees with [[Set]], not merely CreateDataProperty.
+pub(super) fn assign_literal(rt: &mut Rt, target: Value, source: Value) -> PyResult<bool> {
+    let (Some(dst), Some(src)) = (Gc::<Dict>::exact(target), Gc::<Dict>::exact(source)) else { return Ok(false) };
+    let shape = src.shape.get();
+    if shape == 0 || dst.shape.get() == 0 || dict::len(dst) != 0 || rt.heap().alloc_observed()
+        || dict::ordered_literal_keys(src).is_none()
+    { return Ok(false); }
+    let Some(proto) = Gc::<Dict>::exact(state_rt(rt, &JS_OBJECT_PROTO_KEY)) else { return Ok(false) };
+    let version = dict::keys_version(rt, proto);
+    if version == 0 { return Ok(false); }
+    let proof = (shape, version);
+    if vm_of(rt).interpreter().js_assign_layout.get() != proof {
+        if !dict::has_only_exact_str_keys(&proto) { return Ok(false); }
+        if dict::metadata(proto).is_some() {
+            let mut cursor = 0;
+            while let Some((key, _)) = dict::next_item(src, &mut cursor) {
+                if properties::descriptor_table(rt, proto, Some(key)).is_none() { return Ok(false); }
+            }
+        }
+        vm_of(rt).interpreter().js_assign_layout.set(proof);
+    }
+    // The only aliased case that reached here is empty assigning to empty.
+    dict::seed_literal_spread(rt, dst, src)
 }
 
 fn spread_string(rt: &mut Rt, target: Gc<Dict>, text: Gc<Str>) -> PyResult<()> {

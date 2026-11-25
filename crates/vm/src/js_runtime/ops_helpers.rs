@@ -1310,29 +1310,12 @@ pub fn canonical_index(key: Value) -> Option<usize> {
         let index = f as u32;
         return (index != u32::MAX && f64::from(index) == f).then_some(index as usize);
     }
-    Gc::<Str>::exact(key).and_then(index_text)
-}
-
-/// A canonical decimal array index string (`"0"`, `"12"`, not `"01"`).
-fn index_text(text: Gc<Str>) -> Option<usize> {
-    let length = string::len(text);
-    if length == 0 || length > 10 {
-        return None;
-    }
-    let mut value = 0_u64;
-    for (position, cp) in string::code_points(text).enumerate() {
-        let digit = cp.checked_sub(u32::from(b'0')).filter(|d| *d < 10)?;
-        if position == 0 && digit == 0 && length > 1 {
-            return None;
-        }
-        value = value * 10 + u64::from(digit);
-    }
-    (value < u64::from(u32::MAX)).then_some(value as usize)
+    Gc::<Str>::exact(key).and_then(string::js_array_index)
 }
 
 /// Canonical array-index property names sort before other string keys.
 pub(super) fn property_index(key: Gc<Str>) -> Option<u32> {
-    index_text(key).map(|index| index as u32)
+    string::js_array_index(key).map(|index| index as u32)
 }
 
 /// Looks `key` up in `start` and its prototype chain; accessor receivers remain `start`.
@@ -1587,7 +1570,7 @@ fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<V
         if text.is_some_and(|t| str_is(t, "length")) {
             return Ok(int_value(i64::try_from(list::len(items)).unwrap_or(i64::MAX)));
         }
-        if let Some(index) = text.and_then(index_text)
+        if let Some(index) = text.and_then(string::js_array_index)
             && list::has_own_index(items, index)
         {
             return Ok(list::item_at(items, index).expect("own array index"));
@@ -1602,7 +1585,7 @@ fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<V
         if text.is_some_and(|t| str_is(t, "length")) {
             return Ok(int_value(i64::try_from(string::utf16_len(string_value)).unwrap_or(i64::MAX)));
         }
-        if let Some(index) = text.and_then(index_text) {
+        if let Some(index) = text.and_then(string::js_array_index) {
             return Ok(string::utf16_char_at(rt, string_value, index)?.unwrap_or(Value::UNDEFINED));
         }
         let proto = state_rt(rt, &JS_STRING_PROTO_KEY);
@@ -1623,7 +1606,7 @@ fn get_ordinary_prop_uncached(rt: &mut Rt, obj: Value, key: Value) -> PyResult<V
         if str_is(t, "length") {
             return Ok(int_value(i64::try_from(string::utf16_len(data)).unwrap_or(i64::MAX)));
         }
-        if let Some(index) = index_text(t)
+        if let Some(index) = string::js_array_index(t)
             && let Some(unit) = string::utf16_char_at(rt, data, index)?
         {
             return Ok(unit);
@@ -1839,7 +1822,7 @@ pub(super) fn set_ordinary_prop(rt: &mut Rt, obj: Value, key: Value, val: Value)
     }
     let text = Gc::<Str>::exact(key);
     if let Some(items) = super::js_array(rt, obj) {
-        if let Some(index) = text.and_then(index_text)
+        if let Some(index) = text.and_then(string::js_array_index)
             && !list::is_js_locked(items)
         {
             return set_index(rt, items, index, val);

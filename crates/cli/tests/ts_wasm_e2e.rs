@@ -1902,6 +1902,17 @@ function previous() {
     value = {...input, previous: value.a};
     return value.previous;
 }
+const row = {aa: 1, bb: 2};
+function assignRow() { return Object.assign({}, row); }
+const independent = assignRow(); independent.aa = 7;
+check(row.aa === 1 && independent.bb === 2, "assign does not alias source values");
+let writes = 0;
+Object.defineProperty(Object.prototype, "bb", {configurable: true, set(v) { writes += this.aa + v; }});
+const intercepted = assignRow();
+check(writes === 3 && !Object.hasOwn(intercepted, "bb") && ({...row}).bb === 2, "assign rechecks inherited setter; spread ignores it");
+delete Object.prototype.bb;
+const numeric = {}; numeric.x = 3; numeric["9"] = 4; numeric["1"] = 5;
+check(Object.keys({...numeric}).join() === "1,9,x" && Object.keys(Object.assign({}, numeric)).join() === "1,9,x", "numeric dynamic shape order");
 check(previous() === 42, "literal initialization does not set assignment target early");
 console.log("object literals ok");
 "#),
@@ -4117,7 +4128,7 @@ console.log("stores ok");
         if !name.contains(" at stores pc ") { return None; }
         let header = format!("trace {id} start ");
         listing.split("[jit] ir\n").find(|ir| ir.starts_with(&header))
-    }).any(|ir| ir.contains("call:dict_set") && !ir.contains("call:dict_lookup"));
+    }).any(|ir| ir.contains("call:js_dict_set") && !ir.contains("call:dict_lookup"));
     assert!(fast_insert, "no single-probe named insertion loop:\n{events}");
 }
 
@@ -4963,7 +4974,7 @@ console.log("keyed objects ok");
     assert!(ir.lines().any(|line| line == "keyed objects ok"), "{ir}");
     for function in ["update", "present"] {
         let body = assert_member_trace(&ir, &events, function);
-        assert!(body.contains(" DPROBE ") && !["call:dict_get", "call:dict_set", "call:dict_lookup"]
+        assert!(body.contains(" DPROBE ") && !["call:dict_get", "call:js_dict_set", "call:dict_lookup"]
             .iter().any(|helper| body.contains(*helper)), "{body}");
     }
 }

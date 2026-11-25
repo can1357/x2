@@ -6,6 +6,7 @@ use core::ptr;
 use std::collections::HashMap;
 
 use abi::Value;
+use fast_hash::FastMap;
 
 use super::{
     Dict, FrozenDict, KEYS_UNCACHEABLE, MODE_COLLISIONS, MODE_INLINE, MODE_TEMPLATE, allocate_table,
@@ -29,6 +30,8 @@ const _: () = assert!(Dict::INLINE_VALUES_OFFSET + DYNAMIC_CAPACITY * size_of::<
 const MAX_TRANSITIONS: usize = 512;
 const GROWABLE: u8 = 1;
 const INTERNED_KEYS: u8 = 2;
+const JS_ORDER_CHECKED: u8 = 4;
+const JS_ORDERED: u8 = 8;
 
 /// Per-interpreter hints for computed property names across compact objects with the
 /// same ordered keys. `index == u16::MAX` is a proven miss on that shape.
@@ -49,7 +52,11 @@ pub(crate) struct ShapeIds {
     pub(super) plain: core::cell::RefCell<super::plain::Layouts>,
     /// Each destination template roots its exact interned add-key, so the address in the
     /// map key cannot be recycled. Unlike spelling IDs, these GC roots are bounded tightly.
-    transitions: HashMap<(u16, usize), Gc<FrozenDict>>,
+    transitions: FastMap<(u16, usize), Gc<FrozenDict>>,
+    // Per-store-site shortcut for a repeated literal suffix. Both the added name
+    // and the template are permanently rooted by `transitions`; PC aliasing is
+    // harmless because key identity and the full source shape are guarded.
+    additions: [Cell<Option<(Value, Gc<FrozenDict>)>>; 32],
     empty: Option<Gc<FrozenDict>>,
     /// Exact, immutable VM symbol type. Its keys compare by identity, never to a
     /// string. Keeping this here lets Python and foreign raw dict stores share the
@@ -420,6 +427,35 @@ fn cached_edge(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Gc<FrozenDict>> {
     rt.shared.get().literal_shapes.transitions.get(&(dict.shape.get(), key.addr())).copied()
 }
 
+#[inline]
+fn add_site(rt: &Rt) -> &Cell<Option<(Value, Gc<FrozenDict>)>> {
+    let sites = &rt.shared.get().literal_shapes.additions;
+    &sites[(rt.th.pc.addr() >> 2) & (sites.len() - 1)]
+}
+
+/// An immutable snapshot of the complete compact layout's keys in JS enumeration
+/// order, if insertion order is already that order. Only the first visit to a
+/// template classifies index spellings. The snapshot outlives receiver mutations
+/// when rooted by a callback-capable enumerator.
+pub fn ordered_literal_keys(dict: Gc<Dict>) -> Option<Gc<Dict>> {
+    if dict.shape.get() == 0 || !dict.inline() { return None; }
+    let owner = Gc::<FrozenDict>::downcast(dict.literal_owner()).expect("inline literal owner");
+    let table = FrozenDict::table(owner);
+    let mut flags = owner.literal_flags.get();
+    if flags & JS_ORDER_CHECKED == 0 {
+        let mut previous = None;
+        let mut named = false;
+        let ordered = (0..table.used()).all(|i| match string::js_array_index(Gc::<Str>::exact(table.entry_unhashed(i).key).expect("sealed key")) {
+            Some(n) if !named && previous.is_none_or(|p| p < n) => { previous = Some(n); true }
+            Some(_) => false,
+            None => { named = true; true }
+        });
+        flags |= JS_ORDER_CHECKED | if ordered { JS_ORDERED } else { 0 };
+        owner.literal_flags.set(flags);
+    }
+    (flags & JS_ORDERED != 0).then_some(table)
+}
+
 /// Installs a cached target shape and appends a value without a probe, allocation or
 /// callback. On a mismatch (including a full, watched, lazy or materialized receiver)
 /// nothing is written. Compiled stores use exactly the same structural guards.
@@ -491,6 +527,11 @@ pub fn seed_literal_spread(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> P
 /// JS own-property assignment after resolving prototypes/accessors. JS may canonicalize
 /// a newly added property name; Python never interns or substitutes a key.
 pub fn set_js_property(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> PyResult<()> {
+    if let Some((name, template)) = add_site(rt).get()
+        && name == key && apply_transition(rt, dict, template, value)
+    {
+        return Ok(());
+    }
     let result = super::setitem_mode::<true>(rt, dict, key, value);
     if result.is_ok() && rt.is_lazy_import(value) {
         dict.set_keys_version(rt, KEYS_UNCACHEABLE);
@@ -521,7 +562,9 @@ pub(super) fn try_growable_insert<const JS: bool>(
     let key = text.value(rt);
     let cached = if JS { lookup_js_transition(rt, dict, key) } else { lookup_transition(rt, dict, key) };
     if let Some(next) = cached {
-        return Ok(apply_transition(rt, dict, next, value));
+        let added = apply_transition(rt, dict, next, value);
+        if JS && added && string::is_interned(text) { add_site(rt).set(Some((key, next))); }
+        return Ok(added);
     }
     let count = dict.used();
     if rt.heap().alloc_observed() || count >= DYNAMIC_CAPACITY
@@ -561,6 +604,7 @@ pub(super) fn try_growable_insert<const JS: bool>(
         if let Some(next) = next
             && apply_transition(rt, dict, next, value)
         {
+            if JS { add_site(rt).set(Some((canonical, next))); }
             return Ok(true);
         }
     }

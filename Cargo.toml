@@ -2,7 +2,7 @@
 resolver = "3"
 # Crates join the workspace when they are first integrated; directories under `crates/`
 # that are still being written are left out so the rest keeps building.
-members = ["crates/abi", "crates/browser", "crates/builtins", "crates/capi", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/icu", "crates/isa", "crates/jit", "crates/napi", "crates/pybi", "crates/objects", "crates/pal", "crates/regex", "crates/ts", "crates/unicode", "crates/vm", "crates/wasm", "xtask"]
+members = ["crates/fast-hash", "crates/abi", "crates/browser", "crates/builtins", "crates/capi", "crates/cli", "crates/compiler", "crates/frontend", "crates/gc", "crates/icu", "crates/isa", "crates/jit", "crates/napi", "crates/pybi", "crates/objects", "crates/pal", "crates/regex", "crates/ts", "crates/unicode", "crates/vm", "crates/wasm", "xtask"]
 
 # Members inherit every key here (`version.workspace = true`, …) and opt into
 # the lint policy below with `[lints] workspace = true`.
@@ -12,6 +12,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+fast-hash = { path = "crates/fast-hash" }
 abi = { path = "crates/abi" }
 gc = { path = "crates/gc" }
 icu = { path = "crates/icu" }

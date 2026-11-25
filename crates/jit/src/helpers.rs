@@ -1006,7 +1006,7 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
         ),
         entry(
             "dict_set",
-            dict_set as *const () as usize,
+            dict_set::<false> as *const () as usize,
             &[TH, VL, VL, VL],
             IrType::VAL,
             ALLOC_RAISE_STORE.with(Effects::STORE_DICT),
@@ -3815,13 +3815,14 @@ unsafe extern "C" fn new_builtin(
 ///
 /// # Safety
 /// `th` is the running thread with the trace's state published; the values are live.
-unsafe extern "C" fn dict_set(th: *mut Thread, dict: Value, key: Value, value: Value) -> u64 {
+unsafe extern "C" fn dict_set<const JS: bool>(th: *mut Thread, dict: Value, key: Value, value: Value) -> u64 {
     // SAFETY: caller contract. The recorder guards the dict implementation of __setitem__.
     let rt = unsafe { runtime(th) };
     let Some(dict) = Gc::<Dict>::downcast(dict).filter(|&dict| dict::watchers(dict) == 0) else {
         return Value::MISSING.to_bits();
     };
-    match dict::set_fast(rt, dict, key, value) {
+    let store = if JS { dict::set_js_fast } else { dict::set_fast };
+    match store(rt, dict, key, value) {
         None => Value::MISSING.to_bits(),
         Some(result) => unit_to_abi(result),
     }

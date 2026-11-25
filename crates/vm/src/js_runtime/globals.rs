@@ -1109,6 +1109,7 @@ fn object_entries(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 fn object_assign(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let target = require_object(rt, arg(args, 0))?;
     for &source in args.iter().skip(1) {
+        if super::object_literal::assign_literal(rt, target, source)? { continue; }
         super::copy_enumerable(rt, source, |rt, key, property| {
             let value = property.read(rt, source)?;
             set_prop(rt, target, key, value)

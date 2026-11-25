@@ -38,7 +38,7 @@ pub use literal::{
     LiteralPlan, MAX_INLINE_VALUES, apply_transition, blank_literal, from_literal_template,
     from_literal_descriptor_window, from_literal_window, literal_descriptor, literal_indices,
     literal_template, try_literal_template, lookup_js_transition, lookup_transition, new_dynamic_with_type,
-    prepared_literal_plan, register_js_symbol_type, seed_literal_spread, set_js_property, shape_excludes, try_from_literal_template,
+    ordered_literal_keys, prepared_literal_plan, register_js_symbol_type, seed_literal_spread, set_js_property, shape_excludes, try_from_literal_template,
 };
 pub use views::new_view;
 
@@ -2382,7 +2382,19 @@ pub fn setdefault(rt: &mut Rt, dict: Gc<Dict>, key: Value, default: Value) -> Py
 /// result otherwise (an insertion may grow the table and fail with `MemoryError`). Keeps
 /// the original equal key and insertion position, as [`setitem`] does.
 pub fn set_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option<PyResult<()>> {
-    if let Some(result) = store_string::<false>(rt, dict, key, value) {
+    set_fast_mode::<false>(rt, dict, key, value)
+}
+
+/// A trace has proved the JS receiver/prototype assignment protocol, but not the
+/// current key's identity. Preserve JS canonicalization for fresh string names;
+/// decline user comparison and lazy-import invalidation before any mutation.
+pub fn set_js_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option<PyResult<()>> {
+    if rt.is_lazy_import(value) { return None; }
+    set_fast_mode::<true>(rt, dict, key, value)
+}
+
+fn set_fast_mode<const JS: bool>(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option<PyResult<()>> {
+    if let Some(result) = store_string::<JS>(rt, dict, key, value) {
         return Some(result);
     }
     let hash = fast_key_hash(rt, key)?;

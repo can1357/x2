@@ -88,7 +88,14 @@ to reserve up to eight inline words on subsequent allocations. Transition guards
 the receiver's actual capacity, including on compiled allocations. A data-only first
 spread into an empty literal can reuse the source's compact template with private value
 words; beyond inline capacity it seeds the destination's hash table in one copy. Neither
-path changes own-key order or the behavior of getters and symbol descriptors.
+path changes own-key order or the behavior of getters and symbol descriptors. Templates
+memoize whether their immutable string keys already have JS enumeration order. A
+bounded per-store-site cache retains the last added key/transition for literal suffixes;
+key identity, source shape, prefix identities and actual spare capacity are still checked.
+`Object.assign` may seed an empty ordinary target only when the source layout and the
+current root prototype version also prove no inherited setter or read-only property.
+A traced JS own-property store may canonicalize a fresh computed string on insertion,
+just like its interpreter counterpart; a Python store must retain the original key.
 
 The raw shape word `0x8000` (a zero string shape with the suffix bit set) is
 distinct from a projected literal. It certifies a *materialized exact dict*
