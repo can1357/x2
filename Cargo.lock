@@ -184,15 +184,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "decoderant-a64"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "699ad1df67f02b25d2fc6c92a7f6cabf4c6c2d3bf223e7d7241e3351deda6327"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -310,7 +301,6 @@ version = "0.1.0"
 dependencies = [
  "aarchmrs-instructions",
  "aarchmrs-types",
- "decoderant-a64",
 ]
 
 [[package]]
@@ -715,26 +705,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "thiserror"
-version = "2.0.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
-dependencies = [
- "thiserror-impl",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "2.0.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]

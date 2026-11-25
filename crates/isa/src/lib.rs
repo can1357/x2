@@ -44,7 +44,7 @@ impl Decoded {
 pub fn relative_target(code: &[u8], pc: u64) -> Option<u64> {
     cfg_select! {
         target_arch = "aarch64" => {
-            arm64::instruction(u32::from_le_bytes(*code.first_chunk()?), pc).label_target()
+            arm64::relative_target(u32::from_le_bytes(*code.first_chunk()?), pc)
         }
         _ => x64::relative_target(&x64::instruction(code)?, pc),
     }

@@ -8,7 +8,7 @@ mod support;
 use std::collections::HashMap;
 use std::fs;
 
-use isa::arm64::decode;
+use isa::arm64::{decode, relative_target};
 
 /// The absolute target the golden line's PC-relative operand reaches from `pc`, if it has one.
 fn expected_target(text: &str, pc: u64) -> Option<u64> {
@@ -75,6 +75,7 @@ fn goldens_decode() {
             let decoded = decode(word, pc);
             assert_eq!(decoded.len, 4);
             let target = expected_target(golden, pc);
+            assert_eq!(relative_target(word, pc), target, "{golden}");
             let same_spelling = decoded.text == expected
                 || mov_constant(expected)
                     .is_some_and(|expected| mov_constant(&decoded.text) == Some(expected));
@@ -106,10 +107,13 @@ fn unknown_words_are_data() {
         0x2e02_4020, // EXT with Q=0 and a byte index of 8
         0x1e22_4000,
         0x1e42_7c00,
+        0xdc00_0000, // reserved SIMD literal, not a PC-relative target
+        0xd503_233f, // paciasp: valid but outside x2's emitter profile
     ] {
         let decoded = decode(word, 0);
         assert_eq!(decoded.text, format!(".word 0x{word:08x}"));
         assert_eq!((decoded.len, decoded.target), (4, None));
+        assert_eq!(relative_target(word, 0), None);
     }
 }
 
@@ -141,6 +145,12 @@ fn cssc_and_advanced_simd_and_system_decode() {
         (0x9ac7_6cc5, "umin x5, x6, x7"),
         (0x91cc_04c5, "umin x5, x6, #1"),
         (0x4e20_8400, "add v0.16b, v0.16b, v0.16b"),
+        (0x4e01_0c01, "dup v1.16b, w0"),
+        (0x6e21_8c00, "cmeq v0.16b, v0.16b, v1.16b"),
+        (0x6e22_3400, "cmhi v0.16b, v0.16b, v2.16b"),
+        (0x6e21_8400, "sub v0.16b, v0.16b, v1.16b"),
+        (0x6e30_a800, "umaxv b0, v0.16b"),
+        (0x6e31_a800, "uminv b0, v0.16b"),
         (0x4fa2_1820, "fmla v0.4s, v1.4s, v2.s[3]"),
         (0x4e06_2083, "tbl v3.16b, { v4.16b, v5.16b }, v6.16b"),
         (0x4e69_0d07, "sqadd v7.8h, v8.8h, v9.8h"),
@@ -166,6 +176,7 @@ fn relative_literals_and_wrapping_targets() {
         let decoded = decode(word, pc);
         assert_eq!(decoded.text, text, "{word:08x}");
         assert_eq!((decoded.len, decoded.target), (4, Some(target)));
+        assert_eq!(relative_target(word, pc), Some(target));
     }
 }
 

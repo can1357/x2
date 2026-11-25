@@ -60,7 +60,6 @@ cc = "1.11"
 # ADR 0182: machine instruction tables, built on every host without heap-backed codecs.
 aarchmrs-instructions = { version = "=0.5.0-2026-09", default-features = false, features = ["A64"] }
 aarchmrs-types = "0.1.2"
-decoderant-a64 = { version = "=0.1.1", default-features = false, features = ["encoder", "formatter"] }
 
 [workspace.lints.cargo]
 # Dependencies are declared here ahead of the phase whose crates use them.

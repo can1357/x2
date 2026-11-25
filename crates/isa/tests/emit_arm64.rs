@@ -56,30 +56,6 @@ fn checked_form_fields() {
     );
 }
 
-#[test]
-fn architectural_operands_validate_before_emission() {
-    let mut buf = [0; 8];
-    let mut e = Emitter::new(&mut buf, 0x1000);
-    let zip = Code::Zip1_asimdperm_only;
-    let bytes = |reg| Operand::vec(reg, Arrangement::B16);
-    let operands = [
-        bytes(Register::V0),
-        bytes(Register::V1),
-        bytes(Register::V2),
-    ];
-    let mut mismatched = operands;
-    mismatched[1] = Operand::vec(Register::V1, Arrangement::S4);
-    assert!(e.assemble(zip, 0, &mismatched).is_err());
-    e.assemble(zip, 0, &operands).unwrap();
-    assert!(
-        e.assemble(Code::B_only_branch_imm, 0, &[Operand::label(0x1002)])
-            .is_err()
-    );
-    e.assemble(Code::B_only_branch_imm, 0, &[Operand::label(0x1004)])
-        .unwrap();
-    assert_eq!(e.code(), [0x01, 0, 0, 0x14, 0x20, 0x38, 0x02, 0x4e]);
-}
-
 fn gpr(text: &str) -> R<(Width, Gpr)> {
     let (width, rest) = match text {
         "sp" => return Ok((Width::X, Gpr::SP)),

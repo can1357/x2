@@ -20,26 +20,21 @@
 //! from a named definition with checked field widths. The convenience functions below apply
 //! additional architectural constraints, distinguish [`Gpr::SP`] from [`Gpr::ZR`], and plan
 //! immediates and relocations for the JIT; they use the same definitions to produce words.
-//! For a form and architectural operands selected at runtime, [`Emitter::assemble`] checks
-//! registers, immediates and labels against the form rather than accepting raw diagram fields.
+//! [`instruction`] and [`decode`] inspect the emitter profile without allocating. Raw [`a64`]
+//! field constructors can encode extensions outside that profile; such words print as data.
 //!
 //! A full buffer is sticky: once a word does not fit nothing more is written and
 //! [`Emitter::finish`] reports [`EmitError::Full`].
 
 mod decode;
 mod features;
-pub use decode::{decode, instruction};
-pub use decoderant_a64::Instruction;
+pub use decode::{Instruction, Memory, Operand, decode, instruction, relative_target};
 pub use features::{CpuFeatures, Cssc};
 
 /// Arm's complete A64 encoding forms, grouped by instruction class and family.
 /// Each leaf contains a `const fn` of the same name, in instruction-diagram field order.
 pub use aarchmrs_instructions::A64 as a64;
 pub use aarchmrs_types::{BitValue, InstructionCode};
-pub use decoderant_a64::{
-    Arrangement, Code, ConditionCode, EncodeError, ExtendKind, Operand, PredQual, Register,
-    ShiftKind,
-};
 
 /// An unsigned field of an A64 encoding. Unlike `BitValue::new_u32`, checks in release too.
 /// The destination constructor infers `BITS`.
@@ -2488,34 +2483,62 @@ pub const fn bsl_8b(rd: Fpr, rn: Fpr, rm: Fpr) -> u32 {
 // -------------------------------------------------------------------------------------------
 // Branch inspection and patching.
 
-/// The displacement field of a branch word: `(shift, bits)` of the signed word-offset field.
-const fn branch_field(word: u32) -> Option<(u32, u32)> {
-    if word & 0x7c00_0000 == 0x1400_0000 {
-        Some((0, 26)) // b, bl
-    } else if word & 0xff00_0010 == 0x5400_0000 || word & 0x7e00_0000 == 0x3400_0000 {
-        Some((5, 19)) // b.cond; cbz, cbnz
-    } else if word & 0x7e00_0000 == 0x3600_0000 {
-        Some((5, 14)) // tbz, tbnz
-    } else {
-        None
+/// Extract a signed field of an instruction word, sign-extending before any scaling.
+const fn signed_bits(word: u32, lo: u32, len: u32) -> i64 {
+    ((word << (32 - lo - len)).cast_signed() >> (32 - len)) as i64
+}
+
+#[derive(Clone, Copy)]
+enum DirectBranch {
+    Unconditional,
+    Conditional,
+    Compare,
+    Test,
+}
+
+impl DirectBranch {
+    const fn decode(word: u32) -> Option<Self> {
+        if word & 0x7c00_0000 == 0x1400_0000 {
+            Some(Self::Unconditional)
+        } else if word & 0xff00_0010 == 0x5400_0000 {
+            Some(Self::Conditional)
+        } else if word & 0x7e00_0000 == 0x3400_0000 {
+            Some(Self::Compare)
+        } else if word & 0x7e00_0000 == 0x3600_0000 {
+            Some(Self::Test)
+        } else {
+            None
+        }
+    }
+
+    const fn field(self) -> (u32, u32) {
+        match self {
+            Self::Unconditional => (0, 26),
+            Self::Conditional | Self::Compare => (5, 19),
+            Self::Test => (5, 14),
+        }
+    }
+
+    const fn offset(self, word: u32) -> i64 {
+        let (shift, bits) = self.field();
+        signed_bits(word, shift, bits) * 4
     }
 }
 
 /// The byte displacement of the branch `word`, or `None` if it is not a patchable branch.
 pub const fn branch_offset(word: u32) -> Option<i64> {
-    let Some((shift, bits)) = branch_field(word) else {
-        return None;
-    };
-    let raw = (word >> shift) & ((1 << bits) - 1);
-    let signed = ((raw << (32 - bits)) as i32) >> (32 - bits);
-    Some(signed as i64 * 4)
+    match DirectBranch::decode(word) {
+        Some(branch) => Some(branch.offset(word)),
+        None => None,
+    }
 }
 
 /// `word` with its branch displacement replaced by `offset` bytes.
 pub const fn with_branch_offset(word: u32, offset: i64) -> Result<u32, PatchError> {
-    let Some((shift, bits)) = branch_field(word) else {
+    let Some(branch) = DirectBranch::decode(word) else {
         return Err(PatchError::NotBranch);
     };
+    let (shift, bits) = branch.field();
     if offset % 4 != 0 || !fits_signed(offset / 4, bits) {
         return Err(PatchError::OutOfRange);
     }
@@ -2633,34 +2656,6 @@ impl<'a> Emitter<'a> {
         } else {
             Ok(self.pos)
         }
-    }
-
-    /// Assemble an exact A64 form from architectural operands, immediately below the cursor.
-    /// Labels are absolute. `suffix` is zero for an unsuffixed mnemonic, or the index of a
-    /// variant in the form's suffix table (e.g. `SADDL2`). For statically selected forms
-    /// the generated field constructors avoid runtime operand matching.
-    ///
-    /// # Errors
-    /// Invalid registers, immediates, suffixes or unreachable labels leave the buffer alone.
-    /// As with [`Self::put`], [`Self::finish`] reports a full buffer.
-    ///
-    /// ```
-    /// use isa::arm64::{Code, Emitter, Operand};
-    /// let mut buf = [0; 4];
-    /// let mut e = Emitter::new(&mut buf, 0x1000);
-    /// e.assemble(Code::B_only_branch_imm, 0, &[Operand::label(0xff8)]).unwrap();
-    /// assert_eq!(e.code(), 0x17ff_fffeu32.to_le_bytes());
-    /// ```
-    pub fn assemble(
-        &mut self,
-        code: Code,
-        suffix: u8,
-        operands: &[Operand],
-    ) -> Result<(), EncodeError> {
-        let pc = self.addr().wrapping_sub(4);
-        let instruction = decoderant_a64::Instruction::with_suffix(code, suffix, operands, pc)?;
-        self.put(instruction.decoded_word());
-        Ok(())
     }
 
     /// Places one word below the cursor.

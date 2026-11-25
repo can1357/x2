@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 aarchmrs-instructions.workspace = true
 aarchmrs-types.workspace = true
-decoderant-a64.workspace = true
 
 [[bench]]
 name = "isa"

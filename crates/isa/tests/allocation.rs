@@ -37,12 +37,7 @@ fn encode_and_decode_without_allocating() {
     let mut buf = [0; 16];
     let mut e = arm64::Emitter::new(&mut buf, 0);
     e.put(arm64::encode!(simd_dp::asimdperm, ZIP1_asimdperm_only(1, 0, 2, 1, 0)).unwrap());
-    e.assemble(
-        arm64::Code::B_only_branch_imm,
-        0,
-        &[arm64::Operand::label(0)],
-    )
-    .unwrap();
+    e.b(0).unwrap();
     black_box(e.code());
     let mut e = x64::Emitter::new(&mut buf, 0);
     x64::forms::add_rm64_r64(

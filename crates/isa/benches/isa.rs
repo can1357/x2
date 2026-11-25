@@ -74,7 +74,8 @@ fn main() {
     assert!(rest.is_empty());
     measure("arm64 decode operands", || {
         for (i, &word) in words.iter().enumerate() {
-            let insn = a::instruction(u32::from_le_bytes(word), (i * 4) as u64);
+            let insn = a::instruction(u32::from_le_bytes(word), (i * 4) as u64)
+                .expect("golden instruction");
             black_box(insn.operands());
         }
         words.len()
