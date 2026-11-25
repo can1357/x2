@@ -72,13 +72,18 @@ console.log("async-missing", await asyncMissing.promise);
 // A created file reports `rename` on every platform (a modification is `rename` on macOS's
 // FSEvents but `change` on Linux's inotify, so it cannot be the oracle's stable field).
 const created = join(dir, "created.txt");
+fs.mkdirSync(join(dir, "under"));
+const nested = join("under", "child.txt");
+const nestedName = Promise.withResolvers<boolean>();
 const reported = Promise.withResolvers<{ eventType: string; filename: string }>();
 const bufferName = Promise.withResolvers<boolean>();
 const watcher = fs.watch(dir, { persistent: false }, (eventType, filename) => {
 	if (filename === "created.txt") reported.resolve({ eventType, filename });
 });
-const bufferedWatcher = fs.watch(dir, { persistent: false, encoding: "buffer" }, (_eventType, filename) => {
-	if (Buffer.isBuffer(filename) && filename.toString() === "created.txt") bufferName.resolve(true);
+const bufferedWatcher = fs.watch(dir, { persistent: false, recursive: true, encoding: "buffer" }, (_eventType, filename) => {
+	if (!Buffer.isBuffer(filename)) return;
+	if (filename.toString() === "created.txt") bufferName.resolve(true);
+	if (filename.toString() === nested) nestedName.resolve(true);
 });
 // The awaited signal is the filesystem event itself; the interval only recreates the file so
 // that a write lands after the (asynchronous) native registration, and the guard turns a
@@ -91,15 +96,19 @@ const activity = setInterval(() => {
 		// The previous attempt may already have removed it.
 	}
 	fs.writeFileSync(created, "x");
+	fs.writeFileSync(join(dir, nested), "y");
 }, 50);
 const guard = setTimeout(() => {
 	reported.resolve({ eventType: "timeout", filename: "" });
 	bufferName.resolve(false);
+	nestedName.resolve(false);
 }, 10000);
 const event = await reported.promise;
 const sawBuffer = await bufferName.promise;
+const sawNested = await nestedName.promise;
 clearInterval(activity);
 clearTimeout(guard);
+if (!sawNested) throw new Error("recursive watch did not report a nested relative filename");
 console.log("watch", event.eventType, event.filename, sawBuffer);
 let closes = 0;
 watcher.on("close", () => { closes += 1; });

@@ -72,6 +72,7 @@ fn submit(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 enum Job {
     File(ops::Request, Option<std::sync::Arc<ops::Descriptor>>),
     Watch(watch::Start),
+    #[cfg(target_os = "linux")]
     Stop(watch::Handle),
 }
 
@@ -115,10 +116,7 @@ fn enqueue(rt: &mut Rt, request: Job, subscription: Option<watch::Subscription>)
 
 use std::convert::identity as completion_error;
 
-use completion::Work;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use completion::FinishedWork;
-use completion::{execute_work, post_work};
+use completion::{FinishedWork, Work, execute_work, post_work};
 pub(super) use completion::{drain, has_pending, is_referenced};
 
 mod completion {
@@ -139,7 +137,7 @@ mod completion {
 
     enum ResultValue {
         File(Output),
-        Watch(watch::Handle),
+        Watch(watch::Prepared),
     }
 
     enum Completed {
@@ -160,12 +158,17 @@ mod completion {
     }
 
     impl Sender {
-        /// Called by the OS watcher thread, with no VM state or JavaScript references.
+        /// A native notification with no VM state: from the inotify watcher thread or
+        /// directly from a libuv callback on the owner loop. No guest code runs here.
         pub(super) fn change(&self, id: u64, change: watch::Change) {
             let queue = self.ready.lock().expect("filesystem completion mutex");
-            let mut queue = self.space.wait_while(queue, |q| {
+            // Only an external producer can wait for the owner to drain the queue.
+            // libuv callbacks arrive in one native batch on the draining thread itself.
+            #[cfg(target_os = "linux")]
+            let queue = self.space.wait_while(queue, |q| {
                 q.len() >= HANDOFF_LIMIT && !self.abandoned.load(Ordering::Acquire)
             }).expect("filesystem completion mutex");
+            let mut queue = queue;
             if self.abandoned.load(Ordering::Acquire) {
                 return;
             }
@@ -275,7 +278,8 @@ mod completion {
         let Work { id, request, sender } = work;
         let result = match request {
             Job::File(request, _lease) => request.execute().map(ResultValue::File),
-            Job::Watch(start) => start.open(id, Arc::downgrade(&sender)).map(ResultValue::Watch),
+            Job::Watch(start) => start.prepare(id, Arc::downgrade(&sender)).map(ResultValue::Watch),
+            #[cfg(target_os = "linux")]
             Job::Stop(handle) => {
                 drop(handle);
                 Ok(ResultValue::File(Output::Unit))
@@ -354,12 +358,21 @@ mod completion {
                 roots.set(0, promise);
                 let result = match result {
                     Ok(ResultValue::File(output)) => ops::materialize(&mut vm.rt, output),
-                    Ok(ResultValue::Watch(handle)) => {
+                    Ok(ResultValue::Watch(prepared)) => {
+                        let event_loop = host::io_loop(vm)?;
                         let mut borrow = queue.borrow_mut();
-                        let watch = borrow.as_mut().expect("filesystem source").watches.get_mut(&id)
-                            .expect("watch creation pending");
-                        watch.handle = Some(handle);
-                        Ok(Value::int(id as i64).expect("watch id fits a JS integer"))
+                        let source = borrow.as_mut().expect("filesystem source");
+                        match prepared.attach(event_loop) {
+                            Ok(handle) => {
+                                source.watches.get_mut(&id).expect("watch creation pending").handle = Some(handle);
+                                Ok(Value::int(id as i64).expect("watch id fits a JS integer"))
+                            }
+                            Err(error) => {
+                                source.remove_watch(id);
+                                drop(borrow);
+                                Err(ops::failure(&mut vm.rt, error))
+                            }
+                        }
                     }
                     Err(error) => {
                         queue.borrow_mut().as_mut().expect("filesystem source").remove_watch(id);

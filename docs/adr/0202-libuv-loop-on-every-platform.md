@@ -77,6 +77,14 @@ CPU in 1000 ms of wall time, and never delivered the callback.
    work, and thread-safe functions are the same loop the host turns, so `LoopDriver`,
    `napi::work::close_loop` and the second loop are gone.
 
+`fs.watch` uses the owning host's unreferenced `uv_fs_event_t` on macOS and Windows,
+including `UV_FS_EVENT_RECURSIVE` for a tree watch. Canonicalization runs on the filesystem
+worker. The handle is started on the loop, and its close callback frees it only after libuv
+is finished with it. Callbacks queue names for the ordinary host completion drain; they
+never call JS or wait on their own thread. On macOS libuv opens the FSEvents frameworks on
+first directory watch instead of linking them into every process. Linux retains notify's
+recursive inotify subscriptions because a Linux `uv_fs_event_t` covers only one directory.
+
 ## Consequences
 
 - An idle program no longer spins, and an unreferenced thread-safe function runs its callback

@@ -15,7 +15,6 @@ libc.workspace = true
 libuv-sys2 = { version = "1.53.1", features = ["skip-pkg-config"] }
 pybi.workspace = true
 num-bigint.workspace = true
-notify = "8.2.0"
 objects.workspace = true
 pal.workspace = true
 regex.workspace = true
@@ -24,6 +23,11 @@ toml.workspace = true
 ts.workspace = true
 unicode.workspace = true
 xutf.workspace = true
+
+# libuv watches recursively on macOS and Windows. Linux needs notify's recursive
+# inotify registration (uv_fs_event there watches a single directory only).
+[target.'cfg(target_os = "linux")'.dependencies]
+notify = { version = "8.2.0", default-features = false }
 
 [build-dependencies]
 compiler.workspace = true

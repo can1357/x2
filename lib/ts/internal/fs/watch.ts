@@ -11,13 +11,13 @@ import { validateAbortSignal, validateBoolean, validateInteger, validateOneOf } 
 
 // biome-ignore lint/suspicious/noExplicitAny: native Python bytes, errors and public JS options are dynamic.
 type Dynamic = any;
-type Change = { eventType: "rename" | "change"; filename: string | Buffer };
+type Change = { eventType: "rename" | "change"; filename: string | Buffer | null };
 type Result = IteratorResult<Change>;
 type Waiter = { resolve: (result: Result) => void; reject: (reason: unknown) => void };
 
 /** Where a native subscription delivers its decoded notifications. */
 interface WatchSink {
-	event(eventType: "rename" | "change", filename: string | Buffer): void;
+	event(eventType: "rename" | "change", filename: string | Buffer | null): void;
 	error(error: Error): void;
 }
 
@@ -98,10 +98,10 @@ export function openWatch(path: string, options: Dynamic, sink: WatchSink): Path
 			fail(event[1]);
 			return;
 		}
-		let filename: string | Buffer;
+		let filename: string | Buffer | null;
 		try {
 			const bytes = event[1];
-			filename = buffer ? new Buffer(bytes) : utf8 ? bytes.decode("utf-8", "replace") : new Buffer(bytes).toString(encoding);
+			filename = bytes === null ? null : buffer ? new Buffer(bytes) : utf8 ? bytes.decode("utf-8", "replace") : new Buffer(bytes).toString(encoding);
 		} catch (err) {
 			fail(err);
 			return;
@@ -155,10 +155,11 @@ export function watchPath(path: string, options?: Dynamic): AsyncIterableIterato
 	function abort(): void {
 		fail(new AbortError(undefined, { cause: signal.reason }));
 	}
-	function onchange(eventType: "rename" | "change", filename: string | Buffer): void {
+	function onchange(eventType: "rename" | "change", filename: string | Buffer | null): void {
 		try {
-			const text = typeof filename === "string" ? filename : new Buffer(filename).toString("utf-8");
-			if (ignored?.(text)) return;
+			if (ignored !== undefined && filename !== null && ignored(
+				typeof filename === "string" ? filename : filename.toString("utf-8")
+			)) return;
 			if (queued.length >= maxQueue) {
 				if (overflow === "error") fail(codedError("ERR_FS_WATCH_QUEUE_OVERFLOW", `fs.watch queue exceeded ${maxQueue} events`));
 				else process.emitWarning("fs.watch maxQueue exceeded");
