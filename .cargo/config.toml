@@ -1,2 +1,30 @@
 [alias]
 x = "run --quiet --package xtask --"
+
+# These live in the repo, not a user-global config, because most x2 builds run
+# on the build box through tools/remote.py, which carries the checkout but not
+# ~/.cargo/config.toml.
+[build]
+# Workspace crates compile incrementally in every profile, `--release`
+# included (release profiles default to off, and cargo ignores a profile's
+# `incremental` when `CI` is set, as agent shells do). A vm edit under
+# `--release` rebuilt in ~5 s instead of ~46 s.
+incremental = true
+# Freshness by content checksum instead of mtime: git checkouts, formatter
+# rewrites and remote.py's re-materialized files stop invalidating artifacts
+# whose sources did not change.
+fingerprint = "content"
+
+[unstable]
+# Enables `build.fingerprint = "content"` above.
+checksum-freshness = true
+# Store each crate's metadata only in its .rmeta instead of duplicating it into
+# every rlib. Spelling is toolchain-coupled: the pinned nightly takes a bare
+# boolean, nightlies before ~2026-08 took `"DoNotEmbed"`.
+embed-metadata = false
+
+# A user-global config may define `ship` as release plus fat LTO; x2's release
+# deliberately runs without LTO, so shipping it means exactly `release`.
+[profile.ship]
+inherits = "release"
+lto = false
