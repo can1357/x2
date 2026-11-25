@@ -179,6 +179,8 @@ pub fn can_trace_single_filter(rt: &Rt, array: Value) -> bool {
         && rt.th.depth.saturating_add(2) < rt.th.recursion_limit()
 }
 
+/// The self-hosted `filterOne` body a trace may call in place of `Array.prototype.filter` on
+/// `array`: `None` unless `def` is the intrinsic `filter` and [`can_trace_single_filter`] holds.
 pub fn single_filter_body(rt: &Rt, def: &MethodDef, array: Value) -> Option<Value> {
     if def.name != "filter" || !ARRAY_METHODS.as_ptr_range().contains(&core::ptr::from_ref(def))
         || !can_trace_single_filter(rt, array) { return None; }

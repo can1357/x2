@@ -72,6 +72,8 @@ fn main() {
     let merged = merged.display();
     if os == "macos" {
         println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbols_list,{merged}");
+        // libm arrives from several crates' link lines; ld64 and mold both say so on each link.
+        println!("cargo:rustc-link-arg-bins=-Wl,-no_warn_duplicate_libraries");
     } else {
         println!("cargo:rustc-link-arg-bins=-Wl,--dynamic-list={merged}");
     }

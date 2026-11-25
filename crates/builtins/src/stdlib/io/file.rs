@@ -178,18 +178,9 @@ pub(super) fn exact_readinto_uninit(
 }
 
 /// Whether an exact `FileIO` is closed, read from its descriptor as CPython's
-/// `_PyFileIO_closed` does for a buffered stream's `fast_closed_checks`: `None` when `raw` is
-/// not an exact `FileIO` (a subclass may override `closed`).
-pub(super) fn exact_closed(rt: &mut Rt, raw: Value) -> Option<bool> {
-    // SAFETY: built-in I/O runs on the runtime embedded in a live VmThread.
-    if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(raw, &FILE_IO) {
-        return None;
-    }
-    native::get::<File>(&raw).map(|file| file.descriptor.get() < 0)
-}
-
-/// [`exact_closed`] for a raw stream the caller already knows is an exact `FileIO` (`FileIO`
-/// is immutable: an instance's class never changes).
+/// `_PyFileIO_closed` does for a buffered stream's `fast_closed_checks`. The caller already
+/// knows `raw` is an exact `FileIO` (`FileIO` is immutable: an instance's class never changes;
+/// a subclass may override `closed`).
 pub(super) fn known_closed(raw: Value) -> bool {
     native::get::<File>(&raw).is_none_or(|file| file.descriptor.get() < 0)
 }

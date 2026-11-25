@@ -1,3 +1,7 @@
+//! `tests/data/callback_collection_cursor.js` must print `collection cursor ok` in the
+//! interpreter, the tracing JIT and the baseline tier under deopt stress, and the JIT run must
+//! trace a collection cursor step that reads the first item without an iterator or result.
+
 use std::process::Command;
 
 #[test]

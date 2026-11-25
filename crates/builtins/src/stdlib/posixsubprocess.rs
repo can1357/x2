@@ -15,7 +15,7 @@ use std::ffi::CString;
 use abi::{Value, rooted};
 use objects::{
     Exc, Gc, MethodDef, NativeFn, PyResult, Rt, Slot, TypeFlags, bytes, call, container, int,
-    intern, list, number, string, tuple, typeops,
+    list, number, string, tuple, typeops,
 };
 use vm::VmThread;
 
