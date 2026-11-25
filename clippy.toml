@@ -1,5 +1,5 @@
 # Names doc comments use as prose; `..` keeps clippy's built-in list (macOS, …).
-doc-valid-idents = ["CPython", "LuaJIT", "PyPy", "NaN", "SipHash", "BigInt", ".."]
+doc-valid-idents = ["CPython", "LuaJIT", "PyPy", "NaN", "SipHash", "BigInt", "BigInts", "WebKit", "JavaScriptCore", "CommonJS", "StringPrep", "ModRM", "QoS", ".."]
 
 disallowed-methods = [
 	{ path = "std::sync::mpsc::channel", reason = "use `flume::unbounded` instead" },
