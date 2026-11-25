@@ -20,6 +20,8 @@
 //!
 //! A `listen` token is adopted by the server that passes it to `_listen2` ([`take_bound`]).
 //! `lookup` submits misses to libuv's resolver pool; only the owner loop touches JS values.
+//! A miss whose key already has a request in flight on the same loop waits for that request
+//! instead of submitting another (a burst of connects to one host resolves it once).
 
 use core::cell::Cell;
 use core::ffi::{c_char, c_int};
@@ -124,6 +126,9 @@ thread_local! {
     static BOUND: RefCell<HashMap<u64, Bound>> = RefCell::new(HashMap::new());
     /// Next owner-thread id for a bound listener or pending lookup.
     static NEXT_TOKEN: Cell<u64> = const { Cell::new(1 << 40) };
+    /// The resolver requests in flight: their loop, key, id and the ids of the later
+    /// identical lookups that wait for their answer.
+    static IN_FLIGHT: RefCell<Vec<InFlight>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The size of one read buffer.
@@ -824,7 +829,7 @@ const DNS_CACHE_MAX_ENTRIES: usize = 64;
 type Addresses = Arc<Vec<(String, u8)>>;
 type LookupResult = Result<Addresses, c_int>;
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 struct LookupKey {
     host: CString,
     family: c_int,
@@ -967,6 +972,14 @@ struct LookupRequest {
 
 static DNS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
+/// A resolver request in flight on an owner loop, with the lookups that share its answer.
+struct InFlight {
+    event_loop: *mut uv::uv_loop_t,
+    key: LookupKey,
+    id: u64,
+    waiters: Vec<u64>,
+}
+
 /// Whether an outstanding DNS request could block a libuv pool join at shutdown.
 pub(super) fn lookup_in_flight() -> bool {
     DNS_IN_FLIGHT.load(Ordering::Acquire) != 0
@@ -977,7 +990,16 @@ unsafe extern "C" fn on_lookup(req: *mut uv::uv_getaddrinfo_t, status: c_int, fo
     let LookupRequest { key, id, .. } = *unsafe { Box::from_raw(req.cast::<LookupRequest>()) };
     DNS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
     let result = finish_lookup(key, status, found);
-    SINK.with_borrow_mut(|sink| sink.push_back(Report::Lookup { id, result }));
+    let waiters = IN_FLIGHT.with_borrow_mut(|pending| {
+        let at = pending.iter().position(|request| request.id == id)?;
+        Some(pending.swap_remove(at).waiters)
+    });
+    SINK.with_borrow_mut(|sink| {
+        sink.push_back(Report::Lookup { id, result: result.clone() });
+        for waiter in waiters.into_iter().flatten() {
+            sink.push_back(Report::Lookup { id: waiter, result: result.clone() });
+        }
+    });
 }
 
 fn lookup(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -990,7 +1012,19 @@ fn lookup(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         let hv = super::host::host_value(vm)?;
         let event_loop = super::host::io_loop(vm)?;
         let id = next_token();
+        let joined = IN_FLIGHT.with_borrow_mut(|pending| {
+            let request = pending.iter_mut().find(|request| request.event_loop == event_loop.as_ptr() && request.key == key)?;
+            request.waiters.push(id);
+            Some(())
+        });
+        if joined.is_some() {
+            // The request in flight keeps the loop alive and reports this id with its own.
+            super::host::lookup_callbacks(&hv).borrow_mut().insert(id, (callback, super::host::async_frame(vm)));
+            super::host::barrier(&vm.rt, hv);
+            return Ok(Value::UNDEFINED);
+        }
         let hints = key.hints();
+        let pending_key = key.clone();
         let req = Box::into_raw(Box::new(LookupRequest {
             // SAFETY: the empty request before uv_getaddrinfo initializes it.
             req: unsafe { mem::zeroed() }, id, key,
@@ -1002,6 +1036,9 @@ fn lookup(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             uv::uv_getaddrinfo(event_loop.as_ptr(), req.cast(), Some(on_lookup), (*req).key.host.as_ptr(), core::ptr::null(), &raw const hints)
         };
         if status == 0 {
+            IN_FLIGHT.with_borrow_mut(|pending| {
+                pending.push(InFlight { event_loop: event_loop.as_ptr(), key: pending_key, id, waiters: Vec::new() });
+            });
             super::host::lookup_callbacks(&hv).borrow_mut().insert(id, (callback, super::host::async_frame(vm)));
             super::host::barrier(&vm.rt, hv);
             // A Windows asyncio host arms polling only when the loop is already alive.

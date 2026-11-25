@@ -83,7 +83,10 @@ CPU in 1000 ms of wall time, and never delivered the callback.
 than running the resolver in a JS macrotask. Its active request keeps the host alive; the
 completion queues a network report, and dispatch invokes the rooted callback in its captured
 async context. A process-wide positive cache holds up to 64 resolver-order answers for 30 s
-from completion, keyed by hostname, family and flags. Cache hits still deliver asynchronously
+from completion, keyed by hostname, family and flags. A miss whose key already has a request in
+flight on the same loop joins it instead of submitting another (a burst of connects to one host
+resolves it once, as Bun's resolver coalesces pending lookups); the joined callbacks run after
+the request's own, in submission order. Cache hits still deliver asynchronously
 and callers never share mutable JS records. `Bun.serve` alone needs synchronous name resolution
 to bind a caller-specified hostname before it returns.
 
