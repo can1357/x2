@@ -35,13 +35,25 @@ built every object with `dict::with_capacity` and one `setitem` (hash and probe)
   or `\` and remembers it in two `Str::state` bits (128, 256). The content of a published
   `str` never changes, and compiled code only ever masks the width and prefix bits, so the
   bits need no invalidation. Both encoders copy such a string between quotes as is.
-- The compact `JSON.stringify` encoder remembers, per traversal, the key owners of inline
-  literals it has vetted (string keys in property order, no `toJSON`). A dict whose owner is
-  vetted skips the `toJSON` probe and the index checks: an inline dict's keys are exactly
-  its owner's.
-  Ordinary undefined-valued properties are skipped and dense undefined array items write
-  `null` without leaving the compact writer. A literal's persistent key-order proof is
-  usable even before its owner has been seen in the current traversal.
+- The compact `JSON.stringify` encoder remembers the key owners of inline literals it has
+  vetted (string keys in property order, no `toJSON`). A dict whose owner is vetted skips
+  the `toJSON` probe and the index checks: an inline dict's keys are exactly its owner's.
+  Vetting renders the owner's keys once (`"a":`, `"b":`, each piece after a length byte;
+  keys that need an escape or are longer than 124 bytes get none), and compact output of
+  such a dict copies the pieces, each after a `{` or `,`, between its value words
+  (`dict::inline_values`) instead of walking entries and quoting keys. A traversal keeps its
+  vetted owners and their pieces in a direct-mapped table and a byte arena; after it
+  succeeds, up to 8 of them enter a per-runtime list (`js.JSON stringify cache`, 64 sets by
+  address hash) that keeps each cached owner alive, so its address names it for later
+  calls. The same list records whether `toJSON` reaches ordinary objects and arrays,
+  decided again only when the keys version of `Object.prototype` or `Array.prototype` moves
+  (every key change and every `[[Prototype]]` override assigns one).
+  `JSON.stringify(value)` without replacer or indent writes into a thread-local buffer kept
+  between calls (up to 1 MiB) and tracks the path for cycle detection in a fixed array, so
+  a short document allocates only its result.
+  Ordinary undefined-valued properties are skipped (with their piece) and dense undefined
+  array items write `null` without leaving the compact writer. A literal's persistent
+  key-order proof is usable even before its owner has been seen in the current traversal.
   Indented output specializes the same traversal at entry (no per-item indentation checks
   in compact output) and grows one newline-plus-indent prefix with
   nesting depth. If a hook, non-ordinary object or key order needs the general writer, the
@@ -52,6 +64,12 @@ built every object with `dict::with_capacity` and one `setitem` (hash and probe)
   keys the key cache holds from a cached literal template (`dict::from_literal_template`),
   as compiled dict displays are built; repeated keys, wider objects and keys outside the key
   cache keep the `setitem` path with its first-position, last-value rule.
+  The JS scanner also remembers, per nesting depth (up to 8), the window of the last object
+  built there. It compares each key's source bytes against that window's key at the same
+  position (only keys that need no escape, so equal bytes are the whole literal) and, when
+  the whole layout still holds at the end, builds the object from the window's template
+  without the key cache or the window hash. Integer tokens of at most 14 digits below 2^46
+  become immediate ints without the float conversion.
   A short Latin-1 key missing from the JS scanner's spelling cache reuses a live interned
   property name when one exists; arbitrary JSON spellings do not enter the intern table.
 - JS JSON scanners borrow Latin-1 input. For UCS-2/UCS-4 they project just the requested
@@ -76,3 +94,10 @@ stringify 4.20 ms (node 3.42), md5 3.77 ms (node 3.77); Python json_roundtrip `j
 old direct-mapped cache put up to 3 values in one slot; the four-way cache holds at most 3
 per set for this data and the cache test of `objects::json` checks that every repeated value
 hits.
+
+Instructions per operation (`corpus/tools/ops.py`, x86-64, JIT tier) after the cross-call
+owner cache, rendered keys and parse hints: `JSON.stringify({ a: 1, b: "x", c: [1, 2] })`
+3060 → 1263 (bun 1139), `JSON.parse` of its text 2740 → 1897 (bun 1854). Per record,
+stringifying 1000 records with undefined fields 1917 → 1217 (bun 4424); parsing 1000
+eight-field records 4696 → 2864 (bun 2208). Whole programs (user-mode instructions):
+json_roundtrip 233.9M → 223.7M, json-serde 297.0M → 286.8M.

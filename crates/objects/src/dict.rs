@@ -1597,6 +1597,19 @@ pub fn inline_key_owner(dict: Gc<Dict>) -> Option<Value> {
     dict.inline().then(|| dict.literal_owner())
 }
 
+/// The value words of an inline literal, in its owner's key order ([`inline_key_owner`]);
+/// `None` for every other representation. `JSON.stringify` pairs them with the keys it
+/// rendered once per owner.
+///
+/// # Safety
+/// Nothing may change `dict` while the slice is in use.
+#[inline]
+pub unsafe fn inline_values<'a>(dict: Gc<Dict>) -> Option<&'a [Value]> {
+    // SAFETY: an inline receiver has one initialized value word for each of its owner's
+    // dense entries; the caller keeps `dict` unchanged for the borrow.
+    dict.inline().then(|| unsafe { core::slice::from_raw_parts(dict.inline_values(), dict.entries_len()) })
+}
+
 /// Returns the next live entry at `cursor`, without hashing, callbacks, or allocation.
 pub fn next_item(dict: Gc<Dict>, cursor: &mut usize) -> Option<(Value, Value)> {
     next_entry(dict, cursor).map(|entry| (entry.key, entry.value))

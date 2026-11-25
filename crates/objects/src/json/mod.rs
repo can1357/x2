@@ -116,17 +116,63 @@ pub fn skip_whitespace_run(bytes: &[u8], mut index: usize) -> usize {
 
 /// The first slot of the key cache for the key whose bytes are `body`; the other one is
 /// `slot ^ 1`.
+#[inline]
 pub fn key_slot(body: &[u8]) -> usize {
-    let word = |chunk: &[u8]| {
-        let mut bytes = [0; 8];
-        bytes[..chunk.len()].copy_from_slice(chunk);
-        u64::from_le_bytes(bytes)
+    let len = body.len();
+    let (head, tail) = if len >= 8 {
+        (load_u64(body, 0), load_u64(body, len - 8))
+    } else {
+        let word = short_word(body);
+        (word, word)
     };
-    let head = word(&body[..body.len().min(8)]);
-    let tail = word(&body[body.len().saturating_sub(8)..]);
     let mixed =
         (head ^ tail.rotate_left(29) ^ body.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (mixed >> (64 - KEY_SLOTS.trailing_zeros())) as usize
+}
+
+/// The little-endian word of `bytes[at..at + 8]`.
+#[inline(always)]
+fn load_u64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"))
+}
+
+/// The little-endian word of `bytes[at..at + 4]`.
+#[inline(always)]
+fn load_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+}
+
+/// The bytes of a slice shorter than eight as a little-endian word, zero padded, read
+/// with overlapping loads rather than a copy.
+#[inline(always)]
+fn short_word(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    debug_assert!(len < 8);
+    if len >= 4 {
+        // The two loads overlap on equal bytes at equal positions.
+        u64::from(load_u32(bytes, 0)) | (u64::from(load_u32(bytes, len - 4)) << (8 * (len - 4)))
+    } else if len != 0 {
+        u64::from(bytes[0]) | (u64::from(bytes[len / 2]) << (8 * (len / 2))) | (u64::from(bytes[len - 1]) << (8 * (len - 1)))
+    } else {
+        0
+    }
+}
+
+/// Whether `a` and `b` are equal, with at most two overlapping loads of each for the
+/// short keys scanners compare, `memcmp` only past sixteen bytes.
+#[inline]
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len();
+    if len != b.len() {
+        return false;
+    }
+    if len > 16 {
+        a == b
+    } else if len >= 8 {
+        load_u64(a, 0) == load_u64(b, 0) && load_u64(a, len - 8) == load_u64(b, len - 8)
+    } else {
+        short_word(a) == short_word(b)
+    }
 }
 
 /// Unescaped body of a narrow JSON string, excluding its closing quote.
@@ -296,7 +342,30 @@ pub fn js_decimal(f: f64, out: &mut [u8; 64]) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{NumberSpellings, js_decimal};
+    use super::{NumberSpellings, js_decimal, key_slot, same_bytes, short_word};
+
+    #[test]
+    fn short_key_words_and_comparisons_match_their_bytes() {
+        let source = b"abcdefghijklmnopqrstuvwxyz0123456789";
+        for len in 0..8 {
+            let mut padded = [0; 8];
+            padded[..len].copy_from_slice(&source[..len]);
+            assert_eq!(short_word(&source[..len]), u64::from_le_bytes(padded));
+        }
+        for len in 0..=source.len() {
+            let key = &source[..len];
+            assert!(same_bytes(key, &key.to_vec()));
+            assert_eq!(key_slot(key), key_slot(&key.to_vec()));
+            for at in 0..len {
+                let mut other = key.to_vec();
+                other[at] ^= 1;
+                assert!(!same_bytes(key, &other), "{len} {at}");
+            }
+            if len > 0 {
+                assert!(!same_bytes(key, &source[..len - 1]));
+            }
+        }
+    }
 
     #[test]
     fn whitespace_scan_accepts_exactly_the_four_json_bytes_in_every_lane() {

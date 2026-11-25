@@ -272,8 +272,17 @@ impl Text {
     }
 
     /// Appends the decimal spelling of `n`.
-    #[inline]
+    #[inline(always)]
     pub fn int(&mut self, n: i64) {
+        if (0..10).contains(&n) {
+            self.byte(b'0' + n as u8);
+        } else {
+            self.long_int(n);
+        }
+    }
+
+    #[inline(never)]
+    fn long_int(&mut self, n: i64) {
         self.ascii(format_i64(n, &mut [0; 20]));
     }
 
