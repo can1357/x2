@@ -7,7 +7,7 @@
 //!   unrenamed symbols (`U_DISABLE_RENAMING`), configured as Bun configures it
 //!   (`UCONFIG_NO_LEGACY_CONVERSION`, no plugins). Its data, `icudt78l.dat`, is filtered as
 //!   Bun's WebKit Dockerfile filters it (no converters, transliterators, StringPrep profiles,
-//!   confusables, character names, and only the rule-based number formats SimpleDateFormat
+//!   confusables, character names, and only the rule-based number formats `SimpleDateFormat`
 //!   reaches) and embedded under ICU's data entry point `icudt78_dat` (`lib.rs`).
 //!
 //! The source release is `X2_ICU_SOURCE` (the `.tgz`, or a directory it was extracted to),
@@ -15,6 +15,7 @@
 //! `~/.cache/x2`), fetched with `curl` once and checked against its SHA-256 either way.
 
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -113,13 +114,19 @@ fn source_root(out: &Path) -> PathBuf {
 
 /// The cached source release, downloaded when missing or corrupt.
 fn cached_tarball() -> PathBuf {
-    let cache = env::var_os("X2_ICU_CACHE").map(PathBuf::from).unwrap_or_else(|| {
-        let base = env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| {
-            let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).expect("HOME or USERPROFILE");
-            PathBuf::from(home).join(".cache")
-        });
-        base.join("x2")
-    });
+    let cache = env::var_os("X2_ICU_CACHE").map_or_else(
+        || {
+            let base = env::var_os("XDG_CACHE_HOME").map_or_else(
+                || {
+                    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).expect("HOME or USERPROFILE");
+                    PathBuf::from(home).join(".cache")
+                },
+                PathBuf::from,
+            );
+            base.join("x2")
+        },
+        PathBuf::from,
+    );
     fs::create_dir_all(&cache).expect("create the ICU download cache");
     let name = format!("icu4c-{VERSION}-sources.tgz");
     let tarball = cache.join(&name);
@@ -177,9 +184,9 @@ fn extract(tarball: &Path, out: &Path) -> PathBuf {
 
 /// Whether Bun's Dockerfile drops a package item: converters, StringPrep profiles,
 /// confusables, the converter alias table, transliterators, character names, and the
-/// rule-based number formats other than the ones SimpleDateFormat reaches.
+/// rule-based number formats other than the ones `SimpleDateFormat` reaches.
 fn dropped(item: &str) -> bool {
-    if item.ends_with(".cnv") || item.ends_with(".spp") || item.ends_with(".cfu") {
+    if matches!(item.rsplit_once('.'), Some((_, "cnv" | "spp" | "cfu"))) {
         return true;
     }
     if item == "cnvalias.icu" || item == "unames.icu" || item.starts_with("translit/") {
@@ -191,7 +198,7 @@ fn dropped(item: &str) -> bool {
     false
 }
 
-fn read_u16(bytes: &[u8], at: usize) -> u16 {
+const fn read_u16(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
@@ -276,10 +283,10 @@ fn sha256_hex(input: &[u8]) -> String {
         message.push(0);
     }
     message.extend_from_slice(&((input.len() as u64) * 8).to_be_bytes());
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (index, word) in block.chunks_exact(4).enumerate() {
-            w[index] = u32::from_be_bytes(word.try_into().expect("four bytes"));
+        for (index, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[index] = u32::from_be_bytes(*word);
         }
         for index in 16..64 {
             let s0 = w[index - 15].rotate_right(7) ^ w[index - 15].rotate_right(18) ^ (w[index - 15] >> 3);
@@ -307,5 +314,9 @@ fn sha256_hex(input: &[u8]) -> String {
             *slot = slot.wrapping_add(value);
         }
     }
-    state.iter().map(|word| format!("{word:08x}")).collect()
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        let _ = write!(hex, "{word:08x}");
+    }
+    hex
 }

@@ -698,11 +698,11 @@ pub const U_STRING_NOT_TERMINATED_WARNING: UErrorCode = -124;
 pub const U_USING_DEFAULT_WARNING: UErrorCode = -127;
 /// The Emoji binary property (`UProperty` in `unicode/uchar.h`).
 pub const UCHAR_EMOJI: i32 = 57;
-/// The Emoji_Modifier binary property.
+/// The `Emoji_Modifier` binary property.
 pub const UCHAR_EMOJI_MODIFIER: i32 = 59;
-/// The Regional_Indicator binary property.
+/// The `Regional_Indicator` binary property.
 pub const UCHAR_REGIONAL_INDICATOR: i32 = 62;
-/// The Extended_Pictographic binary property.
+/// The `Extended_Pictographic` binary property.
 pub const UCHAR_EXTENDED_PICTOGRAPHIC: i32 = 64;
 /// The primary script of a character.
 pub const UCHAR_SCRIPT: i32 = 0x100A;
@@ -1190,7 +1190,7 @@ impl<T> Owned<T> {
     }
 
     /// Whether the object is null (its constructor failed).
-    pub fn is_null(&self) -> bool {
+    pub const fn is_null(&self) -> bool {
         self.pointer.is_null()
     }
 }
