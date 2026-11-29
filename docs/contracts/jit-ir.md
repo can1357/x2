@@ -2535,8 +2535,8 @@ Stores, allocations, `CALLA`/`CALLS`/`CALLG` and structural instructions are alw
 | FOLD/CSE (VmTrace) | `opt::Opt::emit` | on every emitted instruction; calls the `MemOpt` hook for loads and stores |
 | memory (`opt::mem`, LuaJIT `lj_opt_mem.c`) | `Mem::new(calls)` installed with `Opt::set_mem`; `forward_load`, `eliminate_store`, `alias`, `obj_alias`, `barrier_needed` | store-to-load forwarding and redundant-load elimination (a stored `BOX x` read through the typed view is `x`, a stored `UNBOX y` read boxed is `y`, unless the stored value carries the `PHI` flag; otherwise it appends a `BOX`/`UNBOX` between the views; in loop optimisation the pre-roll `x` then becomes a typed loop-carried `PHI`), dead-store elimination; stateless (each call scans the IR backwards), never rewrites a store below `LOOP`; off in register mode. A store that only may write the loaded location does not end the search when the store found before it does write the location and both wrote the same value (two generators of one function suspended at the same `YIELD`). A store of the value an earlier store wrote is dropped across a `CALLS` of a `STORE_DICT` helper when its memory is no dict memory (a generator's resume state across `dict_set`). Kill rules: aliasing stores (two objects a guard `NE a b` before the access proved different never alias, `alias_at`, §11.1; raw memory of a known region, a frame slot at `BASE` plus a constant or a summing sink's native state, never aliases a field, an inline value, an item of a known heap array or the other region, §11.1; a dict's storage buffer, a raw address derived from `FLOAD d dict.entries` or `dict.indices` by `AREF` or `ADD` at any offset as the inline `del d[k]` writes its tombstone and hash word, is such a region too, except that the items of dict entries live in it, and it counts as dict memory for `STORE_DICT`); `CALLS`/`CALLG` kill mutable memory and version fields; `CALLN`/`CALLL`/`CALLA`/allocations kill only the thread's fields; immutable tuple fields and items, `rangeit.step`, `method.func`/`method.self` and `gen.func` live forever; tuple items, list items, generator image slots and dict entries never alias each other; `th.poll`, `hdr.gc`, volatile `XLOAD`s are never forwarded. Barrier elimination: FOLD drops an `OBAR obj` when `barrier_needed` is false, i.e. no store since the last collection point (allocation, `CALLA`/`CALLS`/`CALLG`, `LOOP`) or the last `OBAR obj` may write a heap reference into `obj` (stored values of type `none`/bool/`int`/`flt`/raw scalar, or an immediate `KVAL`, never need one); barriers follow their stores. Indexed `ABAR` writes cover only their physical entries; they do not subsume whole-owner barriers. Neither the generational nor the incremental collector needs the overwritten value: logging the destination of a new heap edge suffices (gc.md §(b)–(c)) |
 | DCE (`opt::dce`, LuaJIT `lj_opt_dce.c`) | `dce(&mut buf) -> usize` | first points plain snapshot entries holding `BOX x` of an `int`/`flt`/`bool` `x` (no `PHI` flag on either) at `x` (exits box typed entries; a box kept only for snapshots dies); marks snapshot values and operands of kept instructions; keeps guards, stores, calls with effects, `LOOP`/`PHI`; unused instructions become `NOP`, chains are rebuilt; run when the recorder closes a loop, before loop optimisation |
-| loop optimisation (VmDunder) | `opt::loop_` | after DCE |
-| narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation: `ADDOV`/`SUBOV`/`MULOV` on shifted `int` lose their overflow guard when result endpoints fit the payload range. A literal has an exact bound, and `BAND x, k` with a nonnegative literal has bounds `[0, k]`; a loop-carried ref does not inherit the bounds of its pre-roll definition. Constant-delta `ADDOV`/`SUBOV` also use earlier compare guards and induction bounds (§11.5). Off in register mode |
+| loop optimisation (VmDunder) | `opt::loop_` | after DCE; preheader guards after the pre-roll prove counted index checks and counter arithmetic (§11.5) and typed-array views apart (§11.1) |
+| narrowing (`opt::narrow`, after LuaJIT's induction-variable narrowing) | `narrow(&mut buf) -> usize` | after loop optimisation: `ADDOV`/`SUBOV`/`MULOV` on shifted `int` lose their overflow guard when result endpoints fit the payload range. A literal has an exact bound, and `BAND x, k` with a nonnegative literal has bounds `[0, k]`; a loop-carried ref does not inherit the bounds of its pre-roll definition. Constant-delta `ADDOV`/`SUBOV` also use earlier compare guards and induction bounds (§11.5). The loop body's affine arithmetic of a counter is already plain when `opt::loop_` copied it under a limit guard (`bound_affine`, §11.5). Off in register mode |
 | pairing (`opt::pair`) | `pair(&mut buf) -> usize` | after narrowing, before sinking (chain mode): two `FPMATH sqrt` or two `flt` `DIV` become one packed operation; rebuilds the buffer through `IrBuf::reorder` (§5.11) |
 | sinking (`opt::sink`, LuaJIT `lj_opt_sink.c`) | `sink(&mut buf) -> usize` | after pairing, before assembly, when `opt::sink::ENABLED` (§5.6) |
 | store deferral (`opt::defer`) | `defer_stores(&mut buf) -> usize` | after sinking, before assembly (§5.10) |
@@ -2582,8 +2582,38 @@ base of the other region:
   item of another known array or other region. An `Item` through the same table has no known
   owner and stays `May`.
 
+- *Buffer bytes*: `FLOAD c backing.data` (or a `BUFFER_AT` slot) through `ADD`s and `AREF`s at
+  any offsets: an `ArrayBuffer`'s bytes, outside the collected heap. Views of one buffer, and
+  external cells over another's bytes, may overlap one another; raw memory of unknown region
+  may overlap them.
+
 Any other raw base (`FLOAD th.base`, a loaded pointer, a pointer constant against a non-constant
 address) may alias everything; an `Item` of an unknown base may alias any raw address.
+
+**Typed-array views apart (`opt::mem::views_apart`).** An element address is a view's first
+element `ADD (FLOAD (FLOAD v jsta.cell) backing.data) (FLOAD v jsta.byte_offset)` plus `ADD`s
+and `AREF`s (`mem::element_view`). Two elements of different view refs `a` and `b` are `No` at
+`at` after a guard `GE (MAX first_a first_b) (MIN end_a end_b)` before `at`, where `first_v`
+and `end_v` are `ADD (XLOAD (FLOAD v jsta.cell)) (FLOAD v jsta.byte_offset|byte_end)` in
+`i64` (the cell's first word is `backing.data`), and no `CALLS` or `CALLG` lies anywhere after
+the guard. Obligations:
+
+- *In span.* The recorder adds to a view's first element only an index checked against
+  `jsta.length` (`record::js::typed::element`, `byte_end <= backing.byte_len` checked too), so
+  every element of `v` lies in `[first_v, end_v)`. Views of one buffer, overlapping buffers
+  and one view under two refs fail the guard; only it, never ownership or the refs being
+  two, tells views apart.
+- *Stability.* A view's span moves only when its buffer is resized, transferred or detached,
+  each a call; the trace reloads `backing.*` after one, and the rule ignores guards before it.
+- *Back-edge.* The guard is not copied into the body. `opt::loop_` emits it after the pre-roll
+  (under the loop snapshot) only for views the loop does not change (no `PHI`, body value the
+  ref itself), so the body's copies of the stores it covers go through the checked views.
+  It asks for it when the first copy of the body still loads an element at a pre-roll address
+  and every pre-roll store that may write that element is an element store through another
+  such view, with no `CALLS`, `CALLG` or `LREV` in the pre-roll; at most 4 pairs, then the body
+  is copied again. If that copy fails, the loop is copied without the guards.
+- *Speculation.* Nothing checks the spans at recording: views that do overlap leave at the
+  loop header on every entry after the pre-roll, with exact state.
 
 **Latin-1 table strs (`opt::mem::table_char`).** A str loaded as `ALOAD (AREF Ktable i)` typed
 `str`, where `Ktable` is the runtime's table of one-character Latin-1 strs
@@ -2780,7 +2810,7 @@ every few iterations; their side traces inherit the carried objects (§5.11) ins
 materialising them, so only exits without a side trace build them (x2-w46, before the
 inheritance, paid +34 % for that on generators).
 
-### 11.5 Counters bounded through another counter (`opt::narrow::bound_counters`)
+### 11.5 Counter bounds (`opt::narrow::bound_counters`, `opt::loop_`)
 
 `opt::narrow` turns an `ADDOV`/`SUBOV` with a constant into `ADD`/`SUB` when a compare guard
 bounds its operand (the module documentation). A counter without a guard of its own (`s += 1`
@@ -2811,6 +2841,47 @@ its bounds with the instructions above `invar`.
 Tests: `opt::narrow` (`a_counter_in_step_with_a_bounded_one_is_narrowed_in_the_body`,
 `narrowed_counters_agree_with_checked_ones`: differential through the reference interpreter,
 also at the int limit).
+
+**Phases.** `bound_counters` also returns the *phases* of each counter with a loop-invariant
+limit (a constant, an unchanged header slot, or an immutable invariant length): a base of the
+counter's strip (its header value, or an intermediate update) that a guard admits against the
+limit, from that guard on. The header value is admitted by the previous back edge's guard. A
+guard may be strict (`<`, `>`) or inclusive (`<=`, `>=`); an inclusive phase becomes strict
+after a later guard `NE base limit` (either order), whose body copy compares the same values.
+Only strict limits bound other counters (above).
+
+**Counted index checks (`opt::loop_`).** A pre-roll `ABC len (CONV key)` is not copied into
+the body when `len` is invariant and `key` is an admitted base plus a constant shift, or, for
+an ascending counter, `k * base + c` with `k >= 1` through checked `ADDOV`/`SUBOV` of
+constants and `MULOV` by positive constants (`narrow::affine`). One group per counter, limit,
+length and `k`; after the pre-roll, under the loop snapshot:
+- ascending: `ULE (k * limit + high) len` in `i64`, `high` the largest `c + 1 - k + k *
+  inclusive` (a base is at most `limit - 1 + inclusive`); when the limit is the length itself
+  only shifts with `high <= 0` are proved, needing no guard (other indices stay checked);
+  `GE last -low` unless every index is exact (a base, or checked arithmetic on one): a body
+  base exceeds its pre-roll value, so an exact index exceeds the one its pre-roll `ABC`
+  checked;
+- descending (shifts only): `GE limit (-1 - low)`, `low` the least shift minus 1 for an
+  inclusive phase; the pre-roll's `ABC` of the largest shift covers the upper ends.
+
+A failed guard leaves at the loop header; it may fail where no iteration's check would (a
+loop that leaves early), never the other way.
+
+**Affine counter arithmetic (`narrow::bound_affine`).** A pre-roll `ADDOV`/`SUBOV`/`MULOV` that
+is `k * base + c` of an ascending phase base (as above) is copied into the body as plain
+`ADD`/`SUB`/`MUL` under one guard per limit, `LE limit K` after the pre-roll, `K` the least
+`(INT_MAX - c) div k + 1 - inclusive` (none when `K >= INT_MAX`; with a constant limit checked
+at compile time). *Proof:* a body base exceeds its pre-roll value, so the form exceeds the
+pre-roll instruction's checked result (no underflow); the base is at most `limit - 1 +
+inclusive`, where the form is at most `INT_MAX`. A base's `+ 1` under a strict back-edge or
+bound guard is left to `narrow`.
+
+Tests: `opt::loop_` (`a_dp_row_proves_scaled_indices_and_forwards_the_invariant_element`,
+`dp_rows_leave_like_the_plain_trace`, `dp_rows_keep_checks_the_proofs_do_not_cover`,
+`a_view_the_loop_swaps_is_not_guarded_apart`: differential, resuming the plain trace after a
+header exit), `opt::mem` (`element_stores_through_another_view_spare_loads_only_past_a_span_guard`,
+`a_span_guard_ends_at_calls_and_needs_view_element_addresses`), fixture
+`jit_typed_loop_proofs.js`.
 
 ### 11.6 Predicating counted products (`opt::narrow`)
 

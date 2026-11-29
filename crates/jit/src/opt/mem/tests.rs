@@ -391,6 +391,89 @@ fn raw_stores_into_a_dict_buffer_spare_other_heap_memory() {
     );
 }
 
+/// The address of the 8-byte element `index` of the typed-array view `view`, as the recorder
+/// builds it (record/js/typed.rs `element`): from `backing.data + jsta.byte_offset`.
+fn view_element(t: &mut T, view: IrRef, index: IrRef) -> IrRef {
+    let cell = t.emit(IrOp::FLOAD, IrType::PTR, view, Field::JsTaCell as u16);
+    let data = t.emit(IrOp::FLOAD, IrType::PTR, cell, Field::BackingData as u16);
+    let offset = t.emit(IrOp::FLOAD, IrType::I64, view, Field::JsTaByteOffset as u16);
+    let first = t.emit(IrOp::ADD, IrType::PTR, data, offset.0);
+    t.emit(IrOp::AREF, IrType::PTR, first, index.0)
+}
+
+/// A variable `i64` index from frame slot `slot`.
+fn slot_index(t: &mut T, slot: u16) -> IrRef {
+    let int = t.emit(IrOp::SLOAD, IrType::INT.guarded(), IrRef(slot), SLOAD_TYPECHECK);
+    t.emit(IrOp::CONV, IrType::I64, int, conv_mode(IrType::INT, IrType::I64))
+}
+
+#[test]
+fn element_stores_through_another_view_spare_loads_only_past_a_span_guard() {
+    let mut t = T::new();
+    let (a, b) = (t.slot_obj(0), t.slot_obj(1));
+    let (i, j) = (slot_index(&mut t, 2), slot_index(&mut t, 3));
+    let at = view_element(&mut t, a, i);
+    let loaded = t.emit(IrOp::XLOAD, IrType::I64, at, 3);
+    let theirs = view_element(&mut t, b, j);
+    let seven = t.ki64(7);
+    let store = t.buf.nins();
+    assert_eq!(t.store(IrOp::XSTORE, theirs, seven), StoreAction::Emit);
+    // Views of one buffer, or two refs of one view, may overlap.
+    assert_eq!(t.load(IrOp::XLOAD, IrType::I64, at, 3), None);
+    let (load_at, store_at) = (
+        load_loc(&t.buf, t.buf.ins(loaded)).expect("raw"),
+        store_loc(&t.buf, t.buf.ins(store)).expect("raw"),
+    );
+    // Another pair of views proves nothing about these two.
+    let c = t.slot_obj(4);
+    views_apart(&mut t.buf, a, c).unwrap();
+    assert_eq!(t.load(IrOp::XLOAD, IrType::I64, at, 3), None);
+    views_apart(&mut t.buf, b, a).unwrap();
+    let guard = IrRef(t.buf.nins().0 - 1);
+    assert_eq!(t.buf.op(guard), IrOp::GE);
+    assert_eq!(alias_at(&t.buf, load_at, store_at, Some(guard)), Alias::May);
+    assert_eq!(alias_at(&t.buf, load_at, store_at, None), Alias::May);
+    assert_eq!(alias_at(&t.buf, store_at, load_at, Some(t.buf.nins())), Alias::No);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::I64, at, 3), Some(loaded));
+    // A store through the load's own view may still write the element.
+    let mine = view_element(&mut t, a, j);
+    assert_eq!(t.store(IrOp::XSTORE, mine, seven), StoreAction::Emit);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::I64, at, 3), None);
+}
+
+#[test]
+fn a_span_guard_ends_at_calls_and_needs_view_element_addresses() {
+    let mut t = T::new();
+    let (a, b) = (t.slot_obj(0), t.slot_obj(1));
+    let (i, j) = (slot_index(&mut t, 2), slot_index(&mut t, 3));
+    let at = view_element(&mut t, a, i);
+    let loaded = t.emit(IrOp::XLOAD, IrType::I64, at, 3);
+    let theirs = view_element(&mut t, b, j);
+    let seven = t.ki64(7);
+    t.store(IrOp::XSTORE, theirs, seven);
+    views_apart(&mut t.buf, a, b).unwrap();
+    assert_eq!(t.load(IrOp::XLOAD, IrType::I64, at, 3), Some(loaded));
+    // A helper that writes no memory still may resize, transfer or detach a buffer.
+    let k = t.ki64(1);
+    t.call(IrOp::CALLS, IrType::I64, k, 1);
+    assert_eq!(t.load(IrOp::XLOAD, IrType::I64, at, 3), None);
+
+    // Raw bytes off `backing.data` without the view's offset belong to no view.
+    let mut t = T::new();
+    let (a, b) = (t.slot_obj(0), t.slot_obj(1));
+    let (i, j) = (slot_index(&mut t, 2), slot_index(&mut t, 3));
+    let at = view_element(&mut t, a, i);
+    t.emit(IrOp::XLOAD, IrType::I64, at, 3);
+    let cell = t.emit(IrOp::FLOAD, IrType::PTR, b, Field::JsTaCell as u16);
+    let data = t.emit(IrOp::FLOAD, IrType::PTR, cell, Field::BackingData as u16);
+    let raw = t.emit(IrOp::AREF, IrType::PTR, data, j.0);
+    assert_eq!(element_view(&t.buf, raw), None);
+    assert_eq!(element_view(&t.buf, at), Some(a));
+    t.store(IrOp::XSTORE, raw, seven);
+    views_apart(&mut t.buf, a, b).unwrap();
+    assert_eq!(t.load(IrOp::XLOAD, IrType::I64, at, 3), None);
+}
+
 #[test]
 fn list_append_preserves_sequence_iterator_fields_but_kills_list_storage() {
     let mut t = T::new();

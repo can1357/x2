@@ -1056,10 +1056,8 @@ fn range_checks_hoist_for_checked_counters_in_both_directions() {
             panic!("expected a range bound\n{}", dump(&buf));
         };
         assert_eq!(bound.ascending, ascending);
-        assert_eq!(
-            bound.members[0] == crate::ir::IrRef::NONE_OPERAND,
-            ascending && nonnegative
-        );
+        // Ascending, the pre-roll's ABC of the exact index bounds its copies below.
+        assert_eq!(bound.members[0] == crate::ir::IrRef::NONE_OPERAND, ascending);
         let guard = if ascending { bound.members[1] } else { bound.members[0] };
         assert_eq!(buf.op(guard), if ascending { IrOp::ULE } else { IrOp::GE });
         let snap = buf.snaps()[buf.snapshot_at(guard).expect("guard snapshot") as usize];
@@ -1254,11 +1252,299 @@ fn induction_strips_preserve_shift_overflow_independently_of_view_bounds() {
         .replace("k K006 i64 KI64 0", "k K006 i64 KI64 0\nk K008 int KINT 4")
         .replace("0010 > int SUBOV 0002 K004", "0010 > int ADDOV 0002 K008")
         .replace("0022 int SUB 0019 K004", "0022 > int ADDOV 0019 K008");
-    // The i64 length covers even limit + 4. The *guest int* computation of i + 4
-    // nevertheless stops at the first unrepresentable result, mid-strip.
+    // The i64 length covers even limit + 4. The *guest int* computation of i + 4 is
+    // unchecked in the body only under `limit <= INT_MAX - 3`: past it the loop leaves at
+    // the header after the pre-roll, before any body iteration could overflow.
     let max = Value::INT_MAX;
     let (pc, i, _) = run_typed_strip(&text, max - 6, max, max as u64 + 4);
+    assert_eq!((pc, i), (4, max - 4));
+    let (pc, i, _) = run_typed_strip(&text, max - 9, max - 3, max as u64 + 4);
     assert_eq!((pc, i), (6, max - 3));
+}
+
+/// One iteration of a DP row over typed arrays of 8-byte elements, as the recorder leaves it:
+/// `for (j = first; j <= m; j++) { x = row[j]; if (j === m) leave; row[j] = x + av[p] +
+/// bv[3 * j] + bv[3 * j + 2]; }` with r0 `row`, r1 `m`, r2 `j`, r3 `bv`, r4 `av`, r5 `p`.
+/// `row[j]` is read before the `NE`, under the inclusive back-edge bound; the rest after it.
+/// Its first snapshot is past the header (pc 3), apart from the loop's own (pc 4).
+fn dp_row() -> String {
+    trace(
+        "k K004 int KINT 1\nk K006 int KINT 3\nk K008 int KINT 2\n",
+        "snap 0 ins 0002 pc 3 top 6 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #2 #0x1
+0003 > obj SLOAD #0 #0x1
+0004 ptr FLOAD 0003 jsta.cell
+0005 i64 FLOAD 0003 jsta.byte_end
+0006 i64 FLOAD 0004 backing.byte_len
+0007 > nil ULE 0005 0006
+0008 i64 FLOAD 0003 jsta.length
+0009 i64 CONV 0002 int.i64
+0010 > nil ABC 0008 0009
+0011 ptr FLOAD 0004 backing.data
+0012 i64 FLOAD 0003 jsta.byte_offset
+0013 ptr ADD 0011 0012
+0014 ptr AREF 0013 0009
+0015 i64 XLOAD 0014 #0x3
+0016 > int SLOAD #1 #0x1
+snap 1 ins 0017 pc 5 top 6 depth 0 flags 0 count 0 mcofs 0 [ ]
+0017 > nil NE 0016 0002
+0018 > int MULOV 0002 K006
+0019 > obj SLOAD #4 #0x1
+0020 ptr FLOAD 0019 jsta.cell
+0021 i64 FLOAD 0019 jsta.byte_end
+0022 i64 FLOAD 0020 backing.byte_len
+0023 > nil ULE 0021 0022
+0024 i64 FLOAD 0019 jsta.length
+0025 > int SLOAD #5 #0x1
+0026 i64 CONV 0025 int.i64
+0027 > nil ABC 0024 0026
+0028 ptr FLOAD 0020 backing.data
+0029 i64 FLOAD 0019 jsta.byte_offset
+0030 ptr ADD 0028 0029
+0031 ptr AREF 0030 0026
+0032 i64 XLOAD 0031 #0x3
+0033 > obj SLOAD #3 #0x1
+0034 ptr FLOAD 0033 jsta.cell
+0035 i64 FLOAD 0033 jsta.byte_end
+0036 i64 FLOAD 0034 backing.byte_len
+0037 > nil ULE 0035 0036
+0038 i64 FLOAD 0033 jsta.length
+0039 i64 CONV 0018 int.i64
+0040 > nil ABC 0038 0039
+0041 ptr FLOAD 0034 backing.data
+0042 i64 FLOAD 0033 jsta.byte_offset
+0043 ptr ADD 0041 0042
+0044 ptr AREF 0043 0039
+0045 i64 XLOAD 0044 #0x3
+0046 > int ADDOV 0018 K008
+0047 i64 CONV 0046 int.i64
+0048 > nil ABC 0038 0047
+0049 ptr AREF 0043 0047
+0050 i64 XLOAD 0049 #0x3
+0051 i64 ADD 0032 0045
+0052 i64 ADD 0051 0050
+0053 i64 ADD 0052 0015
+0054 nil XSTORE 0014 0053
+0055 > int ADDOV 0002 K004
+snap 2 ins 0056 pc 6 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0055 ]
+0056 > nil LE 0055 0016
+snap 3 ins 0057 pc 4 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0055 ]
+",
+    )
+}
+
+/// The memory of a [`dp_row`] run.
+#[derive(Clone, Copy, Debug)]
+struct DpCase {
+    first: i64,
+    m: i64,
+    row_len: u64,
+    bv_len: u64,
+    p: i64,
+    /// `av` views `row`'s buffer from its second element on (else a buffer of its own).
+    av_on_row: bool,
+    /// `av` views the buffer of r6 (a second row) from its second element on.
+    av_on_second: bool,
+}
+
+impl DpCase {
+    fn memory(self) -> (Vec<u64>, Memory) {
+        const ROW: u64 = 0x5000;
+        const BV: u64 = 0x5100;
+        const AV: u64 = 0x5200;
+        const SECOND: u64 = 0x5300;
+        let int = |v: i64| Value::int(v).expect("immediate").to_bits();
+        let obj = |at| crate::ir::types::box_bits(crate::ir::IrType::OBJ, at).expect("box");
+        let slots =
+            vec![obj(ROW), int(self.m), int(self.first), obj(BV), obj(AV), int(self.p), obj(SECOND)];
+        let mut memory = Memory::frame(&slots);
+        let mut view = |view: u64, cell: u64, data: u64, offset: u64, len: u64, bytes: u64| {
+            memory.words.extend([
+                (view + u64::from(Field::JsTaCell.offset()), cell),
+                (view + u64::from(Field::JsTaByteOffset.offset()), offset),
+                (view + u64::from(Field::JsTaLength.offset()), len),
+                (view + u64::from(Field::JsTaByteEnd.offset()), offset + 8 * len),
+                (cell + u64::from(Field::BackingData.offset()), data),
+                (cell + u64::from(Field::BackingByteLen.offset()), bytes),
+            ]);
+            for k in 0..len.min(64) {
+                memory.words.insert(data + offset + 8 * k, data / 0x100 + k);
+            }
+        };
+        view(ROW, 0x4000, 0x10_0000, 0, self.row_len, 8 * self.row_len);
+        view(BV, 0x4100, 0x20_0000, 0, self.bv_len, 8 * self.bv_len);
+        view(SECOND, 0x4300, 0x40_0000, 0, self.row_len, 8 * self.row_len);
+        let len = self.row_len.saturating_sub(1);
+        if self.av_on_second {
+            view(AV, 0x4300, 0x40_0000, 8, len, 8 * self.row_len);
+        } else if self.av_on_row {
+            view(AV, 0x4000, 0x10_0000, 8, len, 8 * self.row_len);
+        } else {
+            view(AV, 0x4200, 0x8_0000, 0, 8, 64);
+        }
+        (slots, memory)
+    }
+}
+
+/// Where a run of `buf` from `memory` leaves the loop, iterating `plain` (the interpreter's
+/// stand-in) on from the loop header after an exit there: the resume pc, the frame and memory.
+fn dp_left(buf: &IrBuf, plain: &IrBuf, mut memory: Memory, slots: usize) -> (u32, Vec<u64>, Vec<(u64, u64)>) {
+    let mut runs = 0;
+    let mut current = buf;
+    loop {
+        runs += 1;
+        assert!(runs < 2 * LIMIT, "the loop does not leave\n{}", dump(buf));
+        let limit = if std::ptr::eq(current, plain) { 1 } else { LIMIT };
+        let Outcome::Exit(exit) = run(current, &mut memory, limit) else {
+            panic!("no exit within {LIMIT} iterations\n{}", dump(current));
+        };
+        memory.restore(&exit);
+        if exit.kind == ExitKind::End || exit.pc == 4 {
+            current = plain;
+            continue;
+        }
+        let frame = memory.slots(slots);
+        let mut words: Vec<(u64, u64)> = memory.words.into_iter().collect();
+        words.sort_unstable();
+        return (exit.pc, frame, words);
+    }
+}
+
+/// The looping trace of `text` leaves where iterating it does, with the same frame and
+/// memory; a hoisted guard may only leave at the loop header (pc 4), with exact state. The
+/// pc the looping trace itself leaves at.
+fn dp_agrees(text: &str, case: DpCase) -> u32 {
+    let plain = load(text);
+    let mut looped = plain.clone();
+    optimize(&mut looped, &mut range_opt()).expect("optimises");
+    verify(&looped, None).unwrap_or_else(|e| panic!("{e:?}\n{}", dump(&looped)));
+    let (slots, memory) = case.memory();
+    let expected = dp_left(&plain, &plain, case.memory().1, slots.len());
+    let got = dp_left(&looped, &plain, memory, slots.len());
+    assert_eq!(got, expected, "{case:?}\n{}", dump(&looped));
+    let Outcome::Exit(exit) = run(&looped, &mut case.memory().1, LIMIT) else {
+        panic!("no exit\n{}", dump(&looped))
+    };
+    exit.pc
+}
+
+#[test]
+fn a_dp_row_proves_scaled_indices_and_forwards_the_invariant_element() {
+    let mut buf = load(&dp_row());
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    verify(&buf, None).unwrap_or_else(|e| panic!("{e:?}\n{}", dump(&buf)));
+    let text = dump(&buf);
+    for op in [IrOp::ABC, IrOp::MULOV, IrOp::ADDOV] {
+        assert_eq!(body_count(&buf, op), 0, "{}\n{text}", op.name());
+    }
+    // row[j], bv[3j] and bv[3j + 2]: av[p] is the pre-roll's value.
+    assert_eq!(body_count(&buf, IrOp::XLOAD), 3, "\n{text}");
+    let clean = DpCase {
+        first: 1, m: 8, row_len: 9, bv_len: 24, p: 3, av_on_row: false, av_on_second: false,
+    };
+    // Leaves at `j === m` from the body.
+    assert_eq!(dp_agrees(&dp_row(), clean), 5);
+    for case in [
+        // row[m] is read before the `NE`: one too few elements, or bv[3m - 1] beyond bv.
+        DpCase { row_len: 8, ..clean },
+        DpCase { bv_len: 23, ..clean },
+        // av[p] is row[p + 1], which the loop writes.
+        DpCase { av_on_row: true, p: 4, ..clean },
+    ] {
+        assert_eq!(dp_agrees(&dp_row(), case), 4, "{case:?}");
+    }
+    // 3 * j + 2 overflows the guest int for j = INT_MAX / 3 (= 3 * k): unchecked in the body
+    // only while j < m <= k + 1.
+    let k = Value::INT_MAX / 3;
+    let huge = |m| DpCase { first: m - 3, m, row_len: 1 << 50, bv_len: 1 << 52, ..clean };
+    assert_eq!(dp_agrees(&dp_row(), huge(k)), 5);
+    assert_eq!(dp_agrees(&dp_row(), huge(k + 1)), 4);
+    assert_eq!(dp_agrees(&dp_row(), huge(k + 2)), 4);
+}
+
+#[test]
+fn dp_rows_leave_like_the_plain_trace() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..400 {
+        let case = DpCase {
+            first: rng.int(-3, 10),
+            m: rng.int(-3, 12),
+            row_len: rng.int(0, 14) as u64,
+            bv_len: rng.int(0, 40) as u64,
+            p: rng.int(-1, 9),
+            av_on_row: rng.next() % 3 == 0,
+            av_on_second: false,
+        };
+        dp_agrees(&dp_row(), case);
+    }
+}
+
+#[test]
+fn dp_rows_keep_checks_the_proofs_do_not_cover() {
+    let count = |text: &str, op| {
+        let mut buf = load(text);
+        optimize(&mut buf, &mut range_opt()).expect("optimises");
+        body_count(&buf, op)
+    };
+    // `m` changes in the loop (`m -= 1`): it bounds nothing.
+    let shrinking = dp_row()
+        .replace("0055 > int ADDOV 0002 K004", "0055 > int ADDOV 0002 K004\n0056 > int SUBOV 0016 K004")
+        .replace("snap 2 ins 0056 pc 6 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0055 ]\n0056 > nil LE 0055 0016\nsnap 3 ins 0057 pc 4 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0055 ]",
+            "snap 2 ins 0057 pc 6 top 6 depth 0 flags 0 count 0 mcofs 0 [ 1:0056 2:0055 ]\n0057 > nil LE 0055 0056\nsnap 3 ins 0058 pc 4 top 6 depth 0 flags 0 count 0 mcofs 0 [ 1:0056 2:0055 ]");
+    assert_eq!(count(&shrinking, IrOp::ABC), 3);
+    assert_eq!(count(&shrinking, IrOp::MULOV), 1);
+    // Counting down (`j >= m; j--`): the row check hoists, the scaled ones stay.
+    let down = dp_row()
+        .replace("0055 > int ADDOV 0002 K004", "0055 > int SUBOV 0002 K004")
+        .replace("0056 > nil LE 0055 0016", "0056 > nil GE 0055 0016");
+    assert_eq!(count(&down, IrOp::ABC), 2);
+    assert_eq!(count(&down, IrOp::MULOV), 1);
+    // The invariant element is row[p], through the view the loop stores to: no guard tells
+    // its elements apart.
+    let same = dp_row().replace("0031 ptr AREF 0030 0026", "0031 ptr AREF 0013 0026");
+    assert_eq!(count(&same, IrOp::XLOAD), 4);
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for _ in 0..200 {
+        let case = DpCase {
+            first: rng.int(-3, 12),
+            m: rng.int(-3, 10),
+            row_len: rng.int(0, 14) as u64,
+            bv_len: rng.int(0, 40) as u64,
+            p: rng.int(-1, 9),
+            av_on_row: rng.next() % 3 == 0,
+            av_on_second: false,
+        };
+        for text in [&shrinking, &down, &same] {
+            dp_agrees(text, case);
+        }
+    }
+}
+
+#[test]
+fn a_view_the_loop_swaps_is_not_guarded_apart() {
+    // `[row, second] = [second, row]` at the end of every iteration: the next iteration
+    // stores through the other row, which `av` may view.
+    let swapped = dp_row()
+        .replace("0055 > int ADDOV 0002 K004", "0055 > int ADDOV 0002 K004\n0056 > obj SLOAD #6 #0x1")
+        .replace("snap 2 ins 0056 pc 6 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0055 ]\n0056 > nil LE 0055 0016\nsnap 3 ins 0057 pc 4 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0055 ]",
+            "snap 2 ins 0057 pc 6 top 7 depth 0 flags 0 count 0 mcofs 0 [ 0:0056 2:0055 6:0003 ]\n0057 > nil LE 0055 0016\nsnap 3 ins 0058 pc 4 top 7 depth 0 flags 0 count 0 mcofs 0 [ 0:0056 2:0055 6:0003 ]");
+    let mut buf = load(&swapped);
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    assert_eq!(body_count(&buf, IrOp::XLOAD), 4, "\n{}", dump(&buf));
+    assert!(!buf.inst_refs().any(|r| buf.op(r) == IrOp::MAX), "\n{}", dump(&buf));
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    for _ in 0..200 {
+        let case = DpCase {
+            first: rng.int(0, 6),
+            m: rng.int(0, 12),
+            row_len: rng.int(0, 14) as u64,
+            bv_len: rng.int(0, 40) as u64,
+            p: rng.int(-1, 9),
+            av_on_row: false,
+            av_on_second: rng.next() % 2 == 0,
+        };
+        dp_agrees(&swapped, case);
+    }
 }
 
 /// The frame and memory of a range-bound run: an iterator state, a list of `len` ints.

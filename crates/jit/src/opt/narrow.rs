@@ -179,23 +179,40 @@ pub(super) struct Counter {
     checked: bool,
 }
 
-/// A phase of a monotone counter strip. `base` satisfies the strict `limit` after
-/// `guard`; the header value needs no body guard (the previous backedge admitted it).
-#[derive(Clone, Copy)]
+/// A phase of a monotone counter strip. `base` satisfies `limit` after `guard`: strictly
+/// (`base < limit`, or `>` when descending), or with `inclusive` also `base == limit`. The
+/// header value needs no body guard (`guard` `NONE`: the previous backedge admitted it).
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Induction {
     pub(super) counter: Counter,
     pub(super) base: IrRef,
     pub(super) guard: IrRef,
     pub(super) limit: IrRef,
+    pub(super) inclusive: bool,
 }
 
-/// Finds counters with strict loop-invariant limits and guards other counters with the same
-/// step against overflow. The pre-roll `[FIRST, invar)` ends with the loop snapshot `loopmap`.
+/// The tightest phase admitting `base` before instruction `r`: a strict one over an inclusive
+/// one.
+pub(super) fn admitted(phases: &[Induction], base: IrRef, r: IrRef) -> Option<Induction> {
+    phases
+        .iter()
+        .filter(|p| p.base == base && p.guard < r)
+        .min_by_key(|p| p.inclusive)
+        .copied()
+}
+
+/// Finds counters with loop-invariant limits and guards other counters with the same step
+/// against overflow. The pre-roll `[FIRST, invar)` ends with the loop snapshot `loopmap`.
 ///
 /// If `i < n` and `s - i = c` stays constant, `s + step <= n - 1 + c + step`. For a
 /// descending counter `i > n`, `s + step >= n + 1 + c + step`. Guard `c + n` accordingly in
 /// `i64`, under the loop snapshot and before `LOOP`, and record the proof for [`narrow`].
-/// A `CALLG` may rewrite the frame, so it rules out both proofs.
+/// Only strict limits bound other counters so. A `CALLG` may rewrite the frame, so it rules
+/// out both proofs.
+///
+/// The phases returned admit the strip's bases against strict and non-strict limits
+/// (`i <= n` too); a guard `base != limit` after an inclusive phase makes it strict from there
+/// on.
 ///
 /// # Errors
 /// The buffer is full.
@@ -238,10 +255,9 @@ pub(super) fn bound_counters(
     if counters.is_empty() {
         return Ok(Vec::new());
     }
-    let guarded: Vec<_> = pre_roll()
+    let limits: Vec<_> = pre_roll()
         .filter_map(|r| bounds_of(buf, r))
         .flatten()
-        .filter(|b| b.strict)
         .filter_map(|b| {
             let counter = counters.iter().find(|c| c.last == b.x && (c.step > 0) == b.upper)?;
             if !fixed_slot(buf, loopmap, b.n)
@@ -271,8 +287,13 @@ pub(super) fn bound_counters(
                 }
                 update = base;
             }
-            Some((*counter, b.n))
+            Some((*counter, b.n, b.strict))
         })
+        .collect();
+    let guarded: Vec<_> = limits
+        .iter()
+        .filter(|&&(_, _, strict)| strict)
+        .map(|&(counter, n, _)| (counter, n))
         .collect();
     for s in counters.iter().filter(|s| s.checked) {
         let Some(&(i, n)) = guarded
@@ -307,25 +328,160 @@ pub(super) fn bound_counters(
         });
     }
     let mut phases = Vec::new();
-    if buf.chain(IrOp::ABC) == IrRef::NONE_OPERAND {
-        return Ok(phases);
-    }
-    for (counter, limit) in guarded {
+    for (counter, limit, strict) in limits {
         let mut update = counter.last;
         while let Some((base, _)) = int_delta(buf, update) {
             if base == counter.first {
-                phases.push(Induction { counter, base, guard: IrRef::NONE_OPERAND, limit });
-                break;
+                let inclusive = !strict;
+                phases.push(Induction { counter, base, guard: IrRef::NONE_OPERAND, limit, inclusive });
             }
-            if let Some(g) = pre_roll().filter_map(|r| bounds_of(buf, r)).flatten().find(|g| {
-                g.x == base && g.strict && g.upper == (counter.step > 0) && g.n == limit
+            for g in pre_roll().filter_map(|r| bounds_of(buf, r)).flatten().filter(|g| {
+                g.x == base && g.upper == (counter.step > 0) && g.n == limit
             }) {
-                phases.push(Induction { counter, base, guard: g.at, limit });
+                phases.push(Induction { counter, base, guard: g.at, limit, inclusive: !g.strict });
+            }
+            if base == counter.first {
+                break;
             }
             update = base;
         }
     }
+    // `base <= limit` and then `base != limit`: `base < limit` (the guard's body copy compares
+    // the same two values).
+    let distinct = |p: &Induction| {
+        pre_roll().find(|&r| {
+            let ins = buf.ins(r);
+            r > p.guard
+                && ins.op() == IrOp::NE
+                && ins.t.is_guard()
+                && ((ins.ref1() == p.base && ins.ref2() == p.limit)
+                    || (ins.ref1() == p.limit && ins.ref2() == p.base))
+        })
+    };
+    let refined: Vec<_> = phases
+        .iter()
+        .filter(|p| p.inclusive)
+        .filter_map(|p| distinct(p).map(|guard| Induction { guard, inclusive: false, ..*p }))
+        .collect();
+    phases.extend(refined);
     Ok(phases)
+}
+
+/// `key` as `scale * base + offset` (`scale >= 1`): through at least one checked immediate-int
+/// `ADDOV`/`SUBOV` of a constant or `MULOV` by a positive constant, each exact on the
+/// continuing path, down to the first operand `base` that `stop` accepts. The result is the
+/// mathematical value of the affine form at every `base`, and grows with it.
+pub(super) fn affine(
+    buf: &IrBuf,
+    key: IrRef,
+    mut stop: impl FnMut(IrRef) -> bool,
+) -> Option<(IrRef, i64, i64)> {
+    /// Keeps `scale * limit` and the offset far inside `i64` for any guest int `limit`.
+    const MAX_SCALE: i64 = 1 << 12;
+    let (mut x, mut scale, mut offset) = (key, 1_i64, 0_i64);
+    loop {
+        if x.is_const() {
+            return None;
+        }
+        let ins = buf.ins(x);
+        if !ins.t.is_guard() || ins.t.base() != IrType::INT {
+            return None;
+        }
+        let constant = |r: IrRef| kint(buf, r);
+        let (next, add, mul) = match ins.op() {
+            IrOp::ADDOV => constant(ins.ref2())
+                .map(|k| (ins.ref1(), k))
+                .or_else(|| constant(ins.ref1()).map(|k| (ins.ref2(), k)))
+                .map(|(y, k)| (y, k, 1))?,
+            IrOp::SUBOV => (ins.ref1(), -constant(ins.ref2())?, 1),
+            IrOp::MULOV => constant(ins.ref2())
+                .map(|k| (ins.ref1(), k))
+                .or_else(|| constant(ins.ref1()).map(|k| (ins.ref2(), k)))
+                .filter(|&(_, k)| k > 0)
+                .map(|(y, k)| (y, 0, k))?,
+            _ => return None,
+        };
+        // key = scale * (mul * next + add) + offset
+        offset = offset.checked_add(scale.checked_mul(add)?)?;
+        scale = scale.checked_mul(mul)?;
+        if scale > MAX_SCALE || offset.unsigned_abs() > Value::INT_MAX.unsigned_abs() {
+            return None;
+        }
+        x = next;
+        if stop(x) {
+            return Some((x, scale, offset));
+        }
+    }
+}
+
+/// The pre-roll's checked `ADDOV`/`SUBOV`/`MULOV` affine in an ascending counter phase
+/// ([`affine`]) whose body copies cannot overflow, so that the body computes them as plain
+/// arithmetic. Guards `limit <= bound` for each limit they need, under the loop snapshot and
+/// before `LOOP`.
+///
+/// A body base exceeds its pre-roll value, so `scale * base + offset` exceeds the pre-roll
+/// value of the same instruction, which did not overflow. Above, the base is at most
+/// `limit - 1` (`limit` when inclusive), and `bound` keeps the form within the int range
+/// there. A base's `+ 1` under a strict back edge or bound guard is left to [`narrow`], which
+/// proves it as it is.
+///
+/// # Errors
+/// The buffer is full.
+pub(super) fn bound_affine(
+    buf: &mut IrBuf,
+    invar: IrRef,
+    phases: &[Induction],
+) -> Result<Vec<IrRef>, IrError> {
+    let mut proved: Vec<(IrRef, IrRef, i128)> = Vec::new();
+    for r in (IrRef::FIRST.0..invar.0).map(IrRef) {
+        let ins = buf.ins(r);
+        if !matches!(ins.op(), IrOp::ADDOV | IrOp::SUBOV | IrOp::MULOV) {
+            continue;
+        }
+        let mut phase = None;
+        let Some((base, scale, offset)) = affine(buf, r, |x| {
+            phase = admitted(phases, x, r).filter(|p| p.counter.step > 0);
+            phase.is_some()
+        }) else {
+            continue;
+        };
+        let Some(p) = phase else { continue };
+        let bound_guard = p.guard == IrRef::NONE_OPERAND || buf.op(p.guard) != IrOp::NE;
+        let unit_step = ins.op() == IrOp::ADDOV && (ins.ref1() == base || ins.ref2() == base);
+        if unit_step && offset == 1 && !p.inclusive && bound_guard {
+            continue;
+        }
+        // scale * (limit - 1 + inclusive) + offset <= INT_MAX
+        let (scale, offset) = (i128::from(scale), i128::from(offset));
+        let bound = (i128::from(Value::INT_MAX) - offset).div_euclid(scale) + 1
+            - i128::from(p.inclusive);
+        proved.push((r, p.limit, bound));
+    }
+    let mut limits: Vec<(IrRef, i128)> = Vec::new();
+    for &(_, limit, bound) in &proved {
+        match limits.iter_mut().find(|(l, _)| *l == limit) {
+            Some((_, b)) => *b = (*b).min(bound),
+            None => limits.push((limit, bound)),
+        }
+    }
+    let mut held = Vec::new();
+    for (limit, bound) in limits {
+        let holds = if bound >= i128::from(Value::INT_MAX) {
+            true
+        } else if let Some(k) = kint(buf, limit) {
+            i128::from(k) <= bound
+        } else if bound < i128::from(Value::INT_MIN) {
+            false
+        } else {
+            let k = buf.kint(bound as i64)?;
+            buf.emit(IrOp::LE, IrType::NIL.guarded(), limit.0, k.0)?;
+            true
+        };
+        if holds {
+            held.push(limit);
+        }
+    }
+    Ok(proved.into_iter().filter(|(_, limit, _)| held.contains(limit)).map(|(r, _, _)| r).collect())
 }
 
 /// Whether a constant or a load from an unchanged header slot keeps its value.

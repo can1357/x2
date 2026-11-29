@@ -11,7 +11,12 @@
 //!    the FOLD/CSE pipeline ([`Opt`]), forming the **loop body**. Instructions whose operands
 //!    do not change are loop-invariant and stay in the pre-roll alone; invariant guards and
 //!    loads CSE against the pre-roll, so they are hoisted out of the loop. Preheader range
-//!    guards also replace the repeated index checks of bounded counters. Each recorded
+//!    guards also replace the repeated index checks of bounded counters (`i + c` and, counting
+//!    up, `k * i + c`, under `i < n`, `i <= n` or `i != n` after `i <= n`), and one preheader
+//!    guard on the limit lets the body compute the counter's affine arithmetic unchecked
+//!    (`narrow::bound_affine`). When element stores through other typed-array views keep the
+//!    body from forwarding a load of a loop-invariant element, the loop is copied again after
+//!    preheader guards that the views' bytes are apart (`mem::views_apart`). Each recorded
 //!    snapshot is copied with substituted refs, completed by the loop snapshot's entries for
 //!    the slots it does not list (LuaJIT `loop_subst_snap`); after the first `CALLG` the frame
 //!    in memory is current and nothing is merged.
@@ -49,6 +54,7 @@ use crate::ir::{
     Field, IrBuf, IrError, IrOp, IrRef, IrType, OpClass, Operand, REF_BIAS, RangeBound, SnapEntry,
     SnapShot,
 };
+use crate::opt::mem::{self, Loc};
 use crate::opt::narrow::{self, Induction};
 use crate::opt::{Folded, Opt};
 
@@ -257,14 +263,33 @@ fn optimize_with(
     }
     // The loads copied as loads (module docs, 6): none at first.
     let mut unforwarded: Vec<u16> = Vec::new();
-    for round in 0..=CAP_ROUNDS {
-        let state = match unroll(buf, opt, invar, nsnap, &loopmap, &unforwarded, watch, fixed) {
+    // The typed-array views guarded apart before `LOOP` ([`apart_views`]): none at first,
+    // then those the first copy asks for, unless that loop fails.
+    let mut apart: Vec<(IrRef, IrRef)> = Vec::new();
+    let mut asked = false;
+    let mut round = 0;
+    loop {
+        let copy = unroll(buf, opt, invar, nsnap, &loopmap, &unforwarded, &apart, watch, fixed);
+        let state = match copy {
             Ok(state) => state,
+            Err(_) if !apart.is_empty() => {
+                loop_undo(buf, invar, looped, &loopmap);
+                apart.clear();
+                continue;
+            }
             Err(error) => {
                 loop_undo(buf, invar, looped, &loopmap);
                 return Err(error);
             }
         };
+        if !asked {
+            asked = true;
+            apart = apart_views(buf, &state);
+            if !apart.is_empty() {
+                loop_undo(buf, invar, looped, &loopmap);
+                continue;
+            }
+        }
         if round == CAP_ROUNDS {
             break;
         }
@@ -277,8 +302,73 @@ fn optimize_with(
         }
         loop_undo(buf, invar, looped, &loopmap);
         unforwarded.extend(more);
+        round += 1;
     }
     Ok(())
+}
+
+/// Most pairs of typed-array views a loop guards apart ([`apart_views`]).
+const MAX_APART: usize = 4;
+
+/// The pairs of typed-array views to guard apart before `LOOP` (`mem::views_apart`) so that
+/// the loop body `state` describes forwards its loads of loop-invariant elements: each such
+/// load it still loads, for which every store of the iteration that may write the element is
+/// an element store through another view. Empty when the iteration calls out (a call may
+/// move a buffer) and past [`MAX_APART`] pairs.
+///
+/// The guard runs once, on the pre-roll's views, so every view it names must be the same
+/// object in every iteration: its body value is the pre-roll ref itself and no `PHI` carries
+/// it. The body's copies of the stores then go through the views the guard checked.
+fn apart_views(buf: &IrBuf, state: &Unroll) -> Vec<(IrRef, IrRef)> {
+    let invar = state.invar;
+    let invariant = |r: IrRef| state.sub(r.0) == r.0 && !has(buf, r, IrType::PHI);
+    let pre_roll = || (IrRef::FIRST.0..invar.0).map(IrRef);
+    if pre_roll().any(|r| matches!(buf.op(r), IrOp::CALLS | IrOp::CALLG | IrOp::LREV)) {
+        return Vec::new();
+    }
+    let Some(stores) = pre_roll()
+        .filter(|&r| buf.op(r).is_memory_store())
+        .map(|r| mem::store_loc(buf, buf.ins(r)))
+        .collect::<Option<Vec<Loc>>>()
+    else {
+        return Vec::new();
+    };
+    let mut pairs = Vec::new();
+    for r in (invar.0 + 1..buf.nins().0).map(IrRef) {
+        let ins = buf.ins(r);
+        // An element address computed in the pre-roll: the same element in every iteration.
+        if ins.op() != IrOp::XLOAD || ins.ref1() >= invar || !invariant(ins.ref1()) {
+            continue;
+        }
+        let (Some(loc), Some(view)) = (mem::load_loc(buf, ins), mem::element_view(buf, ins.ref1()))
+        else {
+            continue;
+        };
+        if mem::lifetime(buf, ins, loc) == mem::Life::Volatile || !invariant(view) {
+            continue;
+        }
+        let mut wanted = pairs.clone();
+        let apart = stores.iter().all(|&stored| {
+            if mem::alias(buf, loc, stored) == mem::Alias::No {
+                return true;
+            }
+            let Loc::Raw { ptr, .. } = stored else { return false };
+            match mem::element_view(buf, ptr) {
+                Some(other) if other != view && invariant(other) => {
+                    let pair = (view.min(other), view.max(other));
+                    if !wanted.contains(&pair) {
+                        wanted.push(pair);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        });
+        if apart && wanted.len() <= MAX_APART {
+            pairs = wanted;
+        }
+    }
+    pairs
 }
 
 /// The loads to copy as loads so that the loop `state` describes keeps within `carried`:
@@ -382,6 +472,7 @@ fn unroll(
     nsnap: usize,
     loopmap: &[SnapEntry],
     unforwarded: &[u16],
+    apart: &[(IrRef, IrRef)],
     watch: &[IrRef],
     fixed: Option<&LiveSets>,
 ) -> Result<Unroll, LoopError> {
@@ -405,6 +496,10 @@ fn unroll(
     // Counter guards run under the loop snapshot, outside the copied iteration.
     let counters = narrow::bound_counters(buf, invar, loopmap)?;
     let induction = induction_range_bounds(buf, invar, loopmap, &counters)?;
+    let narrowed = narrow::bound_affine(buf, invar, &counters)?;
+    for &(a, b) in apart {
+        mem::views_apart(buf, a, b)?;
+    }
     if buf.nins() != invar {
         // The preheader guards and the loop body restore the same guest slots, but not
         // from the same machine locations: LOOP shuffles the loop-carried registers.
@@ -517,6 +612,13 @@ fn unroll(
                 // reads what the previous iteration stored.
                 buf.emit(op, t, op1, op2)?
             } else {
+                // Proved in the pre-roll not to overflow in the body (`narrow::bound_affine`).
+                let (op, t) = match op {
+                    IrOp::ADDOV if narrowed.contains(&IrRef(ins)) => (IrOp::ADD, t.without(IrType::GUARD)),
+                    IrOp::SUBOV if narrowed.contains(&IrRef(ins)) => (IrOp::SUB, t.without(IrType::GUARD)),
+                    IrOp::MULOV if narrowed.contains(&IrRef(ins)) => (IrOp::MUL, t.without(IrType::GUARD)),
+                    _ => (op, t),
+                };
                 match opt.emit(buf, op, t, op1, op2)? {
                     Folded::Ref(r) => r,
                     Folded::Drop => IrRef::NONE_OPERAND,
@@ -882,22 +984,32 @@ struct InductionIndex {
 }
 
 /// Prove `ABC len i` for the copied iterations of a monotone counter. A successful pre-roll
-/// includes the original `ABC` and `last < limit` (or `last > limit` when descending).
-/// In the body, the index is the value from the last successful back edge, not the newly
-/// computed update that might fail its loop condition.
+/// includes the original `ABC` and `last < limit` (or `last > limit` when descending; `<=`
+/// and `>=` for an inclusive phase). In the body, the index is the value from the last
+/// successful back edge, not the newly computed update that might fail its loop condition.
+///
+/// An index is a phase base plus a constant shift, or for an ascending counter also
+/// `scale * base + offset` through checked arithmetic ([`narrow::affine`]). A body base exceeds
+/// its pre-roll value, so the pre-roll's own successful `ABC` of a scaled index bounds its
+/// copies below; above, `scale * limit` plus the largest reach is guarded against the length.
 fn induction_range_bounds(
     buf: &mut IrBuf,
     invar: IrRef,
     loopmap: &[SnapEntry],
     phases: &[Induction],
 ) -> Result<Vec<InductionIndex>, IrError> {
-    // One pair of endpoint guards per (counter, limit, length), not per recorded access.
+    // One pair of endpoint guards per (counter, limit, length, scale), not per recorded access.
     struct Endpoints {
         phase: Induction,
         len: IrRef,
+        scale: i64,
+        /// The least shift (scale 1) and its index.
         low: i64,
-        high: i64,
         low_index: IrRef,
+        /// The largest index, relative to `scale * limit`, plus one.
+        high: i64,
+        /// Every index is a base or checked arithmetic on one: exact in every iteration.
+        exact: bool,
     }
     let mut groups = Vec::<Endpoints>::new();
     let mut covered = Vec::new();
@@ -911,66 +1023,95 @@ fn induction_range_bounds(
         }
         let (len, index) = (ins.ref1(), ins.ref2());
         let Some(key) = int_index(buf, index) else { continue };
-        let admitted = |base| phases.iter().find(|p| p.base == base && p.guard < r);
-        let Some((&phase, shift)) = admitted(key).map(|p| (p, 0)).or_else(|| {
+        let admitted = |base| narrow::admitted(phases, base, r);
+        let shifted = admitted(key).map(|p| (p, 1, 0)).or_else(|| {
             let (base, shift) = narrow::index_shift(buf, key)?;
-            Some((admitted(base)?, shift))
-        }) else { continue };
+            Some((admitted(base)?, 1, shift))
+        });
+        let scaled = || {
+            let mut phase = None;
+            let (_, scale, offset) = narrow::affine(buf, key, |x| {
+                phase = admitted(x).filter(|p| p.counter.step > 0);
+                phase.is_some()
+            })?;
+            (scale > 1).then_some((phase?, scale, offset))
+        };
+        let Some((phase, scale, shift)) = shifted.or_else(scaled) else { continue };
+        let exact = scale > 1 || admitted(key).is_some() || buf.ty(key).is_guard();
+        let inclusive = i64::from(phase.inclusive);
+        let tests_len = narrow::exact_wide(buf, phase.limit) == Some(len);
+        // The largest base is `limit - 1 + inclusive` (ascending).
+        let reach = shift + 1 - scale + scale * inclusive;
         if -shift > abi::Value::INT_MAX
-            || (phase.counter.step > 0 && shift > 0 && narrow::exact_wide(buf, phase.limit) == Some(len))
+            || (phase.counter.step > 0 && tests_len && (scale > 1 || reach > 0))
             || (phase.counter.step < 0
-                && narrow::integer_constant(buf, phase.limit).is_some_and(|k| k + 1 + shift < 0))
+                && narrow::integer_constant(buf, phase.limit)
+                    .is_some_and(|k| k + 1 - inclusive + shift < 0))
         {
             continue; // A known endpoint guard would always fail.
         }
+        // Descending, the lower end is the least shift past an inclusive limit.
+        let low = if phase.counter.step > 0 { shift } else { shift - inclusive };
         if let Some(g) = groups.iter_mut().find(|g| {
-            g.len == len && g.phase.counter.last == phase.counter.last && g.phase.limit == phase.limit
+            g.len == len
+                && g.scale == scale
+                && g.phase.counter.last == phase.counter.last
+                && g.phase.limit == phase.limit
         }) {
-            if shift < g.low {
-                g.low = shift;
+            if low < g.low {
+                g.low = low;
                 g.low_index = index;
             }
-            g.high = g.high.max(shift);
+            g.high = g.high.max(reach);
+            g.exact &= exact;
         } else if narrow::invariant_length(buf, invar, loopmap, len) {
-            groups.push(Endpoints { phase, len, low: shift, high: shift, low_index: index });
+            groups.push(Endpoints { phase, len, scale, low, low_index: index, high: reach, exact });
         } else {
             continue;
         }
         covered.push(InductionIndex { key, len, after: phase.guard });
     }
 
-    for Endpoints { phase, len, low, high, low_index } in groups {
+    for Endpoints { phase, len, scale, low, low_index, high, exact } in groups {
         let Induction { counter, limit, .. } = phase;
         let ascending = counter.step > 0;
         let mut members = [IrRef::NONE_OPERAND; 8];
         if ascending {
-            // Every admitted base is >= the closing counter in the pre-roll. In particular
-            // this lower bound is mathematical even for a plain negative index shift.
+            // A body base exceeds its pre-roll value: an exact index exceeds the one its
+            // pre-roll ABC checked. Otherwise every admitted base is >= the closing counter in
+            // the pre-roll; this lower bound is mathematical even for a plain negative shift.
             let bases = [counter.first, counter.last, low_index];
-            if low != 0 || !narrow::dominated_nonnegative(buf, invar, bases) {
+            if !exact && (low != 0 || !narrow::dominated_nonnegative(buf, invar, bases)) {
                 let floor = buf.kint(-low)?;
                 members[0] = buf.emit(IrOp::GE, IrType::NIL.guarded(), counter.last.0, floor.0)?;
             }
-            // base < limit, so base + high < limit + high. Both are 47-bit operands;
-            // compute the endpoint in i64, never as a potentially wrapping guest int.
-            // If the loop tests the length itself, high <= 0 is already covered.
+            // base <= limit - 1 + inclusive, so scale * base + shift < scale * limit + high.
+            // Both are 47-bit operands; compute the endpoint in i64, never as a potentially
+            // wrapping guest int. If the loop tests the length itself, high <= 0 is already
+            // covered.
             if narrow::exact_wide(buf, limit) != Some(len) {
                 let upper = if let Some(k) = narrow::integer_constant(buf, limit) {
-                    buf.ki64(k + high)?
+                    buf.ki64(k * scale + high)?
                 } else {
                     let wide = conv_mode(IrType::INT, IrType::I64);
-                    let limit = buf.emit(IrOp::CONV, IrType::I64, limit.0, wide)?;
-                    if high == 0 { limit } else {
-                        let delta = buf.ki64(high)?;
-                        buf.emit(IrOp::ADD, IrType::I64, limit.0, delta.0)?
+                    let mut upper = buf.cse(IrOp::CONV, IrType::I64, limit.0, wide)?;
+                    if scale != 1 {
+                        let scale = buf.ki64(scale)?;
+                        upper = buf.emit(IrOp::MUL, IrType::I64, upper.0, scale.0)?;
                     }
+                    if high != 0 {
+                        let delta = buf.ki64(high)?;
+                        upper = buf.emit(IrOp::ADD, IrType::I64, upper.0, delta.0)?;
+                    }
+                    upper
                 };
                 members[1] = buf.emit(IrOp::ULE, IrType::NIL.guarded(), upper.0, len.0)?;
             }
         } else {
             // Every pre-roll phase precedes every copied phase. The successful ABC of
             // the largest shift therefore covers all their upper ends. base > limit gives
-            // base + low >= limit + 1 + low; guard this before relying on a plain shift.
+            // base + low >= limit + 1 + low (base >= limit past an inclusive limit, which
+            // `low` counts in); guard this before relying on a plain shift.
             let floor = -1 - low;
             if !limit.is_const() && floor > abi::Value::INT_MIN {
                 let floor = buf.kint(floor)?;

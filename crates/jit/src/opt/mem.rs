@@ -18,6 +18,9 @@
 //! the items of dict entries; an `ArrayBuffer`'s bytes, addressed from `backing.data`, lie
 //! outside the collected heap and overlap only raw memory). Two raw addresses
 //! that are one base plus different constants are disjoint when their bytes do not overlap.
+//! Elements of two typed-array views are disjoint after a guard that the views' byte spans do
+//! not overlap ([`views_apart`]) with no `CALLS`/`CALLG` since: views of one buffer may
+//! overlap, so only that guard, never the views being two refs, tells them apart.
 //! Fields alias only with the same field id (objects never have two layouts), inline values
 //! only with the same index; then the objects decide ([`obj_alias`]): the same
 //! ref must alias; different exact heap kinds, different object constants, two different
@@ -454,6 +457,126 @@ fn class_may_change(buf: &IrBuf, first: IrRef, last: IrRef) -> bool {
         })
 }
 
+/// The typed-array view whose element raw address `ptr` addresses.
+///
+/// `ptr` derives through `ADD`s and `AREF`s from the view's first element, `ADD (FLOAD (FLOAD
+/// v jsta.cell) backing.data) (FLOAD v jsta.byte_offset)`. The recorder adds only an element
+/// index checked against `jsta.length` to it (record/js/typed.rs `element`), so the access lies
+/// inside the view's bytes, `[byte_offset, byte_end)` from its buffer's data.
+pub fn element_view(buf: &IrBuf, mut ptr: IrRef) -> Option<IrRef> {
+    let field = |r: IrRef, field: Field| {
+        let ins = buf.ins(r);
+        (!r.is_const() && ins.op() == IrOp::FLOAD && ins.op2 == field as u16).then(|| ins.ref1())
+    };
+    for _ in 0..4 {
+        if ptr.is_const() {
+            return None;
+        }
+        let ins = buf.ins(ptr);
+        if !matches!(ins.op(), IrOp::ADD | IrOp::AREF) || ins.t.base() != IrType::PTR {
+            return None;
+        }
+        if ins.op() == IrOp::ADD
+            && let Some(view) = field(ins.ref2(), Field::JsTaByteOffset)
+            && field(ins.ref1(), Field::BackingData)
+                .and_then(|cell| field(cell, Field::JsTaCell))
+                == Some(view)
+        {
+            return Some(view);
+        }
+        ptr = ins.ref1();
+    }
+    None
+}
+
+// The span guards read `backing.data` as an integer: the cell's first word.
+const _: () = assert!(Field::BackingData.offset() == 0);
+
+/// `ADD (XLOAD (FLOAD view jsta.cell)) (FLOAD view field)`: the address of a view's first byte
+/// (`jsta.byte_offset`) or of the byte past its last (`jsta.byte_end`), as an `i64`.
+fn span_end(buf: &IrBuf, r: IrRef, view: IrRef, field: Field) -> bool {
+    let loads = |r: IrRef, op: IrOp| !r.is_const() && buf.op(r) == op;
+    if !loads(r, IrOp::ADD) {
+        return false;
+    }
+    let (word, end) = (buf.ins(r).ref1(), buf.ins(r).ref2());
+    let fload = |r: IrRef, field: Field| {
+        loads(r, IrOp::FLOAD) && buf.ins(r).ref1() == view && buf.ins(r).op2 == field as u16
+    };
+    loads(word, IrOp::XLOAD)
+        && buf.ty(word).base() == IrType::I64
+        && fload(buf.ins(word).ref1(), Field::JsTaCell)
+        && fload(end, field)
+}
+
+/// The guard [`views_apart`] emits for two views, before `at`: `GE (MAX first_a first_b) (MIN
+/// end_a end_b)` over their byte spans ([`span_end`]), with no `CALLS`/`CALLG` anywhere after
+/// it. Spans move only at calls (a resize, transfer or detach), and the trace reloads the
+/// backing data after a call.
+fn spans_apart(buf: &IrBuf, a: IrRef, b: IrRef, at: IrRef) -> bool {
+    let calls = buf.chain(IrOp::CALLS).max(buf.chain(IrOp::CALLG));
+    let pair = |r: IrRef, op: IrOp, field: Field| {
+        if r.is_const() || buf.op(r) != op {
+            return false;
+        }
+        let (x, y) = (buf.ins(r).ref1(), buf.ins(r).ref2());
+        (span_end(buf, x, a, field) && span_end(buf, y, b, field))
+            || (span_end(buf, x, b, field) && span_end(buf, y, a, field))
+    };
+    let mut r = buf.chain(IrOp::GE).0;
+    while r > calls.0 {
+        let ins = buf.ins(IrRef(r));
+        if r < at.0
+            && ins.t.is_guard()
+            && pair(ins.ref1(), IrOp::MAX, Field::JsTaByteOffset)
+            && pair(ins.ref2(), IrOp::MIN, Field::JsTaByteEnd)
+        {
+            return true;
+        }
+        r = ins.prev;
+    }
+    false
+}
+
+/// Whether the elements at raw addresses `pa` and `pb` belong to two views whose byte spans
+/// a guard before `at` proved apart ([`spans_apart`]). Views of one buffer, of overlapping
+/// buffers or of one object under two refs fail that guard.
+fn elements_apart(buf: &IrBuf, pa: IrRef, pb: IrRef, at: IrRef) -> bool {
+    if buf.regsp_mode() {
+        // (The instruction chains are gone.)
+        return false;
+    }
+    match (element_view(buf, pa), element_view(buf, pb)) {
+        (Some(a), Some(b)) => a != b && spans_apart(buf, a, b, at),
+        _ => false,
+    }
+}
+
+/// Guards that the byte spans of the typed-array views `a` and `b` do not overlap
+/// ([`spans_apart`]), so that no element store through one writes an element of the other.
+/// Before `LOOP` the caller names only views the loop does not change (no `PHI`, body value
+/// the ref itself): the body's copies of the accesses it covers go through the same views.
+///
+/// # Errors
+/// The buffer is full.
+pub fn views_apart(buf: &mut IrBuf, a: IrRef, b: IrRef) -> Result<(), IrError> {
+    let mut span = |view: IrRef| -> Result<(IrRef, IrRef), IrError> {
+        let cell = buf.cse(IrOp::FLOAD, IrType::PTR, view.0, Field::JsTaCell as u16)?;
+        let data = buf.emit(IrOp::XLOAD, IrType::I64, cell.0, 3)?;
+        let first = buf.cse(IrOp::FLOAD, IrType::I64, view.0, Field::JsTaByteOffset as u16)?;
+        let end = buf.cse(IrOp::FLOAD, IrType::I64, view.0, Field::JsTaByteEnd as u16)?;
+        let first = buf.emit(IrOp::ADD, IrType::I64, data.0, first.0)?;
+        let end = buf.emit(IrOp::ADD, IrType::I64, data.0, end.0)?;
+        Ok((first, end))
+    };
+    let (first_a, end_a) = span(a)?;
+    let (first_b, end_b) = span(b)?;
+    let first = buf.emit(IrOp::MAX, IrType::I64, first_a.0, first_b.0)?;
+    let end = buf.emit(IrOp::MIN, IrType::I64, end_a.0, end_b.0)?;
+    buf.emit(IrOp::GE, IrType::NIL.guarded(), first.0, end.0)?;
+    Ok(())
+}
+
 /// Whether a guard `NE a b` (either order) lies before `at`.
 fn guarded_distinct(buf: &IrBuf, a: IrRef, b: IrRef, at: IrRef) -> bool {
     let floor = a.0.max(b.0);
@@ -666,6 +789,12 @@ pub fn alias_at(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>) -> Alias {
             let ((ba, oa), (bb, ob)) = (raw_parts(buf, pa), raw_parts(buf, pb));
             let (ra, rb) = (region(buf, ba), region(buf, bb));
             if ra != Region::Unknown && rb != Region::Unknown && ra != rb {
+                return Alias::No;
+            }
+            if ra == Region::ByteBuffer
+                && rb == Region::ByteBuffer
+                && at.is_some_and(|at| elements_apart(buf, pa, pb, at))
+            {
                 return Alias::No;
             }
             match (oa, ob) {
