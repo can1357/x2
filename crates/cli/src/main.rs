@@ -32,8 +32,6 @@
     any(target_arch = "aarch64", target_arch = "x86_64"),
 ))]
 mod crash;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod huge_text;
 mod profile;
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
@@ -163,8 +161,6 @@ fn main() -> ExitCode {
         any(target_arch = "aarch64", target_arch = "x86_64"),
     ))]
     crash::install();
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    huge_text::install();
     // Keeps the C API symbols extensions resolve at load time alive through LTO.
     std::hint::black_box(&capi::exports::KEEP);
     // Likewise the Node-API and libuv symbols addons resolve (`napi/exports.*`).
