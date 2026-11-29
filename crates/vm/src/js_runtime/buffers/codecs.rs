@@ -252,16 +252,9 @@ fn scalars(text: Gc<Str>) -> impl Iterator<Item = (char, usize)> {
 /// The UTF-8 encoding of a JS string.
 pub(in crate::js_runtime) fn utf8_of(rt: &mut Rt, text: Gc<Str>) -> PyResult<Vec<u8>> {
     let mut out = Vec::new();
-    match string::utf8_into(text, &mut out) {
-        Some(Ok(())) => Ok(out),
-        Some(Err(_)) => Err(rt.raise(Exc::MemoryError, ErrArg::Empty)),
-        None => {
-            out.clear();
-            for (scalar, _) in scalars(text) {
-                out.extend_from_slice(scalar.encode_utf8(&mut [0; 4]).as_bytes());
-            }
-            Ok(out)
-        }
+    match string::utf8_lossy_into(text, &mut out) {
+        Ok(()) => Ok(out),
+        Err(_) => Err(rt.raise(Exc::MemoryError, ErrArg::Empty)),
     }
 }
 
@@ -371,12 +364,7 @@ fn utf8_complete_length(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value
 
 fn utf8_byte_length(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = text_arg(rt, args, 0)?;
-    let length = if string::is_ascii(text) {
-        string::len(text)
-    } else {
-        scalars(text).map(|(scalar, _)| scalar.len_utf8()).sum()
-    };
-    Ok(int_value(length as i64))
+    Ok(int_value(string::utf8_length(text) as i64))
 }
 
 // ---------------------------------------------------------------------------------------

@@ -90,29 +90,13 @@ fn quote_into(out: &mut Text, text: Gc<Str>) {
 /// [`quote_into`] for a string that needs escapes or is not ASCII.
 #[inline(never)]
 fn quote_escaped(out: &mut Text, text: Gc<Str>) {
-    fn point(out: &mut Text, c: u32) {
-        if let Some(escape) = json::short_escape(c) {
-            out.ascii(&[b'\\', escape]);
-        } else if c < 0x20 || (0xd800..=0xdfff).contains(&c) {
-            unit_escape(out, c);
-        } else {
-            out.push_char(char::from_u32(c).expect("Unicode scalar"));
-        }
-    }
     out.byte(b'"');
-    if let Some(bytes) = string::narrow_units(&text) {
-        json::narrow_runs(bytes, |run, c| {
-            out.ascii(run.as_bytes());
-            if let Some(c) = c { point(out, u32::from(c)); }
-        });
+    if let Some(units) = string::narrow_units(&text) {
+        out.quote_units(units);
+    } else if let Some(units) = string::ucs2_units(&text) {
+        out.quote_units(units);
     } else {
-        let mut points = string::code_points(text).peekable();
-        while let Some(mut c) = points.next() {
-            if (0xd800..=0xdbff).contains(&c) && points.peek().is_some_and(|v| (0xdc00..=0xdfff).contains(v)) {
-                c = 0x10000 + ((c - 0xd800) << 10) + (points.next().unwrap() - 0xdc00);
-            }
-            point(out, c);
-        }
+        out.quote_units(string::ucs4_units(&text).expect("width-4 units"));
     }
     out.byte(b'"');
 }

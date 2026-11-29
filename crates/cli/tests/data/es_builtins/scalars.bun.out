@@ -1,0 +1,30 @@
+true true true  0 0  "" 2
+true true true 61 1 1 61 "a" 3
+false true false fffd 3 3 efbfbd "\ud83d" 8
+false true false fffd 3 3 efbfbd "\ude0a" 8
+false true false fffd 78 4 4 efbfbd78 "\ud83dx" 9
+false true false 78 fffd 4 4 78efbfbd "x\ude0a" 9
+false true false fffd fffd 6 6 efbfbdefbfbd "\ude0a\ud83d" 14
+true true true 1f60a 4 4 f09f988a "😊" 4
+false true false 1f60a fffd 7 7 f09f988aefbfbd "😊\ude0a" 10
+false true false fffd 1f60a 7 7 efbfbdf09f988a "\ud83d😊" 10
+false true false e9 fffd 5 5 c3a9efbfbd "é\ud83d" 9
+false true false 2500 fffd 2502 9 9 e29480efbfbde29482 "─\ude0a│" 10
+false true false 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 2500 fffd 37 37 616161616161e29480efbfbd "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa─\ud83d" 40
+false true false 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 fffd 2500 38 38 616161616161efbfbde29480 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ud83d─" 41
+true true true 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 1f60a 2500 70 70 6161616161f09f988ae29480 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😊─" 68
+false true false 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 2500 fffd 69 69 616161616161e29480efbfbd "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa─\ud83d" 72
+false true false 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 61 fffd 2500 70 70 616161616161efbfbde29480 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\ude0a─" 73
+true true true 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 2500 1f60a 78 215 215 80e29480e29480f09f988a78 "──────────────────────────────────────────────────────────────────────😊x" 75
+true true true f015 20 e0b0 20 256d 2500 256e 20 1f60a 20 2728 26 26 e295ae20f09f988a20e29ca8 "  ╭─╮ 😊 ✨" 14
+true true true 0 1f 7f 22 5c 8 c a d 9 2500 13 13 1f7f225c080c0a0d09e29480 "\u0000\u001f\"\\\b\f\n\r\t─" 30
+true true true 61 61 61 7f 2500 61 61 61 61 61 12 12 6161617fe294806161616161 "aaa─aaaaa" 12
+false true false fffd 10fc00 fffd 10 10 efbfbdf48fb080efbfbd "\ud800􏰀\udfff" 16
+{"é":1,"box":"─│╭","nerd":"","emoji":"😊","lone":"\ud83d","keys":{"😊":["\ude0a","ok"]}} 89 274
+{
+─"a": "é",
+─"b": "😊"
+} 25 true
+{"é":"x","c":"\ud83d"} 22 true
+{"a":"é"} 21
+{"a":"é"} true 9

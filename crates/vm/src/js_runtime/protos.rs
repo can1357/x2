@@ -2231,39 +2231,14 @@ fn is_regexp_like(rt: &mut Rt, value: Value) -> PyResult<bool> {
 }
 
 /// Whether `units` holds no lone surrogate.
-fn well_formed(units: &[u16]) -> bool {
-    char::decode_utf16(units.iter().copied()).all(|unit| unit.is_ok())
-}
-
 fn string_is_well_formed(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = this_str(rt, args)?;
-    if string::unit_width(text) == 1 {
-        return Ok(Value::TRUE);
-    }
-    Ok(Value::from_bool(well_formed(&utf16_units(text))))
+    Ok(Value::from_bool(string::lone_surrogate(text).is_none()))
 }
 
 fn string_to_well_formed(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let text = this_str(rt, args)?;
-    if string::unit_width(text) == 1 {
-        return Ok(text.value(rt));
-    }
-    let units = utf16_units(text);
-    if well_formed(&units) {
-        return Ok(text.value(rt));
-    }
-    let fixed: Vec<u16> = char::decode_utf16(units.iter().copied())
-        .flat_map(|unit| {
-            let mut buffer = [0_u16; 2];
-            let encoded = unit.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf16(&mut buffer);
-            let mut pair = [None, None];
-            for (slot, &unit) in pair.iter_mut().zip(encoded.iter()) {
-                *slot = Some(unit);
-            }
-            pair.into_iter().flatten()
-        })
-        .collect();
-    from_utf16(rt, &fixed)
+    string::to_well_formed(rt, text)
 }
 
 /// `CreateHTML(this, tag, attribute, value)` (Annex B.2.2.2.1): `<tag attribute="value">S</tag>`

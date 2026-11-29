@@ -5,7 +5,7 @@ use std::io::{self, Write};
 pub mod number;
 mod text;
 
-pub use text::{NUMBER_ROOM, Text, format_i64, write_js_number};
+pub use text::{CodeUnit, NUMBER_ROOM, Text, format_i64, write_js_number};
 
 /// Streams a UTF-8 string as a quoted JSON token, without allocating an escaped copy.
 ///

@@ -2,10 +2,10 @@
 //!
 //! Encoders append many short pieces (punctuation, property names, number spellings). Each
 //! append tests the spare capacity once and copies without a call into `memcpy`, and the
-//! finished text becomes a string without a UTF-8 or ASCII scan: [`Text`] records whether
-//! anything outside ASCII was written.
+//! finished text becomes a string without a UTF-8 or ASCII scan: [`Text`] records the
+//! largest character written and how many characters the bytes hold.
 
-use core::ptr;
+use core::{ptr, slice};
 
 use abi::Value;
 
@@ -154,17 +154,93 @@ pub fn format_i64(n: i64, buffer: &mut [u8; 20]) -> &[u8] {
     &buffer[at..]
 }
 
-/// JSON text under construction: UTF-8 bytes, and whether any of them is outside ASCII.
+/// JSON text under construction: UTF-8 bytes, their largest character and their count.
 #[derive(Clone, Default)]
 pub struct Text {
     bytes: Vec<u8>,
-    non_ascii: bool,
+    /// The largest character written, or [`UNKNOWN_TOP`] once a truncation removed text
+    /// outside ASCII.
+    top: u32,
+    /// The bytes that continue a character: the byte length less the character count.
+    continuations: usize,
+}
+
+/// [`Text::top`] when it is no longer known.
+const UNKNOWN_TOP: u32 = u32::MAX;
+
+/// A stored code unit of a string ([`Text::quote_units`]): `u8`, `u16` or `u32`.
+pub trait CodeUnit: Copy + Into<u32> {
+    /// The units in a `u64`.
+    const LANES: usize;
+    /// One in the lowest bit of each lane of a word of units.
+    const ONES: u64;
+    /// The top bit of each lane.
+    const SIGNS: u64 = Self::ONES << (64 / Self::LANES - 1);
+    /// The bits of each lane from 0x80 up.
+    const WIDE: u64 = Self::ONES * ((u64::MAX >> (64 - 64 / Self::LANES)) & !0x7F);
+
+    /// The first [`Self::LANES`] of `units` (at least that many), the first in the low lane.
+    fn word(units: &[Self]) -> u64;
+}
+
+impl CodeUnit for u8 {
+    const LANES: usize = 8;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+
+    #[inline(always)]
+    fn word(units: &[Self]) -> u64 {
+        u64::from_le_bytes(*units.first_chunk().expect("a word of units"))
+    }
+}
+
+impl CodeUnit for u16 {
+    const LANES: usize = 4;
+    const ONES: u64 = 0x0001_0001_0001_0001;
+
+    #[inline(always)]
+    fn word(units: &[Self]) -> u64 {
+        let &[a, b, c, d] = units.first_chunk().expect("a word of units");
+        u64::from(a) | (u64::from(b) << 16) | (u64::from(c) << 32) | (u64::from(d) << 48)
+    }
+}
+
+impl CodeUnit for u32 {
+    const LANES: usize = 2;
+    const ONES: u64 = 0x0000_0001_0000_0001;
+
+    #[inline(always)]
+    fn word(units: &[Self]) -> u64 {
+        let &[a, b] = units.first_chunk().expect("a word of units");
+        u64::from(a) | (u64::from(b) << 32)
+    }
+}
+
+/// The number of leading `units` that a JSON string literal holds unchanged
+/// ([`crate::json::plain`]), tested a word of units at a time.
+#[inline(always)]
+fn plain_prefix<U: CodeUnit>(units: &[U]) -> usize {
+    // Borrows only set spurious bits in lanes after the first that matches.
+    let zero = |word: u64| word.wrapping_sub(U::ONES) & !word & U::SIGNS;
+    let mut index = 0;
+    while index + U::LANES <= units.len() {
+        let word = U::word(&units[index..]);
+        let control = word.wrapping_sub(U::ONES * 0x20) & !word & U::SIGNS;
+        let special = zero(word ^ (U::ONES * u64::from(b'"')))
+            | zero(word ^ (U::ONES * u64::from(b'\\')))
+            | zero(word ^ (U::ONES * 0x7F));
+        let hit = (word & U::WIDE) | control | special;
+        if hit != 0 {
+            return index + hit.trailing_zeros() as usize / (64 / U::LANES);
+        }
+        index += U::LANES;
+    }
+    index + units[index..].iter().take_while(|&&unit| crate::json::plain(unit.into())).count()
 }
 
 impl Text {
     /// Empty text with room for `capacity` bytes.
     pub fn with_capacity(capacity: usize) -> Self {
-        Self { bytes: Vec::with_capacity(capacity), non_ascii: false }
+        Self { bytes: Vec::with_capacity(capacity), top: 0, continuations: 0 }
     }
 
     /// The length in bytes.
@@ -179,7 +255,7 @@ impl Text {
 
     /// Whether every byte is ASCII.
     pub const fn is_ascii(&self) -> bool {
-        !self.non_ascii
+        self.top < 0x80
     }
 
     /// The text written so far.
@@ -192,13 +268,19 @@ impl Text {
     /// Shortens the text to `len` bytes, a length it had before.
     pub fn truncate(&mut self, len: usize) {
         assert!(self.as_str().is_char_boundary(len));
+        let removed = &self.bytes[len..];
+        if !removed.is_ascii() {
+            self.continuations -= removed.iter().filter(|&&byte| byte & 0xC0 == 0x80).count();
+            self.top = UNKNOWN_TOP;
+        }
         self.bytes.truncate(len);
     }
 
     /// Removes everything.
     pub fn clear(&mut self) {
         self.bytes.clear();
-        self.non_ascii = false;
+        self.top = 0;
+        self.continuations = 0;
     }
 
     /// Ensures room for `extra` more bytes.
@@ -250,7 +332,12 @@ impl Text {
     /// Appends text.
     #[inline]
     pub fn push_str(&mut self, text: &str) {
-        self.non_ascii |= !text.is_ascii();
+        if !text.is_ascii() {
+            for c in text.chars() {
+                self.top = self.top.max(u32::from(c));
+                self.continuations += c.len_utf8() - 1;
+            }
+        }
         self.raw(text.as_bytes());
     }
 
@@ -260,15 +347,93 @@ impl Text {
         if c.is_ascii() {
             self.byte(c as u8);
         } else {
-            self.non_ascii = true;
+            self.top = self.top.max(u32::from(c));
+            self.continuations += c.len_utf8() - 1;
             self.raw(c.encode_utf8(&mut [0; 4]).as_bytes());
         }
     }
 
     /// Appends all of `other`.
     pub fn append(&mut self, other: &Self) {
-        self.non_ascii |= other.non_ascii;
+        self.top = self.top.max(other.top);
+        self.continuations += other.continuations;
         self.raw(&other.bytes);
+    }
+
+    /// Appends the stored code points `units` of a string as the body of an ECMA-262
+    /// `QuoteJSONString` (without the quotes): the short escapes, `\u00XX` for other
+    /// controls, `\uXXXX` for a lone surrogate, and every other character as itself. Two
+    /// stored surrogate halves in a row are one character.
+    pub fn quote_units<U: CodeUnit>(&mut self, units: &[U]) {
+        /// Units encoded per capacity check: each writes at most six bytes (`\uXXXX`).
+        const CHUNK: usize = 128;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let (mut index, mut top, mut continuations) = (0, self.top, self.continuations);
+        while index < units.len() {
+            let end = (index + CHUNK).min(units.len());
+            self.reserve((end - index) * 6);
+            let len = self.bytes.len();
+            let mut written = 0;
+            // SAFETY: `reserve` made room for six bytes per unit before `end`; a unit writes
+            // at most six, a stored pair (two units, possibly ending past `end`) four.
+            unsafe {
+                let out = self.bytes.as_mut_ptr().add(len);
+                while index < end {
+                    // Runs of special units, such as box drawing, skip the word scan.
+                    if crate::json::plain(units[index].into()) {
+                        let run = &units[index..index + plain_prefix(&units[index..end])];
+                        if size_of::<U>() == 1 {
+                            copy_bytes(slice::from_raw_parts(run.as_ptr().cast::<u8>(), run.len()), out.add(written));
+                        } else {
+                            for (offset, &unit) in run.iter().enumerate() {
+                                out.add(written + offset).write(unit.into() as u8);
+                            }
+                        }
+                        index += run.len();
+                        written += run.len();
+                        if index == end {
+                            break;
+                        }
+                    }
+                    let mut c = units[index].into();
+                    index += 1;
+                    if c < 0x80 {
+                        if let Some(escape) = crate::json::short_escape(c) {
+                            out.add(written).cast::<[u8; 2]>().write_unaligned([b'\\', escape]);
+                            written += 2;
+                        } else if c < 0x20 {
+                            let digit = |shift: u32| HEX[((c >> shift) & 15) as usize];
+                            out.add(written).cast::<[u8; 6]>().write_unaligned([b'\\', b'u', b'0', b'0', digit(4), digit(0)]);
+                            written += 6;
+                        } else {
+                            // DEL needs no escape.
+                            out.add(written).write(c as u8);
+                            written += 1;
+                        }
+                        continue;
+                    }
+                    if c.wrapping_sub(0xD800) < 0x800 {
+                        let low = units.get(index).map_or(0, |&low| low.into());
+                        if c < 0xDC00 && (0xDC00..0xE000).contains(&low) {
+                            c = 0x1_0000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+                            index += 1;
+                        } else {
+                            let digit = |shift: u32| HEX[((c >> shift) & 15) as usize];
+                            out.add(written).cast::<[u8; 6]>().write_unaligned([b'\\', b'u', b'd', digit(8), digit(4), digit(0)]);
+                            written += 6;
+                            continue;
+                        }
+                    }
+                    let size = string::put_scalar(c, out.add(written));
+                    written += size;
+                    continuations += size - 1;
+                    top = top.max(c);
+                }
+                self.bytes.set_len(len + written);
+            }
+        }
+        self.top = top;
+        self.continuations = continuations;
     }
 
     /// Appends the decimal spelling of `n`.
@@ -319,23 +484,55 @@ impl Text {
         true
     }
 
-    /// The finished text as a string, copied once and scanned only if it is not ASCII.
+    /// The finished text as a string, copied once, scanned only if a truncation removed
+    /// text outside ASCII.
     ///
     /// # Errors
     /// Allocation failure.
     pub fn finish(&self, rt: &mut Rt) -> PyResult<Value> {
-        if self.non_ascii {
-            string::from_str(rt, self.as_str())
-        } else {
+        match self.top {
             // SAFETY: nothing outside ASCII was written.
-            unsafe { string::from_ascii_unchecked(rt, &self.bytes) }
+            0..0x80 => unsafe { string::from_ascii_unchecked(rt, &self.bytes) },
+            UNKNOWN_TOP => string::from_str(rt, self.as_str()),
+            // SAFETY: every append counted its characters and raised `top` to its largest.
+            top => unsafe { string::from_str_extent(rt, self.as_str(), self.bytes.len() - self.continuations, top) },
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Text, format_i64};
+    use super::{CodeUnit, Text, format_i64, plain_prefix};
+
+    /// [`plain_prefix`] stops at the first unit that is not plain, wherever it falls in a
+    /// word and whatever follows it.
+    fn plain_prefix_matches<U: CodeUnit + TryFrom<u32>>() {
+        let specials = [0, 0x1F, 0x22, 0x5C, 0x7F, 0x80, 0xFF, 0x100, 0x2500, 0xD800, 0xFFFF, 0x1_0000, 0x10_FFFF];
+        for &special in &specials {
+            let Ok(special) = U::try_from(special) else { continue };
+            for len in 0..20 {
+                for at in 0..=len {
+                    let mut units: Vec<U> = (0..len).filter_map(|i| U::try_from(0x20 + (i as u32 % 2) * 0x5D).ok()).collect();
+                    if at < len {
+                        units[at] = special;
+                        // A later unit that borrows must not move the answer.
+                        if at + 1 < len {
+                            units[at + 1] = U::try_from(0).ok().expect("zero unit");
+                        }
+                    }
+                    let expected = units.iter().take_while(|&&unit| crate::json::plain(unit.into())).count();
+                    assert_eq!(plain_prefix(&units), expected, "len {len} at {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_prefix_in_every_width() {
+        plain_prefix_matches::<u8>();
+        plain_prefix_matches::<u16>();
+        plain_prefix_matches::<u32>();
+    }
 
     #[test]
     fn integers_and_short_copies() {

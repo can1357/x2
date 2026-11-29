@@ -22,6 +22,7 @@ mod case;
 mod codecs;
 mod fold_eq;
 mod methods;
+mod scalars;
 mod search;
 mod split;
 mod utf16;
@@ -30,6 +31,8 @@ pub(crate) use codecs::name_capi;
 pub use codecs::{builtin_utf8, encode, encode_builtin};
 pub use case::change_case;
 pub use fold_eq::{CaseMap, case_eq, latin1_case_eq, slice_eq};
+pub(crate) use scalars::put_scalar;
+pub use scalars::{lone_surrogate, to_well_formed, utf8_length, utf8_lossy_into};
 pub use search::count_range;
 pub use split::{join_parts, split_units, split_word_count};
 
@@ -958,20 +961,78 @@ fn build_utf8(rt: &mut Rt, input: &str, length: usize, maximum: u32) -> PyResult
         } else {
             match text.width() {
                 1 => write_narrow_utf8(data, length, bytes),
-                2 => {
-                    for (index, ch) in input.chars().enumerate() {
-                        data.cast::<u16>().add(index).write(u32::from(ch) as u16);
-                    }
-                }
-                _ => {
-                    for (index, ch) in input.chars().enumerate() {
-                        data.cast::<u32>().add(index).write(u32::from(ch));
-                    }
-                }
+                2 => write_wide_from_utf8(data.cast::<u16>(), bytes),
+                _ => write_wide_from_utf8(data.cast::<u32>(), bytes),
             }
         }
     }
     Ok(text.value(rt))
+}
+
+/// [`from_str`] when the caller has counted the code points of `input` and knows the
+/// largest: no scan of `input`.
+///
+/// # Safety
+/// `input` holds exactly `length` characters, the largest of them `maximum`: the storage is
+/// sized and its width chosen from these.
+pub unsafe fn from_str_extent(rt: &mut Rt, input: &str, length: usize, maximum: u32) -> PyResult<Value> {
+    debug_assert_eq!(utf8_extent(input.as_bytes()), (length, utf8_bound_of(maximum)));
+    build_utf8(rt, input, length, maximum)
+}
+
+/// The width-class bound [`utf8_extent`] reports for the largest code point `maximum`.
+const fn utf8_bound_of(maximum: u32) -> u32 {
+    match maximum {
+        0..0x80 => 127,
+        0x80..0x100 => 0xFF,
+        0x100..0x1_0000 => 0xFFFF,
+        _ => 0x10_FFFF,
+    }
+}
+
+/// Writes the characters of the UTF-8 `bytes` as two- or four-byte units, eight ASCII bytes
+/// at a time where they come in a word.
+///
+/// # Safety
+///
+/// `data` must be writable and aligned for one unit per character of `bytes`, valid UTF-8
+/// whose characters all fit a `U`.
+unsafe fn write_wide_from_utf8<U: From<u16> + TryFrom<u32>>(data: *mut U, bytes: &[u8]) {
+    let (mut index, mut written) = (0, 0);
+    while index < bytes.len() {
+        if let Some(word) = word_at(bytes, index)
+            && word & HIGH_BITS == 0
+        {
+            // SAFETY: eight ASCII characters remain, so eight units are writable.
+            unsafe {
+                for (offset, &byte) in word.to_le_bytes().iter().enumerate() {
+                    data.add(written + offset).write(U::from(u16::from(byte)));
+                }
+            }
+            index += 8;
+            written += 8;
+            continue;
+        }
+        let lead = u32::from(bytes[index]);
+        let continuation = |offset: usize| u32::from(bytes[index + offset] & 0x3F);
+        let (point, width) = if lead < 0x80 {
+            (lead, 1)
+        } else if lead < 0xE0 {
+            (((lead & 0x1F) << 6) | continuation(1), 2)
+        } else if lead < 0xF0 {
+            (((lead & 0x0F) << 12) | (continuation(1) << 6) | continuation(2), 3)
+        } else {
+            let point = ((lead & 0x07) << 18) | (continuation(1) << 12) | (continuation(2) << 6) | continuation(3);
+            (point, 4)
+        };
+        let Ok(unit) = U::try_from(point) else {
+            unreachable!("a character wider than the storage")
+        };
+        // SAFETY: one unit per character, and a character remains.
+        unsafe { data.add(written).write(unit) };
+        index += width;
+        written += 1;
+    }
 }
 
 /// Writes the `length` characters of UTF-8 `bytes`, all below U+0100, as Latin-1 units:
@@ -1474,17 +1535,28 @@ pub fn utf8_into(
     text: Gc<Str>,
     output: &mut Vec<u8>,
 ) -> Option<Result<(), std::collections::TryReserveError>> {
-    fn put(output: &mut Vec<u8>, cp: u32) {
-        let ch = char::from_u32(cp).expect("a surrogate-free code point");
-        output.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+    fn wide<U: Copy + Into<u32>>(
+        units: &[U],
+        output: &mut Vec<u8>,
+    ) -> Option<Result<(), std::collections::TryReserveError>> {
+        let (size, surrogate) = scalars::wide_extent(units);
+        if surrogate {
+            return None;
+        }
+        if let Err(error) = output.try_reserve(size) {
+            return Some(Err(error));
+        }
+        let start = output.len();
+        // SAFETY: `size` bytes are reserved after `start`; surrogate-free units write
+        // exactly the bytes `wide_extent` counts before `set_len`.
+        unsafe {
+            let written = scalars::write_wide_utf8(units, output.as_mut_ptr().add(start));
+            debug_assert_eq!(written, size);
+            output.set_len(start + size);
+        }
+        Some(Ok(()))
     }
     let length = len(text);
-    let utf8_len = |cp: u32| match cp {
-        0..0x80 => 1,
-        0x80..0x800 => 2,
-        0x800..0x1_0000 => 3,
-        _ => 4,
-    };
     match text.width() {
         1 => {
             let units = text.narrow().expect("width-1 units");
@@ -1538,34 +1610,8 @@ pub fn utf8_into(
                 output.set_len(start + written);
             }
         }
-        2 => {
-            // SAFETY: a width-2 string's payload holds `length` aligned, initialised units.
-            let units = unsafe { slice::from_raw_parts(text.payload().cast::<u16>(), length) };
-            if units.iter().any(|&unit| (0xD800..0xE000).contains(&unit)) {
-                return None;
-            }
-            let size = units.iter().map(|&unit| utf8_len(u32::from(unit))).sum();
-            if let Err(error) = output.try_reserve(size) {
-                return Some(Err(error));
-            }
-            for &unit in units {
-                put(output, u32::from(unit));
-            }
-        }
-        _ => {
-            // SAFETY: a width-4 string's payload holds `length` aligned, initialised units.
-            let units = unsafe { slice::from_raw_parts(text.payload().cast::<u32>(), length) };
-            if units.iter().any(|unit| (0xD800..0xE000).contains(unit)) {
-                return None;
-            }
-            let size = units.iter().map(|&unit| utf8_len(unit)).sum();
-            if let Err(error) = output.try_reserve(size) {
-                return Some(Err(error));
-            }
-            for &unit in units {
-                put(output, unit);
-            }
-        }
+        2 => return wide(text.ucs2().expect("width-2 units"), output),
+        _ => return wide(text.ucs4().expect("width-4 units"), output),
     }
     Some(Ok(()))
 }
