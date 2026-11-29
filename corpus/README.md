@@ -62,7 +62,8 @@ zero; `EXIT: 1` expects an ordinary nonzero exit. Failures show the command and 
   `UNSET: NAME` removes an inherited one. `ONLY: macos linux` restricts discovery by OS
   (`native-unix` also includes Unix systems other than macOS and Linux, excluding Emscripten).
   `IGNORE: reason` keeps known failures visible to `--include-ignored`. On Unix each run
-  goes through `tools/timeout.py` with a 30-second deadline and process-group cleanup.
+  gets a session of its own and 30 seconds; once it exits or the time runs out its process
+  group is killed, with whatever it left running there.
 - Use a `# RUN: %S/name.js` in a `.test` companion when source lines must stay unchanged or
   different invocations need different expectations. Keep native setup, PTYs, and
   comparisons between live processes in Rust rather than teaching the runner shell syntax.
