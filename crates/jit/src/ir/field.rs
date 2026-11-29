@@ -294,6 +294,8 @@ fields! {
     87 StrUtf16Back "str.utf16_back" 36 U32 true,
     /// Shared string-entry positions of a materialized dict, only under `PLAIN_TABLE`.
     88 DictPlainLayout "dict.plain_layout" 17 U8 false,
+    /// The owned value-buffer pointer of an external compact dict.
+    89 DictExternalValues "dict.external_values" 32 Ptr false,
 }
 
 const _: () = {
@@ -307,6 +309,7 @@ const _: () = {
     assert!(Field::IntLow.offset() as usize == objects::int::INLINE_PAYLOAD_OFFSET);
     assert!(Field::IntHigh.offset() as usize == objects::int::INLINE_PAYLOAD_OFFSET + 8);
     assert!(Field::DictInlineValues.offset() as usize == objects::dict::Dict::INLINE_VALUES_OFFSET);
+    assert!(Field::DictExternalValues.offset() as usize == objects::dict::Dict::EXTERNAL_VALUES_OFFSET);
     assert!(Field::DictLiteralOwner.offset() as usize == objects::dict::Dict::LITERAL_OWNER_OFFSET);
     assert!(Field::DictPrototype.offset() as usize == objects::layout::fields_offset(objects::dict::Dict::ORDINARY_SIZE)
         + vm::js_runtime::PROTO_FIELD as usize * size_of::<abi::Value>());

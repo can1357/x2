@@ -528,10 +528,11 @@ fn incremental_js_shapes_reuse_transitions_and_literal_offsets() {
     assert!(!super::apply_transition(rt, full, second, Value::FALSE));
     assert_eq!(super::len(full), 1);
 
-    // The first full receiver still spills; later allocations at this particular
-    // template can take the already known edge (without overrunning their peers).
+    // The first full receiver grows a private compact value buffer; later
+    // allocations at this template take the same edge in their reserved tail.
     super::set_js_property(rt, full, y.value(rt), Value::TRUE).unwrap();
-    assert!(!full.inline());
+    assert_eq!(full.shape.get(), fixed.shape.get() | super::DictShape::EXTERNAL_VALUES);
+    assert_eq!(lookup(rt, full, y.value(rt)).unwrap(), Some(Value::TRUE));
     let grown = literal(rt, one, &[i(13)]);
     assert!(super::apply_transition(rt, grown, second, i(14)));
     assert_eq!(lookup(rt, grown, y.value(rt)).unwrap(), Some(i(14)));
@@ -568,12 +569,12 @@ fn incremental_js_shapes_reuse_transitions_and_literal_offsets() {
 
     // The capacity bound affects one receiver, not the transition graph or its peers.
     let many = literal(rt, empty, &[]);
-    for (i, &name) in crate::Name::ALL[..9].iter().enumerate() {
+    for (i, &name) in crate::Name::ALL[..=super::MAX_JS_SHAPE_KEYS].iter().enumerate() {
         let key = rt.name(name);
         super::set_js_property(rt, many, key, Value::TRUE).unwrap();
-        assert_eq!(many.inline(), i < 8);
+        assert_eq!(many.inline(), i < super::MAX_JS_SHAPE_KEYS);
     }
-    assert_eq!(super::len(many), 9);
+    assert_eq!(super::len(many), super::MAX_JS_SHAPE_KEYS + 1);
     assert_eq!(fixed.shape.get(), b.shape.get());
     let untouched = literal(rt, empty, &[]);
     assert_eq!(untouched.shape.get(), root_shape);

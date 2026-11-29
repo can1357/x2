@@ -1730,7 +1730,7 @@ fn js_object_rest(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         return Err(type_error(rt, "Cannot destructure null or undefined"));
     }
     abi::rooted(rt, 1, |rt, roots| {
-        let out = dict::with_capacity(rt, 0)?;
+        let out = dict::new_dynamic_with_type(rt, rt.ty(objects::BuiltinType::Dict))?;
         roots.set(0, out.value(rt));
         let excluded = Gc::<Tuple>::downcast(excluded);
         copy_enumerable(rt, source, |rt, key, property| {

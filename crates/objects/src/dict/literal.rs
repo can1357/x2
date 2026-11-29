@@ -8,7 +8,7 @@ use abi::Value;
 use fast_hash::FastMap;
 
 use super::{
-    Dict, FrozenDict, KEYS_UNCACHEABLE, MODE_COLLISIONS, MODE_INLINE, MODE_TEMPLATE, allocate_table,
+    Dict, FrozenDict, KEYS_UNCACHEABLE, MODE_BUFFERED_VALUES, MODE_COLLISIONS, MODE_INLINE, MODE_TEMPLATE, allocate_table,
     frozen, index_width, new_with_type, reserve_strings, setitem,
 };
 use crate::string::{self, Str};
@@ -17,16 +17,22 @@ use crate::{BuiltinType, Exc, Gc, PyResult, Rt, Type, intern, tuple};
 /// Bound the retained spelling data as well as the number of IDs. These are optimization
 /// hints: a layout that doesn't fit still gets a fully functional template and dictionary.
 const MAX_SHAPE_WORDS: usize = 1 << 20;
+const MAX_SPELLINGS: usize = 1 << 15;
 /// Largest compact static literal; wider objects retain ordinary dictionary storage.
 pub use abi::MAX_INLINE_DICT_VALUES as MAX_INLINE_VALUES;
-// A predicted growable empty display or JS constructor reserves words, not a hash table.
-// Full literals and receivers past the limit materialize on the next structural write.
+// Empty displays and JS constructors reserve a small value tail. Longer JS
+// records can outgrow it without changing the underlying object allocation.
 const DYNAMIC_CAPACITY: usize = 8;
+/// Bounded dynamic JS layouts. Static literals can be wider, but a receiver
+/// with continually changing names must not retain a template for every edit.
+pub const MAX_JS_SHAPE_KEYS: usize = 48;
+const MAX_JS_TEMPLATES: usize = 1024;
 // The 64-bit JIT uses one subtype field offset for both new_dynamic_with_type and
 // new_with_type, including after a compact receiver materializes its keys.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(Dict::INLINE_VALUES_OFFSET + DYNAMIC_CAPACITY * size_of::<Value>() == Dict::ORDINARY_SIZE);
-const MAX_TRANSITIONS: usize = 512;
+const MAX_PY_TRANSITIONS: usize = 512;
+const MAX_JS_TRANSITIONS: usize = 12 * 1024;
 const GROWABLE: u8 = 1;
 const INTERNED_KEYS: u8 = 2;
 const JS_ORDER_CHECKED: u8 = 4;
@@ -45,6 +51,21 @@ struct ShapeSlot {
 /// A store site's last added key and the template that addition led to.
 type Addition = (Value, Gc<FrozenDict>);
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SpreadSource {
+    Shape(u16),
+    Version(u32),
+}
+
+type SpreadKey = (u16, SpreadSource);
+
+struct SpreadPlan {
+    /// Shared by `js_templates`, which keeps its keys rooted for the runtime.
+    template: Gc<FrozenDict>,
+    /// `(source physical entry, target ordinal)`, in source order.
+    slots: Box<[(u8, u8)]>,
+}
+
 struct NamedProjection {
     name: Box<[u32]>,
     filled: usize,
@@ -54,14 +75,19 @@ struct NamedProjection {
 #[derive(Default)]
 pub struct ShapeIds {
     ids: FastMap<Box<[u32]>, u16>,
+    spellings: FastMap<Box<[u32]>, u32>,
     words: usize,
     scratch: Vec<u32>,
+    spelling: Vec<u32>,
     slots: OnceCell<Box<[Cell<ShapeSlot>]>>,
     pub(super) plain: RefCell<super::plain::Layouts>,
     named: RefCell<FastMap<i64, NamedProjection>>,
     /// Each destination template roots its exact interned add-key, so the address in the
     /// map key cannot be recycled. Unlike spelling IDs, these GC roots are bounded tightly.
     transitions: FastMap<(u16, usize), Gc<FrozenDict>>,
+    deletions: FastMap<(u16, u8), Gc<FrozenDict>>,
+    js_templates: FastMap<u64, Gc<FrozenDict>>,
+    spreads: FastMap<SpreadKey, SpreadPlan>,
     // Per-store-site shortcut for a repeated literal suffix. Both the added name
     // and the template are permanently rooted by `transitions`; PC aliasing is
     // harmless because key identity and the full source shape are guarded.
@@ -82,7 +108,7 @@ impl ShapeIds {
         if let Some(template) = self.empty {
             roots.object(template.as_ptr());
         }
-        for template in self.transitions.values() {
+        for template in self.transitions.values().chain(self.deletions.values()).chain(self.js_templates.values()) {
             roots.object(template.as_ptr());
         }
     }
@@ -94,38 +120,47 @@ impl ShapeIds {
         if count > MAX_INLINE_VALUES {
             return 0;
         }
-        let names = (0..count).map(|i| {
-            Gc::<Str>::exact(table.entry_unhashed(i).key).expect("dense string literal template")
-        });
-        let Some(words) = names.clone().try_fold(count, |n, key| {
-            n.checked_add(string::len(key)).filter(|&n| n <= MAX_SHAPE_WORDS)
-        }) else {
-            return 0;
-        };
-        let key = &mut self.scratch;
-        key.clear();
-        if key.try_reserve_exact(words).is_err() {
+        self.scratch.clear();
+        if self.scratch.try_reserve_exact(count).is_err() {
             return 0;
         }
-        for name in names {
-            // Even the whole layout fits in MAX_SHAPE_WORDS.
-            key.push(string::len(name) as u32);
-            key.extend(string::code_points(name));
+        for i in 0..count {
+            let name = Gc::<Str>::exact(table.entry_unhashed(i).key).expect("dense string literal template");
+            let Some(spelling) = self.intern_spelling(name) else { return 0; };
+            self.scratch.push(spelling);
         }
-        if let Some(&id) = self.ids.get(key.as_slice()) {
+        if let Some(&id) = self.ids.get(self.scratch.as_slice()) {
             return id;
         }
         let Ok(id) = u16::try_from(self.ids.len() + 1) else {
             return 0;
         };
-        if id >= super::DictShape::SYMBOL_SUFFIX || self.words + words > MAX_SHAPE_WORDS
+        if id >= super::DictShape::EXTERNAL_VALUES || self.words + count > MAX_SHAPE_WORDS
             || self.ids.try_reserve(1).is_err()
         {
             return 0;
         }
-        self.words += words;
-        self.ids.insert(mem::take(key).into_boxed_slice(), id);
+        self.words += count;
+        self.ids.insert(mem::take(&mut self.scratch).into_boxed_slice(), id);
         id
+    }
+
+    // Each spelling is retained once even when it occurs in thousands of ordered
+    // layouts (for example, every prefix of a dynamically constructed record).
+    fn intern_spelling(&mut self, name: Gc<Str>) -> Option<u32> {
+        let len = string::len(name);
+        if len > MAX_SHAPE_WORDS { return None; }
+        let key = &mut self.spelling;
+        key.clear();
+        key.try_reserve_exact(len).ok()?;
+        key.extend(string::code_points(name));
+        if let Some(&id) = self.spellings.get(key.as_slice()) { return Some(id); }
+        if self.spellings.len() == MAX_SPELLINGS || self.words + len + 1 > MAX_SHAPE_WORDS { return None; }
+        self.spellings.try_reserve(1).ok()?;
+        let id = self.spellings.len() as u32;
+        self.spellings.insert(mem::take(key).into_boxed_slice(), id);
+        self.words += len + 1;
+        Some(id)
     }
 }
 
@@ -166,21 +201,15 @@ pub fn compact_named_indices(rt: &Rt, name: Gc<Str>) -> Option<(*const u8, u16)>
     let p = projections.entry(hash).or_insert_with(|| NamedProjection {
         name: string::code_points(name).collect(),
         filled: 0,
-        indices: vec![Cell::new(u8::MAX); usize::from(super::DictShape::SYMBOL_SUFFIX)].into_boxed_slice(),
+        indices: vec![Cell::new(u8::MAX); usize::from(super::DictShape::EXTERNAL_VALUES)].into_boxed_slice(),
     });
     if !p.name.iter().copied().eq(string::code_points(name)) { return None; }
     if p.filled < shapes.ids.len() {
-        for (layout, &id) in shapes.ids.iter().filter(|&(_, &id)| usize::from(id) > p.filled) {
-            let mut names = layout.as_ref();
-            let mut index = 0;
-            while let Some((&len, rest)) = names.split_first() {
-                let (spelling, tail) = rest.split_at(len as usize);
-                if spelling == p.name.as_ref() {
-                    p.indices[usize::from(id)].set(index);
-                    break;
+        if let Some(spelling) = shapes.spellings.get(p.name.as_ref()) {
+            for (layout, &id) in shapes.ids.iter().filter(|&(_, &id)| usize::from(id) > p.filled) {
+                if let Some(index) = layout.iter().position(|name| name == spelling) {
+                    p.indices[usize::from(id)].set(index as u8);
                 }
-                names = tail;
-                index += 1;
             }
         }
         p.filled = shapes.ids.len();
@@ -215,6 +244,37 @@ pub fn literal_template(
 /// A parser can then perform ordinary last-value-wins insertion.
 pub fn try_literal_template(rt: &mut Rt, names: impl ExactSizeIterator<Item = Value>) -> PyResult<Option<Value>> {
     make_template(rt, names.map(|key| (key, Value::NONE)))
+}
+
+/// A shared template for a bounded ordered list of JS own string keys. Declines
+/// on duplicates, other key types and exhausted admission budgets.
+pub fn shared_js_template(
+    rt: &mut Rt, names: impl ExactSizeIterator<Item = Value> + Clone,
+) -> PyResult<Option<Gc<FrozenDict>>> {
+    let count = names.len();
+    if count > MAX_JS_SHAPE_KEYS || rt.heap().alloc_observed() { return Ok(None); }
+    let Some(hash) = names.clone().try_fold(count as u64, |hash, name| {
+        let text = Gc::<Str>::exact(name).filter(|&text| string::len(text) <= 128)?;
+        Some(hash.rotate_left(11) ^ string::hash(rt, text) as u64)
+    }) else { return Ok(None); };
+    let templates = &rt.shared.get().literal_shapes.js_templates;
+    if let Some(&owner) = templates.get(&hash) {
+        let table = FrozenDict::table(owner);
+        return Ok((count == table.used() && names.enumerate().all(|(i, name)| {
+            let known = table.entry_unhashed(i).key;
+            known == name || string::eq(Gc::exact(known).unwrap(), Gc::exact(name).unwrap())
+        })).then_some(owner));
+    }
+    if templates.len() == MAX_JS_TEMPLATES
+        || rt.shared.get_mut().literal_shapes.js_templates.try_reserve(1).is_err()
+    {
+        return Ok(None);
+    }
+    let Some(owner) = try_literal_template(rt, names)?.and_then(Gc::<FrozenDict>::downcast)
+        .filter(|owner| owner.literal_shape.get() != 0)
+    else { return Ok(None); };
+    rt.shared.get_mut().literal_shapes.js_templates.insert(hash, owner);
+    Ok(Some(owner))
 }
 
 /// `metadata` is never copied to an instance. Compiled displays keep the original K
@@ -451,12 +511,56 @@ pub fn new_dynamic_with_type(rt: &mut Rt, ty: Gc<Type>) -> PyResult<Gc<Dict>> {
 /// attaching descriptors materializes the literal, which clears the shape this leaf
 /// requires. The leaf transition neither invokes callbacks nor allocates.
 #[inline]
-pub(super) fn can_transition(dict: Gc<Dict>) -> bool {
+fn mutable_shape(dict: Gc<Dict>) -> bool {
     dict.shape.get() != 0
         && dict.mode.get()
             & (MODE_INLINE | super::MODE_JIT | super::MODE_WATCHED | super::MODE_METADATA)
             == MODE_INLINE
-        && dict.used() < dict.header().aux() as usize
+}
+
+#[inline]
+fn can_transition(dict: Gc<Dict>) -> bool {
+    mutable_shape(dict) && dict.used() < dict.compact_capacity()
+}
+
+fn shape_id(dict: Gc<Dict>) -> u16 {
+    dict.shape.get() & !super::DictShape::EXTERNAL_VALUES
+}
+
+fn buffer_values(rt: &mut Rt, count: usize, mutations: u64) -> PyResult<*mut Value> {
+    use super::CompactValues;
+    let capacity = count.next_power_of_two().clamp(DYNAMIC_CAPACITY, MAX_JS_SHAPE_KEYS);
+    let space = rt.heap_buffer::<Value>(capacity + size_of::<CompactValues>() / size_of::<Value>())?;
+    // SAFETY: the aligned buffer has room for the header and `capacity` value words.
+    unsafe {
+        space.cast::<CompactValues>().as_ptr().write(CompactValues { capacity, mutations });
+        Ok(space.cast::<CompactValues>().as_ptr().add(1).cast())
+    }
+}
+
+fn publish(rt: &Rt, dict: Gc<Dict>, template: Gc<FrozenDict>, external: bool) {
+    // SAFETY: caller has initialized the complete live value prefix.
+    unsafe { dict.tail().cast::<Value>().write(template.value(rt)) };
+    dict.keys_version.set(super::KEYS_UNVERSIONED);
+    dict.shape.set(template.literal_shape.get()
+        | if external { super::DictShape::EXTERNAL_VALUES } else { 0 });
+    rt.barrier(dict);
+}
+
+/// Publishes the first external buffer, or replaces a full one. The caller
+/// initializes all live values in `values` before publishing it.
+fn install_values(dict: Gc<Dict>, values: *mut Value) {
+    // SAFETY: every compact allocation reserves at least one word after its owner.
+    unsafe { dict.inline_values().cast::<*mut Value>().write(values) };
+    dict.mode.set(MODE_INLINE | MODE_BUFFERED_VALUES);
+}
+
+fn advance_epoch(dict: Gc<Dict>, delta: u64) {
+    // SAFETY: the buffer is owned exclusively by this dict and is live.
+    unsafe {
+        let epoch = &mut (*dict.compact_buffer()).mutations;
+        *epoch = epoch.wrapping_add(delta);
+    }
 }
 
 /// Cached target of adding this exact interned key. A hit proves absence on the old
@@ -478,7 +582,7 @@ pub fn lookup_transition(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Gc<Froze
 
 #[inline]
 fn cached_edge(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Gc<FrozenDict>> {
-    rt.shared.get().literal_shapes.transitions.get(&(dict.shape.get(), key.addr())).copied()
+    rt.shared.get().literal_shapes.transitions.get(&(shape_id(dict), key.addr())).copied()
 }
 
 #[inline]
@@ -518,87 +622,179 @@ pub fn ordered_literal_keys(dict: Gc<Dict>) -> Option<Gc<Dict>> {
 /// written. Compiled stores use exactly the same structural guards.
 pub fn apply_transition(rt: &Rt, dict: Gc<Dict>, template: Gc<FrozenDict>, value: Value) -> bool {
     if !can_transition(dict)
-        || template.transition_from.get() != dict.shape.get()
+        || template.transition_from.get() != shape_id(dict)
         || rt.is_lazy_import(value)
     {
         return false;
     }
-    let target = FrozenDict::table(template);
+    if !matching_prefix(dict, template) { return false; }
     let index = dict.used();
-    let count = index + 1;
-    // Shapes describe *spellings*. Swapping owners must retain every pre-existing
-    // key object as well. The bounded prefix has at most DYNAMIC_CAPACITY - 1 keys.
-    if target.used() != count || template.literal_shape.get() == 0 { return false; }
-    let source = Gc::<FrozenDict>::downcast(dict.literal_owner()).expect("inline literal owner");
-    // If both use canonical keys, equal spellings imply identical objects. Python
-    // literals with noninterned keys still compare every original prefix identity.
-    if source.literal_flags.get() & template.literal_flags.get() & INTERNED_KEYS == 0
-        && (0..index).any(|i| dict.entry_unhashed(i).key != target.entry_unhashed(i).key)
-    {
-        return false;
-    }
-    // SAFETY: the guard proves this object has inline storage and an unused value word.
-    // Both writes precede the new count; the GIL and absence of safepoints make this
-    // publication indivisible. A full barrier covers BOTH the new owner and the value.
-    unsafe {
-        dict.tail().cast::<Value>().write(template.value(rt));
-        dict.inline_values().add(index).write(value);
-    }
-    // The immutable owner carries the new count and collision state. No watcher, lazy
-    // import or JIT dependency survives can_transition; a new key still drops the version.
-    dict.keys_version.set(super::KEYS_UNVERSIONED);
-    dict.shape.set(template.literal_shape.get());
-    rt.barrier(dict);
+    let external = dict.external_values();
+    // SAFETY: the capacity check guarantees an uninitialized word at `index`.
+    unsafe { dict.string_values().add(index).write(value) };
+    if external { advance_epoch(dict, 1); }
+    publish(rt, dict, template, external);
     true
 }
 
-/// Seed the first spread of a literal from an already validated source in JS
-/// enumeration order.
-///
-/// The target must still be the fresh empty shape, without watchers, descriptors or
-/// compiled key dependencies. No source callbacks run.
-pub fn seed_literal_spread(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<bool> {
-    if target.mode.get() != MODE_INLINE || target.shape.get() == 0 || target.used() != 0 {
-        return Ok(false);
+fn matching_prefix(dict: Gc<Dict>, template: Gc<FrozenDict>) -> bool {
+    let target = FrozenDict::table(template);
+    let index = dict.used();
+    if target.used() != index + 1 || template.literal_shape.get() == 0 { return false; }
+    let source = Gc::<FrozenDict>::downcast(dict.literal_owner()).expect("inline literal owner");
+    // If both use canonical keys, equal spellings imply identical objects. Python
+    // literals with noninterned keys still compare every original prefix identity.
+    source.literal_flags.get() & template.literal_flags.get() & INTERNED_KEYS != 0
+        || (0..index).all(|i| dict.key_table().entry_unhashed(i).key == target.entry_unhashed(i).key)
+}
+
+fn grow_transition(
+    rt: &mut Rt, dict: Gc<Dict>, template: Gc<FrozenDict>, value: Value,
+) -> PyResult<bool> {
+    if rt.heap().alloc_observed() || dict.used() >= MAX_JS_SHAPE_KEYS
+        || !mutable_shape(dict) || shape_id(dict) != template.transition_from.get()
+        || !matching_prefix(dict, template)
+    { return Ok(false); }
+    let count = dict.used();
+    let values = buffer_values(rt, count + 1, dict.mutations().wrapping_add(1))?;
+    // SAFETY: no callbacks during buffer allocation. The source has `count`
+    // live words and the new buffer has at least one further word.
+    unsafe {
+        ptr::copy_nonoverlapping(dict.string_values(), values, count);
+        values.add(count).write(value);
     }
-    let count = source.used();
-    if count == 0 { return Ok(true); }
-    if count <= target.header().aux() as usize {
-        if !source.inline() || source.shape.get() == 0 { return Ok(false); }
-        // SAFETY: the source has `count` initialized live values, the disjoint
-        // destination has that many reserved words, and no allocation can run.
-        unsafe {
-            ptr::copy_nonoverlapping(source.inline_values(), target.inline_values(), count);
-            target.tail().cast::<Value>().write(source.literal_owner());
-        }
-        target.keys_version.set(super::KEYS_UNVERSIONED);
-        target.shape.set(source.shape.get());
-        rt.barrier(target);
-    } else {
-        // Known not to fit the inline tail. Clone a dense table or reserve its
-        // final size and copy live entries, instead of learning doomed edges and
-        // successively rehashing each extra property.
-        super::methods::merge_dict(rt, target, source)?;
-    }
+    install_values(dict, values);
+    publish(rt, dict, template, true);
     Ok(true)
 }
 
-/// Seed the empty `target` of a spread or rest copy with the entries of an already
-/// validated `source` that `keep` accepts, in source order, when they do not fit the
-/// target's inline literal tail.
+/// Copies an already validated raw spread source in JS enumeration order.
 ///
-/// Such a source has descriptors that hide some keys, or no literal layout to share; this
-/// is [`seed_literal_spread`]'s sized-table route, minus the skipped keys. `keep` accepts
-/// only exact strings; `kept` bounds how many it accepts and is exact when `target` is an
-/// inline literal. Declines before any change when the target is not empty or the kept
-/// entries fit an inline literal (whose layout the per-key transitions keep).
+/// Neither object may contain values requiring callbacks. The target must still
+/// be compact, without watchers, descriptors or compiled key dependencies.
+pub fn seed_literal_spread(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<bool> {
+    if !mutable_shape(target) { return Ok(false); }
+    let count = source.used();
+    if count == 0 { return Ok(true); }
+    if target.used() != 0 || source.shape.get() == 0 {
+        return merge_spread(rt, target, source);
+    }
+    if count > MAX_JS_SHAPE_KEYS {
+        super::methods::merge_dict(rt, target, source)?;
+        return Ok(true);
+    }
+    let template = Gc::<FrozenDict>::downcast(source.literal_owner()).expect("compact source");
+    let grow = count > target.compact_capacity();
+    // Reuse the immutable keys of the source; only value words are copied.
+    let values = if grow {
+        buffer_values(rt, count, target.mutations().wrapping_add(count as u64))?
+    } else { target.string_values() };
+    // SAFETY: different receivers and no callbacks; `values` has room for all keys.
+    unsafe { ptr::copy_nonoverlapping(source.string_values(), values, count) };
+    if grow { install_values(target, values); }
+    else if target.external_values() { advance_epoch(target, count as u64); }
+    publish(rt, target, template, target.external_values());
+    Ok(true)
+}
+
+fn merge_spread(rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>) -> PyResult<bool> {
+    let former = target.used();
+    let added = source.used();
+    if added <= 4 || former + added > MAX_JS_SHAPE_KEYS || source.entries_len() > 128 || target == source {
+        return Ok(false);
+    }
+    let proof = if source.shape.get() != 0 {
+        SpreadSource::Shape(shape_id(source))
+    } else {
+        let version = super::keys_version(rt, source);
+        if version == 0 { return Ok(false); }
+        SpreadSource::Version(version)
+    };
+    let key = (shape_id(target), proof);
+    if !rt.shared.get().literal_shapes.spreads.contains_key(&key) {
+        let plans = &mut rt.shared.get_mut().literal_shapes.spreads;
+        if plans.len() == MAX_JS_TEMPLATES || plans.try_reserve(1).is_err() { return Ok(false); }
+        let mut names = [Value::NONE; MAX_JS_SHAPE_KEYS];
+        for (i, name) in names[..former].iter_mut().enumerate() {
+            *name = target.key_table().entry_unhashed(i).key;
+        }
+        let mut slots = Vec::new();
+        if slots.try_reserve_exact(added).is_err() { return Ok(false); }
+        let mut count = former;
+        for i in 0..source.entries_len() {
+            let name = source.key_table().entry_unhashed(i).key;
+            if name.is_missing() { continue; }
+            let to = super::find_fast(rt, target, name).expect("raw string spread").unwrap_or_else(|| {
+                names[count] = name;
+                count += 1;
+                count - 1
+            });
+            slots.push((i as u8, to as u8));
+        }
+        let Some(template) = shared_js_template(rt, names[..count].iter().copied())? else { return Ok(false); };
+        rt.shared.get_mut().literal_shapes.spreads.insert(key, SpreadPlan { template, slots: slots.into_boxed_slice() });
+    }
+
+    let template = rt.shared.get().literal_shapes.spreads[&key].template;
+    let count = FrozenDict::table(template).used();
+    let grow = count > target.compact_capacity();
+    let values = if grow {
+        buffer_values(rt, count, target.mutations().wrapping_add((count - former) as u64))?
+    } else {
+        target.string_values()
+    };
+    // SAFETY: there are no guest callbacks, `values` is private to target or fresh,
+    // and the live template positions (and exact materialized source version) are fixed.
+    unsafe {
+        if grow { ptr::copy_nonoverlapping(target.string_values(), values, former); }
+        for &(from, to) in &*rt.shared.get().literal_shapes.spreads[&key].slots {
+            values.add(usize::from(to)).write(source.value_ptr(usize::from(from)).read());
+        }
+    }
+    if grow { install_values(target, values); }
+    else if target.external_values() { advance_epoch(target, (count - former) as u64); }
+    if former == count { rt.barrier(target); }
+    else { publish(rt, target, template, target.external_values()); }
+    Ok(true)
+}
+
+/// Copies the selected exact strings of an already validated spread/rest source
+/// in source order. An empty compact target gets a shared key template; large
+/// results and exhausted shape budgets use a suitably sized private table.
 pub fn seed_spread_entries(
     rt: &mut Rt, target: Gc<Dict>, source: Gc<Dict>, kept: usize, keep: impl Fn(Value) -> bool,
 ) -> PyResult<bool> {
-    if target == source || target.used() != 0
-        || (target.mode.get() == MODE_INLINE && (target.shape.get() == 0 || kept <= target.header().aux() as usize))
-    {
-        return Ok(false);
+    if target == source || target.used() != 0 { return Ok(false); }
+    if target.mode.get() == MODE_INLINE {
+        if target.shape.get() == 0 { return Ok(false); }
+        if kept <= MAX_JS_SHAPE_KEYS {
+            let mut indices = [0; MAX_JS_SHAPE_KEYS];
+            let mut count = 0;
+            for i in 0..source.entries_len() {
+                let key = source.key_table().entry_unhashed(i).key;
+                if !key.is_missing() && keep(key) {
+                    indices[count] = i;
+                    count += 1;
+                }
+            }
+            if count == 0 { return Ok(true); }
+            let indices = &indices[..count];
+            if let Some(template) = shared_js_template(rt, indices.iter().map(|&i| source.key_table().entry_unhashed(i).key))? {
+                let external = count > target.compact_capacity();
+                let values = if external { buffer_values(rt, count, count as u64)? } else { target.inline_values() };
+                // SAFETY: both dicts remain rooted, and no callbacks may run during
+                // the template or buffer allocation. Only the live slots selected above are copied.
+                unsafe {
+                    for (i, &entry) in indices.iter().enumerate() {
+                        values.add(i).write(source.value_ptr(entry).read());
+                    }
+                }
+                if external { install_values(target, values); }
+                publish(rt, target, template, external);
+                return Ok(true);
+            }
+        }
+        if kept <= target.compact_capacity() { return Ok(false); }
     }
     super::methods::copy_kept(rt, target, source, kept, keep)?;
     Ok(true)
@@ -636,33 +832,37 @@ pub(super) fn try_growable_insert<const JS: bool>(
         let owner = Gc::<FrozenDict>::downcast(dict.literal_owner()).expect("inline literal owner");
         owner.literal_flags.set(owner.literal_flags.get() | GROWABLE);
     }
-    if !can_transition(dict) || rt.is_lazy_import(value) || (!JS && !string::is_interned(text)) {
+    if !(if JS { mutable_shape(dict) } else { can_transition(dict) })
+        || rt.is_lazy_import(value) || (!JS && !string::is_interned(text))
+    {
         return Ok(false);
     }
     let key = text.value(rt);
-    let cached = if JS { lookup_js_transition(rt, dict, key) } else { lookup_transition(rt, dict, key) };
+    let canonical = if JS { intern::existing(rt, text) } else { Some(key) };
+    let cached = canonical.and_then(|key| cached_edge(rt, dict, key));
     if let Some(next) = cached {
-        let added = apply_transition(rt, dict, next, value);
+        let added = if can_transition(dict) { apply_transition(rt, dict, next, value) }
+            else { JS && grow_transition(rt, dict, next, value)? };
         if JS && added && string::is_interned(text) { add_site(rt).set(Some((key, next))); }
         return Ok(added);
     }
     let count = dict.used();
-    if rt.heap().alloc_observed() || count >= DYNAMIC_CAPACITY
-        || rt.shared.get().literal_shapes.transitions.len() >= MAX_TRANSITIONS
+    let limit = if JS { MAX_JS_TRANSITIONS } else { MAX_PY_TRANSITIONS };
+    let width = if JS { MAX_JS_SHAPE_KEYS } else { DYNAMIC_CAPACITY };
+    if rt.heap().alloc_observed() || count >= width
+        || rt.shared.get().literal_shapes.transitions.len() >= limit
     {
         return Ok(false);
     }
-    let from = dict.shape.get();
-    // Counts are small by construction. The stack window roots the names while building
-    // the template; no hash-table borrow is retained across any GC allocation.
-    let mut names = [Value::NONE; DYNAMIC_CAPACITY];
-    for (i, name) in names[..count].iter_mut().enumerate() {
-        *name = dict.entry_unhashed(i).key;
-    }
-    // Transition edges use an interned address. Python only reaches here with an
-    // already-interned key; JS may canonicalize its newly added property name.
-    names[count] = if !JS || string::is_interned(text) { key } else { intern::intern(rt, text)? };
-    let result = literal_template(rt, names[..=count].iter().copied())?;
+    let from = shape_id(dict);
+    // The receiver roots all prefix keys; the added key becomes part of the
+    // frozen template. Only a cold edge scans the prefix spelling.
+    let added = match canonical { Some(key) => key, None => intern::intern(rt, text)? };
+    let keys = Gc::<FrozenDict>::downcast(dict.literal_owner()).expect("compact source");
+    let table = FrozenDict::table(keys);
+    let result = literal_template(rt, (0..count + 1).map(|i| {
+        if i == count { added } else { table.entry_unhashed(i).key }
+    }))?;
     let template = Gc::<FrozenDict>::downcast(result).expect("frozen literal");
     if template.literal_shape.get() != 0 {
         let edges = &mut rt.shared.get_mut().literal_shapes.transitions;
@@ -674,21 +874,76 @@ pub(super) fn try_growable_insert<const JS: bool>(
         let edge = (from, canonical.addr());
         let next = if let Some(&existing) = edges.get(&edge) {
             Some(existing)
-        } else if edges.len() < MAX_TRANSITIONS && edges.try_reserve(1).is_ok() {
+        } else if edges.len() < limit && edges.try_reserve(1).is_ok() {
             template.transition_from.set(from);
             edges.insert(edge, template);
             Some(template)
         } else {
             None
         };
-        if let Some(next) = next
-            && apply_transition(rt, dict, next, value)
-        {
-            if JS { add_site(rt).set(Some((canonical, next))); }
-            return Ok(true);
+        if let Some(next) = next {
+            let changed = if can_transition(dict) { apply_transition(rt, dict, next, value) }
+                else { JS && grow_transition(rt, dict, next, value)? };
+            if changed {
+                if JS { add_site(rt).set(Some((canonical, next))); }
+                return Ok(true);
+            }
         }
     }
     Ok(false)
+}
+
+/// A deletion transition builds the remaining ordered keys once. Only the values
+/// after the gap move; re-adding that key consequently appends it.
+pub(super) fn try_delete(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<bool> {
+    if !mutable_shape(dict) || dict.used() > MAX_JS_SHAPE_KEYS || rt.heap().alloc_observed() {
+        return Ok(false);
+    }
+    let Some(text) = Gc::<Str>::exact(key) else { return Ok(false); };
+    let shape = shape_id(dict);
+    let Some(index) = shape_index(rt, dict, shape, text) else { return Ok(false); };
+    let count = dict.used();
+    let edge = (shape, index as u8);
+    let source = Gc::<FrozenDict>::downcast(dict.literal_owner()).expect("compact source");
+    let table = FrozenDict::table(source);
+    let remaining = (0..count - 1).map(|i| table.entry_unhashed(i + usize::from(i >= index)).key);
+    let known = rt.shared.get().literal_shapes.deletions.get(&edge).copied();
+    let next = if let Some(next) = known {
+        let target = FrozenDict::table(next);
+        if source.literal_flags.get() & next.literal_flags.get() & INTERNED_KEYS == 0
+            && !remaining.enumerate().all(|(i, key)| key == target.entry_unhashed(i).key)
+        {
+            return Ok(false);
+        }
+        next
+    } else {
+        let deletes = &mut rt.shared.get_mut().literal_shapes.deletions;
+        if deletes.len() == MAX_JS_TEMPLATES || deletes.try_reserve(1).is_err() { return Ok(false); }
+        let next = Gc::<FrozenDict>::downcast(literal_template(rt, remaining)?).expect("compact template");
+        if next.literal_shape.get() == 0 { return Ok(false); }
+        rt.shared.get_mut().literal_shapes.deletions.insert(edge, next);
+        next
+    };
+    let trailing = count - index - 1;
+    if dict.external_values() {
+        let values = dict.string_values();
+        // SAFETY: the source and destination are overlapping ranges of live slots.
+        unsafe { values.add(index + 1).copy_to(values.add(index), trailing) };
+        advance_epoch(dict, 1);
+    } else {
+        // An inline receiver's epoch was just its count. A deletion can repeat
+        // a count, so give it an independent epoch before allowing further edits.
+        let next_values = buffer_values(rt, count - 1, dict.mutations().wrapping_add(1))?;
+        let values = dict.inline_values();
+        // SAFETY: the disjoint new allocation fits the dense array after deletion.
+        unsafe {
+            ptr::copy_nonoverlapping(values, next_values, index);
+            ptr::copy_nonoverlapping(values.add(index + 1), next_values.add(index), trailing);
+        }
+        install_values(dict, next_values);
+    }
+    publish(rt, dict, next, true);
+    Ok(true)
 }
 
 /// Instantiates already rooted values in an exact mutable dict with independent storage.

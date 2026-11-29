@@ -1049,8 +1049,8 @@ impl<'a> Reader<'a> {
                 return self.open(rt, stack, items.value(rt), Kind::Array, length, Value::UNDEFINED);
             }
             OBJECT => {
-                let object = dict::new(rt)?;
-                return self.open(rt, stack, object, Kind::Object, 0, Value::UNDEFINED);
+                let object = dict::new_dynamic_with_type(rt, rt.ty(objects::BuiltinType::Dict))?;
+                return self.open(rt, stack, object.value(rt), Kind::Object, 0, Value::UNDEFINED);
             }
             MAP | SET => {
                 let is_map = tag == MAP;

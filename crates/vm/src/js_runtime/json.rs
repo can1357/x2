@@ -906,11 +906,10 @@ const CACHE: usize = HINTS + HINT_DEPTHS;
 // Short enum-like values recur throughout large JSON arrays. Keep two candidates
 // per set, in registered scratch slots owned by this parse, never by the runtime.
 const VALUE_SLOTS: usize = 256;
-const WIDE_FIELDS: usize = 64;
-const WIDE_SETS: usize = 32;
-const _: () = assert!(VALUE_SLOTS.is_power_of_two() && WIDE_SETS.is_power_of_two());
+const WIDE_FIELDS: usize = dict::MAX_JS_SHAPE_KEYS;
+const _: () = assert!(VALUE_SLOTS.is_power_of_two());
 const fn parse_slots(length: usize) -> usize {
-    if length >= 2048 { VALUE_SLOTS + 2 * WIDE_SETS } else { 0 }
+    if length >= 2048 { VALUE_SLOTS } else { 0 }
 }
 static PARSE_CACHE: StateKey = StateKey::new("js.JSON scanner cache");
 
@@ -1255,7 +1254,7 @@ impl<'a> Parser<'a> {
                 _ => return Err(self.error(rt)),
             }
             if count == N {
-                if N == FIELDS && !self.values.is_empty() {
+                if N == FIELDS {
                     return try_rooted(rt, 2 * WIDE_FIELDS + 1, |rt, wide| {
                         wide.copy_from_slice(0, &fields[..count]);
                         wide.copy_from_slice(WIDE_FIELDS, &fields[N..N + count]);
@@ -1363,35 +1362,9 @@ impl<'a> Parser<'a> {
         dict::from_literal_template(rt, Gc::downcast(self.cached(slot + FIELDS)).unwrap(), &fields[FIELDS..FIELDS + count])
     }
 
-    /// Admit a wider shape only after seeing the same fingerprint twice in this
-    /// document. The fingerprint only chooses candidates; the immutable owner's
-    /// complete key order proves a hit. Neither keys nor values escape the parse
-    /// through this cache.
     fn wide_object(&mut self, rt: &mut Rt, fields: &mut abi::RootSlots<'_>, count: usize) -> PyResult<Value> {
-        let keys = &fields[..count];
-        let fingerprint = keys.iter().try_fold(count as u64, |h, &key| {
-            let text = Gc::<Str>::exact(key)?;
-            (string::len(text) <= json::KEY_CACHED).then(|| h.rotate_left(11) ^ string::hash(rt, text) as u64)
-        });
-        if let Some(hash) = fingerprint {
-            let pair = VALUE_SLOTS + 2 * ((hash as usize) & (WIDE_SETS - 1));
-            let cached = self.values[pair].get();
-            if let Some(table) = dict::frozen_storage(cached)
-                && dict::len(table) == count
-                && keys.iter().enumerate().all(|(i, &key)| {
-                    // SAFETY: this frozen template has `count` dense exact-string entries.
-                    let known = unsafe { dict::key_at(table, i as u32) };
-                    known == key || string::eq(Gc::exact(known).unwrap(), Gc::exact(key).unwrap())
-                })
-            {
-                return dict::from_literal_template(rt, Gc::downcast(cached).unwrap(), &fields[WIDE_FIELDS..WIDE_FIELDS + count]);
-            }
-            let witness = int_value((hash & ((1 << 46) - 1)) as i64);
-            let former = self.values[pair + 1].replace(witness);
-            if former == witness && let Some(template) = dict::try_literal_template(rt, keys.iter().copied())? {
-                self.values[pair].set(template);
-                return dict::from_literal_template(rt, Gc::downcast(template).unwrap(), &fields[WIDE_FIELDS..WIDE_FIELDS + count]);
-            }
+        if let Some(template) = dict::shared_js_template(rt, fields[..count].iter().copied())? {
+            return dict::from_literal_template(rt, template, &fields[WIDE_FIELDS..WIDE_FIELDS + count]);
         }
         let out = dict::with_capacity(rt, count)?;
         fields.set(2 * WIDE_FIELDS, out.value(rt));
@@ -1430,7 +1403,7 @@ fn revive_value(rt: &mut Rt, reviver: Value, holder: Value, key: Value, value: V
                 let revived = revive(rt, reviver, value, child)?;
                 if revived.is_undefined() {
                     if dict::contains(rt, storage, child)? {
-                        dict::delitem(rt, storage, child)?;
+                        dict::remove_js_property(rt, storage, child)?;
                     }
                 } else {
                     dict::setitem(rt, storage, child, revived)?;

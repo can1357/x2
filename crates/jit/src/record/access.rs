@@ -253,14 +253,14 @@ pub(super) fn load_global(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 }
 
 /// The value at `slot`, an entry value of `dict`'s current storage, loaded through the dict
-/// (`FREF dict.inline_values` or `FLOAD dict.entries`, `AREF`, `ALOAD`): its own alias class, which no
-/// instance, list or tuple store kills (an `XLOAD` of the raw address would alias every
-/// store). The caller guarded the dict's keys version, which pins the storage.
+/// (`FREF dict.inline_values` or the live buffer pointer, followed by `AREF` and `ALOAD`).
+/// The caller guarded the dict's keys version, which pins the storage.
 fn slot_value(rec: &mut Recorder, dict: Gc<Dict>, slot: *const Value) -> RecResult<IrRef> {
-    // The caller guards the unique version assigned to this receiver and layout.
-    let (base, field, entries) = if dict::inline_key_owner(dict).is_some() {
-        (IrOp::FREF, Field::DictInlineValues,
-            dict.as_ptr().cast::<u8>().wrapping_add(Dict::INLINE_VALUES_OFFSET).cast::<Value>().cast_const())
+    // SAFETY: the version-guarded receiver is live and unchanged during inspection.
+    let (base, field, entries) = if let Some(values) = unsafe { dict::inline_values(dict) } {
+        let ptr = values.as_ptr();
+        let (op, field) = compact_values_field(ptr.addr() != dict.as_ptr().addr() + Dict::INLINE_VALUES_OFFSET);
+        (op, field, ptr)
     } else {
         if !dict.has_embedded_table() {
             return Err(Abort("external dict storage"));
@@ -2978,7 +2978,8 @@ pub(super) fn first_probe(
             return Ok(None);
         };
         guard_dict_keys(rec, receiver, dict)?;
-        let values = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::DictInlineValues as u16)?;
+        let (op, field) = compact_values_field(dict.shape.get() & dict::DictShape::EXTERNAL_VALUES != 0);
+        let values = rec.emit(op, IrType::PTR, receiver.0, field as u16)?;
         return Ok(Some((aref(rec, values, hit.index)?, hit.index, value)));
     }
     let forbidden = if store { dict::MODE_WATCHED | dict::MODE_TEMPLATE } else { 0 };
@@ -3626,7 +3627,7 @@ fn guarded_str_entry(
         return Ok(None);
     }
     let (op, field) = if inline {
-        (IrOp::FREF, Field::DictInlineValues)
+        compact_values_field(shape & dict::DictShape::EXTERNAL_VALUES != 0)
     } else {
         (IrOp::FLOAD, Field::DictEntries)
     };
@@ -3635,6 +3636,11 @@ fn guarded_str_entry(
     let at = aref(rec, storage, index)?;
     let entry = ki64(rec, i64::from(entry_index))?;
     Ok(Some((at, entry, previous)))
+}
+
+fn compact_values_field(external: bool) -> (IrOp, Field) {
+    if external { (IrOp::FLOAD, Field::DictExternalValues) }
+    else { (IrOp::FREF, Field::DictInlineValues) }
 }
 
 /// The ordered string slots (including their absence) survive a symbol-only suffix.
@@ -3761,15 +3767,22 @@ fn dict_entry_load(rec: &mut Recorder, at: IrRef, observed: Value) -> RecResult<
 /// Resolve one fixed name over a range of complete compact layouts and their
 /// symbol-suffix projections. Shape zero (materialized dictionaries) declines.
 pub(super) fn projected_compact_slot(
-    rec: &mut Recorder, receiver: IrRef, slots: *const u8, max_shape: u16, present: bool,
+    rec: &mut Recorder, receiver: IrRef, slots: *const u8, max_shape: u16, present: bool, external: bool,
 ) -> RecResult<Option<IrRef>> {
     let bits = rec.emit(IrOp::FLOAD, IrType::U16, receiver.0, Field::DictShape as u16)?;
-    let mask = ir_ok(rec.ir().k32(IrType::U16, u32::from(dict::DictShape::SYMBOL_SUFFIX - 1)))?;
+    let storage = dict::DictShape::EXTERNAL_VALUES;
+    let mask = if present { dict::DictShape::SYMBOL_SUFFIX - 1 } else { storage - 1 };
+    let mask = ir_ok(rec.ir().k32(IrType::U16, u32::from(mask)))?;
     let shape = rec.emit(IrOp::BAND, IrType::U16, bits.0, mask.0)?;
-    let zero = ir_ok(rec.ir().k32(IrType::U16, 0))?;
-    let limit = ir_ok(rec.ir().k32(IrType::U16, u32::from(max_shape)))?;
-    rec.guard(IrOp::NE, shape, zero)?;
+    let bias = if present && external { storage } else { 0 };
+    let lower = ir_ok(rec.ir().k32(IrType::U16, u32::from(bias)))?;
+    let limit = ir_ok(rec.ir().k32(IrType::U16, u32::from(bias + max_shape)))?;
+    rec.guard(if bias == 0 { IrOp::NE } else { IrOp::UGT }, shape, lower)?;
     rec.guard(IrOp::ULE, shape, limit)?;
+    let shape = if bias == 0 { shape } else {
+        let mask = ir_ok(rec.ir().k32(IrType::U16, u32::from(storage - 1)))?;
+        rec.emit(IrOp::BAND, IrType::U16, shape.0, mask.0)?
+    };
 
     let offset = rec.emit(IrOp::CONV, IrType::I64, shape.0, conv_mode(IrType::U16, IrType::I64))?;
     let projection = kptr(rec, slots.addr())?;
@@ -3781,7 +3794,8 @@ pub(super) fn projected_compact_slot(
     let version = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::DictKeysVersion as u16)?;
     let invalid = k32(rec, dict::KEYS_UNCACHEABLE)?;
     rec.guard(IrOp::NE, version, invalid)?;
-    let values = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::DictInlineValues as u16)?;
+    let (op, field) = compact_values_field(external);
+    let values = rec.emit(op, IrType::PTR, receiver.0, field as u16)?;
     let word = rec.emit(IrOp::CONV, IrType::I64, index.0, conv_mode(IrType::U8, IrType::I64))?;
     let at = aref(rec, values, word)?;
     rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0).map(Some)

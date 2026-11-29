@@ -192,8 +192,8 @@ impl Asm {
         self.mem(IntMem::LdrW, X7, X1, JS_SLOT_SHAPE);
         self.put(a::cmp(W, X6, X7, Shift::Lsl, 0));
         self.b_cond(Cond::Ne, probe);
+        self.js_values_base(X6, X6, EXTERNAL_VALUES);
         self.mem(IntMem::LdrW, X7, X1, JS_SLOT_INDEX);
-        self.add_const(X6, X5, DICT_VALUES);
         self.put(a::add_shifted(AddSub::Add, X, X6, X6, X7, Shift::Lsl, 3));
         self.b(Target::Label(access));
         self.bind(versioned);
@@ -216,6 +216,16 @@ impl Asm {
         }
     }
 
+    fn js_values_base(&mut self, dst: Gpr, layout: Gpr, flag: u32) {
+        let (inline, ready) = (self.label(), self.label());
+        self.tbz(false, layout, flag.trailing_zeros(), inline);
+        self.ldr(dst, X5, DICT_VALUES);
+        self.b(Target::Label(ready));
+        self.bind(inline);
+        self.add_const(dst, X5, DICT_VALUES);
+        self.bind(ready);
+    }
+
     /// Read-only consumer of the interpreter's first PIC way. Return on a hit. An entry
     /// hint is not a shape: even on a PLAIN_TABLE the order can differ across receivers.
     fn js_shared_load(&mut self, miss: Label, hit: Option<Label>) {
@@ -235,7 +245,7 @@ impl Asm {
         self.put(a::logical_imm(Logic::And, W, X6, X6, u64::from(STRING_SHAPE_MASK)));
         self.put(a::cmp(W, X6, X7, Shift::Lsl, 0));
         self.b_cond(Cond::Ne, miss);
-        self.add_const(X10, X5, DICT_VALUES);
+        self.js_values_base(X10, X6, EXTERNAL_VALUES);
         self.put(a::ldst(IntMem::LdrX, X0, Addr::Index(X10, X9, IndexExt::Lsl, true)));
         if let Some(hit) = hit { self.b(Target::Label(hit)); } else { self.put(a::branch_reg(BranchReg::Ret, Gpr::LR)); }
         self.bind(plain);
@@ -3271,7 +3281,8 @@ impl Compiler<'_, '_> {
                 }
                 InlineJs::Literal(hint) => {
                     self.asm.js_literal_entry(X2, X3, hint, miss);
-                    self.asm.add_const(X7, X5, DICT_VALUES);
+                    self.asm.mem(IntMem::Ldrb, X7, X5, DICT_MODE);
+                    self.asm.js_values_base(X7, X7, u32::from(objects::dict::MODE_BUFFERED_VALUES));
                     let at = Addr::Index(X7, X6, IndexExt::Lsl, false);
                     if op == Op::JS_SET_ELEM {
                         self.asm.guard_element_store(X5, X4, miss);
@@ -3297,15 +3308,19 @@ impl Compiler<'_, '_> {
                         self.asm.put(a::cmp(W, X6, X16, Shift::Lsl, 0));
                     }
                     self.asm.b_cond(Cond::Ne, miss);
-                    let at = DICT_VALUES + i64::from(index) * 8;
+                    let (base, offset) = if u32::from(shape) & EXTERNAL_VALUES != 0 {
+                        self.asm.ldr(X7, X5, DICT_VALUES);
+                        (X7, 0)
+                    } else { (X5, DICT_VALUES) };
+                    let at = offset + i64::from(index) * 8;
                     if op == Op::JS_SET_PROP {
                         self.asm.guard_element_store(X5, X3, miss);
                         self.asm.tag(X6, X3);
                         self.asm.cmp_tag(X6, HEAP_HI);
                         self.asm.b_cond(Cond::Eq, miss);
-                        self.asm.str(X3, X5, at);
+                        self.asm.str(X3, base, at);
                     } else {
-                        self.asm.ldr(X0, X5, at);
+                        self.asm.ldr(X0, base, at);
                         if op == Op::JS_LOAD_METHOD { self.asm.js_method_window(miss); }
                     }
                 }

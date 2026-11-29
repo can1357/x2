@@ -584,14 +584,25 @@ impl Cloner {
         super::check_native_stack(rt)?;
         match int_slot(record, TAG) {
             OBJECT => {
-                let object = dict::new(rt)?;
+                let count = (list::len(record) - PAYLOAD) / 2;
+                let key = |i| slot(record, PAYLOAD + 2 * i);
+                let template = dict::shared_js_template(rt, (0..count).map(key))?;
+                let object = if let Some(template) = template {
+                    dict::blank_literal(rt, template)?
+                } else {
+                    dict::with_capacity(rt, count)?.value(rt)
+                };
                 set_index(rt, record, CLONE, object)?;
                 let storage = Gc::<Dict>::exact(object).expect("fresh dict");
-                let mut index = PAYLOAD;
-                while index + 1 < list::len(record) {
-                    let item = self.deserialize(rt, slot(record, index + 1))?;
-                    properties::define_data(rt, storage, slot(record, index), item)?;
-                    index += 2;
+                for i in 0..count {
+                    let item = self.deserialize(rt, slot(record, PAYLOAD + 2 * i + 1))?;
+                    if template.is_some() {
+                        // SAFETY: the clone has not escaped this deserializer; its
+                        // template initialized this slot before registering cycles.
+                        unsafe { dict::set_value_at(rt, storage, i as u32, item) };
+                    } else {
+                        properties::define_data(rt, storage, key(i), item)?;
+                    }
                 }
                 Ok(object)
             }

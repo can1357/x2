@@ -182,8 +182,9 @@ impl Asm {
         self.jcc(Cond::E, versioned);
         self.cmpm_w(RAX, RSI, JS_SLOT_SHAPE);
         self.jcc(Cond::Ne, probe);
+        self.js_values_base(R10, RAX, EXTERNAL_VALUES);
         self.ld32(RAX, RSI, JS_SLOT_INDEX);
-        let at = self.mi(R9, RAX, Scale::S8, DICT_VALUES);
+        let at = self.mi(R10, RAX, Scale::S8, 0);
         self.e(|e| e.lea(X, R10, at));
         self.jmp(access);
         self.bind(versioned);
@@ -205,6 +206,17 @@ impl Asm {
         }
     }
 
+    fn js_values_base(&mut self, dst: Gpr, layout: Gpr, flag: u32) {
+        let (inline, ready) = (self.label(), self.label());
+        self.e(|e| e.test_ri(W, layout, flag as i32));
+        self.jcc(Cond::E, inline);
+        self.ld(dst, R9, DICT_VALUES);
+        self.jmp(ready);
+        self.bind(inline);
+        self.lea(dst, R9, DICT_VALUES);
+        self.bind(ready);
+    }
+
     /// Match the live interpreter first way; a plain-table hint must validate both
     /// the physical entry bound and the key, even when its table certificate matches.
     fn js_shared_load(&mut self, miss: Label, hit: Option<Label>) {
@@ -223,7 +235,8 @@ impl Asm {
         self.alui(Alu::And, R11, STRING_SHAPE_MASK as i32);
         self.alu(Alu::Cmp, R11, RAX);
         self.jcc(Cond::Ne, miss);
-        let at = self.mi(R9, R10, Scale::S8, DICT_VALUES);
+        self.js_values_base(R11, R11, EXTERNAL_VALUES);
+        let at = self.mi(R11, R10, Scale::S8, 0);
         self.e(|e| e.mov_rm(X, RAX, at));
         if let Some(hit) = hit { self.jmp(hit); } else { self.e(|e| e.ret()); }
         self.bind(plain);
@@ -3058,7 +3071,9 @@ impl Compiler<'_, '_> {
                 }
                 InlineJs::Literal(hint) => {
                     self.asm.js_literal_entry(RDX, RCX, hint, miss);
-                    let at = self.asm.mi(R9, RDI, Scale::S1, DICT_VALUES);
+                    self.asm.ldb(RAX, R9, DICT_MODE);
+                    self.asm.js_values_base(R10, RAX, u32::from(objects::dict::MODE_BUFFERED_VALUES));
+                    let at = self.asm.mi(R10, RDI, Scale::S1, 0);
                     if op == Op::JS_SET_ELEM {
                         self.asm.guard_element_store(R9, R8, miss);
                         self.asm.tag(RAX, R8);
@@ -3075,15 +3090,19 @@ impl Compiler<'_, '_> {
                     self.asm.alui(Alu::And, RAX, STRING_SHAPE_MASK as i32);
                     self.asm.cmpi32(RAX, u32::from(shape));
                     self.asm.jcc(Cond::Ne, miss);
-                    let at = DICT_VALUES + i64::from(index) * 8;
+                    let (base, offset) = if u32::from(shape) & EXTERNAL_VALUES != 0 {
+                        self.asm.ld(R10, R9, DICT_VALUES);
+                        (R10, 0)
+                    } else { (R9, DICT_VALUES) };
+                    let at = offset + i64::from(index) * 8;
                     if op == Op::JS_SET_PROP {
                         self.asm.guard_element_store(R9, RCX, miss);
                         self.asm.tag(RAX, RCX);
                         self.asm.cmpi(RAX, HEAP_HI);
                         self.asm.jcc(Cond::E, miss);
-                        self.asm.st(RCX, R9, at);
+                        self.asm.st(RCX, base, at);
                     } else {
-                        self.asm.ld(RAX, R9, at);
+                        self.asm.ld(RAX, base, at);
                         if op == Op::JS_LOAD_METHOD { self.asm.js_method_window(miss); }
                     }
                 }

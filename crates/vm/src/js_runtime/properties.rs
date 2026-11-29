@@ -1501,7 +1501,7 @@ pub(super) fn remove(rt: &mut Rt, target: Gc<Dict>, key: Value) -> PyResult<Outc
         super::control::store_slot(rt, target, slot, None)?;
         return Ok(Ok(()));
     }
-    dict::delitem(rt, target, key)?;
+    dict::remove_js_property(rt, target, key)?;
     forget(rt, target, key)?;
     Ok(Ok(()))
 }

@@ -56,8 +56,11 @@ fn named_inherited(rt: &mut Rt, mut map: Gc<Dict>, key: Gc<Str>, root: Value) ->
 #[inline(always)]
 fn named_own(rt: &mut Rt, map: Gc<Dict>, key: Gc<Str>) -> Option<Option<Value>> {
     if let Some(index) = dict::shared_string_index(rt, map, key) {
-        // Layouts certify raw string entries, including compact objects with
-        // symbol suffixes. The current receiver owns the value, not the cache.
+        // Compact shapes are cleared on a lazy import or a string descriptor edit.
+        if map.shape.strings() != 0 {
+            // SAFETY: this shape fixes the ordinal of each live own string slot.
+            return Some(index.map(|i| unsafe { dict::inline_value_at(map, i as u32) }));
+        }
         return checked_value(rt, map, index.map_or(ABSENT, |i| i as u32));
     }
     let version = map.keys_version.get();

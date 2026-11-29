@@ -283,9 +283,7 @@ pub(super) fn trace_rest(rt: &mut Rt, _: Value, args: &[Value], names: Value) ->
     if !excluded.iter().all(|&key| key.is_str() || super::symbols::is_symbol_value(key)) { return None; }
     let plain = plain_source(rt, source)?;
     Some(rooted(rt, 1, |rt, roots| {
-        // Sized as the seeding below sizes it, so that rebuild reuses this table.
-        let capacity = if plain.visible_symbols { dict::len(source).saturating_sub(excluded.len()) } else { plain.strings };
-        let out = dict::with_capacity(rt, capacity)?;
+        let out = dict::new_dynamic_with_type(rt, rt.ty(objects::BuiltinType::Dict))?;
         roots.set(0, out.value(rt));
         let seeded = !plain.visible_symbols
             && dict::seed_spread_entries(rt, out, source, plain.strings, |key| key.is_str() && plain.copies(key, excluded))?;

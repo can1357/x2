@@ -35,10 +35,11 @@ use index::width as index_width;
 pub(crate) use literal::ShapeIds;
 pub use plain::{NAMED_ABSENT, layout as plain_layout, named_indices};
 pub use literal::{
-    LiteralPlan, MAX_INLINE_VALUES, apply_transition, blank_literal, compact_named_indices, from_literal_template,
+    LiteralPlan, MAX_INLINE_VALUES, MAX_JS_SHAPE_KEYS, apply_transition, blank_literal, compact_named_indices, from_literal_template,
     from_literal_descriptor_window, from_literal_window, literal_descriptor, literal_indices,
     literal_template, try_literal_template, lookup_js_transition, lookup_transition, new_dynamic_with_type,
-    ordered_literal_keys, prepared_literal_plan, register_js_symbol_type, seed_literal_spread, seed_spread_entries, set_js_property, shape_excludes, try_from_literal_template,
+    ordered_literal_keys, prepared_literal_plan, register_js_symbol_type, seed_literal_spread, seed_spread_entries,
+    set_js_property, shape_excludes, shared_js_template, try_from_literal_template,
 };
 pub use views::new_view;
 
@@ -81,16 +82,18 @@ const fn entry_capacity(slots: usize) -> usize {
 pub struct DictShape(Cell<u16>);
 
 impl DictShape {
-    /// High bit of the physical shape word: the key table is detached and contains
-    /// additional symbol entries. Only the string slots are still at inline offsets.
+    /// High bit of the physical shape word: the detached table also contains
+    /// symbol entries. Only its string slots still use the compact values.
     pub const SYMBOL_SUFFIX: u16 = 1 << 15;
+    /// The string slots live in an owned buffer, not in the object's tail.
+    pub const EXTERNAL_VALUES: u16 = 1 << 14;
 
     /// A materialized exact dict checked for ordinary named JS access. Unlike an
     /// inline shape this says nothing about the position or presence of any key.
     pub const PLAIN_TABLE: u16 = Self::SYMBOL_SUFFIX;
 
     /// True when the physical shape word is exactly the plain-table marker, i.e. a
-    /// materialized exact dict with only string slots at inline offsets.
+    /// materialized exact dict with ordinary JS string property lookup.
     #[inline(always)]
     pub const fn plain_table(&self) -> bool {
         self.0.get() == Self::PLAIN_TABLE
@@ -103,14 +106,14 @@ impl DictShape {
         }
     }
 
-    /// Complete immutable key layout; zero when key identity, arity or order could vary.
+    /// Complete immutable key layout and storage kind; zero for symbol suffixes or tables.
     #[inline(always)]
     pub const fn get(&self) -> u16 {
         let bits = self.0.get();
         if bits < Self::SYMBOL_SUFFIX { bits } else { 0 }
     }
 
-    /// Layout of the exact string keys, independent of a JS symbol suffix.
+    /// Layout and value storage of the exact strings, independent of a JS symbol suffix.
     #[inline(always)]
     pub const fn strings(&self) -> u16 {
         self.0.get() & !Self::SYMBOL_SUFFIX
@@ -119,6 +122,11 @@ impl DictShape {
     #[inline(always)]
     const fn projected(&self) -> bool {
         self.0.get() > Self::SYMBOL_SUFFIX
+    }
+
+    #[inline(always)]
+    const fn external(&self) -> bool {
+        self.0.get() & Self::EXTERNAL_VALUES != 0
     }
 
     #[inline(always)]
@@ -148,7 +156,7 @@ pub struct Dict {
 
 // Only this common prefix is present in every Dict. At offset size_of::<Dict>() an
 // ordinary allocation embeds Table; a compact allocation has a descriptor word followed
-// by its own value slots. FrozenDict always embeds Table too.
+// by its own value slots (or a pointer to them). FrozenDict always embeds Table too.
 #[repr(C)]
 #[derive(Default)]
 struct Table {
@@ -164,19 +172,31 @@ struct Table {
     metadata: Cell<Option<Gc<Dict>>>,
 }
 
+// The pointer in a growable compact dict points at the values, immediately after this
+// header. The buffer root is the header, not the interior pointer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CompactValues {
+    capacity: usize,
+    mutations: u64,
+}
+
 // SAFETY: C layout, header first, zero cells are valid; the storage buffer and all live
 // entries are traced.
 unsafe impl HeapObject for Dict {
     const KIND: ObjKind = ObjKind::Dict;
 
     fn trace(&self, tracer: &mut Tracer) {
+        if self.external_values() {
+            tracer.buffer(self.compact_buffer());
+        }
         if self.inline() {
             // The template owns all key words, flags, count and indices.
             tracer.shared_owner(self.literal_owner());
             let count = self.key_table().embedded().used.get();
-            // SAFETY: every value in the immutable owner's live prefix is initialized
-            // before publishing MODE_INLINE; the trailing capacity is never visited.
-            let values = unsafe { core::slice::from_raw_parts(self.inline_values(), count) };
+            // SAFETY: the owner's live prefix is initialized before publishing the
+            // layout. The spare capacity is never visited.
+            let values = unsafe { core::slice::from_raw_parts(self.string_values(), count) };
             tracer.values(&values[tracer.item_range(count)]);
             return;
         }
@@ -294,6 +314,9 @@ pub const MODE_WATCHED: u8 = 2;
 pub const MODE_JIT: u8 = 4;
 /// [`Dict::mode`] bit: an insertion probed past another bucket; flags are initialized.
 pub const MODE_COLLISIONS: u8 = 8;
+/// A complete compact dict's values are in an owned buffer. Shares the collision
+/// bit, since only the frozen key template can have collisions in this mode.
+pub const MODE_BUFFERED_VALUES: u8 = MODE_COLLISIONS;
 /// The allocation uses inline value words.
 ///
 /// Alone this means a shared frozen template; together with `MODE_DETACHED` only the string
@@ -416,6 +439,8 @@ impl Dict {
     pub const LITERAL_OWNER_OFFSET: usize = size_of::<Self>();
     /// Byte offset of the first inline property value.
     pub const INLINE_VALUES_OFFSET: usize = Self::LITERAL_OWNER_OFFSET + size_of::<Value>();
+    /// Byte offset of the owned values pointer on an external string shape.
+    pub const EXTERNAL_VALUES_OFFSET: usize = Self::INLINE_VALUES_OFFSET;
     /// Byte offset of the bucket count on an embedded table only.
     pub const SLOTS_OFFSET: usize = size_of::<Self>() + core::mem::offset_of!(Table, slots);
     /// Byte offset of the index table pointer on an embedded table only.
@@ -445,6 +470,38 @@ impl Dict {
     #[inline(always)]
     const fn inline_values(&self) -> *mut Value {
         self.tail().cast::<Value>().wrapping_add(1)
+    }
+
+    /// A projected dict needs its collision bit for its private index, so only
+    /// its shape identifies the values buffer.
+    #[inline(always)]
+    const fn external_values(&self) -> bool {
+        if self.inline() { self.mode.get() & MODE_BUFFERED_VALUES != 0 }
+        else { self.shape.projected() && self.shape.external() }
+    }
+
+    #[inline(always)]
+    fn string_values(&self) -> *mut Value {
+        if self.external_values() {
+            // SAFETY: publishing an external layout initializes this pointer first.
+            unsafe { self.inline_values().cast::<*mut Value>().read() }
+        } else {
+            self.inline_values()
+        }
+    }
+
+    fn compact_buffer(&self) -> *mut CompactValues {
+        debug_assert!(self.external_values());
+        self.string_values().cast::<CompactValues>().wrapping_sub(1)
+    }
+
+    fn compact_capacity(&self) -> usize {
+        if self.external_values() {
+            // SAFETY: the preceding buffer header is initialized with its allocation.
+            unsafe { (*self.compact_buffer()).capacity }
+        } else {
+            self.header.aux() as usize
+        }
     }
 
     #[inline(always)]
@@ -529,7 +586,7 @@ impl Dict {
     #[inline(always)]
     fn entries(&self) -> *mut Value {
         if self.inline() {
-            self.inline_values()
+            self.string_values()
         } else {
             self.private_table().map_or(null_mut(), |t| t.entries.get())
         }
@@ -537,9 +594,13 @@ impl Dict {
 
     fn mutations(&self) -> u64 {
         if self.inline() {
-            // Inline keys only grow, one at a time. Materialization seeds its private
-            // counter from this count, then immediately advances it.
-            self.used() as u64
+            if self.external_values() {
+                // SAFETY: live owned buffer with an initialized epoch.
+                unsafe { (*self.compact_buffer()).mutations }
+            } else {
+                // Inline keys only grow, one at a time.
+                self.used() as u64
+            }
         } else if let Some(table) = self.private_table() {
             table.mutations.get()
         } else {
@@ -640,7 +701,7 @@ impl Dict {
         unsafe {
             let slot = self.entries().add(index * words + words - 1);
             if self.shape.projected() && slot.sub(1).read().is_str() {
-                self.inline_values().add(index)
+                self.string_values().add(index)
             } else {
                 slot
             }
@@ -667,7 +728,7 @@ impl Dict {
                 if !self.entries().add(3 * i + 1).read().is_str() {
                     break;
                 }
-                destination.add(3 * i + 2).write(self.inline_values().add(i).read());
+                destination.add(3 * i + 2).write(self.string_values().add(i).read());
             }
         }
     }
@@ -680,7 +741,7 @@ impl Dict {
                 Entry {
                     hash: 0,
                     key: self.key_table().embedded().entries.get().add(index * 2).read(),
-                    value: self.inline_values().add(index).read(),
+                    value: self.string_values().add(index).read(),
                 }
             };
         }
@@ -692,7 +753,7 @@ impl Dict {
                     hash: p.cast::<i64>().read(),
                     key: p.add(1).read(),
                     value: if self.shape.projected() && p.add(1).read().is_str() {
-                        self.inline_values().add(index).read()
+                        self.string_values().add(index).read()
                     } else {
                         p.add(2).read()
                     },
@@ -1602,7 +1663,7 @@ pub fn inline_key_owner(dict: Gc<Dict>) -> Option<Value> {
     dict.inline().then(|| dict.literal_owner())
 }
 
-/// The value words of an inline literal, in its owner's key order ([`inline_key_owner`]);
+/// The value words of a complete compact dict, in its owner's key order ([`inline_key_owner`]);
 /// `None` for every other representation. `JSON.stringify` pairs them with the keys it
 /// rendered once per owner.
 ///
@@ -1612,7 +1673,7 @@ pub fn inline_key_owner(dict: Gc<Dict>) -> Option<Value> {
 pub unsafe fn inline_values<'a>(dict: Gc<Dict>) -> Option<&'a [Value]> {
     // SAFETY: an inline receiver has one initialized value word for each of its owner's
     // dense entries; the caller keeps `dict` unchanged for the borrow.
-    dict.inline().then(|| unsafe { core::slice::from_raw_parts(dict.inline_values(), dict.entries_len()) })
+    dict.inline().then(|| unsafe { core::slice::from_raw_parts(dict.string_values(), dict.entries_len()) })
 }
 
 /// Returns the next live entry at `cursor`, without hashing, callbacks, or allocation.
@@ -1960,7 +2021,7 @@ pub fn get_identical(dict: Gc<Dict>, key: Value, hint: u32) -> Option<Value> {
     // SAFETY: as for `key_at`; an inline receiver holds that entry's value word at the
     // same index.
     let value_at = |index: usize| unsafe {
-        if inline { dict.inline_values().add(index).read() } else { keys.add(index * words + 1).read() }
+        if inline { dict.string_values().add(index).read() } else { keys.add(index * words + 1).read() }
     };
     let hint = hint as usize;
     if hint < count && key_at(hint) == key {
@@ -2043,16 +2104,23 @@ pub unsafe fn value_at(dict: Gc<Dict>, index: u32) -> Value {
     entry_value(dict, index as usize)
 }
 
-/// Reads a property directly from a shape-guarded receiver, without loading a table
-/// pointer or testing the storage mode.
+/// Reads a property directly from a string-shape-guarded receiver.
 ///
 /// # Safety
 /// `dict.shape.strings()` matches a nonzero string shape on which `index` was resolved
-/// for a live exact string. Both a complete template and its projection fix this offset.
+/// for a live exact string. Both a complete template and its projection fix the ordinal
+/// and identify where the values are stored.
 #[inline(always)]
 pub unsafe fn inline_value_at(dict: Gc<Dict>, index: u32) -> Value {
     // SAFETY: the shape guard proves the slot exists and is initialized.
-    unsafe { dict.inline_values().add(index as usize).read() }
+    unsafe {
+        let values = if dict.shape.external() {
+            dict.inline_values().cast::<*mut Value>().read()
+        } else {
+            dict.inline_values()
+        };
+        values.add(index as usize).read()
+    }
 }
 
 /// The address of a live entry's value slot, for a cache that reads it after its version
@@ -2795,6 +2863,9 @@ fn insert_absent_slow(
     let symbol = key.is_obj() && shape != 0
         && rt.shared.get().literal_shapes.symbol_type == Some(rt.type_of(key))
         && !rt.is_lazy_import(value);
+    // A rebuild of an already projected table spills its string prefix before
+    // allocating. Its external values buffer can then be collected.
+    let keep_shape = symbol && !(dict.shape.projected() && dict.shape.external() && dict.usable() == 0);
     if !symbol && dict.shape.projected() {
         dict.set_keys_version(rt, KEYS_UNVERSIONED);
     }
@@ -2803,8 +2874,7 @@ fn insert_absent_slow(
     }
     let slot = insert_slot(rt, dict, hash, general, vacant)?;
     append_entry(rt, dict, slot, Entry { hash, key, value });
-    if symbol {
-        // Rebuilds can spill, but never overwrite this allocation's inline words.
+    if keep_shape {
         dict.mark_symbol_suffix(shape);
     }
     Ok(())
@@ -2939,6 +3009,14 @@ fn pop_key(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Option<Value>> {
 #[inline]
 pub fn remove(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<Option<Value>> {
     pop_key(rt, dict, key)
+}
+
+/// Removes an own JavaScript key, retaining a bounded ordinary string layout when possible.
+pub fn remove_js_property(rt: &mut Rt, dict: Gc<Dict>, key: Value) -> PyResult<()> {
+    if literal::try_delete(rt, dict, key)? {
+        return Ok(());
+    }
+    delitem(rt, dict, key)
 }
 
 /// Removes a key using its precomputed hash, returning its value or a non-exception miss.

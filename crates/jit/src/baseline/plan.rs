@@ -131,6 +131,7 @@ pub(super) const ATTR_TYPE_ADDR: i64 = offset_of!(vm::code::AttrCache, type_addr
 pub(super) const DEF_JS_RECEIVER: i64 = offset_of!(objects::MethodDef, js_receiver) as i64;
 pub(super) const DICT_SHAPE: i64 = Dict::SHAPE_OFFSET as i64;
 pub(super) const DICT_VALUES: i64 = Dict::INLINE_VALUES_OFFSET as i64;
+pub(super) const EXTERNAL_VALUES: u32 = objects::dict::DictShape::EXTERNAL_VALUES as u32;
 pub(super) const STRING_SHAPE_MASK: u32 = !objects::dict::DictShape::SYMBOL_SUFFIX as u32;
 pub(super) const JS_SLOT_IC: i64 = offset_of!(js::Site, interpreter) as i64;
 pub(super) const ATTR_NAME: i64 = offset_of!(vm::code::AttrCache, name) as i64;

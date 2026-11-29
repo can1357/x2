@@ -2403,7 +2403,8 @@ fn compact_named_read(rec: &mut Recorder, slot: usize, name: Value, observed: Va
         return Ok(None);
     };
     let receiver = access::guard_dict(rec, slot, map)?;
-    let value = access::projected_compact_slot(rec, receiver, indices, max_shape, own.is_some())?;
+    let external = map.shape.strings() & dict::DictShape::EXTERNAL_VALUES != 0;
+    let value = access::projected_compact_slot(rec, receiver, indices, max_shape, own.is_some(), external)?;
     if let Some(proto) = terminal {
         let receiver = rec.get(slot)?;
         let globals = rec.kobj(vm(rec).state(&js_runtime::JS_BUILTINS_KEY))?;
