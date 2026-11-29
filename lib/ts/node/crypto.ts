@@ -1,5 +1,9 @@
 // node:crypto — hashing, HMAC, key derivation (PBKDF2, scrypt, HKDF), randomness and
 // the Web Crypto `crypto` object, over Python's `_hashlib` and `posix.urandom`.
+// X509 certificates and their asymmetric keys use the native OpenSSL certificate API, and
+// the symmetric ciphers (`createCipheriv`, `getCiphers`, `getCipherInfo`) libcrypto's EVP
+// ciphers (internal:crypto/cipher). Signatures, Diffie-Hellman and secret KeyObjects are
+// not provided.
 //
 // Ported from Node.js lib/crypto.js, lib/internal/crypto/pbkdf2.js, scrypt.js and
 // hkdf.js; the parameter checks Node delegates to OpenSSL (scrypt memory limits,
