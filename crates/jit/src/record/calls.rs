@@ -2725,6 +2725,7 @@ fn container_constructor(rec: &Recorder, insn: &Insn, callee: Value) -> Option<R
         let kind = rec.value(slot).kind();
         if scalar {
             matches!(kind, Kind::Int | Kind::BigInt | Kind::Float | Kind::Str)
+                || (rec.value(slot).is_bool() && callee == runtime(rec).ty(BuiltinType::Int).value(runtime(rec)))
         } else {
             matches!(kind, Kind::List | Kind::Tuple | Kind::Str | Kind::Dict)
         }
@@ -2776,8 +2777,9 @@ fn new_builtin(
     // interpreter raises or makes a big int).
     if count == 1 && callee == runtime(rec).ty(BuiltinType::Int).value(runtime(rec)) {
         match rec.ir().ty(refs[0]).base() {
-            IrType::INT => {
-                rec.set(insn.a, refs[0]);
+            IrType::INT | IrType::BOOL | IrType::TRUE | IrType::FALSE => {
+                let int = super::arith::to_int(rec, refs[0])?;
+                rec.set(insn.a, int);
                 return Ok(());
             }
             IrType::FLT => {

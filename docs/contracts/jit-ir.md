@@ -358,6 +358,7 @@ set), **M** guard bit mandatory.
 | 96 | `NEWCELL` | ref | — | A M | obj | Empty closure cell of the builtin class op1 (`KOBJ`); `FSTORE cell.contents` initializes a captured parameter. |
 | 98 | `F32PACK` | ref | — | N | u32 | Round a canonical `flt` to binary32 and return its IEEE bits. |
 | 99 | `F32UNPACK` | ref | — | N | flt | Widen `u32` binary32 bits; NaNs canonicalize with sign retained. |
+| 100–103 | `CMPEQ`, `CMPNE`, `CMPLT`, `CMPLE` | ref | ref | N | bool | Compare like-typed `int`, `i64` or `flt` operands without specializing the result; unordered floats satisfy only inequality. |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads

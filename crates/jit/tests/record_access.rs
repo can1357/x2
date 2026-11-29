@@ -78,6 +78,20 @@ def items(n):
         i = i + 1
     return t
 
+def numeric_flags(n):
+    from array import array
+    cells = array('i', [0]) * 4
+    values = [float('nan'), -0.0, 1.5, 2.0]
+    limits = [1.0, 0.0, 2.0, 1.0]
+    total = 0
+    for i in range(n):
+        k = i & 3
+        a, b = values[k], limits[k]
+        cells[k] = a < b
+        total += cells[k] + 2*int(a == b) + 4*(a <= b) + 8*(a != b) + 16*(a > b) + 32*(a >= b)
+    assert list(cells) == [0, 0, 1, 0]
+    return total
+
 def word32_floats(n):
     from array import array
     a = array('f', [0])
@@ -2457,6 +2471,15 @@ fn js_typed_arrays_and_leaves_lower_natively() {
             &["js_leaf", "js_numeric_leaf", "js_array_push", "js_array_pop", "js_extreme_step"],
         );
     }
+}
+
+#[test]
+fn numeric_comparisons_keep_both_results_live() {
+    let mut recorder = Fixture::new();
+    assert_lowered("numeric flags", &recorder.traces("numeric_flags", 64, int(1840)),
+        &["CMPLT", "CMPLE", "CMPEQ", "CMPNE"]);
+    let mut compiled = Fixture::start(true);
+    assert_eq!(compiled.call("numeric_flags", 128), int(3680));
 }
 
 #[test]

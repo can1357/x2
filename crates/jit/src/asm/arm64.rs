@@ -640,6 +640,7 @@ impl Backend for Arm64<'_> {
             IrOp::MUL | IrOp::MULOV | IrOp::UMULH => int_mul(cx, r, ins),
             IrOp::NEG | IrOp::ABS => neg_abs(cx, r, ins),
             IrOp::MIN | IrOp::MAX => min_max(cx, r, ins),
+            op if let Some(predicate) = op.predicate() => compare_value(cx, r, ins, predicate),
             IrOp::F32PACK => {
                 let dst = cx.dest(r, GPRS)?;
                 let src = cx.alloc1(ins.ref1(), FPRS)?;
@@ -2783,6 +2784,31 @@ const fn fp_fail(op: IrOp) -> Cond {
         IrOp::EQ => Cond::Ne,
         _ => Cond::Eq,
     }
+}
+
+/// Materialize a Python numeric predicate without an exit when its truth changes.
+fn compare_value(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, op: IrOp) -> Result<(), AsmError> {
+    let dst = gpr(cx.dest(r, GPRS)?);
+    let (a, b) = (ins.ref1(), ins.ref2());
+    if cx.ir.ty(a).is_fp() {
+        let left = cx.alloc1(a, FPRS)?;
+        let right = if konst(cx.ir, b) == Some(0) {
+            None
+        } else {
+            Some(fpr(cx.alloc1(b, FPRS.without(left))?))
+        };
+        cx.be.emit(enc::cset(Width::W, dst, fp_fail(op).invert()))?;
+        return cx.be.emit(Ok(enc::fcmp(false, fpr(left), right)));
+    }
+    let left = cx.alloc1(a, GPRS)?;
+    let cmp = if let Some(word) = konst(cx.ir, b).and_then(|k| addsub_imm(true, true, Gpr::ZR, gpr(left), k)) {
+        word
+    } else {
+        let right = cx.alloc1(b, GPRS.without(left))?;
+        enc::cmp(Width::X, gpr(left), gpr(right), Shift::Lsl, 0).map_err(asm_error)?
+    };
+    cx.be.emit(enc::cset(Width::W, dst, int_fail(op, false).invert()))?;
+    cx.be.emit(Ok(cmp))
 }
 
 /// The compare guards and `ABC` (LuaJIT `asm_comp`): `cmp`/`fcmp` and a branch to the exit

@@ -763,6 +763,10 @@ impl Checker<'_> {
                     format!("{name} on {} and {}", a.name(), b.name())
                 })
             }
+            IrOp::CMPEQ | IrOp::CMPNE | IrOp::CMPLT | IrOp::CMPLE => ensure(
+                t == IrType::BOOL && a == b && matches!(a, IrType::INT | IrType::I64 | IrType::FLT),
+                || format!("{name} needs two numbers of the same type and a bool result"),
+            ),
             IrOp::EQ | IrOp::NE => {
                 nil()?;
                 ensure(a == b && a != IrType::NIL, || {

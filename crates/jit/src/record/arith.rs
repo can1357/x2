@@ -219,6 +219,21 @@ pub(super) fn compare_guard(op: CmpOp, flt: bool, holds: bool) -> IrOp {
     IrOp::from_u8(base as u8 ^ flip).unwrap_or(base)
 }
 
+/// Both outcomes stay on trace when a comparison is used as a value. Only exact numbers
+/// reach here; reflection is valid even for unordered IEEE comparisons.
+pub(super) fn numeric_predicate(rec: &mut Recorder, op: CmpOp, x: IrRef, y: IrRef) -> RecResult<IrRef> {
+    let (op, left, right) = match op {
+        CmpOp::Eq => (IrOp::CMPEQ, x, y),
+        CmpOp::Ne => (IrOp::CMPNE, x, y),
+        CmpOp::Lt => (IrOp::CMPLT, x, y),
+        CmpOp::Le => (IrOp::CMPLE, x, y),
+        CmpOp::Gt => (IrOp::CMPLT, y, x),
+        CmpOp::Ge => (IrOp::CMPLE, y, x),
+        _ => return Err(Abort("not a numeric predicate")),
+    };
+    rec.emit(op, IrType::BOOL, left.0, right.0)
+}
+
 /// The comparison and operand order of a value-producing comparison instruction.
 fn compare_flags(insn: &Insn) -> RecResult<CmpFlags> {
     let op = match insn.op {
@@ -1160,7 +1175,15 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                         IrOp::NE
                     }
                 }
-                Mode::Numeric { flt } => compare_guard(op, flt, holds),
+                Mode::Numeric { .. } => {
+                    let value = if x.is_const() && y.is_const() {
+                        crate::ir::IrBuf::kbool(holds)
+                    } else {
+                        numeric_predicate(rec, op, x, y)?
+                    };
+                    rec.set(insn.a, value);
+                    return Ok(());
+                }
                 _ => return Err(Abort("comparison without operands")),
             };
             rec.guard(guard, x, y)?;

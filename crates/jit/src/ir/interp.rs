@@ -929,6 +929,7 @@ impl Machine<'_> {
                         .ok_or_else(|| error(r, "make_function returned no function"))?,
                 }
             }
+            op if let Some(predicate) = op.predicate() => u64::from(self.compare(predicate, ins)?),
             IrOp::CARG => 0,
             IrOp::FSQRT2 | IrOp::FDIV2 => self.paired(r, ins, false)?,
             IrOp::FHI => self.paired(ins.ref1(), self.buf.ins(ins.ref1()), true)?,

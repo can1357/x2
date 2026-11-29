@@ -238,6 +238,14 @@ macro_rules! for_each_irop {
             98 F32PACK [Pure, Ref, No],
             /// Widen binary32 bits to a `flt`, canonicalizing NaNs with their sign kept.
             99 F32UNPACK [Pure, Ref, No],
+            /// Numeric equality as an unboxed boolean (IEEE equality for `flt`).
+            100 CMPEQ [Pure, Ref, Ref, C],
+            /// Numeric inequality as an unboxed boolean (true for unordered floats).
+            101 CMPNE [Pure, Ref, Ref, C],
+            /// Signed integer or ordered float less-than as an unboxed boolean.
+            102 CMPLT [Pure, Ref, Ref],
+            /// Signed integer or ordered float less-or-equal as an unboxed boolean.
+            103 CMPLE [Pure, Ref, Ref],
         }
     };
 }
@@ -402,6 +410,17 @@ impl IrOp {
     /// True for the ten compare guards `LT` through `NE`.
     pub const fn is_compare(self) -> bool {
         (self as u8) <= Self::NE as u8
+    }
+
+    /// Comparison guard with the same predicate as this value-producing comparison.
+    pub(crate) const fn predicate(self) -> Option<Self> {
+        match self {
+            Self::CMPEQ => Some(Self::EQ),
+            Self::CMPNE => Some(Self::NE),
+            Self::CMPLT => Some(Self::LT),
+            Self::CMPLE => Some(Self::LE),
+            _ => None,
+        }
     }
 
     /// True for the eight ordered compares `LT` through `UGT`.

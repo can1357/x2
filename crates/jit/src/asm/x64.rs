@@ -491,6 +491,7 @@ impl Backend for X64<'_> {
             IrOp::UMULH => umulh(cx, r, ins),
             IrOp::NEG | IrOp::ABS => neg_abs(cx, r, ins),
             IrOp::MIN | IrOp::MAX => min_max(cx, r, ins),
+            op if let Some(predicate) = op.predicate() => compare_value(cx, r, ins, predicate),
             IrOp::F32PACK => {
                 let dst = cx.dest(r, GPRS)?;
                 let src = cx.alloc1(ins.ref1(), FPRS)?;
@@ -2823,6 +2824,36 @@ fn canonicalize_double(e: &mut Emitter<'_>, reg: Xmm) -> Result<(), AsmError> {
     e.movq_rx(TMP, reg);
     e.jcc(Cond::Np, done).map_err(asm_error)?;
     e.ucomisd_rr(reg, reg);
+    Ok(())
+}
+
+/// SETcc produces a byte; equality additionally excludes unordered SSE comparisons.
+fn compare_value(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, op: IrOp) -> Result<(), AsmError> {
+    let dst = gpr(cx.dest(r, GPRS)?);
+    let (a, b) = (ins.ref1(), ins.ref2());
+    if cx.ir.ty(a).is_fp() {
+        let (swap, fail) = fp_fail(op);
+        let (a, b) = if swap { (b, a) } else { (a, b) };
+        let left = cx.alloc1(a, FPRS)?;
+        let right = fpr_src(cx, b, FPRS.without(left))?;
+        let e = &mut cx.be.e;
+        e.movzx_rr(Width::W32, dst, Ext::Byte, dst);
+        if matches!(op, IrOp::EQ | IrOp::NE) {
+            e.alu_rr(if op == IrOp::EQ { Alu::And } else { Alu::Or }, Width::W32, dst, TMP);
+            e.setcc(if op == IrOp::EQ { Cond::Np } else { Cond::P }, TMP);
+        }
+        e.setcc(fail.invert(), dst);
+        match right.at(e)? {
+            RegMem::Reg(reg) => e.ucomisd_rr(xmm(left), reg),
+            RegMem::Mem(mem) => e.ucomisd_rm(xmm(left), mem),
+        }
+        return Ok(());
+    }
+    let left = cx.alloc1(a, GPRS)?;
+    let right = gpr_src(cx, b, GPRS.without(left), true)?;
+    cx.be.e.movzx_rr(Width::W32, dst, Ext::Byte, dst);
+    cx.be.e.setcc(int_fail(op, false).invert(), dst);
+    alu(cx, Alu::Cmp, gpr(left), right);
     Ok(())
 }
 
