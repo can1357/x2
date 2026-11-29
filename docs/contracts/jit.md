@@ -1305,7 +1305,7 @@ The `trace_kind` field describes the recording or trace, not the event kind.
 | Kind | Additional fields |
 |---|---|
 | `start` | `code`, `pc`, `trace_kind` (`loop`, `entry`, `side`), `parent` (`(trace, exit)` or `None`) |
-| `abort` | `code`, `pc`, `reason`, `penalty`, `blacklisted` |
+| `abort` | `code`, `pc`, `reason`, `penalty`, `blacklisted`; text starts with `skip` if a precheck gave up the start before recording |
 | `install` | `trace`, `trace_kind`, `code`, `pc`, `exits`, `bytes`, `link` |
 | `exit` | `trace`, `exit`, `count` (hot exit), `side_started` |
 | `retire` | `trace`, `reason`, `permanent` |
@@ -1721,13 +1721,15 @@ the recursion in machine code with real `GEN` frames:
 - **Continuation.** The engine arms that jump target as a stitch point (`return_continuation`
   for `Gen` frames resumed by `SEND`); its stitch trace (the code after the `yield from`, up to
   the loop header) closes into the loop trace.
-Side traces of non-fed generator code are started (they close at the loop anchor or link as
-above). A side or continuation recording of such a frame that reaches its `YIELD` or would
-stitch before a call or generator step aborts (`generator fragment`): before these links the
-fragments made the tree 5% slower than the interpreter. A frame fed by a native consumer (`INFO_FEED_RESUMER`) has no
-fragments: its side and continuation traces are `fed` (the fed guard at their start, `YIELD`
-through `feed_yield`) and run on to the loop anchor (json_encode's `quote(key) + ":"` after
-the call in `",".join(...)`).
+Side traces of non-fed generator code can close at the loop anchor or link as above. A side
+or continuation recording of such a frame that reaches its `YIELD` or would stitch before a
+call or generator step aborts (`generator fragment`): before these links the fragments made
+the tree 5% slower than the interpreter. A JS path proved to reach `YIELD` before it can close
+or link, or one starting at a marked async step that must stitch, takes the same penalty
+without recording (`skip` in the trace dump). A frame fed by a native consumer
+(`INFO_FEED_RESUMER`) has no fragments: its side and continuation traces are `fed` (the fed
+guard at their start, `YIELD` through `feed_yield`) and run on to the loop anchor
+(json_encode's `quote(key) + ":"` after the call in `",".join(...)`).
 
 **Exceptions caught in the loop frame.** An instruction of the loop frame that raises,
 where a handler of the loop frame covers it, is recorded again as `CALLG`. The step raises and

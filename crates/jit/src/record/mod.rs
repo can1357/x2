@@ -100,6 +100,19 @@ pub use crate::trace::Abort;
 use crate::trace::SampleSite;
 pub(crate) use divisor::refuse as refuse_divisor;
 
+/// A side or continuation path that would end at a suspension or stitch out of a generator.
+pub(crate) const GENERATOR_FRAGMENT: Abort = Abort("generator fragment");
+
+/// Whether the anchor's generator is fed by a native consumer rather than suspending normally.
+///
+/// # Safety
+/// `start.base` is the live anchor frame, with a complete header.
+unsafe fn is_fed(start: &TraceStart) -> bool {
+    // SAFETY: caller supplies the live frame.
+    let info = unsafe { vm::frame::header(start.base, INFO_SLOT) };
+    FrameInfo::from_value(info).flags() & INFO_FEED_RESUMER != 0
+}
+
 /// The result of a recording step: an [`Abort`] stops the recording.
 pub type RecResult<T> = Result<T, Abort>;
 
@@ -1006,15 +1019,14 @@ impl Recorder {
             // The loop's own anchor takes over there.
             return Err(Abort("stitch at a loop header"));
         }
-        // SAFETY: the engine passes the anchor's live frame, whose header is complete.
-        let info = unsafe { vm::frame::header(start.base, INFO_SLOT) };
         // (A side trace of a fed loop's trace runs in the same fed frame. So does a
         // continuation after a call in a fed generator, json_encode's `quote(key) + ":"` in
         // `",".join(...)`: its `YIELD` feeds the sink and it runs on to the loop's anchor, so
         // it is no fragment; its fed guard sends other arrivals back to the interpreter.)
         let fed = !entry
             && code.is_resumable()
-            && FrameInfo::from_value(info).flags() & INFO_FEED_RESUMER != 0;
+            // SAFETY: the engine passes the anchor's live frame, whose header is complete.
+            && unsafe { is_fed(start) };
         // An entry trace starts after `ENTER`, which the engine performs at entry.
         let first = if entry {
             start.anchor + 1
@@ -3974,7 +3986,7 @@ impl Recorder {
                 // A side or continuation path of a generator resumed by Python that runs to
                 // its `YIELD` is a fragment: entering and leaving it costs more than the few
                 // instructions it covers.
-                return Step::Stop(End::Abort(Abort("generator fragment")));
+                return Step::Stop(End::Abort(GENERATOR_FRAGMENT));
             }
             if self.count == 0 {
                 // Nothing recorded before the `YIELD`: the trace would be empty.
@@ -4210,7 +4222,7 @@ impl Recorder {
             // A side or continuation path of a generator resumed by Python that ends at a call
             // or generator step is a fragment: entering and leaving it costs more than the few
             // instructions it covers (nqueens before generator call links: 5% slower).
-            return Err(Abort("generator fragment"));
+            return Err(GENERATOR_FRAGMENT);
         }
         // (A generator step the trace cannot inline ends it as well: the interpreter steps
         // the generator, then goes on at the loop's header anchor or, past the loop, at the
@@ -6729,6 +6741,82 @@ pub(crate) fn counted_latch_distance(code: Gc<Code>, insn: &Insn, header: u32, s
     let a = slot(insn.a);
     let b = if constant { *code.consts().get(insn.b)? } else { slot(insn.b) };
     (a.is_int() && b.is_int()).then(|| a.as_int().abs_diff(b.as_int()) as usize)
+}
+
+/// Proves that a JS side or continuation path reaches `YIELD` before it could close or link,
+/// or starts at a marked async step that must stitch back to the interpreter.
+/// An ordinary loop or function-entry recording may install its prefix before `YIELD`.
+///
+/// # Safety
+/// `start.base` is the live anchor frame. No inlined frames precede this start.
+pub(crate) unsafe fn generator_fragment(start: &TraceStart) -> bool {
+    let code = start.code;
+    if !code.is_resumable() || !code.has_flags(CodeFlags::JS)
+        || (start.parent.is_none() && start.kind != AnchorKind::Stitch)
+        // SAFETY: caller supplies the frame.
+        || unsafe { is_fed(start) }
+    {
+        return false;
+    }
+
+    // A bounded, forward-only walk. Consume pending PCs in order so that a join is visited
+    // once, with no allocation. Back edges, possible handler edges and calls that might
+    // link are unknown.
+    let mut pending = 1_u64;
+    while pending != 0 {
+        let pc = start.anchor + pending.trailing_zeros();
+        pending &= pending - 1;
+        if pc != start.anchor
+            && (code.loops().contains(&pc)
+                // SAFETY: the frontier only contains instruction starts of this code.
+                || is_anchor(unsafe { code.at(pc).read() }.op_byte()))
+        {
+            return false;
+        }
+        let Some(insn) = decode(code, pc) else {
+            return false;
+        };
+        if insn.op == Op::YIELD {
+            continue;
+        }
+        if pc == start.anchor && insn.op == Op::CALL_METHOD && insn.c == 0
+            && code.call_kwnames(insn.x as usize).is_none()
+            && let Some(callee_slot) = insn.b.checked_sub(2)
+        {
+            // SAFETY: the verified window is live at the start, before any slot writes.
+            let (callee, receiver) = unsafe {
+                (start.base.add(callee_slot).read(), start.base.add(insn.b).read())
+            };
+            return calls::needs_projected_next(code, &insn, callee, receiver);
+        }
+        let handler_free = || code.handler_at(pc).is_none();
+        let mut enqueue = |target: u32| {
+            if target <= pc || target as usize >= code.canon().len() {
+                return false;
+            }
+            let Some(bit) = 1_u64.checked_shl(target - start.anchor) else {
+                return false;
+            };
+            pending |= bit;
+            true
+        };
+        match insn.op {
+            Op::JMP if enqueue(insn.target()) => {}
+            Op::JS_BR_TRUTHY if enqueue(insn.target()) && enqueue(insn.next) => {}
+            Op::JS_BR_CMP if handler_free() && enqueue(insn.target()) && enqueue(insn.next) => {}
+            // No exception edge, even inside a try or iterator cleanup region.
+            Op::NOP | Op::MOVE | Op::CLEAR | Op::COPY_RANGE | Op::LOAD_CONST
+            | Op::LOAD_SMALLINT | Op::LOAD_NONE | Op::LOAD_BOOL | Op::LOAD_COMMON_CONST
+                if enqueue(insn.next) => {}
+            // These can raise, but cannot close a trace or enter a recorded callee.
+            Op::LOAD_LOCAL | Op::LOAD_GLOBAL | Op::LOAD_CELL | Op::STORE_CELL | Op::BUILD_LIST
+            | Op::JS_UNARY | Op::JS_BINOP | Op::JS_BINOP_K | Op::JS_GET_PROP
+            | Op::JS_GET_ELEM | Op::JS_SET_PROP | Op::JS_SET_ELEM | Op::JS_LOAD_METHOD
+                if handler_free() && enqueue(insn.next) => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Decodes the instruction at word offset `offset` of `code` from its canonical words.
