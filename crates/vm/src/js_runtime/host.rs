@@ -73,8 +73,9 @@ pub static JS_IMMEDIATE_TYPE: TypeKey = TypeKey::new("js.Immediate");
 static JS_AWAITABLE_REF_TYPE: TypeKey = TypeKey::new("js.AwaitableRef");
 /// Callable once-wrapper created by `EventEmitter.prototype.once` / `prependOnceListener`.
 
-/// The start of `now()`'s monotonic clock.
+/// A shared reference instant; each JS interpreter records its own offset at startup.
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+static JS_EPOCH: StateKey = StateKey::new("js.monotonic_epoch");
 
 /// Node's largest timer delay (`TIMEOUT_MAX`, ms).
 const TIMEOUT_MAX: f64 = 2_147_483_647.0;
@@ -476,7 +477,6 @@ pub(crate) fn host_value(vm: &mut VmThread) -> PyResult<Value> {
     let value = native::alloc(&mut vm.rt, ty, JsHost::new())?;
     vm.set_state(&JS_HOST_KEY, value);
     vm.add_thread_exit_hook(on_thread_exit);
-    LazyLock::force(&EPOCH);
     Ok(value)
 }
 
@@ -2165,6 +2165,7 @@ static LOOP_FUNCTIONS: &[MethodDef] = &[
     function("callSoon", set_immediate),
     function("callLater", call_later),
     function("now", now).with_trace(trace_now),
+    function("nanoseconds", nanoseconds).with_trace(trace_nanoseconds),
     function("holdWork", hold_work),
     function("releaseWork", release_work),
     function("runMicrotasks", run_microtasks),
@@ -2222,7 +2223,7 @@ static HANDLE_METHODS: &[MethodDef] = &[
 /// # Errors
 /// Allocation and type-creation failures; `SystemError` before `Symbol` exists.
 pub(crate) fn install_globals(vm: &mut VmThread, globals: Gc<Dict>) -> PyResult<()> {
-    LazyLock::force(&EPOCH);
+    vm.set_state(&JS_EPOCH, Value::from_f64(EPOCH.elapsed().as_nanos() as f64));
     host_type(vm)?;
     for (key, type_name) in [(&JS_TIMEOUT_TYPE, "Timeout"), (&JS_IMMEDIATE_TYPE, "Immediate")] {
         let ty = super::native_expando::new_type(
@@ -2417,8 +2418,20 @@ fn trace_now(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<P
     names.is_none().then(|| now(rt, this, args))
 }
 
-fn now(_: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
-    Ok(Value::from_f64(EPOCH.elapsed().as_secs_f64() * 1000.0))
+fn now(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    Ok(Value::from_f64(elapsed_ns(rt) / 1e6))
+}
+
+fn elapsed_ns(rt: &mut Rt) -> f64 {
+    EPOCH.elapsed().as_nanos() as f64 - vm_of(rt).state(&JS_EPOCH).as_f64()
+}
+
+fn trace_nanoseconds(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    names.is_none().then(|| nanoseconds(rt, this, args))
+}
+
+fn nanoseconds(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {
+    Ok(super::number_value(elapsed_ns(rt)))
 }
 
 fn run_microtasks(rt: &mut Rt, _: Value, _: &[Value]) -> PyResult<Value> {

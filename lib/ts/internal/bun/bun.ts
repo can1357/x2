@@ -1,12 +1,8 @@
 // internal:bun/bun — the `bun` module and the `Bun` global (src/runtime/api/BunObject.rs,
 // UnsafeObject.rs and the `BunObject` binding definitions at bun-v1.4.4).
 //
-// `import … from "bun"` loads this module; its default export is the `Bun` object. Members
-// arrive with the roadmap's milestones (docs/roadmap/bun-compat.md P5): processes (`spawn`,
-// `spawnSync`, `which`, `Terminal`, `argv`, `main`, `cwd`, `env`, `isMainThread`), HTTP serving
-// (`serve`, internal:bun/serve) and the
-// runtime utilities the test harness needs (`gc`, `sleepSync`, `unsafe`, `version`,
-// `revision`, `version_with_sha`). Property attributes and order follow Bun's object.
+// `import … from "bun"` loads this module; its default export is the `Bun` object. Named
+// imports expose the same values. Property attributes and order follow Bun's object.
 
 import * as runtime from "internal:runtime";
 import * as workers from "internal:worker";
@@ -36,6 +32,7 @@ import { spawn, spawnSync, startupEnv } from "internal:bun/spawn";
 import { Terminal } from "internal:bun/terminal";
 import { TOML } from "internal:bun/toml";
 import { Transpiler } from "internal:bun/transpiler";
+import { nanoseconds } from "internal:bun/utilities";
 import { MAX_PATH_BYTES, which as findExecutable } from "internal:bun/which";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -163,27 +160,38 @@ function getMain(): unknown {
 	return resolvedMain;
 }
 
-export { $, CryptoHasher, deepEquals, file, Glob, hash, JSONL, plugin, randomUUIDv5, randomUUIDv7, resolveSync, semver, serve, SHA256, spawn, spawnSync, stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write, YAML };
+export {
+	$, CryptoHasher, deepEquals,
+	file, Glob, hash,
+	JSONL, nanoseconds, plugin, randomUUIDv5, randomUUIDv7,
+	resolveSync, semver, serve, SHA256, spawn, spawnSync,
+	stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write,
+	YAML,
+};
 export const main: unknown = getMain();
 
 const Bun: Dynamic = {};
 const value = (writable: boolean, enumerable: boolean, v: unknown) => ({ value: v, writable, enumerable, configurable: false });
 const members: [PropertyKey, PropertyDescriptor][] = [
 	["$", value(true, true, $)],
-	["argv", value(true, true, argv)],
-	["color", value(true, true, color)],
 	["CryptoHasher", value(true, true, CryptoHasher)],
+	["Glob", value(true, true, Glob)],
+	["SHA256", value(true, true, SHA256)],
+	["JSONC", value(true, true, JSONC)],
+	["JSONL", value(true, true, JSONL)],
+	["TOML", value(true, true, TOML)],
+	["YAML", value(true, true, YAML)],
+	["Transpiler", value(true, true, Transpiler)],
+	["argv", value(true, true, argv)],
 	["cwd", value(true, false, cwd)],
+	["color", value(true, true, color)],
 	["deepEquals", value(true, true, deepEquals)],
 	["env", value(false, true, env)],
 	["file", value(true, true, file)],
 	["gc", value(true, true, gc)],
-	["Glob", value(true, true, Glob)],
 	["hash", value(true, true, hash)],
 	["inspect", value(true, true, inspect)],
 	["isMainThread", value(false, true, isMainThread)],
-	["JSONC", value(true, true, JSONC)],
-	["JSONL", value(true, true, JSONL)],
 	[
 		"main",
 		{
@@ -196,15 +204,15 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 			configurable: false,
 		},
 	],
+	["nanoseconds", value(true, true, nanoseconds)],
 	["version_with_sha", value(false, false, version_with_sha)],
 	["plugin", value(true, true, plugin)],
-	["randomUUIDv5", value(true, true, randomUUIDv5)],
 	["randomUUIDv7", value(true, true, randomUUIDv7)],
+	["randomUUIDv5", value(true, true, randomUUIDv5)],
 	["resolveSync", value(true, true, resolveSync)],
 	["revision", value(false, true, revision)],
 	["semver", value(false, true, semver)],
 	["serve", value(true, true, serve)],
-	["SHA256", value(true, true, SHA256)],
 	["sleep", value(true, true, sleep)],
 	["sleepSync", value(true, true, sleepSync)],
 	["spawn", value(true, true, spawn)],
@@ -215,13 +223,10 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["stringWidth", value(true, true, stringWidth)],
 	["stripANSI", value(true, true, stripANSI)],
 	["Terminal", value(true, true, Terminal)],
-	["TOML", value(true, true, TOML)],
-	["Transpiler", value(true, true, Transpiler)],
 	["unsafe", value(true, true, unsafe)],
 	["version", value(false, true, version)],
 	["which", value(true, true, which)],
 	["write", value(true, true, write)],
-	["YAML", value(true, true, YAML)],
 	[Symbol.toStringTag, { value: "Bun", writable: false, enumerable: false, configurable: true }],
 ];
 for (const [key, descriptor] of members) Object.defineProperty(Bun, key, descriptor);

@@ -1,6 +1,6 @@
 // internal:mock-clock — the monotonic clock `bun:test`'s fake timers substitute for the real one:
-// `performance.now()`, `performance.timeOrigin`, `process.hrtime()` and `process.uptime()` read it
-// while it is set (Bun's `overridden_performance_now`, `overridden_time_origin` and
+// `Bun.nanoseconds()`, `performance.now()`, `performance.timeOrigin`, `process.hrtime()` and
+// `process.uptime()` read it while it is set (Bun's `overridden_performance_now`, `overridden_time_origin` and
 // `mock_time`). The wall clock (`Date`) is overridden natively (`internal:bun-test-native`
 // `setDateNow`).
 
