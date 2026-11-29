@@ -79,9 +79,57 @@ fn submit(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 enum Job {
     File(ops::Request, Option<std::sync::Arc<ops::Descriptor>>),
+    Blocking(Box<dyn BlockingWork>),
     Watch(watch::Start),
     #[cfg(target_os = "linux")]
     Stop(watch::Handle),
+}
+
+trait BlockingWork: Send {
+    fn run(&mut self);
+    fn finish(self: Box<Self>, rt: &mut Rt) -> PyResult<Value>;
+}
+
+enum BlockingState<W, T> {
+    Queued(W),
+    Finished(T),
+}
+
+struct BlockingJob<W, T> {
+    state: Option<BlockingState<W, T>>,
+    finish: fn(&mut Rt, T) -> PyResult<Value>,
+}
+
+impl<W: FnOnce() -> T + Send, T: Send> BlockingWork for BlockingJob<W, T> {
+    fn run(&mut self) {
+        let Some(BlockingState::Queued(work)) = self.state.take() else {
+            unreachable!("libuv runs each submitted job once");
+        };
+        self.state = Some(BlockingState::Finished(work()));
+    }
+
+    fn finish(self: Box<Self>, rt: &mut Rt) -> PyResult<Value> {
+        let Some(BlockingState::Finished(result)) = self.state else {
+            unreachable!("libuv delivers the result after the job ran");
+        };
+        (self.finish)(rt, result)
+    }
+}
+
+/// Runs native work off-thread and settles a promise with its result on the owner loop.
+/// Only owned Rust data crosses the thread boundary; `finish` may create or throw JS values.
+///
+/// # Errors
+/// On failure to allocate the promise or submit the job.
+pub fn enqueue_blocking<T: Send + 'static>(
+    rt: &mut Rt,
+    work: impl FnOnce() -> T + Send + 'static,
+    finish: fn(&mut Rt, T) -> PyResult<Value>,
+) -> PyResult<Value> {
+    enqueue(rt, Job::Blocking(Box::new(BlockingJob {
+        state: Some(BlockingState::Queued(work)),
+        finish,
+    })), None)
 }
 
 fn enqueue(rt: &mut Rt, request: Job, subscription: Option<watch::Subscription>) -> PyResult<Value> {
@@ -139,12 +187,13 @@ mod completion {
     use crate::VmThread;
 
     use super::ops::{self, Output};
-    use super::{Job, watch};
+    use super::{BlockingWork, Job, watch};
     use crate::js_runtime::event_loop::Waker;
     use crate::js_runtime::{host, promise};
 
     enum ResultValue {
         File(Output),
+        Blocking(Box<dyn BlockingWork>),
         Watch(watch::Prepared),
     }
 
@@ -286,6 +335,10 @@ mod completion {
         let Work { id, request, sender } = work;
         let result = match request {
             Job::File(request, _lease) => request.execute().map(ResultValue::File),
+            Job::Blocking(mut work) => {
+                work.run();
+                Ok(ResultValue::Blocking(work))
+            }
             Job::Watch(start) => start.prepare(id, Arc::downgrade(&sender)).map(ResultValue::Watch),
             #[cfg(target_os = "linux")]
             Job::Stop(handle) => {
@@ -366,6 +419,7 @@ mod completion {
                 roots.set(0, promise);
                 let result = match result {
                     Ok(ResultValue::File(output)) => ops::materialize(&mut vm.rt, output),
+                    Ok(ResultValue::Blocking(work)) => work.finish(&mut vm.rt),
                     Ok(ResultValue::Watch(prepared)) => {
                         let event_loop = host::io_loop(vm)?;
                         let mut borrow = queue.borrow_mut();

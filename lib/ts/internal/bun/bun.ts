@@ -24,6 +24,7 @@ import { hash } from "internal:bun/hash";
 import { JSONL } from "internal:bun/jsonl";
 import { YAML } from "internal:bun/yaml";
 import { plugin } from "internal:bun/plugin";
+import { secrets } from "internal:bun/secrets";
 import { semver } from "internal:bun/semver";
 import { serve } from "internal:bun/serve";
 import { SHA256 } from "internal:bun/sha256";
@@ -164,7 +165,7 @@ export {
 	$, CryptoHasher, deepEquals,
 	escapeHTML, file, fileURLToPath, Glob, hash,
 	JSONL, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
-	resolveSync, semver, serve, SHA256, spawn, spawnSync,
+	resolveSync, secrets, semver, serve, SHA256, spawn, spawnSync,
 	stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, wrapAnsi, write,
 	YAML,
 };
@@ -230,6 +231,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["unsafe", value(true, true, unsafe)],
 	["version", value(false, true, version)],
 	["which", value(true, true, which)],
+	["secrets", value(true, true, secrets)],
 	["write", value(true, true, write)],
 	[Symbol.toStringTag, { value: "Bun", writable: false, enumerable: false, configurable: true }],
 ];

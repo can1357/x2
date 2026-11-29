@@ -19,6 +19,8 @@ pub(crate) mod asyncfn;
 mod bigint;
 mod brotli;
 mod bun_test_native;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod bun_secrets;
 mod transpiler;
 pub(crate) mod call_errors;
 pub mod buffers;
@@ -37,6 +39,7 @@ mod dynamic_source;
 mod ffi;
 pub(crate) mod function_base;
 mod fs_native;
+pub use fs_native::enqueue_blocking;
 mod function_props;
 mod globals;
 pub(crate) use globals::{new_plain_error, string_conversion};
@@ -1838,6 +1841,10 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:transpiler" {
         return transpiler::module(vm_of(rt));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if spec == "internal:bun-secrets" {
+        return bun_secrets::module(vm_of(rt));
     }
     if spec == "internal:bun-test-native" {
         return bun_test_native::module(vm_of(rt));
