@@ -339,6 +339,8 @@ pub(super) fn quickens(op: Op) -> bool {
                 | Op::CALL_METHOD
                 | Op::GET_ITEM
                 | Op::SET_ITEM
+                | Op::JS_GET_ELEM
+                | Op::JS_SET_ELEM
                 | Op::ITER_NEXT
         )
 }
@@ -632,7 +634,18 @@ impl AccessPlan {
             Op::GET_ITEM_K | Op::SET_ITEM_K | Op::JS_GET_ELEM | Op::JS_SET_ELEM
         ) {
             let index = input.canon[pc + 1].bits() as usize;
-            core::ptr::from_ref(input.code.item_sites().get(index)?).addr()
+            let site = input.code.item_sites().get(index)?;
+            // A cold computed-key site has no layout to inline. Let its generic run
+            // train and count toward recompilation, as for GET_ITEM/SET_ITEM. Calling
+            // the cache stub here would keep even a subsequently monomorphic site out
+            // of native code: successful helper calls never count as template misses.
+            if matches!(op, Op::JS_GET_ELEM | Op::JS_SET_ELEM)
+                && input.exec_op(pc) == Some(op)
+                && site.state.counter != vm::quicken::DISABLED
+            {
+                return None;
+            }
+            core::ptr::from_ref(site).addr()
         } else {
             if input.js_sites.is_null() || ins.c() >= input.code.attr_sites().len() {
                 return None;
