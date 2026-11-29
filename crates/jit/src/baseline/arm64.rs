@@ -1319,8 +1319,19 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
             asm.mem(IntMem::Ldrh, X7, X5, FUNC_RECEIVER_ARITY);
             asm.bind(compare);
         } else { asm.mem(IntMem::Ldrh, X7, X5, FUNC_ARITY); }
+        let bound = asm.label();
         asm.put(a::cmp(W, X7, X6, Shift::Lsl, 0));
-        asm.b_cond(Cond::Ne, adjust);
+        asm.b_cond(Cond::Eq, bound);
+        // Missing parameters (or no fast arity at all) take the runtime's binder.
+        asm.b_cond(Cond::Hi, adjust);
+        // More arguments than parameters: JS code binds the first `arity` and drops the
+        // rest, which nothing reads (a fast arity rules out `arguments` and rest
+        // parameters). Python code raises, through the runtime path.
+        asm.ldr(X8, X5, FUNC_CODE);
+        asm.mem(IntMem::LdrW, X8, X8, vm::code::Code::FLAGS_OFFSET as i64);
+        asm.tbz(false, X8, compiler::CodeFlags::JS.bits().trailing_zeros(), adjust);
+        asm.mov(X6, X7);
+        asm.bind(bound);
         asm.mem(IntMem::LdrW, X7, TH, TH_DEPTH);
         asm.mem(IntMem::LdrW, X10, TH, TH_LIMIT);
         asm.put(a::cmp(W, X7, X10, Shift::Lsl, 0));

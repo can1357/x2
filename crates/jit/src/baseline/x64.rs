@@ -1269,8 +1269,19 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
             asm.ldh(RAX, R10, FUNC_RECEIVER_ARITY);
             asm.bind(compare);
         } else { asm.ldh(RAX, R10, FUNC_ARITY); }
+        let bound = asm.label();
         asm.alu(Alu::Cmp, RAX, RSI);
-        asm.jcc(Cond::Ne, adjust);
+        asm.jcc(Cond::E, bound);
+        // Missing parameters (or no fast arity at all) take the runtime's binder.
+        asm.jcc(Cond::A, adjust);
+        // More arguments than parameters: JS code binds the first `arity` and drops the
+        // rest, which nothing reads (a fast arity rules out `arguments` and rest
+        // parameters). Python code raises, through the runtime path.
+        asm.ld(R11, R10, FUNC_CODE);
+        asm.testm32(R11, vm::code::Code::FLAGS_OFFSET as i64, compiler::CodeFlags::JS.bits());
+        asm.jcc(Cond::E, adjust);
+        asm.mov(RSI, RAX);
+        asm.bind(bound);
         asm.ld32(RDI, TH, TH_DEPTH);
         asm.cmpm_w(RDI, TH, TH_LIMIT);
         asm.jcc(Cond::Ae, miss);
