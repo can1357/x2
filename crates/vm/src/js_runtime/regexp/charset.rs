@@ -467,10 +467,6 @@ pub(super) fn property(name: &str, value: Option<&str>) -> Option<CharSet> {
         return Some(categories(group));
     }
     Some(match name {
-        "Emoji" => return icu_property(icu::UCHAR_EMOJI, 1),
-        "Emoji_Modifier" | "EMod" => return icu_property(icu::UCHAR_EMOJI_MODIFIER, 1),
-        "Extended_Pictographic" | "ExtPict" => return icu_property(icu::UCHAR_EXTENDED_PICTOGRAPHIC, 1),
-        "Regional_Indicator" | "RI" => return icu_property(icu::UCHAR_REGIONAL_INDICATOR, 1),
         "Any" => CharSet::from_ranges(vec![(0, MAX)]),
         "ASCII" => CharSet::from_ranges(vec![(0, 0x7F)]),
         "Assigned" => categories(&[Category::Unassigned]).complement(),
@@ -499,6 +495,58 @@ pub(super) fn property(name: &str, value: Option<&str>) -> Option<CharSet> {
             (0x205F, 0x205F),
             (0x3000, 0x3000),
         ]),
+        _ => return icu_binary(name).and_then(|property| icu_property(property, 1)),
+    })
+}
+
+/// The ICU `UProperty` number (unicode/uchar.h) of an ECMAScript binary property, by long or
+/// short name. `property` answers the rest of ECMA-262's table (`ASCII`, `Any`, `Assigned`,
+/// the case properties, `Hex_Digit`, `White_Space`) from local tables.
+fn icu_binary(name: &str) -> Option<i32> {
+    Some(match name {
+        "Alphabetic" | "Alpha" => 0,
+        "Bidi_Control" | "Bidi_C" => 2,
+        "Bidi_Mirrored" | "Bidi_M" => 3,
+        "Dash" => 4,
+        "Default_Ignorable_Code_Point" | "DI" => 5,
+        "Deprecated" | "Dep" => 6,
+        "Diacritic" | "Dia" => 7,
+        "Extender" | "Ext" => 8,
+        "Grapheme_Base" | "Gr_Base" => 10,
+        "Grapheme_Extend" | "Gr_Ext" => 11,
+        "ID_Continue" | "IDC" => 15,
+        "ID_Start" | "IDS" => 16,
+        "Ideographic" | "Ideo" => 17,
+        "IDS_Binary_Operator" | "IDSB" => 18,
+        "IDS_Trinary_Operator" | "IDST" => 19,
+        "Join_Control" | "Join_C" => 20,
+        "Logical_Order_Exception" | "LOE" => 21,
+        "Math" => 23,
+        "Noncharacter_Code_Point" | "NChar" => 24,
+        "Quotation_Mark" | "QMark" => 25,
+        "Radical" => 26,
+        "Soft_Dotted" | "SD" => 27,
+        "Terminal_Punctuation" | "Term" => 28,
+        "Unified_Ideograph" | "UIdeo" => 29,
+        "XID_Continue" | "XIDC" => 32,
+        "XID_Start" | "XIDS" => 33,
+        "Sentence_Terminal" | "STerm" => 35,
+        "Variation_Selector" | "VS" => 36,
+        "Pattern_Syntax" | "Pat_Syn" => 42,
+        "Pattern_White_Space" | "Pat_WS" => 43,
+        "Changes_When_Lowercased" | "CWL" => 51,
+        "Changes_When_Uppercased" | "CWU" => 52,
+        "Changes_When_Titlecased" | "CWT" => 53,
+        "Changes_When_Casefolded" | "CWCF" => 54,
+        "Changes_When_Casemapped" | "CWCM" => 55,
+        "Changes_When_NFKC_Casefolded" | "CWKCF" => 56,
+        "Emoji" => 57,
+        "Emoji_Presentation" | "EPres" => 58,
+        "Emoji_Modifier" | "EMod" => 59,
+        "Emoji_Modifier_Base" | "EBase" => 60,
+        "Emoji_Component" | "EComp" => 61,
+        "Regional_Indicator" | "RI" => 62,
+        "Extended_Pictographic" | "ExtPict" => 64,
         _ => return None,
     })
 }

@@ -696,15 +696,7 @@ pub const U_MEMORY_ALLOCATION_ERROR: UErrorCode = 7;
 pub const U_STRING_NOT_TERMINATED_WARNING: UErrorCode = -124;
 /// `U_USING_DEFAULT_WARNING`.
 pub const U_USING_DEFAULT_WARNING: UErrorCode = -127;
-/// The Emoji binary property (`UProperty` in `unicode/uchar.h`).
-pub const UCHAR_EMOJI: i32 = 57;
-/// The `Emoji_Modifier` binary property.
-pub const UCHAR_EMOJI_MODIFIER: i32 = 59;
-/// The `Regional_Indicator` binary property.
-pub const UCHAR_REGIONAL_INDICATOR: i32 = 62;
-/// The `Extended_Pictographic` binary property.
-pub const UCHAR_EXTENDED_PICTOGRAPHIC: i32 = 64;
-/// The primary script of a character.
+/// The primary script of a character (`UProperty` in `unicode/uchar.h`).
 pub const UCHAR_SCRIPT: i32 = 0x100A;
 /// The set of scripts with which a character is used.
 pub const UCHAR_SCRIPT_EXTENSIONS: i32 = 0x7000;

@@ -2162,10 +2162,30 @@ for (const invalid of ["sc=han", "SC=Han", "Han", "sc=Jpan", "sc=OldItalic", "sc
     try { new RegExp("\\p{" + invalid + "}", "u"); } catch (e) { error = e; }
     check(error instanceof SyntaxError, invalid);
 }
-check(/\p{Emoji}/u.test("1") && !/\p{Emoji}/u.test("a"), "Emoji");
-check(/[\p{Emoji_Modifier}&&\p{EMod}]/v.test("🏿") && !/\p{EMod}/u.test("👋"), "Emoji_Modifier");
-check(/[\p{Extended_Pictographic}&&\p{ExtPict}]/v.test("🚀") && !/\p{ExtPict}/u.test("1"), "Extended_Pictographic");
-check(/[\p{Regional_Indicator}&&\p{RI}]/v.test("🇺") && !/\p{RI}/u.test("U"), "Regional_Indicator");
+const binary = [
+    ["Alphabetic", "Alpha", "a"], ["Bidi_Control", "Bidi_C", "\u200e"], ["Bidi_Mirrored", "Bidi_M", "("],
+    ["Changes_When_Casefolded", "CWCF", "A"], ["Changes_When_Casemapped", "CWCM", "a"],
+    ["Changes_When_Lowercased", "CWL", "A"], ["Changes_When_NFKC_Casefolded", "CWKCF", "A"],
+    ["Changes_When_Titlecased", "CWT", "a"], ["Changes_When_Uppercased", "CWU", "a"], ["Dash", "Dash", "-"],
+    ["Default_Ignorable_Code_Point", "DI", "\u00ad"], ["Deprecated", "Dep", "\u0149"], ["Diacritic", "Dia", "^"],
+    ["Emoji", "Emoji", "1"], ["Emoji_Component", "EComp", "#"], ["Emoji_Modifier", "EMod", "🏿"],
+    ["Emoji_Modifier_Base", "EBase", "👋"], ["Emoji_Presentation", "EPres", "🚀"],
+    ["Extended_Pictographic", "ExtPict", "☺"], ["Extender", "Ext", "\u00b7"], ["Grapheme_Base", "Gr_Base", "a"],
+    ["Grapheme_Extend", "Gr_Ext", "\u0300"], ["IDS_Binary_Operator", "IDSB", "\u2ff0"],
+    ["IDS_Trinary_Operator", "IDST", "\u2ff2"], ["ID_Continue", "IDC", "1"], ["ID_Start", "IDS", "a"],
+    ["Ideographic", "Ideo", "汉"], ["Join_Control", "Join_C", "\u200d"], ["Logical_Order_Exception", "LOE", "\u0e40"],
+    ["Math", "Math", "+"], ["Noncharacter_Code_Point", "NChar", "\uffff"], ["Pattern_Syntax", "Pat_Syn", "!"],
+    ["Pattern_White_Space", "Pat_WS", "\u200e"], ["Quotation_Mark", "QMark", "\""], ["Radical", "Radical", "\u2e80"],
+    ["Regional_Indicator", "RI", "🇺"], ["Sentence_Terminal", "STerm", "."], ["Soft_Dotted", "SD", "i"],
+    ["Terminal_Punctuation", "Term", ","], ["Unified_Ideograph", "UIdeo", "汉"], ["Variation_Selector", "VS", "\ufe0f"],
+    ["XID_Continue", "XIDC", "1"], ["XID_Start", "XIDS", "a"],
+];
+for (const [long, short, member] of binary) {
+    const both = new RegExp(`^[\\p{${long}}&&\\p{${short}}]$`, "v");
+    check(both.test(member) && !both.test("\0"), long);
+}
+const textStyle = /((?=\p{Extended_Pictographic})\P{Emoji_Presentation})[\uFE0E\uFE0F]?/u;
+check(textStyle.exec("🚀☺\uFE0F")[0] === "☺\uFE0F" && !textStyle.test("🚀"), "text-presentation pictographs");
 for (const flags of ["", "u"]) {
     const m = new RegExp("[[](?<letter>[a-z])\\1", flags).exec("[aa");
     check(m[1] === "a" && m.groups.letter === "a", "capture after literal opening bracket");
