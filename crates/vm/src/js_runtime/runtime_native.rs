@@ -1,11 +1,12 @@
 //! `internal:runtime`: the natives behind `Bun`'s runtime helpers (`lib/ts/bun/index.ts`):
 //! `Bun.color`, `Bun.hash`, the `gc`/`heapSize`/`memoryFootprint`/`heapReport` observability
-//! calls, `sleepSync`, `gcAggressionLevel` and `setJitDeferral`.
+//! calls, `sleepSync`, `gcAggressionLevel`, `setJitDeferral`, and `Bun.Image`'s backend selector.
 //!
 //! Nothing here is platform-specific beyond what [`memory_footprint_entry`] can ask the
 //! system, so the module is built on every platform; it lived in `spawn_native` (a POSIX
 //! module) only because that came first, which kept `Bun.color` and `Bun.hash` off Windows.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use abi::Value;
@@ -18,6 +19,18 @@ use crate::registry::StateKey;
 
 /// The `internal:runtime` module object (a dict, built once per interpreter).
 static RUNTIME_MODULE: StateKey = StateKey::new("js.internal_runtime");
+
+// Workers have separate module instances but share Bun.Image.backend.
+static IMAGE_SYSTEM_BACKEND: AtomicBool = AtomicBool::new(cfg!(any(target_os = "macos", windows)));
+
+fn image_system_backend(_: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let next = arg(args, 0);
+    if next.is_undefined() {
+        return Ok(Value::from_bool(IMAGE_SYSTEM_BACKEND.load(Ordering::Relaxed)));
+    }
+    IMAGE_SYSTEM_BACKEND.store(next == Value::TRUE, Ordering::Relaxed);
+    Ok(Value::UNDEFINED)
+}
 
 // ---------------------------------------------------------------------------------------
 // `internal:runtime`.
@@ -204,6 +217,7 @@ pub(super) static RUNTIME_FUNCTIONS: &[MethodDef] = &[
     positional("heapReport", 0, heap_report).with_sig(&HEAP_REPORT_SIG),
     positional("gcAggressionLevel", 1, gc_aggression_level).with_sig(&GC_AGGRESSION_SIG),
     positional("setJitDeferral", 1, set_jit_deferral).with_sig(&SET_JIT_DEFERRAL_SIG),
+    positional("imageSystemBackend", 1, image_system_backend),
 ];
 
 /// The `internal:runtime` module object, built once per interpreter.

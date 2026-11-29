@@ -59,6 +59,13 @@ export class BodyInternal {
 const TEXT_TYPE = "text/plain;charset=utf-8";
 const URLENCODED_TYPE = "application/x-www-form-urlencoded;charset=UTF-8";
 
+/** Images encode synchronously when passed directly as request/response bodies. */
+let imageBodyEncoder: ((value: unknown) => { bytes: Uint8Array; type: string } | undefined) | undefined;
+
+export function registerImageBodyEncoder(encoder: NonNullable<typeof imageBodyEncoder>): void {
+	imageBodyEncoder = encoder;
+}
+
 /**
  * `extract a body` from `init` (not `null`/`undefined`). Streams must be neither locked nor
  * disturbed.
@@ -70,6 +77,8 @@ export function extractBody(init: unknown): BodyInternal {
 	if (blob !== undefined) {
 		return new BodyInternal({ kind: "blob", blob }, null, blob.type === "" ? TEXT_TYPE : blob.type, blob.type === "" ? null : blob.type);
 	}
+	const image = imageBodyEncoder?.(init);
+	if (image) return new BodyInternal({ kind: "bytes", bytes: image.bytes }, null, image.type, image.type);
 	const form = formDataInternal(init);
 	if (form !== undefined) {
 		const { body, contentType } = serializeMultipart(form);

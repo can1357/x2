@@ -13,6 +13,7 @@
 import { registerHostCloner } from "internal:clone";
 import { codedError } from "internal:errors";
 import * as natives from "internal:modules";
+import type * as ImageModule from "internal:bun/image";
 import type * as MimeTypes from "internal:mime-types";
 import {
 	type Dynamic,
@@ -343,12 +344,8 @@ export function registerFormDataParser(parser: FormDataParser): void {
 	formDataParser = parser;
 }
 
-/** `Bun.Image`, registered by the image module (`Blob.prototype.image`). */
-let imageFactory: ((blob: Blob) => unknown) | undefined;
-
-export function registerImageFactory(factory: (blob: Blob) => unknown): void {
-	imageFactory = factory;
-}
+// Resolve lazily so a Blob can construct an Image even before the Bun global is read.
+let imageModule: typeof ImageModule | undefined;
 
 export class Blob {
 	#b: BlobInternal;
@@ -445,7 +442,9 @@ export class Blob {
 		const part = blob.parts.length === 1 ? blob.parts[0] : undefined;
 		const parts = part?.store.kind === "file"
 			? [{ store: part.store, offset: part.offset + from, length }]
-			: sliceParts(blob.parts, from, from + length);
+			: length === 0 && blob.parts.length > 0
+				? [{ store: blob.parts[0].store, offset: blob.parts[0].offset, length: 0 }]
+				: sliceParts(blob.parts, from, from + length);
 		const sliced = new BlobInternal(parts, length, type, known);
 		sliced.name = blob.name;
 		sliced.lastModified = blob.lastModified;
@@ -492,11 +491,10 @@ export class Blob {
 		});
 	}
 
-	image(): unknown {
-		const blob = blobOf(this);
-		if (blob === undefined) throw receiverError("image");
-		if (imageFactory === undefined) throw new TypeError("Bun.Image is not available in this runtime");
-		return imageFactory(this);
+	image(options: unknown = undefined): InstanceType<typeof ImageModule.Image> {
+		if (blobOf(this) === undefined) throw receiverError("image");
+		const { Image } = imageModule ??= natives.builtin("internal:bun/image");
+		return new Image(this, options);
 	}
 
 	exists(): Promise<boolean> {

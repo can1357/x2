@@ -27,6 +27,7 @@ import { deepEquals } from "internal:runtime";
 import { file, stderr, stdin, stdout, write } from "internal:bun/files";
 import { Glob } from "internal:bun/glob";
 import { hash } from "internal:bun/hash";
+import { Image } from "internal:bun/image";
 import { JSONL } from "internal:bun/jsonl";
 import { SHA1, sha } from "internal:bun/legacy-hash";
 import { markdown } from "internal:bun/markdown";
@@ -171,7 +172,7 @@ function getMain(): unknown {
 
 export {
 	$, Archive, Cookie, CookieMap, CryptoHasher, deepEquals, deflateSync,
-	escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, inflateSync,
+	escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, Image, inflateSync,
 	JSONL, markdown, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
 	resolveSync, secrets, semver, serve, sha, SHA1, SHA256, spawn, spawnSync,
 	stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, wrapAnsi, write,
@@ -188,6 +189,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["CookieMap", value(false, true, CookieMap)],
 	["CryptoHasher", value(true, true, CryptoHasher)],
 	["Glob", value(true, true, Glob)],
+	["Image", value(true, true, Image)],
 	["SHA1", value(true, true, SHA1)],
 	["SHA256", value(true, true, SHA256)],
 	["JSONC", value(true, true, JSONC)],
