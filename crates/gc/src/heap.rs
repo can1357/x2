@@ -1573,6 +1573,14 @@ impl Heap {
             .unwrap_or(false)
     }
 
+    /// Whether the object starting at `addr` is young; false outside the heap.
+    fn is_young(&self, addr: usize) -> bool {
+        self.arenas
+            .is_old(addr)
+            .or_else(|| self.large.is_old(addr))
+            .is_some_and(|old| !old)
+    }
+
     /// Calls `visitor` with every allocated object, in unspecified order (`gc.get_objects()`).
     ///
     /// That is every object not reclaimed yet: the survivors of the last collection

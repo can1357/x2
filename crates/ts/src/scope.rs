@@ -363,12 +363,23 @@ pub struct ClassInfo {
     pub computed_fields: u8,
     /// The inner name binding, which holds the class once it is created.
     pub binding: BindingId,
-    /// The private names the class declares (without `#`), each with the hidden binding
-    /// of the private name value made when the class is evaluated, in declaration order.
-    pub privates: Vec<(Box<str>, BindingId)>,
+    /// The private names the class declares, in declaration order.
+    pub privates: Vec<PrivateName>,
     /// The hidden binding holding each private method or accessor function, by the
     /// member's `span.start`.
     pub private_fns: SpanMap,
+}
+
+/// A private name a class declares.
+#[derive(Clone, Debug)]
+pub struct PrivateName {
+    /// The name, without `#`.
+    pub name: Box<str>,
+    /// The hidden binding holding the private environment of the name's placement, made
+    /// when the class is evaluated; [`ScopeTable::private_slots`] gives the name's slot in it.
+    pub binding: BindingId,
+    /// Whether the name is declared `static` (lives on the class, not its instances).
+    pub is_static: bool,
 }
 
 /// The compile-time value of an enum member.
@@ -430,6 +441,10 @@ pub struct ScopeTable<'p> {
     /// The private name binding each private reference resolves to: `o.#x` by the
     /// member expression's `span.end`, `#x in o` by its `span.start`.
     pub private_refs: SpanMap,
+    /// The element slot of each private name binding in the records of its class's private
+    /// environment: the name's position among the class's names of the same placement
+    /// (static or instance).
+    pub private_slots: FastMap<BindingId, u32>,
     /// The hidden module-scope binding caching each tagged template site's template
     /// object (`undefined` until the site first runs), by the template's `span.end`.
     pub templates: SpanMap,
@@ -1778,8 +1793,8 @@ impl<'p> Analyzer<'p> {
         &mut self,
         span_start: u32,
         members: &[ClassMember],
-    ) -> (Vec<(Box<str>, BindingId)>, SpanMap) {
-        let mut privates: Vec<(Box<str>, BindingId)> = Vec::new();
+    ) -> (Vec<PrivateName>, SpanMap) {
+        let mut privates: Vec<PrivateName> = Vec::new();
         // Each name's placement and the accessor halves declared so far (`None`: a field
         // or method, which never pairs).
         let mut declared: Vec<(Box<str>, bool, Option<MethodKind>, bool)> = Vec::new();
@@ -1819,8 +1834,10 @@ impl<'p> Analyzer<'p> {
                 None => {
                     declared.push(((*name).into(), is_static, accessor, false));
                     let frame = self.frames.len() - 1;
-                    let brand = self.declare_in(frame, format!("#{name}").into(), BindKind::Hidden, false);
-                    privates.push(((*name).into(), brand));
+                    let binding = self.declare_in(frame, format!("#{name}").into(), BindKind::Hidden, false);
+                    let slot = privates.iter().filter(|private| private.is_static == is_static).count();
+                    self.t.private_slots.insert(binding, slot as u32);
+                    privates.push(PrivateName { name: (*name).into(), binding, is_static });
                 }
             }
             if kind.is_some() {

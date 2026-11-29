@@ -138,12 +138,16 @@ impl JsControlOp {
     }
 }
 
-/// Operation selector for `Intrinsic::JsPrivate`, passed as its first call argument.
-#[derive(Clone, Copy)]
+/// Operation of an `Intrinsic::JsPrivate` selector, its first call argument
+/// ([`JsPrivateOp::selector`]). Each operation but [`JsPrivateOp::Environment`] names a
+/// private element by its environment (the call's third argument) and the element's slot
+/// in that environment's per-receiver records (the selector's upper bits).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(i64)]
 pub enum JsPrivateOp {
-    /// Creates the brand identified by the supplied diagnostic name.
-    Name,
+    /// Creates the private environment of one placement (instance or static) of one class
+    /// evaluation, from the tuple of its `#name`s in slot order.
+    Environment,
     /// Gets a branded field, method or accessor.
     Get,
     /// Assigns a branded field or calls its setter.
@@ -161,19 +165,32 @@ pub enum JsPrivateOp {
 }
 
 impl JsPrivateOp {
-    /// Decodes a private-operation selector issued by the compiler.
-    pub const fn from_i64(op: i64) -> Option<Self> {
-        Some(match op {
-            0 => Self::Name,
+    /// Selector bits below the element slot.
+    const SLOT_SHIFT: u32 = 3;
+
+    /// The selector of this operation on the element at `slot`.
+    #[inline]
+    pub const fn selector(self, slot: u32) -> i64 {
+        self as i64 | (slot as i64) << Self::SLOT_SHIFT
+    }
+
+    /// Decodes a selector issued by the compiler into its operation and element slot.
+    #[inline]
+    pub const fn decode(selector: i64) -> Option<(Self, usize)> {
+        if selector < 0 {
+            return None;
+        }
+        let op = match selector & ((1 << Self::SLOT_SHIFT) - 1) {
+            0 => Self::Environment,
             1 => Self::Get,
             2 => Self::Set,
             3 => Self::Has,
             4 => Self::Field,
             5 => Self::Method,
             6 => Self::Getter,
-            7 => Self::Setter,
-            _ => return None,
-        })
+            _ => Self::Setter,
+        };
+        Some((op, (selector >> Self::SLOT_SHIFT) as usize))
     }
 }
 

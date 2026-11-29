@@ -74,13 +74,21 @@ impl<'a> Cx<'a> {
             reg
         });
         self.enter_block(BlockKey::Class(class.span.start), &[]);
-        // Every evaluation of the class makes new private names.
-        for (name, binding) in &info.privates {
-            let value = self.alloc();
-            self.load_str(value, &format!("#{name}"));
-            self.private_op(JsPrivateOp::Name, &[value], value);
-            self.store_binding(*binding, value);
-            self.free_reg(value);
+        // Every evaluation of the class makes new private names: one environment for its
+        // instance names and one for its static names, which each name's binding holds.
+        for is_static in [false, true] {
+            let mut placement = info.privates.iter().filter(|private| private.is_static == is_static).peekable();
+            if placement.peek().is_none() {
+                continue;
+            }
+            let names = placement.map(|private| self.str_const(&format!("#{}", private.name))).collect();
+            let environment = self.alloc();
+            self.load_const(environment, Constant::Tuple(names));
+            self.private_op(JsPrivateOp::Environment, 0, &[environment], environment);
+            for private in info.privates.iter().filter(|private| private.is_static == is_static) {
+                self.store_binding(private.binding, environment);
+            }
+            self.free_reg(environment);
         }
         self.classes.push(info.binding);
         let mut window = self.regs().open_call();
@@ -502,13 +510,15 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// The binding holding the private name `#name` that `class` declares.
-    fn private_binding(&self, class: ClassRef<'a>, name: &str) -> BindingId {
-        self.t.classes[&class.span.start]
+    /// The binding holding the private environment of the name `#name` that `class`
+    /// declares, and the name's slot in it.
+    fn private_binding(&self, class: ClassRef<'a>, name: &str) -> (BindingId, u32) {
+        let binding = self.t.classes[&class.span.start]
             .privates
             .iter()
-            .find_map(|(declared, binding)| (**declared == *name).then_some(*binding))
-            .expect("scope analysis declares every private name of the class")
+            .find_map(|private| (*private.name == *name).then_some(private.binding))
+            .expect("scope analysis declares every private name of the class");
+        (binding, self.t.private_slots[&binding])
     }
 
     /// Installs the private method or accessor `#name` of `class` (`kind`, the member at
@@ -521,7 +531,8 @@ impl<'a> Cx<'a> {
         kind: MethodKind,
         start: u32,
     ) {
-        let brand = self.load_binding(self.private_binding(class, name));
+        let (binding, slot) = self.private_binding(class, name);
+        let brand = self.load_binding(binding);
         let function = self.load_binding(self.t.classes[&class.span.start].private_fns.at(start));
         let op = match kind {
             MethodKind::Method => JsPrivateOp::Method,
@@ -529,7 +540,7 @@ impl<'a> Cx<'a> {
             MethodKind::Set => JsPrivateOp::Setter,
         };
         let result = self.alloc();
-        self.private_op(op, &[object, brand.reg, function.reg], result);
+        self.private_op(op, slot, &[object, brand.reg, function.reg], result);
         self.free_reg(result);
         self.free(function);
         self.free(brand);
@@ -556,9 +567,10 @@ impl<'a> Cx<'a> {
         match (computed, key) {
             (Some(key), _) => self.set_elem(item, object.reg, key.reg),
             (None, PropKey::Private(name)) => {
-                let brand = self.load_binding(self.private_binding(class, name));
+                let (binding, slot) = self.private_binding(class, name);
+                let brand = self.load_binding(binding);
                 let result = self.alloc();
-                self.private_op(JsPrivateOp::Field, &[object.reg, brand.reg, item], result);
+                self.private_op(JsPrivateOp::Field, slot, &[object.reg, brand.reg, item], result);
                 self.free_reg(result);
                 self.free(brand);
             }
@@ -667,7 +679,7 @@ impl<'a> Cx<'a> {
                 self.super_elem_with(dst, operands, key.reg);
                 self.regs().release_to(operands);
             }
-            Key::Private(_) => unreachable!("scope analysis rejects `super.#x`"),
+            Key::Private(..) => unreachable!("scope analysis rejects `super.#x`"),
         }
     }
 

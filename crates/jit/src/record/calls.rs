@@ -233,8 +233,8 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 rec.guard(IrOp::EQ, selector, expected)?;
                 let object = value_ref(rec, insn.b + 1)?;
                 let brand = value_ref(rec, insn.b + 2)?;
-                if op == compiler::opflags::JsPrivateOp::Get as i64
-                    && let Some(result) = inline_private_slot(rec, receiver, object, token, brand)?
+                if let Some((compiler::opflags::JsPrivateOp::Get, slot)) = compiler::opflags::JsPrivateOp::decode(op)
+                    && let Some(result) = inline_private_slot(rec, slot, receiver, object, token, brand)?
                 {
                     rec.set(insn.a, result);
                     return Ok(());
@@ -1159,29 +1159,38 @@ fn bind_defaults(
     fill_defaults(rec, function, window, given, fill)
 }
 
-/// A private method or function-/int-valued field of a singleton brand.
-/// Keep the table, not its weak key or value, in trace roots.
+/// A private method or function-/int-valued field (element `slot`) of a brand with one
+/// receiver: its weak table's inline pair holds the receiver and its record. Keep the
+/// table, not its weak key or the record, in trace roots.
 fn inline_private_slot(
-    rec: &mut Recorder, receiver: Value, object: IrRef, token: Value, brand: IrRef,
+    rec: &mut Recorder, slot: usize, receiver: Value, object: IrRef, token: Value, brand: IrRef,
 ) -> RecResult<Option<IrRef>> {
     use crate::ir::ops::{XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH};
-    let Some((table, offset, raw)) = vm::js_runtime::private_slot(receiver, token) else { return Ok(None) };
+    let Some((table, offset, raw)) = vm::js_runtime::private_slot(slot, receiver, token) else { return Ok(None) };
     let ty = if raw.is_func() { IrType::FUNC } else if raw.is_int() { IrType::INT } else { return Ok(None) };
     guard_identity(rec, brand, token)?;
     let table = rec.kobj(table)?;
-    let ptr = rec.emit(IrOp::FREF, IrType::PTR, table.0, Field::HdrType as u16)?;
-    let load = |rec: &mut Recorder, byte| -> RecResult<IrRef> {
-        let byte = rec.ki64(byte)?;
-        let at = rec.emit(IrOp::ADD, IrType::PTR, ptr.0, byte.0)?;
+    let load = |rec: &mut Recorder, base: IrRef, byte: usize| -> RecResult<IrRef> {
+        let byte = rec.ki64(byte as i64)?;
+        let at = rec.emit(IrOp::ADD, IrType::PTR, base.0, byte.0)?;
         rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_WIDTH | XLOAD_VALUE | XLOAD_VOLATILE)
     };
-    // GC may clear both words, and writes may replace a captured callback.
-    let key = load(rec, offset)?;
+    // GC may clear both words of the pair, and writes may replace a captured callback.
+    let pair = rec.emit(IrOp::FREF, IrType::PTR, table.0, Field::HdrType as u16)?;
+    let pair = {
+        let byte = rec.ki64(offset)?;
+        rec.emit(IrOp::ADD, IrType::PTR, pair.0, byte.0)?
+    };
+    let key = load(rec, pair, 0)?;
     let vacant = rec.kval(Value::UNBOUND)?;
     rec.guard(IrOp::NE, key, vacant)?;
     let object = rec.boxed(object)?;
     rec.guard(IrOp::EQ, key, object)?;
-    let raw = load(rec, offset + 8)?;
+    // A live receiver keeps the record it was given.
+    let record = load(rec, pair, 8)?;
+    let record = rec.emit(IrOp::UNBOX, IrType::TUPLE.guarded(), record.0, 0)?;
+    let items = rec.emit(IrOp::FREF, IrType::PTR, record.0, Field::TupleItem0 as u16)?;
+    let raw = load(rec, items, slot * 8)?;
     rec.emit(IrOp::UNBOX, ty.guarded(), raw.0, 0).map(Some)
 }
 

@@ -1485,9 +1485,9 @@ impl<'a> Cx<'a> {
         self.selector_call(Intrinsic::JsControl, op as i64, args, dst);
     }
 
-    /// `R[dst]` = `JsPrivate(op, args…)`: a private name operation.
-    pub(crate) fn private_op(&mut self, op: JsPrivateOp, args: &[Reg], dst: Reg) {
-        self.selector_call(Intrinsic::JsPrivate, op as i64, args, dst);
+    /// `R[dst]` = `JsPrivate(op, args…)`: a private name operation on the element at `slot`.
+    pub(crate) fn private_op(&mut self, op: JsPrivateOp, slot: u32, args: &[Reg], dst: Reg) {
+        self.selector_call(Intrinsic::JsPrivate, op.selector(slot), args, dst);
     }
 
     /// `R[dst]` = `intrinsic(op, args…)` for a native helper selecting its operation by

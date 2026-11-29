@@ -46,8 +46,9 @@ pub enum Key<'a> {
     Name(Cow<'a, str>),
     /// A computed key in a register.
     Reg(Val),
-    /// A private name: the register holds the private name value it resolves to.
-    Private(Val),
+    /// A private name: the register holds the private environment it resolves to, and the
+    /// slot is the name's in that environment.
+    Private(Val, u32),
 }
 
 /// The value evaluation order and storage order of a statically known literal prefix.
@@ -514,9 +515,9 @@ impl<'a> Cx<'a> {
                 self.regs().release_to(args);
             }
             Expr::PrivateIn { right, span, .. } => {
-                let name = self.private_name(span.start);
+                let (name, slot) = self.private_name(span.start);
                 let object = self.expr(right);
-                self.private_op(JsPrivateOp::Has, &[object.reg, name.reg], dst);
+                self.private_op(JsPrivateOp::Has, slot, &[object.reg, name.reg], dst);
                 self.free(object);
                 self.free(name);
             }
@@ -963,19 +964,23 @@ impl<'a> Cx<'a> {
     fn key_of(&mut self, prop: &'a MemberProp<'a>, span: Span) -> Key<'a> {
         match prop {
             MemberProp::Ident(name) => Key::Name(Cow::Borrowed(name)),
-            MemberProp::Private(_) => Key::Private(self.private_name(span.end)),
+            MemberProp::Private(_) => {
+                let (name, slot) = self.private_name(span.end);
+                Key::Private(name, slot)
+            }
             MemberProp::Computed(key) => Key::Reg(self.expr(key)),
         }
     }
 
-    /// The private name value the private reference recorded under `key` resolves to.
-    fn private_name(&mut self, key: u32) -> Val {
+    /// The private environment the private reference recorded under `key` resolves to, and
+    /// the name's slot in it.
+    fn private_name(&mut self, key: u32) -> (Val, u32) {
         let binding = self.t.private_refs.at(key);
-        self.load_binding(binding)
+        (self.load_binding(binding), self.t.private_slots[&binding])
     }
 
     fn free_key(&mut self, key: Key<'_>) {
-        if let Key::Reg(value) | Key::Private(value) = key {
+        if let Key::Reg(value) | Key::Private(value, _) = key {
             self.free(value);
         }
     }
@@ -984,7 +989,7 @@ impl<'a> Cx<'a> {
         match key {
             Key::Name(name) => self.get_prop(dst, object, name),
             Key::Reg(key) => self.get_elem(dst, object, key.reg),
-            Key::Private(name) => self.private_op(JsPrivateOp::Get, &[object, name.reg], dst),
+            Key::Private(name, slot) => self.private_op(JsPrivateOp::Get, *slot, &[object, name.reg], dst),
         }
     }
 
@@ -1001,9 +1006,9 @@ impl<'a> Cx<'a> {
         match key {
             Key::Name(name) => self.set_prop(value, object, name),
             Key::Reg(key) => self.set_elem(value, object, key.reg),
-            Key::Private(name) => {
+            Key::Private(name, slot) => {
                 let result = self.alloc();
-                self.private_op(JsPrivateOp::Set, &[object, name.reg, value], result);
+                self.private_op(JsPrivateOp::Set, *slot, &[object, name.reg, value], result);
                 self.free_reg(result);
             }
         }

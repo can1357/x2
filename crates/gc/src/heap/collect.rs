@@ -372,6 +372,13 @@ impl Liveness<'_> {
         !value.is_heap() || self.heap.survives(value.addr(), self.scope)
     }
 
+    /// Whether `value` is a young heap object, which only a collection that has promoted it
+    /// stops reporting young (a rescued object stays young past a minor collection).
+    #[inline]
+    pub fn is_young(&self, value: Value) -> bool {
+        value.is_heap() && self.heap.is_young(value.addr())
+    }
+
     /// Whether the object starting at `object` survives. Objects outside the heap always do.
     #[inline]
     pub fn is_object_live(&self, object: NonNull<GcHeader>) -> bool {

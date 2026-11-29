@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use abi::Value;
-use gc::{Liveness, Tracer};
+use gc::{CollectionKind, Liveness, Tracer};
 use objects::dict::Dict;
 use objects::native::{self, NativeObject};
 use objects::typeobj::Type;
@@ -79,7 +79,17 @@ struct WeakTable {
     // while the buckets never shrink, so accounting the live figure would note a change
     // on nearly every insert into a churning table.
     reserved: Cell<usize>,
+    // The keys of the `entries` stored since a collection last settled them, or that held
+    // a young key or value then: a minor collection settles these alone, since any other
+    // entry has an old key and an old or immediate value, which it neither marks nor frees.
+    // Repeated stores can name a key more than once; past as many keys as entries (and
+    // `TOUCHED_MIN`), `overflow` makes the next collection settle every entry instead.
+    touched: RefCell<Vec<u64>>,
+    overflow: Cell<bool>,
 }
+
+/// The smallest [`WeakTable::touched`] length that overflows; also bounded by the entries.
+const TOUCHED_MIN: usize = 64;
 
 impl Default for WeakTable {
     fn default() -> Self {
@@ -87,6 +97,8 @@ impl Default for WeakTable {
             single: Cell::new([Value::UNBOUND, Value::UNBOUND]),
             entries: RefCell::default(),
             reserved: Cell::new(0),
+            touched: RefCell::default(),
+            overflow: Cell::new(false),
         }
     }
 }
@@ -99,15 +111,31 @@ impl WeakTable {
         else { self.entries.borrow().get(&key.to_bits()).copied() }
     }
 
-    /// Records the capacity of `entries` after an insert ([`Self::reserved`]).
-    fn note_capacity(&self, entries: &Entries) {
+    /// Records a store of `key` into `entries`: its capacity ([`Self::reserved`]) and the
+    /// key ([`Self::touched`]).
+    fn stored_entry(&self, entries: &Entries, key: Value) {
         self.reserved.set(self.reserved.get().max(entries.capacity()));
+        if self.overflow.get() {
+            return;
+        }
+        let mut touched = self.touched.borrow_mut();
+        if touched.len() >= entries.len().max(TOUCHED_MIN) {
+            self.overflow.set(true);
+            touched.clear();
+        } else {
+            touched.push(key.to_bits());
+        }
     }
 
     fn visit(&self, mut visit: impl FnMut(Value, Value)) {
         let [key, value] = self.single.get();
         if !key.is_unbound() { visit(key, value); }
         for (&key, &value) in self.entries.borrow().iter() { visit(Value::from_bits(key), value); }
+    }
+
+    /// Whether `liveness`'s collection settles only the touched entries ([`Self::touched`]).
+    fn settles_touched(&self, liveness: &Liveness<'_>) -> bool {
+        liveness.kind() == CollectionKind::Minor && !self.overflow.get()
     }
 }
 
@@ -119,9 +147,18 @@ unsafe impl NativeObject for WeakTable {
     const WEAK_KEYS: bool = true;
 
     fn trace_live_entries(&self, liveness: &Liveness<'_>, tracer: &mut Tracer) {
-        self.visit(|key, value| {
+        let mut settle = |key, value| {
             if liveness.is_live(key) && !liveness.is_live(value) { tracer.value(value); }
-        });
+        };
+        if !self.settles_touched(liveness) {
+            return self.visit(settle);
+        }
+        let [key, value] = self.single.get();
+        if !key.is_unbound() { settle(key, value); }
+        let entries = self.entries.borrow();
+        for key in self.touched.borrow().iter() {
+            if let Some(&value) = entries.get(key) { settle(Value::from_bits(*key), value); }
+        }
     }
 
     fn sweep_dead_entries(&self, liveness: &Liveness<'_>) {
@@ -129,13 +166,28 @@ unsafe impl NativeObject for WeakTable {
         if !key.is_unbound() && !liveness.is_live(key) {
             self.single.set([Value::UNBOUND, Value::UNBOUND]);
         }
-        self.entries
-            .borrow_mut()
-            .retain(|&key, _| liveness.is_live(Value::from_bits(key)));
+        let young = |key: u64, value: Value| liveness.is_young(Value::from_bits(key)) || liveness.is_young(value);
+        let mut entries = self.entries.borrow_mut();
+        let mut touched = self.touched.borrow_mut();
+        if self.settles_touched(liveness) {
+            // Keep the survivors this collection leaves young for the next one to settle.
+            touched.retain(|key| {
+                let Some(&value) = entries.get(key) else { return false };
+                if liveness.is_live(Value::from_bits(*key)) { return young(*key, value); }
+                entries.remove(key);
+                false
+            });
+        } else {
+            entries.retain(|&key, _| liveness.is_live(Value::from_bits(key)));
+            touched.clear();
+            touched.extend(entries.iter().filter(|&(&key, &value)| young(key, value)).map(|(&key, _)| key));
+            self.overflow.set(false);
+        }
     }
 
     fn external_bytes(&self) -> usize {
         self.reserved.get() * (size_of::<u64>() + size_of::<Value>() + 1)
+            + self.touched.borrow().capacity() * size_of::<u64>()
     }
 }
 
@@ -182,6 +234,16 @@ pub(super) fn trusted_get(map: Value, key: Value) -> Option<Value> {
     native::get::<WeakTable>(&map)?.get(key)
 }
 
+/// [`trusted_get`] without checking what `map` is.
+///
+/// # Safety
+/// `map` is a live table made by [`new_map`].
+#[inline]
+pub(super) unsafe fn get_unchecked(map: Value, key: Value) -> Option<Value> {
+    // SAFETY: the caller guarantees a table from `new_map`, whose payload is a WeakTable.
+    unsafe { native::get_unchecked::<WeakTable>(&map) }.get(key)
+}
+
 /// The value `map` holds for the object `key`, if any. Never runs guest code.
 ///
 /// # Errors
@@ -205,28 +267,10 @@ pub(crate) fn put(rt: &mut Rt, map: Value, key: Value, value: Value) -> PyResult
     } else {
         let mut entries = table.entries.borrow_mut();
         entries.insert(key.to_bits(), value);
-        table.note_capacity(&entries);
+        table.stored_entry(&entries, key);
     }
     stored(rt, map);
     Ok(())
-}
-
-/// Replaces the value of the runtime-owned weak table `map` for `key` when it holds one;
-/// whether it did. One probe, and the table keeps its size. Never runs guest code.
-pub(super) fn trusted_replace(rt: &mut Rt, map: Value, key: Value, value: Value) -> bool {
-    let table = native::get::<WeakTable>(&map).expect("runtime weak table");
-    let [single, _] = table.single.get();
-    if !single.is_unbound() && single == key {
-        table.single.set([key, value]);
-    } else if let Some(slot) = table.entries.borrow_mut().get_mut(&key.to_bits()) {
-        *slot = value;
-    } else {
-        return false;
-    }
-    if let Some(object) = object_of(map) {
-        rt.barrier_object(object);
-    }
-    true
 }
 
 /// Adds `value` for the heap object `key` to the runtime-owned weak table `map` unless it
@@ -247,7 +291,7 @@ pub(super) fn trusted_insert(rt: &mut Rt, map: Value, key: Value, value: Value) 
                 Entry::Occupied(_) => return false,
                 Entry::Vacant(slot) => { slot.insert(value); }
             }
-            table.note_capacity(&entries);
+            table.stored_entry(&entries, key);
         }
     }
     stored(rt, map);

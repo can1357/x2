@@ -82,6 +82,7 @@ fn allocate_exact(rt: &mut Rt, count: usize) -> PyResult<Gc<Tuple>> {
     allocate(rt, ty, count)
 }
 
+#[inline]
 fn store(rt: &Rt, tuple: Gc<Tuple>, index: usize, value: Value) {
     // SAFETY: internal construction only, index lies in the allocated inline payload.
     unsafe {
@@ -157,6 +158,32 @@ pub fn new_private_table(rt: &mut Rt, length: usize) -> PyResult<Gc<Tuple>> {
     // SAFETY: a fresh exact tuple; its auxiliary word belongs to this family.
     unsafe { (*table.header_ptr().as_ptr()).set_aux(1) };
     Ok(table)
+}
+
+/// Allocates a private table ([`new_private_table`]) of `length` entries, each `fill`.
+pub fn new_filled_private_table(rt: &mut Rt, length: usize, fill: Value) -> PyResult<Gc<Tuple>> {
+    let table = new_private_table(rt, length)?;
+    // SAFETY: the writes stay inside the fresh table's `length` inline items; the barrier
+    // follows.
+    unsafe {
+        let items = table.as_ptr().add(1).cast::<Value>();
+        for index in 0..length {
+            items.add(index).write(fill);
+        }
+    }
+    rt.barrier(table);
+    Ok(table)
+}
+
+/// Stores `value` at `index` of the private table `table` ([`new_private_table`]).
+///
+/// # Panics
+/// Panics if `index` is out of bounds.
+#[inline]
+pub fn set_private_item(rt: &Rt, table: Gc<Tuple>, index: usize, value: Value) {
+    debug_assert!(is_private_table(table), "store into a shared tuple");
+    assert!(index < len(table), "private table store out of bounds");
+    store(rt, table, index, value);
 }
 
 /// Whether this tuple is an interpreter-private table, excluded from Python GC inspection.
