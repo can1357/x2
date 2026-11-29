@@ -5,6 +5,7 @@
 // STDOUT: aliased 111.25
 // STDOUT: shared buffer -256.5 -256.5
 // STDOUT: short 67
+// STDOUT: grid -2 21 -2 49 true 18
 // STDOUT: typed loop proofs ok
 
 // A DP row whose inner loop scales its counter (`3 * j`), stops on `j === m` inside an
@@ -79,6 +80,33 @@ console.log('separate', results.join(' '));
     let finite = 0;
     for (let j = 1; j <= m; j++) if (Number.isFinite(out[j])) finite += j;
     console.log('short', finite);
+}
+
+// The column index as a choice (`j === m ? 0 : 3 * j`) and a flag at `i * width + j`, an
+// offset fixed for the inner loop: both proved through the choice's arms and the offset.
+function grid(out, flags, bv, n, m) {
+    const width = m + 1;
+    for (let i = 1; i <= n; i++) {
+        for (let j = 1; j <= m; j++) {
+            const q = j === m ? 0 : 3 * j;
+            const cost = out[j] + bv[q] - bv[q + 1] * bv[q + 2];
+            if (cost <= out[j - 1]) flags[i * width + j] = 1;
+            out[j] = cost * 0.5;
+        }
+    }
+}
+{
+    const sums = [];
+    for (const n of [3, 7]) {
+        const out = new Float64Array(m + 1), flags = new Uint8Array((n + 1) * (m + 1));
+        for (let k = 0; k < 30; k++) grid(out, flags, bv, n, m);
+        sums.push(total(out), total(flags));
+    }
+    // One element short: the last column's choice reads bv[2], every other bv[3 * j + 2].
+    const out = new Float64Array(m + 1), flags = new Uint8Array(4 * (m + 1));
+    for (let k = 0; k < 30; k++) grid(out, flags, bv.subarray(0, 3 * m - 1), 3, m);
+    sums.push(Number.isNaN(total(out)), total(flags));
+    console.log('grid', sums.join(' '));
 }
 
 console.log('typed loop proofs ok');

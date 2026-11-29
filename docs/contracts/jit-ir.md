@@ -2850,36 +2850,63 @@ guard may be strict (`<`, `>`) or inclusive (`<=`, `>=`); an inclusive phase bec
 after a later guard `NE base limit` (either order), whose body copy compares the same values.
 Only strict limits bound other counters (above).
 
+**Terms (`narrow::terms`).** For an ascending counter an index or update is one or two
+*terms*: `k * base + c` (`k >= 1`) through checked `ADDOV`/`SUBOV` of constants, `MULOV` by
+positive constants and at most one `ADDOV` of a loop-invariant value `inv` (a constant, a load
+of an unchanged header slot, or int arithmetic of such; the term then adds `f * inv`), or the
+arms of one int `SELECT` on a `CMPEQ`/`CMPNE`, each such a term or a constant. Where an arm is
+taken only when `base != limit` (the `SELECT`'s condition compares the two), its inclusive
+phase is strict. An arm's term holds only where it is taken; the pre-roll may have taken the
+other arm.
+
 **Counted index checks (`opt::loop_`).** A pre-roll `ABC len (CONV key)` is not copied into
-the body when `len` is invariant and `key` is an admitted base plus a constant shift, or, for
-an ascending counter, `k * base + c` with `k >= 1` through checked `ADDOV`/`SUBOV` of
-constants and `MULOV` by positive constants (`narrow::affine`). One group per counter, limit,
-length and `k`; after the pre-roll, under the loop snapshot:
-- ascending: `ULE (k * limit + high) len` in `i64`, `high` the largest `c + 1 - k + k *
-  inclusive` (a base is at most `limit - 1 + inclusive`); when the limit is the length itself
-  only shifts with `high <= 0` are proved, needing no guard (other indices stay checked);
-  `GE last -low` unless every index is exact (a base, or checked arithmetic on one): a body
-  base exceeds its pre-roll value, so an exact index exceeds the one its pre-roll `ABC`
-  checked;
+the body when `len` is invariant and `key` is an admitted base plus a constant shift, or its
+terms all qualify (no arm with `inv`, constant arms `>= 0`). One group per counter, limit,
+length, `k` and `inv`; after the pre-roll, under the loop snapshot:
+- ascending: `ULE (k * limit + f * inv + high) len` in `i64`, `high` the largest `c + 1 - k +
+  k * inclusive` (a base is at most `limit - 1 + inclusive`); when the limit is the length
+  itself (no `inv`) only shifts with `high <= 0` are proved, needing no guard (other indices
+  stay checked); `GE last ceil(-low / k)` unless every index is exact (a base, or checked
+  arithmetic on one, not an arm: a body base exceeds its pre-roll value, so an exact index
+  exceeds the one its pre-roll `ABC` checked) or the floor is at most 0 and a pre-roll guard
+  or `ABC` proved the header or closing value nonnegative (`bases_nonnegative`);
 - descending (shifts only): `GE limit (-1 - low)`, `low` the least shift minus 1 for an
-  inclusive phase; the pre-roll's `ABC` of the largest shift covers the upper ends.
+  inclusive phase; the pre-roll's `ABC` of the largest shift covers the upper ends;
+- a constant arm `c`: `ULE (c + 1) len`.
 
 A failed guard leaves at the loop header; it may fail where no iteration's check would (a
 loop that leaves early), never the other way.
 
-**Affine counter arithmetic (`narrow::bound_affine`).** A pre-roll `ADDOV`/`SUBOV`/`MULOV` that
-is `k * base + c` of an ascending phase base (as above) is copied into the body as plain
-`ADD`/`SUB`/`MUL` under one guard per limit, `LE limit K` after the pre-roll, `K` the least
-`(INT_MAX - c) div k + 1 - inclusive` (none when `K >= INT_MAX`; with a constant limit checked
-at compile time). *Proof:* a body base exceeds its pre-roll value, so the form exceeds the
-pre-roll instruction's checked result (no underflow); the base is at most `limit - 1 +
-inclusive`, where the form is at most `INT_MAX`. A base's `+ 1` under a strict back-edge or
-bound guard is left to `narrow`.
+**Affine counter arithmetic (`narrow::bound_affine`).** A pre-roll `ADDOV`/`SUBOV`/`MULOV` whose
+terms are constants (in the int range) or ascending-phase terms is copied into the body as
+plain `ADD`/`SUB`/`MUL` under guards after the pre-roll: without `inv`, one `LE limit K` per
+limit, `K` the least `(INT_MAX - c) div k + 1 - inclusive` (none when `K >= INT_MAX`; a
+constant limit checked at compile time); with `inv`, `LE (k * limit + f * inv + c + k *
+(inclusive - 1)) INT_MAX` in `i64`. *Proof:* a body base exceeds its pre-roll value, so a term
+of a single arm exceeds the pre-roll instruction's checked result (no underflow); an arm of a
+`SELECT` needs nonnegative bases (`bases_nonnegative`) and no `inv`, the term then being at
+least `c > INT_MIN`; the base is at most `limit - 1 + inclusive`, where the guard keeps the
+term at most `INT_MAX`. A base's `+ 1` under a strict back-edge or bound guard is left to
+`narrow`.
+
+**Widened conversions (`loop_::widen`).** A body `CONV int.i64` of exact int arithmetic (a
+checked `ADDOV`/`SUBOV`/`MULOV`, exact where the trace goes on; a copy the above proved; an
+int `SELECT` of such) is copied as the same `i64` arithmetic of widened or converted operands,
+so the indices of one counter share its conversion. A pre-roll instruction FOLD/CSE returns
+for a converted operand stands for its previous iteration's value, as for any copy: a `PHI`
+candidate. A body snapshot that no copied instruction can exit through (no guard, nothing but
+pure, address and non-call load operations, flags 0) gives way to the next one
+(`loop_::drop_exitless`), so the values only it held, such as the int indices a widened
+conversion replaced, die.
 
 Tests: `opt::loop_` (`a_dp_row_proves_scaled_indices_and_forwards_the_invariant_element`,
 `dp_rows_leave_like_the_plain_trace`, `dp_rows_keep_checks_the_proofs_do_not_cover`,
-`a_view_the_loop_swaps_is_not_guarded_apart`: differential, resuming the plain trace after a
-header exit), `opt::mem` (`element_stores_through_another_view_spare_loads_only_past_a_span_guard`,
+`a_view_the_loop_swaps_is_not_guarded_apart`,
+`selected_and_offset_indices_are_proved_through_their_arms`,
+`select_rows_leave_like_the_plain_trace`, `select_rows_keep_checks_the_proofs_do_not_cover`,
+`select_arms_are_checked_on_their_own`, `a_widened_index_carries_the_pre_rolls_conversion`:
+differential, resuming the plain trace after a header exit), `opt::mem`
+(`element_stores_through_another_view_spare_loads_only_past_a_span_guard`,
 `a_span_guard_ends_at_calls_and_needs_view_element_addresses`), fixture
 `jit_typed_loop_proofs.js`.
 

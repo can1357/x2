@@ -1547,6 +1547,325 @@ fn a_view_the_loop_swaps_is_not_guarded_apart() {
     }
 }
 
+/// A DP row whose column index is a `SELECT` and whose last access has a loop-invariant
+/// offset: `for (j = first; j <= m; j++) { x = row[j]; q = j === m ? 0 : 3 * j;
+/// row[j] = x + bv[q] + bv[q + 2] + dir[j + off]; }` with r0 `row`, r1 `m`, r2 `j`, r3 `bv`,
+/// r4 `dir`, r5 `off`.
+fn dp_select() -> String {
+    trace(
+        "k K004 int KINT 1\nk K006 int KINT 3\nk K008 int KINT 2\nk K010 int KINT 0\n",
+        "snap 0 ins 0002 pc 3 top 6 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #2 #0x1
+0003 > obj SLOAD #0 #0x1
+0004 ptr FLOAD 0003 jsta.cell
+0005 i64 FLOAD 0003 jsta.byte_end
+0006 i64 FLOAD 0004 backing.byte_len
+0007 > nil ULE 0005 0006
+0008 i64 FLOAD 0003 jsta.length
+0009 i64 CONV 0002 int.i64
+0010 > nil ABC 0008 0009
+0011 ptr FLOAD 0004 backing.data
+0012 i64 FLOAD 0003 jsta.byte_offset
+0013 ptr ADD 0011 0012
+0014 ptr AREF 0013 0009
+0015 i64 XLOAD 0014 #0x3
+0016 > int SLOAD #1 #0x1
+snap 1 ins 0017 pc 5 top 6 depth 0 flags 0 count 0 mcofs 0 [ ]
+0017 bool CMPEQ 0002 0016
+0018 > int MULOV 0002 K006
+0019 nil CARG K010 0018
+0020 int SELECT 0017 0019
+0021 > obj SLOAD #3 #0x1
+0022 ptr FLOAD 0021 jsta.cell
+0023 i64 FLOAD 0021 jsta.byte_end
+0024 i64 FLOAD 0022 backing.byte_len
+0025 > nil ULE 0023 0024
+0026 i64 FLOAD 0021 jsta.length
+0027 i64 CONV 0020 int.i64
+0028 > nil ABC 0026 0027
+0029 ptr FLOAD 0022 backing.data
+0030 i64 FLOAD 0021 jsta.byte_offset
+0031 ptr ADD 0029 0030
+0032 ptr AREF 0031 0027
+0033 i64 XLOAD 0032 #0x3
+0034 > int ADDOV 0020 K008
+0035 i64 CONV 0034 int.i64
+0036 > nil ABC 0026 0035
+0037 ptr AREF 0031 0035
+0038 i64 XLOAD 0037 #0x3
+0039 > obj SLOAD #4 #0x1
+0040 ptr FLOAD 0039 jsta.cell
+0041 i64 FLOAD 0039 jsta.byte_end
+0042 i64 FLOAD 0040 backing.byte_len
+0043 > nil ULE 0041 0042
+0044 i64 FLOAD 0039 jsta.length
+0045 > int SLOAD #5 #0x1
+0046 > int ADDOV 0002 0045
+0047 i64 CONV 0046 int.i64
+0048 > nil ABC 0044 0047
+0049 ptr FLOAD 0040 backing.data
+0050 i64 FLOAD 0039 jsta.byte_offset
+0051 ptr ADD 0049 0050
+0052 ptr AREF 0051 0047
+0053 i64 XLOAD 0052 #0x3
+0054 i64 ADD 0033 0038
+0055 i64 ADD 0054 0053
+0056 i64 ADD 0055 0015
+0057 nil XSTORE 0014 0056
+0058 > int ADDOV 0002 K004
+snap 2 ins 0059 pc 6 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0058 ]
+0059 > nil LE 0058 0016
+snap 3 ins 0060 pc 4 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0058 ]
+",
+    )
+}
+
+/// The memory of a [`dp_select`] run: three views of buffers of their own.
+#[derive(Clone, Copy, Debug)]
+struct SelectCase {
+    first: i64,
+    m: i64,
+    off: i64,
+    row_len: u64,
+    bv_len: u64,
+    dir_len: u64,
+}
+
+impl SelectCase {
+    fn memory(self) -> (Vec<u64>, Memory) {
+        let int = |v: i64| Value::int(v).expect("immediate").to_bits();
+        let obj = |at| crate::ir::types::box_bits(crate::ir::IrType::OBJ, at).expect("box");
+        let slots = vec![obj(0x5000), int(self.m), int(self.first), obj(0x5100), obj(0x5200), int(self.off)];
+        let mut memory = Memory::frame(&slots);
+        for (view, cell, data, len) in [
+            (0x5000, 0x4000, 0x10_0000, self.row_len),
+            (0x5100, 0x4100, 0x20_0000, self.bv_len),
+            (0x5200, 0x4200, 0x30_0000, self.dir_len),
+        ] {
+            memory.words.extend([
+                (view + u64::from(Field::JsTaCell.offset()), cell),
+                (view + u64::from(Field::JsTaLength.offset()), len),
+                (view + u64::from(Field::JsTaByteEnd.offset()), 8 * len),
+                (cell + u64::from(Field::BackingData.offset()), data),
+                (cell + u64::from(Field::BackingByteLen.offset()), 8 * len),
+            ]);
+            for k in 0..len.min(64) {
+                memory.words.insert(data + 8 * k, data / 0x100 + k);
+            }
+        }
+        (slots, memory)
+    }
+}
+
+/// [`dp_agrees`] for a [`SelectCase`].
+fn select_agrees(text: &str, case: SelectCase) -> u32 {
+    let plain = load(text);
+    let mut looped = plain.clone();
+    optimize(&mut looped, &mut range_opt()).expect("optimises");
+    verify(&looped, None).unwrap_or_else(|e| panic!("{e:?}\n{}", dump(&looped)));
+    let (slots, memory) = case.memory();
+    let expected = dp_left(&plain, &plain, case.memory().1, slots.len());
+    let got = dp_left(&looped, &plain, memory, slots.len());
+    assert_eq!(got, expected, "{case:?}\n{}", dump(&looped));
+    let Outcome::Exit(exit) = run(&looped, &mut case.memory().1, LIMIT) else {
+        panic!("no exit\n{}", dump(&looped))
+    };
+    exit.pc
+}
+
+#[test]
+fn selected_and_offset_indices_are_proved_through_their_arms() {
+    let mut buf = load(&dp_select());
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    verify(&buf, None).unwrap_or_else(|e| panic!("{e:?}\n{}", dump(&buf)));
+    for op in [IrOp::ABC, IrOp::MULOV, IrOp::ADDOV] {
+        assert_eq!(body_count(&buf, op), 0, "{}\n{}", op.name(), dump(&buf));
+    }
+    let clean = SelectCase { first: 1, m: 8, off: 5, row_len: 9, bv_len: 24, dir_len: 14 };
+    // Leaves at `j <= m` from the body, a negative offset too (its pre-roll ABC bounds it).
+    assert_eq!(select_agrees(&dp_select(), clean), 6);
+    assert_eq!(select_agrees(&dp_select(), SelectCase { off: -1, ..clean }), 6);
+    assert_eq!(select_agrees(&dp_select(), SelectCase { off: -2, ..clean }), 5);
+    for case in [
+        // row[m]; bv[3 * (m - 1) + 2]; dir[m + off].
+        SelectCase { row_len: 8, ..clean },
+        SelectCase { bv_len: 23, ..clean },
+        SelectCase { dir_len: 13, ..clean },
+    ] {
+        assert_eq!(select_agrees(&dp_select(), case), 4, "{case:?}");
+    }
+    // 3 * j + 2 of the arm stops at INT_MAX for j = INT_MAX / 3 = k (so m = k + 1);
+    // j + off at m + off = INT_MAX.
+    let k = Value::INT_MAX / 3;
+    let huge = |m, off| SelectCase { first: m - 3, m, off, row_len: 1 << 50, bv_len: 1 << 52, dir_len: 1 << 52 };
+    assert_eq!(select_agrees(&dp_select(), huge(k, 0)), 6);
+    assert_eq!(select_agrees(&dp_select(), huge(k + 1, 0)), 4);
+    assert_eq!(select_agrees(&dp_select(), huge(10, Value::INT_MAX - 10)), 6);
+    assert_eq!(select_agrees(&dp_select(), huge(10, Value::INT_MAX - 9)), 4);
+}
+
+#[test]
+fn select_rows_leave_like_the_plain_trace() {
+    let max = Value::INT_MAX;
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for round in 0..600 {
+        let mut case = SelectCase {
+            first: rng.int(-2, 7),
+            m: rng.int(-2, 11),
+            off: rng.int(-3, 10),
+            row_len: rng.int(0, 13) as u64,
+            bv_len: rng.int(0, 33) as u64,
+            dir_len: rng.int(0, 25) as u64,
+        };
+        if round % 4 == 0 {
+            // Near the int limit: the offset sum or the arm's product.
+            case.row_len = 1 << 50;
+            case.dir_len = 1 << 52;
+            case.bv_len = 1 << 52;
+            if round % 8 == 0 {
+                case.off = (max - case.m - rng.int(-2, 3)).min(max);
+            } else {
+                case.m = max / 3 + rng.int(-2, 3);
+                case.first = case.m - rng.int(0, 5);
+            }
+        }
+        select_agrees(&dp_select(), case);
+    }
+}
+
+#[test]
+fn select_rows_keep_checks_the_proofs_do_not_cover() {
+    let count = |text: &str, op| {
+        let mut buf = load(text);
+        optimize(&mut buf, &mut range_opt()).expect("optimises");
+        body_count(&buf, op)
+    };
+    // An arm that is neither a constant nor affine in the counter: bv[off].
+    let variable = dp_select().replace("0019 nil CARG K010 0018", "0019 nil CARG 0016 0018");
+    assert_eq!(count(&variable, IrOp::ABC), 2);
+    // The offset changes in the loop (`off += 1`): it is no invariant addend.
+    let moving = dp_select()
+        .replace("0058 > int ADDOV 0002 K004", "0058 > int ADDOV 0002 K004\n0059 > int ADDOV 0045 K004")
+        .replace("snap 2 ins 0059 pc 6 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0058 ]\n0059 > nil LE 0058 0016\nsnap 3 ins 0060 pc 4 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0058 ]",
+            "snap 2 ins 0060 pc 6 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0058 5:0059 ]\n0060 > nil LE 0058 0016\nsnap 3 ins 0061 pc 4 top 6 depth 0 flags 0 count 0 mcofs 0 [ 2:0058 5:0059 ]");
+    assert_eq!(count(&moving, IrOp::ABC), 1);
+    assert!(count(&moving, IrOp::ADDOV) >= 1);
+    // A condition about another value leaves the arm inclusive: 3 * m + 2 must fit.
+    let other = dp_select().replace("0017 bool CMPEQ 0002 0016", "0017 bool CMPEQ 0002 K010");
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for _ in 0..200 {
+        let case = SelectCase {
+            first: rng.int(-2, 7),
+            m: rng.int(-2, 11),
+            off: rng.int(-3, 10),
+            row_len: rng.int(0, 13) as u64,
+            bv_len: rng.int(0, 33) as u64,
+            dir_len: rng.int(0, 25) as u64,
+        };
+        for text in [&variable, &moving, &other] {
+            select_agrees(text, case);
+        }
+    }
+    let tight = SelectCase { first: 1, m: 8, off: 0, row_len: 9, bv_len: 24, dir_len: 9 };
+    assert_eq!(select_agrees(&other, tight), 4);
+}
+
+#[test]
+fn select_arms_are_checked_on_their_own() {
+    // `j === m ? 10 : 3 * j`: the constant arm needs bv[12] when the last column reads it.
+    let far = dp_select()
+        .replace("k K010 int KINT 0\n", "k K010 int KINT 0\nk K012 int KINT 10\n")
+        .replace("0019 nil CARG K010 0018", "0019 nil CARG K012 0018");
+    let short = SelectCase { first: 1, m: 3, off: 0, row_len: 4, bv_len: 12, dir_len: 9 };
+    assert_eq!(select_agrees(&far, short), 4);
+    assert_eq!(select_agrees(&far, SelectCase { bv_len: 13, ..short }), 6);
+    // `j === 0 ? 4 : 3 * j` read at `q - 4`: from j = 1 on the arm is negative, which the
+    // pre-roll (j = 0, the other arm) never checked.
+    let low = dp_select()
+        .replace("k K010 int KINT 0\n", "k K010 int KINT 0\nk K012 int KINT 4\nk K014 int KINT -4\n")
+        .replace("0017 bool CMPEQ 0002 0016", "0017 bool CMPEQ 0002 K010")
+        .replace("0019 nil CARG K010 0018", "0019 nil CARG K012 0018")
+        .replace("0034 > int ADDOV 0020 K008", "0034 > int ADDOV 0020 K014");
+    let zero = SelectCase { first: 0, m: 6, off: 0, row_len: 7, bv_len: 24, dir_len: 9 };
+    assert_eq!(select_agrees(&low, zero), 4);
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    for _ in 0..200 {
+        let case = SelectCase {
+            first: rng.int(-2, 7),
+            m: rng.int(-2, 11),
+            off: rng.int(-3, 10),
+            row_len: rng.int(0, 13) as u64,
+            bv_len: rng.int(0, 33) as u64,
+            dir_len: rng.int(0, 25) as u64,
+        };
+        select_agrees(&far, case);
+        select_agrees(&low, case);
+    }
+}
+
+/// `while (i < n) { i' = i + 1; a[i'] = a[i + 2] + a[i']; i = i'; }` (r0 `a`, r1 `n`, r2 `i`):
+/// the pre-roll converts `i'`, which the body's `i + 2` (`i'` loop-carried) widens through.
+fn carried_conversion() -> String {
+    trace(
+        "k K004 int KINT 1\nk K006 int KINT 2\n",
+        "snap 0 ins 0002 pc 3 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #2 #0x1
+0003 > obj SLOAD #0 #0x1
+0004 ptr FLOAD 0003 jsta.cell
+0005 i64 FLOAD 0003 jsta.length
+0006 ptr FLOAD 0004 backing.data
+0007 > int ADDOV 0002 K006
+0008 i64 CONV 0007 int.i64
+0009 > nil ABC 0005 0008
+0010 ptr AREF 0006 0008
+0011 i64 XLOAD 0010 #0x3
+0012 > int ADDOV 0002 K004
+0013 i64 CONV 0012 int.i64
+0014 > nil ABC 0005 0013
+0015 ptr AREF 0006 0013
+0016 i64 XLOAD 0015 #0x3
+0017 i64 ADD 0011 0016
+0018 nil XSTORE 0015 0017
+0019 > int SLOAD #1 #0x1
+snap 1 ins 0020 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0012 ]
+0020 > nil LT 0012 0019
+snap 2 ins 0021 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0012 ]
+",
+    )
+}
+
+#[test]
+fn a_widened_index_carries_the_pre_rolls_conversion() {
+    let int = |v: i64| Value::int(v).expect("immediate").to_bits();
+    let obj = crate::ir::types::box_bits(crate::ir::IrType::OBJ, LIST).expect("box");
+    let plain = load(&carried_conversion());
+    let mut looped = plain.clone();
+    optimize(&mut looped, &mut range_opt()).expect("optimises");
+    verify(&looped, None).unwrap_or_else(|e| panic!("{e:?}\n{}", dump(&looped)));
+    for first in -1..4 {
+        for n in [0, 3, 7, 11] {
+            for len in [5, 9, 13, 14] {
+                let memory = || {
+                    let slots = vec![obj, int(n), int(first)];
+                    let mut memory = Memory::frame(&slots);
+                    memory.words.extend([
+                        (LIST + u64::from(Field::JsTaCell.offset()), ITERATOR),
+                        (LIST + u64::from(Field::JsTaLength.offset()), len),
+                        (ITERATOR + u64::from(Field::BackingData.offset()), ITEMS),
+                    ]);
+                    for k in 0..len {
+                        memory.words.insert(ITEMS + 8 * k, 3 * k + 1);
+                    }
+                    memory
+                };
+                let expected = dp_left(&plain, &plain, memory(), 3);
+                let got = dp_left(&looped, &plain, memory(), 3);
+                assert_eq!(got, expected, "{first} {n} {len}\n{}", dump(&looped));
+            }
+        }
+    }
+}
+
 /// The frame and memory of a range-bound run: an iterator state, a list of `len` ints.
 fn range_memory(rng: &mut Rng) -> (Vec<u64>, Vec<(u64, u64)>) {
     let int = |v: i64| Value::int(v).expect("immediate").to_bits();
@@ -1795,3 +2114,5 @@ fn capped_loops_exit_like_the_plain_trace() {
         }
     }
 }
+
+

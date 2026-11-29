@@ -16,7 +16,10 @@
 //!    guard on the limit lets the body compute the counter's affine arithmetic unchecked
 //!    (`narrow::bound_affine`). When element stores through other typed-array views keep the
 //!    body from forwarding a load of a loop-invariant element, the loop is copied again after
-//!    preheader guards that the views' bytes are apart (`mem::views_apart`). Each recorded
+//!    preheader guards that the views' bytes are apart (`mem::views_apart`). A `CONV int.i64`
+//!    of exact int arithmetic (checked, or proved) is copied as `i64` arithmetic of converted
+//!    operands ([`widen`]), and a body snapshot no copied instruction can exit through gives
+//!    way to the next one ([`drop_exitless`]). Each recorded
 //!    snapshot is copied with substituted refs, completed by the loop snapshot's entries for
 //!    the slots it does not list (LuaJIT `loop_subst_snap`); after the first `CALLG` the frame
 //!    in memory is current and nothing is merged.
@@ -496,7 +499,7 @@ fn unroll(
     // Counter guards run under the loop snapshot, outside the copied iteration.
     let counters = narrow::bound_counters(buf, invar, loopmap)?;
     let induction = induction_range_bounds(buf, invar, loopmap, &counters)?;
-    let narrowed = narrow::bound_affine(buf, invar, &counters)?;
+    let narrowed = narrow::bound_affine(buf, invar, loopmap, &counters)?;
     for &(a, b) in apart {
         mem::views_apart(buf, a, b)?;
     }
@@ -507,8 +510,10 @@ fn unroll(
         let header = buf.snaps()[nsnap - 1];
         buf.snapshot(header.pc, header.topslot, header.depth, header.flags, loopmap)?;
     }
-    buf.emit(IrOp::LOOP, IrType::NIL.guarded(), 0, 0)?;
+    let lp = buf.emit(IrOp::LOOP, IrType::NIL.guarded(), 0, 0)?;
     let mut after_callg = false;
+    // Body copies proved not to overflow: exact plain arithmetic ([`widen`]).
+    let mut exact: Vec<IrRef> = Vec::new();
     // Only the fixed slots which a backedge value could complete, until the first
     // CALLG. A value once dead at a publication cannot be inherited again at a
     // later input without an intervening definition providing the SSA source.
@@ -528,6 +533,7 @@ fn unroll(
             // trace changed since, and the loop snapshot's values may be stale.
             let merge = first_callg.is_none_or(|callg| buf.snaps()[osnap].ins <= callg);
             let fallback = if merge { loopmap } else { &[] };
+            drop_exitless(buf, lp);
             subst_snap(buf, osnap as u32, fallback, &state, merge_fixed, &kept)?;
             osnap += 1;
         }
@@ -611,6 +617,11 @@ fn unroll(
                 // Over the cap with it forwarded (module docs, 6): the load itself, which
                 // reads what the previous iteration stored.
                 buf.emit(op, t, op1, op2)?
+            } else if op == IrOp::CONV
+                && ir.op2 == conv_mode(IrType::INT, IrType::I64)
+                && let Some(wide) = widen(buf, opt, &mut state, lp, &exact, IrRef(op1), 3)?
+            {
+                wide
             } else {
                 // Proved in the pre-roll not to overflow in the body (`narrow::bound_affine`).
                 let (op, t) = match op {
@@ -619,8 +630,14 @@ fn unroll(
                     IrOp::MULOV if narrowed.contains(&IrRef(ins)) => (IrOp::MUL, t.without(IrType::GUARD)),
                     _ => (op, t),
                 };
+                let narrowed = narrowed.contains(&IrRef(ins));
                 match opt.emit(buf, op, t, op1, op2)? {
-                    Folded::Ref(r) => r,
+                    Folded::Ref(r) => {
+                        if narrowed && r > lp {
+                            exact.push(r);
+                        }
+                        r
+                    }
                     Folded::Drop => IrRef::NONE_OPERAND,
                     Folded::Fail(_) => return Err(LoopError::GuardFails),
                 }
@@ -700,11 +717,105 @@ fn unroll(
         .map(|e| e.with_value(IrRef(state.sub(e.value().0))))
         .collect();
     let snap = buf.snaps()[nsnap - 1];
+    drop_exitless(buf, lp);
     buf.snapshot(snap.pc, snap.topslot, 0, snap.flags, &back)?;
     buf.emit(IrOp::POLL, IrType::NIL.guarded(), 0, 0)?;
     let carried_values = image_carried(buf, &state);
     emit_phis(buf, &mut state, onsnap, loopmap, &carried_values)?;
     Ok(state)
+}
+
+/// Lets the next snapshot replace the body's last one when no instruction it covers can exit
+/// through it: no guard, nothing but pure, address and load operations (a copied guard the
+/// proofs dropped leaves such a snapshot behind). Its entries would keep values alive that
+/// nothing but it reads. The instructions it covered fall to the snapshot before, which no
+/// exit of theirs uses either.
+fn drop_exitless(buf: &mut IrBuf, lp: IrRef) {
+    let Some(last) = buf.snaps().len().checked_sub(1) else { return };
+    let snap = buf.snaps()[last];
+    if snap.ins <= lp || snap.flags != 0 || snap.ins >= buf.nins() {
+        return;
+    }
+    let exits = (snap.ins.0..buf.nins().0).map(IrRef).any(|r| {
+        let ins = buf.ins(r);
+        ins.t.is_guard()
+            || !matches!(ins.op().info().class, OpClass::Pure | OpClass::Addr | OpClass::Load)
+            || matches!(ins.op(), IrOp::CALLL)
+    });
+    let nins = buf.nins();
+    if !exits && let Some(snap) = buf.snap_mut(last as u32) {
+        // Covering nothing, it is merged into the next snapshot.
+        snap.ins = nins;
+    }
+}
+
+/// The `i64` value of the body's int `v` as `i64` arithmetic, when `v` is exact int
+/// arithmetic: a checked `ADDOV`/`SUBOV`/`MULOV` (exact where the trace goes on), a copy in
+/// `exact` proved not to overflow, or an int `SELECT` of such values; its operands widened in
+/// turn, or converted. `CONV int.i64` of a sum, a product or a choice then shares the
+/// conversion of the counter instead of shifting each index. `None` for anything else.
+/// A pre-roll instruction FOLD/CSE answers with stands for its previous iteration's value in
+/// the body, as for any copied instruction: a `PHI` candidate.
+fn widen(
+    buf: &mut IrBuf,
+    opt: &mut Opt,
+    state: &mut Unroll,
+    lp: IrRef,
+    exact: &[IrRef],
+    v: IrRef,
+    depth: u32,
+) -> Result<Option<IrRef>, LoopError> {
+    if depth == 0 || v.is_const() || v <= lp {
+        return Ok(None);
+    }
+    let ins = buf.ins(v);
+    let wide_op = match ins.op() {
+        IrOp::ADDOV | IrOp::SUBOV | IrOp::MULOV if ins.t.is_guard() => ins.op(),
+        IrOp::ADD | IrOp::SUB | IrOp::MUL if exact.contains(&v) => ins.op(),
+        IrOp::SELECT => IrOp::SELECT,
+        _ => return Ok(None),
+    };
+    if ins.t.base() != IrType::INT {
+        return Ok(None);
+    }
+    let emit = |buf: &mut IrBuf, opt: &mut Opt, state: &mut Unroll, op, t: IrType, a: IrRef, b: u16| {
+        let Folded::Ref(r) = opt.emit(buf, op, t, a.0, b)? else {
+            return Err(LoopError::GuardFails);
+        };
+        if !r.is_const() && r >= IrRef::FIRST && r < state.invar && !has(buf, r, IrType::PHI) {
+            state.candidate(buf, r)?;
+        }
+        Ok(r)
+    };
+    let operand = |buf: &mut IrBuf, opt: &mut Opt, state: &mut Unroll, x: IrRef| -> Result<IrRef, LoopError> {
+        if let Some(k) = narrow::integer_constant(buf, x).filter(|_| buf.op(x) == IrOp::KINT) {
+            return Ok(buf.ki64(k)?);
+        }
+        if let Some(wide) = widen(buf, opt, state, lp, exact, x, depth - 1)? {
+            return Ok(wide);
+        }
+        emit(buf, opt, state, IrOp::CONV, IrType::I64, x, conv_mode(IrType::INT, IrType::I64))
+    };
+    let (a, b) = (ins.ref1(), ins.ref2());
+    let wide = if wide_op == IrOp::SELECT {
+        let pair = buf.ins(b);
+        if b.is_const() || pair.op() != IrOp::CARG {
+            return Ok(None);
+        }
+        let (x, y) = (pair.ref1(), pair.ref2());
+        let (x, y) = (operand(buf, opt, state, x)?, operand(buf, opt, state, y)?);
+        let pair = emit(buf, opt, state, IrOp::CARG, IrType::NIL, x, y.0)?;
+        emit(buf, opt, state, IrOp::SELECT, IrType::I64, a, pair.0)?
+    } else {
+        let plain = match wide_op {
+            IrOp::ADD | IrOp::ADDOV => IrOp::ADD,
+            IrOp::SUB | IrOp::SUBOV => IrOp::SUB,
+            _ => IrOp::MUL,
+        };
+        let (x, y) = (operand(buf, opt, state, a)?, operand(buf, opt, state, b)?);
+        emit(buf, opt, state, plain, IrType::I64, x, y.0)?
+    };
+    Ok(Some(wide))
 }
 
 /// True for the loads the memory optimiser forwards (`FLOAD`, `ALOAD`, `ILOAD`, `XLOAD`).
@@ -988,30 +1099,41 @@ struct InductionIndex {
 /// and `>=` for an inclusive phase). In the body, the index is the value from the last
 /// successful back edge, not the newly computed update that might fail its loop condition.
 ///
-/// An index is a phase base plus a constant shift, or for an ascending counter also
-/// `scale * base + offset` through checked arithmetic ([`narrow::affine`]). A body base exceeds
-/// its pre-roll value, so the pre-roll's own successful `ABC` of a scaled index bounds its
-/// copies below; above, `scale * limit` plus the largest reach is guarded against the length.
+/// An index is a phase base plus a constant shift, or for an ascending counter its
+/// [`narrow::terms`]: `scale * base + offset` (plus a loop-invariant addend) through checked
+/// arithmetic, or the arms of a `SELECT`, each one such term or a constant. A body base exceeds
+/// its pre-roll value, so the pre-roll's own successful `ABC` of an index of one arm bounds its
+/// copies below; an arm of a `SELECT` is bounded below by its least base instead. Above,
+/// `scale * limit` plus the addend and the largest reach is guarded against the length, and a
+/// constant arm by itself.
 fn induction_range_bounds(
     buf: &mut IrBuf,
     invar: IrRef,
     loopmap: &[SnapEntry],
     phases: &[Induction],
 ) -> Result<Vec<InductionIndex>, IrError> {
-    // One pair of endpoint guards per (counter, limit, length, scale), not per recorded access.
+    // One pair of endpoint guards per (counter, limit, length, scale, addend), not per access.
     struct Endpoints {
         phase: Induction,
         len: IrRef,
         scale: i64,
-        /// The least shift (scale 1) and its index.
+        inv: Option<(IrRef, i64)>,
+        /// The least offset and its index.
         low: i64,
         low_index: IrRef,
-        /// The largest index, relative to `scale * limit`, plus one.
+        /// The largest index, relative to `scale * limit` and the addend, plus one.
         high: i64,
         /// Every index is a base or checked arithmetic on one: exact in every iteration.
         exact: bool,
     }
+    /// What one `ABC` needs: a group's endpoints, or a constant arm below the length.
+    enum Member {
+        Counted { phase: Induction, scale: i64, inv: Option<(IrRef, i64)>, low: i64, high: i64, exact: bool },
+        Constant(i64),
+    }
     let mut groups = Vec::<Endpoints>::new();
+    // The largest constant arm per length.
+    let mut constants = Vec::<(IrRef, i64)>::new();
     let mut covered = Vec::new();
     if phases.is_empty() {
         return Ok(covered);
@@ -1024,87 +1146,134 @@ fn induction_range_bounds(
         let (len, index) = (ins.ref1(), ins.ref2());
         let Some(key) = int_index(buf, index) else { continue };
         let admitted = |base| narrow::admitted(phases, base, r);
-        let shifted = admitted(key).map(|p| (p, 1, 0)).or_else(|| {
+        let shifted = admitted(key).map(|p| (p, 0)).or_else(|| {
             let (base, shift) = narrow::index_shift(buf, key)?;
-            Some((admitted(base)?, 1, shift))
+            Some((admitted(base)?, shift))
         });
-        let scaled = || {
-            let mut phase = None;
-            let (_, scale, offset) = narrow::affine(buf, key, |x| {
-                phase = admitted(x).filter(|p| p.counter.step > 0);
-                phase.is_some()
-            })?;
-            (scale > 1).then_some((phase?, scale, offset))
-        };
-        let Some((phase, scale, shift)) = shifted.or_else(scaled) else { continue };
-        let exact = scale > 1 || admitted(key).is_some() || buf.ty(key).is_guard();
-        let inclusive = i64::from(phase.inclusive);
-        let tests_len = narrow::exact_wide(buf, phase.limit) == Some(len);
-        // The largest base is `limit - 1 + inclusive` (ascending).
-        let reach = shift + 1 - scale + scale * inclusive;
-        if -shift > abi::Value::INT_MAX
-            || (phase.counter.step > 0 && tests_len && (scale > 1 || reach > 0))
-            || (phase.counter.step < 0
-                && narrow::integer_constant(buf, phase.limit)
-                    .is_some_and(|k| k + 1 - inclusive + shift < 0))
-        {
-            continue; // A known endpoint guard would always fail.
-        }
-        // Descending, the lower end is the least shift past an inclusive limit.
-        let low = if phase.counter.step > 0 { shift } else { shift - inclusive };
-        if let Some(g) = groups.iter_mut().find(|g| {
-            g.len == len
-                && g.scale == scale
-                && g.phase.counter.last == phase.counter.last
-                && g.phase.limit == phase.limit
-        }) {
-            if low < g.low {
-                g.low = low;
-                g.low_index = index;
-            }
-            g.high = g.high.max(reach);
-            g.exact &= exact;
-        } else if narrow::invariant_length(buf, invar, loopmap, len) {
-            groups.push(Endpoints { phase, len, scale, low, low_index: index, high: reach, exact });
+        let members: Option<Vec<Member>> = if let Some((phase, shift)) = shifted {
+            let inclusive = i64::from(phase.inclusive);
+            // Descending, the lower end is the least shift past an inclusive limit.
+            let low = if phase.counter.step > 0 { shift } else { shift - inclusive };
+            let exact = admitted(key).is_some() || buf.ty(key).is_guard();
+            Some(vec![Member::Counted { phase, scale: 1, inv: None, low, high: shift + inclusive, exact }])
         } else {
+            let ascending = |x| admitted(x).is_some_and(|p| p.counter.step > 0);
+            narrow::terms(buf, key, ascending, |x| narrow::invariant_value(buf, loopmap, x))
+                .and_then(|terms| {
+                    terms
+                        .into_iter()
+                        .map(|t| {
+                            let Some(_) = t.base else {
+                                return (t.offset >= 0).then_some(Member::Constant(t.offset));
+                            };
+                            let phase = narrow::term_phase(phases, t, r)?;
+                            if t.selected && t.inv.is_some() {
+                                return None;
+                            }
+                            let inclusive = i64::from(phase.inclusive);
+                            Some(Member::Counted {
+                                phase,
+                                scale: t.scale,
+                                inv: t.inv,
+                                low: t.offset,
+                                high: t.offset + 1 - t.scale + t.scale * inclusive,
+                                exact: !t.selected,
+                            })
+                        })
+                        .collect()
+                })
+        };
+        let Some(members) = members.filter(|m| !m.is_empty()) else { continue };
+        let fails = |m: &Member| match *m {
+            Member::Constant(_) => false,
+            Member::Counted { phase, scale, inv, low, high, .. } => {
+                let tests_len = inv.is_none() && narrow::exact_wide(buf, phase.limit) == Some(len);
+                -low > abi::Value::INT_MAX
+                    || (phase.counter.step > 0 && tests_len && (scale > 1 || high > 0))
+                    || (phase.counter.step < 0
+                        && narrow::integer_constant(buf, phase.limit).is_some_and(|k| k + 1 + low < 0))
+            }
+        };
+        // A known endpoint guard would always fail.
+        if members.iter().any(fails) || !narrow::invariant_length(buf, invar, loopmap, len) {
             continue;
         }
-        covered.push(InductionIndex { key, len, after: phase.guard });
+        let mut after = IrRef::NONE_OPERAND;
+        for member in members {
+            match member {
+                Member::Constant(k) => match constants.iter_mut().find(|(l, _)| *l == len) {
+                    Some((_, most)) => *most = (*most).max(k),
+                    None => constants.push((len, k)),
+                },
+                Member::Counted { phase, scale, inv, low, high, exact } => {
+                    after = after.max(phase.guard);
+                    if let Some(g) = groups.iter_mut().find(|g| {
+                        g.len == len
+                            && g.scale == scale
+                            && g.inv == inv
+                            && g.phase.counter.last == phase.counter.last
+                            && g.phase.limit == phase.limit
+                    }) {
+                        if low < g.low {
+                            g.low = low;
+                            g.low_index = index;
+                        }
+                        g.high = g.high.max(high);
+                        g.exact &= exact;
+                    } else {
+                        groups.push(Endpoints { phase, len, scale, inv, low, low_index: index, high, exact });
+                    }
+                }
+            }
+        }
+        covered.push(InductionIndex { key, len, after });
     }
 
-    for Endpoints { phase, len, scale, low, low_index, high, exact } in groups {
+    let wide = conv_mode(IrType::INT, IrType::I64);
+    for Endpoints { phase, len, scale, inv, low, low_index, high, exact } in groups {
         let Induction { counter, limit, .. } = phase;
         let ascending = counter.step > 0;
         let mut members = [IrRef::NONE_OPERAND; 8];
         if ascending {
             // A body base exceeds its pre-roll value: an exact index exceeds the one its
             // pre-roll ABC checked. Otherwise every admitted base is >= the closing counter in
-            // the pre-roll; this lower bound is mathematical even for a plain negative shift.
+            // the pre-roll, so `last >= ceil(-low / scale)` bounds them all; this lower bound
+            // is mathematical even for a plain negative shift.
+            let floor = (-low + scale - 1).div_euclid(scale);
             let bases = [counter.first, counter.last, low_index];
-            if !exact && (low != 0 || !narrow::dominated_nonnegative(buf, invar, bases)) {
-                let floor = buf.kint(-low)?;
+            let known = (scale == 1 && low == 0 && narrow::dominated_nonnegative(buf, invar, bases))
+                || (floor <= 0 && narrow::bases_nonnegative(buf, invar, counter));
+            if !exact && !known {
+                let floor = buf.kint(floor)?;
                 members[0] = buf.emit(IrOp::GE, IrType::NIL.guarded(), counter.last.0, floor.0)?;
             }
-            // base <= limit - 1 + inclusive, so scale * base + shift < scale * limit + high.
+            // base <= limit - 1 + inclusive, so scale * base + offset < scale * limit + high.
             // Both are 47-bit operands; compute the endpoint in i64, never as a potentially
             // wrapping guest int. If the loop tests the length itself, high <= 0 is already
             // covered.
-            if narrow::exact_wide(buf, limit) != Some(len) {
-                let upper = if let Some(k) = narrow::integer_constant(buf, limit) {
+            if inv.is_some() || narrow::exact_wide(buf, limit) != Some(len) {
+                let mut upper = if let Some(k) = narrow::integer_constant(buf, limit) {
                     buf.ki64(k * scale + high)?
                 } else {
-                    let wide = conv_mode(IrType::INT, IrType::I64);
                     let mut upper = buf.cse(IrOp::CONV, IrType::I64, limit.0, wide)?;
                     if scale != 1 {
                         let scale = buf.ki64(scale)?;
-                        upper = buf.emit(IrOp::MUL, IrType::I64, upper.0, scale.0)?;
+                        upper = buf.cse(IrOp::MUL, IrType::I64, upper.0, scale.0)?;
                     }
                     if high != 0 {
                         let delta = buf.ki64(high)?;
-                        upper = buf.emit(IrOp::ADD, IrType::I64, upper.0, delta.0)?;
+                        upper = buf.cse(IrOp::ADD, IrType::I64, upper.0, delta.0)?;
                     }
                     upper
                 };
+                if let Some((inv, factor)) = inv {
+                    let mut addend = buf.cse(IrOp::CONV, IrType::I64, inv.0, wide)?;
+                    if factor != 1 {
+                        let factor = buf.ki64(factor)?;
+                        addend = buf.cse(IrOp::MUL, IrType::I64, addend.0, factor.0)?;
+                    }
+                    upper = buf.cse(IrOp::ADD, IrType::I64, upper.0, addend.0)?;
+                }
                 members[1] = buf.emit(IrOp::ULE, IrType::NIL.guarded(), upper.0, len.0)?;
             }
         } else {
@@ -1125,6 +1294,11 @@ fn induction_range_bounds(
                 shift: 0, ascending, members,
             });
         }
+    }
+    // A constant arm `k` is in range below a length above it.
+    for (len, k) in constants {
+        let upper = buf.ki64(k + 1)?;
+        buf.emit(IrOp::ULE, IrType::NIL.guarded(), upper.0, len.0)?;
     }
     Ok(covered)
 }

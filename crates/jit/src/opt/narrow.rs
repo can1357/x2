@@ -367,32 +367,97 @@ pub(super) fn bound_counters(
     Ok(phases)
 }
 
-/// `key` as `scale * base + offset` (`scale >= 1`): through at least one checked immediate-int
-/// `ADDOV`/`SUBOV` of a constant or `MULOV` by a positive constant, each exact on the
-/// continuing path, down to the first operand `base` that `stop` accepts. The result is the
-/// mathematical value of the affine form at every `base`, and grows with it.
-pub(super) fn affine(
+/// One value an index or a counter update takes: `scale * base + offset`, plus `factor * inv`
+/// of a loop-invariant `inv` when `inv` is `(inv, factor)`; without a `base`, the constant
+/// `offset`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Term {
+    pub(super) base: Option<IrRef>,
+    pub(super) scale: i64,
+    pub(super) offset: i64,
+    pub(super) inv: Option<(IrRef, i64)>,
+    /// Two values the `SELECT` condition proved different wherever this arm is the value.
+    pub(super) apart: Option<(IrRef, IrRef)>,
+    /// An arm of a `SELECT`: the pre-roll may have computed the other one.
+    pub(super) selected: bool,
+}
+
+/// `key` as its [`Term`]s, through at least one exact instruction, down to operands `base`
+/// that `stop` accepts: checked immediate-int `ADDOV`/`SUBOV` of a constant, `ADDOV` of a value
+/// `invariant` accepts (one per term), `MULOV` by a positive constant, and one int `SELECT` on a
+/// `CMPEQ`/`CMPNE`, each of whose arms is a term (a constant arm a constant term). Each term is
+/// the mathematical value of the key where its arm is taken, and grows with its base.
+pub(super) fn terms(
     buf: &IrBuf,
     key: IrRef,
-    mut stop: impl FnMut(IrRef) -> bool,
-) -> Option<(IrRef, i64, i64)> {
+    stop: impl Fn(IrRef) -> bool,
+    invariant: impl Fn(IrRef) -> bool,
+) -> Option<Vec<Term>> {
     /// Keeps `scale * limit` and the offset far inside `i64` for any guest int `limit`.
     const MAX_SCALE: i64 = 1 << 12;
-    let (mut x, mut scale, mut offset) = (key, 1_i64, 0_i64);
-    loop {
+    let start = Term { base: None, scale: 1, offset: 0, inv: None, apart: None, selected: false };
+    let mut out = Vec::new();
+    let mut work = vec![(key, start, false)];
+    while let Some((x, acc, peeled)) = work.pop() {
+        if peeled && stop(x) {
+            out.push(Term { base: Some(x), ..acc });
+            continue;
+        }
+        if let Some(k) = kint(buf, x) {
+            // Only an arm may be a constant.
+            let offset = acc.offset.checked_add(acc.scale.checked_mul(k)?)?;
+            if !acc.selected || acc.inv.is_some() || offset.unsigned_abs() > Value::INT_MAX.unsigned_abs() {
+                return None;
+            }
+            out.push(Term { offset, ..acc });
+            continue;
+        }
         if x.is_const() {
             return None;
         }
         let ins = buf.ins(x);
-        if !ins.t.is_guard() || ins.t.base() != IrType::INT {
+        if ins.t.base() != IrType::INT {
+            return None;
+        }
+        if ins.op() == IrOp::SELECT {
+            let (cond, pair) = (ins.ref1(), ins.ref2());
+            if acc.selected || cond.is_const() || pair.is_const() || buf.op(pair) != IrOp::CARG {
+                return None;
+            }
+            let test = buf.ins(cond);
+            let eq = match test.op() {
+                IrOp::CMPEQ => true,
+                IrOp::CMPNE => false,
+                _ => return None,
+            };
+            let apart = Some((test.ref1(), test.ref2()));
+            let arm = |apart| Term { apart, selected: true, ..acc };
+            let (a, b) = (buf.ins(pair).ref1(), buf.ins(pair).ref2());
+            work.push((a, arm(if eq { None } else { apart }), true));
+            work.push((b, arm(if eq { apart } else { None }), true));
+            continue;
+        }
+        if !ins.t.is_guard() {
             return None;
         }
         let constant = |r: IrRef| kint(buf, r);
+        let mut inv = acc.inv;
         let (next, add, mul) = match ins.op() {
-            IrOp::ADDOV => constant(ins.ref2())
-                .map(|k| (ins.ref1(), k))
-                .or_else(|| constant(ins.ref1()).map(|k| (ins.ref2(), k)))
-                .map(|(y, k)| (y, k, 1))?,
+            IrOp::ADDOV => match (constant(ins.ref1()), constant(ins.ref2())) {
+                (_, Some(k)) => (ins.ref1(), k, 1),
+                (Some(k), _) => (ins.ref2(), k, 1),
+                _ if inv.is_none() => {
+                    let (y, z) = (ins.ref1(), ins.ref2());
+                    let (next, addend) = match (invariant(y), invariant(z)) {
+                        (false, true) => (y, z),
+                        (true, false) => (z, y),
+                        _ => return None,
+                    };
+                    inv = Some((addend, acc.scale));
+                    (next, 0, 1)
+                }
+                _ => return None,
+            },
             IrOp::SUBOV => (ins.ref1(), -constant(ins.ref2())?, 1),
             IrOp::MULOV => constant(ins.ref2())
                 .map(|k| (ins.ref1(), k))
@@ -402,70 +467,150 @@ pub(super) fn affine(
             _ => return None,
         };
         // key = scale * (mul * next + add) + offset
-        offset = offset.checked_add(scale.checked_mul(add)?)?;
-        scale = scale.checked_mul(mul)?;
+        let offset = acc.offset.checked_add(acc.scale.checked_mul(add)?)?;
+        let scale = acc.scale.checked_mul(mul)?;
         if scale > MAX_SCALE || offset.unsigned_abs() > Value::INT_MAX.unsigned_abs() {
             return None;
         }
-        x = next;
-        if stop(x) {
-            return Some((x, scale, offset));
-        }
+        work.push((next, Term { scale, offset, inv, ..acc }, true));
     }
+    Some(out)
 }
 
-/// The pre-roll's checked `ADDOV`/`SUBOV`/`MULOV` affine in an ascending counter phase
-/// ([`affine`]) whose body copies cannot overflow, so that the body computes them as plain
-/// arithmetic. Guards `limit <= bound` for each limit they need, under the loop snapshot and
-/// before `LOOP`.
+/// The phase admitting a term's `base` before `r` ([`admitted`]), strict where the term's arm
+/// is taken only when `base != limit`.
+pub(super) fn term_phase(phases: &[Induction], term: Term, r: IrRef) -> Option<Induction> {
+    let base = term.base?;
+    let mut phase = admitted(phases, base, r)?;
+    if term.apart.is_some_and(|(u, v)| (u, v) == (base, phase.limit) || (v, u) == (base, phase.limit)) {
+        phase.inclusive = false;
+    }
+    Some(phase)
+}
+
+/// Whether `r` keeps its pre-roll value in every iteration: a constant, a load from a header
+/// slot the loop does not change, or immediate-int arithmetic of such values.
+pub(super) fn invariant_value(buf: &IrBuf, loopmap: &[SnapEntry], r: IrRef) -> bool {
+    fn within(buf: &IrBuf, loopmap: &[SnapEntry], r: IrRef, depth: u32) -> bool {
+        if fixed_slot(buf, loopmap, r) {
+            return true;
+        }
+        let ins = buf.ins(r);
+        depth > 0
+            && matches!(
+                ins.op(),
+                IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::ADDOV | IrOp::SUBOV | IrOp::MULOV
+            )
+            && ins.t.base() == IrType::INT
+            && within(buf, loopmap, ins.ref1(), depth - 1)
+            && within(buf, loopmap, ins.ref2(), depth - 1)
+    }
+    within(buf, loopmap, r, 4)
+}
+
+/// Whether every body value of the counter's bases is nonnegative: a pre-roll guard or `ABC`
+/// proved its header or closing value nonnegative, and body bases exceed both.
+pub(super) fn bases_nonnegative(buf: &IrBuf, invar: IrRef, counter: Counter) -> bool {
+    let bases = [counter.first, counter.last];
+    dominated_nonnegative(buf, invar, [counter.first, counter.last, counter.last])
+        || (IrRef::FIRST.0..invar.0).map(IrRef).any(|r| {
+            let ins = buf.ins(r);
+            ins.op() == IrOp::ABC && {
+                let index = buf.ins(ins.ref2());
+                !ins.ref2().is_const()
+                    && index.op() == IrOp::CONV
+                    && index.op2 == conv_mode(IrType::INT, IrType::I64)
+                    && bases.contains(&index.ref1())
+            }
+        })
+}
+
+/// The pre-roll's checked `ADDOV`/`SUBOV`/`MULOV` whose [`terms`] are constants or affine in
+/// ascending counter phases and whose body copies cannot overflow, so that the body computes
+/// them as plain arithmetic. Guards what they need, under the loop snapshot and before `LOOP`:
+/// `limit <= bound` per limit, or with a loop-invariant addend `scale * limit + factor * inv +
+/// high <= INT_MAX` in `i64`.
 ///
-/// A body base exceeds its pre-roll value, so `scale * base + offset` exceeds the pre-roll
-/// value of the same instruction, which did not overflow. Above, the base is at most
-/// `limit - 1` (`limit` when inclusive), and `bound` keeps the form within the int range
-/// there. A base's `+ 1` under a strict back edge or bound guard is left to [`narrow`], which
-/// proves it as it is.
+/// A body base exceeds its pre-roll value, so a term of one arm exceeds the pre-roll value of
+/// the same instruction, which did not overflow; an arm of a `SELECT` needs nonnegative bases
+/// instead ([`bases_nonnegative`]: the term is then at least its offset). Above, the base is
+/// at most `limit - 1` (`limit` when inclusive, or strict past `base != limit`). A base's
+/// `+ 1` under a strict back edge or bound guard is left to [`narrow`], which proves it as it
+/// is.
 ///
 /// # Errors
 /// The buffer is full.
 pub(super) fn bound_affine(
     buf: &mut IrBuf,
     invar: IrRef,
+    loopmap: &[SnapEntry],
     phases: &[Induction],
 ) -> Result<Vec<IrRef>, IrError> {
-    let mut proved: Vec<(IrRef, IrRef, i128)> = Vec::new();
+    /// `scale * limit + factor * inv + high <= INT_MAX`.
+    #[derive(Clone, Copy)]
+    struct Need {
+        limit: IrRef,
+        scale: i64,
+        inv: Option<(IrRef, i64)>,
+        high: i128,
+    }
+    let mut proved: Vec<(IrRef, Vec<Need>)> = Vec::new();
     for r in (IrRef::FIRST.0..invar.0).map(IrRef) {
         let ins = buf.ins(r);
         if !matches!(ins.op(), IrOp::ADDOV | IrOp::SUBOV | IrOp::MULOV) {
             continue;
         }
-        let mut phase = None;
-        let Some((base, scale, offset)) = affine(buf, r, |x| {
-            phase = admitted(phases, x, r).filter(|p| p.counter.step > 0);
-            phase.is_some()
-        }) else {
+        let ascending = |x| admitted(phases, x, r).is_some_and(|p| p.counter.step > 0);
+        let Some(terms) = terms(buf, r, ascending, |x| invariant_value(buf, loopmap, x)) else {
             continue;
         };
-        let Some(p) = phase else { continue };
-        let bound_guard = p.guard == IrRef::NONE_OPERAND || buf.op(p.guard) != IrOp::NE;
-        let unit_step = ins.op() == IrOp::ADDOV && (ins.ref1() == base || ins.ref2() == base);
-        if unit_step && offset == 1 && !p.inclusive && bound_guard {
-            continue;
+        if let [term] = terms[..]
+            && let Some(base) = term.base
+            && let Some(p) = term_phase(phases, term, r)
+        {
+            let bound_guard = p.guard == IrRef::NONE_OPERAND || buf.op(p.guard) != IrOp::NE;
+            let unit_step = ins.op() == IrOp::ADDOV && (ins.ref1() == base || ins.ref2() == base);
+            if unit_step && term.offset == 1 && !p.inclusive && bound_guard {
+                continue;
+            }
         }
-        // scale * (limit - 1 + inclusive) + offset <= INT_MAX
-        let (scale, offset) = (i128::from(scale), i128::from(offset));
-        let bound = (i128::from(Value::INT_MAX) - offset).div_euclid(scale) + 1
-            - i128::from(p.inclusive);
-        proved.push((r, p.limit, bound));
-    }
-    let mut limits: Vec<(IrRef, i128)> = Vec::new();
-    for &(_, limit, bound) in &proved {
-        match limits.iter_mut().find(|(l, _)| *l == limit) {
-            Some((_, b)) => *b = (*b).min(bound),
-            None => limits.push((limit, bound)),
+        let needs: Option<Vec<Need>> = terms
+            .iter()
+            .filter(|t| t.base.is_some())
+            .map(|&t| {
+                let p = term_phase(phases, t, r)?;
+                if t.selected && (t.inv.is_some() || !bases_nonnegative(buf, invar, p.counter)) {
+                    return None;
+                }
+                let high = i128::from(t.offset) + i128::from(t.scale) * (i128::from(p.inclusive) - 1);
+                Some(Need { limit: p.limit, scale: t.scale, inv: t.inv, high })
+            })
+            .collect();
+        if let Some(needs) = needs {
+            proved.push((r, needs));
         }
     }
-    let mut held = Vec::new();
-    for (limit, bound) in limits {
+    // Without an invariant addend, one `limit <= bound` per limit: the least bound.
+    let mut bounds: Vec<(IrRef, i128)> = Vec::new();
+    let mut sums: Vec<Need> = Vec::new();
+    for need in proved.iter().flat_map(|(_, needs)| needs) {
+        if need.inv.is_none() {
+            let bound = (i128::from(Value::INT_MAX) - need.high).div_euclid(i128::from(need.scale));
+            match bounds.iter_mut().find(|(l, _)| *l == need.limit) {
+                Some((_, b)) => *b = (*b).min(bound),
+                None => bounds.push((need.limit, bound)),
+            }
+        } else if let Some(sum) = sums
+            .iter_mut()
+            .find(|s| (s.limit, s.scale, s.inv) == (need.limit, need.scale, need.inv))
+        {
+            sum.high = sum.high.max(need.high);
+        } else {
+            sums.push(*need);
+        }
+    }
+    let mut failed: Vec<IrRef> = Vec::new();
+    for &(limit, bound) in &bounds {
         let holds = if bound >= i128::from(Value::INT_MAX) {
             true
         } else if let Some(k) = kint(buf, limit) {
@@ -477,11 +622,37 @@ pub(super) fn bound_affine(
             buf.emit(IrOp::LE, IrType::NIL.guarded(), limit.0, k.0)?;
             true
         };
-        if holds {
-            held.push(limit);
+        if !holds {
+            failed.push(limit);
         }
     }
-    Ok(proved.into_iter().filter(|(_, limit, _)| held.contains(limit)).map(|(r, _, _)| r).collect())
+    let wide = conv_mode(IrType::INT, IrType::I64);
+    for sum in &sums {
+        let Some((inv, factor)) = sum.inv else { continue };
+        let mut total = buf.cse(IrOp::CONV, IrType::I64, sum.limit.0, wide)?;
+        if sum.scale != 1 {
+            let k = buf.ki64(sum.scale)?;
+            total = buf.cse(IrOp::MUL, IrType::I64, total.0, k.0)?;
+        }
+        let mut addend = buf.cse(IrOp::CONV, IrType::I64, inv.0, wide)?;
+        if factor != 1 {
+            let k = buf.ki64(factor)?;
+            addend = buf.cse(IrOp::MUL, IrType::I64, addend.0, k.0)?;
+        }
+        total = buf.cse(IrOp::ADD, IrType::I64, total.0, addend.0)?;
+        if sum.high != 0 {
+            let k = buf.ki64(sum.high as i64)?;
+            total = buf.cse(IrOp::ADD, IrType::I64, total.0, k.0)?;
+        }
+        let max = buf.ki64(Value::INT_MAX)?;
+        buf.emit(IrOp::LE, IrType::NIL.guarded(), total.0, max.0)?;
+    }
+    let held = |need: &Need| need.inv.is_some() || !failed.contains(&need.limit);
+    Ok(proved
+        .into_iter()
+        .filter(|(_, needs)| needs.iter().all(held))
+        .map(|(r, _)| r)
+        .collect())
 }
 
 /// Whether a constant or a load from an unchanged header slot keeps its value.

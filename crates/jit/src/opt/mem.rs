@@ -562,11 +562,12 @@ fn elements_apart(buf: &IrBuf, pa: IrRef, pb: IrRef, at: IrRef) -> bool {
 pub fn views_apart(buf: &mut IrBuf, a: IrRef, b: IrRef) -> Result<(), IrError> {
     let mut span = |view: IrRef| -> Result<(IrRef, IrRef), IrError> {
         let cell = buf.cse(IrOp::FLOAD, IrType::PTR, view.0, Field::JsTaCell as u16)?;
-        let data = buf.emit(IrOp::XLOAD, IrType::I64, cell.0, 3)?;
+        // (A view's span repeats for each of its pairs: nothing between stores.)
+        let data = buf.cse(IrOp::XLOAD, IrType::I64, cell.0, 3)?;
         let first = buf.cse(IrOp::FLOAD, IrType::I64, view.0, Field::JsTaByteOffset as u16)?;
         let end = buf.cse(IrOp::FLOAD, IrType::I64, view.0, Field::JsTaByteEnd as u16)?;
-        let first = buf.emit(IrOp::ADD, IrType::I64, data.0, first.0)?;
-        let end = buf.emit(IrOp::ADD, IrType::I64, data.0, end.0)?;
+        let first = buf.cse(IrOp::ADD, IrType::I64, data.0, first.0)?;
+        let end = buf.cse(IrOp::ADD, IrType::I64, data.0, end.0)?;
         Ok((first, end))
     };
     let (first_a, end_a) = span(a)?;
