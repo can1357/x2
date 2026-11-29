@@ -82,7 +82,7 @@ impl Form for StrIter {
 impl Form for SmallRangeIter {
     #[inline(always)]
     fn next(_rt: &Rt, iterator: Value) -> Option<Option<Value>> {
-        range::try_next_small(Gc::<RangeIter>::downcast(iterator)?)
+        range::try_next_small(range::exact_iterator(iterator)?)
     }
 }
 

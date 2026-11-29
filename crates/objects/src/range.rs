@@ -7,7 +7,7 @@ use crate::container;
 use crate::error::{ErrArg, Exc, PyResult};
 use crate::hashing;
 use crate::int;
-use crate::layout::{Gc, HeapObject, ValueCell};
+use crate::layout::{Gc, HeapObject, ValueCell, header_type, object_of};
 use crate::names::Slot;
 use crate::number::{self, BinOp};
 use crate::registry::BuiltinType;
@@ -398,13 +398,54 @@ pub fn is_small_iterator(iterator: Gc<RangeIter>) -> bool {
     small_state(iterator).is_some()
 }
 
+/// The exact `range_iterator` behind `value`, recognised by its type alone (no other family
+/// has that type, so the family is not tested).
+#[inline(always)]
+pub fn exact_iterator(value: Value) -> Option<Gc<RangeIter>> {
+    let object = object_of(value)?;
+    (header_type(object).builtin.get() == Some(BuiltinType::RangeIterator))
+        // SAFETY: only `RangeIter` objects have the `range_iterator` type, which cannot be
+        // subclassed or assigned to `__class__` of another family.
+        .then(|| unsafe { Gc::from_header(object) })
+}
+
 /// Attempts allocation-free range advancement; None means a miss with no state change.
 ///
-/// Some(None) means exhaustion. Some(Some(value)) advances and returns that integer.
-/// Exhausted immediate iterators do not require current + step to fit, since no advance runs.
-#[inline]
+/// Some(None) means exhaustion: an exact `range_iterator` with nothing remaining, whatever
+/// its current value. Some(Some(value)) advances and returns that integer.
+#[inline(always)]
 pub fn try_next_small(iterator: Gc<RangeIter>) -> Option<Option<Value>> {
-    Some(prepare_small_step(iterator)?.advance())
+    if iterator.ty().builtin.get() != Some(BuiltinType::RangeIterator) {
+        return None;
+    }
+    let remaining = iterator.remaining.get().to_bits() ^ INT_BITS;
+    if remaining == 0 {
+        return Some(None);
+    }
+    let current = iterator.current.get();
+    let step = iterator.step.get();
+    if !immediate_state(current, step, remaining) {
+        return None;
+    }
+    let next = current.int_add(step)?;
+    iterator.current.set_immediate(next);
+    // A positive immediate count: decrementing its bits decrements the int.
+    iterator
+        .remaining
+        .set_immediate(Value::from_bits((remaining - 1) ^ INT_BITS));
+    Some(Some(current))
+}
+
+/// The bits of an immediate int with payload 0: XOR with an immediate int's bits leaves only
+/// its 47-bit payload.
+const INT_BITS: u64 = ZERO.to_bits();
+
+/// Whether `current`, `step` and `remaining` (bits XOR [`INT_BITS`]) are immediate ints, in
+/// one test: an int's bits above the payload (47 and up) equal [`INT_BITS`]'s. The remaining
+/// count is never negative (creation, `__setstate__` and every step keep it at least 0).
+#[inline(always)]
+const fn immediate_state(current: Value, step: Value, remaining: u64) -> bool {
+    ((current.to_bits() ^ INT_BITS) | (step.to_bits() ^ INT_BITS) | remaining) >> 47 == 0
 }
 
 /// An allocation-free range step prepared without advancing its iterator.
@@ -483,7 +524,7 @@ fn small_state(iterator: Gc<RangeIter>) -> Option<(Value, Value, Value)> {
     let current = iterator.current.get();
     let step = iterator.step.get();
     let remaining = iterator.remaining.get();
-    if !current.is_int() || !step.is_int() || !remaining.is_int() || remaining.as_int() < 0 {
+    if !immediate_state(current, step, remaining.to_bits() ^ INT_BITS) {
         return None;
     }
     let next = if remaining == ZERO {
