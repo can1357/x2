@@ -1,6 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
+// STDOUT: ok
 // x2-authored focused fixture, not from upstream: exceptions through `using` and
 // `await using` declarations. It uses the upstream assertion helpers in ../assert.js
 // (see ../LICENSE).

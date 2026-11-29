@@ -2,7 +2,7 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_shape_js_fused_compare.js.out
+// STDOUT-FILE: jit_shape_js_fused_compare.js.out
 
 // The interpreter runs a compare-and-branch inside the `++`/`--`, `x + k` or closure
 // variable read before it. Here those pairs cross the immediate-int range (2**46), meet

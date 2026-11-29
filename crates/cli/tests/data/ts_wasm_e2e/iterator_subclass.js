@@ -1,5 +1,9 @@
 // RUN: %s
-// STDOUT: iterator_subclass.out
+// STDOUT: true true first
+// STDOUT: TypeError
+// STDOUT: 0 1
+// STDOUT: 1 8
+// STDOUT: 9 2
 
 class Once extends Iterator {
     next() { return { value: "first", done: false }; }

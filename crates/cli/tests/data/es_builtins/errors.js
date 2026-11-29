@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: errors.bun.out
+// STDOUT-FILE: errors.bun.out
 function inner() { return new Error("boom"); }
 console.log(typeof Error.captureStackTrace, Error.captureStackTrace.length, typeof Error.appendStackTrace, Error.appendStackTrace.length, Error.stackTraceLimit, typeof Error.prepareStackTrace, Error.prepareStackTrace.length);
 const o = {}; Error.captureStackTrace(o); console.log(typeof o.stack, o.stack.split("\n")[0]);

@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: proto_literal.bun.out
+// STDOUT-FILE: proto_literal.bun.out
 // Object-literal property definitions use CreateDataPropertyOrThrow: a computed
 // `["__proto__"]` key defines an own data property instead of running Annex B's
 // `Object.prototype.__proto__` setter, and the same holds for every property after a spread,

@@ -2,7 +2,6 @@
 # RUN: --jit=on --baseline=off %s
 # RUN: --jit=on --baseline=on %s
 # RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-# STDOUT: jit_shape_carried.py.out
 
 # Twenty values carried around one loop, some into each other: more than an x86-64 trace
 # keeps in registers (the assembler shuffles no spill slots, LuaJIT's NYIPHI).
@@ -30,4 +29,5 @@ def run(count):
         v18 = (v5 ^ (v11 + 18)) & 4095
         v4 = v11
     return v0 * 1 + v1 * 2 + v2 * 3 + v3 * 4 + v4 * 5 + v5 * 6 + v6 * 7 + v7 * 8 + v8 * 9 + v9 * 10 + v10 * 11 + v11 * 12 + v12 * 13 + v13 * 14 + v14 * 15 + v15 * 16 + v16 * 17 + v17 * 18 + v18 * 19 + v19 * 20
+# STDOUT: 552381
 print(run(20000))

@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=5 %s
-// STDOUT: js_reference_call.out
 
 class C {
     #field;
@@ -25,4 +24,5 @@ const proxy = new Proxy(read, { apply(_target, receiver, args) { got = receiver;
 o.f = proxy;
 if (o['f'](42) !== 42 || got !== o) throw Error('proxy receiver');
 // (2i+7) + (2i+11) + (i+10) = 5i+28.
+// STDOUT: 637750
 console.log(sum);

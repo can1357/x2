@@ -1,5 +1,5 @@
 // RUN: %s
-// STDOUT: ns.out
+// STDOUT-FILE: ns.out
 // UNSET: NODE_ENV
 import * as ns from "./a.mjs";
 import * as nb from "./b.mjs";

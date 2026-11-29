@@ -1,5 +1,6 @@
 // RUN: %s
-// STDOUT: main.out
+// STDOUT: CAUGHT ResolveMessage
+// STDOUT: ALIVE
 // STDERR: ../../empty.out
 
 import { readFileSync } from "node:fs";

@@ -1,4 +1,4 @@
 # RUN: %S/main.tsx
-# STDOUT: development.out
+# STDOUT: {"f":"preact.jsxs","type":"p","props":{"children":[1,2]}} {"f":"preact.jsx","type":"preact.Fragment","props":{}}
 # ENV: X2_CODE_CACHE=0
 # ENV: NODE_ENV=development

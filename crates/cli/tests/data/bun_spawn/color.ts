@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: color.out
+// STDOUT-FILE: color.out
 // ONLY: macos
 // CWD: %t
 

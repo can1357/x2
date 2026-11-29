@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: semver.out
+// STDOUT-FILE: semver.out
 // ONLY: macos
 // CWD: %t
 

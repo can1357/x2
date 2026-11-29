@@ -1,5 +1,4 @@
 # RUN: %s
-# STDOUT: ../42.out
 
 import asyncio
 from js_tasks import fetch_value
@@ -10,4 +9,5 @@ async def main():
     assert not hasattr(asyncio.Future, "then")
     return sum(results)
 
+# STDOUT: 42
 print(asyncio.run(main()))

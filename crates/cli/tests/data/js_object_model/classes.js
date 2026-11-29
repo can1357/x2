@@ -1,7 +1,7 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: classes.out
+// STDOUT-FILE: classes.out
 const sym = Symbol("s");
 class A {
   constructor() { this.x = 1; }

@@ -2,7 +2,7 @@
 # RUN: --jit=on --baseline=off %s
 # RUN: --jit=on --baseline=on %s
 # RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-# STDOUT: jit_shape_retrain.py.out
+# STDOUT: 1256 11588 412
 
 class Table:
     def __init__(self):

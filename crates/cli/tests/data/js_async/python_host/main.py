@@ -1,5 +1,9 @@
 # RUN: %s
-# STDOUT: main.out
+# STDOUT: timeout True
+# STDOUT: Error js boom
+# STDOUT: (42, 42, 42, [42, 1], [1, 2])
+# STDOUT: 42
+# STDOUT: True
 
 import asyncio, inspect, time
 import jsmod

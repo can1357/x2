@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: request.out
+// STDOUT-FILE: request.out
 
 import { METHODS } from "node:http";
 

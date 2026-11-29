@@ -1,7 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: wide_symbol_slot.out
 const a=Symbol(), b=Symbol(); class Wide { p0 = 0;
 p1 = 1;
 p2 = 2;
@@ -69,4 +68,5 @@ p63 = 63; [a]=7; }
 const x=new Wide(), y=new Wide(); delete y[a]; y[b]=9;
 for (let i=0;i<100;i++) { x[a]++; y[b]++; }
 Object.defineProperty(x,'p0',{ get() { return 21; } });
+// STDOUT: 107 109 undefined undefined 21 63 true
 console.log(x[a],y[b],x[b],y[a],x.p0,x.p63,Object.getOwnPropertySymbols(x)[0]===a);

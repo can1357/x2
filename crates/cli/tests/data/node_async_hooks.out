@@ -1,6 +1,0 @@
-throw inner outer kept
-resource outer,scope,true fn:arg:outer 0 17 root request
-tasks A/A/A/A/A/A/A/A/A B/B/B/B/B/B/B/B/B root C root
-disable old true
-same new
-hooks 2:TickObject:0:41:tick 42:tick 0 0 26

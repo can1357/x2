@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: blob_file.out
+// STDOUT-FILE: blob_file.out
 
 // `node:buffer` exposes Blob before its default stream is needed. Creating the
 // host stream must not consult user-replaced Object or Symbol methods.

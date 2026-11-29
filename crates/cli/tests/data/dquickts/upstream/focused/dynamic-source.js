@@ -1,6 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
+// STDOUT: ok
 // x2-authored (not from upstream): direct and indirect eval and the Function constructor:
 // dynamic syntax errors, shadowed eval, lexical captures, completion values.
 import { assert, assert_throws } from "../builtin/assert.js";

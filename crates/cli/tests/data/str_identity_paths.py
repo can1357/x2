@@ -2,7 +2,7 @@
 # RUN: --jit=on --baseline=off %s
 # RUN: --jit=on --baseline=on %s
 # RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-# STDOUT: str_identity_paths.out
+# STDOUT-FILE: str_identity_paths.out
 
 # str results that may be the receiver or a shared object: case conversions, expandtabs,
 # translate, "%s" % s, f-strings with one non-empty part, and str() of small ints. Prints

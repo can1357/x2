@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../ok.out
 const { assert, throwsClone } = require("./helpers.js");
 
 // Primitives come back as themselves.
@@ -166,4 +165,5 @@ try {
 }
 assert(sequenceError, "transfer must be a sequence");
 
+// STDOUT: ok
 console.log("ok");

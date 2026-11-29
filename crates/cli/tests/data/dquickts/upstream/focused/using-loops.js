@@ -1,6 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
+// STDOUT: ok
 // x2-authored focused fixture, not from upstream: `using` in loops, one disposal per
 // iteration, including loops hot enough for the JIT. It uses the upstream assertion helpers
 // in ../assert.js (see ../LICENSE).

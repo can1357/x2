@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_closure.js (top-level closure, test_closure1, test_closure2, test_closure3) at 6a051e88d97c; see ../LICENSE.
 // The test functions are unchanged.
 import { assert } from "./assert.js";
@@ -101,4 +100,5 @@ function test_closure3()
 test_closure1();
 test_closure2();
 test_closure3();
+// STDOUT: ok
 console.log("ok");

@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_builtin.js (test_array, test_array_length, test_array_shift, test_array_unshift, test_sort_identical_values) at 6a051e88d97c; see ../LICENSE.
 // The test functions are unchanged.
 import { assert, assert_throws, throw_error } from "./assert.js";
@@ -229,4 +228,5 @@ test_array_length();
 test_array_shift();
 test_array_unshift();
 test_sort_identical_values();
+// STDOUT: ok
 console.log("ok");

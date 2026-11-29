@@ -1,3 +1,11 @@
 # RUN: %S/req.cjs
-# STDOUT: req.out
+# STDOUT: true true sys node:sys
+# STDOUT: false true true true false 76 true
+# STDOUT: bun:fs ResolveMessage MODULE_NOT_FOUND
+# STDOUT: node:nope ResolveMessage ERR_UNKNOWN_BUILTIN_MODULE
+# STDOUT: true ["default","name"]
+# STDOUT: true
+# STDOUT: empty re-export
+# STDOUT: mixed re-export
+# STDOUT: typeonly.ts undefined 1
 # UNSET: NODE_ENV

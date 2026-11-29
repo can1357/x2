@@ -2,7 +2,7 @@
 // RUN: --baseline=always %s
 // RUN: --jit=on --baseline=off --jit-hotloop=4 %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: bigints.out
+// STDOUT-FILE: bigints.out
 
 // BigInt hot loops and the visible surface. The expected output is Bun's.
 function strictZero(limit) {

@@ -2,7 +2,7 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_shape_join_plan.js.out
+// STDOUT: 7680000
 
 // A loop that joins an unchanged array of strings and only reads content-derived facts of
 // the result: the join, the case conversion and both split lengths leave the loop.

@@ -1,5 +1,4 @@
 # RUN: --jit=off --baseline=off %s
-# STDOUT: main.out
 
 import classes
 
@@ -14,4 +13,5 @@ c.method()
 assert c.arrow == 8 and c.field == 3
 # The five public derived names use slots; the private field uses its lexical brand.
 assert c.__sizeof__() - classes.Base().__sizeof__() == 5 * 8
+# STDOUT: layout ok
 print("layout ok")

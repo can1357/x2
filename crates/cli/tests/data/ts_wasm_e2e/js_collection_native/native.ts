@@ -1,7 +1,6 @@
 // RUN: --jit=off --baseline=off --gc-verify %s gc-workload
 // RUN: --jit=on --jit-hotloop=4 %s
 // RUN: --jit=off --baseline=always %s
-// STDOUT: native.out
 
 import { set_threshold as $__x2_gc } from "py:gc";
 if (process.argv[2] === "gc-workload") $__x2_gc(1);
@@ -104,4 +103,5 @@ function sizes(n) {
 check(sizes(128) === (96 * 97 + 32 * 33) / 2 && reads === 32, "guarded collection size");
 
 check(hot(160) === 12752, "hot collection sum");
+// STDOUT: collection natives ok
 console.log("collection natives ok");

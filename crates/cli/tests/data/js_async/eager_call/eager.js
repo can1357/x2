@@ -1,6 +1,5 @@
 // RUN: --jit=on --jit-hotloop=4 --gc-verify %s
 // RUN: --jit=off --baseline=off %s
-// STDOUT: eager.out
 
 let log = [];
 async function child(i) {
@@ -19,4 +18,5 @@ async function loop() {
     }
 }
 await loop();
+// STDOUT: queued,100,bad,adopt,17,child,103
 console.log(log.join(","));

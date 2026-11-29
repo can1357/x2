@@ -1,7 +1,6 @@
 // RUN: --jit=off --baseline=off --gc-verify %s gc-workload
 // RUN: --jit=on --baseline=off --jit-hotloop=4 --gc-verify %s
 // RUN: --jit=off --baseline=always %s
-// STDOUT: class_prototype.out
 
 import { set_threshold as $__x2_gc } from "py:gc";
 if (process.argv[2] === "gc-workload") $__x2_gc(1);
@@ -58,4 +57,5 @@ check(detached.constructor.prototype === detached, "prototype keeps its owner al
 check(Hooked.prototype === 41 && Foreign.prototype === 41, "metaclass descriptor get");
 Hooked.prototype = 42;
 check(Hooked.prototype === 42 && Foreign.prototype === 41, "metaclass descriptor set");
+// STDOUT: class prototypes ok
 console.log("class prototypes ok");

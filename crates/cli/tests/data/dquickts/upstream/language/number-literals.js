@@ -1,6 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
+// STDOUT: ok
 // Ported from dquickts tests/test_language.js (test_number_literals) at 6a051e88d97c; see ../LICENSE.
 // Adapted: `01.a` (a legacy octal literal) needs a sloppy script goal and is not ported;
 // Adapted: eval('0.a') is the compile-error case "0.a" in dquickts_conformance.rs.

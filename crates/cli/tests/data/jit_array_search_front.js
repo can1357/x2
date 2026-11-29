@@ -3,7 +3,6 @@
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
 // RUN: --jit=off --baseline=always %s
-// STDOUT: jit_array_search_front.js.out
 
 function check(ok, message) { if (!ok) throw new Error(message); }
 
@@ -94,4 +93,5 @@ Object.defineProperty(parent, '2', {set(v) { intercepted = v; }});
 Object.setPrototypeOf(over, parent);
 check(over.unshift(1) === 3 && intercepted === 4 && !Object.hasOwn(over, '2'), 'inherited tail setter');
 check(over[0] === 1 && over[1] === 3, 'partial writes after setter');
+// STDOUT: array intrinsics ok
 console.log('array intrinsics ok');

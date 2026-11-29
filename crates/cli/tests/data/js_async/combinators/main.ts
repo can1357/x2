@@ -1,5 +1,15 @@
 // RUN: %s
-// STDOUT: main.out
+// STDOUT: true
+// STDOUT: true
+// STDOUT: [1,2,3]
+// STDOUT: []
+// STDOUT: [{"status":"fulfilled","value":1},{"status":"rejected","reason":"no"}]
+// STDOUT: fast
+// STDOUT: 2
+// STDOUT: true 0 All promises were rejected
+// STDOUT: 9 4 11
+// STDOUT: finally passes 7
+// STDOUT: [object Promise]
 
 const err = new Error("x");
 try { await Promise.reject(5); } catch (e) { console.log(e === 5); }

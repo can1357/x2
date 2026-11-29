@@ -2,7 +2,7 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_shape_js_throw_stepped.js.out
+// STDOUT: 60000
 
 // The clause adds an object with `valueOf`: a step through the interpreter, which the window
 // of an elided throw cannot hold and only the recording finds. The clause is then recorded

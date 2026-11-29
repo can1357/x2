@@ -2,7 +2,7 @@
 # RUN: --jit=on --baseline=off %s
 # RUN: --jit=on --baseline=on %s
 # RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-# STDOUT: jit_shape_cache.py.out
+# STDOUT: 764 3079167 50 228 344
 
 class Node:
     def __init__(self, key, value):

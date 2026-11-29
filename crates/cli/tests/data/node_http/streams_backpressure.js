@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: streams_backpressure.out
+// STDOUT-FILE: streams_backpressure.out
 // ONLY: macos linux
 
 // node:stream: event order, backpressure, Transform, pipeline, finished, async iteration and

@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 --deopt-stress %s
-// STDOUT: callback_collection_cursor.js.out
 
 import { disable, enable } from "py:gc";
 import { start, stop, _get_traces } from "py:_tracemalloc";
@@ -194,4 +193,5 @@ const proxy = new Proxy(poison, { apply(target, self, args) {
 } });
 more.forEach(proxy, receiver);
 check(trapped === 64 && receiver.calls === 64, 'non-direct fallback');
+// STDOUT: collection cursor ok
 console.log('collection cursor ok');

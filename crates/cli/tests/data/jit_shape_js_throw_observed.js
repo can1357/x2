@@ -2,7 +2,11 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_shape_js_throw_observed.js.out
+// STDOUT: 20000/10000 20000/10000 70368744187664 30000/10000 30000
+// STDOUT: 30000:29999:true:RangeError: 29999
+// STDOUT: 30000:29999 15000/15000 10000/20000/30000
+// STDOUT: undefined,c0c1c2,r,0,2,outer,f,t,ab,a
+// STDOUT: 30000
 
 // Throws in hot loops whose error is observed after all, or stops being unobservable while
 // the loop runs: every line is node's under every tier (jit.md §11 "Elided exceptions").

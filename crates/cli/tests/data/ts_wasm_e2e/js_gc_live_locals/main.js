@@ -1,7 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=2 %s
-// STDOUT: main.out
 
 import {observe, caller, has_dead, fail, python_control} from "py:live_probe";
 function escaped() {
@@ -54,4 +53,5 @@ asyncScope();
 let sum = 0;
 for (let i = 0; i < 18; i++) sum += ordinary(i);
 const g = generatorScope();
+// STDOUT: 0 0 1 1 1 3 1 1 1
 console.log(sum, has_dead(escaped()), debugScope(), evalScope(), argumentsScope(3), g.next().value, g.next().value, asyncSeen, python_control());

@@ -1,6 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: %s
-// STDOUT: new_target.bun.out
+// STDOUT-FILE: new_target.bun.out
 function F(){ console.log(typeof new.target, new.target === F); }
 new F(); F();
 class A { constructor(){ console.log(new.target === B); } }

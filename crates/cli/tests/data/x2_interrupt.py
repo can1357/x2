@@ -1,5 +1,5 @@
 # RUN: --jit=on --jit-hotloop=4 %s
-# STDOUT: x2_interrupt.out
+# STDOUT: OK
 # ONLY: native-unix
 
 import _interpreters

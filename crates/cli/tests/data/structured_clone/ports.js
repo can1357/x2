@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../ok.out
 // ONLY: macos linux
 const { assert, throwsClone } = require("./helpers.js");
 
@@ -66,4 +65,5 @@ movedPorts.left.close();
 movedPorts.right.close();
 left.port2.close();
 right.port2.close();
+// STDOUT: ok
 console.log("ok");

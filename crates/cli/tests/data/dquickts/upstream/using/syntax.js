@@ -1,6 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
+// STDOUT: ok
 // Ported from dquickts tests/test_using.js (test_syntax, valid sources) at 6a051e88d97c; see ../LICENSE.
 // Adapted: upstream evaluates each source with std.evalScript (a sloppy script) and asserts
 // its completion value. This module runs each source inside a function and returns that

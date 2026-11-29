@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_closure.js (test_eval_closure, test_eval_const) at 6a051e88d97c; see ../LICENSE.
 // The test functions are unchanged.
 import { assert } from "../closure/assert.js";
@@ -46,4 +45,5 @@ function test_eval_const()
 
 test_eval_closure();
 test_eval_const();
+// STDOUT: ok
 console.log("ok");

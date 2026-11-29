@@ -1,5 +1,5 @@
 // RUN: %s
-// STDOUT: core.out
+// STDOUT: core ok
 
 function check(cond, label) {
     if (!cond) { throw new Error("check failed: " + label); }

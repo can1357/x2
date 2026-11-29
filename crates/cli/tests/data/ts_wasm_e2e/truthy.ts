@@ -1,6 +1,5 @@
 // RUN: --jit=off %s
 // RUN: --jit=on --jit-hotloop=2 %s
-// STDOUT: truthy.out
 
 const vals = [1.0, 0.0, -0.0, NaN, 2.5];
 let truthy = 0;
@@ -10,4 +9,5 @@ for (let i = 0; i < 1000; i++) {
     if (v) truthy++; else falsy++;
     while (v && false) {}
 }
+// STDOUT: 400 600
 console.log(truthy, falsy);

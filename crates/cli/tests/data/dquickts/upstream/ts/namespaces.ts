@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_typescript.ts (test_namespaces) at 6a051e88d97c; see ../LICENSE.
 // Adapted: the std.evalScript assertSyntaxError source is a compile-error case in dquickts_conformance.rs.
 import { assert } from "../assert.js";
@@ -70,4 +69,5 @@ function test_namespaces() {
 }
 
 test_namespaces();
+// STDOUT: ok
 console.log("ok");

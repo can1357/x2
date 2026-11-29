@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: utf16_index.bun.out
+// STDOUT-FILE: utf16_index.bun.out
 // UTF-16 indexing of strings holding astral code points: `length`, `charCodeAt`,
 // `codePointAt` and `s[i]` walked forwards and backwards on a 64Ki-unit string whose middle
 // surrogates join into one code point, and also out of order on a string concatenation grows

@@ -1,7 +1,7 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=3 %s
-// STDOUT: js_async_iteration.out
+// STDOUT-FILE: js_async_iteration.out
 
 const out = [];
 let tick = 0;

@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: bun_object.out
+// STDOUT-FILE: bun_object.out
 // ONLY: macos
 // CWD: %t
 

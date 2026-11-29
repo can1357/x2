@@ -4,7 +4,6 @@
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=always --jit-hotloop=3 %s
 // RUN: --jit=on --baseline=off --jit-hotloop=3 --deopt-stress %s
-// STDOUT: jit_checked_literals.js.out
 
 // Bun's output for frozen and described sources, symbol ordering, deletes, weak probes, -0 and closes.
 
@@ -30,6 +29,7 @@ for (let i = 0; i < 150; i++) {
     box.inc(Math.round(i / 2));
 }
 const {a, ...rest} = observable;
+// STDOUT: 850 5625 51 7 skip,b
 console.log(total, box.inc(0), reads, rest[sym], Object.keys(rest).join(','));
 const tag = Symbol('tag'), brand = Symbol('brand');
 const frozen = Object.freeze({ z: 1, y: 2, [tag]: 3, x: 4 });
@@ -51,4 +51,5 @@ for (let i = 0; i < 150; i++) {
             + '|' + Object.keys(scratch).join(',') + '|' + (others[tag] ?? '-') + ';';
     }
 }
+// STDOUT: q,r|first,q,r,last|a,c|-;z,x,Symbol(tag)|first,z,y,x,last,Symbol(tag)|a,c|3; 750 150 300
 console.log(summary, weak, rounded, closes);

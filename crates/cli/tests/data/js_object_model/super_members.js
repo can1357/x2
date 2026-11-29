@@ -1,7 +1,10 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: super_members.out
+// STDOUT: true,1,2 true,1,2 true,1,3 1,4 true,undefined,undefined,undefined,true true,true,true,undefined
+// STDOUT: once 1
+// STDOUT: true 50 true false
+// STDOUT: 3,undefined,1,1-2 ,undefined,0, 2 2 none
 const { EventEmitter } = require("events");
 class A { get g() { return this === b; } static s() { return this === B; } }
 A.prototype.f = function (x, y) { return [this === b, x, y].join(); };

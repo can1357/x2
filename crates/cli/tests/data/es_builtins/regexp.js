@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: regexp.bun.out
+// STDOUT-FILE: regexp.bun.out
 const t = (n, f) => { try { console.log(n, JSON.stringify(f())); } catch (e) { console.log(n, "THROW", e.name); } };
 const desc = (re) => Object.getOwnPropertyDescriptor(re, "lastIndex");
 t("lastIndex own", () => { const r = /a/g; return [desc(r), Reflect.ownKeys(r), Object.getOwnPropertyNames(r), Object.keys(r), r.hasOwnProperty("lastIndex"), "lastIndex" in r]; });

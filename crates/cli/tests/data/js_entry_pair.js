@@ -1,6 +1,6 @@
 // RUN: --jit=off --baseline=off --driver=match --step-reenter %s
 // RUN: --jit=off --baseline=off --no-quicken %s
-// STDOUT: js_entry_pair.out
+// STDOUT: entry pairs ok
 function check(ok, why) { if (!ok) throw new Error(why); }
 function collect(rows, after) {
     let result = '';

@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: ipc.out
+// STDOUT-FILE: ipc.out
 // ONLY: macos
 // CWD: %t
 

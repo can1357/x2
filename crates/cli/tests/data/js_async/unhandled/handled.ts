@@ -1,5 +1,6 @@
 // RUN: %s
-// STDOUT: handled.out
+// STDOUT: handled in the same turn
+// STDOUT: handled by a later job
 // STDERR: ../../empty.out
 
 const p = Promise.reject(new Error("late"));

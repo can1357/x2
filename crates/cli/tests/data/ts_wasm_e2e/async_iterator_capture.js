@@ -1,6 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=3 %s
-// STDOUT: async_iterator_capture.out
+// STDOUT: capture ok
 
 (async () => {
     const map = new Map([[1, 11], [2, 22]]);

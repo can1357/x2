@@ -1,7 +1,7 @@
 // RUN: --jit=off --baseline=off --gc-verify %s gc-workload
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=3 %s
-// STDOUT: control_flow.out
+// STDOUT: control ok
 
 import { set_threshold as $__x2_gc } from "py:gc";
 if (process.argv[2] === "gc-workload") $__x2_gc(1);

@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: harness_imports.out
+// STDOUT-FILE: harness_imports.out
 // ONLY: macos
 // CWD: %t
 

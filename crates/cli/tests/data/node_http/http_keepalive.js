@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: http_keepalive.out
+// STDOUT-FILE: http_keepalive.out
 // ONLY: macos linux
 
 // Keep-alive: an Agent reuses one connection for sequential requests, queues requests past

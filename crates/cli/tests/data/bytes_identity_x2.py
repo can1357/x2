@@ -2,7 +2,7 @@
 # RUN: --jit=on --baseline=off %s
 # RUN: --jit=on --baseline=on %s
 # RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-# STDOUT: bytes_identity_x2.out
+# STDOUT-FILE: bytes_identity_x2.out
 
 """x2's identity facts for no-op bytes operations: `op(x) is x` for an exact `bytes`
 receiver, a `bytearray` and a `bytes`-subclass instance holding the same data, on every one

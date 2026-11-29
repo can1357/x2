@@ -1,7 +1,8 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
-// STDOUT: main.js.out
+// STDOUT: 249500 true true true true
+// STDOUT: tick,1,2,3,bad
 
 function* values() {
     for (let i = 0; i < 500; i++) {

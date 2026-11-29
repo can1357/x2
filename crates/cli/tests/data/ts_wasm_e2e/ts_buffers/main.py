@@ -1,5 +1,4 @@
 # RUN: %s
-# STDOUT: ../42.out
 
 from ts_bytes import bytes, words, unwrap, readLast, readWord, setFirst
 
@@ -23,4 +22,5 @@ borrowed[0] = ord("x")
 assert owner == b"xbc"
 owner[1] = ord("z")
 assert borrowed[1] == ord("z")
+# STDOUT: 42
 print(readLast() + view[0])

@@ -1,8 +1,0 @@
-file://{root}/sub/meta.mjs {root}/sub/meta.mjs {root}/sub {root}/sub {root}/sub/meta.mjs meta.mjs false
-[] true true false
-file://{root}/sub/x.js file://{root}/sub/meta.mjs node:fs node:path bun
-{root}/sub/meta.mjs node:fs
-true function false string {root}/sub object object
-["custom","url"] 1 changed
-ResolveMessage ERR_MODULE_NOT_FOUND Cannot find module './missing.js' imported from {root}/sub/meta.mjs true import-statement ./missing.js
-ResolveMessage ERR_MODULE_NOT_FOUND Cannot find package 'no-such-pkg' imported from {root}/sub/meta.mjs

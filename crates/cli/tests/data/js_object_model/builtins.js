@@ -1,7 +1,7 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: builtins.out
+// STDOUT-FILE: builtins.out
 // Members x2 does not implement yet (other workstreams add them), and x2's own extensions
 // that Bun lacks: left out of the listings on both sides, so this test fixes the order and
 // attributes of everything else.

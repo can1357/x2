@@ -1,5 +1,4 @@
 // RUN: %s
-// STDOUT: regexp_stream.out
 
 function check(ok: boolean, label: string) { if (!ok) throw new Error(label); }
 check(typeof RegExp.prototype.stream === "function", "prototype");
@@ -42,4 +41,5 @@ check(reentrant.matched, "reentrant ToString");
 for (const rx of [/(a)\1/, /(?=a)a/, /(?<=a+)b/]) check(rx.stream() === undefined, rx.source);
 check(/(?<=(a+))b/.exec("aab")[1] === "aa", "capturing lookbehind fallback");
 check(/(ä)\1/iu.test("äÄ"), "folded backreference fallback");
+// STDOUT: stream ok
 console.log("stream ok");

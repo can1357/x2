@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: string_noop.bun.out
+// STDOUT-FILE: string_noop.bun.out
 // String methods whose result can equal the receiver (case mapping, trim, string-pattern
 // replace, full-range slicing) and the URI encoders whose result can equal the argument, on
 // both sides of each boundary: unchanged and changed text, ASCII / Latin-1 / BMP / astral

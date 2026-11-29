@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: weak.bun.out
+// STDOUT-FILE: weak.bun.out
 const gc = globalThis.Bun ? () => Bun.gc(true) : (await import("py:gc")).collect;
 let w = new WeakRef({ a: 1 }); gc(); console.log("sync", w.deref());
 const kept = { k: 1 }; const w2 = new WeakRef(kept); gc(); console.log("kept", w2.deref() === kept);

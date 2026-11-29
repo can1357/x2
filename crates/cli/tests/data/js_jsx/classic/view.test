@@ -1,4 +1,5 @@
 # RUN: %S/sub/view.jsx
-# STDOUT: view.out
+# STDOUT: {"type":"a","props":{"href":"/"},"children":["x",1]}
+# STDOUT: {"type":"Frag","props":null,"children":[2]}
 # ENV: X2_CODE_CACHE=0
 # UNSET: NODE_ENV

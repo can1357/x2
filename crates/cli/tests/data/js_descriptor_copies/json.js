@@ -1,7 +1,7 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: json.out
+// STDOUT-FILE: json.out
 const out = [];
 const p = (label, v, ...rest) => out.push(label + " " + JSON.stringify(v, ...rest));
 const sym = Symbol("s");

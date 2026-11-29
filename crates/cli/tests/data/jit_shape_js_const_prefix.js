@@ -2,7 +2,10 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_shape_js_const_prefix.js.out
+// STDOUT: 10,-2.5,s,true,,,5000,4,5 1 2 inner numberstringundefinedobject 11 10
+// STDOUT: 10,11 10 10 6 10,-2.5,s,true,,,5000,4,6
+// STDOUT: 25010 25010 4990 4990
+// STDOUT: 10
 
 'use strict';
 // Primitive `const`s of the module's inert prefix, read from hoisted functions: the reads

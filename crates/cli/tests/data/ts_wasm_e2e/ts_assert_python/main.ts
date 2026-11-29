@@ -1,5 +1,6 @@
 // RUN: %s
-// STDOUT: main.out
+// STDOUT: true false false
+// STDOUT: ValueError: ambiguous
 
 import assert from "node:assert";
 import { isDeepStrictEqual } from "node:util";

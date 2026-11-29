@@ -1,5 +1,7 @@
 // RUN: %s
-// STDOUT: main.ts.out
+// STDOUT: dep start,dep end,mid 1,main 2
+// STDOUT: rejected dep failed
+// STDOUT: sync importer saw true true
 // STDERR: ../../empty.out
 
 import { next } from "./mid.ts";

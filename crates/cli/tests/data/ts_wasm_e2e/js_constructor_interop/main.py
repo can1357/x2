@@ -1,6 +1,5 @@
 # RUN: --jit=off --baseline=off %s
 # RUN: --jit=on --jit-hotloop=4 --gc-verify %s
-# STDOUT: main.out
 
 from ctors import Alternate, Packet, make, total
 
@@ -33,4 +32,5 @@ class Custom(Packet, metaclass=Meta):
     pass
 
 assert make(Custom, 1) == {'x': 71}
+# STDOUT: constructor interop ok
 print("constructor interop ok")

@@ -1,5 +1,13 @@
 // RUN: %s
-// STDOUT: main.out
+// STDOUT: number false true
+// STDOUT: tick 5
+// STDOUT: uncaught mt err
+// STDOUT: promise job
+// STDOUT: handler 3
+// STDOUT: uncaught timer err
+// STDOUT: later
+// STDOUT: interval done
+// STDOUT: idle
 // EXIT: 3
 
 import * as loop from "internal:loop";

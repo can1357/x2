@@ -1,5 +1,4 @@
 // RUN: --gc-verify %s
-// STDOUT: typed_arrays.out
 
 import { set_threshold as $__x2_gc } from "py:gc";
 $__x2_gc(1);
@@ -52,4 +51,5 @@ check(needsNew, "calling without new throws TypeError");
 const big = 18446744073709551617n;
 try { a[100] = big; } catch (e) { rejectsBigInt = e instanceof TypeError; }
 check(rejectsBigInt, "out-of-bounds Number TypedArray store rejects BigInt");
+// STDOUT: typed arrays ok
 console.log("typed arrays ok");

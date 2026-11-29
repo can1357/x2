@@ -1,9 +1,0 @@
-P:undefined true undefined 0
-P:2 true true undefined
-P:0 true
-b true false true
-buf2 true true 2
-[] false TypeError TypeError TypeError: boom
-[]
-["extra"] Error MyErr Error: x true
-function close bound close

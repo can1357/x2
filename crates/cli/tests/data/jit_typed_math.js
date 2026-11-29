@@ -4,7 +4,7 @@
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=always --jit-hotloop=3 %s
 // RUN: --jit=on --baseline=off --jit-hotloop=3 --deopt-stress %s
-// STDOUT: jit_typed_math.out
+// STDOUT-FILE: jit_typed_math.out
 
 // Natives with typed entries (ADR 0184) called from hot loops on boundary values: the
 // `Math` functions on doubles and `Atomics.load`. Plain JS, so Bun runs it too.

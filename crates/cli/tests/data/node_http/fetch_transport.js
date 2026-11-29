@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: fetch_transport.out
+// STDOUT-FILE: fetch_transport.out
 // ONLY: macos linux
 
 const assert = require('node:assert/strict');

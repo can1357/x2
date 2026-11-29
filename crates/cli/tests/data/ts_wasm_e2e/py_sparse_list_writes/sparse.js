@@ -1,7 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=off --baseline=always %s
 // RUN: --jit=on --jit-hotloop=3 %s
-// STDOUT: ../../ok.out
 
 import * as writers from "./writers";
 const rows = [];
@@ -14,4 +13,5 @@ for (const i of [0, 1, 4, 6]) {
     if (!(i in row) || row[i] !== undefined) throw new Error("missing own item " + i);
 }
 if (row[2] !== 4 || row[3] !== 3 || 5 in row) throw new Error("wrong range");
+// STDOUT: ok
 console.log("ok");

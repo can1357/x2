@@ -1,7 +1,6 @@
 # RUN: --jit=off --baseline=off %s
 # RUN: --jit=on --jit-hotloop=3 %s
 # RUN: --baseline=always %s
-# STDOUT: main.out
 
 import binding_user as user
 import binding_source as source
@@ -42,4 +41,5 @@ assert f(5) == 70
 f.__closure__[0].cell_contents = f
 f.__code__ = user.alternate.__code__
 assert f(2) == 25
+# STDOUT: bindings ok
 print("bindings ok")

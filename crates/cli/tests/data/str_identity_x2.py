@@ -1,5 +1,5 @@
 # RUN: --jit=off --baseline=off %s
-# STDOUT: str_identity_x2.out
+# STDOUT-FILE: str_identity_x2.out
 
 # x2's identity contract for str results (implementation-defined in Python, so not
 # compared with CPython): a no-op result of an exact str is the receiver itself, a subclass

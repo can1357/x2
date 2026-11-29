@@ -3,7 +3,6 @@
 # RUN: --jit=on --baseline=on %s
 # ENV: X2_JIT_IR_PICOS=1000000
 # STDERR: empty.out
-# STDOUT: sunk_awaitable.py.out
 
 # Trace exits materialize the sunk async_generator_asend once, without warning about an unawaited coroutine.
 
@@ -36,4 +35,5 @@ def run(n):
         return stop.value
 
 sys.setrecursionlimit(5000)
+# STDOUT: 271061 824693
 print(run(300), run(500))

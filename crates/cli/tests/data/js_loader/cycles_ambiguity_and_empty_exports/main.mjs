@@ -1,5 +1,12 @@
 // RUN: %s
-// STDOUT: main.out
+// STDOUT: n2 body ReferenceError Cannot access 'late' before initialization.
+// STDOUT: n1 body late
+// STDOUT: ./amb-import.mjs SyntaxError Export named 'x' cannot be resolved due to ambiguous multiple bindings in module './c.mjs'.
+// STDOUT: ./amb-reexport.mjs SyntaxError Cannot export 'x' multiple times in './c.mjs'
+// STDOUT: ["y"] undefined
+// STDOUT: undefined undefined
+// STDOUT: side ran
+// STDOUT: function
 // UNSET: NODE_ENV
 const rel = (v) => String(v).replaceAll(import.meta.dir, ".");
 import "./n1.mjs";

@@ -2,7 +2,14 @@
 # RUN: --jit=on --baseline=off %s
 # RUN: --jit=on --baseline=on %s
 # RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-# STDOUT: jit_shape_divisors.py.out
+# STDOUT: 12037000
+# STDOUT: 943381120589522
+# STDOUT: 4066830912183763560
+# STDOUT: 5350541242 5225264903
+# STDOUT: 2050890
+# STDOUT: -788129934789892731
+# STDOUT: -4000 -4000
+# STDOUT: 5999000 11993000
 
 def masks(n, m, q):
     # `m` and `q` are locals holding powers of two: speculated, masked and shifted.

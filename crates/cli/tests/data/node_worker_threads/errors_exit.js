@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: errors_exit.out
+// STDOUT-FILE: errors_exit.out
 // ONLY: macos linux
 
 // Errors and exits inside workers: an uncaught error becomes the parent's `error` event and

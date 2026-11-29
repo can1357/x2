@@ -1,7 +1,15 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: detached_accessors.out
+// STDOUT: 46350 299 sub:1 object299
+// STDOUT: get:u 299 get:u 299
+// STDOUT: set:u 5
+// STDOUT: 7
+// STDOUT: get:u u function function
+// STDOUT: set:u 9
+// STDOUT: static set u 1
+// STDOUT: static set function 2
+// STDOUT: function 0 1 get value set value
 "use strict";
 const tag = (t) => t === undefined ? "u" : typeof t;
 class Box {

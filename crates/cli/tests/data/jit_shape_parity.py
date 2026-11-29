@@ -2,7 +2,7 @@
 # RUN: --jit=on --baseline=off %s
 # RUN: --jit=on --baseline=on %s
 # RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-# STDOUT: jit_shape_parity.py.out
+# STDOUT: 20000 280000
 
 # A counted loop whose body branches on the counter's parity, about fifteen instructions an
 # iteration: the strip unroll records a group of two (or four) iterations, never three, so the

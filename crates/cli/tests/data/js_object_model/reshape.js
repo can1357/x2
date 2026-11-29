@@ -1,7 +1,15 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: reshape.out
+// STDOUT: P:undefined true undefined 0
+// STDOUT: P:2 true true undefined
+// STDOUT: P:0 true
+// STDOUT: b true false true
+// STDOUT: buf2 true true 2
+// STDOUT: [] false TypeError TypeError TypeError: boom
+// STDOUT: []
+// STDOUT: ["extra"] Error MyErr Error: x true
+// STDOUT: function close bound close
 // [[SetPrototypeOf]] on non-dict objects
 class Base { hello() { return "hello " + this.length; } }
 const u8 = new Uint8Array(3);

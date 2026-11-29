@@ -3,7 +3,7 @@
 // RUN: --jit=on --baseline=off --jit-hotloop=4 --deopt-stress --gc-verify %s
 // RUN: --jit=off --baseline=always %s
 // RUN: --jit=off --baseline=off --gc-verify %s
-// STDOUT: ../ok.out
+// STDOUT: ok
 import { collect } from "py:gc";
 
 function check(actual, expected, label) {

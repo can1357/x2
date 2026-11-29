@@ -2,7 +2,9 @@
 // RUN: --jit=off --baseline=always %s
 // RUN: --jit=on --baseline=off %s
 // RUN: %s
-// STDOUT: stack_overflow_mixed.out
+// STDOUT: true RangeError Maximum call stack size exceeded.
+// STDOUT: false RecursionError maximum recursion depth exceeded
+// STDOUT: 42
 // STDERR: empty.out
 import { at_limit, leaf } from "./stack_overflow_bridge.py";
 

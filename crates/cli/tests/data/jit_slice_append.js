@@ -2,7 +2,6 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_slice_append.js.out
 
 function check(ok, message) { if (!ok) throw new Error(message); }
 
@@ -57,4 +56,5 @@ let caught = false;
 try { append(prefix, "abc", { valueOf() { log += "e"; throw 23; } }, 2, 1); }
 catch (error) { caught = error === 23; }
 check(caught && log === "ipgtmpe", "throw before prefix coercion");
+// STDOUT: slice append ok
 console.log("slice append ok");

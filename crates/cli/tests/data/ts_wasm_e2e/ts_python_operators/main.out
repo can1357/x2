@@ -1,5 +1,0 @@
-Vec(2, 3) Vec(2, 3) Vec(0.5, 1.0) Vec(-1, -2)
-60 days, 0:00:00
-v=Vec(1, 2) Vec(1, 2)! false 0
-Vec(2000,)
-TypeError: can only concatenate tuple (not "int") to tuple

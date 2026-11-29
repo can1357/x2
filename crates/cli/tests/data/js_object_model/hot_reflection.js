@@ -1,7 +1,14 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: hot_reflection.out
+// STDOUT: true/true/3/x/1/0
+// STDOUT: true/true/8//2/1
+// STDOUT: false/false///1/0
+// STDOUT: true/true/9//0/0
+// STDOUT: false/true/8//2/1
+// STDOUT: true
+// STDOUT: false
+// STDOUT: 17
 const p = {x: 3}, a = [4], hop = Object.prototype.hasOwnProperty;
 function read(o, k) {
     const d = Object.getOwnPropertyDescriptor(o,k);

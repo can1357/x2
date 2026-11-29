@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: upgrade_head.out
+// STDOUT-FILE: upgrade_head.out
 // ONLY: macos linux
 
 // Upgrade and CONNECT heads: bytes after a 101 response (or a CONNECT tunnel's 200) that

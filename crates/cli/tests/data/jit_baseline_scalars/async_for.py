@@ -1,5 +1,4 @@
 # RUN: --jit=off --baseline=always --jit-dump=trace -S %s
-# STDOUT: async_for.py.out
 
 import sys
 started = []
@@ -34,4 +33,5 @@ for _ in range(32):
     else:
         raise AssertionError('generator did not exhaust')
     assert not g.ag_running
+# STDOUT: 32
 print(len(started))

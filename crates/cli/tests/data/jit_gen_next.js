@@ -2,7 +2,10 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_gen_next.js.out
+// STDOUT: 63080
+// STDOUT: 44850 135000 1200 end true 
+// STDOUT: 12005 value,done undefined:true undefined:true undefined:true 3:false undefined:true undefined:true
+// STDOUT: 737812 2000
 
 // `gen.next()` stepped from hot loops: the generator bodies are inlined into the loop's trace,
 // with `{ value, done }` results that the trace builds virtually and the exits rebuild.

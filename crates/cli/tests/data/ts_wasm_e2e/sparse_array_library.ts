@@ -1,7 +1,6 @@
 // RUN: --jit=off --baseline=off --gc-verify %s gc-workload
 // RUN: --jit=off --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: sparse_array_library.out
 
 import { set_threshold as $__x2_gc } from "py:gc";
 if (process.argv[2] === "gc-workload") $__x2_gc(1);
@@ -71,4 +70,5 @@ check(JSON.stringify(live, (key, v) => {
 }) === "[1,null,8]", "JSON captures length, not values");
 const revived = JSON.parse("[1,2,3]", (k, v) => k === "1" ? undefined : v);
 check(revived.length === 3 && !(1 in revived), "reviver deletes index");
+// STDOUT: sparse array library ok
 console.log("sparse array library ok");

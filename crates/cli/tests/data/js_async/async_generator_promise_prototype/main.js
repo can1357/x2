@@ -1,6 +1,20 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --baseline=on %s
-// STDOUT: main.out
+// STDOUT: same shape 1
+// STDOUT: same shape 2
+// STDOUT: same shape then
+// STDOUT: new shape 1
+// STDOUT: new shape 2
+// STDOUT: new shape then
+// STDOUT: accessor 1
+// STDOUT: accessor 2
+// STDOUT: then getter
+// STDOUT: accessor then
+// STDOUT: subclass 1
+// STDOUT: subclass 2
+// STDOUT: between iterations 1
+// STDOUT: between iterations 2
+// STDOUT: between then
 
 const proto = Promise.prototype;
 const builtin = Object.getOwnPropertyDescriptor(proto, "then");

@@ -1,6 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
-// STDOUT: main.out
+// STDOUT: 5450 queued,delivered
 
 const order = [];
 async function* source() {

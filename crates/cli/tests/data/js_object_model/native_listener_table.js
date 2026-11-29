@@ -1,7 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: native_listener_table.out
 const emit = require("events").EventEmitter.prototype.emit;
 let seen = "", reads = 0;
 const table = id => ({ ping() { seen += id; } });
@@ -19,4 +18,5 @@ fire(sibling);
 delete a._events;
 A.prototype._events = table("p");
 fire(a);
+// STDOUT: abcbgp 1
 console.log(seen, reads);

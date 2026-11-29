@@ -1,7 +1,20 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: computed_keys_and_in.out
+// STDOUT: 45188 297 298 299
+// STDOUT: 297 true true true
+// STDOUT: inherited true false
+// STDOUT: undefined false
+// STDOUT: true false undefined 5
+// STDOUT: 1 true
+// STDOUT: TypeError
+// STDOUT: 1
+// STDOUT: false true false false
+// STDOUT: TypeError
+// STDOUT: TypeError
+// STDOUT: TypeError
+// STDOUT: true false true true
+// STDOUT: undefined undefined a b € é
 const ks = ["alpha", "beta", "gamma"], gone = ["delta", "eps", "zeta"];
 function get(o, k) { return o[k]; }
 function set(o, k, v) { o[k] = v; }

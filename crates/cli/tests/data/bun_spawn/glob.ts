@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: glob.out
+// STDOUT-FILE: glob.out
 // ONLY: macos
 // CWD: %t
 

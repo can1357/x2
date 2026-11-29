@@ -2,7 +2,10 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_shape_js_error_fields.js.out
+// STDOUT: 35 224291674
+// STDOUT: Error|"7"|Error: 7|true|true|Error: 7
+// STDOUT: Error|"outer"|Error: outer|true|true|Error: outer 5
+// STDOUT: message 0 3999 2 3
 
 // Every built-in Error class constructed in a hot loop has the same fields under every tier:
 // the count of distinct descriptions, a hash of them all, and two of them.

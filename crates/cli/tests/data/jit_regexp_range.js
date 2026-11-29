@@ -2,7 +2,6 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_regexp_range.js.out
 
 function check(ok, msg) { if (!ok) throw new Error(msg); }
 function count(re, text, n) {
@@ -62,4 +61,5 @@ const subject = { toString() { ++strings; clean.exec = () => null; return run; }
 check(count(clean, subject, 1) === 0 && strings === 1, "subject coercion before exec lookup");
 const global = /[b-f]/g;
 check(count(global, "b", 4) === 2 && global.lastIndex === 0, "global program remains stateful");
+// STDOUT: regexp range ok
 console.log("regexp range ok");

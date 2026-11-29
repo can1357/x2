@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_builtin.js (test_string) at 6a051e88d97c; see ../LICENSE.
 // Adapted: the eval('"\0"') case moved to ../eval/builtin-string-nul.js.
 import { assert, assert_throws, throw_error } from "./assert.js";
@@ -124,4 +123,5 @@ function test_string()
 }
 
 test_string();
+// STDOUT: ok
 console.log("ok");

@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: streams_basic.out
+// STDOUT-FILE: streams_basic.out
 
 const show = (v) => typeof v === "string" ? JSON.stringify(v) : v instanceof Uint8Array ? `u8[${[...v]}]` : ArrayBuffer.isView(v) ? `${[[Uint16Array,"Uint16Array"],[DataView,"DataView"],[Int8Array,"Int8Array"],[Uint32Array,"Uint32Array"],[Float64Array,"Float64Array"]].find(([C]) => v instanceof C)?.[1]}[${[...new Uint8Array(v.buffer, v.byteOffset, v.byteLength)]}]` : String(v);
 const res = (r) => `{done:${r.done}, value:${show(r.value)}}`;

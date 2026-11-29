@@ -2,7 +2,6 @@
 # RUN: --jit=on --baseline=off %s
 # RUN: --jit=on --baseline=on %s
 # RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-# STDOUT: jit_shape_wide_arith.py.out
 
 def compute(n):
     total = 0.0
@@ -13,4 +12,5 @@ def compute(n):
         total += 2 ** (-1 - (i & 1))
     return total, x - (1 << 140)
 
+# STDOUT: (893.75, 1950)
 print(compute(650))

@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_using.js (test_disposable_stack) at 6a051e88d97c; see ../LICENSE.
 // Adapted: std.gc() is py:gc collect().
 import { assert, assertThrows, assertArrayEquals } from "../assert.js";
@@ -138,4 +137,5 @@ function test_disposable_stack() {
 }
 
 test_disposable_stack();
+// STDOUT: ok
 console.log("ok");

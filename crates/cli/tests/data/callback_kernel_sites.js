@@ -1,5 +1,4 @@
 // RUN: --jit=off --baseline=off %s
-// STDOUT: callback_kernel_sites.out
 // Both map PCs belong to the same caller. The first also sees two callback codes.
 function project(source, callback, last) {
     if (!last) return source.map(callback)[0];
@@ -62,4 +61,5 @@ visited = 0;
 const sparse = projectSparse(dense);
 if (visited !== 255 || sparse.length !== 256 || 6 in sparse || sparse[7] !== 8)
     throw Error('gap replayed callback or wrote a skipped index');
+// STDOUT: callback sites ok
 console.log('callback sites ok');

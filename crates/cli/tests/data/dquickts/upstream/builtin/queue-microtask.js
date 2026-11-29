@@ -1,6 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
+// STDOUT: ok
 // Ported from dquickts tests/test_builtin.js (test_queue_microtask) at 6a051e88d97c; see ../LICENSE.
 // Adapted: qjs os.setTimeout is the global setTimeout; "ok" is printed by the timer callback after its assertion.
 import { assert, assert_throws, throw_error } from "./assert.js";

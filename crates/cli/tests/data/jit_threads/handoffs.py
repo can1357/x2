@@ -1,5 +1,8 @@
 # RUN: --jit=on --baseline=off --jit-stress --thread-stress --jit-maxmcode=1 %s
-# STDOUT: handoffs.py.out
+# STDOUT: 0 2388060000
+# STDOUT: 1 14388060000
+# STDOUT: 2 26388060000
+# STDOUT: 3 38388060000
 
 # A machine-code cap forces flushes while four threads compile and run hot loops.
 # Each workN returns N * sum(nonmultiples of 3) - sum(multiples of 3), over range(300).

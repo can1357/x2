@@ -4,7 +4,6 @@
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=always --jit-hotloop=3 %s
 // RUN: --jit=on --baseline=off --jit-hotloop=3 --deopt-stress %s
-// STDOUT: jit_destructure_literal.js.out
 
 // A destructured array literal and a destructured fresh array: no interpreter step, and the
 // literal is never made.
@@ -27,5 +26,7 @@ function fresh() {
     return s;
 }
 
+// STDOUT: 986196
 console.log(literal());
+// STDOUT: 658002
 console.log(fresh());

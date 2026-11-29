@@ -1,7 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=3 %s
-// STDOUT: array_elisions.out
 
 function check(ok, label) { if (!ok) throw new Error(label); }
 const a = [,undefined,,];
@@ -43,4 +42,5 @@ function snapshot() {
     return x.length === 3 && x[1] === 7 && !(2 in x);
 }
 check(snapshot(), "spread reads old target");
+// STDOUT: sparse indices ok
 console.log("sparse indices ok");

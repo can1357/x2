@@ -1,5 +1,4 @@
 // RUN: --jit=on --jit-hotloop=4 --gc-verify %s
-// STDOUT: ../ok.out
 
 const make = n => function (x, y) { return this.k + n + x + (y === undefined ? 0 : y); };
 function loop(f) {
@@ -11,4 +10,5 @@ const a = make(2), b = make(4);
 if (loop(a) !== 20500 || loop(b) !== 20900) throw Error("target or this");
 a.call = () => 7;
 if (loop(a) !== 1400) throw Error("shadowed call");
+// STDOUT: ok
 console.log("ok");

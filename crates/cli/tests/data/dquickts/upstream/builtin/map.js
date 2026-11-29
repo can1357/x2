@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_builtin.js (test_map1, test_map) at 6a051e88d97c; see ../LICENSE.
 // The test functions are unchanged.
 import { assert, assert_throws, throw_error } from "./assert.js";
@@ -69,4 +68,5 @@ function test_map()
 }
 
 test_map();
+// STDOUT: ok
 console.log("ok");

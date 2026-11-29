@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: shell.out
+// STDOUT-FILE: shell.out
 // ONLY: macos
 // CWD: %t
 

@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: strings.bun.out
+// STDOUT-FILE: strings.bun.out
 const t = (n, f) => { try { console.log(n, JSON.stringify(f())); } catch (e) { console.log(n, "THROW", e.name, e.message); } };
 t("anchor", () => "a".anchor('"x"') + "b".big() + "c".blink() + "d".bold() + "e".fixed() + "f".fontcolor("red") + "g".fontsize(7) + "h".italics() + "i".link("u") + "j".small() + "k".strike() + "l".sub() + "m".sup());
 t("anchor null", () => String.prototype.anchor.call(null));

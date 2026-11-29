@@ -1,6 +1,8 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: main.out
+// STDOUT: true
+// STDOUT: 1 2 3 a m b t
+// STDOUT: c1 resolveP c2 newP c3 asyncRet c4
 
 const out: string[] = [];
 async function f() { out.push("1"); await null; out.push("3"); }

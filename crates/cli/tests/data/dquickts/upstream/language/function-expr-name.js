@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_language.js (test_function_expr_name, strict cases) at 6a051e88d97c; see ../LICENSE.
 // Adapted: only the strict mode cases run: the non-strict ones need a sloppy script goal (not ported),
 // Adapted: the strict eval case is ../eval/language-function-expr-name.js.
@@ -31,4 +30,5 @@ function test_function_expr_name()
 }
 
 test_function_expr_name();
+// STDOUT: ok
 console.log("ok");

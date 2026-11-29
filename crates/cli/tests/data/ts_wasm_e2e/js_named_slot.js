@@ -1,6 +1,6 @@
 // RUN: --baseline=off --jit-hotloop=4 --gc-verify %s
 // RUN: --baseline=off --jit-hotloop=4 --gc-verify --deopt-stress %s
-// STDOUT: js_named_slot.out
+// STDOUT: named slots ok
 
 const tag = Symbol("tag");
 const rows = [];

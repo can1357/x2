@@ -2,7 +2,6 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_shape_retyped_again.js.out
 
 // A loop whose accumulator changes type again and again is retrained once; later changes
 // get side traces. A loop whose item differs in type from pass to pass is never retrained.
@@ -40,4 +39,5 @@ function text(n) {
     return [lengths, s];
 }
 
+// STDOUT: 1400006 350000.25 [9006.5,3007]
 console.log(phases(400000), mixed([1, 2.5, 3, 0.5], 200000), JSON.stringify(text(24000)));

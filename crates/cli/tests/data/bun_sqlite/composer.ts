@@ -1,5 +1,5 @@
 // RUN: %s
-// STDOUT: ../ok.out
+// STDOUT: ok
 
 import Database, { SQLiteError } from "bun:sqlite";
 import { mkdirSync, rmSync } from "node:fs";

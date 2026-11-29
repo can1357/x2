@@ -1,5 +1,4 @@
 // RUN: --jit=off --baseline=off --gc-verify %s
-// STDOUT: ../ok.out
 
 import { set_threshold as $__x2_gc } from "py:gc";
 $__x2_gc(1);
@@ -19,4 +18,5 @@ check(JSON.stringify([1], null, 2) === '[\n  1\n]', "numeric space");
 check(JSON.stringify([1], null, '123456789😀') === '[\n123456789\ud83d1\n]', "space is ten UTF-16 units");
 // Known Node v26.2.0 differential: V8 truncates gap at NUL, whereas ECMA-262 keeps it.
 check(JSON.stringify([1], null, 'x\x00y') === '[\nx\x00y1\n]', "NUL in gap");
+// STDOUT: ok
 console.log("ok");

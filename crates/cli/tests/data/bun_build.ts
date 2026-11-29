@@ -1,5 +1,5 @@
 // RUN: %s
-// STDOUT: ok.out
+// STDOUT: ok
 
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";

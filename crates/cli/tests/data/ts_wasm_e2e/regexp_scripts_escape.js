@@ -1,5 +1,5 @@
 // RUN: %s
-// STDOUT: regexp_scripts_escape.out
+// STDOUT: regexp ok
 
 function check(cond, label) {
     if (!cond) { throw new Error("check failed: " + label); }

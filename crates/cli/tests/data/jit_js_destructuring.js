@@ -2,7 +2,18 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_js_destructuring.js.out
+// STDOUT: 144764
+// STDOUT: 18606
+// STDOUT: 49,48,47,46,45,44,43,42,41,40,39,38,37,36,35,34,33,32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0
+// STDOUT: 10500
+// STDOUT: 6600
+// STDOUT: 21000
+// STDOUT: 132249true
+// STDOUT: 549313
+// STDOUT: 3060
+// STDOUT: 1000:499
+// STDOUT: 1003000
+// STDOUT: xy12
 
 // Array destructuring, spread, `for … of` and `for … in` under changes the traces must
 // notice: arrays changing length or growing holes, own and replaced `@@iterator`s, a

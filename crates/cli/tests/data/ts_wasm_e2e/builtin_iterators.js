@@ -1,7 +1,7 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=3 %s
-// STDOUT: builtin_iterators.out
+// STDOUT-FILE: builtin_iterators.out
 
 const out = [];
 const tag = (v) => Object.prototype.toString.call(v);

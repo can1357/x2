@@ -1,5 +1,10 @@
 // RUN: %s
-// STDOUT: node_async_hooks.out
+// STDOUT: throw inner outer kept
+// STDOUT: resource outer,scope,true fn:arg:outer 0 17 root request
+// STDOUT: tasks A/A/A/A/A/A/A/A/A B/B/B/B/B/B/B/B/B root C root
+// STDOUT: disable old true
+// STDOUT: same new
+// STDOUT: hooks 2:TickObject:0:41:tick 42:tick 0 0 26
 // STDERR: empty.out
 import hooks, { AsyncLocalStorage, AsyncResource, createHook } from "node:async_hooks";
 

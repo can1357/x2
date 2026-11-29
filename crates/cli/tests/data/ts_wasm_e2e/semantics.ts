@@ -1,5 +1,5 @@
 // RUN: %s
-// STDOUT: semantics.out
+// STDOUT: semantics ok
 
 function check(cond, label) {
     if (!cond) { throw new Error("check failed: " + label); }

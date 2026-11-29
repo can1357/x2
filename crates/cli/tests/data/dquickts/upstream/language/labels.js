@@ -1,6 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
+// STDOUT: ok
 // Ported from dquickts tests/test_language.js (test_labels, test_labels2) at 6a051e88d97c; see ../LICENSE.
 // Adapted: the `with ({}) x: { break x; };` statement needs a sloppy script goal and is not ported.
 import { assert, assert_throws } from "./assert.js";

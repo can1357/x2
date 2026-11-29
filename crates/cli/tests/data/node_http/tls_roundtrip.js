@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: tls_roundtrip.out
+// STDOUT-FILE: tls_roundtrip.out
 // ONLY: macos linux
 
 const tls = require('node:tls');

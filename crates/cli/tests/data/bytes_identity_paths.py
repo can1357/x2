@@ -2,7 +2,7 @@
 # RUN: --jit=on --baseline=off %s
 # RUN: --jit=on --baseline=on %s
 # RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-# STDOUT: bytes_identity_paths.out
+# STDOUT-FILE: bytes_identity_paths.out
 
 """Bytes operations on both sides of their no-op boundaries: the value and the result type of
 each, for exact `bytes`, `bytearray` and `bytes`-subclass receivers, with `bytes`, `bytearray`,

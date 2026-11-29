@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_builtin.js (test_enum) at 6a051e88d97c; see ../LICENSE.
 // The test functions are unchanged.
 import { assert, assert_throws, throw_error } from "./assert.js";
@@ -23,4 +22,5 @@ function test_enum()
 }
 
 test_enum();
+// STDOUT: ok
 console.log("ok");

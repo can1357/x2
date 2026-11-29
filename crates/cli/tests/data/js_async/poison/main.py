@@ -1,5 +1,9 @@
 # RUN: %s
-# STDOUT: main.out
+# STDOUT: (42, [1, 2])
+# STDOUT: True False
+# STDOUT: no running event loop
+# STDOUT: True
+# STDOUT: ["coroutine 'c' was never awaited"]
 
 import asyncio, builtins, gc, inspect, types, warnings
 

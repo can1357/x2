@@ -1,3 +1,6 @@
 # RUN: %S/main.cjs
-# STDOUT: main.out
+# STDOUT: no-esm.mjs object object function no-esm.mjs
+# STDOUT: main.cjs object
+# STDOUT: esm.mjs undefined undefined function true
+# STDOUT: tla.js undefined
 # UNSET: NODE_ENV

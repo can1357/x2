@@ -1,6 +1,6 @@
 // RUN: --jit=on --baseline=off --jit-hotloop=50 %s ir
 // RUN: --jit=off --baseline=off %s off
-// STDOUT: ok.out
+// STDOUT: ok
 
 import * as jit from 'x2:jit';
 import * as code from 'x2:code';

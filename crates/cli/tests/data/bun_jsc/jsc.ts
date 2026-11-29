@@ -1,6 +1,6 @@
 // RUN: --jit=off --baseline=off %s interpreter
 // RUN: --jit=on --jit-hotloop=4 %s jit
-// STDOUT: ../ok.out
+// STDOUT: ok
 // CWD: %t
 // ENV: TZ=UTC
 

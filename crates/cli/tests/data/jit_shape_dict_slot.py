@@ -2,7 +2,6 @@
 # RUN: --jit=on --baseline=off %s
 # RUN: --jit=on --baseline=on %s
 # RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-# STDOUT: jit_shape_dict_slot.py.out
 
 def exchange(row, value):
     old = row['field']
@@ -59,4 +58,5 @@ class Logged(dict):
 
 subclass = Logged(field=1)
 assert exchange(subclass, 42) == 'override' and subclass == {'field': 1, 'other': 42}
+# STDOUT: dict slot guards ok
 print('dict slot guards ok')

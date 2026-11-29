@@ -2,7 +2,6 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_shape_bigint_signs.js.out
 
 // Comparisons of BigInts with zero and their truth, across every representation (an inline
 // word, an inline i128, inline limbs, an arbitrary-precision payload) and changes between
@@ -51,5 +50,7 @@ function bits() {
     return acc.toString(16);
 }
 
+// STDOUT: 1500 1750 1250 1500 250 2750 250 2750 0 1500 1500 2750 250 1500
 console.log(signs());
+// STDOUT: -52b445fe70870d4e7baa85d6d41c72eb
 console.log(bits());

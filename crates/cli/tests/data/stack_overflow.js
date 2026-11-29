@@ -2,7 +2,21 @@
 // RUN: --jit=off --baseline=always %s
 // RUN: --jit=on --baseline=off %s
 // RUN: %s
-// STDOUT: stack_overflow.out
+// STDOUT: true RangeError Maximum call stack size exceeded. true
+// STDOUT: true false true true
+// STDOUT: RangeError: Maximum call stack size exceeded.
+// STDOUT: true RangeError: Maximum call stack size exceeded.
+// STDOUT: true
+// STDOUT: true
+// STDOUT: 1 1
+// STDOUT: 60002
+// STDOUT: true RangeError: Maximum call stack size exceeded.
+// STDOUT: true RangeError: Maximum call stack size exceeded.
+// STDOUT: true RangeError: Maximum call stack size exceeded.
+// STDOUT: true RangeError: Maximum call stack size exceeded.
+// STDOUT: true RangeError: Maximum call stack size exceeded.
+// STDOUT: 2000 {"a":[1]} 1,2
+// STDOUT: after
 // STDERR: empty.out
 function f(n) { return f(n + 1) + 1; }
 try { f(0); } catch (e) {

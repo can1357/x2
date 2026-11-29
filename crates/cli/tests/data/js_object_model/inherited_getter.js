@@ -1,7 +1,10 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: inherited_getter.out
+// STDOUT: 600 200
+// STDOUT: closed 201
+// STDOUT: 140 201
+// STDOUT: 100 201
 let reads = 0;
 class Counter {
     get count() {

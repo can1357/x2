@@ -1,5 +1,5 @@
 // RUN: --jit=off --baseline=off --gc-verify %s
-// STDOUT: js_array_callbacks.out
+// STDOUT: array callbacks ok
 
 import { set_threshold as $__x2_gc } from "py:gc";
 $__x2_gc(1);

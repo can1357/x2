@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_language.js (test_parse_semicolon, test_optional_chaining, test_unicode_ident) at 6a051e88d97c; see ../LICENSE.
 // The test functions are unchanged.
 import { assert, assert_throws } from "./assert.js";
@@ -61,4 +60,5 @@ function test_unicode_ident()
 test_parse_semicolon();
 test_optional_chaining();
 test_unicode_ident();
+// STDOUT: ok
 console.log("ok");

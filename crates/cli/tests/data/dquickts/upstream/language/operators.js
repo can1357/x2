@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_language.js (test_op1, test_cvt, test_eq, test_inc_dec, F, test_op2, test_constructor) at 6a051e88d97c; see ../LICENSE.
 // The test functions are unchanged.
 import { assert, assert_throws } from "./assert.js";
@@ -203,4 +202,5 @@ test_eq();
 test_inc_dec();
 test_op2();
 test_constructor();
+// STDOUT: ok
 console.log("ok");

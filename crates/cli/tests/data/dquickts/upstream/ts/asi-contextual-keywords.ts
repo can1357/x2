@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_typescript.ts (test_asi_contextual_keywords) at 6a051e88d97c; see ../LICENSE.
 // The test functions are unchanged.
 import { assert } from "../assert.js";
@@ -49,4 +48,5 @@ function test_asi_contextual_keywords() {
 }
 
 test_asi_contextual_keywords();
+// STDOUT: ok
 console.log("ok");

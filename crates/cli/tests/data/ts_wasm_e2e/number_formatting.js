@@ -1,7 +1,7 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=3 %s
-// STDOUT: number_formatting.out
+// STDOUT-FILE: number_formatting.out
 
 const out = [];
 // A requested precision uses ties toward larger magnitude, including decimal

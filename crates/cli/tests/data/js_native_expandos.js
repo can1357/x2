@@ -1,6 +1,5 @@
 // RUN: %tiers %s
 // RUN: --jit=off --baseline=off --gc-verify %s
-// STDOUT: js_native_expandos.out
 "use strict";
 import "./js_arguments_expandos.js";
 
@@ -189,4 +188,5 @@ const child = Object.create(aMap);
 check(child[indexKey] === child && Reflect.get(aMap, indexKey, child) === child, "inherited native getter");
 delete aMap[indexKey];
 check(cachedIndex(aMap, indexKey) === undefined, "deleted derived index");
+// STDOUT: native expandos ok
 console.log("native expandos ok");

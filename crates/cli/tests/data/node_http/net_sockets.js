@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: net_sockets.out
+// STDOUT-FILE: net_sockets.out
 // ONLY: macos linux
 
 // node:net: echo round trips, half-open sockets, addresses, Unix sockets, ref/unref, events.

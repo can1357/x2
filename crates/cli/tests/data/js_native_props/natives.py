@@ -2,7 +2,6 @@
 # RUN: --jit=off --baseline=always %s
 # RUN: --jit=on --jit-hotloop=4 %s
 # RUN: --jit=off --baseline=off --gc-verify %s
-# STDOUT: ../ok.out
 import math
 try:
     math.sqrt.foo = 1
@@ -13,4 +12,5 @@ else:
 assert math.sqrt.__name__ == "sqrt"
 assert not hasattr(math.sqrt, "name")
 assert not hasattr(len, "__dict__")
+# STDOUT: ok
 print("ok")

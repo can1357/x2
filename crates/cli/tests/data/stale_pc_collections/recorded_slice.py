@@ -1,6 +1,5 @@
 # RUN: --gc-stress --gc-verify --jit=on --jit-hotloop=3 --baseline=off %s
 # ENV: X2_JIT_TRACEMAX=0
-# STDOUT: recorded_slice.py.out
 
 # The recorder may allocate its constant slice before BUILD_SLICE has run.
 
@@ -27,4 +26,5 @@ def siter1():
         tail = next(it, None)
         cnt += len(list(it))
     return cnt
+# STDOUT: 570721
 print(siter1())

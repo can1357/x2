@@ -4,7 +4,9 @@
 // RUN: --jit=on --baseline=on %s after await
 // RUN: --jit=off --baseline=off %s queued by job
 // RUN: --jit=on --baseline=on %s queued by job
-// STDOUT: jobs.out
+// STDOUT: first job
+// STDOUT: second job
+// STDOUT: item 1
 const mode = process.argv.slice(2).join(" ");
 function queueJobs() {
     queueMicrotask(() => {

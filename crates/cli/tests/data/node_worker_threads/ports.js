@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: ports.out
+// STDOUT-FILE: ports.out
 // ONLY: macos linux
 
 // Transfer to a worker while the main thread is blocked: the endpoint and its queue,

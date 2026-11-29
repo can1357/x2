@@ -1,5 +1,9 @@
 // RUN: %s
-// STDOUT: main.out
+// STDOUT: Vec(2, 3) Vec(2, 3) Vec(0.5, 1.0) Vec(-1, -2)
+// STDOUT: 60 days, 0:00:00
+// STDOUT: v=Vec(1, 2) Vec(1, 2)! false 0
+// STDOUT: Vec(2000,)
+// STDOUT: TypeError: can only concatenate tuple (not "int") to tuple
 
 import { Vec } from "./helper.py";
 import * as builtins from "py:builtins";

@@ -1,5 +1,4 @@
 # RUN: --jit=off --baseline=off --gc-verify %s
-# STDOUT: ../../ok.out
 
 from ints import n, add, div
 from operator import index
@@ -23,4 +22,5 @@ for bits in (5, 80, 255, 4500):
         raise AssertionError("JS BigInt addition accepted Python int")
     q, r = div(n(bits + 1), x)
     assert int(q) == 1 and int(r) == (1 << bits)
+# STDOUT: ok
 print("ok")

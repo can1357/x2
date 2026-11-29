@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: web_worker.bun.out
+// STDOUT-FILE: web_worker.bun.out
 // ONLY: macos linux
 
 // Bun's web `Worker` global and the worker-side `self` scope: the open/message/error/close

@@ -2,7 +2,9 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_shape_bigint_adjust.js.out
+// STDOUT: true true true true true
+// STDOUT: true 0 true 1
+// STDOUT: true true
 
 function residue(x, b) {
     const r = x % b;

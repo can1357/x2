@@ -1,5 +1,4 @@
 // RUN: %tiers %s
-// STDOUT: ../42.out
 
 import { key, SymbolKey } from "./keys.js";
 const same = Symbol.for("test");
@@ -13,6 +12,7 @@ class Method {
 }
 class Child extends Method {}
 if (new Child()[SymbolKey]() !== 2) throw new Error("computed class method");
+// STDOUT: 42
 console.log(obj[same] + obj[SymbolKey]());
 delete obj[key];
 if (key in obj) throw new Error("symbol deletion");

@@ -1,7 +1,6 @@
 // RUN: --jit=off --baseline=off --js-keep-dead-locals %s
 // RUN: --baseline=always --js-keep-dead-locals %s
 // RUN: --jit=on --jit-hotloop=2 --js-keep-dead-locals %s
-// STDOUT: main.out
 
 import {has} from "py:scope_probe";
 function fail() { throw 7; }
@@ -31,4 +30,5 @@ function scopes() {
     }
     return sum;
 }
+// STDOUT: 3
 console.log(scopes());

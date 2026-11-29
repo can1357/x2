@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: strict_function.node.out
+// STDOUT-FILE: strict_function.node.out
 // Oracle: node --no-warnings strict_function.js (Node 26.2): a `"use strict"` function body
 // and a class body are strict even in a sloppy CommonJS file.
 

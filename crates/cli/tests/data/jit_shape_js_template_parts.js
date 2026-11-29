@@ -3,7 +3,7 @@
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
 // RUN: --jit=off --baseline=always %s
-// STDOUT: jit_shape_js_template_parts.js.out
+// STDOUT-FILE: jit_shape_js_template_parts.js.out
 
 // Template literals, `String(x)` and `padStart`/`padEnd` over every kind of part, in cold
 // code and in loops hot enough to be compiled. The expected output is node's.

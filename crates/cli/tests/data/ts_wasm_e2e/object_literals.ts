@@ -1,7 +1,6 @@
 // RUN: --jit=off --baseline=off --gc-verify %s gc-workload
 // RUN: --jit=on --jit-hotloop=4 %s
 // RUN: --jit=off --baseline=always %s
-// STDOUT: object_literals.out
 
 import { set_threshold as $__x2_gc } from "py:gc";
 if (process.argv[2] === "gc-workload") $__x2_gc(1);
@@ -91,4 +90,5 @@ delete Object.prototype.bb;
 const numeric = {}; numeric.x = 3; numeric["9"] = 4; numeric["1"] = 5;
 check(Object.keys({...numeric}).join() === "1,9,x" && Object.keys(Object.assign({}, numeric)).join() === "1,9,x", "numeric dynamic shape order");
 check(previous() === 42, "literal initialization does not set assignment target early");
+// STDOUT: object literals ok
 console.log("object literals ok");

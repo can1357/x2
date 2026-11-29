@@ -1,6 +1,6 @@
 //! Cargo integration target for the guest-language fixtures in `tests/data`.
 //! A leading `// RUN: %tiers %s` (Python: `# RUN:`) registers the file with libtest;
-//! `STDOUT: name.out` compares its output byte for byte. See `corpus/README.md`.
+//! `STDOUT:` comments give its expected output lines in order. See `corpus/README.md`.
 
 #![feature(test)]
 
@@ -30,6 +30,7 @@ const TIERS: [&[&str]; 3] = [
 struct Case {
     runs: Vec<String>,
     stdout: Option<String>,
+    stdout_file: Option<String>,
     stderr: Option<String>,
     exit: Option<u8>,
     env: Vec<(String, String)>,
@@ -48,20 +49,36 @@ impl Case {
         };
         let mut case = Self::default();
         let mut directives = false;
+        let mut header = true;
         let file = File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         for (i, line) in BufReader::new(file).lines().enumerate() {
             let line = line.unwrap_or_else(|e| panic!("{}:{}: {e}", path.display(), i + 1));
-            let line = line.trim();
+            let line = line.trim_start();
             if line.is_empty() || (i == 0 && line.starts_with("#!")) {
                 continue;
             }
             let Some(comment) = line.strip_prefix(prefix) else {
-                break;
-            };
-            let Some((key, value)) = comment.trim_start().split_once(':') else {
+                if case.runs.is_empty() {
+                    break;
+                }
+                header = false;
                 continue;
             };
-            if !key.bytes().all(|c| c.is_ascii_uppercase())
+            let comment = comment.trim_start();
+            if let Some(value) = comment.strip_prefix("STDOUT:") {
+                directives = true;
+                let stdout = case.stdout.get_or_insert_default();
+                stdout.push_str(value.strip_prefix(' ').unwrap_or(value));
+                stdout.push('\n');
+                continue;
+            }
+            if !header {
+                continue;
+            }
+            let Some((key, value)) = comment.split_once(':') else {
+                continue;
+            };
+            if !key.bytes().all(|c| c.is_ascii_uppercase() || c == b'-')
                 || key.is_empty()
                 || matches!(key, "TODO" | "NOTE")
             {
@@ -80,7 +97,7 @@ impl Case {
                 invalid();
             }
             let slot = match key {
-                "STDOUT" => &mut case.stdout,
+                "STDOUT-FILE" => &mut case.stdout_file,
                 "STDERR" => &mut case.stderr,
                 "CWD" => &mut case.cwd,
                 "ONLY" => &mut case.only,
@@ -129,6 +146,11 @@ impl Case {
             );
             return None;
         }
+        assert!(
+            case.stdout.is_none() || case.stdout_file.is_none(),
+            "{}: use either STDOUT or STDOUT-FILE, not both",
+            path.display()
+        );
         Some(case)
     }
 
@@ -138,8 +160,14 @@ impl Case {
             let golden = dir.join(name);
             fs::read(&golden).unwrap_or_else(|e| panic!("{}: {e}", golden.display()))
         };
-        let stdout = self.stdout.as_ref().map(expected);
-        let stderr = self.stderr.as_ref().map(expected);
+        let stdout_file = self.stdout_file.as_ref().map(expected);
+        let stdout = self
+            .stdout
+            .as_ref()
+            .map(String::as_bytes)
+            .or(stdout_file.as_deref());
+        let stderr_file = self.stderr.as_ref().map(expected);
+        let stderr = stderr_file.as_deref();
         let x2 = support::x2();
         for run in &self.runs {
             let mut words = run.split_ascii_whitespace().peekable();
@@ -197,17 +225,17 @@ impl Case {
                 }
                 let out = cmd.output().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
                 let expected_exit = i32::from(self.exit.unwrap_or(0));
-                let mismatch = |expected: &Option<Vec<u8>>, got: &[u8]| {
-                    expected.as_ref().is_some_and(|bytes| bytes != got)
+                let mismatch = |expected: Option<&[u8]>, got: &[u8]| {
+                    expected.is_some_and(|bytes| bytes != got)
                 };
                 if out.status.code() != Some(expected_exit)
-                    || mismatch(&stdout, &out.stdout)
-                    || mismatch(&stderr, &out.stderr)
+                    || mismatch(stdout, &out.stdout)
+                    || mismatch(stderr, &out.stderr)
                 {
                     eprintln!("{cmd:?}\nexpected exit {expected_exit}, got {}", out.status);
                     for (name, actual, expected) in [
-                        ("stdout", &out.stdout, &stdout),
-                        ("stderr", &out.stderr, &stderr),
+                        ("stdout", out.stdout.as_slice(), stdout),
+                        ("stderr", out.stderr.as_slice(), stderr),
                     ] {
                         if let Some(bytes) = expected
                             && bytes != actual

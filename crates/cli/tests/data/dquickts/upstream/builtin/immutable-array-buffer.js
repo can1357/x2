@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_builtin.js (test_immutable_array_buffer) at 6a051e88d97c; see ../LICENSE.
 // Adapted: the Function constructor case moved to ../eval/builtin-immutable-array-buffer.js.
 import { assert, assert_throws, throw_error } from "./assert.js";
@@ -109,4 +108,5 @@ function test_immutable_array_buffer()
 }
 
 test_immutable_array_buffer();
+// STDOUT: ok
 console.log("ok");

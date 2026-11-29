@@ -1,7 +1,22 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: functions.out
+// STDOUT: ["length","name","prototype"] ["length","name","prototype"]
+// STDOUT: length {"value":2,"writable":false,"enumerable":false,"configurable":true}
+// STDOUT: name {"value":"f","writable":false,"enumerable":false,"configurable":true}
+// STDOUT: prototype {"value":{},"writable":true,"enumerable":false,"configurable":false}
+// STDOUT: ["length","name"]
+// STDOUT: ["length","name"]
+// STDOUT: ["length","name"]
+// STDOUT: ["length","name","prototype"] {"value":{},"writable":true,"enumerable":false,"configurable":false}
+// STDOUT: 1 2 3 ["y"] ["length","name","prototype","x","y","z"]
+// STDOUT: undefined undefined ["length","name","prototype","x"]
+// STDOUT: hi true
+// STDOUT: ["length","name","prototype","x"] A
+// STDOUT: [object Qt]
+// STDOUT: TypeError true
+// STDOUT: 3
+// STDOUT: TypeError
 function f(a, b) {}
 console.log(JSON.stringify(Object.getOwnPropertyNames(f)), JSON.stringify(Reflect.ownKeys(f).map(String)));
 for (const k of ["length","name","prototype"]) console.log(k, JSON.stringify(Object.getOwnPropertyDescriptor(f, k)));

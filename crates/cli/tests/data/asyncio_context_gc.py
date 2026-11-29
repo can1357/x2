@@ -2,7 +2,6 @@
 # RUN: --jit=on --baseline=off %s
 # ENV: X2_JIT_IR_PICOS=1000000
 # STDERR: jit_async_exits/empty.out
-# STDOUT: asyncio_context_gc.py.out
 
 import asyncio
 import contextvars
@@ -42,4 +41,5 @@ finally:
     loop.close()
 assert outer() is not None
 assert contextvars.copy_context()[value] is outer()
+# STDOUT: contexts restored
 print('contexts restored')

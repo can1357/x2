@@ -1,7 +1,10 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=3 %s
-// STDOUT: js_async_main.out
+// STDOUT: 5000
+// STDOUT: true true AggregateError [ 1 ]
+// STDOUT: primes 4522315
+// STDOUT: timer
 
 function f(n) { return n === 0 ? 0 : 1 + f(n - 1); }
 console.log(f(5000));

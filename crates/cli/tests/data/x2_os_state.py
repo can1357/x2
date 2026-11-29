@@ -1,6 +1,6 @@
 # RUN: %s %t
 # ENV: X=process-x
-# STDOUT: x2_os_state.out
+# STDOUT: private-x
 # ONLY: native-unix
 
 import _interpreters

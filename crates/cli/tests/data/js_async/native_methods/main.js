@@ -1,7 +1,7 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --baseline=off --jit-hotloop=4 %s
 // RUN: --baseline=always %s
-// STDOUT: main.out
+// STDOUT: {"0/false":3000,"7/true":3000,"undefined/true":3000,"rejected:boom":3000,"rejected:undefined":3000} 3 2500
 
 async function* count(n) { for (let i = 0; i < n; i++) yield i; }
 async function* boom() { throw new Error("boom"); }

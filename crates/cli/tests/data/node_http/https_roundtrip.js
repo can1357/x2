@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: https_roundtrip.out
+// STDOUT-FILE: https_roundtrip.out
 // ONLY: macos linux
 
 const https = require("node:https");

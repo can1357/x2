@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: js_yield_star.out
 
 function check(cond, label) {
     if (!cond) { throw new Error("check failed: " + label); }
@@ -34,4 +33,5 @@ closing.next();
 check(closing.return(3).value === 2, "return may suspend in finally");
 const end = closing.next();
 check(end.done && end.value === 3, "pending return is preserved");
+// STDOUT: yield star ok
 console.log("yield star ok");

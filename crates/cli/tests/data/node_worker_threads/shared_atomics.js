@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: shared_atomics.out
+// STDOUT-FILE: shared_atomics.out
 // ONLY: macos linux
 
 // SharedArrayBuffer memory shared with workers: Atomics read-modify-write from several

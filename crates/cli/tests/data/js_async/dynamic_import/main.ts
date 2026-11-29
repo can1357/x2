@@ -1,5 +1,7 @@
 // RUN: %s
-// STDOUT: main.ts.out
+// STDOUT: before,slow start,after import(),slow end,done true
+// STDOUT: rejected tla failed
+// STDOUT: rejected tla failed
 // STDERR: ../../empty.out
 
 const log: string[] = (globalThis as any).log ??= [];

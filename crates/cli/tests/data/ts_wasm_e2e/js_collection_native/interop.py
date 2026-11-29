@@ -1,5 +1,4 @@
 # RUN: --jit=off --baseline=off --gc-verify %s
-# STDOUT: interop.out
 
 from backings import backings
 mapping, members = backings()
@@ -27,4 +26,5 @@ hash_calls = equal_calls = 0
 assert members.add(right, "ignored") is members and members.size == 2
 assert members.has(left) is True and members.has(right) is True
 assert (hash_calls, equal_calls) == (0, 0)
+# STDOUT: collection interop ok
 print("collection interop ok")

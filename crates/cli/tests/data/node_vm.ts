@@ -1,6 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: %s
-// STDOUT: node_vm.out
+// STDOUT-FILE: node_vm.out
 
 import vm, { Script, createContext, isContext, runInContext, runInNewContext, runInThisContext } from "node:vm";
 

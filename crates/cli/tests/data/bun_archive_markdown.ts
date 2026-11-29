@@ -1,5 +1,5 @@
 // RUN: %s
-// STDOUT: ok.out
+// STDOUT: ok
 // ONLY: macos linux
 
 import assert from "node:assert/strict";

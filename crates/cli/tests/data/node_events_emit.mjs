@@ -7,7 +7,7 @@
 // RUN: --jit=off --baseline=off --gc-stress %s quick
 // RUN: --jit=on --jit-hotloop=4 --gc-verify %s quick
 // CWD: %t
-// STDOUT: node_events_emit.mjs.out
+// STDOUT: ok
 
 import { EventEmitter } from "node:events";
 

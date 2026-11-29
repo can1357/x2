@@ -1,5 +1,5 @@
 # RUN: --jit=on --baseline=off %s
-# STDOUT: ok.out
+# STDOUT: ok
 
 # Traces embed weak references to these classes, so a collection must reclaim all of them.
 

@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: subclass.bun.out
+// STDOUT-FILE: subclass.bun.out
 class DisposableString extends String {
   [Symbol.dispose]() { console.log("dispose", this + ""); }
   async [Symbol.asyncDispose]() { console.log("asyncDispose", `${this}`); }

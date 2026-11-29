@@ -7,7 +7,7 @@
 // RUN: --jit=off --baseline=off --deopt-stress %s
 // RUN: --jit=off --baseline=off --driver=match %s
 // RUN: --jit=off --baseline=off --gc-stress %s
-// STDOUT: jit_shape_js_property_sites.js.out
+// STDOUT-FILE: jit_shape_js_property_sites.js.out
 
 'use strict';
 // Named property sites on class instances, object literals and builtin receivers: every case

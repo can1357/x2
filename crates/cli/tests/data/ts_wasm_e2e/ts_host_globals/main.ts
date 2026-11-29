@@ -1,5 +1,4 @@
 // RUN: %s
-// STDOUT: main.out
 
 import { callKw } from "internal:py";
 import { assemble } from "./helper.py";
@@ -30,4 +29,5 @@ if (!stack.stack.includes("main.ts:") || stack.stack.includes("at privateFrame")
     throw new Error("stack capture did not omit its helper or is enumerable");
 }
 if ("URIError" in builtins || "Buffer" in builtins) throw new Error("JS globals leaked into Python");
+// STDOUT: host ok
 console.log("host ok");

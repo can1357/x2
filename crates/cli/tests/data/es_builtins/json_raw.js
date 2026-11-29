@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: json_raw.bun.out
+// STDOUT-FILE: json_raw.bun.out
 // JSON.rawJSON and JSON.isRawJSON (JSON.parse source text access): raw values keep their
 // spelling through JSON.stringify, wherever a value can come from.
 const big = JSON.rawJSON("12345678901234567890");

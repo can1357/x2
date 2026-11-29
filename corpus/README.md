@@ -36,13 +36,19 @@ Run `cargo test -p cli --test fixtures`, append a path substring to select cases
 
 ```ts
 // RUN: %s
-import assert from 'node:assert/strict';
-assert.deepEqual(Array.from(new Uint8Array([257, -1])), [1, 255]);
+// STDOUT: 1
+console.log(new Uint8Array([257])[0]);
+// STDOUT: 255
+console.log(new Uint8Array([-1])[0]);
 ```
 
-For an output test, add `// STDOUT: name.out` (Python: `# STDOUT: name.out`).
-`STDOUT` and `STDERR` compare **exact bytes**, including the final newline, against files
-relative to the source. Without a golden, the stream isn't checked. Exit status defaults to
+Each `// STDOUT:` (Python: `# STDOUT:`) appends one literal line plus `\n` to the
+expected output, in source order. Put it above the print or group several together.
+One space after the colon is a separator; further spaces are output. `STDOUT:` alone
+expects a blank line. The comparison is byte-exact, not a substring or pattern match.
+For a long transcript, empty stream, or output without a final newline, use
+`STDOUT-FILE: name.out` in the header instead. `STDERR: name.err` also takes a file.
+Paths are relative to the fixture. Without an expectation the stream isn't checked. Exit status defaults to
 zero; `EXIT: 1` expects an ordinary nonzero exit. Failures show the command and both streams.
 
 - Each `RUN` is a separate `x2` invocation. Arguments split on ASCII whitespace **before**

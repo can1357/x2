@@ -1,7 +1,6 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
 // RUN: --jit=off --baseline=off --gc-verify %s
-// STDOUT: ../ok.out
 import { collect } from "py:gc";
 import { ref } from "py:weakref";
 
@@ -168,4 +167,5 @@ delete anchor.first;
 collect();
 assert(!alive(tail), "the chain dies with its head");
 
+// STDOUT: ok
 console.log("ok");

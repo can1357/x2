@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: deep_equals.out
+// STDOUT-FILE: deep_equals.out
 // ONLY: macos
 // CWD: %t
 

@@ -4,7 +4,7 @@
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=always --jit-hotloop=3 %s
 // RUN: --jit=on --baseline=off --jit-hotloop=3 --deopt-stress %s
-// STDOUT: jit_destructure_js.out
+// STDOUT-FILE: jit_destructure_js.out
 
 // Array destructuring, `for … of`, spreads and `for … in` in hot loops, then with
 // `Array.prototype[Symbol.iterator]` replaced and restored: every tier prints the same as node.

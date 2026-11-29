@@ -2,7 +2,7 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_shape_gen_next.js.out
+// STDOUT: 1490058 0 0end0true,0end1true,1end2true,3end3true 244650 boom 700 true 8991
 
 // `g.next()` and `g.next(v)` of JS generators in a hot loop: the bodies are inlined (no
 // generic step), with their `{ value, done }` results; exhaustion, a throw in a body and a

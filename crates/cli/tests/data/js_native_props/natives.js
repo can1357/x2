@@ -2,7 +2,6 @@
 // RUN: --jit=off --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
 // RUN: --jit=off --baseline=off --gc-verify %s
-// STDOUT: ../ok.out
 "use strict";
 function assert(condition, label) {
     if (!condition) throw new Error("assertion failed: " + label);
@@ -78,4 +77,5 @@ new Promise((resolve, reject) => {
 });
 const { revoke } = Proxy.revocable({}, {});
 assert(revoke.name === "" && revoke.length === 0, "revoke");
+// STDOUT: ok
 console.log("ok");

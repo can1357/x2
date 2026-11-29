@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_typescript.ts (test_parameter_properties) at 6a051e88d97c; see ../LICENSE.
 // The test functions are unchanged.
 import { assert } from "../assert.js";
@@ -49,4 +48,5 @@ function test_parameter_properties() {
 }
 
 test_parameter_properties();
+// STDOUT: ok
 console.log("ok");

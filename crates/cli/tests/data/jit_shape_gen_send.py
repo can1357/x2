@@ -2,7 +2,7 @@
 # RUN: --jit=on --baseline=off %s
 # RUN: --jit=on --baseline=on %s
 # RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-# STDOUT: jit_shape_gen_send.py.out
+# STDOUT: 1487237 [3, 6, "can't send non-None value to a just-started generator"] (244650, (700,))
 
 # `g.__next__()` and `g.send(x)` method calls of Python generators in a hot loop: the
 # bodies are inlined (no generic step); exhaustion, a fresh generator sent a value and a

@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: spawn_errors.out
+// STDOUT-FILE: spawn_errors.out
 // ONLY: macos
 // CWD: %t
 

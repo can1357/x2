@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: dns_lookup.out
+// STDOUT-FILE: dns_lookup.out
 // ONLY: macos linux
 // ENV: UV_THREADPOOL_SIZE=1
 

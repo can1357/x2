@@ -1,7 +1,6 @@
 // RUN: --jit=off --baseline=off --gc-verify %s gc-workload
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=3 %s
-// STDOUT: function_prototype.out
 
 import { set_threshold as $__x2_gc } from "py:gc";
 if (process.argv[2] === "gc-workload") $__x2_gc(1);
@@ -45,4 +44,5 @@ for (const f of [arrow, obj.method, asyncFunction, generator]) {
     try { new f(); } catch (e) { rejected = e instanceof TypeError; }
     check(rejected, "nonconstructor new");
 }
+// STDOUT: function prototype ok
 console.log("function prototype ok");

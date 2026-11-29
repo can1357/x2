@@ -1,5 +1,7 @@
 // RUN: %s
-// STDOUT: ts_microtasks.out
+// STDOUT: first
+// STDOUT: middle
+// STDOUT: last
 
 async function run(): Promise<void> {
     console.log("first");

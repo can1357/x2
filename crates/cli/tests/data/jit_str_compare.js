@@ -2,7 +2,7 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_str_compare.js.out
+// STDOUT-FILE: jit_str_compare.js.out
 
 // String compares the tracing JIT records without temporaries: relational operators on two
 // strings (UTF-16 code-unit order; one character against a constant), `a.toLowerCase() ===

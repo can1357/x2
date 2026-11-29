@@ -1,6 +1,12 @@
 // RUN: %tiers %s
 // CWD: %t
-// STDOUT: cjs_fs.out
+// STDOUT: "héllo\n!\n" 9 true false
+// STDOUT: [ "out.txt" ]
+// STDOUT: ENOENT open ENOENT: no such file or directory, open 'nope.txt'
+// STDOUT: 900150983cd24fb0d6963f7d28e17f72
+// STDOUT: ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=
+// STDOUT: 104152c5bfdca07bc633eebd46199f0255c9f49d
+// STDOUT: 8 x=5 {"a":1}
 
 const fs = require("fs"), crypto = require("crypto");
 fs.writeFileSync("out.txt", "héllo\n");

@@ -1,5 +1,4 @@
 // RUN: --jit=on --jit-hotloop=4 --gc-verify %s
-// STDOUT: ../ok.out
 
 class Source {
     #value;
@@ -28,4 +27,5 @@ if(!raised) throw Error('private read accepted wrong brand');
 raised = false;
 try { b.replaceMethod(() => 0); } catch(e) { raised=e instanceof TypeError; }
 if(!raised || b.get()!==3) throw Error('private method became writable');
+// STDOUT: ok
 console.log('ok');

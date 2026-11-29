@@ -1,4 +1,4 @@
 # RUN: %S/pragma.jsx
-# STDOUT: pragma.out
+# STDOUT: [["p",{"id":"1"},0],["F",null,2]]
 # ENV: X2_CODE_CACHE=0
 # UNSET: NODE_ENV

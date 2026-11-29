@@ -1,5 +1,4 @@
 # RUN: %s
-# STDOUT: main.out
 
 import builtins, importlib.machinery
 import ts_mod
@@ -44,4 +43,5 @@ assert not hasattr(builtins, "console")
 assert not hasattr(builtins, "Math")
 assert importlib.machinery.SOURCE_SUFFIXES == [".py"], importlib.machinery.SOURCE_SUFFIXES
 assert {"a": 1, "b": 2} == ts_mod.obj and [1, 2] + [3] == ts_mod.arr
+# STDOUT: interop ok
 print("interop ok")

@@ -2,7 +2,7 @@
 # RUN: --jit=on --baseline=off %s
 # RUN: --jit=on --baseline=on %s
 # RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-# STDOUT: jit_str_compare_shape.py.out
+# STDOUT: 4580 4500 27434
 
 # One loop per fused compare: str ordering, `x.lower() == y.lower()` and `x.upper() != "K"`,
 # `s[a:b] == t`, `s[1:4] != t` and `len(s[a:])`.

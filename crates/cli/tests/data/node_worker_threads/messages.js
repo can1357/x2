@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: messages.out
+// STDOUT-FILE: messages.out
 // ONLY: macos linux
 
 // Messages between a parent and its workers: workerData, ordering, structured values,

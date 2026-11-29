@@ -1,4 +1,4 @@
 # RUN: %s
-# STDOUT: main.py.out
+# STDOUT: atexitdel
 
 import probe

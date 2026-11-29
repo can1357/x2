@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: streams.out
+// STDOUT-FILE: streams.out
 // ONLY: macos
 // CWD: %t
 

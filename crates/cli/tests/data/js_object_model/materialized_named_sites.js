@@ -1,7 +1,11 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --baseline=always %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: materialized_named_sites.out
+// STDOUT: 255 19 99 17 11
+// STDOUT: 71 31 19
+// STDOUT: undefined 23
+// STDOUT: 42
+// STDOUT: inherited,target
 const tag = Symbol("private");
 function row(first, value) {
     const o = {};

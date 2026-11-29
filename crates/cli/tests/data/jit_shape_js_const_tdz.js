@@ -2,7 +2,7 @@
 // RUN: --jit=on --baseline=off %s
 // RUN: --jit=on --baseline=on %s
 // RUN: --jit=on --baseline=on --jit-hotloop=3 %s
-// STDOUT: jit_shape_js_const_tdz.js.out
+// STDOUT: ReferenceError 1 ReferenceError number ReferenceError 8 ReferenceError 4 85000
 
 // Module `const`s that a hoisted function can read before their initializer ran: the read
 // is a real binding read with its temporal dead zone, never the folded constant.

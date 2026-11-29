@@ -1,5 +1,4 @@
 # RUN: %s
-# STDOUT: ../ok.out
 # ONLY: macos linux
 # ENV: TZ=America/New_York
 
@@ -31,4 +30,5 @@ for thread in threads:
 for thread in threads:
     thread.join()
 assert all(completed)
+# STDOUT: ok
 print('ok')

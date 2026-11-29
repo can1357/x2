@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: http_errors.out
+// STDOUT-FILE: http_errors.out
 // ONLY: macos linux
 
 // Error paths: refused connections, unknown hosts, ports in use, malformed requests and

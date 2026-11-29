@@ -1,5 +1,4 @@
 // RUN: --jit=off --baseline=off %s
-// STDOUT: callback_replace.js.out
 
 import { collect } from "py:gc";
 
@@ -98,4 +97,5 @@ const hook = { [Symbol.replace](r, callback) {
     check(callback, mark, 'protocol callback'); return 91;
 } };
 check(String.prototype.replaceAll.call(raw, hook, mark), 91, 'custom @@replace');
+// STDOUT: replace ok
 console.log('replace ok');

@@ -1,6 +1,5 @@
 // RUN: --jit=off --baseline=off %s
 // RUN: --jit=on --jit-hotloop=4 %s
-// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_typescript.ts (test_rejected, direct eval and Function) at 6a051e88d97c; see ../LICENSE.
 // Adapted: upstream runs evalTS("eval('let x: number = 1')"); this TypeScript module makes the same direct eval call.
 import { assert, assertThrows } from "../assert.js";
@@ -12,4 +11,5 @@ function test_rejected_eval() {
 }
 
 test_rejected_eval();
+// STDOUT: ok
 console.log("ok");

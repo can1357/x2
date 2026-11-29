@@ -1,5 +1,5 @@
 // RUN: %tiers %s
-// STDOUT: utilities.out
+// STDOUT-FILE: utilities.out
 // ONLY: macos
 // CWD: %t
 
