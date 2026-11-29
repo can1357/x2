@@ -150,6 +150,7 @@ impl Program {
         while pos <= input.len() {
             let Some(slots) = exec(self, input, pos, sticky) else { break };
             let (at, to) = (slots[0], slots[1]);
+            regex::recycle_captures(slots);
             visit(at, to);
             pos = if at == to { input.advance_one(to, input.len()) } else { to };
         }
@@ -163,7 +164,7 @@ impl Program {
         {
             return compiled.is_match_in(input, start, input.len(), MatchOptions::default());
         }
-        exec(self, input, start, false).is_some()
+        exec(self, input, start, false).map(regex::recycle_captures).is_some()
     }
 
     pub(super) fn stream(&self, anchored: bool) -> Option<RegexStream> {
