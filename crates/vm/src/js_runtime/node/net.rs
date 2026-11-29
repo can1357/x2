@@ -43,6 +43,7 @@ use crate::state::VmThread;
 // ---------------------------------------------------------------------------------------
 
 static CONNECTING: Key = Key::name("connecting");
+static BUN_DRAIN: Key = Key::name("bunDrain");
 static HAD_ERROR: Key = Key::name("_hadError");
 static K_HANDLE: Key = Key::symbol("kHandle");
 static PARENT: Key = Key::name("_parent");
@@ -798,6 +799,43 @@ impl Handle {
         on_connection(rt, server, client)
     }
 
+    /// Bun's TCP API returns the accepted byte count instead of buffering the suffix.
+    #[native(js = "_writeDirect")]
+    fn write_direct(&self, rt: &mut Rt, data: Value) -> PyResult<Value> {
+        let written = buffers::with_source(rt, data, |_, bytes| {
+            let sock = self.socket();
+            Ok(if sock.is_null() { -libc::EBADF } else { net_native::write_direct(sock, bytes) })
+        })?;
+        if written > 0 {
+            self.bytes_written.set(self.bytes_written.get() + f64::from(written));
+            unref_timer(rt, self.owner.get())?;
+        }
+        Ok(int_value(i64::from(written)))
+    }
+
+    /// Bun's shutdown(true) stops only reads.
+    #[native(js = "_shutdownRead")]
+    fn shutdown_read(&self) {
+        let sock = self.socket();
+        if !sock.is_null() {
+            self.reading.set(false);
+            self.eof.set(true);
+            net_native::shutdown_read(sock);
+        }
+    }
+
+    #[native(js = "_setTypeOfService")]
+    fn set_type_of_service(&self, tos: i32) -> i32 {
+        let sock = self.socket();
+        if sock.is_null() { -libc::EBADF } else if self.pipe { -libc::ENOTSUP } else { net_native::set_type_of_service(sock, tos) }
+    }
+
+    #[native(js = "_getTypeOfService")]
+    fn get_type_of_service(&self) -> i32 {
+        let sock = self.socket();
+        if sock.is_null() { -libc::EBADF } else if self.pipe { -libc::ENOTSUP } else { net_native::type_of_service(sock) }
+    }
+
     /// Turns Nagle's algorithm off or on: 0 or a negative errno.
     fn set_no_delay(&self, enable: bool) -> Value {
         let uv = self.socket();
@@ -985,12 +1023,29 @@ fn take_pending(handle: &Handle) -> Value {
 pub(in crate::js_runtime) fn deliver_event(vm: &mut VmThread, id: u64, event: net_native::Event) -> PyResult<()> {
     let rt = &mut vm.rt;
     let handle_value = registered_handle(rt, id)?;
-    let Some(handle) = handle_of(rt, &handle_value) else { return Ok(()) };
+    let Some(handle) = handle_of(rt, &handle_value) else {
+        // The listener can close in the first accept callback of a libuv batch.
+        if let net_native::Event::Accepted { client, .. } = event
+            && !client.is_null()
+        {
+            net_native::close(client, false);
+        }
+        return Ok(());
+    };
     match event {
         net_native::Event::Read(bytes) => on_read(rt, handle_value, handle, bytes),
         net_native::Event::Eof => on_read_stopped(rt, handle, 0),
         net_native::Event::ReadError(errno) => on_read_stopped(rt, handle, -i64::from(errno)),
         net_native::Event::Written { written, status } => on_written(rt, handle, written, status),
+        net_native::Event::Writable(status) => {
+            let socket = handle.owner.get();
+            if status < 0 {
+                let error = errno_exception(rt, -status, "poll")?;
+                invoke(rt, socket, &DESTROY, &[error]).map(drop)
+            } else {
+                emit(rt, socket, &BUN_DRAIN, &[]).map(drop)
+            }
+        }
         net_native::Event::Connected(status) => after_connect_status(rt, handle_value, handle, status),
         net_native::Event::Accepted { client, status } => on_accepted(rt, handle_value, handle, client, status),
         net_native::Event::ShutDown(status) => on_shut_down(rt, handle, status),

@@ -39,6 +39,7 @@ import { semver } from "internal:bun/semver";
 import { serve } from "internal:bun/serve";
 import { SHA256 } from "internal:bun/sha256";
 import { $ } from "internal:bun/shell";
+import { connect, listen } from "internal:bun/socket";
 import { spawn, spawnSync, startupEnv } from "internal:bun/spawn";
 import { Terminal } from "internal:bun/terminal";
 import { TOML } from "internal:bun/toml";
@@ -172,9 +173,9 @@ function getMain(): unknown {
 }
 
 export {
-	$, Archive, build, Cookie, CookieMap, CryptoHasher, deepEquals, deflateSync,
+	$, Archive, build, connect, Cookie, CookieMap, CryptoHasher, deepEquals, deflateSync,
 	escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, Image, inflateSync,
-	JSONL, markdown, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
+	JSONL, listen, markdown, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
 	resolveSync, secrets, semver, serve, sha, SHA1, SHA256, spawn, spawnSync,
 	stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, wrapAnsi, write,
 	YAML, zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync,
@@ -201,6 +202,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["Transpiler", value(true, true, Transpiler)],
 	["argv", value(true, true, argv)],
 	["build", value(true, true, build)],
+	["connect", value(true, true, connect)],
 	["cwd", value(true, false, cwd)],
 	["color", value(true, true, color)],
 	["deepEquals", value(true, true, deepEquals)],
@@ -216,6 +218,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["inflateSync", value(true, true, inflateSync)],
 	["inspect", value(true, true, inspect)],
 	["isMainThread", value(false, true, isMainThread)],
+	["listen", value(true, true, listen)],
 	[
 		"main",
 		{

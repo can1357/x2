@@ -50,6 +50,7 @@ use crate::registry::StateKey;
 static NET_MODULE: StateKey = StateKey::new("js.internal_net");
 
 const V4: &[SigArg] = &[SigArg::Value; 4];
+const PIPE_NO_TRUNCATE: u32 = 1;
 
 // ---------------------------------------------------------------------------------------
 // Sockets.
@@ -79,6 +80,7 @@ pub(super) struct Socket {
     /// The buffer an `onread` socket reads into (null: the pooled slab), and its length.
     dest: Cell<*mut u8>,
     dest_len: Cell<usize>,
+    write_poll: Cell<*mut WritePoll>,
 }
 
 /// A readiness event a libuv callback queued for the owner thread's next dispatch.
@@ -91,6 +93,8 @@ pub(super) enum Event {
     ReadError(c_int),
     /// A write completed: how many bytes the kernel took and `0` or an errno.
     Written { written: usize, status: c_int },
+    /// A socket that had a short, unbuffered write is writable again.
+    Writable(c_int),
     /// A connect settled: `0` or an errno.
     Connected(c_int),
     /// A listener's accept: the client stream and `0` or an errno (`client` then null).
@@ -167,6 +171,7 @@ fn new_socket(event_loop: *mut uv::uv_loop_t, kind: Kind) -> Result<*mut Socket,
         event_loop,
         dest: Cell::new(core::ptr::null_mut()),
         dest_len: Cell::new(0),
+        write_poll: Cell::new(core::ptr::null_mut()),
     }));
     // SAFETY: a fresh heap record that never moves.
     let status = unsafe {
@@ -219,7 +224,7 @@ pub(super) fn adopt_fd(event_loop: Loop, fd: c_int, pipe: bool) -> Result<*mut S
 /// Binds `sock` to the numeric address `ip:port` (`uv_tcp_bind`, `UV_TCP_IPV6ONLY` and
 /// `UV_TCP_REUSEPORT` as asked): 0 or an errno.
 pub(super) fn bind_tcp(sock: *mut Socket, ip: &str, port: u16, ipv6_only: bool, reuse_port: bool) -> c_int {
-    let Some(text) = CString::new(ip).ok() else { return libc::EINVAL };
+    let Some(text) = CString::new(ip).ok() else { return -libc::EINVAL };
     // SAFETY: an all-zero storage is a valid address buffer for either family.
     let mut storage: uv::sockaddr_storage = unsafe { mem::zeroed() };
     // SAFETY: a live string and storage buffer; the helpers fill one address.
@@ -247,10 +252,11 @@ pub(super) fn bind_tcp(sock: *mut Socket, ip: &str, port: u16, ipv6_only: bool, 
 
 /// Binds the pipe `sock` to `path`: 0 or an errno.
 pub(super) fn bind_pipe(sock: *mut Socket, path: &str) -> c_int {
-    let Some(text) = CString::new(path).ok() else { return libc::EINVAL };
-    // SAFETY: a live record and a live string.
-    let status = unsafe { uv::uv_pipe_bind(&raw mut (*sock).handle, text.as_ptr()) };
-    status
+    if path.as_bytes().get(1..).is_some_and(|tail| tail.contains(&0)) {
+        return -libc::EINVAL;
+    }
+    // SAFETY: a live record and the explicit path byte range, also for Linux abstract paths.
+    unsafe { uv::uv_pipe_bind2(&raw mut (*sock).handle, path.as_ptr().cast(), path.len(), PIPE_NO_TRUNCATE) }
 }
 
 /// Starts accepting connections on the bound `sock`: 0 or an errno.
@@ -263,7 +269,7 @@ pub(super) fn listen(sock: *mut Socket, backlog: c_int) -> c_int {
 /// Starts connecting the TCP `sock` to `ip:port`; its settlement arrives as
 /// [`Event::Connected`]. 0 or an errno.
 pub(super) fn connect_tcp(sock: *mut Socket, ip: &str, port: u16) -> c_int {
-    let Some(text) = CString::new(ip).ok() else { return libc::EINVAL };
+    let Some(text) = CString::new(ip).ok() else { return -libc::EINVAL };
     // SAFETY: an all-zero storage is a valid address buffer.
     let mut storage: uv::sockaddr_storage = unsafe { mem::zeroed() };
     // SAFETY: a live string and storage buffer.
@@ -293,14 +299,21 @@ pub(super) fn connect_tcp(sock: *mut Socket, ip: &str, port: u16) -> c_int {
 /// Starts connecting the pipe `sock` to `path`; its settlement arrives as
 /// [`Event::Connected`]. 0 or an errno.
 pub(super) fn connect_pipe(sock: *mut Socket, path: &str) -> c_int {
-    let Some(text) = CString::new(path).ok() else { return libc::EINVAL };
+    if path.as_bytes().get(1..).is_some_and(|tail| tail.contains(&0)) {
+        return -libc::EINVAL;
+    }
     let req = new_record::<uv::uv_connect_t>();
-    // SAFETY: libuv finishes this request before freeing its stream.
-    unsafe { (*req).data = sock.cast() };
-    // `uv_pipe_connect` has no immediate result; a failure arrives at `on_connect`.
-    // SAFETY: a live record, request and string.
-    unsafe { uv::uv_pipe_connect(req, &raw mut (*sock).handle, text.as_ptr(), Some(on_connect)) };
-    0
+    // SAFETY: a live record, request and explicit path byte range. libuv finishes an
+    // accepted request before freeing the stream.
+    let status = unsafe {
+        (*req).data = sock.cast();
+        uv::uv_pipe_connect2(req, &raw mut (*sock).handle, path.as_ptr().cast(), path.len(), PIPE_NO_TRUNCATE, Some(on_connect))
+    };
+    if status < 0 {
+        // SAFETY: no callback runs for a rejected request.
+        unsafe { drop(Box::from_raw(req)) };
+    }
+    status
 }
 
 /// Names the JS handle (its registry id) that `sock`'s events are reported to.
@@ -328,6 +341,139 @@ pub(super) fn read_stop(sock: *mut Socket) {
     unsafe { uv::uv_read_stop(stream(sock)) };
 }
 
+/// A one-shot writable watch for an unbuffered write. On Unix libuv needs a
+/// distinct descriptor because the stream already owns the original fd's watcher.
+#[repr(C)]
+struct WritePoll {
+    handle: uv::uv_poll_t,
+    socket: *mut Socket,
+    #[cfg(unix)]
+    _fd: std::os::fd::OwnedFd,
+}
+
+unsafe extern "C" fn direct_writable(poll: *mut uv::uv_poll_t, status: c_int, _: c_int) {
+    // SAFETY: the socket owns this watch until either side closes it.
+    let sock = unsafe { (*poll.cast::<WritePoll>()).socket };
+    stop_write_poll(sock);
+    push_event(sock, Event::Writable(status));
+}
+
+fn stop_write_poll(sock: *mut Socket) {
+    // SAFETY: a live socket; the watch is cleared before it can close or report again.
+    let poll = unsafe { (*sock).write_poll.replace(core::ptr::null_mut()) };
+    if !poll.is_null() {
+        // SAFETY: an initialized watch; closing stops it and releases the borrowed fd
+        // before the close callback drops its owned copy.
+        unsafe { uv::uv_close(poll.cast(), Some(free_record::<WritePoll>)) };
+    }
+}
+
+fn start_write_poll(sock: *mut Socket) -> c_int {
+    // SAFETY: a live socket on the calling thread.
+    if unsafe { !(*sock).write_poll.get().is_null() } {
+        return 0;
+    }
+    #[cfg(unix)]
+    let fd = {
+        use std::os::fd::FromRawFd;
+        let original = fileno(sock);
+        // SAFETY: fcntl does not borrow any memory and returns a fresh owned descriptor.
+        let fd = unsafe { libc::fcntl(original, libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            return -errno();
+        }
+        // SAFETY: fcntl succeeded, and we own the returned descriptor.
+        unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }
+    };
+    #[cfg(windows)]
+    let fd = {
+        // SAFETY: a live socket and output parameter.
+        let mut fd: uv::uv_os_fd_t = unsafe { mem::zeroed() };
+        let status = unsafe { uv::uv_fileno(handle(sock), &raw mut fd) };
+        if status < 0 {
+            return status;
+        }
+        fd as uv::uv_os_sock_t
+    };
+    // SAFETY: a fresh poll record, pinned through its close callback.
+    let poll = Box::into_raw(Box::new(WritePoll {
+        handle: unsafe { mem::zeroed() },
+        socket: sock,
+        #[cfg(unix)]
+        _fd: fd,
+    }));
+    // SAFETY: the live stream and its watch are on the same loop.
+    let status = unsafe {
+        #[cfg(unix)]
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&(*poll)._fd);
+        uv::uv_poll_init_socket((*sock).event_loop, &raw mut (*poll).handle, fd)
+    };
+    if status < 0 {
+        // SAFETY: libuv has no reference to a watch it refused to initialize.
+        unsafe { drop(Box::from_raw(poll)) };
+        return status;
+    }
+    // SAFETY: an initialized poll; `set_ref` below mirrors the owner's liveness.
+    unsafe {
+        (*sock).write_poll.set(poll);
+        if uv::uv_has_ref(handle(sock)) == 0 {
+            uv::uv_unref(poll.cast());
+        }
+    }
+    // SAFETY: the watch remains live through its callback.
+    let status = unsafe { uv::uv_poll_start(poll.cast(), uv::uv_poll_event_UV_WRITABLE as c_int, Some(direct_writable)) };
+    if status < 0 {
+        stop_write_poll(sock);
+    }
+    status
+}
+
+/// Attempts to send bytes without buffering the unsent suffix. A short write
+/// arms one writable notification so the caller can retry with the remainder.
+pub(super) fn write_direct(sock: *mut Socket, bytes: &[u8]) -> c_int {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let status = try_write(sock, bytes);
+    let count = match status {
+        n if n >= 0 => n,
+        uv::uv_errno_t_UV_EAGAIN => 0,
+        error => return error,
+    };
+    if (count as usize) < bytes.len() {
+        let status = start_write_poll(sock);
+        if status < 0 {
+            if count == 0 {
+                return status;
+            }
+            // The caller already owns the accepted count; report the failed poll
+            // at the next dispatch rather than losing that count.
+            push_event(sock, Event::Writable(status));
+        }
+    }
+    count
+}
+
+fn try_write(sock: *mut Socket, bytes: &[u8]) -> c_int {
+    let count = bytes.len().min(c_int::MAX as usize);
+    // SAFETY: the live span is borrowed only for this synchronous libuv call.
+    unsafe {
+        let buf = uv::uv_buf_init(bytes.as_ptr().cast_mut().cast(), count as u32);
+        uv::uv_try_write(stream(sock), &buf, 1)
+    }
+}
+
+/// Shuts down the receiving side without affecting pending writes.
+pub(super) fn shutdown_read(sock: *mut Socket) {
+    read_stop(sock);
+    #[cfg(unix)]
+    {
+        let fd = fileno(sock);
+        // SAFETY: libc only takes the FD by value.
+        unsafe { libc::shutdown(fd, libc::SHUT_RD) };
+    }
+}
+
 /// The immediate part of a stream write and whether the rest was submitted to
 /// libuv. A synchronous write generates no `Written` event.
 pub(super) struct WriteResult {
@@ -343,12 +489,7 @@ pub(super) fn write(sock: *mut Socket, bytes: Cow<'_, [u8]>) -> WriteResult {
     // uv_try_write returns a (signed) int count. A short write must not
     // submit the same prefix a second time. libuv declines if a prior write
     // is queued, so this never bypasses it.
-    let first = bytes.len().min(c_int::MAX as usize);
-    // SAFETY: the live span is borrowed only for this synchronous libuv call.
-    let took = unsafe {
-        let buf = uv::uv_buf_init(bytes.as_ptr().cast_mut().cast(), first as u32);
-        uv::uv_try_write(stream(sock), &buf, 1)
-    };
+    let took = try_write(sock, &bytes);
     let written = match took {
         n if n >= 0 => n as usize,
         uv::uv_errno_t_UV_EAGAIN | uv::uv_errno_t_UV_ENOSYS => 0,
@@ -408,13 +549,15 @@ pub(super) fn shutdown(sock: *mut Socket) -> c_int {
 /// Closes `sock` at the loop's next turn (a TCP reset when `reset`); its close callback frees
 /// the record. Idempotent.
 pub(super) fn close(sock: *mut Socket, reset: bool) {
+    stop_write_poll(sock);
     // SAFETY: a live record; the close callback frees it once.
     unsafe {
-        if reset && (*sock).kind.get() == Kind::Tcp {
-            let _ = uv::uv_tcp_close_reset((&raw mut (*sock).handle).cast::<uv::uv_tcp_t>(), Some(free_record::<Socket>));
-        } else {
-            uv::uv_close(handle(sock), Some(free_record::<Socket>));
+        if reset && (*sock).kind.get() == Kind::Tcp
+            && uv::uv_tcp_close_reset((&raw mut (*sock).handle).cast::<uv::uv_tcp_t>(), Some(free_record::<Socket>)) == 0
+        {
+            return;
         }
+        uv::uv_close(handle(sock), Some(free_record::<Socket>));
     }
 }
 
@@ -422,7 +565,12 @@ pub(super) fn close(sock: *mut Socket, reset: bool) {
 pub(super) fn set_ref(sock: *mut Socket, referenced: bool) {
     // SAFETY: a live record.
     unsafe {
-        if referenced { uv::uv_ref(handle(sock)) } else { uv::uv_unref(handle(sock)) };
+        let set_ref = if referenced { uv::uv_ref } else { uv::uv_unref };
+        set_ref(handle(sock));
+        let poll = (*sock).write_poll.get();
+        if !poll.is_null() {
+            set_ref(poll.cast());
+        }
     }
 }
 
@@ -716,19 +864,62 @@ fn push_event(sock: *mut Socket, event: Event) {
 // The `internal:net` functions.
 // ---------------------------------------------------------------------------------------
 
-/// `listen(address, port, backlog, ipv6Only)`: a token for the bound listening TCP socket, or
-/// `-errno`. The server adopts it by passing the token to `_listen2`.
+/// libuv excludes Darwin from its load-balancing REUSEPORT flag. Bun uses
+/// Darwin's own SO_REUSEPORT semantics there, before letting libuv bind.
+#[cfg(target_os = "macos")]
+fn open_reused_tcp(sock: *mut Socket, ipv6: bool) -> c_int {
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+    let family = if ipv6 { libc::AF_INET6 } else { libc::AF_INET };
+    // SAFETY: the OS validates these scalar arguments and yields an owned fd.
+    let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return -errno();
+    }
+    // SAFETY: `socket` succeeded above.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let raw = fd.as_raw_fd();
+    // SAFETY: a live descriptor and scalar arguments. Do not leak it into exec.
+    if unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return -errno();
+    }
+    let status = set_socket_option(raw, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1);
+    if status < 0 {
+        return status;
+    }
+    // SAFETY: a fresh libuv TCP handle and a live matching stream descriptor.
+    let status = unsafe { uv::uv_tcp_open(handle(sock).cast(), raw) };
+    if status == 0 {
+        let _ = fd.into_raw_fd();
+    }
+    status
+}
+
+/// `listen(address, port, backlog, flags)`: a token for the bound TCP socket, or
+/// `-errno`. Flags `1` (also boolean `true`) and `2` select IPv6-only and REUSEPORT respectively.
 fn listen_native(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let address = text_arg(rt, arg(args, 0), "address")?;
     let port = port_arg(rt, arg(args, 1))?;
     let backlog = int_arg(rt, arg(args, 2), "backlog")?;
-    let ipv6_only = arg(args, 3) == Value::TRUE;
+    let flags = arg(args, 3);
+    let bits = if flags.is_int() { flags.as_int() } else { i64::from(flags == Value::TRUE) };
+    let ipv6_only = bits & 1 != 0;
+    let reuse_port = bits & 2 != 0;
     let event_loop = super::host::io_loop(vm_of(rt))?;
     let sock = match tcp(event_loop) {
         Ok(sock) => sock,
         Err(error) => return Ok(int_value(i64::from(error))),
     };
-    let bound = bind_tcp(sock, &address, port, ipv6_only, false);
+    #[cfg(target_os = "macos")]
+    if reuse_port {
+        let status = open_reused_tcp(sock, address.contains(':'));
+        if status < 0 {
+            close(sock, false);
+            return Ok(int_value(i64::from(status)));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let reuse_port = false;
+    let bound = bind_tcp(sock, &address, port, ipv6_only, reuse_port);
     if bound < 0 {
         close(sock, false);
         return Ok(int_value(i64::from(bound)));
@@ -938,7 +1129,7 @@ fn lookup_value(rt: &mut Rt, result: LookupResult) -> PyResult<Value> {
     })
 }
 
-/// Only `Bun.serve` requires a synchronous bind. libuv accepts a null loop in synchronous
+/// Bun's TCP and HTTP servers bind synchronously. libuv accepts a null loop in synchronous
 /// mode; the call uses no host state and releases the interpreter lock.
 fn lookup_sync(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let key = LookupKey::parse(rt, args)?;

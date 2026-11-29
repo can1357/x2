@@ -2401,13 +2401,21 @@ pub fn build_tree() -> Option<&'static BuildTree> {
 /// They are `_ssl`, `readline`, `_decimal` and the like. Found relative to the running binary first, so an
 /// installation copied away from the build tree keeps them.
 ///
-/// Candidates, in order, for each of the [`executable_bases`]: `<base>/lib-dynload`,
-/// `<base>/../lib/x2/lib-dynload` (an [`Install`]'s); else the [`build_tree`]'s
-/// ([`BuildTree::dynload`]).
+/// A Cargo executable in its checkout uses its build tree, which may have a separate build
+/// directory. Relocated executables look beside themselves first, then in their build tree.
 #[cfg(not(target_os = "emscripten"))]
 pub fn dynload_directory() -> Option<PathBuf> {
-    executable_bases()
-        .iter()
+    let bases = executable_bases();
+    let tree = build_tree();
+    if let Some(tree) = tree
+        && bases.iter().any(|base| {
+            base.starts_with(&tree.checkout) && base.file_name() == tree.profile.file_name()
+        })
+        && let Some(directory) = tree.dynload()
+    {
+        return Some(directory);
+    }
+    bases.iter()
         .flat_map(|base| {
             [
                 Some(base.join("lib-dynload")),
@@ -2416,7 +2424,7 @@ pub fn dynload_directory() -> Option<PathBuf> {
         })
         .flatten()
         .find(|candidate| candidate.is_dir())
-        .or_else(|| build_tree().and_then(BuildTree::dynload))
+        .or_else(|| tree.and_then(BuildTree::dynload))
 }
 
 /// Browser builds do not load native extension modules.

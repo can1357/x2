@@ -1,9 +1,13 @@
 // node:tls — OpenSSL drives the record layer; node:net owns descriptor readiness.
 // Using memory BIOs rather than taking over a descriptor also supports TLS inside an HTTPS proxy tunnel.
 import { Buffer } from "node:buffer";
+import { readFileSync } from "node:fs";
 import { Socket, Server as NetServer, _normalizeArgs, isIP } from "node:net";
+import { blobInternal } from "internal:blob";
 import { nextTick } from "internal:loop";
-import { codedError, invalidArgValue } from "internal:errors";
+import { codedError, invalidArgType, invalidArgValue } from "internal:errors";
+import { validateInt32 } from "internal:validators";
+import { type X509Certificate, x509FromNative, x509ToLegacyObject } from "internal:crypto/x509";
 import { lazyModule } from "internal:pyutil";
 import * as py from "py:builtins";
 
@@ -14,12 +18,28 @@ const tempfile: () => Dynamic = lazyModule("tempfile");
 const ipaddress: () => Dynamic = lazyModule("ipaddress");
 
 function pem(value: Dynamic): string {
+	if (typeof value === "string") return value;
 	if (Array.isArray(value)) return value.map(pem).join("\n");
-	return typeof value === "string" ? value : Buffer.from(value).toString("utf8");
+	const blob = blobInternal(value);
+	if (blob !== undefined) {
+		const chunks: Uint8Array[] = [];
+		for (const { store, offset, length } of blob.parts) {
+			const bytes = store.readSync(offset, length);
+			if (bytes !== null) { chunks.push(bytes); continue; }
+			const reference = store.reference;
+			if (reference === undefined) throw invalidArgType("certificate", ["string", "BufferSource", "BunFile"], value);
+			const file = readFileSync("path" in reference ? reference.path : reference.fd);
+			chunks.push(file.subarray(offset, offset + length));
+		}
+		return Buffer.concat(chunks).toString("utf8");
+	}
+	const view = tlsBytes("certificate", value, "utf8");
+	return Buffer.from(view.buffer, view.byteOffset, view.byteLength).toString("utf8");
 }
 
-function alpn(protocols: Dynamic): Uint8Array {
-	if (!Array.isArray(protocols)) return protocols;
+function alpn(protocols: Dynamic): Buffer {
+	if (typeof protocols === "string") return Buffer.from(protocols);
+	if (!Array.isArray(protocols)) return Buffer.from(tlsBytes("ALPNProtocols", protocols, "utf8"));
 	const chunks = [];
 	for (const protocol of protocols) {
 		const bytes = Buffer.from(protocol);
@@ -27,6 +47,17 @@ function alpn(protocols: Dynamic): Uint8Array {
 		chunks.push(Buffer.from([bytes.length]), bytes);
 	}
 	return Buffer.concat(chunks);
+}
+
+function withPemFile(text: string, use: (path: string) => void): void {
+	// The Python ssl APIs need paths. NamedTemporaryFile uses mode 0600 and
+	// unlinks the file on close, even if OpenSSL rejects the contents.
+	const file = tempfile().NamedTemporaryFile();
+	try {
+		file.write(Buffer.from(text));
+		file.flush();
+		use(file.name);
+	} finally { file.close(); }
 }
 
 export const DEFAULT_CIPHERS = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA";
@@ -45,8 +76,10 @@ function protocol(version: string): number {
 // Hosts and SNI are per SSLObject; only the protocol and verification policy belong here.
 // Bound the number of native CA stores retained by applications with varying policies.
 const contexts = new Map<string, Dynamic>();
-function context(opts: Dynamic, server: boolean): Dynamic {
-	const { ca, cert, key, passphrase, ALPNProtocols } = opts;
+
+/** Prepare the OpenSSL context before a socket connects or a listener binds. */
+export function createSecureContext(opts: Dynamic = {}, server = false): Dynamic {
+	const { ca, cert, key, passphrase, ALPNProtocols, crl, dhParamsFile, secureOptions, lowMemoryMode } = opts;
 	const requestCert = server && !!opts.requestCert;
 	const reject = opts.rejectUnauthorized !== false;
 	const min = protocol(opts.minVersion ?? DEFAULT_MIN_VERSION);
@@ -54,10 +87,10 @@ function context(opts: Dynamic, server: boolean): Dynamic {
 	const cipherList = opts.ciphers ?? DEFAULT_CIPHERS;
 	// Snapshot caller-owned wire bytes: even a SharedArrayBuffer mutation must not
 	// make the cached policy differ from the one installed in OpenSSL.
-	const protocols = ALPNProtocols instanceof Uint8Array ? Buffer.from(ALPNProtocols) : ALPNProtocols ? alpn(ALPNProtocols) : null;
+	const protocols = ALPNProtocols == null ? null : alpn(ALPNProtocols);
 	let cacheKey: string | undefined;
-	if (ca == null && cert == null && key == null && passphrase == null && typeof cipherList === "string" &&
-		(protocols === null || protocols instanceof Uint8Array)) {
+	if (ca == null && cert == null && key == null && passphrase == null && crl == null &&
+		dhParamsFile == null && secureOptions == null && !lowMemoryMode && typeof cipherList === "string") {
 		cacheKey = !server && reject && min === 0x303 && max === 0x304 && cipherList === DEFAULT_CIPHERS && protocols === null
 			? "" : JSON.stringify([server, requestCert, reject, min, max, cipherList === DEFAULT_CIPHERS ? null : cipherList, protocols?.toString("hex")]);
 		const cached = contexts.get(cacheKey);
@@ -86,16 +119,18 @@ function context(opts: Dynamic, server: boolean): Dynamic {
 	else if (suites.length) py.setattr(ctx, "minimum_version", protocol("TLSv1.3"));
 	else throw invalidArgValue("ciphers", cipherList);
 	if (protocols !== null) ctx._set_alpn_protocols(protocols);
+	if (secureOptions != null) {
+		if (typeof secureOptions !== "number") throw invalidArgType("secureOptions", "number", secureOptions);
+		if (!Number.isSafeInteger(secureOptions) || secureOptions < 0) throw invalidArgValue("secureOptions", secureOptions);
+	}
+	if (dhParamsFile != null) ctx.load_dh_params(dhParamsFile);
+	if (crl != null) withPemFile(pem(crl), path => ctx.load_verify_locations(path));
+	if (secureOptions != null || lowMemoryMode || crl != null) {
+		ctx._x2_context_options(BigInt(secureOptions ?? 0), !!lowMemoryMode, crl != null);
+	}
 	if (cert != null || key != null) {
-		// load_cert_chain requires paths. NamedTemporaryFile creates a private 0600 file
-		// atomically and unlinks it on close, including on parse/password errors.
-		const file = tempfile().NamedTemporaryFile();
-		try {
-			if (cert != null) file.write(Buffer.from(pem(cert) + "\n"));
-			if (key != null) file.write(Buffer.from(pem(key) + "\n"));
-			file.flush();
-			ctx.load_cert_chain(file.name, null, passphrase ?? "");
-		} finally { file.close(); }
+		const contents = `${cert == null ? "" : pem(cert)}\n${key == null ? "" : pem(key)}\n`;
+		withPemFile(contents, path => ctx.load_cert_chain(path, null, passphrase ?? ""));
 	}
 	if (cacheKey !== undefined) {
 		if (contexts.size >= 16) contexts.delete(contexts.keys().next().value);
@@ -106,7 +141,7 @@ function context(opts: Dynamic, server: boolean): Dynamic {
 
 // Python may supplement OpenSSL defaults with Linux fallback paths or Windows stores.
 const lib = ssl();
-const rootsContext = process.platform === "linux" || process.platform === "win32" ? lib.create_default_context() : context({}, false);
+const rootsContext = process.platform === "linux" || process.platform === "win32" ? lib.create_default_context() : createSecureContext();
 export const rootCertificates = Object.freeze(Array.from(rootsContext.get_ca_certs(true), cert => lib.DER_cert_to_PEM_cert(cert)));
 
 const verifyCodes: Dynamic = {
@@ -121,34 +156,16 @@ function tlsError(error: Dynamic): Error {
 	return error;
 }
 
-const nameLabels: Dynamic = { commonName: "CN", countryName: "C", stateOrProvinceName: "ST", localityName: "L", organizationName: "O", organizationalUnitName: "OU" };
-function nameFields(entries: Dynamic): Dynamic {
-	const obj = Object.create(null);
-	for (const group of entries) for (const pair of group) {
-		const name = nameLabels[pair[0]] ?? pair[0];
-		if (obj[name] === undefined) obj[name] = pair[1];
-		else if (Array.isArray(obj[name])) obj[name].push(pair[1]);
-		else obj[name] = [obj[name], pair[1]];
-	}
-	return obj;
+function tlsBytes(name: string, value: unknown, encoding: string): Uint8Array {
+	if (typeof value === "string") return Buffer.from(value, encoding);
+	if (value instanceof Uint8Array) return value;
+	if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+	if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) return new Uint8Array(value);
+	throw invalidArgType(name, ["string", "ArrayBuffer", "ArrayBufferView"], value);
 }
-function peerCertificate(handle: Dynamic): Dynamic {
-	const certs = handle._sslobj.get_unverified_chain();
-	if (!certs || !py.len(certs)) return {};
-	const leaf = certs[0];
-	const info = leaf.get_info();
-	const result: Dynamic = { subject: nameFields(info.subject), issuer: nameFields(info.issuer),
-		valid_from: info.notBefore, valid_to: info.notAfter, serialNumber: info.serialNumber, raw: Buffer.from(leaf.public_bytes(2)) };
-	const names = info.subjectAltName;
-	if (names) {
-		const fields = [];
-		for (const pair of names) {
-			const value = pair[1];
-			fields.push(`${pair[0]}:${/[,"\\\x00-\x1f\x7f]/.test(value) ? JSON.stringify(value) : value}`);
-		}
-		result.subjectaltname = fields.join(", ");
-	}
-	return result;
+
+function optionalBuffer(bytes: Dynamic): Buffer | undefined {
+	return bytes == null ? undefined : Buffer.from(bytes);
 }
 
 function dnsMatch(host: string, pattern: string): boolean {
@@ -203,6 +220,10 @@ export class TLSSocket extends Socket {
 	#output: Dynamic;
 	#options: Dynamic;
 	#server: boolean;
+	#requestCert: boolean;
+	#rejectUnauthorized: boolean;
+	#authorizationFailure: Error | null = null;
+	#renegotiating = false;
 	#blocked = false;
 	#driving = false;
 	#ended = false;
@@ -214,21 +235,21 @@ export class TLSSocket extends Socket {
 		super({ allowHalfOpen: options.allowHalfOpen, highWaterMark: options.highWaterMark, signal: options.signal });
 		this.#options = options;
 		this.#server = !!options.isServer;
+		this.#requestCert = !!options.requestCert;
+		this.#rejectUnauthorized = options.rejectUnauthorized !== false;
 		this.#raw = socket ?? new Socket({ allowHalfOpen: true });
 		this._parent = this.#raw;
 		const lib = ssl();
-		const sslContext = ctx ?? context(options, this.#server);
+		const sslContext = ctx ?? options.secureContext ?? createSecureContext(options, this.#server);
 		this.#input = lib.MemoryBIO();
 		this.#output = lib.MemoryBIO();
 		this.#engine = sslContext.wrap_bio(this.#input, this.#output, this.#server, this.#server ? null : options.servername || null);
+		if (this.#server && this.#requestCert && !this.#rejectUnauthorized) this.setVerifyMode(true, false);
+		if (!this.#server && options.session != null) this.setSession(options.session);
 		const raw = this.#raw;
 		raw.on("error", (e: Error) => this.destroy(e));
 		raw.on("timeout", () => this.emit("timeout"));
-		raw.on("data", (chunk: Uint8Array) => {
-			if (this.destroyed) return;
-			this.#input.write(chunk);
-			this.#drive();
-		});
+		raw.on("data", (chunk: Uint8Array) => this._feedInitialData(chunk));
 		raw.on("end", () => {
 			if (!this.destroyed && !this.#ended) { this.#input.write_eof(); this.#drive(); }
 		});
@@ -238,6 +259,13 @@ export class TLSSocket extends Socket {
 		raw.on("connect", () => { this.connecting = false; this.emit("connect"); this.#drive(); });
 		this.connecting = !!raw.connecting;
 		if (socket && !raw.connecting) nextTick(() => this.#drive());
+	}
+
+	/** Replay record bytes already read by the transport during a TLS upgrade. */
+	_feedInitialData(chunk: Uint8Array): void {
+		if (this.destroyed) return;
+		this.#input.write(chunk);
+		this.#drive();
 	}
 
 	#flush(cb?: Callback): void {
@@ -250,28 +278,31 @@ export class TLSSocket extends Socket {
 		if (this.#driving || this.destroyed || this.connecting || this.#ended) return;
 		this.#driving = true;
 		try {
-			if (this.secureConnecting) {
+			if (this.secureConnecting || this.#renegotiating) {
+				const initialHandshake = this.secureConnecting;
 				this.#engine.do_handshake();
 				this.#flush();
-				if (!this.#server || this.#options.requestCert) {
+				if (!this.#server || this.#requestCert) {
 					let error: Dynamic;
-					if (this.#options.rejectUnauthorized === false) {
+					if (!this.#rejectUnauthorized) {
 						const code = this.#engine._sslobj._x2_verify_result;
 						if (code) error = codedError(verificationCode(code), "Certificate chain verification failed");
 					}
 					if (!error && !this.#server) {
-						const name = this.#options.servername || this.#options.host || this.#raw._host || "localhost";
+						const name = this.getServername() || this.#options.host || this.#raw._host || "localhost";
 						error = (this.#options.checkServerIdentity ?? checkServerIdentity)(name, this.getPeerCertificate());
 					}
 					if (!error && this.#server && !this.#engine.getpeercert(true)) error = codedError("UNABLE_TO_GET_ISSUER_CERT", "Peer did not return a certificate");
-					if (error && this.#options.rejectUnauthorized !== false) { this.destroy(error); return; }
+					this.#authorizationFailure = error ?? null;
 					this.authorizationError = error?.code ?? null;
 					this.authorized = !error;
+					if (error && this.#rejectUnauthorized) { this.destroy(error); return; }
 				}
 				this.alpnProtocol = this.#engine.selected_alpn_protocol() || false;
 				this.secureConnecting = false;
+				this.#renegotiating = false;
 				this.emit("secure");
-				if (!this.#server) this.emit("secureConnect");
+				if (initialHandshake && !this.#server) this.emit("secureConnect");
 				const waiting = this.#waiting;
 				this.#waiting = undefined;
 				if (waiting) waiting();
@@ -283,14 +314,23 @@ export class TLSSocket extends Socket {
 				if (!this.push(data)) { this.#blocked = true; this.#raw.pause(); }
 			}
 		} catch (error) {
-			if (!(error instanceof ssl().SSLWantReadError)) this.destroy(tlsError(error));
+			if (!(error instanceof ssl().SSLWantReadError)) {
+				const failure = tlsError(error);
+				if (error instanceof ssl().SSLCertVerificationError) {
+					this.#authorizationFailure = failure;
+					this.authorizationError = error.verify_code === undefined ? null : verificationCode(error.verify_code);
+				}
+				this.#ended = true;
+				// OpenSSL may queue a fatal alert before reporting the handshake error.
+				this.#flush(() => this.destroy(failure));
+			}
 		} finally { this.#driving = false; if (!this.destroyed) this.#flush(); }
 	}
 	_read(): void {
 		if (this.#blocked) { this.#blocked = false; this.#raw.resume(); this.#drive(); }
 	}
 	_write(data: Dynamic, enc: string, cb: Callback): void {
-		if (this.secureConnecting) { this.#waiting = err => err ? cb(err) : this._write(data, enc, cb); return; }
+		if (this.secureConnecting || this.#renegotiating) { this.#waiting = err => err ? cb(err) : this._write(data, enc, cb); return; }
 		try {
 			const bytes = typeof data === "string" ? Buffer.from(data, enc) : data;
 			if (bytes.length) this.#sent += this.#engine.write(bytes);
@@ -301,7 +341,7 @@ export class TLSSocket extends Socket {
 		this._write(Buffer.concat(entries.map(entry => typeof entry.chunk === "string" ? Buffer.from(entry.chunk, entry.encoding) : entry.chunk)), "buffer", cb);
 	}
 	_final(cb: Callback): void {
-		if (this.secureConnecting) { this.#waiting = err => err ? cb(err) : this._final(cb); return; }
+		if (this.secureConnecting || this.#renegotiating) { this.#waiting = err => err ? cb(err) : this._final(cb); return; }
 		try { this.#engine.unwrap(); }
 		catch (err) { if (!(err instanceof ssl().SSLWantReadError)) { cb(tlsError(err)); return; } }
 		this.#flush(); this.#raw.end(cb);
@@ -329,9 +369,160 @@ export class TLSSocket extends Socket {
 	get remotePort(): Dynamic { return this.#raw.remotePort; }
 	get bytesRead(): number { return this.#received; }
 	get bytesWritten(): number { return this.#sent; }
-	getProtocol(): string | null { return this.#engine.version(); }
-	getCipher(): Dynamic { const c = this.#engine.cipher(); return c ? { name: c[0], version: c[1] } : null; }
-	getPeerCertificate(): Dynamic { return this.secureConnecting && !this.#engine.version() ? {} : peerCertificate(this.#engine); }
+	/** Negotiated protocol, or null until the handshake is complete. */
+	getProtocol(): string | null { return this.destroyed ? null : this.#engine.version(); }
+
+	/** Names and protocol of the negotiated TLS cipher suite. */
+	getCipher(): { name: string; standardName: string; version: string } | null {
+		const cipher = this.destroyed ? null : this.#engine._sslobj._x2_cipher();
+		return cipher == null ? null : { name: cipher[0], standardName: cipher[1], version: cipher[2] };
+	}
+
+	/** The verification error, including its code, on a permitted untrusted connection. */
+	getAuthorizationError(): Error | null { return this.#authorizationFailure; }
+
+	/** The locally selected certificate in Node's legacy certificate format. */
+	getCertificate(): Dynamic {
+		if (this.destroyed) return null;
+		return this.getX509Certificate()?.toLegacyObject() ?? {};
+	}
+
+	/** The peer certificate, optionally with the supplied issuer chain. */
+	getPeerCertificate(detailed = false): Dynamic {
+		if (this.destroyed) return null;
+		const cert = this.#peerX509(detailed);
+		return cert === undefined ? {} : x509ToLegacyObject(cert, detailed);
+	}
+
+	#peerX509(detailed: boolean): X509Certificate | undefined {
+		if (this.destroyed) return undefined;
+		const handle = this.#engine._sslobj;
+		const cert = handle._x2_certificate(true);
+		const chain = detailed && cert != null ? handle.get_unverified_chain() : null;
+		return cert == null ? undefined : x509FromNative(cert, chain == null ? undefined : chain);
+	}
+
+	/** The peer X.509 certificate and its available issuer certificates. */
+	getPeerX509Certificate(): X509Certificate | undefined { return this.#peerX509(true); }
+
+	/** The X.509 certificate selected locally for this TLS connection. */
+	getX509Certificate(): X509Certificate | undefined {
+		const cert = this.destroyed ? null : this.#engine._sslobj._x2_certificate(false);
+		return cert == null ? undefined : x509FromNative(cert);
+	}
+
+	/** The server name indicated on this TLS connection. */
+	getServername(): string | null {
+		return this.destroyed ? null : this.#engine._sslobj._x2_servername();
+	}
+
+	/** Sets the Server Name Indication for a client handshake. */
+	setServername(name: string): void {
+		if (typeof name !== "string") throw invalidArgType("servername", "string", name);
+		if (this.#server) throw codedError("ERR_TLS_SNI_FROM_SERVER", "Cannot issue SNI from a TLS server-side socket");
+		if (this.destroyed) return;
+		try { this.#engine._sslobj._x2_set_servername(name); }
+		catch (error) { throw tlsError(error); }
+	}
+
+	/** Exports bytes derived from the negotiated TLS session secrets. */
+	exportKeyingMaterial(length: number, label: string, context?: unknown): Buffer {
+		validateInt32(length, "length", 0);
+		if (typeof label !== "string") throw invalidArgType("label", "string", label);
+		if (this.secureConnecting || this.destroyed) throw codedError("ERR_TLS_INVALID_STATE", "TLS handshake is not complete");
+		const handle = this.#engine._sslobj;
+		try {
+			return Buffer.from(context === undefined ? handle._x2_export_keying_material(length, label)
+				: handle._x2_export_keying_material(length, label, tlsBytes("context", context, "utf8")));
+		} catch (error) { throw tlsError(error); }
+	}
+
+	/** The most recent TLS Finished message sent over this connection. */
+	getFinished(): Buffer | undefined {
+		return this.destroyed ? undefined : optionalBuffer(this.#engine._sslobj._x2_finished(false));
+	}
+
+	/** The most recent TLS Finished message received from the peer. */
+	getPeerFinished(): Buffer | undefined {
+		return this.destroyed ? undefined : optionalBuffer(this.#engine._sslobj._x2_finished(true));
+	}
+
+	/** Information on the temporary key used during a client handshake. */
+	getEphemeralKeyInfo(): { type?: string; size?: number; name?: string } | null {
+		if (this.#server || this.destroyed) return null;
+		const key = this.#engine._sslobj._x2_ephemeral_key_info();
+		if (key == null) return {};
+		return key[2] == null ? { type: key[0], size: key[1] } : { type: key[0], size: key[1], name: key[2] };
+	}
+
+	/** Signature algorithms shared with the peer, in negotiated preference order. */
+	getSharedSigalgs(): string[] {
+		return this.destroyed ? [] : Array.from(this.#engine._sslobj._x2_shared_sigalgs());
+	}
+
+	/** Serializes the TLS session so a new client can attempt resumption. */
+	getSession(): Buffer | undefined {
+		return this.destroyed ? undefined : optionalBuffer(this.#engine._sslobj._x2_session());
+	}
+
+	/** Offers a previously serialized session on the next client handshake. */
+	setSession(session: unknown): void {
+		const bytes = tlsBytes("session", session, "latin1");
+		if (this.destroyed) return;
+		try { this.#engine._sslobj._x2_set_session(bytes); }
+		catch (error) { throw tlsError(error); }
+	}
+
+	/** The session ticket supplied to a client for TLS resumption, when available. */
+	getTLSTicket(): Buffer | undefined {
+		return this.destroyed ? undefined : optionalBuffer(this.#engine._sslobj._x2_ticket());
+	}
+
+	/** Whether the handshake resumed an existing TLS session. */
+	isSessionReused(): boolean { return !this.destroyed && this.#engine.session_reused; }
+
+	/** Limits the plaintext size of TLS records sent by this connection. */
+	setMaxSendFragment(size: number): boolean {
+		validateInt32(size, "size");
+		return !this.destroyed && this.#engine._sslobj._x2_set_max_send_fragment(size);
+	}
+
+	/** Sets per-socket certificate policy without mutating a shared context. */
+	setVerifyMode(requestCert: boolean, rejectUnauthorized: boolean): void {
+		if (this.destroyed) return;
+		this.#requestCert = !!requestCert;
+		this.#rejectUnauthorized = !!rejectUnauthorized;
+		this.#engine._sslobj._x2_set_verify_mode(this.#requestCert, this.#rejectUnauthorized);
+	}
+
+	/** Replaces this socket's certificate, key and chain without changing its context. */
+	setKeyCert(options: Dynamic): void {
+		if (this.destroyed) return;
+		const context = options instanceof ssl().SSLContext ? options : createSecureContext(options, this.#server);
+		try { this.#engine._sslobj._x2_set_key_cert(context); }
+		catch (error) { throw tlsError(error); }
+	}
+
+	/** Forbids a peer from initiating TLS renegotiation. */
+	disableRenegotiation(): void {
+		if (!this.destroyed) this.#engine._sslobj._x2_disable_renegotiation();
+	}
+
+	/** Starts renegotiation on earlier TLS versions that support it. */
+	renegotiate(options: { requestCert?: boolean; rejectUnauthorized?: boolean } = {}, callback?: Callback): boolean {
+		if (this.destroyed || this.secureConnecting || this.#renegotiating) return false;
+		try {
+			this.#engine._sslobj._x2_renegotiate();
+			this.setVerifyMode(options.requestCert ?? this.#requestCert, options.rejectUnauthorized ?? this.#rejectUnauthorized);
+		} catch (error) {
+			if (callback) nextTick(callback, tlsError(error));
+			return false;
+		}
+		if (callback) this.once("secure", callback);
+		this.#renegotiating = true;
+		this.#drive();
+		return true;
+	}
 }
 
 export function connect(...args: Dynamic[]): TLSSocket {
@@ -350,7 +541,7 @@ export class Server extends NetServer {
 		if (typeof options === "function") { cb = options; options = {}; }
 		const opts = { ...options, isServer: true };
 		super({ ...opts, allowHalfOpen: true });
-		const ctx = context(opts, true);
+		const ctx = createSecureContext(opts, true);
 		if (cb) this.on("secureConnection", cb);
 		this.on("connection", (raw: Socket) => {
 			const tls = new TLSSocket(raw, opts, ctx);
@@ -362,4 +553,4 @@ export class Server extends NetServer {
 }
 export function createServer(options?: Dynamic, cb?: Dynamic): Server { return new Server(options, cb); }
 
-export default { connect, createServer, checkServerIdentity, Server, TLSSocket, DEFAULT_CIPHERS, DEFAULT_MIN_VERSION, DEFAULT_MAX_VERSION, rootCertificates };
+export default { connect, createServer, createSecureContext, checkServerIdentity, Server, TLSSocket, DEFAULT_CIPHERS, DEFAULT_MIN_VERSION, DEFAULT_MAX_VERSION, rootCertificates };

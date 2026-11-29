@@ -3418,7 +3418,10 @@ static PyGetSetDef ssl_getsetlist[] = {
     {NULL},            /* sentinel */
 };
 
+#include "_ssl/x2_tls.c"
+
 static PyMethodDef PySSLMethods[] = {
+    X2_TLS_METHODS
     _SSL__SSLSOCKET_DO_HANDSHAKE_METHODDEF
     _SSL__SSLSOCKET_USES_KTLS_FOR_SEND_METHODDEF
     _SSL__SSLSOCKET_USES_KTLS_FOR_RECV_METHODDEF
@@ -5919,6 +5922,7 @@ static PyGetSetDef context_getsetlist[] = {
 };
 
 static struct PyMethodDef context_methods[] = {
+    {"_x2_context_options", (PyCFunction)x2_tls_context_options, METH_VARARGS, NULL},
     _SSL__SSLCONTEXT__WRAP_SOCKET_METHODDEF
     _SSL__SSLCONTEXT__WRAP_BIO_METHODDEF
     _SSL__SSLCONTEXT_SET_CIPHERS_METHODDEF
