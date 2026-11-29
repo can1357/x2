@@ -815,6 +815,9 @@ pub(crate) struct State {
     /// Loop headers whose nest recording aborted or was retired: no trip is handed to them
     /// again.
     pub(crate) no_nest: HashSet<usize, BuildHasherDefault<WordHasher>>,
+    /// For a nest retired at a hot guard, the particular inner header where it exited.
+    /// An ordinary replacement root may still unroll other, stable inner loops.
+    failed_inner: WordMap<usize, usize>,
     /// Loop headers a recording of which was given up for an identity guard that is not
     /// loop invariant (`record::VARYING_IDENTITY`): they are recorded without such guards.
     pub(crate) no_apart: HashSet<usize, BuildHasherDefault<WordHasher>>,
@@ -1057,6 +1060,7 @@ impl Engine {
                 deferred: HashSet::default(),
                 nests: HashSet::default(),
                 no_nest: HashSet::default(),
+                failed_inner: WordMap::default(),
                 no_apart: HashSet::default(),
                 handed: WordMap::default(),
                 nest_waits: WordMap::default(),
@@ -1536,6 +1540,12 @@ impl Engine {
                 && runs >= SHORT_RUN_MIN_ENTRIES
                 && nanos / runs <= limit
         })
+    }
+
+    /// The unroll of `inner` inside `outer` already produced a root with a hot exit
+    /// inside that loop. A replacement root should link into it instead.
+    pub(crate) fn failed_inner(&self, outer: *const Ins, inner: *const Ins) -> bool {
+        self.state.borrow().failed_inner.get(&outer.addr()) == Some(&inner.addr())
     }
 
     /// Whether the anchor at `pc` will never start a trace again.
@@ -3147,6 +3157,7 @@ impl Engine {
             state.deferred.clear();
             state.nests.clear();
             state.no_nest.clear();
+            state.failed_inner.clear();
             state.no_apart.clear();
             state.handed.clear();
             state.nest_waits.clear();
@@ -3752,7 +3763,7 @@ impl Engine {
             crate::record::refuse_divisor(resume.addr());
         }
         // SAFETY: restore published this exit's live frame and its slots above.
-        if hot && unsafe { self.nest_left(&trace, snapshot, vm, state.base(), recordable) } {
+        if hot && let Some(inner) = unsafe { self.nest_left(&trace, snapshot, vm, state.base(), recordable) } {
             // A guard inside an unrolled loop of a flattened nest turned hot: the nest is
             // not one straight path, and side traces would multiply it. Its loops get their
             // own traces instead (ADR 0161).
@@ -3762,6 +3773,7 @@ impl Engine {
                 snapshot.pc,
                 snapshot.frames.len()
             ));
+            self.state.borrow_mut().failed_inner.insert(anchor.addr(), inner);
             self.retire(&trace, Abort("loop nest left its path"), false);
             self.nest_failed(anchor.addr());
         } else if hot
@@ -4334,7 +4346,7 @@ impl Engine {
         true
     }
 
-    /// True when the exit `snapshot` of the nest root `trace` shows that the nest is not one
+    /// The inner header at which `snapshot` shows the nest root `trace` is not one
     /// straight path: the exit is inside one of the short loops the nest unrolled (a loop
     /// that handed its trip on, [`Self::defer_to_enclosing`]), in the frame it leaves or in a
     /// frame below it. Its trip count or a branch in its body varies, and side traces there
@@ -4350,20 +4362,20 @@ impl Engine {
         vm: &VmThread,
         base: *mut Value,
         recordable: bool,
-    ) -> bool {
+    ) -> Option<usize> {
         if trace.kind != AnchorKind::Loop || trace.parent.is_some() {
-            return false;
+            return None;
         }
         let state = self.state.borrow();
         if !state.nests.contains(&trace.code.at(trace.anchor).addr()) {
-            return false;
+            return None;
         }
         // Dict layouts change as tables grow, independent of the inner loop's trip count.
         // Keep the unrolled sites separate and let the normal, bounded side-trace policy
         // handle a changed layout rather than combining all sites in a standalone loop.
         if recordable && !self.options.knobs().noside {
             if snapshot.dict_get_miss {
-                return false;
+                return None;
             }
             if snapshot.frames.is_empty() && snapshot.generators.is_empty() {
                 let dict_item = || {
@@ -4383,45 +4395,41 @@ impl Engine {
                         .or_else(|| objects::dict::base_slot(&vm.rt, value, slot))
                 };
                 if dict_item().is_some() {
-                    return false;
+                    return None;
                 }
             }
         }
-        // True when word `pc` of `code` is inside a loop that handed its trip on (the
+        // The header of the loop containing `pc` of `code` that handed its trip on (the
         // root's own loop apart).
         let in_short_loop = |code: Gc<Code>, pc: u32, own: Option<u32>| {
             let canon = code.canon();
             let mut at = 0_u32;
             while let Some(ins) = canon.get(at as usize) {
-                let Some(op) = ins.op() else {
-                    return false;
-                };
+                let op = ins.op()?;
                 if at >= pc
                     && let Some(header) = backward_target(code, at)
                     && header <= pc
                     && own != Some(header)
                     // (A fused `for a, b in …` loop trips after the `UNPACK` at its header.)
-                    && (state.deferred.contains(&code.at(header).addr())
-                        || state.deferred.contains(&code.at(header + 1).addr()))
+                    && let Some(inner) = [header, header + 1].into_iter()
+                        .map(|offset| code.at(offset).addr())
+                        .find(|inner| state.deferred.contains(inner))
                 {
-                    return true;
+                    return Some(inner);
                 }
                 at += 1 + op.x_words() as u32;
             }
-            false
+            None
         };
         // Each frame's position: where the frame above it returns to, the exit's pc for the
         // innermost.
         let mut code = trace.code;
         let mut own = Some(trace.anchor);
         for frame in &snapshot.frames {
-            if in_short_loop(code, frame.ret_pc.saturating_sub(1), own) {
-                return true;
+            if let Some(inner) = in_short_loop(code, frame.ret_pc.saturating_sub(1), own) {
+                return Some(inner);
             }
-            let Some(next) = frame.function.code() else {
-                return false;
-            };
-            code = next;
+            code = frame.function.code()?;
             own = None;
         }
         in_short_loop(code, snapshot.pc, own)

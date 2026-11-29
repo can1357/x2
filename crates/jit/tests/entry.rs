@@ -1435,6 +1435,43 @@ fn hot_exits_grow_side_traces() {
 }
 
 #[test]
+fn a_hot_exit_in_an_unrolled_range_makes_its_replacement_link_to_the_inner_loop() {
+    deep(|| {
+        let mut fixture = Fixture::with_builtins(
+            VmConfig { hot_func: u16::MAX, baseline: Baseline::Off, ..recording_config(Driver::Threaded) },
+            "\
+def f(n):
+    acc = 0
+    for i in range(25):
+        for j in range(6 + ((i & 3) * n)):
+            acc += i + j
+    return acc
+",
+        );
+        let expected = |n: i64| (0..25).flat_map(|i| {
+            (0..6 + (i & 3) * n).map(move |j| i + j)
+        }).sum::<i64>();
+        for _ in 0..5 {
+            assert_eq!(fixture.f(0), expected(0));
+        }
+        let engine = fixture.engine();
+        let code = fixture.code();
+        let headers = code.loops();
+        let outer = *headers.iter().min().expect("outer header");
+        let inner = *headers.iter().max().expect("inner header");
+        let original = engine.trace_at(code, outer).expect("stable nest root");
+        assert_eq!(engine.trace(original).unwrap().link_poll_target.get(), None);
+        for _ in 0..70 {
+            assert_eq!(fixture.f(1), expected(1));
+        }
+        let replacement = engine.trace_at(code, outer).expect("replacement root");
+        assert_ne!(replacement, original);
+        let inner_id = engine.trace_at(code, inner).expect("standalone inner loop");
+        assert_eq!(engine.trace(replacement).unwrap().link_poll_target.get(), Some(inner_id));
+    });
+}
+
+#[test]
 fn an_inlined_callee_links_at_its_compiled_scan_header() {
     deep(|| {
         let mut fixture = Fixture::with_source(

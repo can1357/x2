@@ -3661,8 +3661,16 @@ impl Recorder {
         let anchor = anchor && (backward || !self.continuation(vm, offset));
         // A root loop recording unrolls an inner loop whose trace runs only a few iterations
         // per entry, recording through its anchor (one trace for the loop nest).
+        // A failed nest's replacement is an ordinary root. Even when the iterator now has
+        // few items left, don't flatten the very loop whose hot exit retired that nest.
+        let failed_inner = backward && self.is_loop_root()
+            && (!self.frames.is_empty() || offset > self.header)
+            // SAFETY: the recording's thread has its engine registered for its life.
+            && unsafe { Engine::of(vm) }
+                .is_some_and(|engine| engine.failed_inner(self.start.pc, self.code.at(offset)));
         let short_inner = anchor
             && backward
+            && !failed_inner
             && self.frames.is_empty()
             && self.is_loop_root()
             && offset > self.header
@@ -3673,7 +3681,7 @@ impl Recorder {
         // short loops (nbody's `advance`) becomes one trace. That holds for the loops of a
         // function the loop calls, too (ADR 0161): every loop of an inlined callee is nested
         // in the trace's own.
-        let small_trip = backward
+        let small_trip = backward && !failed_inner
             && (self.is_loop_root() || (!self.frames.is_empty() && (self.entry || self.stitch)))
             && if self.frames.is_empty() {
                 // Only a loop nested in the trace's own (an enclosing loop is left, not
@@ -3828,7 +3836,7 @@ impl Recorder {
             && (self.side
                 || short_inner
                 || in_generator
-                || (self.is_loop_root()
+                || (self.is_loop_root() && !failed_inner
                     // SAFETY: the recording's thread has its engine registered for the
                     // recording's whole life.
                     && unsafe { Engine::of(vm) }
