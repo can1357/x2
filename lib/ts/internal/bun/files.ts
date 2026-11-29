@@ -5,6 +5,7 @@ import * as sys from "py:sys";
 import { closeSync, constants, fstatSync, openSync, promises as fs, statSync, Stats } from "node:fs";
 import * as io from "internal:spawn";
 import { FileSink } from "internal:bun/file-sink";
+import { archiveBytes } from "internal:bun/archive";
 import { systemError } from "internal:bun/errors";
 import { dirname } from "node:path";
 import { Blob, blobBytes, blobInternal, blobTypeOf, createBlobFromStore, UNKNOWN_FILE_SIZE, type BlobStore } from "internal:blob";
@@ -213,6 +214,8 @@ function writeTo(target: Target, data: Dynamic, options: Dynamic, method: string
 	if (data === null || data === undefined) throw codedError("ERR_INVALID_ARG_TYPE", `${method}(pathOrFdOrBlob, blob) expects a Blob-y thing to write`, TypeError);
 	if (typeof data === "string") return writeBytes(target, utf8(data), options);
 	if (ArrayBuffer.isView(data) || isAnyArrayBuffer(data)) return writeBytes(target, viewBytes(data), options);
+	const archive = archiveBytes(data);
+	if (archive !== undefined) return archive.then(bytes => writeBytes(target, bytes, options));
 	const blob = blobInternal(data);
 	if (blob !== undefined) {
 		const store = blob.parts.length === 1 ? blob.parts[0].store : undefined;

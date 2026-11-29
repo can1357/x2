@@ -13,6 +13,7 @@ import * as threading from "py:threading";
 import { Buffer } from "node:buffer";
 import { randomUUIDv5, randomUUIDv7 } from "internal:crypto/random";
 import { codedError } from "internal:errors";
+import { Archive } from "internal:bun/archive";
 import {
 	deflateSync, gunzipSync, gzipSync, inflateSync,
 	zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync,
@@ -166,7 +167,7 @@ function getMain(): unknown {
 }
 
 export {
-	$, CryptoHasher, deepEquals, deflateSync,
+	$, Archive, CryptoHasher, deepEquals, deflateSync,
 	escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, inflateSync,
 	JSONL, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
 	resolveSync, secrets, semver, serve, SHA256, spawn, spawnSync,
@@ -179,6 +180,7 @@ const Bun: Dynamic = {};
 const value = (writable: boolean, enumerable: boolean, v: unknown) => ({ value: v, writable, enumerable, configurable: false });
 const members: [PropertyKey, PropertyDescriptor][] = [
 	["$", value(true, true, $)],
+	["Archive", value(true, true, Archive)],
 	["CryptoHasher", value(true, true, CryptoHasher)],
 	["Glob", value(true, true, Glob)],
 	["SHA256", value(true, true, SHA256)],
