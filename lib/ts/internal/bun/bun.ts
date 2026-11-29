@@ -18,6 +18,7 @@ import {
 	deflateSync, gunzipSync, gzipSync, inflateSync,
 	zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync,
 } from "internal:bun/compression";
+import { Cookie, CookieMap } from "internal:bun/cookie";
 import { invalidArguments, outOfRange } from "internal:bun/errors";
 import { bunInspect, bunInspectTable } from "internal:bun/inspect";
 import { CryptoHasher } from "internal:bun/crypto-hasher";
@@ -168,7 +169,7 @@ function getMain(): unknown {
 }
 
 export {
-	$, Archive, CryptoHasher, deepEquals, deflateSync,
+	$, Archive, Cookie, CookieMap, CryptoHasher, deepEquals, deflateSync,
 	escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, inflateSync,
 	JSONL, markdown, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
 	resolveSync, secrets, semver, serve, SHA256, spawn, spawnSync,
@@ -182,6 +183,8 @@ const value = (writable: boolean, enumerable: boolean, v: unknown) => ({ value: 
 const members: [PropertyKey, PropertyDescriptor][] = [
 	["$", value(true, true, $)],
 	["Archive", value(true, true, Archive)],
+	["Cookie", value(false, true, Cookie)],
+	["CookieMap", value(false, true, CookieMap)],
 	["CryptoHasher", value(true, true, CryptoHasher)],
 	["Glob", value(true, true, Glob)],
 	["SHA256", value(true, true, SHA256)],
