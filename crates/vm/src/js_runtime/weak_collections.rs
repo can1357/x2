@@ -74,6 +74,10 @@ struct WeakTable {
     // per-read hashing or secondary allocation. UNBOUND is never a weak key.
     single: Cell<[Value; 2]>,
     entries: RefCell<Entries>,
+    // The `[key, value]` of `entries` a lookup last found: a receiver's private members are
+    // read one after another, each through this table. Every change of that entry or its
+    // removal (a delete, a sweep) updates or clears it; UNBOUND when none.
+    last: Cell<[Value; 2]>,
     // The largest capacity `entries` has reported: what its buckets hold. The reported
     // capacity drops with each tombstone a sweep leaves and recovers as inserts reuse them,
     // while the buckets never shrink, so accounting the live figure would note a change
@@ -96,6 +100,7 @@ impl Default for WeakTable {
         Self {
             single: Cell::new([Value::UNBOUND, Value::UNBOUND]),
             entries: RefCell::default(),
+            last: Cell::new([Value::UNBOUND, Value::UNBOUND]),
             reserved: Cell::new(0),
             touched: RefCell::default(),
             overflow: Cell::new(false),
@@ -107,8 +112,16 @@ impl WeakTable {
     #[inline]
     fn get(&self, key: Value) -> Option<Value> {
         let [single, value] = self.single.get();
-        if !single.is_unbound() && single == key { Some(value) }
-        else { self.entries.borrow().get(&key.to_bits()).copied() }
+        if !single.is_unbound() && single == key {
+            return Some(value);
+        }
+        let [last, value] = self.last.get();
+        if !last.is_unbound() && last == key {
+            return Some(value);
+        }
+        let value = self.entries.borrow().get(&key.to_bits()).copied()?;
+        self.last.set([key, value]);
+        Some(value)
     }
 
     /// Records a store of `key` into `entries`: its capacity ([`Self::reserved`]) and the
@@ -162,6 +175,7 @@ unsafe impl NativeObject for WeakTable {
     }
 
     fn sweep_dead_entries(&self, liveness: &Liveness<'_>) {
+        self.last.set([Value::UNBOUND, Value::UNBOUND]);
         let key = self.single.get()[0];
         if !key.is_unbound() && !liveness.is_live(key) {
             self.single.set([Value::UNBOUND, Value::UNBOUND]);
@@ -267,6 +281,7 @@ pub(crate) fn put(rt: &mut Rt, map: Value, key: Value, value: Value) -> PyResult
     } else {
         let mut entries = table.entries.borrow_mut();
         entries.insert(key.to_bits(), value);
+        table.last.set([key, value]);
         table.stored_entry(&entries, key);
     }
     stored(rt, map);
@@ -291,6 +306,7 @@ pub(super) fn trusted_insert(rt: &mut Rt, map: Value, key: Value, value: Value) 
                 Entry::Occupied(_) => return false,
                 Entry::Vacant(slot) => { slot.insert(value); }
             }
+            table.last.set([key, value]);
             table.stored_entry(&entries, key);
         }
     }
@@ -304,6 +320,9 @@ fn remove(rt: &mut Rt, map: Value, key: Value) -> PyResult<bool> {
     if !key.is_unbound() && table.single.get()[0] == key {
         table.single.set([Value::UNBOUND, Value::UNBOUND]);
         return Ok(true);
+    }
+    if table.last.get()[0] == key {
+        table.last.set([Value::UNBOUND, Value::UNBOUND]);
     }
     Ok(table.entries.borrow_mut().remove(&key.to_bits()).is_some())
 }
