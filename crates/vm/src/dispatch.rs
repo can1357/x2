@@ -80,7 +80,7 @@ use crate::frame::kbase_of;
 use crate::hot;
 #[cfg(not(target_family = "wasm"))]
 use crate::jit_api::{
-    self, EXIT_CONTINUE, EXIT_RAISE, JBASE, JENTER, JLOOP, JSTITCH, NOT_ENTERED, RESTART,
+    self, BaselineEntry, EXIT_CONTINUE, EXIT_RAISE, JBASE, JENTER, JLOOP, JSTITCH, NOT_ENTERED, RESTART,
 };
 use crate::operand::{Fast, Narrow, Operands, WideOps};
 use crate::ops;
@@ -498,7 +498,7 @@ unsafe fn trace_exit_floor(th: *mut Thread) -> Option<Anchor> {
     let base = vm.rt.th.base;
     let code = unsafe { crate::code::running_code_at(kbase_of(base)) };
     if code.baseline().is_null() { return None; }
-    let word = unsafe { jit_api::engine(th)?.resume_baseline(th)? };
+    let word = unsafe { jit_api::engine(th)?.resume_baseline(th, BaselineEntry::TraceExit)? };
     Some(entered(word))
 }
 
@@ -1822,30 +1822,46 @@ mod warm {
 /// `th` is a live `VmThread`'s thread; the frame at `base` is complete and `pc` is an
 /// instruction start of its function's code.
 pub unsafe fn execute(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
-    // A native entry can go straight from the C ABI to the installed entry slot. Avoid
-    // saving all the threaded-handler registers and immediately switching ABIs again.
-    // `claim` does ENTER, stack/recursion and slot-lifetime checks; a decline has run
-    // nothing. Never bypass an instrumented or replacement entry handler.
+    // A native entry can go straight from the C ABI to compiled code, without saving every
+    // threaded-handler register only to switch ABIs again: an anchored entry through its slot
+    // (`claim` does ENTER's work), and a bound JS callback whose function has a baseline
+    // record (promise jobs, timers, listeners, getters) through that record's compiled
+    // ENTER, as a compiled caller would. A decline has run nothing. Never bypass an
+    // instrumented or replacement entry handler.
     #[cfg(not(target_family = "wasm"))]
     unsafe {
         let vm = VmThread::from_thread_ptr(th);
-        if pc.read().op_byte() == JENTER
+        let byte = pc.read().op_byte();
+        let compiled_js = byte == Op::ENTER as u8 && {
+            let code = code::running_code_at(kbase_of(base));
+            !code.baseline().is_null() && code.has_flags(compiler::CodeFlags::JS)
+        };
+        if (byte == JENTER || compiled_js)
             && (*vm).match_key() == KEY_PLAIN
             && (*vm).config().driver == Driver::Threaded
             && (*th).pending_poll() & Thread::POLL_CPU_PROFILE == 0
             && core::ptr::fn_addr_eq(
-                (*(*vm).dispatch_table().add(JENTER as usize)).0,
-                THREADED[JENTER as usize].0,
+                (*(*vm).dispatch_table().add(usize::from(byte))).0,
+                THREADED[usize::from(byte)].0,
             )
-            && let Some(word) = jit_api::fast_enter(th, pc, base, kbase_of(base))
         {
-            return match word {
-                EXIT_CONTINUE => resume_activation(th, vm),
-                EXIT_RAISE => resume_raised(th, vm),
-                // A recording that started in the activation must not be suspended.
-                RESTART => resume_activation(th, vm),
-                _ => word,
+            let word = if compiled_js {
+                (*th).pc = pc;
+                (*th).base = base;
+                jit_api::engine(th).and_then(|engine| engine.resume_baseline(th, BaselineEntry::NativeCall))
+            } else {
+                jit_api::fast_enter(th, pc, base, kbase_of(base))
             };
+            if let Some(word) = word {
+                return match word {
+                    // The baseline body left for the interpreter at the published
+                    // instruction: run it there instead of offering it straight back.
+                    EXIT_CONTINUE | RESTART if compiled_js => run_activation(th, vm, (*th).pc, (*th).base),
+                    EXIT_CONTINUE | RESTART => resume_activation(th, vm),
+                    EXIT_RAISE => resume_raised(th, vm),
+                    _ => word,
+                };
+            }
         }
     }
     // SAFETY: no code ran on a declined fast entry.

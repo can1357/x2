@@ -1103,6 +1103,13 @@ hot-counter slot, indexed like the loop counters; `EntrySlot::pc` is checked). T
 publishes the slot at install (`publish_slot`; a colliding loop keeps the engine path), and
 takes it off at retirement and before every flush frees anything.
 
+A Rust callback into compiled JS can use the baseline function's `ENTER` even
+when word zero is still counting toward a trace. A resumed JS coroutine or
+generator instead enters at its saved instruction, with locals and the sent
+value already restored. This applies to successive jobs in the persistent async
+driver as well as a single `next()`. Neither route forces compilation or skips
+an installed trace or an instrumented dispatch handler.
+
 Both drivers' anchors in entering mode first try `jit_api::fast_enter`. It enters when all of
 these hold:
 - the slot exists, has `untimed > 0` and is not the declined anchor;

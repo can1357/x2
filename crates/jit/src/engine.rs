@@ -72,7 +72,7 @@ use vm::code::{Code, JitPolicy};
 use vm::frame::kbase_of;
 use vm::function::Function;
 use vm::jit_api::{
-    AnchorKind, CallbackLoopCoverage, CodeCounters, EXIT_CONTINUE, EXIT_RAISE, EntrySlot,
+    AnchorKind, BaselineEntry, CallbackLoopCoverage, CodeCounters, EXIT_CONTINUE, EXIT_RAISE, EntrySlot,
     JitEngine, NOT_ENTERED, PatchError, RESTART, RecordSink, patch_anchor, patch_baseline_anchor,
     unpatch_anchor,
 };
@@ -1468,14 +1468,15 @@ impl Engine {
         table[code.jit_slot_index(code.at(offset))].set(slot);
     }
 
-    /// Anchors the re-entry points of `code`'s baseline code (the return addresses of its
-    /// calls, `Tier::reentry_points`) that carry no anchor yet: an interpreted callee's
-    /// return continues in the caller's machine code, as a loop trip does at a header.
+    /// Publishes baseline slots at call returns and JS suspension continuations,
+    /// leaving any installed trace in control of its boundary.
     pub(crate) fn baseline_reentry(&self, tier: &crate::baseline::Tier, code: Gc<Code>) {
         if self.flush_pending.get() {
             return;
         }
-        for offset in tier.reentry_points(code) {
+        use crate::baseline::Reentry;
+        for point in tier.reentry_points(code) {
+            let offset = point.offset();
             if self
                 .state
                 .borrow()
@@ -1484,7 +1485,11 @@ impl Engine {
             {
                 continue;
             }
-            if let Some(slot) = tier.osr_slot(self, code, offset) {
+            let slot = match point {
+                Reentry::Return(_) => tier.osr_slot(self, code, offset),
+                Reentry::Resume(_) => tier.resume_slot(code, offset),
+            };
+            if let Some(slot) = slot {
                 self.baseline_anchor(code, offset, slot);
             }
         }
@@ -5359,9 +5364,9 @@ impl JitEngine for Engine {
         self.running() > self.parked.get()
     }
 
-    unsafe fn resume_baseline(&self, th: *mut Thread) -> Option<u64> {
+    unsafe fn resume_baseline(&self, th: *mut Thread, from: BaselineEntry) -> Option<u64> {
         if self.options.stress { return None; }
-        unsafe { self.baseline.as_ref()?.resume(th) }
+        unsafe { self.baseline.as_ref()?.resume(th, from) }
     }
 
     fn running_traces(&self) -> u32 {

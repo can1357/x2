@@ -204,6 +204,15 @@ pub const fn is_anchor(byte: u8) -> bool {
     byte >= JLOOP && byte <= JBASE
 }
 
+/// Whether a published baseline boundary needs the compiled ENTER or a restored body PC.
+#[derive(Clone, Copy)]
+pub enum BaselineEntry {
+    /// Rust has bound a new JS frame but has not run its ENTER.
+    NativeCall,
+    /// A trace has already materialized the interpreter frame.
+    TraceExit,
+}
+
 /// What the interpreter calls in a JIT engine; see the module docs.
 pub trait JitEngine {
     /// A loop's hot counter tripped: the back edge at `latch` reached the header `header` of
@@ -270,13 +279,12 @@ pub trait JitEngine {
         0
     }
 
-    /// Runs the baseline body at an already-materialized instruction boundary after
-    /// leaving a trace. No ENTER/argument setup is performed. `None` declines without
-    /// touching the frame.
+    /// Enters installed baseline code at a fresh callback's ENTER or a trace exit's
+    /// saved instruction. `None` declines without executing guest code.
     ///
     /// # Safety
     /// `th` owns the complete published frame at its `pc` and `base`.
-    unsafe fn resume_baseline(&self, _th: *mut Thread) -> Option<u64> { None }
+    unsafe fn resume_baseline(&self, _th: *mut Thread, _from: BaselineEntry) -> Option<u64> { None }
 
     /// Drops the traces whose weakly held constants died in the collection that `liveness`
     /// describes, before anything is freed; must not allocate or run Python.

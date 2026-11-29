@@ -130,6 +130,22 @@ fn measure_empty_loop_by_tier() {
 }
 
 #[test]
+fn compiled_callbacks_and_await_continuations_keep_their_frames() {
+    // With traces on, word 0 keeps counting toward an entry trace; without them a loop trip
+    // compiles a function whose entry was never anchored.
+    run(
+        "host-entry.js",
+        &["--jit=on", "--baseline=on", "--baseline-hotfunc=8", "--hot-func=60000", "--jit-hotloop=60000"],
+        &["traced"],
+    );
+    run(
+        "host-entry.js",
+        &["--jit=off", "--baseline=on", "--baseline-hotfunc=8", "--hot-loop=8"],
+        &["floor"],
+    );
+}
+
+#[test]
 fn assemble_and_patch_javascript_instruction() {
     let module = ts::compile_module(
         "function change(a, b) { return a + b; }",

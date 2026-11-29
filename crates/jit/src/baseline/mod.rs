@@ -40,7 +40,7 @@ use vm::code::Code;
 use vm::cpu_profile::Charge;
 use vm::dunder::iter_rows;
 use vm::frame::kbase_of;
-use vm::jit_api::{EnterFn, EntrySlot, JitEngine, NOT_ENTERED, STEP_EXIT, x2_jit_step};
+use vm::jit_api::{BaselineEntry, EnterFn, EntrySlot, JitEngine, NOT_ENTERED, STEP_EXIT, x2_jit_step};
 
 use crate::mcode::{CODE_ALIGN, McodeArea};
 
@@ -199,9 +199,8 @@ pub struct Record {
     recompiles: Cell<u8>,
     /// The execution copy's opcode bytes the current machine code was compiled from.
     compiled_from: RefCell<Box<[u8]>>,
-    /// The word offsets after call instructions whose instruction has a template in the
-    /// current machine code: an interpreted callee's return re-enters there.
-    reentry: RefCell<Box<[u32]>>,
+    /// Boundaries at which a return or async resumption can enter this record.
+    reentry: RefCell<Box<[Reentry]>>,
     /// The instructions the current machine code runs as generic steps (word, opcode): a
     /// loop trip of compiled code is judged by them before its header is anchored.
     generic: RefCell<Box<[(usize, Op)]>>,
@@ -1201,7 +1200,7 @@ impl Tier {
             misses,
             recompiles: Cell::new(0),
             compiled_from: RefCell::new(exec),
-            reentry: RefCell::new(reentry_points(code.canon(), &assembled.generic)),
+            reentry: RefCell::new(reentry_points(code, &assembled.generic)),
             generic: RefCell::new(assembled.generic.into_boxed_slice()),
             entry_verdict: Cell::new(entry_verdict),
             #[cfg(target_arch = "aarch64")]
@@ -1357,11 +1356,11 @@ impl Tier {
         word
     }
 
-    /// Resume an interpreter-materialized frame at a trace exit. Look up the record
-    /// *now*: recompilation may have replaced its bytecode map while a trace ran.
+    /// Enter a bound callback or resume a trace exit using the current record:
+    /// recompilation may have replaced its entry and PC map.
     /// # Safety
     /// The interpreter published the complete frame at `(*th).pc` and `(*th).base`.
-    pub(super) unsafe fn resume(&self, th: *mut Thread) -> Option<u64> {
+    pub(super) unsafe fn resume(&self, th: *mut Thread, from: BaselineEntry) -> Option<u64> {
         let vm = unsafe { VmThread::from_thread_ref(th) };
         if !vm.baseline_allowed || self.shared.flush_pending.get() || self.shared.stress {
             return None;
@@ -1374,13 +1373,27 @@ impl Tier {
         // A side recording, entry, stitch or installed loop anchor has priority.
         // In particular don't mask decline_once at a trace's own failing anchor.
         if vm::jit_api::is_anchor(unsafe { pc.read() }.op_byte()) { return None; }
-        let offset = code.offset_of(pc)? as usize;
-        let at = *record.map_storage.get(offset)?;
-        if at == 0 || base.wrapping_add(record.slot.extent.get() as usize) > vm.rt.th.stack_end {
-            return None;
-        }
-        if self.dump { self.resumes.set(self.resumes.get() + 1); }
-        let target = record.start.wrapping_add(at as usize);
+        if base.wrapping_add(record.slot.extent.get() as usize) > vm.rt.th.stack_end { return None; }
+        let target = match from {
+            BaselineEntry::NativeCall => {
+                debug_assert_eq!(pc, record.words);
+                // Like a compiled caller, run ENTER itself: it clears fresh locals
+                // and continues counting toward an entry trace. A trace immediately
+                // after ENTER still gets first refusal via ordinary dispatch.
+                if matches!(unsafe { pc.add(1).read() }.op_byte(), vm::jit_api::JLOOP | vm::jit_api::JSTITCH) {
+                    return None;
+                }
+                record.slot.entries.set(record.slot.entries.get() + 1);
+                record.entry
+            }
+            BaselineEntry::TraceExit => {
+                let offset = code.offset_of(pc)? as usize;
+                let at = *record.map_storage.get(offset)?;
+                if at == 0 { return None; }
+                if self.dump { self.resumes.set(self.resumes.get() + 1); }
+                record.start.wrapping_add(at as usize)
+            }
+        };
         let enter = record.slot.enter;
         // The trampoline increments the area's running count before entering mcode;
         // don't hold a borrow of the record through reentry or capacity eviction.
@@ -1455,7 +1468,7 @@ impl Tier {
         record.len = assembled.bytes.len();
         record.hot = assembled.hot;
         record.pool = assembled.pool;
-        *record.reentry.get_mut() = reentry_points(code.canon(), &assembled.generic);
+        *record.reentry.get_mut() = reentry_points(code, &assembled.generic);
         *record.generic.get_mut() = assembled.generic.into_boxed_slice();
         #[cfg(target_arch = "aarch64")]
         {
@@ -1469,14 +1482,20 @@ impl Tier {
         true
     }
 
-    /// The re-entry points of `code`'s machine code ([`Record::reentry`]): word offsets after
-    /// call instructions, where the engine anchors the tier's slots ([`Self::osr_slot`]).
-    pub fn reentry_points(&self, code: Gc<Code>) -> Vec<u32> {
+    /// Return and async-resume boundaries where the engine can publish slots.
+    pub(super) fn reentry_points(&self, code: Gc<Code>) -> Vec<Reentry> {
         self.state
             .borrow()
             .records
             .get(&code.as_ptr().addr())
             .map_or_else(Vec::new, |record| record.reentry.borrow().to_vec())
+    }
+
+    /// PC-map entry for an already restored frame, including the next job in the
+    /// persistent async driver. No ENTER, loop trip or compilation on resumption.
+    pub(super) fn resume_slot(&self, code: Gc<Code>, offset: u32) -> Option<*const EntrySlot> {
+        if crate::engine::anchorless(code, offset) { return None; }
+        self.body_slot(code, offset)
     }
 
     /// The entry slot at word `offset` of `code` (a loop header, or a re-entry point after a
@@ -1494,18 +1513,18 @@ impl Tier {
         if crate::engine::anchorless(code, offset) || (!self.always && yields_at_once(code, offset as usize)) {
             return None;
         }
-        let entry = self.compile_for(engine, code, Caller::Loop(offset), false)?;
-        self.body_slot(code, offset, entry)
+        self.compile_for(engine, code, Caller::Loop(offset), false)?;
+        self.body_slot(code, offset)
     }
 
     /// Compile a hot floor without replacing a trace entry. Word one is reached only
     /// after ENTER performed its normal stack checks, clears and counter trip.
     pub(super) fn floor_slot(&self, engine: &dyn JitEngine, code: Gc<Code>) -> Option<*const EntrySlot> {
-        let entry = self.compile_for(engine, code, Caller::Floor, false)?;
-        self.body_slot(code, 1, entry)
+        self.compile_for(engine, code, Caller::Floor, false)?;
+        self.body_slot(code, 1)
     }
 
-    fn body_slot(&self, code: Gc<Code>, offset: u32, entry: *const EntrySlot) -> Option<*const EntrySlot> {
+    fn body_slot(&self, code: Gc<Code>, offset: u32) -> Option<*const EntrySlot> {
         let state = self.state.borrow();
         let record = state.records.get(&code.as_ptr().addr())?;
         let pc = code.at(offset);
@@ -1520,8 +1539,7 @@ impl Tier {
         if at == 0 {
             return None;
         }
-        // SAFETY: the entry slot is the live record's.
-        let entry = unsafe { &*entry };
+        let entry = &record.slot;
         let slot = Box::new(EntrySlot {
             pc,
             mcode: record.start.wrapping_add(at as usize),
@@ -1720,7 +1738,7 @@ impl Tier {
             generic: generic.iter().map(|&(word, op)| (word, op.name())).collect(),
             misses: record.misses.get() as usize,
             recompiles: usize::from(record.recompiles.get()),
-            reentry: reentry.to_vec(),
+            reentry: reentry.iter().map(|point| point.offset()).collect(),
         }))
     }
 
@@ -1879,17 +1897,49 @@ fn yields_at_once(code: Gc<Code>, offset: usize) -> bool {
     false
 }
 
-/// The re-entry points of code compiled with the generic instructions `generic`: the return
-/// addresses of its calls ([`return_pcs`]) whose instruction has a template, so an anchor
-/// there costs compiled code nothing.
-fn reentry_points(canon: &[Ins], generic: &[(usize, Op)]) -> Box<[u32]> {
+/// Why control can arrive at a compiled instruction from the interpreter.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Reentry {
+    Return(u32),
+    Resume(u32),
+}
+
+impl Reentry {
+    pub(super) const fn offset(self) -> u32 {
+        match self {
+            Self::Return(pc) | Self::Resume(pc) => pc,
+        }
+    }
+}
+
+/// Returns with templates, and the actual saved PCs of JS suspensions.
+fn reentry_points(code: Gc<Code>, generic: &[(usize, Op)]) -> Box<[Reentry]> {
+    let canon = code.canon();
     let generic: HashSet<usize> = generic.iter().map(|&(pc, _)| pc).collect();
-    return_pcs(canon)
-        .into_iter()
-        .enumerate()
-        .filter(|&(pc, follows)| follows && !generic.contains(&pc))
-        .filter_map(|(pc, _)| u32::try_from(pc).ok())
-        .collect()
+    let resumable = code.is_resumable() && code.has_flags(compiler::CodeFlags::JS);
+    let mut points = Vec::new();
+    let mut pc = 0;
+    while let Some(&word) = canon.get(pc) {
+        let Some(len) = instruction_len(canon, pc) else { break };
+        let core = canon[pc + word.prefix_words()];
+        pc += len;
+        if pc >= canon.len() { break; }
+        if resumable && core.op() == Some(Op::YIELD) {
+            points.push(Reentry::Resume(pc as u32));
+            // The raw-item job has already unpacked the iterator result and skips
+            // the single-word JMP after this particular suspension.
+            if matches!(core.c() as u32, compiler::opflags::YIELD_JS_AWAIT_CALL_ITEM | compiler::opflags::YIELD_JS_AWAIT_NEXT_ITEM)
+                && canon[pc].op() == Some(Op::JMP) && pc + 1 < canon.len()
+            {
+                points.push(Reentry::Resume((pc + 1) as u32));
+            }
+        } else if matches!(core.op(), Some(Op::CALL | Op::CALL_KW | Op::CALL_METHOD | Op::CALL_EX))
+            && !generic.contains(&pc)
+        {
+            points.push(Reentry::Return(pc as u32));
+        }
+    }
+    points.into_boxed_slice()
 }
 
 /// The word ranges of `canon`'s loops: from each backward jump's target to the jump.
