@@ -353,9 +353,9 @@ pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bo
             // lookbehind consumes none): with none left there is no match to search for.
             if !sticky
                 && let Input::Latin1(bytes) = input
-                && let Some(mask) = native.as_ref().and_then(|native| native.analysis().start_bytes.as_ref())
+                && let Some(native) = native
             {
-                from += bytes.get(from..)?.iter().position(|&b| mask[usize::from(b >> 6)] & (1 << (b & 63)) != 0)?;
+                from = native.next_start(bytes, from)?;
             }
             if let Some(native) = native
                 && input.encoding().is_fixed_width()

@@ -330,6 +330,34 @@ impl CompiledRegex {
         } else { None }
     }
 
+    /// The first position at or after `from` where a match in the byte subject `bytes` can
+    /// start, found by searching for the pattern's leading bytes ([`analysis::Analysis`]'s
+    /// `start_bytes`, which a lookbehind does not affect: a match begins with a byte it
+    /// consumes). `None` when none is left; `from` when the leading bytes are unknown or
+    /// more than three.
+    pub fn next_start(&self, bytes: &[u8], from: usize) -> Option<usize> {
+        let Some(mask) = &self.analysis.start_bytes else { return Some(from) };
+        let mut members = [0u8; 3];
+        let mut count = 0;
+        for (word, &bits) in mask.iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let Some(slot) = members.get_mut(count) else { return Some(from) };
+                *slot = (word * 64 + bits.trailing_zeros() as usize) as u8;
+                count += 1;
+                bits &= bits - 1;
+            }
+        }
+        let rest = bytes.get(from..)?;
+        let at = match members[..count] {
+            [a] => memchr::memchr(a, rest),
+            [a, b] => memchr::memchr2(a, b, rest),
+            [a, b, c] => memchr::memchr3(a, b, c, rest),
+            _ => return Some(from),
+        }?;
+        Some(from + at)
+    }
+
     /// Visit non-overlapping whole matches in a byte subject, starting at zero. An empty
     /// match advances one byte; an anchored (sticky) search stops at the first miss.
     /// Capture registers remain private, so native execution can reuse them across matches.
