@@ -1113,6 +1113,42 @@ k K012 i64 KI64 7
 }
 
 #[test]
+fn word_offsets_reuse_only_dominating_same_length_checks_without_wrap() {
+    // An earlier (base + hi) bounds a later nonnegative (base + lo), but
+    // changing either SSA input invalidates the proof. At the extreme
+    // offsets with base=INT_MIN+1, base+hi is 0 but base+lo wraps to 1.
+    for (hi, lo, later_len, later_base, nonnegative, covered) in [
+        (2, 1, 2, 4, true, true),
+        (1, 2, 2, 4, true, false),
+        (2, 1, 12, 4, true, false),
+        (2, 1, 2, 5, true, false),
+        (2, 1, 2, 4, false, false),
+        (Value::INT_MAX, Value::INT_MIN, 2, 4, true, false),
+    ] {
+        let ge = if nonnegative { "0013 > nil GE 0010 K008\n" } else { "" };
+        let mut buf = parse(&trace(&format!("k K004 int KINT {hi}
+k K006 int KINT {lo}
+k K008 i64 KI64 0
+"), &format!("0002 i64 XLOAD 0000 #0x3
+0003 i64 XLOAD 0001 #0x3
+0004 > int SLOAD #0 #0x1
+0005 > int SLOAD #1 #0x1
+0006 int ADD 0004 K004
+0007 i64 CONV 0006 int.i64
+0008 > nil ABC 0002 0007
+0009 int ADD {later_base:04} K006
+0010 i64 CONV 0009 int.i64
+0011 nil XSTORE 0000 0003
+0012 i64 XLOAD 0000 #0x3
+{ge}"))).unwrap();
+        let len = IrRef(crate::ir::REF_BIAS + later_len);
+        let index = IrRef(crate::ir::REF_BIAS + 10);
+        let result = Opt::new().emit(&mut buf, IrOp::ABC, IrType::NIL.guarded(), len.0, index.0).unwrap();
+        assert_eq!(result == super::Folded::Drop, covered, "{hi}, {lo}, {later_len}, {later_base}");
+    }
+}
+
+#[test]
 fn an_existing_remainder_supplies_bounds_before_divisor_lowering() {
     let mut buf = parse(&trace(
         "k K004 i64 KI64 5\n",

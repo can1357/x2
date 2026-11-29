@@ -1595,6 +1595,56 @@ fn abc_fwd(cx: &mut Fold<'_>) -> Fx {
     Fx::Next
 }
 
+/// Split a widened payload into its base and a constant offset, modulo the int
+/// payload width. Don't look through pre-roll definitions when folding the body.
+fn index_offset(buf: &IrBuf, index: IrRef, lp: IrRef) -> Option<(IrRef, i64)> {
+    if index <= lp || index.is_const() {
+        return None;
+    }
+    let conv = buf.ins(index);
+    if conv.op() != IrOp::CONV || conv.op2 != conv_mode(IrType::INT, IrType::I64) {
+        return None;
+    }
+    let key = conv.ref1();
+    if key > lp {
+        let ins = buf.ins(key);
+        let k = |r| super::narrow::integer_constant(buf, r);
+        let pair = match ins.op() {
+            IrOp::ADD | IrOp::ADDOV => k(ins.ref2()).map(|d| (ins.ref1(), d))
+                .or_else(|| k(ins.ref1()).map(|d| (ins.ref2(), d))),
+            IrOp::SUB | IrOp::SUBOV => k(ins.ref2()).map(|d| (ins.ref1(), -d)),
+            _ => None,
+        };
+        if let Some(pair) = pair {
+            return Some(pair);
+        }
+    }
+    Some((key, 0))
+}
+
+/// A nonnegative widened int index also fits if a higher offset from the same
+/// base passed the *same length*. The offset distance is at most INT_MAX:
+/// starting at the nonnegative index and adding that distance cannot wrap
+/// through an entire payload. Crossing the sign bit only makes the earlier
+/// index larger in the unsigned order used by ABC.
+fn earlier_offset_covers(cx: &Fold<'_>, len: IrRef, index: IrRef) -> bool {
+    let lp = cx.buf.chain(IrOp::LOOP);
+    let Some((base, offset)) = index_offset(cx.buf, index, lp) else { return false };
+    let floor = lp.max(len).max(base);
+    let mut r = cx.buf.chain(IrOp::ABC);
+    while r > floor {
+        let ins = cx.buf.ins(r);
+        if ins.ref1() == len
+            && let Some((other, d)) = index_offset(cx.buf, ins.ref2(), lp)
+            && other == base && (0..=Value::INT_MAX).contains(&(d - offset))
+        {
+            return true;
+        }
+        r = IrRef(ins.prev);
+    }
+    false
+}
+
 /// Prove an index is below the unsigned length from its producer or from dominating
 /// signed guards. The latter must prove both nonnegativity and the strict upper bound.
 fn abc_proven(cx: &mut Fold<'_>) -> Fx {
@@ -1625,6 +1675,9 @@ fn abc_proven(cx: &mut Fold<'_>) -> Fx {
     let wide = IrType::I64;
     if !has_bound(cx, index, wide, IrOp::GE, 0) {
         return Fx::Next;
+    }
+    if earlier_offset_covers(cx, len, index) {
+        return Fx::Drop;
     }
     if let Some(limit) = limit {
         return if has_bound(cx, index, wide, IrOp::LT, limit) {

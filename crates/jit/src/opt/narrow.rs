@@ -433,6 +433,17 @@ fn eval_interval(buf: &IrBuf, intervals: &[Interval], r: IrRef, width: Width) ->
     let b = || interval_of(buf, intervals, ins.ref2());
     let positive = || integer_constant(buf, ins.ref2()).filter(|&k| k > 0);
     let derived = match ins.op() {
+        // The smallest supported buffer word occupies four bytes.
+        // Empty and mismatched buffers return zero, not a negative sentinel.
+        IrOp::CALLL if ins.op2 == crate::helpers::BUFFER_LEN.0 => [0, (usize::MAX / 4) as i64],
+        IrOp::CONV if ins.op2 == conv_mode(IrType::I64, IrType::INT) && !ins.t.is_guard() => {
+            let [lo, hi] = a();
+            if lo < Value::INT_MIN || hi > Value::INT_MAX {
+                range
+            } else {
+                [lo, hi]
+            }
+        }
         IrOp::CONV
             if matches!(
                 conv_src(ins.op2).base(),
@@ -512,10 +523,44 @@ fn narrow_arithmetic(
                 intervals[i] = [lo.min(back[0]), hi.max(back[1])];
             }
         }
+        // Test the facts on entry, not the interval refined by this guard itself.
+        let redundant = guards.peek().filter(|b| b.at == r).is_some_and(|b| {
+            // bounds_of emits the upper bound first: x <= n, or x < n.
+            let hi = interval_of(buf, &intervals, b.x)[1];
+            let lo = interval_of(buf, &intervals, b.n)[0];
+            if hi < lo || (!b.strict && hi == lo) {
+                return true;
+            }
+            // Adjacent GE index, 0; ABC len, index with a nonnegative length:
+            // every negative index already fails the unsigned ABC. Never merge
+            // different exits or cross an intervening effect.
+            if op != IrOp::GE || integer_constant(buf, ins.ref2()) != Some(0)
+                || r.0 + 1 >= buf.nins().0
+            {
+                return false;
+            }
+            let next = IrRef(r.0 + 1);
+            let abc = buf.ins(next);
+            abc.op() == IrOp::ABC && abc.ref2() == ins.ref1()
+                && interval_of(buf, &intervals, abc.ref1())[0] >= 0
+                && buf.snapshot_at(r) == buf.snapshot_at(next)
+        });
         while let Some(&b) = guards.next_if(|b| b.at == r) {
             if !b.x.is_const() {
                 let i = usize::from(b.x.ins_number());
                 intervals[i] = guard_interval(buf, b, intervals[i]);
+                // Widening a shifted int preserves its mathematical value. Feed
+                // the guard back to the int used by subsequent offset arithmetic;
+                // a pre-roll conversion cannot describe a changing PHI operand.
+                let def = buf.ins(b.x);
+                if def.op() == IrOp::CONV && def.op2 == conv_mode(IrType::INT, IrType::I64)
+                    && !def.ref1().is_const()
+                    && (loop_ref.is_none_or(|lp| r < lp || b.x > lp)
+                        || (!def.t.is_phi() && !buf.ty(def.ref1()).is_phi()))
+                {
+                    let src = usize::from(def.ref1().ins_number());
+                    intervals[src] = intersect(intervals[src], intervals[i]).unwrap_or(intervals[src]);
+                }
             }
         }
         let i = usize::from(r.ins_number());
@@ -539,7 +584,7 @@ fn narrow_arithmetic(
                     interval_of(buf, &intervals, a),
                     interval_of(buf, &intervals, b),
                 );
-                if int && let Some(plain) = plain {
+                if let Some(plain) = plain {
                     let delta_proof = || {
                         let step = match op {
                             IrOp::ADDOV => kint(buf, b)
@@ -553,9 +598,8 @@ fn narrow_arithmetic(
                                 || counted(buf, loop_ref, r, x, delta)
                         })
                     };
-                    if ends[0] >= i128::from(Value::INT_MIN) && ends[1] <= i128::from(Value::INT_MAX)
-                        || delta_proof()
-                    {
+                    let [lo, hi] = range_of_type(t).map(i128::from);
+                    if ends[0] >= lo && ends[1] <= hi || int && delta_proof() {
                         replacement = Some(plain);
                     }
                 }
@@ -569,7 +613,10 @@ fn narrow_arithmetic(
             }
             _ => eval_interval(buf, &intervals, r, widths[i]),
         };
-        if let Some(op) = replacement && let Some(slot) = buf.ins_mut(r) {
+        if redundant && let Some(slot) = buf.ins_mut(r) {
+            *slot = crate::ir::IrIns::new(IrOp::NOP, IrType::NIL, 0, 0);
+            count += 1;
+        } else if let Some(op) = replacement && let Some(slot) = buf.ins_mut(r) {
             slot.o = op as u8;
             slot.t = slot.t.without(IrType::GUARD);
             count += 1;
@@ -742,15 +789,19 @@ fn eval_width(buf: &IrBuf, widths: &[Width], r: IrRef) -> Width {
             }
         }
         IrOp::CLZ | IrOp::CTZ => Width::U31,
-        IrOp::BNOT if t == IrType::I64 => match width_of(buf, widths, ins.ref1()) {
+        IrOp::BNOT => match width_of(buf, widths, ins.ref1()) {
             Width::I32 | Width::U31 => Width::I32,
             Width::Unknown => Width::Unknown,
+            _ if t == IrType::INT => Width::Int47,
             _ => Width::Any,
         },
-        IrOp::BAND | IrOp::BOR | IrOp::BXOR if t == IrType::I64 => {
+        IrOp::BAND | IrOp::BOR | IrOp::BXOR => {
             let a = width_of(buf, widths, ins.ref1());
             let b = width_of(buf, widths, ins.ref2());
-            Width::bitwise(ins.op(), a, b)
+            match Width::bitwise(ins.op(), a, b) {
+                Width::Any if t == IrType::INT => Width::Int47,
+                w => w,
+            }
         }
         IrOp::BSHR if t == IrType::I64 => {
             let a = width_of(buf, widths, ins.ref1());
@@ -1211,6 +1262,96 @@ snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
             let ins = buf.ins(IrRef(REF_BIAS + i));
             assert_eq!(ins.op(), expected, "instruction {i}");
             assert_eq!(ins.t.is_guard(), guarded, "instruction {i}");
+        }
+    }
+
+    #[test]
+    fn word_store_bounds_follow_sign_extension_and_payload_bits() {
+        let mut buf = parsed("trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 int KINT 1
+k K006 int KINT 4
+k K008 i64 KI64 -2147483648
+k K010 i64 KI64 2147483647
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 i32 XLOAD 0000 #0x2
+0003 int CONV 0002 i32.int
+0004 int BXOR 0003 K004
+0005 i64 CONV 0004 int.i64
+0006 > nil GE 0005 K008
+0007 > nil LE 0005 K010
+0008 > int MULOV 0004 K006
+0009 > i64 MULOV 0005 0005
+0010 > nil LE 0009 K010
+0011 u32 XLOAD 0001 #0x2
+0012 i64 CONV 0011 u32.i64
+0013 > i64 MULOV 0012 0012
+0014 > nil LE 0012 K010
+");
+        narrow(&mut buf);
+        verify(&buf, None).expect("narrowed word stores verify");
+        let op = |n| buf.op(IrRef(REF_BIAS + n));
+        assert_eq!([op(6), op(7), op(8), op(9)], [IrOp::NOP, IrOp::NOP, IrOp::MUL, IrOp::MUL]);
+        // A signed square need not fit i32; even i64 is too small for every unsigned square.
+        assert_eq!([op(10), op(13), op(14)], [IrOp::LE, IrOp::MULOV, IrOp::LE]);
+    }
+
+    #[test]
+    fn word_guards_on_a_cached_widening_do_not_constrain_its_carried_input() {
+        let mut buf = parsed("trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 i64 KI64 0
+k K006 int KINT 0
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > + int SLOAD #0 #0x1
+0003 i64 CONV 0002 int.i64
+snap 1 ins 0004 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ 0:0002 ]
+0004 > nil LOOP
+0005 > nil GE 0003 K004
+0006 > nil GE 0002 K006
+0007 + int BNOT 0002
+0008 int PHI 0002 0007
+");
+        narrow(&mut buf);
+        verify(&buf, None).expect("narrowed loop verifies");
+        assert_eq!(buf.op(IrRef(REF_BIAS + 6)), IrOp::GE);
+    }
+
+    #[test]
+    fn word_index_sign_and_abc_merge_only_at_the_same_exit() {
+        for (len, between, abc, expected) in [
+            ("u32 XLOAD 0000 #0x2", "", "0006", IrOp::NOP),
+            ("i32 XLOAD 0000 #0x2", "", "0006", IrOp::GE),
+            ("u32 XLOAD 0000 #0x2", "snap 1 ins 0006 pc 1 top 0 depth 0 flags 0 count 0 mcofs 0 [ ]\n", "0006", IrOp::GE),
+            ("u32 XLOAD 0000 #0x2", "0006 nil XSTORE 0000 0004\n", "0007", IrOp::GE),
+        ] {
+            let ty = &len[..3];
+            let mut buf = parsed(&format!("trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 i64 KI64 0
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 0 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 {len}
+0003 i64 CONV 0002 {ty}.i64
+0004 i64 XLOAD 0001 #0x3
+0005 > nil GE 0004 K004
+{between}{abc} > nil ABC 0003 0004
+"));
+            narrow(&mut buf);
+            verify(&buf, None).expect("narrowed bounds verify");
+            assert_eq!(buf.op(IrRef(REF_BIAS + 5)), expected);
+            assert_eq!(buf.op(buf.inst_refs().last().unwrap()), IrOp::ABC);
         }
     }
 
