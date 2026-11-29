@@ -1,13 +1,13 @@
 //! Typed arrays (`ECMAScript` integer-indexed exotic objects) of every class, subclasses such
 //! as Node's `Buffer` included: numeric keys never consult the class or its prototypes.
 //!
-//! Fixed-length views of the 8-, 16- and 32-bit integer kinds and `Float64Array` read and write
+//! Fixed-length views of the 8-, 16- and 32-bit integer kinds and the 32- and 64-bit floats read and write
 //! their elements in native code: a class guard fixes the payload layout and the element kind,
 //! a flags guard excludes length-tracking, pending and (for writes) readonly views, and
 //! `byte_end <= backing.byte_len` proves the view lies inside its buffer (a detach sets the
 //! length to 0), before `ABC` checks the index against the element count. The backing cell's
 //! fields are reloaded after every call (a resize, transfer or detach is a call), the view's
-//! own fields never change. `Float32Array`, `Float16Array`, `Uint8ClampedArray` float stores,
+//! own fields never change. `Float16Array`, `Uint8ClampedArray` float stores,
 //! length-tracking views and non-number stored values keep the non-coercive helpers.
 
 use abi::Value;
@@ -32,9 +32,9 @@ fn element_type(kind: ElemKind) -> Option<IrType> {
         ElemKind::I8 | ElemKind::U8 | ElemKind::U8Clamped => IrType::U8,
         ElemKind::I16 | ElemKind::U16 => IrType::U16,
         ElemKind::I32 => IrType::I32,
-        ElemKind::U32 => IrType::U32,
+        ElemKind::U32 | ElemKind::F32 => IrType::U32,
         ElemKind::F64 => IrType::FLT,
-        ElemKind::F16 | ElemKind::F32 | ElemKind::BigI64 | ElemKind::BigU64 => return None,
+        ElemKind::F16 | ElemKind::BigI64 | ElemKind::BigU64 => return None,
     })
 }
 
@@ -108,11 +108,13 @@ fn element(rec: &mut Recorder, receiver: IrRef, kind: ElemKind, index: IrRef) ->
 }
 
 /// Reads the element at `at` as the interpreter's Number: an immediate int for the integer
-/// kinds, a canonical float for `Float64Array`, never a tagged `Value` read from its bytes.
+/// kinds, a canonical float for the float kinds, never a tagged `Value` read from its bytes.
 fn load(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef) -> RecResult<IrRef> {
     let raw = rec.emit(IrOp::XLOAD, ty, at.0, ty.width().trailing_zeros() as u16)?;
-    if ty == IrType::FLT {
-        return Ok(raw);
+    match kind {
+        ElemKind::F64 => return Ok(raw),
+        ElemKind::F32 => return rec.emit(IrOp::F32UNPACK, IrType::FLT, raw.0, 0),
+        _ => {}
     }
     let bias = match kind {
         ElemKind::I8 => 0x80,
@@ -129,14 +131,15 @@ fn load(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef) -> RecResult<
 }
 
 /// Writes the Number `value` (`int` or `flt`) at `at` with the element conversion: `ToInt32`
-/// wrapped to the width, clamping of an int for `Uint8ClampedArray`, binary64 for floats.
+/// wrapped to the width, clamping of an int for `Uint8ClampedArray`, rounding for binary32.
 fn store(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef, value: IrRef) -> RecResult<()> {
-    let bits = if ty == IrType::FLT {
-        if rec.ty(value) == IrType::INT {
+    let bits = if matches!(kind, ElemKind::F32 | ElemKind::F64) {
+        let number = if rec.ty(value) == IrType::INT {
             conv(rec, value, IrType::INT, IrType::FLT)?
         } else {
             value
-        }
+        };
+        if kind == ElemKind::F32 { rec.emit(IrOp::F32PACK, ty, number.0, 0)? } else { number }
     } else {
         let wide = if kind == ElemKind::U8Clamped {
             debug_assert_eq!(rec.ty(value), IrType::INT);

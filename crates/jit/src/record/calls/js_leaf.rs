@@ -572,7 +572,13 @@ fn inline_math(rec: &mut Recorder, leaf: JsLeaf, args: Range<usize>) -> RecResul
             rec.guard(IrOp::NE, int, lowest)?;
             int
         }
-        Floor | Ceil | Round | Trunc | Fround if is_number(value) => {
+        Fround if is_number(value) => {
+            let x = rec.get(first)?;
+            let x = as_float(rec, x)?;
+            let bits = rec.emit(IrOp::F32PACK, IrType::U32, x.0, 0)?;
+            rec.emit(IrOp::F32UNPACK, IrType::FLT, bits.0, 0)?
+        }
+        Floor | Ceil | Round | Trunc if is_number(value) => {
             let x = rec.get(first)?;
             let x = as_float(rec, x)?;
             let selector = rec.ki64(leaf as i64)?;
