@@ -33,9 +33,9 @@ mod cache_tests;
 pub use frozen::{FrozenDict, frozen_from_dict, frozen_storage, storage};
 use index::width as index_width;
 pub(crate) use literal::ShapeIds;
-pub use plain::{layout as plain_layout, named_indices};
+pub use plain::{NAMED_ABSENT, layout as plain_layout, named_indices};
 pub use literal::{
-    LiteralPlan, MAX_INLINE_VALUES, apply_transition, blank_literal, from_literal_template,
+    LiteralPlan, MAX_INLINE_VALUES, apply_transition, blank_literal, compact_named_indices, from_literal_template,
     from_literal_descriptor_window, from_literal_window, literal_descriptor, literal_indices,
     literal_template, try_literal_template, lookup_js_transition, lookup_transition, new_dynamic_with_type,
     ordered_literal_keys, prepared_literal_plan, register_js_symbol_type, seed_literal_spread, seed_spread_entries, set_js_property, shape_excludes, try_from_literal_template,
@@ -2186,6 +2186,20 @@ pub fn lookup_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>>
     Some(find_fast(rt, dict, key)?.map(|index| entry_value(dict, index)))
 }
 
+/// Looks up an exact string using the live shared string layout, with no
+/// dictionary-specific guard. `Some(None)` certifies the key's absence;
+/// outer `None` means the receiver has no shared layout.
+#[inline]
+pub fn shared_string_index(rt: &Rt, dict: Gc<Dict>, key: Gc<Str>) -> Option<Option<usize>> {
+    let mut shape = dict.shape.strings();
+    if shape == 0 {
+        let layout = plain_layout(dict);
+        if layout == 0 { return None; }
+        shape = DictShape::PLAIN_TABLE | u16::from(layout);
+    }
+    Some(literal::shape_index(rt, dict, shape, key))
+}
+
 /// [`lookup_fast`]'s probe: the entry index of `key`, valid until the table changes.
 ///
 /// The entry's value is word `index * words + words - 1` of `dict.entries`, `words` 3 in a
@@ -2194,11 +2208,8 @@ pub fn lookup_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<Value>>
 #[inline]
 pub fn find_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
     if let Some(text) = Gc::<Str>::exact(key) {
-        let shape = dict.shape.strings();
-        if shape != 0 { return Some(literal::shape_index(rt, dict, shape, text)); }
-        let layout = plain_layout(dict);
-        if layout != 0 {
-            return Some(literal::shape_index(rt, dict, DictShape::PLAIN_TABLE | u16::from(layout), text));
+        if let Some(index) = shared_string_index(rt, dict, text) {
+            return Some(index);
         }
         if !dict.general() {
             // Exact str keys only: no collision in this probe can invoke guest equality.

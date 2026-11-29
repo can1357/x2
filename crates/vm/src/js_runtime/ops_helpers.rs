@@ -1545,6 +1545,7 @@ fn symbol_property(rt: &mut Rt, obj: Value, key: Value, read: bool) -> PyResult<
 /// # Errors
 /// `TypeError` on `undefined`/`null`; propagates lookup errors.
 pub fn js_get_prop_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<Value> {
+    if let Some(value) = super::named_property(&mut vm.rt, obj, name) { return Ok(value); }
     get_prop(&mut vm.rt, obj, name)
 }
 
@@ -2015,6 +2016,9 @@ pub fn set_index(rt: &mut Rt, items: Gc<List>, index: usize, val: Value) -> PyRe
 /// `TypeError` on `undefined`/`null`; propagates lookup errors.
 pub fn js_load_method_slow(vm: &mut VmThread, obj: Value, name: Value) -> PyResult<(Value, Value)> {
     let rt = &mut vm.rt;
+    if let Some(value) = super::named_property(rt, obj, name) {
+        return method_with_receiver(rt, Some(value), obj);
+    }
     let with_receiver = |found: Option<Value>| match found {
         Some(method) if binds_receiver(method) => (method, obj),
         Some(method) => (method, Value::NO_SELF),

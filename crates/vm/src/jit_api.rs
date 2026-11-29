@@ -54,7 +54,8 @@ pub mod js_cache {
         typed_index_hint, varying_plain_entry,
     };
     pub use crate::ops::js_cache::{
-        get_elem_hit, get_prop_hit, getter_hit, load_method_hit, load_method_tiered, set_elem_hit, set_prop_hit,
+        get_elem_hit, get_prop_hit, getter_hit, load_method_hit, load_method_tiered, load_named_method,
+        set_elem_hit, set_prop_hit,
     };
     pub use crate::ops::js_cache::{
         has_property_hit, length_hint, literal_elem_hint, native_data_bits, native_data_entry, string_index_hint,

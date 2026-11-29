@@ -3658,7 +3658,14 @@ pub(super) fn ordinary_named_miss(
             return Ok(false);
         }
         guard_plain_table(rec, receiver)?;
-        if dict_probe(rec, map, receiver, key, None, 0, DictProbeKind::Absent)?.is_none() {
+        if dict::plain_layout(map) != 0
+            && let Some(text) = Gc::<Str>::exact(key)
+            && let Some(slots) = dict::named_indices(runtime(rec), text)
+        {
+            let index = named_layout_index(rec, receiver, slots)?;
+            let absent = ir_ok(rec.ir().k32(IrType::U8, u32::from(dict::NAMED_ABSENT)))?;
+            rec.guard(IrOp::EQ, index, absent)?;
+        } else if dict_probe(rec, map, receiver, key, None, 0, DictProbeKind::Absent)?.is_none() {
             let key = rec.kobj(key)?;
             let actual = helpers::call(rec, helpers::DICT_LOOKUP, &[receiver, key])?;
             let missing = rec.kval(Value::MISSING)?;
@@ -3666,6 +3673,15 @@ pub(super) fn ordinary_named_miss(
         }
     }
     Ok(true)
+}
+
+/// Use the same immutable projection for layout-dependent named hits and misses.
+fn named_layout_index(rec: &mut Recorder, receiver: IrRef, slots: *const u8) -> RecResult<IrRef> {
+    let layout = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictPlainLayout as u16)?;
+    let layout = rec.emit(IrOp::CONV, IrType::I64, layout.0, conv_mode(IrType::U8, IrType::I64))?;
+    let projection = kptr(rec, slots.addr())?;
+    let addr = rec.emit(IrOp::ADD, IrType::PTR, projection.0, layout.0)?;
+    rec.emit(IrOp::XLOAD, IrType::U8, addr.0, 0)
 }
 
 fn guard_plain_table(rec: &mut Recorder, receiver: IrRef) -> RecResult<()> {
@@ -3742,6 +3758,35 @@ fn dict_entry_load(rec: &mut Recorder, at: IrRef, observed: Value) -> RecResult<
     rec.emit(IrOp::ALOAD, ty, at.0, 0)
 }
 
+/// Resolve one fixed name over a range of complete compact layouts and their
+/// symbol-suffix projections. Shape zero (materialized dictionaries) declines.
+pub(super) fn projected_compact_slot(
+    rec: &mut Recorder, receiver: IrRef, slots: *const u8, max_shape: u16, present: bool,
+) -> RecResult<Option<IrRef>> {
+    let bits = rec.emit(IrOp::FLOAD, IrType::U16, receiver.0, Field::DictShape as u16)?;
+    let mask = ir_ok(rec.ir().k32(IrType::U16, u32::from(dict::DictShape::SYMBOL_SUFFIX - 1)))?;
+    let shape = rec.emit(IrOp::BAND, IrType::U16, bits.0, mask.0)?;
+    let zero = ir_ok(rec.ir().k32(IrType::U16, 0))?;
+    let limit = ir_ok(rec.ir().k32(IrType::U16, u32::from(max_shape)))?;
+    rec.guard(IrOp::NE, shape, zero)?;
+    rec.guard(IrOp::ULE, shape, limit)?;
+
+    let offset = rec.emit(IrOp::CONV, IrType::I64, shape.0, conv_mode(IrType::U16, IrType::I64))?;
+    let projection = kptr(rec, slots.addr())?;
+    let addr = rec.emit(IrOp::ADD, IrType::PTR, projection.0, offset.0)?;
+    let index = rec.emit(IrOp::XLOAD, IrType::U8, addr.0, 0)?;
+    let absent = ir_ok(rec.ir().k32(IrType::U8, u32::from(u8::MAX)))?;
+    rec.guard(if present { IrOp::NE } else { IrOp::EQ }, index, absent)?;
+    if !present { return Ok(None); }
+    let version = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::DictKeysVersion as u16)?;
+    let invalid = k32(rec, dict::KEYS_UNCACHEABLE)?;
+    rec.guard(IrOp::NE, version, invalid)?;
+    let values = rec.emit(IrOp::FREF, IrType::PTR, receiver.0, Field::DictInlineValues as u16)?;
+    let word = rec.emit(IrOp::CONV, IrType::I64, index.0, conv_mode(IrType::U8, IrType::I64))?;
+    let at = aref(rec, values, word)?;
+    rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0).map(Some)
+}
+
 /// A shared named layout fixes string ordinals, not how a table stores its entries.
 fn materialized_table(
     rec: &mut Recorder, receiver: IrRef, map: Gc<Dict>, general: bool,
@@ -3785,13 +3830,9 @@ pub(super) fn predicted_named_entry(
     // ordinal. It doesn't specialize on a different whole object at each exit.
     let general = (value_word + 1) / (index as usize + 1) == 3;
     if dict::plain_layout(map) != 0 && let Some(slots) = dict::named_indices(runtime(rec), text) {
-        let layout = rec.emit(IrOp::FLOAD, IrType::U8, receiver.0, Field::DictPlainLayout as u16)?;
-        let layout = rec.emit(IrOp::CONV, IrType::I64, layout.0, conv_mode(IrType::U8, IrType::I64))?;
-        let projection = kptr(rec, slots.addr())?;
-        let addr = rec.emit(IrOp::ADD, IrType::PTR, projection.0, layout.0)?;
-        let index = rec.emit(IrOp::XLOAD, IrType::U8, addr.0, 0)?;
-        let unknown = ir_ok(rec.ir().k32(IrType::U8, u32::from(u8::MAX)))?;
-        rec.guard(IrOp::NE, index, unknown)?;
+        let index = named_layout_index(rec, receiver, slots)?;
+        let absent = ir_ok(rec.ir().k32(IrType::U8, u32::from(dict::NAMED_ABSENT)))?;
+        rec.guard(IrOp::ULT, index, absent)?;
         let index = rec.emit(IrOp::CONV, IrType::I64, index.0, conv_mode(IrType::U8, IrType::I64))?;
         let table = materialized_table(rec, receiver, map, general)?;
         let entries = js_probe_load(rec, table, (Dict::ENTRIES_OFFSET - size_of::<Dict>()) as i64, IrType::PTR)?;

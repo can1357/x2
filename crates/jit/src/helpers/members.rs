@@ -22,8 +22,10 @@ super::js_helpers!(members;
     /// Indexed assignment to an exact array, creating holes and publishing presence.
     JS_LIST_SET => ("js_list_set", list_set, &[TH, VL, ArgKind::I64, VL], IrType::VAL,
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_LIST)),
-    /// Reads own data on a dict with uncacheable descriptor metadata; declines an accessor.
+    /// Reads own data on an exact ordinary dict; declines accessors and inherited keys.
     JS_OWN_DATA => ("js_own_data", own_data, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
+    /// Named ordinary data read across layouts, including a proven chain miss.
+    JS_NAMED_PROPERTY => ("js_named_property", named_property, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
     /// Live named-property PIC action. Untrained sites and accessor calls decline.
     JS_PROPERTY_IC => ("js_property_ic", property_ic, &[TH, ArgKind::Ptr, VL], IrType::VAL, Effects::LOAD),
     /// A JS symbol's own data on an exact plain dict, or `undefined` for an own miss when the
@@ -126,7 +128,12 @@ unsafe extern "C" fn list_set(th: *mut Thread, items: Value, index: i64, item: V
 
 unsafe extern "C" fn own_data(th: *mut Thread, object: Value, key: Value) -> u64 {
     // SAFETY: the running thread and boxed arguments are live throughout this leaf call.
-    js_runtime::own_data(unsafe { runtime(th) }, object, key).unwrap_or(Value::MISSING).to_bits()
+    js_runtime::named_own_data(unsafe { runtime(th) }, object, key).unwrap_or(Value::MISSING).to_bits()
+}
+
+unsafe extern "C" fn named_property(th: *mut Thread, object: Value, key: Value) -> u64 {
+    // SAFETY: the running thread and boxed arguments are live throughout this leaf call.
+    js_runtime::named_property(unsafe { runtime(th) }, object, key).unwrap_or(Value::MISSING).to_bits()
 }
 
 unsafe extern "C" fn property_ic(th: *mut Thread, site: *const vm::code::AttrCache, object: Value) -> u64 {

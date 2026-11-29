@@ -20,14 +20,13 @@ pub(super) struct Site {
     pub(super) shape: Cell<u32>,
     pub(super) index: Cell<u32>,
     pub(super) version: Cell<u32>,
-    pub(super) absent_proto: Cell<u32>,
     pub(super) ptr: Cell<*const Value>,
 }
 
 impl Site {
     pub(super) fn new(site: &AttrCache) -> Self {
         Self { interpreter: site, shape: Cell::new(0), index: Cell::new(0),
-            version: Cell::new(0), absent_proto: Cell::new(0), ptr: Cell::new(core::ptr::null()) }
+            version: Cell::new(0), ptr: Cell::new(core::ptr::null()) }
     }
 
     fn cache(&self) -> &AttrCache {
@@ -139,45 +138,40 @@ pub(super) unsafe extern "C" fn get_prop(
     object: Value,
 ) -> u64 {
     // SAFETY: live, exclusive VM and verified attribute site. No guest callbacks here.
-    let (vm, slot) = unsafe { (vm::VmThread::from_thread(th), &*slot) };
+    let (rt, slot) = unsafe { (Rt::from_thread(th), &*slot) };
     let site = slot.cache();
-    if site.aux_version != 0 && let Some(value) = js_cache::get_prop_hit(&vm.rt, site, object) {
-        return value.to_bits();
-    }
-    if matches!(site.state.counter, vm::quicken::SPECIALISED | vm::quicken::DISABLED)
-        && let Some(map) = Gc::<Dict>::exact(object)
-        && let Some(found) = train_slot(&mut vm.rt, slot, map)
-    {
-        if let Some(value) = found {
+    let specialised = site.state.counter == vm::quicken::SPECIALISED;
+    let mirrored = site.type_version != 0 || site.aux_version != 0;
+    if specialised && mirrored {
+        if let Some(value) = js_cache::get_prop_hit(rt, site, object) {
             return value.to_bits();
         }
-        if dict::metadata(map).is_none() && !vm::js_runtime::is_builtins_dict(vm, object)
-            && let Some(proto) = Gc::<Dict>::exact(vm::js_runtime::object_proto(vm))
+        if slot.shape.get() == 0 && slot.version.get() == 0
+            && let Some(map) = Gc::<Dict>::exact(object)
+            && let Some(value) = train_slot(rt, slot, map)
         {
-            // A changing receiver layout doesn't change the answer for the immutable
-            // site name on Object.prototype. Pin only its absence (not a raw GC value).
-            if slot.absent_proto.get() != 0 && proto.keys_version.get() == slot.absent_proto.get() {
-                return Value::UNDEFINED.to_bits();
-            }
-            if (dict::metadata(proto).is_none()
-                || matches!(vm::js_runtime::descriptor_table(&vm.rt, proto, None), Some((_, None))))
-                && dict::find_fast(&vm.rt, proto, site.name) == Some(None)
-            {
-                if let version @ 1.. = dict::keys_version(&mut vm.rt, proto) {
-                    slot.absent_proto.set(version);
-                }
-                return Value::UNDEFINED.to_bits();
-            }
+            return value.to_bits();
         }
     }
-    js_cache::get_prop_hit(&vm.rt, site, object).map_or(MISS, Value::to_bits)
+    // Sites without a mirrored way include ordinary absent-field sites. Do not scan
+    // their receiver-specific PIC ways or probe the receiver once to train a slot that
+    // does not exist and then once again to resolve the name.
+    if (specialised || site.state.counter == vm::quicken::DISABLED)
+        && let Some(value) = vm::js_runtime::named_property(rt, object, site.name)
+    {
+        return value.to_bits();
+    }
+    if specialised && !mirrored {
+        js_cache::get_prop_hit(rt, site, object).map_or(MISS, Value::to_bits)
+    } else {
+        MISS
+    }
 }
 
-/// Train an own-slot probe, distinguishing proven absence from an undecidable lookup.
-fn train_slot(rt: &mut Rt, slot: &Site, map: Gc<Dict>) -> Option<Option<Value>> {
+/// Train the native shortcut for a live own data slot.
+fn train_slot(rt: &mut Rt, slot: &Site, map: Gc<Dict>) -> Option<Value> {
     let site = slot.cache();
-    let Some(index) = dict::find_fast(rt, map, site.name)? else { return Some(None) };
-    let index = u32::try_from(index).ok()?;
+    let index = u32::try_from(dict::find_fast(rt, map, site.name)??).ok()?;
     // SAFETY: this is the physical entry returned by a just-completed non-calling probe.
     let key = unsafe { dict::key_at(map, index) };
     let shape = map.shape.strings();
@@ -196,7 +190,7 @@ fn train_slot(rt: &mut Rt, slot: &Site, map: Gc<Dict>) -> Option<Option<Value>> 
         // SAFETY: a just-probed live slot in this version's storage.
         slot.ptr.set(unsafe { dict::value_slot(map, index) });
     }
-    Some(Some(value))
+    Some(value)
 }
 
 /// Overwrites a live guarded attribute, or declines without a store.
@@ -230,21 +224,16 @@ pub(super) unsafe extern "C" fn load_method(
     // SAFETY: As in get_prop. The caller passes the verified R[A+2] for the receiver.
     let (rt, slot) = unsafe { (Rt::from_thread(th), &*slot) };
     let site = slot.cache();
-    let hit = js_cache::load_method_tiered(rt, site, object);
-    let result = if let Some((callable, self_value)) = hit {
-        Some((callable, self_value))
-    } else if matches!(site.state.counter, vm::quicken::SPECIALISED | vm::quicken::DISABLED)
-        && let Some(map) = Gc::<Dict>::exact(object)
-        && !vm::js_runtime::is_accessor(rt, map, site.name)
-        && let Some(callable) = dict::lookup_fast(rt, map, site.name).flatten().filter(|v| v.is_func())
-    {
-        Some((callable, if vm::js_runtime::binds_receiver(callable) { object } else { Value::NO_SELF }))
-    } else {
-        None
+    let result = match site.state.counter {
+        vm::quicken::DISABLED => js_cache::load_named_method(rt, object, site.name),
+        vm::quicken::SPECIALISED => js_cache::load_method_tiered(rt, site, object)
+            .or_else(|| js_cache::load_named_method(rt, object, site.name)),
+        _ => None,
     };
     let Some((callable, self_value)) = result else { return MISS };
-    if callable.is_func() && let Some(map) = Gc::<Dict>::exact(object)
-        && !vm::js_runtime::is_accessor(rt, map, site.name)
+    if site.state.counter == vm::quicken::SPECIALISED
+        && slot.shape.get() == 0 && slot.version.get() == 0
+        && callable.is_func() && let Some(map) = Gc::<Dict>::exact(object)
     {
         // Only install an actual own slot, never the result of a prototype lookup.
         train_slot(rt, slot, map);

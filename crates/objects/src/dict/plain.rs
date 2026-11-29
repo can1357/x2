@@ -74,11 +74,15 @@ impl Layouts {
     }
 }
 
+/// A registered layout that does not contain the requested string.
+pub const NAMED_ABSENT: u8 = 254;
+
 /// Runtime-owned table of physical string ordinals indexed by `plain_layout`.
 ///
-/// 255 means no known slot. Each other byte is immutable once published: layout
-/// ids are never recycled. The pointer is valid until runtime teardown, including
-/// when the interner grows. Reads must guard the plain-table marker first.
+/// 255 means an unregistered layout, 254 a known absence; the remaining bytes
+/// are entry indices. Each byte is immutable once its layout is registered.
+/// The pointer is valid until runtime teardown. Reads must guard the
+/// plain-table marker first.
 pub fn named_indices(rt: &crate::Rt, name: Gc<Str>) -> Option<*const u8> {
     let mut state = rt.shared.get().literal_shapes.plain.borrow_mut();
     let Layouts { by_fingerprint: layouts, projections, .. } = &mut *state;
@@ -95,12 +99,10 @@ pub fn named_indices(rt: &crate::Rt, name: Gc<Str>) -> Option<*const u8> {
     if p.name != name && !string::eq(p.name, name) { return None; }
     if p.filled < layouts.len() {
         for layout in layouts.values().filter(|l| usize::from(l.id) > p.filled) {
-            if let Some(index) = layout.keys.iter().position(|&k| Gc::<Str>::exact(k)
-                .is_some_and(|k| k == name || string::eq(k, name)))
-            {
-                // Plain certificates are bounded to 128 physical positions.
-                p.indices[usize::from(layout.id)].set(index as u8);
-            }
+            // Plain certificates are bounded to 128 physical positions.
+            let index = layout.keys.iter().position(|&k| Gc::<Str>::exact(k)
+                .is_some_and(|k| k == name || string::eq(k, name)));
+            p.indices[usize::from(layout.id)].set(index.map_or(NAMED_ABSENT, |i| i as u8));
         }
         p.filled = layouts.len();
     }

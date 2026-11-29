@@ -256,16 +256,16 @@ fn flags(field: usize) -> u32 {
 /// Records a `JavaScript` instruction before it runs.
 pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if insn.op == Op::JS_GET_ELEM && plain_symbol_read(rec, insn)? { return Ok(()); }
-    if rec.side && rec.depth() == 0 && rec.start.pc == rec.code.at(rec.pc)
-        && insn.form == Op::JS_GET_PROP_CACHED && cached_property_read(rec, insn)?
-    {
-        return Ok(());
-    }
     if rec.side && matches!(insn.op, Op::JS_GET_PROP | Op::JS_GET_ELEM | Op::JS_LOAD_METHOD)
         && rec.start.pc == rec.code.at(rec.pc)
         && let Some(map) = js_runtime::exact_js_dict(access::runtime(rec), rec.value(insn.b))
     {
         return polymorphic_read(rec, insn, map);
+    }
+    if rec.side && rec.depth() == 0 && rec.start.pc == rec.code.at(rec.pc)
+        && insn.form == Op::JS_GET_PROP_CACHED && cached_property_read(rec, insn)?
+    {
+        return Ok(());
     }
     match insn.op {
         Op::JS_BINOP | Op::JS_BINOP_K => binop(rec, insn),
@@ -1769,7 +1769,7 @@ fn named_property(
     // Only a certified ordinary receiver inherits from the fixed Object.prototype.
     if let Some(name) = key.constant
         && let Some(map) = Gc::<Dict>::exact(object)
-        && dict::metadata(map).is_some()
+        && (map.shape.plain_table() || dict::metadata(map).is_some())
         && dict::lookup_fast(access::runtime(rec), map, name) == Some(None)
         && !js_runtime::is_builtins_dict(vm(rec), object)
     {
@@ -2267,6 +2267,12 @@ fn typed_receiver(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<I
 /// Resolve the live key instead of pinning a second layout, leaving the other
 /// side available for a different outcome (such as a different method callee).
 fn polymorphic_read(rec: &mut Recorder, insn: &Insn, map: Gc<Dict>) -> RecResult<()> {
+    if insn.op != Op::JS_GET_ELEM
+        && let Some((name, _)) = attr_name(rec, insn)
+        && shared_named_read(rec, insn, name)?
+    {
+        return Ok(());
+    }
     let object = rec.value(insn.b);
     let key = if insn.op == Op::JS_GET_ELEM {
         Operand::reg(insn.c)
@@ -2335,6 +2341,78 @@ fn polymorphic_read(rec: &mut Recorder, insn: &Insn, map: Gc<Dict>) -> RecResult
         rec.set(insn.a, value);
     }
     Ok(())
+}
+
+/// A fixed name on a megamorphic site. The helper reads live dictionary layers
+/// and returns `MISSING` before any accessor or proxy call.
+fn shared_named_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bool> {
+    let object = rec.value(insn.b);
+    let Some(observed) = js_runtime::named_property(access::runtime_mut(rec), object, name) else {
+        return Ok(false);
+    };
+    if insn.op == Op::JS_LOAD_METHOD && Gc::<Function>::exact(observed).is_none() {
+        return Ok(false);
+    }
+    let receiver = access::value_ref(rec, insn.b)?;
+    let value = if let Some(read) = compact_named_read(rec, insn.b, name, observed)? {
+        read
+    } else {
+        let key = rec.kobj(name)?;
+        let value = helpers::call(rec, members::JS_NAMED_PROPERTY, &[receiver, key])?;
+        rec.guard_accepted(value)?;
+        value
+    };
+    if insn.op == Op::JS_LOAD_METHOD {
+        let callee = guard_method_callee(rec, value, observed)?;
+        let second = if js_runtime::binds_receiver(observed) { receiver } else { rec.kval(Value::NO_SELF)? };
+        rec.set(insn.a, callee);
+        rec.set(insn.a + 2, second);
+    } else {
+        rec.set(insn.a, value);
+    }
+    Ok(true)
+}
+
+fn compact_named_read(rec: &mut Recorder, slot: usize, name: Value, observed: Value) -> RecResult<Option<IrRef>> {
+    let object = rec.value(slot);
+    let Some(map) = Gc::<Dict>::exact(object) else { return Ok(None); };
+    let Some(text) = Gc::<Str>::exact(name) else { return Ok(None); };
+    if map.shape.strings() == 0 { return Ok(None); }
+    let rt = access::runtime(rec);
+    let Some(own) = dict::shared_string_index(rt, map, text) else { return Ok(None); };
+    let root = js_runtime::object_proto(vm(rec));
+    let terminal = if own.is_none() {
+        if !observed.is_undefined() || js_runtime::is_builtins_dict(vm(rec), object) {
+            return Ok(None);
+        }
+        let Some(proto) = Gc::<Dict>::exact(root) else { return Ok(None); };
+        if dict::lookup_fast(rt, proto, name) != Some(None) || dict::keys_version(access::runtime_mut(rec), proto) == 0 {
+            return Ok(None);
+        }
+        Some(proto)
+    } else {
+        None
+    };
+    let Some((indices, max_shape)) = dict::compact_named_indices(access::runtime(rec), text) else {
+        return Ok(None);
+    };
+    let receiver = access::guard_dict(rec, slot, map)?;
+    let value = access::projected_compact_slot(rec, receiver, indices, max_shape, own.is_some())?;
+    if let Some(proto) = terminal {
+        let receiver = rec.get(slot)?;
+        let globals = rec.kobj(vm(rec).state(&js_runtime::JS_BUILTINS_KEY))?;
+        rec.guard(IrOp::NE, receiver, globals)?;
+        let base = rec.kobj(root)?;
+        access::guard_dict_keys(rec, base, proto)?;
+        return rec.kval(Value::UNDEFINED).map(Some);
+    }
+    Ok(value)
+}
+
+fn disabled_named_site(rec: &Recorder, insn: &Insn) -> bool {
+    rec.code().attr_sites().get(insn.c).is_some_and(|site| {
+        site.state.counter == vm::quicken::DISABLED && (site.state.respecs != 0 || site.state.misses != 0)
+    })
 }
 
 /// The live property IC already contains the polymorphic data/absence plan. Leave
@@ -2410,6 +2488,7 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some((name, text)) = attr_name(rec, insn) else {
         return generic::callg(rec, insn);
     };
+    if disabled_named_site(rec, insn) && shared_named_read(rec, insn, name)? { return Ok(()); }
     if access::js_class_static(rec, insn, text, false)? { return Ok(()); }
     if access::native_own_entry(rec, insn, name, false)? { return Ok(()); }
     if access::native_own_data(rec, insn, name)? { return Ok(()); }
@@ -2599,6 +2678,7 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let Some((name, text)) = attr_name(rec, insn) else {
         return generic::callg(rec, insn);
     };
+    if disabled_named_site(rec, insn) && shared_named_read(rec, insn, name)? { return Ok(()); }
     if (object.is_list() || object.is_str())
         && (is_length(text) || js_runtime::canonical_index(name).is_some())
     {

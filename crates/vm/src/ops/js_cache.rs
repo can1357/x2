@@ -1634,6 +1634,12 @@ pub fn load_method_tiered(rt: &Rt, site: &AttrCache, object: Value) -> Option<(V
     load_method_mono(rt, site, object).or_else(|| load_method_hit(rt, site, object))
 }
 
+/// Loads an ordinary named property and stages its live receiver convention.
+pub fn load_named_method(rt: &mut Rt, object: Value, name: Value) -> Option<(Value, Value)> {
+    let callable = js_runtime::named_property(rt, object, name)?;
+    staged_method(rt, callable, object)
+}
+
 /// Loads the current callable and its receiver through a guarded method plan.
 #[inline(always)]
 pub fn load_method_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<(Value, Value)> {

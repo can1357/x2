@@ -1,6 +1,6 @@
 //! Static object literals: one immutable key/index table, one value word per property.
 
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell, RefCell};
 use core::mem;
 use core::ptr;
 
@@ -45,13 +45,20 @@ struct ShapeSlot {
 /// A store site's last added key and the template that addition led to.
 type Addition = (Value, Gc<FrozenDict>);
 
+struct NamedProjection {
+    name: Box<[u32]>,
+    filled: usize,
+    indices: Box<[Cell<u8>]>,
+}
+
 #[derive(Default)]
 pub struct ShapeIds {
     ids: FastMap<Box<[u32]>, u16>,
     words: usize,
     scratch: Vec<u32>,
-    slots: [Cell<ShapeSlot>; 32],
-    pub(super) plain: core::cell::RefCell<super::plain::Layouts>,
+    slots: OnceCell<Box<[Cell<ShapeSlot>]>>,
+    pub(super) plain: RefCell<super::plain::Layouts>,
+    named: RefCell<FastMap<i64, NamedProjection>>,
     /// Each destination template roots its exact interned add-key, so the address in the
     /// map key cannot be recycled. Unlike spelling IDs, these GC roots are bounded tightly.
     transitions: FastMap<(u16, usize), Gc<FrozenDict>>,
@@ -128,8 +135,11 @@ impl ShapeIds {
 pub(super) fn shape_index(rt: &Rt, dict: Gc<Dict>, shape: u16, key: Gc<Str>) -> Option<usize> {
     let name = key.as_ptr().addr();
     let epoch = rt.heap().collection_count();
-    let slots = &rt.shared.get().literal_shapes.slots;
-    let slot = &slots[((name >> 4) ^ usize::from(shape)) & (slots.len() - 1)];
+    let slots = rt.shared.get().literal_shapes.slots.get_or_init(|| {
+        vec![Cell::new(ShapeSlot::default()); 2048].into_boxed_slice()
+    });
+    // Keep nearby shape IDs distinct for a single frequently accessed name.
+    let slot = &slots[((name >> 4) ^ usize::from(shape).wrapping_mul(0x9e37)) & (slots.len() - 1)];
     let cached = slot.get();
     if cached.name == name && cached.shape == shape && cached.epoch == epoch {
         return (cached.index != u16::MAX).then_some(usize::from(cached.index));
@@ -138,6 +148,44 @@ pub(super) fn shape_index(rt: &Rt, dict: Gc<Dict>, shape: u16, key: Gc<Str>) -> 
     let index = super::str_entry(dict, key);
     slot.set(ShapeSlot { name, epoch, shape, index: index.map_or(u16::MAX, |i| i as u16) });
     index
+}
+
+/// Runtime-owned string ordinals for complete compact shape IDs and their
+/// symbol-suffix projections. An ID between one and the returned limit
+/// inclusively has a fixed entry index (255 means absent). The pointer remains
+/// stable; a later call can publish slots only beyond this limit.
+pub fn compact_named_indices(rt: &Rt, name: Gc<Str>) -> Option<(*const u8, u16)> {
+    let shapes = &rt.shared.get().literal_shapes;
+    let mut projections = shapes.named.borrow_mut();
+    let hash = string::hash(rt, name);
+    if !projections.contains_key(&hash) {
+        // Restrict both the compilation work and the storage used by these hints.
+        if projections.len() == 32 || string::len(name) > 128 { return None; }
+        projections.try_reserve(1).ok()?;
+    }
+    let p = projections.entry(hash).or_insert_with(|| NamedProjection {
+        name: string::code_points(name).collect(),
+        filled: 0,
+        indices: vec![Cell::new(u8::MAX); usize::from(super::DictShape::SYMBOL_SUFFIX)].into_boxed_slice(),
+    });
+    if !p.name.iter().copied().eq(string::code_points(name)) { return None; }
+    if p.filled < shapes.ids.len() {
+        for (layout, &id) in shapes.ids.iter().filter(|&(_, &id)| usize::from(id) > p.filled) {
+            let mut names = layout.as_ref();
+            let mut index = 0;
+            while let Some((&len, rest)) = names.split_first() {
+                let (spelling, tail) = rest.split_at(len as usize);
+                if spelling == p.name.as_ref() {
+                    p.indices[usize::from(id)].set(index);
+                    break;
+                }
+                names = tail;
+                index += 1;
+            }
+        }
+        p.filled = shapes.ids.len();
+    }
+    Some((p.indices.as_ptr().cast(), p.filled as u16))
 }
 
 /// Whether the current compact shape proves `key` absent without probing the table.

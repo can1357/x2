@@ -1296,6 +1296,11 @@ pub unsafe fn JS_GET_PROP(st: &mut St, o: impl Operands) -> Ctl {
         // SAFETY: the live site counts down even when the canonical leaf succeeds.
         let _ = unsafe { quicken::due(state) };
         value
+    } else if !o.fast() && unsafe { (*state).counter } == quicken::DISABLED
+        // SAFETY: callback-free named reads only touch this runtime's caches.
+        && let Some(value) = js_runtime::named_property(unsafe { Rt::from_thread(st.th) }, object, unsafe { (*site).name })
+    {
+        value
     } else {
         // SAFETY: the active frame roots the code and its site.
         let owner = unsafe { running_code(st) };
@@ -1411,6 +1416,13 @@ pub unsafe fn JS_LOAD_METHOD(st: &mut St, o: impl Operands) -> Ctl {
             let _ = quicken::due(state);
             st.w(o.a() + 2, receiver);
         }
+        callable
+    } else if !o.fast() && unsafe { (*state).counter } == quicken::DISABLED
+        // SAFETY: the leaf does not publish, allocate on the guest heap or reenter.
+        && let Some((callable, receiver)) = js_cache::load_named_method(unsafe { Rt::from_thread(st.th) }, object, unsafe { (*site).name })
+    {
+        // SAFETY: verified F6 output.
+        unsafe { st.w(o.a() + 2, receiver) };
         callable
     } else {
         // SAFETY: the active frame roots the code and its site.

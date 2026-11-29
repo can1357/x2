@@ -514,6 +514,8 @@ pub struct Interpreter {
     pub(crate) name_cache: [Cell<NameSlot>; NAME_SLOTS],
     /// Last ordinary JS inline field read without a bytecode-site cache; guarded by type version.
     pub(crate) js_field: Cell<NameSlot>,
+    /// Own data slots of versioned ordinary JS dictionaries, shared by all named reads.
+    pub(crate) js_named: core::cell::OnceCell<Box<[Cell<NameSlot>]>>,
     /// Versioned proof of the inner protocol of a fresh, dense JS array binding.
     pub(crate) js_array_binding: Cell<crate::js_runtime::ArrayBindingGuard>,
     /// Per native iterator family (`NativeKind` order), the prototype's keys version and
@@ -682,6 +684,7 @@ impl Interpreter {
             jit: None,
             name_cache: [const { Cell::new(NameSlot::EMPTY) }; NAME_SLOTS],
             js_field: Cell::new(NameSlot::EMPTY),
+            js_named: core::cell::OnceCell::new(),
             js_array_binding: Cell::default(),
             js_native_next: Default::default(),
             js_native_self: Default::default(),

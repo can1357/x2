@@ -62,6 +62,7 @@ mod object_literal;
 mod open_class;
 pub(crate) mod node;
 pub(crate) mod lazy_globals;
+mod named_read;
 mod library;
 mod math_number;
 mod markdown;
@@ -213,6 +214,7 @@ pub fn native_expando_own_key(rt: &Rt, object: Value, key: Value) -> bool {
 
 pub use objects::dict::learn_plain_table;
 pub use lazy_globals::{own_data, probe_own_data};
+pub use named_read::{named_own_data, named_property};
 pub use symbols::{inline_symbol_add, inline_symbol_slot, plain_symbol_own};
 
 /// Whether an exact JS dictionary's symbol entries can be read as raw data: a
