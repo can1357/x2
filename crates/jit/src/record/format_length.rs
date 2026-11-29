@@ -4,12 +4,13 @@
 
 use abi::{Kind, Value};
 use objects::Gc;
+use objects::format::LengthShape;
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 
 use super::{RecResult, Recorder};
 use crate::helpers;
-use crate::ir::ops::XLOAD_VOLATILE;
+use crate::ir::ops::{XLOAD_READONLY, XLOAD_VOLATILE, conv_mode};
 use crate::ir::{CallId, Effects, Field, IrBuf, IrIns, IrOp, IrRef, IrType, Operand};
 
 /// The plan tuple is a recorder-rooted constant. Reject unsupported words now, rather
@@ -82,10 +83,92 @@ pub(super) fn is_plan_string(ir: &IrBuf, text: IrRef) -> bool {
     !is_js_plan(ir, text) && plan_source(ir, text).and_then(|call| sink_args(ir, call)).is_some()
 }
 
-/// The length of the `str_plan` text `text` computed inline, when its plan holds only text
-/// (constant strs and str fields): the constants' total plus each field's `str.length`, no
-/// call, so that `specialize` can sink the text if nothing else reads it. `None` for a plan
-/// with a format word, whose digits only the plan's length helper counts.
+/// The bit [`DIGITS`] sums carry an immediate int's digit count into.
+const DIGIT_SHIFT: u32 = 56;
+const _: () = assert!(Value::INT_MIN.unsigned_abs() < 1 << DIGIT_SHIFT);
+
+/// For each leading-zero count `z` of a magnitude `m` below `2**DIGIT_SHIFT`, the word whose
+/// sum with `m`, shifted right by [`DIGIT_SHIFT`], is `m`'s digit count in `radix`: the
+/// count of the least magnitude with `z` leading zeros, plus a carry once `m` reaches the
+/// next power of `radix` (Lemire's digit count).
+const fn digit_table(radix: u64) -> [u64; 65] {
+    // Zero (64 leading zeros) has one digit.
+    let mut table = [1 << DIGIT_SHIFT; 65];
+    let mut zeros = 0;
+    while zeros < 64 {
+        let least = 1_u128 << (63 - zeros);
+        let (mut digits, mut power) = (1_u64, radix as u128);
+        while power <= least {
+            digits += 1;
+            power *= radix as u128;
+        }
+        table[zeros] = digits << DIGIT_SHIFT;
+        if power < least << 1 && power <= 1 << DIGIT_SHIFT {
+            table[zeros] += (1 << DIGIT_SHIFT) - power as u64;
+        }
+        zeros += 1;
+    }
+    table
+}
+
+/// [`digit_table`] for the radices of [`LengthShape::radix`]: 10, 16, 8, 2.
+static DIGITS: [[u64; 65]; 4] = [
+    digit_table(10),
+    digit_table(16),
+    digit_table(8),
+    digit_table(2),
+];
+
+/// One field of a plan [`inline_length`] measures.
+enum Measured {
+    /// An exact str copied whole.
+    Text(IrRef),
+    /// An exact str or immediate int formatted by a word of this shape.
+    Shaped(IrRef, LengthShape),
+}
+
+/// The length of the immediate int `field` formatted by `shape` (ungrouped): a table load
+/// indexed by the magnitude's leading zeros gives its digits, plus its sign and prefix.
+fn int_length(rec: &mut Recorder, field: IrRef, shape: LengthShape) -> RecResult<IrRef> {
+    let table = match shape.radix {
+        10 => &DIGITS[0],
+        16 => &DIGITS[1],
+        8 => &DIGITS[2],
+        _ => &DIGITS[3],
+    };
+    let number = rec.emit(
+        IrOp::CONV,
+        IrType::I64,
+        field.0,
+        conv_mode(IrType::INT, IrType::I64),
+    )?;
+    let magnitude = rec.emit(IrOp::ABS, IrType::I64, number.0, 0)?;
+    let zeros = rec.emit(IrOp::CLZ, IrType::I64, magnitude.0, 64)?;
+    let base = super::access::kptr(rec, table.as_ptr().addr())?;
+    let at = super::access::aref(rec, base, zeros)?;
+    let entry = rec.emit(IrOp::XLOAD, IrType::I64, at.0, 3 | XLOAD_READONLY)?;
+    let sum = rec.emit(IrOp::ADD, IrType::I64, magnitude.0, entry.0)?;
+    let shift = rec.ki64(i64::from(DIGIT_SHIFT))?;
+    let mut length = rec.emit(IrOp::BSHR, IrType::I64, sum.0, shift.0)?;
+    if !shape.sign {
+        // A negative number's sign: its top bit.
+        let top = rec.ki64(63)?;
+        let negative = rec.emit(IrOp::BSHR, IrType::I64, number.0, top.0)?;
+        length = rec.emit(IrOp::ADD, IrType::I64, length.0, negative.0)?;
+    }
+    let head = usize::from(shape.sign) + shape.prefix;
+    if head != 0 {
+        let head = rec.ki64(head as i64)?;
+        length = rec.emit(IrOp::ADD, IrType::I64, length.0, head.0)?;
+    }
+    Ok(length)
+}
+
+/// The length of the `str_plan` text `text` computed inline, when its plan holds constant
+/// strs, str fields, and format words for exact strs or ungrouped immediate ints: the
+/// constants' total plus each field's `str.length` or digit count, padded to its width,
+/// with no call, so that `specialize` can sink the text if nothing else reads it. `None`
+/// for any other plan, whose length only the plan's length helper counts.
 ///
 /// # Errors
 /// The trace is full.
@@ -107,26 +190,70 @@ pub(super) fn inline_length(rec: &mut Recorder, text: IrRef) -> RecResult<Option
     let mut args = [p0, p1, p2, p3].into_iter();
     let mut constant = 0_usize;
     let mut fields = Vec::with_capacity(4);
-    for &item in tuple::as_slice(&items) {
-        if item.is_none() {
-            let Some(field) = args.next() else {
-                return Ok(None);
-            };
-            fields.push(field);
+    let mut items = tuple::as_slice(&items).iter().copied();
+    while let Some(item) = items.next() {
+        if let Some(part) = Gc::<Str>::exact(item) {
+            constant += string::len(part);
             continue;
         }
-        let Some(part) = Gc::<Str>::exact(item) else {
+        let Some(field) = args.next() else {
             return Ok(None);
         };
-        constant += string::len(part);
+        if item.is_none() {
+            fields.push(Measured::Text(field));
+            continue;
+        }
+        let Some(low) = items.next() else {
+            return Ok(None);
+        };
+        if !item.is_int() || !low.is_int() {
+            return Ok(None);
+        }
+        let word = ((item.as_int() as u64) << 32) | (low.as_int() as u64 & 0xffff_ffff);
+        let Some(shape) = objects::format::length_shape(word) else {
+            return Ok(None);
+        };
+        let base = match shape.kind {
+            Kind::Str => IrType::STR,
+            _ if shape.grouped => return Ok(None),
+            _ => IrType::INT,
+        };
+        if rec.ir().ty(field).base() != base {
+            return Ok(None);
+        }
+        fields.push(Measured::Shaped(field, shape));
     }
     let Ok(constant) = i64::try_from(constant) else {
         return Ok(None);
     };
     let mut length = rec.ki64(constant)?;
     for field in fields {
-        let field = super::join::contents(rec, field);
-        let n = rec.emit(IrOp::FLOAD, IrType::I64, field.0, Field::StrLength as u16)?;
+        let n = match field {
+            Measured::Text(field) => {
+                let field = super::join::contents(rec, field);
+                rec.emit(IrOp::FLOAD, IrType::I64, field.0, Field::StrLength as u16)?
+            }
+            Measured::Shaped(field, shape) => {
+                let mut n = if matches!(shape.kind, Kind::Str) {
+                    let field = super::join::contents(rec, field);
+                    let n = rec.emit(IrOp::FLOAD, IrType::I64, field.0, Field::StrLength as u16)?;
+                    match shape.precision {
+                        Some(precision) => {
+                            let precision = rec.ki64(precision as i64)?;
+                            rec.emit(IrOp::MIN, IrType::I64, n.0, precision.0)?
+                        }
+                        None => n,
+                    }
+                } else {
+                    int_length(rec, field, shape)?
+                };
+                if shape.width != 0 {
+                    let width = rec.ki64(shape.width as i64)?;
+                    n = rec.emit(IrOp::MAX, IrType::I64, n.0, width.0)?;
+                }
+                n
+            }
+        };
         length = rec.emit(IrOp::ADD, IrType::I64, length.0, n.0)?;
     }
     Ok(Some(length))

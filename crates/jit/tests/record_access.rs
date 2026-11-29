@@ -2873,7 +2873,7 @@ fn inlined_calls_and_container_operations_record_without_fallback() {
     let traces = fixture.traces("membership_equal_float", 100, int(100));
     assert_lowered("membership_equal_float", &traces, &["hdr.type", probe]);
     let traces = fixture.traces("formatted", 100, int(390));
-    assert_lowered("formatted", &traces, &["call:str_plan_len", "VSTR"]);
+    assert_lowered("formatted", &traces, &["CLZ", "VSTR"]);
     let traces = fixture.traces("enumerated", 100, int(4950));
     assert_lowered(
         "enumerated",
@@ -3210,7 +3210,7 @@ fn dict_item_loops_match_cpython() {
 fn formatted_constant_diamonds_stay_in_the_trace() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("formatted_choices", 61, int(599));
-    assert_lowered("formatted_choices", &traces, &["ALOAD", "call:str_plan_len"]);
+    assert_lowered("formatted_choices", &traces, &["ALOAD", "CLZ", "VSTR"]);
 
     let mut fixture = Fixture::start(true);
     assert_eq!(fixture.call("formatted_choices", 601), int(5909));
@@ -3228,15 +3228,17 @@ fn formatted_constant_diamonds_stay_in_the_trace() {
 fn format_lengths_only_when_strings_do_not_escape() {
     let mut fixture = Fixture::new();
     let traces = fixture.traces("formatted_length_row", 100, int(1290));
-    // `str_plan_len` starts with `str_plan`: the words are compared whole.
-    assert!(
-        traces.iter().any(|t| {
-            let words: Vec<&str> = t.split_whitespace().collect();
-            words.contains(&"call:str_plan_len")
-                && t.contains("VSTR")
-                && !words.contains(&"call:str_plan")
-        })
-    );
+    // Digits counted inline: neither the length helper nor the allocation remains.
+    assert!(traces.iter().any(|t| {
+        let words: Vec<&str> = t.split_whitespace().collect();
+        words.contains(&"CLZ")
+            && t.contains("VSTR")
+            && !words.contains(&"call:str_plan_len")
+            && !words.contains(&"call:str_plan")
+    }));
+    // A grouped field's length is still the helper's.
+    let traces = fixture.traces("formatted_length_padding", 100, int(6900));
+    assert_lowered("grouped field", &traces, &["call:str_plan_len", "VSTR"]);
     let traces = fixture.traces("formatted_length_escape", 100, int(7));
     assert_lowered("escaping row", &traces, &["call:str_plan"]);
 

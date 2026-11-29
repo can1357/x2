@@ -20,7 +20,8 @@ use crate::{float, int, repr};
 use spec::{Spec, pad, reserve, signed_digits};
 
 pub use compact::{
-    AsciiPlan, build_plan, compact_spec, format_compact, js_template_word, length_kind, plan_length,
+    AsciiPlan, LengthShape, build_plan, compact_spec, format_compact, js_template_word,
+    length_kind, length_shape, plan_length,
 };
 
 pub use fields::{

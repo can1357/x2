@@ -953,6 +953,58 @@ pub const fn length_kind(word: u64) -> Option<Kind> {
     }
 }
 
+/// What decides the length of the text a [`length_kind`] word makes, read off its bits.
+#[derive(Clone, Copy, Debug)]
+pub struct LengthShape {
+    /// The operand kind the word formats.
+    pub kind: Kind,
+    /// The minimum width the field pads to.
+    pub width: usize,
+    /// The most code points a str keeps, `None` for all.
+    pub precision: Option<usize>,
+    /// An int's digit base: 10, 16, 8 or 2.
+    pub radix: u32,
+    /// Whether a nonnegative int still shows a sign (`+` or space).
+    pub sign: bool,
+    /// The length of an int's base prefix (`#` with a non-decimal type).
+    pub prefix: usize,
+    /// Whether an int's digits are grouped by a separator.
+    pub grouped: bool,
+}
+
+/// The [`LengthShape`] of a compact word with a length-only implementation.
+#[inline(always)]
+pub const fn length_shape(word: u64) -> Option<LengthShape> {
+    let Some(kind) = length_kind(word) else {
+        return None;
+    };
+    // An index into `KINDS`: 1 `d`, 2 `x`, 3 `X`, 4 `o`, 5 `b`.
+    let index = (word >> KIND_SHIFT) & 15;
+    let radix = match index {
+        1 => 10,
+        4 => 8,
+        5 => 2,
+        _ => 16,
+    };
+    Some(LengthShape {
+        kind,
+        width: ((word >> WIDTH_SHIFT) & WIDTH_MAX as u64) as usize,
+        precision: match (word >> PRECISION_SHIFT) as usize {
+            0 => None,
+            precision => Some(precision - 1),
+        },
+        radix,
+        // `+` (1) or space (3) of `SIGNS`.
+        sign: (word >> SIGN_SHIFT) & 1 != 0,
+        prefix: if word & ALTERNATE != 0 && radix != 10 {
+            2
+        } else {
+            0
+        },
+        grouped: (word >> GROUP_SHIFT) & 3 != 0,
+    })
+}
+
 /// Length of a compact plan without producing field text: code points for Python, UTF-16
 /// units for a JS template. `None` asks the caller to replay ordinary formatting.
 pub fn plan_length(rt: &Rt, items: &[Value], values: &[Value]) -> Option<usize> {
@@ -993,44 +1045,36 @@ pub fn plan_length(rt: &Rt, items: &[Value], values: &[Value]) -> Option<usize> 
 /// the digit limit applies (`limited`).
 #[inline(always)]
 fn field_length(word: u64, value: Value, limited: bool) -> Option<usize> {
-    let width = ((word >> WIDTH_SHIFT) & WIDTH_MAX as u64) as usize;
-    let length = match length_kind(word)? {
+    let shape = length_shape(word)?;
+    let length = match shape.kind {
         Kind::Str => {
             let n = string::len(Gc::<Str>::exact(value)?);
-            match (word >> PRECISION_SHIFT) as usize {
-                0 => n,
-                precision => n.min(precision - 1),
-            }
+            shape.precision.map_or(n, |precision| n.min(precision))
         }
         Kind::Int if value.is_int() && !limited => {
             let number = value.as_int();
             let magnitude = number.unsigned_abs();
-            // An index into `KINDS`: 1 `d`, 2 `x`, 3 `X`, 4 `o`, 5 `b`.
-            let kind = (word >> KIND_SHIFT) & 15;
-            let digits = if kind == 1 {
+            let digits = if shape.radix == 10 {
                 string::decimal_count(magnitude)
             } else {
                 let bits = magnitude.bit_width().max(1) as usize;
-                match kind {
-                    5 => bits,
-                    4 => bits.div_ceil(3),
+                match shape.radix {
+                    2 => bits,
+                    8 => bits.div_ceil(3),
                     _ => bits.div_ceil(4),
                 }
             };
-            // A sign shows for a negative number, or by `+` (1) or space (3) of `SIGNS`.
-            let sign = number < 0 || (word >> SIGN_SHIFT) & 1 != 0;
-            let prefix = usize::from(word & ALTERNATE != 0 && kind != 1) * 2;
-            let head = usize::from(sign) + prefix;
-            if (word >> GROUP_SHIFT) & 3 == 0 {
-                head + digits
-            } else {
+            let head = usize::from(number < 0 || shape.sign) + shape.prefix;
+            if shape.grouped {
                 let spec = decode(word);
                 Layout::from_lengths(head, digits, 0, group_of(&spec), &spec).body
+            } else {
+                head + digits
             }
         }
         _ => return None,
     };
-    Some(width.max(length))
+    Some(shape.width.max(length))
 }
 
 /// The piece of `value` formatted by `word`: ASCII number text laid out at `used` of `arena`

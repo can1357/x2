@@ -1813,12 +1813,15 @@ formatted string: an exit that exposes it must reconstruct its value from that i
 fields, not the length or the previous iteration's text. Unsupported formats use the normal
 formatting path.
 
-When the plan holds only text (constant strs and exact-str fields), builtin `len` of its
-result is computed in the trace (`format_length::inline_length`: the constants' total plus each
-field's `str.length`), with no helper call. A plan result then read only by exits keeps no call
+When the plan holds constant strs, exact-str fields, and format words of exact strs or ungrouped
+immediate ints, builtin `len` of its result is computed in the trace
+(`format_length::inline_length`: the constants' total plus each field's `str.length`, capped by a
+precision, or an int's digit count from a table indexed by its magnitude's leading zeros plus
+its sign and base prefix, each raised to the field's width), with no helper call; a grouped int
+field leaves the length to `str_plan_len`. A plan result then read only by exits keeps no call
 either (`specialize`, `lower_unmeasured`): it becomes a `VSTR` the exits materialise, and its
 refusal guard requires the heap's allocation-observer flag clear (tracemalloc sets it), so
-`len(f"{a}:{b}|{c}-{d}")` of str fields allocates no string. (JavaScript templates join
+`len(f"{i}:{i * 2:>8}|{s}")` allocates no string. (JavaScript templates join
 surrogate pairs across parts and are built by `str_build`, never a plan.)
 
 When both arms of a forward branch load same-type constants into the same slot, an exact
