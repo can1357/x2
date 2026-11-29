@@ -18,7 +18,8 @@
 //! Code placement: `jmp`, `jcc` and `call` reach ±2 GiB (`rel32`). The mcode area, which holds
 //! every trace, its exit stubs and links between traces, must therefore lie within one 2 GiB
 //! window; helpers and the exit handler outside that window are reached through `r11` or an
-//! 8-byte literal (`jmp [rip + lit]`).
+//! 8-byte literal (`jmp [rip + lit]`). On Linux the area is placed within reach of x2's text
+//! when it can be (`pal::memory::slab::reserve`), so calls to Rust helpers are `call rel32`.
 
 use isa::x64::{Gpr, Xmm};
 

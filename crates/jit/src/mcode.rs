@@ -4,7 +4,9 @@
 //! **One area.** A thread's machine code lives in a single mapping of at most
 //! [`MAX_AREA`] bytes (`--jit-maxmcode`, default 32 MiB), so any two addresses in it are
 //! within reach of an arm64 `b`/`bl` (±128 MiB) and an x86-64 `rel32`; calls out of the area
-//! (Rust helpers, the exit handler) use absolute addresses (docs/contracts/jit-ir.md §7.1).
+//! (Rust helpers, the exit handler) use absolute addresses (docs/contracts/jit-ir.md §7.1),
+//! except on x86-64 Linux, where the area lies within `rel32` reach of x2's text when an
+//! address there is free (`pal::memory::slab::reserve`) and those calls are direct.
 //! Pages are only committed when written, so an unused area costs address space only.
 //!
 //! **Growth.** On macOS arm64 the area's address range is reserved inaccessible and only its

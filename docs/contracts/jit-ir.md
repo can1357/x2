@@ -2191,7 +2191,7 @@ may use its own typed register names, e.g. `emit::x64::{Gpr, Xmm}`).
 | caller-saved (clobbered by calls) | x0–x17, lr, d0–d7, d16–d31 (d8–d15 keep their low 64 bits) | rax rcx rdx rsi rdi r8–r11, all xmm |
 | C arguments | x0–x7, d0–d7 | rdi rsi rdx rcx r8 r9, xmm0–7 |
 | result | x0 / d0 | rax / xmm0 |
-| helper call | `movz/movk x17` ×4 + `blr x17` | `mov r11, imm64` + `call r11` |
+| helper call | `movz/movk x17` ×4 + `blr x17` | `call rel32` in reach (Linux maps the mcode area within 2 GiB of x2's text when it can), else `mov r11, imm64` + `call r11` |
 | interpreter handler ABI (`J*` handler side) | pc x20, base x21, kbase x22, dispatch x23, th x24, ins w25 | pc r12, base r13, kbase r14, dispatch r15, th rdi, ins esi |
 
 TH is the stable ABI thread of this activation, not a shared interpreter. Its poll word and

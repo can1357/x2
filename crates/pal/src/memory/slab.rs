@@ -179,7 +179,8 @@ mod platform {
     /// at `fork` here, so [`commit`] has nothing left to do. On Linux with `alias`, two views
     /// of a fresh `memfd` (code read-execute, write read-write); otherwise, or when the
     /// `memfd` cannot be mapped executable (`vm.memfd_noexec=2`, a sandbox), one private
-    /// read-execute mapping written in place.
+    /// read-execute mapping written in place. On x86-64 Linux the code view goes within
+    /// `rel32` reach of x2's own text when an address there is free ([`near`]).
     pub fn reserve(size: usize, alias: bool) -> io::Result<(NonNull<u8>, NonNull<u8>)> {
         #[cfg(target_os = "linux")]
         if alias && let Ok(views) = alias::map(size) {
@@ -187,7 +188,30 @@ mod platform {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = alias;
-        let base = super::super::allocate(size, super::super::Access::ReadExecute)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let near = near::map(size, |at| {
+            // SAFETY: a fresh private mapping at a free address (`MAP_FIXED_NOREPLACE`).
+            let raw = unsafe {
+                libc::mmap(
+                    at.cast(),
+                    size,
+                    libc::PROT_READ | libc::PROT_EXEC,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            if raw == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            NonNull::new(raw.cast()).ok_or_else(|| io::Error::other("mmap returned null"))
+        });
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let near = None;
+        let base = match near {
+            Some(base) => base,
+            None => super::super::allocate(size, super::super::Access::ReadExecute)?,
+        };
         #[cfg(target_os = "linux")]
         // SAFETY: advisory on the freshly created mapping.
         unsafe {
@@ -333,17 +357,18 @@ mod platform {
             Ok(file)
         }
 
-        /// Maps all of `file` shared with `prot`, at `at` (replacing what is there) or
-        /// anywhere when `at` is null.
+        /// Maps all of `file` shared with `prot`, anywhere when `at` is null, else at `at`
+        /// as `fixed` says (`MAP_FIXED`: replacing what is there; `MAP_FIXED_NOREPLACE`:
+        /// only if the range is free).
         fn view(
             file: &OwnedFd,
             at: *mut u8,
             size: usize,
             prot: libc::c_int,
+            fixed: libc::c_int,
         ) -> io::Result<NonNull<u8>> {
-            let fixed = if at.is_null() { 0 } else { libc::MAP_FIXED };
-            // SAFETY: a shared mapping of an owned file; a fixed address is the caller's
-            // own code view (`replace`).
+            // SAFETY: a shared mapping of an owned file; a replacing fixed address is the
+            // caller's own code view (`replace`).
             let raw = unsafe {
                 libc::mmap(
                     at.cast(),
@@ -363,7 +388,8 @@ mod platform {
             NonNull::new(raw.cast()).ok_or_else(|| io::Error::other("mmap returned null"))
         }
 
-        /// The code and write views of a fresh `memfd` of `size` bytes.
+        /// The code and write views of a fresh `memfd` of `size` bytes, the code view near
+        /// x2's text where [`super::near`] finds room (x86-64).
         pub fn map(size: usize) -> io::Result<(NonNull<u8>, NonNull<u8>)> {
             static HOOK: std::sync::Once = std::sync::Once::new();
             // SAFETY: registers a handler that only bumps an atomic.
@@ -371,17 +397,23 @@ mod platform {
                 libc::pthread_atfork(Some(count_fork), None, None);
             });
             let file = file(size)?;
-            let base = view(
-                &file,
-                core::ptr::null_mut(),
-                size,
-                libc::PROT_READ | libc::PROT_EXEC,
-            )?;
+            let code = libc::PROT_READ | libc::PROT_EXEC;
+            #[cfg(target_arch = "x86_64")]
+            let near = super::near::map(size, |at| {
+                view(&file, at, size, code, libc::MAP_FIXED_NOREPLACE)
+            });
+            #[cfg(not(target_arch = "x86_64"))]
+            let near = None;
+            let base = match near {
+                Some(base) => base,
+                None => view(&file, core::ptr::null_mut(), size, code, 0)?,
+            };
             match view(
                 &file,
                 core::ptr::null_mut(),
                 size,
                 libc::PROT_READ | libc::PROT_WRITE,
+                0,
             ) {
                 Ok(write) => Ok((base, write)),
                 Err(error) => {
@@ -408,6 +440,7 @@ mod platform {
                 core::ptr::null_mut(),
                 size,
                 libc::PROT_READ | libc::PROT_WRITE,
+                0,
             )?;
             // SAFETY: `[from, size)` lies in both views (caller contract), which are
             // distinct mappings.
@@ -422,6 +455,7 @@ mod platform {
                 base.as_ptr(),
                 size,
                 libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_FIXED,
             ) {
                 // SAFETY: the fresh write view mapped above.
                 unsafe { libc::munmap(fresh.as_ptr().cast(), size) };
