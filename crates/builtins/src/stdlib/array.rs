@@ -2018,7 +2018,10 @@ unsafe fn export(rt: &mut Rt, this: Value, _: BufferFlags) -> PyResult<BufferExp
 fn counted_contiguous(this: Value, flags: BufferFlags) -> Option<CountedContiguousParts> {
     let array = payload(&this)?;
     let storage = &array.storage;
-    let (buf, len) = storage.buffer_span();
+    let (buf, len) = {
+        let mut data = storage.data.try_borrow_mut().ok()?;
+        (data.as_mut_ptr(), data.len())
+    };
     let itemsize = array.code.size;
     let shape = if flags.contains(BufferFlags::ND) {
         let count = (len / itemsize) as isize;
@@ -2053,7 +2056,9 @@ static BUFFER_PROCS: BufferProcs =
 static ARRAY_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(array_new)),
     MethodDef::method("__len__", NativeFn::NoArgs(len)).with_trace(trace_len),
-    MethodDef::method("__getitem__", NativeFn::OneArg(getitem)).with_trace(trace_getitem),
+    MethodDef::method("__getitem__", NativeFn::OneArg(getitem))
+        .as_intrinsic(objects::Intrinsic::BufferItem)
+        .with_trace(trace_getitem),
     MethodDef::method(
         "__setitem__",
         NativeFn::Positional {
@@ -2062,6 +2067,7 @@ static ARRAY_METHODS: &[MethodDef] = &[
             f: setitem,
         },
     )
+    .as_intrinsic(objects::Intrinsic::BufferItem)
     .with_trace(trace_setitem),
     MethodDef::method("__delitem__", NativeFn::OneArg(delitem)),
     MethodDef::method("__contains__", NativeFn::OneArg(contains)),

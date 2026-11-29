@@ -491,6 +491,25 @@ impl Backend for X64<'_> {
             IrOp::UMULH => umulh(cx, r, ins),
             IrOp::NEG | IrOp::ABS => neg_abs(cx, r, ins),
             IrOp::MIN | IrOp::MAX => min_max(cx, r, ins),
+            IrOp::F32PACK => {
+                let dst = cx.dest(r, GPRS)?;
+                let src = cx.alloc1(ins.ref1(), FPRS)?;
+                cx.be.e.movd_rx(gpr(dst), FTMP);
+                cx.be.e.cvtsd2ss_rr(FTMP, xmm(src));
+                Ok(())
+            }
+            IrOp::F32UNPACK => {
+                let dst = cx.dest(r, FPRS)?;
+                let src = cx.alloc1(ins.ref1(), GPRS)?;
+                // Only a directly forwarded pack proves canonical input bits.
+                let bits = cx.ir.ins(ins.ref1());
+                if bits.op() != IrOp::F32PACK || bits.t.is_phi() {
+                    canonicalize_double(&mut cx.be.e, xmm(dst))?;
+                }
+                cx.be.e.cvtss2sd_rr(xmm(dst), xmm(dst));
+                cx.be.e.movd_xr(xmm(dst), gpr(src));
+                Ok(())
+            }
             IrOp::FPMATH => fpmath(cx, r, ins),
             IrOp::MULERR => mul_error(cx, r, ins),
             IrOp::FSQRT2 => sqrt_pair(cx, r, ins),

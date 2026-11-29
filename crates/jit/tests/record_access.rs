@@ -78,6 +78,208 @@ def items(n):
         i = i + 1
     return t
 
+def word32_floats(n):
+    from array import array
+    a = array('f', [0])
+    total = 0.0
+    for i in range(n):
+        a[-1] = 16777216.0 + (i & 1)  # midway rounds to even
+        total += a[-1]
+    return total
+
+def word32_ints(n):
+    from array import array
+    a = array('i', [-2147483648, 2147483647])
+    total = 0
+    for i in range(n):
+        a[1] = -i
+        total += a[0] + a[1]
+    return total
+
+def word64_words(n):
+    from array import array
+    values = [-(1 << 63), (1 << 63) - 1, 3, (0x12345678 << 32) | 0xdeadbeef]
+    packed = array('q', values)
+    out = array('q', [0]) * 4
+    for i in range(n):
+        j = i & 3
+        out[j] = packed[j]
+    assert out.tobytes() == packed.tobytes() and list(out) == values
+    return n
+
+def signed_view_aliases(n):
+    from array import array
+    import sys
+    a = array('q', [0, 0, 0])
+    words = memoryview(a).cast('B').cast('i')[2:4]
+    low = 0 if sys.byteorder == 'little' else 1
+    for i in range(n):
+        a[1] = (i << 32) + 7
+        words[low] = -1
+        assert a[1] == (i << 32) + (1 << 32)-1
+        assert words[low] == -1
+    readonly = words.toreadonly()
+    for view in [words]*n + [readonly]:
+        try:
+            view[low] = 5
+        except TypeError:
+            assert view is readonly
+        else:
+            assert view is words
+    words.release()
+    try:
+        words[low] = 6
+    except ValueError:
+        assert readonly[low] == 5
+    else:
+        raise AssertionError("released alias accepted a store")
+    return n
+
+def word64_guards(n):
+    from array import array
+    import gc
+    lo, hi = -(1 << 63), (1 << 63) - 1
+
+    # One boxed input slot changes between immediates, bools and exact big ints.
+    values = [lo, hi, 7, True] * (n // 4)
+    for code in ('q', 'l'):
+        a = array(code, [0])
+        if a.itemsize != 8:
+            continue
+        for x in values:
+            a[-1] = x
+            assert a[-1] == x
+        for bad in (1 << 63, lo - 1, 1 << 130):
+            a[0] = lo
+            try:
+                for x in [hi] * n + [bad]:
+                    a[0] = x
+            except OverflowError:
+                assert a[0] == hi
+            else:
+                raise AssertionError("wide overflow truncated")
+
+    # The cold branch reconstructs an unboxed load at a side exit, including both
+    # limits and values on either side of the immediate/heap representation change.
+    source = array('q', [lo, hi, 1 << 48, 1])
+    for stop in range(4):
+        for i in range(n + 4):
+            value = source[i & 3]
+            if i == n + stop:
+                break
+        assert value == [lo, hi, 1 << 48, 1][stop]
+
+    a = array('q', [0, 1, 2])
+    for i in range(n):
+        j = -1 - (i & 1)
+        before = a[j]
+        a.append(i + 3)
+        assert a[j] == before + 1
+    view = memoryview(a)
+    for i in range(n):
+        a[0] = lo
+        view[0] = hi
+        assert a[0] == hi
+    view.release()
+
+    class Override(array):
+        def __setitem__(self, k, v):
+            self.seen = v
+        def __getitem__(self, k):
+            return self.seen + 1
+
+    other = Override('q', [0])
+    for dest in [a] * n + [other]:
+        dest[-1] = lo
+        last = dest[-1]
+    assert other.seen == lo and last == lo + 1 and other.tobytes() == bytes(8)
+
+    class Shrink:
+        def __index__(self):
+            a.clear()
+            gc.collect()
+            return 1
+
+    try:
+        for x in [hi] * n + [Shrink()]:
+            a[0] = x
+    except IndexError:
+        assert len(a) == 0
+    else:
+        raise AssertionError("store survived resize during coercion")
+    return n
+
+def word32_guards(n):
+    from array import array
+    from struct import pack
+    class Override(array):
+        def __setitem__(self, key, val):
+            self.last = val
+        def __getitem__(self, key):
+            return self.last + 3
+
+    def round_last(a, x):
+        a[-1] = x
+        return a[-1]
+
+    scratch = array('f', [0.0])
+    view = memoryview(scratch)
+    double = array('d', [0.0])
+    subclass = Override('f', [0.0])
+    cells = [scratch] * (n - 2) + [double, subclass]
+    x = 16777217.0
+    for i, cell in enumerate(cells):
+        answer = round_last(cell, x)
+        if i < n - 2:
+            assert answer == 16777216.0 and view[0] == answer
+        elif i == n - 2:
+            assert answer == x
+        else:
+            assert answer == x + 3 and cell.tobytes() == bytes(4)
+    for i in range(n):
+        scratch[0] = 0.5
+        view[0] = -0.0
+        assert pack('d', scratch[0]) == pack('d', -0.0)
+    view.release()
+
+    # Widening an unusual negative signaling NaN must preserve its sign and
+    # canonicalize its payload exactly as the interpreter's boxed float does.
+    source = array('f')
+    source.frombytes(pack('I', 0xff800005))
+    for i in range(n):
+        scratch[0] = source[0]
+    assert scratch.tobytes() == pack('I', 0xffc00000)
+    assert source.tobytes() == pack('I', 0xff800005)
+
+    for i in range(n):
+        scratch[0] = i
+        scratch.extend([0.0] * (i + 1))
+        assert scratch[0] == i and scratch[-1] == 0.0
+    nums = array('i', [0, 1, 2])
+    for i in range(n):
+        j = -1 - (i & 1)
+        old = nums[j]
+        nums.append(i + 3)
+        assert nums[j] == old + 1 == i + 3 - (i & 1)
+    scratch.clear()
+    try:
+        round_last(scratch, 1.0)
+    except IndexError:
+        assert not scratch
+    else:
+        raise AssertionError("empty array accepted store")
+
+    for bad in (2147483648, -2147483649):
+        a = array('i', [0])
+        try:
+            for i in range(n):
+                a[0] = i if i < n - 1 else bad
+        except OverflowError:
+            assert a[0] == n - 2
+        else:
+            raise AssertionError("out-of-range integer accepted")
+    return n
+
 def mapping(n):
     d = {}
     t = 0
@@ -2255,6 +2457,28 @@ fn js_typed_arrays_and_leaves_lower_natively() {
             &["js_leaf", "js_numeric_leaf", "js_array_push", "js_array_pop", "js_extreme_step"],
         );
     }
+}
+
+#[test]
+fn python_array_word_slots_guard_and_preserve_bytes() {
+    let n = 64;
+    let float_sum = Value::from_f64(n as f64 * 16777216.0);
+    let int_sum = int(n * i64::from(i32::MIN) - n * (n - 1) / 2);
+    let mut recorder = Fixture::new();
+    assert_lowered("array('f')", &recorder.traces("word32_floats", n, float_sum),
+        &["call:buffer_at", "F32PACK", "XSTORE", "F32UNPACK"]);
+    assert_lowered("array('i')", &recorder.traces("word32_ints", n, int_sum),
+        &["call:buffer_at", "XSTORE", "i32 XLOAD"]);
+    assert_lowered("array('q')", &recorder.traces("word64_words", n, int(n)),
+        &["call:buffer_len", "AREF", "i64 XLOAD", "XSTORE"]);
+    drop(recorder);
+    let mut compiled = Fixture::start(true);
+    assert_eq!(compiled.call("word64_words", n), int(n));
+    assert_eq!(compiled.call("word64_guards", n), int(n));
+    assert_eq!(compiled.call("signed_view_aliases", n), int(n));
+    assert_eq!(compiled.call("word32_floats", n), float_sum);
+    assert_eq!(compiled.call("word32_ints", n), int_sum);
+    assert_eq!(compiled.call("word32_guards", n), int(n));
 }
 
 #[test]

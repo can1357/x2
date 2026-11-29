@@ -2598,6 +2598,9 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
         return Ok(());
     }
+    if buffer_word_item(rec, insn, key, constant, Slot::GetItem)? {
+        return Ok(());
+    }
     if let Some(getter) = python_dunder(runtime(rec), object, Slot::GetItem, 2) {
         let receiver = heap_ref(rec, insn.b)?.ok_or(Abort("call into Python: __getitem__"))?;
         guard_type_version(rec, receiver, runtime(rec).type_of(object).version.get())?;
@@ -2651,6 +2654,143 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     rec.guard(IrOp::NE, value, missing)?;
     rec.set(insn.a, value);
     Ok(())
+}
+
+/// Load the current word count and address of element zero of a guarded native buffer.
+pub(super) fn buffer_layout(rec: &mut Recorder, receiver: IrRef, code: IrRef) -> RecResult<(IrRef, IrRef)> {
+    let len = helpers::call(rec, helpers::BUFFER_LEN, &[receiver, code])?;
+    let zero = ki64(rec, 0)?;
+    let base = buffer_at(rec, receiver, zero, code)?;
+    Ok((base, len))
+}
+
+fn buffer_at(rec: &mut Recorder, receiver: IrRef, index: IrRef, code: IrRef) -> RecResult<IrRef> {
+    let ptr = helpers::call(rec, helpers::BUFFER_AT, &[receiver, index, code])?;
+    let null = kptr(rec, 0)?;
+    rec.guard(IrOp::NE, ptr, null)?;
+    Ok(ptr)
+}
+
+/// Exact native subscriptions whose registered descriptor implements buffer item semantics.
+/// Subclasses (which can change slots), other formats and coercive operands stay generic.
+fn buffer_word_item(rec: &mut Recorder, insn: &Insn, key: Value, constant: bool, slot: Slot) -> RecResult<bool> {
+    if !key.is_int() {
+        return Ok(false);
+    }
+    let rt = runtime(rec);
+    let object = rec.value(insn.b);
+    let class = rt.type_of(object);
+    let Some(method) = class.slot(slot) else { return Ok(false) };
+    let Some(objects::descr::NativeEntry::Unbound { def, owner }) = objects::descr::native_entry(method)
+        else { return Ok(false) };
+    if owner != class || !class.has_flags(TypeFlags::IMMUTABLE) || class.version.get() == 0
+        || def.intrinsic != Some(objects::Intrinsic::BufferItem)
+    {
+        return Ok(false);
+    }
+    let Some((code, count, _)) = helpers::buffer_word(rt, object, key.as_int()) else { return Ok(false) };
+    let float = code == b'f';
+    let ty = match code {
+        b'f' => IrType::U32,
+        b'i' => IrType::I32,
+        b'q' | b'l' => IrType::I64,
+        _ => return Ok(false),
+    };
+    let store = slot == Slot::SetItem;
+    if store {
+        let rhs = rec.value(insn.a);
+        if !(rhs.is_int_or_bool() || float && rhs.is_float()
+            || ty == IrType::I64 && rhs.is_bigint() && objects::int::to_i64(rhs).is_some())
+            || ty == IrType::I32 && rhs.is_int() && i32::try_from(rhs.as_int()).is_err()
+        {
+            return Ok(false);
+        }
+    }
+
+    let Some(receiver) = heap_ref(rec, insn.b)? else { return Ok(false) };
+    guard_shape(rec, receiver, object, class.version.get())?;
+    let method = rec.kobj(method)?;
+    calls::guard_definition(rec, method, def)?;
+    let index = int_key(rec, insn, key, constant)?;
+    let bits = if store {
+        let value = if rec.holds_wide(insn.a) { rec.get_val(insn.a)? } else { rec.get(insn.a)? };
+        let value = if rec.value(insn.a).is_bool() { super::arith::to_int(rec, value)? } else { value };
+        let source = rec.ty(value);
+        if float {
+            let number = match source {
+                IrType::FLT => value,
+                IrType::INT | IrType::I64 => rec.emit(IrOp::CONV, IrType::FLT, value.0, conv_mode(source, IrType::FLT))?,
+                _ => return Ok(false),
+            };
+            Some(rec.emit(IrOp::F32PACK, ty, number.0, 0)?)
+        } else {
+            let wide = match source {
+                IrType::INT | IrType::I64 => widen(rec, value)?,
+                IrType::BIGINT if ty == IrType::I64 => {
+                    // The high word must be the sign extension of the low one. Unlike
+                    // UNBOX_WIDE's refusal sentinel this admits the full signed range.
+                    let [low, high] = inline_int_words(rec, value)?;
+                    let shift = ki64(rec, 63)?;
+                    let sign = rec.emit(IrOp::BSAR, IrType::I64, low.0, shift.0)?;
+                    rec.guard(IrOp::EQ, high, sign)?;
+                    low
+                }
+                _ => return Ok(false),
+            };
+            if ty == IrType::I64 {
+                Some(wide)
+            } else {
+                let min = ki64(rec, i64::from(i32::MIN))?;
+                let max = ki64(rec, i64::from(i32::MAX))?;
+                rec.guard(IrOp::GE, wide, min)?;
+                rec.guard(IrOp::LE, wide, max)?;
+                Some(rec.emit(IrOp::CONV, ty, wide.0, conv_mode(IrType::I64, ty))?)
+            }
+        }
+    } else {
+        None
+    };
+    let code = ki64(rec, i64::from(code))?;
+    // For varying immediate indices check the live extent and base independently of
+    // the position. Both queries can leave the loop; a call that resizes kills them.
+    let at = match index {
+        Key::Const(i) => {
+            let i = ki64(rec, i)?;
+            buffer_at(rec, receiver, i, code)?
+        }
+        Key::Slot { key: r, .. } if rec.ty(r) == IrType::INT && r.is_const() => {
+            let i = ki64(rec, key.as_int())?;
+            buffer_at(rec, receiver, i, code)?
+        }
+        Key::Slot { key: r, .. } if rec.ty(r) == IrType::INT => {
+            let (base, len) = buffer_layout(rec, receiver, code)?;
+            let position = checked_index(rec, len, index, count)?;
+            if ty == IrType::I64 {
+                aref(rec, base, position)?
+            } else {
+                let shift = ki64(rec, 2)?;
+                let bytes = rec.emit(IrOp::BSHL, IrType::I64, position.0, shift.0)?;
+                rec.emit(IrOp::ADD, IrType::PTR, base.0, bytes.0)?
+            }
+        }
+        Key::Slot { key: r, .. } if rec.ty(r) == IrType::I64 => buffer_at(rec, receiver, r, code)?,
+        _ => return Ok(false),
+    };
+    if let Some(bits) = bits {
+        rec.emit(IrOp::XSTORE, IrType::NIL, at.0, bits.0)?;
+    } else {
+        let width = if ty == IrType::I64 { 3 } else { 2 };
+        let bits = rec.emit(IrOp::XLOAD, ty, at.0, width)?;
+        let value = if float {
+            rec.emit(IrOp::F32UNPACK, IrType::FLT, bits.0, 0)?
+        } else if ty == IrType::I64 {
+            bits
+        } else {
+            rec.emit(IrOp::CONV, IrType::INT, bits.0, conv_mode(ty, IrType::INT))?
+        };
+        rec.set(insn.a, value);
+    }
+    Ok(true)
 }
 
 /// Fuse `GET_ITEM; IADDVK 1; SET_ITEM` on a guarded counter hit or native
@@ -3050,6 +3190,7 @@ pub(super) fn guard_dict_miss(rec: &mut Recorder, receiver: IrRef, dict: Gc<Dict
     Ok(probe.is_some())
 }
 
+
 /// Guard the table layout and the recorded outcome of its perturb probe. An
 /// ambiguous comparison exits before the bytecode; deletion also needs the bucket.
 fn dict_probe(
@@ -3345,6 +3486,9 @@ pub(super) fn set_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         )?;
         let at = bytearray_at(rec, receiver, index)?;
         rec.emit(IrOp::XSTORE, IrType::NIL, at.0, byte.0)?;
+        return Ok(());
+    }
+    if buffer_word_item(rec, insn, key, constant, Slot::SetItem)? {
         return Ok(());
     }
     // A key `lookup_fast` can probe is one `set_fast` stores without Python.

@@ -640,6 +640,25 @@ impl Backend for Arm64<'_> {
             IrOp::MUL | IrOp::MULOV | IrOp::UMULH => int_mul(cx, r, ins),
             IrOp::NEG | IrOp::ABS => neg_abs(cx, r, ins),
             IrOp::MIN | IrOp::MAX => min_max(cx, r, ins),
+            IrOp::F32PACK => {
+                let dst = cx.dest(r, GPRS)?;
+                let src = cx.alloc1(ins.ref1(), FPRS)?;
+                let tmp = cx.scratch(FPRS.without(src))?;
+                cx.be.emit(enc::fmov_s_to_gpr(gpr(dst), fpr(tmp)))?;
+                cx.be.emit(Ok(enc::fcvt_s_from_d(fpr(tmp), fpr(src))))
+            }
+            IrOp::F32UNPACK => {
+                let dst = cx.dest(r, FPRS)?;
+                let src = cx.alloc1(ins.ref1(), GPRS)?;
+                // A forwarded F32PACK already has a canonical NaN payload. A PHI or
+                // memory load may carry arbitrary bits written through an alias.
+                let bits = cx.ir.ins(ins.ref1());
+                if bits.op() != IrOp::F32PACK || bits.t.is_phi() {
+                    canonicalize_double(cx, fpr(dst))?;
+                }
+                cx.be.emit(Ok(enc::fcvt_d_from_s(fpr(dst), fpr(dst))))?;
+                cx.be.emit(enc::fmov_s_from_gpr(fpr(dst), gpr(src)))
+            }
             IrOp::FPMATH => fpmath(cx, r, ins),
             IrOp::MULERR => mul_error(cx, r, ins),
             IrOp::FSQRT2 => sqrt_pair(cx, r, ins),

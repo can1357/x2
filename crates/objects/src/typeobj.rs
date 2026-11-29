@@ -732,6 +732,10 @@ pub enum Intrinsic {
     Ord,
     /// `min` or `max`: a trace may fold homogeneous positional numbers in argument order.
     Extremum,
+    /// Integer subscription reads or writes the corresponding item of the exact native
+    /// receiver's writable contiguous buffer, with the buffer format's numeric conversion.
+    /// Its element storage is disjoint from object metadata; only a call can relocate it.
+    BufferItem,
     /// The `index` method of a list or tuple.
     SequenceIndex,
     /// A `math` function with an IR implementation for exact numbers.

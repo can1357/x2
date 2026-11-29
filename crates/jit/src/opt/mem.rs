@@ -788,6 +788,9 @@ fn byte_buffer(buf: &IrBuf, mut base: IrRef) -> bool {
         let ins = buf.ins(base);
         match ins.op() {
             IrOp::FLOAD => return ins.op2 == Field::BackingData as u16,
+            // The registered BufferItem slot promises separate element storage. A view
+            // may overlap it: that is another ByteBuffer (or a raw unknown address).
+            IrOp::CALLL => return ins.op2 == crate::helpers::BUFFER_AT.0,
             IrOp::ADD | IrOp::AREF if ins.t.base() == IrType::PTR => base = ins.ref1(),
             _ => return false,
         }

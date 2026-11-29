@@ -585,7 +585,8 @@ impl BufferProcs {
     /// `get` does not run Python or collect and, on success, describes the same writable,
     /// one-dimensional contiguous buffer as the pinned-export provider. While the owner
     /// stays alive and the owner-owned counter is raised, the backing span and its shape
-    /// pointer stay valid and the shape value does not change. `get` itself does not pin.
+    /// pointer stay valid and the shape value does not change. Element storage is separate
+    /// from interpreter frames and object metadata. `get` itself does not pin.
     #[must_use]
     pub const unsafe fn with_counted_contiguous(
         mut self,
@@ -1328,6 +1329,20 @@ pub fn init(rt: &mut Rt) -> PyResult<()> {
     Ok(())
 }
 
+impl BufferExport {
+    fn raw_parts(&self) -> RawParts<'_> {
+        RawParts {
+            buf: self.data.as_ptr().wrapping_offset(self.offset),
+            len: self.nbytes,
+            readonly: self.readonly,
+            itemsize: self.itemsize,
+            format: &self.format,
+            shape: &self.shape,
+            strides: &self.strides,
+        }
+    }
+}
+
 /// The export behind a live memoryview, for filling a C `Py_buffer`.
 pub struct RawParts<'a> {
     /// Address of the first visible byte (the export's data plus its offset).
@@ -1393,16 +1408,7 @@ impl HeldExport {
 
     /// The export's address, length, element format and layout.
     pub fn parts(&self) -> RawParts<'_> {
-        let export = &self.export;
-        RawParts {
-            buf: export.data.as_ptr().wrapping_offset(export.offset),
-            len: export.nbytes,
-            readonly: export.readonly,
-            itemsize: export.itemsize,
-            format: &export.format,
-            shape: &export.shape,
-            strides: &export.strides,
-        }
+        self.export.raw_parts()
     }
 
     /// Bytes this export owns outside the heap (its layout vectors and root list).
@@ -1433,17 +1439,21 @@ pub fn memoryview_exports(view: &Value) -> Option<*const ExportCounter> {
 /// The [`RawParts`] of a memoryview value; `None` for other values and released views.
 pub fn raw_parts(view: &Value) -> Option<RawParts<'_>> {
     let view = native::get::<MemoryView>(view)?;
-    if view.released.get() {
-        return None;
-    }
-    let export = &view.export;
-    Some(RawParts {
-        buf: export.data.as_ptr().wrapping_offset(export.offset),
-        len: export.nbytes,
-        readonly: export.readonly,
-        itemsize: export.itemsize,
-        format: &export.format,
-        shape: &export.shape,
-        strides: &export.strides,
-    })
+    (!view.released.get()).then(|| view.export.raw_parts())
+}
+
+/// A live, writable, one-dimensional view within a counted native allocation. Traced
+/// word operations can alias its bytes with the owner's, but not with object metadata.
+/// Recheck after calls that can release the view.
+pub fn counted_view<'a>(rt: &Rt, value: &'a Value) -> Option<RawParts<'a>> {
+    let view = native::get::<MemoryView>(value)?;
+    if view.released.get() || view.export.readonly { return None; }
+    let parts = view.export.raw_parts();
+    if parts.shape.len() != 1 || parts.strides != [parts.itemsize as isize] { return None; }
+    // SAFETY: the live view roots and pins its owner. No Python runs and neither
+    // span is dereferenced here. Check containment even for an exporter with a
+    // distinct visible object, rather than inferring provenance from the owner.
+    let owner = unsafe { counted_contiguous(rt, view.owner.get(), BufferFlags::SIMPLE) }?;
+    let offset = parts.buf.addr().checked_sub(owner.buf.addr())?;
+    (offset.checked_add(parts.len)? <= owner.len).then_some(parts)
 }

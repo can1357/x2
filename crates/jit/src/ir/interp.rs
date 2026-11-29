@@ -1210,6 +1210,8 @@ impl Machine<'_> {
             IrOp::MAX if flt => Some(if f(b) > f(a) { b } else { a }),
             IrOp::MIN => Some(if (b as i64) < (a as i64) { b } else { a }),
             IrOp::MAX => Some(if (b as i64) > (a as i64) { b } else { a }),
+            IrOp::F32PACK => Some(u64::from((f(a) as f32).to_bits())),
+            IrOp::F32UNPACK => Some(fr(f64::from(f32::from_bits(a as u32)))),
             IrOp::FPMATH => {
                 let x = f(a);
                 let y = match ins.op2 {

@@ -163,11 +163,11 @@ fold_rules! {
     (NEG | ABS | BNOT | CONV | BOX, KINT, any) => kfold;
     (PSHL | PSAR, KINT, KI64) => kfold;
     (ADD | SUB | MUL | DIV | MIN | MAX | MULERR, KFLT, KFLT) => kfold;
-    (NEG | ABS | FPMATH | CONV | BOX, KFLT, any) => kfold;
+    (NEG | ABS | FPMATH | F32PACK | CONV | BOX, KFLT, any) => kfold;
     (ADD | SUB | MUL | UMULH | BAND | BOR | BXOR | BSHL | BSHR | BSAR | MIN | MAX, KI64, KI64) => kfold;
     (NEG | ABS | BNOT | CLZ | CTZ | POPCNT | CONV, KI64, any) => kfold;
     (ADD | SUB | BAND | BOR | BXOR, K32, K32) => kfold;
-    (CONV, K32, any) => kfold;
+    (CONV | F32UNPACK, K32, any) => kfold;
     (ADD | SUB | BSHL | BSHR, KPTR, KI64) => kfold;
     (BOX, KOBJ, any) => kfold;
     (BOX, KPRI, any) => kfold;
@@ -566,11 +566,18 @@ fn last_gc_step(buf: &IrBuf) -> u16 {
     buf.chain(IrOp::LOOP).0.max(last_of(buf, COLLECTING))
 }
 
+fn buffer_layout_query(ins: IrIns) -> bool {
+    ins.op() == IrOp::CALLL && matches!(crate::ir::CallId(ins.op2), crate::helpers::BUFFER_AT | crate::helpers::BUFFER_LEN)
+}
+
 /// The lowest ref an earlier copy of nonvolatile `ins` may have to replace it (module docs).
 fn cse_floor(buf: &IrBuf, ins: IrIns) -> u16 {
     let readonly_field = || Field::from_u16(ins.op2).is_some_and(Field::readonly);
     match ins.op() {
         IrOp::SLOAD => last_of(buf, &[IrOp::CALLG, IrOp::CALLS]),
+        // Neither an element store nor a pure CALLN (e.g. fma) can resize or
+        // collect the owner. An unrelated borrowing helper still ends reuse below.
+        IrOp::CALLL if buffer_layout_query(ins) => last_of(buf, COLLECTING),
         IrOp::FLOAD if readonly_field() => last_of(buf, COLLECTING),
         IrOp::XLOAD if ins.op2 & XLOAD_READONLY != 0 => last_of(buf, COLLECTING),
         IrOp::FLOAD
@@ -590,9 +597,14 @@ fn cse_floor(buf: &IrBuf, ins: IrIns) -> u16 {
 /// operands and `floor`.
 fn cse_find(buf: &IrBuf, ins: IrIns, floor: u16) -> Option<IrRef> {
     let limit = ins.op1.max(ins.op2).max(floor);
+    let layout = buffer_layout_query(ins);
     let mut r = buf.chain(ins.op()).0;
     while r > limit && r >= REF_BIAS {
         let old = buf.ins(IrRef(r));
+        if layout && !buffer_layout_query(old) {
+            // Another provider can borrow the storage. Reacquire the transient pointer.
+            return None;
+        }
         if old.op1 == ins.op1 && old.op2 == ins.op2 && old.t.base() == ins.t.base() {
             return Some(IrRef(r));
         }
@@ -713,6 +725,8 @@ fn eval(op: IrOp, t: IrType, a_t: IrType, a: u64, b: u64) -> Eval {
         IrOp::MAX if flt => Eval::Val(if f(b) > f(a) { b } else { a }),
         IrOp::MIN => Eval::Val(if (b as i64) < (a as i64) { b } else { a }),
         IrOp::MAX => Eval::Val(if (b as i64) > (a as i64) { b } else { a }),
+        IrOp::F32PACK => Eval::Val(u64::from((f(a) as f32).to_bits())),
+        IrOp::F32UNPACK => Eval::Val(fr(f64::from(f32::from_bits(a as u32)))),
         IrOp::FPMATH => {
             let x = f(a);
             let y = match b as u16 {

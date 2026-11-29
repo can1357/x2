@@ -842,6 +842,8 @@ impl Checker<'_> {
                 format!("{name} on {}", a.name())
             }),
             IrOp::MIN | IrOp::MAX => same(matches!(t.0, 5 | 6 | 16)),
+            IrOp::F32PACK => ensure(t == IrType::U32 && a == IrType::FLT, || "F32PACK needs flt -> u32".to_owned()),
+            IrOp::F32UNPACK => ensure(t == IrType::FLT && a == IrType::U32, || "F32UNPACK needs u32 -> flt".to_owned()),
             IrOp::FPMATH => ensure(
                 t == IrType::FLT && a == IrType::FLT && ins.op2 <= crate::ir::ops::FPM_SQRT,
                 || "FPMATH needs flt and a known function".to_owned(),

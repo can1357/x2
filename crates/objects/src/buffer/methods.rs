@@ -624,6 +624,7 @@ pub(super) static METHODS: &[MethodDef] = &[
     MethodDef::method("__len__", NativeFn::NoArgs(len)).with_trace(trace_len),
     MethodDef::method("__iter__", NativeFn::NoArgs(iter)),
     MethodDef::method("__getitem__", NativeFn::OneArg(indexing::getitem))
+        .as_intrinsic(crate::Intrinsic::BufferItem)
         .with_trace(indexing::trace_getitem),
     MethodDef::method(
         "__setitem__",
@@ -633,6 +634,7 @@ pub(super) static METHODS: &[MethodDef] = &[
             f: indexing::setitem,
         },
     )
+    .as_intrinsic(crate::Intrinsic::BufferItem)
     .with_trace(indexing::trace_setitem),
     MethodDef::method("__delitem__", NativeFn::OneArg(indexing::delitem)),
     MethodDef::method("__eq__", NativeFn::OneArg(equal)),

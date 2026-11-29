@@ -58,7 +58,7 @@ mod js_base {
     pub(super) const bigint: u16 = shapes + super::shapes::COUNT as u16;
 }
 
-const CORE_COUNT: usize = FMA.0 as usize + 1;
+const CORE_COUNT: usize = BUFFER_LEN.0 as usize + 1;
 const HELPER_COUNT: usize = js_base::bigint as usize + bigint::COUNT;
 
 
@@ -660,6 +660,11 @@ pub const TRACE_NATIVE_DIRECT: CallId = CallId(142);
 pub const JS_BIGINT_MULMOD: CallId = CallId(143);
 /// The platform C math library's fused multiply-add. The recorder checks for a finite result.
 pub const FMA: CallId = CallId(144);
+/// Address of a supported native-endian word of the requested format, or null. Valid
+/// only while the receiver is live and no call can invalidate the span.
+pub const BUFFER_AT: CallId = CallId(145);
+/// Live element count of a matching word buffer, or zero when no index is valid.
+pub const BUFFER_LEN: CallId = CallId(146);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -1935,6 +1940,11 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
         ),
         entry("js_bigint_mulmod", js_bigint_mulmod as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
         entry("fma", fma as *const () as usize, &[FP, FP, FP], IrType::FLT, Effects::PURE),
+        entry(
+            "buffer_at", buffer_at as *const () as usize,
+            &[TH, VL, ArgKind::I64, ArgKind::I64], IrType::PTR, Effects::LOAD,
+        ),
+        entry("buffer_len", buffer_len as *const () as usize, &[TH, VL, ArgKind::I64], IrType::I64, Effects::LOAD),
     ]
 }
 
@@ -2789,6 +2799,50 @@ unsafe extern "C" fn trace_native(
         _ => None,
     };
     result.map_or(Value::MISSING.to_bits(), to_abi)
+}
+
+/// The live format, element count and transient address of one native word.
+/// Neither the address nor the extent may be reused across an invalidating call.
+pub(crate) fn buffer_word(rt: &Rt, object: Value, index: i64) -> Option<(u8, usize, *mut u8)> {
+    use objects::buffer::{BufferFlags, counted_contiguous, counted_view};
+    let (code, width, bytes, data) = if rt.is_exact(object, objects::BuiltinType::MemoryView) {
+        let parts = counted_view(rt, &object)?;
+        let &[code @ (b'i' | b'q' | b'l')] = parts.format.as_bytes() else { return None };
+        (code, parts.itemsize, parts.len, parts.buf)
+    } else {
+        // SAFETY: `object` is live and the provider cannot run Python or collect. No
+        // caller uses the pointer across an action that could invalidate the span.
+        let parts = unsafe { counted_contiguous(rt, object, BufferFlags::FORMAT) }?;
+        let &[code] = parts.format?.to_bytes() else { return None };
+        (code, parts.itemsize, parts.len, parts.buf)
+    };
+    let shift = match (code, width) {
+        (b'f' | b'i', 4) => 2,
+        (b'q' | b'l', 8) => 3,
+        _ => return None,
+    };
+    let count = bytes >> shift;
+    let position = usize::try_from(if index < 0 { count as i64 + index } else { index }).ok()?;
+    (position < count).then(|| (code, count, data.wrapping_add(position << shift)))
+}
+
+/// # Safety
+/// `th` is the executing trace's thread; the receiver is live.
+unsafe extern "C" fn buffer_at(th: *mut Thread, object: Value, index: i64, code: i64) -> *mut u8 {
+    // SAFETY: the call site supplies the running thread and a receiver guarded to have
+    // intrinsic buffer slots. No invalidating action can intervene before the pointer's use.
+    buffer_word(unsafe { runtime(th) }, object, index)
+        .filter(|&(format, _, _)| i64::from(format) == code)
+        .map_or(core::ptr::null_mut(), |(_, _, ptr)| ptr)
+}
+
+/// # Safety
+/// `th` is the executing trace's thread; the guarded buffer receiver is live.
+unsafe extern "C" fn buffer_len(th: *mut Thread, object: Value, code: i64) -> i64 {
+    // SAFETY: caller contract. An empty or mismatched buffer admits no index.
+    buffer_word(unsafe { runtime(th) }, object, 0)
+        .filter(|&(format, _, _)| i64::from(format) == code)
+        .map_or(0, |(_, count, _)| count as i64)
 }
 
 /// [`TRACE_NATIVE_DIRECT`].
@@ -4880,6 +4934,8 @@ mod tests {
             (TRACE_NATIVE_DIRECT, "trace_native_direct"),
             (JS_BIGINT_MULMOD, "js_bigint_mulmod"),
             (FMA, "fma"),
+            (BUFFER_AT, "buffer_at"),
+            (BUFFER_LEN, "buffer_len"),
         ];
         assert_eq!(names.len(), CORE_COUNT, "every common helper has an id");
         for (id, name) in names {

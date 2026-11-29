@@ -111,7 +111,8 @@ Rules:
   identity and backends emit no canonicalisation**. Helpers returning `flt` (§6) must return
   canonical bits (`Value::from_f64(x).as_f64()`). A raw `flt XLOAD` from binary64 memory
   (such as a `Float64Array`) preserves every non-NaN bit and canonicalizes NaNs before the
-  result enters the IR. Reading arbitrary bytes as a tagged `Value` is never necessary.
+  result enters the IR. `F32UNPACK` does the same after widening binary32 bits.
+  Reading arbitrary bytes as a tagged `Value` is never necessary.
   The reference interpreter applies the `from_f64` rule to every `flt` result,
   which is the identity on hardware results; the sign of a generated NaN is the host ISA's,
   as in the interpreter itself.
@@ -355,6 +356,8 @@ set), **M** guard bit mandatory.
 | 94 | `CLZ` | ref | lit | N | i64 | count leading zero bits in the low op2 bits of an `i64` (op2 = 32 or 64); all zero yields op2 |
 | 95 | `CTZ` | ref | lit | N | i64 | count trailing zero bits over the same width, including the same result for zero |
 | 96 | `NEWCELL` | ref | — | A M | obj | Empty closure cell of the builtin class op1 (`KOBJ`); `FSTORE cell.contents` initializes a captured parameter. |
+| 98 | `F32PACK` | ref | — | N | u32 | Round a canonical `flt` to binary32 and return its IEEE bits. |
+| 99 | `F32UNPACK` | ref | — | N | flt | Widen `u32` binary32 bits; NaNs canonicalize with sign retained. |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
@@ -414,6 +417,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | items | `GET_ITEM_LIST_INT GET_ITEM_TUPLE_INT` | P13: kind guards (`UNBOX list/tuple`, `UNBOX int`), `CONV int→i64`, negative index fix-up (`ADD len` under a sign guard), `FLOAD list.len`/`tuple.len`, `ABC`, `FLOAD list.items` / `FREF tuple.item0`, `AREF`, `ALOAD` (val, or typed+guarded when the consumer needs a type) |
 | | `JS_GET_ELEM`, in-bounds `Array.prototype.at` | For a dense exact array, guard `hdr.aux & JS_HOLES == 0` and bounds before loading the own data element. An indexed accessor introduces a hole; unrelated named properties, prototype overrides and write restrictions do not affect an own data read. |
 | | `SET_ITEM_LIST_INT` | as above + `ASTORE` + `ABAR list index` when the value may be a heap reference |
+| | `GET_ITEM`, `SET_ITEM` (including constant keys), exact native word `array` | `buffer_at` checks the live format, borrow and signed index behind receiver-class and slot-definition guards. A varying immediate index uses the live `buffer_len`, bounds and a scaled offset from element zero; resizing invalidates both layout queries. `XLOAD` / `XSTORE` access the actual bytes, including exported aliases: four bytes for `f` (round before forwarding) and `i` (guard int32 range), eight for `q` and eight-byte `l` (signed i64). |
 | | `GET_ITEM_DICT SET_ITEM_DICT` | P14: helper calls (`CALLL`/`CALLS`/`CALLA` + `ERRCHK`); P13: G |
 | | `GET_ITEM_STR_INT` | Exact inline width-1 str: normalize the index, guard bounds and storage, `XLOAD u8` from `str.data`, then load the shared Latin-1 str by code unit; otherwise `str_item` with a `MISSING` exit |
 | | `GET_ITEM_K SET_ITEM_K` on a shaped dict | For a present exact string, guard `dict.shape & 0x7fff` against its nonzero string layout and address the fixed word in `dict.inline_values` on the current receiver. JS named reads and writes use the same guard, including when only symbols have data descriptors. Plain stores retain the indexed barrier. Other layouts can use `DPROBE` or the runtime protocol. |
@@ -1637,8 +1641,11 @@ through its trace body (`defaultdict` with a builtin class factory); other misse
 lookup so `__missing__` can run. Exact bytes and bytearray subscripts and
 iterator steps guard the current length before loading a byte. Bytearray reads and writes
 reload the current window pointer; a byte store guards the index and immediate value range
-before writing. Scalar `array.array` and `memoryview` subscriptions use the checked native
-slot, which re-reads the live storage, bounds and format rather than caching an export address.
+before writing. Exact `array` scalar subscriptions can use the live word layout for
+`f`, `i`, `q` and eight-byte `l` (§3.5). The same integer accesses apply to writable,
+one-dimensional, contiguous `memoryview` aliases within counted native storage.
+Other formats or layouts use the checked native slot. Neither path reuses a span across
+a call that could resize the owner or release the view.
 Buffered iteration uses a checked native step only when it
 can return a complete line without a raw callback. A native method may supply a non-reentrant
 trace body, which either completes the call or declines before any observable effect.

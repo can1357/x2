@@ -234,6 +234,10 @@ macro_rules! for_each_irop {
             96 NEWCELL [Alloc, Ref, No, M, SINK, GC],
             /// Population count of the set bits of an `i64` (op2 is 64).
             97 POPCNT [Pure, Ref, Lit],
+            /// Round a `flt` to binary32 and return its raw `u32` bits.
+            98 F32PACK [Pure, Ref, No],
+            /// Widen binary32 bits to a `flt`, canonicalizing NaNs with their sign kept.
+            99 F32UNPACK [Pure, Ref, No],
         }
     };
 }
