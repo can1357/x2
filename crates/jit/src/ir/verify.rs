@@ -780,6 +780,14 @@ impl Checker<'_> {
             })
         };
         let nil = || ensure(t == IrType::NIL, || format!("{name} has no result"));
+        // A binary32 value feeds only single-precision arithmetic and its widening.
+        let info = op.info();
+        let f32_operand = (info.op1 == Operand::Ref && a == IrType::F32)
+            || (info.op2 == Operand::Ref && b == IrType::F32);
+        ensure(
+            !f32_operand || matches!(op, IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV | IrOp::FPMATH | IrOp::CONV),
+            || format!("{name} of an f32 operand"),
+        )?;
         match op {
             IrOp::LT
             | IrOp::GE
@@ -842,8 +850,9 @@ impl Checker<'_> {
                     format!("{name} on ptr needs ptr and i64")
                 })
             }
-            IrOp::ADD | IrOp::SUB => same(matches!(t.0, 5 | 6 | 16 | 17)),
-            IrOp::MUL => same(matches!(t, IrType::FLT | IrType::I64 | IrType::INT)),
+            IrOp::ADD | IrOp::SUB => same(matches!(t.0, 5 | 6 | 16 | 17 | 21)),
+            IrOp::MUL => same(matches!(t, IrType::FLT | IrType::F32 | IrType::I64 | IrType::INT)),
+            IrOp::DIV => same(t == IrType::FLT || t == IrType::F32),
             IrOp::UMULH => same(t == IrType::I64),
             IrOp::CLZ | IrOp::CTZ => ensure(
                 t == IrType::I64 && a == IrType::I64 && matches!(ins.op2, 32 | 64),
@@ -853,7 +862,7 @@ impl Checker<'_> {
                 t == IrType::I64 && a == IrType::I64 && ins.op2 == 64,
                 || format!("{name} needs an i64"),
             ),
-            IrOp::DIV | IrOp::MULERR | IrOp::FSQRT2 => same(t == IrType::FLT),
+            IrOp::MULERR | IrOp::FSQRT2 => same(t == IrType::FLT),
             IrOp::FDIV2 => {
                 let pair = |arg: IrRef| {
                     let pair = self.buf.ins(arg);
@@ -892,8 +901,9 @@ impl Checker<'_> {
             IrOp::F32PACK => ensure(t == IrType::U32 && a == IrType::FLT, || "F32PACK needs flt -> u32".to_owned()),
             IrOp::F32UNPACK => ensure(t == IrType::FLT && a == IrType::U32, || "F32UNPACK needs u32 -> flt".to_owned()),
             IrOp::FPMATH => ensure(
-                t == IrType::FLT && a == IrType::FLT && ins.op2 <= crate::ir::ops::FPM_F32,
-                || "FPMATH needs flt and a known function".to_owned(),
+                (t == IrType::FLT && a == IrType::FLT && ins.op2 <= crate::ir::ops::FPM_F32)
+                    || (t == IrType::F32 && a == IrType::F32 && ins.op2 == crate::ir::ops::FPM_SQRT),
+                || "FPMATH needs flt and a known function, or f32 and sqrt".to_owned(),
             ),
             // `i64`: a wide Python int (jit-ir.md §2.1).
             IrOp::ADDOV | IrOp::SUBOV | IrOp::MULOV | IrOp::FLOORDIV | IrOp::MOD => {

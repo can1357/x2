@@ -1787,6 +1787,14 @@ fn fp_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         core::mem::swap(&mut a, &mut b);
     }
     let dst = cx.dest(r, FPRS)?;
+    if ins.t.base() == IrType::F32 {
+        // Binary32 operands are in registers or spill slots (no constants, no fused loads).
+        match fpr_src(cx, b, FPRS.without(dst))?.at(&cx.be.e)? {
+            RegMem::Reg(reg) => cx.be.e.ss_rr(op, xmm(dst), reg),
+            RegMem::Mem(mem) => cx.be.e.ss_rm(op, xmm(dst), mem),
+        }
+        return cx.left(dst, a);
+    }
     fp_binary(cx, op, dst, a, b)
 }
 
@@ -1960,6 +1968,11 @@ fn fpmath(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         let src = cx.alloc1(ins.ref1(), FPRS)?;
         cx.be.e.cvtss2sd_rr(xmm(dst), xmm(dst));
         cx.be.e.cvtsd2ss_rr(xmm(dst), xmm(src));
+        return Ok(());
+    }
+    if ins.t.base() == IrType::F32 {
+        let src = cx.alloc1(ins.ref1(), FPRS)?;
+        cx.be.e.ss_rr(SseOp::Sqrt, xmm(dst), xmm(src));
         return Ok(());
     }
     let src = fpr_src(cx, ins.ref1(), FPRS)?.at(&cx.be.e)?;
@@ -2568,6 +2581,18 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             let dst = cx.dest(r, FPRS)?;
             let src = cx.alloc1(a, GPRS)?;
             int_to_fp(&mut cx.be, xmm(dst), gpr(src), src_t == IrType::INT);
+            Ok(())
+        }
+        (IrType::FLT, IrType::F32) => {
+            let dst = cx.dest(r, FPRS)?;
+            let src = cx.alloc1(a, FPRS)?;
+            cx.be.e.cvtsd2ss_rr(xmm(dst), xmm(src));
+            Ok(())
+        }
+        (IrType::F32, IrType::FLT) => {
+            let dst = cx.dest(r, FPRS)?;
+            let src = cx.alloc1(a, FPRS)?;
+            cx.be.e.cvtss2sd_rr(xmm(dst), xmm(src));
             Ok(())
         }
         (IrType::BOOL | IrType::I32 | IrType::U32 | IrType::U16 | IrType::U8, IrType::INT) => {
@@ -3400,6 +3425,12 @@ fn load(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         _ => mem_operand(cx, ins.ref1(), GPRS)?,
     };
     let t = ins.t.base();
+    if !value_word && t == IrType::F32 {
+        if let Some(dst) = dst {
+            cx.be.e.movss_rm(xmm(dst), mem);
+        }
+        return Ok(());
+    }
     if !value_word && t == IrType::FLT {
         // The raw binary64 bits, a NaN's payload included (jit-ir.md §2).
         if let Some(dst) = dst {

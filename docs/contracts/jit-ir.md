@@ -77,6 +77,7 @@ entry bytes `JLOOP = 0xe0`, `JENTER = 0xe1`.
 | 15 | `ptr` | raw address (stack, cache record, field) | address | not boxable | — |
 | 16 | `i64` | raw signed 64-bit (lengths, indices, counts) | i64 | not boxable | — |
 | 17 | `i32` / 18 `u32` / 19 `u16` / 20 `u8` | raw narrow fields | zero/sign-extended into 64 bits | not boxable | — |
+| 21 | `f32` | — | binary32 in the low 32 bits of an FPR | not boxable | — |
 
 Tag words (`abi::Value`, crates/abi/src/value.rs:91-131): `TAG(k) = 0xfff8_0000_0000_0000 |
 k << 47`, `tag17 = bits >> 47 = 0x1fff0 + k`: `TAG_INT` (k 1) `0xfff8_8000_0000_0000`,
@@ -123,7 +124,8 @@ Rules:
   raw IEEE values. So reading arbitrary bytes as a tagged `Value` is never possible, and every
   boxed float matches the interpreter's; with two NaN operands of different signs the
   propagated sign may differ from the interpreter's (a signaling operand takes precedence on
-  arm64). Debug builds check the rule per trace: `verify::verify_flt_uses` gives every use of
+  arm64), and so may that of an `f32` operation narrowed from `FPMATH f32` (§3.2), whose raw
+  binary32 operands were not quieted by widening. Debug builds check the rule per trace: `verify::verify_flt_uses` gives every use of
   a `flt` a kind (numeric, canonical, raw: `ir::nan::uses`), and the assembler checks that each
   canonical use of a `flt` that may hold a payload asked `Asm::boxes_payload`.
   The reference interpreter applies the `from_f64` rule to every `flt` result (one of the
@@ -305,15 +307,15 @@ set), **M** guard bit mandatory.
 | 25 | `KPTR` | — | — | K (2) | ptr | payload: non-GC address |
 | 26 | `KVAL` | — | — | K (2) | val | payload: `Value` bits (specials, any boxed constant) |
 | 27 | `KI64` | — | — | K (2) | i64 | payload: raw i64 |
-| 28 | `ADD` | ref | ref | N C | int (proven no overflow), flt, i64, ptr | `a + b` (ptr + i64 bytes) |
+| 28 | `ADD` | ref | ref | N C | int (proven no overflow), flt, f32, i64, ptr | `a + b` (ptr + i64 bytes) |
 | 29 | `SUB` | ref | ref | N | as ADD | `a - b` |
-| 30 | `MUL` | ref | ref | N C | int (proven no overflow), flt, i64 | `a * b`; on `int`, multiply one shifted operand by the other's unshifted payload |
-| 31 | `DIV` | ref | ref | N | flt | IEEE `a / b` (the recorder guards `b != 0.0` first) |
+| 30 | `MUL` | ref | ref | N C | int (proven no overflow), flt, f32, i64 | `a * b`; on `int`, multiply one shifted operand by the other's unshifted payload |
+| 31 | `DIV` | ref | ref | N | flt, f32 | IEEE `a / b` (the recorder guards `b != 0.0` first) |
 | 32 | `NEG` | ref | — | N W | flt, i64; int (M) | `-a`; int fails on `-INT_MIN` |
 | 33 | `ABS` | ref | — | N W | flt; int (M) | `abs(a)`; int fails on `INT_MIN` |
 | 34 | `MIN` | ref | ref | N | int, flt, i64 | `b < a ? b : a` (Python `min(a, b)`: first wins ties and NaN-vs-number orders) |
 | 35 | `MAX` | ref | ref | N | int, flt, i64 | `b > a ? b : a` (Python `max(a, b)`) |
-| 36 | `FPMATH` | ref | lit | N | flt | `FPM_FLOOR 0`, `FPM_CEIL 1`, `FPM_TRUNC 2`, `FPM_SQRT 3` (recorder guards domain), `FPM_F32 4` (round to the nearest binary32, ties to even, and widen back: `F32UNPACK (F32PACK x)` folds to it; a NaN stays a NaN with its sign) |
+| 36 | `FPMATH` | ref | lit | N | flt | `FPM_FLOOR 0`, `FPM_CEIL 1`, `FPM_TRUNC 2`, `FPM_SQRT 3` (recorder guards domain), `FPM_F32 4` (round to the nearest binary32, ties to even, and widen back: `F32UNPACK (F32PACK x)` folds to it; a NaN stays a NaN with its sign); on `f32` only `FPM_SQRT` |
 | 37 | `ADDOV` | ref | ref | N C M | int, i64 | `a + b`; fails on leaving the type's range (47-bit payload for `int`, 64-bit for `i64`, §2.1) |
 | 38 | `SUBOV` | ref | ref | N M | int, i64 | `a - b`, as ADDOV |
 | 39 | `MULOV` | ref | ref | N C M | int, i64 | `a * b`, as ADDOV |
@@ -389,7 +391,20 @@ ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UG
 recorder truncates first with `FPMATH trunc` when Python truncates), `int→i64` (payload,
 `x >> 17`), `i64→int` (guard fails outside the int range; unguarded when proven in range),
 `i64→flt`, `u8/u16/u32→i64` (zero-extend), `i32→i64` (sign-extend), `i64→i32/u32/u16/u8`
-(truncate), and `val→i64` (reinterpret the boxed bits unchanged; not a numeric conversion).
+(truncate), `val→i64` (reinterpret the boxed bits unchanged; not a numeric conversion),
+`flt→f32` (round to the nearest binary32) and `f32→flt` (exact).
+
+**Single precision.** An `f32` value feeds only `ADD`/`SUB`/`MUL`/`DIV` and `FPMATH sqrt` of
+`f32`s and `CONV f32→flt`; snapshots, `PHI`s and stores never see one (the verifier checks
+the uses). FOLD makes `FPMATH (op a b) f32`, for `op` one of `ADD SUB MUL DIV` or `FPMATH
+sqrt`, into `CONV f32→flt (op.f32 a' b')` when `a` and `b` are binary32 values with a free
+`f32` form: the `f32` a `CONV f32→flt` widened, a raw `u32` element widened by `F32UNPACK`
+read again as an `f32` `XLOAD` (only when nothing that may write memory follows the original
+load), or a `KFLT` exact in binary32 (`CONV flt→f32` of it, loop-invariant). Rounding the
+double result of these operations on binary32 operands is the binary32 operation (53 ≥ 2·24 +
+2 bits), overflow, subnormals and signed zeros included; the operand order is kept, so the
+same operand's NaN propagates (but see the signaling NaN note in §2). `FPMATH f32` of a value
+widened from binary32 (`F32UNPACK`, `CONV f32→flt`) is that value.
 
 ### 3.3 Semantics the reference interpreter fixes
 

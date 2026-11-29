@@ -49,7 +49,8 @@ use abi::Value;
 
 use super::{Folded, MemOpt, OptFlags, StoreAction, last_of};
 use crate::ir::ops::{
-    FPM_CEIL, FPM_F32, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, UNBOX_INTS, XLOAD_READONLY, XLOAD_VOLATILE, conv_dst,
+    FPM_CEIL, FPM_F32, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, UNBOX_INTS, XLOAD_READONLY, XLOAD_VALUE, XLOAD_VOLATILE,
+    conv_dst,
     conv_mode, conv_src,
 };
 use crate::ir::types::{
@@ -257,6 +258,12 @@ fold_rules! {
     (BOR, BAND, any) => shortcut_bit_absorb;
     (FPMATH, CONV, any) => shortcut_fpmath;
     (FPMATH, FPMATH, any) => shortcut_fpmath;
+    (FPMATH, F32UNPACK, any) => shortcut_fpmath;
+    (FPMATH, ADD, any) => f32_narrow;
+    (FPMATH, SUB, any) => f32_narrow;
+    (FPMATH, MUL, any) => f32_narrow;
+    (FPMATH, DIV, any) => f32_narrow;
+    (FPMATH, FPMATH, any) => f32_narrow;
     (F32UNPACK, F32PACK, any) => f32_round_trip;
     (F32PACK, FPMATH, any) => f32_pack_rounded;
     (SELECT, any, any) => select_known;
@@ -712,6 +719,10 @@ const fn checked(value: Option<u64>) -> Eval {
 /// type `a_t`) and `b` (operand 2's contents, or its literal).
 fn eval(op: IrOp, t: IrType, a_t: IrType, a: u64, b: u64) -> Eval {
     let base = t.base();
+    if base == IrType::F32 || a_t.base() == IrType::F32 {
+        // No `f32` constants: a narrowed constant stays a `CONV flt.f32` of its `KFLT`.
+        return Eval::Unknown;
+    }
     let int = base == IrType::INT;
     let flt = base == IrType::FLT;
     let wide = |value: Option<i64>| checked(value.map(|v| v as u64));
@@ -1754,7 +1765,7 @@ fn shortcut_muldiv_neg(cx: &mut Fold<'_>) -> Fx {
         return Fx::Next;
     }
     let (a, b) = (cx.left().ref1(), cx.right().ref1());
-    if cx.t() == IrType::FLT
+    if cx.t().is_fp()
         && (!finite_float(cx, a) || !finite_float(cx, b)
             || (cx.op() == IrOp::DIV && !nonzero_float(cx, a) && !nonzero_float(cx, b)))
     {
@@ -1775,7 +1786,7 @@ fn shortcut_addsub_neg(cx: &mut Fold<'_>) -> Fx {
     } else {
         return Fx::Next;
     };
-    if cx.t() == IrType::FLT && !(finite_float(cx, x) && finite_float(cx, y)) {
+    if cx.t().is_fp() && !(finite_float(cx, x) && finite_float(cx, y)) {
         return Fx::Next;
     }
     cx.set(op, x.0, y.0)
@@ -1783,7 +1794,7 @@ fn shortcut_addsub_neg(cx: &mut Fold<'_>) -> Fx {
 
 /// `(x - y) + y` and `(x + y) - y` are `x` under wrapping arithmetic.
 fn shortcut_addsub(cx: &mut Fold<'_>) -> Fx {
-    if cx.t() == IrType::FLT || cx.is_phi(cx.a()) {
+    if cx.t().is_fp() || cx.is_phi(cx.a()) {
         return Fx::Next;
     }
     let left = cx.left();
@@ -1808,7 +1819,8 @@ fn shortcut_bit_absorb(cx: &mut Fold<'_>) -> Fx {
 }
 
 /// Floor, ceil, trunc and f32 rounding are idempotent; an exactly converted int already has
-/// no fraction.
+/// no fraction; a widened binary32 value (`F32UNPACK`, `CONV f32.flt`) is already rounded to
+/// binary32 (a NaN among them keeps its bits through `fcvt` both ways).
 fn shortcut_fpmath(cx: &mut Fold<'_>) -> Fx {
     if !matches!(cx.ins.op2, FPM_FLOOR | FPM_CEIL | FPM_TRUNC | FPM_F32) || cx.is_phi(cx.a()) {
         return Fx::Next;
@@ -1818,8 +1830,106 @@ fn shortcut_fpmath(cx: &mut Fold<'_>) -> Fx {
         IrOp::CONV if left.op2 == conv_mode(IrType::INT, IrType::FLT) && cx.ins.op2 != FPM_F32 => {
             Fx::Ref(cx.a())
         }
+        IrOp::CONV | IrOp::F32UNPACK
+            if cx.ins.op2 == FPM_F32
+                && (left.op() == IrOp::F32UNPACK || left.op2 == conv_mode(IrType::F32, IrType::FLT)) =>
+        {
+            Fx::Ref(cx.a())
+        }
         IrOp::FPMATH if left.op2 == cx.ins.op2 => Fx::Ref(cx.a()),
         _ => Fx::Next,
+    }
+}
+
+/// Where the binary32 form of a `flt` operand of [`f32_narrow`] comes from, without adding
+/// work to the trace.
+#[derive(Clone, Copy)]
+enum Narrow {
+    /// The `f32` value a `CONV f32.flt` widened.
+    Ready(IrRef),
+    /// The `u32` `XLOAD` an `F32UNPACK` widened, read again as `f32` (`ldr s`); nothing
+    /// may have written memory since it.
+    Load(IrIns),
+    /// A `KFLT` exact in binary32: `CONV flt.f32` of it, loop-invariant.
+    Const(IrRef),
+}
+
+/// The binary32 form of `r`, if it is exactly a binary32 value and has one for free.
+fn narrowable(cx: &Fold<'_>, r: IrRef) -> Option<Narrow> {
+    if let Some(bits) = cx.raw(r) {
+        let x = f(bits);
+        return (cx.ty_of(r) == IrType::FLT && !x.is_nan() && f64::from(x as f32).to_bits() == bits)
+            .then_some(Narrow::Const(r));
+    }
+    if cx.is_phi(r) {
+        return None;
+    }
+    let ins = cx.buf.ins(r);
+    match ins.op() {
+        IrOp::CONV if ins.op2 == conv_mode(IrType::F32, IrType::FLT) => Some(Narrow::Ready(ins.ref1())),
+        IrOp::F32UNPACK => {
+            let u = ins.ref1();
+            if u.is_const() || cx.is_phi(u) {
+                return None;
+            }
+            let load = cx.buf.ins(u);
+            (load.op() == IrOp::XLOAD
+                && load.op2 & (XLOAD_VOLATILE | XLOAD_VALUE) == 0
+                && cse_floor(cx.buf, load) < u.0)
+                .then_some(Narrow::Load(load))
+        }
+        _ => None,
+    }
+}
+
+/// `FPMATH (op a b) f32 ==> CONV f32.flt (op.f32 a' b')` for `op` in `ADD SUB MUL DIV` and
+/// `FPMATH sqrt` when `a` and `b` are binary32 values whose `f32` forms are free
+/// ([`narrowable`]): rounding the double result of one of these operations on binary32
+/// operands to binary32 is the binary32 operation (53 ≥ 2·24 + 2 bits), overflow,
+/// subnormals and signed zeros included, and the NaN it propagates is the same operand's
+/// (the operand order is kept: `comm_swap` leaves `f32` alone). Snapshots keep the `flt`
+/// value: the `CONV`.
+fn f32_narrow(cx: &mut Fold<'_>) -> Fx {
+    if cx.ins.op2 != FPM_F32 || cx.is_phi(cx.a()) {
+        return Fx::Next;
+    }
+    let x = cx.left();
+    let unary = x.op() == IrOp::FPMATH;
+    if x.t.base() != IrType::FLT || (unary && x.op2 != FPM_SQRT) {
+        return Fx::Next;
+    }
+    let Some(a) = narrowable(cx, x.ref1()) else {
+        return Fx::Next;
+    };
+    let b = if unary {
+        None
+    } else {
+        match narrowable(cx, x.ref2()) {
+            Some(b) => Some(b),
+            None => return Fx::Next,
+        }
+    };
+    let narrow = |cx: &mut Fold<'_>, how: Narrow| -> Result<IrRef, IrError> {
+        match how {
+            Narrow::Ready(r) => Ok(r),
+            Narrow::Load(load) => cx.emit_pure(IrOp::XLOAD, IrType::F32, load.ref1(), load.op2),
+            Narrow::Const(k) => cx.emit_pure(IrOp::CONV, IrType::F32, k, conv_mode(IrType::FLT, IrType::F32)),
+        }
+    };
+    let narrowed = (|| {
+        let a = narrow(cx, a)?;
+        let op2 = match b {
+            Some(b) => narrow(cx, b)?.0,
+            None => FPM_SQRT,
+        };
+        cx.emit_pure(x.op(), IrType::F32, a, op2)
+    })();
+    match narrowed {
+        Ok(r) => cx.set(IrOp::CONV, r.0, conv_mode(IrType::F32, IrType::FLT)),
+        Err(error) => {
+            cx.error.get_or_insert(error);
+            Fx::Next
+        }
     }
 }
 
@@ -2427,7 +2537,9 @@ fn comm_equal(cx: &mut Fold<'_>) -> Fx {
 /// CSE finds more matches). `ADD ptr, i64` keeps its operand roles.
 fn comm_swap(cx: &mut Fold<'_>) -> Fx {
     let (a, b) = (cx.ins.op1, cx.ins.op2);
-    if a < b && !(cx.op() == IrOp::ADD && cx.t() == IrType::PTR) {
+    // `f32` arithmetic keeps the operand order of the `flt` operation it narrows (which NaN
+    // propagates, `f32_narrow`).
+    if a < b && !(cx.op() == IrOp::ADD && cx.t() == IrType::PTR) && cx.t() != IrType::F32 {
         return cx.set(cx.op(), b, a);
     }
     Fx::Next

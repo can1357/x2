@@ -1356,8 +1356,12 @@ fn fp_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         IrOp::MUL => Fp2::Fmul,
         _ => Fp2::Fdiv,
     };
-    cx.be
-        .emit(Ok(enc::fp2(op, fpr(dst), fpr(left), fpr(right))))
+    let word = if ins.t.base() == IrType::F32 {
+        enc::fp2_s(op, fpr(dst), fpr(left), fpr(right))
+    } else {
+        enc::fp2(op, fpr(dst), fpr(left), fpr(right))
+    };
+    cx.be.emit(Ok(word))
 }
 
 /// `FSQRT2 a b`: both values into the lanes of the destination, then the two-lane `fsqrt`.
@@ -1548,6 +1552,9 @@ fn fpmath(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         FPM_SQRT => Fp1::Fsqrt,
         _ => return Err(AsmError::BadIr("unknown FPMATH function")),
     };
+    if ins.t.base() == IrType::F32 {
+        return cx.be.emit(Ok(enc::fp1_s(op, fpr(dst), fpr(src))));
+    }
     cx.be.emit(Ok(enc::fp1(op, fpr(dst), fpr(src))))
 }
 
@@ -2561,6 +2568,16 @@ fn conv(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             cx.be
                 .emit(enc::int_to_fp(true, Width::X, fpr(dst), gpr(src), 17))
         }
+        (IrType::FLT, IrType::F32) => {
+            let dst = cx.dest(r, FPRS)?;
+            let src = hint_alloc(cx, a, dst, FPRS)?;
+            cx.be.emit(Ok(enc::fcvt_s_from_d(fpr(dst), fpr(src))))
+        }
+        (IrType::F32, IrType::FLT) => {
+            let dst = cx.dest(r, FPRS)?;
+            let src = hint_alloc(cx, a, dst, FPRS)?;
+            cx.be.emit(Ok(enc::fcvt_d_from_s(fpr(dst), fpr(src))))
+        }
         (IrType::I64, IrType::FLT) => {
             let dst = cx.dest(r, FPRS)?;
             let src = cx.alloc1(a, GPRS)?;
@@ -3519,6 +3536,12 @@ fn load(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         _ => mem_operand(cx, ins.ref1(), 8)?,
     };
     let t = ins.t.base();
+    if !value_word && t == IrType::F32 {
+        return match dst {
+            Some(dst) => cx.be.emit(enc::ldst_fp_s(FpMem::Ldr, fpr(dst), addr)),
+            None => Ok(()),
+        };
+    }
     if !value_word && t == IrType::FLT {
         // The raw binary64 bits, a NaN's payload included (jit-ir.md §2).
         if let Some(dst) = dst {

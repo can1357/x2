@@ -10,7 +10,7 @@ pub struct IrType(pub u8);
 /// Names of the type numbers, indexed by number.
 const NAMES: [&str; IrType::COUNT as usize] = [
     "nil", "none", "false", "true", "bool", "int", "flt", "str", "list", "dict", "tuple", "bigint",
-    "func", "obj", "val", "ptr", "i64", "i32", "u32", "u16", "u8",
+    "func", "obj", "val", "ptr", "i64", "i32", "u32", "u16", "u8", "f32",
 ];
 
 /// `Value::NAN_BASE | k << 47`, the tag word of kind `k`.
@@ -70,8 +70,12 @@ impl IrType {
     pub const U16: Self = Self(19);
     /// A raw unsigned 8-bit integer, zero-extended.
     pub const U8: Self = Self(20);
+    /// A raw binary32 float in the low 32 bits of a floating-point register: the narrowed
+    /// operands and results of single-precision arithmetic (jit-ir.md §2). Never boxed,
+    /// never in a snapshot; `CONV f32.flt` widens it exactly.
+    pub const F32: Self = Self(21);
     /// Number of type numbers.
-    pub const COUNT: u8 = 21;
+    pub const COUNT: u8 = 22;
 
     /// Mask of the type number.
     pub const TYPE_MASK: u8 = 0x1f;
@@ -162,20 +166,21 @@ impl IrType {
     #[inline]
     pub const fn is_raw_int(self) -> bool {
         let n = self.base().0;
-        n >= Self::I64.0 && n < Self::COUNT
+        n >= Self::I64.0 && n <= Self::U8.0
     }
 
-    /// True when values of this type live in floating-point registers.
+    /// True when values of this type live in floating-point registers (`flt`, `f32`).
     #[inline]
     pub const fn is_fp(self) -> bool {
-        self.base().0 == Self::FLT.0
+        let n = self.base().0;
+        n == Self::FLT.0 || n == Self::F32.0
     }
 
     /// Width in bytes of a raw type in memory (8 for every other type).
     #[inline]
     pub const fn width(self) -> u32 {
         match self.base().0 {
-            17 | 18 => 4,
+            17 | 18 | 21 => 4,
             19 => 2,
             20 => 1,
             _ => 8,
@@ -404,7 +409,9 @@ mod tests {
         assert_eq!(t.without(IrType::PHI).base(), IrType::INT);
         assert!(IrType::OBJ.is_heap() && !IrType::VAL.is_heap());
         assert!(IrType::VAL.is_value() && !IrType::PTR.is_value());
-        assert!(IrType::U8.is_raw_int() && !IrType::PTR.is_raw_int());
+        assert!(IrType::U8.is_raw_int() && !IrType::PTR.is_raw_int() && !IrType::F32.is_raw_int());
+        assert!(IrType::F32.is_raw() && IrType::F32.is_fp() && !IrType::F32.is_value());
+        assert_eq!(IrType::F32.width(), 4);
         assert_eq!(IrType::U16.width(), 2);
         assert_eq!(IrType::of_heap_kind(Kind::Func), Some(IrType::FUNC));
     }

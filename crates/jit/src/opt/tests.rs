@@ -779,6 +779,76 @@ snap 0 ins 0019 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 0:0006 1:0002 2:00
 }
 
 #[test]
+fn binary32_rounded_arithmetic_narrows_to_f32() {
+    let consts = "k K004 flt KFLT 0x3fe0000000000000
+k K006 flt KFLT 0x3fb999999999999a
+";
+    // `FPMATH f32` of an operation on binary32 values whose `f32` forms are free (raw
+    // element loads read again, a widened `f32`, an exact constant) is the `f32` operation,
+    // widened; an inexact constant, or a load memory may have changed since, keeps it. A
+    // widened binary32 value is already rounded.
+    let input = trace(
+        consts,
+        "0002 u32 XLOAD 0000 #0x2
+0003 flt F32UNPACK 0002
+0004 u32 XLOAD 0001 #0x2
+0005 flt F32UNPACK 0004
+0006 flt SUB 0003 0005
+0007 flt FPMATH 0006 f32
+0008 flt MUL 0007 0007
+0009 flt FPMATH 0008 f32
+0010 flt ADD 0007 K004
+0011 flt FPMATH 0010 f32
+0012 flt ADD 0007 K006
+0013 flt FPMATH 0012 f32
+0014 flt FPMATH 0007 sqrt
+0015 flt FPMATH 0014 f32
+0016 flt DIV 0009 0007
+0017 flt FPMATH 0016 f32
+0018 flt FPMATH 0007 f32
+0019 flt FPMATH 0003 f32
+0020 nil XSTORE 0000 0013
+0021 flt SUB 0005 0003
+0022 flt FPMATH 0021 f32
+snap 0 ins 0023 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 0:0009 1:0011 2:0013 3:0015 4:0017 5:0018 6:0019 7:0022 ]
+",
+    );
+    let expected = trace(
+        consts,
+        "0002 u32 XLOAD 0000 #0x2
+0003 flt F32UNPACK 0002
+0004 u32 XLOAD 0001 #0x2
+0005 flt F32UNPACK 0004
+0006 flt SUB 0003 0005
+0007 f32 XLOAD 0000 #0x2
+0008 f32 XLOAD 0001 #0x2
+0009 f32 SUB 0007 0008
+0010 flt CONV 0009 f32.flt
+0011 flt MUL 0010 0010
+0012 f32 MUL 0009 0009
+0013 flt CONV 0012 f32.flt
+0014 flt ADD 0010 K004
+0015 f32 CONV K004 flt.f32
+0016 f32 ADD 0009 0015
+0017 flt CONV 0016 f32.flt
+0018 flt ADD 0010 K006
+0019 flt FPMATH 0018 f32
+0020 flt FPMATH 0010 sqrt
+0021 f32 FPMATH 0009 sqrt
+0022 flt CONV 0021 f32.flt
+0023 flt DIV 0013 0010
+0024 f32 DIV 0012 0009
+0025 flt CONV 0024 f32.flt
+0026 nil XSTORE 0000 0019
+0027 flt SUB 0005 0003
+0028 flt FPMATH 0027 f32
+snap 0 ins 0029 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 0:0013 1:0017 2:0019 3:0022 4:0025 5:0010 6:0003 7:0028 ]
+",
+    );
+    check(&input, &expected);
+}
+
+#[test]
 fn wrapping_arithmetic_and_bitwise_identities() {
     let consts = "k K004 i64 KI64 3
 k K006 i64 KI64 5

@@ -1195,6 +1195,20 @@ impl Machine<'_> {
         let i64t = t == IrType::I64;
         let wide = |value: Option<i64>| value.map(|v| v as u64);
         Ok(match op {
+            // Binary32 arithmetic on the raw bits (the result's NaN payload is never
+            // observed: only `CONV f32.flt` reads it, and that canonicalizes).
+            IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV | IrOp::FPMATH if t == IrType::F32 => {
+                let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+                let z = match op {
+                    IrOp::ADD => x + y,
+                    IrOp::SUB => x - y,
+                    IrOp::MUL => x * y,
+                    IrOp::DIV => x / y,
+                    _ if ins.op2 == FPM_SQRT => x.sqrt(),
+                    _ => return Err(error(r, "bad f32 FPMATH function")),
+                };
+                Some(u64::from(z.to_bits()))
+            }
             IrOp::ADD if flt => Some(fr(f(a) + f(b))),
             IrOp::SUB if flt => Some(fr(f(a) - f(b))),
             IrOp::MUL if flt => Some(fr(f(a) * f(b))),
@@ -1299,6 +1313,8 @@ impl Machine<'_> {
             (16, 18) => Some(a & 0xffff_ffff),
             (16, 19) => Some(a & 0xffff),
             (16, 20) => Some(a & 0xff),
+            (6, 21) => Some(u64::from((f(a) as f32).to_bits())),
+            (21, 6) => Some(fr(f64::from(f32::from_bits(a as u32)))),
             _ => return Err(error(r, format!("bad CONV mode {mode:#x}"))),
         })
     }

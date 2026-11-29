@@ -29,7 +29,7 @@ pub enum FltUse {
     Raw,
 }
 
-/// The `flt` refs of a trace that may hold a NaN other than the canonical one.
+/// The `flt` and `f32` refs of a trace that may hold a NaN other than the canonical one.
 pub struct Payloads {
     /// One bit per instruction ref above [`REF_BIAS`]; constants are canonical.
     bits: Vec<u64>,
@@ -57,7 +57,7 @@ impl Payloads {
                     }
                     continue;
                 }
-                if ins.t.base() == IrType::FLT && !payloads.may(r) && payloads.produces(buf, ins, calls) {
+                if ins.t.is_fp() && !payloads.may(r) && payloads.produces(buf, ins, calls) {
                     payloads.set(r);
                 }
             }
@@ -94,8 +94,9 @@ impl Payloads {
             }
             // A `Value` float is canonical (V5).
             IrOp::SLOAD | IrOp::FLOAD | IrOp::ALOAD | IrOp::ILOAD | IrOp::UNBOX => false,
-            // Integer conversions never yield NaN.
-            IrOp::CONV => conv_src(ins.op2).base() == IrType::FLT && self.may(ins.ref1()),
+            // Integer conversions never yield NaN; `CONV flt.f32` and `CONV f32.flt` keep a
+            // payload's high bits.
+            IrOp::CONV => conv_src(ins.op2).base().is_fp() && self.may(ins.ref1()),
             IrOp::ADD | IrOp::SUB | IrOp::MUL | IrOp::DIV | IrOp::MIN | IrOp::MAX | IrOp::MULERR
             | IrOp::FSQRT2 => self.may(ins.ref1()) || self.may(ins.ref2()),
             IrOp::NEG | IrOp::ABS | IrOp::FPMATH | IrOp::FHI => self.may(ins.ref1()),

@@ -655,3 +655,121 @@ fn float_loads_keep_the_flags_and_canonicalizing_packs_do_not() {
         }
     }
 }
+
+/// Single-precision arithmetic on two binary32 values read from the frame (slots 1 and 2,
+/// low halves) as `f32` (`0005`, `0006`), next to the same operations in double precision
+/// rounded to binary32 (`FPMATH f32`) on the widened bits: slots 4 up hold pairs that FOLD's
+/// narrowing (`f32_narrow`) takes to be equal. `0031` narrows a `flt` (`CONV flt.f32`).
+const NARROWED: &str = "k K004 i64 KI64 8
+k K006 i64 KI64 16
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 32 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 ptr ADD 0000 K004
+0004 ptr ADD 0000 K006
+0005 f32 XLOAD 0003 #0x2
+0006 f32 XLOAD 0004 #0x2
+0007 u32 XLOAD 0003 #0x2
+0008 flt F32UNPACK 0007
+0009 u32 XLOAD 0004 #0x2
+0010 flt F32UNPACK 0009
+0011 f32 ADD 0005 0006
+0012 flt CONV 0011 f32.flt
+0013 flt ADD 0008 0010
+0014 flt FPMATH 0013 f32
+0015 f32 SUB 0005 0006
+0016 flt CONV 0015 f32.flt
+0017 flt SUB 0008 0010
+0018 flt FPMATH 0017 f32
+0019 f32 MUL 0005 0006
+0020 flt CONV 0019 f32.flt
+0021 flt MUL 0008 0010
+0022 flt FPMATH 0021 f32
+0023 f32 DIV 0005 0006
+0024 flt CONV 0023 f32.flt
+0025 flt DIV 0008 0010
+0026 flt FPMATH 0025 f32
+0027 f32 FPMATH 0005 sqrt
+0028 flt CONV 0027 f32.flt
+0029 flt FPMATH 0008 sqrt
+0030 flt FPMATH 0029 f32
+0031 f32 CONV 0010 flt.f32
+0032 f32 SUB 0031 0005
+0033 flt CONV 0032 f32.flt
+0034 flt SUB 0010 0008
+0035 flt FPMATH 0034 f32
+snap 1 ins 0036 pc 1 top 32 depth 0 flags 0 count 0 mcofs 0 [ 4:0012 5:0014 6:0016 7:0018 8:0020 9:0022 10:0024 11:0026 12:0028 13:0030 14:0033 15:0035 ]
+0036 > nil NE 0002 0002
+snap 2 ins 0037 pc 2 top 32 depth 0 flags 0 count 0 mcofs 0 [ 4:0012 5:0014 6:0016 7:0018 8:0020 9:0022 10:0024 11:0026 12:0028 13:0030 14:0033 15:0035 ]
+";
+
+#[test]
+fn binary32_arithmetic_matches_rounded_double_arithmetic() {
+    let mut machine = Machine::new();
+    let text = format!("{PRELUDE}{NARROWED}");
+    let ir = jit::ir::parse::parse(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
+    let edges: [u32; 20] = [
+        0x0000_0000, 0x8000_0000, // ±0
+        0x0000_0001, 0x807f_ffff, 0x0080_0000, // subnormals, the least normal
+        0x3f80_0000, 0xbf80_0000, 0x3f80_0001, // ±1, 1 + ulp
+        0x7f7f_ffff, 0xff7f_ffff, 0x5f80_0000, 0x1f80_0000, // overflow and underflow
+        0x4b80_0000, 0x3380_0000, // 2^24, 2^-24
+        0x7f80_0000, 0xff80_0000, // ±inf
+        0x7fc0_0000, 0xffc0_1234, 0x7f80_0001, 0xffbf_ffff, // quiet and signaling NaNs
+    ];
+    let mut pairs: Vec<(u32, u32)> = edges.iter().flat_map(|&a| edges.iter().map(move |&b| (a, b))).collect();
+    // Random operands, most of them a few binades apart (sums and differences round).
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..600 {
+        let (x, y) = (next(), next());
+        let a = x as u32;
+        let b = if y & 3 == 0 {
+            y as u32
+        } else {
+            let exponent = ((a >> 23) & 0xff) as i32 + ((y >> 8) % 24) as i32 - 12;
+            (y as u32 & 0x807f_ffff) | ((exponent.clamp(0, 254) as u32) << 23)
+        };
+        pairs.push((a, b));
+    }
+    for (a, b) in pairs {
+        let frame = [int(1), u64::from(a), u64::from(b)];
+        check(&mut machine, &text, &frame);
+        let exit = interpret(&ir, &frame);
+        let slot = |n: u32| exit.slots.iter().find(|s| s.slot == n).expect("restored").bits;
+        for n in (4..16).step_by(2) {
+            // The operands of the `f32` operation, in order (`0032` swaps them, its left one
+            // widened and so quieted).
+            let (left, right) = match n {
+                12 => (a, a),
+                14 => (b | if nan32(b) { 0x0040_0000 } else { 0 }, a),
+                _ => (a, b),
+            };
+            // On arm64 a signaling right operand wins over a quiet left one; widening quieted
+            // it in the double operation (jit-ir.md §2): only the NaN is certain.
+            let corner = cfg!(target_arch = "aarch64")
+                && nan32(left)
+                && left & 0x0040_0000 != 0
+                && nan32(right)
+                && right & 0x0040_0000 == 0
+                && (left ^ right) >> 31 != 0;
+            if corner {
+                let nan = |bits: u64| f64::from_bits(bits).is_nan();
+                assert!(nan(slot(n)) && nan(slot(n + 1)), "slot {n} for {a:#010x}, {b:#010x}");
+            } else {
+                assert_eq!(slot(n), slot(n + 1), "slot {n} for {a:#010x}, {b:#010x}");
+            }
+        }
+    }
+}
+
+/// Whether the binary32 bits `x` are a NaN.
+const fn nan32(x: u32) -> bool {
+    x & 0x7fff_ffff > 0x7f80_0000
+}

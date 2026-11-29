@@ -1411,7 +1411,12 @@ pub fn forward_load(
             if maybe.is_some() {
                 return Ok(None);
             }
-            return adapt(buf, ins, value_memory, r);
+            let value = adapt(buf, ins, value_memory, r)?;
+            // A raw load of the same bytes as another type (`u32` and `f32` element views)
+            // gives nothing to forward but writes nothing either: look further.
+            if value.is_some() || value_memory {
+                return Ok(value);
+            }
         } else if op.is_call_point()
             && kills(calls, life, other, *spared.get_or_insert_with(|| spared_by(buf, loc)))
         {

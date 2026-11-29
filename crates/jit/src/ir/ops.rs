@@ -69,13 +69,13 @@ macro_rules! for_each_irop {
             26 KVAL [Const, No, No, T],
             /// A raw 64-bit integer constant.
             27 KI64 [Const, No, No, T],
-            /// `a + b` (int without overflow, flt, i64, ptr + i64).
+            /// `a + b` (int without overflow, flt, f32, i64, ptr + i64).
             28 ADD [Pure, Ref, Ref, C],
             /// `a - b`.
             29 SUB [Pure, Ref, Ref],
-            /// `a * b` (flt, wrapping i64, or wrapping shifted int).
+            /// `a * b` (flt, f32, wrapping i64, or wrapping shifted int).
             30 MUL [Pure, Ref, Ref, C],
-            /// IEEE `a / b` (flt).
+            /// IEEE `a / b` (flt, f32).
             31 DIV [Pure, Ref, Ref],
             /// `-a`; an `int` carries the guard bit only when the operand can be `INT_MIN`.
             32 NEG [Pure, Ref, No, W],
@@ -85,7 +85,8 @@ macro_rules! for_each_irop {
             34 MIN [Pure, Ref, Ref],
             /// Python `max(a, b)`: `b > a ? b : a`.
             35 MAX [Pure, Ref, Ref],
-            /// Float function op2 of a: floor, ceil, trunc, sqrt, f32 (round to binary32).
+            /// Float function op2 of a: floor, ceil, trunc, sqrt, f32 (round to binary32); an
+            /// `f32` operand and result only for sqrt.
             36 FPMATH [Pure, Ref, Lit],
             /// `a + b` on `int` or `i64`, guarded against leaving the type's range.
             37 ADDOV [Pure, Ref, Ref, M, C],
@@ -782,7 +783,9 @@ pub const fn conv_guard(mode: u16) -> Option<bool> {
     }
     let (src, dst) = (conv_src(mode).0, conv_dst(mode).0);
     match (src, dst) {
-        (5 | 16, 6) | (4 | 17..=20, 5) | (5 | 14 | 17..=20, 16) | (16, 17..=20) => Some(false),
+        (5 | 16, 6) | (4 | 17..=20, 5) | (5 | 14 | 17..=20, 16) | (16, 17..=20) | (6, 21) | (21, 6) => {
+            Some(false)
+        }
         (6 | 16, 5) => Some(true),
         _ => None,
     }
