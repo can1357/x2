@@ -729,6 +729,16 @@ pub fn live_sets<C: LiveCode + ?Sized>(code: &C) -> Option<LiveSets> {
     finish_sets(&instructions, code.loops(), code.framesize(), live)
 }
 
+/// [`live_sets`] and [`live_tops`] from one solve: a recorder that asks for the sets reads
+/// the tops of the same code for its snapshots. The projections fail independently.
+pub fn live_sets_and_tops<C: LiveCode + ?Sized>(code: &C) -> (Option<LiveSets>, Option<Vec<u16>>) {
+    let Some((instructions, graph, live)) = solve(code) else {
+        return (None, None);
+    };
+    let tops = top_table(code, &instructions, &graph, &live);
+    (finish_sets(&instructions, code.loops(), code.framesize(), live), tops)
+}
+
 fn finish_sets(
     instructions: &[Instruction],
     loops: &[u32],
@@ -1029,7 +1039,10 @@ pub fn origins<C: LiveCode + ?Sized>(code: &C) -> Option<Origins> {
 mod tests {
     use abi::{Ins, Op};
 
-    use super::{Origin, collector_sets, collector_sets_and_tops, js_local_sets, live_sets, live_tops, origins};
+    use super::{
+        Origin, collector_sets, collector_sets_and_tops, js_local_sets, live_sets, live_sets_and_tops,
+        live_tops, origins,
+    };
     use crate::code::{
         CellDesc, CellSource, CodeFlags, CodeUnit, ExceptionEntry, Location, NameIdx, PositionEntry,
         Sites,
@@ -1309,9 +1322,12 @@ mod tests {
         // Both words of the call cover r7, but it is not a GC root during the call.
         assert_eq!(&tops[2..4], &[8, 8]);
         assert_eq!(sets.top(sets.index_of(2).expect("call")), 6);
+        // The recorder's pair is the two separate analyses.
+        assert_eq!(live_sets_and_tops(&code), (live_sets(&code), Some(tops.clone())));
 
         code.loops.push(3); // X word, not an instruction start.
-        assert_eq!(collector_sets_and_tops(&code), (None, Some(tops)));
+        assert_eq!(collector_sets_and_tops(&code), (None, Some(tops.clone())));
+        assert_eq!(live_sets_and_tops(&code), (None, Some(tops)));
     }
 
     #[test]

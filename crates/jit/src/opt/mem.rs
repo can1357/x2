@@ -811,21 +811,24 @@ pub fn alias_at(buf: &IrBuf, a: Loc, b: Loc, at: Option<IrRef>) -> Alias {
                 _ => Alias::May,
             }
         }
-        (Loc::Raw { ptr, .. }, other) | (other, Loc::Raw { ptr, .. })
-            if region(buf, raw_parts(buf, ptr).0) != Region::Unknown
-                && heap_loc(buf, other)
-                && !matches!(
+        (Loc::Raw { ptr, .. }, other) | (other, Loc::Raw { ptr, .. }) => {
+            if !heap_loc(buf, other)
+                || matches!(
                     other,
                     Loc::Field {
                         field: Field::StrData,
                         ..
                     }
                 )
-                && !shares_dict_buffer(buf, ptr, other) =>
-        {
-            Alias::No
+            {
+                return Alias::May;
+            }
+            match region(buf, raw_parts(buf, ptr).0) {
+                Region::Unknown => Alias::May,
+                Region::DictBuffer if holds_dict_entries(buf, other) => Alias::May,
+                _ => Alias::No,
+            }
         }
-        (Loc::Raw { .. }, _) | (_, Loc::Raw { .. }) => Alias::May,
         _ => Alias::No,
     }
 }
@@ -927,16 +930,14 @@ fn byte_buffer(buf: &IrBuf, mut base: IrRef) -> bool {
     false
 }
 
-/// Whether raw address `ptr` lies in a dict's buffer ([`Region::DictBuffer`]) and `other` is an
-/// item of a dict's entries, which live in such a buffer (the hash word of an entry is
-/// written raw, its key and value as items).
-fn shares_dict_buffer(buf: &IrBuf, ptr: IrRef, other: Loc) -> bool {
-    region(buf, raw_parts(buf, ptr).0) == Region::DictBuffer
-        && matches!(
-            other,
-            Loc::Item { base, .. }
-                if matches!(items_owner(buf, base), Some((Items::DictEntries, _)))
-        )
+/// Whether `loc` is an item of a dict's entries, which live in a dict's buffer
+/// ([`Region::DictBuffer`]): the hash word of an entry is written raw, its key and value as
+/// items.
+fn holds_dict_entries(buf: &IrBuf, loc: Loc) -> bool {
+    matches!(
+        loc,
+        Loc::Item { base, .. } if matches!(items_owner(buf, base), Some((Items::DictEntries, _)))
+    )
 }
 
 /// Raw address `ptr` as a base and a constant byte offset: `ADD base k` gives `base` and the
@@ -1211,9 +1212,8 @@ pub fn alias_blockers(buf: &IrBuf, calls: &[CallInfo], ins: IrIns) -> Vec<(IrRef
     let spared = spared_by(buf, loc);
     let floor = loc.anchor().max(IrRef::TH);
     let now = buf.nins();
-    let mut r = now;
-    while r.0 > floor.0 + 1 {
-        r = IrRef(r.0 - 1);
+    let mut events = Events::new(buf, loc, life, ins.op(), now, floor);
+    while let Some(r) = events.next(buf) {
         let other = buf.ins(r);
         let op = other.op();
         if op == IrOp::LREV && list_item_memory(buf, loc) {
@@ -1247,10 +1247,86 @@ pub fn alias_blockers(buf: &IrBuf, calls: &[CallInfo], ins: IrIns) -> Vec<(IrRef
     Vec::new()
 }
 
-// Outside thread fields (which calls and allocations publish), these are the only operations
-// forward_load must inspect apart from the previous loads of the same opcode.
-const MEMORY_WRITES: &[IrOp] =
-    opcodes_where!(op => op.is_memory_store() || matches!(op, IrOp::CALLS | IrOp::CALLG | IrOp::LREV));
+// The call points: every helper call and allocation.
+const CALL_POINTS: &[IrOp] = opcodes_where!(op => op.is_call_point());
+// The calls that may end a version or mutable value (`kills`).
+const WRITING_CALLS: &[IrOp] = &[IrOp::CALLS, IrOp::CALLG];
+
+/// The most opcodes a search for an earlier access merges: the call points, four stores,
+/// `LREV` and the load's own opcode.
+const MAX_WALKED: usize = CALL_POINTS.len() + 6;
+
+/// The instructions a search for an earlier access to `loc` (a load `load` with lifetime
+/// `life`) must act on, between `floor` and `start` (both exclusive), newest first.
+///
+/// A walk over every instruction in between acts only on stores that may write `loc`, on
+/// `LREV` for list items, on call points that may end its value ([`kills`]) and on loads of
+/// its opcode; everything else passes. This visits just those, merging the opcodes' chains
+/// from the newest down, so a search costs the memory events it meets rather than the length
+/// of the trace. Stores that cannot write `loc` whatever their address are left out: a field
+/// is written only by an `FSTORE` of that field (never one the verifier holds read-only) or
+/// by raw memory, an item by an `ASTORE` or raw memory, an inline value by an `ISTORE` or
+/// raw memory, while raw memory may meet every store.
+struct Events {
+    /// The next instruction of each merged chain still above `floor`.
+    heads: [u16; MAX_WALKED],
+    len: usize,
+    floor: u16,
+}
+
+impl Events {
+    fn new(buf: &IrBuf, loc: Loc, life: Life, load: IrOp, start: IrRef, floor: IrRef) -> Self {
+        let mut events = Self { heads: [0; MAX_WALKED], len: 0, floor: floor.0 };
+        if start.0 <= floor.0 + 1 {
+            return events;
+        }
+        let stores: &[IrOp] = match loc {
+            Loc::Field { field, .. } if field.readonly() => &[IrOp::XSTORE],
+            Loc::Field { .. } => &[IrOp::FSTORE, IrOp::XSTORE],
+            Loc::Item { .. } => &[IrOp::ASTORE, IrOp::XSTORE],
+            Loc::Inline { .. } => &[IrOp::ISTORE, IrOp::XSTORE],
+            Loc::Raw { .. } => &[IrOp::FSTORE, IrOp::ASTORE, IrOp::ISTORE, IrOp::XSTORE],
+        };
+        let calls: &[IrOp] = match life {
+            Life::Immutable | Life::Volatile => &[],
+            Life::Thread => CALL_POINTS,
+            Life::Version | Life::Mutable => WRITING_CALLS,
+        };
+        let lrev: &[IrOp] = if list_item_memory(buf, loc) { &[IrOp::LREV] } else { &[] };
+        for &op in stores.iter().chain(calls).chain(lrev) {
+            if op != load {
+                events.push(buf, op, start);
+            }
+        }
+        events.push(buf, load, start);
+        events
+    }
+
+    /// Adds the chain of `op` from its newest instruction below `start`.
+    fn push(&mut self, buf: &IrBuf, op: IrOp, start: IrRef) {
+        let mut r = buf.chain(op).0;
+        while r >= start.0 {
+            r = buf.ins(IrRef(r)).prev;
+        }
+        if r > self.floor {
+            self.heads[self.len] = r;
+            self.len += 1;
+        }
+    }
+
+    fn next(&mut self, buf: &IrBuf) -> Option<IrRef> {
+        let heads = &mut self.heads[..self.len];
+        let (at, &r) = heads.iter().enumerate().max_by_key(|&(_, &r)| r)?;
+        let prev = buf.ins(IrRef(r)).prev;
+        if prev > self.floor {
+            heads[at] = prev;
+        } else {
+            self.len -= 1;
+            heads.swap(at, self.len);
+        }
+        Some(IrRef(r))
+    }
+}
 
 /// The value of the load `ins` known from an earlier access to the same location, or `None`.
 ///
@@ -1296,29 +1372,13 @@ pub fn forward_load(
     }
     let floor = loc.anchor().max(IrRef::TH);
     let now = buf.nins();
-    let mut r = now;
-    if life != Life::Thread {
-        let write = IrRef(super::last_of(buf, MEMORY_WRITES));
-        let limit = floor.max(write);
-        let mut load = buf.chain(ins.op());
-        while load > limit {
-            let other = buf.ins(load);
-            if other.op1 == ins.op1 && other.op2 == ins.op2 {
-                return adapt(buf, ins, value_memory, load);
-            }
-            load = IrRef(other.prev);
-        }
-        // Nothing after `write` could change the value. Include `write` itself in the
-        // original backwards walk: even a may-alias store can change its outcome.
-        r = IrRef(write.0 + 1);
-    }
     let mut spared = None;
     // The value every store met so far that may write the location wrote: the search goes
     // on only for a store that does write it and wrote that same value (whichever of them
     // was the last, the memory holds it).
     let mut maybe: Option<IrRef> = None;
-    while r.0 > floor.0 + 1 {
-        r = IrRef(r.0 - 1);
+    let mut events = Events::new(buf, loc, life, ins.op(), now, floor);
+    while let Some(r) = events.next(buf) {
         let other = buf.ins(r);
         let op = other.op();
         if op == IrOp::LREV && list_item_memory(buf, loc) {

@@ -147,12 +147,14 @@ macro_rules! fold_rules {
     };
 }
 
-/// [`RULES`] grouped by opcode, each group in table order: an instruction's rules are found
-/// without scanning every other opcode's.
-static RULES_BY_OP: LazyLock<Vec<Vec<&'static Rule>>> = LazyLock::new(|| {
-    let mut by_op: Vec<Vec<&'static Rule>> = vec![Vec::new(); IrOp::COUNT];
+/// [`RULES`] grouped by opcode and then by key specificity, each group in table order: an
+/// instruction's rules are found without scanning every other opcode's, and each pass of
+/// [`Fold::run_rules`] scans only the rules of its kind of key.
+static RULES_BY_OP: LazyLock<Vec<[Vec<&'static Rule>; 4]>> = LazyLock::new(|| {
+    let mut by_op: Vec<[Vec<&'static Rule>; 4]> = (0..IrOp::COUNT).map(|_| Default::default()).collect();
     for rule in RULES {
-        by_op[rule.op as usize].push(rule);
+        let pass = usize::from(rule.left == Pat::Any) | (usize::from(rule.right == Pat::Any) << 1);
+        by_op[rule.op as usize][pass].push(rule);
     }
     by_op
 });
@@ -424,14 +426,15 @@ impl Fold<'_> {
 
     /// Runs the rules once, from the most to the least specific key.
     fn run_rules(&mut self) -> Fx {
-        let rules = &RULES_BY_OP[self.op() as usize];
-        if rules.is_empty() {
+        let passes = &RULES_BY_OP[self.op() as usize];
+        if passes.iter().all(Vec::is_empty) {
             return Fx::Next;
         }
         let (left, right) = self.key();
-        for (any_left, any_right) in [(false, false), (true, false), (false, true), (true, true)] {
-            let want_left = if any_left { Pat::Any } else { left };
-            let want_right = if any_right { Pat::Any } else { right };
+        // Pass `k` holds the rules whose left (bit 0) and right (bit 1) keys are `any`.
+        for (pass, rules) in passes.iter().enumerate() {
+            let want_left = if pass & 1 != 0 { Pat::Any } else { left };
+            let want_right = if pass & 2 != 0 { Pat::Any } else { right };
             for rule in rules {
                 if rule.left == want_left && rule.right == want_right {
                     let fx = (rule.f)(self);

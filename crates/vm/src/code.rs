@@ -1972,9 +1972,18 @@ impl Code {
     /// The per-instruction live-register sets (`compiler::live_sets`), computed on first use
     /// and kept with the code; `None` when the analysis refuses the code.
     pub fn live_sets(&self) -> Option<&LiveSets> {
-        self.analyses()
+        let analyses = self.analyses();
+        analyses
             .live
-            .get_or_init(|| compiler::live_sets(&CodeLive(self)))
+            .get_or_init(|| {
+                // The recorder's snapshots read the tops too: project both from one solve.
+                if self.live_tops_narrow.len.get() == 0 && analyses.tops.get().is_none() {
+                    let (sets, tops) = compiler::live_sets_and_tops(&CodeLive(self));
+                    let _ = analyses.tops.set(tops);
+                    return sets;
+                }
+                compiler::live_sets(&CodeLive(self))
+            })
             .as_ref()
     }
 
