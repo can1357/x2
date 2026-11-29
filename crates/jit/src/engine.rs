@@ -465,6 +465,34 @@ fn backward_target(code: Gc<Code>, at: u32) -> Option<u32> {
     (target <= at).then_some(target)
 }
 
+/// What is known of the iterations a loop has left ([`iterations_left`]).
+enum Left {
+    /// A counted latch's distance to its bound.
+    Counted(usize),
+    /// The items a `for` loop's iterator will still yield, and those it has yielded when
+    /// that is known.
+    Items { left: usize, consumed: Option<usize> },
+}
+
+/// The iterations the loop at word `anchor` of `code`, closed by the back edge at word
+/// `latch`, has left in the live frame at `base`: a relational latch on two immediate
+/// integers, or a `for` iterator whose remaining items are known without running code
+/// (`record::iter::remaining`). `None` otherwise.
+fn iterations_left(vm: &VmThread, code: Gc<Code>, anchor: u32, latch: u32, base: *mut Value) -> Option<Left> {
+    // SAFETY: `base` is the live frame for this code; operands are verified slots.
+    let slot_value = |slot: usize| unsafe { base.add(slot).read() };
+    if let Some(insn) = crate::record::decode(code, latch)
+        && matches!(insn.op, Op::JS_BR_CMP | Op::BR_CMP_VV | Op::BR_CMP_VK)
+    {
+        return crate::record::counted_latch_distance(code, &insn, anchor, slot_value).map(Left::Counted);
+    }
+    // A fused for/unpack is anchored just past its original header.
+    let slot = loop_iterator_slot(code, anchor).or_else(|| loop_iterator_slot(code, anchor.checked_sub(1)?))?;
+    let iterator = slot_value(usize::from(slot));
+    let left = crate::record::iter::remaining(&vm.rt, iterator)?;
+    Some(Left::Items { left, consumed: crate::record::iter::consumed(&vm.rt, iterator) })
+}
+
 /// The header of the innermost loop of `code` that contains the words `first..=last`: the
 /// greatest target at or before `first` of a backward jump at or after `last`.
 fn enclosing_loop(code: Gc<Code>, first: u32, last: u32) -> Option<u32> {
@@ -2484,6 +2512,7 @@ impl Engine {
         }
         if self.waits_for_import(vm, start)
             || self.waits_first_trip(vm, start)
+            || self.ends_soon(vm, start)
             || !self.trips_in_window(vm, start)
         {
             return;
@@ -2499,6 +2528,37 @@ impl Engine {
         if let Err(reason) = compiler.start(self, vm, start) {
             self.abort(start, reason);
         }
+    }
+
+    /// Whether the root loop recording of `start` would leave its loop before it could close:
+    /// at most one more iteration runs in this frame (a counted latch one step from failing,
+    /// a `for` iterator with one item left). The trip then takes that recording's abort
+    /// (`left the loop`: its penalty, the nest given up, the count of recordings that left)
+    /// without recording: trips that keep landing at the loop's end (a baseline frame's)
+    /// come back at the penalties' varying counts, as before.
+    fn ends_soon(&self, vm: &VmThread, start: &TraceStart) -> bool {
+        if start.kind != AnchorKind::Loop || start.parent.is_some() || start.latch.is_null() {
+            return false;
+        }
+        let Some(latch) = start.code.offset_of(start.latch) else {
+            return false;
+        };
+        let left = match iterations_left(vm, start.code, start.anchor, latch, start.base) {
+            Some(Left::Counted(left) | Left::Items { left, .. }) => Some(left),
+            // A JavaScript `for … of` over a plain array steps an array value iterator.
+            None => loop_iterator_slot(start.code, start.anchor).and_then(|slot| {
+                // SAFETY: `start.base` is the live frame of the loop's code; the iterator
+                // operand of its `ITER_NEXT` is a verified slot.
+                let iterator = unsafe { start.base.add(usize::from(slot)).read() };
+                crate::record::array_items_left(&vm.rt, iterator)
+            }),
+        };
+        let ends = left.is_some_and(|left| left < 2);
+        if ends {
+            self.dump_trace(format_args!("wait at pc {}: loop ends", start.anchor));
+            self.abort(start, Abort("left the loop"));
+        }
+        ends
     }
 
     /// Whether `code` gave up so many recordings that it starts no more
@@ -4649,22 +4709,12 @@ impl Engine {
             return false;
         };
         let limit = crate::record::LOOP_UNROLL as usize;
-        // SAFETY: `base` is the live frame for this code; operands are verified slots.
-        let slot_value = |slot: usize| unsafe { base.add(slot).read() };
-        let short = if let Some(insn) = crate::record::decode(code, latch)
-            && matches!(insn.op, Op::JS_BR_CMP | Op::BR_CMP_VV | Op::BR_CMP_VK)
-        {
-            crate::record::counted_latch_distance(code, &insn, anchor, slot_value)
-                .is_some_and(|distance| distance < limit)
-        } else {
-            // A fused for/unpack is anchored just past its original header.
-            let Some(slot) = loop_iterator_slot(code, anchor)
-                .or_else(|| loop_iterator_slot(code, anchor.checked_sub(1)?)) else { return false };
-            let iterator = slot_value(usize::from(slot));
-            crate::record::iter::remaining(&vm.rt, iterator).is_some_and(|left| {
-                left < limit && crate::record::iter::consumed(&vm.rt, iterator)
-                    .is_none_or(|done| done + left < limit)
-            })
+        let short = match iterations_left(vm, code, anchor, latch, base) {
+            Some(Left::Counted(distance)) => distance < limit,
+            Some(Left::Items { left, consumed }) => {
+                left < limit && consumed.is_none_or(|done| done + left < limit)
+            }
+            None => false,
         };
         if !short { return false; }
         // The innermost loop of the code around this one, else the innermost loop of the

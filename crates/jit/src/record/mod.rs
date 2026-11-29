@@ -99,6 +99,7 @@ use crate::opt::{dce, narrow, pair, sink};
 pub use crate::trace::Abort;
 use crate::trace::SampleSite;
 pub(crate) use divisor::refuse as refuse_divisor;
+pub(crate) use js::control::array_items_left;
 
 /// The result of a recording step: an [`Abort`] stops the recording.
 pub type RecResult<T> = Result<T, Abort>;

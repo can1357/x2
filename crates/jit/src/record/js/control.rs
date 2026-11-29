@@ -388,6 +388,21 @@ fn live_values(rt: &objects::Rt, it: Value) -> bool {
         && index.is_int() && index.as_int() >= 0
 }
 
+/// The items the plain array value iterator `it` will still yield without running user code:
+/// its dense list's length past its index, 0 once exhausted; `None` for any other value. The
+/// engine's loop-end check reads it (`Engine::ends_soon`).
+pub(crate) fn array_items_left(rt: &objects::Rt, it: Value) -> Option<usize> {
+    let it = array_iterator(rt, it)?;
+    if !steppable(rt, it) {
+        return None;
+    }
+    let Some(items) = Gc::<List>::exact(instance::field(rt, it, ARRAY_ITER_SOURCE)) else {
+        return Some(0);
+    };
+    let index = instance::field(rt, it, ARRAY_ITER_INDEX).as_int() as usize;
+    Some(list::len(items).saturating_sub(index))
+}
+
 /// Whether the [`live_values`] iterator `it` has no element left: its next step ends it.
 fn at_end(rt: &objects::Rt, it: Value) -> bool {
     let items = Gc::<List>::exact(instance::field(rt, it, ARRAY_ITER_SOURCE)).expect("live");

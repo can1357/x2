@@ -584,6 +584,18 @@ recording and its machine code cost as much as thousands of baseline iterations:
 loop of 192 passes in code compiled afresh for each run of a benchmark recorded two traces,
 about 4 M instructions a run, none now. Nests and side traces do not wait.
 
+**A loop about to end does not record.** A root loop trip whose loop has at most one more
+iteration in its frame (`Engine::ends_soon`: a relational latch on two immediate integers one
+step from failing, or a `for` iterator with one item left: a range, list or tuple iterator,
+or a JavaScript array value iterator over a dense array) takes the abort that recording would
+end in (`left the loop`: its penalty, a nest given up, the count of recordings that left) without
+recording it (the event `wait at pc N: loop ends`). Trips that keep landing at a loop's end
+(a baseline frame reaches its trips there) come back at the penalties' varying counts, as
+before. A short inner loop's trip hands its nest to the enclosing loop at its
+next back edge; in fresh code that edge often starts the enclosing loop's last pass, and the
+abandoned nest recording cost about 3 M instructions a run in a benchmark that re-runs its
+module.
+
 - Trips of an anchor that has no trace, is not blacklisted, while not inhibited, go to the
   registered `TraceCompiler` (`Engine::set_compiler`: `start`, `record_sink`, `abort`,
   `report_roots`, `as_any`; `jit::install` registers the recorder `record::TraceRecorder`). An
