@@ -1,10 +1,28 @@
 // RUN: --jit=off --baseline=off %s
+// RUN: --jit=off --baseline=always %s
 // RUN: --jit=on --baseline=off --jit-hotloop=3 %s
 // RUN: --jit=on --baseline=off --jit-hotloop=3 --deopt-stress %s
 // STDOUT: float32 words ok
 
 function check(ok, label) { if (!ok) throw new Error(label); }
 const round = Math.fround;
+
+// Read untrusted IEEE bits through the same numeric site after training it. A NaN
+// with tag-like high bits must not be interpreted as a VM object reference.
+const raw64 = new ArrayBuffer(24), data64 = new DataView(raw64), alias64 = new Float64Array(raw64);
+data64.setBigUint64(8, 0xfffdffffffffffffn, true);
+data64.setBigUint64(16, 0x7ff0000000000001n, true);
+function loadAt(view, n) { return view[n]; }
+function storeAt(view, n, x) { view[n] = x; }
+for (let i = 0; i < 256; i++) {
+    storeAt(alias64, 0, i - 100);
+    check(loadAt(alias64, 0) === i - 100, 'signed integer to double');
+}
+check(Number.isNaN(loadAt(alias64, 1)) && Number.isNaN(loadAt(alias64, 2)), 'raw NaN words');
+storeAt(alias64, 0, -0);
+check(Object.is(loadAt(alias64, 0), -0), 'double signed zero');
+storeAt(alias64, 0, Number.MIN_VALUE);
+check(loadAt(alias64, 0) === Number.MIN_VALUE, 'double subnormal');
 const buffer = new ArrayBuffer(40);
 const view = new Float32Array(buffer, 4, 8);
 const alias = new Float32Array(buffer, 4, 8);

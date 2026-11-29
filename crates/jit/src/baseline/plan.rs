@@ -518,7 +518,7 @@ impl JsArith {
 pub(super) enum InlineJs {
     Shape(u16, u32),
     Dense,
-    TypedWord(vm::jit_api::js_cache::TypedIndex),
+    TypedNumber(vm::jit_api::js_cache::TypedIndex),
     Table,
     Prototype(PrototypeMethod),
     Length(bool),
@@ -551,11 +551,11 @@ impl InlineJs {
                 if dense_array_hint(site) {
                     return Some(Self::Dense);
                 }
-                use vm::js_runtime::buffers::ElemKind::{I8, I16, I32, U8, U16, U32};
+                use vm::js_runtime::buffers::ElemKind::{F32, F64, I8, I16, I32, U8, U16, U32};
                 if let Some(hint) = vm::jit_api::js_cache::typed_index_hint(site)
-                    && matches!(hint.kind, I8 | U8 | I16 | U16 | I32 | U32)
+                    && matches!(hint.kind, I8 | U8 | I16 | U16 | I32 | U32 | F32 | F64)
                 {
-                    return Some(Self::TypedWord(hint));
+                    return Some(Self::TypedNumber(hint));
                 }
                 if op == Op::JS_GET_ELEM && string_index_hint(site) {
                     return Some(Self::StringIndex);

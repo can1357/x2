@@ -371,27 +371,19 @@ impl Asm {
         }
     }
 
-    /// Single raw access to a fixed integer view. Preserve all stub arguments on a miss.
-    fn js_typed_word(&mut self, hint: vm::jit_api::js_cache::TypedIndex, store: bool, miss: Label) {
+    /// Single raw access to a fixed numeric view. Preserve all stub arguments on a miss.
+    fn js_typed_number(&mut self, hint: vm::jit_api::js_cache::TypedIndex, store: bool, miss: Label) {
         use crate::ir::field::Field;
         use vm::js_runtime::buffers::{
             BackingCell, ElemKind, JsTypedArray, VIEW_LENGTH_TRACKING, VIEW_PENDING, VIEW_READONLY,
         };
 
-        let (load, write) = match hint.kind {
-            ElemKind::I8 => (IntMem::LdrsbX, IntMem::Strb),
-            ElemKind::U8 => (IntMem::Ldrb, IntMem::Strb),
-            ElemKind::I16 => (IntMem::LdrshX, IntMem::Strh),
-            ElemKind::U16 => (IntMem::Ldrh, IntMem::Strh),
-            ElemKind::I32 => (IntMem::Ldrsw, IntMem::StrW),
-            ElemKind::U32 => (IntMem::LdrW, IntMem::StrW),
-            _ => unreachable!("TypedWord requires an integer word kind"),
-        };
+        let float = matches!(hint.kind, ElemKind::F32 | ElemKind::F64);
         self.tag(X6, X2);
         self.tag(X7, X3);
         self.cmp_tag(X6, HEAP_HI); // Kind::Obj exactly, not the heap range.
         self.and_cmp_tag(X7, INT_HI);
-        if store {
+        if store && !float {
             self.tag(X8, X4);
             self.and_cmp_tag(X8, INT_HI);
         }
@@ -435,6 +427,31 @@ impl Asm {
         self.ldr(X9, X5, i64::from(Field::JsTaByteOffset.offset()));
         self.put(a::add_shifted(AddSub::Add, X, X8, X8, X9, Shift::Lsl, 0));
         let at = Addr::Index(X8, X6, IndexExt::Lsl, true);
+        if float {
+            let single = hint.kind == ElemKind::F32;
+            let op = if store { a::FpMem::Str } else { a::FpMem::Ldr };
+            if store {
+                self.tag(X9, X4);
+                self.load_double(X4, X9, D0, miss);
+                if single { self.put(Ok(a::fcvt_s_from_d(D0, D0))); }
+            }
+            self.put(if single { a::ldst_fp_s(op, D0, at) } else { a::ldst_fp(op, D0, at) });
+            if !store {
+                if single { self.put(Ok(a::fcvt_d_from_s(D0, D0))); }
+                self.box_double(X0, D0);
+            }
+            return;
+        }
+
+        let (load, write) = match hint.kind {
+            ElemKind::I8 => (IntMem::LdrsbX, IntMem::Strb),
+            ElemKind::U8 => (IntMem::Ldrb, IntMem::Strb),
+            ElemKind::I16 => (IntMem::LdrshX, IntMem::Strh),
+            ElemKind::U16 => (IntMem::Ldrh, IntMem::Strh),
+            ElemKind::I32 => (IntMem::Ldrsw, IntMem::StrW),
+            ElemKind::U32 => (IntMem::LdrW, IntMem::StrW),
+            _ => unreachable!("unsupported TypedNumber kind"),
+        };
         if store {
             self.put(a::ldst(write, X4, at));
         } else {
@@ -653,6 +670,29 @@ impl Asm {
     fn int_to_double(&mut self, value: Gpr, double: Fpr) {
         self.sext(X17, value);
         self.put(a::int_to_fp(true, X, double, X17, 0));
+    }
+
+    /// Converts a float or immediate int with the sign-extended high field `tag`; else `slow`.
+    fn load_double(&mut self, value: Gpr, tag: Gpr, double: Fpr, slow: Label) {
+        let int = self.label();
+        let done = self.label();
+        self.cmp_tag(tag, INT_HI);
+        self.b_cond(Cond::Eq, int);
+        self.b_cond(Cond::Hi, slow);
+        self.put(a::fmov_from_gpr(double, value));
+        self.b(Target::Label(done));
+        self.bind(int);
+        self.int_to_double(value, double);
+        self.bind(done);
+    }
+
+    /// `Value::from_f64`: canonicalize untrusted NaN payloads, preserving their sign.
+    fn box_double(&mut self, dest: Gpr, double: Fpr) {
+        self.put(a::fmov_to_gpr(dest, double));
+        self.put(a::logical_imm(Logic::And, X, X17, dest, 1 << 63));
+        self.put(a::logical_imm(Logic::Orr, X, X17, X17, Value::CANON_NAN));
+        self.put(Ok(a::fcmp(false, double, Some(double))));
+        self.put(a::cond_select(CondSel::Csel, X, dest, dest, X17, Cond::Vc));
     }
 
     /// Extracts the high 17 bits, sign-extended so a boxed tag is a small negative.
@@ -2273,11 +2313,11 @@ impl Compiler<'_, '_> {
                 };
                 self.string_equality(equal, unequal, scalar);
             }
-            self.load_double(X0, X2, D0, scalar);
+            self.asm.load_double(X0, X2, D0, scalar);
             if right_int {
                 self.asm.int_to_double(X1, D1);
             } else {
-                self.load_double(X1, X3, D1, scalar);
+                self.asm.load_double(X1, X3, D1, scalar);
             }
             self.asm.put(Ok(a::fcmp(false, D0, Some(D1))));
             self.asm.b_cond(float_cond, taken);
@@ -2401,8 +2441,8 @@ impl Compiler<'_, '_> {
         // Floats, strings and the rest are out of line.
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(number);
-        self.load_double(X0, X2, D0, other);
-        self.load_double(X1, X3, D1, other);
+        self.asm.load_double(X0, X2, D0, other);
+        self.asm.load_double(X1, X3, D1, other);
         self.double_compare(cmp, yes, no);
         // The strict cases below lay their string pair out of line themselves
         // (`string_equality`), so they start back in the hot section.
@@ -2499,7 +2539,7 @@ impl Compiler<'_, '_> {
         } else {
             None
         };
-        self.load_double(var, X2, D0, other);
+        self.asm.load_double(var, X2, D0, other);
         self.asm.ldr_double(D1, k.double_bits());
         self.double_compare(cmp, yes, no);
         if let Some(section) = section {
@@ -2959,7 +2999,7 @@ impl Compiler<'_, '_> {
     fn load_number(&mut self, value: Gpr, tag: Gpr, k: Option<NumK>, double: Fpr, slow: Label) {
         match k {
             Some(k) => self.asm.ldr_double(double, k.double_bits()),
-            None => self.load_double(value, tag, double, slow),
+            None => self.asm.load_double(value, tag, double, slow),
         }
     }
 
@@ -3165,7 +3205,7 @@ impl Compiler<'_, '_> {
             let (miss, hit) = (self.asm.label(), self.asm.label());
             match hint {
                 InlineJs::Dense => self.asm.js_array_slot(op == Op::JS_SET_ELEM, miss),
-                InlineJs::TypedWord(hint) => self.asm.js_typed_word(hint, op == Op::JS_SET_ELEM, miss),
+                InlineJs::TypedNumber(hint) => self.asm.js_typed_number(hint, op == Op::JS_SET_ELEM, miss),
                 InlineJs::Length(array) => {
                     self.asm.tag(X6, X2);
                     self.asm.cmp_tag(X6, if array { LIST_HI } else { STR_HI });
@@ -3650,8 +3690,8 @@ impl Compiler<'_, '_> {
             self.asm.str(X6, BASE, dest as i64 * 8);
             return true;
         }
-        self.load_double(X0, X2, D0, slow);
-        self.load_double(X1, X3, D1, slow);
+        self.asm.load_double(X0, X2, D0, slow);
+        self.asm.load_double(X1, X3, D1, slow);
         if matches!(op, Arith::Mod | Arith::FloorDiv) {
             self.call_leaf(if op == Arith::Mod {
                 super::float_divmod::<true> as *const ()
@@ -3686,20 +3726,6 @@ impl Compiler<'_, '_> {
         self.asm.bind(store);
         self.asm.str(X6, BASE, dest as i64 * 8);
         true
-    }
-
-    /// Converts a float or immediate int with the sign-extended high field `tag`; else `slow`.
-    fn load_double(&mut self, value: Gpr, tag: Gpr, double: Fpr, slow: Label) {
-        let int = self.asm.label();
-        let done = self.asm.label();
-        self.asm.cmp_tag(tag, INT_HI);
-        self.asm.b_cond(Cond::Eq, int);
-        self.asm.b_cond(Cond::Hi, slow);
-        self.asm.put(a::fmov_from_gpr(double, value));
-        self.asm.b(Target::Label(done));
-        self.asm.bind(int);
-        self.asm.int_to_double(value, double);
-        self.asm.bind(done);
     }
 
     /// Return to guest code (`PY`), the C caller (`ENTRY`), or a supported continuation,
@@ -5573,7 +5599,7 @@ impl Compiler<'_, '_> {
                     let double = freg(fprs);
                     fprs += 1;
                     self.asm.tag(X10, X9);
-                    self.load_double(X9, X10, double, generic);
+                    self.asm.load_double(X9, X10, double, generic);
                     if kind == SigArg::F32 {
                         self.asm.put(Ok(a::fcvt_s_from_d(double, double)));
                     }
@@ -5718,15 +5744,7 @@ impl Compiler<'_, '_> {
                 if ret == SigRet::F32 {
                     self.asm.put(Ok(a::fcvt_d_from_s(D0, D0)));
                 }
-                // A NaN becomes `Value::from_f64`'s: its sign over the quiet NaN.
-                self.asm.put(a::fmov_to_gpr(X0, D0));
-                self.asm
-                    .put(a::logical_imm(Logic::And, X, X17, X0, 1 << 63));
-                self.asm
-                    .put(a::logical_imm(Logic::Orr, X, X17, X17, 0x7ff8_0000_0000_0000));
-                self.asm.put(Ok(a::fcmp(false, D0, Some(D0))));
-                self.asm
-                    .put(a::cond_select(CondSel::Csel, X, X0, X0, X17, Cond::Vc));
+                self.asm.box_double(X0, D0);
             }
         }
     }
@@ -6084,7 +6102,7 @@ impl Compiler<'_, '_> {
                 self.asm.put(a::logical_imm(Logic::And, X, X6, X0, !(1_u64 << 63)));
             }
             CompiledLeaf::Sqrt => {
-                self.load_double(X0, X1, D0, rust);
+                self.asm.load_double(X0, X1, D0, rust);
                 self.asm.put(Ok(a::fp1(a::Fp1::Fsqrt, D0, D0)));
                 self.asm.put(a::fmov_to_gpr(X6, D0));
             }
@@ -6106,8 +6124,8 @@ impl Compiler<'_, '_> {
                 self.asm.str(X6, BASE, dest);
                 self.asm.b(Target::Label(done));
                 self.asm.bind(mixed);
-                self.load_double(X0, X1, D0, rust);
-                self.load_double(X3, X4, D1, rust);
+                self.asm.load_double(X0, X1, D0, rust);
+                self.asm.load_double(X3, X4, D1, rust);
                 self.asm.put(Ok(a::fcmp(false, D0, Some(D1))));
                 self.asm.b_cond(Cond::Vs, nan);
                 let op = if max { a::Fp2::Fmax } else { a::Fp2::Fmin };

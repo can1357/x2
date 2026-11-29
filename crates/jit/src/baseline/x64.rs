@@ -358,10 +358,10 @@ impl Asm {
 
     /// Fixed private typed view. Leave the stub's receiver/key/value (rdx/rcx/r8)
     /// intact on every miss; only the final store changes guest storage.
-    fn js_typed_word(&mut self, hint: vm::jit_api::js_cache::TypedIndex, store: bool, miss: Label) {
+    fn js_typed_address(&mut self, hint: vm::jit_api::js_cache::TypedIndex, store: bool, miss: Label) -> Mem {
         use crate::ir::field::Field::*;
         use vm::js_runtime::buffers::{
-            BackingCell, ElemKind::*, JsTypedArray, VIEW_LENGTH_TRACKING, VIEW_PENDING, VIEW_READONLY,
+            BackingCell, JsTypedArray, VIEW_LENGTH_TRACKING, VIEW_PENDING, VIEW_READONLY,
         };
 
         self.exact_payload(R9, RDX, HEAP_HI, miss);
@@ -389,33 +389,17 @@ impl Asm {
         self.exact_payload(RAX, RCX, INT_HI, miss);
         self.cmpm(RAX, R9, i64::from(JsTaLength.offset()));
         self.jcc(Cond::Ae, miss);
-        if store {
-            self.tag(R11, R8);
-            self.cmpi32(R11, INT_HI as u32);
-            self.jcc(Cond::Ne, miss);
-        }
-        self.ld(R10, R10, i64::from(BackingData.offset()));
-        let offset = self.m(R9, i64::from(JsTaByteOffset.offset()));
-        self.e(|e| e.alu_rm(Alu::Add, X, R10, offset));
-        let scale = match hint.kind {
-            I8 | U8 => Scale::S1,
-            I16 | U16 => Scale::S2,
-            I32 | U32 => Scale::S4,
-            _ => unreachable!("non-word typed array plan"),
+        self.ld(R9, R9, i64::from(JsTaByteOffset.offset()));
+        let data = self.m(R10, i64::from(BackingData.offset()));
+        self.e(|e| e.alu_rm(Alu::Add, X, R9, data));
+        let scale = match hint.kind.width() {
+            1 => Scale::S1,
+            2 => Scale::S2,
+            4 => Scale::S4,
+            8 => Scale::S8,
+            _ => unreachable!("invalid element width"),
         };
-        let at = self.mi(R10, RAX, scale, 0);
-        self.e(|e| match (store, hint.kind) {
-            (true, I8 | U8) => e.mov_mr8(at, R8),
-            (true, I16 | U16) => e.mov_mr16(at, R8),
-            (true, I32 | U32) => e.mov_mr(W, at, R8),
-            (false, I8) => e.movsx_rm(X, RAX, Ext::Byte, at),
-            (false, I16) => e.movsx_rm(X, RAX, Ext::Word, at),
-            (false, I32) => e.movsxd_rm(RAX, at),
-            (false, U8) => e.movzx_rm(W, RAX, Ext::Byte, at),
-            (false, U16) => e.movzx_rm(W, RAX, Ext::Word, at),
-            (false, U32) => e.mov_rm(W, RAX, at),
-            _ => unreachable!("non-word typed array plan"),
-        });
+        self.mi(R9, RAX, scale, 0)
     }
 
     /// `rd` = the payload of `value` when it is an immediate int: a nonnegative int is its
@@ -3032,11 +3016,7 @@ impl Compiler<'_, '_> {
             let (miss, hit) = (self.asm.label(), self.asm.label());
             match hint {
                 InlineJs::Dense => self.asm.js_array_slot(op == Op::JS_SET_ELEM, miss),
-                InlineJs::TypedWord(hint) => {
-                    let store = op == Op::JS_SET_ELEM;
-                    self.asm.js_typed_word(hint, store, miss);
-                    if !store { self.box_signed(RAX); }
-                }
+                InlineJs::TypedNumber(hint) => self.js_typed_number(hint, op == Op::JS_SET_ELEM, miss),
                 InlineJs::Length(array) => {
                     self.asm.exact_payload(R9, RDX, if array { LIST_HI } else { STR_HI }, miss);
                     if array {
@@ -3569,6 +3549,62 @@ impl Compiler<'_, '_> {
         self.asm.bind(store);
         self.asm.st(RAX, BASE, dest as i64 * 8);
         true
+    }
+
+    fn js_typed_number(&mut self, hint: vm::jit_api::js_cache::TypedIndex, store: bool, miss: Label) {
+        use vm::js_runtime::buffers::ElemKind::*;
+
+        // [r9 + rax * width] survives load_double's r10 scratch.
+        let at = self.asm.js_typed_address(hint, store, miss);
+        if matches!(hint.kind, F32 | F64) {
+            if store {
+                self.load_double(R8, XMM0, miss);
+                if hint.kind == F32 {
+                    self.asm.e(|e| e.cvtsd2ss_rr(XMM0, XMM0));
+                    self.asm.e(|e| e.movss_mr(at, XMM0));
+                } else {
+                    self.asm.e(|e| e.movsd_mr(at, XMM0));
+                }
+            } else {
+                if hint.kind == F32 {
+                    self.asm.e(|e| forms::cvtss2sd_xmm_xmmm32(e, XMM0, RegMem::Mem(at)));
+                    self.asm.e(|e| e.movq_rx(RAX, XMM0));
+                } else {
+                    self.asm.e(|e| e.mov_rm(X, RAX, at));
+                }
+                // Match Value::from_f64 even for tag-shaped NaNs written through a
+                // byte view. Dropping the sign puts every NaN above infinity.
+                let done = self.asm.label();
+                self.asm.mov(R10, RAX);
+                self.asm.alu(Alu::Add, R10, RAX);
+                self.asm.cmpi(R10, f64::INFINITY.to_bits() << 1);
+                self.asm.jcc(Cond::Be, done);
+                self.asm.pooled(1 << 63, |e, mem| e.alu_rm(Alu::And, X, RAX, mem));
+                self.asm.pooled(Value::CANON_NAN, |e, mem| e.alu_rm(Alu::Or, X, RAX, mem));
+                self.asm.bind(done);
+            }
+        } else if store {
+            self.asm.tag(R11, R8);
+            self.asm.cmpi32(R11, INT_HI as u32);
+            self.asm.jcc(Cond::Ne, miss);
+            self.asm.e(|e| match hint.kind {
+                I8 | U8 => e.mov_mr8(at, R8),
+                I16 | U16 => e.mov_mr16(at, R8),
+                I32 | U32 => e.mov_mr(W, at, R8),
+                _ => unreachable!("non-numeric typed array plan"),
+            });
+        } else {
+            self.asm.e(|e| match hint.kind {
+                I8 => e.movsx_rm(X, RAX, Ext::Byte, at),
+                I16 => e.movsx_rm(X, RAX, Ext::Word, at),
+                I32 => e.movsxd_rm(RAX, at),
+                U8 => e.movzx_rm(W, RAX, Ext::Byte, at),
+                U16 => e.movzx_rm(W, RAX, Ext::Word, at),
+                U32 => e.mov_rm(W, RAX, at),
+                _ => unreachable!("non-numeric typed array plan"),
+            });
+            self.box_signed(RAX);
+        }
     }
 
     /// `double = number` for the value in `value`: an immediate int converted exactly, a
