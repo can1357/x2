@@ -227,14 +227,15 @@ pub(super) fn binary(
     Ok(true)
 }
 
-/// A temporary product followed by `%` with an optional load of its divisor.
+/// A temporary product followed by `%` with an optional load of its divisor (JS BigInts,
+/// and Python ints in `record::arith`, which never load a cell).
 pub(in crate::record) struct ProductMod {
-    group: Group,
-    factors: [IrRef; 2],
-    cell: Option<usize>,
-    consumer: u32,
-    count: u32,
-    callgs: u32,
+    pub(in crate::record) group: Group,
+    pub(in crate::record) factors: [IrRef; 2],
+    pub(in crate::record) cell: Option<usize>,
+    pub(in crate::record) consumer: u32,
+    pub(in crate::record) count: u32,
+    pub(in crate::record) callgs: u32,
 }
 
 fn register_product(rec: &mut Recorder, producer: &Insn, a: IrRef, b: IrRef) {

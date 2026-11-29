@@ -37,7 +37,11 @@ use crate::helpers;
 use crate::ir::ops::{FPM_SQRT, conv_mode};
 use crate::ir::{Field, IrOp, IrRef, IrType};
 use crate::record::calls::{self, OperandRef};
-use crate::record::{Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, generic};
+use crate::record::js::bigint::ProductMod;
+use crate::record::{
+    Abort, Group, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, case_eq, decode,
+    generic,
+};
 
 /// The binary operators by the low nibble of their opcode byte.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1364,9 +1368,110 @@ fn big_binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef, result: Value
     if !access::runtime(rec).is_exact(result, BuiltinType::Int) && !result.is_float() {
         return rec.generic_after(insn);
     }
+    if consume_product(rec, insn, result)? {
+        return Ok(());
+    }
+    let product = product_candidate(rec, insn, x, y, result);
     let value = access::int_binary(rec, insn, x, y)?;
+    rec.product_mod = product;
     rec.set(insn.a, value);
     Ok(())
+}
+
+/// The plan for `insn` = `t = x * y` or `t = x ** 2` producing the big int `result` when the
+/// next instruction is `% m` of `t` and nothing reads `t` after it: [`consume_product`] then
+/// rolls the product back and records one `int_mulmod` call. The group starts after the
+/// operand loads, so the factors survive the rollback; every exit of the fused call resumes at
+/// the product.
+fn product_candidate(
+    rec: &Recorder,
+    insn: &Insn,
+    x: IrRef,
+    y: IrRef,
+    result: Value,
+) -> Option<ProductMod> {
+    if !result.is_bigint()
+        || form(insn.op) != OperatorForm::Binary
+        || !rec.frames.is_empty()
+        || rec.elided.is_some()
+        || rec.snap_override.is_some()
+    {
+        return None;
+    }
+    let factors = match binop(insn.op)? {
+        BinOp::Mul => [x, y],
+        BinOp::Pow
+            if constant_second(insn.op)
+                && rec.code().consts().get(insn.c).copied() == Value::int(2) =>
+        {
+            [x, x]
+        }
+        _ => return None,
+    };
+    let consumer = decode(rec.code(), insn.next)?;
+    let modulus_apart = match consumer.op {
+        Op::MODVV => consumer.c != insn.a,
+        Op::MODVK => true,
+        _ => false,
+    };
+    if !modulus_apart
+        || consumer.b != insn.a
+        || !case_eq::writes_die(rec, &consumer, Some(consumer.a), None, &[insn.a])
+    {
+        return None;
+    }
+    Some(ProductMod {
+        group: Group {
+            start: rec.ir.nins(),
+            slots: rec.slots.clone(),
+            pc: insn.pc,
+        },
+        factors,
+        cell: None,
+        consumer: consumer.pc,
+        count: rec.count + 1,
+        callgs: rec.callgs,
+    })
+}
+
+/// `A = t % m` (`insn`, whose int `result` the interpreter produced) as the planned product's
+/// consumer ([`product_candidate`]): the product rolled back and `int_mulmod(x, y, m)` with its
+/// `MISSING` guard (a replay from the product) in its place. False, with nothing emitted, for
+/// any other instruction.
+fn consume_product(rec: &mut Recorder, insn: &Insn, result: Value) -> RecResult<bool> {
+    let Some(plan) = rec.product_mod.take() else {
+        return Ok(false);
+    };
+    if plan.consumer != insn.pc
+        || plan.count != rec.count
+        || plan.callgs != rec.callgs
+        || !rec.frames.is_empty()
+        || result.is_float()
+    {
+        return Ok(false);
+    }
+    case_eq::restart(rec, plan.group);
+    let modulus = match insn.op {
+        Op::MODVK => {
+            let value = rec
+                .code()
+                .consts()
+                .get(insn.c)
+                .copied()
+                .ok_or(Abort("modulus constant"))?;
+            rec.constant(value)?
+        }
+        _ => rec.get_val(insn.c)?,
+    };
+    let modulus = rec.boxed(modulus)?;
+    let [a, b] = plan.factors;
+    let value = helpers::call(rec, helpers::bigint::INT_MULMOD, &[a, b, modulus])?;
+    let missing = rec.kval(Value::MISSING)?;
+    rec.guard(IrOp::NE, value, missing)?;
+    rec.pc = insn.pc;
+    rec.needsnap = true;
+    rec.set(insn.a, value);
+    Ok(true)
 }
 
 /// `+x`, `-x`, `~x` on an int whose operand or result `result` is beyond the immediate range:

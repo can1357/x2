@@ -1524,6 +1524,21 @@ def big_remainder_order(n):
         hits += (0 < positive) + (negative < 0) + (variable < 0)
     return hits
 
+def big_mulmod(n):
+    p = 2 ** 256 - 2 ** 32 - 977
+    moduli = (p, -p, p, 2 ** 255 - 19)
+    x = 55066263022277343669578718895168534326250603453777594175500187360389116729240
+    total = 0
+    for i in range(n):
+        m = moduli[i % 4]
+        y = -x if i & 2 else x + i
+        x = x * y % m
+        z = (x - 5) ** 2 % m
+        total = (total + x % 1000003 + z % 997) % 1000003
+        if i % 25 == 24:
+            x = 12345 + i
+    return total
+
 def big_float(n):
     total = 0.0
     for i in range(n):
@@ -3302,7 +3317,7 @@ fn modular_sum_handles_unreduced_loop_entries() {
 }
 
 /// Int arithmetic whose operands or results leave the immediate range records wide `i64`
-/// operations or the `num_arith` helper instead of exiting (an LCG like chaos's `Random.next`), and big-int
+/// operations or the big-int helpers instead of exiting (an LCG like chaos's `Random.next`), and big-int
 /// growth, mixed operands, negative `//`/`%`, shifts, comparisons, conversions to float and
 /// nested generator pipelines (`yield from` a generator, generators over generators) give
 /// CPython's results compiled (CPython 3.15).
@@ -3313,8 +3328,13 @@ fn big_ints_stay_in_the_trace() {
     // a `CALLG` step.
     let traces = fixture.traces("big_lcg", 100, int(321_533_577));
     assert_lowered("big-int LCG", &traces, &["UMULH"]);
+    // A product only `%` reads, by moduli of both signs and widths, fuses into one call.
+    let traces = fixture.traces("big_mulmod", 100, int(425_360));
+    assert_lowered("fused product remainder", &traces, &["call:int_mulmod"]);
     let mut fixture = Fixture::start(true);
-    let cases: [(&str, i64, i64); 17] = [
+    let cases: [(&str, i64, i64); 19] = [
+        ("big_mulmod", 100, 425_360),
+        ("big_mulmod", 300, 545_085),
         ("big_remainder_order", 100, 250),
         ("big_lcg", 100, 321_533_577),
         ("big_lcg", 300, 820_144_685),

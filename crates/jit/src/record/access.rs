@@ -6340,10 +6340,11 @@ pub(super) fn source_refs(rec: &mut Recorder, source: &SliceSource) -> RecResult
 }
 
 /// `A = B op C` (`insn` an int arithmetic opcode, any form) on exact ints at least one of
-/// which, or the result, left the immediate range: the `num_arith` helper on the boxed
-/// operands `x`, `y` (in the operator's order), its `UNBOUND` guard (an operand that is not an
-/// exact number exits before anything happened) and `ERRCHK` (`ZeroDivisionError`, a
-/// negative shift count, `MemoryError`); the result a `val` (an immediate or a big int).
+/// which, or the result, left the immediate range: the operator's integer helper
+/// ([`int_helper`], else `num_arith`) on the boxed operands `x`, `y` (in the operator's
+/// order), its `UNBOUND` guard (an operand that is not an exact number exits before anything
+/// happened) and `ERRCHK` (`ZeroDivisionError`, a negative shift count, `MemoryError`); the
+/// result a `val` (an immediate or a big int).
 pub(super) fn int_binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef) -> RecResult<IrRef> {
     let byte = insn.op as u8;
     if !super::is_arith_byte(byte) {
@@ -6359,11 +6360,40 @@ pub(super) fn int_binary(rec: &mut Recorder, insn: &Insn, x: IrRef, y: IrRef) ->
     }
     let x = boxed_int(rec, x)?;
     let y = boxed_int(rec, y)?;
-    let op = helper_index(rec, index)?;
-    let value = helpers::call(rec, helpers::NUM_ARITH, &[x, y, op])?;
+    arith_call(rec, op, x, y)
+}
+
+/// The helper of `x op y` on boxed exact numbers and its `UNBOUND` guard.
+fn arith_call(rec: &mut Recorder, op: objects::BinOp, x: IrRef, y: IrRef) -> RecResult<IrRef> {
+    let value = if let Some(helper) = int_helper(op) {
+        helpers::call(rec, helper, &[x, y])?
+    } else {
+        let op = binop_index(rec, op)?;
+        helpers::call(rec, helpers::NUM_ARITH, &[x, y, op])?
+    };
     let unbound = kval(rec, Value::UNBOUND)?;
     rec.guard(IrOp::NE, value, unbound)?;
     Ok(value)
+}
+
+/// The `num_arith` specialization with `op` fixed, for an operator whose int kernel needs no
+/// float or power dispatch.
+fn int_helper(op: objects::BinOp) -> Option<crate::ir::CallId> {
+    use helpers::bigint as int;
+    use objects::BinOp;
+    Some(match op {
+        BinOp::Add => int::INT_ADD,
+        BinOp::Sub => int::INT_SUB,
+        BinOp::Mul => int::INT_MUL,
+        BinOp::FloorDiv => int::INT_FLOORDIV,
+        BinOp::Mod => int::INT_MOD,
+        BinOp::LShift => int::INT_LSHIFT,
+        BinOp::RShift => int::INT_RSHIFT,
+        BinOp::And => int::INT_AND,
+        BinOp::Xor => int::INT_XOR,
+        BinOp::Or => int::INT_OR,
+        BinOp::MatMul | BinOp::TrueDiv | BinOp::Pow | BinOp::DivMod => return None,
+    })
 }
 
 /// `A = B op C` (`insn` an int arithmetic opcode) on wide ints (jit-ir.md §2.1): when the
@@ -6493,7 +6523,7 @@ pub(super) fn wide_loadable(value: Value) -> bool {
 
 /// `NEG`/`INVERT`/`POS` (`insn`) of an exact int that is, or whose result is, beyond the
 /// immediate range (`x` its ref, any type): `-x` as `0 - x`, `~x` as `x ^ -1` through
-/// `num_arith` (its guards as in [`int_binary`]), `+x` as `x`; a `val`.
+/// the operator's helper (its guards as in [`int_binary`]), `+x` as `x`; a `val`.
 pub(super) fn int_unary(rec: &mut Recorder, insn: &Insn, x: IrRef) -> RecResult<IrRef> {
     let (op, left, right) = match insn.op {
         Op::POS => return boxed_int(rec, x),
@@ -6511,15 +6541,11 @@ pub(super) fn int_unary(rec: &mut Recorder, insn: &Insn, x: IrRef) -> RecResult<
     };
     let left = boxed_int(rec, left)?;
     let right = boxed_int(rec, right)?;
-    let op = binop_index(rec, op)?;
-    let value = helpers::call(rec, helpers::NUM_ARITH, &[left, right, op])?;
-    let unbound = kval(rec, Value::UNBOUND)?;
-    rec.guard(IrOp::NE, value, unbound)?;
-    Ok(value)
+    arith_call(rec, op, left, right)
 }
 
-/// A successful `num_arith(a, k, Mod)` cannot compare strictly across zero from the
-/// exact integer divisor `k`. Use only strict comparisons: `a` could be a float NaN.
+/// A successful `int_mod(a, k)` or `int_mulmod(a, b, k)` cannot compare strictly across zero
+/// from the exact integer divisor `k`. Use only strict comparisons: `a` could be a float NaN.
 fn impossible_remainder_order(
     ir: &IrBuf,
     x: IrRef,
@@ -6540,19 +6566,18 @@ fn impossible_remainder_order(
         return false;
     }
     let call = ir.ins(remainder);
-    if call.op() != IrOp::CALLA || call.op2 != helpers::NUM_ARITH.0 {
+    let remainders = [helpers::bigint::INT_MOD.0, helpers::bigint::INT_MULMOD.0];
+    if call.op() != IrOp::CALLA || !remainders.contains(&call.op2) {
         return false;
     }
+    // The divisor is the last argument of either call.
     let args = ir.ins(call.ref1());
-    if ir.const_raw(args.ref2()) != Some(objects::BinOp::Mod as u64) {
-        return false;
-    }
-    let operands = ir.ins(args.ref1());
-    let Some(divisor) = ir.const_bits(operands.ref2()).map(Value::from_bits) else {
+    let Some(divisor) = ir.const_bits(args.ref2()).map(Value::from_bits) else {
         return false;
     };
     // This is live recorder IR: boxed heap constants refer to rooted operands. The
-    // arithmetic call's ERRCHK and UNBOUND guards remain ahead of this comparison.
+    // arithmetic call's guards (ERRCHK and UNBOUND, or MISSING) remain ahead of this
+    // comparison.
     (divisor.is_int() || divisor.is_bigint())
         && objects::int::is_negative(divisor) != tests_negative
 }

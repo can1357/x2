@@ -163,9 +163,12 @@ and memory rule that reads `int` operands stays sound without change.
    - **`CALLG` snapshots never hold an `i64`** (verifier): box first with `box_wide`, since the
      step writes the frame back as `Value`s. On closing a loop containing a `CALLG`, box wide
      backedge slots before unrolling: its copied step inherits unchanged slots from the backedge.
-3. **`val` fallback for ints beyond 64 bits**: the helper `num_arith(th, a, b, op) -> val`
-   (`ALLOC RAISE`) on boxed operands. `UNBOX int` (guarded) narrows back when an immediate is
-   needed. `UNBOX` of a constant big int folds to a failing guard, never to garbage.
+3. **`val` fallback for ints beyond 64 bits**: the operator's helper `bigint::INT_*(th, a, b)
+   -> val` (`+ - * // % << >> & ^ |`), else `num_arith(th, a, b, op) -> val` (true division,
+   powers), all `ALLOC RAISE`, on boxed operands. A product or `x ** 2` whose only use is the
+   next instruction's `%` records one `int_mulmod(th, a, b, m)` instead, replaying at the
+   product on `MISSING`. `UNBOX int` (guarded) narrows back when an immediate is needed.
+   `UNBOX` of a constant big int folds to a failing guard, never to garbage.
 
 **Inline heap integers.** A guarded `bigint` with `hdr.aux == 0` contains a signed i128
 in `int.low` and `int.high`. Exact integer comparisons can read the words without changing
@@ -1546,8 +1549,8 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | 51 `SLICE_REV` | `slice_rev` | `(th, seq, start, stop)` | val | ALLOC RAISE | `seq[start:stop][::-1]` at once (a dying slice copy fused with its reversal, `Recorder::fuse_previous`); `UNBOUND` for other kinds |
 | 52 `LIST_REVERSE_RANGE` | `list_reverse_range` | `(th, list, start, stop)` | val | LOAD STORE | the large-list path of `l[a:b] = l[a:b][::-1]`: the normalised range reversed in place with an indexed barrier; `None` or `UNBOUND` |
 | 53 `SLICE_REV_BY` | `slice_rev_by` | `(th, seq, slice)` | val | ALLOC RAISE | `seq[slice][::-1]` at once for a step-less slice object (an unfused copy `FreshKind::SliceBy` fused with its reversal); `UNBOUND` otherwise |
-| 54 `NUM_ARITH` | `num_arith` | `(th, a, b, op i32)` | val | ALLOC RAISE | `a op b` (`objects::BinOp` index) of exact numbers where an operand or the result is a big int (`access::int_binary`/`int_unary`); the boxed result, `ERR`, or `UNBOUND` when an operand is not an exact number |
-| 55 `NUM_COMPARE` | `num_compare` | `(a, b, op i32)` | val | pure | `a op b` (`helpers::RICH_OPS` index) of exact numbers, big ints included: `True`/`False`, `UNBOUND` for other operands. After a guarded `NUM_ARITH` remainder by a constant exact int, the recorder folds `r < 0` for a positive divisor or `r > 0` for a negative one to `False`, including reversed comparisons. This does not assume a float remainder is ordered. |
+| 54 `NUM_ARITH` | `num_arith` | `(th, a, b, op i32)` | val | ALLOC RAISE | `a op b` (`objects::BinOp` index) of exact numbers where an operand or the result is a big int (`access::int_binary` for operators without a `bigint::INT_*` helper); the boxed result, `ERR`, or `UNBOUND` when an operand is not an exact number |
+| 55 `NUM_COMPARE` | `num_compare` | `(a, b, op i32)` | val | pure | `a op b` (`helpers::RICH_OPS` index) of exact numbers, big ints included: `True`/`False`, `UNBOUND` for other operands. After a guarded `int_mod` or `int_mulmod` remainder by a constant exact int, the recorder folds `r < 0` for a positive divisor or `r > 0` for a negative one to `False`, including reversed comparisons. This does not assume a float remainder is ordered. |
 | 56 `BOX_WIDE` | `box_wide` | `(th, x i64)` | val | ALLOC | a wide int (§2.1) as a `Value`: the immediate, or a new big int; `MISSING` when that allocation fails (`access::box_wide` guards it) |
 | 57 `EXC_SWAP` | `exc_swap` | `(th, value)` | val | LOAD STORE | `EXC_ENTER`: the previous handled exception, `value` installed (`top_handled`/`set_top_handled`) |
 | 58 `EXC_SET` | `exc_set` | `(th, value)` | val | STORE | `EXC_LEAVE`: `set_top_handled(value)`; `None` |
@@ -1596,6 +1599,8 @@ carry no id: they select the owner barrier, the list/dict entry barrier, or `STE
 | `bigint::{ADD,SUB,MUL,MOD}` | `js_bigint_add`, `js_bigint_sub`, `js_bigint_mul`, `js_bigint_mod` | `(th, a, b)` | val | ALLOC RAISE | Exact operation selected when recording two class-guarded JS BigInts; operands may change width or sign. |
 | `bigint::SQUARE` | `js_bigint_square` | `(th, a)` | val | ALLOC RAISE | A class-guarded BigInt raised to the proven constant `2n`, including the JS power size limit for external digits. |
 | `bigint::NORMALIZED_PRODUCT` | `js_bigint_normalized_product` | `(th, a, b, m)` | val | ALLOC | `(a*b)%m`, then `r < 0 ? m+r : r`. Positive inline moduli use the stack-product kernel. `MISSING` replays at the original product. |
+| `bigint::INT_{ADD,SUB,MUL,FLOORDIV,MOD,LSHIFT,RSHIFT,AND,XOR,OR}` | `int_add`, `int_sub`, … | `(th, a, b)` | val | ALLOC RAISE | `NUM_ARITH` with its operator fixed (`access::int_binary`/`int_unary`): two ints go straight to the integer kernel, any other operands through `num_arith`. |
+| `bigint::INT_MULMOD` | `int_mulmod` | `(th, a, b, m)` | val | ALLOC | Python's `(a*b)%m` for a product whose only use is the remainder (`arith::product_candidate`): four-limb operands by `2^256 - c` without allocating the product (unless allocations are observed), other ints through both operators. `MISSING` (an operand that is not an exact int or bool, `ZeroDivisionError`, `MemoryError`) replays at the product. |
 | `bigint::ADD_IF_NEGATIVE` | `js_bigint_add_if_negative` | `(th, r, b)` | val | ALLOC | Return `r` unchanged unless it is negative, then add `b+r`. Both inputs are class-guarded BigInts; MISSING replays at the conditional on allocation failure. |
 | 143 `JS_BIGINT_MULMOD` | `js_bigint_mulmod` | `(th, a, b, m)` | val | ALLOC | Truncating `(a*b)%m` for three guarded BigInts without allocating a product; `MISSING` retries at the producer. |
 | 131 `ALLOC_BIGINT` | `alloc_bigint` | `(th, class: ptr)` | val | ALLOC | Unsunk `NEWBIGINT` slow path: a fresh inline zero (never a shared small BigInt: the trace writes its payload), or `MISSING` (exception cleared). |

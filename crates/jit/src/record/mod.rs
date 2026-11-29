@@ -827,7 +827,7 @@ pub struct Recorder {
     case_eq: Option<case_eq::Candidate>,
     /// A str slice whose only consumer may be an equality or a length ([`slice_use`]).
     slice_use: Option<slice_use::Candidate>,
-    /// A BigInt product whose only use is a truncating remainder.
+    /// A JS BigInt or Python int product whose only use is a remainder.
     product_mod: Option<js::bigint::ProductMod>,
     /// A BigInt sign-test diamond awaiting its immediately following MOVE or ADD.
     sign_adjust: Option<js::bigint::SignAdjust>,

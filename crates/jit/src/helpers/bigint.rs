@@ -1,8 +1,9 @@
-//! BigInt operations selected at record time. Keeping the operator constant through
-//! the native entry avoids repeatedly dispatching on it in the scalar and limb paths.
+//! BigInt operations selected at record time, for JS BigInts and Python ints. Keeping the
+//! operator constant through the native entry avoids repeatedly dispatching on it in the
+//! scalar and limb paths.
 
 use abi::{Thread, Value};
-use objects::{BinOp, int, to_abi};
+use objects::{BinOp, int, numeric, to_abi};
 use vm::js_runtime;
 
 use super::{ALLOC_RAISE, Effects, IrType, TH, VL, allocated, runtime};
@@ -15,7 +16,71 @@ super::js_helpers!(bigint;
     SQUARE => ("js_bigint_square", square, &[TH, VL], IrType::VAL, ALLOC_RAISE),
     ADD_IF_NEGATIVE => ("js_bigint_add_if_negative", add_if_negative, &[TH, VL, VL], IrType::VAL, Effects::ALLOC),
     NORMALIZED_PRODUCT => ("js_bigint_normalized_product", normalized_product, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
+    INT_ADD => ("int_add", python::<{ BinOp::Add as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_SUB => ("int_sub", python::<{ BinOp::Sub as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_MUL => ("int_mul", python::<{ BinOp::Mul as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_FLOORDIV => ("int_floordiv", python::<{ BinOp::FloorDiv as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_MOD => ("int_mod", python::<{ BinOp::Mod as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_LSHIFT => ("int_lshift", python::<{ BinOp::LShift as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_RSHIFT => ("int_rshift", python::<{ BinOp::RShift as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_AND => ("int_and", python::<{ BinOp::And as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_XOR => ("int_xor", python::<{ BinOp::Xor as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_OR => ("int_or", python::<{ BinOp::Or as usize }>, &[TH, VL, VL], IrType::VAL, ALLOC_RAISE),
+    INT_MULMOD => ("int_mulmod", python_product_remainder, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
 );
+
+/// The Python operator for one integer kernel (`NUM_ARITH`'s contract, operator fixed):
+/// two ints straight to the kernel, other operands through `num_arith`.
+///
+/// # Safety
+/// The trace published `th`; `a` and `b` are live values.
+unsafe extern "C" fn python<const OP: usize>(th: *mut Thread, a: Value, b: Value) -> u64 {
+    let int = |v: Value| v.is_int() || v.is_bigint();
+    if int(a) && int(b) {
+        // SAFETY: caller contract.
+        return to_abi(numeric::int_binary(
+            unsafe { runtime(th) },
+            BinOp::ALL[OP],
+            a,
+            b,
+        ));
+    }
+    // SAFETY: caller contract; `OP` indexes `BinOp::ALL`.
+    unsafe { super::num_arith(th, a, b, OP as u32) }
+}
+
+/// Python's `(a * b) % m` (or `a ** 2 % m` with `b` = `a`) for a product whose only use is the
+/// remainder: four-limb operands by `2^256 - c` without allocating the product, other ints
+/// through both operators. `MISSING` (nothing pending) replays at the product: an operand
+/// that is not an exact int or bool, `ZeroDivisionError` or `MemoryError`.
+///
+/// # Safety
+/// The trace published `th`; the values are live.
+unsafe extern "C" fn python_product_remainder(
+    th: *mut Thread,
+    a: Value,
+    b: Value,
+    m: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { runtime(th) };
+    if !rt.heap().alloc_observed()
+        && let Some(result) = numeric::product_remainder(rt, a, b, m)
+    {
+        return allocated(rt, result);
+    }
+    if ![a, b, m].iter().all(|v| v.is_int_or_bool() || v.is_bigint()) {
+        return Value::MISSING.to_bits();
+    }
+    let product = numeric::int_binary(rt, BinOp::Mul, a, b);
+    match product.and_then(|p| numeric::int_binary(rt, BinOp::Mod, p, m)) {
+        Ok(value) => value.to_bits(),
+        Err(_) => {
+            rt.clear_exception();
+            Value::MISSING.to_bits()
+        }
+    }
+}
 
 /// # Safety
 /// The trace published `th` and guarded both JS BigInt operands.

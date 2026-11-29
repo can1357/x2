@@ -466,6 +466,41 @@ pub fn js_product_remainder<const NORMALIZE: bool>(
     Some(result)
 }
 
+/// Python's flooring `(left * right) % modulus` on exact heap ints of four limbs by a
+/// modulus `±(2^256 - c)`, without allocating the product. `None` for any other operands.
+pub fn product_remainder(
+    rt: &mut Rt,
+    left: Value,
+    right: Value,
+    modulus: Value,
+) -> Option<PyResult<Value>> {
+    if !(left.is_bigint() && right.is_bigint() && modulus.is_bigint()) {
+        return None;
+    }
+    let (mut la, mut lb, mut lm) = ([0; 2], [0; 2], [0; 2]);
+    let (na, a) = int::limbs(&left, &mut la)?;
+    let (nb, b) = if left == right {
+        (na, a)
+    } else {
+        int::limbs(&right, &mut lb)?
+    };
+    let (negative_m, m) = int::limbs(&modulus, &mut lm)?;
+    let (a, b, c) = (
+        a.as_array::<4>()?,
+        b.as_array::<4>()?,
+        int::magnitude::radix_complement4(m)?,
+    );
+    let mut words = int::magnitude::product_mod4(a, b, c);
+    // The flooring residue takes the modulus's sign: `|m| - r` when the product's differs.
+    if (na != nb) != negative_m && words != [0; 4] {
+        int::magnitude::sub_from(m, &mut words, 4);
+    }
+    let ty = int::Output::Python.ty(rt);
+    let result = int::four_words::<false>(rt, ty, negative_m, words);
+    black_box((left, right, modulus)); // own the borrowed limbs across the allocation
+    Some(result)
+}
+
 fn magnitude_arithmetic<const TRUNCATE: bool>(
     rt: &mut Rt, out: int::Output, op: BinOp, (left, neg_a, a): (Value, bool, &[u64]),
     (right, neg_b, b): (Value, bool, &[u64]),
