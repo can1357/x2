@@ -1240,22 +1240,26 @@ fn repeat_count(rt: &mut Rt, count: Value) -> PyResult<usize> {
     Ok(count.max(0) as usize)
 }
 
-/// `data` repeated `times` times, or `MemoryError` when the result cannot be allocated
-/// (CPython's `array_repeat` size check).
-fn repeated(rt: &mut Rt, data: &[u8], times: usize) -> PyResult<Vec<u8>> {
-    let mut out = Vec::new();
-    let reserved = data
-        .len()
-        .checked_mul(times)
-        .filter(|&total| isize::try_from(total).is_ok())
-        .is_some_and(|total| out.try_reserve_exact(total).is_ok());
-    if !reserved {
-        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+/// Reserve the complete result before writing. Unlike `slice::repeat`, allocation failure
+/// must raise Python's `MemoryError`, not abort or leave a partially repeated array.
+fn reserve_repeat(out: &mut Vec<u8>, seed_len: usize, times: usize) -> Option<usize> {
+    let total = seed_len.checked_mul(times)?;
+    out.try_reserve_exact(total.saturating_sub(out.len())).ok()?;
+    Some(total)
+}
+
+fn fill_repeat(out: &mut Vec<u8>, total: usize, item_size: usize) {
+    if out.len() == total {
+        return;
     }
-    for _ in 0..times {
-        out.extend_from_slice(data);
+    if out.len() == item_size && out[1..].iter().all(|&b| b == out[0]) {
+        out.resize(total, out[0]);
+        return;
     }
-    Ok(out)
+    while out.len() < total {
+        let copy = out.len().min(total - out.len());
+        out.extend_from_within(..copy);
+    }
 }
 
 fn repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
@@ -1271,23 +1275,39 @@ fn repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     }
     let times = repeat_count(rt, count)?;
     let array = this_array(&this);
-    let out = repeated(rt, &array.storage.data.borrow(), times)?;
-    let code = array.code;
-    exact_array(rt, code, out)
+    let seed = array.storage.data.borrow();
+    let mut out = Vec::new();
+    let Some(total) = reserve_repeat(&mut out, seed.len(), times) else {
+        drop(seed);
+        return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+    };
+    if total != 0 {
+        out.extend_from_slice(&seed);
+        fill_repeat(&mut out, total, array.code.size);
+    }
+    drop(seed);
+    exact_array(rt, array.code, out)
 }
 
 fn inplace_repeat(rt: &mut Rt, this: Value, count: Value) -> PyResult<Value> {
     let times = repeat_count(rt, count)?;
     let array = this_array(&this);
-    if times == 1 {
+    if times == 1 || array.storage.data.borrow().is_empty() {
         return Ok(this);
     }
-    let length = array.storage.data.borrow().len();
-    if length > 0 {
-        resize_check(rt, array)?;
+    resize_check(rt, array)?;
+    let mut data = array.storage.data.borrow_mut();
+    if times == 0 {
+        *data = Vec::new();
+    } else {
+        let len = data.len();
+        let Some(total) = reserve_repeat(&mut data, len, times) else {
+            drop(data);
+            return Err(rt.raise(Exc::MemoryError, ErrArg::Empty));
+        };
+        fill_repeat(&mut data, total, array.code.size);
     }
-    let out = repeated(rt, &array.storage.data.borrow(), times)?;
-    *array.storage.data.borrow_mut() = out;
+    drop(data);
     sync(rt, this);
     Ok(this)
 }

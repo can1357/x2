@@ -359,12 +359,25 @@ STATEMENTS = ["a[1:3]=A('b',[9])", "a[1:3]=[9]", "a[::2]=A('b',[7,7])", "a[::2]=
               "a[0]=300", "a[0]='x'", "a+=A('h')", "a*=2", "a+=[1]", "a.insert(-100, 8)", "a.reverse()",
               "a.byteswap()", "a.remove(8)", "a.pop(0)", "a.extend(range(3))", "a.fromlist([4])", "a.clear()"]
 assert run(STATEMENTS) == EXPECTED_RUN, run(STATEMENTS)
+seed = A('I', [0x12345678, 0xff00ff00, 0])
+want = seed.tobytes() * 5
+assert (seed * 5).tobytes() == want
+seed *= 5
+assert seed.tobytes() == want
+import sys
+try:
+    seed *= sys.maxsize
+except MemoryError:
+    assert seed.tobytes() == want
+else:
+    raise AssertionError("oversized in-place repeat")
+assert not (A('i') * sys.maxsize)
 a = A('h', [1, 2])
 m = memoryview(a)
 assert (m.format, m.itemsize, m.nbytes, m.tolist()) == ('h', 2, 4, [1, 2])
 m[0] = 7
 assert a[0] == 7
-for stmt in ["a.append(1)", "a.pop()", "a[0:1] = A('h', [1, 2])", "del a[0]", "a.extend([1])", "a.clear()"]:
+for stmt in ["a.append(1)", "a.pop()", "a *= 2", "a *= 0", "a[0:1] = A('h', [1, 2])", "del a[0]", "a.extend([1])", "a.clear()"]:
     try:
         exec(stmt)
     except BufferError as error:
