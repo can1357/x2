@@ -73,11 +73,20 @@ struct WeakTable {
     // per-read hashing or secondary allocation. UNBOUND is never a weak key.
     single: Cell<[Value; 2]>,
     entries: RefCell<Entries>,
+    // The largest capacity `entries` has reported: what its buckets hold. The reported
+    // capacity drops with each tombstone a sweep leaves and recovers as inserts reuse them,
+    // while the buckets never shrink, so accounting the live figure would note a change
+    // on nearly every insert into a churning table.
+    reserved: Cell<usize>,
 }
 
 impl Default for WeakTable {
     fn default() -> Self {
-        Self { single: Cell::new([Value::UNBOUND, Value::UNBOUND]), entries: RefCell::default() }
+        Self {
+            single: Cell::new([Value::UNBOUND, Value::UNBOUND]),
+            entries: RefCell::default(),
+            reserved: Cell::new(0),
+        }
     }
 }
 
@@ -87,6 +96,11 @@ impl WeakTable {
         let [single, value] = self.single.get();
         if !single.is_unbound() && single == key { Some(value) }
         else { self.entries.borrow().get(&key.to_bits()).copied() }
+    }
+
+    /// Records the capacity of `entries` after an insert ([`Self::reserved`]).
+    fn note_capacity(&self, entries: &Entries) {
+        self.reserved.set(self.reserved.get().max(entries.capacity()));
     }
 
     fn visit(&self, mut visit: impl FnMut(Value, Value)) {
@@ -120,7 +134,7 @@ unsafe impl NativeObject for WeakTable {
     }
 
     fn external_bytes(&self) -> usize {
-        self.entries.borrow().capacity() * (size_of::<u64>() + size_of::<Value>() + 1)
+        self.reserved.get() * (size_of::<u64>() + size_of::<Value>() + 1)
     }
 }
 
@@ -188,7 +202,9 @@ pub(crate) fn put(rt: &mut Rt, map: Value, key: Value, value: Value) -> PyResult
     if single == key || (single.is_unbound() && table.entries.borrow().is_empty()) {
         table.single.set([key, value]);
     } else {
-        table.entries.borrow_mut().insert(key.to_bits(), value);
+        let mut entries = table.entries.borrow_mut();
+        entries.insert(key.to_bits(), value);
+        table.note_capacity(&entries);
     }
     stored(rt, map);
     Ok(())
