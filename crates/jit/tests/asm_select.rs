@@ -589,3 +589,69 @@ fn fused_f32_loads_canonicalize_nans() {
         assert!(!machine.fused(7), "a load with another use keeps its register");
     }
 }
+
+/// Float loads between two compares of one pair keep their flags: a binary32 load fused into
+/// `F32UNPACK` (`0008`), one read through a GPR (`0010`, its bits also used) and a raw
+/// binary64 load (`0011`) sit between `0006` and `0014`, which reads `0006`'s flags. Packing
+/// `0003`, a load that may carry a NaN payload, canonicalizes it with `fcmp` (`0015`), so
+/// `0018` compares again.
+fn loads_between_compares(addr: u64) -> String {
+    format!(
+        "k K004 ptr KPTR {addr:#x}
+k K006 ptr KPTR {:#x}
+k K008 ptr KPTR {:#x}
+k K010 ptr KPTR {:#x}
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 16 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > flt SLOAD #0 #0x1
+0003 flt XLOAD K004 #3
+0004 bool CMPLT 0003 0002
+0005 nil CARG 0003 0002
+0006 flt SELECT 0004 0005
+0007 u32 XLOAD K006 #2
+0008 flt F32UNPACK 0007
+0009 u32 XLOAD K008 #2
+0010 flt F32UNPACK 0009
+0011 flt XLOAD K010 #3
+0012 bool CMPLE 0002 0003
+0013 nil CARG 0008 0010
+0014 flt SELECT 0012 0013
+0015 u32 F32PACK 0003
+0016 bool CMPEQ 0003 0002
+0017 nil CARG 0011 0006
+0018 flt SELECT 0016 0017
+0019 i64 CONV 0009 u32.i64
+0020 i64 CONV 0015 u32.i64
+snap 1 ins 0021 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 4:0006 5:0014 6:0018 7:0019 8:0020 ]
+0021 > nil NE 0002 0002
+snap 2 ins 0022 pc 2 top 16 depth 0 flags 0 count 0 mcofs 0 [ 4:0006 5:0014 6:0018 7:0019 8:0020 ]
+",
+        addr + 8,
+        addr + 12,
+        addr + 16
+    )
+}
+
+#[test]
+fn float_loads_keep_the_flags_and_canonicalizing_packs_do_not() {
+    let mut machine = Machine::new();
+    let payload = 0x7ff0_0000_0000_0001_u64;
+    let xs = [1.0_f64.to_bits(), 3.0_f64.to_bits(), (-0.0_f64).to_bits(), payload, f64::NAN.to_bits()];
+    let ys = [2.0, 1.0, 0.0, f64::NAN];
+    for x in xs {
+        for y in ys {
+            let words: Box<[u64; 3]> = Box::new([x, 0x7fc0_1234_4049_0fdb, payload | 0x8000_0000_0000_0000]);
+            let addr = words.as_ptr().addr() as u64;
+            let text = format!("{PRELUDE}{}", loads_between_compares(addr));
+            check(&mut machine, &text, &[flt(y)]);
+            assert!(machine.fused(7) && !machine.fused(9), "one binary32 load fused, one through a GPR");
+            // `fcmp`: `0006`, the canonicalization in `0015`, `0018` and the guard `0021`.
+            #[cfg(target_arch = "aarch64")]
+            {
+                let fcmps = machine.words.iter().filter(|&&w| w & 0xffe0_fc17 == 0x1e60_2000).count();
+                assert_eq!(fcmps, 4, "loads keep the flags, a canonicalizing pack does not");
+            }
+        }
+    }
+}

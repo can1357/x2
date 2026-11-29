@@ -483,7 +483,7 @@ impl Backend for Arm64<'_> {
     fn setup(cx: &mut Asm<'_, Self>, nexits: u32) -> Result<(), AsmError> {
         let stubs = nexits + 1;
         cx.be.step_exit = nexits;
-        cx.be.flag_links = flags::links(cx.ir);
+        cx.be.flag_links = flags::links(cx.ir, &cx.nan);
         for k in cx.ir.iter_consts() {
             let op = cx.ir.op(k);
             let raw = match op {

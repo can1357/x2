@@ -12,6 +12,7 @@
 
 use super::{Cx, konst};
 use crate::ir::ops::{XLOAD_VALUE, conv_dst, conv_src};
+use crate::ir::nan::Payloads;
 use crate::ir::{IrBuf, IrIns, IrOp, IrRef, IrType, RID_SINK, RID_SUNK};
 
 /// An instruction's place in a run of compares of one operand pair.
@@ -69,8 +70,8 @@ fn sets_flags(ir: &IrBuf, ins: IrIns, floor: IrRef) -> Option<(bool, IrRef, IrRe
 }
 
 /// True when the arm64 lowering of `ins` never writes NZCV (conservative: anything not
-/// listed may).
-fn keeps_flags(ir: &IrBuf, ins: IrIns) -> bool {
+/// listed may). `nan` tells which floats may carry a NaN payload.
+fn keeps_flags(ir: &IrBuf, nan: &Payloads, ins: IrIns) -> bool {
     let t = ins.t;
     if t.is_guard() {
         return false;
@@ -79,7 +80,10 @@ fn keeps_flags(ir: &IrBuf, ins: IrIns) -> bool {
         IrOp::NOP | IrOp::CARG => true,
         IrOp::ADD | IrOp::SUB | IrOp::MUL => true,
         IrOp::DIV | IrOp::NEG | IrOp::ABS => t.is_fp(),
-        IrOp::FPMATH | IrOp::F32PACK => true,
+        // `ldr s` or `fmov s, w`, then `fcvt` (a NaN keeps its payload).
+        IrOp::FPMATH | IrOp::F32UNPACK => true,
+        // `fcvt`, `fmov`, unless a payload NaN is canonicalized (`fcmp`, `b.vc`).
+        IrOp::F32PACK => !nan.may(ins.ref1()),
         IrOp::BSHL | IrOp::BSHR | IrOp::BSAR => true,
         IrOp::AREF | IrOp::FREF | IrOp::IREF => true,
         IrOp::CONV => matches!(
@@ -90,8 +94,8 @@ fn keeps_flags(ir: &IrBuf, ins: IrIns) -> bool {
                     IrType::INT
                 )
         ),
-        // A raw integer load is one `ldr` (float loads check for NaNs).
-        IrOp::XLOAD => t.is_raw_int() && ins.op2 & XLOAD_VALUE == 0,
+        // A raw integer or binary64 load is one `ldr` (`Value` loads may unbox).
+        IrOp::XLOAD => (t.is_raw_int() || t.base() == IrType::FLT) && ins.op2 & XLOAD_VALUE == 0,
         // A raw integer store is one `str` (float and value stores may canonicalize or box).
         IrOp::XSTORE => ir.ty(ins.ref2()).is_raw_int(),
         _ => false,
@@ -102,7 +106,7 @@ fn keeps_flags(ir: &IrBuf, ins: IrIns) -> bool {
 /// flag-setting instruction compared (either way round) links to it; an instruction whose
 /// code may write the flags ends the run. A guard always starts a run (it is emitted as
 /// written, so it cannot follow another's orientation).
-pub(super) fn links(ir: &IrBuf) -> Vec<FlagLink> {
+pub(super) fn links(ir: &IrBuf, nan: &Payloads) -> Vec<FlagLink> {
     let mut links = vec![FlagLink::default(); usize::from(ir.nins().0)];
     // The last compare of the current run and the run's pair, in the run's orientation.
     let mut last: Option<(IrRef, bool, IrRef, IrRef)> = None;
@@ -117,7 +121,7 @@ pub(super) fn links(ir: &IrBuf) -> Vec<FlagLink> {
             floor = r;
         }
         let Some((fp, x, y, always)) = sets_flags(ir, ins, floor) else {
-            if !keeps_flags(ir, ins) {
+            if !keeps_flags(ir, nan, ins) {
                 last = None;
             }
             continue;
