@@ -165,7 +165,9 @@ class WriteStream extends EventEmitter {
 			callback = encoding;
 			encoding = undefined;
 		}
-		const stream = sys[this._name];
+		// Static reads of the live `sys` attributes: a computed `sys[this._name]` costs a
+		// dynamic module lookup per write.
+		const stream = this._name === "stdout" ? sys.stdout : sys.stderr;
 		if (typeof chunk === "string") {
 			if (encoding === undefined || encoding === null || encoding === "utf8" || encoding === "utf-8") stream.write(chunk);
 			else writeBytes(stream, Buffer.from(chunk, encoding));

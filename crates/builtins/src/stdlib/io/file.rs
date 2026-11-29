@@ -3,7 +3,7 @@
 use super::*;
 use crate::stdlib::posix::fd;
 use core::cell::Cell;
-use objects::{TypeFlags, buffer, bytes, native, repr, typeops};
+use objects::{TypeFlags, buffer, bytes, dict, native, repr, typeops};
 
 /// Registry identity of `_io.FileIO`.
 pub static FILE_IO: TypeKey = TypeKey::new("_io.FileIO");
@@ -172,6 +172,35 @@ pub(super) fn exact_readinto_uninit(
     Some(match fd::read_uninit(rt, descriptor, data) {
         Ok(Ok(count)) => Ok(Some(count)),
         Ok(Err(errno)) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK => Ok(None),
+        Ok(Err(errno)) => Err(fd::raise_errno(rt, errno, Value::NONE)),
+        Err(error) => Err(error),
+    })
+}
+
+/// `raw.write(data)` of an exact `FileIO` whose instance dictionary (`open` stores `name`
+/// there) does not shadow `write`, for a caller that discards the method's result (so a
+/// short count or would-block `None` is success). Outer `None` declines any other writer.
+pub(super) fn exact_raw_write(rt: &mut Rt, raw: Value, data: &[u8]) -> Option<PyResult<()>> {
+    // SAFETY: built-in I/O runs on the runtime embedded in a live VmThread.
+    if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(raw, &FILE_IO) {
+        return None;
+    }
+    if let Some(attributes) = objects::attrs::existing_dict(rt, raw) {
+        let key = match intern::intern_static(rt, "write") {
+            Ok(key) => key,
+            Err(error) => return Some(Err(error)),
+        };
+        if dict::lookup_fast(rt, attributes, key) != Some(None) {
+            return None;
+        }
+    }
+    let descriptor = match writable_descriptor(rt, raw) {
+        Ok(descriptor) => descriptor,
+        Err(error) => return Some(Err(error)),
+    };
+    Some(match fd::write(rt, descriptor, data) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(errno)) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK => Ok(()),
         Ok(Err(errno)) => Err(fd::raise_errno(rt, errno, Value::NONE)),
         Err(error) => Err(error),
     })

@@ -672,6 +672,10 @@ fn flush_pending(rt: &mut Rt, this: Value) -> PyResult<()> {
         return flush_native(rt, this, stream, writer);
     }
     let data = core::mem::take(&mut *stream.pending.borrow_mut());
+    if let Some(result) = super::super::file::exact_raw_write(rt, buffer, &data) {
+        recycle_pending(rt, this, stream, data)?;
+        return result;
+    }
     let value = bytes::from_bytes(rt, &data);
     recycle_pending(rt, this, stream, data)?;
     call_method(rt, stream.buffer.get(), "write", &[value?])?;
