@@ -12,10 +12,11 @@ and its output is flushed the child sends ``DONE`` instead, and the parent reads
 Compilation is the count between the first two reads, execution the count from the second to the
 last, and a self-timing program's timed region the count between its last two clock calls. Each
 phase also carries a fixed overhead: one
-handshake (the signal's write returning, the acknowledgement's read blocking; on macOS the
-kernel's syscalls and context switches too) and the worker's own bookkeeping. An empty program
-reads about 50k instructions per phase on macOS and 20k to 50k on Linux: noise against a
-snippet's execution (hundreds of millions), a visible share of a small program's compilation.
+handshake (the signal's write returning, the acknowledgement's read blocking; when kernel mode
+is counted, the kernel's syscalls and context switches too) and the worker's own bookkeeping. An
+empty program reads about 50k instructions per phase on macOS and 30k to 60k on Linux (15k to
+45k counting user mode only): noise against a snippet's execution (hundreds of millions), a
+visible share of a small program's compilation.
 """
 
 import json
@@ -224,7 +225,8 @@ class _Process:
                                              pass_fds=(fd,), start_new_session=True)
                 self.resources.callback(self._stop)
                 if self.metric == "instructions":
-                    self.counter = self.resources.enter_context(counters.Live(self.proc.pid))
+                    self.counter = self.resources.enter_context(
+                        counters.Live(self.proc.pid, kernel=counters.kernel_countable()))
         except OSError as exc:
             self.resources.close()
             raise WorkerError("worker error", f"cannot start worker: {exc}") from exc

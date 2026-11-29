@@ -48,7 +48,10 @@ compares execution alone.
 
 ``--metric`` picks the cost. ``instructions`` (the default, but for ``--plb``) counts the
 instructions the worker process retires in each phase (``counters.Live``, read at handshakes
-``micro_worker`` describes): every thread, user and kernel mode on macOS; user mode on Linux.
+``micro_worker`` describes): every thread, user and kernel mode, as macOS always counts and
+Linux does when the kernel allows it (``perf_event_paranoid`` ≤ 1, root or ``CAP_PERFMON``),
+else user mode only; the table's title says which. Kernel mode carries the runtime's mmap,
+munmap, mprotect and page-fault work, which a user-mode count hides.
 One counted run reproduces to a fraction of a percent, so ``--runs`` defaults to 1, and
 ``--fast`` counts the check run itself (cold: quicker, less precise). Instructions say nothing
 of how fast they run, and one runtime's instruction is not another's work, so the ``×`` against
@@ -271,7 +274,8 @@ class Board:
         if self.metric == "instructions":
             runs = ("1 run, the check" if not self.runs else "1 run" if self.runs == 1
                     else f"fewest of {self.runs} runs")
-            metric = f"instructions retired (excludes child processes), {runs}"
+            mode = "user+kernel" if counters.kernel_countable() else "user mode only"
+            metric = f"instructions retired ({mode}, excludes child processes), {runs}"
         else:
             what = "CPU time (worker and reaped children)" if self.metric == "cpu" else "wall time"
             metric = f"{what}, best of {self.runs}"

@@ -7,7 +7,8 @@ chains, divisions), which is what the tools' ``--metric=wall`` and ``--metric=cp
 
 - macOS: ``proc_pid_rusage`` (``RUSAGE_INFO_V4``) reads a process's whole task: every thread,
   user and kernel instructions, while it runs and after it exits (until it is reaped).
-- Linux: ``perf_event_open`` counters of user-mode instructions (``instructions:u``). A process
+- Linux: ``perf_event_open`` counters of user-mode instructions (``instructions:u``), plus
+  kernel mode for a ``Live`` counter asked to and allowed to (``kernel_countable``). A process
   started with ``launch`` is counted from its ``exec`` by one counter its threads and children
   inherit (their counts fold into it as they exit); a running process (``Live``) by one counter
   per thread, each from the first read that finds the thread.
@@ -17,6 +18,7 @@ counted.
 """
 
 import ctypes
+import functools
 import os
 import platform
 import subprocess
@@ -71,17 +73,20 @@ elif LINUX:
                     ("read_format", ctypes.c_uint64), ("flags", ctypes.c_uint64),
                     ("wakeup_events", ctypes.c_uint32), ("bp_type", ctypes.c_uint32), ("config1", ctypes.c_uint64)]
 
-    def _open(pid: int, flags: int) -> int:
-        """A user-mode instruction counter of thread or process ``pid`` (0: this thread)."""
+    def _open(pid: int, flags: int, kernel: bool = False) -> int:
+        """An instruction counter of thread or process ``pid`` (0: this thread): user mode, and
+        kernel mode too when ``kernel``."""
         if _SYS_PERF_EVENT_OPEN is None:
             raise Unavailable(0, f"perf_event_open: unknown syscall number on {platform.machine()}")
+        flags |= _EXCLUDE_HV | (0 if kernel else _EXCLUDE_KERNEL)
         attr = _PerfEventAttr(type=_PERF_TYPE_HARDWARE, size=ctypes.sizeof(_PerfEventAttr),
-                              config=_PERF_COUNT_HW_INSTRUCTIONS, flags=flags | _EXCLUDE_KERNEL | _EXCLUDE_HV)
+                              config=_PERF_COUNT_HW_INSTRUCTIONS, flags=flags)
         fd = _libc.syscall(ctypes.c_long(_SYS_PERF_EVENT_OPEN), ctypes.byref(attr), ctypes.c_int(pid),
                            ctypes.c_int(-1), ctypes.c_int(-1), ctypes.c_ulong(_PERF_FLAG_FD_CLOEXEC))
         if fd < 0:
             errno = ctypes.get_errno()
-            raise Unavailable(errno, f"perf_event_open(instructions:u, pid {pid}): {os.strerror(errno)}")
+            event = "instructions" if kernel else "instructions:u"
+            raise Unavailable(errno, f"perf_event_open({event}, pid {pid}): {os.strerror(errno)}")
         return fd
 
     def _value(fd: int) -> int:
@@ -110,6 +115,21 @@ def unavailable() -> str | None:
         hint = " (see /proc/sys/kernel/perf_event_paranoid)" if exc.errno in (1, 13) else ""
         return f"cannot count instructions: {exc.strerror or exc}{hint}"
     return None
+
+
+@functools.cache
+def kernel_countable() -> bool:
+    """Whether counters here can include kernel-mode instructions: always on macOS; on Linux when
+    the kernel lets this process count them (``perf_event_paranoid`` ≤ 1, root or ``CAP_PERFMON``)."""
+    if DARWIN:
+        return True
+    if not LINUX:
+        return False
+    try:
+        os.close(_open(0, 0, kernel=True))
+    except Unavailable:
+        return False
+    return True
 
 
 def launch(cmd: list[str], **popen: object) -> subprocess.Popen:
@@ -165,10 +185,13 @@ def reap(proc: subprocess.Popen) -> Reaped:
 
 
 class Live:
-    """Instructions a running process has retired so far, read as often as wanted."""
+    """Instructions a running process has retired so far, read as often as wanted: on Linux user
+    mode, and kernel mode too when ``kernel`` (which needs ``kernel_countable``); macOS always
+    counts both."""
 
-    def __init__(self, pid: int) -> None:
+    def __init__(self, pid: int, kernel: bool = False) -> None:
         self.pid = pid
+        self.kernel = kernel
         self.fds: dict[int, int] = {}  # Linux: one counter per thread id seen
 
     def read(self) -> int:
@@ -182,7 +205,7 @@ class Live:
         for tid in tids:
             if tid not in self.fds:
                 try:
-                    self.fds[tid] = _open(tid, 0)
+                    self.fds[tid] = _open(tid, 0, self.kernel)
                 except Unavailable as exc:
                     if exc.errno != 3:  # ESRCH: the thread ended meanwhile
                         raise

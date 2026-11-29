@@ -40,7 +40,9 @@ kernel it:
 - `instructions` (default): instructions retired by the process, counted by
   `corpus/tools/counters.py` (macOS: the whole task, user and kernel, from `proc_pid_rusage`;
   Linux: user mode only, `instructions:u` from `perf_event_open`, which on Linux also counts GNU
-  `time`'s own few instructions, a constant). One run reproduces within a fraction of a percent
+  `time`'s own few instructions, a constant; unlike `micro`, bench.py does not add kernel mode on
+  Linux, so counts stay comparable with the gate baselines and thresholds recorded in
+  `bench/history.jsonl`). One run reproduces within a fraction of a percent
   whatever else the machine is doing, so `--runs` defaults to 1. When counters do not work
   (another OS, `perf_event_paranoid`, no PMU in a VM) bench.py stops and says so; pass
   `--metric=cpu`.
@@ -163,14 +165,18 @@ How it measures:
    and the frontend row. Neither phase includes startup, source transfer or collecting results.
 
 Both phases use the same metric throughout a table. Everything but `--plb` defaults to
-**instructions retired** by the worker process (`corpus/tools/counters.py`): on macOS every
-thread's, kernel mode included; on Linux user mode only. The worker signals the start and end of
+**instructions retired** by the worker process (`corpus/tools/counters.py`): every thread's,
+user and kernel mode, on macOS and on Linux when the kernel allows counting kernel mode
+(`perf_event_paranoid` ≤ 1, root or `CAP_PERFMON`), else user mode only; the table's title says
+`user+kernel` or `user mode only`. Kernel mode carries the runtime's mmap, munmap, mprotect and
+page-fault work (list_ops under turbo on the x86-64 box: 138M user-mode instructions, 205M with
+kernel mode). The worker signals the start and end of
 compilation over its control socket and blocks until the parent has read its counter; execution
 ends when it reports done. One counted run reproduces to a fraction of a percent on x2's columns (node's
 JIT, tiering up on other threads, drifts a little more), so `--runs` defaults to 1, and `--fast`
 counts the check run itself, cold. Each phase carries a fixed overhead, about 50k instructions on
-macOS and 20k–50k on Linux for an empty program: noise against an eval, a visible share of a small
-snippet's frontend. Child processes are not counted. Where `micro` refuses to count (no counter
+macOS and 30k–60k on Linux (15k–45k user mode only) for an empty program: noise against an eval,
+a visible share of a small snippet's frontend. Child processes are not counted. Where `micro` refuses to count (no counter
 access, e.g. `perf_event_paranoid` on Linux) it says so; pass `--metric=cpu`.
 
 Comparing implementations by instructions is a proxy: it ignores how fast each instruction runs
