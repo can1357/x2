@@ -579,7 +579,11 @@ now; a loop that runs past 4056 passes during an import is traced.
 in its code's first activation (one `ENTER` since the code's counters were armed) parks it
 for `FIRST_TRIP_EDGES` (1000) more back edges instead of recording
 (`Engine::waits_first_trip`, the event `wait at pc N: first trip`); its next trip records as
-usual. The trip itself still installs the baseline floor and enters a numeric region. A
+usual. The trip itself still installs the baseline floor and enters a numeric region, unless
+the loop body calls out and the floor would not pay for itself over the wait
+(`Engine::floor_waits`: `TEMPLATE_GAIN` per instruction and `CALL_GAIN` per call of one pass,
+times `FIRST_TRIP_EDGES`, against `FLOOR_COST_BASE` plus `FLOOR_COST_PER_WORD` per word of
+the code); a loop that runs on trips again after the wait and compiles then. A
 recording and its machine code cost as much as thousands of baseline iterations: a driver
 loop of 192 passes in code compiled afresh for each run of a benchmark recorded two traces,
 about 4 M instructions a run, none now. Nests and side traces do not wait.
@@ -589,7 +593,9 @@ iteration in its frame (`Engine::ends_soon`: a relational latch on two immediate
 step from failing, or a `for` iterator with one item left: a range, list or tuple iterator,
 or a JavaScript array value iterator over a dense array) takes the abort that recording would
 end in (`left the loop`: its penalty, a nest given up, the count of recordings that left) without
-recording it (the event `wait at pc N: loop ends`). Trips that keep landing at a loop's end
+recording it (the event `wait at pc N: loop ends`), and leaves the code without its baseline
+floor for now (`Engine::floor_waits`): an enclosing loop or a later call compiles it at its
+own trip. Trips that keep landing at a loop's end
 (a baseline frame reaches its trips there) come back at the penalties' varying counts, as
 before. A short inner loop's trip hands its nest to the enclosing loop at its
 next back edge; in fresh code that edge often starts the enclosing loop's last pass, and the

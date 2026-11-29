@@ -529,6 +529,25 @@ fn iterations_left(vm: &VmThread, code: Gc<Code>, anchor: u32, latch: u32, base:
     Some(Left::Items { left, consumed: crate::record::iter::consumed(&vm.rt, iterator) })
 }
 
+/// Whether at most one more iteration of the root loop of `start` runs in its frame: a
+/// counted latch one step from failing, a `for` iterator with one item left.
+fn loop_ends(vm: &VmThread, start: &TraceStart) -> bool {
+    let Some(latch) = start.code.offset_of(start.latch) else {
+        return false;
+    };
+    let left = match iterations_left(vm, start.code, start.anchor, latch, start.base) {
+        Some(Left::Counted(left) | Left::Items { left, .. }) => Some(left),
+        // A JavaScript `for … of` over a plain array steps an array value iterator.
+        None => loop_iterator_slot(start.code, start.anchor).and_then(|slot| {
+            // SAFETY: `start.base` is the live frame of the loop's code; the iterator
+            // operand of its `ITER_NEXT` is a verified slot.
+            let iterator = unsafe { start.base.add(usize::from(slot)).read() };
+            crate::record::array_items_left(&vm.rt, iterator)
+        }),
+    };
+    left.is_some_and(|left| left < 2)
+}
+
 /// The header of the innermost loop of `code` that contains the words `first..=last`: the
 /// greatest target at or before `first` of a backward jump at or after `last`.
 fn enclosing_loop(code: Gc<Code>, first: u32, last: u32) -> Option<u32> {
@@ -668,6 +687,20 @@ pub const IMPORT_TRIP_WAITS: u8 = 4;
 /// Back edges a JavaScript loop header waits after its first hot count before it records
 /// ([`Engine::waits_first_trip`]).
 pub const FIRST_TRIP_EDGES: u16 = 1000;
+
+/// Machine instructions the baseline tier spends compiling a code object, about: this many
+/// per word of bytecode (templates, their encoding, the re-entry slots of its return points)
+/// plus [`FLOOR_COST_BASE`]. Fits 65K for 4 words, 125K for 20 and 783K for 160 (arm64,
+/// `jit.compileBaseline` on the `call` and typed-array micro functions).
+pub const FLOOR_COST_PER_WORD: usize = 4500;
+
+/// The fixed part of a compilation's cost ([`FLOOR_COST_PER_WORD`]).
+pub const FLOOR_COST_BASE: usize = 50_000;
+
+/// Machine instructions a call from baseline code saves over one from the interpreter, about:
+/// the interpreter's call and the transition into the callee's machine code (`call.js` runs
+/// its first thousand iterations 100 to 250 instructions slower each in the interpreter).
+pub const CALL_GAIN: usize = 150;
 
 /// The modelled run time below which a root-trace entry is a *short run*, in nanoseconds.
 ///
@@ -2576,25 +2609,54 @@ impl Engine {
         if start.kind != AnchorKind::Loop || start.parent.is_some() || start.latch.is_null() {
             return false;
         }
-        let Some(latch) = start.code.offset_of(start.latch) else {
-            return false;
-        };
-        let left = match iterations_left(vm, start.code, start.anchor, latch, start.base) {
-            Some(Left::Counted(left) | Left::Items { left, .. }) => Some(left),
-            // A JavaScript `for … of` over a plain array steps an array value iterator.
-            None => loop_iterator_slot(start.code, start.anchor).and_then(|slot| {
-                // SAFETY: `start.base` is the live frame of the loop's code; the iterator
-                // operand of its `ITER_NEXT` is a verified slot.
-                let iterator = unsafe { start.base.add(usize::from(slot)).read() };
-                crate::record::array_items_left(&vm.rt, iterator)
-            }),
-        };
-        let ends = left.is_some_and(|left| left < 2);
+        let ends = loop_ends(vm, start);
         if ends {
             self.dump_trace(format_args!("wait at pc {}: loop ends", start.anchor));
             self.abort(start, Abort("left the loop"));
         }
         ends
+    }
+
+    /// Whether the loop trip of `start` should leave `code` without its baseline floor for now
+    /// (design §9.2): the trip records nothing and the floor would not pay for itself before
+    /// the next trip decides again.
+    ///
+    /// - The loop ends ([`Self::ends_soon`]): at most one more iteration runs here. An
+    ///   enclosing loop or later calls compile the code at their own trips.
+    /// - The first trip of a driver loop waits ([`Self::waits_first_trip`]): a loop whose body
+    ///   calls out spends its time in the callees, which run their own machine code, and its
+    ///   own instructions and calls over the [`FIRST_TRIP_EDGES`] wait save less than
+    ///   compiling the whole code costs ([`TEMPLATE_GAIN`] per instruction and [`CALL_GAIN`]
+    ///   per call of one pass, against [`FLOOR_COST_PER_WORD`]). A loop that runs on trips
+    ///   again after the wait, and compiles then.
+    ///
+    /// [`TEMPLATE_GAIN`]: crate::baseline::TEMPLATE_GAIN
+    fn floor_waits(&self, vm: &VmThread, start: &TraceStart) -> bool {
+        if start.kind != AnchorKind::Loop || start.parent.is_some() || start.latch.is_null() {
+            return false;
+        }
+        if loop_ends(vm, start) {
+            return true;
+        }
+        if !self.first_trip_due(vm, start) {
+            return false;
+        }
+        let Some(latch) = start.code.offset_of(start.latch) else {
+            return false;
+        };
+        let canon = start.code.canon();
+        let (mut pc, mut instructions, mut calls) = (start.anchor as usize, 0, 0);
+        while pc <= latch as usize {
+            let Some(len) = crate::baseline::instruction_len(canon, pc) else {
+                return false;
+            };
+            let core = canon[pc + canon[pc].prefix_words()].op();
+            calls += usize::from(matches!(core, Some(Op::CALL | Op::CALL_KW | Op::CALL_METHOD | Op::CALL_EX)));
+            instructions += 1;
+            pc += len;
+        }
+        let pass = instructions * crate::baseline::TEMPLATE_GAIN + calls * CALL_GAIN;
+        calls != 0 && pass * usize::from(FIRST_TRIP_EDGES) < FLOOR_COST_BASE + canon.len() * FLOOR_COST_PER_WORD
     }
 
     /// Whether `code` gave up so many recordings that it starts no more
@@ -2644,26 +2706,30 @@ impl Engine {
     /// under the baseline tier at the default `--jit-hotloop` (a chosen threshold keeps its
     /// meaning), and not for a nest, which an inner loop's own trip handed over.
     fn waits_first_trip(&self, vm: &VmThread, start: &TraceStart) -> bool {
-        // Entries since the code's counters were armed: `ENTER` counts the entry counter down
-        // in the interpreter and in baseline code alike.
-        let armed = vm::hot::scaled(vm, vm::hot::rearm(vm.config(), false));
-        // SAFETY: the code of a tripping anchor has its K block, whose header holds the counter.
-        let entries = armed.wrapping_sub(unsafe { *start.code.entry_counter() });
-        if start.kind != AnchorKind::Loop
-            || start.parent.is_some()
-            || start.nest
-            || entries > 1
-            || self.baseline.is_none()
-            || self.options.stress
-            || !start.code.has_flags(compiler::CodeFlags::JS)
-            || vm.config().jit_hotloop != vm::state::DEFAULT_JIT_HOTLOOP
-            || !self.state.borrow_mut().first_waits.insert(start.pc.addr())
-        {
+        if !self.first_trip_due(vm, start) || !self.state.borrow_mut().first_waits.insert(start.pc.addr()) {
             return false;
         }
         self.park(start.code, start.kind, start.anchor, vm::hot::scaled(vm, FIRST_TRIP_EDGES));
         self.dump_trace(format_args!("wait at pc {}: first trip", start.anchor));
         true
+    }
+
+    /// Whether the trip of `start` is its loop's first and waits ([`Self::waits_first_trip`]).
+    fn first_trip_due(&self, vm: &VmThread, start: &TraceStart) -> bool {
+        // Entries since the code's counters were armed: `ENTER` counts the entry counter down
+        // in the interpreter and in baseline code alike.
+        let armed = vm::hot::scaled(vm, vm::hot::rearm(vm.config(), false));
+        // SAFETY: the code of a tripping anchor has its K block, whose header holds the counter.
+        let entries = armed.wrapping_sub(unsafe { *start.code.entry_counter() });
+        start.kind == AnchorKind::Loop
+            && start.parent.is_none()
+            && !start.nest
+            && entries <= 1
+            && self.baseline.is_some()
+            && !self.options.stress
+            && start.code.has_flags(compiler::CodeFlags::JS)
+            && vm.config().jit_hotloop == vm::state::DEFAULT_JIT_HOTLOOP
+            && !self.state.borrow().first_waits.contains(&start.pc.addr())
     }
 
     /// The allocation window of a hot count in `code` ([`TRIP_WINDOW_BYTES`]), or `None` when
@@ -5222,6 +5288,18 @@ impl JitEngine for Engine {
         if let Some(tier) = &self.baseline
             && self.compiler.get().is_some() && !self.options.stress
             && self.recording.get().is_none() && !tier.is_compiled(code)
+            && !self.floor_waits(vm, &TraceStart {
+                code,
+                kind: AnchorKind::Loop,
+                anchor,
+                pc: header,
+                latch,
+                base,
+                parent: None,
+                seed_generators: false,
+                nest: self.state.borrow().nests.contains(&header.addr()),
+                apart: false,
+            })
         {
             self.install_floor(vm, tier, code);
         }

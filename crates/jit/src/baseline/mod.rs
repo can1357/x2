@@ -1847,15 +1847,25 @@ fn verdict_of(
     header: Option<usize>,
 ) -> Verdict {
     let around = header.filter(|h| ranges.iter().any(|r| r.contains(h)));
-    let counted = |pc| {
-        let mut inside = header.is_none() || ranges.is_empty();
-        for range in ranges.iter().filter(|r| r.contains(&pc)) {
-            // SAFETY: every range starts at a canonical backedge target of this code.
-            if unsafe { code.at(*range.start() as u32).read() }.op_byte() == vm::jit_api::JLOOP { return false; }
-            inside |= around.is_none_or(|h| range.contains(&h));
+    // Per word: whether it counts. A word inside a loop whose header carries a trace anchor
+    // (`JLOOP`) never does; else every word counts for the whole code (no header, or no
+    // loops), and for a header only the words of the loops around it.
+    let words = map.len().max(code.canon().len());
+    let mut counts = vec![header.is_none() || ranges.is_empty(); words];
+    let mut traced = vec![false; words];
+    for range in ranges {
+        let end = (*range.end()).min(words.saturating_sub(1));
+        if *range.start() > end {
+            continue;
         }
-        inside
-    };
+        // SAFETY: every range starts at a canonical backedge target of this code.
+        if unsafe { code.at(*range.start() as u32).read() }.op_byte() == vm::jit_api::JLOOP {
+            traced[*range.start()..=end].fill(true);
+        } else if around.is_none_or(|h| range.contains(&h)) {
+            counts[*range.start()..=end].fill(true);
+        }
+    }
+    let counted = |pc: usize| counts.get(pc).is_some_and(|&counts| counts) && !traced[pc];
     let mut instructions = (0..map.len()).filter(|&pc| map[pc] != 0 && counted(pc)).count();
     let (mut generic, mut runs, mut previous_end) = (0, 0, None);
     // Steps are emitted in bytecode order. Only the preceding generic instruction
