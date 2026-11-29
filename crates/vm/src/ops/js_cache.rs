@@ -169,6 +169,9 @@ pub(super) enum Plan {
     // Both class and prototype are realm roots. The version pins only the
     // prototype slot; its current value is read at every hit.
     IteratorNext { class: usize, proto: Value, keys: u32, index: u32 },
+    // The class version pins the shared getter; the kind prototype must still have
+    // the same keys and parent. Never retain a view, backing pointer, or extent.
+    TypedMetadata { version: u32, prototype: Value, keys: u32, parent: Value, field: MetadataField },
     ArrayLength,
     StringLength,
     ArrayIndex,
@@ -181,6 +184,20 @@ pub(super) enum Plan {
     // receiver or entry position is retained.
     AbsentElement { root: DictGuard },
     Symbol { version: u32, index: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MetadataField { Length, ByteLength, ByteOffset }
+
+impl MetadataField {
+    fn of(name: Value) -> Option<Self> {
+        match string::narrow_units(&Gc::<Str>::exact(name)?)? {
+            b"length" => Some(Self::Length),
+            b"byteLength" => Some(Self::ByteLength),
+            b"byteOffset" => Some(Self::ByteOffset),
+            _ => None,
+        }
+    }
 }
 
 /// Sampled layout for a numeric-key typed-array site. Generated code must check the heap
@@ -280,6 +297,10 @@ impl JsCache {
                     tracer.value(prior.owner);
                 }
             }
+            if let Plan::TypedMetadata { prototype, parent, .. } = *plan {
+                tracer.value(prototype);
+                tracer.value(parent);
+            }
             if let Plan::IteratorNext { proto, .. } = *plan {
                 tracer.value(proto);
             }
@@ -349,6 +370,7 @@ pub(super) unsafe fn install(
                 plan,
                 Plan::Prototype { .. } | Plan::AddDict { .. } | Plan::NativeSymbolMiss { .. }
                     | Plan::DictSymbol { .. } | Plan::AddSymbol { .. } | Plan::IteratorNext { .. }
+                    | Plan::TypedMetadata { .. }
             ) {
                 rt.barrier(owner);
             }
@@ -687,7 +709,15 @@ fn method_proto_start(rt: &mut Rt, object: Value, key: Value) -> Option<ProtoSta
 }
 
 pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan> {
-    if js_runtime::typed_array::is_buffer_family(object) { return None; }
+    if typed_array::is_buffer_family(object) {
+        if op != Op::JS_GET_PROP { return None; }
+        let field = MetadataField::of(name)?;
+        let (version, proto, parent) = typed_array::metadata_plan(rt, object, name)?;
+        let keys = dict::keys_version(rt, proto);
+        return (keys != 0).then(|| Plan::TypedMetadata {
+            version, prototype: proto.value(rt), keys, parent, field,
+        });
+    }
     let native = js_runtime::native_expando_receiver(rt, object);
     if native && op == Op::JS_GET_PROP && let Some(plan) = native_data(rt, object, name) {
         return Some(plan);
@@ -1016,6 +1046,23 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<Value> 
             let (map, index) = namespace_entry(rt, object, version, keys, index, name)?;
             // SAFETY: the entry was just located or pinned by the same dict's keys version.
             Some(unsafe { dict::value_at(map, index) })
+        }
+        Plan::TypedMetadata { version, prototype, keys, parent, field } => {
+            if rt.type_of(object).version.get() != version { return None; }
+            let array = js_runtime::buffers::typed_array(&object)?;
+            if array.flags() & js_runtime::buffers::VIEW_PROTOTYPE != 0 || array.expandos().is_some()
+                || Gc::<Dict>::downcast(prototype)?.keys_version.get() != keys
+                || js_runtime::proto_dict_proto(rt, prototype) != parent
+            {
+                return None;
+            }
+            // A resize or detach changes the result without invalidating the lookup.
+            let result = match field {
+                MetadataField::Length => array.length(),
+                MetadataField::ByteLength => array.length() << array.kind().shift(),
+                MetadataField::ByteOffset => array.byte_offset(),
+            };
+            Value::int(result as i64)
         }
         Plan::ArrayLength => Value::int(list::len(Gc::<List>::exact(object)?) as i64),
         Plan::StringLength => Value::int(string::utf16_len(Gc::<Str>::exact(object)?) as i64),

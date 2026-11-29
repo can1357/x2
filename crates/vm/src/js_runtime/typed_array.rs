@@ -377,7 +377,9 @@ fn unshadowed_kind_prototype(rt: &Rt, class: Gc<Type>, key: Value) -> Option<(Gc
 /// and its parent link. The type version covers replacement of the shared base getter.
 pub fn metadata_plan(rt: &mut Rt, receiver: Value, key: Value) -> Option<(u32, Gc<Dict>, Value)> {
     let array = payload(&receiver)?;
-    if !is_builtin_instance(rt, receiver, array) || array.expandos().is_some() {
+    if array.flags() & super::buffers::VIEW_PROTOTYPE != 0
+        || !is_builtin_instance(rt, receiver, array) || array.expandos().is_some()
+    {
         return None;
     }
     let text = Gc::<Str>::exact(key)?;
