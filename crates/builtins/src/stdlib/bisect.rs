@@ -15,14 +15,18 @@ enum Side {
     Right,
 }
 
-impl Side {
-    fn advances(self, element_order: Ordering) -> bool {
-        match self {
-            Self::Left => element_order.is_lt(),
-            Self::Right => !element_order.is_gt(),
-        }
+/// Whether `bisect_right` (`RIGHT`) or `bisect_left` continues right of an element that
+/// compares to the item as `element_order`.
+#[inline(always)]
+const fn advances<const RIGHT: bool>(element_order: Ordering) -> bool {
+    if RIGHT {
+        !element_order.is_gt()
+    } else {
+        element_order.is_lt()
     }
+}
 
+impl Side {
     fn context(self) -> &'static str {
         match self {
             Self::Left => " in _bisect.bisect_left",
@@ -247,53 +251,57 @@ fn less_than(rt: &mut Rt, a: Value, b: Value, fast: &mut bool) -> PyResult<bool>
     compare::compare_bool(rt, a, b, RichOp::Lt)
 }
 
-/// Probe exactly CPython's midpoints (also on unsorted input). A non-builtin probe
-/// declines *before* calling Python, so the caller can restart with live sequence access.
-#[inline]
-fn partition<T: Copy>(items: &[T], advances: impl Fn(T) -> Option<bool>) -> Option<usize> {
-    let (mut lo, mut hi) = (0, items.len());
-    while lo < hi {
-        let mid = usize::midpoint(lo, hi);
-        let advance = advances(items[mid])?;
-        lo = core::hint::select_unpredictable(advance, mid + 1, lo);
-        hi = core::hint::select_unpredictable(advance, hi, mid);
-    }
-    Some(lo)
-}
-
-#[inline]
-fn machine_int(value: Value) -> Option<i128> {
+/// An exact int (not a bool) that fits a machine word.
+#[inline(always)]
+fn machine_int(value: Value) -> Option<i64> {
     if value.is_int() {
-        Some(i128::from(value.as_int()))
+        Some(value.as_int())
     } else {
-        Gc::<int::BigInt>::exact(value)?.inline()
+        i64::try_from(Gc::<int::BigInt>::exact(value)?.inline()?).ok()
     }
 }
 
+/// The search over exact builtin scalars, probing exactly CPython's midpoints (also on
+/// unsorted input). A probe of anything else declines *before* calling Python, so the
+/// caller can restart with live sequence access.
 fn search_values(rt: &Rt, items: &[Value], item: Value, side: Side) -> Option<usize> {
+    match side {
+        Side::Left => search_side::<false>(rt, items, item),
+        Side::Right => search_side::<true>(rt, items, item),
+    }
+}
+
+#[inline(always)]
+fn search_side<const RIGHT: bool>(rt: &Rt, items: &[Value], item: Value) -> Option<usize> {
     if item.is_float() {
-        return float::bisect(items, item.as_f64(), matches!(side, Side::Right));
+        return float::bisect(items, item.as_f64(), RIGHT);
     }
     if item.is_int() || item.is_bigint() {
-        let large = |element: Value| {
-            (element.is_int() || element.is_bigint()).then(|| match side {
-                Side::Left => numeric::compare(element, item, RichOp::Lt),
-                Side::Right => !numeric::compare(item, element, RichOp::Lt),
+        // Machine words on both sides (the usual case) compare directly, which keeps the
+        // bound updates conditional moves; an int beyond a word anywhere restarts the
+        // (side-effect free) probes with the general order.
+        if let Some(needle) = machine_int(item)
+            && let Some(index) = float::bisect_by(items, |element| {
+                let n = machine_int(element)?;
+                Some(if RIGHT { n <= needle } else { n < needle })
             })
-        };
-        return if let Some(needle) = machine_int(item) {
-            partition(items, |element| match machine_int(element) {
-                Some(n) => Some(side.advances(n.cmp(&needle))),
-                None => large(element),
+        {
+            return Some(index);
+        }
+        return float::bisect_by(items, |element| {
+            (element.is_int() || element.is_bigint()).then(|| {
+                if RIGHT {
+                    !numeric::compare(item, element, RichOp::Lt)
+                } else {
+                    numeric::compare(element, item, RichOp::Lt)
+                }
             })
-        } else {
-            partition(items, large)
-        };
+        });
     }
     if let Some(needle) = Gc::<string::Str>::exact(item) {
-        return partition(items, |element| {
+        return float::bisect_by(items, |element| {
             let text = Gc::<string::Str>::exact(element)?;
-            Some(side.advances(string::compare(text, needle)))
+            Some(advances::<RIGHT>(string::compare(text, needle)))
         });
     }
     let needle = Gc::<bytes::Bytes>::downcast(item)?;
@@ -302,9 +310,9 @@ fn search_values(rt: &Rt, items: &[Value], item: Value, side: Side) -> Option<us
         return None;
     }
     let data = bytes::as_bytes(&needle);
-    partition(items, |element| {
+    float::bisect_by(items, |element| {
         let value = Gc::<bytes::Bytes>::downcast(element)?;
-        (value.ty() == ty).then(|| side.advances(bytes::as_bytes(&value).cmp(data)))
+        (value.ty() == ty).then(|| advances::<RIGHT>(bytes::as_bytes(&value).cmp(data)))
     })
 }
 
@@ -339,9 +347,12 @@ fn scalar_search(
             return None;
         }
         let needle = machine_int(item)?;
-        partition(search_range(bytes::as_bytes(&bytes), lo, hi)?, |b| {
-            Some(side.advances(i128::from(b).cmp(&needle)))
-        })?
+        let items = search_range(bytes::as_bytes(&bytes), lo, hi)?;
+        let order = |b: u8| i64::from(b).cmp(&needle);
+        match side {
+            Side::Left => float::bisect_by(items, |b| Some(advances::<false>(order(b)))),
+            Side::Right => float::bisect_by(items, |b| Some(advances::<true>(order(b)))),
+        }?
     };
     Some(lo + index as isize)
 }
@@ -414,12 +425,18 @@ fn search(rt: &mut Rt, args: &Arguments, item: Value, side: Side) -> PyResult<is
 }
 
 fn bisect(rt: &mut Rt, name: &str, args: &[Value], names: Value, side: Side) -> PyResult<Value> {
+    if let Some(result) = scalar_bisect(rt, args, names, side) {
+        return result;
+    }
     let args = bind(rt, name, args, names)?;
     let index = search(rt, &args, args.item, side)?;
     int::from_i64(rt, index as i64)
 }
 
-fn trace_bisect(rt: &mut Rt, args: &[Value], names: Value, side: Side) -> Option<PyResult<Value>> {
+/// The search over exact scalars without keywords or a key, and with plain int bounds;
+/// `None` (before any effect) for whatever else `bind` and `search` must decide.
+#[inline(always)]
+fn scalar_bisect(rt: &mut Rt, args: &[Value], names: Value, side: Side) -> Option<PyResult<Value>> {
     if !names.is_none() {
         return None;
     }
@@ -442,11 +459,11 @@ fn trace_bisect(rt: &mut Rt, args: &[Value], names: Value, side: Side) -> Option
 }
 
 fn trace_left(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
-    trace_bisect(rt, args, names, Side::Left)
+    scalar_bisect(rt, args, names, Side::Left)
 }
 
 fn trace_right(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
-    trace_bisect(rt, args, names, Side::Right)
+    scalar_bisect(rt, args, names, Side::Right)
 }
 
 fn insort(rt: &mut Rt, name: &str, args: &[Value], names: Value, side: Side) -> PyResult<Value> {

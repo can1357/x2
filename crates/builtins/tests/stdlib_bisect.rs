@@ -1,7 +1,7 @@
 //! Native bisect protocol, comparison-order and parser regressions from CPython 3.14.6.
 //!
 //! By-design budget: four Match-driver interpreters: three non-stress programs for all
-//! stdlib imports/oracle cases and the float search, and one native-only stress program
+//! stdlib imports/oracle cases and the scalar searches, and one native-only stress program
 //! with five bisections or insertions. No driver matrix or stdlib imports under GC stress.
 
 mod support;
@@ -294,13 +294,15 @@ for function in [bisect.bisect_left, bisect.bisect_right, bisect.insort_left, bi
     );
 }
 
-/// The float search (`objects::float::bisect`, a fixed number of probes) against the textbook
-/// loops, in lists and tuples of every length up to 39: keys below, between, equal to and
-/// above the items, signed zeros, infinities and NaN; duplicates, NaN items and unsorted
-/// input; and items of another kind, where the generic search decides or raises as CPython
+/// The native scalar searches (`objects::float::bisect_by`, a fixed number of probes) against
+/// the textbook loops, in lists and tuples of every length up to 39 (33 for ints). Floats:
+/// keys below, between, equal to and above the items, signed zeros, infinities and NaN;
+/// duplicates, NaN items and unsorted input. Ints: runs across the immediate, machine-word
+/// and wider ranges (where the word search hands over to the general order), bools, and
+/// bytes items. Items of another kind make the generic search decide or raise as CPython
 /// 3.15.2 does (the program passes there unchanged).
 #[test]
-fn float_search_matches_the_textbook_loops() {
+fn scalar_search_matches_the_textbook_loops() {
     let mut interp = interpreter(GcMode::Normal);
     let vm = interp.main_context_mut();
     run(
@@ -360,6 +362,31 @@ for a in (
             assert outcome(q.bisect_right, a, x) == outcome(right, a, x), (a, x)
             checked += 1
 assert checked == 1352, checked
+big = 1 << 63
+keys = [-big - 1, -big, -big + 1, -(1 << 47) - 1, -(1 << 46), -3, 0, 1, 2, 5, (1 << 46) - 1,
+        1 << 46, big - 1, big, 1 << 64, True, False]
+for n in range(0, 34):
+    for base in (-4, (1 << 46) - 8, big - 20, -big - 8):
+        items = [base + 3 * i for i in range(n)]
+        probes = keys + [base + 3 * i + d for i in (0, n // 2, n) for d in (-1, 0, 1)]
+        for a in (items, tuple(items)):
+            for x in probes:
+                assert q.bisect_left(a, x) == left(a, x), (a, x)
+                assert q.bisect_right(a, x) == right(a, x), (a, x)
+for a in (
+    [3, 1, 2, 0, 5],
+    [big, 1, -big - 1, 7],
+    [5, 5, 5, 5],
+    [1, True, 2],
+    [False, True],
+    [1, 2.5, 3],
+    [1, 'x'],
+    bytes(range(0, 256, 7)),
+):
+    for a in (a, tuple(a)):
+        for x in keys + [7, 8, 255, 256, 2.5]:
+            assert outcome(q.bisect_left, a, x) == outcome(left, a, x), (a, x)
+            assert outcome(q.bisect_right, a, x) == outcome(right, a, x), (a, x)
 ",
     );
 }

@@ -63,15 +63,7 @@ pub fn bisect(items: &[Value], item: f64, right: bool) -> Option<usize> {
     }
 }
 
-/// [`bisect`] for one side, without a branch on the comparisons' outcomes.
-///
-/// An interval of `s` items has `s + 1` insertion points, and a probe keeps at least half of
-/// them (rounded down) and at most half (rounded up). So over `n` items the first
-/// `floor(log2(n + 1))` probes always find `lo < hi`, and at most one more follows, on some
-/// paths only (none when `n + 1` is a power of two). The sure probes run unconditionally and
-/// the last one selects nothing once the bounds have met: the trip count does not depend on
-/// the item (a table of four takes two or three probes, which an exit on `lo < hi`
-/// mispredicts), and the selections are conditional moves on every target.
+/// [`bisect`] for one side.
 #[inline(always)]
 fn bisect_side<const RIGHT: bool>(items: &[Value], item: f64) -> Option<usize> {
     // Equal and unordered items keep CPython's tests: the strict `<` of `bisect_left`, and
@@ -80,28 +72,54 @@ fn bisect_side<const RIGHT: bool>(items: &[Value], item: f64) -> Option<usize> {
         clippy::neg_cmp_op_on_partial_ord,
         reason = "`bisect_right` tests `not item < element`, which is true for a NaN"
     )]
-    let advances = |element: f64| {
-        if RIGHT {
+    let advances = |element: Value| {
+        let element = element.is_float().then(|| element.as_f64())?;
+        Some(if RIGHT {
             !(item < element)
         } else {
             element < item
-        }
+        })
     };
-    let float_at = |index: usize| items.get(index).filter(|element| element.is_float());
-    let points = items.len() + 1;
-    let (mut lo, mut hi) = (0, items.len());
-    for _ in 0..points.ilog2() {
-        let mid = lo + (hi - lo) / 2;
-        let advance = advances(float_at(mid)?.as_f64());
+    bisect_by(items, advances)
+}
+
+/// Where the textbook bisection loop over `items` ends, probing exactly its midpoints
+/// (`(lo + hi) // 2`), without a branch on the comparisons' outcomes. `advances(element)` says
+/// whether the search continues right of a probed item; `None` gives the whole search up.
+///
+/// An interval of `s` items has `s + 1` insertion points, and a probe keeps at least half of
+/// them (rounded down) and at most half (rounded up). So over `n` items the first
+/// `floor(log2(n + 1))` probes always find `lo < hi`, and at most one more follows, on some
+/// paths only (none when `n + 1` is a power of two). The sure probes run unconditionally and
+/// the last one selects nothing once the bounds have met: the trip count does not depend on
+/// the item (a table of four takes two or three probes, which an exit on `lo < hi`
+/// mispredicts), and the selections are conditional moves on every target. The items probed
+/// are the textbook loop's, so `advances` sees no other item and unsorted input lands where
+/// that loop puts it.
+#[inline(always)]
+pub fn bisect_by<T: Copy>(items: &[T], advances: impl Fn(T) -> Option<bool>) -> Option<usize> {
+    // Sized items keep `len` (and so `len + 1` and `lo + hi`) at most `isize::MAX`.
+    const { assert!(size_of::<T>() != 0) };
+    let len = items.len();
+    let points = len + 1;
+    let (mut lo, mut hi) = (0, len);
+    let mut sure = points.ilog2();
+    while sure != 0 {
+        debug_assert!(lo < hi);
+        let mid = (lo + hi) / 2;
+        // SAFETY: a sure probe has `lo < hi <= len` (above), so `mid < len`.
+        let advance = advances(unsafe { *items.get_unchecked(mid) })?;
         lo = core::hint::select_unpredictable(advance, mid + 1, lo);
         hi = core::hint::select_unpredictable(advance, hi, mid);
+        sure -= 1;
     }
     if !points.is_power_of_two() {
         // The probe some paths still need; where the bounds have met it reads an item an
         // earlier probe accepted (the one at `hi`, or the last) and changes nothing.
-        let mid = lo + (hi - lo) / 2;
+        let mid = (lo + hi) / 2;
         let live = lo < hi;
-        let advance = advances(float_at(mid.min(items.len() - 1))?.as_f64());
+        // SAFETY: `points >= 3` here, so `len >= 2` and the clamped index is in bounds.
+        let advance = advances(unsafe { *items.get_unchecked(mid.min(len - 1)) })?;
         lo = core::hint::select_unpredictable(live & advance, mid + 1, lo);
     }
     Some(lo)

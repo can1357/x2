@@ -603,7 +603,9 @@ tool is `corpus/tools/native_diff.py` (`dump` under any interpreter, `diff`, `co
   them), executed a fixed number of times (the length's bit count; an iteration after the
   bounds meet selects nothing). A probed item that is not an exact float hands the whole
   search to the generic one. Traces call the same search as the `bisect_float` leaf
-  (jit.md §11).
+  (jit.md §11). Exact int, str and bytes keys (and an exact bytes sequence) run the same
+  probes (`objects::float::bisect_by`); ints that fit a machine word compare directly, and
+  a wider key or probed item restarts the probes with the general int order.
 - **`_abc`**: an instance without `__class__` checks its type. **`_csv`**: dialect
   attribute errors other than `AttributeError` propagate. **`fcntl`**: buffer arguments
   over 1024 bytes are passed through a heap copy (no length error).
