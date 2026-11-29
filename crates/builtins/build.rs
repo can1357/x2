@@ -1,5 +1,5 @@
-//! Finds libzstd for `_zstd` (ADR 0086), the one system library of the native modules that
-//! is not part of every platform's base system.
+//! Finds optional native codecs: libzstd for `_zstd` (ADR 0086) and libdeflate for Bun's
+//! one-shot gzip and DEFLATE APIs.
 //!
 //! The library directory comes from `X2_ZSTD_LIB_DIR`, else `pkg-config --variable=libdir
 //! libzstd` when building for the host, else the Homebrew prefixes on macOS. On macOS the
@@ -7,6 +7,7 @@
 //! prefix, and the library must contain the target architecture (`lipo -archs`). With a
 //! usable libzstd the build links it and sets `cfg(x2_zstd)`; without one `_zstd` is left out,
 //! as CPython leaves it out when configure finds no libzstd.
+//! `X2_LIBDEFLATE_LIB_DIR` likewise overrides discovery for libdeflate.
 //!
 //! On Linux `_dbm` needs an `ndbm` library, which glibc lacks: Berkeley DB's (`libdb.so` or
 //! `libdb-<version>.so` in the system library directories), the one CPython's builds there use.
@@ -64,6 +65,7 @@ fn main() {
     const SQLITE_SONAME: &str = "libsqlite3.so.0";
 
     println!("cargo:rustc-check-cfg=cfg(x2_zstd)");
+    println!("cargo:rustc-check-cfg=cfg(x2_libdeflate)");
     println!("cargo:rustc-check-cfg=cfg(x2_ndbm_bdb)");
     println!("cargo:rustc-check-cfg=cfg(x2_uuid)");
     for cfg in [
@@ -72,6 +74,7 @@ fn main() {
         "x2_dlopen_lzma",
         "x2_dlopen_sqlite3",
         "x2_dlopen_zstd",
+        "x2_dlopen_libdeflate",
     ] {
         println!("cargo:rustc-check-cfg=cfg({cfg})");
     }
@@ -102,44 +105,54 @@ fn main() {
         println!("cargo:rustc-env=X2_LIBSQLITE3_LIBRARY={SQLITE_SONAME}");
         println!("cargo:rustc-cfg=x2_dlopen_sqlite3");
     }
-    println!("cargo:rerun-if-env-changed=X2_ZSTD_LIB_DIR");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
-    if let Some((directory, kind)) = find_zstd() {
-        let linux = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux");
-        if let Some(name) =
-            runtime_name(&directory.join("libzstd.so")).filter(|_| linux && kind == "dylib")
-        {
-            println!("cargo:rustc-env=X2_LIBZSTD_LIBRARY={name}");
-            println!("cargo:rustc-cfg=x2_dlopen_zstd");
-        } else {
-            println!("cargo:rustc-link-search=native={}", directory.display());
-            println!("cargo:rustc-link-lib={kind}=zstd");
-        }
-        println!("cargo:rustc-cfg=x2_zstd");
-    }
+    link_codec("zstd", "x2_zstd", "X2_ZSTD_LIB_DIR", "X2_LIBZSTD_LIBRARY", "libzstd.so.1");
+    link_codec("deflate", "x2_libdeflate", "X2_LIBDEFLATE_LIB_DIR", "X2_LIBDEFLATE_LIBRARY", "libdeflate.so.0");
 }
 
-/// The directory holding a usable libzstd and how to link it (`static` or `dylib`).
-fn find_zstd() -> Option<(PathBuf, &'static str)> {
-    let macos = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    candidates.extend(env::var_os("X2_ZSTD_LIB_DIR").map(PathBuf::from));
-    candidates.extend(pkg_config_libdir());
-    if macos {
-        candidates.push(PathBuf::from("/opt/homebrew/opt/zstd/lib"));
-        candidates.push(PathBuf::from("/usr/local/opt/zstd/lib"));
+/// Discovers the host library; Linux shared libraries are opened on first use.
+fn link_codec(stem: &str, cfg: &str, override_dir: &str, runtime_var: &str, soname: &str) {
+    println!("cargo:rerun-if-env-changed={override_dir}");
+    let Some((path, kind)) = find_codec(stem, override_dir, soname) else { return };
+    let linux = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+    if let Some(name) = runtime_name(&path).filter(|_| linux && kind == "dylib") {
+        let dlopen = cfg.replacen("x2_", "x2_dlopen_", 1);
+        println!("cargo:rustc-env={runtime_var}={name}");
+        println!("cargo:rustc-cfg={dlopen}");
+    } else {
+        let directory = path.parent().expect("library directory");
+        println!("cargo:rustc-link-search=native={}", directory.display());
+        println!("cargo:rustc-link-lib={kind}={stem}");
     }
+    println!("cargo:rustc-cfg={cfg}");
+}
+
+/// The directory holding an optional compression library and how to link it.
+fn find_codec(stem: &str, override_dir: &str, soname: &str) -> Option<(PathBuf, &'static str)> {
+    let macos = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos");
+    let library = format!("lib{stem}");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.extend(env::var_os(override_dir).map(PathBuf::from));
+    candidates.extend(pkg_config_libdir(&library));
+    if macos {
+        let formula = if stem == "zstd" { stem } else { &library };
+        candidates.push(PathBuf::from(format!("/opt/homebrew/opt/{formula}/lib")));
+        candidates.push(PathBuf::from(format!("/usr/local/opt/{formula}/lib")));
+    } else if let Some(directories) = linux_library_directories() {
+        candidates.extend(directories);
+    }
+    let archive = format!("{library}.a");
+    let dylib = format!("{library}.dylib");
+    let shared = format!("{library}.so");
+    let macos_choices = [(archive.as_str(), "static"), (dylib.as_str(), "dylib")];
+    let other_choices = [(shared.as_str(), "dylib"), (soname, "dylib"), (archive.as_str(), "static")];
+    let choices = if macos { &macos_choices[..] } else { &other_choices[..] };
     for directory in candidates {
-        let choices = if macos {
-            [("libzstd.a", "static"), ("libzstd.dylib", "dylib")]
-        } else {
-            [("libzstd.so", "dylib"), ("libzstd.a", "static")]
-        };
-        for (file, kind) in choices {
+        for &(file, kind) in choices {
             let path = directory.join(file);
             if path.is_file() && (!macos || has_target_architecture(&path)) {
                 println!("cargo:rerun-if-changed={}", path.display());
-                return Some((directory, kind));
+                return Some((path, kind));
             }
         }
     }
@@ -204,13 +217,13 @@ fn find_linux_library(stem: &str) -> Option<PathBuf> {
     None
 }
 
-/// `pkg-config`'s libzstd directory, only when building for the host.
-fn pkg_config_libdir() -> Option<PathBuf> {
+/// `pkg-config`'s library directory, only when building for the host.
+fn pkg_config_libdir(library: &str) -> Option<PathBuf> {
     if env::var("HOST").ok()? != env::var("TARGET").ok()? {
         return None;
     }
     let output = Command::new("pkg-config")
-        .args(["--variable=libdir", "libzstd"])
+        .args(["--variable=libdir", library])
         .output()
         .ok()?;
     if !output.status.success() {

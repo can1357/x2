@@ -10,6 +10,7 @@ mod decompressor;
 mod dict;
 mod docs;
 mod ffi;
+pub(super) mod bun;
 
 use core::ffi::{CStr, c_int, c_uint, c_void};
 

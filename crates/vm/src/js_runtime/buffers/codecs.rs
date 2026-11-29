@@ -115,6 +115,54 @@ pub(crate) fn with_source<R>(rt: &mut Rt, value: Value, body: impl FnOnce(&mut R
     })
 }
 
+/// Lends immutable bytes to native work without borrowing mutable external/shared storage.
+///
+/// # Errors
+/// A `TypeError` for a non-byte source, or allocation/encoding errors.
+pub fn with_stable_byte_source<R>(
+    rt: &mut Rt,
+    source: Value,
+    run: impl FnOnce(&[u8]) -> R,
+) -> PyResult<R> {
+    if let Some(Some((cell, data, len, _))) = js_bytes(&source)
+        && cell.can_compare()
+    {
+        // SAFETY: private, unexported storage kept alive by `cell`. `run` cannot access
+        // the interpreter, which remains borrowed.
+        return Ok(run(unsafe { slice::from_raw_parts(data, len) }));
+    }
+    let bytes = owned_byte_source(rt, source)?;
+    Ok(run(&bytes))
+}
+
+/// Takes an owned snapshot of a JS byte source for native work on another thread. Strings
+/// become UTF-8; detached or out-of-bounds buffers are empty.
+///
+/// # Errors
+/// A `TypeError` for a non-byte source, or allocation/encoding errors.
+pub fn owned_byte_source(rt: &mut Rt, source: Value) -> PyResult<Vec<u8>> {
+    if let Some(text) = Gc::<Str>::downcast(source) {
+        return utf8_of(rt, text);
+    }
+    let Some(bytes) = js_bytes(&source) else {
+        return Err(type_error(rt, "The source must be a string, ArrayBuffer or ArrayBufferView"));
+    };
+    let Some((cell, data, len, _)) = bytes else { return Ok(Vec::new()) };
+    let mut result = Vec::new();
+    result.try_reserve_exact(len).map_err(|_| rt.raise(Exc::MemoryError, ErrArg::Empty))?;
+    if cell.can_compare() {
+        // SAFETY: `cell` keeps the private, unexported span live for the copy.
+        result.extend_from_slice(unsafe { slice::from_raw_parts(data, len) });
+    } else {
+        use core::sync::atomic::{AtomicU8, Ordering};
+        for offset in 0..len {
+            // SAFETY: `cell` keeps every byte of the span live and u8 has byte alignment.
+            result.push(unsafe { AtomicU8::from_ptr(data.add(offset)) }.load(Ordering::Relaxed));
+        }
+    }
+    Ok(result)
+}
+
 /// The live, writable span of a JS buffer object, looked up after every conversion; it is
 /// written only through raw pointers before the call returns.
 fn target(rt: &mut Rt, value: Value) -> PyResult<(Rc<BackingCell>, *mut u8, usize)> {

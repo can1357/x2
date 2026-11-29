@@ -539,14 +539,22 @@ fn compress(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<Val
     let wbits = clinic::c_int(rt, wbits, MAX_WBITS)?;
     let held = HeldBytes::new(rt, data)?;
     let input = held.as_slice();
-    let result = release::released(rt, || compress_all(input, level, wbits));
+    let result = release::released(rt, || {
+        compress_all(input, level, wbits, DEF_MEM_LEVEL, Z_DEFAULT_STRATEGY, Output::new(None))
+    });
     held.release(rt);
     finish(rt, result)
 }
 
-/// `zlib.compress`: one `deflate()` pass with `Z_FINISH` over all of `data`.
-fn compress_all(data: &[u8], level: c_int, wbits: c_int) -> Result<Vec<u8>, Failure> {
-    let mut output = Output::new(None);
+/// One `deflate()` pass with `Z_FINISH` over all of `data`.
+fn compress_all(
+    data: &[u8],
+    level: c_int,
+    wbits: c_int,
+    mem_level: c_int,
+    strategy: c_int,
+    mut output: Output,
+) -> Result<Vec<u8>, Failure> {
     let mut stream = ZStream::boxed();
     stream.next_in = data.as_ptr();
     let err = deflate_init(
@@ -554,8 +562,8 @@ fn compress_all(data: &[u8], level: c_int, wbits: c_int) -> Result<Vec<u8>, Fail
         level,
         DEFLATED,
         wbits,
-        DEF_MEM_LEVEL,
-        Z_DEFAULT_STRATEGY,
+        mem_level,
+        strategy,
     );
     match err {
         Z_OK => {}
@@ -704,6 +712,50 @@ fn decompress_all(data: &[u8], wbits: c_int, mut output: Output) -> Result<Vec<u
         )));
     }
     Ok(output.finish())
+}
+
+/// `Bun.deflateSync` and `Bun.gzipSync` over the same one-shot engine as `zlib.compress`.
+pub(super) fn bun_compress(
+    data: &[u8],
+    gzip: bool,
+    level: c_int,
+    mem_level: c_int,
+    strategy: c_int,
+) -> Result<Vec<u8>, Option<String>> {
+    #[cfg(x2_dlopen_z)]
+    load_system_library().map_err(|message| Some(message.to_owned()))?;
+    let window_bits = if gzip { 31 } else { -15 };
+    let output = Output::with_size(data.len().clamp(64, DEF_BUF_SIZE)).ok_or(None)?;
+    compress_all(data, level, window_bits, mem_level, strategy, output).map_err(bun_error)
+}
+
+/// `Bun.inflateSync` and `Bun.gunzipSync` stop at the first end-of-stream marker.
+pub(super) fn bun_decompress(data: &[u8], window_bits: c_int) -> Result<Vec<u8>, Option<String>> {
+    #[cfg(x2_dlopen_z)]
+    load_system_library().map_err(|message| Some(message.to_owned()))?;
+    let output = Output::with_size(data.len().clamp(32, DEF_BUF_SIZE)).ok_or(None)?;
+    decompress_all(data, window_bits, output).map_err(bun_error)
+}
+
+/// Remove Python's operation context and synthetic messages when libz has no detail.
+fn bun_error(failure: Failure) -> Option<String> {
+    match failure {
+        Failure::Other(Exc::MemoryError, _) => None,
+        Failure::Zlib(message) if message == "Bad compression level"
+            || message.starts_with("Error -2 while preparing ") =>
+        {
+            Some("Zlib error: Invalid argument".to_owned())
+        }
+        Failure::Zlib(message) => {
+            let detail = message.split_once(": ").map(|(_, detail)| detail);
+            Some(match detail {
+                Some("incomplete or truncated stream" | "inconsistent stream state" | "invalid input data") | None =>
+                    "Zlib returned an error".to_owned(),
+                Some(detail) => detail.to_owned(),
+            })
+        }
+        Failure::Other(_, message) => Some(message.to_owned()),
+    }
 }
 
 // ---- Compress ----

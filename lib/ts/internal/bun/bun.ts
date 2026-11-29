@@ -13,6 +13,10 @@ import * as threading from "py:threading";
 import { Buffer } from "node:buffer";
 import { randomUUIDv5, randomUUIDv7 } from "internal:crypto/random";
 import { codedError } from "internal:errors";
+import {
+	deflateSync, gunzipSync, gzipSync, inflateSync,
+	zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync,
+} from "internal:bun/compression";
 import { invalidArguments, outOfRange } from "internal:bun/errors";
 import { bunInspect, bunInspectTable } from "internal:bun/inspect";
 import { CryptoHasher } from "internal:bun/crypto-hasher";
@@ -162,12 +166,12 @@ function getMain(): unknown {
 }
 
 export {
-	$, CryptoHasher, deepEquals,
-	escapeHTML, file, fileURLToPath, Glob, hash,
+	$, CryptoHasher, deepEquals, deflateSync,
+	escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, inflateSync,
 	JSONL, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
 	resolveSync, secrets, semver, serve, SHA256, spawn, spawnSync,
 	stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, wrapAnsi, write,
-	YAML,
+	YAML, zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync,
 };
 export const main: unknown = getMain();
 
@@ -187,12 +191,16 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["cwd", value(true, false, cwd)],
 	["color", value(true, true, color)],
 	["deepEquals", value(true, true, deepEquals)],
+	["deflateSync", value(true, true, deflateSync)],
 	["env", value(false, true, env)],
 	["escapeHTML", value(true, true, escapeHTML)],
 	["file", value(true, true, file)],
 	["fileURLToPath", value(true, true, fileURLToPath)],
 	["gc", value(true, true, gc)],
+	["gunzipSync", value(true, true, gunzipSync)],
+	["gzipSync", value(true, true, gzipSync)],
 	["hash", value(true, true, hash)],
+	["inflateSync", value(true, true, inflateSync)],
 	["inspect", value(true, true, inspect)],
 	["isMainThread", value(false, true, isMainThread)],
 	[
@@ -233,6 +241,10 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["which", value(true, true, which)],
 	["secrets", value(true, true, secrets)],
 	["write", value(true, true, write)],
+	["zstdCompressSync", value(true, true, zstdCompressSync)],
+	["zstdDecompressSync", value(true, true, zstdDecompressSync)],
+	["zstdCompress", value(true, true, zstdCompress)],
+	["zstdDecompress", value(true, true, zstdDecompress)],
 	[Symbol.toStringTag, { value: "Bun", writable: false, enumerable: false, configurable: true }],
 ];
 for (const [key, descriptor] of members) Object.defineProperty(Bun, key, descriptor);

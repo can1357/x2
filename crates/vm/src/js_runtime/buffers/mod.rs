@@ -57,7 +57,7 @@ use core::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub use codecs::uint8_from_vec;
+pub use codecs::{owned_byte_source, uint8_from_vec, with_stable_byte_source};
 pub(crate) use codecs::with_source;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use codecs::with_target;

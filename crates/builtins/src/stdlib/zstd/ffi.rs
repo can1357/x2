@@ -142,6 +142,14 @@ crate::stdlib::system_library::system_functions! {
     pub(super) fn ZSTD_defaultCLevel() -> c_int;
     pub(super) fn ZSTD_DStreamOutSize() -> usize;
     pub(super) fn ZSTD_compressBound(src_size: usize) -> usize;
+    pub(super) fn ZSTD_compress(
+        dst: *mut c_void, capacity: usize, src: *const c_void, len: usize, level: c_int,
+    ) -> usize;
+    pub(super) fn ZSTD_decompress(
+        dst: *mut c_void, capacity: usize, src: *const c_void, len: usize,
+    ) -> usize;
+    pub(super) fn ZSTD_findDecompressedSize(src: *const c_void, len: usize) -> c_ulonglong;
+    pub(super) fn ZSTD_getErrorCode(code: usize) -> c_int;
     pub(super) fn ZSTD_cParam_getBounds(parameter: c_int) -> Bounds;
     pub(super) fn ZSTD_dParam_getBounds(parameter: c_int) -> Bounds;
 

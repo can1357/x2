@@ -128,6 +128,8 @@ pub mod zlib;
 #[cfg(x2_zstd)]
 pub mod zstd;
 
+mod bun_compression;
+
 /// Registers every native standard-library module for lazy import.
 ///
 /// Called once by [`crate::install_with_options`] before the builtin module names are
@@ -216,6 +218,7 @@ pub fn register(vm: &mut VmThread) {
     register_native(vm, "_socket", socket::init);
     register_native(vm, "_x2", x2_introspect::init);
     vm::js_runtime::register_internal(vm, "internal:x2", x2_introspect::js_module);
+    vm::js_runtime::register_internal(vm, "internal:bun-compression", bun_compression::module);
     register_native(vm, "_x2_http", http::init);
     register_native(vm, "_collections", collections::init);
     register_native(vm, "_contextvars", contextvars::init);
