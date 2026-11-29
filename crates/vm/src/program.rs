@@ -351,7 +351,8 @@ x2 options:
 --jit=on|off, --jit-stress : the tracing JIT (on by default; stress declines entries at random)
 --jit-hotloop=N, --jit-maxmcode=MiB : JIT tuning
 --jit-dump=ir,asm,bc,trace : listings to stdout (IR, annotated disassembly, bytecode), events to stderr
---jit-perf[=jitdump|map] : describe JIT code to samply/perf (/tmp/jit-PID.dump or /tmp/perf-PID.map)
+--jit-perf[=jitdump|map|vtune] : describe JIT code to samply/perf (/tmp/jit-PID.dump or /tmp/perf-PID.map)
+    or VTune (the default when INTEL_JIT_PROFILER64 is set, as under VTune)
 --cpu-prof / --cpu-prof-md : sample VM stacks; write DevTools JSON, Markdown, or both on exit
 --heap-prof / --heap-prof-md : snapshot the live heap on exit (V8 JSON; Markdown takes precedence)
 --steps=N, --steps-after=S : single-step the main thread's next N instructions after S seconds
@@ -769,6 +770,11 @@ fn parse_python_command_line(
             Baseline::On
         } else {
             Baseline::Off
+        },
+        jit_perf: if env(crate::state::VTUNE_COLLECTOR).is_some_and(|path| !path.is_empty()) {
+            crate::state::JitPerf::Vtune
+        } else {
+            crate::state::JitPerf::Off
         },
         ..VmConfig::default()
     };
@@ -1310,6 +1316,7 @@ fn x2_option(
                 config.jit_perf = match kind {
                     "jitdump" => crate::state::JitPerf::Jitdump,
                     "map" => crate::state::JitPerf::Map,
+                    "vtune" => crate::state::JitPerf::Vtune,
                     _ => return Err(invalid()),
                 };
             } else if let Some(file) = long.strip_prefix("record=")

@@ -13,19 +13,26 @@
 //!   `perf record` needs for `perf inject -j`).
 //! - `--jit-perf=map` appends `start size name` lines to `/tmp/perf-<pid>.map` instead
 //!   (`perf report` without inject; no code bytes or line tables).
+//! - `--jit-perf=vtune` (the default when [`VTUNE_COLLECTOR`] is set, as VTune sets it in the
+//!   processes it launches) reports the same regions to Intel VTune through its JIT profiling
+//!   API: the collector library that variable names, loaded as Intel's `jitprofiling.c` loads
+//!   it, receives one `iJVM_EVENT_TYPE_METHOD_LOAD_FINISHED_V2` per region (module `x2-jit`,
+//!   the region's title, and a line table into the same listing files).
 //!
 //! Timestamps are the profilers' clocks: `CLOCK_UPTIME_RAW` (mach absolute time) in
-//! nanoseconds on macOS, `CLOCK_MONOTONIC` elsewhere. A forked child reopens the files under
-//! its own pid at its first write. Write errors are ignored: profiling output never changes
-//! what the program does.
+//! nanoseconds on macOS, `CLOCK_MONOTONIC` elsewhere. A forked child reopens the files (and
+//! the collector) under its own pid at its first write. Write errors are ignored: profiling
+//! output never changes what the program does.
 
+use core::ffi::{c_char, c_void};
 use core::fmt::Write as _;
+use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use vm::state::JitPerf;
+use vm::state::{JitPerf, VTUNE_COLLECTOR};
 
 use crate::listing::Listing;
 
@@ -39,25 +46,32 @@ const ELF_MACH: u32 = cfg_select! {
     _ => 62,
 };
 
-/// The open output files of one process.
+/// Where one process's descriptions go.
+enum Out {
+    /// `/tmp/jit-<pid>.dump` and the samply marker file `/tmp/marker-<pid>.txt`.
+    Jitdump { dump: File, markers: Option<File> },
+    /// `/tmp/perf-<pid>.map`.
+    Map(File),
+    /// The VTune collector.
+    Vtune(Collector),
+}
+
+/// The open outputs of one process.
 struct Sink {
     /// The process they belong to.
     pid: u32,
-    /// Whether `out` is a jitdump file (else a perf map).
-    jitdump: bool,
-    /// The jitdump or perf map file.
-    out: File,
-    /// The samply marker file (jitdump mode).
-    markers: Option<File>,
-    /// The listing directory (jitdump mode).
+    /// Where the descriptions go.
+    out: Out,
+    /// The listing directory (jitdump and vtune modes).
     listings: Option<PathBuf>,
-    /// The next `code_index` (jitdump) and listing file number.
+    /// The next region number: jitdump `code_index`, VTune method id less one, listing file
+    /// number.
     index: u64,
 }
 
 /// The mode, set once by [`init`].
 static MODE: OnceLock<JitPerf> = OnceLock::new();
-/// The files, opened lazily for the current process.
+/// The outputs, opened lazily for the current process.
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
 /// Sets the mode for the process (the first call wins); [`crate::install`] calls it with
@@ -91,8 +105,8 @@ fn thread_id() -> u32 {
     vm::threads::current_native_id() as u32
 }
 
-/// Runs `write` with the current process's files, opening them first if needed; nothing when
-/// the hooks are off or the files cannot be opened.
+/// Runs `write` with the current process's outputs, opening them first if needed; nothing
+/// when the hooks are off or the outputs cannot be opened.
 fn with_sink(write: impl FnOnce(&mut Sink)) {
     let mode = mode();
     if mode == JitPerf::Off {
@@ -110,23 +124,36 @@ fn with_sink(write: impl FnOnce(&mut Sink)) {
     }
 }
 
-/// Opens the files of process `pid`.
+/// Opens the outputs of process `pid`.
 fn open(mode: JitPerf, pid: u32) -> Option<Sink> {
-    if mode == JitPerf::Map {
-        let out = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(format!("/tmp/perf-{pid}.map"))
-            .ok()?;
-        return Some(Sink {
-            pid,
-            jitdump: false,
-            out,
-            markers: None,
-            listings: None,
-            index: 0,
-        });
-    }
+    let out = match mode {
+        JitPerf::Off => return None,
+        JitPerf::Map => Out::Map(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(format!("/tmp/perf-{pid}.map"))
+                .ok()?,
+        ),
+        JitPerf::Jitdump => Out::Jitdump {
+            dump: open_dump(pid)?,
+            markers: File::create(format!("/tmp/marker-{pid}.txt")).ok(),
+        },
+        JitPerf::Vtune => Out::Vtune(Collector::load()?),
+    };
+    let listings = (mode != JitPerf::Map)
+        .then(|| PathBuf::from(format!("/tmp/x2-jit-{pid}")))
+        .filter(|dir| std::fs::create_dir_all(dir).is_ok());
+    Some(Sink {
+        pid,
+        out,
+        listings,
+        index: 0,
+    })
+}
+
+/// Creates `/tmp/jit-<pid>.dump` with its header.
+fn open_dump(pid: u32) -> Option<File> {
     let mut out = File::create(format!("/tmp/jit-{pid}.dump")).ok()?;
     let mut header = Vec::with_capacity(40);
     for word in [0x4a69_5444, 1, 40, ELF_MACH, 0, pid] {
@@ -151,24 +178,14 @@ fn open(mode: JitPerf, pid: u32) -> Option<Sink> {
             )
         };
     }
-    let listings = PathBuf::from(format!("/tmp/x2-jit-{pid}"));
-    let listings = std::fs::create_dir_all(&listings)
-        .is_ok()
-        .then_some(listings);
-    let markers = File::create(format!("/tmp/marker-{pid}.txt")).ok();
-    Some(Sink {
-        pid,
-        jitdump: true,
-        out,
-        markers,
-        listings,
-        index: 0,
-    })
+    Some(out)
 }
 
 /// Publishes one contiguous region (trace body, detached restore block or baseline code).
 pub fn code_loaded(listing: &Listing, code: &[u8]) {
-    if mode() == JitPerf::Off || code.is_empty() { return; }
+    if mode() == JitPerf::Off || code.is_empty() {
+        return;
+    }
     with_sink(|sink| {
         let file = sink.listings.as_ref().and_then(|dir| {
             let (text, mut lines) = listing.render_notes();
@@ -189,16 +206,33 @@ pub fn code_loaded_bare(name: &str, bytes: &[u8]) {
     with_sink(|sink| load(sink, name, bytes, None));
 }
 
-/// Writes the records of one code region: its line table (`(offset, line)` pairs into the
-/// listing file `path`), then its load; or its perf map line.
+/// Describes one code region: its line table (`(offset, line)` pairs into the listing file
+/// `path`, ascending: the code from each offset on belongs to its line), then its load.
 fn load(sink: &mut Sink, name: &str, bytes: &[u8], lines: Option<(&str, Vec<(usize, u32)>)>) {
-    let addr = bytes.as_ptr().addr() as u64;
-    if !sink.jitdump {
-        let mut line = String::new();
-        let _ = writeln!(line, "{addr:x} {:x} {name}", bytes.len());
-        let _ = sink.out.write_all(line.as_bytes());
-        return;
+    match &mut sink.out {
+        Out::Map(out) => {
+            let mut line = String::new();
+            let _ = writeln!(line, "{:x} {:x} {name}", bytes.as_ptr().addr(), bytes.len());
+            let _ = out.write_all(line.as_bytes());
+        }
+        Out::Jitdump { dump, .. } => {
+            let _ = dump.write_all(&jitdump_load(sink.pid, sink.index, name, bytes, lines));
+        }
+        Out::Vtune(collector) => collector.load(sink.index, name, bytes, lines),
     }
+    sink.index += 1;
+}
+
+/// The jitdump records of one code region: its `JIT_CODE_DEBUG_INFO` when it has lines, then
+/// its `JIT_CODE_LOAD` numbered `index`.
+fn jitdump_load(
+    pid: u32,
+    index: u64,
+    name: &str,
+    bytes: &[u8],
+    lines: Option<(&str, Vec<(usize, u32)>)>,
+) -> Vec<u8> {
+    let addr = bytes.as_ptr().addr() as u64;
     let mut out = Vec::new();
     if let Some((path, entries)) = lines
         && !entries.is_empty()
@@ -216,17 +250,16 @@ fn load(sink: &mut Sink, name: &str, bytes: &[u8], lines: Option<(&str, Vec<(usi
         record(&mut out, DEBUG_INFO, &body);
     }
     let mut body = Vec::with_capacity(48 + name.len() + bytes.len());
-    body.extend_from_slice(&sink.pid.to_ne_bytes());
+    body.extend_from_slice(&pid.to_ne_bytes());
     body.extend_from_slice(&thread_id().to_ne_bytes());
-    for word in [addr, addr, bytes.len() as u64, sink.index] {
+    for word in [addr, addr, bytes.len() as u64, index] {
         body.extend_from_slice(&word.to_ne_bytes());
     }
     body.extend_from_slice(name.as_bytes());
     body.push(0);
     body.extend_from_slice(bytes);
     record(&mut out, CODE_LOAD, &body);
-    sink.index += 1;
-    let _ = sink.out.write_all(&out);
+    out
 }
 
 /// Appends a jitdump record: its header (`id`, total size, timestamp), then `body`.
@@ -242,7 +275,11 @@ fn record(out: &mut Vec<u8>, id: u32, body: &[u8]) {
 pub fn span(start: u64, name: &str) {
     let end = now();
     with_sink(|sink| {
-        if let Some(markers) = &mut sink.markers {
+        if let Out::Jitdump {
+            markers: Some(markers),
+            ..
+        } = &mut sink.out
+        {
             let _ = writeln!(markers, "{start} {end} {name}");
         }
     });
@@ -262,4 +299,144 @@ fn file_name(title: &str) -> String {
         })
         .take(80)
         .collect()
+}
+
+/// `iJVM_EVENT_TYPE_METHOD_LOAD_FINISHED_V2` (ittapi `jitprofiling.h`).
+const METHOD_LOAD_FINISHED_V2: u32 = 21;
+/// `iJIT_SAMPLING_ON`: the collector's `Initialize` result when it takes notifications.
+const SAMPLING_ON: u32 = 1;
+/// The module VTune groups x2's regions under.
+const MODULE: &core::ffi::CStr = c"x2-jit";
+
+/// ittapi's `iJIT_Method_Load_V2`: one code region.
+#[repr(C)]
+struct MethodLoad {
+    /// Unique per region, never 0.
+    method_id: u32,
+    method_name: *const c_char,
+    method_load_address: *const u8,
+    method_size: u32,
+    line_number_size: u32,
+    line_number_table: *const LineNumberInfo,
+    class_file_name: *const c_char,
+    source_file_name: *const c_char,
+    module_name: *const c_char,
+}
+
+/// ittapi's `LineNumberInfo`: the code from the previous entry's `offset` (0 for the first)
+/// up to this `offset` belongs to `line`.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct LineNumberInfo {
+    offset: u32,
+    line: u32,
+}
+
+/// The VTune collector's `NotifyEvent(event, data)`.
+type Notify = unsafe extern "C" fn(u32, *mut c_void) -> u32;
+/// The VTune collector's `Initialize()`.
+type Initialize = unsafe extern "C" fn() -> u32;
+
+/// VTune's JIT profiling collector, loaded from the library [`VTUNE_COLLECTOR`] names.
+struct Collector {
+    notify: Notify,
+}
+
+impl Collector {
+    /// Loads the collector and initializes it, as ittapi's `jitprofiling.c` does; `None`
+    /// without the variable, when the library or its `NotifyEvent`/`Initialize` is missing,
+    /// or when it reports that no collection runs. The library is never unloaded.
+    fn load() -> Option<Self> {
+        let path = CString::new(std::env::var(VTUNE_COLLECTOR).ok()?).ok()?;
+        // SAFETY: loads the collector library VTune named for this process, running its
+        // initializers, which is what `jitprofiling.c` does.
+        let library = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY) };
+        if library.is_null() {
+            return None;
+        }
+        // SAFETY: symbol lookups in a handle that stays open.
+        let (notify, initialize) = unsafe {
+            (
+                libc::dlsym(library, c"NotifyEvent".as_ptr()),
+                libc::dlsym(library, c"Initialize".as_ptr()),
+            )
+        };
+        if notify.is_null() || initialize.is_null() {
+            return None;
+        }
+        // SAFETY: the collector exports `unsigned NotifyEvent(unsigned, void *)` and
+        // `unsigned Initialize(void)` (ittapi `jitprofiling.c`), and stays loaded.
+        let (notify, initialize) = unsafe {
+            (
+                core::mem::transmute::<*mut c_void, Notify>(notify),
+                core::mem::transmute::<*mut c_void, Initialize>(initialize),
+            )
+        };
+        // SAFETY: called once per load, before any notification, as `jitprofiling.c` does.
+        (unsafe { initialize() } == SAMPLING_ON).then_some(Self { notify })
+    }
+
+    /// Reports region number `index` (`bytes` at their final address) under `name`, with its
+    /// line table into the listing file `path` when it has one.
+    fn load(&self, index: u64, name: &str, bytes: &[u8], lines: Option<(&str, Vec<(usize, u32)>)>) {
+        let (Ok(id), Ok(size), Ok(name)) = (
+            u32::try_from(index + 1),
+            u32::try_from(bytes.len()),
+            CString::new(name),
+        ) else {
+            return;
+        };
+        let (path, table) = match lines {
+            Some((path, lines)) => (CString::new(path).ok(), vtune_lines(&lines, bytes.len())),
+            None => (None, Vec::new()),
+        };
+        let mut region = MethodLoad {
+            method_id: id,
+            method_name: name.as_ptr(),
+            method_load_address: bytes.as_ptr(),
+            method_size: size,
+            line_number_size: u32::try_from(table.len()).unwrap_or(0),
+            line_number_table: if table.is_empty() {
+                core::ptr::null()
+            } else {
+                table.as_ptr()
+            },
+            class_file_name: core::ptr::null(),
+            source_file_name: path.as_ref().map_or(core::ptr::null(), |path| path.as_ptr()),
+            module_name: MODULE.as_ptr(),
+        };
+        // SAFETY: `region` and the strings and table it points to outlive the call, which
+        // copies what it keeps; `bytes` is the committed code.
+        unsafe { (self.notify)(METHOD_LOAD_FINISHED_V2, (&raw mut region).cast()) };
+    }
+}
+
+/// `lines` (ascending `(offset, line)`: the code from `offset` on belongs to `line`) as
+/// VTune's table for `len` bytes of code, whose entries end their ranges instead.
+fn vtune_lines(lines: &[(usize, u32)], len: usize) -> Vec<LineNumberInfo> {
+    let ends = lines.iter().skip(1).map(|&(offset, _)| offset).chain([len]);
+    lines
+        .iter()
+        .zip(ends)
+        .map(|(&(_, line), end)| LineNumberInfo {
+            offset: u32::try_from(end).unwrap_or(u32::MAX),
+            line,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LineNumberInfo, vtune_lines};
+
+    #[test]
+    fn vtune_entries_end_their_ranges() {
+        let info = |offset, line| LineNumberInfo { offset, line };
+        assert_eq!(
+            vtune_lines(&[(0, 2), (4, 7), (10, 3)], 16),
+            [info(4, 2), info(10, 7), info(16, 3)]
+        );
+        assert_eq!(vtune_lines(&[(8, 5)], 12), [info(12, 5)]);
+        assert!(vtune_lines(&[], 12).is_empty());
+    }
 }

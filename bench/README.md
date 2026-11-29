@@ -418,7 +418,11 @@ tools/remote.py --pull perf.data perf record -o perf.data target/release/x2 --ji
 With `--jit-perf` the JIT describes its code to the profiler (docs/contracts/jit.md §10.5
 "Profiler hooks"): on Linux, `perf record -k mono` then `perf inject -j -i perf.data -o jit.data`
 names trace frames in `perf report`; `--jit-perf=map` writes `/tmp/perf-<pid>.map`, which
-`perf report` reads without inject.
+`perf report` reads without inject. Under VTune no flag is needed: it sets
+`INTEL_JIT_PROFILER64` in what it launches, and x2 then reports its traces and baseline functions
+to it (`--jit-perf=vtune`, module `x2-jit`, source view on the IR listings in `/tmp/x2-jit-<pid>/`),
+workers of harnesses such as `micro.py` included:
+`vtune -collect hotspots -knob sampling-mode=hw -r r1 -- python3 corpus/tools/micro.py`.
 
 A run there that records into a synced file such as `bench/history.jsonl` changes only the box's
 copy, and the next sync puts the local one back. Add `--pull bench/history.jsonl` to the same call to

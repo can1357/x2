@@ -141,7 +141,14 @@ pub enum JitPerf {
     Jitdump,
     /// `--jit-perf=map`: `/tmp/perf-<pid>.map` symbol lines (`perf report` without inject).
     Map,
+    /// `--jit-perf=vtune`, the default when [`VTUNE_COLLECTOR`] is set: each region reported
+    /// to VTune's JIT profiling collector, with line tables into per-trace IR listings.
+    Vtune,
 }
+
+/// The variable naming VTune's JIT profiling collector library, which VTune sets in the
+/// processes it launches; the command line defaults to [`JitPerf::Vtune`] when it is set.
+pub const VTUNE_COLLECTOR: &str = "INTEL_JIT_PROFILER64";
 
 /// Where `--record` writes the recorder's text (docs/contracts/jit.md §5).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -201,7 +208,7 @@ pub struct VmConfig {
     /// `--jit-dump=ir,asm,bc,trace`: [`JIT_DUMP_IR`] | [`JIT_DUMP_ASM`] | [`JIT_DUMP_BC`] |
     /// [`JIT_DUMP_TRACE`].
     pub jit_dump: u8,
-    /// `--jit-perf[=jitdump|map]`: profiler hooks ([`JitPerf`]).
+    /// `--jit-perf[=jitdump|map|vtune]`: profiler hooks ([`JitPerf`]).
     pub jit_perf: JitPerf,
     /// `--jit-hotloop=N`: taken back edges of one loop header before the JIT records it
     /// (with `jit`; replaces `hot_loop`).

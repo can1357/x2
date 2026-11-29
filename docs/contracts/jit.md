@@ -1019,7 +1019,7 @@ now; a loop that runs past 4056 passes during an import is traced.
   `rbp`, the spill base found by decoding forward and counting rsp's changes) to the Rust code
   that entered it, or past `x2_jit_enter_direct` to the threaded driver, and from a baseline
   activation to what its trampoline or direct entry returns to (`None` when it cannot tell).
-- **Profiler hooks** (`jit::perf`, `--jit-perf[=jitdump|map]`, never read by any decision).
+- **Profiler hooks** (`jit::perf`, `--jit-perf[=jitdump|map|vtune]`, never read by any decision).
   `jitdump` (the default) writes `/tmp/jit-<pid>.dump` (Linux jitdump format, native byte
   order, timestamps from `CLOCK_UPTIME_RAW` on macOS and `CLOCK_MONOTONIC` elsewhere, the
   clocks samply and `perf record -k mono` use; on Linux the file's first page stays mapped
@@ -1031,8 +1031,14 @@ now; a loop that runs past 4056 passes during an import is traced.
   note at its offset: its IR instruction, else its bytecode, else its region). Samply marker
   spans go to `/tmp/marker-<pid>.txt` (`start end name`): each recording from its start to its
   install (`record trace N: ...`) or abort (`abort at pc P: reason`), and each flush. `map`
-  appends `start size name` lines to `/tmp/perf-<pid>.map` instead. A forked child reopens the
-  files under its own pid.
+  appends `start size name` lines to `/tmp/perf-<pid>.map` instead. `vtune`, the command line's
+  default when `INTEL_JIT_PROFILER64` is set (VTune sets it in the processes it launches, so
+  harness workers inherit it), loads the collector library it names as ittapi's
+  `jitprofiling.c` does (`NotifyEvent`, then `Initialize`, which must report
+  `iJIT_SAMPLING_ON`) and reports the same regions with
+  `iJVM_EVENT_TYPE_METHOD_LOAD_FINISHED_V2`: module `x2-jit`, the title, and a line table into
+  the same listing files (VTune's entries end their ranges); nothing without the library. A
+  forked child reopens the files, and reloads the collector, under its own pid.
 
 ### 10.5.1 Several threads (docs/design/threads.md §7)
 
