@@ -32,7 +32,7 @@ import { spawn, spawnSync, startupEnv } from "internal:bun/spawn";
 import { Terminal } from "internal:bun/terminal";
 import { TOML } from "internal:bun/toml";
 import { Transpiler } from "internal:bun/transpiler";
-import { fileURLToPath, nanoseconds, pathToFileURL } from "internal:bun/utilities";
+import { escapeHTML, fileURLToPath, nanoseconds, pathToFileURL } from "internal:bun/utilities";
 import { MAX_PATH_BYTES, which as findExecutable } from "internal:bun/which";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
@@ -162,7 +162,7 @@ function getMain(): unknown {
 
 export {
 	$, CryptoHasher, deepEquals,
-	file, fileURLToPath, Glob, hash,
+	escapeHTML, file, fileURLToPath, Glob, hash,
 	JSONL, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
 	resolveSync, semver, serve, SHA256, spawn, spawnSync,
 	stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, write,
@@ -187,6 +187,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["color", value(true, true, color)],
 	["deepEquals", value(true, true, deepEquals)],
 	["env", value(false, true, env)],
+	["escapeHTML", value(true, true, escapeHTML)],
 	["file", value(true, true, file)],
 	["fileURLToPath", value(true, true, fileURLToPath)],
 	["gc", value(true, true, gc)],

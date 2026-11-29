@@ -82,3 +82,10 @@ export function pathToFileURL(input?: unknown): URL {
 	if (windows && path.startsWith("//")) return new URL(`file:${path}`);
 	return new URL(`file://${path.startsWith("/") ? "" : "/"}${path}`);
 }
+
+const htmlEntities: Record<string, string> = { '"': "&quot;", "&": "&amp;", "'": "&#x27;", "<": "&lt;", ">": "&gt;" };
+
+/** Convert input to a string, then escape the five HTML metacharacters. */
+export function escapeHTML(input?: unknown, _unused?: unknown): string {
+	return `${input}`.replace(/["&'<>]/g, (c) => htmlEntities[c]);
+}
