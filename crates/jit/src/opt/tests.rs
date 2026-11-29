@@ -2063,3 +2063,79 @@ fn differential_single_passes() {
         ],
     );
 }
+
+/// A `bool` select of two sign tests of one float, `c ? x <= 0 : 0 <= x` (either order, or
+/// `<` for both), tests the sign of the selected `-x` or `x` once; mixed predicates and ints
+/// (whose negation overflows) keep their compares.
+const SIGN_SELECTS: &str = "k K004 flt KFLT 0x0
+k K006 flt KFLT 0x8000000000000000
+k K008 int KINT 0
+";
+
+fn sign_selects() -> String {
+    trace(
+        SIGN_SELECTS,
+        "0002 > flt SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+0004 > int SLOAD #2 #0x1
+0005 bool CMPLT 0003 K004
+0006 bool CMPLE 0002 K004
+0007 bool CMPLE K004 0002
+0008 nil CARG 0006 0007
+0009 bool SELECT 0005 0008
+0010 bool CMPLT K006 0002
+0011 bool CMPLT 0002 K006
+0012 nil CARG 0010 0011
+0013 bool SELECT 0005 0012
+0014 nil CARG 0006 0010
+0015 bool SELECT 0005 0014
+0016 bool CMPLE 0004 K008
+0017 bool CMPLE K008 0004
+0018 nil CARG 0016 0017
+0019 bool SELECT 0005 0018
+snap 0 ins 0020 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 4:0009 5:0013 6:0015 7:0019 ]
+",
+    )
+}
+
+#[test]
+fn selected_sign_tests_compare_once() {
+    let expected = trace(
+        SIGN_SELECTS,
+        "0002 > flt SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+0004 > int SLOAD #2 #0x1
+0005 bool CMPLT 0003 K004
+0006 bool CMPLE 0002 K004
+0007 bool CMPLE K004 0002
+0008 nil CARG 0006 0007
+0009 flt NEG 0002
+0010 nil CARG 0009 0002
+0011 flt SELECT 0005 0010
+0012 bool CMPLE K004 0011
+0013 bool CMPLT K006 0002
+0014 bool CMPLT 0002 K006
+0015 nil CARG 0013 0014
+0016 nil CARG 0002 0009
+0017 flt SELECT 0005 0016
+0018 bool CMPLT K006 0017
+0019 nil CARG 0006 0013
+0020 bool SELECT 0005 0019
+0021 bool CMPLE 0004 K008
+0022 bool CMPLE K008 0004
+0023 nil CARG 0021 0022
+0024 bool SELECT 0005 0023
+snap 0 ins 0025 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 4:0012 5:0018 6:0020 7:0024 ]
+",
+    );
+    check(&sign_selects(), &expected);
+    // NaN fails every sign test, both zeros pass `<=` and fail `<`, on either side.
+    let program = parse(&sign_selects()).expect("parses");
+    let folded = replay(&program, OptFlags::ALL);
+    for x in [f64::NAN, -f64::NAN, 0.0, -0.0, 2.5, -2.5, f64::INFINITY, f64::NEG_INFINITY] {
+        for y in [-1.0, 1.0, f64::NAN] {
+            let frame = [Value::from_f64(x).to_bits(), Value::from_f64(y).to_bits(), Value::int(0).expect("int").to_bits()];
+            assert_eq!(summary(&run(&folded, &frame)), summary(&run(&program, &frame)), "x {x} y {y}");
+        }
+    }
+}

@@ -260,6 +260,7 @@ fold_rules! {
     (F32UNPACK, F32PACK, any) => f32_round_trip;
     (F32PACK, FPMATH, any) => f32_pack_rounded;
     (SELECT, any, any) => select_known;
+    (SELECT, any, CARG) => select_sign;
     (BAND, BAND, any) => reassoc_dup;
     (BOR, BOR, any) => reassoc_dup;
     (BXOR, BXOR, any) => reassoc_bxor;
@@ -1868,6 +1869,55 @@ fn select_known(cx: &mut Fold<'_>) -> Fx {
         return Fx::Next;
     };
     Fx::Ref(if holds { pair.ref1() } else { pair.ref2() })
+}
+
+/// `SELECT c (CARG (x <= 0) (0 <= x)) ==> 0 <= SELECT c (CARG -x x)` for a float `x`, also
+/// with the arms swapped and with `<` for both: `x <= 0` is `0 <= -x` (NaN fails both, both
+/// zeros pass both), so one compare of the selected sign replaces a compare per arm and the
+/// select of their results.
+fn select_sign(cx: &mut Fold<'_>) -> Fx {
+    if cx.t() != IrType::BOOL || cx.is_phi(cx.b()) {
+        return Fx::Next;
+    }
+    let pair = cx.right();
+    // `(op, x, zero, negated)`: arm `r` is `x op 0` (negated) or `0 op x`.
+    let sign_test = |cx: &Fold<'_>, r: IrRef| {
+        if r.is_const() || cx.is_phi(r) {
+            return None;
+        }
+        let ins = cx.buf.ins(r);
+        if !matches!(ins.op(), IrOp::CMPLE | IrOp::CMPLT) {
+            return None;
+        }
+        let zero = |k: IrRef| cx.ty_of(k) == IrType::FLT && cx.raw(k).is_some_and(|raw| raw << 1 == 0);
+        let (x, y) = (ins.ref1(), ins.ref2());
+        if zero(y) && !x.is_const() {
+            Some((ins.op(), x, y, true))
+        } else if zero(x) && !y.is_const() {
+            Some((ins.op(), y, x, false))
+        } else {
+            None
+        }
+    };
+    let (Some(left), Some(right)) = (sign_test(cx, pair.ref1()), sign_test(cx, pair.ref2())) else {
+        return Fx::Next;
+    };
+    if left.0 != right.0 || left.1 != right.1 || left.3 == right.3 || cx.ty_of(left.1) != IrType::FLT {
+        return Fx::Next;
+    }
+    let (op, x, zero) = (left.0, left.1, left.2);
+    let selected = cx.emit_pure(IrOp::NEG, IrType::FLT, x, 0).and_then(|neg| {
+        let (a, b) = if left.3 { (neg, x) } else { (x, neg) };
+        let arms = cx.emit_pure(IrOp::CARG, IrType::NIL, a, b.0)?;
+        cx.emit_pure(IrOp::SELECT, IrType::FLT, cx.a(), arms.0)
+    });
+    match selected {
+        Ok(selected) => cx.set(op, zero.0, selected.0),
+        Err(error) => {
+            cx.error = Some(error);
+            Fx::Next
+        }
+    }
 }
 
 /// `(a o b) o a ==> a o b`, `(a o b) o b ==> a o b` for `BAND`/`BOR`.

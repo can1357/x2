@@ -96,6 +96,8 @@ struct Machine {
     code: Gc<Code>,
     /// The IR of the last installed trace, with its registers and spill slots.
     assembled: Option<IrBuf>,
+    /// The instruction words of the last installed trace, up to its exit stubs.
+    words: Vec<u32>,
 }
 
 impl Machine {
@@ -122,7 +124,7 @@ impl Machine {
         let f = dict::lookup(&mut vm.rt, namespace, key).expect("lookup").expect("defined");
         call::call_python(vm, f, &[Value::int(3).expect("int")], Value::NONE).expect("f(3)");
         let code = Gc::<Function>::exact(f).expect("a function").code();
-        Self { interpreter, code, assembled: None }
+        Self { interpreter, code, assembled: None, words: Vec::new() }
     }
 
     fn engine(&mut self) -> &'static Engine {
@@ -136,6 +138,7 @@ impl Machine {
         let spec = TraceSpec { code: self.code, anchor: HEADER, kind: AnchorKind::Loop };
         let code_addr = self.code.at(0).addr() as u64;
         let mut assembled_ir = None;
+        let mut words = Vec::new();
         let id = engine.install_trace(spec, &mut |reservation, trace_id| {
             let origin = reservation.lo().addr() as u64;
             let mut ir = ir.clone();
@@ -155,6 +158,8 @@ impl Machine {
             let (assembled, exit_stubs) =
                 backend::assemble_into(&mut ir, reservation.buffer(), origin, trace_id, input)
                     .map_err(|error: AsmError| Abort(error.reason()))?;
+            let code = &reservation.buffer()[assembled.code_start..assembled.code_start + exit_stubs];
+            words = code.as_chunks::<4>().0.iter().map(|&word| u32::from_le_bytes(word)).collect();
             assembled_ir = Some(ir);
             Ok(Placed {
                 fast_exits: 0,
@@ -167,6 +172,7 @@ impl Machine {
             })
         })?;
         self.assembled = assembled_ir;
+        self.words = words;
         Ok(id)
     }
 
@@ -389,6 +395,101 @@ fn selects_keep_their_operands_under_register_pressure() {
     let text = format!("{PRELUDE}{}", pressure_selects(20));
     for (x, y, a, b) in [(1.0, -0.5, 3, -1), (-2.0, 0.25, -7, 2), (f64::NAN, 1.0, 0, 0), (0.0, -0.0, 4, 4)] {
         check(&mut machine, &text, &[flt(x), flt(y), int(a), int(b)]);
+    }
+}
+
+/// Compares of one operand pair in a row read the flags the first one set, either way
+/// round (`0012` the same condition, `0015`/`0016`/`0019` swapped, `0016` materialized),
+/// with a float zero on the left moved right (`0027`..`0031`); a select on a `bool` slot
+/// (`0021`) writes the flags, so `0024` compares again. An unused select (`0034`) emits no
+/// compare: `0037` compares (the way round of `0034`'s run) and `0040` reads its flags. The
+/// int run `0041`..`0050` reads one `cmp`.
+const FLAG_RUNS: &str = "k K004 flt KFLT 0x0
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 32 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > flt SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+0004 > int SLOAD #2 #0x1
+0005 > int SLOAD #3 #0x1
+0006 > bool SLOAD #4 #0x1
+0007 bool CMPLT 0002 0003
+0008 nil CARG 0002 0003
+0009 flt SELECT 0007 0008
+0010 flt ADD 0009 0003
+0011 nil CARG 0010 0002
+0012 flt SELECT 0007 0011
+0013 bool CMPLE 0003 0002
+0014 nil CARG 0012 0009
+0015 flt SELECT 0013 0014
+0016 bool CMPEQ 0003 0002
+0017 bool CMPNE 0002 0003
+0018 nil CARG 0015 0012
+0019 flt SELECT 0017 0018
+0020 nil CARG 0019 0009
+0021 flt SELECT 0006 0020
+0022 bool CMPLT 0003 0002
+0023 nil CARG 0021 0019
+0024 flt SELECT 0022 0023
+0025 bool CMPLE K004 0002
+0026 nil CARG 0024 0021
+0027 flt SELECT 0025 0026
+0028 bool CMPLE 0002 K004
+0029 bool CMPLT K004 0002
+0030 nil CARG 0027 0024
+0031 flt SELECT 0029 0030
+0032 bool CMPLT 0002 0003
+0033 nil CARG 0002 0003
+0034 flt SELECT 0032 0033
+0035 bool CMPLE 0003 0002
+0036 nil CARG 0031 0027
+0037 flt SELECT 0035 0036
+0038 bool CMPEQ 0002 0003
+0039 nil CARG 0037 0031
+0040 flt SELECT 0038 0039
+0041 bool CMPLT 0004 0005
+0042 nil CARG 0004 0005
+0043 int SELECT 0041 0042
+0044 bool CMPLE 0005 0004
+0045 nil CARG 0043 0005
+0046 int SELECT 0044 0045
+0047 bool CMPEQ 0004 0005
+0048 bool CMPNE 0005 0004
+0049 nil CARG 0046 0004
+0050 int SELECT 0048 0049
+snap 1 ins 0051 pc 1 top 32 depth 0 flags 0 count 0 mcofs 0 [ 8:0009 9:0012 10:0015 11:0016 12:0019 13:0024 14:0027 15:0028 16:0031 17:0037 18:0040 19:0043 20:0046 21:0047 22:0050 ]
+0051 > nil NE 0004 0005
+snap 2 ins 0052 pc 2 top 32 depth 0 flags 0 count 0 mcofs 0 [ 8:0009 9:0012 10:0015 11:0016 12:0019 13:0024 14:0027 15:0028 16:0031 17:0037 18:0040 19:0043 20:0046 21:0047 22:0050 ]
+";
+
+#[test]
+fn compares_of_one_pair_share_the_flags() {
+    let mut machine = Machine::new();
+    let text = format!("{PRELUDE}{FLAG_RUNS}");
+    let floats = [
+        (1.0, 2.0),
+        (2.0, 1.0),
+        (3.5, 3.5),
+        (0.0, -0.0),
+        (-0.0, 0.0),
+        (-1.0, 0.0),
+        (f64::NAN, 1.0),
+        (1.0, -f64::NAN),
+        (f64::NAN, f64::NAN),
+        (f64::NEG_INFINITY, f64::INFINITY),
+    ];
+    for &(x, y) in &floats {
+        for (a, b) in [(1, 2), (2, 1), (-3, -3)] {
+            for p in [Value::TRUE, Value::FALSE] {
+                check(&mut machine, &text, &[flt(x), flt(y), int(a), int(b), p.to_bits()]);
+            }
+        }
+    }
+    // `fcmp` (register or `#0.0`, double): the heads `0009`, `0024`, `0027` and `0037`.
+    #[cfg(target_arch = "aarch64")]
+    {
+        let fcmps = machine.words.iter().filter(|&&w| w & 0xffe0_fc17 == 0x1e60_2000).count();
+        assert_eq!(fcmps, 4, "one fcmp per run");
     }
 }
 

@@ -21,6 +21,7 @@
 //! (`kind - 16`), compared with `cmn`; floats do not set carry when `cmn` adds 15 to
 //! the sign-extended top 17 bits.
 
+mod flags;
 mod image;
 
 use abi::{FrameInfo, FrameKind};
@@ -114,6 +115,8 @@ pub struct Arm64<'a> {
     call_literals: Vec<(u64, u64)>,
     /// An encoding error of an infallible emission (a backend bug), reported at the end.
     error: Option<AsmError>,
+    /// Each compare's run of compares of its operand pair ([`flags`]), by ref.
+    flag_links: Vec<flags::FlagLink>,
 }
 
 /// The assembler error for an encoder error.
@@ -191,6 +194,7 @@ impl<'a> Arm64<'a> {
             const_literals: Vec::new(),
             call_literals: Vec::new(),
             error: None,
+            flag_links: Vec::new(),
         }
     }
 
@@ -479,6 +483,7 @@ impl Backend for Arm64<'_> {
     fn setup(cx: &mut Asm<'_, Self>, nexits: u32) -> Result<(), AsmError> {
         let stubs = nexits + 1;
         cx.be.step_exit = nexits;
+        cx.be.flag_links = flags::links(cx.ir);
         for k in cx.ir.iter_consts() {
             let op = cx.ir.op(k);
             let raw = match op {
@@ -1535,8 +1540,9 @@ fn fpmath(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
 }
 
 /// `SELECT c (CARG a b)`: `csel`/`fcsel` of `a` and `b` on the flags of the condition. A
-/// `CMPEQ`/`CMPNE`/`CMPLT`/`CMPLE` nothing else needs is fused: its own compare sets them
-/// and the select takes the condition `compare_value` would materialize (unordered floats
+/// `CMPEQ`/`CMPNE`/`CMPLT`/`CMPLE` is fused ([`flags::fused_condition`]): its own compare
+/// sets them, unless an earlier compare of the pair left them ([`compare_flags`]), and the
+/// select takes the condition `compare_value` would materialize (unordered floats
 /// included); any other `bool` is tested against zero. Every operand is allocated before
 /// the code is emitted, each register kept from the allocations after it: an eviction
 /// there would reload below the select, and nothing may run between compare and select.
@@ -1559,32 +1565,11 @@ fn select(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let left = value(cx, a, &mut held)?;
     let right = if b == a { left } else { value(cx, b, &mut held)? };
     let cond = ins.ref1();
-    let (holds, compare) = match fusable_value(cx, cond).and_then(|c| Some((c, c.op().predicate()?))) {
-        Some((cmp, op)) if cx.ir.ty(cmp.ref1()).is_fp() => {
-            let x = cx.alloc1(cmp.ref1(), FPRS.minus(held))?;
-            let y = if konst(cx.ir, cmp.ref2()) == Some(0) {
-                None
-            } else {
-                Some(fpr(cx.alloc1(cmp.ref2(), FPRS.minus(held).without(x))?))
-            };
-            (fp_fail(op).invert(), enc::fcmp(false, fpr(x), y))
-        }
-        Some((cmp, op)) => {
-            let x = cx.alloc1(cmp.ref1(), GPRS.minus(held))?;
-            let word = if let Some(word) =
-                konst(cx.ir, cmp.ref2()).and_then(|k| addsub_imm(true, true, Gpr::ZR, gpr(x), k))
-            {
-                word
-            } else {
-                let y = cx.alloc1(cmp.ref2(), GPRS.minus(held).without(x))?;
-                enc::cmp(Width::X, gpr(x), gpr(y), Shift::Lsl, 0).map_err(asm_error)?
-            };
-            (int_fail(op, false).invert(), word)
-        }
-        None => {
-            let c = cx.alloc1(cond, GPRS.minus(held))?;
-            (Cond::Ne, enc::cmp_imm(Width::W, gpr(c), 0, false).map_err(asm_error)?)
-        }
+    let (holds, compare) = if let Some((cmp, op)) = flags::fused_condition(cx.ir, ins, cx.fuseref) {
+        compare_flags(cx, r, cmp, op, held)?
+    } else {
+        let c = cx.alloc1(cond, GPRS.minus(held))?;
+        (Cond::Ne, Some(enc::cmp_imm(Width::W, gpr(c), 0, false).map_err(asm_error)?))
     };
     if fp {
         let (left, right) = (left.unwrap_or_default(), right.unwrap_or_default());
@@ -1600,7 +1585,7 @@ fn select(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
             holds,
         ))?;
     }
-    cx.be.emit(Ok(compare))
+    compare.map_or(Ok(()), |word| cx.be.emit(Ok(word)))
 }
 
 /// The plain 4-byte `XLOAD` `r` that only `F32UNPACK` reads, when nothing between them
@@ -2882,26 +2867,52 @@ const fn fp_fail(op: IrOp) -> Cond {
 /// Materialize a Python numeric predicate without an exit when its truth changes.
 fn compare_value(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, op: IrOp) -> Result<(), AsmError> {
     let dst = gpr(cx.dest(r, GPRS)?);
-    let (a, b) = (ins.ref1(), ins.ref2());
-    if cx.ir.ty(a).is_fp() {
-        let left = cx.alloc1(a, FPRS)?;
-        let right = if konst(cx.ir, b) == Some(0) {
+    let (holds, compare) = compare_flags(cx, r, ins, op, RegSet::EMPTY)?;
+    cx.be.emit(enc::cset(Width::W, dst, holds))?;
+    compare.map_or(Ok(()), |word| cx.be.emit(Ok(word)))
+}
+
+/// The flags of compare `r` (a materialized `CMPxx` `cmp` with predicate `op`, or a
+/// `SELECT` fusing it) as the condition that holds when the compare does, with the
+/// `cmp`/`fcmp` to emit before their reader: none when an earlier compare of the pair is
+/// sure to leave them ([`flags`]), else one the way round of its run. Operands are
+/// allocated outside `held`.
+fn compare_flags(
+    cx: &mut Cx<'_, '_>,
+    r: IrRef,
+    cmp: IrIns,
+    op: IrOp,
+    held: RegSet,
+) -> Result<(Cond, Option<u32>), AsmError> {
+    let (x, y, op) = flags::fused_operands(cx.ir, cmp, op);
+    let (x, y, op) = if flags::link(cx, r).swapped {
+        (y, x, op.swapped().unwrap_or(op))
+    } else {
+        (x, y, op)
+    };
+    let fp = cx.ir.ty(x).is_fp();
+    let holds = if fp { fp_fail(op) } else { int_fail(op, false) }.invert();
+    if flags::flags_ready(cx, r) {
+        return Ok((holds, None));
+    }
+    let word = if fp {
+        let left = cx.alloc1(x, FPRS.minus(held))?;
+        let right = if konst(cx.ir, y) == Some(0) {
             None
         } else {
-            Some(fpr(cx.alloc1(b, FPRS.without(left))?))
+            Some(fpr(cx.alloc1(y, FPRS.minus(held).without(left))?))
         };
-        cx.be.emit(enc::cset(Width::W, dst, fp_fail(op).invert()))?;
-        return cx.be.emit(Ok(enc::fcmp(false, fpr(left), right)));
-    }
-    let left = cx.alloc1(a, GPRS)?;
-    let cmp = if let Some(word) = konst(cx.ir, b).and_then(|k| addsub_imm(true, true, Gpr::ZR, gpr(left), k)) {
-        word
+        enc::fcmp(false, fpr(left), right)
     } else {
-        let right = cx.alloc1(b, GPRS.without(left))?;
-        enc::cmp(Width::X, gpr(left), gpr(right), Shift::Lsl, 0).map_err(asm_error)?
+        let left = cx.alloc1(x, GPRS.minus(held))?;
+        if let Some(word) = konst(cx.ir, y).and_then(|k| addsub_imm(true, true, Gpr::ZR, gpr(left), k)) {
+            word
+        } else {
+            let right = cx.alloc1(y, GPRS.minus(held).without(left))?;
+            enc::cmp(Width::X, gpr(left), gpr(right), Shift::Lsl, 0).map_err(asm_error)?
+        }
     };
-    cx.be.emit(enc::cset(Width::W, dst, int_fail(op, false).invert()))?;
-    cx.be.emit(Ok(cmp))
+    Ok((holds, Some(word)))
 }
 
 /// The compare guards and `ABC` (LuaJIT `asm_comp`): `cmp`/`fcmp` and a branch to the exit
