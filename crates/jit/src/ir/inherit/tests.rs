@@ -124,6 +124,7 @@ fn yield_from_exit() -> ExitSnapshot {
         top: TOP,
         frames: Vec::new(),
         entries: Vec::new(),
+        typed: Vec::new(),
         sunk: vec![
             SunkRecord {
                 kind: SunkKind::Tuple(2),

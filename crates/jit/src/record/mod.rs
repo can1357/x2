@@ -823,6 +823,10 @@ pub struct Recorder {
     parent_headers: Vec<(IrRef, Field, u64)>,
     /// Inline field identities proven across the direct edge, in the child trace's SSA.
     parent_children: Vec<(IrRef, u16, IrRef)>,
+    /// A side trace's loop-frame slots whose type its parent exit fixed (the exit writes them
+    /// boxed as that type): their first loads need no type check. Dropped once the frame
+    /// may have changed under the trace (a `CALLG`, a collecting publication).
+    parent_types: Vec<(usize, IrType)>,
     /// The instruction being recorded has emitted a store or a call that may store: a guard
     /// emitted now would exit to the instruction's start with that effect done.
     stored: bool,
@@ -1097,6 +1101,7 @@ impl Recorder {
             identity_guards: Vec::new(),
             parent_headers: Vec::new(),
             parent_children: Vec::new(),
+            parent_types: Vec::new(),
             stored: false,
             inner_group: None,
             split_count: None,
@@ -1226,6 +1231,7 @@ impl Recorder {
             let exit_pc = snapshot.pc;
             return self.seed_generators(vm, &records, exit_pc).map(Some);
         }
+        self.parent_types = snapshot.typed.iter().map(|&(slot, t)| (slot as usize, t)).collect();
         if snapshot.frames.is_empty() {
             return Ok(None);
         }
@@ -2090,7 +2096,12 @@ impl Recorder {
             self.put(index, loaded);
             return self.unbox(index, loaded, value);
         }
-        let loaded = self.emit(IrOp::SLOAD, t.guarded(), lit, SLOAD_TYPECHECK)?;
+        let parent = self.parent_types.iter().any(|&(slot, ty)| slot == index && ty == t);
+        let loaded = if parent {
+            self.emit(IrOp::SLOAD, t, lit, SLOAD_PARENT)?
+        } else {
+            self.emit(IrOp::SLOAD, t.guarded(), lit, SLOAD_TYPECHECK)?
+        };
         self.put(index, loaded);
         Ok(if is_kpri(t) { IrBuf::kpri(t) } else { loaded })
     }
@@ -3137,6 +3148,7 @@ impl Recorder {
     /// Drops every slot ref (after `CALLG`, which may write any slot): later reads `SLOAD`
     /// again.
     pub fn forget_slots(&mut self) {
+        self.parent_types.clear();
         self.slots.clear();
     }
 
@@ -3238,6 +3250,8 @@ impl Recorder {
             return;
         }
         if !crate::helpers::collecting_publication(ins) { return; }
+        // A collection may clear a JS fixed slot: its next load checks its tag again.
+        self.parent_types.clear();
         let code = self.start.code;
         let Some(sets) = code.js_local_sets() else { return };
         let pc = crate::ir::snap::published_pc(&self.ir, r);

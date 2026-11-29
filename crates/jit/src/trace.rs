@@ -208,6 +208,11 @@ pub struct ExitSnapshot {
     /// its ancestors'): a side trace's head clears the ones it does not use itself, so the
     /// conservative scan of the spill area keeps no dead object of the parent alive.
     pub spill_top: u16,
+    /// The loop frame's slots this guard exit leaves holding a value of a known IR type: the
+    /// int, float and heap entries it restores, and the slots the trace loaded with a type
+    /// check before it and leaves as they were. A side trace's first loads of them need no
+    /// type check ([`crate::asm::snap::exit_snapshots`]).
+    pub typed: Vec<(u32, crate::ir::IrType)>,
 }
 
 /// The largest margin collections clear above the high-water mark (2 KB;

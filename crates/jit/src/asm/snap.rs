@@ -615,6 +615,7 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
     let taken = exit_targets(ir);
     let renames = &Renames::new(ir);
     let mut out = Vec::with_capacity(ir.snaps().len());
+    let loads = checked_loads(ir);
     for (n, snap) in ir.snaps().iter().enumerate() {
         let snapno = n as u32;
         // A snapshot no exit leaves through has no locations (nothing allocated it).
@@ -633,6 +634,7 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
             generators: Vec::new(),
             stores: Vec::new(),
             spill_top: 0,
+            typed: Vec::new(),
         };
         // Every object the exit materialises (its SINK entries' and the sunk objects they
         // refer to), in record order.
@@ -714,6 +716,9 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
             // A running exit's innermost generator runs its call: it resumes after it.
             innermost.suspend = callee.ret_pc;
         }
+        if taken && exit.kind == ExitKind::Guard && exit.generators.is_empty() {
+            exit.typed = typed_slots(ir, snap.ins, &exit, &loads);
+        }
         // The records live as long as the trace: they keep no growth slack.
         exit.entries.shrink_to_fit();
         exit.frames.shrink_to_fit();
@@ -721,6 +726,62 @@ pub fn exit_snapshots(ir: &IrBuf) -> Result<Vec<ExitSnapshot>, AsmError> {
         out.push(exit);
     }
     Ok(out)
+}
+
+/// The typed loads of frame slots (`SLOAD` of an int, a float or a heap kind, type-checked or
+/// of a parent-typed slot), by ref: none when the trace runs a `CALLG`, whose interpreter
+/// step may write any slot.
+fn checked_loads(ir: &IrBuf) -> Vec<(IrRef, u32, IrType)> {
+    use crate::ir::ops::{SLOAD_INTS, SLOAD_PARENT, SLOAD_TYPECHECK};
+    let mut out = Vec::new();
+    for r in ir.inst_refs() {
+        let ins = ir.ins(r);
+        match ins.op() {
+            IrOp::CALLG => return Vec::new(),
+            IrOp::SLOAD
+                if ins.op2 & (SLOAD_TYPECHECK | SLOAD_PARENT) != 0
+                    && ins.op2 & SLOAD_INTS == 0
+                    && (matches!(ins.t.base(), IrType::INT | IrType::FLT) || ins.t.base().is_heap()) =>
+            {
+                out.push((r, u32::from(ins.op1), ins.t.base()));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// [`ExitSnapshot::typed`] of the exit `exit` whose snapshot covers refs from `ins`: its
+/// loop-frame entries of an int, float or heap type, and the `loads` before it of slots it
+/// does not restore (the frame still holds what was loaded).
+fn typed_slots(ir: &IrBuf, ins: IrRef, exit: &ExitSnapshot, loads: &[(IrRef, u32, IrType)]) -> Vec<(u32, IrType)> {
+    let floor = exit.frames.first().map_or(u32::MAX, |frame| frame.base_slot);
+    let mut out: Vec<(u32, IrType)> = exit
+        .entries
+        .iter()
+        .filter(|entry| entry.slot < floor && !matches!(entry.loc, Loc::Sunk(_) | Loc::Const(_)))
+        .filter_map(|entry| {
+            let t = match entry.ty {
+                BoxType::Int => IrType::INT,
+                BoxType::Float => IrType::FLT,
+                BoxType::Ptr(kind) => IrType::of_heap_kind(kind)?,
+                _ => return None,
+            };
+            Some((entry.slot, t))
+        })
+        .collect();
+    for &(r, slot, t) in loads {
+        if r < ins
+            && slot < floor
+            && !exit.entries.iter().any(|entry| entry.slot == slot)
+            && !out.iter().any(|&(s, _)| s == slot)
+        {
+            out.push((slot, t));
+        }
+    }
+    let _ = ir;
+    out.shrink_to_fit();
+    out
 }
 
 /// The [`StoreRecord`] of the deferred-store entry `entry` of exit `snapno` (jit-ir.md §5.10):

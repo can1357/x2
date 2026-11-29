@@ -278,6 +278,11 @@ written: the collector and every reader respect live tops (codegen.md §1.3.1), 
 sets (§1.3.2) are exact per instruction. Fixed slots `0..nlocals` are always live
 (introspection reads them).
 
+An exit's `ExitSnapshot::typed` lists the loop-frame slots the trace loaded with a type check
+and whose boxed values the exit writes back with that type (empty when the trace calls
+Python): a side trace grown from the exit reads them without checking the type again
+(jit-ir.md §5.9).
+
 Exceptions inside traced code: a guard that cannot hold (e.g. a type guard before a raising
 operation) exits; the interpreter raises at the right PC with the right traceback. Compiled
 code itself never unwinds: slow paths return `ERR` (D3), and the trace exits to the PC whose

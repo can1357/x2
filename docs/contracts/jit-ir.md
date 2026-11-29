@@ -1213,6 +1213,11 @@ frame's) stays the side trace's `BASE`, so slot numbers mean the same thing in b
     not use this rule. The head still writes the boxed values and snapshots still
     reconstruct the virtual frames; an interpreter observation is never proof.
   - The recorder's `max_top`/`max_frames` include the seeded frames.
+  - The parent's exit also lists the loop-frame slots whose type its own checked loads
+    fixed (`ExitSnapshot::typed`; none when the parent calls Python). The child's first loads
+    of those slots are unchecked `SLOAD_PARENT` of that type, until its first `CALLG` or
+    collecting publication, which may change the frame under it: the side trace does not pay
+    again for a type check its parent already made.
 - **Room.** A patched side trace is entered by a branch from its parent's exit, so no entry
   check of its own runs. Installing it must widen the room check of its root trace, and so of
   every entry into the tree, to cover the side trace's `max_top` and `max_frames`. The engine
