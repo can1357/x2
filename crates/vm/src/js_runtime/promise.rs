@@ -287,7 +287,31 @@ pub(super) fn await_value(vm: &mut VmThread, value: Value, driver: Value) -> PyR
     if super::is_primitive(value) {
         return deliver_await(vm, driver, true, value);
     }
-    let awaited = if is_exact(&vm.rt, value) { value } else { asyncfn::to_promise(vm, value)? };
+    if is_exact(&vm.rt, value) {
+        return push(vm, value, ReactionKind::AwaitValue, driver, u, u);
+    }
+    if !asyncfn::is_python_awaitable(vm, value)
+        && (is_promise(&vm.rt, value) || coro::native_send(vm, value).is_none())
+    {
+        // `PromiseResolve` of an object: one `then` read decides a promise that is already
+        // fulfilled or rejected, whose reaction job carries the outcome by itself.
+        let Ok(then) = lookup_then(vm, value) else {
+            let reason = caught(vm)?;
+            return deliver_await(vm, driver, false, reason);
+        };
+        if !is_callable(&vm.rt, then) {
+            return deliver_await(vm, driver, true, value);
+        }
+        return abi::rooted(&mut vm.rt, 2, |rt, roots| {
+            roots.set(0, then);
+            let vm = vm_of(rt);
+            let p = new_promise(vm)?;
+            roots.set(1, p);
+            enqueue_thenable(vm, p, value, roots[0])?;
+            push(vm, roots[1], ReactionKind::AwaitValue, driver, u, u)
+        });
+    }
+    let awaited = asyncfn::to_promise(vm, value)?;
     push(vm, awaited, ReactionKind::AwaitValue, driver, u, u)
 }
 

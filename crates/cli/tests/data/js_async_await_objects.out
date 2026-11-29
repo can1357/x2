@@ -1,0 +1,36 @@
+plain start
+plain got itself
+plain tick 1
+plain tick 2
+plain tick 3
+inert start
+inert got itself
+inert tick 1
+inert tick 2
+inert tick 3
+throwing start
+throwing threw then getter
+throwing tick 1
+throwing tick 2
+throwing tick 3
+counted start
+counted got itself
+counted tick 1
+counted tick 2
+counted tick 3
+thenable start
+thenable called
+thenable tick 1
+thenable tick 2
+thenable got adopted
+thenable tick 3
+sub start
+sub tick 1
+sub tick 2
+sub tick 3
+sub got 7
+item 1:true
+item gen threw then getter
+thenable called
+item adopted
+total 44850 reads 4
