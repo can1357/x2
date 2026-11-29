@@ -3723,7 +3723,7 @@ unsafe extern "C" fn make_function(
         ),
     ] {
         if spec.inputs.contains(flag) {
-            vm::function::set_field(vm, function, field, window[offset]);
+            vm::function::init_field(&vm.rt, function, field, window[offset]);
             offset += 1;
         }
     }
@@ -3734,7 +3734,7 @@ unsafe extern "C" fn make_function(
         let Ok(closure) = tuple::from_slice(&mut vm.rt, &window[offset..offset + cells]) else {
             return Value::ERR.to_bits();
         };
-        vm::function::set_field(vm, function, vm::function::FunctionField::Closure, closure);
+        vm::function::init_field(&vm.rt, function, vm::function::FunctionField::Closure, closure);
     }
     function.value(&vm.rt).to_bits()
 }
@@ -3773,7 +3773,7 @@ unsafe extern "C" fn capture_function(th: *mut Thread, code: Value, parent: Valu
     let code = Gc::<vm::code::Code>::downcast(code).expect("code constant");
     let parent = Gc::<vm::function::Function>::exact(parent).expect("frame function");
     let result = vm::function::new(vm, code, parent.globals(), parent.builtins()).map(|function| {
-        vm::function::set_field(vm, function, vm::function::FunctionField::Closure, closure);
+        vm::function::init_field(&vm.rt, function, vm::function::FunctionField::Closure, closure);
         function.value(&vm.rt)
     });
     allocated(&mut vm.rt, result)

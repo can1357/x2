@@ -3106,7 +3106,7 @@ pub unsafe extern "C" fn make_function(th: *mut Thread, code: Value, spec: Value
         if spec.inputs.contains(flag) {
             // SAFETY: each present flag consumes one verified input slot.
             let value = unsafe { vm.rt.th.base.add(offset).read() };
-            function::set_field(vm, function, field, value);
+            function::init_field(&vm.rt, function, field, value);
             offset += 1;
         }
     }
@@ -3119,7 +3119,7 @@ pub unsafe extern "C" fn make_function(th: *mut Thread, code: Value, spec: Value
         let Ok(closure) = tuple::from_slice(&mut vm.rt, cells) else {
             return Value::ERR.to_bits();
         };
-        function::set_field(vm, function, FunctionField::Closure, closure);
+        function::init_field(&vm.rt, function, FunctionField::Closure, closure);
     }
     function.value(&vm.rt).to_bits()
 }

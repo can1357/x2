@@ -473,6 +473,14 @@ pub fn set_field(vm: &mut VmThread, function: Gc<Function>, field: FunctionField
     function.cell(field).set(&vm.rt, function, value);
 }
 
+/// Stores a value member of a function [`new`] just made, before anything used it:
+/// `MAKE_FUNCTION`'s inputs and closure. No new version and no dependency notice, which
+/// [`set_field`] gives a function code may already have specialised on (CPython's
+/// `SET_FUNCTION_ATTRIBUTE` stores the field directly too).
+pub fn init_field(rt: &Rt, function: Gc<Function>, field: FunctionField, value: Value) {
+    function.cell(field).set(rt, function, value);
+}
+
 /// `__code__ = code`: relinks the call fields and gives the function a new version.
 ///
 /// The caller has checked the free-variable count. A redirected function keeps

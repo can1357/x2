@@ -901,7 +901,7 @@ fn execute(rt: &mut Rt, args: &[Value], names: Value, execution: Execution) -> P
     // For frozendict globals the frozendict itself: `globals()` returns it.
     let function = function::new(vm, code, globals, builtins)?;
     if !closure.is_unbound() && !closure.is_none() {
-        function::set_field(vm, function, FunctionField::Closure, closure);
+        function::init_field(&vm.rt, function, FunctionField::Closure, closure);
     }
     let result = vmcall::run_with_locals(vm, function, locals)?;
     Ok(if matches!(execution, Execution::Exec) {

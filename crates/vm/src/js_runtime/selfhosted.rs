@@ -184,7 +184,7 @@ impl CallbackKernel {
         let code = crate::code::replace(vm, template.code(), &CodeReplace::default())?;
         code.add_jit_policy(JitPolicy::NATIVE_BUILTIN);
         let cloned = function::new(vm, code, template.globals(), template.builtins())?;
-        if !template.closure().is_none() { function::set_field(vm, cloned, FunctionField::Closure, template.closure()); }
+        if !template.closure().is_none() { function::init_field(&vm.rt, cloned, FunctionField::Closure, template.closure()); }
         Ok((cloned.value(&vm.rt), code))
     }
 

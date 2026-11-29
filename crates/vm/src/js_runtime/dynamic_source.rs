@@ -243,7 +243,7 @@ fn run_loaded(rt: &mut Rt, unit: Gc<Code>, globals: Value, builtins: Value, cell
         roots.set(1, function.value(&vm.rt));
         if !cells.is_empty() {
             let closure = tuple::from_slice(&mut vm.rt, cells)?;
-            function::set_field(vm, function, FunctionField::Closure, closure);
+            function::init_field(&vm.rt, function, FunctionField::Closure, closure);
         }
         let function = function.value(&vm.rt);
         call::call(&mut vm.rt, function, &[], Value::NONE)
