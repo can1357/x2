@@ -28,6 +28,7 @@ import { file, stderr, stdin, stdout, write } from "internal:bun/files";
 import { Glob } from "internal:bun/glob";
 import { hash } from "internal:bun/hash";
 import { JSONL } from "internal:bun/jsonl";
+import { SHA1, sha } from "internal:bun/legacy-hash";
 import { markdown } from "internal:bun/markdown";
 import { YAML } from "internal:bun/yaml";
 import { plugin } from "internal:bun/plugin";
@@ -172,7 +173,7 @@ export {
 	$, Archive, Cookie, CookieMap, CryptoHasher, deepEquals, deflateSync,
 	escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, inflateSync,
 	JSONL, markdown, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
-	resolveSync, secrets, semver, serve, SHA256, spawn, spawnSync,
+	resolveSync, secrets, semver, serve, sha, SHA1, SHA256, spawn, spawnSync,
 	stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, wrapAnsi, write,
 	YAML, zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync,
 };
@@ -187,6 +188,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["CookieMap", value(false, true, CookieMap)],
 	["CryptoHasher", value(true, true, CryptoHasher)],
 	["Glob", value(true, true, Glob)],
+	["SHA1", value(true, true, SHA1)],
 	["SHA256", value(true, true, SHA256)],
 	["JSONC", value(true, true, JSONC)],
 	["JSONL", value(true, true, JSONL)],
@@ -232,6 +234,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["revision", value(false, true, revision)],
 	["semver", value(false, true, semver)],
 	["serve", value(true, true, serve)],
+	["sha", value(true, true, sha)],
 	["sleep", value(true, true, sleep)],
 	["sleepSync", value(true, true, sleepSync)],
 	["spawn", value(true, true, spawn)],
