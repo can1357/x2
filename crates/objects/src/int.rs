@@ -298,7 +298,7 @@ impl Output {
     /// language boundary copies the immutable magnitude, never another object's GC header.
     pub fn convert(self, rt: &mut Rt, value: Value) -> PyResult<Value> {
         if matches!(self, Self::Python) && (value.is_int() || value.is_bigint())
-            || matches!(self, Self::Js(_)) && js_object(value).is_some()
+            || matches!(self, Self::Js(ty) if js_object(value).is_some() || rt.type_of(value) == ty)
         {
             return Ok(value);
         }
@@ -588,16 +588,25 @@ pub(crate) fn inline_product(rt: &mut Rt, ty: Gc<Type>, negative: bool, a: &[u64
     product_result(rt, ty, negative, capacity, |dest| { magnitude::mul(a, b, dest); })
 }
 
-/// A normalized four-word pair produces seven or eight limbs of either sign.
-pub(crate) fn product4(rt: &mut Rt, ty: Gc<Type>, negative: bool, a: &[u64; 4], b: &[u64; 4]) -> PyResult<Value> {
-    fixed_magnitude::<8>(rt, ty, negative, |dest| *dest = magnitude::mul4(a, b))
+/// A normalized four-word pair produces seven or eight limbs of either sign; one borrowed
+/// magnitude for both factors is squared.
+pub(crate) fn product4<const JS: bool>(rt: &mut Rt, ty: Gc<Type>, negative: bool, a: &[u64; 4], b: &[u64; 4]) -> PyResult<Value> {
+    if ptr::eq(a, b) {
+        return fixed_magnitude::<8, JS>(rt, ty, negative, |dest| *dest = magnitude::square4(a));
+    }
+    fixed_magnitude::<8, JS>(rt, ty, negative, |dest| *dest = magnitude::mul4(a, b))
+}
+
+/// The sum of two normalized four-limb magnitudes of one sign: four or five limbs.
+pub(crate) fn sum4<const JS: bool>(rt: &mut Rt, ty: Gc<Type>, negative: bool, a: &[u64; 4], b: &[u64; 4]) -> PyResult<Value> {
+    fixed_magnitude::<5, JS>(rt, ty, negative, |dest| *dest = magnitude::add4(a, b))
 }
 
 /// A positive square of a normalized magnitude with at least two limbs.
 pub(crate) fn js_square_words(rt: &mut Rt, ty: Gc<Type>, a: &[u64]) -> PyResult<Value> {
     debug_assert!(a.len() >= 2);
     if let Some(four) = a.as_array::<4>() {
-        return fixed_magnitude::<8>(rt, ty, false, |dest| *dest = magnitude::square4(four));
+        return fixed_magnitude::<8, true>(rt, ty, false, |dest| *dest = magnitude::square4(four));
     }
     variable_square_words(rt, ty, a)
 }
@@ -614,33 +623,35 @@ fn variable_square_words(rt: &mut Rt, ty: Gc<Type>, a: &[u64]) -> PyResult<Value
 
 /// Pack an already-reduced four-word magnitude. Small residues use the usual word cache,
 /// not a four-limb slot, while full-width residues have a constant allocation size.
-pub(crate) fn js_four_words(rt: &mut Rt, ty: Gc<Type>, negative: bool, words: [u64; 4]) -> PyResult<Value> {
+pub(crate) fn four_words<const JS: bool>(rt: &mut Rt, ty: Gc<Type>, negative: bool, words: [u64; 4]) -> PyResult<Value> {
     if words[3] | words[2] == 0 {
-        return from_limbs::<true>(rt, ty, negative, &words[..2]);
+        return from_limbs::<JS>(rt, ty, negative, &words[..2]);
     }
-    fixed_magnitude::<4>(rt, ty, negative, |dest| *dest = words)
+    fixed_magnitude::<4, JS>(rt, ty, negative, |dest| *dest = words)
 }
 
 /// Nonzero word times a normalized four-limb magnitude: the result has four
 /// or five limbs. Both the size class and the multiply width are constant.
-pub(crate) fn scaled_four_words(
+pub(crate) fn scaled_four_words<const JS: bool>(
     rt: &mut Rt, ty: Gc<Type>, negative: bool, a: &[u64; 4], word: u64,
 ) -> PyResult<Value> {
     debug_assert_ne!(word, 0);
-    fixed_magnitude::<5>(rt, ty, negative, |dest| { magnitude::mul_word(a, word, dest); })
+    fixed_magnitude::<5, JS>(rt, ty, negative, |dest| { magnitude::mul_word(a, word, dest); })
 }
 
 /// Fill a fixed-size slot whose result needs exactly `N` or `N-1` limbs,
-/// both outside the scalar forms. Only the final word determines its count.
+/// both outside the scalar forms. Only the final word determines its count. Python's `int`
+/// (not `JS`) is a plain digit type with a known value tag.
 #[inline(always)]
-fn fixed_magnitude<const N: usize>(rt: &mut Rt, ty: Gc<Type>, negative: bool,
+fn fixed_magnitude<const N: usize, const JS: bool>(rt: &mut Rt, ty: Gc<Type>, negative: bool,
     fill: impl FnOnce(&mut [u64; N])) -> PyResult<Value> {
-    let object = allocate_digits(rt, ty, size_of::<BigInt>() + size_of::<[u64; N]>())?;
+    let size = size_of::<BigInt>() + size_of::<[u64; N]>();
+    let object = if JS { allocate_digits(rt, ty, size)? } else { plain_digits(rt, ty, size)? };
     // SAFETY: the fresh object has exactly this many writable tail words; fill cannot collect.
     let dest = unsafe { &mut *object.as_ptr().add(1).cast::<[u64; N]>() };
     fill(dest);
     set_magnitude(object, negative, N - usize::from(dest[N - 1] == 0));
-    Ok(object.value(rt))
+    Ok(if JS { object.value(rt) } else { Value::heap(Kind::BigInt, object.as_ptr()) })
 }
 
 #[inline(always)]

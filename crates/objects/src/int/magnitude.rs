@@ -212,6 +212,26 @@ pub fn mul(a: &[u64], b: &[u64], mut out: &mut [u64]) -> usize {
     a.len() + b.len()
 }
 
+/// Sum of two four-limb magnitudes in five limbs.
+#[inline(always)]
+pub fn add4(a: &[u64; 4], b: &[u64; 4]) -> [u64; 5] {
+    let (s0, carry) = a[0].overflowing_add(b[0]);
+    let (s1, carry) = a[1].carrying_add(b[1], carry);
+    let (s2, carry) = a[2].carrying_add(b[2], carry);
+    let (s3, carry) = a[3].carrying_add(b[3], carry);
+    [s0, s1, s2, s3, u64::from(carry)]
+}
+
+/// `a - b` modulo 2^256 for four-limb magnitudes, and whether it borrowed (`a < b`).
+#[inline(always)]
+pub fn sub4(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
+    let (d0, borrow) = a[0].overflowing_sub(b[0]);
+    let (d1, borrow) = a[1].borrowing_sub(b[1], borrow);
+    let (d2, borrow) = a[2].borrowing_sub(b[2], borrow);
+    let (d3, borrow) = a[3].borrowing_sub(b[3], borrow);
+    ([d0, d1, d2, d3], borrow)
+}
+
 /// Fixed operands for both the boxed product and the scratch product in modular arithmetic.
 #[inline(always)]
 pub fn mul4(a: &[u64; 4], b: &[u64; 4]) -> [u64; 8] {
@@ -694,15 +714,18 @@ fn fold_high4<const N: usize>(mut low: [u64; 4], high: &[u64; N], c: u64) -> [u6
     fold4(&low, carry, c)
 }
 
-/// Reduce a dividend with one through four excess words by `2^256 - c`.
+/// Reduce a dividend of more than four words by `2^256 - c`; `None` for four or fewer.
 #[inline]
 pub fn remainder_mod4(a: &[u64], c: u64) -> Option<[u64; 4]> {
     let (low, high) = a.split_first_chunk::<4>()?;
     Some(match *high {
+        [] => return None,
         [x] => fold4(low, x, c),
         [x, y] => fold_high4(*low, &[x, y], c),
         [x, y, z] => fold_high4(*low, &[x, y, z], c),
-        _ => fold_high4(*low, high.as_array::<4>()?, c),
+        [x, y, z, w] => fold_high4(*low, &[x, y, z, w], c),
+        // Above 2^512 the residue of the upper words is the four-word high part.
+        _ => fold_high4(*low, &remainder_mod4(high, c)?, c),
     })
 }
 
@@ -952,7 +975,7 @@ mod tests {
                     let mut out = vec![0; k];
                     let n = reduce_near_radix(|| a.iter().copied(), modulus.iter().copied(), &mut out).unwrap();
                     assert_eq!(big_from_limbs(&out[..n]), big_from_limbs(&a) % &m);
-                    if k == 4 && len <= 8 {
+                    if k == 4 {
                         // Exercise each fixed-width fold, including a wrap and re-fold.
                         for top in [1, 1 << 63, u64::MAX] {
                             a[len - 1] = top;

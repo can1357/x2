@@ -158,11 +158,19 @@ pub fn truncating_integer_op(
 fn integer_fallback<const TRUNCATE: bool>(
     rt: &mut Rt, out: int::Output, op: BinOp, a: Value, b: Value,
 ) -> PyResult<Value> {
-    if op == BinOp::MatMul {
-        return Err(unsupported(rt, op, a, b));
-    }
     if let Some(result) = medium_binary::<TRUNCATE>(rt, out, op, a, b) {
         return result;
+    }
+    wide_binary::<TRUNCATE>(rt, out, op, a, b)
+}
+
+/// [`integer_fallback`] beyond the inline-digit kernels, kept out of their frame.
+#[inline(never)]
+fn wide_binary<const TRUNCATE: bool>(
+    rt: &mut Rt, out: int::Output, op: BinOp, a: Value, b: Value,
+) -> PyResult<Value> {
+    if op == BinOp::MatMul {
+        return Err(unsupported(rt, op, a, b));
     }
     if op == BinOp::Mul && a == b {
         return int::with_big(a, |x| out.big(rt, Integer::from(int::magnitude::wide_square(x.magnitude()))));
@@ -203,6 +211,7 @@ fn integer_fallback<const TRUNCATE: bool>(
 /// `+`, `-`, `*`, `//`, `%` and `** 2` on exact ints whose digits are inline: the result is
 /// computed straight into the one Python integer allocated (`int::from_fill`). `None` for
 /// other operators and for wide operands.
+#[inline(always)]
 fn medium_binary<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp, left: Value, right: Value) -> Option<PyResult<Value>> {
     // Multiplication by a single native word needs neither a second limb view nor a
     // schoolbook matrix. Powers of two are a shift of the magnitude, independent of sign.
@@ -229,7 +238,70 @@ fn medium_binary<const TRUNCATE: bool>(rt: &mut Rt, out: int::Output, op: BinOp,
     let (neg_a, a) = int::limbs(&left, &mut low_a)?;
     let (neg_b, b) = int::limbs(if square { &left } else { &right }, &mut low_b)?;
     let rhs = if square { left } else { right };
+    if let Some(b4) = b.as_array::<4>()
+        && let Some(result) = four_limb::<TRUNCATE>(rt, out, op, (left, neg_a, a), (rhs, neg_b, b4))
+    {
+        return Some(result);
+    }
     Some(magnitude_arithmetic::<TRUNCATE>(rt, out, op, (left, neg_a, a), (rhs, neg_b, b)))
+}
+
+/// `+`, `-` and `*` of two four-limb magnitudes, and `%` by a four-limb `2^256 - c`: the
+/// fixed-width kernels and constant result sizes of 256-bit field arithmetic. `None` sends
+/// any other operator or shape to [`magnitude_arithmetic`].
+#[inline(always)]
+fn four_limb<const TRUNCATE: bool>(
+    rt: &mut Rt, out: int::Output, op: BinOp, (left, neg_a, a): (Value, bool, &[u64]),
+    (right, neg_b, b): (Value, bool, &[u64; 4]),
+) -> Option<PyResult<Value>> {
+    use int::magnitude::{radix_complement4, remainder_mod4, sub_from};
+
+    let ty = out.ty(rt);
+    let result = match op {
+        BinOp::Add | BinOp::Sub => {
+            let a = a.as_array::<4>()?;
+            let neg_b = neg_b ^ (op == BinOp::Sub);
+            if neg_a == neg_b {
+                int::sum4::<TRUNCATE>(rt, ty, neg_a, a, b)
+            } else {
+                let (words, borrow) = int::magnitude::sub4(a, b);
+                let (words, negative) = if borrow {
+                    (int::magnitude::sub4(b, a).0, neg_b)
+                } else {
+                    (words, neg_a)
+                };
+                int::four_words::<TRUNCATE>(rt, ty, negative, words)
+            }
+        }
+        BinOp::Mul => int::product4::<TRUNCATE>(rt, ty, neg_a != neg_b, a.as_array::<4>()?, b),
+        BinOp::Mod => {
+            let c = radix_complement4(b)?;
+            let mut words = match *a {
+                // Only the low word can differ when a >= 2^256 - c.
+                [lo, hi, mid, top] if hi & mid & top == u64::MAX && lo >= c.wrapping_neg() => {
+                    [lo.wrapping_add(c), 0, 0, 0]
+                }
+                _ if a.len() <= 4 => {
+                    if TRUNCATE || neg_a == neg_b || a.is_empty() {
+                        return Some(out.convert(rt, left));
+                    }
+                    let mut words = [0; 4];
+                    words[..a.len()].copy_from_slice(a);
+                    words
+                }
+                _ => remainder_mod4(a, c)?,
+            };
+            // A flooring residue takes the divisor's sign: `|b| - r` for operands of mixed sign.
+            if !TRUNCATE && neg_a != neg_b && words != [0; 4] {
+                sub_from(b, &mut words, 4);
+            }
+            int::four_words::<TRUNCATE>(rt, ty, if TRUNCATE { neg_a } else { neg_b }, words)
+        }
+        _ => return None,
+    };
+    // These are the GC roots of the borrowed limbs across result allocation.
+    black_box((left, right));
+    Some(result)
 }
 
 /// Scale inline digits without expanding the boxed scalar into another limb array.
@@ -245,7 +317,7 @@ fn scale_words<const JS: bool>(
     let word = scalar.unsigned_abs();
     let ty = out.ty(rt);
     let result = if let Some(four) = words.as_array::<4>() {
-        int::scaled_four_words(rt, ty, negative, four, word)
+        int::scaled_four_words::<JS>(rt, ty, negative, four, word)
     } else {
         int::from_fill::<JS>(rt, ty, negative, words.len() + 1, |dest| {
             int::magnitude::mul_word(words, word, dest)
@@ -313,39 +385,15 @@ pub fn js_magnitude_arithmetic(
     }
     let (neg_a, a) = left.magnitude()?;
     let (neg_b, b) = right.magnitude()?;
-    let ty = left.ty();
-    if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
-        && let (Some(a), Some(b)) = (a.as_array::<4>(), b.as_array::<4>())
+    let out = int::Output::Js(left.ty());
+    let lhs = (left.value(rt), neg_a, a);
+    let rhs = right.value(rt);
+    if let Some(b4) = b.as_array::<4>()
+        && let Some(result) = four_limb::<true>(rt, out, op, lhs, (rhs, neg_b, b4))
     {
-        let result = if op == BinOp::Mul {
-            int::product4(rt, ty, neg_a != neg_b, a, b)
-        } else {
-            sum_words::<true>(rt, ty, neg_a, a, neg_b ^ (op == BinOp::Sub), b)
-        };
-        black_box((left, right));
         return Some(result);
     }
-    if op == BinOp::Mod {
-        if a.len() < b.len() {
-            return Some(Ok(left.value(rt)));
-        }
-        if let Some(c) = int::magnitude::radix_complement4(b) {
-            if let &[lo, hi, mid, top] = a {
-                // Only the low word can differ when a >= 2^256 - c.
-                if hi & mid & top != u64::MAX || lo < c.wrapping_neg() {
-                    return Some(Ok(left.value(rt)));
-                }
-                let r = i128::from(lo.wrapping_add(c));
-                return Some(int::Output::Js(ty).word(rt, if neg_a { -r } else { r }));
-            }
-            if let Some(words) = int::magnitude::remainder_mod4(a, c) {
-                return Some(int::js_four_words(rt, ty, neg_a, words));
-            }
-        }
-    }
-    let lhs = (left.value(rt), neg_a, a);
-    let rhs = (right.value(rt), neg_b, b);
-    Some(magnitude_arithmetic::<true>(rt, int::Output::Js(ty), op, lhs, rhs))
+    Some(magnitude_arithmetic::<true>(rt, out, op, lhs, (rhs, neg_b, b)))
 }
 
 /// Whether two observed integer operands fit the temporary product of [`js_product_remainder`].
@@ -380,7 +428,7 @@ pub fn js_product_remainder<const NORMALIZE: bool>(
         if NORMALIZE && negative && words != [0; 4] {
             int::magnitude::sub_from(m, &mut words, 4);
         }
-        let result = int::js_four_words(rt, ty, !NORMALIZE && negative, words);
+        let result = int::four_words::<true>(rt, ty, !NORMALIZE && negative, words);
         black_box((left, right, modulus));
         return Some(result);
     }
