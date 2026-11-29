@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_first_comparator.js.out
+
 // Each comparator and the reducer are used once: none has run when the builtin classifies it.
 const data = [];
 for (let i = 0; i < 4000; i++) data.push((i * 7919) % 4001);

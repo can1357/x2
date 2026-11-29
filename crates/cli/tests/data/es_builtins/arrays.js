@@ -1,3 +1,5 @@
+// RUN: %tiers %s
+// STDOUT: arrays.bun.out
 const t = (n, f) => { try { console.log(n, JSON.stringify(f())); } catch (e) { console.log(n, "THROW", e.name, e.message); } };
 t("toReversed", () => [1, 2, 3].toReversed());
 t("toSpliced", () => [1, 2, 3].toSpliced(1, 1, "x", "y"));

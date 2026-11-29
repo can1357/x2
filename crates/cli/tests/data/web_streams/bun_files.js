@@ -1,3 +1,6 @@
+// RUN: %tiers %s
+// STDOUT: bun_files.out
+
 import { closeSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

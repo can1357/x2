@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_bigint_signs.js.out
+
 // Comparisons of BigInts with zero and their truth, across every representation (an inline
 // word, an inline i128, inline limbs, an arbitrary-precision payload) and changes between
 // them inside one trace; two's-complement bitwise operators and shifts on multi-limb values.

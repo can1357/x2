@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_regexp_replace.js.out
+
 function check(ok, msg) { if (!ok) throw new Error(msg); }
 function sub(text, re, replacement) { return text.replace(re, replacement); }
 function repeat(n, text, re, replacement) {

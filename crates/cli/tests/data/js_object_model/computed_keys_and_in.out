@@ -1,0 +1,14 @@
+45188 297 298 299
+297 true true true
+inherited true false
+undefined false
+true false undefined 5
+1 true
+TypeError
+1
+false true false false
+TypeError
+TypeError
+TypeError
+true false true true
+undefined undefined a b € é

@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_js_const_observed.js.out
+
 // Prefix `const`s that a function writes or reaches through direct `eval`: every use,
 // folded reads elsewhere included, still sees the one binding.
 const N = 10;

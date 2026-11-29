@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: ports.out
+// ONLY: macos linux
+
 // Transfer to a worker while the main thread is blocked: the endpoint and its queue,
 // not a JS relay in the source interpreter, must travel with the serialized message.
 const { Worker, isMainThread, parentPort, MessageChannel, MessagePort, receiveMessageOnPort } = require("worker_threads");

@@ -1,0 +1,4 @@
+# RUN: %S/app.tsx
+# STDOUT: prod.out
+# ENV: X2_CODE_CACHE=0
+# ENV: NODE_ENV=production

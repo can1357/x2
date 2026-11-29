@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: terminal.out
+// ONLY: macos
+// CWD: %t
+
 // Bun.Terminal and Bun.spawn({ terminal }).
 const show = (label: string, f: () => unknown) => {
 	try {

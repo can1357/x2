@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: deep_equals.out
+// ONLY: macos
+// CWD: %t
+
 import { deepEquals } from "bun";
 
 const token = Symbol("key");

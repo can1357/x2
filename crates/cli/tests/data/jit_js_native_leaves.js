@@ -1,3 +1,6 @@
+// RUN: --jit=off --baseline=off %s
+// STDOUT: jit_js_native_leaves.js.out
+
 function check(ok, what) { if (!ok) throw new Error(what); }
 
 function numberLeaves(n, x) {

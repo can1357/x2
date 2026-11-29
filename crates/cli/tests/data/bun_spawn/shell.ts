@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: shell.out
+// ONLY: macos
+// CWD: %t
+
 import { $ } from "bun";
 
 // pi's native/vcs.js sets the cwd and ignores git's nonzero status for absent keys.

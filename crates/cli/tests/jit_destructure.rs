@@ -26,24 +26,6 @@ fn run(flags: &[&str], program: &str) -> (String, String) {
     (String::from_utf8_lossy(&output.stdout).into_owned(), stderr)
 }
 
-/// The tier combinations a program's output is checked under.
-const TIERS: [&[&str]; 6] = [
-    &["--jit=off", "--baseline=off"],
-    &["--jit=off", "--baseline=always"],
-    &["--jit=on", "--baseline=off", "--jit-hotloop=3"],
-    &["--jit=on", "--baseline=on"],
-    &["--jit=on", "--baseline=always", "--jit-hotloop=3"],
-    &["--jit=on", "--baseline=off", "--jit-hotloop=3", "--deopt-stress"],
-];
-
-/// `program` prints `expected` under every tier combination.
-fn same_everywhere(program: &str, expected: &str) {
-    for flags in TIERS {
-        let (stdout, _) = run(flags, program);
-        assert_eq!(stdout, expected, "under {flags:?}");
-    }
-}
-
 /// The IR blocks (`--jit-dump=ir`) of the loop traces recorded in the function `function`
 /// of `program`, found by their listing titles (`=== trace N loop at FUNCTION (`).
 fn loop_traces(program: &str, function: &str) -> Vec<String> {
@@ -74,28 +56,9 @@ fn loop_traces(program: &str, function: &str) -> Vec<String> {
     blocks
 }
 
-/// The first spread returns its target to the same temporary. A collection inside the
-/// spread can clear the old result slot; the second `Math.round` steps the interpreter
-/// and must write back the live target before the second spread reloads it.
-#[test]
-fn redefined_spread_result_survives_collection() {
-    let (stdout, _) = run(
-        &["--jit=on", "--jit-hotloop=3", "--gc-stress"],
-        data!("jit_spread_result.js"),
-    );
-    assert_eq!(stdout, "4000\n");
-}
-
-#[test]
-fn javascript_destructuring_and_iteration_match_node_in_every_tier() {
-    same_everywhere(data!("jit_destructure.js"), include_str!("data/jit_destructure_js.out"));
-}
-
-
 #[test]
 fn destructured_literal_is_never_made() {
     let program = data!("jit_destructure_literal.js");
-    same_everywhere(program, "986196\n658002\n");
     for block in loop_traces(program, "literal") {
         assert!(!block.contains("CALLG"), "the literal swap steps the interpreter:\n{block}");
         assert!(!block.contains("NEWLIST"), "the literal swap makes the array:\n{block}");
@@ -104,5 +67,3 @@ fn destructured_literal_is_never_made() {
         assert!(!block.contains("CALLG"), "the array's BindStart steps the interpreter:\n{block}");
     }
 }
-
-

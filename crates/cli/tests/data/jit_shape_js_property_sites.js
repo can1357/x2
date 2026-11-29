@@ -1,3 +1,14 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// RUN: --jit=off --baseline=always %s
+// RUN: --jit=on --baseline=off --jit-stress %s
+// RUN: --jit=off --baseline=off --deopt-stress %s
+// RUN: --jit=off --baseline=off --driver=match %s
+// RUN: --jit=off --baseline=off --gc-stress %s
+// STDOUT: jit_shape_js_property_sites.js.out
+
 'use strict';
 // Named property sites on class instances, object literals and builtin receivers: every case
 // warms a load, store or method-call site, then changes what the site must see (descriptors,

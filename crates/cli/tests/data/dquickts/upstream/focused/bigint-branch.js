@@ -1,3 +1,5 @@
+// RUN: --jit=off --baseline=always %s
+// STDOUT: ../../../ok.out
 function adjacent(a, b) {
     if (b === a + 1n) return true;
     return false;

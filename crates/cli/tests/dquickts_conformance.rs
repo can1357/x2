@@ -25,15 +25,15 @@
 //! - qjs `Error.prototype.stack` positions: `test_builtin.js` `test_line_column_numbers` and the
 //!   two `assert_json_error` cases of `test_json`.
 //!
-//! Implemented fixtures are the default regression suite. Remaining portable fixtures are
+//! The `fixtures` integration target discovers the runtime cases in `upstream/`. This target
+//! checks compile errors and compares JavaScript with TypeScript. Remaining portable fixtures are
 //! individually named ignored tests with a recorded blocker. Use `-- --include-ignored` to
 //! run the entire port and see the current failures without dropping any upstream checks.
 //!
-//! Cases that need direct or indirect `eval` or the `Function` constructor are in `eval/`
-//! (`eval_and_function_constructor`), so the other partitions do not depend on them.
+//! Cases that need direct or indirect `eval` or the `Function` constructor are in `eval/`,
+//! so the other partitions do not depend on them.
 //! `focused/` holds x2-authored `using`, BigInt and dynamic-source fixtures; they are not
 //! from upstream.
-//! `ts_wasm_e2e`'s `dquickts_language_fixtures` runs a subset of these fixtures.
 
 mod support;
 
@@ -41,12 +41,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-
-/// Every fixture runs with the interpreter alone and with the tracing JIT.
-const MODES: [&[&str]; 2] = [
-    &["--jit=off", "--baseline=off"],
-    &["--jit=on", "--jit-hotloop=4"],
-];
 
 /// Distinguishes scratch directories of tests running in parallel in one process.
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -147,41 +141,6 @@ fn report(what: &str, total: usize, failures: &[String]) {
     );
 }
 
-/// What a fixture's successful run looks like.
-#[derive(Clone, Copy)]
-enum Expect {
-    /// Exits with status 0 and prints `ok` last: the end of the module ran.
-    Ok,
-    /// Exits with status 0 (an unchanged synchronous upstream file prints nothing).
-    Exit0,
-}
-
-/// Runs each fixture (relative to `upstream/`) in every mode.
-fn run_fixtures(fixtures: &[&str], expect: Expect) {
-    run_fixtures_in(fixtures, expect, &MODES);
-}
-
-fn run_fixtures_in(fixtures: &[&str], expect: Expect, modes: &[&[&str]]) {
-    let root = upstream();
-    for rel in fixtures {
-        assert!(root.join(rel).is_file(), "missing fixture {rel}");
-    }
-    let jobs: Vec<(&str, &[&str])> = fixtures
-        .iter()
-        .flat_map(|rel| modes.iter().map(move |flags| (*rel, *flags)))
-        .collect();
-    let failures: Vec<String> = parallel(&jobs, |&(rel, flags)| {
-        let output = run(flags, &root.join(rel));
-        let printed_ok = String::from_utf8_lossy(&output.stdout).lines().last() == Some("ok");
-        let passed = output.status.success() && (matches!(expect, Expect::Exit0) || printed_ok);
-        (!passed).then(|| format!("{rel} {flags:?}: {}", describe(&output)))
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-    report("fixture runs", jobs.len(), &failures);
-}
-
 /// One upstream source that must not compile.
 struct Rejected {
     /// The upstream file and function the source comes from.
@@ -232,37 +191,6 @@ fn expect_syntax_errors(name: &str, cases: &[Rejected]) {
     .flatten()
     .collect();
     report("rejected sources", cases.len(), &failures);
-}
-
-/// `test_typescript.ts`: type erasure, the type grammar, TS expressions and statements,
-/// classes, parameter properties, enums, const enums and namespaces.
-#[test]
-fn typescript_parse_and_codegen() {
-    run_fixtures(
-        &[
-            "ts/type-grammar.ts",
-            "ts/asi-contextual-keywords.ts",
-            "ts/classes.ts",
-            "ts/type-erasure.ts",
-            "ts/parameter-properties.ts",
-            "ts/enums.ts",
-            "ts/namespaces.ts",
-        ],
-        Expect::Ok,
-    );
-}
-
-/// `test_typescript.ts` `test_modules`: import elision, `.js` specifiers for `.ts` files,
-/// extensionless and `.mjs` → `.mts` specifiers, cross-module enums and namespaces.
-#[test]
-fn typescript_modules() {
-    run_fixtures(&["ts/modules.ts"], Expect::Ok);
-}
-
-/// `test_typescript.ts` `test_using`: typed `using` and `await using` declarations.
-#[test]
-fn typescript_using() {
-    run_fixtures(&["ts/using.ts"], Expect::Ok);
 }
 
 /// The `assertSyntaxError` sources of `test_typescript.ts`, compiled as TypeScript.
@@ -354,42 +282,6 @@ fn javascript_and_typescript_agree() {
     );
 }
 
-/// `test_using.js`: `using` and `await using` scopes, loops, generators, errors, the
-/// contextual keyword, `DisposableStack`, `AsyncDisposableStack`, iterator disposal and
-/// `SuppressedError`.
-#[test]
-fn resource_management_upstream() {
-    run_fixtures(
-        &[
-            "using/scopes.js",
-            "using/loops.js",
-            "using/generators.js",
-            "using/await-using.js",
-            "using/disposable-stack.js",
-            "using/suppressed-error.js",
-            "using/errors.js",
-            "using/iterators.js",
-            "using/syntax.js",
-        ],
-        Expect::Ok,
-    );
-}
-
-/// x2-authored `using` fixtures: sync scopes, async disposal, exceptions, and per-iteration
-/// disposal in loops hot enough for the JIT.
-#[test]
-fn resource_management_focused() {
-    run_fixtures(
-        &[
-            "focused/using-sync.js",
-            "focused/using-async.js",
-            "focused/using-exceptions.js",
-            "focused/using-loops.js",
-        ],
-        Expect::Ok,
-    );
-}
-
 /// The `assertSyntaxError` sources of `test_using.js` `test_syntax` that keep their meaning
 /// in module code.
 #[test]
@@ -421,66 +313,6 @@ fn resource_management_compile_errors() {
     expect_syntax_errors("using_errors", &cases);
 }
 
-/// `test_builtin.js` `test_symbol`.
-#[test]
-fn builtin_symbol() {
-    run_fixtures(&["builtin/symbol.js"], Expect::Ok);
-}
-
-/// `test_bigint.js`, unchanged.
-#[test]
-fn builtin_bigint() {
-    run_fixtures(&["test_bigint.js"], Expect::Exit0);
-}
-
-#[test]
-fn baseline_bigint_branch_equality() {
-    run_fixtures_in(
-        &["focused/bigint-branch.js"],
-        Expect::Ok,
-        &[&["--jit=off", "--baseline=always"]],
-    );
-}
-
-/// `test_builtin.js`: the other built-in objects.
-#[test]
-fn builtin_runtime() {
-    run_fixtures(
-        &[
-            "builtin/property-order.js",
-            "builtin/string.js",
-            "builtin/string-search.js",
-            "builtin/generator.js",
-            "builtin/object.js",
-            "builtin/map.js",
-            "builtin/queue-microtask.js",
-            "builtin/base64-dom-exception.js",
-            "builtin/date.js",
-        ],
-        Expect::Ok,
-    );
-}
-
-/// `test_language.js`, `test_closure.js` and `test_loop.js`.
-#[test]
-fn language_runtime() {
-    run_fixtures(
-        &[
-            "language/operators.js",
-            "language/arguments.js",
-            "language/regexp-skip.js",
-            "language/labels.js",
-            "language/function-expr-name.js",
-            "language/number-literals.js",
-            "closure/closures.js",
-            "loop/loops.js",
-            "loop/for-in.js",
-            "language/object-literal.js",
-        ],
-        Expect::Ok,
-    );
-}
-
 /// The `test_language.js` sources upstream expects `eval` to reject: `test_number_literals`
 /// `0.a`, and the `test_many_bindings` redeclarations, in a small function and in one with
 /// 80 bindings (hash-indexed lookups).
@@ -507,55 +339,6 @@ fn language_compile_errors() {
     expect_syntax_errors("language_errors", &cases);
 }
 
-macro_rules! fixture {
-    ($test:ident, $file:literal) => {
-        #[test]
-        fn $test() {
-            run_fixtures(&[$file], Expect::Ok);
-        }
-    };
-    ($test:ident, $file:literal, $blocker:literal) => {
-        #[test]
-        #[ignore = $blocker]
-        fn $test() {
-            run_fixtures(&[$file], Expect::Ok);
-        }
-    };
-}
-
-fixture!(typescript_expressions, "ts/expressions.ts");
-fixture!(typescript_const_enums, "ts/const-enums.ts");
-#[test]
-fn using_async_disposable_stack() {
-    run_fixtures_in(
-        &["using/async-disposable-stack.js"],
-        Expect::Ok,
-        &[
-            &["--jit=off", "--baseline=off", "--gc-verify"],
-            &["--jit=on", "--jit-hotloop=4", "--gc-verify"],
-        ],
-    );
-}
-fixture!(builtin_function, "builtin/function.js");
-fixture!(builtin_array, "builtin/array.js");
-fixture!(builtin_string_append, "builtin/string-append.js");
-fixture!(
-    builtin_math_number,
-    "builtin/math-number.js",
-    "Number.toString uses V8's spelling for non-decimal radices"
-);
-fixture!(builtin_json, "builtin/json.js");
-fixture!(builtin_regexp, "builtin/regexp.js");
-fixture!(builtin_typed_array, "builtin/typed-array.js");
-fixture!(builtin_immutable_buffer, "builtin/immutable-array-buffer.js");
-fixture!(language_delete, "language/delete.js");
-fixture!(language_prototype, "language/prototype.js");
-fixture!(language_class, "language/class.js");
-fixture!(language_template, "language/template.js");
-fixture!(language_destructuring_spread, "language/destructuring-spread.js");
-fixture!(language_parse, "language/parse.js");
-fixture!(language_for_in_proxy, "loop/for-in-proxy.js");
-
 #[test]
 #[ignore = "the frontend deliberately supports TypeScript import-equals in modules"]
 fn typescript_rejects_import_equals() {
@@ -568,41 +351,3 @@ fn typescript_rejects_import_equals() {
         ),
     );
 }
-
-/// The upstream cases that need direct or indirect `eval` or the `Function` constructor,
-/// and x2's own dynamic-source fixture (syntax errors, shadowed `eval`, captures,
-/// completion values, global code, `Function`).
-#[test]
-fn eval_and_function_constructor() {
-    run_fixtures(
-        &[
-            "eval/ts-enum-block-scope.ts",
-            "eval/ts-direct-eval-is-javascript.ts",
-            "eval/using-scopes-eval.js",
-            "eval/closure-eval.js",
-            "eval/language-function-expr-name.js",
-            "eval/language-parse-arrow-function.js",
-            "eval/builtin-eval.js",
-            "eval/builtin-function-constructor.js",
-            "eval/builtin-string-nul.js",
-            "eval/builtin-regexp-nul.js",
-            "focused/dynamic-source.js",
-        ],
-        Expect::Ok,
-    );
-}
-fixture!(
-    eval_arrow_function,
-    "eval/closure-arrow-function.js",
-    "new.target and super in object literal methods"
-);
-fixture!(
-    eval_many_bindings,
-    "eval/language-many-bindings.js",
-    "non-strict code: `with` and direct eval `var` declarations in the caller's scope"
-);
-fixture!(
-    eval_immutable_array_buffer,
-    "eval/builtin-immutable-array-buffer.js",
-    "non-strict Function code: a failed element assignment is silent"
-);

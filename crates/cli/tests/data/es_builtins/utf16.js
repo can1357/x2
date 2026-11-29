@@ -1,3 +1,5 @@
+// RUN: %tiers %s
+// STDOUT: utf16.bun.out
 // UTF-16 string semantics: lone surrogates joined by any concatenation form one code point.
 const H = "\ud83d", L = "\ude0a", E = "😊";
 const checks = () => [

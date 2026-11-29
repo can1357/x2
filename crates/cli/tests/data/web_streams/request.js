@@ -1,3 +1,6 @@
+// RUN: %tiers %s
+// STDOUT: request.out
+
 import { METHODS } from "node:http";
 
 const url = "http://127.0.0.1:80/path/../request#hash";

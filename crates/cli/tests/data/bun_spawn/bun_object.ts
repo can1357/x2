@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: bun_object.out
+// ONLY: macos
+// CWD: %t
+
 // The Bun global and the `bun` module: members, attributes, utilities.
 import * as B from "bun";
 import BunDefault, { spawn, which, version } from "bun";

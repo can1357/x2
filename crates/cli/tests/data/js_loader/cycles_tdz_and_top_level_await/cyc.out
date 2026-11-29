@@ -1,0 +1,4 @@
+c2 body a ["a","late","Symbol(Symbol.toStringTag)"]
+ReferenceError Cannot access 'late' before initialization.
+c1 body b a
+t2 start,t2 end,t1 start,t1 end

@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_split_join_units.out
+
 // String.prototype.split with a literal separator and Array.prototype.join over strings:
 // UTF-16 units throughout, whatever width the engine stores a string in.
 

@@ -1,3 +1,6 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --jit-hotloop=4 %s
+// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_builtin.js (my_func, test_function) at 6a051e88d97c; see ../LICENSE.
 // Adapted: the Function constructor case moved to ../eval/builtin-function-constructor.js.
 import { assert, assert_throws, throw_error } from "./assert.js";

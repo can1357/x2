@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: display.out
+// ONLY: macos
+// CWD: %t
+
 import { stringWidth, stripANSI } from "bun";
 
 const prompt = "\x1b[38;2;66;153;225m❯\x1b[0m \x1b]8;;file:///work/pi\x1b\\/work/pi\x1b]8;;\x1b\\ 👩🏽‍💻";

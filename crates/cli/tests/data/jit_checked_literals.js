@@ -1,3 +1,13 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=off --baseline=always %s
+// RUN: --jit=on --baseline=off --jit-hotloop=3 %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=always --jit-hotloop=3 %s
+// RUN: --jit=on --baseline=off --jit-hotloop=3 --deopt-stress %s
+// STDOUT: jit_checked_literals.js.out
+
+// Bun's output for frozen and described sources, symbol ordering, deletes, weak probes, -0 and closes.
+
 const source = { skip: 100, a: 2, b: 3 };
 const sym = Symbol('payload');
 let reads = 0;

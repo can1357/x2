@@ -16,15 +16,13 @@ fn fixture(flags: &[&str], file: &str, args: &[&str], expected: &str) -> String 
 
 #[test]
 fn direct_and_generic_entry_rows() {
-    let run = |flags: &[&str]| fixture(flags, "js_entry_pair.js", &[], "entry pairs ok");
-    let stats = run(&["--jit=off", "--baseline=off", "--cache-stats"]);
+    let stats = fixture(&["--jit=off", "--baseline=off", "--cache-stats"],
+        "js_entry_pair.js", &[], "entry pairs ok");
     if cfg!(debug_assertions) {
         assert!(stats.lines().any(|line| line.contains("op=ITER_NEXT_NATIVE variant=js_entry_pair ")
             && line.rsplit_once("taken=").is_some_and(|(_, n)| n.parse::<u64>().is_ok_and(|n| n > 0))),
             "entry row shortcut never taken: {stats}");
     }
-    run(&["--jit=off", "--baseline=off", "--driver=match", "--step-reenter"]);
-    run(&["--jit=off", "--baseline=off", "--no-quicken"]);
 }
 
 #[test]

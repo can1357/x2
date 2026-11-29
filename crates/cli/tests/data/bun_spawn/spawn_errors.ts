@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: spawn_errors.out
+// ONLY: macos
+// CWD: %t
+
 // Argument validation and spawn failures of Bun.spawn / Bun.spawnSync.
 const show = (label: string, f: () => any) => {
 	try {

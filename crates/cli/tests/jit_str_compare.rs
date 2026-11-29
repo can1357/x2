@@ -32,41 +32,9 @@ fn run(flags: &[&str], program: &str) -> (String, String) {
     (String::from_utf8_lossy(&output.stdout).into_owned(), stderr)
 }
 
-/// The tier combinations a program's output is checked under (as `jit_trace_shapes.rs`).
-const TIERS: [&[&str]; 4] = [
-    &["--jit=off", "--baseline=off"],
-    &["--jit=on", "--baseline=off"],
-    &["--jit=on", "--baseline=on"],
-    &["--jit=on", "--baseline=on", "--jit-hotloop=3"],
-];
-
-/// `program` prints `expected` under every tier combination.
-fn same_everywhere(program: &str, expected: &str) {
-    for flags in TIERS {
-        let (stdout, _) = run(flags, program);
-        assert_eq!(stdout, expected, "under {flags:?}");
-    }
-}
-
 /// The IR listing of `program` and the trace events.
 fn ir_listing(program: &str) -> (String, String) {
     run(&["--jit=on", "--baseline=off", "--jit-dump=ir,trace"], program)
-}
-
-#[test]
-fn python_string_compares_match_cpython() {
-    same_everywhere(
-        data!("jit_str_compare.py"),
-        include_str!("data/jit_str_compare.py.out"),
-    );
-}
-
-#[test]
-fn javascript_string_compares_match_node() {
-    same_everywhere(
-        data!("jit_str_compare.js"),
-        include_str!("data/jit_str_compare.js.out"),
-    );
 }
 
 /// `a < b` is one `str_compare` (a char-table str against `"n"` compares units inline),
@@ -76,7 +44,6 @@ fn javascript_string_compares_match_node() {
 #[test]
 fn python_fused_compares_replace_their_temporaries() {
     let program = data!("jit_str_compare_shape.py");
-    same_everywhere(program, "4580 4500 27434\n");
     let (listing, log) = ir_listing(program);
     for helper in ["str_compare", "str_eq_fold", "str_eq_slice"] {
         assert!(listing.contains(helper), "missing {helper}:\n{listing}\n{log}");
@@ -92,7 +59,6 @@ fn python_fused_compares_replace_their_temporaries() {
 #[test]
 fn javascript_fused_compares_replace_their_temporaries() {
     let program = data!("jit_str_compare_shape.js");
-    same_everywhere(program, "36004\n");
     let (listing, log) = ir_listing(program);
     for helper in ["js_str_compare", "str_eq_fold", "str_eq_slice"] {
         assert!(listing.contains(helper), "missing {helper}:\n{listing}\n{log}");

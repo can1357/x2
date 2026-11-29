@@ -1,3 +1,8 @@
+# RUN: --jit=on --baseline=off --jit-hotloop=50 %s ir
+# RUN: --jit=off --baseline=off %s off
+# RUN: --jit=off --baseline=off %s bytecode
+# STDOUT: ok.out
+
 import _jit as jit
 import _x2 as code
 import sys

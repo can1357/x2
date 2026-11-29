@@ -1,0 +1,23 @@
+1000 150,150 110
+1n -16n [ 18446744073709551616n ] {
+  k: 3n,
+} Map(1) {
+  1n: 2n,
+} -5 71
+-3n -1n ff -11111111 -1n 18446744073709551615n
+bigint object true true
+true false true true false true true
+TypeError: Invalid mix of BigInt and other type in addition.
+TypeError: Conversion from 'BigInt' to 'number' is not allowed.
+TypeError: BigInt does not support >>> operator
+RangeError: Negative exponent is not allowed
+RangeError: 0 is an invalid divisor value.
+RangeError: Not an integer
+SyntaxError: Failed to parse String to BigInt
+TypeError: Invalid argument type in ToBigInt operation
+TypeError: JSON.stringify cannot serialize BigInt.
+TypeError: 'this' value must be a BigInt or BigIntObject
+RangeError: toString() radix argument must be between 2 and 36
+TypeError: function is not a constructor (evaluating 'new BigInt(1)')
+RangeError 4.5 4n
+{"a":"12n","b":["3n"]}

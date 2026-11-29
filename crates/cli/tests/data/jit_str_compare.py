@@ -1,3 +1,9 @@
+# RUN: --jit=off --baseline=off %s
+# RUN: --jit=on --baseline=off %s
+# RUN: --jit=on --baseline=on %s
+# RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+# STDOUT: jit_str_compare.py.out
+
 # String compares the tracing JIT records without temporaries: ordering of two strs (one
 # character against a constant or a char-table str, else the code-point order),
 # `x.lower() == y.lower()` and its one-sided forms, `s[a:b] == t` and `len(s[a:b])`.

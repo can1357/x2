@@ -1,0 +1,2 @@
+# RUN: --jit=off --baseline=off %S/test_bigint.js
+# RUN: --jit=on --jit-hotloop=4 %S/test_bigint.js

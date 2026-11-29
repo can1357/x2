@@ -1,0 +1,5 @@
+timeout True
+Error js boom
+(42, 42, 42, [42, 1], [1, 2])
+42
+True

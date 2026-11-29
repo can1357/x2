@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: str_identity_paths_js.out
+
 // Template literals with one non-empty part and the strings of small integers, which x2
 // may share; values only (string identity is not observable in JS). Output from node.
 

@@ -1,0 +1,15 @@
+true RangeError Maximum call stack size exceeded. true
+true false true true
+RangeError: Maximum call stack size exceeded.
+true RangeError: Maximum call stack size exceeded.
+true
+true
+1 1
+60002
+true RangeError: Maximum call stack size exceeded.
+true RangeError: Maximum call stack size exceeded.
+true RangeError: Maximum call stack size exceeded.
+true RangeError: Maximum call stack size exceeded.
+true RangeError: Maximum call stack size exceeded.
+2000 {"a":[1]} 1,2
+after

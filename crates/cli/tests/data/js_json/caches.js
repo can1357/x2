@@ -1,3 +1,7 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit-stress %s
+// STDOUT: caches.out
 const out = [];
 // Many layouts, parsed repeatedly: more than the parser's layout windows.
 const docs = [];

@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_js_error_frames.js.out
+
 // `new RangeError(i)` thrown from inside inlined calls on every pass of a hot loop.
 function d(i) {
     throw new RangeError(i);

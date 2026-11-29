@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: errors_exit.out
+// ONLY: macos linux
+
 // Errors and exits inside workers: an uncaught error becomes the parent's `error` event and
 // exit code 1, an unhandled rejection likewise, process.exit ends only the worker,
 // terminate() stops a busy worker, and a missing file reports an error.

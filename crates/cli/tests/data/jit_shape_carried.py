@@ -1,3 +1,9 @@
+# RUN: --jit=off --baseline=off %s
+# RUN: --jit=on --baseline=off %s
+# RUN: --jit=on --baseline=on %s
+# RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+# STDOUT: jit_shape_carried.py.out
+
 # Twenty values carried around one loop, some into each other: more than an x86-64 trace
 # keeps in registers (the assembler shuffles no spill slots, LuaJIT's NYIPHI).
 def run(count):

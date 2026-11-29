@@ -1,3 +1,5 @@
+// RUN: --jit=off --baseline=off %s
+// STDOUT: callback_kernel_sites.out
 // Both map PCs belong to the same caller. The first also sees two callback codes.
 function project(source, callback, last) {
     if (!last) return source.map(callback)[0];

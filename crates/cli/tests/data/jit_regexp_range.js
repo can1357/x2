@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_regexp_range.js.out
+
 function check(ok, msg) { if (!ok) throw new Error(msg); }
 function count(re, text, n) {
     let hits = 0;

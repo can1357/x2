@@ -1,3 +1,5 @@
+// RUN: %tiers %s
+// STDOUT: literal_statics.bun.out
 const Original = RegExp;
 let escaped = 0;
 globalThis.RegExp = function () { escaped++; throw new Error('global called'); };

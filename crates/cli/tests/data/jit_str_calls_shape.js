@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_str_calls_shape.js.out
+
 // One loop with a split-join and `charAt`/`at` reads, in and out of range.
 function run(n) {
   const s = "alpha,beta,gamma";

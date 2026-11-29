@@ -1,0 +1,3 @@
+[loader]
+".md" = "text"
+".py" = "text"

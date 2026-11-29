@@ -1,0 +1,11 @@
+./bad-named.mjs SyntaxError Export named 'missing' not found in module './dep.mjs'. -
+./bad-default.mjs SyntaxError Missing 'default' export in module './dep.mjs'. -
+./bad-reexport.mjs SyntaxError export 'missing' not found in './dep.mjs' -
+./bad-path.mjs ResolveMessage Cannot find module './nowhere.mjs' imported from ./bad-path.mjs ERR_MODULE_NOT_FOUND
+node:nope ResolveMessage No such built-in module: node:nope ERR_UNKNOWN_BUILTIN_MODULE
+nope-package/sub ResolveMessage Cannot find package 'nope-package' imported from ./main.mjs ERR_MODULE_NOT_FOUND
+ResolveMessage Cannot find module './nowhere'
+Require stack:
+- ./main.mjs MODULE_NOT_FOUND ["./main.mjs"] 0
+true true true {"name":"ResolveMessage","position":null,"message":"Cannot find module './nowhere2' imported from ./main.mjs","level":"error","specifier":"./nowhere2","importKind":"import-statement","referrer":"./main.mjs"}
+TypeError Illegal constructor

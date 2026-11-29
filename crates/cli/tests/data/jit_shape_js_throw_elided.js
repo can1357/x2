@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_js_throw_elided.js.out
+
 // Throws whose `catch` clause cannot observe the error: the trace builds no error and raises
 // nothing (jit.md §11 "Elided exceptions").
 

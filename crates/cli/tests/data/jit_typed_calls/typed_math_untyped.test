@@ -1,0 +1,8 @@
+# RUN: --jit=off --baseline=off %S/../jit_typed_math.js
+# RUN: --jit=off --baseline=always %S/../jit_typed_math.js
+# RUN: --jit=on --baseline=off --jit-hotloop=3 %S/../jit_typed_math.js
+# RUN: --jit=on --baseline=on %S/../jit_typed_math.js
+# RUN: --jit=on --baseline=always --jit-hotloop=3 %S/../jit_typed_math.js
+# RUN: --jit=on --baseline=off --jit-hotloop=3 --deopt-stress %S/../jit_typed_math.js
+# ENV: X2_JIT_NOTYPED=1
+# STDOUT: ../jit_typed_math.out

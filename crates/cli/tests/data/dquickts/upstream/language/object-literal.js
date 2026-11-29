@@ -1,3 +1,6 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --jit-hotloop=4 %s
+// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_language.js (test_object_literal) at 6a051e88d97c; see ../LICENSE.
 // Adapted: module code is strict: `var a;` declares the variable upstream assigns as a sloppy implicit global.
 import { assert, assert_throws } from "./assert.js";

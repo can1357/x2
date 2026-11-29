@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: dns_lookup.out
+// ONLY: macos linux
+// ENV: UV_THREADPOOL_SIZE=1
+
 const assert = require("node:assert/strict");
 const dns = require("node:dns");
 const { AsyncLocalStorage } = require("node:async_hooks");

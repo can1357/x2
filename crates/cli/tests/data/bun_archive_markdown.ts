@@ -1,3 +1,7 @@
+// RUN: %s
+// STDOUT: ok.out
+// ONLY: macos linux
+
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";

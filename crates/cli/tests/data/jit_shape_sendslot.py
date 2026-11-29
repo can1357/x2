@@ -1,3 +1,9 @@
+# RUN: --jit=off --baseline=off %s
+# RUN: --jit=on --baseline=off %s
+# RUN: --jit=on --baseline=on %s
+# RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+# STDOUT: jit_shape_sendslot.py.out
+
 def lcg(seed):
     a = 1103515245
     c = 12345

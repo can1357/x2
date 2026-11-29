@@ -1,3 +1,6 @@
+// RUN: --jit=off --baseline=off --gc-verify %s
+// RUN: --jit=on --jit-hotloop=4 --gc-verify %s
+// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_using.js (test_async_disposable_stack) at 6a051e88d97c; see ../LICENSE.
 // Adapted: std.gc() is py:gc collect().
 // Adapted: a scoped GC allocation threshold of one replaces QuickJS's Error.prepareStackTrace

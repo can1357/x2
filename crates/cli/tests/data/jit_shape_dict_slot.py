@@ -1,3 +1,9 @@
+# RUN: --jit=off --baseline=off %s
+# RUN: --jit=on --baseline=off %s
+# RUN: --jit=on --baseline=on %s
+# RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+# STDOUT: jit_shape_dict_slot.py.out
+
 def exchange(row, value):
     old = row['field']
     row['field'] = value

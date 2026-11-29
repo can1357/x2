@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=off --baseline=always %s
+// RUN: --jit=on --baseline=off %s
+// RUN: %s
+// STDOUT: stack_overflow_mixed.out
+// STDERR: empty.out
 import { at_limit, leaf } from "./stack_overflow_bridge.py";
 
 for (const callback of [() => 42, leaf]) {

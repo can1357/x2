@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: http_roundtrip.out
+// ONLY: macos linux
+
 // Server and client round trips: methods, status lines, header handling, both body framings.
 const http = require("http");
 

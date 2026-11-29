@@ -1,3 +1,7 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: %s
+// STDOUT: node_vm.out
+
 import vm, { Script, createContext, isContext, runInContext, runInNewContext, runInThisContext } from "node:vm";
 
 for (const bad of ["return 3", "const x = ;", "let x: number = 1", "import x from 'm'"]) {

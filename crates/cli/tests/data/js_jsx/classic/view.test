@@ -1,0 +1,4 @@
+# RUN: %S/sub/view.jsx
+# STDOUT: view.out
+# ENV: X2_CODE_CACHE=0
+# UNSET: NODE_ENV

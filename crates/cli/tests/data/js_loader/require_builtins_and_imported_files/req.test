@@ -1,0 +1,3 @@
+# RUN: %S/req.cjs
+# STDOUT: req.out
+# UNSET: NODE_ENV

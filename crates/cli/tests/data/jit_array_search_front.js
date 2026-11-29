@@ -1,3 +1,10 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// RUN: --jit=off --baseline=always %s
+// STDOUT: jit_array_search_front.js.out
+
 function check(ok, message) { if (!ok) throw new Error(message); }
 
 // A short integer table is invariant until an element is overwritten, even when

@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: shared_atomics.out
+// ONLY: macos linux
+
 // SharedArrayBuffer memory shared with workers: Atomics read-modify-write from several
 // workers at once, Atomics.wait in the parent woken by a worker's Atomics.notify, a worker
 // waiting on the parent, and structuredClone sharing a SharedArrayBuffer's bytes.

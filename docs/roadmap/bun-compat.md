@@ -294,7 +294,7 @@ writer and controller classes, the queuing strategies, `CompressionStream`,
 Done ahead of P4 with the Fetch body classes they need (ADR 0189): the streams, `TextEncoderStream`/
 `TextDecoderStream`, `CompressionStream`/`DecompressionStream` (gzip, deflate, deflate-raw, brotli,
 zstd), `Blob`, `File`, `Headers`, `FormData` and `Response` live in `lib/ts/internal`
-(`webstreams/`, `blob.ts`, `fetch/`), re-exported by `internal:web`. `crates/cli/tests/web_streams.rs`
+(`webstreams/`, `blob.ts`, `fetch/`), re-exported by `internal:web`. `crates/cli/tests/data/web_streams/`
 compares them with recorded Bun output on all three tiers. `Request`/`fetch` reuse
 `internal:fetch/body` unchanged; `Bun.file` adds a file-backed `BlobStore`.
 
@@ -354,7 +354,7 @@ the `Server` members except WebSockets; `websocket`, `routes`, `static` and `tls
 | `bun:jsc` | 75 | 21 / 38 | `js/bun/jsc` 18, `jsc-stress` 3 | `serialize`/`deserialize` (structured clone), `heapStats`, `memoryUsage`, `setTimeZone`, `drainMicrotasks`, `profile`, … Each JSC concept gets a defined x2 meaning; only internals with no counterpart are xfailed |
 
 **`bun:jsc` in x2** (lib/ts/bun/jsc.ts, natives in `internal:jsc`, crates/vm/src/js_runtime/jsc.rs;
-tests in crates/cli/tests/bun_jsc.rs). The module doc defines each export; in short:
+guest fixtures in `crates/cli/tests/data/bun_jsc/`, sampling-report checks in `crates/cli/tests/bun_jsc.rs`). The module doc defines each export; in short:
 
 - **GC and heap.** `gcAndSweep`/`fullGC` run a full collection of crates/gc, `edenGC` a minor
   one; all return `heapSize()`, the live heap bytes. `heapStats()` comes from
@@ -399,7 +399,7 @@ internal:serialize.
 **Prerequisite (done):** the JS host loop waits on sockets: ADR 0185's reactor watches them like
 pipes and terminals, and ADR 0190 puts `node:net`, `node:http`, `node:stream` and `node:dns` on it
 (`internal:net` natives, a native HTTP head parser, Node 26's stream and HTTP state machines in
-TypeScript; probes in crates/cli/tests/node_http.rs match Node's output). Left in those modules:
+TypeScript; probes in `crates/cli/tests/data/node_http/` match Node's output). Left in those modules:
 `BlockList`, `SocketAddress`, handle passing, `resetAndDestroy`, `reusePort`, the c-ares resolver
 (`dns.resolve*`, `Resolver`, `lookupService`), `http.WebSocket`, proxies from the environment and
 `writeEarlyHints`.

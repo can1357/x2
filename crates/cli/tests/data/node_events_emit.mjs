@@ -1,3 +1,14 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=off --baseline=off --no-quicken %s
+// RUN: --jit=off --baseline=off --step-reenter %s quick
+// RUN: --jit=on --baseline=on --jit-hotloop=4 %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=off --baseline=always %s
+// RUN: --jit=off --baseline=off --gc-stress %s quick
+// RUN: --jit=on --jit-hotloop=4 --gc-verify %s quick
+// CWD: %t
+// STDOUT: node_events_emit.mjs.out
+
 import { EventEmitter } from "node:events";
 
 function check(actual, expected, label) {

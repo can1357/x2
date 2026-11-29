@@ -1,3 +1,5 @@
+// RUN: %tiers %s
+// STDOUT: assign.node.out
 // Oracle: node --no-warnings assign.js (Node 26.2): an assignment to a name no scope
 // declares writes the global object in sloppy CommonJS code.
 

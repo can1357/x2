@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: streams.out
+// ONLY: macos
+// CWD: %t
+
 // Bun.spawn's stdout/stderr as ReadableStreams and stdin from web bodies (needs the web
 // streams globals).
 const p = Bun.spawn(["sh", "-c", "echo hi; echo err >&2; exit 3"], { stderr: "pipe" });

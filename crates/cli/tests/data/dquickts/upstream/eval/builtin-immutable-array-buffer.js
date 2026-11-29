@@ -1,3 +1,7 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --jit-hotloop=4 %s
+// IGNORE: non-strict Function code: a failed element assignment is silent
+// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_builtin.js (test_immutable_array_buffer, Function case) at 6a051e88d97c; see ../LICENSE.
 // Adapted: extracted from test_immutable_array_buffer with the setup of `buf` and `a` it needs;
 // Adapted: the rest is ../builtin/immutable-array-buffer.js.

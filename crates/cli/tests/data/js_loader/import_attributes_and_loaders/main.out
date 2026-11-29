@@ -1,0 +1,10 @@
+["a","default","nested"] 1 {"a":1,"nested":{"b":[1,2]},"default":9} {"b":[1,2]}
+[1,2,3] ["__esModule","default"] true
+["c","d","default"] {"c":1,"d":[1,2]}
+["default","owner","title"] t {"name":"n","nums":[1,2]}
+"hello\nworld\n" ["default"]
+"{\"a\":1,\"nested\":{\"b\":[1,2]},\"default\":9}\n"
+./note.txt ["__esModule","default"] ./blob.bin
+"# Heading\n" "print(\"hi\")\n"
+["default"] true
+true

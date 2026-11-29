@@ -26,6 +26,41 @@ before any Rust is built. Each `cargo x` command below has a direct equivalent:
 
 Every tool takes `--help`.
 
+## Guest-language CLI regressions
+
+Use [`crates/cli/tests/data/`](../crates/cli/tests/data/) for a CLI or runtime regression
+that isn't a CPython corpus case. A leading `RUN:` comment makes a `.ts`, `.js`, `.mjs` or
+`.py` file a Cargo integration test; imported helpers without directives are not tests.
+Run `cargo test -p cli --test fixtures`, append a path substring to select cases, or pass
+`-- --list` to list them. No Rust wrapper or registration step.
+
+```ts
+// RUN: %s
+import assert from 'node:assert/strict';
+assert.deepEqual(Array.from(new Uint8Array([257, -1])), [1, 255]);
+```
+
+For an output test, add `// STDOUT: name.out` (Python: `# STDOUT: name.out`).
+`STDOUT` and `STDERR` compare **exact bytes**, including the final newline, against files
+relative to the source. Without a golden, the stream isn't checked. Exit status defaults to
+zero; `EXIT: 1` expects an ordinary nonzero exit. Failures show the command and both streams.
+
+- Each `RUN` is a separate `x2` invocation. Arguments split on ASCII whitespace **before**
+  substitution, with no shell, quoting, or pipes. `%s` is the source path, `%S` its directory,
+  `%t` a fresh temporary directory for that invocation. The working directory defaults to
+  `%S`; set `CWD: %t` for cases that write files.
+- `%tiers` at the start of `RUN` expands to interpreter only (`--jit=off --baseline=off`),
+  forced baseline (`--jit=off --baseline=always`), and tracing (`--jit=on --jit-hotloop=4`).
+  Use explicit `RUN` lines for any other matrix.
+- Hash seed is `0`, Python bytecode writes are disabled. `ENV: NAME=value` sets a variable;
+  `UNSET: NAME` removes an inherited one. `ONLY: macos linux` restricts discovery by OS
+  (`native-unix` also includes Unix systems other than macOS and Linux, excluding Emscripten).
+  `IGNORE: reason` keeps known failures visible to `--include-ignored`. On Unix each run
+  goes through `tools/timeout.py` with a 30-second deadline and process-group cleanup.
+- Use a `# RUN: %S/name.js` in a `.test` companion when source lines must stay unchanged or
+  different invocations need different expectations. Keep native setup, PTYs, and
+  comparisons between live processes in Rust rather than teaching the runner shell syntax.
+
 ## Program tests (T1–T7)
 
 Tiers (PLAN.md §3.1): **T1** expressions, numbers, strings, containers, control flow, functions,

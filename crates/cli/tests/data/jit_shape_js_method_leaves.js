@@ -1,3 +1,14 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// RUN: --jit=off --baseline=always %s
+// RUN: --jit=on --baseline=off --jit-stress %s
+// RUN: --jit=off --baseline=off --deopt-stress %s
+// RUN: --jit=off --baseline=off --driver=match %s
+// RUN: --jit=off --baseline=off --gc-stress %s
+// STDOUT: jit_shape_js_method_leaves.js.out
+
 // Builtin methods the interpreter answers inside the call instruction, on receivers and
 // arguments that take the leaf and on ones that must not: every line is node's.
 const out = [];

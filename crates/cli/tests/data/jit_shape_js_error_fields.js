@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_js_error_fields.js.out
+
 // Every built-in Error class constructed in a hot loop has the same fields under every tier:
 // the count of distinct descriptions, a hash of them all, and two of them.
 const classes = [Error, TypeError, RangeError, ReferenceError, SyntaxError, URIError, EvalError];

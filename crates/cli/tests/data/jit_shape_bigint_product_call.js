@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_bigint_product_call.js.out
+
 const p = (1n << 256n) - (1n << 37n) - 17n;
 const config = { m: p };
 function residue(v, m = config.m) {

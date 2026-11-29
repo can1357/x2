@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: http_keepalive.out
+// ONLY: macos linux
+
 // Keep-alive: an Agent reuses one connection for sequential requests, queues requests past
 // maxSockets, and a non-keep-alive agent closes each connection.
 const http = require("http");

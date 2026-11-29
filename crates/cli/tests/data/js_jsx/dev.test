@@ -1,0 +1,4 @@
+# RUN: %S/app.tsx
+# STDOUT: dev.out
+# ENV: X2_CODE_CACHE=0
+# UNSET: NODE_ENV

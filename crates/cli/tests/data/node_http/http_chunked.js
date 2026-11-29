@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: http_chunked.out
+// ONLY: macos linux
+
 // Chunked bodies both ways (many writes, trailers, empty chunks), large bodies through
 // backpressure ('drain', pipe), and Content-Length bodies split across reads.
 const http = require("http");

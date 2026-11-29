@@ -1,3 +1,6 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --jit-hotloop=4 %s
+// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_loop.js (test_while, test_while_break, test_do_while, test_for, test_for_break, test_switch1, test_switch2, test_try_catch1, test_try_catch2, test_try_catch3, test_try_catch4, test_try_catch5, test_try_catch6, test_try_catch7, test_try_catch8, test_cyclic_labels) at 6a051e88d97c; see ../LICENSE.
 // The test functions are unchanged; like upstream, test_cyclic_labels is only compiled, not called.
 import { assert } from "./assert.js";

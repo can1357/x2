@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: glob.out
+// ONLY: macos
+// CWD: %t
+
 import DefaultBun, { Glob } from "bun";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";

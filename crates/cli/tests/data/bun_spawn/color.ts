@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: color.out
+// ONLY: macos
+// CWD: %t
+
 const color = Bun.color;
 for (const input of ["#f5e0ac", "hsl(225.5 86% 69%)", "#abc8", "#020101", "#080808", "#808080", "#5f8700"]) {
   console.log(JSON.stringify([color(input, "hex"), color(input, "ansi-16m"), color(input, "ansi-256"), color(input, "ansi-16")]));

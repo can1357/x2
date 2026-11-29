@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: processes.out
+// ONLY: macos
+// CWD: %t
+
 // Bun.spawn / Bun.spawnSync semantics that need no web streams: exit codes and signals,
 // spawnSync's result, stdin buffers and FileSink, timeouts, maxBuffer, kill, onExit, ref,
 // resourceUsage, extra descriptors and many children at once.

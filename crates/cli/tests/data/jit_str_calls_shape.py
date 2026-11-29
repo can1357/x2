@@ -1,3 +1,9 @@
+# RUN: --jit=off --baseline=off %s
+# RUN: --jit=on --baseline=off %s
+# RUN: --jit=on --baseline=on %s
+# RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+# STDOUT: jit_str_calls_shape.py.out
+
 # One loop per fused group: `sep.join(s.split(old))` and `len(s.encode())`/`len(s.encode("utf-8"))`.
 
 

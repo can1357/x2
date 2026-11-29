@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: tls_roundtrip.out
+// ONLY: macos linux
+
 const tls = require('node:tls');
 const net = require('node:net');
 const { ca, cert, key } = require('./tls-fixture.js');

@@ -1,0 +1,50 @@
+["constructor","m","g","onlyGet","Symbol(s)","Symbol(Symbol.toStringTag)"]
+constructor value,writable,enumerable,configurable true false true function undefined undefined
+m value,writable,enumerable,configurable true false true function undefined undefined
+g get,set,enumerable,configurable undefined false true undefined function function
+onlyGet get,set,enumerable,configurable undefined false true undefined function undefined
+Symbol(s) value,writable,enumerable,configurable true false true function undefined undefined
+Symbol(Symbol.toStringTag) get,set,enumerable,configurable undefined false true undefined function undefined
+["length","name","prototype","s","sg","sf"]
+length value,writable,enumerable,configurable false false true number undefined undefined
+name value,writable,enumerable,configurable false false true string undefined undefined
+prototype value,writable,enumerable,configurable false false false object undefined undefined
+s value,writable,enumerable,configurable true false true function undefined undefined
+sg get,set,enumerable,configurable undefined false true undefined function undefined
+sf value,writable,enumerable,configurable true true true number undefined undefined
+["constructor","n"]
+constructor value,writable,enumerable,configurable true false true function undefined undefined
+n value,writable,enumerable,configurable true false true function undefined undefined
+["length","name","prototype","t"]
+length value,writable,enumerable,configurable false false true number undefined undefined
+name value,writable,enumerable,configurable false false true string undefined undefined
+prototype value,writable,enumerable,configurable false false false object undefined undefined
+t value,writable,enumerable,configurable true false true function undefined undefined
+[[],["length","name","prototype","s","sg","sf"],["Symbol(s)","Symbol(Symbol.toStringTag)"]]
+[object AA] [object AA]
+["m"]
+forin x
+forin m
+TypeError
+true false
+getter {"enumerable":true,"configurable":true}
+9
+[object Zed]
+undefined false
+[["sf","s2"],["length","name","prototype","s","sg","sf","s2"]]
+true false
+TypeError
+undefined
+true
+TypeError
+undefined
+A3 0 function false bad bad false
+3
+[["length","name","prototype","s","sg","sf","s2"],["constructor","m"]]
+{"value":5,"writable":true,"enumerable":true,"configurable":true}
+{"value":"fn:s","writable":true,"enumerable":false,"configurable":true}
+{"value":"A3","writable":false,"enumerable":false,"configurable":true}
+1 2 [object CC]
+dk a
+dk m2
+[]

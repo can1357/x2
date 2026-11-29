@@ -1,3 +1,6 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --jit-hotloop=4 %s
+
 // From dquickts/tests/test_typescript.ts; see LICENSE.
 import { assert } from "./assert.js";
 function test_type_grammar() {

@@ -1,0 +1,3 @@
+# RUN: %S/main.cjs
+# STDOUT: main.out
+# UNSET: NODE_ENV

@@ -1,0 +1,3 @@
+true RangeError Maximum call stack size exceeded.
+false RecursionError maximum recursion depth exceeded
+42

@@ -1,3 +1,7 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --jit-hotloop=4 %s
+// IGNORE: non-strict code: `with` and direct eval `var` declarations in the caller's scope
+// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_language.js (test_many_bindings) at 6a051e88d97c; see ../LICENSE.
 // The test functions are unchanged.
 import { assert, assert_throws } from "../language/assert.js";

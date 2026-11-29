@@ -1,3 +1,8 @@
+// RUN: %s
+// STDOUT: ../ok.out
+// ONLY: macos linux
+// ENV: TZ=America/New_York
+
 const { Worker, isMainThread } = require("node:worker_threads");
 
 if (isMainThread) {

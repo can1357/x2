@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=off --baseline=always %s
+// RUN: --jit=on --baseline=off %s
+// RUN: %s
+// STDOUT: stack_overflow.out
+// STDERR: empty.out
 function f(n) { return f(n + 1) + 1; }
 try { f(0); } catch (e) {
   console.log(e instanceof RangeError, e.name, e.message, e.constructor === RangeError);

@@ -1,0 +1,17 @@
+["default","inc","x"] ["aDefault","inc","nsA","x","y","z"]
+[object Module] Module false
+2 2 2 2 2 2 true 42
+4 false true false
+{"default":42,"x":2} {"aDefault":42,"nsA":{"default":42,"x":2},"x":2,"y":2,"z":2}
+{"value":2,"writable":true,"enumerable":true,"configurable":false}
+TypeError
+TypeError
+TypeError
+false true true false undefined
+true false
+key aDefault
+key inc
+key nsA
+key x
+key y
+key z

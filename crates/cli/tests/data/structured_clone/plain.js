@@ -1,0 +1,169 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --jit-hotloop=4 %s
+// STDOUT: ../ok.out
+const { assert, throwsClone } = require("./helpers.js");
+
+// Primitives come back as themselves.
+assert(structuredClone(1.5) === 1.5 && structuredClone("text") === "text", "number, string");
+assert(Number.isNaN(structuredClone(NaN)) && structuredClone(10n) === 10n, "NaN, bigint");
+assert(structuredClone(null) === null && structuredClone(undefined) === undefined, "null, undefined");
+assert(structuredClone(true) === true, "boolean");
+
+// Cycles and aliases keep their shape.
+const shared = { tag: "shared" };
+const root = { a: shared, b: shared, list: [shared] };
+root.self = root;
+root.list.push(root.list);
+const copy = structuredClone(root);
+assert(copy !== root && copy.self === copy, "object cycle");
+assert(copy.a === copy.b && copy.a !== shared && copy.a.tag === "shared", "object alias");
+assert(Array.isArray(copy.list) && copy.list[0] === copy.a, "alias through an array");
+assert(copy.list[1] === copy.list, "array cycle");
+
+// Holes stay holes.
+const holes = [1];
+holes[3] = 4;
+const holesCopy = structuredClone(holes);
+assert(holesCopy.length === 4 && !(1 in holesCopy) && !(2 in holesCopy), "holes");
+assert(holesCopy[0] === 1 && holesCopy[3] === 4, "elements around holes");
+
+// Prototypes are dropped; getters are read once and become plain data properties.
+class Point {
+    #secret = 7;
+    constructor(x) { this.x = x; }
+    get double() { return this.x * 2; }
+    secret() { return this.#secret; }
+}
+const point = structuredClone(new Point(3));
+assert(!(point instanceof Point) && Object.getPrototypeOf(point) === Object.prototype, "class prototype");
+assert(point.x === 3 && point.double === undefined && Object.keys(point).join() === "x", "class own data");
+let reads = 0;
+const accessors = {};
+Object.defineProperty(accessors, "hidden", { value: 1, enumerable: false });
+Object.defineProperty(accessors, "computed", {
+    get() { reads++; return 42; },
+    enumerable: true,
+    configurable: false,
+});
+const accessorsCopy = structuredClone(accessors);
+const descriptor = Object.getOwnPropertyDescriptor(accessorsCopy, "computed");
+assert(reads === 1 && descriptor.value === 42, "getter read once");
+assert(descriptor.writable && descriptor.enumerable && descriptor.configurable, "plain data property");
+assert(!("hidden" in accessorsCopy), "non-enumerable property skipped");
+const bare = Object.create(null);
+bare.k = 1;
+const bareCopy = structuredClone(bare);
+assert(Object.getPrototypeOf(bareCopy) === Object.prototype && bareCopy.k === 1, "null prototype");
+
+// Map, Set, Date and RegExp.
+const key = { k: 1 };
+const map = new Map([[key, key]]);
+map.set("self", map);
+const set = new Set([key, map]);
+const graph = structuredClone({ map, set });
+const mapCopy = graph.map;
+assert(mapCopy instanceof Map && mapCopy !== map && mapCopy.size === 2, "map");
+const [keyCopy] = mapCopy.keys();
+assert(keyCopy !== key && keyCopy.k === 1 && mapCopy.get(keyCopy) === keyCopy, "map entry alias");
+assert(mapCopy.get("self") === mapCopy, "map cycle");
+assert(graph.set instanceof Set && graph.set.size === 2, "set");
+assert(graph.set.has(keyCopy) && graph.set.has(mapCopy), "set shares the map's clones");
+const date = new Date(1234567890123);
+const dateCopy = structuredClone(date);
+assert(dateCopy instanceof Date && dateCopy !== date && dateCopy.getTime() === 1234567890123, "date");
+const pattern = /a+b/gi;
+const patternCopy = structuredClone(pattern);
+assert(patternCopy instanceof RegExp && patternCopy !== pattern, "regexp");
+assert(patternCopy.source === "a+b" && patternCopy.flags === "gi" && patternCopy.test("xAAB"), "regexp source and flags");
+
+// Errors.
+const error = new RangeError("bad", { cause: shared });
+const errorCopy = structuredClone(error);
+assert(errorCopy instanceof RangeError && errorCopy !== error, "error class");
+assert(errorCopy.message === "bad" && errorCopy.name === "RangeError", "error message and name");
+assert(errorCopy.cause !== shared && errorCopy.cause.tag === "shared", "error cause");
+const domCopy = structuredClone(new DOMException("stop", "AbortError"));
+assert(domCopy instanceof DOMException && domCopy.name === "AbortError", "DOMException name");
+assert(domCopy.message === "stop" && domCopy.code === 20, "DOMException message and code");
+
+// Buffers and their views: views share the clone of their buffer and keep their geometry.
+const buffer = new ArrayBuffer(16);
+const bytes = new Uint8Array(buffer, 4, 8);
+const words = new Uint16Array(buffer, 2, 3);
+const view = new DataView(buffer, 1, 4);
+bytes[0] = 0xab;
+const views = structuredClone({ bytes, words, view, buffer });
+assert(views.buffer !== buffer && views.buffer.byteLength === 16, "buffer copied");
+assert(views.bytes.buffer === views.buffer && views.words.buffer === views.buffer, "typed arrays share the buffer");
+assert(views.view.buffer === views.buffer, "DataView shares the buffer");
+assert(views.bytes instanceof Uint8Array && views.bytes.byteOffset === 4 && views.bytes.length === 8, "Uint8Array geometry");
+assert(views.bytes[0] === 0xab, "bytes copied");
+assert(views.words instanceof Uint16Array && views.words.byteOffset === 2 && views.words.length === 3, "Uint16Array geometry");
+assert(views.view instanceof DataView && views.view.byteOffset === 1 && views.view.byteLength === 4, "DataView geometry");
+assert(views.view.getUint8(3) === 0xab, "DataView bytes");
+views.bytes[1] = 7;
+assert(bytes[1] === 0, "clone is independent");
+const floats = structuredClone(new Float64Array([1.5, -2]));
+assert(floats instanceof Float64Array && floats.length === 2 && floats[0] === 1.5 && floats[1] === -2, "Float64Array");
+const growable = new ArrayBuffer(4, { maxByteLength: 12 });
+const tracking = structuredClone(new Uint8Array(growable));
+assert(tracking.buffer.resizable && tracking.buffer.maxByteLength === 12, "resizable buffer");
+tracking.buffer.resize(8);
+assert(tracking.length === 8, "length-tracking view");
+const movedTracking = structuredClone(tracking, { transfer: [tracking.buffer] });
+assert(tracking.length === 0 && tracking.buffer.maxByteLength === 0, "resizable transfer detached the source");
+assert(movedTracking.length === 8 && movedTracking.buffer.maxByteLength === 12, "transfer keeps reserved capacity");
+movedTracking.buffer.resize(12);
+assert(movedTracking.length === 12, "transferred view tracks growth up to the original maximum");
+const fixed = movedTracking.buffer.transferToFixedLength(2);
+assert(!fixed.resizable && fixed.byteLength === 2 && fixed.maxByteLength === 2, "fixed transfer drops reserved capacity");
+
+// Uncloneable values.
+throwsClone(() => structuredClone(() => 1), "function");
+throwsClone(() => structuredClone({ nested: { method() {} } }), "nested method");
+throwsClone(() => structuredClone(Symbol("s")), "symbol");
+throwsClone(() => structuredClone([Symbol.iterator]), "symbol in an array");
+throwsClone(() => structuredClone(new WeakMap()), "WeakMap");
+throwsClone(() => structuredClone(Promise.resolve(1)), "Promise");
+const gone = new ArrayBuffer(4);
+gone.transfer();
+throwsClone(() => structuredClone(gone), "detached buffer");
+const goneView = new Uint8Array(8);
+goneView.buffer.transfer();
+throwsClone(() => structuredClone(goneView), "view of a detached buffer");
+
+// Transfer moves the bytes and detaches the source, also when the value does not reach it.
+const source = new ArrayBuffer(8);
+const sourceBytes = new Uint8Array(source);
+sourceBytes[2] = 9;
+const moved = structuredClone({ sourceBytes, source }, { transfer: [source] });
+assert(source.detached && source.byteLength === 0, "source detached");
+assert(moved.source.byteLength === 8 && moved.sourceBytes.buffer === moved.source, "transferred buffer");
+assert(moved.sourceBytes[2] === 9 && moved.sourceBytes.length === 8, "view over the transferred buffer");
+const direct = new ArrayBuffer(3);
+const directCopy = structuredClone(direct, { transfer: [direct] });
+assert(direct.detached && directCopy.byteLength === 3 && !directCopy.detached, "direct transfer");
+const unrelated = new ArrayBuffer(2);
+assert(structuredClone(5, { transfer: [unrelated] }) === 5 && unrelated.detached, "unreached transfer");
+
+// A failed clone detaches nothing.
+const kept = new ArrayBuffer(2);
+throwsClone(() => structuredClone({ kept, f() {} }, { transfer: [kept] }), "serialization failure");
+throwsClone(() => structuredClone(1, { transfer: [kept, kept] }), "duplicate transfer");
+throwsClone(() => structuredClone(1, { transfer: [kept, {}] }), "non-transferable");
+throwsClone(() => structuredClone(1, { transfer: [kept, gone] }), "detached transfer");
+assert(!kept.detached && kept.byteLength === 2, "failed clones keep the buffer");
+const late = new ArrayBuffer(2);
+throwsClone(
+    () => structuredClone({ get x() { late.transfer(); return 1; } }, { transfer: [late] }),
+    "detached during serialization",
+);
+let sequenceError = false;
+try {
+    structuredClone(1, { transfer: 5 });
+} catch (failure) {
+    sequenceError = failure instanceof TypeError;
+}
+assert(sequenceError, "transfer must be a sequence");
+
+console.log("ok");

@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: ipc.out
+// ONLY: macos
+// CWD: %t
+
 // Bun.spawn's IPC channel in both serializations, against a child of the same runtime.
 import { dirname, join } from "node:path";
 

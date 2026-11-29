@@ -1,0 +1,6 @@
+{"a":1,"default":"ignored"} ["a","b","default"] 1 true
+dflt ["default","named"] n
+called 3 function
+["default","value"] esm default 7 true true
+true
+dflt true

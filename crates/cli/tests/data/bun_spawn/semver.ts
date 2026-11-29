@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: semver.out
+// ONLY: macos
+// CWD: %t
+
 // Bun 1.4.4, test/cli/install/semver.test.ts: ordering, coercion, partial bounds and u64 limits.
 // ISC License, Copyright (c) Isaac Z. Schlueter and Contributors.
 // Permission to use, copy, modify, and/or distribute this software for any purpose with or without

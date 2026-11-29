@@ -1,3 +1,6 @@
+// RUN: %s
+// STDOUT: ../ok.out
+
 import { SQL, postgres, sql as defaultSQL } from "bun";
 import { strict as assert } from "node:assert";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";

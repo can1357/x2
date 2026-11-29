@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: net_sockets.out
+// ONLY: macos linux
+
 // node:net: echo round trips, half-open sockets, addresses, Unix sockets, ref/unref, events.
 const net = require("net");
 const os = require("os");

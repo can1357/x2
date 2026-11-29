@@ -1,3 +1,6 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --jit-hotloop=4 %s
+// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_loop.js (test_for_in, test_for_in2) at 6a051e88d97c; see ../LICENSE.
 // Adapted: the `for (var k = 2 in ...)` case (Annex B, sloppy only) needs a script goal and is not ported.
 import { assert } from "./assert.js";

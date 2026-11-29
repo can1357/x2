@@ -1,0 +1,6 @@
+36190925 90150 90000
+detached:0:1 detached:0:undefined static detached:0 plain:0;detached:100:101 detached:100:undefined static detached:100 plain:100;detached:200:201 detached:200:undefined static detached:200 plain:200;twice detached:299;
+90153 detached:3:4 detached:1:0,detached:2:1 static detached:5 5
+2 1 number
+10,11 u0,u1 detached:a:0b
+-1,0,100,100,100

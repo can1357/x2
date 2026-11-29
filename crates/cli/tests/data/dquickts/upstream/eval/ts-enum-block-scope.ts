@@ -1,3 +1,6 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --jit-hotloop=4 %s
+// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_typescript.ts (test_enums, block scope assertion) at 6a051e88d97c; see ../LICENSE.
 // Adapted: extracted from test_enums with the block it checks; the rest is ../ts/enums.ts.
 import { assert } from "../assert.js";

@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_js_square.js.out
+
 // The sign of a zero product: a square is never -0, `x * 0` is for a negative x, and so is
 // `x * y` when one factor is zero and the other negative.
 

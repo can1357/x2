@@ -1,3 +1,9 @@
+# RUN: --jit=off --baseline=off %s
+# RUN: --jit=on --baseline=off %s
+# RUN: --jit=on --baseline=on %s
+# RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+# STDOUT: jit_shape_retyped.py.out
+
 # A float accumulator that becomes an int and back, phase after phase (`flip`), or once
 # (`once`): each loop is retrained once and no anchor is given up.
 

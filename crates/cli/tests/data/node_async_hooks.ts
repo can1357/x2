@@ -1,3 +1,6 @@
+// RUN: %s
+// STDOUT: node_async_hooks.out
+// STDERR: empty.out
 import hooks, { AsyncLocalStorage, AsyncResource, createHook } from "node:async_hooks";
 
 const storage = new AsyncLocalStorage({ defaultValue: "root", name: "request" });

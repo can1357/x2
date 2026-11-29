@@ -1,0 +1,130 @@
+Object function Object 1 Function.prototype
+  statics getPrototypeOf:DWC setPrototypeOf:DWC getOwnPropertyDescriptor:DWC getOwnPropertyDescriptors:DWC getOwnPropertyNames:DWC getOwnPropertySymbols:DWC keys:DWC defineProperty:DWC defineProperties:DWC create:DWC seal:DWC freeze:DWC preventExtensions:DWC isSealed:DWC isFrozen:DWC isExtensible:DWC is:DWC assign:DWC values:DWC entries:DWC fromEntries:DWC length:DC name:DC prototype:D hasOwn:DWC groupBy:DWC
+  proto toString:DWC toLocaleString:DWC valueOf:DWC hasOwnProperty:DWC propertyIsEnumerable:DWC isPrototypeOf:DWC constructor:DWC
+  proto.constructor true 0
+Function function Function 1 Function.prototype
+  statics length:DC name:DC prototype:D
+  proto length:DC name:DC toString:DWC apply:DWC call:DWC bind:DWC constructor:DWC
+  proto.constructor true 0
+Array function Array 1 Function.prototype
+  statics from:DWC length:DC name:DC prototype:D of:DWC isArray:DWC fromAsync:DWC @species:AC
+  proto length:DW toString:DWC values:DWC toLocaleString:DWC concat:DWC fill:DWC join:DWC pop:DWC push:DWC reverse:DWC shift:DWC slice:DWC sort:DWC splice:DWC unshift:DWC every:DWC forEach:DWC some:DWC indexOf:DWC lastIndexOf:DWC filter:DWC flat:DWC flatMap:DWC reduce:DWC reduceRight:DWC map:DWC keys:DWC entries:DWC find:DWC findLast:DWC findIndex:DWC findLastIndex:DWC includes:DWC copyWithin:DWC at:DWC toReversed:DWC toSorted:DWC toSpliced:DWC with:DWC constructor:DWC @iterator:DWC @unscopables:DC
+  proto.constructor true 0
+Map function Map 0 Function.prototype
+  statics length:DC name:DC prototype:D @species:AC
+  proto clear:DWC delete:DWC entries:DWC forEach:DWC get:DWC has:DWC keys:DWC set:DWC size:AC values:DWC constructor:DWC @iterator:DWC @toStringTag:DC
+  proto.constructor true 0
+Set function Set 0 Function.prototype
+  statics length:DC name:DC prototype:D @species:AC
+  proto add:DWC clear:DWC delete:DWC entries:DWC forEach:DWC has:DWC keys:DWC size:AC values:DWC constructor:DWC @iterator:DWC @toStringTag:DC
+  proto.constructor true 0
+WeakMap function WeakMap 0 Function.prototype
+  statics length:DC name:DC prototype:D
+  proto delete:DWC get:DWC has:DWC set:DWC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+WeakSet function WeakSet 0 Function.prototype
+  statics length:DC name:DC prototype:D
+  proto delete:DWC has:DWC add:DWC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+Promise function Promise 1 Function.prototype
+  statics length:DC name:DC resolve:DWC reject:DWC race:DWC all:DWC allSettled:DWC any:DWC withResolvers:DWC prototype:D try:DWC @species:AC
+  proto finally:DWC then:DWC catch:DWC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+Date function Date 7 Function.prototype
+  statics parse:DWC UTC:DWC now:DWC length:DC name:DC prototype:D
+  proto toString:DWC toISOString:DWC toDateString:DWC toTimeString:DWC toLocaleString:DWC toLocaleDateString:DWC toLocaleTimeString:DWC valueOf:DWC getTime:DWC getFullYear:DWC getUTCFullYear:DWC getMonth:DWC getUTCMonth:DWC getDate:DWC getUTCDate:DWC getDay:DWC getUTCDay:DWC getHours:DWC getUTCHours:DWC getMinutes:DWC getUTCMinutes:DWC getSeconds:DWC getUTCSeconds:DWC getMilliseconds:DWC getUTCMilliseconds:DWC getTimezoneOffset:DWC getYear:DWC setTime:DWC setMilliseconds:DWC setUTCMilliseconds:DWC setSeconds:DWC setUTCSeconds:DWC setMinutes:DWC setUTCMinutes:DWC setHours:DWC setUTCHours:DWC setDate:DWC setUTCDate:DWC setMonth:DWC setUTCMonth:DWC setFullYear:DWC setUTCFullYear:DWC setYear:DWC toJSON:DWC toUTCString:DWC toGMTString:DWC constructor:DWC @toPrimitive:DC
+  proto.constructor true 0
+RegExp function RegExp 2 Function.prototype
+  statics length:DC name:DC prototype:D @species:AC
+  proto exec:DWC toString:DWC global:AC dotAll:AC hasIndices:AC ignoreCase:AC multiline:AC sticky:AC unicode:AC unicodeSets:AC source:AC flags:AC test:DWC constructor:DWC
+  proto.constructor true 0
+Error function Error 1 Function.prototype
+  statics length:DC name:DC prototype:D stackTraceLimit:DWEC captureStackTrace:DWC isError:DWC appendStackTrace:DWC prepareStackTrace:DWC
+  proto toString:DWC name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+TypeError function TypeError 1 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+RangeError function RangeError 1 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+SyntaxError function SyntaxError 1 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+ReferenceError function ReferenceError 1 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+EvalError function EvalError 1 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+URIError function URIError 1 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+AggregateError function AggregateError 2 Error
+  statics length:DC name:DC prototype:D
+  proto name:DWC message:DWC constructor:DWC
+  proto.constructor true 0
+ArrayBuffer function ArrayBuffer 1 Function.prototype
+  statics length:DC name:DC prototype:D isView:DWC @species:AC
+  proto slice:DWC byteLength:AC resize:DWC transfer:DWC transferToFixedLength:DWC resizable:AC maxByteLength:AC detached:AC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+SharedArrayBuffer function SharedArrayBuffer 1 Function.prototype
+  statics length:DC name:DC prototype:D @species:AC
+  proto slice:DWC byteLength:AC grow:DWC growable:AC maxByteLength:AC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+DataView function DataView 1 Function.prototype
+  statics length:DC name:DC prototype:D
+  proto getInt8:DWC getUint8:DWC getInt16:DWC getUint16:DWC getInt32:DWC getUint32:DWC getFloat16:DWC getFloat32:DWC getFloat64:DWC getBigInt64:DWC getBigUint64:DWC setInt8:DWC setUint8:DWC setInt16:DWC setUint16:DWC setInt32:DWC setUint32:DWC setFloat16:DWC setFloat32:DWC setFloat64:DWC setBigInt64:DWC setBigUint64:DWC buffer:AC byteOffset:AC byteLength:AC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+Int8Array function Int8Array 3 TypedArray
+  statics length:DC name:DC prototype:D BYTES_PER_ELEMENT:D
+  proto BYTES_PER_ELEMENT:D constructor:DWC
+  proto.constructor true 0
+Uint8Array function Uint8Array 3 TypedArray
+  statics length:DC name:DC prototype:D BYTES_PER_ELEMENT:D fromBase64:DWC fromHex:DWC
+  proto BYTES_PER_ELEMENT:D constructor:DWC
+  proto.constructor true 0
+Float64Array function Float64Array 3 TypedArray
+  statics length:DC name:DC prototype:D BYTES_PER_ELEMENT:D
+  proto BYTES_PER_ELEMENT:D constructor:DWC
+  proto.constructor true 0
+BigInt64Array function BigInt64Array 3 TypedArray
+  statics length:DC name:DC prototype:D BYTES_PER_ELEMENT:D
+  proto BYTES_PER_ELEMENT:D constructor:DWC
+  proto.constructor true 0
+String function String 1 Function.prototype
+  statics length:DC name:DC fromCharCode:DWC fromCodePoint:DWC raw:DWC prototype:D
+  proto length:D anchor:DWC big:DWC bold:DWC blink:DWC fixed:DWC fontcolor:DWC fontsize:DWC italics:DWC link:DWC small:DWC strike:DWC sub:DWC sup:DWC toString:DWC valueOf:DWC charAt:DWC charCodeAt:DWC codePointAt:DWC concat:DWC indexOf:DWC lastIndexOf:DWC replace:DWC replaceAll:DWC repeat:DWC padStart:DWC padEnd:DWC slice:DWC substr:DWC at:DWC substring:DWC toLowerCase:DWC toUpperCase:DWC localeCompare:DWC toLocaleLowerCase:DWC toLocaleUpperCase:DWC trim:DWC startsWith:DWC endsWith:DWC includes:DWC match:DWC search:DWC matchAll:DWC split:DWC normalize:DWC trimStart:DWC trimLeft:DWC trimEnd:DWC trimRight:DWC isWellFormed:DWC toWellFormed:DWC constructor:DWC @iterator:DWC
+  proto.constructor true 0
+Number function Number 1 Function.prototype
+  statics length:DC name:DC isFinite:DWC isNaN:DWC isSafeInteger:DWC prototype:D EPSILON:D MAX_VALUE:D MIN_VALUE:D MAX_SAFE_INTEGER:D MIN_SAFE_INTEGER:D NEGATIVE_INFINITY:D POSITIVE_INFINITY:D NaN:D parseInt:DWC parseFloat:DWC isInteger:DWC
+  proto toLocaleString:DWC valueOf:DWC toFixed:DWC toExponential:DWC toPrecision:DWC toString:DWC constructor:DWC
+  proto.constructor true 0
+Boolean function Boolean 1 Function.prototype
+  statics length:DC name:DC prototype:D
+  proto toString:DWC valueOf:DWC constructor:DWC
+  proto.constructor true 0
+Symbol function Symbol 0 Function.prototype
+  statics for:DWC keyFor:DWC length:DC name:DC prototype:D hasInstance:D isConcatSpreadable:D asyncIterator:D iterator:D match:D matchAll:D replace:D search:D species:D split:D toPrimitive:D toStringTag:D unscopables:D dispose:D asyncDispose:D
+  proto description:AC toString:DWC valueOf:DWC constructor:DWC @toPrimitive:DC @toStringTag:DC
+  proto.constructor true 0
+BigInt function BigInt 1 Function.prototype
+  statics asUintN:DWC asIntN:DWC length:DC name:DC prototype:D
+  proto toString:DWC toLocaleString:DWC valueOf:DWC constructor:DWC @toStringTag:DC
+  proto.constructor true 0
+Proxy function Proxy 2 Function.prototype
+  statics length:DC name:DC revocable:DWC
+true true [object Map] [object Map]
+true function true
+true true true
+true true
+true true true true
+3
+1 ["extra"]
+0

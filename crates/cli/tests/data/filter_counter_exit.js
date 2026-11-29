@@ -1,3 +1,4 @@
+// RUN: --jit=on %s
 // At the row-layout change the filter trace must resume at the correct input;
 // the result length stops following the input cursor when IDs start repeating.
 class Catalog {

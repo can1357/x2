@@ -75,20 +75,6 @@ fn handles_events_and_listing_match_same_run_dumps() {
 }
 
 #[test]
-fn capture_options_and_ir_reinstall() {
-    for script in SCRIPTS {
-        run(script, TRACE, &["ir"]);
-    }
-}
-
-#[test]
-fn no_engine_errors() {
-    for script in SCRIPTS {
-        run(script, OFF, &["off"]);
-    }
-}
-
-#[test]
 fn counter_reports_and_measurement_warmup() {
     const KEYS: &str = concat!(
         "instructions cycles user_ns system_ns branches branch_misses cache_references cache_misses ",
@@ -144,9 +130,7 @@ fn measure_empty_loop_by_tier() {
 }
 
 #[test]
-fn assemble_stdlib_and_patch_instruction() {
-    run("probe.py", OFF, &["bytecode"]);
-
+fn assemble_and_patch_javascript_instruction() {
     let module = ts::compile_module(
         "function change(a, b) { return a + b; }",
         "change.js",

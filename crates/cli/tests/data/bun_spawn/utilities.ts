@@ -1,3 +1,8 @@
+// RUN: %tiers %s
+// STDOUT: utilities.out
+// ONLY: macos
+// CWD: %t
+
 import { escapeHTML, fileURLToPath, nanoseconds, pathToFileURL, wrapAnsi } from "bun";
 import { jest } from "bun:test";
 import assert from "node:assert/strict";

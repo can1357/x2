@@ -1,0 +1,11 @@
+true
+true
+[1,2,3]
+[]
+[{"status":"fulfilled","value":1},{"status":"rejected","reason":"no"}]
+fast
+2
+true 0 All promises were rejected
+9 4 11
+finally passes 7
+[object Promise]

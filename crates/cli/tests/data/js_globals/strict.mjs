@@ -1,3 +1,5 @@
+// RUN: %tiers %s
+// STDOUT: strict.node.out
 // Oracle: node --no-warnings strict.mjs (Node 26.2): an assignment to a name no scope
 // declares throws `ReferenceError` in strict (ES module) code.
 

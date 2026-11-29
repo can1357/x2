@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: messages.out
+// ONLY: macos linux
+
 // Messages between a parent and its workers: workerData, ordering, structured values,
 // transferred ArrayBuffers, the online/message/exit events and the worker globals.
 const { Worker, isMainThread, parentPort, workerData, threadId } = require("worker_threads");

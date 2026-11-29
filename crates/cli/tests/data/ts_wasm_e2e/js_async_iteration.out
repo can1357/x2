@@ -1,0 +1,19 @@
+ai 1@1
+sync return@1
+next@2 {"value":1,"done":false}
+finally@2
+sync 1@2
+ai 2@2
+caught r@2
+return@3 {"value":7,"done":true}
+after@3 {"done":true}
+got A
+sync 2@4
+brk 1@4
+ai return@4
+inner finally
+result inner-ret
+sync done@6
+{"value":"recovered X","done":false}
+inner finally
+{"value":"R","done":true}

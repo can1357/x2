@@ -94,5 +94,5 @@ and `Atomics` that hold across threads (they assumed one agent per process).
 - Four subinterpreters each running a JS loop with their own event loop took 0.221 s wall and
   0.873 s CPU, the same wall time as one; starting sixteen subinterpreters with the JS runtime
   cost 0.27 s CPU, the same as sixteen empty Node workers (0.26–0.28 s).
-- `crates/cli/tests/node_worker_threads.rs` compares worker probes against Node in every tier,
+- `crates/cli/tests/data/node_worker_threads/` compares worker probes against Node in every tier,
   including a blocked parent synchronously receiving replies on a transferred port.

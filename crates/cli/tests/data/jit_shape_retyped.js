@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_retyped.js.out
+
 // Accumulators that leave the int range (2**46) and are floats from then on. Each loop's
 // trace loads its accumulator as an int: the type check fails at every later pass.
 

@@ -1,3 +1,6 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --jit-hotloop=4 %s
+// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_builtin.js (test_json, test_duplicate_keys) at 6a051e88d97c; see ../LICENSE.
 // Adapted: the two assert_json_error cases check qjs's e.stack line:column format and are not ported.
 import { assert, assert_throws, throw_error } from "./assert.js";

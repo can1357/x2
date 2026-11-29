@@ -1,0 +1,4 @@
+# RUN: %S/pragma.jsx
+# STDOUT: pragma.out
+# ENV: X2_CODE_CACHE=0
+# UNSET: NODE_ENV

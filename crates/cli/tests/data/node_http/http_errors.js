@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: http_errors.out
+// ONLY: macos linux
+
 // Error paths: refused connections, unknown hosts, ports in use, malformed requests and
 // responses, oversized heads, hang-ups, header validation and writes after end.
 const http = require("http");

@@ -1,3 +1,9 @@
+# RUN: --jit=off --baseline=off %s
+# RUN: --jit=on --baseline=off %s
+# RUN: --jit=on --baseline=on %s
+# RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+# STDOUT: jit_shape_star_unpack.py.out
+
 # Starred unpacking of lists and tuples traces without a generic interpreter step.
 def main():
     seq = [1, 2, 3, 4]

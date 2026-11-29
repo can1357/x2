@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: streams_backpressure.out
+// ONLY: macos linux
+
 // node:stream: event order, backpressure, Transform, pipeline, finished, async iteration and
 // string decoding across chunk boundaries.
 const { Readable, Writable, Transform, PassThrough, pipeline, finished } = require("stream");

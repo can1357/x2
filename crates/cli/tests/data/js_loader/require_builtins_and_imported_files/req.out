@@ -1,0 +1,9 @@
+true true sys node:sys
+false true true true false 76 true
+bun:fs ResolveMessage MODULE_NOT_FOUND
+node:nope ResolveMessage ERR_UNKNOWN_BUILTIN_MODULE
+true ["default","name"]
+true
+empty re-export
+mixed re-export
+typeonly.ts undefined 1

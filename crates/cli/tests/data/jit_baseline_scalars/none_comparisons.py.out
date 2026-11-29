@@ -1,0 +1,3 @@
+('equal', 'equal', False, False, 1) ['eq', 'eq', 'eq', 'eq', 'eq']
+('equal', 'equal', [], [], 1)
+(False, False, True, True, 0)

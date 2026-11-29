@@ -1,3 +1,9 @@
+# RUN: --jit=off --baseline=off %s
+# RUN: --jit=on --baseline=off %s
+# RUN: --jit=on --baseline=on %s
+# RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+# STDOUT: jit_shape_divisors.py.out
+
 def masks(n, m, q):
     # `m` and `q` are locals holding powers of two: speculated, masked and shifted.
     total = 0

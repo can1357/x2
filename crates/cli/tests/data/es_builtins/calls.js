@@ -1,3 +1,5 @@
+// RUN: %tiers %s
+// STDOUT: calls.bun.out
 const t=(f, ...a)=>{try{f(...a)}catch(e){console.log(e.constructor===ReferenceError?"RefErr":e.constructor===TypeError?"TypeErr":"other", "|", e.message)}};
 t(()=>notDefined);
 t(()=>notDefined4());

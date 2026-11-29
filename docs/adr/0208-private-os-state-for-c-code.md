@@ -135,8 +135,8 @@ failure, which every other thread saw meanwhile.
   released, each seeing only its own; threads started in an isolate see it too; children
   inherit what C code set; `sqlite3.connect('rel.db')` creates the file in the private
   directory; main's `getcwd`/`getenv` from C stay the process's throughout.
-- `crates/cli/tests/x2_os_state.rs`: `os.execv('/bin/sh', ['sh', '-c', 'pwd; echo $X'])` in a
-  legacy subinterpreter with private state prints the private directory and `X`; a failing
+- `crates/cli/tests/data/x2_os_state.py`: a shell started with `os.execv` in a legacy
+  subinterpreter verifies the private working directory and prints the private `X`; a failing
   `os.execv` raises `FileNotFoundError` and main's `os.getcwd()` is unchanged.
 - `crates/builtins/tests/stdlib_x2_os_state.rs` (ADR 0207's scenarios) passes on the new
   mechanism.

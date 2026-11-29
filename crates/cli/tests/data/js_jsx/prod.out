@@ -1,0 +1,10 @@
+{"f":"jsxs","type":"div","props":{"className":"a","id":1,"children":["hi & there ",1," ",{"f":"jsx","type":"b","props":{},"n":2}," "]},"key":"k","n":3}
+{"f":"jsxs","type":"Fragment","props":{"children":[{"f":"jsx","type":"span","props":{"children":"a"},"n":2},"text"]},"n":2}
+{"f":"jsx","type":"Button","props":{"label":"go","title":"t","data-x":"y","aria-hidden":true},"n":2}
+{"f":"createElement","type":"div","props":{"title":"t","key":"late"},"children":["child"],"n":3}
+{"f":"jsx","type":"ul","props":{"children":[{"f":"jsxs","type":"li","props":{"children":["item ",1]},"key":1,"n":3},{"f":"jsxs","type":"li","props":{"children":["item ",2]},"key":2,"n":3}]},"n":2}
+{"f":"jsxs","type":"p","props":{"children":["s","t"]},"n":2}
+{"f":"jsx","type":"p","props":{"children":"a b <> AB &unknown; &amp"},"n":2}
+{"f":"jsx","type":"svg:rect","props":{"xlink:href":"#r"},"n":2}
+{"f":"jsx","type":"i","props":{"children":"w"},"n":2}
+{"f":"jsx","type":"br","props":{},"n":2}

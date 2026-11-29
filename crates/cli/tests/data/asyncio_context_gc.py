@@ -1,3 +1,9 @@
+# RUN: --jit=off --baseline=off %s
+# RUN: --jit=on --baseline=off %s
+# ENV: X2_JIT_IR_PICOS=1000000
+# STDERR: jit_async_exits/empty.out
+# STDOUT: asyncio_context_gc.py.out
+
 import asyncio
 import contextvars
 import gc

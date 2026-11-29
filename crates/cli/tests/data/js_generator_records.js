@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: js_generator_records.js.out
+
 const log = [];
 function* g(n) { try { for (let i = 0; i < n; i++) yield i; return 'r'; } finally { log.push('fin' + n); } }
 function* h() { yield 1; yield 2; return 3; }

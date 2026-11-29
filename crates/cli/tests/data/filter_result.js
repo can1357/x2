@@ -1,3 +1,4 @@
+// RUN: --jit=off --baseline=off %s
 import { collect } from "py:gc";
 import { getsizeof } from "py:sys";
 

@@ -1,3 +1,6 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --jit-hotloop=4 %s
+// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_using.js (test_scopes) at 6a051e88d97c; see ../LICENSE.
 // Adapted: the direct-eval case moved to ../eval/using-scopes-eval.js.
 import { assert, assertThrows, assertArrayEquals } from "../assert.js";

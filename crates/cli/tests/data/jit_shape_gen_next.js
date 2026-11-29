@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_gen_next.js.out
+
 // `g.next()` and `g.next(v)` of JS generators in a hot loop: the bodies are inlined (no
 // generic step), with their `{ value, done }` results; exhaustion, a throw in a body and a
 // prototype override changed under a trace keep the interpreter's answers.

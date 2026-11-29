@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: upgrade_head.out
+// ONLY: macos linux
+
 // Upgrade and CONNECT heads: bytes after a 101 response (or a CONNECT tunnel's 200) that
 // arrive in the same packet are handed to the `upgrade`/`connect` listener as its `head`,
 // while bytes arriving later are delivered as socket `data`.

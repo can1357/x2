@@ -1,3 +1,6 @@
+// RUN: %tiers %s
+// RUN: --jit=off --baseline=off --gc-verify %s
+// STDOUT: js_native_expandos.out
 "use strict";
 import "./js_arguments_expandos.js";
 

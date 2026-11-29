@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_js_destructuring.js.out
+
 // Array destructuring, spread, `for … of` and `for … in` under changes the traces must
 // notice: arrays changing length or growing holes, own and replaced `@@iterator`s, a
 // `return` method appearing on `Object.prototype` and keys deleted during `for … in`.

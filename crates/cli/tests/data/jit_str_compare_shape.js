@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_str_compare_shape.js.out
+
 // One loop with the fused compares: string relational operators, `toLowerCase` equality,
 // `slice`/`substring` equality and `.length`.
 function run(n) {

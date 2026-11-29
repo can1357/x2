@@ -1,3 +1,5 @@
+// RUN: %tiers %s
+// STDOUT: symbols.bun.out
 const t = (n, f) => { try { console.log(n, String(f())); } catch (e) { console.log(n, "THROW", e.name, e.message); } };
 class A { static [Symbol.hasInstance](x) { return x === 1; } }
 t("hasInstance", () => 1 instanceof A);

@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: web_worker.bun.out
+// ONLY: macos linux
+
 // Bun's web `Worker` global and the worker-side `self` scope: the open/message/error/close
 // events and their classes, `onmessage` handlers on both sides, `postMessage` transfers,
 // `argv`/`workerData` options, errors, exit codes and `terminate()`.

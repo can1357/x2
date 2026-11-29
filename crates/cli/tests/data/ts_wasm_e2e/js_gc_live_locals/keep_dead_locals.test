@@ -1,0 +1,4 @@
+# RUN: --jit=off --baseline=off --js-keep-dead-locals %S/main.js
+# RUN: --baseline=always --js-keep-dead-locals %S/main.js
+# RUN: --jit=on --jit-hotloop=2 --js-keep-dead-locals %S/main.js
+# STDOUT: keep_dead_locals.out

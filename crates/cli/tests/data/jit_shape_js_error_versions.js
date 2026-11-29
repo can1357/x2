@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_js_error_versions.js.out
+
 // Errors built, thrown, caught and tested by class in loops, while the program changes what
 // the interpreter remembers about the classes involved: every line is node's under every
 // tier.

@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_bigint_words.js.out
+
 function step(x) {
     return ((3n * -(-x) + 11n) % (2n ** 8n)) ^ 7n;
 }

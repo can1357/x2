@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_js_destructuring_shape.js.out
+
 // Array destructuring, spread and `for … of` over arrays: every loop traces without a
 // generic interpreter step.
 function main() {

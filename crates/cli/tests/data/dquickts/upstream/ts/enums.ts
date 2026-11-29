@@ -1,3 +1,6 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --jit-hotloop=4 %s
+// STDOUT: ../../../ok.out
 // Ported from dquickts tests/test_typescript.ts (test_enums) at 6a051e88d97c; see ../LICENSE.
 // Adapted: the direct-eval assertion on the block scoped enum moved to ../eval/ts-enum-block-scope.ts.
 import { assert } from "../assert.js";

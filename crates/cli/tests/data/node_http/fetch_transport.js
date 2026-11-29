@@ -1,3 +1,7 @@
+// RUN: %tiers %s
+// STDOUT: fetch_transport.out
+// ONLY: macos linux
+
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const https = require('node:https');

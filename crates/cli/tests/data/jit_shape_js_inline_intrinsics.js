@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_js_inline_intrinsics.js.out
+
 function check(ok, why) { if (!ok) throw Error(why); }
 function copy(o, key, value) {
     const { skip, ...rest } = o;

@@ -1,3 +1,9 @@
+# RUN: --jit=off --baseline=off %s
+# RUN: --jit=on --baseline=off %s
+# RUN: --jit=on --baseline=on %s
+# RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+# STDOUT: jit_str_calls.py.out
+
 # Fused string calls (`sep.join(s.split(old))`, `len(s.encode())`) against CPython: each case
 # runs in a hot loop, and the inputs change mid-loop so the fused groups exit to the interpreter.
 

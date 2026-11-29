@@ -1,0 +1,9 @@
+46350 299 sub:1 object299
+get:u 299 get:u 299
+set:u 5
+7
+get:u u function function
+set:u 9
+static set u 1
+static set function 2
+function 0 1 get value set value

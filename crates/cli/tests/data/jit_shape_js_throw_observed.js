@@ -1,3 +1,9 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=on --baseline=off %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=on --jit-hotloop=3 %s
+// STDOUT: jit_shape_js_throw_observed.js.out
+
 // Throws in hot loops whose error is observed after all, or stops being unobservable while
 // the loop runs: every line is node's under every tier (jit.md §11 "Elided exceptions").
 

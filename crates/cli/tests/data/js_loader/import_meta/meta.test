@@ -1,0 +1,3 @@
+# RUN: %S/sub/meta.mjs
+# STDOUT: meta.out
+# UNSET: NODE_ENV

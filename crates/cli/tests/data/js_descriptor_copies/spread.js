@@ -1,3 +1,7 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --baseline=always %s
+// RUN: --jit=on --jit-hotloop=4 %s
+// STDOUT: spread.out
 const out = [];
 const show = (label, o) => out.push(label + " " + JSON.stringify(Object.getOwnPropertyNames(o)) + " " + JSON.stringify(o) + " syms=" + Object.getOwnPropertySymbols(o).map(String).join(",") + " frozen=" + Object.isFrozen(o) + " ext=" + Object.isExtensible(o));
 const tag = Symbol("tag"), vis = Symbol("vis");

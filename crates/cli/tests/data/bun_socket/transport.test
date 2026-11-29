@@ -1,0 +1,2 @@
+# RUN: run %S/../bun_socket.js transport
+# STDOUT: transport.out

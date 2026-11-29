@@ -1,3 +1,6 @@
+// RUN: --jit=off --baseline=off %s
+// STDOUT: callback_replace.js.out
+
 import { collect } from "py:gc";
 
 function check(actual, expected, label) {

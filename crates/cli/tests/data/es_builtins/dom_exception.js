@@ -1,3 +1,5 @@
+// RUN: %tiers %s
+// STDOUT: dom_exception.bun.out
 // Oracle: bun 1.4.4 and node 26.2 print this identically (`bun dom_exception.js`).
 //
 // `DOMException` is a WebIDL interface: its prototype holds `constructor` as a hidden data

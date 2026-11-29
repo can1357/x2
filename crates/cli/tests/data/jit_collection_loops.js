@@ -1,3 +1,11 @@
+// RUN: --jit=off --baseline=off %s
+// RUN: --jit=off --baseline=always %s
+// RUN: --jit=on --baseline=off --jit-hotloop=3 %s
+// RUN: --jit=on --baseline=on %s
+// RUN: --jit=on --baseline=always --jit-hotloop=3 %s
+// RUN: --jit=on --baseline=off --jit-hotloop=3 --deopt-stress %s
+// STDOUT: jit_collection_loops.js.out
+
 // for…of over Map/Set iterators stepped in IR (js_table_iter_entry), and startsWith/endsWith
 // with a computed needle (js_str_affix): results must match the interpreter's under mutation.
 function check(ok, what) { if (!ok) throw new Error(what); }
