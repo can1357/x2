@@ -1458,6 +1458,9 @@ pub enum Release {
 }
 
 impl Release {
+    // Every inlined allocation fast path, in every crate, indexes by it: without the hint
+    // a non-LTO build calls this one-instruction function and spills around the call.
+    #[inline]
     pub(crate) const fn index(self) -> usize {
         self as usize
     }

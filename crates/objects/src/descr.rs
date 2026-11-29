@@ -97,12 +97,14 @@ impl NativeFunction {
 
     /// The type whose namespace defines it (the receiver type of a descriptor); `None` for
     /// free functions.
+    #[inline]
     pub const fn owner(&self) -> Option<Gc<Type>> {
         self.owner.get()
     }
 
     /// `__self__` of a builtin function or method: the receiver, the class of a class
     /// method or `__new__`, a module, or `None`.
+    #[inline]
     pub const fn bound(&self) -> Value {
         self.bound.get()
     }

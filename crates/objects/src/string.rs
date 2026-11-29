@@ -437,6 +437,7 @@ pub fn js_array_index(text: Gc<Str>) -> Option<usize> {
 }
 
 /// Return whether every code point is ASCII.
+#[inline]
 pub fn is_ascii(text: Gc<Str>) -> bool {
     text.state.get() & ASCII != 0
 }
