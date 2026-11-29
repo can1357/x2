@@ -63,7 +63,7 @@ pub mod js_cache {
 pub use crate::ops::js::{fast_binop as js_fast_binop, fast_unary as js_fast_unary};
 pub use crate::ops::{
     AUX_LIST_APPEND, AUX_NO_SELF, CLASS_PY_INIT, NATIVE_FUNCTION, NATIVE_ISINSTANCE,
-    NATIVE_JS_CONTROL, NATIVE_JS_NEW_CLASS, NATIVE_JS_CONSTRUCTOR_RESULT, NATIVE_JS_UNWRAP, NATIVE_LEN, NATIVE_ORD, isinstance_cached, method_leaf_site,
+    NATIVE_JS_CONTROL, NATIVE_JS_NEW_CLASS, NATIVE_JS_CONSTRUCTOR_RESULT, NATIVE_JS_PRIVATE, NATIVE_JS_UNWRAP, NATIVE_LEN, NATIVE_ORD, private_cached, isinstance_cached, method_leaf_site,
     native_cached, native_method_site,
 };
 

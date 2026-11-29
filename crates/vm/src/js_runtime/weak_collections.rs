@@ -15,6 +15,7 @@
 use core::hash::{BuildHasherDefault, Hasher};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use abi::Value;
 use gc::{Liveness, Tracer};
@@ -208,6 +209,49 @@ pub(crate) fn put(rt: &mut Rt, map: Value, key: Value, value: Value) -> PyResult
     }
     stored(rt, map);
     Ok(())
+}
+
+/// Replaces the value of the runtime-owned weak table `map` for `key` when it holds one;
+/// whether it did. One probe, and the table keeps its size. Never runs guest code.
+pub(super) fn trusted_replace(rt: &mut Rt, map: Value, key: Value, value: Value) -> bool {
+    let table = native::get::<WeakTable>(&map).expect("runtime weak table");
+    let [single, _] = table.single.get();
+    if !single.is_unbound() && single == key {
+        table.single.set([key, value]);
+    } else if let Some(slot) = table.entries.borrow_mut().get_mut(&key.to_bits()) {
+        *slot = value;
+    } else {
+        return false;
+    }
+    if let Some(object) = object_of(map) {
+        rt.barrier_object(object);
+    }
+    true
+}
+
+/// Adds `value` for the heap object `key` to the runtime-owned weak table `map` unless it
+/// holds one already; whether it did. One probe. Never runs guest code.
+pub(super) fn trusted_insert(rt: &mut Rt, map: Value, key: Value, value: Value) -> bool {
+    debug_assert!(key.is_heap(), "weak keys are heap objects");
+    let table = native::get::<WeakTable>(&map).expect("runtime weak table");
+    let [single, _] = table.single.get();
+    if single == key && !key.is_unbound() {
+        return false;
+    }
+    {
+        let mut entries = table.entries.borrow_mut();
+        if single.is_unbound() && entries.is_empty() {
+            table.single.set([key, value]);
+        } else {
+            match entries.entry(key.to_bits()) {
+                Entry::Occupied(_) => return false,
+                Entry::Vacant(slot) => { slot.insert(value); }
+            }
+            table.note_capacity(&entries);
+        }
+    }
+    stored(rt, map);
+    true
 }
 
 /// Removes the entry of `key` from `map`; whether there was one.

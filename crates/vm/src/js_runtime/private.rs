@@ -8,6 +8,9 @@ use gc::Tracer;
 use objects::native::{self, NativeObject};
 use objects::string::Str;
 use objects::{BuiltinType, Exc, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, typeops};
+use compiler::CodeFlags;
+
+use crate::function::Function;
 
 use super::{call_this, is_js_object, registered, rust_text, type_error, vm_of, weak_collections};
 use crate::registry::TypeKey;
@@ -20,6 +23,9 @@ struct Brand {
     // A lexical name has one declaration kind across all receivers. Only an
     // accessor needs a descriptor; method entries can store the live function.
     kind: Cell<Option<Kind>>,
+    // The last accessor descriptors defined, a half pair (one function) and a full one:
+    // a class evaluation installs the same immutable pair on every instance.
+    accessors: [Cell<Value>; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +36,9 @@ unsafe impl NativeObject for Brand {
     fn trace(&self, tracer: &mut Tracer) {
         tracer.value(self.key_name);
         tracer.value(self.entries);
+        for accessor in &self.accessors {
+            tracer.value(accessor.get());
+        }
     }
 }
 
@@ -65,6 +74,11 @@ pub(super) static PRIVATE: MethodDef = MethodDef::method(
     NativeFn::Positional { min: 2, max: 4, f: dispatch },
 ).with_trace(trace_write);
 
+/// Whether `def` is the `js_private` helper's definition.
+pub fn is_helper(def: &MethodDef) -> bool {
+    core::ptr::eq(def, &PRIVATE)
+}
+
 /// A private brand with one receiver can read its inline ephemeron slot directly.
 pub fn trace_slot(obj: Value, token: Value) -> Option<(Value, i64, Value)> {
     let brand = native::get::<Brand>(&token)?;
@@ -84,24 +98,69 @@ pub fn trace_read(op: i64, obj: Value, token: Value) -> Option<Value> {
 }
 
 /// Field writes and first declarations only; never invoke an accessor or
-/// report a brand error through the trace. `put` supplies the ephemeron barrier.
+/// report a brand error through the trace. The table store supplies the ephemeron barrier.
 fn trace_write(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
     let &[selector, object, token, value] = args else { return None };
     if !names.is_none() || !selector.is_int() || !is_js_object(object) { return None; }
     let op = JsPrivateOp::from_i64(selector.as_int())?;
     let brand = native::get::<Brand>(&token)?;
-    let present = weak_collections::trusted_get(brand.entries, object).is_some();
-    let result = match op {
-        JsPrivateOp::Set if present && brand.kind.get() == Some(Kind::Field) => value,
-        JsPrivateOp::Field | JsPrivateOp::Method if !present => {
-            let kind = if matches!(op, JsPrivateOp::Field) { Kind::Field } else { Kind::Method };
-            if brand.kind.get().is_some_and(|old| old != kind) { return None; }
-            brand.kind.set(Some(kind));
-            Value::UNDEFINED
+    match op {
+        JsPrivateOp::Set if brand.kind.get() == Some(Kind::Field) => {
+            weak_collections::trusted_replace(rt, brand.entries, object, value).then_some(Ok(value))
         }
-        _ => return None,
-    };
-    Some(weak_collections::put(rt, brand.entries, object, value).map(|()| result))
+        JsPrivateOp::Field | JsPrivateOp::Method => {
+            let kind = if matches!(op, JsPrivateOp::Field) { Kind::Field } else { Kind::Method };
+            if brand.kind.get().is_some_and(|old| old != kind)
+                || !weak_collections::trusted_insert(rt, brand.entries, object, value)
+            {
+                return None;
+            }
+            brand.kind.set(Some(kind));
+            Some(Ok(Value::UNDEFINED))
+        }
+        _ => None,
+    }
+}
+
+/// The interpreter's answer to a cached `js_private` read needing no native call.
+///
+/// `args` is the call window (selector, receiver, brand) of a data field or method read or
+/// a brand check. Reads only; `None` for every other operation, an accessor, a missing
+/// member or a non-object receiver.
+#[inline]
+pub fn quick(args: &[Value]) -> Option<Value> {
+    let &[selector, obj, token] = args else { return None };
+    if !selector.is_int() { return None; }
+    trace_read(selector.as_int(), obj, token)
+}
+
+/// The getter a cached `js_private` read of a private accessor runs.
+///
+/// `args` is the call window (selector, receiver, brand). The interpreter enters the frame
+/// of this linked JS getter where the native call would call it; the flag says whether it
+/// takes the receiver as its one positional argument (a getter that reads `this`) or takes
+/// none. Reads only.
+pub fn quick_getter(args: &[Value]) -> Option<(Gc<Function>, bool)> {
+    let &[selector, obj, token] = args else { return None };
+    if selector != Value::int(JsPrivateOp::Get as i64)? || !is_js_object(obj) { return None; }
+    let brand = native::get::<Brand>(&token)?;
+    if brand.kind.get() != Some(Kind::Accessor) { return None; }
+    let descriptor = weak_collections::trusted_get(brand.entries, obj)?;
+    let function = super::function_props::js_function(native::get::<Accessor>(&descriptor)?.get)?;
+    let code = function.code();
+    if code.has_flags(CodeFlags::METHOD) {
+        (function.receiver_arity() == 1).then_some((function, true))
+    } else {
+        (!code.has_flags(CodeFlags::JS_THIS) && function.fast_arity() == 0).then_some((function, false))
+    }
+}
+
+/// The `js_private` body for a cached call window `args` whose arity the call site fixed.
+///
+/// # Errors
+/// As the operation: brand-check `TypeError`s and whatever an accessor raises.
+pub fn call(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
+    dispatch(rt, Value::NONE, args)
 }
 
 fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
@@ -112,7 +171,8 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     if matches!(op, JsPrivateOp::Name) {
         let ty = registered(rt, &BRAND_TYPE)?;
         let entries = weak_collections::new_map(rt)?;
-        return native::alloc(rt, ty, Brand { key_name: obj, entries, kind: Cell::new(None) });
+        let accessors = [Cell::new(Value::UNDEFINED), Cell::new(Value::UNDEFINED)];
+        return native::alloc(rt, ty, Brand { key_name: obj, entries, kind: Cell::new(None), accessors });
     }
     if !is_js_object(obj) {
         return Err(type_error(rt, "Private members require an object receiver"));
@@ -120,7 +180,6 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let token = *args.get(2).ok_or_else(|| rt.raise(Exc::SystemError, "missing private brand"))?;
     let brand = native::get::<Brand>(&token)
         .ok_or_else(|| rt.raise(Exc::SystemError, "invalid private brand"))?;
-    let current = weak_collections::get(rt, brand.entries, obj)?;
     let value = args.get(3).copied().unwrap_or(Value::UNDEFINED);
     let defining = match op {
         JsPrivateOp::Field => Some(Kind::Field),
@@ -135,6 +194,25 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             Some(_) => {}
         }
     }
+    // A field write and a field or method declaration: one probe, no descriptor.
+    match op {
+        JsPrivateOp::Set if brand.kind.get() == Some(Kind::Field) => {
+            return if weak_collections::trusted_replace(rt, brand.entries, obj, value) {
+                Ok(value)
+            } else {
+                Err(member_error(rt, brand, "is not declared on this object"))
+            };
+        }
+        JsPrivateOp::Field | JsPrivateOp::Method => {
+            return if weak_collections::trusted_insert(rt, brand.entries, obj, value) {
+                Ok(Value::UNDEFINED)
+            } else {
+                Err(member_error(rt, brand, "is already declared on this object"))
+            };
+        }
+        _ => {}
+    }
+    let current = weak_collections::get(rt, brand.entries, obj)?;
     let descriptor = if brand.kind.get() == Some(Kind::Accessor) {
         current.and_then(|value| native::get::<Accessor>(&value).copied())
     } else { None };
@@ -158,10 +236,6 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
             }
             Ok(value)
         }
-        JsPrivateOp::Field | JsPrivateOp::Method if current.is_none() => {
-            weak_collections::put(rt, brand.entries, obj, value)?;
-            Ok(Value::UNDEFINED)
-        }
         JsPrivateOp::Getter | JsPrivateOp::Setter => {
             let (get, set) = match descriptor {
                 Some(Accessor { get, set }) => (get, set),
@@ -173,18 +247,30 @@ fn dispatch(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
                 JsPrivateOp::Setter if set.is_undefined() => Accessor { get, set: value },
                 _ => return Err(member_error(rt, brand, "is already declared on this object")),
             };
-            define_descriptor(rt, brand, obj, descriptor)
+            define_descriptor(rt, token, brand, obj, descriptor)
         }
         _ => Err(member_error(rt, brand, "is already declared on this object")),
     }
 }
 
-fn define_descriptor(rt: &mut Rt, brand: &Brand, obj: Value, data: Accessor) -> PyResult<Value> {
+fn define_descriptor(rt: &mut Rt, token: Value, brand: &Brand, obj: Value, data: Accessor) -> PyResult<Value> {
+    let cache = &brand.accessors[usize::from(!data.get.is_undefined() && !data.set.is_undefined())];
+    let cached = cache.get();
+    if let Some(&Accessor { get, set }) = native::get::<Accessor>(&cached)
+        && get == data.get && set == data.set
+    {
+        weak_collections::put(rt, brand.entries, obj, cached)?;
+        return Ok(Value::UNDEFINED);
+    }
     let ty = registered(rt, &BRAND_TYPE)?;
     abi::rooted(rt, 1, |rt, roots| {
         let descriptor = native::alloc(rt, ty, data)?;
         roots.set(0, descriptor);
         weak_collections::put(rt, brand.entries, obj, descriptor)?;
+        cache.set(descriptor);
+        if let Some(object) = objects::object_of(token) {
+            rt.barrier_object(object);
+        }
         Ok(Value::UNDEFINED)
     })
 }

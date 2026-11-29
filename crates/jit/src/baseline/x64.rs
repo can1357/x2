@@ -6122,6 +6122,7 @@ impl Compiler<'_, '_> {
             && !js_control
             && aux != vm::jit_api::NATIVE_JS_UNWRAP
             && aux != vm::jit_api::NATIVE_JS_CONSTRUCTOR_RESULT
+            && aux != vm::jit_api::NATIVE_JS_PRIVATE
         {
             return false;
         }
@@ -6130,6 +6131,10 @@ impl Compiler<'_, '_> {
         self.native_site(pc, site, window - 2, aux, slow);
         self.asm.cmpm32(R9, SITE_VERSION, vm::quicken::POISON);
         self.asm.jcc(Cond::E, slow);
+        if aux == vm::jit_api::NATIVE_JS_PRIVATE && count == 3 {
+            self.private_read(window, dest, slow);
+            return true;
+        }
         let (call, done) = (self.asm.label(), self.asm.label());
         if isinstance && count == 2 {
             self.isinstance(window, dest, call, done);
@@ -6220,6 +6225,19 @@ impl Compiler<'_, '_> {
         self.asm.ld(R10, BASE, (window as i64 - 2) * 8);
         self.asm.jmp(call);
         self.asm.section = section;
+    }
+
+    /// The `NATIVE_JS_PRIVATE` read of the three-value window at `window` into `R[dest]`:
+    /// a private field or method, or a brand check, answered by `private_cached`; anything
+    /// else (a private getter's frame, a failed check) runs the instruction at `slow`.
+    fn private_read(&mut self, window: usize, dest: usize, slow: Label) {
+        self.asm.lea(RDI, BASE, window as i64 * 8);
+        let helper: unsafe extern "C" fn(*const Value) -> u64 = vm::jit_api::private_cached;
+        self.asm.imm(R11, (helper as usize) as u64);
+        self.asm.e(|e| e.call_r(R11));
+        self.asm.cmpi(RAX, Value::MISSING.to_bits());
+        self.asm.jcc(Cond::E, slow);
+        self.asm.st(RAX, BASE, dest as i64 * 8);
     }
 
     /// Direct exact-arity class construction. `JsNew` caches its first argument (the

@@ -1,0 +1,21 @@
+sum 404550 hits 3 count 300
+constants ab
+failing getter 200
+written 219100
+doubled stranger: TypeError
+read stranger: TypeError
+doubled stranger: TypeError
+read stranger: TypeError
+doubled stranger: TypeError
+read stranger: TypeError
+doubled stranger: TypeError
+read stranger: TypeError
+doubled after warm: TypeError
+getter-only write: TypeError
+method write: TypeError
+brands 600
+stamp 0: s!
+stamp 1: TypeError
+stamp 2: TypeError
+stamp frozen: s!
+stamped true false

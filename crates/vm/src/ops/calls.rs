@@ -27,7 +27,7 @@ use crate::call;
 use crate::cell::{self, ClosureCell};
 use compiler::opflags::{MAKE_CELL_LAZY_EMPTY, MAKE_CELL_LAZY_NEXT};
 use crate::code::{self, CallCache, Code, call_site, global_site, running_code};
-use crate::frame;
+use crate::frame::{self, AfterCall};
 use crate::function::{self, Function, FunctionField, NO_FAST_ARITY, frame_function};
 use crate::generator::{self, AnyGen, GenKind, GenState};
 use crate::js_runtime::{self, JsNewPlan, CollectionMethod, MathLeaf, MethodLeaf};
@@ -571,6 +571,26 @@ pub const NATIVE_JS_UNWRAP: u32 = 13;
 /// A `NATIVE_FUNCTION` plan whose fast variant picks the result of a `new` or `super(...)`
 /// that cannot throw (`js_runtime::constructor_result_quick`) without the native call.
 pub const NATIVE_JS_CONSTRUCTOR_RESULT: u32 = 14;
+/// A call of the JavaScript private-name helper (`js_runtime::is_private_helper`) on a member.
+///
+/// A `NATIVE_FUNCTION` plan whose fast variant reads a private field or method, or checks
+/// a brand (`js_runtime::private_quick`), without the native call; its generic variant
+/// enters a private getter's frame (`js_runtime::private_getter`), and every other
+/// operation calls the helper's body directly ([`native_cached`]).
+pub const NATIVE_JS_PRIVATE: u32 = 15;
+
+/// The inline answer of a three-value [`NATIVE_JS_PRIVATE`] window `args` (selector,
+/// receiver, brand) for compiled tiers: a private field or method read or a brand check
+/// (`js_runtime::private_quick`), or `MISSING` when the instruction must run (a getter's
+/// frame, a failed check's `TypeError`). Allocates nothing and runs no JS.
+///
+/// # Safety
+/// `args` points at three readable values.
+pub unsafe extern "C" fn private_cached(args: *const Value) -> u64 {
+    // SAFETY: caller contract.
+    let args = unsafe { slice::from_raw_parts(args, 3) };
+    js_runtime::private_quick(args).unwrap_or(Value::MISSING).to_bits()
+}
 
 /// The inline answer of a [`NATIVE_JS_UNWRAP`] or [`NATIVE_JS_CONSTRUCTOR_RESULT`] call on
 /// `args`, or `None` when the helper must run. Reads only.
@@ -879,6 +899,7 @@ fn variant(plan: &Plan) -> &'static str {
             NATIVE_JS_CONTROL => "js_control",
             NATIVE_JS_UNWRAP => "js_unwrap",
             NATIVE_JS_CONSTRUCTOR_RESULT => "js_constructor_result",
+            NATIVE_JS_PRIVATE => "js_private",
             _ => "?",
         },
         Op::CALL_METHOD_NATIVE | Op::CALL_METHOD_LEAF => {
@@ -1083,6 +1104,7 @@ fn plan_plain(rt: &Rt, callee: Value, nargs: usize) -> Option<Plan> {
                     (Some(Intrinsic::JsControl), 2 | 3) => NATIVE_JS_CONTROL,
                     (Some(Intrinsic::JsUnwrapExc), 1) => NATIVE_JS_UNWRAP,
                     (Some(Intrinsic::JsConstructorResult), 1..=3) => NATIVE_JS_CONSTRUCTOR_RESULT,
+                    (None, 3 | 4) if js_runtime::is_private_helper(def) => NATIVE_JS_PRIVATE,
                     _ => NATIVE_FUNCTION,
                 }
             }
@@ -1782,6 +1804,30 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         unsafe { st.w(o.a(), value) };
         return Ctl::Next;
     }
+    // A private field, method or brand check read inline; a private getter runs as a frame.
+    if cache.aux == NATIVE_JS_PRIVATE
+        && callee == cache.cached
+        && cache.version != quicken::POISON
+    {
+        // SAFETY: B..B+C is the verified argument window of this call; both answers only
+        // read, and the runtime borrow ends with them.
+        let args = unsafe { slice::from_raw_parts(st.base.wrapping_add(o.b()).cast_const(), o.c()) };
+        if let Some(value) = js_runtime::private_quick(args) {
+            quicken::plans::taken(Op::CALL_NATIVE, "js_private");
+            // SAFETY: A is a verified register.
+            unsafe { st.w(o.a(), value) };
+            return Ctl::Next;
+        }
+        generic!(st, o);
+        if let Some((getter, takes_receiver)) = js_runtime::private_getter(args) {
+            quicken::plans::taken(Op::CALL_NATIVE, "js_private_getter");
+            let receiver = [args[1]];
+            let inputs: &[Value] = if takes_receiver { &receiver } else { &[] };
+            // SAFETY: the getter's exact arity is `inputs.len()`; the call is one
+            // instruction whose X word was fetched.
+            return unsafe { frame::enter_py_above(st, o, getter, inputs, AfterCall::Write(o.a())) };
+        }
+    }
     // A JS control call answered inline (`js_runtime::control_quick`: an array destructured
     // by direct indexing, the array-iteration check). Every other operation calls the helper.
     if cache.aux == NATIVE_JS_CONTROL
@@ -1893,6 +1939,7 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
             || cache.aux == NATIVE_JS_CONTROL
             || cache.aux == NATIVE_JS_UNWRAP
             || cache.aux == NATIVE_JS_CONSTRUCTOR_RESULT
+            || cache.aux == NATIVE_JS_PRIVATE
         {
             (cache.version != quicken::POISON, None)
         } else {
@@ -2835,6 +2882,10 @@ pub unsafe extern "C" fn native_cached(
     }
     if let Some(value) = js_helper_quick(rt, kind, args) {
         return to_abi(Ok(value));
+    }
+    if kind == NATIVE_JS_PRIVATE {
+        // The plan pinned the helper, whose arity this site's window fits.
+        return to_abi(js_runtime::private_quick(args).map_or_else(|| js_runtime::private_call(rt, args), Ok));
     }
     let result = if kind == NATIVE_CLASS {
         typeops::call_type(
