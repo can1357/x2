@@ -426,6 +426,16 @@ impl Backend for Arm64<'_> {
         Ok(())
     }
 
+    fn inline_call(ins: IrIns, calls: &[crate::ir::CallInfo]) -> bool {
+        let id = crate::helpers::FMA;
+        // Assembly clients can supply their own table: the slot alone isn't an identity.
+        ins.op() == IrOp::CALLN
+            && ins.op2 == id.0
+            && calls.get(usize::from(id.0)).is_some_and(|row| {
+                row.addr == crate::helpers::fma as *const () as usize
+            })
+    }
+
     fn cold_preserves_scratch(op: IrOp) -> bool {
         matches!(
             op,
@@ -503,6 +513,7 @@ impl Backend for Arm64<'_> {
                 continue;
             }
             let helper = match ins.op() {
+                IrOp::CALLN if Self::inline_call(ins, cx.input.calls) => None,
                 op if op.is_call() => cx.input.calls.get(usize::from(ins.op2)).map(|info| info.addr),
                 IrOp::OBAR | IrOp::ABAR => cx.barrier_helper(ins).ok(),
                 IrOp::PROF => {
@@ -668,6 +679,7 @@ impl Backend for Arm64<'_> {
             op if op.is_memory_store() => store(cx, ins),
             IrOp::OBAR | IrOp::ABAR => barrier(cx, ins),
             IrOp::PROF => profile(cx, ins),
+            IrOp::CALLN if Self::inline_call(ins, cx.input.calls) => fused_multiply_add(cx, r, ins),
             op if op.is_call() => {
                 cx.asm_call(r, |cx| publish(cx, r))
             }
@@ -1368,6 +1380,16 @@ fn pair_high(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> 
     let dst = cx.dest(r, FPRS)?;
     let pair = cx.alloc1(ins.ref1(), FPRS.without(dst))?;
     cx.be.emit(Ok(enc::mov_high(fpr(dst), fpr(pair))))
+}
+
+/// The pure libm FMA call's verified `CARG (CARG a b) c` chain, as one instruction.
+fn fused_multiply_add(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let tail = cx.ir.ins(ins.ref1());
+    let pair = cx.ir.ins(tail.ref1());
+    let dst = cx.dest(r, FPRS)?;
+    let (a, b) = two_regs(cx, pair, dst, FPRS)?;
+    let c = cx.alloc1(tail.ref2(), FPRS.without(a).without(b))?;
+    cx.be.emit(Ok(enc::fmadd(fpr(dst), fpr(a), fpr(b), fpr(c))))
 }
 
 /// `MULERR a b`: the product into the destination, then `a * b` minus it in one rounding

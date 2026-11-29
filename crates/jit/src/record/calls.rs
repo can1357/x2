@@ -66,6 +66,8 @@ enum Leaf {
     Sum,
     /// `builtins.isinstance`.
     IsInstance,
+    /// `math.fma`, with exactly one binary64 rounding.
+    Fma,
     /// `math.sqrt`.
     Sqrt,
     /// `math.sin`.
@@ -3239,6 +3241,7 @@ fn leaf_of(rt: &Rt, callee: Value) -> Option<Leaf> {
         (Some(objects::Intrinsic::Extremum), "max") => return Some(Leaf::Max),
         (Some(objects::Intrinsic::Math), name) => {
             return match name {
+                "fma" => Some(Leaf::Fma),
                 "sqrt" => Some(Leaf::Sqrt),
                 "sin" => Some(Leaf::Sin),
                 "cos" => Some(Leaf::Cos),
@@ -3306,6 +3309,9 @@ fn accepts(rec: &Recorder, leaf: Leaf, args: &[Value], slots: Range<usize>) -> b
         }
         (Leaf::Min | Leaf::Max, [items]) if count == 1 => fold_kind(*items, false).is_some(),
         (Leaf::Sum, [items]) if count == 1 => fold_kind(*items, true).is_some(),
+        (Leaf::Fma, _) => count == 3 && args.iter().all(|x| {
+            x.is_kind(Kind::Int) || (x.is_kind(Kind::Float) && x.as_f64().is_finite())
+        }),
         (Leaf::Sqrt, [x]) => {
             (x.is_kind(Kind::Float) && x.as_f64() >= 0.0)
                 || (x.is_kind(Kind::Int) && x.as_int() >= 0)
@@ -3743,6 +3749,21 @@ fn emit_leaf(
                 index.0,
                 conv_mode(IrType::I64, IrType::INT),
             )
+        }
+        Leaf::Fma => {
+            let mut operands = [IrRef::NONE_OPERAND; 3];
+            for (operand, slot) in operands.iter_mut().zip(args) {
+                let x = rec.get(slot)?;
+                *operand = as_float(rec, x)?;
+            }
+            let result = helpers::call(rec, helpers::FMA, &operands)?;
+            // One ordered postcondition suffices: every invalid operation or overflow
+            // produces a nonfinite result. Replay those and valid NaNs/infinities at CALL,
+            // before its destination is set; the builtin distinguishes them.
+            let magnitude = rec.emit(IrOp::ABS, IrType::FLT, result.0, 0)?;
+            let infinity = kflt(rec, f64::INFINITY)?;
+            rec.guard(IrOp::LT, magnitude, infinity)?;
+            Ok(result)
         }
         Leaf::Sqrt => {
             let x = rec.get(first)?;

@@ -295,6 +295,59 @@ def constructor_changes(n):
     BagMeta.__call__ = lambda cls: kept
     return allocate_only(n)
 
+def fma_write(op, xs, y, z, out):
+    for i in range(len(xs)):
+        out[i] = op(xs[i], y, z)
+
+def fma_cancellation(n):
+    x = 1.0000000000000002
+    z = -1.0000000000000004
+    out = [None] * n
+    fma_write(math.fma, [x] * n, x, z, out)
+    assert x * x + z == 0.0
+    assert out == [2.0**-104] * n
+    return out[-1]
+
+def fma_exits(n):
+    out = [None] * n
+    def last(x, y, z):
+        fma_write(math.fma, [1.0] * (n-1) + [x], y, z, out)
+        return out[-1]
+
+    assert last(2., 3., 4.) == 10.
+    biggest = 1.7976931348623157e308
+    assert last(biggest, 2., -biggest) == biggest
+    assert math.copysign(1., last(-0., 2., -0.)) == -1.
+    assert last(math.inf, 2., 0.) == math.inf
+    assert math.isnan(last(math.nan, 2., 0.))
+
+    for x, y, z, expected, error in [
+        (biggest, 2., 0., 2., OverflowError),
+        (math.inf, 0., 4., 4., ValueError),
+        (math.inf, 2., -math.inf, -math.inf, ValueError),
+    ]:
+        out = [None] * n
+        try:
+            last(x, y, z)
+        except error:
+            assert out == [expected] * (n-1) + [None]
+        else:
+            raise AssertionError("math.fma must replay the failing call")
+
+    conversions = []
+    class Operand:
+        def __float__(self):
+            conversions.append(1)
+            return 5.
+    assert last(Operand(), 2, 4) == 14. and conversions == [1]
+    original = math.fma
+    try:
+        math.fma = lambda x, y, z: 31.
+        assert last(2., 2., 2.) == 31.
+    finally:
+        math.fma = original
+    return n
+
 def variadic_leaves(n):
     total = 0.0
     for i in range(n):
@@ -2386,6 +2439,18 @@ fn whitelisted_builtins_record_as_ir_and_helpers() {
         &traces,
         &["FPMATH", "list.len", "ABS", "MIN", "MAX", "call:cos"],
     );
+}
+
+#[test]
+fn math_fma_rounds_once_and_replays_nonfinite_results() {
+    let mut fixture = Fixture::new();
+    let expected = Value::from_f64(2.0_f64.powi(-104));
+    let traces = fixture.traces("fma_cancellation", 100, expected);
+    assert_lowered("fused multiply-add", &traces, &["call:fma", "ABS", "LT"]);
+    drop(fixture);
+    let mut compiled = Fixture::start(true);
+    assert_eq!(compiled.call("fma_cancellation", 100), expected);
+    assert_eq!(compiled.call("fma_exits", 100), int(100));
 }
 
 #[test]

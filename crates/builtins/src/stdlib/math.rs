@@ -1435,7 +1435,7 @@ static METHODS: &[MethodDef] = &[
     one_arg!("expm1", expm1),
     one_arg!("fabs", fabs).as_intrinsic(Intrinsic::Math),
     one_arg!("floor", floor).as_intrinsic(Intrinsic::Math),
-    MethodDef::method("fma", NativeFn::Keywords(fma)),
+    MethodDef::method("fma", NativeFn::Keywords(fma)).as_intrinsic(Intrinsic::Math),
     MethodDef::method("fmax", NativeFn::Keywords(fmax)),
     MethodDef::method("fmod", NativeFn::Keywords(fmod)),
     MethodDef::method("fmin", NativeFn::Keywords(fmin)),

@@ -59,9 +59,9 @@ fn scalar_fp(w: u32, rd: u32, rn: u32, rm: u32) -> Option<Instruction> {
         let cond = Operand::Name(COND[field(w, 12, 4) as usize]);
         return Some(Instruction::new("fcsel", [fp(rd), fp(rn), fp(rm), cond]));
     }
-    match w & 0xffe0_8000 {
-        0x1f00_0000 | 0x1f60_8000 => {
-            let name = if double { "fnmsub" } else { "fmadd" };
+    match sd & 0xffe0_8000 {
+        op @ (0x1f00_0000 | 0x1f20_8000) => {
+            let name = if op == 0x1f00_0000 { "fmadd" } else { "fnmsub" };
             return Some(Instruction::new(
                 name,
                 [fp(rd), fp(rn), fp(rm), fp(field(w, 10, 5))],

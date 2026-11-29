@@ -2072,6 +2072,14 @@ pub const fn fp2(op: Fp2, rd: Fpr, rn: Fpr, rm: Fpr) -> u32 {
     })
 }
 
+/// `fmadd dd, dn, dm, da`: `dn * dm + da`, rounded once.
+pub const fn fmadd(rd: Fpr, rn: Fpr, rm: Fpr, ra: Fpr) -> u32 {
+    form!(
+        simd_dp::floatdp3,
+        FMADD_D_floatdp3(rm.code(), ra.code(), rn.code(), rd.code())
+    )
+}
+
 /// `fnmsub dd, dn, dm, da`: `dn * dm - da`, rounded once.
 pub const fn fnmsub(rd: Fpr, rn: Fpr, rm: Fpr, ra: Fpr) -> u32 {
     form!(

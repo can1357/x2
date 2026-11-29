@@ -58,7 +58,7 @@ mod js_base {
     pub(super) const bigint: u16 = shapes + super::shapes::COUNT as u16;
 }
 
-const CORE_COUNT: usize = JS_BIGINT_MULMOD.0 as usize + 1;
+const CORE_COUNT: usize = FMA.0 as usize + 1;
 const HELPER_COUNT: usize = js_base::bigint as usize + bigint::COUNT;
 
 
@@ -658,6 +658,8 @@ pub const CAPTURE_FUNCTION: CallId = CallId(141);
 pub const TRACE_NATIVE_DIRECT: CallId = CallId(142);
 /// Fused truncating `(a*b)%m` on guarded JS BigInts, or `MISSING` to replay at `*`.
 pub const JS_BIGINT_MULMOD: CallId = CallId(143);
+/// The platform C math library's fused multiply-add. The recorder checks for a finite result.
+pub const FMA: CallId = CallId(144);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
 /// finite).
@@ -729,6 +731,8 @@ unsafe extern "C" {
     safe fn sin(x: f64) -> f64;
     /// The platform C math library's `cos` (the one `math.cos` calls).
     safe fn cos(x: f64) -> f64;
+    /// The platform C math library's `fma` (rounded once, also without hardware FMA).
+    pub(crate) safe fn fma(x: f64, y: f64, z: f64) -> f64;
     /// The platform C math library's `pow` (the one `float.__pow__` calls outside ADR 0160).
     #[link_name = "pow"]
     safe fn libm_pow(x: f64, y: f64) -> f64;
@@ -1930,6 +1934,7 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
             ALLOC_RAISE_STORE,
         ),
         entry("js_bigint_mulmod", js_bigint_mulmod as *const () as usize, &[TH, VL, VL, VL], IrType::VAL, Effects::ALLOC),
+        entry("fma", fma as *const () as usize, &[FP, FP, FP], IrType::FLT, Effects::PURE),
     ]
 }
 
@@ -4874,6 +4879,7 @@ mod tests {
             (CAPTURE_FUNCTION, "capture_function"),
             (TRACE_NATIVE_DIRECT, "trace_native_direct"),
             (JS_BIGINT_MULMOD, "js_bigint_mulmod"),
+            (FMA, "fma"),
         ];
         assert_eq!(names.len(), CORE_COUNT, "every common helper has an id");
         for (id, name) in names {

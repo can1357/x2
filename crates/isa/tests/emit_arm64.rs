@@ -35,6 +35,14 @@ fn complete_forms() {
 }
 
 #[test]
+fn double_fmadd_has_four_ordered_registers() {
+    let [dst, a, b, c] = [4, 5, 6, 7].map(|n| Fpr::d(n).unwrap());
+    let word = fmadd(dst, a, b, c);
+    assert_eq!(word, 0x1f46_1ca4);
+    assert_eq!(decode(word, 0).text, "fmadd d4, d5, d6, d7");
+}
+
+#[test]
 fn checked_form_fields() {
     const TOO_LARGE: Result<u32, EmitError> =
         encode!(dpimm::minmax_imm, UMIN_64U_minmax_imm(256, 9, 8));

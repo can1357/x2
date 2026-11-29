@@ -233,6 +233,10 @@ pub trait Backend: Sized {
     fn defers_snapshot(_cx: &Asm<'_, Self>, _r: IrRef) -> bool {
         false
     }
+    /// A helper lowered by this backend to register instructions, without ABI clobbers.
+    fn inline_call(_ins: IrIns, _calls: &[CallInfo]) -> bool {
+        false
+    }
     /// True when the backend's deferred cold path for `op` saves and restores its
     /// caller-saved registers, so `setup_regsp` must not poison `Self::SCRATCH` for it.
     fn cold_preserves_scratch(_op: IrOp) -> bool {
@@ -1343,14 +1347,15 @@ impl<B: Backend> Asm<'_, B> {
                 && (!op.may_collect()
                     || (op.is_sinkable() && self.use_info(r).weight != 0
                         && inline_alloc_plan(self.input.alloc, self.ir, r).is_some()));
-            let clobbers = op.is_call() || (op.may_collect() && !preserving);
+            let abi_call = op.is_call() && !B::inline_call(ins, self.input.calls);
+            let clobbers = abi_call || (op.may_collect() && !preserving);
             if clobbers {
                 self.clobbers.push(r);
                 last_clobber = r;
             }
             match op {
                 IrOp::LOOP => inloop = true,
-                op if op.is_call() => {
+                _ if abi_call => {
                     self.set_hint(r, if ins.t.is_fp() { B::FPRET } else { B::RET });
                     if inloop {
                         self.modset = self.modset.union(B::SCRATCH);
