@@ -23,7 +23,8 @@ mod predicate;
 
 use crate::ir::ops::{conv_dst, conv_mode, conv_src};
 use crate::ir::types::int_raw;
-use crate::ir::{CounterBound, IrBuf, IrError, IrOp, IrRef, IrType, REF_BIAS, SnapEntry};
+use crate::ir::{CounterBound, Field, IrBuf, IrError, IrOp, IrRef, IrType, REF_BIAS, SnapEntry};
+use crate::opt::mem;
 
 /// A guard `x < n` (`strict`) or `x <= n` for an upper bound, or `x > n` / `x >= n` for a
 /// lower bound.
@@ -172,10 +173,20 @@ pub(super) struct Counter {
     pub(super) first: IrRef,
     /// Its value at the end of the pre-roll.
     pub(super) last: IrRef,
-    /// The nonzero signed change per iteration.
+    /// The net nonzero signed change per strip; every update has the same sign.
     pub(super) step: i64,
-    /// Whether the update itself prevents wrapping.
+    /// Whether every update itself prevents wrapping.
     checked: bool,
+}
+
+/// A phase of a monotone counter strip. `base` satisfies the strict `limit` after
+/// `guard`; the header value needs no body guard (the previous backedge admitted it).
+#[derive(Clone, Copy)]
+pub(super) struct Induction {
+    pub(super) counter: Counter,
+    pub(super) base: IrRef,
+    pub(super) guard: IrRef,
+    pub(super) limit: IrRef,
 }
 
 /// Finds counters with strict loop-invariant limits and guards other counters with the same
@@ -192,7 +203,7 @@ pub(super) fn bound_counters(
     buf: &mut IrBuf,
     invar: IrRef,
     loopmap: &[SnapEntry],
-) -> Result<Vec<(Counter, IrRef)>, IrError> {
+) -> Result<Vec<Induction>, IrError> {
     let pre_roll = || (IrRef::FIRST.0..invar.0).map(IrRef);
     if buf.regsp_mode() || pre_roll().any(|r| buf.op(r) == IrOp::CALLG) {
         return Ok(Vec::new());
@@ -208,25 +219,20 @@ pub(super) fn bound_counters(
         {
             continue;
         }
-        let ins = buf.ins(last);
-        let (a, b) = (ins.ref1(), ins.ref2());
-        let update = match ins.op() {
-            IrOp::ADDOV | IrOp::ADD => kint(buf, b)
-                .map(|k| (a, k))
-                .or_else(|| kint(buf, a).map(|k| (b, k))),
-            IrOp::SUBOV | IrOp::SUB => kint(buf, b).map(|k| (a, -k)),
-            _ => None,
-        };
-        let Some((first, step)) = update else {
-            continue;
-        };
+        let mut first = last;
+        let mut step = 0_i64;
+        let mut checked = true;
+        while let Some((base, delta)) = int_delta(buf, first) {
+            if delta == 0 || (step != 0 && delta.signum() != step.signum()) {
+                break;
+            }
+            // At most one immediate-int delta per IR instruction: the sum fits i64.
+            step += delta;
+            checked &= buf.ty(first).is_guard();
+            first = base;
+        }
         if step != 0 && header_slot(buf, first) == Some(entry.slot()) {
-            counters.push(Counter {
-                first,
-                last,
-                step,
-                checked: ins.t.is_guard(),
-            });
+            counters.push(Counter { first, last, step, checked });
         }
     }
     if counters.is_empty() {
@@ -235,23 +241,35 @@ pub(super) fn bound_counters(
     let guarded: Vec<_> = pre_roll()
         .filter_map(|r| bounds_of(buf, r))
         .flatten()
-        .filter(|b| b.strict && fixed_slot(buf, loopmap, b.n))
+        .filter(|b| b.strict)
         .filter_map(|b| {
             let counter = counters.iter().find(|c| c.last == b.x && (c.step > 0) == b.upper)?;
-            if !counter.checked
-                && (!bound_suffices(buf, b, counter.step)
-                    || !pre_roll()
-                        .take_while(|&r| r < counter.last)
-                        .filter_map(|r| bounds_of(buf, r))
-                        .flatten()
-                        .any(|b| {
-                            b.x == counter.first
-                                && (counter.step > 0) == b.upper
-                                && bound_suffices(buf, b, counter.step)
-                        }))
+            if !fixed_slot(buf, loopmap, b.n)
+                && !exact_wide(buf, b.n).is_some_and(|len| {
+                    let load = buf.ins(len);
+                    mem::load_loc(buf, load).is_some_and(|loc| {
+                        mem::lifetime(buf, load, loc) == mem::Life::Immutable
+                            && invariant_length(buf, invar, loopmap, len)
+                    })
+                })
             {
-                // Both the pre-roll update and each body copy must be monotone.
                 return None;
+            }
+            let mut update = counter.last;
+            while !counter.checked && update != counter.first {
+                let (base, delta) = int_delta(buf, update)?;
+                if !buf.ty(update).is_guard()
+                    && ((base == counter.first && !bound_suffices(buf, b, delta))
+                        || !pre_roll()
+                            .take_while(|&r| r < update)
+                            .filter_map(|r| bounds_of(buf, r))
+                            .flatten()
+                            .any(|g| g.x == base && g.upper == b.upper && bound_suffices(buf, g, delta)))
+                {
+                    // An unchecked update may not wrap in either the pre-roll or the body.
+                    return None;
+                }
+                update = base;
             }
             Some((*counter, b.n))
         })
@@ -288,7 +306,26 @@ pub(super) fn bound_counters(
             guard,
         });
     }
-    Ok(guarded)
+    let mut phases = Vec::new();
+    if buf.chain(IrOp::ABC) == IrRef::NONE_OPERAND {
+        return Ok(phases);
+    }
+    for (counter, limit) in guarded {
+        let mut update = counter.last;
+        while let Some((base, _)) = int_delta(buf, update) {
+            if base == counter.first {
+                phases.push(Induction { counter, base, guard: IrRef::NONE_OPERAND, limit });
+                break;
+            }
+            if let Some(g) = pre_roll().filter_map(|r| bounds_of(buf, r)).flatten().find(|g| {
+                g.x == base && g.strict && g.upper == (counter.step > 0) && g.n == limit
+            }) {
+                phases.push(Induction { counter, base, guard: g.at, limit });
+            }
+            update = base;
+        }
+    }
+    Ok(phases)
 }
 
 /// Whether a constant or a load from an unchanged header slot keeps its value.
@@ -297,6 +334,44 @@ pub(super) fn fixed_slot(buf: &IrBuf, loopmap: &[SnapEntry], r: IrRef) -> bool {
         || header_slot(buf, r).is_some_and(|slot| {
             !loopmap.iter().any(|e| !e.is_frame() && !e.is_store() && e.slot() == slot)
         })
+}
+
+/// An i64 value the continuing path has narrowed exactly to a guest int.
+pub(super) fn exact_wide(buf: &IrBuf, r: IrRef) -> Option<IrRef> {
+    let ins = buf.ins(r);
+    (ins.op() == IrOp::CONV && ins.t.is_guard() && ins.op2 == conv_mode(IrType::I64, IrType::INT))
+        .then(|| ins.ref1())
+}
+
+/// A stable sequence length. Copying still checks its substitution: memory folding
+/// may use another ref. A fixed view count doesn't prove its backing is live.
+pub(super) fn invariant_length(buf: &IrBuf, invar: IrRef, loopmap: &[SnapEntry], len: IrRef) -> bool {
+    if len.is_const() {
+        return true;
+    }
+    let load = buf.ins(len);
+    if !fixed_slot(buf, loopmap, load.ref1()) {
+        return false;
+    }
+    if load.op() == IrOp::CONV && load.op2 == conv_mode(IrType::INT, IrType::I64) {
+        return true;
+    }
+    let Some(loc @ mem::Loc::Field { field, .. }) = mem::load_loc(buf, load) else {
+        return false;
+    };
+    (IrRef::FIRST.0..invar.0).map(IrRef).all(|r| {
+        let ins = buf.ins(r);
+        match ins.op() {
+            IrOp::CALLS | IrOp::CALLG => false,
+            // Stores through backing.data can alias another view's elements, not metadata.
+            // Unknown raw addresses still kill the proof, just as in load forwarding.
+            IrOp::XSTORE => mem::store_loc(buf, ins)
+                .is_some_and(|store| mem::alias(buf, store, loc) == mem::Alias::No),
+            IrOp::FSTORE => Field::from_u16(buf.ins(ins.ref1()).op2)
+                .is_some_and(|stored| stored.offset() != field.offset()),
+            _ => true,
+        }
+    })
 }
 
 /// Whether a pre-roll guard already establishes that one of the given indices is nonnegative.
@@ -347,18 +422,23 @@ pub(super) fn integer_constant(buf: &IrBuf, r: IrRef) -> Option<i64> {
 /// continuing path. For a plain negative shift the caller must prove the mathematical
 /// result is nonnegative (and hence within the payload); never infer that from the add.
 pub(crate) fn index_shift(buf: &IrBuf, key: IrRef) -> Option<(IrRef, i64)> {
+    let (base, delta) = int_delta(buf, key)?;
+    (delta < 0 || buf.ty(key).is_guard()).then_some((base, delta))
+}
+
+/// One direct immediate-int update. Exactness of unchecked arithmetic is up to the caller.
+fn int_delta(buf: &IrBuf, key: IrRef) -> Option<(IrRef, i64)> {
     let ir = buf.ins(key);
     if ir.t.base() != IrType::INT {
         return None;
     }
-    let (base, delta) = match ir.op() {
+    match ir.op() {
         IrOp::ADD | IrOp::ADDOV => kint(buf, ir.ref2())
             .map(|k| (ir.ref1(), k))
-            .or_else(|| kint(buf, ir.ref1()).map(|k| (ir.ref2(), k)))?,
-        IrOp::SUB | IrOp::SUBOV => (ir.ref1(), -kint(buf, ir.ref2())?),
-        _ => return None,
-    };
-    (delta < 0 || ir.t.is_guard()).then_some((base, delta))
+            .or_else(|| kint(buf, ir.ref1()).map(|k| (ir.ref2(), k))),
+        IrOp::SUB | IrOp::SUBOV => Some((ir.ref1(), -kint(buf, ir.ref2())?)),
+        _ => None,
+    }
 }
 
 fn interval_of(buf: &IrBuf, intervals: &[Interval], r: IrRef) -> Interval {

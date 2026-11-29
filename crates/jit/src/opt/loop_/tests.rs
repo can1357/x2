@@ -1114,6 +1114,153 @@ fn an_induction_bound_failure_resumes_at_the_loop_header() {
     }
 }
 
+/// Two recorded phases of `a[i] = a[i - 1]`, including the fixed view's independent
+/// liveness check. `0026` reads through the same backing store `0018` just wrote.
+fn typed_strip(ascending: bool) -> String {
+    let (step, cmp) = if ascending { ("ADDOV", "LT") } else { ("SUBOV", "GT") };
+    trace(
+        "k K004 int KINT 1\nk K006 i64 KI64 0\n",
+        &format!("snap 0 ins 0002 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #2 #0x1
+0003 > obj SLOAD #0 #0x1
+0004 ptr FLOAD 0003 jsta.cell
+0005 i64 FLOAD 0003 jsta.byte_end
+0006 i64 FLOAD 0004 backing.byte_len
+0007 > nil ULE 0005 0006
+0008 i64 FLOAD 0003 jsta.length
+0009 ptr FLOAD 0004 backing.data
+0010 > int SUBOV 0002 K004
+0011 i64 CONV 0010 int.i64
+0012 > nil ABC 0008 0011
+0013 ptr ADD 0009 0011
+0014 u8 XLOAD 0013 #0x0
+0015 i64 CONV 0002 int.i64
+0016 > nil ABC 0008 0015
+0017 ptr ADD 0009 0015
+0018 nil XSTORE 0017 0014
+0019 > int {step} 0002 K004
+0020 > int SLOAD #1 #0x1
+snap 1 ins 0021 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0019 ]
+0021 > nil {cmp} 0019 0020
+0022 int SUB 0019 K004
+0023 i64 CONV 0022 int.i64
+0024 > nil ABC 0008 0023
+0025 ptr ADD 0009 0023
+0026 u8 XLOAD 0025 #0x0
+0027 i64 CONV 0019 int.i64
+0028 > nil ABC 0008 0027
+0029 ptr ADD 0009 0027
+0030 nil XSTORE 0029 0026
+0031 int {unchecked} 0019 K004
+snap 2 ins 0032 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0031 ]
+0032 > nil {cmp} 0031 0020
+snap 3 ins 0033 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0031 ]
+", unchecked = if ascending { "ADD" } else { "SUB" }),
+    )
+}
+
+fn run_typed_strip(text: &str, first: i64, limit: i64, len: u64) -> (u32, i64, Memory) {
+    let mut buf = load(text);
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    verify(&buf, None).unwrap_or_else(|e| panic!("{e:?}\n{}", dump(&buf)));
+    let obj = crate::ir::types::box_bits(crate::ir::IrType::OBJ, LIST).unwrap();
+    let int = |v| Value::int(v).unwrap().to_bits();
+    let mut mem = Memory::frame(&[obj, int(limit), int(first)]);
+    mem.words.extend([
+        (LIST + u64::from(Field::JsTaCell.offset()), ITERATOR),
+        (LIST + u64::from(Field::JsTaByteEnd.offset()), len),
+        (LIST + u64::from(Field::JsTaLength.offset()), len),
+        (ITERATOR + u64::from(Field::BackingByteLen.offset()), len),
+        (ITERATOR + u64::from(Field::BackingData.offset()), ITEMS),
+    ]);
+    for k in 0..8 { mem.words.insert(ITEMS + k, k + 20); }
+    let Outcome::Exit(exit) = run(&buf, &mut mem, LIMIT) else { panic!("expected exit") };
+    mem.restore(&exit);
+    (exit.pc, Value::from_bits(mem.slots(3)[2]).as_int(), mem)
+}
+
+#[test]
+fn induction_strips_keep_aliased_bytes_and_stop_at_both_edges() {
+    for (asc, first, limit) in [(true, 1, 8), (false, 7, 0)] {
+        let text = typed_strip(asc);
+        let mut buf = load(&text);
+        optimize(&mut buf, &mut range_opt()).unwrap();
+        assert_eq!(body_count(&buf, IrOp::ABC), 0, "\n{}", dump(&buf));
+        let (pc, i, mem) = run_typed_strip(&text, first, limit, 8);
+        assert_eq!((pc, i), (6, limit));
+        let bytes = (0..8).map(|k| mem.words[&(ITEMS + k)]).collect::<Vec<_>>();
+        assert_eq!(bytes, if asc { vec![20; 8] } else { vec![20,20,21,22,23,24,25,26] });
+
+        // One past either limit must leave at the header after just the pre-roll.
+        let (pc, i, _) = run_typed_strip(&text, first, if asc { 9 } else { -1 }, 8);
+        assert_eq!((pc, i), (4, if asc { 3 } else { 5 }));
+    }
+}
+
+#[test]
+fn induction_strips_require_a_prior_phase_guard_and_live_backing() {
+    let text = typed_strip(true);
+    // Move the middle loop test just after both of that phase's ABCs. The update
+    // still cannot overflow, but the earlier accesses cannot use its future admission.
+    let reordered = text
+        .replace("0021 > nil LT 0019 0020", "0021 i64 CONV 0019 int.i64")
+        .replace("0027 i64 CONV 0019 int.i64", "0027 > nil ABC 0008 0021")
+        .replace("0028 > nil ABC 0008 0027", "0028 > nil LT 0019 0020")
+        .replace("0029 ptr ADD 0009 0027", "0029 ptr ADD 0009 0021");
+    let mut buf = load(&reordered);
+    optimize(&mut buf, &mut range_opt()).unwrap();
+    assert!(body_count(&buf, IrOp::ABC) > 0, "\n{}", dump(&buf));
+    // `i + 1` can still be proved from the header, but requires limit + 1 <= len.
+    let (pc, i, _) = run_typed_strip(&reordered, 1, 8, 8);
+    assert_eq!((pc, i), (4, 3));
+
+    // Shrink through the backing cell, not the view: its fixed count is unchanged.
+    // The next body must exit at the live-view guard without performing another store.
+    let shrink = text.replace("snap 3 ins 0033", "0033 ptr FREF 0004 backing.byte_len\n\
+        0034 nil FSTORE 0033 K006\nsnap 3 ins 0035");
+    let (pc, i, mem) = run_typed_strip(&shrink, 1, 8, 8);
+    assert_eq!((pc, i, mem.words[&(ITEMS + 3)]), (4, 3, 23));
+
+    for tail in [
+        // An unknown raw pointer may point into the view header.
+        "0033 nil XSTORE 0004 0026\nsnap 3 ins 0034",
+        "0033 val CALLS 0003 call:3\nsnap 3 ins 0034",
+    ] {
+        let mut buf = load(&text.replace("snap 3 ins 0033", tail));
+        optimize(&mut buf, &mut range_opt()).unwrap();
+        assert!(body_count(&buf, IrOp::ABC) > 0, "{tail}\n{}", dump(&buf));
+    }
+}
+
+#[test]
+fn induction_view_length_limit_covers_only_nonpositive_shifts() {
+    let text = typed_strip(true)
+        .replace("0020 > int SLOAD #1 #0x1", "0020 > int CONV 0008 i64.int");
+    let mut buf = load(&text);
+    optimize(&mut buf, &mut range_opt()).unwrap();
+    assert_eq!(body_count(&buf, IrOp::ABC), 0, "\n{}", dump(&buf));
+
+    // i < a.length cannot prove a[i + 1]. Keep that access checked rather than
+    // install a preheader requiring length + 1 <= length on every entry.
+    let ahead = text.replace("0010 > int SUBOV", "0010 > int ADDOV")
+        .replace("0022 int SUB", "0022 > int ADDOV");
+    let (pc, i, _) = run_typed_strip(&ahead, 1, 0, 8);
+    assert_eq!((pc, i), (4, 7));
+}
+
+#[test]
+fn induction_strips_preserve_shift_overflow_independently_of_view_bounds() {
+    let text = typed_strip(true)
+        .replace("k K006 i64 KI64 0", "k K006 i64 KI64 0\nk K008 int KINT 4")
+        .replace("0010 > int SUBOV 0002 K004", "0010 > int ADDOV 0002 K008")
+        .replace("0022 int SUB 0019 K004", "0022 > int ADDOV 0019 K008");
+    // The i64 length covers even limit + 4. The *guest int* computation of i + 4
+    // nevertheless stops at the first unrepresentable result, mid-strip.
+    let max = Value::INT_MAX;
+    let (pc, i, _) = run_typed_strip(&text, max - 6, max, max as u64 + 4);
+    assert_eq!((pc, i), (6, max - 3));
+}
+
 /// The frame and memory of a range-bound run: an iterator state, a list of `len` ints.
 fn range_memory(rng: &mut Rng) -> (Vec<u64>, Vec<(u64, u64)>) {
     let int = |v: i64| Value::int(v).expect("immediate").to_bits();
