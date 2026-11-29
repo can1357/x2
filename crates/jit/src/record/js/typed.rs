@@ -163,52 +163,116 @@ fn bits(rec: &mut Recorder, kind: ElemKind, ty: IrType, value: IrRef) -> RecResu
 }
 
 /// An element store of an if-converted arm (`diamond`): the checked address and the new
-/// element bits, every guard already emitted; [`select_store`] writes it after the join.
+/// element bits, every guard already emitted; [`select_store`] or [`select_pair`] writes it
+/// after the join.
 #[derive(Clone, Copy)]
 pub(super) struct ArmStore {
+    receiver: IrRef,
+    index: IrRef,
     at: IrRef,
     ty: IrType,
     bits: IrRef,
 }
 
-/// Prepares `R[slot][index] = value` for an if-converted arm: a fixed-length writable view of
-/// a native kind, the `int` `index` (`recorded` in this recording) inside it, and a Number
+impl ArmStore {
+    /// Whether `other` writes the same element (same view and index refs).
+    pub(super) fn same_element(&self, other: &Self) -> bool {
+        (self.receiver, self.index, self.ty) == (other.receiver, other.index, other.ty)
+    }
+}
+
+/// The guarded view `receiver` of the Number-kind typed array `object`, writable or not, with
+/// its element kind and raw type, when it is fixed-length, has a native kind and `recorded`
+/// indexes an element of it. Its class and flags are guarded.
+fn arm_view(
+    rec: &mut Recorder,
+    receiver: IrRef,
+    object: Value,
+    recorded: i64,
+    store: bool,
+) -> RecResult<Option<(ElemKind, IrType)>> {
+    let Some(array) = number_array(&object) else { return Ok(None) };
+    let (kind, flags, count) = (array.kind(), array.flags(), array.length());
+    let Some(ty) = element_type(kind) else { return Ok(None) };
+    let usable = if store { flags == 0 && !array.is_readonly() } else { fixed_length(flags) };
+    if !usable || !usize::try_from(recorded).is_ok_and(|at| at < count) {
+        return Ok(None);
+    }
+    access::guard_type_is(rec, receiver, access::runtime(rec).type_of(object))?;
+    guard_flags(rec, receiver, flags)?;
+    Ok(Some((kind, ty)))
+}
+
+/// Prepares `receiver[index] = value` for an if-converted arm: a fixed-length writable view
+/// of a native kind, the `int` `index` (`recorded` in this recording) inside it, and a Number
 /// `value` the element conversion takes natively. `None`, with nothing emitted, otherwise.
 pub(super) fn arm_store(
     rec: &mut Recorder,
-    slot: usize,
+    receiver: IrRef,
     object: Value,
     index: IrRef,
     recorded: i64,
     value: IrRef,
 ) -> RecResult<Option<ArmStore>> {
-    let Some(array) = number_array(&object) else { return Ok(None) };
-    let (kind, flags, count) = (array.kind(), array.flags(), array.length());
-    let Some(ty) = element_type(kind) else { return Ok(None) };
-    if flags != 0
-        || array.is_readonly()
-        || (kind == ElemKind::U8Clamped && rec.ty(value) != IrType::INT)
-        || !usize::try_from(recorded).is_ok_and(|at| at < count)
-    {
+    if number_array(&object).is_some_and(|array| array.kind() == ElemKind::U8Clamped) && rec.ty(value) != IrType::INT {
         return Ok(None);
     }
-    let receiver = typed_receiver(rec, slot, object)?;
-    guard_flags(rec, receiver, flags)?;
-    let index = conv(rec, index, IrType::INT, IrType::I64)?;
-    let at = element(rec, receiver, kind, index)?;
+    let Some((kind, ty)) = arm_view(rec, receiver, object, recorded, true)? else { return Ok(None) };
+    let wide = conv(rec, index, IrType::INT, IrType::I64)?;
+    let at = element(rec, receiver, kind, wide)?;
     let bits = bits(rec, kind, ty, value)?;
-    Ok(Some(ArmStore { at, ty, bits }))
+    Ok(Some(ArmStore { receiver, index, at, ty, bits }))
+}
+
+/// `receiver[index]` for an if-converted arm, with the element's value in this recording:
+/// the `int` `index` (`recorded`) inside the fixed-length view of a native kind.
+pub(super) fn arm_load(
+    rec: &mut Recorder,
+    receiver: IrRef,
+    object: Value,
+    index: IrRef,
+    recorded: i64,
+) -> RecResult<Option<(IrRef, Value)>> {
+    let Some((kind, ty)) = arm_view(rec, receiver, object, recorded, false)? else { return Ok(None) };
+    let Some(array) = number_array(&object) else { return Ok(None) };
+    let value = array.get(access::runtime_mut(rec), recorded as usize).map_err(|_| Abort("typed array element"))?;
+    let wide = conv(rec, index, IrType::INT, IrType::I64)?;
+    let at = element(rec, receiver, kind, wide)?;
+    Ok(Some((load(rec, kind, ty, at)?, value)))
+}
+
+/// Guards that the view `receiver` (of `object`) does not share its buffer with the view of
+/// `store`, whose receiver held `stored`: false, nothing emitted, when they share one now.
+pub(super) fn apart(rec: &mut Recorder, store: &ArmStore, stored: Value, receiver: IrRef, object: Value) -> RecResult<bool> {
+    let (Some(a), Some(b)) = (number_array(&stored), number_array(&object)) else { return Ok(false) };
+    if a.buffer() == b.buffer() || a.buffer().is_undefined() || b.buffer().is_undefined() {
+        return Ok(false);
+    }
+    let x = rec.emit(IrOp::FLOAD, IrType::PTR, store.receiver.0, Field::JsTaCell as u16)?;
+    let y = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::JsTaCell as u16)?;
+    rec.guard(IrOp::NE, x, y)?;
+    Ok(true)
 }
 
 /// Writes the arm's element when `cond` is `when`, else its own bits back: the raw element
 /// is loaded, selected and stored, so the untaken arm's store changes nothing.
 pub(super) fn select_store(rec: &mut Recorder, store: &ArmStore, cond: IrRef, when: bool) -> RecResult<()> {
-    let ArmStore { at, ty, bits } = *store;
+    let ArmStore { at, ty, bits, .. } = *store;
     let old = rec.emit(IrOp::XLOAD, ty, at.0, ty.width().trailing_zeros() as u16)?;
     let (a, b) = if when { (bits, old) } else { (old, bits) };
     let pair = rec.emit(IrOp::CARG, IrType::NIL, a.0, b.0)?;
     let chosen = rec.emit(IrOp::SELECT, ty, cond.0, pair.0)?;
     rec.emit(IrOp::XSTORE, IrType::NIL, at.0, chosen.0)?;
+    Ok(())
+}
+
+/// Writes one element both arms store ([`ArmStore::same_element`]): the fall-through arm's
+/// bits when `cond` is not `sense`, else the jumping arm's.
+pub(super) fn select_pair(rec: &mut Recorder, fall: &ArmStore, jump: &ArmStore, cond: IrRef, sense: bool) -> RecResult<()> {
+    let (a, b) = if sense { (jump.bits, fall.bits) } else { (fall.bits, jump.bits) };
+    let pair = rec.emit(IrOp::CARG, IrType::NIL, a.0, b.0)?;
+    let chosen = rec.emit(IrOp::SELECT, fall.ty, cond.0, pair.0)?;
+    rec.emit(IrOp::XSTORE, IrType::NIL, fall.at.0, chosen.0)?;
     Ok(())
 }
 

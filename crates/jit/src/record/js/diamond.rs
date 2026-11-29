@@ -6,11 +6,15 @@
 //! - A diamond, forward in the current frame: `BR -> T; arm1; JMP J; T: arm2; J:` or
 //!   `BR -> J; arm1; J:`. An arm holds at most [`ARM_MAX`] of `MOVE`, `LOAD_SMALLINT`, a
 //!   numeric `LOAD_CONST`, `JS_BINOP`/`JS_BINOP_K` `+ - * /` and comparisons on Numbers,
-//!   `JS_UNARY` `+ - ++ --` of a Number, and (outside a tail) typed-array element stores. A
-//!   slot either arm writes that is live at the join gets `SELECT(cond, a, b)` of the two
-//!   arms' values (the value before the branch for an arm that leaves it alone); both must
-//!   have one IR type. A dead one is forgotten. An element store becomes load, select, store
-//!   of the raw element after every guard of both arms: the untaken arm writes it back.
+//!   `JS_UNARY` `+ - ++ --` of a Number, typed-array element loads and (outside a tail)
+//!   element stores, with `int` indices inside their views in this recording. A slot either
+//!   arm writes that is live at the join gets `SELECT(cond, a, b)` of the two arms' values
+//!   (the value before the branch for an arm that leaves it alone); both must have one IR
+//!   type. A dead one is forgotten. Element stores wait for every guard of both arms: arms
+//!   that store the same elements in the same order select each element's value and store
+//!   it once; otherwise each store becomes load, select, store of the raw element (the
+//!   untaken arm writes it back). A load after a store in its own arm reads memory as it was
+//!   before the branch, so it must read another buffer: the views' cells are guarded apart.
 //! - A tail, in an inlined function: the branch's successors run, forward, to `RETURN`s of
 //!   Numbers or bools within [`TAIL_MAX`] instructions in all. Besides the arm ops they may
 //!   hold diamonds, further such branches, `JMP`, `LOAD_GLOBAL`, `LOAD_CELL` and a call of
@@ -49,7 +53,7 @@ use crate::record::{
 };
 
 /// The most instructions a diamond's arm may hold.
-const ARM_MAX: usize = 12;
+const ARM_MAX: usize = 16;
 
 /// The most instructions a tail may hold, every successor counted.
 const TAIL_MAX: usize = 64;
@@ -100,6 +104,8 @@ impl Num {
 #[derive(Clone, Default)]
 struct State {
     slots: Vec<(usize, IrRef, Num)>,
+    /// The element stores of the arm, in order, each with its receiver's value.
+    stores: Vec<(typed::ArmStore, Value)>,
 }
 
 impl State {
@@ -110,12 +116,20 @@ impl State {
         }
     }
 
-    /// The value of `slot`: the region's write, else the typed Number before the branch.
+    /// The value of `slot`: the region's write, else the typed Number (or computed bool, or
+    /// Number-kind typed array) before the branch.
     fn read(&self, rec: &mut Recorder, slot: usize) -> RecResult<Option<(IrRef, Num)>> {
         if let Some(&(_, r, n)) = self.slots.iter().find(|w| w.0 == slot) {
             return Ok((r != IrRef::NONE_OPERAND).then_some((r, n)));
         }
         let value = rec.value(slot);
+        if typed::number_array(&value).is_some() {
+            let r = rec.get(slot)?;
+            return Ok((rec.ty(r) == IrType::OBJ).then_some((r, Num::Other(value))));
+        }
+        if value.is_bool() && rec.peek(slot).is_some_and(|r| rec.ty(r) == IrType::BOOL) {
+            return Ok(Some((rec.get(slot)?, Num::Bool(value.as_bool()))));
+        }
         if rec.holds_wide(slot) || !number(value) {
             return Ok(None);
         }
@@ -260,6 +274,7 @@ const fn armable(op: Op) -> bool {
             | Op::JS_BINOP
             | Op::JS_BINOP_K
             | Op::JS_UNARY
+            | Op::JS_GET_ELEM
             | Op::JS_SET_ELEM
     )
 }
@@ -413,8 +428,8 @@ fn convert(rec: &mut Recorder, insn: &Insn) -> RecResult<Option<Skip>> {
 /// cannot be if-converted. Element stores only when `stores` (no enclosing condition).
 fn diamond(rec: &mut Recorder, state: &mut State, shape: &Shape, test: &Test, stores: bool) -> RecResult<bool> {
     let (mut first, mut second) = (state.clone(), state.clone());
-    let (mut written, mut pending) = (Vec::new(), Vec::new());
-    for (arm, range, when) in [(&mut first, shape.first, !test.sense), (&mut second, shape.second, test.sense)] {
+    let mut written = Vec::new();
+    for (arm, range) in [(&mut first, shape.first), (&mut second, shape.second)] {
         let mut pc = range.0;
         while pc < range.1 {
             let Some(insn) = decode(rec.code(), pc) else {
@@ -422,7 +437,7 @@ fn diamond(rec: &mut Recorder, state: &mut State, shape: &Shape, test: &Test, st
             };
             if insn.op == Op::JS_SET_ELEM {
                 match set_elem(rec, arm, &insn)? {
-                    Some(store) if stores => pending.push((store, when)),
+                    Some(store) if stores => arm.stores.push(store),
                     _ => return Ok(false),
                 }
             } else if step(rec, arm, &insn)? {
@@ -454,8 +469,19 @@ fn diamond(rec: &mut Recorder, state: &mut State, shape: &Shape, test: &Test, st
         let n = if test.now { na } else { nb };
         merged.push((slot, select(rec, test.cond, a, b)?, n));
     }
-    for (store, when) in &pending {
-        typed::select_store(rec, store, test.cond, *when)?;
+    // The fall-through arm's stores take effect when the condition is not `sense`. Arms that
+    // write the same elements in the same order select each value and store it once; others
+    // write back the element they leave alone.
+    let paired = first.stores.len() == second.stores.len()
+        && first.stores.iter().zip(&second.stores).all(|((a, _), (b, _))| a.same_element(b));
+    if paired {
+        for ((fall, _), (jump, _)) in first.stores.iter().zip(&second.stores) {
+            typed::select_pair(rec, fall, jump, test.cond, test.sense)?;
+        }
+    } else {
+        for ((store, _), when) in first.stores.iter().map(|s| (s, !test.sense)).chain(second.stores.iter().map(|s| (s, test.sense))) {
+            typed::select_store(rec, store, test.cond, when)?;
+        }
     }
     for (slot, r, n) in merged {
         state.write(slot, r, n);
@@ -474,6 +500,7 @@ fn step(rec: &mut Recorder, state: &mut State, insn: &Insn) -> RecResult<bool> {
         },
         Op::JS_BINOP | Op::JS_BINOP_K => binop(rec, state, insn)?,
         Op::JS_UNARY => unary(rec, state, insn)?,
+        Op::JS_GET_ELEM => get_elem(rec, state, insn)?,
         _ => None,
     };
     let Some((r, n)) = result else {
@@ -584,21 +611,41 @@ fn int_result(op: u32, a: i64, b: i64) -> Option<Num> {
     })
 }
 
-/// `JS_SET_ELEM A, B, C` (`R[B][R[C]] = R[A]`) on a typed array the arm does not write, with
-/// an `int` index inside it and a Number value: the prepared store.
-fn set_elem(rec: &mut Recorder, state: &State, insn: &Insn) -> RecResult<Option<typed::ArmStore>> {
-    if state.slots.iter().any(|w| w.0 == insn.b) {
-        return Ok(None);
-    }
-    let object = rec.value(insn.b);
-    let (Some((index, Num::Int(at))), Some((value, n))) = (state.read(rec, insn.c)?, state.read(rec, insn.a)?)
+/// `JS_SET_ELEM A, B, C` (`R[B][R[C]] = R[A]`) on a Number-kind typed array, with an `int`
+/// index inside it and a Number value: the prepared store and its receiver.
+fn set_elem(rec: &mut Recorder, state: &State, insn: &Insn) -> RecResult<Option<(typed::ArmStore, Value)>> {
+    let (Some((receiver, Num::Other(object))), Some((index, Num::Int(at))), Some((value, n))) =
+        (state.read(rec, insn.b)?, state.read(rec, insn.c)?, state.read(rec, insn.a)?)
     else {
         return Ok(None);
     };
     if rec.ty(index) != IrType::INT || !n.number() {
         return Ok(None);
     }
-    typed::arm_store(rec, insn.b, object, index, at, value)
+    Ok(typed::arm_store(rec, receiver, object, index, at, value)?.map(|store| (store, object)))
+}
+
+/// `JS_GET_ELEM A, B, C` (`R[A] = R[B][R[C]]`) of a Number-kind typed array with an `int`
+/// index inside it. An element the arm stored before may not alias it: the load reads
+/// memory as it was before the branch, so it must be another buffer (guarded).
+fn get_elem(rec: &mut Recorder, state: &State, insn: &Insn) -> RecResult<Option<(IrRef, Num)>> {
+    let (Some((receiver, Num::Other(object))), Some((index, Num::Int(at)))) =
+        (state.read(rec, insn.b)?, state.read(rec, insn.c)?)
+    else {
+        return Ok(None);
+    };
+    if rec.ty(index) != IrType::INT {
+        return Ok(None);
+    }
+    for (store, stored) in &state.stores {
+        if !typed::apart(rec, store, *stored, receiver, object)? {
+            return Ok(None);
+        }
+    }
+    let Some((r, value)) = typed::arm_load(rec, receiver, object, index, at)? else {
+        return Ok(None);
+    };
+    Ok(Some((r, if value.is_int() { Num::Int(value.as_int()) } else { Num::Flt(value.as_f64()) })))
 }
 
 // ── tails ───────────────────────────────────────────────────────────────────────────
