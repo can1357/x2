@@ -139,7 +139,7 @@ fn open(mode: JitPerf, pid: u32) -> Option<Sink> {
             dump: open_dump(pid)?,
             markers: File::create(format!("/tmp/marker-{pid}.txt")).ok(),
         },
-        JitPerf::Vtune => Out::Vtune(Collector::load()?),
+        JitPerf::Vtune => Out::Vtune(Collector::open()?),
     };
     let listings = (mode != JitPerf::Map)
         .then(|| PathBuf::from(format!("/tmp/x2-jit-{pid}")))
@@ -190,7 +190,11 @@ pub fn code_loaded(listing: &Listing, code: &[u8]) {
         let file = sink.listings.as_ref().and_then(|dir| {
             let (text, mut lines) = listing.render_notes();
             lines.retain(|&(offset, _)| offset < code.len());
-            let path = dir.join(format!("{:05}-{}.txt", sink.index, file_name(&listing.title)));
+            let path = dir.join(format!(
+                "{:05}-{}.txt",
+                sink.index,
+                file_name(&listing.title)
+            ));
             std::fs::write(&path, text).ok()?;
             Some((path.to_string_lossy().into_owned(), lines))
         });
@@ -311,16 +315,18 @@ const MODULE: &core::ffi::CStr = c"x2-jit";
 /// ittapi's `iJIT_Method_Load_V2`: one code region.
 #[repr(C)]
 struct MethodLoad {
-    /// Unique per region, never 0.
-    method_id: u32,
-    method_name: *const c_char,
-    method_load_address: *const u8,
-    method_size: u32,
-    line_number_size: u32,
-    line_number_table: *const LineNumberInfo,
-    class_file_name: *const c_char,
-    source_file_name: *const c_char,
-    module_name: *const c_char,
+    /// `method_id`: unique per region, never 0.
+    id: u32,
+    name: *const c_char,
+    address: *const u8,
+    size: u32,
+    /// `line_number_size`.
+    line_count: u32,
+    /// `line_number_table`.
+    lines: *const LineNumberInfo,
+    class_file: *const c_char,
+    source_file: *const c_char,
+    module: *const c_char,
 }
 
 /// ittapi's `LineNumberInfo`: the code from the previous entry's `offset` (0 for the first)
@@ -346,7 +352,7 @@ impl Collector {
     /// Loads the collector and initializes it, as ittapi's `jitprofiling.c` does; `None`
     /// without the variable, when the library or its `NotifyEvent`/`Initialize` is missing,
     /// or when it reports that no collection runs. The library is never unloaded.
-    fn load() -> Option<Self> {
+    fn open() -> Option<Self> {
         let path = CString::new(std::env::var(VTUNE_COLLECTOR).ok()?).ok()?;
         // SAFETY: loads the collector library VTune named for this process, running its
         // initializers, which is what `jitprofiling.c` does.
@@ -391,19 +397,21 @@ impl Collector {
             None => (None, Vec::new()),
         };
         let mut region = MethodLoad {
-            method_id: id,
-            method_name: name.as_ptr(),
-            method_load_address: bytes.as_ptr(),
-            method_size: size,
-            line_number_size: u32::try_from(table.len()).unwrap_or(0),
-            line_number_table: if table.is_empty() {
+            id,
+            name: name.as_ptr(),
+            address: bytes.as_ptr(),
+            size,
+            line_count: u32::try_from(table.len()).unwrap_or(0),
+            lines: if table.is_empty() {
                 core::ptr::null()
             } else {
                 table.as_ptr()
             },
-            class_file_name: core::ptr::null(),
-            source_file_name: path.as_ref().map_or(core::ptr::null(), |path| path.as_ptr()),
-            module_name: MODULE.as_ptr(),
+            class_file: core::ptr::null(),
+            source_file: path
+                .as_ref()
+                .map_or(core::ptr::null(), |path| path.as_ptr()),
+            module: MODULE.as_ptr(),
         };
         // SAFETY: `region` and the strings and table it points to outlive the call, which
         // copies what it keeps; `bytes` is the committed code.

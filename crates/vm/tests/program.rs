@@ -21,6 +21,7 @@ use vm::program::{
     CliError, Command, Flags, Invocation, Target, help_text, main_path, parse_command_line,
     run_file, usage_text, version_text,
 };
+use vm::state::{JitPerf, VTUNE_COLLECTOR};
 use vm::{Driver, StateKey, VmThread};
 
 #[test]
@@ -178,6 +179,32 @@ fn invocation(items: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Invocatio
         Ok(Command::Run(invocation)) => *invocation,
         other => panic!("expected a run for {items:?}, got {other:?}"),
     }
+}
+
+#[test]
+fn vtune_collector_defaults_the_profiler_hooks_to_vtune() {
+    let collector =
+        |path: &'static str| move |name: &str| (name == VTUNE_COLLECTOR).then(|| path.to_owned());
+    let hooks = |items: &[&str], env: &dyn Fn(&str) -> Option<String>| {
+        invocation(items, env).config.jit_perf
+    };
+    let vtune = collector("/opt/intel/oneapi/vtune/latest/lib64/runtime/libittnotify_collector.so");
+    assert_eq!(hooks(&["-c", "pass"], &no_environment), JitPerf::Off);
+    assert_eq!(hooks(&["-c", "pass"], &collector("")), JitPerf::Off);
+    assert_eq!(hooks(&["-c", "pass"], &vtune), JitPerf::Vtune);
+    assert_eq!(hooks(&["-E", "-c", "pass"], &vtune), JitPerf::Vtune);
+    assert_eq!(
+        hooks(&["--jit-perf=map", "-c", "pass"], &vtune),
+        JitPerf::Map
+    );
+    assert_eq!(
+        hooks(&["--jit-perf", "-c", "pass"], &vtune),
+        JitPerf::Jitdump
+    );
+    assert_eq!(
+        hooks(&["--jit-perf=vtune", "-c", "pass"], &no_environment),
+        JitPerf::Vtune
+    );
 }
 
 #[test]
