@@ -366,6 +366,9 @@ fn fast_get_elem(rt: &Rt, object: Value, key: Value, leaf: bool) -> Option<Value
         let index = usize::try_from(key.as_int()).ok()?;
         return js_cache::array_load(items, index);
     }
+    if object.is_obj() && let Some(value) = js_runtime::typed_array::indexed_get(&object, key) {
+        return Some(value);
+    }
     fast_dict_get(rt, object, key, leaf)
 }
 
@@ -1524,7 +1527,8 @@ pub unsafe fn JS_SET_ELEM(st: &mut St, o: impl Operands) -> Ctl {
     };
     let state = unsafe { &raw mut (*site).state };
     if unsafe { (*state).counter } != 0
-        && js_cache::list_store(rt, object, key, value, o.fast())
+        && (js_cache::list_store(rt, object, key, value, o.fast())
+            || (object.is_obj() && js_runtime::typed_array::indexed_set(&object, key, value)))
     {
         // SAFETY: live site. The store already succeeded without re-entering the VM.
         let _ = unsafe { quicken::due(state) };

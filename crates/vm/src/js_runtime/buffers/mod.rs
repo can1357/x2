@@ -231,6 +231,11 @@ fn free(storage: *mut [u8]) {
 }
 
 impl BackingCell {
+    /// Byte offset tested against [`Self::PRIVATE_STATE`] before a compiled private access.
+    pub const STATE_OFFSET: usize = offset_of!(Self, state);
+    /// State byte for a live VM-owned backing allocation.
+    pub const PRIVATE_STATE: u8 = BackingState::Private as u8;
+
     /// A cell owning `storage`, of which `byte_len` bytes are visible.
     fn owning(storage: *mut [u8], byte_len: usize) -> Rc<Self> {
         debug_assert!(byte_len <= storage.len());
@@ -913,6 +918,9 @@ unsafe impl NativeObject for JsTypedArray {
 }
 
 impl JsTypedArray {
+    /// Object-relative kind discriminant, guarded after checking the native payload brand.
+    pub const KIND_OFFSET: usize = size_of::<native::Native>() + offset_of!(ViewCore, kind);
+
     /// Payload-relative offset of the expando `Value`, for a compiled method lookup.
     pub const EXPANDOS_OFFSET: usize = offset_of!(Self, expandos);
 
@@ -943,22 +951,24 @@ impl JsTypedArray {
         }
     }
 
-    /// `ta[index] = number` of a Number kind for an already converted number, with no
-    /// allocation and no guest code: stores when in bounds (out-of-bounds stores are no-ops).
-    /// `false`, with nothing written, when the view is readonly: the caller must take the
-    /// raising path ([`Self::set`]) instead. BigInt kinds are a caller error.
+    /// Callback-free store into a Number view. A refused value, even at an invalid index,
+    /// must take the original coercing path. Readonly views decline before any conversion.
     #[inline]
-    pub fn store_number(&self, index: usize, number: f64) -> bool {
+    pub(super) fn store_primitive(&self, index: Option<usize>, value: Value) -> bool {
         if self.core.is_readonly() {
             return false;
         }
         let kind = self.kind();
         debug_assert!(!kind.is_bigint());
-        if let Some((data, count)) = self.span()
-            && index < count
-        {
-            // SAFETY: `index < count` keeps the element inside the live, writable span.
-            unsafe { element::store(data.add(index << kind.shift()), kind.width(), element::from_number(kind, number)) };
+        let bits = if value.is_int() {
+            element::from_int(kind, value.as_int())
+        } else if let Some(number) = super::typed_array::number_no_callback(value) {
+            element::from_number(kind, number)
+        } else {
+            return false;
+        };
+        if let Some(index) = index {
+            self.write_bits(index, bits);
         }
         true
     }
@@ -1099,14 +1109,19 @@ impl JsTypedArray {
         if self.core.is_readonly() {
             return Err(super::type_error(rt, "Cannot modify a read-only typed array"));
         }
+        self.write_bits(index, bits);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_bits(&self, index: usize, bits: u64) {
         let kind = self.kind();
         if let Some((data, count)) = self.core.bounds(kind.shift())
             && index < count
         {
-            // SAFETY: `index < count` keeps the element inside the live, writable span.
+            // SAFETY: callers checked writability; no guest call separates span and store.
             unsafe { element::store(data.add(index << kind.shift()), kind.width(), bits) };
         }
-        Ok(())
     }
 }
 

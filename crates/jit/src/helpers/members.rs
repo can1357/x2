@@ -163,20 +163,12 @@ extern "C" fn typed_len(array: Value) -> i64 {
 }
 
 extern "C" fn typed_get(array: Value, key: Value) -> u64 {
-    let array = typed_array::storage_view(&array).expect("TypedArray class guard");
-    typed_array::numeric_index(key)
-        .flatten()
-        .map_or(Value::UNDEFINED, |index| array.load(index))
-        .to_bits()
+    typed_array::indexed_get(&array, key).expect("TypedArray and numeric index guards").to_bits()
 }
 
 extern "C" fn typed_set(array: Value, key: Value, value: Value) {
-    let array = typed_array::storage_view(&array).expect("TypedArray class guard");
-    if let Some(index) = typed_array::numeric_index(key).flatten() {
-        let number = typed_array::number_no_callback(value).expect("primitive value guard");
-        let stored = array.store_number(index, number);
-        debug_assert!(stored, "writable TypedArray guard");
-    }
+    let stored = typed_array::indexed_set(&array, key, value);
+    debug_assert!(stored, "writable view, Number key and callback-free value guards");
 }
 
 unsafe extern "C" fn for_in(th: *mut Thread, source: Value) -> u64 {

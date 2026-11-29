@@ -356,6 +356,68 @@ impl Asm {
         }
     }
 
+    /// Fixed private typed view. Leave the stub's receiver/key/value (rdx/rcx/r8)
+    /// intact on every miss; only the final store changes guest storage.
+    fn js_typed_word(&mut self, hint: vm::jit_api::js_cache::TypedIndex, store: bool, miss: Label) {
+        use crate::ir::field::Field::*;
+        use vm::js_runtime::buffers::{
+            BackingCell, ElemKind::*, JsTypedArray, VIEW_LENGTH_TRACKING, VIEW_PENDING, VIEW_READONLY,
+        };
+
+        self.exact_payload(R9, RDX, HEAP_HI, miss);
+        let family = self.m(R9, HDR_KIND);
+        self.e(|e| e.alu_mi8(Alu::Cmp, family, ObjKind::Native as u8));
+        self.jcc(Cond::Ne, miss);
+        self.ld(RAX, R9, objects::native::Native::OPERATIONS_OFFSET as i64);
+        self.cmpi(RAX, hint.operations as u64);
+        self.jcc(Cond::Ne, miss);
+        let kind = self.m(R9, JsTypedArray::KIND_OFFSET as i64);
+        self.e(|e| e.alu_mi8(Alu::Cmp, kind, hint.kind as u8));
+        self.jcc(Cond::Ne, miss);
+        let flags = self.m(R9, i64::from(JsTaFlags.offset()));
+        let disallowed = VIEW_LENGTH_TRACKING | VIEW_PENDING | if store { VIEW_READONLY } else { 0 };
+        self.e(|e| e.test_mi8(flags, disallowed));
+        self.jcc(Cond::Ne, miss);
+        self.ld(R10, R9, i64::from(JsTaCell.offset()));
+        let state = self.m(R10, BackingCell::STATE_OFFSET as i64);
+        self.e(|e| e.alu_mi8(Alu::Cmp, state, BackingCell::PRIVATE_STATE));
+        self.jcc(Cond::Ne, miss);
+        self.ld(RAX, R9, i64::from(JsTaByteEnd.offset()));
+        self.cmpm(RAX, R10, i64::from(BackingByteLen.offset()));
+        self.jcc(Cond::A, miss);
+
+        self.exact_payload(RAX, RCX, INT_HI, miss);
+        self.cmpm(RAX, R9, i64::from(JsTaLength.offset()));
+        self.jcc(Cond::Ae, miss);
+        if store {
+            self.tag(R11, R8);
+            self.cmpi32(R11, INT_HI as u32);
+            self.jcc(Cond::Ne, miss);
+        }
+        self.ld(R10, R10, i64::from(BackingData.offset()));
+        let offset = self.m(R9, i64::from(JsTaByteOffset.offset()));
+        self.e(|e| e.alu_rm(Alu::Add, X, R10, offset));
+        let scale = match hint.kind {
+            I8 | U8 => Scale::S1,
+            I16 | U16 => Scale::S2,
+            I32 | U32 => Scale::S4,
+            _ => unreachable!("non-word typed array plan"),
+        };
+        let at = self.mi(R10, RAX, scale, 0);
+        self.e(|e| match (store, hint.kind) {
+            (true, I8 | U8) => e.mov_mr8(at, R8),
+            (true, I16 | U16) => e.mov_mr16(at, R8),
+            (true, I32 | U32) => e.mov_mr(W, at, R8),
+            (false, I8) => e.movsx_rm(X, RAX, Ext::Byte, at),
+            (false, I16) => e.movsx_rm(X, RAX, Ext::Word, at),
+            (false, I32) => e.movsxd_rm(RAX, at),
+            (false, U8) => e.movzx_rm(W, RAX, Ext::Byte, at),
+            (false, U16) => e.movzx_rm(W, RAX, Ext::Word, at),
+            (false, U32) => e.mov_rm(W, RAX, at),
+            _ => unreachable!("non-word typed array plan"),
+        });
+    }
+
     /// `rd` = the payload of `value` when it is an immediate int: a nonnegative int is its
     /// index; a negative int (at least 2^46) and any other value (another tag, at least 2^47
     /// or wrapped below zero) are beyond every length, so an unsigned bounds check is also
@@ -2970,6 +3032,11 @@ impl Compiler<'_, '_> {
             let (miss, hit) = (self.asm.label(), self.asm.label());
             match hint {
                 InlineJs::Dense => self.asm.js_array_slot(op == Op::JS_SET_ELEM, miss),
+                InlineJs::TypedWord(hint) => {
+                    let store = op == Op::JS_SET_ELEM;
+                    self.asm.js_typed_word(hint, store, miss);
+                    if !store { self.box_signed(RAX); }
+                }
                 InlineJs::Length(array) => {
                     self.asm.exact_payload(R9, RDX, if array { LIST_HI } else { STR_HI }, miss);
                     if array {

@@ -50,7 +50,8 @@ pub use crate::dispatch::{RUN_STOP, jit_resume, x2_jit_step};
 /// Guarded JavaScript site actions used by the interpreter and baseline tier.
 pub mod js_cache {
     pub use crate::ops::js_cache::{
-        PrototypeMethod, dense_array_hint, instance_hint, prototype_method_hint, string_slot_hint, varying_plain_entry,
+        PrototypeMethod, TypedIndex, dense_array_hint, instance_hint, prototype_method_hint, string_slot_hint,
+        typed_index_hint, varying_plain_entry,
     };
     pub use crate::ops::js_cache::{
         get_elem_hit, get_prop_hit, getter_hit, load_method_hit, load_method_tiered, set_elem_hit, set_prop_hit,

@@ -371,6 +371,78 @@ impl Asm {
         }
     }
 
+    /// Single raw access to a fixed integer view. Preserve all stub arguments on a miss.
+    fn js_typed_word(&mut self, hint: vm::jit_api::js_cache::TypedIndex, store: bool, miss: Label) {
+        use crate::ir::field::Field;
+        use vm::js_runtime::buffers::{
+            BackingCell, ElemKind, JsTypedArray, VIEW_LENGTH_TRACKING, VIEW_PENDING, VIEW_READONLY,
+        };
+
+        let (load, write) = match hint.kind {
+            ElemKind::I8 => (IntMem::LdrsbX, IntMem::Strb),
+            ElemKind::U8 => (IntMem::Ldrb, IntMem::Strb),
+            ElemKind::I16 => (IntMem::LdrshX, IntMem::Strh),
+            ElemKind::U16 => (IntMem::Ldrh, IntMem::Strh),
+            ElemKind::I32 => (IntMem::Ldrsw, IntMem::StrW),
+            ElemKind::U32 => (IntMem::LdrW, IntMem::StrW),
+            _ => unreachable!("TypedWord requires an integer word kind"),
+        };
+        self.tag(X6, X2);
+        self.tag(X7, X3);
+        self.cmp_tag(X6, HEAP_HI); // Kind::Obj exactly, not the heap range.
+        self.and_cmp_tag(X7, INT_HI);
+        if store {
+            self.tag(X8, X4);
+            self.and_cmp_tag(X8, INT_HI);
+        }
+        self.b_cond(Cond::Ne, miss);
+        self.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
+        self.mem(IntMem::Ldrb, X6, X5, HDR_KIND);
+        self.put(a::cmp_imm(W, X6, ObjKind::Native as u32, false));
+        self.b_cond(Cond::Ne, miss);
+        self.ldr(X6, X5, objects::native::Native::OPERATIONS_OFFSET as i64);
+        self.imm(X16, hint.operations as u64);
+        self.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, miss);
+        self.mem(IntMem::Ldrb, X6, X5, JsTypedArray::KIND_OFFSET as i64);
+        self.put(a::cmp_imm(W, X6, hint.kind as u32, false));
+        self.b_cond(Cond::Ne, miss);
+
+        self.mem(IntMem::Ldrb, X6, X5, i64::from(Field::JsTaFlags.offset()));
+        let flags = VIEW_LENGTH_TRACKING | VIEW_PENDING;
+        if store {
+            self.put(a::tst_imm(W, X6, u64::from(flags | VIEW_READONLY)));
+        } else {
+            // Non-contiguous mask: not encodable as a logical immediate.
+            self.imm(X16, u64::from(flags));
+            self.put(a::tst(W, X6, X16, Shift::Lsl, 0));
+        }
+        self.b_cond(Cond::Ne, miss);
+        self.ldr(X8, X5, i64::from(Field::JsTaCell.offset()));
+        self.mem(IntMem::Ldrb, X6, X8, BackingCell::STATE_OFFSET as i64);
+        self.put(a::cmp_imm(W, X6, u32::from(BackingCell::PRIVATE_STATE), false));
+        self.b_cond(Cond::Ne, miss);
+        self.ldr(X6, X5, i64::from(Field::JsTaByteEnd.offset()));
+        self.ldr(X9, X8, i64::from(Field::BackingByteLen.offset()));
+        self.put(a::cmp(X, X6, X9, Shift::Lsl, 0));
+        self.b_cond(Cond::Hi, miss);
+        self.sext(X6, X3);
+        self.ldr(X9, X5, i64::from(Field::JsTaLength.offset()));
+        self.put(a::cmp(X, X6, X9, Shift::Lsl, 0));
+        self.b_cond(Cond::Hs, miss);
+
+        self.ldr(X8, X8, i64::from(Field::BackingData.offset()));
+        self.ldr(X9, X5, i64::from(Field::JsTaByteOffset.offset()));
+        self.put(a::add_shifted(AddSub::Add, X, X8, X8, X9, Shift::Lsl, 0));
+        let at = Addr::Index(X8, X6, IndexExt::Lsl, true);
+        if store {
+            self.put(a::ldst(write, X4, at));
+        } else {
+            self.put(a::ldst(load, X0, at));
+            self.box_int(X0, X7);
+        }
+    }
+
     /// The own entry of the string `key` in the exact dict `object` with a literal's inline
     /// keys, found by identity as `dict::get_identical`: every entry of a literal of at most
     /// `IDENTITY_SCAN` keys, else entry `hint`. An inline dict has no property metadata, so
@@ -3093,6 +3165,7 @@ impl Compiler<'_, '_> {
             let (miss, hit) = (self.asm.label(), self.asm.label());
             match hint {
                 InlineJs::Dense => self.asm.js_array_slot(op == Op::JS_SET_ELEM, miss),
+                InlineJs::TypedWord(hint) => self.asm.js_typed_word(hint, op == Op::JS_SET_ELEM, miss),
                 InlineJs::Length(array) => {
                     self.asm.tag(X6, X2);
                     self.asm.cmp_tag(X6, if array { LIST_HI } else { STR_HI });

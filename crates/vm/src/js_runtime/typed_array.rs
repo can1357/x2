@@ -58,7 +58,7 @@ impl TypedArray<'_> {
         self.len() == 0
     }
 
-    /// Whether JS writes raise; [`Self::store_number`] refuses them.
+    /// Whether JS writes raise; [`indexed_set`] refuses them.
     #[inline]
     pub fn is_readonly(self) -> bool {
         self.0.is_readonly()
@@ -69,22 +69,31 @@ impl TypedArray<'_> {
     pub fn load(self, index: usize) -> Value {
         self.0.number_at(index)
     }
-
-    /// Applies the element's numeric conversion and stores in bounds only. `false`, with
-    /// nothing written, for a readonly view: the caller must leave the fast path so the
-    /// generic store raises the `TypeError`.
-    #[inline]
-    #[must_use]
-    pub fn store_number(self, index: usize, number: f64) -> bool {
-        self.0.store_number(index, number)
-    }
 }
 
-/// Guards the native payload and a Number kind only. For use after an existing exact-class
-/// guard (the class fixes the kind); ordinary JS dispatch should use [`exact`] instead.
+/// Guards a Number typed array's native storage, including subclasses. Numeric keys are
+/// integer-indexed exotic even with a replaced prototype; ordinary named properties are not.
 #[inline]
 pub fn storage_view(value: &Value) -> Option<TypedArray<'_>> {
     payload(value).filter(|array| !array.kind().is_bigint()).map(TypedArray)
+}
+
+/// Integer-indexed exotic read for the VM's computed-key cache and compiled helpers.
+/// A numeric miss is `undefined`; another brand or a non-Number key needs ordinary dispatch.
+#[inline]
+pub fn indexed_get(object: &Value, key: Value) -> Option<Value> {
+    let index = numeric_index(key)?;
+    let view = storage_view(object)?;
+    Some(index.map_or(Value::UNDEFINED, |index| view.load(index)))
+}
+
+/// Callback-free computed-key store. A miss leaves coercion and any write to the original
+/// instruction, including when a value must be converted at an invalid numeric index.
+#[inline]
+#[must_use]
+pub fn indexed_set(object: &Value, key: Value, value: Value) -> bool {
+    let Some(index) = numeric_index(key) else { return false };
+    storage_view(object).is_some_and(|view| view.0.store_primitive(index, value))
 }
 
 /// The Number view of an instance of exactly a builtin Number typed array constructor (not a

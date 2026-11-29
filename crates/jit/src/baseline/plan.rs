@@ -518,6 +518,7 @@ impl JsArith {
 pub(super) enum InlineJs {
     Shape(u16, u32),
     Dense,
+    TypedWord(vm::jit_api::js_cache::TypedIndex),
     Table,
     Prototype(PrototypeMethod),
     Length(bool),
@@ -549,6 +550,12 @@ impl InlineJs {
                 let site = input.code.item_sites().get(input.canon[pc+1].bits() as usize)?;
                 if dense_array_hint(site) {
                     return Some(Self::Dense);
+                }
+                use vm::js_runtime::buffers::ElemKind::{I8, I16, I32, U8, U16, U32};
+                if let Some(hint) = vm::jit_api::js_cache::typed_index_hint(site)
+                    && matches!(hint.kind, I8 | U8 | I16 | U16 | I32 | U32)
+                {
+                    return Some(Self::TypedWord(hint));
                 }
                 if op == Op::JS_GET_ELEM && string_index_hint(site) {
                     return Some(Self::StringIndex);

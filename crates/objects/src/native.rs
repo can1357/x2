@@ -3,7 +3,7 @@
 use core::any::TypeId;
 use core::cell::Cell;
 use core::marker::PhantomData;
-use core::mem::MaybeUninit;
+use core::mem::{MaybeUninit, offset_of};
 use core::ptr::{self, NonNull};
 
 use abi::{GcHeader, ObjKind, RootRange, Value};
@@ -129,6 +129,14 @@ pub struct Native {
 }
 
 impl Native {
+    /// Byte offset of the immutable operations pointer, guarded by compiled native payload accesses.
+    pub const OPERATIONS_OFFSET: usize = offset_of!(Self, operations);
+
+    /// Identity of this allocation's static operation table; zero before publication.
+    pub fn operations_address(&self) -> usize {
+        self.operations.get().addr()
+    }
+
     /// The Rust payload's identity, or `None` before its operations were published.
     #[inline]
     pub fn payload_type(&self) -> Option<TypeId> {

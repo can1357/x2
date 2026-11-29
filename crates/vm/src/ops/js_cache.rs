@@ -8,6 +8,7 @@ use objects::attrs::{LoadPlan, ShadowCheck, StorePlan};
 use objects::dict::{self, Dict};
 use objects::instance::Instance;
 use objects::list::{self, List};
+use objects::native::Native;
 use objects::string::{self, Str};
 use objects::{Gc, Rt, Type, attrs, descr, instance};
 
@@ -19,6 +20,7 @@ use crate::js_runtime::{
     self, JS_ARRAY_PROTO_KEY, JS_GENERATOR_PROTO_KEY, JS_NUMBER_PROTO_KEY, JS_OBJECT_PROTO_KEY,
     JS_PROTO_DICT_TYPE, JS_STRING_PROTO_KEY,
 };
+use crate::js_runtime::{buffers::ElemKind, typed_array};
 use crate::quicken::{self, SPECIALISED};
 use crate::registry::StateKey;
 
@@ -170,6 +172,7 @@ pub(super) enum Plan {
     ArrayLength,
     StringLength,
     ArrayIndex,
+    TypedIndex(TypedIndex),
     // `text[i]` of a string without astral code points: a shared one-character string.
     StringIndex,
     // A read of a computed string key absent from an ordinary exact object whose chain ends
@@ -178,6 +181,16 @@ pub(super) enum Plan {
     // receiver or entry position is retained.
     AbsentElement { root: DictGuard },
     Symbol { version: u32, index: u32 },
+}
+
+/// Sampled layout for a numeric-key typed-array site. Generated code must check the heap
+/// family, operations pointer, kind, view flags, and live bounds before accessing bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypedIndex {
+    /// A static operations table observed on a validated typed-array payload; never dereferenced.
+    pub operations: usize,
+    /// Element interpretation at the sampled site.
+    pub kind: ElemKind,
 }
 
 impl Plan {
@@ -843,6 +856,10 @@ pub(super) fn probe_elem(rt: &mut Rt, object: Value, key: Value, read: bool) -> 
     {
         return Some(Plan::ArrayIndex);
     }
+    if (key.is_int() || key.is_float()) && let Some(view) = typed_array::storage_view(&object) {
+        let operations = Gc::<Native>::downcast(object)?.operations_address();
+        return Some(Plan::TypedIndex(TypedIndex { operations, kind: view.kind() }));
+    }
     if read && string_char(rt, object, key).is_some() {
         return Some(Plan::StringIndex);
     }
@@ -1275,6 +1292,8 @@ const ELEM_STRING: u32 = 2;
 /// `ItemCache::aux` of a JS element load or store whose only way is a [`Plan::Dict`]
 /// guarded by a string layout.
 const ELEM_DICT: u32 = 3;
+/// `ItemCache::aux` of a number-indexed typed-array site.
+const ELEM_TYPED: u32 = 4;
 
 /// Records in `ItemCache::aux` whether a JS element load's or store's only way is an array
 /// or string index or a dict entry, which the fast variant then serves without scanning the
@@ -1286,6 +1305,7 @@ pub(super) fn set_element_shortcut(site: &mut ItemCache) {
     });
     site.aux = match plans {
         Some([Plan::ArrayIndex]) => ELEM_ARRAY,
+        Some([Plan::TypedIndex(_)]) => ELEM_TYPED,
         Some([Plan::StringIndex]) => ELEM_STRING,
         Some([Plan::Dict { guard: DictGuard::Shape(_) | DictGuard::StringSlots(_), .. }]) => ELEM_DICT,
         _ => 0,
@@ -1794,6 +1814,9 @@ pub(super) fn get_elem(rt: &Rt, site: &ItemCache, object: Value, key: Value, lea
     if site.aux == ELEM_ARRAY && site.state.counter == SPECIALISED {
         return array_load(Gc::<List>::exact(object)?, array_index(key)?);
     }
+    if site.aux == ELEM_TYPED && site.state.counter == SPECIALISED {
+        return typed_array::indexed_get(&object, key);
+    }
     if site.aux == ELEM_STRING && site.state.counter == SPECIALISED {
         return string_char(rt, object, key);
     }
@@ -1829,6 +1852,7 @@ fn elem_ways(rt: &Rt, site: &ItemCache, object: Value, key: Value, leaf: bool) -
     let cache = unsafe { &*active(site.state, site.js)? };
     cache.plans().iter().find_map(|&plan| match plan {
         Plan::ArrayIndex => array_load(Gc::<List>::exact(object)?, array_index(key)?),
+        Plan::TypedIndex(_) => typed_array::indexed_get(&object, key),
         Plan::StringIndex => string_char(rt, object, key),
         Plan::NativeEntry { version, keys, index, name: None } => {
             native_element(rt, object, key, version, keys, index, leaf).map(|(_, value)| value)
@@ -1925,6 +1949,9 @@ pub(crate) fn set_elem(rt: &Rt, site: &ItemCache, object: Value, key: Value, val
         if site.aux == ELEM_ARRAY {
             return list_store(rt, object, key, value, leaf);
         }
+        if site.aux == ELEM_TYPED {
+            return typed_array::indexed_set(&object, key, value);
+        }
         if site.aux == ELEM_DICT
             && key.is_str()
             && let Some(&Plan::Dict { guard, index, proto_type }) = first_item_plan(site)
@@ -1952,6 +1979,7 @@ fn set_elem_ways(rt: &Rt, site: &ItemCache, object: Value, key: Value, value: Va
     // SAFETY: the active site still belongs to its live code.
     unsafe { &*cache }.plans().iter().any(|&plan| match plan {
         Plan::ArrayIndex => list_store(rt, object, key, value, leaf),
+        Plan::TypedIndex(_) => typed_array::indexed_set(&object, key, value),
         Plan::NativeEntry { version, keys, index, name: None } => native_element(rt, object, key, version, keys, index, leaf)
             // SAFETY: a version or certificate plus live key check proves the writable own entry.
             .is_some_and(|(map, _)| unsafe { indexed_store(rt, map, index, value, leaf) }),
@@ -2325,6 +2353,14 @@ pub const fn string_index_hint(site: &ItemCache) -> bool {
 pub fn literal_elem_hint(site: &ItemCache) -> Option<u32> {
     match *first_item_plan(site)? {
         Plan::Dict { guard: DictGuard::Shape(_) | DictGuard::StringSlots(_), index, proto_type: 0 } => Some(index),
+        _ => None,
+    }
+}
+
+/// Layout to try at a trained typed-array site. No transient data pointer or extent is cached.
+pub fn typed_index_hint(site: &ItemCache) -> Option<TypedIndex> {
+    match *first_item_plan(site)? {
+        Plan::TypedIndex(hint) => Some(hint),
         _ => None,
     }
 }
