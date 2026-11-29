@@ -2073,6 +2073,7 @@ pub(super) fn plain_write<'a>(
 }
 
 /// Checks the exact native writer chain without invoking a raw object's property.
+#[inline]
 pub(super) fn plain_writer_closed(
     rt: &mut Rt,
     value: Value,
@@ -2088,6 +2089,12 @@ pub(super) fn plain_writer_closed(
     if !cached_bytes.is_none() && raw == cached_bytes && stream.raw_bytes.get() {
         return Some(Ok(super::memory::bytes_closed_direct(raw)?));
     }
+    exact_writer_closed(rt, value, raw)
+}
+
+/// [`plain_writer_closed`] of an exact `BufferedWriter` over an exact `BytesIO` or `FileIO`.
+#[inline(never)]
+fn exact_writer_closed(rt: &mut Rt, value: Value, raw: Value) -> Option<PyResult<bool>> {
     // SAFETY: built-in I/O runs on an Rt in a live VmThread.
     let vm = unsafe { VmThread::from_rt(rt) };
     if !vm.is_registered_exact(value, &BUFFERED_WRITER) {

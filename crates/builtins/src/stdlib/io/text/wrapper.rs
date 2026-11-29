@@ -43,6 +43,11 @@ struct Text {
     snapshot_pos: Cell<i64>,
     snapshot_flags: Cell<Value>,
     snapshot_valid: Cell<bool>,
+    /// Allocated as an exact `TextIOWrapper`. Its class is immutable, so `__class__`
+    /// assignment can never make a subclass instance exact or an exact one a subclass.
+    exact: bool,
+    /// Keys version of an instance dict last seen without a `write` key (0: none).
+    write_keys: Cell<u32>,
 }
 
 // SAFETY: every Python edge is traced; Rust vectors contain only code points or bytes.
@@ -176,6 +181,7 @@ fn guarded<T>(rt: &mut Rt, this: Value, body: impl FnOnce(&mut Rt) -> PyResult<T
 
 fn new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
     let class = Gc::<Type>::downcast(class).expect("TextIOWrapper class");
+    let exact = class == ty(rt, &TEXT_IO_WRAPPER);
     native::alloc(
         rt,
         class,
@@ -213,6 +219,8 @@ fn new(rt: &mut Rt, class: Value, _: &[Value], _: Value) -> PyResult<Value> {
             snapshot_pos: Cell::new(0),
             snapshot_flags: Cell::new(Value::int(0).expect("zero")),
             snapshot_valid: Cell::new(false),
+            exact,
+            write_keys: Cell::new(0),
         },
     )
 }
@@ -1073,22 +1081,37 @@ pub fn exact_write(rt: &mut Rt, this: Value, input: Value) -> Option<PyResult<Va
 }
 
 fn exact_sink(rt: &mut Rt, this: Value) -> bool {
-    // SAFETY: built-in I/O functions run on the Rt embedded in a VmThread.
-    if !unsafe { VmThread::from_rt(rt) }.is_registered_exact(this, &TEXT_IO_WRAPPER) {
+    native::get::<Text>(&this)
+        .is_some_and(|stream| stream.exact && !write_shadowed(rt, this, stream))
+}
+
+/// The trailing field of an exact wrapper's instance dict.
+const DICT_FIELD: u32 = super::super::layout().dict_field as u32;
+
+/// Whether an instance attribute named `write` shadows the method of an exact wrapper.
+/// `sys.stdout` and every text file from `open()` carry `mode` in their dict: one seen
+/// without `write` is remembered by its keys version.
+fn write_shadowed(rt: &mut Rt, this: Value, stream: &Text) -> bool {
+    let Some(dict) =
+        Gc::<objects::dict::Dict>::downcast(objects::instance::field(rt, this, DICT_FIELD))
+    else {
+        return false;
+    };
+    let seen = stream.write_keys.get();
+    if seen != 0 && dict.keys_version.get() == seen {
         return false;
     }
-    // Only an instance attribute named `write` shadows the method: `sys.stdout` and every
-    // text file from `open()` carry `mode` in their dict.
-    match objects::attrs::existing_dict(rt, this) {
-        None => true,
-        Some(dict) => {
-            let Ok(key) = intern::intern_static(rt, "write") else {
-                return false;
-            };
-            Gc::<string::Str>::downcast(key)
-                .is_some_and(|key| objects::dict::get_str(dict, key).is_none())
-        }
+    let Some(key) = intern::intern_static(rt, "write")
+        .ok()
+        .and_then(Gc::<string::Str>::downcast)
+    else {
+        return true;
+    };
+    if objects::dict::get_str(dict, key).is_some() {
+        return true;
     }
+    stream.write_keys.set(objects::dict::keys_version(rt, dict));
+    false
 }
 
 /// Whether two ASCII writes take the native text path without translating or running a codec.
@@ -1102,6 +1125,14 @@ fn pair_ready(stream: &Text) -> bool {
         && !stream.line_buffering.get()
         && !stream.write_through.get()
         && stream.decoder.get().is_none()
+}
+
+/// The text layer of `this` when two ASCII writes may take the native path ([`pair_ready`])
+/// of an exact sink ([`exact_sink`]).
+#[inline]
+fn pair_sink<'a>(rt: &mut Rt, this: &'a Value) -> Option<&'a Text> {
+    let stream = native::get::<Text>(this)?;
+    (stream.exact && pair_ready(stream) && !write_shadowed(rt, *this, stream)).then_some(stream)
 }
 
 fn pair_closed(rt: &mut Rt, stream: &Text) -> Option<PyResult<bool>> {
@@ -1121,13 +1152,13 @@ pub fn exact_pair_fits(
     text: Gc<string::Str>,
     end: Gc<string::Str>,
 ) -> bool {
-    if !string::is_ascii(text) || !string::is_ascii(end) || !exact_sink(rt, this) {
+    if !string::is_ascii(text) || !string::is_ascii(end) {
         return false;
     }
-    let Some(stream) = native::get::<Text>(&this) else {
+    let Some(stream) = pair_sink(rt, &this) else {
         return false;
     };
-    if !pair_ready(stream) || !matches!(pair_closed(rt, stream), Some(Ok(false))) {
+    if !matches!(pair_closed(rt, stream), Some(Ok(false))) {
         return false;
     }
     let growth = string::len(text).saturating_add(string::len(end));
@@ -1145,11 +1176,12 @@ pub fn exact_write_pair(
     text: Gc<string::Str>,
     end: Gc<string::Str>,
 ) -> Option<PyResult<Value>> {
-    if !string::is_ascii(text) || !string::is_ascii(end) || !exact_sink(rt, this) {
+    if !string::is_ascii(text) || !string::is_ascii(end) {
         return None;
     }
+    let stream = pair_sink(rt, &this)?;
     let (text, end) = (string::narrow_units(&text)?, string::narrow_units(&end)?);
-    write_ascii_pair(rt, this, text.len(), end, |out| {
+    write_ascii_pair(rt, this, stream, text.len(), end, |out| {
         // SAFETY: write_ascii_pair provides text.len() independent writable bytes.
         unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len()) };
     })
@@ -1162,35 +1194,77 @@ pub fn exact_write_plan(
     items: &[Value],
     values: &[Value],
 ) -> Option<PyResult<Value>> {
-    if !exact_sink(rt, this) {
-        return None;
-    }
+    // The layout runs no Python, so the sink stays as tested.
+    let stream = pair_sink(rt, &this)?;
     let mut workspace = objects::format::AsciiPlan::empty();
     let plan = workspace.layout(rt, items, values)?;
-    write_ascii_pair(rt, this, plan.byte_len(), b"\n", |out| {
+    write_ascii_pair(rt, this, stream, plan.byte_len(), b"\n", |out| {
         // SAFETY: write_ascii_pair provides plan.byte_len() independent writable bytes
         // and the original plan and values remain live during this call.
         unsafe { plan.write(out) };
     })
 }
 
+/// Writes `first_len` bytes from `write_first`, then `end`, to `stream` (the text layer of
+/// `this`, from [`pair_sink`]) as two `write` calls would.
+#[inline]
 fn write_ascii_pair(
     rt: &mut Rt,
     this: Value,
+    stream: &Text,
     first_len: usize,
     end: &[u8],
     write_first: impl FnOnce(*mut u8),
 ) -> Option<PyResult<Value>> {
-    let stream = native::get::<Text>(&this)?;
     let growth = first_len.checked_add(end.len())?;
-    if !pair_ready(stream) {
-        return None;
-    }
     match pair_closed(rt, stream)? {
         Ok(false) => {}
         Ok(true) => return Some(Err(closed_error(rt))),
         Err(raised) => return Some(Err(raised)),
     }
+    let mut pending = stream.pending.borrow_mut();
+    let len = pending.len();
+    // Both fit below the flush threshold in the spare capacity: no flush, no accounting.
+    if len
+        .checked_add(growth)
+        .is_some_and(|full| full < stream.chunk_size.get())
+        && growth <= pending.capacity() - len
+    {
+        // SAFETY: the spare capacity holds growth bytes; the first writer and the
+        // independent suffix initialize all of them.
+        unsafe {
+            let out = pending.as_mut_ptr().add(len);
+            write_first(out);
+            let tail = out.add(first_len);
+            if let [byte] = *end {
+                tail.write(byte);
+            } else {
+                core::ptr::copy_nonoverlapping(end.as_ptr(), tail, end.len());
+            }
+            pending.set_len(len + growth);
+        }
+        drop(pending);
+        if stream.has_read.get() || stream.snapshot_valid.get() {
+            clear_read(this);
+        }
+        return Some(Ok(Value::NONE));
+    }
+    drop(pending);
+    write_ascii_pair_flushing(rt, this, stream, first_len, end, write_first)
+}
+
+/// [`write_ascii_pair`] when the pending bytes must grow or reach the flush threshold.
+/// Declines before appending if a required flush could run Python.
+#[inline(never)]
+fn write_ascii_pair_flushing(
+    rt: &mut Rt,
+    this: Value,
+    stream: &Text,
+    first_len: usize,
+    end: &[u8],
+    write_first: impl FnOnce(*mut u8),
+) -> Option<PyResult<Value>> {
+    let growth = first_len + end.len();
     let mut pending = stream.pending.borrow_mut();
     let len = pending.len();
     let full_len = len.checked_add(growth)?;
@@ -1258,7 +1332,29 @@ fn write_ascii_pair(
     })())
 }
 
+/// `write` of ASCII text through the native path of [`write_ascii_pair`] with no suffix.
+#[inline]
+fn write_ascii(rt: &mut Rt, this: Value, input: Value) -> Option<PyResult<Value>> {
+    let text = Gc::<string::Str>::downcast(input)?;
+    if !string::is_ascii(text) {
+        return None;
+    }
+    let units = string::narrow_units(&text)?;
+    let stream = native::get::<Text>(&this)?;
+    if !pair_ready(stream) {
+        return None;
+    }
+    let written = write_ascii_pair(rt, this, stream, units.len(), b"", |out| {
+        // SAFETY: write_ascii_pair provides units.len() independent writable bytes.
+        unsafe { core::ptr::copy_nonoverlapping(units.as_ptr(), out, units.len()) };
+    })?;
+    Some(written.and_then(|_| int::from_i64(rt, units.len() as i64)))
+}
+
 fn write(rt: &mut Rt, this: Value, input: Value) -> PyResult<Value> {
+    if let Some(result) = write_ascii(rt, this, input) {
+        return result;
+    }
     super::super::validate_payload::<Text>(rt, this)?;
     let Some(input_str) = Gc::<string::Str>::downcast(input) else {
         return Err(rt.raise(
