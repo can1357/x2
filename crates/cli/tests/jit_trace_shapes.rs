@@ -687,3 +687,17 @@ fn javascript_inline_intrinsics() {
         assert!(listing.contains(&format!("call:{helper}")), "missing {helper}\n{listing}");
     }
 }
+
+/// Small numeric diamonds record both arms: values merge with SELECT (floats, ints, bools)
+/// and the typed element stores of an arm become load-select-store of the raw element
+/// (binary32 bits, int32), instead of a guard on the observed outcome.
+#[test]
+fn javascript_numeric_diamonds_select_both_arms() {
+    let (dump, _) = run(
+        &["--jit=on", "--baseline=off", "--jit-hotloop=4", "--jit-dump=ir"],
+        data!("jit_js_diamonds.js"),
+    );
+    for select in ["flt SELECT", "int SELECT", "bool SELECT", "u32 SELECT", "i32 SELECT"] {
+        assert!(dump.contains(select), "no {select}:\n{dump}");
+    }
+}

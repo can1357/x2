@@ -10,7 +10,9 @@
 //! - The 32-bit bitwise operators widen to `i64` (`CONV int.i64`, or the pure `js_to_int32`
 //!   helper of a float), operate on `i64` and truncate through `i32`/`u32`: no call, no
 //!   overflow exit.
-//! - Numeric comparisons produce booleans as values; branches guard the observed outcome.
+//! - Numeric comparisons produce booleans as values; branches guard the observed outcome,
+//!   except that a branch heading a small numeric diamond records both arms and merges them
+//!   with `SELECT` ([`diamond`]).
 //!   Strict and abstract (in)equality of other primitives and objects is settled by the
 //!   operands' guarded types, `str_eq`, or the identity of the boxed objects.
 //! - Truth tests follow `JavaScript`: objects are always true, `NaN` and `-0` false, a str by
@@ -55,6 +57,7 @@ use crate::record::{generic, join};
 
 pub(super) mod control;
 pub(super) mod bigint;
+mod diamond;
 mod typed;
 pub(super) mod utf16;
 pub(super) use typed::typed_array_at;
@@ -271,6 +274,7 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         Op::JS_BINOP | Op::JS_BINOP_K => binop(rec, insn),
         Op::JS_UNARY => unary(rec, insn),
         Op::JS_BR_TRUTHY => match truth(rec, insn.a)? {
+            Some(scratch) if diamond::truth(rec, insn, scratch)? => Ok(()),
             Some(scratch) => {
                 rec.scratch = scratch;
                 rec.pending = Pending::Js;
@@ -295,6 +299,7 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             let (x, y) = if f & JS_BR_CMP_CONST_LEFT != 0 { (y, x) } else { (x, y) };
             bigint::sign_adjust(rec, insn, op, x, y);
             match compare(rec, op, x, y)? {
+                Some(scratch) if diamond::compare(rec, insn, scratch)? => Ok(()),
                 Some(scratch) => {
                     rec.scratch = scratch;
                     rec.pending = Pending::Js;

@@ -133,7 +133,14 @@ fn load(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef) -> RecResult<
 /// Writes the Number `value` (`int` or `flt`) at `at` with the element conversion: `ToInt32`
 /// wrapped to the width, clamping of an int for `Uint8ClampedArray`, rounding for binary32.
 fn store(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef, value: IrRef) -> RecResult<()> {
-    let bits = if matches!(kind, ElemKind::F32 | ElemKind::F64) {
+    let bits = bits(rec, kind, ty, value)?;
+    rec.emit(IrOp::XSTORE, IrType::NIL, at.0, bits.0)?;
+    Ok(())
+}
+
+/// The element bits (of the raw type `ty`) [`store`] writes for the Number `value`.
+fn bits(rec: &mut Recorder, kind: ElemKind, ty: IrType, value: IrRef) -> RecResult<IrRef> {
+    Ok(if matches!(kind, ElemKind::F32 | ElemKind::F64) {
         let number = if rec.ty(value) == IrType::INT {
             conv(rec, value, IrType::INT, IrType::FLT)?
         } else {
@@ -152,8 +159,56 @@ fn store(rec: &mut Recorder, kind: ElemKind, ty: IrType, at: IrRef, value: IrRef
             int32_input(rec, value)?
         };
         conv(rec, wide, IrType::I64, ty)?
-    };
-    rec.emit(IrOp::XSTORE, IrType::NIL, at.0, bits.0)?;
+    })
+}
+
+/// An element store of an if-converted arm (`diamond`): the checked address and the new
+/// element bits, every guard already emitted; [`select_store`] writes it after the join.
+#[derive(Clone, Copy)]
+pub(super) struct ArmStore {
+    at: IrRef,
+    ty: IrType,
+    bits: IrRef,
+}
+
+/// Prepares `R[slot][index] = value` for an if-converted arm: a fixed-length writable view of
+/// a native kind, the `int` `index` (`recorded` in this recording) inside it, and a Number
+/// `value` the element conversion takes natively. `None`, with nothing emitted, otherwise.
+pub(super) fn arm_store(
+    rec: &mut Recorder,
+    slot: usize,
+    object: Value,
+    index: IrRef,
+    recorded: i64,
+    value: IrRef,
+) -> RecResult<Option<ArmStore>> {
+    let Some(array) = number_array(&object) else { return Ok(None) };
+    let (kind, flags, count) = (array.kind(), array.flags(), array.length());
+    let Some(ty) = element_type(kind) else { return Ok(None) };
+    if flags != 0
+        || array.is_readonly()
+        || (kind == ElemKind::U8Clamped && rec.ty(value) != IrType::INT)
+        || !usize::try_from(recorded).is_ok_and(|at| at < count)
+    {
+        return Ok(None);
+    }
+    let receiver = typed_receiver(rec, slot, object)?;
+    guard_flags(rec, receiver, flags)?;
+    let index = conv(rec, index, IrType::INT, IrType::I64)?;
+    let at = element(rec, receiver, kind, index)?;
+    let bits = bits(rec, kind, ty, value)?;
+    Ok(Some(ArmStore { at, ty, bits }))
+}
+
+/// Writes the arm's element when `cond` is `when`, else its own bits back: the raw element
+/// is loaded, selected and stored, so the untaken arm's store changes nothing.
+pub(super) fn select_store(rec: &mut Recorder, store: &ArmStore, cond: IrRef, when: bool) -> RecResult<()> {
+    let ArmStore { at, ty, bits } = *store;
+    let old = rec.emit(IrOp::XLOAD, ty, at.0, ty.width().trailing_zeros() as u16)?;
+    let (a, b) = if when { (bits, old) } else { (old, bits) };
+    let pair = rec.emit(IrOp::CARG, IrType::NIL, a.0, b.0)?;
+    let chosen = rec.emit(IrOp::SELECT, ty, cond.0, pair.0)?;
+    rec.emit(IrOp::XSTORE, IrType::NIL, at.0, chosen.0)?;
     Ok(())
 }
 

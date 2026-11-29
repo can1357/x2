@@ -791,6 +791,9 @@ pub struct Recorder {
     run: Option<Run>,
     /// A guarded constant diamond waiting for its observed arm to reach the join.
     diamond: Option<control::ConstDiamond>,
+    /// The join of a `JavaScript` diamond recorded as straight-line IR (`js::diamond`): the
+    /// interpreter runs the arm it took unrecorded until the frame reaches it.
+    js_join: Option<u32>,
     /// The raise being recorded is elided: `access::raised_by` builds no exception.
     eliding: bool,
     /// The exception instance the last instruction constructed natively
@@ -1102,6 +1105,7 @@ impl Recorder {
             elided: None,
             run: None,
             diamond: None,
+            js_join: None,
             eliding: false,
             new_exception: None,
             call_arg_end: None,
@@ -3636,6 +3640,17 @@ impl Recorder {
         let start = st.pc.wrapping_sub(1);
         // SAFETY: the current frame runs `self.code`; `start` is its instruction's first word.
         let offset = unsafe { self.code.pc_of(start) };
+        if let Some(join) = self.js_join {
+            if offset != join {
+                // Both arms are recorded already: the one the interpreter runs adds nothing.
+                return if self.last.is_some_and(|last| offset > last) && offset < join {
+                    Step::Skip
+                } else {
+                    Step::Stop(End::Abort(Abort("diamond arm left its join")))
+                };
+            }
+            self.js_join = None;
+        }
         self.forget_dead_js_locals(offset);
         // Back at a loop root's header after a call that may have changed what the trace
         // depends on: the next iteration's uses before its first call are not guarded.
