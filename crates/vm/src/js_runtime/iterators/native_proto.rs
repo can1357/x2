@@ -63,6 +63,8 @@ pub(super) fn install(vm: &mut VmThread) -> PyResult<()> {
         let tag_key = js::symbols::to_string_tag(&vm.rt);
         let tag = js::new_str(&mut vm.rt, family.tag)?;
         properties::install_data(&mut vm.rt, storage, tag_key, tag, super::TAG)?;
+        // A versioned prototype lets `pristine_next` prove its `next` without lookups.
+        dict::keys_version(&mut vm.rt, storage);
     }
     Ok(())
 }
@@ -86,8 +88,65 @@ impl NativeKind {
     }
     pub(in crate::js_runtime) fn pristine_next(self, rt: &Rt) -> bool {
         let Some(map) = Gc::<Dict>::downcast(self.prototype(rt)) else { return false };
+        // SAFETY: JS helpers execute on the thread owning this Rt.
+        let guard = &unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_native_next[self as usize];
+        let (version, index) = guard.get();
+        let current = map.keys_version.get();
+        if version != 0 && current == version {
+            // SAFETY: the unique nonzero keys version still identifies this dict, its `next`
+            // entry at `index` and that entry's data (not accessor) metadata.
+            return unsafe { dict::value_at(map, index) } == self.original_next(rt);
+        }
         let key = next_name(rt);
-        !properties::is_accessor(rt, map, key) && dict::lookup_fast(rt, map, key).flatten() == Some(self.original_next(rt))
+        if properties::is_accessor(rt, map, key) { return false; }
+        let Some(Some(index)) = dict::find_fast(rt, map, key) else { return false };
+        let Ok(index) = u32::try_from(index) else { return false };
+        if current != dict::KEYS_UNCACHEABLE {
+            guard.set((current, index));
+        }
+        // SAFETY: `find_fast` just resolved this entry index.
+        unsafe { dict::value_at(map, index) == self.original_next(rt) }
+    }
+
+    /// Whether an iterator of this family without own properties gets its `@@iterator`
+    /// from `%IteratorPrototype%` as the builtin that answers the receiver: the family
+    /// prototype has no own `@@iterator` and still inherits from `%IteratorPrototype%`,
+    /// whose `@@iterator` is that builtin data property. The keys versions of both
+    /// prototypes pin a proof, with the family prototype's raw link and the entry's value.
+    pub(in crate::js_runtime) fn iterates_itself(self, rt: &mut Rt) -> bool {
+        let Some(family) = Gc::<Dict>::downcast(self.prototype(rt)) else { return false };
+        let Some(parent) = Gc::<Dict>::exact(js::state_rt(rt, &super::ITERATOR_PROTO)) else { return false };
+        fn guard(rt: &Rt, kind: NativeKind) -> &core::cell::Cell<(u32, u32, u32)> {
+            // SAFETY: JS helpers execute on the thread owning this Rt.
+            &unsafe { VmThread::from_rt_ref(rt) }.interpreter().js_native_self[kind as usize]
+        }
+        let (family_version, parent_version, index) = guard(rt, self).get();
+        let is_self = |value: Value| descr::native_def(value).is_some_and(|def| core::ptr::eq(def, &super::ITERATOR_SELF));
+        if family_version != 0
+            && family.keys_version.get() == family_version
+            && parent.keys_version.get() == parent_version
+            && js::proto_dict_proto(rt, family.value(rt)) == parent.value(rt)
+        {
+            // SAFETY: the unique nonzero keys version still identifies `parent`, the entry
+            // of its `@@iterator` at `index` and that entry's data (not accessor) metadata.
+            return is_self(unsafe { dict::value_at(parent, index) });
+        }
+        let key = js::symbols::iterator(rt, false);
+        if dict::lookup_fast(rt, family, key) != Some(None)
+            || properties::prototype(rt, family) != Some(parent.value(rt))
+            || properties::is_accessor(rt, parent, key)
+        {
+            return false;
+        }
+        let Some(Some(index)) = dict::find_fast(rt, parent, key) else { return false };
+        let Ok(index) = u32::try_from(index) else { return false };
+        let family_version = dict::keys_version(rt, family);
+        let parent_version = dict::keys_version(rt, parent);
+        if family_version != 0 && parent_version != 0 {
+            guard(rt, self).set((family_version, parent_version, index));
+        }
+        // SAFETY: `find_fast` just resolved this entry index.
+        is_self(unsafe { dict::value_at(parent, index) })
     }
 }
 

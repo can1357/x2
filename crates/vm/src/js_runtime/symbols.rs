@@ -1,6 +1,7 @@
 //! JavaScript symbols use ordinary identity-hashed heap objects as Python dict keys.
 
 use abi::Value;
+use compiler::CodeFlags;
 use gc::Tracer;
 use objects::dict::{self, Dict};
 use objects::list::{self, List};
@@ -17,6 +18,7 @@ use super::{
     arg, name, new_str, put, registered, rust_text, state_rt, type_error, type_namespace, type_rt,
     vm_of,
 };
+use crate::function::Function;
 use crate::{StateKey, TypeKey};
 
 use super::JS_SYMBOL_VALUE_TYPE;
@@ -465,6 +467,17 @@ pub(super) fn delete(rt: &mut Rt, obj: Value, key: Value) -> PyResult<()> {
 }
 
 pub(super) fn get(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>> {
+    get_impl(rt, obj, key, false)
+}
+
+/// [`get`] for a caller that only calls the result with `obj` as its receiver
+/// ([`super::call_this`]): a function defined in a class body (`METHOD` code), which such a
+/// call passes the receiver as its bound method would, comes back unbound instead of bound.
+pub(super) fn get_for_call(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>> {
+    get_impl(rt, obj, key, true)
+}
+
+fn get_impl(rt: &mut Rt, obj: Value, key: Value, for_call: bool) -> PyResult<Option<Value>> {
     let class = Gc::<Type>::downcast(obj);
     if class.is_none()
         && let Some(value) = own_value(rt, obj, key)?
@@ -474,6 +487,13 @@ pub(super) fn get(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>
     let owner = class.unwrap_or_else(|| rt.type_of(obj));
     for base in mro::mro_types(owner) {
         if let Some(value) = dict::lookup(rt, type_namespace(base), key)? {
+            if for_call
+                && class.is_none()
+                && Gc::<Function>::exact(value)
+                    .is_some_and(|function| function.code().has_flags(CodeFlags::METHOD))
+            {
+                return Ok(Some(value));
+            }
             let instance = class.is_none().then_some(obj);
             return slots::descr_get(rt, value, instance, owner.value(rt)).map(Some);
         }

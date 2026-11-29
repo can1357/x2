@@ -516,6 +516,13 @@ pub struct Interpreter {
     pub(crate) js_field: Cell<NameSlot>,
     /// Versioned proof of the inner protocol of a fresh, dense JS array binding.
     pub(crate) js_array_binding: Cell<crate::js_runtime::ArrayBindingGuard>,
+    /// Per native iterator family (`NativeKind` order), the prototype's keys version and
+    /// the entry index of its builtin `next`; version 0 proves nothing.
+    pub(crate) js_native_next: [Cell<(u32, u32)>; 5],
+    /// Per native iterator family, the keys versions of its prototype and of
+    /// `%IteratorPrototype%` and the entry index of the latter's builtin `@@iterator`
+    /// ([`NativeKind::iterates_itself`](crate::js_runtime)); version 0 proves nothing.
+    pub(crate) js_native_self: [Cell<(u32, u32, u32)>; 5],
     /// Ordinary ArraySpeciesCreate proof for native array methods.
     pub(crate) js_array_species: Cell<crate::js_runtime::ArraySpeciesGuard>,
     /// Array/Object prototype layouts known not to intercept unshift's new tail slots.
@@ -676,6 +683,8 @@ impl Interpreter {
             name_cache: [const { Cell::new(NameSlot::EMPTY) }; NAME_SLOTS],
             js_field: Cell::new(NameSlot::EMPTY),
             js_array_binding: Cell::default(),
+            js_native_next: Default::default(),
+            js_native_self: Default::default(),
             js_array_species: Cell::default(),
             js_front_chain: Cell::default(),
             js_assign_layout: Cell::default(),

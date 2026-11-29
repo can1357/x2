@@ -382,6 +382,16 @@ fn plain_iterator_method(rt: &Rt, value: Value) -> Option<Value> {
 
 /// The Symbol.iterator property bypasses string coercion and is not a string key.
 pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Value>> {
+    iterator_lookup(rt, obj, false)
+}
+
+/// [`iterator_property`] for `GetIterator`, which only calls the method with `obj` as its
+/// receiver: a class's method may come back unbound ([`super::symbols::get_for_call`]).
+fn iterator_method(rt: &mut Rt, obj: Value) -> PyResult<Option<Value>> {
+    iterator_lookup(rt, obj, true)
+}
+
+fn iterator_lookup(rt: &mut Rt, obj: Value, for_call: bool) -> PyResult<Option<Value>> {
     if let Some(method) = plain_iterator_method(rt, obj) {
         return Ok(Some(method));
     }
@@ -432,14 +442,14 @@ pub(super) fn iterator_property(rt: &mut Rt, obj: Value) -> PyResult<Option<Valu
         // prototype view. Resolving it through `get_prop` would re-enter this function, so
         // the key is looked up directly; a miss still lets `bind_start_method` fall back to
         // the native `__iter__` interop path.
-        return symbol_iterator_property(rt, obj, key);
+        return symbol_iterator_property(rt, obj, key, for_call);
     };
     super::ops_helpers::lookup_chain(rt, current, obj, key, true)
 }
 
 /// `@@iterator` of a non-dict JS object: its own and inherited symbol members as stored on
 /// the class MRO, with the receiver still bound by the caller when it invokes the method.
-fn symbol_iterator_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Option<Value>> {
+fn symbol_iterator_property(rt: &mut Rt, obj: Value, key: Value, for_call: bool) -> PyResult<Option<Value>> {
     if let Some(proto) = super::iterators::instance_proto(rt, obj) {
         return super::ops_helpers::lookup_chain(rt, proto, obj, key, true);
     }
@@ -451,7 +461,12 @@ fn symbol_iterator_property(rt: &mut Rt, obj: Value, key: Value) -> PyResult<Opt
     {
         return Ok(found.filter(|method| !method.is_undefined()));
     }
-    if let Some(method) = super::symbols::get(rt, obj, key)? {
+    let method = if for_call {
+        super::symbols::get_for_call(rt, obj, key)?
+    } else {
+        super::symbols::get(rt, obj, key)?
+    };
+    if let Some(method) = method {
         return Ok(Some(method));
     }
     Ok(super::class_prototype::instance_lookup(rt, obj, key, true)?.flatten().filter(|method| !method.is_undefined()))
@@ -715,8 +730,24 @@ fn bind_start(rt: &mut Rt, value: Value, fast: Option<usize>) -> PyResult<Value>
     if fast.is_some_and(|need| binds_directly(rt, value, need)) {
         return Ok(value);
     }
-    let method = iterator_property(rt, value)?;
+    if let Some(binding) = quick_binding(rt, value) {
+        return binding;
+    }
+    let method = iterator_method(rt, value)?;
     bind_start_method(rt, value, fast, method)
+}
+
+/// The binding of `value` when its `@@iterator` is a builtin that need not be looked up or
+/// called: a plain `Map` or `Set` ([`super::collections::plain_iterator`]), or a builtin
+/// iterator without own properties that is its own iterator
+/// ([`iterators::NativeKind::iterates_itself`]).
+fn quick_binding(rt: &mut Rt, value: Value) -> Option<PyResult<Value>> {
+    if let Some(iterator) = super::collections::plain_iterator(rt, value) {
+        return Some(iterator.and_then(|iterator| custom_binder(rt, iterator)));
+    }
+    let kind = iterators::native_kind(rt, value)?;
+    (super::native_expando::storage(rt, value).is_none() && kind.iterates_itself(rt))
+        .then(|| custom_binder(rt, value))
 }
 
 /// Acquire the iterator of a previously resolved @@iterator getter.
@@ -795,7 +826,10 @@ fn fresh_array_binding(rt: &mut Rt, items: Gc<List>) -> PyResult<Value> {
 /// Append a JS iterable to a fresh literal or argument array. A still-default dense
 /// list iterator cannot invoke user code, so its source can be copied in bulk.
 pub(crate) fn spread_into(rt: &mut Rt, target: Gc<List>, source: Value) -> PyResult<()> {
-    let method = iterator_property(rt, source)?;
+    if let Some(binding) = quick_binding(rt, source) {
+        return drain_binding(rt, binding?, |rt, value| list::append(rt, target, value));
+    }
+    let method = iterator_method(rt, source)?;
     if let Some(items) = Gc::<List>::exact(source)
         && items.header().aux() == 0 && array_values_method(rt, method)
     {
@@ -844,6 +878,15 @@ pub(super) fn for_each_value(
         });
     }
     let iterator = bind_start_method(rt, source, None, method)?;
+    drain_binding(rt, iterator, visit)
+}
+
+/// Visits the values of the binding `iterator` until it is done; a failed visit closes it.
+fn drain_binding(
+    rt: &mut Rt,
+    iterator: Value,
+    mut visit: impl FnMut(&mut Rt, Value) -> PyResult<()>,
+) -> PyResult<()> {
     abi::rooted(rt, 2, |rt, roots| {
         roots.set(0, iterator);
         while let Some(value) = bind_step(rt, iterator, 0, true)? {
@@ -998,9 +1041,12 @@ fn js_step(rt: &mut Rt, iterator: Value, next: Value, read: bool) -> PyResult<Op
 }
 
 fn loop_iterator(rt: &mut Rt, value: Value) -> PyResult<Value> {
+    if let Some(binding) = quick_binding(rt, value) {
+        return binding;
+    }
     // The iterator, not just its initial source, remains JS-aware: the array can
     // grow holes or inherit keys while the body is running.
-    let method = iterator_property(rt, value)?;
+    let method = iterator_method(rt, value)?;
     if method == Some(state_rt(rt, &DEFAULT_ITERATOR))
         && AnyGen::downcast(value).is_some_and(is_js_generator)
     {

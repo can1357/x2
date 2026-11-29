@@ -43,6 +43,10 @@ static TABLE_TYPE: TypeKey = TypeKey::new("js.CollectionTable");
 pub(super) static MAP_ITERATOR_TYPE: TypeKey = TypeKey::new("js.MapIterator");
 /// `Set.prototype.values()` and friends.
 pub(super) static SET_ITERATOR_TYPE: TypeKey = TypeKey::new("js.SetIterator");
+/// `Map.prototype.entries` as `install_symbols` stored it for `Map.prototype[@@iterator]`.
+static MAP_ITERATOR_METHOD: StateKey = StateKey::new("js.Map.prototype Symbol.iterator");
+/// `Set.prototype.values` as `install_symbols` stored it for `Set.prototype[@@iterator]`.
+static SET_ITERATOR_METHOD: StateKey = StateKey::new("js.Set.prototype Symbol.iterator");
 
 /// Creates the public `Map` and `Set` classes; private namespaces are built on first use.
 pub fn install(vm: &mut VmThread) -> PyResult<()> {
@@ -116,16 +120,47 @@ fn private_type(rt: &mut Rt, key: &'static TypeKey) -> PyResult<Gc<Type>> {
 pub(super) fn install_symbols(rt: &mut Rt) -> PyResult<()> {
     let iterator_key = super::symbols::iterator(rt, false);
     let tag_key = super::symbols::to_string_tag(rt);
-    for (key, tag, iterator) in [(&JS_MAP_TYPE, "Map", "entries"), (&JS_SET_TYPE, "Set", "values")] {
+    for (key, tag, iterator, original) in [
+        (&JS_MAP_TYPE, "Map", "entries", &MAP_ITERATOR_METHOD),
+        (&JS_SET_TYPE, "Set", "values", &SET_ITERATOR_METHOD),
+    ] {
         let namespace = super::type_namespace(registered(rt, key)?);
         let method_name = name(rt, iterator)?;
         let method = dict::lookup(rt, namespace, method_name)?
             .ok_or_else(|| rt.raise(Exc::SystemError, "a collection lost its iterator method"))?;
         dict::setitem(rt, namespace, iterator_key, method)?;
+        super::vm_of(rt).set_state(original, method);
         let tag = new_str(rt, tag)?;
         dict::setitem(rt, namespace, tag_key, tag)?;
     }
     Ok(())
+}
+
+/// A fresh iterator of `value` when getting it runs no code: an exact `Map` (its `entries()`)
+/// or `Set` (its `values()`) without own properties (which also excludes a changed
+/// prototype) whose class still holds its builtin `@@iterator`. `None` for any other value.
+pub(super) fn plain_iterator(rt: &mut Rt, value: Value) -> Option<PyResult<Value>> {
+    if !value.is_obj() {
+        return None;
+    }
+    let ty = rt.type_of(value);
+    let (map, original) = if type_rt(rt, &JS_MAP_TYPE) == Some(ty) {
+        (true, &MAP_ITERATOR_METHOD)
+    } else if type_rt(rt, &JS_SET_TYPE) == Some(ty) {
+        (false, &SET_ITERATOR_METHOD)
+    } else {
+        return None;
+    };
+    if super::native_expando::storage(rt, value).is_some() {
+        return None;
+    }
+    // Each class is its own prototype: its namespace holds `@@iterator` before any base.
+    let key = super::symbols::iterator(rt, false);
+    let method = dict::lookup_fast(rt, super::type_namespace(ty), key)??;
+    if method != super::state_rt(rt, original) {
+        return None;
+    }
+    Some(new_iterator(rt, value, if map { Pick::Entries } else { Pick::Values }))
 }
 
 /// Whether `value` is a native `Map`/`Set` iterator, stepped without its JS `next`.
