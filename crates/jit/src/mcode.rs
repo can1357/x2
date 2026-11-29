@@ -26,14 +26,21 @@
 //! [`Reservation::abort`] (or dropping the reservation) changes nothing. When the area is full
 //! the engine flushes every trace ([`McodeArea::flush`]).
 //!
-//! **W^X.** Code is never writable and executable at once for the thread: on macOS arm64 the
-//! area is mapped with `MAP_JIT` and `pthread_jit_write_protect_np` switches this thread
-//! between writing and executing; elsewhere (Linux, macOS x86-64 including Rosetta 2, which
-//! was probed to accept both) the area is `mprotect`ed RW while a reservation or a
-//! [`PatchGuard`] is open and RX otherwise. Writes happen in Rust while no trace runs on the
-//! thread (a trace calling back into the interpreter returns into its code only after the
-//! write window closed), so code above the window may itself be on the native stack.
-//! Instruction caches are flushed for every written range before it becomes executable
+//! **W^X.** Code is never writable and executable at once. On Linux the area is two views of
+//! one `memfd` (`pal::memory::slab::reserve`): the code view always read-execute, a write view
+//! at another address always read-write, so a write window (a [`Reservation`] or a
+//! [`PatchGuard`]) costs no system call; after a `fork` the area copies itself into a private
+//! file before it is written (`pal::memory::slab::realias`), so neither process sees the
+//! other's code. Under `--jit-perf` the area stays one anonymous mapping, because `perf
+//! report` applies `/tmp/perf-<pid>.map` and VTune its JIT API regions to anonymous
+//! mappings only. On macOS arm64 the area is mapped with `MAP_JIT` and
+//! `pthread_jit_write_protect_np` switches this thread between writing and executing;
+//! elsewhere (macOS x86-64 including Rosetta 2, which was probed to accept both, Linux under
+//! `--jit-perf` or when a `memfd` cannot be mapped executable) the area is `mprotect`ed RW
+//! while a write window is open and RX otherwise. Writes happen in Rust while no trace runs
+//! on the thread (a trace calling back into the interpreter returns into its code only after
+//! the write window closed), so code above the window may itself be on the native stack.
+//! Instruction caches are flushed for every written range before it can run
 //! (`sys_icache_invalidate` on macOS, `dc cvau`/`ic ivau` on Linux arm64, nothing on x86-64).
 
 use pal::memory::slab as os;
@@ -83,20 +90,26 @@ impl core::fmt::Display for McodeError {
 
 impl std::error::Error for McodeError {}
 
-/// What this thread may do with the area right now.
+/// Whether a write window is open on the area.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Protection {
     /// Code may run; nothing may be written.
     Executable,
-    /// A reservation or patch is open: code may be written; nothing in the area may run.
+    /// A reservation or patch is open: code may be written (through the write view where the
+    /// area is aliased); nothing in the area may run on this thread.
     Writable,
 }
 
 /// One thread's machine-code area; see the module docs.
 #[derive(Debug)]
 pub struct McodeArea {
-    /// Start of the mapping.
+    /// Start of the mapping (the code view).
     base: NonNull<u8>,
+    /// Start of the view code is written through: `base` where a write window switches the
+    /// protection, a read-write alias of the same pages otherwise.
+    write: NonNull<u8>,
+    /// [`os::fork_generation`] when the aliased pages became this process's own.
+    forks: u64,
     /// Bytes reserved (a multiple of the page size).
     size: usize,
     /// Offset of the lowest usable byte: `[low, size)` is mapped for code, `[0, low)` is
@@ -120,9 +133,11 @@ impl McodeArea {
         }
         let page = os::page_size();
         let size = size.div_ceil(page) * page;
-        let base = os::reserve(size).map_err(McodeError::Map)?;
+        let (base, write) = os::reserve(size, !crate::perf::enabled()).map_err(McodeError::Map)?;
         let mut area = Self {
             base,
+            write,
+            forks: os::fork_generation(),
             size,
             low: size,
             floor: size,
@@ -222,9 +237,21 @@ impl McodeArea {
         self.top = self.size;
     }
 
-    /// Switches this thread's protection.
+    /// Switches this thread's protection: an aliased area only records it (after taking
+    /// its pages private if a fork shares them).
     fn set_protection(&mut self, protection: Protection) -> Result<(), McodeError> {
         if self.protection == protection {
+            return Ok(());
+        }
+        if self.write != self.base {
+            let forks = os::fork_generation();
+            if protection == Protection::Writable && forks != self.forks {
+                // SAFETY: an aliased pair from `reserve`, no window open, `top <= size`.
+                self.write = unsafe { os::realias(self.base, self.write, self.size, self.top) }
+                    .map_err(McodeError::Protect)?;
+                self.forks = forks;
+            }
+            self.protection = protection;
             return Ok(());
         }
         // SAFETY: `[low, size)` is mapped.
@@ -244,11 +271,11 @@ impl McodeArea {
             return Err(McodeError::OutOfRange);
         }
         // SAFETY: the caller holds exclusive write access and the destination is committed.
-        unsafe { self.base.as_ptr().add(start).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+        unsafe { self.write.as_ptr().add(start).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
         Ok((start, end))
     }
 
-    /// Flushes `[start, end)` from the instruction cache and makes the area executable.
+    /// Flushes `[start, end)` from the instruction cache and closes the write window.
     fn finish_writing(&mut self, start: usize, end: usize) {
         if start < end {
             // SAFETY: `[start, end)` lies inside the mapping (offsets checked by the callers).
@@ -268,8 +295,12 @@ impl McodeArea {
 impl Drop for McodeArea {
     fn drop(&mut self) {
         // SAFETY: `[0, floor)` and `[low, size)` are this area's (reserved or mapped), each
-        // unmapped once; `[floor, low)` may belong to another mapping now.
+        // unmapped once; `[floor, low)` may belong to another mapping now. An aliased area
+        // maps all of its write view.
         unsafe {
+            if self.write != self.base {
+                os::unmap(self.write, self.size);
+            }
             if self.floor > 0 {
                 os::unmap(self.base, self.floor);
             }
@@ -301,14 +332,16 @@ impl Reservation<'_> {
         self.area.base.as_ptr().wrapping_add(self.area.top)
     }
 
-    /// The free space as a byte buffer (writable until the reservation closes).
+    /// The free space as a byte buffer (writable until the reservation closes). Where the
+    /// area is aliased the buffer is the write view: code addresses come from [`Self::lo`]
+    /// and [`Self::hi`], never from the buffer.
     pub const fn buffer(&mut self) -> &mut [u8] {
-        // SAFETY: `[base + low, base + top)` is mapped, writable for this thread while the
+        // SAFETY: `[write + low, write + top)` is mapped, writable for this thread while the
         // reservation is open (the area is borrowed mutably, so nothing else writes it), and
         // the slice's lifetime is tied to this borrow.
         unsafe {
             core::slice::from_raw_parts_mut(
-                self.area.base.as_ptr().add(self.area.low),
+                self.area.write.as_ptr().add(self.area.low),
                 self.area.top - self.area.low,
             )
         }
@@ -480,6 +513,54 @@ mod tests {
         // SAFETY: pid is our child and status is writable.
         assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
         assert_eq!(status, 0, "unexpected wait status: {status}");
+    }
+
+    /// After `fork` the aliased pages are still shared: a patch on either side must not
+    /// reach the other process's code.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fork_keeps_each_processs_patches_to_itself() {
+        let mut area = McodeArea::new(1 << 16).expect("map");
+        let first = install(&mut area, RET42);
+        let second = install(&mut area, RET42);
+        let mut pipe = [0; 2];
+        // SAFETY: `pipe` has room for both descriptors.
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        // SAFETY: the child only patches, calls code and exits (no allocation, no locks).
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            let mut byte = 0u8;
+            // SAFETY: reads one byte into `byte` once the parent has patched `first`.
+            let woke = unsafe { libc::read(pipe[0], (&raw mut byte).cast(), 1) } == 1;
+            let isolated = woke && call(first) == 42;
+            let patched = area
+                .patch()
+                .and_then(|mut guard| guard.write(second.cast_mut(), RET7))
+                .is_ok();
+            let ok = isolated && patched && call(second) == 7;
+            // SAFETY: exit just the child, without running the parent's destructors.
+            unsafe { libc::_exit(i32::from(!ok)) };
+        }
+        area.patch()
+            .expect("patch")
+            .write(first.cast_mut(), RET7)
+            .expect("write");
+        assert_eq!(call(first), 7);
+        // SAFETY: writes one byte from a live local to the pipe's write end.
+        assert_eq!(unsafe { libc::write(pipe[1], [1u8].as_ptr().cast(), 1) }, 1);
+        let mut status = 0;
+        // SAFETY: pid is our child and status is writable.
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+        // SAFETY: closes the descriptors `pipe` created.
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+        assert_eq!(status, 0, "unexpected wait status: {status}");
+        assert_eq!((call(first), call(second)), (7, 42));
+        let third = install(&mut area, RET7);
+        assert_eq!((call(first), call(second), call(third)), (7, 42, 7));
     }
 
     #[test]

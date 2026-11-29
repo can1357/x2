@@ -428,14 +428,25 @@ default 32 MiB) so every internal branch reaches. Allocation runs downward from 
 `reserve` opens the free space writable, the assembler writes the trace ending at `hi`,
 `commit(start)` flushes the instruction cache, makes it executable and moves the top to
 `start` rounded down to 16. `abort` (or drop) changes nothing. `patch` opens committed code
-(`PatchGuard`; flush and re-protect on drop). Never writable and executable at once for the
-thread:
+(`PatchGuard`; flush and re-protect on drop). Never writable and executable at once:
 
 | Host | Mapping | Write window |
 |---|---|---|
 | macOS arm64 | `PROT_NONE` reservation; top 64 KiB `MAP_JIT` RWX, doubled on demand | `pthread_jit_write_protect_np(0/1)`, `sys_icache_invalidate` |
 | macOS x86-64 (Rosetta 2 probed: MAP_JIT and mprotect both work) | RX | `mprotect` RW/RX |
-| Linux x86-64 / arm64 | RX | `mprotect` RW/RX; arm64 `dc cvau`/`ic ivau` by `CTR_EL0` line |
+| Linux x86-64 / arm64 | one `memfd` mapped twice: code view RX, write view RW at another address | none (writes go through the write view); arm64 `dc cvau`/`ic ivau` by `CTR_EL0` line |
+| Linux under `--jit-perf`, or when a `memfd` cannot be mapped executable (`vm.memfd_noexec=2`, sandboxes) | RX | `mprotect` RW/RX |
+
+On Linux a write window costs no system call (an `mprotect` pair per install or link
+was 3.8k calls, about 40 ms of kernel time, per `micro.py` run of the turbo worker). The
+assemblers write `Reservation::buffer` (the write view) and take code addresses only from
+`lo`/`hi`; readers of committed code (listings, links, the crash handler) read the code view.
+After `fork` both processes still share the file, so each copies its area's committed code
+into a fresh `memfd` mapped over the code view (same addresses and bytes) before its next
+write window (`pal::memory::slab::realias`, triggered by a `pthread_atfork` generation).
+`--jit-perf` keeps one anonymous mapping because `perf report` applies `/tmp/perf-<pid>.map`
+and VTune its JIT API regions only to anonymous memory (VTune attributes samples in a
+`memfd` view to the file).
 
 On macOS arm64 only part of the area is mapped: XNU copies `MAP_JIT` memory eagerly at
 `fork`, at a cost proportional to the mapped size, so a fully mapped 32 MiB area added about
