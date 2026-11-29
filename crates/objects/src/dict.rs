@@ -1451,19 +1451,28 @@ pub fn prev_item(dict: Gc<Dict>, cursor: &mut usize) -> Option<(Value, Value)> {
 /// Returns the live index at an endpoint. Remember a skipped prefix: insertion only
 /// appends, moving to the front explicitly lowers `first`, and rebuilding resets it.
 fn end_index(dict: Gc<Dict>, last: bool) -> Option<usize> {
-    if dict.used() == 0 {
+    table_end(dict.key_metadata()?, dict.general(), last, !dict.inline())
+}
+
+/// [`end_index`] in the key table, of general or string entries. Only a private table
+/// (`own`) records the skipped prefix.
+#[inline(always)]
+fn table_end(table: &Table, general: bool, last: bool, own: bool) -> Option<usize> {
+    if table.used.get() == 0 {
         return None;
     }
     // Skip holes by key only. Neither the values nor the probe buckets determine order.
-    let table = TableView::of(&dict);
-    let mut range = dict.first()..dict.entries_len();
-    let live = |&i: &usize| !table.key(i).is_missing();
+    let words = if general { 3 } else { 2 };
+    let entries = table.entries.get();
+    // SAFETY: entries below `entries_len` are initialized; the key is the penultimate word.
+    let live = |&i: &usize| !unsafe { entries.add(i * words + words - 2).read() }.is_missing();
+    let mut range = table.first.get()..table.entries_len.get();
     if last {
         range.rfind(live)
     } else {
         let first = range.find(live)?;
-        if !dict.inline() {
-            dict.writable().first.set(first);
+        if own {
+            table.first.set(first);
         }
         Some(first)
     }
@@ -1530,8 +1539,38 @@ fn move_entry(
     if end == entry {
         return Ok(false);
     }
-    if dict.mode.get() & MODE_TEMPLATE != 0 {
+    let mode = dict.mode.get();
+    if mode & MODE_TEMPLATE != 0 {
         return Err(rt.raise(Exc::TypeError, "cannot reorder a frozendict"));
+    }
+    if mode & MODE_INLINE == 0
+        && let Some(table) = dict.private_table()
+        && let Some(destination) = reserve_end(table, last)
+    {
+        // An ordinary private table: move the entry words directly.
+        let words = if mode & MODE_GENERAL != 0 { 3 } else { 2 };
+        // SAFETY: `entry` is live and `destination` an unused entry of this table; the key
+        // and value are the last two words of each.
+        let (key, value) = unsafe {
+            let from = table.entries.get().add(entry * words);
+            let to = table.entries.get().add(destination * words);
+            core::ptr::copy_nonoverlapping(from, to, words);
+            if words == 3 {
+                from.cast::<i64>().write(HOLE.hash);
+            }
+            let key = from.add(words - 2);
+            let moved = (key.read(), key.add(1).read());
+            key.write(HOLE.key);
+            key.add(1).write(HOLE.value);
+            moved
+        };
+        // SAFETY: the probe that found `entry` supplied a slot of this index allocation.
+        unsafe { index::store(table.indices.get(), slot, index_width(table.slots.get()), destination) };
+        if key.is_heap() || value.is_heap() {
+            rt.barrier_range(dict, table.entries_len.get(), destination..destination + 1);
+        }
+        dict.changed(rt);
+        return Ok(true);
     }
     if dict.shape.projected() {
         dict.set_keys_version(rt, KEYS_UNVERSIONED);
@@ -1577,6 +1616,26 @@ fn move_entry(
     Ok(true)
 }
 
+/// Claims the unused entry past the requested end of a private table's order: an append
+/// credit at the back, or the hole before `first` at the front. `None` when none is left.
+#[inline(always)]
+fn reserve_end(table: &Table, last: bool) -> Option<usize> {
+    if last {
+        let usable = table.usable.get();
+        if usable == 0 {
+            return None;
+        }
+        let end = table.entries_len.get();
+        table.entries_len.set(end + 1);
+        table.usable.set(usable - 1);
+        Some(end)
+    } else {
+        let front = table.first.get().checked_sub(1)?;
+        table.first.set(front);
+        Some(front)
+    }
+}
+
 /// `OrderedDict.popitem`'s endpoint pair. Use its stored hash (never call `__hash__`
 /// again), but preserve the key comparisons in a collided probe and their exceptions.
 pub fn pop_ordered_end(
@@ -1611,20 +1670,35 @@ pub fn pop_ordered_end(
 
 /// Removes an `OrderedDict` endpoint only when the probe and deletion cannot call Python.
 pub fn pop_ordered_end_fast(rt: &mut Rt, dict: Gc<Dict>, last: bool) -> Option<(Value, Value)> {
-    if dict.mode.get() & (MODE_WATCHED | MODE_INLINE | MODE_TEMPLATE) != 0 {
+    let mode = dict.mode.get();
+    if mode & (MODE_WATCHED | MODE_INLINE | MODE_TEMPLATE) != 0 {
         return None;
     }
-    let index = end_index(dict, last)?;
-    let endpoint = dict.entry(rt, index);
-    let first = Probe::new(endpoint.hash, dict.slots()).slot;
-    let slot = if dict.bucket(first) == index {
+    // Neither inline nor a template: the private table holds the keys and their order.
+    let table = dict.private_table()?;
+    let general = mode & MODE_GENERAL != 0;
+    let index = table_end(table, general, last, true)?;
+    // SAFETY: `index` is a live entry: its key is the penultimate word, after the stored
+    // hash of a general entry.
+    let (key, hash) = unsafe {
+        let start = table.entries.get().add(index * if general { 3 } else { 2 });
+        if general {
+            (start.add(1).read(), start.cast::<i64>().read())
+        } else {
+            let key = start.read();
+            (key, string::hash(rt, Gc::<Str>::downcast(key).expect("string-only table")))
+        }
+    };
+    let slots = table.slots.get();
+    let first = Probe::new(hash, slots).slot;
+    // SAFETY: the first probe slot lies within this table's index allocation.
+    let slot = if unsafe { index::load(table.indices.get(), first, index_width(slots)) } == index {
         first
     } else {
-        if !is_fast_key(endpoint.key) {
+        if !is_fast_key(key) {
             return None;
         }
-        let Location::Found { slot, entry } = locate_fast(rt, dict, endpoint.key, endpoint.hash)?
-        else {
+        let Location::Found { slot, entry } = locate_fast(rt, dict, key, hash)? else {
             return None;
         };
         if entry != index {
@@ -2245,6 +2319,15 @@ pub(crate) fn fast_key_eq(candidate: Value, key: Value) -> Option<bool> {
     None
 }
 
+/// [`fast_key_eq`] in a probe loop, out of line: a probe calls it only for a stored hash
+/// equal to the key's but a different key word, and inlined its per-key setup would be
+/// hoisted ahead of every probe.
+#[cold]
+#[inline(never)]
+fn probe_key_eq(candidate: Value, key: Value) -> Option<bool> {
+    fast_key_eq(candidate, key)
+}
+
 /// Probes builtin numbers, exact strings or JS symbols without allocation or Python callbacks.
 ///
 /// `None` is a guard miss (unsupported key or required user equality); `Some(None)` is a
@@ -2284,7 +2367,8 @@ pub fn find_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
             return Some(str_entry_hashed(dict, text, string::hash(rt, text)));
         }
     }
-    let hash = fast_key_hash(rt, key)?;
+    // An immediate int needs no call for its hash.
+    let hash = if key.is_int_or_bool() { hashing::reserve(key.as_int()) } else { fast_key_hash(rt, key)? };
     let slots = dict.slots();
     if slots == 0 {
         return Some(None);
@@ -2301,7 +2385,7 @@ pub fn find_fast(rt: &Rt, dict: Gc<Dict>, key: Value) -> Option<Option<usize>> {
             // key) only when identity fails.
             let stored = table.key(index);
             if stored == key
-                || (table.stored_hash(rt, index, stored) == hash && fast_key_eq(stored, key)?)
+                || (table.stored_hash(rt, index, stored) == hash && probe_key_eq(stored, key)?)
             {
                 return Some(Some(index));
             }
@@ -2599,10 +2683,15 @@ pub fn set_js_fast(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Opt
 }
 
 fn set_fast_mode<const JS: bool>(rt: &mut Rt, dict: Gc<Dict>, key: Value, value: Value) -> Option<PyResult<()>> {
-    if let Some(result) = store_string::<JS>(rt, dict, key, value) {
-        return Some(result);
-    }
-    let hash = fast_key_hash(rt, key)?;
+    // An immediate int skips the string store's frame and the general key hash.
+    let hash = if key.is_int_or_bool() {
+        hashing::reserve(key.as_int())
+    } else {
+        if let Some(result) = store_string::<JS>(rt, dict, key, value) {
+            return Some(result);
+        }
+        fast_key_hash(rt, key)?
+    };
     let location = locate_fast(rt, dict, key, hash)?;
     Some(store_at(rt, dict, key, value, hash, location))
 }
@@ -2741,7 +2830,7 @@ fn locate_fast(rt: &Rt, dict: Gc<Dict>, key: Value, hash: i64) -> Option<Locatio
             index => {
                 let stored = table.key(index);
                 if stored == key
-                    || (table.stored_hash(rt, index, stored) == hash && fast_key_eq(stored, key)?)
+                    || (table.stored_hash(rt, index, stored) == hash && probe_key_eq(stored, key)?)
                 {
                     return Some(Location::Found { slot, entry: index });
                 }
@@ -2938,6 +3027,49 @@ fn prepare_removal(rt: &mut Rt, dict: Gc<Dict>) -> PyResult<()> {
 }
 
 fn remove_at(rt: &mut Rt, dict: Gc<Dict>, slot: usize, index: usize) -> Entry {
+    let mode = dict.mode.get();
+    if mode & (MODE_INLINE | MODE_WATCHED | MODE_METADATA) != 0 {
+        return remove_at_slow(rt, dict, slot, index);
+    }
+    // An ordinary private table: no inline string values, watcher or JS metadata follows
+    // the hole, so read and clear the entry words directly.
+    let table = dict.writable();
+    let general = mode & MODE_GENERAL != 0;
+    let words = if general { 3 } else { 2 };
+    // SAFETY: `index` is a live entry of this exclusively owned table; key and value are
+    // its last two words, after the hash of a general entry.
+    let old = unsafe {
+        let start = table.entries.get().add(index * words);
+        let key = start.add(words - 2);
+        let old = Entry {
+            hash: if general { start.cast::<i64>().read() } else { 0 },
+            key: key.read(),
+            value: key.add(1).read(),
+        };
+        if general {
+            start.cast::<i64>().write(HOLE.hash);
+        }
+        key.write(HOLE.key);
+        key.add(1).write(HOLE.value);
+        old
+    };
+    let replacement = if mode & MODE_COLLISIONS == 0 {
+        EMPTY
+    } else {
+        // SAFETY: collision mode means the whole flag area was initialized.
+        let low = unsafe { index::removal_byte(table.indices.get().wrapping_sub(table.slots.get()), slot) };
+        (EMPTY & !0xff) | usize::from(low)
+    };
+    // SAFETY: the probe that found `index` supplied a slot of this index allocation.
+    unsafe { index::store(table.indices.get(), slot, index_width(table.slots.get()), replacement) };
+    table.used.set(table.used.get() - 1);
+    dict.changed(rt);
+    old
+}
+
+/// [`remove_at`] for inline or projected string values, a watched dict or JS metadata.
+#[inline(never)]
+fn remove_at_slow(rt: &mut Rt, dict: Gc<Dict>, slot: usize, index: usize) -> Entry {
     let old = dict.entry_unhashed(index);
     // A hole in the symbol suffix does not disturb a single inline string slot.
     let keep = dict.shape.projected() && !old.key.is_str();
