@@ -648,6 +648,21 @@ impl Asm {
         self.branch(4, Target::Far(far), |e| forms::call_rel32_64(e, 0));
     }
 
+    /// Jumps to a runtime stub that usually continues elsewhere (a transfer into other
+    /// baseline code), with the address after the jump pushed as its return address for
+    /// the miss. Not a `call`: each `call` whose stub leaves by jumping strands an entry on
+    /// the return stack buffer, and every `ret` below it then mispredicts: the trampoline's
+    /// return to Rust and each Rust frame above it. Clobbers `r11`.
+    fn jump_linked(&mut self, far: Far) {
+        self.e(|e| e.lea(X, R11, Mem::rip(0)));
+        let field = self.bytes().len() - 4;
+        self.e(|e| e.push_r(R11));
+        self.jmp_far(far);
+        let after = self.bytes().len();
+        let disp = i32::try_from(after - field - 4).expect("two instructions");
+        self.bytes()[field..field + 4].copy_from_slice(&disp.to_le_bytes());
+    }
+
     fn ld(&mut self, rd: Gpr, base: Gpr, offset: i64) {
         let mem = self.m(base, offset);
         self.e(|e| e.mov_rm(X, rd, mem));
@@ -6477,7 +6492,7 @@ impl Compiler<'_, '_> {
             }
             self.asm.lea(RDX, KBASE, self.delta(pc + len));
             self.asm.imm(RCX, u64::from(ins.bits()));
-            self.asm.call_far(Far::JsCall(method));
+            self.asm.jump_linked(Far::JsCall(method));
             self.asm.jmp(slow);
             if let Some(section) = cold { self.asm.section = section; }
             return true;

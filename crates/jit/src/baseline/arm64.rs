@@ -640,6 +640,16 @@ impl Asm {
         self.branch(a::b(0), target);
     }
 
+    /// Branches to a runtime stub that usually continues elsewhere (a transfer into other
+    /// baseline code, an exit) and else returns through `x30` to the instruction after
+    /// this pair. Not a `bl`: each `bl` whose stub leaves by branching strands an entry on
+    /// the return-address predictor's stack, and every `ret` below it then mispredicts:
+    /// the trampoline's return to Rust and each Rust frame above it.
+    fn branch_linked(&mut self, far: Far) {
+        self.put(a::adr(Gpr::LR, 8));
+        self.b(Target::Far(far));
+    }
+
     fn b_cond(&mut self, cond: Cond, label: Label) {
         self.branch(a::b_cond(cond, 0), Target::Label(label));
     }
@@ -3777,7 +3787,7 @@ impl Compiler<'_, '_> {
         }
         // The shared dispatcher transfers on success. Only an unsupported frame
         // returns here; the guest frame is still intact for the generic step.
-        self.asm.branch(a::bl(0), Target::Far(Far::Return(source.is_some())));
+        self.asm.branch_linked(Far::Return(source.is_some()));
         self.asm.b(Target::Label(slow));
         true
     }
@@ -6595,7 +6605,7 @@ impl Compiler<'_, '_> {
             }
             self.asm.add_const(X2, KBASE, self.delta(pc + len));
             self.asm.imm(X3, u64::from(ins.bits()));
-            self.asm.branch(a::bl(0), Target::Far(Far::JsCall(method)));
+            self.asm.branch_linked(Far::JsCall(method));
             self.asm.b(Target::Label(slow));
             if let Some(section) = cold { self.asm.section = section; }
             return true;
