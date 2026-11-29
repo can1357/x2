@@ -10,8 +10,8 @@
 //! - The 32-bit bitwise operators widen to `i64` (`CONV int.i64`, or the pure `js_to_int32`
 //!   helper of a float), operate on `i64` and truncate through `i32`/`u32`: no call, no
 //!   overflow exit.
-//! - Comparisons of numbers guard the observed outcome (unordered compares keep `NaN` right);
-//!   strict and abstract (in)equality of other primitives and objects is settled by the
+//! - Numeric comparisons produce booleans as values; branches guard the observed outcome.
+//!   Strict and abstract (in)equality of other primitives and objects is settled by the
 //!   operands' guarded types, `str_eq`, or the identity of the boxed objects.
 //! - Truth tests follow `JavaScript`: objects are always true, `NaN` and `-0` false, a str by
 //!   its length, `undefined` and `null` false.
@@ -458,6 +458,17 @@ fn binop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         JS_OP_IN => property_in(rec, insn, x, y),
         JS_OP_INSTANCEOF => instanceof(rec, insn, x, y),
         JS_OP_SEQ..=JS_OP_GE => match compare(rec, op, x, y)? {
+            // BigInt and string comparisons can also prepare numeric IR operands. Only
+            // primitive Numbers take this path; keep an immediate branch as one guard.
+            Some(Scratch { x, y, mode: Mode::Numeric { .. } })
+                if number(vx) && number(vy) && !(x.is_const() && y.is_const())
+                    && !super::decode(rec.code(), insn.next)
+                        .is_some_and(|next| next.op == Op::JS_BR_TRUTHY && next.a == insn.a) =>
+            {
+                let result = arith::numeric_predicate(rec, cmp_op(op), x, y)?;
+                rec.set(insn.a, result);
+                Ok(())
+            }
             Some(scratch) => {
                 rec.scratch = scratch;
                 rec.pending = Pending::Js;

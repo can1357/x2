@@ -646,6 +646,15 @@ fn a_compare_run_inside_the_instruction_before_it_keeps_every_edge() {
     assert!(headers >= 3, "the compares at loop headers were not compiled:\n{log}");
 }
 
+#[test]
+fn javascript_numeric_comparisons_store_both_outcomes() {
+    let program = data!("jit_shape_js_numeric_values.js");
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-hotloop=3", "--jit-dump=ir"], program);
+    let predicates = ["flt XLOAD", "bool CMPEQ", "bool CMPNE", "bool CMPLT", "bool CMPLE"];
+    assert!(listing.split("\ntrace ").any(|trace| predicates.iter().all(|op| trace.contains(op))),
+        "missing numeric predicates in the floating-point loop:\n{listing}");
+}
+
 /// Template literals of one to twenty parts, `String(x)` and `padStart`/`padEnd` over ints of
 /// every digit count and both ends of the immediate range, floats, BigInts, symbols, objects
 /// with conversion methods (the order and count of their calls, what they throw), Latin-1,
