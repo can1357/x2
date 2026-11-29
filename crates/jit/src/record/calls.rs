@@ -33,7 +33,6 @@ use objects::dict::{self, Dict};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, Name, Rt, Slot, Type, TypeFlags, float, list, mro, set};
-use vm::code::Code;
 use vm::function::{Function, NO_FAST_ARITY};
 use vm::generator::{AnyGen, GenKind};
 use vm::module::{self, Module};
@@ -331,14 +330,6 @@ fn window_receiver(rec: &mut Recorder, slot: usize, callee: Value) -> RecResult<
     Ok(receiver)
 }
 
-/// A zero-argument method call that must run in the interpreter to enter its marked yield.
-///
-/// The call has no keywords; `callee` and `receiver` describe its staged window.
-pub(super) fn needs_projected_next(code: Gc<Code>, insn: &Insn, callee: Value, receiver: Value) -> bool {
-    insn.c == 0 && !receiver.is_no_self()
-        && vm::jit_api::marked_async_next(&code, insn.next, insn.a, callee).is_some()
-}
-
 /// `CALL_METHOD A, B, C` after `LOAD_METHOD B-2`: with `NO_SELF` in `R[B]`, a plain call of
 /// `R[B-2]` with `R[B+1..B+1+C]`; with a receiver, the receiver comes first. An exact Python
 /// function is inlined; with a receiver, `list.append` on an exact list is a leaf.
@@ -367,7 +358,10 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     // A typed call here would allocate a Promise and bypass the interpreter's private
     // async-next continuation. Stitch before the call so the VM can check ownership and
     // the live guards and enter that continuation when it is safe.
-    if needs_projected_next(rec.code(), insn, callee, receiver) {
+    if insn.c == 0
+        && !receiver.is_no_self()
+        && vm::jit_api::marked_async_next(&rec.code(), insn.next, insn.a, callee).is_some()
+    {
         return Err(Abort("projected async next needs interpreter"));
     }
     // JS `g.next()` or `g.next(v)` of a suspended or fresh generator without handlers: the

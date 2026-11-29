@@ -2,7 +2,7 @@
 //! module is being imported wait, a loop over a chain of generators deeper than its trace
 //! is given up instead of being unrolled through side traces, code a running trace's
 //! helper calls records, and a JavaScript loop whose hot count spreads over much allocation
-//! does not record, nor does a generator side path that can only suspend.
+//! does not record.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -101,18 +101,13 @@ fn scratch(name: &str) -> PathBuf {
 
 /// Standard output and the `[jit]` lines of `--jit=on --jit-dump=trace` on `script`.
 fn trace_dump(script: &std::path::Path) -> (String, String) {
-    trace_dump_with(script, &[], &[])
+    trace_dump_with(script, &[])
 }
 
-/// [`trace_dump`] with extra command-line flags and environment variables.
-fn trace_dump_with(
-    script: &std::path::Path,
-    flags: &[&str],
-    env: &[(&str, &str)],
-) -> (String, String) {
+/// [`trace_dump`] with the environment variables `env` set.
+fn trace_dump_with(script: &std::path::Path, env: &[(&str, &str)]) -> (String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_x2"))
         .args(["--jit=on", "--jit-dump=trace"])
-        .args(flags)
         .arg(script)
         .envs(env.iter().copied())
         .env("PYTHONHASHSEED", "0")
@@ -356,58 +351,8 @@ fn javascript_trips_spread_over_much_allocation_do_not_record() {
     assert!(stderr.contains("[jit] slow trip at pc"), "the slow count is refused: {stderr}");
     assert!(!traced(&stderr, "rare"), "the slowly counted loop is not traced: {stderr}");
     assert!(traced(&stderr, "hot"), "the loop counted in one call is traced: {stderr}");
-    let (stdout, stderr) = trace_dump_with(&script, &[], &[("X2_JIT_TRIP_WINDOW", "0")]);
+    let (stdout, stderr) = trace_dump_with(&script, &[("X2_JIT_TRIP_WINDOW", "0")]);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(stdout, "2428000 30000\n");
     assert!(traced(&stderr, "rare"), "without the window the loop is traced: {stderr}");
-}
-
-/// Both paths through `suspends` yield, but the body of `stays` can run as a native loop.
-const SUSPENSIONS: &str = "\
-import { events, opt } from 'x2:jit';
-opt('noentry', 'hotloop=4', 'hotexit=2');
-
-function* suspends(n) {
-    for (let i = 0; i < n; ++i) {
-        if (i & 1) yield i + 1;
-        else yield i;
-    }
-}
-function* stays(n) {
-    let sum = 0;
-    for (let i = 0; i < n; ++i) sum += i & 3;
-    yield sum;
-}
-function drive(g) {
-    let sum = 0;
-    for (let next; !(next = g.next()).done;) sum += next.value;
-    return sum;
-}
-
-events();
-console.log(drive(suspends(20000)), stays(20000).next().value);
-const rows = events();
-const fragment = rows.find(e => e.kind === 'abort' && e.reason === 'generator fragment');
-if (!fragment || !fragment.text.startsWith('skip side trace')) {
-    throw new Error('expected a refusal before recording');
-}
-if (rows.some(e => e.kind === 'start' && e.parent && e.code === fragment.code && e.pc === fragment.pc)) {
-    throw new Error('the refused fragment was nevertheless recorded');
-}
-";
-
-#[test]
-fn side_paths_that_can_only_suspend_do_not_record() {
-    let dir = scratch("suspensions");
-    let script = dir.join("suspensions.js");
-    std::fs::write(&script, SUSPENSIONS).expect("write the script");
-    for flags in [["--baseline=off"], ["--baseline=on"]] {
-        let (stdout, stderr) = trace_dump_with(&script, &flags, &[]);
-        assert_eq!(stdout, "200000000 30000\n");
-        assert!(
-            stderr.lines().any(|line| line.starts_with("[jit] summary trace") && line.contains("Loop at stays pc")),
-            "the generator's non-suspending loop was traced: {stderr}"
-        );
-    }
-    let _ = std::fs::remove_dir_all(&dir);
 }

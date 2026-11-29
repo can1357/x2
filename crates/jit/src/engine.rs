@@ -299,7 +299,7 @@ pub struct Stats {
     pub entry_trips: u64,
     /// Starts handed to the compiler.
     pub starts: u64,
-    /// Starts or installs given up, including starts declined by the fragment precheck.
+    /// Starts or installs given up.
     pub aborts: u64,
     /// Anchors blacklisted.
     pub blacklisted: u64,
@@ -2471,13 +2471,6 @@ impl Engine {
         if self.waits_for_import(vm, start) || !self.trips_in_window(vm, start) {
             return;
         }
-        if start.kind == AnchorKind::Stitch
-            // SAFETY: a trip starts in the live anchor frame, with no inlined frames.
-            && unsafe { crate::record::generator_fragment(start) }
-        {
-            self.penalize(start, crate::record::GENERATOR_FRAGMENT, "skip");
-            return;
-        }
         self.count(|stats| &mut stats.starts);
         self.dump_event(
             format_args!("start {} at pc {}", kind_name(start.kind), start.anchor),
@@ -2681,13 +2674,8 @@ impl Engine {
             self.capture.abort(start, reason);
         }
         self.ended_recording(start.pc.addr(), false);
-        self.penalize(start, reason, "abort");
-    }
-
-    /// Applies the same backoff to a refused start as to a recording that aborted.
-    fn penalize(&self, start: &TraceStart, reason: Abort, action: &str) {
         if let Some(parent) = start.parent {
-            self.abort_side(start, parent, reason, action);
+            self.abort_side(start, parent, reason);
             return;
         }
         if reason.0 == crate::record::FUSED_HEADER && start.kind == AnchorKind::Loop {
@@ -2755,7 +2743,7 @@ impl Engine {
         self.mark_recording(|| format!("abort at pc {}: {}", start.anchor, reason.0));
         self.dump_event(
             format_args!(
-                "{action} at pc {}: {} ({})",
+                "abort at pc {}: {} ({})",
                 start.anchor,
                 reason.0,
                 match penalty {
@@ -2773,7 +2761,7 @@ impl Engine {
     /// Gives up a side-trace start at `parent` (LuaJIT `penalty_pc` of an exit): its exit
     /// counter starts over, and after [`SIDE_MAX_ABORTS`] give-ups the exit never starts a
     /// side trace again.
-    fn abort_side(&self, start: &TraceStart, parent: ParentExit, reason: Abort, action: &str) {
+    fn abort_side(&self, start: &TraceStart, parent: ParentExit, reason: Abort) {
         let trace = self.trace(parent.trace);
         let mut blacklisted = false;
         let mut penalty = 0;
@@ -2782,7 +2770,7 @@ impl Engine {
         {
             // Two tries are enough for a generator fragment (seeded and restored) or a
             // path that repeatedly gives up at a blocking call.
-            let weight = if matches!(reason, crate::record::GENERATOR_FRAGMENT | Abort("GIL released")) {
+            let weight = if matches!(reason.0, "generator fragment" | "GIL released") {
                 2
             } else {
                 1
@@ -2813,7 +2801,7 @@ impl Engine {
         });
         self.dump_event(
             format_args!(
-                "{action} side trace of trace {} exit {}: {} ({})",
+                "abort side trace of trace {} exit {}: {} ({})",
                 parent.trace,
                 parent.exit,
                 reason.0,
@@ -4845,13 +4833,6 @@ impl Engine {
             return;
         }
         if !snapshot.generators.is_empty() && self.unrolls_generator_chain(trace, start.anchor) {
-            return;
-        }
-        if snapshot.frames.is_empty() && snapshot.generators.is_empty()
-            // SAFETY: with no virtual frames, the exit restored the live anchor frame.
-            && unsafe { crate::record::generator_fragment(&start) }
-        {
-            self.penalize(&start, crate::record::GENERATOR_FRAGMENT, "skip");
             return;
         }
         self.count(|stats| &mut stats.side_starts);
