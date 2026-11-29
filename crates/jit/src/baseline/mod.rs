@@ -209,6 +209,11 @@ pub struct Record {
     /// entry trip from an interpreted caller anchors the function's entry only when the
     /// templates also pay for that caller's transitions.
     entry_verdict: Cell<(usize, usize)>,
+    #[cfg(target_arch = "aarch64")]
+    js_regions: Box<[u32]>,
+    /// Only allocated for --jit-dump=trace. Indexed by canonical word and region event.
+    #[cfg(target_arch = "aarch64")]
+    js_region_counts: Box<[[Cell<u64>; 10]]>,
     /// Immutable canonical backedge ranges; a trace anchor on a header is checked live.
     loops: Box<[core::ops::RangeInclusive<usize>]>,
     /// A loop may install this floor before its first function-entry counter trip.
@@ -345,6 +350,9 @@ pub struct Runtime {
 /// that reach the runtime stubs.
 #[derive(Debug)]
 pub struct Assembled {
+    /// Headers with a closed numeric CFG which can take the first otherwise-recorded trip.
+    #[cfg(target_arch = "aarch64")]
+    js_regions: Vec<u32>,
     /// The machine code, in bytes.
     pub bytes: Vec<u8>,
     /// Code offset per execution-copy word (0: none).
@@ -808,6 +816,12 @@ impl Tier {
             .contains_key(&code.as_ptr().addr())
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn has_js_region(&self, code: Gc<Code>, header: u32) -> bool {
+        self.state.borrow().records.get(&code.as_ptr().addr())
+            .is_some_and(|record| record.js_regions.binary_search(&header).is_ok())
+    }
+
     /// Whether `code` has a baseline record, without panicking on a busy tier.
     pub(crate) fn try_is_compiled(&self, code: Gc<Code>) -> Result<bool, BorrowError> {
         Ok(self.state.try_borrow()?.records.contains_key(&code.as_ptr().addr()))
@@ -1190,6 +1204,12 @@ impl Tier {
             reentry: RefCell::new(reentry_points(code.canon(), &assembled.generic)),
             generic: RefCell::new(assembled.generic.into_boxed_slice()),
             entry_verdict: Cell::new(entry_verdict),
+            #[cfg(target_arch = "aarch64")]
+            js_region_counts: if self.dump && !assembled.js_regions.is_empty() {
+                (0..code.canon().len()).map(|_| Default::default()).collect()
+            } else { Box::default() },
+            #[cfg(target_arch = "aarch64")]
+            js_regions: assembled.js_regions.into_boxed_slice(),
             loops: loops.into_boxed_slice(),
             entry_warmup_pending: Cell::new(caller == Caller::Floor),
             previous_entries: Cell::new(0),
@@ -1437,6 +1457,14 @@ impl Tier {
         record.pool = assembled.pool;
         *record.reentry.get_mut() = reentry_points(code.canon(), &assembled.generic);
         *record.generic.get_mut() = assembled.generic.into_boxed_slice();
+        #[cfg(target_arch = "aarch64")]
+        {
+            // Profiling can change whether a recompile contains numeric regions.
+            record.js_regions = assembled.js_regions.into_boxed_slice();
+            if self.dump && !record.js_regions.is_empty() && record.js_region_counts.is_empty() {
+                record.js_region_counts = (0..code.canon().len()).map(|_| Default::default()).collect();
+            }
+        }
         record.entry_verdict.set((whole.cost, whole.saving));
         true
     }
@@ -1579,6 +1607,20 @@ impl Tier {
         );
         let state = self.state.borrow();
         eprintln!("[baseline] trace transfers: {} entries, {} PC-map resumes", self.shared.trace_entries.get(), self.resumes.get());
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut total = 0;
+            for record in state.records.values() {
+                for (pc, counts) in record.js_region_counts.iter().enumerate() {
+                    if counts.iter().any(|n| n.get() != 0) {
+                        let [entered, policy, scalar, view, trace, guard, poll, extent, length, method] = counts.each_ref().map(Cell::get);
+                        total += entered;
+                        eprintln!("[baseline] JS region {} pc {pc}: entered {entered}, rejected policy {policy} scalar {scalar} view {view} trace {trace} length {length} method {method}, checked {extent}, guard {guard}, poll {poll}", qualname(record.code));
+                    }
+                }
+            }
+            if total != 0 { eprintln!("[baseline] JS numeric region entries: {total}"); }
+        }
         let instructions: usize = state.records.values()
             .map(|record| record.map_storage.iter().filter(|&&offset| offset != 0).count())
             .sum();

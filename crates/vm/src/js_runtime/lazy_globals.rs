@@ -157,9 +157,15 @@ pub(super) fn reflect_own(rt: &mut Rt, object: Value, key: Value) -> PyResult<Op
 /// Read a materialized string-keyed own data property. Accessors, lazy names and
 /// Python key comparisons all decline before effects.
 pub fn own_data(rt: &Rt, object: Value, key: Value) -> Option<Value> {
+    probe_own_data(rt, object, key).flatten()
+}
+
+/// A materialized own property (`Some(None)` for definite absence). A proxy, accessor
+/// or a comparison requiring guest code leaves lookup to the original instruction.
+pub fn probe_own_data(rt: &Rt, object: Value, key: Value) -> Option<Option<Value>> {
     let map = Gc::<Dict>::exact(object)?;
     if !key.is_str() || properties::is_accessor(rt, map, key) { return None; }
-    dict::lookup_fast(rt, map, key)?
+    dict::lookup_fast(rt, map, key)
 }
 
 /// Resolves a missing JS builtin global without putting accessors on the builtins dict.

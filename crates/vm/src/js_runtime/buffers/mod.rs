@@ -1059,6 +1059,15 @@ impl JsTypedArray {
         self.core.bounds(shift).map(|(data, count)| (data, count << shift))
     }
 
+    /// Writable fixed Int32 elements private to this interpreter. The returned address
+    /// is relative to this view and expires at the next guest call or safepoint.
+    pub fn private_i32_span(&self) -> Option<(*mut u8, usize)> {
+        if self.kind() != ElemKind::I32 || self.is_readonly() || !self.is_fixed_length() {
+            return None;
+        }
+        self.private_comparison_span().map(|(data, bytes)| (data, bytes >> 2))
+    }
+
     /// Private, unexported bytes of the current live view, valid only until guest code
     /// runs. Read the cell bound to this view, not its buffer object's (possibly rebound)
     /// cell. Pending views and pre-initialization buffer cells are never private.

@@ -66,6 +66,7 @@ fn trip_loop(rt: &mut Rt, function: Value, pc: Value) -> Result<(), Fault> {
     let code = code_arg(rt, function)?;
     prepare(rt, code)?;
     let pc = loop_header(&code, pc)?;
+    code.add_jit_policy(JitPolicy::MANAGED_LOOP_TRACES);
     // SAFETY: the prepared code owns a hot counter for this loop header; the GIL guards it.
     unsafe { *code.loop_counter(pc) = 1 };
     Ok(())

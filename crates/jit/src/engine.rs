@@ -1283,6 +1283,29 @@ impl Engine {
         }
     }
 
+    /// A closed numeric region occupies a loop only while no recording is requested.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn js_region_allowed(&self, vm: &VmThread, code: Gc<Code>) -> bool {
+        let config = vm.config();
+        vm.baseline_allowed
+            && self.recording_allowed.get()
+            && !self.flush_pending.get()
+            && self.recording.get().is_none()
+            && !self.options.stress
+            && !config.baseline_stress
+            && !config.gc_stress
+            && config.gc_at.is_none()
+            && !config.js_keep_dead_locals
+            && config.thread_stress.is_none()
+            && config.quicken != vm::state::Quicken::DeoptStress
+            && config.record == vm::state::Record::Off
+            && !self.capture.wants(code)
+            && !self.events.active()
+            && self.options.retain() == 0
+            && self.options.dump() & (vm::state::JIT_DUMP_IR | JIT_DUMP_ASM | JIT_DUMP_BC) == 0
+            && !code.jit_policy().contains(JitPolicy::MANAGED_LOOP_TRACES)
+    }
+
     /// The baseline tier, when `--baseline` asked for one.
     pub const fn baseline(&self) -> Option<&crate::baseline::Tier> {
         self.baseline.as_ref()
@@ -4939,6 +4962,18 @@ impl JitEngine for Engine {
             && self.recording.get().is_none() && !tier.is_compiled(code)
         {
             self.install_floor(vm, tier, code);
+        }
+        // Give a compiled numeric CFG one OSR attempt before recording one linear
+        // path through it. A failed guard runs the ordinary latch, whose next trip
+        // still goes to the recorder (the baseline anchor now exists).
+        #[cfg(target_arch = "aarch64")]
+        if let Some(tier) = &self.baseline
+            && self.js_region_allowed(vm, code)
+            && tier.has_js_region(code, anchor)
+            && !self.state.borrow().anchors.contains_key(&header.addr())
+        {
+            self.baseline_osr(vm, tier, code, anchor);
+            if self.state.borrow().anchors.contains_key(&header.addr()) { return; }
         }
         let deferred = self.defer_to_enclosing(vm, code, anchor, latch, base);
         let (nest, prompt, apart) = {

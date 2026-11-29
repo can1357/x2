@@ -38,6 +38,8 @@ use objects::{Gc, SigArg, SigEffects, SigRet};
 
 use crate::helpers::typed::int_range;
 
+mod region;
+
 /// This host has a baseline backend.
 pub const SUPPORTED: bool = true;
 
@@ -1627,6 +1629,9 @@ pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
     compiler.asm.b(Target::Far(Far::Leave));
     compiler.asm.bind(to_word);
     compiler.asm.b(Target::Far(Far::ExitWord));
+    let plans = region::plans(input);
+    let js_regions = plans.iter().map(|plan| plan.header() as u32).collect();
+    let mut regions = plans.into_iter().peekable();
     let mut starts = Vec::new();
     let mut pc = 0;
     while pc < words {
@@ -1637,6 +1642,9 @@ pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
         starts.push(pc);
         let label = compiler.pcs[pc];
         compiler.asm.bind(label);
+        if regions.peek().is_some_and(|plan| plan.header() == pc) {
+            region::emit(&mut compiler, &regions.next().expect("peeked region"));
+        }
         compiler.instruction(pc, len);
         pc += len;
     }
@@ -1667,6 +1675,7 @@ pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
     }
     let hot = positions[pcs[words].0] * 4;
     Some(Assembled {
+        js_regions,
         bytes,
         map,
         far,

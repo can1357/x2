@@ -375,7 +375,7 @@ fn unshadowed_kind_prototype(rt: &Rt, class: Gc<Type>, key: Value) -> Option<(Gc
 /// Proof for reading a live native `length`, `byteLength` or `byteOffset` directly.
 /// Guard the class version, absence of expando storage, Kind.prototype's keys version
 /// and its parent link. The type version covers replacement of the shared base getter.
-pub fn metadata_plan(rt: &mut Rt, receiver: Value, key: Value) -> Option<(u32, Gc<Dict>, Value)> {
+pub fn metadata_plan(rt: &Rt, receiver: Value, key: Value) -> Option<(u32, Gc<Dict>, Value)> {
     let array = payload(&receiver)?;
     if array.flags() & super::buffers::VIEW_PROTOTYPE != 0
         || !is_builtin_instance(rt, receiver, array) || array.expandos().is_some()

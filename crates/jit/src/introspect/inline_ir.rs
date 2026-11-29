@@ -38,6 +38,11 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn wants(&self, code: Gc<Code>) -> bool {
+        self.pending.get().is_some_and(|target| target.code == code)
+    }
+
     fn take_target(&self, start: &TraceStart) -> Option<Target> {
         let target = self.pending.get()?;
         if start.parent.is_some() || target.kind != start.kind || target.pc != start.anchor
@@ -126,6 +131,9 @@ fn capture(rt: &mut Rt, function: Value, args: &[Value]) -> Result<(), Fault> {
         Some(pc) => (super::control::loop_header(&code, pc)?, AnchorKind::Loop),
     };
     engine.abort_for_introspection(rt)?;
+    if install && kind == AnchorKind::Loop {
+        code.add_jit_policy(vm::code::JitPolicy::MANAGED_LOOP_TRACES);
+    }
     engine.capture.pending.set(Some(Target { code, pc, kind, install }));
     engine.park(code, kind, pc, 1);
     Ok(())
@@ -196,6 +204,9 @@ pub(crate) fn reinstall(rt: &mut Rt, id: u32, text: &str) -> Result<u32, Fault> 
             return Err(Fault::runtime(reason.0));
         }
     };
+    if old.kind == AnchorKind::Loop {
+        old.code.add_jit_policy(vm::code::JitPolicy::MANAGED_LOOP_TRACES);
+    }
     if engine.options().retain() & vm::state::JIT_DUMP_IR != 0 && let Some(trace) = engine.trace(new) {
         ir.id = new;
         let mut plain = if link == Link::Loop {

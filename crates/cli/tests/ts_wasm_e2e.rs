@@ -1612,6 +1612,94 @@ console.log("baseline numbers ok");
     baseline_templates(&log, "negated", &["JS_UNARY", "JS_BINOP"]);
 }
 
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn js_numeric_loop_order_and_precise_exits() {
+    let s = Scratch::new("js_numeric_loop");
+    let script = s.write("numeric-loop.js", format!("{CHECK}{}", r#"
+function mix(src, dst, n, m) {
+    let i = 0, x = 0;
+    while (i < n) {
+        let v = src[i];
+        dst[i] = v + 1;
+        x = v * m;
+        if (x < 0) dst[i] = x;
+        i = i + 1;
+    }
+    return x;
+}
+let data = new Int32Array([2,-3,91,92]);
+let src = data.subarray(0,3), dst = data.subarray(1);
+check(mix(src,dst,src.byteLength/4,3) === 12 && data[3] === 5, "overlapping views and integral Number limit");
+data[0] = 2147483646;
+check(mix(data,data,1,2) === 4294967292 && data[0] === 2147483647, "mid-iteration overflow");
+data[0] = -2;
+check(Object.is(mix(data,data,1,0), -0) && data[0] === -1, "negative zero after store");
+let calls = 0;
+const other = {get 0() { calls++; return -2; }};
+check(mix(other,data,1,3) === -6 && data[0] === -6 && calls === 1, "ordinary receiver");
+const short = new Int32Array([2]);
+check(Number.isNaN(mix(short,data,2,2)) && data[0] === 3 && data[1] === 0, "out of view");
+const immutable = new Int32Array(new ArrayBuffer(4).transferToImmutable());
+let raised = false;
+try { mix(short, immutable, 1, 1); } catch (err) { raised = err instanceof TypeError; }
+check(raised && immutable[0] === 0, "readonly store raises before writing");
+const shared = new Int32Array(new SharedArrayBuffer(4));
+shared[0] = 9;
+check(mix(shared, shared, 1, 3) === 27 && shared[0] === 10, "shared view fallback");
+data.buffer.transfer();
+check(Number.isNaN(mix(data,short,1,1)) && short[0] === 0, "detached view on later entry");
+console.log("numeric loop ok");
+"#));
+    let (out, log) = run_ok(&["--jit=off", "--baseline=always", "--jit-dump=trace"], &script);
+    assert_eq!(out, "numeric loop ok\n", "{log}");
+    assert!(log.lines().any(|line| line.contains("JS region mix pc ") && !line.contains("entered 0,")), "{log}");
+    assert!(log.lines().any(|line| line.contains("JS region mix pc ") && !line.contains("guard 0,")), "{log}");
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn js_numeric_region_observes_live_method_and_length() {
+    let s = Scratch::new("js_numeric_method");
+    let script = s.write("method.js", format!("{CHECK}{}", r#"
+function scaled(a) {
+    let i = 0;
+    while (i < a.length) {
+        const v = a[i];
+        let word;
+        if (v < 0) return word;
+        word = Math.imul(v, 0x9e3779b1);
+        a[i] = word;
+        i++;
+    }
+    return i;
+}
+const a = new Int32Array(5);
+for (let n=0; n<4; n++) {
+    a.fill(1);
+    check(scaled(a) === 5 && a[4] === -1640531535, "signed product of unsigned constant");
+}
+a.fill(1); a[2] = -1;
+check(scaled(a) === undefined && a[1] === -1640531535 && a[3] === 1, "undefined on early exit");
+const imul = Math.imul;
+let gets = 0, calls = 0;
+Object.defineProperty(Math, "imul", {
+    configurable: true, get() { gets++; return function () { calls++; return 7; }; }
+});
+a.fill(1);
+check(scaled(a) === 5 && gets === 5 && calls === 5 && a[4] === 7, "method getter is not a data slot");
+Object.defineProperty(Math, "imul", {configurable:true, writable:true, value:imul});
+let lengths = 0;
+Object.defineProperty(a, "length", {get() { lengths++; return 1; }});
+a.fill(1);
+check(scaled(a) === 1 && lengths === 2 && a[0] === -1640531535 && a[1] === 1, "receiver length getter");
+console.log("method ok");
+"#));
+    let (out, log) = run_ok(&["--jit=off", "--baseline=always", "--jit-dump=trace"], &script);
+    assert_eq!(out, "method ok\n", "{log}");
+    assert!(log.lines().any(|l| l.contains("JS region scaled pc ") && !l.contains("entered 0,")), "{log}");
+}
+
 #[test]
 fn js_entry_trace_truthiness_across_varying_arguments() {
     let s = Scratch::new("truth_entry");

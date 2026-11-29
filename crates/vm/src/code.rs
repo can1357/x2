@@ -128,6 +128,9 @@ impl JitPolicy {
     pub const NO_INLINE: Self = Self(2);
     /// `--deopt-stress` leaves this code's baseline call sites alone.
     pub const NO_DEOPT_STRESS: Self = Self(4);
+    /// An explicit loop trip, capture installation, or IR edit manages this code's
+    /// traces. Keep its ordinary counter/trace edges instead of bypassing nested loops.
+    pub const MANAGED_LOOP_TRACES: Self = Self(16);
     /// Trusted self-hosted implementation of a native builtin. Its scaffolding
     /// is not a guest call site and does not count toward Error.stackTraceLimit.
     pub(crate) const NATIVE_BUILTIN: Self = Self(8);
