@@ -27,6 +27,9 @@ fn main() {
     // (`-no-pie` follows rustc's `-pie`; the compiler driver honours the last of the two.)
     if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux") {
         println!("cargo:rustc-link-arg-bins=-no-pie");
+        // Segments congruent modulo 2 MiB, so the text's file offsets line up with huge page
+        // boundaries and `huge_text::install` can map it with 2 MiB pages.
+        println!("cargo:rustc-link-arg-bins=-Wl,-z,max-page-size=0x200000");
     }
     // The lists name symbols of `crates/capi` and `crates/napi`: each applies only while this
     // crate links that crate.
