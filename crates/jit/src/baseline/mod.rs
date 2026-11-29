@@ -287,6 +287,34 @@ pub struct RuntimeBlock {
     pub len: usize,
 }
 
+impl RuntimeBlock {
+    /// Each stub's start, length and name in address order, each running up to the next stub
+    /// (code before the first is `x2 baseline runtime`). Crash snapshots and the profiler
+    /// hooks name runtime code by these.
+    pub fn regions(&self) -> Vec<(u64, u64, &'static str)> {
+        let (start, end) = (self.start as u64, (self.start + self.len) as u64);
+        let mut stubs: Vec<(u64, &'static str)> = self
+            .stubs
+            .symbols()
+            .into_iter()
+            .filter(|&(address, _)| (start..end).contains(&address))
+            .collect();
+        stubs.sort_by_key(|&(address, _)| address);
+        stubs.dedup_by_key(|&mut (address, _)| address);
+        if stubs.first().is_none_or(|&(address, _)| address > start) {
+            stubs.insert(0, (start, "x2 baseline runtime"));
+        }
+        stubs
+            .iter()
+            .enumerate()
+            .map(|(index, &(address, name))| {
+                let next = stubs.get(index + 1).map_or(end, |&(next, _)| next);
+                (address, next - address, name)
+            })
+            .collect()
+    }
+}
+
 /// Byte offsets of the [`Record`] fields the machine code reads.
 pub mod record_offsets {
     use super::Record;
@@ -426,9 +454,16 @@ impl Runtime {
         }
     }
 
-    /// Each stub's address and name, for listings to name the branches that reach them.
+    /// Each stub's address and name, for listings to name the branches that reach them and
+    /// [`RuntimeBlock::regions`] to name the stubs.
     pub fn symbols(&self) -> Vec<(u64, &'static str)> {
         [
+            (self.direct, "runtime direct"),
+            (self.trampoline, "runtime trampoline"),
+        ]
+        .into_iter()
+        .map(|(stub, name)| (stub.addr() as u64, name))
+        .chain([
             (Far::Transfer, "runtime transfer"),
             (Far::ExitContinue, "runtime exit_continue"),
             (Far::Leave, "runtime leave"),
@@ -454,7 +489,7 @@ impl Runtime {
             (Far::JsCall(true), "runtime js_call_method"),
         ]
         .into_iter()
-        .map(|(far, name)| (self.target(far).addr() as u64, name))
+        .map(|(far, name)| (self.target(far).addr() as u64, name)))
         .collect()
     }
 }
@@ -1239,10 +1274,15 @@ impl Tier {
         let (code, offsets) = isa::runtime(&raw const *self.shared)?;
         let area = state.area.as_mut()?;
         let base = write_code(area, &code)?;
-        // SAFETY: the stubs were just committed at `[base, base + len)`.
-        let bytes = unsafe { core::slice::from_raw_parts(base, code.len()) };
-        crate::perf::code_loaded_bare("Trampoline: x2 baseline runtime", bytes);
         let runtime = offsets.at(base);
+        if crate::perf::enabled() {
+            let block = RuntimeBlock { stubs: runtime, start: base.addr(), len: code.len() };
+            for (start, len, name) in block.regions() {
+                // SAFETY: each region lies within the stubs just committed at `[base, base + len)`.
+                let bytes = unsafe { core::slice::from_raw_parts(start as *const u8, len as usize) };
+                crate::perf::code_loaded_bare(&format!("Trampoline: x2 {name}"), bytes);
+            }
+        }
         state.body_end = base.addr() & !(CODE_ALIGN - 1);
         state.runtime = Some(runtime);
         state.runtime_block = (base.addr(), code.len());

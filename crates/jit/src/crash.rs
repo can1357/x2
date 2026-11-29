@@ -320,34 +320,19 @@ impl Snapshot {
     }
 }
 
-/// Adds the baseline runtime stubs of `block` as regions, each up to the next one, named by
-/// `symbols` (code before the first stub is `x2 baseline runtime`).
+/// Adds the baseline runtime stubs of `block` as regions ([`RuntimeBlock::regions`]), their
+/// branches named by `symbols`.
+///
+/// [`RuntimeBlock::regions`]: crate::baseline::RuntimeBlock::regions
 fn runtime_regions(
     regions: &mut Vec<Region>,
     block: &crate::baseline::RuntimeBlock,
     symbols: &Rc<[(u64, &'static str)]>,
 ) {
-    let start = block.start as u64;
-    let end = start.saturating_add(block.len as u64);
-    let mut stubs: Vec<(u64, &'static str)> = [
-        (block.stubs.direct.addr() as u64, RUNTIME_DIRECT),
-        (block.stubs.trampoline.addr() as u64, RUNTIME_TRAMPOLINE),
-    ]
-    .into_iter()
-    .chain(symbols.iter().copied())
-    .filter(|&(address, _)| (start..end).contains(&address))
-    .collect();
-    stubs.sort_by_key(|&(address, _)| address);
-    stubs.dedup_by_key(|&mut (address, _)| address);
-    let first = stubs.first().map_or(end, |&(address, _)| address);
-    if first > start {
-        stubs.insert(0, (start, "x2 baseline runtime"));
-    }
-    for (index, &(address, name)) in stubs.iter().enumerate() {
-        let next = stubs.get(index + 1).map_or(end, |&(next, _)| next);
+    for (start, len, name) in block.regions() {
         regions.push(Region {
-            start: address,
-            len: next - address,
+            start,
+            len,
             title: name.to_owned(),
             kind: RegionKind::Runtime {
                 symbols: Rc::clone(symbols),

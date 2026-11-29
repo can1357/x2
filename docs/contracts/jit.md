@@ -1036,7 +1036,8 @@ now; a loop that runs past 4056 passes during an import is traced.
   clocks samply and `perf record -k mono` use; on Linux the file's first page stays mapped
   executable so `perf inject -j` finds it): one `JIT_CODE_LOAD` per trace body (named by its
   title), each promoted exit (`trace N fast exit E at <qualname> (<file>:<line>) pc P`), each baseline function, and the
-  baseline runtime stubs (`Trampoline: x2 baseline runtime`), each but the last preceded by a
+  baseline runtime stubs, one region each (`Trampoline: x2 runtime trampoline`,
+  `Trampoline: x2 runtime transfer`, …); all but the stubs are preceded by a
   `JIT_CODE_DEBUG_INFO` mapping its addresses to lines of its listing file
   `/tmp/x2-jit-<pid>/<n>-<title>.txt` (the notes alone, one per line; code maps to the last
   note at its offset: its IR instruction, else its bytecode, else its region). Samply marker
