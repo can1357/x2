@@ -4373,16 +4373,18 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
             }
             // The closure tuple and its entries are immutable; only the contents
             // of the cells can change. A code-guarded callee supplies its live tuple.
-            // Specialize a JS trace root frame for observed self recursion or captured
-            // classes (e.g. `static` methods referencing their own class), avoiding a
-            // 4-load `frame -> func -> closure -> cell` chain on every call.
+            // Specialize a JS trace root frame of a top-level function (made once per
+            // evaluation of its module), or for observed self recursion or captured classes
+            // (e.g. `static` methods referencing their own class), avoiding a 4-load
+            // `frame -> func -> closure -> cell` chain on every call.
             let specialize_root = load
                 && code.has_flags(CodeFlags::JS)
                 && rec.inlined_function().is_none()
                 && rec.generator().is_none()
-                && cell_contents(cell).is_some_and(|val| {
-                    val == frame_function_value(rec) || Gc::<Type>::downcast(val).is_some()
-                });
+                && (!function.code().has_flags(CodeFlags::NESTED)
+                    || cell_contents(cell).is_some_and(|val| {
+                        val == frame_function_value(rec) || Gc::<Type>::downcast(val).is_some()
+                    }));
             if func.is_const() || specialize_root {
                 if !func.is_const() {
                     calls::guard_identity(rec, func, frame_function_value(rec))?;
@@ -4638,12 +4640,15 @@ pub(super) fn load_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     let contents = rec.emit(IrOp::FLOAD, IrType::VAL, cell.0, Field::CellContents as u16)?;
+    let top_level = Gc::<vm::function::Function>::downcast(value)
+        .is_some_and(|function| !function.code().has_flags(CodeFlags::NESTED));
     let result = if cell.is_const()
         && rec.code().has_flags(CodeFlags::JS)
-        && (value == frame_function_value(rec) || Gc::<Type>::downcast(value).is_some())
+        && (value == frame_function_value(rec) || Gc::<Type>::downcast(value).is_some() || top_level)
     {
         // Guard the boxed identity once, rather than "not UNBOUND", an object
-        // tag and another identity check at a class member or constructor call.
+        // tag and another identity check at a class member, constructor or call of a
+        // top-level function (`calls::inline_js` pins those).
         // Rebinding and deleting the cell both exit at LOAD_CELL. Method and
         // constructor lookup still guard their own versions.
         calls::guard_identity(rec, contents, value)?;

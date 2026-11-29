@@ -1630,7 +1630,18 @@ fn inline_js(
         && (!code.has_flags(CodeFlags::METHOD) || rec.code().has_flags(CodeFlags::JS));
     let shift = usize::from(implicit_this);
     if shift > params { return refused("malformed JS function"); }
-    let typed = guard_linked_closure(rec, actual, code)?;
+    let typed = if code.has_flags(CodeFlags::NESTED) || function.entry().is_null() {
+        guard_linked_closure(rec, actual, code)?
+    } else {
+        // A function defined at the top level is made once per evaluation of its module:
+        // pinning its identity makes its captures, globals and code constants of the trace,
+        // under one guard (and a version dependency) instead of a load chain per entry.
+        let value = function.value(runtime(rec));
+        let constant = guard_identity(rec, actual, value)?;
+        let version = function.version();
+        crate::deps::guard_version(rec, value, constant, Field::FuncVersion, version, version)?;
+        constant
+    };
     let given = match inputs { JsInputs::Window(count) => count, JsInputs::Packed(refs) => refs.len() };
     let copied = given.min(params - shift);
     // Shift backwards so inserting a missing JS `this` doesn't clobber a live input.
