@@ -6,6 +6,8 @@ import { mockClock, mockedHrtimeBigint } from "internal:mock-clock";
 import { posix, win32 } from "node:path";
 import { URL } from "node:url";
 
+export { wrapAnsi } from "internal:bun/display";
+
 /** Nanoseconds elapsed on the VM's monotonic clock, or on the fake clock when enabled. */
 export function nanoseconds(): number {
 	if (!mockClock.active) return realNanoseconds();

@@ -8,13 +8,15 @@ use objects::string::{self, Str};
 use objects::{Gc, MethodDef, PyResult, Rt};
 use unicode::{Category, GraphemeClusterBreak as Break, IndicConjunctBreak as Indic};
 
-use super::{arg, flag, natives, type_error};
+use super::{arg, flag, int, natives, type_error};
 use crate::js_runtime::int_value;
 
 pub(super) static FUNCTIONS: &[MethodDef] = natives! {
     "displayWidth" => display_width(input, count_ansi, ambiguous_wide, per_code_point);
     "tryDisplayWidth" => try_display_width(input, options): objects::SigEffects::READS;
     "stripANSI" => strip_ansi(input);
+    "scalarWidth" => wrap_scalar_width(codepoint, ambiguous_wide): objects::SigEffects::THROWS;
+    "joinsSpace" => joins_space(codepoint): objects::SigEffects::THROWS;
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -90,6 +92,18 @@ fn scalar_width(cp: u32, wide: bool) -> usize {
         || ((0x900..=0xd4f).contains(&cp) && matches!(cp & 0x7f, 0..=2 | 0x3a..=0x3c | 0x3e..=0x4d | 0x51..=0x57 | 0x62..=0x63))
     { return 0; }
     east_asian_width(cp, wide)
+}
+
+/// Bun hard wraps by scalar widths, not the Node per-code-point mode or Bun cluster widths.
+fn wrap_scalar_width(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let cp = int(rt, arg(args, 0))? as u32;
+    Ok(int_value(scalar_width(cp, flag(arg(args, 1))) as i64))
+}
+
+/// Whether the first scalar of a word fuses with its preceding separator.
+fn joins_space(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let cp = int(rt, arg(args, 0))? as u32;
+    Ok(if Boundary::new(0x20).joins(cp) { Value::TRUE } else { Value::FALSE })
 }
 
 /// Node's ICU per-code-point mode: East Asian width and emoji presentation take precedence
