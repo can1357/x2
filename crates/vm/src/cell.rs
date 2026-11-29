@@ -51,6 +51,14 @@ pub fn set(rt: &Rt, cell: Gc<ClosureCell>, value: Value) {
     cell.contents.set(rt, cell, value);
 }
 
+/// Stores `value` from outside the bytecode (`cell_contents`, the C API, a frame's locals):
+/// also reports the change to the JIT, whose traces may hold an initialized `const`
+/// binding's contents as a constant (no bytecode stores into such a cell again).
+pub fn set_external(rt: &Rt, cell: Gc<ClosureCell>, value: Value) {
+    set(rt, cell, value);
+    rt.jit_dep_changed(cell.header_ptr());
+}
+
 /// Registers the `Cell` family and the `cell` type's layout.
 pub fn init(rt: &mut Rt) {
     rt.register_kind::<ClosureCell>();

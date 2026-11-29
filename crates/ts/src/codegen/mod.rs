@@ -1311,6 +1311,7 @@ impl<'a> Cx<'a> {
                     } else {
                         CellSource::Slot(entry.slot)
                     },
+                    constant: entry.kind == BindKind::Const,
                 });
                 self.cells[capture.get() as usize - 1] = (func, cell);
             }
@@ -1320,6 +1321,7 @@ impl<'a> Cx<'a> {
             let cell = emit.add_cell(CellDesc {
                 name,
                 source: CellSource::Closure(index as u32),
+                constant: t.bindings[binding].kind == BindKind::Const,
             });
             let capture = t.bindings[binding].capture.expect("free binding is captured");
             self.outer_cells.push(std::mem::replace(&mut self.cells[capture.get() as usize - 1], (func, cell)));

@@ -202,6 +202,7 @@ fn make_function_reads_flag_order_and_preserves_closure_order() {
             .map(|index| CellDesc {
                 name: NameIdx::new(index + 2),
                 source: CellSource::Closure(index),
+                constant: false,
             })
             .collect();
         let mut unit = function_unit(
@@ -299,6 +300,7 @@ fn make_cell_keep_empty_and_slot_references() {
     unit.cells.push(CellDesc {
         name: NameIdx::new(0),
         source: CellSource::Slot(0),
+        constant: false,
     });
     let maker = make_function(&mut vm, &unit);
     let value = invoke(&mut vm, maker, &[int(42)], &[]).expect("cell");
@@ -680,6 +682,7 @@ fn code_tables_are_derived_without_private_specs_or_lost_parameter_cells() {
     unit.cells.push(CellDesc {
         name: NameIdx::new(0),
         source: CellSource::Slot(0),
+        constant: false,
     });
     let function = make_function(&mut vm, &unit);
     let value = function.code().value(&vm.rt);

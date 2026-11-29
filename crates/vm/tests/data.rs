@@ -611,6 +611,7 @@ fn local_and_free_cells_have_distinct_errors_and_barriered_stores() {
         load.cells.push(CellDesc {
             name: NameIdx::new(0),
             source: CellSource::Slot(0),
+            constant: false,
         });
         assert_eq!(
             invoke(&mut vm, &load, &[cell_value]).expect_err("empty local cell"),
@@ -621,6 +622,7 @@ fn local_and_free_cells_have_distinct_errors_and_barriered_stores() {
         free.cells.push(CellDesc {
             name: NameIdx::new(0),
             source: CellSource::Closure(0),
+            constant: false,
         });
         let function = support::make_function(&mut vm, &free);
         let closure = tuple::from_slice(&mut vm.rt, &[cell_value]).expect("closure");

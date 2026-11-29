@@ -147,7 +147,7 @@ pub unsafe extern "C" fn PyCell_Set(op: *mut PyObject, value: *mut PyObject) -> 
         let found = unsafe { checked_cell(rt, op, 69) }?;
         // SAFETY: null or a valid object.
         let content = unsafe { content_of(rt, value) }?;
-        cell::set(rt, found, content);
+        cell::set_external(rt, found, content);
         Ok(())
     })();
     mirror::ret_int(result)
@@ -208,5 +208,5 @@ pub unsafe extern "C" fn _PyX2_CellSet(op: *mut PyObject, value: *mut PyObject) 
             pins::set(op, key, value);
         }
     }
-    cell::set(rt, found, content);
+    cell::set_external(rt, found, content);
 }

@@ -69,6 +69,11 @@ the loop starts a new lexical environment. A lazy slot cannot alias another cell
 The `U` operand indexes `code.cells`. Slot cells come first, closure cells after, in closure
 order: the order in which `MAKE_FUNCTION`'s spec window supplies them (§1.5).
 
+`CellDesc.constant` marks a JavaScript `const` binding's cell (slot, lazy slot or closure):
+once initialized, no bytecode stores into it again, so the JIT may hold its contents as a
+constant (jit.md §16). The code cache stores it as bit `0x80` of the cell's source tag;
+`dis` prints `const` before the source.
+
 Hidden class cells: a class body whose scope needs them has slot cells named `__class__`,
 `__classdict__` and `__conditional_annotations__`, created empty by the prologue's
 `MAKE_CELL` (§2.1); the class body fills them (§2.5.3).

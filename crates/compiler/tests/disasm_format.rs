@@ -31,10 +31,12 @@ fn wide_pc_lines_slots_cells_sites_and_tables_have_the_contract_layout() {
         CellDesc {
             name: NameIdx::new(0),
             source: CellSource::Slot(0),
+            constant: false,
         },
         CellDesc {
             name: NameIdx::new(1),
             source: CellSource::Closure(0),
+            constant: false,
         },
     ];
     code.consts = vec![Constant::KwNames(Box::new([NameIdx::new(0)]))];

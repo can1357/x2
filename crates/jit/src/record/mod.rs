@@ -939,6 +939,9 @@ pub struct Recorder {
     /// The recording relies on no backing cell having shrunk instead of checking each typed
     /// array view's bounds (`js::typed`): a loop root that calls reads the flag again.
     view_bounds: bool,
+    /// The constant cells of `const` bindings whose contents the recording holds as
+    /// constants (`crate::deps`): a loop root that calls compares them again.
+    pinned_cells: Vec<(IrRef, Value)>,
     /// Instruction addresses whose native trace body refused at run time
     /// (`calls::may_trace_native`), shared by every recording of the engine.
     refused_natives: Rc<RefCell<HashSet<usize>>>,
@@ -1168,6 +1171,7 @@ impl Recorder {
             dependencies: Vec::new(),
             deps_stale: false,
             view_bounds: false,
+            pinned_cells: Vec::new(),
             refused_natives: Rc::default(),
             observing_handlers: Rc::default(),
         };
@@ -1734,7 +1738,7 @@ impl Recorder {
                 .is_some_and(|info| info.effects.keeps_versions());
         if matches!(op, IrOp::CALLG | IrOp::CALLS)
             && !keeps
-            && (!self.dependencies.is_empty() || self.view_bounds)
+            && (!self.dependencies.is_empty() || self.view_bounds || !self.pinned_cells.is_empty())
         {
             // Code the call runs may change what the trace depends on (not a helper that
             // stores only into sets or an iterator's state).
@@ -1762,12 +1766,21 @@ impl Recorder {
         }
     }
 
+    /// Notes that the recording holds the contents `value` of the constant cell `cell` as a
+    /// constant (`access::load_cell`, under a dependency on the cell).
+    pub(crate) fn note_pinned_cell(&mut self, cell: IrRef, value: Value) {
+        if !self.pinned_cells.contains(&(cell, value)) {
+            self.pinned_cells.push((cell, value));
+        }
+    }
+
     /// Notes that the recording relies on no backing cell having shrunk (`js::typed`).
     pub(crate) const fn note_view_bounds(&mut self) {
         self.view_bounds = true;
     }
 
-    /// Guards every dependency's version again (`FLOAD field == K32`), and that no backing
+    /// Guards every dependency's version again (`FLOAD field == K32`), every pinned `const`
+    /// cell's contents (`note_pinned_cell`), and that no backing
     /// cell shrank when the views rely on it, at the loop root's
     /// header `pc` (its snapshot), when a `CALLG` or `CALLS` was recorded since: the call may
     /// have changed one while the trace runs, which no invalidation stops. Within an
@@ -1782,6 +1795,11 @@ impl Recorder {
         for (constant, field, version) in dependencies {
             let loaded = self.emit(IrOp::FLOAD, IrType::U32, constant.0, field as u16)?;
             let expected = full(self.ir.k32(IrType::U32, version))?;
+            self.guard(IrOp::EQ, loaded, expected)?;
+        }
+        for (cell, value) in self.pinned_cells.clone() {
+            let loaded = self.emit(IrOp::FLOAD, IrType::VAL, cell.0, Field::CellContents as u16)?;
+            let expected = self.kval(value)?;
             self.guard(IrOp::EQ, loaded, expected)?;
         }
         if self.view_bounds {

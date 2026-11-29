@@ -264,7 +264,8 @@ fn parse_block<'a>(header: Line<'a>, body: &[Line<'a>]) -> Result<Block<'a>> {
             } else {
                 return Err(line.error("unknown cell source"));
             };
-            unit.cells.push(CellDesc { name: name_index(line, &unit.names, name, Some(&names))?, source: value });
+            let (name, constant) = name.strip_suffix(" const").map_or((name, false), |name| (name, true));
+            unit.cells.push(CellDesc { name: name_index(line, &unit.names, name, Some(&names))?, source: value, constant });
         }
     }
     if let Some((line, text)) = sites {

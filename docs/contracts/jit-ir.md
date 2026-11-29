@@ -442,6 +442,7 @@ the lowering; the canonical opcode with no matching form uses its generic row.
 | moves/constants | `NOP MOVE CLEAR LOAD_CONST LOAD_SMALLINT LOAD_NONE LOAD_BOOL LOAD_COMMON_CONST COPY_RANGE` | slot renames and constants, no code (P13) |
 | checked locals | `LOAD_LOCAL DELETE_LOCAL` | `NE slot, KVAL(UNBOUND)` guard; delete = rename to `KVAL(UNBOUND)` (P13) |
 | cells | `LOAD_CELL STORE_CELL DELETE_CELL CELL_REF MAKE_CELL` | `FLOAD/FSTORE cell.contents` (+`OBAR`, `NE UNBOUND`); `NEWCELL` under an allocation-observer guard. Lazy raw slots stay unboxed until captured; guards distinguish an actual cell from an ordinary object. A delete or unsupported lazy transition uses G. |
+| `const` cells | `LOAD_CELL` of a cell whose `CellDesc.constant` is set, under a constant cell ref, initialized at recording | the contents as a constant, no load or guard, under a dependency on the cell (jit.md §16): no bytecode stores into an initialized JavaScript `const` again. Otherwise as cells. |
 | functions | `MAKE_FUNCTION` | `NEWFUNC` for up to two inputs; a larger capture-only window builds the live closure tuple and passes it to `capture_function`. Other windows use G. |
 | globals/names | `LOAD_GLOBAL` / `LOAD_GLOBAL_CACHED` | P14: `FLOAD dict.keys_version` == K32 guards (globals, builtins), `XLOAD KPTR(slot) VALUE`; P13: G |
 | | `STORE_GLOBAL DELETE_GLOBAL LOAD_NAME STORE_NAME DELETE_NAME LOAD_LOCALS LOAD_FROM_DICT_OR_GLOBALS LOAD_FROM_DICT_OR_DEREF` | G (code without `OPTIMIZED` is not compiled in Phase 13) |

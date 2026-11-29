@@ -760,6 +760,7 @@ impl<'a> Compiler<'a> {
             let index = emit.add_cell(CellDesc {
                 name,
                 source: cell.source,
+                constant: false,
             });
             if let (Some(flags), CellSource::Slot(slot)) = (cell.make, cell.source) {
                 make_cells.push((Reg::new(slot), flags));
@@ -2080,7 +2081,8 @@ mod tests {
             outer.cells,
             [CellDesc {
                 name: outer.slot_names[0],
-                source: CellSource::Slot(0)
+                source: CellSource::Slot(0),
+                constant: false,
             }]
         );
         assert_eq!(

@@ -484,6 +484,7 @@ fn cell_rule() {
     valid.cells.push(CellDesc {
         name: NameIdx::new(0),
         source: CellSource::Closure(0),
+        constant: false,
     });
     let mut invalid = valid.clone();
     invalid.code[1] = Ins::ad(Op::LOAD_CELL, 0, 1);
@@ -823,6 +824,7 @@ fn frame_rule() {
     valid.cells.push(CellDesc {
         name,
         source: CellSource::Slot(0),
+        constant: false,
     });
     for slot in [1, u32::MAX] {
         let mut invalid = valid.clone();
@@ -842,6 +844,7 @@ fn frame_rule() {
     valid.cells.push(CellDesc {
         name,
         source: CellSource::Closure(0),
+        constant: false,
     });
     let mut invalid = valid.clone();
     invalid.cells.swap(0, 1);

@@ -84,6 +84,7 @@ fn rich_unit() -> CodeUnit {
     unit.cells = vec![CellDesc {
         name: NameIdx::new(0),
         source: CellSource::Closure(0),
+        constant: false,
     }];
     unit.exceptions = vec![
         ExceptionEntry {

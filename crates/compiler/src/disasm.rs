@@ -227,6 +227,9 @@ pub fn write_block<L: Listing + ?Sized>(
             write!(out, "U{i} ")?;
             write_descriptor(out, code, &repeated_names, cell.name)?;
             out.push(' ');
+            if cell.constant {
+                out.push_str("const ");
+            }
             match cell.source {
                 CellSource::Slot(slot) => write!(out, "slot r{slot}")?,
                 CellSource::LazySlot(slot) => write!(out, "lazy slot r{slot}")?,

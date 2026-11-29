@@ -685,7 +685,7 @@ fn read_body(input: &mut Reader<'_>, fields: &[Value; 18], ints: [i64; 18]) -> O
             }
             _ => return None,
         };
-        cells.push(CellDesc { name, source });
+        cells.push(CellDesc { name, source, constant: false });
     }
     if free_count != freevars.len() || cell_order.contains(&usize::MAX) {
         return None;
@@ -877,6 +877,7 @@ fn child_skeleton(closure: u32) -> CodeUnit {
             .map(|index| CellDesc {
                 name: NameIdx::new(0),
                 source: CellSource::Closure(index),
+                constant: false,
             })
             .collect(),
         sites: Sites::default(),

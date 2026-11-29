@@ -1390,6 +1390,7 @@ mod tests {
             code.cells.push(CellDesc {
                 name: NameIdx::new(0),
                 source,
+                constant: false,
             });
         }
         let sets = js_local_sets(&code, &code.cells).expect("local sets");

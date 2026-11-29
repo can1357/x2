@@ -539,6 +539,10 @@ pub struct CellDesc {
     pub name: NameIdx,
     /// Where the cell lives.
     pub source: CellSource,
+    /// A `JavaScript` `const` binding: its cell is initialized once and never stored again
+    /// (an assignment raises before storing), so code may treat an initialized cell's
+    /// contents as constant.
+    pub constant: bool,
 }
 
 /// What a `GET_ITER`/`GET_AITER` site's iterator is for; `ITER_NEXT`/`AITER_NEXT` share the site.

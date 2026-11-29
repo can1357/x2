@@ -2836,6 +2836,7 @@ comparing the version in machine code; the object is rooted by the trace.
 | globals / builtins / module / `__kwdefaults__` keys at V (`guard_keys_version`) | `dict.keys_version == V` | nothing |
 | inlined defaults of a function at V | `func.version == V` | nothing |
 | an inlined function's code (`__code__`, defaults, closure) at V (`Recorder::push`) | `func.version == V` | nothing |
+| an initialized JavaScript `const` binding's contents X (`access::load_cell`, `CellDesc.constant`) | `cell.contents == X` | nothing |
 
 Values of globals, builtins and module attributes stay slot loads with their identity or kind
 guard (value stores bypass the dict API). A non-constant receiver's class keeps its version
@@ -2848,6 +2849,10 @@ would cost more instructions (a 64-bit address to materialise) than the version 
   keys version is dropped (the mark is cleared), and by `vm::function::{set_field, set_code,
   redirect}` when a function's version changes. The hook takes `&Rt` and must not allocate on
   the GC heap, run Python or raise.
+- **Cells.** Bytecode never stores into an initialized `const` cell, but Python can
+  (`cell_contents`, `PyCell_Set`, a frame's locals): those stores go through
+  `vm::cell::set_external`, which calls the hook for the cell, so a trace holding the old
+  contents is invalidated. Bytecode stores do not call it (they never reach such a cell).
 - **Where.** `deps::depend` agrees only where an invalidation closes every way into the
   code (`deps::Entry`): from the start of a root trace (entry, stitch or loop) whose exit 0
   is its first instruction's snapshot and restores nothing (`Patched`; an entry trace's exit 0

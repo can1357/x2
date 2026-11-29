@@ -4625,7 +4625,8 @@ fn cell_contents(cell: Value) -> Option<Value> {
 }
 
 /// `LOAD_CELL A, D`: load the live cell contents and guard against an empty cell, or
-/// guard the loaded identity for self recursion. An observed empty cell runs through `CALLG`.
+/// guard the loaded identity for self recursion; the contents of an initialized `const`
+/// binding's constant cell as a constant. An observed empty cell runs through `CALLG`.
 pub(super) fn load_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if let Some(slot) = lazy_slot(rec, insn.d as usize) {
         let (value, boxed) = lazy_binding(rec, slot)?;
@@ -4635,12 +4636,24 @@ pub(super) fn load_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             return Ok(());
         }
     }
-    let Some((cell, value)) = cell_ref(rec, insn.d as usize, true)? else {
+    let Some((cell, cell_object)) = cell_ref(rec, insn.d as usize, true)? else {
         return generic::callg(rec, insn);
     };
-    let Some(value) = cell_contents(value).filter(|value| !value.is_unbound()) else {
+    let Some(value) = cell_contents(cell_object).filter(|value| !value.is_unbound()) else {
         return generic::callg(rec, insn);
     };
+    if cell.is_const()
+        && rec.code().cells().get(insn.d as usize).is_some_and(|desc| desc.constant)
+        && crate::deps::depend(rec, cell_object)?
+    {
+        // An initialized `const` binding is never stored again by bytecode: the contents of
+        // this very cell are a constant of the trace, without a load or a guard. A store from
+        // outside the bytecode (`cell_contents`, the C API) invalidates the trace.
+        rec.note_pinned_cell(cell, value);
+        let constant = rec.constant(value)?;
+        rec.set(insn.a, constant);
+        return Ok(());
+    }
     let contents = rec.emit(IrOp::FLOAD, IrType::VAL, cell.0, Field::CellContents as u16)?;
     let top_level = Gc::<vm::function::Function>::downcast(value)
         .is_some_and(|function| !function.code().has_flags(CodeFlags::NESTED));

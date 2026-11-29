@@ -1081,6 +1081,10 @@ dict storage directly (`__setitem__`/`__delitem__` overrides do not run); `LOAD_
 contents) -> PyResult<Gc<ClosureCell>>`. Python (package B): `cell_contents` (get/set/delete;
 `ValueError: Cell is empty`), `cell(…)`, comparisons, `__repr__`.
 
+`cell::set_external(rt, cell, v)` is the store for everything outside the bytecode
+(`cell_contents`, the C API, a frame's locals proxy): it also reports the cell to the JIT,
+whose traces may hold an initialized JavaScript `const` cell's contents as a constant.
+
 ### 11.4 `module` (`module::Module`, family `Module`, `__dict__` = field 0)
 
 `module::new(rt, name) -> PyResult<Gc<Module>>` (namespace with `__name__`, `__doc__`,

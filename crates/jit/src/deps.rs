@@ -254,7 +254,8 @@ impl Inner {
 
 /// Makes the recording depend on the heap object `object` staying as it is now.
 ///
-/// The object is a class, a dict's keys or a function. That happens when the engine allows
+/// The object is a class, a dict's keys, a function or an initialized `const` binding's
+/// cell (stores from outside the bytecode report it, `vm::cell::set_external`). That happens when the engine allows
 /// it and an invalidation closes
 /// every way into the code being recorded (module docs): roots and registers the object and
 /// marks a dict for keys reports. False when the caller must guard the version instead. The

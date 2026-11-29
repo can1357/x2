@@ -482,7 +482,7 @@ fn cell_get(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 
 fn cell_set(rt: &mut Rt, this: Value, value: Option<Value>) -> PyResult<()> {
-    cell::set(rt, closure_cell(this), value.unwrap_or(Value::UNBOUND));
+    cell::set_external(rt, closure_cell(this), value.unwrap_or(Value::UNBOUND));
     Ok(())
 }
 

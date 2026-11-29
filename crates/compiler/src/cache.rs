@@ -423,18 +423,22 @@ impl Record<4> for ConstIdx {
     }
 }
 
+/// The cell record's tag bit of a `const` binding ([`CellDesc::constant`]).
+const CELL_CONST: u8 = 0x80;
+
 impl Record<9> for CellDesc {
     fn read(bytes: &[u8; 9]) -> Self {
         let [n0, n1, n2, n3, tag, v0, v1, v2, v3] = *bytes;
         let value = u32::from_le_bytes([v0, v1, v2, v3]);
         Self {
             name: NameIdx::new(u32::from_le_bytes([n0, n1, n2, n3])),
-            // The parse accepted only tags 0 through 2.
-            source: match tag {
+            // The parse accepted only tags 0 through 2, with the `const` bit.
+            source: match tag & !CELL_CONST {
                 0 => CellSource::Slot(value),
                 1 => CellSource::Closure(value),
                 _ => CellSource::LazySlot(value),
             },
+            constant: tag & CELL_CONST != 0,
         }
     }
 }
@@ -1217,7 +1221,7 @@ impl Index {
             return Err(invalid("bad string index"));
         }
         let (cells, _) = input.spanned(header.cells, 9).as_chunks::<9>();
-        if cells.iter().any(|cell| cell[4] > 2) {
+        if cells.iter().any(|cell| cell[4] & !CELL_CONST > 2) {
             return Err(invalid("bad cell source"));
         }
         if input.spanned(header.iter, 1).iter().any(|&kind| kind > 2) {
@@ -1421,17 +1425,18 @@ impl Writer {
         self.count(unit.cells.len());
         for cell in &unit.cells {
             self.u32(cell.name.raw());
+            let constant = if cell.constant { CELL_CONST } else { 0 };
             match cell.source {
                 CellSource::Slot(slot) => {
-                    self.u8(0);
+                    self.u8(constant);
                     self.u32(slot);
                 }
                 CellSource::Closure(index) => {
-                    self.u8(1);
+                    self.u8(1 | constant);
                     self.u32(index);
                 }
                 CellSource::LazySlot(slot) => {
-                    self.u8(2);
+                    self.u8(2 | constant);
                     self.u32(slot);
                 }
             }

@@ -402,7 +402,7 @@ fn store(
     match place {
         Place::Free(index) => {
             if let Some(contents) = closure_cell(target.function, index) {
-                cell::set(&vm.rt, contents, value);
+                cell::set_external(&vm.rt, contents, value);
             }
         }
         Place::Slot { index, cell } => {
@@ -410,7 +410,7 @@ fn store(
                 .and_then(Gc::<ClosureCell>::downcast)
                 .filter(|_| cell)
             {
-                cell::set(&vm.rt, contents, value);
+                cell::set_external(&vm.rt, contents, value);
                 return Ok(());
             }
             let value = if Gc::<ClosureCell>::downcast(value).is_some()
