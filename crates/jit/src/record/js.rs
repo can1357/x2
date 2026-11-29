@@ -383,7 +383,7 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn, next: u32) -> RecResult<()>
 /// effect, so an exit goes on there instead of evaluating it again.
 fn branch_snapshot(rec: &mut Recorder, insn: &Insn, taken: bool) -> RecResult<()> {
     let other = if taken { insn.next } else { insn.target() };
-    rec.take_snapshot(other, 0)?;
+    rec.take_snapshot(other, crate::ir::snap::SNAP_BRANCH)?;
     rec.needsnap = false;
     Ok(())
 }

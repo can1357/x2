@@ -39,6 +39,14 @@ pub const SNAP_DECLINED: u8 = 0x08;
 /// function frames above them.
 pub const SNAP_GEN_RUNNING: u8 = 0x04;
 
+/// The snapshot of a branch's outcome guard: the exit resumes at the successor the trace did
+/// not take (`record::control`, `record::js`).
+///
+/// Side traces of these exits are the other paths through the loop body, bounded by the tree's
+/// side budget, not more variants of one access: the per-site side cap
+/// (`MAX_SITE_SIDES`) does not count them. Restoring the snapshot is unchanged.
+pub const SNAP_BRANCH: u8 = 0x10;
+
 /// The state an exit through one snapshot restores (jit-ir.md §5.1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(C)]

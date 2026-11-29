@@ -446,25 +446,25 @@ snap 1 ins 0005 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 ]
 0005 > int ADDOV 0003 K004
 snap 2 ins 0006 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
 0006 > int SLOAD #0 #0x1
-snap 3 ins 0007 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
+snap 3 ins 0007 pc 8 top 3 depth 0 flags 16 count 0 mcofs 0 [ 1:0004 2:0005 ]
 0007 > nil GT 0006 0005
 snap 4 ins 0008 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
 0008 > int ADDOV 0005 0004
 snap 5 ins 0009 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0005 ]
 0009 > int ADDOV 0005 K004
-snap 6 ins 0010 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0009 ]
+snap 6 ins 0010 pc 8 top 3 depth 0 flags 16 count 0 mcofs 0 [ 1:0008 2:0009 ]
 0010 > nil LT 0009 0006
 snap 7 ins 0011 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0009 ]
 0011 > int ADDOV 0009 0008
 snap 8 ins 0012 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0009 ]
 0012 > int ADDOV 0009 K004
-snap 9 ins 0013 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0012 ]
+snap 9 ins 0013 pc 8 top 3 depth 0 flags 16 count 0 mcofs 0 [ 1:0011 2:0012 ]
 0013 > nil LT 0012 0006
 snap 10 ins 0014 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0012 ]
 0014 > int ADDOV 0012 0011
 snap 11 ins 0015 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0014 2:0012 ]
 0015 > int ADDOV 0012 K004
-snap 12 ins 0016 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0014 2:0015 ]
+snap 12 ins 0016 pc 8 top 3 depth 0 flags 16 count 0 mcofs 0 [ 1:0014 2:0015 ]
 0016 > nil LT 0015 0006
 snap 13 ins 0017 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0014 2:0015 ]
 0017 > nil POLL
@@ -489,50 +489,50 @@ snap 1 ins 0005 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 ]
 0005 > int ADDOV 0003 K004
 snap 2 ins 0006 pc 6 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
 0006 > int SLOAD #0 #0x1
-snap 3 ins 0007 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
+snap 3 ins 0007 pc 8 top 3 depth 0 flags 16 count 0 mcofs 0 [ 1:0004 2:0005 ]
 0007 > nil GT 0006 0005
 snap 4 ins 0008 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0004 2:0005 ]
 0008 > int ADDOV 0005 0004
 snap 5 ins 0009 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0005 ]
 0009 int ADD 0005 K004
-snap 6 ins 0010 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0009 ]
+snap 6 ins 0010 pc 8 top 3 depth 0 flags 16 count 0 mcofs 0 [ 1:0008 2:0009 ]
 0010 > nil LT 0009 0006
 snap 7 ins 0011 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0008 2:0009 ]
 0011 > int ADDOV 0009 0008
 snap 8 ins 0012 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0009 ]
 0012 int ADD 0009 K004
-snap 9 ins 0013 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0012 ]
+snap 9 ins 0013 pc 8 top 3 depth 0 flags 16 count 0 mcofs 0 [ 1:0011 2:0012 ]
 0013 > nil LT 0012 0006
 snap 10 ins 0014 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0011 2:0012 ]
 0014 > + int ADDOV 0012 0011
 snap 11 ins 0015 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0014 2:0012 ]
 0015 + int ADD 0012 K004
-snap 12 ins 0016 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0014 2:0015 ]
+snap 12 ins 0016 pc 8 top 3 depth 0 flags 16 count 0 mcofs 0 [ 1:0014 2:0015 ]
 0016 > nil LT 0015 0006
 snap 13 ins 0017 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0014 2:0015 ]
 0017 > nil LOOP
 0018 > int ADDOV 0015 0014
 snap 14 ins 0019 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0018 2:0015 ]
 0019 int ADD 0015 K004
-snap 15 ins 0020 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0018 2:0019 ]
+snap 15 ins 0020 pc 8 top 3 depth 0 flags 16 count 0 mcofs 0 [ 1:0018 2:0019 ]
 0020 > nil LT 0019 0006
 snap 16 ins 0021 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0018 2:0019 ]
 0021 > int ADDOV 0019 0018
 snap 17 ins 0022 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0021 2:0019 ]
 0022 int ADD 0019 K004
-snap 18 ins 0023 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0021 2:0022 ]
+snap 18 ins 0023 pc 8 top 3 depth 0 flags 16 count 0 mcofs 0 [ 1:0021 2:0022 ]
 0023 > nil LT 0022 0006
 snap 19 ins 0024 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0021 2:0022 ]
 0024 > int ADDOV 0022 0021
 snap 20 ins 0025 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0024 2:0022 ]
 0025 int ADD 0022 K004
-snap 21 ins 0026 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0024 2:0025 ]
+snap 21 ins 0026 pc 8 top 3 depth 0 flags 16 count 0 mcofs 0 [ 1:0024 2:0025 ]
 0026 > nil LT 0025 0006
 snap 22 ins 0027 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0024 2:0025 ]
 0027 > + int ADDOV 0025 0024
 snap 23 ins 0028 pc 5 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0027 2:0025 ]
 0028 + int ADD 0025 K004
-snap 24 ins 0029 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0027 2:0028 ]
+snap 24 ins 0029 pc 8 top 3 depth 0 flags 16 count 0 mcofs 0 [ 1:0027 2:0028 ]
 0029 > nil LT 0028 0006
 snap 25 ins 0030 pc 4 top 3 depth 0 flags 0 count 0 mcofs 0 [ 1:0027 2:0028 ]
 0030 > nil POLL

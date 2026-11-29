@@ -120,6 +120,7 @@ fn yield_from_exit() -> ExitSnapshot {
         dict_get_miss: false,
         speculated: false,
         declined: false,
+        branch: false,
         top: TOP,
         frames: Vec::new(),
         entries: Vec::new(),

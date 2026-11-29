@@ -186,6 +186,9 @@ pub struct ExitSnapshot {
     /// This guard exits when a helper declined (returned `MISSING`) for inputs it would decline
     /// again: a side trace started at it records the same call (`SNAP_DECLINED`).
     pub declined: bool,
+    /// This guard tests a branch's outcome; the exit resumes on the path the trace did not take
+    /// (`SNAP_BRANCH`).
+    pub branch: bool,
     /// The highest slot extent (exclusive) over all frames, relative to the loop BASE.
     pub top: u32,
     /// Inlined frames, outermost first (none at depth 0).

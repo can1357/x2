@@ -242,7 +242,7 @@ pub(super) fn exc_match(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 /// exits): the test has no effect, so an exit goes on there instead of evaluating it again.
 fn branch_snapshot(rec: &mut Recorder, insn: &Insn, taken: bool) -> RecResult<()> {
     let other = if taken { insn.next } else { insn.target() };
-    rec.take_snapshot(other, 0)?;
+    rec.take_snapshot(other, crate::ir::snap::SNAP_BRANCH)?;
     rec.needsnap = false;
     Ok(())
 }

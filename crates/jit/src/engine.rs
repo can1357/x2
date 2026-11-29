@@ -4753,11 +4753,14 @@ impl Engine {
             }
         }
         let root = trace.root();
+        // A branch exit's side is another path through the body, not one more variant of the
+        // access at its site; the tree budgets below bound those.
         // Restored generator exits start at the consumer, not the inner guard. They
         // have their own chain accounting and retirement below.
         // An outermost exit resumes in the loop frame, published at the thread's BASE.
         // SAFETY: the exit restored that frame before calling here.
         let site_full = snapshot.generators.is_empty()
+            && !snapshot.branch
             && if snapshot.frames.is_empty() {
                 unsafe { Self::site_full(root, trace.code, (resume, 0), vm.rt.thread().base) }
             } else {

@@ -203,6 +203,7 @@ impl Fixture {
             dict_get_miss: false,
             speculated: false,
             declined: false,
+            branch: false,
             top: 3,
             frames: Vec::new(),
             entries: vec![
@@ -255,6 +256,7 @@ impl Fixture {
             dict_get_miss: false,
             speculated: false,
             declined: false,
+            branch: false,
             top: code.framesize() as u32,
             frames: Vec::new(),
             entries: Vec::new(),
@@ -780,6 +782,7 @@ fn link_polls_resume_the_destination_in_its_own_frame_without_claiming_its_slot(
             dict_get_miss: false,
             speculated: false,
             declined: false,
+            branch: false,
             top: 3,
             frames: Vec::new(),
             entries: Vec::new(),
@@ -981,6 +984,7 @@ fn exits_materialise_sunk_objects() {
             dict_get_miss: false,
             speculated: false,
             declined: false,
+            branch: false,
             top: 3,
             frames: Vec::new(),
             entries: vec![

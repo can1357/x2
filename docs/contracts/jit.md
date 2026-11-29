@@ -635,7 +635,11 @@ now; a loop that runs past 4056 passes during an import is traced.
   distinguished by code address and inlined-frame depth, so recursion unrolled to several
   depths gets a budget per depth). Return links of an outermost frame returning into its own
   code are exempt: recursion needs one per self-call (PLB binarytrees' `createTree` returns
-  into both its calls and `main`; capped, it ran 2.7× slower). Unlinking a side does not refund the budget. A
+  into both its calls and `main`; capped, it ran 2.7× slower). So are exits of a branch's
+  outcome guard (`SNAP_BRANCH`, `ExitSnapshot::branch`): each side is another path through the
+  body, not one more variant of an access at the site, and the tree budgets bound them; capped,
+  the third path of a numeric branch resumed the interpreter for good. Unlinking a side does
+  not refund the budget. A
   side starting at a JS dictionary's `JS_GET_PROP`, `JS_GET_ELEM`, or `JS_LOAD_METHOD`
   already took an exit there, so even the first side reads a string-keyed own data
   property without specializing its layout: a plain-dict probe, or a descriptor-aware
