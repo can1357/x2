@@ -21,6 +21,7 @@ mod brotli;
 mod bun_test_native;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod bun_secrets;
+mod standalone;
 mod transpiler;
 pub(crate) mod call_errors;
 pub mod buffers;
@@ -1839,6 +1840,9 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
         && let Some(module) = node::module(vm_of(rt), name)
     {
         return module;
+    }
+    if spec == "internal:standalone" {
+        return standalone::module(vm_of(rt));
     }
     if spec == "internal:transpiler" {
         return transpiler::module(vm_of(rt));

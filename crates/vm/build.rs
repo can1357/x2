@@ -77,6 +77,16 @@ fn main() {
     println!("cargo:rustc-env=X2_BUILD_STDLIB={runtime_stdlib}");
     let root = Path::new(&manifest).join(ROOT);
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"));
+    if matches!(env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("macos" | "linux")) {
+        println!("cargo:rerun-if-changed=standalone_stdlib.py");
+        let packed = Command::new(executable.trim()).args(["-I", "standalone_stdlib.py", directory])
+            .arg(&out).output().expect("pack standalone JS runtime library");
+        assert!(packed.status.success(), "standalone library: {}", String::from_utf8_lossy(&packed.stderr));
+        let info = String::from_utf8(packed.stdout).expect("standalone library info");
+        let (size, digest) = info.trim().split_once(' ').expect("size and digest");
+        println!("cargo:rustc-env=X2_STANDALONE_LIB_SIZE={size}");
+        println!("cargo:rustc-env=X2_STANDALONE_LIB_ID={digest}");
+    }
     build_frozen_bootstrap(Path::new(directory), &out);
     build_startup_modules(Path::new(directory), &out);
     if emscripten {
@@ -149,7 +159,11 @@ fn link_openssl() {
             println!("cargo:rustc-link-search=native={directory}");
         }
     }
-    println!("cargo:rustc-link-lib=crypto");
+    let static_crypto = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") &&
+        flags.ldflags.iter().filter_map(|flag| flag.strip_prefix("-L"))
+            .map(|dir| Path::new(dir).join("libcrypto.a"))
+            .any(|path| path.is_file() && has_target_architecture(&path));
+    println!("cargo:rustc-link-lib={}crypto", if static_crypto { "static=" } else { "" });
     println!("cargo:rustc-cfg=x2_openssl");
 }
 

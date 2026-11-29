@@ -340,6 +340,12 @@ access or Python equality use the shared semantic comparator. `bun:test`
 still interprets asymmetric matchers. Run `target/release/x2 bench/bun_deep_equals.js`
 to time equal and late-unequal pairs without including object construction.
 
+`Bun.build` can minify JavaScript, run per-build JS plugins, split ESM entry points and
+dynamic imports, bundle CSS Modules and HTML entry points, and emit Wasm as a binary asset.
+`compile` targets the running x2 platform on macOS and Linux; it does not produce another
+platform's executable or JavaScriptCore bytecode. JS plugins support virtual namespaces and
+deferred loads, not native `onBeforeParse` add-ons. This is not a full Bun bundler conformance claim.
+
 Milestones e and f depend on P7's socket reactor; g is a bundler implementation and the single
 largest work item in this roadmap. Of e, `Bun.serve` runs over `node:http` on that reactor:
 `fetch`/`error` handlers, streamed request and response bodies, `idleTimeout`, Unix sockets and

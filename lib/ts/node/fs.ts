@@ -18,6 +18,7 @@ import * as errno from "py:errno";
 import * as os from "py:os";
 import * as posix from "py:posix";
 import * as sys from "py:sys";
+import { directoryEntries, embedded, type EmbeddedStore } from "internal:bun/embedded";
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { dirname, resolve as resolvePath } from "node:path";
@@ -286,7 +287,11 @@ function readFileOptions(options: Dynamic): Dynamic {
 
 export function readFileSync(file: PathLike | number, options?: Dynamic): Dynamic {
 	const { encoding, flag } = readFileOptions(options);
-	const fd = isFd(file) ? (file as number) : openFd(toPath(file), flagsOf(flag, "r"), 0o666);
+	const path = isFd(file) ? undefined : toPath(file);
+	const asset = path === undefined ? undefined : embedded?.get(path);
+	if (asset) return readEmbedded(asset, encoding);
+	if (path !== undefined && directoryEntries(path)) uvException(builtins.OSError(errno.EISDIR, "Is a directory"), "read", path);
+	const fd = path === undefined ? file as number : openFd(path, flagsOf(flag, "r"), 0o666);
 	try {
 		return decode(readAll(fd), encoding);
 	} catch (e) {
@@ -294,6 +299,12 @@ export function readFileSync(file: PathLike | number, options?: Dynamic): Dynami
 	} finally {
 		if (!isFd(file)) posix.close(fd);
 	}
+}
+
+function readEmbedded(asset: EmbeddedStore, encoding: Dynamic): string | Buffer {
+	const bytes = asset.readSync(0, asset.size);
+	const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	return encoding == null || encoding === "buffer" ? buffer : buffer.toString(encoding);
 }
 
 export function writeFileSync(file: PathLike | number, data: Dynamic, options?: Dynamic): void {
@@ -365,7 +376,9 @@ export function readSync(fd: number, buffer: Dynamic, offsetOrOptions?: Dynamic,
 
 export function existsSync(path: PathLike): boolean {
 	try {
-		posix.stat(toPath(path));
+		const file = toPath(path);
+		if (embedded?.has(file) || directoryEntries(file)) return true;
+		posix.stat(file);
 		return true;
 	} catch {
 		return false;
@@ -374,6 +387,10 @@ export function existsSync(path: PathLike): boolean {
 
 export function accessSync(path: PathLike, mode = F_OK): void {
 	const file = toPath(path);
+	if (embedded?.has(file) || directoryEntries(file)) {
+		if ((mode & (directoryEntries(file) ? W_OK : ~R_OK)) === 0) return;
+		uvException(builtins.OSError(errno.EACCES, "Permission denied"), "access", file);
+	}
 	if (posix.access(file, mode)) return;
 	try {
 		posix.stat(file);
@@ -441,6 +458,8 @@ export class Dirent {
 
 /** A single directory in libuv order; names alone never require type information. */
 function listDirectory(dir: string, typed: boolean): Dynamic[] {
+	const entries = directoryEntries(dir);
+	if (entries) return typed ? entries : entries.map(([name]) => name);
 	try {
 		return typed ? readTypedDirectory(dir) : builtins.sorted(posix.listdir(dir));
 	} catch (e) {
@@ -565,9 +584,16 @@ class BigIntStats extends StatsFields<bigint> {
 		this.birthtimeMs = this.birthtimeNs / 1000000n;
 	}
 }
+function embeddedStat(asset?: EmbeddedStore) {
+	return { st_dev: 0, st_ino: 0, st_mode: asset ? S_IFREG | 0o644 : S_IFDIR | 0o755, st_nlink: 0, st_uid: 0, st_gid: 0, st_rdev: 0,
+		st_size: asset?.size ?? 0, st_blksize: 0, st_blocks: 0, st_atime_ns: 0, st_mtime_ns: 0, st_ctime_ns: 0 };
+}
+
 /** `stat`/`lstat` of `path`; with `throwIfNoEntry: false` a missing entry is `undefined`. */
 function statWith(syscall: "stat" | "lstat", path: PathLike, options?: Dynamic): Stats | undefined {
 	const file = toPath(path);
+	const asset = embedded?.get(file);
+	if (asset || directoryEntries(file)) return new Stats(embeddedStat(asset));
 	try {
 		return new Stats(syscall === "stat" ? posix.stat(file) : posix.lstat(file));
 	} catch (e) {
@@ -870,7 +896,11 @@ function readFileAsync(file: PathLike | Descriptor, options?: Dynamic): Promise<
 		return submit("readAll", fd).catch((e: unknown) => uvException(e, "read"));
 	};
 	if (typeof file === "number") validateFd(file);
-	const pending = isDescriptor(file) ? read(file) : withFile(toPath(file), flagsOf(flag, "r"), 0o666, read);
+	const path = isDescriptor(file) ? undefined : toPath(file);
+	const asset = path === undefined ? undefined : embedded?.get(path);
+	if (asset) return Promise.resolve(readEmbedded(asset, encoding));
+	if (path !== undefined && directoryEntries(path)) uvException(builtins.OSError(errno.EISDIR, "Is a directory"), "read", path);
+	const pending = path === undefined ? read(file as Descriptor) : withFile(path, flagsOf(flag, "r"), 0o666, read);
 	return pending.then((bytes: Dynamic) => {
 		checkAborted(signal);
 		return decode(bytes, encoding);
@@ -931,7 +961,7 @@ async function scanTree(root: string, encoding: Dynamic, withFileTypes: boolean,
 	for (let next = 0; next < pending.length; next++) {
 		const relative = pending[next];
 		const dir = relative === "" ? root : os.path.join(root, relative);
-		const entries: Dynamic = await submit("readdir", dir).catch((e: unknown) => uvException(e, "scandir", dir));
+		const entries: Dynamic = directoryEntries(dir) ?? await submit("readdir", dir).catch((e: unknown) => uvException(e, "scandir", dir));
 		for (const [name, mode] of entries) {
 			const entry = relative === "" ? name : os.path.join(relative, name);
 			const type = withFileTypes || recursive ? direntType(mode) : UV_DIRENT_UNKNOWN;
@@ -953,6 +983,11 @@ function statFile(file: string, follow: boolean, options?: Dynamic): Promise<Sta
 	const bigint = statBigInt(options);
 	const required = options?.throwIfNoEntry;
 	if (required !== undefined) validateBoolean(required, "options.throwIfNoEntry");
+	const asset = embedded?.get(file);
+	if (asset || directoryEntries(file)) {
+		const st = embeddedStat(asset);
+		return Promise.resolve(bigint ? new BigIntStats(st) : new Stats(st));
+	}
 	return submit("stat", file, follow).then(
 		(st: Dynamic) => bigint ? new BigIntStats(st) : new Stats(st),
 		(e: unknown) => {
@@ -1113,6 +1148,10 @@ function accessAsync(path: PathLike, mode = F_OK): Promise<void> {
 	const file = toPath(path);
 	mode ??= F_OK;
 	validateInt32(mode, "mode", 0, 7);
+	if (embedded?.has(file) || directoryEntries(file)) {
+		if ((mode & (directoryEntries(file) ? W_OK : ~R_OK)) !== 0) uvException(builtins.OSError(errno.EACCES, "Permission denied"), "access", file);
+		return Promise.resolve();
+	}
 	return submit("access", file, mode).catch((e: unknown) => uvException(e, "access", file));
 }
 

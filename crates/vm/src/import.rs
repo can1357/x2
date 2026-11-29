@@ -69,6 +69,10 @@ struct Stdlib {
 
 /// The process's [`Stdlib`].
 static STDLIB: LazyLock<Stdlib> = LazyLock::new(|| {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(library) = crate::standalone::library() {
+        return Stdlib { path: library.to_path_buf(), frozen_bootstrap: true };
+    }
     resolve_stdlib(
         std::env::var_os("X2_STDLIB"),
         crate::program::install(),

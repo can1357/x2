@@ -1,5 +1,7 @@
 //! `internal:transpiler`: the native frontend behind `Bun.Transpiler.transformSync`.
 
+mod css;
+
 use abi::{Thread, Value};
 use objects::dict::{self, Dict};
 use objects::string::Str;
@@ -18,13 +20,19 @@ static BUNDLE_SIG: NativeSig = NativeSig {
     entry: bundle_typed as *const (), thread: true, args: &[SigArg::Value; 7], ret: SigRet::Value,
     effects: SigEffects::READS.union(SigEffects::ALLOCATES).union(SigEffects::THROWS),
 };
+static MINIFY_SIG: NativeSig = NativeSig {
+    entry: minify_typed as *const (), thread: true, args: &[SigArg::Value; 2], ret: SigRet::Value,
+    effects: SigEffects::READS.union(SigEffects::ALLOCATES).union(SigEffects::THROWS),
+};
 static RESOLVE_BUILD_SIG: NativeSig = NativeSig {
     entry: resolve_build_typed as *const (), thread: true, args: &[SigArg::Value; 5], ret: SigRet::Value,
     effects: SigEffects::READS.union(SigEffects::ALLOCATES).union(SigEffects::THROWS),
 };
 static FUNCTIONS: &[MethodDef] = &[
+    css::PREPARE,
     MethodDef::method("transform", NativeFn::Positional { min: 6, max: 6, f: transform }).with_sig(&SIG),
     MethodDef::method("prepareBundle", NativeFn::Positional { min: 7, max: 7, f: bundle }).with_sig(&BUNDLE_SIG),
+    MethodDef::method("minifyBundle", NativeFn::Positional { min: 2, max: 2, f: minify }).with_sig(&MINIFY_SIG),
     MethodDef::method("resolveBuild", NativeFn::Positional { min: 5, max: 5, f: resolve_build }).with_sig(&RESOLVE_BUILD_SIG),
 ];
 
@@ -71,6 +79,20 @@ fn bundle(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let (dialect, jsx) = options(rt, args)?;
     let result = ts::emit_js::prepare_bundle(&borrowed_rust_text(&source), dialect, jsx.as_ref(), &borrowed_rust_text(&defines));
     new_str(rt,&result)
+}
+
+fn minify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    let Some(source) = Gc::<Str>::exact(args[0]) else { return Err(type_error(rt, "expected JavaScript source text")); };
+    let flags = args[1];
+    if !flags.is_int() || !(0..32).contains(&flags.as_int()) { return Err(type_error(rt, "invalid minification flags")); }
+    let result = ts::emit_js::minify_bundle(&borrowed_rust_text(&source), flags.as_int() as u8).map_err(|e| syntax_error(rt, e))?;
+    new_str(rt, &result)
+}
+
+extern "C" fn minify_typed(th: *mut Thread, code: Value, flags: Value) -> Value {
+    // SAFETY: the fast-call ABI passes the current mutator's thread, exclusively borrowed during the call.
+    let vm = unsafe { VmThread::from_thread(th) };
+    minify(&mut vm.rt, Value::UNDEFINED, &[code, flags]).unwrap_or(Value::ERR)
 }
 
 fn resolve_build(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {

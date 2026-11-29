@@ -4,6 +4,14 @@ import type { DiagnosticPosition } from "internal:resolve-message";
 
 export type Loader = "js" | "jsx" | "ts" | "tsx" | "json" | "jsonc" | "toml" | "yaml" | "xml" |
 	"file" | "napi" | "wasm" | "text" | "css" | "html" | "empty" | "dataurl" | "base64";
+const loaders: readonly Loader[] = ["js", "jsx", "ts", "tsx", "json", "jsonc", "toml", "yaml", "xml",
+	"file", "napi", "wasm", "text", "css", "html", "empty", "dataurl", "base64"];
+
+/** Validate loader names received from build config or plugin callbacks. */
+export function isBuildLoader(value: unknown): value is Loader {
+	return typeof value === "string" && loaders.some((loader) => loader === value);
+}
+
 export type Kind = "entry-point" | "chunk" | "asset" | "sourcemap" | "bytecode";
 
 export interface BuildArtifact extends Pick<Blob, "arrayBuffer" | "json" | "size" | "slice" | "stream" | "text" | "type"> {

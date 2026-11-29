@@ -489,6 +489,30 @@ pub fn parse_command_line(
     parse_python_command_line(args, env, false)
 }
 
+/// A standalone's arguments belong to its application, including `-e`, `--help`, etc.
+/// # Errors
+/// Returns initialization errors from the runtime command-line configuration.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn standalone_command(filename: String, source: String, args: &[String]) -> Result<Command, CliError> {
+    let mut command_line = vec!["-I".to_owned(), "--".to_owned(), filename.clone()];
+    command_line.extend_from_slice(args);
+    let options = env::var("BUN_OPTIONS").map(|text| shell_split(&text)).unwrap_or_default();
+    let mut flags = BunFlags::default();
+    for arg in options.iter().map(String::as_str).chain(crate::standalone::flags().split('\0')) {
+        match arg {
+            "--version" | "-v" => return Ok(Command::Print("1.4.4\n".to_owned())),
+            "--revision" => return Ok(Command::Print("1.4.4+38afee6c8\n".to_owned())),
+            _ => { flags.take(arg); }
+        }
+    }
+    let mut command = parse_python_command_line(&command_line, &|_| None, true)?;
+    if let Command::Run(invocation) = &mut command {
+        flags.apply(invocation);
+        invocation.target = Target::JsSource { filename, source };
+    }
+    Ok(command)
+}
+
 /// Start the bundled test runner with the same profiling and GC options for its workers.
 fn bun_test_source(flags: BunFlags) -> String {
     let mut source = String::from(
@@ -2405,6 +2429,8 @@ pub fn build_tree() -> Option<&'static BuildTree> {
 /// directory. Relocated executables look beside themselves first, then in their build tree.
 #[cfg(not(target_os = "emscripten"))]
 pub fn dynload_directory() -> Option<PathBuf> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if crate::standalone::library().is_some() { return None; }
     let bases = executable_bases();
     let tree = build_tree();
     if let Some(tree) = tree
@@ -3433,6 +3459,8 @@ pub fn exit_process(vm: &mut VmThread, status: i32) -> ! {
 
 /// Ends a process-owned JS main after guest hooks, streams and statistics have finished.
 pub fn exit_js_process(status: i32) -> ! {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::standalone::cleanup();
     #[cfg(unix)]
     // SAFETY: a null argument flushes all open C stdio streams (including C extension
     // output); guest shutdown is complete and no native exit handlers are required.

@@ -42,18 +42,32 @@ function round64(acc: bigint, word: bigint): bigint {
 }
 
 function xxHash64(input: unknown, seed: unknown = 0): bigint {
-    const bytes = bytesOf(input), s = seed64(seed);
+    return xx64(bytesOf(input), seed64(seed), false);
+}
+
+/** XXH64 over the little-endian u64 size and the payload, without copying the payload. */
+export function buildContentHash(bytes: Uint8Array): bigint {
+    return xx64(bytes, 0n, true);
+}
+
+function xx64(bytes: Uint8Array, s: bigint, prefixed: boolean): bigint {
     const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const length = bytes.length + (prefixed ? 8 : 0);
     let h = s + P5, i = 0;
-    if (bytes.length >= 32) {
+    if (length >= 32) {
         const lanes = [s + P1 + P2, s + P2, s, s - P1];
-        do {
+        if (prefixed) {
+            lanes[0] = round64(lanes[0], BigInt(bytes.length));
+            for (let lane = 1; lane < 4; lane++, i += 8) lanes[lane] = round64(lanes[lane], data.getBigUint64(i, true));
+        }
+        while (i + 32 <= bytes.length) {
             for (let lane = 0; lane < 4; lane++, i += 8) lanes[lane] = round64(lanes[lane], data.getBigUint64(i, true));
-        } while (i + 32 <= bytes.length);
+        }
         h = rotl64(lanes[0], 1n) + rotl64(lanes[1], 7n) + rotl64(lanes[2], 12n) + rotl64(lanes[3], 18n);
         for (const lane of lanes) h = ((h ^ round64(0n, lane)) * P1 + P4) & MASK;
     }
-    h = (h + BigInt(bytes.length)) & MASK;
+    h = (h + BigInt(length)) & MASK;
+    if (prefixed && length < 32) h = (rotl64(h ^ round64(0n, BigInt(bytes.length)), 27n) * P1 + P4) & MASK;
     for (; i + 8 <= bytes.length; i += 8) h = (rotl64(h ^ round64(0n, data.getBigUint64(i, true)), 27n) * P1 + P4) & MASK;
     if (i + 4 <= bytes.length) {
         h = (rotl64(h ^ (BigInt(data.getUint32(i, true)) * P1), 23n) * P2 + P3) & MASK;

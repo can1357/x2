@@ -5,6 +5,7 @@ import * as sys from "py:sys";
 import { closeSync, constants, fstatSync, openSync, promises as fs, statSync, Stats } from "node:fs";
 import * as io from "internal:spawn";
 import { FileSink } from "internal:bun/file-sink";
+import { embedded, standalone } from "internal:bun/embedded";
 import { archiveBytes } from "internal:bun/archive";
 import { systemError } from "internal:bun/errors";
 import { dirname } from "node:path";
@@ -200,13 +201,21 @@ class DiskStore implements BlobStore {
 export function file(pathOrFd: unknown, options: Dynamic = undefined): Blob {
 	const target = targetOf(pathOrFd, false);
 	const explicit = blobTypeOf(options?.type);
-	const type = explicit.type || (typeof target === "string" ? mimeTypeOfFileName(target) : undefined) || "application/octet-stream";
-	const result = createBlobFromStore(new DiskStore(target), 0, UNKNOWN_FILE_SIZE, type);
+	const type = explicit.type || (typeof target === "string" ? mimeTypeOfFileName(target) : undefined);
+	const store = typeof target === "string" ? embedded?.get(target) : undefined;
+	if (store) {
+		const result = createBlobFromStore(store, 0, store.size, type || "");
+		blobInternal(result)!.name = store.path.slice("/$bunfs/root/".length);
+		return result;
+	}
+	const result = createBlobFromStore(new DiskStore(target), 0, UNKNOWN_FILE_SIZE, type || "application/octet-stream");
 	const record = blobInternal(result)!;
 	if (typeof target === "string") record.name = target;
 	if (explicit.type) record.typeKnown = explicit.known;
 	return result;
 }
+
+export const embeddedFiles = standalone ? standalone.assets.map(([path]) => path).sort().map(path => file(path)) : [];
 
 type DestinationRange = { offset: number; length: number };
 

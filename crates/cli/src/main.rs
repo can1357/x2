@@ -174,6 +174,15 @@ fn main() -> ExitCode {
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    match vm::standalone::load() {
+        Ok(Some((name, source))) => return run_program(program::standalone_command(name, source, &args), &raw),
+        Ok(None) => (),
+        Err(error) => {
+            eprintln!("x2: cannot open executable image: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
     if args
         .first()
         .is_some_and(|first| first.starts_with("--dump=") || first == "--parse-throughput")
@@ -201,7 +210,7 @@ fn main() -> ExitCode {
     if args.first().is_some_and(|first| is_wasm_file(first)) {
         return run_wasm(&args);
     }
-    run_program(&args, &raw)
+    run_program(program::parse_command_line(&args, &|name| env::var(name).ok()), &raw)
 }
 
 /// Whether the command-line argument `arg` names a WebAssembly module (`FILE.wasm`).
@@ -286,14 +295,14 @@ fn clear_main_thread_name() {
 
 /// The run mode: parses the command line (`args`, the text of the OS arguments `raw`),
 /// starts an interpreter and runs the target.
-fn run_program(args: &[String], raw: &[OsString]) -> ExitCode {
+fn run_program(command: Result<program::Command, program::CliError>, raw: &[OsString]) -> ExitCode {
     #[cfg(target_vendor = "apple")]
     clear_main_thread_name();
     let program_name = env::args_os().next().map_or_else(
         || "x2".to_owned(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let invocation = match program::parse_command_line(args, &|name| env::var(name).ok()) {
+    let invocation = match command {
         Ok(program::Command::Run(invocation)) => invocation,
         Ok(program::Command::Version(level)) => {
             print!("{}", program::version_text(level));

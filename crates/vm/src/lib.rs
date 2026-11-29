@@ -105,6 +105,8 @@ mod scratch;
 pub mod sha2;
 pub mod slow;
 pub mod source;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod standalone;
 mod stack;
 pub mod stack_sampler;
 pub mod state;

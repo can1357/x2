@@ -920,7 +920,7 @@ fn cache_loop_state(rt: &mut Rt, event_loop: Value, parts: Gc<tuple::Tuple>) -> 
                 keys_version,
                 index,
             } if type_version == version
-                && keys.is_some_and(|seen| seen == INLINE_ONLY || seen == keys_version.into()) =>
+                && keys.is_some_and(|seen| seen == INLINE_ONLY || seen == i64::from(keys_version)) =>
             {
                 keys = Some(i64::from(keys_version));
                 codes[which] = i64::from(index);

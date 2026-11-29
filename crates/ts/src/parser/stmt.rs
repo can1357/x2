@@ -1360,6 +1360,7 @@ impl<'a> Parser<'a> {
         if !matches!(self.peek(), TokenKind::Str(_)) {
             let needs_clause = if self.is_binding_ident(self.peek()) {
                 let (local, _) = self.binding_ident()?;
+                self.minify_mark(self.pos - 1, super::minify::NAME);
                 specifiers.push(ImportSpecifier::Default(local));
                 self.eat(&TokenKind::Comma)
             } else {
@@ -1369,6 +1370,7 @@ impl<'a> Parser<'a> {
                 if self.eat(&TokenKind::Star) {
                     self.expect_ident("as")?;
                     let (local, _) = self.binding_ident()?;
+                    self.minify_mark(self.pos - 1, super::minify::NAME);
                     specifiers.push(ImportSpecifier::Namespace(local));
                 } else if self.at(&TokenKind::LBrace) {
                     elided = self.parse_import_specifiers(&mut specifiers)?;
@@ -1403,6 +1405,7 @@ impl<'a> Parser<'a> {
                 self.typescript_only("type-only specifiers")?;
                 self.advance();
             }
+            let import_index = self.pos;
             let (imported, imported_span, is_string) = self.module_export_name()?;
             let local = if self.eat_ident("as") {
                 self.binding_ident()?.0
@@ -1417,6 +1420,8 @@ impl<'a> Parser<'a> {
             if is_type {
                 elided = true;
             } else {
+                let shorthand = if self.pos == import_index + 1 { super::minify::IMPORT_SHORTHAND } else { 0 };
+                self.minify_mark(self.pos - 1, super::minify::NAME | shorthand);
                 specifiers.push(ImportSpecifier::Named { imported, local });
             }
             if !self.at(&TokenKind::RBrace) {

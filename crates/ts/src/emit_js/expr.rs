@@ -101,10 +101,12 @@ impl Printer<'_> {
                 }
             }
             Expr::Call { callee, args, optional, .. } => {
-                self.link_require(callee, args);
                 let init = self.super_init.filter(|_| matches!(callee, Expr::Super(_)));
                 if init.is_some() { self.put("("); }
-                self.expr(callee); if *optional { self.put("?."); } self.args(args);
+                if self.link_require(callee, args) {
+                    if args.len() == 1 { return; }
+                } else { self.expr(callee); }
+                if *optional { self.put("?."); } self.args(args);
                 if let Some(id) = init { self.put(", "); self.super_init_name(id); self.put("())"); }
             }
             Expr::New { callee, args, .. } => { self.put("new ("); self.expr(callee); self.put(")"); self.args(args); }
@@ -121,8 +123,10 @@ impl Printer<'_> {
             Expr::NewTarget(_) => self.put("new.target"),
             Expr::ImportMeta(_) => { self.link_import_meta(); self.put("import.meta"); }
             Expr::ImportCall(source,opts,_) => {
-                self.link_dynamic(source);
-                self.put("import("); self.expr(source); if let Some(opts) = opts {
+                if self.link_dynamic(source, opts.is_none()) {
+                    if opts.is_none() { return; }
+                } else { self.put("import"); }
+                self.put("("); self.expr(source); if let Some(opts) = opts {
                     self.put(", "); self.expr(opts); } self.put(")");
             }
             Expr::PrivateIn { name, right, .. } => { self.put("(#"); self.put(name); self.put(" in "); self.expr(right); self.put(")"); }

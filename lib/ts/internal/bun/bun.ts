@@ -25,7 +25,8 @@ import { bunInspect, bunInspectTable } from "internal:bun/inspect";
 import { CryptoHasher } from "internal:bun/crypto-hasher";
 import { stringWidth, stripANSI } from "internal:bun/display";
 import { deepEquals } from "internal:runtime";
-import { file, stderr, stdin, stdout, write } from "internal:bun/files";
+import { embeddedFiles, file, stderr, stdin, stdout, write } from "internal:bun/files";
+import { standalone } from "internal:bun/embedded";
 import { Glob } from "internal:bun/glob";
 import { hash } from "internal:bun/hash";
 import { Image } from "internal:bun/image";
@@ -59,6 +60,7 @@ export const version_with_sha = `v${version} (${revision.slice(0, 9)})`;
 export const JSONC = { parse(input: unknown) { return parseJSONC(input); } };
 export const argv: string[] = process.argv;
 export const env = process.env;
+export const isStandaloneExecutable = standalone !== undefined;
 /** The working directory when `Bun` was first read (Bun's lazily cached `top_level_dir`, which `process.chdir` moves). */
 export const cwd: string = process.cwd();
 export const isMainThread: boolean = workers.context() === null && threading.get_ident() === threading.main_thread().ident;
@@ -175,7 +177,7 @@ function getMain(): unknown {
 
 export {
 	$, Archive, build, connect, Cookie, CookieMap, CryptoHasher, deepEquals, deflateSync,
-	escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, Image, inflateSync,
+	embeddedFiles, escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, Image, inflateSync,
 	JSONL, listen, markdown, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
 	resolveSync, secrets, semver, serve, sha, SHA1, SHA256, spawn, spawnSync, SQL, sql, sql as postgres,
 	stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, wrapAnsi, write,
@@ -201,6 +203,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["TOML", value(true, true, TOML)],
 	["YAML", value(true, true, YAML)],
 	["Transpiler", value(true, true, Transpiler)],
+	["embeddedFiles", value(true, true, embeddedFiles)],
 	["argv", value(true, true, argv)],
 	["build", value(true, true, build)],
 	["connect", value(true, true, connect)],
@@ -219,6 +222,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["inflateSync", value(true, true, inflateSync)],
 	["inspect", value(true, true, inspect)],
 	["isMainThread", value(false, true, isMainThread)],
+	["isStandaloneExecutable", value(false, true, isStandaloneExecutable)],
 	["listen", value(true, true, listen)],
 	[
 		"main",

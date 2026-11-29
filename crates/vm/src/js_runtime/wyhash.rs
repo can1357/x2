@@ -1,4 +1,4 @@
-//! Bun.hash's final4 Wyhash. The package-cache manifest uses a different (legacy) algorithm.
+//! Bun uses final4 for `Bun.hash`, v1.1 for the install cache and scoped CSS identifiers.
 
 use abi::Value;
 use objects::string::{self, Str};
@@ -29,6 +29,36 @@ const P0: u64 = 0xa0761d6478bd642f;
 const P1: u64 = 0xe7037ed1a0b428db;
 const P2: u64 = 0x8ebc6af09c88c6e3;
 const P3: u64 = 0x589965cc75374cc3;
+
+/// Legacy Wyhash v1.1, with the swapped-word tail used by Bun's package and CSS hashes.
+pub(super) fn legacy_hash(input: &[u8]) -> u64 {
+    const P4: u64 = 0x1d8e4e27c47d124f;
+    fn tail(mut b: &[u8]) -> u64 {
+        let mut n = 0u64;
+        while let Some((v, rest)) = b.split_first_chunk::<4>() { n = (n << 32) | u64::from(u32::from_le_bytes(*v)); b = rest; }
+        if let Some((v, rest)) = b.split_first_chunk::<2>() { n = (n << 16) | u64::from(u16::from_le_bytes(*v)); b = rest; }
+        if let Some(&v) = b.first() { n = (n << 8) | u64::from(v); }
+        n
+    }
+    let mut seed = 0;
+    let mut blocks = input.chunks_exact(32);
+    for block in &mut blocks {
+        let mut words = block.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w));
+        let [a,b,c,d] = std::array::from_fn(|_| words.next().expect("four words per block"));
+        seed = mix(a ^ seed ^ P0, b ^ seed ^ P1) ^ mix(c ^ seed ^ P2, d ^ seed ^ P3);
+    }
+    let rem = blocks.remainder();
+    if !rem.is_empty() {
+        let mut result = 0;
+        for (i, part) in rem.chunks(16).enumerate() {
+            let (a, b) = part.split_at(part.len().min(8));
+            let (p, q) = if i == 0 { (P0, P1) } else { (P2, P3) };
+            result ^= mix(seed ^ p ^ tail(a), seed ^ q ^ if b.is_empty() { P4 } else { tail(b) });
+        }
+        seed = result;
+    }
+    mix(seed ^ input.len() as u64, P4)
+}
 
 #[inline]
 fn mix(a: u64, b: u64) -> u64 {

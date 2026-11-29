@@ -12,12 +12,19 @@ pub(super) const GENERATED: i64 = -1;
 
 pub(super) struct Link<'a> {
     top: HashSet<scope::BindingId>,
-    marks: Vec<(usize, i64)>,
+    marks: Vec<(usize, Mark)>,
     requests: Vec<([u32; 2], &'static str, Option<String>)>,
     names: Vec<(scope::BindingId, String)>,
     defines: Vec<&'a str>,
     bad_write: Option<Span>,
     import_meta: bool,
+    pub(super) runtime_require: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Mark {
+    Binding(i64),
+    Request { index: usize, whole: bool },
 }
 
 /// Parses and prints a module, returning the binding sites and linking records as JSON.
@@ -50,12 +57,13 @@ fn prepare(source: &str, dialect: Dialect, jsx: Option<&JsxOptions>, defines: &s
     let mut p = Printer::new(source, &table, source.len(), &mut prefix);
     p.link = Some(Link {
         top: root.body_bindings.iter().copied().collect(), marks: Vec::new(), requests: Vec::new(),
-        names: Vec::new(), defines: defines.lines().collect(), bad_write: None, import_meta: false,
+        names: Vec::new(), defines: defines.lines().collect(), bad_write: None, import_meta: false, runtime_require: false,
     });
     let mut json = String::from("{\"dependencies\":[");
     let mut exports = Vec::new();
     let mut deps = 0;
     let mut lines = Vec::new();
+    let mut pure = Vec::new();
     let mut shebang = None;
     if source.starts_with("#!") { shebang = source.lines().next(); }
     let exported_locals: HashSet<_> = program.body.iter().flat_map(|stmt| match stmt {
@@ -138,6 +146,7 @@ fn prepare(source: &str, dialect: Dialect, jsx: Option<&JsxOptions>, defines: &s
             _ => p.stmt(stmt),
         }
         if p.out.len() != before {
+            if let Some(id) = removable_binding(stmt, &table) { pure.push((lines.len(), id)); }
             lines.push((before, span.line));
             p.put("\n");
         }
@@ -162,10 +171,19 @@ fn prepare(source: &str, dialect: Dialect, jsx: Option<&JsxOptions>, defines: &s
         let mut start = at;
         while let Some((offset, id)) = marks.next_if(|&(offset, _)| offset < end) {
             if start < offset { json.push(','); write_string(&mut json, &p.out[start..offset]); }
-            write!(json, ",{id}").unwrap(); start = offset;
+            match id {
+                Mark::Binding(id) => write!(json, ",{id}").unwrap(),
+                Mark::Request { index, whole } => write!(json, ",[{index},{whole}]").unwrap(),
+            }
+            start = offset;
         }
         if start < end { json.push(','); write_string(&mut json, &p.out[start..end]); }
         json.push(']');
+    }
+    json.push_str("],\"pure\":[");
+    for (i, (row, id)) in pure.into_iter().enumerate() {
+        separator(&mut json, i == 0);
+        write!(json, "[{row},{id}]").unwrap();
     }
     json.push_str("],\"names\":[");
     for (i, (id, name)) in link.names.into_iter().enumerate() {
@@ -178,11 +196,28 @@ fn prepare(source: &str, dialect: Dialect, jsx: Option<&JsxOptions>, defines: &s
         json.push('['); write_string(&mut json, kind); json.push(','); optional_string(&mut json, name.as_deref());
         write!(json, ",{},{}]", position[0], position[1]).unwrap();
     }
-    write!(json, "],\"async\":{},\"requires\":{},\"meta\":{},\"cjs\":{},\"shebang\":", root.is_async, table.names_require, link.import_meta,
+    write!(json, "],\"async\":{},\"requires\":{},\"meta\":{},\"cjs\":{},\"shebang\":", root.is_async, link.runtime_require, link.import_meta,
         table.needs_commonjs_wrapper && !program.has_export && deps == 0).unwrap();
     optional_string(&mut json, shebang);
     json.push('}');
     Ok(json)
+}
+
+// A false negative costs bytes; a false positive discards initialization effects.
+fn removable_binding(stmt: &Stmt<'_>, table: &scope::ScopeTable<'_>) -> Option<usize> {
+    fn inert(expr: &Expr<'_>) -> bool {
+        matches!(expr, Expr::Null(..) | Expr::Undefined(..) | Expr::Bool(..) | Expr::Int(..) | Expr::Float(..) |
+            Expr::BigInt(..) | Expr::Str(..) | Expr::Arrow { .. } | Expr::FuncExpr(..))
+    }
+    match stmt {
+        Stmt::Export(ExportDecl::Named { decl: Some(decl), .. }, _) => removable_binding(decl, table),
+        Stmt::Export(ExportDecl::DefaultExpr(e), _) if inert(e) => Some(table.bindings.len()),
+        Stmt::Export(ExportDecl::DefaultFunc(f), _) => Some(f.name.and_then(|_| table.decls.get(f.span.start)).unwrap_or(table.bindings.len())),
+        Stmt::FuncDecl(f) => table.decls.get(f.span.start),
+        Stmt::VarDecl { decls: [d], .. } if d.init.as_ref().is_none_or(inert) =>
+            if let Pattern::Ident(_, span) = &d.pat { table.refs.get(span.start) } else { None },
+        _ => None,
+    }
 }
 
 fn separator(out: &mut String, first: bool) { if !first { out.push(','); } }
@@ -237,7 +272,7 @@ impl Printer<'_> {
 
     pub(super) fn mark(&mut self, id: i64) -> bool {
         if let Some(link) = &mut self.link {
-            link.marks.push((self.out.len(), id));
+            link.marks.push((self.out.len(), Mark::Binding(id)));
             true
         } else { false }
     }
@@ -256,24 +291,29 @@ impl Printer<'_> {
         self.mark(id as i64); self.params(params); self.block(body);
     }
 
-    fn request(&mut self, kind: &'static str, arg: &Expr<'_>) {
-        let Some(link) = &mut self.link else { return; };
+    fn request(&mut self, kind: &'static str, arg: &Expr<'_>, whole: bool) -> bool {
+        let Some(link) = &mut self.link else { return false; };
         let span = arg.span();
         let name = if let Expr::Str(s, _) = arg { s.as_str().map(str::to_owned) } else { None };
+        let marked = name.is_some();
+        if marked {
+            link.marks.push((self.out.len(), Mark::Request { index: link.requests.len(), whole }));
+        }
         link.requests.push(([span.line, span.col], kind, name));
+        marked
     }
 
-    pub(super) fn link_dynamic(&mut self, arg: &Expr<'_>) { self.request("dynamic-import", arg); }
+    pub(super) fn link_dynamic(&mut self, arg: &Expr<'_>, whole: bool) -> bool { self.request("dynamic-import", arg, whole) }
 
-    pub(super) fn link_require(&mut self, callee: &Expr<'_>, args: &[CallArg<'_>]) {
+    pub(super) fn link_require(&mut self, callee: &Expr<'_>, args: &[CallArg<'_>]) -> bool {
         let (callee, kind) = match callee {
             Expr::Member { object, prop: MemberProp::Ident("resolve"), .. } => (*object, "require-resolve"),
             _ => (callee, "require-call"),
         };
         if matches!(callee, Expr::Ident("require", span) if self.table.refs.get(span.start).is_none()) &&
             let Some(CallArg::Expr(arg)) = args.first() {
-            self.request(kind, arg);
-        }
+            self.request(kind, arg, args.len() == 1)
+        } else { false }
     }
 
     fn matches_define(&self, expr: &Expr<'_>, name: &str) -> bool {

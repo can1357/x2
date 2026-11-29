@@ -12,6 +12,7 @@
 
 mod expr;
 mod jsx;
+pub(crate) mod minify;
 mod stmt;
 mod types;
 
@@ -254,6 +255,7 @@ struct Checkpoint {
     pos: usize,
     cover_init: usize,
     value_refs: usize,
+    minify_marks: usize,
 }
 
 /// The parser state.
@@ -309,6 +311,8 @@ struct Parser<'a> {
     /// JSX elements to lower, or failed element starts to diagnose.
     jsx: Option<jsx::JsxState<'a>>,
     output_attributes: Option<Vec<Span>>,
+    // Only the final bundle pass needs token roles; ordinary parses never allocate this list.
+    minify_marks: Option<Vec<(usize, u8)>>,
 }
 
 impl<'a> Parser<'a> {
@@ -339,6 +343,7 @@ impl<'a> Parser<'a> {
             has_export: false,
             top_level_return: None,
             output_attributes: None,
+            minify_marks: None,
             jsx_enabled: false,
             jsx: None,
         }
@@ -503,12 +508,16 @@ impl<'a> Parser<'a> {
         self.error_here(format!("unexpected {}", self.peek()))
     }
 
+    fn minify_mark(&mut self, index: usize, role: u8) {
+        if let Some(marks) = &mut self.minify_marks { marks.push((index, role)); }
+    }
+
     /// Consumes a statement-terminating `;`, or accepts its automatic insertion.
     fn expect_semi(&mut self) -> PResult<()> {
-        if self.eat(&TokenKind::Semi)
-            || matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
-            || self.newline_before()
-        {
+        if self.eat(&TokenKind::Semi) || matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+            Ok(())
+        } else if self.newline_before() {
+            self.minify_mark(self.pos, minify::ASI);
             Ok(())
         } else {
             Err(self.error_here(format!("expected `;`, found {}", self.peek())))
@@ -522,6 +531,7 @@ impl<'a> Parser<'a> {
             pos: self.pos,
             cover_init: self.cover_init.len(),
             value_refs: self.value_refs.len(),
+            minify_marks: match &self.minify_marks { Some(marks) => marks.len(), None => 0 },
         }
     }
 
@@ -529,6 +539,7 @@ impl<'a> Parser<'a> {
         self.set_pos(checkpoint.pos);
         self.cover_init.truncate(checkpoint.cover_init);
         self.value_refs.truncate(checkpoint.value_refs);
+        if let Some(marks) = &mut self.minify_marks { marks.truncate(checkpoint.minify_marks); }
     }
 
     const fn context(&self) -> Context {

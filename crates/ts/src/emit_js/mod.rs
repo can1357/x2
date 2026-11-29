@@ -13,6 +13,7 @@ mod expr;
 mod stmt;
 
 pub use bundle::prepare_bundle;
+pub use crate::parser::minify::minify_bundle;
 use bundle::{Link, write_string};
 
 /// Transpile one JS/TS file, optionally accepting JSX with the given runtime settings.
@@ -124,6 +125,8 @@ impl Printer<'_> {
                 return;
             }
             if self.linked_binding(Some(id)) { return; }
+        } else if name == "require" && let Some(link) = &mut self.link {
+            link.runtime_require = true;
         }
         self.ident(name);
     }

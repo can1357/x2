@@ -14,6 +14,8 @@ frontend.workspace = true
 gc.workspace = true
 icu.workspace = true
 libc.workspace = true
+lightningcss.workspace = true
+serde_json.workspace = true
 libuv-sys2 = { version = "1.53.1", features = ["skip-pkg-config"] }
 pybi.workspace = true
 num-bigint.workspace = true

@@ -5,6 +5,10 @@ import { builtin } from "internal:modules";
 import type * as BuildLink from "internal:bun/build-link";
 import type { BuildArtifact, BuildMessage, Loader } from "internal:bun/build-artifact";
 import type { ResolveMessage } from "internal:resolve-message";
+import { isBuildLoader } from "internal:bun/build-artifact";
+import type * as PluginHost from "internal:bun/build-plugins";
+import type { BuildPlugin, BuildPlugins } from "internal:bun/build-plugins";
+import type * as Compiler from "internal:bun/build-compile";
 
 export { BuildMessage } from "internal:bun/build-artifact";
 export type { BuildArtifact } from "internal:bun/build-artifact";
@@ -46,7 +50,7 @@ export interface BuildConfig {
 	optimize?: { bytecode?: boolean };
 	check?: boolean;
 	conditions?: string | string[];
-	plugins?: readonly unknown[];
+	plugins?: readonly BuildPlugin[];
 	minify?: boolean | { whitespace?: boolean; syntax?: boolean; identifiers?: boolean; keepNames?: boolean };
 	treeShaking?: boolean;
 	ignoreDCEAnnotations?: boolean;
@@ -93,13 +97,13 @@ export interface Options extends BuildConfig {
 	allowUnresolved: string[];
 	conditionList: string;
 	entryName: string;
+	chunkName: string;
 	assetName: string;
 }
 
-const loaders: readonly string[] = ["js", "jsx", "ts", "tsx", "json", "jsonc", "toml", "yaml", "xml",
-	"file", "napi", "wasm", "text", "css", "html", "empty", "dataurl", "base64"];
-
 let linker: typeof BuildLink | undefined;
+let pluginHost: typeof PluginHost | undefined;
+let compiler: typeof Compiler | undefined;
 
 function stringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every((entry) => typeof entry === "string");
@@ -112,10 +116,16 @@ function unsupported(option: string): never {
 /** Validate on the caller's stack, as Bun does even with throw: false. */
 export function build(config: BuildConfig): Promise<BuildOutput> {
 	if (typeof config !== "object" || config === null) throw invalidArguments("Expected a config object to be passed to Bun.build");
+	const hooks = config.plugins == null ? undefined : (pluginHost ??= builtin("internal:bun/build-plugins")).createBuildPlugins(config);
+	return hooks instanceof Promise ? hooks.then((plugins) => configuredBuild(config, plugins)) : configuredBuild(config, hooks);
+}
+
+function configuredBuild(config: BuildConfig, plugins?: BuildPlugins): Promise<BuildOutput> {
 	if (!stringArray(config.entrypoints) || config.entrypoints.length === 0) {
 		throw invalidArguments("Expected entrypoints to be an array of strings");
 	}
-	const target = config.target ?? "browser";
+	if (config.compile) (compiler ??= builtin("internal:bun/build-compile")).validateCompile(config);
+	const target = config.compile ? "bun" : config.target ?? "browser";
 	if (target !== "browser" && target !== "node" && target !== "bun") throw invalidArguments("Invalid target");
 	const format = config.format ?? "esm";
 	if (format !== "esm" && format !== "cjs" && format !== "iife") throw invalidArguments("Invalid format");
@@ -143,9 +153,10 @@ export function build(config: BuildConfig): Promise<BuildOutput> {
 	}
 	const entryName = (typeof config.naming === "string" ? config.naming : config.naming?.entry) ?? "[dir]/[name].[ext]";
 	const assetName = (typeof config.naming === "object" ? config.naming.asset : undefined) ?? "[name]-[hash].[ext]";
-	if (typeof entryName !== "string" || typeof assetName !== "string") throw invalidArguments("Expected a naming template to be a string");
+	const chunkName = (typeof config.naming === "object" ? config.naming.chunk : undefined) ?? "chunk-[hash].[ext]";
+	if ([entryName, chunkName, assetName].some((name) => typeof name !== "string")) throw invalidArguments("Expected a naming template to be a string");
 	for (const loader in config.loader) {
-		if (Object.hasOwn(config.loader!, loader) && loader && (!loader.startsWith(".") || !loaders.includes(config.loader[loader]))) {
+		if (Object.hasOwn(config.loader!, loader) && loader && (!loader.startsWith(".") || !isBuildLoader(config.loader[loader]))) {
 			throw invalidArguments(`Invalid loader for ${loader}`);
 		}
 	}
@@ -160,14 +171,14 @@ export function build(config: BuildConfig): Promise<BuildOutput> {
 		throw invalidArguments("bytecodeDepth must be a non-negative integer");
 	}
 	if (config.bytecode) unsupported("bytecode");
-	if (config.compile) unsupported("compile");
 	if (config.check) unsupported("check");
-	if (config.splitting) unsupported("splitting");
-	if (config.minChunkSize) throw invalidArguments("minChunkSize requires splitting: true");
-	if (config.plugins?.length) unsupported("plugins");
-	if (config.minify === true || (typeof config.minify === "object" && config.minify !== null &&
-		(config.minify.whitespace || config.minify.syntax || config.minify.identifiers || config.minify.keepNames))) unsupported("minify");
-	if (config.treeShaking) unsupported("treeShaking");
+	if (config.minChunkSize && !config.splitting) throw invalidArguments("minChunkSize requires splitting: true");
+	if (config.minChunkSize !== undefined && (!Number.isSafeInteger(config.minChunkSize) || config.minChunkSize < 0)) {
+		throw invalidArguments("minChunkSize must be a non-negative integer");
+	}
+	if (config.minify !== undefined && typeof config.minify !== "boolean" && (!config.minify || typeof config.minify !== "object")) {
+		throw invalidArguments("Expected minify to be a boolean or object");
+	}
 	const conditions = config.conditions ?? [];
 	if (typeof conditions !== "string" && !stringArray(conditions)) throw invalidArguments("Invalid conditions");
 	const conditionList = typeof conditions === "string" ? conditions : conditions.join("\0");
@@ -181,5 +192,5 @@ export function build(config: BuildConfig): Promise<BuildOutput> {
 	if (config.reactFastRefresh) unsupported("reactFastRefresh");
 	if (config.reactCompiler) unsupported("reactCompiler");
 	const { bundle } = linker ??= builtin("internal:bun/build-link");
-	return bundle({ ...config, target, format, sourcemap, external, allowUnresolved, conditionList, entryName, assetName });
+	return bundle({ ...config, target, format, sourcemap, external, allowUnresolved, conditionList, entryName, assetName, chunkName }, plugins);
 }

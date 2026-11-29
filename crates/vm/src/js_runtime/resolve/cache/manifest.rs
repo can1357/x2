@@ -5,6 +5,7 @@
 use semver::{BuildMetadata, Prerelease, Version};
 
 use super::range::Range;
+use super::legacy_hash;
 
 const MAGIC: &[u8] = b"#!/usr/bin/env bun\nbun-npm-manifest-cache-v0.0.8\n";
 const VERSION: usize = 56;
@@ -55,7 +56,7 @@ fn version(bytes: &[u8], strings: &[u8]) -> Option<Version> {
 }
 
 pub(super) fn select(bytes: &[u8], name: &str, registry: &str, request: &str, cutoff: Option<f64>) -> Option<Version> {
-    if !bytes.starts_with(MAGIC) || integer(bytes, MAGIC.len())? != hash(registry.as_bytes())
+    if !bytes.starts_with(MAGIC) || integer(bytes, MAGIC.len())? != legacy_hash(registry.as_bytes())
         || integer(bytes, MAGIC.len() + 8)? != registry.len() as u64 {
         return None;
     }
@@ -96,38 +97,6 @@ pub(super) fn select(bytes: &[u8], name: &str, registry: &str, request: &str, cu
     best
 }
 
-/// Bun uses legacy Wyhash v1.1 (not `Bun.hash`) for package names and registry URLs.
-pub(super) fn hash(input: &[u8]) -> u64 {
-    const P: [u64; 5] = [0xa0761d6478bd642f, 0xe7037ed1a0b428db, 0x8ebc6af09c88c6e3, 0x589965cc75374cc3, 0x1d8e4e27c47d124f];
-    fn mix(a: u64, b: u64) -> u64 {
-        let product = u128::from(a) * u128::from(b);
-        (product ^ (product >> 64)) as u64
-    }
-    fn tail(mut b: &[u8]) -> u64 {
-        let mut n = 0u64;
-        while let Some((v, rest)) = b.split_first_chunk::<4>() { n = (n << 32) | u64::from(u32::from_le_bytes(*v)); b = rest; }
-        if let Some((v, rest)) = b.split_first_chunk::<2>() { n = (n << 16) | u64::from(u16::from_le_bytes(*v)); b = rest; }
-        if let Some(&v) = b.first() { n = (n << 8) | u64::from(v); }
-        n
-    }
-    let mut seed = 0;
-    let mut blocks = input.chunks_exact(32);
-    for block in &mut blocks {
-        let mut words = block.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w));
-        let [a,b,c,d] = std::array::from_fn(|_| words.next().expect("four words per block"));
-        seed = mix(a ^ seed ^ P[0], b ^ seed ^ P[1]) ^ mix(c ^ seed ^ P[2], d ^ seed ^ P[3]);
-    }
-    let rem = blocks.remainder();
-    if !rem.is_empty() {
-        let mut result = 0;
-        for (i, part) in rem.chunks(16).enumerate() {
-            let (a, b) = part.split_at(part.len().min(8));
-            result ^= mix(seed ^ P[2*i] ^ tail(a), seed ^ P[2*i+1] ^ if b.is_empty() { P[4] } else { tail(b) });
-        }
-        seed = result;
-    }
-    mix(seed ^ input.len() as u64, P[4])
-}
 
 #[cfg(test)]
 mod tests {

@@ -964,6 +964,7 @@ impl<'a> Parser<'a> {
             TokenKind::Await if !self.in_async && self.mode == Mode::Script => Expr::Ident("await", span),
             _ => return None,
         };
+        if matches!(expr, Expr::Bool(..)) { self.minify_mark(self.pos, super::minify::BOOL); }
         self.advance();
         Some(expr)
     }
@@ -1192,6 +1193,7 @@ impl<'a> Parser<'a> {
             return Err(self.error_here(format!("expected `:`, found {}", self.peek())));
         };
         self.note_value_ref(key_index);
+        self.minify_mark(key_index, super::minify::SHORTHAND);
         let value = if self.eat(&TokenKind::Eq) {
             // `{ a = 1 }`: only valid once the literal becomes a pattern.
             let default = self.parse_assignment()?;
@@ -1498,7 +1500,10 @@ impl<'a> Parser<'a> {
                 self.parse_binding_target()?
             } else {
                 match &key {
-                    PropKey::Ident(name) if shorthand => Pattern::Ident(name, prop_start),
+                    PropKey::Ident(name) if shorthand => {
+                        self.minify_mark(self.pos - 1, super::minify::SHORTHAND);
+                        Pattern::Ident(name, prop_start)
+                    }
                     _ => return Err(self.error_here(format!("expected `:`, found {}", self.peek()))),
                 }
             };

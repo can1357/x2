@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use semver::Version;
 
 use super::{Json, Probes, package_json};
+use super::super::wyhash::legacy_hash;
 use config::{Config, Mode};
 
 mod config;
@@ -73,11 +74,11 @@ pub(super) fn package_dir(pass: &mut Probes, specifier: &str, importer: &str) ->
         }
     }
     let registry = config.registry(name).trim_end_matches('/');
-    let name_hash = manifest::hash(name.as_bytes());
+    let name_hash = legacy_hash(name.as_bytes());
     let manifest_path = if registry == config::NPM {
         format!("{name_hash:016x}.npm")
     } else {
-        format!("{name_hash:016x}-{:016x}.npm", manifest::hash(registry.as_bytes()))
+        format!("{name_hash:016x}-{:016x}.npm", legacy_hash(registry.as_bytes()))
     };
     let bytes = std::fs::read(config.dir.join(manifest_path)).ok()?;
     let cutoff = if config.minimum_age_ms > 0.0 && !config.excludes.iter().any(|n| n == name) {
@@ -90,8 +91,8 @@ pub(super) fn package_dir(pass: &mut Probes, specifier: &str, importer: &str) ->
 fn installed(config: &Config, name: &str, version: &Version) -> Option<PathBuf> {
     use std::fmt::Write;
     let mut folder = format!("{name}@{}.{}.{}", version.major, version.minor, version.patch);
-    if !version.pre.is_empty() { write!(folder, "-{:x}", manifest::hash(version.pre.as_bytes())).ok()?; }
-    if !version.build.is_empty() { write!(folder, "+{:016X}", manifest::hash(version.build.as_bytes())).ok()?; }
+    if !version.pre.is_empty() { write!(folder, "-{:x}", legacy_hash(version.pre.as_bytes())).ok()?; }
+    if !version.build.is_empty() { write!(folder, "+{:016X}", legacy_hash(version.build.as_bytes())).ok()?; }
     // The public registry has no suffix. Other registries get a hostname. Noncanonical
     // origins, repository paths, and long hostnames also carry the full registry URL hash.
     let registry = config.registry(name);
@@ -104,7 +105,7 @@ fn installed(config: &Config, name: &str, version: &Version) -> Option<PathBuf> 
         folder.push_str("@@");
         folder.push_str(if host.len() > 32 { &host[..12] } else { host });
         if host.len() > 32 || scheme != "https" || !matches!(port, None | Some("443")) || rest.trim_end_matches('/') != authority {
-            write!(folder, "__{:016x}", manifest::hash(registry.as_bytes())).ok()?;
+            write!(folder, "__{:016x}", legacy_hash(registry.as_bytes())).ok()?;
         }
     }
     folder.push_str("@@@1");

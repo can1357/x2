@@ -32,6 +32,7 @@ import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { codedError, invalidArgType, invalidArgValue, uvException } from "internal:errors";
 import * as natives from "internal:modules";
+import { standalone } from "internal:bun/embedded";
 import {
 	kValidateObjectAllowObjects,
 	validateArray,
@@ -306,7 +307,14 @@ let environmentFlagsCache: Set<string> | undefined;
 let exitCode: Dynamic;
 let exiting = false;
 /** `process.title`. */
-let title = "x2";
+let title = standalone ? String(sys.executable) : "x2";
+if (standalone) {
+	for (let i = 0; i < standalone.execArgv.length; i++) {
+		const arg = standalone.execArgv[i];
+		if (arg.startsWith("--title=")) title = arg.slice(8);
+		else if (arg === "--title" && i + 1 < standalone.execArgv.length) title = standalone.execArgv[++i];
+	}
+}
 /** Whether the IPC channel `setupChannel` opened is still connected. */
 let ipcConnected = false;
 /** The `setUncaughtExceptionCaptureCallback` callback, which takes uncaught exceptions ahead of the event. */
@@ -649,7 +657,7 @@ class Process extends EventEmitter {
 		this.arch = archName();
 		this.pid = posix.getpid();
 		this.execPath = sys.executable;
-		this.execArgv = runtimeOptions();
+		this.execArgv = standalone?.execArgv ?? runtimeOptions();
 		this.stdout = new WriteStream(1, "stdout");
 		this.stderr = new WriteStream(2, "stderr");
 		this.nextTick = loop.nextTick;
@@ -681,7 +689,7 @@ class Process extends EventEmitter {
 			argvSource = source;
 			const length: number = source.length;
 			const script: string = length > 0 ? source[0] : "";
-			const out = [this.execPath];
+			const out = [standalone ? "bun" : this.execPath];
 			if (script !== "" && script !== "-c" && script !== "-m" && script !== "-") out.push(resolvePath(script));
 			for (let i = 1; i < length; i++) out.push(source[i]);
 			argvCache = out;
