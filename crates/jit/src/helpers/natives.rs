@@ -1,4 +1,4 @@
-//! Direct trace entries for exact native JavaScript builtins.
+//! Direct trace entries for exact native builtins.
 
 use abi::{Thread, Value};
 use objects::to_abi;
@@ -150,7 +150,23 @@ super::js_helpers!(natives;
     JS_CONCAT_INT => ("js_concat_int", concat_int, &[TH, ArgKind::Ptr, ArgKind::I64, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
     /// As [`JS_CONCAT_INT`] for a double: its shortest round-trip spelling.
     JS_CONCAT_FLOAT => ("js_concat_float", concat_float, &[TH, ArgKind::Ptr, ArgKind::F64, ArgKind::I64], IrType::VAL, ALLOC_RAISE),
+    /// First i32 match in a Python-style slice of a checked array buffer, or -1. An element
+    /// store invalidates the result, but the scan cannot change or borrow the backing layout.
+    BUFFER_INDEX_I32 => ("buffer_index_i32", buffer_index_i32,
+        &[ArgKind::Ptr, ArgKind::I64, ArgKind::I64, ArgKind::I64, ArgKind::I64], IrType::I64, Effects::LOAD),
 );
+
+/// # Safety
+/// `base` describes `len` readable native i32 words through the call; no guest code runs.
+pub(crate) unsafe extern "C" fn buffer_index_i32(base: *const [u8; 4], len: i64, needle: i64, start: i64, stop: i64) -> i64 {
+    let Ok(needle) = i32::try_from(needle) else { return -1 };
+    let bound = |i: i64| if i < 0 { (len + i).max(0) } else { i.min(len) };
+    let (start, stop) = (bound(start), bound(stop));
+    if start >= stop { return -1 }
+    // SAFETY: 0 <= start < stop <= len; [u8; 4] imposes no alignment on the buffer.
+    let words = unsafe { core::slice::from_raw_parts(base.add(start as usize), (stop - start) as usize) };
+    objects::buffer::position_i32(words, needle).map_or(-1, |i| start + i as i64)
+}
 
 /// # Safety
 /// The trace published `th`; the typed arguments are live strings.

@@ -223,6 +223,72 @@ def word64_guards(n):
         raise AssertionError("store survived resize during coercion")
     return n
 
+def word32_index(n):
+    from array import array
+    lowest = -2147483648
+    a = array('i', [0] * 9 + [lowest])
+    total = 0
+    for i in range(n):
+        a[3] = 0
+        total += a.index(lowest, -8, 100)
+        a[3] = lowest
+        total += a.index(lowest, -8, 100)
+    return total
+
+def word32_index_fallback(n):
+    from array import array
+    a = array('i', [1, 0, 1])
+    view = memoryview(a)
+    f = a.index
+    for i in range(n):
+        view[0] = 0
+        assert f(True) == 2
+        view[0] = 1
+        assert array.index(a, 1) == 0
+        view[0] = 0
+        assert array.index(a, 1) == 2
+    view.release()
+    # After a long run of hits at one call site, a miss must replay ValueError.
+    for i in range(n):
+        try:
+            hit = f(1 if i + 1 < n else 99)
+        except ValueError:
+            assert i + 1 == n
+            break
+        assert hit == 2
+    else:
+        assert False
+    # Converts both bounds before normalizing them against the resized array.
+    events = []
+    class Bound:
+        def __init__(self, value):
+            self.value = value
+        def __index__(self):
+            events.append(self.value)
+            a.append(7)
+            return self.value
+    assert f(7, Bound(-1), Bound(100)) == 4 and events == [-1, 100]
+    # With an omitted stop, later comparisons visit newly appended items.
+    class Compare:
+        def __eq__(self, item):
+            if item == 0 and len(a) == 5:
+                a.append(41)
+            return item == 41
+    assert f(Compare()) == 5 and f(7.0, 2) == 3
+    assert f(1, -(1 << 100), 1 << 100) == 2
+    for args in [(1, 3), (1, 3, 2), (1, 0, -100), (1 << 32,)]:
+        try:
+            f(*args)
+        except ValueError:
+            continue
+        assert False
+    a.clear()
+    try:
+        f(1)
+    except ValueError:
+        return n
+    assert False
+
 def word32_guards(n):
     from array import array
     from struct import pack
@@ -2480,6 +2546,18 @@ fn numeric_comparisons_keep_both_results_live() {
         &["CMPLT", "CMPLE", "CMPEQ", "CMPNE"]);
     let mut compiled = Fixture::start(true);
     assert_eq!(compiled.call("numeric_flags", 128), int(3680));
+}
+
+#[test]
+fn python_array_index_observes_scalar_and_exported_writes() {
+    let n = 64;
+    let mut recorder = Fixture::new();
+    let traces = recorder.traces("word32_index", n, int(12 * n));
+    assert_lowered("array.index", &traces, &["call:buffer_index_i32", "XSTORE"]);
+    drop(recorder);
+    let mut compiled = Fixture::start(true);
+    assert_eq!(compiled.call("word32_index", n), int(12 * n));
+    assert_eq!(compiled.call("word32_index_fallback", n), int(n));
 }
 
 #[test]

@@ -62,6 +62,7 @@ pub(super) fn record(
         Atob | Btoa => base64::lower,
         Substr => substring::lower,
         StringRepeat => repeat,
+        BufferIndex => buffer_index,
         ArrayAt | TypedArrayAt | IsArray => array,
         JsDefineResultIndex => define_result_index,
         JsAppendResult => append_result,
@@ -80,7 +81,7 @@ pub(super) fn record(
             (def, Input::Slot(slot), Some(actual))
         }
         NativeEntry::Bound { def, bound } => {
-            let first = if matches!(kind, PyStartsWith | PyEndsWith | PyFind | IntIsInteger | FloatIsInteger | BitLength | BitCount | TypedArrayAt | TypedArrayFill) {
+            let first = if matches!(kind, PyStartsWith | PyEndsWith | PyFind | BufferIndex | IntIsInteger | FloatIsInteger | BitLength | BitCount | TypedArrayAt | TypedArrayFill) {
                 Input::Bound(bound)
             } else if let Some(slot) = args.next() {
                 Input::Slot(slot)
@@ -100,6 +101,43 @@ pub(super) fn record(
         }
     }
     lower(rec, kind, first, args)
+}
+
+/// Exact i32 array with immediate integer operands. A miss exits before the original
+/// call, which raises; no trace keeps a transient address across an invalidating call.
+fn buffer_index(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {
+    use crate::helpers::{self, natives};
+    if !(1..=3).contains(&args.len()) || !args.clone().all(|s| rec.value(s).is_int_or_bool()) {
+        return Ok(None);
+    }
+    let Some((b'i', count, data)) = helpers::buffer_word(runtime(rec), first.value(rec), 0) else {
+        return Ok(None);
+    };
+    let arg = |n, default| args.clone().nth(n).map_or(default, |slot| rec.value(slot).as_int());
+    // SAFETY: live, checked exact-format storage; observing the integer arguments cannot
+    // resize the receiver. Don't record a path that already needs to raise.
+    if unsafe { natives::buffer_index_i32(data.cast(), count as i64, arg(0, 0), arg(1, 0), arg(2, i64::MAX)) } < 0 {
+        return Ok(None);
+    }
+    let zero = rec.ki64(0)?;
+    let mut inputs = [zero; 3];
+    let explicit_stop = args.len() == 3;
+    for (slot, operand) in args.zip(&mut inputs) {
+        let mut r = rec.get(slot)?;
+        if rec.value(slot).is_bool() {
+            r = crate::record::arith::to_int(rec, r)?;
+        }
+        if !matches!(rec.ty(r), IrType::INT | IrType::I64) { return Ok(None) }
+        *operand = access::widen(rec, r)?;
+    }
+    let this = first.get(rec)?;
+    let code = rec.ki64(i64::from(b'i'))?;
+    let (base, len) = access::buffer_layout(rec, this, code)?;
+    let [needle, start, stop] = inputs;
+    let stop = if explicit_stop { stop } else { len };
+    let index = helpers::call(rec, natives::BUFFER_INDEX_I32, &[base, len, needle, start, stop])?;
+    rec.guard(IrOp::GE, index, zero)?;
+    access::narrow(rec, index).map(Some)
 }
 
 fn property(rec: &mut Recorder, kind: Intrinsic, first: Input, args: Range<usize>) -> RecResult<Option<IrRef>> {

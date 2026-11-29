@@ -601,7 +601,7 @@ fn cse_find(buf: &IrBuf, ins: IrIns, floor: u16) -> Option<IrRef> {
     let mut r = buf.chain(ins.op()).0;
     while r > limit && r >= REF_BIAS {
         let old = buf.ins(IrRef(r));
-        if layout && !buffer_layout_query(old) {
+        if layout && !buffer_layout_query(old) && old.op2 != crate::helpers::natives::BUFFER_INDEX_I32.0 {
             // Another provider can borrow the storage. Reacquire the transient pointer.
             return None;
         }

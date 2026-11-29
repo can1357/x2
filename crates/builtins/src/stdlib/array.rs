@@ -1098,9 +1098,10 @@ fn count(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     int::from_i64(rt, total)
 }
 
-fn slice_index(rt: &mut Rt, value: Value, length: usize, default: usize) -> PyResult<usize> {
-    if value.is_missing() {
-        return Ok(default);
+fn index_bound(rt: &mut Rt, value: Option<&Value>, default: isize) -> PyResult<isize> {
+    let Some(&value) = value else { return Ok(default) };
+    if value.is_int_or_bool() && let Ok(bound) = isize::try_from(value.as_int()) {
+        return Ok(bound);
     }
     if !has_index(rt, value) {
         return Err(rt.raise(
@@ -1108,32 +1109,32 @@ fn slice_index(rt: &mut Rt, value: Value, length: usize, default: usize) -> PyRe
             "slice indices must be integers or have an __index__ method",
         ));
     }
-    let index = number::index_isize(rt, value, None)?;
-    Ok(if index < 0 {
-        (index + length as isize).max(0) as usize
-    } else {
-        (index as usize).min(length)
-    })
+    number::index_isize(rt, value, None)
 }
 
 fn index(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    if args.is_empty() {
+    let Some(&needle) = args.first() else {
         return Err(rt.raise(Exc::TypeError, "index expected at least 1 argument, got 0"));
-    }
-    let length = len_of(this_array(&this));
-    let start = slice_index(
-        rt,
-        args.get(1).copied().unwrap_or(Value::MISSING),
-        length,
-        0,
-    )?;
-    let stop = slice_index(
-        rt,
-        args.get(2).copied().unwrap_or(Value::MISSING),
-        length,
-        length,
-    )?;
-    match find(rt, this, args[0], start, stop)? {
+    };
+    // Both __index__ conversions precede the first length read. A comparison can
+    // subsequently grow the array; positive bounds must not truncate that search.
+    let start = index_bound(rt, args.get(1), 0)?;
+    let stop = index_bound(rt, args.get(2), isize::MAX)?;
+    let array = this_array(&this);
+    let len = len_of(array) as isize;
+    let normalize = |i: isize| (if i < 0 { (len + i).max(0) } else { i }) as usize;
+    let (start, stop) = (normalize(start), normalize(stop));
+    let found = if array.code.name == c"i" && needle.is_int_or_bool() {
+        i32::try_from(needle.as_int()).ok().and_then(|needle| {
+            let data = array.storage.data.borrow();
+            let (words, _) = data.as_chunks::<4>();
+            let window = words.get(start..stop.min(words.len()))?;
+            buffer::position_i32(window, needle).map(|i| start + i)
+        })
+    } else {
+        find(rt, this, needle, start, stop)?
+    };
+    match found {
         Some(found) => int::from_i64(rt, found as i64),
         None => Err(rt.raise(Exc::ValueError, "array.index(x): x not in array")),
     }
@@ -2135,6 +2136,7 @@ static ARRAY_METHODS: &[MethodDef] = &[
             f: index,
         },
     )
+    .as_intrinsic(objects::Intrinsic::BufferIndex)
     .with_doc("index($self, v, start=0, stop=sys.maxsize, /)\n--\n\nReturn index of first occurrence of v in the array."),
     MethodDef::method(
         "insert",

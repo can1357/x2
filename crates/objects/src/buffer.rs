@@ -1142,6 +1142,46 @@ pub fn f64_to_half(value: f64) -> Option<u16> {
     element::to_half(value)
 }
 
+/// First `needle` in native-endian signed words. Storage need not be aligned and the final
+/// partial group never reads beyond the supplied window.
+#[inline]
+pub fn position_i32(words: &[[u8; 4]], needle: i32) -> Option<usize> {
+    #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")))]
+    let (words, offset) = {
+        let (groups, tail) = words.as_chunks::<4>();
+        for (i, group) in groups.iter().enumerate() {
+            #[cfg(target_arch = "x86_64")]
+            let (mask, bits) = {
+                use core::arch::x86_64::{_mm_castsi128_ps, _mm_cmpeq_epi32, _mm_loadu_si128, _mm_movemask_ps, _mm_set1_epi32};
+                // SAFETY: SSE2 is baseline and the group contains 16 readable bytes.
+                let mask = unsafe {
+                    let vec = _mm_loadu_si128(group.as_ptr().cast());
+                    _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(vec, _mm_set1_epi32(needle))))
+                };
+                (mask as u64, 1)
+            };
+            #[cfg(target_arch = "aarch64")]
+            let (mask, bits) = {
+                use core::arch::aarch64::{vceqq_s32, vdupq_n_s32, vget_lane_u64, vld1q_u8, vreinterpret_u64_u16, vreinterpretq_s32_u8, vshrn_n_u32};
+                // SAFETY: NEON is baseline and the byte load covers exactly this group.
+                let mask = unsafe {
+                    let vec = vreinterpretq_s32_u8(vld1q_u8(group.as_ptr().cast()));
+                    let matches = vceqq_s32(vec, vdupq_n_s32(needle));
+                    vget_lane_u64::<0>(vreinterpret_u64_u16(vshrn_n_u32::<16>(matches)))
+                };
+                (mask, 16)
+            };
+            if mask != 0 {
+                return Some(i * 4 + (mask.trailing_zeros() / bits) as usize);
+            }
+        }
+        (tail, groups.len() * 4)
+    };
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little"))))]
+    let offset = 0;
+    words.iter().position(|word| i32::from_ne_bytes(*word) == needle).map(|i| offset + i)
+}
+
 /// Decodes one native memoryview-format element; invalid code/size is a host `SystemError`.
 pub fn unpack_native_element(rt: &mut Rt, code: u8, data: &[u8]) -> PyResult<Value> {
     let Some(format) =

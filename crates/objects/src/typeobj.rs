@@ -736,6 +736,8 @@ pub enum Intrinsic {
     /// receiver's writable contiguous buffer, with the buffer format's numeric conversion.
     /// Its element storage is disjoint from object metadata; only a call can relocate it.
     BufferItem,
+    /// Python `array.index`, searching the receiver's native-format elements in order.
+    BufferIndex,
     /// The `index` method of a list or tuple.
     SequenceIndex,
     /// A `math` function with an IR implementation for exact numbers.
