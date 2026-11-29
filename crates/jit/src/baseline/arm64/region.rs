@@ -194,25 +194,64 @@ fn decode(input: &Input<'_>, pc: usize, next: usize) -> Option<Inst> {
         _ => return None,
     })
 }
-fn plan(input: &Input<'_>, first: usize, last: usize) -> Option<Plan> {
+/// The decoded instructions of a code's loops, by word, shared by the plans of nested loops
+/// (each instruction decoded once).
+struct Decoded {
+    /// The first word cached.
+    base: usize,
+    /// Per word from `base`: the end of the instruction starting there (`None`: unknown).
+    next: Vec<Option<Option<usize>>>,
+    /// Per word from `base`: the decoding of the instruction starting there.
+    ins: Vec<Option<Inst>>,
+}
+
+impl Decoded {
+    /// The end of the instruction at `pc`: `None` when its length is unknown.
+    fn next(&mut self, input: &Input<'_>, pc: usize) -> Option<usize> {
+        let at = pc - self.base;
+        if let Some(known) = self.next[at] {
+            return known;
+        }
+        let next = if let Some((next, call)) = method::recognize(input, pc) {
+            self.ins[at] = Some(Inst::Imul(call));
+            Some(next)
+        } else {
+            instruction_len(input.canon, pc).map(|len| pc + len)
+        };
+        self.next[at] = Some(next);
+        next
+    }
+
+    /// The decoding of the instruction at `pc`, which ends at `next` ([`Self::next`]).
+    fn ins(&mut self, input: &Input<'_>, pc: usize, next: usize) -> Inst {
+        *self.ins[pc - self.base]
+            .get_or_insert_with(|| decode(input, pc, next).unwrap_or(Inst::Exit))
+    }
+}
+
+fn plan(input: &Input<'_>, decoded: &mut Decoded, first: usize, last: usize) -> Option<Plan> {
     // Limit compile cost, not trip count. Sparse exceptional arms remain ordinary exits.
     if last - first > 512 {
         return None;
     }
-    let mut ops = Vec::new();
+    let mut ops = Vec::with_capacity(last + 1 - first);
     let mut pc = first;
     while pc <= last {
-        let (next, ins) = if let Some((next, call)) = method::recognize(input, pc) {
-            (next, Inst::Imul(call))
-        } else {
-            let next = pc + instruction_len(input.canon, pc)?;
-            (next, decode(input, pc, next).unwrap_or(Inst::Exit))
-        };
-        ops.push(At { pc, next, ins });
+        let next = decoded.next(input, pc)?;
+        // Decoded once reached (below): only reachable instructions are inspected.
+        ops.push(At { pc, next, ins: Inst::Exit });
         pc = next;
     }
 
-    let index = |pc| ops.binary_search_by_key(&pc, |at| at.pc).ok();
+    // Per word of the loop: the index of the instruction starting there.
+    let mut starts = vec![u32::MAX; last + 1 - first];
+    for (i, at) in ops.iter().enumerate() {
+        starts[at.pc - first] = i as u32;
+    }
+    let index = |pc: usize| {
+        let i = *starts.get(pc.checked_sub(first)?)?;
+        (i != u32::MAX).then_some(i as usize)
+    };
     let mut reach = vec![false; ops.len()];
     let mut todo = vec![0];
     let mut back = false;
@@ -221,6 +260,8 @@ fn plan(input: &Input<'_>, first: usize, last: usize) -> Option<Plan> {
         if core::mem::replace(&mut reach[i], true) {
             continue;
         }
+        let at = &mut ops[i];
+        at.ins = decoded.ins(input, at.pc, at.next);
         let at = &ops[i];
         let (r, w) = at.ins.uses();
         reads |= r;
@@ -246,22 +287,30 @@ fn plan(input: &Input<'_>, first: usize, last: usize) -> Option<Plan> {
 
     // Backwards liveness over both arms and all backedges. Speculatively bind only
     // upward-exposed operands; a read of a CLEARed slot would not be an integer.
+    // Per reachable instruction (last first): its index, successors' indices, reads, writes
+    // and the slots whose liveness after it rejects the plan (a `CLEAR`, an `Undefined`).
+    let flow: Vec<(usize, [usize; 2], u64, u64, u64)> = (0..ops.len())
+        .rev()
+        .filter(|&i| reach[i])
+        .map(|i| {
+            let at = &ops[i];
+            let [a, b] = at.ins.successors(at.next).map(|t| t.and_then(index).unwrap_or(usize::MAX));
+            let (r, w) = at.ins.uses();
+            let rejects = match at.ins {
+                Inst::Clear(mask) => mask,
+                Inst::Undefined(d) => 1 << d,
+                _ => 0,
+            };
+            (i, [a, b], r, w, rejects)
+        })
+        .collect();
     let mut live = vec![0; ops.len()];
+    let live_at = |live: &[u64], j: usize| if j == usize::MAX { 0 } else { live[j] };
     loop {
         let mut changed = false;
-        for (i, at) in ops.iter().enumerate().rev().filter(|(i, _)| reach[*i]) {
-            let out = at
-                .ins
-                .successors(at.next)
-                .into_iter()
-                .flatten()
-                .filter_map(index)
-                .fold(0, |m, j| m | live[j]);
-            let (r, w) = at.ins.uses();
-            if matches!(at.ins, Inst::Clear(mask) if mask & out != 0) {
-                return None;
-            }
-            if matches!(at.ins, Inst::Undefined(d) if out & (1 << d) != 0) {
+        for &(i, [a, b], r, w, rejects) in &flow {
+            let out = live_at(&live, a) | live_at(&live, b);
+            if rejects & out != 0 {
                 return None;
             }
             let before = r | (out & !w);
@@ -317,13 +366,18 @@ pub(super) fn plans(input: &Input<'_>) -> Vec<Plan> {
     {
         return Vec::new();
     }
-    let mut ranges = super::super::loop_ranges(input.canon);
+    let mut ranges = input.shape.loops.clone();
     ranges.sort_unstable_by_key(|r| (*r.start(), core::cmp::Reverse(*r.end())));
+    let base = ranges.iter().map(|r| *r.start()).min().unwrap_or(0);
+    let end = ranges.iter().map(|r| *r.end()).max().unwrap_or(0);
+    // (A plan may read one instruction past its loop's last word.)
+    let words = end + 1 - base.min(end);
+    let mut decoded = Decoded { base, next: vec![None; words], ins: vec![None; words] };
     let mut plans = Vec::new();
     let mut next = 0;
     for r in ranges {
-        if *r.start() >= next
-            && let Some(p) = plan(input, *r.start(), *r.end())
+        let planned = if *r.start() >= next { plan(input, &mut decoded, *r.start(), *r.end()) } else { None };
+        if let Some(p) = planned
         {
             next = *r.end() + 1;
             plans.push(p);

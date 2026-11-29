@@ -10,7 +10,8 @@ use super::{Arg, Cond, Gpr, Inst, JsArith, Label, Plan, Shift, X, X0, X1, X2, X3
 // fit signed i64. Restrict to positive scales, so transforming an upper bound is monotone.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct End {
-    parameter: Option<usize>,
+    /// The input slot (below 64: a region's slots fit a `u64` mask).
+    parameter: Option<u8>,
     scale: i32,
     bias: i32,
 }
@@ -24,7 +25,7 @@ impl End {
     }
     fn parameter(slot: usize) -> Self {
         Self {
-            parameter: Some(slot),
+            parameter: Some(slot as u8),
             scale: 1,
             bias: 0,
         }
@@ -189,20 +190,46 @@ impl Stride {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
+/// The facts of the slots the region's instructions name, by slot: the others never leave
+/// [`Fact::default`] (nothing writes or reads them), so the dataflow does not carry them.
+#[derive(Eq, PartialEq)]
 struct State {
     stride: Option<Stride>,
+    /// Per slot: its index in `facts` (`u8::MAX`: a slot no instruction names).
+    at: [u8; 64],
     facts: Vec<Fact>,
 }
+impl Clone for State {
+    fn clone(&self) -> Self {
+        Self { stride: self.stride, at: self.at, facts: self.facts.clone() }
+    }
+    // The dataflow below copies states into reused buffers: no allocation per edge.
+    fn clone_from(&mut self, source: &Self) {
+        self.stride = source.stride;
+        self.at = source.at;
+        self.facts.clone_from(&source.facts);
+    }
+}
 impl State {
+    /// An empty state for the slots `named`.
+    fn new(stride: Option<Stride>, named: u64) -> Self {
+        let mut at = [u8::MAX; 64];
+        for (index, slot) in bits(named).enumerate() {
+            at[slot] = index as u8;
+        }
+        Self { stride, at, facts: vec![Fact::default(); named.count_ones() as usize] }
+    }
+    fn fact(&mut self, slot: usize) -> &mut Fact {
+        &mut self.facts[usize::from(self.at[slot])]
+    }
     fn index(&self, arg: Arg) -> Fact {
         match arg {
             Arg::K(k) => Fact::constant(k),
-            Arg::R(s) => self.facts[s],
+            Arg::R(s) => self.facts[usize::from(self.at[s])],
         }
     }
     fn write(&mut self, slot: usize, value: Fact) {
-        self.facts[slot] = value;
+        *self.fact(slot) = value;
     }
     fn step(&mut self, ins: Inst) {
         match ins {
@@ -258,7 +285,7 @@ impl State {
     }
     fn lower(&mut self, arg: Arg, low: i64, inputs: u64) {
         let Arg::R(s) = arg else { return };
-        let f = &mut self.facts[s];
+        let f = self.fact(s);
         if f.lower.is_none_or(|v| {
             low > v || low == v && inputs.count_ones() < f.lower_inputs.count_ones()
         }) {
@@ -268,7 +295,7 @@ impl State {
     }
     fn upper(&mut self, arg: Arg, end: End, inputs: u64, stride: bool) {
         let Arg::R(s) = arg else { return };
-        let f = &mut self.facts[s];
+        let f = self.fact(s);
         if f.upper.is_some_and(|p| {
             p.parameter == end.parameter
                 && p.scale == end.scale
@@ -311,14 +338,51 @@ impl State {
             self.upper(left, hi, r.upper_inputs, r.upper_stride || stride.is_some());
         }
     }
-    fn merge(&mut self, other: &Self, back: bool) -> bool {
-        let mut changed = false;
-        for (dst, &src) in self.facts.iter_mut().zip(&other.facts) {
-            let old = *dst;
-            dst.merge(src, back);
-            changed |= *dst != old;
+    /// Merges the facts `which` (by index) of `other`; returns those that changed.
+    fn merge(&mut self, other: &Self, back: bool, which: u64) -> u64 {
+        let mut changed = 0;
+        for i in bits(which) {
+            let (dst, src) = (&mut self.facts[i], other.facts[i]);
+            if *dst == src {
+                // `merge` of a fact with itself only drops the inputs of a missing bound.
+                if dst.lower.is_none() && dst.lower_inputs != 0 {
+                    dst.lower_inputs = 0;
+                    changed |= 1 << i;
+                }
+                if dst.upper.is_none() && (dst.upper_inputs != 0 || dst.upper_stride) {
+                    dst.upper_inputs = 0;
+                    dst.upper_stride = false;
+                    changed |= 1 << i;
+                }
+            } else {
+                let old = *dst;
+                dst.merge(src, back);
+                if *dst != old {
+                    changed |= 1 << i;
+                }
+            }
         }
         changed
+    }
+    /// The fact index of `arg`'s slot as a mask (none for a constant).
+    fn bit(&self, arg: Arg) -> u64 {
+        match arg {
+            Arg::R(s) => 1 << self.at[s],
+            Arg::K(_) => 0,
+        }
+    }
+    /// The facts [`Self::step`] may make differ from an earlier run of `ins`, given those
+    /// (`dirty`) which may differ before it.
+    fn dirty_after(&self, ins: Inst, dirty: u64) -> u64 {
+        let (dst, inputs) = match ins {
+            Inst::Copy(d, a) => (d, self.bit(a)),
+            Inst::Alu(d, _, a, b) => (d, self.bit(a) | self.bit(b)),
+            _ => {
+                return bits(ins.uses().1).fold(dirty, |dirty, d| dirty & !(1 << self.at[d]));
+            }
+        };
+        let d = 1u64 << self.at[dst];
+        if dirty & inputs != 0 { dirty | d } else { dirty & !d }
     }
 }
 
@@ -349,17 +413,19 @@ pub(super) fn analyze(p: &Plan) -> Bounds {
     // condition is not a fact. Specialize only signed nonnegativity of numeric inputs
     // and repeat the original loop condition on every subsequent lap.
     let stride = Stride::of(p);
-    let mut state = State {
-        stride,
-        facts: vec![Fact::default(); p.slots],
-    };
+    let named = p.ops.iter().fold(p.inputs, |named, at| {
+        let (reads, writes) = at.ins.uses();
+        named | reads | writes
+    });
+    let mut state = State::new(stride, named);
     for s in bits(p.inputs) {
-        state.facts[s].lower = Some(0);
-        state.facts[s].lower_inputs = 1 << s;
+        let fact = state.fact(s);
+        fact.lower = Some(0);
+        fact.lower_inputs = 1 << s;
         if p.writes & (1 << s) == 0 {
             let e = End::parameter(s);
-            state.facts[s].upper = Some(e);
-            state.facts[s].exact = Some(e);
+            fact.upper = Some(e);
+            fact.exact = Some(e);
         }
     }
     // The interpreted latch usually led to this header, but OSR may have come from
@@ -399,33 +465,71 @@ pub(super) fn analyze(p: &Plan) -> Bounds {
         .filter_map(|(i, &cut)| cut.then_some(i))
         .collect();
     let blocks = starts.len() - 1;
+    // Per block: its successor blocks within the region, by arm.
+    let successors: Vec<[Option<usize>; 2]> = (0..blocks)
+        .map(|i| {
+            let last = &p.ops[starts[i + 1] - 1];
+            last.ins.successors(last.next).map(|target| {
+                target.and_then(index).and_then(|ix| starts[..blocks].binary_search(&ix).ok())
+            })
+        })
+        .collect();
+    let all = u64::MAX.checked_shr(64 - state.facts.len() as u32).unwrap_or(0);
     let mut entries = vec![None; blocks];
     let mut queued = vec![false; blocks];
     entries[0] = Some(state);
+    // Merging is idempotent and a merged value stays absorbed, so an edge only merges the
+    // facts which may differ from what it last sent (`fresh`: the facts of an entry state
+    // changed since its block's last visit; `sent`: per block and arm). Facts copied by a
+    // first arrival and not merged since (`raw`) merge regardless: merging them may still
+    // normalize them, and the iteration order depends on such changes.
+    let mut fresh = vec![0u64; blocks];
+    let mut raw = vec![0u64; blocks];
+    let mut sent = vec![false; 2 * blocks];
+    fresh[0] = all;
+    raw[0] = all;
     let mut todo = VecDeque::from([0]);
+    let (mut s, mut edge) = (State::new(stride, 0), State::new(stride, 0));
     while let Some(i) = todo.pop_front() {
         queued[i] = false;
-        let mut s = entries[i].as_ref().expect("reachable region word").clone();
+        s.clone_from(entries[i].as_ref().expect("reachable region word"));
+        let mut dirty = core::mem::take(&mut fresh[i]);
         let block = &p.ops[starts[i]..starts[i + 1]];
         for at in block {
+            dirty = s.dirty_after(at.ins, dirty);
             s.step(at.ins);
         }
         let last = block.last().expect("nonempty region block");
-        for (arm, target) in last.ins.successors(last.next).into_iter().enumerate() {
-            let Some(j) = target
-                .and_then(index)
-                .and_then(|ix| starts[..blocks].binary_search(&ix).ok())
-            else {
+        let arms = last.ins.successors(last.next);
+        for (arm, target) in successors[i].into_iter().enumerate() {
+            let Some(j) = target else {
                 continue;
             };
-            let mut edge = s.clone();
+            // The last arm refines the block's state itself; an earlier one a copy.
+            let state = if arm == 1 || arms[1].is_none() {
+                &mut s
+            } else {
+                edge.clone_from(&s);
+                &mut edge
+            };
+            let mut dirty = dirty;
             if let Inst::Branch(a, b, cond, _) = last.ins {
-                edge.refine(a, b, if arm == 0 { cond } else { cond.invert() });
+                state.refine(a, b, if arm == 0 { cond } else { cond.invert() });
+                let both = state.bit(a) | state.bit(b);
+                if dirty & both != 0 {
+                    dirty |= both;
+                }
+            }
+            if !core::mem::replace(&mut sent[2 * i + arm], true) {
+                dirty = all;
             }
             let changed = if let Some(old) = &mut entries[j] {
-                old.merge(&edge, j <= i)
+                let changed = old.merge(state, j <= i, dirty | core::mem::take(&mut raw[j]));
+                fresh[j] |= changed;
+                changed != 0
             } else {
-                entries[j] = Some(edge);
+                entries[j] = Some(state.clone());
+                (fresh[j], raw[j]) = (all, all);
                 true
             };
             if changed && !queued[j] {
@@ -496,7 +600,7 @@ impl Bounds {
             stride.guard(a, h, exit);
         }
         for &Extent { array, upper } in &self.guards {
-            let mut value = match upper.parameter {
+            let mut value = match upper.parameter.map(usize::from) {
                 Some(s) => {
                     let r = h.load(a, s, X0);
                     if upper.scale == 1 {

@@ -28,7 +28,7 @@ use super::{
     RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, SampleFn, Shared, TraceFn, allocate_instance, allocate_instance_planned, NewPlan,
     anchored_byte, build_list, build_tuple, dict_item, dict_leaf, dict_remove, dict_store,
     enter_trace, exc_match, get_iter, instruction_len, iter_native, js, list_append, make_function,
-    membership, recompile, record_offsets, return_pcs, sample, service, step,
+    membership, recompile, record_offsets, sample, service, step,
 };
 use isa::arm64::{
     self as a, AddSub, Addr, BitfieldAlias, BranchReg, CcmpOperand, Cond, CondSel, EmitError,
@@ -146,8 +146,36 @@ enum Target {
     Label(Label),
     /// A runtime stub (linked when the code is placed).
     Far(Far),
+}
+
+/// What an instruction [`Asm::finish`] patches refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fixup {
+    /// A label of this code (a branch).
+    Label(Label),
     /// An entry of the constant pool after the code (`ldr xt, literal`).
     Pool(usize),
+}
+
+impl Fixup {
+    /// The flag of a packed pool entry.
+    const POOL: u32 = 1 << 31;
+
+    /// The label's index, or the pool entry's with [`Self::POOL`] (both far below 2^31).
+    const fn pack(self) -> u32 {
+        match self {
+            Self::Label(label) => label.0 as u32,
+            Self::Pool(index) => index as u32 | Self::POOL,
+        }
+    }
+
+    const fn unpack(packed: u32) -> Self {
+        if packed & Self::POOL != 0 {
+            Self::Pool((packed & !Self::POOL) as usize)
+        } else {
+            Self::Label(Label(packed as usize))
+        }
+    }
 }
 
 /// A forward assembler with two sections and labels.
@@ -156,8 +184,14 @@ struct Asm {
     hot: Vec<u32>,
     cold: Vec<u32>,
     section: Section,
-    labels: Vec<Option<(Section, usize)>>,
-    fixups: Vec<(Section, usize, Target)>,
+    /// Per label: its word in its section, [`COLD_LABEL`] set for the cold one
+    /// ([`UNBOUND_LABEL`]: none).
+    labels: Vec<u32>,
+    /// The branches to labels and the literal loads: per instruction, its word in its
+    /// section ([`COLD_LABEL`] set for the cold one) and its target ([`Fixup::pack`]).
+    fixups: Vec<(u32, u32)>,
+    /// The branches to runtime stubs.
+    far: Vec<(usize, Far)>,
     /// The 64-bit constants literal loads read, placed after the code.
     pool: Vec<u64>,
     ok: bool,
@@ -165,7 +199,85 @@ struct Asm {
 
 /// What [`Asm::finish`] returns: the code bytes, the label positions (in words), the runtime
 /// branches (in bytes) and the length before the constant pool.
-type Finished = (Vec<u8>, Vec<usize>, Vec<(usize, Far)>, usize);
+type Finished = (Vec<u8>, Vec<u32>, Vec<(usize, Far)>, usize);
+
+/// The assembler's buffers, reused by a thread's next compilation ([`Asm::for_words`]).
+#[derive(Default)]
+struct Scratch {
+    hot: Vec<u32>,
+    cold: Vec<u32>,
+    labels: Vec<u32>,
+    fixups: Vec<(u32, u32)>,
+}
+
+impl Scratch {
+    /// Buffers above this many elements are freed rather than kept.
+    const MAX_KEPT: usize = 1 << 14;
+
+    /// Keeps `self`'s buffers (cleared) for the thread's next compilation; the large ones,
+    /// and those of a thread whose scratch is already full, are freed.
+    fn keep(self) {
+        fn take<T>(kept: &mut Vec<T>, mut buffer: Vec<T>) {
+            if kept.capacity() == 0 && buffer.capacity() <= Scratch::MAX_KEPT {
+                buffer.clear();
+                *kept = buffer;
+            }
+        }
+        SCRATCH.with_borrow_mut(|scratch| {
+            take(&mut scratch.hot, self.hot);
+            take(&mut scratch.cold, self.cold);
+            take(&mut scratch.labels, self.labels);
+            take(&mut scratch.fixups, self.fixups);
+        });
+    }
+}
+
+thread_local! {
+    static SCRATCH: core::cell::RefCell<Scratch> = const {
+        core::cell::RefCell::new(Scratch {
+            hot: Vec::new(),
+            cold: Vec::new(),
+            labels: Vec::new(),
+            fixups: Vec::new(),
+        })
+    };
+}
+
+/// [`Asm::labels`]: the flag of a cold-section position, and an unbound label.
+const COLD_LABEL: u32 = 1 << 31;
+const UNBOUND_LABEL: u32 = u32::MAX;
+/// [`Asm::far`]: the flag of a cold-section position.
+const COLD_FAR: usize = 1 << (usize::BITS - 1);
+
+/// [`a::imm_sequence`] (its words and length) through a per-thread cache of recent constants:
+/// the sequence depends only on the value but for the destination register, the low five
+/// bits of every one of its words.
+fn imm_sequence(rd: Gpr, value: u64) -> Result<([u32; 4], usize), EmitError> {
+    const SLOTS: usize = 512;
+    thread_local! {
+        static CACHE: core::cell::UnsafeCell<[(u64, u8, [u32; 4]); SLOTS]> =
+            const { core::cell::UnsafeCell::new([(0, 0, [0; 4]); SLOTS]) };
+    }
+    if value.wrapping_sub(1) < 0xffff {
+        // A nonzero halfword: `movz wd, #value`.
+        return Ok(([a::move_wide(MoveWide::Movz, W, rd, value as u16, 0)?, 0, 0, 0], 1));
+    }
+    let code = rd.code_zr()?;
+    let slot = (value.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55) as usize % SLOTS;
+    let (len, words) = CACHE.with(|cache| {
+        // SAFETY: the cache is this thread's, and nothing else runs while this borrows it.
+        let entry = unsafe { &mut (*cache.get())[slot] };
+        if entry.1 == 0 || entry.0 != value {
+            let sequence = a::imm_sequence(X0, value)?;
+            let mut words = [0; 4];
+            words[..sequence.len()].copy_from_slice(sequence.words());
+            *entry = (value, sequence.len() as u8, words);
+        }
+        Ok((usize::from(entry.1), entry.2))
+    })?;
+    // Words past `len` are not part of the sequence.
+    Ok((words.map(|word| word | code), len))
+}
 
 /// Distance of a tagged high field (`bits >> 47`) from the end of the 17-bit space.
 const fn tag_distance(hi: u64) -> u32 {
@@ -597,6 +709,28 @@ impl Asm {
             section: Section::Hot,
             labels: Vec::new(),
             fixups: Vec::new(),
+            far: Vec::new(),
+            pool: Vec::new(),
+            ok: true,
+        }
+    }
+
+    /// An assembler sized for a function of `words` bytecode words: the templates average
+    /// below these many machine words, labels and branches per bytecode word.
+    /// The buffers come from the thread's [`SCRATCH`].
+    fn for_words(words: usize) -> Self {
+        let Scratch { mut hot, mut cold, mut labels, mut fixups } = SCRATCH.take();
+        hot.reserve(8 * words + 64);
+        cold.reserve(8 * words + 64);
+        labels.reserve(4 * words + 16);
+        fixups.reserve(4 * words + 16);
+        Self {
+            hot,
+            cold,
+            section: Section::Hot,
+            labels,
+            fixups,
+            far: Vec::with_capacity(words + 16),
             pool: Vec::new(),
             ok: true,
         }
@@ -610,13 +744,16 @@ impl Asm {
     }
 
     fn label(&mut self) -> Label {
-        self.labels.push(None);
+        self.labels.push(UNBOUND_LABEL);
         Label(self.labels.len() - 1)
     }
 
     fn bind(&mut self, label: Label) {
-        let at = (self.section, self.words().len());
-        self.labels[label.0] = Some(at);
+        let at = self.words().len() as u32;
+        self.labels[label.0] = match self.section {
+            Section::Hot => at,
+            Section::Cold => at | COLD_LABEL,
+        };
     }
 
     /// Appends one instruction; an encoding error fails the whole compilation.
@@ -633,7 +770,35 @@ impl Asm {
     fn branch(&mut self, word: Result<u32, EmitError>, target: Target) {
         let at = (self.section, self.words().len());
         self.put(word);
-        self.fixups.push((at.0, at.1, target));
+        match target {
+            Target::Label(label) => self.fixup(at, Fixup::Label(label)),
+            Target::Far(far) => self.far.push((
+                match at.0 {
+                    Section::Hot => at.1,
+                    Section::Cold => at.1 | COLD_FAR,
+                },
+                far,
+            )),
+        }
+    }
+
+    /// Records that the instruction at `at` refers to `target`.
+    fn fixup(&mut self, at: (Section, usize), target: Fixup) {
+        // Code and labels are far below 2^31 words (the area is at most `MAX_AREA` bytes).
+        let index = at.1 as u32;
+        let at = match at.0 {
+            Section::Hot => index,
+            Section::Cold => index | COLD_LABEL,
+        };
+        self.fixups.push((at, target.pack()));
+    }
+
+    /// The fixups from the `first`: each instruction's section, word there and target.
+    fn fixups_from(&self, first: usize) -> impl Iterator<Item = (Section, usize, Fixup)> + '_ {
+        self.fixups[first..].iter().map(|&(at, target)| {
+            let section = if at & COLD_LABEL != 0 { Section::Cold } else { Section::Hot };
+            (section, (at & !COLD_LABEL) as usize, Fixup::unpack(target))
+        })
     }
 
     fn b(&mut self, target: Target) {
@@ -766,10 +931,12 @@ impl Asm {
     /// `rd = value`: a `movz`/`movn`/`movk` sequence of at most two instructions, else one
     /// literal load from the constant pool after the code.
     fn imm(&mut self, rd: Gpr, value: u64) {
-        match a::imm_sequence(rd, value) {
-            Ok(sequence) if sequence.words().len() <= 2 => {
-                for &word in sequence.words() {
-                    self.words().push(word);
+        match imm_sequence(rd, value) {
+            Ok((words, len)) if len <= 2 => {
+                let out = self.words();
+                out.push(words[0]);
+                if len == 2 {
+                    out.push(words[1]);
                 }
             }
             Ok(_) => {
@@ -782,7 +949,7 @@ impl Asm {
                 };
                 let at = (self.section, self.words().len());
                 self.put(a::ldr_literal(a::Literal::X, rd, 0));
-                self.fixups.push((at.0, at.1, Target::Pool(index)));
+                self.fixup(at, Fixup::Pool(index));
             }
             Err(error) => self.put(Err(error)),
         }
@@ -791,7 +958,7 @@ impl Asm {
     /// `rd = value` in one instruction: a single `movz`/`movn`/`orr`, else a literal load
     /// from the constant pool (for constants used once per execution).
     fn imm_one(&mut self, rd: Gpr, value: u64) {
-        if a::imm_sequence(rd, value).is_ok_and(|sequence| sequence.words().len() == 1) {
+        if imm_sequence(rd, value).is_ok_and(|(_, len)| len == 1) {
             self.imm(rd, value);
             return;
         }
@@ -803,7 +970,7 @@ impl Asm {
         };
         let at = (self.section, self.words().len());
         self.put(a::ldr_literal(a::Literal::X, rd, 0));
-        self.fixups.push((at.0, at.1, Target::Pool(index)));
+        self.fixup(at, Fixup::Pool(index));
     }
 
     /// `rd` = the double with `bits`, one literal load from the constant pool.
@@ -816,7 +983,7 @@ impl Asm {
         };
         let at = (self.section, self.words().len());
         self.put(a::ldr_literal_fp(rd, 0));
-        self.fixups.push((at.0, at.1, Target::Pool(index)));
+        self.fixup(at, Fixup::Pool(index));
     }
 
     /// `rd = rn + value` for `value` below 2^24 in magnitude.
@@ -853,52 +1020,77 @@ impl Asm {
     /// runtime branches (in bytes), and the bytes before the constant pool.
     fn finish(mut self) -> Option<Finished> {
         let hot_len = self.hot.len();
-        let position = |at: (Section, usize)| match at.0 {
-            Section::Hot => at.1,
-            Section::Cold => hot_len + at.1,
-        };
-        let mut words = core::mem::take(&mut self.hot);
-        words.append(&mut self.cold);
+        let code = hot_len + self.cold.len();
         // The constant pool, 8-byte aligned (`brk` padding).
-        if words.len() % 2 != 0 {
-            words.push(a::brk(0));
+        let pool = code + code % 2;
+        // Label positions in words (unbound ones stay `UNBOUND_LABEL`).
+        let hot_words = u32::try_from(hot_len).ok()?;
+        for label in &mut self.labels {
+            if *label != UNBOUND_LABEL && *label & COLD_LABEL != 0 {
+                *label = (*label & !COLD_LABEL).checked_add(hot_words)?;
+            }
         }
-        let pool = words.len();
-        for &value in &self.pool {
-            words.push(value as u32);
-            words.push((value >> 32) as u32);
+        for (at, _) in &mut self.far {
+            *at = if *at & COLD_FAR != 0 { hot_len + (*at & !COLD_FAR) } else { *at } * 4;
         }
-        let mut far = Vec::new();
-        for &(section, index, target) in &self.fixups {
-            let at = position((section, index));
-            match target {
-                Target::Label(label) => {
-                    let to = position(self.labels[label.0]?);
-                    let offset = (to as i64 - at as i64) * 4;
-                    words[at] = a::with_branch_offset(words[at], offset).ok()?;
+        // One stream: the cold section after the hot one.
+        let cold = core::mem::take(&mut self.cold);
+        let mut words = core::mem::take(&mut self.hot);
+        words.extend_from_slice(&cold);
+        for &(at, target) in &self.fixups {
+            let at = if at & COLD_LABEL != 0 { (at & !COLD_LABEL) + hot_words } else { at } as usize;
+            let word = &mut words[at];
+            if target & Fixup::POOL == 0 {
+                let to = self.labels[target as usize];
+                if to == UNBOUND_LABEL {
+                    return None;
                 }
-                Target::Far(target) => far.push((at * 4, target)),
-                Target::Pool(index) => {
-                    // `ldr xt, literal`: imm19 words at bits 5..24, within ±1 MiB.
-                    let offset = (pool + index * 2) as i64 - at as i64;
-                    if !(-(1 << 18)..1 << 18).contains(&offset) {
-                        return None;
-                    }
-                    words[at] = words[at] & !(0x7_ffff << 5) | ((offset as u32 & 0x7_ffff) << 5);
+                let offset = (i64::from(to) - at as i64) * 4;
+                *word = a::with_branch_offset(*word, offset).ok()?;
+            } else {
+                // `ldr xt, literal`: imm19 words at bits 5..24, within ±1 MiB.
+                let index = (target & !Fixup::POOL) as usize;
+                let offset = (pool + index * 2) as i64 - at as i64;
+                if !(-(1 << 18)..1 << 18).contains(&offset) {
+                    return None;
                 }
+                *word = *word & !(0x7_ffff << 5) | ((offset as u32 & 0x7_ffff) << 5);
             }
         }
         if !self.ok {
             return None;
         }
-        let labels = self
-            .labels
-            .iter()
-            .map(|label| label.map_or(0, position))
-            .collect();
-        let bytes = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        Some((bytes, labels, far, pool * 4))
+        for position in &mut self.labels {
+            if *position == UNBOUND_LABEL {
+                *position = 0;
+            }
+        }
+        if code % 2 != 0 {
+            words.push(a::brk(0));
+        }
+        let mut bytes = Vec::with_capacity(4 * pool + 8 * self.pool.len());
+        bytes.extend_from_slice(le_bytes(&words));
+        bytes.extend_from_slice(le_bytes(&self.pool));
+        Scratch::keep(Scratch {
+            hot: words,
+            cold,
+            labels: Vec::new(),
+            fixups: self.fixups,
+        });
+        Some((bytes, self.labels, self.far, pool * 4))
     }
+}
+
+/// An integer of the code's encoding: no padding, so any byte of it may be read.
+trait Word: Copy {}
+impl Word for u32 {}
+impl Word for u64 {}
+
+/// The little-endian bytes of `values` (the instruction stream's and the pool's encoding).
+const fn le_bytes<T: Word>(values: &[T]) -> &[u8] {
+    const { assert!(cfg!(target_endian = "little")) };
+    // SAFETY: a `Word` has no padding; the bytes live as long as `values`.
+    unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values)) }
 }
 
 /// Points the branch at byte `offset` of `code` (which will run at `at`) to `target`.
@@ -1585,10 +1777,10 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
     asm.b(Target::Label(exit_word));
     let labels = asm.labels.clone();
     let (bytes, positions, far, _) = asm.finish()?;
-    if !far.is_empty() || labels.iter().any(Option::is_none) {
+    if !far.is_empty() || labels.contains(&UNBOUND_LABEL) {
         return None;
     }
-    let at = |label: Label| positions[label.0] * 4;
+    let at = |label: Label| positions[label.0] as usize * 4;
     Some((
         bytes,
         RuntimeOffsets {
@@ -1720,17 +1912,16 @@ struct Compiler<'a, 'b> {
     generic: Vec<(usize, Op)>,
     /// The generic runs found by the first pass.
     runs: Runs,
-    /// Per word: an instruction starts there right after a call ([`return_pcs`]), where the
-    /// engine may anchor a re-entry slot.
-    returns: Vec<bool>,
 }
 
 /// Emit each template once. Generic entries and template misses use cold bodies;
 /// bind those after selection, when adjacent generic instructions can be coalesced.
 pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
     let words = input.canon.len();
-    let mut asm = Asm::new();
-    let pcs: Vec<Label> = (0..=words).map(|_| asm.label()).collect();
+    let mut asm = Asm::for_words(words);
+    // The labels of the words come first: label `pc` is word `pc`'s.
+    asm.labels.resize(words + 1, UNBOUND_LABEL);
+    let pcs: Vec<Label> = (0..=words).map(Label).collect();
     let [to_transfer, to_continue, to_leave, to_raise] =
         core::array::from_fn(|_| asm.label());
     let mut compiler = Compiler {
@@ -1742,10 +1933,9 @@ pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
         to_continue,
         to_leave,
         to_raise,
-        pending: Vec::new(),
-        generic: Vec::new(),
+        pending: Vec::with_capacity(words / 2),
+        generic: Vec::with_capacity(words / 2),
         runs: Runs::default(),
-        returns: return_pcs(input.canon),
     };
     compiler.asm.bind(to_transfer);
     compiler.asm.b(Target::Far(Far::Transfer));
@@ -1759,7 +1949,7 @@ pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
     let plans = region::plans(input);
     let js_regions = plans.iter().map(|plan| plan.header() as u32).collect();
     let mut regions = plans.into_iter().peekable();
-    let mut starts = Vec::new();
+    let mut starts = Vec::with_capacity(words);
     let mut pc = 0;
     while pc < words {
         let len = instruction_len(input.canon, pc)?;
@@ -1798,9 +1988,10 @@ pub fn assemble(input: &Input<'_>) -> Option<Assembled> {
     let (bytes, positions, far, pool) = compiler.asm.finish()?;
     let mut map = vec![0_u32; words];
     for start in starts {
-        map[start] = u32::try_from(positions[pcs[start].0] * 4).ok()?;
+        map[start] = positions[pcs[start].0].checked_mul(4)?;
     }
-    let hot = positions[pcs[words].0] * 4;
+    let hot = positions[pcs[words].0] as usize * 4;
+    Scratch::keep(Scratch { labels: positions, ..Scratch::default() });
     Some(Assembled {
         js_regions,
         bytes,
@@ -1827,7 +2018,7 @@ const fn js_cond(cmp: JsCmp) -> Cond {
 impl Compiler<'_, '_> {
     /// The template of the instruction at word `pc`, `len` words long.
     fn instruction(&mut self, pc: usize, len: usize) {
-        if self.input.entry_traces && self.returns[pc] {
+        if self.input.entry_traces && self.input.shape.returns[pc] {
             // A native or inline call can fall through without visiting transfer.
             self.asm.add_const(X0, KBASE, self.delta(pc));
             self.asm.mem(IntMem::Ldrb, X9, X0, 0);
@@ -2068,7 +2259,7 @@ impl Compiler<'_, '_> {
         self.asm.add_const(X17, HPC, ((stop - pc - 1) * 4) as i64);
         let loops = self.input.code.loops();
         let header = pc <= 1
-            || self.returns[pc]
+            || self.input.shape.returns[pc]
             || loops.contains(&(pc as u32))
             || (pc > 0 && loops.contains(&(pc as u32 - 1)));
         if header {
@@ -6827,4 +7018,29 @@ enum Arg {
     Slot(usize),
     /// A constant.
     Imm(u64),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_constant_sequences_match_the_encoder() {
+        let mut values: Vec<u64> = (0..0x2_0000).collect();
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            values.extend([x, x >> 16, x >> 32, !(x >> 16), x & 0xffff_0000_ffff, 1 << (x % 64)]);
+        }
+        for round in 0..2 {
+            for (k, &value) in values.iter().enumerate() {
+                let rd = reg(((k + round) % 18) as u8);
+                let expected = a::imm_sequence(rd, value).expect("encodable");
+                let (words, len) = imm_sequence(rd, value).expect("encodable");
+                assert_eq!(&words[..len], expected.words(), "{value:#x} into x{}", (k + round) % 18);
+            }
+        }
+    }
 }

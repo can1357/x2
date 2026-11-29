@@ -4,7 +4,7 @@ use super::{At, Inst, Plan};
 
 /// Apply to native homes before the ordinary restore. `clear_changed` tests the
 /// ORIGINAL marker in the native home, never the (possibly uninitialized) VM slot.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Ord, PartialOrd)]
 pub(super) struct Recipe {
     pub(super) clear: u64,
     pub(super) clear_changed: u64,

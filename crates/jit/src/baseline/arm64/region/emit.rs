@@ -279,7 +279,7 @@ fn arithmetic(
 /// explicitly requested.
 #[derive(Default)]
 struct Exits {
-    labels: std::collections::BTreeMap<(usize, Option<u32>, optimizer::Recipe), Label>,
+    labels: fast_hash::FastMap<(usize, Option<u32>, optimizer::Recipe), Label>,
     counted: bool,
 }
 
@@ -719,8 +719,8 @@ pub(in super::super) fn emit(c: &mut Compiler<'_, '_>, p: &Plan) {
 
     // Unchecked arithmetic and proven-safe paths need no deoptimization stubs.
     let mut referenced = vec![false; a.labels.len() - first_label];
-    for (_, _, t) in &a.fixups[first_fixup..] {
-        if let Target::Label(Label(i)) = *t
+    for (_, _, t) in a.fixups_from(first_fixup) {
+        if let Fixup::Label(Label(i)) = t
             && i >= first_label
         {
             referenced[i - first_label] = true;
@@ -734,7 +734,10 @@ pub(in super::super) fn emit(c: &mut Compiler<'_, '_>, p: &Plan) {
     a.ldr(Gpr::LR, Gpr::SP, frame - 16);
     a.add_const(Gpr::SP, Gpr::SP, frame);
     a.put(a::branch_reg(BranchReg::Ret, X1));
-    for ((pc, event, recipe), label) in exits.labels {
+    // In key order.
+    let mut stubs: Vec<_> = exits.labels.into_iter().collect();
+    stubs.sort_unstable_by_key(|&(key, _)| key);
+    for ((pc, event, recipe), label) in stubs {
         a.bind(label);
         if !referenced[label.0 - first_label] {
             continue;

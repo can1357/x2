@@ -29,7 +29,7 @@
 //! leaves.
 
 use core::cell::{BorrowError, Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use fast_hash::{FastMap, FastSet};
 use core::ops::Range;
 
 use abi::{Ins, JIT_OPCODES, Op, Thread, Value};
@@ -220,9 +220,38 @@ pub struct Record {
     entry_warmup_pending: Cell<bool>,
     /// Slot entries observed at the previous capacity sweep.
     previous_entries: Cell<u64>,
+    /// Loop-trip verdicts already computed ([`Record::loop_verdict`]), until a recompilation.
+    loop_verdicts: RefCell<Vec<(u64, u64, (usize, usize))>>,
 }
 
 impl Record {
+    /// The cost and saving of the code for a loop trip at word `header` ([`verdict_of`]),
+    /// remembered per set of loops around `header` and set of traced loops, which (with
+    /// the map and the generic steps a recompilation replaces) decide it.
+    fn loop_verdict(&self, header: usize) -> (usize, usize) {
+        let judge = || {
+            let v = verdict_of(self.code, &self.map_storage, &self.generic.borrow(), &self.loops, Some(header));
+            (v.cost, v.saving)
+        };
+        if self.loops.len() > 64 {
+            return judge();
+        }
+        let (mut around, mut traced) = (0_u64, 0_u64);
+        for (index, range) in self.loops.iter().enumerate() {
+            around |= u64::from(range.contains(&header)) << index;
+            // SAFETY: every range starts at a canonical backedge target of this code.
+            let byte = unsafe { self.code.at(*range.start() as u32).read() }.op_byte();
+            traced |= u64::from(byte == vm::jit_api::JLOOP) << index;
+        }
+        if let Some(&(_, _, verdict)) =
+            self.loop_verdicts.borrow().iter().find(|&&(a, t, _)| a == around && t == traced)
+        {
+            return verdict;
+        }
+        let verdict = judge();
+        self.loop_verdicts.borrow_mut().push((around, traced, verdict));
+        verdict
+    }
     /// The code object.
     pub const fn code(&self) -> Gc<Code> {
         self.code
@@ -652,6 +681,8 @@ pub struct Input<'a> {
     /// Whether the CPU sampler ran at compile time ([`vm::cpu_profile::active`]): the frame
     /// changes (`ENTER`, the returns, `YIELD`, `ITER_NEXT_GEN`) take its requested sample.
     pub profiled: bool,
+    /// The code's loops and call returns ([`Shape`]).
+    pub shape: &'a Shape,
 }
 
 impl Input<'_> {
@@ -692,7 +723,7 @@ struct State {
     /// Committed space available after a partial eviction; never written while retired activations run.
     reuse: Range<usize>,
     /// Records by code object address.
-    records: HashMap<usize, Box<Record>>,
+    records: FastMap<usize, Box<Record>>,
     /// Records taken off their code by a flush while activations ran: freed with the area.
     #[expect(
         clippy::vec_box,
@@ -700,14 +731,14 @@ struct State {
     )]
     retired: Vec<Box<Record>>,
     /// Code objects (addresses) that failed to compile: not tried again before a flush.
-    refused: HashSet<usize>,
+    refused: FastSet<usize>,
     /// Code objects (addresses) refused only because their caller ran interpreted, with the
     /// entry trips from interpreted callers that refused them again without compiling; after
     /// [`MAX_DEFERRALS`] they are parked for good (their callers stayed interpreted).
-    deferred: HashMap<usize, u8>,
+    deferred: FastMap<usize, u8>,
     /// Loop headers (code object address, word) whose loops ran faster interpreted: their
     /// trips do not compile the code.
-    refused_loops: HashSet<(usize, u32)>,
+    refused_loops: FastSet<(usize, u32)>,
     /// Set when the area could not be mapped: nothing is compiled any more.
     failed: bool,
 }
@@ -1034,8 +1065,7 @@ impl Tier {
                 let (cost, saving) = if record.loops.is_empty() {
                     record.entry_verdict.get()
                 } else {
-                    let v = verdict_of(code, &record.map_storage, &record.generic.borrow(), &record.loops, Some(header as usize));
-                    (v.cost, v.saving)
+                    record.loop_verdict(header as usize)
                 };
                 if cost >= saving {
                     state.refused_loops.insert((key, header));
@@ -1095,7 +1125,7 @@ impl Tier {
     fn input<'a>(
         &self,
         code: Gc<Code>,
-        canon: &'a [Ins],
+        (canon, shape): (&'a [Ins], &'a Shape),
         exec: &'a [u8],
         misses: usize,
         (js_sites, new_plans): (*const js::Site, *const NewPlan),
@@ -1127,6 +1157,7 @@ impl Tier {
             misses,
             step_counts: self.dump.then(|| self.step_counts.as_ptr().addr()),
             profiled: vm::cpu_profile::active(),
+            shape,
         }
     }
 
@@ -1150,13 +1181,14 @@ impl Tier {
         let slots = if js_sites.is_empty() { core::ptr::null() } else { js_sites.as_ptr() };
         let new_plans: Box<[NewPlan]> = code.call_sites().iter().map(|_| NewPlan::new()).collect();
         let plans = if new_plans.is_empty() { core::ptr::null() } else { new_plans.as_ptr() };
-        let input = self.input(code, code.canon(), &exec, (&raw const *misses).addr(), (slots, plans));
+        let shape = Shape::of(code.canon());
+        let input = self.input(code, (code.canon(), &shape), &exec, (&raw const *misses).addr(), (slots, plans));
         let mut assembled = isa::assemble(&input)?;
         let header = match caller {
             Caller::Loop(header) => Some(header as usize),
             Caller::Interpreted | Caller::Native | Caller::Compiled | Caller::Floor => None,
         };
-        let loops = loop_ranges(code.canon());
+        let Shape { loops, returns } = shape;
         let judge = |header| verdict_of(code, &assembled.map, &assembled.generic, &loops, header);
         let Verdict { cost, saving } = judge(header);
         let entry_verdict = match header {
@@ -1274,7 +1306,7 @@ impl Tier {
             misses,
             recompiles: Cell::new(0),
             compiled_from: RefCell::new(exec),
-            reentry: RefCell::new(reentry_points(code, &assembled.generic)),
+            reentry: RefCell::new(reentry_points(code, &assembled.generic, &returns)),
             generic: RefCell::new(assembled.generic.into_boxed_slice()),
             entry_verdict: Cell::new(entry_verdict),
             #[cfg(target_arch = "aarch64")]
@@ -1286,6 +1318,7 @@ impl Tier {
             loops: loops.into_boxed_slice(),
             entry_warmup_pending: Cell::new(caller == Caller::Floor),
             previous_entries: Cell::new(0),
+            loop_verdicts: RefCell::new(Vec::new()),
         });
         code.set_baseline((&raw const *record).cast());
         let slot = &raw const *record.slot;
@@ -1521,7 +1554,8 @@ impl Tier {
         let Some(runtime) = self.runtime() else {
             return false;
         };
-        let input = self.input(code, code.canon(), &exec, misses, slots);
+        let shape = Shape::of(code.canon());
+        let input = self.input(code, (code.canon(), &shape), &exec, misses, slots);
         let Some(mut assembled) = isa::assemble(&input) else {
             return false;
         };
@@ -1547,7 +1581,7 @@ impl Tier {
         record.len = assembled.bytes.len();
         record.hot = assembled.hot;
         record.pool = assembled.pool;
-        *record.reentry.get_mut() = reentry_points(code, &assembled.generic);
+        *record.reentry.get_mut() = reentry_points(code, &assembled.generic, &shape.returns);
         *record.generic.get_mut() = assembled.generic.into_boxed_slice();
         #[cfg(target_arch = "aarch64")]
         {
@@ -1558,6 +1592,7 @@ impl Tier {
             }
         }
         record.entry_verdict.set((whole.cost, whole.saving));
+        record.loop_verdicts.get_mut().clear();
         true
     }
 
@@ -1592,8 +1627,10 @@ impl Tier {
         if crate::engine::anchorless(code, offset) || (!self.always && yields_at_once(code, offset as usize)) {
             return None;
         }
-        self.compile_for(engine, code, Caller::Loop(offset), false)?;
-        self.body_slot(code, offset)
+        let c = self.compile_for(engine, code, Caller::Loop(offset), false);
+        c?;
+        let b = self.body_slot(code, offset);
+        b
     }
 
     /// Compile a hot floor without replacing a trace entry. Word one is reached only
@@ -1882,22 +1919,34 @@ fn verdict_of(
     // Per word: whether it counts. A word inside a loop whose header carries a trace anchor
     // (`JLOOP`) never does; else every word counts for the whole code (no header, or no
     // loops), and for a header only the words of the loops around it.
-    let words = map.len().max(code.canon().len());
+    let canon = code.canon();
+    let words = map.len().max(canon.len());
     let mut counts = vec![header.is_none() || ranges.is_empty(); words];
-    let mut traced = vec![false; words];
-    for range in ranges {
+    // SAFETY: every range starts at a canonical backedge target of this code.
+    let is_traced = |range: &core::ops::RangeInclusive<usize>| {
+        unsafe { code.at(*range.start() as u32).read() }.op_byte() == vm::jit_api::JLOOP
+    };
+    let clipped = |range: &core::ops::RangeInclusive<usize>| {
         let end = (*range.end()).min(words.saturating_sub(1));
-        if *range.start() > end {
-            continue;
-        }
-        // SAFETY: every range starts at a canonical backedge target of this code.
-        if unsafe { code.at(*range.start() as u32).read() }.op_byte() == vm::jit_api::JLOOP {
-            traced[*range.start()..=end].fill(true);
-        } else if around.is_none_or(|h| range.contains(&h)) {
-            counts[*range.start()..=end].fill(true);
+        (*range.start() <= end).then(|| *range.start()..=end)
+    };
+    for range in ranges {
+        if let Some(words) = clipped(range)
+            && !is_traced(range)
+            && around.is_none_or(|h| range.contains(&h))
+        {
+            counts[words].fill(true);
         }
     }
-    let counted = |pc: usize| counts.get(pc).is_some_and(|&counts| counts) && !traced[pc];
+    // The traced loops' words never count, whichever loops contain them.
+    for range in ranges {
+        if let Some(words) = clipped(range)
+            && is_traced(range)
+        {
+            counts[words].fill(false);
+        }
+    }
+    let counted = |pc: usize| counts[pc];
     let mut instructions = (0..map.len()).filter(|&pc| map[pc] != 0 && counted(pc)).count();
     let (mut generic, mut runs, mut previous_end) = (0, 0, None);
     // Steps are emitted in bytecode order. Only the preceding generic instruction
@@ -1909,35 +1958,12 @@ fn verdict_of(
                 runs += usize::from(previous_end != Some(pc));
             }
         }
-        previous_end = instruction_len(code.canon(), pc).map(|len| pc + len);
+        previous_end = instruction_len(canon, pc).map(|len| pc + len);
     }
     Verdict {
         cost: runs * RUN_COST + (generic - runs) * RUN_STEP_COST,
         saving: (instructions - generic) * TEMPLATE_GAIN,
     }
-}
-
-/// Per word of `canon`: whether an instruction starts there right after a call instruction
-/// (`CALL`, `CALL_KW`, `CALL_METHOD`, `CALL_EX` and their quickened forms), where a callee's
-/// return continues.
-pub fn return_pcs(canon: &[Ins]) -> Vec<bool> {
-    let mut returns = vec![false; canon.len()];
-    let mut pc = 0;
-    while pc < canon.len() {
-        let Some(len) = instruction_len(canon, pc) else {
-            break;
-        };
-        let core = canon[pc + canon[pc].prefix_words()].op();
-        if matches!(
-            core,
-            Some(Op::CALL | Op::CALL_KW | Op::CALL_METHOD | Op::CALL_EX)
-        ) && pc + len < canon.len()
-        {
-            returns[pc + len] = true;
-        }
-        pc += len;
-    }
-    returns
 }
 
 /// The instructions [`yields_at_once`] looks ahead.
@@ -2001,11 +2027,17 @@ impl Reentry {
     }
 }
 
-/// Returns with templates, and the actual saved PCs of JS suspensions.
-fn reentry_points(code: Gc<Code>, generic: &[(usize, Op)]) -> Box<[Reentry]> {
+/// Returns with templates, and the actual saved PCs of JS suspensions. `returns` marks the
+/// words right after calls ([`Shape::returns`]).
+fn reentry_points(code: Gc<Code>, generic: &[(usize, Op)], returns: &[bool]) -> Box<[Reentry]> {
+    let generic = |pc: usize| generic.iter().any(|&(at, _)| at == pc);
+    if !(code.is_resumable() && code.has_flags(compiler::CodeFlags::JS)) {
+        return (0..returns.len())
+            .filter(|&pc| returns[pc] && !generic(pc))
+            .map(|pc| Reentry::Return(pc as u32))
+            .collect();
+    }
     let canon = code.canon();
-    let generic: HashSet<usize> = generic.iter().map(|&(pc, _)| pc).collect();
-    let resumable = code.is_resumable() && code.has_flags(compiler::CodeFlags::JS);
     let mut points = Vec::new();
     let mut pc = 0;
     while let Some(&word) = canon.get(pc) {
@@ -2013,7 +2045,7 @@ fn reentry_points(code: Gc<Code>, generic: &[(usize, Op)]) -> Box<[Reentry]> {
         let core = canon[pc + word.prefix_words()];
         pc += len;
         if pc >= canon.len() { break; }
-        if resumable && core.op() == Some(Op::YIELD) {
+        if core.op() == Some(Op::YIELD) {
             points.push(Reentry::Resume(pc as u32));
             // The raw-item job has already unpacked the iterator result and skips
             // the single-word JMP after this particular suspension.
@@ -2022,13 +2054,106 @@ fn reentry_points(code: Gc<Code>, generic: &[(usize, Op)]) -> Box<[Reentry]> {
             {
                 points.push(Reentry::Resume((pc + 1) as u32));
             }
-        } else if matches!(core.op(), Some(Op::CALL | Op::CALL_KW | Op::CALL_METHOD | Op::CALL_EX))
-            && !generic.contains(&pc)
-        {
+        } else if returns[pc] && !generic(pc) {
             points.push(Reentry::Return(pc as u32));
         }
     }
     points.into_boxed_slice()
+}
+
+/// One decode of a code object's canonical words: what the compiler, the refusal rule and
+/// the re-entry points need of its control flow.
+#[derive(Debug)]
+pub struct Shape {
+    /// The word ranges of its loops: from each backward jump's target to the jump.
+    pub loops: Vec<core::ops::RangeInclusive<usize>>,
+    /// Per word: whether an instruction starts there right after a call instruction (`CALL`,
+    /// `CALL_KW`, `CALL_METHOD`, `CALL_EX`, also behind a `WIDE` prefix), where a callee's
+    /// return continues.
+    pub returns: Vec<bool>,
+}
+
+impl Shape {
+    /// The shape of `canon`.
+    pub fn of(canon: &[Ins]) -> Self {
+        /// What a word's opcode byte tells: the words of an unprefixed instruction (0: not
+        /// one) and its [`Role`].
+        const ROLES: [(u8, Role); 256] = {
+            let mut roles = [(0, Role::Other); 256];
+            let mut index = 0;
+            while index < Op::ALL.len() {
+                let op = Op::ALL[index];
+                let role = match op {
+                    Op::JMP | Op::BR_TRUE | Op::BR_FALSE => Role::Jump,
+                    Op::BR_CMP_VV | Op::BR_CMP_VK | Op::ITER_NEXT | Op::JS_BR_TRUTHY
+                    | Op::JS_BR_CMP => Role::Branch,
+                    Op::CALL | Op::CALL_KW | Op::CALL_METHOD | Op::CALL_EX => Role::Call,
+                    _ => Role::Other,
+                };
+                roles[op as usize] = (op.words() as u8, role);
+                index += 1;
+            }
+            roles
+        };
+        let mut loops = Vec::new();
+        let mut returns = vec![false; canon.len()];
+        let mut pc = 0;
+        while pc < canon.len() {
+            let first = canon[pc];
+            let (len, role) = match ROLES[usize::from(first.op_byte())] {
+                (words, role) if first.prefix_words() == 0 && words != 0 => (usize::from(words), role),
+                _ => {
+                    let Some(len) = instruction_len(canon, pc) else {
+                        break;
+                    };
+                    let core = canon[pc + first.prefix_words()].op_byte();
+                    (len, ROLES[usize::from(core)].1.prefixed())
+                }
+            };
+            let displacement = match role {
+                Role::Jump => Some(first.sd()),
+                Role::Branch => canon.get(pc + 1).map(|word| word.x_displacement()),
+                Role::Call => {
+                    if pc + len < canon.len() {
+                        returns[pc + len] = true;
+                    }
+                    None
+                }
+                Role::Other => None,
+            };
+            if let Some(target) =
+                displacement.and_then(|displacement| (pc + len).checked_add_signed(displacement))
+                && target <= pc
+            {
+                loops.push(target..=pc);
+            }
+            pc += len;
+        }
+        Self { loops, returns }
+    }
+}
+
+/// How [`Shape::of`] reads an instruction.
+#[derive(Clone, Copy)]
+enum Role {
+    /// A jump by its signed D field.
+    Jump,
+    /// A branch by its X word's displacement.
+    Branch,
+    /// A call, after which a callee's return continues.
+    Call,
+    Other,
+}
+
+impl Role {
+    /// The role of a `WIDE`-prefixed instruction with this core: only a call keeps it (a
+    /// prefixed jump's displacement is not its prefix's D field or second word).
+    const fn prefixed(self) -> Self {
+        match self {
+            Self::Call => Self::Call,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// The word ranges of `canon`'s loops: from each backward jump's target to the jump.

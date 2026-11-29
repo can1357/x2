@@ -690,12 +690,13 @@ pub const FIRST_TRIP_EDGES: u16 = 1000;
 
 /// Machine instructions the baseline tier spends compiling a code object, about: this many
 /// per word of bytecode (templates, their encoding, the re-entry slots of its return points)
-/// plus [`FLOOR_COST_BASE`]. Fits 65K for 4 words, 125K for 20 and 783K for 160 (arm64,
-/// `jit.compileBaseline` on the `call` and typed-array micro functions).
-pub const FLOOR_COST_PER_WORD: usize = 4500;
+/// plus [`FLOOR_COST_BASE`]. Fits 36K for 4 words, 75K for 21 and 302K for 96, and errs high
+/// for longer code (358K for 176) (arm64, `jit.compileBaseline` on `call`'s `f` and `main`,
+/// two typed-array micro functions).
+pub const FLOOR_COST_PER_WORD: usize = 2800;
 
 /// The fixed part of a compilation's cost ([`FLOOR_COST_PER_WORD`]).
-pub const FLOOR_COST_BASE: usize = 50_000;
+pub const FLOOR_COST_BASE: usize = 29_000;
 
 /// Machine instructions a call from baseline code saves over one from the interpreter, about:
 /// the interpreter's call and the transition into the callee's machine code (`call.js` runs

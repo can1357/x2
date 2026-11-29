@@ -34,7 +34,7 @@ use super::{
     RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, SampleFn, Shared, TraceFn, allocate_instance, allocate_instance_planned, NewPlan,
     anchored_byte, build_list, build_tuple, dict_item, dict_leaf, dict_remove, dict_store,
     enter_trace, exc_match, get_iter, instruction_len, iter_native, js, list_append, make_function,
-    membership, recompile, record_offsets, return_pcs, sample, service, step,
+    membership, recompile, record_offsets, sample, service, step,
 };
 use isa::x64::{
     Alu, Cond, CpuFeatures, Emitter, Ext, Gpr, Mem, RegMem, Round, Scale, Shift, SseOp, Width, Xmm, forms,
@@ -1502,8 +1502,6 @@ struct Compiler<'a, 'b> {
     generic: Vec<(usize, Op)>,
     /// The generic runs found by the first pass.
     runs: Runs,
-    /// Per word: an instruction starts there right after a call ([`return_pcs`]).
-    returns: Vec<bool>,
 }
 
 /// Compiles the code object `input` describes: a first pass finds the generic instructions,
@@ -1543,7 +1541,6 @@ fn compile(input: &Input<'_>, runs: Runs, short: Vec<bool>) -> Option<(Assembled
         to_exited,
         generic: Vec::new(),
         runs,
-        returns: return_pcs(input.canon),
     };
     let asm = &mut compiler.asm;
     asm.bind(to_transfer);
@@ -1621,7 +1618,7 @@ const fn js_cond(cmp: JsCmp) -> Cond {
 impl Compiler<'_, '_> {
     /// The template of the instruction at word `pc`, `len` words long.
     fn instruction(&mut self, pc: usize, len: usize) {
-        if self.input.entry_traces && self.returns[pc] {
+        if self.input.entry_traces && self.input.shape.returns[pc] {
             // A native or inline call can fall through without visiting transfer.
             self.asm.lea(RAX, KBASE, self.delta(pc));
             self.asm.ldb(R10, RAX, 0);
@@ -1866,7 +1863,7 @@ impl Compiler<'_, '_> {
         self.asm.lea(RAX, KBASE, self.delta(stop));
         let loops = self.input.code.loops();
         let header = pc <= 1
-            || self.returns[pc]
+            || self.input.shape.returns[pc]
             || loops.contains(&(pc as u32))
             || (pc > 0 && loops.contains(&(pc as u32 - 1)));
         if header {

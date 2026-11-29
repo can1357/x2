@@ -937,9 +937,20 @@ pub(super) fn yield_plan(code: Gc<Code>, pc: usize, len: usize) -> Option<YieldP
 /// an anchor byte runs the byte the anchor saved (the site may have been requickened since
 /// compilation), any other word its canonical form.
 pub(super) fn quickened_family(canonical: Op) -> bool {
-    Op::ALL
-        .iter()
-        .any(|&op| op != canonical && op.canonical() == canonical)
+    /// Per opcode byte: whether another opcode quickens to it.
+    const FAMILIES: [bool; 256] = {
+        let mut families = [false; 256];
+        let mut index = 0;
+        while index < Op::ALL.len() {
+            let op = Op::ALL[index];
+            if op as u8 != op.canonical() as u8 {
+                families[op.canonical() as usize] = true;
+            }
+            index += 1;
+        }
+        families
+    };
+    FAMILIES[canonical as usize]
 }
 
 #[cfg(test)]

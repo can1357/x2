@@ -219,7 +219,7 @@ mod tests {
             a::cond_select(a::CondSel::Csel, X, X2, X5, X4, Cond::Ge).unwrap()
         );
         assert!(
-            matches!(&a.fixups[..], [(Section::Hot, pc, Target::Label(label))] if *label == fail && *pc + 2 == a.hot.len())
+            matches!(&a.fixups_from(0).collect::<Vec<_>>()[..], [(Section::Hot, pc, Fixup::Label(label))] if *label == fail && *pc + 2 == a.hot.len())
         );
     }
 
