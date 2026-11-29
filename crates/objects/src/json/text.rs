@@ -5,7 +5,7 @@
 //! finished text becomes a string without a UTF-8 or ASCII scan: [`Text`] records the
 //! largest character written and how many characters the bytes hold.
 
-use core::{ptr, slice};
+use core::ptr;
 
 use abi::Value;
 
@@ -181,6 +181,13 @@ pub trait CodeUnit: Copy + Into<u32> {
 
     /// The first [`Self::LANES`] of `units` (at least that many), the first in the low lane.
     fn word(units: &[Self]) -> u64;
+
+    /// Writes the leading units of `units` that a JSON string literal holds unchanged
+    /// ([`crate::json::plain`]) to `out` as bytes and returns how many.
+    ///
+    /// # Safety
+    /// `out` is valid for `units.len()` byte writes.
+    unsafe fn copy_plain_prefix(units: &[Self], out: *mut u8) -> usize;
 }
 
 impl CodeUnit for u8 {
@@ -190,6 +197,14 @@ impl CodeUnit for u8 {
     #[inline(always)]
     fn word(units: &[Self]) -> u64 {
         u64::from_le_bytes(*units.first_chunk().expect("a word of units"))
+    }
+
+    #[inline(always)]
+    unsafe fn copy_plain_prefix(units: &[Self], out: *mut u8) -> usize {
+        let run = &units[..plain_prefix(units)];
+        // SAFETY: caller contract; `run` is a prefix of `units`.
+        unsafe { copy_bytes(run, out) };
+        run.len()
     }
 }
 
@@ -202,6 +217,92 @@ impl CodeUnit for u16 {
         let &[a, b, c, d] = units.first_chunk().expect("a word of units");
         u64::from(a) | (u64::from(b) << 16) | (u64::from(c) << 32) | (u64::from(d) << 48)
     }
+
+    #[inline(always)]
+    unsafe fn copy_plain_prefix(units: &[Self], out: *mut u8) -> usize {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let start = {
+            let mut index = 0;
+            while let Some(block) = units.get(index..).and_then(<[u16]>::first_chunk::<8>) {
+                // SAFETY: eight of the caller's `units.len()` writable bytes from `index`.
+                let special = unsafe { narrow_block(block, out.add(index)) };
+                if special != 0 {
+                    return index + (special.trailing_zeros() / NARROW_MASK_BITS) as usize;
+                }
+                index += 8;
+            }
+            index
+        };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let start = 0;
+        let narrow = |word: u64, at: *mut u8| {
+            // Lanes a, b, c, d at bits 0, 16, 32, 48 (each below 0x80): pair them into
+            // `a | b << 8` and `c | d << 8` at bits 0 and 32, then join the pairs.
+            let pairs = (word | (word >> 8)) & 0x0000_FFFF_0000_FFFF;
+            let bytes = (pairs | (pairs >> 16)) as u32;
+            // SAFETY: `narrow_plain_words` passes room for a word's four units.
+            unsafe { at.cast::<[u8; 4]>().write_unaligned(bytes.to_le_bytes()) };
+        };
+        // SAFETY: caller contract, the units before `start` written above.
+        unsafe { narrow_plain_words(units, out, start, narrow) }
+    }
+}
+
+/// Mask bits [`narrow_block`] reports per unit.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const NARROW_MASK_BITS: u32 = if cfg!(target_arch = "x86_64") { 2 } else { 8 };
+
+/// Writes the eight units of `block` truncated to bytes at `out` (the bytes of the units
+/// [`crate::json::plain`] accepts are those units) and returns bits
+/// `NARROW_MASK_BITS * i ..` set where unit `i` is not plain.
+///
+/// # Safety
+/// `out` is valid for eight byte writes.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn narrow_block(block: &[u16; 8], out: *mut u8) -> u32 {
+    use core::arch::x86_64::{
+        _mm_cmpeq_epi16, _mm_cmpgt_epi16, _mm_cmplt_epi16, _mm_loadu_si128, _mm_movemask_epi8,
+        _mm_or_si128, _mm_packus_epi16, _mm_set1_epi16, _mm_storel_epi64,
+    };
+    // SAFETY: SSE2 is part of every x86-64 target; `block` is sixteen readable bytes and
+    // `out` eight writable ones (caller contract).
+    unsafe {
+        let units = _mm_loadu_si128(block.as_ptr().cast());
+        let equals = |unit: u8| _mm_cmpeq_epi16(units, _mm_set1_epi16(i16::from(unit)));
+        // Signed compares: a unit from 0x8000 up is negative, so below 0x20.
+        let special = _mm_or_si128(
+            _mm_or_si128(_mm_cmplt_epi16(units, _mm_set1_epi16(0x20)), _mm_cmpgt_epi16(units, _mm_set1_epi16(0x7e))),
+            _mm_or_si128(equals(b'"'), equals(b'\\')),
+        );
+        _mm_storel_epi64(out.cast(), _mm_packus_epi16(units, units));
+        _mm_movemask_epi8(special).cast_unsigned()
+    }
+}
+
+/// As the x86-64 [`narrow_block`], eight mask bits per unit.
+///
+/// # Safety
+/// `out` is valid for eight byte writes.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn narrow_block(block: &[u16; 8], out: *mut u8) -> u64 {
+    use core::arch::aarch64::{
+        vceqq_u16, vcgtq_u16, vcltq_u16, vdupq_n_u16, vget_lane_u64, vld1q_u16, vmovn_u16,
+        vorrq_u16, vreinterpret_u64_u8, vst1_u8,
+    };
+    // SAFETY: NEON is part of every AArch64 target; `block` is sixteen readable bytes and
+    // `out` eight writable ones (caller contract).
+    unsafe {
+        let units = vld1q_u16(block.as_ptr());
+        let equals = |unit: u8| vceqq_u16(units, vdupq_n_u16(u16::from(unit)));
+        let special = vorrq_u16(
+            vorrq_u16(vcltq_u16(units, vdupq_n_u16(0x20)), vcgtq_u16(units, vdupq_n_u16(0x7e))),
+            vorrq_u16(equals(b'"'), equals(b'\\')),
+        );
+        vst1_u8(out, vmovn_u16(units));
+        vget_lane_u64::<0>(vreinterpret_u64_u8(vmovn_u16(special)))
+    }
 }
 
 impl CodeUnit for u32 {
@@ -213,28 +314,79 @@ impl CodeUnit for u32 {
         let &[a, b] = units.first_chunk().expect("a word of units");
         u64::from(a) | (u64::from(b) << 32)
     }
+
+    #[inline(always)]
+    unsafe fn copy_plain_prefix(units: &[Self], out: *mut u8) -> usize {
+        let narrow = |word: u64, at: *mut u8| {
+            let bytes = (word | (word >> 24)) as u16;
+            // SAFETY: `narrow_plain_words` passes room for a word's two units.
+            unsafe { at.cast::<[u8; 2]>().write_unaligned(bytes.to_le_bytes()) };
+        };
+        // SAFETY: caller contract.
+        unsafe { narrow_plain_words(units, out, 0, narrow) }
+    }
 }
 
 /// The number of leading `units` that a JSON string literal holds unchanged
 /// ([`crate::json::plain`]), tested a word of units at a time.
 #[inline(always)]
 fn plain_prefix<U: CodeUnit>(units: &[U]) -> usize {
-    // Borrows only set spurious bits in lanes after the first that matches.
-    let zero = |word: u64| word.wrapping_sub(U::ONES) & !word & U::SIGNS;
     let mut index = 0;
     while index + U::LANES <= units.len() {
-        let word = U::word(&units[index..]);
-        let control = word.wrapping_sub(U::ONES * 0x20) & !word & U::SIGNS;
-        let special = zero(word ^ (U::ONES * u64::from(b'"')))
-            | zero(word ^ (U::ONES * u64::from(b'\\')))
-            | zero(word ^ (U::ONES * 0x7F));
-        let hit = (word & U::WIDE) | control | special;
+        let hit = special_lanes::<U>(U::word(&units[index..]));
         if hit != 0 {
             return index + hit.trailing_zeros() as usize / (64 / U::LANES);
         }
         index += U::LANES;
     }
     index + units[index..].iter().take_while(|&&unit| crate::json::plain(unit.into())).count()
+}
+
+/// The sign bit of each lane of `word` whose unit is not [`crate::json::plain`], and maybe
+/// spurious bits in lanes after the first such: only the lowest set bit is exact.
+#[inline(always)]
+fn special_lanes<U: CodeUnit>(word: u64) -> u64 {
+    // Borrows only set spurious bits in lanes after the first that matches.
+    let zero = |word: u64| word.wrapping_sub(U::ONES) & !word & U::SIGNS;
+    let control = word.wrapping_sub(U::ONES * 0x20) & !word & U::SIGNS;
+    let special = zero(word ^ (U::ONES * u64::from(b'"')))
+        | zero(word ^ (U::ONES * u64::from(b'\\')))
+        | zero(word ^ (U::ONES * 0x7F));
+    (word & U::WIDE) | control | special
+}
+
+/// [`CodeUnit::copy_plain_prefix`] of wide units, a word of units per test, from `index`
+/// (the units before it already written); `narrow` writes a plain word's lanes as bytes.
+///
+/// # Safety
+/// `out` is valid for `units.len()` byte writes.
+#[inline(always)]
+unsafe fn narrow_plain_words<U: CodeUnit>(
+    units: &[U], out: *mut u8, mut index: usize, narrow: impl Fn(u64, *mut u8),
+) -> usize {
+    while index + U::LANES <= units.len() {
+        let word = U::word(&units[index..]);
+        let hit = special_lanes::<U>(word);
+        if hit != 0 {
+            let plain = hit.trailing_zeros() as usize / (64 / U::LANES);
+            for offset in 0..plain {
+                // SAFETY: within the first `units.len()` bytes of `out`.
+                unsafe { out.add(index + offset).write(units[index + offset].into() as u8) };
+            }
+            return index + plain;
+        }
+        // SAFETY: as above, `U::LANES` bytes from `index`.
+        narrow(word, unsafe { out.add(index) });
+        index += U::LANES;
+    }
+    while let Some(&unit) = units.get(index)
+        && crate::json::plain(unit.into())
+    {
+        // SAFETY: as above.
+        unsafe { out.add(index).write(unit.into() as u8) };
+        index += 1;
+    }
+    index
 }
 
 impl Text {
@@ -381,16 +533,9 @@ impl Text {
                 while index < end {
                     // Runs of special units, such as box drawing, skip the word scan.
                     if crate::json::plain(units[index].into()) {
-                        let run = &units[index..index + plain_prefix(&units[index..end])];
-                        if size_of::<U>() == 1 {
-                            copy_bytes(slice::from_raw_parts(run.as_ptr().cast::<u8>(), run.len()), out.add(written));
-                        } else {
-                            for (offset, &unit) in run.iter().enumerate() {
-                                out.add(written + offset).write(unit.into() as u8);
-                            }
-                        }
-                        index += run.len();
-                        written += run.len();
+                        let run = U::copy_plain_prefix(&units[index..end], out.add(written));
+                        index += run;
+                        written += run;
                         if index == end {
                             break;
                         }

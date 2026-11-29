@@ -206,11 +206,13 @@ pub fn string_stop(bytes: &[u8], strict: bool) -> usize {
 }
 
 /// `S_CHAR`: printable ASCII that needs no escape.
+#[inline]
 pub const fn plain(c: u32) -> bool {
     c >= 0x20 && c <= 0x7e && c != b'\\' as u32 && c != b'"' as u32
 }
 
 /// The two-character escape of `c`, if it has one.
+#[inline]
 pub const fn short_escape(c: u32) -> Option<u8> {
     match c {
         0x5c => Some(b'\\'),
