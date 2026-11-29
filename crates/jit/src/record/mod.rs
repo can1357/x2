@@ -3761,6 +3761,16 @@ impl Recorder {
         // An entry trace stops at the first loop header of its frame (an anchor, a backward
         // jump's target, an entry of `Code::loops`): the loop gets its own root trace.
         let header = backward || self.code.loops().contains(&offset);
+        // So does the header of a loop the baseline tier runs as a native numeric region: the
+        // exit resumes in that code, which enters the region. Recording on would unroll the
+        // loop until the trace grew too long.
+        let region = self.side
+            && !inlined
+            && header
+            // SAFETY: the recording's thread has its engine registered for its life.
+            && unsafe { Engine::of(vm) }
+                .and_then(Engine::baseline)
+                .is_some_and(|tier| tier.has_js_region(self.code, offset));
         // Reaching the compiled loop of an ordinary callee need not rewind the
         // call and run it in baseline. The snapshot at the header already has
         // exactly the frames a call link materialises. Leave short-loop unrolling,
@@ -3818,13 +3828,25 @@ impl Recorder {
             && (self.unrolled_at(offset) as usize) < STRIP_GROUP - 1
             && strip_admits(&self.strip_paths, self.count)
             && self.trip_distance(offset).is_some_and(|distance| distance >= 4);
+        // A side trace that reaches the header of a loop outside its root's loop (any loop,
+        // under an entry or stitch root) stops there as an entry trace does: that loop gets
+        // its own root trace. Unrolling it would record its iterations until the trace grew
+        // too long, an abort that wastes the whole recording.
+        let outer_header = self.side
+            && !inlined
+            && header
+            && !anchor
+            && offset != self.header
+            && !self.in_root_loop(vm, offset);
         let closes = !inlined
             && self.count > 0
             && !strip
             && if self.entry || self.stitch {
                 (anchor || header) && !short_loop
             } else {
-                (offset == self.header && !through_start) || (self.side && anchor) || root_link
+                (offset == self.header && !through_start)
+                    || (self.side && (anchor || region || outer_header))
+                    || root_link
             };
         // A side trace follows the back edges of loops without a trace; a root loop trace
         // unrolls an inner loop the engine knows to be short (LuaJIT `innerloopleft`,
@@ -3866,7 +3888,7 @@ impl Recorder {
             false
         };
         // An anchor byte is never recorded: it either closes (above) or ends the recording.
-        let abort = if self.side && anchor && self.count == 0 {
+        let abort = if self.side && (anchor || region) && self.count == 0 {
             Some("side trace starts at a compiled loop")
         } else if (anchor && !strip) || (backward && !unrolls && !instunroll) {
             Some("inner loop")
@@ -5136,6 +5158,28 @@ impl Recorder {
         } else {
             counted_latch_distance(self.code, &insn, header, |slot| self.value(slot))
         }
+    }
+
+    /// Whether word `offset` of the current frame's code lies in the loop a side trace's root
+    /// trace runs: the root is a loop trace of this code, and `offset` is in the range from its
+    /// anchor to the loop's farthest back edge.
+    fn in_root_loop(&self, vm: &VmThread, offset: u32) -> bool {
+        let Some(parent) = self.start.parent else {
+            return false;
+        };
+        // SAFETY: the recording's thread has its engine registered for its life.
+        let Some(trace) = unsafe { Engine::of(vm) }.and_then(|engine| engine.trace(parent.trace))
+        else {
+            return false;
+        };
+        let root = trace.root();
+        if root.kind != AnchorKind::Loop || root.code != self.code {
+            return false;
+        }
+        let (anchor, offset) = (root.anchor as usize, offset as usize);
+        crate::baseline::loop_ranges(self.code.canon())
+            .iter()
+            .any(|range| *range.start() == anchor && range.contains(&offset))
     }
 
     /// Back edges to the loop header at word offset `offset` of the current frame's code the

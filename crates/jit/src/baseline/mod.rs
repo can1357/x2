@@ -850,10 +850,17 @@ impl Tier {
             .contains_key(&code.as_ptr().addr())
     }
 
-    #[cfg(target_arch = "aarch64")]
+    /// Whether `code`'s baseline record runs the loop at `header` as a native numeric region
+    /// (always false off arm64, which compiles none).
     pub(super) fn has_js_region(&self, code: Gc<Code>, header: u32) -> bool {
-        self.state.borrow().records.get(&code.as_ptr().addr())
-            .is_some_and(|record| record.js_regions.binary_search(&header).is_ok())
+        #[cfg(target_arch = "aarch64")]
+        return self.state.borrow().records.get(&code.as_ptr().addr())
+            .is_some_and(|record| record.js_regions.binary_search(&header).is_ok());
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = (code, header);
+            false
+        }
     }
 
     /// Whether `code` has a baseline record, without panicking on a busy tier.
@@ -1983,7 +1990,7 @@ fn reentry_points(code: Gc<Code>, generic: &[(usize, Op)]) -> Box<[Reentry]> {
 }
 
 /// The word ranges of `canon`'s loops: from each backward jump's target to the jump.
-fn loop_ranges(canon: &[Ins]) -> Vec<core::ops::RangeInclusive<usize>> {
+pub(crate) fn loop_ranges(canon: &[Ins]) -> Vec<core::ops::RangeInclusive<usize>> {
     let mut ranges = Vec::new();
     let mut pc = 0;
     while pc < canon.len() {

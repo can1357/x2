@@ -601,7 +601,10 @@ now; a loop that runs past 4056 passes during an import is traced.
   A root entry's initial guard retains the normal threshold so it can train before
   the entry-mismatch check retires it. Return and loop tails retain their usual link
   threshold. The recorder ends it at the first anchor it reaches (or back at
-  its start) with a final snapshot there. When that anchor has a trace, the side trace links
+  its start) with a final snapshot there. It also ends at the header of a loop the baseline
+  tier runs as a native numeric region, and at the header of a loop outside its root's loop
+  (any loop, under an entry or stitch root), as an entry trace does: unrolling such a loop
+  would record until the trace grew too long. When that anchor has a trace, the side trace links
   to it (`Input::link`: the tail polls before writing the snapshot back into the frame and
   jumping to the trace's entry). A root guard and a side trace can otherwise cycle without
   reaching the root loop's poll. A pending poll restores the tail snapshot and services the
