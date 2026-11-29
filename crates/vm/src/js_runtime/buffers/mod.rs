@@ -84,6 +84,26 @@ pub(super) static NODE_BUFFER: TypeKey = TypeKey::new("node:buffer.Buffer");
 
 /// `ArrayBuffer`.
 pub static JS_ARRAY_BUFFER_TYPE: TypeKey = TypeKey::new("ArrayBuffer");
+
+/// Nonzero once any backing cell's visible bytes shrank in this process (a detach, a
+/// transfer, a shrinking resize): until then every initialized fixed-length view lies inside
+/// its buffer, which compiled code may rely on instead of checking each view ([`bounds_shrunk`]).
+static BOUNDS_SHRUNK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Whether a backing cell's visible bytes ever shrank in this process.
+pub fn bounds_shrunk() -> bool {
+    BOUNDS_SHRUNK.load(core::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// The address of the byte [`bounds_shrunk`] reads, for compiled code (0 until a shrink).
+pub fn bounds_shrunk_flag() -> *const u8 {
+    BOUNDS_SHRUNK.as_ptr()
+}
+
+/// Records that a backing cell's visible bytes shrank.
+fn note_shrink() {
+    BOUNDS_SHRUNK.store(1, core::sync::atomic::Ordering::Relaxed);
+}
 /// `SharedArrayBuffer`: the same payload as `ArrayBuffer`, flagged [`BUFFER_SHARED`].
 pub static JS_SHARED_ARRAY_BUFFER_TYPE: TypeKey = TypeKey::new("SharedArrayBuffer");
 /// `%TypedArray%`, the abstract base of the typed array constructors.
@@ -355,12 +375,16 @@ impl BackingCell {
         debug_assert!(!self.is_detached());
         debug_assert!(matches!(&self.storage, Storage::External { .. } | Storage::Shared(_))
             || byte_len <= self.capacity());
+        if byte_len < self.byte_len.get() {
+            note_shrink();
+        }
         self.byte_len.set(byte_len);
     }
 
     /// Detaches: every view reads length 0 at once. Owned storage is freed now when nothing
     /// exports it, otherwise when the last export lets go of the cell.
     pub fn detach(&self) {
+        note_shrink();
         self.byte_len.set(0);
         self.data.set(NonNull::dangling().as_ptr());
         self.state.set(BackingState::Detached);

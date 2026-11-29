@@ -51,13 +51,34 @@ fn guard_flags(rec: &mut Recorder, receiver: IrRef, flags: u8) -> RecResult<()> 
 }
 
 /// The view's backing cell, after guarding that the whole view lies inside the buffer's
-/// visible bytes (false once the buffer is detached or shrank below the view).
+/// visible bytes (false once the buffer is detached or shrank below the view): per view, or,
+/// before the trace calls anything, by [`no_shrink`] for every view at once.
 fn guard_live(rec: &mut Recorder, receiver: IrRef) -> RecResult<IrRef> {
     let cell = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::JsTaCell as u16)?;
+    if no_shrink(rec)? {
+        return Ok(cell);
+    }
     let available = rec.emit(IrOp::FLOAD, IrType::I64, cell.0, Field::BackingByteLen as u16)?;
     let end = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::JsTaByteEnd as u16)?;
     rec.guard(IrOp::ULE, end, available)?;
     Ok(cell)
+}
+
+/// Guards, when no backing cell ever shrank and nothing was called yet, that none has: every
+/// initialized fixed-length view is then inside its buffer (a view is made inside it, and only
+/// a shrink, which sets the flag, takes bytes away). False, nothing emitted, otherwise. A loop
+/// root that calls something reads the flag again at its header (`Recorder::recheck_dependencies`).
+fn no_shrink(rec: &mut Recorder) -> RecResult<bool> {
+    let ir = rec.ir();
+    if buffers::bounds_shrunk() || ir.chain(IrOp::CALLG).0 != 0 || ir.chain(IrOp::CALLS).0 != 0 {
+        return Ok(false);
+    }
+    let flag = access::kptr(rec, buffers::bounds_shrunk_flag() as usize)?;
+    let shrunk = rec.emit(IrOp::XLOAD, IrType::U8, flag.0, crate::ir::ops::XLOAD_READONLY)?;
+    let zero = ir_ok(rec.ir().k32(IrType::U8, 0))?;
+    rec.guard(IrOp::EQ, shrunk, zero)?;
+    rec.note_view_bounds();
+    Ok(true)
 }
 
 /// The fixed element count.

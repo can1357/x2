@@ -2871,6 +2871,9 @@ would cost more instructions (a 64-bit address to materialise) than the version 
 - **Policy.** An object that invalidated traces `deps::UNSTABLE_AFTER` (2) times is guarded by
   version again. A flush refuses a recording in progress that registered dependencies and keeps the
   table until the code is freed.
+- **Shrink flag.** Typed-array views recorded before any call rely on no buffer having shrunk
+  (jit-ir.md, typed-array views apart): like a dependency, a loop root that recorded a call
+  reads the process-wide flag again at its header, since the call may have shrunk a buffer.
   `Stats::invalidated` counts invalidated traces; `--jit-dump=trace` prints `invalidate trace
   N`. `X2_JIT_NODEPS=1` disables dependencies.
 - **Tests:** the `deps` unit tests of the `jit` crate, its `deps` integration test, corpus

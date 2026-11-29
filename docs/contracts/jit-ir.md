@@ -2638,6 +2638,12 @@ the guard. Obligations:
   every element of `v` lies in `[first_v, end_v)`. Views of one buffer, overlapping buffers
   and one view under two refs fail the guard; only it, never ownership or the refs being
   two, tells views apart.
+- *Shrink flag.* The `byte_end` check is per view only once the process has shrunk a buffer
+  or the trace has called something. Before that, one guard that a process-wide byte
+  (`js_runtime::buffers::bounds_shrunk_flag`) is still 0 covers every view: a view is made
+  inside its buffer and only a detach, a transfer or a shrinking resize takes bytes away,
+  each of which sets the byte for good. A loop root that calls reads the byte again at its
+  header (`Recorder::recheck_dependencies`).
 - *Stability.* A view's span moves only when its buffer is resized, transferred or detached,
   each a call; the trace reloads `backing.*` after one, and the rule ignores guards before it.
 - *Back-edge.* The guard is not copied into the body. `opt::loop_` emits it after the pre-roll

@@ -936,6 +936,9 @@ pub struct Recorder {
     dependencies: Vec<(IrRef, Field, u32)>,
     /// A `CALLG` or `CALLS` was emitted since the dependencies were last checked.
     deps_stale: bool,
+    /// The recording relies on no backing cell having shrunk instead of checking each typed
+    /// array view's bounds (`js::typed`): a loop root that calls reads the flag again.
+    view_bounds: bool,
     /// Instruction addresses whose native trace body refused at run time
     /// (`calls::may_trace_native`), shared by every recording of the engine.
     refused_natives: Rc<RefCell<HashSet<usize>>>,
@@ -1164,6 +1167,7 @@ impl Recorder {
             snap_entries: Vec::new(),
             dependencies: Vec::new(),
             deps_stale: false,
+            view_bounds: false,
             refused_natives: Rc::default(),
             observing_handlers: Rc::default(),
         };
@@ -1728,7 +1732,10 @@ impl Recorder {
             && crate::helpers::table()
                 .get(usize::from(op2))
                 .is_some_and(|info| info.effects.keeps_versions());
-        if matches!(op, IrOp::CALLG | IrOp::CALLS) && !keeps && !self.dependencies.is_empty() {
+        if matches!(op, IrOp::CALLG | IrOp::CALLS)
+            && !keeps
+            && (!self.dependencies.is_empty() || self.view_bounds)
+        {
             // Code the call runs may change what the trace depends on (not a helper that
             // stores only into sets or an iterator's state).
             self.deps_stale = true;
@@ -1755,7 +1762,13 @@ impl Recorder {
         }
     }
 
-    /// Guards every dependency's version again (`FLOAD field == K32`) at the loop root's
+    /// Notes that the recording relies on no backing cell having shrunk (`js::typed`).
+    pub(crate) const fn note_view_bounds(&mut self) {
+        self.view_bounds = true;
+    }
+
+    /// Guards every dependency's version again (`FLOAD field == K32`), and that no backing
+    /// cell shrank when the views rely on it, at the loop root's
     /// header `pc` (its snapshot), when a `CALLG` or `CALLS` was recorded since: the call may
     /// have changed one while the trace runs, which no invalidation stops. Within an
     /// iteration every use after the first such call is guarded anyway (`deps::depend`
@@ -1770,6 +1783,13 @@ impl Recorder {
             let loaded = self.emit(IrOp::FLOAD, IrType::U32, constant.0, field as u16)?;
             let expected = full(self.ir.k32(IrType::U32, version))?;
             self.guard(IrOp::EQ, loaded, expected)?;
+        }
+        if self.view_bounds {
+            // The typed array views of the next iteration are not checked: no cell shrank.
+            let flag = access::kptr(self, vm::js_runtime::buffers::bounds_shrunk_flag() as usize)?;
+            let shrunk = self.emit(IrOp::XLOAD, IrType::U8, flag.0, crate::ir::ops::XLOAD_VOLATILE)?;
+            let zero = full(self.ir.k32(IrType::U8, 0))?;
+            self.guard(IrOp::EQ, shrunk, zero)?;
         }
         Ok(())
     }

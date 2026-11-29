@@ -2537,7 +2537,9 @@ fn js_typed_arrays_and_leaves_lower_natively() {
         assert_native(
             "typed elements",
             &traces,
-            &["jsta.length", "jsta.byte_end", "backing.byte_len", "backing.data", "XLOAD", "XSTORE", "ABC"],
+            // The view's bounds are checked per view, or once by the process-wide shrink
+            // flag before any buffer shrank (tests in this binary may detach one meanwhile).
+            &["jsta.length", "jsta.cell", "backing.data", "XLOAD", "XSTORE", "ABC"],
             &["js_typed_get", "js_typed_set", "js_typed_len"],
         );
         fixture.traces("detaching", 100, int(50050));
