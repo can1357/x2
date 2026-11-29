@@ -4152,9 +4152,9 @@ mod tests {
             .expect("allocated");
         // SAFETY: a buffer's data follows its header in the same allocation.
         let buffer = unsafe { header.cast::<u8>().add(GcHeader::SIZE) };
-        // SAFETY: the root keeps `buffer`, which holds `size` bytes; four times the size
-        // exceeds its reservation.
-        let moved = unsafe { fixture.heap.resize_buffer(buffer, size, 4 * size) }.expect("moved");
+        // SAFETY: the root keeps `buffer`, which holds `size` bytes; a megabyte exceeds what a
+        // buffer in a pool chunk may grow to in place.
+        let moved = unsafe { fixture.heap.resize_buffer(buffer, size, 1 << 20) }.expect("moved");
         assert_ne!(moved, buffer, "past the reservation the buffer is copied");
         // SAFETY: as above, for the copy.
         let copy = unsafe { moved.sub(GcHeader::SIZE) }.cast::<GcHeader>();

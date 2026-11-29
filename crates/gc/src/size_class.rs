@@ -1,5 +1,5 @@
 //! Small-object size classes: 16-byte steps up to 256 bytes, then four classes per doubling
-//! up to [`MAX_SMALL_SIZE`]. Larger objects get their own mapping (`large.rs`).
+//! up to [`MAX_SMALL_SIZE`]. Larger objects are large objects (`large.rs`).
 //!
 //! Every class size is a multiple of 16, so slots in an arena aligned to 16 are 16-byte
 //! aligned. Sizes are whole-object sizes, header included.

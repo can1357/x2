@@ -1,6 +1,7 @@
-//! Large objects: anything above `MAX_SMALL_SIZE` gets its own read-write mapping below
-//! `2**47`, recorded in a side table ordered by address together with its mark, age and
-//! freeze state.
+//! Large objects: anything above `MAX_SMALL_SIZE`, recorded in a side table ordered by
+//! address together with its mark, age and freeze state. Those of at most [`POOL_LIMIT`]
+//! mapped bytes share pool chunks (`pool.rs`); bigger ones get their own read-write mapping
+//! below `2**47`.
 //!
 //! The table answers interior-address lookups with one ordered-map search, behind a bounds
 //! check that rejects most candidate words without touching the map.
@@ -16,18 +17,26 @@ use crate::arena::{Census, Mark, POISON, Scope};
 use crate::error::HeapError;
 use crate::mapping::{Access, Mapping, page_size};
 
+mod pool;
+
+use pool::{POOL_LIMIT, Pool};
+
 /// One large object.
 struct LargeObject {
-    /// The object's own mapping; the object starts at its base. A buffer's mapping may
-    /// reserve more address space than it uses, so that it can grow in place.
-    mapping: Mapping,
+    /// The object's first byte.
+    base: NonNull<u8>,
+    /// The object's own mapping, which starts at `base`, or `None` for one in a pool chunk. A
+    /// buffer's mapping may reserve more address space than it uses, so that it can grow in
+    /// place.
+    mapping: Option<Mapping>,
     /// The object's slot: its requested size rounded up to 16 bytes.
     slot_size: usize,
     /// The whole pages of the mapping the slot uses: what the heap counts as mapped and
     /// allocated. The pages past them are reserved address space never touched yet.
     used: usize,
-    /// Bytes of the mapping that may be resident: the slot's pages, or more when a previous
-    /// object of a reused mapping touched more (what the cache counts once it is freed).
+    /// Bytes of its own mapping that may be resident: the slot's pages, or more when a
+    /// previous object of a reused mapping touched more (what the cache counts once it is
+    /// freed).
     resident: usize,
     /// Found reachable in the current collection.
     marked: bool,
@@ -44,7 +53,7 @@ struct LargeObject {
 
 impl LargeObject {
     const fn header(&self) -> NonNull<GcHeader> {
-        self.mapping.base().cast()
+        self.base.cast()
     }
 }
 
@@ -59,12 +68,14 @@ pub struct LargeObjects {
     high: usize,
     /// Bytes mapped for the objects in the table.
     mapped: usize,
-    /// Mappings of freed objects kept for reuse (most recently freed last), so a program
-    /// that keeps replacing large objects (a growing list's storage, a file read in megabyte
+    /// The chunks holding the objects of at most [`POOL_LIMIT`] mapped bytes.
+    pool: Pool,
+    /// Own mappings of freed objects kept for reuse (most recently freed last), so a program
+    /// that keeps replacing big objects (a growing list's storage, a file read in megabyte
     /// chunks, a byte string rebuilt by concatenation) reuses resident pages instead of
-    /// mapping, faulting in and unmapping fresh ones for each: at most [`CACHE_ENTRIES`]
-    /// mappings, those of at most [`BIG_ENTRY`] touched bytes holding [`CACHE_SMALL`] in
-    /// all, and at most one bigger (the biggest freed). Each comes with the bytes its object
+    /// mapping, faulting in and unmapping fresh ones for each: mappings of at most
+    /// [`BIG_ENTRY`] touched bytes holding [`CACHE_SMALL`] in all, and at most one bigger
+    /// (the biggest freed). Each comes with the bytes its object
     /// used (touched pages; the rest of its reservation was never touched and costs no
     /// memory). Each sweep, each fresh mapping and substantial external allocations unmap the
     /// oldest until [`CACHE_KEPT`] remain: above that, the cache holds only what the latest
@@ -76,9 +87,6 @@ pub struct LargeObjects {
     old_leaf: usize,
 }
 
-/// The most freed mappings [`LargeObjects`] keeps for reuse: lists just past the small
-/// classes die by the dozen in every minor collection.
-const CACHE_ENTRIES: usize = 64;
 /// The most touched bytes of the freed mappings of at most [`BIG_ENTRY`] bytes
 /// [`LargeObjects`] keeps for reuse: about what one nursery of allocation replaces.
 const CACHE_SMALL: usize = 4 << 20;
@@ -99,6 +107,18 @@ const fn huge_page_alignment(size: usize) -> usize {
     if size >= HUGE_PAGE { HUGE_PAGE } else { 1 }
 }
 
+/// The address space an object of `mapped` bytes reserves in its own mapping when asked for
+/// `wanted` (at least `mapped`): just under a huge page while the object fills less than half
+/// of one, so that a buffer growing out of the pool chunks is not backed by a huge page, all
+/// of it resident at the first touch, for a few hundred KiB.
+fn reservation(mapped: usize, wanted: usize) -> usize {
+    if mapped < HUGE_PAGE / 2 && wanted >= HUGE_PAGE {
+        HUGE_PAGE - page_size()
+    } else {
+        wanted
+    }
+}
+
 /// Bytes mapped for a large object of `size` bytes: whole pages.
 pub fn mapped_size(size: usize) -> Result<usize, HeapError> {
     size.checked_next_multiple_of(page_size())
@@ -106,14 +126,16 @@ pub fn mapped_size(size: usize) -> Result<usize, HeapError> {
 }
 
 impl LargeObjects {
-    /// Maps a large object of `size` bytes; `mapped` is [`mapped_size`] of `size`. The
-    /// mapping reserves `reserve` bytes (whole pages, at least `mapped`) of address space;
-    /// [`Self::try_grow`] uses the rest in place.
+    /// Allocates a large object of `size` bytes; `mapped` is [`mapped_size`] of `size`. It
+    /// asks for `reserve` bytes (whole pages, at least `mapped`) of address space, so that
+    /// [`Self::try_grow`] can use the rest in place: an object in a pool chunk is placed
+    /// before that many free bytes when a chunk has them, a bigger one reserves them in its
+    /// own mapping.
     ///
-    /// Returns the object and how many of its leading bytes may be nonzero: none for a fresh
-    /// mapping, the pages its previous object touched for a reused cached one (the pages
-    /// past them were never touched and read as zero). `leaf` says that its kind has no
-    /// references ([`Self::old_leaf_bytes`]).
+    /// Returns the object and how many of its leading bytes may be nonzero: none for fresh
+    /// pages, the pages previous objects touched for reused ones (the pages past them were
+    /// never touched and read as zero). `leaf` says that its kind has no references
+    /// ([`Self::old_leaf_bytes`]).
     pub fn alloc(
         &mut self,
         size: usize,
@@ -122,27 +144,42 @@ impl LargeObjects {
         leaf: bool,
     ) -> Result<(NonNull<u8>, usize), HeapError> {
         let wanted = reserve.max(mapped);
-        let (mapping, dirty) = if let Some(cached) = self.take_cached(wanted) {
-            cached
+        let (base, mapping, dirty) = if mapped <= POOL_LIMIT {
+            let page = page_size();
+            let (pages, preferred) = (mapped / page, wanted.min(POOL_LIMIT) / page);
+            let placed = if let Some(placed) = self.pool.alloc(pages, preferred)? {
+                placed
+            } else {
+                // New pages: give back the cached ones first, so the cache never adds to
+                // the peak.
+                self.trim_cache();
+                let chunk = self.pool.add_chunk()?;
+                self.note_span(chunk.start, chunk.end);
+                self.pool
+                    .alloc(pages, preferred)?
+                    .expect("a fresh chunk holds a pooled object")
+            };
+            (placed.0, None, placed.1)
         } else {
-            // New pages: give back the cached ones first, so the cache never adds to
-            // the peak.
-            self.trim_cache();
-            (
-                Mapping::map_low(wanted, huge_page_alignment(wanted), Access::ReadWrite)?,
-                0,
-            )
+            let wanted = reservation(mapped, wanted);
+            let (mapping, dirty) = if let Some(cached) = self.take_cached(wanted) {
+                cached
+            } else {
+                // New pages: give back the cached ones first, so the cache never adds to
+                // the peak.
+                self.trim_cache();
+                (
+                    Mapping::map_low(wanted, huge_page_alignment(wanted), Access::ReadWrite)?,
+                    0,
+                )
+            };
+            self.note_span(mapping.addr(), mapping.addr() + mapping.size());
+            (mapping.base(), Some(mapping), dirty)
         };
-        let base = mapping.base();
-        let start = mapping.addr();
-        self.low = if self.high == 0 {
-            start
-        } else {
-            self.low.min(start)
-        };
-        self.high = self.high.max(start + mapping.size());
+        let start = base.addr().get();
         self.mapped += mapped;
         let object = LargeObject {
+            base,
             mapping,
             slot_size: size.next_multiple_of(16),
             used: mapped,
@@ -155,6 +192,16 @@ impl LargeObjects {
         };
         self.objects.insert(start, object);
         Ok((base, dirty))
+    }
+
+    /// Widens [`Self::span`] to cover `start..end`.
+    fn note_span(&mut self, start: usize, end: usize) {
+        self.low = if self.high == 0 {
+            start
+        } else {
+            self.low.min(start)
+        };
+        self.high = self.high.max(end);
     }
 
     /// The smallest cached mapping of at least `wanted` bytes with its touched bytes. A
@@ -206,8 +253,18 @@ impl LargeObjects {
                     .write_bytes(POISON, used);
             }
         }
-        self.retire(object.mapping, used.max(object.resident));
-        (used, object.old, object.frozen)
+        let (old, frozen) = (object.old, object.frozen);
+        self.free(start, object);
+        (used, old, frozen)
+    }
+
+    /// Returns the pages of the freed object that started at `start` to its pool chunk, or
+    /// keeps its own mapping for reuse.
+    fn free(&mut self, start: usize, object: LargeObject) {
+        match object.mapping {
+            Some(mapping) => self.retire(mapping, object.used.max(object.resident)),
+            None => self.pool.free(start, object.used),
+        }
     }
 
     /// Keeps the mapping of a freed object for reuse, unmapping the oldest cached ones to make
@@ -238,41 +295,50 @@ impl LargeObjects {
                 small -= used;
             }
         }
-        if self.cache.len() >= CACHE_ENTRIES {
-            let (_, used) = self.cache.remove(0);
-            self.cached -= used;
-        }
         self.cached += touched;
         self.cache.push((mapping, touched));
     }
 
-    /// Unmaps the oldest cached mappings until at most [`CACHE_KEPT`] touched bytes remain:
-    /// before the heap maps new pages or a live object makes a substantial external allocation.
+    /// Unmaps the oldest cached mappings, then gives back idle pool pages ([`Pool::shed_to`]),
+    /// until at most [`CACHE_KEPT`] bytes of both remain: at each sweep, before the heap maps
+    /// new pages and when a live object makes a substantial external allocation.
     pub fn trim_cache(&mut self) {
         while self.cached > CACHE_KEPT {
             let (_, touched) = self.cache.remove(0);
             self.cached -= touched;
         }
+        self.pool.shed_to(CACHE_KEPT - self.cached);
     }
 
-    /// Unmaps every cached mapping (an explicit `gc.collect()` returns their memory).
+    /// Unmaps every cached mapping and gives back the pool's idle pages (an explicit
+    /// `gc.collect()` returns their memory).
     pub fn release_cache(&mut self) {
         self.cache.clear();
         self.cached = 0;
+        self.pool.release();
     }
 
-    /// Bytes of freed mappings kept for reuse.
+    /// Bytes of freed memory kept for reuse: cached mappings and idle pool pages.
     pub const fn cached_bytes(&self) -> usize {
-        self.cached
+        self.cached + self.pool.idle_bytes()
     }
 
     /// Grows the slot of the large object starting at `addr` to `size` bytes in place when
-    /// its reservation holds them: returns the bytes newly counted as mapped (zero when the
-    /// slot already covers `size`), or `None` when there is no such object or no room.
+    /// its reservation holds them (or, in a pool chunk, the pages after it are free and the
+    /// object stays within [`POOL_LIMIT`]): returns the bytes newly counted as mapped (zero
+    /// when the slot already covers `size`), or `None` when there is no such object or no
+    /// room.
     pub fn try_grow(&mut self, addr: usize, size: usize) -> Option<usize> {
         let object = self.objects.get_mut(&addr)?;
         let needed = mapped_size(size).ok()?;
-        if needed > object.mapping.size() {
+        let room = match &object.mapping {
+            Some(mapping) => needed <= mapping.size(),
+            None => {
+                needed <= object.used
+                    || (needed <= POOL_LIMIT && self.pool.grow(addr, object.used, needed))
+            }
+        };
+        if !room {
             return None;
         }
         object.slot_size = object.slot_size.max(size.next_multiple_of(16));
@@ -383,7 +449,8 @@ impl LargeObjects {
         self.objects.get(&addr).map(|object| object.frozen)
     }
 
-    /// Trims the cache to [`CACHE_KEPT`], then caches (or unmaps) every object `scope` frees,
+    /// Trims the cache and the pool's idle pages to [`CACHE_KEPT`], then returns to the pool,
+    /// caches or unmaps every object `scope` frees,
     /// handing it to `release` first (and with `poison` filling its bytes with [`POISON`]
     /// after) and clears all marks. Minor rescue marks keep their objects young.
     pub fn sweep(
@@ -451,7 +518,7 @@ impl LargeObjects {
         for start in dead {
             let object = self.objects.remove(&start).expect("a dead large object");
             self.mapped -= object.used;
-            self.retire(object.mapping, object.used.max(object.resident));
+            self.free(start, object);
         }
         census
     }
@@ -541,17 +608,24 @@ impl LargeObjects {
 
 #[cfg(test)]
 mod tests {
-    use super::{BIG_ENTRY, CACHE_KEPT, LargeObjects, mapped_size};
-    use crate::arena::Scope;
+    use super::pool::CHUNK;
+    use super::{BIG_ENTRY, CACHE_KEPT, CACHE_SMALL, LargeObjects, POOL_LIMIT, mapped_size};
+    use crate::arena::{Mark, Scope};
     use crate::mapping::page_size;
+
+    /// Allocates a large object of `size` bytes reserving `reserve` bytes: its address and its
+    /// possibly dirty bytes.
+    fn alloc_reserving(objects: &mut LargeObjects, size: usize, reserve: usize) -> (usize, usize) {
+        let mapped = mapped_size(size).expect("a mappable size");
+        let (base, dirty) = objects
+            .alloc(size, mapped, reserve.max(mapped), true)
+            .expect("a mapping");
+        (base.addr().get(), dirty)
+    }
 
     /// Allocates a large object of `size` bytes: its address and its possibly dirty bytes.
     fn alloc(objects: &mut LargeObjects, size: usize) -> (usize, usize) {
-        let mapped = mapped_size(size).expect("a mappable size");
-        let (base, dirty) = objects
-            .alloc(size, mapped, mapped, true)
-            .expect("a mapping");
-        (base.addr().get(), dirty)
+        alloc_reserving(objects, size, 0)
     }
 
     /// Frees every object: none is marked.
@@ -562,35 +636,92 @@ mod tests {
     #[test]
     fn a_freed_mapping_is_reused_with_its_touched_bytes_dirty() {
         let mut objects = LargeObjects::default();
-        let size = 64 * page_size();
-        let (first, dirty) = alloc(&mut objects, size);
-        assert_eq!(dirty, 0, "a fresh mapping is zero");
+        for size in [POOL_LIMIT / 2, POOL_LIMIT + 64 * page_size()] {
+            let (first, dirty) = alloc(&mut objects, size);
+            assert_eq!(dirty, 0, "fresh pages are zero");
+            free_all(&mut objects);
+            assert_eq!(objects.cached_bytes(), size);
+            let (second, dirty) = alloc(&mut objects, size - 16);
+            assert_eq!(second, first, "the freed pages come back");
+            assert_eq!(dirty, size);
+            assert_eq!(objects.cached_bytes(), 0);
+            free_all(&mut objects);
+            objects.release_cache();
+        }
+    }
+
+    #[test]
+    fn idle_pooled_pages_past_the_budget_are_given_back_and_read_zero_again() {
+        let mut objects = LargeObjects::default();
+        let (kept, _) = alloc(&mut objects, POOL_LIMIT);
+        let freed: Vec<usize> = (0..5).map(|_| alloc(&mut objects, POOL_LIMIT).0).collect();
+        for &addr in &freed {
+            // SAFETY: the object owns `POOL_LIMIT` writable bytes.
+            unsafe { (addr as *mut u8).write_bytes(0x5a, POOL_LIMIT) };
+        }
+        assert!(objects.mark(kept, Mark::Minor).is_some());
+        objects.sweep(Scope::Young, false, &mut |_| {});
+        assert_eq!(
+            objects.cached_bytes(),
+            5 * POOL_LIMIT,
+            "freed pages stay for reuse"
+        );
+        // Nothing reused them since: the next sweep keeps only the budget.
+        objects.sweep(Scope::Young, false, &mut |_| {});
+        assert!(objects.cached_bytes() <= CACHE_KEPT);
+        let (again, dirty) = alloc(&mut objects, POOL_LIMIT);
+        assert_eq!((again, dirty), (freed[0], 0));
+        // SAFETY: the object owns `POOL_LIMIT` bytes, committed again.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(again as *mut u8, POOL_LIMIT) };
+        assert!(bytes.iter().all(|&byte| byte == 0));
+        bytes.fill(1);
         free_all(&mut objects);
-        assert_eq!(objects.cached_bytes(), size);
-        let (second, dirty) = alloc(&mut objects, size - 16);
-        assert_eq!(second, first, "the freed mapping comes back");
-        assert_eq!(dirty, size);
+        objects.release_cache();
         assert_eq!(objects.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn a_pooled_buffer_grows_into_its_reservation_until_a_neighbour() {
+        let mut objects = LargeObjects::default();
+        let page = page_size();
+        let (buffer, _) = alloc_reserving(&mut objects, 2 * page, 4 * page);
+        let (next, _) = alloc(&mut objects, 2 * page);
+        assert_eq!(next, buffer + 4 * page, "placed past the reservation");
+        assert_eq!(objects.try_grow(buffer, 4 * page), Some(2 * page));
+        assert_eq!(objects.try_grow(buffer, 4 * page + 16), None);
+        // A full chunk hands reserved pages to other objects before mapping another.
+        let (grower, _) = alloc_reserving(&mut objects, page, 8 * page);
+        assert_eq!(grower, next + 2 * page);
+        let free = CHUNK / page - 14;
+        for _ in 0..free {
+            alloc(&mut objects, page);
+        }
+        let (stolen, _) = alloc(&mut objects, page);
+        assert_eq!(
+            stolen,
+            grower + page,
+            "the reservation went to a new object"
+        );
+        assert_eq!(objects.try_grow(grower, 2 * page), None);
     }
 
     #[test]
     fn stale_small_mappings_make_room_for_the_latest_frees() {
         let mut objects = LargeObjects::default();
-        // Sizes in bytes, not pages: the cache's budget is in bytes (16 KiB pages on macOS).
-        let page = 4096;
-        // Many small predecessors that no later request fits in, then a sweep's worth of
-        // bigger ones: the bigger ones must be cached and reused.
-        for _ in 0..super::CACHE_ENTRIES {
-            alloc(&mut objects, 3 * page);
+        // Many own mappings that no later request fits in, then a sweep's worth of bigger
+        // ones: the bigger ones must be cached and reused.
+        for _ in 0..64 {
+            alloc(&mut objects, POOL_LIMIT + 1);
         }
         free_all(&mut objects);
-        let size = 22 * page - 100;
-        let freed: Vec<usize> = (0..20).map(|_| alloc(&mut objects, size).0).collect();
+        let size = POOL_LIMIT + 64 * 1024 - 100;
+        let count = CACHE_SMALL / mapped_size(size).expect("a mappable size");
+        let freed: Vec<usize> = (0..count).map(|_| alloc(&mut objects, size).0).collect();
         free_all(&mut objects);
-        let reused = (0..20)
+        let reused = (0..count)
             .filter(|_| freed.contains(&alloc(&mut objects, size + 8).0))
             .count();
-        assert_eq!(reused, 20);
+        assert_eq!(reused, count);
     }
 
     #[test]

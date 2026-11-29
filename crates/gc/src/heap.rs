@@ -84,7 +84,9 @@ pub const PAUSE_BUCKETS: usize = 32;
 
 /// How many times its pages a large buffer that replaces an outgrown one reserves: a buffer
 /// that keeps growing (a list being filled) then grows in place up to eight times its size,
-/// leaving no dead copy behind on the way. Untouched pages are address space only.
+/// leaving no dead copy behind on the way. Untouched pages are address space only; in a pool
+/// chunk the reservation is a preference, and `large.rs` keeps one of an object under 1 MiB
+/// below a huge page.
 #[cfg(not(target_os = "emscripten"))]
 const GROWN_RESERVE: usize = 8;
 
@@ -207,7 +209,7 @@ pub struct HeapUsage {
     pub large_objects: usize,
     /// Bytes mapped for them.
     pub large_bytes: usize,
-    /// Touched bytes of freed large mappings kept for reuse.
+    /// Touched bytes of freed large mappings and idle pool pages kept for reuse.
     pub large_cached_bytes: usize,
     /// Rust-heap bytes of arena descriptors, side bitmaps and chunk lists.
     pub side_bytes: usize,
@@ -1151,7 +1153,7 @@ impl Heap {
                     .alloc(size, bytes, reserve, leaf)
                     .map(|(slot, dirty)| {
                         if matches!(payload, Payload::Zeroed) {
-                            // SAFETY: the reused mapping holds at least `bytes >= size`
+                            // SAFETY: the object's pages hold at least `bytes >= size`
                             // writable bytes that nothing refers to yet; past `dirty` they
                             // are still zero.
                             unsafe { slot.as_ptr().write_bytes(0, size.min(dirty)) };
@@ -1171,7 +1173,7 @@ impl Heap {
                     if let Some(observer) = self.observer {
                         (observer.allocated)(object, size);
                     }
-                    // Large objects were zeroed above when their mapping was reused.
+                    // Large objects were zeroed above when their pages were reused.
                     if class.is_some() && matches!(payload, Payload::Zeroed) {
                         zero_payload(object, size);
                     }
@@ -1368,8 +1370,8 @@ impl Heap {
 
     /// Allocates an uninitialised buffer of `bytes` bytes for another object's out-of-line
     /// storage (list items, dict tables, string builders) and returns its first byte,
-    /// 16-byte aligned. Small buffers come from the size-class arenas, large ones get their
-    /// own mapping; either way they count as heap allocation.
+    /// 16-byte aligned. Small buffers come from the size-class arenas, large ones are large
+    /// objects (`large.rs`); either way they count as heap allocation.
     ///
     /// A buffer is a heap object of kind [`ObjKind::Buffer`] that the collector never reads:
     /// it lives as long as some traced object reports it with [`Tracer::buffer`] (or a native
@@ -1391,10 +1393,11 @@ impl Heap {
     /// most `new_bytes`).
     ///
     /// A small buffer whose slot already holds `new_bytes`, and a large buffer whose reserved
-    /// address space holds them, stay in place: the same pointer comes back (its contents
-    /// untouched). Otherwise a new buffer is allocated and the bytes are copied; the old
-    /// buffer becomes garbage once its owner stops reporting it. Either way the caller stores
-    /// the returned pointer into the owner and runs [`Self::barrier`] on the owner.
+    /// address space (in a pool chunk: the unused pages after it) holds them, stay in place:
+    /// the same pointer comes back (its contents untouched). Otherwise a new buffer is
+    /// allocated and the bytes are copied; the old buffer becomes garbage once its owner
+    /// stops reporting it. Either way the caller stores the returned pointer into the owner
+    /// and runs [`Self::barrier`] on the owner.
     ///
     /// An old large buffer left behind becomes young again, so the next minor collection
     /// frees it (gc.md, "Moved buffers"): its owner reports the copy from now on, so only a

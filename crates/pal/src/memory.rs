@@ -78,6 +78,17 @@ pub fn allocate_lazy_read_write(len: usize) -> io::Result<NonNull<u8>> {
     Ok(base)
 }
 
+/// Asks Linux not to back an owned mapping with transparent huge pages, so that only the pages
+/// touched become resident.
+///
+/// # Safety
+/// The caller owns the page-aligned range.
+#[cfg(target_os = "linux")]
+pub unsafe fn avoid_huge_pages(base: NonNull<u8>, len: usize) {
+    // SAFETY: advisory on a range the caller owns; failure only leaves huge pages allowed.
+    unsafe { libc::madvise(base.as_ptr().cast(), len, libc::MADV_NOHUGEPAGE) };
+}
+
 /// Tells Unix that the contents of an owned mapping are no longer needed.
 /// Linux guarantees zeroes on its next touch; other Unix callers must not assume this.
 ///
