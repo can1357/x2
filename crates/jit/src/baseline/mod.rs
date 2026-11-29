@@ -371,6 +371,8 @@ pub struct Runtime {
     /// Shared RETURN_NONE / RETURN continuations.
     #[cfg(target_arch = "aarch64")]
     pub returns: [*const u8; 2],
+    /// The shared slow paths, by [`Cold`].
+    pub cold: [*const u8; Cold::ALL.len()],
 }
 
 /// A function's code before it is placed: words, the map (offsets in bytes) and the branches
@@ -429,6 +431,28 @@ pub enum Far {
     /// Return from a guest frame; only an unsupported continuation comes back.
     #[cfg(target_arch = "aarch64")]
     Return(bool),
+    /// A shared slow path.
+    Cold(Cold),
+}
+
+/// A slow path shared by every compiled site (a stub after [`Runtime::js_calls`]) instead of
+/// emitted at each: the site passes its own state in fixed registers, the stub does the work
+/// and returns a status for the site's continuation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cold {
+    /// A `JS_BINOP` of two heap operands: [`js::bigint_binop`] with the instruction published.
+    Bigint,
+    /// A JS `+` with a string operand: [`js::concat`] with the instruction published.
+    Concat,
+    /// An inline-cache miss: counts it, and at [`RECOMPILE_MISSES`] compiles the code again.
+    IcMiss,
+    /// [`Self::IcMiss`] of a given number of misses (a generic run of quickening instructions).
+    Misses,
+}
+
+impl Cold {
+    /// Every shared slow path, in the order of [`Runtime::cold`].
+    pub const ALL: [Self; 4] = [Self::Bigint, Self::Concat, Self::IcMiss, Self::Misses];
 }
 
 impl Runtime {
@@ -451,6 +475,7 @@ impl Runtime {
             #[cfg(target_arch = "aarch64")]
             Far::Return(value) => self.returns[value as usize],
             Far::JsCall(method) => self.js_calls[method as usize],
+            Far::Cold(cold) => self.cold[cold as usize],
         }
     }
 
@@ -487,6 +512,10 @@ impl Runtime {
             (Far::Return(true), "runtime return"),
             (Far::JsCall(false), "runtime js_call"),
             (Far::JsCall(true), "runtime js_call_method"),
+            (Far::Cold(Cold::Bigint), "runtime bigint"),
+            (Far::Cold(Cold::Concat), "runtime concat"),
+            (Far::Cold(Cold::IcMiss), "runtime ic_miss"),
+            (Far::Cold(Cold::Misses), "runtime misses"),
         ]
         .into_iter()
         .map(|(far, name)| (self.target(far).addr() as u64, name)))
@@ -532,6 +561,8 @@ pub struct RuntimeOffsets {
     /// Offsets of the shared return paths.
     #[cfg(target_arch = "aarch64")]
     pub returns: [usize; 2],
+    /// Offsets of the shared slow paths, by [`Cold`].
+    pub cold: [usize; Cold::ALL.len()],
 }
 
 impl RuntimeOffsets {
@@ -556,6 +587,7 @@ impl RuntimeOffsets {
             #[cfg(target_arch = "aarch64")]
             returns: self.returns.map(|offset| base.wrapping_add(offset)),
             js_calls: self.js_calls.map(|offset| base.wrapping_add(offset)),
+            cold: self.cold.map(|offset| base.wrapping_add(offset)),
         }
     }
 }

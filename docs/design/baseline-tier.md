@@ -219,6 +219,15 @@ Each inline template that can fail has a cold stub: it publishes nothing itself 
 publishes), runs the generic step of its own instruction and branches back to the next
 instruction's code, or to the transfer. Cold stubs raise `BaselineCode.misses` (§7.4).
 
+Cold work that does not depend on the site lives once in the shared runtime block (`Cold`):
+`Bigint` and `Concat` take the instruction's address and the destination's frame offset in fixed
+registers, check the tags, publish, call `js::bigint_binop` / `js::concat`, store the result and
+return a status (continue, generic step, tier switched off; a raise leaves through the function's
+one `EXIT_RAISE` label); `IcMiss` and `Misses` count misses and ask for a recompile at
+`RECOMPILE_MISSES`, and are always followed by a generic step that reloads all state. A site keeps
+only its operand set-up and the status dispatch. The stubs clobber x0–x5, x9–x11, x16, x17 and LR
+on arm64; rax, rcx, rdx, rsi, rdi and r8–r11 on x86-64.
+
 ### 5.3 Back edges, polls and hot counters
 
 A taken backward jump (`JMP`, `BR_*`, `ITER_NEXT*`) does what `slow::poll_after!` does: it loads

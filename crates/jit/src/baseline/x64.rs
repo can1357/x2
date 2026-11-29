@@ -30,7 +30,7 @@ use vm::jit_api::CompiledLeaf;
 
 use super::plan::*;
 use super::{
-    Assembled, Far, ITER_EXHAUSTED, ITER_ITEM, ITER_MISS, ITER_ROW, Input, RECOMPILE_MISSES,
+    Assembled, Cold, Far, ITER_EXHAUSTED, ITER_ITEM, ITER_MISS, ITER_ROW, Input, RECOMPILE_MISSES,
     RuntimeOffsets, STEP_INTERPRET, STEP_TRANSFER, SampleFn, Shared, TraceFn, allocate_instance, allocate_instance_planned, NewPlan,
     anchored_byte, build_list, build_tuple, dict_item, dict_leaf, dict_remove, dict_store,
     enter_trace, exc_match, get_iter, instruction_len, iter_native, js, list_append, make_function,
@@ -1347,6 +1347,103 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
         asm.e(|e| e.jmp_r(R11));
         entry
     });
+    // The shared slow paths (`Cold`). A site `call`s one and gets r11 back: 0 when the
+    // instruction completed and the tier is still allowed (continue after it), 1 for its
+    // generic step, 2 when the tier was switched off (continue in the interpreter after it).
+    // A raise or a recompilation leaves from here. The helpers' sites pass the instruction's
+    // execution address in r10 and its destination's byte offset in r9, which the stub keeps
+    // on the stack across the call (aligning it again after the `call`'s return address).
+    let (finish, missing, raise, off) = (asm.label(), asm.label(), asm.label(), asm.label());
+    let mut miss_count = None;
+    let cold = Cold::ALL.map(|cold| {
+        let entry = asm.label();
+        asm.bind(entry);
+        let helper = match cold {
+            Cold::Bigint => {
+                // Two heap operands in rax and rcx, the operator in r8d.
+                for reg in [RAX, RCX] {
+                    asm.tag(RDX, reg);
+                    asm.cmpi(RDX, HEAP_HI);
+                    asm.jcc(Cond::Ne, missing);
+                }
+                asm.mov(RSI, RAX);
+                asm.mov(RDX, RCX);
+                asm.mov(RCX, R8);
+                let helper: unsafe extern "C" fn(*mut Thread, Value, Value, u32) -> u64 = js::bigint_binop;
+                helper as usize
+            }
+            Cold::Concat => {
+                // A string operand in rsi or rdx.
+                let call = asm.label();
+                asm.tag(RCX, RSI);
+                asm.cmpi(RCX, STR_HI);
+                asm.jcc(Cond::E, call);
+                asm.tag(RCX, RDX);
+                asm.cmpi(RCX, STR_HI);
+                asm.jcc(Cond::Ne, missing);
+                asm.bind(call);
+                let helper: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = js::concat;
+                helper as usize
+            }
+            Cold::IcMiss => {
+                // The miss counter's address in r11, the misses to add in ecx (1 from this
+                // entry), the instruction's address in rdx: when the count crosses
+                // `RECOMPILE_MISSES` the code is compiled again before it, else the stub
+                // returns.
+                let (add, recompile) = (asm.label(), asm.label());
+                asm.e(|e| e.load_imm(RCX, 1, false));
+                asm.bind(add);
+                asm.ld32(RAX, R11, 0);
+                asm.e(|e| e.alu_rr(Alu::Add, W, RAX, RCX));
+                asm.st32(RAX, R11, 0);
+                asm.e(|e| e.alu_ri(Alu::Sub, W, RAX, RECOMPILE_MISSES as i32));
+                asm.e(|e| e.alu_rr(Alu::Cmp, W, RAX, RCX));
+                asm.jcc(Cond::B, recompile);
+                asm.e(|e| e.ret());
+                asm.bind(recompile);
+                asm.e(|e| e.alu_ri(Alu::Add, X, RSP, 8));
+                asm.mov(RDI, SHARED);
+                asm.mov(RSI, TH);
+                asm.mov(RCX, BASE);
+                asm.imm(R8, 0);
+                asm.branch(4, Target::Label(recompile_stub), |e| forms::call_rel32_64(e, 0));
+                asm.jmp(leave);
+                miss_count = Some(add);
+                return entry;
+            }
+            // Bound inside `IcMiss`, which comes first.
+            Cold::Misses => return miss_count.unwrap_or(entry),
+        };
+        asm.st(R10, TH, TH_PC);
+        asm.st(BASE, TH, TH_BASE);
+        asm.e(|e| e.push_r(R9));
+        asm.mov(RDI, TH);
+        asm.imm(R11, helper as u64);
+        asm.e(|e| e.call_r(R11));
+        asm.e(|e| e.pop_r(R9));
+        asm.jmp(finish);
+        entry
+    });
+    asm.bind(finish);
+    asm.cmpi(RAX, Value::MISSING.to_bits());
+    asm.jcc(Cond::E, missing);
+    asm.cmpi(RAX, Value::ERR.to_bits());
+    asm.jcc(Cond::E, raise);
+    let slot = asm.mi(BASE, R9, Scale::S1, 0);
+    asm.e(|e| e.mov_mr(X, slot, RAX));
+    asm.unless_allowed(off);
+    asm.e(|e| e.load_imm(R11, 0, true));
+    asm.e(|e| e.ret());
+    asm.bind(off);
+    asm.e(|e| e.load_imm(R11, 2, true));
+    asm.e(|e| e.ret());
+    asm.bind(missing);
+    asm.e(|e| e.load_imm(R11, 1, true));
+    asm.e(|e| e.ret());
+    asm.bind(raise);
+    asm.e(|e| e.alu_ri(Alu::Add, X, RSP, 8));
+    asm.imm(RAX, vm::jit_api::EXIT_RAISE);
+    asm.jmp(exit_word);
     let labels = asm.labels.clone();
     let Finished {
         bytes,
@@ -1377,6 +1474,7 @@ pub fn runtime(shared: *const Shared) -> Option<(Vec<u8>, RuntimeOffsets)> {
             sample: at(sample_stub),
             js_slots: js_slots.map(at),
             js_calls: js_calls.map(at),
+            cold: cold.map(at),
         },
     ))
 }
@@ -1395,6 +1493,8 @@ struct Compiler<'a, 'b> {
     to_leave: Label,
     /// After a generic step that left the driver: `rax` holds the word.
     to_word: Label,
+    /// `EXIT_RAISE` through [`Self::to_word`], shared by the code's raising sites.
+    to_raise: Label,
     /// After a generic run that did not reach its stop: `rax` holds `STEP_EXIT` (the
     /// boundary is published) or a driver word.
     to_exited: Label,
@@ -1428,7 +1528,7 @@ fn compile(input: &Input<'_>, runs: Runs, short: Vec<bool>) -> Option<(Assembled
     let mut asm = Asm::new();
     asm.short = short;
     let pcs: Vec<Label> = (0..=words).map(|_| asm.label()).collect();
-    let [to_transfer, to_continue, to_leave, to_word, to_exited] =
+    let [to_transfer, to_continue, to_leave, to_word, to_raise, to_exited] =
         core::array::from_fn(|_| asm.label());
     let mut compiler = Compiler {
         asm,
@@ -1439,6 +1539,7 @@ fn compile(input: &Input<'_>, runs: Runs, short: Vec<bool>) -> Option<(Assembled
         to_continue,
         to_leave,
         to_word,
+        to_raise,
         to_exited,
         generic: Vec::new(),
         runs,
@@ -1452,6 +1553,9 @@ fn compile(input: &Input<'_>, runs: Runs, short: Vec<bool>) -> Option<(Assembled
     asm.bind(to_leave);
     asm.jmp_far(Far::Leave);
     asm.bind(to_word);
+    asm.jmp_far(Far::ExitWord);
+    asm.bind(to_raise);
+    asm.imm(RAX, vm::jit_api::EXIT_RAISE);
     asm.jmp_far(Far::ExitWord);
     asm.bind(to_exited);
     asm.cmpi(RAX, u64::MAX);
@@ -1677,6 +1781,15 @@ impl Compiler<'_, '_> {
     /// again before the instruction at `pc` runs.
     fn count_misses(&mut self, pc: usize, count: u32) {
         let count = count.min(4095);
+        if self.asm.section == Section::Cold {
+            // Already out of line (a slow path): the shared counter, which runs the
+            // recompilation when crossing and else returns.
+            self.asm.imm(R11, self.input.misses as u64);
+            self.asm.e(|e| e.load_imm(RCX, u64::from(count), false));
+            self.asm.lea(RDX, KBASE, self.delta(pc));
+            self.asm.call_far(Far::Cold(Cold::Misses));
+            return;
+        }
         self.asm.imm(R11, self.input.misses as u64);
         self.asm.ld32(RCX, R11, 0);
         self.asm.e(|e| e.alu_ri(Alu::Add, W, RCX, count as i32));
@@ -1684,13 +1797,6 @@ impl Compiler<'_, '_> {
         self.asm
             .e(|e| e.alu_ri(Alu::Sub, W, RCX, RECOMPILE_MISSES as i32));
         self.asm.cmpi32(RCX, count);
-        if self.asm.section == Section::Cold {
-            let counted = self.asm.label();
-            self.asm.jcc(Cond::Ae, counted);
-            self.recompile_call(pc);
-            self.asm.bind(counted);
-            return;
-        }
         let recompile = self.asm.label();
         self.asm.jcc(Cond::B, recompile);
         self.asm.section = Section::Cold;
@@ -1807,12 +1913,9 @@ impl Compiler<'_, '_> {
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(label);
         self.asm.imm(R11, self.input.misses as u64);
-        self.asm.ld32(RCX, R11, 0);
-        self.asm.e(|e| e.alu_ri(Alu::Add, W, RCX, 1));
-        self.asm.st32(RCX, R11, 0);
-        self.asm.cmpi32(RCX, RECOMPILE_MISSES);
-        self.asm.jcc(Cond::Ne, slow);
-        self.recompile_call(pc);
+        self.asm.lea(RDX, KBASE, self.delta(pc));
+        self.asm.call_far(Far::Cold(Cold::IcMiss));
+        self.asm.jmp(slow);
         self.asm.section = section;
         label
     }
@@ -2619,6 +2722,21 @@ impl Compiler<'_, '_> {
         true
     }
 
+    /// The call of the shared slow path `cold` for the instruction at `pc` (`len` words) with
+    /// destination `dest`, its operands in place, then the continuation its status asks for:
+    /// the next instruction, `slow`, or the interpreter after the instruction.
+    fn shared_cold(&mut self, pc: usize, len: usize, dest: usize, cold: Cold, slow: Label) {
+        self.asm.lea(R10, KBASE, self.delta(pc));
+        self.asm.imm(R9, dest as u64 * 8);
+        self.asm.call_far(Far::Cold(cold));
+        self.asm.e(|e| e.test_rr(W, R11, R11));
+        self.asm.jcc(Cond::E, self.pcs[pc + len]);
+        self.asm.cmpi32(R11, 1);
+        self.asm.jcc(Cond::E, slow);
+        self.asm.lea(RAX, KBASE, self.delta(pc + len));
+        self.asm.jmp(self.to_continue);
+    }
+
     /// The cold path of a `JS_BINOP` whose operands in RAX and RCX are not both numbers:
     /// two `OBJ` operands go to [`js::bigint_binop`] with the instruction published (a JS
     /// `BigInt` result, a raise, or `slow` when they are no `BigInt`s); anything else, and any
@@ -2631,21 +2749,8 @@ impl Compiler<'_, '_> {
         let label = self.asm.label();
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(label);
-        for reg in [RAX, RCX] {
-            self.asm.tag(RDX, reg);
-            self.asm.cmpi(RDX, HEAP_HI);
-            self.asm.jcc(Cond::Ne, slow);
-        }
-        self.publish(pc);
-        self.asm.mov(RSI, RAX);
-        self.asm.mov(RDX, RCX);
-        self.asm.imm(RCX, u64::from(op));
-        self.asm.mov(RDI, TH);
-        self.call_leaf(js::bigint_binop as *const ());
-        self.asm.cmpi(RAX, Value::MISSING.to_bits());
-        self.asm.jcc(Cond::E, slow);
-        self.finish_call(pc, len, Some(dest), true);
-        self.asm.jmp(self.pcs[pc + len]);
+        self.asm.imm(R8, u64::from(op));
+        self.shared_cold(pc, len, dest, Cold::Bigint, slow);
         self.asm.section = section;
         label
     }
@@ -2878,26 +2983,12 @@ impl Compiler<'_, '_> {
     /// declines (no string, or an object to convert) take the generic step.
     fn concat_slow(&mut self, pc: usize, len: usize, dest: usize, (left, right): (Operand, Operand)) -> Label {
         let slow = self.slow(pc, len);
-        let (label, call) = (self.asm.label(), self.asm.label());
+        let label = self.asm.label();
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
         self.asm.bind(label);
         let loaded = self.load(RSI, left) && self.load(RDX, right);
         debug_assert!(loaded, "js_arith loaded both operands");
-        self.asm.tag(RCX, RSI);
-        self.asm.cmpi(RCX, STR_HI);
-        self.asm.jcc(Cond::E, call);
-        self.asm.tag(RCX, RDX);
-        self.asm.cmpi(RCX, STR_HI);
-        self.asm.jcc(Cond::Ne, slow);
-        self.asm.bind(call);
-        self.publish(pc);
-        self.asm.mov(RDI, TH);
-        let helper: unsafe extern "C" fn(*mut Thread, Value, Value) -> u64 = js::concat;
-        self.call_leaf(helper as *const ());
-        self.asm.cmpi(RAX, Value::MISSING.to_bits());
-        self.asm.jcc(Cond::E, slow);
-        self.finish_call(pc, len, Some(dest), true);
-        self.asm.jmp(self.pcs[pc + len]);
+        self.shared_cold(pc, len, dest, Cold::Concat, slow);
         self.asm.section = section;
         label
     }
@@ -4703,7 +4794,7 @@ impl Compiler<'_, '_> {
     /// result goes to `R[dest]` if given, and with `allowed` a switched-off tier continues in
     /// the interpreter after the instruction.
     fn finish_call(&mut self, pc: usize, len: usize, dest: Option<usize>, allowed: bool) {
-        let (raise, off) = (self.asm.label(), self.asm.label());
+        let (raise, off) = (self.to_raise, self.asm.label());
         self.asm.cmpi(RAX, Value::ERR.to_bits());
         self.asm.jcc(Cond::E, raise);
         if let Some(dest) = dest {
@@ -4720,9 +4811,6 @@ impl Compiler<'_, '_> {
             self.asm.jmp(cont);
         }
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
-        self.asm.bind(raise);
-        self.asm.imm(RAX, vm::jit_api::EXIT_RAISE);
-        self.asm.jmp(self.to_word);
         self.asm.bind(off);
         self.asm.lea(RAX, KBASE, self.delta(pc + len));
         self.asm.jmp(self.to_continue);
@@ -5432,7 +5520,7 @@ impl Compiler<'_, '_> {
         let slow = self.ic_slow(pc, len);
         let taken = self.taken(pc, target);
         let past = row.map(|_| self.taken(pc, target + 1));
-        let (raise, off, general) = (self.asm.label(), self.asm.label(), self.asm.label());
+        let (raise, off, general) = (self.to_raise, self.asm.label(), self.asm.label());
         // A dict iterator's leaf steps first ([`dict_leaf`]: nothing published).
         self.asm.ld(RSI, BASE, source as i64 * 8);
         self.asm.tag(RAX, RSI);
@@ -5490,9 +5578,6 @@ impl Compiler<'_, '_> {
         // Exhausted: the next instruction. A step that switched the tier off continues in
         // the interpreter where the outcome leads.
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
-        self.asm.bind(raise);
-        self.asm.imm(RAX, vm::jit_api::EXIT_RAISE);
-        self.asm.jmp(self.to_word);
         self.asm.bind(off);
         self.asm.mov(RCX, RAX);
         self.asm.lea(RAX, KBASE, self.delta(pc + len));
@@ -5664,7 +5749,7 @@ impl Compiler<'_, '_> {
         }
         self.asm.imm(R11, sig.entry.addr() as u64);
         self.asm.e(|e| e.call_r(R11));
-        let (raise, off) = (self.asm.label(), self.asm.label());
+        let (raise, off) = (self.to_raise, self.asm.label());
         if sig.throws() {
             self.asm.cmpi(RAX, Value::ERR.to_bits());
             self.asm.jcc(Cond::E, raise);
@@ -5682,9 +5767,6 @@ impl Compiler<'_, '_> {
         }
         self.asm.jmp(done);
         let section = core::mem::replace(&mut self.asm.section, Section::Cold);
-        self.asm.bind(raise);
-        self.asm.imm(RAX, vm::jit_api::EXIT_RAISE);
-        self.asm.jmp(self.to_word);
         self.asm.bind(off);
         self.asm.lea(RAX, KBASE, self.delta(pc + len));
         self.asm.jmp(self.to_continue);
