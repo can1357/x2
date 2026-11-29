@@ -80,3 +80,73 @@ fn plans_lay_fields_out_in_one_string() {
     assert_eq!(support::text(result), "7:ab|  -3x");
     assert!(format::build_plan(&mut runtime, &[Value::NONE], &[seven]).is_none());
 }
+
+#[test]
+fn plan_length_and_ascii_layout_agree_with_the_built_plan() {
+    let mut runtime = support::Runtime::new();
+    let abc = string::from_str(&mut runtime, "abc").expect("str");
+    let wide = string::from_str(&mut runtime, "é").expect("str");
+    let big = Value::int(-1_234_567_890_123).expect("int");
+    let cases = [
+        (Value::int(0).expect("int"), "", "0"),
+        (big, "", "-1234567890123"),
+        (big, ",", "-1,234,567,890,123"),
+        (big, "_x", "-11f_71fb_04cb"),
+        (Value::int(5).expect("int"), "#010b", "0b00000101"),
+        (Value::int(255).expect("int"), "+#o", "+0o377"),
+        (Value::int(255).expect("int"), " X", " FF"),
+        (Value::int(-42).expect("int"), "0=8,", "-000,042"),
+        (Value::int(42).expect("int"), "*^7d", "**42***"),
+        (abc, ">6.2", "    ab"),
+        (abc, "-<5", "abc--"),
+        (abc, "", "abc"),
+        (wide, "^3", " é "),
+    ];
+    for (value, spec, expected) in cases {
+        let spec_text = string::from_str(&mut runtime, spec).expect("spec");
+        let spec_str = objects::Gc::<objects::string::Str>::exact(spec_text).expect("exact");
+        let word = format::compact_spec(value, spec_str, 0).expect("compact word");
+        let items = [
+            Value::int((word >> 32) as i64).expect("high"),
+            Value::int((word & 0xffff_ffff) as i64).expect("low"),
+        ];
+        let built = format::build_plan(&mut runtime, &items, &[value])
+            .expect("well-formed plan")
+            .expect("built");
+        assert_eq!(support::text(built), expected, "{spec}");
+        let length = format::plan_length(&runtime, &items, &[value]).expect("length");
+        assert_eq!(length, expected.chars().count(), "{spec}");
+        let mut workspace = format::AsciiPlan::empty();
+        match workspace.layout(&runtime, &items, &[value]) {
+            Some(plan) => {
+                let mut out = vec![0_u8; plan.byte_len()];
+                // SAFETY: `out` holds `byte_len()` bytes; the plan's values are live.
+                unsafe { plan.write(out.as_mut_ptr()) };
+                assert_eq!(out, expected.as_bytes(), "{spec}");
+            }
+            None => assert!(!expected.is_ascii(), "{spec}"),
+        }
+    }
+}
+
+#[test]
+fn a_spec_text_keeps_one_word_per_value_class() {
+    let mut runtime = support::Runtime::new();
+    let text = string::from_str(&mut runtime, "abc").expect("str");
+    let number = Value::int(3).expect("int");
+    let signed = string::from_str(&mut runtime, "+5").expect("spec");
+    let signed = objects::Gc::<objects::string::Str>::exact(signed).expect("exact");
+    let precise = string::from_str(&mut runtime, ".2").expect("spec");
+    let precise = objects::Gc::<objects::string::Str>::exact(precise).expect("exact");
+    // Asked twice, so the second answers come from the memo.
+    for _ in 0..2 {
+        let word = format::compact_spec(number, signed, 0).expect("int word");
+        let result = format::format_compact(&mut runtime, number, word).expect("formatted");
+        assert_eq!(support::text(result), "   +3");
+        assert_eq!(format::compact_spec(text, signed, 0), None);
+        let word = format::compact_spec(text, precise, 0).expect("str word");
+        let result = format::format_compact(&mut runtime, text, word).expect("formatted");
+        assert_eq!(support::text(result), "ab");
+        assert_eq!(format::compact_spec(number, precise, 0), None);
+    }
+}

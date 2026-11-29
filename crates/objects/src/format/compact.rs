@@ -5,6 +5,7 @@
 use core::cell::Cell;
 use core::iter::repeat_n;
 use core::mem::MaybeUninit;
+use core::ptr;
 use core::slice;
 
 use abi::{Kind, Value};
@@ -15,7 +16,6 @@ use crate::error::{ErrArg, Exc, PyResult};
 use crate::layout::{Gc, copy_bytes};
 use crate::runtime::Rt;
 use crate::string::{self, Str};
-use crate::int::DIGIT_PAIRS;
 use crate::{int, repr};
 
 /// Bits 0–1: the conversion applied first (0 none, 1 `!s`, 2 `!r`, 3 `!a`).
@@ -84,9 +84,28 @@ const INLINE_TEXT: usize = 96;
 /// The largest digit buffer [`float`] keeps for the next call.
 const KEPT_FLOAT_TEXT: usize = 1 << 12;
 
+/// The [`compact_spec`] results remembered per thread, slots picked by a hash of the key.
+const SPEC_MEMOS: usize = 8;
+/// The longest spec text a memo slot holds.
+const SPEC_MEMO_TEXT: usize = 16;
+
+/// A remembered [`compact_spec`] result: the narrow spec text zero-padded to
+/// [`SPEC_MEMO_TEXT`] bytes, a key packing its length, the value class and the conversion
+/// (0 for an unused slot), and the word (0 when the spec has none).
+#[derive(Clone, Copy)]
+struct SpecMemo {
+    text: u128,
+    key: u64,
+    word: u64,
+}
+
 thread_local! {
     /// The digit text [`float`] reuses between calls.
     static FLOAT_TEXT: Cell<String> = const { Cell::new(String::new()) };
+    /// Spec words already computed: an f-string field formats by the same spec text each
+    /// time it runs, and its word depends only on that text, the class and the conversion.
+    static SPEC_MEMO: [Cell<SpecMemo>; SPEC_MEMOS] =
+        const { [const { Cell::new(SpecMemo { text: 0, key: 0, word: 0 }) }; SPEC_MEMOS] };
 }
 
 /// The compact form of `spec` for formatting `value` after `conversion`, if it has one.
@@ -107,6 +126,9 @@ pub fn compact_spec(value: Value, spec: Gc<Str>, conversion: u32) -> Option<u64>
         _ => 115,
     };
     let scanned = if let Some(units) = string::narrow_units(&spec) {
+        if units.len() <= SPEC_MEMO_TEXT {
+            return memo_spec(units, class, conversion, default);
+        }
         Spec::scan(units, default)
     } else {
         let mut chars = [0_u32; 16];
@@ -120,6 +142,34 @@ pub fn compact_spec(value: Value, spec: Gc<Str>, conversion: u32) -> Option<u64>
         Spec::scan(&chars[..length], default)
     };
     encode(&scanned.ok()?, class, conversion)
+}
+
+/// [`compact_spec`] of the short narrow spec `units` through the thread's memo.
+#[inline]
+fn memo_spec(units: &[u8], class: u64, conversion: u32, default: u32) -> Option<u64> {
+    let mut padded = [0_u8; SPEC_MEMO_TEXT];
+    // SAFETY: `units` holds at most `SPEC_MEMO_TEXT` bytes.
+    unsafe { copy_bytes(units.as_ptr(), padded.as_mut_ptr(), units.len()) };
+    let text = u128::from_le_bytes(padded);
+    let key = 1 | ((units.len() as u64) << 8) | (class << 16) | (u64::from(conversion) << 24);
+    let hash = ((text as u64) ^ ((text >> 64) as u64).rotate_left(29) ^ key)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let index = (hash >> (u64::BITS - SPEC_MEMOS.ilog2())) as usize;
+    let memo = SPEC_MEMO.with(|memos| memos[index].get());
+    if memo.key == key && memo.text == text {
+        return (memo.word != 0).then_some(memo.word);
+    }
+    let word = Spec::scan(units, default)
+        .ok()
+        .and_then(|spec| encode(&spec, class, conversion));
+    SPEC_MEMO.with(|memos| {
+        memos[index].set(SpecMemo {
+            text,
+            key,
+            word: word.unwrap_or(0),
+        })
+    });
+    word
 }
 
 /// Encodes an already parsed percent spec for an exact argument kind.
@@ -253,8 +303,9 @@ pub fn format_compact(rt: &mut Rt, value: Value, word: u64) -> PyResult<Value> {
 /// The decimal text of the immediate int `value`, written straight into its new string.
 pub(super) fn decimal(rt: &mut Rt, value: Value) -> PyResult<Value> {
     let number = value.as_int();
+    // No immediate int has more than 19 digits.
     let limit = rt.shared.get_mut().int_max_str_digits;
-    if limit != 0 && number.unsigned_abs().checked_ilog10().map_or(1, |log| log as usize + 1) > limit {
+    if limit != 0 && limit < 19 && string::decimal_count(number.unsigned_abs()) > limit {
         return int::repr(rt, value);
     }
     string::from_i64(rt, number)
@@ -269,22 +320,11 @@ fn shared_char(rt: &Rt, cp: u32) -> Option<Value> {
 
 /// The decimal digits of `magnitude`, two per division, at the end of `buffer`.
 #[inline(always)]
-fn magnitude_ascii(mut magnitude: u64, buffer: &mut [u8; 20]) -> &[u8] {
-    let mut at = buffer.len();
-    while magnitude >= 100 {
-        let pair = (magnitude % 100) as usize * 2;
-        magnitude /= 100;
-        at -= 2;
-        buffer[at..at + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
-    }
-    if magnitude >= 10 {
-        let pair = magnitude as usize * 2;
-        at -= 2;
-        buffer[at..at + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
-    } else {
-        at -= 1;
-        buffer[at] = b'0' + magnitude as u8;
-    }
+fn magnitude_ascii(magnitude: u64, buffer: &mut [u8; 20]) -> &[u8] {
+    let count = string::decimal_count(magnitude);
+    let at = buffer.len() - count;
+    // SAFETY: the `count` digits of `magnitude` fill the end of the 20-byte buffer.
+    unsafe { string::write_decimal(buffer.as_mut_ptr().add(at), count, magnitude, false) };
     &buffer[at..]
 }
 
@@ -715,10 +755,80 @@ fn build_js_plan(rt: &mut Rt, items: &[Value], values: &[Value]) -> Option<PyRes
 /// A compact plan laid out without allocating a Python object. Text pieces still
 /// refer to the caller's live plan and field values; numeric pieces live on the stack.
 pub struct AsciiPlan {
-    pieces: [MaybeUninit<Piece>; PLAN_PIECES],
+    spans: [MaybeUninit<Span>; PLAN_PIECES],
     arena: [u8; PLAN_TEXT],
     count: usize,
     length: usize,
+}
+
+/// One piece of an [`AsciiPlan`]: `left` fill bytes, `len` bytes of `source` (offset `at` of
+/// the plan's arena when `source` is null), then `right` fill bytes.
+#[derive(Clone, Copy)]
+struct Span {
+    source: *const u8,
+    at: usize,
+    len: usize,
+    left: usize,
+    right: usize,
+    fill: u8,
+}
+
+impl Span {
+    /// All of an ASCII str.
+    #[inline(always)]
+    fn text(text: Gc<Str>) -> Option<Self> {
+        if !string::is_ascii(text) {
+            return None;
+        }
+        let bytes = string::narrow_units(&text)?;
+        Some(Self {
+            source: bytes.as_ptr(),
+            at: 0,
+            len: bytes.len(),
+            left: 0,
+            right: 0,
+            fill: 0,
+        })
+    }
+
+    /// `len` bytes at `at` of the plan's arena.
+    #[inline(always)]
+    const fn arena(at: usize, len: usize) -> Self {
+        Self {
+            source: ptr::null(),
+            at,
+            len,
+            left: 0,
+            right: 0,
+            fill: 0,
+        }
+    }
+
+    /// An ASCII str truncated to the precision and padded to the width by an ASCII fill.
+    #[inline]
+    fn padded(text: Gc<Str>, word: u64) -> Option<Self> {
+        let Piece::Padded {
+            text,
+            count,
+            left,
+            right,
+            fill,
+        } = padded(text, &decode(word))
+        else {
+            return Self::text(text);
+        };
+        if !string::is_ascii(text) || (fill >= 128 && left + right != 0) {
+            return None;
+        }
+        Some(Self {
+            source: string::narrow_units(&text)?.as_ptr(),
+            at: 0,
+            len: count,
+            left,
+            right,
+            fill: fill as u8,
+        })
+    }
 }
 
 impl AsciiPlan {
@@ -727,7 +837,7 @@ impl AsciiPlan {
     #[inline]
     pub const fn empty() -> Self {
         Self {
-            pieces: [const { MaybeUninit::uninit() }; PLAN_PIECES],
+            spans: [const { MaybeUninit::uninit() }; PLAN_PIECES],
             arena: [0; PLAN_TEXT],
             count: 0,
             length: 0,
@@ -737,77 +847,62 @@ impl AsciiPlan {
     /// Makes an ASCII layout from exact strings and compact immediate integer fields.
     /// A non-ASCII piece or one that needs the general formatter declines.
     pub fn layout(&mut self, rt: &Rt, items: &[Value], values: &[Value]) -> Option<&Self> {
-        self.count = 0;
-        self.length = 0;
+        let limited = digits_limited(rt);
+        let mut count = 0;
+        let mut length = 0_usize;
         let mut used = 0;
-        let mut items = items.iter().copied();
-        let mut values = values.iter().copied();
-        while let Some(item) = items.next() {
-            let slot = self.pieces.get_mut(self.count)?;
-            let piece = if let Some(text) = Gc::<Str>::exact(item) {
-                Piece::Text(text)
+        let mut items = items.iter();
+        let mut values = values.iter();
+        while let Some(&item) = items.next() {
+            let slot = self.spans.get_mut(count)?;
+            let span = if let Some(text) = Gc::<Str>::exact(item) {
+                Span::text(text)?
             } else if item.is_none() {
-                Piece::Text(Gc::<Str>::exact(values.next()?)?)
+                Span::text(Gc::<Str>::exact(*values.next()?)?)?
             } else {
-                let low = items.next()?;
+                let &low = items.next()?;
                 if !item.is_int() || !low.is_int() {
                     return None;
                 }
                 let word = ((item.as_int() as u64) << 32) | (low.as_int() as u64 & 0xffff_ffff);
-                let value = values.next()?;
+                let value = *values.next()?;
                 let free = &mut self.arena[used..];
-                if word == PLAIN_INT && value.is_int() && !digits_limited(rt) {
-                    let n = value.as_int();
-                    let mut work = [0; 20];
-                    let digits = magnitude_ascii(n.unsigned_abs(), &mut work);
-                    let sign = usize::from(n < 0);
-                    if sign != 0 {
-                        *free.first_mut()? = b'-';
+                if word == PLAIN_INT && value.is_int() && !limited {
+                    let number = value.as_int();
+                    let magnitude = number.unsigned_abs();
+                    let len = string::decimal_count(magnitude) + usize::from(number < 0);
+                    if len > free.len() {
+                        return None;
                     }
-                    put_bytes(free.get_mut(sign..sign + digits.len())?, digits);
-                    Piece::Ascii {
-                        at: used,
-                        len: sign + digits.len(),
-                    }
+                    // SAFETY: `free` holds at least the `len` bytes of the spelling.
+                    unsafe { string::write_decimal(free.as_mut_ptr(), len, magnitude, number < 0) };
+                    used += len;
+                    Span::arena(used - len, len)
                 } else {
-                    let spec = decode(word);
                     match length_kind(word)? {
-                        Kind::Str => padded(Gc::<Str>::exact(value)?, &spec),
-                        Kind::Int if value.is_int() && !digits_limited(rt) => {
+                        Kind::Str => Span::padded(Gc::<Str>::exact(value)?, word)?,
+                        Kind::Int if value.is_int() && !limited => {
+                            let spec = decode(word);
                             let mut decimal = [0; 20];
                             let mut radix = [0; 64];
-                            let number = small_number(value.as_int(), &spec, &mut decimal, &mut radix);
+                            let number =
+                                small_number(value.as_int(), &spec, &mut decimal, &mut radix);
                             let len = Layout::of(&number, group_of(&spec), &spec)
                                 .render(&number, spec.fill, free)?;
-                            Piece::Ascii { at: used, len }
+                            used += len;
+                            Span::arena(used - len, len)
                         }
                         _ => return None,
                     }
                 }
             };
-            let length = match piece {
-                Piece::Text(text) if string::is_ascii(text) => string::len(text),
-                Piece::Ascii { at, len } => {
-                    used = at + len;
-                    len
-                }
-                Piece::Padded {
-                    text,
-                    count,
-                    left,
-                    right,
-                    fill,
-                } if string::is_ascii(text) && (fill < 128 || left + right == 0) =>
-                {
-                    count + left + right
-                }
-                _ => return None,
-            };
-            self.length = self.length.checked_add(length)?;
-            slot.write(piece);
-            self.count += 1;
+            length = length.checked_add(span.left + span.len + span.right)?;
+            slot.write(span);
+            count += 1;
         }
-        (self.length <= Value::INT_MAX as usize).then_some(self)
+        self.count = count;
+        self.length = length;
+        (length <= Value::INT_MAX as usize).then_some(self)
     }
 
     /// Byte length of the ASCII pieces.
@@ -821,35 +916,27 @@ impl AsciiPlan {
     /// The output points to at least `byte_len()` writable bytes that do not alias
     /// the plan, and the original plan and field values are still live.
     pub unsafe fn write(&self, mut out: *mut u8) {
-        // SAFETY: precisely the first `count` pieces were initialized by `layout`.
-        let pieces =
-            unsafe { slice::from_raw_parts(self.pieces.as_ptr().cast::<Piece>(), self.count) };
-        for &piece in pieces {
-            // SAFETY: layout validated the ASCII source and exact output length for each piece.
+        // SAFETY: precisely the first `count` spans were initialized by `layout`.
+        let spans =
+            unsafe { slice::from_raw_parts(self.spans.as_ptr().cast::<Span>(), self.count) };
+        for span in spans {
+            // SAFETY: layout validated each source (live ASCII text or written arena bytes)
+            // and the exact output length.
             unsafe {
-                match piece {
-                    Piece::Text(text) => {
-                        let bytes = string::narrow_units(&text).expect("ASCII plan text");
-                        copy_bytes(bytes.as_ptr(), out, bytes.len());
-                        out = out.add(bytes.len());
-                    }
-                    Piece::Ascii { at, len } => {
-                        copy_bytes(self.arena.as_ptr().add(at), out, len);
-                        out = out.add(len);
-                    }
-                    Piece::Padded {
-                        text,
-                        count,
-                        left,
-                        right,
-                        fill,
-                    } => {
-                        let bytes = string::narrow_units(&text).expect("ASCII plan text");
-                        out.write_bytes(fill as u8, left);
-                        copy_bytes(bytes.as_ptr(), out.add(left), count);
-                        out.add(left + count).write_bytes(fill as u8, right);
-                        out = out.add(left + count + right);
-                    }
+                if span.left != 0 {
+                    out.write_bytes(span.fill, span.left);
+                    out = out.add(span.left);
+                }
+                let source = if span.source.is_null() {
+                    self.arena.as_ptr().add(span.at)
+                } else {
+                    span.source
+                };
+                copy_bytes(source, out, span.len);
+                out = out.add(span.len);
+                if span.right != 0 {
+                    out.write_bytes(span.fill, span.right);
+                    out = out.add(span.right);
                 }
             }
         }
@@ -877,55 +964,73 @@ pub fn plan_length(rt: &Rt, items: &[Value], values: &[Value]) -> Option<usize> 
         }
         return (length <= Value::INT_MAX as usize).then_some(length);
     }
-    let mut items = items.iter().copied();
-    let mut values = values.iter().copied();
+    let limited = digits_limited(rt);
+    let mut items = items.iter();
+    let mut values = values.iter();
     let mut length = 0_usize;
-    while let Some(item) = items.next() {
+    while let Some(&item) = items.next() {
         let n = if let Some(text) = Gc::<Str>::exact(item) {
             string::len(text)
         } else if item.is_none() {
-            string::len(Gc::<Str>::exact(values.next()?)?)
+            string::len(Gc::<Str>::exact(*values.next()?)?)
         } else {
-            let low = items.next()?;
+            let &low = items.next()?;
             if !item.is_int() || !low.is_int() {
                 return None;
             }
             let word = ((item.as_int() as u64) << 32) | (low.as_int() as u64 & 0xffff_ffff);
-            let value = values.next()?;
-            let spec = decode(word);
-            match length_kind(word)? {
-                Kind::Str => {
-                    let n = string::len(Gc::<Str>::exact(value)?);
-                    spec.width.max(spec.precision.map_or(n, |p| p.min(n)))
-                }
-                Kind::Int if value.is_int() && !digits_limited(rt) => {
-                    let number = value.as_int();
-                    let magnitude = number.unsigned_abs();
-                    let bits = magnitude.bit_width().max(1) as usize;
-                    let digits = match spec.kind {
-                        100 => magnitude.checked_ilog10().unwrap_or(0) as usize + 1,
-                        98 => bits,
-                        111 => bits.div_ceil(3),
-                        120 | 88 => bits.div_ceil(4),
-                        _ => return None,
-                    };
-                    let head =
-                        usize::from(sign_of(number < 0, &spec).is_some()) + prefix_of(&spec).len();
-                    if spec.grouping.is_none() {
-                        spec.width.max(head + digits)
-                    } else {
-                        let layout = Layout::from_lengths(head, digits, 0, group_of(&spec), &spec);
-                        spec.width.max(layout.body)
-                    }
-                }
-                _ => return None,
-            }
+            field_length(word, *values.next()?, limited)?
         };
         length = length.checked_add(n)?;
     }
     // The consumer and exit recipe require an immediate length. At that bound even a
     // four-byte-wide payload and its terminator fit in the runtime's signed size range.
     (length <= Value::INT_MAX as usize).then_some(length)
+}
+
+/// The length of the text `word` (one [`length_kind`] accepts) makes of `value`, read off
+/// the word's bits without decoding a [`Spec`]; `None` when `value` is not of its kind or
+/// the digit limit applies (`limited`).
+#[inline(always)]
+fn field_length(word: u64, value: Value, limited: bool) -> Option<usize> {
+    let width = ((word >> WIDTH_SHIFT) & WIDTH_MAX as u64) as usize;
+    let length = match length_kind(word)? {
+        Kind::Str => {
+            let n = string::len(Gc::<Str>::exact(value)?);
+            match (word >> PRECISION_SHIFT) as usize {
+                0 => n,
+                precision => n.min(precision - 1),
+            }
+        }
+        Kind::Int if value.is_int() && !limited => {
+            let number = value.as_int();
+            let magnitude = number.unsigned_abs();
+            // An index into `KINDS`: 1 `d`, 2 `x`, 3 `X`, 4 `o`, 5 `b`.
+            let kind = (word >> KIND_SHIFT) & 15;
+            let digits = if kind == 1 {
+                string::decimal_count(magnitude)
+            } else {
+                let bits = magnitude.bit_width().max(1) as usize;
+                match kind {
+                    5 => bits,
+                    4 => bits.div_ceil(3),
+                    _ => bits.div_ceil(4),
+                }
+            };
+            // A sign shows for a negative number, or by `+` (1) or space (3) of `SIGNS`.
+            let sign = number < 0 || (word >> SIGN_SHIFT) & 1 != 0;
+            let prefix = usize::from(word & ALTERNATE != 0 && kind != 1) * 2;
+            let head = usize::from(sign) + prefix;
+            if (word >> GROUP_SHIFT) & 3 == 0 {
+                head + digits
+            } else {
+                let spec = decode(word);
+                Layout::from_lengths(head, digits, 0, group_of(&spec), &spec).body
+            }
+        }
+        _ => return None,
+    };
+    Some(width.max(length))
 }
 
 /// The piece of `value` formatted by `word`: ASCII number text laid out at `used` of `arena`
@@ -1228,21 +1333,26 @@ impl Layout {
             return None;
         }
         let fill = fill as u8;
-        let out = &mut out[..total];
-        let mut at = self.left;
-        fill_bytes(&mut out[..at], fill);
-        for &unit in number.sign.as_slice().iter().chain(number.prefix) {
-            out[at] = unit;
-            at += 1;
+        // SAFETY: the parts written below add up to `total` bytes, all within `out`.
+        unsafe {
+            let mut at = fill_run(out.as_mut_ptr(), fill, self.left);
+            if let Some(sign) = number.sign {
+                at.write(sign);
+                at = at.add(1);
+            }
+            at = put_run(at, number.prefix);
+            at = fill_run(at, fill, self.middle);
+            if self.separator.is_none() {
+                at = fill_run(at, b'0', self.zeros);
+                at = put_run(at, number.integer);
+            } else {
+                let grouped = self.grouped_len();
+                self.write_grouped(number, slice::from_raw_parts_mut(at, grouped));
+                at = at.add(grouped);
+            }
+            at = put_run(at, number.tail);
+            fill_run(at, fill, self.right);
         }
-        fill_bytes(&mut out[at..at + self.middle], fill);
-        at += self.middle;
-        let grouped = self.grouped_len();
-        self.write_grouped(number, &mut out[at..at + grouped]);
-        at += grouped;
-        put_bytes(&mut out[at..at + number.tail.len()], number.tail);
-        at += number.tail.len();
-        fill_bytes(&mut out[at..], fill);
         Some(total)
     }
 }
@@ -1256,6 +1366,37 @@ fn put_bytes(target: &mut [u8], source: &[u8]) {
     unsafe { copy_bytes(source.as_ptr(), target.as_mut_ptr(), source.len()) };
 }
 
+/// Copies `source` to `at`, returning the end; short texts with fixed-size moves.
+///
+/// # Safety
+/// `at` is writable for `source.len()` bytes that do not overlap `source`.
+#[inline(always)]
+unsafe fn put_run(at: *mut u8, source: &[u8]) -> *mut u8 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        copy_bytes(source.as_ptr(), at, source.len());
+        at.add(source.len())
+    }
+}
+
+/// Writes `count` copies of `unit` at `at`, returning the end; nothing for the usual empty
+/// run, and short runs with fixed-size moves (no `memset` call).
+///
+/// # Safety
+/// `at` is writable for `count` bytes.
+#[inline(always)]
+unsafe fn fill_run(at: *mut u8, unit: u8, count: usize) -> *mut u8 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        match count {
+            0 => {}
+            1..=16 => copy_bytes([unit; 16].as_ptr(), at, count),
+            _ => at.write_bytes(unit, count),
+        }
+        at.add(count)
+    }
+}
+
 /// Fills `target` with `unit`; short runs with fixed-size moves (no `memset` call).
 #[inline(always)]
 fn fill_bytes(target: &mut [u8], unit: u8) {
@@ -1266,9 +1407,33 @@ fn fill_bytes(target: &mut [u8], unit: u8) {
     }
 }
 
-/// Lays `number` out by `spec` (separators every `group` integer digits) into one new str.
+/// Lays `number` out by `spec` (separators every `group` integer digits) into one new str:
+/// straight into its payload when the text is ASCII.
 fn numeric_text(rt: &mut Rt, number: &Number<'_>, group: usize, spec: &Spec) -> PyResult<Value> {
     let layout = Layout::of(number, group, spec);
+    let total = layout.body + layout.left + layout.middle + layout.right;
+    if total == 1 {
+        let only = number.integer.first().or_else(|| number.tail.first());
+        if let Some(shared) = only.and_then(|&unit| shared_char(rt, u32::from(unit))) {
+            return Ok(shared);
+        }
+    }
+    if spec.fill < 128 || total == layout.body {
+        return string::fresh_ascii(rt, total, |out| {
+            let written = layout.render(number, spec.fill, out);
+            debug_assert_eq!(written, Some(total));
+        });
+    }
+    wide_numeric_text(rt, number, layout, spec)
+}
+
+/// [`numeric_text`] padded by a non-ASCII fill.
+fn wide_numeric_text(
+    rt: &mut Rt,
+    number: &Number<'_>,
+    layout: Layout,
+    spec: &Spec,
+) -> PyResult<Value> {
     let Layout {
         separator,
         zeros,
@@ -1279,12 +1444,6 @@ fn numeric_text(rt: &mut Rt, number: &Number<'_>, group: usize, spec: &Spec) -> 
         ..
     } = layout;
     let pad = left + middle + right;
-    if body + pad == 1 {
-        let only = number.integer.first().or_else(|| number.tail.first());
-        if let Some(shared) = only.and_then(|&unit| shared_char(rt, u32::from(unit))) {
-            return Ok(shared);
-        }
-    }
     // Digits with separators are interleaved on the native stack first.
     let grouped_len = layout.grouped_len();
     let mut inline = [0_u8; INLINE_TEXT];
@@ -1310,8 +1469,7 @@ fn numeric_text(rt: &mut Rt, number: &Number<'_>, group: usize, spec: &Spec) -> 
         head[head_len] = unit;
         head_len += 1;
     }
-    let maximum = if pad == 0 { 127 } else { spec.fill.max(127) };
-    let result = string::unfilled_allocation(rt, body + pad, maximum)?;
+    let result = string::unfilled_allocation(rt, body + pad, spec.fill)?;
     string::fill_point(result, 0, spec.fill, left);
     let mut at = left;
     string::write_ascii(result, at, &head[..head_len]);

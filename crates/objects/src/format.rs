@@ -7,6 +7,8 @@ mod spec;
 
 use core::fmt::Write;
 use core::iter::repeat_n;
+use core::mem::MaybeUninit;
+use core::slice;
 
 use abi::{Kind, RootRange, Value};
 
@@ -161,7 +163,56 @@ pub fn format_value(rt: &mut Rt, value: Value, spec: Value, conversion: u32) -> 
 /// When only one part is non-empty the result is that part (an exact copy of a subclass
 /// instance), as for a chain of `+`.
 pub fn build_str(rt: &mut Rt, values: &[Value]) -> PyResult<Value> {
+    if values.len() <= EXACT_PARTS
+        && let Some(result) = exact_parts(rt, values)
+    {
+        return result;
+    }
     build_parts::<false>(rt, values)
+}
+
+/// The most parts [`exact_parts`] joins.
+const EXACT_PARTS: usize = 8;
+
+/// [`build_str`] of at most [`EXACT_PARTS`] exact strs (an f-string's), each checked and
+/// measured once; `None` for any other part or a length that does not fit.
+#[inline]
+fn exact_parts(rt: &mut Rt, values: &[Value]) -> Option<PyResult<Value>> {
+    let mut texts = [MaybeUninit::<Gc<Str>>::uninit(); EXACT_PARTS];
+    let mut length = 0_usize;
+    let mut maximum = 0;
+    let mut filled = 0_usize;
+    let mut last_filled = None;
+    for (slot, &value) in texts.iter_mut().zip(values) {
+        let text = Gc::<Str>::exact(value)?;
+        let n = string::len(text);
+        if n != 0 {
+            filled += 1;
+            last_filled = Some(text);
+        }
+        length = length.checked_add(n)?;
+        maximum = maximum.max(string::maximum_for(text));
+        slot.write(text);
+    }
+    if isize::try_from(length).is_err() {
+        return None;
+    }
+    let Some(last) = last_filled else {
+        return Some(Ok(rt.shared.get_mut().consts.empty_str));
+    };
+    if filled == 1 {
+        return Some(Ok(last.value(rt)));
+    }
+    // SAFETY: the loop wrote the first `values.len()` slots.
+    let texts = unsafe { slice::from_raw_parts(texts.as_ptr().cast::<Gc<Str>>(), values.len()) };
+    Some(allocate_parts(rt, values, length, maximum).map(|output| {
+        let mut position = 0;
+        for &text in texts {
+            string::copy_into(output, position, text);
+            position += string::len(text);
+        }
+        output.value(rt)
+    }))
 }
 
 /// An untagged JS template joins UTF-16, not code points. Check the boundary of

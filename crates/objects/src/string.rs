@@ -514,6 +514,20 @@ pub(crate) fn unfilled_allocation(rt: &mut Rt, length: usize, maximum: u32) -> P
     unfilled_with_width(rt, length, width_for(maximum), maximum < 128)
 }
 
+/// A fresh exact ASCII `str` of `length` units, every one written by `write` (given exactly
+/// `length` bytes) before the string is published.
+#[inline(always)]
+pub(crate) fn fresh_ascii(
+    rt: &mut Rt,
+    length: usize,
+    write: impl FnOnce(&mut [u8]),
+) -> PyResult<Value> {
+    let text = unfilled_with_width(rt, length, 1, true)?;
+    // SAFETY: the fresh, unpublished width-1 payload holds `length` units.
+    write(unsafe { slice::from_raw_parts_mut(text.payload().cast_mut(), length) });
+    Ok(fresh_value(text))
+}
+
 /// As `unfilled_allocation`, when the code-unit width and ASCII flag are already known.
 #[inline(always)]
 fn unfilled_with_width(rt: &mut Rt, length: usize, width: usize, ascii: bool) -> PyResult<Gc<Str>> {
@@ -2170,7 +2184,7 @@ fn fresh_value(text: Gc<Str>) -> Value {
 /// is the count or one more than it, and one compare against a power of ten decides, where
 /// `ilog10` takes a chain of compares and divisions.
 #[inline(always)]
-fn decimal_count(magnitude: u64) -> usize {
+pub(crate) fn decimal_count(magnitude: u64) -> usize {
     const POWERS: [u64; 20] = {
         let mut table = [1_u64; 20];
         let mut at = 1;
@@ -2193,7 +2207,12 @@ fn decimal_count(magnitude: u64) -> usize {
 /// # Safety
 /// `dst` is writable for `count` bytes, and `count` is exactly the spelling's length.
 #[inline(always)]
-const unsafe fn write_decimal(dst: *mut u8, count: usize, magnitude: u64, negative: bool) {
+pub(crate) const unsafe fn write_decimal(
+    dst: *mut u8,
+    count: usize,
+    magnitude: u64,
+    negative: bool,
+) {
     let pairs = crate::int::DIGIT_PAIRS.as_ptr();
     let mut rest = magnitude;
     // SAFETY: the caller's contract: every write lands in `dst[..count]`, the digits from
