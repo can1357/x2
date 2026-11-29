@@ -32,7 +32,7 @@ counter. The header at execution-copy address `pc` uses slot `(pc.addr() >> 2) &
 distinctness holds. Two K-block header words give handlers the counters without a search:
 
 ```text
-kbase[-8]  hot_mask: u32 (P - 1) | hot_entry: u16 (entry counter) | hot_spare: u16 (0)
+kbase[-8]  hot_mask: u32 (P - 1) | hot_entry: u16 (entry counter) | hot_armed_mib: u16
 kbase[-7]  hot: *mut u16        first loop slot
 kbase[-6]  code   kbase[-5..-1]  attr, global, call, item, iter sites (unchanged)
 ```
@@ -381,11 +381,23 @@ and anchor bytes never exist. The threshold of loops is `--jit-hotloop` (default
 `--jit`. For a JavaScript/TypeScript CLI target running both tiers (`--jit=on --baseline=on`),
 the defaults are 1024 back edges before tracing a loop, 512 calls before installing a baseline
 floor and 12000 calls before recording an entry. A few dozen loop iterations or a few hundred
-calls during startup rarely repay optimizing a new path. Explicit `--jit-hotloop`,
+calls during startup rarely repay optimizing a new path. Hot counters never decay, so in such a
+target a trip also has to come soon enough: a JavaScript anchor (a loop, an entry past its
+baseline warm-up, a stitch, an exit's hot count) starts a recording only when the heap
+allocated at most `TRIP_WINDOW_BYTES` (16 MiB; `X2_JIT_TRIP_WINDOW=N` bytes, `0` off) since
+the count started; otherwise it is armed again with its threshold (`--jit-dump=trace`: `slow
+trip at pc P`, `slow hot exit E of trace T`). A count starts at the anchor's last trip, a
+stitch's arming, a side exit's trace install, or, for a loop's or entry's first count, where
+the code's counters were armed (`KBlockHeader::hot_armed_mib`, §2: the MiB allocated, modulo
+2^16, when its block was built). Code that runs a few dozen times per
+user action of a long-running application thus never records (an interactive agent installed
+90 traces per turn at its eighth turn without it). Not under `--jit-stress`, not without the
+baseline tier, not for Python code. Explicit `--jit-hotloop`,
 `--baseline-hotfunc` and `--hot-func` take precedence independently. `--jit-stress` makes both
 trace thresholds 2. A `--jit-stress` run is reproducible: its coin
 uses the engine's seeded generator (`--deopt-seed`, or `X2_JIT_STRESS_SEED`; `--jit-dump=trace`
-prints `stress seed N`); no engine rule reads a clock (§10.5 "Determinism").
+prints `stress seed N`); no engine rule reads a clock (§10.5 "Determinism"): the trip window's
+clock is the bytes the program allocated.
 
 ### 10.2 Anchors
 
@@ -736,7 +748,8 @@ now; a loop that runs past 4056 passes during an import is traced.
   a sig take their other paths; read by `helpers::typed::disabled`).
   `X2_JIT_NOSTITCH` arms no stitch points; `X2_JIT_NODIRECT` makes fast entries call the
   trampoline instead of the direct entry; `X2_JIT_SHORT_NANOS=N` sets the
-  short-run limit; `X2_JIT_TRACEMAX=N` / `X2_JIT_SIDEMAX=N` refuse installs after the first `N`
+  short-run limit; `X2_JIT_TRIP_WINDOW=N` sets the JavaScript trip window in bytes (§10.1; `0`
+  turns it off); `X2_JIT_TRACEMAX=N` / `X2_JIT_SIDEMAX=N` refuse installs after the first `N`
   traces / side traces (bisection); `X2_JIT_SKIPTRACE=N` refuses only the `N`th install (counted the same way);
   `X2_JIT_FASTMAX=N` gives no fast exit blocks to traces whose
   id is above `N`. A snapshot with no referenced exit stub (e.g. its guard was folded away)
@@ -928,7 +941,8 @@ now; a loop that runs past 4056 passes during an import is traced.
   trips, starts, aborts, blacklisted anchors, installs, entries, declined entries, exits, hot
   exits and flushes.
 - **Determinism.** No engine decision reads a clock: run profitability and short inner loops
-  use the modelled run times above, recordings the count budgets. Two runs of a program
+  use the modelled run times above, recordings the count budgets, the trip window (§10.1) the
+  bytes allocated so far. Two runs of a program
   (same seed, same options) print the same `--jit-dump=trace` sequence, but for machine-code
   sizes, which depend on the addresses constants load
   (`crates/cli/tests/jit_determinism.rs`). Nor does any decision read the collector's schedule.
@@ -1272,7 +1286,7 @@ kind strings ordered `ir,asm,bc,trace` (`""` for none). Unset numeric knobs are 
   `nonest`, `noinline`, `nosink`, `nopair`, `noelide`, `nostitch`, `nodirect`, `noreclink`
   or `nodeps`. `-sink` sets `nosink`; `+sink` clears it.
 - `name=N` sets `hotloop`, `hotexit`, `tracemax`, `sidemax`, `skiptrace`, `fastmax`,
-  `callgmax`, `short_nanos`, `ir_picos` or `maxmcode` (1–128 MiB). The `stress_seed` knob and the
+  `callgmax`, `short_nanos`, `ir_picos`, `trip_window` or `maxmcode` (1–128 MiB). The `stress_seed` knob and the
   `stress` and `seed` options are reported but not set by `opt`.
 
 A bad switch raises `ValueError` and changes nothing. New recordings take the new switches;

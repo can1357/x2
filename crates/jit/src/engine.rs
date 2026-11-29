@@ -246,6 +246,9 @@ pub struct Knobs {
     /// `X2_JIT_STRESS_SEED=N`: the seed of the engine's random numbers (the `--jit-stress`
     /// coin) instead of `--deopt-seed`'s.
     pub stress_seed: Option<u64>,
+    /// `X2_JIT_TRIP_WINDOW=N`: the allocation window (bytes) of a JavaScript anchor's hot
+    /// count instead of [`TRIP_WINDOW_BYTES`]; `0` turns the pacing off.
+    pub trip_window: Option<u64>,
 }
 
 impl Knobs {
@@ -282,6 +285,7 @@ impl Knobs {
             callgmax: number("X2_JIT_CALLGMAX"),
             ir_picos: number("X2_JIT_IR_PICOS"),
             stress_seed: number("X2_JIT_STRESS_SEED"),
+            trip_window: number("X2_JIT_TRIP_WINDOW"),
         }
     }
 }
@@ -619,6 +623,25 @@ pub const SHORT_INNER_NANOS: u64 = 60;
 /// continuation of the caller it returns to (callers differ from call to call).
 pub const RETURN_REARM: u32 = 1024;
 
+/// Bytes the heap may allocate while a JavaScript anchor counts its trip (a loop's
+/// `--jit-hotloop` back edges, a function's entries past its baseline warm-up, a stitch's
+/// [`JS_STITCH_WARMUP`] arrivals, an exit's hot count) for the trip to start a recording;
+/// `X2_JIT_TRIP_WINDOW` overrides it ([`Knobs::trip_window`]).
+///
+/// Hot counters never decay, so in a long-running application code that runs a few dozen
+/// times per user action trips sooner or later, and its trace is recorded, compiled and
+/// installed for runs too rare to pay that back: an interactive coding agent (pi) installed
+/// about 90 traces per turn at its eighth turn, 14 ms of each 185 ms turn, almost all of them
+/// for anchors whose second hot count spread over more than one turn's 40 MB of allocation,
+/// while the counts of what its first turn records mostly took a few MB. Allocation is the
+/// clock: it advances with the program's work, not with the machine's load. An anchor whose
+/// count took longer is armed again instead, so a count that later comes fast enough records.
+/// A count starts at the anchor's last trip, a stitch's arming, a side exit's trace install, or
+/// for a loop's or entry's first count where the code's counters were armed
+/// ([`Code::counters_armed_mib`]). Only for JavaScript code under the baseline tier, which runs
+/// what is not traced.
+pub const TRIP_WINDOW_BYTES: u64 = 16 << 20;
+
 /// Back edges a loop whose recordings left it twice must run in one activation before it is
 /// recorded again (`LOOP_UNROLL` + 1).
 pub const LONG_LOOP_EDGES: u16 = 16;
@@ -855,6 +878,9 @@ pub(crate) struct State {
     pub(crate) watched: WordMap<usize, usize>,
     /// Trips each anchor made while a module was being imported ([`IMPORT_TRIP_WAITS`]).
     pub(crate) import_waits: WordMap<usize, u8>,
+    /// The heap's allocation clock at each paced anchor's last trip or arming, by anchor
+    /// address ([`TRIP_WINDOW_BYTES`]).
+    pub(crate) trip_clock: WordMap<usize, u64>,
     /// Machine-code memory, mapped at the first install.
     pub(crate) mcode: Option<McodeArea>,
     /// Set when mapping failed: no trace is installed any more.
@@ -1076,6 +1102,7 @@ impl Engine {
                 left: WordMap::default(),
                 watched: WordMap::default(),
                 import_waits: WordMap::default(),
+                trip_clock: WordMap::default(),
                 mcode: None,
                 mcode_failed: false,
                 stats: Stats::default(),
@@ -2117,6 +2144,10 @@ impl Engine {
             };
             state.armed.insert(pc, (count.max(minimum), baseline.is_some()));
         }
+        if self.trip_window(code).is_some() {
+            let now = self.allocated();
+            self.state.borrow_mut().trip_clock.insert(pc, now);
+        }
         self.forget_anchor(pc);
         self.dump_trace(format_args!("arm stitch at pc {cont}"));
     }
@@ -2437,7 +2468,7 @@ impl Engine {
             self.park(start.code, start.kind, start.anchor, u16::MAX);
             return;
         }
-        if self.waits_for_import(vm, start) {
+        if self.waits_for_import(vm, start) || !self.trips_in_window(vm, start) {
             return;
         }
         self.count(|stats| &mut stats.starts);
@@ -2486,6 +2517,70 @@ impl Engine {
             start.anchor
         ));
         true
+    }
+
+    /// The allocation window of a hot count in `code` ([`TRIP_WINDOW_BYTES`]), or `None` when
+    /// its trips are not paced: code other than JavaScript, no baseline tier, `--jit-stress`,
+    /// or a window of 0.
+    fn trip_window(&self, code: Gc<Code>) -> Option<u64> {
+        let window = self.options.knobs().trip_window.unwrap_or(TRIP_WINDOW_BYTES);
+        (window != 0
+            && self.baseline.is_some()
+            && !self.options.stress
+            && code.has_flags(compiler::CodeFlags::JS))
+        .then_some(window)
+    }
+
+    /// The heap's allocation clock: bytes allocated since the heap was created.
+    fn allocated(&self) -> u64 {
+        self.alloc_fast.get().map_or(0, |fast| {
+            // SAFETY: the runtime's heap never moves and outlives its engine; the GIL holder
+            // reads it.
+            unsafe { &*fast.heap }.stats().bytes_allocated
+        })
+    }
+
+    /// Whether the trip of `start` came within its allocation window of where its hot count
+    /// started ([`TRIP_WINDOW_BYTES`]), or its trips are not paced. Otherwise the anchor is
+    /// armed again with its threshold and the trip starts nothing; either way the next count
+    /// starts now.
+    fn trips_in_window(&self, vm: &mut VmThread, start: &TraceStart) -> bool {
+        let Some(window) = self.trip_window(start.code) else {
+            return true;
+        };
+        let now = self.allocated();
+        let armed = self.state.borrow_mut().trip_clock.insert(start.pc.addr(), now);
+        // A first count started where the code's counters were armed, in MiB modulo 2^16.
+        let elapsed = armed.map_or_else(
+            || u64::from(((now >> 20) as u16).wrapping_sub(start.code.counters_armed_mib())) << 20,
+            |armed| now.saturating_sub(armed),
+        );
+        if elapsed <= window {
+            return true;
+        }
+        let config = vm.config();
+        match start.kind {
+            AnchorKind::Loop => {
+                let count = vm::hot::scaled(vm, vm::hot::rearm(config, true));
+                self.park(start.code, start.kind, start.anchor, count);
+            }
+            AnchorKind::Entry => {
+                // The count past the baseline warm-up, as `entry_trip` arms it.
+                let count = config.hot_func.saturating_sub(vm::hot::rearm(config, false)).max(1);
+                let count = vm::hot::scaled(vm, count);
+                self.park(start.code, start.kind, start.anchor, count);
+            }
+            AnchorKind::Stitch => {
+                if let Some((left, _)) = self.state.borrow_mut().armed.get_mut(&start.pc.addr()) {
+                    *left = JS_STITCH_WARMUP;
+                }
+            }
+        }
+        self.dump_trace(format_args!(
+            "slow trip at pc {}: {elapsed} bytes allocated since armed",
+            start.anchor,
+        ));
+        false
     }
 
     /// Notes that a recording of `start` begins (its time is accounted when it ends).
@@ -2809,6 +2904,7 @@ impl Engine {
         let (code, anchor, kind) = (spec.code, spec.anchor, spec.kind);
         self.deps.adopt(id);
         let mut trace = Trace::new(id, spec, placed, entry, start, len);
+        trace.installed_at.set(self.allocated());
         let generation = Rc::clone(&self.generation.borrow());
         trace.generation = Rc::clone(&generation);
         trace.slot = Some(Box::new(EntrySlot {
@@ -2911,6 +3007,7 @@ impl Engine {
         trace.generation = Rc::clone(&self.generation.borrow());
         trace.parent = Some(parent);
         trace.tree_root = Some(Rc::clone(parent_trace.tree_root.as_ref().unwrap_or(&parent_trace)));
+        trace.installed_at.set(self.allocated());
         let trace = Rc::new(trace);
         {
             let mut state = self.state.borrow_mut();
@@ -3185,6 +3282,7 @@ impl Engine {
             state.handed.clear();
             state.nest_waits.clear();
             state.prompt.clear();
+            state.trip_clock.clear();
         }
         self.caller_hits.borrow_mut().clear();
         self.deps.flush();
@@ -4623,6 +4721,29 @@ impl Engine {
         }
         if self.state.borrow().trace(trace.id).is_none() {
             return;
+        }
+        // Paced as root trips are (`trips_in_window`): an exit whose hot count spread over
+        // more than its window counts again from zero.
+        if let Some(window) = self.trip_window(trace.code)
+            && let Some(clock) = trace.hot_clock.get(exit)
+        {
+            let now = self.allocated();
+            let armed = match clock.replace(now) {
+                0 => trace.installed_at.get(),
+                armed => armed,
+            };
+            if now.saturating_sub(armed) > window {
+                if let Some(counter) = trace.exit_counts.get(exit) {
+                    counter.set(0);
+                }
+                trace.rearm_exit(exitno, self.exit_threshold(trace, exitno).max(1));
+                self.dump_trace(format_args!(
+                    "slow hot exit {exitno} of trace {}: {} bytes allocated since armed",
+                    trace.id,
+                    now.saturating_sub(armed)
+                ));
+                return;
+            }
         }
         let root = trace.root();
         // Restored generator exits start at the consumer, not the inner guard. They

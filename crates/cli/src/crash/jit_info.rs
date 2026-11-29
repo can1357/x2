@@ -95,6 +95,7 @@ fn options(options: &Options, w: &mut Writer) {
         (knobs.callgmax, "X2_JIT_CALLGMAX"),
         (knobs.short_nanos, "X2_JIT_SHORT_NANOS"),
         (knobs.stress_seed, "X2_JIT_STRESS_SEED"),
+        (knobs.trip_window, "X2_JIT_TRIP_WINDOW"),
     ] {
         if let Some(value) = value {
             w.string(6, &format!("{name}={value}"));

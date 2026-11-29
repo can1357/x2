@@ -176,8 +176,10 @@ pub struct KBlockHeader {
     pub hot_mask: u32,
     /// `kbase[-8]`, bits 32..48: the function-entry hot counter ([`crate::hot`]).
     pub hot_entry: u16,
-    /// `kbase[-8]`, bits 48..64: zero, reserved.
-    pub hot_spare: u16,
+    /// `kbase[-8]`, bits 48..64: the MiB the heap had allocated, modulo 2^16, when the hot
+    /// counters were armed (the block was built): where their first counts start
+    /// ([`Code::counters_armed_mib`]).
+    pub hot_armed_mib: u16,
     /// `kbase[-7]`: the first loop slot of the hot counters ([`crate::hot`]).
     pub hot: *mut u16,
     /// `kbase[-6]`: the code object itself (an `Obj` value).
@@ -2295,6 +2297,14 @@ impl Code {
         self.jit_policy.set(self.jit_policy.get() & !policy.0);
     }
 
+    /// The MiB the heap had allocated (`gc::HeapStats::bytes_allocated >> 20`), modulo 2^16,
+    /// when this code's hot counters were armed with their thresholds (its block was built).
+    /// The JIT paces recordings by it: a first count that took too long does not record.
+    pub fn counters_armed_mib(&self) -> u16 {
+        // SAFETY: a published K block starts with its header, which lives as long as the code.
+        unsafe { (*self.kblock_header()).hot_armed_mib }
+    }
+
     /// The function-entry hot counter, in the K block header ([`crate::hot`]).
     #[inline]
     pub const fn entry_counter(&self) -> *mut u16 {
@@ -3588,7 +3598,7 @@ fn build_block(
             baseline: core::ptr::null(),
             hot_mask: slots as u32 - 1,
             hot_entry: counters.entry,
-            hot_spare: 0,
+            hot_armed_mib: (rt.heap().stats().bytes_allocated >> 20) as u16,
             hot: base.add(hot).cast::<u16>(),
             code: code.value(rt),
             attr: null_mut(),

@@ -1,7 +1,8 @@
 //! Trace-engine policy under `--jit=on` (docs/contracts/jit.md §10.5): loops that run while a
 //! module is being imported wait, a loop over a chain of generators deeper than its trace
-//! is given up instead of being unrolled through side traces, and code a running trace's
-//! helper calls records.
+//! is given up instead of being unrolled through side traces, code a running trace's
+//! helper calls records, and a JavaScript loop whose hot count spreads over much allocation
+//! does not record.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -100,9 +101,15 @@ fn scratch(name: &str) -> PathBuf {
 
 /// Standard output and the `[jit]` lines of `--jit=on --jit-dump=trace` on `script`.
 fn trace_dump(script: &std::path::Path) -> (String, String) {
+    trace_dump_with(script, &[])
+}
+
+/// [`trace_dump`] with the environment variables `env` set.
+fn trace_dump_with(script: &std::path::Path, env: &[(&str, &str)]) -> (String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_x2"))
         .args(["--jit=on", "--jit-dump=trace"])
         .arg(script)
+        .envs(env.iter().copied())
         .env("PYTHONHASHSEED", "0")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()
@@ -299,4 +306,53 @@ fn a_callback_under_a_running_trace_records() {
         stderr.lines().any(|line| line.starts_with("[jit] summary trace") && line.contains(" at cmp ")),
         "the comparator records under the running loop trace: {stderr}"
     );
+}
+
+/// A loop run 200 times per "action", each action allocating about 7 MB besides: its
+/// `--jit-hotloop` count spreads over more than the trip window's allocation, as code run a few
+/// times per user action of a long-running application does; and a loop whose count comes in
+/// one call.
+const PACED: &str = "\
+function rare(n) {
+    let total = 0;
+    for (let i = 0; i < n; i++) total += i & 7;
+    return total;
+}
+function churn(n) {
+    const junk = [];
+    for (let k = 0; k < n; k++) junk.push({ a: k, b: [k, k + 1] });
+    return junk.length;
+}
+function hot(n) {
+    let total = 0;
+    for (let i = 0; i < n; i++) total += i & 3;
+    return total;
+}
+let sum = 0;
+for (let action = 0; action < 40; action++) {
+    sum += rare(200);
+    sum += churn(60000);
+}
+console.log(sum, hot(20000));
+";
+
+#[test]
+fn javascript_trips_spread_over_much_allocation_do_not_record() {
+    let dir = scratch("paced");
+    let script = dir.join("paced.js");
+    std::fs::write(&script, PACED).expect("write the script");
+    let traced = |stderr: &str, name: &str| {
+        stderr
+            .lines()
+            .any(|line| line.starts_with("[jit] summary trace") && line.contains(&format!("Loop at {name} pc")))
+    };
+    let (stdout, stderr) = trace_dump(&script);
+    assert_eq!(stdout, "2428000 30000\n");
+    assert!(stderr.contains("[jit] slow trip at pc"), "the slow count is refused: {stderr}");
+    assert!(!traced(&stderr, "rare"), "the slowly counted loop is not traced: {stderr}");
+    assert!(traced(&stderr, "hot"), "the loop counted in one call is traced: {stderr}");
+    let (stdout, stderr) = trace_dump_with(&script, &[("X2_JIT_TRIP_WINDOW", "0")]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(stdout, "2428000 30000\n");
+    assert!(traced(&stderr, "rare"), "without the window the loop is traced: {stderr}");
 }

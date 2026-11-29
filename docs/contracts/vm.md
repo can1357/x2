@@ -970,7 +970,7 @@ records only once they exist. `vm.fail_next_materialisation()` makes the next on
 #[repr(C)] pub struct KBlockHeader {     // kbase[-12] .. kbase[-1]
     pub yield_tops: [u64; 2],             // pc << 32 | live_top(pc) of the last two YIELDs (NO_YIELD_TOP: empty)
     js_bin: *mut JsBinSite, pub baseline: *const u8,              // kbase[-10], kbase[-9]
-    pub hot_mask: u32, pub hot_entry: u16, pub hot_spare: u16,  // jit.md §2
+    pub hot_mask: u32, pub hot_entry: u16, pub hot_armed_mib: u16,  // jit.md §2, §10.1
     pub hot: *mut u16,                                            // hot-counter loop slots
     pub code: Value, pub attr: *mut AttrCache, pub global: *mut GlobalCache,
     pub call: *mut CallCache, pub item: *mut ItemCache, pub iter: *mut IterCache }

@@ -580,6 +580,14 @@ pub struct Trace {
     pub linked: Vec<Cell<u32>>,
     /// Side-trace starts given up, by exit number.
     pub side_aborts: Vec<Cell<u8>>,
+    /// The heap's allocation clock when each exit last turned hot (0: never), by exit number:
+    /// where its next hot count starts (`Engine::start_side`'s pacing, [`TRIP_WINDOW_BYTES`]).
+    ///
+    /// [`TRIP_WINDOW_BYTES`]: crate::engine::TRIP_WINDOW_BYTES
+    pub hot_clock: Vec<Cell<u64>>,
+    /// The heap's allocation clock when the trace was installed: where its exits' first hot
+    /// counts start.
+    pub installed_at: Cell<u64>,
     /// Entries counted by the engine's short-run rule (since the trace tree last grew).
     pub runs: Cell<u64>,
     /// Of those, the total modelled run time and the interpreter's estimated time for the
@@ -743,6 +751,8 @@ impl Trace {
             exit_counts: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
             linked: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
             side_aborts: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
+            hot_clock: placed.snapshots.iter().map(|_| Cell::new(0)).collect(),
+            installed_at: Cell::new(0),
             snapshots: placed.snapshots,
             roots: placed.roots.into_boxed_slice(),
             constants_promoted: Cell::new(false),

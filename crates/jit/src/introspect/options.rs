@@ -70,6 +70,7 @@ impl Report {
                 "callgmax" => self.knobs.callgmax = Some(number.parse().ok()?),
                 "short_nanos" => self.knobs.short_nanos = Some(number.parse().ok()?),
                 "ir_picos" => self.knobs.ir_picos = Some(number.parse().ok()?),
+                "trip_window" => self.knobs.trip_window = Some(number.parse().ok()?),
                 _ => return None,
             }
             return Some(());
@@ -149,6 +150,7 @@ impl<L: Language> IntoReturn<L> for Report {
         object.set(rt, "short_nanos", knobs.short_nanos)?;
         object.set(rt, "ir_picos", knobs.ir_picos)?;
         object.set(rt, "stress_seed", knobs.stress_seed)?;
+        object.set(rt, "trip_window", knobs.trip_window)?;
         for (name, flag) in OptFlags::NAMED {
             object.set(rt, name, self.flags.contains(flag))?;
         }
