@@ -4160,7 +4160,7 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
                 return Ok(Some((capture, cell)));
             }
             // The closure tuple and its entries are immutable; only the contents
-            // of the cells can change. Inlined callees already have an identity guard.
+            // of the cells can change. A code-guarded callee supplies its live tuple.
             // Specialize a JS trace root frame for observed self recursion or captured
             // classes (e.g. `static` methods referencing their own class), avoiding a
             // 4-load `frame -> func -> closure -> cell` chain on every call.
@@ -4177,16 +4177,22 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
                 }
                 return Ok(Some((rec.kobj(cell)?, cell)));
             }
-            let closure_ref = rec.emit(
-                IrOp::FLOAD,
-                IrType::TUPLE,
-                func.0,
-                Field::FuncClosure as u16,
-            )?;
-            let first = rec.emit(IrOp::FREF, IrType::PTR, closure_ref.0, Field::TupleItem0 as u16)?;
+            // A Python C extension can replace __closure__ independently of the code.
+            // Do not derive the live tuple's layout or its cells from the recording instance.
+            let python = !code.has_flags(CodeFlags::JS);
+            let checked = |ty: IrType| if python { ty.guarded() } else { ty };
+            let closure_ref = rec.emit(IrOp::FLOAD, checked(IrType::TUPLE), func.0, Field::FuncClosure as u16)?;
             let offset = ki64(rec, i64::from(entry))?;
+            if python {
+                let len = rec.emit(IrOp::FLOAD, IrType::I64, closure_ref.0, Field::TupleLen as u16)?;
+                rec.guard(IrOp::ABC, len, offset)?;
+            }
+            let first = rec.emit(IrOp::FREF, IrType::PTR, closure_ref.0, Field::TupleItem0 as u16)?;
             let at = aref(rec, first, offset)?;
-            let r = rec.emit(IrOp::ALOAD, IrType::OBJ, at.0, 0)?;
+            let r = rec.emit(IrOp::ALOAD, checked(IrType::OBJ), at.0, 0)?;
+            if python {
+                guard_type_is(rec, r, runtime(rec).ty(BuiltinType::Cell))?;
+            }
             // Different tuple entries need not denote different cells (Python can
             // construct a closure with duplicate captures). Guard the observed
             // distinction, without pinning a trace to one function or closure.

@@ -2080,7 +2080,7 @@ directly, just as a field stores its value. Only accessors need per-receiver des
 
 | Callee | Window, values | IR |
 |---|---|---|
-| `CALL` of an exact Python function | B, the C values | identity guard; defaults as constants under `func.version`; `push_frame` |
+| `CALL` of an exact Python function | B, the C values | An exact-arity positional call to a closure guards its code and linked entry: captures, namespaces and exits use the live function. Other ordinary calls guard identity; omitted defaults are constants under `func.version`. |
 | Positional call to a JS closure | B or B+1; receiver if supplied, missing parameters `undefined` and excess inputs dropped on the plain binder path | guard the exact function tag, live `func.code`, and linked entry. The live closure supplies the captures, globals and builtins. Exits restore that same closure into `FUNC_SLOT` using a code marker and a normal value entry; a side head can inherit the function from the parent's materialized slot without an exemplar-identity guard. |
 | `CALL_METHOD` with a receiver (`LOAD_METHOD_FUNC`/`_POLY`) | B, the receiver and the C values | as above |
 | `CALL_METHOD` with `NO_SELF` (`LOAD_METHOD_MODULE`, staticmethods) | B + 1, the C values | `NO_SELF` guard on R[B]; as above |

@@ -2824,7 +2824,7 @@ impl Recorder {
         // without it a later iteration ran the old body and an exit inside it rebuilt the
         // frame on the new code).
         let function_ref = if let Some(guarded) = guarded_function {
-            // A still-private function or a constructor guarded before receiver allocation.
+            // A private construction, a code-guarded closure or a guarded constructor.
             guarded
         } else {
             let constant = self.kobj(function)?;
@@ -5637,7 +5637,7 @@ impl Recorder {
             return Ok(());
         }
         // Constant function/PC pairs live in a shared shape. Where identity varies
-        // (a JS callback traced by code), place the live function before its locals
+        // (a closure traced by code), place the live function before its locals
         // in the existing locals tuple; no extra tuple allocation at the raise.
         let mut shape = Vec::with_capacity(self.frames.len() * 2 + 1);
         let mut values = Vec::new();

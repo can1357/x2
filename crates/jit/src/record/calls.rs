@@ -1215,7 +1215,8 @@ fn fill_defaults(
 
 /// Inlines the call of the exact Python function `callee` (in slot `callee_slot`) with the
 /// `given` positional values at `window..window+given` of the current frame: the callee
-/// identity guard, the trailing defaults ([`bind_defaults`]), then the callee frame
+/// identity guard (code and linked entry for an exact-arity closure), the trailing
+/// defaults ([`bind_defaults`]), then the callee frame
 /// ([`Recorder::push_frame`]); a signature that needs the binder (keyword-only parameters,
 /// `*args`, `**kwargs`) is bound at recording ([`inline_bound`]). A generator function's call
 /// (which only creates the generator) runs through `CALLG`.
@@ -1238,9 +1239,21 @@ fn inline_python(
     if super::fresh_function::inline(rec, function, callee_ref, window, given)? {
         return Ok(());
     }
-    if function.code().has_flags(CodeFlags::JS) && !callee_ref.is_const() {
-        let actual = rec.get(callee_slot)?;
-        return inline_js(rec, function, actual, window, JsInputs::Window(given), has_receiver);
+    if !callee_ref.is_const() {
+        let code = function.code();
+        if code.has_flags(CodeFlags::JS) {
+            let actual = rec.get(callee_slot)?;
+            return inline_js(rec, function, actual, window, JsInputs::Window(given), has_receiver);
+        }
+        // For a full positional window neither defaults nor closure identity affect binding.
+        // Keep the live function for capture and namespace loads and for exits inside it.
+        if !function.closure().is_none() && usize::from(function.fast_arity()) == given {
+            let actual = rec.get(callee_slot)?;
+            if !actual.is_const() {
+                let typed = guard_linked_closure(rec, actual, code)?;
+                return rec.push(callee, super::Binding::Window(window), given, None, Some(typed));
+            }
+        }
     }
     guard_identity(rec, callee_ref, callee)?;
     let Some((arity, fill)) = binds_positionally(function, given) else {
@@ -1561,7 +1574,7 @@ fn inline_bound(
     rec.push_frame(callee, window, count)
 }
 
-/// The current code fixes a JS closure's binding convention, not its identity.
+/// Guards a live function's exact tag and current code without pinning its captures.
 pub(super) fn guard_closure_code(rec: &mut Recorder, actual: IrRef, code: Gc<vm::code::Code>) -> RecResult<IrRef> {
     let typed = if rec.ty(actual).base() == IrType::FUNC { actual } else {
         rec.emit(IrOp::UNBOX, IrType::FUNC.guarded(), actual.0, 0)?
@@ -1570,6 +1583,14 @@ pub(super) fn guard_closure_code(rec: &mut Recorder, actual: IrRef, code: Gc<vm:
     rec.kobj(code.value(runtime(rec)))?;
     let expected = access::kptr(rec, code.as_ptr() as usize)?;
     rec.guard(IrOp::EQ, current, expected)?;
+    Ok(typed)
+}
+
+fn guard_linked_closure(rec: &mut Recorder, actual: IrRef, code: Gc<vm::code::Code>) -> RecResult<IrRef> {
+    let typed = guard_closure_code(rec, actual, code)?;
+    let entry = rec.emit(IrOp::FLOAD, IrType::PTR, typed.0, Field::FuncEntry as u16)?;
+    let null = access::kptr(rec, 0)?;
+    rec.guard(IrOp::NE, entry, null)?;
     Ok(typed)
 }
 
@@ -1598,10 +1619,7 @@ fn inline_js(
         && (!code.has_flags(CodeFlags::METHOD) || rec.code().has_flags(CodeFlags::JS));
     let shift = usize::from(implicit_this);
     if shift > params { return refused("malformed JS function"); }
-    let typed = guard_closure_code(rec, actual, code)?;
-    let entry = rec.emit(IrOp::FLOAD, IrType::PTR, typed.0, Field::FuncEntry as u16)?;
-    let null = access::kptr(rec, 0)?;
-    rec.guard(IrOp::NE, entry, null)?;
+    let typed = guard_linked_closure(rec, actual, code)?;
     let given = match inputs { JsInputs::Window(count) => count, JsInputs::Packed(refs) => refs.len() };
     let copied = given.min(params - shift);
     // Shift backwards so inserting a missing JS `this` doesn't clobber a live input.

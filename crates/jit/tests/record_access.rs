@@ -715,6 +715,20 @@ def shape_closure(n):
         t = t + add(i)
     return t
 
+def accumulator(start):
+    def step(delta):
+        nonlocal start
+        start += delta
+        return -start if delta < 0 else start
+    return step
+
+def switch_closures(n):
+    a, b = accumulator(10), accumulator(-5)
+    for i in range(n):
+        fn = a if i < n // 2 else b
+        last = fn(-1 if i + 1 == n else 2)
+    return a(0) * 1000 + b(0) - last
+
 def shape_with_cells(x):
     y = x * 2
     def inner():
@@ -2729,13 +2743,14 @@ fn opaque_calls_classes_generators_and_strings_run_compiled() {
 #[test]
 fn call_shapes_pass_their_arguments_exactly() {
     let mut fixture = Fixture::start(true);
-    let cases: [(&str, i64, i64); 17] = [
+    let cases = [
         ("shape_fsencode", 300, 300),
         ("shape_module_attr", 300, 1390),
         ("shape_static", 300, 89_700),
         ("shape_instance_dict", 300, 44_550),
         ("shape_classmethod", 300, 90_300),
         ("shape_closure", 300, 46_950),
+        ("switch_closures", 100, 110_184),
         ("shape_cells", 300, 134_550),
         ("accessors", 300, 18_195),
         ("classmethod_receivers", 300, 273_900),
