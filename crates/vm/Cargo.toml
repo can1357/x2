@@ -32,6 +32,7 @@ xutf.workspace = true
 notify = { version = "8.2.0", default-features = false }
 
 [build-dependencies]
+cc.workspace = true
 compiler.workspace = true
 frontend.workspace = true
 ts.workspace = true

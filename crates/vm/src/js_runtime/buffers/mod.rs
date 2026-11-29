@@ -168,6 +168,7 @@ pub struct BackingCell {
     data: Cell<*mut u8>,
     byte_len: Cell<usize>,
     state: Cell<BackingState>,
+    transfer_pinned: Cell<bool>,
     /// Python acquisitions of these bytes (memoryviews, C `Py_buffer`s); detaching or moving
     /// the storage is refused while any is held.
     exports: ExportCounter,
@@ -237,6 +238,7 @@ impl BackingCell {
             data: Cell::new(storage.cast::<u8>()),
             byte_len: Cell::new(byte_len),
             state: Cell::new(BackingState::Private),
+            transfer_pinned: Cell::new(false),
             exports: ExportCounter::new(),
             storage: Storage::Allocation(Cell::new(storage)),
         })
@@ -248,6 +250,7 @@ impl BackingCell {
             data: Cell::new(NonNull::dangling().as_ptr()),
             byte_len: Cell::new(usize::from(length)),
             state: Cell::new(BackingState::Private),
+            transfer_pinned: Cell::new(false),
             exports: ExportCounter::new(),
             storage: Storage::Inline { words: UnsafeCell::new([0; 4]), length },
         })
@@ -259,6 +262,7 @@ impl BackingCell {
             data: Cell::new(store.data()),
             byte_len: Cell::new(store.len()),
             state: Cell::new(BackingState::NonPrivate),
+            transfer_pinned: Cell::new(false),
             exports: ExportCounter::new(),
             storage: Storage::Shared(store),
         })
@@ -287,6 +291,7 @@ impl BackingCell {
             data: Cell::new(NonNull::dangling().as_ptr()),
             byte_len: Cell::new(0),
             state: Cell::new(BackingState::NonPrivate),
+            transfer_pinned: Cell::new(false),
             exports: ExportCounter::new(),
             storage: Storage::External { _pin: None },
         })
@@ -305,6 +310,7 @@ impl BackingCell {
             data: Cell::new(if data.is_null() { NonNull::dangling().as_ptr() } else { data }),
             byte_len: Cell::new(byte_len),
             state: Cell::new(BackingState::NonPrivate),
+            transfer_pinned: Cell::new(false),
             exports: ExportCounter::new(),
             storage: Storage::External { _pin: pin },
         }
@@ -1109,6 +1115,44 @@ impl JsTypedArray {
 #[inline(always)]
 pub fn typed_array(value: &Value) -> Option<&JsTypedArray> {
     native::get::<JsTypedArray>(value)
+}
+
+/// Keeps an input buffer attached across guest callbacks. Its bytes are not borrowed
+/// across callbacks; a resizable input is snapshotted before they can shrink it.
+pub(super) fn with_pinned_byte_source(
+    rt: &mut Rt,
+    source: Value,
+    run: impl FnOnce(&mut Rt, Value) -> PyResult<Value>,
+) -> PyResult<Value> {
+    let owner = if let Some(view) = typed_array(&source) {
+        view.buffer()
+    } else if let Some(view) = data_view(&source) {
+        view.core.buffer.get()
+    } else {
+        source
+    };
+    let Some(buffer) = array_buffer(&owner) else { return run(rt, source); };
+    struct Pin {
+        cell: Rc<BackingCell>,
+        was_pinned: bool,
+    }
+    impl Drop for Pin {
+        fn drop(&mut self) {
+            self.cell.transfer_pinned.set(self.was_pinned);
+        }
+    }
+    let cell = buffer.cell();
+    let was_pinned = cell.transfer_pinned.replace(true);
+    let _pin = Pin { cell, was_pinned };
+    if buffer.has(BUFFER_RESIZABLE) {
+        let bytes = owned_byte_source(rt, source)?;
+        return abi::rooted(rt, 1, |rt, roots| {
+            let snapshot = uint8_from_vec(rt, bytes)?;
+            roots.set(0, snapshot);
+            run(rt, snapshot)
+        });
+    }
+    run(rt, source)
 }
 
 /// The payload of a `DataView`.

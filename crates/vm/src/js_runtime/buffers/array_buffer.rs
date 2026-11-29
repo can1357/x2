@@ -414,6 +414,7 @@ fn transfer_to_immutable(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<V
 /// buffer without a copy (reallocating only when the capacity changes) and detaches this
 /// one; external storage is copied out and its Python exporter unpinned. Refused while
 /// Python exports the bytes, and for immutable buffers before any argument is read.
+/// A temporary JS-native pin makes the transfer copy without detaching its source.
 fn transfer_buffer(rt: &mut Rt, this: Value, length: Value, mode: Transfer, method: &str) -> PyResult<Value> {
     let buffer = receiver(rt, &this, method)?;
     if buffer.has(BUFFER_READONLY) {
@@ -437,7 +438,8 @@ fn transfer_buffer(rt: &mut Rt, this: Value, length: Value, mode: Transfer, meth
     if cell.exports.held(rt) > 0 {
         return Err(rt.raise(Exc::BufferError, "Existing exports of data: ArrayBuffer cannot be detached"));
     }
-    let storage = if cell.is_owned() {
+    let detach = !cell.transfer_pinned.get();
+    let storage = if detach && cell.is_owned() {
         let owned = cell.take_owned();
         match realloc_storage(owned, capacity) {
             Some(moved) => moved,
@@ -459,9 +461,11 @@ fn transfer_buffer(rt: &mut Rt, this: Value, length: Value, mode: Transfer, meth
         // SAFETY: `new_length <= capacity`, the size of `storage`.
         unsafe { storage.cast::<u8>().add(old_length).write_bytes(0, new_length - old_length) };
     }
-    cell.detach();
-    buffer.owner.set(Value::UNDEFINED);
-    native::sync_external::<JsArrayBuffer>(rt, &this);
+    if detach {
+        cell.detach();
+        buffer.owner.set(Value::UNDEFINED);
+        native::sync_external::<JsArrayBuffer>(rt, &this);
+    }
     let class = registered(rt, &JS_ARRAY_BUFFER_TYPE)?;
     let flags = match mode {
         Transfer::Immutable => BUFFER_READONLY,

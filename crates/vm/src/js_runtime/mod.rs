@@ -63,6 +63,7 @@ pub(crate) mod node;
 pub(crate) mod lazy_globals;
 mod library;
 mod math_number;
+mod markdown;
 mod loader;
 mod plugins;
 mod mock_module;
@@ -1851,6 +1852,9 @@ fn import_specifier(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     }
     if spec == "internal:brotli" {
         return brotli::module(vm_of(rt));
+    }
+    if spec == "internal:markdown-native" {
+        return markdown::module(vm_of(rt));
     }
     if spec == "internal:openssl" {
         return openssl::module(vm_of(rt));

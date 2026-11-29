@@ -99,6 +99,15 @@ fn main() {
     }
     link_brotli();
     link_openssl();
+    // MD4C is built from the vendored C source, not a host-installed parser.
+    let markdown = Path::new("vendor/md4c");
+    println!("cargo:rerun-if-changed={}", markdown.display());
+    cc::Build::new()
+        .file(markdown.join("md4c.c"))
+        .file(markdown.join("entity.c"))
+        .file(markdown.join("x2_markdown.c"))
+        .warnings(false)
+        .compile("x2_markdown");
 }
 
 /// Links libbrotli when a usable copy exists, setting `cfg(x2_brotli)`.

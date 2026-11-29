@@ -27,6 +27,7 @@ import { file, stderr, stdin, stdout, write } from "internal:bun/files";
 import { Glob } from "internal:bun/glob";
 import { hash } from "internal:bun/hash";
 import { JSONL } from "internal:bun/jsonl";
+import { markdown } from "internal:bun/markdown";
 import { YAML } from "internal:bun/yaml";
 import { plugin } from "internal:bun/plugin";
 import { secrets } from "internal:bun/secrets";
@@ -169,7 +170,7 @@ function getMain(): unknown {
 export {
 	$, Archive, CryptoHasher, deepEquals, deflateSync,
 	escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, inflateSync,
-	JSONL, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
+	JSONL, markdown, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
 	resolveSync, secrets, semver, serve, SHA256, spawn, spawnSync,
 	stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, wrapAnsi, write,
 	YAML, zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync,
@@ -186,6 +187,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["SHA256", value(true, true, SHA256)],
 	["JSONC", value(true, true, JSONC)],
 	["JSONL", value(true, true, JSONL)],
+	["markdown", value(true, true, markdown)],
 	["TOML", value(true, true, TOML)],
 	["YAML", value(true, true, YAML)],
 	["Transpiler", value(true, true, Transpiler)],
