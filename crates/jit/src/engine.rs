@@ -448,6 +448,12 @@ const fn release_scratch(_ended: &Cell<u32>) {}
 /// The loop header the instruction at word offset `at` of `code` branches back to (a jump at
 /// or before `at`), or `None` for any other instruction (a `WIDE` form included).
 fn backward_target(code: Gc<Code>, at: u32) -> Option<u32> {
+    jump_target(code, at).filter(|&target| target <= at)
+}
+
+/// The word offset the instruction at word offset `at` of `code` may jump to, or `None` for
+/// an instruction without a jump operand (a `WIDE` form included).
+fn jump_target(code: Gc<Code>, at: u32) -> Option<u32> {
     use abi::{Operands, Role};
     let canon = code.canon();
     let first = *canon.get(at as usize)?;
@@ -461,8 +467,38 @@ fn backward_target(code: Gc<Code>, at: u32) -> Option<u32> {
         return None;
     };
     let next = i64::from(at) + 1 + op.x_words() as i64;
-    let target = u32::try_from(next + displacement as i64).ok()?;
-    (target <= at).then_some(target)
+    u32::try_from(next + displacement as i64).ok()
+}
+
+/// Whether every path through the loop of `code` headed at word offset `header` (its back
+/// edges at or before `latch`) passes through the words `inner` (a loop nested in it, whose
+/// test may come first): no path from the header that avoids them comes back to the header.
+/// Paths that leave the loop, and exception edges, do not count.
+pub(crate) fn loop_passes(code: Gc<Code>, header: u32, latch: u32, inner: core::ops::RangeInclusive<u32>) -> bool {
+    let canon = code.canon();
+    let mut seen = vec![false; canon.len()];
+    let mut work = vec![header];
+    while let Some(at) = work.pop() {
+        let Some(&first) = canon.get(at as usize) else { continue };
+        let Some(op) = first.op() else { return false };
+        let next = at + 1 + op.x_words() as u32;
+        let target = jump_target(code, at);
+        let successors = [(op != Op::JMP).then_some(next), target];
+        for successor in successors.into_iter().flatten() {
+            if successor == header {
+                return false;
+            }
+            if inner.contains(&successor) || successor < header || successor > latch {
+                continue;
+            }
+            let visited = &mut seen[successor as usize];
+            if !*visited {
+                *visited = true;
+                work.push(successor);
+            }
+        }
+    }
+    true
 }
 
 /// What is known of the iterations a loop has left ([`iterations_left`]).
@@ -2824,6 +2860,7 @@ impl Engine {
             let previous = state.penalties.reason(start.pc.addr());
             // A function whose entry always raises out of its frame never gets an entry trace.
             let penalty = if reason.0 == "empty trace"
+                || reason.0 == crate::record::ENTERS_INNER_TRACE
                 || (reason.0 == "raise out of the frame" && start.kind == AnchorKind::Entry)
                 || (QUICK_GIVE_UP.contains(&reason.0) && previous == Some(reason))
             {

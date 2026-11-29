@@ -389,6 +389,13 @@ pub const VARYING_IDENTITY: &str = "identity guard varies in the loop";
 /// fused loops are anchored, to trip at the next back edge (no penalty).
 pub const FUSED_HEADER: &str = "loop header fused into its ITER_NEXT";
 
+/// The abort of a root loop recording that reaches the anchor of a loop nested in its own,
+/// with a live trace, which every iteration of its loop passes: such a root would only hand
+/// each iteration on to that trace. The engine gives the header up at once; the inner
+/// trace's exits record the rest of the outer body back to its anchor instead (one
+/// transition per outer iteration).
+pub const ENTERS_INNER_TRACE: &str = "outer loop runs into its inner loop's trace";
+
 /// `FrameData` flag bit 15 (jit-ir.md §5.2) marking an inlined `CONT` frame.
 ///
 /// Its return word has `FrameKind::Cont` and the other flag bits are its `FrameInfo` flags.
@@ -3856,12 +3863,15 @@ impl Recorder {
         // under an entry or stitch root) stops there as an entry trace does: that loop gets
         // its own root trace. Unrolling it would record its iterations until the trace grew
         // too long, an abort that wastes the whole recording.
+        // A loop around the root's own loop is recorded through, though: one of its
+        // iterations leads back to the root's anchor, where the side trace links.
         let outer_header = self.side
             && !inlined
             && header
             && !anchor
             && offset != self.header
-            && !self.in_root_loop(vm, offset);
+            && !self.in_root_loop(vm, offset)
+            && !self.encloses_root(vm, offset);
         let closes = !inlined
             && self.count > 0
             && !strip
@@ -3893,6 +3903,19 @@ impl Recorder {
             // A loop nest closes its own loop or is nothing (ADR 0161): a trace that only
             // runs into another loop's trace covers none of the loops handed to it.
             return Step::Stop(End::Abort(Abort("loop nest does not close")));
+        }
+        if closes
+            && root_link
+            && !inlined
+            && (self.header + 1..=self.latch).contains(&offset)
+            && let Some(inner) = crate::baseline::loop_ranges(self.code.canon())
+                .into_iter()
+                .filter(|range| *range.start() == offset as usize)
+                .map(|range| *range.end() as u32)
+                .max()
+            && crate::engine::loop_passes(self.code, self.header, self.latch, offset..=inner)
+        {
+            return Step::Stop(End::Abort(Abort(ENTERS_INNER_TRACE)));
         }
         if closes && self.fill_slice.is_some() {
             return Step::Stop(End::Abort(Abort("trace closes inside a slice fill")));
@@ -5204,6 +5227,27 @@ impl Recorder {
         crate::baseline::loop_ranges(self.code.canon())
             .iter()
             .any(|range| *range.start() == anchor && range.contains(&offset))
+    }
+
+    /// Whether the loop of the current frame's code headed at word offset `offset` contains
+    /// the anchor of a side trace's root loop trace.
+    fn encloses_root(&self, vm: &VmThread, offset: u32) -> bool {
+        let Some(parent) = self.start.parent else {
+            return false;
+        };
+        // SAFETY: the recording's thread has its engine registered for its life.
+        let Some(trace) = unsafe { Engine::of(vm) }.and_then(|engine| engine.trace(parent.trace))
+        else {
+            return false;
+        };
+        let root = trace.root();
+        if root.kind != AnchorKind::Loop || root.code != self.code {
+            return false;
+        }
+        let (anchor, offset) = (root.anchor as usize, offset as usize);
+        crate::baseline::loop_ranges(self.code.canon())
+            .iter()
+            .any(|range| *range.start() == offset && range.contains(&anchor))
     }
 
     /// Back edges to the loop header at word offset `offset` of the current frame's code the

@@ -716,3 +716,31 @@ fn javascript_numeric_tails_leave_no_side_traces() {
         .collect();
     assert!(sides.is_empty(), "side traces of the converted tail: {sides:?}\n{log}");
 }
+
+/// A nested loop whose inner loop runs every outer iteration: the inner loop's trace takes
+/// the rows and its exit's side trace records the outer latch, header and row setup back to
+/// the inner anchor. The outer header gets no root trace that would only link into the inner
+/// one (two transitions per row).
+#[test]
+fn javascript_rows_link_back_into_the_inner_loop() {
+    let program = data!("jit_shape_js_rows.js");
+    let (stdout, log) = run(&["--jit=on", "--baseline=off", "--jit-dump=trace"], program);
+    assert_eq!(stdout, "rows 906.75 28000 700\nrebound 7600 15200\n");
+    let outer = log
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("[jit] abort at pc ")?
+                .strip_suffix(": outer loop runs into its inner loop's trace (blacklisted)")
+        })
+        .unwrap_or_else(|| panic!("the outer loop was recorded as a root:\n{log}"));
+    let outer_root = format!(" Loop at grid pc {outer}:");
+    assert!(
+        !log.lines().any(|line| line.starts_with("[jit] summary trace ") && line.contains(&outer_root)),
+        "a root trace at the outer header:\n{log}"
+    );
+    assert!(
+        log.lines().any(|line| line.starts_with("[jit] summary trace ") && line.contains(" side of 1.")
+            && line.contains(" at grid pc ")),
+        "no side trace of the inner loop's trace:\n{log}"
+    );
+}

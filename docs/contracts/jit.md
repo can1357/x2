@@ -626,7 +626,13 @@ module.
   its start) with a final snapshot there. It also ends at the header of a loop the baseline
   tier runs as a native numeric region, and at the header of a loop outside its root's loop
   (any loop, under an entry or stitch root), as an entry trace does: unrolling such a loop
-  would record until the trace grew too long. When that anchor has a trace, the side trace links
+  would record until the trace grew too long. A loop that encloses the root's loop is the
+  exception (`Recorder::encloses_root`): one pass of it leads back to the root's anchor, so an
+  inner loop's exit side trace runs the outer body and links back into the inner loop's trace,
+  one transition per outer iteration. A root recording at such an outer loop that would only
+  link into the inner loop's trace, when every path through the outer loop passes the inner
+  loop's code (`engine::loop_passes`), aborts (`outer loop runs into its inner loop's trace`)
+  and gives its header up at once. When that anchor has a trace, the side trace links
   to it (`Input::link`: the tail polls before writing the snapshot back into the frame and
   jumping to the trace's entry). A root guard and a side trace can otherwise cycle without
   reaching the root loop's poll. A pending poll restores the tail snapshot and services the

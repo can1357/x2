@@ -1439,7 +1439,7 @@ fn hot_exits_grow_side_traces() {
 }
 
 #[test]
-fn a_hot_exit_in_an_unrolled_range_makes_its_replacement_link_to_the_inner_loop() {
+fn a_hot_exit_in_an_unrolled_range_hands_the_rows_to_the_inner_loop() {
     deep(|| {
         let mut fixture = Fixture::with_builtins(
             VmConfig { hot_func: u16::MAX, baseline: Baseline::Off, ..recording_config(Driver::Threaded) },
@@ -1468,10 +1468,12 @@ def f(n):
         for _ in 0..70 {
             assert_eq!(fixture.f(1), expected(1));
         }
-        let replacement = engine.trace_at(code, outer).expect("replacement root");
-        assert_ne!(replacement, original);
-        let inner_id = engine.trace_at(code, inner).expect("standalone inner loop");
-        assert_eq!(engine.trace(replacement).unwrap().link_poll_target.get(), Some(inner_id));
+        // Every outer iteration runs the inner loop: no replacement root at the outer header
+        // would do more than hand each iteration on to the standalone inner loop's trace, so
+        // the header is given up and that trace's exits record the outer body back to it.
+        assert_eq!(engine.trace_at(code, outer), None);
+        engine.trace_at(code, inner).expect("standalone inner loop");
+        assert!(engine.stats().side_starts >= 1, "{:?}", engine.stats());
     });
 }
 
