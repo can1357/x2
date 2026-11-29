@@ -16,6 +16,10 @@
 //! | `rsaVerify(der, hash, padding, saltLength, signature, data)` | whether the signature verifies |
 //! | `rsaEncrypt(der, hash, label, data)` / `rsaDecrypt(der, hash, label, data)` | RSA-OAEP ciphertext / plaintext |
 //!
+//! node:crypto's streaming ciphers (`cipherNew`, `cipherUpdate`, …, `cipherNames`,
+//! `cipherInfo`, `errorInfo`) are the `cipher` submodule's; they report failures as status
+//! numbers rather than raising.
+//!
 //! Sources are any `ArrayBuffer`, typed array, `DataView` or C-contiguous Python buffer,
 //! lent without a copy for the call. No call runs guest code. Every failure raises a
 //! `RuntimeError` carrying libcrypto's error string, which `crypto.subtle` turns into the
@@ -32,14 +36,19 @@ use objects::string::Str;
 
 #[cfg(x2_openssl)]
 use super::buffers::{uint8_from_vec, with_source};
-use super::native_entry::{natives_module, positional, value_entry, value_sig, V2, V3};
+use super::native_entry::{natives_module, positional, value_entry, value_sig, V1, V2, V3};
 use super::put;
 #[cfg(x2_openssl)]
 use super::{arg, rust_text, type_error};
-use crate::registry::StateKey;
+use crate::registry::{StateKey, TypeKey};
 use crate::VmThread;
 
 static MODULE: StateKey = StateKey::new("js.library.openssl");
+/// The class of `cipherNew`'s handles.
+static CIPHER_TYPE: TypeKey = TypeKey::new("js.OpenSSLCipher");
+
+#[cfg(x2_openssl)]
+mod cipher;
 
 #[cfg(x2_openssl)]
 mod ffi {
@@ -170,6 +179,30 @@ mod ffi {
         pub fn BN_bn2bin(bn: *const BIGNUM, out: *mut u8) -> c_int;
         pub fn BN_num_bits(bn: *const BIGNUM) -> c_int;
         pub fn BN_free(bn: *mut BIGNUM);
+
+        pub fn EVP_get_cipherbyname(name: *const c_char) -> *const EVP_CIPHER;
+        pub fn EVP_CIPHER_fetch(libctx: *mut c_void, algorithm: *const c_char, properties: *const c_char) -> *mut EVP_CIPHER;
+        pub fn EVP_CIPHER_free(cipher: *mut EVP_CIPHER);
+        pub fn EVP_CIPHER_get0_name(cipher: *const EVP_CIPHER) -> *const c_char;
+        pub fn EVP_CIPHER_get_nid(cipher: *const EVP_CIPHER) -> c_int;
+        pub fn EVP_CIPHER_get_mode(cipher: *const EVP_CIPHER) -> c_int;
+        pub fn EVP_CIPHER_get_iv_length(cipher: *const EVP_CIPHER) -> c_int;
+        pub fn EVP_CIPHER_get_key_length(cipher: *const EVP_CIPHER) -> c_int;
+        pub fn EVP_CIPHER_get_block_size(cipher: *const EVP_CIPHER) -> c_int;
+        pub fn EVP_CIPHER_do_all_sorted(
+            callback: extern "C" fn(*const EVP_CIPHER, *const c_char, *const c_char, *mut c_void),
+            arg: *mut c_void,
+        );
+        pub fn OBJ_nid2sn(nid: c_int) -> *const c_char;
+        pub fn EVP_CipherInit_ex(ctx: *mut EVP_CIPHER_CTX, cipher: *const EVP_CIPHER, engine: *mut c_void, key: *const u8, iv: *const u8, enc: c_int) -> c_int;
+        pub fn EVP_CipherUpdate(ctx: *mut EVP_CIPHER_CTX, out: *mut u8, outl: *mut c_int, input: *const u8, inl: c_int) -> c_int;
+        pub fn EVP_CipherFinal_ex(ctx: *mut EVP_CIPHER_CTX, out: *mut u8, outl: *mut c_int) -> c_int;
+        pub fn EVP_CIPHER_CTX_set_key_length(ctx: *mut EVP_CIPHER_CTX, keylen: c_int) -> c_int;
+        pub fn EVP_CIPHER_CTX_set_padding(ctx: *mut EVP_CIPHER_CTX, padding: c_int) -> c_int;
+        pub fn EVP_CIPHER_CTX_get_block_size(ctx: *const EVP_CIPHER_CTX) -> c_int;
+        pub fn ERR_peek_error() -> core::ffi::c_ulong;
+        pub fn ERR_lib_error_string(code: core::ffi::c_ulong) -> *const c_char;
+        pub fn ERR_reason_error_string(code: core::ffi::c_ulong) -> *const c_char;
 
         pub fn CRYPTO_malloc(num: usize, file: *const c_char, line: c_int) -> *mut c_void;
         pub fn ERR_get_error() -> core::ffi::c_ulong;
@@ -1003,6 +1036,16 @@ value_entry!(rsa_sign_entry, rsa_sign, a, b, c, d, e);
 value_entry!(rsa_verify_entry, rsa_verify, a, b, c, d, e, f);
 value_entry!(rsa_encrypt_entry, rsa_encrypt, a, b, c, d);
 value_entry!(rsa_decrypt_entry, rsa_decrypt, a, b, c, d);
+value_entry!(cipher_new_entry, cipher_new, a, b, c, d, e);
+value_entry!(cipher_update_entry, cipher_update, a, b);
+value_entry!(cipher_final_entry, cipher_final, a);
+value_entry!(cipher_set_auto_padding_entry, cipher_set_auto_padding, a, b);
+value_entry!(cipher_get_auth_tag_entry, cipher_get_auth_tag, a);
+value_entry!(cipher_set_auth_tag_entry, cipher_set_auth_tag, a, b);
+value_entry!(cipher_set_aad_entry, cipher_set_aad, a, b, c);
+value_entry!(cipher_names_entry, cipher_names,);
+value_entry!(cipher_info_entry, cipher_info, a, b, c);
+value_entry!(error_info_entry, error_info, a);
 
 
 const V4: &[SigArg] = &[SigArg::Value, SigArg::Value, SigArg::Value, SigArg::Value];
@@ -1034,6 +1077,16 @@ static RSA_SIGN: NativeSig = value_sig(rsa_sign_entry as *const (), V5);
 static RSA_VERIFY: NativeSig = value_sig(rsa_verify_entry as *const (), V6);
 static RSA_ENCRYPT: NativeSig = value_sig(rsa_encrypt_entry as *const (), V4);
 static RSA_DECRYPT: NativeSig = value_sig(rsa_decrypt_entry as *const (), V4);
+static CIPHER_NEW: NativeSig = value_sig(cipher_new_entry as *const (), V5);
+static CIPHER_UPDATE: NativeSig = value_sig(cipher_update_entry as *const (), V2);
+static CIPHER_FINAL: NativeSig = value_sig(cipher_final_entry as *const (), V1);
+static CIPHER_SET_AUTO_PADDING: NativeSig = value_sig(cipher_set_auto_padding_entry as *const (), V2);
+static CIPHER_GET_AUTH_TAG: NativeSig = value_sig(cipher_get_auth_tag_entry as *const (), V1);
+static CIPHER_SET_AUTH_TAG: NativeSig = value_sig(cipher_set_auth_tag_entry as *const (), V2);
+static CIPHER_SET_AAD: NativeSig = value_sig(cipher_set_aad_entry as *const (), V3);
+static CIPHER_NAMES: NativeSig = value_sig(cipher_names_entry as *const (), &[]);
+static CIPHER_INFO: NativeSig = value_sig(cipher_info_entry as *const (), V3);
+static ERROR_INFO: NativeSig = value_sig(error_info_entry as *const (), V1);
 
 static FUNCTIONS: &[MethodDef] = &[
     positional("aesGcmEncrypt", 5, aes_gcm_encrypt).with_sig(&AES_GCM_ENCRYPT),
@@ -1050,6 +1103,16 @@ static FUNCTIONS: &[MethodDef] = &[
     positional("rsaVerify", 6, rsa_verify).with_sig(&RSA_VERIFY),
     positional("rsaEncrypt", 4, rsa_encrypt).with_sig(&RSA_ENCRYPT),
     positional("rsaDecrypt", 4, rsa_decrypt).with_sig(&RSA_DECRYPT),
+    positional("cipherNew", 5, cipher_new).with_sig(&CIPHER_NEW),
+    positional("cipherUpdate", 2, cipher_update).with_sig(&CIPHER_UPDATE),
+    positional("cipherFinal", 1, cipher_final).with_sig(&CIPHER_FINAL),
+    positional("cipherSetAutoPadding", 2, cipher_set_auto_padding).with_sig(&CIPHER_SET_AUTO_PADDING),
+    positional("cipherGetAuthTag", 1, cipher_get_auth_tag).with_sig(&CIPHER_GET_AUTH_TAG),
+    positional("cipherSetAuthTag", 2, cipher_set_auth_tag).with_sig(&CIPHER_SET_AUTH_TAG),
+    positional("cipherSetAAD", 3, cipher_set_aad).with_sig(&CIPHER_SET_AAD),
+    positional("cipherNames", 0, cipher_names).with_sig(&CIPHER_NAMES),
+    positional("cipherInfo", 3, cipher_info).with_sig(&CIPHER_INFO),
+    positional("errorInfo", 1, error_info).with_sig(&ERROR_INFO),
 ];
 
 /// Returns the `internal:openssl` module.
@@ -1057,8 +1120,56 @@ static FUNCTIONS: &[MethodDef] = &[
 /// # Errors
 /// Allocation failures.
 pub(super) fn module(vm: &mut VmThread) -> PyResult<Value> {
+    #[cfg(x2_openssl)]
+    if vm.registered_type(&CIPHER_TYPE).is_none() {
+        let base = vm.rt.ty(objects::BuiltinType::Object);
+        let ty = super::native_expando::new_type(
+            &mut vm.rt,
+            &objects::typeops::StaticTypeSpec {
+                name: "OpenSSLCipher",
+                module: "js",
+                doc: None,
+                layout: objects::native::layout(0),
+                flags: objects::TypeFlags::NONE,
+                methods: &[],
+            },
+            &[base],
+        )?;
+        vm.register_type(&CIPHER_TYPE, ty);
+    }
     natives_module(vm, &MODULE, FUNCTIONS)
 }
+
+/// A module function whose body is the `cipher` submodule's; it raises without libcrypto.
+macro_rules! cipher_function {
+    ($name:ident, |$rt:ident, $args:ident| $body:expr) => {
+        fn $name($rt: &mut Rt, _: Value, $args: &[Value]) -> PyResult<Value> {
+            #[cfg(not(x2_openssl))]
+            {
+                let _ = $args;
+                Err(unavailable($rt))
+            }
+            #[cfg(x2_openssl)]
+            {
+                $body
+            }
+        }
+    };
+}
+
+cipher_function!(cipher_new, |rt, args| cipher::create(rt, args));
+cipher_function!(cipher_update, |rt, args| cipher::update(rt, args));
+cipher_function!(cipher_final, |rt, args| cipher::finish(rt, args));
+cipher_function!(cipher_set_auto_padding, |rt, args| cipher::set_auto_padding(rt, args));
+cipher_function!(cipher_get_auth_tag, |rt, args| cipher::get_auth_tag(rt, args));
+cipher_function!(cipher_set_auth_tag, |rt, args| cipher::set_auth_tag(rt, args));
+cipher_function!(cipher_set_aad, |rt, args| cipher::set_aad(rt, args));
+cipher_function!(cipher_names, |rt, args| {
+    let _ = args;
+    cipher::names(rt)
+});
+cipher_function!(cipher_info, |rt, args| cipher::info(rt, args));
+cipher_function!(error_info, |rt, args| cipher::error_info(rt, args));
 
 // ---------------------------------------------------------------------------------------
 // Bodies. Without libcrypto each raises `RuntimeError`; with it each runs the EVP path.

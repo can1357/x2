@@ -38,6 +38,7 @@ import { subtle } from "internal:crypto/subtle";
 import { Hash, Hmac, createHash, createHmac, digestSize, getHashes, hash, hmacDigest, newPythonHash } from "internal:crypto/hash";
 import { randomBytes, randomFill, randomFillSync, randomInt, randomUUID } from "internal:crypto/random";
 import { KeyObject, X509Certificate, createPrivateKey, createPublicKey } from "internal:crypto/x509";
+import { Cipheriv, Decipheriv, createCipheriv, createDecipheriv, getCipherInfo, getCiphers } from "internal:crypto/cipher";
 import {
 	bytesOf,
 	getArrayBufferOrView,
@@ -386,6 +387,12 @@ export const constants = {
 };
 
 export {
+	Cipheriv,
+	Decipheriv,
+	createCipheriv,
+	createDecipheriv,
+	getCipherInfo,
+	getCiphers,
 	Hash,
 	Hmac,
 	KeyObject,
@@ -406,6 +413,12 @@ export {
 };
 
 export default {
+	Cipheriv,
+	Decipheriv,
+	createCipheriv,
+	createDecipheriv,
+	getCipherInfo,
+	getCiphers,
 	Hash,
 	Hmac,
 	KeyObject,
