@@ -74,9 +74,10 @@ pub(super) fn recognize(input: &Input<'_>, pc: usize) -> Option<(usize, Imul)> {
         return None;
     }
     let window = call.b();
-    if window + 2 >= input.code.framesize()
-        || call.a() >= input.code.framesize()
-        || g.a() >= input.code.framesize()
+    let slots = input.code.framesize().min(super::MASK_SLOTS);
+    if window + 2 >= slots
+        || call.a() >= slots
+        || g.a() >= slots
         || g.a() < input.code.nlocals()
         || method.a() < input.code.nlocals()
     {

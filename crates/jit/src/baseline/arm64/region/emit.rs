@@ -321,7 +321,7 @@ fn materialize(a: &mut Asm, h: &Homes, p: &Plan) {
         Inst::Clear(c) => m | c,
         _ => m,
     });
-    let undef = p.ops.iter().fold(0, |m, at| match at.ins {
+    let undef = p.ops.iter().fold(0u64, |m, at| match at.ins {
         Inst::Undefined(d) => m | (1 << d),
         _ => m,
     });

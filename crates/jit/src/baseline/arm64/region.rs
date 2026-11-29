@@ -102,9 +102,14 @@ fn bits(mut set: u64) -> impl Iterator<Item = usize> {
         Some(i as usize)
     })
 }
+/// The registers a region can name: its slot sets (`Plan::inputs`, `writes`, `Inst::Clear`)
+/// are `u64` masks, so code that touches a higher register is not compiled as a region.
+const MASK_SLOTS: usize = u64::BITS as usize;
+
 fn decode(input: &Input<'_>, pc: usize, next: usize) -> Option<Inst> {
     let ins = input.canon[pc];
-    let slot = |n| (n < input.code.framesize()).then_some(n);
+    let slots = input.code.framesize().min(MASK_SLOTS);
+    let slot = |n| (n < slots).then_some(n);
     let arg = |v| match v {
         Operand::R(n) => slot(n).map(Arg::R),
         Operand::K(n) => {
@@ -129,7 +134,7 @@ fn decode(input: &Input<'_>, pc: usize, next: usize) -> Option<Inst> {
         Op::LOAD_CONST => Inst::Copy(slot(a)?, arg(Operand::K(ins.d()))?),
         Op::CLEAR => {
             let end = a.checked_add(ins.d())?;
-            if end > input.code.framesize() {
+            if end > slots {
                 return None;
             }
             Inst::Clear((a..end).fold(0, |mask, r| mask | (1u64 << r)))
