@@ -2504,7 +2504,7 @@ fn js_static_methods_follow_class_changes() {
 /// Typed array elements (8/16/32-bit integer kinds, `Float64Array`, a subclass, an aliasing
 /// view, out-of-range reads and writes, `length`/`byteLength`/`byteOffset`), and the
 /// `Math`/array/string leaves load and store natively; compiled, they agree with the
-/// interpreter, also across a detach inside the loop and NaN element bytes.
+/// interpreter, also across a detach inside the loop, and NaN elements stay signed NaNs.
 #[test]
 fn js_typed_arrays_and_leaves_lower_natively() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/js_natives.js");

@@ -126,6 +126,37 @@ pub fn verify_inherit_loads(buf: &IrBuf, inherit_top: u32) -> Result<(), VerifyE
     }
 }
 
+/// Checks that every use of a `flt` has a NaN payload rule (jit-ir.md §2, "flt and NaN
+/// payloads"; debug builds check every trace before it is assembled): numeric, canonical (the
+/// backend canonicalizes a NaN that may carry a payload, which the assembler checks per
+/// instruction in debug builds) or raw by contract ([`crate::ir::nan::uses`]), and that every
+/// `CARG` cell holding a `flt` belongs to a chain such a use reads.
+///
+/// # Errors
+/// The first use without a rule.
+pub fn verify_flt_uses(buf: &IrBuf, calls: Option<&[CallInfo]>) -> Result<(), VerifyError> {
+    let mut cells = Vec::new();
+    for r in buf.inst_refs() {
+        crate::ir::nan::uses(buf, r, calls, &mut |_, _| {}, &mut |cell| cells.push(cell))
+            .map_err(|message| VerifyError { location: Location::Ins(r), message })?;
+    }
+    cells.sort_unstable();
+    let flt = |v: IrRef| v.0 != 0 && buf.ty(v).base() == IrType::FLT;
+    let stray = buf.inst_refs().find(|&r| {
+        let ins = buf.ins(r);
+        ins.op() == IrOp::CARG
+            && (flt(ins.ref1()) || flt(ins.ref2()))
+            && cells.binary_search(&r).is_err()
+    });
+    match stray {
+        None => Ok(()),
+        Some(r) => Err(VerifyError {
+            location: Location::Ins(r),
+            message: "CARG of a flt that no use with a NaN payload rule reads".to_owned(),
+        }),
+    }
+}
+
 /// Checks that no loop-frame `SLOAD` reads a slot the collector may have cleared (opt-in
 /// debug check, `X2_JIT_VERIFY_SLOTS=1`; jit-ir.md §6.2).
 ///

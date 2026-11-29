@@ -514,6 +514,10 @@ pub struct Asm<'a, B: Backend> {
     pub(crate) data: Option<usize>,
     /// Backend-only constant operands for stores and inline allocations.
     hoisted: Hoisted,
+    /// The `flt` refs that may hold a NaN payload ([`Self::boxes_payload`]).
+    nan: crate::ir::nan::Payloads,
+    /// Debug builds: the `flt` refs the instruction being assembled boxed with a NaN check.
+    nan_boxed: Vec<IrRef>,
 }
 
 impl<B: Backend> Asm<'_, B> {
@@ -529,6 +533,64 @@ impl<B: Backend> Asm<'_, B> {
     pub(crate) fn alloc_word_ref(&self, word: u64) -> Option<IrRef> {
         let i = self.hoisted.words.binary_search_by_key(&word, |&(bits, _)| bits).ok()?;
         Some(self.hoisted.words[i].1)
+    }
+
+    /// Whether boxing the `flt` `r` must canonicalize a NaN: `r` may hold a NaN payload
+    /// (jit-ir.md §2). Every backend site that turns a `flt` into a `Value` asks; debug builds
+    /// note the answer for [`Self::check_flt_boxing`].
+    pub(crate) fn boxes_payload(&mut self, r: IrRef) -> bool {
+        let may = self.nan.may(r);
+        if may && cfg!(debug_assertions) {
+            self.nan_boxed.push(r);
+        }
+        may
+    }
+
+    /// Whether the `flt` `r` may hold a NaN payload (a query that boxes nothing).
+    pub(crate) fn nan_payload(&self, r: IrRef) -> bool {
+        self.nan.may(r)
+    }
+
+    /// Debug check that the instruction `r` just assembled canonicalized every `flt` it boxes
+    /// that may hold a NaN payload: each `Canonical` use ([`crate::ir::nan::uses`]), and for
+    /// `CALLG` each value of the snapshot it writes back, asked [`Self::boxes_payload`].
+    fn check_flt_boxing(&self, r: IrRef) {
+        let mut missing = None;
+        let mut expect = |v: IrRef| {
+            if self.nan.may(v) && !self.nan_boxed.contains(&v) {
+                missing.get_or_insert(v);
+            }
+        };
+        let classified = crate::ir::nan::uses(
+            self.ir,
+            r,
+            Some(self.input.calls),
+            &mut |v, kind| {
+                if kind == crate::ir::nan::FltUse::Canonical {
+                    expect(v);
+                }
+            },
+            &mut |_| {},
+        );
+        if self.ir.op(r) == IrOp::CALLG
+            && let Some(snapno) = self.ir.snapshot_at(r)
+            && let Ok(stores) = self.snapshot_stores(snapno)
+        {
+            for (_, v) in stores {
+                expect(v);
+            }
+        }
+        if let Err(error) = classified {
+            panic!("{:04}: {error}\n{}", r.ins_number(), crate::ir::dump::dump(self.ir));
+        }
+        if let Some(v) = missing {
+            panic!(
+                "{:04}: boxes the flt {:04} without a NaN check\n{}",
+                r.ins_number(),
+                v.ins_number(),
+                crate::ir::dump::dump(self.ir)
+            );
+        }
     }
 
     /// True when nothing between `load` and the instruction being assembled may write the
@@ -1080,6 +1142,7 @@ pub fn assemble<B: Backend>(
     let window = pairs.checked_mul(2).filter(|&n| n <= u16::from(MAX_SPILL))
         .ok_or(AsmError::SpillOverflow)?;
     let first_ref = ir.nk().0;
+    let nan = crate::ir::nan::Payloads::new(ir, Some(input.calls));
     let mut cx = Asm {
         ir,
         be,
@@ -1116,6 +1179,8 @@ pub fn assemble<B: Backend>(
         marks: input.marks.then(Marks::default),
         data: None,
         hoisted: Hoisted::default(),
+        nan,
+        nan_boxed: Vec::new(),
     };
     cx.run(nsnap as u32)?;
     let start = cx.be.pos();
@@ -1205,6 +1270,7 @@ impl<B: Backend> Asm<'_, B> {
             if ins.t.is_guard() && !B::defers_snapshot(self, r) {
                 self.snap_prep()?;
             }
+            self.nan_boxed.clear();
             match op {
                 IrOp::LOOP => self.asm_loop()?,
                 IrOp::PHI => self.asm_phi(r)?,
@@ -1213,6 +1279,9 @@ impl<B: Backend> Asm<'_, B> {
                 }
                 IrOp::NOP | IrOp::CARG | IrOp::RENAME => {}
                 _ => B::ins(self, r)?,
+            }
+            if cfg!(debug_assertions) {
+                self.check_flt_boxing(r);
             }
             self.release_spill(r);
             if let Some(marks) = &mut self.marks {

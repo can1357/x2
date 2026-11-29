@@ -62,7 +62,10 @@ export function nans(n) {
         const x = floats[i & 3];
         out[0] = x;
         if (x !== x) {
-            if (bits[0] === 0 && bits[1] === (i & 2 ? 0xfff80000 : 0x7ff80000)) count++;
+            // A stored NaN's payload is implementation-defined (a trace keeps it); the
+            // element stays a NaN of the same sign.
+            const nan = (bits[1] & 0x7ff00000) === 0x7ff00000 && (bits[0] | (bits[1] & 0xfffff)) !== 0;
+            if (nan && bits[1] >>> 31 === (i & 2 ? 1 : 0)) count++;
         } else if (x === 0 && bits[1] === (i & 2 ? 0x80000000 : 0)) {
             count += 1000;
         }

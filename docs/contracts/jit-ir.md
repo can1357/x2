@@ -98,24 +98,37 @@ Rules:
   A bool unboxed as int (`ints` flag) gives `b << 17`, exactly `Value::shifted_int` of the bool.
   Every signed 47-bit payload converts to f64 exactly. On arm64, `scvtf dD, xN, #17` converts
   the shifted `int` directly; a raw `i64` uses unscaled `scvtf`.
-- **flt and NaN canonicalisation (audited).** A `Value` is a float iff `bits <u TAGGED_MIN =
+- **flt and NaN payloads (audited).** A `Value` is a float iff `bits <u TAGGED_MIN =
   0xfff8_8000_0000_0000`; the tagged range is exactly the negative quiet NaNs whose payload
   (mantissa bits 0–50) is ≥ 2^47. `Value::from_f64` maps every NaN to `0x7ff8_0000_0000_0000
   | sign` (payload 0), so every float `Value` is a non-NaN or ±quiet NaN with payload 0
-  (V5). **Invariant: an IR `flt` holds such a pattern.** It holds for every producer: unboxing
-  (V5); IEEE ops on canonical inputs — a propagated NaN keeps its (zero) payload and only
-  gets quieted, a generated NaN is the default NaN, `0x7ff8_0000_0000_0000` on arm64 and the
-  "indefinite" `0xfff8_0000_0000_0000` on x86-64 (both below `TAGGED_MIN`, both equal to what
-  `from_f64` produces from that NaN); `NEG`/`ABS` only change the sign; `CONV int→flt` never
-  yields NaN; `MIN/MAX` and `SELECT` select an operand (§3.3). So **boxing a trace-computed `flt` is the
-  identity and backends emit no canonicalisation**. Helpers returning `flt` (§6) must return
-  canonical bits (`Value::from_f64(x).as_f64()`). A raw `flt XLOAD` from binary64 memory
-  (such as a `Float64Array`) preserves every non-NaN bit and canonicalizes NaNs before the
-  result enters the IR. `F32UNPACK` does the same after widening binary32 bits.
-  Reading arbitrary bytes as a tagged `Value` is never necessary.
-  The reference interpreter applies the `from_f64` rule to every `flt` result,
-  which is the identity on hardware results; the sign of a generated NaN is the host ISA's,
-  as in the interpreter itself.
+  (V5). **An IR `flt` may hold any NaN**; canonicalisation is deferred from producers to the
+  consumers that box or expose bits. Payloads enter only through raw memory loads: a `flt
+  XLOAD` of raw binary64 memory (such as a `Float64Array` element) and `F32UNPACK` (widened
+  binary32 bits) keep the bits they read. IEEE ops propagate an operand's NaN (quieted, payload
+  kept) and otherwise generate the default NaN, `0x7ff8_0000_0000_0000` on arm64 and the
+  "indefinite" `0xfff8_0000_0000_0000` on x86-64 (both canonical); `NEG`/`ABS` only change the
+  sign; `CONV int→flt` never yields NaN; `MIN/MAX` and `SELECT` select an operand (§3.3); a
+  helper's exact `flt` result may pass an argument's NaN through, while `c_result` canonicalizes
+  a C `double`/`float` (§6.3). Everything else (unboxing, `Value`-memory loads, `KFLT`) is
+  canonical (V5). `ir::nan::Payloads` follows this to find the `flt`s that may hold a payload.
+  **Every consumer that turns a `flt` into a `Value` canonicalizes** such a `flt` (and only
+  such a one): `BOX`, `FSTORE`/`ASTORE`/`ISTORE` (always `Value` memory), `Val` helper
+  arguments, `NEWDICT` pairs, frame slots written for `CALLG` and links, and `F32PACK`
+  (binary32 bits every tier rounds from a boxed float). Exits, fast exit blocks, a side trace's
+  head (parent values and delayed stores) and sunk objects box every `flt` with the
+  `from_f64` rule. An `XSTORE` of a `flt` writes raw binary64 bits, payload included (NaN bits
+  in a typed array are implementation-defined in JS); a store of a float into `Value` memory
+  through `XSTORE` passes a `val` (the recorder `BOX`es it). `F64`/`F32` helper arguments are
+  raw IEEE values. So reading arbitrary bytes as a tagged `Value` is never possible, and every
+  boxed float matches the interpreter's; with two NaN operands of different signs the
+  propagated sign may differ from the interpreter's (a signaling operand takes precedence on
+  arm64). Debug builds check the rule per trace: `verify::verify_flt_uses` gives every use of
+  a `flt` a kind (numeric, canonical, raw: `ir::nan::uses`), and the assembler checks that each
+  canonical use of a `flt` that may hold a payload asked `Asm::boxes_payload`.
+  The reference interpreter applies the `from_f64` rule to every `flt` result (one of the
+  allowed NaN choices); the sign of a generated NaN is the host ISA's, as in the interpreter
+  itself.
   On arm64 an unassigned integer-to-double argument of an all-FP native call
   may convert straight from its live GPR into the ABI argument register. A
   pre-roll conversion is not recomputed in the body. Repeated out-of-range
@@ -300,7 +313,7 @@ set), **M** guard bit mandatory.
 | 33 | `ABS` | ref | — | N W | flt; int (M) | `abs(a)`; int fails on `INT_MIN` |
 | 34 | `MIN` | ref | ref | N | int, flt, i64 | `b < a ? b : a` (Python `min(a, b)`: first wins ties and NaN-vs-number orders) |
 | 35 | `MAX` | ref | ref | N | int, flt, i64 | `b > a ? b : a` (Python `max(a, b)`) |
-| 36 | `FPMATH` | ref | lit | N | flt | `FPM_FLOOR 0`, `FPM_CEIL 1`, `FPM_TRUNC 2`, `FPM_SQRT 3` (recorder guards domain), `FPM_F32 4` (round to the nearest binary32, ties to even, and widen back: `F32UNPACK (F32PACK x)` folds to it; a canonical NaN stays canonical, so no NaN check) |
+| 36 | `FPMATH` | ref | lit | N | flt | `FPM_FLOOR 0`, `FPM_CEIL 1`, `FPM_TRUNC 2`, `FPM_SQRT 3` (recorder guards domain), `FPM_F32 4` (round to the nearest binary32, ties to even, and widen back: `F32UNPACK (F32PACK x)` folds to it; a NaN stays a NaN with its sign) |
 | 37 | `ADDOV` | ref | ref | N C M | int, i64 | `a + b`; fails on leaving the type's range (47-bit payload for `int`, 64-bit for `i64`, §2.1) |
 | 38 | `SUBOV` | ref | ref | N M | int, i64 | `a - b`, as ADDOV |
 | 39 | `MULOV` | ref | ref | N C M | int, i64 | `a * b`, as ADDOV |
@@ -329,7 +342,7 @@ set), **M** guard bit mandatory.
 | 62 | `FSTORE` | ref | ref | S | nil | store op2 into FREF op1 (boxed for `Value` fields) |
 | 63 | `ASTORE` | ref | ref | S | nil | store op2 (boxed) at AREF op1 |
 | 64 | `ISTORE` | ref | ref | S | nil | store op2 (boxed) at IREF op1 |
-| 65 | `XSTORE` | ref | ref | S | nil | raw store at ptr op1 (width from op2's type) |
+| 65 | `XSTORE` | ref | ref | S | nil | raw store at ptr op1 (width from op2's type; a `flt` is raw binary64, §2) |
 | 66 | `OBAR` | ref | — | S | nil | write barrier on owner op1 (`ldrb [p+8]; tbnz #0` → helper) |
 | 67 | `NEWTUPLE` | lit | — | A | tuple | guard: new exact tuple of op1 items (items set by ASTOREs, sinkable); fails when the allocation fails (§6.2) |
 | 68 | `NEWLIST` | lit | — | A | list | guard: new exact list, op1 items (§6.2) |
@@ -359,8 +372,8 @@ set), **M** guard bit mandatory.
 | 94 | `CLZ` | ref | lit | N | i64 | count leading zero bits in the low op2 bits of an `i64` (op2 = 32 or 64); all zero yields op2 |
 | 95 | `CTZ` | ref | lit | N | i64 | count trailing zero bits over the same width, including the same result for zero |
 | 96 | `NEWCELL` | ref | — | A M | obj | Empty closure cell of the builtin class op1 (`KOBJ`); `FSTORE cell.contents` initializes a captured parameter. |
-| 98 | `F32PACK` | ref | — | N | u32 | Round a canonical `flt` to binary32 and return its IEEE bits. |
-| 99 | `F32UNPACK` | ref | — | N | flt | Widen `u32` binary32 bits; NaNs canonicalize with sign retained. |
+| 98 | `F32PACK` | ref | — | N | u32 | Round a `flt` to binary32 and return its IEEE bits; a NaN gives the canonical binary32 NaN `0x7fc0_0000 \| sign` (§2). |
+| 99 | `F32UNPACK` | ref | — | N | flt | Widen `u32` binary32 bits; a NaN keeps its sign and payload (quieted, §2). |
 | 100–103 | `CMPEQ`, `CMPNE`, `CMPLT`, `CMPLE` | ref | ref | N | bool | Compare like-typed `int`, `i64` or `flt` operands without specializing the result; unordered floats satisfy only inequality. |
 | 104 | `SELECT` | ref | ref | N | any but nil | op1 an unboxed `bool`, op2 `CARG a b` of two values of the result's type (the `CARG` emits no code): `a` when op1 holds, else `b`; both are computed before it. Folds to the value for a pair of one value or a compare of constants; a `bool` select of two sign tests of one `flt` (`c ? x <= 0 : 0 <= x`, either order, or `<` for both) to one sign test of `SELECT c (CARG -x x)`. Backends select without a branch (arm64 `csel`/`fcsel`; x86-64 `cmov`, a short branch around a move for `flt`) and fuse a compare only selects use into the select's flags (arm64 fuses every non-PHI `CMPxx` of the select's section; a fused or materialized compare of the pair an earlier compare set the flags for, with nothing between that writes them, reads those flags). |
 
@@ -385,7 +398,7 @@ recorder truncates first with `FPMATH trunc` when Python truncates), `int→i64`
   On AArch64, signed integer `MIN`/`MAX` use `smin`/`smax` when FEAT_CSSC is present and
   `cmp; csel` otherwise. Float `MIN`/`MAX` still select the first operand on ties or NaN.
 - flt ops: Rust `f64` arithmetic (IEEE, round-to-nearest), result canonicalised by
-  `Value::from_f64` (§2). `MIN/MAX` select an operand (`fcmp` + `fcsel`, not `fmin`/`minsd`).
+  `Value::from_f64` (one of the NaNs §2 allows; machine code may keep a payload). `MIN/MAX` select an operand (`fcmp` + `fcsel`, not `fmin`/`minsd`).
 - Compares on `val`/heap types are bit compares (Python `is`).
 - `ABC`, `UNBOX`, guarded loads, `ERRCHK`, `POLL` and every M-flag op exit on failure.
 
@@ -2096,7 +2109,7 @@ register, with only call-clobbered scratch registers):
 | `I8` `I16` `I32` `U8` `U16` `U32` | `int` | sign- or zero-extended from the width, shifted left 17 (`sbfiz`/`ubfiz`; `movsx`/`movzx`, `shl`) |
 | `I64`, `U64`, `Ptr` | `val` | the boxed immediate when the value is in the immediate range (signed 47 bits; unsigned below 2^46), else the nearest float (`scvtf`/`ucvtf`; on x86-64 an unsigned value with its top bit set converts halved with its low bit kept, then doubled) |
 | `F32` | `flt` | widened exactly, then as `F64` |
-| `F64` | `flt` | a NaN replaced by `Value::from_f64`'s (its sign over `0x7ff8_0000_0000_0000`): C code may return any NaN payload, and an IR `flt` must be canonical (§2) |
+| `F64` | `flt` | a NaN replaced by `Value::from_f64`'s (its sign over `0x7ff8_0000_0000_0000`): C code may return any NaN payload; a canonical result needs no NaN check where it is boxed (§2) |
 
 **Effects.** `PURE` → none (`CALLN`); `READS` → `LOAD` (`CALLL`); `WRITES` → `STORE LOAD`
 (`CALLS`); `ALLOCATES` → `ALLOC` (`CALLA`, or `CALLS` with a store); `THROWS` → `RAISE`
@@ -2460,6 +2473,8 @@ snap 1 ins 0004 pc 5 top 9 depth 1 flags 0 count 0 mcofs 0 [ 1:0003 2:0002! F4:K
 | `snapshot(pc, topslot, depth, flags, &[SnapEntry])` | add (merging with a previous snapshot that covers no instruction yet); `push_snapshot`, `snaps`, `snap_entries(_mut)`, `snap_mut`, `snapshot_at(r)`, `regsp(snapno, r)` |
 | `types::{box_bits, unbox_bits, canonical_f64, int_raw, int_payload}` | §2 conversions |
 | `verify::verify(&buf, Option<&[CallInfo]>) -> Result<(), VerifyError>` | SSA order, operand modes, type rules, guards covered by snapshots, constants, snapshots, calls against the table |
+| `verify::verify_flt_uses(&buf, Option<&[CallInfo]>)` | every use of a `flt` has a NaN payload rule (debug builds, before assembly; §2) |
+| `nan::{Payloads, uses, FltUse}` | the `flt`s that may hold a NaN payload, and how each instruction treats a `flt`'s bits (§2) |
 | `interp::run(&buf, &mut dyn Env, &Config) -> Result<Outcome, InterpError>` | the reference interpreter: `Env` supplies memory (`load`/`store` by `Width`), `alloc`, `call`, `step` (`CALLG`), `barrier`; `Config { base, th, max_iterations }`; `Outcome::Exit(Exit { kind: Guard/Raise/End, snapno, at, pc, sync, slots, frames, iterations })` or `Outcome::Limit`. PHIs take their second operand's value at the back edge, all at once; a trace without `LOOP` leaves through the snapshot in effect at its end. |
 | `for_each_irop!`, `IrOp::{info, from_u8, from_name, negate_int, negate_flt, swapped, store_of}`, `Field`, `ops::{SLOAD_*, XLOAD_*, FPM_*, conv_mode, conv_guard}` | the tables |
 | `nop(r)`, `rebuild_chains()` | replace an instruction by `NOP` unlinking it; recompute instruction chains after in-place rewrites |

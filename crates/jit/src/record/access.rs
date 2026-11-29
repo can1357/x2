@@ -3157,6 +3157,8 @@ pub(super) fn js_collection_probe(
 
     let object = receiver_object(rec, receiver)?;
     let value = value.expect("Map.set value");
+    // An `XSTORE` of a `flt` writes raw binary64 bits (jit-ir.md §2); the entry holds a `Value`.
+    let value = if rec.ty(value) == IrType::FLT { rec.boxed(value)? } else { value };
     rec.emit(IrOp::XSTORE, IrType::NIL, at.0, value.0)?;
     if !crate::opt::mem::immediate_value(rec.ir(), value) {
         rec.emit(IrOp::OBAR, IrType::NIL, storage.0, 0)?;

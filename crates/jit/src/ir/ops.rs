@@ -236,7 +236,7 @@ macro_rules! for_each_irop {
             97 POPCNT [Pure, Ref, Lit],
             /// Round a `flt` to binary32 and return its raw `u32` bits.
             98 F32PACK [Pure, Ref, No],
-            /// Widen binary32 bits to a `flt`, canonicalizing NaNs with their sign kept.
+            /// Widen binary32 bits to a `flt` (a NaN keeps its sign and payload, quieted).
             99 F32UNPACK [Pure, Ref, No],
             /// Numeric equality as an unboxed boolean (IEEE equality for `flt`).
             100 CMPEQ [Pure, Ref, Ref, C],
@@ -751,9 +751,8 @@ pub const FPM_TRUNC: u16 = 2;
 /// `FPMATH` function: square root.
 pub const FPM_SQRT: u16 = 3;
 /// `FPMATH` function: round to the nearest binary32 (ties to even) and widen back, i.e.
-/// `F32UNPACK (F32PACK x)` in one op. Every `flt` value is canonical (a NaN is the quiet
-/// NaN with zero payload and its sign), and narrowing then widening a quiet NaN keeps its
-/// sign and clears no payload bit it has, so the result is canonical without a NaN check.
+/// `F32UNPACK (F32PACK x)` in one op. A NaN stays a NaN (quieted, with its sign and the
+/// payload bits binary32 keeps); a `flt` may hold any NaN (jit-ir.md §2).
 pub const FPM_F32: u16 = 4;
 /// `NEWITER` kind: a `range_iterator` (0 and 1 are the list and tuple iterators).
 pub const NEWITER_RANGE: u16 = 2;

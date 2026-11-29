@@ -135,6 +135,12 @@ impl Compiler {
                 crate::ir::dump::dump(ir)
             );
         }
+        // Every use of a `flt` keeps or canonicalizes NaN payloads by a rule (jit-ir.md §2).
+        if cfg!(debug_assertions)
+            && let Err(error) = crate::ir::verify::verify_flt_uses(ir, Some(helpers::table()))
+        {
+            panic!("{error}\n{}", crate::ir::dump::dump(ir));
+        }
         // A stitch trace whose only state is its own start recorded nothing (its first
         // instruction ended the recording): entering it would only exit where it started.
         if start.kind == AnchorKind::Stitch

@@ -650,25 +650,28 @@ impl Backend for Arm64<'_> {
                 let dst = cx.dest(r, GPRS)?;
                 let src = cx.alloc1(ins.ref1(), FPRS)?;
                 let tmp = cx.scratch(FPRS.without(src))?;
+                if cx.boxes_payload(ins.ref1()) {
+                    // A NaN becomes the binary32 of the boxed float's canonical NaN, sign kept
+                    // (jit-ir.md §2). Program order: `fcvt`, `fmov`, `fcmp`, `b.vc`, `and`, `orr`.
+                    let done = cx.be.e.addr();
+                    cx.be.emit(enc::logical_imm(Logic::Orr, Width::W, gpr(dst), gpr(dst), 0x7fc0_0000))?;
+                    cx.be.emit(enc::logical_imm(Logic::And, Width::W, gpr(dst), gpr(dst), 1 << 31))?;
+                    cx.be.e.b_cond(Cond::Vc, done).map_err(asm_error)?;
+                    cx.be.emit(Ok(enc::fcmp(false, fpr(src), Some(fpr(src)))))?;
+                }
                 cx.be.emit(enc::fmov_s_to_gpr(gpr(dst), fpr(tmp)))?;
                 cx.be.emit(Ok(enc::fcvt_s_from_d(fpr(tmp), fpr(src))))
             }
             IrOp::F32UNPACK => {
                 let dst = cx.dest(r, FPRS)?;
+                // A NaN keeps its payload (widened); boxing canonicalizes (jit-ir.md §2).
                 if let Some(load) = fusable_f32_load(cx, ins.ref1()) {
-                    // `ldr s` straight from memory; the raw bits still need the NaN check.
-                    canonicalize_double(cx, fpr(dst))?;
+                    // `ldr s` straight from memory.
                     cx.be.emit(Ok(enc::fcvt_d_from_s(fpr(dst), fpr(dst))))?;
                     let addr = mem_operand(cx, load.ref1(), 4)?;
                     return cx.be.emit(enc::ldst_fp_s(FpMem::Ldr, fpr(dst), addr));
                 }
                 let src = cx.alloc1(ins.ref1(), GPRS)?;
-                // A forwarded F32PACK already has a canonical NaN payload. A PHI or
-                // memory load may carry arbitrary bits written through an alias.
-                let bits = cx.ir.ins(ins.ref1());
-                if bits.op() != IrOp::F32PACK || bits.t.is_phi() {
-                    canonicalize_double(cx, fpr(dst))?;
-                }
                 cx.be.emit(Ok(enc::fcvt_d_from_s(fpr(dst), fpr(dst))))?;
                 cx.be.emit(enc::fmov_s_from_gpr(fpr(dst), gpr(src)))
             }
@@ -1018,8 +1021,17 @@ fn box_into(cx: &mut Cx<'_, '_>, dst: Gpr, r: IrRef) -> Result<(), AsmError> {
         return cx.be.imm(dst, bits);
     }
     if t == IrType::FLT {
-        let src = cx.alloc1(r, FPRS)?;
-        return cx.be.emit(enc::fmov_to_gpr(dst, fpr(src)));
+        let src = fpr(cx.alloc1(r, FPRS)?);
+        if cx.boxes_payload(r) {
+            // `Value::from_f64`: a NaN becomes the canonical quiet NaN with its sign
+            // (jit-ir.md §2). Program order: `fmov`, `fcmp`, `b.vc`, `and`, `orr`.
+            let done = cx.be.e.addr();
+            cx.be.emit(enc::logical_imm(Logic::Orr, Width::X, dst, dst, abi::Value::CANON_NAN))?;
+            cx.be.emit(enc::logical_imm(Logic::And, Width::X, dst, dst, 1 << 63))?;
+            cx.be.e.b_cond(Cond::Vc, done).map_err(asm_error)?;
+            cx.be.emit(Ok(enc::fcmp(false, src, Some(src))))?;
+        }
+        return cx.be.emit(enc::fmov_to_gpr(dst, src));
     }
     let src = gpr(cx.alloc1(r, GPRS)?);
     match t {
@@ -3508,8 +3520,8 @@ fn load(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     };
     let t = ins.t.base();
     if !value_word && t == IrType::FLT {
+        // The raw binary64 bits, a NaN's payload included (jit-ir.md §2).
         if let Some(dst) = dst {
-            canonicalize_double(cx, fpr(dst))?;
             cx.be.emit(enc::ldst_fp(FpMem::Ldr, fpr(dst), addr))?;
         }
         return Ok(());
@@ -3597,7 +3609,11 @@ fn store(cx: &mut Cx<'_, '_>, ins: IrIns) -> Result<(), AsmError> {
     };
     let avoid = src.map_or(RegSet::EMPTY, RegSet::single);
     let addr = mem_operand_avoiding(cx, ins.ref1(), size, avoid)?;
-    if let (true, IrType::FLT, Some(src)) = (value_word, vt, src) {
+    // An `XSTORE` of a `flt` writes raw binary64 bits; `Value` memory gets the boxed float,
+    // which canonicalizes a NaN that may carry a payload (jit-ir.md §2).
+    if let (true, IrType::FLT, Some(src)) = (value_word, vt, src)
+        && (ins.op() == IrOp::XSTORE || !cx.boxes_payload(value))
+    {
         return cx.be.emit(enc::ldst_fp(FpMem::Str, fpr(src), addr));
     }
     if !value_word || vt == IrType::VAL {
@@ -4606,7 +4622,7 @@ fn store_slot(cx: &mut Cx<'_, '_>, slot: u32, r: IrRef) -> Result<(), AsmError> 
     let addr = slot_addr(slot)?;
     if !r.is_const() {
         let ty = cx.ir.ty(r);
-        if ty.is_fp() {
+        if ty.is_fp() && !cx.boxes_payload(r) {
             let src = cx.alloc1(r, FPRS)?;
             return cx.be.emit(enc::ldst_fp(FpMem::Str, fpr(src), addr));
         }
@@ -4640,7 +4656,8 @@ fn store_link_slots(
         let (first, rest) = group.split_first().expect("nonempty slot group");
         let (slot, value) = *first;
         let ty = cx.ir.ty(value);
-        if value.is_const() || (!ty.is_fp() && ty.base() != IrType::VAL) {
+        let raw = ty.base() == IrType::VAL || (ty.is_fp() && !cx.nan_payload(value));
+        if value.is_const() || !raw {
             // In execution order store_link_slot boxes into TMP before all of
             // these copies. An unboxable wide constant exits before any stores.
             for &(slot, _) in rest {
@@ -4763,9 +4780,9 @@ fn parent_store(cx: &mut Cx<'_, '_>, entry: &crate::trace::RestoreEntry) -> Resu
             .be
             .imm(TMP, crate::exit::box_value(bits, entry.ty).to_bits());
     }
-    if let (Loc::Fpr(index), BoxType::Float) = (entry.loc, entry.ty) {
-        let src = fpr(index);
-        return cx.be.emit(enc::ldst_fp(FpMem::Str, src, addr));
+    if entry.ty == BoxType::Float {
+        // The parent's `flt` may hold a NaN payload: boxed like an exit's (jit-ir.md §2).
+        return fast_restore(&mut cx.be.e, entry, addr);
     }
     cx.be.emit(enc::ldst(IntMem::StrX, TMP, addr))?;
     let src = match entry.loc {

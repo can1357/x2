@@ -7,6 +7,7 @@ pub mod dump;
 pub mod field;
 pub mod inherit;
 pub mod interp;
+pub mod nan;
 pub mod ops;
 pub mod parse;
 pub mod snap;

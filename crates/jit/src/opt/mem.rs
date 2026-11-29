@@ -1667,12 +1667,14 @@ fn write_back_life(buf: &IrBuf, ins: IrIns, loc: Loc, now: IrRef) -> Option<Life
     }
     let read = load_loc(buf, load)?;
     let t = load.t.base();
+    // Loads keep every bit, a float's NaN payload included (jit-ir.md §2): a `Value` float is
+    // canonical, so its boxed store writes the same word, and a raw `flt` store writes the
+    // binary64 bits a raw `flt` load read.
     let lossless = if reads_value(load, read) {
-        t.is_value() && t != IrType::FLT
+        t.is_value()
     } else {
-        // A narrow typed view can discard bits of a wider raw load; float loads
-        // can canonicalize NaNs.
-        t.is_raw()
+        // A narrow typed view can discard bits of a wider raw load.
+        (t.is_raw() || t == IrType::FLT)
             && match read {
                 Loc::Field { field, .. } => t.width() == field.kind().width(),
                 Loc::Raw { width, .. } => t.width() == width,
