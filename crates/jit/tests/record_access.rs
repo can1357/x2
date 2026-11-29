@@ -2566,8 +2566,10 @@ fn python_array_word_slots_guard_and_preserve_bytes() {
     let float_sum = Value::from_f64(n as f64 * 16777216.0);
     let int_sum = int(n * i64::from(i32::MIN) - n * (n - 1) / 2);
     let mut recorder = Fixture::new();
+    // The element read back is forwarded from its store: `F32UNPACK (F32PACK x)` folds to
+    // `FPMATH x f32`.
     assert_lowered("array('f')", &recorder.traces("word32_floats", n, float_sum),
-        &["call:buffer_at", "F32PACK", "XSTORE", "F32UNPACK"]);
+        &["call:buffer_at", "F32PACK", "XSTORE", "FPMATH"]);
     assert_lowered("array('i')", &recorder.traces("word32_ints", n, int_sum),
         &["call:buffer_at", "XSTORE", "i32 XLOAD"]);
     assert_lowered("array('q')", &recorder.traces("word64_words", n, int(n)),

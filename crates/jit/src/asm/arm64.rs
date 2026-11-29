@@ -37,8 +37,8 @@ use isa::arm64::{
 };
 use crate::ir::ops::{
     DictProbeKind,
-    FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS, XLOAD_VALUE,
-    XLOAD_WIDTH, conv_dst, conv_src,
+    FPM_CEIL, FPM_F32, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS,
+    XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH, conv_dst, conv_src,
 };
 use crate::ir::types::box_bits;
 use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType, RetAbi};
@@ -650,6 +650,13 @@ impl Backend for Arm64<'_> {
             }
             IrOp::F32UNPACK => {
                 let dst = cx.dest(r, FPRS)?;
+                if let Some(load) = fusable_f32_load(cx, ins.ref1()) {
+                    // `ldr s` straight from memory; the raw bits still need the NaN check.
+                    canonicalize_double(cx, fpr(dst))?;
+                    cx.be.emit(Ok(enc::fcvt_d_from_s(fpr(dst), fpr(dst))))?;
+                    let addr = mem_operand(cx, load.ref1(), 4)?;
+                    return cx.be.emit(enc::ldst_fp_s(FpMem::Ldr, fpr(dst), addr));
+                }
                 let src = cx.alloc1(ins.ref1(), GPRS)?;
                 // A forwarded F32PACK already has a canonical NaN payload. A PHI or
                 // memory load may carry arbitrary bits written through an alias.
@@ -661,6 +668,7 @@ impl Backend for Arm64<'_> {
                 cx.be.emit(enc::fmov_s_from_gpr(fpr(dst), gpr(src)))
             }
             IrOp::FPMATH => fpmath(cx, r, ins),
+            IrOp::SELECT => select(cx, r, ins),
             IrOp::MULERR => mul_error(cx, r, ins),
             IrOp::FSQRT2 => sqrt_pair(cx, r, ins),
             IrOp::FDIV2 => div_pair(cx, r, ins),
@@ -1507,10 +1515,15 @@ fn min_max(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         .emit(enc::cmp(Width::X, gpr(b), gpr(a), Shift::Lsl, 0))
 }
 
-/// `floor`, `ceil`, `trunc` and `sqrt`.
+/// `floor`, `ceil`, `trunc`, `sqrt` and `f32` (two `fcvt`s through the destination's single
+/// lane; a canonical NaN stays canonical, see `FPM_F32`).
 fn fpmath(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let dst = cx.dest(r, FPRS)?;
     let src = hint_alloc(cx, ins.ref1(), dst, FPRS)?;
+    if ins.op2 == FPM_F32 {
+        cx.be.emit(Ok(enc::fcvt_d_from_s(fpr(dst), fpr(dst))))?;
+        return cx.be.emit(Ok(enc::fcvt_s_from_d(fpr(dst), fpr(src))));
+    }
     let op = match ins.op2 {
         FPM_FLOOR => Fp1::Frintm,
         FPM_CEIL => Fp1::Frintp,
@@ -1519,6 +1532,86 @@ fn fpmath(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         _ => return Err(AsmError::BadIr("unknown FPMATH function")),
     };
     cx.be.emit(Ok(enc::fp1(op, fpr(dst), fpr(src))))
+}
+
+/// `SELECT c (CARG a b)`: `csel`/`fcsel` of `a` and `b` on the flags of the condition. A
+/// `CMPEQ`/`CMPNE`/`CMPLT`/`CMPLE` nothing else needs is fused: its own compare sets them
+/// and the select takes the condition `compare_value` would materialize (unordered floats
+/// included); any other `bool` is tested against zero. Every operand is allocated before
+/// the code is emitted, each register kept from the allocations after it: an eviction
+/// there would reload below the select, and nothing may run between compare and select.
+fn select(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let pair = cx.ir.ins(ins.ref2());
+    let (a, b) = (pair.ref1(), pair.ref2());
+    let fp = ins.t.is_fp();
+    let class = if fp { FPRS } else { GPRS };
+    let dst = cx.dest(r, class)?;
+    let mut held = RegSet::EMPTY;
+    // `None`: a raw zero GPR value, read as `xzr`.
+    let value = |cx: &mut Cx<'_, '_>, v: IrRef, held: &mut RegSet| -> Result<Option<Reg>, AsmError> {
+        if !fp && konst(cx.ir, v) == Some(0) {
+            return Ok(None);
+        }
+        let reg = cx.alloc1(v, class.minus(*held))?;
+        *held = held.with(reg);
+        Ok(Some(reg))
+    };
+    let left = value(cx, a, &mut held)?;
+    let right = if b == a { left } else { value(cx, b, &mut held)? };
+    let cond = ins.ref1();
+    let (holds, compare) = match fusable_value(cx, cond).and_then(|c| Some((c, c.op().predicate()?))) {
+        Some((cmp, op)) if cx.ir.ty(cmp.ref1()).is_fp() => {
+            let x = cx.alloc1(cmp.ref1(), FPRS.minus(held))?;
+            let y = if konst(cx.ir, cmp.ref2()) == Some(0) {
+                None
+            } else {
+                Some(fpr(cx.alloc1(cmp.ref2(), FPRS.minus(held).without(x))?))
+            };
+            (fp_fail(op).invert(), enc::fcmp(false, fpr(x), y))
+        }
+        Some((cmp, op)) => {
+            let x = cx.alloc1(cmp.ref1(), GPRS.minus(held))?;
+            let word = if let Some(word) =
+                konst(cx.ir, cmp.ref2()).and_then(|k| addsub_imm(true, true, Gpr::ZR, gpr(x), k))
+            {
+                word
+            } else {
+                let y = cx.alloc1(cmp.ref2(), GPRS.minus(held).without(x))?;
+                enc::cmp(Width::X, gpr(x), gpr(y), Shift::Lsl, 0).map_err(asm_error)?
+            };
+            (int_fail(op, false).invert(), word)
+        }
+        None => {
+            let c = cx.alloc1(cond, GPRS.minus(held))?;
+            (Cond::Ne, enc::cmp_imm(Width::W, gpr(c), 0, false).map_err(asm_error)?)
+        }
+    };
+    if fp {
+        let (left, right) = (left.unwrap_or_default(), right.unwrap_or_default());
+        cx.be.emit(Ok(enc::fcsel(fpr(dst), fpr(left), fpr(right), holds)))?;
+    } else {
+        let gpr_or_zr = |reg: Option<Reg>| reg.map_or(Gpr::ZR, gpr);
+        cx.be.emit(enc::cond_select(
+            CondSel::Csel,
+            Width::X,
+            gpr(dst),
+            gpr_or_zr(left),
+            gpr_or_zr(right),
+            holds,
+        ))?;
+    }
+    cx.be.emit(Ok(compare))
+}
+
+/// The plain 4-byte `XLOAD` `r` that only `F32UNPACK` reads, when nothing between them
+/// writes memory: the unpack loads it straight into its FP register.
+pub(super) fn fusable_f32_load<B: Backend>(cx: &Asm<'_, B>, r: IrRef) -> Option<IrIns> {
+    let load = fusable_value(cx, r)?;
+    (load.op() == IrOp::XLOAD
+        && load.op2 & (XLOAD_VOLATILE | XLOAD_VALUE) == 0
+        && load.op2 & XLOAD_WIDTH == 2
+        && cx.no_conflict(r))
+    .then_some(load)
 }
 
 /// Whether `r` is an `FPMATH` `floor`, `ceil` or `trunc`: an integral `flt`, NaN or an

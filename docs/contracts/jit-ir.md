@@ -107,7 +107,7 @@ Rules:
   gets quieted, a generated NaN is the default NaN, `0x7ff8_0000_0000_0000` on arm64 and the
   "indefinite" `0xfff8_0000_0000_0000` on x86-64 (both below `TAGGED_MIN`, both equal to what
   `from_f64` produces from that NaN); `NEG`/`ABS` only change the sign; `CONV int→flt` never
-  yields NaN; `MIN/MAX` select an operand (§3.3). So **boxing a trace-computed `flt` is the
+  yields NaN; `MIN/MAX` and `SELECT` select an operand (§3.3). So **boxing a trace-computed `flt` is the
   identity and backends emit no canonicalisation**. Helpers returning `flt` (§6) must return
   canonical bits (`Value::from_f64(x).as_f64()`). A raw `flt XLOAD` from binary64 memory
   (such as a `Float64Array`) preserves every non-NaN bit and canonicalizes NaNs before the
@@ -297,7 +297,7 @@ set), **M** guard bit mandatory.
 | 33 | `ABS` | ref | — | N W | flt; int (M) | `abs(a)`; int fails on `INT_MIN` |
 | 34 | `MIN` | ref | ref | N | int, flt, i64 | `b < a ? b : a` (Python `min(a, b)`: first wins ties and NaN-vs-number orders) |
 | 35 | `MAX` | ref | ref | N | int, flt, i64 | `b > a ? b : a` (Python `max(a, b)`) |
-| 36 | `FPMATH` | ref | lit | N | flt | `FPM_FLOOR 0`, `FPM_CEIL 1`, `FPM_TRUNC 2`, `FPM_SQRT 3` (recorder guards domain) |
+| 36 | `FPMATH` | ref | lit | N | flt | `FPM_FLOOR 0`, `FPM_CEIL 1`, `FPM_TRUNC 2`, `FPM_SQRT 3` (recorder guards domain), `FPM_F32 4` (round to the nearest binary32, ties to even, and widen back: `F32UNPACK (F32PACK x)` folds to it; a canonical NaN stays canonical, so no NaN check) |
 | 37 | `ADDOV` | ref | ref | N C M | int, i64 | `a + b`; fails on leaving the type's range (47-bit payload for `int`, 64-bit for `i64`, §2.1) |
 | 38 | `SUBOV` | ref | ref | N M | int, i64 | `a - b`, as ADDOV |
 | 39 | `MULOV` | ref | ref | N C M | int, i64 | `a * b`, as ADDOV |
@@ -359,6 +359,7 @@ set), **M** guard bit mandatory.
 | 98 | `F32PACK` | ref | — | N | u32 | Round a canonical `flt` to binary32 and return its IEEE bits. |
 | 99 | `F32UNPACK` | ref | — | N | flt | Widen `u32` binary32 bits; NaNs canonicalize with sign retained. |
 | 100–103 | `CMPEQ`, `CMPNE`, `CMPLT`, `CMPLE` | ref | ref | N | bool | Compare like-typed `int`, `i64` or `flt` operands without specializing the result; unordered floats satisfy only inequality. |
+| 104 | `SELECT` | ref | ref | N | any but nil | op1 an unboxed `bool`, op2 `CARG a b` of two values of the result's type (the `CARG` emits no code): `a` when op1 holds, else `b`; both are computed before it. Folds to the value for a pair of one value or a compare of constants. Backends select without a branch (arm64 `csel`/`fcsel`; x86-64 `cmov`, a short branch around a move for `flt`) and fuse a compare only selects use into the select's flags. |
 
 Ordering facts the code relies on: `op ^ 1` negates an int compare (LT↔GE, LE↔GT, ULT↔UGE,
 ULE↔UGT, EQ↔NE); `op ^ 5` negates a flt compare (LT↔UGE, GE↔ULT, LE↔UGT, GT↔ULE); loads
@@ -2432,7 +2433,7 @@ snap 1 ins 0004 pc 5 top 9 depth 1 flags 0 count 0 mcofs 0 [ 1:0003 2:0002! F4:K
   are not printed (a two-slot constant uses two numbers: `K004`, then `K006`).
 - One line per instruction (`nnnn [>] [+] [*] type OP operands [@r/s]`): `>` GUARD, `+` PHI,
   `*` MARK; operands by mode: refs `nnnn` / `Knnn` / `-` (0), literals `#n` / `#0xn`, field names
-  (`list.len`), `CONV` modes `src.dst` (`int.flt`), `FPMATH` names (`floor ceil trunc sqrt`),
+  (`list.len`), `CONV` modes `src.dst` (`int.flt`), `FPMATH` names (`floor ceil trunc sqrt f32`),
   calls by helper name (`call:flt_mod`; a typed native entry `call:N:name`, §6.3; `parse` also
   reads an id, `call:N`); `@r/s` (decimal register byte and spill byte) on every slot in register
   mode.

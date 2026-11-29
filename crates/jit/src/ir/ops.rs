@@ -85,7 +85,7 @@ macro_rules! for_each_irop {
             34 MIN [Pure, Ref, Ref],
             /// Python `max(a, b)`: `b > a ? b : a`.
             35 MAX [Pure, Ref, Ref],
-            /// Float function op2 of a: floor, ceil, trunc, sqrt.
+            /// Float function op2 of a: floor, ceil, trunc, sqrt, f32 (round to binary32).
             36 FPMATH [Pure, Ref, Lit],
             /// `a + b` on `int` or `i64`, guarded against leaving the type's range.
             37 ADDOV [Pure, Ref, Ref, M, C],
@@ -246,6 +246,9 @@ macro_rules! for_each_irop {
             102 CMPLT [Pure, Ref, Ref],
             /// Signed integer or ordered float less-or-equal as an unboxed boolean.
             103 CMPLE [Pure, Ref, Ref],
+            /// The first value of the `CARG` pair op2 when the unboxed boolean op1 holds, else
+            /// the second; both have the result's type. Both values are computed before it.
+            104 SELECT [Pure, Ref, Ref],
         }
     };
 }
@@ -747,10 +750,15 @@ pub const FPM_CEIL: u16 = 1;
 pub const FPM_TRUNC: u16 = 2;
 /// `FPMATH` function: square root.
 pub const FPM_SQRT: u16 = 3;
+/// `FPMATH` function: round to the nearest binary32 (ties to even) and widen back, i.e.
+/// `F32UNPACK (F32PACK x)` in one op. Every `flt` value is canonical (a NaN is the quiet
+/// NaN with zero payload and its sign), and narrowing then widening a quiet NaN keeps its
+/// sign and clears no payload bit it has, so the result is canonical without a NaN check.
+pub const FPM_F32: u16 = 4;
 /// `NEWITER` kind: a `range_iterator` (0 and 1 are the list and tuple iterators).
 pub const NEWITER_RANGE: u16 = 2;
 /// Names of the `FPMATH` functions, by number.
-pub const FPM_NAMES: [&str; 4] = ["floor", "ceil", "trunc", "sqrt"];
+pub const FPM_NAMES: [&str; 5] = ["floor", "ceil", "trunc", "sqrt", "f32"];
 
 /// The `CONV` mode converting `src` to `dst`.
 pub const fn conv_mode(src: crate::ir::IrType, dst: crate::ir::IrType) -> u16 {

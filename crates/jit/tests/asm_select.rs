@@ -1,0 +1,490 @@
+//! `SELECT`, `FPMATH f32` and fused binary32 loads on the host's backend against the reference
+//! interpreter (docs/contracts/jit-ir.md §7).
+//!
+//! Each test parses IR text, runs it through `ir::interp`, assembles it with the host backend
+//! into a thread's machine-code area, runs it on a synthetic frame, and checks that both leave
+//! through the same exit with the same restored slots. The assembled IR shows which operands
+//! were fused (no register and no spill slot of their own).
+#![cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+
+use std::collections::HashMap;
+
+use abi::Value;
+use jit::Engine;
+#[cfg(target_arch = "aarch64")]
+use jit::asm::arm64 as backend;
+#[cfg(target_arch = "x86_64")]
+use jit::asm::x64 as backend;
+use jit::asm::{AsmError, Input, has_reg};
+use jit::ir::interp::{self, Config, Env, Exit, Outcome, Width};
+use jit::ir::{CallId, IrBuf, IrOp, IrRef, REF_BIAS};
+use jit::trace::{Abort, Placed, TraceSpec};
+use objects::dict::{self, Dict};
+use objects::{Gc, Name, intern};
+use vm::code::Code;
+use vm::function::Function;
+use vm::jit_api::{AnchorKind, EXIT_CONTINUE, JitEngine};
+use vm::{Interpreter, VmConfig, VmThread, call, coro, function};
+
+/// A function with one loop (header at word 4); its code object anchors every test trace.
+const SOURCE: &str = "\
+def f(n):
+    s = 0
+    i = 0
+    while i < n:
+        s += i
+        i += 1
+    return s
+";
+
+/// The loop header of `f`.
+const HEADER: u32 = 4;
+/// Slots of the synthetic frame.
+const SLOTS: usize = 48;
+/// The frame's address for the interpreter.
+const BASE_ADDR: u64 = 0x10_0000;
+/// The thread's address for the interpreter.
+const TH_ADDR: u64 = 0x20_0000;
+
+/// The fixed constants every trace starts with.
+const PRELUDE: &str = "trace 1 start 4\nk K001 none KPRI\nk K002 false KPRI\nk K003 true KPRI\n";
+
+/// The interpreter's world: the frame at [`BASE_ADDR`] and real memory elsewhere.
+struct Memory {
+    words: HashMap<u64, u64>,
+}
+
+impl Env for Memory {
+    fn load(&mut self, addr: u64, width: Width) -> u64 {
+        if let Some(word) = self.words.get(&(addr & !7)) {
+            let shift = (addr & 7) * 8;
+            let bits = width.bytes() * 8;
+            let mask = if bits == 64 { u64::MAX } else { (1 << bits) - 1 };
+            return (word >> shift) & mask;
+        }
+        // SAFETY: the tests point raw loads only at live buffers they own.
+        unsafe {
+            match width.bytes() {
+                4 => u64::from((addr as *const u32).read_unaligned()),
+                _ => (addr as *const u64).read_unaligned(),
+            }
+        }
+    }
+
+    fn store(&mut self, _addr: u64, _width: Width, _bits: u64) {
+        panic!("the test traces do not store")
+    }
+
+    fn alloc(&mut self, _op: IrOp, _type_addr: u64, _count: u16) -> u64 {
+        panic!("the test traces do not allocate")
+    }
+
+    fn call(&mut self, _id: CallId, _args: &[u64]) -> u64 {
+        panic!("the test traces do not call")
+    }
+
+    fn step(&mut self, _pc: u32) {
+        panic!("the test traces do not step")
+    }
+
+    fn barrier(&mut self, _owner: u64) {}
+}
+
+/// An interpreter thread with a JIT engine and the code object of `f`.
+struct Machine {
+    interpreter: Box<Interpreter>,
+    code: Gc<Code>,
+    /// The IR of the last installed trace, with its registers and spill slots.
+    assembled: Option<IrBuf>,
+}
+
+impl Machine {
+    fn new() -> Self {
+        let config = VmConfig {
+            jit: true,
+            hot: false,
+            hash_seed: Some(0),
+            native_stack_bytes: 1 << 20,
+            stack_bytes: 1 << 20,
+            ..VmConfig::default()
+        };
+        let mut interpreter =
+            Interpreter::new(config).unwrap_or_else(|error| panic!("start-up: {error}"));
+        let vm = interpreter.main_context_mut();
+        vm::callables::install(vm).expect("callable attributes");
+        coro::install(vm).expect("resumable protocols");
+        vm::modules::install(vm).expect("module attributes");
+        vm::class::install(vm).expect("class protocols");
+        assert!(jit::install(vm));
+        let globals = run_source(vm, SOURCE);
+        let namespace = Gc::<Dict>::downcast(globals).expect("dict");
+        let key = intern::intern_static(&mut vm.rt, "f").expect("key");
+        let f = dict::lookup(&mut vm.rt, namespace, key).expect("lookup").expect("defined");
+        call::call_python(vm, f, &[Value::int(3).expect("int")], Value::NONE).expect("f(3)");
+        let code = Gc::<Function>::exact(f).expect("a function").code();
+        Self { interpreter, code, assembled: None }
+    }
+
+    fn engine(&mut self) -> &'static Engine {
+        // SAFETY: the machine keeps its interpreter (and engine) for the whole test.
+        unsafe { Engine::of(self.interpreter.main_context_mut()) }.expect("an engine")
+    }
+
+    fn install(&mut self, ir: &IrBuf) -> Result<u32, Abort> {
+        let engine = self.engine();
+        engine.flush(self.interpreter.main_context_mut());
+        let spec = TraceSpec { code: self.code, anchor: HEADER, kind: AnchorKind::Loop };
+        let code_addr = self.code.at(0).addr() as u64;
+        let mut assembled_ir = None;
+        let id = engine.install_trace(spec, &mut |reservation, trace_id| {
+            let origin = reservation.lo().addr() as u64;
+            let mut ir = ir.clone();
+            let input = Input {
+                calls: &[],
+                code_addr,
+                parent: None,
+                link: None,
+                rebase: false,
+                uprec: None,
+                downrec: None,
+                alloc: None,
+                room_check: None,
+                marks: false,
+                samples: 0,
+            };
+            let (assembled, exit_stubs) =
+                backend::assemble_into(&mut ir, reservation.buffer(), origin, trace_id, input)
+                    .map_err(|error: AsmError| Abort(error.reason()))?;
+            assembled_ir = Some(ir);
+            Ok(Placed {
+                fast_exits: 0,
+                start: assembled.code_start,
+                entry: assembled.start,
+                exit_stubs,
+                snapshots: assembled.snapshots,
+                roots: assembled.roots,
+                samples: Box::default(),
+            })
+        })?;
+        self.assembled = assembled_ir;
+        Ok(id)
+    }
+
+    fn run(&mut self, ir: &IrBuf, frame: &[u64]) -> (u32, Vec<u64>) {
+        let id = self.install(ir).unwrap_or_else(|abort| panic!("assembly failed: {}", abort.0));
+        let trace = self.engine().trace(id).expect("installed");
+        let th = self.interpreter.main_context_mut().thread_ptr();
+        // SAFETY: the value stack is unused while no Python runs; the frame lies inside it,
+        // the trace reads and writes only its slots, and holds only immediates.
+        let words = unsafe {
+            let base = (*th).stack_start.add(8);
+            for slot in 0..SLOTS {
+                let bits = frame.get(slot).copied().unwrap_or(Value::NONE.to_bits());
+                base.add(slot).write(Value::from_bits(bits));
+            }
+            let word = jit::entry::x2_jit_enter(th, base, trace.entry, core::ptr::null());
+            assert_eq!(word, EXIT_CONTINUE, "a guard exit");
+            (0..SLOTS).map(|slot| base.add(slot).read().to_bits()).collect()
+        };
+        let exits: Vec<usize> = (0..trace.snapshots.len()).filter(|&k| trace.exits(k) > 0).collect();
+        assert_eq!(exits.len(), 1, "exactly one exit taken: {exits:?}");
+        (exits[0] as u32, words)
+    }
+
+    /// Whether instruction `r` (as numbered in the IR text) of the last assembled trace was folded into its user.
+    fn fused(&self, r: u16) -> bool {
+        let ins = self.assembled.as_ref().expect("assembled").ins(IrRef(REF_BIAS + r));
+        !has_reg(ins.r()) && ins.s() == 0
+    }
+}
+
+/// Runs `source` as a module; its globals.
+fn run_source(vm: &mut VmThread, source: &str) -> Value {
+    let unit = vm::source::compile(vm, source.as_bytes(), "<jit>", &compiler::Options::default())
+        .unwrap_or_else(|_| panic!("compile: {:?}", vm.rt.take_exception()));
+    let code = vm.load_code(&unit).expect("load");
+    let globals = dict::new(&mut vm.rt).expect("globals");
+    let namespace = Gc::<Dict>::downcast(globals).expect("dict");
+    let key = vm.rt.name(Name::DunderName);
+    let name = intern::intern_static(&mut vm.rt, "__jit_test__").expect("name");
+    dict::setitem(&mut vm.rt, namespace, key, name).expect("module name");
+    let module = function::new(vm, code, globals, globals).expect("module function");
+    call::run_with_locals(vm, module, globals)
+        .unwrap_or_else(|_| panic!("run: {:?}", vm.rt.take_exception()));
+    globals
+}
+
+fn int(n: i64) -> u64 {
+    Value::int(n).expect("int").to_bits()
+}
+
+fn flt(x: f64) -> u64 {
+    Value::from_f64(x).to_bits()
+}
+
+/// The interpreter's exit for `ir` on `frame`.
+fn interpret(ir: &IrBuf, frame: &[u64]) -> Exit {
+    let mut env = Memory {
+        words: frame
+            .iter()
+            .enumerate()
+            .map(|(slot, bits)| (BASE_ADDR + 8 * slot as u64, *bits))
+            .collect(),
+    };
+    let config = Config { base: BASE_ADDR, th: TH_ADDR, max_iterations: 1_000_000 };
+    match interp::run(ir, &mut env, &config).unwrap_or_else(|error| panic!("{error}")) {
+        Outcome::Exit(exit) => exit,
+        Outcome::Limit { .. } => panic!("the test trace must exit"),
+    }
+}
+
+/// Assembles and runs `text` on `frame`; checks exit and slots against the interpreter.
+fn check(machine: &mut Machine, text: &str, frame: &[u64]) {
+    let ir = jit::ir::parse::parse(text).unwrap_or_else(|error| panic!("{error}\n{text}"));
+    let expected = interpret(&ir, frame);
+    let (exitno, words) = machine.run(&ir, frame);
+    assert_eq!(exitno, expected.snapno, "exit for frame {frame:x?}\n{text}");
+    for slot in &expected.slots {
+        assert_eq!(
+            words[slot.slot as usize], slot.bits,
+            "slot {} for frame {frame:x?}: got {:#x}, want {:#x}\n{text}",
+            slot.slot, words[slot.slot as usize], slot.bits
+        );
+    }
+}
+
+/// Selects of every register class on fused int and float compares, on a materialized
+/// `bool` and on a `bool` slot, with raw zero and constant operands; results in slots 8 and
+/// up. Every compare but `0015` (also kept by the snapshot) is fused into its select.
+const SELECTS: &str = "k K004 i64 KI64 0
+k K006 flt KFLT 0x8000000000000000
+k K008 int KINT 5
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 32 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 > flt SLOAD #2 #0x1
+0005 > flt SLOAD #3 #0x1
+0006 > bool SLOAD #4 #0x1
+0007 val SLOAD #5 #0
+0008 val SLOAD #6 #0
+0009 bool CMPLT 0002 0003
+0010 nil CARG 0004 0005
+0011 flt SELECT 0009 0010
+0012 bool CMPLE 0004 0005
+0013 nil CARG 0002 0003
+0014 int SELECT 0012 0013
+0015 bool CMPEQ 0004 0005
+0016 nil CARG 0007 0008
+0017 val SELECT 0015 0016
+0018 nil CARG 0006 0015
+0019 bool SELECT 0006 0018
+0020 i64 CONV 0002 int.i64
+0021 bool CMPNE 0004 0005
+0022 nil CARG 0020 K004
+0023 i64 SELECT 0021 0022
+0024 bool CMPLT 0004 K006
+0025 nil CARG K006 0004
+0026 flt SELECT 0024 0025
+0027 bool CMPLE 0002 K008
+0028 nil CARG K004 0020
+0029 i64 SELECT 0027 0028
+0030 bool CMPEQ 0002 0003
+0031 nil CARG 0005 0004
+0032 flt SELECT 0030 0031
+snap 1 ins 0033 pc 1 top 32 depth 0 flags 0 count 0 mcofs 0 [ 8:0011 9:0014 10:0017 11:0019 12:0023 13:0026 14:0029 15:0015 16:0032 ]
+0033 > nil NE 0002 K008
+snap 2 ins 0034 pc 2 top 32 depth 0 flags 0 count 0 mcofs 0 [ 8:0011 9:0014 10:0017 11:0019 12:0023 13:0026 14:0029 15:0015 16:0032 ]
+";
+
+#[test]
+fn selects_match_the_interpreter_for_every_type_and_condition() {
+    let mut machine = Machine::new();
+    let text = format!("{PRELUDE}{SELECTS}");
+    let floats = [
+        (1.0, 2.0),
+        (2.0, 1.0),
+        (3.5, 3.5),
+        (0.0, -0.0),
+        (-0.0, 0.0),
+        (f64::NAN, 1.0),
+        (1.0, -f64::NAN),
+        (f64::NAN, f64::NAN),
+        (f64::NEG_INFINITY, f64::INFINITY),
+    ];
+    let ints = [(1, 2), (2, 1), (-3, -3), (5, 6), (6, 5), (i64::from(i32::MIN), 7)];
+    let mut fused_checked = false;
+    for &(a, b) in &ints {
+        for &(x, y) in &floats {
+            for p in [Value::TRUE, Value::FALSE] {
+                let frame = [int(a), int(b), flt(x), flt(y), p.to_bits(), int(a * 3), flt(y)];
+                check(&mut machine, &text, &frame);
+                if !fused_checked {
+                    for r in [9, 12, 21, 24, 27, 30] {
+                        assert!(machine.fused(r), "compare {r:04} fused into its select");
+                    }
+                    assert!(!machine.fused(15), "the snapshot keeps compare 0015");
+                    fused_checked = true;
+                }
+            }
+        }
+    }
+}
+
+/// Selects with more live values than registers: the operands of each select and its
+/// compare stay in their registers while the others are allocated.
+fn pressure_selects(count: usize) -> String {
+    let mut text = String::from(
+        "0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 48 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > flt SLOAD #0 #0x1
+0003 > flt SLOAD #1 #0x1
+0004 > int SLOAD #2 #0x1
+0005 > int SLOAD #3 #0x1
+",
+    );
+    let mut r = 6;
+    let mut slots = String::new();
+    let mut prev_f = 2;
+    let mut prev_i = 4;
+    for k in 0..count {
+        // A fresh float and int per step; every select result is live to the end.
+        text += &format!("{r:04} flt ADD {prev_f:04} 0003\n{:04} int ADD {prev_i:04} 0005\n", r + 1);
+        let (f, i) = (r, r + 1);
+        text += &format!(
+            "{:04} bool CMPLT {f:04} {prev_f:04}\n{:04} nil CARG {f:04} {prev_f:04}\n{:04} flt SELECT {:04} {:04}\n",
+            r + 2,
+            r + 3,
+            r + 4,
+            r + 2,
+            r + 3
+        );
+        text += &format!(
+            "{:04} bool CMPLE {i:04} 0005\n{:04} nil CARG {i:04} {prev_i:04}\n{:04} int SELECT {:04} {:04}\n",
+            r + 5,
+            r + 6,
+            r + 7,
+            r + 5,
+            r + 6
+        );
+        slots += &format!(" {}:{:04} {}:{:04}", 4 + 2 * k, r + 4, 5 + 2 * k, r + 7);
+        prev_f = r + 4;
+        prev_i = r + 7;
+        r += 8;
+    }
+    text += &format!("snap 1 ins {r:04} pc 1 top 48 depth 0 flags 0 count 0 mcofs 0 [{slots} ]\n");
+    text += &format!("{r:04} > nil NE 0004 0005\n");
+    text += &format!(
+        "snap 2 ins {:04} pc 2 top 48 depth 0 flags 0 count 0 mcofs 0 [{slots} ]\n",
+        r + 1
+    );
+    text
+}
+
+#[test]
+fn selects_keep_their_operands_under_register_pressure() {
+    let mut machine = Machine::new();
+    let text = format!("{PRELUDE}{}", pressure_selects(20));
+    for (x, y, a, b) in [(1.0, -0.5, 3, -1), (-2.0, 0.25, -7, 2), (f64::NAN, 1.0, 0, 0), (0.0, -0.0, 4, 4)] {
+        check(&mut machine, &text, &[flt(x), flt(y), int(a), int(b)]);
+    }
+}
+
+/// `FPMATH f32` and the unfused round trip of the same value through raw binary32 bits.
+const ROUNDS: &str = "0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 16 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > flt SLOAD #0 #0x1
+0003 flt FPMATH 0002 f32
+0004 u32 F32PACK 0002
+0005 flt F32UNPACK 0004
+0006 i64 CONV 0004 u32.i64
+snap 1 ins 0007 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 4:0003 5:0005 6:0006 ]
+0007 > nil EQ 0002 0002
+snap 2 ins 0008 pc 2 top 16 depth 0 flags 0 count 0 mcofs 0 [ 4:0003 5:0005 6:0006 ]
+";
+
+#[test]
+fn f32_rounding_matches_the_interpreter() {
+    let mut machine = Machine::new();
+    let text = format!("{PRELUDE}{ROUNDS}");
+    let one = 1.0_f64;
+    let cases = [
+        f64::NAN,
+        -f64::NAN,
+        0.0,
+        -0.0,
+        // Ties: halfway between two binary32 values round to the even one.
+        one + f64::powi(2.0, -24),
+        one + 3.0 * f64::powi(2.0, -24),
+        -(one + f64::powi(2.0, -24)),
+        // Just above a tie rounds up.
+        one + f64::powi(2.0, -24) + f64::powi(2.0, -50),
+        // Overflow to infinity, the largest finite value, and the tie above it.
+        3.5e38,
+        -1e39,
+        f64::from(f32::MAX),
+        f64::from(f32::MAX) + f64::powi(2.0, 103),
+        f64::INFINITY,
+        // Subnormals and underflow to a signed zero.
+        1e-40,
+        -1e-46,
+        f64::from(f32::from_bits(1)) / 2.0,
+        f64::from(f32::from_bits(1)) * 1.5,
+        0.1,
+    ];
+    for x in cases {
+        check(&mut machine, &text, &[flt(x)]);
+    }
+}
+
+/// Binary32 element loads straight into an FP register (`0003`, `0005`), next to a load
+/// whose bits are also needed (`0007`, not fused).
+fn f32_loads(addr: u64) -> String {
+    format!(
+        "k K004 ptr KPTR {addr:#x}
+k K006 ptr KPTR {:#x}
+k K008 ptr KPTR {:#x}
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 16 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 > int SLOAD #0 #0x1
+0003 u32 XLOAD K004 #2
+0004 flt F32UNPACK 0003
+0005 u32 XLOAD K006 #2
+0006 flt F32UNPACK 0005
+0007 u32 XLOAD K008 #2
+0008 flt F32UNPACK 0007
+0009 i64 CONV 0007 u32.i64
+snap 1 ins 0010 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 4:0004 5:0006 6:0008 7:0009 ]
+0010 > nil NE 0002 0002
+snap 2 ins 0011 pc 2 top 16 depth 0 flags 0 count 0 mcofs 0 [ 4:0004 5:0006 6:0008 7:0009 ]
+",
+        addr + 4,
+        addr + 8
+    )
+}
+
+#[test]
+fn fused_f32_loads_canonicalize_nans() {
+    let mut machine = Machine::new();
+    let patterns: [[u32; 3]; 5] = [
+        // Signalling NaNs, a quiet NaN with payload, both signs.
+        [0x7f80_0001, 0xffc0_1234, 0x7fbf_ffff],
+        [0xff80_0001, 0x7fc0_0001, 0xffff_ffff],
+        // -0, a subnormal, an infinity.
+        [0x8000_0000, 0x0000_0001, 0xff80_0000],
+        [0x3f80_0000, 0x4049_0fdb, 0x7f7f_ffff],
+        [0x7fc0_0000, 0x8000_0001, 0x7f80_0000],
+    ];
+    for words in patterns {
+        let buffer: Box<[u32; 4]> = Box::new([words[0], words[1], words[2], 0]);
+        let addr = buffer.as_ptr().addr() as u64;
+        let text = format!("{PRELUDE}{}", f32_loads(addr));
+        check(&mut machine, &text, &[int(1)]);
+        assert!(machine.fused(3) && machine.fused(5), "binary32 loads fused into F32UNPACK");
+        assert!(!machine.fused(7), "a load with another use keeps its register");
+    }
+}

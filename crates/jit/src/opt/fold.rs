@@ -49,7 +49,7 @@ use abi::Value;
 
 use super::{Folded, MemOpt, OptFlags, StoreAction, last_of};
 use crate::ir::ops::{
-    FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, UNBOX_INTS, XLOAD_READONLY, XLOAD_VOLATILE, conv_dst,
+    FPM_CEIL, FPM_F32, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, UNBOX_INTS, XLOAD_READONLY, XLOAD_VOLATILE, conv_dst,
     conv_mode, conv_src,
 };
 use crate::ir::types::{
@@ -255,6 +255,9 @@ fold_rules! {
     (BOR, BAND, any) => shortcut_bit_absorb;
     (FPMATH, CONV, any) => shortcut_fpmath;
     (FPMATH, FPMATH, any) => shortcut_fpmath;
+    (F32UNPACK, F32PACK, any) => f32_round_trip;
+    (F32PACK, FPMATH, any) => f32_pack_rounded;
+    (SELECT, any, any) => select_known;
     (BAND, BAND, any) => reassoc_dup;
     (BOR, BOR, any) => reassoc_dup;
     (BXOR, BXOR, any) => reassoc_bxor;
@@ -738,6 +741,7 @@ fn eval(op: IrOp, t: IrType, a_t: IrType, a: u64, b: u64) -> Eval {
                 FPM_CEIL => x.ceil(),
                 FPM_TRUNC => x.trunc(),
                 FPM_SQRT => x.sqrt(),
+                FPM_F32 => f64::from(x as f32),
                 _ => return Eval::Unknown,
             };
             Eval::Val(fr(y))
@@ -1799,17 +1803,68 @@ fn shortcut_bit_absorb(cx: &mut Fold<'_>) -> Fx {
     }
 }
 
-/// Floor, ceil and trunc are idempotent; an exactly converted int already has no fraction.
+/// Floor, ceil, trunc and f32 rounding are idempotent; an exactly converted int already has
+/// no fraction.
 fn shortcut_fpmath(cx: &mut Fold<'_>) -> Fx {
-    if !matches!(cx.ins.op2, FPM_FLOOR | FPM_CEIL | FPM_TRUNC) || cx.is_phi(cx.a()) {
+    if !matches!(cx.ins.op2, FPM_FLOOR | FPM_CEIL | FPM_TRUNC | FPM_F32) || cx.is_phi(cx.a()) {
         return Fx::Next;
     }
     let left = cx.left();
     match left.op() {
-        IrOp::CONV if left.op2 == conv_mode(IrType::INT, IrType::FLT) => Fx::Ref(cx.a()),
+        IrOp::CONV if left.op2 == conv_mode(IrType::INT, IrType::FLT) && cx.ins.op2 != FPM_F32 => {
+            Fx::Ref(cx.a())
+        }
         IrOp::FPMATH if left.op2 == cx.ins.op2 => Fx::Ref(cx.a()),
         _ => Fx::Next,
     }
+}
+
+/// `F32UNPACK (F32PACK x) ==> FPMATH x f32`: binary32 rounding without the trip through raw
+/// bits (the pack's other uses keep it). No NaN canonicalization is lost: `x` is canonical
+/// (`FPM_F32`).
+fn f32_round_trip(cx: &mut Fold<'_>) -> Fx {
+    if cx.is_phi(cx.a()) {
+        return Fx::Next;
+    }
+    let x = cx.left().op1;
+    cx.set(IrOp::FPMATH, x, FPM_F32)
+}
+
+/// `F32PACK (FPMATH x f32) ==> F32PACK x`: rounding to binary32 twice rounds once.
+fn f32_pack_rounded(cx: &mut Fold<'_>) -> Fx {
+    let left = cx.left();
+    if cx.is_phi(cx.a()) || left.op2 != FPM_F32 {
+        return Fx::Next;
+    }
+    cx.set(IrOp::F32PACK, left.op1, 0)
+}
+
+/// `SELECT c (CARG x x) ==> x`; a condition that compares two constants, or one non-float
+/// value with itself, picks its value.
+fn select_known(cx: &mut Fold<'_>) -> Fx {
+    let pair = cx.right();
+    if pair.op1 == pair.op2 {
+        return Fx::Ref(pair.ref1());
+    }
+    let cond = cx.left();
+    let Some(predicate) = cond.op().predicate() else {
+        return Fx::Next;
+    };
+    if cx.is_phi(cx.a()) {
+        return Fx::Next;
+    }
+    let (x, y) = (cond.ref1(), cond.ref2());
+    let t = cx.ty_of(x);
+    let holds = if x == y && t != IrType::FLT {
+        matches!(predicate, IrOp::EQ | IrOp::LE)
+    } else if let (Some(a), Some(b)) = (cx.raw(x), cx.raw(y))
+        && t == cx.ty_of(y)
+    {
+        eval_cmp(predicate, t, a, b)
+    } else {
+        return Fx::Next;
+    };
+    Fx::Ref(if holds { pair.ref1() } else { pair.ref2() })
 }
 
 /// `(a o b) o a ==> a o b`, `(a o b) o b ==> a o b` for `BAND`/`BOR`.

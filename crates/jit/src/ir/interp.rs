@@ -14,7 +14,7 @@ use core::fmt;
 
 use crate::ir::field::FieldKind;
 use crate::ir::ops::{
-    DictProbeKind, FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, UNBOX_INTS, XLOAD_VALUE, XLOAD_WIDTH,
+    DictProbeKind, FPM_CEIL, FPM_F32, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, UNBOX_INTS, XLOAD_VALUE, XLOAD_WIDTH,
     conv_dst, conv_src,
 };
 use crate::ir::sunk::SunkTarget;
@@ -931,6 +931,10 @@ impl Machine<'_> {
             }
             op if let Some(predicate) = op.predicate() => u64::from(self.compare(predicate, ins)?),
             IrOp::CARG => 0,
+            IrOp::SELECT => {
+                let pair = self.buf.ins(ins.ref2());
+                self.val(if self.val(ins.ref1())? != 0 { pair.ref1() } else { pair.ref2() })?
+            }
             IrOp::FSQRT2 | IrOp::FDIV2 => self.paired(r, ins, false)?,
             IrOp::FHI => self.paired(ins.ref1(), self.buf.ins(ins.ref1()), true)?,
             op if op.is_call() => {
@@ -1220,6 +1224,7 @@ impl Machine<'_> {
                     FPM_CEIL => x.ceil(),
                     FPM_TRUNC => x.trunc(),
                     FPM_SQRT => x.sqrt(),
+                    FPM_F32 => f64::from(x as f32),
                     _ => return Err(error(r, "bad FPMATH function")),
                 };
                 Some(fr(y))

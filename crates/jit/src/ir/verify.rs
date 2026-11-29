@@ -836,6 +836,18 @@ impl Checker<'_> {
                     || "FDIV2 is flt of two CARG pairs of flt".to_owned(),
                 )
             }
+            IrOp::SELECT => {
+                let pair = self.buf.ins(ins.ref2());
+                ensure(
+                    a == IrType::BOOL
+                        && t != IrType::NIL
+                        && !ins.ref2().is_const()
+                        && pair.op() == IrOp::CARG
+                        && self.ty(pair.op1) == t
+                        && self.ty(pair.op2) == t,
+                    || format!("SELECT is a bool and a CARG pair of two {}", t.name()),
+                )
+            }
             IrOp::FHI => ensure(
                 t == IrType::FLT
                     && ins.op1 == r.0 - 1
@@ -849,7 +861,7 @@ impl Checker<'_> {
             IrOp::F32PACK => ensure(t == IrType::U32 && a == IrType::FLT, || "F32PACK needs flt -> u32".to_owned()),
             IrOp::F32UNPACK => ensure(t == IrType::FLT && a == IrType::U32, || "F32UNPACK needs u32 -> flt".to_owned()),
             IrOp::FPMATH => ensure(
-                t == IrType::FLT && a == IrType::FLT && ins.op2 <= crate::ir::ops::FPM_SQRT,
+                t == IrType::FLT && a == IrType::FLT && ins.op2 <= crate::ir::ops::FPM_F32,
                 || "FPMATH needs flt and a known function".to_owned(),
             ),
             // `i64`: a wide Python int (jit-ir.md §2.1).

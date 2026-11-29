@@ -58,8 +58,8 @@ use isa::x64::{
 };
 use crate::ir::ops::{
     DictProbeKind,
-    FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS, XLOAD_VALUE,
-    XLOAD_VOLATILE, XLOAD_WIDTH, conv_dst, conv_src,
+    FPM_CEIL, FPM_F32, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, SLOAD_TYPECHECK, UNBOX_INTS,
+    XLOAD_VALUE, XLOAD_VOLATILE, XLOAD_WIDTH, conv_dst, conv_src,
 };
 use crate::ir::types::box_bits;
 use crate::ir::{Field, FieldKind, IrBuf, IrIns, IrOp, IrRef, IrType, RID_SINK, RID_SUNK, RetAbi};
@@ -68,8 +68,8 @@ use crate::target::x64 as target;
 use isa::x64::{Avx, Bmi1, Bmi2, CpuFeatures, Fma, Lzcnt, Popcnt, RegMem, Sse41, forms};
 
 use super::arm64::{
-    fusable_i32_source, fusable_rotate, fusable_u32_source, fusable_value, implied_by_next_abc,
-    is_rounded,
+    fusable_f32_load, fusable_i32_source, fusable_rotate, fusable_u32_source, fusable_value,
+    implied_by_next_abc, is_rounded,
 };
 
 /// The scratch GPR.
@@ -106,8 +106,6 @@ const STEP_CALL: usize = 0;
 const BARRIER_CALL: usize = 1;
 /// The `rsp` offset of spill slot `s` is `8 * s`.
 const SPILL_BYTES: i32 = 8;
-/// Instructions scanned between a load and its fused use for memory conflicts.
-const FUSE_WINDOW: u16 = 64;
 
 /// Every XMM register by encoding.
 const XMMS: [Xmm; 16] = [
@@ -501,6 +499,14 @@ impl Backend for X64<'_> {
             }
             IrOp::F32UNPACK => {
                 let dst = cx.dest(r, FPRS)?;
+                if let Some(load) = fusable_f32_load(cx, ins.ref1()) {
+                    // `movss` straight from memory; the raw bits still need the NaN check.
+                    canonicalize_double(&mut cx.be.e, xmm(dst))?;
+                    cx.be.e.cvtss2sd_rr(xmm(dst), xmm(dst));
+                    let mem = mem_operand(cx, load.ref1(), GPRS)?;
+                    cx.be.e.movss_rm(xmm(dst), mem);
+                    return Ok(());
+                }
                 let src = cx.alloc1(ins.ref1(), GPRS)?;
                 // Only a directly forwarded pack proves canonical input bits.
                 let bits = cx.ir.ins(ins.ref1());
@@ -512,6 +518,7 @@ impl Backend for X64<'_> {
                 Ok(())
             }
             IrOp::FPMATH => fpmath(cx, r, ins),
+            IrOp::SELECT => select(cx, r, ins),
             IrOp::MULERR => mul_error(cx, r, ins),
             IrOp::FSQRT2 => sqrt_pair(cx, r, ins),
             IrOp::FDIV2 => div_pair(cx, r, ins),
@@ -1176,23 +1183,6 @@ fn dest_if_used(cx: &mut Cx<'_, '_>, r: IrRef) -> Result<Option<Reg>, AsmError> 
     }
 }
 
-/// True when nothing between `load` and the instruction being assembled may write the memory
-/// it reads (LuaJIT `noconflict`): no store, call, allocation or interpreter step.
-fn no_conflict(cx: &Cx<'_, '_>, load: IrRef) -> bool {
-    if cx.curins.0.saturating_sub(load.0) > FUSE_WINDOW {
-        return false;
-    }
-    let mut at = IrRef(load.0 + 1);
-    while at < cx.curins {
-        let op = cx.ir.op(at);
-        if op.info().side_effect() || op.is_call_point() {
-            return false;
-        }
-        at = IrRef(at.0 + 1);
-    }
-    true
-}
-
 /// The memory operand and width of an unchecked, nonvolatile load whose register contents
 /// are the raw bytes, zero-extended if narrow, with no conflicting write in between.
 fn fusable_load(
@@ -1248,7 +1238,7 @@ fn fusable_load(
     } else {
         matches!(base, IrType::I64 | IrType::U32 | IrType::U16 | IrType::U8)
     };
-    if !plain || !width_ok(width) || !no_conflict(cx, r) {
+    if !plain || !width_ok(width) || !cx.no_conflict(r) {
         return Ok(None);
     }
     let mem = if let Some(field) = field {
@@ -1947,9 +1937,16 @@ fn min_max(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     cx.left(dst, ins.ref1())
 }
 
-/// `floor`, `ceil`, `trunc` (SSE4.1 `roundsd`) and `sqrt`.
+/// `floor`, `ceil`, `trunc` (SSE4.1 `roundsd`), `sqrt` and `f32` (`cvtsd2ss` then
+/// `cvtss2sd`; a canonical NaN stays canonical, see `FPM_F32`).
 fn fpmath(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
     let dst = cx.dest(r, FPRS)?;
+    if ins.op2 == FPM_F32 {
+        let src = cx.alloc1(ins.ref1(), FPRS)?;
+        cx.be.e.cvtss2sd_rr(xmm(dst), xmm(dst));
+        cx.be.e.cvtsd2ss_rr(xmm(dst), xmm(src));
+        return Ok(());
+    }
     let src = fpr_src(cx, ins.ref1(), FPRS)?.at(&cx.be.e)?;
     let merge = match src {
         RegMem::Reg(src) => src,
@@ -1976,6 +1973,83 @@ fn fpmath(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
         forms::roundsd_xmm_xmmm64_imm8(&mut cx.be.e, sse41, xmm(dst), src, mode);
     }
     Ok(())
+}
+
+/// `SELECT c (CARG a b)`. The destination starts as one value and conditionally becomes the
+/// other on the flags of the condition: a `CMPEQ`/`CMPNE`/`CMPLT`/`CMPLE` nothing else needs
+/// is fused (its own `cmp`/`ucomisd`), any other `bool` is tested for nonzero. A float
+/// equality holds only with ZF set and PF clear, so it replaces on either `ne` or `p`.
+/// GPR values use `cmov`, floats a short branch around a `movaps`. The replacing value and
+/// the compare operands are allocated before any code is emitted, each kept from the
+/// allocations after it and from the destination (written before the compare reads them).
+fn select(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    let pair = cx.ir.ins(ins.ref2());
+    let (a, b) = (pair.ref1(), pair.ref2());
+    let fp = ins.t.is_fp();
+    let class = if fp { FPRS } else { GPRS };
+    let dst = cx.dest(r, class)?;
+    if a == b {
+        return cx.left(dst, a);
+    }
+    let cond = ins.ref1();
+    let fused = fusable_value(cx, cond).and_then(|c| Some((c, c.op().predicate()?)));
+    let float_cmp = fused.is_some_and(|(c, _)| cx.ir.ty(c.ref1()).is_fp());
+    // `dst = init`, then `dst = other` when either condition holds.
+    let (init, other, conds) = match fused {
+        Some((_, IrOp::EQ)) if float_cmp => (a, b, [Cond::Ne, Cond::P]),
+        Some((_, IrOp::NE)) if float_cmp => (b, a, [Cond::Ne, Cond::P]),
+        Some((_, op)) if float_cmp => (b, a, [fp_fail(op).1.invert(); 2]),
+        Some((_, op)) => (b, a, [int_fail(op, false).invert(); 2]),
+        None => (b, a, [Cond::Ne; 2]),
+    };
+    let src = cx.alloc1(other, class.without(dst))?;
+    let held = RegSet::EMPTY.with(dst).with(src);
+    enum Compare {
+        Fp(Xmm, FpSrc),
+        Int(Gpr, Src),
+        Test(Gpr),
+    }
+    let compare = match fused {
+        Some((cmp, op)) if float_cmp => {
+            let swap = fp_fail(op).0;
+            let (x, y) = if swap { (cmp.ref2(), cmp.ref1()) } else { (cmp.ref1(), cmp.ref2()) };
+            let left = cx.alloc1(x, FPRS.minus(held))?;
+            Compare::Fp(xmm(left), fpr_src(cx, y, FPRS.minus(held).without(left))?)
+        }
+        Some((cmp, _)) => {
+            let left = cx.alloc1(cmp.ref1(), GPRS.minus(held))?;
+            Compare::Int(gpr(left), gpr_src(cx, cmp.ref2(), GPRS.minus(held).without(left), true)?)
+        }
+        None => Compare::Test(gpr(cx.alloc1(cond, GPRS.minus(held))?)),
+    };
+    let e = &mut cx.be.e;
+    if fp {
+        // Program order: `j<c0> take; j<!c1> skip; take: movaps dst, src; skip:` (one
+        // `j<!c> skip` when both conditions are the same).
+        let skip = e.addr();
+        e.movaps_rr(xmm(dst), xmm(src));
+        if conds[0] == conds[1] {
+            e.jcc(conds[0].invert(), skip).map_err(asm_error)?;
+        } else {
+            let take = e.addr();
+            e.jcc(conds[1].invert(), skip).map_err(asm_error)?;
+            e.jcc(conds[0], take).map_err(asm_error)?;
+        }
+    } else {
+        e.cmov_rr(conds[0], Width::W64, gpr(dst), gpr(src));
+        if conds[1] != conds[0] {
+            e.cmov_rr(conds[1], Width::W64, gpr(dst), gpr(src));
+        }
+    }
+    match compare {
+        Compare::Fp(left, right) => match right.at(&cx.be.e)? {
+            RegMem::Reg(reg) => cx.be.e.ucomisd_rr(left, reg),
+            RegMem::Mem(mem) => cx.be.e.ucomisd_rm(left, mem),
+        },
+        Compare::Int(left, right) => alu(cx, Alu::Cmp, left, right),
+        Compare::Test(c) => cx.be.e.test_rr(Width::W32, c, c),
+    }
+    cx.left(dst, init)
 }
 
 /// `and`/`or`/`xor`, with an immediate or a fused load.

@@ -713,6 +713,72 @@ k K010 flt KFLT 0x0
 }
 
 #[test]
+fn binary32_round_trips_and_known_selects_fold() {
+    let consts = "k K004 int KINT 1
+k K006 int KINT 2
+k K008 flt KFLT 0x7ff8000000000000
+k K010 flt KFLT 0x3ff0000000000000
+";
+    // A pack/unpack pair is `FPMATH f32`; rounding twice and packing a rounded value round
+    // once. A select of one value is that value; a compare of constants (NaN ones included)
+    // or of one non-float value with itself picks a side; float self-compares stay (NaN).
+    let input = trace(
+        consts,
+        "0002 > flt SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 > int SLOAD #2 #0x1
+0005 u32 F32PACK 0002
+0006 flt F32UNPACK 0005
+0007 flt FPMATH 0006 f32
+0008 u32 F32PACK 0007
+0009 flt F32UNPACK 0008
+0010 nil CARG 0003 0004
+0011 bool CMPLT 0003 0004
+0012 nil CARG 0002 0002
+0013 flt SELECT 0011 0012
+0014 bool CMPLT K004 K006
+0015 int SELECT 0014 0010
+0016 bool CMPLE 0003 0003
+0017 int SELECT 0016 0010
+0018 bool CMPNE 0004 0004
+0019 int SELECT 0018 0010
+0020 bool CMPNE K008 K008
+0021 int SELECT 0020 0010
+0022 bool CMPLT K008 K010
+0023 int SELECT 0022 0010
+0024 bool CMPEQ 0002 0002
+0025 nil CARG 0006 0002
+0026 flt SELECT 0024 0025
+0027 int SELECT 0011 0010
+snap 0 ins 0028 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 0:0009 1:0013 2:0015 3:0017 4:0019 5:0021 6:0023 7:0026 8:0027 ]
+",
+    );
+    let expected = trace(
+        consts,
+        "0002 > flt SLOAD #0 #0x1
+0003 > int SLOAD #1 #0x1
+0004 > int SLOAD #2 #0x1
+0005 u32 F32PACK 0002
+0006 flt FPMATH 0002 f32
+0007 nil CARG 0003 0004
+0008 bool CMPLT 0003 0004
+0009 nil CARG 0002 0002
+0010 bool CMPLT K004 K006
+0011 bool CMPLE 0003 0003
+0012 bool CMPNE 0004 0004
+0013 bool CMPNE K008 K008
+0014 bool CMPLT K008 K010
+0015 bool CMPEQ 0002 0002
+0016 nil CARG 0006 0002
+0017 flt SELECT 0015 0016
+0018 int SELECT 0008 0007
+snap 0 ins 0019 pc 1 top 16 depth 0 flags 0 count 0 mcofs 0 [ 0:0006 1:0002 2:0003 3:0003 4:0004 5:0003 6:0004 7:0017 8:0018 ]
+",
+    );
+    check(&input, &expected);
+}
+
+#[test]
 fn wrapping_arithmetic_and_bitwise_identities() {
     let consts = "k K004 i64 KI64 3
 k K006 i64 KI64 5

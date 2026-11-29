@@ -530,7 +530,23 @@ impl<B: Backend> Asm<'_, B> {
         let i = self.hoisted.words.binary_search_by_key(&word, |&(bits, _)| bits).ok()?;
         Some(self.hoisted.words[i].1)
     }
+
+    /// True when nothing between `load` and the instruction being assembled may write the
+    /// memory it reads (LuaJIT `noconflict`): no store, call, allocation or interpreter
+    /// step, within [`FUSE_WINDOW`] instructions. A fused load then reads the same value.
+    pub(crate) fn no_conflict(&self, load: IrRef) -> bool {
+        if self.curins.0.saturating_sub(load.0) > FUSE_WINDOW {
+            return false;
+        }
+        (load.0 + 1..self.curins.0).all(|at| {
+            let op = self.ir.op(IrRef(at));
+            !op.info().side_effect() && !op.is_call_point()
+        })
+    }
 }
+
+/// Instructions scanned between a load and its fused use for memory conflicts.
+const FUSE_WINDOW: u16 = 64;
 
 /// True when `ins` must be assembled even if nothing uses its result.
 const fn side_effect(op: IrOp, t: IrType) -> bool {
