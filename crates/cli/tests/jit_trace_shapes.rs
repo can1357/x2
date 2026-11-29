@@ -128,9 +128,11 @@ fn retyped(log: &str) -> Vec<&str> {
 #[test]
 fn a_loop_whose_accumulator_changed_type_is_retrained() {
     let program = data!("jit_shape_retyped.js");
-    // Fibonacci leaves the immediate-int range before the default JS warmup. This
-    // check requires installing an integer trace first, not tracing an already-wide sum.
-    let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-hotloop=56", "--jit-dump=trace"], program);
+    // Fibonacci leaves the immediate-int range soon after the JS warmup, and at the default
+    // threshold a loop's first trip in its code's first activation waits longer still. This
+    // check requires installing an integer trace first, not tracing an already-wide sum: a
+    // chosen threshold records at the trip.
+    let (_, log) = run(&["--jit=on", "--baseline=on", "--jit-hotloop=50", "--jit-dump=trace"], program);
     assert_eq!(retyped(&log).len(), 3, "one retraining per loop:\n{log}");
     let mut lines = log.lines();
     while lines.any(|line| line.contains("a loop-carried slot changed type (penalty)")) {

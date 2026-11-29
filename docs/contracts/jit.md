@@ -574,6 +574,16 @@ and `-m`, `exec` of source in any namespace, `importlib.reload`, an embedder's m
 recordings and installed 36 traces, 54 M of its 624 M instructions (w43-linux), none of them
 now; a loop that runs past 4056 passes during an import is traced.
 
+**A JavaScript loop's first trip waits.** Under the baseline tier, at the default
+`--jit-hotloop` and without `--jit-stress`, the first trip of a JavaScript root loop's anchor
+in its code's first activation (one `ENTER` since the code's counters were armed) parks it
+for `FIRST_TRIP_EDGES` (1000) more back edges instead of recording
+(`Engine::waits_first_trip`, the event `wait at pc N: first trip`); its next trip records as
+usual. The trip itself still installs the baseline floor and enters a numeric region. A
+recording and its machine code cost as much as thousands of baseline iterations: a driver
+loop of 192 passes in code compiled afresh for each run of a benchmark recorded two traces,
+about 4 M instructions a run, none now. Nests and side traces do not wait.
+
 - Trips of an anchor that has no trace, is not blacklisted, while not inhibited, go to the
   registered `TraceCompiler` (`Engine::set_compiler`: `start`, `record_sink`, `abort`,
   `report_roots`, `as_any`; `jit::install` registers the recorder `record::TraceRecorder`). An

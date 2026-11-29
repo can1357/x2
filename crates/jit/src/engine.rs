@@ -601,6 +601,10 @@ pub const IMPORT_TRIP_EDGES: u16 = 1000;
 /// that runs this long at import time is no initialisation loop.
 pub const IMPORT_TRIP_WAITS: u8 = 4;
 
+/// Back edges a JavaScript loop header waits after its first hot count before it records
+/// ([`Engine::waits_first_trip`]).
+pub const FIRST_TRIP_EDGES: u16 = 1000;
+
 /// The modelled run time below which a root-trace entry is a *short run*, in nanoseconds.
 ///
 /// Run times are never measured with a clock (the engine's decisions must not depend on the
@@ -878,6 +882,8 @@ pub(crate) struct State {
     pub(crate) watched: WordMap<usize, usize>,
     /// Trips each anchor made while a module was being imported ([`IMPORT_TRIP_WAITS`]).
     pub(crate) import_waits: WordMap<usize, u8>,
+    /// Loop anchors whose first trip waited ([`FIRST_TRIP_EDGES`]).
+    pub(crate) first_waits: HashSet<usize, BuildHasherDefault<WordHasher>>,
     /// The heap's allocation clock at each paced anchor's last trip or arming, by anchor
     /// address ([`TRIP_WINDOW_BYTES`]).
     pub(crate) trip_clock: WordMap<usize, u64>,
@@ -1102,6 +1108,7 @@ impl Engine {
                 left: WordMap::default(),
                 watched: WordMap::default(),
                 import_waits: WordMap::default(),
+                first_waits: HashSet::default(),
                 trip_clock: WordMap::default(),
                 mcode: None,
                 mcode_failed: false,
@@ -2475,7 +2482,10 @@ impl Engine {
             self.park(start.code, start.kind, start.anchor, u16::MAX);
             return;
         }
-        if self.waits_for_import(vm, start) || !self.trips_in_window(vm, start) {
+        if self.waits_for_import(vm, start)
+            || self.waits_first_trip(vm, start)
+            || !self.trips_in_window(vm, start)
+        {
             return;
         }
         self.count(|stats| &mut stats.starts);
@@ -2523,6 +2533,40 @@ impl Engine {
             "wait at pc {}: a module is being imported",
             start.anchor
         ));
+        true
+    }
+
+    /// Whether the first trip of a JavaScript root loop waits instead of recording: its anchor
+    /// is parked for [`FIRST_TRIP_EDGES`] more back edges and records at its next trip.
+    ///
+    /// A recording and its machine code cost about as much as thousands of iterations of the
+    /// baseline code that runs the loop meanwhile, so a loop that stops within a thousand more
+    /// passes (a program's set-up, a driver loop in code compiled afresh) is never recorded,
+    /// while a loop that runs long or often loses a thousand iterations. The trip has already
+    /// installed the baseline floor and tried a numeric region. Only in the code's first
+    /// activation (a function called again runs its loops' traces at once), for JavaScript code
+    /// under the baseline tier at the default `--jit-hotloop` (a chosen threshold keeps its
+    /// meaning), and not for a nest, which an inner loop's own trip handed over.
+    fn waits_first_trip(&self, vm: &VmThread, start: &TraceStart) -> bool {
+        // Entries since the code's counters were armed: `ENTER` counts the entry counter down
+        // in the interpreter and in baseline code alike.
+        let armed = vm::hot::scaled(vm, vm::hot::rearm(vm.config(), false));
+        // SAFETY: the code of a tripping anchor has its K block, whose header holds the counter.
+        let entries = armed.wrapping_sub(unsafe { *start.code.entry_counter() });
+        if start.kind != AnchorKind::Loop
+            || start.parent.is_some()
+            || start.nest
+            || entries > 1
+            || self.baseline.is_none()
+            || self.options.stress
+            || !start.code.has_flags(compiler::CodeFlags::JS)
+            || vm.config().jit_hotloop != vm::state::DEFAULT_JIT_HOTLOOP
+            || !self.state.borrow_mut().first_waits.insert(start.pc.addr())
+        {
+            return false;
+        }
+        self.park(start.code, start.kind, start.anchor, vm::hot::scaled(vm, FIRST_TRIP_EDGES));
+        self.dump_trace(format_args!("wait at pc {}: first trip", start.anchor));
         true
     }
 
