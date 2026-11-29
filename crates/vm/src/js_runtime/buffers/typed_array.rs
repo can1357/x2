@@ -942,7 +942,18 @@ fn index_search(rt: &mut Rt, this: Value, args: &[Value], mode: Search) -> PyRes
     if start >= limit {
         return Ok(not_found);
     }
-    let found = if let Some(byte) = needle.byte(kind) {
+    let found = if kind == ElemKind::I32 && mode != Search::LastIndexOf
+        && let Needle::Number(number) = needle && array.core.cell.get().can_compare()
+    {
+        let word = number as i32;
+        if f64::from(word) != number {
+            return Ok(not_found);
+        }
+        // SAFETY: the post-coercion window is in bounds, the cell is private and
+        // unexported, and no guest code runs during the scan. Byte arrays need no alignment.
+        let words = unsafe { slice::from_raw_parts(data.cast::<[u8; 4]>().add(start), limit - start) };
+        buffer::position_i32(words, word).map(|offset| start + offset)
+    } else if let Some(byte) = needle.byte(kind) {
         // SAFETY: `start..limit` lies inside the live span; no guest code runs while the
         // slice exists.
         let bytes = unsafe { slice::from_raw_parts(data.add(start), limit - start) };
