@@ -28,6 +28,7 @@ impl Printer<'_> {
     // Group operators rather than depending on the original spelling. Never group a
     // member/call spine until its OptionalChain boundary: a?.b.c is not (a?.b).c.
     pub(super) fn expr(&mut self, expr: &Expr<'_>) {
+        if self.link_define(expr) { return; }
         match expr {
             Expr::Null(_) => self.put("null"), Expr::Undefined(_) => self.put("undefined"),
             Expr::Bool(b,_) => self.put(if *b { "true" } else { "false" }),
@@ -68,6 +69,8 @@ impl Printer<'_> {
             }
             Expr::Update { op, arg, prefix, .. } => {
                 let op = if *op == UpdateOp::Inc { "++" } else { "--" };
+                if let Expr::Ident(name, span) = arg { self.link_write(name, *span); }
+                else { self.link_write_expr(arg); }
                 self.put("("); if *prefix { self.put(op); } self.expr(arg); if !*prefix { self.put(op); } self.put(")");
             }
             Expr::Binary { op, left, right, .. } => self.infix(left, binary(*op), right),
@@ -77,7 +80,8 @@ impl Printer<'_> {
             }
             Expr::Assign { op, left, right, .. } => {
                 self.put("("); match left {
-                    AssignTarget::Ident(n,pos) => self.reference(n,*pos), AssignTarget::Member(e) => self.expr(e),
+                    AssignTarget::Ident(n,pos) => { self.link_write(n,*pos); self.reference(n,*pos); }
+                    AssignTarget::Member(e) => { self.link_write_expr(e); self.expr(e); }
                     AssignTarget::Pattern(p) => self.pattern(p,true),
                 } self.put(" ");
                 if let Some(op) = op.binary() { self.put(binary(op)); } else if let Some(op) = op.logical() { self.put(logical(op)); }
@@ -97,6 +101,7 @@ impl Printer<'_> {
                 }
             }
             Expr::Call { callee, args, optional, .. } => {
+                self.link_require(callee, args);
                 let init = self.super_init.filter(|_| matches!(callee, Expr::Super(_)));
                 if init.is_some() { self.put("("); }
                 self.expr(callee); if *optional { self.put("?."); } self.args(args);
@@ -113,9 +118,13 @@ impl Printer<'_> {
             Expr::Yield { arg, delegate, .. } => { self.put(if *delegate { "(yield*" } else { "(yield" });
                 if let Some(e) = arg { self.put(" "); self.expr(e); } self.put(")"); }
             Expr::OptionalChain(e,_) => { self.put("("); self.expr(e); self.put(")"); }
-            Expr::NewTarget(_) => self.put("new.target"), Expr::ImportMeta(_) => self.put("import.meta"),
-            Expr::ImportCall(source,opts,_) => { self.put("import("); self.expr(source); if let Some(opts) = opts {
-                self.put(", "); self.expr(opts); } self.put(")"); }
+            Expr::NewTarget(_) => self.put("new.target"),
+            Expr::ImportMeta(_) => { self.link_import_meta(); self.put("import.meta"); }
+            Expr::ImportCall(source,opts,_) => {
+                self.link_dynamic(source);
+                self.put("import("); self.expr(source); if let Some(opts) = opts {
+                    self.put(", "); self.expr(opts); } self.put(")");
+            }
             Expr::PrivateIn { name, right, .. } => { self.put("(#"); self.put(name); self.put(" in "); self.expr(right); self.put(")"); }
         }
     }

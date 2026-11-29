@@ -14,6 +14,7 @@ import { Buffer } from "node:buffer";
 import { randomUUIDv5, randomUUIDv7 } from "internal:crypto/random";
 import { codedError } from "internal:errors";
 import { Archive } from "internal:bun/archive";
+import { build } from "internal:bun/build";
 import {
 	deflateSync, gunzipSync, gzipSync, inflateSync,
 	zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync,
@@ -171,7 +172,7 @@ function getMain(): unknown {
 }
 
 export {
-	$, Archive, Cookie, CookieMap, CryptoHasher, deepEquals, deflateSync,
+	$, Archive, build, Cookie, CookieMap, CryptoHasher, deepEquals, deflateSync,
 	escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, Image, inflateSync,
 	JSONL, markdown, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
 	resolveSync, secrets, semver, serve, sha, SHA1, SHA256, spawn, spawnSync,
@@ -199,6 +200,7 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["YAML", value(true, true, YAML)],
 	["Transpiler", value(true, true, Transpiler)],
 	["argv", value(true, true, argv)],
+	["build", value(true, true, build)],
 	["cwd", value(true, false, cwd)],
 	["color", value(true, true, color)],
 	["deepEquals", value(true, true, deepEquals)],

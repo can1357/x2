@@ -17,6 +17,16 @@ type Dynamic = any;
 /** The key that lets `create` through the constructor's guard. */
 const token = Symbol("ResolveMessage");
 
+export interface DiagnosticPosition {
+	lineText: string;
+	file: string;
+	namespace: string;
+	line: number;
+	column: number;
+	length: number;
+	offset: number;
+}
+
 /** The fields of one message. */
 interface Fields {
 	message: string;
@@ -26,6 +36,7 @@ interface Fields {
 	importKind: string;
 	requireStack: string[] | undefined;
 	stack: string | undefined;
+	position: DiagnosticPosition | null;
 }
 
 /** `Cannot find module 'x' from 'referrer'`: the line Bun's log prints for the failure. */
@@ -66,8 +77,7 @@ export class ResolveMessage {
 	}
 
 	get column(): number {
-		of(this);
-		return 0;
+		return of(this).position?.column ?? 0;
 	}
 
 	get importKind(): string {
@@ -80,8 +90,7 @@ export class ResolveMessage {
 	}
 
 	get line(): number {
-		of(this);
-		return 0;
+		return of(this).position?.line ?? 0;
 	}
 
 	get message(): string {
@@ -92,9 +101,8 @@ export class ResolveMessage {
 		of(this).message = String(value);
 	}
 
-	get position(): null {
-		of(this);
-		return null;
+	get position(): DiagnosticPosition | null {
+		return of(this).position;
 	}
 
 	get referrer(): string {
@@ -122,7 +130,7 @@ export class ResolveMessage {
 		const f = of(this);
 		return {
 			name: "ResolveMessage",
-			position: null,
+			position: f.position,
 			message: f.message,
 			level: "error",
 			specifier: f.specifier,
@@ -172,8 +180,9 @@ export function create(
 	referrer: string,
 	importKind: string,
 	requireStack?: string[],
+	position: DiagnosticPosition | null = null,
 ): ResolveMessage {
-	return new ResolveMessage(token, { message, code, specifier, referrer, importKind, requireStack, stack: undefined });
+	return new ResolveMessage(token, { message, code, specifier, referrer, importKind, requireStack, stack: undefined, position });
 }
 
 export default ResolveMessage;

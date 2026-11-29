@@ -19,6 +19,7 @@ const EXPORTS: &[(&str, &str, &str)] = &[
     ("Bun", "internal:bun/bun", "default"),
     ("AbortSignal", "internal:event-target", "AbortSignal"),
     ("Blob", "internal:web", "Blob"),
+    ("BuildMessage", "internal:bun/build", "BuildMessage"),
     ("Buffer", "node:buffer", "Buffer"),
     ("ByteLengthQueuingStrategy", "internal:web", "ByteLengthQueuingStrategy"),
     ("CloseEvent", "internal:event-target", "CloseEvent"),
@@ -65,12 +66,10 @@ const EXPORTS: &[(&str, &str, &str)] = &[
     ("process", "node:process", "default"),
 ];
 
-/// The attributes of the host global `binding`: `Bun` is read-only, enumerable and
-/// non-configurable, as in Bun; the others are writable, non-enumerable and configurable.
-/// A pending global has them before its module loads.
+/// The attributes of a host global before and after its module loads.
 fn attributes(binding: &str) -> properties::Attributes {
     let host = binding != "Bun";
-    properties::Attributes { writable: host, enumerable: !host, configurable: host }
+    properties::Attributes { writable: host, enumerable: matches!(binding, "Bun" | "BuildMessage"), configurable: host }
 }
 
 fn index(key: Value) -> Option<usize> {

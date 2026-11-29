@@ -70,6 +70,44 @@ impl Kind {
     }
 }
 
+/// The build targets' distinct package conditions and main fields.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BuildTarget { Browser, Node, Bun }
+
+#[derive(Clone, Copy)]
+struct Request<'a> {
+    kind: Kind,
+    build: Option<(BuildTarget, &'a str)>,
+}
+
+impl Request<'_> {
+    const fn extensions(self) -> &'static [&'static str] { self.kind.extensions() }
+
+    fn condition(self, name: &str) -> bool {
+        if name == "default" { return true; }
+        if let Some((target, extra)) = self.build {
+            if extra.split('\0').any(|condition| !condition.is_empty() && condition == name) { return true; }
+            match name {
+                "import" => self.kind == Kind::Import,
+                "require" => self.kind == Kind::Require,
+                "browser" | "module" => target == BuildTarget::Browser,
+                "node" => target != BuildTarget::Browser,
+                "bun" => target == BuildTarget::Bun,
+                _ => false,
+            }
+        } else { self.kind.conditions().contains(&name) }
+    }
+
+    const fn main_fields(self) -> &'static [&'static str] {
+        match self.build {
+            Some((BuildTarget::Browser, _)) => &["browser", "module", "main"],
+            Some((BuildTarget::Node, _)) => &["main", "module"],
+            Some((BuildTarget::Bun, _)) => &["module", "main", "jsnext:main"],
+            None => &MAIN_FIELDS,
+        }
+    }
+}
+
 /// Bun's `MAIN_FIELD_EXTENSION_ORDER`, for the file a package's `"main"` names.
 const MAIN_FIELD_EXTENSIONS: &[&str] = &[".js", ".cjs", ".cts", ".tsx", ".ts", ".jsx", ".json"];
 /// The main fields of Bun's own target, in order.
@@ -397,9 +435,9 @@ pub(crate) fn resolve(specifier: &str, dir: impl FnOnce() -> String, kind: Kind)
     if let Some(resolved) = lock(&PATHS).get(dir.as_str()).and_then(|cache| cache[kind as usize].get(specifier)) {
         return Ok(resolved.clone());
     }
-    let mut found = resolve_from(&mut Probes::default(), specifier, &dir, kind);
+    let mut found = resolve_from(&mut Probes::default(), specifier, &dir, Request { kind, build: None });
     if matches!(found, Err(Failure::ModuleNotFound | Failure::PackageNotFound(_))) {
-        found = resolve_from(&mut Probes::retry(), specifier, &dir, kind);
+        found = resolve_from(&mut Probes::retry(), specifier, &dir, Request { kind, build: None });
     }
     if let Ok(resolved @ Resolved::File(_)) = &found {
         let mut paths = lock(&PATHS);
@@ -412,19 +450,36 @@ pub(crate) fn resolve(specifier: &str, dir: impl FnOnce() -> String, kind: Kind)
     found
 }
 
+/// Build package selection does not use the runtime's sticky path cache. A build
+/// can select a different condition set or observe changed package metadata.
+pub(super) fn resolve_build(
+    specifier: &str, dir: &str, kind: Kind, target: BuildTarget, conditions: &str,
+) -> Result<Resolved, Failure> {
+    if let Some(name) = builtin(specifier)
+        && !name.starts_with("x2:")
+        && (!is_package_override(name) || target == BuildTarget::Bun && library_specifier(name).is_some())
+    {
+        return Ok(Resolved::Builtin(name));
+    }
+    if specifier.starts_with("node:") {
+        return Err(Failure::UnknownBuiltin);
+    }
+    resolve_from(&mut Probes::retry(), specifier, dir, Request { kind, build: Some((target, conditions)) })
+}
+
 /// [`resolve`] of a specifier resolved against the absolute directory `dir`.
-fn resolve_from(pass: &mut Probes, specifier: &str, dir: &str, kind: Kind) -> Result<Resolved, Failure> {
+fn resolve_from(pass: &mut Probes, specifier: &str, dir: &str, kind: Request<'_>) -> Result<Resolved, Failure> {
     if let Some(rest) = specifier.strip_prefix("file://") {
         let path = normalize(&file_url_path(rest).ok_or(Failure::InvalidUrl("Cannot resolve invalid file URL"))?);
         return load_as_file_or_directory(pass, &path, kind).map(Resolved::File).ok_or(Failure::ModuleNotFound);
     }
     if specifier.starts_with('/') {
-        if let Some(found) = super::tsconfig::resolve_in(pass, dir, specifier, tsconfig_kind(kind)) {
+        if let Some(found) = super::tsconfig::resolve_in(pass, dir, specifier, tsconfig_kind(kind.kind)) {
             return Ok(Resolved::File(found));
         }
         let path = normalize(specifier);
         return load_as_file_or_directory(pass, &path, kind)
-            .or_else(|| load_python(pass, &path))
+            .or_else(|| kind.build.is_none().then(|| load_python(pass, &path)).flatten())
             .map(Resolved::File)
             .ok_or(Failure::ModuleNotFound);
     }
@@ -434,14 +489,14 @@ fn resolve_from(pass: &mut Probes, specifier: &str, dir: &str, kind: Kind) -> Re
             joined.push('/');
         }
         return load_as_file_or_directory(pass, &joined, kind)
-            .or_else(|| load_python(pass, &joined))
+            .or_else(|| kind.build.is_none().then(|| load_python(pass, &joined)).flatten())
             .map(Resolved::File)
             .ok_or(Failure::ModuleNotFound);
     }
     if specifier.starts_with('#') {
         return resolve_package_import(pass, specifier, dir, kind);
     }
-    if let Some(found) = super::tsconfig::resolve_in(pass, dir, specifier, tsconfig_kind(kind)) {
+    if let Some(found) = super::tsconfig::resolve_in(pass, dir, specifier, tsconfig_kind(kind.kind)) {
         return Ok(Resolved::File(found));
     }
     resolve_bare(pass, specifier, dir, kind).map(Resolved::File)
@@ -480,7 +535,7 @@ pub(crate) fn split_package(specifier: &str) -> Option<(&str, String)> {
 }
 
 /// A bare specifier: self-reference, then the `node_modules` folders from `dir` up.
-fn resolve_bare(pass: &mut Probes, specifier: &str, dir: &str, kind: Kind) -> Result<String, Failure> {
+fn resolve_bare(pass: &mut Probes, specifier: &str, dir: &str, kind: Request<'_>) -> Result<String, Failure> {
     let Some((name, subpath)) = split_package(specifier) else {
         return Err(Failure::PackageNotFound(specifier.to_owned()));
     };
@@ -517,7 +572,7 @@ fn resolve_bare(pass: &mut Probes, specifier: &str, dir: &str, kind: Kind) -> Re
 }
 
 /// `Some(None)` means `exports` explicitly prevents any fallback to an outer package.
-fn resolve_installed(pass: &mut Probes, package_dir: &str, subpath: &str, kind: Kind) -> Option<Option<String>> {
+fn resolve_installed(pass: &mut Probes, package_dir: &str, subpath: &str, kind: Request<'_>) -> Option<Option<String>> {
     if let Some(package) = package_json(pass, package_dir)
         && let Some(exports) = &package.exports
     {
@@ -531,7 +586,7 @@ fn resolve_installed(pass: &mut Probes, package_dir: &str, subpath: &str, kind: 
 }
 
 /// `#name` through the `imports` of the nearest `package.json` above `dir`.
-fn resolve_package_import(pass: &mut Probes, specifier: &str, dir: &str, kind: Kind) -> Result<Resolved, Failure> {
+fn resolve_package_import(pass: &mut Probes, specifier: &str, dir: &str, kind: Request<'_>) -> Result<Resolved, Failure> {
     let missing = || Failure::PackageNotFound(specifier.to_owned());
     if specifier == "#" || specifier.starts_with("#/") {
         return Err(missing());
@@ -554,7 +609,7 @@ fn resolve_package_import(pass: &mut Probes, specifier: &str, dir: &str, kind: K
 }
 
 /// The file `exports` of the package at `package_dir` maps `subpath` (`.` or `./x`) to.
-fn resolve_exports(pass: &mut Probes, package_dir: &str, subpath: &str, exports: &Json, kind: Kind) -> Option<String> {
+fn resolve_exports(pass: &mut Probes, package_dir: &str, subpath: &str, exports: &Json, kind: Request<'_>) -> Option<String> {
     let keyed = matches!(exports, Json::Object(entries) if entries.iter().any(|(key, _)| key.starts_with('.')));
     let target = if subpath == "." {
         let main = if keyed { exports.get(".")? } else { exports };
@@ -600,7 +655,7 @@ enum Target {
 }
 
 /// `PACKAGE_IMPORTS_EXPORTS_RESOLVE`: `key` against the keys of the object `map`.
-fn resolve_map(package_dir: &str, key: &str, map: &Json, imports: bool, kind: Kind) -> Target {
+fn resolve_map(package_dir: &str, key: &str, map: &Json, imports: bool, kind: Request<'_>) -> Target {
     let Json::Object(entries) = map else { return Target::Invalid };
     if !key.ends_with('/') && !key.contains('*')
         && let Some(target) = map.get(key)
@@ -634,7 +689,7 @@ fn resolve_map(package_dir: &str, key: &str, map: &Json, imports: bool, kind: Ki
 }
 
 /// `PACKAGE_TARGET_RESOLVE` of `target` with the matched `subpath`.
-fn resolve_target(package_dir: &str, target: &Json, subpath: &str, pattern: bool, imports: bool, kind: Kind) -> Target {
+fn resolve_target(package_dir: &str, target: &Json, subpath: &str, pattern: bool, imports: bool, kind: Request<'_>) -> Target {
     match target {
         Json::String(text) => {
             if !pattern && !subpath.is_empty() && !text.ends_with('/') {
@@ -665,7 +720,7 @@ fn resolve_target(package_dir: &str, target: &Json, subpath: &str, pattern: bool
         }
         Json::Object(entries) => {
             for (condition, value) in entries {
-                if condition == "default" || kind.conditions().contains(&condition.as_str()) {
+                if kind.condition(condition) {
                     match resolve_target(package_dir, value, subpath, pattern, imports, kind) {
                         Target::Undefined => {}
                         other => return other,
@@ -697,7 +752,7 @@ fn resolve_target(package_dir: &str, target: &Json, subpath: &str, pattern: bool
 /// The file an `exports`/`imports` target path names: the exact file; for a wildcard or
 /// folder match also the extension probes and `.js` → `.ts` rewrites (and, for a folder
 /// match, a directory).
-fn finish_target(pass: &mut Probes, path: &str, exactness: Exactness, kind: Kind) -> Option<String> {
+fn finish_target(pass: &mut Probes, path: &str, exactness: Exactness, kind: Request<'_>) -> Option<String> {
     let path = percent_decode(path)?;
     if path.ends_with('/') {
         return (exactness == Exactness::Inexact).then(|| load_as_directory(pass, &path, kind)).flatten();
@@ -779,7 +834,7 @@ fn file_url_path(rest: &str) -> Option<String> {
 // ---------------------------------------------------------------------------------------------
 
 /// A path probed as a file, then (or only, with a trailing `/`) as a directory.
-fn load_as_file_or_directory(pass: &mut Probes, path: &str, kind: Kind) -> Option<String> {
+fn load_as_file_or_directory(pass: &mut Probes, path: &str, kind: Request<'_>) -> Option<String> {
     if !path.ends_with('/')
         && let Some(found) = load_as_file(pass, path, kind.extensions())
     {
@@ -819,17 +874,17 @@ fn load_python(pass: &mut Probes, path: &str) -> Option<String> {
 }
 
 /// A directory: its `package.json` main fields, then its `index` file.
-fn load_as_directory(pass: &mut Probes, dir: &str, kind: Kind) -> Option<String> {
+fn load_as_directory(pass: &mut Probes, dir: &str, kind: Request<'_>) -> Option<String> {
     let dir = dir.trim_end_matches('/');
     let dir = if dir.is_empty() { "/" } else { dir };
     if let Some(package) = package_json(pass, dir) {
-        for key in MAIN_FIELDS {
+        for &key in kind.main_fields() {
             let Some(field) = package.main_fields.iter().find(|(name, _)| name == key).map(|(_, value)| value) else {
                 continue;
             };
             let extensions = if key == "main" { MAIN_FIELD_EXTENSIONS } else { kind.extensions() };
             let Some(found) = load_main_field(pass, dir, field, extensions) else { continue };
-            if key == "main" {
+            if kind.build.is_some() || key == "main" {
                 return Some(found);
             }
             // Bun's `auto_main` for the runtime: `main` (or an implicit `index`) wins over
@@ -907,9 +962,8 @@ fn parse_package(bytes: &[u8]) -> Option<Arc<Package>> {
                         _ => None,
                     })
                     .collect(),
-                main_fields: MAIN_FIELDS
-                    .iter()
-                    .filter_map(|&key| text(key).map(|value| (key.to_owned(), value)))
+                main_fields: MAIN_FIELDS.into_iter().chain(["browser"])
+                    .filter_map(|key| text(key).map(|value| (key.to_owned(), value)))
                     .collect(),
             })
         })

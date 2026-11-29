@@ -124,14 +124,28 @@ export class BlobInternal {
 }
 
 let blobOf: (value: unknown) => BlobInternal | undefined;
+let wrapperBlobOf: (value: unknown) => BlobInternal | undefined;
 
 function isObject(value: unknown): value is object {
 	return (typeof value === "object" && value !== null) || typeof value === "function";
 }
 
-/** The internal record of a `Blob` (or `File`), or `undefined`. */
+/** The byte backing of a Blob, File, or another object that carries Blob data. */
 export function blobInternal(value: unknown): BlobInternal | undefined {
-	return blobOf(value);
+	return blobOf(value) ?? wrapperBlobOf(value);
+}
+
+/** Holds Blob bytes for an object with a separate public prototype. */
+export class BlobBacked {
+	#blob: BlobInternal;
+
+	static {
+		wrapperBlobOf = value => isObject(value) && #blob in value ? value.#blob : undefined;
+	}
+
+	constructor(bytes: Uint8Array, type: string) {
+		this.#blob = blobOf(createBlob(bytes, type))!;
+	}
 }
 
 /** Whether `value` is a `Blob` (or `File`). */
@@ -187,7 +201,7 @@ function collectParts(sequence: Dynamic): { parts: Part[]; size: number } {
 	for (let i = 0; i < sequence.length; i++) {
 		const element = sequence[i];
 		if (element === undefined || element === null) continue;
-		const blob = blobOf(element);
+		const blob = blobInternal(element);
 		if (blob !== undefined) {
 			// Bun preserves a lone disk store, but only in-memory bytes participate in joins.
 			if (blob.parts.length === 1 && blob.parts[0].store.kind === "file" && sequence.length !== 1) continue;

@@ -11,15 +11,24 @@ impl Printer<'_> {
     }); }
     fn vars(&mut self, kind: VarKind, decls: &[VarDeclarator<'_>]) {
         self.var_kind(kind);
-        for (i,d) in decls.iter().enumerate() { self.comma(i); self.pattern(&d.pat,false); self.init(d.init.as_ref()); }
+        for (i,d) in decls.iter().enumerate() { self.comma(i); self.pattern(&d.pat,false); self.binding_init(&d.pat,d.init.as_ref()); }
     }
     fn test(&mut self, expr: &Expr<'_>) { self.put("("); self.expr(expr); self.put(") "); }
-    fn stmt(&mut self, stmt: &Stmt<'_>) {
+    pub(super) fn stmt(&mut self, stmt: &Stmt<'_>) {
         match stmt {
             Stmt::Block(s,_) => self.block(s), Stmt::Empty(_) => self.put(";"), Stmt::Debugger(_) => self.put("debugger;"),
             Stmt::VarDecl { kind, decls, .. } => { self.vars(*kind,decls); self.put(";"); }
-            Stmt::FuncDecl(f) => self.function(Some(f.name),f.params,f.body,f.is_async,f.is_generator),
-            Stmt::ClassDecl(c) => self.class(Some(c.name),c.super_class,c.members),
+            Stmt::FuncDecl(f) => {
+                if !self.link_function(f.name, f.span, f.params, f.body, f.is_async, f.is_generator) {
+                    self.function(Some(f.name),f.params,f.body,f.is_async,f.is_generator);
+                }
+            }
+            Stmt::ClassDecl(c) => {
+                if self.is_linked(self.table.decls.get(c.span.start)) {
+                    self.put("let "); self.declaration(c.name, c.span); self.put(" = ");
+                    self.class(Some(c.name),c.super_class,c.members); self.put(";");
+                } else { self.class(Some(c.name),c.super_class,c.members); }
+            }
             Stmt::EnumDecl { .. } | Stmt::NamespaceDecl { .. } => self.ts_object(stmt,false),
             Stmt::Export(decl,span) => self.export(decl,*span), Stmt::Import(decl) => self.import(decl),
             Stmt::Expr(e,span) => {
@@ -122,7 +131,7 @@ impl Printer<'_> {
         let (Stmt::EnumDecl { name, span, .. } | Stmt::NamespaceDecl { name, span, .. }) = stmt else { unreachable!() };
         let id = self.table.decls.at(span.start);
         if self.objects.insert(id) && matches!(self.table.bindings[id].kind, BindKind::Enum | BindKind::Namespace) {
-            self.put("var "); self.put(name); self.put(";\n");
+            self.put("var "); self.declaration(name, *span); self.put(";\n");
         }
         if export && self.exported_objects.insert(id) { self.put("export { "); self.put(name); self.put(" };\n"); }
         self.put("(function (");
@@ -179,7 +188,7 @@ impl Printer<'_> {
             }
             _ => unreachable!(),
         }
-        self.put("})("); self.put(name); self.put(" ||= ");
+        self.put("})("); self.declaration(name, *span); self.put(" ||= ");
         if let Some(owner) = self.table.bindings[id].ns_mirror { self.object_param(owner); self.key_access(name); self.put(" ||= "); }
         self.put("{});");
     }

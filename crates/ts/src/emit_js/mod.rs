@@ -8,8 +8,12 @@ use crate::ast::*;
 use crate::codegen::{Body, FunctionHead};
 use crate::{CompileError, Dialect, JsxOptions, Mode, ParseScratch, parser, scope};
 
+mod bundle;
 mod expr;
 mod stmt;
+
+pub use bundle::prepare_bundle;
+use bundle::{Link, write_string};
 
 /// Transpile one JS/TS file, optionally accepting JSX with the given runtime settings.
 ///
@@ -37,6 +41,7 @@ struct Printer<'a> {
     exported_objects: HashSet<scope::BindingId>,
     super_init: Option<u32>,
     attributes: Vec<Span>,
+    link: Option<Link<'a>>,
 }
 
 /// Emits executable JS for the implicit `Function.prototype.toString()` source of a TS/JSX unit.
@@ -62,8 +67,12 @@ impl<'a> Printer<'a> {
     fn new(source: &'a str, table: &'a scope::ScopeTable<'a>, size: usize, prefix: &'a mut String) -> Self {
         Self {
             out: String::with_capacity(size), source, table, attributes: Vec::new(),
-            prefix, objects: HashSet::new(), exported_objects: HashSet::new(), super_init: None,
+            prefix, objects: HashSet::new(), exported_objects: HashSet::new(), super_init: None, link: None,
         }
+    }
+
+    fn declaration(&mut self, name: &str, span: Span) {
+        if !self.linked_binding(self.table.decls.get(span.start)) { self.ident(name); }
     }
 
     fn arrow(&mut self, params: &[Param<'_>], body: &ArrowBody<'_>, is_async: bool) {
@@ -82,6 +91,10 @@ impl Printer<'_> {
     fn comma(&mut self, index: usize) { if index != 0 { self.put(", "); } }
 
     fn generated(&mut self, suffix: &str) {
+        if self.mark(bundle::GENERATED) {
+            self.put(suffix);
+            return;
+        }
         if self.prefix.is_empty() {
             self.prefix.push_str("$x2$");
             while self.source.contains(self.prefix.as_str()) || self.table.bindings.iter().any(|b| b.name.starts_with(self.prefix.as_str())) {
@@ -110,22 +123,12 @@ impl Printer<'_> {
                 self.object_param(id);
                 return;
             }
+            if self.linked_binding(Some(id)) { return; }
         }
         self.ident(name);
     }
 
-    fn string(&mut self, s: &str) {
-        self.put("\"");
-        for c in s.chars() {
-            match c {
-                '"' => self.put("\\\""), '\\' => self.put("\\\\"), '\r' => self.put("\\r"),
-                '\n' => self.put("\\n"), '\t' => self.put("\\t"),
-                '\0'..='\u{1f}' | '\u{2028}' | '\u{2029}' => write!(self.out, "\\u{:04x}", u32::from(c)).unwrap(),
-                _ => self.out.push(c),
-            }
-        }
-        self.put("\"");
-    }
+    fn string(&mut self, s: &str) { write_string(&mut self.out, s); }
     fn module_name(&mut self, name: &str) {
         let mut bytes = name.bytes();
         if bytes.next().is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'$')) &&
@@ -150,8 +153,14 @@ impl Printer<'_> {
 
     fn pattern(&mut self, pat: &Pattern<'_>, target: bool) {
         match pat {
-            Pattern::Ident(s, span) => if target { self.reference(s, *span); } else { self.ident(s); },
-            Pattern::Member(e, _) => self.expr(e),
+            Pattern::Ident(s, span) => {
+                if target { self.link_write(s, *span); self.reference(s, *span); }
+                else if !self.linked_binding(self.table.refs.get(span.start)) { self.ident(s); }
+            }
+            Pattern::Member(e, _) => {
+                if target { self.link_write_expr(e); }
+                self.expr(e);
+            }
             Pattern::Array { elems, .. } => {
                 self.put("[");
                 for (i, el) in elems.iter().enumerate() {
@@ -176,6 +185,17 @@ impl Printer<'_> {
         }
     }
     fn init(&mut self, expr: Option<&Expr<'_>>) { if let Some(e) = expr { self.put(" = "); self.expr(e); } }
+
+    fn binding_init(&mut self, pat: &Pattern<'_>, expr: Option<&Expr<'_>>) {
+        if let (Pattern::Ident(name, span), Some(e)) = (pat, expr)
+            && self.is_linked(self.table.refs.get(span.start))
+            && matches!(e, Expr::Arrow { .. } | Expr::ClassExpr(ClassExpr { name: None, .. }) | Expr::FuncExpr(FuncExpr { name: None, .. }))
+        {
+            // Renaming the binding must not also rename its anonymous initializer.
+            self.put(" = ({["); self.string(name); self.put("]: ");
+            self.expr(e); self.put("})"); self.key_access(name);
+        } else { self.init(expr); }
+    }
     fn params(&mut self, params: &[Param<'_>]) {
         self.put("(");
         for (i,p) in params.iter().enumerate() {
