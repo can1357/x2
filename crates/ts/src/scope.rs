@@ -39,6 +39,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 
 use compiler::Constant;
+use compiler::opflags::JsPrivateOp;
 
 use frontend::ast::PyString;
 use fast_hash::FastMap;
@@ -370,6 +371,17 @@ pub struct ClassInfo {
     pub private_fns: SpanMap,
 }
 
+/// The slot and access operations of a lexically declared private element.
+#[derive(Clone, Copy, Debug)]
+pub struct PrivateSlot {
+    /// The name's position among the class's names of the same placement (static or instance).
+    pub index: u32,
+    /// The read operation for this declaration kind.
+    pub get: JsPrivateOp,
+    /// The write operation for this declaration kind.
+    pub set: JsPrivateOp,
+}
+
 /// A private name a class declares.
 #[derive(Clone, Debug)]
 pub struct PrivateName {
@@ -441,10 +453,8 @@ pub struct ScopeTable<'p> {
     /// The private name binding each private reference resolves to: `o.#x` by the
     /// member expression's `span.end`, `#x in o` by its `span.start`.
     pub private_refs: SpanMap,
-    /// The element slot of each private name binding in the records of its class's private
-    /// environment: the name's position among the class's names of the same placement
-    /// (static or instance).
-    pub private_slots: FastMap<BindingId, u32>,
+    /// The slot and access operations of each private name binding.
+    pub private_slots: FastMap<BindingId, PrivateSlot>,
     /// The hidden module-scope binding caching each tagged template site's template
     /// object (`undefined` until the site first runs), by the template's `span.end`.
     pub templates: SpanMap,
@@ -1836,7 +1846,12 @@ impl<'p> Analyzer<'p> {
                     let frame = self.frames.len() - 1;
                     let binding = self.declare_in(frame, format!("#{name}").into(), BindKind::Hidden, false);
                     let slot = privates.iter().filter(|private| private.is_static == is_static).count();
-                    self.t.private_slots.insert(binding, slot as u32);
+                    let (get, set) = match kind {
+                        None => (JsPrivateOp::GetData, JsPrivateOp::SetField),
+                        Some(MethodKind::Method) => (JsPrivateOp::GetData, JsPrivateOp::SetMethod),
+                        Some(MethodKind::Get | MethodKind::Set) => (JsPrivateOp::GetAccessor, JsPrivateOp::SetAccessor),
+                    };
+                    self.t.private_slots.insert(binding, PrivateSlot { index: slot as u32, get, set });
                     privates.push(PrivateName { name: (*name).into(), binding, is_static });
                 }
             }

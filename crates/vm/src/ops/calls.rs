@@ -580,7 +580,7 @@ pub const NATIVE_JS_CONSTRUCTOR_RESULT: u32 = 14;
 pub const NATIVE_JS_PRIVATE: u32 = 15;
 
 /// The inline answer of a three-value [`NATIVE_JS_PRIVATE`] window `args` (selector,
-/// receiver, brand) for compiled tiers: a private field or method read or a brand check
+/// receiver, brand) for compiled tiers: a lexical data read or brand check
 /// (`js_runtime::private_quick`), or `MISSING` when the instruction must run (a getter's
 /// frame, a failed check's `TypeError`). Allocates nothing and runs no JS.
 ///

@@ -148,10 +148,10 @@ pub enum JsPrivateOp {
     /// Creates the private environment of one placement (instance or static) of one class
     /// evaluation, from the tuple of its `#name`s in slot order.
     Environment,
-    /// Gets a branded field, method or accessor.
-    Get,
-    /// Assigns a branded field or calls its setter.
-    Set,
+    /// Gets a branded field or method.
+    GetData,
+    /// Assigns a branded field.
+    SetField,
     /// Tests for this brand on the receiver alone.
     Has,
     /// Defines a writable branded field on the receiver.
@@ -162,11 +162,17 @@ pub enum JsPrivateOp {
     Getter,
     /// Defines a setter, preserving the matching getter if already installed.
     Setter,
+    /// Calls the getter of a branded accessor.
+    GetAccessor,
+    /// Rejects assignment to a branded method.
+    SetMethod,
+    /// Calls the setter of a branded accessor.
+    SetAccessor,
 }
 
 impl JsPrivateOp {
     /// Selector bits below the element slot.
-    const SLOT_SHIFT: u32 = 3;
+    const SLOT_SHIFT: u32 = 4;
 
     /// The selector of this operation on the element at `slot`.
     #[inline]
@@ -182,13 +188,17 @@ impl JsPrivateOp {
         }
         let op = match selector & ((1 << Self::SLOT_SHIFT) - 1) {
             0 => Self::Environment,
-            1 => Self::Get,
-            2 => Self::Set,
+            1 => Self::GetData,
+            2 => Self::SetField,
             3 => Self::Has,
             4 => Self::Field,
             5 => Self::Method,
             6 => Self::Getter,
-            _ => Self::Setter,
+            7 => Self::Setter,
+            8 => Self::GetAccessor,
+            9 => Self::SetMethod,
+            10 => Self::SetAccessor,
+            _ => return None,
         };
         Some((op, (selector >> Self::SLOT_SHIFT) as usize))
     }

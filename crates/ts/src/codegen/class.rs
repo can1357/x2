@@ -518,7 +518,7 @@ impl<'a> Cx<'a> {
             .iter()
             .find_map(|private| (*private.name == *name).then_some(private.binding))
             .expect("scope analysis declares every private name of the class");
-        (binding, self.t.private_slots[&binding])
+        (binding, self.t.private_slots[&binding].index)
     }
 
     /// Installs the private method or accessor `#name` of `class` (`kind`, the member at

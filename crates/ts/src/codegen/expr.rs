@@ -24,7 +24,7 @@ use crate::ast::{
     FuncExpr, LogicalOp, MemberProp, MethodKind, ObjectProp, Param, Pattern, PropKey, Span,
     Stmt, TemplateChunk, UnaryOp, UpdateOp,
 };
-use crate::scope::{BindKind, BindingId, FuncId};
+use crate::scope::{BindKind, BindingId, FuncId, PrivateSlot};
 
 /// One element of a list being built: an array literal element or a call argument.
 #[derive(Clone, Copy, Debug)]
@@ -47,8 +47,8 @@ pub enum Key<'a> {
     /// A computed key in a register.
     Reg(Val),
     /// A private name: the register holds the private environment it resolves to, and the
-    /// slot is the name's in that environment.
-    Private(Val, u32),
+    /// slot carries the name's index and lexical access operations.
+    Private(Val, PrivateSlot),
 }
 
 /// The value evaluation order and storage order of a statically known literal prefix.
@@ -517,7 +517,7 @@ impl<'a> Cx<'a> {
             Expr::PrivateIn { right, span, .. } => {
                 let (name, slot) = self.private_name(span.start);
                 let object = self.expr(right);
-                self.private_op(JsPrivateOp::Has, slot, &[object.reg, name.reg], dst);
+                self.private_op(JsPrivateOp::Has, slot.index, &[object.reg, name.reg], dst);
                 self.free(object);
                 self.free(name);
             }
@@ -973,8 +973,8 @@ impl<'a> Cx<'a> {
     }
 
     /// The private environment the private reference recorded under `key` resolves to, and
-    /// the name's slot in it.
-    fn private_name(&mut self, key: u32) -> (Val, u32) {
+    /// the name's slot and access operations in it.
+    fn private_name(&mut self, key: u32) -> (Val, PrivateSlot) {
         let binding = self.t.private_refs.at(key);
         (self.load_binding(binding), self.t.private_slots[&binding])
     }
@@ -989,7 +989,7 @@ impl<'a> Cx<'a> {
         match key {
             Key::Name(name) => self.get_prop(dst, object, name),
             Key::Reg(key) => self.get_elem(dst, object, key.reg),
-            Key::Private(name, slot) => self.private_op(JsPrivateOp::Get, *slot, &[object, name.reg], dst),
+            Key::Private(name, slot) => self.private_op(slot.get, slot.index, &[object, name.reg], dst),
         }
     }
 
@@ -1008,7 +1008,7 @@ impl<'a> Cx<'a> {
             Key::Reg(key) => self.set_elem(value, object, key.reg),
             Key::Private(name, slot) => {
                 let result = self.alloc();
-                self.private_op(JsPrivateOp::Set, *slot, &[object, name.reg, value], result);
+                self.private_op(slot.set, slot.index, &[object, name.reg, value], result);
                 self.free_reg(result);
             }
         }

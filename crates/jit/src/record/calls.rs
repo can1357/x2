@@ -233,7 +233,7 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
                 rec.guard(IrOp::EQ, selector, expected)?;
                 let object = value_ref(rec, insn.b + 1)?;
                 let brand = value_ref(rec, insn.b + 2)?;
-                if let Some((compiler::opflags::JsPrivateOp::Get, slot)) = compiler::opflags::JsPrivateOp::decode(op)
+                if let Some((compiler::opflags::JsPrivateOp::GetData, slot)) = compiler::opflags::JsPrivateOp::decode(op)
                     && let Some(result) = inline_private_slot(rec, slot, receiver, object, token, brand)?
                 {
                     rec.set(insn.a, result);

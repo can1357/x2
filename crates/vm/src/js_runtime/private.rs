@@ -33,42 +33,23 @@ struct Brand {
     names: Value,
     /// The weak table from receiver to record.
     entries: Value,
-    slots: Box<[Slot]>,
-}
-
-/// What a brand knows about the name at one slot.
-struct Slot {
-    // A name has one declaration kind across all receivers. Only an accessor needs a
-    // descriptor; method elements store the live function.
-    kind: Cell<Option<Kind>>,
-    // The last accessor descriptors defined, a half pair (one function) and a full one:
+    // The last descriptors defined per slot, a half pair (one function) and a full one:
     // a class evaluation installs the same immutable pair on every instance.
-    accessors: [Cell<Value>; 2],
+    accessors: Box<[[Cell<Value>; 2]]>,
 }
-
-impl Default for Slot {
-    fn default() -> Self {
-        Self { kind: Cell::new(None), accessors: [Cell::new(Value::UNDEFINED), Cell::new(Value::UNDEFINED)] }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind { Field, Method, Accessor }
 
 // SAFETY: all outgoing references are traced; the table itself has weak keys.
 unsafe impl NativeObject for Brand {
     fn trace(&self, tracer: &mut Tracer) {
         tracer.value(self.names);
         tracer.value(self.entries);
-        for slot in &self.slots {
-            for accessor in &slot.accessors {
-                tracer.value(accessor.get());
-            }
+        for accessor in self.accessors.iter().flatten() {
+            tracer.value(accessor.get());
         }
     }
 
     fn external_bytes(&self) -> usize {
-        size_of_val::<[Slot]>(&self.slots)
+        size_of_val(self.accessors.as_ref())
     }
 }
 
@@ -128,7 +109,7 @@ fn record_or_new(rt: &mut Rt, token: Value, obj: Value) -> PyResult<Gc<Tuple>> {
     if let Some(record) = record(brand, obj) {
         return Ok(record);
     }
-    let record = tuple::new_filled_private_table(rt, brand.slots.len(), ABSENT)?;
+    let record = tuple::new_filled_private_table(rt, brand.accessors.len(), ABSENT)?;
     let inserted = weak_collections::trusted_insert(rt, brand.entries, obj, record.value(rt));
     debug_assert!(inserted, "a receiver has one record per brand");
     Ok(record)
@@ -144,12 +125,11 @@ fn add(rt: &mut Rt, token: Value, obj: Value, slot: usize, value: Value) -> PyRe
     Ok(true)
 }
 
-/// For a brand whose only receiver is `obj`, the weak table, the offset of its inline
+/// For a data field or method of a brand whose only receiver is `obj`, the weak table, the offset of its inline
 /// `[receiver, record]` pair, and the element at `slot`, so a trace can read that
 /// element in place: present, and no accessor.
 pub fn trace_slot(slot: usize, obj: Value, token: Value) -> Option<(Value, i64, Value)> {
     let brand = native::get::<Brand>(&token)?;
-    if brand.slots.get(slot)?.kind.get() == Some(Kind::Accessor) { return None; }
     let (offset, record) = weak_collections::single_slot(brand.entries, obj)?;
     let value = tuple::item_at(Gc::<Tuple>::exact(record)?, slot).filter(|value| *value != ABSENT)?;
     Some((brand.entries, offset, value))
@@ -160,15 +140,19 @@ pub fn trace_slot(slot: usize, obj: Value, token: Value) -> Option<(Value, i64, 
 #[inline]
 pub fn trace_read(selector: i64, obj: Value, token: Value) -> Option<Value> {
     let (op, slot) = JsPrivateOp::decode(selector)?;
+    if !matches!(op, JsPrivateOp::GetData | JsPrivateOp::Has) {
+        return None;
+    }
     let brand = native::get::<Brand>(&token)?;
-    match op {
-        // Only objects have records, so finding the element proves `obj` one.
-        JsPrivateOp::Get if brand.slots.get(slot)?.kind.get() != Some(Kind::Accessor) => element(brand, obj, slot),
-        JsPrivateOp::Has => match element(brand, obj, slot) {
-            Some(_) => Some(Value::TRUE),
-            None => is_js_object(obj).then_some(Value::FALSE),
-        },
-        _ => None,
+    let value = element(brand, obj, slot);
+    if op == JsPrivateOp::GetData {
+        return value;
+    }
+    // Only objects have records, so finding the element proves `obj` one.
+    if value.is_some() {
+        Some(Value::TRUE)
+    } else {
+        is_js_object(obj).then_some(Value::FALSE)
     }
 }
 
@@ -179,15 +163,12 @@ fn trace_write(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<Py
     if !names.is_none() || !selector.is_int() { return None; }
     let (op, slot) = JsPrivateOp::decode(selector.as_int())?;
     let brand = native::get::<Brand>(&token)?;
-    let info = brand.slots.get(slot)?;
     match op {
-        JsPrivateOp::Set => write_field(rt, brand, object, slot, value).then_some(Ok(value)),
+        JsPrivateOp::SetField => write_field(rt, brand, object, slot, value).then_some(Ok(value)),
         JsPrivateOp::Field | JsPrivateOp::Method if is_js_object(object) => {
-            let kind = if matches!(op, JsPrivateOp::Field) { Kind::Field } else { Kind::Method };
-            if info.kind.get().is_some_and(|old| old != kind) || element(brand, object, slot).is_some() {
+            if slot >= brand.accessors.len() || element(brand, object, slot).is_some() {
                 return None;
             }
-            info.kind.set(Some(kind));
             Some(add(rt, token, object, slot, value).map(|_| Value::UNDEFINED))
         }
         _ => None,
@@ -198,7 +179,6 @@ fn trace_write(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Option<Py
 /// whether it did.
 #[inline]
 fn write_field(rt: &Rt, brand: &Brand, obj: Value, slot: usize, value: Value) -> bool {
-    if brand.slots.get(slot).is_none_or(|info| info.kind.get() != Some(Kind::Field)) { return false; }
     let Some(record) = record(brand, obj) else { return false };
     if tuple::item_at(record, slot).is_none_or(|current| current == ABSENT) { return false; }
     tuple::set_private_item(rt, record, slot, value);
@@ -226,9 +206,8 @@ pub fn quick(args: &[Value]) -> Option<Value> {
 pub fn quick_getter(args: &[Value]) -> Option<(Gc<Function>, bool)> {
     let &[selector, obj, token] = args else { return None };
     if !selector.is_int() || !is_js_object(obj) { return None; }
-    let (JsPrivateOp::Get, slot) = JsPrivateOp::decode(selector.as_int())? else { return None };
+    let (JsPrivateOp::GetAccessor, slot) = JsPrivateOp::decode(selector.as_int())? else { return None };
     let brand = native::get::<Brand>(&token)?;
-    if brand.slots.get(slot)?.kind.get() != Some(Kind::Accessor) { return None; }
     let descriptor = element(brand, obj, slot)?;
     let function = super::function_props::js_function(native::get::<Accessor>(&descriptor)?.get)?;
     let code = function.code();
@@ -247,7 +226,7 @@ pub fn call(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     // A field write: one probe and a store.
     if let &[selector, obj, token, value] = args
         && selector.is_int()
-        && let Some((JsPrivateOp::Set, slot)) = JsPrivateOp::decode(selector.as_int())
+        && let Some((JsPrivateOp::SetField, slot)) = JsPrivateOp::decode(selector.as_int())
         && let Some(brand) = native::get::<Brand>(&token)
         && write_field(rt, brand, obj, slot, value)
     {
@@ -266,33 +245,19 @@ fn dispatch(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
         let Some(names) = Gc::<Tuple>::exact(obj) else {
             return Err(rt.raise(Exc::SystemError, "invalid private names"));
         };
-        let slots = (0..tuple::len(names)).map(|_| Slot::default()).collect();
+        let accessors = (0..tuple::len(names)).map(|_| [Cell::new(Value::UNDEFINED), Cell::new(Value::UNDEFINED)]).collect();
         let ty = registered(rt, &BRAND_TYPE)?;
         let entries = weak_collections::new_map(rt)?;
-        return native::alloc(rt, ty, Brand { names: obj, entries, slots });
+        return native::alloc(rt, ty, Brand { names: obj, entries, accessors });
     }
     let token = *args.get(2).ok_or_else(|| rt.raise(Exc::SystemError, "missing private brand"))?;
-    let Some((brand, info)) = native::get::<Brand>(&token).and_then(|brand| Some((brand, brand.slots.get(slot)?))) else {
+    let Some(brand) = native::get::<Brand>(&token).filter(|brand| slot < brand.accessors.len()) else {
         return Err(rt.raise(Exc::SystemError, "invalid private brand"));
     };
     let value = args.get(3).copied().unwrap_or(Value::UNDEFINED);
     if !is_js_object(obj) {
         return Err(type_error(rt, "Private members require an object receiver"));
     }
-    let defining = match op {
-        JsPrivateOp::Field => Some(Kind::Field),
-        JsPrivateOp::Method => Some(Kind::Method),
-        JsPrivateOp::Getter | JsPrivateOp::Setter => Some(Kind::Accessor),
-        _ => None,
-    };
-    if let Some(kind) = defining {
-        match info.kind.get() {
-            None => info.kind.set(Some(kind)),
-            Some(old) if old != kind => return Err(member_error(rt, token, slot, "has incompatible declarations")),
-            Some(_) => {}
-        }
-    }
-    let kind = info.kind.get();
     // A field or method declaration: one probe and a store, no descriptor.
     if matches!(op, JsPrivateOp::Field | JsPrivateOp::Method) {
         return if add(rt, token, obj, slot, value)? {
@@ -301,37 +266,45 @@ fn dispatch(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
             Err(member_error(rt, token, slot, "is already declared on this object"))
         };
     }
-    let record = record(brand, obj);
-    let current = record.and_then(|record| tuple::item_at(record, slot)).filter(|value| *value != ABSENT);
-    let descriptor = if kind == Some(Kind::Accessor) {
-        current.and_then(|value| native::get::<Accessor>(&value).copied())
-    } else { None };
+    let missing = |rt: &mut Rt| member_error(rt, token, slot, "is not declared on this object");
+    // The field-store fast path already checked for this element.
+    if op == JsPrivateOp::SetField {
+        return Err(missing(rt));
+    }
+    let current = element(brand, obj, slot);
     match op {
         JsPrivateOp::Has => Ok(Value::from_bool(current.is_some())),
-        JsPrivateOp::Get => match descriptor {
-            Some(Accessor { get, .. }) if !get.is_undefined() => call_this(rt, get, obj, &[]),
-            Some(Accessor { .. }) => Err(member_error(rt, token, slot, "has no getter")),
-            None => current.ok_or_else(|| member_error(rt, token, slot, "is not declared on this object")),
-        },
-        JsPrivateOp::Set => {
-            match (descriptor, record) {
-                (Some(Accessor { set, .. }), _) if !set.is_undefined() => {
-                    call_this(rt, set, obj, &[value])?;
+        JsPrivateOp::GetData => current.ok_or_else(|| missing(rt)),
+        JsPrivateOp::GetAccessor | JsPrivateOp::SetAccessor => {
+            let element = current.ok_or_else(|| missing(rt))?;
+            let descriptor = native::get::<Accessor>(&element)
+                .ok_or_else(|| rt.raise(Exc::SystemError, "invalid private accessor"))?;
+            if op == JsPrivateOp::GetAccessor {
+                if descriptor.get.is_undefined() {
+                    return Err(member_error(rt, token, slot, "has no getter"));
                 }
-                (Some(Accessor { .. }), _) => return Err(member_error(rt, token, slot, "has no setter")),
-                (None, Some(record)) if current.is_some() && kind == Some(Kind::Field) => {
-                    tuple::set_private_item(rt, record, slot, value);
+                call_this(rt, descriptor.get, obj, &[])
+            } else {
+                if descriptor.set.is_undefined() {
+                    return Err(member_error(rt, token, slot, "has no setter"));
                 }
-                (None, _) if current.is_some() => return Err(member_error(rt, token, slot, "is a read-only method")),
-                (None, _) => return Err(member_error(rt, token, slot, "is not declared on this object")),
+                call_this(rt, descriptor.set, obj, &[value])?;
+                Ok(value)
             }
-            Ok(value)
+        }
+        JsPrivateOp::SetMethod => {
+            current.ok_or_else(|| missing(rt))?;
+            Err(member_error(rt, token, slot, "is a read-only method"))
         }
         JsPrivateOp::Getter | JsPrivateOp::Setter => {
-            let (get, set) = match descriptor {
-                Some(Accessor { get, set }) => (get, set),
-                None if current.is_none() => (Value::UNDEFINED, Value::UNDEFINED),
-                _ => return Err(member_error(rt, token, slot, "is already declared on this object")),
+            let (get, set) = match current {
+                Some(value) => {
+                    let Some(&Accessor { get, set }) = native::get::<Accessor>(&value) else {
+                        return Err(member_error(rt, token, slot, "is already declared on this object"));
+                    };
+                    (get, set)
+                }
+                None => (Value::UNDEFINED, Value::UNDEFINED),
             };
             let descriptor = match op {
                 JsPrivateOp::Getter if get.is_undefined() => Accessor { get: value, set },
@@ -348,8 +321,8 @@ fn dispatch(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
 /// descriptor of the same pair.
 fn define_descriptor(rt: &mut Rt, token: Value, obj: Value, slot: usize, data: Accessor) -> PyResult<Value> {
     let record = record_or_new(rt, token, obj)?;
-    let info = &native::get::<Brand>(&token).expect("a private brand").slots[slot];
-    let cache = &info.accessors[usize::from(!data.get.is_undefined() && !data.set.is_undefined())];
+    let brand = native::get::<Brand>(&token).expect("a private brand");
+    let cache = &brand.accessors[slot][usize::from(!data.get.is_undefined() && !data.set.is_undefined())];
     let cached = cache.get();
     if let Some(&Accessor { get, set }) = native::get::<Accessor>(&cached)
         && get == data.get && set == data.set
