@@ -349,9 +349,17 @@ pub(super) fn exec(program: &Program, input: Input<'_>, start: usize, sticky: bo
         #[cfg(not(target_family = "wasm"))]
         Engine::Extended { native, fallback } => {
             let mut from = start;
+            // An unanchored search of bytes begins at a byte some match can start with (a
+            // lookbehind consumes none): with none left there is no match to search for.
+            if !sticky
+                && let Input::Latin1(bytes) = input
+                && let Some(mask) = native.as_ref().and_then(|native| native.analysis().start_bytes.as_ref())
+            {
+                from += bytes.get(from..)?.iter().position(|&b| mask[usize::from(b >> 6)] & (1 << (b & 63)) != 0)?;
+            }
             if let Some(native) = native
                 && input.encoding().is_fixed_width()
-                && let Some((status, found, resume)) = native.try_exec_jit_slice(input, start, input.len(), opts)
+                && let Some((status, found, resume)) = native.try_exec_jit_slice(input, from, input.len(), opts)
             {
                 match status {
                     JitStatus::Matched | JitStatus::NoMatch => return found.map(|m| m.captures),
