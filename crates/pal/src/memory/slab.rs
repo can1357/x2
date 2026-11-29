@@ -315,6 +315,106 @@ mod platform {
         let _ = unsafe { super::super::release(base, size) };
     }
 
+    /// Code placement within `rel32` reach of x2's own text: trace code then calls Rust
+    /// helpers and jumps to the exit handler with `call`/`jmp rel32` instead of `mov r11,
+    /// imm64; call r11` (13 bytes, two uops and an indirect branch).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    mod near {
+        use core::ptr::NonNull;
+        use std::io;
+
+        /// How far a `rel32` displacement reaches, less slack for instruction lengths.
+        const REACH: usize = (1 << 31) - (1 << 16);
+        /// Alignment of the candidate addresses.
+        const ALIGN: usize = 2 << 20;
+        /// Candidates tried on each side of the text.
+        const PROBES: usize = 16;
+
+        /// The span `[start, end)` of the executable segments of the object holding this code.
+        fn text() -> Option<(usize, usize)> {
+            struct Found {
+                probe: usize,
+                span: Option<(usize, usize)>,
+            }
+            unsafe extern "C" fn each(
+                info: *mut libc::dl_phdr_info,
+                _: libc::size_t,
+                data: *mut libc::c_void,
+            ) -> libc::c_int {
+                // SAFETY: `dl_iterate_phdr` passes a valid entry with `dlpi_phnum` program
+                // headers at `dlpi_phdr`, and `data` is the caller's `Found`.
+                let (info, found) = unsafe { (&*info, &mut *data.cast::<Found>()) };
+                if info.dlpi_phdr.is_null() {
+                    return 0;
+                }
+                // SAFETY: as above.
+                let headers =
+                    unsafe { core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum.into()) };
+                let mut span: Option<(usize, usize)> = None;
+                for header in headers
+                    .iter()
+                    .filter(|h| h.p_type == libc::PT_LOAD && h.p_flags & libc::PF_X != 0)
+                {
+                    let lo = (info.dlpi_addr + header.p_vaddr) as usize;
+                    let hi = lo + header.p_memsz as usize;
+                    span = Some(span.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+                }
+                match span {
+                    Some((lo, hi)) if (lo..hi).contains(&found.probe) => {
+                        found.span = span;
+                        1
+                    }
+                    _ => 0,
+                }
+            }
+            let mut found = Found {
+                probe: text as fn() -> Option<(usize, usize)> as usize,
+                span: None,
+            };
+            // SAFETY: the callback only reads the entries it is given and writes `found`.
+            unsafe { libc::dl_iterate_phdr(Some(each), (&raw mut found).cast()) };
+            found.span
+        }
+
+        /// Maps `size` bytes through `map_at` (an `mmap` at the given address with
+        /// `MAP_FIXED_NOREPLACE`) at the first free candidate from which all of the text lies
+        /// within `rel32` reach: just below the image first (nothing grows into it), then the
+        /// top of the reach above it (farthest from the `brk` heap). `None` when every
+        /// candidate is taken.
+        pub fn map(
+            size: usize,
+            mut map_at: impl FnMut(*mut u8) -> io::Result<NonNull<u8>>,
+        ) -> Option<NonNull<u8>> {
+            let (start, end) = text()?;
+            let lowest = end.saturating_sub(REACH).max(ALIGN);
+            let highest = start.checked_add(REACH)?.checked_sub(size)?;
+            let down = move |from: usize| {
+                (0..PROBES).map_while(move |k| from.checked_sub(k.checked_mul(size)?))
+            };
+            let below = start
+                .checked_sub(size)
+                .map(|top| down(top & !(ALIGN - 1)))
+                .into_iter()
+                .flatten();
+            let above = down(highest & !(ALIGN - 1)).take_while(|&at| at >= start + REACH / 2);
+            for at in below
+                .chain(above)
+                .filter(|&at| (lowest..=highest).contains(&at))
+            {
+                let Ok(base) = map_at(core::ptr::without_provenance_mut(at)) else {
+                    continue;
+                };
+                if base.as_ptr().addr() == at {
+                    return Some(base);
+                }
+                // A kernel before 4.17 takes the address as a hint only.
+                // SAFETY: the mapping just made, unused.
+                unsafe { libc::munmap(base.as_ptr().cast(), size) };
+            }
+            None
+        }
+    }
+
     /// The Linux `memfd` views.
     #[cfg(target_os = "linux")]
     mod alias {
