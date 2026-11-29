@@ -775,18 +775,51 @@ fn for_each(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
 }
 
 /// Stores `bits` into elements `start..end`.
-fn fill_bits(data: *mut u8, kind: ElemKind, start: usize, end: usize, bits: u64) {
+///
+/// # Safety
+/// For a nonempty range, `data` must be the current writable span of `array` and
+/// `end` must be within its element count.
+unsafe fn fill_bits(array: &JsTypedArray, data: *mut u8, start: usize, end: usize, bits: u64) {
     if start >= end {
         return;
     }
-    if kind.width() == 1 {
-        // SAFETY: the caller passes a range inside the live, writable span.
-        unsafe { data.add(start).write_bytes(bits as u8, end - start) };
-        return;
+    let kind = array.kind();
+    let count = end - start;
+    let width = kind.width();
+    // SAFETY: the nonempty range lies inside the live, writable view.
+    let dst = unsafe { data.add(start * width) };
+    if width == 1 {
+        // SAFETY: each element is one byte.
+        unsafe { dst.write_bytes(bits as u8, count) };
+    } else if array.core.cell.get().can_compare() {
+        // SAFETY: the private, unexported view has `count` writable words at `dst`.
+        // No guest code runs while writing. Byte arrays require no alignment.
+        unsafe {
+            match width {
+                2 => fill_words(dst, count, (bits as u16).to_ne_bytes()),
+                4 => fill_words(dst, count, (bits as u32).to_ne_bytes()),
+                _ => fill_words(dst, count, bits.to_ne_bytes()),
+            }
+        }
+    } else {
+        // Keep the existing element stores for shared, exported and foreign buffers.
+        for index in start..end {
+            // SAFETY: each element is inside the live, writable span.
+            unsafe { write(data, kind, index, bits) };
+        }
     }
-    for index in start..end {
-        // SAFETY: as above.
-        unsafe { write(data, kind, index, bits) };
+}
+
+/// # Safety
+/// `dst` points to `count * N` exclusively writable bytes; `N` is a nonzero word width.
+#[inline]
+unsafe fn fill_words<const N: usize>(dst: *mut u8, count: usize, word: [u8; N]) {
+    if word == [word[0]; N] {
+        // SAFETY: the entire byte range is writable.
+        unsafe { dst.write_bytes(word[0], count * N) };
+    } else {
+        // SAFETY: `[u8; N]` has byte alignment and admits every bit pattern.
+        unsafe { slice::from_raw_parts_mut(dst.cast::<[u8; N]>(), count) }.fill(word);
     }
 }
 
@@ -801,7 +834,8 @@ pub fn fill_int_range(this: Value, value: i64, start: i64, end: i64) -> Value {
     let Some((data, len)) = array.span() else { return Value::MISSING };
     let start = element::clamp_relative(start as f64, len);
     let end = element::clamp_relative(end as f64, len);
-    fill_bits(data, kind, start, end, element::from_int(kind, value));
+    // SAFETY: both endpoints were clamped to the live, writable span.
+    unsafe { fill_bits(array, data, start, end, element::from_int(kind, value)) };
     this
 }
 
@@ -814,7 +848,8 @@ fn fill(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
     let start = relative_index(rt, arg(args, 1), length, 0)?;
     let end = relative_index(rt, arg(args, 2), length, length)?;
     let (data, current) = live(rt, array, "fill")?;
-    fill_bits(data, kind, start, end.min(current), bits);
+    // SAFETY: re-reading the writable span after coercion bounds every nonempty fill.
+    unsafe { fill_bits(array, data, start, end.min(current), bits) };
     Ok(this)
 }
 
