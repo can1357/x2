@@ -346,9 +346,9 @@ impl Asm {
         self.ldr(X0, X7, 8);
     }
 
-    /// An in-bounds immediate index of a dense, ordinary exact Array. Neither a negative
-    /// property name nor an inherited hole is a Python sequence index.
-    fn js_array_slot(&mut self, store: bool, probe: Label) {
+    /// An in-bounds immediate index of an exact Array with a dense prefix.
+    /// Neither a negative property name nor an inherited hole is a raw index.
+    fn guard_js_array_index(&mut self, store: bool, probe: Label) {
         self.tag(X6, X2);
         self.tag(X7, X3);
         self.cmp_tag(X6, LIST_HI);
@@ -356,11 +356,19 @@ impl Asm {
         self.b_cond(Cond::Ne, probe);
         self.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
         self.mem(IntMem::LdrW, X7, X5, HDR_AUX);
-        self.cbz(true, W, X7, probe);
+        if store {
+            self.cbz(true, W, X7, probe);
+        } else {
+            self.tbz(true, X7, LIST_JS_HOLES.trailing_zeros(), probe);
+        }
         self.put(a::logical_imm(Logic::And, X, X6, X3, Value::PAYLOAD_MASK));
         self.ldr(X7, X5, LIST_LEN);
         self.put(a::cmp(X, X6, X7, Shift::Lsl, 0));
         self.b_cond(Cond::Hs, probe);
+    }
+
+    fn js_array_slot(&mut self, store: bool, probe: Label) {
+        self.guard_js_array_index(store, probe);
         self.ldr(X7, X5, LIST_ITEMS);
         let at = Addr::Index(X7, X6, IndexExt::Lsl, true);
         if store {
@@ -2748,7 +2756,7 @@ impl Compiler<'_, '_> {
         true
     }
 
-    /// `key in object` (`JS_BINOP`/`JS_BINOP_K` `in`) for a string key with a cached hash and
+    /// `key in object` for an in-bounds dense Array index, or for a string key with a cached hash and
     /// an exact dict without property metadata, whose `[[Prototype]]` is `Object.prototype`
     /// (`js_cache::has_property`): the probes of the dict's key table (a literal's template's)
     /// and then of `Object.prototype`'s; a probe they do not settle asks [`js::has_in`] (no
@@ -2760,12 +2768,12 @@ impl Compiler<'_, '_> {
             return false;
         }
         let slow = self.slow(pc, len);
-        let [leaf, own, proto, yes, no, store] = [(); 6].map(|()| self.asm.label());
+        let [leaf, own, proto, yes, no, store, array] = [(); 7].map(|()| self.asm.label());
         self.asm.tag(X6, X2);
         self.asm.tag(X7, X3);
         self.asm.cmp_tag(X6, DICT_HI);
         self.asm.and_cmp_tag(X7, STR_HI);
-        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.b_cond(Cond::Ne, array);
         self.asm.put(a::logical_imm(Logic::And, X, X5, X3, Value::PAYLOAD_MASK));
         self.asm.ldr(X4, X5, STR_HASH);
         self.asm.put(a::cmn_imm(X, X4, 1, false));
@@ -2790,6 +2798,9 @@ impl Compiler<'_, '_> {
         self.asm.ldr(X5, SHARED, SHARED_JS_IN);
         self.asm.cbz(false, X, X5, leaf);
         self.asm.js_str_probe(yes, no, leaf);
+        // A dense own slot is present regardless of any prototype overrides.
+        self.asm.bind(array);
+        self.asm.guard_js_array_index(false, slow);
         self.asm.bind(yes);
         self.asm.imm(X0, TRUE);
         self.asm.b(Target::Label(store));

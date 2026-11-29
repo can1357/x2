@@ -6,7 +6,7 @@ use objects::list::{self, List};
 use objects::{Gc, MethodDef, NativeSig, PyResult, Rt};
 
 use super::{CallbackKernel, SelectedKernel, kernel_native};
-use crate::js_runtime::native_entry::{V2, V3, positional, value_entry, value_sig};
+use crate::js_runtime::native_entry::{V1, V2, V3, callback_sig, positional, value_entry, value_sig};
 use crate::js_runtime::ops_helpers::{MAX_ARRAY_LENGTH, resize_list, set_index};
 use crate::js_runtime::{arg, int_value, type_error};
 use crate::registry::StateKey;
@@ -35,12 +35,13 @@ pub(in crate::js_runtime) fn filter_one(rt: &Rt) -> Option<Value> {
     let body = super::state_rt(rt, &FILTER_ONE);
     body.is_func().then_some(body)
 }
-static MAP: CallbackKernel = CallbackKernel::new(MODULE, "map");
-static FILTER: CallbackKernel = CallbackKernel::new(MODULE, "filter");
-static FOR_EACH: CallbackKernel = CallbackKernel::new(MODULE, "forEach");
-static TEST: CallbackKernel = CallbackKernel::new(MODULE, "test");
-static FIND: CallbackKernel = CallbackKernel::new(MODULE, "find");
-static REDUCE: CallbackKernel = CallbackKernel::new(MODULE, "reduce");
+static MAP: CallbackKernel = CallbackKernel::array(MODULE, "map");
+static FILTER: CallbackKernel = CallbackKernel::array(MODULE, "filter");
+static FLAT_MAP: CallbackKernel = CallbackKernel::array(MODULE, "flatMap");
+static FOR_EACH: CallbackKernel = CallbackKernel::array(MODULE, "forEach");
+static TEST: CallbackKernel = CallbackKernel::array(MODULE, "test");
+static FIND: CallbackKernel = CallbackKernel::array(MODULE, "find");
+static REDUCE: CallbackKernel = CallbackKernel::array(MODULE, "reduce");
 static DEFINE: StateKey = StateKey::new("js.array_kernel_define");
 static DEFINE_SIG: NativeSig = value_sig(define_entry as *const (), V3);
 static DEFINE_DEF: MethodDef = positional("defineResultIndex", 3, define)
@@ -52,6 +53,34 @@ static APPEND_SIG: NativeSig = value_sig(append_entry as *const (), V2);
 static APPEND_DEF: MethodDef = positional("appendResult", 2, append)
     .with_sig(&APPEND_SIG).as_intrinsic(objects::Intrinsic::JsAppendResult);
 value_entry!(append_entry, append, out, value);
+
+static IS_ARRAY: StateKey = StateKey::new("js.array_kernel_is_array");
+static IS_ARRAY_SIG: NativeSig = value_sig(is_array_entry as *const (), V1);
+static IS_ARRAY_DEF: MethodDef = positional("isMappedArray", 1, is_array)
+    .with_sig(&IS_ARRAY_SIG).as_intrinsic(objects::Intrinsic::IsArray);
+value_entry!(is_array_entry, is_array, value);
+
+static FLATTEN: StateKey = StateKey::new("js.array_kernel_flatten");
+static FLATTEN_SIG: NativeSig = callback_sig(flatten_entry as *const (), V2);
+static FLATTEN_DEF: MethodDef = positional("flattenMappedArray", 2, flatten)
+    .with_sig(&FLATTEN_SIG);
+value_entry!(flatten_entry, flatten, out, value);
+
+/// Whether this definition is the private writer after a flatMap callback.
+pub fn is_flat_map_writer(def: &MethodDef) -> bool {
+    core::ptr::eq(def, &FLATTEN_DEF)
+}
+
+fn is_array(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    crate::js_runtime::proxy::is_array(rt, args[0]).map(Value::from_bool)
+}
+
+fn flatten(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
+    // Only the private flatMap kernel supplies this fresh result and an IsArray hit.
+    let out = Gc::<List>::exact(args[0]).expect("private flatMap result");
+    crate::js_runtime::protos::flatten_mapped_array(rt, out, args[1])?;
+    Ok(Value::UNDEFINED)
+}
 
 fn append(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let [array, value] = *args else { return Err(type_error(rt, "Invalid result append arguments")); };
@@ -97,6 +126,19 @@ pub(in crate::js_runtime) fn collect(rt: &mut Rt, args: &[Value], len: usize, fi
         kernel.call(rt, &[args[0], int_value(len as i64), args[1], roots[0], put])?;
         if !filter { resize_list(rt, out, len)?; }
         Ok(Some(roots[0]))
+    })
+}
+
+pub(in crate::js_runtime) fn flat_map(rt: &mut Rt, args: &[Value], len: usize) -> PyResult<Option<Value>> {
+    let Some(kernel) = select(rt, args, len, &FLAT_MAP)? else { return Ok(None); };
+    let append = kernel_native(rt, &APPEND, &APPEND_DEF)?;
+    let is_array = kernel_native(rt, &IS_ARRAY, &IS_ARRAY_DEF)?;
+    let flatten = kernel_native(rt, &FLATTEN, &FLATTEN_DEF)?;
+    let out = list::with_capacity(rt, 0)?.value(rt);
+    abi::rooted(rt, 1, |rt, roots| {
+        roots.set(0, out);
+        kernel.call(rt, &[args[0], int_value(len as i64), args[1], out, append, is_array, flatten])?;
+        Ok(Some(out))
     })
 }
 

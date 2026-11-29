@@ -27,6 +27,20 @@ export function filter(source: ArrayValue[], length: number, cb: Visitor, out: A
     }
 }
 
+export function flatMap(
+    source: ArrayValue[], length: number, cb: Visitor, out: ArrayValue[],
+    append: (out: ArrayValue[], value: ArrayValue) => void,
+    isArray: (value: ArrayValue) => boolean,
+    flatten: (out: ArrayValue[], value: ArrayValue) => void,
+): void {
+    for (let i = 0; i < length; ++i) {
+        if (!(i in source)) continue;
+        const mapped = cb(source[i], i, source);
+        if (isArray(mapped)) flatten(out, mapped);
+        else append(out, mapped);
+    }
+}
+
 export function forEach(source: ArrayValue[], length: number, cb: Visitor): void {
     for (let i = 0; i < length; ++i) {
         if (i in source) cb(source[i], i, source);

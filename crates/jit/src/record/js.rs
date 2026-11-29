@@ -2087,6 +2087,12 @@ fn array_proto_index(
         let Some(storage) = Gc::<Dict>::exact(proto) else {
             return Ok(None);
         };
+        if proto == array && dict::metadata(storage).is_some()
+            && !js_runtime::descriptor_table(access::runtime(rec), storage, None)
+                .is_some_and(|(_, parent)| parent.is_none_or(|parent| parent == root))
+        {
+            return Ok(None);
+        }
         let mut cursor = 0;
         while let Some((name, _)) = dict::next_item(storage, &mut cursor) {
             if Gc::<Str>::exact(name).is_none() {
@@ -2134,7 +2140,7 @@ fn guard_own_array_index(
         let missing = rec.kval(Value::MISSING)?;
         rec.guard(if present { IrOp::NE } else { IrOp::EQ }, found, missing)?;
     } else {
-        access::guard_dense_list(rec, receiver)?;
+        access::guard_dense_elements(rec, receiver)?;
         let len = list_len(rec, receiver)?;
         rec.guard(if present { IrOp::ABC } else { IrOp::ULE }, len, index)?;
     }

@@ -2087,8 +2087,9 @@ impl Engine {
     /// Nothing when the word is already traced/armed, blacklisted, or cannot be patched.
     fn arm_stitch(&self, code: Gc<Code>, cont: u32) {
         let pc = code.at(cont).addr();
-        // A loop header's own anchor takes over there.
-        if code.loops().contains(&cont) {
+        // A loop header's own anchor takes over there. A baseline-only body
+        // must keep its continuation slot rather than arming a doomed trace.
+        if code.loops().contains(&cont) || code.jit_policy().contains(JitPolicy::NO_TRACE) {
             return;
         }
         // Nor at the latch of a loop without a trace (a call that ends the loop body, its
@@ -2166,7 +2167,8 @@ impl Engine {
         let Some((code, offset)) = (unsafe { return_continuation(base) }) else {
             return false;
         };
-        if self.trace_at(code, offset).is_some()
+        if code.jit_policy().contains(JitPolicy::NO_TRACE)
+            || self.trace_at(code, offset).is_some()
             || self.options.knobs().nostitch
             || self.options.knobs().noreclink
             || self

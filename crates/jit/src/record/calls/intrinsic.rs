@@ -226,6 +226,43 @@ fn append_result(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usi
     rec.kval(Value::UNDEFINED).map(Some)
 }
 
+/// Copy a small packed mapper result without allocating a temporary Array when
+/// its producer is inlined. Guard the live shape and finish the full append or
+/// exit at the writer call; fallback must not replay the mapper or a prefix.
+pub(super) fn flatten_result(
+    rec: &mut Recorder, callee_slot: usize, callee: Value, def: &objects::MethodDef, args: Range<usize>,
+) -> RecResult<Option<IrRef>> {
+    const MAX_UNROLL: usize = 4;
+    if args.len() != 2 { return Ok(None); }
+    let Some(out) = Gc::<List>::exact(rec.value(args.start)) else { return Ok(None); };
+    let Some(mapped) = Gc::<List>::exact(rec.value(args.start + 1)) else { return Ok(None); };
+    let count = list::len(mapped);
+    if count > MAX_UNROLL || list::has_holes(mapped)
+        || (rec.side && rec.count == 1 && list::capacity(out) - list::len(out) < count)
+    {
+        return Ok(None);
+    }
+    let target = rec.get(args.start)?;
+    let source = rec.get(args.start + 1)?;
+    if rec.ty(target) != IrType::LIST || rec.ty(source) != IrType::LIST { return Ok(None); }
+    guard_target(rec, callee_slot, callee, def)?;
+    access::guard_dense_elements(rec, source)?;
+    let length = rec.emit(IrOp::FLOAD, IrType::I64, source.0, crate::ir::Field::ListLen as u16)?;
+    let expected = rec.ki64(count as i64)?;
+    rec.guard(IrOp::EQ, length, expected)?;
+    if count != 0 {
+        let data = rec.emit(IrOp::FLOAD, IrType::PTR, source.0, crate::ir::Field::ListItems as u16)?;
+        let mut values = [IrRef::NONE; MAX_UNROLL];
+        for (index, value) in values[..count].iter_mut().enumerate() {
+            let index = rec.ki64(index as i64)?;
+            let address = access::aref(rec, data, index)?;
+            *value = rec.emit(IrOp::ALOAD, IrType::VAL, address.0, 0)?;
+        }
+        access::append_many_with_room(rec, target, &values[..count])?;
+    }
+    rec.kval(Value::UNDEFINED).map(Some)
+}
+
 /// `put(out, i, value)` of the private map kernel. On the dense path `i`
 /// is the next result slot, so this is an ordinary traceable append, not a
 /// native call clobbering the callback's loop invariants. A gap (a deleted or

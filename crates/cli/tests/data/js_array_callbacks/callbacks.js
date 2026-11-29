@@ -2,6 +2,8 @@
 // RUN: --jit=on --baseline=on --jit-hotloop=4 %s
 // RUN: --jit=on --baseline=off --jit-hotloop=4 --deopt-stress --gc-verify %s
 // RUN: --jit=off --baseline=always %s
+// RUN: --jit=off --baseline=on %s
+// RUN: %s
 // RUN: --jit=off --baseline=off --gc-verify %s
 // STDOUT: ok
 import { collect } from "py:gc";
@@ -208,5 +210,54 @@ function walk() {
     check(src.reduceRight((acc, v, i) => i === 0 ? acc + v : acc, 17), 17, "reverse reduce");
 }
 walk();
+
+// A mapper result can be a proxy for an array. Each Has precedes its Get, and
+// flattening finishes before the next callback. Shrinking the source drops
+// later visits even after the packed path is hot.
+const flatEvents = [];
+const inner = new Proxy([22, , 33], {
+    has(target, key) { flatEvents.push("has " + key); return key in target; },
+    get(target, key) { flatEvents.push("get " + key); return target[key]; },
+});
+const failure = {};
+let mode = 0;
+function changeFlat(source) {
+    if (mode === 2) throw failure;
+    flatEvents.push("mapper 2");
+    source.length = 4;
+    source[300] = 300;
+    return inner;
+}
+function projectFlat(value, index, source) {
+    if (mode && index === 2) return changeFlat(source);
+    return [value];
+}
+function flattenRows(rows) { return rows.flatMap(projectFlat); }
+const rows = Array.from({ length: 256 }, (_, i) => i);
+for (let i = 0; i < 12; i++) check(flattenRows(rows).length, 256, "packed mapper result");
+mode = 1;
+check(flattenRows(rows.slice()).join(), "0,1,22,33,3", "changes to a hot flatMap source");
+check(flatEvents.join(), "mapper 2,get length,has 0,get 0,has 1,has 2,get 2", "mapped proxy traps");
+mode = 2;
+try {
+    flattenRows(rows);
+    throw Error("flatMap swallowed a mapper exception");
+} catch (error) {
+    if (error !== failure) throw error;
+}
+
+// For a hole whose prototype is a proxy, methods that skip holes observe
+// HasProperty; find-style methods must call only Get.
+const inheritedEvents = [];
+const inherited = new Array(2);
+Object.setPrototypeOf(inherited, new Proxy({}, {
+    has(__, key) { inheritedEvents.push("has " + key); return key === "1"; },
+    get(__, key) { inheritedEvents.push("get " + key); return key === "1" ? 42 : undefined; },
+}));
+Array.prototype.forEach.call(inherited, (value, index) => inheritedEvents.push(index + " = " + value));
+check(inheritedEvents.join(), "has 0,has 1,get 1,1 = 42", "hole HasProperty before Get");
+inheritedEvents.length = 0;
+check(Array.prototype.findIndex.call(inherited, v => v === 42), 1, "find inherited value");
+check(inheritedEvents.join(), "get 0,get 1", "find skips HasProperty");
 
 console.log("ok");

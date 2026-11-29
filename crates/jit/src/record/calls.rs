@@ -3152,6 +3152,12 @@ fn native_call(
         NativeEntry::Bound { def, .. } => (def, None),
         NativeEntry::Unbound { def, owner } => (def, Some(owner)),
     };
+    if vm::js_runtime::is_flat_map_writer(def)
+        && let Some(result) = intrinsic::flatten_result(rec, callee_slot, callee, def, args.clone())?
+    {
+        rec.set(insn.a, result);
+        return Ok(true);
+    }
     if let Some(kind) = def.intrinsic
         && let Some(result) = intrinsic::record(rec, callee_slot, callee, entry, kind, args.clone())?
     {

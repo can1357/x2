@@ -332,17 +332,25 @@ impl Asm {
         self.ld(RAX, R10, 8);
     }
 
-    /// Dense ordinary Array at an unsigned, in-bounds immediate index.
-    fn js_array_slot(&mut self, store: bool, probe: Label) {
+    /// An exact Array with a dense prefix at an in-bounds immediate index.
+    fn guard_js_array_index(&mut self, store: bool, probe: Label) {
         self.tag(RAX, RDX);
         self.cmpi(RAX, LIST_HI);
         self.jcc(Cond::Ne, probe);
         self.payload(R9, RDX);
-        self.cmpm32(R9, HDR_AUX, 0);
+        if store {
+            self.cmpm32(R9, HDR_AUX, 0);
+        } else {
+            self.testm32(R9, HDR_AUX, LIST_JS_HOLES);
+        }
         self.jcc(Cond::Ne, probe);
         self.index_payload(RAX, RCX);
         self.cmpm(RAX, R9, LIST_LEN);
         self.jcc(Cond::Ae, probe);
+    }
+
+    fn js_array_slot(&mut self, store: bool, probe: Label) {
+        self.guard_js_array_index(store, probe);
         self.ld(R10, R9, LIST_ITEMS);
         let at = self.mi(R10, RAX, Scale::S8, 0);
         if store {
@@ -2762,7 +2770,7 @@ impl Compiler<'_, '_> {
         true
     }
 
-    /// `key in object` (`JS_BINOP`/`JS_BINOP_K` `in`) for a string key with a cached hash and
+    /// `key in object` for an in-bounds dense Array index, or for a string key with a cached hash and
     /// an exact dict without property metadata, whose `[[Prototype]]` is `Object.prototype`
     /// (`js_cache::has_property`): the probes of the dict's key table (a literal's template's)
     /// and then of `Object.prototype`'s; a probe they do not settle asks [`js::has_in`] (no
@@ -2774,10 +2782,10 @@ impl Compiler<'_, '_> {
             return false;
         }
         let slow = self.slow(pc, len);
-        let [leaf, own, proto, yes, no, store] = [(); 6].map(|()| self.asm.label());
+        let [leaf, own, proto, yes, no, store, array] = [(); 7].map(|()| self.asm.label());
         self.asm.tag(RAX, RDX);
         self.asm.cmpi(RAX, DICT_HI);
-        self.asm.jcc(Cond::Ne, slow);
+        self.asm.jcc(Cond::Ne, array);
         self.asm.tag(RAX, RCX);
         self.asm.cmpi(RAX, STR_HI);
         self.asm.jcc(Cond::Ne, slow);
@@ -2805,6 +2813,9 @@ impl Compiler<'_, '_> {
         self.asm.test(R9);
         self.asm.jcc(Cond::E, leaf);
         self.asm.js_str_probe(yes, no, leaf);
+        // A dense own slot is present regardless of any prototype overrides.
+        self.asm.bind(array);
+        self.asm.guard_js_array_index(false, slow);
         self.asm.bind(yes);
         self.asm.imm(RAX, TRUE);
         self.asm.jmp(store);

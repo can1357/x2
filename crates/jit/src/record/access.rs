@@ -4697,6 +4697,28 @@ pub(super) fn append_with_room(rec: &mut Recorder, items: IrRef, item: IrRef) ->
     item_barrier(rec, items, length, item)
 }
 
+/// Append a short run to a private result. The only capacity guard precedes all
+/// stores so a side exit resumes the complete append, never a partially copied run.
+pub(super) fn append_many_with_room(rec: &mut Recorder, items: IrRef, values: &[IrRef]) -> RecResult<()> {
+    if let [item] = values { return append_with_room(rec, items, *item); }
+    let length = seq_len(rec, Seq::List, items)?;
+    let capacity = rec.emit(IrOp::FLOAD, IrType::I64, items.0, Field::ListCap as u16)?;
+    let count = ki64(rec, values.len() as i64)?;
+    let longer = rec.emit(IrOp::ADD, IrType::I64, length.0, count.0)?;
+    rec.guard(IrOp::ULE, longer, capacity)?;
+    let storage = seq_items(rec, Seq::List, items)?;
+    for (offset, &item) in values.iter().enumerate() {
+        let index = if offset == 0 { length } else {
+            let offset = ki64(rec, offset as i64)?;
+            rec.emit(IrOp::ADD, IrType::I64, length.0, offset.0)?
+        };
+        let at = aref(rec, storage, index)?;
+        rec.emit(IrOp::ASTORE, IrType::NIL, at.0, item.0)?;
+        item_barrier(rec, items, index, item)?;
+    }
+    set_list_len(rec, items, longer)
+}
+
 /// `list.pop()` from an exact list: an empty list exits before the call so the interpreter
 /// raises. With no index argument there is no tail to move and no write barrier is needed.
 /// For both this and in-capacity append, if a sort is active, obtaining nonzero capacity

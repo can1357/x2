@@ -213,6 +213,11 @@ fn default_species(rt: &mut Rt, items: Gc<List>) -> PyResult<bool> {
                 if core::ptr::eq(proto, &JS_ARRAY_PROTO_KEY) { own = Some(storage); }
                 break;
             }
+            None if core::ptr::eq(proto, &JS_ARRAY_PROTO_KEY)
+                && super::properties::prototype_or_default(rt, storage) != super::state_rt(rt, &JS_OBJECT_PROTO_KEY) =>
+            {
+                return Ok(false);
+            }
             None => {}
         }
     }
@@ -262,10 +267,30 @@ fn item(items: Gc<List>, index: usize) -> Value {
     list::item_at(items, index).unwrap_or(Value::UNDEFINED)
 }
 
-/// Get an indexed value, as opposed to the HasProperty-and-Get in `indexed_item`.
+/// Indexed Get: find-style methods visit even absent elements.
 #[inline]
 fn get_item(rt: &mut Rt, items: Gc<List>, index: usize) -> PyResult<Value> {
     Ok(indexed_item(rt, items, index)?.unwrap_or(Value::UNDEFINED))
+}
+
+/// `HasProperty` followed by `Get`. Both are separately observable on a proxy
+/// in the prototype chain. Packed own data needs neither lookup.
+#[inline]
+fn present_item(rt: &mut Rt, items: Gc<List>, index: usize) -> PyResult<Option<Value>> {
+    if list::has_own_index(items, index) {
+        return Ok(list::item_at(items, index));
+    }
+    present_item_slow(rt, items, index)
+}
+
+#[cold]
+fn present_item_slow(rt: &mut Rt, items: Gc<List>, index: usize) -> PyResult<Option<Value>> {
+    let array = items.value(rt);
+    let index = index_value(index);
+    if super::ops_helpers::has_property(rt, array, index)? {
+        return get_prop(rt, array, index).map(Some);
+    }
+    Ok(None)
 }
 
 /// Copies a range that was bounded before argument conversion, which may resize `items`.
@@ -1028,7 +1053,7 @@ fn array_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, out.value(rt));
         for index in 0..len {
-            if let Some(value) = indexed_item(rt, items, index)? {
+            if let Some(value) = present_item(rt, items, index)? {
                 let mapped = visit(rt, &callback, value, index, args[0])?;
                 set_index(rt, out, index, mapped)?;
             }
@@ -1052,7 +1077,7 @@ fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
         {
             callback_arrays::warm_filter_one(rt)?;
         }
-        let Some(value) = indexed_item(rt, items, 0)? else { return list::from_slice(rt, &[]); };
+        let Some(value) = present_item(rt, items, 0)? else { return list::from_slice(rt, &[]); };
         return abi::rooted(rt, 1, |rt, root| {
             root.set(0, value); // The callback may remove its argument from the receiver.
             let keep = js_truthy(visit(rt, &callback, value, 0, args[0])?);
@@ -1062,7 +1087,7 @@ fn array_filter(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     abi::rooted(rt, 2, |rt, roots| {
         let mut output = None;
         for index in 0..len {
-            if let Some(value) = indexed_item(rt, items, index)? {
+            if let Some(value) = present_item(rt, items, index)? {
                 // The callback can remove `value` from the input and trigger a GC.
                 roots.set(0, value);
                 if js_truthy(visit(rt, &callback, value, index, args[0])?) {
@@ -1104,7 +1129,7 @@ fn reduce_over(
         loop {
             let index = next(&mut indices)
                 .ok_or_else(|| type_error(rt, "Reduce of empty array with no initial value"))?;
-            if let Some(value) = indexed_item(rt, items, index)? {
+            if let Some(value) = present_item(rt, items, index)? {
                 break value;
             }
         }
@@ -1120,7 +1145,7 @@ fn reduce_over(
         let acc = callback.fold(rt, items, &mut indices, reverse, roots[0]);
         roots.set(0, acc);
         while let Some(index) = next(&mut indices) {
-            if let Some(value) = indexed_item(rt, items, index)? {
+            if let Some(value) = present_item(rt, items, index)? {
                 let acc = callback.reduce(rt, roots[0], value, index_value(index), args[0])?;
                 roots.set(0, acc);
             }
@@ -1147,7 +1172,7 @@ fn array_for_each(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     let callback = iteration_callback(rt, args)?;
     for index in 0..len {
-        if let Some(value) = indexed_item(rt, items, index)? {
+        if let Some(value) = present_item(rt, items, index)? {
             visit(rt, &callback, value, index, args[0])?;
         }
     }
@@ -1174,7 +1199,7 @@ fn find_position<const REVERSE: bool>(rt: &mut Rt, args: &[Value], export: &'sta
         for offset in 0..len {
             let index = if REVERSE { len - 1 - offset } else { offset };
             // Unlike some/every, find-style methods visit absent indices.
-            let value = indexed_item(rt, items, index)?.unwrap_or(Value::UNDEFINED);
+            let value = get_item(rt, items, index)?;
             roots.set(0, value);
             if js_truthy(visit(rt, &callback, value, index, args[0])?) {
                 return Ok(Found::At(Some((index, roots[0]))));
@@ -1229,7 +1254,7 @@ fn array_test<const MATCH: bool>(rt: &mut Rt, args: &[Value], export: &'static s
     }
     let callback = iteration_callback(rt, args)?;
     for index in 0..len {
-        if let Some(value) = indexed_item(rt, items, index)?
+        if let Some(value) = present_item(rt, items, index)?
             && js_truthy(visit(rt, &callback, value, index, args[0])?) == MATCH
         {
             return Ok(Value::from_bool(MATCH));
@@ -1263,21 +1288,56 @@ fn array_flat(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     Ok(out.value(rt))
 }
 
+/// Flatten one mapper result which passed `IsArray`, including a proxy for an
+/// array. The target belongs to the builtin and never escapes to guest code.
+pub(super) fn flatten_mapped_array(rt: &mut Rt, out: Gc<List>, mapped: Value) -> PyResult<()> {
+    abi::rooted(rt, 1, |rt, root| {
+        root.set(0, mapped);
+        if let Some(inner) = super::arguments::array_items(rt, mapped) {
+            let len = list::len(inner);
+            if !list::has_holes(inner) && !rt.heap().alloc_observed() {
+                list::reserve_js_push(rt, out, len)?;
+                // SAFETY: the rooted source is distinct from the private target, and
+                // neither the copy nor reserve above runs guest code.
+                return list::extend_from_slice(rt, out, unsafe { list::items_slice(&inner) });
+            }
+            for index in 0..len {
+                if let Some(value) = present_item(rt, inner, index)? {
+                    list::append(rt, out, value)?;
+                }
+            }
+        } else {
+            let len = length_of_array_like(rt, mapped)? as u64;
+            for index in 0..len {
+                let key = int_value(index as i64);
+                if super::ops_helpers::has_property(rt, mapped, key)? {
+                    let value = get_prop(rt, mapped, key)?;
+                    list::append(rt, out, value)?;
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 fn array_flat_map(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let items = this_array!(rt, args, "flatMap");
     default_species_or!(rt, items, args, "flatMap");
     let len = list::len(items);
+    if let Some(result) = callback_arrays::flat_map(rt, args, len)? {
+        return Ok(result);
+    }
     let callback = iteration_callback(rt, args)?;
     let out = list::with_capacity(rt, 0)?;
     abi::rooted(rt, 1, |rt, roots| {
         roots.set(0, out.value(rt));
         for index in 0..len {
-            if let Some(value) = indexed_item(rt, items, index)? {
+            if let Some(value) = present_item(rt, items, index)? {
                 let mapped = visit(rt, &callback, value, index, args[0])?;
-                if let Some(inner) = super::arguments::array_items(rt, mapped) {
-                    flatten_into(rt, out, inner, list::len(inner), 0.0)?;
+                if super::proxy::is_array(rt, mapped)? {
+                    flatten_mapped_array(rt, out, mapped)?;
                 } else {
-                    list::append(rt, out, mapped)?;
+                    callback_arrays::append_result(rt, out, mapped)?;
                 }
             }
         }

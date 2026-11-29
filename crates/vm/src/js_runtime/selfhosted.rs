@@ -28,11 +28,18 @@ pub(super) struct CallbackKernel {
     template: StateKey,
     sites: StateKey,
     helpers: bool,
+    loop_budget: u16,
 }
 
 impl CallbackKernel {
     pub(super) const fn new(module: &'static str, export: &'static str) -> Self {
-        Self { module, export, template: StateKey::new(export), sites: StateKey::new(export), helpers: false }
+        Self { module, export, template: StateKey::new(export), sites: StateKey::new(export), helpers: false, loop_budget: u16::MAX }
+    }
+
+    /// Array kernels are memoized and bounded by a length snapshot. They can
+    /// warm in a fraction of an ordinary JS loop's baseline-to-trace budget.
+    pub(super) const fn array(module: &'static str, export: &'static str) -> Self {
+        Self { loop_budget: crate::state::DEFAULT_JIT_HOTLOOP, ..Self::new(module, export) }
     }
 
     pub(super) const fn with_helpers(module: &'static str, export: &'static str) -> Self {
@@ -42,7 +49,21 @@ impl CallbackKernel {
     /// Select before any callback is invoked. A native decline is an ordinary
     /// routing decision, never a request to retry partially executed guest code.
     pub(super) fn select(&'static self, rt: &mut Rt, callback: Value, this_arg: Value, work: usize) -> PyResult<Option<SelectedKernel>> {
-        if !direct_callback(rt, callback, this_arg, work) { return Ok(None); }
+        let vm = vm_of(rt);
+        let tracing = vm.config().jit;
+        let array_kernel = self.loop_budget != u16::MAX;
+        let baseline = array_kernel && !matches!(vm.config().baseline, crate::state::Baseline::Off);
+        if !vm.config().hot || !(tracing || baseline) || vm.jit_engine_ptr().is_none() {
+            return Ok(None);
+        }
+        let threshold = vm.config().jit_hotloop.max(1).min(self.loop_budget);
+        if !eligible_callback(rt, callback, this_arg, work, threshold) { return Ok(None); }
+        if !tracing {
+            // The baseline tier compiles the shared body, not a new trace tree
+            // for each site. Its bytecode-to-bytecode calls keep callback frames
+            // in the same driver activation, even when the callback is cold.
+            return self.fallback(rt, baseline);
+        }
         let fn_code = Gc::<Function>::exact(callback).expect("eligible callback").code();
         let key = fn_code.value(rt);
         let Some(frame) = vm_of(rt).python_frames().next() else { return Ok(None); };
@@ -74,12 +95,14 @@ impl CallbackKernel {
             arms
         };
         let state = match weak_collections::trusted_get(arms, key) {
-            Some(value) if value == Value::FALSE => return Ok(None),
+            Some(value) if value == Value::FALSE => return self.fallback(rt, baseline),
             Some(value) if value.is_list() => Gc::<List>::exact(value).expect("kernel trial state"),
             seen => {
                 if seen.is_none() {
-                    if weak_collections::trusted_len(arms) >= 2 { return Ok(None); }
-                    if work < 32 * usize::from(vm_of(rt).config().jit_hotloop.max(1))
+                    if weak_collections::trusted_len(arms) >= 2 {
+                        return self.fallback(rt, baseline);
+                    }
+                    if work < 32 * usize::from(threshold)
                         || (!self.helpers && fn_code.callback_has_calls())
                     {
                         // Medium traversals need reuse to amortize compilation. Even
@@ -90,18 +113,14 @@ impl CallbackKernel {
                     }
                 }
                 let (function, scope) = self.specialize(rt)?;
-                if seen == Some(Value::TRUE) && !self.helpers
-                    && let [_] = scope.loops()
-                {
-                    // A previously observed traversal already supplied the backedge
-                    // budget. Give its fresh clone a root trial at the first latch,
-                    // before a callee's return can install a continuation inside
-                    // the kernel and consume the loop's backedges.
-                    let vm = vm_of(rt);
-                    if vm.config().hot && !vm.config().jit_stress {
-                        // SAFETY: this new, prepared single-loop clone owns exactly
-                        // one hot-counter slot, independent of its exec-copy address.
-                        unsafe { *scope.hot() = crate::hot::scaled(vm, 1) };
+                if !self.helpers && let [_] = scope.loops() && !vm_of(rt).config().jit_stress {
+                    // Warm inside private array bodies: even a reused callback
+                    // can start this traversal on cold work (a miss in a new
+                    // per-call memo, for example). Observe the steady loop.
+                    let edges = if array_kernel { Some(threshold) } else { seen.map(|_| 1) };
+                    if let Some(edges) = edges {
+                        // SAFETY: the prepared clone owns one hot-counter slot.
+                        unsafe { *scope.hot() = crate::hot::scaled(vm_of(rt), edges) };
                     }
                 }
                 let state = list::from_slice(rt, &[function, scope.value(rt), int_value(TRIAL_CALLS), int_value(0), int_value(0)])?;
@@ -125,10 +144,11 @@ impl CallbackKernel {
             // of a sorting kernel, rather than treating every merge as a deopt.
             if !live || entries.saturating_sub(previous) > (window as u64 / 4).max(2) {
                 if vm_of(rt).config().jit_dump & crate::state::JIT_DUMP_TRACE != 0 {
-                    eprintln!("[jit] callback kernel {} pc {pc} to native: covered={live}, reentries={}, work={window}", self.export, entries.saturating_sub(previous));
+                    let tier = if baseline { "baseline" } else { "native" };
+                    eprintln!("[jit] callback kernel {} pc {pc} to {tier}: covered={live}, reentries={}, work={window}", self.export, entries.saturating_sub(previous));
                 }
                 weak_collections::put(rt, arms, key, Value::FALSE)?;
-                return Ok(None);
+                return self.fallback(rt, baseline);
             }
             set_trial(rt, state, 4, capped(entries));
             remaining = REVIEW_CALLS;
@@ -138,6 +158,13 @@ impl CallbackKernel {
         set_trial(rt, state, 2, remaining - 1);
         set_trial(rt, state, 3, capped((window as u64).saturating_add(steps as u64)));
         Ok(Some(SelectedKernel(field(0))))
+    }
+
+    fn fallback(&'static self, rt: &mut Rt, baseline: bool) -> PyResult<Option<SelectedKernel>> {
+        if !baseline { return Ok(None); }
+        let template = self.template(rt)?;
+        template.code().add_jit_policy(JitPolicy::NO_TRACE);
+        Ok(Some(SelectedKernel(template.value(rt))))
     }
 
     fn specialize(&'static self, rt: &mut Rt) -> PyResult<(Value, Gc<Code>)> {
@@ -152,6 +179,16 @@ impl CallbackKernel {
         }
         // Leaf kernels call only parameters or intrinsics. Share their immutable
         // environment/metadata, but never quickened words, hot counters or anchors.
+        let template = self.template(rt)?;
+        let vm = vm_of(rt);
+        let code = crate::code::replace(vm, template.code(), &CodeReplace::default())?;
+        code.add_jit_policy(JitPolicy::NATIVE_BUILTIN);
+        let cloned = function::new(vm, code, template.globals(), template.builtins())?;
+        if !template.closure().is_none() { function::set_field(vm, cloned, FunctionField::Closure, template.closure()); }
+        Ok((cloned.value(&vm.rt), code))
+    }
+
+    fn template(&'static self, rt: &mut Rt) -> PyResult<Gc<Function>> {
         let mut template = state_rt(rt, &self.template);
         if template.is_unbound() {
             let module = library::intrinsic(vm_of(rt), self.module)?;
@@ -159,13 +196,7 @@ impl CallbackKernel {
             template = attribute::getattr(rt, module, key)?;
             vm_of(rt).set_state(&self.template, template);
         }
-        let template = Gc::<Function>::exact(template).expect("private bytecode export");
-        let vm = vm_of(rt);
-        let code = crate::code::replace(vm, template.code(), &CodeReplace::default())?;
-        code.add_jit_policy(JitPolicy::NATIVE_BUILTIN);
-        let cloned = function::new(vm, code, template.globals(), template.builtins())?;
-        if !template.closure().is_none() { function::set_field(vm, cloned, FunctionField::Closure, template.closure()); }
-        Ok((cloned.value(&vm.rt), code))
+        Ok(Gc::<Function>::exact(template).expect("private bytecode export"))
     }
 }
 
@@ -207,12 +238,18 @@ impl SelectedKernel {
 /// receiver convention. Retain the native path for small scans, profilers, exotic
 /// callables and any invocation that actually needs to bind a non-undefined `this`.
 pub(super) fn direct_callback(rt: &Rt, callback: Value, this_arg: Value, count: usize) -> bool {
+    // SAFETY: JS builtins always receive the active VM runtime.
+    let vm = unsafe { crate::VmThread::from_rt_ref(rt) };
+    vm.config().jit && eligible_callback(rt, callback, this_arg, count, vm.config().jit_hotloop.max(1))
+}
+
+fn eligible_callback(rt: &Rt, callback: Value, this_arg: Value, count: usize, threshold: u16) -> bool {
     // SAFETY: js_runtime builtins always receive the active VM runtime.
     let vm = unsafe { crate::VmThread::from_rt_ref(rt) };
     // A helper loop first interprets its prefix and records/compiles a native
     // pass. A traversal barely over the hot threshold cannot amortize that.
-    let minimum = 4 * usize::from(vm.config().jit_hotloop.max(1));
-    if !this_arg.is_undefined() || !vm.config().jit || count < minimum
+    let minimum = 4 * usize::from(threshold);
+    if !this_arg.is_undefined() || count < minimum
         || vm.tracing_active() || rt.heap().alloc_observed()
     {
         return false;
