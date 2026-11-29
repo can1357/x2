@@ -789,14 +789,14 @@ const ITEMS: u64 = 0x6000;
 /// `for j in it: s += v[j]` over a range iterator `it` (r0), the list `v` (r1), `j` (r2) and
 /// `s` (r3), as the recorder leaves it: `j` from its slot, the range bound of the first index
 /// (0008–0020: the iterator's state, `GT step 0`, the step and the remaining count as `i64`,
-/// `remaining - 1`, its product, `last`, `GE current 0`, `ABC len last`; descending `LT step
-/// 0`, `current - step`, `GE last 0`, `ABC len (current - step)`), the index, then the step
+/// `remaining - 1`, its product, `last`, `GE previous 0`, `ABC len last`; descending `LT step
+/// 0`, `GE last 0`, `ABC len previous`, where `previous = current - step`), then the index and step
 /// (`ITER_NEXT` at the loop's end). `extra` goes before the step.
 fn range_plain(ascending: bool, extra: &str) -> String {
-    let (sign, previous, low, high) = if ascending {
-        ("GT", "0018 nil NOP", "0012", "0017")
+    let (sign, low, high) = if ascending {
+        ("GT", "0018", "0017")
     } else {
-        ("LT", "0018 i64 SUB 0012 0013", "0017", "0018")
+        ("LT", "0017", "0018")
     };
     trace(
         "k K004 int KINT 0
@@ -822,7 +822,7 @@ k K010 i64 KI64 1
 0015 i64 SUB 0014 K010
 0016 i64 MUL 0015 0013
 0017 i64 ADD 0012 0016
-{previous}
+0018 i64 SUB 0012 0013
 0019 > nil GE {low} K008
 0020 > nil ABC 0005 {high}
 0021 > nil ABC 0005 0006
@@ -853,6 +853,7 @@ fn range_bound(ascending: bool, len: u16) -> crate::ir::RangeBound {
         iterator: r(2),
         len: r(len),
         current: r(3),
+        shift: 0,
         ascending,
         members: [
             r(13),
@@ -860,11 +861,7 @@ fn range_bound(ascending: bool, len: u16) -> crate::ir::RangeBound {
             r(15),
             r(16),
             r(17),
-            if ascending {
-                crate::ir::IrRef::NONE_OPERAND
-            } else {
-                r(18)
-            },
+            r(18),
             r(19),
             r(20),
         ],
@@ -904,8 +901,89 @@ fn a_range_bound_removes_the_body_index_checks() {
         verify(&buf, None).unwrap_or_else(|error| panic!("{error:?}\n{}", dump(&buf)));
         assert_eq!(body_count(&buf, IrOp::ABC), 0, "\n{}", dump(&buf));
         assert_eq!(body_count(&buf, IrOp::GE), 0, "\n{}", dump(&buf));
-        // Nor is the bound itself copied.
+        // Endpoint arithmetic with no remaining use is dead.
+        crate::opt::dce::dce(&mut buf);
         assert_eq!(body_count(&buf, IrOp::MUL), 0, "\n{}", dump(&buf));
+    }
+}
+
+/// A second step in the recorded strip, with a check of `item - 1` between steps. The
+/// endpoint checks cover the unshifted item as well: `previous >= 1`, `last < len`.
+fn shifted_range_group() -> String {
+    range_plain(true, "")
+        .replace("GE 0018 K008", "GE 0018 K010")
+        .replace(
+            "snap 2 ins 0035 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0008 3:0027 ]",
+            "snap 2 ins 0035 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0008 3:0027 ]
+0035 > int SUBOV 0008 K006
+0036 i64 CONV 0035 int.i64
+0037 > nil GE 0036 K008
+0038 > nil ABC 0005 0036
+snap 3 ins 0039 pc 5 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0008 3:0027 ]
+0039 > nil GT 0030 K004
+0040 > int ADDOV 0029 0009
+0041 int SUB 0030 K006
+0042 nil FSTORE 0031 0040
+0043 nil FSTORE 0033 0041
+0044 ptr AREF 0022 0036
+0045 nil ASTORE 0044 0027
+snap 4 ins 0046 pc 4 top 4 depth 0 flags 0 count 0 mcofs 0 [ 2:0029 3:0027 ]",
+        )
+}
+
+fn shifted_group_loaded(text: &str) -> IrBuf {
+    let mut buf = load(text);
+    let mut bound = range_bound(true, 5);
+    bound.shift = -1;
+    buf.add_range_bound(bound);
+    buf
+}
+
+fn optimize_shifted_group(text: &str) -> IrBuf {
+    let mut buf = shifted_group_loaded(text);
+    optimize(&mut buf, &mut range_opt()).expect("optimises");
+    verify(&buf, None).unwrap_or_else(|error| panic!("{error:?}\n{}", dump(&buf)));
+    buf
+}
+
+#[test]
+fn shifted_range_bound_covers_the_consumed_items_of_a_strip() {
+    let buf = optimize_shifted_group(&shifted_range_group());
+    assert_eq!(body_count(&buf, IrOp::ABC), 0, "\n{}", dump(&buf));
+    assert_eq!(body_count(&buf, IrOp::GE), 0, "\n{}", dump(&buf));
+    assert_eq!(body_count(&buf, IrOp::FSTORE), 4, "\n{}", dump(&buf));
+    assert_eq!(body_count(&buf, IrOp::ASTORE), 1, "\n{}", dump(&buf));
+}
+
+#[test]
+fn shifted_range_bound_rejects_unproven_indices_and_updates() {
+    for (from, to) in [
+        // A future guard is not a proof that the not-yet-consumed index exists.
+        ("SUBOV 0008 K006", "SUBOV 0029 K006"),
+        // +1 lies outside the proved [-1, 0] offsets.
+        ("SUBOV 0008 K006", "ADDOV 0008 K006"),
+        // The closing slot need not carry the last successfully consumed item.
+        ("[ 2:0029 3:0027 ]", "[ 2:0040 3:0027 ]"),
+        // A wrapping progression or a remaining count that does not decrease.
+        ("0040 > int ADDOV", "0040 int ADD"),
+        ("0041 int SUB 0030 K006", "0041 int ADD 0030 K006"),
+    ] {
+        let buf = optimize_shifted_group(&shifted_range_group().replace(from, to));
+        assert!(body_count(&buf, IrOp::ABC) > 0, "{to}\n{}", dump(&buf));
+    }
+}
+
+#[test]
+fn shifted_range_bound_rejects_mutating_calls_and_aliased_state_writes() {
+    let group = shifted_range_group();
+    for tail in [
+        "0046 val CALLS 0002 call:3\nsnap 4 ins 0047",
+        "0046 > obj SLOAD #3 #0x1\n0047 ptr FREF 0046 rangeit.remaining\n\
+         0048 nil FSTORE 0047 K006\nsnap 4 ins 0049",
+    ] {
+        let buf = shifted_group_loaded(&group.replace("snap 4 ins 0046", tail));
+        let iterator = buf.range_bounds()[0].iterator;
+        assert!(super::range_items(&buf, buf.nins(), iterator).is_none(), "{tail}");
     }
 }
 
@@ -1071,8 +1149,11 @@ fn range_memory(rng: &mut Rng) -> (Vec<u64>, Vec<(u64, u64)>) {
 
 #[test]
 fn range_bounded_loops_exit_like_the_plain_trace() {
-    for ascending in [true, false] {
-        let plain = range_loaded(ascending, "");
+    for plain in [
+        range_loaded(true, ""),
+        range_loaded(false, ""),
+        shifted_group_loaded(&shifted_range_group()),
+    ] {
         let mut optimised = plain.clone();
         optimize(&mut optimised, &mut range_opt()).expect("optimises");
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);

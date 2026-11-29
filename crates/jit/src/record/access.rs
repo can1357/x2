@@ -2210,11 +2210,9 @@ pub(super) fn bytes_equal(rec: &mut Recorder, a: IrRef, b: IrRef) -> RecResult<I
 /// Items a range iterator must have left at recording for a range bound (`range_bound`).
 const RANGE_BOUND_ITEMS: i64 = 16;
 
-/// When the index `key` is the loop's range iterator's item (the loop's `ITER_NEXT` writes it:
-/// the slot's `SLOAD`, or the step's `FLOAD it rangeit.current`) and every
-/// item the iterator has left is in range now, guards that once (jit-ir.md §11.2) and records
-/// the bound: the loop body then drops the checks of later items against the same, unchanged
-/// length (`opt::loop_`).
+/// Guard the interval of remaining range items, including the just-yielded item and
+/// their shifts from zero to a constant index displacement. `opt::loop_` only uses
+/// the proof with the same length and an item known to come from a successful step.
 fn range_bound(rec: &mut Recorder, key: IrRef, len: IrRef, len_now: usize) -> RecResult<()> {
     if key.is_const()
         || rec.depth() != 0
@@ -2239,10 +2237,11 @@ fn range_bound(rec: &mut Recorder, key: IrRef, len: IrRef, len_now: usize) -> Re
     let Some(it) = heap_ref(rec, header.b)? else {
         return Ok(());
     };
-    let item = rec.ir().ins(key);
+    let (base, shift) = crate::opt::narrow::index_shift(rec.ir(), key).unwrap_or((key, 0));
+    let item = rec.ir().ins(base);
     let loaded =
         item.op() == IrOp::FLOAD && item.op1 == it.0 && item.op2 == Field::RangeItCurrent as u16;
-    let mut slot = key;
+    let mut slot = base;
     if rec.ir().op(slot) == IrOp::UNBOX {
         slot = rec.ir().ins(slot).ref1();
     }
@@ -2254,7 +2253,8 @@ fn range_bound(rec: &mut Recorder, key: IrRef, len: IrRef, len_now: usize) -> Re
             .ir()
             .range_bounds()
             .iter()
-            .any(|bound| bound.iterator == it && bound.len == len)
+            .any(|b| b.iterator == it && b.len == len
+                && (b.shift.min(0)..=b.shift.max(0)).contains(&shift))
     {
         return Ok(());
     }
@@ -2266,18 +2266,25 @@ fn range_bound(rec: &mut Recorder, key: IrRef, len: IrRef, len_now: usize) -> Re
         return Ok(());
     };
     let ascending = step > 0;
-    // The lowest and the highest index the guards check: ascending `current` and `last`;
-    // descending `last` and `current - step` (the item just yielded, at least `current`).
+    // Include the item just yielded: the loop snapshot can carry it to the first access
+    // of the next group even when the bound was recorded after the final iterator step.
     let in_range = |index: i64| usize::try_from(index).is_ok_and(|index| index < len_now);
     let (low_now, high_now) = if ascending {
-        (current, last)
+        (current - step, last)
     } else {
-        (last, current.saturating_sub(step))
+        (last, current - step)
     };
     // The bound costs about as much as the checks of two items: a loop with only a few items
     // left at recording (an inner `range(3)`, entered once per outer iteration) runs better
     // without it.
-    if remaining < RANGE_BOUND_ITEMS || !in_range(low_now) || !in_range(high_now) {
+    // Immediate counters use signed 47-bit payloads. Bounding |step| at run time
+    // leaves room in i64 for (remaining - 1) * step, current, and an index shift.
+    const MAX_BOUND_STEP: i64 = 1 << 16;
+    if remaining < RANGE_BOUND_ITEMS
+        || step.unsigned_abs() > MAX_BOUND_STEP as u64
+        || !low_now.checked_add(shift.min(0)).is_some_and(in_range)
+        || !high_now.checked_add(shift.max(0)).is_some_and(in_range)
+    {
         return Ok(());
     }
     let ty = runtime(rec).ty(BuiltinType::RangeIterator);
@@ -2288,6 +2295,8 @@ fn range_bound(rec: &mut Recorder, key: IrRef, len: IrRef, len_now: usize) -> Re
     let remaining_ref = rec.emit(IrOp::FLOAD, int, it.0, Field::RangeItRemaining as u16)?;
     let zero = ir_ok(rec.ir().kint(0))?;
     rec.guard(if ascending { IrOp::GT } else { IrOp::LT }, step_ref, zero)?;
+    let step_limit = ir_ok(rec.ir().kint(if ascending { MAX_BOUND_STEP } else { -MAX_BOUND_STEP }))?;
+    rec.guard(if ascending { IrOp::LE } else { IrOp::GE }, step_ref, step_limit)?;
     let mode = conv_mode(IrType::INT, IrType::I64);
     let first64 = rec.emit(IrOp::CONV, IrType::I64, current_ref.0, mode)?;
     let step64 = rec.emit(IrOp::CONV, IrType::I64, step_ref.0, mode)?;
@@ -2296,11 +2305,20 @@ fn range_bound(rec: &mut Recorder, key: IrRef, len: IrRef, len_now: usize) -> Re
     let before_last = rec.emit(IrOp::SUB, IrType::I64, remaining64.0, one.0)?;
     let offset = rec.emit(IrOp::MUL, IrType::I64, before_last.0, step64.0)?;
     let last_ref = rec.emit(IrOp::ADD, IrType::I64, first64.0, offset.0)?;
-    let (low, high, previous) = if ascending {
-        (first64, last_ref, IrRef::NONE_OPERAND)
+    let previous = rec.emit(IrOp::SUB, IrType::I64, first64.0, step64.0)?;
+    let (low, high) = if ascending {
+        (previous, last_ref)
     } else {
-        let previous = rec.emit(IrOp::SUB, IrType::I64, first64.0, step64.0)?;
-        (last_ref, previous, previous)
+        (last_ref, previous)
+    };
+    let (low, high) = if shift < 0 {
+        let delta = ki64(rec, shift)?;
+        (rec.emit(IrOp::ADD, IrType::I64, low.0, delta.0)?, high)
+    } else if shift > 0 {
+        let delta = ki64(rec, shift)?;
+        (low, rec.emit(IrOp::ADD, IrType::I64, high.0, delta.0)?)
+    } else {
+        (low, high)
     };
     let zero64 = ki64(rec, 0)?;
     let low_guard = rec.emit(IrOp::GE, IrType::NIL.guarded(), low.0, zero64.0)?;
@@ -2308,7 +2326,8 @@ fn range_bound(rec: &mut Recorder, key: IrRef, len: IrRef, len_now: usize) -> Re
     rec.ir().add_range_bound(RangeBound {
         iterator: it,
         len,
-        current: key,
+        current: base,
+        shift,
         ascending,
         members: [
             step64,

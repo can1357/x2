@@ -343,6 +343,24 @@ pub(super) fn integer_constant(buf: &IrBuf, r: IrRef) -> Option<i64> {
     }
 }
 
+/// `base + constant` in the immediate-int domain. A checked add/sub is exact on the
+/// continuing path. For a plain negative shift the caller must prove the mathematical
+/// result is nonnegative (and hence within the payload); never infer that from the add.
+pub(crate) fn index_shift(buf: &IrBuf, key: IrRef) -> Option<(IrRef, i64)> {
+    let ir = buf.ins(key);
+    if ir.t.base() != IrType::INT {
+        return None;
+    }
+    let (base, delta) = match ir.op() {
+        IrOp::ADD | IrOp::ADDOV => kint(buf, ir.ref2())
+            .map(|k| (ir.ref1(), k))
+            .or_else(|| kint(buf, ir.ref1()).map(|k| (ir.ref2(), k)))?,
+        IrOp::SUB | IrOp::SUBOV => (ir.ref1(), -kint(buf, ir.ref2())?),
+        _ => return None,
+    };
+    (delta < 0 || ir.t.is_guard()).then_some((base, delta))
+}
+
 fn interval_of(buf: &IrBuf, intervals: &[Interval], r: IrRef) -> Interval {
     if r.is_const() {
         integer_constant(buf, r).map_or_else(|| range_of_type(buf.ty(r).base()), |k| [k; 2])

@@ -401,7 +401,7 @@ fn unroll(
         .map(IrRef)
         .find(|&r| buf.op(r) == IrOp::CALLG);
     let has_callg = first_callg.is_some();
-    let mut bounds = closed_range_bounds(buf, invar, nsnap, loopmap);
+    let (mut bounds, items) = closed_range_bounds(buf, invar, loopmap);
     // Counter guards run under the loop snapshot, outside the copied iteration.
     let counters = narrow::bound_counters(buf, invar, loopmap)?;
     induction_range_bounds(buf, invar, loopmap, &counters, &mut bounds)?;
@@ -475,9 +475,8 @@ fn unroll(
                 continue;
             }
         }
-        if range_bounded(buf, &bounds, &state, IrRef(ins)) {
-            // A range bound's own instructions, or a check of a later step's index it covers
-            // (jit-ir.md §11.2): nothing to copy.
+        if range_bounded(buf, &bounds, &items, &state, IrRef(ins)) {
+            // A pre-roll endpoint guard, or a check of a later item it covers.
             continue;
         }
         if op == IrOp::NE && elided.contains(&ir.op1) {
@@ -753,89 +752,120 @@ fn carried_unbox(
     fits.then_some(alloc)
 }
 
-/// The range bounds (jit-ir.md §11.2) the body may rely on: their instructions only one
-/// another use (neither another pre-roll instruction nor a snapshot names them), and a key
-/// loaded from a slot gets the iterator's item back at the loop's end (the loop snapshot's
-/// entry is the step's `FLOAD iterator rangeit.current`).
+/// Verify the whole recorded group, not just its last snapshot. A checked `current + step`
+/// alone is *not* a yielded item: it may be the past-the-end value. A positive count and
+/// the matching decrement establish that the old current was consumed.
+fn range_items(buf: &IrBuf, invar: IrRef, iterator: IrRef) -> Option<Vec<(IrRef, IrRef)>> {
+    let mut current = IrRef::NONE_OPERAND;
+    let mut step = IrRef::NONE_OPERAND;
+    let mut remaining = IrRef::NONE_OPERAND;
+    let mut has_next = false;
+    let mut advancing = false;
+    let mut yielded = Vec::new();
+    for r in (IrRef::FIRST.0..invar.0).map(IrRef) {
+        let ins = buf.ins(r);
+        match ins.op() {
+            IrOp::CALLG | IrOp::CALLS | IrOp::XSTORE => return None,
+            IrOp::FLOAD if ins.ref1() == iterator && ins.t.base() == IrType::INT => {
+                match Field::from_u16(ins.op2) {
+                    Some(Field::RangeItCurrent) => current = r,
+                    Some(Field::RangeItStep) => step = r,
+                    Some(Field::RangeItRemaining) => {
+                        remaining = r;
+                        has_next = false;
+                    }
+                    _ => {}
+                }
+            }
+            IrOp::GT if ins.t.is_guard()
+                && ins.ref1() == remaining
+                && narrow::integer_constant(buf, ins.ref2()) == Some(0) =>
+            {
+                has_next = true;
+            }
+            IrOp::FSTORE => {
+                let addr = buf.ins(ins.ref1());
+                let field = Field::from_u16(addr.op2);
+                if !matches!(field, Some(
+                    Field::RangeItCurrent | Field::RangeItRemaining | Field::RangeItStep
+                )) {
+                    continue;
+                }
+                if addr.op() != IrOp::FREF || addr.ref1() != iterator {
+                    return None; // a different SSA object may alias the iterator
+                }
+                let value = ins.ref2();
+                match field {
+                    Some(Field::RangeItCurrent) if has_next && !advancing => {
+                        let add = buf.ins(value);
+                        if add.op() != IrOp::ADDOV
+                            || !add.t.is_guard()
+                            || add.t.base() != IrType::INT
+                            || !((add.ref1() == current && add.ref2() == step)
+                                || (add.ref2() == current && add.ref1() == step))
+                        {
+                            return None;
+                        }
+                        yielded.push((current, r));
+                        current = value;
+                        advancing = true;
+                    }
+                    Some(Field::RangeItRemaining) if advancing
+                        && narrow::index_shift(buf, value) == Some((remaining, -1)) =>
+                    {
+                        remaining = value;
+                        advancing = false;
+                        has_next = false;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => {}
+        }
+    }
+    (!advancing && !yielded.is_empty()).then_some(yielded)
+}
+
+/// A rotated header slot must carry a consumed item, not just an affine expression
+/// over a range state load. All accepted bounds belong to this one invariant iterator.
 fn closed_range_bounds(
     buf: &IrBuf,
     invar: IrRef,
-    nsnap: usize,
     loopmap: &[SnapEntry],
-) -> Vec<RangeBound> {
-    let item_of = |r: IrRef, iterator: IrRef| {
-        let r = if !r.is_const() && buf.op(r) == IrOp::BOX {
-            buf.ins(r).ref1()
-        } else {
-            r
+) -> (Vec<RangeBound>, Vec<(IrRef, IrRef)>) {
+    let Some(iterator) = buf.range_bounds().first().map(|b| b.iterator) else {
+        return (Vec::new(), Vec::new());
+    };
+    if iterator == IrRef::NONE_OPERAND || !narrow::fixed_slot(buf, loopmap, iterator) {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(items) = range_items(buf, invar, iterator) else {
+        return (Vec::new(), Vec::new());
+    };
+    let bounds = buf.range_bounds().iter().copied().filter(|bound| {
+        if bound.iterator != iterator {
+            return false;
+        }
+        if items.iter().any(|&(value, _)| value == bound.current) {
+            return true;
+        }
+        let Some(slot) = narrow::header_slot(buf, bound.current) else {
+            return false;
         };
-        !r.is_const()
-            && buf.op(r) == IrOp::FLOAD
-            && buf.ins(r).ref1() == iterator
-            && buf.ins(r).op2 == Field::RangeItCurrent as u16
-    };
-    let carried = |bound: &RangeBound| {
-        let mut key = bound.current;
-        if !key.is_const() && buf.op(key) == IrOp::UNBOX {
-            key = buf.ins(key).ref1();
-        }
-        if key.is_const() || buf.op(key) != IrOp::SLOAD {
-            return item_of(key, bound.iterator);
-        }
-        let slot = u32::from(buf.ins(key).op1);
-        loopmap
-            .iter()
-            .find(|entry| !entry.is_frame() && entry.slot() == slot)
-            .is_some_and(|entry| item_of(entry.value(), bound.iterator))
-    };
-    let bounds: Vec<RangeBound> = buf
-        .range_bounds()
-        .iter()
-        .copied()
-        .filter(|bound| {
-            bound
-                .members
-                .iter()
-                .all(|m| *m == IrRef::NONE_OPERAND || (*m >= IrRef::FIRST && *m < invar))
-                && carried(bound)
+        loopmap.iter().any(|e| {
+            if e.is_store() || e.is_frame() || e.slot() != slot {
+                return false;
+            }
+            let value = e.value();
+            let value = if buf.op(value) == IrOp::BOX {
+                buf.ins(value).ref1()
+            } else {
+                value
+            };
+            items.last().is_some_and(|&(last, _)| value == last)
         })
-        .collect();
-    let mut closed = vec![true; bounds.len()];
-    for r in (IrRef::FIRST.0..invar.0).map(IrRef) {
-        let ins = buf.ins(r);
-        let info = ins.op().info();
-        let operands = [
-            (info.op1 == Operand::Ref).then_some(ins.op1),
-            (info.op2 == Operand::Ref).then_some(ins.op2),
-        ];
-        for (bound, keep) in bounds.iter().zip(closed.iter_mut()) {
-            if bound.members.contains(&r) {
-                continue;
-            }
-            if operands.iter().flatten().any(|operand| {
-                bound
-                    .members
-                    .iter()
-                    .any(|m| *m != IrRef::NONE_OPERAND && m.0 == *operand)
-            }) {
-                *keep = false;
-            }
-        }
-    }
-    for n in 0..nsnap {
-        for entry in buf.snap_entries(n as u32) {
-            for (bound, keep) in bounds.iter().zip(closed.iter_mut()) {
-                if bound.members.contains(&entry.value()) {
-                    *keep = false;
-                }
-            }
-        }
-    }
-    bounds
-        .into_iter()
-        .zip(closed)
-        .filter_map(|(bound, keep)| keep.then_some(bound))
-        .collect()
+    }).collect();
+    (bounds, items)
 }
 
 /// Whether a recorded length can be reused by the body. Check the substitution too when
@@ -933,6 +963,7 @@ fn induction_range_bounds(
             iterator: IrRef::NONE_OPERAND,
             len,
             current: first,
+            shift: 0,
             ascending,
             members,
         };
@@ -946,29 +977,48 @@ fn induction_range_bounds(
     Ok(())
 }
 
-/// Whether the pre-roll instruction `r` needs no copy in the body because of a range bound
-/// whose length the body keeps (jit-ir.md §11.2): one of the bound's own instructions (they
-/// hold for every later step), or an `ABC len i`/`GE i 0` of `i = CONV current` whose body
-/// copy checks a later iterator item or counter value.
-fn range_bounded(buf: &IrBuf, bounds: &[RangeBound], state: &Unroll, r: IrRef) -> bool {
+/// The range endpoints proved in the pre-roll cover the copied index (including its
+/// checked shift), against the very same length. An item from this group may only be used
+/// after its successful step: an eventual exhaustion exit cannot justify an earlier access.
+fn range_bounded(
+    buf: &IrBuf,
+    bounds: &[RangeBound],
+    items: &[(IrRef, IrRef)],
+    state: &Unroll,
+    r: IrRef,
+) -> bool {
     let ins = buf.ins(r);
-    let index_of = |index: IrRef, bound: &RangeBound| int_index(buf, index) == Some(bound.current);
+    let index = match ins.op() {
+        IrOp::ABC => ins.ref2(),
+        IrOp::GE => ins.ref1(),
+        _ => return false,
+    };
+    let key = int_index(buf, index);
     bounds.iter().any(|bound| {
         if state.sub(bound.len.0) != bound.len.0 {
             return false;
         }
-        if bound.members.contains(&r) {
+        // Only elide the guards themselves. Endpoint arithmetic shared with another list,
+        // ordinary IR, or a snapshot still gets its normal substitution (DCE clears dead math).
+        if bound.members[6..].contains(&r) {
             return true;
         }
-        match ins.op() {
-            IrOp::ABC => ins.ref1() == bound.len && index_of(ins.ref2(), bound),
-            IrOp::GE => {
-                index_of(ins.ref1(), bound)
-                    && buf.op(ins.ref2()) == IrOp::KI64
-                    && buf.const_raw(ins.ref2()) == Some(0)
-            }
-            _ => false,
+        if (ins.op() == IrOp::ABC && ins.ref1() != bound.len)
+            || (ins.op() == IrOp::GE && narrow::integer_constant(buf, ins.ref2()) != Some(0))
+        {
+            return false;
         }
+        let Some(key) = key else { return false };
+        let item = |key| {
+            if bound.iterator == IrRef::NONE_OPERAND {
+                return key == bound.current;
+            }
+            (key == bound.current && narrow::header_slot(buf, key).is_some())
+                || items.iter().any(|&(value, issued)| value == key && issued < r)
+        };
+        item(key) || narrow::index_shift(buf, key).is_some_and(|(base, delta)| {
+            item(base) && (bound.shift.min(0)..=bound.shift.max(0)).contains(&delta)
+        })
     })
 }
 

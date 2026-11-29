@@ -90,13 +90,14 @@ pub struct RangeBound {
     /// The index key at the bound: the loop's item (its slot's load, or the step's item) for a
     /// range iterator, or the counter's first index.
     pub current: IrRef,
+    /// The checked interval covers the item and every shift between zero and this offset.
+    pub shift: i64,
     /// Whether the step is positive (later items are larger).
     pub ascending: bool,
-    /// The bound's own instructions: for a range iterator, the step and the remaining count as
-    /// `i64`, `remaining - 1`, its product with the step, the last item, descending the item
-    /// just yielded (`current - step`), `GE lowest 0` and `ABC len highest`; for an induction
-    /// counter, its `GE`/`ULE` pre-roll proofs. `NONE` for one not emitted or removed by FOLD.
-    /// A loop body does not copy them while it keeps `len`.
+    /// Iterator endpoint calculations (for rollback), then the low and high guards at
+    /// positions 6 and 7. Only the guards may be omitted: a computation can be shared with
+    /// ordinary code or another proof. Counter proofs use the first entries for their
+    /// preheader guards. `NONE` for an absent or folded instruction.
     pub members: [IrRef; 8],
 }
 
