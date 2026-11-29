@@ -1,7 +1,10 @@
-# RUN: --gc-stress --gc-verify --jit=on --jit-hotloop=3 --baseline=off %s
+# RUN: --gc-verify --jit=on --jit-hotloop=3 --baseline=off %s
 # ENV: X2_JIT_TRACEMAX=0
 
-# The recorder may allocate its constant slice before BUILD_SLICE has run.
+# The recorder may allocate its constant slice before BUILD_SLICE has run. Every
+# allocation from here on collects (`--gc-stress` would also collect through start-up).
+import gc
+gc.set_threshold(1)
 
 def siter1():
     s = "banana" * 1

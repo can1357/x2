@@ -110,6 +110,23 @@ impl Census {
 /// The positions of the set bits of a word, lowest first.
 struct Bits(u64);
 
+/// Whether `bytes` holds one byte throughout, zero or [`POISON`]: what free slots that
+/// nothing wrote to hold (never used, or freed while poisoning). One `memcmp` of the bytes
+/// against themselves shifted by one, which stays fast in unoptimized builds.
+fn untouched(bytes: &[u8]) -> bool {
+    matches!(bytes.first(), Some(&(0 | POISON))) && bytes[1..] == bytes[..bytes.len() - 1]
+}
+
+/// The offset of the first byte of the free slot `bytes` that differs from its fill, zero or
+/// [`POISON`] by its first byte; `None` when the slot is [`untouched`].
+fn written_at(bytes: &[u8]) -> Option<usize> {
+    if untouched(bytes) {
+        return None;
+    }
+    let fill = if bytes[0] == POISON { POISON } else { 0 };
+    bytes.iter().position(|&byte| byte != fill)
+}
+
 /// Bits of `slots` in one bitmap word.
 fn run_mask(slots: &Range<usize>, word: usize) -> u64 {
     let base = word * 64;
@@ -457,22 +474,33 @@ impl Arena {
     }
 
     /// [`Arenas::written_free_slot`] for this arena.
+    ///
+    /// Walks the free runs of each bitmap word and compares a whole run at once
+    /// ([`untouched`]); only a run that fails is checked slot by slot.
     fn written_free_slot(&self, pending: &Range<usize>) -> Option<(usize, usize)> {
         let size = self.class.bytes();
-        (0..self.slot_count)
-            .filter(|slot| !pending.contains(slot) && !self.is_allocated(*slot))
-            .find_map(|slot| {
-                let start = self.slot(slot).cast::<u8>().as_ptr();
-                // SAFETY: a free slot of this committed chunk: `size` readable bytes that no
-                // object owns.
-                let bytes = unsafe { slice::from_raw_parts(start, size) };
-                let fill = bytes[0];
-                let fill = if fill == POISON { POISON } else { 0 };
-                bytes
-                    .iter()
-                    .position(|&byte| byte != fill)
-                    .map(|offset| (start.addr(), start.addr() + offset))
-            })
+        (0..self.word_count()).find_map(|word| {
+            let mut free = self.free_bits(word) & !run_mask(pending, word);
+            while free != 0 {
+                let bit = free.trailing_zeros() as usize;
+                let len = (free >> bit).trailing_ones() as usize;
+                free &= !((u64::MAX >> (64 - len)) << bit);
+                let start = self.slot(word * 64 + bit).cast::<u8>().as_ptr();
+                // SAFETY: `len` free slots of this committed chunk: `len * size` readable
+                // bytes that no object owns.
+                let run = unsafe { slice::from_raw_parts(start, len * size) };
+                if untouched(run) {
+                    continue;
+                }
+                for bytes in run.chunks_exact(size) {
+                    if let Some(offset) = written_at(bytes) {
+                        let at = bytes.as_ptr().addr();
+                        return Some((at, at + offset));
+                    }
+                }
+            }
+            None
+        })
     }
 
     /// The objects whose bits are set in every bitmap of `maps` and clear in every bitmap of

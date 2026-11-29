@@ -189,6 +189,13 @@ missing_panics_doc = "allow" # Not every panic needs docs, especially assert!
 too_many_arguments = "allow" # Argument count is rarely the real complexity signal
 too_many_lines = "allow"     # Arbitrary limits don't account for necessary complexity
 
+# The collector stays optimized in debug builds: `--gc-verify` walks the whole heap at every
+# collection and `--gc-stress` collects at every allocation; unoptimized, that walk made a
+# debug fixture run four times longer (control_flow.ts: 381G → 96G instructions).
+# Debug assertions and overflow checks stay on.
+[profile.dev.package.gc]
+opt-level = 2
+
 [profile.release]
 codegen-units = 16
 lto = false # thin-local only

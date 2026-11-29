@@ -3487,9 +3487,18 @@ mod tests {
         pairs.iter().map(|pair| hide(pair.addr().get())).collect()
     }
 
-    /// Collects, then pops every queued object, hidden, in queue order.
-    #[inline(never)]
+    /// Collects, then pops every queued object, hidden, in queue order. Inlined into the
+    /// test, so the scrub runs from the test's frame: the frames below, the drain's
+    /// included, then never reuse a stale word of the dead setup frames.
+    #[inline(always)]
     fn finalization_order(fixture: &mut Fixture) -> Vec<usize> {
+        scrub_stack();
+        drain_finalizers(fixture)
+    }
+
+    /// [`finalization_order`] after the scrub.
+    #[inline(never)]
+    fn drain_finalizers(fixture: &mut Fixture) -> Vec<usize> {
         collect(fixture);
         let mut order = Vec::new();
         while let Some(object) = pop_finalizer(fixture) {
