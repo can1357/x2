@@ -701,3 +701,18 @@ fn javascript_numeric_diamonds_select_both_arms() {
         assert!(dump.contains(select), "no {select}:\n{dump}");
     }
 }
+
+/// The early returns and numeric tail of an inlined squareAdd-like kernel merge into SELECTs
+/// (its rare binary32-overflow path stays behind a guard): no outcome leaves the loop trace
+/// through a side trace, and the guarded tail returns the interpreter's values.
+#[test]
+fn javascript_numeric_tails_leave_no_side_traces() {
+    let program = data!("jit_shape_js_tail.js");
+    let (stdout, log) = run(&["--jit=on", "--baseline=off", "--jit-dump=trace"], program);
+    assert_eq!(stdout, "tail 250237280 1531 0\n");
+    let sides: Vec<&str> = log
+        .lines()
+        .filter(|line| line.starts_with("[jit] summary trace ") && line.contains(" side of "))
+        .collect();
+    assert!(sides.is_empty(), "side traces of the converted tail: {sides:?}\n{log}");
+}

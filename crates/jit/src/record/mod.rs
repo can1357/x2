@@ -792,9 +792,9 @@ pub struct Recorder {
     run: Option<Run>,
     /// A guarded constant diamond waiting for its observed arm to reach the join.
     diamond: Option<control::ConstDiamond>,
-    /// The join of a `JavaScript` diamond recorded as straight-line IR (`js::diamond`): the
-    /// interpreter runs the arm it took unrecorded until the frame reaches it.
-    js_join: Option<u32>,
+    /// What the recorder skips after a `JavaScript` branch recorded as straight-line IR
+    /// (`js::diamond`), while the interpreter runs the successor it took.
+    js_skip: Option<js::diamond::Skip>,
     /// The raise being recorded is elided: `access::raised_by` builds no exception.
     eliding: bool,
     /// The exception instance the last instruction constructed natively
@@ -1106,7 +1106,7 @@ impl Recorder {
             elided: None,
             run: None,
             diamond: None,
-            js_join: None,
+            js_skip: None,
             eliding: false,
             new_exception: None,
             call_arg_end: None,
@@ -3641,16 +3641,24 @@ impl Recorder {
         let start = st.pc.wrapping_sub(1);
         // SAFETY: the current frame runs `self.code`; `start` is its instruction's first word.
         let offset = unsafe { self.code.pc_of(start) };
-        if let Some(join) = self.js_join {
-            if offset != join {
-                // Both arms are recorded already: the one the interpreter runs adds nothing.
-                return if self.last.is_some_and(|last| offset > last) && offset < join {
-                    Step::Skip
-                } else {
-                    Step::Stop(End::Abort(Abort("diamond arm left its join")))
-                };
+        if let Some(skip) = self.js_skip {
+            // Both successors are recorded already: the one the interpreter runs adds nothing,
+            // up to the join, or to the `RETURN`, whose register gets the merged value.
+            let ret = decode(self.code, offset).filter(|insn| insn.op == Op::RETURN);
+            match (skip, ret) {
+                (js::diamond::Skip::Join(join), _) if offset == join => {}
+                (js::diamond::Skip::Return(value), Some(ret)) => self.set(ret.a, value),
+                (js::diamond::Skip::Join(join), _)
+                    if self.last.is_some_and(|last| offset > last) && offset < join =>
+                {
+                    return Step::Skip;
+                }
+                (js::diamond::Skip::Return(_), None) if self.last.is_some_and(|last| offset > last) => {
+                    return Step::Skip;
+                }
+                _ => return Step::Stop(End::Abort(Abort("diamond arm left its join"))),
             }
-            self.js_join = None;
+            self.js_skip = None;
         }
         self.forget_dead_js_locals(offset);
         // Back at a loop root's header after a call that may have changed what the trace
