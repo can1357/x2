@@ -558,6 +558,9 @@ fn finish(
 }
 
 const COLLECTING: &[IrOp] = opcodes_where!(op => op.may_collect());
+/// Collecting ops that can run code: a sinkable allocation's collection queues finalizers for
+/// the next poll and frees nothing the trace can still reach.
+const RUNS_CODE: &[IrOp] = opcodes_where!(op => op.may_collect() && !op.is_sinkable());
 const CLOBBERS: &[IrOp] =
     opcodes_where!(op => op.may_collect() || op.is_memory_store() || matches!(op, IrOp::LREV));
 
@@ -575,9 +578,10 @@ fn cse_floor(buf: &IrBuf, ins: IrIns) -> u16 {
     let readonly_field = || Field::from_u16(ins.op2).is_some_and(Field::readonly);
     match ins.op() {
         IrOp::SLOAD => last_of(buf, &[IrOp::CALLG, IrOp::CALLS]),
-        // Neither an element store nor a pure CALLN (e.g. fma) can resize or
-        // collect the owner. An unrelated borrowing helper still ends reuse below.
-        IrOp::CALLL if buffer_layout_query(ins) => last_of(buf, COLLECTING),
+        // Neither an element store, a pure CALLN (e.g. fma) nor an allocation can resize
+        // or release the owner, which each access keeps alive (`USE`). An unrelated
+        // borrowing helper still ends reuse below.
+        IrOp::CALLL if buffer_layout_query(ins) => last_of(buf, RUNS_CODE),
         IrOp::FLOAD if readonly_field() => last_of(buf, COLLECTING),
         IrOp::XLOAD if ins.op2 & XLOAD_READONLY != 0 => last_of(buf, COLLECTING),
         IrOp::FLOAD

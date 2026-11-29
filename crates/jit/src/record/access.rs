@@ -2656,16 +2656,25 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
+/// The constant format and class provider operands of a guarded native buffer's queries.
+pub(super) fn buffer_query(
+    rec: &mut Recorder,
+    code: u8,
+    provider: Option<objects::buffer::CountedContiguousFn>,
+) -> RecResult<[IrRef; 2]> {
+    Ok([ki64(rec, i64::from(code))?, kptr(rec, provider.map_or(0, |get| get as usize))?])
+}
+
 /// Load the current word count and address of element zero of a guarded native buffer.
-pub(super) fn buffer_layout(rec: &mut Recorder, receiver: IrRef, code: IrRef) -> RecResult<(IrRef, IrRef)> {
-    let len = helpers::call(rec, helpers::BUFFER_LEN, &[receiver, code])?;
+pub(super) fn buffer_layout(rec: &mut Recorder, receiver: IrRef, query: [IrRef; 2]) -> RecResult<(IrRef, IrRef)> {
+    let len = helpers::call(rec, helpers::BUFFER_LEN, &[receiver, query[0], query[1]])?;
     let zero = ki64(rec, 0)?;
-    let base = buffer_at(rec, receiver, zero, code)?;
+    let base = buffer_at(rec, receiver, zero, query)?;
     Ok((base, len))
 }
 
-fn buffer_at(rec: &mut Recorder, receiver: IrRef, index: IrRef, code: IrRef) -> RecResult<IrRef> {
-    let ptr = helpers::call(rec, helpers::BUFFER_AT, &[receiver, index, code])?;
+fn buffer_at(rec: &mut Recorder, receiver: IrRef, index: IrRef, query: [IrRef; 2]) -> RecResult<IrRef> {
+    let ptr = helpers::call(rec, helpers::BUFFER_AT, &[receiver, index, query[0], query[1]])?;
     let null = kptr(rec, 0)?;
     rec.guard(IrOp::NE, ptr, null)?;
     Ok(ptr)
@@ -2688,6 +2697,7 @@ fn buffer_word_item(rec: &mut Recorder, insn: &Insn, key: Value, constant: bool,
     {
         return Ok(false);
     }
+    let Some(provider) = helpers::buffer_provider(rt, object) else { return Ok(false) };
     let Some((code, count, _)) = helpers::buffer_word(rt, object, key.as_int()) else { return Ok(false) };
     let float = code == b'f';
     let ty = match code {
@@ -2750,20 +2760,20 @@ fn buffer_word_item(rec: &mut Recorder, insn: &Insn, key: Value, constant: bool,
     } else {
         None
     };
-    let code = ki64(rec, i64::from(code))?;
+    let query = buffer_query(rec, code, provider)?;
     // For varying immediate indices check the live extent and base independently of
     // the position. Both queries can leave the loop; a call that resizes kills them.
     let at = match index {
         Key::Const(i) => {
             let i = ki64(rec, i)?;
-            buffer_at(rec, receiver, i, code)?
+            buffer_at(rec, receiver, i, query)?
         }
         Key::Slot { key: r, .. } if rec.ty(r) == IrType::INT && r.is_const() => {
             let i = ki64(rec, key.as_int())?;
-            buffer_at(rec, receiver, i, code)?
+            buffer_at(rec, receiver, i, query)?
         }
         Key::Slot { key: r, .. } if rec.ty(r) == IrType::INT => {
-            let (base, len) = buffer_layout(rec, receiver, code)?;
+            let (base, len) = buffer_layout(rec, receiver, query)?;
             let position = checked_index(rec, len, index, count)?;
             if ty == IrType::I64 {
                 aref(rec, base, position)?
@@ -2773,7 +2783,7 @@ fn buffer_word_item(rec: &mut Recorder, insn: &Insn, key: Value, constant: bool,
                 rec.emit(IrOp::ADD, IrType::PTR, base.0, bytes.0)?
             }
         }
-        Key::Slot { key: r, .. } if rec.ty(r) == IrType::I64 => buffer_at(rec, receiver, r, code)?,
+        Key::Slot { key: r, .. } if rec.ty(r) == IrType::I64 => buffer_at(rec, receiver, r, query)?,
         _ => return Ok(false),
     };
     if let Some(bits) = bits {
@@ -2790,6 +2800,9 @@ fn buffer_word_item(rec: &mut Recorder, insn: &Insn, key: Value, constant: bool,
         };
         rec.set(insn.a, value);
     }
+    // The address may come from a query before an allocation: the owner, not the
+    // address, roots the storage across it.
+    rec.emit(IrOp::USE, IrType::NIL, receiver.0, 0)?;
     Ok(true)
 }
 

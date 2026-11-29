@@ -57,6 +57,7 @@ impl BufferFlags {
         self.0
     }
     /// True if all bits of a requirement are present.
+    #[inline]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
@@ -561,11 +562,14 @@ pub struct CountedContiguousParts {
     pub counter: *const ExportCounter,
 }
 
+/// A direct C buffer provider ([`BufferProcs::with_counted_contiguous`]).
+pub type CountedContiguousFn = fn(Value, BufferFlags) -> Option<CountedContiguousParts>;
+
 /// A native type's static buffer operations, installed in Type.buffer.
 pub struct BufferProcs {
     /// Produces a pinned export. `BufferExport`'s safety contract must hold for this value.
     pub get: unsafe fn(&mut Rt, Value, BufferFlags) -> PyResult<BufferExport>,
-    counted_contiguous: Option<fn(Value, BufferFlags) -> Option<CountedContiguousParts>>,
+    counted_contiguous: Option<CountedContiguousFn>,
 }
 
 impl BufferProcs {
@@ -586,12 +590,10 @@ impl BufferProcs {
     /// one-dimensional contiguous buffer as the pinned-export provider. While the owner
     /// stays alive and the owner-owned counter is raised, the backing span and its shape
     /// pointer stay valid and the shape value does not change. Element storage is separate
-    /// from interpreter frames and object metadata. `get` itself does not pin.
+    /// from interpreter frames and object metadata. `get` itself does not pin, and returns
+    /// `None` for a value without that type's payload.
     #[must_use]
-    pub const unsafe fn with_counted_contiguous(
-        mut self,
-        get: fn(Value, BufferFlags) -> Option<CountedContiguousParts>,
-    ) -> Self {
+    pub const unsafe fn with_counted_contiguous(mut self, get: CountedContiguousFn) -> Self {
         self.counted_contiguous = Some(get);
         self
     }
@@ -608,13 +610,25 @@ pub unsafe fn counted_contiguous(
     value: Value,
     flags: BufferFlags,
 ) -> Option<CountedContiguousParts> {
-    let ty = rt.type_of(value);
-    let procs = (ty.buffer.get()? as &dyn Any).downcast_ref::<BufferProcs>()?;
-    let get = procs.counted_contiguous?;
+    // SAFETY: the caller's contract covers this call of the provider.
+    unsafe { counted_contiguous_provider(&rt.type_of(value)) }?(value, flags)
+}
+
+/// The direct C buffer provider of exact instances of static native type `ty`. A provider
+/// rejects values without its type's payload, so a caller may cache it for a guarded class.
+///
+/// # Safety
+/// Every use of a description the provider returns follows [`counted_contiguous`]'s contract.
+#[inline]
+pub unsafe fn counted_contiguous_provider(
+    ty: &crate::typeobj::Type,
+) -> Option<CountedContiguousFn> {
     if ty.has_flags(crate::typeobj::TypeFlags::HEAP_TYPE) {
         return None;
     }
-    get(value, flags)
+    (ty.buffer.get()? as &dyn Any)
+        .downcast_ref::<BufferProcs>()?
+        .counted_contiguous
 }
 
 /// The roots an export guard links into its thread: the exporter in place, or a boxed list

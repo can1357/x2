@@ -110,6 +110,7 @@ fn buffer_index(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usiz
     if !(1..=3).contains(&args.len()) || !args.clone().all(|s| rec.value(s).is_int_or_bool()) {
         return Ok(None);
     }
+    let Some(provider) = helpers::buffer_provider(runtime(rec), first.value(rec)) else { return Ok(None) };
     let Some((b'i', count, data)) = helpers::buffer_word(runtime(rec), first.value(rec), 0) else {
         return Ok(None);
     };
@@ -131,11 +132,13 @@ fn buffer_index(rec: &mut Recorder, _: Intrinsic, first: Input, args: Range<usiz
         *operand = access::widen(rec, r)?;
     }
     let this = first.get(rec)?;
-    let code = rec.ki64(i64::from(b'i'))?;
-    let (base, len) = access::buffer_layout(rec, this, code)?;
+    let query = access::buffer_query(rec, b'i', provider)?;
+    let (base, len) = access::buffer_layout(rec, this, query)?;
     let [needle, start, stop] = inputs;
     let stop = if explicit_stop { stop } else { len };
     let index = helpers::call(rec, natives::BUFFER_INDEX_I32, &[base, len, needle, start, stop])?;
+    // As for subscriptions, the owner roots storage the layout may have read earlier.
+    rec.emit(IrOp::USE, IrType::NIL, this.0, 0)?;
     rec.guard(IrOp::GE, index, zero)?;
     access::narrow(rec, index).map(Some)
 }

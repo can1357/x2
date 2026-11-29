@@ -63,6 +63,7 @@ const HELPER_COUNT: usize = js_base::bigint as usize + bigint::COUNT;
 
 
 use abi::{GcHeader, Kind, Thread, Value};
+use objects::buffer::CountedContiguousFn;
 use objects::compare::RichOp;
 use objects::descr::{self, NativeEntry};
 use objects::dict::{self, Dict};
@@ -660,10 +661,12 @@ pub const TRACE_NATIVE_DIRECT: CallId = CallId(142);
 pub const JS_BIGINT_MULMOD: CallId = CallId(143);
 /// The platform C math library's fused multiply-add. The recorder checks for a finite result.
 pub const FMA: CallId = CallId(144);
-/// Address of a supported native-endian word of the requested format, or null. Valid
+/// Address of a supported native-endian word of the requested format (`[TH, receiver,
+/// index, format, provider]`, the receiver class's [`buffer_provider`]), or null. Valid
 /// only while the receiver is live and no call can invalidate the span.
 pub const BUFFER_AT: CallId = CallId(145);
-/// Live element count of a matching word buffer, or zero when no index is valid.
+/// Live element count of a matching word buffer (`[TH, receiver, format, provider]`), or
+/// zero when no index is valid.
 pub const BUFFER_LEN: CallId = CallId(146);
 /// The C library's `pow`: what `float.__pow__` computes for a positive finite base and a finite
 /// exponent that is not a half-integer (the trace guards the base positive and the result
@@ -1942,9 +1945,12 @@ fn core_helpers() -> [CallInfo; CORE_COUNT] {
         entry("fma", fma as *const () as usize, &[FP, FP, FP], IrType::FLT, Effects::PURE),
         entry(
             "buffer_at", buffer_at as *const () as usize,
-            &[TH, VL, ArgKind::I64, ArgKind::I64], IrType::PTR, Effects::LOAD,
+            &[TH, VL, ArgKind::I64, ArgKind::I64, ArgKind::Ptr], IrType::PTR, Effects::LOAD,
         ),
-        entry("buffer_len", buffer_len as *const () as usize, &[TH, VL, ArgKind::I64], IrType::I64, Effects::LOAD),
+        entry(
+            "buffer_len", buffer_len as *const () as usize,
+            &[TH, VL, ArgKind::I64, ArgKind::Ptr], IrType::I64, Effects::LOAD,
+        ),
     ]
 }
 
@@ -2801,48 +2807,103 @@ unsafe extern "C" fn trace_native(
     result.map_or(Value::MISSING.to_bits(), to_abi)
 }
 
-/// The live format, element count and transient address of one native word.
+/// The word-buffer provider of `object`'s class for [`BUFFER_AT`] and [`BUFFER_LEN`]: its
+/// direct provider, or `Some(None)` for an exact memoryview; `None` for any other class.
+pub(crate) fn buffer_provider(rt: &Rt, object: Value) -> Option<Option<CountedContiguousFn>> {
+    if rt.is_exact(object, BuiltinType::MemoryView) {
+        return Some(None);
+    }
+    // SAFETY: `buffer_span` is the only caller of the provider; see there.
+    unsafe { objects::buffer::counted_contiguous_provider(&rt.type_of(object)) }.map(Some)
+}
+
+/// The live format, element shift, element count and address of element zero of a native
+/// word buffer, described by its class's `provider` (the exact memoryview's view if `None`).
 /// Neither the address nor the extent may be reused across an invalidating call.
-pub(crate) fn buffer_word(rt: &Rt, object: Value, index: i64) -> Option<(u8, usize, *mut u8)> {
-    use objects::buffer::{BufferFlags, counted_contiguous, counted_view};
-    let (code, width, bytes, data) = if rt.is_exact(object, objects::BuiltinType::MemoryView) {
-        let parts = counted_view(rt, &object)?;
-        let &[code @ (b'i' | b'q' | b'l')] = parts.format.as_bytes() else { return None };
-        (code, parts.itemsize, parts.len, parts.buf)
-    } else {
-        // SAFETY: `object` is live and the provider cannot run Python or collect. No
-        // caller uses the pointer across an action that could invalidate the span.
-        let parts = unsafe { counted_contiguous(rt, object, BufferFlags::FORMAT) }?;
-        let &[code] = parts.format?.to_bytes() else { return None };
-        (code, parts.itemsize, parts.len, parts.buf)
+#[inline]
+fn buffer_span(
+    rt: &Rt,
+    object: Value,
+    provider: Option<CountedContiguousFn>,
+) -> Option<(u8, u32, usize, *mut u8)> {
+    let (code, width, bytes, data) = match provider {
+        Some(get) => {
+            // The provider rejects other payloads and cannot run Python or collect. No
+            // caller uses the pointer across an action that could invalidate the span.
+            let parts = get(object, objects::buffer::BufferFlags::FORMAT)?;
+            let &[code] = parts.format?.to_bytes() else { return None };
+            (code, parts.itemsize, parts.len, parts.buf)
+        }
+        None => {
+            let parts = objects::buffer::counted_view(rt, &object)?;
+            let &[code @ (b'i' | b'q' | b'l')] = parts.format.as_bytes() else { return None };
+            (code, parts.itemsize, parts.len, parts.buf)
+        }
     };
     let shift = match (code, width) {
         (b'f' | b'i', 4) => 2,
         (b'q' | b'l', 8) => 3,
         _ => return None,
     };
-    let count = bytes >> shift;
+    Some((code, shift, bytes >> shift, data))
+}
+
+/// The address of word `index` (negative from the end) of a span of `count` words.
+#[inline]
+fn span_word(shift: u32, count: usize, data: *mut u8, index: i64) -> Option<*mut u8> {
     let position = usize::try_from(if index < 0 { count as i64 + index } else { index }).ok()?;
-    (position < count).then(|| (code, count, data.wrapping_add(position << shift)))
+    (position < count).then(|| data.wrapping_add(position << shift))
+}
+
+/// The live format, element count and transient address of one native word.
+/// Neither the address nor the extent may be reused across an invalidating call.
+pub(crate) fn buffer_word(rt: &Rt, object: Value, index: i64) -> Option<(u8, usize, *mut u8)> {
+    let (code, shift, count, data) = buffer_span(rt, object, buffer_provider(rt, object)?)?;
+    Some((code, count, span_word(shift, count, data, index)?))
+}
+
+/// A [`buffer_provider`] passed to a buffer helper as an address, null for `None`.
+///
+/// # Safety
+/// `provider` is null or the address of a [`CountedContiguousFn`].
+#[inline]
+unsafe fn provider_arg(provider: *const ()) -> Option<CountedContiguousFn> {
+    // SAFETY: caller contract.
+    (!provider.is_null())
+        .then(|| unsafe { core::mem::transmute::<*const (), CountedContiguousFn>(provider) })
 }
 
 /// # Safety
-/// `th` is the executing trace's thread; the receiver is live.
-unsafe extern "C" fn buffer_at(th: *mut Thread, object: Value, index: i64, code: i64) -> *mut u8 {
-    // SAFETY: the call site supplies the running thread and a receiver guarded to have
-    // intrinsic buffer slots. No invalidating action can intervene before the pointer's use.
-    buffer_word(unsafe { runtime(th) }, object, index)
-        .filter(|&(format, _, _)| i64::from(format) == code)
-        .map_or(core::ptr::null_mut(), |(_, _, ptr)| ptr)
+/// `th` is the executing trace's thread; the receiver is live and of a class whose
+/// [`buffer_provider`] is at `provider`.
+unsafe extern "C" fn buffer_at(
+    th: *mut Thread,
+    object: Value,
+    index: i64,
+    code: i64,
+    provider: *const (),
+) -> *mut u8 {
+    // SAFETY: caller contract. No invalidating action can intervene before the pointer's use.
+    let (rt, provider) = unsafe { (runtime(th), provider_arg(provider)) };
+    buffer_span(rt, object, provider)
+        .filter(|&(format, ..)| i64::from(format) == code)
+        .and_then(|(_, shift, count, data)| span_word(shift, count, data, index))
+        .unwrap_or(core::ptr::null_mut())
 }
 
 /// # Safety
-/// `th` is the executing trace's thread; the guarded buffer receiver is live.
-unsafe extern "C" fn buffer_len(th: *mut Thread, object: Value, code: i64) -> i64 {
+/// As [`buffer_at`].
+unsafe extern "C" fn buffer_len(
+    th: *mut Thread,
+    object: Value,
+    code: i64,
+    provider: *const (),
+) -> i64 {
     // SAFETY: caller contract. An empty or mismatched buffer admits no index.
-    buffer_word(unsafe { runtime(th) }, object, 0)
-        .filter(|&(format, _, _)| i64::from(format) == code)
-        .map_or(0, |(_, count, _)| count as i64)
+    let (rt, provider) = unsafe { (runtime(th), provider_arg(provider)) };
+    buffer_span(rt, object, provider)
+        .filter(|&(format, ..)| i64::from(format) == code)
+        .map_or(0, |(_, _, count, _)| count as i64)
 }
 
 /// [`TRACE_NATIVE_DIRECT`].
