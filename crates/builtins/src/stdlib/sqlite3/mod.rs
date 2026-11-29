@@ -578,6 +578,20 @@ fn adapt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     microprotocols::adapt(rt, args[0], protocol, alternative)
 }
 
+fn bun_changes(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let connection = connection::check_connection(rt, &value)?;
+    // SAFETY: the native connection is open.
+    let changes = unsafe { ffi::sqlite3_changes(connection.db()) };
+    objects::int::from_i64(rt, i64::from(changes))
+}
+
+fn bun_error_offset(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
+    let connection = connection::check_connection(rt, &value)?;
+    // SAFETY: the native connection is open.
+    let offset = unsafe { ffi::error_offset(connection.db()) };
+    objects::int::from_i64(rt, i64::from(offset))
+}
+
 /// Statement operations used by `bun:sqlite` but not exported by CPython's `_sqlite3`.
 pub(super) fn init_bun(vm: &mut VmThread) -> PyResult<Value> {
     vm.rt.import_module("_sqlite3")?;
@@ -589,7 +603,9 @@ pub(super) fn init_bun(vm: &mut VmThread) -> PyResult<Value> {
     static METHODS: &[MethodDef] = &[
         MethodDef::method("prepare", NativeFn::Positional { min: 2, max: 2, f: statement::bun_prepare }),
         MethodDef::method("execute", NativeFn::Positional { min: 3, max: 3, f: cursor::bun_execute }),
+        MethodDef::method("changes", NativeFn::OneArg(bun_changes)),
         MethodDef::method("columns", NativeFn::OneArg(statement::bun_columns)),
+        MethodDef::method("error_offset", NativeFn::OneArg(bun_error_offset)),
         MethodDef::method("query", NativeFn::Positional { min: 5, max: 5, f: cursor::bun_query }),
         MethodDef::method("next_row", NativeFn::Positional { min: 2, max: 2, f: cursor::bun_next }),
         MethodDef::method("finalize", NativeFn::OneArg(statement::bun_finalize)),

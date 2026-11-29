@@ -1096,7 +1096,7 @@ fn bun_int(rt: &mut Rt, n: i64, safe: bool) -> PyResult<Value> {
 }
 
 #[derive(Clone, Copy)]
-struct BunRow { safe: bool, values: bool }
+struct BunRow { safe: bool, values: bool, raw: bool }
 
 impl BunRow {
     fn read(self, rt: &mut Rt, this: Value, columns: &Columns<'_>) -> PyResult<Value> {
@@ -1109,6 +1109,12 @@ impl BunRow {
                 let i = i as c_int;
                 slot.set(match columns.kind(i) {
                     ffi::SQLITE_NULL => Value::NONE,
+                    ffi::SQLITE_INTEGER if self.raw => {
+                        vm::js_runtime::buffers::uint8_from_vec(rt, columns.int64(i).to_ne_bytes().to_vec())?
+                    }
+                    ffi::SQLITE_FLOAT if self.raw => {
+                        vm::js_runtime::buffers::uint8_from_vec(rt, columns.double(i).to_ne_bytes().to_vec())?
+                    }
                     ffi::SQLITE_INTEGER => bun_int(rt, columns.int64(i), self.safe)?,
                     ffi::SQLITE_FLOAT => Value::from_f64(columns.double(i)),
                     kind => {
@@ -1119,7 +1125,7 @@ impl BunRow {
                             return Err(rt.raise(Exc::MemoryError, objects::ErrArg::Empty));
                         }
                         let data = unsafe { raw_bytes(ptr, columns.bytes(i)) };
-                        if text {
+                        if text && !self.raw {
                             match str_from_utf8(rt, data) {
                                 Err(_) if rt.pending_matches(Exc::UnicodeDecodeError) => {
                                     rt.clear_exception();
@@ -1142,17 +1148,17 @@ impl BunRow {
 /// Eager executions borrow a reusable cursor. Release its statement and locks before
 /// returning (including on conversion errors or after reading only the first row).
 pub(super) fn bun_query(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
-    if !args[3].is_int() || !(0..=3).contains(&args[3].as_int()) {
+    if !args[3].is_int() || !(0..=4).contains(&args[3].as_int()) {
         return Err(rt.raise(Exc::ValueError, "invalid SQLite result mode"));
     }
     let mode = args[3].as_int();
     let cursor_value = bun_execute(rt, this, &args[..3])?;
     let cur = cursor(&cursor_value);
     let safe = args[4] == Value::TRUE;
-    let projection = Some(BunRow { safe, values: mode == 2 });
+    let projection = Some(BunRow { safe, values: matches!(mode, 2 | 4), raw: mode == 4 });
     let result = (|| match mode {
         0 => Ok(iternext_as(rt, cursor_value, projection)?.unwrap_or(Value::NONE)),
-        1 | 2 => rooted(rt, 1, |rt, root| {
+        1 | 2 | 4 => rooted(rt, 1, |rt, root| {
             let rows = list::with_capacity(rt, 0)?;
             root.set(0, rows.value(rt));
             while let Some(row) = iternext_as(rt, cursor_value, projection)? {
@@ -1178,7 +1184,7 @@ pub(super) fn bun_next(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value>
     if !instance_of(rt, args[0], &super::CURSOR_TYPE) {
         return Err(rt.raise(Exc::TypeError, "expected a SQLite cursor"));
     }
-    let projection = Some(BunRow { safe: args[1] == Value::TRUE, values: false });
+    let projection = Some(BunRow { safe: args[1] == Value::TRUE, values: false, raw: false });
     Ok(iternext_as(rt, args[0], projection)?.unwrap_or(Value::NONE))
 }
 

@@ -41,6 +41,7 @@ import { SHA256 } from "internal:bun/sha256";
 import { $ } from "internal:bun/shell";
 import { connect, listen } from "internal:bun/socket";
 import { spawn, spawnSync, startupEnv } from "internal:bun/spawn";
+import { SQL, sql } from "internal:bun/sql";
 import { Terminal } from "internal:bun/terminal";
 import { TOML } from "internal:bun/toml";
 import { Transpiler } from "internal:bun/transpiler";
@@ -176,7 +177,7 @@ export {
 	$, Archive, build, connect, Cookie, CookieMap, CryptoHasher, deepEquals, deflateSync,
 	escapeHTML, file, fileURLToPath, Glob, gunzipSync, gzipSync, hash, Image, inflateSync,
 	JSONL, listen, markdown, nanoseconds, pathToFileURL, plugin, randomUUIDv5, randomUUIDv7,
-	resolveSync, secrets, semver, serve, sha, SHA1, SHA256, spawn, spawnSync,
+	resolveSync, secrets, semver, serve, sha, SHA1, SHA256, spawn, spawnSync, SQL, sql, sql as postgres,
 	stderr, stdin, stdout, stringWidth, stripANSI, Terminal, TOML, Transpiler, wrapAnsi, write,
 	YAML, zstdCompress, zstdCompressSync, zstdDecompress, zstdDecompressSync,
 };
@@ -240,6 +241,9 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["resolveSync", value(true, true, resolveSync)],
 	["revision", value(false, true, revision)],
 	["semver", value(false, true, semver)],
+	["sql", value(true, true, sql)],
+	["postgres", value(true, true, sql)],
+	["SQL", value(true, true, SQL)],
 	["serve", value(true, true, serve)],
 	["sha", value(true, true, sha)],
 	["sleep", value(true, true, sleep)],

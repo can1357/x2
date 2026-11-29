@@ -353,6 +353,33 @@ crate::stdlib::system_library::system_functions! {
     ) -> c_int;
 }
 
+/// Returns the byte offset of a SQL error, when the system SQLite exports the
+/// optional 3.38 API. Older libraries can still run all SQLite operations.
+pub(super) unsafe fn error_offset(db: *mut Db) -> c_int {
+    type Offset = unsafe extern "C" fn(*mut Db) -> c_int;
+    static FUNCTION: std::sync::LazyLock<Option<Offset>> = std::sync::LazyLock::new(|| {
+        #[cfg(x2_dlopen_sqlite3)]
+        {
+            use crate::stdlib::system_library::Library;
+            let library = Library::open(option_env!("X2_LIBSQLITE3_LIBRARY")?).ok()?;
+            // SAFETY: `Offset` is the C API's declared function signature.
+            unsafe { library.function::<Offset>(c"sqlite3_error_offset") }.ok()
+        }
+        #[cfg(all(unix, not(x2_dlopen_sqlite3)))]
+        {
+            // SAFETY: the linked SQLite library has been loaded by the process.
+            let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"sqlite3_error_offset".as_ptr()) };
+            if address.is_null() { return None; }
+            // SAFETY: the symbol has the signature of `Offset`.
+            Some(unsafe { core::mem::transmute::<*mut c_void, Offset>(address) })
+        }
+        #[cfg(all(not(unix), not(x2_dlopen_sqlite3)))]
+        None
+    });
+    // SAFETY: the caller passes its open connection.
+    FUNCTION.map_or(-1, |offset| unsafe { offset(db) })
+}
+
 /// Queries or sets a boolean `SQLITE_DBCONFIG_*` option.
 ///
 /// # Safety
