@@ -4747,14 +4747,19 @@ extern "C" fn list_items_match(items: Value, expected: Value) -> i64 {
 
 /// [`BISECT_FLOAT`].
 extern "C" fn bisect_float(sequence: Value, item: f64, right: i64) -> i64 {
-    let position = if let Some(items) = Gc::<List>::exact(sequence) {
+    // One search over either sequence's items, so its code is inlined once.
+    let (held_list, held_tuple);
+    let items = if let Some(items) = Gc::<List>::exact(sequence) {
+        held_list = items;
         // SAFETY: the search runs no Python and does not touch the list.
-        float::bisect(unsafe { list::items_slice(&items) }, item, right != 0)
+        unsafe { list::items_slice(&held_list) }
+    } else if let Some(items) = Gc::<Tuple>::exact(sequence) {
+        held_tuple = items;
+        tuple::as_slice(&held_tuple)
     } else {
-        Gc::<Tuple>::exact(sequence)
-            .and_then(|items| float::bisect(tuple::as_slice(&items), item, right != 0))
+        return -1;
     };
-    position
+    float::bisect(items, item, right != 0)
         .and_then(|index| i64::try_from(index).ok())
         .unwrap_or(-1)
 }
