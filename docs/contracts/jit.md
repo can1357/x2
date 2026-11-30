@@ -680,7 +680,9 @@ module.
   also limits compilation in trees with a few large side traces. Within one tree at most
   two sides install at a resume instruction (including starts inside inlined functions,
   distinguished by code address and inlined-frame depth, so recursion unrolled to several
-  depths gets a budget per depth). Return links of an outermost frame returning into its own
+  depths gets a budget per depth). A start inside a frame of `JitPolicy::BOUNDED_LOOPS` code
+  (window bodies, whose loop every recording unrolls) gets `LOOP_UNROLL` times that budget:
+  each unrolled iteration repeats the site with exits of its own. Return links of an outermost frame returning into its own
   code are exempt: recursion needs one per self-call (PLB binarytrees' `createTree` returns
   into both its calls and `main`; capped, it ran 2.7× slower). So are exits of a branch's
   outcome guard (`SNAP_BRANCH`, `ExitSnapshot::branch`): each side is another path through the
@@ -1519,7 +1521,9 @@ frames hands them over virtual, as LuaJIT does: the head stores the parent's val
 (inlined frames' slots included, BASE-relative) and writes no frame headers; `TraceStart::base`
 is the loop frame's BASE, and the recorder seeds its frame stack from the parent snapshot's
 `frames` (`Recorder::seed_frames`), so the side trace returns from them in the trace and
-normally ends back in the loop frame. Only the root's entry checks room: installing a side
+normally ends back in the loop frame. A frame running a closure the parent did not make
+constant loads it from the frame's function slot; when the parent sank that closure
+(`NEWFUNC`), the head materialises it there first. Only the root's entry checks room: installing a side
 trace (or a trace linking into another) widens the root's extent by its own and its link
 target's (`X2_JIT_NOFRAMESIDE` turns side traces from exits with frames off). Its `IrBuf` gets the parent's trace and
 exit numbers. It has no loop range, no `LOOP` and no loop optimisation. A `RETURN` of its own frame ends it the same way (a final

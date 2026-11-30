@@ -4034,13 +4034,14 @@ impl Engine {
         let vm = unsafe { VmThread::from_thread(th) };
         // Exits with inlined frames start side traces that keep the frames virtual (the head
         // stores their slots, docs/contracts/jit.md §10.5; sunk objects are materialised by
-        // the head, `exit::x2_jit_unsink`); a generator frame the head cannot hand over.
+        // the head, `exit::x2_jit_unsink`, a sunk closure running in a frame among them, which
+        // the side trace then loads from its slot); a generator frame the head cannot hand over.
         let recordable = !tail
             && snapshot.kind == ExitKind::Guard
             && (snapshot.frames.is_empty() || !self.options.knobs().noframeside)
             && snapshot.frames.iter().all(|frame| frame.function.constant().is_some() ||
                 frame.base_slot.checked_add_signed(FUNC_SLOT as i32).is_some_and(|slot|
-                    snapshot.entries.iter().any(|e| e.slot == slot && !matches!(e.loc, crate::trace::Loc::Sunk(_)))))
+                    snapshot.entries.iter().any(|e| e.slot == slot)))
             && (snapshot.sunk.is_empty() || !self.options.knobs().nosunkside)
             && snapshot.generators.is_empty()
             // A head makes delayed stores (jit-ir.md §5.10; those naming a sunk object in its
@@ -5067,7 +5068,20 @@ impl Engine {
             && if snapshot.frames.is_empty() {
                 unsafe { Self::site_full(root, trace.code, (resume, 0), vm.rt.thread().base) }
             } else {
-                Self::site_sides(root, (resume, snapshot.frames.len())) >= MAX_SITE_SIDES
+                // A frame of a loop the trace unrolls whatever its trip count (window
+                // bodies, `JitPolicy::BOUNDED_LOOPS`) repeats each of its sites once per
+                // unrolled iteration, each with its own exits.
+                let unrolled = snapshot.frames.iter().any(|frame| {
+                    frame.function.code().is_some_and(|code| {
+                        code.jit_policy().contains(vm::code::JitPolicy::BOUNDED_LOOPS)
+                    })
+                });
+                let limit = if unrolled {
+                    MAX_SITE_SIDES * crate::record::LOOP_UNROLL as usize
+                } else {
+                    MAX_SITE_SIDES
+                };
+                Self::site_sides(root, (resume, snapshot.frames.len())) >= limit
             };
         if site_full
             || root.side_sites.borrow().len() >= MAX_SIDE || root.side_bytes.get() >= MAX_SIDE_BYTES
