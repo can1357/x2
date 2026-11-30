@@ -221,6 +221,18 @@ error without the own property, is therefore cacheable here though no absence pl
 it. The trace recorder emits the same check as the leaf helper `JS_NATIVE_DATA` after the
 class guard (`access::native_own_data`).
 
+**Own properties of described dicts.** An exact dict with a descriptor table
+(`Object.defineProperty`, an accessor) has no keys version a cache could share across
+receivers: with an accessor it has none at all (`dict::mark_accessor`). Its first string
+descriptor starts that table as a shared one-key literal (`properties::describe`), so objects
+given the same descriptors in the same order share its layout. A named `JS_GET_PROP` of such
+a receiver's own string entry caches `Plan::DictData` (the entry index and a `DataProof`, as
+`Plan::NativeData` without the class) or, for an accessor, `Plan::DictGetter`: the entry
+index and a `properties::GetterProof`, the descriptor layout and the position of the key's
+descriptor, read on each hit for its getter. The interpreter runs that getter as a frame
+above when it is a JS function of `this` alone; the trace calls the leaf helpers
+`JS_DICT_DATA` and `JS_DICT_GETTER` with the same packed index and proof.
+
 **JS site fields (shared by all tiers).** After every training attempt a named JS site
 (`JS_GET_PROP`, `JS_SET_PROP`, `JS_LOAD_METHOD`) mirrors its first PIC way in its own
 `AttrCache` (`js_cache::mirror_first_way`), so a hit needs neither the plan buffer nor a

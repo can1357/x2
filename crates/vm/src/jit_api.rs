@@ -58,7 +58,8 @@ pub mod js_cache {
         set_elem_hit, set_prop_hit,
     };
     pub use crate::ops::js_cache::{
-        has_property_hit, length_hint, literal_elem_hint, native_data_bits, native_data_entry, string_index_hint,
+        dict_data_bits, dict_data_entry, dict_getter_bits, dict_getter_entry, has_property_hit, length_hint,
+        literal_elem_hint, native_data_bits, native_data_entry, string_index_hint,
     };
 }
 pub use crate::ops::js::{fast_binop as js_fast_binop, fast_unary as js_fast_unary};

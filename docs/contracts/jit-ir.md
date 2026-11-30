@@ -1026,9 +1026,11 @@ marker carries `CONT_DISCARD | FRAME_CONT`, so exits rebuild it as the interpret
 `CONT_DISCARD` frame.
 A `JS_GET_PROP` of a plain object's own accessor whose getter is a JS function of `this`
 alone (`js_runtime::own_js_getter`: `Object.defineProperty` and literal getters) enters
-that getter above in the interpreter too. The trace calls `js_own_getter(object, name)` at
-every execution, guards the getter's identity and inlines it with the object as `this`, so
-objects of any layout sharing one getter share the trace.
+that getter above in the interpreter too. The trace calls `js_dict_getter(object, bits, name)`
+(the trained entry and descriptor layout, caches.md "Own properties of described dicts"), or
+`js_own_getter(object, name)` for a table without a literal layout, at every execution,
+guards the getter's identity and inlines it with the object as `this`, so objects sharing one
+getter share the trace.
 An operator whose first protocol step is a Python special method (`vm::dunder::operator_step`,
 the step `dunder::start` would push: binary, in-place, and value-producing comparisons) is
 inlined as that `CONT_OPERATOR` frame (`AboveResult::Operator { dst, flags, a, b }`):

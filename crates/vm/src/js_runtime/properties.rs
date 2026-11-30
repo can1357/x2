@@ -629,13 +629,73 @@ pub fn own_getter(rt: &Rt, object: Value, key: Value) -> Option<Value> {
 /// [`own_getter`] when it is a JS function of `this` alone: the interpreter enters it as a
 /// frame above the read (`ops::js::JS_GET_PROP`), which a trace then records inline.
 pub fn own_js_getter(rt: &Rt, object: Value, key: Value) -> Option<Gc<crate::function::Function>> {
+    this_getter(own_getter(rt, object, key)?)
+}
+
+/// `getter` when it is a JS function of `this` alone, which a read can run as a frame above.
+#[inline]
+pub fn this_getter(getter: Value) -> Option<Gc<crate::function::Function>> {
     use compiler::CodeFlags;
-    let function = Gc::<crate::function::Function>::exact(own_getter(rt, object, key)?)?;
+    let function = Gc::<crate::function::Function>::exact(getter)?;
     let code = function.code();
     (code.has_flags(CodeFlags::JS | CodeFlags::JS_THIS)
         && !code.has_flags(CodeFlags::VARARGS)
         && code.argcount() == 1)
         .then_some(function)
+}
+
+/// What makes a string key of JS storage an own accessor across receivers: a descriptor
+/// table literal of the complete key layout `shape` whose entry `position` holds the key's
+/// accessor descriptor. Receivers given the same accessors in the same order share it, as
+/// [`DataProof`] serves their data properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GetterProof {
+    shape: u16,
+    position: u8,
+}
+
+impl GetterProof {
+    /// The proof in the low 24 bits of a word, for compiled code's helper arguments.
+    #[must_use]
+    pub fn to_bits(self) -> u32 {
+        u32::from(self.shape) | (u32::from(self.position) << 16)
+    }
+
+    /// The proof [`GetterProof::to_bits`] packed.
+    #[must_use]
+    #[expect(clippy::cast_possible_truncation, reason = "unpacks the fields to_bits packed")]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self { shape: bits as u16, position: (bits >> 16) as u8 }
+    }
+
+    /// The getter (`undefined` for none) of the accessor this proof locates in `target`'s
+    /// descriptor table, or `None` when the table has another layout or the entry is no
+    /// accessor now. The caller proves the key an own entry of `target`.
+    #[inline(always)]
+    pub fn getter(self, target: Gc<Dict>) -> Option<Value> {
+        let data = dict::metadata(target)?;
+        if data.shape.get() != self.shape {
+            return None;
+        }
+        // SAFETY: the complete literal shape just matched is the one `position` was
+        // resolved on, which fixes the inline value word of that entry.
+        let info = unsafe { dict::inline_value_at(data, u32::from(self.position)) };
+        let fields = Gc::<Tuple>::exact(info)?;
+        (tuple::item(fields, 0).as_int() as u32 & ACCESSOR != 0).then(|| tuple::item(fields, 1))
+    }
+}
+
+/// A [`GetterProof`] that `key` (an exact string) of `target` is an accessor, when its
+/// descriptor table is a literal of a complete string key layout.
+pub fn getter_proof(rt: &Rt, target: Gc<Dict>, key: Value) -> Option<GetterProof> {
+    let data = dict::metadata(target)?;
+    let shape = data.shape.get();
+    if shape == 0 || !key.is_str() {
+        return None;
+    }
+    let position = u8::try_from(dict::find_fast(rt, data, key)??).ok()?;
+    let proof = GetterProof { shape, position };
+    proof.getter(target).is_some().then_some(proof)
 }
 
 /// Whether the present key `key` of JS storage `target` may be an accessor, whose raw entry
@@ -888,21 +948,48 @@ pub(super) fn save(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property
         return save_data_flags(rt, target, key, property.flags);
     }
     dict::invalidate_keys_version(rt, target);
-    let data = metadata(rt, target)?;
     dict::mark_accessor(rt, target);
-    record_accessor(rt, target, data, key, property)
+    record_accessor(rt, target, key, property)
 }
 
 fn save_data_flags(rt: &mut Rt, target: Gc<Dict>, key: Value, flags: u32) -> PyResult<()> {
-    let data = if key.is_obj() && symbols::is_symbol_value(key)
+    let info = int_value(i64::from(flags));
+    if key.is_obj() && symbols::is_symbol_value(key)
         && let Some(data) = dict::symbol_data_metadata(rt, target)?
     {
-        data
-    } else {
-        dict::invalidate_keys_version(rt, target);
-        metadata(rt, target)?
-    };
-    metadata_set(rt, target, data, key, int_value(i64::from(flags)))
+        return metadata_set(rt, target, data, key, info);
+    }
+    dict::invalidate_keys_version(rt, target);
+    describe(rt, target, key, info)
+}
+
+/// Records the descriptor `info` of `key` in `target`'s descriptor table, created on first
+/// need. A first string key starts the table as a shared one-key literal, so receivers
+/// given the same attributes share its layout, which read caches prove properties by
+/// ([`DataProof`], [`GetterProof`]).
+fn describe(rt: &mut Rt, target: Gc<Dict>, key: Value, info: Value) -> PyResult<()> {
+    if dict::metadata(target).is_some() || !key.is_str() {
+        let data = metadata(rt, target)?;
+        return metadata_set(rt, target, data, key, info);
+    }
+    rooted(rt, 2, |rt, roots| {
+        roots.set(0, key);
+        roots.set(1, info);
+        let Some(template) = dict::shared_js_template(rt, [key].into_iter())? else {
+            let data = metadata(rt, target)?;
+            return metadata_set(rt, target, data, roots[0], roots[1]);
+        };
+        let data = dict::from_literal_template(rt, template, &[roots[1]])?;
+        let data = Gc::<Dict>::exact(data).expect("fresh dict");
+        // An allocation observer may have described the receiver meanwhile.
+        if dict::metadata(target).is_some() {
+            let data = metadata(rt, target)?;
+            return metadata_set(rt, target, data, roots[0], roots[1]);
+        }
+        dict::set_metadata(rt, target, data)?;
+        target.shape.forget_plain_table();
+        Ok(())
+    })
 }
 
 /// Defines the accessor `key` of a builtin prototype that is never a namespace
@@ -914,18 +1001,18 @@ pub(super) fn save_intrinsic_accessor(rt: &mut Rt, target: Gc<Dict>, key: Value,
     debug_assert!(property.accessor());
     store_js(rt, target, key, Value::UNDEFINED)?;
     dict::invalidate_keys_version(rt, target);
-    let data = metadata(rt, target)?;
-    record_accessor(rt, target, data, key, property)
+    record_accessor(rt, target, key, property)
 }
 
-/// Records the accessor `property` of `key` in the descriptor table `data`.
-fn record_accessor(rt: &mut Rt, target: Gc<Dict>, data: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {
-    rooted(rt, 2, |rt, roots| {
+/// Records the accessor `property` of `key` in `target`'s descriptor table.
+fn record_accessor(rt: &mut Rt, target: Gc<Dict>, key: Value, property: Property) -> PyResult<()> {
+    rooted(rt, 3, |rt, roots| {
         roots.set(0, property.getter);
         roots.set(1, property.setter);
+        roots.set(2, key);
         let flags = int_value(i64::from(property.flags));
         let descriptor = tuple::from_slice(rt, &[flags, property.getter, property.setter])?;
-        metadata_set(rt, target, data, key, descriptor)
+        describe(rt, target, roots[2], descriptor)
     })
 }
 

@@ -733,6 +733,7 @@ impl Dict {
         }
     }
 
+    #[inline]
     fn entry_unhashed(&self, index: usize) -> Entry {
         if self.inline() {
             // SAFETY: the immutable template has dense two-word string entries; our own

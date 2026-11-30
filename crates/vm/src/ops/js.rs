@@ -565,6 +565,26 @@ unsafe extern "C" fn get_prop_slow(
     to_abi(js_runtime::js_get_prop_slow(vm, object, unsafe { (*site).name }))
 }
 
+/// Trains a cold read site whose own JS getter the handler runs as a frame above: the read
+/// itself happens there.
+///
+/// # Safety
+/// As [`get_prop_slow`].
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn train_get_prop(
+    th: *mut Thread,
+    owner: Gc<Code>,
+    site: *mut AttrCache,
+    object: Value,
+) -> u64 {
+    // SAFETY: caller contract.
+    let vm = unsafe { VmThread::from_thread(th) };
+    // SAFETY: the slow path's contract applies to the probe.
+    unsafe { train_attr(vm, owner, Op::JS_GET_PROP_CACHED, site, object) };
+    Value::NONE.to_bits()
+}
+
 /// An interpreter cache hit whose getter can allocate, re-enter, or raise.
 #[cold]
 #[inline(never)]
@@ -1305,6 +1325,9 @@ pub unsafe fn JS_GET_PROP(st: &mut St, o: impl Operands) -> Ctl {
         // An own accessor's JS getter of `this` alone runs as a frame above, as a cached
         // getter does (`JS_GET_PROP_CACHED`), so a trace records its body inline.
         generic!(st, o);
+        // SAFETY: the active frame roots the code and its site.
+        let owner = unsafe { running_code(st) };
+        let _ = slow!(st, o, train_get_prop(st.th, owner, site, object));
         // SAFETY: the getter takes the receiver alone. The instruction has no extension; its
         // return and exception continuations both point past the load.
         return unsafe { frame::enter_py_above(st, o, getter, &[object], AfterCall::Write(o.a())) };
@@ -1332,6 +1355,11 @@ pub unsafe fn JS_GET_PROP_CACHED(st: &mut St, o: impl Operands) -> Ctl {
     let cache = unsafe { &*site };
     let hit = if o.fast() {
         js_cache::get_prop_leaf(rt, cache, object)
+    } else if let Some(getter) = js_cache::own_getter_hit(cache, object) {
+        // SAFETY: the receiver's proven own accessor holds this getter of `this` alone. The
+        // instruction has no extension; its return and exception continuations both point
+        // past the load.
+        return unsafe { frame::enter_py_above(st, o, getter, &[object], AfterCall::Write(o.a())) };
     } else {
         js_cache::get_prop_hit(rt, cache, object)
     };

@@ -1806,6 +1806,19 @@ fn named_property(
         {
             return Ok(Some(value));
         }
+        if key.constant.is_some()
+            && let Some(bits) = vm::jit_api::js_cache::dict_data_bits(access::runtime(rec), object, name)
+        {
+            // Receivers of one key and descriptor layout share the trained entry.
+            let receiver = rec.boxed(receiver)?;
+            let bits = rec.ki64(bits.cast_signed())?;
+            let name = rec.kobj(name)?;
+            let name = rec.boxed(name)?;
+            let value = helpers::call(rec, members::JS_DICT_DATA, &[receiver, bits, name])?;
+            let missing = rec.kval(Value::MISSING)?;
+            rec.guard(IrOp::NE, value, missing)?;
+            return Ok(Some(value));
+        }
         let name = key.load(rec)?;
         let value = helpers::call(rec, members::JS_OWN_DATA, &[receiver, name])?;
         let missing = rec.kval(Value::MISSING)?;
@@ -2545,9 +2558,10 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
 }
 
 /// `R[A] = R[B].name` where the exact plain dict `R[B]` holds `name` as an own accessor
-/// whose getter is a JS function of `this` alone: the getter (found by `js_own_getter` at
-/// every execution and guarded by identity) runs as an inlined frame with `R[B]` as `this`.
-/// Objects of any layout share the trace; one with another getter, or none, exits.
+/// whose getter is a JS function of `this` alone: the getter (found at every execution by
+/// `js_dict_getter` at the trained entry and descriptor layout, else by `js_own_getter`, and
+/// guarded by identity) runs as an inlined frame with `R[B]` as `this`. One with another
+/// getter, or none, exits.
 fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bool> {
     let object = rec.value(insn.b);
     let Some(getter) = js_runtime::own_js_getter(access::runtime(rec), object, name) else {
@@ -2557,7 +2571,13 @@ fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bo
     let receiver = access::value_ref(rec, insn.b)?;
     let key = rec.kobj(name)?;
     let key = rec.boxed(key)?;
-    let found = helpers::call(rec, members::JS_OWN_GETTER, &[receiver, key])?;
+    // Receivers of one key and descriptor layout share the trained entry.
+    let found = if let Some(bits) = vm::jit_api::js_cache::dict_getter_bits(access::runtime(rec), object, name) {
+        let bits = rec.ki64(bits.cast_signed())?;
+        helpers::call(rec, members::JS_DICT_GETTER, &[receiver, bits, key])?
+    } else {
+        helpers::call(rec, members::JS_OWN_GETTER, &[receiver, key])?
+    };
     let expected = rec.kobj(getter)?;
     let expected = rec.boxed(expected)?;
     rec.guard(IrOp::EQ, found, expected)?;
