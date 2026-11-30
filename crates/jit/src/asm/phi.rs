@@ -6,7 +6,9 @@
 //! A `PHI a b` says the value of `a` (defined before `LOOP`) takes the value of `b` (defined
 //! in the body) at the back edge. The PHIs sit at the end of the IR, so the backward pass
 //! sees them first: `b` gets a register, which becomes the PHI register and `a`'s hint, so
-//! that both usually share it and the shuffle is empty.
+//! that both usually share it and the shuffle is empty. The values between them on the
+//! loop-carried chain take the same register from the operations that read them
+//! (`Asm::carried`), however many unrolled copies the chain runs through.
 
 use crate::asm::{Asm, AsmError, Backend, RegSet, has_reg};
 use crate::ir::{IrOp, IrRef, IrType, RID_SINK};

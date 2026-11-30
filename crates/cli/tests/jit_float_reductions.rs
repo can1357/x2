@@ -2,6 +2,8 @@
 //! drop the overflow and sign checks their bounds prove (docs/contracts/jit-ir.md §11.6) and
 //! pair independent divisions across the copies of a strip-unrolled body (§5.12), and every
 //! tier still prints the interpreter's bits, NaN, -0, infinities and integer overflow included.
+//! The running sum stays in its loop-carried register through every unrolled copy: the loop
+//! body moves no float register into another.
 
 use std::process::Command;
 
@@ -42,6 +44,39 @@ fn reductions_print_the_interpreters_bits_in_every_tier() {
         for flags in &TIERS[1..] {
             assert_eq!(run(flags, program), expected, "{program} under {flags:?}");
         }
+    }
+}
+
+/// Whether a listing line is a register-to-register float move (`fmov d1, d2`,
+/// `movaps xmm1, xmm2`, `movsd xmm1, xmm2`, ...).
+fn float_move(line: &str) -> bool {
+    let mut words = line.split(';').next().unwrap_or("").split_whitespace().skip(1);
+    let Some(mnemonic) = words.next() else { return false };
+    let register = |word: &str| {
+        let word = word.trim_end_matches(',');
+        word.strip_prefix("xmm")
+            .or_else(|| word.strip_prefix('d'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let operands: Vec<&str> = words.collect();
+    ["fmov", "movaps", "movapd", "movsd", "vmovaps", "vmovapd", "vmovsd"].contains(&mnemonic)
+        && operands.len() == 2
+        && operands.iter().all(|word| register(word))
+}
+
+#[test]
+fn a_float_sum_keeps_its_register_around_the_loop() {
+    for program in [data!("jit_float_reductions_kernel.js"), data!("jit_float_reductions_kernel.py")] {
+        let listing = run(&["--jit=on", "--baseline=off", "--jit-dump=asm"], program);
+        let mut bodies = 0;
+        for trace in listing.split("\n=== ").filter(|trace| trace.contains(" loop at ")) {
+            let Some((_, body)) = trace.split_once(" nil LOOP") else { continue };
+            let Some((body, _)) = body.split_once("; -> loop") else { continue };
+            bodies += 1;
+            let moves: Vec<&str> = body.lines().filter(|line| float_move(line)).collect();
+            assert!(moves.is_empty(), "{program}: float moves in the loop body {moves:?}\n{body}");
+        }
+        assert!(bodies > 0, "{program}: no loop trace\n{listing}");
     }
 }
 

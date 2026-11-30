@@ -2411,6 +2411,14 @@ pub trait Backend: Sized {
 }
 ```
 
+A value on a loop-carried chain (computed in the body from a `PHI`'s left value and feeding
+the same `PHI`'s right value, such as `t1 = q1 + t0`, `t2 = q2 + t1` of a strip-unrolled sum;
+`Asm::carried`) takes the destination register of the operation that reads it when the other
+operand is not on such a chain: arm64 allocates it first with the destination as hint (its
+three-operand instructions keep the operand order), x86-64 swaps the operands of a commutative
+`ADD`/`MUL` (`swap_ops`, as for a constant). The whole chain then lives in the `PHI`'s register
+and the `LOOP` shuffle moves nothing on the sum's dependency chain.
+
 arm64 defers the snapshot of `ADDOV`/`SUBOV` whose snapshot no later guard has allocated: the
 result may then take the register of an operand that dies there but the snapshot restores (a
 loop-carried value updated in place, so the `LOOP` shuffle needs no moves); the overflow branch

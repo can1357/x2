@@ -1364,7 +1364,9 @@ fn fp_pool(cx: &mut Cx<'_, '_>) {
 
 /// Swaps the operands of a commutative instruction when that saves a move: a constant goes
 /// right, and so does an operand that stays live while the other dies here (LuaJIT
-/// `asm_swapops`).
+/// `asm_swapops`), or one that is not on a loop-carried chain while the other is
+/// ([`Asm::carried`](crate::asm::Asm::carried)): the destination then continues the chain
+/// in its PHI's register instead of a move at the back edge.
 fn swap_ops(cx: &Cx<'_, '_>, a: IrRef, b: IrRef) -> bool {
     if b.is_const() {
         return false;
@@ -1372,7 +1374,8 @@ fn swap_ops(cx: &Cx<'_, '_>, a: IrRef, b: IrRef) -> bool {
     if a.is_const() {
         return true;
     }
-    has_reg(cx.reg(a)) && !has_reg(cx.reg(b))
+    let (left, right) = (has_reg(cx.reg(a)), has_reg(cx.reg(b)));
+    (left && !right) || (!left && !right && a != b && cx.carried(b) && !cx.carried(a))
 }
 
 // ── values ──────────────────────────────────────────────────────────────────────────

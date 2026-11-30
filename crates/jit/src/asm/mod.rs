@@ -446,6 +446,8 @@ struct UseInfo {
 impl UseInfo {
     const CROSSES_CALL: u8 = 1;
     const SNAPSHOT: u8 = 2;
+    /// On a loop-carried chain ([`Asm::carried`]).
+    const CARRIED: u8 = 4;
 }
 
 /// The state of one assembly.
@@ -1618,6 +1620,76 @@ impl<B: Backend> Asm<'_, B> {
             }
             r = IrRef(r.0 + 1);
         }
+        self.mark_carried();
+    }
+
+    /// Flags the values on a loop-carried chain: computed in the loop body from some `PHI`'s
+    /// left value and feeding that same `PHI`'s right value (`t1 = q1 + t0`, `t2 = q2 + t1`
+    /// of a strip-unrolled sum), and the left value itself. An operation with such an operand
+    /// gives it the destination register ([`Asm::carried`]), so the chain stays in the PHI's
+    /// register and the back edge needs no move.
+    fn mark_carried(&mut self) {
+        if self.loopref.0 == 0 {
+            return;
+        }
+        let (first, end) = (IrRef::FIRST.0, self.orignins.0);
+        let inside = move |r: IrRef| r.0 >= first && r.0 < end;
+        let index = move |r: IrRef| usize::from(r.0 - first);
+        // Per instruction, a bit for each PHI (the first 64) whose left value it is computed
+        // from, and one for each whose right value it feeds.
+        let mut from = vec![0_u64; usize::from(end - first)];
+        let mut feeds = from.clone();
+        let start = self.loopref.0 + 1;
+        let body = move || (start..end).map(IrRef);
+        let mut bit = 1_u64;
+        for r in body() {
+            let ins = self.ir.ins(r);
+            if ins.op() != IrOp::PHI || bit == 0 {
+                continue;
+            }
+            if inside(ins.ref1()) && inside(ins.ref2()) {
+                from[index(ins.ref1())] |= bit;
+                feeds[index(ins.ref2())] |= bit;
+            }
+            bit <<= 1;
+        }
+        if bit == 1 {
+            return;
+        }
+        let operands = move |ins: IrIns| {
+            let info = ins.op().info();
+            [(info.op1, ins.ref1()), (info.op2, ins.ref2())]
+                .into_iter()
+                .filter(move |&(mode, r)| mode == crate::ir::Operand::Ref && inside(r))
+                .map(|(_, r)| r)
+        };
+        for r in body() {
+            let ins = self.ir.ins(r);
+            if ins.op() != IrOp::PHI {
+                let bits = operands(ins).fold(0, |bits, x| bits | from[index(x)]);
+                from[index(r)] |= bits;
+            }
+        }
+        for r in body().rev() {
+            let ins = self.ir.ins(r);
+            let bits = feeds[index(r)];
+            if ins.op() != IrOp::PHI && bits != 0 {
+                for x in operands(ins) {
+                    feeds[index(x)] |= bits;
+                }
+            }
+        }
+        for (i, (from, feeds)) in from.into_iter().zip(feeds).enumerate() {
+            if from & feeds != 0 {
+                self.use_info_mut(IrRef(first + i as u16)).flags |= UseInfo::CARRIED;
+            }
+        }
+    }
+
+    /// Whether `r` is on a loop-carried chain (`mark_carried`): an operation should give it
+    /// its destination register when its other operand is not.
+    pub(crate) fn carried(&self, r: IrRef) -> bool {
+        r >= IrRef::FIRST && r < self.orignins && self.use_info(r).flags & UseInfo::CARRIED != 0
     }
 
     // ── calls ───────────────────────────────────────────────────────────────────────

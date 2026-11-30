@@ -1178,8 +1178,7 @@ fn int_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, sub: bool) -> Result<(),
         && shift.is_none()
         && !b.is_const()
         && !has_reg(cx.reg(b))
-        && cx.hint(b) == Some(dst)
-        && cx.hint(a) != Some(dst)
+        && ((cx.hint(b) == Some(dst) && cx.hint(a) != Some(dst)) || carried_right(cx, a, b))
     {
         core::mem::swap(&mut a, &mut b);
     }
@@ -1247,9 +1246,24 @@ fn two_regs(
     dst: Reg,
     allow: RegSet,
 ) -> Result<(Reg, Reg), AsmError> {
-    let left = hint_alloc(cx, ins.ref1(), dst, allow)?;
-    let right = cx.alloc1(ins.ref2(), allow.without(left))?;
+    let (a, b) = (ins.ref1(), ins.ref2());
+    // A right operand on a loop-carried chain takes the destination: every operation here
+    // writes it once, after reading both, so the order of the operands stays.
+    if carried_right(cx, a, b) {
+        let right = hint_alloc(cx, b, dst, allow)?;
+        let left = cx.alloc1(a, allow.without(right))?;
+        return Ok((left, right));
+    }
+    let left = hint_alloc(cx, a, dst, allow)?;
+    let right = cx.alloc1(b, allow.without(left))?;
     Ok((left, right))
+}
+
+/// Whether the right operand `b`, not yet in a register, is on a loop-carried chain and the
+/// left `a` is not ([`Asm::carried`](crate::asm::Asm::carried)): `b` should get the
+/// destination, so the chain stays in its PHI's register.
+fn carried_right(cx: &Cx<'_, '_>, a: IrRef, b: IrRef) -> bool {
+    a != b && !b.is_const() && !has_reg(cx.reg(b)) && cx.carried(b) && !cx.carried(a)
 }
 
 /// A wrapping, single-use product whose low half can feed a multiply-add or multiply-subtract.
