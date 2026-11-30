@@ -1172,6 +1172,17 @@ fn int_arith(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns, sub: bool) -> Result<(),
             }
         }
     }
+    // A right operand hinted to the destination (a loop-carried value at its PHI) takes it
+    // instead (LuaJIT `asm_swapops`, matching hints).
+    if !sub
+        && shift.is_none()
+        && !b.is_const()
+        && !has_reg(cx.reg(b))
+        && cx.hint(b) == Some(dst)
+        && cx.hint(a) != Some(dst)
+    {
+        core::mem::swap(&mut a, &mut b);
+    }
     let left = hint_alloc(cx, a, dst, GPRS)?;
     let k = konst(cx.ir, b);
     let fused = k.and_then(|k| addsub_imm(sub, checked, gpr(dst), gpr(left), k));
