@@ -408,6 +408,7 @@ pub struct LiteralPlan {
 
 /// Obtains the immutable allocation recipe for a compiler-prepared literal. A user-created
 /// frozendict, an oversized literal or an exhausted shape budget has no recipe.
+#[inline]
 pub fn prepared_literal_plan(template: Gc<FrozenDict>) -> Option<LiteralPlan> {
     let shape = template.literal_shape.get();
     if shape == 0 {
@@ -441,6 +442,7 @@ pub fn blank_literal(rt: &mut Rt, template: Gc<FrozenDict>) -> PyResult<Value> {
 /// Initializes fresh zeroed storage of exactly `plan.bytes` content bytes. Reads `values`
 /// only here, after the last allocation: either a rooted window of `count` values, or null
 /// to initialize each live slot to None. Reserved but unused capacity is never scanned.
+#[inline]
 unsafe fn init_inline(rt: &Rt, dict: Gc<Dict>, plan: LiteralPlan, values: *const Value) {
     let mut lazy = false;
     // SAFETY: caller supplies valid fresh storage and a readable window or null; no
