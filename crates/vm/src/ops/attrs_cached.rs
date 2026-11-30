@@ -93,6 +93,7 @@ fn method_hit_leaf(
     leaf: bool,
 ) -> Option<bool> {
     if version == 0 || rt.type_of(object).version.get() != version {
+        cold_path();
         return Some(false);
     }
     method_shadow_leaf(|| rt, object, shadow, leaf)
@@ -207,6 +208,7 @@ unsafe fn field_value(rt: &Rt, object: Value, site: *const AttrCache, leaf: bool
     let (version, field, family) =
         unsafe { ((*site).type_version, (*site).index, (*site).aux_version) };
     if rt.type_of(object).version.get() != version {
+        cold_path();
         return None;
     }
     // SAFETY: the version matched the plan's.
@@ -224,7 +226,10 @@ unsafe fn inline_value(
 ) -> Option<Value> {
     // SAFETY: live record, copied fields do not borrow its storage.
     let (version, index) = unsafe { ((*site).type_version, (*site).index) };
-    if rt.type_of(object).version.get() != version {
+    // Only an `Instance` matches: testing for a heap receiver first drops `type_of`'s
+    // immediate-type path from the hit.
+    if !object.is_heap() || rt.type_of(object).version.get() != version {
+        cold_path();
         return None;
     }
     // SAFETY: the version matched one recorded for an inline-values plan: an Instance.
@@ -261,6 +266,7 @@ unsafe fn class_value(rt: &Rt, object: Value, site: *const AttrCache, leaf: bool
         method_hit_leaf(rt, object, version, shadow(index), leaf)?.then_some(value)
     } else {
         if rt.type_of(object).version.get() != version {
+            cold_path();
             return None;
         }
         let class = Gc::<Type>::downcast(object)?;
@@ -378,6 +384,7 @@ unsafe fn store_field(
     let (version, field, family) =
         unsafe { ((*site).type_version, (*site).index, (*site).aux_version) };
     if rt.type_of(object).version.get() != version {
+        cold_path();
         return false;
     }
     if family == INSTANCE_FIELDS {
@@ -401,7 +408,10 @@ unsafe fn store_inline(
 ) -> bool {
     // SAFETY: live record.
     let (version, index) = unsafe { ((*site).type_version, (*site).index) };
-    if rt.type_of(object).version.get() != version {
+    // Only an `Instance` matches: testing for a heap receiver first drops `type_of`'s
+    // immediate-type path from the hit.
+    if !object.is_heap() || rt.type_of(object).version.get() != version {
+        cold_path();
         return false;
     }
     if unwatched {
