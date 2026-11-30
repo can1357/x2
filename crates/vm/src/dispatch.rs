@@ -663,9 +663,24 @@ unsafe fn anchor_body(st: &mut St, o: impl Operands) -> Ctl {
 /// # Safety
 /// `st` is a running handler's state.
 #[inline(always)]
-unsafe fn settle(st: &mut St, mut ctl: Ctl) -> Ctl {
+unsafe fn settle(st: &mut St, ctl: Ctl) -> Ctl {
+    if ctl == Ctl::Raise {
+        // SAFETY: caller contract.
+        return unsafe { unwind_raised(st) };
+    }
+    ctl
+}
+
+/// [`settle`]'s raise, out of the handlers' hot code: unwinds until `ctl` is no raise.
+///
+/// # Safety
+/// As [`settle`], with the pending exception on `st.th`.
+#[cold]
+#[inline(never)]
+unsafe fn unwind_raised(st: &mut St) -> Ctl {
+    let mut ctl = Ctl::Raise;
     while ctl == Ctl::Raise {
-        // SAFETY: caller contract; the pending exception is on `st.th`.
+        // SAFETY: caller contract.
         ctl = unsafe { unwind(st) };
     }
     ctl
@@ -993,7 +1008,11 @@ macro_rules! generic_handler {
             unsafe {
                 let ctl = $body(&mut st, o);
                 match settle(&mut st, ctl) {
-                    Ctl::Exit(word) => word,
+                    // Leaving the driver: once per run, against every instruction's dispatch.
+                    Ctl::Exit(word) => {
+                        ::core::hint::cold_path();
+                        word
+                    }
                     _ => {
                         let next = st.fetch();
                         become ((*dispatch.add(usize::from(next.op_byte()))).0)(

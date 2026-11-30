@@ -600,10 +600,11 @@ impl AnyGen {
             ObjKind::AsyncGenerator => GenKind::AsyncGenerator,
             _ => return None,
         };
-        Some(Self {
-            core: NonNull::new(value.as_ptr::<GenCore>())?,
-            kind,
-        })
+        let Some(core) = NonNull::new(value.as_ptr::<GenCore>()) else {
+            cold_path();
+            return None;
+        };
+        Some(Self { core, kind })
     }
 
     /// Own-property storage is available on raw JS generator objects, never on Python

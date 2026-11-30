@@ -89,6 +89,7 @@ macro_rules! slow {
         let bits: u64 = unsafe { $call };
         let value = ::abi::Value::from_bits(bits);
         if value.is_err() {
+            ::core::hint::cold_path();
             return ::abi::Ctl::Raise;
         }
         value
