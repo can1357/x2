@@ -1,5 +1,6 @@
 //! Live sequence iterators and callable-with-sentinel iteration.
 use core::cell::Cell;
+use core::hint::cold_path;
 
 use abi::{GcHeader, ObjKind, Value};
 use gc::Tracer;
@@ -148,6 +149,7 @@ fn next_item<T: HeapObject>(
     let sequence = iterator.sequence.get();
     let index = iterator.index.get();
     if sequence.is_none() || index == usize::MAX {
+        cold_path();
         return None;
     }
     debug_assert!(
@@ -183,6 +185,7 @@ pub fn str_next(rt: &Rt, iterator: Gc<SeqIter>) -> Option<Option<Value>> {
     let sequence = iterator.sequence.get();
     let index = iterator.index.get();
     if sequence.is_none() || index == usize::MAX {
+        cold_path();
         return Some(None);
     }
     let text = Gc::<Str>::downcast(sequence)?;
@@ -192,6 +195,7 @@ pub fn str_next(rt: &Rt, iterator: Gc<SeqIter>) -> Option<Option<Value>> {
     };
     let item = rt.shared.get().consts.latin1_chars[usize::from(unit)];
     if item.is_unbound() {
+        cold_path();
         return None;
     }
     iterator.index.set(index + 1);
@@ -213,6 +217,7 @@ pub fn iter_next(rt: &mut Rt, iterator: Gc<SeqIter>) -> PyResult<Option<Value>> 
     }
     let seq = iterator.sequence.get();
     if seq.is_none() {
+        cold_path();
         return Ok(None);
     }
     let index = iterator.index.get();

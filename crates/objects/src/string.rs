@@ -8,6 +8,7 @@
 //! database. Hashes are cached lazily, and only explicit interning enters the runtime's
 //! weak table. Builtin encoding and all native string methods live in the submodules.
 
+use core::hint::cold_path;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use core::{cell::Cell, cmp::Ordering, fmt, mem::MaybeUninit, ptr, slice};
 
@@ -2076,7 +2077,10 @@ fn narrow_join<const N: usize>(rt: &mut Rt, texts: [Gc<Str>; N]) -> Option<PyRes
     }
     let result = match unfilled_with_width(rt, length, 1, ascii != 0) {
         Ok(result) => result,
-        Err(error) => return Some(Err(error)),
+        Err(error) => {
+            cold_path();
+            return Some(Err(error));
+        }
     };
     let to = result.tail().cast_mut();
     let mut at = 0;

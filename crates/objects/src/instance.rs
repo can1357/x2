@@ -19,6 +19,7 @@
 //! Also here: the types of the four constants that are immediates, `NoneType`,
 //! `NotImplementedType`, `ellipsis` and `UndefinedType` (`JavaScript`'s `undefined`).
 
+use core::hint::cold_path;
 use core::ptr::{self, NonNull};
 use core::slice;
 
@@ -350,6 +351,7 @@ pub fn set_inline_value(rt: &Rt, obj: Value, index: u32, value: Value) -> bool {
     let index = index as usize;
     if index < instance.used() {
         if instance.slot(index).is_unbound() {
+            cold_path();
             return false;
         }
         instance.set_slot(rt, index, value);
@@ -382,6 +384,7 @@ pub unsafe fn inline_value_unchecked(obj: Value, index: u32) -> Option<Value> {
     // SAFETY: forwarded caller contract.
     let instance = unsafe { instance_unchecked(obj) };
     if index as usize >= instance.used() {
+        cold_path();
         return None;
     }
     // SAFETY: `index < used`: an initialised slot inside the object.
@@ -400,6 +403,7 @@ pub unsafe fn set_inline_value_unchecked(rt: &Rt, obj: Value, index: u32, value:
     let index = index as usize;
     if index < instance.used() {
         if instance.slot(index).is_unbound() {
+            cold_path();
             return false;
         }
         instance.set_slot(rt, index, value);
@@ -426,6 +430,7 @@ pub unsafe fn set_inline_value_unwatched(obj: Value, index: u32, value: Value) -
     let index = index as usize;
     if index < instance.used() {
         if instance.slot(index).is_unbound() {
+            cold_path();
             return false;
         }
         instance.store_slot(index, value);
@@ -509,6 +514,7 @@ pub fn set_immediate_field(obj: Value, field: u32, value: Value) -> bool {
 #[inline(always)]
 fn instance_field(instance: Gc<Instance>, field: u32) -> Option<*mut Value> {
     if field >= trailing_fields(instance.ty().layout()) as u32 {
+        cold_path();
         return None;
     }
     // SAFETY: the instance has `trailing_fields` fields after its inline slots.
@@ -528,7 +534,10 @@ pub fn field(rt: &Rt, obj: Value, field: u32) -> Value {
     }
     match rt.fields(obj) {
         Some(fields) if (field as usize) < fields.len() => fields.get(field as usize),
-        _ => Value::UNBOUND,
+        _ => {
+            cold_path();
+            Value::UNBOUND
+        }
     }
 }
 

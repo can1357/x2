@@ -23,6 +23,7 @@ mod wrappers;
 
 use core::cell::Cell;
 use core::fmt;
+use core::hint::cold_path;
 use core::ptr;
 
 use abi::{GcHeader, ObjKind, Value};
@@ -498,7 +499,11 @@ fn call_def_impl<const FROM_FRAME: bool>(
         }
         NativeFn::Keywords(f) => f(rt, self_, args, Value::NONE),
         NativeFn::Foreign(f) => f(rt, def, self_, args, Value::NONE),
-        _ => return None,
+        // An arity mismatch: the general path raises.
+        _ => {
+            cold_path();
+            return None;
+        }
     })
 }
 
@@ -695,6 +700,7 @@ fn call_native_impl<const FROM_FRAME: bool>(
 ) -> PyResult<Value> {
     let callee = Callee::of(function);
     let Some(nf) = body(callee.def.kind) else {
+        cold_path();
         return Err(not_callable(rt, function));
     };
     let positional = args.len() - keyword_count(kwnames);
@@ -764,7 +770,10 @@ fn call_native_impl<const FROM_FRAME: bool>(
             check_class_receiver(rt, &callee, args[0])?;
             invoke::<FROM_FRAME>(rt, &callee, Style::Method, nf, args[0], &args[1..], kwnames)
         }
-        _ => Err(not_callable(rt, function)),
+        _ => {
+            cold_path();
+            Err(not_callable(rt, function))
+        }
     }
 }
 
@@ -858,6 +867,7 @@ fn call_new(
         ));
     }
     if typeops::instantiation_disallowed(rt, subtype) {
+        cold_path();
         return Err(typeops::cannot_create(rt, subtype));
     }
     let mut static_base = Some(subtype);
@@ -868,6 +878,7 @@ fn call_new(
     }
     if let Some(base) = static_base {
         if typeops::instantiation_disallowed(rt, base) {
+            cold_path();
             return Err(typeops::cannot_create(rt, subtype));
         }
         if !native_new(base).is_some_and(|def| ptr::eq(def, callee.def)) {

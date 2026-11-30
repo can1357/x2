@@ -2,6 +2,7 @@
 //! cached results of [`intern_static`].
 
 use core::hash::{BuildHasherDefault, Hasher};
+use core::hint::cold_path;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
@@ -203,6 +204,8 @@ pub fn intern_static(rt: &mut Rt, spelling: &'static str) -> PyResult<Value> {
     if interned.statics.try_reserve(1).is_ok() && interned.young_statics.try_reserve(1).is_ok() {
         interned.statics.insert(address, (spelling.len(), value));
         interned.young_statics.push(value);
+    } else {
+        cold_path();
     }
     Ok(value)
 }

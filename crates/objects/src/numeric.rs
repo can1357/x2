@@ -1,7 +1,7 @@
 //! Exact-number dispatch, arbitrary-precision arithmetic and mixed comparisons.
 
 use core::cmp::Ordering;
-use core::hint::black_box;
+use core::hint::{black_box, cold_path};
 
 use abi::Value;
 use num_bigint::{BigInt as Integer, BigUint, Sign};
@@ -279,6 +279,7 @@ fn four_limb<const TRUNCATE: bool>(
             let mut words = match *a {
                 // Only the low word can differ when a >= 2^256 - c.
                 [lo, hi, mid, top] if hi & mid & top == u64::MAX && lo >= c.wrapping_neg() => {
+                    cold_path();
                     [lo.wrapping_add(c), 0, 0, 0]
                 }
                 _ if a.len() <= 4 => {

@@ -23,6 +23,7 @@ mod object;
 mod pickle;
 
 use core::fmt;
+use core::hint::cold_path;
 
 use abi::{ObjKind, Value};
 
@@ -483,6 +484,7 @@ pub fn call_type(rt: &mut Rt, ty: Gc<Type>, args: &[Value], kwnames: Value) -> P
         .slot(Slot::New)
         .filter(|_| !instantiation_disallowed(rt, ty))
     else {
+        cold_path();
         return Err(cannot_create(rt, ty));
     };
     let obj = call_new(rt, ty, new, args, kwnames)?;
@@ -635,6 +637,7 @@ fn construct_native(rt: &mut Rt, ty: Gc<Type>, args: &[Value]) -> PyResult<Value
         }
     }
     // An arity mismatch (nothing ran): the generic path raises CPython's error.
+    cold_path();
     call_type(rt, ty, args, Value::NONE)
 }
 

@@ -1,6 +1,7 @@
 //! Mutable Python sequences with traced, amortised-growth item storage.
 use core::cell::Cell;
 use core::cmp::Ordering;
+use core::hint::cold_path;
 use core::ops::Range;
 use core::ptr::{self, NonNull};
 use core::slice::from_raw_parts_mut;
@@ -560,6 +561,7 @@ pub unsafe fn append_unwatched(list: Gc<List>, value: Value) -> bool {
 #[inline(always)]
 fn changed(list: Gc<List>) {
     if list.sorting.get() {
+        cold_path();
         list.modified.set(true);
     }
 }
@@ -880,6 +882,8 @@ pub fn extend_iterator(
     let current = len(list);
     if current <= isize::MAX as usize - hint {
         reserve(rt, list, current + hint)?;
+    } else {
+        cold_path();
     }
     // A generator runs to exhaustion in one driver activation, appending as it yields.
     if let Some(result) = container::consume(rt, iterator, &mut AppendSink(list)) {

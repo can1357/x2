@@ -1,4 +1,6 @@
 //! Arithmetic progressions with arbitrary-size integer bounds and nonmaterialising slices.
+use core::hint::cold_path;
+
 use abi::{GcHeader, ObjKind, Value};
 use gc::Tracer;
 
@@ -416,6 +418,7 @@ pub fn exact_iterator(value: Value) -> Option<Gc<RangeIter>> {
 #[inline(always)]
 pub fn try_next_small(iterator: Gc<RangeIter>) -> Option<Option<Value>> {
     if iterator.ty().builtin.get() != Some(BuiltinType::RangeIterator) {
+        cold_path();
         return None;
     }
     let remaining = iterator.remaining.get().to_bits() ^ INT_BITS;

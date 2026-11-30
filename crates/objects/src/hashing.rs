@@ -13,6 +13,8 @@
 //! `float::hash`, `string::hash`, `tuple::hash`; each returns a hash already following the
 //! `-1` rule.
 
+use core::hint::cold_path;
+
 use abi::{Kind, Value};
 
 use crate::call::call_method_value;
@@ -48,7 +50,10 @@ pub fn hash(rt: &mut Rt, value: Value) -> PyResult<i64> {
     }
     let method = match rt.type_of(value).slot(Slot::Hash) {
         Some(method) if !method.is_none() => method,
-        _ => return Err(unhashable(rt, value)),
+        _ => {
+            cold_path();
+            return Err(unhashable(rt, value));
+        }
     };
     let result = call_method_value(rt, method, value, &[], Value::NONE)?;
     hash_result(rt, result)

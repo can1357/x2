@@ -17,6 +17,7 @@
 //! `__slots__` members, a different family or a different fixed size are.
 
 use core::cell::{Cell, RefCell};
+use core::hint::cold_path;
 use core::ptr;
 
 use abi::{GcFlags, ObjKind, Value};
@@ -197,6 +198,7 @@ impl MethodCache {
             if names.len() < METHOD_CACHE_ENTRIES {
                 names.push(stored);
             } else {
+                cold_path();
                 *fresh = None;
             }
         }
@@ -216,6 +218,7 @@ impl Default for MethodCache {
 pub fn lookup_cached(rt: &Rt, ty: Gc<Type>, name: Gc<Str>) -> Option<Value> {
     let version = ty.version.get();
     if version == 0 {
+        cold_path();
         return lookup(ty, name);
     }
     let hash = version.wrapping_mul(0x9E37_79B1) ^ ((name.as_ptr().addr() >> 4) as u32);

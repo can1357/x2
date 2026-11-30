@@ -26,6 +26,8 @@
 //! `int::to_i64`, `int::to_f64`, `int::is_negative`, `float::to_int`, `float::value_of`, and
 //! the `len`-style length check from [`crate::container`].
 
+use core::hint::cold_path;
+
 use abi::{Kind, Value};
 
 use crate::bytes;
@@ -666,6 +668,7 @@ pub fn index_isize(rt: &mut Rt, value: Value, overflow: Option<Exc>) -> PyResult
     if let Some(fits) = int::to_isize(exact) {
         return Ok(fits);
     }
+    cold_path();
     match overflow {
         Some(exc) => Err(rt.raise(
             exc,

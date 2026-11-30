@@ -13,6 +13,7 @@
 //! which keeps `hasattr`, `getattr(o, n, d)` and `__class_getitem__` probes cheap.
 
 use core::fmt;
+use core::hint::cold_path;
 
 use abi::Value;
 
@@ -76,7 +77,10 @@ pub fn getattr_opt(rt: &mut Rt, obj: Value, name: Value) -> PyResult<Option<Valu
     match lookup(rt, obj, name) {
         Ok(found) => Ok(found),
         Err(_) if rt.catch(Exc::AttributeError) => Ok(None),
-        Err(raised) => Err(raised),
+        Err(raised) => {
+            cold_path();
+            Err(raised)
+        }
     }
 }
 

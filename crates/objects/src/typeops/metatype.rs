@@ -3,6 +3,8 @@
 //! subclass checks, and the class attributes (`__name__`, `__qualname__`, `__bases__`,
 //! `__mro__`, `__module__`, `__doc__`, `__dict__`, `__abstractmethods__`, annotations, …).
 
+use core::hint::cold_path;
+
 use abi::Value;
 
 use crate::call::call;
@@ -269,6 +271,7 @@ pub(super) fn check_type_name(rt: &mut Rt, name: Gc<Str>) -> PyResult<()> {
     let mut null = false;
     for (position, code) in string::code_points(name).enumerate() {
         if (0xD800..0xE000).contains(&code) {
+            cold_path();
             return Err(super::surrogate_error(rt, value, position));
         }
         null |= code == 0;

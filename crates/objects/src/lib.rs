@@ -69,6 +69,9 @@
 //! if let Some(fields) = rt.fields(obj) && ty.layout().has_dict() { … fields.get(dict_index) … }
 //! ```
 
+// `core::hint::likely`/`unlikely` mark rare leaves of `&&` chains and guards, which have no
+// block of their own for `cold_path()`.
+#![feature(likely_unlikely)]
 #![expect(
     clippy::unnecessary_wraps,
     reason = "native methods share one fallible signature, so many bodies wrap an infallible result"

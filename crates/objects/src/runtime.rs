@@ -17,7 +17,7 @@
 //! embedder's [`gc::RootSource`] calls both, and reports the value stack itself (only `vm`
 //! knows the running frame's size, PLAN.md §2.5 F1).
 
-use core::hint::black_box;
+use core::hint::{black_box, cold_path};
 use core::mem::offset_of;
 use core::ptr::NonNull;
 use core::slice;
@@ -644,6 +644,7 @@ impl Rt {
         let Some(used) = self.native_stack_overflow() else {
             return Ok(());
         };
+        cold_path();
         Err(raise(self).unwrap_or_else(|| self.raise(
             Exc::RecursionError,
             format_args!("Stack overflow (used {used} kB){context}"),

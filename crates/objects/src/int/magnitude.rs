@@ -2,6 +2,7 @@
 //! from `num-bigint` values to x2's multiplication, division, power and decimal kernels.
 
 use core::cmp::Ordering;
+use core::hint::cold_path;
 
 use num_bigint::{BigInt as Integer, BigUint, Sign};
 
@@ -690,10 +691,12 @@ fn fold4(r: &[u64; 4], carry: u64, c: u64) -> [u64; 4] {
     let (mid, c2) = r[2].overflowing_add(u64::from(c1));
     let (top, wrap) = r[3].overflowing_add(u64::from(c2));
     if wrap {
+        cold_path();
         // The wrapped value is strictly below c * 2^64, so +c fits in two words.
         let value = (u128::from(hi) << 64 | u128::from(lo)) + u128::from(c);
         [value as u64, (value >> 64) as u64, 0, 0]
     } else if lo >= c.wrapping_neg() && hi & mid & top == u64::MAX {
+        cold_path();
         [lo.wrapping_add(c), 0, 0, 0]
     } else {
         [lo, hi, mid, top]

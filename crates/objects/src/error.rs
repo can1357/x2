@@ -25,6 +25,7 @@
 //! [`Rt::from_abi`] turns a word back into a result.
 
 use core::fmt;
+use core::hint::cold_path;
 use core::mem;
 
 use abi::{ObjKind, Value};
@@ -218,16 +219,21 @@ pub const fn lookup_to_abi(result: PyResult<Option<Value>>) -> u64 {
     match result {
         Ok(Some(value)) => value.to_bits(),
         Ok(None) => Value::MISSING.to_bits(),
-        Err(Raised(())) => Value::ERR.to_bits(),
+        Err(Raised(())) => {
+            cold_path();
+            Value::ERR.to_bits()
+        }
     }
 }
 
 /// A statement-like result as a return word: `None` on success, or `Value::ERR`.
 #[inline]
 pub const fn unit_to_abi(result: PyResult<()>) -> u64 {
-    match result {
-        Ok(()) => Value::NONE.to_bits(),
-        Err(Raised(())) => Value::ERR.to_bits(),
+    if result.is_ok() {
+        Value::NONE.to_bits()
+    } else {
+        cold_path();
+        Value::ERR.to_bits()
     }
 }
 
@@ -348,6 +354,8 @@ impl Rt {
             self.th.exc = Value::NONE;
             if let Ok(instance) = exceptions::materialize(self, class, arg) {
                 self.th.exc = instance;
+            } else {
+                cold_path();
             }
         }
     }

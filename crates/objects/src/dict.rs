@@ -1,6 +1,7 @@
 //! Compact insertion-ordered dictionaries, live views, and read-only mapping proxies.
 
 use core::cell::Cell;
+use core::hint::cold_path;
 use core::ptr::{NonNull, null_mut};
 
 use abi::{GcHeader, ObjKind, Value};
@@ -261,8 +262,12 @@ pub const KEYS_UNCACHEABLE: u32 = u32::MAX;
 /// program that changes many dicts without caching them never exhausts it.
 pub fn keys_version(rt: &mut Rt, dict: Gc<Dict>) -> u32 {
     match dict.keys_version.get() {
-        KEYS_UNCACHEABLE => 0,
+        KEYS_UNCACHEABLE => {
+            cold_path();
+            0
+        }
         KEYS_UNVERSIONED => {
+            cold_path();
             let version = rt.new_type_version();
             dict.keys_version.set(version);
             version
@@ -2625,6 +2630,7 @@ pub unsafe fn store_first_unwatched(dict: Gc<Dict>, key: Value, value: Value) ->
     // SAFETY: as above; no references into the entry buffer escape.
     if unsafe { slot.read() } != value {
         if lazy {
+            cold_path();
             // As in `set_entry_value`: caches guarded by the keys version must not see it.
             dict.shape.set(0);
             dict.keys_version.set(KEYS_UNCACHEABLE);
@@ -2896,6 +2902,7 @@ fn replace_value(
         return Err(rt.raise(Exc::TypeError, "cannot modify a frozendict"));
     }
     if dict.mode.get() & MODE_WATCHED != 0 && entry_value(dict, index) != value {
+        cold_path();
         notify(rt, dict, DictEvent::Modified, key, value);
     }
     set_entry_value(rt, dict, index, value);
@@ -2960,6 +2967,7 @@ fn insert_absent_slow(
         dict.set_keys_version(rt, KEYS_UNVERSIONED);
     }
     if dict.mode.get() & MODE_WATCHED != 0 {
+        cold_path();
         notify(rt, dict, DictEvent::Added, key, value);
     }
     let slot = insert_slot(rt, dict, hash, general, vacant)?;
@@ -3402,6 +3410,7 @@ fn iter_entry(
         }
         // An entry beyond the expected count (forward and, since 3.15, reverse iteration).
         if *remaining == 0 {
+            cold_path();
             return IterEntry::KeysChanged;
         }
         *remaining -= 1;
@@ -3549,6 +3558,7 @@ pub fn iter_next(rt: &mut Rt, it: Gc<DictIter>) -> PyResult<Option<Value>> {
 )]
 fn step_leaf(it: Gc<DictIter>, kind: BuiltinType, dict: Gc<Dict>) -> Option<Option<Entry>> {
     if it.failed.get() || len(dict) != it.size.get() {
+        cold_path();
         return None;
     }
     let mut cursor = it.cursor.get();
@@ -3645,6 +3655,7 @@ pub fn next_entry_slot(it: Gc<DictIter>) -> Option<*const Value> {
         return None;
     }
     if it.failed.get() || len(dict) != it.size.get() {
+        cold_path();
         return None;
     }
     let ty = it.ty().builtin.get()?;

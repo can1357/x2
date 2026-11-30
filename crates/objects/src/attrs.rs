@@ -16,6 +16,8 @@
 //! a plain class attribute. A miss is `Ok(None)` with no exception built, so the caller can
 //! try `__getattr__` cheaply.
 
+use core::hint::cold_path;
+
 use abi::{ObjKind, Value};
 
 use crate::cobject::CObject;
@@ -90,6 +92,7 @@ pub fn generic_setattr(rt: &mut Rt, obj: Value, name: Value, value: Option<Value
         return slots::descr_set(rt, descriptor, obj, value);
     }
     if !ty.layout().has_dict() && !has_c_dict(rt, obj) {
+        cold_path();
         let message = match found {
             Some(_) => format!(
                 "'{}' object attribute '{}' is read-only",

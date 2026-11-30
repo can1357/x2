@@ -1,7 +1,7 @@
 //! Canonical Python integers and the `bool` subclass.
 
 use core::cmp::Ordering;
-use core::hint::black_box;
+use core::hint::{black_box, cold_path};
 use core::ptr;
 
 use abi::{GcHeader, Kind, ObjKind, Value};
@@ -1028,6 +1028,7 @@ pub fn repr(rt: &mut Rt, value: Value) -> PyResult<Value> {
 fn small_repr(rt: &mut Rt, value: i128) -> PyResult<Value> {
     let limit = rt.shared().int_max_str_digits;
     if limit != 0 && limit < 39 {
+        cold_path();
         let digits = value.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
         check_digit_limit(rt, digits, DigitDirection::Output)?;
     }

@@ -9,6 +9,7 @@
 use core::any::Any;
 use core::cell::Cell;
 use core::fmt;
+use core::hint::cold_path;
 use core::ptr::null_mut;
 
 use abi::{GcHeader, ObjKind, Value};
@@ -412,7 +413,10 @@ impl Type {
     #[inline(always)]
     pub const fn inline_capacity(&self) -> Option<u16> {
         match self.inline_capacity.get() {
-            UNDECIDED_CAPACITY => None,
+            UNDECIDED_CAPACITY => {
+                cold_path();
+                None
+            }
             capacity => Some(capacity),
         }
     }
@@ -1061,6 +1065,7 @@ impl Rt {
         let next = &mut self.shared.get_mut().next_type_version;
         let version = *next;
         if version == 0 || version == u32::MAX {
+            cold_path();
             *next = 0;
             return 0;
         }
@@ -1136,7 +1141,7 @@ impl crate::runtime::RtShared {
     fn immediate_type(&self, value: Value) -> Gc<Type> {
         // Off the heap-receiver path that cached attribute and call hits inline: placed out of
         // their hot code (a compare chain with 64-bit constants in every handler).
-        core::hint::cold_path();
+        cold_path();
         // Plain tests rather than a `kind()` decode and the checked `ty`: cached attribute
         // hits inline this, and no panic path means no stack frame for them.
         let builtin = if value.is_float() {

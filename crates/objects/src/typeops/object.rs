@@ -1,6 +1,8 @@
 //! The methods of `object`, and the `__dict__`/`__weakref__` attributes of instances of
 //! classes that add them.
 
+use core::hint::cold_path;
+
 use abi::{ObjKind, Value};
 
 use crate::call::call_method_value;
@@ -90,6 +92,7 @@ pub(super) fn object_new(
         }
     }
     if cls.has_flags(TypeFlags::ABSTRACT) {
+        cold_path();
         return Err(abstract_instantiation(rt, cls));
     }
     // A native type that inherits `object.__new__` allocates its payload here

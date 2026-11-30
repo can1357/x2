@@ -15,6 +15,7 @@
 //! `seqiter::{iter_next, new_sequence_iterator}`, `range::iter_next`, `dict::iter_next`,
 //! `set::iter_next`.
 
+use core::hint::cold_path;
 use core::ptr::NonNull;
 
 use abi::{ObjKind, Value};
@@ -189,6 +190,7 @@ impl Items {
 /// Validates what `iterable.__iter__()` returned: an object with `__next__`.
 pub fn iter_result(rt: &mut Rt, iterable: Value, iterator: Value) -> PyResult<Value> {
     if rt.type_of(iterator).slot(Slot::Next).is_none() {
+        cold_path();
         return Err(typeops::bad_result(
             rt,
             iterable,

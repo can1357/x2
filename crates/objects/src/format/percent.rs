@@ -1,6 +1,7 @@
 //! The old-style text and binary interpolation protocols.
 
 use core::fmt;
+use core::hint::cold_path;
 use core::iter::repeat_n;
 
 use abi::{Kind, Value};
@@ -415,6 +416,7 @@ fn percent_narrow(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> Option<PyResult<Val
         return None;
     }
     if rt.shared.get_mut().int_max_str_digits != 0 && rt.shared.get_mut().int_max_str_digits < 20 {
+        cold_path();
         return None;
     }
     let count = tuple.map_or(1, tuple::len);
@@ -438,6 +440,7 @@ fn percent_narrow(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> Option<PyResult<Val
             }
             NarrowStep::Convert(spec) => {
                 if used == count {
+                    cold_path();
                     return None;
                 }
                 let value = argument(used);
@@ -452,11 +455,15 @@ fn percent_narrow(rt: &mut Rt, fmt: Gc<Str>, args: Value) -> Option<PyResult<Val
         length = length.checked_add(piece)?;
     }
     if used != count {
+        cold_path();
         return None;
     }
     let output = match string::unfilled_allocation(rt, length, maximum) {
         Ok(output) => output,
-        Err(raised) => return Some(Err(raised)),
+        Err(raised) => {
+            cold_path();
+            return Some(Err(raised));
+        }
     };
     if let Some(units) = staged.units() {
         string::write_latin1(output, 0, units);

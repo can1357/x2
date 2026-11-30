@@ -3,6 +3,7 @@
 //! result string, the only allocation.
 
 use core::cell::Cell;
+use core::hint::{cold_path, unlikely};
 use core::iter::repeat_n;
 use core::mem::MaybeUninit;
 use core::ptr;
@@ -306,6 +307,7 @@ pub(super) fn decimal(rt: &mut Rt, value: Value) -> PyResult<Value> {
     // No immediate int has more than 19 digits.
     let limit = rt.shared.get_mut().int_max_str_digits;
     if limit != 0 && limit < 19 && string::decimal_count(number.unsigned_abs()) > limit {
+        cold_path();
         return int::repr(rt, value);
     }
     string::from_i64(rt, number)
@@ -367,7 +369,7 @@ const fn is_float_kind(kind: u32) -> bool {
 /// True when the runtime's integer digit limit is below the longest immediate int, so the
 /// general path checks it.
 const fn digits_limited(rt: &Rt) -> bool {
-    rt.shared.get().int_max_str_digits != 0 && rt.shared.get().int_max_str_digits < 20
+    unlikely(rt.shared.get().int_max_str_digits != 0 && rt.shared.get().int_max_str_digits < 20)
 }
 
 /// The base prefix `#` asks for with an integer presentation type.
@@ -512,6 +514,7 @@ pub fn build_plan(rt: &mut Rt, items: &[Value], values: &[Value]) -> Option<PyRe
     let mut items = items.iter().copied();
     while let Some(item) = items.next() {
         if count == PLAN_PIECES {
+            cold_path();
             return None;
         }
         let piece = if let Some(text) = Gc::<Str>::exact(item) {
@@ -521,6 +524,7 @@ pub fn build_plan(rt: &mut Rt, items: &[Value], values: &[Value]) -> Option<PyRe
         } else {
             let low = items.next()?;
             if !item.is_int() || !low.is_int() {
+                cold_path();
                 return None;
             }
             let (high, low) = (item.as_int() as u64, low.as_int() as u64);
@@ -528,7 +532,10 @@ pub fn build_plan(rt: &mut Rt, items: &[Value], values: &[Value]) -> Option<PyRe
             let value = values.next()?;
             match plan_field(rt, value, word, &mut arena, used, &mut float_text) {
                 Ok(piece) => piece?,
-                Err(raised) => return Some(Err(raised)),
+                Err(raised) => {
+                    cold_path();
+                    return Some(Err(raised));
+                }
             }
         };
         if let Piece::Ascii { at, len } = piece {
@@ -1028,6 +1035,7 @@ pub fn plan_length(rt: &Rt, items: &[Value], values: &[Value]) -> Option<usize> 
         } else {
             let &low = items.next()?;
             if !item.is_int() || !low.is_int() {
+                cold_path();
                 return None;
             }
             let word = ((item.as_int() as u64) << 32) | (low.as_int() as u64 & 0xffff_ffff);
@@ -1373,7 +1381,7 @@ impl Layout {
     #[inline(always)]
     fn render(&self, number: &Number<'_>, fill: u32, out: &mut [u8]) -> Option<usize> {
         let total = self.body + self.left + self.middle + self.right;
-        if (fill >= 128 && total != self.body) || total > out.len() {
+        if (fill >= 128 && total != self.body) || unlikely(total > out.len()) {
             return None;
         }
         let fill = fill as u8;

@@ -6,6 +6,7 @@ mod percent;
 mod spec;
 
 use core::fmt::Write;
+use core::hint::cold_path;
 use core::iter::repeat_n;
 use core::mem::MaybeUninit;
 use core::slice;
@@ -196,6 +197,7 @@ fn exact_parts(rt: &mut Rt, values: &[Value]) -> Option<PyResult<Value>> {
         slot.write(text);
     }
     if isize::try_from(length).is_err() {
+        cold_path();
         return None;
     }
     let Some(last) = last_filled else {
