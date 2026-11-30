@@ -348,7 +348,8 @@ impl JsLeaf {
                 .expect("imul takes every JS call window"),
             Clz32 => globals::math_clz32(rt, Value::NONE, &args),
             Trunc => globals::math_trunc(rt, Value::NONE, &args),
-            Fround => globals::math_fround(rt, Value::NONE, &args),
+            Fround => objects::descr::call_def(rt, &globals::fround::JS, Value::NONE, &args)
+                .expect("fround takes every JS call window"),
             ArrayPop => protos::array_pop(rt, Value::NONE, &method),
             ArrayJoin => protos::array_join(rt, Value::NONE, &method),
             ArraySlice => protos::array_slice(rt, Value::NONE, &method),

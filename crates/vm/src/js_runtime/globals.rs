@@ -770,7 +770,7 @@ pub(super) static MATH_FUNCTIONS: &[MethodDef] = &[
     function("log1p", math_log1p).with_sig(&LOG1P).with_js_length(1),
     function("clz32", math_clz32).with_js_length(1),
     imul::JS,
-    function("fround", math_fround).with_js_length(1),
+    fround::JS,
     math_hypot::JS.with_js_length(2),
     function("sumPrecise", super::math_number::math_sum_precise).with_js_length(1),
     function("random", math_random),
@@ -936,9 +936,9 @@ pub(super) fn math_clz32(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Valu
 pub(super) fn imul(a: i32, b: i32) -> i32 {
     a.wrapping_mul(b)
 }
-pub(super) fn math_fround(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
-    let round: fn(f64) -> f64 = |x| f64::from(x as f32);
-    unary(rt, args, round)
+#[crate::binding::native(js, pure)]
+pub(super) fn fround(x: f64) -> f64 {
+    f64::from(x as f32)
 }
 #[crate::binding::native(js = "hypot")]
 fn math_hypot(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
