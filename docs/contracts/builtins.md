@@ -276,8 +276,8 @@ docs/design/threads.md §5.5; codec, hash and buffered/text stream objects hold 
 
 A *leaf* is a private native module `_x2_<module>` behind a library module x2 owns in `lib/`
 (docs/roadmap/stdlib-in-rust.md, "Rules"). The owned module imports it inside
-`try`/`except ImportError` and binds its names to `None` when that fails, as `lib/http/client.py`
-does with `_x2_http`; each leaf function returns the complete answer of the public Python
+`try`/`except ImportError` and binds its names to `None` when that fails, as `lib/re/__init__.py`
+does with `_x2_re`; each leaf function returns the complete answer of the public Python
 function or declines having changed nothing, and the function then runs its original code.
 `crates/builtins/src/stdlib.rs` registers leaves with `register_leaf`, not `register_native`.
 
@@ -548,6 +548,58 @@ through the source's `_can_use`. Every function and class is the source's, in
 `selectors_/members.py`, where the source's `if hasattr(select, ...)` statements decide which
 selector classes exist. `tests/stdlib_selectors_port.rs` compares one report with and
 without the port.
+
+### `html`, `html.entities`
+
+- `html_entities.rs`: no Python runs. The source's dict displays are the static tables of
+  `html_entities/tables.rs`, generated from the pinned module by `html_entities/generate.py`
+  (rerun it with `python3.15` when the pin moves); `name2codepoint` and `html5` are built
+  from them in the displays' order, then `codepoint2name` and `entitydefs` by the source's
+  loop, sharing its name strings. The source's loop variables are not left behind, as its
+  `del` leaves none.
+- `html_.rs`: `escape`, `_replace_charref` and `unescape` are `html_/members.py`; `_re`,
+  `_html5` (importing `html.entities`, which binds `entities` on the package first),
+  `__all__`, `_invalid_charrefs`, `_invalid_codepoints` (inserted in the display's order)
+  and `_charref` are made in Rust.
+
+`tests/stdlib_html_port.rs` compares one report of both modules with and without the ports.
+
+### `http.client`, `http.server`, `socketserver`, `urllib.request` (ADR 0228)
+
+- The four modules' imports, functions and classes are their members files
+  (`http_client/`, `http_server/`, `socketserver_/`, `urllib_request/members.py`); the
+  module-level statements run in Rust in the source's order. Imports used only inside
+  functions are `lazy import`s: `ssl` in `http.client` and `urllib.request` (OpenSSL is not
+  loaded for plain HTTP), `html`, `mimetypes`, `shutil` and `datetime` in `http.server`,
+  `base64`, `contextlib`, `hashlib`, `string` and `tempfile` in `urllib.request`.
+  `vars(module)` shows their placeholders until first use.
+- `HTTPSConnection` and `urllib.request.HTTPSHandler` exist (and are in `__all__`) when a
+  finder on `sys.meta_path` has a spec for `_ssl` (or it is imported), the condition
+  `_have_ssl` reports; the source's condition was that `import ssl` succeeds.
+- Natives installed in the members' classes (ADR 0228), where they measured faster than the
+  compiled source: `http.client.parse_headers` (a module function);
+  `HTTPConnection._send_output`, `send`, `_output`, `putrequest`, `_encode_request`,
+  `_validate_method`, `_validate_path`, `_validate_host`, `putheader`, `endheaders`;
+  `BaseHTTPRequestHandler.parse_request`, `handle_one_request`, `handle`, `send_response`,
+  `send_response_only`, `send_header`, `end_headers`, `flush_headers`,
+  `_colorize_request`, `log_request`, `log_message`, `version_string`, `date_time_string`,
+  `log_date_time_string`, `address_string`. `HTTPResponse` and `socketserver` keep their
+  source's methods. The source's function runs for `parse_request` lines other than
+  `METHOD SP PATH SP HTTP/1.x`, for a `send` or `_send_output` body other than `None` or an
+  exact `bytes`, and for `parse_headers` whenever `_read_headers`, `_parse_header_lines`,
+  `email.parser.Parser` or the default message class were replaced.
+- `parse_headers` reads a plain Compat32 block (printable ASCII names, values without CR,
+  no continuation lines, no `message/` or `multipart/` content type) into the message's raw
+  `_headers` with an empty payload, from an exact `BufferedReader`'s read-ahead when the
+  whole block is there, else line by line through `readline`, with the source's limits and
+  errors; any other block goes to `_parse_header_lines`.
+- `urllib.request.urlopen` builds the shared default opener under `_opener_lock` (made once
+  per module, re-initialized in a forked child), so concurrent first calls make one opener.
+- The modules replace x2's owned copies (`lib/http/`, `lib/email/parser.py`,
+  `lib/urllib/request.py`) and the `_x2_http` leaf.
+
+`tests/stdlib_http_port.rs` compares one report of the four modules with and without the
+ports.
 
 ## `_socket` and `select` (ADR 0032)
 
@@ -955,15 +1007,11 @@ tool is `corpus/tools/native_diff.py` (`dump` under any interpreter, `diff`, `co
   file from `open()` carry) do not disable the direct path.
   A fused ASCII formatting-and-write plan is laid out in the sink caller's stack
   workspace; its piece table and digit buffer are not copied back as a return value.
-- **HTTP header reads**: `http.client` and `http.server` can decode ordinary Compat32
-  fields directly from an exact `BufferedReader`'s read-ahead. The private `_x2_http`
-  leaf (see "Leaf accelerators") advances the stream only through the blank line and only
-  on success. Split headers, count/line limits, MIME/defect handling, overridden reads,
-  custom raw `closed` access, and active tracing keep the ordinary Python path.
-  The server publishes the actual header message on the handler, not a lazy property.
-  For outgoing headers, an exact ASCII name and one exact Latin-1 string or byte
-  value without line breaks can be assembled in one allocation. Replaced validators,
-  custom conversion methods, and obsolete line folding take the Python path.
+- **HTTP header reads**: the `http.client` port's `parse_headers` decodes ordinary Compat32
+  fields directly from an exact `BufferedReader`'s read-ahead, advancing the stream only
+  through the blank line and only on success, or line by line through `readline` (see
+  "`http.client`, `http.server`, `socketserver`"). Split headers, MIME/defect handling and
+  active tracing keep the `email` parser; the limits raise as the source does.
 - **`_locale`**: `getencoding()` ignores UTF-8 mode; `setlocale(category, locale=None, /)`.
 - **`_bisect`**, **`itertools`**: `lo`/`n`/`r cannot be negative`, checked while binding.
   `bisect_left`/`bisect_right` of a float in an exact list or tuple (no `lo`, `hi`, `key`)

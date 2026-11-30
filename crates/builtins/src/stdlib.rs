@@ -54,7 +54,9 @@ pub mod hash;
 pub mod hashlib;
 pub mod heapq;
 pub mod hmac;
-mod http;
+pub mod html_entities;
+pub mod http_client;
+pub mod http_server;
 pub mod imp;
 #[cfg(not(target_os = "emscripten"))]
 pub mod interpchannels;
@@ -114,6 +116,7 @@ pub mod shutil_;
 pub mod signal;
 #[cfg(not(target_os = "emscripten"))]
 pub mod socket;
+pub mod socketserver_;
 #[cfg(not(target_os = "emscripten"))]
 pub mod sqlite3;
 pub mod sre;
@@ -139,6 +142,7 @@ pub mod tokenize;
 pub mod tracemalloc;
 pub mod types_;
 pub mod unicodedata;
+pub mod urllib_request;
 #[cfg(any(target_os = "macos", x2_uuid))]
 pub mod uuid;
 pub mod warnings;
@@ -164,6 +168,9 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &enum_::PORT);
     vm::import::register_port(vm, &functools_::PORT);
     vm::import::register_port(vm, &genericpath_::PORT);
+    vm::import::register_port(vm, &html_entities::PORT);
+    vm::import::register_port(vm, &http_client::PORT);
+    vm::import::register_port(vm, &http_server::PORT);
     vm::import::register_port(vm, &keyword_::PORT);
     vm::import::register_port(vm, &operator_::PORT);
     vm::import::register_port(vm, &os_::PORT);
@@ -171,10 +178,12 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &reprlib_::PORT);
     vm::import::register_port(vm, &selectors_::PORT);
     vm::import::register_port(vm, &shutil_::PORT);
+    vm::import::register_port(vm, &socketserver_::PORT);
     vm::import::register_port(vm, &stat_::PORT);
     vm::import::register_port(vm, &subprocess_::PORT);
     vm::import::register_port(vm, &tempfile_::PORT);
     vm::import::register_port(vm, &types_::PORT);
+    vm::import::register_port(vm, &urllib_request::PORT);
     register_native(vm, "_abc", abc::init);
     register_native(vm, "_bisect", bisect::init);
     register_native(vm, "_blake2", blake2::init);
@@ -263,7 +272,6 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     register_native(vm, "_x2", x2_introspect::init);
     vm::js_runtime::register_internal(vm, "internal:x2", x2_introspect::js_module);
     vm::js_runtime::register_internal(vm, "internal:bun-compression", bun_compression::module);
-    register_leaf(vm, leaves_off, "_x2_http", http::init);
     register_leaf(vm, leaves_off, "_x2_re", sre::init_leaf);
     register_native(vm, "_collections", collections::init);
     register_native(vm, "_contextvars", contextvars::init);

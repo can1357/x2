@@ -11,6 +11,8 @@
 //! [`global`], from their receiver's defining module, as the source reads them.
 
 pub mod members;
+pub mod methods;
+pub mod ops;
 mod prepare;
 
 use objects::dict::{self, Dict};

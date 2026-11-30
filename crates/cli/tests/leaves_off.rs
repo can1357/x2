@@ -3,7 +3,8 @@
 //! (`docs/contracts/builtins.md`, "Leaf accelerators").
 //!
 //! Each case runs `x2` once with and without the switch; the result must not depend on it.
-//! `http.client` parses headers through its leaf `_x2_http` or its Python reference code.
+//! `re` compiles patterns through its leaf `_x2_re` or its Python reference code
+//! (`re._compiler`).
 
 mod support;
 
@@ -11,20 +12,15 @@ use std::process::Command;
 
 const VARIABLE: &str = "X2_LEAVES";
 
-/// Reports whether `_x2_http` imports and is a builtin module, whether `http.client` bound its
-/// leaves, and the headers it parses.
-const REPORT: &str = "import io, sys, http.client
+/// Reports whether `_x2_re` imports and is a builtin module, and whether `re` bound it.
+const REPORT: &str = "import sys, re
 try:
-    import _x2_http
+    import _x2_re
     print('leaf imports')
 except ModuleNotFoundError as error:
     print(type(error).__name__, error.name)
-print('_x2_http' in sys.builtin_module_names, http.client._buffered_fields is not None)
-message = http.client.parse_headers(io.BytesIO(b'Host: a\\r\\nContent-Length: 2\\r\\nX: y\\r\\n\\r\\n'))
-print(message.items(), message['content-length'])
+print('_x2_re' in sys.builtin_module_names, re._compile_source is not None)
 ";
-
-const HEADERS: &str = "[('Host', 'a'), ('Content-Length', '2'), ('X', 'y')] 2\n";
 
 /// The standard output of `x2 args` with the variable set to `variable`, which must succeed.
 fn stdout(args: &[&str], variable: Option<&str>) -> String {
@@ -41,14 +37,14 @@ fn stdout(args: &[&str], variable: Option<&str>) -> String {
 
 #[test]
 fn leaves_load_by_default() {
-    let on = format!("leaf imports\nTrue True\n{HEADERS}");
+    let on = "leaf imports\nTrue True\n";
     assert_eq!(stdout(&["-c", REPORT], None), on);
     assert_eq!(stdout(&["-X", "x2_leaves=on", "-c", REPORT], Some("off")), on);
 }
 
 #[test]
 fn leaves_off_runs_the_reference_code() {
-    let off = format!("ModuleNotFoundError _x2_http\nFalse False\n{HEADERS}");
+    let off = "ModuleNotFoundError _x2_re\nFalse False\n";
     assert_eq!(stdout(&["-X", "x2_leaves=off", "-c", REPORT], None), off);
     assert_eq!(stdout(&["-c", REPORT], Some("off")), off);
 }

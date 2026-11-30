@@ -43,13 +43,9 @@ const SOURCES: &[Source] = sources![
     "json/scanner.py",
     "json/tool.py",
     "_x2_tags.py",
-    "http/server.py",
-    "urllib/request.py",
     "_x2_venv.py",
     "linecache.py",
     "multiprocessing/context.py",
-    "email/parser.py",
-    "http/client.py",
     "re/__init__.py",
 ];
 
@@ -62,13 +58,9 @@ const MODULES: &[&str] = &[
     "multiprocessing.reduction",
     "json",
     "_x2_tags",
-    "http.server",
-    "urllib.request",
     "_x2_venv",
     "linecache",
     "multiprocessing.context",
-    "email.parser",
-    "http.client",
     "re",
 ];
 

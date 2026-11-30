@@ -33,7 +33,9 @@ pub fn report(program: &str, setting: &NativeStdlib) -> Vec<String> {
         .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
     let builtins = Gc::<dict::Dict>::downcast(vm.builtins()).expect("the builtins namespace");
     let key = intern::intern_static(&mut vm.rt, "PORT_REPORT").expect("key");
-    let lines = dict::lookup(&mut vm.rt, builtins, key).expect("lookup").expect("the report");
+    let lines = dict::lookup(&mut vm.rt, builtins, key)
+        .expect("lookup")
+        .expect("the report");
     let lines = Gc::<List>::exact(lines).expect("a list");
     (0..objects::list::len(lines))
         .map(|index| support::text(objects::list::item_at(lines, index).expect("in range")))

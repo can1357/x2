@@ -297,8 +297,8 @@ that existed only for it (`_x2_http`).
   hoisting. A wrong effect set is a miscompile.
 - **Trace body** (`MethodDef::with_trace`, optionally `with_probe`): a non-reentrant boxed
   body called without the write-back. `None` means "declined, nothing happened" and the trace
-  leaves through its snapshot. `print`, `StringIO.write`, `deque.append`, `re.Pattern.match`
-  and `_x2_http.header_line` use it.
+  leaves through its snapshot. `print`, `StringIO.write`, `deque.append` and `re.Pattern.match`
+  use it.
 - **Generic step** (`CALLG`): everything else.
 
 What makes a call cheap in a trace: no snapshot write-back, no `pc` publication unless it
@@ -532,6 +532,9 @@ All depend on P1 items 1–3; further dependencies are named.
 - Functions: `escape`, `unescape` (the charref pattern through `_sre`; `_replace_charref`).
 - Visible: the dicts are ordinary mutable dicts in upstream's insertion order.
 - Tests: `test_html`. Effort S; risk low.
+- Status: imports ported (`html_entities.rs`: the four dicts from generated static tables,
+  no Python runs; `html_.rs`: module-level statements in Rust, `escape`, `unescape` and
+  `_replace_charref` precompiled Python); Rust `escape`/`unescape` open.
 
 **3.2 `collections`.** Import 322 → ≤ 60 µs; `namedtuple()` 21 → ≤ 5 µs. Waits for T5 (the
 `stdlib/collections*` files have an owner this phase).
@@ -675,6 +678,10 @@ loaded for plain HTTP; client Python 11 µs a request → ≤ 2 µs. After P1 it
   `read1`, `readinto`, `readline`, `peek`, `fileno`, `isclosed`, chunked decoding).
 - Tests: `test_httplib`, `test_http_cookiejar`, `test_urllib2_localnet`, `test_xmlrpc`.
 - Effort L; risk medium–high.
+- Status: `http.client` ported (members; natives for `parse_headers` and the request path,
+  `ssl` lazy, `_x2_http` and `lib/http/client.py` removed; ADR 0228); the response natives
+  (slower than the compiled source until natives' attribute loads get cheaper) and `http`
+  (the enums) open.
 
 **3.10 `socketserver`, `http.server`.** Import 400 → ≤ 100 µs, and `html`, `mimetypes`,
 `shutil`, `datetime` and `email.utils` are not loaded to serve; server Python 7 µs a request →
@@ -701,6 +708,9 @@ loaded for plain HTTP; client Python 11 µs a request → ≤ 2 µs. After P1 it
 - Tests: `test_socketserver`, `test_httpservers` (times out today in `test_http_client`),
   `test_wsgiref`, `test_xmlrpc`, `test_logging` (socket handlers).
 - Effort L; risk medium–high.
+- Status: ported (members; natives for `BaseHTTPRequestHandler`'s per-request methods;
+  `html`, `mimetypes`, `shutil`, `datetime` lazy; `lib/http/server.py` removed; ADR 0228);
+  `socketserver`'s natives (no faster than the compiled source yet) open.
 
 **3.11 `tempfile`.** Import 190 → ≤ 60 µs, and `shutil`, `random`, `fnmatch` and the
 compression modules (2.3 ms) are not loaded. Needed by 3.12, whose `addbase` subclasses
@@ -739,6 +749,9 @@ request → ≤ 2 µs. After 3.8, 3.9, 3.11.
 - Tests: `test_urllib`, `test_urllib2`, `test_urllib2_localnet`, `test_urllib_response`,
   `test_robotparser`.
 - Effort L; risk medium.
+- Status: `urllib.request` ported as members (module-level statements in Rust, `ssl` and the
+  implementation imports lazy, `lib/urllib/request.py` removed); its Rust classes and
+  `urllib.error`/`urllib.response` open.
 
 **3.13 `socket` (the Python layer), `selectors`.** Import 1,510 → ≤ 120 µs; 16 µs of wrapper
 code a connection → ≤ 4 µs. After P1 item 4. Waits for T6 (`stdlib/socket*`, `select*`).

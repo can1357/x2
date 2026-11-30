@@ -1,73 +1,5 @@
-r"""HTTP/1.1 client library
-
-<intro stuff goes here>
-<other stuff, too>
-
-HTTPConnection goes through a number of "states", which define when a client
-may legally make another request or fetch the response for a particular
-request. This diagram details these state transitions:
-
-    (null)
-      |
-      | HTTPConnection()
-      v
-    Idle
-      |
-      | putrequest()
-      v
-    Request-started
-      |
-      | ( putheader() )*  endheaders()
-      v
-    Request-sent
-      |\_____________________________
-      |                              | getresponse() raises
-      | response = getresponse()     | ConnectionError
-      v                              v
-    Unread-response                Idle
-    [Response-headers-read]
-      |\____________________
-      |                     |
-      | response.read()     | putrequest()
-      v                     v
-    Idle                  Req-started-unread-response
-                     ______/|
-                   /        |
-   response.read() |        | ( putheader() )*  endheaders()
-                   v        v
-       Request-started    Req-sent-unread-response
-                            |
-                            | response.read()
-                            v
-                          Request-sent
-
-This diagram presents the following rules:
-  -- a second request may not be started until {response-headers-read}
-  -- a response [object] cannot be retrieved until {request-sent}
-  -- there is no differentiation between an unread response body and a
-     partially read response body
-
-Note: this enforcement is applied by the HTTPConnection class. The
-      HTTPResponse class does not enforce this state machine, which
-      implies sophisticated clients may accelerate the request/response
-      pipeline. Caution should be taken, though: accelerating the states
-      beyond the above pattern may imply knowledge of the server's
-      connection-close behavior for certain requests. For example, it
-      is impossible to tell whether the server will close the connection
-      UNTIL the response headers have been read; this means that further
-      requests cannot be placed into the pipeline until it is known that
-      the server will NOT be closing the connection.
-
-Logical State                  __state            __response
--------------                  -------            ----------
-Idle                           _CS_IDLE           None
-Request-started                _CS_REQ_STARTED    None
-Request-sent                   _CS_REQ_SENT       None
-Unread-response                _CS_IDLE           <response_class>
-Req-started-unread-response    _CS_REQ_STARTED    <response_class>
-Req-sent-unread-response       _CS_REQ_SENT       <response_class>
-"""
-
+# port: http.client
+# line 71
 import email.parser
 import email.message
 import errno
@@ -78,105 +10,7 @@ import socket
 import sys
 import collections.abc
 from urllib.parse import urlsplit
-
-try:
-    from _x2_http import buffered_fields as _buffered_fields, header_line as _header_line
-except ImportError:
-    _buffered_fields = _header_line = None
-
-# HTTPMessage, parse_headers(), and the HTTP status code constants are
-# intentionally omitted for simplicity
-__all__ = ["HTTPResponse", "HTTPConnection",
-           "HTTPException", "NotConnected", "UnknownProtocol",
-           "UnknownTransferEncoding", "UnimplementedFileMode",
-           "IncompleteRead", "InvalidURL", "ImproperConnectionState",
-           "CannotSendRequest", "CannotSendHeader", "ResponseNotReady",
-           "BadStatusLine", "LineTooLong", "RemoteDisconnected", "error",
-           "responses"]
-
-HTTP_PORT = 80
-HTTPS_PORT = 443
-
-_UNKNOWN = 'UNKNOWN'
-
-# connection states
-_CS_IDLE = 'Idle'
-_CS_REQ_STARTED = 'Request-started'
-_CS_REQ_SENT = 'Request-sent'
-
-
-# hack to maintain backwards compatibility
-globals().update(http.HTTPStatus.__members__)
-
-# another hack to maintain backwards compatibility
-# Mapping status codes to official W3C names
-responses = {v: v.phrase for v in http.HTTPStatus.__members__.values()}
-
-# maximal line length when calling readline().
-_MAXLINE = 65536
-_MAXHEADERS = 100
-
-# maximal number of interim (1xx) responses tolerated before the final
-# response.  Real servers send at most a few; without a bound, a server
-# streaming "100 Continue" responses would hang getresponse() forever.
-# A socket timeout cannot detect that as data keeps arriving within every
-# timeout window.
-_MAXINTERIMRESPONSES = 100
-
-# Data larger than this will be read in chunks, to prevent extreme
-# overallocation.
-_MIN_READ_BUF_SIZE = 1 << 20
-
-
-# Header name/value ABNF (http://tools.ietf.org/html/rfc7230#section-3.2)
-#
-# VCHAR          = %x21-7E
-# obs-text       = %x80-FF
-# header-field   = field-name ":" OWS field-value OWS
-# field-name     = token
-# field-value    = *( field-content / obs-fold )
-# field-content  = field-vchar [ 1*( SP / HTAB ) field-vchar ]
-# field-vchar    = VCHAR / obs-text
-#
-# obs-fold       = CRLF 1*( SP / HTAB )
-#                ; obsolete line folding
-#                ; see Section 3.2.4
-
-# token          = 1*tchar
-#
-# tchar          = "!" / "#" / "$" / "%" / "&" / "'" / "*"
-#                / "+" / "-" / "." / "^" / "_" / "`" / "|" / "~"
-#                / DIGIT / ALPHA
-#                ; any VCHAR, except delimiters
-#
-# VCHAR defined in http://tools.ietf.org/html/rfc5234#appendix-B.1
-
-# the patterns for both name and value are more lenient than RFC
-# definitions to allow for backwards compatibility
-_is_legal_header_name = re.compile(rb'[^:\s][^:\r\n]*').fullmatch
-_is_illegal_header_value = re.compile(rb'\n(?![ \t])|\r(?![ \t\n])').search
-_standard_header_name = _is_legal_header_name
-_standard_header_value = _is_illegal_header_value
-
-# These characters are not allowed within HTTP URL paths.
-#  See https://tools.ietf.org/html/rfc3986#section-3.3 and the
-#  https://tools.ietf.org/html/rfc3986#appendix-A pchar definition.
-# Prevents CVE-2019-9740.  Includes control characters such as \r\n.
-# We don't restrict chars above \x7f as putrequest() limits us to ASCII.
-_contains_disallowed_url_pchar_re = re.compile('[\x00-\x20\x7f]')
-# Arguably only these _should_ allowed:
-#  _is_allowed_url_pchars_re = re.compile(r"^[/!$&'()*+,;=:@%a-zA-Z0-9._~-]+$")
-# We are more lenient for assumed real world compatibility purposes.
-
-# These characters are not allowed within HTTP method names
-# to prevent http header injection.
-_contains_disallowed_method_pchar_re = re.compile('[\x00-\x1f]')
-
-# We always set the Content-Length header for these methods because some
-# servers will otherwise respond with a 411
-_METHODS_EXPECTING_BODY = {'PATCH', 'POST', 'PUT'}
-
-
+# line 173
 def _encode(data, name='data'):
     """Call data.encode("latin-1") but show a better error message."""
     try:
@@ -228,11 +62,6 @@ class HTTPMessage(email.message.Message):
                 lst.append(line)
         return lst
 
-
-_HTTP_MESSAGE = HTTPMessage
-_parse_simple_header_lines = getattr(email.parser, '_parse_simple_header_lines', None)
-
-
 def _read_headers(fp, max_headers):
     """Reads potential header lines into a list from a file pointer.
 
@@ -264,43 +93,14 @@ def _parse_header_lines(header_lines, _class=HTTPMessage):
     to parse.
 
     """
-    if _class is _HTTP_MESSAGE and _parse_simple_header_lines is not None:
-        fields = _parse_simple_header_lines(header_lines)
-        if fields is not None:
-            return _message_from_fields(_class, fields)
     hstring = b''.join(header_lines).decode('iso-8859-1')
     return email.parser.Parser(_class=_class).parsestr(hstring)
-
-def _message_from_fields(cls, fields):
-    message = cls()
-    message._headers = fields
-    message._payload = ''
-    return message
-
-
-_standard_read_headers = _read_headers
-_standard_parse_header_lines = _parse_header_lines
-_standard_header_fields = _parse_simple_header_lines
-
-
-def _try_buffered_fields(fp, max_headers):
-    if (_buffered_fields is not None
-            and _read_headers is _standard_read_headers
-            and _parse_header_lines is _standard_parse_header_lines
-            and _parse_simple_header_lines is _standard_header_fields
-            and _standard_header_fields is not None):
-        return _buffered_fields(fp, _MAXLINE, _MAXHEADERS if max_headers is None else max_headers)
-    return None
-
 
 def parse_headers(fp, _class=HTTPMessage, *, _max_headers=None):
     """Parses only RFC 5322 headers from a file pointer."""
 
-    if _class is _HTTP_MESSAGE:
-        fields = _try_buffered_fields(fp, _max_headers)
-        if fields is not None:
-            return _message_from_fields(_class, fields)
-    return _parse_header_lines(_read_headers(fp, _max_headers), _class)
+    headers = _read_headers(fp, _max_headers)
+    return _parse_header_lines(headers, _class)
 
 
 class HTTPResponse(io.BufferedIOBase):
@@ -939,9 +739,6 @@ class HTTPConnection:
             else:
                 return None
 
-        if type(body) is bytes or type(body) is bytearray or type(body) is str:
-            return len(body)
-
         if hasattr(body, 'read'):
             # file-like object.
             return None
@@ -1144,7 +941,7 @@ class HTTPConnection:
 
         if self.debuglevel > 0:
             print("send:", repr(data))
-        if type(data) is not bytes and hasattr(data, "read"):
+        if hasattr(data, "read") :
             if self.debuglevel > 0:
                 print("sending a readable")
             encode = self._is_textIO(data)
@@ -1195,12 +992,6 @@ class HTTPConnection:
         msg = b"\r\n".join(self._buffer)
         del self._buffer[:]
         self.send(msg)
-
-        # One immutable byte string is already a complete, sendable chunk.
-        # Keep using send (including audit/overrides), separately from the headers.
-        if type(message_body) is bytes and encode_chunked is False and message_body:
-            self.send(message_body)
-            return
 
         if message_body is not None:
 
@@ -1409,13 +1200,6 @@ class HTTPConnection:
         if self.__state != _CS_REQ_STARTED:
             raise CannotSendHeader()
 
-        if (_header_line is not None and _is_legal_header_name is _standard_header_name
-                and _is_illegal_header_value is _standard_header_value):
-            line = _header_line(header, values)
-            if line is not None:
-                self._output(line)
-                return
-
         if hasattr(header, 'encode'):
             header = header.encode('ascii')
 
@@ -1564,44 +1348,39 @@ class HTTPConnection:
         except:
             response.close()
             raise
+# line 1512
+lazy import ssl
+# line 1516
+class HTTPSConnection(HTTPConnection):
+    "This class allows communication via SSL."
 
-try:
-    import ssl
-except ImportError:
-    pass
-else:
-    class HTTPSConnection(HTTPConnection):
-        "This class allows communication via SSL."
+    default_port = HTTPS_PORT
 
-        default_port = HTTPS_PORT
+    def __init__(self, host, port=None,
+                 *, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
+                 source_address=None, context=None, blocksize=8192,
+                 max_response_headers=None):
+        super(HTTPSConnection, self).__init__(host, port, timeout,
+                                              source_address,
+                                              blocksize=blocksize,
+                                              max_response_headers=max_response_headers)
+        if context is None:
+            context = _create_https_context(self._http_vsn)
+        self._context = context
 
-        def __init__(self, host, port=None,
-                     *, timeout=socket._GLOBAL_DEFAULT_TIMEOUT,
-                     source_address=None, context=None, blocksize=8192,
-                     max_response_headers=None):
-            super(HTTPSConnection, self).__init__(host, port, timeout,
-                                                  source_address,
-                                                  blocksize=blocksize,
-                                                  max_response_headers=max_response_headers)
-            if context is None:
-                context = _create_https_context(self._http_vsn)
-            self._context = context
+    def connect(self):
+        "Connect to a host on a given (SSL) port."
 
-        def connect(self):
-            "Connect to a host on a given (SSL) port."
+        super().connect()
 
-            super().connect()
+        if self._tunnel_host:
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
 
-            if self._tunnel_host:
-                server_hostname = self._tunnel_host
-            else:
-                server_hostname = self.host
-
-            self.sock = self._context.wrap_socket(self.sock,
-                                                  server_hostname=server_hostname)
-
-    __all__.append("HTTPSConnection")
-
+        self.sock = self._context.wrap_socket(self.sock,
+                                              server_hostname=server_hostname)
+# line 1548
 class HTTPException(Exception):
     # Subclasses that define an __init__ must call Exception.__init__
     # or define self.args.  Otherwise, str() will fail.
@@ -1666,6 +1445,3 @@ class RemoteDisconnected(ConnectionResetError, BadStatusLine):
     def __init__(self, *pos, **kw):
         BadStatusLine.__init__(self, "")
         ConnectionResetError.__init__(self, *pos, **kw)
-
-# for backwards compatibility
-error = HTTPException

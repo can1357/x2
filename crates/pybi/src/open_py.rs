@@ -11,6 +11,9 @@
 //! - `#[native(attr)] fn x(rt: &mut Rt) -> R`: the data attribute `x`, the function's result
 //!   when the class is built.
 //!
+//! An impl block named `name = ""` is never built: its static members are a port's module
+//! functions, made with `objects::descr::new_native_function` and bound as `name()`.
+//!
 //! Arguments bind as the Python function of the member's `signature = "(self, a, b=1, *,
 //! c)"` binds them (`vm::binding::bind`), with Python's error messages; without one the
 //! signature is the Rust parameter names, all positional-or-keyword. The receiver is the
@@ -477,7 +480,8 @@ impl Member {
         let (positional_only, positional) = (signature.positional_only as u16, signature.positional as u16);
         let defaults = signature.defaults_mask();
         let (var_positional, var_keyword) = (signature.var_positional, signature.var_keyword);
-        let qualified = format!("{qualname}.{}", self.name);
+        // `name = ""` declares a port's module functions: they bind as `name()`, unqualified.
+        let qualified = if qualname.is_empty() { self.name.clone() } else { format!("{qualname}.{}", self.name) };
         let offset = usize::from(receiver);
         let marker = quote!(::vm::binding::Python);
         let mut binds = Vec::new();

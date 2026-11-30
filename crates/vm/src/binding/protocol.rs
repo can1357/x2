@@ -710,11 +710,12 @@ unsafe impl NativeObject for DefiningModule {
 static DEFINING_TYPE: TypeKey = TypeKey::new("binding.DefiningModule");
 
 /// Records `module` (whose namespace is `namespace`) as the defining module of `class`, a class
-/// a port's `exec` just built for it (`OpenClass::create`).
+/// a port's `exec` just built for it (`OpenClass::create`, or a class of its members file whose
+/// methods it replaces with natives).
 ///
 /// # Errors
 /// Allocation failures.
-pub(crate) fn record_defining_module(rt: &mut Rt, class: Gc<Type>, module: Value, namespace: Gc<Dict>) -> PyResult<()> {
+pub fn record_defining_module(rt: &mut Rt, class: Gc<Type>, module: Value, namespace: Gc<Dict>) -> PyResult<()> {
     let namespace = namespace.value(rt);
     let class = class.value(rt);
     abi::rooted(rt, 3, |rt, held| {
