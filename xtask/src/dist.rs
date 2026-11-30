@@ -1,10 +1,11 @@
-//! `cargo x dist [--out DIR] [--wheel-index URL]`: a relocatable x2 installation (ADR 0176).
+//! `cargo x dist [--out DIR] [--wheel-index URL] [--pgo]`: a relocatable x2 installation (ADR 0176).
 //!
-//! Builds the release `x2` and assembles `<out>/x2-<version>-<os>-<arch>/` and a `.tar.gz` of
-//! it (`<out>` defaults to `target/dist`):
+//! Builds the release `x2` (with `--pgo`, the profile-guided one `cargo x pgo` builds) and
+//! assembles `<out>/x2-<version>-<os>-<arch>/` and a `.tar.gz` of it (`<out>` defaults to
+//! `target/dist`):
 //!
 //! ```text
-//! bin/x2                          the release binary (python, python3, python3.15 link)
+//! bin/x2                          the binary (python, python3, python3.15 link)
 //! lib/python3.15/                  the pinned standard library the binary was built against,
 //!                                  without bytecode caches, installed packages and CPython's
 //!                                  build artifacts (its C modules, `config-3.15-*`,
@@ -29,16 +30,17 @@ use std::process::Command;
 use crate::bootstrap_digest::bootstrap_digest;
 use crate::process::{Failure, Profile, Warnings, build_x2, describe, root, run};
 
-const USAGE: &str = "usage: cargo x dist [--out DIR] [--wheel-index URL]";
+const USAGE: &str = "usage: cargo x dist [--out DIR] [--wheel-index URL] [--pgo]";
 
 /// The names `bin/` gives the binary besides `x2`: the ones `venv`, build tools and users
 /// look for in a CPython installation.
 const ALIASES: [&str; 3] = ["python", "python3", "python3.15"];
 
-/// `cargo x dist [--out DIR] [--wheel-index URL]`.
+/// `cargo x dist [--out DIR] [--wheel-index URL] [--pgo]`.
 pub fn run_command(args: &[String]) -> Result<(), Failure> {
     let mut out = root().join("target").join("dist");
     let mut wheel_index = None;
+    let mut pgo = false;
     let mut rest = args;
     while let Some((flag, tail)) = rest.split_first() {
         match (flag.as_str(), tail) {
@@ -58,10 +60,18 @@ pub fn run_command(args: &[String]) -> Result<(), Failure> {
                 wheel_index = Some(url.as_str());
                 rest = tail;
             }
+            ("--pgo", tail) => {
+                pgo = true;
+                rest = tail;
+            }
             _ => return Err(Failure::new(USAGE)),
         }
     }
-    let x2 = build_x2(Profile::Release, Warnings::Allow)?;
+    let x2 = if pgo {
+        crate::pgo::build()?
+    } else {
+        build_x2(Profile::Release, Warnings::Allow)?
+    };
     let (stdlib, dynload) = binary_directories(&x2)?;
     let name = format!(
         "x2-{}-{}-{}",

@@ -201,3 +201,15 @@ codegen-units = 16
 lto = false # thin-local only
 debug = "line-tables-only"
 panic = "abort"
+
+# `cargo x pgo` (bench/README.md, "Profile-guided builds"): `pgo-gen` is the instrumented build it
+# trains, `pgo` the build optimised with the merged profile; `cargo build --release` never reads
+# a profile. Fat LTO in one codegen unit gained 2-4% CPU over release's settings under the
+# profile; the two must match, or the profile's per-function hashes do not.
+[profile.pgo-gen]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
+[profile.pgo]
+inherits = "pgo-gen"

@@ -439,6 +439,50 @@ before `cargo test -p objects --test vectors`. The oracle's results depend on th
 (`docs/contracts/vectors.md`), and a `--with` path is written once, after which the box's copy is
 its own.
 
+## Profile-guided builds
+
+```sh
+cargo x pgo                     # target/<host>/pgo/x2
+tools/remote.py cargo x pgo     # target/x86_64-unknown-linux-gnu/pgo/x2 on the box
+python3 corpus/tools/micro.py --x2 target/x86_64-unknown-linux-gnu/pgo/x2
+cargo x dist --pgo              # the installation, with that binary
+```
+
+`cargo x pgo` (`xtask/src/pgo.rs`) builds x2 optimised with a profile of its own runs:
+
+1. an instrumented build (`-Cprofile-generate`, Cargo profile `pgo-gen`);
+2. the training workload, `corpus/tools/pgo_train.py`: every `bench/micro/` snippet (Python and
+   JavaScript) and the `bench/` kernels under the interpreter alone, the baseline tier, the
+   tracing JIT and both, then the corpus program tests under the interpreter and under both
+   tiers, so that code no benchmark reaches is not all laid out as cold;
+3. `llvm-profdata merge` with rustc's LLVM major version: rustup's (`rustup component add
+   llvm-tools`), else one named by `LLVM_PROFDATA` or found on `PATH` (Homebrew's `llvm@<N>`
+   on macOS; Fedora 44's `llvm` is a version behind);
+4. the optimised build (`-Cprofile-use`, Cargo profile `pgo`).
+
+Both profiles are release with fat LTO in one codegen unit; the instrumented build must match the
+optimised one, or the profile's per-function hashes do not match and LLVM drops their counts.
+The run takes about 13 minutes on the box (two 6-minute builds, a minute of training). `cargo
+build --release` never reads a profile, and the profile's file name carries its digest, so a new
+profile rebuilds every crate. The binary keeps release's line tables: perf, samply and VTune
+symbolise it, and `--jit-perf`, `--jit-dump=asm` and the crash handler work as on release.
+
+`HELD_OUT` in `pgo_train.py` (`chaos`, `deltablue`, `nqueens`, `raytrace`, `richards`) stays out of
+the training, so `bench.py` on those kernels shows what the profile gives programs it has not
+seen. Against `cargo build --release` of the same commit on the box (CPU time, interleaved runs):
+
+| | static | turbo |
+|---|---|---|
+| micro, CPU time geomean (`--metric=cpu --runs 3`, 3 rounds) | −12.3% | −15.5% |
+| micro, instructions geomean | −3.8% | −9.6% |
+| held-out kernels, CPU time geomean (`--runs 5`, 2 rounds) | −4.9% | −9.9% |
+| micro worker frontend bound (`perf stat -M TopdownL1`) | 12.5% → 8.4% | 27.8% → 18.8% |
+
+The profile alone, with release's 16 codegen units and no LTO, gave −8% and −12%; fat LTO in one
+codegen unit without a profile −3% and −6%. BOLT over the profile-guided binary (`perf record -j
+any,u`, `llvm-bolt -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions`) gained
+nothing measurable (±1%, the oracle's own drift) and is not a stage.
+
 ## History
 
 Every measurement is appended to `bench/history.jsonl` as one JSON line (`--no-record` skips it):

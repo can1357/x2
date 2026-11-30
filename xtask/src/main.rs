@@ -10,6 +10,7 @@ mod capi;
 mod dist;
 mod fuzz;
 mod gate;
+mod pgo;
 mod process;
 mod vectors;
 
@@ -55,8 +56,11 @@ const USAGE: &str = "usage: cargo x <command> [args]
                                   each x2 tier against bun or node in the matching mode; records nothing
   asm <crate> <symbol-substring> [--target TRIPLE]
                                   release assembly of the matching functions
-  dist [--out DIR]                relocatable installation x2-<version>-<os>-<arch>/ and its .tar.gz
-                                  (default target/dist; ADR 0176)
+  dist [--out DIR] [--pgo]        relocatable installation x2-<version>-<os>-<arch>/ and its .tar.gz
+                                  (default target/dist; ADR 0176); --pgo ships `cargo x pgo`'s x2
+  pgo                             profile-guided optimised x2: instrumented build, training on
+                                  corpus/tools/pgo_train.py, merged profile, optimised build in
+                                  target/<host>/pgo/x2 (bench/README.md)
 
 `cargo x <command> --help` shows the options of the Python tool behind corpus, t0, bless, lint, status, bench, micro, plb,
 profile, ops, fuzz, import-probe and bun-compat.";
@@ -97,6 +101,7 @@ fn dispatch(args: &[String]) -> Result<(), Failure> {
         "vectors" => Err(Failure::new("usage: cargo x vectors   (no arguments)")),
         "asm" => asm::run_command(rest),
         "dist" => dist::run_command(rest),
+        "pgo" => pgo::run_command(rest),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
             Ok(())
