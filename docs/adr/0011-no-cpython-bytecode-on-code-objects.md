@@ -35,7 +35,7 @@ After removing the NOP opcode bytes, the payload is, in order (integers are litt
 3. The direct name-operand map (`N` index to `co_names` position, `0xffffffff` for a
    hole), the fixed-slot map (a `co_varnames` position, a `co_cellvars` position with its
    high bit set, or `0xffffffff` for a hidden slot), and the cell descriptors (`u8`
-   source tag: slot = 0, closure = 1, lazy slot = 2; then source index and public cell
+   source tag: slot = 0, closure = 1, lazy slot = 2, captured value = 3; then source index and public cell
    or free-variable position).
 4. Attribute and global site tables (each name a `co_names` position; `0xffffffff`
    denotes an unused attribute site or a global `LOAD_BUILD_CLASS` site, `0xfffffffe`

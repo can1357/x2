@@ -777,7 +777,8 @@ impl<'a> Cx<'a> {
         if entry.global {
             return Storage::Global;
         }
-        if entry.capture.is_none() && entry.owner == self.func() {
+        // A binding captured by value stays in its owner's slot.
+        if (entry.capture.is_none() || entry.by_value) && entry.owner == self.func() {
             return Storage::Slot(Reg::new(entry.slot));
         }
         if let Some(cell) = self.cell_of(binding) {
@@ -1185,6 +1186,7 @@ impl<'a> Cx<'a> {
                         } else {
                             entry.mirrors.as_slice().into()
                         },
+                        by_value: entry.by_value,
                     }
                 })
                 .collect()
@@ -1303,7 +1305,9 @@ impl<'a> Cx<'a> {
             let entry = &t.bindings[binding];
             let name = emit.name(&entry.name);
             slot_names.push(name);
-            if let Some(capture) = entry.capture {
+            if let Some(capture) = entry.capture
+                && !entry.by_value
+            {
                 let cell = emit.add_cell(CellDesc {
                     name,
                     source: if entry.lazy_cell {
@@ -1320,7 +1324,11 @@ impl<'a> Cx<'a> {
             let name = emit.name(&t.bindings[binding].name);
             let cell = emit.add_cell(CellDesc {
                 name,
-                source: CellSource::Closure(index as u32),
+                source: if t.bindings[binding].by_value {
+                    CellSource::Value(index as u32)
+                } else {
+                    CellSource::Closure(index as u32)
+                },
                 constant: t.bindings[binding].kind == BindKind::Const,
             });
             let capture = t.bindings[binding].capture.expect("free binding is captured");
@@ -1418,7 +1426,7 @@ impl<'a> Cx<'a> {
             .chain(&scope.rest)
             .chain(&scope.arguments);
         for &binding in keep {
-            if t.bindings[binding].capture.is_some() {
+            if t.bindings[binding].capture.is_some() && !t.bindings[binding].by_value {
                 let slot = Reg::new(t.bindings[binding].slot);
                 self.e().ad(Op::MAKE_CELL, slot, Flags(MAKE_CELL_KEEP));
             }

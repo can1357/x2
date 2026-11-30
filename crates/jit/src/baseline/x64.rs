@@ -4214,7 +4214,8 @@ impl Compiler<'_, '_> {
                 }
             }
             CellSource::LazySlot(_) => return false,
-            CellSource::Closure(entry) => {
+            CellSource::Value(_) if op == Op::STORE_CELL => return false,
+            CellSource::Closure(entry) | CellSource::Value(entry) => {
                 // The payload mask stays in R11 for the three heap words.
                 self.asm.imm(R11, Value::PAYLOAD_MASK);
                 self.asm.ld(RAX, BASE, FUNC);
@@ -4222,7 +4223,8 @@ impl Compiler<'_, '_> {
                 self.asm.ld(RAX, RAX, FUNC_CLOSURE);
                 self.asm.alu(Alu::And, RAX, R11);
                 self.asm.ld(RAX, RAX, TUPLE_ITEMS + i64::from(entry) * 8);
-                if op == Op::CELL_REF {
+                // A captured value is what both `LOAD_CELL` and `CELL_REF` give.
+                if op == Op::CELL_REF || matches!(desc.source, CellSource::Value(_)) {
                     self.asm.st(RAX, BASE, slot as i64 * 8);
                     return true;
                 }

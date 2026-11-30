@@ -234,6 +234,7 @@ pub fn write_block<L: Listing + ?Sized>(
                 CellSource::Slot(slot) => write!(out, "slot r{slot}")?,
                 CellSource::LazySlot(slot) => write!(out, "lazy slot r{slot}")?,
                 CellSource::Closure(index) => write!(out, "closure {index}")?,
+                CellSource::Value(index) => write!(out, "value closure {index}")?,
             }
         }
         out.push('\n');

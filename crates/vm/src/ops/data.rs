@@ -65,7 +65,8 @@ pub unsafe fn DELETE_LOCAL(st: &mut St, o: impl Operands) -> Ctl {
     Ctl::Next
 }
 
-/// Resolves a cell, or a lazy JS binding's raw slot value and index.
+/// Resolves a cell, a lazy JS binding's raw slot value and index, or a captured value (its
+/// closure entry, flagged `Some(usize::MAX)`: [`contents`] returns it as it is).
 ///
 /// # Safety
 /// Handler-body contract; `index` is a verified cell descriptor index.
@@ -79,22 +80,36 @@ unsafe fn resolve_cell(st: &St, index: usize) -> (Value, Option<usize>) {
         // SAFETY: both local descriptors refer to a verified slot.
         CellSource::Slot(slot) => (unsafe { st.r(slot as usize) }, None),
         CellSource::LazySlot(slot) => (unsafe { st.r(slot as usize) }, Some(slot as usize)),
-        CellSource::Closure(index) => {
-            // SAFETY: an executing function has a live tuple with one cell per verified
-            // free-variable index. Read the inline entry without loading the tuple length.
-            unsafe {
-                let function = frame_function(header(st.base, FUNC_SLOT));
-                let closure = function.closure().as_ptr::<Tuple>();
-                let items = closure.byte_add(Tuple::ITEMS_OFFSET).cast::<Value>();
-                (items.add(index as usize).read(), None)
-            }
-        }
+        CellSource::Closure(index) => (unsafe { closure_entry(st, index) }, None),
+        // The verifier admits only reads of a captured value.
+        CellSource::Value(index) => (unsafe { closure_entry(st, index) }, Some(CAPTURED_VALUE)),
+    }
+}
+
+/// [`resolve_cell`]'s flag of a captured value.
+const CAPTURED_VALUE: usize = usize::MAX;
+
+/// Entry `index` of the running function's closure tuple.
+///
+/// # Safety
+/// Handler-body contract; `index` is a verified free-variable index.
+#[inline(always)]
+unsafe fn closure_entry(st: &St, index: u32) -> Value {
+    // SAFETY: an executing function has a live tuple with one entry per verified
+    // free-variable index. Read the inline entry without loading the tuple length.
+    unsafe {
+        let function = frame_function(header(st.base, FUNC_SLOT));
+        let closure = function.closure().as_ptr::<Tuple>();
+        let items = closure.byte_add(Tuple::ITEMS_OFFSET).cast::<Value>();
+        items.add(index as usize).read()
     }
 }
 
 #[inline(always)]
 fn contents(raw: Value, lazy: Option<usize>) -> Value {
-    if lazy.is_some() {
+    if lazy == Some(CAPTURED_VALUE) {
+        raw
+    } else if lazy.is_some() {
         Gc::<ClosureCell>::downcast(raw).map_or(raw, |cell| cell.get())
     } else {
         // SAFETY: a non-lazy descriptor reads a live cell from an initialized frame slot
@@ -272,7 +287,7 @@ pub unsafe extern "C" fn cell_error(th: *mut Thread, index: usize) -> u64 {
     }
     let (exception, message) = match descriptor.source {
         CellSource::Slot(_) | CellSource::LazySlot(_) => (Exc::UnboundLocalError, local_message(name)),
-        CellSource::Closure(_) => {
+        CellSource::Closure(_) | CellSource::Value(_) => {
             let name = Gc::<Str>::downcast(name).expect("code variable names are strings");
             (
                 Exc::NameError,

@@ -259,6 +259,8 @@ fn parse_block<'a>(header: Line<'a>, body: &[Line<'a>]) -> Result<Block<'a>> {
                 (name, CellSource::LazySlot(line.index(operand, "r")?))
             } else if let Some(name) = source.strip_suffix(" slot") {
                 (name, CellSource::Slot(line.index(operand, "r")?))
+            } else if let Some(name) = source.strip_suffix(" value closure") {
+                (name, CellSource::Value(line.number(operand)?))
             } else if let Some(name) = source.strip_suffix(" closure") {
                 (name, CellSource::Closure(line.number(operand)?))
             } else {

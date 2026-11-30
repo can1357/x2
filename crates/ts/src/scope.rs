@@ -240,6 +240,9 @@ pub struct Binding<'p> {
     pub capture: Option<std::num::NonZeroU32>,
     /// A captured loop-head binding whose fresh cell can be deferred until escape.
     pub lazy_cell: bool,
+    /// A captured parameter that nothing writes after its function's entry: its owner keeps
+    /// it in its slot and closures hold its value (`CellSource::Value`), not a cell.
+    pub by_value: bool,
     /// Whether it lives in the module namespace (`LOAD_GLOBAL`/`STORE_GLOBAL`).
     pub global: bool,
     /// Extra module globals every store to it also writes (`export { a as b }`).
@@ -265,6 +268,8 @@ pub struct FuncScope {
     /// This body can inspect locals dynamically (eval/debugger), including code from
     /// a constructor's instance initializers when it runs those at `super()` in an arrow.
     pub keep_all_locals: bool,
+    /// Every formal parameter is a plain identifier, without a default or `...rest`.
+    pub simple_params: bool,
     /// The `this` binding, in slot `base()`, when the function has one.
     pub this_binding: Option<BindingId>,
     /// The original arguments, materialized only when the implicit binding is referenced.
@@ -676,6 +681,9 @@ pub(crate) fn analyze_lazy<'p>(
             .all(|binding| capture_bindings.contains(binding)),
         "lazy function discovered unexpected outer capture"
     );
+    for (&binding, capture) in capture_bindings.iter().zip(captures) {
+        table.bindings[binding].by_value = capture.by_value;
+    }
     for &binding in &capture_bindings {
         if table.bindings[binding].capture.is_none() {
             table.capture_count = table.capture_count.checked_add(1).expect("capture index fits u32");
@@ -768,6 +776,11 @@ struct Analyzer<'p> {
     func: FuncId,
     script: bool,
     deferred_const_uses: Vec<(u32, FuncId, BindingId)>,
+    /// Every name something may write, with the function writing it: assignment and
+    /// update targets, loop heads and declarations other than parameters (by name, so
+    /// shadowing over-approximates). A parameter none of whose function's code writes it
+    /// is captured by value.
+    writes: Vec<(FuncId, Cow<'p, str>)>,
     error: Option<CompileError>,
     /// The exported member names of every block of each namespace binding: a block reads
     /// and writes the other blocks' exports as properties of the namespace object.
@@ -823,6 +836,7 @@ impl<'p> Analyzer<'p> {
             func: MODULE,
             script,
             deferred_const_uses,
+            writes: Vec::new(),
             error: None,
             ns_exports: FastMap::default(),
             enum_members: FastMap::default(),
@@ -855,6 +869,7 @@ impl<'p> Analyzer<'p> {
             is_async,
             is_generator,
             keep_all_locals: false,
+            simple_params: false,
             this_binding: None,
             arguments: None,
             new_target: None,
@@ -983,6 +998,7 @@ impl<'p> Analyzer<'p> {
             slot: u32::MAX, // unassigned until finish lays out fixed slots
             capture: None,
             lazy_cell: false,
+            by_value: false,
             global: false,
             mirrors: Vec::new(),
             ns_mirror: None,
@@ -993,6 +1009,9 @@ impl<'p> Analyzer<'p> {
 
     /// Declares `name` in frame `index`, merging with a mergeable earlier declaration.
     fn declare_in(&mut self, index: usize, name: Cow<'p, str>, kind: BindKind, exported: bool) -> BindingId {
+        if kind != BindKind::Param {
+            self.note_write(name.clone());
+        }
         let next = self.t.bindings.len();
         let at = self.binding_entry(index, name.clone(), next);
         let existing = self.shadows[at].binding;
@@ -1090,6 +1109,16 @@ impl<'p> Analyzer<'p> {
         } else {
             self.lookup(name)
         }
+    }
+
+    /// Notes that code of the current function may write `name` ([`Analyzer::writes`]).
+    fn note_write(&mut self, name: Cow<'p, str>) {
+        self.writes.push((self.func, name));
+    }
+
+    /// Notes every name `pat` binds as written.
+    fn note_pattern_writes(&mut self, pat: &'p Pattern<'p>) {
+        visit_pattern_names(pat, &mut |name| self.note_write(Cow::Borrowed(name)));
     }
 
     fn resolve(&mut self, name: &str, start: u32) {
@@ -1596,6 +1625,8 @@ impl<'p> Analyzer<'p> {
                 scope.params.push(binding);
             }
         }
+        let scope = &mut self.t.funcs[func];
+        scope.simple_params = patterns.is_empty() && !has_initializers && scope.rest.is_none();
         if patterns.is_empty() && !has_initializers {
             return;
         }
@@ -2314,6 +2345,7 @@ impl<'p> Analyzer<'p> {
         // In a lexical loop, the header binding shadows even the iterable expression.
         self.expr(right);
         let (ForEachLeft::VarDecl { pat, .. } | ForEachLeft::Pattern(pat)) = left;
+        self.note_pattern_writes(pat);
         self.pattern(pat);
         self.stmt(body);
         self.pop_frame();
@@ -2674,6 +2706,9 @@ impl<'p> Analyzer<'p> {
                 }
             }
             Expr::Update { arg, .. } => {
+                if let Expr::Ident(name, _) = &**arg {
+                    self.note_write(Cow::Borrowed(name));
+                }
                 self.member_write(arg);
                 if let Expr::Ident(_, span) = &**arg
                     && let Some(binding) = self.t.refs.get(span.start)
@@ -2700,9 +2735,15 @@ impl<'p> Analyzer<'p> {
             }
             Expr::Assign { left, right, .. } => {
                 match left {
-                    AssignTarget::Ident(name, span) => self.resolve(name, span.start),
+                    AssignTarget::Ident(name, span) => {
+                        self.note_write(Cow::Borrowed(name));
+                        self.resolve(name, span.start);
+                    }
                     AssignTarget::Member(expr) => self.member_write(expr),
-                    AssignTarget::Pattern(pat) => self.pattern(pat),
+                    AssignTarget::Pattern(pat) => {
+                        self.note_pattern_writes(pat);
+                        self.pattern(pat);
+                    }
                 }
                 self.expr(right);
             }
@@ -2795,6 +2836,56 @@ impl<'p> Analyzer<'p> {
 
     // ── captures and slots ──────────────────────────────────────────────────────
 
+    /// Marks the captured parameters closures may hold by value ([`Binding::by_value`]): of
+    /// a function whose parameters are all plain identifiers, without `arguments` (whose
+    /// elements alias them) and without code that inspects locals dynamically anywhere in it,
+    /// a parameter declared once that no code of the function or of a function nested in it
+    /// may write ([`Analyzer::writes`]).
+    fn settle_by_value(&mut self) {
+        let funcs = &self.t.funcs;
+        let mut dynamic = vec![false; funcs.len()];
+        for (id, scope) in funcs.iter().enumerate() {
+            let mut current = scope.keep_all_locals.then_some(id);
+            while let Some(func) = current.filter(|&func| !dynamic[func]) {
+                dynamic[func] = true;
+                current = funcs[func].parent;
+            }
+        }
+        let mut candidates: FastMap<(FuncId, &str), BindingId> = FastMap::default();
+        for (id, scope) in funcs.iter().enumerate() {
+            if !scope.simple_params || scope.arguments.is_some() || dynamic[id] {
+                continue;
+            }
+            for &param in &scope.params {
+                let entry = &self.t.bindings[param];
+                if entry.kind == BindKind::Param
+                    && entry.capture.is_some()
+                    && !entry.lazy_cell
+                    && !entry.global
+                    && entry.mirrors.is_empty()
+                    && entry.ns_mirror.is_none()
+                    && scope.params.iter().filter(|&&other| other == param).count() == 1
+                {
+                    candidates.insert((id, entry.name.as_ref()), param);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        for (func, name) in &self.writes {
+            let mut current = Some(*func);
+            while let Some(func) = current {
+                candidates.remove(&(func, name.as_ref()));
+                current = funcs[func].parent;
+            }
+        }
+        let chosen: Vec<BindingId> = candidates.into_values().collect();
+        for binding in chosen {
+            self.t.bindings[binding].by_value = true;
+        }
+    }
+
     fn finish(mut self) -> ScopeTable<'p> {
         // A cell required by an early closure stays observable through Python's
         // `__closure__`, including writes to `cell_contents`. Don't fold any load of it.
@@ -2860,6 +2951,7 @@ impl<'p> Analyzer<'p> {
                 }
             }
         }
+        self.settle_by_value();
         // Install the calling-convention prefix first. The remaining bindings
         // already occur in declaration order; append them to their owner directly.
         for scope in &mut self.t.funcs {

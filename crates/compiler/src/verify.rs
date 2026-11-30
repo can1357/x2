@@ -131,6 +131,13 @@ fn verify_unit(code: &CodeUnit) -> Result<(), VerifyError> {
                 Role::Cell if value >= code.cells.len() as u64 => {
                     return Err(error(code, pc, "cell", format!("cell U{value} is absent")));
                 }
+                // A captured value has no cell to store into or empty: it is only read.
+                Role::Cell
+                    if matches!(code.cells[value as usize].source, CellSource::Value(_))
+                        && !matches!(ins.op, Op::LOAD_CELL | Op::CELL_REF) =>
+                {
+                    return Err(error(code, pc, "cell", format!("cell U{value} holds a captured value")));
+                }
                 Role::Site(kind) => sites.record(code, ins, kind, value as u32)?,
                 Role::Flags => verify_flags(code, ins, field.value as u32)?,
                 _ => {}
@@ -275,6 +282,9 @@ fn verify_frame(code: &CodeUnit) -> Result<(), VerifyError> {
             CellSource::LazySlot(slot)
                 if closure == 0 && slot < code.nlocals && code.flags.contains(CodeFlags::JS) => {}
             CellSource::Closure(index) if u64::from(index) == closure => closure += 1,
+            CellSource::Value(index) if u64::from(index) == closure && code.flags.contains(CodeFlags::JS) => {
+                closure += 1;
+            }
             _ => {
                 return Err(error(
                     code,
@@ -572,7 +582,7 @@ fn verify_constant_operands(code: &CodeUnit, ins: &Instruction) -> Result<(), Ve
             let cells = child
                 .cells
                 .iter()
-                .filter(|cell| matches!(cell.source, CellSource::Closure(_)))
+                .filter(|cell| cell.source.closure_entry().is_some())
                 .count();
             if u64::from(spec.cells) != cells as u64 {
                 return Err(error(

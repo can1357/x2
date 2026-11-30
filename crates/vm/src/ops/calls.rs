@@ -3087,7 +3087,8 @@ pub unsafe fn MAKE_CELL(st: &mut St, o: impl Operands) -> Ctl {
     Ctl::Next
 }
 
-/// `CELL_REF`: loads a cell itself, without dereferencing its contents.
+/// `CELL_REF`: loads a cell itself, without dereferencing its contents; a captured value
+/// (`CellSource::Value`) is that value, which a nested closure captures in turn.
 ///
 /// # Safety
 /// Handler-body contract.
@@ -3101,7 +3102,7 @@ pub unsafe fn CELL_REF(st: &mut St, o: impl Operands) -> Ctl {
         match code.cells().get_unchecked(o.d()).source {
             CellSource::Slot(slot) => (st.r(slot as usize), None),
             CellSource::LazySlot(slot) => (st.r(slot as usize), Some(slot as usize)),
-            CellSource::Closure(index) => {
+            CellSource::Closure(index) | CellSource::Value(index) => {
                 let function = frame_function(frame::header(st.base, FUNC_SLOT));
                 let closure = Gc::<Tuple>::exact(function.closure()).unwrap_unchecked();
                 (tuple::item_at(closure, index as usize).unwrap_unchecked(), None)

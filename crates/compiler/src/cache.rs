@@ -52,7 +52,7 @@ use crate::code::{
 /// without verifying again (ADR 0033). Edits to the compiler's, front end's, `abi`'s and
 /// `unicode`'s sources change [`magic`] by themselves (the build script hashes them); bump this
 /// for a deliberate format change.
-pub const FORMAT_VERSION: u32 = 11;
+pub const FORMAT_VERSION: u32 = 12;
 
 /// The first bytes of every blob.
 const TAG: [u8; 4] = *b"X2CO";
@@ -434,11 +434,12 @@ impl Record<9> for CellDesc {
         let value = u32::from_le_bytes([v0, v1, v2, v3]);
         Self {
             name: NameIdx::new(u32::from_le_bytes([n0, n1, n2, n3])),
-            // The parse accepted only tags 0 through 2, with the `const` bit.
+            // The parse accepted only tags 0 through 3, with the `const` bit.
             source: match tag & !CELL_CONST {
                 0 => CellSource::Slot(value),
                 1 => CellSource::Closure(value),
-                _ => CellSource::LazySlot(value),
+                2 => CellSource::LazySlot(value),
+                _ => CellSource::Value(value),
             },
             constant: tag & CELL_CONST != 0,
         }
@@ -1227,7 +1228,7 @@ impl Index {
             return Err(invalid("bad string index"));
         }
         let (cells, _) = input.spanned(header.cells, 9).as_chunks::<9>();
-        if cells.iter().any(|cell| cell[4] & !CELL_CONST > 2) {
+        if cells.iter().any(|cell| cell[4] & !CELL_CONST > 3) {
             return Err(invalid("bad cell source"));
         }
         if input.spanned(header.iter, 1).iter().any(|&kind| kind > 2) {
@@ -1444,6 +1445,10 @@ impl Writer {
                 CellSource::LazySlot(slot) => {
                     self.u8(2 | constant);
                     self.u32(slot);
+                }
+                CellSource::Value(index) => {
+                    self.u8(3 | constant);
+                    self.u32(index);
                 }
             }
         }

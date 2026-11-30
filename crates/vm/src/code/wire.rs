@@ -227,6 +227,7 @@ pub fn encode(code: Gc<Code>) -> Vec<u8> {
             CellSource::Slot(slot) => (0, slot, position),
             CellSource::Closure(free) => (1, free, free),
             CellSource::LazySlot(slot) => (2, slot, position),
+            CellSource::Value(free) => (3, free, free),
         };
         out.bytes([kind]);
         out.u32(source);
@@ -679,9 +680,10 @@ fn read_body(input: &mut Reader<'_>, fields: &[Value; 18], ints: [i64; 18]) -> O
                 };
                 (source, cellvars[public_index])
             }
-            1 if public == source && source_index == free_count => {
+            1 | 3 if public == source && source_index == free_count => {
                 free_count += 1;
-                (CellSource::Closure(source), *freevars.get(public_index)?)
+                let source = if kind == 1 { CellSource::Closure(source) } else { CellSource::Value(source) };
+                (source, *freevars.get(public_index)?)
             }
             _ => return None,
         };

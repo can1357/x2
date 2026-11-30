@@ -4381,7 +4381,8 @@ impl Compiler<'_, '_> {
                 }
             }
             CellSource::LazySlot(_) => return false,
-            CellSource::Closure(entry) => {
+            CellSource::Value(_) if op == Op::STORE_CELL => return false,
+            CellSource::Closure(entry) | CellSource::Value(entry) => {
                 self.asm.ldr(X0, BASE, FUNC);
                 self.asm
                     .put(a::logical_imm(Logic::And, X, X0, X0, Value::PAYLOAD_MASK));
@@ -4391,7 +4392,8 @@ impl Compiler<'_, '_> {
                 self.asm.ldr(X0, X0, TUPLE_ITEMS + i64::from(entry) * 8);
             }
         }
-        if op == Op::CELL_REF {
+        // A captured value is what both `LOAD_CELL` and `CELL_REF` give.
+        if op == Op::CELL_REF || matches!(desc.source, CellSource::Value(_)) {
             self.asm.str(X0, BASE, slot as i64 * 8);
             return true;
         }

@@ -378,6 +378,8 @@ pub struct LazyCapture {
     pub import_name: Option<Box<str>>,
     /// Export alias globals mirrored on writes (`export { x as y }`).
     pub mirrors: Box<[Box<str>]>,
+    /// The closure holds the binding's value, not a cell (`scope::Binding::by_value`).
+    pub by_value: bool,
 }
 
 /// Syntax form of a [`LazyJsUnit`]'s source slice.

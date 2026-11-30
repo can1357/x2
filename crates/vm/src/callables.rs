@@ -654,12 +654,9 @@ pub(crate) fn freevar_indices(code: Gc<Code>) -> Vec<usize> {
         .cells()
         .iter()
         .enumerate()
-        .filter_map(|(index, cell)| matches!(cell.source, CellSource::Closure(_)).then_some(index))
+        .filter_map(|(index, cell)| cell.source.closure_entry().map(|_| index))
         .collect();
-    indices.sort_by_key(|&index| match code.cells()[index].source {
-        CellSource::Closure(index) => index,
-        CellSource::Slot(_) | CellSource::LazySlot(_) => unreachable!(),
-    });
+    indices.sort_by_key(|&index| code.cells()[index].source.closure_entry());
     indices
 }
 

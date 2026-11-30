@@ -2355,7 +2355,10 @@ impl<'a> Cx<'a> {
         let mut cells = 0;
         for &binding in &t.funcs[func].free {
             let slot = self.alloc();
-            if let Some(cell) = self.cell_of(binding) {
+            if t.bindings[binding].by_value {
+                // The closure holds the value: the owner's slot or this unit's own entry.
+                self.load_binding_storage_to(binding, slot);
+            } else if let Some(cell) = self.cell_of(binding) {
                 self.e().ad(Op::CELL_REF, slot, cell);
             } else {
                 let name = &t.bindings[binding].name;

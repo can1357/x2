@@ -520,6 +520,10 @@ pub enum CellSource {
     LazySlot(u32),
     /// Entry `.0` of the running function's closure tuple.
     Closure(u32),
+    /// Entry `.0` of the running function's closure tuple, holding a JS binding's value
+    /// itself rather than a cell: the binding is never written after the closure was made
+    /// (a parameter nothing assigns), so the value is all its readers need. Only loaded.
+    Value(u32),
 }
 
 impl CellSource {
@@ -527,7 +531,15 @@ impl CellSource {
     pub const fn local_slot(self) -> Option<u32> {
         match self {
             Self::Slot(slot) | Self::LazySlot(slot) => Some(slot),
-            Self::Closure(_) => None,
+            Self::Closure(_) | Self::Value(_) => None,
+        }
+    }
+
+    /// The closure tuple entry of a free variable (a cell or a captured value), if any.
+    pub const fn closure_entry(self) -> Option<u32> {
+        match self {
+            Self::Closure(index) | Self::Value(index) => Some(index),
+            Self::Slot(_) | Self::LazySlot(_) => None,
         }
     }
 }
@@ -725,7 +737,7 @@ impl CodeUnit {
     pub fn free_vars(&self) -> impl Iterator<Item = &str> + '_ {
         self.cells
             .iter()
-            .filter(|cell| matches!(cell.source, CellSource::Closure(_)))
+            .filter(|cell| cell.source.closure_entry().is_some())
             .map(|cell| self.name(cell.name))
     }
 }

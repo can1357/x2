@@ -185,6 +185,7 @@ fn write_repr_header(out: &mut String, listing: &CodeListing, consts: &[String])
                 CellSource::Slot(slot) => write!(out, "slot r{slot}")?,
                 CellSource::LazySlot(slot) => write!(out, "lazy slot r{slot}")?,
                 CellSource::Closure(index) => write!(out, "closure {index}")?,
+                CellSource::Value(index) => write!(out, "value closure {index}")?,
             }
         }
         out.push('\n');

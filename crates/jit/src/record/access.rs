@@ -4342,6 +4342,8 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
         return Ok(None);
     };
     match desc.source {
+        // No cell: the entry is the value ([`captured_value`]).
+        CellSource::Value(_) => Ok(None),
         CellSource::Slot(slot) => {
             let slot = slot as usize;
             let cell = rec.value(slot);
@@ -4449,6 +4451,37 @@ fn cell_ref(rec: &mut Recorder, index: usize, load: bool) -> RecResult<Option<(I
     }
 }
 
+/// The value cell descriptor `index` of the running code captures (`CellSource::Value`), or
+/// `None` for a cell: the window value a closure the trace made was given, a constant for
+/// a constant frame function (its closure never changes), else the frame function's closure
+/// entry, read without a guard (JS code, whose closures hold what their code expects).
+fn captured_value(rec: &mut Recorder, index: usize) -> RecResult<Option<IrRef>> {
+    let Some(CellSource::Value(entry)) = rec.code().cells().get(index).map(|desc| desc.source) else {
+        return Ok(None);
+    };
+    // SAFETY: every running frame's header holds an exact function.
+    let function = unsafe { frame_function(frame_function_value(rec)) };
+    let value = Gc::<Tuple>::exact(function.closure())
+        .and_then(|closure| tuple::item_at(closure, entry as usize))
+        .ok_or(Abort("captured value outside its closure"))?;
+    let func = frame_function_ref(rec)?;
+    if rec.generator().is_none()
+        && let Some(window) = super::fresh_function::Recipe::of(rec.ir(), func)
+            .and_then(|recipe| recipe.cell(entry as usize))
+        && super::fresh_function::private(rec.ir(), func)
+    {
+        return Ok(Some(window));
+    }
+    if func.is_const() {
+        return rec.constant(value).map(Some);
+    }
+    let closure = rec.emit(IrOp::FLOAD, IrType::TUPLE, func.0, Field::FuncClosure as u16)?;
+    let first = rec.emit(IrOp::FREF, IrType::PTR, closure.0, Field::TupleItem0 as u16)?;
+    let offset = ki64(rec, i64::from(entry))?;
+    let at = aref(rec, first, offset)?;
+    rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0).map(Some)
+}
+
 /// A cell read participating in a fused group. Do not stage the LOAD_CELL
 /// destination: all guards still resume before the original producer.
 pub(super) fn captured_operand(rec: &mut Recorder, index: usize, ty: IrType) -> RecResult<IrRef> {
@@ -4543,6 +4576,10 @@ pub(super) fn cell_reference(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         rec.set(insn.a, cell);
         return Ok(());
     }
+    if let Some(value) = captured_value(rec, insn.d as usize)? {
+        rec.set(insn.a, value);
+        return Ok(());
+    }
     let Some((cell, _)) = cell_ref(rec, insn.d as usize, false)? else {
         return generic::callg(rec, insn);
     };
@@ -4635,6 +4672,10 @@ pub(super) fn load_cell(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             rec.set(insn.a, value);
             return Ok(());
         }
+    }
+    if let Some(value) = captured_value(rec, insn.d as usize)? {
+        rec.set(insn.a, value);
+        return Ok(());
     }
     let Some((cell, cell_object)) = cell_ref(rec, insn.d as usize, true)? else {
         return generic::callg(rec, insn);

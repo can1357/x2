@@ -66,6 +66,13 @@ builtins dict).
 A JavaScript lexical loop can use `CellSource::LazySlot(r)`: `R[r]` stores the raw binding
 until `CELL_REF` first exports it to a closure. Subsequent accesses use that same cell until
 the loop starts a new lexical environment. A lazy slot cannot alias another cell descriptor.
+A JavaScript closure can capture a value instead: `CellSource::Value(i)` names entry `i` of
+`func.closure` holding the binding's value itself, for a parameter none of the enclosing
+function's code (nested functions included) writes after its entry, in a function with plain
+identifier parameters, no `arguments` and no direct `eval` or `debugger`. Its owner keeps it in
+a fixed slot and passes the value where `CELL_REF` would pass a cell; only `LOAD_CELL` (the
+value) and `CELL_REF` (the value again, for a nested closure) may name it. `dis` prints
+`value closure i`.
 The `U` operand indexes `code.cells`. Slot cells come first, closure cells after, in closure
 order: the order in which `MAKE_FUNCTION`'s spec window supplies them (§1.5).
 
