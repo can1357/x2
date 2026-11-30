@@ -651,7 +651,10 @@ fn int_arithmetic(
                 // factor (its zero is `+0 * k`): no sign guard.
                 return Ok(product);
             }
-            if exact == 0 {
+            // `-0` needs a zero product and a negative factor. Factors that are not negative
+            // guard just that, which also holds for their zero products (`i & 15` times a
+            // count); a product of a negative factor guards that it is not zero.
+            if a >= 0 && b >= 0 {
                 let either = rec.emit(IrOp::BOR, IrType::INT, x.0, y.0)?;
                 rec.guard(IrOp::GE, either, zero)?;
             } else {
