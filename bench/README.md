@@ -210,6 +210,27 @@ forks their workers. End to end, those programs need `fork` (fasta/5-m and knucl
 with `X2_MP_START_METHOD=fork` as its PLB entry would (ADR 0169), and on macOS, whose default
 `spawn` breaks them, both are told to fork. Nothing is recorded.
 
+`cargo x plb-place` (`corpus/tools/plb_place.py`) ranks x2 against every published entry, not just
+V8 and LuaJIT, without scaling across machines:
+
+```sh
+cargo x plb-place                         # both languages, every pinned problem
+cargo x plb-place --lang=py nsieve fasta  # chosen problems
+cargo x plb-place --fresh                 # re-run the neighbours too
+```
+
+For each problem it runs x2's pinned programs as PLB does (fresh process, x2's defaults, best wall
+time of `--runs` after a run whose output is kept as the reference), then binary-searches PLB's
+published rows, sorted by time, by building and running the middle entry this machine has a
+toolchain for (Go, Rust, C and C++ through clang, Zig, Java, Swift, Lua, LuaJIT, bun, deno,
+node, and CPython of PLB's minor version), with the same timing and an output check. Entries that
+fail to build, run or match drop out. The bracket is the published-rank window those runs prove;
+`~rank` interpolates inside it with the bracketing entries' published ÷ local time, and `need ×` is
+that estimate ÷ the published #10. Sources, builds and the neighbours' times live in
+`target/plb-place/` (`--fresh` forgets the times); x2 is always measured again. Toolchains missing
+here (Nim, Crystal, Dart, D, .NET, PyPy, …) widen brackets, and multi-threaded entries see this
+machine's cores, not the runner's.
+
 ## Cost per JavaScript operation
 
 ```sh

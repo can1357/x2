@@ -49,6 +49,8 @@ const USAGE: &str = "usage: cargo x <command> [args]
                                   programs) by instructions retired (or --metric=cpu|wall); records nothing
   plb [problem[/variant] ...] [flags]  estimated Programming Language Benchmarks standing of x2
                                   against V8 and LuaJIT, from published results; records nothing
+  plb-place [problem ...] [flags] x2's rank on each PLB problem page, binary-searched by building and
+                                  running the published neighbours on this machine; records nothing
   profile [name|path ...] [flags] samply profile, instruction count, JIT listings and `[jit]` events of
                                   programs chosen as micro chooses them, with a hottest-frames report;
                                   files in target/profile/<time>/
@@ -63,7 +65,7 @@ const USAGE: &str = "usage: cargo x <command> [args]
                                   target/<host>/pgo/x2 (bench/README.md)
 
 `cargo x <command> --help` shows the options of the Python tool behind corpus, t0, bless, lint, status, bench, micro, plb,
-profile, ops, fuzz, import-probe and bun-compat.";
+plb-place, profile, ops, fuzz, import-probe and bun-compat.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -88,6 +90,7 @@ fn dispatch(args: &[String]) -> Result<(), Failure> {
         "bench" => interpreter_tool("bench.py", rest),
         "micro" => interpreter_tool("micro.py", rest),
         "plb" => interpreter_tool("plb_standing.py", rest),
+        "plb-place" => interpreter_tool("plb_place.py", rest),
         "profile" => interpreter_tool("profile.py", rest),
         "ops" => interpreter_tool("ops.py", rest),
         "import-probe" => interpreter_tool("import_probe.py", rest),
