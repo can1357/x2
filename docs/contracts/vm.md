@@ -1711,7 +1711,15 @@ The finder keeps CPython's directory listing: `_fill_cache()` stores the `os.lis
 the set `_path_cache` (and, on the case-insensitive platforms, their lower-cased forms in
 `_relaxed_path_cache`, consulted while `PYTHONCASEOK` is in `posix.environ`) whenever the
 directory's `st_mtime` differs from `_path_mtime`, which `invalidate_caches()` resets to `-1`;
-`find_spec` stats the directory once and then only names the listing holds.
+`find_spec` stats the directory once and then only names the listing holds. The names come
+from the process's listing of the directory (`src/import/listing.rs`): read in one pass
+(`getdents64` on Linux, `readdir` on macOS) into one buffer, and kept with the directory's
+mtime, device and inode, so a finder of another interpreter (or a second finder of the same
+directory) whose directory has that stamp reuses it instead of reading the directory again.
+A listing is reused only if the directory had been unchanged for more than two seconds when it
+was read, because a change within the file system's timestamp granularity can leave the stamp
+as it was. A finder's `invalidate_caches()` also forgets the process's listing of its
+directory.
 
 #### (C.1) Explicit lazy imports (PEP 810, Phase 10; `src/import/lazy.rs`)
 

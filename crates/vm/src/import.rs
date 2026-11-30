@@ -6,7 +6,8 @@
 //! Custom meta/path finders can supply any loader, including zip loaders. Path hooks and
 //! importer-cache entries are authoritative.
 //! `FileFinder` keeps CPython's listing of its directory (`_path_cache`, refreshed when the
-//! directory's mtime changes or after `invalidate_caches()`) and stats only listed names;
+//! directory's mtime changes or after `invalidate_caches()`, from the process's listings in
+//! `listing`) and stats only listed names;
 //! `PathFinder` invalidation visits custom entry finders and refreshes namespace paths.
 //! The source loader's `exec_module` runs a registered native library module in place of a
 //! pinned standard-library file (`port`, ADR 0217).
@@ -30,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 mod lazy;
+mod listing;
 mod locks;
 mod owned;
 mod port;
@@ -2585,6 +2587,7 @@ fn refresh_listing(vm: &mut VmThread, finder: Value, directory: &str) -> PyResul
     } else {
         std::fs::metadata(directory)
     };
+    let stamp = metadata.as_ref().ok().map(listing::Stamp::of);
     #[cfg(unix)]
     let mtime = metadata.map_or(Value::int(-1).expect("minus one"), |metadata| {
         use std::os::unix::fs::MetadataExt;
@@ -2612,7 +2615,7 @@ fn refresh_listing(vm: &mut VmThread, finder: Value, directory: &str) -> PyResul
         FILE_FINDER_METHODS,
         &["_fill_cache"],
     )? {
-        file_finder_fill_cache(&mut vm.rt, finder)?;
+        fill_cache(&mut vm.rt, finder, stamp)?;
     } else {
         let fill = get_attr(&mut vm.rt, finder, "_fill_cache")?;
         object_call::call(&mut vm.rt, fill, &[], Value::NONE)?;
@@ -2624,6 +2627,12 @@ fn refresh_listing(vm: &mut VmThread, finder: Value, directory: &str) -> PyResul
 /// for the finder's directory, empty when the directory is gone, unreadable or no directory;
 /// on a case-insensitive platform `_relaxed_path_cache` becomes those names lower-cased.
 fn file_finder_fill_cache(rt: &mut Rt, this: Value) -> PyResult<Value> {
+    fill_cache(rt, this, None)
+}
+
+/// [`file_finder_fill_cache`] through the process's listings ([`listing::list`]): `stamp` is
+/// the directory's stamp, which [`refresh_listing`] read, when the caller has it.
+fn fill_cache(rt: &mut Rt, this: Value, stamp: Option<listing::Stamp>) -> PyResult<Value> {
     let path = get_attr(rt, this, "path")?;
     let directory = finder_directory(
         rt,
@@ -2631,9 +2640,9 @@ fn file_finder_fill_cache(rt: &mut Rt, this: Value) -> PyResult<Value> {
         "listdir: path should be string, bytes, os.PathLike, integer or None",
     )?;
     let entries = if directory.is_empty() {
-        std::env::current_dir().and_then(std::fs::read_dir)
+        std::env::current_dir().and_then(|current| listing::list(&current, None))
     } else {
-        std::fs::read_dir(&directory)
+        listing::list(Path::new(&directory), stamp)
     };
     let entries = match entries {
         Ok(entries) => Some(entries),
@@ -2656,11 +2665,18 @@ fn file_finder_fill_cache(rt: &mut Rt, this: Value) -> PyResult<Value> {
     } else {
         None
     };
-    for entry in entries.into_iter().flatten() {
-        let file_name = entry
-            .map_err(|error| os_error(rt, error, Path::new(&directory)))?
-            .file_name();
-        let name = crate::program::decode_os_string(rt, &file_name)?;
+    for file_name in entries.iter().flat_map(|entries| entries.names()) {
+        let name = if file_name.is_ascii() {
+            string::from_ascii_fn(rt, file_name.len(), |units| units.copy_from_slice(file_name))?
+        } else if let Ok(text) = std::str::from_utf8(file_name) {
+            string::from_str(rt, text)?
+        } else {
+            {
+                // SAFETY: the listing holds `OsStr::as_encoded_bytes` of names the OS gave.
+                let file_name = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(file_name) };
+                crate::program::decode_os_string(rt, file_name)?
+            }
+        };
         set::add(rt, listing, name)?;
         if let Some(relaxed) = relaxed {
             // decode_os_string produced an exact str; use its builtin Unicode case
@@ -2677,6 +2693,10 @@ fn file_finder_fill_cache(rt: &mut Rt, this: Value) -> PyResult<Value> {
 }
 fn file_finder_invalidate(rt: &mut Rt, this: Value) -> PyResult<Value> {
     set_attr(rt, this, "_path_mtime", Value::int(-1).expect("minus one"))?;
+    // The next listing of the directory reads it again, in every interpreter.
+    if let Some(directory) = get_attr(rt, this, "path").ok().and_then(text) {
+        listing::forget(Path::new(&directory));
+    }
     Ok(Value::NONE)
 }
 fn file_finder_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
