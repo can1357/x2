@@ -423,6 +423,8 @@ pub fn try_next_small(iterator: Gc<RangeIter>) -> Option<Option<Value>> {
     }
     let remaining = iterator.remaining.get().to_bits() ^ INT_BITS;
     if remaining == 0 {
+        // Once per loop.
+        cold_path();
         return Some(None);
     }
     let current = iterator.current.get();
