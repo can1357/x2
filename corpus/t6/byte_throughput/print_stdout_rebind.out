@@ -1,0 +1,11 @@
+x2-expect 1
+source 3b296a94891ccc9a914c83768ae1ef49d7697a37bbb11d9e57227f0f5ed50fab
+exit 0
+exception -
+stdout 63
+[100, 100, 100]
+lost sys.stdout
+back 0
+back 25
+back 50
+back 75

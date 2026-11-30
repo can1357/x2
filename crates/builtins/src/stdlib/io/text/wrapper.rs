@@ -1103,10 +1103,7 @@ fn write_shadowed(rt: &mut Rt, this: Value, stream: &Text) -> bool {
     if seen != 0 && dict.keys_version.get() == seen {
         return false;
     }
-    let Some(key) = intern::intern_static(rt, "write")
-        .ok()
-        .and_then(Gc::<string::Str>::downcast)
-    else {
+    let Some(key) = Gc::<string::Str>::exact(rt.shared().consts.write_name) else {
         cold_path();
         return true;
     };

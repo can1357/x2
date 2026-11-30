@@ -167,6 +167,12 @@ pub struct Singletons {
     pub memory_error: Value,
     /// Interned `file` keyword for traced `print` (set by the builtins I/O installer).
     pub print_file_keyword: Value,
+    /// Interned `write`, the method `print` writes through (set by the builtins I/O installer).
+    pub write_name: Value,
+    /// Where `print` last found `sys.stdout`: the `sys` namespace's keys version and the
+    /// entry index of `stdout` in it. While that nonzero version matches, the entry holds the
+    /// current `sys.stdout` (owned by the builtins I/O module).
+    pub stdout_entry: (u32, u32),
 }
 
 impl Singletons {
@@ -181,6 +187,8 @@ impl Singletons {
         small_int_strs: [Value::UNBOUND; crate::string::SMALL_INT_STRS - 10],
         memory_error: Value::UNBOUND,
         print_file_keyword: Value::UNBOUND,
+        write_name: Value::UNBOUND,
+        stdout_entry: (0, 0),
     };
 
     /// Reports every singleton as a root.
@@ -191,6 +199,7 @@ impl Singletons {
             self.empty_tuple,
             self.memory_error,
             self.print_file_keyword,
+            self.write_name,
         ]);
         roots.values(&self.latin1_chars);
         roots.values(&self.single_bytes);

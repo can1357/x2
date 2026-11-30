@@ -4,8 +4,8 @@ use crate::{module, sys};
 use abi::Value;
 use objects::string::Str;
 use objects::{
-    Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, TypeFlags, attribute, attrs, bytes, call, int,
-    intern, number, repr, string, tuple,
+    Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, TypeFlags, attribute, attrs, bytes, call, dict,
+    int, intern, number, repr, string, tuple,
 };
 use vm::VmThread;
 
@@ -31,6 +31,8 @@ pub fn install(vm: &mut VmThread, builtins: Value) -> PyResult<()> {
     let _ = vm::program::LINE_EDITOR.set(interactive_line);
     let file_keyword = intern::intern_static(&mut vm.rt, "file")?;
     vm.rt.shared_mut().consts.print_file_keyword = file_keyword;
+    let write_name = intern::intern_static(&mut vm.rt, "write")?;
+    vm.rt.shared_mut().consts.write_name = write_name;
     module::native(&mut vm.rt, builtins, &PRINT)?;
     module::native(&mut vm.rt, builtins, &INPUT)?;
     crate::stdlib::io::install_builtins_open(vm, builtins)?;
@@ -69,6 +71,32 @@ pub fn call_method(
     } else {
         call::call_method_value(rt, function, receiver, args, Value::NONE)
     }
+}
+
+/// `sys.stdout` for `print`, `None` when `sys` has none. While the `sys` namespace's keys are
+/// unchanged (rebinding `sys.stdout` changes the value, not the keys), the entry found last
+/// time still holds it, so the call reads that entry instead of hashing the name again.
+fn sys_stdout(rt: &mut Rt) -> PyResult<Option<Value>> {
+    // SAFETY: all builtin native functions receive the runtime of their VmThread.
+    let sys = unsafe { VmThread::from_rt(rt) }.sys_module();
+    let Some(namespace) = Gc::<vm::module::Module>::downcast(sys).map(vm::module::namespace) else {
+        return sys::get(rt, "stdout");
+    };
+    let (version, index) = rt.shared().consts.stdout_entry;
+    if version != 0 && namespace.keys_version.get() == version {
+        // SAFETY: `index` was found by `str_entry_index` under this nonzero keys version,
+        // which still matches.
+        return Ok(Some(unsafe { dict::value_at(namespace, index) }));
+    }
+    let key = intern::intern_static(rt, "stdout")?;
+    let found = Gc::<Str>::exact(key).and_then(|key| dict::str_entry_index(namespace, key));
+    let Some(index) = found else {
+        return sys::get(rt, "stdout");
+    };
+    let version = dict::keys_version(rt, namespace);
+    rt.shared_mut().consts.stdout_entry = (version, index);
+    // SAFETY: `str_entry_index` just found `index` in this unchanged table.
+    Ok(Some(unsafe { dict::value_at(namespace, index) }))
 }
 
 /// Resolve each write separately: a sink may replace its method between calls.
@@ -114,7 +142,7 @@ fn print(rt: &mut Rt, _: Value, args: &[Value], kwnames: Value) -> PyResult<Valu
         number::truthy(rt, force_flush)?
     };
     if file.is_none() {
-        file = sys::get(rt, "stdout")?
+        file = sys_stdout(rt)?
             .ok_or_else(|| rt.raise(Exc::RuntimeError, "lost sys.stdout"))?;
     }
     if file.is_none() {
@@ -318,7 +346,7 @@ fn traced_pair(rt: &mut Rt, args: &[Value], names: Value) -> Option<(Gc<Str>, Va
     match *args {
         [text] if names.is_none() => {
             let text = Gc::<Str>::exact(text)?;
-            let Ok(file) = sys::get(rt, "stdout") else {
+            let Ok(file) = sys_stdout(rt) else {
                 rt.clear_exception();
                 return None;
             };
@@ -375,7 +403,7 @@ fn traced_print<'a>(
     }
     let pieces = PrintPieces::new(&args[..positional], sep, end)?;
     if file.is_none() {
-        let Ok(stdout) = sys::get(rt, "stdout") else {
+        let Ok(stdout) = sys_stdout(rt) else {
             rt.clear_exception();
             return None;
         };
