@@ -375,6 +375,9 @@ impl LargeObjects {
     /// `Some((previously old, newly marked))`, or `None`
     /// when no large object starts there. Addresses outside every mapping ever made are
     /// rejected without a lookup.
+    // Out of line: the marking loop, its only caller, mostly reaches arena objects.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn mark(&mut self, addr: usize, walk: Mark) -> Option<(bool, bool)> {
         if addr < self.low || addr >= self.high {
             return None;

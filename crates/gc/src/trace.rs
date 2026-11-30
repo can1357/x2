@@ -133,6 +133,7 @@ impl Tracer {
 
     /// What the edges are collected for.
     #[must_use]
+    #[inline]
     pub const fn mode(&self) -> TraceMode {
         self.mode
     }
