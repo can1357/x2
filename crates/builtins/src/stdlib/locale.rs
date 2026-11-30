@@ -186,6 +186,46 @@ fn decode_locale(rt: &mut Rt, text: &[u8]) -> PyResult<Value> {
     string::from_code_points(rt, &points)
 }
 
+/// `PyUnicode_DecodeLocale(text, "surrogateescape")`: UTF-8 on Apple platforms (CPython's
+/// `_Py_DecodeLocaleEx` does not consult the locale there), else `mbrtowc` under `LC_CTYPE`;
+/// a byte that does not decode becomes `U+DC00 + byte`.
+pub(crate) fn decode_locale_escaped(rt: &mut Rt, text: &[u8]) -> PyResult<Value> {
+    if text.is_ascii() {
+        // SAFETY: ASCII is valid UTF-8.
+        return string::from_str(rt, unsafe { core::str::from_utf8_unchecked(text) });
+    }
+    if cfg!(target_vendor = "apple") {
+        let encoding = intern::intern_static(rt, "utf-8")?;
+        let errors = intern::intern_static(rt, "surrogateescape")?;
+        return bytes::decode(rt, text, encoding, errors);
+    }
+    let mut points = Vec::with_capacity(text.len());
+    let mut state: MbState = [0; 16];
+    let mut position = 0;
+    while position < text.len() {
+        let mut wide: libc::wchar_t = 0;
+        // SAFETY: as in `decode_locale`.
+        let converted = unsafe {
+            mbrtowc(
+                &raw mut wide,
+                text[position..].as_ptr().cast(),
+                text.len() - position,
+                state.as_mut_ptr().cast(),
+            )
+        };
+        let point = wide as u32;
+        if converted >= usize::MAX - 1 || point > 0x10_FFFF {
+            points.push(0xDC00 + u32::from(text[position]));
+            position += 1;
+            state = [0; 16];
+            continue;
+        }
+        points.push(point);
+        position += converted.max(1);
+    }
+    string::from_code_points(rt, &points)
+}
+
 fn decode_error(rt: &mut Rt, text: &[u8], position: usize, reason: &str) -> Raised {
     let arguments = (|| {
         let encoding = intern::intern_static(rt, "locale")?;

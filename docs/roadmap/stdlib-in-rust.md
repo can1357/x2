@@ -913,6 +913,13 @@ Precompiled Python: `iterencode`, `iterdecode`. Files: `codecs.rs`, new `encodin
 - Accept: `dt + td` ≤ 30 ns (1,858 ns), `now()` ≤ 250 ns (3.1 µs).
 - Needs no kit (these are C types in CPython). Effort XL (commits: `timedelta`, `date`,
   `time`, `datetime`, C API); risk high.
+- Status: written, awaiting integration (ADR 0219). `crates/builtins/src/stdlib/datetime.rs`
+  and `datetime/{delta,date,timeofday,moment,zone,iso,text}.rs` port `_datetimemodule.c`;
+  state is packed into leading instance fields (`capi::datetime_fields`, which the C API
+  reads). HEAD (Nov 30): `dt + td` 2,316 ns, `now()` 3,373 ns, `import _datetime` 2.8 ms
+  self. Typed entries exist on the binary special methods, but the trace recorder inlines
+  only Python special methods and steps native ones through `CALLG`, so the 30 ns target in
+  traces needs the recorder to call a native special method's typed entry (JIT owner).
 
 **3.25 Second wave, by measured import cost.** One unit each, same template; to be detailed
 when the first wave has landed: `ssl` (1,074 µs; mostly enums, so P1 item 4 comes first) and

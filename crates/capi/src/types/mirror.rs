@@ -140,7 +140,7 @@ unsafe fn kind_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()
 }
 
 /// The type object of `ty`, a Python class standing in for a CPython static type named
-/// `qualified` (`module.Name`; the classes of the datetime C API over `_pydatetime`), with
+/// `qualified` (`module.Name`; the classes of the datetime C API), with
 /// the face of a static type: no `Py_TPFLAGS_HEAPTYPE` (so static C types may derive from
 /// it, and `PyType_GetModule` refuses it), `qualified` as `tp_name` (`%T`, `_PyType_Name`),
 /// CPython's `sizes` (`[tp_basicsize, tp_itemsize, tp_dictoffset, tp_weaklistoffset]`, also

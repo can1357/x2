@@ -216,6 +216,8 @@ pub(crate) enum Round {
     Ceiling,
     /// Away from zero (`_PyTime_ROUND_TIMEOUT`).
     Timeout,
+    /// To nearest, ties to even (`_PyTime_ROUND_HALF_EVEN`).
+    HalfEven,
 }
 
 impl Round {
@@ -225,6 +227,7 @@ impl Round {
             Self::Ceiling => value.ceil(),
             Self::Timeout if value >= 0.0 => value.ceil(),
             Self::Timeout => value.floor(),
+            Self::HalfEven => value.round_ties_even(),
         }
     }
 }
@@ -425,6 +428,64 @@ fn calendar(rt: &mut Rt, timestamp: libc::time_t, local: Calendar<'_>) -> PyResu
     Ok(result)
 }
 
+/// A broken-down time (`struct tm`) as `_datetime` reads it.
+pub(crate) struct BrokenDown {
+    /// `tm_year + 1900`.
+    pub(crate) year: i32,
+    /// `tm_mon + 1`.
+    pub(crate) month: i32,
+    /// `tm_mday`.
+    pub(crate) day: i32,
+    /// `tm_hour`.
+    pub(crate) hour: i32,
+    /// `tm_min`.
+    pub(crate) minute: i32,
+    /// `tm_sec` (60 or 61 on a leap second).
+    pub(crate) second: i32,
+    /// `tm_gmtoff`: seconds east of UTC.
+    pub(crate) gmtoff: i64,
+    /// `tm_zone`, when asked for and present.
+    pub(crate) zone: Option<CString>,
+}
+
+/// CPython's `_PyTime_localtime` (`local`) or `_PyTime_gmtime` of `timestamp`, with the zone
+/// name copied when `zone` is set.
+///
+/// # Errors
+/// `OverflowError` when the platform cannot represent the time.
+pub(crate) fn broken_down(
+    rt: &mut Rt,
+    timestamp: i64,
+    local: bool,
+    zone: bool,
+) -> PyResult<BrokenDown> {
+    let timestamp = libc::time_t::from(timestamp);
+    let (tm, name) = if local {
+        let lock = lock_timezone();
+        let tm = calendar(rt, timestamp, Calendar::Local { _lock: &lock })?;
+        // SAFETY: the lock keeps a non-NULL libc name valid until it is copied.
+        let name = (zone && !tm.zone.is_null())
+            .then(|| unsafe { CStr::from_ptr(tm.zone) }.to_owned());
+        (tm, name)
+    } else {
+        let tm = calendar(rt, timestamp, Calendar::Utc)?;
+        // SAFETY: gmtime_r returns a NULL or permanently valid UTC name.
+        let name = (zone && !tm.zone.is_null())
+            .then(|| unsafe { CStr::from_ptr(tm.zone) }.to_owned());
+        (tm, name)
+    };
+    Ok(BrokenDown {
+        year: tm.year + 1900,
+        month: tm.mon + 1,
+        day: tm.mday,
+        hour: tm.hour,
+        minute: tm.min,
+        second: tm.sec,
+        gmtoff: i64::from(tm.gmtoff),
+        zone: name,
+    })
+}
+
 #[derive(Clone, Copy)]
 enum Calendar<'a> {
     Local {
@@ -468,7 +529,7 @@ fn record(rt: &mut Rt, tm: Tm, zone: Option<&CStr>) -> PyResult<Value> {
     ]
     .map(|value| Value::int(value).expect("calendar component"));
     let zone = if let Some(zone) = zone {
-        string::from_str(rt, &zone.to_string_lossy())?
+        super::locale::decode_locale_escaped(rt, zone.to_bytes())?
     } else {
         Value::NONE
     };
@@ -949,8 +1010,8 @@ fn timezone_values(rt: &mut Rt, module: Value) -> PyResult<()> {
         let value = int::from_i64(rt, value)?;
         crate::module::set(rt, module, name, value)?;
     }
-    let first = string::from_str(rt, &first.to_string_lossy())?;
-    let second = string::from_str(rt, &second.to_string_lossy())?;
+    let first = super::locale::decode_locale_escaped(rt, first.to_bytes())?;
+    let second = super::locale::decode_locale_escaped(rt, second.to_bytes())?;
     let names = tuple::from_slice(rt, &[first, second])?;
     crate::module::set(rt, module, "tzname", names)
 }

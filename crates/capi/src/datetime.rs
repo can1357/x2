@@ -7,7 +7,8 @@
 //! they stay bound), so `PyDate_Check` and friends work through `PyObject_TypeCheck`. The
 //! constructors call the classes (CPython's argument checks and messages come from them).
 //! Mirrors of instances (subclasses included) have the `MirrorKind::DateTime` kind and carry
-//! the CPython fields, filled once from the instance's slots: the objects are immutable.
+//! the CPython fields, filled once from the instance's packed fields (`datetime_fields`): the
+//! objects are immutable, except for a C write to `fold`, which [`sync`] carries back.
 //!
 //! The capsule is installed on the `datetime` module at `capi::init` when the module is
 //! already imported, else by `PyCapsule_Import("datetime.datetime_CAPI")` (capsule.rs).
@@ -18,7 +19,7 @@ use core::ffi::{c_char, c_int, c_void};
 use core::ptr::null_mut;
 
 use abi::Value;
-use objects::{Gc, PyResult, Rt, Type, attribute, attrs, call, container, int, intern, mro, tuple};
+use objects::{Gc, PyResult, Rt, Type, attribute, call, container, int, intern, mro, tuple};
 
 use crate::datetime_fields;
 use crate::ffi::{Py_hash_t, PyObject, PyTypeObject};
@@ -273,21 +274,23 @@ unsafe fn set_synced_fold(op: *mut PyObject, fold: u8) {
     }
 }
 
-/// Slot `name` of `value` as a C int (0 when unset or not an int).
-fn int_slot(rt: &mut Rt, value: Value, name: &'static str) -> PyResult<i64> {
-    let key = intern::intern_static(rt, name)?;
-    let slot = attrs::generic_getattr(rt, value, key)?.unwrap_or(Value::NONE);
-    Ok(int::to_i64(slot).unwrap_or(0))
+/// Field `index` of `value` (`datetime_fields`) as an integer (0 when unset).
+fn int_field(rt: &Rt, value: Value, index: usize) -> i64 {
+    rt.fields(value)
+        .filter(|fields| index < fields.len())
+        .map_or(0, |fields| int::to_i64(fields.get(index)).unwrap_or(0))
 }
 
-/// The `tzinfo` field of `value` as an owned C reference, null for `None`.
+/// The `tzinfo` field `index` of `value` as an owned C reference, null for `None`.
 ///
 /// # Safety
 /// After [`crate::init`].
-unsafe fn tzinfo_slot(rt: &mut Rt, value: Value) -> PyResult<*mut PyObject> {
-    let key = intern::intern_static(rt, datetime_fields::TZINFO)?;
-    let tzinfo = attrs::generic_getattr(rt, value, key)?.unwrap_or(Value::NONE);
-    if tzinfo.is_none() {
+unsafe fn tzinfo_slot(rt: &mut Rt, value: Value, index: usize) -> PyResult<*mut PyObject> {
+    let tzinfo = rt
+        .fields(value)
+        .filter(|fields| index < fields.len())
+        .map_or(Value::NONE, |fields| fields.get(index));
+    if tzinfo.is_none() || tzinfo.is_unbound() {
         return Ok(null_mut());
     }
     // SAFETY: forwarded caller contract.
@@ -299,7 +302,7 @@ const fn micro_bytes(us: i64) -> [u8; 3] {
     [(us >> 16) as u8, (us >> 8) as u8, us as u8]
 }
 
-/// Fills the CPython fields of a fresh datetime mirror from the instance's slots.
+/// Fills the CPython fields of a fresh datetime mirror from the instance's fields.
 ///
 /// # Safety
 /// `op` is a fresh mirror of `value` of at least [`datetime_size`] bytes (`KindOps` contract).
@@ -309,11 +312,8 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
     };
     match kind {
         Category::Date | Category::DateTime => {
-            let (year, month, day) = (
-                int_slot(rt, value, datetime_fields::YEAR)?,
-                int_slot(rt, value, datetime_fields::MONTH)?,
-                int_slot(rt, value, datetime_fields::DAY)?,
-            );
+            let (year, month, day) =
+                datetime_fields::unpack_date(int_field(rt, value, datetime_fields::DATE));
             let date = [(year >> 8) as u8, year as u8, month as u8, day as u8];
             if kind == Category::Date {
                 let fields = op.cast::<DateObject>();
@@ -324,16 +324,14 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
                 }
                 return Ok(());
             }
-            let (hour, minute, second, us, fold) = (
-                int_slot(rt, value, datetime_fields::HOUR)?,
-                int_slot(rt, value, datetime_fields::MINUTE)?,
-                int_slot(rt, value, datetime_fields::SECOND)?,
-                int_slot(rt, value, datetime_fields::MICROSECOND)?,
-                int_slot(rt, value, datetime_fields::FOLD)?,
-            );
+            let (hour, minute, second, us, fold) = datetime_fields::unpack_time(int_field(
+                rt,
+                value,
+                datetime_fields::DATETIME_TIME,
+            ));
             // SAFETY: after init.
-            let tzinfo = unsafe { tzinfo_slot(rt, value) }?;
-            let [u0, u1, u2] = micro_bytes(us);
+            let tzinfo = unsafe { tzinfo_slot(rt, value, datetime_fields::DATETIME_TZINFO) }?;
+            let [u0, u1, u2] = micro_bytes(i64::from(us));
             let fields = op.cast::<DateTimeObject>();
             // SAFETY: a DateTime mirror is at least a `PyDateTime_DateTime`.
             unsafe {
@@ -357,16 +355,11 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
             }
         }
         Category::Time => {
-            let (hour, minute, second, us, fold) = (
-                int_slot(rt, value, datetime_fields::HOUR)?,
-                int_slot(rt, value, datetime_fields::MINUTE)?,
-                int_slot(rt, value, datetime_fields::SECOND)?,
-                int_slot(rt, value, datetime_fields::MICROSECOND)?,
-                int_slot(rt, value, datetime_fields::FOLD)?,
-            );
+            let (hour, minute, second, us, fold) =
+                datetime_fields::unpack_time(int_field(rt, value, datetime_fields::TIME));
             // SAFETY: after init.
-            let tzinfo = unsafe { tzinfo_slot(rt, value) }?;
-            let [u0, u1, u2] = micro_bytes(us);
+            let tzinfo = unsafe { tzinfo_slot(rt, value, datetime_fields::TIME_TZINFO) }?;
+            let [u0, u1, u2] = micro_bytes(i64::from(us));
             let fields = op.cast::<TimeObject>();
             // SAFETY: a Time mirror is at least a `PyDateTime_Time`.
             unsafe {
@@ -380,9 +373,9 @@ unsafe fn datetime_init(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResul
         }
         Category::Delta => {
             let (days, seconds, us) = (
-                int_slot(rt, value, datetime_fields::DAYS)?,
-                int_slot(rt, value, datetime_fields::SECONDS)?,
-                int_slot(rt, value, datetime_fields::MICROSECONDS)?,
+                int_field(rt, value, datetime_fields::DELTA_DAYS),
+                int_field(rt, value, datetime_fields::DELTA_SECONDS),
+                int_field(rt, value, datetime_fields::DELTA_MICROSECONDS),
             );
             let fields = op.cast::<DeltaObject>();
             // SAFETY: a Delta mirror is at least a `PyDateTime_Delta`.
@@ -422,12 +415,18 @@ pub unsafe fn sync(rt: &mut Rt, op: *mut PyObject, value: Value) -> PyResult<()>
     }
     // SAFETY: as above.
     unsafe { set_synced_fold(op, fold) };
-    let fold_key = intern::intern_static(rt, datetime_fields::FOLD)?;
-    let fold_value = int::from_i64(rt, i64::from(fold))?;
-    attrs::generic_setattr(rt, value, fold_key, Some(fold_value))?;
-    let hash_key = intern::intern_static(rt, datetime_fields::HASHCODE)?;
-    let unset = int::from_i64(rt, -1)?;
-    attrs::generic_setattr(rt, value, hash_key, Some(unset))
+    let (time, hash) = if category(rt.type_of(value)) == Some(Category::Time) {
+        (datetime_fields::TIME, datetime_fields::TIME_HASH)
+    } else {
+        (datetime_fields::DATETIME_TIME, datetime_fields::DATE_HASH)
+    };
+    let packed = datetime_fields::with_fold(int_field(rt, value, time), i32::from(fold));
+    let packed = int::from_i64(rt, packed)?;
+    if let Some(fields) = rt.fields(value) {
+        fields.set(rt, time, packed);
+        fields.set(rt, hash, Value::UNBOUND);
+    }
+    Ok(())
 }
 
 /// Visits the reference a datetime or time mirror owns (`tzinfo`), for the C API's cycle
