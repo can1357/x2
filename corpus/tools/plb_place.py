@@ -113,13 +113,21 @@ def run(cmd: list[str], cwd: Path, env: dict[str, str], timeout: float) -> tuple
 
 def best(cmd: list[str], cwd: Path, env: dict[str, str], runs: int, timeout: float,
          expected: str | None) -> tuple[float | None, str]:
-    """Best of ``runs`` after a checked run whose output must equal ``expected`` (when given)."""
+    """Best of ``runs`` after a checked run whose output must equal ``expected`` (when given).
+    Every timed run must print the same; one that does not (a truncated or failed run) is
+    reported and not counted."""
     first, out = run(cmd, cwd, env, timeout)
     if first is None:
         return None, out
     if expected is not None and out != expected:
         return None, f"output differs: {out[:80]!r}"
-    times = [t for t, _ in (run(cmd, cwd, env, timeout) for _ in range(runs)) if t is not None]
+    times = []
+    for _ in range(runs):
+        seconds, again = run(cmd, cwd, env, timeout)
+        if seconds is not None and again == out:
+            times.append(seconds)
+        else:
+            print(f"    warning: a timed run of {' '.join(cmd[:2])} printed something else; not counted", flush=True)
     return min(times, default=first), out
 
 
