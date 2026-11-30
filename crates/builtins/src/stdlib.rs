@@ -138,6 +138,7 @@ pub mod unicodedata;
 #[cfg(any(target_os = "macos", x2_uuid))]
 pub mod uuid;
 pub mod warnings;
+pub mod weakrefset;
 #[cfg(not(target_os = "emscripten"))]
 pub mod wasm;
 pub mod weakref;
@@ -202,6 +203,7 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     register_native(vm, "_queue", queue::init);
     vm::import::register_port(vm, &threading::PORT);
     vm::import::register_port(vm, &queue::port::PORT);
+    vm::import::register_port(vm, &weakrefset::PORT);
     register_native(vm, "zlib", zlib::init);
     register_native(vm, "unicodedata", unicodedata::init);
     register_native(vm, "_tracemalloc", tracemalloc::init);

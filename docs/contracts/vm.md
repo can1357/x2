@@ -144,7 +144,11 @@ Those stacks come from a process-wide `stack::StackPool` (at most `EXEC_STACK_PO
 high-water mark plus the JIT's stack margin zeroed (in place up to `POOL_RESIDENT_BYTES`,
 64 KiB, else all its pages released: Linux `MADV_DONTNEED`, macOS a `MAP_FIXED` remap), the
 rest already zero or `None` by F1 — or unmaps it when the pool is full. A reused stack thus
-holds only zero bits and `None`, its bottom sentinel zero, as a fresh one does. Every value
+holds only zero bits and `None`, its bottom sentinel zero, as a fresh one does. Threads with
+the default value stack (`THREAD_STACK_BYTES`, 16 MiB) take theirs from a second pool
+(`threads::THREAD_STACKS`, at most 16 free): a thread that ends gives its stack back the same
+way, under the GIL after its block retires (its frames detached), before it releases the GIL
+for good; other sizes are mapped and unmapped per thread. Every value
 stack's guard page (`stack::StackRegion`) is a guard marker on Linux 6.13+
 (`madvise(MADV_GUARD_INSTALL)`, probed by the first reservation; the stack stays one map entry)
 and a `PROT_NONE` page otherwise (any `madvise` error, other systems: two map entries); either

@@ -22,8 +22,8 @@ use gc::Roots;
 
 use crate::exec::ExecContext;
 use crate::gil::{self, Gil, WaitWord};
-use crate::stack::StackRegion;
-use crate::state::{ExcEntry, Interpreter, VmThread};
+use crate::stack::{StackPool, StackRegion};
+use crate::state::{ExcEntry, Interpreter, THREAD_STACK_BYTES, VmThread};
 use crate::trace::TraceState;
 
 /// The next thread serial: never reused, so a `_local` can key per-thread data by it.
@@ -481,6 +481,23 @@ impl VmLocal {
     }
 }
 
+/// The most free thread value stacks the process keeps for reuse: a program that starts a
+/// thread per task (a `ThreadingHTTPServer`'s connection, a `Thread(...).start()` loop) maps,
+/// guards and unmaps no value stack per thread, only per peak of concurrent threads above this.
+///
+/// Native hosts keep up to 256 MiB of address space, each region keeping at most
+/// `stack::POOL_RESIDENT_BYTES` resident.
+#[cfg(not(target_os = "emscripten"))]
+const THREAD_STACK_POOL_REGIONS: usize = 16;
+
+/// Browser linear memory cannot decommit unused pages, so retain only one free stack.
+#[cfg(target_os = "emscripten")]
+const THREAD_STACK_POOL_REGIONS: usize = 1;
+
+/// The free value stacks of ended threads with the default size ([`THREAD_STACK_BYTES`]);
+/// other sizes are mapped and unmapped per thread.
+static THREAD_STACKS: StackPool = StackPool::new(THREAD_STACK_BYTES, THREAD_STACK_POOL_REGIONS);
+
 /// Opaque native data and the destructor owning it.
 type CapiThreadData = (*mut (), unsafe fn(*mut ()));
 
@@ -512,8 +529,9 @@ pub struct ThreadState {
     pub(crate) states: Vec<Value>,
     /// The bottom entry of the thread's handled-exception stack.
     pub(crate) exc_bottom: ExcEntry,
-    /// The thread's value stack.
-    _stack: StackRegion,
+    /// The thread's value stack; `None` once given back to [`THREAD_STACKS`]
+    /// ([`Self::recycle_stack`]).
+    stack: Option<StackRegion>,
     /// The native stack base of the OS thread running it; 0 until one is bound.
     pub(crate) stack_base: usize,
     /// `_thread.get_ident()` of the OS thread running it ([`current_ident`]); 0 until one is
@@ -542,7 +560,11 @@ impl ThreadState {
         interpreter: NonNull<Interpreter>,
         stack_bytes: usize,
     ) -> io::Result<Box<Self>> {
-        let stack = StackRegion::reserve(stack_bytes)?;
+        let stack = if stack_bytes == THREAD_STACK_BYTES {
+            THREAD_STACKS.take()?
+        } else {
+            StackRegion::reserve(stack_bytes)?
+        };
         // SAFETY: the caller guarantees a live interpreter.
         let ctx = unsafe { VmThread::new_context(fresh_thread(&stack), interpreter) };
         let mut state = Box::new(Self {
@@ -559,7 +581,7 @@ impl ThreadState {
             dict: Value::NONE,
             states: Vec::new(),
             exc_bottom: ExcEntry::unlinked(),
-            _stack: stack,
+            stack: Some(stack),
             stack_base: 0,
             ident: AtomicU64::new(0),
             native_id: 0,
@@ -570,6 +592,34 @@ impl ThreadState {
         // SAFETY: the fresh box is placed, and only this constructor can access it.
         unsafe { VmThread::link_context(state.context.get(), &raw mut *state) };
         Ok(state)
+    }
+
+    /// Gives the value stack of this retired block back to [`THREAD_STACKS`] for the next
+    /// thread, when it has the pooled size; otherwise it stays and is unmapped with the block.
+    ///
+    /// The slots its executions may have written lie below its high-water mark plus the JIT's
+    /// `margin` while its own execution's fields are current, anywhere in it otherwise (as for
+    /// an execution context's stack, `ExecContext::release_stack`; vm.md "Value stack").
+    ///
+    /// # Safety
+    /// The block was retired ([`VmThread::retire_thread`]: its frames are detached, so nothing
+    /// refers to its slots) and nothing runs on it again; the caller holds the GIL, which orders
+    /// the pool against `fork` (its lock is never held across one).
+    pub(crate) unsafe fn recycle_stack(&mut self, margin: usize) {
+        let Some(stack) = self.stack.take_if(|stack| {
+            stack.end().addr() - stack.start().addr() == THREAD_STACK_BYTES
+        }) else {
+            return;
+        };
+        let th = self.context.get_mut().rt.thread();
+        let dirty_end = if th.stack_start == stack.start() {
+            th.high_water.wrapping_add(margin).min(stack.end())
+        } else {
+            stack.end()
+        };
+        // SAFETY: the caller contract; the slots at or above `dirty_end` hold zero bits or
+        // `None` (rule F1).
+        unsafe { THREAD_STACKS.give_back(stack, dirty_end) };
     }
 
     /// The raw execution context of a placed block.
@@ -991,7 +1041,13 @@ pub unsafe fn adopt_foreign(
 pub fn finish(vm: &mut VmThread, state: NonNull<ThreadState>, gil: &Gil) {
     finalize_dropped_contexts(vm, state);
     vm.run_thread_exit_hooks();
-    let retired = vm.retire_thread(state);
+    let margin = vm.jit_engine_ptr().map_or(0, |engine| {
+        // SAFETY: a registered engine lives as long as this interpreter.
+        unsafe { engine.as_ref() }.stack_margin()
+    });
+    let mut retired = vm.retire_thread(state);
+    // SAFETY: the block is retired, nothing runs on it again, and this thread holds the GIL.
+    unsafe { retired.recycle_stack(margin) };
     gil.release(state.as_ptr(), false);
     gil::set_current_thread_state(null_mut());
     drop(retired);

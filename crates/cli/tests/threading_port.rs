@@ -350,3 +350,48 @@ print(items)
 "#,
     );
 }
+
+/// `_weakrefset` (ported for `threading`'s import) against its source: namespace, class
+/// surface, set algebra with subclasses, collection of members, errors; and neither it nor
+/// `threading` imports `types` (the source of `_weakrefset` does).
+#[test]
+fn weak_set_behaves_as_the_source_without_importing_types() {
+    let script = r#"
+import gc, sys, _weakrefset
+from _weakrefset import WeakSet
+print([k for k in vars(_weakrefset) if not k.startswith('__') or k == '__all__'], _weakrefset.__all__)
+print(WeakSet.__module__, WeakSet.__qualname__, WeakSet.__firstlineno__, WeakSet.__static_attributes__)
+print([k for k in vars(WeakSet)])
+print(WeakSet[int], type(WeakSet[int]).__name__)
+class O:
+    def __init__(self, n): self.n = n
+    def __repr__(self): return f'O({self.n})'
+    def __lt__(self, other): return self.n < other.n
+objs = [O(i) for i in range(6)]
+a = WeakSet(objs[:4]); b = WeakSet(objs[2:])
+print(len(a), objs[0] in a, 5 in a, objs[5] in a)
+print(sorted(a | b), sorted(a & b), sorted(a - b), sorted(a ^ b))
+print(a <= b, a < WeakSet(objs), a >= WeakSet(objs[:1]), a == WeakSet(objs[:4]), a == set(objs[:4]), a.isdisjoint(b))
+c = a.copy(); c -= b; print(sorted(c)); c |= b; print(sorted(c)); c &= a; print(sorted(c)); c ^= b; print(sorted(c))
+c -= c; print(len(c))
+d = WeakSet(objs); x = objs.pop(); del x; gc.collect(); print(len(d))
+for item in d:
+    objs.pop(); gc.collect()
+print(sorted(d))
+try: WeakSet().pop()
+except KeyError as e: print('KeyError', e)
+try: d.remove(O(9))
+except KeyError as e: print('KeyError', type(e.args[0]).__name__)
+try: d.add(1)
+except TypeError as e: print('TypeError', e)
+print(1 in d, d.pop() in objs, type(d.__reduce__()[1][0]).__name__)
+class Sub(WeakSet): pass
+s = Sub(objs); print(type(s.copy()).__name__, type(s | s).__name__, type(s - s).__name__)
+print(repr(WeakSet()).startswith('set()') or repr(WeakSet()))
+"#;
+    assert_eq!(run(script, &[]), run(script, &["-X", "native_stdlib=off"]));
+    let probe = "import sys, threading, _weakrefset\n\
+                 print('types' in sys.modules)\n";
+    assert_eq!(run(probe, &[]), "False\n");
+    assert_eq!(run(probe, &["-X", "native_stdlib=off"]), "True\n");
+}

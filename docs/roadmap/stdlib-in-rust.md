@@ -768,9 +768,15 @@ Waits for T6 (`stdlib/thread.rs`); owner PoolsPickleGil.
 - Effort L; risk high (shutdown and fork ordering).
 - Status: stage 1 landed as a port of both modules: the four synchronisation classes and the
   three queues in Rust, every other member precompiled from upstream
-  (`crates/cli/tests/threading_port.rs` compares each case with the source). Stage 2 moves
-  `Thread`, `Timer`, `_MainThread`, `_DummyThread`, `Barrier` and the module functions into
-  Rust and replaces the per-waiter locks of `Condition.wait` with the native wait queue.
+  (`crates/cli/tests/threading_port.rs` compares each case with the source). Stage 2 ported
+  `_weakrefset` (3.21's `WeakSet`, precompiled, `GenericAlias` native), so `threading` no
+  longer imports `types`, and pools the value stacks of ended threads (`Thread`
+  start and join no longer map and unmap 16 MiB). Measured, not ported: executing the whole
+  upstream class and function body of `threading` costs 41.5 µs, so `Thread`, `Timer`,
+  `Barrier` and the module functions stay precompiled; `time`'s import is libc's first
+  `tzset` (≈ 200 µs of it `notify_register_check`), which CPython pays at every start-up.
+  `Condition.wait` keeps upstream's per-waiter `_thread.lock`, which already parks natively
+  on its address, so `_waiters` stays what subclasses and gh-92530's recovery see.
 
 **3.15 `concurrent.futures`.** Import 378 → ≤ 60 µs, and `logging` (1.0 ms plus `traceback`,
 `string`, …) is not loaded; `submit` + `result` ≤ CPython's. After 3.14; owner PoolsPickleGil.

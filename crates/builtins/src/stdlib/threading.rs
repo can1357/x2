@@ -931,7 +931,7 @@ impl Event {
 
 /// `module.name` of an imported module, for the module body's `from ... import ...` and
 /// `_thread.x` reads.
-fn read(rt: &mut Rt, module: Value, name: &str) -> PyResult<Value> {
+pub(crate) fn read(rt: &mut Rt, module: Value, name: &str) -> PyResult<Value> {
     let key = intern::intern_str(rt, name)?;
     attribute::getattr(rt, module, key)
 }

@@ -450,7 +450,11 @@ Ports (roadmap "Phase 3"):
   `_initial_value`); a `_thread.lock` or exact `_thread.RLock` under them is driven directly
   (`thread::acquire_lock`, `release_lock`), any other lock and every overridable method
   (`wait`, `notify`, `notify_all`, `_is_owned`, `_release_save`, `_acquire_restore`) through
-  the protocol. `Thread`, `Timer`, `_MainThread`, `_DummyThread`, `Barrier`, the `RLock`
+  the protocol. `Condition.wait` keeps upstream's waiter: a fresh `_thread.lock` in
+  `_waiters`, whose blocking acquire parks the thread on the lock's address
+  (`VmThread::park`) and whose release by `notify` unparks it, so `_waiters` holds what
+  subclasses, `__repr__` and gh-92530's recovery expect. `Thread`, `Timer`, `_MainThread`,
+  `_DummyThread`, `Barrier`, the `RLock`
   factory, `_RLock`, the hooks and module functions, `_shutdown` and `_after_fork` are the
   upstream source, precompiled. The module body's statements (the `_thread` aliases,
   `_active`, `_limbo`, `_dangling`, `_main_thread`, the `os.register_at_fork` handler) run in
@@ -459,8 +463,11 @@ Ports (roadmap "Phase 3"):
   `PriorityQueue` and `LifoQueue` in Rust over upstream's attributes, `_init`, `_qsize`,
   `_put` and `_get` through the protocol, `threading`, `time`, `Empty`, `Full` and `ShutDown`
   read as module globals at call time; `Full`, `ShutDown` and `_PySimpleQueue` precompiled.
-  `types` is an implementation import; `deque`, `heappush` and `heappop` are the objects of
-  `_collections` and `_heapq`.
+  `deque`, `heappush` and `heappop` are the objects of `_collections` and `_heapq`.
+- `_weakrefset` (`stdlib/weakrefset.rs`, members `stdlib/weakrefset/members.py`): `WeakSet`
+  is the upstream class, precompiled; `ref` is `_weakref.ref` and `GenericAlias` the native
+  type `types` re-exports, so neither it nor `threading` (`_dangling = WeakSet()`) imports
+  `types` (`queue` does: `_PySimpleQueue`'s class body reads `types.GenericAlias`).
 
 ## `_socket` and `select` (ADR 0032)
 
