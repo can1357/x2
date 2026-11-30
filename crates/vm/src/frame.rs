@@ -863,8 +863,8 @@ unsafe fn push_above(
     // is complete. Stack and code addresses are aligned user-space pointers, and `args` is a
     // special method's handful of arguments, as the unchecked header constructors require.
     unsafe {
-        top.copy_from_nonoverlapping(saved.as_ptr(), saved.len());
-        base.copy_from_nonoverlapping(args.as_ptr(), args.len());
+        write_args(top, saved);
+        write_args(base, args);
         base.offset(CALLER_BASE_SLOT)
             .write(CallerBase::new_unchecked(st.base).to_value());
         base.offset(RET_SLOT)
@@ -1316,10 +1316,8 @@ impl EntryFrame {
         // SAFETY: the caller layout is unchanged and this window fits above it. The value
         // stack is zero-initialized, and only the live thread accesses its slots here.
         unsafe {
-            let words = self.base.sub(FRAME_HEADER_SLOTS).cast::<[Value; FRAME_HEADER_SLOTS]>();
-            if words.read() != self.words {
-                words.write(self.words);
-            }
+            // Four stores cost less than comparing the words first.
+            self.base.sub(FRAME_HEADER_SLOTS).cast::<[Value; FRAME_HEADER_SLOTS]>().write(self.words);
             th.base = self.base;
             note_top(th, self.base.add(self.slots));
         }

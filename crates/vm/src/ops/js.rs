@@ -197,6 +197,10 @@ fn leaf_strict_eq(x: Value, y: Value) -> Option<bool> {
     if x == y {
         Some(true)
     } else if let (Some(a), Some(b)) = (Gc::<Str>::exact(x), Gc::<Str>::exact(y)) {
+        // Two distinct interned strings differ.
+        if string::is_interned(a) && string::is_interned(b) {
+            return Some(false);
+        }
         string::eq_short(a, b)
     } else if (x.is_bigint() && y.is_bigint())
         || (int::js_object(x).is_some() && int::js_object(y).is_some())
@@ -1114,6 +1118,22 @@ pub mod hot {
         mask
     }
 
+    /// Whether `x` and `y` are equal under `JS_BR_CMP` flags `flags` when that comparison is an
+    /// equality and one operand is `undefined` or `null`: identity for `===`/`!==`, both
+    /// nullish for `==`/`!=` (no other value is loosely equal to either). `None` otherwise.
+    #[inline(always)]
+    fn nullish_equality(flags: u32, x: Value, y: Value) -> Option<bool> {
+        let nullish = |v: Value| v.is_none() || v.is_undefined();
+        if !nullish(x) && !nullish(y) {
+            return None;
+        }
+        match JS_OP_SEQ + ((flags & JS_BR_CMP_MAX) >> 1) {
+            JS_OP_SEQ | JS_OP_SNE => Some(x == y),
+            JS_OP_AEQ | JS_OP_ANE => Some(nullish(x) && nullish(y)),
+            _ => None,
+        }
+    }
+
     /// [`relation_mask`] of each relation.
     const BR_LESS: u64 = relation_mask(0);
     /// See [`BR_LESS`].
@@ -1176,7 +1196,8 @@ pub mod hot {
             hot_numbers(op, value, constant)
         } else {
             hot_numbers(op, constant, value)
-        };
+        }
+        .or_else(|| hot_strict_eq(op, value, constant));
         if let Some(result) = result {
             // SAFETY: consume the X word; A is a verified register.
             unsafe {
@@ -1186,6 +1207,29 @@ pub mod hot {
             return Ctl::Next;
         }
         Ctl::Exit(crate::slow::BAIL)
+    }
+
+    /// `===`/`!==` of two values that are not both numbers, decided without a call: the same
+    /// value, or `undefined`/`null` against another, or two distinct interned strings; `None`
+    /// for any other operator or pair.
+    #[inline(always)]
+    fn hot_strict_eq(op: u32, x: Value, y: Value) -> Option<Value> {
+        if op != JS_OP_SEQ && op != JS_OP_SNE {
+            return None;
+        }
+        let nullish = |v: Value| v.is_none() || v.is_undefined();
+        let equal = if x == y && !x.is_float() {
+            true
+        } else if nullish(x) || nullish(y) {
+            false
+        } else if let (Some(a), Some(b)) = (Gc::<Str>::exact(x), Gc::<Str>::exact(y))
+            && string::is_interned(a) && string::is_interned(b)
+        {
+            false
+        } else {
+            return None;
+        };
+        Some(Value::from_bool(equal == (op == JS_OP_SEQ)))
     }
 
     /// `op` on two numbers without a call: [`int_binop`] on two ints (an int sum checked first),
@@ -1287,6 +1331,9 @@ pub mod hot {
             } else {
                 BR_UNORDERED
             }
+        } else if let Some(equal) = nullish_equality(flags, x, y) {
+            // Only the equality comparisons get here, whose masks read "unordered" as unequal.
+            if equal { BR_EQUAL } else { BR_UNORDERED }
         } else {
             return Ctl::Exit(crate::slow::BAIL);
         };
