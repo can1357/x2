@@ -2,7 +2,7 @@
 
 use proc_macro2::{Span, TokenStream};
 use syn::parse::Parser;
-use syn::{Attribute, Error, Expr, ExprArray, ExprLit, ExprPath, Lit, LitInt, LitStr, Meta, Path, Token};
+use syn::{Attribute, Error, Expr, ExprArray, ExprLit, ExprPath, Ident, Lit, LitInt, LitStr, Meta, Path, Token};
 
 use crate::{Language, Policy};
 
@@ -24,7 +24,7 @@ impl Scope {
                 "expected `py`, `js`, `coerce`, `validate`, or for an open class `open`, `module`, `name`, `fields`, `extends`, `base`, `bases`, `metaclass`, `firstlineno` or `doc`"
             }
             Self::Member => {
-                "expected `py`, `js`, `coerce`, `validate`, or in an open class `alias`, `hidden`, `enumerable`, `class`, `setup`, `signature`, `attr`, `doc` or `same`"
+                "expected `py`, `js`, `coerce`, `validate`, or in an open class `alias`, `hidden`, `enumerable`, `class`, `setup`, `signature`, `attr`, `doc`, `same` or `leaf`"
             }
         }
     }
@@ -104,6 +104,10 @@ pub struct Options {
     /// `same = "__and__"`: a Python open class member binding, at its own position, the
     /// namespace entry an earlier member made (`__rand__ = __and__` later in a class body).
     pub same: Option<LitStr>,
+    /// `leaf` or `leaf(reads, writes, allocates, throws)`: a Python open class member whose
+    /// body runs no Python, inspects no frame and keeps the GIL, with those effects besides
+    /// its binder's (`MethodDef::as_leaf`).
+    pub leaf: Option<Vec<Ident>>,
 }
 
 /// One value per selected language.
@@ -139,7 +143,7 @@ impl Options {
                     scope == Scope::Member
                 }
                 "doc" => matches!(scope, Scope::Impl | Scope::Member),
-                "same" => scope == Scope::Member,
+                "same" | "leaf" => scope == Scope::Member,
                 _ => false,
             };
             if !known {
@@ -162,6 +166,7 @@ impl Options {
                 "attr" => options.attr,
                 "doc" => options.doc.is_some(),
                 "same" => options.same.is_some(),
+                "leaf" => options.leaf.is_some(),
                 "alias" => false,
                 "hidden" => options.hidden,
                 "enumerable" => options.enumerable,
@@ -220,6 +225,22 @@ impl Options {
                 "signature" => options.signature = Some(meta.value()?.parse()?),
                 "doc" => options.doc = Some(meta.value()?.parse()?),
                 "same" => options.same = Some(meta.value()?.parse()?),
+                "leaf" => {
+                    let mut effects = Vec::new();
+                    if meta.input.peek(syn::token::Paren) {
+                        meta.parse_nested_meta(|effect| {
+                            let Some(name) = effect.path.get_ident() else {
+                                return Err(effect.error("expected `reads`, `writes`, `allocates` or `throws`"));
+                            };
+                            if !matches!(name.to_string().as_str(), "reads" | "writes" | "allocates" | "throws") {
+                                return Err(effect.error("expected `reads`, `writes`, `allocates` or `throws`"));
+                            }
+                            effects.push(name.clone());
+                            Ok(())
+                        })?;
+                    }
+                    options.leaf = Some(effects);
+                }
                 "attr" => options.attr = true,
                 "alias" => options.aliases.push(meta.value()?.parse()?),
                 "hidden" => options.hidden = true,

@@ -752,6 +752,7 @@ struct Shape;
 #[native(py, open, module = "porttest", metaclass = "abc.ABCMeta")]
 impl Shape {
     /// The area: none.
+    #[native(leaf)]
     const fn area(_this: This) -> i32 {
         0
     }

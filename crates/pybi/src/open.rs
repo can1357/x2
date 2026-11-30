@@ -44,8 +44,8 @@ impl Member {
         if options.renames().py.is_some() || options.selected() == (true, false) {
             return fail("a JavaScript open class's members are JavaScript only");
         }
-        if options.signature.is_some() || options.attr || options.doc.is_some() {
-            return fail("`signature`, `attr` and `doc` belong to Python open classes");
+        if options.signature.is_some() || options.attr || options.doc.is_some() || options.same.is_some() || options.leaf.is_some() {
+            return fail("`signature`, `attr`, `doc`, `same` and `leaf` belong to Python open classes");
         }
         let role = match role {
             Some(Role::Constructor) if !params.this => {

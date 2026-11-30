@@ -214,6 +214,9 @@ struct Params {
     runtime: bool,
     fixed: Vec<(String, Conversion)>,
     rest: bool,
+    /// A fixed parameter other than `Value`, `Option<Value>` or a payload: its conversion may
+    /// run Python under the coercing policy.
+    converts: bool,
 }
 
 /// The `T` of `Option<T>`.
@@ -238,7 +241,7 @@ impl Params {
         if sig.asyncness.is_some() || sig.unsafety.is_some() || sig.abi.is_some() || !sig.generics.params.is_empty() || sig.variadic.is_some() {
             return Err(Error::new_spanned(sig, "a native entry requires a safe, synchronous, non-generic Rust function"));
         }
-        let mut params = Self { this: false, runtime: false, fixed: Vec::new(), rest: false };
+        let mut params = Self { this: false, runtime: false, fixed: Vec::new(), rest: false, converts: false };
         let count = sig.inputs.len();
         for (index, input) in sig.inputs.iter().enumerate() {
             let FnArg::Typed(arg) = input else {
@@ -274,8 +277,14 @@ impl Params {
                     }
                     _ => params.fixed.push((name, Conversion::Payload)),
                 },
-                ty if optional(ty).is_some() => params.fixed.push((name, Conversion::Optional)),
-                _ => params.fixed.push((name, Conversion::Value)),
+                ty => {
+                    let (inner, conversion) = match optional(ty) {
+                        Some(inner) => (inner, Conversion::Optional),
+                        None => (ty, Conversion::Value),
+                    };
+                    params.converts |= !named(inner, "Value");
+                    params.fixed.push((name, conversion));
+                }
             }
         }
         Ok(params)
@@ -334,6 +343,8 @@ struct Member {
     aliases: Vec<LitStr>,
     /// The earlier member a [`Kind::Same`] member binds again.
     same: Option<String>,
+    /// `leaf(...)`: the effects the body declares besides its binder's.
+    leaf: Option<Vec<Ident>>,
     doc: Option<String>,
     params: Params,
     signature: Signature,
@@ -363,7 +374,7 @@ impl Member {
             Some(Role::Setter) => Kind::Setter,
             Some(_) => unreachable!("`take` reads constructor, getter and setter only"),
             None if options.same.is_some() => {
-                let other = options.attr || options.class || options.signature.is_some() || options.doc.is_some();
+                let other = options.attr || options.class || options.signature.is_some() || options.doc.is_some() || options.leaf.is_some();
                 if params.this || params.runtime || !params.fixed.is_empty() || params.rest || other {
                     return fail("a `same` member is a name only: `fn alias() {}`, nothing else");
                 }
@@ -382,6 +393,13 @@ impl Member {
         };
         if (options.attr && kind != Kind::Attr) || (options.class && kind != Kind::ClassMethod) {
             return fail("`attr` and `class` mark one kind of member each");
+        }
+        if options.leaf.is_some() && kind == Kind::Attr {
+            return fail("an attribute is a value, not a call: it has no `leaf`");
+        }
+        // `allocates` and `throws` are the binder's own effects: always declared.
+        if options.leaf.is_some() && params.converts && matches!(options.policy.unwrap_or(policy), Policy::Coerce) {
+            return fail("a leaf runs no Python: take `Value`, `Option<Value>` or `&T` parameters, or `validate` them");
         }
         if options.doc.is_some() && matches!(kind, Kind::Attr | Kind::Setter) {
             return fail("an attribute has no `__doc__` of its own, and a property's is its getter's");
@@ -441,6 +459,7 @@ impl Member {
             name,
             aliases: options.aliases,
             same: options.same.as_ref().map(LitStr::value),
+            leaf: options.leaf.clone(),
             doc: options.doc.as_ref().map(LitStr::value).or_else(|| doc(&function.attrs)),
             params,
             signature,
@@ -536,13 +555,24 @@ impl Member {
     fn def(&self, ty: &Type, qualname: &str) -> TokenStream {
         let name = &self.name;
         let entry = self.entry(ty, qualname);
+        // The binder raises argument errors (allocating them) besides what the body declares.
+        let leaf = self.leaf.as_ref().map(|effects| {
+            let effects = effects.iter().map(|effect| match effect.to_string().as_str() {
+                "reads" => quote!(.union(::vm::binding::SigEffects::READS)),
+                "writes" => quote!(.union(::vm::binding::SigEffects::WRITES)),
+                _ => quote!(),
+            });
+            quote! {
+                .as_leaf(::vm::binding::SigEffects::ALLOCATES.union(::vm::binding::SigEffects::THROWS) #(#effects)*)
+            }
+        });
         let text = format!(
             "{name}{}\n--\n\n{}",
             self.signature.text_signature(!matches!(self.kind, Kind::Static)),
             self.doc.as_deref().unwrap_or_default()
         );
         let constructor = if self.kind == Kind::Static { quote!(static_method) } else { quote!(method) };
-        quote!(::vm::binding::MethodDef::#constructor(#name, #entry).with_doc(#text).with_any_receiver())
+        quote!(::vm::binding::MethodDef::#constructor(#name, #entry).with_doc(#text).with_any_receiver() #leaf)
     }
 
     /// `PY_<FUNCTION>`: the constant naming this member's definition.

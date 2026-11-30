@@ -743,6 +743,11 @@ pub struct MethodDef {
     /// positional arguments passes `Value::UNBOUND` as the receiver, so the body's binder
     /// reports the missing `self` (or takes it by keyword) as a Python function would.
     pub any_receiver: bool,
+    /// A leaf declaration ([`MethodDef::as_leaf`]): the boxed body runs no Python, inspects
+    /// no frame, does not release the GIL, and has at most these effects
+    /// ([`crate::SigEffects`]; never `CALLBACKS`). Compiled code then calls the boxed body
+    /// itself, as a call with those effects, instead of stepping the interpreter's `CALL`.
+    pub leaf: Option<crate::SigEffects>,
     /// Data for shared bodies ([`NativeFn::Foreign`], [`MethodKind::ForeignGetSet`]): the
     /// address of the C definition they run; 0 for every other definition.
     pub data: usize,
@@ -888,6 +893,7 @@ impl MethodDef {
             js_receiver: false,
             js_es5_init: false,
             any_receiver: false,
+            leaf: None,
             data: 0,
             js_length: None,
         }
@@ -1002,6 +1008,23 @@ impl MethodDef {
     pub const fn with_js_es5_init(mut self) -> Self {
         self.js_receiver = true;
         self.js_es5_init = true;
+        self
+    }
+
+    /// Declares the boxed body a leaf with at most `effects` ([`MethodDef::leaf`]): it runs
+    /// no Python (no conversion protocol such as `__index__`, `__eq__` or `__hash__` of an
+    /// argument, no callback), inspects no frame and keeps the GIL. A collection it causes
+    /// only queues finalizers, which run at the next safe point. A wrong declaration is a
+    /// miscompile.
+    ///
+    /// # Panics
+    /// At compile time, for `CALLBACKS`.
+    pub const fn as_leaf(mut self, effects: crate::SigEffects) -> Self {
+        assert!(
+            !effects.contains(crate::SigEffects::CALLBACKS),
+            "a leaf runs no guest code"
+        );
+        self.leaf = Some(effects);
         self
     }
 

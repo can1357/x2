@@ -131,8 +131,10 @@ impl Member {
             || options.signature.is_some()
             || options.attr
             || options.doc.is_some()
+            || options.same.is_some()
+            || options.leaf.is_some()
         {
-            return fail("`alias`, `hidden`, `enumerable`, `class`, `setup`, `signature`, `attr` and `doc` belong to open classes");
+            return fail("`alias`, `hidden`, `enumerable`, `class`, `setup`, `signature`, `attr`, `doc`, `same` and `leaf` belong to open classes");
         }
         if params.this && (!params.receiver || marked.is_some_and(|role| role != Role::Setter)) {
             return fail("in a sealed class, `this: This` follows `&self` in a method or setter: it names the payload's instance");

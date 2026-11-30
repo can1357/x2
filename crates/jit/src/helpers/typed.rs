@@ -256,10 +256,15 @@ const fn ret_abi(ret: SigRet) -> (IrType, RetAbi) {
 /// exception is checked by [`super::EXC_PENDING`] after the call). `None` for `THROWS` without
 /// a `Value` result, which the contract forbids.
 pub fn effects(sig: &NativeSig) -> Option<Effects> {
-    let has = |effect| sig.effects.contains(effect);
     if sig.throws() && sig.ret != SigRet::Value {
         return None;
     }
+    Some(call_effects(sig.effects))
+}
+
+/// The call effects declared effects `declared` map to, as [`effects`] maps a sig's.
+pub fn call_effects(declared: SigEffects) -> Effects {
+    let has = |effect| declared.contains(effect);
     let mut effects = Effects::PURE;
     if has(SigEffects::READS) {
         effects = effects.with(Effects::LOAD);
@@ -280,7 +285,40 @@ pub fn effects(sig: &NativeSig) -> Option<Effects> {
             .with(Effects::STORE)
             .with(Effects::LOAD);
     }
-    Some(effects)
+    effects
+}
+
+/// The argument list of a leaf row ([`leaf`]): the thread, the definition, the receiver, the
+/// argument count and two argument slots.
+const LEAF_ARGS: &[ArgKind] = &[
+    ArgKind::Thread,
+    ArgKind::Ptr,
+    ArgKind::Val,
+    ArgKind::I64,
+    ArgKind::Val,
+    ArgKind::Val,
+];
+
+/// The call id of the leaf row of `def` (`MethodDef::as_leaf`), registering it on first use:
+/// [`super::trace_leaf`] with `def`'s declared effects; its result is the body's `Value`
+/// (`Value::ERR` with the exception pending). `None` when `def` declares no leaf or the
+/// table is full.
+pub fn leaf(def: &'static MethodDef) -> Option<CallId> {
+    let declared = def.leaf?;
+    let table: &'static CallTable = &super::TABLE;
+    // A definition's address is aligned, so its leaf row's key differs from its sig row's.
+    let key = core::ptr::from_ref(def).addr() | 1;
+    table.register(key, |_| {
+        Some(CallInfo {
+            name: def.name,
+            addr: super::trace_leaf as *const () as usize,
+            args: LEAF_ARGS,
+            ret: IrType::VAL,
+            // A raised exception comes back as `Value::ERR` like any `RAISE` helper's.
+            effects: call_effects(declared),
+            result: RetAbi::Exact,
+        })
+    })
 }
 
 /// [`super::EXC_PENDING`].

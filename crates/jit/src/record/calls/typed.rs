@@ -127,6 +127,69 @@ pub(super) fn record(
     Ok(true)
 }
 
+/// The typed entry of `def` when it takes exactly `count` boxed values (`SigArg::Value`) and
+/// typed calls are on: the shape of a special method's typed entry, whose receiver and
+/// operands are objects.
+pub(super) fn takes_values(def: &MethodDef, count: usize) -> Option<&'static objects::NativeSig> {
+    let sig = def.sig?;
+    (!typed::disabled() && sig.args.len() == count && sig.args.iter().all(|&arg| arg == SigArg::Value))
+        .then_some(sig)
+}
+
+/// A native slot's typed entry called with `receiver` (guarded by its type, which pins the
+/// slot) and `args`, all boxed: `None` when `slot` is no method descriptor whose typed entry
+/// takes that many values, or when its effects include callbacks inside an inlined frame.
+///
+/// # Errors
+/// As [`Recorder::emit`].
+pub(super) fn slot(
+    rec: &mut Recorder,
+    slot: Value,
+    receiver: IrRef,
+    args: &[IrRef],
+) -> RecResult<Option<IrRef>> {
+    let Some(descr::NativeEntry::Unbound { def, .. }) = descr::native_entry(slot) else {
+        return Ok(None);
+    };
+    let Some(sig) = takes_values(def, args.len() + 1) else { return Ok(None) };
+    // A callback may inspect the stack: inlined frames exist only in the snapshot.
+    if sig.effects.contains(SigEffects::CALLBACKS) && rec.depth() != 0 {
+        return Ok(None);
+    }
+    let Some(id) = typed::native(def) else { return Ok(None) };
+    let function = rec.kobj(slot)?;
+    super::guard_definition(rec, function, def)?;
+    let mut refs = Vec::with_capacity(args.len() + 1);
+    refs.push(rec.boxed(receiver)?);
+    for &arg in args {
+        refs.push(rec.boxed(arg)?);
+    }
+    finish(rec, id, sig, &refs).map(Some)
+}
+
+/// Emits the typed call `id` of `sig` with `refs`: the callback check after it, and a void
+/// result as `None` (`undefined` in JS code).
+pub(super) fn finish(
+    rec: &mut Recorder,
+    id: crate::ir::CallId,
+    sig: &objects::NativeSig,
+    refs: &[IrRef],
+) -> RecResult<IrRef> {
+    let result = helpers::call(rec, id, refs)?;
+    if sig.effects.contains(SigEffects::CALLBACKS) {
+        // A callback's exception stays pending while the entry returns: it raises here.
+        helpers::call(rec, helpers::EXC_PENDING, &[])?;
+    }
+    if sig.ret != SigRet::Void {
+        return Ok(result);
+    }
+    if rec.code().has_flags(CodeFlags::JS) {
+        rec.kval(Value::UNDEFINED)
+    } else {
+        rec.kval(Value::NONE)
+    }
+}
+
 /// Whether `value` may be passed to a typed entry as `kind` without coercion
 /// (`objects::native_sig::SigArg`), as far as the trace converts it exactly: an integer kind
 /// takes an in-range int, or (unless the binding requires Python ints) an integral float

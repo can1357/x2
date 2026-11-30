@@ -496,6 +496,26 @@ pub fn receiver_fits(receiver_type: Gc<Type>, owner: Gc<Type>) -> bool {
     mro::is_subtype(receiver_type, owner)
 }
 
+/// Whether [`call_def`] runs `def`'s body for `count` positional arguments (it does not
+/// return `None` for that arity). Pure; for compiled code that fixes the arity of a call.
+pub const fn def_takes(def: &MethodDef, count: usize) -> bool {
+    let (MethodKind::Method(function)
+    | MethodKind::ClassMethod(function)
+    | MethodKind::StaticMethod(function)) = def.kind
+    else {
+        return false;
+    };
+    match function {
+        NativeFn::NoArgs(_) | NativeFn::NoArgsWithFrameOrigin(_) => count == 0,
+        NativeFn::OneArg(_) | NativeFn::OneArgWithFrameOrigin(_) => count == 1,
+        NativeFn::JsNoArgs(_) | NativeFn::JsOneArg(_) | NativeFn::JsTwoArgs(_) => true,
+        NativeFn::Positional { min, max, .. } | NativeFn::PositionalWithFrameOrigin { min, max, .. } => {
+            count >= min as usize && (max == NativeFn::VARARGS || count <= max as usize)
+        }
+        NativeFn::Keywords(_) | NativeFn::Foreign(_) => true,
+    }
+}
+
 /// Calls `def`'s body directly when the positional `args` fit its shape.
 ///
 /// Calls `def`'s body directly with `self_` and the positional `args` when the arguments fit its

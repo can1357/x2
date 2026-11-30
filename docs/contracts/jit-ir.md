@@ -2344,6 +2344,49 @@ the tier's allowed byte checked as after every native call. A failed check takes
 generic native call. A `CALL_NATIVE` of a method descriptor stays generic (its receiver is not
 guarded there).
 
+### 6.4 Leaf calls and native special methods (ADR 0223)
+
+**Leaves** (`MethodDef::as_leaf(effects)`, `record/calls/declared.rs`). A definition declared
+a leaf states that its boxed body runs no Python (no argument conversion protocol, no
+callback), inspects no frame and keeps the GIL, with at most the `SigEffects` given
+(`CALLBACKS` is refused at compile time). It gets one call-table row on first use
+(`helpers::typed::leaf`, keyed apart from its sig row): `trace_leaf(th, def, receiver, count,
+a0, a1)`, which runs `descr::call_def` on the boxed body, its effects mapped as a sig's
+(§6.3), its result `val` (`ERR` with the exception pending). At `CALL`/`CALL_METHOD` after the
+typed path declined, a native function or method descriptor whose definition is a leaf and
+takes the call's arity (`descr::def_takes`; at most 2 values after the receiver) is recorded
+as: the callee's identity and definition-word guards; a method descriptor's receiver type
+(`hdr.type` of an `obj`) unless the definition accepts any receiver; the receiver (a
+builtin's bound `self` as a constant) and the values boxed; the call; `ERRCHK` when it may
+raise. Nothing declines, so there is no `MISSING` guard: a leaf call is not a generic step and
+does not count toward `mostly fallback`.
+A wrong declaration is a miscompile: an undeclared write is reordered past loads, an
+undeclared allocation collects without the pc published.
+
+**Native slots.** `len()` and truth of an object of an immutable type (`calls::native_len`),
+and `x[k]` (`access::get_item`) of an object whose type slot is a native method descriptor,
+call the slot's typed entry when it takes the receiver and the key as `Value`s
+(`typed::takes_values`), else its leaf body, else its trace body (int keys only), after the
+receiver's type guard and the slot's definition-word guard. A boxed `__len__` result is
+unboxed to `int` under its guard.
+
+**Native special methods.** At a binary, in-place or value-producing comparison instruction
+with an instance operand whose first protocol step is not a Python method, the recorder asks
+`vm::dunder::native_operator_step` for the interpreter's first step that can act: the
+subclass-first reflected call, the in-place method, the forward call, then the reflected call
+(`number::operand_call`, `compare::compare_call`), passing over steps of an exact `bool`,
+`int`, `float` or `complex` receiver whose other operand is no `int`/`float`/`complex`
+instance (they return `NotImplemented` at once). When that step is a method descriptor or
+slot wrapper whose definition has a typed entry over two `Value`s (`CALLBACKS` only at inline
+depth 0) or a leaf body taking one argument, it guards both instance operands' type versions
+(which fix the step and its slot), the slot's definition word, and calls it with the step's
+receiver and argument in the step's order. A `Value` result is then guarded `NE
+NotImplemented` behind a declined snapshot before the instruction: the exit re-runs the
+instruction in the interpreter, which runs the protocol from the start (the reflected method,
+the fallback or the `TypeError`), and no side trace grows there (`site_allows_native`). A
+typed special method must therefore return `NotImplemented` before any effect; its typed
+entry receives exactly the boxed body's two values.
+
 ## 7. Backend interface
 
 ### 7.1 Registers

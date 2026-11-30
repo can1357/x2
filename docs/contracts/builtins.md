@@ -134,6 +134,12 @@ impl EventEmitter {
     positional-or-keyword. The text, receiver marked `$`, is `__text_signature__`, so
     `inspect.signature` of a bound method matches upstream. (The Clinic binder words errors
     as C functions do and is for natives standing for C functions.)
+  - `#[native(leaf)]` or `#[native(leaf(reads, writes))]` on a member declares its body a
+    leaf (`MethodDef::as_leaf`, ADR 0223): it runs no Python (no protocol call, no
+    conversion: its parameters are `Value`, `Option<Value>` or payloads, or `validate`d),
+    inspects no frame and keeps the GIL; `allocates` and `throws` (the binder's) are always
+    declared. Traces then call it directly instead of a generic step. A wrong declaration is
+    a miscompile.
   - Each member's definition is the constant `Type::PY_<FUNCTION>` (`PY___INIT__` for
     `fn __init__`), what `protocol::Found::is` compares.
 - **Protocol calls** (`binding::protocol`): Rust standing for Python source reads

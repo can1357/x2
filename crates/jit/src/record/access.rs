@@ -2774,10 +2774,10 @@ pub(super) fn get_item(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         .and_then(|dict| Some((dict, dict::lookup_fast(rt, dict, key)?)))
     else {
         let ty = rt.type_of(object);
-        if key.is_int()
-            && ty.version.get() != 0
+        // A trace body takes int keys; a typed entry over values or a leaf body takes any.
+        if ty.version.get() != 0
             && let Some(getter) = ty.slot(Slot::GetItem)
-            && calls::may_trace_native(rec, getter)
+            && (calls::has_direct_slot(getter, 1) || (key.is_int() && calls::may_trace_native(rec, getter)))
             && let Some(receiver) = heap_ref(rec, insn.b)?
         {
             guard_type_version(rec, receiver, ty.version.get())?;

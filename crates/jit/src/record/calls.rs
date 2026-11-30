@@ -47,6 +47,7 @@ use crate::helpers::{self, ir_ok};
 use crate::ir::ops::{FPM_CEIL, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, conv_mode};
 use crate::ir::{CallId, Field, IrOp, IrRef, IrType};
 
+mod declared;
 mod emit;
 mod intrinsic;
 mod js_leaf;
@@ -915,13 +916,43 @@ pub(super) fn direct_native(
     Ok(result)
 }
 
-/// A native slot fixed by a guard on `object`'s type version, `args[0]` the guarded receiver.
+/// Whether the native slot `slot` has a body compiled code calls directly with its receiver
+/// and `count` more boxed arguments: a typed entry taking values, or a leaf body.
+pub(super) fn has_direct_slot(slot: Value, count: usize) -> bool {
+    descr::native_def(slot).is_some_and(|def| {
+        typed::takes_values(def, count + 1).is_some() || declared::callable(def, count)
+    })
+}
+
+/// Whether the native slot `slot` can be called from a trace on its own: a direct body
+/// ([`has_direct_slot`]) taking `count` arguments after the receiver, or a trace body the
+/// site allows ([`may_trace_native`]).
+pub(super) fn may_call_slot(rec: &Recorder, slot: Value, count: usize) -> bool {
+    has_direct_slot(slot, count) || may_trace_native(rec, slot)
+}
+
+/// The direct body of the native slot `slot` called with `receiver` (guarded by its type)
+/// and `args`: its typed entry, else its leaf body; `None` when it has neither.
+fn direct_slot(rec: &mut Recorder, slot: Value, receiver: IrRef, args: &[IrRef]) -> RecResult<Option<IrRef>> {
+    if let Some(result) = typed::slot(rec, slot, receiver, args)? {
+        return Ok(Some(result));
+    }
+    declared::slot(rec, slot, receiver, args)
+}
+
+/// A native slot fixed by a guard on `object`'s type version, `args[0]` the guarded receiver:
+/// its direct body when it has one ([`has_direct_slot`]), else its trace body.
 pub(super) fn trace_slot(
     rec: &mut Recorder,
     slot: Value,
     object: Value,
     args: &[IrRef],
 ) -> RecResult<IrRef> {
+    if let [receiver, rest @ ..] = args
+        && let Some(result) = direct_slot(rec, slot, *receiver, rest)?
+    {
+        return Ok(result);
+    }
     let callee = rec.kobj(slot)?;
     if let Some(NativeEntry::Unbound { def, owner }) = descr::native_entry(slot)
         && let Some(body) = def.trace.as_ref()
@@ -949,6 +980,7 @@ pub(super) fn native_len(rt: &Rt, value: Value) -> Option<Value> {
     let len = ty.slot(Slot::Len)?;
     matches!(descr::native_entry(len), Some(NativeEntry::Unbound { def, .. }) if def.trace.is_some())
         .then_some(len)
+        .or_else(|| has_direct_slot(len, 0).then_some(len))
 }
 
 /// `len()` of the object in slot `slot` through [`native_len`]'s `len` (which
@@ -958,9 +990,18 @@ pub(super) fn emit_native_len(rec: &mut Recorder, slot: usize, len: Value) -> Re
     let value = rec.value(slot);
     let object = heap_ref(rec, slot)?.ok_or(Abort("len of an immediate"))?;
     guard_type_is(rec, object, runtime(rec).type_of(value))?;
-    let callee = rec.kobj(len)?;
-    let result = trace_native(rec, callee, IrRef::NONE, &[object])?;
-    rec.emit(IrOp::UNBOX, IrType::INT.guarded(), result.0, 0)
+    let result = if let Some(result) = direct_slot(rec, len, object, &[])? {
+        result
+    } else {
+        let callee = rec.kobj(len)?;
+        trace_native(rec, callee, IrRef::NONE, &[object])?
+    };
+    match rec.ty(result).base() {
+        // A narrow typed result is already an int.
+        IrType::INT => Ok(result),
+        IrType::VAL => rec.emit(IrOp::UNBOX, IrType::INT.guarded(), result.0, 0),
+        _ => Err(Abort("__len__ typed entry without an integer result")),
+    }
 }
 
 /// Enters an exact lock without a Python frame; contention takes the ordinary `with` path.
@@ -3419,7 +3460,7 @@ fn call_leaf(
         .filter(|&leaf| accepts(rec, leaf, &values[..count.min(3)], args.clone()))
         .filter(|&leaf| {
             leaf != Leaf::Len
-                || native_len(rt, values[0]).is_none_or(|len| may_trace_native(rec, len))
+                || native_len(rt, values[0]).is_none_or(|len| may_call_slot(rec, len, 0))
         });
     let Some(leaf) = leaf else {
         let callee = rec.value(callee_slot);
@@ -3531,7 +3572,10 @@ fn native_call(
     if callee_slot == original_slot && js_leaf::record(rec, insn, callee_slot, callee, args.clone())? {
         return Ok(true);
     }
-    typed::record(rec, insn, callee_slot, callee, def, owner, args)
+    if typed::record(rec, insn, callee_slot, callee, def, owner, args.clone())? {
+        return Ok(true);
+    }
+    declared::record(rec, insn, callee_slot, callee, entry, args)
 }
 
 /// Guard a native callable and its replaceable definition word, shared by inline and typed calls.
@@ -4264,7 +4308,7 @@ pub(super) fn binary_dunder(
 ) -> RecResult<bool> {
     let rt = runtime(rec);
     let Some(step) = vm::dunder::operator_step(rt, operator, a.value, b.value) else {
-        return Ok(false);
+        return native_operator(rec, insn, a, b, operator);
     };
     let a_ref = operand_guard(rec, a)?;
     let b_ref = operand_guard(rec, b)?;
@@ -4285,6 +4329,93 @@ pub(super) fn binary_dunder(
     };
     rec.push_above_frame(method, &[receiver, other], after)?;
     Ok(true)
+}
+
+/// `a <operator> b` when the interpreter's first protocol step is a native special method
+/// with a direct body ([`has_direct_slot`]: a typed entry over two values, or a leaf body),
+/// such as `datetime.__add__`: both operands' types guarded, which fixes the step (the
+/// subclass-first reflected call, the in-place method, the forward call or the reflected
+/// call, `vm::dunder::native_operator_step`) and the slot it reads, then the body called
+/// with the step's receiver and argument in its order. A result of `NotImplemented` leaves
+/// the trace before the instruction (a declined exit), and the interpreter runs the protocol
+/// from the start: a typed special method decides `NotImplemented` before any effect, so
+/// running that step again is unobservable. `Ok(false)` when the step has no direct body,
+/// an operand's type has no version, or an earlier exit of this site trained it away.
+fn native_operator(
+    rec: &mut Recorder,
+    insn: &Insn,
+    a: OperandRef,
+    b: OperandRef,
+    operator: vm::dunder::Operator,
+) -> RecResult<bool> {
+    let Some(result) = native_operator_call(rec, a, b, operator, false)? else { return Ok(false) };
+    rec.set(insn.a, result);
+    Ok(true)
+}
+
+/// The result of `a <operator> b` called as [`native_operator`] describes, without writing
+/// it; `None` (nothing emitted) when the step does not qualify. With `rerun`, only a step
+/// whose body neither writes nor calls back qualifies: a branch on the
+/// result exits before the instruction when the result is no `bool`, and the interpreter
+/// then calls the body again.
+pub(super) fn native_operator_call(
+    rec: &mut Recorder,
+    a: OperandRef,
+    b: OperandRef,
+    operator: vm::dunder::Operator,
+    rerun: bool,
+) -> RecResult<Option<IrRef>> {
+    use objects::SigEffects;
+    let rt = runtime(rec);
+    let Some(step) = vm::dunder::native_operator_step(rt, operator, a.value, b.value) else {
+        return Ok(None);
+    };
+    let typed = typed::takes_values(step.def, 2).filter(|sig| {
+        rec.depth() == 0 || !sig.effects.contains(objects::SigEffects::CALLBACKS)
+    });
+    if typed.is_none() && !declared::callable(step.def, 1) {
+        return Ok(None);
+    }
+    let effects = typed.map(|sig| sig.effects).or(step.def.leaf);
+    let repeatable = effects.is_some_and(|effects| {
+        !effects.contains(SigEffects::WRITES) && !effects.contains(SigEffects::CALLBACKS)
+    });
+    if rerun && !repeatable {
+        return Ok(None);
+    }
+    let unversioned = [a.value, b.value]
+        .into_iter()
+        .any(|value| value.kind() == Kind::Obj && rt.type_of(value).version.get() == 0);
+    if unversioned || !site_allows_native(rec) {
+        return Ok(None);
+    }
+    let a_ref = operand_guard(rec, a)?;
+    let b_ref = operand_guard(rec, b)?;
+    let (receiver, other) = if step.receiver == a.value && step.other == b.value {
+        (a_ref, b_ref)
+    } else if step.receiver == b.value && step.other == a.value {
+        (b_ref, a_ref)
+    } else {
+        return Err(Abort("native operator arguments"));
+    };
+    let result = direct_slot(rec, step.method, receiver, &[other])?
+        .ok_or(Abort("native operator without a direct body"))?;
+    if rec.ty(result).base() == IrType::VAL {
+        guard_implemented(rec, result)?;
+    }
+    Ok(Some(result))
+}
+
+/// Guards that the special method call `result` did not return `NotImplemented`, with a
+/// declined snapshot before the instruction (as [`Recorder::guard_accepted`]): the exit runs
+/// the whole protocol in the interpreter, and no side trace grows there.
+fn guard_implemented(rec: &mut Recorder, result: IrRef) -> RecResult<()> {
+    let not_implemented = kval(rec, Value::NOT_IMPLEMENTED)?;
+    rec.take_snapshot(rec.pc, crate::ir::snap::SNAP_DECLINED)?;
+    rec.needsnap = false;
+    rec.guard(IrOp::NE, result, not_implemented)?;
+    rec.needsnap = true;
+    Ok(())
 }
 
 /// The ref of operand `operand` with its type fixed: an instance (`obj`) unboxed if needed

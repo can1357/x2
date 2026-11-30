@@ -33,7 +33,7 @@ use crate::record::{
 fn truth(rec: &mut Recorder, slot: usize) -> RecResult<Option<Scratch>> {
     let value = rec.value(slot);
     if let Some(len) = calls::native_len(access::runtime(rec), value)
-        && calls::may_trace_native(rec, len)
+        && calls::may_call_slot(rec, len, 0)
     {
         // A native container (`collections.deque`): its length through the trace body.
         let len = calls::emit_native_len(rec, slot, len)?;
@@ -552,11 +552,60 @@ fn compare_branch(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             let (x, y) = flags.operands((x, vx), (y, vy));
             super::str_order::compare(rec, x, y, None)?
         }
-        _ => return generic::callg(rec, insn),
+        _ => match native_comparison(rec, insn, flags, constant)? {
+            Some(scratch) => scratch,
+            None => return generic::callg(rec, insn),
+        },
     };
     rec.scratch = scratch;
     rec.pending = Pending::Control;
     Ok(())
+}
+
+/// The outcome of a `BR_CMP_*` rich comparison with an instance operand whose first protocol
+/// step is a native special method with a direct body (`calls::native_operator_call`): the
+/// body called, a `NotImplemented` result leaving before the instruction, and the result
+/// guarded to be a `bool` (another result leaves before the instruction too, the interpreter
+/// calling the body again, so only a body without writes or callbacks qualifies), tested for
+/// truth. `None` (nothing emitted) when the comparison does not qualify.
+fn native_comparison(
+    rec: &mut Recorder,
+    insn: &Insn,
+    flags: CmpFlags,
+    constant: Option<Value>,
+) -> RecResult<Option<Scratch>> {
+    let Some(rich) = RichOp::from_cmp(flags.op()) else { return Ok(None) };
+    let vx = rec.value(insn.a);
+    let vy = constant.unwrap_or_else(|| rec.value(insn.b));
+    if vx.kind() != Kind::Obj && vy.kind() != Kind::Obj {
+        return Ok(None);
+    }
+    let x = calls::OperandRef { value: vx, r: rec.get(insn.a)? };
+    let y = calls::OperandRef {
+        value: vy,
+        r: match constant {
+            Some(value) => rec.constant(value)?,
+            None => rec.get(insn.b)?,
+        },
+    };
+    let (left, right) = flags.operands(x, y);
+    let operator = vm::dunder::Operator::Compare(rich);
+    let Some(result) = calls::native_operator_call(rec, left, right, operator, true)? else {
+        return Ok(None);
+    };
+    let result = if rec.ty(result).base() == IrType::BOOL {
+        result
+    } else {
+        // Another result's truth may run Python: the interpreter takes the instruction.
+        let boxed = rec.boxed(result)?;
+        rec.take_snapshot(rec.pc, crate::ir::snap::SNAP_DECLINED)?;
+        rec.needsnap = false;
+        let unboxed = rec.emit(IrOp::UNBOX, IrType::BOOL.guarded(), boxed.0, 0)?;
+        rec.needsnap = true;
+        unboxed
+    };
+    let int = rec.emit(IrOp::CONV, IrType::INT, result.0, conv_mode(IrType::BOOL, IrType::INT))?;
+    Ok(Some(Scratch { x: int, y: rec.kint(0)?, mode: Mode::Test }))
 }
 
 /// Records the observed outcome: the branch direction or the written result.
@@ -601,6 +650,10 @@ pub(super) fn after(rec: &mut Recorder, insn: &Insn, next: u32) -> RecResult<()>
                     if holds ^ distinct { IrOp::EQ } else { IrOp::NE }
                 }
                 Mode::Numeric { flt } => compare_guard(flags.op(), flt, holds),
+                // A special method's `bool` result (`native_comparison`).
+                Mode::Test => {
+                    if holds { IrOp::NE } else { IrOp::EQ }
+                }
                 _ => return Err(Abort("comparison without operands")),
             };
             branch_snapshot(rec, insn, taken)?;

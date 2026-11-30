@@ -12,6 +12,7 @@
 mod assemble;
 mod counters;
 pub(crate) mod dis_view;
+mod leaves;
 mod sigs;
 
 use std::fmt::{self, Write};
@@ -990,11 +991,14 @@ pub fn init(vm: &mut VmThread) -> PyResult<Value> {
     for definition in METHODS
         .iter()
         .chain(sigs::METHODS)
+        .chain(leaves::METHODS)
         .chain(assemble::PY)
         .chain(counters::PY)
     {
         crate::module::native(&mut vm.rt, module, definition)?;
     }
+    let leaf_box = leaves::install(vm)?;
+    crate::module::add(vm, module, "LeafBox", leaf_box)?;
     Ok(module)
 }
 

@@ -2935,6 +2935,35 @@ unsafe extern "C" fn trace_native_direct(
     body(rt, receiver, &args[..count], Value::NONE).map_or(Value::MISSING.to_bits(), to_abi)
 }
 
+/// The entry of a leaf definition's call-table row ([`typed::leaf`]): `def`'s boxed body
+/// with `receiver` and the first `count` of `a0`, `a1` (`MethodDef::as_leaf`). The recorder
+/// fixed an arity the body takes (`descr::def_takes`) and the receiver check, so the body
+/// always runs; its result or `Value::ERR` with the exception pending.
+///
+/// # Safety
+/// `th` is the executing trace's thread; `def` is a static definition pinned by a callee or
+/// slot guard and a definition guard; `count` is at most 2.
+pub(crate) unsafe extern "C" fn trace_leaf(
+    th: *mut Thread,
+    def: *const MethodDef,
+    receiver: Value,
+    count: usize,
+    a0: Value,
+    a1: Value,
+) -> u64 {
+    // SAFETY: the running thread and the static definition are guaranteed by the call site.
+    let (rt, def) = unsafe { (runtime(th), &*def) };
+    // A native-stack array: the conservative scan keeps the arguments alive.
+    let args = [a0, a1];
+    match descr::call_def(rt, def, receiver, &args[..count]) {
+        Some(result) => to_abi(result),
+        None => {
+            cold_path();
+            to_abi(Err(rt.raise(objects::Exc::SystemError, "a leaf call with an arity its body refuses")))
+        }
+    }
+}
+
 /// [`TRACE_FOREIGN`].
 ///
 /// # Safety

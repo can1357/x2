@@ -1014,6 +1014,17 @@ owners while HANDOFF's T3–T5 are open; schedule it after them.
    - Accept: loops over `zlib.crc32`, `binascii.hexlify`, `Struct.pack`, `operator.index`,
      `os.fspath`, `time.perf_counter` are compiled; call overhead ≤ 5 ns (13–16 ns for `CALLG`).
    - Effort M; risk medium (a wrong declaration is a miscompile).
+   - Status (awaiting build; ADR 0223): `MethodDef::as_leaf(SigEffects)` and its call-table
+     row (`helpers::typed::leaf`, the `trace_leaf` trampoline over the boxed body), recorded
+     at native calls after the typed path (`record/calls/declared.rs`). Also native special methods: operators whose first acting protocol step is a
+     native method with a typed entry over two `Value`s or a leaf body
+     (`vm::dunder::native_operator_step`), and native `__len__`/`__getitem__`, are called
+     directly under type guards; `NotImplemented` exits before the instruction. Tests:
+     `crates/cli/tests/jit_native_leaves.rs` over `_x2.leaf_check`/`leaf_pair`/`LeafBox`.
+     `#[native(py, open)]` members take `#[native(leaf)]`. The families of the acceptance
+     list are item 2's declarations (`operator.index` and `os.fspath` call `__index__` and
+     `__fspath__`, so only their exact-type paths can be leaves); the baseline tier keeps its
+     generic native call for leaves.
 2. **Declare the existing natives, by family, in order of use.** One commit per family; each
    native gets an intrinsic, a sig, a leaf declaration or a reason.
 

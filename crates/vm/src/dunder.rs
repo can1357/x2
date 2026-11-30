@@ -279,6 +279,69 @@ pub fn operator_step(rt: &Rt, operator: Operator, a: Value, b: Value) -> Option<
     })
 }
 
+/// The first protocol step of `a <operator> b` that can do something, when it is a native
+/// special method: a method descriptor or slot wrapper whose receiver check passes, with its
+/// definition, for compiled code that calls the definition's typed entry or leaf body
+/// directly. The step is the interpreter's own (the subclass-first reflected call, the
+/// in-place method, the forward call, the reflected call), fixed by the operands' types;
+/// steps of `int`, `float` and `complex` whose other operand is no number of theirs are
+/// passed over, as they return `NotImplemented` at once (`1 + box` reaches `box.__radd__`).
+/// `None` for a Python method (see [`operator_step`]), no candidate, or another kind of
+/// callable. Pure.
+pub fn native_operator_step(rt: &Rt, operator: Operator, a: Value, b: Value) -> Option<NativeOperatorStep> {
+    let mut after = None;
+    let call = loop {
+        let call = match operator {
+            Operator::Binary(op, form) => number::operand_call(rt, op, form, a, b, after),
+            Operator::Compare(op) => compare::compare_call(rt, a, b, op, after),
+        }?;
+        if !number_declines(rt, call.receiver, call.other) {
+            break call;
+        }
+        after = Some(call.stage);
+    };
+    let objects::descr::NativeEntry::Unbound { def, owner } = objects::descr::native_entry(call.method)? else {
+        return None;
+    };
+    let fits = def.any_receiver || objects::descr::receiver_fits(rt.type_of(call.receiver), owner);
+    fits.then_some(NativeOperatorStep {
+        method: call.method,
+        def,
+        receiver: call.receiver,
+        other: call.other,
+    })
+}
+
+/// Whether `receiver`'s special method certainly returns `NotImplemented` for `other` without
+/// doing anything: `receiver` is an exact `bool`, `int`, `float` or `complex`, whose number
+/// and comparison methods take only instances of those, and `other` is none of them.
+fn number_declines(rt: &Rt, receiver: Value, other: Value) -> bool {
+    let builtins = [BuiltinType::Bool, BuiltinType::Int, BuiltinType::Float, BuiltinType::Complex];
+    let exact = rt.type_of(receiver);
+    if !builtins.iter().any(|&builtin| exact == rt.ty(builtin)) {
+        return false;
+    }
+    let other = rt.type_of(other);
+    ![BuiltinType::Int, BuiltinType::Float, BuiltinType::Complex]
+        .iter()
+        .any(|&number| objects::mro::is_subtype(other, rt.ty(number)))
+}
+
+/// A native special method call that starts an operator ([`native_operator_step`]):
+/// `method(receiver, other)`, whose result is the instruction's unless it is
+/// `NotImplemented` (then the protocol goes on with the next candidate).
+#[derive(Clone, Copy, Debug)]
+pub struct NativeOperatorStep {
+    /// The slot entry (a method descriptor or slot wrapper).
+    pub method: Value,
+    /// Its definition.
+    pub def: &'static objects::MethodDef,
+    /// Its receiver.
+    pub receiver: Value,
+    /// Its argument.
+    pub other: Value,
+}
+
 /// A Python special method call that starts an operator ([`operator_step`]).
 #[derive(Clone, Copy, Debug)]
 pub struct OperatorStep {
