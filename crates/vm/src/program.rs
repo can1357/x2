@@ -2603,6 +2603,13 @@ impl BuildTree {
         if published.is_dir() {
             return Some(published);
         }
+        // The build that compiled this very crate put them in its `OUT_DIR`: one `stat`
+        // instead of listing `<profile>/build`. A path compiled in by another tree (a moved
+        // target directory) is not this tree's and falls back to the search.
+        let own = Path::new(env!("OUT_DIR")).join("lib-dynload");
+        if own.starts_with(&self.profile) && own.is_dir() {
+            return Some(own);
+        }
         let mut units = Vec::new();
         for entry in fs::read_dir(self.profile.join("build")).ok()?.flatten() {
             let name = entry.file_name();
@@ -3281,7 +3288,7 @@ fn run_script(vm: &mut VmThread, path: &str, inspect: bool) -> u8 {
         // Bun runs its entry point under its real path (`/var/…` is `/private/var/…` on
         // macOS): the code's file name, so stack frames, `import.meta`, `__filename`, the
         // module registry and `process.argv[1]` (`sys.argv[0]`) agree.
-        let real = fs::canonicalize(path).ok().and_then(|real| real.to_str().map(str::to_owned));
+        let real = crate::js_runtime::real_path(path);
         let path = real.as_deref().unwrap_or(path);
         return finish(vm, inspect, |vm| {
             set_script_argv(vm, path)?;

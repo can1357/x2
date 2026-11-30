@@ -24,6 +24,7 @@
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 import { invalidArgType, invalidArgValue, outOfRange } from "internal:errors";
+import { NumberIsInteger } from "internal:primordials";
 
 export function isInt32(value: unknown): boolean {
 	return value === ((value as number) | 0);
@@ -36,19 +37,19 @@ export function isUint32(value: unknown): boolean {
 /** Integer in `[min, max]` (safe-integer range by default). */
 export function validateInteger(value: unknown, name: string, min = Number.MIN_SAFE_INTEGER, max = Number.MAX_SAFE_INTEGER): void {
 	if (typeof value !== "number") throw invalidArgType(name, "number", value);
-	if (!Number.isInteger(value)) throw outOfRange(name, "an integer", value);
+	if (!NumberIsInteger(value)) throw outOfRange(name, "an integer", value);
 	if (value < min || value > max) throw outOfRange(name, `>= ${min} && <= ${max}`, value);
 }
 
 export function validateInt32(value: unknown, name: string, min = -2147483648, max = 2147483647): void {
 	if (typeof value !== "number") throw invalidArgType(name, "number", value);
-	if (!Number.isInteger(value)) throw outOfRange(name, "an integer", value);
+	if (!NumberIsInteger(value)) throw outOfRange(name, "an integer", value);
 	if (value < min || value > max) throw outOfRange(name, `>= ${min} && <= ${max}`, value);
 }
 
 export function validateUint32(value: unknown, name: string, positive = false): void {
 	if (typeof value !== "number") throw invalidArgType(name, "number", value);
-	if (!Number.isInteger(value)) throw outOfRange(name, "an integer", value);
+	if (!NumberIsInteger(value)) throw outOfRange(name, "an integer", value);
 	const min = positive ? 1 : 0;
 	const max = 4294967295;
 	if (value < min || value > max) throw outOfRange(name, `>= ${min} && <= ${max}`, value);

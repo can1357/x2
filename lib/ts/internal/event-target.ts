@@ -1,5 +1,6 @@
 import { EventEmitter } from "internal:node/events";
-import { inspect } from "internal:util/inspect";
+import * as natives from "internal:modules";
+import { ObjectDefineProperty, SymbolCtor } from "internal:primordials";
 
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
 type Dynamic = any;
@@ -180,9 +181,10 @@ export function defineEventHandlers(
     types: readonly string[],
     targetOf: (self: Dynamic) => EventTarget = self => self,
 ): void {
-    for (const type of types) {
-        const key = Symbol(`on${type}`);
-        Object.defineProperty(object, `on${type}`, {
+    for (let i = 0; i < types.length; i++) {
+        const type = types[i];
+        const key = SymbolCtor(`on${type}`);
+        ObjectDefineProperty(object, `on${type}`, {
             configurable: true,
             get(this: Dynamic) { return (targetOf(this) as Dynamic)[key] ?? null; },
             set(this: Dynamic, handler: unknown) {
@@ -258,6 +260,9 @@ export class EventTarget {
         const max = self[kMaxEventTargetListeners];
         if (!(max > 0) || size <= max || self[kMaxEventTargetListenersWarned]) return;
         self[kMaxEventTargetListenersWarned] = true;
+        // `internal:util/inspect` loads only for the warning: `node:events` (and with it every
+        // `process`) imports this module.
+        const { inspect } = natives.builtin("internal:util/inspect");
         const warning: Dynamic = new Error(
             `Possible EventTarget memory leak detected. ${size} ${type} listeners added to ${inspect(this, { depth: -1 })}. ` +
                 `MaxListeners is ${max}. Use events.setMaxListeners() to increase limit`,
@@ -424,14 +429,17 @@ export class AbortController {
 
 // The phase constants are frozen, enumerable members of `Event` and its prototype, and each
 // interface brands its instances with its name (WebIDL, as Node's `event_target.js` defines them).
-for (const [name, value] of [["NONE", 0], ["CAPTURING_PHASE", 1], ["AT_TARGET", 2], ["BUBBLING_PHASE", 3]] as const) {
-    for (const target of [Event, Event.prototype]) {
-        Object.defineProperty(target, name, { value, writable: false, enumerable: true, configurable: false });
-    }
+const phases = [["NONE", 0], ["CAPTURING_PHASE", 1], ["AT_TARGET", 2], ["BUBBLING_PHASE", 3]] as const;
+for (let i = 0; i < phases.length; i++) {
+    const name = phases[i][0];
+    const value = phases[i][1];
+    ObjectDefineProperty(Event, name, { value, writable: false, enumerable: true, configurable: false });
+    ObjectDefineProperty(Event.prototype, name, { value, writable: false, enumerable: true, configurable: false });
 }
-for (const [constructor, tag] of [
+const brands = [
     [Event, "Event"], [CustomEvent, "CustomEvent"], [EventTarget, "EventTarget"],
     [AbortSignal, "AbortSignal"], [AbortController, "AbortController"],
-] as const) {
-    Object.defineProperty(constructor.prototype, Symbol.toStringTag, { value: tag, writable: false, enumerable: false, configurable: true });
+] as const;
+for (let i = 0; i < brands.length; i++) {
+    ObjectDefineProperty(brands[i][0].prototype, Symbol.toStringTag, { value: brands[i][1], writable: false, enumerable: false, configurable: true });
 }

@@ -243,6 +243,14 @@ pub(crate) fn canonical(path: &str) -> String {
     Probes::default().file(path).or_else(|| canonical_existing(path)).unwrap_or_else(|| path.to_owned())
 }
 
+/// `realpath(path)` as UTF-8 text, `None` when it fails or is not UTF-8; on macOS an absolute
+/// path the kernel confirms as spelled is returned in one lookup ([`type_and_spelling`]).
+pub(crate) fn real_path(path: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if matches!(type_and_spelling(path.as_bytes()), Some((_, true))) { return Some(path.to_owned()); }
+    fs::canonicalize(path).ok().and_then(|real| real.to_str().map(str::to_owned))
+}
+
 fn canonical_existing(path: &str) -> Option<String> {
     #[cfg(target_os = "macos")]
     if matches!(type_and_spelling(path.as_bytes()), Some((_, true))) { return Some(path.to_owned()); }

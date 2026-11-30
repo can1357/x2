@@ -82,6 +82,36 @@ programs never use:
      mapped `__LINKEDIT`; on Linux, where the overlay is not mapped, by a byte of read-only data
      (`standalone::elf::MARK`) that `standalone::write` sets in each image it writes, at the file
      offset its `PT_LOAD` segment gives.
+7. **Node's `process` and `Buffer` are host globals that load on first use** (`lazy_globals`),
+   instead of `internal:bootstrap/node` loading `node:process` and `node:buffer` for every JS
+   program (the module is gone). They keep what the bootstrap gave them, which are Bun's
+   attributes too: writable, enumerable, configurable data properties, listed right after the
+   language's globals (`lazy_globals::order_reserved`, from the keys present when they were
+   reserved) whether loaded or not and whatever loaded first, until deleted; `for … in` and
+   `Object.defineProperty` see host globals not loaded yet as existing properties. A child
+   given an IPC channel (`NODE_CHANNEL_FD`) still loads `process` at start-up, which sets the
+   channel up. `node:process` loads `node:buffer` only to write a string in a non-UTF-8
+   encoding, and `internal:errors` and `internal:event-target` load `internal:util/inspect`
+   only to format a value into a message. These modules used to load before any program code;
+   now their first load can follow a program that replaced `Object.defineProperty`,
+   `Symbol.for` or a prototype method. What they call while loading comes from
+   `internal:primordials`, which the runtime loads at start-up (Node's primordials): the
+   realm's own intrinsics, captured before program code runs. Their top-level loops index
+   arrays instead of iterating them, which would consult `Array.prototype[Symbol.iterator]`.
+   The fixture `js_globals/late_library_intrinsics.js` records every intrinsic call library
+   code makes while they load.
+8. **Smaller start-up costs of every script.**
+   - `posix.environ` is built from the process environment without an intermediate copy.
+   - A build-tree binary finds its C modules in its own `vm` crate's `OUT_DIR` (one `stat`)
+     before listing `<profile>/build` (`BuildTree::dynload`).
+   - A JS main's real path is confirmed with one `getattrlist` on macOS when it is spelled as
+     the kernel spells it (`js_runtime::real_path`) instead of `realpath` walking each
+     component.
+   - The script path's importer check (`python DIR`, `python app.zip`) answers "not a zip
+     file" without creating the `ImportError` the zip hook raises.
+   - Not done: a Python main's heap teardown at exit (≈0.025 ms of releases whose native drops
+     have effects, such as SQLite closing its WAL files, and ≈0.02 ms of unmapping) and the
+     crash handler's installation (≈0.1–0.2 M instructions, within measurement noise).
 
 ## Consequences
 
@@ -96,3 +126,6 @@ programs never use:
   to a non-x2 process that started less than a second ago reports the failure up to a second
   later.
 - Subinterpreters other than JS workers still import `site` at creation.
+- A JS program that never touches `process` or `Buffer` loads neither `node:process` nor
+  `node:buffer`; `for … in` over the global object now also yields the other enumerable host
+  globals not loaded yet (`Bun`, `BuildMessage`), as `Object.keys` already did.

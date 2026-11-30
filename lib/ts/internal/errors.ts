@@ -34,11 +34,22 @@
 import { OSError } from "py:builtins";
 import * as errno from "py:errno";
 import * as posix from "py:posix";
-import { getConstructorName, inspect } from "internal:util/inspect";
+import type * as Inspect from "internal:util/inspect";
+import * as natives from "internal:modules";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
 type Dynamic = any;
+
+/** `internal:util/inspect`, loaded when an error message first shows a value: the module
+ * graph every Node module imports through `internal:errors` does not need it at start-up. */
+let inspectModule: typeof Inspect.default | undefined;
+function inspect(value: unknown, options?: Dynamic): string {
+	return (inspectModule ??= natives.builtin("internal:util/inspect")).inspect(value, options);
+}
+function getConstructorName(value: unknown): string | null {
+	return (inspectModule ??= natives.builtin("internal:util/inspect")).getConstructorName(value);
+}
 
 type ErrorBase = new (message?: string) => Error;
 

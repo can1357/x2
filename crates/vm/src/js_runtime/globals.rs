@@ -1400,6 +1400,11 @@ fn object_set_prototype_of(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Va
 /// Defines a property without running an existing setter.
 fn define(rt: &mut Rt, obj: Value, key: Value, descriptor: Value) -> PyResult<()> {
     let key = properties::key(rt, key)?;
+    // A host global not loaded yet is an existing property (as Bun's are): the definition
+    // validates against and changes it.
+    if super::lazy_globals::pending(rt, obj, key) {
+        super::lazy_globals::resolve(rt, obj, key)?;
+    }
     if !proxy::define_own_property(rt, obj, key, descriptor)? {
         return Err(type_error(rt, "Cannot define property"));
     }

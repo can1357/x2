@@ -28,6 +28,7 @@ import {
 	viewBytes,
 } from "internal:webstreams/util";
 import type * as Readable from "internal:webstreams/readable";
+import { ObjectDefineProperty, SymbolFor } from "internal:primordials";
 
 // ---------------------------------------------------------------------------------------
 // Stores.
@@ -154,11 +155,11 @@ export function isBlob(value: unknown): value is Blob {
 }
 
 const CREATE = Symbol("create");
-const FILE_REFERENCE = Symbol.for("x2.bun.file.reference");
+const FILE_REFERENCE = SymbolFor("x2.bun.file.reference");
 
 function attachFileReference(object: Blob, internal: BlobInternal): void {
 	const reference = internal.parts.length === 1 ? internal.parts[0].store.reference : undefined;
-	if (reference !== undefined) Object.defineProperty(object, FILE_REFERENCE, { value: reference });
+	if (reference !== undefined) ObjectDefineProperty(object, FILE_REFERENCE, { value: reference });
 }
 
 /**
@@ -593,8 +594,8 @@ export const File = function File(this: unknown, fileBits: Dynamic, fileName: Dy
 	return new Blob(CREATE, internal);
 } as unknown as { new (fileBits: Dynamic, fileName: Dynamic, options?: Dynamic): Blob; prototype: Blob };
 
-Object.defineProperty(File, "prototype", { value: Blob.prototype, writable: false, enumerable: false, configurable: false });
-Object.defineProperty(File, Symbol.hasInstance, {
+ObjectDefineProperty(File, "prototype", { value: Blob.prototype, writable: false, enumerable: false, configurable: false });
+ObjectDefineProperty(File, Symbol.hasInstance, {
 	value: function (value: unknown): boolean {
 		const blob = blobOf(value);
 		return blob !== undefined && blob.isFile;
@@ -620,7 +621,7 @@ setLength(File, 2);
 		descriptor.configurable = false;
 	});
 	redefineInOrder(proto, ["constructor"], () => {});
-	Object.defineProperty(proto, Symbol.toStringTag, { value: "Blob", writable: false, enumerable: false, configurable: true });
+	ObjectDefineProperty(proto, Symbol.toStringTag, { value: "Blob", writable: false, enumerable: false, configurable: true });
 }
 
 // `structuredClone` copies a blob (or file) as a new object over the same immutable stores.

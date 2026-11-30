@@ -32,6 +32,7 @@ import { AbortError, invalidArgType } from "internal:errors";
 import { eventTargetListeners, isEventTarget } from "internal:event-target";
 import { EventEmitter, kErrorMonitor } from "internal:node/events";
 import { validateAbortSignal, validateFunction, validateInteger, validateNumber, validateObject } from "internal:validators";
+import { SymbolFor } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -39,7 +40,7 @@ type Dynamic = any;
 type Listener = (...args: Dynamic[]) => unknown;
 type EventName = string | symbol;
 
-const kRejection: symbol = Symbol.for("nodejs.rejection");
+const kRejection: symbol = SymbolFor("nodejs.rejection");
 const kMaxEventTargetListeners: symbol = EventEmitter.kMaxEventTargetListeners;
 const kMaxEventTargetListenersWarned: symbol = EventEmitter.kMaxEventTargetListenersWarned;
 

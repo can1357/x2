@@ -1047,6 +1047,7 @@ fn ordinary_own_keys(rt: &mut Rt, object: Value) -> PyResult<Gc<List>> {
                 let name = list::item_at(pending, index).expect("pending global");
                 list::insert(rt, out, (strings + index) as isize, name)?;
             }
+            super::lazy_globals::order_reserved(rt, object, out, strings + list::len(pending))?;
             return Ok(out);
         }
         let out = super::string_keys(rt, object, false)?;

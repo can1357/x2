@@ -3,6 +3,7 @@ import * as codec from "internal:buffer";
 import { Blob } from "internal:blob";
 import { codedError, invalidArgType } from "internal:errors";
 import { addNumericMethods } from "internal:buffer-numbers";
+import { ObjectDefineProperty, SymbolFor } from "internal:primordials";
 
 type Encoding = "utf8" | "utf16le" | "latin1" | "ascii" | "hex" | "base64" | "base64url";
 
@@ -223,7 +224,7 @@ export const INSPECT_MAX_BYTES = 50;
 
 // `<Buffer 68 69>`: how Bun's console and `util.inspect` print a Buffer (`inspect.custom`),
 // its bytes in hex, then its own named properties.
-Object.defineProperty(Buffer.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+ObjectDefineProperty(Buffer.prototype, SymbolFor("nodejs.util.inspect.custom"), {
     value: function inspect(this: Buffer, _depth?: unknown, options?: unknown, inspectValue?: unknown): string {
         const shown = Math.min(INSPECT_MAX_BYTES, this.length);
         let text = "";

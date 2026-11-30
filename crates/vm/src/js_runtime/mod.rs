@@ -7,10 +7,10 @@
 //! `RegExp`) are registered under [`TypeKey`]s. No Python builtin type or the Python
 //! `builtins` module gains a single attribute.
 //!
-//! [`ensure_installed`] builds all of it lazily, on the first TS/JS script or import, then
-//! runs the self-hosted `internal:bootstrap/node`, which adds Node's `process`, `Buffer` and
-//! `global`. CommonJS files bind `require` and the other wrapper names themselves
-//! (`commonjs`).
+//! [`ensure_installed`] builds all of it lazily, on the first TS/JS script or import. Node's
+//! `process` and `Buffer` are host globals that load their modules on first use
+//! (`lazy_globals`), listed where Node's bootstrap used to define them. CommonJS files bind
+//! `require` and the other wrapper names themselves (`commonjs`).
 
 mod class_prototype;
 mod arguments;
@@ -233,6 +233,7 @@ pub fn ordinary_symbol_key(rt: &Rt, key: Value) -> bool {
 }
 pub use napi_hooks::{NapiHooks, addons_disabled, napi_hooks, set_addons_disabled, set_napi_hooks};
 pub(crate) use resolve::enable_stream_iter;
+pub(crate) use dirs::real_path;
 pub(crate) use class_prototype::{getter_function, mark_class, ordinary_getter, super_get};
 
 pub(crate) use ops_helpers::is_primitive;
@@ -420,9 +421,19 @@ pub fn ensure_installed(vm: &mut VmThread) -> PyResult<()> {
     // collection the 2 MiB budget would run on them.
     vm.rt.heap_mut().set_startup_nursery(8 << 20);
     install_language(vm)?;
-    // Node's globals (`process`, `Buffer`, `global`) are self-hosted; their modules run with
-    // the globals above.
-    library::load(vm, "internal:bootstrap/node")?;
+    // The intrinsics library modules use when they first load after program code, which may
+    // have replaced the globals (Node's primordials), captured before any program code runs.
+    library::load(vm, "internal:primordials")?;
+    // Node's `process` and `Buffer` load their modules on first use, listed in the globals
+    // after the language's own.
+    lazy_globals::reserve_node_globals(vm)?;
+    // A child that `child_process` gave an IPC channel sets it up at start-up, as `process`
+    // does when it loads (`setupChannel`), whether the program reads `process` or not.
+    if std::env::var_os("NODE_CHANNEL_FD").is_some() {
+        let globals = vm.state(&JS_BUILTINS_KEY);
+        let key = name(&mut vm.rt, "process")?;
+        lazy_globals::resolve(&mut vm.rt, globals, key)?;
+    }
     Ok(())
 }
 

@@ -1298,6 +1298,7 @@ fn enumerate(rt: &mut Rt, source: Value) -> PyResult<Value> {
         && source != base.value(rt)
         && !rt.heap().alloc_observed()
         && state_rt(rt, &OBJECT_KEYS_VERSION) == int_value(i64::from(base.keys_version.get()))
+        && !super::lazy_globals::is_global(rt, source)
     {
         // An exact dictionary without metadata inherits the default prototype, whose
         // unchanged keys are all non-enumerable. No layer of this walk can run JS.
@@ -1497,8 +1498,25 @@ fn snapshot_keys(rt: &mut Rt, state: Value, source: Value, storage: Gc<Dict>) ->
         }
         keys.push((index_key(key), key));
     }
-    // All raw values are rooted by the source dict, and nothing invokes user code until
-    // the snapshot is a GC-managed tuple. The insertion order of nonindices is stable.
+    if super::lazy_globals::is_global(rt, source) {
+        // The global object's host globals not loaded yet are enumerated too, and Node's
+        // `process` and `Buffer` keep their place, as its own keys list them.
+        keys = abi::rooted(rt, 1, |rt, roots| {
+            let names = list::with_capacity(rt, keys.len())?;
+            roots.set(0, names.value(rt));
+            for &(_, key) in &keys {
+                list::append(rt, names, key)?;
+            }
+            super::lazy_globals::append_names(rt, source, names, true)?;
+            Ok((0..list::len(names))
+                .filter_map(|index| list::item_at(names, index))
+                .map(|key| (index_key(key), key))
+                .collect::<Vec<_>>())
+        })?;
+    }
+    // All raw values are rooted by the source dict (pending host globals' names are
+    // interned), and nothing invokes user code until the snapshot is a GC-managed
+    // tuple. The insertion order of nonindices is stable.
     keys.sort_by_key(|&(index, _)| index.unwrap_or(u32::MAX));
     let out = tuple::new_uninitialized(rt, keys.len())?;
     for (index, (_, key)) in keys.into_iter().enumerate() {
@@ -1635,6 +1653,7 @@ fn enum_next_fast(rt: &mut Rt, state: Value) -> Option<PyResult<Value>> {
             if !owns_candidate
                 && let Some(storage) = Gc::<Dict>::downcast(storage)
                 && !dict::contains(rt, storage, candidate)?
+                && !super::lazy_globals::pending(rt, storage.value(rt), candidate)
             {
                 continue;
             }
@@ -1730,6 +1749,7 @@ fn enum_next(rt: &mut Rt, state: Value) -> PyResult<Option<Value>> {
             if !owns_candidate
                 && let Some(storage) = Gc::<Dict>::downcast(storage)
                 && !dict::contains(rt, storage, candidate)?
+                && !super::lazy_globals::pending(rt, storage.value(rt), candidate)
             {
                 continue;
             }

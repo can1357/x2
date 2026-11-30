@@ -1771,6 +1771,10 @@ fn path_importer(vm: &mut VmThread, entry: Value) -> PyResult<Value> {
         let name = text(key).expect("path string");
         if Path::new(&name).is_dir() {
             default_file_finder(vm, key)?
+        } else if !is_zip_archive(&name) {
+            // What the zip hook's `ImportError` would leave, without making one: every
+            // script's start asks this of its own path.
+            Value::NONE
         } else {
             match zip_path_hook(&mut vm.rt, Value::NONE, key) {
                 Ok(finder) => finder,
@@ -2083,17 +2087,7 @@ static ZIP_PATH_HOOK: MethodDef =
 /// the script path has an importer).
 fn zip_path_hook(rt: &mut Rt, _capture: Value, path: Value) -> PyResult<Value> {
     if let Some(path_text) = text(path) {
-        let mut prefix = Path::new(&path_text);
-        let is_archive = loop {
-            match std::fs::metadata(prefix) {
-                Ok(metadata) => break metadata.is_file() && may_be_zip(prefix),
-                Err(_) => match prefix.parent() {
-                    Some(parent) => prefix = parent,
-                    None => break false,
-                },
-            }
-        };
-        if !is_archive {
+        if !is_zip_archive(&path_text) {
             let _ = rt.raise(Exc::ImportError, "not a Zip file");
             let exception = rt.take_exception();
             set_attr(rt, exception, "path", path)?;
@@ -2106,6 +2100,21 @@ fn zip_path_hook(rt: &mut Rt, _capture: Value, path: Value) -> PyResult<Value> {
     let class = get_attr(&mut vm.rt, module, "zipimporter")?;
     object_call::call(&mut vm.rt, class, &[path], Value::NONE)
 }
+/// Whether `zipimporter(path)` may accept `path`: its first existing prefix is a file that
+/// [`may_be_zip`].
+fn is_zip_archive(path: &str) -> bool {
+    let mut prefix = Path::new(path);
+    loop {
+        match std::fs::metadata(prefix) {
+            Ok(metadata) => return metadata.is_file() && may_be_zip(prefix),
+            Err(_) => match prefix.parent() {
+                Some(parent) => prefix = parent,
+                None => return false,
+            },
+        }
+    }
+}
+
 /// False when the file at `path` certainly holds no zip end-of-central-directory signature in
 /// the window zipimport searches (its last 22 + 65535 bytes); unreadable files count as
 /// possible archives so zipimport reports them.

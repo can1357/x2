@@ -56,6 +56,7 @@ import {
 	isPromise,
 	isSetIterator,
 } from "node:util/types";
+import { ObjectDefineProperty, SymbolFor } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -79,7 +80,7 @@ export interface InspectOptions {
 const SymbolCtor: Dynamic = typeof (globalThis as Dynamic).Symbol === "function" ? (globalThis as Dynamic).Symbol : undefined;
 
 /** `Symbol.for("nodejs.util.inspect.custom")`, or `undefined` while the runtime has no Symbol. */
-export const customInspectSymbol: Dynamic = SymbolCtor === undefined ? undefined : SymbolCtor.for("nodejs.util.inspect.custom");
+export const customInspectSymbol: Dynamic = SymbolCtor === undefined ? undefined : SymbolFor("nodejs.util.inspect.custom");
 
 export const inspectDefaultOptions: InspectOptions = {
 	showHidden: false,
@@ -172,7 +173,7 @@ export const colors: { [name: string]: number[] } = {
 };
 
 // Node's aliases: own, non-enumerable entries listed after the canonical names.
-for (const [alias, target] of [
+const colorAliases: readonly (readonly [string, string])[] = [
 	["grey", "gray"],
 	["blackBright", "gray"],
 	["bgGrey", "bgGray"],
@@ -185,8 +186,10 @@ for (const [alias, target] of [
 	["swapColors", "inverse"],
 	["swapcolors", "inverse"],
 	["doubleUnderline", "doubleunderline"],
-]) {
-	Object.defineProperty(colors, alias, { value: colors[target], writable: true, configurable: true, enumerable: false });
+];
+for (let i = 0; i < colorAliases.length; i++) {
+	const alias = colorAliases[i][0];
+	ObjectDefineProperty(colors, alias, { value: colors[colorAliases[i][1]], writable: true, configurable: true, enumerable: false });
 }
 
 /** Style name per value kind (`util.inspect.styles`). */

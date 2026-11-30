@@ -26,7 +26,6 @@ import * as posix from "py:posix";
 import * as sys from "py:sys";
 import * as icu from "internal:icu";
 import * as loop from "internal:loop";
-import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { codedError, invalidArgType, invalidArgValue, uvException } from "internal:errors";
 import * as natives from "internal:modules";
@@ -42,6 +41,7 @@ import {
 	validateUint32,
 } from "internal:validators";
 import type { stdin } from "internal:stdin";
+import { ArrayPrototypePush, ObjectDefineProperty, StringPrototypeStartsWith } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -177,7 +177,8 @@ class WriteStream extends EventEmitter {
 		const stream = this._name === "stdout" ? sys.stdout : sys.stderr;
 		if (typeof chunk === "string") {
 			if (encoding === undefined || encoding === null || encoding === "utf8" || encoding === "utf-8") stream.write(chunk);
-			else writeBytes(stream, Buffer.from(chunk, encoding));
+			// `node:buffer` loads only when a string is written in another encoding.
+			else writeBytes(stream, natives.builtin("node:buffer").Buffer.from(chunk, encoding));
 		} else if (ArrayBuffer.isView(chunk)) {
 			writeBytes(stream, chunk);
 		} else {
@@ -265,8 +266,8 @@ function residentSetSize(): number {
 
 function platformName(): string {
 	const name: string = sys.platform;
-	if (name.startsWith("linux")) return "linux";
-	if (name.startsWith("freebsd")) return "freebsd";
+	if (StringPrototypeStartsWith(name, "linux")) return "linux";
+	if (StringPrototypeStartsWith(name, "freebsd")) return "freebsd";
 	return name;
 }
 
@@ -299,7 +300,7 @@ function runtimeOptions(): string[] {
 	// `x2 -c CODE args` leaves `["-c", args]` in `sys.argv`: CODE is an option word too.
 	const end = original.length - argv.length + (argv.length > 0 && argv[0] === "-c" ? 1 : 0);
 	const out: string[] = [];
-	for (let i = 1; i < end; i++) out.push(String(original[i]));
+	for (let i = 1; i < end; i++) ArrayPrototypePush(out, String(original[i]));
 	return out;
 }
 
@@ -674,7 +675,7 @@ class Process extends EventEmitter {
 		this.nextTick = loop.nextTick;
 		this.hrtime = hrtime;
 		// CommonJS entry metadata is an own property, but the module need not exist yet.
-		Object.defineProperty(this, "mainModule", {
+		ObjectDefineProperty(this, "mainModule", {
 			configurable: true,
 			enumerable: true,
 			get() {

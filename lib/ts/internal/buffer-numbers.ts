@@ -31,6 +31,7 @@
 
 import { codedError, invalidArgType, outOfRange } from "internal:errors";
 import { validateNumber } from "internal:validators";
+import { ObjectDefineProperty, StringPrototypeIncludes, StringPrototypeReplace } from "internal:primordials";
 
 type Bytes = Uint8Array;
 
@@ -244,9 +245,9 @@ const methods: Record<string, (this: Bytes, ...args: never[]) => unknown> = {
 export function addNumericMethods(proto: object): void {
 	for (const name in methods) {
 		const method = methods[name];
-		Object.defineProperty(proto, name, { value: method, writable: true, enumerable: true, configurable: true });
-		if (name.includes("UInt")) {
-			Object.defineProperty(proto, name.replace("UInt", "Uint"), { value: method, writable: true, enumerable: true, configurable: true });
+		ObjectDefineProperty(proto, name, { value: method, writable: true, enumerable: true, configurable: true });
+		if (StringPrototypeIncludes(name, "UInt")) {
+			ObjectDefineProperty(proto, StringPrototypeReplace(name, "UInt", "Uint"), { value: method, writable: true, enumerable: true, configurable: true });
 		}
 	}
 }

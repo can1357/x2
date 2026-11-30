@@ -4,6 +4,7 @@
 
 import * as codec from "internal:buffer";
 import { codedError, invalidArgType, invalidThis } from "internal:errors";
+import { ObjectCreate, ObjectDefineProperty, ObjectGetOwnPropertyDescriptor, ObjectGetPrototypeOf, ObjectHasOwn, ObjectPrototype, ObjectSetPrototypeOf, SymbolCtor, SymbolFor } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -36,20 +37,20 @@ export function deferred<T>(): Deferred<T> {
 	return record;
 }
 
-// Blob loads this module during realm bootstrap. Stream constructors may be installed
-// later, after guest code has replaced globals, static methods or descriptor fields.
-const defineOwn = Object.defineProperty;
-const getOwn = Object.getOwnPropertyDescriptor;
-const setPrototype = Object.setPrototypeOf;
-export const streamSymbol = Symbol;
-export const streamSymbolFor = Symbol.for;
+// This module and the stream constructors may load after guest code has replaced globals,
+// static methods or descriptor fields: they use the realm's own intrinsics.
+const defineOwn = ObjectDefineProperty;
+const getOwn = ObjectGetOwnPropertyDescriptor;
+const setPrototype = ObjectSetPrototypeOf;
+export const streamSymbol = SymbolCtor;
+export const streamSymbolFor = SymbolFor;
 export const streamAsyncIterator = Symbol.asyncIterator;
 const streamTag = Symbol.toStringTag;
-export const createStreamObject = Object.create;
+export const createStreamObject = ObjectCreate;
 export const asyncIteratorBase = (() => {
-	let proto = Object.getPrototypeOf((async function* () {})());
-	while (proto !== null && !Object.hasOwn(proto, streamAsyncIterator)) proto = Object.getPrototypeOf(proto);
-	return proto ?? Object.prototype;
+	let proto = ObjectGetPrototypeOf((async function* () {})());
+	while (proto !== null && !ObjectHasOwn(proto, streamAsyncIterator)) proto = ObjectGetPrototypeOf(proto);
+	return proto ?? ObjectPrototype;
 })();
 
 /** Install an internal descriptor without consulting guest properties on Object.prototype. */
@@ -138,12 +139,13 @@ export function webidl(target: Dynamic, tag: string | null, members: readonly st
  * classes list their members alphabetically with `constructor` after them.
  */
 export function redefineInOrder(proto: Dynamic, keys: readonly PropertyKey[], update: (descriptor: PropertyDescriptor) => void): void {
-	for (const key of keys) {
-		const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+	for (let i = 0; i < keys.length; i++) {
+		const key = keys[i];
+		const descriptor = getOwn(proto, key);
 		if (descriptor === undefined) throw new Error(`redefineInOrder: ${String(key)} is not defined`);
 		update(descriptor);
 		delete proto[key];
-		Object.defineProperty(proto, key, descriptor);
+		defineOwn(proto, key, descriptor);
 	}
 }
 
@@ -318,7 +320,7 @@ export class SizedQueue {
 // Inspection.
 // ---------------------------------------------------------------------------------------
 
-const kInspect = Symbol.for("nodejs.util.inspect.custom");
+const kInspect = SymbolFor("nodejs.util.inspect.custom");
 
 /**
  * Bun's inspection of the stream classes: `Name { field: value, … }` from `describe`. The
