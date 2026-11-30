@@ -16,6 +16,9 @@ use std::process::Command;
 
 mod bootstrap_digest;
 mod build_cext;
+#[path = "../cli/build/libsystem.rs"]
+#[allow(dead_code, reason = "`configure` is the cli crate's; this crate links the C modules with `direct_stubs`")]
+mod libsystem;
 mod build_tslib;
 
 /// The workspace root relative to this package. `rerun-if-changed` paths are printed relative

@@ -297,18 +297,29 @@ fn toolchain() -> Option<Toolchain> {
             // Only the `PyInit_*` entry points (and `PyInitU_*`, PEP 489's punycoded names of
             // non-ASCII modules) are exported, so a statically linked library
             // neither stays whole nor fills the export trie dyld validates at load, and chained
-            // fixups replace the rebase opcodes dyld would interpret one by one.
-            link: [
-                "-bundle",
-                "-undefined",
-                "dynamic_lookup",
-                "-Wl,-fixup_chains",
-                "-Wl,-dead_strip",
-                "-Wl,-exported_symbol,_PyInit_*",
-                "-Wl,-exported_symbol,_PyInitU_*",
-            ]
-            .map(str::to_owned)
-            .to_vec(),
+            // fixups replace the rebase opcodes dyld would interpret one by one. Their libSystem
+            // imports bind to the sub-libraries that define them, as `x2`'s do (ADR 0212), so
+            // dyld does not search the umbrella's re-exports for each.
+            link: {
+                let mut link: Vec<String> = [
+                    "-bundle",
+                    "-undefined",
+                    "dynamic_lookup",
+                    "-Wl,-fixup_chains",
+                    "-Wl,-dead_strip",
+                    "-Wl,-exported_symbol,_PyInit_*",
+                    "-Wl,-exported_symbol,_PyInitU_*",
+                ]
+                .map(str::to_owned)
+                .to_vec();
+                static STUBS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+                let stubs = STUBS.get_or_init(crate::libsystem::direct_stubs);
+                if !stubs.is_empty() {
+                    link.extend(stubs.iter().map(|stub| stub.display().to_string()));
+                    link.push("-Wl,-dead_strip_dylibs".to_owned());
+                }
+                link
+            },
             suffix: ".x2-315-darwin.so",
         }),
         ("linux", arch) if env::var("HOST") == env::var("TARGET") => Some(Toolchain {

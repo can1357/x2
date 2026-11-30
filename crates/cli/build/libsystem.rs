@@ -28,29 +28,42 @@ const UMBRELLA: &str = "usr/lib/libSystem.B.tbd";
 /// The stub keys that list symbols a library exports or re-exports.
 const SYMBOL_KEYS: [&str; 3] = ["symbols", "weak-symbols", "thread-local-symbols"];
 
-/// Prints the link arguments that bind libSystem imports directly, when they apply.
+/// Prints the link arguments that bind `x2`'s libSystem imports directly, when they apply.
 pub fn configure() {
+    let stubs = direct_stubs();
+    for stub in &stubs {
+        println!("cargo:rustc-link-arg-bins={}", stub.display());
+    }
+    if !stubs.is_empty() {
+        println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
+    }
+}
+
+/// The sub-library stubs a macOS image links (with `-Wl,-dead_strip_dylibs`) so that its
+/// libSystem imports bind directly; empty when they bind through the umbrella. The C
+/// extension modules link them too (`crates/vm/build_cext.rs`).
+pub fn direct_stubs() -> Vec<PathBuf> {
     println!("cargo:rerun-if-env-changed=X2_LIBSYSTEM_BINDING");
     println!("cargo:rerun-if-env-changed=SDKROOT");
     match env::var("X2_LIBSYSTEM_BINDING").as_deref() {
         Err(_) | Ok("" | "direct") => {}
-        Ok("umbrella") => return,
+        Ok("umbrella") => return Vec::new(),
         Ok(other) => panic!("X2_LIBSYSTEM_BINDING is `direct` or `umbrella`, not `{other}`"),
     }
     if env::var("TARGET").ok() != env::var("HOST").ok() {
-        return;
+        return Vec::new();
     }
     // The tbd target names the SDK lists symbols under; arm64 links against arm64e stubs where
     // a library lists no plain arm64 slice.
     let targets: &[&str] = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
         Ok("aarch64") => &["arm64-macos", "arm64e-macos"],
         Ok("x86_64") => &["x86_64-macos"],
-        _ => return,
+        _ => return Vec::new(),
     };
     let umbrella_binding = "libSystem imports bind through the umbrella";
     let (Some(sdk), Some(dyld_info)) = (sdk_path(), tool_path("dyld_info")) else {
         println!("cargo:warning=no macOS SDK or dyld_info (xcrun): {umbrella_binding}");
-        return;
+        return Vec::new();
     };
     let umbrella = sdk.join(UMBRELLA);
     println!("cargo:rerun-if-changed={}", umbrella.display());
@@ -64,7 +77,7 @@ pub fn configure() {
             "cargo:warning={} is missing or not a version 4 text stub: {umbrella_binding}",
             umbrella.display()
         );
-        return;
+        return Vec::new();
     };
     // (install name, stub, symbols the stub lists, what the host's library exports)
     let mut libraries = Vec::new();
@@ -94,7 +107,7 @@ pub fn configure() {
         .flatten()
         .map(String::as_str)
         .collect();
-    let mut linked = 0;
+    let mut linked = Vec::new();
     for (install_name, stub, symbols, runtime) in &libraries {
         let Some(runtime) = runtime else {
             println!("cargo:warning=dyld_info cannot list {install_name}'s exports: its imports bind through the umbrella");
@@ -106,8 +119,7 @@ pub fn configure() {
             .filter(|symbol| !runtime.contains(*symbol) && anywhere.contains(symbol))
             .collect();
         if moved.is_empty() {
-            println!("cargo:rustc-link-arg-bins={}", stub.display());
-            linked += 1;
+            linked.push(stub.clone());
         } else {
             println!(
                 "cargo:warning={install_name} on this host does not export {} of the symbols its SDK stub lists ({}): its imports bind through the umbrella",
@@ -116,9 +128,7 @@ pub fn configure() {
             );
         }
     }
-    if linked > 0 {
-        println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
-    }
+    linked
 }
 
 /// The names in the host library `install_name`'s export trie, its own and re-exported
