@@ -1231,10 +1231,14 @@ pub unsafe extern "C" fn x2_jit_unsink(
 /// The most sunk objects [`unsink_values`] makes.
 const FEW_SUNK: usize = 4;
 
+/// The most slots [`unsink_values`] writes: entries naming a sunk object or holding a wide int.
+const FEW_WRITES: usize = 8;
+
 /// [`x2_jit_unsink`] of the common head, whose parent exit `exitno` of `parent` (its
-/// `snapshot`) has no generators or delayed stores, at most [`FEW_SUNK`] sunk objects and at
-/// most [`FEW_BIG`] big ints, in one pass over its entries after making them. `None`, having
-/// done nothing, for any other exit. (Its barriers are the materialised objects' own.)
+/// `snapshot`) has no generators or delayed stores, at most [`FEW_SUNK`] sunk objects, at
+/// most [`FEW_BIG`] big ints and at most [`FEW_WRITES`] entries naming either or a wide
+/// int, found in one pass over its entries. `None`, having done nothing, for any other exit.
+/// (Its barriers are the materialised objects' own.)
 ///
 /// # Safety
 /// As [`x2_jit_unsink`]; `saved` is its state.
@@ -1253,12 +1257,30 @@ unsafe fn unsink_values(
     let wide = |entry: &RestoreEntry| unsafe { saved.raw(entry.loc) } as i64;
     let mut big = [0_i64; FEW_BIG];
     let mut count = 0;
+    // Each slot to write: an index into the made objects (the sunk ones, then the big ints in
+    // entry order), or `NONE_OBJECT` and the immediate int to store.
+    const NONE_OBJECT: usize = usize::MAX;
+    let mut writes = [(0_u32, NONE_OBJECT, Value::NONE); FEW_WRITES];
+    let mut nwrites = 0;
     for entry in &snapshot.entries {
-        if entry.ty == BoxType::Wide && Value::int(wide(entry)).is_none() {
-            *big.get_mut(count)? = wide(entry);
-            count += 1;
-        }
+        let write = match entry.loc {
+            Loc::Sunk(index) if usize::from(index) < sunk => (entry.slot, usize::from(index), Value::NONE),
+            _ if entry.ty == BoxType::Wide => {
+                let raw = wide(entry);
+                if let Some(value) = Value::int(raw) {
+                    (entry.slot, NONE_OBJECT, value)
+                } else {
+                    *big.get_mut(count)? = raw;
+                    count += 1;
+                    (entry.slot, sunk + count - 1, Value::NONE)
+                }
+            }
+            _ => continue,
+        };
+        *writes.get_mut(nwrites)? = write;
+        nwrites += 1;
     }
+    let writes = &writes[..nwrites];
     let base = saved.base();
     let mut made = true;
     if sunk + count != 0 {
@@ -1290,20 +1312,10 @@ unsafe fn unsink_values(
                 }
             }
             if made {
-                // The big ints are in entry order, after the sunk objects.
-                let mut next = sunk;
-                for entry in &snapshot.entries {
-                    let value = match entry.loc {
-                        Loc::Sunk(index) if usize::from(index) < sunk => {
-                            objects_at.add(usize::from(index)).read()
-                        }
-                        _ if entry.ty == BoxType::Wide && Value::int(wide(entry)).is_none() => {
-                            next += 1;
-                            objects_at.add(next - 1).read()
-                        }
-                        _ => continue,
-                    };
-                    base.add(entry.slot as usize).write(value);
+                for &(slot, object, _) in writes {
+                    if object != NONE_OBJECT {
+                        base.add(slot as usize).write(objects_at.add(object).read());
+                    }
                 }
             }
             (*th).unlink_roots(&raw mut roots);
@@ -1311,12 +1323,10 @@ unsafe fn unsink_values(
     }
     if made {
         // The wide ints in the immediate range (the head stores no wide entry).
-        for entry in &snapshot.entries {
-            if entry.ty == BoxType::Wide
-                && let Some(value) = Value::int(wide(entry))
-            {
+        for &(slot, object, value) in writes {
+            if object == NONE_OBJECT {
                 // SAFETY: as above.
-                unsafe { base.add(entry.slot as usize).write(value) };
+                unsafe { base.add(slot as usize).write(value) };
             }
         }
     }
