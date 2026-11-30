@@ -1,0 +1,95 @@
+# 0212 — Start-up link layout: libSystem imports bound to their sub-libraries, start-up code ordered first
+
+## Context
+
+Every PLB program runs as a fresh process, so dynamic linking and the first touch of code pages
+are part of each time (start-up analysis of the HEAD binary, Apple M4 Max, macOS 27.2):
+
+- **macOS binds.** `x2` imports 635 symbols from libSystem. ld records each as `libSystem/<name>`,
+  and dyld resolves it by searching libSystem's export trie and then each of its 39 re-exported
+  libraries in order (`libsystem_kernel`, which supplies 185 of them, is the 32nd). That is 45%
+  of `x2 --version` (2.84 ms): a C binary with the same 635 imports takes 2.43 ms through the
+  umbrella and 1.21 ms with the sub-libraries linked directly (1.07 ms with none). Lazy binding
+  does not help (dyld4 binds eagerly). Each linked but unused dylib costs dyld ≈6 µs (a C binary
+  with all 39 sub-libraries linked: 1.37 ms; dead-stripped to the 4 it uses: 1.14 ms).
+- **Code pages.** Start-up touches 50 code pages (16 KiB) for `--version`, 429 for `empty.py` and
+  522 for `empty.js`, out of 1,538 in `__text` (`tools/startup_order/trace.c` on the HEAD binary).
+  Each first touch is a page fault: ≈0.8–1 µs (a C binary touching 429 pages of a large `__TEXT`
+  section: +0.35–0.45 ms over touching none); macOS maps no neighbouring pages on a fault, so
+  only fewer distinct pages help, not adjacency. The 2,945 functions those runs enter (union of
+  the workloads) total 2.2 MiB, 137 pages.
+- **Linux** (x86-64 and aarch64, glibc). `x2` is linked `-no-pie` (build.rs), so it has no relative
+  relocations to apply or pack. rustc links with `-z relro -z now` and calls imports through the
+  GOT (`R_X86_64_GLOB_DAT`, not PLT slots; a test binary has 61 `GLOB_DAT` against 4
+  `JUMP_SLOT`), so lazy binding would defer almost nothing. Each import is a GNU-hash lookup in
+  the global scope (`x2`'s own table, rejected by its Bloom filter, then each needed library),
+  ≈0.1–0.2 µs, ≈0.1 ms for x2's several hundred imports. ELF has no umbrella libraries, so
+  nothing like the macOS cost exists. The kernel maps up to 16 neighbouring 4 KiB page-cache
+  pages per file fault (`fault_around_bytes`, 64 KiB), so scattered code costs about one fault
+  per 64 KiB window touched.
+
+## Decision
+
+1. **Direct libSystem binding on macOS** (`crates/cli/build/libsystem.rs`). The build script reads
+   the SDK's `usr/lib/libSystem.B.tbd` (`SDKROOT`, else `xcrun --sdk macosx --show-sdk-path`) for
+   the libraries it re-exports for the target architecture and links each one's stub
+   (`usr/lib/system/<name>.tbd`) besides libSystem, with `-Wl,-dead_strip_dylibs` so only those
+   that define an import stay as dependents. ld then records each import against the defining
+   library (`libsystem_kernel/_read`); dyld finds it with one trie lookup.
+   - **Build check.** A sub-library is linked only if the build host's copy exports every symbol
+     its SDK stub lists for the target (`exports` and `reexports`, without `$ld$` directives):
+     `dyld_info -exports <install name>` reads the library's export trie, re-exports included,
+     from the shared cache. A library that fails stays behind the umbrella, with a Cargo warning
+     naming the symbols. Symbols no library of the host exports (an SDK newer than the host) do
+     not count: the umbrella would not find them either. On macOS 27.2 with its SDK all 39 pass,
+     and every one of x2's 545 libSystem symbols has a defining sub-library (`_memcpy` binds to
+     `libsystem_c`, which re-exports it from `libsystem_platform`).
+     Missing or non-v4 stubs, a missing SDK and cross builds (`TARGET` ≠ `HOST`, such as the
+     x86-64 build under Rosetta) keep the umbrella. The check reruns when the SDK's umbrella stub,
+     `SDKROOT` or `/System/Library/CoreServices/SystemVersion.plist` (an OS update) changes.
+   - **Switch.** `X2_LIBSYSTEM_BINDING` = `direct` (default) or `umbrella`. `cargo x dist` and
+     `cargo x pgo` set `umbrella` unless the variable is already set, so a distributed binary
+     keeps the binding every macOS release honours; the dist owner opts in with
+     `X2_LIBSYSTEM_BINDING=direct cargo x dist`. tools/wheels builds packages, not `x2`.
+2. **Start-up order** (`crates/cli/build/startup_order.rs`). `crates/cli/startup-order/<target>.txt`
+   lists the functions start-up enters, in first-entry order; the build script passes it as
+   `-Wl,-order_file` (ld64 and mold's Mach-O linker) or, on Linux, as
+   `-Wl,--symbol-ordering-file` with `--no-warn-symbol-ordering` when the linker driver
+   (`RUSTC_LINKER`/`-Clinker`, `-fuse-ld`/`--ld-path`/`-B` from the rustflags) reports LLD on
+   `-Wl,--version`; GNU ld and mold for ELF have no symbol ordering, so nothing is passed there.
+   - **Generator.** `python3 tools/startup_order/generate.py [--x2 BIN] [--target TRIPLE]` builds
+     `tools/startup_order/trace.c` (an injected library that makes `x2`'s code pages
+     inaccessible and records each address where execution enters a page, keeping only the last
+     page open), runs `--version`, `-S empty.py`, `empty.py`, `hello.py`, `empty.js`, `hello.js`
+     and `hello.ts`, maps the addresses to functions with `nm` and writes the list. A callee that
+     sits on its caller's page is not seen, so entries of the existing list whose page the run
+     touched are kept: regenerate with a binary linked with the current list (twice after large
+     changes). Only `aarch64-apple-darwin.txt` is checked in; the Linux list is generated the same
+     way on Linux (`LD_PRELOAD`).
+   - **Staleness.** Linkers ignore names the binary does not define, so a stale list places fewer
+     functions and never fails a link. Symbol names carry the crate's Cargo metadata hash, which
+     depends on the profile: the list matches the profile it was generated from (`release`, which
+     `cargo x dist` also builds) and only partly matches others (`pgo`).
+3. **No Linux flag changes.** `-z pack-relative-relocs` has nothing to pack in a position-dependent
+   executable, `-z lazy` defers only the few PLT calls (and gives up full RELRO), and the
+   dynamic symbol table is already the C API and Node-API lists (`--dynamic-list`).
+
+## Consequences
+
+- macOS: `dyld_info -fixups x2 | grep -c ' libSystem/'` drops from 635 to 0 and the binary
+  depends on the 14 sub-libraries it binds to besides libSystem; `x2 --version` is expected
+  ≈1.0–1.3 ms faster (2.84 → ≈1.5–1.8 ms best-of-N in a `posix_spawn` harness), as is every other
+  launch. A C binary with x2's 635 libSystem binds linked this way: 2.46–2.71 ms → 1.50 ms.
+- `-dead_strip_dylibs` also drops `libiconv.2.dylib`, which `x2` links but never binds to: an
+  extension that left `iconv_*`
+  undefined for flat-namespace lookup would no longer find them in the process (CPython's own
+  `python3` does not provide them either).
+- A binary built with direct binding fails to launch on a macOS that moved one of its imports to
+  another sub-library ("symbol not found"). The check makes this a property of the build host's
+  OS: fine for binaries run where they are built, which is why distributed builds default to the
+  umbrella.
+- Start-up order: expected ≈300 fewer page faults for `empty.py` and `empty.js` (≈0.25 ms each),
+  ≈45 for `--version` (≈0.04 ms) [INFERENCE from the fault cost and the traced function sizes].
+  On Linux with LLD the saving is smaller (fault-around already maps 64 KiB per fault).
+- Linux: no change; the dynamic-linking cost there is ≈0.1 ms and no link flag removes it.
+- Symbol renames erode the order list until it is regenerated; layout never changes behavior.

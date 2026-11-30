@@ -20,6 +20,11 @@
 //! ```
 //!
 //! The binary finds this layout from its own location (`vm::program::Install`).
+//!
+//! On macOS the binary binds libSystem imports through the umbrella
+//! (`X2_LIBSYSTEM_BINDING=umbrella`, ADR 0212) unless the caller sets
+//! `X2_LIBSYSTEM_BINDING=direct`, which is ≈1.3 ms faster per launch but runs only on macOS
+//! releases that keep each import in the sub-library it was linked against.
 
 use std::env;
 use std::fs;

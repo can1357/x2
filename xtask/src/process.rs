@@ -116,6 +116,16 @@ pub fn cargo(args: &[&str], warnings: Warnings) -> Command {
     cmd
 }
 
+/// Has a build of a binary that runs on other machines bind libSystem imports through the
+/// umbrella (`X2_LIBSYSTEM_BINDING=umbrella`, ADR 0212) unless the caller's environment chose a
+/// binding: the build script checks the sub-libraries against the build host's macOS only.
+/// No effect off macOS.
+pub fn distributed_libsystem_binding(cmd: &mut Command) {
+    if env::var_os("X2_LIBSYSTEM_BINDING").is_none() {
+        cmd.env("X2_LIBSYSTEM_BINDING", "umbrella");
+    }
+}
+
 /// Builds `x2` (package `cli`) in `profile` and returns the binary's path.
 pub fn build_x2(profile: Profile, warnings: Warnings) -> Result<PathBuf, Failure> {
     let mut args = vec!["build", "-p", "cli"];
@@ -127,6 +137,7 @@ pub fn build_x2(profile: Profile, warnings: Warnings) -> Result<PathBuf, Failure
     let mut cmd = cargo(&args, warnings);
     if profile == Profile::Shipped {
         cmd.env("CARGO_INCREMENTAL", "0");
+        distributed_libsystem_binding(&mut cmd);
     }
     run(&mut cmd)?;
     let binary = root().join("target").join(profile.dir()).join("x2");

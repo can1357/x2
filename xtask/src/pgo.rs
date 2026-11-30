@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use crate::process::{Failure, Warnings, cargo, root, run, tool};
+use crate::process::{Failure, Warnings, cargo, distributed_libsystem_binding, root, run, tool};
 
 const USAGE: &str = "usage: cargo x pgo";
 
@@ -95,6 +95,7 @@ fn cargo_build(host: &str, profile: &str, flag: &str) -> Result<PathBuf, Failure
     }
     flags.push_str(flag);
     cmd.env("RUSTFLAGS", flags).env("CARGO_INCREMENTAL", "0");
+    distributed_libsystem_binding(&mut cmd);
     run(&mut cmd)?;
     Ok(root().join("target").join(host).join(profile).join("x2"))
 }

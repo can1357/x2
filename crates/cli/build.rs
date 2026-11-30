@@ -8,6 +8,15 @@
 //! them external through fat LTO, and the generated lists `capi/exports.*` (from
 //! `capi/tools/exports.py`) and `napi/exports.*` (from `napi/tools/exports.py`), merged here,
 //! restrict the dynamic symbol table to exactly those. Empty lists add no flag.
+//!
+//! Start-up link layout (ADR 0212): on macOS, libSystem imports bind to the sub-libraries that
+//! define them (`build/libsystem.rs`, `X2_LIBSYSTEM_BINDING`), and the functions start-up runs
+//! come first in the text section (`build/startup_order.rs`, `startup-order/<target>.txt`).
+
+#[path = "build/libsystem.rs"]
+mod libsystem;
+#[path = "build/startup_order.rs"]
+mod startup_order;
 
 use std::env;
 use std::fs;
@@ -28,6 +37,11 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux") {
         println!("cargo:rustc-link-arg-bins=-no-pie");
     }
+    if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos") {
+        libsystem::configure();
+    }
+    let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+    startup_order::configure(&manifest, &out);
     // The lists name symbols of `crates/capi` and `crates/napi`: each applies only while this
     // crate links that crate.
     let manifest_text = fs::read_to_string(manifest.join("Cargo.toml")).unwrap_or_default();
@@ -61,7 +75,6 @@ fn main() {
         return;
     }
     // One merged list: ld64 takes a single `-exported_symbols_list`.
-    let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     let merged = out.join(suffix);
     let text = if os == "macos" {
         symbols.iter().map(|symbol| format!("{symbol}\n")).collect::<String>()
