@@ -532,6 +532,11 @@ pub fn field(rt: &Rt, obj: Value, field: u32) -> Value {
         return instance_field(instance, field)
             .map_or(Value::UNBOUND, |slot| unsafe { slot.read() });
     }
+    // A native receiver's `__dict__` (a JS method load's shadow check) without the family
+    // dispatch.
+    if let Some(native) = Gc::<crate::native::Native>::downcast(obj) {
+        return crate::native::field(native, field as usize);
+    }
     match rt.fields(obj) {
         Some(fields) if (field as usize) < fields.len() => fields.get(field as usize),
         _ => {

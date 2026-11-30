@@ -765,8 +765,7 @@ pub(crate) fn number_value(f: f64) -> Value {
 
 /// A JS number from an `i64`: an immediate int when in range, else a float.
 pub(crate) fn int_value(i: i64) -> Value {
-    let f = i as f64;
-    Value::int(i).unwrap_or_else(|| Value::from_f64(f))
+    Value::int(i).unwrap_or_else(|| Value::from_f64(i as f64))
 }
 
 /// Whether a native function body takes the JS receiver as its first argument (the

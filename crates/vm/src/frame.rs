@@ -1417,6 +1417,10 @@ pub unsafe fn pop_entry(vm: &mut VmThread, base: *mut Value) {
 pub enum Start {
     /// Run from this instruction.
     At(*const Ins),
+    /// [`Start::At`] in the interpreter's own activation, without [`dispatch::execute`]'s
+    /// compiled entries: for a VM without a JIT engine, which has neither anchors nor
+    /// baseline records.
+    Interpreted(*const Ins),
     /// The pending exception was raised by the instruction starting here: unwind first
     /// (`throw()` into a generator), then run from the handler, if any.
     RaiseAt(*const Ins),
@@ -1436,6 +1440,17 @@ pub enum Start {
 /// The frame at `base` is complete (header, bound slots) and the start PC is an instruction
 /// start of its function's execution copy; for [`Start::RaiseAt`] an exception is pending.
 pub unsafe fn run_nested(vm: &mut VmThread, start: Start, base: *mut Value) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { run_nested_inline(vm, start, base) }
+}
+
+/// [`run_nested`] inlined into a native caller that enters frames over and over (a builtin's
+/// repeated JS callback).
+///
+/// # Safety
+/// As [`run_nested`].
+#[inline(always)]
+pub unsafe fn run_nested_inline(vm: &mut VmThread, start: Start, base: *mut Value) -> u64 {
     // The callee-saved registers of every native frame above this one, spilled here, and the
     // floor of the explicit collection's native-stack scan for the nested run.
     let floor = DriverFloor {
@@ -1459,6 +1474,10 @@ pub unsafe fn run_nested(vm: &mut VmThread, start: Start, base: *mut Value) -> u
             Start::At(pc) => {
                 (*th).pc = pc;
                 dispatch::execute(th, pc, base)
+            }
+            Start::Interpreted(pc) => {
+                (*th).pc = pc;
+                dispatch::execute_interpreted(th, pc, base)
             }
             Start::RaiseAt(pc) => {
                 (*th).pc = pc;

@@ -1220,20 +1220,21 @@ pub mod hot {
     }
 
     /// `===`/`!==` of two values that are not both numbers, decided without a call: the same
-    /// value, or `undefined`/`null` against another, or two distinct interned strings; `None`
-    /// for any other operator or pair.
+    /// value, two strings [`leaf_str_eq`] decides, or `undefined`/`null` against another;
+    /// `None` for any other operator or pair.
     #[inline(always)]
     fn hot_strict_eq(op: u32, x: Value, y: Value) -> Option<Value> {
         if op != JS_OP_SEQ && op != JS_OP_SNE {
             return None;
         }
         let nullish = |v: Value| v.is_none() || v.is_undefined();
+        // Strings before the nullish tests: the common unequal pair needs no other test.
         let equal = if x == y && !x.is_float() {
             true
-        } else if nullish(x) || nullish(y) {
-            false
         } else if let (Some(a), Some(b)) = (Gc::<Str>::exact(x), Gc::<Str>::exact(y)) {
             leaf_str_eq(a, b)?
+        } else if nullish(x) || nullish(y) {
+            false
         } else {
             return None;
         };
@@ -1329,6 +1330,10 @@ pub mod hot {
             } else {
                 BR_EQUAL
             }
+        } else if let Some(equal) = nullish_equality(flags, x, y) {
+            // `=== undefined`, `== null` (`??`) before the float tests: only the equality
+            // comparisons get here, whose masks read "unordered" as unequal.
+            if equal { BR_EQUAL } else { BR_UNORDERED }
         } else if let (Some(a), Some(b)) = (number(x), number(y)) {
             if a < b {
                 BR_LESS
@@ -1339,9 +1344,6 @@ pub mod hot {
             } else {
                 BR_UNORDERED
             }
-        } else if let Some(equal) = nullish_equality(flags, x, y) {
-            // Only the equality comparisons get here, whose masks read "unordered" as unequal.
-            if equal { BR_EQUAL } else { BR_UNORDERED }
         } else {
             return Ctl::Exit(crate::slow::BAIL);
         };

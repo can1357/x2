@@ -484,6 +484,7 @@ pub fn is_concatenation(text: Gc<Str>) -> bool {
 }
 
 /// Return whether the string is an entry in the runtime's weak intern table.
+#[inline]
 pub fn is_interned(text: Gc<Str>) -> bool {
     text.state.get() & INTERNED != 0
 }

@@ -13,7 +13,7 @@
 //! goes through [`RepeatedJsCall`], which reuses a validated entry frame or falls back to
 //! ordinary `call_this` dispatch for an exotic callable.
 
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, UnsafeCell};
 use core::ops::Range;
 
 use abi::{Ins, Op, Value};
@@ -311,7 +311,7 @@ pub(super) struct Callback {
     binop: Option<Binop>,
     inline: Option<Inline>,
     /// Only this builtin call reaches the cache, and never from inside one of its own calls.
-    repeated: RefCell<RepeatedJsCall>,
+    repeated: UnsafeCell<RepeatedJsCall>,
 }
 
 impl Callback {
@@ -321,7 +321,7 @@ impl Callback {
         Self {
             binop: None,
             inline: Inline::of(value),
-            repeated: RefCell::new(RepeatedJsCall::new(value, this)),
+            repeated: UnsafeCell::new(RepeatedJsCall::new(value, this)),
         }
     }
 
@@ -341,7 +341,7 @@ impl Callback {
     ///
     /// # Errors
     /// What the callback raises.
-    #[inline]
+    #[inline(always)]
     pub(super) fn call(&self, rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
         if let Some(inline) = &self.inline
             && !vm_of(rt).local.trace.active()
@@ -349,7 +349,9 @@ impl Callback {
         {
             return Ok(result);
         }
-        self.repeated.borrow_mut().call(rt, args)
+        // SAFETY: only this builtin call reaches the cache, never from inside one of its own
+        // calls: no other reference to it is live.
+        unsafe { &mut *self.repeated.get() }.call(rt, args)
     }
 
     /// The body's operation on `(a, b)` when it runs inline: never while a tracing function

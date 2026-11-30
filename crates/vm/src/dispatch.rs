@@ -1875,7 +1875,8 @@ pub unsafe fn execute(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 
     unsafe {
         let vm = VmThread::from_thread_ptr(th);
         let byte = pc.read().op_byte();
-        let compiled_js = byte == Op::ENTER as u8 && {
+        // Without an engine there is no anchor and no baseline record.
+        let compiled_js = byte == Op::ENTER as u8 && (*vm).jit_engine_ptr().is_some() && {
             let code = code::running_code_at(kbase_of(base));
             !code.baseline().is_null() && code.has_flags(compiler::CodeFlags::JS)
         };
@@ -1971,6 +1972,17 @@ unsafe fn resume_raised(th: *mut Thread, vm: *mut VmThread) -> u64 {
 
 /// The general entry with recording suspension and profiler hooks.
 ///
+/// [`execute`] for a VM without a JIT engine: no anchor and no baseline record can be at
+/// `pc`, so the interpreter's activation starts directly (`frame::Start::Interpreted`).
+///
+/// # Safety
+/// As [`execute`]; `th`'s VM has no JIT engine.
+#[inline(always)]
+pub(crate) unsafe fn execute_interpreted(th: *mut Thread, pc: *const Ins, base: *mut Value) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { execute_normal(th, pc, base) }
+}
+
 /// # Safety
 /// As [`execute`].
 #[inline(always)]

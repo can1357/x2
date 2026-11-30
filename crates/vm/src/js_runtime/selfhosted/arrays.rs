@@ -183,7 +183,7 @@ fn append(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
 
 /// Both filter drivers create at most one own element per visited index, so the
 /// captured source length bounds the result. Only grow after a positive decision.
-#[inline]
+#[inline(always)]
 pub(in crate::js_runtime) fn append_result(rt: &mut Rt, out: Gc<List>, value: Value) -> PyResult<()> {
     if list::len(out) == list::capacity(out) {
         list::reserve_js_push(rt, out, 1)?;

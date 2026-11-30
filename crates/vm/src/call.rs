@@ -236,6 +236,7 @@ impl RepeatedJsCall {
         Self { callable, this, entry: None }
     }
 
+    #[inline(always)]
     pub(crate) fn call(&mut self, rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
         let vm = crate::js_runtime::vm_of(rt);
         if !vm.local.trace.active()
@@ -289,6 +290,7 @@ impl JsEntry {
 
     /// # Safety
     /// The current caller, callee code and argument count match the prepared entry.
+    #[inline(always)]
     unsafe fn run(&self, vm: &mut VmThread, this: Value, args: &[Value]) -> PyResult<Value> {
         // SAFETY: caller contract; nothing can collect before the bound values are written.
         let word = unsafe {
@@ -302,7 +304,9 @@ impl JsEntry {
             }
             // Run ENTER and the ordinary return/unwind path on every invocation so locals,
             // cells, frame objects and recursion accounting are fresh.
-            frame::run_nested(vm, Start::At(self.function.entry()), base)
+            let entry = self.function.entry();
+            let start = if vm.jit_engine_ptr().is_none() { Start::Interpreted(entry) } else { Start::At(entry) };
+            frame::run_nested_inline(vm, start, base)
         };
         vm.rt.from_abi(word)
     }
