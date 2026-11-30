@@ -608,6 +608,36 @@ pub fn raw_readable(rt: &Rt, target: Gc<Dict>) -> bool {
         || metadata_entries_all(rt, target, |flags| flags & ACCESSOR == 0)
 }
 
+/// The getter of the own accessor `key` (a string) of the exact plain dict `object`: what its
+/// `[[Get]]` calls with `object` as `this` (`undefined` for an accessor without one). `None`
+/// for data, absence, another key or receiver, or a table needing a slow lookup. Runs no
+/// guest code; the trace's own-getter read checks it at every execution.
+pub fn own_getter(rt: &Rt, object: Value, key: Value) -> Option<Value> {
+    let target = Gc::<Dict>::exact(object)?;
+    if !key.is_str() {
+        return None;
+    }
+    let data = dict::metadata(target)?;
+    let fields = Gc::<Tuple>::exact(dict::lookup_fast(rt, data, key)??)?;
+    if tuple::item(fields, 0).as_int() as u32 & ACCESSOR == 0 {
+        return None;
+    }
+    dict::lookup_fast(rt, target, key)??;
+    Some(tuple::item(fields, 1))
+}
+
+/// [`own_getter`] when it is a JS function of `this` alone: the interpreter enters it as a
+/// frame above the read (`ops::js::JS_GET_PROP`), which a trace then records inline.
+pub fn own_js_getter(rt: &Rt, object: Value, key: Value) -> Option<Gc<crate::function::Function>> {
+    use compiler::CodeFlags;
+    let function = Gc::<crate::function::Function>::exact(own_getter(rt, object, key)?)?;
+    let code = function.code();
+    (code.has_flags(CodeFlags::JS | CodeFlags::JS_THIS)
+        && !code.has_flags(CodeFlags::VARARGS)
+        && code.argcount() == 1)
+        .then_some(function)
+}
+
 /// Whether the present key `key` of JS storage `target` may be an accessor, whose raw entry
 /// is a placeholder: a cache reading the entry raw declines it. The keys version pins the
 /// answer (every metadata change changes it). Conservative when the descriptor table needs

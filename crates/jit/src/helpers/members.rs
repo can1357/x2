@@ -24,6 +24,9 @@ super::js_helpers!(members;
         ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_LIST)),
     /// Reads own data on an exact ordinary dict; declines accessors and inherited keys.
     JS_OWN_DATA => ("js_own_data", own_data, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
+    /// The getter of an exact plain dict's own accessor (`js_runtime::own_getter`), or
+    /// `MISSING`.
+    JS_OWN_GETTER => ("js_own_getter", own_getter, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
     /// Named ordinary data read across layouts, including a proven chain miss.
     JS_NAMED_PROPERTY => ("js_named_property", named_property, &[TH, VL, VL], IrType::VAL, Effects::LOAD),
     /// Live named-property PIC action. Untrained sites and accessor calls decline.
@@ -139,6 +142,11 @@ unsafe extern "C" fn list_set(th: *mut Thread, items: Value, index: i64, item: V
 unsafe extern "C" fn own_data(th: *mut Thread, object: Value, key: Value) -> u64 {
     // SAFETY: the running thread and boxed arguments are live throughout this leaf call.
     js_runtime::named_own_data(unsafe { runtime(th) }, object, key).unwrap_or(Value::MISSING).to_bits()
+}
+
+unsafe extern "C" fn own_getter(th: *mut Thread, object: Value, key: Value) -> u64 {
+    // SAFETY: the running thread and boxed arguments are live throughout this leaf call.
+    js_runtime::own_getter(unsafe { runtime(th) }, object, key).unwrap_or(Value::MISSING).to_bits()
 }
 
 unsafe extern "C" fn named_property(th: *mut Thread, object: Value, key: Value) -> u64 {

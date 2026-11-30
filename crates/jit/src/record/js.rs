@@ -52,7 +52,7 @@ use crate::helpers::{self, members};
 use crate::ir::field::Field;
 use crate::ir::ops::conv_mode;
 use crate::ir::{IrBuf, IrOp, IrRef, IrType};
-use crate::record::{Abort, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, arith};
+use crate::record::{Abort, AboveResult, Insn, Mode, Pending, RecResult, Recorder, Scratch, access, arith};
 use crate::record::{generic, join};
 
 pub(super) mod control;
@@ -2538,7 +2538,31 @@ fn get_prop(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if insn.form == Op::JS_GET_PROP_CACHED && cached_property_read(rec, insn)? {
         return Ok(());
     }
+    if own_getter_read(rec, insn, name)? {
+        return Ok(());
+    }
     generic::callg(rec, insn)
+}
+
+/// `R[A] = R[B].name` where the exact plain dict `R[B]` holds `name` as an own accessor
+/// whose getter is a JS function of `this` alone: the getter (found by `js_own_getter` at
+/// every execution and guarded by identity) runs as an inlined frame with `R[B]` as `this`.
+/// Objects of any layout share the trace; one with another getter, or none, exits.
+fn own_getter_read(rec: &mut Recorder, insn: &Insn, name: Value) -> RecResult<bool> {
+    let object = rec.value(insn.b);
+    let Some(getter) = js_runtime::own_js_getter(access::runtime(rec), object, name) else {
+        return Ok(false);
+    };
+    let getter = getter.value(access::runtime(rec));
+    let receiver = access::value_ref(rec, insn.b)?;
+    let key = rec.kobj(name)?;
+    let key = rec.boxed(key)?;
+    let found = helpers::call(rec, members::JS_OWN_GETTER, &[receiver, key])?;
+    let expected = rec.kobj(getter)?;
+    let expected = rec.boxed(expected)?;
+    rec.guard(IrOp::EQ, found, expected)?;
+    rec.push_above_frame(getter, &[receiver], AboveResult::Write(insn.a))?;
+    Ok(true)
 }
 
 /// `JS_SET_PROP`: `R[B].name = R[A]`.

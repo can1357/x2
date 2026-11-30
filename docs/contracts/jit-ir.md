@@ -1024,6 +1024,11 @@ is the caller's top (`max(framesize, nargs)`) plus the 4 header words, and its p
 the given refs. `RETURN` writes `R[a]` of the caller, or drops the result. A `Discard` frame's
 marker carries `CONT_DISCARD | FRAME_CONT`, so exits rebuild it as the interpreter's
 `CONT_DISCARD` frame.
+A `JS_GET_PROP` of a plain object's own accessor whose getter is a JS function of `this`
+alone (`js_runtime::own_js_getter`: `Object.defineProperty` and literal getters) enters
+that getter above in the interpreter too. The trace calls `js_own_getter(object, name)` at
+every execution, guards the getter's identity and inlines it with the object as `this`, so
+objects of any layout sharing one getter share the trace.
 An operator whose first protocol step is a Python special method (`vm::dunder::operator_step`,
 the step `dunder::start` would push: binary, in-place, and value-producing comparisons) is
 inlined as that `CONT_OPERATOR` frame (`AboveResult::Operator { dst, flags, a, b }`):

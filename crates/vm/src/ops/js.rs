@@ -1301,6 +1301,13 @@ pub unsafe fn JS_GET_PROP(st: &mut St, o: impl Operands) -> Ctl {
         && let Some(value) = js_runtime::named_property(unsafe { Rt::from_thread(st.th) }, object, unsafe { (*site).name })
     {
         value
+    } else if let Some(getter) = js_runtime::own_js_getter(rt, object, unsafe { (*site).name }) {
+        // An own accessor's JS getter of `this` alone runs as a frame above, as a cached
+        // getter does (`JS_GET_PROP_CACHED`), so a trace records its body inline.
+        generic!(st, o);
+        // SAFETY: the getter takes the receiver alone. The instruction has no extension; its
+        // return and exception continuations both point past the load.
+        return unsafe { frame::enter_py_above(st, o, getter, &[object], AfterCall::Write(o.a())) };
     } else {
         // SAFETY: the active frame roots the code and its site.
         let owner = unsafe { running_code(st) };
