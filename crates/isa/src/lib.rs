@@ -5,7 +5,7 @@
 //! allocating. [`decode`] selects the host architecture. Undecodable input advances by one
 //! word on A64 or one byte on x86-64.
 
-#![cfg_attr(target_arch = "aarch64", feature(stdarch_aarch64_feature_detection))]
+#![cfg_attr(all(test, target_arch = "aarch64"), feature(stdarch_aarch64_feature_detection))]
 
 use core::fmt::Write as _;
 mod text;
