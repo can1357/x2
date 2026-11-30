@@ -348,6 +348,14 @@ check_raises("b.b2a_hex(b'abc', bytearray(b':'))", TypeError, 'sep must be str o
 check_raises("b.b2a_hex(b'abc', 1)", TypeError, "object of type 'int' has no len()")
 check("b.b2a_hex(b'abc', '\\xe9')", b'61\xe962\xe963')
 check("b.b2a_hex(b'abcd', b'\\xff', -2)", b'6162\xff6364')
+
+# Exact bytes are borrowed; a subclass's __buffer__ still decides what is read.
+class Lent(bytes):
+    def __buffer__(self, flags): return memoryview(b'zz')
+assert b.hexlify(b'') == b'' and b.hexlify(b'\x00\xff\x10') == b'00ff10'
+assert b.hexlify(bytearray(b'ab')) == b.hexlify(memoryview(b'xab')[1:]) == b'6162'
+assert b.hexlify(Lent(b'ab')) == b'7a7a' and b.b2a_base64(Lent(b'ab')) == b'eno=\n'
+assert b.hexlify(b'abc', sep=b'-') == b'61-62-63' and b.hexlify(b'abc', bytes_per_sep=2) == b'616263'
 "##;
 
 #[test]

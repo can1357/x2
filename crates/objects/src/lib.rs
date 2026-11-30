@@ -102,6 +102,7 @@ pub mod weakref;
 // Strings and bytes.
 pub mod bytes;
 pub mod format;
+pub mod hex;
 pub mod intern;
 pub mod json;
 pub mod string;

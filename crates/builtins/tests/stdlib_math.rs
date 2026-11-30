@@ -225,6 +225,32 @@ assert math.comb(Index(), 2) == 15
     );
 }
 
+/// `comb`/`perm` on small ints run in machine arithmetic until `u128` overflows, then on big
+/// ints; every result matches the factorial formula across that boundary.
+#[test]
+fn comb_and_perm_agree_with_factorials_across_the_machine_range() {
+    let mut interp = interpreter(GcMode::Normal);
+    let vm = interp.main_context_mut();
+    run(
+        vm,
+        r#"import math
+f = math.factorial
+for n in range(0, 140):
+    for k in range(0, n + 3):
+        expect = f(n) // (f(k) * f(n - k)) if k <= n else 0
+        assert math.comb(n, k) == expect, (n, k)
+        assert math.perm(n, k) == (f(n) // f(n - k) if k <= n else 0), (n, k)
+assert math.comb(2**40, 5) == 2**40 * (2**40 - 1) * (2**40 - 2) * (2**40 - 3) * (2**40 - 4) // 120
+assert math.perm(2**40, 4) == 2**40 * (2**40 - 1) * (2**40 - 2) * (2**40 - 3)
+assert math.comb(True, True) == 1 and type(math.comb(True, False)) is int
+for args, kind, message in [((-1, 2), ValueError, 'n must be a non-negative integer'), ((2, -1), ValueError, 'k must be a non-negative integer'), ((1.0, 1), TypeError, "'float' object cannot be interpreted as an integer")]:
+    try: math.comb(*args)
+    except kind as e: assert str(e) == message, e
+    else: raise AssertionError(args)
+"#,
+    );
+}
+
 #[test]
 fn huge_integer_logarithm_rounding_and_nan_sign() {
     let mut interp = interpreter(GcMode::Normal);

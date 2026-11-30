@@ -2,8 +2,55 @@
 //! signatures mix positional-only, positional-or-keyword and keyword-only parameters.
 
 use abi::Value;
+use objects::bytes::{self, Bytes};
 use objects::string::{self, Str};
-use objects::{Exc, Gc, PyResult, Rt, int, number, tuple};
+use objects::{BuiltinType, Exc, Gc, PyResult, Rt, int, number, tuple};
+
+/// The bytes of a bytes-like argument (clinic's `Py_buffer`) for a body that runs with the
+/// GIL held: an exact `bytes` lends its payload (immutable, nonmoving, its export cannot be
+/// overridden, kept alive by the caller's argument); any other exporter is copied, so a
+/// callback that mutates it cannot alias the slice.
+pub enum ByteData {
+    /// An exact `bytes`.
+    Exact(Gc<Bytes>),
+    /// A copy of another exporter's bytes.
+    Copied(Vec<u8>),
+}
+
+impl ByteData {
+    /// The bytes of `value`: borrowed from an exact `bytes`, otherwise `copy(rt, value)`
+    /// (which raises the caller's conversion errors).
+    pub fn new(
+        rt: &mut Rt,
+        value: Value,
+        copy: impl FnOnce(&mut Rt, Value) -> PyResult<Vec<u8>>,
+    ) -> PyResult<Self> {
+        if rt.is_exact(value, BuiltinType::Bytes)
+            && let Some(data) = Gc::<Bytes>::downcast(value)
+        {
+            return Ok(Self::Exact(data));
+        }
+        copy(rt, value).map(Self::Copied)
+    }
+}
+
+/// No bytes: an omitted optional buffer argument (an empty copy allocates nothing).
+impl Default for ByteData {
+    fn default() -> Self {
+        Self::Copied(Vec::new())
+    }
+}
+
+impl core::ops::Deref for ByteData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Exact(data) => bytes::as_bytes(data),
+            Self::Copied(data) => data,
+        }
+    }
+}
 
 /// A clinic signature: `params[..positional_only]` are positional-only,
 /// `params[positional_only..positional]` positional-or-keyword, the rest keyword-only; the

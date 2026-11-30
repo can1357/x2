@@ -10,6 +10,7 @@ use vm::VmThread;
 
 use super::{buffer, pair, parameter, text, utf7};
 use crate::module;
+use crate::stdlib::clinic::ByteData;
 
 #[derive(Clone, Copy)]
 enum Codec {
@@ -119,9 +120,9 @@ fn decode(
     result: ResultKind,
 ) -> PyResult<Value> {
     let data = if matches!(codec, Codec::Escape | Codec::RawEscape) {
-        encoded_buffer(rt, args[0])?
+        ByteData::Copied(encoded_buffer(rt, args[0])?)
     } else {
-        buffer(rt, args[0])?
+        ByteData::new(rt, args[0], buffer)?
     };
     let errors = parameter(
         rt,

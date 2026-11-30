@@ -197,7 +197,55 @@ fn nonnegative(rt: &mut Rt, value: Value, name: &str) -> PyResult<BigInt> {
     Ok(int::to_big(value))
 }
 
+/// The values of two non-negative small-`int` arguments; anything else takes the general
+/// path, which converts and checks them in CPython's order.
+fn small_pair(n: Value, k: Value) -> Option<(u64, u64)> {
+    (n.is_int() && k.is_int() && n.as_int() >= 0 && k.as_int() >= 0)
+        .then(|| (n.as_int() as u64, k.as_int() as u64))
+}
+
+/// `comb(n, k)` in machine arithmetic, or `None` once a step overflows `u128`. Every
+/// intermediate is the exact binomial `C(n, i + 1) * …`, so the division is exact.
+fn comb_small(n: u64, k: u64) -> Option<u128> {
+    if k > n {
+        return Some(0);
+    }
+    let k = u128::from(k.min(n - k));
+    let n = u128::from(n);
+    let mut result: u128 = 1;
+    for i in 0..k {
+        result = result.checked_mul(n - i)? / (i + 1);
+    }
+    Some(result)
+}
+
+/// `perm(n, k)` in machine arithmetic, or `None` once a step overflows `u128`.
+fn perm_small(n: u64, k: u64) -> Option<u128> {
+    if k > n {
+        return Some(0);
+    }
+    let n = u128::from(n);
+    let mut result: u128 = 1;
+    for i in 0..u128::from(k) {
+        result = result.checked_mul(n - i)?;
+    }
+    Some(result)
+}
+
+/// An `int` holding `value`.
+fn from_u128(rt: &mut Rt, value: u128) -> PyResult<Value> {
+    match i64::try_from(value) {
+        Ok(small) => int::from_i64(rt, small),
+        Err(_) => int::from_big(rt, BigInt::from(value)),
+    }
+}
+
 fn comb_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
+    if let Some((n, k)) = small_pair(args[0], args[1])
+        && let Some(result) = comb_small(n, k)
+    {
+        return from_u128(rt, result);
+    }
     // Both index conversions precede the sign checks in CPython.
     let n = number::index(rt, args[0])?;
     let k = number::index(rt, args[1])?;
@@ -225,6 +273,11 @@ fn comb_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
 fn perm_impl(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
     if args.len() == 1 || args[1].is_none() {
         return factorial_value(rt, args[0]);
+    }
+    if let Some((n, k)) = small_pair(args[0], args[1])
+        && let Some(result) = perm_small(n, k)
+    {
+        return from_u128(rt, result);
     }
     let n = number::index(rt, args[0])?;
     let k = number::index(rt, args[1])?;

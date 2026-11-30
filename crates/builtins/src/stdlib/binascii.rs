@@ -13,7 +13,7 @@ use objects::{
 };
 use vm::{TypeKey, VmThread};
 
-use super::clinic::{self, Signature};
+use super::clinic::{self, ByteData, Signature};
 
 /// Registry identity of `binascii.Error` (a `ValueError` subclass).
 pub static ERROR_TYPE: TypeKey = TypeKey::new("binascii.Error");
@@ -35,7 +35,7 @@ const Z85: &[u8; 85] =
 const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const BASE32HEX: &[u8; 32] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const HEX_LOWER: &[u8; 16] = objects::hex::LOWER_DIGITS;
 const QP_LINE: usize = 76;
 const PAD: u8 = b'=';
 
@@ -113,9 +113,10 @@ fn ascii_data(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
     }
 }
 
-/// Data for the `b2a_*` functions and checksums: any bytes-like object.
-fn binary_data(rt: &mut Rt, value: Value) -> PyResult<Vec<u8>> {
-    simple_bytes(rt, value)
+/// Data for the `b2a_*` functions and checksums: any bytes-like object; an exact `bytes` is
+/// borrowed rather than copied.
+fn binary_data(rt: &mut Rt, value: Value) -> PyResult<ByteData> {
+    ByteData::new(rt, value, simple_bytes)
 }
 
 /// The bytes of a `PyBUF_SIMPLE` buffer request (clinic's `Py_buffer`): a non-contiguous
@@ -869,14 +870,7 @@ fn decode_hex(data: &[u8], ignore: &[u8]) -> Result<Vec<u8>, &'static str> {
 pub fn encode_hex(data: &[u8], sep: Option<u8>, per: isize) -> Vec<u8> {
     let group = per.unsigned_abs();
     let Some(sep) = sep.filter(|_| group != 0 && !data.is_empty()) else {
-        let mut out = Vec::with_capacity(data.len() * 2);
-        for &byte in data {
-            out.extend_from_slice(&[
-                HEX_LOWER[usize::from(byte >> 4)],
-                HEX_LOWER[usize::from(byte & 15)],
-            ]);
-        }
-        return out;
+        return objects::hex::lower(data);
     };
     let mut out = Vec::with_capacity(data.len() * 3);
     let len = data.len();
@@ -965,7 +959,7 @@ fn alphabet_bytes(rt: &mut Rt, function: &str, value: Value) -> PyResult<Option<
 }
 
 /// An optional bytes-like argument (`Py_buffer`); `None` when absent.
-fn optional_buffer(rt: &mut Rt, value: Value) -> PyResult<Option<Vec<u8>>> {
+fn optional_buffer(rt: &mut Rt, value: Value) -> PyResult<Option<ByteData>> {
     if value.is_missing() {
         Ok(None)
     } else {
@@ -1105,7 +1099,7 @@ fn a2b_base32(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResult<V
     let ignorechars = optional_buffer(rt, ignorechars)?.unwrap_or_default();
     let canonical = clinic::flag(rt, canonical, false)?;
     let table = decoding_table(rt, alphabet.as_deref(), BASE32, Some(PAD))?;
-    let ignore = Some(ignorechars.as_slice()).filter(|set| !set.is_empty());
+    let ignore = Some(&*ignorechars).filter(|set| !set.is_empty());
     to_bytes(rt, decode_base32(&data, padded, &table, ignore, canonical))
 }
 
@@ -1324,6 +1318,10 @@ static HEXLIFY: Signature = Signature {
 fn hex_common(rt: &mut Rt, signature: &Signature, args: &[Value], names: Value) -> PyResult<Value> {
     let [data, sep, per] = clinic::bind(rt, signature, args, names)?;
     let data = binary_data(rt, data)?;
+    if sep.is_missing() && per.is_missing() {
+        // The common call: no separator, so the digits go straight into the result.
+        return bytes::from_fn(rt, data.len() * 2, |out| objects::hex::encode_lower(&data, out));
+    }
     let sep = separator(rt, sep)?;
     let per = clinic::ssize(rt, per, 1)?;
     bytes::from_bytes(rt, &encode_hex(&data, sep, per))

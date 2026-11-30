@@ -1322,16 +1322,15 @@ pub(super) fn hex(rt: &mut Rt, this: Value, args: &[Value], kw: Value) -> PyResu
     };
     let view = receiver(this);
     if sep.is_none() || group == 0 {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let length = view
             .len()
             .checked_mul(2)
             .ok_or_else(|| rt.raise(Exc::MemoryError, ""))?;
         let result = string::from_ascii_fn(rt, length, |out| {
-            for (pair, &b) in out.as_chunks_mut::<2>().0.iter_mut().zip(view.data()) {
-                pair[0] = HEX[usize::from(b >> 4)];
-                pair[1] = HEX[usize::from(b & 15)];
-            }
+            // Within both lengths, as the pairwise loop this replaced was.
+            let data = view.data();
+            let count = data.len().min(out.len() / 2);
+            crate::hex::encode_lower(&data[..count], &mut out[..count * 2]);
         });
         core::hint::black_box(this);
         return result;

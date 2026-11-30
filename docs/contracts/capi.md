@@ -175,7 +175,14 @@ read an already-live object's storage; the diagnostic GIL check remains debug-on
 
 A Rust caller enters a `CallScope` before invoking a C function pointer. Its reborrow is
 thread-local and binding-specific. The caller must not use its original `&mut Rt` while the
-scope runs; nested C→x2→C transitions reborrow the same block.
+scope runs; nested C→x2→C transitions reborrow the same block. The reborrow also records the
+attachment's C companion (depth, drain and trash lists): while the attachment that entered
+the scope is still the one its OS thread runs, the C API functions the call makes reach the
+companion through it, without repeating `enter`'s GIL and binding checks.
+
+`PyContextVar_Get` reads the variable straight from the current context through the
+`ContextHooks::get` service the builtins crate registers (no `ContextVar.get` call, no
+`LookupError` raised and caught).
 ### 3.4 Call scopes
 
 ```rust

@@ -45,6 +45,34 @@ fn queued_items_survive_gc_stress() {
     execute(true, STRESS);
 }
 
+/// The drained storage is reused and the no-keyword `put`/`get` calls skip binding; order,
+/// emptiness and the bound forms stay as before.
+#[test]
+fn drained_queue_reuses_storage_in_fifo_order() {
+    execute(
+        false,
+        r#"
+import _queue
+q = _queue.SimpleQueue()
+for i in range(1000):
+    q.put(i); assert q.get() == i and q.empty()
+for i in range(200): q.put(i)
+assert [q.get() for _ in range(150)] == list(range(150)) and q.qsize() == 50
+for i in range(200, 300): q.put(item=i)
+assert [q.get(block=False) for _ in range(150)] == list(range(150, 300)) and q.empty()
+try: q.get(False)
+except _queue.Empty: pass
+else: raise AssertionError
+try: q.put()
+except TypeError as e: assert str(e).endswith("put() missing required argument 'item' (pos 1)"), e
+else: raise AssertionError
+try: q.get(1, 2, 3)
+except TypeError as e: assert str(e).endswith('get() takes at most 2 arguments (3 given)'), e
+else: raise AssertionError
+"#,
+    );
+}
+
 const CHECKS: &str = r#"
 import _queue, queue, weakref
 Q = _queue.SimpleQueue

@@ -21,7 +21,8 @@ use std::time::Instant;
 
 use abi::Value;
 use objects::buffer::{self, BufferFlags, PinnedView, RawSlice};
-use objects::{PyResult, Rt};
+use objects::bytes::{self, Bytes};
+use objects::{BuiltinType, Gc, PyResult, Rt};
 use vm::VmThread;
 use vm::gil::{Wait, WaitWord};
 #[cfg(all(unix, not(target_os = "emscripten")))]
@@ -387,35 +388,53 @@ pub fn check_size(result: isize) -> Result<usize, c_int> {
 ///
 /// They are the pinned export (a `bytearray` cannot resize meanwhile), requested as
 /// `PyBUF_SIMPLE`: a non-contiguous exporter such as a strided `memoryview` raises
-/// `BufferError`, as in CPython. Release it with [`Self::release`] on every path.
+/// `BufferError`, as in CPython. An exact `bytes` is borrowed without an export: it is
+/// immutable and nonmoving, its export cannot be overridden, and the caller's argument keeps
+/// it alive. Release it with [`Self::release`] on every path.
 #[must_use = "held bytes must be released with `HeldBytes::release`"]
-pub struct HeldBytes {
-    pinned: PinnedView,
-    /// The pinned export's bytes.
-    raw: RawSlice,
+pub enum HeldBytes {
+    /// An exact `bytes`.
+    Exact(Gc<Bytes>),
+    /// Any other exporter.
+    Pinned {
+        /// The export, held until `release`.
+        pinned: PinnedView,
+        /// The pinned export's bytes.
+        raw: RawSlice,
+    },
 }
 
 impl HeldBytes {
     /// Holds the bytes of `value`, raising `TypeError` for an object without the buffer
     /// protocol and `BufferError` for a non-contiguous export.
     pub fn new(rt: &mut Rt, value: Value) -> PyResult<Self> {
+        if rt.is_exact(value, BuiltinType::Bytes)
+            && let Some(data) = Gc::<Bytes>::downcast(value)
+        {
+            return Ok(Self::Exact(data));
+        }
         let view = buffer::get(rt, value, BufferFlags::SIMPLE)?;
         let pinned = view.detach();
         let raw = pinned
             .as_raw()
             .expect("a PyBUF_SIMPLE export is C-contiguous");
-        Ok(Self { pinned, raw })
+        Ok(Self::Pinned { pinned, raw })
     }
 
     /// The bytes; the slice may go into a closure passed to [`released`] or [`syscall`].
-    pub const fn as_slice(&self) -> &[u8] {
-        // SAFETY: the view stays pinned until `release`, which takes `self`.
-        unsafe { self.raw.as_slice() }
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Exact(data) => bytes::as_bytes(data),
+            // SAFETY: the view stays pinned until `release`, which takes `self`.
+            Self::Pinned { raw, .. } => unsafe { raw.as_slice() },
+        }
     }
 
     /// Ends the pin, with the GIL held.
     pub fn release(self, rt: &mut Rt) {
-        self.pinned.release(rt);
+        if let Self::Pinned { pinned, .. } = self {
+            pinned.release(rt);
+        }
     }
 }
 

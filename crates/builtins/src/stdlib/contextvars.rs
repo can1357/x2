@@ -527,22 +527,26 @@ fn var_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     }
 }
 
-fn var_get(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+/// The value of `var` in the current context, else `default` (`Value::MISSING` when
+/// absent), else the variable's own default; `None` when there is none.
+fn value_of(rt: &mut Rt, var: Value, default: Value) -> Option<Value> {
     let context = context_state(rt);
     if !context.is_unbound()
-        && let Some(value) = find(rt, field(rt, context, ROOT), this)
+        && let Some(value) = find(rt, field(rt, context, ROOT), var)
     {
-        return Ok(value);
+        return Some(value);
     }
-    let default = args
-        .first()
-        .copied()
-        .unwrap_or_else(|| field(rt, this, VAR_DEFAULT));
-    if default.is_missing() {
-        Err(rt.raise(Exc::LookupError, this))
+    let default = if default.is_missing() {
+        field(rt, var, VAR_DEFAULT)
     } else {
-        Ok(default)
-    }
+        default
+    };
+    (!default.is_missing()).then_some(default)
+}
+
+fn var_get(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {
+    let default = args.first().copied().unwrap_or(Value::MISSING);
+    value_of(rt, this, default).ok_or_else(|| rt.raise(Exc::LookupError, this))
 }
 
 fn var_set(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
@@ -793,6 +797,13 @@ pub fn run_exit(vm: &mut VmThread, previous: Value) {
         store(&vm.rt, current, ENTERED, Value::FALSE);
     }
     vm.set_state(&CURRENT_CONTEXT, previous);
+}
+
+/// `PyContextVar_Get` of `var` (an exact `ContextVar`): its value in the current context,
+/// else `default` (`Value::MISSING` when absent), else its own default; `None` when there is
+/// none. As `ContextVar.get`, without a method call or raising `LookupError`.
+pub fn capi_var_get(vm: &mut VmThread, var: Value, default: Value) -> Option<Value> {
+    value_of(&mut vm.rt, var, default)
 }
 
 /// `PyContext_Enter`: makes `context` (a `Context`) current, remembering the previous one;

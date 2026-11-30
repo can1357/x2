@@ -29,7 +29,6 @@
 //! | `copyBytes(dst, dstStart, src, srcStart?, srcEnd?)` | bytes copied (truncated to fit; overlap allowed) |
 
 use core::cmp::Ordering;
-use core::fmt::Write as _;
 use core::ptr;
 use core::slice;
 use std::rc::Rc;
@@ -650,12 +649,13 @@ fn encode_hex(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     let range = Range::of(rt, arg(args, 1), arg(args, 2))?;
     with_source(rt, arg(args, 0), |rt, bytes| {
         let (start, end) = range.clamp(bytes.len());
-        let mut text = String::with_capacity((end - start) * 2);
-        for byte in &bytes[start..end] {
-            let _ = write!(text, "{byte:02x}");
-        }
-        string::from_latin1(rt, text.as_bytes())
+        lower_hex(rt, &bytes[start..end])
     })
+}
+
+/// A string of the lowercase hex digits of `bytes`, written in place.
+fn lower_hex(rt: &mut Rt, bytes: &[u8]) -> PyResult<Value> {
+    string::from_ascii_fn(rt, bytes.len() * 2, |out| objects::hex::encode_lower(bytes, out))
 }
 
 /// Node's hex decoder: pairs of hex digits until the first invalid pair.
@@ -1043,12 +1043,8 @@ fn to_hex(rt: &mut Rt, this: Value, _: &[Value]) -> PyResult<Value> {
     let Some((data, length)) = array.span() else {
         return Err(type_error(rt, "Cannot perform Uint8Array.prototype.toHex on a detached ArrayBuffer"));
     };
-    let mut text = String::with_capacity(length * 2);
     // SAFETY: the live span; no guest code runs while the slice exists.
-    for byte in unsafe { slice::from_raw_parts(data, length) } {
-        let _ = write!(text, "{byte:02x}");
-    }
-    string::from_latin1(rt, text.as_bytes())
+    lower_hex(rt, unsafe { slice::from_raw_parts(data, length) })
 }
 
 fn set_from_base64(rt: &mut Rt, this: Value, args: &[Value]) -> PyResult<Value> {

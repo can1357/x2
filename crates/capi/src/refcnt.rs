@@ -161,21 +161,24 @@ pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
             }
             return;
         }
-        let data = crate::thread_data();
-        if data.dealloc_depth >= TRASHCAN_DEPTH {
+        // One lookup for the whole deallocation: the companion stays installed while this
+        // attachment runs, and every access below is short (nested deallocations use their
+        // own short accesses in between).
+        let data: *mut crate::ThreadData = crate::thread_data();
+        if (*data).dealloc_depth >= TRASHCAN_DEPTH {
             // Deep chains (nested tuple mirrors, linked C objects) are freed iteratively by the
             // outermost deallocation, as CPython's trashcan does: no native recursion.
             (*head).flags |= MirrorFlags::DEALLOC;
-            data.trash.push(NonNull::new_unchecked(op));
+            (*data).trash.push(NonNull::new_unchecked(op));
             return;
         }
-        data.dealloc_depth += 1;
+        (*data).dealloc_depth += 1;
         let rt = crate::rt();
         dealloc_now(rt, op);
-        if crate::thread_data().dealloc_depth == 1 {
+        if (*data).dealloc_depth == 1 && !(*data).trash.is_empty() {
             empty_trash(rt);
         }
-        crate::thread_data().dealloc_depth -= 1;
+        (*data).dealloc_depth -= 1;
     }
 }
 

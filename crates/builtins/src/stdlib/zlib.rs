@@ -311,7 +311,7 @@ fn finish(rt: &mut Rt, result: Result<Vec<u8>, Failure>) -> PyResult<Value> {
 /// Raises the buffer protocol's `TypeError` now when `value` is no bytes-like object, so
 /// that it precedes errors in later arguments, as CPython converts arguments in order.
 fn require_buffer(rt: &mut Rt, value: Value) -> PyResult<()> {
-    if buffer::supports(rt, value)? {
+    if rt.is_exact(value, BuiltinType::Bytes) || buffer::supports(rt, value)? {
         Ok(())
     } else {
         buffer::with_bytes(rt, value, |_| ())

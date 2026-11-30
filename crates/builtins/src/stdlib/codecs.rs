@@ -7,8 +7,8 @@ use objects::string::Str;
 use objects::tuple::Tuple;
 use objects::typeops::StaticTypeSpec;
 use objects::{
-    Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Slot, TypeFlags, attribute, call, container,
-    dict, instance, int, intern, list, string, tuple, typeops,
+    BuiltinType, Exc, Gc, MethodDef, Name, NativeFn, PyResult, Rt, Slot, TypeFlags, attribute,
+    call, container, dict, instance, int, intern, list, string, tuple, typeops,
 };
 use vm::{TypeKey, VmThread};
 
@@ -128,6 +128,11 @@ fn text(rt: &mut Rt, value: Value, function: &str, position: usize) -> PyResult<
 }
 
 fn name(rt: &mut Rt, value: Value, function: &str) -> PyResult<String> {
+    name_text(rt, value, function).map(|value| value.to_string())
+}
+
+/// A validated name argument: a `str` without NUL or surrogates.
+fn name_text(rt: &mut Rt, value: Value, function: &str) -> PyResult<Gc<Str>> {
     let Some(value) = Gc::<Str>::downcast(value) else {
         return Err(rt.raise(
             Exc::TypeError,
@@ -138,10 +143,17 @@ fn name(rt: &mut Rt, value: Value, function: &str) -> PyResult<String> {
         ));
     };
     validate_name(rt, value)?;
-    Ok(value.to_string())
+    Ok(value)
 }
 
 fn validate_name(rt: &mut Rt, value: Gc<Str>) -> PyResult<()> {
+    if let Some(units) = string::narrow_units(&value).filter(|_| string::is_ascii(value)) {
+        // ASCII has no surrogates; only a NUL can be wrong.
+        if units.contains(&0) {
+            return Err(rt.raise(Exc::ValueError, "embedded null character"));
+        }
+        return Ok(());
+    }
     if string::code_points(value).any(|cp| (0xd800..=0xdfff).contains(&cp)) {
         let utf8 = intern::intern_static(rt, "utf-8")?;
         string::encode_builtin(rt, value, utf8, Value::MISSING)?;
@@ -204,11 +216,13 @@ fn get_attr(rt: &mut Rt, value: Value, name: &'static str) -> PyResult<Value> {
     attribute::getattr(rt, value, name)
 }
 
-fn ensure_encodings(rt: &mut Rt) -> PyResult<()> {
+/// Imports `encodings` once (it registers the standard search function); returns the
+/// registry state.
+fn ensure_encodings(rt: &mut Rt) -> PyResult<Value> {
     let registry = state(rt)?;
     let fields = rt.fields(registry).expect("registry fields");
     if fields.get(IMPORTING).as_bool() {
-        return Ok(());
+        return Ok(registry);
     }
     fields.set(rt, IMPORTING, Value::TRUE);
     // SAFETY: the runtime belongs to the invoking interpreter.
@@ -217,7 +231,7 @@ fn ensure_encodings(rt: &mut Rt) -> PyResult<()> {
     let fromlist = vm.rt.shared().consts.empty_tuple;
     let level = Value::int(0).expect("zero");
     match vm::import::import_name(vm, name, Value::NONE, Value::NONE, fromlist, level) {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(registry),
         Err(raised) => {
             fields.set(&vm.rt, IMPORTING, Value::FALSE);
             Err(raised)
@@ -287,10 +301,27 @@ fn normalize_encoding(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> Py
     string::from_str(rt, &result)
 }
 
-fn lookup_named(rt: &mut Rt, original: &str) -> PyResult<Value> {
-    ensure_encodings(rt)?;
-    let name = string::from_str(rt, &normalize(original))?;
-    let cache = Gc::<Dict>::downcast(field(rt, CACHE)?).expect("codec cache");
+/// The registry key of `original`: the string itself when it is an exact ASCII `str` that
+/// [`normalize`] would leave as it is (its cached hash then serves every lookup), otherwise
+/// a new normalized string.
+fn registry_key(rt: &mut Rt, original: Gc<Str>) -> PyResult<Value> {
+    let value = original.value(rt);
+    if rt.is_exact(value, BuiltinType::Str)
+        && string::is_ascii(original)
+        && string::narrow_units(&original)
+            .is_some_and(|units| !units.iter().any(|&b| b == b' ' || b.is_ascii_uppercase()))
+    {
+        return Ok(value);
+    }
+    string::from_str(rt, &normalize(&original.to_string()))
+}
+
+/// `_PyCodec_Lookup` of a validated encoding name.
+fn lookup_named(rt: &mut Rt, original: Gc<Str>) -> PyResult<Value> {
+    let registry = ensure_encodings(rt)?;
+    let name = registry_key(rt, original)?;
+    let cache = rt.fields(registry).expect("registry fields").get(CACHE);
+    let cache = Gc::<Dict>::downcast(cache).expect("codec cache");
     if let Some(info) = dict::lookup(rt, cache, name)? {
         return Ok(info);
     }
@@ -315,13 +346,13 @@ fn lookup_named(rt: &mut Rt, original: &str) -> PyResult<Value> {
     }
     Err(rt.raise(
         Exc::LookupError,
-        format_args!("unknown encoding: {original}"),
+        format_args!("unknown encoding: {}", *original),
     ))
 }
 
 fn lookup(rt: &mut Rt, _: Value, encoding: Value) -> PyResult<Value> {
-    let encoding = name(rt, encoding, "lookup")?;
-    lookup_named(rt, &encoding)
+    let encoding = name_text(rt, encoding, "lookup")?;
+    lookup_named(rt, encoding)
 }
 
 fn register(rt: &mut Rt, _: Value, function: Value) -> PyResult<Value> {
@@ -435,7 +466,7 @@ fn apply(
     direction: Direction,
 ) -> PyResult<Value> {
     let name = Gc::<Str>::downcast(encoding).expect("validated encoding");
-    let info = lookup_named(rt, &name.to_string())?;
+    let info = lookup_named(rt, name)?;
     apply_info(rt, info, input, errors, encoding, direction)
 }
 

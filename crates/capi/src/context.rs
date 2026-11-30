@@ -3,9 +3,9 @@
 //!
 //! The objects are x2's `_contextvars` objects; the functions call their Python-level
 //! methods after CPython's exact type checks. Entering and leaving a context without
-//! `Context.run` needs the current-context state private to the builtins crate's
-//! `_contextvars` module, which registers a [`ContextHooks`] table at start-up
-//! ([`set_context_hooks`]).
+//! `Context.run`, and `PyContextVar_Get`'s direct lookup, need the current-context state
+//! private to the builtins crate's `_contextvars` module, which registers a
+//! [`ContextHooks`] table at start-up ([`set_context_hooks`]).
 
 use core::ffi::{CStr, c_char, c_int};
 use core::ptr::{self, null_mut};
@@ -51,6 +51,10 @@ pub struct ContextHooks {
     /// `PyContext_Exit`: restores the context current before the matching enter; raises
     /// `RuntimeError` when `context` was not entered or is not the current context.
     pub exit: ContextHook,
+    /// `PyContextVar_Get` of an exact `ContextVar`: its value in the current context, else
+    /// `default` (`Value::MISSING` when absent), else its own default; `None` when there is
+    /// none. Runs no Python.
+    pub get: fn(&mut VmThread, Value, Value) -> Option<Value>,
 }
 
 static CONTEXT_HOOKS: AtomicPtr<ContextHooks> = AtomicPtr::new(null_mut());
@@ -300,17 +304,30 @@ pub unsafe extern "C" fn PyContextVar_Get(
     let result = (|| {
         // SAFETY: valid object (caller contract); the static's address.
         let var = unsafe { checked(&mut vm.rt, var, &raw mut PyContextVar_Type, "ContextVar") }?;
-        if default_value.is_null() {
-            return call_method(vm, var, "get", &[]);
+        let default = if default_value.is_null() {
+            Value::MISSING
+        } else {
+            // SAFETY: valid object (caller contract).
+            unsafe { mirror::value(&mut vm.rt, default_value) }?
+        };
+        // A direct HAMT probe: `_decimal` reads its context variable on every operation.
+        // Without the builtins crate's services, `ContextVar.get` itself.
+        let hooks = CONTEXT_HOOKS.load(Ordering::Acquire);
+        if !hooks.is_null() {
+            // SAFETY: only `&'static ContextHooks` references are stored.
+            return Ok((unsafe { &*hooks }.get)(vm, var, default));
         }
-        // SAFETY: valid object (caller contract).
-        let default = unsafe { mirror::value(&mut vm.rt, default_value) }?;
-        call_method(vm, var, "get", &[default])
+        let args: &[Value] = if default.is_missing() { &[] } else { &[default] };
+        match call_method(vm, var, "get", args) {
+            Ok(found) => Ok(Some(found)),
+            Err(_) if vm.rt.catch(Exc::LookupError) => Ok(None),
+            Err(raised) => Err(raised),
+        }
     })();
     let stored = match result {
         // SAFETY: exported-function contract.
-        Ok(found) => unsafe { mirror::new_ref(&mut vm.rt, found) },
-        Err(_) if vm.rt.catch(Exc::LookupError) => null_mut(),
+        Ok(Some(found)) => unsafe { mirror::new_ref(&mut vm.rt, found) },
+        Ok(None) => null_mut(),
         Err(_) => {
             // SAFETY: writable output (caller contract).
             unsafe { *value = null_mut() };

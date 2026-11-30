@@ -91,17 +91,32 @@ static STATE: AtomicPtr<CapiState> = AtomicPtr::new(null_mut());
 static BOUND: AtomicPtr<Interpreter> = AtomicPtr::new(null_mut());
 
 /// A native call's reborrow, usable only in the attachment that entered the call.
+///
+/// It also carries that attachment's companion, so the C API functions the call makes
+/// (`_Py_Dealloc`, deferred drains, young-mirror checks) find it with one thread-local
+/// read and a check that the attachment still runs, instead of repeating the GIL and
+/// binding checks [`running_thread`] made on entry.
 #[derive(Clone, Copy)]
 struct Reborrow {
     rt: *mut Rt,
     thread: *mut ThreadState,
+    data: *mut ThreadData,
 }
 
 thread_local! {
     static REBORROW: Cell<Reborrow> = const { Cell::new(Reborrow {
         rt: null_mut(),
         thread: null_mut(),
+        data: null_mut(),
     }) };
+}
+
+/// The innermost call scope's reborrow when the attachment that entered it is still the
+/// one this OS thread runs (a `PyThreadState_Swap` inside the call makes it stale).
+#[inline]
+fn live_reborrow() -> Option<Reborrow> {
+    let scope = REBORROW.with(Cell::get);
+    (!scope.rt.is_null() && scope.thread == gil::current_thread_state()).then_some(scope)
 }
 
 /// The young-list position and both epochs at entry to the innermost call scope.
@@ -175,6 +190,12 @@ unsafe fn drop_thread_data(data: *mut ()) {
 /// The caller does not hold another reference to the companion or keep this one across calls
 /// into C or Python.
 unsafe fn thread_data<'a>() -> &'a mut ThreadData {
+    if let Some(scope) = live_reborrow() {
+        debug_assert!(gil::holds_gil(), "C API use without the GIL");
+        // SAFETY: the companion of the attachment that entered the live scope (it stays
+        // installed while the thread block runs); the caller excludes other references.
+        return unsafe { &mut *scope.data };
+    }
     // SAFETY: `running_thread` checks the attachment and GIL, caller excludes other references.
     unsafe { thread_data_for(running_thread()) }
 }
@@ -786,6 +807,7 @@ impl CallScope {
         }
         // SAFETY: the active state and its companion are disjoint and accessed under the GIL.
         let (state, data) = unsafe { (state(), thread_data_for(thread)) };
+        let companion = ptr::from_mut(&mut *data);
         let mark = data.mark;
         data.depth += 1;
         data.mark = CallMark {
@@ -797,6 +819,7 @@ impl CallScope {
             scope.replace(Reborrow {
                 rt: ptr::from_mut(rt),
                 thread,
+                data: companion,
             })
         });
         Self { previous, mark }
@@ -805,16 +828,17 @@ impl CallScope {
 
 impl Drop for CallScope {
     fn drop(&mut self) {
-        let thread = running_thread();
         let scope = REBORROW.with(Cell::get);
         assert_eq!(
-            thread, scope.thread,
+            gil::current_thread_state(),
+            scope.thread,
             "C call returned to a different attachment"
         );
+        debug_assert!(gil::holds_gil(), "C call returned without the GIL");
         // SAFETY: the scope holds this attachment's exclusive runtime reborrow.
         let rt = unsafe { &mut *scope.rt };
-        // SAFETY: no other companion access is live.
-        let data = unsafe { thread_data_for(thread) };
+        // SAFETY: the companion `enter` stored; no other companion access is live.
+        let data = unsafe { &mut *scope.data };
         if data.depth == 1 {
             if !data.drain.is_empty() || !data.trash.is_empty() {
                 gc_hooks::drain(rt);
@@ -825,7 +849,7 @@ impl Drop for CallScope {
             }
         }
         // SAFETY: as above; callbacks have exited their own scopes.
-        let data = unsafe { thread_data_for(thread) };
+        let data = unsafe { &mut *scope.data };
         data.depth -= 1;
         data.mark = self.mark;
         REBORROW.with(|scope| scope.set(self.previous));

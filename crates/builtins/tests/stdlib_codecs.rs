@@ -369,6 +369,33 @@ for mutation in ('clear', 'extend'):
     );
 }
 
+/// Normalized names key the registry directly; other spellings, `str` subclasses and the
+/// decoders' borrowed exact `bytes` keep CPython's results.
+#[test]
+fn lookup_spellings_share_one_codec_and_decoders_take_any_buffer() {
+    let mut interp = interpreter();
+    let vm = interp.main_context_mut();
+    run(
+        vm,
+        r"
+import codecs, _codecs
+class S(str): pass
+assert codecs.lookup('UTF-8') is codecs.lookup('utf-8') is codecs.lookup(S('utf-8')) is codecs.lookup('Utf 8')
+assert codecs.encode('\xe9', 'Latin 1') == b'\xe9' and codecs.decode(b'\xe9', S('latin-1')) == '\xe9'
+for name, message in [('no such codec', 'unknown encoding: no such codec'), ('NOPE', 'unknown encoding: NOPE')]:
+    try: codecs.lookup(name)
+    except LookupError as e: assert str(e) == message, e
+    else: raise AssertionError
+try: codecs.lookup('utf\0-8')
+except ValueError as e: assert str(e) == 'embedded null character', e
+else: raise AssertionError
+data = b'h\xc3\xa9'
+assert _codecs.utf_8_decode(data) == _codecs.utf_8_decode(bytearray(data)) == _codecs.utf_8_decode(memoryview(data)) == ('h\xe9', 3)
+assert _codecs.utf_8_decode(b'a\xe2\x82') == ('a', 1) and codecs.decode(b'\xff', 'utf-8', 'replace') == '\ufffd'
+",
+    );
+}
+
 #[test]
 fn decoding_callbacks_observe_full_incremental_input_and_can_replace_it() {
     let mut interp = interpreter();

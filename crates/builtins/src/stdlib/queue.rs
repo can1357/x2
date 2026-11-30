@@ -126,8 +126,18 @@ fn enqueue(rt: &mut Rt, this: Value, item: Value) -> PyResult<Value> {
     Ok(Value::NONE)
 }
 
+/// Whether a call passed no keyword arguments.
+fn no_keywords(kwnames: Value) -> bool {
+    Gc::<tuple::Tuple>::downcast(kwnames).is_none_or(|names| tuple::len(names) == 0)
+}
+
 fn put(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
     const NAME: &str = "put";
+    if let [item] = args
+        && no_keywords(kwnames)
+    {
+        return enqueue(rt, this, *item);
+    }
     let bound = Bound::new(rt, NAME, ["item", "block", "timeout"], args, kwnames)?;
     let [item, block, _timeout] = bound.values;
     if item.is_missing() {
@@ -164,10 +174,16 @@ fn dequeue(rt: &mut Rt, this: Value) -> PyResult<Option<Value>> {
     if count < capacity / 4 {
         set_capacity(rt, this, (capacity / 2).max(INITIAL_CAPACITY));
     }
-    let index = Value::int(start as i64).expect("queue index");
-    list::setitem(rt, storage, index, Value::NONE)?;
     let next = start + 1;
     let length = list::len(storage);
+    if next == length && length <= COMPACT_AFTER {
+        // Drained: reuse the (small) storage, so alternating `put`/`get` allocates nothing.
+        list::truncate(storage, 0);
+        set_head(rt, this, 0);
+        return Ok(Some(item));
+    }
+    let index = Value::int(start as i64).expect("queue index");
+    list::setitem(rt, storage, index, Value::NONE)?;
     if next == length {
         let fresh = list::from_slice(rt, &[])?;
         set_field(rt, this, ITEMS, fresh);
@@ -190,6 +206,9 @@ fn timeout_nanoseconds(rt: &mut Rt, value: Value) -> PyResult<i64> {
 
 fn get(rt: &mut Rt, this: Value, args: &[Value], kwnames: Value) -> PyResult<Value> {
     const NAME: &str = "get";
+    if args.is_empty() && no_keywords(kwnames) {
+        return take(rt, this, true, Value::NONE);
+    }
     let bound = Bound::new(rt, NAME, ["block", "timeout"], args, kwnames)?;
     bound.finish(rt, NAME)?;
     let [block, timeout] = bound.values;

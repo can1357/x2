@@ -70,6 +70,7 @@ const THROUGHPUT_ROUNDS: usize = 5;
 static CAPI_CONTEXT_HOOKS: capi::context::ContextHooks = capi::context::ContextHooks {
     enter: builtins::stdlib::contextvars::capi_context_enter,
     exit: builtins::stdlib::contextvars::capi_context_exit,
+    get: builtins::stdlib::contextvars::capi_var_get,
 };
 
 /// Signal and fork hooks the C API calls for `PyOS_*` and `PySignal_SetWakeupFd`.

@@ -185,8 +185,9 @@ for the `Trace` class, reports, controls, runtime options, events and IR experim
 `released(rt, f)` (one `Py_BEGIN_ALLOW_THREADS` bracket), `syscall(rt, f)` (PEP 475: `f` returns
 `Result<T, errno>`, `EINTR` re-takes the GIL, runs `service_poll` and retries; a handler's
 exception propagates), `errno`/`check`/`check_size` (read errno inside the closure),
-`HeldBytes` (a `y*` argument pinned or copied for the closure), `Detached` (non-`Send` interior
-state for the closure) and `NativeMutex`/`NativeGuard` (per-object lock taken under the GIL whose
+`HeldBytes` (a `y*` argument for the closure: an exact `bytes` borrowed, other exporters pinned),
+`Detached` (non-`Send` interior state for the closure) and `NativeMutex`/`NativeGuard`
+(per-object lock taken under the GIL whose
 contended wait releases it; `try_lock`, `lock`, `lock_until`, `held_here`, `unlocked`). Closures
 touch no `Value`, heap object, `Rt` or payload cell. The calling thread resumes its own stable
 block (ADR 0173); callers re-read shared object state afterwards and

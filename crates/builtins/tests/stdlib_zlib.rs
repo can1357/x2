@@ -235,6 +235,12 @@ with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
 with zipfile.ZipFile(io.BytesIO(buffer.getvalue())) as archive:
     assert archive.read('a.txt') == payload and archive.read('b.bin') == bytes(range(256)) * 10
     assert archive.testzip() is None
+
+# Exact bytes skip the buffer export; other exporters and a subclass's __buffer__ do not.
+class Lent(bytes):
+    def __buffer__(self, flags): return memoryview(b'zz')
+assert zlib.crc32(b'abcdefgh') == zlib.crc32(bytearray(b'abcdefgh')) == zlib.crc32(memoryview(b'abcdefgh')) == 0xaeef2a50
+assert zlib.crc32(Lent(b'ab')) == zlib.crc32(b'zz') and zlib.adler32(Lent(b'ab'), 7) == zlib.adler32(b'zz', 7)
 "#;
 
 #[test]

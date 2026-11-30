@@ -1387,13 +1387,13 @@ unsafe fn heap_module(tp: *mut PyTypeObject) -> *mut PyObject {
 /// `tp` is a valid type object.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyType_GetModule(tp: *mut PyTypeObject) -> *mut PyObject {
-    // SAFETY: exported-function contract.
-    let rt = unsafe { crate::rt() };
+    // The runtime and the name are only looked up on the error paths: this runs on every
+    // call of a module-state-using C method (`_decimal`'s arithmetic).
     // SAFETY: valid type object (caller contract).
     unsafe {
-        let name = c_name(tp);
         if (*tp).tp_flags & Py_TPFLAGS_HEAPTYPE == 0 {
-            let _raised = rt.raise(
+            let name = c_name(tp);
+            let _raised = crate::rt().raise(
                 Exc::TypeError,
                 format_args!("PyType_GetModule: Type '{name}' is not a heap type"),
             );
@@ -1401,7 +1401,8 @@ pub unsafe extern "C" fn PyType_GetModule(tp: *mut PyTypeObject) -> *mut PyObjec
         }
         let module = heap_module(tp);
         if module.is_null() {
-            let _raised = rt.raise(
+            let name = c_name(tp);
+            let _raised = crate::rt().raise(
                 Exc::TypeError,
                 format_args!("PyType_GetModule: Type '{name}' has no associated module"),
             );

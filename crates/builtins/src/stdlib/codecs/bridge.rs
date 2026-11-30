@@ -23,7 +23,7 @@ fn lookup(rt: &mut Rt, encoding: Value) -> PyResult<Value> {
 
 fn lookup_text(rt: &mut Rt, encoding: Value, operation: &str) -> PyResult<Value> {
     let name = Gc::<Str>::downcast(encoding).expect("object codec parameter validation");
-    let info = lookup_named(rt, &name.to_string())?;
+    let info = lookup_named(rt, name)?;
     let key = intern::intern_static(rt, "_is_text_encoding")?;
     if let Some(text) = attribute::getattr_opt(rt, info, key)?
         && !number::truthy(rt, text)?

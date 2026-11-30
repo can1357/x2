@@ -352,7 +352,8 @@ Native modules go through `crates/builtins/src/stdlib/release.rs` rather than ca
   on `EINTR` the GIL is re-taken, the poll bits are serviced (Python handlers on the main thread;
   their exception ends the call) and the call is retried. Calls that recompute a timeout
   (`poll`, `select`, `kqueue`, socket timeouts, `sem_timedwait`) loop over `released` themselves.
-- `release::HeldBytes`: a `y*` argument for the closure (pinned contiguous export, else a copy);
+- `release::HeldBytes`: a `y*` argument for the closure (an exact `bytes` borrowed: immutable,
+  nonmoving, kept alive by the caller's argument; otherwise the pinned contiguous export);
   writable targets detach a `PinnedView` (§5.3). Both are released on every path, including a
   handler's exception.
 - `release::NativeMutex`/`NativeGuard` (§5.4) and `release::Detached` (non-`Send` interior state
