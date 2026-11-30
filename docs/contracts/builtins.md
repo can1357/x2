@@ -89,6 +89,69 @@ impl EventEmitter {
   data properties before the members are defined. `fields` names the own properties the
   initializer creates (inline storage). Node's `EventEmitter`, streams, `net` and `http`
   classes (`js_runtime::node`) are open classes over sealed state records.
+- **Python open classes** (`#[native(py, open, module = "...", name = "Outer.Inner", bases =
+  [Type, "module.Name"], metaclass = ..., firstlineno = N, fields = [...])]` on an impl
+  block over a unit struct; ADR 0218, `binding::PyOpenClass`): the class of a ported library
+  module (docs/roadmap/stdlib-in-rust.md, "What a port is"). `Type::PY.create(vm)` builds it
+  as its class statement does: the bases resolved (another open class or a payload class by
+  type, which `install`s it, or an attribute of a module, imported then: a Python class,
+  another port's, `builtins.dict`, `io.BufferedIOBase`, `_socket.socket`,
+  `builtins.Exception`), `__mro_entries__` applied, the explicit or derived metaclass, its
+  `__prepare__`, then `__module__`, `__qualname__`, `__firstlineno__`, `__doc__` (the impl
+  block's doc comment), the members in declaration order and `__static_attributes__`
+  (`fields`) stored through the namespace's `__setitem__`, then `metaclass(name, bases,
+  namespace)`, whose `type.__new__` runs `__set_name__` and `__init_subclass__`. Each
+  `create` makes a new class (a port's `exec` calls it, so `reload` rebuilds the classes);
+  `install` returns the interpreter's latest, building it once. The class is an ordinary
+  heap class: assignable attributes, subclasses, multiple inheritance with Python classes.
+  Instances have no payload: state lives in instance attributes under the upstream names.
+  A payload class (`subclass` on its struct) may only be the root of a hierarchy upstream
+  never mixes with another payload-carrying base; `type()` refuses two such bases.
+  - Members: a function taking `this: This` is a `method_descriptor` whose definition is
+    `MethodDef::any_receiver`: it accepts any receiver, as a Python function does (an
+    unbound call without arguments reports the missing `self`). `#[native(class)]`, and the
+    names `__init_subclass__` and `__class_getitem__`, make a `classmethod`; `__new__` is a
+    `staticmethod` receiving the class; a function without `this` is a `staticmethod` over
+    a builtin function; `#[getter] fn x`/`#[setter] fn set_x` make a `property`;
+    `#[native(attr)] fn x(rt) -> R` stores its result as the data attribute `x`;
+    `#[native(alias = "get")]` binds the same object under another name right after it, and
+    a stub `#[native(py = "__rand__", same = "__and__")] fn rand() {}` binds the namespace's
+    entry for an earlier member at its own position (`__rand__ = __and__` later in a body);
+    `#[native(doc = "...")]` (on the block or a member) is the `__doc__` verbatim, as CPython
+    left the docstring (leading and trailing newlines kept), where the doc comment is trimmed
+    and then documents only the Rust item. These are the real
+    `classmethod`, `staticmethod` and `property` objects with the upstream `__module__`,
+    `__qualname__` and `__doc__`.
+  - Arguments bind as the Python function of `#[native(signature = "(self, a, b=1, *args,
+    c, **kw)")]` binds them (`binding::bind`, CPython's `initialize_locals` rules), with
+    Python's messages (`Server.__init__() missing 1 required positional argument: 'value'`,
+    `takes from 2 to 3 positional arguments but 4 were given`, `got an unexpected keyword
+    argument`, `got multiple values for argument`), built by the same functions as for
+    Python functions (`vm::call`). After the receiver, each named parameter is one Rust
+    parameter in order; one with a default is an `Option` (`None` when not passed: the body
+    applies the upstream default); `*args` is a trailing `&[Value]`, `**kwargs` a last
+    `Value` (the dict). Without `signature` the Rust parameter names are the signature, all
+    positional-or-keyword. The text, receiver marked `$`, is `__text_signature__`, so
+    `inspect.signature` of a bound method matches upstream. (The Clinic binder words errors
+    as C functions do and is for natives standing for C functions.)
+  - Each member's definition is the constant `Type::PY_<FUNCTION>` (`PY___INIT__` for
+    `fn __init__`), what `protocol::Found::is` compares.
+- **Protocol calls** (`binding::protocol`): Rust standing for Python source reads
+  `self.attr` with `protocol::getattr`, writes with `setattr`, and calls `self.method(...)`
+  through `protocol::method`, whose `Found::is(Type::PY_METHOD)` says the lookup found the
+  port's own definition unshadowed (run the Rust body directly) and whose `call` runs
+  anything else: a subclass's override, a method replaced on the class or assigned on the
+  instance, a property, `__getattr__`. `super_method(rt, Type::PY, Type::PY_METHOD, obj,
+  &NAME)` is `super().name` as that method sees it. Names are `protocol::Name` statics,
+  interned once per interpreter. The lookups go through a per-interpreter table of two-way
+  sets keyed by the name and the receiver type's version, holding the interpreter's own
+  attribute plans (`objects::attrs::LoadPlan`/`StorePlan`) with their per-hit checks, as
+  `js_runtime::node::ic` does for Node's classes.
+- **Module globals** (`binding::Global::new("http.client", "_MAXLINE")`): a global the source
+  reads at call time, of its own module or another. `get` imports the module on first use and
+  reads its dict through a cell holding the entry's index under the dict's keys version, so
+  module-attribute assignment and `mock.patch` take effect at the next read; a dict whose keys
+  changed is looked up again, a name it lacks goes to the module's attribute protocol.
 
 ## `_x2`: x2-native introspection (ADRs 0031, 0204, 0206, 0207 and 0208)
 

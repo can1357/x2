@@ -1,5 +1,6 @@
 //! `#[native(js, open)]` on an impl block: a JavaScript heap class whose members are natives
-//! taking the receiver as `this: This` (ADR 0200, `vm::binding::open`).
+//! taking the receiver as `this: This` (ADR 0200, `vm::binding::open`). `#[native(py, open)]`
+//! is the Python form ([`crate::open_py`]).
 
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -41,7 +42,10 @@ impl Member {
             return fail("an open class has no payload to return: return `This` or a value");
         }
         if options.renames().py.is_some() || options.selected() == (true, false) {
-            return fail("an open class is JavaScript only");
+            return fail("a JavaScript open class's members are JavaScript only");
+        }
+        if options.signature.is_some() || options.attr || options.doc.is_some() {
+            return fail("`signature`, `attr` and `doc` belong to Python open classes");
         }
         let role = match role {
             Some(Role::Constructor) if !params.this => {
@@ -106,8 +110,23 @@ impl Member {
 
 /// The impl block of an open class: every function a member, and the class `Type::JS`.
 pub fn methods(options: Options, mut item: ItemImpl) -> syn::Result<TokenStream> {
-    if options.renames().py.is_some() || options.selected() == (true, false) {
-        return Err(Error::new_spanned(&item.self_ty, "an open class is JavaScript only"));
+    if options.selected() == (true, false) {
+        return crate::open_py::methods(options, item);
+    }
+    if options.selected() != (false, true) {
+        return Err(Error::new_spanned(
+            &item.self_ty,
+            "an open class is built for one language: name `py` or `js`",
+        ));
+    }
+    if options.renames().js.is_some() {
+        return Err(Error::new_spanned(&item.self_ty, "name an open class with `name = \"...\"`"));
+    }
+    if options.bases.is_some() || options.metaclass.is_some() || options.firstlineno.is_some() || options.doc.is_some() {
+        return Err(Error::new_spanned(
+            &item.self_ty,
+            "`bases`, `metaclass`, `firstlineno` and `doc` describe a Python open class: JavaScript takes `extends` or `base`",
+        ));
     }
     let ty = (*item.self_ty).clone();
     let policy = options.policy.unwrap_or(Policy::Coerce);

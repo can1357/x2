@@ -280,6 +280,64 @@ pub fn new_native_function(rt: &mut Rt, def: &'static MethodDef, self_: Value) -
     alloc_native(rt, BuiltinType::BuiltinFunction, def, None, self_)
 }
 
+/// The native function of a member of a Python class built from Rust, before the class
+/// exists.
+///
+/// [`MethodDef::any_receiver`] marks the member's definition. An instance method becomes a
+/// `method_descriptor`, a static method a `builtin_function_or_method` without a receiver.
+/// `object` stands for the owner until [`set_method_owner`] names the class that came out of
+/// the class's construction.
+///
+/// # Panics
+/// If `def` is not such a method or static method.
+pub fn new_open_method(rt: &mut Rt, def: &'static MethodDef) -> PyResult<Value> {
+    assert!(def.any_receiver, "a member of an open class");
+    let object = rt.ty(BuiltinType::Object);
+    match def.kind {
+        MethodKind::Method(_) => alloc_native(rt, BuiltinType::MethodDescriptor, def, Some(object), Value::UNBOUND),
+        MethodKind::StaticMethod(_) => alloc_native(rt, BuiltinType::BuiltinFunction, def, Some(object), Value::NONE),
+        _ => panic!("an open method or static method"),
+    }
+}
+
+/// A `staticmethod` (`class == false`) or `classmethod` around `function`, a function
+/// [`new_open_method`] made.
+///
+/// Its `__module__` and `__qualname__` are given: the class's `__module__` and `Class.name`
+/// (the owner is not known while the namespace is filled, and the wrapper copies these when
+/// it is made, as `staticmethod(f)` does).
+///
+/// # Errors
+/// Allocation failures.
+///
+/// # Panics
+/// If `function` is not a native function.
+pub fn new_open_wrapper(rt: &mut Rt, function: Value, class: bool, module: Value, qualname: Value) -> PyResult<Value> {
+    let def = Gc::<NativeFunction>::downcast(function).expect("a native function").def();
+    let name = crate::intern::intern_static(rt, def.name)?;
+    let doc = def_doc(rt, def, None, Value::NONE)?;
+    let kind = if class { BuiltinType::ClassMethod } else { BuiltinType::StaticMethod };
+    wrappers::new_wrapper(rt, kind, function, [module, name, qualname, doc])
+}
+
+/// Names `owner` as the class of a function made by [`new_open_method`].
+///
+/// That is its `__objclass__`, `__qualname__` and repr. `false`, with nothing changed, for
+/// any other value, such as a namespace entry the metaclass replaced.
+pub fn set_method_owner(rt: &Rt, function: Value, owner: Gc<Type>) -> bool {
+    let Some(function) = Gc::<NativeFunction>::downcast(function) else { return false };
+    let open = matches!(
+        function.ty().builtin.get(),
+        Some(BuiltinType::MethodDescriptor | BuiltinType::BuiltinFunction)
+    ) && function.def.get().is_some_and(|def| def.any_receiver)
+        && function.owner() == Some(rt.ty(BuiltinType::Object));
+    if open {
+        function.owner.set(Some(owner));
+        rt.barrier(function);
+    }
+    open
+}
+
 /// The dunders CPython implements as slot wrappers (`wrapper_descriptor`); every other
 /// method is a `method_descriptor`.
 fn wrapper_name(name: &str) -> bool {
@@ -712,6 +770,11 @@ fn call_native_impl<const FROM_FRAME: bool>(
             invoke::<FROM_FRAME>(rt, &callee, Style::Method, nf, callee.bound, args, kwnames)
         }
         Some(BuiltinType::MethodDescriptor) => {
+            if positional == 0 && callee.def.any_receiver {
+                // As a Python function: the body's binder reports the missing receiver,
+                // or finds it among the keywords.
+                return invoke::<FROM_FRAME>(rt, &callee, Style::Method, nf, Value::UNBOUND, args, kwnames);
+            }
             if positional == 0 {
                 let name = callee.qualified(rt);
                 return Err(rt.raise(
@@ -778,10 +841,11 @@ fn call_native_impl<const FROM_FRAME: bool>(
 }
 
 /// `descriptor 'name' for 'Owner' objects doesn't apply to a 'X' object` unless `receiver`
-/// is an instance of the descriptor's owner.
+/// is an instance of the descriptor's owner or the definition takes any receiver
+/// ([`MethodDef::any_receiver`]).
 fn check_receiver(rt: &mut Rt, callee: &Callee, receiver: Value) -> PyResult<()> {
     let owner = callee.owner.expect("descriptors have an owner");
-    if mro::is_subtype(rt.type_of(receiver), owner) {
+    if callee.def.any_receiver || mro::is_subtype(rt.type_of(receiver), owner) {
         return Ok(());
     }
     Err(rt.raise(
@@ -1160,7 +1224,8 @@ fn core_doc(
     owner: Option<Gc<Type>>,
     bound: Value,
 ) -> PyResult<Option<&'static str>> {
-    if def.data != 0 {
+    // An open class's member documents itself; the table knows only CPython's types.
+    if def.data != 0 || def.any_receiver {
         return Ok(None);
     }
     if let Some(owner) = owner {

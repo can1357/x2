@@ -129,6 +129,21 @@
 //! method call than a sealed class, whose payload is inside the instance. A function
 //! returning `Self` makes an instance of the class itself in both layouts.
 //!
+//! # Python classes from Rust
+//!
+//! `#[native(py, open, module = "...")]` on an impl block (ADR 0218) makes a
+//! [`PyOpenClass`]: no payload, built as its upstream class statement builds it, through
+//! the metaclass's `__prepare__` and `metaclass(name, bases, namespace)`. Bases (`bases =
+//! [Type, "module.Name"]`) are other open classes, payload classes or anything a module
+//! exports; `metaclass = ...` names the metaclass. Methods take `this: This` (any
+//! receiver) and bind their arguments as the Python function of `signature = "(self, ...)"`
+//! does ([`Signature`], [`bind`]): absent parameters with defaults arrive as `None` in an
+//! `Option`. `#[native(class)]` makes a `classmethod`, a function without `this` a
+//! `staticmethod`, `#[getter]`/`#[setter]` a `property`, `#[native(attr)]` a data attribute.
+//! Each member's definition is also a constant (`Type::PY_HANDLE` for `fn handle`), which
+//! [`protocol::Found::is`] compares with what a lookup found: [`protocol`] reads attributes,
+//! calls overridable methods and reads module globals the way the Python source does.
+//!
 //! # `pure`
 //!
 //! `pure` on a function of `f64`, `bool`, `i32` and `u32` declares a body that is
@@ -141,14 +156,20 @@
 mod class;
 mod open;
 mod payload;
+pub mod protocol;
 mod returns;
+mod signature;
 
 pub use abi::Value;
 pub use class::{
     ALLOCATE, Class, ClassInfo, class_alloc, class_arg, class_init, class_instance, class_payload,
     class_ref, undeletable,
 };
-pub use open::{Base, Member, MemberKind, OpenClass, Setup};
+pub use open::{
+    Base, Member, MemberKind, OpenClass, PyBase, PyMember, PyMemberKind, PyOpenClass, Setup,
+};
+pub use protocol::{Found, Global, Name};
+pub use signature::{Bound, Signature, bind};
 pub use gc::Tracer;
 pub use objects::native::NativeObject;
 pub use objects::string::Str;

@@ -123,8 +123,16 @@ impl Member {
         let returns = Returns::parse(&sig.output, Some(ty));
         let instance = matches!(returns, Returns::Instance { .. });
         let fail = |message: &str| Err(Error::new_spanned(sig, message));
-        if !options.aliases.is_empty() || options.hidden || options.enumerable || options.setup || options.class {
-            return fail("`alias`, `hidden`, `enumerable`, `class` and `setup` belong to open classes");
+        if !options.aliases.is_empty()
+            || options.hidden
+            || options.enumerable
+            || options.setup
+            || options.class
+            || options.signature.is_some()
+            || options.attr
+            || options.doc.is_some()
+        {
+            return fail("`alias`, `hidden`, `enumerable`, `class`, `setup`, `signature`, `attr` and `doc` belong to open classes");
         }
         if params.this && (!params.receiver || marked.is_some_and(|role| role != Role::Setter)) {
             return fail("in a sealed class, `this: This` follows `&self` in a method or setter: it names the payload's instance");
@@ -281,10 +289,19 @@ pub fn methods(options: TokenStream, mut item: ItemImpl) -> syn::Result<TokenStr
     if options.open {
         return crate::open::methods(options, item);
     }
-    if options.module.is_some() || options.name.is_some() || options.fields.is_some() || options.extends.is_some() || options.base.is_some() {
+    if options.module.is_some()
+        || options.name.is_some()
+        || options.fields.is_some()
+        || options.extends.is_some()
+        || options.base.is_some()
+        || options.bases.is_some()
+        || options.metaclass.is_some()
+        || options.firstlineno.is_some()
+        || options.doc.is_some()
+    {
         return Err(Error::new_spanned(
             &item.self_ty,
-            "`module`, `name`, `fields`, `extends` and `base` describe an open class: add `open`, or name a sealed class on its struct",
+            "`module`, `name`, `fields`, `extends`, `base`, `bases`, `metaclass`, `firstlineno` and `doc` describe an open class: add `open`, or name a sealed class on its struct",
         ));
     }
     let languages = options.selected();

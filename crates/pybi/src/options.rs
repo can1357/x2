@@ -2,7 +2,7 @@
 
 use proc_macro2::{Span, TokenStream};
 use syn::parse::Parser;
-use syn::{Attribute, Error, Expr, ExprArray, ExprLit, Lit, LitStr, Meta, Path, Token};
+use syn::{Attribute, Error, Expr, ExprArray, ExprLit, ExprPath, Lit, LitInt, LitStr, Meta, Path, Token};
 
 use crate::{Language, Policy};
 
@@ -21,11 +21,32 @@ impl Scope {
             Self::Function => "expected `py`, `js`, `pure`, `coerce` or `validate`",
             Self::Struct => "expected `module = \"...\"`, `name = \"...\"` or `subclass`",
             Self::Impl => {
-                "expected `py`, `js`, `coerce`, `validate`, or for an open class `open`, `module`, `name`, `fields`, `extends` or `base`"
+                "expected `py`, `js`, `coerce`, `validate`, or for an open class `open`, `module`, `name`, `fields`, `extends`, `base`, `bases`, `metaclass`, `firstlineno` or `doc`"
             }
             Self::Member => {
-                "expected `py`, `js`, `coerce`, `validate`, or in an open class `alias`, `hidden`, `enumerable`, `class` or `setup`"
+                "expected `py`, `js`, `coerce`, `validate`, or in an open class `alias`, `hidden`, `enumerable`, `class`, `setup`, `signature`, `attr`, `doc` or `same`"
             }
+        }
+    }
+}
+
+/// A base or the metaclass of a Python open class.
+pub enum ClassRef {
+    /// A Rust type with a `PY` class (an open class or a payload class).
+    Type(Path),
+    /// `"module.Name"` or `"package.module:Outer.Inner"`: imported when the class is built.
+    Import(LitStr),
+}
+
+impl ClassRef {
+    fn parse(expr: &Expr) -> syn::Result<Self> {
+        match expr {
+            Expr::Lit(ExprLit { lit: Lit::Str(text), .. }) => Ok(Self::Import(text.clone())),
+            Expr::Path(ExprPath { path, qself: None, .. }) => Ok(Self::Type(path.clone())),
+            other => Err(Error::new_spanned(
+                other,
+                "expected a type with an open or payload Python class, or \"module.Name\"",
+            )),
         }
     }
 }
@@ -62,8 +83,27 @@ pub struct Options {
     pub enumerable: bool,
     /// `setup`: the open class's setup function, not a member.
     pub setup: bool,
-    /// `class`: a member of the constructor even though it takes `this` (`EventEmitter.init`).
+    /// `class`: a member of the constructor even though it takes `this` (`EventEmitter.init`);
+    /// in a Python open class, a `classmethod`.
     pub class: bool,
+    /// `bases = [Type, "module.Name"]`: a Python open class's bases.
+    pub bases: Option<Vec<ClassRef>>,
+    /// `metaclass = Type` or `"module.Name"`: a Python open class's explicit metaclass.
+    pub metaclass: Option<ClassRef>,
+    /// `firstlineno = N`: the line of the upstream class statement (`__firstlineno__`).
+    pub firstlineno: Option<LitInt>,
+    /// `signature = "(self, a, b=1, *, c)"`: a Python open class member's upstream
+    /// signature.
+    pub signature: Option<LitStr>,
+    /// `attr`: a Python open class member that is a data attribute, the function's result.
+    pub attr: bool,
+    /// `doc = "..."`: a Python open class's or member's `__doc__`, verbatim (the upstream
+    /// docstring after the compiler's dedent, leading and trailing newlines included), in
+    /// place of the doc comment, which then documents the Rust item only.
+    pub doc: Option<LitStr>,
+    /// `same = "__and__"`: a Python open class member binding, at its own position, the
+    /// namespace entry an earlier member made (`__rand__ = __and__` later in a class body).
+    pub same: Option<LitStr>,
 }
 
 /// One value per selected language.
@@ -92,8 +132,14 @@ impl Options {
                 "pure" => scope == Scope::Function,
                 "subclass" => class,
                 "module" | "name" => class || scope == Scope::Impl,
-                "open" | "fields" | "extends" | "base" => scope == Scope::Impl,
-                "alias" | "hidden" | "enumerable" | "setup" | "class" => scope == Scope::Member,
+                "open" | "fields" | "extends" | "base" | "bases" | "metaclass" | "firstlineno" => {
+                    scope == Scope::Impl
+                }
+                "alias" | "hidden" | "enumerable" | "setup" | "class" | "signature" | "attr" => {
+                    scope == Scope::Member
+                }
+                "doc" => matches!(scope, Scope::Impl | Scope::Member),
+                "same" => scope == Scope::Member,
                 _ => false,
             };
             if !known {
@@ -109,6 +155,13 @@ impl Options {
                 "open" => options.open,
                 "fields" => options.fields.is_some(),
                 "extends" | "base" => options.extends.is_some() || options.base.is_some(),
+                "bases" => options.bases.is_some(),
+                "metaclass" => options.metaclass.is_some(),
+                "firstlineno" => options.firstlineno.is_some(),
+                "signature" => options.signature.is_some(),
+                "attr" => options.attr,
+                "doc" => options.doc.is_some(),
+                "same" => options.same.is_some(),
                 "alias" => false,
                 "hidden" => options.hidden,
                 "enumerable" => options.enumerable,
@@ -155,6 +208,19 @@ impl Options {
                 }
                 "extends" => options.extends = Some(meta.value()?.parse()?),
                 "base" => options.base = Some(meta.value()?.parse()?),
+                "bases" => {
+                    let list: ExprArray = meta.value()?.parse()?;
+                    options.bases = Some(list.elems.iter().map(ClassRef::parse).collect::<syn::Result<_>>()?);
+                }
+                "metaclass" => {
+                    let expr: Expr = meta.value()?.parse()?;
+                    options.metaclass = Some(ClassRef::parse(&expr)?);
+                }
+                "firstlineno" => options.firstlineno = Some(meta.value()?.parse()?),
+                "signature" => options.signature = Some(meta.value()?.parse()?),
+                "doc" => options.doc = Some(meta.value()?.parse()?),
+                "same" => options.same = Some(meta.value()?.parse()?),
+                "attr" => options.attr = true,
                 "alias" => options.aliases.push(meta.value()?.parse()?),
                 "hidden" => options.hidden = true,
                 "enumerable" => options.enumerable = true,

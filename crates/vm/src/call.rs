@@ -1734,7 +1734,7 @@ fn bind_params(
             }
             return Err(unexpected_keyword(
                 rt,
-                code,
+                (posonly, total),
                 &qualname(),
                 kwtuple,
                 key,
@@ -1858,7 +1858,7 @@ fn bind_js_params(
                 };
                 return Err(unexpected_keyword(
                     rt,
-                    code,
+                    (code.posonly(), total),
                     &qualname,
                     kwtuple,
                     key,
@@ -1885,7 +1885,7 @@ fn missing_names(code: &Code, params: &[Value], start: usize, end: usize) -> Vec
 }
 
 /// `f() missing N required KIND argument(s): 'a', 'b', and 'c'`.
-fn missing_arguments(rt: &mut Rt, qualname: &str, kind: &str, names: &[String]) -> Raised {
+pub(crate) fn missing_arguments(rt: &mut Rt, qualname: &str, kind: &str, names: &[String]) -> Raised {
     let listed = match names {
         [one] => one.clone(),
         [first, second] => format!("{first} and {second}"),
@@ -1917,6 +1917,19 @@ fn too_many_positional(
         .filter(|value| !value.is_unbound())
         .count();
     let defcount = Gc::<Tuple>::downcast(function.defaults()).map_or(0, tuple::len);
+    too_many_positional_error(rt, qualname, (argcount, defcount), given, kwonly_given)
+}
+
+/// [`too_many_positional`] from the counts: `argcount` positional parameters, the last
+/// `defcount` of them with defaults, `given` positional arguments and `kwonly_given`
+/// keyword-only ones.
+pub(crate) fn too_many_positional_error(
+    rt: &mut Rt,
+    qualname: &str,
+    (argcount, defcount): (usize, usize),
+    given: usize,
+    kwonly_given: usize,
+) -> Raised {
     let (signature, plural) = if defcount > 0 {
         (
             format!(
@@ -1951,16 +1964,15 @@ fn too_many_positional(
 
 /// The error for a keyword no parameter accepts: positional-only names passed by keyword, or
 /// `f() got an unexpected keyword argument 'k'` with CPython's "Did you mean" suggestion.
-fn unexpected_keyword(
+/// `posonly` of the `total` named parameters (`param_name(index)`) are positional-only.
+pub(crate) fn unexpected_keyword(
     rt: &mut Rt,
-    code: &Code,
+    (posonly, total): (usize, usize),
     qualname: &str,
     kwtuple: Gc<Tuple>,
     key: Gc<Str>,
     param_name: &dyn Fn(usize) -> Value,
 ) -> Raised {
-    let posonly = code.posonly();
-    let total = code.argcount() + code.kwonly();
     if posonly > 0 {
         let mut conflicts = Vec::new();
         for slot in 0..posonly {

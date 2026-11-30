@@ -718,6 +718,12 @@ pub struct MethodDef {
     /// on `obj` instead of constructing (Node's `Readable.call(this, opts)`; ADR 0200).
     /// What it returns, when not `undefined`, is the call's result.
     pub js_es5_init: bool,
+    /// True for a method of a Python class built from Rust (`#[native(py, open)]`): its
+    /// `method_descriptor` accepts any receiver, as a Python function does, instead of
+    /// checking it against the owning class. A call of the unbound descriptor without
+    /// positional arguments passes `Value::UNBOUND` as the receiver, so the body's binder
+    /// reports the missing `self` (or takes it by keyword) as a Python function would.
+    pub any_receiver: bool,
     /// Data for shared bodies ([`NativeFn::Foreign`], [`MethodKind::ForeignGetSet`]): the
     /// address of the C definition they run; 0 for every other definition.
     pub data: usize,
@@ -859,6 +865,7 @@ impl MethodDef {
             typed_window: None,
             js_receiver: false,
             js_es5_init: false,
+            any_receiver: false,
             data: 0,
             js_length: None,
         }
@@ -973,6 +980,12 @@ impl MethodDef {
     pub const fn with_js_es5_init(mut self) -> Self {
         self.js_receiver = true;
         self.js_es5_init = true;
+        self
+    }
+
+    /// Marks a method whose descriptor accepts any receiver ([`MethodDef::any_receiver`]).
+    pub const fn with_any_receiver(mut self) -> Self {
+        self.any_receiver = true;
         self
     }
 

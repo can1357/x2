@@ -2,6 +2,8 @@
 //!
 //! `type.__new__` owns class-cell propagation, `__set_name__` and `__init_subclass__`;
 //! this module resolves bases, prepares and executes the body, and checks its returned cell.
+//! [`build_open`] makes a Python class described in Rust ([`PyOpenClass`]) the same way,
+//! with a namespace the description fills instead of a body.
 
 use std::sync::OnceLock;
 
@@ -16,6 +18,7 @@ use objects::{
     attribute, container, descr, intern, mro, repr,
 };
 
+use crate::binding::{PyBase, PyMemberKind, PyOpenClass};
 use crate::call;
 use crate::cell::ClosureCell;
 use crate::frame;
@@ -246,6 +249,172 @@ fn build_in_namespace(
         }
     }
     Ok(class)
+}
+
+/// The class `base` names: installed by Rust, or imported (`module`, then each segment of
+/// `name`).
+fn resolve_open_base(vm: &mut VmThread, base: PyBase) -> PyResult<Value> {
+    match base {
+        PyBase::Class(install) => install(vm),
+        PyBase::Import { module, name } => {
+            let module = intern::intern_static(&mut vm.rt, module)?;
+            let mut found = crate::import::import_module(vm, module)?;
+            for segment in name.split('.') {
+                let key = intern::intern_static(&mut vm.rt, segment)?;
+                found = attribute::getattr(&mut vm.rt, found, key)?;
+            }
+            Ok(found)
+        }
+    }
+}
+
+/// `namespace[key] = value` for an interned `key`.
+fn define(vm: &mut VmThread, namespace: Value, key: &'static str, value: Value) -> PyResult<()> {
+    let key = intern::intern_static(&mut vm.rt, key)?;
+    container::setitem(&mut vm.rt, namespace, key, value)
+}
+
+/// Builds the class `class` describes as its upstream class statement builds it: the bases
+/// resolved (`__mro_entries__` included), the metaclass (explicit, else the most derived of
+/// the bases'), the namespace from its `__prepare__`, then `__module__`, `__qualname__`,
+/// `__firstlineno__`, `__doc__`, the members in order and `__static_attributes__` stored
+/// through the namespace's `__setitem__`, and finally `metaclass(name, bases, namespace)`,
+/// whose `type.__new__` runs `__set_name__` and `__init_subclass__`. The methods' owner is
+/// the new class once it exists.
+///
+/// # Errors
+/// What any of those steps raises.
+pub(crate) fn build_open(vm: &mut VmThread, class: &'static PyOpenClass) -> PyResult<Value> {
+    let count = class.bases.len();
+    let methods: usize = class.members.iter().map(|member| member.kind.methods()).sum();
+    // Bases, then the original tuple, the resolved bases, the metaclass, the name and the
+    // namespace, then each method descriptor until its owner is set.
+    let (original, resolved, meta, name, namespace, first_method) =
+        (count, count + 1, count + 2, count + 3, count + 4, count + 5);
+    rooted(vm, first_method + methods, |vm, slots| {
+        for (index, &base) in class.bases.iter().enumerate() {
+            let base = resolve_open_base(vm, base)?;
+            slots.set(index, base);
+        }
+        let bases = tuple::from_slice(&mut vm.rt, &slots[..count])?;
+        slots.set(original, bases);
+        let bases = resolve_bases(vm, slots[original], &slots[..count], false)?;
+        slots.set(resolved, bases);
+        let bases_tuple = Gc::<Tuple>::downcast(bases).expect("resolved bases are a tuple");
+        let explicit = match class.metaclass {
+            Some(metaclass) => Some(resolve_open_base(vm, metaclass)?),
+            None => None,
+        };
+        let metaclass = explicit.unwrap_or_else(|| {
+            let ty = if tuple::len(bases_tuple) == 0 {
+                vm.rt.ty(BuiltinType::Type)
+            } else {
+                vm.rt.type_of(tuple::item(bases_tuple, 0))
+            };
+            ty.value(&vm.rt)
+        });
+        slots.set(meta, metaclass);
+        let metaclass = match Gc::<Type>::downcast(metaclass) {
+            Some(ty) => mro::calculate_metaclass(&mut vm.rt, ty, bases_tuple)?.value(&vm.rt),
+            None => metaclass,
+        };
+        slots.set(meta, metaclass);
+        let short = class.qualname.rsplit('.').next().unwrap_or(class.qualname);
+        let short = intern::intern_static(&mut vm.rt, short)?;
+        slots.set(name, short);
+        let prepare = vm.rt.name(Name::Prepare);
+        let created = match attribute::getattr_opt(&mut vm.rt, slots[meta], prepare)? {
+            Some(prepare) => call::call_value(vm, prepare, &[slots[name], slots[resolved]], Value::NONE)?,
+            None => dict::new(&mut vm.rt)?,
+        };
+        slots.set(namespace, created);
+        if vm.rt.type_of(created).slot(Slot::GetItem).is_none() {
+            let owner = Gc::<Type>::downcast(slots[meta]).map_or_else(
+                || "<metaclass>".to_owned(),
+                |ty| ty.display_name().to_string(),
+            );
+            let actual = vm.rt.type_name(created).to_string();
+            return Err(vm.rt.raise(
+                Exc::TypeError,
+                format_args!("{owner:.200}.__prepare__() must return a mapping, not {actual:.200}"),
+            ));
+        }
+        let module = intern::intern_static(&mut vm.rt, class.module)?;
+        define(vm, created, "__module__", module)?;
+        let qualname = string::from_str(&mut vm.rt, class.qualname)?;
+        define(vm, created, "__qualname__", qualname)?;
+        if let Some(line) = class.firstlineno {
+            let line = objects::int::from_i64(&mut vm.rt, i64::from(line))?;
+            define(vm, created, "__firstlineno__", line)?;
+        }
+        if let Some(doc) = class.doc {
+            let doc = string::from_str(&mut vm.rt, doc)?;
+            define(vm, created, "__doc__", doc)?;
+        }
+        let mut next = first_method;
+        for member in class.members {
+            let value = match member.kind {
+                PyMemberKind::Method(def) => {
+                    let method = descr::new_open_method(&mut vm.rt, def)?;
+                    slots.set(next, method);
+                    next += 1;
+                    method
+                }
+                PyMemberKind::ClassMethod(def) | PyMemberKind::New(def) | PyMemberKind::Static(def) => {
+                    let function = descr::new_open_method(&mut vm.rt, def)?;
+                    slots.set(next, function);
+                    next += 1;
+                    let qualname = format!("{}.{}", class.qualname, member.name);
+                    let qualname = string::from_str(&mut vm.rt, &qualname)?;
+                    let module = intern::intern_static(&mut vm.rt, class.module)?;
+                    let class_method = matches!(member.kind, PyMemberKind::ClassMethod(_));
+                    descr::new_open_wrapper(&mut vm.rt, slots[next - 1], class_method, module, qualname)?
+                }
+                PyMemberKind::Property { get, set } => {
+                    let getter = descr::new_open_method(&mut vm.rt, get)?;
+                    slots.set(next, getter);
+                    next += 1;
+                    if let Some(set) = set {
+                        let setter = descr::new_open_method(&mut vm.rt, set)?;
+                        slots.set(next, setter);
+                        next += 1;
+                    }
+                    let accessors = &slots[next - 1 - usize::from(set.is_some())..next];
+                    let property = vm.rt.ty(BuiltinType::Property).value(&vm.rt);
+                    call::call_value(vm, property, accessors, Value::NONE)?
+                }
+                PyMemberKind::Value(make) => make(&mut vm.rt)?,
+                PyMemberKind::Same(earlier) => {
+                    let key = intern::intern_static(&mut vm.rt, earlier)?;
+                    container::getitem(&mut vm.rt, slots[namespace], key)?
+                }
+            };
+            // The namespace keeps the value from here on; its aliases name the same object.
+            define(vm, slots[namespace], member.name, value)?;
+            for &alias in member.aliases {
+                define(vm, slots[namespace], alias, value)?;
+            }
+        }
+        let fields = abi::rooted(&mut vm.rt, class.fields.len(), |rt, names| {
+            for (index, &field) in class.fields.iter().enumerate() {
+                let field = intern::intern_static(rt, field)?;
+                names.set(index, field);
+            }
+            tuple::from_slice(rt, names)
+        })?;
+        define(vm, slots[namespace], "__static_attributes__", fields)?;
+        if slots[resolved] != slots[original] {
+            let key = vm.rt.name(Name::OrigBases);
+            container::setitem(&mut vm.rt, slots[namespace], key, slots[original])?;
+        }
+        let made = call::call_value(vm, slots[meta], &[slots[name], slots[resolved], slots[namespace]], Value::NONE)?;
+        if let Some(ty) = Gc::<Type>::downcast(made) {
+            for index in first_method..next {
+                descr::set_method_owner(&vm.rt, slots[index], ty);
+            }
+        }
+        Ok(made)
+    })
 }
 
 /// An owned, precision-limited repr, matching CPython's `%.200R` error arguments.

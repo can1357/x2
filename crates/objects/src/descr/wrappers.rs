@@ -90,7 +90,18 @@ pub(super) fn new_static_method(
     callable: Value,
     identity: [Value; 4],
 ) -> PyResult<Value> {
-    let class = rt.ty(BuiltinType::StaticMethod);
+    new_wrapper(rt, BuiltinType::StaticMethod, callable, identity)
+}
+
+/// A new `staticmethod` or `classmethod` (`kind`) around `callable`, with `identity` as in
+/// [`new_static_method`].
+pub(super) fn new_wrapper(
+    rt: &mut Rt,
+    kind: BuiltinType,
+    callable: Value,
+    identity: [Value; 4],
+) -> PyResult<Value> {
+    let class = rt.ty(kind);
     let wrapper = instance::new(rt, class)?;
     instance_of(wrapper).fields().set(rt, CALLABLE, callable);
     let namespace = dict::new(rt)?;

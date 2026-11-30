@@ -8,6 +8,7 @@ mod bind;
 mod class;
 mod function;
 mod open;
+mod open_py;
 mod options;
 mod payload;
 mod scalar;
@@ -28,7 +29,8 @@ use syn::{Error, Item, parse_macro_input};
 /// - **`impl`** exports every function of the block and generates the classes `Type::PY`
 ///   and `Type::JS`. `&self` functions are methods, the others static; `#[constructor]`,
 ///   `#[getter]` and `#[setter]` mark the remaining roles, and `#[native(...)]` on a
-///   function overrides its names or conversion policy.
+///   function overrides its names or conversion policy. `open` with `js` or `py` makes a
+///   heap class without a payload instead (ADR 0200, ADR 0218).
 ///
 /// Naming `py` or `js` exports to the named languages only; naming neither exports to
 /// both. JavaScript names default to the camelCase form of the Rust name.

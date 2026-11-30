@@ -423,6 +423,18 @@ Prerequisite of every port. None of it touches `crates/jit`.
      keywords and defaults errors worded as Python's, a patched module global.
    - Accept: a 30-method class is created in ≤ 15 µs; a protocol call that finds the native
      costs ≤ 5 ns over a direct call.
+   - Status (awaiting build; ADR 0218): `#[native(py, open)]` (`crates/pybi/src/open_py.rs`)
+     makes a `vm::binding::PyOpenClass`, built by `vm::class::build_open`; methods are
+     `MethodDef::any_receiver` method descriptors; arguments bind through
+     `vm::binding::bind` (Python's rules and messages, shared with `vm::call`; the Clinic
+     binder words errors as C functions do, so it is not used); `vm::binding::protocol`
+     (`getattr`, `setattr`, `method`/`Found::is`, `super_method`, `Global`). Tests in
+     `crates/builtins/tests/native_class.rs` (`python_open_classes_behave_as_their_class_statements`,
+     `creating_an_open_class_again_replaces_the_installed_one`). Estimates: `type()` with 30
+     functions takes 1.5–3.4 µs on HEAD; `build_open` adds per member one native allocation,
+     one interned key and one namespace store (about 0.1 µs), so 5–7 µs for 30 methods. A
+     protocol call that finds the native adds two state-table loads, one hashed two-way probe,
+     a type-version compare, a shadow check and a definition compare: 3–5 ns.
 3. **Precompiled Python members.**
    - Files: `crates/builtins/build.rs` (generalize `build_interp_glue` to every
      `stdlib/<module>/members.py`), new `crates/builtins/src/stdlib/port/members.rs`.

@@ -12,6 +12,14 @@
 //! Budget: 3 Match interpreters with builtins and the JS runtime. Each script runs once
 //! normally and once with GC stress; start-up and the runtime's installation are never
 //! stressed.
+//!
+//! The second half ports a small module `porttest` with `#[native(py, open)]` classes (ADR
+//! 0218): a server whose `serve` makes the protocol call `self.handle(...)` and reads the
+//! module global `LIMIT`, a subclass built from Rust, a mixin delegating through `super()`,
+//! a class with an explicit metaclass, an exception, a `dict` subclass and an open class
+//! over the payload class `Counter`. A Python script subclasses and overrides them, replaces
+//! methods on a class and an instance, patches the global, mixes them with Python classes,
+//! copies and pickles instances, and checks Python's argument errors.
 
 mod support;
 
@@ -21,7 +29,8 @@ use std::path::Path;
 use objects::dict::Dict;
 use objects::list::List;
 use objects::{Exc, attribute, dict, intern, list};
-use vm::binding::{Class, Gc, PyResult, Rt, Str, Value, native};
+use vm::binding::protocol::{self, Global, Name};
+use vm::binding::{Class, Gc, PyResult, Rt, Str, This, Value, native};
 use vm::{VmThread, call, function, import, js_runtime, module};
 
 /// Counts up from where its constructor says: the argument must come from `super(...)`.
@@ -609,6 +618,342 @@ assert(stepper.bump() === 42, "a subclass instance keeps its payload");
 gc();
 "#;
 
+static HANDLE: Name = Name::new("handle");
+static VALUE: Name = Name::new("value");
+static LABEL: Name = Name::new("label");
+static TAG: Name = Name::new("tag");
+static INIT: Name = Name::new("__init__");
+static REGISTERED: Name = Name::new("registered");
+static LIMIT: Global = Global::new("porttest", "LIMIT");
+static CACHED_PROPERTY: Global = Global::new("functools", "cached_property");
+static LEN: Global = Global::new("builtins", "len");
+
+/// A small int as a value.
+fn int(value: i64) -> Value {
+    Value::int(value).expect("a small int")
+}
+
+/// After `socketserver.BaseServer`: hands each request to its `handle` method.
+struct Server;
+
+/// Base class for servers.
+#[native(py, open, module = "porttest", firstlineno = 7, fields = ["label", "value"])]
+impl Server {
+    /// Whether the address may be reused.
+    #[native(attr)]
+    const fn allow_reuse_address() -> bool {
+        false
+    }
+
+    /// A `functools.cached_property`, whose `__set_name__` records its name.
+    #[native(attr)]
+    fn size(rt: &mut Rt) -> PyResult<Value> {
+        let factory = CACHED_PROPERTY.get(rt)?;
+        let len = LEN.get(rt)?;
+        objects::call::call(rt, factory, &[len], Value::NONE)
+    }
+
+    /// Stores `value * scale` and the label.
+    #[native(signature = "(self, value, scale=2, *, label='s')")]
+    fn __init__(this: This, rt: &mut Rt, value: i32, scale: Option<i32>, label: Option<Value>) -> PyResult<()> {
+        let total = int(i64::from(value) * i64::from(scale.unwrap_or(2)));
+        protocol::setattr(rt, this.value(), &VALUE, total)?;
+        let label = match label {
+            Some(label) => label,
+            None => intern::intern_static(rt, "s")?,
+        };
+        protocol::setattr(rt, this.value(), &LABEL, label)
+    }
+
+    /// Hands `request` to `self.handle`.
+    fn serve(this: This, rt: &mut Rt, request: Value) -> PyResult<Value> {
+        let found = protocol::method(rt, this.value(), &HANDLE)?;
+        if found.is(Self::PY_HANDLE) {
+            return Self::handle(this, rt, request);
+        }
+        found.call(rt, &[request], Value::NONE)
+    }
+
+    /// The default handler: `("rust", self.value, request, LIMIT)`.
+    fn handle(this: This, rt: &mut Rt, request: Value) -> PyResult<Value> {
+        let value = protocol::getattr(rt, this.value(), &VALUE)?;
+        let limit = LIMIT.get(rt)?;
+        vm::binding::IntoReturn::<vm::binding::Python>::into_return(("rust", value, request, limit), rt)
+    }
+
+    /// An instance of `cls` made with `value`.
+    #[native(class)]
+    fn make(this: This, rt: &mut Rt, value: i32) -> PyResult<Value> {
+        objects::call::call(rt, this.value(), &[int(value.into())], Value::NONE)
+    }
+
+    /// Twice `x`.
+    fn twice(x: i32) -> i64 {
+        i64::from(x) * 2
+    }
+
+    #[native(same = "twice")]
+    fn double() {}
+
+    /// The stored value.
+    #[getter]
+    fn current(this: This, rt: &mut Rt) -> PyResult<Value> {
+        protocol::getattr(rt, this.value(), &VALUE)
+    }
+
+    #[setter]
+    fn set_current(this: This, rt: &mut Rt, value: Value) -> PyResult<()> {
+        protocol::setattr(rt, this.value(), &VALUE, value)
+    }
+
+    /// Marks each subclass.
+    fn __init_subclass__(this: This, rt: &mut Rt) -> PyResult<()> {
+        protocol::setattr(rt, this.value(), &REGISTERED, Value::TRUE)
+    }
+}
+
+/// A server class built from Rust over another.
+struct UdpServer;
+
+/// A datagram server.
+#[native(py, open, module = "porttest", name = "UDPServer", bases = [Server])]
+impl UdpServer {
+    /// The base's handler, tagged.
+    fn handle(this: This, rt: &mut Rt, request: Value) -> PyResult<Value> {
+        let found = protocol::super_method(rt, Self::PY, Self::PY_HANDLE, this.value(), &HANDLE)?;
+        let inner = found.call(rt, &[request], Value::NONE)?;
+        vm::binding::IntoReturn::<vm::binding::Python>::into_return(("udp", inner), rt)
+    }
+}
+
+/// A mixin.
+struct Tagged;
+
+/// Adds a tag, then initializes the rest of the MRO.
+#[native(py, open, module = "porttest", fields = ["tag"], doc = "\nAdds a tag.\n")]
+impl Tagged {
+    /// Sets `tag`, then `super().__init__(*args)`.
+    #[native(signature = "(self, *args, tag='t')", doc = "\nSets the tag first.\n")]
+    fn __init__(this: This, rt: &mut Rt, tag: Option<Value>, args: &[Value]) -> PyResult<()> {
+        let tag = match tag {
+            Some(tag) => tag,
+            None => intern::intern_static(rt, "t")?,
+        };
+        protocol::setattr(rt, this.value(), &TAG, tag)?;
+        protocol::super_method(rt, Self::PY, Self::PY___INIT__, this.value(), &INIT)?.call(rt, args, Value::NONE)?;
+        Ok(())
+    }
+}
+
+/// A class with an explicit metaclass.
+struct Shape;
+
+/// A shape.
+#[native(py, open, module = "porttest", metaclass = "abc.ABCMeta")]
+impl Shape {
+    /// The area: none.
+    const fn area(_this: This) -> i32 {
+        0
+    }
+}
+
+/// An exception class.
+struct PortError;
+
+/// Raised by the port.
+#[native(py, open, module = "porttest", bases = ["builtins.ValueError"])]
+impl PortError {
+    /// The error's code.
+    #[native(attr)]
+    const fn code() -> i32 {
+        7
+    }
+}
+
+/// A `dict` subclass.
+struct Registry;
+
+/// A dict whose missing keys map to themselves.
+#[native(py, open, module = "porttest", bases = ["builtins.dict"])]
+impl Registry {
+    /// The key itself.
+    const fn __missing__(_this: This, key: Value) -> Value {
+        key
+    }
+}
+
+/// An open class over the payload class `Counter`, the root of its hierarchy.
+struct Meter;
+
+/// A counter that starts at ten.
+#[native(py, open, module = "porttest", bases = [Counter])]
+impl Meter {
+    /// `super().__init__(10)`.
+    fn __init__(this: This, rt: &mut Rt) -> PyResult<()> {
+        protocol::super_method(rt, Self::PY, Self::PY___INIT__, this.value(), &INIT)?.call(rt, &[int(10)], Value::NONE)?;
+        Ok(())
+    }
+}
+
+/// Builds the module `porttest` as a port's initializer would: the module in `sys.modules`,
+/// its global `LIMIT`, then each class in order.
+fn port(vm: &mut VmThread) -> PyResult<()> {
+    let name = intern::intern_static(&mut vm.rt, "porttest")?;
+    let created = module::new(&mut vm.rt, name)?;
+    let modules = Gc::<Dict>::downcast(vm.modules()).expect("sys.modules is a dict");
+    let value = created.value(&vm.rt);
+    dict::setitem(&mut vm.rt, modules, name, value)?;
+    let limit = intern::intern_static(&mut vm.rt, "LIMIT")?;
+    dict::setitem(&mut vm.rt, module::namespace(created), limit, int(100))?;
+    let classes: [(&'static str, &'static vm::binding::PyOpenClass); 7] = [
+        ("Server", Server::PY),
+        ("UDPServer", UdpServer::PY),
+        ("Tagged", Tagged::PY),
+        ("Shape", Shape::PY),
+        ("PortError", PortError::PY),
+        ("Registry", Registry::PY),
+        ("Meter", Meter::PY),
+    ];
+    for (name, class) in classes {
+        let made = class.create(vm)?;
+        let key = intern::intern_static(&mut vm.rt, name)?;
+        dict::setitem(&mut vm.rt, module::namespace(created), key, made)?;
+    }
+    Ok(())
+}
+
+const PORT_PYTHON: &str = r#"
+import abc, copy, inspect, pickle
+from unittest import mock
+import porttest
+from porttest import Server, UDPServer, Tagged, Shape, PortError, Registry, Meter
+
+porttest.LIMIT = 100
+
+def raises(call, message):
+    try:
+        call()
+    except TypeError as error:
+        assert str(error) == message, (str(error), message)
+    else:
+        raise AssertionError("no TypeError: " + message)
+
+# Built as the class statement builds it.
+assert type(Server) is type and Server.__module__ == "porttest" and Server.__qualname__ == "Server"
+assert Server.__doc__ == "Base class for servers."
+assert list(Server.__dict__)[:3] == ["__module__", "__firstlineno__", "__doc__"], list(Server.__dict__)
+assert Server.__firstlineno__ == 7 and Server.__static_attributes__ == ("label", "value")
+assert Server.allow_reuse_address is False
+assert type(Server.__dict__["make"]) is classmethod and type(Server.__dict__["twice"]) is staticmethod
+assert type(Server.__dict__["current"]) is property and Server.current.__doc__ == "The stored value."
+assert Server.size.attrname == "size"
+assert Server.serve.__qualname__ == "Server.serve" and Server.serve.__doc__ == "Hands `request` to `self.handle`."
+assert Server.__dict__["twice"].__qualname__ == "Server.twice"
+assert str(inspect.signature(Server(1).__init__)) == "(value, scale=2, *, label='s')"
+assert "registered" not in Server.__dict__ and UDPServer.registered is True
+assert UDPServer.__mro__ == (UDPServer, Server, object) and UDPServer.__name__ == "UDPServer"
+
+# Attributes are assignable.
+Server.allow_reuse_address = True
+assert Server(1).allow_reuse_address is True
+Server.allow_reuse_address = False
+
+# Keywords and defaults, with Python's errors.
+s = Server(5)
+assert vars(s) == {"value": 10, "label": "s"}
+assert vars(Server(5, 3, label="x")) == {"value": 15, "label": "x"}
+assert Server(value=2, scale=4).value == 8
+raises(lambda: Server(), "Server.__init__() missing 1 required positional argument: 'value'")
+raises(lambda: Server(1, 2, 3), "Server.__init__() takes from 2 to 3 positional arguments but 4 were given")
+raises(lambda: Server(1, 2, 3, label="x"),
+       "Server.__init__() takes from 2 to 3 positional arguments but 4 positional arguments (and 1 keyword-only argument) were given")
+raises(lambda: Server(1, lbl="x"), "Server.__init__() got an unexpected keyword argument 'lbl'")
+raises(lambda: Server(1, value=2), "Server.__init__() got multiple values for argument 'value'")
+raises(lambda: Server.__init__(), "Server.__init__() missing 2 required positional arguments: 'self' and 'value'")
+raises(lambda: s.serve(), "Server.serve() missing 1 required positional argument: 'request'")
+
+# Protocol calls: the Rust handler, a patched global, replaced methods.
+for request in range(200):
+    assert s.serve(request) == ("rust", 10, request, 100)
+porttest.LIMIT = 5
+assert s.serve(1) == ("rust", 10, 1, 5)
+with mock.patch("porttest.LIMIT", 9):
+    assert s.serve(2) == ("rust", 10, 2, 9)
+assert s.serve(2) == ("rust", 10, 2, 5)
+original = Server.handle
+Server.handle = lambda self, request: ("class", request)
+assert s.serve(3) == ("class", 3)
+Server.handle = original
+s.handle = lambda request: ("instance", request)
+assert s.serve(4) == ("instance", 4)
+del s.handle
+assert s.serve(4) == ("rust", 10, 4, 5)
+
+# Methods take any receiver.
+class Plain:
+    value = 1
+assert Server.handle(Plain(), 2) == ("rust", 1, 2, 5)
+
+# Subclass and override; super() into Rust; __init_subclass__.
+class Sub(Server):
+    def __init__(self, value):
+        super().__init__(value, label="sub")
+    def handle(self, request):
+        return ("py", super().handle(request))
+t = Sub(2)
+assert Sub.registered is True
+for request in range(200):
+    assert t.serve(request) == ("py", ("rust", 4, request, 5))
+assert UDPServer(1).serve(2) == ("udp", ("rust", 2, 2, 5))
+m = Sub.make(3)
+assert type(m) is Sub and m.value == 6
+assert Server.twice(21) == 42 and s.twice(2) == 4
+names = list(Server.__dict__)
+assert Server.__dict__["double"] is Server.__dict__["twice"] and names.index("double") == names.index("twice") + 1
+
+# Multiple inheritance with Python classes; super() out of Rust.
+class Base:
+    def __init__(self, value):
+        self.base = value
+class Mixed(Tagged, Base):
+    pass
+x = Mixed(3, tag="m")
+assert (x.tag, x.base) == ("m", 3) and Mixed(4).tag == "t"
+assert Tagged.__doc__ == "\nAdds a tag.\n" and Tagged.__init__.__doc__ == "\nSets the tag first.\n"
+class Both(Tagged, Server):
+    pass
+y = Both(2, 5, tag="b")
+assert (y.tag, y.value, y.label) == ("b", 10, "s")
+
+# The metaclass, an exception, a dict, a payload root.
+assert type(Shape) is abc.ABCMeta
+class Square(Shape):
+    def area(self):
+        return 4
+assert Square().area() == 4 and isinstance(Square(), Shape) and Shape().area() == 0
+try:
+    raise PortError("bad", 1)
+except ValueError as error:
+    assert type(error) is PortError and error.args == ("bad", 1) and error.code == 7
+again = pickle.loads(pickle.dumps(PortError("bad")))
+assert type(again) is PortError and again.args == ("bad",)
+r = Registry(a=1)
+assert isinstance(r, dict) and r["a"] == 1 and r["zz"] == "zz"
+assert Meter().bump() == 11
+
+# copy and pickle.
+c = copy.copy(s)
+assert type(c) is Server and c is not s and vars(c) == vars(s)
+assert vars(copy.deepcopy(t)) == {"value": 4, "label": "sub"}
+p = pickle.loads(pickle.dumps(s))
+assert type(p) is Server and vars(p) == vars(s)
+assert pickle.loads(pickle.dumps(Server)) is Server
+
+# The property, last: it changes the value.
+s.current = 7
+assert s.current == 7 and s.value == 7
+"#;
+
 /// Installs builtins and every class, and binds them as an embedder would: Python imports
 /// them from a module `events`; JavaScript has them as globals, with `gc` (Python's
 /// `gc.collect`, as Node's `--expose-gc`). Returns `EventEmitter`'s Python and JS classes.
@@ -672,9 +1017,9 @@ fn stressed<T>(
     result
 }
 
-/// Runs [`PYTHON`] as `__main__`.
-fn run_python(vm: &mut VmThread, stress: gc::Stress) {
-    let unit = support::compile(vm, PYTHON, "<native_class>");
+/// Runs `source` as `__main__`.
+fn run_python(vm: &mut VmThread, source: &str, stress: gc::Stress) {
+    let unit = support::compile(vm, source, "<native_class>");
     let code = vm
         .load_code(&unit)
         .unwrap_or_else(|_| panic!("{}", support::describe_pending(vm)));
@@ -702,8 +1047,28 @@ fn run_javascript(vm: &mut VmThread, name: &str, stress: gc::Stress) {
 #[test]
 fn python_guest_drives_the_emitter() {
     with_guest(|vm, _, _| {
-        run_python(vm, gc::Stress::Off);
-        run_python(vm, gc::Stress::On);
+        run_python(vm, PYTHON, gc::Stress::Off);
+        run_python(vm, PYTHON, gc::Stress::On);
+    });
+}
+
+#[test]
+fn python_open_classes_behave_as_their_class_statements() {
+    with_guest(|vm, _, _| {
+        port(vm).unwrap_or_else(|_| panic!("porting: {}", support::describe_pending(vm)));
+        run_python(vm, PORT_PYTHON, gc::Stress::Off);
+        run_python(vm, PORT_PYTHON, gc::Stress::On);
+    });
+}
+
+#[test]
+fn creating_an_open_class_again_replaces_the_installed_one() {
+    with_guest(|vm, _, _| {
+        port(vm).unwrap_or_else(|_| panic!("porting: {}", support::describe_pending(vm)));
+        let first = Server::PY.install(vm).expect("installed");
+        let second = Server::PY.create(vm).expect("created again");
+        assert_ne!(first, second, "a reload builds a new class");
+        assert_eq!(Server::PY.install(vm).ok(), Some(second));
     });
 }
 
