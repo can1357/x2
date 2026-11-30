@@ -715,6 +715,11 @@ compression modules (2.3 ms) are not loaded. Needed by 3.12, whose `addbase` sub
   `_TemporaryFileWrapper.__getattr__` delegation and caching.
 - Precompiled Python: the three generator helpers.
 - Tests: `test_tempfile` (2 open). Effort M; risk medium.
+- Status (awaiting build): `shutil` and `tempfile` ported (docs/contracts/builtins.md,
+  "`shutil`", "`tempfile`"): the module bodies run in Rust, the functions and classes are the
+  source's in members files, `_RandomNameSequence` is Rust. `import tempfile` loads neither
+  the compression modules nor `random`; `shutil` and `fnmatch` still load (members read them
+  as globals).
 
 **3.12 `urllib.request`, `urllib.error`, `urllib.response`.** Import 597 → ≤ 120 µs; 8 µs a
 request → ≤ 2 µs. After 3.8, 3.9, 3.11.
@@ -752,6 +757,13 @@ code a connection → ≤ 4 µs. After P1 item 4. Waits for T6 (`stdlib/socket*`
 - Tests: `test_socket`, `test_selectors`, `test_ssl` (socket wrapping), `corpus/t6/socket_mod`,
   `select_mod`.
 - Effort L; risk medium.
+- Status (awaiting build): `selectors` ported (docs/contracts/builtins.md, "`selectors`"): the
+  module body runs in Rust and every function and class is the source's in a members file; the
+  classes stay Python, not Rust as planned above. `import subprocess` is ported the same way,
+  with `locale` an implementation import. `socket` and `ssl` stay their sources: their import
+  time is `enum`'s `_convert_` and `_ssl`, which a port of the module body does not reduce
+  (measured: no gain without the JIT, and the port's native `_convert_` filters let the JIT
+  trace the conversion loops at import).
 
 **3.14 `threading`, `queue`.** Import 387 → ≤ 80 µs; `Event`/`Condition` round 845 → ≤ 300 ns.
 Waits for T6 (`stdlib/thread.rs`); owner PoolsPickleGil.

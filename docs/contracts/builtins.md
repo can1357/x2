@@ -294,9 +294,10 @@ its Rust under `crates/builtins/src/stdlib/`, entered by `stdlib::register` with
 
 - `name`: the dotted module name; `doc`: the upstream docstring (`__doc__`, left `None` under
   `-OO`); `imports`: `(attribute, module)` for each module the upstream source binds only for
-  its implementation; `natives`: the native modules the source imports with a pure-Python
-  fallback (`try: from _stat import * except ImportError: ...`): while `sys.modules` maps one
-  to `None` (`import_fresh_module(..., blocked=[...])`) the source runs instead of the port;
+  its implementation (`(attribute, "module:name")` for a name it imports from a module);
+  `natives`: the native modules the source imports with a pure-Python fallback
+  (`try: from _stat import * except ImportError: ...`): while `sys.modules` maps one to `None`
+  (`import_fresh_module(..., blocked=[...])`) the source runs instead of the port;
   `exec(vm, &PortModule)`: fills the module in upstream order.
 - The import system finds and creates the module exactly as for the source file (spec with
   `origin`, `cached` and the source loader, `__file__`, `__path__` of a package, the module in
@@ -314,7 +315,8 @@ its Rust under `crates/builtins/src/stdlib/`, entered by `stdlib::register` with
 - Precompiled members: `crates/builtins/src/stdlib/<dir>/members.py` begins with
   `# port: <module>` and holds only `def`, `async def`, `class`, `import` (lazy included)
   and `if` statements whose branches hold only those (upstream's conditional definitions,
-  their conditions evaluated against the port's globals); `# line N` places what follows
+  their conditions evaluated against the port's globals; `if True:` keeps a member's upstream
+  indentation); `# line N` places what follows
   at line `N` (forward only) so code carries the upstream line numbers. The build
   script prepares, compiles and verifies each file and embeds it as the `Members` static
   `port::members::<DIR>` (directory name in capitals; a nested directory joins its path with
@@ -491,6 +493,55 @@ Ports (roadmap "Phase 3"):
   is the upstream class, precompiled; `ref` is `_weakref.ref` and `GenericAlias` the native
   type `types` re-exports, so neither it nor `threading` (`_dangling = WeakSet()`) imports
   `types` (`queue` does: `_PySimpleQueue`'s class body reads `types.GenericAlias`).
+
+### `shutil`
+
+`crates/builtins/src/stdlib/shutil_.rs` runs the module body; every function and class is the
+source's, in `shutil_/members.py`, with the source's `if` statements choosing `_copyxattr`
+and `_rmtree_islink` and an `if True:` keeping `disk_usage` at its upstream indentation. The
+source imports `zlib`, `bz2`, `lzma` and `compression.zstd` only to set `_ZLIB_SUPPORTED`,
+`_BZ2_SUPPORTED`, `_LZMA_SUPPORTED` and `_ZSTD_SUPPORTED` and deletes them again: the port
+sets each flag to whether that import would succeed (already imported, blocked with `None` in
+`sys.modules`, or the interpreter's native `zlib`/`_bz2`/`_lzma`/`_zstd`) and loads none of
+them, so they are absent from `sys.modules` after `import shutil`. The format tables,
+`_use_fd_functions`, `_rmtree_impl` and `_ntuple_diskusage` are built in the source's order.
+`tests/stdlib_shutil_port.rs` compares one report with and without the port.
+
+### `tempfile`
+
+`crates/builtins/src/stdlib/tempfile_.rs` runs the module body; every function and class but
+`_RandomNameSequence` is the source's, in `tempfile_/members.py` (an `if True:` keeps the
+POSIX `TemporaryFile` at its upstream indentation; where the source binds `TemporaryFile =
+NamedTemporaryFile` instead, the port does too). `_RandomNameSequence` is a Rust class with
+the source's namespace, docstring and `__static_attributes__`; its `rng` property is the only
+reader of `_Random`, which is an implementation import (`("_Random", "random:Random")`): `import
+tempfile` does not load `random` until the first temporary name is drawn, or `_Random` is
+read. Replacing `tempfile._Random` changes the generator as with the source.
+`tests/stdlib_tempfile_port.rs` compares one report with and without the port.
+
+### `subprocess`
+
+`crates/builtins/src/stdlib/subprocess_.rs` runs the module body, the capability probes
+(`_can_use_pidfd_open()`, `_can_use_kqueue()`, `_use_posix_spawn()`) included; every function
+and class but `_text_encoding` is the source's, in `subprocess_/members.py` (`if True:` keeps
+the POSIX `_del_safe`, `_communicate_io_posix` and `_cleanup` at their upstream indentation;
+the source's `if _can_fork_exec:` chooses `_del_safe`). `_text_encoding` is Rust and the only
+reader of `locale`, an implementation import: `import subprocess` does not load `locale` until
+a text-mode `Popen` without an encoding asks for the locale's. Its `EncodingWarning` (under
+`-X warn_default_encoding`) goes to the same frame as the source's. x2 has no Windows branch:
+where the source would take it (an importable `msvcrt`), the port raises the source's
+`import _winapi` failure. `tests/stdlib_subprocess_port.rs` compares one report with and
+without the port.
+
+### `selectors`
+
+`crates/builtins/src/stdlib/selectors_.rs` runs the module body: the imports, the event
+constants, `SelectorKey` (`collections.namedtuple` with `module='selectors'`, the value the
+source's call finds from its frame) and its docs, the epoll masks and `DefaultSelector`
+through the source's `_can_use`. Every function and class is the source's, in
+`selectors_/members.py`, where the source's `if hasattr(select, ...)` statements decide which
+selector classes exist. `tests/stdlib_selectors_port.rs` compares one report with and
+without the port.
 
 ## `_socket` and `select` (ADR 0032)
 

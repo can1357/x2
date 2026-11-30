@@ -41,7 +41,9 @@ pub struct LibraryPort {
     /// for a module without one (`__doc__` stays as the import system set it).
     pub doc: Option<&'static str>,
     /// Implementation imports: `(attribute, module)` for each module the upstream source binds
-    /// at module level only for its own use (`("ssl", "ssl")`). The port does not import them:
+    /// at module level only for its own use (`("ssl", "ssl")`), or `(attribute,
+    /// "module:name")` for a name it imports from a module (`("_Random", "random:Random")`
+    /// for `from random import Random as _Random`). The port does not import them:
     /// the module's `__getattr__` imports one when its attribute is first read and binds it,
     /// and the module's `__dir__` lists them.
     pub imports: &'static [(&'static str, &'static str)],
@@ -225,8 +227,14 @@ fn port_getattr(rt: &mut Rt, state: Value, name: Value) -> PyResult<Value> {
     let Some(target) = target else {
         return Err(crate::modules::missing_attribute(&mut vm.rt, module, name)?);
     };
+    // `module:name` is a name the source imports from a module (`from random import Random`).
+    let (target, from) = target.split_once(':').map_or((target, None), |(module, name)| (module, Some(name)));
     let target = string::from_str(&mut vm.rt, target)?;
-    let value = super::import_module(vm, target)?;
+    let mut value = super::import_module(vm, target)?;
+    if let Some(from) = from {
+        let from = string::from_str(&mut vm.rt, from)?;
+        value = objects::attribute::getattr(&mut vm.rt, value, from)?;
+    }
     let namespace = module::namespace(Gc::<module::Module>::downcast(module).expect("a port's module"));
     dict::setitem(&mut vm.rt, namespace, name, value)?;
     Ok(value)

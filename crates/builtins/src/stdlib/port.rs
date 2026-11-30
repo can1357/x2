@@ -348,3 +348,58 @@ pub fn attr(vm: &mut VmThread, module: Value, name: &'static str) -> PyResult<Va
     let key = intern::intern_static(&mut vm.rt, name)?;
     objects::attribute::getattr(&mut vm.rt, module, key)
 }
+
+/// `hasattr(value, name)`.
+///
+/// # Errors
+/// What the attribute read raises other than `AttributeError`.
+pub fn has_attr(vm: &mut VmThread, value: Value, name: &'static str) -> PyResult<bool> {
+    let key = intern::intern_static(&mut vm.rt, name)?;
+    Ok(objects::attribute::getattr_opt(&mut vm.rt, value, key)?.is_some())
+}
+
+/// `value.name = item`.
+///
+/// # Errors
+/// What the attribute store raises.
+pub fn set_attr(vm: &mut VmThread, value: Value, name: &'static str, item: Value) -> PyResult<()> {
+    let key = intern::intern_static(&mut vm.rt, name)?;
+    objects::attribute::setattr(&mut vm.rt, value, key, item)
+}
+
+/// `value.name(*args)`.
+///
+/// # Errors
+/// What the attribute read or the call raises.
+pub fn call_method(vm: &mut VmThread, value: Value, name: &'static str, args: &[Value]) -> PyResult<Value> {
+    let method = attr(vm, value, name)?;
+    call(vm, method, args)
+}
+
+/// `value == text`.
+///
+/// # Errors
+/// What the comparison raises.
+pub fn equals(vm: &mut VmThread, value: Value, text: &str) -> PyResult<Value> {
+    let text = objects::string::from_str(&mut vm.rt, text)?;
+    objects::compare::rich_compare(&mut vm.rt, value, text, objects::compare::RichOp::Eq)
+}
+
+/// Runs `body` with new strings for `items`, held in GC root slots while `body` runs (a
+/// collection while it allocates more would otherwise free them).
+///
+/// # Errors
+/// Allocation failures and what `body` raises.
+pub fn with_texts<R>(
+    vm: &mut VmThread,
+    items: &[&str],
+    body: impl FnOnce(&mut VmThread, &[Value]) -> PyResult<R>,
+) -> PyResult<R> {
+    abi::rooted(vm, items.len(), |vm, held| {
+        for (index, item) in items.iter().enumerate() {
+            let text = objects::string::from_str(&mut vm.rt, item)?;
+            held.set(index, text);
+        }
+        body(vm, held)
+    })
+}

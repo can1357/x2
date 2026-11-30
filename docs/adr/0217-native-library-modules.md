@@ -43,7 +43,8 @@ purpose. Executing a Python file for them at import would cost what the port sav
    another module name, execute the upstream source.
 3. **Implementation imports are attributes on demand.** A port does not import what its source
    imported only for its own use. Each such attribute is listed in `LibraryPort::imports`; when
-   the list is not empty the module gets a native `__getattr__`, which imports the module and
+   the list is not empty the module gets a native `__getattr__`, which imports the module (or,
+   for `module:name`, takes `name` from it, as `from module import name as attribute` does) and
    binds the attribute on its first read, and a native `__dir__`, which lists the namespace
    without the two hooks plus the imports not bound yet. Other missing names raise the
    `AttributeError` of a module without `__getattr__` (`name` and `obj` set, the

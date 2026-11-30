@@ -106,9 +106,11 @@ pub mod resource;
 pub mod scproxy;
 #[cfg(not(target_os = "emscripten"))]
 pub mod select;
+pub mod selectors_;
 pub mod sha1;
 pub mod sha2;
 pub mod sha3;
+pub mod shutil_;
 pub mod signal;
 #[cfg(not(target_os = "emscripten"))]
 pub mod socket;
@@ -119,6 +121,7 @@ pub mod stat;
 pub mod stat_;
 pub mod statistics;
 pub mod string;
+pub mod subprocess_;
 pub mod r#struct;
 pub mod suggestions;
 pub mod symtable;
@@ -127,6 +130,7 @@ pub mod sysconfig;
 pub mod syslog;
 pub mod system_library;
 #[cfg(not(target_os = "emscripten"))]
+pub mod tempfile_;
 pub mod termios;
 pub mod thread;
 pub mod threading;
@@ -165,7 +169,11 @@ pub fn register(vm: &mut VmThread, leaves_off: bool) {
     vm::import::register_port(vm, &os_::PORT);
     vm::import::register_port(vm, &posixpath_::PORT);
     vm::import::register_port(vm, &reprlib_::PORT);
+    vm::import::register_port(vm, &selectors_::PORT);
+    vm::import::register_port(vm, &shutil_::PORT);
     vm::import::register_port(vm, &stat_::PORT);
+    vm::import::register_port(vm, &subprocess_::PORT);
+    vm::import::register_port(vm, &tempfile_::PORT);
     vm::import::register_port(vm, &types_::PORT);
     register_native(vm, "_abc", abc::init);
     register_native(vm, "_bisect", bisect::init);
