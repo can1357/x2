@@ -12,9 +12,11 @@ pub(super) fn install(vm: &mut VmThread, module: Value) -> PyResult<()> {
     Ok(())
 }
 
-/// A path's elements: code points of a `str`, or bytes.
+/// A path's elements: code points of a `str`, the units of a Latin-1 `str` (one byte per
+/// code point, the common case), or bytes.
 enum Units {
     Text(Vec<u32>),
+    Latin1(Vec<u8>),
     Bytes(Vec<u8>),
 }
 
@@ -34,6 +36,9 @@ fn path_units(rt: &mut Rt, value: Value, function: &str) -> PyResult<Units> {
         ));
     };
     if let Some(text) = Gc::<string::Str>::downcast(value) {
+        if let Some(units) = string::narrow_units(&text) {
+            return Ok(Units::Latin1(units.to_vec()));
+        }
         return Ok(Units::Text(string::code_points(text).collect()));
     }
     bytes::as_vec(value).map(Units::Bytes).ok_or_else(|| {
@@ -102,6 +107,7 @@ fn path_normpath(rt: &mut Rt, _: Value, args: &[Value], names: Value) -> PyResul
     let [value] = bind(rt, "_path_normpath", args, names, ["path"], 1, 1)?;
     match path_units(rt, value, "_path_normpath")? {
         Units::Text(units) => text_value(rt, &normalize(&units, u32::from(b'/'), u32::from(b'.'))),
+        Units::Latin1(units) => string::from_latin1(rt, &normalize(&units, b'/', b'.')),
         Units::Bytes(units) => bytes::from_bytes(rt, &normalize(&units, b'/', b'.')),
     }
 }
@@ -115,6 +121,12 @@ fn path_splitroot_ex(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
             parts[0] = text_value(rt, &[])?;
             parts[1] = text_value(rt, root)?;
             parts[2] = text_value(rt, tail)?;
+        }
+        Units::Latin1(units) => {
+            let (root, tail) = split_root(&units, b'/');
+            parts[0] = string::from_latin1(rt, &[])?;
+            parts[1] = string::from_latin1(rt, root)?;
+            parts[2] = string::from_latin1(rt, tail)?;
         }
         Units::Bytes(units) => {
             let (root, tail) = split_root(&units, b'/');
