@@ -352,12 +352,14 @@ print(items)
 }
 
 /// `_weakrefset` (ported for `threading`'s import) against its source: namespace, class
-/// surface, set algebra with subclasses, collection of members, errors; and neither it nor
-/// `threading` imports `types` (the source of `_weakrefset` does).
+/// surface, set algebra with subclasses, removal of members (through the callback the
+/// collector calls, made by hand on members kept alive, so no stale reference the collector
+/// scans conservatively can change the result; during an iteration, too), errors; and neither
+/// it nor `threading` imports `types` (the source of `_weakrefset` does).
 #[test]
 fn weak_set_behaves_as_the_source_without_importing_types() {
     let script = r#"
-import gc, sys, _weakrefset
+import sys, weakref, _weakrefset
 from _weakrefset import WeakSet
 print([k for k in vars(_weakrefset) if not k.startswith('__') or k == '__all__'], _weakrefset.__all__)
 print(WeakSet.__module__, WeakSet.__qualname__, WeakSet.__firstlineno__, WeakSet.__static_attributes__)
@@ -374,10 +376,16 @@ print(sorted(a | b), sorted(a & b), sorted(a - b), sorted(a ^ b))
 print(a <= b, a < WeakSet(objs), a >= WeakSet(objs[:1]), a == WeakSet(objs[:4]), a == set(objs[:4]), a.isdisjoint(b))
 c = a.copy(); c -= b; print(sorted(c)); c |= b; print(sorted(c)); c &= a; print(sorted(c)); c ^= b; print(sorted(c))
 c -= c; print(len(c))
-d = WeakSet(objs); x = objs.pop(); del x; gc.collect(); print(len(d))
+d = WeakSet(objs); d._remove(weakref.ref(objs[5])); print(len(d), sorted(d))
+gone = objs[3:5]
 for item in d:
-    objs.pop(); gc.collect()
-print(sorted(d))
+    if gone:
+        d._remove(weakref.ref(gone.pop())); print(len(d))
+print(len(d), sorted(d))
+e = WeakSet(objs)
+for item in e:
+    e.discard(item)
+print(len(e))
 try: WeakSet().pop()
 except KeyError as e: print('KeyError', e)
 try: d.remove(O(9))
