@@ -1208,10 +1208,10 @@ fn private_element(
     rec: &mut Recorder, slot: usize, receiver: Value, object: IrRef, token: Value, brand: IrRef,
 ) -> RecResult<Option<IrRef>> {
     use crate::ir::ops::{XLOAD_VALUE, XLOAD_WIDTH};
-    let Some(table) = vm::js_runtime::private_table(receiver, token) else { return Ok(None) };
+    let Some(table_value) = vm::js_runtime::private_table(receiver, token) else { return Ok(None) };
     guard_identity(rec, brand, token)?;
     let hashed = vm::js_runtime::private_hashed(receiver, token);
-    let table = rec.kobj(table)?;
+    let table = rec.kobj(table_value)?;
     let object = rec.boxed(object)?;
     let record = if let Some((_, base, shift)) = hashed {
         hashed_record(rec, table, object, base, shift)?
@@ -1221,11 +1221,18 @@ fn private_element(
         rec.guard(IrOp::NE, record, missing)?;
         record
     };
-    let record = rec.emit(IrOp::UNBOX, IrType::TUPLE.guarded(), record.0, 0)?;
+    // A brand's table holds nothing but records.
+    let record = rec.emit(IrOp::UNBOX, IrType::TUPLE, record.0, 0)?;
     let items = rec.emit(IrOp::FREF, IrType::PTR, record.0, Field::TupleItem0 as u16)?;
     let byte = rec.ki64((slot * 8) as i64)?;
     let at = rec.emit(IrOp::ADD, IrType::PTR, items.0, byte.0)?;
     let element = rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_WIDTH | XLOAD_VALUE)?;
+    // SAFETY: `table` is the brand's live table, which the receiver has a record in.
+    let observed = unsafe { vm::js_runtime::private_record(table_value, receiver) };
+    if Gc::<Tuple>::exact(observed).and_then(|record| tuple::item_at(record, slot)).is_some_and(|value| value.is_int()) {
+        // An int field: its type guard also rejects an absent element (UNBOUND).
+        return rec.emit(IrOp::UNBOX, IrType::INT.guarded(), element.0, 0).map(Some);
+    }
     // A record's absent element (not yet initialized, or an accessor's slot) is UNBOUND.
     let absent = rec.kval(Value::UNBOUND)?;
     rec.guard(IrOp::NE, element, absent)?;

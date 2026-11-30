@@ -93,7 +93,7 @@ pub fn is_helper(def: &MethodDef) -> bool {
 /// The record of `obj` in `brand`, if it has one. Only objects have records.
 #[inline(always)]
 fn record(brand: &Brand, obj: Value) -> Option<Gc<Tuple>> {
-    // SAFETY: a brand's `entries` is the table `new_map` made for it.
+    // SAFETY: a brand's `entries` is the table `new_sparse_map` made for it.
     Gc::<Tuple>::exact(unsafe { weak_collections::get_unchecked(brand.entries, obj) }?)
 }
 
@@ -159,7 +159,7 @@ pub fn trace_table(obj: Value, token: Value) -> Option<Value> {
 /// `table` is a brand's live table.
 #[inline]
 pub unsafe fn trace_record(table: Value, obj: Value) -> Value {
-    // SAFETY: the caller's table came from a brand's `entries`, a `new_map` table.
+    // SAFETY: the caller's table came from a brand's `entries`, a `new_sparse_map` table.
     unsafe { weak_collections::get_unchecked(table, obj) }.unwrap_or(Value::MISSING)
 }
 
@@ -225,6 +225,32 @@ pub fn quick(args: &[Value]) -> Option<Value> {
     trace_read(selector.as_int(), obj, token)
 }
 
+/// The interpreter's answer to a cached `js_private` field store or field or method
+/// declaration needing no native call: the instruction's result once the immediate `value`
+/// is stored.
+///
+/// `args` is the call window (selector, receiver, brand, value). `None` for every other
+/// operation, a heap value (whose store may need the record's write barrier), a receiver
+/// without a record yet (a first declaration makes it) and a store to an absent element or
+/// a declaration of a present one (both raise).
+#[inline]
+pub fn quick_write(rt: &Rt, args: &[Value]) -> Option<Value> {
+    let &[selector, obj, token, value] = args else { return None };
+    if !selector.is_int() || value.is_heap() { return None; }
+    let (op, slot) = JsPrivateOp::decode(selector.as_int())?;
+    let brand = native::get::<Brand>(&token)?;
+    match op {
+        JsPrivateOp::SetField => write_field(rt, brand, obj, slot, value).then_some(value),
+        JsPrivateOp::Field | JsPrivateOp::Method => {
+            let record = record(brand, obj)?;
+            if tuple::item_at(record, slot)? != ABSENT { return None; }
+            tuple::set_private_item(rt, record, slot, value);
+            Some(Value::UNDEFINED)
+        }
+        _ => None,
+    }
+}
+
 /// The getter a cached `js_private` read of a private accessor runs.
 ///
 /// `args` is the call window (selector, receiver, brand). The interpreter enters the frame
@@ -275,7 +301,7 @@ fn dispatch(rt: &mut Rt, args: &[Value]) -> PyResult<Value> {
         };
         let accessors = (0..tuple::len(names)).map(|_| [Cell::new(Value::UNDEFINED), Cell::new(Value::UNDEFINED)]).collect();
         let ty = registered(rt, &BRAND_TYPE)?;
-        let entries = weak_collections::new_map(rt)?;
+        let entries = weak_collections::new_sparse_map(rt)?;
         return native::alloc(rt, ty, Brand { names: obj, entries, accessors });
     }
     let token = *args.get(2).ok_or_else(|| rt.raise(Exc::SystemError, "missing private brand"))?;

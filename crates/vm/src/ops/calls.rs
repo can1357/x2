@@ -1853,7 +1853,10 @@ pub unsafe fn CALL_NATIVE(st: &mut St, o: impl Operands) -> Ctl {
         // SAFETY: B..B+C is the verified argument window of this call; both answers only
         // read, and the runtime borrow ends with them.
         let args = unsafe { slice::from_raw_parts(st.base.wrapping_add(o.b()).cast_const(), o.c()) };
-        if let Some(value) = js_runtime::private_quick(args) {
+        // SAFETY: `st.th` is the running runtime; the stores allocate nothing.
+        let quick = js_runtime::private_quick(args)
+            .or_else(|| js_runtime::private_quick_write(unsafe { Rt::from_thread_ref(st.th) }, args));
+        if let Some(value) = quick {
             quicken::plans::taken(Op::CALL_NATIVE, "js_private");
             // SAFETY: A is a verified register.
             unsafe { st.w(o.a(), value) };

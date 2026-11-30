@@ -1723,7 +1723,8 @@ A private read finds the receiver's record in its brand's weak table in place wh
 recording receiver's entry sits in its home slot or the next: the table's slot address and
 shift are loaded (a store or a call that may store kills them), the key's home slot is computed
 as `Entries::home` does and the matching slot selected, and any other receiver exits;
-`js_private_record` serves the others. The tables stay at most half full.
+`js_private_record` serves the others. A brand's table stays at most a quarter full (other
+weak tables half).
 `WeakMap` `get`/`has`, `WeakSet` `has`, the event loop's `now` and the close of an array
 iterator without a `return` method also have checked bodies. Accessors, index keys, key coercions and incompatible brands keep the interpreter's
 semantics.

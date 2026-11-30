@@ -55,6 +55,9 @@ struct Entries {
     /// `64 - log2(slots.len())`: a hash's top bits pick the home slot.
     shift: u32,
     len: usize,
+    /// At most a quarter full rather than half: a private brand's table, whose receivers a
+    /// trace probes in their home slot or the next.
+    sparse: bool,
 }
 
 /// The key bits of a free slot: no heap object's `Value` has them.
@@ -104,7 +107,7 @@ impl Entries {
             }
             return replace;
         }
-        if (self.len + 1) * 2 > self.slots.len() {
+        if (self.len + 1) << (1 + u32::from(self.sparse)) > self.slots.len() {
             self.grow();
         }
         let mask = self.slots.len() - 1;
@@ -350,6 +353,14 @@ fn table<'a>(rt: &mut Rt, map: &'a Value) -> PyResult<&'a WeakTable> {
 pub(crate) fn new_map(rt: &mut Rt) -> PyResult<Value> {
     let ty = registered(rt, &TABLE_TYPE)?;
     native::alloc(rt, ty, WeakTable::default())
+}
+
+/// [`new_map`] kept at most a quarter full ([`Entries::sparse`]).
+pub(crate) fn new_sparse_map(rt: &mut Rt) -> PyResult<Value> {
+    let ty = registered(rt, &TABLE_TYPE)?;
+    let table = WeakTable::default();
+    table.entries.borrow_mut().sparse = true;
+    native::alloc(rt, ty, table)
 }
 
 /// The inline `[key, value]` pair's offset in this nonmoving native object.
