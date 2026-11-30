@@ -146,6 +146,15 @@ impl Program {
             compiled.for_each_latin1_span(bytes, sticky, visit);
             return;
         }
+        // One unit between one-unit lookarounds needs no matcher over Latin-1.
+        #[cfg(not(target_family = "wasm"))]
+        if let Engine::Extended { native: Some(native), .. } = &self.engine
+            && let Input::Latin1(bytes) = input
+            && !sticky
+            && native.for_each_unit_span(bytes, &mut visit)
+        {
+            return;
+        }
         let mut pos = 0;
         while pos <= input.len() {
             let Some(slots) = exec(self, input, pos, sticky) else { break };

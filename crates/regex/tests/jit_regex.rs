@@ -111,6 +111,40 @@ fn bulk_byte_spans_match_interpreter_at_block_edges() {
 }
 
 #[test]
+fn unit_lookaround_spans_match_interpreter() {
+    // One unit between one-unit lookarounds: at both ends of the subject, with negative
+    // looks, classes, case folding and adjacent candidates. Other shapes decline.
+    let subjects: [&[u8]; 12] = [
+        b"", b".", b"1.2", b".1", b"1.", b"1..2", b"1.2.3.4", b"a.B", b"a,B", b"\xe9.1", b"aAbBab",
+        b"x1.2yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy3.4",
+    ];
+    for pattern in [r"(?<=\d)\.(?=\d)", r"(?<!\d)\.(?=\d)", r"(?<=\d)\.(?!\d)", r"(?<!\d)\.(?!\d)",
+                    r"(?<=\d)\.", r"\.(?=\d)", r"(?<=[a-z])[.,](?=[A-Z])", r"(?i)(?<=a)b", r"(?<=\.)\.",
+                    r"(?<=[^a])b"] {
+        let re = compile_with_dialect(pattern, Dialect::JavaScript);
+        for bytes in subjects {
+            let mut actual = Vec::new();
+            assert!(re.for_each_unit_span(bytes, |a, b| actual.push((a, b))), "{pattern}");
+            let mut expected = Vec::new();
+            let mut pos = 0;
+            while pos <= bytes.len() {
+                let Some(m) = re.exec_interp(Input::Latin1(bytes), pos, bytes.len(), MatchOptions::default())
+                else {
+                    break;
+                };
+                expected.push((m.start, m.end));
+                pos = m.end + usize::from(m.start == m.end);
+            }
+            assert_eq!(actual, expected, "{pattern} on {bytes:?}");
+        }
+    }
+    for pattern in [r"\d\.", r"(?<=\d\d)\.", r"(\.)(?=\d)", r"(?<=\d)\.+", r"^\.(?=\d)"] {
+        let re = compile_with_dialect(pattern, Dialect::JavaScript);
+        assert!(!re.for_each_unit_span(b"1.2", |_, _| ()), "{pattern}");
+    }
+}
+
+#[test]
 fn quantifiers_greedy_lazy_possessive_and_atomic() {
     let greedy = Regex::new(r"<.*>").unwrap();
     assert_eq!(greedy.find("<a><b>").unwrap().as_str(), "<a><b>");

@@ -107,6 +107,8 @@ pub struct CompiledRegex {
     utf8_exact: bool,
     /// The only byte every match starts with, when `analysis.start_bytes` holds just one.
     start_byte: Option<u8>,
+    /// The pattern as one code unit between one-unit lookarounds, if it is one.
+    unit_looks: Option<UnitLooks>,
     dfa_unanchored: OnceLock<Option<LazyDfa>>,
     dfa_anchored: OnceLock<Option<LazyDfa>>,
     #[cfg(not(target_family = "wasm"))]
@@ -117,6 +119,60 @@ pub struct CompiledRegex {
     jit_4: OnceLock<Option<JitMatcher>>,
     /// Name -> list of 1-based capture indices (shared with [`Captures`] / [`BytesCaptures`]).
     name_map: Arc<HashMap<String, Vec<usize>>>,
+}
+
+/// A pattern of one code unit between optional one-unit lookarounds (`(?<=\d)\.(?=\d)`), as
+/// masks over the units `0..=255`: its matches in Latin-1 bytes are the units in `unit` whose
+/// neighbours pass the looks, found without running a matcher ([`unit_looks`]).
+#[derive(Clone, Copy, Debug)]
+struct UnitLooks {
+    unit: [u64; 4],
+    /// The unit before a match is (or, when negative, is not) in the mask; at the start
+    /// there is none, which fails a positive look.
+    behind: Option<([u64; 4], bool)>,
+    /// The unit after a match, as `behind`; at the end there is none.
+    ahead: Option<([u64; 4], bool)>,
+}
+
+impl UnitLooks {
+    /// Whether the unit at `at` of `bytes` is a match.
+    fn matches(&self, bytes: &[u8], at: usize) -> bool {
+        let member = |mask: &[u64; 4], b: u8| mask[usize::from(b >> 6)] >> (b & 63) & 1 != 0;
+        let passes = |look: Option<([u64; 4], bool)>, unit: Option<&u8>| {
+            look.is_none_or(|(mask, negative)| unit.is_some_and(|&b| member(&mask, b)) != negative)
+        };
+        bytes.get(at).is_some_and(|&b| member(&self.unit, b))
+            && passes(self.behind, at.checked_sub(1).and_then(|before| bytes.get(before)))
+            && passes(self.ahead, bytes.get(at + 1))
+    }
+}
+
+/// [`UnitLooks`] of a capture-free `hir` that is one unit (an atom or a one-unit literal)
+/// after a one-unit lookbehind, before a one-unit lookahead, or both.
+fn unit_looks(hir: &Hir) -> Option<UnitLooks> {
+    if hir.captures != 0 {
+        return None;
+    }
+    let hir::Expr::Concat(parts) = &hir.root else { return None };
+    let unit = |expr: &hir::Expr| match expr {
+        hir::Expr::Atom(atom) => Some(atom.byte_mask()),
+        hir::Expr::Literal(units) => match units.as_slice() {
+            &[unit] => Some(hir::Atom::Char(unit).byte_mask()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let look = |expr: &hir::Expr, back: bool| match expr {
+        hir::Expr::Look { body, behind, negative, .. } if *behind == back => Some((unit(body)?, *negative)),
+        _ => None,
+    };
+    let (behind, middle, ahead) = match parts.as_slice() {
+        [before, middle, after] => (Some(look(before, true)?), middle, Some(look(after, false)?)),
+        [before, middle] if matches!(before, hir::Expr::Look { .. }) => (Some(look(before, true)?), middle, None),
+        [middle, after] => (None, middle, Some(look(after, false)?)),
+        _ => return None,
+    };
+    Some(UnitLooks { unit: unit(middle)?, behind, ahead })
 }
 
 /// The position of the first `byte` in `bytes`: eight bytes a step in a register (a byte of
@@ -161,6 +217,7 @@ impl CompiledRegex {
         for (name, indices) in &hir.names {
             name_map.insert(name.clone(), indices.clone());
         }
+        let unit_looks = unit_looks(&hir);
         let start_byte = analysis.start_bytes.and_then(|mask| {
             let total: u32 = mask.iter().map(|word| word.count_ones()).sum();
             let word = mask.iter().position(|&word| word != 0)?;
@@ -173,6 +230,7 @@ impl CompiledRegex {
             utf8_prefix,
             utf8_exact,
             start_byte,
+            unit_looks,
             dfa_unanchored: OnceLock::new(),
             dfa_anchored: OnceLock::new(),
             #[cfg(not(target_family = "wasm"))]
@@ -358,6 +416,21 @@ impl CompiledRegex {
         if matches!(self.hir.root, hir::Expr::RepeatAtom { min: 1, max: u32::MAX, greedy: true, .. }) {
             self.analysis.start_bytes.as_ref()
         } else { None }
+    }
+
+    /// Visits the leftmost matches of a pattern that is one code unit between one-unit
+    /// lookarounds (`(?<=\d)\.(?=\d)`) in Latin-1 `bytes`, as `(start, end)`, without running
+    /// a matcher; false, visiting nothing, for any other pattern.
+    pub fn for_each_unit_span(&self, bytes: &[u8], mut visit: impl FnMut(usize, usize)) -> bool {
+        let Some(looks) = &self.unit_looks else { return false };
+        let mut from = 0;
+        while let Some(at) = self.next_start(bytes, from).filter(|&at| at < bytes.len()) {
+            if looks.matches(bytes, at) {
+                visit(at, at + 1);
+            }
+            from = at + 1;
+        }
+        true
     }
 
     /// The first position at or after `from` where a match in the byte subject `bytes` can
