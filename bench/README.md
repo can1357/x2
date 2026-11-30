@@ -59,8 +59,17 @@ times stay comparable with gate thresholds and earlier history.
 Implementations (`--impls`, comma separated): `oracle` (pinned CPython), `x2` and `default` (x2's
 defaults, no flags: the tracing JIT and the baseline tier on), `nojit` (`--jit=off --baseline=off`,
 the interpreter alone), `match` and `threaded` (the interpreter alone with `--driver=…`), `baseline`
-(`--jit=off --baseline=on`), `jit` (`--jit=on --baseline=off`) and `x2-no-hot` (below). Program environment and working directory are the same
-as for corpus tests (repository root, no inherited `PYTHON*` variables, `PYTHONHASHSEED=0`).
+(`--jit=off --baseline=on`), `jit` (`--jit=on --baseline=off`) and `x2-no-hot` (below).
+
+Programs run with the timing environment every timing tool (`bench`, `micro`, `plb`, `plb-place`,
+`profile`) gives x2 and its competitors alike (`bench.timing_env`): the corpus tests' (no inherited
+`PYTHON*` variables, `PYTHONHASHSEED=0`) without the shell's settings that change how a runtime
+behaves or how fast it runs: `X2_*`, `NODE_*`, `BUN_*`, `JSC_*`, `LUA_INIT*`, `MALLOC_*`, `Malloc*`,
+`DENO_V8_FLAGS`, `UV_THREADPOOL_SIZE`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`,
+`GODEBUG`, `GOGC`, `GOMAXPROCS`, `GOMEMLIMIT`, `LD_PRELOAD` and `DYLD_INSERT_LIBRARIES`. An exported
+`PYTHONUNBUFFERED=1`, for one, makes every write a system call and doubles fasta's time. PATH, HOME,
+locale and toolchain locations stay; what a tool sets on purpose (`X2_MP_START_METHOD=fork` for
+PLB's pool programs, `BUN_JSC_useJIT=0`) is added on top. Kernels run from the repository root.
 
 ## Micro snippets and the live table
 
@@ -229,7 +238,8 @@ fail to build, run or match drop out. The bracket is the published-rank window t
 that estimate ÷ the published #10. Sources, builds and the neighbours' times live in
 `target/plb-place/` (`--fresh` forgets the times); x2 is always measured again. Toolchains missing
 here (Nim, Crystal, Dart, D, .NET, PyPy, …) widen brackets, and multi-threaded entries see this
-machine's cores, not the runner's.
+machine's cores, not the runner's. x2 and every neighbour run with the timing environment
+(see [Measuring](#measuring)).
 
 ## Cost per JavaScript operation
 

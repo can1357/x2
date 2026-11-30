@@ -201,6 +201,27 @@ class BinaryWatch:
         return None
 
 
+# Inherited settings that change what a timed runtime does or how fast it runs, beyond the
+# ``PYTHON*`` variables ``oracle.child_env`` already drops: x2's own knobs (``X2_*``: JIT triage
+# knobs, code cache, start method, stdlib override), Node's (``NODE_OPTIONS``, coverage, debug, compile
+# cache), Bun's and JavaScriptCore's options, Deno's V8 flags, libuv's thread pool, Lua's start-up
+# chunk, JVM options, Go's runtime settings, and allocator tuning or injected libraries.
+UNTIMED_PREFIXES = ("X2_", "NODE_", "BUN_", "JSC_", "LUA_INIT", "MALLOC_", "Malloc")
+UNTIMED = frozenset({"DENO_V8_FLAGS", "UV_THREADPOOL_SIZE", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+                     "JDK_JAVA_OPTIONS", "GODEBUG", "GOGC", "GOMAXPROCS", "GOMEMLIMIT", "LD_PRELOAD",
+                     "DYLD_INSERT_LIBRARIES"})
+
+
+def timing_env() -> dict[str, str]:
+    """Environment of every timed child, x2 or competitor: ``oracle.child_env()`` without
+    ``UNTIMED_PREFIXES`` and ``UNTIMED``, so the caller's shell (``PYTHONUNBUFFERED=1`` makes
+    every write a system call; ``X2_JIT_NOSIDE`` turns side traces off) cannot change what is
+    timed. PATH, HOME, locale and toolchain locations stay; a tool overlays what it sets on purpose.
+    """
+    return {key: value for key, value in oracle.child_env().items()
+            if not key.startswith(UNTIMED_PREFIXES) and key not in UNTIMED}
+
+
 def bench_env(impl: "Impl") -> dict[str, str]:
     """Child environment for a timed run of ``impl``.
 
@@ -208,7 +229,7 @@ def bench_env(impl: "Impl") -> dict[str, str]:
     repository. x2 keeps its code cache outside the source tree, so it may write it: both then
     run with warm caches, which :func:`time_kernel`'s untimed first run guarantees.
     """
-    env = oracle.child_env()
+    env = timing_env()
     if not impl.is_oracle:
         del env["PYTHONDONTWRITEBYTECODE"]
     return env
@@ -223,7 +244,7 @@ def measure(cmd: list[str], timeout: float, env: dict[str, str] | None = None,
         oracle.die(f"{GNU_TIME} (GNU time) is needed to measure peak RSS on Linux; install the `time` package")
     with tempfile.TemporaryFile() as stderr, tempfile.NamedTemporaryFile("r") as report:
         launcher = [str(GNU_TIME), "--format=%M", f"--output={report.name}"] if linux else []
-        popen = {"cwd": cwd, "env": env or oracle.child_env(), "stdout": subprocess.PIPE, "stderr": stderr,
+        popen = {"cwd": cwd, "env": env or timing_env(), "stdout": subprocess.PIPE, "stderr": stderr,
                  "start_new_session": linux}
         start = time.perf_counter()
         # On Linux the run is GNU time's child: a session of its own lets a timeout kill both. Counted,

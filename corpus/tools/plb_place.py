@@ -102,7 +102,7 @@ def run(cmd: list[str], cwd: Path, env: dict[str, str], timeout: float) -> tuple
     """Wall seconds and stdout, or None and the error tail."""
     start = time.perf_counter()
     try:
-        done = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout, env={**os.environ, **env})
+        done = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout, env=env)
     except (subprocess.TimeoutExpired, OSError) as error:
         return None, str(error)[-200:]
     elapsed = time.perf_counter() - start
@@ -300,7 +300,7 @@ def place(problem: str, lang: str, x2: bench.Impl, times: Times, builder: Builde
     expected = None
     for program in micro_plb.programs([problem], [lang]):
         argv, env = program.fresh_process(x2)
-        seconds, out = best([*x2.cmd, *argv], program.cwd, env, runs, timeout, expected)
+        seconds, out = best([*x2.cmd, *argv], program.cwd, {**bench.bench_env(x2), **env}, runs, timeout, expected)
         if seconds is None:
             return f"x2 {program.name}: {out}"
         expected = out
@@ -319,7 +319,7 @@ def place(problem: str, lang: str, x2: bench.Impl, times: Times, builder: Builde
             seconds = None
             if built:
                 cmd, cwd, env = built
-                seconds, _ = best(cmd, cwd, env, runs, timeout, expected)
+                seconds, _ = best(cmd, cwd, {**bench.timing_env(), **env}, runs, timeout, expected)
             times.data[key] = seconds
             times.save()
         seconds = times.data[key]

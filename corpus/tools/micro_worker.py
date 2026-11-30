@@ -219,7 +219,7 @@ class _Process:
                 self.control = self.resources.enter_context(parent)
                 fd = child.fileno()
                 cmd = [*self.command, str(fd), self.metric]
-                env = {**oracle.child_env(), **self.env}
+                env = {**bench.timing_env(), **self.env}
                 self.proc = subprocess.Popen(cmd, cwd=oracle.ROOT, env=env,
                                              stdin=subprocess.DEVNULL, stdout=self.stdout, stderr=self.stderr,
                                              pass_fds=(fd,), start_new_session=True)
