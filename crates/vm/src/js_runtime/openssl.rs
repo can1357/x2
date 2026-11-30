@@ -53,9 +53,67 @@ mod cipher;
 #[cfg(x2_openssl)]
 mod ffi {
     //! The libcrypto entry points used here (EVP ciphers and keys, ASN.1, BIGNUM, the error
-    //! queue). Declared by hand: x2 links libcrypto without a crates.io binding.
+    //! queue), declared by hand without a crates.io binding. Where x2 does not link libcrypto
+    //! (`cfg(x2_openssl_dlopen)`, the shared library), they are resolved from it
+    //! ([`crate::openssl_image`]) the first time an operation needs them ([`ensure`]), so a
+    //! process that never uses Web Crypto's AES or RSA or node:crypto's ciphers never loads it.
 
     use core::ffi::{c_char, c_int, c_long, c_void};
+    #[cfg(x2_openssl_dlopen)]
+    use std::sync::OnceLock;
+
+    #[cfg(x2_openssl_dlopen)]
+    use objects::Exc;
+    use objects::{PyResult, Rt};
+
+    /// Declares the libcrypto entry points. With `cfg(x2_openssl_dlopen)`, a table of function
+    /// pointers resolved from the shared libcrypto when [`ensure`] loads it, and for each entry
+    /// a function of the same name and signature that calls through it; otherwise the linked
+    /// functions themselves.
+    macro_rules! entry_points {
+        ($(pub fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
+            #[cfg(not(x2_openssl_dlopen))]
+            unsafe extern "C" {
+                $(pub fn $name($($arg: $ty),*) $(-> $ret)?;)*
+            }
+
+            /// The resolved entry points of the shared libcrypto.
+            #[cfg(x2_openssl_dlopen)]
+            #[allow(non_snake_case, reason = "the fields are named after the C functions")]
+            struct Table {
+                $($name: unsafe extern "C" fn($($ty),*) $(-> $ret)?,)*
+            }
+
+            #[cfg(x2_openssl_dlopen)]
+            impl Table {
+                /// Resolves every entry point in the loaded `image`.
+                ///
+                /// # Safety
+                /// `image` is a live `dlopen` handle of libcrypto.
+                unsafe fn resolve(image: *mut c_void) -> Result<Self, String> {
+                    Ok(Self {
+                        $($name: {
+                            let found = symbol(image, concat!(stringify!($name), "\0"))?;
+                            // SAFETY: libcrypto's `$name` has this C signature.
+                            unsafe {
+                                core::mem::transmute::<*mut c_void, unsafe extern "C" fn($($ty),*) $(-> $ret)?>(found)
+                            }
+                        },)*
+                    })
+                }
+            }
+
+            $(
+                #[cfg(x2_openssl_dlopen)]
+                #[allow(non_snake_case, reason = "named after the C function")]
+                #[allow(clippy::missing_safety_doc, reason = "the C function's contract")]
+                pub unsafe fn $name($($arg: $ty),*) $(-> $ret)? {
+                    // SAFETY: the caller's contract is the C function's; `ensure` ran first.
+                    unsafe { (table().$name)($($arg),*) }
+                }
+            )*
+        };
+    }
 
     /// `EVP_CIPHER`, opaque.
     #[repr(C)]
@@ -111,7 +169,7 @@ mod ffi {
     /// `EVP_CIPHER_CTX_FLAG_WRAP_ALLOW`, required before an AES key-wrap cipher is initialised.
     pub const EVP_CIPHER_CTX_FLAG_WRAP_ALLOW: c_int = 0x1;
 
-    unsafe extern "C" {
+    entry_points! {
         pub fn EVP_CIPHER_CTX_new() -> *mut EVP_CIPHER_CTX;
         pub fn EVP_CIPHER_CTX_free(ctx: *mut EVP_CIPHER_CTX);
         pub fn EVP_CIPHER_CTX_set_flags(ctx: *mut EVP_CIPHER_CTX, flags: c_int);
@@ -208,6 +266,58 @@ mod ffi {
         pub fn ERR_get_error() -> core::ffi::c_ulong;
         pub fn ERR_clear_error();
         pub fn ERR_error_string_n(code: core::ffi::c_ulong, buf: *mut c_char, len: usize);
+    }
+
+    /// The entry points, resolved when [`ensure`] first loads the library; the error of a
+    /// load that failed.
+    #[cfg(x2_openssl_dlopen)]
+    static IMAGE: OnceLock<Result<Table, String>> = OnceLock::new();
+
+    /// Loads the shared libcrypto and resolves every entry point, once per process: the first
+    /// operation of `internal:openssl` pays for it, and x2 starts without it.
+    ///
+    /// # Errors
+    /// `RuntimeError` when the library is missing or lacks an entry point, with the loader's
+    /// message, at this and every later operation.
+    #[cfg(x2_openssl_dlopen)]
+    pub fn ensure(rt: &mut Rt) -> PyResult<()> {
+        match IMAGE.get_or_init(|| {
+            // SAFETY: the library is OpenSSL's libcrypto, whose initializers are safe to run
+            // from any thread.
+            let handle = unsafe { crate::openssl_image::open() }?;
+            // SAFETY: `handle` is a live library handle, never closed.
+            unsafe { Table::resolve(handle) }
+        }) {
+            Ok(_) => Ok(()),
+            Err(message) => Err(rt.raise(Exc::RuntimeError, format!("OpenSSL is not available: {message}"))),
+        }
+    }
+
+    /// Nothing to load: libcrypto is linked.
+    #[cfg(not(x2_openssl_dlopen))]
+    #[allow(clippy::unnecessary_wraps, reason = "the signature of the loading variant")]
+    pub fn ensure(_: &mut Rt) -> PyResult<()> {
+        Ok(())
+    }
+
+    /// The resolved entry points.
+    #[cfg(x2_openssl_dlopen)]
+    fn table() -> &'static Table {
+        match IMAGE.get() {
+            Some(Ok(table)) => table,
+            _ => unreachable!("internal:openssl calls libcrypto only after `ensure` succeeded"),
+        }
+    }
+
+    /// The address of `name` (NUL-terminated) in `image`.
+    #[cfg(x2_openssl_dlopen)]
+    fn symbol(image: *mut c_void, name: &'static str) -> Result<*mut c_void, String> {
+        // SAFETY: `image` is a live handle and `name` NUL-terminated.
+        let found = unsafe { libc::dlsym(image, name.as_ptr().cast()) };
+        if found.is_null() {
+            return Err(format!("libcrypto lacks {}", name.trim_end_matches('\0')));
+        }
+        Ok(found)
     }
 }
 
@@ -1151,6 +1261,7 @@ macro_rules! cipher_function {
             }
             #[cfg(x2_openssl)]
             {
+                ffi::ensure($rt)?;
                 $body
             }
         }
@@ -1183,6 +1294,7 @@ fn aes_gcm_encrypt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         let tag = usize_arg(rt, arg(args, 4))? / 8;
         with_source(rt, arg(args, 0), |rt, key| {
             with_source(rt, arg(args, 1), |rt, iv| {
@@ -1202,6 +1314,7 @@ fn aes_gcm_decrypt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         let tag = usize_arg(rt, arg(args, 4))? / 8;
         with_source(rt, arg(args, 0), |rt, key| {
             with_source(rt, arg(args, 1), |rt, iv| {
@@ -1221,6 +1334,7 @@ fn aes_cbc_encrypt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         with_source(rt, arg(args, 0), |rt, key| {
             with_source(rt, arg(args, 1), |rt, iv| {
                 with_source(rt, arg(args, 2), |rt, data| cbc(rt, key, iv, data, true))
@@ -1237,6 +1351,7 @@ fn aes_cbc_decrypt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         with_source(rt, arg(args, 0), |rt, key| {
             with_source(rt, arg(args, 1), |rt, iv| {
                 with_source(rt, arg(args, 2), |rt, data| cbc(rt, key, iv, data, false))
@@ -1253,6 +1368,7 @@ fn aes_ctr(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         with_source(rt, arg(args, 0), |rt, key| {
             with_source(rt, arg(args, 1), |rt, counter| {
                 with_source(rt, arg(args, 2), |rt, data| ctr(rt, key, counter, data))
@@ -1269,6 +1385,7 @@ fn aes_kw_wrap(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         with_source(rt, arg(args, 0), |rt, key| {
             with_source(rt, arg(args, 1), |rt, data| kw(rt, key, data, true))
         })
@@ -1283,6 +1400,7 @@ fn aes_kw_unwrap(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         with_source(rt, arg(args, 0), |rt, key| {
             with_source(rt, arg(args, 1), |rt, data| kw(rt, key, data, false))
         })
@@ -1297,6 +1415,7 @@ fn rsa_generate(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         let bits = usize_arg(rt, arg(args, 0))?;
         with_source(rt, arg(args, 1), |rt, exponent| generate(rt, bits, exponent))
     }
@@ -1310,6 +1429,7 @@ fn rsa_export(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         let private = arg(args, 1) == Value::TRUE;
         with_source(rt, arg(args, 0), |rt, der| export_components(rt, der, private))
     }
@@ -1323,6 +1443,7 @@ fn rsa_import_jwk(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         let private = arg(args, 0) == Value::TRUE;
         with_source(rt, arg(args, 1), |rt, n| {
             with_source(rt, arg(args, 2), |rt, e| {
@@ -1350,6 +1471,7 @@ fn rsa_sign(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         let hash = text_arg(rt, arg(args, 1), "hash")?;
         let padding = text_arg(rt, arg(args, 2), "padding")?;
         let salt_length = i32_arg(rt, arg(args, 3))?;
@@ -1367,6 +1489,7 @@ fn rsa_verify(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         let hash = text_arg(rt, arg(args, 1), "hash")?;
         let padding = text_arg(rt, arg(args, 2), "padding")?;
         let salt_length = i32_arg(rt, arg(args, 3))?;
@@ -1386,6 +1509,7 @@ fn rsa_encrypt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         let hash = text_arg(rt, arg(args, 1), "hash")?;
         with_source(rt, arg(args, 0), |rt, der| {
             with_source(rt, arg(args, 2), |rt, label| {
@@ -1403,6 +1527,7 @@ fn rsa_decrypt(rt: &mut Rt, _: Value, args: &[Value]) -> PyResult<Value> {
     }
     #[cfg(x2_openssl)]
     {
+        ffi::ensure(rt)?;
         let hash = text_arg(rt, arg(args, 1), "hash")?;
         with_source(rt, arg(args, 0), |rt, der| {
             with_source(rt, arg(args, 2), |rt, label| {

@@ -95,6 +95,8 @@ pub mod modules;
 pub mod monitoring;
 pub mod native;
 pub mod operand;
+#[cfg(x2_openssl_dlopen)]
+pub(crate) mod openssl_image;
 #[cfg(unix)]
 pub mod os_state;
 mod ops;

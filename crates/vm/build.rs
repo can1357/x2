@@ -141,12 +141,16 @@ fn link_brotli() {
     println!("cargo:rustc-cfg=x2_brotli");
 }
 
-/// Links libcrypto when a usable OpenSSL exists, setting `cfg(x2_openssl)` for
-/// `internal:openssl` (Web Crypto's AES and RSA). The probe is [`build_cext::find_openssl`]'s;
-/// only `libcrypto` is linked into the binary, while the C `_ssl` module links both libraries
-/// (statically on macOS too, `build_cext::static_openssl`).
+/// Sets `cfg(x2_openssl)` when a usable OpenSSL exists, for `internal:openssl` (Web Crypto's
+/// AES and RSA, node:crypto's ciphers). With OpenSSL's static archives (macOS), libcrypto is
+/// linked into the binary, whose fixups dyld applies only to the pages a program touches. With
+/// the shared libcrypto, x2 does not link it: `cfg(x2_openssl_dlopen)` makes
+/// `crate::openssl_image` load it on first use (`X2_OPENSSL_IMAGE`, its path as the loader
+/// reported it), the same copy the C `_ssl` module links (ADR 0225). The probe is
+/// [`build_cext::find_openssl`]'s.
 fn link_openssl() {
     println!("cargo:rustc-check-cfg=cfg(x2_openssl)");
+    println!("cargo:rustc-check-cfg=cfg(x2_openssl_dlopen)");
     println!("cargo:rerun-if-env-changed=X2_OPENSSL_DIR");
     println!("cargo:rerun-if-env-changed=OPENSSL_DIR");
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
@@ -158,16 +162,24 @@ fn link_openssl() {
     let Some(flags) = build_cext::openssl_flags(&work) else {
         return;
     };
-    for flag in &flags.ldflags {
-        if let Some(directory) = flag.strip_prefix("-L") {
-            println!("cargo:rustc-link-search=native={directory}");
-        }
-    }
     let static_crypto = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") &&
         flags.ldflags.iter().filter_map(|flag| flag.strip_prefix("-L"))
             .map(|dir| Path::new(dir).join("libcrypto.a"))
             .any(|path| path.is_file() && has_target_architecture(&path));
-    println!("cargo:rustc-link-lib={}crypto", if static_crypto { "static=" } else { "" });
+    if static_crypto {
+        for flag in &flags.ldflags {
+            if let Some(directory) = flag.strip_prefix("-L") {
+                println!("cargo:rustc-link-search=native={directory}");
+            }
+        }
+        println!("cargo:rustc-link-lib=static=crypto");
+    } else if let Some(path) = build_cext::libcrypto_path(&work, &flags) {
+        println!("cargo:rustc-env=X2_OPENSSL_IMAGE={path}");
+        println!("cargo:rustc-cfg=x2_openssl_dlopen");
+    } else {
+        println!("cargo:warning=internal:openssl disabled: cannot locate the shared libcrypto");
+        return;
+    }
     println!("cargo:rustc-cfg=x2_openssl");
 }
 

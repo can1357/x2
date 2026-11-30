@@ -1068,3 +1068,31 @@ fn compile_and_link(
         .arg("-o")
         .arg(target))
 }
+
+/// The path of the shared libcrypto a program linked with `flags` loads, as the dynamic
+/// loader reports it (`dladdr`); `None` when the probe cannot be built or run here.
+pub(crate) fn libcrypto_path(work: &Path, flags: &Flags) -> Option<String> {
+    let toolchain = toolchain()?;
+    let probe = work.join("libcrypto_path.c");
+    fs::write(
+        &probe,
+        // The function's address through `dlsym`: taking it directly could give the
+        // executable's own PLT entry instead of the library's code.
+        "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <stdio.h>\n#include <openssl/evp.h>\n\
+         int main(void) {\n  Dl_info info;\n  void *found;\n  if (!EVP_sha256()) return 1;\n\
+         found = dlsym(RTLD_DEFAULT, \"EVP_sha256\");\n\
+         if (!found || !dladdr(found, &info) || !info.dli_fname) return 1;\n\
+         puts(info.dli_fname);\n  return 0;\n}\n",
+    )
+    .ok()?;
+    let program = work.join("libcrypto_path");
+    let mut command = Command::new(&toolchain.cc);
+    command.args(&toolchain.target).args(&flags.cflags).arg(&probe).arg("-o").arg(&program).args(&flags.ldflags);
+    if cfg!(target_os = "linux") {
+        command.arg("-ldl");
+    }
+    run(&mut command).ok()?;
+    let output = Command::new(&program).output().ok()?;
+    let path = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (output.status.success() && !path.is_empty()).then_some(path)
+}
