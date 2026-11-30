@@ -198,6 +198,87 @@ pub fn extend_strs(vm: &mut VmThread, list: Gc<List>, names: &[&str]) -> PyResul
     Ok(())
 }
 
+/// A constant a port builds: the literal data of a module (`token`'s numbers,
+/// `_opcode_metadata`'s tables), written as a Rust `static` and made into new objects by
+/// [`build`] each time the module is executed, as the source's literals are.
+#[derive(Debug)]
+pub enum Data {
+    /// `None`.
+    None,
+    /// `True` or `False`.
+    Bool(bool),
+    /// An `int` that fits in an `i64`.
+    Int(i64),
+    /// A `str`.
+    Str(&'static str),
+    /// A `tuple` of the items.
+    Tuple(&'static [Data]),
+    /// A `list` of the items.
+    List(&'static [Data]),
+    /// A `dict` of the pairs, in order.
+    Dict(&'static [(Data, Data)]),
+    /// A `frozendict` of the pairs, in order.
+    FrozenDict(&'static [(Data, Data)]),
+}
+
+/// A new object for `data` (strings that are identifiers are interned, as the compiler
+/// interns such literals).
+///
+/// # Errors
+/// Allocation failures; a `dict` key that is not hashable cannot occur in a port's data.
+pub fn build(vm: &mut VmThread, data: &Data) -> PyResult<Value> {
+    Ok(match data {
+        Data::None => Value::NONE,
+        Data::Bool(true) => Value::TRUE,
+        Data::Bool(false) => Value::FALSE,
+        Data::Int(value) => objects::int::from_i64(&mut vm.rt, *value)?,
+        Data::Str(text) => {
+            if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+                intern::intern_static(&mut vm.rt, text)?
+            } else {
+                objects::string::from_str(&mut vm.rt, text)?
+            }
+        }
+        Data::Tuple(items) | Data::List(items) => abi::rooted(vm, items.len(), |vm, held| {
+            for (index, item) in items.iter().enumerate() {
+                let value = build(vm, item)?;
+                held.set(index, value);
+            }
+            if matches!(data, Data::Tuple(_)) {
+                objects::tuple::from_slice(&mut vm.rt, held)
+            } else {
+                objects::list::from_slice(&mut vm.rt, held)
+            }
+        })?,
+        Data::Dict(pairs) | Data::FrozenDict(pairs) => {
+            let made = dict::new(&mut vm.rt)?;
+            let entries = Gc::<Dict>::exact(made).expect("a new dict");
+            for (key, value) in *pairs {
+                let key = build(vm, key)?;
+                let value = build(vm, value)?;
+                dict::setitem(&mut vm.rt, entries, key, value)?;
+            }
+            if matches!(data, Data::FrozenDict(_)) {
+                dict::frozen_from_dict(&mut vm.rt, entries)?
+            } else {
+                made
+            }
+        }
+    })
+}
+
+/// Binds each `(name, data)` of `values` in `namespace`, in order.
+///
+/// # Errors
+/// As [`build`].
+pub fn bind_data(vm: &mut VmThread, namespace: Gc<Dict>, values: &[(&'static str, Data)]) -> PyResult<()> {
+    for (name, data) in values {
+        let value = build(vm, data)?;
+        bind(vm, namespace, name, value)?;
+    }
+    Ok(())
+}
+
 /// Appends the values of the `**kwargs` dict `kwargs` (or nothing for `None`) to `args` and
 /// returns the keyword-name tuple a call takes with them (`None` without keywords): a native
 /// passing its `**kwargs` on, as `super().__new__(mcls, name, bases, namespace, **kwargs)`.

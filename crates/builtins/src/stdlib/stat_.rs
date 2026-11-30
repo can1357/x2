@@ -6,11 +6,11 @@
 //! the position the source's definition gives it, the values that survive from the source
 //! (those constants and `_filemode_table`) and then `_stat`'s names; no Python runs.
 
-use objects::{PyResult, string, tuple};
+use objects::PyResult;
 use vm::VmThread;
 use vm::import::{LibraryPort, PortModule};
 
-use super::port::{bind, import, reserve, star};
+use super::port::{Data, bind, build, import, reserve, star};
 
 /// The `stat` port.
 pub static PORT: LibraryPort = LibraryPort {
@@ -159,18 +159,18 @@ const CONSTANTS: [(&str, i64); 28] = [
 ];
 
 /// `_filemode_table`: per permission position, the `(bit, character)` pairs `filemode` tries.
-const FILEMODE_TABLE: [&[(i64, &str)]; 10] = [
-    &[(40960, "l"), (49152, "s"), (32768, "-"), (24576, "b"), (16384, "d"), (8192, "c"), (4096, "p")],
-    &[(256, "r")],
-    &[(128, "w")],
-    &[(2112, "s"), (2048, "S"), (64, "x")],
-    &[(32, "r")],
-    &[(16, "w")],
-    &[(1032, "s"), (1024, "S"), (8, "x")],
-    &[(4, "r")],
-    &[(2, "w")],
-    &[(513, "t"), (512, "T"), (1, "x")],
-];
+static FILEMODE_TABLE: Data = Data::Tuple(&[
+    Data::Tuple(&[Data::Tuple(&[Data::Int(40960), Data::Str("l")]), Data::Tuple(&[Data::Int(49152), Data::Str("s")]), Data::Tuple(&[Data::Int(32768), Data::Str("-")]), Data::Tuple(&[Data::Int(24576), Data::Str("b")]), Data::Tuple(&[Data::Int(16384), Data::Str("d")]), Data::Tuple(&[Data::Int(8192), Data::Str("c")]), Data::Tuple(&[Data::Int(4096), Data::Str("p")])]),
+    Data::Tuple(&[Data::Tuple(&[Data::Int(256), Data::Str("r")])]),
+    Data::Tuple(&[Data::Tuple(&[Data::Int(128), Data::Str("w")])]),
+    Data::Tuple(&[Data::Tuple(&[Data::Int(2112), Data::Str("s")]), Data::Tuple(&[Data::Int(2048), Data::Str("S")]), Data::Tuple(&[Data::Int(64), Data::Str("x")])]),
+    Data::Tuple(&[Data::Tuple(&[Data::Int(32), Data::Str("r")])]),
+    Data::Tuple(&[Data::Tuple(&[Data::Int(16), Data::Str("w")])]),
+    Data::Tuple(&[Data::Tuple(&[Data::Int(1032), Data::Str("s")]), Data::Tuple(&[Data::Int(1024), Data::Str("S")]), Data::Tuple(&[Data::Int(8), Data::Str("x")])]),
+    Data::Tuple(&[Data::Tuple(&[Data::Int(4), Data::Str("r")])]),
+    Data::Tuple(&[Data::Tuple(&[Data::Int(2), Data::Str("w")])]),
+    Data::Tuple(&[Data::Tuple(&[Data::Int(513), Data::Str("t")]), Data::Tuple(&[Data::Int(512), Data::Str("T")]), Data::Tuple(&[Data::Int(1), Data::Str("x")])]),
+]);
 
 /// Builds `stat` in `target`.
 fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
@@ -180,17 +180,7 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
         let value = objects::int::from_i64(&mut vm.rt, value)?;
         bind(vm, namespace, name, value)?;
     }
-    let mut rows = Vec::with_capacity(FILEMODE_TABLE.len());
-    for row in FILEMODE_TABLE {
-        let mut pairs = Vec::with_capacity(row.len());
-        for &(bit, character) in row {
-            let bit = objects::int::from_i64(&mut vm.rt, bit)?;
-            let character = string::from_str(&mut vm.rt, character)?;
-            pairs.push(tuple::from_slice(&mut vm.rt, &[bit, character])?);
-        }
-        rows.push(tuple::from_slice(&mut vm.rt, &pairs)?);
-    }
-    let table = tuple::from_slice(&mut vm.rt, &rows)?;
+    let table = build(vm, &FILEMODE_TABLE)?;
     bind(vm, namespace, "_filemode_table", table)?;
     // from _stat import *
     let native = import(vm, "_stat")?;

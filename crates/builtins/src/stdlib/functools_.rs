@@ -138,17 +138,18 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     let not_found = call(vm, object, &[])?;
     bind(vm, namespace, "_NOT_FOUND", not_found)?;
     members::instantiate(vm, target, &members::FUNCTOOLS_)?;
-    // _convert = frozendict({...})
+    // _convert = frozendict({...}): the pairs' functions are the members, read by name
     let table = dict::new(&mut vm.rt)?;
     let entries = objects::Gc::<dict::Dict>::exact(table).expect("a new dict");
     for (root, derived) in CONVERT {
-        let mut pairs = Vec::with_capacity(derived.len());
+        let pairs = objects::list::from_slice(&mut vm.rt, &[])?;
+        let list = objects::Gc::<objects::list::List>::exact(pairs).expect("a new list");
         for (opname, function) in derived {
             let opname = string::from_str(&mut vm.rt, opname)?;
             let function = lookup(vm, namespace, function)?.expect("a member");
-            pairs.push(tuple::from_slice(&mut vm.rt, &[opname, function])?);
+            let pair = tuple::from_slice(&mut vm.rt, &[opname, function])?;
+            objects::list::append(&mut vm.rt, list, pair)?;
         }
-        let pairs = objects::list::from_slice(&mut vm.rt, &pairs)?;
         let root = string::from_str(&mut vm.rt, root)?;
         dict::setitem(&mut vm.rt, entries, root, pairs)?;
     }
@@ -180,9 +181,7 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
 
 /// A tuple of the strings `items`.
 fn strs(vm: &mut VmThread, items: &[&str]) -> PyResult<Value> {
-    let mut values = Vec::with_capacity(items.len());
-    for item in items {
-        values.push(string::from_str(&mut vm.rt, item)?);
-    }
-    tuple::from_slice(&mut vm.rt, &values)
+    let items = str_list(vm, items)?;
+    let tuple_type = builtin(vm, "tuple")?;
+    call(vm, tuple_type, &[items.value(&vm.rt)])
 }

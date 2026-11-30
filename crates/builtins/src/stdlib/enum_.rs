@@ -28,7 +28,7 @@ mod simple;
 mod support;
 
 use objects::dict::Dict;
-use objects::{Gc, PyResult, descr, intern, list, string};
+use objects::{Gc, PyResult, descr, intern};
 use vm::VmThread;
 use vm::binding::Value;
 use vm::import::{LibraryPort, PortModule};
@@ -158,12 +158,8 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
         let value = objects::attribute::getattr(&mut vm.rt, types, key)?;
         bind(vm, namespace, name, value)?;
     }
-    let mut names = Vec::with_capacity(ALL.len());
-    for name in ALL {
-        names.push(string::from_str(&mut vm.rt, name)?);
-    }
-    let all = list::from_slice(&mut vm.rt, &names)?;
-    bind(vm, namespace, "__all__", all)?;
+    let all = port::str_list(vm, &ALL)?;
+    bind(vm, namespace, "__all__", all.value(&vm.rt))?;
     // Dummy value for Enum and Flag as there are explicit checks for them
     // before they have been created.
     for name in ["Enum", "Flag", "EJECT", "ReprEnum"] {

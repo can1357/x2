@@ -5,7 +5,7 @@ use objects::PyResult;
 use vm::VmThread;
 use vm::import::{LibraryPort, PortModule};
 
-use super::port::{attr, bind, builtin, call, str_list};
+use super::port::{attr, bind, builtin, call, lookup, str_list};
 
 /// The `keyword` port.
 pub static PORT: LibraryPort = LibraryPort {
@@ -73,14 +73,14 @@ fn exec(vm: &mut VmThread, target: &PortModule<'_>) -> PyResult<()> {
     let all = str_list(vm, &ALL)?;
     bind(vm, namespace, "__all__", all.value(&vm.rt))?;
     let frozenset = builtin(vm, "frozenset")?;
-    let mut sets = Vec::with_capacity(2);
     for (name, words) in [("kwlist", &KWLIST[..]), ("softkwlist", &SOFTKWLIST[..])] {
         let list = str_list(vm, words)?.value(&vm.rt);
         bind(vm, namespace, name, list)?;
-        sets.push(call(vm, frozenset, &[list])?);
     }
     // iskeyword = frozenset(kwlist).__contains__; issoftkeyword = frozenset(softkwlist).__contains__
-    for (name, set) in ["iskeyword", "issoftkeyword"].into_iter().zip(sets) {
+    for (name, words) in [("iskeyword", "kwlist"), ("issoftkeyword", "softkwlist")] {
+        let list = lookup(vm, namespace, words)?.expect("bound above");
+        let set = call(vm, frozenset, &[list])?;
         let contains = attr(vm, set, "__contains__")?;
         bind(vm, namespace, name, contains)?;
     }
