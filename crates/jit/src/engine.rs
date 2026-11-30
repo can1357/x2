@@ -3849,6 +3849,19 @@ impl Engine {
             }
             return EXIT_CONTINUE;
         }
+        // A hot exit without a fast block that resumes at another tree's loop anchor (an
+        // outer loop leaving into its inner loop's trace, where no side trace may start):
+        // that anchor would enter its trace at once, so the exit enters it itself.
+        if !polled
+            && fast_count.is_none()
+            && snapshot.frames.is_empty()
+            // SAFETY: a snapshot without frames resumes at an instruction of the trace's code.
+            && vm::jit_api::is_anchor(unsafe { trace.code.at(snapshot.pc).read() }.op_byte())
+            // SAFETY: caller contract.
+            && let Some(word) = unsafe { self.exit_into_anchor(th, state, &trace, exitno, resume) }
+        {
+            return word;
+        }
         // The exit's fast exit block ran its hot count down to zero (read before any re-arm).
         let fast_zero = fast_count == Some(0);
         let counter = &trace.exit_counts[exitno as usize];
@@ -4311,6 +4324,77 @@ impl Engine {
             return EXIT_RAISE;
         }
         EXIT_CONTINUE
+    }
+
+    /// Exit `exitno` of `trace` into the trace anchored where it resumes (see `exit`): counts
+    /// the exit, restores it, and claims the anchor's fast-entry slot as the interpreter's
+    /// anchor would (`EntrySlot::try_claim`: its room, decline and timing checks), setting
+    /// `resume` to that trace's entry; when the claim fails the interpreter goes on at the
+    /// anchor. `None`, having done nothing, unless the exit is a hot guard exit into the loop
+    /// frame at a loop anchor whose trace slot is published, outside the exiting tree's own
+    /// anchors, with no flush, stress or entry inhibition under way.
+    ///
+    /// # Safety
+    /// As [`crate::exit::x2_jit_exit`].
+    #[inline(never)]
+    unsafe fn exit_into_anchor(
+        &self,
+        th: *mut Thread,
+        state: &ExitState,
+        trace: &Trace,
+        exitno: u32,
+        resume: &mut *const u8,
+    ) -> Option<u64> {
+        let snapshot = &trace.snapshots[exitno as usize];
+        let pc = trace.code.at(snapshot.pc);
+        if !snapshot.frames.is_empty()
+            || !snapshot.generators.is_empty()
+            || snapshot.kind != ExitKind::Guard
+            || trace.tail.get() == Some(exitno)
+        {
+            return None;
+        }
+        let counter = &trace.exit_counts[exitno as usize];
+        let root = trace.root();
+        if counter.get() < self.exit_threshold(trace, exitno)
+            || self.options.stress
+            || self.flush_pending.get()
+            || pc == root.code.at(root.anchor)
+            || pc == trace.code.at(trace.anchor)
+        {
+            return None;
+        }
+        let open = |vm: &VmThread| {
+            // SAFETY: caller contract: the slot table holds live slots of the trace's code.
+            unsafe { trace.code.jit_slot(pc).as_ref() }.filter(|slot| {
+                slot.trace
+                    && !slot.entry
+                    && slot.pc == pc
+                    && slot.untimed.get() != 0
+                    && vm.jit_local.decline_once.get() != pc.addr()
+                    && !vm.jit_local.inhibited.get()
+            })
+        };
+        // SAFETY: caller contract.
+        let vm = unsafe { VmThread::from_thread_ref(th) };
+        open(vm)?;
+        counter.set(counter.get().saturating_add(1));
+        self.state.borrow_mut().stats.exits += 1;
+        let exits = &vm.jit_local.trace_exits;
+        exits.set(exits.get() + 1);
+        // SAFETY: caller contract: the trace was entered with room for its snapshots, and
+        // `state` is its exit handler's.
+        if !unsafe { restore(th, trace.code, state.base(), state, snapshot) } {
+            return Some(EXIT_RAISE);
+        }
+        // (Looked up again: restoring may allocate.)
+        // SAFETY: caller contract; restore published the loop frame at the anchor.
+        if let Some(slot) = open(vm)
+            && unsafe { slot.try_claim(th, pc, state.base(), trace.code) }
+        {
+            *resume = slot.mcode;
+        }
+        Some(EXIT_CONTINUE)
     }
 
     /// Services the pending poll at an exit (`VmThread::service_poll`); false when it raised.

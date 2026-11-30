@@ -628,7 +628,12 @@ module.
 - **Side traces** (LuaJIT `trace_hotside`): when an exit of a guard snapshot (at any frame
   depth; no generator record) has fired `hotexit` times and resumes the interpreter at an instruction that is no anchor, the
   engine starts a side recording there (`TraceStart::parent = ParentExit { trace, exit }`,
-  slots handed over in memory). With a baseline floor and outside JIT stress, JavaScript
+  slots handed over in memory). A hot guard exit without a fast exit block that resumes in
+  the loop frame at the anchor of another tree's loop trace (an outer loop leaving into its
+  inner loop's trace) starts none: outside JIT stress it counts, restores, claims that
+  anchor's fast-entry slot with the slot's own checks (§10.7) and enters the trace from the
+  exit handler, skipping the exit policy and the interpreter; a failed claim resumes the
+  interpreter at the anchor. With a baseline floor and outside JIT stress, JavaScript
   non-tail guards use a minimum `hotexit` of 256: the fast restore block still promotes
   on the third hit, but cold variants need not pay to optimize and install a side tree.
   A root entry's initial guard retains the normal threshold so it can train before
