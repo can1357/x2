@@ -116,6 +116,7 @@ impl WaitWord {
     }
 
     /// The word's value.
+    #[inline]
     pub fn get(&self) -> u32 {
         self.0.load(Ordering::Acquire)
     }
