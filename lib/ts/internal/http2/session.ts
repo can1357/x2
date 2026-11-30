@@ -89,6 +89,7 @@ import {
 	type FrameHeader,
 } from "internal:http2/frames";
 import { encodeHeaderFields, HpackDecoder, type HeaderPair } from "internal:http2/hpack";
+import { SafeSetOf } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -96,7 +97,7 @@ type Dynamic = any;
 type Callback = (error?: Dynamic) => void;
 
 /** Header names HTTP/2 forbids because they describe an HTTP/1.1 connection. */
-const CONNECTION_HEADERS = new Set([
+const CONNECTION_HEADERS = SafeSetOf([
 	"connection",
 	"keep-alive",
 	"proxy-connection",
@@ -106,10 +107,10 @@ const CONNECTION_HEADERS = new Set([
 ]);
 
 /** Pseudo-headers a request may carry (RFC 9113 §8.3). */
-const REQUEST_PSEUDO_HEADERS = new Set([HEADER_METHOD, HEADER_SCHEME, HEADER_AUTHORITY, HEADER_PATH, HEADER_PROTOCOL]);
+const REQUEST_PSEUDO_HEADERS = SafeSetOf([HEADER_METHOD, HEADER_SCHEME, HEADER_AUTHORITY, HEADER_PATH, HEADER_PROTOCOL]);
 
 /** Header names that may appear at most once in a request. */
-const SINGLE_VALUE_FIELDS = new Set([
+const SINGLE_VALUE_FIELDS = SafeSetOf([
 	":status",
 	":method",
 	":authority",
@@ -153,7 +154,7 @@ const SINGLE_VALUE_FIELDS = new Set([
 ]);
 
 /** Methods whose payload has no meaning, so the request stream ends with its headers. */
-const NO_PAYLOAD_METHODS = new Set(["DELETE", "GET", "HEAD"]);
+const NO_PAYLOAD_METHODS = SafeSetOf(["DELETE", "GET", "HEAD"]);
 
 /** A request header name, as HPACK's token rule spells it (lower case, no separators). */
 const HEADER_TOKEN = /^[!#$%&'*+\-.^_`|~0-9a-z]+$/;

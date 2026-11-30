@@ -5,6 +5,7 @@ import { codedError, invalidArgType, invalidArgValue } from "internal:errors";
 import { lazyModule } from "internal:pyutil";
 import { kValidateObjectAllowObjects, validateObject, validateOneOf, validateString } from "internal:validators";
 import { getArrayBufferOrView, isAnyArrayBuffer, isArrayBufferView } from "internal:crypto/util";
+import { ObjectDefineProperty, ObjectGetOwnPropertyNames } from "internal:primordials";
 
 type Pair = [string, string];
 type Validity = [string, [number, number, number, number, number, number] | null];
@@ -405,10 +406,11 @@ export class X509Certificate {
 }
 
 // Bun exposes the X509 prototype API as enumerable, but not its name/tag.
-for (const name of Object.getOwnPropertyNames(X509Certificate.prototype)) {
-	if (name !== "constructor") Object.defineProperty(X509Certificate.prototype, name, { enumerable: true });
+for (let index = 0, items = ObjectGetOwnPropertyNames(X509Certificate.prototype); index < items.length; index++) {
+	const name = items[index];
+	if (name !== "constructor") ObjectDefineProperty(X509Certificate.prototype, name, { enumerable: true });
 }
-Object.defineProperty(X509Certificate.prototype, Symbol.toStringTag, { configurable: true, value: "X509Certificate" });
+ObjectDefineProperty(X509Certificate.prototype, Symbol.toStringTag, { configurable: true, value: "X509Certificate" });
 
 /** The SSL socket already owns a decoded certificate; do not round-trip it through DER. */
 export function x509FromNative(certificate: NativeCertificate, chain?: Iterable<NativeCertificate> | null): X509Certificate {

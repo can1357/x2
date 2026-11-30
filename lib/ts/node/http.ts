@@ -29,6 +29,7 @@
 
 import { HTTP_METHODS } from "internal:http-methods";
 import * as native from "internal:node/http";
+import { ArrayPrototypeConcat, ArrayPrototypeSort, ObjectDefineProperty } from "internal:primordials";
 
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
 type Dynamic = any;
@@ -51,7 +52,7 @@ export const {
 	_connectionListener,
 }: Dynamic = native;
 
-export const METHODS: string[] = [...HTTP_METHODS].sort();
+export const METHODS: string[] = ArrayPrototypeSort(ArrayPrototypeConcat([], HTTP_METHODS));
 
 Agent.globalAgent = new Agent({ keepAlive: true, scheduling: "lifo", timeout: 5000 });
 
@@ -75,12 +76,12 @@ const exported: Dynamic = {
 	request,
 	setMaxIdleHTTPParsers,
 };
-Object.defineProperty(exported, "maxHeaderSize", {
+ObjectDefineProperty(exported, "maxHeaderSize", {
 	configurable: true,
 	enumerable: true,
 	get: () => maxHeaderSize,
 });
-Object.defineProperty(exported, "globalAgent", {
+ObjectDefineProperty(exported, "globalAgent", {
 	configurable: true,
 	enumerable: true,
 	get: () => Agent.globalAgent,

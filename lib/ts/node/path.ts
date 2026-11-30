@@ -29,6 +29,7 @@ import * as sys from "py:sys";
 import { validateObject, validateString } from "internal:validators";
 import { matchGlobPattern } from "internal:fs/glob";
 import { normalizePathString } from "internal:runtime";
+import { FunctionPrototypeBind } from "internal:primordials";
 
 const isWindows = sys.platform === "win32";
 
@@ -964,7 +965,7 @@ const win32 = {
     return path.slice(startDot, end);
   },
 
-  format: _format.bind(null, '\\'),
+  format: FunctionPrototypeBind(_format, null, '\\'),
 
   /**
    * @param {string} path
@@ -1516,7 +1517,7 @@ const posix = {
     return path.slice(startDot, end);
   },
 
-  format: _format.bind(null, '/'),
+  format: FunctionPrototypeBind(_format, null, '/'),
 
   /**
    * @param {string} path

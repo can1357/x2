@@ -16,6 +16,7 @@ import { newPythonHash } from "internal:crypto/hash";
 import { randomBytes } from "internal:crypto/random";
 import { CloseEvent, ErrorEvent, Event, EventTarget, MessageEvent, defineEventHandlers } from "internal:event-target";
 import { Blob, Headers } from "internal:web";
+import { ObjectDefineProperty, SafeSetOf } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -45,7 +46,7 @@ const CLOSE_TIMEOUT_MS = 30_000;
 
 const ACCEPT_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const BINARY_TYPES = new Set(["nodebuffer", "arraybuffer", "blob"]);
+const BINARY_TYPES = SafeSetOf(["nodebuffer", "arraybuffer", "blob"]);
 
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -598,7 +599,8 @@ export class WebSocket extends EventTarget {
 	}
 }
 
-for (const [name, value] of [["CONNECTING", CONNECTING], ["OPEN", OPEN], ["CLOSING", CLOSING], ["CLOSED", CLOSED]] as const) {
-	Object.defineProperty(WebSocket.prototype, name, { value, enumerable: true });
+for (let index = 0, items = [["CONNECTING", CONNECTING], ["OPEN", OPEN], ["CLOSING", CLOSING], ["CLOSED", CLOSED]] as const; index < items.length; index++) {
+	const name = items[index][0], value = items[index][1];
+	ObjectDefineProperty(WebSocket.prototype, name, { value, enumerable: true });
 }
 defineEventHandlers(WebSocket.prototype, ["open", "message", "error", "close"]);

@@ -32,6 +32,7 @@ import { newPythonHash } from "internal:crypto/hash";
 import { nextTick } from "internal:loop";
 import { validateBoolean, validateFunction, validateNumber, validateObject } from "internal:validators";
 import { isAnyArrayBuffer, isArrayBufferView } from "internal:crypto/util";
+import { ArrayFrom, StringPrototypePadStart } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -161,7 +162,7 @@ export function randomInt(min: unknown, max?: unknown, callback?: unknown): numb
 	}
 }
 
-const kHexBytes: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+const kHexBytes: string[] = ArrayFrom({ length: 256 }, (_, i) => StringPrototypePadStart(i.toString(16), 2, "0"));
 
 function serializeUUID(buf: Uint8Array, offset: number): string {
 	const h = kHexBytes;

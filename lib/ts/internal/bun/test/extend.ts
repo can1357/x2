@@ -20,6 +20,7 @@ import {
 } from "internal:bun/test/expect-util";
 import { type AsymmetricMatcherInfo, asymmetricMatcher, inspect } from "internal:bun/inspect";
 import { state } from "internal:bun/test/state";
+import { ObjectCreate, ObjectDefineProperty } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -34,7 +35,7 @@ const contextFlags = new WeakMap<object, Flags>();
 const contextPrototype: Dynamic = classPrototype("ExpectMatcherContext");
 const utilsPrototype: Dynamic = classPrototype("ExpectMatcherUtils");
 /** `ExpectMatcherUtils__getSingleton`: the one `this.utils` object. */
-const utils: Dynamic = Object.create(utilsPrototype);
+const utils: Dynamic = ObjectCreate(utilsPrototype);
 
 defineMethod(
     contextPrototype,
@@ -232,7 +233,7 @@ defineMethod(
     },
     1,
 );
-Object.defineProperty(customPrototype, asymmetricMatch, {
+ObjectDefineProperty(customPrototype, asymmetricMatch, {
     configurable: true,
     value(this: Dynamic, other: unknown): boolean {
         const custom: CustomState = (customs.get(this) as CustomState);
@@ -248,7 +249,7 @@ Object.defineProperty(customPrototype, asymmetricMatch, {
         return executeCustom(custom, value);
     },
 });
-Object.defineProperty(customPrototype, asymmetricMatcher, {
+ObjectDefineProperty(customPrototype, asymmetricMatcher, {
     configurable: true,
     value(this: Dynamic): AsymmetricMatcherInfo {
         const custom: CustomState = (customs.get(this) as CustomState);

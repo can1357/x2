@@ -17,6 +17,7 @@ import { submit } from "internal:fs";
 import { imageSystemBackend } from "internal:runtime";
 import { redefineInOrder, setName } from "internal:webstreams/util";
 import { submitWork } from "internal:worker-pool";
+import { ObjectDefineProperty, ObjectGetOwnPropertyDescriptor } from "internal:primordials";
 
 const INPUT_DESCRIPTION = "Image() input must be a path string, data: URL, ArrayBuffer, TypedArray or Blob";
 const READ_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
@@ -389,7 +390,7 @@ export const Image = new Proxy(class Image {
 	apply() { throw codedError("ERR_ILLEGAL_CONSTRUCTOR", "Image constructor cannot be invoked without 'new'", TypeError); },
 });
 
-Object.defineProperty(Image.prototype, "constructor", { value: Image });
+ObjectDefineProperty(Image.prototype, "constructor", { value: Image });
 const imageMembers = ["avif", "blob", "buffer", "bytes", "dataurl", "flip", "flop", "heic", "height", "jpeg", "metadata", "modulate", "placeholder", "png", "resize", "rotate", "toBase64", "toBuffer", "webp", "width", "write"];
 function publicDescriptor(descriptor: PropertyDescriptor): void {
 	descriptor.enumerable = true;
@@ -397,8 +398,8 @@ function publicDescriptor(descriptor: PropertyDescriptor): void {
 }
 redefineInOrder(Image.prototype, imageMembers, publicDescriptor);
 redefineInOrder(Image.prototype, ["constructor"], () => {});
-Object.defineProperty(Image.prototype, Symbol.toStringTag, { value: "Image", configurable: true });
-const modeDescriptor = Object.getOwnPropertyDescriptor(Image, "backend");
+ObjectDefineProperty(Image.prototype, Symbol.toStringTag, { value: "Image", configurable: true });
+const modeDescriptor = ObjectGetOwnPropertyDescriptor(Image, "backend");
 if (modeDescriptor?.get && modeDescriptor.set) { setName(modeDescriptor.get, "backend"); setName(modeDescriptor.set, "backend"); }
 redefineInOrder(Image, ["backend", "clipboardChangeCount", "fromClipboard", "hasClipboardImage"], publicDescriptor);
 

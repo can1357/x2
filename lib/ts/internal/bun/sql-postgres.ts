@@ -58,7 +58,9 @@ function loadNative(): Symbols<typeof libpqSymbols> {
 
 const READ = 1, WRITE = 4;
 const copyIn = 4, copyOut = 3;
-const nativeEndian = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+const endianProbe = new Uint16Array(1);
+endianProbe[0] = 1;
+const nativeEndian = new Uint8Array(endianProbe.buffer)[0] === 1;
 async function waitSocket(fd: number, event: number, alive: () => boolean, deadline = Infinity): Promise<void> {
 	if (fd < 0) throw dbError("postgres", "CONNECTION_CLOSED", "Connection closed");
 	const buffer = new Uint8Array(8);

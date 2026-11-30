@@ -17,6 +17,7 @@ import { deepEqualsWithStack } from "internal:runtime";
 import { isProxy } from "internal:types";
 import { isForeignPython } from "internal:util/inspect";
 import * as types from "node:util/types";
+import { ArrayPrototypeFilter, ObjectGetOwnPropertyDescriptor, ObjectGetPrototypeOf } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -117,7 +118,7 @@ function className(object: Dynamic): unknown {
     return name !== "" ? name : "Object";
 }
 
-const ERROR_TYPES: Dynamic[] = [
+const ERROR_TYPES: Dynamic[] = ArrayPrototypeFilter([
     EvalError,
     RangeError,
     ReferenceError,
@@ -126,7 +127,7 @@ const ERROR_TYPES: Dynamic[] = [
     URIError,
     (globalThis as Dynamic).AggregateError,
     Error,
-].filter((ctor) => typeof ctor === "function");
+], (ctor) => typeof ctor === "function");
 
 /** `ErrorInstance::errorType`: the built-in error class an error was created as. */
 function errorType(error: Dynamic): unknown {
@@ -180,9 +181,9 @@ function sameEntries(left: Dynamic, right: Dynamic): boolean {
 
 // Strict views with extra properties reach this path. Shadowing a metadata property
 // does not change the byte range or run its getter when Bun compares the contents.
-const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayPrototype = ObjectGetPrototypeOf(Uint8Array.prototype);
 function viewGetter(key: string) {
-    return Object.getOwnPropertyDescriptor(typedArrayPrototype, key)!.get!;
+    return ObjectGetOwnPropertyDescriptor(typedArrayPrototype, key)!.get!;
 }
 const viewLength = viewGetter("length");
 const viewByteLength = viewGetter("byteLength");

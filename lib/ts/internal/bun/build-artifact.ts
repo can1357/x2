@@ -1,6 +1,7 @@
 import { type Blob, BlobBacked, blobInternal } from "internal:blob";
 import type { BlobInternal } from "internal:blob";
 import type { DiagnosticPosition } from "internal:resolve-message";
+import { ObjectDefineProperties, ObjectDefineProperty, ObjectGetOwnPropertyNames, ObjectSetPrototypeOf, ReflectDeleteProperty } from "internal:primordials";
 
 export type Loader = "js" | "jsx" | "ts" | "tsx" | "json" | "jsonc" | "toml" | "yaml" | "xml" |
 	"file" | "napi" | "wasm" | "text" | "css" | "html" | "empty" | "dataurl" | "base64";
@@ -55,11 +56,12 @@ class Artifact extends BlobBacked implements BuildArtifact {
 	text() { return artifactOf(this).object.text(); }
 	get type() { return artifactOf(this).type; }
 }
-Reflect.deleteProperty(Artifact.prototype, "constructor");
-for (const name of Object.getOwnPropertyNames(Artifact.prototype)) {
-	Object.defineProperty(Artifact.prototype, name, { enumerable: true, configurable: false });
+ReflectDeleteProperty(Artifact.prototype, "constructor");
+{
+	const names = ObjectGetOwnPropertyNames(Artifact.prototype);
+	for (let i = 0; i < names.length; i++) ObjectDefineProperty(Artifact.prototype, names[i], { enumerable: true, configurable: false });
 }
-Object.defineProperty(Artifact.prototype, Symbol.toStringTag, { value: "BuildArtifact", configurable: true });
+ObjectDefineProperty(Artifact.prototype, Symbol.toStringTag, { value: "BuildArtifact", configurable: true });
 
 export function artifact(bytes: Uint8Array, type: string, data: Metadata): BuildArtifact {
 	return new Artifact(bytes, type, data);
@@ -87,11 +89,14 @@ export class BuildMessage {
 	toJSON() { return { name: "BuildMessage", position: this.position, message: this.message, level: this.level }; }
 	toString(): string { return `BuildMessage: ${this.message}`; }
 }
-Object.setPrototypeOf(BuildMessage.prototype, Error.prototype);
-for (const name of Object.getOwnPropertyNames(BuildMessage.prototype)) {
-	if (name !== "constructor") Object.defineProperty(BuildMessage.prototype, name, { enumerable: true, configurable: false });
+ObjectSetPrototypeOf(BuildMessage.prototype, Error.prototype);
+{
+	const names = ObjectGetOwnPropertyNames(BuildMessage.prototype);
+	for (let i = 0; i < names.length; i++) {
+		if (names[i] !== "constructor") ObjectDefineProperty(BuildMessage.prototype, names[i], { enumerable: true, configurable: false });
+	}
 }
-Object.defineProperties(BuildMessage.prototype, {
+ObjectDefineProperties(BuildMessage.prototype, {
 	name: { value: "BuildMessage", enumerable: true, configurable: true },
 	[Symbol.toPrimitive]: {
 		value: function toPrimitive(this: BuildMessage, hint: string) { return hint === "number" ? NaN : this.toString(); },
@@ -99,7 +104,7 @@ Object.defineProperties(BuildMessage.prototype, {
 	},
 	[Symbol.toStringTag]: { value: "BuildMessage", configurable: true },
 });
-Object.defineProperty(BuildMessage, "length", { value: 0 });
+ObjectDefineProperty(BuildMessage, "length", { value: 0 });
 
 export function diagnostic(message: string, position: DiagnosticPosition | null = null): BuildMessage {
 	return new BuildMessage(token, message, position);

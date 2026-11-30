@@ -11,11 +11,13 @@ import { type ReadableStream } from "internal:webstreams/readable";
 import { type Dynamic, redefineInOrder, setLength } from "internal:webstreams/util";
 import { Buffer } from "node:buffer";
 import { URL } from "node:url";
+import { MapPrototypeSet, ObjectDefineProperty, StringPrototypeToLowerCase } from "internal:primordials";
 
 const methods = new Map<string, string>();
-for (const method of HTTP_METHODS) {
-	methods.set(method, method);
-	methods.set(method.toLowerCase(), method);
+for (let index = 0; index < HTTP_METHODS.length; index++) {
+	const method = HTTP_METHODS[index];
+	MapPrototypeSet(methods, method, method);
+	MapPrototypeSet(methods, StringPrototypeToLowerCase(method), method);
 }
 const MODES = ["same-origin", "no-cors", "cors", "navigate"];
 const CACHES = ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"];
@@ -239,5 +241,5 @@ export function requestBodyReplay(request: Request): ReadableStream | null {
 	const members = ["arrayBuffer", "blob", "body", "bodyUsed", "bytes", "cache", "clone", "credentials", "destination", "formData", "headers", "integrity", "json", "method", "mode", "redirect", "referrer", "referrerPolicy", "signal", "text", "textStream", "url"];
 	redefineInOrder(proto, members, (descriptor) => { descriptor.enumerable = true; descriptor.configurable = false; });
 	redefineInOrder(proto, ["constructor"], () => {});
-	Object.defineProperty(proto, Symbol.toStringTag, { value: "Request", configurable: true });
+	ObjectDefineProperty(proto, Symbol.toStringTag, { value: "Request", configurable: true });
 }

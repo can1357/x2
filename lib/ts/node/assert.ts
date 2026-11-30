@@ -973,7 +973,8 @@ strictNs.equal = strictEqual;
 strictNs.deepEqual = deepStrictEqual;
 strictNs.notEqual = notStrictEqual;
 strictNs.notDeepEqual = notDeepStrictEqual;
-for (const ns of [assertNs, strictNs]) {
+for (let index = 0, items = [assertNs, strictNs]; index < items.length; index++) {
+	const ns = items[index];
 	ns.AssertionError = AssertionError;
 	ns.Assert = Assert;
 	ns.strict = strictNs;

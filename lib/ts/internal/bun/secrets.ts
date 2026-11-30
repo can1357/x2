@@ -3,6 +3,7 @@ import { init, submit } from "internal:bun-secrets";
 import { NodeError, NodeRangeError, NodeTypeError } from "internal:errors";
 import { invalidArguments, invalidArgValue } from "internal:bun/errors";
 import { isProxy } from "internal:types";
+import { ObjectDefineProperties } from "internal:primordials";
 
 init(NodeError, NodeTypeError, NodeRangeError);
 
@@ -113,7 +114,7 @@ export const secrets: Secrets = {
 		return request(DELETE, options, name, value);
 	},
 };
-Object.defineProperties(secrets, {
+ObjectDefineProperties(secrets, {
 	get: { writable: false, configurable: false },
 	set: { writable: false, configurable: false },
 	delete: { writable: false, configurable: false },

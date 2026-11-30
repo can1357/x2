@@ -6,6 +6,7 @@
 // fails; the messages thrown here are JSC's.
 
 import * as icu from "internal:icu";
+import { ObjectDefineProperty } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -404,15 +405,15 @@ export function finishConstructor(
 	statics: Record<string, unknown>,
 ): void {
 	const prototype = impl.prototype;
-	Object.defineProperty(ctor, "length", { value: length, writable: false, enumerable: false, configurable: true });
-	Object.defineProperty(ctor, "name", { value: name, writable: false, enumerable: false, configurable: true });
-	Object.defineProperty(ctor, "prototype", { value: prototype, writable: false, enumerable: false, configurable: false });
-	for (const key in statics) Object.defineProperty(ctor, key, { value: statics[key], ...hidden });
+	ObjectDefineProperty(ctor, "length", { value: length, writable: false, enumerable: false, configurable: true });
+	ObjectDefineProperty(ctor, "name", { value: name, writable: false, enumerable: false, configurable: true });
+	ObjectDefineProperty(ctor, "prototype", { value: prototype, writable: false, enumerable: false, configurable: false });
+	for (const key in statics) ObjectDefineProperty(ctor, key, { value: statics[key], ...hidden });
 	// JSC's prototypes list `constructor` after their methods and accessors, just before
 	// `@@toStringTag`; a class prototype starts with it, so it moves to the end.
 	delete prototype.constructor;
-	Object.defineProperty(prototype, "constructor", { value: ctor, ...hidden });
-	Object.defineProperty(prototype, Symbol.toStringTag, { value: tag, writable: false, enumerable: false, configurable: true });
+	ObjectDefineProperty(prototype, "constructor", { value: ctor, ...hidden });
+	ObjectDefineProperty(prototype, Symbol.toStringTag, { value: tag, writable: false, enumerable: false, configurable: true });
 }
 
 /** Whether `prototype` is on the prototype chain of the object `object` (`OrdinaryHasInstance`). */

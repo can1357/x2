@@ -7,6 +7,7 @@ import { submit } from "internal:fs";
 import { compileGlob, GLOBSTAR, type GlobPattern, matchCompiledGlob } from "internal:fs/glob";
 import { nextTick } from "internal:loop";
 import { validateBoolean, validateFunction, validateInt32, validateInteger, validateObject, validateString, validateStringArray } from "internal:validators";
+import { ObjectGetPrototypeOf } from "internal:primordials";
 
 // biome-ignore lint/suspicious/noExplicitAny: shared node:fs operations accept paths, buffers, options, and callbacks dynamically.
 type Dynamic = any;
@@ -409,6 +410,6 @@ export function createTraversal(driver: Driver) {
 		},
 	};
 	// Like Bun's builtin generator, advertise the prototype its iterators actually use.
-	traversal.glob.prototype = Object.getPrototypeOf(traversal.glob.prototype);
+	traversal.glob.prototype = ObjectGetPrototypeOf(traversal.glob.prototype);
 	return traversal;
 }

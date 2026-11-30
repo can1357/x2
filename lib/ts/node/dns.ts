@@ -22,7 +22,8 @@ interface Address {
 	family: number;
 }
 
-const [addrconfig, v4mapped, all] = native.aiFlags() as number[];
+const aiFlags = native.aiFlags() as number[];
+const addrconfig = aiFlags[0], v4mapped = aiFlags[1], all = aiFlags[2];
 export const ADDRCONFIG: number = addrconfig;
 export const V4MAPPED: number = v4mapped;
 export const ALL: number = all;

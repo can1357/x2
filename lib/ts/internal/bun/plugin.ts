@@ -3,6 +3,7 @@
 import { enablePlugins, isBuiltin, loader as fileLoader } from "internal:modules";
 import { promiseState } from "internal:bun-test-native";
 import { fileURLToPath } from "node:url";
+import { ObjectDefineProperty } from "internal:primordials";
 
 // biome-ignore lint/suspicious/noExplicitAny: JS plugins supply arbitrary objects and callbacks.
 type Dynamic = any;
@@ -96,7 +97,7 @@ function clearAll(): void {
 	if (installed !== -1) enablePlugins();
 	installed = -1;
 }
-Object.defineProperty(plugin, "clearAll", { value: clearAll, enumerable: true, writable: true });
+ObjectDefineProperty(plugin, "clearAll", { value: clearAll, enumerable: true, writable: true });
 
 const nativeTest = RegExp.prototype.test;
 function matches(hook: Hook, path: string): boolean {

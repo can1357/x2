@@ -28,6 +28,7 @@ import { Buffer } from "node:buffer";
 import { codedError, invalidArgType, outOfRange } from "internal:errors";
 import { callKw } from "internal:pyutil";
 import { validateNumber } from "internal:validators";
+import { ObjectFreeze, ObjectKeys, StringPrototypeSplit } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -42,7 +43,9 @@ export function bytesOf(value: ArrayBuffer | ArrayBufferView): Uint8Array {
 
 /** zlib's `ZLIB_VERNUM` for the linked library, from its "1.2.12"-style version string. */
 function zlibVernum(): number {
-	const [major = 0, minor = 0, revision = 0, subrevision = 0] = String(zlibpy.ZLIB_RUNTIME_VERSION).split(".").map(Number);
+	const parts = StringPrototypeSplit(String(zlibpy.ZLIB_RUNTIME_VERSION), ".");
+	const part = (index: number): number => (index < parts.length ? Number(parts[index]) : 0);
+	const major = part(0), minor = part(1), revision = part(2), subrevision = part(3);
 	return (major << 12) | (minor << 8) | (revision << 4) | subrevision;
 }
 
@@ -264,8 +267,11 @@ const codesTable: Record<string, string | number> = {
 	Z_BUF_ERROR: constants.Z_BUF_ERROR,
 	Z_VERSION_ERROR: constants.Z_VERSION_ERROR,
 };
-for (const key of Object.keys(codesTable)) codesTable[codesTable[key]] = key;
-export const codes = Object.freeze(codesTable);
+for (let index = 0, items = ObjectKeys(codesTable); index < items.length; index++) {
+	const key = items[index];
+	codesTable[codesTable[key]] = key;
+}
+export const codes = ObjectFreeze(codesTable);
 
 /** Node's buffer.kMaxLength. */
 const kMaxLength = 2 ** 53 - 1;

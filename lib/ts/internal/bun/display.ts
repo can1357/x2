@@ -1,5 +1,6 @@
 // Terminal display operations from Bun 1.4.4's stringWidth.cpp, stripANSI.cpp and wrapAnsi.cpp.
 import * as icu from "internal:icu";
+import { SafeMapOf } from "internal:primordials";
 
 function text(value: unknown): string {
 	if (typeof value === "symbol") throw new TypeError("Cannot convert a symbol to a string");
@@ -42,7 +43,7 @@ export interface WrapAnsiOptions {
 }
 
 const escapeIntroducer = /[\x1b\x90\x98\x9b\x9d-\x9f]/;
-const sgrCloses = new Map([
+const sgrCloses = SafeMapOf<number, number>([
 	[1, 22], [2, 22], [3, 23], [20, 23], [4, 24], [21, 24], [5, 25], [6, 25],
 	[7, 27], [8, 28], [9, 29], [51, 54], [52, 54], [53, 55], [58, 59], [73, 75], [74, 75],
 ]);

@@ -36,6 +36,7 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { Prng } from "internal:bun/test/random";
 import * as testModule from "bun:test";
+import { SafeSetOf } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -144,7 +145,7 @@ const ALIASES: Record<string, string> = {
     "--dot": "--dots",
 };
 
-const BOOLEAN_FLAGS = new Set([
+const BOOLEAN_FLAGS = SafeSetOf([
     "--isolate",
     "--no-isolate",
     "--update-snapshots",
@@ -159,7 +160,7 @@ const BOOLEAN_FLAGS = new Set([
 
 /** Flags of `bun test` this runner does not provide: they need a code-coverage profiler, git,
  * or a pool of concurrent workers. */
-const UNSUPPORTED_FLAGS = new Set([
+const UNSUPPORTED_FLAGS = SafeSetOf([
     "--coverage",
     "--coverage-reporter",
     "--coverage-dir",

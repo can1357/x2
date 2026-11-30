@@ -27,6 +27,7 @@ import process from "node:process";
 import { codedError } from "internal:errors";
 import { dlopen } from "internal:napi";
 import { validateString } from "internal:validators";
+import { ObjectCreate } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -166,8 +167,8 @@ function loadFile(filename: string, parent: Module | null | undefined): Dynamic 
 const kModulePaths = Symbol("module.paths");
 
 export class Module {
-	static _cache: Dynamic = Object.create(null);
-	static _extensions: Dynamic = Object.create(null);
+	static _cache: Dynamic = ObjectCreate(null);
+	static _extensions: Dynamic = ObjectCreate(null);
 	static builtinModules: string[] = builtinModules;
 	static isBuiltin = isBuiltin;
 

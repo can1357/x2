@@ -13,6 +13,7 @@ import * as natives from "internal:ffi";
 import { NodeError, NodeRangeError, NodeTypeError } from "internal:errors";
 import { Buffer } from "node:buffer";
 import { fileURLToPath } from "node:url";
+import { ObjectDefineProperties, ObjectDefineProperty } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -141,7 +142,7 @@ export const JSCallback = new Proxy(class JSCallback {
 		throw new TypeError("Cannot call a class constructor JSCallback without |new|");
 	},
 });
-Object.defineProperty(JSCallback.prototype, "constructor", { value: JSCallback });
+ObjectDefineProperty(JSCallback.prototype, "constructor", { value: JSCallback });
 
 // ---------------------------------------------------------------------------------------
 // Libraries.
@@ -173,7 +174,7 @@ class FFI {
 	}
 }
 delete (FFI.prototype as Dynamic).constructor;
-Object.defineProperties(FFI.prototype, {
+ObjectDefineProperties(FFI.prototype, {
 	close: { enumerable: true, configurable: false },
 	symbols: { enumerable: true, configurable: false },
 	[Symbol.toStringTag]: { value: "FFI", writable: false, enumerable: false, configurable: true },
@@ -197,8 +198,8 @@ function nativeDLOpen(path: Dynamic, options: Dynamic): Dynamic {
 	return new FFI(natives.dlopen(path, options));
 }
 // The raw native Bun exposes as `native.dlopen` is named `dlopen`, of length 1.
-Object.defineProperty(nativeDLOpen, "name", { value: "dlopen" });
-Object.defineProperty(nativeDLOpen, "length", { value: 1 });
+ObjectDefineProperty(nativeDLOpen, "name", { value: "dlopen" });
+ObjectDefineProperty(nativeDLOpen, "length", { value: 1 });
 
 /** Opens a shared library and binds the declared symbols. */
 export function dlopen(path: Dynamic, options: Dynamic): Dynamic {

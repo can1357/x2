@@ -7,6 +7,7 @@
 import { readFileSync } from "node:fs";
 import { relative } from "node:path";
 import { prettyFmt } from "internal:bun/pretty-fmt";
+import { SafeMapOf } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -22,7 +23,7 @@ const enum Color {
 }
 
 /** Bun's `Keywords` with their `color_code`. */
-const KEYWORDS: ReadonlyMap<string, Color> = new Map([
+const KEYWORDS: ReadonlyMap<string, Color> = SafeMapOf<string, Color>([
     ["abstract", Color.Blue],
     ["as", Color.Blue],
     ["async", Color.Magenta],

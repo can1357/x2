@@ -1,6 +1,7 @@
 import { compileScript, executeScript } from "internal:vm";
 import { codedError, invalidArgType } from "internal:errors";
 import { validateString } from "internal:validators";
+import { ObjectCreate, StringPrototypeSplit } from "internal:primordials";
 
 interface Compiled {
 	vars: string[];
@@ -13,7 +14,7 @@ const uninitialized = Symbol("uninitialized lexical binding");
 const host = globalThis;
 // Bun's context global exposes language intrinsics and console, not the host's
 // timers, process, Bun or module bindings. Only expose intrinsics x2 implements.
-const intrinsicNames = ("undefined NaN Infinity isNaN isFinite escape unescape decodeURI decodeURIComponent encodeURI encodeURIComponent eval globalThis parseInt parseFloat ArrayBuffer EvalError RangeError ReferenceError SyntaxError TypeError URIError AggregateError SuppressedError Proxy Reflect JSON Math Atomics WebAssembly console Int8Array Int16Array Int32Array Uint8Array Uint8ClampedArray Uint16Array Uint32Array Float16Array Float32Array Float64Array BigInt64Array BigUint64Array DataView Date Error Boolean Map Number Set WeakMap WeakSet WeakRef FinalizationRegistry Object Function Array RegExp Iterator SharedArrayBuffer DisposableStack AsyncDisposableStack String Promise BigInt Symbol Intl Temporal ShadowRealm").split(" ");
+const intrinsicNames = StringPrototypeSplit(("undefined NaN Infinity isNaN isFinite escape unescape decodeURI decodeURIComponent encodeURI encodeURIComponent eval globalThis parseInt parseFloat ArrayBuffer EvalError RangeError ReferenceError SyntaxError TypeError URIError AggregateError SuppressedError Proxy Reflect JSON Math Atomics WebAssembly console Int8Array Int16Array Int32Array Uint8Array Uint8ClampedArray Uint16Array Uint32Array Float16Array Float32Array Float64Array BigInt64Array BigUint64Array DataView Date Error Boolean Map Number Set WeakMap WeakSet WeakRef FinalizationRegistry Object Function Array RegExp Iterator SharedArrayBuffer DisposableStack AsyncDisposableStack String Promise BigInt Symbol Intl Temporal ShadowRealm"), " ");
 
 function checkObject(value: unknown, name: string): void {
 	if (value === null || (typeof value !== "object" && typeof value !== "function")) throw invalidArgType(name, "object", value);
@@ -72,7 +73,7 @@ class Environment {
 	}
 	namespace(strict: boolean): object {
 		const env = this;
-		return new Proxy(Object.create(null), {
+		return new Proxy(ObjectCreate(null), {
 			get(_, key) {
 				const binding = env.lexicals.get(key);
 				if (binding !== undefined) {

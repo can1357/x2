@@ -19,13 +19,14 @@ import { mockClock, mockedPerformanceNow } from "internal:mock-clock";
 import { EventTarget } from "internal:event-target";
 import { codedError, invalidArgType, invalidArgValue, missingArgs, outOfRange } from "internal:errors";
 import { validateFunction, validateInteger, validateNumber, validateObject } from "internal:validators";
+import { ObjectFreeze } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
 type Dynamic = any;
 
 const kConstruct = Symbol("kConstruct");
-const kSupportedEntryTypes = Object.freeze(["dns", "function", "gc", "http", "http2", "mark", "measure", "net", "resource"]);
+const kSupportedEntryTypes = ObjectFreeze(["dns", "function", "gc", "http", "http2", "mark", "measure", "net", "resource"]);
 
 const timeOrigin: number = time.time() * 1000 - realLoopNow();
 

@@ -10,6 +10,7 @@
 import { Buffer } from "node:buffer";
 import { StringDecoder } from "node:string_decoder";
 import { AbortError, codedError, invalidArgType, invalidArgValue, methodNotImplemented, outOfRange, unknownEncoding } from "internal:errors";
+import { SymbolFor } from "internal:primordials";
 
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
 type Dynamic = any;
@@ -74,7 +75,7 @@ export function lowerCase(value: string): string {
 	return value.toLowerCase();
 }
 
-const kIsClosedPromise = Symbol.for("nodejs.webstream.isClosedPromise");
+const kIsClosedPromise = SymbolFor("nodejs.webstream.isClosedPromise");
 
 /** Node's `eosWeb`: `finished` of a WHATWG stream, through its closed promise. */
 export function eosWeb(stream: Dynamic, options: Dynamic, callback: Dynamic): () => void {

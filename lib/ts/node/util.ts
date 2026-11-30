@@ -39,6 +39,7 @@ import {
 } from "internal:validators";
 import { constants as osConstants } from "node:os";
 import types from "node:util/types";
+import { SymbolFor } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -52,7 +53,7 @@ inspectFunction.styles = styles;
 
 export { format, formatWithOptions, inspect, isDeepStrictEqual, MIMEParams, MIMEType, parseArgs, TextDecoder, TextEncoder, types };
 
-const kCustomPromisify = Symbol.for("nodejs.util.promisify.custom");
+const kCustomPromisify = SymbolFor("nodejs.util.promisify.custom");
 
 /** `promisify(original)`: a promise-returning form of a function whose callback comes last. */
 export function promisify(original: Dynamic): Dynamic {

@@ -99,7 +99,11 @@ programs never use:
    realm's own intrinsics, captured before program code runs. Their top-level loops index
    arrays instead of iterating them, which would consult `Array.prototype[Symbol.iterator]`.
    The fixture `js_globals/late_library_intrinsics.js` records every intrinsic call library
-   code makes while they load.
+   code makes while they load. Every other library module follows the same rule, since any of
+   them can first load after program code: `cli/tests/library_intrinsics.rs` imports each one
+   in a fresh process with every replaceable intrinsic method of the standard objects wrapped,
+   and fails on a call from library code. Collections built from literals use
+   `SafeSetOf`/`SafeMapOf`, which never consult the array iterator or `add`/`set`.
 8. **Smaller start-up costs of every script.**
    - A build-tree binary finds its C modules in its own `vm` crate's `OUT_DIR` (one `stat`)
      before listing `<profile>/build` (`BuildTree::dynload`).

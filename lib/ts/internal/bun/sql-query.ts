@@ -1,6 +1,7 @@
 import { invalidArgValue, NodeTypeError } from "internal:errors";
 import { dbError, identifier } from "internal:bun/sql-shared";
 import type { Adapter, Bindings, Mode, Results, Transform } from "internal:bun/sql-shared";
+import { ObjectDefineProperty, SymbolFor } from "internal:primordials";
 
 export type QueryResult = Results | Results[];
 export type Runner = (text: string, values: Bindings, mode: Mode, simple: boolean, signal: AbortSignal) => QueryResult | Promise<QueryResult>;
@@ -16,7 +17,7 @@ export class Helper {
 		this.columns = keys;
 	}
 }
-Object.defineProperty(Helper, "name", { value: "SQLHelper" });
+ObjectDefineProperty(Helper, "name", { value: "SQLHelper" });
 
 export class PgArray {
 	constructor(readonly serializedValues: string, readonly arrayType?: string) {}
@@ -64,7 +65,7 @@ export class Query extends Promise<QueryResult> {
 	get active() { return this.#active; }
 	set active(value: boolean) { if (!this.#cancelled && this.#state !== "error") this.#active = !!value; }
 	get cancelled() { return this.#cancelled; }
-	[Symbol.for("nodejs.util.inspect.custom")]() {
+	[SymbolFor("nodejs.util.inspect.custom")]() {
 		return `Query { ${[this.#active && "active", this.#cancelled && "cancelled", (this.#state !== "idle" && (this.#task?.source.kind !== "identifier" && !this.#cancelled || this.#state === "done")) && "executed", this.#state === "error" && "error"].filter(Boolean).join(" ")} }`;
 	}
 	#tagged(): void {
@@ -143,8 +144,8 @@ export class Query extends Promise<QueryResult> {
 		return Promise.prototype.finally.call(this, onFinally);
 	}
 }
-Object.defineProperty(Query, Symbol.species, { value: Promise });
-Object.defineProperty(Query, Symbol.toStringTag, { value: "Query" });
+ObjectDefineProperty(Query, Symbol.species, { value: Promise });
+ObjectDefineProperty(Query, Symbol.toStringTag, { value: "Query" });
 
 function previousWord(text: string, end: number): [string, number] | undefined {
 	let at = end - 1;

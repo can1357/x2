@@ -14,6 +14,7 @@ import { NumberFormat } from "internal:intl/number-format";
 import { PluralRules } from "internal:intl/plural-rules";
 import { RelativeTimeFormat } from "internal:intl/relative-time-format";
 import { Segmenter } from "internal:intl/segmenter";
+import { ObjectDefineProperty } from "internal:primordials";
 
 const functions = {
 	/** `Intl.getCanonicalLocales(locales)`. */
@@ -56,9 +57,10 @@ const members: [string, unknown][] = [
 	["RelativeTimeFormat", RelativeTimeFormat],
 	["Segmenter", Segmenter],
 ];
-for (const [name, value] of members) {
-	Object.defineProperty(Intl, name, { value, writable: true, enumerable: false, configurable: true });
+for (let index = 0; index < members.length; index++) {
+	const name = members[index][0], value = members[index][1];
+	ObjectDefineProperty(Intl, name, { value, writable: true, enumerable: false, configurable: true });
 }
-Object.defineProperty(Intl, Symbol.toStringTag, { value: "Intl", writable: false, enumerable: false, configurable: true });
+ObjectDefineProperty(Intl, Symbol.toStringTag, { value: "Intl", writable: false, enumerable: false, configurable: true });
 
 export default Intl;

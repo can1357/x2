@@ -5,6 +5,7 @@ import { nanoseconds as realNanoseconds } from "internal:loop";
 import { mockClock, mockedHrtimeBigint } from "internal:mock-clock";
 import { posix, win32 } from "node:path";
 import { URL } from "node:url";
+import { ObjectGetOwnPropertyDescriptor } from "internal:primordials";
 
 export { wrapAnsi } from "internal:bun/display";
 
@@ -17,9 +18,9 @@ export function nanoseconds(): number {
 
 const platform: string = sys.platform;
 const windows = platform === "win32";
-const urlProtocol = Object.getOwnPropertyDescriptor(URL.prototype, "protocol")!.get!;
-const urlHostname = Object.getOwnPropertyDescriptor(URL.prototype, "hostname")!.get!;
-const urlPathname = Object.getOwnPropertyDescriptor(URL.prototype, "pathname")!.get!;
+const urlProtocol = ObjectGetOwnPropertyDescriptor(URL.prototype, "protocol")!.get!;
+const urlHostname = ObjectGetOwnPropertyDescriptor(URL.prototype, "hostname")!.get!;
+const urlPathname = ObjectGetOwnPropertyDescriptor(URL.prototype, "pathname")!.get!;
 
 /** Convert a file URL to a path. URL-like objects are not accepted. */
 export function fileURLToPath(input?: unknown): string {

@@ -41,6 +41,7 @@ import {
 	deflateParams, brotliParams, zstdParams, zlibParams, zlibRun,
 	type StreamOptions, type Engine,
 } from "internal:zlib/codec";
+import { ObjectDefineProperty, ObjectEntries, StringPrototypeStartsWith } from "internal:primordials";
 
 export { constants, codes };
 const { Z_NO_FLUSH, Z_BLOCK, Z_FULL_FLUSH, DEFLATE, INFLATE, GZIP, GUNZIP, DEFLATERAW, INFLATERAW,
@@ -376,9 +377,10 @@ const zlib = {
 };
 
 // Deprecated aliases: every non-Brotli constant as a hidden property of the module object.
-for (const [key, value] of Object.entries(constants)) {
-	if (key.startsWith("BROTLI")) continue;
-	Object.defineProperty(zlib, key, { value, enumerable: false, writable: false });
+for (let index = 0, items = ObjectEntries(constants); index < items.length; index++) {
+	const key = items[index][0], value = items[index][1];
+	if (StringPrototypeStartsWith(key, "BROTLI")) continue;
+	ObjectDefineProperty(zlib, key, { value, enumerable: false, writable: false });
 }
 
 export default zlib;

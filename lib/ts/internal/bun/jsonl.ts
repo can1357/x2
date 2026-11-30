@@ -7,6 +7,7 @@
 // as its string, with UTF-16 offsets. The scanner is native (`internal:jsonl`).
 
 import * as native from "internal:jsonl";
+import { ObjectDefineProperty } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -62,4 +63,4 @@ function parse(input: Dynamic): unknown[] {
 }
 
 export const JSONL = { parse, parseChunk };
-Object.defineProperty(JSONL, Symbol.toStringTag, { value: "JSONL", configurable: true });
+ObjectDefineProperty(JSONL, Symbol.toStringTag, { value: "JSONL", configurable: true });

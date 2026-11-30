@@ -41,7 +41,7 @@ import {
 	validateUint32,
 } from "internal:validators";
 import type { stdin } from "internal:stdin";
-import { ArrayPrototypePush, ObjectDefineProperty, StringPrototypeStartsWith } from "internal:primordials";
+import { ArrayPrototypeJoin, ArrayPrototypePop, ArrayPrototypePush, ObjectDefineProperty, StringPrototypeEndsWith, StringPrototypeIncludes, StringPrototypeSplit, StringPrototypeStartsWith } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -60,16 +60,24 @@ function clock(): Dynamic {
 
 /** `path` made absolute against the working directory and normalized, like `path.resolve`. */
 function resolvePath(path: string): string {
-	if (path.startsWith("/") && !path.includes("/.") && !path.includes("//") && (path.length === 1 || !path.endsWith("/"))) {
+	const absolute = StringPrototypeStartsWith(path, "/");
+	if (
+		absolute &&
+		!StringPrototypeIncludes(path, "/.") &&
+		!StringPrototypeIncludes(path, "//") &&
+		(path.length === 1 || !StringPrototypeEndsWith(path, "/"))
+	) {
 		return path;
 	}
 	const parts: string[] = [];
-	for (const part of (path.startsWith("/") ? path : `${posix.getcwd()}/${path}`).split("/")) {
+	const segments = StringPrototypeSplit(absolute ? path : `${posix.getcwd()}/${path}`, "/");
+	for (let index = 0; index < segments.length; index++) {
+		const part = segments[index];
 		if (part === "" || part === ".") continue;
-		if (part === "..") parts.pop();
-		else parts.push(part);
+		if (part === "..") ArrayPrototypePop(parts);
+		else ArrayPrototypePush(parts, part);
 	}
-	return `/${parts.join("/")}`;
+	return `/${ArrayPrototypeJoin(parts, "/")}`;
 }
 
 /**
@@ -702,8 +710,8 @@ class Process extends EventEmitter {
 			const length: number = source.length;
 			const script: string = length > 0 ? source[0] : "";
 			const out = [standalone ? "bun" : this.execPath];
-			if (script !== "" && script !== "-c" && script !== "-m" && script !== "-") out.push(resolvePath(script));
-			for (let i = 1; i < length; i++) out.push(source[i]);
+			if (script !== "" && script !== "-c" && script !== "-m" && script !== "-") ArrayPrototypePush(out, resolvePath(script));
+			for (let i = 1; i < length; i++) ArrayPrototypePush(out, source[i]);
 			argvCache = out;
 		}
 		return argvCache;

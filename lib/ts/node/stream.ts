@@ -70,6 +70,7 @@ import { addAbortListener } from "node:events";
 import { isBlob } from "internal:blob";
 import { AbortError, codedError, invalidArgType, invalidArgValue, invalidReturnValue, missingArgs, outOfRange } from "internal:errors";
 import { validateAbortSignal, validateBoolean, validateFunction, validateInteger, validateObject, validateOneOf } from "internal:validators";
+import { ObjectAssign, ObjectDefineProperty, SafeSetOf, SymbolFor } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -403,9 +404,9 @@ function defineOperator(key: string, op: Dynamic, returnsStream: boolean): void 
 		const result = Reflect.apply(op, this, args);
 		return returnsStream ? Readable.from(result) : result;
 	}
-	Object.defineProperty(fn, "name", { value: op.name });
-	Object.defineProperty(fn, "length", { value: op.length });
-	Object.defineProperty(Readable.prototype, key, { value: fn, enumerable: false, configurable: true, writable: true });
+	ObjectDefineProperty(fn, "name", { value: op.name });
+	ObjectDefineProperty(fn, "length", { value: op.length });
+	ObjectDefineProperty(Readable.prototype, key, { value: fn, enumerable: false, configurable: true, writable: true });
 }
 
 const streamReturningOperators: Dynamic = { drop, filter, flatMap, map, take };
@@ -999,7 +1000,7 @@ function pipelinePromise(...streams: Dynamic[]): Promise<Dynamic> {
 // ── Web stream adapters (lib/internal/webstreams/adapters.js) ─────────────────────────────
 
 /** zlib result codes that are failures: Node's negative codes and `Z_NEED_DICT`. */
-const ZLIB_FAILURES = new Set(["Z_NEED_DICT", "Z_ERRNO", "Z_STREAM_ERROR", "Z_DATA_ERROR", "Z_MEM_ERROR", "Z_BUF_ERROR", "Z_VERSION_ERROR"]);
+const ZLIB_FAILURES = SafeSetOf(["Z_NEED_DICT", "Z_ERRNO", "Z_STREAM_ERROR", "Z_DATA_ERROR", "Z_MEM_ERROR", "Z_BUF_ERROR", "Z_VERSION_ERROR"]);
 /** Set on a stream once an adapter swallows its late `'error'` events. */
 const kErrorSentinelAttached = Symbol("kErrorSentinelAttached");
 
@@ -1821,13 +1822,13 @@ Duplex.from = function from(body: Dynamic): Dynamic {
 Readable._fromList = fromList;
 Writable.toWeb = writableToWeb;
 Duplex.toWeb = duplexToWeb;
-Object.defineProperty(pipeline, Symbol.for("nodejs.util.promisify.custom"), {
+ObjectDefineProperty(pipeline, SymbolFor("nodejs.util.promisify.custom"), {
 	enumerable: true,
 	get() {
 		return promises.pipeline;
 	},
 });
-Object.defineProperty(eos, Symbol.for("nodejs.util.promisify.custom"), {
+ObjectDefineProperty(eos, SymbolFor("nodejs.util.promisify.custom"), {
 	enumerable: true,
 	get() {
 		return promises.finished;
@@ -1837,7 +1838,7 @@ Object.defineProperty(eos, Symbol.for("nodejs.util.promisify.custom"), {
 // The class doubles as the module object of CommonJS `require("stream")`, as Node's
 // `module.exports = Stream` makes it.
 const exported: Dynamic = Stream;
-Object.assign(exported, {
+ObjectAssign(exported, {
 	isDestroyed,
 	isDisturbed,
 	isErrored,

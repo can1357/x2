@@ -11,12 +11,13 @@ import type * as HTTPS from "node:https";
 import * as natives from "internal:modules";
 import { isIP } from "node:net";
 import { URL } from "node:url";
+import { SafeSetOf } from "internal:primordials";
 
 // Loading node:https (node:tls) opens the system CA store and Python's `ssl`; plain HTTP
 // needs neither.
 let httpsModule: typeof HTTPS | undefined;
 
-const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+const redirectStatuses = SafeSetOf([301, 302, 303, 307, 308]);
 const bodyHeaders = ["content-encoding", "content-language", "content-location", "content-type", "content-length", "transfer-encoding"];
 const credentialHeaders = ["authorization", "proxy-authorization", "cookie", "cookie2", "www-authenticate", "x-api-key", "api-key", "x-goog-api-key", "x-amz-security-token", "host"];
 

@@ -3,6 +3,7 @@
 // `test`/`describe` scope functions with their modifiers, and the lifecycle hooks.
 
 import { inspect } from "internal:bun/inspect";
+import { ObjectCreate, ObjectDefineProperty, ObjectGetOwnPropertyDescriptor } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -420,8 +421,8 @@ function dataOf(value: Dynamic): ScopeData {
 }
 
 /** `ScopeFunctions.prototype`: the getters and methods every scope function inherits. */
-const ScopeFunctionsPrototype: Dynamic = Object.create(Function.prototype);
-Object.defineProperty(ScopeFunctionsPrototype, Symbol.toStringTag, { value: "ScopeFunctions", configurable: true });
+const ScopeFunctionsPrototype: Dynamic = ObjectCreate(Function.prototype);
+ObjectDefineProperty(ScopeFunctionsPrototype, Symbol.toStringTag, { value: "ScopeFunctions", configurable: true });
 
 function defineGetter(name: string, cfg: Partial<ScopeCfg>): void {
     const getter = {
@@ -434,14 +435,14 @@ function defineGetter(name: string, cfg: Partial<ScopeCfg>): void {
             return value;
         },
     };
-    const descriptor = Object.getOwnPropertyDescriptor(getter, name) as PropertyDescriptor;
-    Object.defineProperty(ScopeFunctionsPrototype, name, { get: descriptor.get, enumerable: true, configurable: false });
+    const descriptor = ObjectGetOwnPropertyDescriptor(getter, name) as PropertyDescriptor;
+    ObjectDefineProperty(ScopeFunctionsPrototype, name, { get: descriptor.get, enumerable: true, configurable: false });
 }
 
 function defineMethod(name: string, body: (this: Dynamic, ...args: Dynamic[]) => Dynamic, length: number): void {
-    Object.defineProperty(body, "name", { value: name });
-    Object.defineProperty(body, "length", { value: length });
-    Object.defineProperty(ScopeFunctionsPrototype, name, { value: body, writable: true, enumerable: true, configurable: false });
+    ObjectDefineProperty(body, "name", { value: name });
+    ObjectDefineProperty(body, "length", { value: length });
+    ObjectDefineProperty(ScopeFunctionsPrototype, name, { value: body, writable: true, enumerable: true, configurable: false });
 }
 
 /** `generic_extend`. */
@@ -541,8 +542,8 @@ defineMethod(
 function createBound(kind: ScopeKind, each: Dynamic[] | undefined, cfg: ScopeCfg, fnName: string): Dynamic {
     const data: ScopeData = { kind, cfg, each, cache: new Map() };
     const target = (..._args: Dynamic[]) => undefined;
-    Object.defineProperty(target, "length", { value: 1, configurable: true });
-    Object.defineProperty(target, "name", { value: `bound ${fnName}`, configurable: true });
+    ObjectDefineProperty(target, "length", { value: 1, configurable: true });
+    ObjectDefineProperty(target, "name", { value: `bound ${fnName}`, configurable: true });
     const scopeFunction = new Proxy(target, {
         apply(_target: Dynamic, _this: Dynamic, args: Dynamic[]) {
             callScopeFunction(data, args);
@@ -800,7 +801,7 @@ export function hook(tag: HookTag | "onTestFinished"): (...args: Dynamic[]) => v
             }
         },
     }[tag];
-    Object.defineProperty(fn, "length", { value: 1 });
+    ObjectDefineProperty(fn, "length", { value: 1 });
     return fn;
 }
 

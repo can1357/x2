@@ -36,6 +36,7 @@ import { nextTick } from "internal:loop";
 import { callKw } from "internal:py";
 import { inspect } from "internal:util/inspect";
 import { validateAbortSignal, validateBoolean, validateFunction, validateInt32, validateObject, validateUint32 } from "internal:validators";
+import { ObjectAssign, ObjectDefineProperty, ObjectSetPrototypeOf, SymbolFor } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -123,7 +124,7 @@ export const constants = {
 	COPYFILE_FICLONE_FORCE: 4,
 };
 
-Object.setPrototypeOf(constants, null);
+ObjectSetPrototypeOf(constants, null);
 
 export const F_OK = 0;
 export const R_OK = 4;
@@ -1216,7 +1217,7 @@ export const rmdir = callbackForm(rmdirAsync);
 export const rm = callbackForm(rmAsync);
 export const rename = callbackForm(renameAsync);
 export const copyFile = callbackForm(copyFileAsync);
-export const realpath = Object.assign(callbackForm((path, options) => realpathAsync(path, options, false)), {
+export const realpath = ObjectAssign(callbackForm((path, options) => realpathAsync(path, options, false)), {
 	native: callbackForm(realpathNativeAsync),
 });
 export const access = callbackForm(accessAsync);
@@ -1260,7 +1261,7 @@ export function read(fd: number, ...args: Dynamic[]): void {
 		(error: unknown) => nextTick(cb, error),
 	);
 }
-Object.defineProperty(read, Symbol.for("nodejs.util.promisify.custom"), {value: promiseForm(fdOps.readResult), configurable: true});
+ObjectDefineProperty(read, SymbolFor("nodejs.util.promisify.custom"), {value: promiseForm(fdOps.readResult), configurable: true});
 
 const makeFileHandle = bindFileMethods({
 	readFile: readFileAsync, writeFile: writeFileDataAsync, stat: fstatAsync,
@@ -1368,8 +1369,8 @@ function futimesAsync(fd: number, atime: unknown, mtime: unknown): Promise<void>
 	return fdOps.futimes(fd, atime, mtime);
 }
 
-const statFsPrototype = Object.defineProperty({}, Symbol.toStringTag, { value: "StatFs", configurable: true });
-const bigintStatFsPrototype = Object.defineProperty({}, Symbol.toStringTag, { value: "BigIntStatFs", configurable: true });
+const statFsPrototype = ObjectDefineProperty({}, Symbol.toStringTag, { value: "StatFs", configurable: true });
+const bigintStatFsPrototype = ObjectDefineProperty({}, Symbol.toStringTag, { value: "BigIntStatFs", configurable: true });
 
 function statfsAsync(path: PathLike, options?: Dynamic): Promise<Dynamic> {
 	const file = toPath(path);

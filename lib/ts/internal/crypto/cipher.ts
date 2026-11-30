@@ -34,6 +34,7 @@ import { codedError, invalidArgType, invalidArgValue, unknownEncoding } from "in
 import { validateInt32, validateObject, validateString } from "internal:validators";
 import { LazyTransform } from "internal:streams/lazy-transform";
 import { getArrayBufferOrView, getStringOption, isArrayBufferView, normalizeEncoding, prepareSecretKey } from "internal:crypto/util";
+import { ObjectDefineProperty, ObjectSetPrototypeOf } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -249,12 +250,13 @@ function DecipherivImpl(this: Dynamic, cipher: unknown, key: unknown, iv: unknow
 	createCipherWithIV(this, cipher, key, options, false, iv);
 }
 
-Object.defineProperty(CipherivImpl, "name", { value: "Cipheriv" });
-Object.defineProperty(DecipherivImpl, "name", { value: "Decipheriv" });
+ObjectDefineProperty(CipherivImpl, "name", { value: "Cipheriv" });
+ObjectDefineProperty(DecipherivImpl, "name", { value: "Decipheriv" });
 
-for (const constructor of [CipherivImpl, DecipherivImpl]) {
-	Object.setPrototypeOf(constructor.prototype, LazyTransform.prototype);
-	Object.setPrototypeOf(constructor, LazyTransform);
+for (let index = 0, items = [CipherivImpl, DecipherivImpl]; index < items.length; index++) {
+	const constructor = items[index];
+	ObjectSetPrototypeOf(constructor.prototype, LazyTransform.prototype);
+	ObjectSetPrototypeOf(constructor, LazyTransform);
 	const proto: Dynamic = constructor.prototype;
 	proto._transform = _transform;
 	proto._flush = _flush;

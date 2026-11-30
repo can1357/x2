@@ -1,4 +1,5 @@
 import { invalidArgType, invalidArgValue } from "internal:errors";
+import { ObjectAssign, ObjectDefineProperty } from "internal:primordials";
 
 export type Adapter = "sqlite" | "postgres" | "mysql" | "mariadb";
 export type Mode = "objects" | "values" | "raw";
@@ -63,8 +64,8 @@ export class Results extends Array<unknown> {
 	get columns() { return this.statement?.columns ?? null; }
 	static isResult(value: unknown[]) { return #statement in value; }
 }
-Object.defineProperty(Results, "name", { value: "SQLResultArray" });
-Object.defineProperty(Results, Symbol.toStringTag, { value: "SQLResults", writable: true, enumerable: true, configurable: true });
+ObjectDefineProperty(Results, "name", { value: "SQLResultArray" });
+ObjectDefineProperty(Results, Symbol.toStringTag, { value: "SQLResults", writable: true, enumerable: true, configurable: true });
 
 const leadingKeyword = /^[\s(;]*(?:(?:--[^\n]*\n|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)[\s(;]*)*([a-z]+)/i;
 export function firstKeyword(sql: string): string { return leadingKeyword.exec(sql)?.[1].toUpperCase() ?? ""; }
@@ -87,12 +88,12 @@ export const transforms = {
 	camel: { column: { from: toCamel, to: fromCamel } },
 	pascal: { column: { from: toPascal, to: fromPascal } },
 	kebab: { column: { from: toKebab, to: fromKebab } },
-	toCamel: Object.assign(toCamel, { column: { from: toCamel } }),
-	toPascal: Object.assign(toPascal, { column: { from: toPascal } }),
-	toKebab: Object.assign(toKebab, { column: { from: toKebab } }),
-	fromCamel: Object.assign(fromCamel, { column: { to: fromCamel } }),
-	fromPascal: Object.assign(fromPascal, { column: { to: fromPascal } }),
-	fromKebab: Object.assign(fromKebab, { column: { to: fromKebab } }),
+	toCamel: ObjectAssign(toCamel, { column: { from: toCamel } }),
+	toPascal: ObjectAssign(toPascal, { column: { from: toPascal } }),
+	toKebab: ObjectAssign(toKebab, { column: { from: toKebab } }),
+	fromCamel: ObjectAssign(fromCamel, { column: { to: fromCamel } }),
+	fromPascal: ObjectAssign(fromPascal, { column: { to: fromPascal } }),
+	fromKebab: ObjectAssign(fromKebab, { column: { to: fromKebab } }),
 };
 
 export function parseTransform(value: TransformInput): Transform {

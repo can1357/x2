@@ -21,6 +21,7 @@ import * as loop from "internal:loop";
 import { isProxy } from "internal:types";
 import { formatForeignPython, functionKind, isForeignPython } from "internal:util/inspect";
 import { isArgumentsObject, isGeneratorObject, isMapIterator, isSetIterator } from "node:util/types";
+import { SymbolFor } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -1030,9 +1031,9 @@ export type Cell =
     | "Mock"
     | "GetterSetter";
 
-export const REACT_ELEMENT = Symbol.for("react.element");
+export const REACT_ELEMENT = SymbolFor("react.element");
 
-export const REACT_FRAGMENT = Symbol.for("react.fragment");
+export const REACT_FRAGMENT = SymbolFor("react.fragment");
 
 export function isInt32(num: number): boolean {
     return Number.isInteger(num) && num >= -2147483648 && num <= 2147483647 && !Object.is(num, -0);
@@ -1069,7 +1070,7 @@ export function jsonStringify(value: unknown, indent: number): string {
 // ───────────────────────────── console formatter ─────────────────────────────
 
 /** `util.inspect.custom`: an object's own printer for the console formatter. */
-const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
+const INSPECT_CUSTOM = SymbolFor("nodejs.util.inspect.custom");
 
 /** Bun's console `Tag`. */
 type ConsoleTag =
@@ -1132,7 +1133,7 @@ interface ConsoleTagOptions {
 
 const NO_TAG_OPTIONS: ConsoleTagOptions = { hideGlobal: false, disableInspectCustom: false };
 
-const REACT_TRANSITIONAL_ELEMENT = Symbol.for("react.transitional.element");
+const REACT_TRANSITIONAL_ELEMENT = SymbolFor("react.transitional.element");
 
 /** Bun's console `Tag::get_advanced`. */
 function consoleTag(value: unknown, opts: ConsoleTagOptions): ConsoleTagResult {

@@ -45,13 +45,14 @@ import { Buffer } from "node:buffer";
 import { SystemError, systemErrorFrom, uvErrmapGet } from "internal:errors";
 import { validateInt32 } from "internal:validators";
 import * as natives from "internal:node/os";
+import { ObjectCreate, ObjectFreeze, StringPrototypeStartsWith } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
 type Dynamic = any;
 
 const isMacOS = sys.platform === "darwin";
-const isLinux = sys.platform.startsWith("linux");
+const isLinux = StringPrototypeStartsWith(sys.platform, "linux");
 
 /** Reads a whole text file through Python's `open`; `undefined` when it cannot be read. */
 function readTextFile(path: string): string | undefined {
@@ -453,8 +454,9 @@ const signalNames = [
 ];
 
 function pickDefined(module: Dynamic, names: string[]): { [name: string]: number } {
-	const out: { [name: string]: number } = Object.create(null);
-	for (const name of names) {
+	const out: { [name: string]: number } = ObjectCreate(null);
+	for (let index = 0; index < names.length; index++) {
+		const name = names[index];
 		if (builtins.hasattr(module, name)) out[name] = builtins.int(builtins.getattr(module, name));
 	}
 	return out;
@@ -465,7 +467,7 @@ export const constants = {
 	UV_UDP_REUSEADDR: 4,
 	dlopen: pickDefined(posix, ["RTLD_LAZY", "RTLD_NOW", "RTLD_GLOBAL", "RTLD_LOCAL", "RTLD_DEEPBIND"]),
 	errno: pickDefined(errno, errnoNames),
-	signals: Object.freeze(pickDefined(signal, signalNames)),
+	signals: ObjectFreeze(pickDefined(signal, signalNames)),
 	priority: {
 		PRIORITY_LOW: 19,
 		PRIORITY_BELOW_NORMAL: 10,

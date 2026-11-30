@@ -25,6 +25,7 @@ import {
 import { HeaderList, type Headers, fillHeaders, headersFromList } from "internal:fetch/headers";
 import { type Dynamic, redefineInOrder, setLength } from "internal:webstreams/util";
 import { URL } from "node:url";
+import { ObjectDefineProperty } from "internal:primordials";
 
 export class ResponseInternal {
 	type: "default" | "error" | "basic" | "cors" | "opaque" | "opaqueredirect" = "default";
@@ -270,11 +271,11 @@ registerBodyOwner((value) => responseOf(value)?.body);
 		descriptor.configurable = false;
 	});
 	redefineInOrder(proto, ["constructor"], () => {});
-	Object.defineProperty(proto, Symbol.toStringTag, { value: "Response", writable: false, enumerable: false, configurable: true });
+	ObjectDefineProperty(proto, Symbol.toStringTag, { value: "Response", writable: false, enumerable: false, configurable: true });
 	const statics: Record<string, unknown> = { error: Response.error, json, redirect: Response.redirect };
 	for (const key in statics) {
 		delete (Response as Dynamic)[key];
-		Object.defineProperty(Response, key, { value: statics[key], writable: true, enumerable: true, configurable: false });
+		ObjectDefineProperty(Response, key, { value: statics[key], writable: true, enumerable: true, configurable: false });
 		setLength(statics[key], 0);
 	}
 }

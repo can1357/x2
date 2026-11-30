@@ -12,11 +12,12 @@ import * as sys from "py:sys";
 import { unhandledError as unhandledErrorFor } from "internal:errors";
 import { kCapture } from "internal:node/events";
 import { inspect } from "internal:util/inspect";
+import { SymbolFor } from "internal:primordials";
 
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
 type Dynamic = any;
 
-const kRejection = Symbol.for("nodejs.rejection");
+const kRejection = SymbolFor("nodejs.rejection");
 
 /** `process.emitWarning`, or Node's default warning line on stderr before node:process exists. */
 function emitWarning(warning: Dynamic): void {

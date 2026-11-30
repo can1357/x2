@@ -10,6 +10,8 @@
 // which inherits from `Error.prototype` so that `instanceof Error` holds. `util.inspect`
 // shows Bun's log line (`error: Cannot find module './x' from '/dir/file.js'`).
 
+import { ObjectDefineProperty, ObjectGetOwnPropertyDescriptor, ObjectGetOwnPropertyNames, ObjectSetPrototypeOf, SymbolFor } from "internal:primordials";
+
 /** A JS value whose shape is only known at run time. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
 type Dynamic = any;
@@ -145,16 +147,17 @@ export class ResolveMessage {
 }
 
 const proto: Dynamic = ResolveMessage.prototype;
-Object.setPrototypeOf(proto, Error.prototype);
-for (const key of Object.getOwnPropertyNames(proto)) {
+ObjectSetPrototypeOf(proto, Error.prototype);
+for (let index = 0, items = ObjectGetOwnPropertyNames(proto); index < items.length; index++) {
+	const key = items[index];
 	if (key === "constructor") continue;
-	const descriptor = Object.getOwnPropertyDescriptor(proto, key) as PropertyDescriptor;
+	const descriptor = ObjectGetOwnPropertyDescriptor(proto, key) as PropertyDescriptor;
 	descriptor.enumerable = true;
 	descriptor.configurable = false;
-	Object.defineProperty(proto, key, descriptor);
+	ObjectDefineProperty(proto, key, descriptor);
 }
-Object.defineProperty(proto, "name", { value: "ResolveMessage", writable: true, enumerable: true, configurable: true });
-Object.defineProperty(proto, Symbol.toPrimitive, {
+ObjectDefineProperty(proto, "name", { value: "ResolveMessage", writable: true, enumerable: true, configurable: true });
+ObjectDefineProperty(proto, Symbol.toPrimitive, {
 	value: function toPrimitive(this: unknown, hint: string): string {
 		return hint === "number" ? (Number.NaN as unknown as string) : `ResolveMessage: ${of(this).message}`;
 	},
@@ -162,8 +165,8 @@ Object.defineProperty(proto, Symbol.toPrimitive, {
 	enumerable: false,
 	configurable: true,
 });
-Object.defineProperty(proto, Symbol.toStringTag, { value: "ResolveMessage", writable: false, enumerable: false, configurable: true });
-Object.defineProperty(proto, Symbol.for("nodejs.util.inspect.custom"), {
+ObjectDefineProperty(proto, Symbol.toStringTag, { value: "ResolveMessage", writable: false, enumerable: false, configurable: true });
+ObjectDefineProperty(proto, SymbolFor("nodejs.util.inspect.custom"), {
 	value: function inspect(this: unknown): string {
 		return `error: ${logText(of(this))}`;
 	},

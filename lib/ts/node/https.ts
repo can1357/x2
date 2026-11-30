@@ -28,6 +28,7 @@ import { _connectionListener, httpServerPreClose, setupConnectionsTracking, stor
 import { Agent as HttpAgent, ClientRequest, Server as HttpServer } from "node:http";
 import * as tls from "node:tls";
 import { URL, urlToHttpOptions } from "node:url";
+import { ObjectDefineProperty } from "internal:primordials";
 
 // biome-ignore lint/suspicious/noExplicitAny: the public request and TLS option bags are dynamic.
 type Dynamic = any;
@@ -61,7 +62,8 @@ export class Server extends tls.Server {
 	}
 }
 
-for (const name of ["closeAllConnections", "closeIdleConnections", "setTimeout"]) {
+for (let index = 0, items = ["closeAllConnections", "closeIdleConnections", "setTimeout"]; index < items.length; index++) {
+	const name = items[index];
 	(Server.prototype as Dynamic)[name] = (HttpServer.prototype as Dynamic)[name];
 }
 
@@ -135,7 +137,7 @@ export function get(input: Dynamic, options?: Dynamic, callback?: Dynamic): Clie
 }
 
 const exported: Dynamic = { Agent, Server, createServer, request, get };
-Object.defineProperty(exported, "globalAgent", {
+ObjectDefineProperty(exported, "globalAgent", {
 	configurable: true,
 	enumerable: true,
 	get: () => globalAgent,

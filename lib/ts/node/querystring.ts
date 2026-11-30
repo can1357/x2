@@ -30,6 +30,7 @@
 import * as builtins from "py:builtins";
 import { Buffer } from "node:buffer";
 import { codedError } from "internal:errors";
+import { ArrayPrototypePush, StringPrototypeToUpperCase } from "internal:primordials";
 
 /** `URIError` once the runtime provides it; `Error` carries ERR_INVALID_URI until then. */
 const URIErrorCtor: ErrorConstructor = typeof (globalThis as { URIError?: ErrorConstructor }).URIError === "function"
@@ -38,7 +39,7 @@ const URIErrorCtor: ErrorConstructor = typeof (globalThis as { URIError?: ErrorC
 
 const hexTable: string[] = [];
 for (let i = 0; i < 256; ++i)
-  hexTable.push('%' + ((i < 16 ? '0' : '') + i.toString(16)).toUpperCase());
+  ArrayPrototypePush(hexTable, '%' + StringPrototypeToUpperCase((i < 16 ? '0' : '') + i.toString(16)));
 
 const isHexTable = [
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0 - 15

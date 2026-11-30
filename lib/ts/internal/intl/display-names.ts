@@ -18,12 +18,13 @@ import {
 	supportedLocalesOf,
 	toStr,
 } from "internal:intl/common";
+import { SafeMapOf } from "internal:primordials";
 
 type Style = "narrow" | "short" | "long";
 type Type = "language" | "region" | "script" | "currency" | "calendar" | "dateTimeField";
 
 /** The `UDATPG_*_FIELD` of each `dateTimeField` code (`isValidDateTimeFieldCode`); a Map so user codes never reach `Object.prototype`. */
-const dateTimeFields = new Map<string, number>([
+const dateTimeFields = SafeMapOf<string, number>([
 	["era", 0],
 	["year", 1],
 	["quarter", 2],

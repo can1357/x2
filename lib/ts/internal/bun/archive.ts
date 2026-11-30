@@ -14,6 +14,7 @@ import { builtin } from "internal:modules";
 import { callKw } from "internal:py";
 import { copyBytes, isAnyArrayBuffer, redefineInOrder, setLength, utf8 } from "internal:webstreams/util";
 import { gzipSync } from "internal:bun/compression";
+import { ObjectDefineProperty } from "internal:primordials";
 
 type Bytes = Uint8Array | Promise<Uint8Array>;
 type Fields = { compress?: unknown; level?: unknown; glob?: unknown };
@@ -506,10 +507,10 @@ setLength(Archive, 0);
 setLength(Archive.write, 2);
 setLength(Archive.prototype.extract, 2);
 setLength(Archive.prototype.files, 0);
-Object.defineProperty(Archive, "write", { enumerable: true, configurable: false });
+ObjectDefineProperty(Archive, "write", { enumerable: true, configurable: false });
 redefineInOrder(Archive.prototype, ["blob", "bytes", "extract", "files"], desc => {
 	desc.enumerable = true;
 	desc.configurable = false;
 });
 redefineInOrder(Archive.prototype, ["constructor"], () => {});
-Object.defineProperty(Archive.prototype, Symbol.toStringTag, { value: "Archive", configurable: true });
+ObjectDefineProperty(Archive.prototype, Symbol.toStringTag, { value: "Archive", configurable: true });

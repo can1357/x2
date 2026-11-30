@@ -50,12 +50,13 @@ import {
 } from "internal:node/net";
 import { codedError, determineSpecificType, invalidArgType, invalidArgValue } from "internal:errors";
 import { validateInt32, validateObject, validateString, validateUint32 } from "internal:validators";
+import { SymbolFor } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
 type Dynamic = any;
 
-const kInspect = Symbol.for("nodejs.util.inspect.custom");
+const kInspect = SymbolFor("nodejs.util.inspect.custom");
 const kHandle = Symbol("kHandle");
 
 /** An IP address as Node's C++ `SocketAddress` keeps it. */

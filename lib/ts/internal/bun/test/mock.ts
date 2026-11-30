@@ -29,6 +29,7 @@ import { promiseState } from "internal:bun-test-native";
 import { namespaceOf, overrideExport, setHook, virtualNamespace } from "internal:bun-mock-native";
 import { registerMockFunctions } from "internal:bun/inspect";
 import * as modules from "internal:modules";
+import { ObjectCreate, ObjectDefineProperty } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -193,7 +194,7 @@ function pushImplOnce(state: MockState, kind: number, value: unknown): void {
 }
 
 function defineValue(target: Dynamic, key: PropertyKey, value: unknown, attributes: Attributes): void {
-    Object.defineProperty(target, key, {
+    ObjectDefineProperty(target, key, {
         value,
         writable: attributes.writable,
         enumerable: attributes.enumerable,
@@ -362,7 +363,7 @@ function callMock(state: MockState, thisValue: unknown, args: unknown[]): unknow
 
 /** The prototype of every `.mock` object: its `lastCall` getter. */
 const mockObjectPrototype: Dynamic = {};
-Object.defineProperty(mockObjectPrototype, "lastCall", {
+ObjectDefineProperty(mockObjectPrototype, "lastCall", {
     get: function lastCall(this: unknown): unknown {
         const self: Dynamic = this;
         if (!isObject(self)) return undefined;
@@ -392,10 +393,10 @@ function mockObjectOf(state: MockState): Dynamic {
 }
 
 /** `Mock.prototype`. */
-const mockPrototype: Dynamic = Object.create(Function.prototype);
+const mockPrototype: Dynamic = ObjectCreate(Function.prototype);
 
 function prototypeGetter(name: string, read: (state: MockState) => unknown): void {
-    Object.defineProperty(mockPrototype, name, {
+    ObjectDefineProperty(mockPrototype, name, {
         get(this: unknown): unknown {
             const state = isObject(this) ? mockStates.get(this) : undefined;
             if (state === undefined) {
@@ -410,7 +411,7 @@ function prototypeGetter(name: string, read: (state: MockState) => unknown): voi
 }
 
 function prototypeMethod(fn: (this: unknown, ...args: Dynamic[]) => unknown): void {
-    Object.defineProperty(mockPrototype, fn.name, {
+    ObjectDefineProperty(mockPrototype, fn.name, {
         value: fn,
         writable: false,
         enumerable: true,
@@ -522,7 +523,7 @@ prototypeMethod(function mockRejectedValueOnce(this: unknown, value: unknown): u
     pushImplOnce(thisMock(this), REJECTED_VALUE, value);
     return this;
 });
-Object.defineProperty(mockPrototype, Symbol.toStringTag, {
+ObjectDefineProperty(mockPrototype, Symbol.toStringTag, {
     value: "Mock",
     writable: false,
     enumerable: false,
@@ -530,7 +531,7 @@ Object.defineProperty(mockPrototype, Symbol.toStringTag, {
 });
 mockPrototype._isMockFunction = true;
 // `using spy = spyOn(…)` restores the spy when the scope ends.
-Object.defineProperty(mockPrototype, Symbol.dispose, {
+ObjectDefineProperty(mockPrototype, Symbol.dispose, {
     value: mockRestore,
     writable: true,
     enumerable: false,
@@ -1137,7 +1138,7 @@ export function endFile(): void {
 // ───────────────────────────── mock ─────────────────────────────
 
 /** `mock`'s own properties: `length`, `name`, then `module`, `restore`, `clearAllMocks`. */
-const mockProps: Dynamic = Object.create(Function.prototype);
+const mockProps: Dynamic = ObjectCreate(Function.prototype);
 defineValue(mockProps, "length", 1, { writable: false, enumerable: false, configurable: true });
 defineValue(mockProps, "name", "fn", { writable: false, enumerable: false, configurable: true });
 mockProps.module = module;

@@ -28,6 +28,7 @@ import {
 import { textDecoderTransform } from "internal:webstreams/encoding";
 import { type Dynamic, concatBytes, copyBytes, decodeUtf8, exactBuffer, isAnyArrayBuffer, utf8 } from "internal:webstreams/util";
 import { URLSearchParams } from "node:url";
+import { ArrayPrototypePush } from "internal:primordials";
 
 /** Where a body's bytes come from until it is exposed as a stream. */
 type Source =
@@ -266,7 +267,7 @@ export function cloneBody(body: BodyInternal | null): BodyInternal | null {
 const bodyOwners: ((value: unknown) => BodyInternal | null | undefined)[] = [];
 
 export function registerBodyOwner(find: (value: unknown) => BodyInternal | null | undefined): void {
-	bodyOwners.push(find);
+	ArrayPrototypePush(bodyOwners, find);
 }
 
 /**

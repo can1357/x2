@@ -2,6 +2,7 @@
 import * as binascii from "py:binascii";
 import { wyhash as nativeWyhash } from "internal:runtime";
 import { blobBytesSync, blobInternal } from "internal:blob";
+import { ObjectAssign } from "internal:primordials";
 
 const MASK = 0xffffffffffffffffn;
 
@@ -104,7 +105,7 @@ function xxHash32(input: unknown, seed: unknown = 0): number {
 }
 
 /** Content hashes used for cache keys and file checksums. The default is seeded wyhash. */
-export const hash = Object.assign(function hash(input: unknown, seed: unknown = 0): bigint {
+export const hash = ObjectAssign(function hash(input: unknown, seed: unknown = 0): bigint {
     return wyhash(input, seed);
 }, {
     wyhash, xxHash32, xxHash64,

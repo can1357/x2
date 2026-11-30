@@ -5,10 +5,11 @@
 // which keeps one entry per value.
 
 import { type Dynamic, notEnoughArguments, setLength, webidl } from "internal:webstreams/util";
+import { ArrayPrototypeMap, ObjectCreate, ObjectDefineProperty, ObjectGetOwnPropertyDescriptor, SafeSetOf, StringPrototypeToLowerCase } from "internal:primordials";
 
 /** The header names WebKit (and Bun) store as "common" headers, lower-cased. */
-const COMMON_NAMES = new Set(
-	[
+const COMMON_NAMES = SafeSetOf(
+	ArrayPrototypeMap([
 		"Accept", "Accept-Charset", "Accept-Language", "Accept-Encoding", "Accept-Ranges", "Access-Control-Allow-Credentials",
 		"Access-Control-Allow-Headers", "Access-Control-Allow-Methods", "Access-Control-Allow-Origin", "Access-Control-Expose-Headers",
 		"Access-Control-Max-Age", "Access-Control-Request-Headers", "Access-Control-Request-Method", "Age", "Authorization",
@@ -24,7 +25,7 @@ const COMMON_NAMES = new Set(
 		"Set-Cookie2", "SourceMap", "TE", "Timing-Allow-Origin", "Trailer", "Transfer-Encoding", "Upgrade", "Upgrade-Insecure-Requests",
 		"User-Agent", "Vary", "Via", "X-Content-Type-Options", "X-DNS-Prefetch-Control", "X-Frame-Options", "X-SourceMap",
 		"X-XSS-Protection", "X-Temp-Tablet", "Icy-MetaInt", "Icy-Metadata",
-	].map((name) => name.toLowerCase()),
+	], (name: string) => StringPrototypeToLowerCase(name)),
 );
 
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -337,7 +338,7 @@ type IteratorState = { list: HeaderList; kind: "entries" | "keys" | "values"; in
 
 const kIteratorState = Symbol("HeadersIterator.state");
 
-const iteratorPrototype = Object.create(Iterator.prototype, {
+const iteratorPrototype = ObjectCreate(Iterator.prototype, {
 	next: {
 		value: function next(this: Dynamic): IteratorResult<unknown> {
 			const state: IteratorState | undefined = isObject(this) ? this[kIteratorState] : undefined;
@@ -363,12 +364,12 @@ function createHeadersIterator(list: HeaderList, kind: IteratorState["kind"]): D
 
 webidl(Headers, "Headers", ["append", "delete", "get", "getAll", "has", "set", "entries", "keys", "values", "forEach", "toJSON", "getSetCookie"]);
 {
-	const descriptor = Object.getOwnPropertyDescriptor(Headers.prototype, "count") as PropertyDescriptor;
+	const descriptor = ObjectGetOwnPropertyDescriptor(Headers.prototype, "count") as PropertyDescriptor;
 	descriptor.enumerable = true;
 	descriptor.configurable = false;
-	Object.defineProperty(Headers.prototype, "count", descriptor);
+	ObjectDefineProperty(Headers.prototype, "count", descriptor);
 	setLength(Headers.prototype.forEach, 1);
-	Object.defineProperty(Headers.prototype, Symbol.iterator, {
+	ObjectDefineProperty(Headers.prototype, Symbol.iterator, {
 		value: Headers.prototype.entries,
 		writable: true,
 		enumerable: false,

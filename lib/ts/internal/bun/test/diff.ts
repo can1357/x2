@@ -12,6 +12,7 @@
 
 import { prettyFormat } from "internal:bun/test/format";
 import { state } from "internal:bun/test/state";
+import { MathFloor } from "internal:primordials";
 
 // ───────────────────────────── UTF-8 ─────────────────────────────
 
@@ -160,7 +161,7 @@ function commonSuffix(a: Seq, alo: number, ahi: number, b: Seq, blo: number, bhi
 
 const NONE = -1073741824;
 /** Positions are held as 32-bit integers inside the search. */
-const MAX_LEN = Math.floor(2147483647 / 4);
+const MAX_LEN = MathFloor(2147483647 / 4);
 /** Probe depth below a greedy cut never drops under this. */
 const MIN_PROBE = 64;
 /** Anchors are used only if the in-order unique matches number at least 1/ANCHOR_COVERAGE of the shorter side. */

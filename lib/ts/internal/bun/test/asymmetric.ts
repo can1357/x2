@@ -22,6 +22,7 @@ import {
 import { type AsymmetricMatcherInfo, asymmetricMatcher, isConstructor } from "internal:bun/inspect";
 import { isProxy } from "internal:types";
 import * as types from "node:util/types";
+import { ArrayPrototypeSort, ObjectDefineProperty, ObjectGetOwnPropertyDescriptor, ObjectKeys } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -55,21 +56,21 @@ const matchers = new WeakMap<object, MatcherState>();
 
 /** Defines `key` on `target` as Bun's generated classes do: enumerable, not configurable. */
 export function defineMethod(target: object, key: string, fn: Dynamic, length: number): void {
-    Object.defineProperty(fn, "name", { value: key, configurable: true });
-    Object.defineProperty(fn, "length", { value: length, configurable: true });
-    Object.defineProperty(target, key, { value: fn, writable: true, enumerable: true, configurable: false });
+    ObjectDefineProperty(fn, "name", { value: key, configurable: true });
+    ObjectDefineProperty(fn, "length", { value: length, configurable: true });
+    ObjectDefineProperty(target, key, { value: fn, writable: true, enumerable: true, configurable: false });
 }
 
 /** Defines a getter the way Bun's generated classes do (`get <key>`, enumerable). */
 export function defineGetter(target: object, key: string, get: () => unknown): void {
-    Object.defineProperty(get, "name", { value: `get ${key}`, configurable: true });
-    Object.defineProperty(target, key, { get, enumerable: true, configurable: false });
+    ObjectDefineProperty(get, "name", { value: `get ${key}`, configurable: true });
+    ObjectDefineProperty(target, key, { get, enumerable: true, configurable: false });
 }
 
 /** A class prototype: `Object.prototype`'s child tagged `[object <tag>]`, no `constructor`. */
 export function classPrototype(tag: string): object {
     const proto = {};
-    Object.defineProperty(proto, Symbol.toStringTag, { value: tag, configurable: true });
+    ObjectDefineProperty(proto, Symbol.toStringTag, { value: tag, configurable: true });
     return proto;
 }
 
@@ -258,9 +259,9 @@ const PROTOTYPES: Record<MatcherState["kind"], object> = {
 };
 for (const kind in PROTOTYPES) {
     const proto = PROTOTYPES[kind as MatcherState["kind"]];
-    Object.defineProperty(proto, asymmetricMatch, { value: match, configurable: true });
+    ObjectDefineProperty(proto, asymmetricMatch, { value: match, configurable: true });
     // ArrayContaining prints as a plain `ExpectArrayContaining {}` object in Bun.
-    if (kind !== "arrayContaining") Object.defineProperty(proto, asymmetricMatcher, { value: describe, configurable: true });
+    if (kind !== "arrayContaining") ObjectDefineProperty(proto, asymmetricMatcher, { value: describe, configurable: true });
 }
 
 function create(state: MatcherState): object {
@@ -399,7 +400,8 @@ const STATIC_FACTORIES: [string, (flags: Flags, args: readonly unknown[]) => obj
     ["stringContaining", stringContaining],
     ["stringMatching", stringMatching],
 ];
-for (const [name, factory] of STATIC_FACTORIES) {
+for (let index = 0; index < STATIC_FACTORIES.length; index++) {
+    const name = STATIC_FACTORIES[index][0], factory = STATIC_FACTORIES[index][1];
     // `create_asymmetric_matcher_with_flags`: the matcher takes the chain's not/promise.
     defineMethod(
         staticMembers,
@@ -425,6 +427,7 @@ defineGetter(staticMembers, "rejectsTo", function (this: unknown) {
     if (flags.promise !== PROMISE_NONE) throw asyncChainingError(flags, "rejectsTo");
     return createExpectStatic({ not: flags.not, promise: PROMISE_REJECTS });
 });
-for (const key of Object.keys(staticMembers).sort()) {
-    Object.defineProperty(expectStaticPrototype, key, Object.getOwnPropertyDescriptor(staticMembers, key) as PropertyDescriptor);
+for (let index = 0, items = ArrayPrototypeSort(ObjectKeys(staticMembers)); index < items.length; index++) {
+    const key = items[index];
+    ObjectDefineProperty(expectStaticPrototype, key, ObjectGetOwnPropertyDescriptor(staticMembers, key) as PropertyDescriptor);
 }

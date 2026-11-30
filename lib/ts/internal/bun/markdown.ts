@@ -8,6 +8,7 @@ import { stringWidth, wrapAnsi } from "internal:bun/display";
 import { invalidArguments } from "internal:bun/errors";
 import type * as Syntax from "internal:bun/print-error";
 import { decodeUtf8, isAnyArrayBuffer, setLength } from "internal:webstreams/util";
+import { ArrayPrototypeConcat, ArrayPrototypeFilter, SafeSetOf, SetValues } from "internal:primordials";
 
 interface ParserOptions {
 	tables?: boolean;
@@ -333,8 +334,10 @@ function renderHtml(input: Input, settings: ParserOptions | undefined): string {
 
 const blockCallbacks = ["", "blockquote", "list", "list", "listItem", "hr", "heading", "code", "html", "paragraph", "table", "thead", "tbody", "tr", "th", "td"];
 const spanCallbacks = ["emphasis", "strong", "link", "image", "codespan", "", "strikethrough"];
-const callbackNames = [...new Set([...blockCallbacks, ...spanCallbacks, "text"].filter(Boolean))];
-const componentNames = [...new Set([...openTags, ...spanTags, "h1", "h2", "h3", "h4", "h5", "h6", "br"].filter(Boolean))];
+const callbackNames = SetValues(SafeSetOf(ArrayPrototypeFilter(ArrayPrototypeConcat(blockCallbacks, spanCallbacks, ["text"]), Boolean)));
+const componentNames = SetValues(
+	SafeSetOf(ArrayPrototypeFilter(ArrayPrototypeConcat(openTags, spanTags, ["h1", "h2", "h3", "h4", "h5", "h6", "br"]), Boolean)),
+);
 
 function pick(value: unknown, keys: readonly string[], accept: (value: unknown) => boolean): Record<string, unknown> {
 	const picked: Record<string, unknown> = Object.create(null);

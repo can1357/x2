@@ -30,6 +30,7 @@ import {
 	webidl,
 } from "internal:webstreams/util";
 import { URLSearchParams } from "node:url";
+import { ObjectCreate, ObjectDefineProperty, ObjectGetOwnPropertyDescriptor } from "internal:primordials";
 
 type Entry = { name: string; value: string | BlobInternal; filename: string | undefined };
 
@@ -236,7 +237,7 @@ type IteratorState = { data: FormDataInternal; kind: "entries" | "keys" | "value
 
 const kIteratorState = Symbol("FormDataIterator.state");
 
-const iteratorPrototype = Object.create(Iterator.prototype, {
+const iteratorPrototype = ObjectCreate(Iterator.prototype, {
 	next: {
 		value: function next(this: Dynamic): IteratorResult<unknown> {
 			const state: IteratorState | undefined = isObject(this) ? this[kIteratorState] : undefined;
@@ -467,14 +468,14 @@ registerFormDataParser(parseFormDataBody);
 webidl(FormData, "FormData", ["append", "delete", "get", "getAll", "has", "set", "entries", "keys", "values", "forEach"]);
 {
 	const proto = FormData.prototype;
-	const toJSON = Object.getOwnPropertyDescriptor(proto, "toJSON") as PropertyDescriptor;
-	Object.defineProperty(proto, "toJSON", { value: toJSON.value, writable: false, enumerable: true, configurable: false });
+	const toJSON = ObjectGetOwnPropertyDescriptor(proto, "toJSON") as PropertyDescriptor;
+	ObjectDefineProperty(proto, "toJSON", { value: toJSON.value, writable: false, enumerable: true, configurable: false });
 	setLength(proto.toJSON, 1);
-	const length = Object.getOwnPropertyDescriptor(proto, "length") as PropertyDescriptor;
-	Object.defineProperty(proto, "length", { get: length.get, enumerable: false, configurable: false });
+	const length = ObjectGetOwnPropertyDescriptor(proto, "length") as PropertyDescriptor;
+	ObjectDefineProperty(proto, "length", { get: length.get, enumerable: false, configurable: false });
 	setLength(proto.append, 2);
 	setLength(proto.set, 2);
 	setLength(proto.forEach, 1);
-	Object.defineProperty(proto, Symbol.iterator, { value: proto.entries, writable: true, enumerable: false, configurable: true });
-	Object.defineProperty(FormData, "from", { value: FormData.from, writable: false, enumerable: true, configurable: false });
+	ObjectDefineProperty(proto, Symbol.iterator, { value: proto.entries, writable: true, enumerable: false, configurable: true });
+	ObjectDefineProperty(FormData, "from", { value: FormData.from, writable: false, enumerable: true, configurable: false });
 }

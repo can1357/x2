@@ -10,6 +10,7 @@ import { validateInt32 } from "internal:validators";
 import { type X509Certificate, x509FromNative, x509ToLegacyObject } from "internal:crypto/x509";
 import { lazyModule } from "internal:pyutil";
 import * as py from "py:builtins";
+import { ArrayPrototypeFilter, ArrayPrototypeJoin, ArrayPrototypePush, MapPrototypeGet, MapPrototypeSet, ObjectFreeze, StringPrototypeSplit, StringPrototypeStartsWith } from "internal:primordials";
 
 type Dynamic = any;
 type Callback = (error?: Dynamic) => void;
@@ -93,7 +94,7 @@ export function createSecureContext(opts: Dynamic = {}, server = false): Dynamic
 		dhParamsFile == null && secureOptions == null && !lowMemoryMode && typeof cipherList === "string") {
 		cacheKey = !server && reject && min === 0x303 && max === 0x304 && cipherList === DEFAULT_CIPHERS && protocols === null
 			? "" : JSON.stringify([server, requestCert, reject, min, max, cipherList === DEFAULT_CIPHERS ? null : cipherList, protocols?.toString("hex")]);
-		const cached = contexts.get(cacheKey);
+		const cached = MapPrototypeGet(contexts, cacheKey);
 		if (cached !== undefined) return cached;
 	}
 	const lib = ssl();
@@ -111,11 +112,12 @@ export function createSecureContext(opts: Dynamic = {}, server = false): Dynamic
 	} else if (!server || requestCert) {
 		ctx.set_default_verify_paths();
 	}
-	const ciphers = cipherList.split(":");
-	const suites = ciphers.filter(item => item.startsWith("TLS_"));
-	const legacy = ciphers.filter(item => !item.startsWith("TLS_"));
-	if (suites.length) ctx.set_ciphersuites(suites.join(":"));
-	if (legacy.length) ctx.set_ciphers(legacy.join(":"));
+	// The default context is made while this module loads (`rootCertificates` on macOS).
+	const ciphers = StringPrototypeSplit(cipherList, ":");
+	const suites = ArrayPrototypeFilter(ciphers, (item: string) => StringPrototypeStartsWith(item, "TLS_"));
+	const legacy = ArrayPrototypeFilter(ciphers, (item: string) => !StringPrototypeStartsWith(item, "TLS_"));
+	if (suites.length) ctx.set_ciphersuites(ArrayPrototypeJoin(suites, ":"));
+	if (legacy.length) ctx.set_ciphers(ArrayPrototypeJoin(legacy, ":"));
 	else if (suites.length) py.setattr(ctx, "minimum_version", protocol("TLSv1.3"));
 	else throw invalidArgValue("ciphers", cipherList);
 	if (protocols !== null) ctx._set_alpn_protocols(protocols);
@@ -134,7 +136,7 @@ export function createSecureContext(opts: Dynamic = {}, server = false): Dynamic
 	}
 	if (cacheKey !== undefined) {
 		if (contexts.size >= 16) contexts.delete(contexts.keys().next().value);
-		contexts.set(cacheKey, ctx);
+		MapPrototypeSet(contexts, cacheKey, ctx);
 	}
 	return ctx;
 }
@@ -142,7 +144,12 @@ export function createSecureContext(opts: Dynamic = {}, server = false): Dynamic
 // Python may supplement OpenSSL defaults with Linux fallback paths or Windows stores.
 const lib = ssl();
 const rootsContext = process.platform === "linux" || process.platform === "win32" ? lib.create_default_context() : createSecureContext();
-export const rootCertificates = Object.freeze(Array.from(rootsContext.get_ca_certs(true), cert => lib.DER_cert_to_PEM_cert(cert)));
+const rootCertificateList: string[] = [];
+{
+	const certificates = rootsContext.get_ca_certs(true);
+	for (let index = 0; index < certificates.length; index++) ArrayPrototypePush(rootCertificateList, lib.DER_cert_to_PEM_cert(certificates[index]));
+}
+export const rootCertificates = ObjectFreeze(rootCertificateList);
 
 const verifyCodes: Dynamic = {
 	2: "UNABLE_TO_GET_ISSUER_CERT", 7: "CERT_SIGNATURE_FAILURE", 9: "CERT_NOT_YET_VALID", 10: "CERT_HAS_EXPIRED",

@@ -48,6 +48,7 @@ import { TOML } from "internal:bun/toml";
 import { Transpiler } from "internal:bun/transpiler";
 import { escapeHTML, fileURLToPath, nanoseconds, pathToFileURL, wrapAnsi } from "internal:bun/utilities";
 import { MAX_PATH_BYTES, which as findExecutable } from "internal:bun/which";
+import { ObjectDefineProperties, ObjectDefineProperty, StringPrototypeSlice, SymbolFor } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -55,7 +56,7 @@ type Dynamic = any;
 
 export const version = "1.4.4";
 export const revision = "38afee6c84fcf48c0edb2466aa4b27d287a59c30";
-export const version_with_sha = `v${version} (${revision.slice(0, 9)})`;
+export const version_with_sha = `v${version} (${StringPrototypeSlice(revision, 0, 9)})`;
 /** Parses configuration documents with Bun's JSON-with-comments grammar. */
 export const JSONC = { parse(input: unknown) { return parseJSONC(input); } };
 export const argv: string[] = process.argv;
@@ -92,8 +93,8 @@ export function gc(force?: unknown): number {
 export function inspect(value?: unknown, options?: unknown): string {
 	return bunInspect(value, options);
 }
-Object.defineProperties(inspect, {
-	custom: { value: Symbol.for("nodejs.util.inspect.custom"), writable: true, enumerable: true, configurable: true },
+ObjectDefineProperties(inspect, {
+	custom: { value: SymbolFor("nodejs.util.inspect.custom"), writable: true, enumerable: true, configurable: true },
 	table: {
 		value: function table(data?: unknown, properties?: unknown, options?: unknown): string {
 			return bunInspectTable(data, properties, options);
@@ -274,6 +275,6 @@ const members: [PropertyKey, PropertyDescriptor][] = [
 	["zstdDecompress", value(true, true, zstdDecompress)],
 	[Symbol.toStringTag, { value: "Bun", writable: false, enumerable: false, configurable: true }],
 ];
-for (const [key, descriptor] of members) Object.defineProperty(Bun, key, descriptor);
+for (let i = 0; i < members.length; i++) ObjectDefineProperty(Bun, members[i][0], members[i][1]);
 
 export default Bun;

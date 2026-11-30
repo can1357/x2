@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { codedError, invalidArgValue } from "internal:errors";
 import { isProxy } from "internal:types";
 import { defineStreamProperty, notEnoughArguments, webidl } from "internal:webstreams/util";
+import { ObjectSetPrototypeOf, ReflectDeleteProperty } from "internal:primordials";
 
 export type CookieSameSite = "strict" | "lax" | "none";
 
@@ -590,8 +591,8 @@ class CookieMapIterator<T> {
 	}
 }
 
-Object.setPrototypeOf(CookieMapIterator.prototype, Iterator.prototype);
-Reflect.deleteProperty(CookieMapIterator.prototype, "constructor");
+ObjectSetPrototypeOf(CookieMapIterator.prototype, Iterator.prototype);
+ReflectDeleteProperty(CookieMapIterator.prototype, "constructor");
 webidl(CookieMapIterator, "CookieMap Iterator", ["next"]);
 
 const entryOf = (name: string, value: string): CookiePair => [name, value];
@@ -717,7 +718,8 @@ export class CookieMap {
 }
 
 webidl(Cookie, "Cookie", ["name", "value", "domain", "path", "expires", "maxAge", "secure", "httpOnly", "sameSite", "partitioned", "isExpired", "toString", "toJSON", "serialize"]);
-for (const name of ["parse", "from"]) defineStreamProperty(Cookie, name, { enumerable: true, configurable: false });
+defineStreamProperty(Cookie, "parse", { enumerable: true, configurable: false });
+defineStreamProperty(Cookie, "from", { enumerable: true, configurable: false });
 defineStreamProperty(CookieMap.prototype, Symbol.iterator, { value: CookieMap.prototype.entries, writable: true, configurable: true });
 webidl(CookieMap, "CookieMap", ["get", "toSetCookieHeaders", "has", "set", "delete", "entries", "keys", "values", "forEach", "toJSON"]);
 webidl(CookieMap, null, ["size"], false);

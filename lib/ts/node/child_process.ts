@@ -31,6 +31,7 @@ import process from "node:process";
 import { AbortError, codedError, invalidArgType, invalidArgValue, outOfRange, unknownEncoding, unknownSignal, uvErrmapGet } from "internal:errors";
 import { isInt32, validateAbortSignal, validateBoolean, validateFunction, validateObject, validateString } from "internal:validators";
 import { BlockingWorker, FdReadable, FdWritable, chunkBytes, closeQuietly, errnoException, normalizeEncoding } from "internal:fd-stream";
+import { MapPrototypeHas, MapPrototypeSet, ObjectDefineProperty, SymbolFor } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -46,7 +47,7 @@ const signals: { [name: string]: number } = osConstants.signals;
 /** Signal number → canonical name (the first name of a number, as libuv's `signo_string`). */
 const signalNames = new Map<number, string>();
 for (const name in signals) {
-	if (!signalNames.has(signals[name])) signalNames.set(signals[name], name);
+	if (!MapPrototypeHas(signalNames, signals[name])) MapPrototypeSet(signalNames, signals[name], name);
 }
 
 function convertToValidSignal(signal: unknown): number {
@@ -658,7 +659,7 @@ export function exec(command: string, options?: Dynamic, callback?: ExecCallback
 	return execFile(command, opts, callback);
 }
 
-const promisifyCustom = Symbol.for("nodejs.util.promisify.custom");
+const promisifyCustom = SymbolFor("nodejs.util.promisify.custom");
 
 /** `util.promisify(exec)`: resolves `{stdout, stderr}`; the error carries both too; `promise.child` is the process. */
 function customPromiseExecFunction(orig: (...args: Dynamic[]) => ChildProcess): (...args: Dynamic[]) => Promise<Dynamic> {
@@ -675,8 +676,8 @@ function customPromiseExecFunction(orig: (...args: Dynamic[]) => ChildProcess): 
 	};
 }
 
-Object.defineProperty(exec, promisifyCustom, { enumerable: false, value: customPromiseExecFunction(exec) });
-Object.defineProperty(execFile, promisifyCustom, { enumerable: false, value: customPromiseExecFunction(execFile) });
+ObjectDefineProperty(exec, promisifyCustom, { enumerable: false, value: customPromiseExecFunction(exec) });
+ObjectDefineProperty(execFile, promisifyCustom, { enumerable: false, value: customPromiseExecFunction(execFile) });
 
 // ---------------------------------------------------------------------------------------
 // Synchronous spawning.

@@ -20,6 +20,7 @@ import {
 	toNum,
 	toStr,
 } from "internal:intl/common";
+import { ObjectDefineProperty } from "internal:primordials";
 
 type Granularity = "grapheme" | "word" | "sentence";
 
@@ -170,7 +171,7 @@ class SegmentIteratorImpl extends Iterator<Dynamic> {
 // `next` and its tag. Neither exposes a constructor.
 delete (SegmentsImpl.prototype as Dynamic).constructor;
 delete (SegmentIteratorImpl.prototype as Dynamic).constructor;
-Object.defineProperty(SegmentIteratorImpl.prototype, Symbol.toStringTag, {
+ObjectDefineProperty(SegmentIteratorImpl.prototype, Symbol.toStringTag, {
 	value: "Segment String Iterator",
 	writable: false,
 	enumerable: false,

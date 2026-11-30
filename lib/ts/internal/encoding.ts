@@ -8,6 +8,7 @@
 
 import * as codec from "internal:buffer";
 import { codedError, invalidArgType } from "internal:errors";
+import { ObjectHasOwn, StringPrototypeReplace, StringPrototypeToLowerCase } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -103,10 +104,8 @@ export class TextDecoder {
 	#started = false;
 
 	constructor(label: unknown = "utf-8", options: { fatal?: boolean; ignoreBOM?: boolean } = {}) {
-		const name = String(label)
-			.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "")
-			.toLowerCase();
-		const encoding = Object.hasOwn(LABELS, name) ? LABELS[name] : undefined;
+		const name = StringPrototypeToLowerCase(StringPrototypeReplace(String(label), /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, ""));
+		const encoding = ObjectHasOwn(LABELS, name) ? LABELS[name] : undefined;
 		if (encoding === undefined) {
 			throw codedError("ERR_ENCODING_NOT_SUPPORTED", `The "${label}" encoding is not supported`, RangeError);
 		}

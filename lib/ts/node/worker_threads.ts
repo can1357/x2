@@ -55,6 +55,7 @@ import { deserialize, serialize } from "internal:serialize";
 import { EventTarget, MessageEvent, defineEventHandlers, eventTargetListeners, uncaughtErrorEvent } from "internal:event-target";
 import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
+import { SymbolFor } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -82,7 +83,7 @@ type Packed = { bytes: Uint8Array; shared: Dynamic[]; transfer: ArrayBuffer[]; p
 
 let endpointOf: (value: unknown) => Endpoint | undefined;
 
-export const SHARE_ENV: symbol = Symbol.for("nodejs.worker_threads.SHARE_ENV");
+export const SHARE_ENV: symbol = SymbolFor("nodejs.worker_threads.SHARE_ENV");
 
 /** `setEnvironmentData`'s values, copied into every worker started afterwards. */
 let environmentData = new Map<unknown, unknown>();

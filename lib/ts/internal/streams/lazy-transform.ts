@@ -25,6 +25,7 @@
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 import { Transform } from "node:stream";
+import { ObjectDefineProperty, ObjectSetPrototypeOf } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -35,8 +36,8 @@ export function LazyTransform(this: Dynamic, options: unknown): void {
 	this._options = options;
 }
 
-Object.setPrototypeOf(LazyTransform.prototype, Transform.prototype);
-Object.setPrototypeOf(LazyTransform, Transform);
+ObjectSetPrototypeOf(LazyTransform.prototype, Transform.prototype);
+ObjectSetPrototypeOf(LazyTransform, Transform);
 
 function makeGetter(name: string) {
 	return function (this: Dynamic) {
@@ -52,8 +53,9 @@ function makeSetter(name: string) {
 	};
 }
 
-for (const name of ["_readableState", "_writableState", "_transformState"]) {
-	Object.defineProperty(LazyTransform.prototype, name, {
+for (let index = 0, items = ["_readableState", "_writableState", "_transformState"]; index < items.length; index++) {
+	const name = items[index];
+	ObjectDefineProperty(LazyTransform.prototype, name, {
 		get: makeGetter(name),
 		set: makeSetter(name),
 		configurable: true,

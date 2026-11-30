@@ -12,6 +12,7 @@ import { Helper, Query } from "internal:bun/sql-query";
 import type { QuerySource, Runner } from "internal:bun/sql-query";
 import { dbError, MySQLError, notifyCallback, PostgresError, Results, SQLError, SQLiteError, transactionStart, transforms } from "internal:bun/sql-shared";
 import type { Bindings, Connection } from "internal:bun/sql-shared";
+import { ObjectAssign, ObjectCreate, ObjectDefineProperty, ObjectSetPrototypeOf, PromiseResolve } from "internal:primordials";
 
 type Close = { timeout?: number };
 type Callback = (sql: SQLHandle) => unknown;
@@ -50,7 +51,7 @@ type Entry = {
 	timer?: ReturnType<typeof setTimeout>; death?: Error; onclose?: Set<(error: Error) => void>;
 };
 type Waiter = { resolve(entry: Entry): void; reject(error: unknown): void; signal?: AbortSignal; cancel(): void };
-const fulfilled = Promise.resolve();
+const fulfilled = PromiseResolve();
 
 function entryJob<T>(entry: Entry, job: () => T | Promise<T>): Promise<T> {
 	const next = (entry.work ?? fulfilled).then(job);
@@ -595,8 +596,8 @@ export function SQL(first: OptionsArgument | undefined = undefined, options: Opt
 	if (new.target !== undefined && new.target.prototype !== SQL.prototype) throw new TypeError("Bun.SQL cannot be subclassed. Its methods are own properties of the client, so a subclass cannot override them. Wrap the client instead.");
 	return makeHandle(new Pool(parseOptions(first, options)));
 }
-Object.defineProperty(SQL, "prototype", { value: Object.create(Function.prototype, { constructor: { value: SQL, writable: true, configurable: true } }), writable: false });
-Object.assign(SQL, { SQLError, PostgresError, SQLiteError, MySQLError }, transforms);
+ObjectDefineProperty(SQL, "prototype", { value: ObjectCreate(Function.prototype, { constructor: { value: SQL, writable: true, configurable: true } }), writable: false });
+ObjectAssign(SQL, { SQLError, PostgresError, SQLiteError, MySQLError }, transforms);
 
 let defaultClient: SQLHandle | undefined;
 function defaultSQL(): SQLHandle { return defaultClient ??= SQL(); }
@@ -605,10 +606,13 @@ export function sql(first: OptionsArgument | TemplateStringsArray | undefined, s
 	return Reflect.apply(defaultSQL(), undefined, arguments);
 }
 const methods = ["unsafe", "file", "notify", "commitDistributed", "rollbackDistributed", "reserve", "listen", "array", "json", "connect", "flush", "begin", "transaction", "beginDistributed", "distributed", "close", "end"] as const;
-for (const name of methods) Object.defineProperty(sql, name, { value: (...args: unknown[]) => Reflect.apply(defaultSQL()[name], undefined, args), enumerable: true, configurable: true, writable: true });
-Object.defineProperty(sql, "options", { get: function defaultSQLOptions() { return defaultSQL().options; } });
-Object.defineProperty(sql, Symbol.asyncDispose, { get: function defaultSQLAsyncDispose() { return defaultSQL()[Symbol.asyncDispose]; } });
-Object.setPrototypeOf(sql, SQL.prototype);
+for (let i = 0; i < methods.length; i++) {
+	const name = methods[i];
+	ObjectDefineProperty(sql, name, { value: (...args: unknown[]) => Reflect.apply(defaultSQL()[name], undefined, args), enumerable: true, configurable: true, writable: true });
+}
+ObjectDefineProperty(sql, "options", { get: function defaultSQLOptions() { return defaultSQL().options; } });
+ObjectDefineProperty(sql, Symbol.asyncDispose, { get: function defaultSQLAsyncDispose() { return defaultSQL()[Symbol.asyncDispose]; } });
+ObjectSetPrototypeOf(sql, SQL.prototype);
 
 export const postgres = sql;
 export default { SQL, sql, postgres };

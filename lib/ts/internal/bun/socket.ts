@@ -9,6 +9,7 @@ import { codedError, lookupErrorCode } from "internal:errors";
 import { exactBuffer, isAnyArrayBuffer, markHandled, viewBytes } from "internal:webstreams/util";
 import type * as TLS from "node:tls";
 import * as natives from "internal:modules";
+import { ObjectDefineProperties, ObjectDefineProperty, ObjectGetOwnPropertyDescriptor, ObjectGetOwnPropertyNames, ReflectDeleteProperty } from "internal:primordials";
 
 // Loading node:tls opens the system CA store; plain sockets need neither it nor OpenSSL.
 let tlsModule: typeof TLS | undefined;
@@ -741,22 +742,24 @@ class BunSocket {
 }
 
 function publicPrototype(proto: object, tag: string, source = proto): void {
-	Reflect.deleteProperty(proto, "constructor");
-	for (const key of Object.getOwnPropertyNames(source)) {
+	ReflectDeleteProperty(proto, "constructor");
+	const keys = ObjectGetOwnPropertyNames(source);
+	for (let i = 0; i < keys.length; i++) {
+		const key = keys[i];
 		if (key === "constructor") continue;
-		const desc = Object.getOwnPropertyDescriptor(source, key);
-		if (desc) Object.defineProperty(proto, key, { ...desc, enumerable: true, configurable: false });
+		const desc = ObjectGetOwnPropertyDescriptor(source, key);
+		if (desc) ObjectDefineProperty(proto, key, { ...desc, enumerable: true, configurable: false });
 	}
-	const dispose = Object.getOwnPropertyDescriptor(source, Symbol.dispose)?.value;
-	Object.defineProperties(proto, {
+	const dispose = ObjectGetOwnPropertyDescriptor(source, Symbol.dispose)?.value;
+	ObjectDefineProperties(proto, {
 		[Symbol.dispose]: { value: dispose, configurable: true },
 		[Symbol.toStringTag]: { value: tag, configurable: true },
 	});
 }
 class BunTLSSocket extends BunSocket {}
 publicPrototype(BunTLSSocket.prototype, "TLSSocket", BunSocket.prototype);
-Reflect.deleteProperty(BunSocket.prototype, "getX509Certificate");
-Reflect.deleteProperty(BunSocket.prototype, "getPeerX509Certificate");
+ReflectDeleteProperty(BunSocket.prototype, "getX509Certificate");
+ReflectDeleteProperty(BunSocket.prototype, "getPeerX509Certificate");
 publicPrototype(BunSocket.prototype, "TCPSocket");
 publicPrototype(Listener.prototype, "Listener");
 

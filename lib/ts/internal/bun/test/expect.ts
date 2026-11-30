@@ -54,6 +54,7 @@ import { countInlineSnapshot, matchInlineSnapshot, matchSnapshot } from "interna
 import { type RunningTest, state } from "internal:bun/test/state";
 import { isProxy } from "internal:types";
 import * as types from "node:util/types";
+import { ArrayIsArray, ArrayPrototypeSort, ObjectDefineProperty, ObjectGetOwnPropertyDescriptor, ObjectKeys } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -343,7 +344,8 @@ const members: Dynamic = {};
 
 /** Defines `expect.prototype[name]` (and its aliases) as Bun's generated class does. */
 function matcher(names: string | string[], length: number, body: (this: Dynamic, ...args: Dynamic[]) => unknown): void {
-    for (const name of Array.isArray(names) ? names : [names]) {
+    for (let index = 0, items = ArrayIsArray(names) ? names : [names]; index < items.length; index++) {
+        const name = items[index];
         defineMethod(
             members,
             name,
@@ -1983,14 +1985,15 @@ defineMethod(
     },
     1,
 );
-for (const key of Object.keys(members).sort()) {
-    Object.defineProperty(expectPrototype, key, Object.getOwnPropertyDescriptor(members, key) as PropertyDescriptor);
+for (let index = 0, items = ArrayPrototypeSort(ObjectKeys(members)); index < items.length; index++) {
+    const key = items[index];
+    ObjectDefineProperty(expectPrototype, key, ObjectGetOwnPropertyDescriptor(members, key) as PropertyDescriptor);
 }
-Object.defineProperty(expectPrototype, "constructor", {
+ObjectDefineProperty(expectPrototype, "constructor", {
     value: expect,
     writable: true,
     enumerable: false,
     configurable: true,
 });
-Object.defineProperty(expectPrototype, Symbol.toStringTag, { value: "Expect", configurable: true });
-Object.defineProperty(expect, "prototype", { value: expectPrototype, writable: false, enumerable: false, configurable: false });
+ObjectDefineProperty(expectPrototype, Symbol.toStringTag, { value: "Expect", configurable: true });
+ObjectDefineProperty(expect, "prototype", { value: expectPrototype, writable: false, enumerable: false, configurable: false });

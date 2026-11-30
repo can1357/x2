@@ -29,6 +29,7 @@ import { FileSink, kProcessExited } from "internal:bun/file-sink";
 import { IpcChannel, channelClosed, sendArguments, validateMessage, type Mode } from "internal:bun/ipc";
 import { Terminal, kChildExited, kInlineSpawned, kMarkInlineSpawned, kSlaveFd } from "internal:bun/terminal";
 import { which } from "internal:bun/which";
+import { MapPrototypeHas, MapPrototypeSet, SymbolFor } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -55,9 +56,10 @@ const SIGNAL_NAMES = [
 const platformSignals: { [name: string]: number } = osConstants.signals;
 /** Platform signal number → Bun's name for it. */
 const signalNameOf = new Map<number, string>();
-for (const name of SIGNAL_NAMES) {
+for (let i = 0; i < SIGNAL_NAMES.length; i++) {
+	const name = SIGNAL_NAMES[i];
 	const number = platformSignals[name];
-	if (number !== undefined && !signalNameOf.has(number)) signalNameOf.set(number, name);
+	if (number !== undefined && !MapPrototypeHas(signalNameOf, number)) MapPrototypeSet(signalNameOf, number, name);
 }
 const SIGTERM = platformSignals.SIGTERM;
 
@@ -130,7 +132,7 @@ type Stdio =
 const NAMES = ["stdin", "stdout", "stderr"];
 
 /** A `Blob`'s file reference (`Bun.file`): `{ fd }` or `{ path }`, `null` for an in-memory blob. */
-export const kFileReference = Symbol.for("x2.bun.file.reference");
+export const kFileReference = SymbolFor("x2.bun.file.reference");
 
 /**
  * The bytes of a Blob, or of a Response/Request body that is not a stream, without using it
@@ -141,7 +143,7 @@ function syncBytesOf(value: unknown): Uint8Array | undefined {
 }
 
 /** Bun's (and Node's) `ReadableStream` [[disturbed]] getter. */
-const kDisturbed = Symbol.for("nodejs.stream.disturbed");
+const kDisturbed = SymbolFor("nodejs.stream.disturbed");
 
 function isReadableStream(value: unknown): boolean {
 	return typeof ReadableStream === "function" && value instanceof ReadableStream;

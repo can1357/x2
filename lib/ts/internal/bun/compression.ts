@@ -1,12 +1,13 @@
 import { decodeZlib, encodeZlib, runZstdAsync, runZstdSync } from "internal:bun-compression";
 import { Buffer } from "node:buffer";
 import { codedError, invalidArgType, outOfRange } from "internal:errors";
+import { ObjectCreate } from "internal:primordials";
 
 type Input = string | ArrayBufferLike | ArrayBufferView;
 const compressionOptions = "ZlibCompressionOptions";
 const decompressionOptions = "ZlibDecompressionOptions";
 const stringValue = String.prototype.valueOf;
-const defaultOptions: object = Object.create(null);
+const defaultOptions: object = ObjectCreate(null);
 
 function invalid(message: string): Error {
 	return codedError("ERR_INVALID_ARG_TYPE", message, TypeError);

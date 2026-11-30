@@ -39,6 +39,7 @@ import { validateFunction, validateObject, kValidateObjectAllowObjects } from "i
 import { Buffer } from "node:buffer";
 import { posix, win32 } from "node:path";
 import * as querystring from "node:querystring";
+import { ObjectDefineProperty, SafeSetOf, StringPrototypeCodePointAt, SymbolFor } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -102,6 +103,11 @@ const percent = (() => {
 		return char.codePointAt(0);
 	}
 
+	/** `p` for the tables built while the module loads: the realm's own `codePointAt`. */
+	function cp(char) {
+		return StringPrototypeCodePointAt(char, 0);
+	}
+
 	// https://url.spec.whatwg.org/#percent-encode
 	function percentEncode(c) {
 		let hex = c.toString(16).toUpperCase();
@@ -144,13 +150,13 @@ const percent = (() => {
 	}
 
 	// https://url.spec.whatwg.org/#fragment-percent-encode-set
-	const extraFragmentPercentEncodeSet = new Set([p(" "), p('"'), p("<"), p(">"), p("`")]);
+	const extraFragmentPercentEncodeSet = SafeSetOf([cp(" "), cp('"'), cp("<"), cp(">"), cp("`")]);
 	function isFragmentPercentEncode(c) {
 		return isC0ControlPercentEncode(c) || extraFragmentPercentEncodeSet.has(c);
 	}
 
 	// https://url.spec.whatwg.org/#query-percent-encode-set
-	const extraQueryPercentEncodeSet = new Set([p(" "), p('"'), p("#"), p("<"), p(">")]);
+	const extraQueryPercentEncodeSet = SafeSetOf([cp(" "), cp('"'), cp("#"), cp("<"), cp(">")]);
 	function isQueryPercentEncode(c) {
 		return isC0ControlPercentEncode(c) || extraQueryPercentEncodeSet.has(c);
 	}
@@ -161,35 +167,35 @@ const percent = (() => {
 	}
 
 	// https://url.spec.whatwg.org/#path-percent-encode-set
-	const extraPathPercentEncodeSet = new Set([p("?"), p("`"), p("{"), p("}"), p("^")]);
+	const extraPathPercentEncodeSet = SafeSetOf([cp("?"), cp("`"), cp("{"), cp("}"), cp("^")]);
 	function isPathPercentEncode(c) {
 		return isQueryPercentEncode(c) || extraPathPercentEncodeSet.has(c);
 	}
 
 	// https://url.spec.whatwg.org/#userinfo-percent-encode-set
-	const extraUserinfoPercentEncodeSet = new Set([
-		p("/"),
-		p(":"),
-		p(";"),
-		p("="),
-		p("@"),
-		p("["),
-		p("\\"),
-		p("]"),
-		p("|"),
+	const extraUserinfoPercentEncodeSet = SafeSetOf([
+		cp("/"),
+		cp(":"),
+		cp(";"),
+		cp("="),
+		cp("@"),
+		cp("["),
+		cp("\\"),
+		cp("]"),
+		cp("|"),
 	]);
 	function isUserinfoPercentEncode(c) {
 		return isPathPercentEncode(c) || extraUserinfoPercentEncodeSet.has(c);
 	}
 
 	// https://url.spec.whatwg.org/#component-percent-encode-set
-	const extraComponentPercentEncodeSet = new Set([p("$"), p("%"), p("&"), p("+"), p(",")]);
+	const extraComponentPercentEncodeSet = SafeSetOf([cp("$"), cp("%"), cp("&"), cp("+"), cp(",")]);
 	function isComponentPercentEncode(c) {
 		return isUserinfoPercentEncode(c) || extraComponentPercentEncodeSet.has(c);
 	}
 
 	// https://url.spec.whatwg.org/#application-x-www-form-urlencoded-percent-encode-set
-	const extraURLEncodedPercentEncodeSet = new Set([p("!"), p("'"), p("("), p(")"), p("~")]);
+	const extraURLEncodedPercentEncodeSet = SafeSetOf([cp("!"), cp("'"), cp("("), cp(")"), cp("~")]);
 	function isURLEncodedPercentEncode(c) {
 		return isComponentPercentEncode(c) || extraURLEncodedPercentEncodeSet.has(c);
 	}
@@ -279,6 +285,11 @@ const parser = (() => {
 
 	function p(char) {
 		return char.codePointAt(0);
+	}
+
+	/** `p` for the tables built while the module loads: the realm's own `codePointAt`. */
+	function cp(char) {
+		return StringPrototypeCodePointAt(char, 0);
 	}
 
 	const specialSchemes = {
@@ -1190,7 +1201,7 @@ const parser = (() => {
 		return true;
 	};
 
-	const fileOtherwiseCodePoints = new Set([p("/"), p("\\"), p("?"), p("#")]);
+	const fileOtherwiseCodePoints = SafeSetOf([cp("/"), cp("\\"), cp("?"), cp("#")]);
 
 	function startsWithWindowsDriveLetter(input, pointer) {
 		const length = input.length - pointer;
@@ -1836,7 +1847,7 @@ function invalidSearchParamsThis(): Error {
 }
 
 const SymbolIterator: symbol = Symbol.iterator;
-const kInspect: symbol = Symbol.for("nodejs.util.inspect.custom");
+const kInspect: symbol = SymbolFor("nodejs.util.inspect.custom");
 
 // application/x-www-form-urlencoded parser (Node's lib/internal/url.js parseParams):
 // a flat [name, value, name, value, …] list, percent sequences decoded by
@@ -2224,7 +2235,7 @@ export class URL {
 	static {
 		// The Web IDL constructor has one required argument. Use rest arguments
 		// below to check arity without materializing x2's full arguments object.
-		Object.defineProperty(this, "length", { value: 1, configurable: true });
+		ObjectDefineProperty(this, "length", { value: 1, configurable: true });
 		urlRecordOf = (url) => url.#record;
 		searchParamsModified = (url) => {
 			const query = url.#searchParams === undefined ? "" : serializeParams(getSearchParamsList(url.#searchParams));

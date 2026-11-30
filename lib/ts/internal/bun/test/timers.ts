@@ -21,6 +21,7 @@ import { codedError } from "internal:errors";
 import { mockClock } from "internal:mock-clock";
 // Evaluated before the globals are replaced below: its timers stay on the event loop.
 import * as timersPromises from "node:timers/promises";
+import { ObjectDefineProperties, ObjectDefineProperty, SymbolFor } from "internal:primordials";
 
 /** A JS value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -196,8 +197,8 @@ const timeoutMembers: Record<string, PropertyDescriptor> = {
         return this;
     }),
 };
-Object.defineProperties(timeoutProto, timeoutMembers);
-Object.defineProperty(timeoutProto, Symbol.dispose, {
+ObjectDefineProperties(timeoutProto, timeoutMembers);
+ObjectDefineProperty(timeoutProto, Symbol.dispose, {
     value: function (this: Dynamic) {
         cancel(recordOf(this, "[Symbol.dispose]"));
     },
@@ -205,7 +206,7 @@ Object.defineProperty(timeoutProto, Symbol.dispose, {
     enumerable: false,
     configurable: true,
 });
-Object.defineProperty(timeoutProto, Symbol.toPrimitive, {
+ObjectDefineProperty(timeoutProto, Symbol.toPrimitive, {
     value: function (this: Dynamic) {
         const record = recordOf(this, "[Symbol.toPrimitive]");
         if (!record.accessedPrimitive) {
@@ -218,7 +219,7 @@ Object.defineProperty(timeoutProto, Symbol.toPrimitive, {
     enumerable: false,
     configurable: true,
 });
-Object.defineProperty(timeoutProto, Symbol.toStringTag, { value: "Timeout", writable: false, enumerable: false, configurable: true });
+ObjectDefineProperty(timeoutProto, Symbol.toStringTag, { value: "Timeout", writable: false, enumerable: false, configurable: true });
 
 /** A timer id no event-loop timer has: the id of a real timer created and cleared at once, so
  * fake and real timers share one sequence of ids, as in Bun. */
@@ -682,9 +683,9 @@ export function clearInterval(interval: Dynamic): void {
 }
 
 // `util.promisify(setTimeout)` is `timers/promises`' (Bun: an enumerable, non-configurable getter).
-const promisifyCustom = Symbol.for("nodejs.util.promisify.custom");
-Object.defineProperty(setTimeout, promisifyCustom, { get: () => timersPromises.setTimeout, enumerable: true, configurable: false });
-Object.defineProperty(setInterval, promisifyCustom, { get: () => timersPromises.setInterval, enumerable: true, configurable: false });
+const promisifyCustom = SymbolFor("nodejs.util.promisify.custom");
+ObjectDefineProperty(setTimeout, promisifyCustom, { get: () => timersPromises.setTimeout, enumerable: true, configurable: false });
+ObjectDefineProperty(setInterval, promisifyCustom, { get: () => timersPromises.setInterval, enumerable: true, configurable: false });
 
 g.setTimeout = setTimeout;
 g.setInterval = setInterval;

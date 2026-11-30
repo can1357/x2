@@ -1,3 +1,4 @@
+import { SafeSetOf, SetPrototypeHas, StringPrototypeSplit } from "internal:primordials";
 // internal:mime-types — Bun's MIME tables (src/http_types/MimeType.rs at bun-v1.4.4): the
 // canonical spelling of a content type (`canonicalMimeType`), the type of a file extension
 // (`mimeTypeOfExtension`) and the image signatures Bun sniffs (`sniffMimeType`). Shared by
@@ -792,8 +793,8 @@ let knownNames: Set<string> | null = null;
 
 /** Whether `name` is exactly (case-sensitively) one of Bun's interned MIME names. */
 export function isKnownMimeType(name: string): boolean {
-	if (knownNames === null) knownNames = new Set(KNOWN_NAMES.split("|"));
-	return knownNames.has(name);
+	if (knownNames === null) knownNames = SafeSetOf(StringPrototypeSplit(KNOWN_NAMES, "|"));
+	return SetPrototypeHas(knownNames, name);
 }
 
 /** File extensions (lower case, no dot) to their MIME type. */

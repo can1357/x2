@@ -33,6 +33,7 @@ import * as openssl from "internal:openssl";
 import { Buffer } from "node:buffer";
 import { hmacDigest, newPythonHash } from "internal:crypto/hash";
 import { randomBytes } from "internal:crypto/random";
+import { SafeSetOf } from "internal:primordials";
 
 /** A JS or Python value whose shape is only known at run time; x2 resolves every property access dynamically. */
 // biome-ignore lint/suspicious/noExplicitAny: dynamic object-model boundary
@@ -77,18 +78,18 @@ const ENCRYPT_ALGORITHMS = ["AES-GCM", "AES-CBC", "AES-CTR", "RSA-OAEP"];
 const WRAP_ALGORITHMS = ["AES-GCM", "AES-CBC", "AES-CTR", "AES-KW", "RSA-OAEP"];
 
 /** The key usages each algorithm allows, and the subsets its public and private halves allow. */
-const HMAC_USAGES = new Set(["sign", "verify"]);
-const AES_USAGES = new Set(["encrypt", "decrypt", "wrapKey", "unwrapKey"]);
-const AES_KW_USAGES = new Set(["wrapKey", "unwrapKey"]);
-const RSA_SIGN_USAGES = new Set(["sign", "verify"]);
-const RSA_SIGN_PRIVATE_USAGES = new Set(["sign"]);
-const RSA_SIGN_PUBLIC_USAGES = new Set(["verify"]);
-const RSA_OAEP_USAGES = new Set(["encrypt", "decrypt", "wrapKey", "unwrapKey"]);
-const RSA_OAEP_PRIVATE_USAGES = new Set(["decrypt", "unwrapKey"]);
-const RSA_OAEP_PUBLIC_USAGES = new Set(["encrypt", "wrapKey"]);
+const HMAC_USAGES = SafeSetOf(["sign", "verify"]);
+const AES_USAGES = SafeSetOf(["encrypt", "decrypt", "wrapKey", "unwrapKey"]);
+const AES_KW_USAGES = SafeSetOf(["wrapKey", "unwrapKey"]);
+const RSA_SIGN_USAGES = SafeSetOf(["sign", "verify"]);
+const RSA_SIGN_PRIVATE_USAGES = SafeSetOf(["sign"]);
+const RSA_SIGN_PUBLIC_USAGES = SafeSetOf(["verify"]);
+const RSA_OAEP_USAGES = SafeSetOf(["encrypt", "decrypt", "wrapKey", "unwrapKey"]);
+const RSA_OAEP_PRIVATE_USAGES = SafeSetOf(["decrypt", "unwrapKey"]);
+const RSA_OAEP_PUBLIC_USAGES = SafeSetOf(["encrypt", "wrapKey"]);
 
 /** Web Crypto algorithms x2 does not implement, by upper-case name, to tell them from unknown ones. */
-const UNIMPLEMENTED = new Set([
+const UNIMPLEMENTED = SafeSetOf([
 	"ECDSA", "ECDH", "ED25519", "ED448", "X25519", "X448", "AES-OCB", "CHACHA20-POLY1305", "HKDF", "PBKDF2", "ARGON2ID",
 ]);
 
