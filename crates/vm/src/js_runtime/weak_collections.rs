@@ -12,10 +12,7 @@
 //! field 0 (`WeakSet` maps each member to `true`). [`new_map`], [`get`] and [`put`] give
 //! the runtime's own weak side tables the same storage.
 
-use core::hash::{BuildHasherDefault, Hasher};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
 use abi::Value;
 use gc::{CollectionKind, Liveness, Tracer};
@@ -43,29 +40,155 @@ static JS_WEAK_SET_TYPE: TypeKey = TypeKey::new("WeakSet");
 /// The field of a `WeakMap`/`WeakSet` holding its table.
 const STORAGE: u32 = 0;
 
-/// Hashes object addresses: deterministic and cheap. Addresses are 16-byte aligned, so the
-/// low bits carry nothing.
+/// Entries by the `Value` bits of their heap-object key: open addressing with linear probing
+/// and backward-shift deletion, so a lookup (a private read's per-receiver record) is a
+/// multiply, a shift and a scan of adjacent slots, inlined at its caller, and removal leaves
+/// no tombstones. Never more than three quarters full.
 #[derive(Default)]
-struct AddressHasher(u64);
+struct Entries {
+    /// `(key bits, value)`; `EMPTY` keys are free. A power of two long, or empty.
+    slots: Box<[(u64, Value)]>,
+    /// `64 - log2(slots.len())`: a hash's top bits pick the home slot.
+    shift: u32,
+    len: usize,
+}
 
-impl Hasher for AddressHasher {
-    fn finish(&self) -> u64 {
-        self.0
+/// The key bits of a free slot: no heap object's `Value` has them.
+const EMPTY: u64 = 0;
+
+impl Entries {
+    /// The slot `key`'s probe starts at. Addresses are 16-byte aligned, so the low bits carry
+    /// nothing; the multiply moves the rest into the top bits.
+    #[inline]
+    fn home(&self, key: u64) -> usize {
+        ((key >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
     }
 
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+    /// The slot holding `key`.
+    #[inline]
+    fn find(&self, key: u64) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut at = self.home(key);
+        loop {
+            // SAFETY: `at` is masked to the slots, a power of two long.
+            let (bits, _) = unsafe { *self.slots.get_unchecked(at) };
+            if bits == key {
+                return Some(at);
+            }
+            if bits == EMPTY {
+                return None;
+            }
+            at = (at + 1) & mask;
         }
     }
 
-    fn write_u64(&mut self, bits: u64) {
-        self.0 = (bits >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    #[inline]
+    fn get(&self, key: u64) -> Option<Value> {
+        self.find(key).map(|at| self.slots[at].1)
+    }
+
+    /// Stores `value` for `key`; false when `key` was present and `replace` is not set, which
+    /// leaves its value.
+    fn insert(&mut self, key: u64, value: Value, replace: bool) -> bool {
+        debug_assert_ne!(key, EMPTY);
+        if let Some(at) = self.find(key) {
+            if replace {
+                self.slots[at].1 = value;
+            }
+            return replace;
+        }
+        if (self.len + 1) * 4 > self.slots.len() * 3 {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut at = self.home(key);
+        while self.slots[at].0 != EMPTY {
+            at = (at + 1) & mask;
+        }
+        self.slots[at] = (key, value);
+        self.len += 1;
+        true
+    }
+
+    fn grow(&mut self) {
+        let size = (self.slots.len() * 2).max(8);
+        let old = core::mem::replace(&mut self.slots, vec![(EMPTY, Value::NONE); size].into_boxed_slice());
+        self.shift = 64 - size.trailing_zeros();
+        let mask = size - 1;
+        for &(key, value) in old.iter().filter(|(key, _)| *key != EMPTY) {
+            let mut at = self.home(key);
+            while self.slots[at].0 != EMPTY {
+                at = (at + 1) & mask;
+            }
+            self.slots[at] = (key, value);
+        }
+    }
+
+    fn remove(&mut self, key: u64) -> Option<Value> {
+        let at = self.find(key)?;
+        let value = self.slots[at].1;
+        self.remove_at(at);
+        Some(value)
+    }
+
+    /// Empties slot `hole`, moving later entries of its probe run back so that every entry
+    /// stays reachable from its home slot.
+    fn remove_at(&mut self, mut hole: usize) {
+        let mask = self.slots.len() - 1;
+        let mut next = (hole + 1) & mask;
+        loop {
+            let (key, _) = self.slots[next];
+            if key == EMPTY {
+                break;
+            }
+            let home = self.home(key);
+            // The entry stays when its home lies cyclically in (hole, next].
+            let stays = if hole <= next { hole < home && home <= next } else { hole < home || home <= next };
+            if !stays {
+                self.slots[hole] = self.slots[next];
+                hole = next;
+            }
+            next = (next + 1) & mask;
+        }
+        self.slots[hole] = (EMPTY, Value::NONE);
+        self.len -= 1;
+    }
+
+    /// Removes the entries `keep` rejects. It may see an entry twice (a removal near the end
+    /// can move an entry from the start of the slots past where the scan is).
+    fn retain(&mut self, mut keep: impl FnMut(u64, Value) -> bool) {
+        let mut at = 0;
+        while at < self.slots.len() {
+            let (key, value) = self.slots[at];
+            if key != EMPTY && !keep(key, value) {
+                // The hole may now hold a moved entry: look at it again.
+                self.remove_at(at);
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u64, Value)> + '_ {
+        self.slots.iter().copied().filter(|&(key, _)| key != EMPTY)
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The bytes the slots take.
+    fn bytes(&self) -> usize {
+        self.slots.len() * size_of::<(u64, Value)>()
     }
 }
-
-/// Entries by the `Value` bits of their key.
-type Entries = HashMap<u64, Value, BuildHasherDefault<AddressHasher>>;
 
 /// The storage of one weak table.
 struct WeakTable {
@@ -78,11 +201,6 @@ struct WeakTable {
     // read one after another, each through this table. Every change of that entry or its
     // removal (a delete, a sweep) updates or clears it; UNBOUND when none.
     last: Cell<[Value; 2]>,
-    // The largest capacity `entries` has reported: what its buckets hold. The reported
-    // capacity drops with each tombstone a sweep leaves and recovers as inserts reuse them,
-    // while the buckets never shrink, so accounting the live figure would note a change
-    // on nearly every insert into a churning table.
-    reserved: Cell<usize>,
     // The keys of the `entries` stored since a collection last settled them, or that held
     // a young key or value then: a minor collection settles these alone, since any other
     // entry has an old key and an old or immediate value, which it neither marks nor frees.
@@ -101,7 +219,6 @@ impl Default for WeakTable {
             single: Cell::new([Value::UNBOUND, Value::UNBOUND]),
             entries: RefCell::default(),
             last: Cell::new([Value::UNBOUND, Value::UNBOUND]),
-            reserved: Cell::new(0),
             touched: RefCell::default(),
             overflow: Cell::new(false),
         }
@@ -125,15 +242,13 @@ impl WeakTable {
     /// [`Self::get`]'s hash probe, out of line: the inline hits then need no saved registers.
     #[inline(never)]
     fn probe(&self, key: Value) -> Option<Value> {
-        let value = self.entries.borrow().get(&key.to_bits()).copied()?;
+        let value = self.entries.borrow().get(key.to_bits())?;
         self.last.set([key, value]);
         Some(value)
     }
 
-    /// Records a store of `key` into `entries`: its capacity ([`Self::reserved`]) and the
-    /// key ([`Self::touched`]).
+    /// Records a store of `key` into `entries` ([`Self::touched`]).
     fn stored_entry(&self, entries: &Entries, key: Value) {
-        self.reserved.set(self.reserved.get().max(entries.capacity()));
         if self.overflow.get() {
             return;
         }
@@ -149,7 +264,7 @@ impl WeakTable {
     fn visit(&self, mut visit: impl FnMut(Value, Value)) {
         let [key, value] = self.single.get();
         if !key.is_unbound() { visit(key, value); }
-        for (&key, &value) in self.entries.borrow().iter() { visit(Value::from_bits(key), value); }
+        for (key, value) in self.entries.borrow().iter() { visit(Value::from_bits(key), value); }
     }
 
     /// Whether `liveness`'s collection settles only the touched entries ([`Self::touched`]).
@@ -176,7 +291,7 @@ unsafe impl NativeObject for WeakTable {
         if !key.is_unbound() { settle(key, value); }
         let entries = self.entries.borrow();
         for key in self.touched.borrow().iter() {
-            if let Some(&value) = entries.get(key) { settle(Value::from_bits(*key), value); }
+            if let Some(value) = entries.get(*key) { settle(Value::from_bits(*key), value); }
         }
     }
 
@@ -191,23 +306,22 @@ unsafe impl NativeObject for WeakTable {
         let mut touched = self.touched.borrow_mut();
         if self.settles_touched(liveness) {
             // Keep the survivors this collection leaves young for the next one to settle.
-            touched.retain(|key| {
-                let Some(&value) = entries.get(key) else { return false };
-                if liveness.is_live(Value::from_bits(*key)) { return young(*key, value); }
+            touched.retain(|&key| {
+                let Some(value) = entries.get(key) else { return false };
+                if liveness.is_live(Value::from_bits(key)) { return young(key, value); }
                 entries.remove(key);
                 false
             });
         } else {
-            entries.retain(|&key, _| liveness.is_live(Value::from_bits(key)));
+            entries.retain(|key, _| liveness.is_live(Value::from_bits(key)));
             touched.clear();
-            touched.extend(entries.iter().filter(|&(&key, &value)| young(key, value)).map(|(&key, _)| key));
+            touched.extend(entries.iter().filter(|&(key, value)| young(key, value)).map(|(key, _)| key));
             self.overflow.set(false);
         }
     }
 
     fn external_bytes(&self) -> usize {
-        self.reserved.get() * (size_of::<u64>() + size_of::<Value>() + 1)
-            + self.touched.borrow().capacity() * size_of::<u64>()
+        self.entries.borrow().bytes() + self.touched.borrow().capacity() * size_of::<u64>()
     }
 }
 
@@ -286,7 +400,7 @@ pub(crate) fn put(rt: &mut Rt, map: Value, key: Value, value: Value) -> PyResult
         table.single.set([key, value]);
     } else {
         let mut entries = table.entries.borrow_mut();
-        entries.insert(key.to_bits(), value);
+        entries.insert(key.to_bits(), value, true);
         table.last.set([key, value]);
         table.stored_entry(&entries, key);
     }
@@ -308,9 +422,8 @@ pub(super) fn trusted_insert(rt: &mut Rt, map: Value, key: Value, value: Value) 
         if single.is_unbound() && entries.is_empty() {
             table.single.set([key, value]);
         } else {
-            match entries.entry(key.to_bits()) {
-                Entry::Occupied(_) => return false,
-                Entry::Vacant(slot) => { slot.insert(value); }
+            if !entries.insert(key.to_bits(), value, false) {
+                return false;
             }
             table.last.set([key, value]);
             table.stored_entry(&entries, key);
@@ -330,7 +443,7 @@ fn remove(rt: &mut Rt, map: Value, key: Value) -> PyResult<bool> {
     if table.last.get()[0] == key {
         table.last.set([Value::UNBOUND, Value::UNBOUND]);
     }
-    Ok(table.entries.borrow_mut().remove(&key.to_bits()).is_some())
+    Ok(table.entries.borrow_mut().remove(key.to_bits()).is_some())
 }
 
 /// The barrier and memory accounting after a store into the table `map`.
@@ -563,4 +676,54 @@ fn weak_set_has(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
 fn weak_set_delete(rt: &mut Rt, this: Value, value: Value) -> PyResult<Value> {
     let target = storage(rt, this, true, "delete")?;
     Ok(Value::from_bool(remove(rt, target, value)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{Entries, Value};
+
+    /// Random inserts, overwrites, removals and retains over a key pool dense enough to make
+    /// long probe runs that wrap past the last slot agree with a `HashMap` after every step.
+    #[test]
+    fn entries_match_a_map_through_removals_that_wrap() {
+        let pool: Vec<u64> = (1..=40).map(|i| i * 16).collect();
+        let mut entries = Entries::default();
+        let mut model = HashMap::new();
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for step in 0..20_000_i64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let key = pool[(seed % pool.len() as u64) as usize];
+            let value = Value::int(step).unwrap();
+            match (seed >> 32) % 7 {
+                0..=2 => {
+                    assert!(entries.insert(key, value, true));
+                    model.insert(key, value);
+                }
+                3 => {
+                    let added = entries.insert(key, value, false);
+                    assert_eq!(added, !model.contains_key(&key));
+                    model.entry(key).or_insert(value);
+                }
+                4 | 5 => assert_eq!(entries.remove(key), model.remove(&key)),
+                _ => {
+                    let cut = (seed >> 40) % 3;
+                    entries.retain(|key, _| (key / 16) % 3 != cut);
+                    model.retain(|key, _| (key / 16) % 3 != cut);
+                }
+            }
+            assert_eq!(entries.len(), model.len());
+            for key in &pool {
+                assert_eq!(entries.get(*key), model.get(key).copied(), "key {key} at step {step}");
+            }
+            let mut seen: Vec<_> = entries.iter().collect();
+            seen.sort_by_key(|&(key, _)| key);
+            let mut want: Vec<_> = model.iter().map(|(&key, &value)| (key, value)).collect();
+            want.sort_by_key(|&(key, _)| key);
+            assert_eq!(seen, want);
+        }
+    }
 }
