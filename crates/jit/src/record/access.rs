@@ -1305,7 +1305,7 @@ pub(super) fn js_load_method(rec: &mut Recorder, insn: &Insn, object: Value) -> 
     let (version, plan, binds_self) = if let Some((version, plan)) =
         cached_method.or_else(|| probed_load(rec, insn, object, true))
     {
-        let binds_self = !matches!(plan, Load::Module { .. } | Load::Namespace(_));
+        let binds_self = !matches!(plan, Load::Module { .. } | Load::Namespace(_) | Load::Inline(_));
         (version, plan, binds_self)
     } else if let Some((version, plan)) = probed_load(rec, insn, object, false) {
         (version, plan, false)
@@ -1391,6 +1391,24 @@ fn descriptor_attr(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<
             rec.set(insn.a, bound);
             return Ok(());
         }
+        Ok(objects::attrs::LoadPlan::Method { type_version, function, shadow })
+            if native_method(rt, object, function) =>
+        {
+            // A native method of the receiver's type, bound as its descriptor's `__get__`
+            // binds it (a `builtin_function_or_method`): the plan's guards fix the lookup,
+            // which then runs no Python.
+            let Some((version, plan)) = method_plan(rt, object, name, type_version, function, shadow) else {
+                return generic::callg(rec, insn);
+            };
+            let Some(receiver) = heap_ref(rec, insn.b)? else {
+                return generic::callg(rec, insn);
+            };
+            emit_load(rec, receiver, object, version, plan)?;
+            let name = rec.kobj(name)?;
+            let bound = helpers::call(rec, helpers::GETATTR, &[receiver, name])?;
+            rec.set(insn.a, bound);
+            return Ok(());
+        }
         Ok(objects::attrs::LoadPlan::NativeGetter {
             type_version,
             descriptor,
@@ -1412,6 +1430,17 @@ fn descriptor_attr(rec: &mut Recorder, insn: &Insn, object: Value) -> RecResult<
     let value = helpers::call(rec, helpers::GETSET_GET, &[descriptor, receiver])?;
     rec.set(insn.a, value);
     Ok(())
+}
+
+/// Whether `function` (a method plan's descriptor) is an exact native `method_descriptor`
+/// whose `__get__` binds `object` (its type derives from the descriptor's owner).
+fn native_method(rt: &Rt, object: Value, function: Value) -> bool {
+    rt.is_exact(function, BuiltinType::MethodDescriptor)
+        && matches!(
+            objects::descr::native_entry(function),
+            Some(objects::descr::NativeEntry::Unbound { owner, .. })
+                if objects::descr::receiver_fits(rt.type_of(object), owner)
+        )
 }
 
 /// The runtime of the thread being recorded, for the record-time probes of `objects::attrs`
@@ -1458,10 +1487,12 @@ fn probed_load(rec: &Recorder, insn: &Insn, object: Value, method: bool) -> Opti
         objects::attrs::ShadowCheck::NoDict { field } => field,
     };
     let words = match plan {
+        // (A method load of an instance value stages it with `NO_SELF`, as one of the
+        // instance's dictionary does: `load_method`.)
         objects::attrs::LoadPlan::InlineValue {
             type_version,
             index,
-        } if !method => plan_of(Op::LOAD_ATTR_DICT, type_version, index, 0, Value::NONE),
+        } => plan_of(Op::LOAD_ATTR_DICT, type_version, index, 0, Value::NONE),
         objects::attrs::LoadPlan::DictValue { type_version, .. } => {
             return Some((type_version, Load::Namespace(name)));
         }
@@ -1645,9 +1676,11 @@ pub(super) fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         return generic::callg(rec, insn);
     };
     let callee = emit_load(rec, receiver, object, version, plan)?;
+    // An instance's own attribute (inline or in its dictionary), a module's and a class's
+    // own are called as found: `NO_SELF`.
     let second = if matches!(
         plan,
-        Load::Module { .. } | Load::Namespace(_) | Load::ClassConstant { .. }
+        Load::Module { .. } | Load::Namespace(_) | Load::ClassConstant { .. } | Load::Inline(_)
     ) {
         kval(rec, Value::NO_SELF)?
     } else {

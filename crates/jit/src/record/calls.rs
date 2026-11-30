@@ -1046,6 +1046,33 @@ pub(super) fn with_exit(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
+/// `CALL_EX` of a native with a trace body ([`may_trace_native`]) and no probe, with a `*`
+/// pack of at most three items the trace reads ([`access::pack_items`]) and no `**` pack (its
+/// slot guarded `None`): the trace body called with the items, as a `CALL` with them in its
+/// window is (`f(*args)` of a bound builtin, `lock.__exit__(*exc)`). `Ok(false)`, with
+/// nothing emitted, otherwise.
+fn native_call_ex(
+    rec: &mut Recorder,
+    insn: &Insn,
+    callee_slot: usize,
+    callee: Value,
+) -> RecResult<bool> {
+    let keywords = insn.b + 1;
+    let probed = descr::native_def(callee).is_some_and(|def| def.probe.is_some());
+    if probed || !rec.value(keywords).is_none() || !may_trace_native(rec, callee) {
+        return Ok(false);
+    }
+    let Some(positional) = access::pack_items(rec, insn.b, 3)? else {
+        return Ok(false);
+    };
+    rec.get(keywords)?;
+    let callee = value_ref(rec, callee_slot)?;
+    let names = rec.constant(Value::NONE)?;
+    let result = native_window(rec, helpers::TRACE_NATIVE, callee, names, &positional)?;
+    rec.set(insn.a, result);
+    Ok(true)
+}
+
 /// The bound method `exit` and how its frame binds the arguments when the interpreter's
 /// `WITH_EXIT` runs it as a frame (`vm::dunder::start_with_exit`): a method of an exact
 /// Python function [`vm::dunder::exit_params`] accepts.
@@ -2139,6 +2166,9 @@ pub(super) fn call_ex(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     };
     let callee = rec.value(callee_slot);
     if context_run(rec, insn, callee_slot, callee)? || task_step(rec, insn, callee_slot, callee)? {
+        return Ok(());
+    }
+    if native_call_ex(rec, insn, callee_slot, callee)? {
         return Ok(());
     }
     let Some((function, method)) = python_target(callee) else {

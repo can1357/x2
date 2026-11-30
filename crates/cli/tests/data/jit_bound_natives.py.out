@@ -1,0 +1,6 @@
+Holder lock ([True, True], 'replaced', True, 400, 399)
+Holder RLock ([True, True], 'replaced', True, 400, 399)
+Wide lock ([True, True], 'replaced', True, 400, 399)
+Wide RLock ([True, True], 'replaced', True, 400, 399)
+star TypeError
+star (300, False)

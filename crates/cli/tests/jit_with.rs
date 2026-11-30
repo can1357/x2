@@ -5,7 +5,9 @@
 //! inside both methods, methods replaced in the middle of the loop, exceptions raised through
 //! and out of them, contextlib managers, a wrapper whose methods call the lock's natives, and
 //! the lock family's trace bodies (a non-blocking take of a held lock, a release of a free one,
-//! an `RLock`'s recursion and its saved state).
+//! an `RLock`'s recursion and its saved state). `jit_bound_natives.py` checks the bound builtin
+//! methods those wrappers use: kept in instance attributes, bound by an attribute load, called
+//! with a `*` pack.
 
 use std::process::Command;
 
@@ -46,6 +48,15 @@ fn python_context_managers_print_cpythons_output_in_every_tier() {
     let program = data!("jit_with.py");
     for flags in TIERS {
         assert_eq!(run(flags, program).0, EXPECTED, "under {flags:?}");
+    }
+}
+
+#[test]
+fn bound_builtin_methods_print_cpythons_output_in_every_tier() {
+    let program = data!("jit_bound_natives.py");
+    let expected = include_str!("data/jit_bound_natives.py.out");
+    for flags in TIERS {
+        assert_eq!(run(flags, program).0, expected, "under {flags:?}");
     }
 }
 

@@ -1919,7 +1919,14 @@ supplies the typed value to subsequent users; a changed tag exits at the attribu
 resolved at recording (`mro::lookup_cached`, `attrs::shadow_check`, `descr::wrapped_callable`):
 the receiver's type version (a class receiver: metatype `type` and its own version) and the
 shadow check guarded, the wrapped callable to A and `NO_SELF` (staticmethod) or the class
-(classmethod) to A+2. `__slots__` fields of `Instance` receivers (`LOAD_ATTR_SLOT`/
+(classmethod) to A+2. A `LOAD_METHOD` that finds an instance's own value (inline, or in its
+dictionary) stages it with `NO_SELF`, as the interpreter does (a bound builtin kept in an
+attribute: `self._is_owned = lock._is_owned`). A `LOAD_ATTR` of an exact native
+`method_descriptor` of the receiver's type (no Python function) guards the method plan, then
+binds it through the `getattr` helper (a `builtin_function_or_method`, as the descriptor's
+`__get__` makes it). A `CALL_EX` of a native with a trace body and no probe, a `*` pack of at
+most three items the trace reads and no `**` pack, calls the trace body with the items, as a
+`CALL` does. `__slots__` fields of `Instance` receivers (`LOAD_ATTR_SLOT`/
 `STORE_ATTR_SLOT` with an `Instance` plan) are `IREF obj, capacity + field` behind a capacity
 guard (`hdr.aux & 0xff`); a store into an allocation of the trace stays `CALLG` (the sink
 pass replays `IREF` stores as inline values). `BUILD_LIST` is a guarded `NEWLIST` with
