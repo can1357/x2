@@ -740,8 +740,9 @@ fn binary32_arithmetic_matches_rounded_double_arithmetic() {
     }
     for (a, b) in pairs {
         let frame = [int(1), u64::from(a), u64::from(b)];
-        check(&mut machine, &text, &frame);
         let exit = interpret(&ir, &frame);
+        let (exitno, words) = machine.run(&ir, &frame);
+        assert_eq!(exitno, exit.snapno, "exit for {a:#010x}, {b:#010x}");
         let slot = |n: u32| exit.slots.iter().find(|s| s.slot == n).expect("restored").bits;
         for n in (4..16).step_by(2) {
             // The operands of the `f32` operation, in order (`0032` swaps them, its left one
@@ -751,18 +752,20 @@ fn binary32_arithmetic_matches_rounded_double_arithmetic() {
                 14 => (b | if nan32(b) { 0x0040_0000 } else { 0 }, a),
                 _ => (a, b),
             };
-            // On arm64 a signaling right operand wins over a quiet left one; widening quieted
-            // it in the double operation (jit-ir.md §2): only the NaN is certain.
-            let corner = cfg!(target_arch = "aarch64")
-                && nan32(left)
-                && left & 0x0040_0000 != 0
-                && nan32(right)
-                && right & 0x0040_0000 == 0
-                && (left ^ right) >> 31 != 0;
-            if corner {
+            // Of two NaN operands of different signs, which one's sign propagates is the
+            // host's choice (jit-ir.md §2): a signaling one wins on arm64, where widening
+            // quieted it in the double operation; x86-64 takes the first source, of operands
+            // the backend may have swapped; the interpreter's compiled arithmetic may commute
+            // too. Only the NaN is certain.
+            if nan32(left) && nan32(right) && (left ^ right) >> 31 != 0 {
                 let nan = |bits: u64| f64::from_bits(bits).is_nan();
-                assert!(nan(slot(n)) && nan(slot(n + 1)), "slot {n} for {a:#010x}, {b:#010x}");
+                for bits in [slot(n), slot(n + 1), words[n as usize], words[n as usize + 1]] {
+                    assert!(nan(bits), "slot {n} for {a:#010x}, {b:#010x}");
+                }
             } else {
+                for m in [n, n + 1] {
+                    assert_eq!(words[m as usize], slot(m), "machine slot {m} for {a:#010x}, {b:#010x}");
+                }
                 assert_eq!(slot(n), slot(n + 1), "slot {n} for {a:#010x}, {b:#010x}");
             }
         }

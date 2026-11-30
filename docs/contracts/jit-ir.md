@@ -123,9 +123,11 @@ Rules:
   through `XSTORE` passes a `val` (the recorder `BOX`es it). `F64`/`F32` helper arguments are
   raw IEEE values. So reading arbitrary bytes as a tagged `Value` is never possible, and every
   boxed float matches the interpreter's; with two NaN operands of different signs the
-  propagated sign may differ from the interpreter's (a signaling operand takes precedence on
-  arm64), and so may that of an `f32` operation narrowed from `FPMATH f32` (§3.2), whose raw
-  binary32 operands were not quieted by widening. Debug builds check the rule per trace: `verify::verify_flt_uses` gives every use of
+  propagated sign may differ from the interpreter's (the host decides: a signaling operand
+  takes precedence on arm64, x86-64 takes the first source of operands the backend may swap
+  for a commutative operation, and the interpreter's compiled arithmetic may commute too), and
+  so may that of an `f32` operation narrowed from `FPMATH f32` (§3.2), whose raw binary32
+  operands were not quieted by widening. Debug builds check the rule per trace: `verify::verify_flt_uses` gives every use of
   a `flt` a kind (numeric, canonical, raw: `ir::nan::uses`), and the assembler checks that each
   canonical use of a `flt` that may hold a payload asked `Asm::boxes_payload`.
   The reference interpreter applies the `from_f64` rule to every `flt` result (one of the
@@ -402,8 +404,8 @@ sqrt`, into `CONV f32→flt (op.f32 a' b')` when `a` and `b` are binary32 values
 read again as an `f32` `XLOAD` (only when nothing that may write memory follows the original
 load), or a `KFLT` exact in binary32 (`CONV flt→f32` of it, loop-invariant). Rounding the
 double result of these operations on binary32 operands is the binary32 operation (53 ≥ 2·24 +
-2 bits), overflow, subnormals and signed zeros included; the operand order is kept, so the
-same operand's NaN propagates (but see the signaling NaN note in §2). `FPMATH f32` of a value
+2 bits), overflow, subnormals and signed zeros included; the operand order is kept (which of
+two NaN operands propagates: §2). `FPMATH f32` of a value
 widened from binary32 (`F32UNPACK`, `CONV f32→flt`) is that value.
 
 ### 3.3 Semantics the reference interpreter fixes
