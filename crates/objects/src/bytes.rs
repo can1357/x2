@@ -103,6 +103,7 @@ impl View {
         }
     }
 
+    #[inline]
     fn exact(rt: &Rt, value: Value) -> Option<Self> {
         let view = Self::of(value)?;
         rt.is_exact(value, view.builtin()).then_some(view)

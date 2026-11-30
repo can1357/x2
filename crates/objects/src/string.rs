@@ -564,6 +564,7 @@ const fn width_for(maximum: u32) -> usize {
 }
 
 /// Allocation size for `length` code units of `width` bytes, or `MemoryError` if too large.
+#[inline]
 fn storage_size(rt: &mut Rt, length: usize, width: usize) -> PyResult<usize> {
     length
         .checked_add(1)
