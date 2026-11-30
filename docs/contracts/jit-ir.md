@@ -1815,6 +1815,14 @@ instances whose class has a version take the collection leaves of the base class
 exact guard of that class.
 An uncontended native lock returns its cached bound exit and `True` to the `WITH_ENTER`
 window; contention and exceptional exits use the ordinary context-manager protocol.
+A manager whose type's `__enter__` (arity 1) and `__exit__` are plain Python methods enters
+as the interpreter does (`vm::dunder::start_with_enter`): its type version guarded, the bound
+exit a `NEWMETHOD` (sinkable), then `__enter__` inlined in a `CONT_WITH_ENTER` frame keeping
+the exit in its saved word, whose `RETURN` writes the exit and the result to the window. On
+the normal edge a bound Python exit `vm::dunder::exit_params` accepts is inlined as the
+interpreter's `PY` frame, with `(self, None, None, None)` (a packing exit's `*args` a
+sinkable `NEWTUPLE`); the exceptional edge stays `CALLG`. A `with` whose method cannot be
+inlined ends the trace before the instruction, as a call does (jit.md §15).
 The call whitelist (`len`, `abs`, `min`/`max` of two ints or two
 floats, `isinstance` true by the MRO for a class whose metaclass is `type`, `math.sqrt/sin/
 cos/floor`, `range(...)`, `list.append`) behind a callee identity guard. A Python callee aborts

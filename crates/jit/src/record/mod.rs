@@ -412,6 +412,9 @@ const CONTEXT_SAVED_SLOTS: usize = 1;
 /// Saved words a `CONT_FILTER` frame keeps below its header (the item the predicate tests).
 const FILTER_SAVED_SLOTS: usize = 1;
 
+/// Saved words a `CONT_WITH_ENTER` frame keeps below its header (the bound `__exit__`).
+const WITH_ENTER_SAVED_SLOTS: usize = 1;
+
 /// The `map`/`filter` step an inlined frame's function runs for (`vm::dunder::iter_call`):
 /// the interpreter's `CONT_MAP` or `CONT_FILTER` frame above the loop's `ITER_NEXT`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -514,6 +517,15 @@ pub enum AboveResult {
         dst: usize,
         /// The frame's `FrameInfo` flags.
         flags: u16,
+    },
+    /// A context manager's Python `__enter__` (`vm::dunder::start_with_enter`): a
+    /// `CONT_WITH_ENTER` frame keeping the bound `__exit__` in its saved word; its `RETURN`
+    /// writes the exit to `dst` and its result to `dst + 1`.
+    WithEnter {
+        /// The `WITH_ENTER`'s A.
+        dst: usize,
+        /// The bound `__exit__`.
+        exit: IrRef,
     },
 }
 
@@ -631,6 +643,9 @@ struct InlineFrame {
     /// `RETURN` give `{ value, done }`, rather than by a stepping call
     /// (`resume_from_call`) or another consumer.
     js_next: bool,
+    /// A context manager's `__enter__` (`CONT_WITH_ENTER`): its saved word is the bound
+    /// `__exit__`, which its `RETURN` writes with the result.
+    with_enter: bool,
 }
 
 impl InlineFrame {
@@ -664,6 +679,8 @@ impl InlineFrame {
             }
         } else if let Some(flags) = self.emit {
             flags | FRAME_CONT
+        } else if self.with_enter {
+            vm::frame::CONT_WITH_ENTER | FRAME_CONT
         } else {
             0
         }
@@ -679,6 +696,8 @@ impl InlineFrame {
             CONTEXT_SAVED_SLOTS
         } else if matches!(self.iter_call, Some(IterCallKind::Filter)) {
             FILTER_SAVED_SLOTS
+        } else if self.with_enter {
+            WITH_ENTER_SAVED_SLOTS
         } else {
             0
         }
@@ -687,7 +706,7 @@ impl InlineFrame {
     /// True for a frame whose return or unwinding the interpreter continues as a plain call's
     /// (no `Context.run` exit, no `map`/`filter` step): one a call link's tail may write.
     const fn plain_return(&self) -> bool {
-        !self.context && self.iter_call.is_none() && self.emit.is_none()
+        !self.context && self.iter_call.is_none() && self.emit.is_none() && !self.with_enter
     }
 }
 
@@ -1269,6 +1288,7 @@ impl Recorder {
             let discard = frame.flags == vm::frame::CONT_DISCARD | FRAME_CONT;
             // Any other continuation frame of the recorder's is an operator's (`CONT_OPERATOR`).
             let context = frame.flags == vm::frame::CONT_CONTEXT | FRAME_CONT;
+            let with_enter = frame.flags == vm::frame::CONT_WITH_ENTER | FRAME_CONT;
             let iter_call = if frame.flags == vm::frame::CONT_MAP | FRAME_CONT {
                 Some(IterCallKind::Map)
             } else if frame.flags == vm::frame::CONT_FILTER | FRAME_CONT {
@@ -1280,9 +1300,19 @@ impl Recorder {
                 && vm::frame::cont_id(frame.flags & !FRAME_CONT) == vm::frame::CONT_EMIT
                 && frame.flags & vm::frame::CONT_EMIT_LISTENERS == 0)
                 .then_some(frame.flags & !FRAME_CONT);
-            let other = frame.flags & FRAME_CONT != 0 && !context && iter_call.is_none() && emit.is_none();
+            let other = frame.flags & FRAME_CONT != 0
+                && !context
+                && !with_enter
+                && iter_call.is_none()
+                && emit.is_none();
             let operator = (other && !init && !js_new && !discard).then_some(frame.flags & !FRAME_CONT);
-            let known = init || js_new || discard || operator.is_some() || iter_call.is_some() || emit.is_some();
+            let known = init
+                || js_new
+                || discard
+                || with_enter
+                || operator.is_some()
+                || iter_call.is_some()
+                || emit.is_some();
             if frame.flags != 0 && !known {
                 return Err(Abort("side trace in a continuation frame"));
             }
@@ -1365,6 +1395,7 @@ impl Recorder {
                 iter_call,
                 emit,
                 js_next: false,
+                with_enter,
             });
             self.code = code;
             self.baseslot = base_slot;
@@ -1549,6 +1580,7 @@ impl Recorder {
                 // As the parent recorded it: a method call resumes a JS generator only
                 // through `g.next()` (a stepping call takes Python generators).
                 js_next: consumer.op == Op::CALL_METHOD && code.has_flags(CodeFlags::JS),
+                with_enter: false,
             });
             // The parent's exit raised the image top only to the extent at this body's
             // suspension: every slot from there up is dead and gets `None` (as
@@ -2423,6 +2455,7 @@ impl Recorder {
             iter_call: None,
             emit: None,
             js_next,
+            with_enter: false,
         });
         self.code = code;
         self.baseslot = base_slot;
@@ -2938,9 +2971,14 @@ impl Recorder {
             Binding::Above(_, AboveResult::Emit { flags, .. }) => Some(flags),
             _ => None,
         };
+        let with_enter = match binding {
+            Binding::Above(_, AboveResult::WithEnter { exit, .. }) => Some(exit),
+            _ => None,
+        };
         let plain = context.is_none()
             && iter_call.is_none()
             && emit.is_none()
+            && with_enter.is_none()
             && self.frames.iter().all(InlineFrame::plain_return);
         if !plain && (refused || active > 0 || has_loops) {
             // A link's tail writes plain frame markers, not a `CONT_CONTEXT`, `CONT_MAP` or
@@ -2972,7 +3010,8 @@ impl Recorder {
                 | AboveResult::Operator { dst: slot, .. }
                 | AboveResult::Context { dst: slot, .. }
                 | AboveResult::IterCall { dst: slot, .. }
-                | AboveResult::Emit { dst: slot, .. },
+                | AboveResult::Emit { dst: slot, .. }
+                | AboveResult::WithEnter { dst: slot, .. },
             ) => slot,
         };
         let operator = match binding {
@@ -2999,6 +3038,8 @@ impl Recorder {
                     CONTEXT_SAVED_SLOTS
                 } else if iter_call == Some(IterCallKind::Filter) {
                     FILTER_SAVED_SLOTS
+                } else if with_enter.is_some() {
+                    WITH_ENTER_SAVED_SLOTS
                 } else {
                     0
                 };
@@ -3038,6 +3079,7 @@ impl Recorder {
             iter_call,
             emit,
             js_next: false,
+            with_enter: with_enter.is_some(),
         });
         self.code = code;
         self.baseslot = base_slot;
@@ -3062,6 +3104,10 @@ impl Recorder {
                 base_slot - FRAME_HEADER_SLOTS - CONTEXT_SAVED_SLOTS,
                 previous,
             );
+        }
+        if let Some(exit) = with_enter {
+            // The bound `__exit__`, kept below the header for the continuation.
+            self.put(base_slot - FRAME_HEADER_SLOTS - WITH_ENTER_SAVED_SLOTS, exit);
         }
         if let (Some(IterCallKind::Filter), Binding::Above(&[item], _)) = (iter_call, binding) {
             // The item the predicate tests, kept below the header for the continuation.
@@ -4062,10 +4108,18 @@ impl Recorder {
             return Step::Stop(End::Abort(Abort("left the loop")));
         }
         if !inlined {
-            // (A `SEND` the trace cannot record ends the trace before it as a call does.)
+            // (A `SEND` the trace cannot record ends the trace before it as a call does, and so
+            // does a `with` whose Python `__enter__` or `__exit__` cannot be inlined.)
             self.call_insn = matches!(
                 insn.op,
-                Op::CALL | Op::CALL_KW | Op::CALL_METHOD | Op::CALL_EX | Op::ITER_NEXT | Op::SEND
+                Op::CALL
+                    | Op::CALL_KW
+                    | Op::CALL_METHOD
+                    | Op::CALL_EX
+                    | Op::ITER_NEXT
+                    | Op::SEND
+                    | Op::WITH_ENTER
+                    | Op::WITH_EXIT
             )
             .then_some(insn);
         }
@@ -5674,6 +5728,24 @@ impl Recorder {
         } else {
             Some(value)
         };
+        // An `__enter__`'s exit, its saved word, goes to the `WITH_ENTER`'s A with the result.
+        // (A frame a side trace starts in has it in memory, where the parent's exit wrote it.)
+        let entered = self.frames.last().filter(|frame| frame.with_enter).map(|frame| frame.seeded);
+        let entered_exit = match entered {
+            Some(seeded) => {
+                let saved = self.baseslot - FRAME_HEADER_SLOTS - WITH_ENTER_SAVED_SLOTS;
+                let known = self.slots.get(saved).copied().filter(|&r| r != IrRef::NONE_OPERAND);
+                Some(match known {
+                    Some(exit) => exit,
+                    None if seeded => {
+                        let lit = self.load_literal(saved)?;
+                        self.emit(IrOp::SLOAD, IrType::VAL, lit, 0)?
+                    }
+                    None => return Err(Abort("with frame without its saved word")),
+                })
+            }
+            None => None,
+        };
         let frame = self.frames.pop().ok_or(Abort("loop frame left"))?;
         self.code = frame.caller_code;
         self.live = frame.caller_live;
@@ -5682,6 +5754,10 @@ impl Recorder {
         self.last = frame.caller_last;
         self.slots.truncate(frame.base_slot);
         match value {
+            Some(value) if let Some(exit) = entered_exit => {
+                self.set(usize::from(frame.ret_dst), exit);
+                self.set(usize::from(frame.ret_dst) + 1, value);
+            }
             Some(value) if !frame.discard => self.set(usize::from(frame.ret_dst), value),
             Some(_) => {}
             // A rejected `filter` item: the interpreter runs the `ITER_NEXT` again, which is

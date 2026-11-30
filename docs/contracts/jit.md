@@ -2816,8 +2816,9 @@ Owners:
 - The tail is a plain tail exit (a fast exit block). `compile.rs` records it as
   `Trace::tail` and `cont` as `Trace::stitch`.
 - A call inside an inlined frame that cannot be inlined rolls the recording back to the
-  outermost call and stitches there. The nested-activation helper remains only where no
-  outermost stitch is possible, and never twice per iteration.
+  outermost call and stitches there. The outermost call may be a `WITH_ENTER` or `WITH_EXIT`
+  whose Python `__enter__` or `__exit__` the trace inlines (jit-ir.md). The nested-activation
+  helper remains only where no outermost stitch is possible, and never twice per iteration.
 
 **Arming.** When the stitch trace's tail exit has been taken `hotexit` times, the engine
 patches `JSTITCH` (`JLOOP + 2`, `AnchorKind::Stitch`) over `cont` (`Engine::arm_stitch`). The

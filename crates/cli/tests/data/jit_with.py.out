@@ -1,0 +1,19 @@
+mixed 212425.75 157 [('enter', 'mixed', 64), ('exit', (None, None, None), 'mixed'), ('enter', 'mixed', 64)] [('rest', 'ZeroDivisionError', 'ZeroDivisionError', 'traceback'), ('rest', 'ZeroDivisionError', 'ZeroDivisionError', 'traceback')]
+Traceback (most recent call last):
+  File "FILE", line 98, in failing
+    with Failing() if i % 3 == 0 else ExitRaises():
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "FILE", line 91, in __exit__
+    raise KeyError("exit fails")
+KeyError: 'exit fails'
+Traceback (most recent call last):
+  File "FILE", line 98, in failing
+    with Failing() if i % 3 == 0 else ExitRaises():
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "FILE", line 80, in __enter__
+    raise LookupError("enter fails")
+LookupError: enter fails
+failing 30300
+library 4800 0 1200
+locked (2001000, False)
+lock family ([(True, False, True, 'release unlocked lock', 2, False, False, 0), (True, False, True, 'release unlocked lock', 2, False, False, 0), (True, False, True, 'release unlocked lock', 2, False, False, 0), (True, False, True, 'release unlocked lock', 2, False, False, 0)], False, False)

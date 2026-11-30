@@ -33,6 +33,7 @@ use objects::dict::{self, Dict};
 use objects::string::{self, Str};
 use objects::tuple::{self, Tuple};
 use objects::{BuiltinType, Gc, Name, Rt, Slot, Type, TypeFlags, float, list, mro, set};
+use vm::dunder::ExitParams;
 use vm::function::{Function, NO_FAST_ARITY};
 use vm::generator::{AnyGen, GenKind};
 use vm::module::{self, Module};
@@ -963,6 +964,8 @@ pub(super) fn emit_native_len(rec: &mut Recorder, slot: usize, len: Value) -> Re
 }
 
 /// Enters an exact lock without a Python frame; contention takes the ordinary `with` path.
+/// A manager whose `__enter__` and `__exit__` are plain Python methods enters through
+/// [`with_enter_python`].
 pub(super) fn with_enter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     let slot = insn.d as usize;
     if runtime(rec)
@@ -971,6 +974,9 @@ pub(super) fn with_enter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         .get()
         .is_none()
     {
+        if with_enter_python(rec, insn)? {
+            return Ok(());
+        }
         return generic::callg(rec, insn);
     }
     let manager = value_ref(rec, slot)?;
@@ -982,19 +988,106 @@ pub(super) fn with_enter(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     Ok(())
 }
 
-/// Runs an opted-in native exit on the normal (non-exceptional) `with` edge.
+/// `WITH_ENTER` on a manager whose type's `__enter__` (arity 1) and `__exit__` are plain
+/// Python methods, as the interpreter runs it (`vm::dunder::start_with_enter`): the type's
+/// version guarded (which fixes both slots), `__exit__` bound first (a `NEWMETHOD`, which a
+/// `WITH_EXIT` of it sees through and exits rebuild), then `__enter__` inlined in the
+/// interpreter's `CONT_WITH_ENTER` frame keeping the bound exit in its saved word
+/// ([`AboveResult::WithEnter`]). `Ok(false)`, with nothing emitted, for any other manager.
+fn with_enter_python(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
+    let slot = insn.d as usize;
+    let manager = rec.value(slot);
+    let rt = runtime(rec);
+    if manager.kind() != Kind::Obj || rt.heap().alloc_observed() {
+        return Ok(false);
+    }
+    let Some(enter) = vm::dunder::python_method(rt, manager, Slot::Enter, 1)
+        .filter(|enter| plain_parameters(*enter, 1))
+    else {
+        return Ok(false);
+    };
+    let Some(exit) = objects::slots::python_slot(rt, rt.type_of(manager), Slot::Exit) else {
+        return Ok(false);
+    };
+    if Gc::<Function>::exact(exit.function).is_none() {
+        return Ok(false);
+    }
+    let enter = enter.value(rt);
+    let receiver = value_ref(rec, slot)?;
+    let receiver = operand_guard(rec, OperandRef { value: manager, r: receiver })?;
+    let exit = rec.kobj(exit.function)?;
+    helpers::guard_unobserved_allocs(rec)?;
+    let bound = rec.emit(IrOp::NEWMETHOD, IrType::OBJ.guarded(), exit.0, receiver.0)?;
+    rec.push_above_frame(enter, &[receiver], AboveResult::WithEnter { dst: insn.a, exit: bound })?;
+    Ok(true)
+}
+
+/// Runs an opted-in native exit on the normal (non-exceptional) `with` edge; a bound plain
+/// Python `__exit__` of arity 4 is inlined there ([`with_exit_python`]). The exceptional
+/// edge stays the interpreter's.
 pub(super) fn with_exit(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
-    if !rec.value(insn.c).is_none() || !may_trace_native(rec, rec.value(insn.b)) {
+    if !rec.value(insn.c).is_none() {
+        return generic::callg(rec, insn);
+    }
+    let python = python_exit(rec.value(insn.b));
+    if python.is_none() && !may_trace_native(rec, rec.value(insn.b)) {
         return generic::callg(rec, insn);
     }
     let exception = value_ref(rec, insn.c)?;
     let exception = rec.boxed(exception)?;
     let none = kval(rec, Value::NONE)?;
     rec.guard(IrOp::EQ, exception, none)?;
+    if let Some((method, params)) = python {
+        return with_exit_python(rec, insn, method, params, none);
+    }
     let exit = value_ref(rec, insn.b)?;
     let result = trace_native(rec, exit, IrRef::NONE, &[IrRef::NONE; 3])?;
     rec.set(insn.a, result);
     Ok(())
+}
+
+/// The bound method `exit` and how its frame binds the arguments when the interpreter's
+/// `WITH_EXIT` runs it as a frame (`vm::dunder::start_with_exit`): a method of an exact
+/// Python function [`vm::dunder::exit_params`] accepts.
+fn python_exit(exit: Value) -> Option<(Gc<BoundMethod>, ExitParams)> {
+    let method = Gc::<BoundMethod>::downcast(exit)?;
+    let function = Gc::<Function>::exact(method.function())?;
+    let params = vm::dunder::exit_params(function)?;
+    let count = match params {
+        ExitParams::Exact => 4,
+        ExitParams::Packed(positional) => positional + 1,
+    };
+    plain_parameters(function, count).then_some((method, params))
+}
+
+/// True when `function`'s frame binds exactly `nargs` positional parameters from its window
+/// (no `*args`, `**kwargs` or generator), which an inlined frame above the caller's top needs.
+fn plain_parameters(function: Gc<Function>, nargs: usize) -> bool {
+    let code = function.code();
+    !code.is_resumable() && code.param_base() == 0 && code.param_count() == nargs
+}
+
+/// `WITH_EXIT` of the bound Python `__exit__` `method` on the normal edge (its exception
+/// context guarded `None`): the method's function and receiver guarded or seen through
+/// ([`method_receiver`]), then its function inlined with `(receiver, None, None, None)` as
+/// the interpreter's frame writing the raw result to A; a packing `__exit__` gets the values
+/// past its positional parameters as its `*args` tuple (a sinkable `NEWTUPLE`).
+fn with_exit_python(
+    rec: &mut Recorder,
+    insn: &Insn,
+    method: Gc<BoundMethod>,
+    params: ExitParams,
+    none: IrRef,
+) -> RecResult<()> {
+    let receiver = method_receiver(rec, insn.b, method)?;
+    let receiver = rec.boxed(receiver)?;
+    let mut args = vec![receiver, none, none, none];
+    if let ExitParams::Packed(positional) = params {
+        let rest = access::new_tuple(rec, &args[positional..])?;
+        args.truncate(positional);
+        args.push(rest);
+    }
+    rec.push_above_frame(method.function(), &args, AboveResult::Write(insn.a))
 }
 
 fn trace_call(

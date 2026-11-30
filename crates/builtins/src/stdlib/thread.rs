@@ -460,6 +460,67 @@ fn trace_lock_exit(
     (args.len() == 3 && names.is_none()).then(|| release(rt, this))
 }
 
+/// The trace body of `acquire` and `__enter__` (no arguments, or a `bool` `blocking`): takes
+/// a free lock (an `RLock` its thread owns, too) or, without blocking, reports that it could
+/// not; a blocking call on a held lock, which waits, declines before any effect.
+fn trace_acquire(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+    let blocking = match *args {
+        [] => true,
+        [flag] if flag == Value::TRUE || flag == Value::FALSE => flag == Value::TRUE,
+        _ => return None,
+    };
+    if !names.is_none() {
+        return None;
+    }
+    let recursive = reentrant(rt, this);
+    match try_take(rt, this, recursive) {
+        Ok(true) => Some(Ok(Value::TRUE)),
+        // A failed non-blocking take leaves the lock held: `take`'s hand-over of a wake-up
+        // (`pass_on`) does nothing then.
+        Ok(false) if !blocking => Some(Ok(Value::FALSE)),
+        Ok(false) => None,
+        Err(raised) => Some(Err(raised)),
+    }
+}
+
+/// The trace body of a lock method without arguments that never waits (`release`, `locked`,
+/// `_is_owned`, `_recursion_count`, `_release_save`): the method itself.
+macro_rules! trace_no_args {
+    ($name:ident, $method:ident) => {
+        #[doc = concat!("The trace body of [`", stringify!($method), "`].")]
+        fn $name(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
+            (args.is_empty() && names.is_none()).then(|| $method(rt, this))
+        }
+    };
+}
+
+trace_no_args!(trace_release, release);
+trace_no_args!(trace_locked, locked);
+trace_no_args!(trace_is_owned, is_owned);
+trace_no_args!(trace_recursion_count, recursion_count);
+trace_no_args!(trace_release_save, release_save);
+
+/// The trace body of `_acquire_restore` on a free lock with an exact `(count, owner)` tuple
+/// of non-negative small ints (what `_release_save` made); anything else declines (a held
+/// lock waits, another state converts through `tuple()`).
+fn trace_acquire_restore(
+    rt: &mut Rt,
+    this: Value,
+    args: &[Value],
+    names: Value,
+) -> Option<PyResult<Value>> {
+    let [state] = *args else { return None };
+    let state = Gc::<tuple::Tuple>::exact(state).filter(|_| names.is_none())?;
+    let [saved_count, saved_owner] = *tuple::as_slice(&state) else { return None };
+    let small = |value: Value| value.is_int() && value.as_int() >= 0;
+    if count(rt, this) != 0 || !small(saved_count) || !small(saved_owner) {
+        return None;
+    }
+    set(rt, this, COUNT, saved_count);
+    set(rt, this, OWNER, saved_owner);
+    Some(Ok(Value::NONE))
+}
+
 fn lock_repr(rt: &mut Rt, this: Value) -> PyResult<Value> {
     let status = if count(rt, this) == 0 {
         "unlocked"
@@ -1365,15 +1426,17 @@ fn excepthook(rt: &mut Rt, _: Value, value: Value) -> PyResult<Value> {
 
 static LOCK_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(lock_new)),
-    MethodDef::method("acquire", NativeFn::Keywords(acquire)).with_doc(
-        "Lock the lock. Without argument, this blocks if the lock is already locked (even by the same thread), waiting for another thread to release the lock, and return True once the lock is acquired. With an argument, this will only block if the argument is true, and the return value reflects whether the lock is acquired. The blocking operation is interruptible.",
-    ),
-    MethodDef::method("acquire_lock", NativeFn::Keywords(acquire)),
-    MethodDef::method("release", NativeFn::NoArgs(release)),
-    MethodDef::method("release_lock", NativeFn::NoArgs(release)),
-    MethodDef::method("locked", NativeFn::NoArgs(locked)),
-    MethodDef::method("locked_lock", NativeFn::NoArgs(locked)),
-    MethodDef::method("__enter__", NativeFn::Keywords(acquire)),
+    MethodDef::method("acquire", NativeFn::Keywords(acquire))
+        .with_doc(
+            "Lock the lock. Without argument, this blocks if the lock is already locked (even by the same thread), waiting for another thread to release the lock, and return True once the lock is acquired. With an argument, this will only block if the argument is true, and the return value reflects whether the lock is acquired. The blocking operation is interruptible.",
+        )
+        .with_trace(trace_acquire),
+    MethodDef::method("acquire_lock", NativeFn::Keywords(acquire)).with_trace(trace_acquire),
+    MethodDef::method("release", NativeFn::NoArgs(release)).with_trace(trace_release),
+    MethodDef::method("release_lock", NativeFn::NoArgs(release)).with_trace(trace_release),
+    MethodDef::method("locked", NativeFn::NoArgs(locked)).with_trace(trace_locked),
+    MethodDef::method("locked_lock", NativeFn::NoArgs(locked)).with_trace(trace_locked),
+    MethodDef::method("__enter__", NativeFn::Keywords(acquire)).with_trace(trace_acquire),
     MethodDef::method(
         "__exit__",
         NativeFn::Positional {
@@ -1389,10 +1452,10 @@ static LOCK_METHODS: &[MethodDef] = &[
 
 static RLOCK_METHODS: &[MethodDef] = &[
     MethodDef::new(NativeFn::Keywords(lock_new)),
-    MethodDef::method("acquire", NativeFn::Keywords(acquire)),
-    MethodDef::method("release", NativeFn::NoArgs(release)),
-    MethodDef::method("locked", NativeFn::NoArgs(locked)),
-    MethodDef::method("__enter__", NativeFn::Keywords(acquire)),
+    MethodDef::method("acquire", NativeFn::Keywords(acquire)).with_trace(trace_acquire),
+    MethodDef::method("release", NativeFn::NoArgs(release)).with_trace(trace_release),
+    MethodDef::method("locked", NativeFn::NoArgs(locked)).with_trace(trace_locked),
+    MethodDef::method("__enter__", NativeFn::Keywords(acquire)).with_trace(trace_acquire),
     MethodDef::method(
         "__exit__",
         NativeFn::Positional {
@@ -1403,10 +1466,13 @@ static RLOCK_METHODS: &[MethodDef] = &[
     )
     .with_trace(trace_lock_exit),
     MethodDef::method("__repr__", NativeFn::NoArgs(lock_repr)),
-    MethodDef::method("_is_owned", NativeFn::NoArgs(is_owned)),
-    MethodDef::method("_recursion_count", NativeFn::NoArgs(recursion_count)),
-    MethodDef::method("_release_save", NativeFn::NoArgs(release_save)),
-    MethodDef::method("_acquire_restore", NativeFn::OneArg(acquire_restore)),
+    MethodDef::method("_is_owned", NativeFn::NoArgs(is_owned)).with_trace(trace_is_owned),
+    MethodDef::method("_recursion_count", NativeFn::NoArgs(recursion_count))
+        .with_trace(trace_recursion_count),
+    MethodDef::method("_release_save", NativeFn::NoArgs(release_save))
+        .with_trace(trace_release_save),
+    MethodDef::method("_acquire_restore", NativeFn::OneArg(acquire_restore))
+        .with_trace(trace_acquire_restore),
     MethodDef::method("_at_fork_reinit", NativeFn::NoArgs(at_fork_reinit)),
 ];
 

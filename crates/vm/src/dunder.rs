@@ -71,6 +71,7 @@
 use abi::{
     BranchSense, CmpFlags, CmpOp, Ctl, FrameInfo, FrameRet, Kind, ObjKind, St, Thread, Value, Wide,
 };
+use compiler::CodeFlags;
 use objects::compare::{self, RichOp};
 use objects::descr::BoundMethod;
 use objects::number::{self, OperandCall, OperandStage, OperatorForm};
@@ -779,10 +780,46 @@ unsafe fn with_enter_frame(st: &mut St, o: impl Operands, manager: Value, dst: u
     Ctl::Next
 }
 
-/// Starts `WITH_EXIT` when `exit` is a bound plain Python method of arity 4.
+/// How a frame of a bound plain Python `__exit__` takes `WITH_EXIT`'s four arguments
+/// `(receiver, type, exception, traceback)` ([`exit_params`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExitParams {
+    /// Positional arity 4: one parameter each.
+    Exact,
+    /// The first `n` (0 to 4) positional parameters, the rest packed into its `*args` tuple
+    /// (`def __exit__(self, *exc)`).
+    Packed(usize),
+}
+
+/// How `WITH_EXIT` binds a frame of `function` (a bound `__exit__`'s), or `None` when the
+/// call runs natively: positional arity 4, or at most four positional parameters, a `*args`
+/// and nothing else (no keyword-only parameters, no `**kwargs`, not resumable, not
+/// JavaScript), whose binding then needs no defaults and no binder.
+pub fn exit_params(function: Gc<Function>) -> Option<ExitParams> {
+    const BLOCKING: u32 = CodeFlags::GENERATOR.bits()
+        | CodeFlags::COROUTINE.bits()
+        | CodeFlags::ASYNC_GENERATOR.bits()
+        | CodeFlags::JS.bits()
+        | CodeFlags::VARKEYWORDS.bits();
+    if usize::from(function.positional_arity()) == 4 {
+        return Some(ExitParams::Exact);
+    }
+    let code = function.code();
+    let positional = code.argcount();
+    let packs = code.has_flags(CodeFlags::VARARGS)
+        && code.flags() & BLOCKING == 0
+        && code.kwonly() == 0
+        && code.param_base() == 0
+        && positional <= 4
+        && code.param_count() == positional + 1;
+    packs.then_some(ExitParams::Packed(positional))
+}
+
+/// Starts `WITH_EXIT` when `exit` is a bound plain Python method [`exit_params`] binds.
 ///
 /// Pushes it with `(receiver, type, exception, traceback)` (three `None`s without an
-/// exception) as a frame writing its raw result to `R[dst]`. `None` when the call must run
+/// exception; the arguments past a packing function's positional parameters in its `*args`
+/// tuple) as a frame writing its raw result to `R[dst]`. `None` when the call must run
 /// natively.
 ///
 /// # Safety
@@ -796,11 +833,9 @@ pub unsafe fn start_with_exit(
 ) -> Option<Ctl> {
     let bound = Gc::<BoundMethod>::downcast(exit)?;
     let function = Gc::<Function>::exact(bound.function())?;
-    if usize::from(function.positional_arity()) != 4 {
-        return None;
-    }
+    let params = exit_params(function)?;
     let receiver = bound.receiver();
-    if exception.is_none() {
+    if exception.is_none() && params == ExitParams::Exact {
         let args = [receiver, Value::NONE, Value::NONE, Value::NONE];
         // SAFETY: exact arity 4; caller contract.
         let pushed =
@@ -808,11 +843,11 @@ pub unsafe fn start_with_exit(
         return Some(pushed);
     }
     // SAFETY: caller contract.
-    Some(unsafe { with_exit_frame(st, o, function, receiver, exception, dst) })
+    Some(unsafe { with_exit_frame(st, o, function, params, receiver, exception, dst) })
 }
 
-/// [`start_with_exit`] with an exception: reads its traceback (as `exc::exit_with` does), then
-/// pushes the frame.
+/// [`start_with_exit`] with an exception or a packing `__exit__`: reads the traceback (as
+/// `exc::exit_with` does) and packs the `*args` tuple, then pushes the frame.
 ///
 /// # Safety
 /// As [`start_with_exit`].
@@ -820,17 +855,38 @@ unsafe fn with_exit_frame(
     st: &mut St,
     o: impl Operands,
     function: Gc<Function>,
+    params: ExitParams,
     receiver: Value,
     exception: Value,
     dst: usize,
 ) -> Ctl {
-    let traceback = slow!(st, o, exit_traceback(st.th, exception));
-    // SAFETY: caller contract.
-    let rt = unsafe { probe(st) };
-    let class = rt.type_of(exception).value(rt);
-    let args = [receiver, class, exception, traceback];
-    // SAFETY: exact arity 4; caller contract.
-    unsafe { frame::enter_py_above(st, o, function, &args, AfterCall::Write(dst)) }
+    let args = if exception.is_none() {
+        [receiver, Value::NONE, Value::NONE, Value::NONE]
+    } else {
+        let traceback = slow!(st, o, exit_traceback(st.th, exception));
+        // SAFETY: caller contract.
+        let rt = unsafe { probe(st) };
+        let class = rt.type_of(exception).value(rt);
+        [receiver, class, exception, traceback]
+    };
+    let positional = match params {
+        ExitParams::Exact => 4,
+        ExitParams::Packed(positional) => positional,
+    };
+    let mut bound = [Value::NONE; 5];
+    bound[..positional].copy_from_slice(&args[..positional]);
+    let mut count = positional;
+    if let ExitParams::Packed(_) = params {
+        // The packed values stay reachable while the tuple is made: the receiver through the
+        // bound exit in `R[B]`, the class and the traceback through the exception in `R[C]`
+        // (the collector never moves an object).
+        let rest = &args[positional..];
+        bound[count] = slow!(st, o, pack_exit_rest(st.th, rest.as_ptr(), rest.len()));
+        count += 1;
+    }
+    // SAFETY: the values bind the function's parameters in order ([`exit_params`]); caller
+    // contract.
+    unsafe { frame::enter_py_above(st, o, function, &bound[..count], AfterCall::Write(dst)) }
 }
 
 /// The continuation of a returning `CONT` frame other than `CONT_INIT` and `CONT_DISCARD`:
@@ -1095,4 +1151,19 @@ unsafe extern "C" fn exit_traceback(th: *mut Thread, exception: Value) -> u64 {
     // SAFETY: caller contract.
     let rt = unsafe { Rt::from_thread(th) };
     to_abi(exception_field(rt, exception, Name::Traceback))
+}
+
+/// The `*args` tuple of a packing `__exit__` ([`ExitParams::Packed`]): the `len` values at
+/// `values` (the shared empty tuple for none).
+///
+/// # Safety
+/// As [`getattribute`]; `values` points to `len` rooted values.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn pack_exit_rest(th: *mut Thread, values: *const Value, len: usize) -> u64 {
+    // SAFETY: caller contract.
+    let rt = unsafe { Rt::from_thread(th) };
+    // SAFETY: caller contract.
+    let values = unsafe { core::slice::from_raw_parts(values, len) };
+    to_abi(tuple::from_slice(rt, values))
 }
