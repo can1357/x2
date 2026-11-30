@@ -265,8 +265,12 @@ pub(super) fn before(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     {
         return polymorphic_read(rec, insn, map);
     }
+    // A side trace starting at a polymorphic read (its parent's layout guard failed) calls
+    // the site's cache; one that merely resumes there records the receiver's layout.
     if rec.side && rec.depth() == 0 && rec.start.pc == rec.code.at(rec.pc)
-        && insn.form == Op::JS_GET_PROP_CACHED && cached_property_read(rec, insn)?
+        && insn.form == Op::JS_GET_PROP_CACHED
+        && rec.code().attr_sites().get(insn.c).is_some_and(vm::jit_api::js_cache::get_prop_polymorphic)
+        && cached_property_read(rec, insn)?
     {
         return Ok(());
     }

@@ -1665,6 +1665,13 @@ pub(super) fn set_prop_leaf(rt: &Rt, site: &AttrCache, object: Value, value: Val
     }
 }
 
+/// Whether the site's live cache holds more than one plan: a side trace starting at the read
+/// calls the cache instead of recording one receiver's layout (`jit::record::js`).
+#[inline]
+pub fn get_prop_polymorphic(site: &AttrCache) -> bool {
+    active_attr_cache(site).is_some_and(|cache| cache.plans().len() > 1)
+}
+
 /// Reads a live property through a guarded site action; `None` leaves all effects to the caller.
 #[inline(always)]
 pub fn get_prop_hit(rt: &Rt, site: &AttrCache, object: Value) -> Option<Value> {
