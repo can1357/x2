@@ -35,6 +35,7 @@ use vm::js_runtime;
 use super::{Operand, vm};
 use crate::helpers;
 use crate::ir::field::Field;
+use crate::ir::ops::conv_mode;
 use crate::ir::{IrOp, IrRef, IrType};
 use crate::record::{Abort, Group, Insn, Mode, RecResult, Recorder, Scratch, access, case_eq, decode};
 
@@ -123,6 +124,48 @@ fn word(rec: &mut Recorder, operand: Operand, n: i64) -> RecResult<IrRef> {
         return rec.ki64(n);
     }
     let r = object(rec, operand)?;
+    unbox(rec, r)
+}
+
+/// The word-sized `BigInt` in register `slot`, whose value is `n` now ([`classify`]), as an
+/// `i64`: its class guarded and its payload unboxed.
+pub(in crate::record) fn word_operand(rec: &mut Recorder, slot: usize, n: i64) -> RecResult<IrRef> {
+    word(rec, Operand::reg(slot), n)
+}
+
+/// Whether `BigInt(value)` of the Number `value` is a word-sized BigInt [`from_number`] makes:
+/// an immediate int, or an integral float (`-0` included) in the immediate range.
+pub(in crate::record) fn number_fits(value: Value) -> bool {
+    if value.is_int() {
+        return true;
+    }
+    if !value.is_float() {
+        return false;
+    }
+    let number = value.as_f64();
+    // `as` saturates and turns NaN into 0: the round trip holds for integral values only.
+    let int = number as i64;
+    int as f64 == number && Value::int(int).is_some()
+}
+
+/// `BigInt(n)` of the Number in register `slot`, which [`number_fits`] now: a new `BigInt`.
+/// A float is guarded integral and in the immediate range (`CONV flt→int`); another value
+/// leaves the trace before the call, which throws a `RangeError` or converts a wider value.
+pub(in crate::record) fn from_number(rec: &mut Recorder, slot: usize) -> RecResult<IrRef> {
+    let r = rec.get(slot)?;
+    let int = match rec.ir.ty(r).base() {
+        IrType::INT => r,
+        IrType::FLT => rec.emit(IrOp::CONV, IrType::INT.guarded(), r.0, conv_mode(IrType::FLT, IrType::INT))?,
+        _ => return Err(Abort("BigInt of a Number in another representation")),
+    };
+    let word = access::widen(rec, int)?;
+    boxed(rec, word)
+}
+
+/// The `i64` value of the heap ref `r`, which may be any object (a key read from a table):
+/// guards that it is a word-sized `BigInt`.
+pub(in crate::record) fn stored_word(rec: &mut Recorder, r: IrRef) -> RecResult<IrRef> {
+    guard_class(rec, r)?;
     unbox(rec, r)
 }
 

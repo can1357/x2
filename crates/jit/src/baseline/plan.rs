@@ -291,8 +291,9 @@ pub(super) enum Hit {
     Inline(u32),
     /// A constant (a class attribute or method the version guard proves current).
     Constant(u64),
-    /// A constant, when the receiver is an `Instance` whose `__dict__` field (this index)
-    /// is unset, so no instance attribute can shadow it.
+    /// A constant, when the receiver is an `Instance` or a builtin subclass instance in a
+    /// representation of `objects::instance::KNOWN_FIELDS` whose `__dict__` field (this
+    /// index) is unset, so no instance attribute can shadow it.
     Unshadowed(u64, u32),
     /// A constant of a class receiver (a type whose own version is this one).
     OfClass(u64, u32),
@@ -527,6 +528,13 @@ pub(super) enum InlineJs {
     Length(bool),
     StringIndex,
     Literal(u32),
+    /// A typed array's (exact or subclass instance) method or `length`/`byteLength`/
+    /// `byteOffset` the site's single `Plan::TypedMember` way pins.
+    TypedMember(vm::jit_api::js_cache::TypedMemberHint),
+    /// An instance of a JS class extending `Array` without own property storage: the
+    /// member of its class views or of `Array.prototype` the site's single
+    /// `Plan::ArrayMember` way pins.
+    ArrayMember(vm::jit_api::js_cache::ArrayMemberHint),
 }
 
 impl InlineJs {
@@ -540,6 +548,16 @@ impl InlineJs {
                 }
                 if op == Op::JS_GET_PROP && let Some(array) = length_hint(site) {
                     return Some(Self::Length(array));
+                }
+                if op != Op::JS_SET_PROP
+                    && let Some(member) = vm::jit_api::js_cache::typed_member_hint(site)
+                    && member.function.is_none() == (op == Op::JS_GET_PROP)
+                    && member.dict_field.is_none_or(|field| field <= 4000)
+                {
+                    return Some(Self::TypedMember(member));
+                }
+                if op != Op::JS_SET_PROP && let Some(member) = vm::jit_api::js_cache::array_member_hint(site) {
+                    return Some(Self::ArrayMember(member));
                 }
                 // A method site's guard is a dict's only without a holder slot.
                 if (op == Op::JS_GET_PROP || (op == Op::JS_LOAD_METHOD && site.type_addr == 0))

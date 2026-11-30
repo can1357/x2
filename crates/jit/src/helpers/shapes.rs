@@ -18,7 +18,8 @@ super::js_helpers!(shapes;
     /// Length without exposing a detached dict's metadata as fields on the receiver.
     DICT_LEN => ("dict_len", dict_len, &[VL], IrType::I64, Effects::LOAD),
     /// Read a live entry of a version-guarded dict of any physical representation.
-    DICT_ENTRY_AT => ("dict_entry_at", entry_at, &[VL, ArgKind::I64], IrType::VAL, Effects::LOAD),
+    DICT_ENTRY_AT => ("dict_entry_at", entry_at, &[VL, ArgKind::I64], IrType::VAL,
+        Effects::LOAD.with(Effects::LOAD_DICT)),
 );
 
 extern "C" fn dict_len(receiver: Value) -> i64 {

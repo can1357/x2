@@ -304,12 +304,115 @@ fn javascript_native_leaves_trace() {
         "js_table_read",
         "js_table_store",
         "js_table_delete",
-        "js_table_first",
         "js_table_iter",
         "js_table_iter_next",
     ] {
         assert!(listing.contains(&format!("call:{helper}")), "missing {helper}");
     }
+}
+
+/// Map and Set operations on keys a float LCG computes (integral floats, which SameValueZero
+/// makes ints) and on computed word-sized `BigInt`s probe the table in the trace, with no
+/// table helper but the bookkeeping of a proved insertion or deletion; the fixture checks
+/// iteration order, live iterators, `-0`/NaN keys and a patched `Map.prototype.get` itself.
+#[test]
+fn javascript_map_keys_probe_inline() {
+    let program = data!("jit_js_map_keys.js");
+    for tier in TIERS {
+        assert_eq!(run(tier, program).0, "map keys ok\n", "under {tier:?}");
+    }
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-hotloop=7", "--jit-dump=asm"], program);
+    assert!(listing.lines().any(|line| line == "map keys ok"));
+    let inline = |function: &str| {
+        listing.split("=== trace ").any(|block| block.contains(&format!(" at {function} "))
+            && block.contains(" TPROBE ")
+            && !["call:js_table_read", "call:js_table_store", "call:js_table_delete"]
+                .iter()
+                .any(|helper| block.contains(helper)))
+    };
+    assert!(inline("floatLru"), "float keys still call the table helpers:\n{listing}");
+    assert!(inline("bigLru"), "BigInt keys still call the table helpers:\n{listing}");
+    assert!(inline("bigReads"), "BigInt reads still call the table helpers:\n{listing}");
+    assert!(inline("bigFromNumber"), "BigInt(n) keys still call the table helpers:\n{listing}");
+    assert!(listing.split("=== trace ").any(|block| block.contains(" at subclassOps ") && block.contains(" TPROBE ")),
+        "a Map subclass's inherited builtins do not probe its table:\n{listing}");
+    // WeakMap/WeakSet methods run on their guarded table, not through the generic native call.
+    assert!(listing.split("=== trace ").any(|block| block.contains(" at weakOps ")
+        && block.contains("call:js_table_read") && block.contains("call:js_table_store")
+        && !block.contains("call:trace_native")),
+        "WeakMap/WeakSet still take the generic native call:\n{listing}");
+}
+
+/// Python dict and `OrderedDict` LRUs: `k in d` and `d.get(k, default)` probe the table in
+/// the trace (an `OrderedDict` too), and `next(iter(d))` steps the fresh dict iterator
+/// without the generic call; the fixture checks order, equal keys of other types, leading
+/// holes and size changes itself.
+#[test]
+fn python_dict_lru_probes_inline() {
+    let program = data!("jit_dict_lru.py");
+    for tier in TIERS {
+        assert_eq!(run(tier, program).0, "dict lru ok\n", "under {tier:?}");
+    }
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-hotloop=7", "--jit-dump=asm"], program);
+    let traced = |function: &str, wanted: &[&str], unwanted: &[&str]| {
+        listing.split("=== trace ").any(|block| block.contains(&format!(" at {function} "))
+            && wanted.iter().all(|text| block.contains(text))
+            && !unwanted.iter().any(|text| block.contains(text)))
+    };
+    assert!(traced("dict_lru", &[" DPROBE ", "call:dict_iter_next"], &["call:contains"]),
+        "dict LRU still calls `contains` or steps next() generically:\n{listing}");
+    assert!(traced("odict_lru", &[" DPROBE "], &["call:contains", "call:dict_lookup"]),
+        "OrderedDict membership or get still calls the helpers:\n{listing}");
+}
+
+/// Members of `Buffer` and user typed-array subclass instances (metadata, elements, a subclass
+/// method, `%TypedArray%.prototype.at`) compile without generic calls; the fixture checks
+/// methods patched on the subclass, kind and `Buffer` prototypes, own properties shadowing
+/// methods and getters, a prototype getter, a detached buffer and a replaced `[[Prototype]]`.
+#[test]
+fn typed_array_subclass_members_compile_inline() {
+    let program = data!("jit_typed_subclass_members.js");
+    for tier in TIERS {
+        assert_eq!(run(tier, program).0, "typed subclass members ok\n", "under {tier:?}");
+    }
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-hotloop=7", "--jit-dump=asm"], program);
+    assert!(listing.split("=== trace ").any(|block| block.contains(" loop at hot ") && !block.contains(" CALLG ")),
+        "typed-array subclass members still take generic calls:\n{listing}");
+}
+
+/// Members of instances of JS classes extending `Array` (subclass and `Array.prototype`
+/// methods, `length`, element reads and writes) compile without generic calls; the fixture
+/// checks methods patched on the subclass and `Array.prototype`, own properties stored by a
+/// constructor or shadowing a method, a prototype accessor, holes and truncation.
+#[test]
+fn array_subclass_members_compile_inline() {
+    let program = data!("jit_array_subclass_members.js");
+    for tier in TIERS {
+        assert_eq!(run(tier, program).0, "array subclass members ok\n", "under {tier:?}");
+    }
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-hotloop=7", "--jit-dump=asm"], program);
+    assert!(listing.split("=== trace ").any(|block| block.contains(" loop at hot ") && !block.contains(" CALLG ")),
+        "Array subclass members still take generic calls:\n{listing}");
+}
+
+/// Method loads on builtin subclass instances (dict, int, `OrderedDict`, str, list, tuple,
+/// bytes, set, exceptions … in each representation) check the instance `__dict__` field in
+/// place instead of calling `attr_lookup`; the fixture checks a method patched on the class,
+/// an instance attribute shadowing it, a materialised `__dict__`, `__getattr__` and
+/// `__getattribute__` hooks added mid-loop, and `__slots__` reads.
+#[test]
+fn builtin_subclass_method_loads_check_the_dict_field_inline() {
+    let program = data!("jit_builtin_subclass_attrs.py");
+    for tier in TIERS {
+        assert_eq!(run(tier, program).0, "builtin subclass attrs ok\n", "under {tier:?}");
+    }
+    let (listing, _) = run(&["--jit=on", "--baseline=off", "--jit-hotloop=7", "--jit-dump=asm"], program);
+    assert!(listing.split("=== trace ").any(|block| block.contains(" at methods ")
+        && !block.contains("call:attr_lookup")),
+        "dict/int subclass method loads still call attr_lookup:\n{listing}");
+    assert!(listing.split("=== trace ").any(|block| block.contains(" at families ")
+        && !block.contains("call:attr_lookup")),
+        "list/str/tuple subclass method loads still call attr_lookup:\n{listing}");
 }
 
 /// The whole program: divisors of both signs of the dividend, wide ints, a divisor that

@@ -3471,6 +3471,11 @@ fn new_iter(rt: &mut Rt, dict: Gc<Dict>, ty: BuiltinType) -> PyResult<Value> {
     it.remaining.set(len(dict) as isize);
     if is_reverse(ty) {
         it.cursor.set(dict.entries_len());
+    } else if let Some(first) = end_index(dict, false) {
+        // Only holes precede the first live entry. Recording it (`end_index` does, for a
+        // private table) passes each hole a FIFO deletion leaves (`del d[next(iter(d))]`)
+        // once between rebuilds, not once per new iterator.
+        it.cursor.set(first);
     }
     Ok(it.value(rt))
 }

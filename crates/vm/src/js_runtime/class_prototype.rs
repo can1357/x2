@@ -763,6 +763,12 @@ fn implicit_flags(rt: &Rt, key: Value, value: Value) -> Option<u32> {
 }
 
 /// The attribute bits of the prototype's own property `key`, if it has one.
+/// Whether the prototype view of the class `class` has `key` as an own member (a static
+/// sharing its namespace does not count); `None` when the lookup itself fails.
+pub(super) fn proto_has(rt: &mut Rt, class: Gc<Type>, key: Value) -> Option<bool> {
+    proto_flags(rt, class, key).ok().map(|flags| flags.is_some())
+}
+
 fn proto_flags(rt: &mut Rt, class: Gc<Type>, key: Value) -> PyResult<Option<u32>> {
     if private_key(key) {
         return Ok(None);
@@ -1390,6 +1396,38 @@ pub(super) fn class_symbol_misses(rt: &Rt, mut class: Gc<Type>, key: Value) -> b
 
 fn found(rt: &mut Rt, property: Property, receiver: Value, read: bool) -> PyResult<Option<Value>> {
     if read { property.read(rt, receiver).map(Some) } else { Ok(Some(Value::TRUE)) }
+}
+
+/// What [`proto_lookup`] finds for the string `key` from the prototype view of `class`,
+/// without running anything, for compiled code that guards the version of `class`: every
+/// namespace, view key table and `[[Prototype]]` link on the walk is covered by it (a change
+/// re-versions the class or a base, which re-versions `class`). `Some((Some(value), _))`: a
+/// data member of a view; `Some((None, next))`: no view has `key`, and the walk continues at
+/// `next`, the first prototype that is not a view. `None` for an unversioned or reparented
+/// class, an accessor, an implicit member (`constructor`), a non-string key or a chain
+/// longer than the views compiled code follows.
+pub fn view_chain_member(rt: &mut Rt, class: Gc<Type>, key: Value) -> Option<(Option<Value>, Value)> {
+    let text = Gc::<Str>::exact(key)?;
+    if class.version.get() == 0 || !has_view(class) || reparented(rt, class) {
+        return None;
+    }
+    string::hash(rt, text);
+    let mut current = class;
+    for _ in 0..16 {
+        if let Some(flags) = proto_flags(rt, current, key).ok()? {
+            if flags & ACCESSOR != 0 {
+                return None;
+            }
+            let raw = namespace_get(rt, current, key).ok()??;
+            return Some((Some(unwrap_member(rt, raw)), Value::NONE));
+        }
+        let next = chain_parent(rt, Side::Proto, current).ok()?;
+        match owner(next) {
+            Some(parent) => current = parent,
+            None => return Some((None, next)),
+        }
+    }
+    None
 }
 
 /// `[[Get]]`/`HasProperty` from the prototype view of `class`.

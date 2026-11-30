@@ -8,7 +8,7 @@
 //! lowering. The guards come first and the slot writes last, so an exit re-executes the
 //! instruction from the unchanged state.
 
-use abi::{FUNC_SLOT, Kind, Op, Value};
+use abi::{FUNC_SLOT, GcHeader, Kind, Op, Value};
 use compiler::opflags::SUPER_JS;
 use compiler::{CellSource, CodeFlags, FunctionInputs};
 use objects::dict::{self, Dict};
@@ -29,7 +29,10 @@ use super::{
     SliceSource, calls, generic,
 };
 use crate::helpers::{self, ir_ok};
-use crate::ir::ops::{DictProbeKind, DictProbeLayout, TableProbeLayout, XLOAD_READONLY, XLOAD_VALUE, conv_mode};
+use crate::ir::ops::{
+    DictProbeKind, DictProbeLayout, FPM_TRUNC, TableProbeLayout, TableProbeMatch, XLOAD_READONLY, XLOAD_VALUE,
+    conv_mode,
+};
 use crate::ir::{Field, IrBuf, IrOp, IrRef, IrType, Operand, RangeBound};
 
 /// `AttrCache::index` of a plan without a `NoDict` shadow check.
@@ -588,6 +591,12 @@ fn emit_load(
         }
         Load::Constant(value) => rec.constant(value),
         Load::NativeField(field) => {
+            if let Some(at) = family_field_ref(rec, object, receiver, field)? {
+                let result = rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_VALUE | XLOAD_WORD)?;
+                let unbound = kval(rec, Value::UNBOUND)?;
+                rec.guard(IrOp::NE, result, unbound)?;
+                return Ok(result);
+            }
             let field = ki64(rec, i64::from(field))?;
             let result = helpers::call(rec, helpers::ATTR_FIELD, &[object, field])?;
             let unbound = kval(rec, Value::UNBOUND)?;
@@ -619,6 +628,9 @@ fn emit_load(
             Ok(result)
         }
         Load::NativeUnshadowed { name, value } => {
+            if unshadowed_inline(rec, object, receiver, name)? {
+                return rec.constant(value);
+            }
             let result = namespace_lookup(rec, object, name)?;
             let missing = kval(rec, Value::MISSING)?;
             rec.guard(IrOp::EQ, result, missing)?;
@@ -706,6 +718,120 @@ fn namespace_probe(
     let dict_field = field_ref(rec, receiver, capacity, field)?;
     let live = rec.emit(IrOp::ILOAD, IrType::DICT.guarded(), dict_field.0, 0)?;
     Ok(first_probe(rec, map, live, name, None, store)?.map(|entry| (live, entry)))
+}
+
+/// The address of trailing field `field` of `object` (`receiver` at record time) when it is a
+/// builtin-family object (a `dict`, `int`, `str`, `list`, `tuple`, `bytes`, `set` … subclass
+/// instance): [`instance::fields_at`]'s formula evaluated on the object, its pinned word
+/// guarded (the guarded type version fixes the family and field count). `None`, with nothing
+/// emitted, for other receivers.
+fn family_field_ref(rec: &mut Recorder, object: IrRef, receiver: Value, field: u32) -> RecResult<Option<IrRef>> {
+    let fields = instance::trailing_fields(runtime(rec).type_of(receiver).layout()) as u32;
+    let Some(at) = instance::fields_at(receiver).filter(|_| field < fields) else {
+        return Ok(None);
+    };
+    let base = rec.emit(IrOp::FREF, IrType::PTR, object.0, Field::HdrType as u16)?;
+    let word = |rec: &mut Recorder, offset: usize| -> RecResult<IrRef> {
+        if offset == GcHeader::AUX_OFFSET {
+            return rec.emit(IrOp::FLOAD, IrType::U32, object.0, Field::HdrAux as u16);
+        }
+        let at = js_probe_address(rec, base, offset as i64)?;
+        rec.emit(IrOp::XLOAD, IrType::U32, at.0, 2)
+    };
+    if let Some(pin) = at.pin {
+        if pin.wide {
+            let at = js_probe_address(rec, base, pin.offset as i64)?;
+            let bits = rec.emit(IrOp::XLOAD, IrType::I64, at.0, XLOAD_WORD)?;
+            let expected = ki64(rec, (pin.value & pin.mask).cast_signed())?;
+            let bits = if pin.mask == u64::MAX {
+                bits
+            } else {
+                let mask = ki64(rec, pin.mask.cast_signed())?;
+                rec.emit(IrOp::BAND, IrType::I64, bits.0, mask.0)?
+            };
+            rec.guard(IrOp::EQ, bits, expected)?;
+        } else {
+            let mut bits = word(rec, pin.offset)?;
+            if pin.mask != u64::from(u32::MAX) {
+                let mask = k32(rec, pin.mask as u32)?;
+                bits = rec.emit(IrOp::BAND, IrType::U32, bits.0, mask.0)?;
+            }
+            let expected = k32(rec, pin.value as u32)?;
+            rec.guard(IrOp::EQ, bits, expected)?;
+        }
+    }
+    let tail = (at.extra + 8 * field as usize) as i64;
+    let Some(count) = at.count else {
+        return js_probe_address(rec, base, at.offset(0) as i64 + 8 * i64::from(field)).map(Some);
+    };
+    // The length word is immutable for the object's lifetime.
+    let count = if count.wide {
+        let at = js_probe_address(rec, base, count.offset as i64)?;
+        rec.emit(IrOp::XLOAD, IrType::I64, at.0, XLOAD_WORD | XLOAD_READONLY)?
+    } else {
+        let narrow = word(rec, count.offset)?;
+        rec.emit(IrOp::CONV, IrType::I64, narrow.0, conv_mode(IrType::U32, IrType::I64))?
+    };
+    let mut offset = count;
+    if at.shift != 0 {
+        let shift = ki64(rec, i64::from(at.shift))?;
+        offset = rec.emit(IrOp::BSHL, IrType::I64, offset.0, shift.0)?;
+    }
+    // Word-sized steps from a word-aligned base need no rounding.
+    let aligned = at.base % 8 == 0 && at.shift >= 3;
+    let bias = ki64(rec, at.base as i64 + if aligned { 0 } else { 7 })?;
+    offset = rec.emit(IrOp::ADD, IrType::I64, offset.0, bias.0)?;
+    if !aligned {
+        let round = ki64(rec, -8)?;
+        offset = rec.emit(IrOp::BAND, IrType::I64, offset.0, round.0)?;
+    }
+    if tail != 0 {
+        let tail = ki64(rec, tail)?;
+        offset = rec.emit(IrOp::ADD, IrType::I64, offset.0, tail.0)?;
+    }
+    rec.emit(IrOp::ADD, IrType::PTR, base.0, offset.0).map(Some)
+}
+
+/// The instance-namespace shadow check of a class attribute `name` of a receiver whose type
+/// has a `__dict__` field, in IR: the field read in place (an `Instance`'s after its inline
+/// capacity, a builtin-family object's where [`family_field_ref`] locates it) and guarded unset, or
+/// an exact dict there probed for `name`'s absence. False, with any emitted load harmless,
+/// when only `attr_lookup` can tell.
+pub(super) fn unshadowed_inline(rec: &mut Recorder, object: IrRef, receiver: Value, name: Value) -> RecResult<bool> {
+    let rt = runtime(rec);
+    let layout = rt.type_of(receiver).layout();
+    if !layout.has_dict() || layout.dict_field == instance::INLINE_DICT_FIELD {
+        return Ok(false);
+    }
+    let field = u32::from(layout.dict_field);
+    let observed = instance::field(rt, receiver, field);
+    let loaded = if let Some(capacity) = instance_fields(rt, receiver, field) {
+        let at = field_ref(rec, object, capacity, field)?;
+        rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?
+    } else if let Some(at) = family_field_ref(rec, object, receiver, field)? {
+        rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_VALUE | XLOAD_WORD)?
+    } else {
+        return Ok(false);
+    };
+    if observed.is_unbound() {
+        let unbound = kval(rec, Value::UNBOUND)?;
+        rec.guard(IrOp::EQ, loaded, unbound)?;
+        return Ok(true);
+    }
+    guard_dict_lacks(rec, loaded, observed, name)
+}
+
+/// Guards that `loaded`, a `Value` the recording saw as `observed`, is an exact dict without
+/// descriptor metadata (no accessor and no `[[Prototype]]` override) that lacks `name`: the
+/// own-property check of a receiver whose own properties live in such a table. False, with
+/// nothing guarded, when `observed` is not one.
+pub(super) fn guard_dict_lacks(rec: &mut Recorder, loaded: IrRef, observed: Value, name: Value) -> RecResult<bool> {
+    let Some(map) = Gc::<Dict>::exact(observed).filter(|&map| dict::metadata(map).is_none()) else {
+        return Ok(false);
+    };
+    let live = rec.emit(IrOp::UNBOX, IrType::DICT.guarded(), loaded.0, 0)?;
+    guard_plain_js_dict(rec, live)?;
+    Ok(dict_probe(rec, map, live, name, None, 0, DictProbeKind::Absent)?.is_some())
 }
 
 fn namespace_lookup(rec: &mut Recorder, object: IrRef, name: Value) -> RecResult<IrRef> {
@@ -833,7 +959,7 @@ pub(super) fn js_table_fits(rec: &Recorder, leaf: JsLeaf, receiver: Value) -> bo
         && instance_fields(runtime(rec), receiver, JsLeaf::TABLE_FIELD).is_some()
 }
 
-/// The table (an `obj` ref) of the exact `Map`/`Set` `receiver` (in slot `slot`, or bound) for
+/// The table (an `obj` ref) of the `Map`/`Set` (or versioned subclass instance) `receiver` (in slot `slot`, or bound) for
 /// the collection leaf `leaf`, which [`js_table_fits`] accepted, so the leaf's helper works on
 /// the table directly: guards the receiver's exact class, its inline capacity (where its
 /// fields start) and the class of the table its table field holds.
@@ -969,8 +1095,11 @@ fn native_slot(rec: &mut Recorder, slot: usize, object: Value) -> RecResult<Opti
     let live = if let Some(capacity) = instance_fields(runtime(rec), object, field) {
         let at = field_ref(rec, receiver, capacity, field)?;
         rec.emit(IrOp::ILOAD, IrType::VAL, at.0, 0)?
+    } else if let Some(at) = family_field_ref(rec, receiver, object, field)? {
+        // Other storage families put their variable tail after their content (a native
+        // payload's size is its pinned operations table's).
+        rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_VALUE | XLOAD_WORD)?
     } else {
-        // Other storage families put their variable tail after a native payload.
         let index = ki64(rec, i64::from(field))?;
         helpers::call(rec, helpers::ATTR_FIELD, &[receiver, index])?
     };
@@ -3034,7 +3163,9 @@ fn probe_value_entry(rec: &mut Recorder, probe: Option<DictProbe>) -> RecResult<
     Ok(Some((aref(rec, entries, value_index)?, index, value)))
 }
 
-/// Probe a JS table for an int, cached-hash string, or identity-only object tag.
+/// Probe a JS table for an int (also a float the int converts to), a nonintegral float, a
+/// cached-hash string, an identity-only object tag or a word-sized `BigInt`, whose probe the
+/// hash decides and whose found key is then checked by value ([`guard_bigint_entry`]).
 /// Ambiguous comparisons or a changed outcome resume before the native call. A
 /// mutation that needs table bookkeeping hands its proved bucket to the runtime.
 pub(super) fn js_collection_probe(
@@ -3063,7 +3194,22 @@ pub(super) fn js_collection_probe(
     let delete = matches!(leaf, JsLeaf::MapDelete | JsLeaf::SetDelete);
     let append = matches!(leaf, JsLeaf::MapSet | JsLeaf::SetAdd) && !probe.hit;
     let [stride, key_offset, value_offset, hash_offset] = probe.entry_layout;
-    let Some(layout) = TableProbeLayout::new(stride, key_offset, hash_offset, !key_now.is_str(), delete || append) else {
+    let word = match super::js::bigint::classify(rec, key_now) {
+        Some(super::js::bigint::Big::Word(n)) => Some(n),
+        Some(super::js::bigint::Big::Wide) => return Ok(None),
+        None => None,
+    };
+    // An integral float is the int key it normalizes to (`collection_probe` admits one only in
+    // the immediate int range); the trace converts it under a guard.
+    let int_key = key_now.is_int() || key_now.is_float() && key_now.as_f64().fract() == 0.0;
+    let matching = if word.is_some() {
+        TableProbeMatch::Hash
+    } else if key_now.is_str() {
+        TableProbeMatch::Exact
+    } else {
+        TableProbeMatch::Identity
+    };
+    let Some(layout) = TableProbeLayout::new(stride, key_offset, hash_offset, matching, delete || append) else {
         return Ok(None);
     };
 
@@ -3083,24 +3229,55 @@ pub(super) fn js_collection_probe(
     let slots = js_probe_load(rec, header, slots, IrType::PTR)?;
     let entries = js_probe_load(rec, header, entries, IrType::PTR)?;
 
-    let key = rec.get(key_slot)?;
-    if rec.ty(key).base() != super::value_type(key_now) {
-        return Ok(None);
-    }
-    let boxed = rec.boxed(key)?;
+    let (multiplier, shift) = probe.hash_mix;
+    let multiplier = ki64(rec, multiplier)?;
+    // The word of a `BigInt` key; its object is boxed only to be stored (an append), so a
+    // query BigInt that nothing stores need not be allocated.
+    let (key, boxed, word) = match word {
+        Some(n) => {
+            let word = super::js::bigint::word_operand(rec, key_slot, n)?;
+            let boxed = if append {
+                let object = rec.get(key_slot)?;
+                Some(rec.boxed(object)?)
+            } else {
+                None
+            };
+            (None, boxed, Some(word))
+        }
+        None => {
+            let key = js_probe_number(rec, key_slot, key_now, int_key)?;
+            let expected = if int_key { IrType::INT } else { super::value_type(key_now) };
+            if rec.ty(key).base() != expected {
+                return Ok(None);
+            }
+            (Some(key), Some(rec.boxed(key)?), None)
+        }
+    };
     let hash = if !key_now.is_str() {
-        let raw = if key_now.is_int() { widen(rec, key)? } else {
+        let raw = if let Some(word) = word {
+            // `Key::js_bigint` of an inline `w`: `w + (w >> 63) * multiplier`, apart from
+            // the ints' hashes.
+            let count = ki64(rec, 63)?;
+            let sign = rec.emit(IrOp::BSAR, IrType::I64, word.0, count.0)?;
+            let high = rec.emit(IrOp::MUL, IrType::I64, sign.0, multiplier.0)?;
+            let raw = rec.emit(IrOp::ADD, IrType::I64, word.0, high.0)?;
+            let domain = ki64(rec, probe.bigint_domain)?;
+            rec.emit(IrOp::BXOR, IrType::I64, raw.0, domain.0)?
+        } else if int_key {
+            widen(rec, key.expect("an int key"))?
+        } else {
             // `get` has guarded the tag. Unlike a normalized JS number, these
-            // objects' hash input is the complete tagged Value, not its payload.
+            // objects' (and nonintegral floats') hash input is the complete tagged Value,
+            // not its payload.
+            let boxed = boxed.expect("a boxed key");
             rec.emit(IrOp::CONV, IrType::I64, boxed.0, conv_mode(IrType::VAL, IrType::I64))?
         };
-        let (multiplier, shift) = probe.hash_mix;
-        let multiplier = ki64(rec, multiplier)?;
         let shift = ki64(rec, shift)?;
         let mixed = rec.emit(IrOp::MUL, IrType::I64, raw.0, multiplier.0)?;
         let high = rec.emit(IrOp::BSHR, IrType::I64, mixed.0, shift.0)?;
         rec.emit(IrOp::BXOR, IrType::I64, mixed.0, high.0)?
     } else {
+        let key = key.expect("a string key");
         let hash = rec.emit(IrOp::FLOAD, IrType::I64, key.0, Field::StrHash as u16)?;
         let uncached = ki64(rec, -1)?;
         rec.guard(IrOp::NE, hash, uncached)?;
@@ -3108,14 +3285,34 @@ pub(super) fn js_collection_probe(
     };
 
     let layout = k32(rec, layout.bits())?;
-    let args = rec.emit(IrOp::CARG, IrType::NIL, slots.0, boxed.0)?;
+    // A hash-decided probe reads no key: pass a constant, which keeps the query unboxed.
+    let probed = match (word, boxed) {
+        (None, Some(boxed)) => boxed,
+        _ => rec.kval(Value::UNBOUND)?,
+    };
+    let args = rec.emit(IrOp::CARG, IrType::NIL, slots.0, probed.0)?;
     let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, hash.0)?;
     let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, mask.0)?;
     let args = rec.emit(IrOp::CARG, IrType::NIL, args.0, layout.0)?;
     let pos = rec.emit(IrOp::TPROBE, IrType::I64.guarded(), entries.0, args.0)?;
+    let entry_of = |rec: &mut Recorder, pos: IrRef| -> RecResult<IrRef> {
+        let stride = ki64(rec, stride)?;
+        let offset = rec.emit(IrOp::MUL, IrType::I64, pos.0, stride.0)?;
+        rec.emit(IrOp::ADD, IrType::PTR, entries.0, offset.0)
+    };
     if delete {
         rec.guard(if probe.hit { IrOp::GE } else { IrOp::LT }, pos, zero)?;
         if probe.hit {
+            if let Some(word) = word {
+                // The bucket's entry position, a `u32`.
+                let two = ki64(rec, 2)?;
+                let offset = rec.emit(IrOp::BSHL, IrType::I64, pos.0, two.0)?;
+                let at = rec.emit(IrOp::ADD, IrType::PTR, slots.0, offset.0)?;
+                let index = rec.emit(IrOp::XLOAD, IrType::U32, at.0, 2)?;
+                let index = rec.emit(IrOp::CONV, IrType::I64, index.0, conv_mode(IrType::U32, IrType::I64))?;
+                let entry = entry_of(rec, index)?;
+                guard_bigint_entry(rec, entry, key_offset, word)?;
+            }
             helpers::call(rec, helpers::natives::JS_TABLE_REMOVE, &[storage, pos])?;
         }
         return Ok(Some(IrBuf::kbool(probe.hit)));
@@ -3125,12 +3322,17 @@ pub(super) fn js_collection_probe(
         // not probe once in the miss root and a second time in its side trace.
         guard_get_miss(rec, IrOp::LT, pos, zero)?;
         let object = receiver_object(rec, receiver)?;
+        let boxed = boxed.expect("an appended key is boxed");
         helpers::call(rec, helpers::natives::JS_TABLE_APPEND, &[storage, boxed, value.unwrap_or(boxed), hash, pos])?;
         return Ok(Some(object));
     }
     let missing = ki64(rec, -1)?;
     if probe.hit {
         rec.guard(IrOp::NE, pos, missing)?;
+        if let Some(word) = word {
+            let entry = entry_of(rec, pos)?;
+            guard_bigint_entry(rec, entry, key_offset, word)?;
+        }
     } else if leaf == JsLeaf::MapGet {
         // Only a newly present key reaches the retrain exit; ambiguous equality has
         // already exited through TPROBE's own guard.
@@ -3147,9 +3349,7 @@ pub(super) fn js_collection_probe(
         // Adding an existing member neither replaces its key nor moves it in insertion order.
         return receiver_object(rec, receiver).map(Some);
     }
-    let stride = ki64(rec, stride)?;
-    let offset = rec.emit(IrOp::MUL, IrType::I64, pos.0, stride.0)?;
-    let entry = rec.emit(IrOp::ADD, IrType::PTR, entries.0, offset.0)?;
+    let entry = entry_of(rec, pos)?;
     let at = js_probe_address(rec, entry, value_offset)?;
     if leaf == JsLeaf::MapGet {
         return rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_VALUE | XLOAD_WORD).map(Some);
@@ -3164,6 +3364,61 @@ pub(super) fn js_collection_probe(
         rec.emit(IrOp::OBAR, IrType::NIL, storage.0, 0)?;
     }
     Ok(Some(object))
+}
+
+/// The key in register `slot` (whose value is `now`) in its table form: a `flt` whose value
+/// is an int now becomes that int (guarded integral and in range, `-0` as `0`, as
+/// SameValueZero normalizes it), and one that is a nonintegral float now stays one, guarded
+/// neither NaN nor integral (an integral float, an infinity included, is another key form).
+fn js_probe_number(rec: &mut Recorder, slot: usize, now: Value, int_key: bool) -> RecResult<IrRef> {
+    let key = rec.get(slot)?;
+    if rec.ty(key).base() != IrType::FLT {
+        return Ok(key);
+    }
+    if int_key {
+        return rec.emit(IrOp::CONV, IrType::INT.guarded(), key.0, conv_mode(IrType::FLT, IrType::INT));
+    }
+    if now.is_float() {
+        // IEEE `==` fails for NaN; an integral float or an infinity equals its truncation.
+        rec.guard(IrOp::EQ, key, key)?;
+        let truncated = rec.emit(IrOp::FPMATH, IrType::FLT, key.0, FPM_TRUNC)?;
+        rec.guard(IrOp::NE, key, truncated)?;
+    }
+    Ok(key)
+}
+
+/// Guards that the table entry at `entry`, the first with a word-sized `BigInt` query's hash,
+/// holds that `BigInt` (`word`): any other key (a hash collision) leaves the trace.
+fn guard_bigint_entry(rec: &mut Recorder, entry: IrRef, key_offset: i64, word: IrRef) -> RecResult<()> {
+    let at = js_probe_address(rec, entry, key_offset)?;
+    let stored = rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_VALUE | XLOAD_WORD)?;
+    let stored = rec.emit(IrOp::UNBOX, IrType::OBJ.guarded(), stored.0, 0)?;
+    let stored = super::js::bigint::stored_word(rec, stored)?;
+    rec.guard(IrOp::EQ, stored, word)
+}
+
+/// The first key (with `values`, its value) of a guarded Map/Set table, as a fresh iterator's
+/// first `next().value`, without the iterator or its result. For a table `empty` now the live
+/// count is guarded zero and the result is `undefined`; otherwise it is guarded nonzero and
+/// the entry at the table's head is read: no live entry precedes the head, which names a live
+/// entry while any is.
+pub(super) fn js_table_first(rec: &mut Recorder, table: IrRef, values: bool, empty: bool) -> RecResult<IrRef> {
+    let header = rec.emit(IrOp::FREF, IrType::PTR, table.0, Field::HdrType as u16)?;
+    let count = js_probe_load(rec, header, JsLeaf::TABLE_LIVE_OFFSET, IrType::I64)?;
+    let zero = ki64(rec, 0)?;
+    if empty {
+        rec.guard(IrOp::EQ, count, zero)?;
+        return rec.kval(Value::UNDEFINED);
+    }
+    rec.guard(IrOp::NE, count, zero)?;
+    let head = js_probe_load(rec, header, JsLeaf::TABLE_HEAD_OFFSET, IrType::I64)?;
+    let entries = js_probe_load(rec, header, JsLeaf::TABLE_ENTRIES_OFFSET, IrType::PTR)?;
+    let [stride, key_offset, value_offset, _] = JsLeaf::ITERATOR_ENTRY_LAYOUT;
+    let stride = ki64(rec, stride)?;
+    let offset = rec.emit(IrOp::MUL, IrType::I64, head.0, stride.0)?;
+    let entry = rec.emit(IrOp::ADD, IrType::PTR, entries.0, offset.0)?;
+    let at = js_probe_address(rec, entry, if values { value_offset } else { key_offset })?;
+    rec.emit(IrOp::XLOAD, IrType::VAL, at.0, XLOAD_VALUE | XLOAD_WORD)
 }
 
 /// `size` of an exact Map/Set's guarded table. Entry indices are u32, so its
@@ -3192,6 +3447,20 @@ struct DictProbe {
     mode: u8,
     layout: DictProbeLayout,
     value: Option<Value>,
+}
+
+/// [`guard_dict_miss`] for a `dict.get` that misses: in a root loop its guards share one
+/// snapshot flagged `SNAP_DICT_GET_MISS`, as [`guard_absent`]'s does, so a table that is
+/// filled, then updated, re-trains the loop once instead of growing a side trace.
+pub(super) fn guard_dict_get_miss(rec: &mut Recorder, receiver: IrRef, dict: Gc<Dict>, slot: usize) -> RecResult<bool> {
+    if rec.side || rec.entry || rec.stitch {
+        return guard_dict_miss(rec, receiver, dict, slot);
+    }
+    rec.take_snapshot(rec.pc, crate::ir::snap::SNAP_DICT_GET_MISS)?;
+    rec.needsnap = false;
+    let proved = guard_dict_miss(rec, receiver, dict, slot);
+    rec.needsnap = true;
+    proved
 }
 
 /// Checks a dynamic own-key miss without pinning the receiver's shape. For compact
@@ -4974,11 +5243,28 @@ pub(super) fn membership(
     found: bool,
 ) -> RecResult<()> {
     let rt = runtime(rec);
-    if key.is_bigint() && rec.ty(container).base() == IrType::DICT
-        && let Some(dict) = Gc::<Dict>::exact(value)
+    // An exact dict, or a subclass (an `OrderedDict`) whose `__contains__` is dict's: an
+    // int, str or inline heap int key probes the table in IR ([`emit_dict_probe`]).
+    // The probe hashes an int or str key typed; a heap int keeps its boxed word.
+    let typed = if key.is_int() { IrType::INT } else if key.is_str() { IrType::STR } else { IrType::VAL };
+    let item_type = rec.ir().ty(item).base();
+    if rec.ir().ty(container).is_heap()
+        && (key.is_bigint() || item_type == typed || item_type == IrType::VAL)
+        && let Some(dict) = dict_slot(rt, value, Slot::Contains)
+        && dict::identity_probe_layout(dict, key).is_some()
     {
+        if value.kind() != Kind::Dict {
+            guard_type_version(rec, container, dict.ty().version.get())?;
+        }
         let kind = if found { DictProbeKind::Entry } else { DictProbeKind::Absent };
-        if emit_dict_probe(rec, dict, container, key, 0, kind, false, |_| Ok(item))?.is_some() {
+        let key_ref = |rec: &mut Recorder| {
+            if key.is_bigint() || item_type == typed {
+                Ok(item)
+            } else {
+                rec.emit(IrOp::UNBOX, typed.guarded(), item.0, 0)
+            }
+        };
+        if emit_dict_probe(rec, dict, container, key, 0, kind, false, key_ref)?.is_some() {
             return Ok(());
         }
     }

@@ -152,7 +152,7 @@ pub use bigint::js_bigint_compare;
 pub use class_prototype::{
     ClassStatic, cached_instance_target, class_static, data_prototype, ordinary_instance, reflected_instance_storage, super_method,
 };
-pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors};
+pub use class_prototype::{uses_class_prototype_protocol, uses_instance_descriptors, view_chain_member};
 pub(crate) use class_prototype::instance_lookup_misses;
 pub use properties::{DataProof, GetterProof, data_proof, getter_proof, this_getter, is_accessor, named_write_exception, own_getter, own_js_getter, own_string_storage, plain_writable, raw_readable, small_string_keys};
 
@@ -702,6 +702,12 @@ pub(crate) fn js_array(rt: &Rt, value: Value) -> Option<Gc<List>> {
     }
     let items = Gc::<List>::downcast(value)?;
     globals::is_array_subclass_instance(rt, value).then_some(items)
+}
+
+/// The list of an instance of a JS class extending `Array` (not an exact array), for
+/// compiled code that guards its class.
+pub fn array_subclass_items(rt: &Rt, value: Value) -> Option<Gc<List>> {
+    Gc::<List>::exact(value).is_none().then(|| js_array(rt, value)).flatten()
 }
 
 /// Positional argument `index`, or `undefined` when missing.

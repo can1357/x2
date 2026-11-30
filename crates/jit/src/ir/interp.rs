@@ -14,8 +14,8 @@ use core::fmt;
 
 use crate::ir::field::FieldKind;
 use crate::ir::ops::{
-    DictProbeKind, FPM_CEIL, FPM_F32, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, UNBOX_INTS, XLOAD_VALUE, XLOAD_WIDTH,
-    conv_dst, conv_src,
+    DictProbeKind, FPM_CEIL, FPM_F32, FPM_FLOOR, FPM_SQRT, FPM_TRUNC, SLOAD_INTS, TableProbeMatch, UNBOX_INTS,
+    XLOAD_VALUE, XLOAD_WIDTH, conv_dst, conv_src,
 };
 use crate::ir::sunk::SunkTarget;
 use crate::ir::types::{box_bits, canonical_f64, int_payload, int_raw, unbox_bits};
@@ -1119,11 +1119,16 @@ impl Machine<'_> {
                 return Ok(Some(if args.layout.bucket { !slot } else { u64::MAX }));
             }
             let entry = entries + (pos << args.layout.stride_log);
-            if args.layout.identity || self.env.load(entry + u64::from(args.layout.hash_offset), Width::W64) == hash {
-                if self.env.load(entry + u64::from(args.layout.key_offset), Width::W64) == key {
-                    return Ok(Some(if args.layout.bucket { slot } else { pos }));
+            let hit = Some(if args.layout.bucket { slot } else { pos });
+            let same_hash = args.layout.matching == TableProbeMatch::Identity
+                || self.env.load(entry + u64::from(args.layout.hash_offset), Width::W64) == hash;
+            if same_hash {
+                if args.layout.matching == TableProbeMatch::Hash
+                    || self.env.load(entry + u64::from(args.layout.key_offset), Width::W64) == key
+                {
+                    return Ok(hit);
                 }
-                if !args.layout.identity {
+                if args.layout.matching == TableProbeMatch::Exact {
                     return Ok(None);
                 }
             }
@@ -1968,6 +1973,49 @@ snap 1 ins 0010 pc 8 top 3 depth 0 flags 0 count 0 mcofs 0 [ 2:0009 ]
     }
 
     #[test]
+    fn hash_decided_table_probe_takes_the_first_equal_hash_and_never_exits() {
+        // As below, with the `Hash` matching mode (bits 24-25 = 2).
+        let text = "trace 1 start 0
+k K001 none KPRI
+k K002 false KPRI
+k K003 true KPRI
+k K004 ptr KPTR 0x2000
+k K006 ptr KPTR 0x3000
+k K008 i64 KI64 3
+k K010 u32 K32 34603013
+0000 ptr BASE #0 #0
+0001 ptr TH
+snap 0 ins 0002 pc 0 top 1 depth 0 flags 0 count 0 mcofs 0 [ ]
+0002 val SLOAD #0 #0x0
+0003 nil CARG K004 0002
+0004 nil CARG 0003 K008
+0005 nil CARG 0004 K008
+0006 nil CARG 0005 K010
+0007 > i64 TPROBE K006 0006
+0008 > int CONV 0007 i64.int
+snap 1 ins 0009 pc 1 top 1 depth 0 flags 0 count 0 mcofs 0 [ 0:0008 ]
+";
+        let buf = parse(text).expect("parses");
+        verify(&buf, None).expect("verifies");
+        let mut env = FakeEnv::default();
+        // Entry 1 has the query's hash but other key bits (a distinct equal BigInt).
+        frame(&mut env, &[int(13)]);
+        env.store(0x200c, Width::W32, 0);
+        env.store(0x2000, Width::W32, 1);
+        env.store(0x2004, Width::W32, u64::from(u32::MAX));
+        env.store(0x3010, Width::W64, 7);
+        env.store(0x3020, Width::W64, int(12));
+        env.store(0x3030, Width::W64, 3);
+        let hit = exit_of(run(&buf, &mut env, &config(1)).expect("runs"));
+        assert_eq!((hit.kind, slot(&hit, 0)), (ExitKind::End, int(1)));
+
+        // No entry with the hash before the empty slot 1: a definite miss.
+        env.store(0x3030, Width::W64, 5);
+        let miss = exit_of(run(&buf, &mut env, &config(1)).expect("runs"));
+        assert_eq!((miss.kind, slot(&miss, 0)), (ExitKind::End, int(-1)));
+    }
+
+    #[test]
     fn table_probe_wraps_and_distinguishes_empty_from_a_collision() {
         let text = "trace 1 start 0
 k K001 none KPRI
@@ -2016,7 +2064,7 @@ snap 1 ins 0009 pc 1 top 1 depth 0 flags 0 count 0 mcofs 0 [ 0:0008 ]
         // Bucket mode preserves the actual slot, not the entry index. When the
         // tag proves identity equality, even a different live key with the same
         // hash is skipped. Probe from 3 through 0 to the empty bucket 1.
-        let modes = 1048581 | (1 << 24) | (1 << 25);
+        let modes = 1048581 | (1 << 24) | (1 << 26);
         let bucket = parse(&text.replace("K32 1048581", &format!("K32 {modes}"))).expect("parses");
         env.store(0x2000, Width::W32, 1);
         env.store(0x2004, Width::W32, u64::from(u32::MAX));

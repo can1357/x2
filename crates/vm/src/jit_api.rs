@@ -63,6 +63,7 @@ pub mod js_cache {
         literal_elem_hint, native_data_bits, native_data_entry, string_index_hint,
     };
     pub use crate::ops::js_cache::{MetadataField, TypedMemberHint, typed_member_hint};
+    pub use crate::ops::js_cache::{ArrayMemberHint, ArraySlot, array_member_hint};
 }
 pub use crate::ops::js::{fast_binop as js_fast_binop, fast_unary as js_fast_unary};
 pub use crate::ops::{

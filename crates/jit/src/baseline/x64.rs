@@ -3167,6 +3167,8 @@ impl Compiler<'_, '_> {
             match hint {
                 InlineJs::Dense => self.asm.js_array_slot(op == Op::JS_SET_ELEM, miss),
                 InlineJs::TypedNumber(hint) => self.js_typed_number(hint, op == Op::JS_SET_ELEM, miss),
+                InlineJs::TypedMember(member) => self.js_typed_member(member, op == Op::JS_LOAD_METHOD, miss),
+                InlineJs::ArrayMember(member) => self.js_array_member(member, op == Op::JS_LOAD_METHOD, miss),
                 InlineJs::Length(array) => {
                     self.asm.exact_payload(R9, RDX, if array { LIST_HI } else { STR_HI }, miss);
                     if array {
@@ -3707,6 +3709,124 @@ impl Compiler<'_, '_> {
         true
     }
 
+    /// A typed array's (exact or subclass instance) member that the site's single
+    /// `Plan::TypedMember` way pins, on the receiver in `rdx` (the stub arguments are kept for
+    /// `miss`): `rax` = the pinned method with the receiver staged at `[rcx]` (`method`), or
+    /// the live `length`/`byteLength`/`byteOffset` of a fixed-length view inside its buffer,
+    /// boxed. The guards are the interpreter's: the class version, no replaced
+    /// `[[Prototype]]`, no own property store (an existing `__dict__` or expando table takes
+    /// `miss`), and the kind prototype's keys version and parent link.
+    fn js_typed_member(&mut self, member: vm::jit_api::js_cache::TypedMemberHint, method: bool, miss: Label) {
+        use crate::ir::field::Field;
+        use vm::jit_api::js_cache::MetadataField;
+        use vm::js_runtime::buffers::{VIEW_LENGTH_TRACKING, VIEW_PENDING, VIEW_PROTOTYPE};
+
+        self.asm.tag(R10, RDX);
+        self.asm.cmpi(R10, HEAP_HI); // Kind::Obj exactly, not the heap range.
+        self.asm.jcc(Cond::Ne, miss);
+        self.asm.payload(R9, RDX);
+        self.asm.ldb(R10, R9, HDR_KIND);
+        self.asm.cmpi32(R10, ObjKind::Native as u32);
+        self.asm.jcc(Cond::Ne, miss);
+        // The class version pins its MRO and every namespace and prototype view on it.
+        self.asm.ld(R10, R9, HDR_TY);
+        self.asm.cmpm32(R10, TYPE_VERSION, member.version);
+        self.asm.jcc(Cond::Ne, miss);
+        // The class's published instances are typed arrays.
+        self.asm.ld(R11, R9, objects::native::Native::OPERATIONS_OFFSET as i64);
+        self.asm.test(R11);
+        self.asm.jcc(Cond::E, miss);
+        let flags = if method { VIEW_PROTOTYPE } else { VIEW_PROTOTYPE | VIEW_LENGTH_TRACKING | VIEW_PENDING };
+        self.asm.ldb(R10, R9, i64::from(Field::JsTaFlags.offset()));
+        self.asm.e(|e| e.test_ri(W, R10, i32::from(flags)));
+        self.asm.jcc(Cond::Ne, miss);
+        if let Some(field) = member.dict_field {
+            // The instance `__dict__` past the payload (its operations table's content size).
+            self.asm.ld(R11, R11, objects::native::Native::CONTENT_SIZE_OFFSET as i64);
+            self.asm.alui(Alu::Add, R11, 7);
+            self.asm.alui(Alu::And, R11, -8);
+            let at = self.asm.mi(R9, R11, Scale::S1, i64::from(field) * 8);
+            self.asm.e(|e| e.mov_rm(X, R10, at));
+            self.asm.cmpi(R10, UNBOUND);
+        } else {
+            self.asm.ld(R10, R9, i64::from(Field::JsTaExpandos.offset()));
+            self.asm.cmpi(R10, UNDEFINED);
+        }
+        self.asm.jcc(Cond::Ne, miss);
+        if !member.prototype.is_none() {
+            self.asm.imm(R11, member.prototype.to_bits() & Value::PAYLOAD_MASK);
+            self.asm.cmpm32(R11, DICT_KEYS_VERSION, member.keys);
+            self.asm.jcc(Cond::Ne, miss);
+            self.asm.ld(R10, R11, i64::from(Field::DictPrototype.offset()));
+            self.asm.cmpi(R10, member.parent.to_bits());
+            self.asm.jcc(Cond::Ne, miss);
+        }
+        let Some(field) = member.field else {
+            self.asm.imm(RAX, member.function.to_bits());
+            self.asm.st(RDX, RCX, 0);
+            return;
+        };
+        // Inside its buffer (a detach empties it, a shrink may cut it off).
+        self.asm.ld(R11, R9, i64::from(Field::JsTaCell.offset()));
+        self.asm.ld(R10, R9, i64::from(Field::JsTaByteEnd.offset()));
+        self.asm.cmpm(R10, R11, i64::from(Field::BackingByteLen.offset()));
+        self.asm.jcc(Cond::A, miss);
+        match field {
+            MetadataField::Length => self.asm.ld(RAX, R9, i64::from(Field::JsTaLength.offset())),
+            MetadataField::ByteOffset => self.asm.ld(RAX, R9, i64::from(Field::JsTaByteOffset.offset())),
+            // A fixed view ends `length << shift` bytes past its offset.
+            MetadataField::ByteLength => {
+                self.asm.mov(RAX, R10);
+                self.asm.ld(R11, R9, i64::from(Field::JsTaByteOffset.offset()));
+                self.asm.alu(Alu::Sub, RAX, R11);
+            }
+        }
+        // A view's size is far below 2**46: the immediate int's tag on top.
+        self.asm.int_tag(RAX);
+    }
+
+    /// The member of an instance of a JS class extending `Array` (the receiver in `rdx`; the
+    /// stub arguments are kept for `miss`) that the site's single `Plan::ArrayMember` way
+    /// pins: `rax` = the member of the class views (a constant the class version pins), or
+    /// the value in its `Array.prototype` slot under that dict's keys version (for a method,
+    /// still the trained one), with the receiver or `NO_SELF` staged at `[rcx]` (`method`).
+    /// The receiver must keep no own property storage (the header flag clear); one that has
+    /// some takes `miss`, whose leaf checks it.
+    fn js_array_member(&mut self, member: vm::jit_api::js_cache::ArrayMemberHint, method: bool, miss: Label) {
+        self.asm.tag(R10, RDX);
+        self.asm.cmpi(R10, HEAP_HI); // Kind::Obj exactly: a subclass instance, not an exact array.
+        self.asm.jcc(Cond::Ne, miss);
+        self.asm.payload(R9, RDX);
+        // The class version pins its family (a list) and every prototype view on the walk.
+        self.asm.ld(R10, R9, HDR_TY);
+        self.asm.cmpm32(R10, TYPE_VERSION, member.version);
+        self.asm.jcc(Cond::Ne, miss);
+        self.asm.testm32(R9, HDR_AUX, objects::list::JS_PROPERTIES);
+        self.asm.jcc(Cond::Ne, miss);
+        if let Some(slot) = member.slot {
+            self.asm.imm(R11, slot.holder as u64);
+            self.asm.cmpm32(R11, DICT_KEYS_VERSION, slot.keys);
+            self.asm.jcc(Cond::Ne, miss);
+            self.asm.imm(R11, slot.slot as u64);
+            self.asm.ld(RAX, R11, 0);
+            if method {
+                // The receiver binding was decided for the trained member.
+                self.asm.cmpi(RAX, member.value.to_bits());
+                self.asm.jcc(Cond::Ne, miss);
+            }
+        } else {
+            self.asm.imm(RAX, member.value.to_bits());
+        }
+        if method {
+            if member.binds {
+                self.asm.st(RDX, RCX, 0);
+            } else {
+                self.asm.imm(R8, NO_SELF);
+                self.asm.st(R8, RCX, 0);
+            }
+        }
+    }
+
     fn js_typed_number(&mut self, hint: vm::jit_api::js_cache::TypedIndex, store: bool, miss: Label) {
         use vm::js_runtime::buffers::ElemKind::*;
 
@@ -4040,6 +4160,72 @@ impl Compiler<'_, '_> {
         self.asm.jcc(Cond::Be, slow);
     }
 
+    /// `r10` = trailing field `field` of the builtin-family object at `rdx` (a subclass
+    /// instance), located by the first `objects::instance::KNOWN_FIELDS` formula whose family
+    /// and pinned word match, or by a published native payload's content size, then `loaded`;
+    /// `slow` when none does. Uses `r8`.
+    fn family_field(&mut self, field: u32, loaded: Label, slow: Label) {
+        let tail = i64::from(field) * 8;
+        for &(kind, at) in objects::instance::KNOWN_FIELDS {
+            let next = self.asm.label();
+            self.asm.ldb(R8, RDX, HDR_KIND);
+            self.asm.cmpi32(R8, kind as u32);
+            self.asm.jcc(Cond::Ne, next);
+            if let Some(pin) = at.pin {
+                if pin.wide {
+                    self.asm.ld(R8, RDX, pin.offset as i64);
+                    if pin.mask != u64::MAX {
+                        self.asm.imm(R10, pin.mask);
+                        self.asm.alu(Alu::And, R8, R10);
+                    }
+                    self.asm.cmpi(R8, pin.value);
+                } else {
+                    self.asm.ld32(R8, RDX, pin.offset as i64);
+                    if pin.mask != u64::from(u32::MAX) {
+                        self.asm.e(|e| e.alu_ri(Alu::And, W, R8, pin.mask as i32));
+                    }
+                    self.asm.cmpi32(R8, pin.value as u32);
+                }
+                self.asm.jcc(Cond::Ne, next);
+            }
+            if let Some(count) = at.count {
+                // `round_up(base + (count << shift), 8) + extra`, from the length word.
+                if count.wide {
+                    self.asm.ld(R8, RDX, count.offset as i64);
+                } else {
+                    self.asm.ld32(R8, RDX, count.offset as i64);
+                }
+                if at.shift != 0 {
+                    self.asm.shift(Shift::Shl, R8, at.shift as u8);
+                }
+                let aligned = at.base % 8 == 0 && at.shift >= 3;
+                self.asm.alui(Alu::Add, R8, (at.base + if aligned { 0 } else { 7 }) as i32);
+                if !aligned {
+                    self.asm.alui(Alu::And, R8, -8);
+                }
+                let mem = self.asm.mi(RDX, R8, Scale::S1, at.extra as i64 + tail);
+                self.asm.e(|e| e.mov_rm(X, R10, mem));
+            } else {
+                self.asm.ld(R10, RDX, at.offset(0) as i64 + tail);
+            }
+            self.asm.jmp(loaded);
+            self.asm.bind(next);
+        }
+        // A published native payload: its static operations table holds the content size.
+        self.asm.ldb(R8, RDX, HDR_KIND);
+        self.asm.cmpi32(R8, ObjKind::Native as u32);
+        self.asm.jcc(Cond::Ne, slow);
+        self.asm.ld(R8, RDX, objects::native::Native::OPERATIONS_OFFSET as i64);
+        self.asm.test(R8);
+        self.asm.jcc(Cond::E, slow);
+        self.asm.ld(R8, R8, objects::native::Native::CONTENT_SIZE_OFFSET as i64);
+        self.asm.alui(Alu::Add, R8, 7);
+        self.asm.alui(Alu::And, R8, -8);
+        let mem = self.asm.mi(RDX, R8, Scale::S1, tail);
+        self.asm.e(|e| e.mov_rm(X, R10, mem));
+        self.asm.jmp(loaded);
+    }
+
     /// The guard chain of `plans` on the object in `R[source]`: each hit leaves its value in
     /// `r9` and continues at `done`; no match takes `slow`.
     fn attr_chain(
@@ -4093,16 +4279,22 @@ impl Compiler<'_, '_> {
                         if field > 4000 {
                             return false;
                         }
+                        let plain = self.asm.label();
+                        let loaded = self.asm.label();
                         self.asm.ldb(R8, RDX, HDR_KIND);
                         self.asm.cmpi32(R8, ObjKind::Instance as u32);
-                        self.asm.jcc(Cond::Ne, slow);
+                        self.asm.jcc(Cond::Ne, plain);
                         // The trailing fields follow the inline slots (`capacity` of them).
-                        self.asm.ld32(R8, RDX, HDR_AUX);
-                        self.asm.e(|e| e.alu_ri(Alu::And, W, R8, 0xff));
+                        self.asm.ld32(R10, RDX, HDR_AUX);
+                        self.asm.e(|e| e.alu_ri(Alu::And, W, R10, 0xff));
                         let at = self
                             .asm
-                            .mi(RDX, R8, Scale::S8, INLINE_VALUES + i64::from(field) * 8);
+                            .mi(RDX, R10, Scale::S8, INLINE_VALUES + i64::from(field) * 8);
                         self.asm.e(|e| e.mov_rm(X, R10, at));
+                        self.asm.jmp(loaded);
+                        self.asm.bind(plain);
+                        self.family_field(field, loaded, slow);
+                        self.asm.bind(loaded);
                         self.asm.cmpi(R10, UNBOUND);
                         self.asm.jcc(Cond::Ne, slow);
                         self.asm.imm(R9, bits);

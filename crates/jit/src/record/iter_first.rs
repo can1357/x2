@@ -26,6 +26,9 @@ pub(super) struct Candidate {
     group: Group,
     table: IrRef,
     values: bool,
+    /// Whether the table was empty when the producer recorded (nothing changes it before the
+    /// property read): the trace guards that and yields `undefined`.
+    empty: bool,
     method_name: Value,
     at: u32,
     count: u32,
@@ -35,8 +38,9 @@ pub(super) struct Candidate {
     next: Option<Next>,
 }
 
-/// The producer callee, its definition, receiver and private table are already guarded.
-pub(super) fn producer(rec: &mut Recorder, insn: &Insn, table: IrRef, values: bool) {
+/// The producer callee, its definition, receiver and private table are already guarded;
+/// `empty` is whether the table is empty now.
+pub(super) fn producer(rec: &mut Recorder, insn: &Insn, table: IrRef, values: bool, empty: bool) {
     if insn.op != Op::CALL_METHOD || insn.c != 0
         || rec.elided.is_some() || rec.snap_override.is_some() || access::runtime(rec).heap().alloc_observed()
     {
@@ -62,7 +66,7 @@ pub(super) fn producer(rec: &mut Recorder, insn: &Insn, table: IrRef, values: bo
     }
     rec.iter_first = Some(Candidate {
         group: Group { start: rec.ir.nins(), slots: rec.slots.clone(), pc: insn.pc },
-        table, values, method_name, at: get.pc, count: rec.count + 3, callgs: rec.callgs,
+        table, values, empty, method_name, at: get.pc, count: rec.count + 3, callgs: rec.callgs,
         depth: rec.frames.len(), next: None,
     });
 }
@@ -100,8 +104,7 @@ pub(super) fn consume(rec: &mut Recorder, insn: &Insn) -> RecResult<bool> {
     calls::guard_definition(rec, function, next.def)?;
     // The branded step creates an ordinary result with its own data property `value`,
     // even on exhaustion. No inherited getter or separately observable result exists.
-    let values = rec.ki64(i64::from(plan.values))?;
-    let first = helpers::call(rec, helpers::natives::JS_TABLE_FIRST, &[plan.table, values])?;
+    let first = access::js_table_first(rec, plan.table, plan.values, plan.empty)?;
     rec.pc = insn.pc;
     rec.needsnap = true;
     rec.set(insn.a, first);

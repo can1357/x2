@@ -132,6 +132,10 @@ pub struct Native {
 impl Native {
     /// Byte offset of the immutable operations pointer, guarded by compiled native payload accesses.
     pub const OPERATIONS_OFFSET: usize = offset_of!(Self, operations);
+    /// Byte offset, in the static operations table [`Self::OPERATIONS_OFFSET`] points to, of
+    /// the payload's content size (a `usize`: the bytes before its trailing fields), for
+    /// machine code locating a native subclass instance's fields.
+    pub const CONTENT_SIZE_OFFSET: usize = offset_of!(Operations, content_size);
 
     /// Identity of this allocation's static operation table; zero before publication.
     pub fn operations_address(&self) -> usize {

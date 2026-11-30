@@ -12,7 +12,7 @@
 
 use abi::Value;
 use vm::js_runtime::buffers::{self, ElemKind, JsTypedArray, VIEW_LENGTH_TRACKING, VIEW_PENDING};
-use vm::js_runtime::typed_array;
+use vm::js_runtime::typed_array::{self, Member, MemberPlan};
 
 use super::{JsType, Operand, conv, guard_type, i64_to_int, int32_input, typed_receiver};
 use crate::helpers::{self, ir_ok, members};
@@ -302,36 +302,74 @@ pub(super) fn select_pair(rec: &mut Recorder, fall: &ArmStore, jump: &ArmStore, 
 /// to the kind prototype dict and its parent link; guard those independently.
 pub(super) fn load_method(rec: &mut Recorder, insn: &Insn, object: Value, name: Value) -> RecResult<bool> {
     let Some(array) = buffers::typed_array(&object) else { return Ok(false) };
-    let rt = access::runtime_mut(rec);
-    let Some(plan) = typed_array::method_plan(rt, object, array, name) else { return Ok(false) };
-    let keys = objects::dict::keys_version(rt, plan.prototype);
-    if keys == 0 {
+    let Some(plan) = typed_array::member_plan(access::runtime_mut(rec), object, name, true) else {
+        return Ok(false);
+    };
+    let Member::Method(function) = plan.member else { return Ok(false) };
+    let receiver = rec.get(insn.b)?;
+    if !guard_member(rec, receiver, object, array, name, &plan)? {
         return Ok(false);
     }
-    let proto = rec.kobj(plan.prototype.value(rt))?;
-    let receiver = rec.get(insn.b)?;
-    access::guard_shape(rec, receiver, object, plan.version)?;
-    let own = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::JsTaExpandos as u16)?;
-    if plan.has_expandos {
-        // VIEW_PROTOTYPE is set when metadata overrides the instance's prototype.
-        guard_flags(rec, receiver, array.flags())?;
-        let map = rec.emit(IrOp::UNBOX, IrType::DICT.guarded(), own.0, 0)?;
-        let key = rec.kobj(name)?;
-        let found = helpers::call(rec, helpers::DICT_LOOKUP, &[map, key])?;
-        let missing = rec.kval(Value::MISSING)?;
-        rec.guard(IrOp::EQ, found, missing)?;
-    } else {
-        // A prototype override would create the expando store, too.
-        let undefined = rec.kval(Value::UNDEFINED)?;
-        rec.guard(IrOp::EQ, own, undefined)?;
-    }
-    access::guard_keys_version(rec, proto, Some(plan.prototype), keys)?;
-    let parent = rec.emit(IrOp::FLOAD, IrType::VAL, proto.0, Field::DictPrototype as u16)?;
-    let expected = rec.constant(plan.parent)?;
-    super::guard_identity(rec, parent, expected)?;
-    let callee = rec.constant(plan.descriptor)?;
+    // Staged as the interpreter's method load stages it (`js_cache`'s `TypedMember` hit):
+    // the method, then the receiver. A kind prototype's native method is an unbound
+    // descriptor that takes the receiver as its first argument.
+    let callee = rec.constant(function)?;
     rec.set(insn.a, callee);
     rec.set(insn.a + 2, receiver);
+    Ok(true)
+}
+
+/// Guards a [`typed_array::member_plan`] hit on the typed array `receiver` (`object`, with
+/// payload `array`, at record time) for `key`: the class version (its MRO, namespaces and
+/// prototype views), the flags byte (no replaced `[[Prototype]]`, the recorded length mode),
+/// no own `key` ([`typed_array::lacks_own`]: the subclass instance's `__dict__` field read in
+/// place, else the payload's expando store), and, past a subclass's own prototypes, the kind
+/// prototype's keys version and parent link. False when a check cannot be expressed; a guard
+/// already emitted then only narrows the trace.
+fn guard_member(
+    rec: &mut Recorder,
+    receiver: IrRef,
+    object: Value,
+    array: &JsTypedArray,
+    key: Value,
+    plan: &MemberPlan,
+) -> RecResult<bool> {
+    let rt = access::runtime_mut(rec);
+    let kind_prototype = match plan.kind_prototype {
+        Some((prototype, parent)) => match objects::dict::keys_version(rt, prototype) {
+            0 => return Ok(false),
+            keys => Some((prototype, parent, keys)),
+        },
+        None => None,
+    };
+    access::guard_shape(rec, receiver, object, plan.version)?;
+    // VIEW_PROTOTYPE is set when metadata overrides the instance's prototype.
+    guard_flags(rec, receiver, array.flags())?;
+    if access::runtime(rec).type_of(object).layout().has_dict() {
+        if !access::unshadowed_inline(rec, receiver, object, key)? {
+            return Ok(false);
+        }
+    } else {
+        let own = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::JsTaExpandos as u16)?;
+        if typed_array::existing_expandos(access::runtime(rec), object).is_some() {
+            let map = rec.emit(IrOp::UNBOX, IrType::DICT.guarded(), own.0, 0)?;
+            let key = rec.kobj(key)?;
+            let found = helpers::call(rec, helpers::DICT_LOOKUP, &[map, key])?;
+            let missing = rec.kval(Value::MISSING)?;
+            rec.guard(IrOp::EQ, found, missing)?;
+        } else {
+            let undefined = rec.kval(Value::UNDEFINED)?;
+            rec.guard(IrOp::EQ, own, undefined)?;
+        }
+    }
+    if let Some((prototype, parent, keys)) = kind_prototype {
+        let value = prototype.value(access::runtime(rec));
+        let proto = rec.kobj(value)?;
+        access::guard_keys_version(rec, proto, Some(prototype), keys)?;
+        let link = rec.emit(IrOp::FLOAD, IrType::VAL, proto.0, Field::DictPrototype as u16)?;
+        let expected = rec.constant(parent)?;
+        super::guard_identity(rec, link, expected)?;
+    }
     Ok(true)
 }
 
@@ -444,44 +482,35 @@ pub(super) fn set_elem(
     Ok(true)
 }
 
-/// The exact builtin instance's `length`, `byteLength` or `byteOffset` (no subclass, whose
-/// prototype may redefine them); `None` for other names.
+/// A typed array's `length`, `byteLength` or `byteOffset` (of an exact instance or of a
+/// subclass instance whose prototypes leave the shared getter visible); `None` for other
+/// names.
 pub(super) fn metadata(rec: &mut Recorder, slot: usize, object: Value, key: Value, name: &[u8]) -> RecResult<Option<IrRef>> {
-    let Some(array) = number_array(&object) else {
+    let Some(array) = buffers::typed_array(&object) else {
         return Ok(None);
     };
     let (kind, flags, count) = (array.kind(), array.flags(), array.length());
     if name != b"length" && name != b"byteLength" && name != b"byteOffset" {
         return Ok(None);
     }
-    let rt = access::runtime_mut(rec);
-    let Some((version, prototype, parent)) = typed_array::metadata_plan(rt, object, key) else {
+    let Some(plan) = typed_array::member_plan(access::runtime_mut(rec), object, key, false)
+        .filter(|plan| plan.member == Member::Metadata)
+    else {
         return Ok(None);
     };
-    let keys = objects::dict::keys_version(rt, prototype);
-    if keys == 0 { return Ok(None); }
-    let proto = rec.kobj(prototype.value(rt))?;
     let receiver = rec.get(slot)?;
-    access::guard_shape(rec, receiver, object, version)?;
-    let own = rec.emit(IrOp::FLOAD, IrType::VAL, receiver.0, Field::JsTaExpandos as u16)?;
-    let undefined = rec.kval(Value::UNDEFINED)?;
-    rec.guard(IrOp::EQ, own, undefined)?;
-    access::guard_keys_version(rec, proto, Some(prototype), keys)?;
-    let link = rec.emit(IrOp::FLOAD, IrType::VAL, proto.0, Field::DictPrototype as u16)?;
-    let expected = rec.constant(parent)?;
-    super::guard_identity(rec, link, expected)?;
+    if !guard_member(rec, receiver, object, array, key, &plan)? {
+        return Ok(None);
+    }
     // A nonempty fixed-length view was in bounds at recording; others take the helper (an
-    // empty or detached one is rare in a loop).
+    // empty or detached one is rare in a loop). `guard_member` guarded the flags.
     if !fixed_length(flags) || count == 0 {
         if name != b"length" {
             return Ok(None);
         }
-        // The flags also exclude a replaced `[[Prototype]]`.
-        guard_flags(rec, receiver, flags)?;
         let len = helpers::call(rec, members::JS_TYPED_LEN, &[receiver])?;
         return i64_to_int(rec, len).map(Some);
     }
-    guard_flags(rec, receiver, flags)?;
     guard_live(rec, receiver)?;
     let result = match name {
         b"length" => length(rec, receiver)?,

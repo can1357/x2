@@ -1756,8 +1756,7 @@ fn named_property(
 ) -> RecResult<Option<IrRef>> {
     let object = rec.value(slot);
     let property_key = key.value(rec);
-    if typed_array::exact(access::runtime(rec), &object).is_some()
-        && let Some(name) = string::narrow_units(&text)
+    if let Some(name) = string::narrow_units(&text)
         && let Some(value) = typed::metadata(rec, slot, object, property_key, name)?
     {
         guard_key_name(rec, key)?;
@@ -1853,6 +1852,19 @@ fn named_property(
         }
         rec.get(slot)?;
         chain_property(rec, proto, None, key, true)?
+    } else if js_runtime::array_subclass_items(access::runtime(rec), object).is_some() {
+        if js_runtime::canonical_index(key.value(rec)).is_some() {
+            return indexed_read(rec, slot, object, key);
+        }
+        guard_key_name(rec, key)?;
+        key = Operand::name(key.value(rec));
+        if is_length(text) {
+            // An array's own `length`, which nothing shadows.
+            let receiver = typed_receiver(rec, slot, object)?;
+            let len = list_len(rec, receiver)?;
+            return i64_to_int(rec, len).map(Some);
+        }
+        array_subclass_property(rec, slot, object, key)?
     } else {
         return Ok(None);
     };
@@ -2228,7 +2240,11 @@ fn indexed_read(
     object: Value,
     key: Operand,
 ) -> RecResult<Option<IrRef>> {
-    let items = Gc::<List>::exact(object);
+    // An instance of a class extending `Array` reads its own elements alike, under a guard
+    // of its class; a miss would consult its class's prototypes, which only the
+    // interpreter walks.
+    let subclass = js_runtime::array_subclass_items(access::runtime(rec), object);
+    let items = Gc::<List>::exact(object).or(subclass);
     let text = Gc::<Str>::exact(object);
     if items.is_none() && text.is_none() {
         return Ok(None);
@@ -2242,8 +2258,11 @@ fn indexed_read(
         }
         return Ok(None);
     };
+    if subclass.is_some_and(|items| !list::has_own_index(items, index)) {
+        return Ok(None);
+    }
     let index_ref = raw_index(rec, key, index)?;
-    let receiver = rec.get(slot)?;
+    let receiver = if subclass.is_some() { typed_receiver(rec, slot, object)? } else { rec.get(slot)? };
     if let Some(items) = items {
         if list::has_holes(items) {
             guard_index(rec, index_ref)?;
@@ -2644,6 +2663,61 @@ pub(super) fn guard_method_callee(rec: &mut Recorder, callee: IrRef, observed: V
     Ok(expected)
 }
 
+/// Guards that the instance of a class extending `Array` (`receiver`, with list `items` at
+/// record time) has no own property `key` besides its elements and `length`: no own property
+/// storage (the header flag clear), or a plain one without `key`, read where it lies after
+/// the `cap` item words (`List::properties_slot`). False when only the interpreter can tell
+/// (a storage with descriptor metadata, or `key` present).
+fn guard_array_lacks(rec: &mut Recorder, receiver: IrRef, items: Gc<List>, key: Value) -> RecResult<bool> {
+    let aux = rec.emit(IrOp::FLOAD, IrType::U32, receiver.0, Field::HdrAux as u16)?;
+    let mask = access::k32(rec, objects::list::JS_PROPERTIES)?;
+    let flag = rec.emit(IrOp::BAND, IrType::U32, aux.0, mask.0)?;
+    let Some(storage) = list::js_properties(items) else {
+        let zero = access::k32(rec, 0)?;
+        rec.guard(IrOp::EQ, flag, zero)?;
+        return Ok(true);
+    };
+    rec.guard(IrOp::EQ, flag, mask)?;
+    let buffer = rec.emit(IrOp::FLOAD, IrType::PTR, receiver.0, Field::ListItems as u16)?;
+    let cap = rec.emit(IrOp::FLOAD, IrType::I64, receiver.0, Field::ListCap as u16)?;
+    let three = rec.ki64(3)?;
+    let bytes = rec.emit(IrOp::BSHL, IrType::I64, cap.0, three.0)?;
+    let at = rec.emit(IrOp::ADD, IrType::PTR, buffer.0, bytes.0)?;
+    let loaded = rec.emit(IrOp::XLOAD, IrType::VAL, at.0, crate::ir::ops::XLOAD_VALUE | 3)?;
+    access::guard_dict_lacks(rec, loaded, storage, key)
+}
+
+/// The named member `key` (a constant name) of an instance of a class extending `Array`
+/// (`object`, in `slot`): not an own property ([`guard_array_lacks`]), then the prototype
+/// views of its class, which the class version guard pins
+/// ([`js_runtime::view_chain_member`]), then the prototype chain they lead to
+/// (`Array.prototype`, guarded by [`chain_property`]). `None` when the trace cannot follow.
+fn array_subclass_property(rec: &mut Recorder, slot: usize, object: Value, key: Operand) -> RecResult<Option<Property>> {
+    let name = key.value(rec);
+    // Elements and `length` are own properties the views never see.
+    if js_runtime::canonical_index(name).is_some() || Gc::<Str>::exact(name).is_some_and(is_length) {
+        return Ok(None);
+    }
+    let rt = access::runtime(rec);
+    let Some(items) = js_runtime::array_subclass_items(rt, object) else { return Ok(None) };
+    let class = rt.type_of(object);
+    let Some((member, next)) = js_runtime::view_chain_member(access::runtime_mut(rec), class, name) else {
+        return Ok(None);
+    };
+    let receiver = rec.get(slot)?;
+    access::guard_type_version(rec, receiver, class.version.get())?;
+    if !guard_array_lacks(rec, receiver, items, name)? {
+        return Ok(None);
+    }
+    match member {
+        Some(value) => {
+            let loaded = rec.constant(value)?;
+            Ok(Some(Some((value, loaded))))
+        }
+        None => chain_property(rec, next, None, key, true),
+    }
+}
+
 /// An array's own named properties and `[[Prototype]]` override (its JS-properties slot)
 /// precede `Array.prototype`: guard that the array in `slot` has none. `true` for other
 /// receivers; `false`, emitting nothing, when the recorded array has them.
@@ -2793,6 +2867,8 @@ fn load_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
         }
     } else if js_runtime::exact_property_dict(access::runtime(rec), object).is_some() {
         chain_property(rec, object, Some(insn.b), key, true)?
+    } else if js_runtime::array_subclass_items(access::runtime(rec), object).is_some() {
+        array_subclass_property(rec, insn.b, object, key)?
     } else if AnyGen::downcast(object).is_some() {
         let receiver = rec.get(insn.b)?;
         access::guard_type_is(rec, receiver, access::runtime(rec).type_of(object))?;
@@ -2888,12 +2964,17 @@ fn set_elem(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     if !js_runtime::native_expando_receiver(access::runtime(rec), object) && seen.is_obj() && access::js_symbol(rec, insn)? {
         return Ok(());
     }
-    if let Some(items) = Gc::<List>::exact(object)
+    // An instance of a class extending `Array` overwrites a present element of its dense
+    // storage alike, under a guard of its class; other stores may meet its prototypes.
+    let subclass = js_runtime::array_subclass_items(access::runtime(rec), object).filter(|&items| {
+        !list::has_holes(items) && js_runtime::canonical_index(seen).is_some_and(|index| index < list::len(items))
+    });
+    if let Some(items) = Gc::<List>::exact(object).or(subclass)
         && let Some(index) = js_runtime::canonical_index(seen)
         && (index < list::len(items) || index <= MAX_LIST_INDEX)
     {
         let index_ref = index_ref(rec, key, index)?;
-        let receiver = rec.get(insn.b)?;
+        let receiver = if subclass.is_some() { typed_receiver(rec, insn.b, object)? } else { rec.get(insn.b)? };
         let item = access::value_ref(rec, insn.a)?;
         let dense = !list::has_holes(items);
         if dense && index < list::len(items) {

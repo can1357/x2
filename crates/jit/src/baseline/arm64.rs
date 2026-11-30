@@ -505,6 +505,135 @@ impl Asm {
         }
     }
 
+    /// A typed array's (exact or subclass instance) member that the site's single
+    /// `Plan::TypedMember` way pins, on the receiver in `x2` (the stub arguments are kept for
+    /// `miss`): `x0` = the pinned method with the receiver staged at `[x3]` (`method`), or the
+    /// live `length`/`byteLength`/`byteOffset` of a fixed-length view inside its buffer, boxed.
+    /// The guards are the interpreter's: the class version, no replaced `[[Prototype]]`, no
+    /// own property store (an existing `__dict__` or expando table takes `miss`), and the kind
+    /// prototype's keys version and parent link.
+    fn js_typed_member(&mut self, member: vm::jit_api::js_cache::TypedMemberHint, method: bool, miss: Label) {
+        use crate::ir::field::Field;
+        use vm::jit_api::js_cache::MetadataField;
+        use vm::js_runtime::buffers::{VIEW_LENGTH_TRACKING, VIEW_PENDING, VIEW_PROTOTYPE};
+
+        self.tag(X6, X2);
+        self.cmp_tag(X6, HEAP_HI); // Kind::Obj exactly, not the heap range.
+        self.b_cond(Cond::Ne, miss);
+        self.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
+        self.mem(IntMem::Ldrb, X6, X5, HDR_KIND);
+        self.put(a::cmp_imm(W, X6, ObjKind::Native as u32, false));
+        self.b_cond(Cond::Ne, miss);
+        // The class version pins its MRO and every namespace and prototype view on it.
+        self.ldr(X6, X5, HDR_TY);
+        self.mem(IntMem::LdrW, X6, X6, TYPE_VERSION);
+        self.imm(X16, u64::from(member.version));
+        self.put(a::cmp(W, X6, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, miss);
+        // The class's published instances are typed arrays.
+        self.ldr(X8, X5, objects::native::Native::OPERATIONS_OFFSET as i64);
+        self.cbz(false, X, X8, miss);
+        let flags = if method { VIEW_PROTOTYPE } else { VIEW_PROTOTYPE | VIEW_LENGTH_TRACKING | VIEW_PENDING };
+        self.mem(IntMem::Ldrb, X6, X5, i64::from(Field::JsTaFlags.offset()));
+        self.imm(X16, u64::from(flags));
+        self.put(a::tst(W, X6, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, miss);
+        if let Some(field) = member.dict_field {
+            // The instance `__dict__` past the payload (its operations table's content size).
+            self.ldr(X8, X8, objects::native::Native::CONTENT_SIZE_OFFSET as i64);
+            self.put(a::add_imm(AddSub::Add, X, X8, X8, 7, false));
+            self.put(a::logical_imm(Logic::And, X, X8, X8, !7u64));
+            self.put(a::add_shifted(AddSub::Add, X, X8, X5, X8, Shift::Lsl, 0));
+            self.ldr(X6, X8, i64::from(field) * 8);
+            self.imm(X16, UNBOUND);
+        } else {
+            self.ldr(X6, X5, i64::from(Field::JsTaExpandos.offset()));
+            self.imm(X16, UNDEFINED);
+        }
+        self.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, miss);
+        if !member.prototype.is_none() {
+            self.imm(X8, member.prototype.to_bits() & Value::PAYLOAD_MASK);
+            self.mem(IntMem::LdrW, X6, X8, DICT_KEYS_VERSION);
+            self.imm(X16, u64::from(member.keys));
+            self.put(a::cmp(W, X6, X16, Shift::Lsl, 0));
+            self.b_cond(Cond::Ne, miss);
+            self.ldr(X6, X8, i64::from(Field::DictPrototype.offset()));
+            self.imm(X16, member.parent.to_bits());
+            self.put(a::cmp(X, X6, X16, Shift::Lsl, 0));
+            self.b_cond(Cond::Ne, miss);
+        }
+        let Some(field) = member.field else {
+            self.imm(X0, member.function.to_bits());
+            self.str(X2, X3, 0);
+            return;
+        };
+        // Inside its buffer (a detach empties it, a shrink may cut it off).
+        self.ldr(X8, X5, i64::from(Field::JsTaCell.offset()));
+        self.ldr(X6, X5, i64::from(Field::JsTaByteEnd.offset()));
+        self.ldr(X7, X8, i64::from(Field::BackingByteLen.offset()));
+        self.put(a::cmp(X, X6, X7, Shift::Lsl, 0));
+        self.b_cond(Cond::Hi, miss);
+        match field {
+            MetadataField::Length => self.ldr(X0, X5, i64::from(Field::JsTaLength.offset())),
+            MetadataField::ByteOffset => self.ldr(X0, X5, i64::from(Field::JsTaByteOffset.offset())),
+            // A fixed view ends `length << shift` bytes past its offset.
+            MetadataField::ByteLength => {
+                self.ldr(X7, X5, i64::from(Field::JsTaByteOffset.offset()));
+                self.put(a::add_shifted(AddSub::Sub, X, X0, X6, X7, Shift::Lsl, 0));
+            }
+        }
+        self.box_native_int(X0);
+    }
+
+    /// The member of an instance of a JS class extending `Array` (the receiver in `x2`; the
+    /// stub arguments are kept for `miss`) that the site's single `Plan::ArrayMember` way
+    /// pins: `x0` = the member of the class views (a constant the class version pins), or
+    /// the value in its `Array.prototype` slot under that dict's keys version (for a method,
+    /// still the trained one), with the receiver or `NO_SELF` staged at `[x3]` (`method`).
+    /// The receiver must keep no own property storage (the header flag clear); one that has
+    /// some takes `miss`, whose leaf checks it.
+    fn js_array_member(&mut self, member: vm::jit_api::js_cache::ArrayMemberHint, method: bool, miss: Label) {
+        self.tag(X6, X2);
+        self.cmp_tag(X6, HEAP_HI); // Kind::Obj exactly: a subclass instance, not an exact array.
+        self.b_cond(Cond::Ne, miss);
+        self.put(a::logical_imm(Logic::And, X, X5, X2, Value::PAYLOAD_MASK));
+        // The class version pins its family (a list) and every prototype view on the walk.
+        self.ldr(X6, X5, HDR_TY);
+        self.mem(IntMem::LdrW, X6, X6, TYPE_VERSION);
+        self.imm(X16, u64::from(member.version));
+        self.put(a::cmp(W, X6, X16, Shift::Lsl, 0));
+        self.b_cond(Cond::Ne, miss);
+        self.mem(IntMem::LdrW, X6, X5, HDR_AUX);
+        self.put(a::tst_imm(W, X6, u64::from(objects::list::JS_PROPERTIES)));
+        self.b_cond(Cond::Ne, miss);
+        if let Some(slot) = member.slot {
+            self.imm(X8, slot.holder as u64);
+            self.mem(IntMem::LdrW, X6, X8, DICT_KEYS_VERSION);
+            self.imm(X16, u64::from(slot.keys));
+            self.put(a::cmp(W, X6, X16, Shift::Lsl, 0));
+            self.b_cond(Cond::Ne, miss);
+            self.imm(X8, slot.slot as u64);
+            self.ldr(X0, X8, 0);
+            if method {
+                // The receiver binding was decided for the trained member.
+                self.imm(X16, member.value.to_bits());
+                self.put(a::cmp(X, X0, X16, Shift::Lsl, 0));
+                self.b_cond(Cond::Ne, miss);
+            }
+        } else {
+            self.imm(X0, member.value.to_bits());
+        }
+        if method {
+            if member.binds {
+                self.str(X2, X3, 0);
+            } else {
+                self.imm(X7, NO_SELF);
+                self.str(X7, X3, 0);
+            }
+        }
+    }
+
     /// Single raw access to a fixed numeric view. Preserve all stub arguments on a miss.
     fn js_typed_number(&mut self, hint: vm::jit_api::js_cache::TypedIndex, store: bool, miss: Label) {
         use crate::ir::field::Field;
@@ -3516,6 +3645,8 @@ impl Compiler<'_, '_> {
             match hint {
                 InlineJs::Dense => self.asm.js_array_slot(op == Op::JS_SET_ELEM, miss),
                 InlineJs::TypedNumber(hint) => self.asm.js_typed_number(hint, op == Op::JS_SET_ELEM, miss),
+                InlineJs::TypedMember(member) => self.asm.js_typed_member(member, op == Op::JS_LOAD_METHOD, miss),
+                InlineJs::ArrayMember(member) => self.asm.js_array_member(member, op == Op::JS_LOAD_METHOD, miss),
                 InlineJs::Length(array) => {
                     self.asm.tag(X6, X2);
                     self.asm.cmp_tag(X6, if array { LIST_HI } else { STR_HI });
@@ -4202,6 +4333,61 @@ impl Compiler<'_, '_> {
         self.asm.b_cond(Cond::Ls, slow);
     }
 
+    /// `x7` = trailing field `field` of the builtin-family object at `x2` (a subclass
+    /// instance), located by the first `objects::instance::KNOWN_FIELDS` formula whose family
+    /// and pinned word match, or by a published native payload's content size, then `loaded`;
+    /// `slow` when none does. Uses `x5` and `x16`.
+    fn family_field(&mut self, field: u32, loaded: Label, slow: Label) {
+        let tail = i64::from(field) * 8;
+        for &(kind, at) in objects::instance::KNOWN_FIELDS {
+            let next = self.asm.label();
+            self.asm.mem(IntMem::Ldrb, X5, X2, HDR_KIND);
+            self.asm.put(a::cmp_imm(W, X5, kind as u32, false));
+            self.asm.b_cond(Cond::Ne, next);
+            if let Some(pin) = at.pin {
+                let (mem, width, all) =
+                    if pin.wide { (IntMem::LdrX, X, u64::MAX) } else { (IntMem::LdrW, W, u64::from(u32::MAX)) };
+                self.asm.mem(mem, X5, X2, pin.offset as i64);
+                if pin.mask != all {
+                    self.asm.imm(X16, pin.mask);
+                    self.asm.put(a::logical_reg(Logic::And, width, X5, X5, X16, Shift::Lsl, 0));
+                }
+                self.asm.imm(X16, pin.value);
+                self.asm.put(a::cmp(width, X5, X16, Shift::Lsl, 0));
+                self.asm.b_cond(Cond::Ne, next);
+            }
+            if let Some(count) = at.count {
+                // `round_up(base + (count << shift), 8) + extra`, from the length word.
+                let mem = if count.wide { IntMem::LdrX } else { IntMem::LdrW };
+                self.asm.mem(mem, X5, X2, count.offset as i64);
+                let aligned = at.base % 8 == 0 && at.shift >= 3;
+                self.asm.imm(X16, (at.base + if aligned { 0 } else { 7 }) as u64);
+                self.asm.put(a::add_shifted(AddSub::Add, X, X5, X16, X5, Shift::Lsl, at.shift));
+                if !aligned {
+                    self.asm.put(a::logical_imm(Logic::And, X, X5, X5, !7u64));
+                }
+                self.asm.put(a::add_shifted(AddSub::Add, X, X5, X2, X5, Shift::Lsl, 0));
+                self.asm.ldr(X7, X5, at.extra as i64 + tail);
+            } else {
+                self.asm.ldr(X7, X2, at.offset(0) as i64 + tail);
+            }
+            self.asm.b(Target::Label(loaded));
+            self.asm.bind(next);
+        }
+        // A published native payload: its static operations table holds the content size.
+        self.asm.mem(IntMem::Ldrb, X5, X2, HDR_KIND);
+        self.asm.put(a::cmp_imm(W, X5, ObjKind::Native as u32, false));
+        self.asm.b_cond(Cond::Ne, slow);
+        self.asm.ldr(X5, X2, objects::native::Native::OPERATIONS_OFFSET as i64);
+        self.asm.cbz(false, X, X5, slow);
+        self.asm.ldr(X5, X5, objects::native::Native::CONTENT_SIZE_OFFSET as i64);
+        self.asm.put(a::add_imm(AddSub::Add, X, X5, X5, 7, false));
+        self.asm.put(a::logical_imm(Logic::And, X, X5, X5, !7u64));
+        self.asm.put(a::add_shifted(AddSub::Add, X, X5, X2, X5, Shift::Lsl, 0));
+        self.asm.ldr(X7, X5, tail);
+        self.asm.b(Target::Label(loaded));
+    }
+
     /// The guard chain of `plans` on the object in `R[source]`: each hit leaves its value in
     /// `x6` and continues at `done`; no match takes `slow`.
     fn attr_chain(
@@ -4259,16 +4445,22 @@ impl Compiler<'_, '_> {
                         if field > 4000 {
                             return false;
                         }
+                        let plain = self.asm.label();
+                        let loaded = self.asm.label();
                         self.asm.mem(IntMem::Ldrb, X5, X2, HDR_KIND);
                         self.asm
                             .put(a::cmp_imm(W, X5, ObjKind::Instance as u32, false));
-                        self.asm.b_cond(Cond::Ne, slow);
+                        self.asm.b_cond(Cond::Ne, plain);
                         // The trailing fields follow the inline slots (`capacity` of them).
-                        self.asm.mem(IntMem::LdrW, X5, X2, HDR_AUX);
-                        self.asm.put(a::logical_imm(Logic::And, W, X5, X5, 0xff));
+                        self.asm.mem(IntMem::LdrW, X16, X2, HDR_AUX);
+                        self.asm.put(a::logical_imm(Logic::And, W, X16, X16, 0xff));
                         self.asm
-                            .put(a::add_shifted(AddSub::Add, X, X7, X2, X5, Shift::Lsl, 3));
+                            .put(a::add_shifted(AddSub::Add, X, X7, X2, X16, Shift::Lsl, 3));
                         self.asm.ldr(X7, X7, INLINE_VALUES + i64::from(field) * 8);
+                        self.asm.b(Target::Label(loaded));
+                        self.asm.bind(plain);
+                        self.family_field(field, loaded, slow);
+                        self.asm.bind(loaded);
                         self.asm.imm(X16, UNBOUND);
                         self.asm.put(a::cmp(X, X7, X16, Shift::Lsl, 0));
                         self.asm.b_cond(Cond::Ne, slow);

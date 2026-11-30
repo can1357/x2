@@ -351,7 +351,14 @@ whose lookup starts at a fixed native prototype (`BuiltinReceiver`: any generato
 (`Plan::Prototype`, the hit re-checking the receiver's kind and the prototype's guard). A
 prototype with descriptor metadata (non-enumerable methods, a `[[Prototype]]` override) is
 guarded by its keys version, which an accessor poisons, for an own hit only; a miss through
-it takes the slow path.
+it takes the slow path. An instance of a JS class extending `Array` caches a named read or
+method load past its own properties (`Plan::ArrayMember`): the hit checks the class
+version, which pins every prototype view of its class chain (`js_runtime::view_chain_member`),
+and that the receiver has no own property storage or a plain one (no descriptor metadata,
+hence no `[[Prototype]]` override) without the name; a member of the views is weak (the
+version pins it), one past them is an `Array.prototype` (or `Object.prototype`) entry
+guarded as `Plan::Prototype` guards it. `length`, elements, accessors and own properties
+take the slow path.
 
 **Native next bodies (`ITER_NEXT_NATIVE` c2).** Installed for an iterator whose next body is
 native and that no type-check-only form covers: the sequence (bytes, bytearray, wide str,
@@ -515,8 +522,8 @@ Every plan has a `version` the hit compares, so `--deopt-stress` poisons `versio
   entry decoding. Other descriptors bail at once (their hits call the body).
 - `CALL_METHOD_LEAF` (fb): a `CALL_METHOD_NATIVE` plan whose `aux` leaf field (bits 19-24) names
   a leaf that calls nothing: `list.append` into spare capacity, `Map` get/set/has/delete and
-  `Set` add/has/delete on a key that needs no conversion (an insert fills spare capacity or an
-  indexed hole, a removal does not compact), array `push`/`pop`
+  `Set` add/has/delete on a key that needs no conversion (an insert fills spare capacity and
+  needs no larger index, a removal does not compact), array `push`/`pop`
   and `charCodeAt` on one-byte text. Its fast variant is that leaf alone and keeps no frame; a
   decline or guard miss bails to the `CALL_METHOD_NATIVE` fast handler on the same site (the
   generic variant elsewhere). Scanning leaves (`shift`, `includes`, `indexOf`, string searches)

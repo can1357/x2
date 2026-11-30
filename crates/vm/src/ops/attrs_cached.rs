@@ -115,6 +115,10 @@ fn method_shadow_leaf<'a>(
         // SAFETY: an `Instance` whose type's layout has the field.
         return Some(unsafe { instance::field_unchecked(object, field) }.is_unbound());
     }
+    // A builtin subclass instance (dict, str, list, tuple …): its fields located in place.
+    if let Some(value) = instance::family_field(object, field) {
+        return Some(value.is_unbound());
+    }
     (!leaf).then(|| instance::field(rt(), object, field).is_unbound())
 }
 

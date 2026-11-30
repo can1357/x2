@@ -94,6 +94,9 @@ enum Leaf {
     BisectLeft,
     /// `_bisect.bisect_right` (`bisect.bisect`) of a float in a list or tuple of floats.
     BisectRight,
+    /// `builtins.next` of one exact forward dict key or value iterator with an entry ahead
+    /// (`next(iter(d))`, the oldest key).
+    Next,
 }
 
 /// `CALL`/`CALL_KW A, B, C`: callee `R[B-2]`, arguments `R[B..B+C]`. An exact Python
@@ -297,6 +300,19 @@ pub(super) fn call(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
             rec.set(insn.a, argument);
             return Ok(());
         }
+        // `BigInt(n)` of an integral Number in the immediate range: a new word-sized BigInt.
+        if insn.c == 1
+            && let Some(class) = bigint
+            && callee == class.value(rt)
+            && super::js::bigint::number_fits(rec.value(insn.b))
+        {
+            let callee_ref = value_ref(rec, callee_slot)?;
+            guard_identity(rec, callee_ref, callee)?;
+            guard_constructor_class(rec, class)?;
+            let result = super::js::bigint::from_number(rec, insn.b)?;
+            rec.set(insn.a, result);
+            return Ok(());
+        }
     }
     call_leaf(rec, insn, callee_slot, insn.b..insn.b + insn.c)
 }
@@ -478,6 +494,16 @@ pub(super) fn call_method(rec: &mut Recorder, insn: &Insn) -> RecResult<()> {
     }
     if error_init(rec, insn, callee_slot, callee, receiver)? {
         return Ok(());
+    }
+    // `dict.get` of a dict subclass (an `OrderedDict`) reads the table as for an exact dict
+    // when the lookup needs no Python: probe it before the generic native call.
+    if (1..=2).contains(&insn.c)
+        && !receiver.is_kind(Kind::Dict)
+        && is_dict_get(runtime(rec), callee, receiver)
+        && Gc::<Dict>::downcast(receiver)
+            .is_some_and(|mapping| dict::lookup_fast(runtime(rec), mapping, rec.value(insn.b + 1)).is_some())
+    {
+        return dict_get(rec, insn, callee_slot);
     }
     let window = insn.b + usize::from(receiver.is_no_self())..insn.b + 1 + insn.c;
     if native_call(rec, insn, callee_slot, callee, window)? {
@@ -2750,22 +2776,27 @@ fn object_setattr(
     Ok(true)
 }
 
-/// Whether `callee(receiver, ...)` is `dict.get` on an exact dict.
+/// Whether `callee(receiver, ...)` is `dict.get` on an exact dict, or on a dict subclass
+/// instance whose type has a version (`dict.get` never consults a subclass's hooks).
 fn is_dict_get(rt: &Rt, callee: Value, receiver: Value) -> bool {
-    receiver.is_kind(Kind::Dict)
+    (receiver.is_kind(Kind::Dict)
+        || Gc::<Dict>::downcast(receiver).is_some_and(|mapping| mapping.ty().version.get() != 0))
         && matches!(
             descr::native_entry(callee),
             Some(NativeEntry::Unbound { def, owner }) if def.name == "get" && owner == rt.ty(BuiltinType::Dict)
         )
 }
 
-/// `CALL_METHOD A, B, C` of `dict.get(key[, default])` on an exact dict, when the key is
-/// decided without Python. An identity hit uses the same probe loop as subscription and
-/// update. Other hits and misses use `dict_lookup`; a callback runs through `CALLG`.
+/// `CALL_METHOD A, B, C` of `dict.get(key[, default])` on an exact dict or a dict subclass
+/// instance (its type version guarded), when the key is decided without Python. An identity
+/// hit and a provable miss use the same probe loop as subscription and update. Other hits
+/// and misses use `dict_lookup`; a callback runs through `CALLG`.
 fn dict_get(rec: &mut Recorder, insn: &Insn, callee_slot: usize) -> RecResult<()> {
     let rt = runtime(rec);
     let (mapping, key) = (rec.value(insn.b), rec.value(insn.b + 1));
-    let Some(mapping) = Gc::<Dict>::exact(mapping) else {
+    let Some(mapping) = Gc::<Dict>::downcast(mapping)
+        .filter(|candidate| mapping.is_kind(Kind::Dict) || candidate.ty().version.get() != 0)
+    else {
         return other_call(rec, insn, rec.value(callee_slot));
     };
     let Some(found) = dict::lookup_fast(rt, mapping, key) else {
@@ -2774,12 +2805,18 @@ fn dict_get(rec: &mut Recorder, insn: &Insn, callee_slot: usize) -> RecResult<()
     let callee = rec.value(callee_slot);
     let callee_ref = value_ref(rec, callee_slot)?;
     guard_identity(rec, callee_ref, callee)?;
-    let receiver = rec.get(insn.b)?;
+    let receiver = access::guard_dict(rec, insn.b, mapping)?;
     if found.is_some()
         && let Some((at, _, _)) =
             access::first_probe(rec, mapping, receiver, key, Some(insn.b + 1), false)?
     {
         let value = rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)?;
+        rec.set(insn.a, value);
+        return Ok(());
+    }
+    // A miss the same probe proves (an int, str or inline heap int key): the default.
+    if found.is_none() && access::guard_dict_get_miss(rec, receiver, mapping, insn.b + 1)? {
+        let value = if insn.c == 2 { value_ref(rec, insn.b + 2)? } else { IrRef::NONE };
         rec.set(insn.a, value);
         return Ok(());
     }
@@ -3479,6 +3516,7 @@ fn leaf_of(rt: &Rt, callee: Value) -> Option<Leaf> {
             "abs" => Some(Leaf::Abs),
             "sum" => Some(Leaf::Sum),
             "iter" => Some(Leaf::Iter),
+            "next" => Some(Leaf::Next),
             _ => None,
         }
     } else if text_is(name, "_bisect") {
@@ -3557,7 +3595,24 @@ fn accepts(rec: &Recorder, leaf: Leaf, args: &[Value], slots: Range<usize>) -> b
                     float::bisect(&items, item.as_f64(), leaf == Leaf::BisectRight).is_some()
                 })
         }
+        // A step that finds the end or raises is the interpreter's (`StopIteration`, a size
+        // change): the trace's guard sends it there.
+        (Leaf::Next, [it]) if count == 1 => {
+            dict_key_or_value_iterator(rt, *it).is_some()
+                && Gc::<dict::DictIter>::downcast(*it).and_then(dict::entry_ahead) == Some(false)
+        }
         _ => false,
+    }
+}
+
+/// The entry word an exact forward dict key (0) or value (1) iterator `it` yields.
+fn dict_key_or_value_iterator(rt: &Rt, it: Value) -> Option<i64> {
+    if rt.is_exact(it, BuiltinType::DictKeyIterator) {
+        Some(0)
+    } else if rt.is_exact(it, BuiltinType::DictValueIterator) {
+        Some(1)
+    } else {
+        None
     }
 }
 
@@ -3818,6 +3873,22 @@ fn emit_leaf(
                 IrType::TUPLE => iter::new_seq_iter(rec, x, true),
                 _ => iter::new_iter(rec, x),
             }
+        }
+        Leaf::Next => {
+            // The iterator's exact type guarded, then the step: the address of the entry's
+            // key word (its value word next), guarded to an entry. Exhaustion (sticky) and a
+            // step that would raise (nothing moved) exit to the re-executed call.
+            let word = dict_key_or_value_iterator(runtime(rec), values[0])
+                .ok_or(Abort("next of another iterator"))?;
+            let it = heap_ref(rec, first)?.ok_or(Abort("next of an immediate"))?;
+            guard_type_is(rec, it, runtime(rec).type_of(values[0]))?;
+            let mode = ki64(rec, 0)?;
+            let slot = helpers::call(rec, helpers::DICT_ITER_NEXT, &[it, mode])?;
+            let raises = access::kptr(rec, helpers::DICT_ITER_RAISES)?;
+            rec.guard(IrOp::UGT, slot, raises)?;
+            let offset = ki64(rec, word)?;
+            let at = aref(rec, slot, offset)?;
+            rec.emit(IrOp::ALOAD, IrType::VAL, at.0, 0)
         }
         Leaf::Ord => {
             let x = rec.get(first)?;

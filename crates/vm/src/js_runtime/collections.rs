@@ -19,7 +19,7 @@ use objects::string::{self, Str};
 use objects::typeobj::{IterNextFn, Type};
 use objects::{
     BuiltinType, ErrArg, Exc, Gc, MethodDef, NativeFn, NativeSig, PyResult, Rt, SigArg, SigEffects,
-    SigRet, TypeFlags, container, instance, object_of, typeops,
+    SigRet, TypeFlags, container, instance, int, mro, object_of, typeops,
 };
 
 pub use table::Cursor;
@@ -796,13 +796,20 @@ pub fn quick_size(rt: &Rt, this: Value) -> Option<Value> {
 
 // The trace operations share the interpreter's tables and key normalization; they decline
 // only a key whose normalization would need a fallible bigint conversion.
+// A subclass instance (`class LRU extends Map`) qualifies too: its type has a version a trace
+// guards exactly, and the inherited builtins work on the same table field.
 pub(super) fn trace_storage(rt: &Rt, this: Value, map: bool) -> Option<Value> {
     let key = if map { &JS_MAP_TYPE } else { &JS_SET_TYPE };
-    if type_rt(rt, key)? != rt.type_of(this) {
+    let base = type_rt(rt, key)?;
+    let ty = rt.type_of(this);
+    let storage = if ty == base {
+        // SAFETY: the exact collection type has a trailing storage field.
+        unsafe { instance::field_unchecked(this, STORAGE) }
+    } else if ty.version.get() != 0 && mro::is_subtype(ty, base) {
+        instance::field(rt, this, STORAGE)
+    } else {
         return None;
-    }
-    // SAFETY: the exact collection type has a trailing storage field.
-    let storage = unsafe { instance::field_unchecked(this, STORAGE) };
+    };
     native::get::<Table>(&storage).is_some().then_some(storage)
 }
 
@@ -834,7 +841,11 @@ pub struct CollectionProbe {
     pub entry_layout: [i64; 4],
     /// Multiplier and right shift used to mix the hash.
     pub hash_mix: (i64, i64),
-    /// Whether an identity probe finds the key, rather than an empty bucket.
+    /// What a word-sized `BigInt` key `w` XORs into its unmixed hash
+    /// `w + (w >> 63) * multiplier` (wrapping), which keeps its hashes apart from the ints'.
+    pub bigint_domain: i64,
+    /// Whether the probe finds the key, rather than an empty bucket. For a `BigInt` key the
+    /// probe is decided by hash: the first entry with the key's hash holds the key.
     pub hit: bool,
 }
 
@@ -844,17 +855,32 @@ pub(super) fn trace_collection_probe(
     map: bool,
     key: Value,
 ) -> Option<CollectionProbe> {
+    let mut by_hash = false;
     if let Some(text) = Gc::<Str>::exact(key) {
         // A fresh string is better served by the helper, which fills its hash cache.
         string::cached_hash(text)?;
+    } else if key.is_float() {
+        // A float that stays a float key: a finite, nonintegral number, which `Key::new`
+        // keeps as it is; or an integral one in the immediate int range, the int key the
+        // trace converts it to.
+        let number = key.as_f64();
+        if !(number.is_finite() && number.fract() != 0.0 || Key::normalize_fast(key)?.is_int()) {
+            return None;
+        }
+    } else if let Some(object) = int::js_object(key) {
+        // A word-sized BigInt, which the trace unboxes and hashes; a distinct equal BigInt
+        // is the same key, so the trace compares the value of the first same-hash entry.
+        i64::try_from(object.inline()?).ok()?;
+        by_hash = true;
     } else if !(key.is_int() || key.is_dict() || key.is_list() || key.is_tuple() || key.is_func()) {
         // Only tags for which hashing the boxed bits is correct without reading
-        // a payload. In particular a JS BigInt has the general object tag.
+        // a payload.
         return None;
     }
     let storage = trace_storage(rt, this, map)?;
     let target = table::of(&storage);
-    let hit = target.trace_identity_hit(Key::fast(rt, key)?)?;
+    let key = Key::fast(rt, key)?;
+    let hit = if by_hash { target.trace_hash_hit(key)? } else { target.trace_identity_hit(key)? };
     // `native::alloc` aligns the payload after the header. Its offset is the same in
     // every table allocation because Table needs no greater alignment than Native.
     const { assert!(align_of::<Table>() <= align_of::<native::Native>()) };
@@ -862,6 +888,7 @@ pub(super) fn trace_collection_probe(
         table_layout: target.trace_layout(storage),
         entry_layout: table::TRACE_ENTRY_LAYOUT,
         hash_mix: (table::HASH_MULTIPLIER, table::HASH_SHIFT),
+        bigint_domain: table::BIGINT_HASH_DOMAIN as i64,
         hit,
     })
 }
@@ -921,6 +948,13 @@ pub(super) const TRACE_ENTRY_LAYOUT: [i64; 4] = table::TRACE_ENTRY_LAYOUT;
 
 /// The live count of a guarded private table, as a byte offset from its GC header.
 pub(super) const TABLE_LIVE_OFFSET: i64 = Table::LIVE_OFFSET;
+
+/// The head position of a guarded private table (the first live entry's while any is live),
+/// as a byte offset from its GC header.
+pub(super) const TABLE_HEAD_OFFSET: i64 = Table::HEAD_OFFSET;
+
+/// The entry buffer address of a guarded private table, as a byte offset from its GC header.
+pub(super) const TABLE_ENTRIES_OFFSET: i64 = Table::ENTRIES_OFFSET;
 
 /// One step of the iterator `this` yielding `pick` (a [`Pick`] as `i64`): the address of the entry it passes, or 0,
 /// with nothing changed, when the step needs the interpreter (another pick, the end, a hole,
@@ -1012,18 +1046,6 @@ pub(super) unsafe fn guarded_delete(rt: &mut Rt, storage: Value, key: Value) -> 
     let key = Key::fast(rt, key)?;
     // SAFETY: caller contract.
     Some(unsafe { guarded(&storage) }.delete(rt, storage, key))
-}
-
-
-/// The first key or value of a guarded table, as a fresh iterator's `next().value`.
-///
-/// # Safety
-/// As [`guarded`].
-pub(super) unsafe fn guarded_first(storage: Value, values: bool) -> Value {
-    // SAFETY: caller contract. The head is the first live entry, or the end.
-    let table = unsafe { guarded(&storage) };
-    table.pair_step(&mut table.start())
-        .map_or(Value::UNDEFINED, |(key, value)| if values { value } else { key })
 }
 
 /// A fresh iterator over the table `storage` (of a trace's guarded receiver) of a `Map`

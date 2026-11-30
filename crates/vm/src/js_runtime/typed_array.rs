@@ -549,24 +549,31 @@ pub fn member_plan(rt: &mut Rt, receiver: Value, key: Value, method: bool) -> Op
     }
     string::hash(rt, text);
     let kind_class = super::type_rt(rt, &super::buffers::JS_TYPED_ARRAY_KINDS[array.kind() as usize])?;
-    let found = objects::mro::lookup_cached(rt, class, text);
     let mut owner = None;
     for base in objects::mro::mro_types(class) {
         if base == kind_class {
             break;
         }
-        if dict::find_fast(rt, super::type_namespace(base), key)?.is_some() {
+        // A JS class's namespace also holds its statics (`Buffer.byteLength`): only the keys
+        // of its prototype view are members of its instances.
+        let owns = if super::class_prototype::is_js_class(base) {
+            super::class_prototype::proto_has(rt, base, key)?
+        } else {
+            dict::find_fast(rt, super::type_namespace(base), key)?.is_some()
+        };
+        if owns {
             owner = Some(base);
             break;
         }
     }
     if let Some(owner) = owner {
         // A subclass prototype member: JS finds it before the kind prototype.
-        let function = found?;
+        let function = dict::lookup_fast(rt, super::type_namespace(owner), key)??;
         return (method && super::class_prototype::is_js_class(owner) && Gc::<crate::function::Function>::exact(function).is_some())
             .then_some(MemberPlan { version, kind_prototype: None, member: Member::Method(function) });
     }
-    let found = found?;
+    // Past the subclasses (whose statics may share the key) the kind's lookup decides.
+    let found = objects::mro::lookup_cached(rt, kind_class, text)?;
     let kind_prototype = unshadowed_kind_prototype(rt, kind_class, key)?;
     let member = if method {
         let NativeEntry::Unbound { def, owner } = native_entry(found)? else { return None };

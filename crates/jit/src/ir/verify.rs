@@ -510,7 +510,7 @@ impl Checker<'_> {
             Dict,
         }
         const CONFINED: u16 =
-            Effects::STORE_DICT.0 | Effects::STORE_LIST.0 | Effects::STORE_ITER.0;
+            Effects::STORE_DICT.0 | Effects::STORE_LIST.0 | Effects::STORE_ITER.0 | Effects::STORE_TABLE.0;
         let buf = self.buf;
         let refs: Vec<IrRef> = buf.inst_refs().collect();
         let loop_ref = refs.iter().copied().find(|r| buf.op(*r) == IrOp::LOOP);

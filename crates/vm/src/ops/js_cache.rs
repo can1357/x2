@@ -194,6 +194,12 @@ pub(super) enum Plan {
         field: Option<MetadataField>,
         dict_field: u16,
     },
+    // A named read or method load on an instance of a JS class extending `Array`, past its
+    // own properties (none, or a plain storage without `name`): the class version pins the
+    // prototype views of its class chain (`js_runtime::view_chain_member`), where `found`
+    // is a data member (weak: the version pins it), or the walk leaves them for
+    // `Array.prototype`, guarded as `Plan::Prototype` guards it.
+    ArrayMember { version: u32, name: Value, found: ArrayFound },
     ArrayLength,
     StringLength,
     ArrayIndex,
@@ -206,6 +212,15 @@ pub(super) enum Plan {
     // receiver or entry position is retained.
     AbsentElement { root: DictGuard },
     Symbol { version: u32, index: u32 },
+}
+
+/// Where a [`Plan::ArrayMember`] found its member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ArrayFound {
+    /// A data member of a prototype view of the class chain.
+    View(Value),
+    /// An entry of `Array.prototype` (`prior: None`), or of `Object.prototype` past it.
+    Chain { prior: Option<Prototype>, owner: Prototype },
 }
 
 /// The live typed-array metadata a [`Plan::TypedMember`] read returns.
@@ -335,6 +350,13 @@ impl JsCache {
             if let Plan::IteratorNext { proto, .. } = *plan {
                 tracer.value(proto);
             }
+            // A view member is weak: the matching live class version pins it.
+            if let Plan::ArrayMember { found: ArrayFound::Chain { prior, owner }, .. } = *plan {
+                tracer.value(owner.owner);
+                if let Some(prior) = prior {
+                    tracer.value(prior.owner);
+                }
+            }
             if let Plan::AddDict { template, .. } = *plan {
                 tracer.value(template);
             }
@@ -401,7 +423,7 @@ pub(super) unsafe fn install(
                 plan,
                 Plan::Prototype { .. } | Plan::AddDict { .. } | Plan::NativeSymbolMiss { .. }
                     | Plan::DictSymbol { .. } | Plan::AddSymbol { .. } | Plan::IteratorNext { .. }
-                    | Plan::TypedMember { .. }
+                    | Plan::TypedMember { .. } | Plan::ArrayMember { .. }
             ) {
                 rt.barrier(owner);
             }
@@ -812,6 +834,9 @@ pub(super) fn probe_attr(rt: &mut Rt, op: Op, object: Value, name: Value) -> Opt
     if typed_array::is_buffer_family(object) {
         return typed_member(rt, op, object, name);
     }
+    if js_runtime::array_subclass_items(rt, object).is_some() {
+        return array_member(rt, op, object, name);
+    }
     let native = js_runtime::native_expando_receiver(rt, object);
     if native && op == Op::JS_GET_PROP && let Some(plan) = native_data(rt, object, name) {
         return Some(plan);
@@ -1013,6 +1038,116 @@ fn typed_member(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan>
     Some(Plan::TypedMember { version, keys, prototype, parent, name, function, field, dict_field })
 }
 
+/// The plan of a named read or method load on an instance of a JS class extending `Array`
+/// ([`Plan::ArrayMember`]): `length`, elements and own properties stay with the generic
+/// path, as do accessors and members the walk past the views cannot pin.
+fn array_member(rt: &mut Rt, op: Op, object: Value, name: Value) -> Option<Plan> {
+    if !matches!(op, Op::JS_GET_PROP | Op::JS_LOAD_METHOD)
+        || is_length(name) || js_runtime::canonical_index(name).is_some()
+    {
+        return None;
+    }
+    let items = js_runtime::array_subclass_items(rt, object)?;
+    if !array_lacks_own(rt, items, name) {
+        return None;
+    }
+    let class = rt.type_of(object);
+    let (member, next) = js_runtime::view_chain_member(rt, class, name)?;
+    let found = match member {
+        Some(value) => ArrayFound::View(value),
+        None => {
+            if next != js_runtime::state_rt(rt, &JS_ARRAY_PROTO_KEY) {
+                return None;
+            }
+            let Plan::Prototype { prior, owner, .. } = probe_proto(rt, ProtoStart::Array, name)? else { return None };
+            ArrayFound::Chain { prior, owner }
+        }
+    };
+    Some(Plan::ArrayMember { version: class.version.get(), name, found })
+}
+
+/// Whether the array `items` has no own property `name` besides its elements: no own
+/// property storage, or a plain one (no descriptor metadata, so no `[[Prototype]]`
+/// override) without it.
+#[inline(always)]
+fn array_lacks_own(rt: &Rt, items: Gc<List>, name: Value) -> bool {
+    match list::js_properties(items) {
+        None => true,
+        Some(storage) => Gc::<Dict>::exact(storage)
+            .is_some_and(|map| dict::metadata(map).is_none() && matches!(dict::find_fast(rt, map, name), Some(None))),
+    }
+}
+
+/// The member a [`Plan::ArrayMember`] way gives `object`, or `None` when a guard fails.
+#[inline(always)]
+fn array_member_value(rt: &Rt, object: Value, version: u32, name: Value, found: ArrayFound) -> Option<Value> {
+    // The version proves the class extends `Array`, so the receiver is its list.
+    if rt.type_of(object).version.get() != version || !array_lacks_own(rt, Gc::<List>::downcast(object)?, name) {
+        return None;
+    }
+    match found {
+        ArrayFound::View(value) => Some(value),
+        ArrayFound::Chain { prior, owner } => {
+            if let Some(prior) = prior
+                && !Gc::<Dict>::exact(prior.owner).is_some_and(|map| prior.guard.matches(map))
+            {
+                return None;
+            }
+            owner.value()
+        }
+    }
+}
+
+/// The single [`Plan::ArrayMember`] way of a site, for compilers, which check every fact
+/// it states: the receiver's class version, no own property storage (a receiver with one
+/// takes the generic path), and the member, `value` of the class views, or the value now
+/// in an `Array.prototype` slot.
+#[derive(Clone, Copy, Debug)]
+pub struct ArrayMemberHint {
+    /// The receiver class's version, which pins its prototype views.
+    pub version: u32,
+    /// The `Array.prototype` slot holding the member (`None`: `value` is a member of the
+    /// class views).
+    pub slot: Option<ArraySlot>,
+    /// The member found at training: a JS function or a native method.
+    pub value: Value,
+    /// Whether a call of `value` takes the receiver ([`js_runtime::binds_receiver`]).
+    pub binds: bool,
+}
+
+/// The `Array.prototype` entry an [`ArrayMemberHint`] reads.
+#[derive(Clone, Copy, Debug)]
+pub struct ArraySlot {
+    /// The prototype dict's address (a realm root).
+    pub holder: usize,
+    /// Its keys version, which pins `slot`.
+    pub keys: u32,
+    /// The address of the member's value slot.
+    pub slot: usize,
+}
+
+/// The site's single [`Plan::ArrayMember`] way, if that is all it holds and its member is
+/// a function found in the class views or directly in `Array.prototype`.
+pub fn array_member_hint(site: &AttrCache) -> Option<ArrayMemberHint> {
+    let [Plan::ArrayMember { version, found, .. }] = *active_attr_cache(site)?.plans() else { return None };
+    let (slot, value) = match found {
+        ArrayFound::View(value) => (None, value),
+        ArrayFound::Chain { prior: None, owner: Prototype { owner, guard: DictGuard::Keys(keys), index } } => {
+            let map = Gc::<Dict>::exact(owner).filter(|map| map.keys_version.get() == keys)?;
+            // SAFETY: the plan resolved `index` on this dict, whose keys version still matches.
+            let at = unsafe { dict::value_slot(map, index) };
+            // SAFETY: the matching keys version keeps the slot that entry's live value.
+            let value = unsafe { at.read() };
+            (Some(ArraySlot { holder: map.as_ptr().addr(), keys, slot: at.expose_provenance() }), value)
+        }
+        ArrayFound::Chain { .. } => return None,
+    };
+    if Gc::<Function>::exact(value).is_none() && descr::native_def(value).is_none() {
+        return None;
+    }
+    Some(ArrayMemberHint { version, slot, value, binds: js_runtime::binds_receiver(value) })
+}
+
 /// [`Plan::TypedMember`]'s `dict_field` of a class without a `__dict__`.
 const NO_DICT_FIELD: u16 = u16::MAX;
 
@@ -1210,6 +1345,7 @@ fn prop_value(rt: &Rt, plan: &Plan, object: Value, leaf: bool) -> Option<Value> 
         }
         Plan::ArrayLength => Value::int(list::len(Gc::<List>::exact(object)?) as i64),
         Plan::StringLength => Value::int(string::utf16_len(Gc::<Str>::exact(object)?) as i64),
+        Plan::ArrayMember { version, name, found } => array_member_value(rt, object, version, name, found),
         _ => None,
     }
 }

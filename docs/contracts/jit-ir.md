@@ -241,6 +241,9 @@ An inline-limb product (including a square) consumed only by a remainder may
 keep its digits on the native stack. Fusion guards against allocation observers.
 A change of operand representation, zero divisor, or allocation failure retries
 at the product, as does a changed type in an intervening divisor cell load.
+`BigInt(x)` of a `BigInt` is `x`; of an int, or of a float guarded integral and in the
+immediate range (`CONV flt→int`), it is a `NEWBIGINT` of the value. Any other argument
+leaves the trace at the call, which throws its `RangeError` or converts a wider value.
 
 For a BigInt sign comparison whose two arms produce `r` for nonnegative `r` or
 `r + b` otherwise, a single conditional-add helper can replace the outcome
@@ -371,7 +374,7 @@ set), **M** guard bit mandatory.
 | 89 | `NEWMETHOD` | ref | ref | A M | obj | exact Python method binding function constant op1 to receiver op2; exits can materialise the wrapper and restore its receiver |
 | 90 | `NEWCOMPACTDICT` | ref | lit | A M | dict | Exact dict with op2 inline values and a frozen key template in op1. Allocation and stores may sink; exits rebuild a fresh dict with the original keys and latest values. |
 | 91 | `NEWBIGINT` | ref | — | A M | obj, bigint | Zero-valued inline integer of type op1 (`KOBJ`): JS primitive (`obj`) or exact Python heap int (`bigint`). `int.low`, `int.high` and, for unsigned Python products, `hdr.aux` stores set its value (§2.1). May sink with its stores. |
-| 92 | `TPROBE` | ref | ref | L M | i64 | Linear probe of a guarded JS Map/Set table. Returns the entry index or −1; bucket mode returns a live bucket or the one's complement of the terminating empty bucket (§3.6). |
+| 92 | `TPROBE` | ref | ref | L M | i64 | Linear probe of a guarded JS Map/Set table, matching by identity, exact hash and bits, or hash alone. Returns the entry index or −1; bucket mode returns a live bucket or the one's complement of the terminating empty bucket (§3.6). |
 | 93 | `PROF` | lit | — | S | nil | with `POLL_CPU_PROFILE` pending (`--cpu-prof`), samples the frames of site op1 (`IrBuf::sample_sites`: the inlined frames, then the loop frame's word) and goes on in the trace. Recorded only while the sampler runs, at a frame change (`cpu_profile::frame_change`: an inlined `ENTER` charges its caller; a return, `YIELD` and `ITER_NEXT_GEN` the running frame). The backends test the bit and call `trace::sample`, saving the call-clobbered registers live there; a loop with one keeps its invariants out of them, as for `OBAR`/`ABAR`. |
 | 94 | `CLZ` | ref | lit | N | i64 | count leading zero bits in the low op2 bits of an `i64` (op2 = 32 or 64); all zero yields op2 |
 | 95 | `CTZ` | ref | lit | N | i64 | count trailing zero bits over the same width, including the same result for zero |
@@ -594,14 +597,25 @@ test can instead follow the live detached table using the key's cached hash. The
 certificate does not pin positions, sizes or buffers. A hit proves an own data
 property; a miss does not establish absence from the prototype chain.
 
-`TPROBE` on JS collection storage uses the table's linear probe and current mask.
+`TPROBE` on JS collection storage uses the table's linear probe and current mask. Its
+layout word selects how an entry matches (`TableProbeMatch`): **identity** (bit equality),
+**exact** (equal hashes and bits; equal hashes with other bits exit) or **hash** (the first
+entry with the query's hash; never exits, and the key operand is not read).
 The recorder guards a normalized immediate integer or identity-only heap tag before using
-bits alone for equality. Exact strings require a cached hash; a same-hash nonidentical
-string exits for content comparison. An existing `Set.add` needs no store. On a proved
-insertion or deletion, the trace passes the bucket to the table's mutation routines
-without hashing or walking the probe chain again. They retain responsibility for growth,
-compaction, iterator positions, GC barriers and hint invalidation. An indexed hole
-does not terminate a miss. A layout change or ambiguous comparison exits before mutation.
+bits alone for equality. A `flt` key observed as an int converts with the guarded
+`CONV flt→int` (`-0` is `0`, as SameValueZero has it); one observed as a nonintegral float
+is guarded non-NaN and unequal to its truncation and compares by its boxed bits. Exact
+strings require a cached hash; a same-hash nonidentical string exits for content
+comparison. A word-sized `BigInt` key is unboxed and hashed in IR as the table hashes it,
+probes in hash mode with a constant key operand (so a query nothing stores stays sunk), and
+on a hit guards that the found key is a word-sized `BigInt` of the same value (the entry
+position of a bucket-mode hit is read from the slot array). An existing `Set.add` needs no
+store. On a proved insertion or deletion, the trace passes the bucket to the table's
+mutation routines without hashing or walking the probe chain again. They retain
+responsibility for growth, compaction, iterator positions, GC barriers and hint
+invalidation. Deletion shifts the rest of the probe run back, so every occupied slot names
+a live entry and only an empty slot ends a miss. A layout change or ambiguous comparison
+exits before mutation.
 
 For an observed own miss on a computed string key, the recorder can instead guard a
 clear bit in the **live** template's 16-bit key filter. Each own key sets `hash & 15`'s bit
@@ -1529,7 +1543,8 @@ pub struct CallInfo {
 pub enum ArgKind { Thread, Val, I64, Ptr, F64, I32, F32 }
 pub enum RetAbi { Exact, Bool, Narrow { bits, signed }, Wide { signed }, F32, F64 }
 pub struct Effects(u16); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE 0x08, LOAD 0x10,
-                         // STORE_DICT 0x20, LOAD_SET 0x40, STORE_ITER 0x80, STORE_LIST 0x100
+                         // STORE_DICT 0x20, LOAD_SET 0x40, STORE_ITER 0x80, STORE_LIST 0x100,
+                         // STORE_TABLE 0x200, LOAD_DICT 0x400
 ```
 
 - `LOAD_SET` (with `LOAD` alone): the helper reads only set memory (`set.*` fields, the
@@ -1552,7 +1567,22 @@ pub struct Effects(u16); // PURE = 0, ALLOC 0x01, RAISE 0x02, PYTHON 0x04, STORE
   do not survive. Other loads, including the source and index of a fresh sequence iterator,
   can forward across the call. This lets sinking remove an iterator used only to build a list
   with `list_append`; link snapshots and escaping iterators still require real objects.
-- A helper with `STORE_ITER` and no `PYTHON` changes no dict's keys, class or
+- `STORE_TABLE` (with `STORE`, without `PYTHON`): every write stays inside the private
+  native payloads of JS collections (`Map`/`Set`/`WeakMap`/`WeakSet` tables, `Map`/`Set`
+  iterators), the Rust buffers they own and fresh objects (a key str's hash cache may fill).
+  A load survives unless it reads an item of an array of unknown owner, raw memory of unknown
+  region, or a constant native object's payload. *Obligation:* `js_table_read`'s store
+  siblings `js_table_store`, `js_table_delete`, `js_table_append`, `js_table_remove` and
+  `js_table_iter_next` hash keys in Rust (`Key::fast`: no `__hash__`/`__eq__`, no getter) and
+  write only the table, its iterator and the result object; `WeakMap`/`WeakSet` stores check
+  the key's kind without calling anything.
+- `LOAD_DICT` (with `LOAD` alone): the helper reads only dict memory and immutable memory.
+  Its CSE floor (`opt::fold`) is the last memory store, `CALLG`, `LREV`, collecting op that
+  may run code, or helper call that may write a dict (`Effects::may_write_dicts`: `PYTHON`, or
+  `STORE` not confined to `STORE_LIST`/`STORE_ITER`/`STORE_TABLE`), so a version-guarded
+  `dict_entry_at` (an iterator prototype's `next`) is invariant across `Map` updates.
+  *Obligation:* `dict_entry_at` reads one entry of the guarded dict.
+- A helper with `STORE_ITER` or `STORE_TABLE` and no `PYTHON` changes no dict's keys, class or
   function, so the recorder does not re-check its version dependencies at the loop header after
   it (`Effects::keeps_versions`, `Recorder::recheck_dependencies`).
 
@@ -1759,11 +1789,28 @@ shift are loaded (a store or a call that may store kills them), the key's home s
 as `Entries::home` does and the matching slot selected, and any other receiver exits;
 `js_private_record` serves the others. A brand's table stays at most a quarter full (other
 weak tables half).
-`WeakMap` `get`/`has`, `WeakSet` `has`, the event loop's `now` and the close of an array
-iterator without a `return` method also have checked bodies. Accessors, index keys, key coercions and incompatible brands keep the interpreter's
+`WeakMap` `get`/`set`/`has`/`delete` and `WeakSet` `add`/`has`/`delete` on an exact receiver
+run as collection leaves on its weak table: the receiver's class and its table's class are
+guarded and `js_table_read`/`js_table_store`/`js_table_delete` take the table (a store of a
+key that cannot be held weakly declines before any effect, to the method's `TypeError`).
+The checked bodies of `WeakMap` `get`/`has` and `WeakSet` `has` serve other receivers. The
+event loop's `now` and the close of an array iterator without a `return` method also have
+checked bodies. Accessors, index keys, key coercions and incompatible brands keep the interpreter's
 semantics.
-Native-backed subclasses use type-version guards and look up the current instance
-namespace by name; method traces guard that no instance value shadows the descriptor.
+Native-backed subclasses use type-version guards; method traces guard that no instance value
+shadows the descriptor. A builtin subclass instance (of `dict`, `int`, `str`, `bytes`,
+`bytearray`, `list`, `tuple`, `set`, `frozenset`, `frozendict` or an exception) has its trailing
+fields where `objects::instance::fields_at` says: `round_up(base + (count << shift), 8) + extra`
+bytes from the header, `count` the immutable length word its family is sized by (a list's
+inline capacity, a tuple's, bytes' or str's length, an exception's detail count), under a guard
+of the word that selects the formula (a dict's or int's `aux`, a str's width and storage bits).
+The trace evaluates it on the receiver and reads the `__dict__` field there (unset, or an exact
+dict the `DPROBE` absence probe checks for the name) and its slot fields; the baseline tier and
+the interpreter's fast method leaf read the same field (`instance::KNOWN_FIELDS`,
+`instance::family_field`). Other receivers look up the current instance namespace by name
+(`attr_lookup`, `attr_field`). JS `Map`/`Set`/`WeakMap`/`WeakSet` subclass
+instances whose class has a version take the collection leaves of the base class under an
+exact guard of that class.
 An uncontended native lock returns its cached bound exit and `True` to the `WITH_ENTER`
 window; contention and exceptional exits use the ordinary context-manager protocol.
 The call whitelist (`len`, `abs`, `min`/`max` of two ints or two
@@ -1776,8 +1823,12 @@ guard, trailing defaults as constants under a `func.version` guard, then
 function's call runs through `CALLG`. Container bytecodes: `LIST_APPEND` (helper),
 `SET_ADD` (inline or helper, §3.6), `DICT_SET`/`DEL_ITEM` (helpers + `NE MISSING`),
 `CMP_IN`/`CMP_NOT_IN` and `BR_CMP` membership (an exact set or frozenset: its type guarded,
-inline probe or `set_contains`; else `contains`;
-guarded to the outcome), `FORMAT_VALUE` (an exact str as itself, else `format`),
+inline probe or `set_contains`; an exact dict, or a dict subclass such as `OrderedDict` whose
+`__contains__` is dict's under a type-version guard, with an int, str or inline heap int key:
+the `DPROBE` of a subscript; else `contains`; guarded to the outcome),
+`next(it)` of one exact forward dict key or value iterator with an entry ahead (the
+iterator's type guarded, `dict_iter_next` guarded to an entry: exhaustion and a size change
+exit to the call, which raises), `FORMAT_VALUE` (an exact str as itself, else `format`),
 `BUILD_STR` (left-to-right `str_concat`), str `+` (`str_concat`), `ITER_NEXT_NATIVE` of a leaf
 `enumerate`/`zip` (inlined over list/tuple/small-range sources as in §3.5: every guard first
 (type, no inline values, each source's type and exhaustion, the count staying immediate), then
@@ -1862,9 +1913,10 @@ shadow check guarded, the wrapped callable to A and `NO_SELF` (staticmethod) or 
 `STORE_ATTR_SLOT` with an `Instance` plan) are `IREF obj, capacity + field` behind a capacity
 guard (`hdr.aux & 0xff`); a store into an allocation of the trace stays `CALLG` (the sink
 pass replays `IREF` stores as inline values). `BUILD_LIST` is a guarded `NEWLIST` with
-`ASTORE`s through `list.items`. On an exact dict, an identity hit for `dict.get(key[, default])`
-uses the same guarded entry address as a subsequent update (§3); otherwise `dict_lookup`
-(row 35) guards the recorded outcome. If a loop recorded on missing keys keeps exiting because
+`ASTORE`s through `list.items`. On an exact dict, or a dict subclass instance under its type-version guard (`dict.get`
+consults no subclass hook), an identity hit for `dict.get(key[, default])` uses the same
+guarded entry address as a subsequent update (§3) and a miss the `DPROBE` absence probe
+(the default is the result); otherwise `dict_lookup` (row 35) guards the recorded outcome. If a loop recorded on missing keys keeps exiting because
 those keys are now present, its anchor may retrain once on the filled table. Later changes
 use ordinary side traces; global recording thresholds are unchanged.
 
@@ -1996,11 +2048,28 @@ returns control to the language implementation, including its coercions and exce
 | `is_integer`, `isInteger`, `isSafeInteger` | Immediate integers are integral and safe. Floats compare with their truncation and a finite or safe magnitude bound. JS nonnumbers return false without coercion. |
 | `int.bit_length()`, `Math.clz32` | `CLZ` uses the absolute widened Python magnitude or the JS `ToUint32` input. The Python low-bit idiom `(x & -x).bit_length()` uses `CTZ` and yields zero for `x == 0`. |
 
-`JS_LOAD_METHOD` on an exact typed array can put the unbound native descriptor and the
-actual receiver in the call window. The trace checks the receiver class, own-property
-shadowing, and the kind prototype's keys and parent. Changing any lookup that would
-select another method exits before the call. A property read still yields the bound
-method; a loop over different instances need not allocate or guard a bound wrapper.
+`JS_LOAD_METHOD` on a typed array, exact or a subclass instance (`Buffer`, `class X extends
+Float64Array`), can put the pinned method (an unbound native of the kind or
+`%TypedArray%.prototype`, or a JS method of a subclass prototype) and the actual receiver in
+the call window; a `length`, `byteLength` or `byteOffset` read of a fixed-length view reads
+the live view fields. Both follow `typed_array::member_plan`: the trace checks the receiver
+class version, the flags byte (no replaced `[[Prototype]]`), no own property of the name
+(the subclass instance's `__dict__` field read in place, else the payload's expandos), and,
+for a member past the subclass prototypes, the kind prototype's keys and parent. Changing
+any lookup that would select another member exits before the call. The baseline tier
+compiles the interpreter's single `TypedMember` way with the same guards, declining a
+receiver with an own property table. A property read still yields the bound method; a loop
+over different instances need not allocate or guard a bound wrapper.
+
+An instance of a JS class extending `Array` (`array_subclass_items`) reads `length` and
+present elements, and overwrites present elements of dense storage, as an exact array does,
+under a guard of its class; misses and other stores keep the interpreter. A named read or
+method load guards the class version (which pins the prototype views of the class chain,
+`js_runtime::view_chain_member`), the header's own-properties flag (clear, or set with a
+plain own table read after the item buffer and probed for the name's absence), then takes a
+view member as a constant or follows `Array.prototype` with `chain_property`'s guards. The
+interpreter's `Plan::ArrayMember` and the baseline tier check the same facts; the baseline
+tier declines a receiver with own properties.
 
 String repetition shares a runtime kernel rather than a trace opcode. For an exact JS
 string and a nonnegative immediate integer count the trace emits `CALLA js_repeat`

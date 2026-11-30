@@ -364,19 +364,21 @@ fn on_table(
         return helpers::call(rec, natives::JS_TABLE_ITER_NEXT, &[iterator]);
     }
     let id = match leaf {
-        MapGet | MapHas | SetHas => natives::JS_TABLE_READ,
-        MapSet | SetAdd => natives::JS_TABLE_STORE,
-        MapDelete | SetDelete => natives::JS_TABLE_DELETE,
+        MapGet | MapHas | SetHas | WeakMapGet | WeakMapHas | WeakSetHas => natives::JS_TABLE_READ,
+        MapSet | SetAdd | WeakMapSet | WeakSetAdd => natives::JS_TABLE_STORE,
+        MapDelete | SetDelete | WeakMapDelete | WeakSetDelete => natives::JS_TABLE_DELETE,
         MapKeys | MapValues | MapEntries | SetKeys | SetEntries => natives::JS_TABLE_ITER,
         _ => return Err(Abort("collection leaf without a table call")),
     };
     let table = access::js_table(rec, leaf, receiver)?;
     if matches!(leaf, MapKeys | MapValues | SetKeys) {
-        iter_first::producer(rec, insn, table, leaf == MapValues);
+        let empty = vm::js_runtime::collection_size(runtime(rec), receiver.1)
+            .is_some_and(|size| size.is_int() && size.as_int() == 0);
+        iter_first::producer(rec, insn, table, leaf == MapValues, empty);
     }
     let [a0, a1] = operands(rec, args)?;
     let result = helpers::call(rec, id, &[selector, table, a0, a1])?;
-    if !matches!(leaf, MapSet | SetAdd) {
+    if !matches!(leaf, MapSet | SetAdd | WeakMapSet | WeakSetAdd) {
         return Ok(result);
     }
     let unbound = rec.kval(Value::UNBOUND)?;

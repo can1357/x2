@@ -262,6 +262,23 @@ code's cache arrays (`kbase[-5..-1]`), and bakes the plan in as immediates:
   the generic step).
 - `LOAD_ATTR_CLASS` / `LOAD_METHOD_FUNC`: V plus the `NoDict` shadow check, then store the cached
   value (an immediate: B6, the version proves it alive). `LOAD_METHOD` also writes `R[A+2]` (F6).
+  The shadow check reads the `__dict__` field in place: after an `Instance`'s inline capacity, or,
+  for a builtin subclass instance (`dict`, `int`, `str`, `list`, `tuple`, `bytes`, `set`, an
+  exception …), at the first `objects::instance::KNOWN_FIELDS` formula whose family (`hdr.kind`)
+  and pinned word match, computed from the object's length word
+  (`round_up(base + (count << shift), 8) + extra`). A representation no formula covers (a compact
+  dict, a wide int, a prefix-backed str) takes the slow path. A native payload's fields follow its
+  content size, read from its static operations table.
+- `JS_GET_PROP` / `JS_LOAD_METHOD` with a single `TypedMember` way (a typed array or subclass
+  instance's method or `length`/`byteLength`/`byteOffset`): the class version, the view flags (no
+  replaced `[[Prototype]]`; a fixed, initialized view for metadata), an unset `__dict__` field or
+  expando store, the kind prototype's keys version and parent link, then the pinned method staged
+  with the receiver, or the live view field when the view lies inside its buffer.
+- `JS_GET_PROP` / `JS_LOAD_METHOD` with a single `ArrayMember` way (an instance of a JS class
+  extending `Array`): the class version, the header's own-properties flag clear, then the member of
+  the class views (a constant) or the value in its `Array.prototype` slot under that dict's keys
+  version (a method must still be the trained one, whose receiver binding was decided at compile
+  time).
 - `_POLY`: the `PolyAttr` entries become a compare chain on the loaded version, each arm its own
   baked plan (no per-entry form switch, no loop).
 - `STORE_ATTR_DICT`/`_SLOT`: guard, store, then the inline `WATCH` barrier on the owner

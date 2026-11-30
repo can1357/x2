@@ -124,6 +124,40 @@ impl Str {
     /// State bit for append-buffer prefixes, for compiled code accessing inline units.
     pub const PREFIX_FLAG: u32 = 64;
 
+    /// Where a str subclass instance's trailing fields begin ([`crate::instance::FieldsAt`]):
+    /// past its tail, whose size the state word's width and storage-kind bits (pinned) and,
+    /// for inline units, the code-point count fix.
+    #[must_use]
+    pub fn fields_at(&self) -> crate::instance::FieldsAt {
+        let bits = self.state.get() & Self::FIELDS_PIN_MASK;
+        if self.has_inline_units() {
+            return Self::inline_fields_at(bits);
+        }
+        crate::instance::FieldsAt {
+            pin: Some(crate::instance::FieldsPin::word(Self::STATE_OFFSET, Self::FIELDS_PIN_MASK, bits)),
+            ..crate::instance::FieldsAt::fixed(size_of::<Self>() + tail_size(false, 0, self.width()))
+        }
+    }
+
+    /// The state bits [`Self::fields_at`] pins: the unit width and the storage kind.
+    pub const FIELDS_PIN_MASK: u32 = 7 | Self::PREFIX_FLAG;
+
+    /// [`Self::fields_at`] of a string with inline units whose pinned state bits are `bits`
+    /// (a width of 0, 1, 2 or 4 and no [`Self::PREFIX_FLAG`]): `(length + 1) * width` unit
+    /// bytes; four-byte text rounds them to a word and keeps its UTF-16 index after them.
+    #[must_use]
+    pub const fn inline_fields_at(bits: u32) -> crate::instance::FieldsAt {
+        const { assert!(size_of::<Str>() % 8 == 0 && size_of::<Utf16Index>() % 8 == 0) };
+        let width = if bits & 7 == 0 { 1 } else { (bits & 7) as usize };
+        crate::instance::FieldsAt {
+            pin: Some(crate::instance::FieldsPin::word(Self::STATE_OFFSET, Self::FIELDS_PIN_MASK, bits)),
+            count: Some(crate::instance::FieldsCount { offset: Self::LENGTH_OFFSET, wide: true }),
+            base: size_of::<Self>() + width,
+            shift: width.trailing_zeros(),
+            extra: if width == 4 { size_of::<Utf16Index>() } else { 0 },
+        }
+    }
+
     /// Whether code units can be indexed directly starting at [`Self::DATA_OFFSET`].
     #[inline]
     pub const fn has_inline_units(&self) -> bool {

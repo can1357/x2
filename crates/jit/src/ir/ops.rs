@@ -217,10 +217,11 @@ macro_rules! for_each_irop {
             /// 0 inline; the `FSTORE`s of `int.low` and `int.high` after it set its payload
             /// (guard: fails when the allocation fails).
             91 NEWBIGINT [Alloc, Ref, No, M, SINK, GC],
-            /// Linear identity probe of JS collection entries op1; op2 chains slots, boxed
-            /// key, hash, nonzero mask and layout. Yields the entry index or -1; in
-            /// bucket mode, the hit bucket or complement of the empty bucket. A string
-            /// hash collision exits for content equality; identity-only tags compare bits.
+            /// Linear probe of JS collection entries op1; op2 chains slots, boxed key, hash,
+            /// nonzero mask and layout. Yields the entry index or -1; in bucket mode, the hit
+            /// bucket or complement of the empty bucket. The layout's [`TableProbeMatch`]
+            /// decides a hit: identity-only tags compare bits, a string hash collision exits
+            /// for content equality, and a hash-decided probe takes the first equal hash.
             92 TPROBE [Load, Ref, Ref, M],
             /// With the CPU sampler's request pending (`--cpu-prof`), takes its sample at the
             /// trace's sample site op1 ([`IrBuf::sample_sites`](crate::ir::IrBuf)): a frame
@@ -629,14 +630,27 @@ pub(crate) struct TableProbeLayout {
     pub stride_log: u8,
     pub key_offset: u8,
     pub hash_offset: u8,
-    /// Bit equality decides SameValueZero for this guarded query tag.
-    pub identity: bool,
+    /// How an entry is found to hold the query.
+    pub matching: TableProbeMatch,
     /// Return the bucket on a hit, its one's complement on an empty bucket.
     pub bucket: bool,
 }
 
+/// How `TPROBE` decides that an entry holds the query.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TableProbeMatch {
+    /// Equal hashes and equal key bits; equal hashes with different key bits exit (a string
+    /// whose content needs comparing).
+    Exact = 0,
+    /// Bit equality decides SameValueZero for this guarded query tag.
+    Identity = 1,
+    /// The first entry with the query's hash, whose key the trace checks afterwards (a
+    /// `BigInt`, which a distinct object of the same value equals). Never exits.
+    Hash = 2,
+}
+
 impl TableProbeLayout {
-    pub fn new(stride: i64, key: i64, hash: i64, identity: bool, bucket: bool) -> Option<Self> {
+    pub fn new(stride: i64, key: i64, hash: i64, matching: TableProbeMatch, bucket: bool) -> Option<Self> {
         let stride = u64::try_from(stride).ok()?;
         let key_offset = u8::try_from(key).ok()?;
         let hash_offset = u8::try_from(hash).ok()?;
@@ -653,22 +667,28 @@ impl TableProbeLayout {
             stride_log: stride.trailing_zeros() as u8,
             key_offset,
             hash_offset,
-            identity,
+            matching,
             bucket,
         })
     }
 
     pub const fn bits(self) -> u32 {
         self.stride_log as u32 | ((self.key_offset as u32) << 8) | ((self.hash_offset as u32) << 16)
-            | ((self.identity as u32) << 24) | ((self.bucket as u32) << 25)
+            | ((self.matching as u32) << 24) | ((self.bucket as u32) << 26)
     }
 
     fn decode(bits: u64) -> Option<Self> {
-        if bits >> 26 != 0 || bits & 0xff > 8 {
+        if bits >> 27 != 0 || bits & 0xff > 8 {
             return None;
         }
+        let matching = match bits >> 24 & 3 {
+            0 => TableProbeMatch::Exact,
+            1 => TableProbeMatch::Identity,
+            2 => TableProbeMatch::Hash,
+            _ => return None,
+        };
         Self::new(1 << (bits & 0xff), (bits >> 8 & 0xff) as i64, (bits >> 16 & 0xff) as i64,
-            bits & (1 << 24) != 0, bits & (1 << 25) != 0)
+            matching, bits & (1 << 26) != 0)
     }
 }
 

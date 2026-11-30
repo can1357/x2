@@ -6,7 +6,7 @@ use objects::dict::{self, Dict};
 use objects::list::{self, List};
 use objects::{Gc, MethodDef, PyResult, Rt, Type};
 
-use super::{collections, globals, protos};
+use super::{collections, globals, protos, weak_collections};
 
 pub use super::collections::Pick as IteratorPick;
 
@@ -76,6 +76,20 @@ pub enum JsLeaf {
     ArrayLastIndexOf,
     ArrayShift,
     ArrayUnshift,
+    WeakMapGet,
+    WeakMapSet,
+    WeakMapHas,
+    WeakMapDelete,
+    WeakSetAdd,
+    WeakSetHas,
+    WeakSetDelete,
+}
+
+/// The weak collection a [`JsLeaf::weak`] leaf runs on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WeakKind {
+    Map,
+    Set,
 }
 
 impl JsLeaf {
@@ -175,6 +189,21 @@ impl JsLeaf {
                 "entries" => SetEntries,
                 _ => return None,
             }
+        } else if in_table(weak_collections::WEAK_MAP_METHODS) {
+            match def.name {
+                "get" => WeakMapGet,
+                "set" => WeakMapSet,
+                "has" => WeakMapHas,
+                "delete" => WeakMapDelete,
+                _ => return None,
+            }
+        } else if in_table(weak_collections::WEAK_SET_METHODS) {
+            match def.name {
+                "add" => WeakSetAdd,
+                "has" => WeakSetHas,
+                "delete" => WeakSetDelete,
+                _ => return None,
+            }
         } else if in_table(collections::ITERATOR_METHODS) && def.name == "next" {
             IteratorNext
         } else {
@@ -213,10 +242,20 @@ impl JsLeaf {
             | StringIncludes | StringLastIndexOf | ArrayIncludes | ArrayLastIndexOf | ArrayShift | ArrayUnshift)
     }
 
-    /// Whether the operation uses an exact Map or Set receiver's storage.
+    /// A `WeakMap` or `WeakSet` leaf, and which.
+    const fn weak(self) -> Option<WeakKind> {
+        use JsLeaf::*;
+        match self {
+            WeakMapGet | WeakMapSet | WeakMapHas | WeakMapDelete => Some(WeakKind::Map),
+            WeakSetAdd | WeakSetHas | WeakSetDelete => Some(WeakKind::Set),
+            _ => None,
+        }
+    }
+
+    /// Whether the operation uses an exact Map, Set, WeakMap or WeakSet receiver's storage.
     pub const fn collection(self) -> bool {
         use JsLeaf::*;
-        self.map() || matches!(self, SetAdd | SetHas | SetDelete | SetKeys | SetEntries | SetSize)
+        self.map() || self.weak().is_some() || matches!(self, SetAdd | SetHas | SetDelete | SetKeys | SetEntries | SetSize)
     }
 
     /// A lookup into an empty, initialized exact collection, decided independently
@@ -255,7 +294,8 @@ impl JsLeaf {
             ArrayPop | StringUpper | StringLower | StringTrim | MapKeys | MapValues | MapEntries | MapSize
             | SetKeys | SetEntries | SetSize | IteratorNext => Some(0),
             Imul | ArraySlice | ArrayIndexOf | StringIndexOf | StringLastIndexOf | StringIncludes | StringSlice | ObjectHasOwn
-            | StringSplit | StringReplace | StringPadStart | StringPadEnd | ArrayIncludes | ReflectGet | MapSet => Some(2),
+            | StringSplit | StringReplace | StringPadStart | StringPadEnd | ArrayIncludes | ReflectGet | MapSet
+            | WeakMapSet => Some(2),
             _ => Some(1),
         }
     }
@@ -304,6 +344,14 @@ impl JsLeaf {
             MapGet | MapHas | MapSet | MapDelete | SetAdd | SetHas | SetDelete => {
                 collections::trace_key_supported(a0)
                     && collections::trace_storage(rt, receiver, self.map()).is_some()
+            }
+            // Any key reads or deletes (a primitive has no entry); a store needs one the
+            // table can hold, or the method throws.
+            WeakMapGet | WeakMapHas | WeakMapDelete | WeakSetHas | WeakSetDelete => {
+                self.table_classes(rt, receiver).is_some()
+            }
+            WeakMapSet | WeakSetAdd => {
+                weak_collections::can_be_held_weakly(a0) && self.table_classes(rt, receiver).is_some()
             }
             // The recorder checks arity and the third (strict) argument for DeepEquals.
             DeepEquals => true,
@@ -423,21 +471,35 @@ impl JsLeaf {
         }
     }
 
-    /// The trailing field of an exact `Map`/`Set` that holds its table.
+    /// The trailing field of an exact `Map`/`Set`/`WeakMap`/`WeakSet` that holds its table.
     pub const TABLE_FIELD: u32 = collections::STORAGE;
 
     /// Byte offset of the live count in the guarded table (a usize bounded by `u32::MAX`).
     pub const TABLE_LIVE_OFFSET: i64 = collections::TABLE_LIVE_OFFSET;
 
-    /// For a collection leaf on `receiver`, the classes a trace guards so that the leaf runs
-    /// on the receiver's table directly ([`Self::run_on_table`]): the receiver's exact class
-    /// and the private class of the table in its [`Self::TABLE_FIELD`]. `None` for another
-    /// leaf, a subclass instance or a collection without a table yet.
+    /// Byte offset of the head position in the guarded table: while any entry is live, the
+    /// first one's, whose words lie at [`Self::ITERATOR_ENTRY_LAYOUT`] from
+    /// `entries + head * stride` (`entries` at [`Self::TABLE_ENTRIES_OFFSET`]). A fresh
+    /// iterator's first step yields that entry.
+    pub const TABLE_HEAD_OFFSET: i64 = collections::TABLE_HEAD_OFFSET;
+
+    /// Byte offset of the entry buffer address in the guarded table.
+    pub const TABLE_ENTRIES_OFFSET: i64 = collections::TABLE_ENTRIES_OFFSET;
+
+    /// For a collection leaf on `receiver` (a `Map`, `Set`, `WeakMap` or `WeakSet`), the
+    /// classes a trace guards so that the leaf runs on the receiver's table directly
+    /// ([`Self::run_on_table`]): the receiver's exact class and the private class of the table
+    /// in its [`Self::TABLE_FIELD`]. A subclass instance (`class LRU extends Map`) qualifies
+    /// when its class has a version: the trace guards that class exactly. `None` for another
+    /// leaf or a collection without a table yet.
     pub fn table_classes(self, rt: &Rt, receiver: Value) -> Option<(Gc<Type>, Gc<Type>)> {
         if !self.collection() {
             return None;
         }
-        collections::trace_classes(rt, receiver, self.map())
+        match self.weak() {
+            Some(kind) => weak_collections::trace_classes(rt, receiver, kind == WeakKind::Set),
+            None => collections::trace_classes(rt, receiver, self.map()),
+        }
     }
 
     /// Runs the collection leaf on `storage`, the table of its receiver: the value, `undefined`
@@ -470,6 +532,13 @@ impl JsLeaf {
             }
             MapDelete | SetDelete => unsafe { collections::guarded_delete(rt, storage, key) }
                 .map_or(Value::UNBOUND, Value::from_bool),
+            WeakMapGet => unsafe { weak_collections::trace_get(storage, key) }.unwrap_or(Value::UNDEFINED),
+            WeakMapHas | WeakSetHas => Value::from_bool(unsafe { weak_collections::trace_get(storage, key) }.is_some()),
+            WeakMapSet | WeakSetAdd => {
+                let value = if self == WeakSetAdd { Value::TRUE } else { value };
+                if weak_collections::trace_store(rt, storage, key, value)? { Value::NONE } else { Value::UNBOUND }
+            }
+            WeakMapDelete | WeakSetDelete => Value::from_bool(weak_collections::trace_remove(rt, storage, key)?),
             MapKeys | SetKeys => return collections::trace_iterator(rt, storage, self.map(), Pick::Keys),
             MapValues => return collections::trace_iterator(rt, storage, true, Pick::Values),
             MapEntries | SetEntries => {
@@ -477,17 +546,6 @@ impl JsLeaf {
             }
             _ => unreachable!("collection JS leaf"),
         })
-    }
-
-    /// The first key or value, or `undefined` for an empty table. Neither the iterator
-    /// nor its result object is allocated.
-    ///
-    /// # Safety
-    /// As [`Self::run_on_table`]. The trace must also prove that the public iterator
-    /// method and its `next` are the original builtins and the allocations unobserved.
-    pub unsafe fn first_table_item(storage: Value, values: bool) -> Value {
-        // SAFETY: caller contract.
-        unsafe { collections::guarded_first(storage, values) }
     }
 
     /// The exact class of `receiver` when it is a `Map`/`Set` iterator, which a trace guards

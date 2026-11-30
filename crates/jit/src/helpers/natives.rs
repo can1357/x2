@@ -70,8 +70,8 @@ super::js_helpers!(natives;
     /// Exact string startsWith/endsWith with a primitive integer UTF-16 position.
     JS_STR_AFFIX_AT => ("js_str_affix_at", str_affix_at, &[ArgKind::Ptr, ArgKind::Ptr, ArgKind::I64, ArgKind::I64],
         IrType::VAL, Effects::PURE),
-    /// Map.get/has and Set.has on a receiver table the trace guarded,
-    /// probing the private SameValueZero table without callbacks.
+    /// Map.get/has, Set.has, WeakMap.get/has and WeakSet.has on a receiver table the trace
+    /// guarded, probing the private SameValueZero or weak identity table without callbacks.
     JS_TABLE_READ => ("js_table_read", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, Effects::LOAD),
     /// Decode a rooted one-byte str into an exact Latin-1 str. Invalid input returns
     /// UNBOUND before allocation; allocation failure raises with the trace published.
@@ -79,25 +79,23 @@ super::js_helpers!(natives;
     /// Standard padded base64, borrowing the rooted one-byte str until the result is
     /// filled. The width guard excludes conversion and InvalidCharacterError.
     JS_BTOA => ("js_btoa", btoa, &[TH, ArgKind::Ptr], IrType::VAL, ALLOC_RAISE),
-    /// Map.set and Set.add on a guarded receiver table.
+    /// Map.set, Set.add, WeakMap.set and WeakSet.add on a guarded receiver table.
     JS_TABLE_STORE => ("js_table_store", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
-        ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_DICT)),
-    /// Map.delete and Set.delete on a guarded receiver table.
+        ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_TABLE)),
+    /// Map, Set, WeakMap and WeakSet delete on a guarded receiver table.
     JS_TABLE_DELETE => ("js_table_delete", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL,
-        Effects::STORE.with(Effects::STORE_DICT)),
+        Effects::STORE.with(Effects::STORE_TABLE)),
     /// Append to an EMPTY bucket located by TPROBE, preserving growth and iteration order.
     JS_TABLE_APPEND => ("js_table_append", table_append, &[TH, VL, VL, VL, ArgKind::I64, ArgKind::I64],
-        IrType::VAL, ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_DICT)),
+        IrType::VAL, ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_TABLE)),
     /// Delete a live TPROBE bucket, including iterator maintenance and compaction.
     JS_TABLE_REMOVE => ("js_table_remove", table_remove, &[TH, VL, ArgKind::I64], IrType::NIL,
-        Effects::STORE.with(Effects::STORE_DICT)),
+        Effects::STORE.with(Effects::STORE_TABLE)),
     /// Map/Set keys, values and entries: a fresh iterator over a guarded receiver table.
     JS_TABLE_ITER => ("js_table_iter", table_leaf, &[TH, ArgKind::I64, VL, VL, VL], IrType::VAL, ALLOC_RAISE),
-    /// First key/value of a guarded table, or `undefined` on an empty table.
-    JS_TABLE_FIRST => ("js_table_first", table_first, &[VL, ArgKind::I64], IrType::VAL, Effects::LOAD),
     /// `next()` of a Map/Set iterator whose exact class the trace guarded.
     JS_TABLE_ITER_NEXT => ("js_table_iter_next", table_iter_next, &[TH, VL], IrType::VAL,
-        ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_DICT)),
+        ALLOC_RAISE.with(Effects::STORE).with(Effects::STORE_TABLE)),
     /// A `for … of` step of a Map/Set iterator whose exact class the trace guarded: the
     /// address of the entry it passes, or 0 (nothing changed) for a step the interpreter takes.
     JS_TABLE_ITER_ENTRY => ("js_table_iter_entry", table_iter_entry, &[VL, ArgKind::I64], IrType::PTR,
@@ -351,15 +349,6 @@ unsafe extern "C" fn table_leaf(th: *mut Thread, leaf: JsLeaf, storage: Value, k
     let rt = unsafe { runtime(th) };
     // SAFETY: caller contract.
     to_abi(unsafe { leaf.run_on_table(rt, storage, key, value) })
-}
-
-/// [`JS_TABLE_FIRST`].
-///
-/// # Safety
-/// The trace guarded the table's private class and the elided iterator operations.
-unsafe extern "C" fn table_first(storage: Value, values: i64) -> u64 {
-    // SAFETY: caller contract.
-    unsafe { JsLeaf::first_table_item(storage, values != 0) }.to_bits()
 }
 
 /// [`JS_TABLE_ITER_ENTRY`].

@@ -583,6 +583,39 @@ fn last_gc_step(buf: &IrBuf) -> u16 {
     buf.chain(IrOp::LOOP).0.max(last_of(buf, COLLECTING))
 }
 
+/// Ops other than helper calls after which a dict-only load ([`crate::ir::Effects::reads_only_dicts`])
+/// must be repeated: any memory store, the interpreter (`CALLG`), `LREV`, and a collecting op
+/// that may run code. A sinkable allocation's collection changes no dict.
+const DICT_CLOBBERS: &[IrOp] = opcodes_where!(op => !matches!(op, IrOp::CALLA | IrOp::CALLS)
+    && (op.is_memory_store() || matches!(op, IrOp::LREV | IrOp::CALLG) || (op.may_collect() && !op.is_sinkable())));
+
+/// The CSE floor of a helper call that reads only dict memory: the last [`DICT_CLOBBERS`] op
+/// or helper call that may write a dict ([`crate::ir::Effects::may_write_dicts`]). Calls confined to
+/// list, iterator or JS collection memory (a `Map` update, an iterator step) leave it valid.
+fn dict_load_floor(buf: &IrBuf) -> u16 {
+    let mut floor = last_of(buf, DICT_CLOBBERS);
+    for op in [IrOp::CALLA, IrOp::CALLS] {
+        let mut r = buf.chain(op).0;
+        while r > floor && r >= REF_BIAS {
+            let call = buf.ins(IrRef(r));
+            let writes = crate::helpers::table()
+                .get(usize::from(call.op2))
+                .is_none_or(|info| info.effects.may_write_dicts());
+            if writes {
+                floor = r;
+                break;
+            }
+            r = call.prev;
+        }
+    }
+    floor
+}
+
+fn reads_only_dicts(ins: IrIns) -> bool {
+    ins.op() == IrOp::CALLL
+        && crate::helpers::table().get(usize::from(ins.op2)).is_some_and(|info| info.effects.reads_only_dicts())
+}
+
 fn buffer_layout_query(ins: IrIns) -> bool {
     ins.op() == IrOp::CALLL && matches!(crate::ir::CallId(ins.op2), crate::helpers::BUFFER_AT | crate::helpers::BUFFER_LEN)
 }
@@ -596,6 +629,7 @@ fn cse_floor(buf: &IrBuf, ins: IrIns) -> u16 {
         // or release the owner, which each access keeps alive (`USE`). An unrelated
         // borrowing helper still ends reuse below.
         IrOp::CALLL if buffer_layout_query(ins) => last_of(buf, RUNS_CODE),
+        IrOp::CALLL if reads_only_dicts(ins) => dict_load_floor(buf),
         IrOp::FLOAD if readonly_field() => last_of(buf, COLLECTING),
         IrOp::XLOAD if ins.op2 & XLOAD_READONLY != 0 => last_of(buf, COLLECTING),
         IrOp::FLOAD

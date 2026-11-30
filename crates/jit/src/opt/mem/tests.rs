@@ -13,8 +13,8 @@ use crate::ir::verify::verify;
 use crate::ir::{ArgKind, CallId, SnapEntry};
 
 /// Helpers the tests call: a store anywhere, a pure function, an allocation, Python, a store
-/// that stays inside dicts, an iterator's step.
-static CALLS: [CallInfo; 6] = [
+/// that stays inside dicts, an iterator's step, a store into a JS collection's table.
+static CALLS: [CallInfo; 7] = [
     CallInfo {
         name: "write",
         addr: 0,
@@ -64,6 +64,14 @@ static CALLS: [CallInfo; 6] = [
         args: &[ArgKind::Val, ArgKind::I64],
         ret: IrType::PTR,
         effects: Effects::STORE.with(Effects::STORE_ITER),
+        result: crate::ir::RetAbi::Exact,
+    },
+    CallInfo {
+        name: "js_table_remove",
+        addr: 0,
+        args: &[ArgKind::Val, ArgKind::I64],
+        ret: IrType::NIL,
+        effects: Effects::STORE.with(Effects::STORE_TABLE),
         result: crate::ir::RetAbi::Exact,
     },
 ];
@@ -2223,6 +2231,37 @@ fn iterator_steps_kill_only_unnamed_memory() {
     );
     assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, unknown_at, 0), None);
     let _ = unknown;
+}
+
+#[test]
+fn table_updates_kill_only_raw_collection_memory() {
+    // lru: a Map deletion writes only its table's native payload: a dict's fields and a
+    // dict entry survive it (the `next` slot an iterator prototype's lookup reads); the
+    // table's live count, read raw off its header, and an array of unknown owner do not.
+    let mut t = T::new();
+    let dict = t.slot_obj(0);
+    let table = t.slot_obj(1);
+    let set = t.slot_obj(2);
+    let used = t.emit(IrOp::FLOAD, IrType::I64, dict, Field::DictUsed as u16);
+    let entries = t.emit(IrOp::FLOAD, IrType::PTR, dict, Field::DictEntries as u16);
+    let k1 = t.ki64(1);
+    let entry_at = t.emit(IrOp::AREF, IrType::PTR, entries, k1.0);
+    let entry = t.emit(IrOp::ALOAD, IrType::VAL, entry_at, 0);
+    let header = t.emit(IrOp::FREF, IrType::PTR, table, Field::HdrType as u16);
+    let k40 = t.ki64(40);
+    let live_at = t.emit(IrOp::ADD, IrType::PTR, header, k40.0);
+    let live = t.emit(IrOp::XLOAD, IrType::I64, live_at, 3);
+    let base = t.emit(IrOp::FLOAD, IrType::PTR, set, Field::SetEntries as u16);
+    let k0 = t.ki64(0);
+    let unknown_at = t.emit(IrOp::AREF, IrType::PTR, base, k0.0);
+    let _ = t.emit(IrOp::ALOAD, IrType::VAL, unknown_at, 0);
+    let args = t.emit(IrOp::CARG, IrType::NIL, table, k0.0);
+    t.call(IrOp::CALLS, IrType::NIL, args, 6);
+    assert_eq!(t.load(IrOp::FLOAD, IrType::I64, dict, Field::DictUsed as u16), Some(used));
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, entry_at, 0), Some(entry));
+    assert_eq!(t.load(IrOp::XLOAD, IrType::I64, live_at, 3), None);
+    assert_eq!(t.load(IrOp::ALOAD, IrType::VAL, unknown_at, 0), None);
+    let _ = live;
 }
 
 #[test]

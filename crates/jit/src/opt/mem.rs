@@ -1056,7 +1056,24 @@ fn spared_by(buf: &IrBuf, loc: Loc) -> Effects {
     if !list_memory(buf, loc) {
         spared = spared.with(Effects::STORE_LIST);
     }
+    if !table_memory(buf, loc) {
+        spared = spared.with(Effects::STORE_TABLE);
+    }
     spared
+}
+
+/// Whether `loc` may be JS collection memory (`Effects::STORE_TABLE`): a native payload the
+/// IR names by no field, read raw from a table's header (raw memory of unknown region, or a
+/// constant native object's payload) or as an item of an array of unknown owner.
+fn table_memory(buf: &IrBuf, loc: Loc) -> bool {
+    match loc {
+        Loc::Field { .. } | Loc::Inline { .. } => false,
+        Loc::Item { base, .. } => items_owner(buf, base).is_none(),
+        Loc::Raw { ptr, .. } => matches!(
+            region(buf, raw_parts(buf, ptr).0),
+            Region::Unknown | Region::NativePayload
+        ),
+    }
 }
 
 /// Whether `loc` may be list memory: fields, items (including an unknown item buffer),

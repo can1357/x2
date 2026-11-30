@@ -108,6 +108,9 @@ impl List {
     pub const CAP_OFFSET: usize = core::mem::offset_of!(Self, cap);
     /// Byte offset of the `sorting` flag (a store must then mark the list modified).
     pub const SORTING_OFFSET: usize = core::mem::offset_of!(Self, sorting);
+    /// Byte offset of the immutable `u32` inline-area capacity the list's content size scales
+    /// with, for machine code locating a list subclass instance's trailing fields.
+    pub const INLINE_OFFSET: usize = core::mem::offset_of!(Self, inline);
 
     /// The address of the inline item area; compared only, never dereferenced through it.
     fn inline_address(&self) -> usize {

@@ -546,6 +546,164 @@ pub fn field(rt: &Rt, obj: Value, field: u32) -> Value {
     }
 }
 
+/// Where the trailing fields of a builtin-family object (the storage of a `dict`, `int`,
+/// `str`, `bytes`, `list`, `tuple`, `set`, exception, native … subclass instance) begin, in the form
+/// compiled code evaluates on the object itself: field 0 lies
+/// `round_up(base + (count << shift), 8) + extra` bytes from the header, where `count` is the
+/// immutable length word its family sizes it by (0 without one), while the pinned word
+/// holds. The object's type (which compiled code guards) fixes its family and field count;
+/// the formula equals `fields_offset` of the family's content size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldsAt {
+    /// A word that selects the size formula, guarded by compiled code; `None` when the
+    /// family has one formula.
+    pub pin: Option<FieldsPin>,
+    /// The length word the content size scales with; `None` for a fixed size.
+    pub count: Option<FieldsCount>,
+    /// Bytes before rounding, with `count` 0.
+    pub base: usize,
+    /// `count << shift` bytes are added to `base` before rounding.
+    pub shift: u32,
+    /// Bytes added after rounding up to a word.
+    pub extra: usize,
+}
+
+/// The word at byte `offset` of an object (a `u64` when `wide`, else a `u32`), masked by
+/// `mask`, equals `value`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldsPin {
+    /// Byte offset from the header.
+    pub offset: usize,
+    /// Whether the word is a `u64` rather than a `u32`.
+    pub wide: bool,
+    /// Bits of the word that select the formula.
+    pub mask: u64,
+    /// Their observed value.
+    pub value: u64,
+}
+
+impl FieldsPin {
+    /// The `mask` bits of the `u32` word at `offset` equal `value`.
+    #[must_use]
+    pub const fn word(offset: usize, mask: u32, value: u32) -> Self {
+        Self { offset, wide: false, mask: mask as u64, value: value as u64 }
+    }
+}
+
+/// An immutable length word of an object: a `u32` (`wide == false`) or a `usize`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldsCount {
+    /// Byte offset from the header.
+    pub offset: usize,
+    /// Whether the word is a `usize` rather than a `u32`.
+    pub wide: bool,
+}
+
+impl FieldsAt {
+    /// A fixed content size of `size` bytes.
+    #[must_use]
+    pub const fn fixed(size: usize) -> Self {
+        Self { pin: None, count: None, base: size, shift: 0, extra: 0 }
+    }
+
+    /// The byte offset of field 0 when the length word reads `count`.
+    #[must_use]
+    pub const fn offset(self, count: usize) -> usize {
+        (self.base + (count << self.shift)).next_multiple_of(8) + self.extra
+    }
+}
+
+/// The [`FieldsAt`] formula of the object behind `obj`, valid for every object of its type
+/// that satisfies the returned pin; `None` for an immediate, an `Instance` (whose fields
+/// follow its inline capacity, see [`field`]) and families without trailing-field support
+/// in compiled code.
+#[must_use]
+pub fn fields_at(obj: Value) -> Option<FieldsAt> {
+    let object = crate::object_of(obj)?;
+    // SAFETY: a heap value points at a live object.
+    let header = unsafe { object.as_ref() };
+    // `aux` selects a dict's ordinary or compact (inline values) layout and an int's inline,
+    // wide or digit-count representation: pin the observed one.
+    let pinned = |size| FieldsAt {
+        pin: Some(FieldsPin::word(GcHeader::AUX_OFFSET, u32::MAX, header.aux())),
+        ..FieldsAt::fixed(size)
+    };
+    match header.kind() {
+        ObjKind::Dict => Some(pinned(Gc::<crate::dict::Dict>::downcast(obj)?.size())),
+        ObjKind::BigInt => Some(pinned(Gc::<int::BigInt>::downcast(obj)?.size())),
+        ObjKind::Str => Some(Gc::<crate::string::Str>::downcast(obj)?.fields_at()),
+        // The static operations table fixes the payload's size (zero before publication).
+        ObjKind::Native => {
+            let native = Gc::<crate::native::Native>::downcast(obj)?;
+            Some(FieldsAt {
+                pin: Some(FieldsPin {
+                    offset: crate::native::Native::OPERATIONS_OFFSET,
+                    wide: true,
+                    mask: u64::MAX,
+                    value: native.operations_address() as u64,
+                }),
+                ..FieldsAt::fixed(native.size())
+            })
+        }
+        kind => KNOWN_FIELDS.iter().find(|&&(known, _)| known == kind).map(|&(_, at)| at),
+    }
+}
+
+/// The [`fields_at`] formulas machine code compiled without an observed receiver (the
+/// baseline tier) tries in order, by the object's family and then its pin: every family
+/// `fields_at` handles but natives (whose pin is their operations table), in its common
+/// representations (an ordinary dict, an inline int, a str with inline units of each width).
+/// Any other representation takes the caller's slow path.
+pub const KNOWN_FIELDS: &[(ObjKind, FieldsAt)] = {
+    const fn count(offset: usize, wide: bool, base: usize, shift: u32) -> FieldsAt {
+        FieldsAt { pin: None, count: Some(FieldsCount { offset, wide }), base, shift, extra: 0 }
+    }
+    const fn plain(size: usize) -> FieldsAt {
+        FieldsAt { pin: Some(FieldsPin::word(GcHeader::AUX_OFFSET, u32::MAX, 0)), ..FieldsAt::fixed(size) }
+    }
+    use crate::string::Str;
+    &[
+        (ObjKind::Dict, plain(crate::dict::Dict::ORDINARY_SIZE)),
+        (ObjKind::BigInt, plain(int::INLINE_SIZE)),
+        (ObjKind::List, count(crate::list::List::INLINE_OFFSET, false, size_of::<crate::list::List>(), 3)),
+        (ObjKind::Tuple, count(crate::tuple::Tuple::LEN_OFFSET, true, size_of::<crate::tuple::Tuple>(), 3)),
+        (ObjKind::Bytes, count(crate::bytes::Bytes::LEN_OFFSET, true, size_of::<crate::bytes::Bytes>() + 1, 0)),
+        (ObjKind::Exception, count(GcHeader::AUX_OFFSET, false, size_of::<crate::exceptions::Exception>(), 3)),
+        (ObjKind::Str, Str::inline_fields_at(1)),
+        (ObjKind::Str, Str::inline_fields_at(0)),
+        (ObjKind::Str, Str::inline_fields_at(2)),
+        (ObjKind::Str, Str::inline_fields_at(4)),
+        (ObjKind::Set, FieldsAt::fixed(size_of::<crate::set::Set>())),
+        (ObjKind::FrozenSet, FieldsAt::fixed(size_of::<crate::set::FrozenSet>())),
+        (ObjKind::ByteArray, FieldsAt::fixed(size_of::<crate::bytes::ByteArray>())),
+        (ObjKind::FrozenDict, FieldsAt::fixed(size_of::<crate::dict::FrozenDict>())),
+    ]
+};
+
+/// Trailing field `field` of a builtin-family object located by [`fields_at`], without the
+/// runtime's family dispatch; `None` for other receivers or a field its type lacks.
+#[must_use]
+pub fn family_field(obj: Value, field: u32) -> Option<Value> {
+    let at = fields_at(obj)?;
+    let object = crate::object_of(obj)?;
+    if field as usize >= trailing_fields(crate::layout::header_type(object).layout()) {
+        return None;
+    }
+    let base = object.as_ptr().cast::<u8>();
+    let count = at.count.map_or(0, |count| {
+        // SAFETY: the length word of the live object, inside its content.
+        unsafe {
+            if count.wide {
+                base.add(count.offset).cast::<usize>().read()
+            } else {
+                base.add(count.offset).cast::<u32>().read() as usize
+            }
+        }
+    });
+    // SAFETY: the formula locates the object's trailing fields, which hold `field`.
+    Some(unsafe { base.add(at.offset(count) + field as usize * 8).cast::<Value>().read() })
+}
+
 /// Stores into trailing field `field` of `obj` behind the barrier; nothing when absent.
 #[inline(always)]
 pub fn set_field(rt: &Rt, obj: Value, field: u32, value: Value) {

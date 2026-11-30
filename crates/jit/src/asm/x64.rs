@@ -3319,8 +3319,10 @@ fn dict_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError>
     Ok(())
 }
 
-/// Only `u32::MAX` ends a miss: other slots index live entries or deleted holes.
+/// Only `u32::MAX` ends a miss: other slots index live entries.
 fn table_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError> {
+    use crate::ir::ops::TableProbeMatch;
+
     let args = crate::ir::ops::TableProbeArgs::decode(cx.ir, ins.ref2())
         .ok_or(AsmError::BadIr("bad TPROBE arguments"))?;
     let dst = cx.dest(r, GPRS)?;
@@ -3329,13 +3331,17 @@ fn table_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError
     let allow = allow.without(entries);
     let slots = cx.alloc1(args.slots, allow)?;
     let allow = allow.without(slots);
-    let key = cx.alloc1(args.key, allow)?;
-    let allow = allow.without(key);
+    // A hash-decided probe never reads the key.
+    let key = match args.layout.matching {
+        TableProbeMatch::Hash => None,
+        _ => Some(cx.alloc1(args.key, allow)?),
+    };
+    let allow = key.map_or(allow, |key| allow.without(key));
     let hash = cx.alloc1(args.hash, allow)?;
     let allow = allow.without(hash);
     let mask = cx.alloc1(args.mask, allow)?;
     let slot = cx.scratch(allow.without(mask))?;
-    let (dst, key, hash, mask) = (gpr(dst), gpr(key), gpr(hash), gpr(mask));
+    let (dst, key, hash, mask) = (gpr(dst), key.map(gpr), gpr(hash), gpr(mask));
     let (slot, slots, entries) = (gpr(slot), gpr(slots), gpr(entries));
     let indexed = |base, index, scale, disp| {
         Mem::indexed(base, index, scale, disp).ok_or(AsmError::BadIr("rsp as an index"))
@@ -3362,14 +3368,17 @@ fn table_probe(cx: &mut Cx<'_, '_>, r: IrRef, ins: IrIns) -> Result<(), AsmError
     if args.layout.bucket {
         e.mov_rr(Width::W64, dst, slot);
     }
-    e.jcc(Cond::Ne, if args.layout.identity { advance } else { exit }).map_err(asm_error)?;
-    e.alu_rm(
-        Alu::Cmp,
-        Width::W64,
-        key,
-        indexed(entries, TMP, Scale::S1, i32::from(args.layout.key_offset))?,
-    );
-    if !args.layout.identity {
+    if let Some(key) = key {
+        let identity = args.layout.matching == TableProbeMatch::Identity;
+        e.jcc(Cond::Ne, if identity { advance } else { exit }).map_err(asm_error)?;
+        e.alu_rm(
+            Alu::Cmp,
+            Width::W64,
+            key,
+            indexed(entries, TMP, Scale::S1, i32::from(args.layout.key_offset))?,
+        );
+    }
+    if args.layout.matching != TableProbeMatch::Identity {
         e.jcc(Cond::Ne, advance).map_err(asm_error)?;
         e.alu_rm(
             Alu::Cmp,

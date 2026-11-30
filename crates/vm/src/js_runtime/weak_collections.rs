@@ -20,13 +20,13 @@ use objects::dict::Dict;
 use objects::native::{self, NativeObject};
 use objects::typeobj::Type;
 use objects::{
-    BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, instance, object_of, typeops,
+    BuiltinType, Gc, MethodDef, NativeFn, PyResult, Rt, TypeFlags, instance, mro, object_of, typeops,
 };
 
 use super::ops_helpers::get_elem;
 use super::{
     bigint, int_value, is_js_instance, is_js_object, new_str, put as put_global, registered,
-    symbols, type_error, type_namespace, vm_of,
+    symbols, type_error, type_namespace, type_rt, vm_of,
 };
 use crate::registry::TypeKey;
 
@@ -37,8 +37,10 @@ static JS_WEAK_MAP_TYPE: TypeKey = TypeKey::new("WeakMap");
 /// JS `WeakSet`.
 static JS_WEAK_SET_TYPE: TypeKey = TypeKey::new("WeakSet");
 
-/// The field of a `WeakMap`/`WeakSet` holding its table.
+/// The field of a `WeakMap`/`WeakSet` holding its table: the one a `Map`/`Set` keeps its
+/// table in, which traces read for either ([`super::JsLeaf::TABLE_FIELD`]).
 const STORAGE: u32 = 0;
+const _: () = assert!(STORAGE == super::collections::STORAGE);
 
 /// Entries by the `Value` bits of their heap-object key: open addressing with linear probing
 /// and backward-shift deletion, so a lookup (a private read's per-receiver record) is a
@@ -603,7 +605,7 @@ fn for_each_item(
     super::control::for_each_value(rt, source, method, each)
 }
 
-static WEAK_MAP_METHODS: &[MethodDef] = &[
+pub(super) static WEAK_MAP_METHODS: &[MethodDef] = &[
     MethodDef::static_method("__new__", NativeFn::Keywords(weak_new)),
     MethodDef::method("__init__", NativeFn::JsOneArg(weak_map_init)),
     MethodDef::method("get", NativeFn::JsOneArg(weak_map_get)).with_trace(trace_map_get),
@@ -612,7 +614,7 @@ static WEAK_MAP_METHODS: &[MethodDef] = &[
     MethodDef::method("delete", NativeFn::JsOneArg(weak_map_delete)),
 ];
 
-static WEAK_SET_METHODS: &[MethodDef] = &[
+pub(super) static WEAK_SET_METHODS: &[MethodDef] = &[
     MethodDef::static_method("__new__", NativeFn::Keywords(weak_new)),
     MethodDef::method("__init__", NativeFn::JsOneArg(weak_set_init)),
     MethodDef::method("add", NativeFn::JsOneArg(weak_set_add)),
@@ -651,6 +653,62 @@ fn trace_probe(rt: &Rt, this: Value, args: &[Value], names: Value, set: bool) ->
     if !names.is_none() || !is_js_instance(rt, this, class) { return None; }
     let table = instance::field(rt, this, STORAGE);
     Some(native::get::<WeakTable>(&table)?.get(key))
+}
+
+/// The exact class of `this` and the private weak table class, the two classes a trace guards
+/// before it runs a `WeakSet` (`set`) or `WeakMap` leaf on the table in [`STORAGE`] directly;
+/// `None` unless `this` is an instance holding its table, of the class or of a subclass with
+/// a version (which the trace guards exactly).
+pub(super) fn trace_classes(rt: &Rt, this: Value, set: bool) -> Option<(Gc<Type>, Gc<Type>)> {
+    let base = type_rt(rt, if set { &JS_WEAK_SET_TYPE } else { &JS_WEAK_MAP_TYPE })?;
+    let class = rt.type_of(this);
+    if class != base && (class.version.get() == 0 || !mro::is_subtype(class, base)) {
+        return None;
+    }
+    native::get::<WeakTable>(&instance::field(rt, this, STORAGE))?;
+    Some((class, type_rt(rt, &TABLE_TYPE)?))
+}
+
+/// The table of `storage`.
+///
+/// # Safety
+/// `storage` is an object of the private weak table class, whose instances [`new_map`] and
+/// [`new_sparse_map`] alone make.
+unsafe fn guarded(storage: &Value) -> &WeakTable {
+    // SAFETY: caller contract.
+    unsafe { native::get_unchecked::<WeakTable>(storage) }
+}
+
+/// The value the guarded table `storage` holds for `key` (any value: a primitive is never a
+/// key). Allocates nothing and runs no guest code.
+///
+/// # Safety
+/// As [`guarded`].
+pub(super) unsafe fn trace_get(storage: Value, key: Value) -> Option<Value> {
+    // SAFETY: caller contract.
+    unsafe { guarded(&storage) }.get(key)
+}
+
+/// `WeakMap.set`/`WeakSet.add` (`value` `true`) on the weak table `storage` of a guarded
+/// receiver: false, with nothing changed, for a key that cannot be held weakly (the method's
+/// `TypeError`).
+///
+/// # Errors
+/// `TypeError` when `storage` is no weak table, which a guarded receiver's never is.
+pub(super) fn trace_store(rt: &mut Rt, storage: Value, key: Value, value: Value) -> PyResult<bool> {
+    if !can_be_held_weakly(key) {
+        return Ok(false);
+    }
+    put(rt, storage, key, value)?;
+    Ok(true)
+}
+
+/// `delete` on the weak table `storage` of a guarded receiver: whether `key` had an entry.
+///
+/// # Errors
+/// `TypeError` when `storage` is no weak table, which a guarded receiver's never is.
+pub(super) fn trace_remove(rt: &mut Rt, storage: Value, key: Value) -> PyResult<bool> {
+    remove(rt, storage, key)
 }
 
 fn trace_map_get(rt: &mut Rt, this: Value, args: &[Value], names: Value) -> Option<PyResult<Value>> {
